@@ -11,6 +11,8 @@
 import { desktopLacks, needsWindow, pairDrivesMenus, windowLacks, type DesktopSession } from './desktop.ts';
 import { steamAccountText, steamLacks, steamSignedIn, type SteamClient } from './steam.ts';
 import { FFU_MOVE_AFTER_MS, FFU_WAITER_GONE_MS } from './ffuSlots.ts';
+import { affirmedMention } from './mentions.ts';
+import { workBarText, type WorkBar, type WorkBars } from './workSettings.ts';
 import type { AgentIntegrity, FfuSlotsReport, PairPlayer, PlayerCacheReport, WorkItem, WorkPair } from './types.ts';
 
 /**
@@ -367,8 +369,12 @@ export interface RoomFit {
   noTimedRuns?: string;
   /** Why it runs no game players (w4621, Machine.noPlayers; m3 by default): a pair run, whose every leg runs one, never goes there. */
   noPlayers?: string;
-  /** Why it takes no build or test work (w8420, server/machines.ts NO_BUILD_WORK; LothLaptop): only read-only agent work goes there. */
+  /** Why it takes no build or test work (w8420; the noBuildWork setting, shared/workSettings.ts): only read-only agent work goes there. */
   noBuildWork?: string;
+  /** Why it takes no load tests (w8509; the noLoadTests setting): no load, stress or soak test and no timed run goes there. */
+  noLoadTests?: string;
+  /** Why it takes no GPU work (w8509; the noGpuWork setting): no editor, player, pair leg, player build, window or timed run. */
+  noGpuWork?: string;
   /** Its Steam client as its daemon reported it (w2459); absent: not reported, which no pair that needs Steam fits. */
   steam?: SteamClient;
   /** Its desktop session (w2459, shared/desktop.ts): a pair run that clicks the game's menus goes only where it is unlocked. */
@@ -447,10 +453,13 @@ export function isCargoRepo(repo: string | undefined): boolean {
   return n === 'final-factory/ffu' || n === 'ffu';
 }
 
-/** The cargoShort reason for a drive with `freeBytes` free (w3396), or undefined when it has room. */
-export function cargoShortOf(freeBytes: number | undefined): string | undefined {
-  if (freeBytes === undefined || freeBytes >= CARGO_MIN_FREE_GB * 1024 ** 3) return undefined;
-  return `its sandbox drive has ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under the ${CARGO_MIN_FREE_GB} GB a new FFU (cargo) worker needs (w3396)`;
+/** The cargoShort reason for a drive with `freeBytes` free (w3396/w10073), or undefined when it has room. */
+export function cargoShortOf(freeBytes: number | undefined, warnGB?: number): string | undefined {
+  if (freeBytes === undefined) return undefined;
+  // w10073: count FFU cold-build disk admission (warnGB + 14 GB cold build) so machines whose ffu-slot take would refuse on disk admission stay Queued.
+  const minGB = warnGB !== undefined ? Math.max(CARGO_MIN_FREE_GB, warnGB + 14) : CARGO_MIN_FREE_GB;
+  if (freeBytes >= minGB * 1024 ** 3) return undefined;
+  return `its sandbox drive has ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under the ${minGB} GB a new FFU (cargo) worker needs (w3396)`;
 }
 
 /**
@@ -464,6 +473,8 @@ export function cargoShortOf(freeBytes: number | undefined): string | undefined 
  */
 export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0): string | undefined {
   if (!r) return undefined;
+  // w10073: if a live waiter is already blocked on w8726 disk admission, new FFU workers placed here would wait on disk too.
+  if (r.waiters?.some((w) => w.disk)) return `a worker there is already waiting on FFU disk admission (w8726), so a new FFU worker there would wait too (w10073)`;
   const take = ffuSlotsToTake(r);
   if (take > placed) return undefined;
   if (!take) return `all ${r.slots.length} of its ffu build slots are held (up to ${r.max}), so a new FFU worker there waits for one (w7548)`;
@@ -488,7 +499,7 @@ export function ffuPlacedSince(r: FfuSlotsReport | undefined, workers: readonly 
  * w7548: whether a computer's report shows an ffu build slot a new FFU worker can take now, or room to make one, that the
  * `placed` FFU workers started there since that report have not taken yet; false when unknown.
  */
-export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0): boolean => !!r && ffuSlotsToTake(r) > placed;
+export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0): boolean => !!r && !r.waiters?.some((w) => w.disk) && ffuSlotsToTake(r) > placed;
 
 /** w7581: a worker that has waited long for an ffu slot on `from`, and the computers that have one to take now (`to`). */
 export interface FfuMoveOffer {
@@ -533,9 +544,10 @@ export function ffuSlotsPass(w: Partial<Pick<WorkItem, 'repo'>>, ids: readonly s
   // flag and decide_work queue read that one, so they name the computer its share names.
   if (given) return { ids: ids.filter((id) => !given.some((g) => g.id === id)), passed: given.filter((g) => ids.includes(g.id)) };
   const full = ids.filter((id) => fit?.[id]?.ffuSlotsFull);
+  if (!full.length) return { ids: [...ids], passed: [] };
   const open = ids.filter((id) => fit?.[id]?.ffuSlotFree);
-  if (!full.length || !open.length) return { ids: [...ids], passed: [] };
-  return { ids: ids.filter((id) => !fit?.[id]?.ffuSlotsFull), passed: full.map((id) => ({ id, why: `${id}: ${fit![id]!.ffuSlotsFull}; ${open.join(', ')} ${open.length === 1 ? 'has' : 'have'} room and an ffu slot to take` })) };
+  const openNote = open.length ? `; ${open.join(', ')} ${open.length === 1 ? 'has' : 'have'} room and an ffu slot to take` : '';
+  return { ids: ids.filter((id) => !fit?.[id]?.ffuSlotsFull), passed: full.map((id) => ({ id, why: `${id}: ${fit![id]!.ffuSlotsFull}${openNote}` })) };
 }
 
 /**
@@ -562,10 +574,9 @@ export function legacyUnfitWhy(pair: Pick<WorkPair, 'legacyData'>, id: string, f
 }
 
 /**
- * w8420: what makes `w` build or test work, which a computer that takes none (server/machines.ts NO_BUILD_WORK, LothLaptop:
- * lothsahn, "LothLaptop takes no build or test work. It shuts off (overheats) when our work runs on it") never gets; undefined
- * for read-only agent work (an agent slot, not FFU, no player, no timing, no window), which still goes there. `text`: the
- * start's prompt, read with the request's words.
+ * w8420: what makes `w` build or test work, which a computer with the noBuildWork setting (shared/workSettings.ts) never
+ * gets; undefined for read-only agent work (an agent slot, not FFU, no player, no timing, no window), which still goes there.
+ * `text`: the start's prompt, read with the request's words.
  */
 export function buildWorkOf(w: (Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'> & Partial<Pick<WorkItem, 'timedBrief' | 'timedMark' | 'timedLeg' | 'repo' | 'windowMark' | 'liveView' | 'build'>> & { pair?: unknown }) | undefined, text = ''): string | undefined {
   if (!w) return 'game-repo work (a game sandbox and its Unity editor)';
@@ -580,7 +591,157 @@ export function buildWorkOf(w: (Pick<WorkItem, 'needs' | 'title' | 'brief' | 'no
 }
 
 /** The one refusal line for build or test work on a computer that takes none (w8420). */
-export const noBuildWorkText = (id: string, why: string, what: string) => `${id} takes no build or test work (${why}${/\bw8420\b/.test(why) ? '' : '; w8420'}), and this is ${what}: only read-only agent work goes there`;
+export const noBuildWorkText = (id: string, why: string, what: string) => workBarText(id, { key: 'noBuildWork', why, what });
+
+/**
+ * w8539: FFU words that render on the GPU without a window (WINDOW_WORDS in shared/desktop.ts covers windows, screenshots and
+ * recorded clips): an offscreen render or still, or taking, capturing or rendering stills or a still or clip. Narrow on
+ * purpose (review of w8539): "takes a while still" or "take the clip planes out" is no render.
+ */
+const FFU_RENDER_WORDS: readonly RegExp[] = [
+  /\boffscreen\s+(?:renders?|stills?|captures?|frames?)\b/i,
+  /\b(?:take|takes|taking|capture|captures|capturing|render|renders|rendering)\s+(?:an?|the|some|two|three|\d+)\s+(?:stills?|clips?)\b(?![-\w]|\s+planes?)/i,
+  /\b(?:take|takes|taking|capture|captures|capturing|render|renders|rendering)\s+stills\b/i,
+];
+/**
+ * w8539: FFU timing words that measure the renderer: a frame-time or frame-rate (fps) A/B, comparison, probe, run or drop
+ * ("frame-time A/B of the Dyson Bot", w8527, which TIMED_WORDS misses for its hyphen), GPU time, or a timed run or leg.
+ * Narrow on purpose (review of w8539): a bare "A/B" (an sccache build A/B), "frame-rate independent", "perf fix", "bench" or
+ * "profiling" is CPU work; a CPU benchmark of FFU code is noLoadTests' (BENCH_WORDS), not GPU work.
+ */
+const FFU_TIMED_WORDS = /\b(?:(?:frame[- ]?times?|frame[- ]?rates?|fps)\s+(?:a\/b|before\/after|comparisons?|probes?|runs?|legs?|drops?|regressions?|hitch(?:es)?)|(?:compare|compares|comparing|measure|measures|measuring)\s+(?:the\s+)?(?:p\d\d\s+|mean\s+)?frame[- ]?times?\s+(?:before|after|of)|gpu[- ]tim(?:e|es|ing)|timed\s+(?:runs?|legs?|a\/b)|timing\s+(?:runs?|legs?)|timed_place|offscreen\b[^.;:,!?\n]{0,30}\ba\/b)\b/i;
+
+// w8539 second review: a clause that rules the timing word after it out ("don't run", "skip the", "leave any ... for later")
+// or after it ("is not needed", "is a separate request (w8540)", "was done on BEAST already", "is split out as w8541").
+const FFU_OUT_BEFORE = /(?:\b(?:no|without|never|nor|none|not|neither|skip|skips|skipping|leave|leaves|leaving|drop|avoid|avoids)\b|n['’]t\b|\bcannot\b)(?:\s+\S+){0,3}\s*$|\bnon-\s*$/i;
+const FFU_OUT_AFTER = /^[^.;:!?\n]{0,50}?(?:\b(?:is|are|was|were)\s+(?:not\b|n't|already|done|a separate|separate|split|another|covered|out of scope)|\bnot\s+(?:needed|required|necessary|wanted)\b|n't\s+(?:needed|required)\b|\bfor later\b|\bsplit out\b|\bseparate request\b|\balready\b|\b(?:as|in) w\d+)/i;
+const FFU_CLAUSE_START = /[.;:,!?\n()]|\bbut\b|\bthen\b/i;
+
+/** A mention of `re` in `text` that its own clause does not rule out, before it or after it. */
+function heldMention(text: string, re: RegExp): boolean {
+  for (const m of text.matchAll(new RegExp(re.source, 'gi'))) {
+    const at = m.index ?? 0;
+    const before = text.slice(Math.max(0, at - 80), at).split(new RegExp(FFU_CLAUSE_START.source, 'gi')).pop() ?? '';
+    const after = text.slice(at + m[0].length, at + m[0].length + 80);
+    if (!FFU_OUT_BEFORE.test(before) && !FFU_OUT_AFTER.test(after)) return true;
+  }
+  return false;
+}
+
+/**
+ * w8539: whether FFU (cargo-repo) work times its renderer, as needsTimed decides game work: decide_work's timed mark wins
+ * (timed false clears it), then the newest words that speak to timing (a later "not timed work" note clears every mention
+ * before it). Oldest first: title, brief, people's notes, then `text` (a start prompt or a message).
+ */
+function ffuTimesRenderer(w: NonNullable<Parameters<typeof buildWorkOf>[0]>, text: string): boolean {
+  if (w.timedMark?.timed === false) return false;
+  if (w.timedMark?.timed) return true;
+  const notes = [...(w.notes ?? [])].sort((a, b) => (a.at ?? '').localeCompare(b.at ?? ''));
+  const parts = [w.title, w.brief, ...notes.map((n) => n.text), text].filter((t): t is string => !!t);
+  for (const part of [...parts].reverse()) {
+    if (TIMED_DENIAL.test(part)) return false;
+    if (heldMention(part, FFU_TIMED_WORDS)) return true;
+  }
+  return false;
+}
+/**
+ * w8539: FFU work: an ffu-repo request, or agent work with no repo whose words name ffu. The real w8527 ("frame-time A/B of the Dyson Bot
+ * per-axis scale", brief "ffu PR #1893 ... Run an offscreen ... A/B") was filed with no repo and given an agent slot.
+ */
+function isFfuWork(w: NonNullable<Parameters<typeof buildWorkOf>[0]>, text: string): boolean {
+  // w8539 second review: words count only when no repo was given; a portal request naming ffu is portal work
+  return isCargoRepo(w.repo) || (!w.repo && [w.title, w.brief, ...(w.notes ?? []).map((n) => n.text), text].some((t) => !!t && /\bffu\b/i.test(t)));
+}
+function mentionsFfuRender(w: NonNullable<Parameters<typeof buildWorkOf>[0]>, text: string): boolean {
+  return [w.title, w.brief, ...(w.notes ?? []).map((n) => n.text), text].some((t) => !!t && FFU_RENDER_WORDS.some((re) => heldMention(t, re)));
+}
+
+/**
+ * w8509: what makes `w` GPU work, which a computer with the noGpuWork setting (LothLaptop by default: its integrated GPU)
+ * never gets: game-repo work (a Unity editor), a pair run (game players), a timed run (built players), Live view, a player
+ * build (Unity) or anything that draws a window or captures one. Undefined for CPU work: FFU cargo builds and tests, headless
+ * agent work, reading.
+ */
+export function gpuWorkOf(w: Parameters<typeof buildWorkOf>[0], text = ''): string | undefined {
+  if (!w || needsOf(w) === 'game') return 'game-repo work (a game sandbox and its Unity editor)';
+  if (w.pair) return 'a pair run (game players on two computers)';
+  if (w.timedLeg || needsTimed(w as Parameters<typeof needsTimed>[0], text)) return 'timed work (a benchmark, a perf A/B or a probe, on built players)';
+  // w8539: needsTimed reads no agent work as timed (it runs no game player), but an FFU frame-time A/B renders FFU on the
+  // GPU (w8527, "frame-time A/B of the Dyson Bot", was offered lothlaptop): its own narrow words, with needsTimed's denials
+  if (isFfuWork(w, text) && ffuTimesRenderer(w, text)) return 'timed FFU work (a frame-time or frame-rate A/B, a GPU time or a timed run of the renderer)';
+  if (isFfuWork(w, text) && mentionsFfuRender(w, text)) return 'FFU rendering (an offscreen still, a capture or a clip)';
+  if (needsLive(w, text)) return 'Live view work (an editor with a window)';
+  if (needsBuild(w, text)) return 'a player build';
+  if (needsWindow(w, text)) return 'work that draws a window or captures one';
+  return undefined;
+}
+
+/**
+ * Words that name a load test (w8509): a stress, soak, saturation, burn-in or torture test, a load test (not a save or scene
+ * load's test), CPU saturation, a full-core run, a busy loop or a CPU hog. The w8509 review found "benchmark", "load runs"
+ * and a bare "load test" keeping ordinary game work (a save/load test, a BenchmarkRunner compile fix) off BEAST.
+ */
+const LOAD_WORDS: readonly RegExp[] = [
+  /\b(stress|soak|saturation|burn-?in|torture) (test|tests|testing|run|runs)\b/gi,
+  /\bload[- ](test|tests|testing)\b/gi,
+  /\bcpu[- ]saturat\w*/gi,
+  /\bfull[- ]core (load|run|runs|test)\b/gi,
+  /\b(run|runs|running|start|starts|starting|launch|launches) (a |an |the )?(\w+ )?(busy[- ]loops?|cpu hogs?|hogs?)\b/gi,
+];
+/** w8509 second review: a benchmark of non-game work (cargo bench, criterion), which no timed mark catches. */
+const BENCH_WORDS: readonly RegExp[] = [/\bcargo bench\b/gi, /\bcriterion\b/gi, /\b(run|runs|running) (the |a |an )?(\w+ )?bench(mark)?(s|es)?\b/gi];
+/** A load test word that is a save, scene or asset load's test, not a load test. */
+const NOT_LOAD_BEFORE = /\b(save|saves|saved|scene|asset|level|map|file|config|mod|world)s?\s*(\/|-|and)?\s*$/i;
+/** A load test ruled out in its own clause: "avoid", "no", "never", "without", "not", "don't". */
+const RULED_OUT_BEFORE = /\b(avoid\w*|no|never|without|not|don'?t|do not|instead of)\b[^.;:!?\n,]*$/i;
+
+function namesLoadTest(t: string | undefined, words: readonly RegExp[] = LOAD_WORDS): boolean {
+  if (!t) return false;
+  for (const re of words) {
+    for (const m of t.matchAll(re)) {
+      const before = t.slice(Math.max(0, (m.index ?? 0) - 60), m.index ?? 0);
+      if (/^load/i.test(m[0]) && NOT_LOAD_BEFORE.test(before)) continue;
+      if (RULED_OUT_BEFORE.test(before)) continue;
+      if (!affirmedMention(t.slice(Math.max(0, (m.index ?? 0) - 80), (m.index ?? 0) + m[0].length), new RegExp(re.source, 'i'))) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * w8509: what makes `w` a load test, which a computer with the noLoadTests setting (LothLaptop and BEAST by default) never
+ * gets: its title, brief, notes or the start's prompt name one (namesLoadTest). Undefined for ordinary builds and tests,
+ * and for timed runs, which noGpuWork bars (a timed run times one game player).
+ */
+export function loadWorkOf(w: Parameters<typeof buildWorkOf>[0], text = ''): string | undefined {
+  const words = [w?.title, w?.brief, ...(w?.notes ?? []).map((n) => n.text), text];
+  if (words.some((t) => namesLoadTest(t))) return 'a load, stress, soak or CPU-saturation test';
+  // a game-repo benchmark is timed work (noGpuWork); another repo's (cargo bench) pins the CPU like a load test
+  if (w?.needs !== 'game' && words.some((t) => namesLoadTest(t, BENCH_WORDS))) return 'a benchmark run (cargo bench or the like)';
+  return undefined;
+}
+
+/**
+ * w8509: the first setting of a computer's (`bars`) that bars `w`, or undefined when it may run there: noBuildWork bars
+ * build and test work (buildWorkOf), noGpuWork GPU work (gpuWorkOf), noLoadTests load tests (loadWorkOf).
+ */
+export function barredWorkOf(bars: WorkBars | undefined, w: Parameters<typeof buildWorkOf>[0], text = ''): WorkBar | undefined {
+  if (!bars) return undefined;
+  if (bars.noBuildWork) {
+    const what = buildWorkOf(w, text);
+    if (what) return { key: 'noBuildWork', why: bars.noBuildWork, what };
+  }
+  if (bars.noGpuWork) {
+    const what = gpuWorkOf(w, text);
+    if (what) return { key: 'noGpuWork', why: bars.noGpuWork, what };
+  }
+  if (bars.noLoadTests) {
+    const what = loadWorkOf(w, text);
+    if (what) return { key: 'noLoadTests', why: bars.noLoadTests, what };
+  }
+  return undefined;
+}
 
 /**
  * Why computer `id` cannot take `w` although it has room (w1944), or undefined when it can: timed work on a computer that
@@ -599,11 +760,9 @@ export function unfitWhy(w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'
     if (why) return why;
   }
   if (!f) return undefined;
-  // w8420: a computer that takes no build or test work (LothLaptop) takes read-only agent work only.
-  if (f.noBuildWork) {
-    const what = buildWorkOf(w);
-    if (what) return noBuildWorkText(id, f.noBuildWork, what);
-  }
+  // w8420, w8509: a computer's work settings (noBuildWork, noGpuWork, noLoadTests) bar the work they name.
+  const bar = barredWorkOf(f, w);
+  if (bar) return workBarText(id, bar);
   // w4621: every leg of a pair run runs a game player (or an FFU client), which a no-players computer (the m3) never runs.
   if (w.pair && f.noPlayers) return `${id} runs no game players (${f.noPlayers}), and every leg of a pair run runs one`;
   // w5965: a player from before w5297 (the 0.50 line) writes the owner's own data folder, which a fenced worker cannot

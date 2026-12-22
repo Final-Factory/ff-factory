@@ -15,8 +15,9 @@ import { checkSteps, type CheckContext } from './elevatedCheck.ts';
 import { ELEVATED_CODE } from './elevatedRoute.ts';
 import { BASELINE_FAILED_LINE, baselineStep, runElevatedSteps } from './elevatedRun.ts';
 import { AGENT_NODE } from '../../server/agentNodePin.ts';
-import { BASELINE_STEP_SRC, baselineClearCodePs, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BaselineUnreadable, baselineReadPresent, readBaselineStatus, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile, KEEP_ENFORCE_RUNNER, KEEP_STATUS_MAX_AGE_MS, enforceKeepsRunner, fetchedRunnerName, runsFromFetched } from './baselineRunner.ts';
+import { BASELINE_STEP_SRC, baselineClearCodePs, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineOldStatusWait, readOldStatusSeen, writeOldStatusSeen, type BaselineStatus, type OldStatusSeen, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BaselineUnreadable, baselineReadPresent, readBaselineStatus, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile, KEEP_ENFORCE_RUNNER, KEEP_STATUS_MAX_AGE_MS, enforceKeepsRunner, fetchedRunnerName, runsFromFetched } from './baselineRunner.ts';
 import { READ_LOG_TASK_SDDL } from './readLogTask.ts';
+import { helperHealDecision } from './helperAsks.ts';
 
 const REPO_CONF = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'deploy', 'baseline-runner.conf'), 'utf8');
 
@@ -956,4 +957,66 @@ test('w7327 (LothDesktop): the install step removes the links in the code cache 
   // review w7388 P1: as the install step calls it, only Administrators and SYSTEM are trusted, never the running account
   assert.match(baselineClearCodePs('X'), /^\$okSids = @\('S-1-5-32-544', 'S-1-5-18'\)$/m);
   assert.doesNotMatch(baselineClearCodePs('X'), /GetCurrent/);
+});
+
+test('w8941: a runner status that is old only because the PC was off for days raises no prompt; a runner that really stopped still does, once', () => {
+  const name = 'runner-0123456789ab.ps1';
+  const status = (at: string, effective = 'warn') => parseBaselineStatus(`at=${at}\nos=windows\nmachine=lothlaptop\nsha=${'a'.repeat(40)}\nlocal=warn\nrepo=warn\neffective=${effective}\nresult=x\n`);
+  const h = 3600_000;
+  // LothLaptop, 2026-12-09: its last status from 36 h before it came back online; the update ran 28 s after
+  const back = Date.parse('2026-12-09T05:23:07Z');
+  const old = status('2026-12-07T17:11:00Z');
+  const heal = (drift: string[], declined?: { at: string; why: string; items: string[] }) => helperHealDecision({ update: true, elevated: false, console: false, desktop: true, heal: 'on', drift, declined });
+  const read = (st: BaselineStatus | undefined, seen: OldStatusSeen | undefined, now: number, state: 'current' | 'stale' = 'current', local: 'warn' | 'enforce' = 'warn') => {
+    const w = baselineOldStatusWait(st, seen, now);
+    const d = baselineRunnerDrift(state, local, name, st, now, undefined, w.wait);
+    return { seen: w.seen, drift: d ? [d] : [] };
+  };
+
+  // a stale status after a long offline: unread, so no prompt
+  const first = read(old, undefined, back + 28_000);
+  assert.deepEqual(first.drift, [`baselineRunner unread old-status ${name}`]);
+  assert.equal(heal(first.drift).run, false, 'only an unread entry: no UAC prompt');
+  // the runner's missed hour runs on waking: a fresh status ends the wait and drops the record
+  const after = read(status('2026-12-09T05:24:00Z'), first.seen, back + 40 * 60_000);
+  assert.deepEqual(after, { seen: undefined, drift: [] });
+  // an enforce runner of another install with an old status may replace itself on its first hour back: waited for too
+  assert.deepEqual(read(status('2026-12-07T17:11:00Z', 'enforce'), undefined, back, 'stale', 'enforce').drift, [`baselineRunner unread old-status ${name}`]);
+  // a runner not this install's under warn is real drift, old status or not: it still prompts
+  assert.deepEqual(read(old, undefined, back, 'stale').drift, [`baselineRunner stale ${name}`]);
+  assert.equal(heal([`baselineRunner stale ${name}`]).run, true);
+
+  // a task that is really gone: the same old status 2 h after an update first found it is not-running, and prompts
+  const later = read(old, first.seen, back + 2 * h + 60_000);
+  assert.deepEqual(later.drift, [`baselineRunner not-running ${name}`]);
+  assert.equal(later.seen!.first, first.seen!.first);
+  const asked = heal(later.drift);
+  assert.equal(asked.run, true, 'a fresh read showing real drift still prompts');
+  // declined: not asked again for the same, only when something new is missing
+  const declined = { at: new Date(back + 2 * h).toISOString(), why: 'declined', items: later.drift };
+  assert.equal(heal(read(old, later.seen, back + 5 * h).drift, declined).run, false, 'a declined prompt is not repeated');
+  assert.equal(heal([...read(old, later.seen, back + 5 * h).drift, 'readLogTask missing'], declined).run, true, 'something new missing asks again');
+  // waiting, the entry is unread, so it never counts as new against a declined not-running either
+  assert.equal(heal(first.drift, declined).run, false);
+
+  // the wait starts over after a gap longer than the status limit (the PC may have been off again), and for another status
+  assert.equal(baselineOldStatusWait(old, first.seen, back + 30 * h).wait, true);
+  assert.equal(baselineOldStatusWait(old, { ...first.seen!, at: '2026-12-06T00:00:00Z' }, back + 3 * h).wait, true);
+  assert.equal(baselineOldStatusWait(old, { at: old!.at, first: 'x', last: 'y' }, back + 3 * h).wait, true, 'an unreadable record waits');
+  assert.equal(baselineOldStatusWait(old, { at: old!.at, first: new Date(back + 9 * h).toISOString(), last: new Date(back).toISOString() }, back + 3 * h).wait, true, 'a first sight ahead of the clock is not believed');
+  assert.deepEqual(baselineOldStatusWait(undefined, first.seen, back), { wait: false, seen: undefined }, 'no status yet: nothing to wait for (and no drift)');
+  // without the wait (an elevated or console update reads the same way as before), the old status is not-running as before
+  assert.equal(baselineRunnerDrift('current', 'warn', name, old, back), `baselineRunner not-running ${name}`);
+
+  // the record round-trips through the root, and an absent one is removed
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w8941-'));
+  try {
+    assert.equal(readOldStatusSeen(root), undefined);
+    writeOldStatusSeen(root, first.seen);
+    assert.deepEqual(readOldStatusSeen(root), first.seen);
+    writeOldStatusSeen(root, undefined);
+    assert.equal(readOldStatusSeen(root), undefined);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

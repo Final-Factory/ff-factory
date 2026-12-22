@@ -22,6 +22,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { sameHost } from './hostWatch.ts';
+import { ensureOwnDir } from './ownDir.ts';
 import type { Proc } from './unity.ts';
 import type { ProcEnv } from './leftovers.ts';
 
@@ -31,6 +33,10 @@ export const MAX_LIFE_MS = 3 * 60 * 60_000;
 export const SLACK_MS = 3_000;
 /** Files of sessions not written for this long are removed by the daemon. */
 export const KEEP_MS = 7 * 24 * 60 * 60_000;
+/** Cap on cached verified leaders per session so one rogue slot cannot evict peers' verified leaders. */
+export const MAX_VERIFIED_PER_SESSION = 2_000;
+/** Global cap on cached verified leaders in ShellGroupTracker so a long-running daemon stays bounded. */
+const MAX_VERIFIED = 20_000;
 
 export interface ShellGroup {
   /** The shell's pid, which is its process group's id. */
@@ -39,6 +45,52 @@ export interface ShellGroup {
   start: number;
   end?: number;
   env: ProcEnv;
+}
+
+/**
+ * w9136: a session's known live agent host on this daemon. Used to verify that a shell-group record's
+ * leader actually descends (by parent pid) from that session's own agent host before the daemon trusts it.
+ */
+export interface KnownSessionHost {
+  session: string;
+  pid: number;
+  /** When the agent host started (ms since epoch), if known; guards against PID reuse of the host pid. */
+  startedAt?: number;
+  /** The sandbox this session runs in, if any. */
+  sandbox?: string;
+}
+
+export interface ReadShellGroupsOptions {
+  /** Only read this session's file (`<session>.tsv`). */
+  session?: string;
+  /** Current time in ms (for pruning). */
+  now?: number;
+  /** Remove `.tsv` files older than KEEP_MS. */
+  prune?: boolean;
+  /**
+   * w9136: under `slot_fence` on, do not read the shared top folder `shell-groups/` — only per-sandbox
+   * subfolders `shell-groups/<sandbox>/`.
+   */
+  skipTop?: boolean;
+  /**
+   * w9136: when set, a file in `shell-groups/<sandbox>/<session>.tsv` is accepted only when this returns
+   * true (the daemon knows `session` runs there, or already verified a leader for it there).
+   */
+  allowSession?: (sandbox: string, session: string) => boolean;
+}
+
+export interface WithShellGroupsOptions {
+  /**
+   * w9136: accept a record only when its leader descends (by parent pid) from that session's known agent
+   * host, recording verified leaders in `tracker` so later checks still hold if the leader becomes orphaned.
+   */
+  verify?: {
+    tracker: ShellGroupTracker;
+    hosts: KnownSessionHost[];
+    /** Full process list (including spared agent hosts and their live subtrees). Defaults to `procs`. */
+    allProcs?: Proc[];
+    now?: number;
+  };
 }
 
 export const shellGroupsDir = (slots: string) => path.join(slots, 'shell-groups');
@@ -82,17 +134,29 @@ export function zshenvText(groupsDir: string): string {
 /** For a program that reads $ZDOTDIR/.zshrc itself: the person's own file. */
 const stubText = (name: string) => `# FF Factory (w5401): the person's own ${name}.\n[[ -r \${FF_ZDOTDIR_WAS:-$HOME}/${name} ]] && source \${FF_ZDOTDIR_WAS:-$HOME}/${name}\n`;
 
-/** Writes <slots>/zsh and makes <slots>/shell-groups (the daemon, at start, on a Mac). */
+/**
+ * Writes <slots>/zsh and makes <slots>/shell-groups (the daemon, at start, on a Mac). Review w9115 R2 (w5616): a link or a
+ * file a slot planted at either (every slot could write the mailbox before the slot fence was on) is replaced, not followed
+ * (ownDir.ts ensureOwnDir), so `.zshenv`, which every agent's zsh sources, is never written into a folder a slot holds; a
+ * planted `.tmp` is removed and the temp made new (`wx`), and a link at a file's own name is replaced by the rename.
+ * Review w9118 R2′: what a slot planted inside `zsh` goes too. Every entry but the five files is removed (a `.zshenv.zwc`,
+ * which zsh loads in place of `.zshenv` when it is newer), and each file is written new and renamed in every time, never
+ * kept for equal text: a hard link to a file in the slot's own folder would keep its text equal until `on`, then change.
+ */
 export function installShellGroups(slots: string): void {
   const z = shellZdotdir(slots);
   const g = shellGroupsDir(slots);
-  fs.mkdirSync(z, { recursive: true });
-  fs.mkdirSync(g, { recursive: true });
+  fs.mkdirSync(slots, { recursive: true });
+  ensureOwnDir(z);
+  ensureOwnDir(g);
   const files: [string, string][] = [['.zshenv', zshenvText(g)], ...['.zprofile', '.zshrc', '.zlogin', '.zlogout'].map((n): [string, string] => [n, stubText(n)])];
+  const keep = new Set(files.map(([n]) => n));
+  // rmSync removes a link, never what it leads to.
+  for (const n of fs.readdirSync(z)) if (!keep.has(n)) fs.rmSync(path.join(z, n), { force: true, recursive: true });
   for (const [name, text] of files) {
     const f = path.join(z, name);
-    if (fs.existsSync(f) && fs.readFileSync(f, 'utf8') === text) continue;
-    fs.writeFileSync(`${f}.tmp`, text);
+    fs.rmSync(`${f}.tmp`, { force: true, recursive: true });
+    fs.writeFileSync(`${f}.tmp`, text, { flag: 'wx' });
     fs.renameSync(`${f}.tmp`, f);
   }
 }
@@ -138,18 +202,23 @@ export function parseShellGroups(text: string): ShellGroup[] {
  * The shells in the groups folder: one session's file, or every file (the daemon, which also drops old ones). w5616: the top
  * folder (workers before the per-slot folders, and shells with no sandbox) and each sandbox's subfolder (shellGroupsSlotDir);
  * a session that moved between sandboxes has shells in several, and all are returned.
+ * w9136: under `slot_fence` on (`skipTop: true`), the shared top folder is not read; in a sandbox subfolder
+ * (`shell-groups/<sandbox>`), each record must name that exact sandbox, and when `allowSession` is set only sessions the
+ * daemon knows run (or already verified) there are accepted.
  */
-export function readShellGroups(dir: string, o: { session?: string; now?: number; prune?: boolean } = {}): ShellGroup[] {
-  const dirs = [dir];
+export function readShellGroups(dir: string, o: ReadShellGroupsOptions = {}): ShellGroup[] {
+  const dirs: { dir: string; sandbox?: string }[] = o.skipTop ? [] : [{ dir }];
   try {
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (e.isDirectory() && validSandbox(e.name)) dirs.push(path.join(dir, e.name));
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.isDirectory() && validSandbox(e.name)) dirs.push({ dir: path.join(dir, e.name), sandbox: e.name });
+    }
   } catch {
     // no folder: nothing to read
   }
-  return dirs.flatMap((d) => readShellGroupsIn(d, o));
+  return dirs.flatMap((d) => readShellGroupsIn(d.dir, o, d.sandbox));
 }
 
-function readShellGroupsIn(dir: string, o: { session?: string; now?: number; prune?: boolean }): ShellGroup[] {
+function readShellGroupsIn(dir: string, o: ReadShellGroupsOptions, folderSandbox?: string): ShellGroup[] {
   let names: string[];
   try {
     names = o.session ? (SESSION.test(o.session) ? [`${o.session}.tsv`] : []) : fs.readdirSync(dir).filter((n) => n.endsWith('.tsv'));
@@ -160,17 +229,176 @@ function readShellGroupsIn(dir: string, o: { session?: string; now?: number; pru
   const out: ShellGroup[] = [];
   for (const n of names) {
     const f = path.join(dir, n);
+    const fileSession = n.slice(0, -4);
     try {
-      if (o.prune && now - fs.statSync(f).mtimeMs > KEEP_MS) {
+      const st = fs.lstatSync(f);
+      if (o.prune && now - st.mtimeMs > KEEP_MS) {
         fs.rmSync(f, { force: true });
         continue;
       }
-      out.push(...parseShellGroups(fs.readFileSync(f, 'utf8')).filter((g) => g.env.session === n.slice(0, -4)));
+      if (!st.isFile()) continue;
+      if (folderSandbox && o.allowSession && !o.allowSession(folderSandbox, fileSession)) continue;
+      out.push(
+        ...parseShellGroups(fs.readFileSync(f, 'utf8')).filter(
+          (g) => g.env.session === fileSession && (!folderSandbox || g.env.sandbox === folderSandbox),
+        ),
+      );
     } catch {
       // gone or unreadable: no shells from it
     }
   }
   return out;
+}
+
+/**
+ * The ppid chain `[leaderPid, ..., hostPid]` when `leaderPid` strictly descends from `hostPid`, else undefined.
+ * Pure in-memory walk with cycle protection; caller checks start times to guard against PID reuse.
+ */
+function ancestryChain(leaderPid: number, hostPid: number, byPid: Map<number, Proc>): number[] | undefined {
+  if (leaderPid === hostPid || leaderPid <= 1 || hostPid <= 1) return undefined;
+  const chain = [leaderPid];
+  const seen = new Set<number>([leaderPid]);
+  let cur = byPid.get(leaderPid);
+  while (cur && cur.ppid > 1 && cur.ppid !== cur.pid) {
+    const parent = byPid.get(cur.ppid);
+    if (!parent || seen.has(parent.pid)) return undefined;
+    chain.push(parent.pid);
+    if (parent.pid === hostPid) return chain;
+    seen.add(parent.pid);
+    cur = parent;
+  }
+  return undefined;
+}
+
+interface VerifiedLeader {
+  session: string;
+  sandbox?: string;
+  leader: number;
+  /** Observed process start time (ms since epoch) of `leader` when verified. */
+  born: number;
+  verifiedAt: number;
+}
+
+const verifiedKey = (session: string, sandbox: string | undefined, leader: number) => `${session}\0${sandbox ?? ''}\0${leader}`;
+
+/**
+ * w9136: remembers shell-group leaders whose ancestry from their session's known agent host was verified while
+ * both were alive. Once recorded, later checks still accept the leader after the host exits (orphanhood) or the
+ * leader itself exits leaving orphaned children in its process group. Unverified records (forged leaders outside
+ * the session's tree, or dead leaders never seen under the host) are ignored.
+ */
+export class ShellGroupTracker {
+  private readonly verified = new Map<string, VerifiedLeader>();
+  private readonly bySession = new Map<string, Set<string>>();
+
+  private removeKey(k: string): void {
+    const v = this.verified.get(k);
+    if (!v) return;
+    this.verified.delete(k);
+    const s = this.bySession.get(v.session);
+    if (s) {
+      s.delete(k);
+      if (!s.size) this.bySession.delete(v.session);
+    }
+  }
+
+  /** True if at least one leader was already verified for `(sandbox, session)`. */
+  hasVerified(sandbox: string, session: string): boolean {
+    const keys = this.bySession.get(session);
+    if (!keys) return false;
+    for (const k of keys) {
+      if (this.verified.get(k)?.sandbox === sandbox) return true;
+    }
+    return false;
+  }
+
+  /** Number of currently remembered verified leaders (for diagnostics/tests). */
+  get size(): number {
+    return this.verified.size;
+  }
+
+  /** PIDs that need start times (`inspect`) to verify unverified records whose leader descends from its session's host. */
+  pidsToVerify(groups: ShellGroup[], procs: Proc[], hosts: KnownSessionHost[]): number[] {
+    if (!groups.length || !hosts.length) return [];
+    const hostBySession = new Map(hosts.map((h) => [h.session, h]));
+    const byPid = new Map(procs.map((p) => [p.pid, p]));
+    const out = new Set<number>();
+    for (const g of groups) {
+      const session = g.env.session;
+      if (!session) continue;
+      const existing = this.verified.get(verifiedKey(session, g.env.sandbox, g.leader));
+      if (existing && Math.abs(existing.born - g.start) <= SLACK_MS) continue;
+      const host = hostBySession.get(session);
+      if (!host || (host.sandbox && g.env.sandbox !== host.sandbox)) continue;
+      const chain = ancestryChain(g.leader, host.pid, byPid);
+      if (!chain) continue;
+      for (const pid of chain) out.add(pid);
+    }
+    return [...out];
+  }
+
+  /**
+   * Filter `groups` to those verified now (leader alive, descending by ppid from `session`'s known agent host,
+   * with consistent start times) or already verified on an earlier look.
+   */
+  verify(groups: ShellGroup[], procs: Proc[], hosts: KnownSessionHost[], born: (pid: number) => number | undefined, now = Date.now()): ShellGroup[] {
+    for (const [k, v] of this.verified) {
+      if (now - v.verifiedAt > KEEP_MS) this.removeKey(k);
+    }
+    if (!groups.length) return [];
+    const hostBySession = new Map(hosts.map((h) => [h.session, h]));
+    const byPid = new Map(procs.map((p) => [p.pid, p]));
+    const accepted: ShellGroup[] = [];
+    for (const g of groups) {
+      const session = g.env.session;
+      if (!session) continue;
+      const key = verifiedKey(session, g.env.sandbox, g.leader);
+      const existing = this.verified.get(key);
+      if (existing && Math.abs(existing.born - g.start) <= SLACK_MS) {
+        accepted.push(g);
+        continue;
+      }
+      const host = hostBySession.get(session);
+      if (!host || (host.sandbox && g.env.sandbox !== host.sandbox)) continue;
+      const chain = ancestryChain(g.leader, host.pid, byPid);
+      if (!chain) continue;
+      const lb = born(g.leader);
+      if (lb === undefined || Math.abs(lb - g.start) > SLACK_MS) continue;
+      const hb = born(host.pid);
+      if (hb === undefined) continue;
+      if (host.startedAt !== undefined && !sameHost(host.startedAt, hb)) continue;
+      if (lb < hb - SLACK_MS) continue;
+      let orderOk = true;
+      for (let i = 0; i < chain.length - 1; i++) {
+        const cb = born(chain[i]!);
+        const pb = born(chain[i + 1]!);
+        if (cb === undefined || pb === undefined || pb > cb + SLACK_MS) {
+          orderOk = false;
+          break;
+        }
+      }
+      if (!orderOk) continue;
+      this.removeKey(key);
+      const sessionKeys = this.bySession.get(session) ?? new Set<string>();
+      if (sessionKeys.size >= MAX_VERIFIED_PER_SESSION) {
+        this.removeKey(sessionKeys.values().next().value!);
+      }
+      this.verified.set(key, {
+        session,
+        ...(g.env.sandbox ? { sandbox: g.env.sandbox } : {}),
+        leader: g.leader,
+        born: lb,
+        verifiedAt: now,
+      });
+      sessionKeys.add(key);
+      this.bySession.set(session, sessionKeys);
+      if (this.verified.size > MAX_VERIFIED) {
+        this.removeKey(this.verified.keys().next().value!);
+      }
+      accepted.push(g);
+    }
+    return accepted;
+  }
 }
 
 const hasSession = (e: ProcEnv | undefined) => !!e?.session || !!e?.person || !!e?.run;
@@ -204,7 +432,7 @@ export function groupOwners(procs: Proc[], env: Map<number, ProcEnv>, born: (pid
       if (lb !== undefined) hit = recs.find((g) => Math.abs(lb - g.start) <= SLACK_MS);
     } else {
       const b = born(p.pid);
-      if (b !== undefined) hit = recs.find((g) => b >= g.start - SLACK_MS && b <= (g.end ?? g.start + MAX_LIFE_MS) + SLACK_MS);
+      if (b !== undefined) hit = recs.find((g) => b >= g.start - SLACK_MS && b <= Math.min(g.end ?? g.start + MAX_LIFE_MS, g.start + MAX_LIFE_MS) + SLACK_MS);
     }
     if (hit) out.set(p.pid, hit.env);
   }
@@ -225,13 +453,32 @@ export function groupOwners(procs: Proc[], env: Map<number, ProcEnv>, born: (pid
 }
 
 /** The environments with the records' sessions filled in where none shows (a new map; the given one is not changed). */
-export async function withShellGroups(procs: Proc[], env: Map<number, ProcEnv>, groups: ShellGroup[], inspect: (pids: number[]) => Promise<{ pid: number; startedAt?: number }[]>): Promise<Map<number, ProcEnv>> {
+export async function withShellGroups(
+  procs: Proc[],
+  env: Map<number, ProcEnv>,
+  groups: ShellGroup[],
+  inspect: (pids: number[]) => Promise<{ pid: number; startedAt?: number }[]>,
+  o: WithShellGroupsOptions = {},
+): Promise<Map<number, ProcEnv>> {
   if (!groups.length) return env;
-  const cands = groupCandidates(procs, env, groups);
+  const born = new Map<number, number>();
+  const inspectMore = async (pids: number[]) => {
+    const need = pids.filter((pid) => !born.has(pid));
+    if (!need.length) return;
+    const facts = await inspect(need).catch(() => []);
+    for (const f of facts) if (f.startedAt !== undefined) born.set(f.pid, f.startedAt);
+  };
+  let active = groups;
+  if (o.verify) {
+    const allProcs = o.verify.allProcs ?? procs;
+    await inspectMore(o.verify.tracker.pidsToVerify(groups, allProcs, o.verify.hosts));
+    active = o.verify.tracker.verify(groups, allProcs, o.verify.hosts, (pid) => born.get(pid), o.verify.now);
+    if (!active.length) return env;
+  }
+  const cands = groupCandidates(procs, env, active);
   if (!cands.length) return env;
-  const facts = await inspect(cands).catch(() => []);
-  const born = new Map(facts.filter((f) => f.startedAt !== undefined).map((f) => [f.pid, f.startedAt!]));
-  const owners = groupOwners(procs, env, (pid) => born.get(pid), groups);
+  await inspectMore(cands);
+  const owners = groupOwners(procs, env, (pid) => born.get(pid), active);
   if (!owners.size) return env;
   const merged = new Map(env);
   for (const [pid, e] of owners) merged.set(pid, { ...(env.get(pid) ?? {}), ...e });

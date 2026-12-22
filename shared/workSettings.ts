@@ -1,0 +1,132 @@
+// w8509: the per-machine work settings (noBuildWork, noLoadTests, noGpuWork). No imports: light modules
+// (server/machinePin.ts, on CI's identity check without node_modules) read it.
+
+/**
+ * The three work settings a machine may carry (w8509, lothsahn: "We should have a no build work setting per worker, and you
+ * should be able to control all 3 settings you just mentioned, so you can adjust load on machines dynamically as things
+ * change"). Each steers only new work: placement, the capacity lines, timed_place and timed_run, the ffu move offers, a room
+ * or away move, start_agent and the pins read them on their next decision; a running worker is never ended by a change.
+ * - noBuildWork: no build or test work at all (w8420's rule): only read-only agent work goes there.
+ * - noLoadTests: no load, stress, soak or CPU-saturation test (a timed run times one game player: GPU work, not a load test).
+ * - noGpuWork: nothing that runs on its GPU: no Unity editor (game-repo work, Live view), no game player or pair-run leg, no
+ *   player build, no window or GPU capture, no timed run (a timed leg runs built players). CPU builds and tests, FFU cargo
+ *   work and headless agent work still go there.
+ */
+export const WORK_SETTINGS = ['noBuildWork', 'noLoadTests', 'noGpuWork'] as const;
+export type WorkSettingKey = (typeof WORK_SETTINGS)[number];
+
+/** One setting as a person's orchestrator or the dispatcher set it (machine_settings): on or off, why, who, when. */
+export interface WorkSettingEntry {
+  on: boolean;
+  why: string;
+  by: string;
+  at: string;
+}
+export type WorkSettingsRecord = Partial<Record<WorkSettingKey, WorkSettingEntry>>;
+
+/** The three reasons in force on a machine, each undefined when that setting is off. */
+export type WorkBars = Partial<Record<WorkSettingKey, string>>;
+
+/**
+ * The defaults, used for a setting nobody has set on that machine (Machine.workSettings has no entry for it): in place from
+ * the deploy with nobody setting them by hand, and changed at runtime with machine_settings, whose entry then wins (an "off"
+ * entry turns a default off). LothLaptop: lothsahn, w8509: "lothLaptop can do build and test work. It just can't run load
+ * tests or stuff on its integrated GPU" (it shut off, overheated, at 08:51Z on 2026-12-05 under four ffu runners and a game
+ * worker, w8420). BEAST: lothsahn, w8509: "Avoid load tests on beast as it has a failing CPU".
+ */
+export const WORK_SETTING_DEFAULTS: Record<string, WorkBars> = {
+  lothlaptop: {
+    noLoadTests: 'lothsahn (w8509): "lothLaptop can do build and test work. It just can\'t run load tests or stuff on its integrated GPU"',
+    noGpuWork: 'lothsahn (w8509): "lothLaptop can do build and test work. It just can\'t run load tests or stuff on its integrated GPU"',
+  },
+  beast: {
+    noLoadTests: 'lothsahn (w8509): "Avoid load tests on beast as it has a failing CPU"',
+  },
+};
+
+let source: ((id: string) => WorkSettingsRecord | undefined) | undefined;
+
+/** Where the machines' own entries are read from (server/machines.ts MachineManager sets it to its store). */
+export function setWorkSettingsSource(fn: ((id: string) => WorkSettingsRecord | undefined) | undefined): void {
+  source = fn;
+}
+
+const idOf = (m: { id: string } | string | undefined) => (typeof m === 'string' ? m : m?.id)?.toLowerCase();
+
+/** Why setting `key` is on for machine `m` (its own entry, else the default), or undefined when it is off. */
+export function workSettingOf(m: { id: string } | string | undefined, key: WorkSettingKey): string | undefined {
+  const id = idOf(m);
+  if (!id) return undefined;
+  const e = source?.(id)?.[key];
+  if (e) return e.on ? `${e.why.trim() || 'no reason given'} (set by ${e.by}, ${e.at.slice(0, 10)}; w8509)` : undefined;
+  return Object.hasOwn(WORK_SETTING_DEFAULTS, id) ? WORK_SETTING_DEFAULTS[id]![key] : undefined;
+}
+
+/** Every setting in force on machine `m`. */
+export function workBarsOf(m: { id: string } | string | undefined): WorkBars {
+  const out: WorkBars = {};
+  for (const k of WORK_SETTINGS) {
+    const why = workSettingOf(m, k);
+    if (why) out[k] = why;
+  }
+  return out;
+}
+
+/** Why a machine takes no build or test work (w8420, now the noBuildWork setting), or undefined when it takes it. */
+export const noBuildWorkOf = (m: { id: string } | string | undefined) => workSettingOf(m, 'noBuildWork');
+/** Why a machine takes no load tests (w8509), or undefined. */
+export const noLoadTestsOf = (m: { id: string } | string | undefined) => workSettingOf(m, 'noLoadTests');
+/** Why a machine takes no GPU work (w8509), or undefined. */
+export const noGpuWorkOf = (m: { id: string } | string | undefined) => workSettingOf(m, 'noGpuWork');
+
+/** What a kind of work is, for the checks that have no request to read (an editor start, a pair leg, a timed run, an ffu slot). */
+export type WorkKind = 'game' | 'editor' | 'players' | 'timed' | 'ffu';
+const KIND_WHAT: Record<WorkKind, string> = {
+  game: 'game-repo work (a game sandbox and its Unity editor)',
+  editor: 'a Unity editor (a compile and a window)',
+  players: 'a pair run (game players on two computers)',
+  timed: 'timed work (a benchmark, a perf A/B or a probe)',
+  ffu: 'FFU work (an ffu build slot, cargo builds and tests)',
+};
+/** The settings that bar each kind. */
+const KIND_BARRED_BY: Record<WorkKind, readonly WorkSettingKey[]> = {
+  game: ['noBuildWork', 'noGpuWork'],
+  editor: ['noBuildWork', 'noGpuWork'],
+  players: ['noBuildWork', 'noGpuWork'],
+  // w8509 review: a timed run times one game player (GPU work); it is no load test, so BEAST (noLoadTests) keeps them.
+  timed: ['noBuildWork', 'noGpuWork'],
+  ffu: ['noBuildWork'],
+};
+
+/** A setting that bars some work on a machine: which, why it is on, and what the work is. */
+export interface WorkBar {
+  key: WorkSettingKey;
+  why: string;
+  what: string;
+}
+
+/** Whether machine `m` may take `kind` of work: the first setting that bars it, or undefined. */
+export function kindBarOf(m: { id: string } | string | undefined, kind: WorkKind, what = KIND_WHAT[kind]): WorkBar | undefined {
+  for (const key of KIND_BARRED_BY[kind]) {
+    const why = workSettingOf(m, key);
+    if (why) return { key, why, what };
+  }
+  return undefined;
+}
+
+const SETTING_SAYS: Record<WorkSettingKey, string> = {
+  noBuildWork: 'takes no build or test work',
+  noLoadTests: 'takes no load tests',
+  noGpuWork: 'takes no GPU work',
+};
+const SETTING_ALLOWS: Record<WorkSettingKey, string> = {
+  noBuildWork: 'only read-only agent work goes there',
+  noLoadTests: 'CPU builds and tests still go there',
+  noGpuWork: 'CPU builds and tests, FFU cargo work and headless agent work still go there',
+};
+
+/** What a setting says in a line ("takes no GPU work"). */
+export const settingSays = (key: WorkSettingKey) => SETTING_SAYS[key];
+
+/** The one refusal line for work a machine's setting bars (w8420, w8509). */
+export const workBarText = (id: string, b: WorkBar) => `${id} ${SETTING_SAYS[b.key]} (${b.key}: ${b.why}), and this is ${b.what}: ${SETTING_ALLOWS[b.key]}`;

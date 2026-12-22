@@ -1,23 +1,48 @@
-import { useSyncExternalStore } from 'react';
+import { useContext, useSyncExternalStore } from 'react';
 import type { AppState, ServerEvent, SessionInfo, TranscriptEvent } from '../../shared/types';
-import { api, connectSocket, setUnauthorizedHandler, UnauthorizedError, type WsStatus } from './api';
+import { api, connectSocket, setNoAccessHandler, setProjectDownHandler, setUnauthorizedHandler, UnauthorizedError, type Me, type ProjectTab, type WsStatus } from './api';
 import { noteServedBuild } from './freshness';
 import { initNotifications, onNotice } from './notify';
-import { noteMachineStats } from './util';
+import { forgetPortalUrls, rememberPortalUrls, warmOfflineShell } from './altUrl';
+import { noteMachineStats, PageBaseContext, setKeptHash } from './util';
 import { SOCKET_FAILURE_CHECK_MS, SOCKET_STATE_REFRESH_MS } from '../../shared/socketPolicy';
 import { sessionsHave } from '../../shared/pageSessions';
+import { tabsWithWaiting } from '../../shared/waiting';
+import { afterLogin } from '../../shared/afterLogin';
+import { setMasterOpen } from './master';
+import { isPortalHash } from '../../shared/ledgerScope';
+import { readTabsCopy, TABS_COPY_KEY, tabsCopy } from '../../shared/tabsCopy';
 import { partsHave } from '../../shared/pageParts';
-import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot } from '../../shared/pageCache';
+import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot, type PageCacheRecord } from '../../shared/pageCache';
 import { BUILD_META } from '../../shared/freshness';
-import { clearPageCache, readPageCache, writePageCache } from './pageCache';
+import { clearPageCache, forgetPageCaches, readPageCache, writePageCache } from './pageCache';
+import { BASE, baseOf, keyProject, onBaseChange, PAGE_PATH, PROJECT, SCOPED_NAMES, setBase } from './base';
 
 /** w6763: when this script began, in ms since the page began loading (the ready report says it). */
 const SCRIPT_AT = performance.now();
+/** When this project's page began: the script's start, or the tab switch that opened it (w8913), for the ready report. */
+let scriptAt = SCRIPT_AT;
 
-export type AuthState = 'unknown' | 'needed' | 'ok';
+/**
+ * elsewhere (w8913): signed in, but with no grant to this page's project; the page lists the projects it may enter.
+ * down (w8913): a cell's page whose project does not answer (not running); the page says so and keeps trying.
+ */
+export type AuthState = 'unknown' | 'needed' | 'ok' | 'elsewhere' | 'down';
 
 export interface StoreState {
   auth: AuthState;
+  /** w8913: 'down' because the project's cell is still taking this login in (the hub's GETTING_READY), not because it is off. */
+  opening?: boolean;
+  /** w8913: who this login is, when the page is 'elsewhere' (its projects). */
+  me?: Me;
+  /** w8913: the projects this login can open (the tab bar, two or more), from the hub's /api/projects. */
+  tabs?: ProjectTab[];
+  /** w8913 S2c: this login is the portal's admin (the tab bar's "+"). */
+  tabsAdmin?: boolean;
+  /** w8937: the login manages the portal itself (the All projects view's Settings): the admin or an owner of the hub's project. */
+  tabsPortal?: boolean;
+  /** w8946: what /api/projects reports as `current` ('portal' on a portal-only hub, else the hub's built-in project id). */
+  tabsCurrent?: string;
   app: AppState | null;
   /** w6763: `app` is the copy saved at this time (Date.now()), drawn while the first live state is on its way; null once live. */
   shell: number | null;
@@ -60,6 +85,8 @@ export interface StoreState {
   answered: Record<string, AnsweredCard>;
   /** w6825: the Waiting on you list's open card (an OnYouItem key); null opens the first one not yet answered. */
   waitOpen: string | null;
+  /** w9956: how many times a card was asked for, so asking again for the open one still brings it into view and flashes it. */
+  waitOpenN: number;
 }
 
 export interface AnsweredCard {
@@ -74,6 +101,8 @@ export interface ReplyTarget {
   seq: number;
   from: string;
   excerpt: string;
+  /** Which chat of a composer target it is in (w8929: the All projects chat's project id). */
+  key?: string;
   /** Bumped by every Reply press, so the composer takes the focus again. */
   n: number;
 }
@@ -112,6 +141,7 @@ let state: StoreState = {
   sessionLookups: {},
   answered: {},
   waitOpen: null,
+  waitOpenN: 0,
 };
 
 const listeners = new Set<() => void>();
@@ -182,8 +212,11 @@ function subscribe(l: () => void) {
 /** Outside React (voice mode watches for a turn's reply): called after every change. */
 export const subscribeStore = subscribe;
 
+export { PageBaseContext };
+
 export function useStore<T>(selector: (s: StoreState) => T): T {
-  return useSyncExternalStore(subscribe, () => selector(state));
+  const base = useContext(PageBaseContext);
+  return useSyncExternalStore(subscribe, () => selector(base === undefined || base === BASE ? state : (keptLive.get(base)?.state ?? state)));
 }
 
 const indexes = new WeakMap<SessionInfo[], Map<string, SessionInfo>>();
@@ -275,6 +308,9 @@ function applyEvent(ev: ServerEvent) {
       return;
     case 'accounts':
       set((s) => (s.app ? { app: { ...s.app, accounts: ev.accounts } } : {}));
+      return;
+    case 'antigravity':
+      set((s) => (s.app ? { app: { ...s.app, antigravity: ev.antigravity } } : {}));
       return;
     case 'machine_stats':
       set((s) => {
@@ -387,33 +423,40 @@ export const RELOAD_RETRY_MS = [2_000, 5_000, 10_000];
  * again before saying so (a reconnect's reload, w7545); the red toast comes only if the last try fails too.
  */
 export async function loadTranscript(sessionId: string, retryMs: readonly number[] = []) {
+  const my = epoch;
   for (let i = 0; ; i++) {
     try {
       const events = await api.events(sessionId, 500);
+      // w8989: the page moved to another project meanwhile: these are the other project's events.
+      if (my !== epoch) return;
       set((s) => ({
         transcripts: { ...s.transcripts, [sessionId]: mergeEvents(s.transcripts[sessionId], events) },
         loaded: { ...s.loaded, [sessionId]: true },
       }));
       return;
     } catch (e) {
-      if (e instanceof UnauthorizedError) return;
+      if (e instanceof UnauthorizedError || my !== epoch) return;
       // A chat closed meanwhile no longer needs it.
       if (i >= retryMs.length || !openSessions.has(sessionId)) {
         if (openSessions.has(sessionId) || !retryMs.length) toastError(e);
         return;
       }
       await new Promise((r) => setTimeout(r, retryMs[i]));
-      if (!openSessions.has(sessionId)) return;
+      if (my !== epoch || !openSessions.has(sessionId)) return;
     }
   }
 }
 
 export function openSession(sessionId: string): () => void {
+  // w8989: a chat closed after its page's project was left (its page hidden or gone) was counted with that project's.
+  const my = epoch;
   openSessions.set(sessionId, (openSessions.get(sessionId) ?? 0) + 1);
   const i = closedSessions.indexOf(sessionId);
   if (i !== -1) closedSessions.splice(i, 1);
   if (!state.loaded[sessionId]) void loadTranscript(sessionId);
+  else if (staleChats.delete(sessionId)) void loadTranscript(sessionId, RELOAD_RETRY_MS);
   return () => {
+    if (my !== epoch) return;
     const n = (openSessions.get(sessionId) ?? 1) - 1;
     if (n > 0) return void openSessions.set(sessionId, n);
     openSessions.delete(sessionId);
@@ -453,8 +496,8 @@ function startSocket() {
     },
     have: (gapMs) => sessionsHave(state.app ?? undefined, gapMs),
     parts: () => partsHave(state.app),
-    boot: () => (pageBoot ? bootQuery(pageBoot) : undefined),
-    timing: () => ({ script: SCRIPT_AT, ...(shellDrawnAt !== undefined ? { shell: shellDrawnAt } : {}) }),
+    boot: () => (pageBoot ? bootQuery(pageBoot, PROJECT) : undefined),
+    timing: () => ({ script: scriptAt, ...(shellDrawnAt !== undefined ? { shell: shellDrawnAt } : {}) }),
     onFailure: async () => {
       try {
         // Bounded: a path that hangs (w5318) must not hold the next attempt. w6336: a page whose state is fresh only asks
@@ -464,7 +507,11 @@ function startSocket() {
         // w7545: the whole state no longer holds the next attempt: over a slow path it took seconds (836 KB on
         // 2026-12-01) before the page even tried again. It is fetched beside the attempts; a 401 still signs the page
         // out (the unauthorized handler stops the socket). A state the socket delivered meanwhile is newer: it stays.
-        if (state.app && Date.now() - stateAt < SOCKET_STATE_REFRESH_MS) await api.me(SOCKET_FAILURE_CHECK_MS);
+        if (state.app && Date.now() - stateAt < SOCKET_STATE_REFRESH_MS) {
+          // w8913: signed in, but no longer in this project (its grant was taken away): the page shows its projects.
+          const me = await api.me(SOCKET_FAILURE_CHECK_MS);
+          if (me.username && !me.role) noAccess(me);
+        }
         else if (!state.app) gotState(await api.state(SOCKET_FAILURE_CHECK_MS));
         else if (!failureFetch) {
           const began = stateAt;
@@ -493,16 +540,203 @@ function stopSocket() {
 
 setUnauthorizedHandler(() => {
   stopSocket();
-  forgetPageCache();
-  set({ auth: 'needed', shell: null });
+  forgetPageCache(true);
+  // w8938: the login is gone, and so is its tab bar: whoever signs in next is asked for theirs.
+  forgetTabs();
+  forgetPortalUrls();
+  set({ auth: 'needed', shell: null, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined });
 });
+
+// w8913: a good login with no grant to this project (removed while the page was open, or never given): no socket, no state;
+// the page shows the projects it may enter. The socket's refusals carry no reason, so the first refused request decides.
+function noAccess(me?: Me) {
+  // w8946: on a portal-only hub, a non-portal multi-project login at `/` opens All projects directly without showing NoAccess.
+  if (state.tabsCurrent === 'portal' && BASE === '' && !state.tabsPortal && (state.tabs?.length ?? 0) >= 2) {
+    stopSocket();
+    setMasterOpen(true);
+    set({ auth: 'ok', app: null, shell: null });
+    return;
+  }
+  if (state.auth === 'elsewhere') return;
+  stopSocket();
+  forgetPageCache();
+  set({ auth: 'elsewhere', app: null, shell: null, transcripts: {}, loaded: {}, streaming: {}, ...(me ? { me } : {}) });
+  // On a cell's page the hub says who this is: the cell refused, or has no such project (w8913).
+  if (!me) void (BASE ? api.hubMe() : api.me()).then((m) => set({ me: m }), () => {});
+  loadTabs();
+}
+setNoAccessHandler(() => noAccess());
+
+// w8913: a cell's page whose project does not answer (not running, or no way to it yet). A page already showing its
+// project keeps it, as on any lost connection; one with nothing to show says so. The socket keeps trying either way, and
+// the project's first state opens the page.
+setProjectDownHandler((opening) => {
+  if (state.auth === 'down' && state.opening !== opening && !state.app) set({ opening });
+  if (state.auth === 'needed' || state.auth === 'elsewhere' || state.auth === 'down' || (state.app && state.shell === null)) return;
+  set({ auth: 'down', opening, app: null, shell: null });
+  loadTabs();
+});
+
+// ---------- the tab bar (w8913) ----------
+
+let tabsAsked = false;
+/** Counts the logins this page has seen end: an answer asked for under an earlier one is the last person's (w8938). */
+let tabsEpoch = 0;
+
+/**
+ * The projects this login can open, asked of the hub once the page knows who is signed in. The keys a page stores for
+ * a project no longer listed go (F9): its saved copy, kept boxes, drafts and meters choice. Final Factory's keys carry no
+ * project and never go.
+ */
+function loadTabs() {
+  if (tabsAsked) return;
+  tabsAsked = true;
+  refreshTabs();
+}
+
+/** w8913 S2c: ask again for the tab bar's counts (what waits on you in each project) every minute, and when the page comes back. */
+let tabsTimer: ReturnType<typeof setInterval> | undefined;
+function refreshTabsLater() {
+  if (tabsTimer) return;
+  tabsTimer = setInterval(() => document.visibilityState === 'visible' && refreshTabs(), 60_000);
+  window.addEventListener('focus', () => refreshTabs());
+}
+
+/**
+ * w9032 (lothsahn: "The tab just went to zero", a minute after its cards closed): the shown project's own count, from the
+ * list its page works out from the live state (attention.tsx, shared/waiting.ts onYou, the same list /api/projects counts),
+ * so its tab badge moves with the cards, not at the next minute's poll. `base` is the page's PageBaseContext ('' for the hub).
+ */
+export function setTabWaiting(base: string, waiting: number) {
+  set((s) => {
+    const tabs = tabsWithWaiting(s.tabs, base, waiting);
+    return tabs ? { tabs } : {};
+  });
+}
+
+export function refreshTabs() {
+  refreshTabsLater();
+  const my = tabsEpoch;
+  void api.projects().then(
+    (r) => {
+      // Not on a page that signed out meanwhile, or that someone else signed in to since: an answer still on its way
+      // is the last person's.
+      if (my !== tabsEpoch || state.auth === 'needed') return;
+      set({ tabs: r.projects, tabsAdmin: !!r.admin, tabsPortal: !!r.portal, tabsCurrent: r.current });
+      saveTabs(r.user);
+      if (r.user) readAhead(r.projects, r.user);
+      forgetProjects(new Set(r.projects.map((p) => p.id)));
+      // w8946: on a portal-only hub (`current: 'portal'`), `/` is the portal shell, not Final Factory.
+      if (r.current === 'portal' && BASE === '') {
+        const ff = r.projects.find((p) => p.id === 'final-factory');
+        const h = location.hash;
+        const legacyFfHash = /^#\/?(?:provider\/ffbox|max|intake)(?:\/|$)/.test(h) || (() => {
+          const m = /^#\/?dispatcher\/(w\d+)(?:\/|$)/.exec(h);
+          if (!m) return false;
+          // If the hub's portal ledger is loaded and doesn't contain this request, it belongs to the FF cell.
+          return !state.app?.work?.some((w) => w.id === m[1]);
+        })();
+        if (ff && legacyFfHash) {
+          setMasterOpen(false);
+          switchProject(ff.path, true, h);
+          return;
+        }
+        if (!r.portal) {
+          if (r.projects.length === 1) {
+            setMasterOpen(false);
+            switchProject(r.projects[0].path, true);
+            return;
+          }
+          if (r.projects.length >= 2) {
+            stopSocket();
+            setMasterOpen(true);
+            set({ auth: 'ok', app: null, shell: null });
+            return;
+          }
+        }
+      }
+    },
+    () => (tabsAsked = false),
+  );
+}
+
+// w8938 (shared/tabsCopy.ts): the bar's last answer, kept in this browser and drawn with the page's first paint. The
+// bar used to arrive one round trip after the page on every load and push it down; a reload on All projects showed a
+// project's page first.
+
+/** What localStorage holds now, as this page wrote or read it: the same answer is not written again each minute. */
+let tabsStored: string | null | undefined;
+
+/**
+ * The saved bar for `user`, to set in the same render as the page's first state (the saved copy's, or the socket's).
+ * Nothing once the page has a bar: the hub's answer is newer than any copy.
+ */
+function savedTabs(user: string | undefined): Pick<StoreState, 'tabs' | 'tabsAdmin' | 'tabsPortal'> | undefined {
+  if (!user || state.tabs) return undefined;
+  if (tabsStored === undefined) {
+    try {
+      tabsStored = localStorage.getItem(TABS_COPY_KEY);
+    } catch {
+      // Storage refused (a private window): no copy, and the bar comes with the hub's answer as it always did.
+      tabsStored = null;
+    }
+  }
+  const copy = readTabsCopy(tabsStored, user);
+  return copy && { tabs: copy.projects, tabsAdmin: copy.admin, tabsPortal: copy.portal };
+}
+
+/**
+ * Keep the hub's answer under the login the hub says it answered: the session's, whatever this page believes (a second
+ * tab can still show the last person's page for a moment after someone else signed in).
+ */
+function saveTabs(user: string | undefined) {
+  if (!user || !state.tabs) return;
+  const copy = tabsCopy(user, { projects: state.tabs, admin: !!state.tabsAdmin, portal: !!state.tabsPortal });
+  if (copy === tabsStored) return;
+  tabsStored = copy;
+  try {
+    localStorage.setItem(TABS_COPY_KEY, copy);
+  } catch {
+    // Storage full or refused: the next load asks first, as before.
+  }
+}
+
+/** The login is gone: its bar is not the next person's to see. */
+function forgetTabs() {
+  tabsEpoch++;
+  tabsAsked = false;
+  tabsStored = null;
+  try {
+    localStorage.removeItem(TABS_COPY_KEY);
+  } catch {
+    // Nothing was kept.
+  }
+}
+
+function forgetProjects(listed: ReadonlySet<string>) {
+  forgetPageCaches(listed);
+  for (const store of [localStorage, sessionStorage]) {
+    try {
+      const gone: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const k = store.key(i);
+        const p = k ? keyProject(k, SCOPED_NAMES) : undefined;
+        if (k && p && !listed.has(p)) gone.push(k);
+      }
+      for (const k of gone) store.removeItem(k);
+    } catch {
+      // Storage refused (a private window): nothing was kept.
+    }
+  }
+}
 
 /**
  * A whole state, from the socket or a fetch: the page is signed in. The first one starts its notifications. Not after a
  * logout: a state still on its way from the old socket does not sign the page back in.
  */
 function gotState(next: AppState) {
-  if (state.auth === 'needed') return;
+  if (state.auth === 'needed' || state.auth === 'elsewhere') return;
+  if (!tabsAsked) loadTabs();
   // w6336: the parts a reconnect left out as unchanged come from the page's own copy (shared/pageParts.ts); w5907: a
   // delta lays the changed sessions on the page's own, and the older ones views fetched stay. w6763: a first connect's
   // delta lands on the saved copy (shared/pageCache.ts), drawn or not.
@@ -516,11 +750,14 @@ function gotState(next: AppState) {
   }
   pageBoot = undefined;
   stateAt = Date.now();
-  set({ app: got.app, auth: 'ok', shell: null });
+  // w8938: the bar with the page's first paint, from this browser's copy, until the hub's answer lands.
+  set({ app: got.app, auth: 'ok', shell: null, ...savedTabs(got.app.me?.userId) });
+  rememberPortalUrls(got.app.config);
   if (got.missing.length) void fetchSessions(got.missing, false);
   if (!notificationsStarted) {
     notificationsStarted = true;
     void initNotifications();
+    void warmOfflineShell();
   }
   savePageSoon();
 }
@@ -556,12 +793,17 @@ function savePageNow() {
   writePageCache(rec);
 }
 
-function forgetPageCache() {
+/** `signedOut`: the login is gone, so every project's copy goes (w8913), not only this page's. */
+function forgetPageCache(signedOut = false) {
   pageBoot = undefined;
   unsaved = false;
   clearTimeout(saveTimer);
   saveTimer = undefined;
-  clearPageCache();
+  clearPageCache(signedOut);
+  // The other projects' pages kept mounted were this login's (w8989).
+  forgetKeptLive();
+  // The other projects' chats kept for a tab switch were this login's: the next one starts with none.
+  if (signedOut) forgetKeptChats();
 }
 
 // A tab being hidden or closed saves what it shows now (the next load then lays the least on it); one coming back saves as it changes.
@@ -619,6 +861,20 @@ export function wantSession(id: string | undefined) {
 export const BOOT_FETCH_AFTER_MS = 2500;
 
 export async function boot() {
+  const my = epoch;
+  // w8946: on a portal-only hub, a non-portal multi-project login at `/` uses MasterView directly with no hub socket.
+  if (state.tabsCurrent === 'portal' && BASE === '' && state.tabs && !state.tabsPortal) {
+    if (state.tabs.length === 1) {
+      switchProject(state.tabs[0].path, true);
+      return;
+    }
+    if (state.tabs.length >= 2) {
+      stopSocket();
+      setMasterOpen(true);
+      set({ auth: 'ok', app: null, shell: null });
+      return;
+    }
+  }
   // w5861: the socket's first message is the whole state (megabytes at thousands of sessions), and the page used to
   // fetch /api/state first as well: two copies before the page was connected, 5-10 s over Funnel. Now the socket's is
   // the one. A failed attempt fetches the state (onFailure: signed out shows the login), and so does an attempt that
@@ -626,31 +882,322 @@ export async function boot() {
   // w6763: the saved copy first (tens of ms): drawn at once when it is this build's, and either way the first socket
   // sends its rev and hashes, so the first state is only what changed since it was saved.
   if (!state.app && state.auth === 'unknown') {
-    pageBoot = bootFrom(await readPageCache(PAGE_CACHE_READ_WAIT_MS), pageBuild, Date.now());
+    // w8913: a tab opened again draws what the page kept of it, in the same task as the click; else the saved copy.
+    const kept = keptPages.get(BASE);
+    keptPages.delete(BASE);
+    const saved = kept ?? (await readPageCache(PAGE_CACHE_READ_WAIT_MS));
+    // w8913: the page moved to another project meanwhile; that project's boot() reads its own copy.
+    if (my !== epoch) return;
+    pageBoot = bootFrom(saved, pageBuild, Date.now());
     if (pageBoot?.show && !state.app && state.auth === 'unknown') {
-      set({ app: pageBoot.base, auth: 'ok', shell: pageBoot.savedAt });
+      set({ app: pageBoot.base, auth: 'ok', shell: pageBoot.savedAt, ...savedTabs(pageBoot.user) });
       requestAnimationFrame(() => setTimeout(() => (shellDrawnAt ??= performance.now()), 0));
     }
   }
   stopSocket();
   startSocket();
   await new Promise((r) => setTimeout(r, BOOT_FETCH_AFTER_MS));
+  if (my !== epoch) return;
   if ((state.app && state.shell === null) || (state.auth !== 'unknown' && state.shell === null) || state.ws === 'open') return;
   try {
     const app = await api.state(SOCKET_FAILURE_CHECK_MS);
     if (!state.app || state.shell !== null) gotState(app);
   } catch (e) {
     // Signed out: the unauthorized handler showed the login. Unreachable: the socket loop keeps trying.
-    if (!(e instanceof UnauthorizedError)) toastError(e);
+    if (!(e instanceof UnauthorizedError) && state.auth !== 'elsewhere') toastError(e);
   }
+}
+
+// ---------- switching projects (w8913) ----------
+
+/** Bumped on each tab switch: a boot() of the project the page left stops at its next step. */
+let epoch = 0;
+/** Where each project's page was (its `#/...` route, by PAGE_PATH): a tab opens again where it was left. */
+const lastRoute = new Map<string, string>();
+// w8997: the All projects view's Dispatcher and Workers (`#/portal/...`) are no route of the project's own page: its tab
+// opened again shows where the project was left, never them.
+const keepRoute = () => {
+  if (!isPortalHash(location.hash)) lastRoute.set(PAGE_PATH, location.hash);
+};
+keepRoute();
+addEventListener('hashchange', keepRoute);
+// w8989: a page kept hidden shows where it was left, which is where its tab opens it again (switchProject): lastRoute.
+setKeptHash((base) => (base === BASE ? undefined : (lastRoute.get(`${base}/`) ?? '')));
+
+/**
+ * w8913 (ben, 2026-12-09: "when i click a tab the whole app seems to reload. it should be more like claude app and feel
+ * seamless switching between things"): move the page to the project at `path` (`/` or `/p/<id>/`, a tab's path) with no
+ * page load. The tab bar stays; the project's page draws its saved copy at once when it has one (w6763), and its socket's
+ * first state lays only what changed on it, as on a load. `replace`: no new history entry (a redirect, not a click).
+ *
+ * Any place a person moves between projects goes through here, so a later page that is no project's own (a view across
+ * projects) is one more path for the tab bar and this switch, not a second way to move.
+ */
+export function switchProject(path: string, replace = false, hash?: string) {
+  if (baseOf(path) === BASE) {
+    // The page's own project: only the route moves (a card's request link in the All projects view, w8983). w8997: from
+    // the All projects view's Dispatcher or Workers, the project's tab goes back to its own page, where it was left.
+    const to = hash ?? (isPortalHash(location.hash) ? (lastRoute.get(path) ?? '#/') : undefined);
+    if (to !== undefined) {
+      if (to === '') {
+        history.pushState(null, '', path);
+        dispatchEvent(new HashChangeEvent('hashchange'));
+      } else {
+        location.hash = to;
+      }
+    }
+    return;
+  }
+  const url = path + (hash ?? lastRoute.get(path) ?? '');
+  if (replace) history.replaceState(null, '', url);
+  else history.pushState(null, '', url);
+  enterProject();
+}
+
+// The browser's back and forward between projects (a hash move within one is the page's own route).
+addEventListener('popstate', () => {
+  if (baseOf(location.pathname) !== BASE) enterProject();
+});
+
+/**
+ * w8913 (ben: "feel seamless switching between things"): the chats a project's page had loaded, kept while another tab is
+ * up, by the project's base. A tab opened again draws them at once instead of "Loading the conversation…", then each one
+ * that opens fetches its newest events again (staleChats), as a reconnect does: its socket was closed meanwhile.
+ */
+const keptChats = new Map<string, { transcripts: StoreState['transcripts']; loaded: StoreState['loaded']; order: string[] }>();
+/** Chats drawn from keptChats that have not been fetched again since. */
+const staleChats = new Set<string>();
+
+function forgetKeptChats() {
+  keptChats.clear();
+  staleChats.clear();
+  keptPages.clear();
+  readAheadFor = undefined;
+}
+
+/**
+ * w8913 (the live tabs probe on 3c0d870: a tab opened again was up 330-400 ms after its click, the 400 ms the boot waits
+ * for IndexedDB): each project's last state, by base, kept in memory while another tab is up, so boot() draws it with no
+ * wait. A tab left puts its live state here; the other tabs' saved copies are read in ahead once the bar is known
+ * (readAhead), so a tab's first open in this page draws at once too when this browser saved one before.
+ */
+const keptPages = new Map<string, PageCacheRecord>();
+/** Whose copies were read ahead: once per login on this page. */
+let readAheadFor: string | undefined;
+
+function keepPage(base: string) {
+  const rec = state.auth === 'ok' && state.shell === null && state.app ? cacheRecord(state.app, pageBuild, Date.now()) : undefined;
+  if (rec) keptPages.set(base, rec);
+}
+
+function readAhead(tabs: readonly ProjectTab[], user: string) {
+  if (readAheadFor === user) return;
+  readAheadFor = user;
+  for (const t of tabs) {
+    const base = baseOf(t.path);
+    if (base === BASE || keptPages.has(base)) continue;
+    void readPageCache(5_000, base.slice(3)).then((raw) => {
+      const r = raw as PageCacheRecord | undefined;
+      // A copy of this login only, and never over what a tab left meanwhile (newer).
+      if (readAheadFor !== user || r?.user !== user || base === BASE || keptPages.has(base) || !bootFrom(r, pageBuild, Date.now())?.show) return;
+      keptPages.set(base, r);
+    });
+  }
+}
+
+function keepChats(base: string) {
+  // On screen when the tab was left, then the cached ones, newest last (what openSession's KEEP_CLOSED trims from).
+  const order = [...closedSessions, ...openSessions.keys()].filter((id, i, all) => state.loaded[id] && all.lastIndexOf(id) === i).slice(-KEEP_CLOSED);
+  if (!order.length) return void keptChats.delete(base);
+  const transcripts: StoreState['transcripts'] = {};
+  const loaded: StoreState['loaded'] = {};
+  for (const id of order) {
+    if (!state.transcripts[id]) continue;
+    transcripts[id] = state.transcripts[id];
+    loaded[id] = true;
+  }
+  keptChats.set(base, { transcripts, loaded, order: order.filter((id) => loaded[id]) });
+}
+
+/**
+ * w8989 (the live tabs probe on 20050d8: Final Factory opened again was on screen 160 ms after its click, all of it its
+ * page drawn anew from the kept state): the pages of the last KEEP_MOUNTED projects opened stay mounted, hidden
+ * (React's <Activity>, App.tsx ProjectPage), each reading the state it was left with (useStore, PageBaseContext). A tab
+ * opened again puts that same state back and shows its page: nothing on it is drawn again, and its socket's first state
+ * lays only what changed meanwhile, as on a load. A hidden page's effects are ended (its chats, timers and listeners) and
+ * the page has one socket, the shown project's. Sign-out forgets them all (forgetPageCache).
+ */
+export const KEEP_MOUNTED = 6;
+interface LivePage {
+  state: StoreState;
+  /** The chats it had loaded, as keepChats: each is fetched again when it opens. */
+  order: string[];
+  pageBoot: PageBoot | undefined;
+  leftAt: number;
+}
+const keptLive = new Map<string, LivePage>();
+/** The projects whose pages are mounted, by base, in the order first mounted (a page never moves in the DOM). */
+let mountedList: readonly string[] | undefined;
+/** Read at each call: the first project's base is the one the page opened on (a module constant would keep it, w8913). */
+const mountedNow = () => (mountedList ??= [BASE]);
+const mountedListeners = new Set<() => void>();
+function setMounted(next: readonly string[]) {
+  const mounted = mountedNow();
+  if (next.length === mounted.length && next.every((b, i) => b === mounted[i])) return;
+  mountedList = next;
+  for (const l of mountedListeners) l();
+}
+function subscribeMounted(l: () => void) {
+  mountedListeners.add(l);
+  return () => void mountedListeners.delete(l);
+}
+/** The bases of the project pages mounted (App.tsx ProjectPage): the one shown is BASE, every other one is kept hidden. */
+export function useMountedPages(): readonly string[] {
+  return useSyncExternalStore(subscribeMounted, mountedNow);
+}
+
+function keepLive(base: string) {
+  if (state.auth !== 'ok' || !state.app) return void keptLive.delete(base);
+  const order = [...closedSessions, ...openSessions.keys()].filter((id, i, all) => state.loaded[id] && all.lastIndexOf(id) === i).slice(-KEEP_CLOSED);
+  keptLive.set(base, { state, order, pageBoot, leftAt: Date.now() });
+}
+
+/** Mount the page now shown beside the kept ones, dropping the longest unseen past KEEP_MOUNTED and any with no kept state. */
+function mountOnly(base: string) {
+  let next = mountedNow().filter((b) => b === base || keptLive.has(b));
+  if (!next.includes(base)) next = [...next, base];
+  while (next.length > KEEP_MOUNTED) {
+    const oldest = next.filter((b) => b !== base).sort((a, b) => keptLive.get(a)!.leftAt - keptLive.get(b)!.leftAt)[0];
+    keptLive.delete(oldest);
+    next = next.filter((b) => b !== oldest);
+  }
+  setMounted(next);
+}
+
+function forgetKeptLive() {
+  keptLive.clear();
+  setMounted([BASE]);
+}
+
+/** Back on a tab whose page was kept mounted: its state as it was left, its page shown, its socket started. */
+function returnTo(live: LivePage) {
+  keptLive.delete(BASE);
+  keptPages.delete(BASE);
+  keptChats.delete(BASE);
+  const app = live.state.app!;
+  // What its first live state lands on: the copy it booted with when that had not been replaced yet, else what it showed.
+  pageBoot = live.state.shell !== null && live.pageBoot ? live.pageBoot : bootFrom(cacheRecord(app, pageBuild, live.leftAt), pageBuild, Date.now());
+  set({
+    ...live.state,
+    // The hub's own (the login and its tab bar) are the page's now, not as they were when it was left.
+    me: state.me,
+    // As it was left when the bar did not change meanwhile: a new copy would draw the page's shell again (Shell reads it).
+    tabs: JSON.stringify(live.state.tabs) === JSON.stringify(state.tabs) ? live.state.tabs : state.tabs,
+    tabsAdmin: state.tabsAdmin,
+    tabsPortal: state.tabsPortal,
+    tabsCurrent: state.tabsCurrent,
+    ws: 'closed',
+    drawer: false,
+    shell: live.state.shell ?? live.leftAt,
+  });
+  mountOnly(BASE);
+  dispatchEvent(new HashChangeEvent('hashchange'));
+  // w8989 (the live tabs probe on c72ab8e: 169 ms to the screen): the socket starts after the page is drawn, not in the
+  // click's task. Its URL carries what the page has (partsHave: the whole ledger as JSON, hashed), megabytes on this one.
+  const my = epoch;
+  requestAnimationFrame(() =>
+    setTimeout(() => {
+      shellDrawnAt ??= performance.now();
+      if (my === epoch) void boot();
+    }, 0),
+  );
+}
+
+/** The page's URL now names another project: leave this one (its copy saved) and open that one. */
+function enterProject() {
+  // w8989: the live tabs probe's breakdown of a switch (e2e/probe/tabs.spec.ts): the store's part, from here to switched.
+  performance.mark('fff:tab-switch');
+  // Saved under the project being left: the key is read before the base moves.
+  savePageNow();
+  stopSocket();
+  const leaving = BASE;
+  if (baseOf(location.pathname) === BASE) return;
+  keepPage(leaving);
+  keepLive(leaving);
+  setBase(location.pathname);
+  keepChats(leaving);
+  const back = keptChats.get(BASE);
+  keptChats.delete(BASE);
+  const live = keptLive.get(BASE);
+  epoch++;
+  scriptAt = performance.now();
+  shellDrawnAt = undefined;
+  // What the last project's socket sent and the page has not applied yet is that project's.
+  cancelAnimationFrame(frame);
+  clearTimeout(timer);
+  timer = undefined;
+  queue.length = 0;
+  pageBoot = undefined;
+  unsaved = false;
+  clearTimeout(saveTimer);
+  saveTimer = undefined;
+  savedAt = 0;
+  stateAt = 0;
+  failureFetch = undefined;
+  fetchedSessions.clear();
+  // The chats on the page left were that project's: its page's effects end with the epoch moved (openSession).
+  openSessions.clear();
+  closedSessions.length = 0;
+  staleChats.clear();
+  const order = live?.order ?? back?.order ?? [];
+  closedSessions.push(...order);
+  for (const id of order) staleChats.add(id);
+  if (live) {
+    returnTo(live);
+    performance.mark('fff:tab-switched');
+    return;
+  }
+  mountOnly(BASE);
+  set({
+    auth: state.auth === 'needed' ? 'needed' : 'unknown',
+    opening: undefined,
+    app: null,
+    shell: null,
+    ws: 'closed',
+    transcripts: back?.transcripts ?? {},
+    streaming: {},
+    loaded: back?.loaded ?? {},
+    focusRequestId: null,
+    focusWaitId: null,
+    focusEvent: null,
+    focusDetails: null,
+    lightbox: null,
+    drawer: false,
+    replying: {},
+    showLatest: {},
+    clearing: {},
+    sessionLookups: {},
+    answered: {},
+    waitOpen: null,
+  });
+  // The route hooks read the hash again (the new project's, or none).
+  dispatchEvent(new HashChangeEvent('hashchange'));
+  if (state.auth !== 'needed') void boot();
+}
+
+/** The project the page shows ('' for Final Factory): a component keyed on it starts afresh in each project. */
+export function useProject(): string {
+  return useSyncExternalStore(onBaseChange, () => PROJECT);
 }
 
 export async function logout() {
   try {
     await api.logout();
   } finally {
-    forgetPageCache();
-    set({ auth: 'needed', shell: null, transcripts: {}, loaded: {}, streaming: {} });
+    forgetPageCache(true);
+    forgetTabs();
+    forgetPortalUrls();
+    set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }
 
@@ -658,7 +1205,23 @@ export async function logout() {
 export async function login(username: string, password: string): Promise<{ pending?: string }> {
   const r = await api.login(username, password);
   if (r.pending) return { pending: r.error ?? 'This device waits for an owner to approve it.' };
-  set({ auth: 'unknown', transcripts: {}, loaded: {}, streaming: {} });
+  // Sent here by a page that needs a login first (the Antigravity CLI sign-in's, shared/afterLogin.ts; w8938): back to it,
+  // with no boot of this app in between. The wait keeps the form at "Checking…" while the browser leaves; should it not
+  // leave, the portal opens as after any login.
+  const next = afterLogin(location.search);
+  if (next) {
+    location.replace(next);
+    await new Promise((res) => setTimeout(res, 10_000));
+  }
+  forgetKeptChats();
+  forgetKeptLive();
+  // w8946 (Ben's 13:34 note, from the w8938 review): a sign-in lands on All projects, not on one project's page. The tab
+  // bar shows the view only to a login that has it (two projects or the portal grant); for anyone else this is a no-op.
+  setMasterOpen(true);
+  set({ auth: 'unknown', me: undefined, transcripts: {}, loaded: {}, streaming: {} });
+  // w8938: this browser holds no copy of the bar after a login, so ask beside the page's state, not after it: the small
+  // answer is usually there first, and the bar then draws with the page.
+  loadTabs();
   await boot();
   return {};
 }
@@ -681,7 +1244,7 @@ export function noteAnswered(cardId: string, question: string, text: string) {
 
 /** w6825: open this item's card in the Waiting on you list (null: the first one not answered). */
 export function openWait(key: string | null) {
-  set({ waitOpen: key });
+  set((s) => ({ waitOpen: key, waitOpenN: s.waitOpenN + 1 }));
 }
 
 /** Open the details of this sandbox or machine when its page shows (null: done). */
@@ -709,6 +1272,27 @@ export function hidePersonMessages(sessionId: string, ids: string[], hidden: boo
   });
 }
 
+/**
+ * w9430: a clear still in its undo window, per chat, as the bubble's function that sends it now. The person's next message
+ * sends it first (flushPendingClear), so the server lists no [for you] message they just cleared beside that message, and
+ * the orchestrator is never told to close one that is already gone.
+ */
+const pendingClears = new Map<string, () => Promise<unknown>>();
+
+/** The bubble has a clear waiting in its undo window (or none any more: undefined). */
+export function setPendingClear(sessionId: string, flush: (() => Promise<unknown>) | undefined) {
+  if (flush) pendingClears.set(sessionId, flush);
+  else pendingClears.delete(sessionId);
+}
+
+/** Sends a clear waiting in its undo window now, before a message of the person's: resolves once the server has it. */
+export async function flushPendingClear(sessionId: string): Promise<void> {
+  const flush = pendingClears.get(sessionId);
+  if (!flush) return;
+  pendingClears.delete(sessionId);
+  await flush().catch(() => undefined);
+}
+
 export function clearReply(sessionId: string) {
   set((s) => {
     if (!s.replying[sessionId]) return {};
@@ -718,7 +1302,8 @@ export function clearReply(sessionId: string) {
 }
 
 export function setDrawer(open: boolean) {
-  set({ drawer: open });
+  // w8989: a page shown again runs its effects again, each closing the drawer: closed already, nothing to wake.
+  if (state.drawer !== open) set({ drawer: open });
 }
 
 /** Jump to an event in a session's transcript, loading older history if it is not there yet. */

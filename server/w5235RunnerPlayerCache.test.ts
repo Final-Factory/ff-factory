@@ -31,6 +31,8 @@ function world(t: { after: (fn: () => void) => void }) {
     open: ['w900'],
     closed: [],
     contextAt: new Date().toISOString(),
+    // w8691: a runner's job folder is a DELETE row only below the critical line; ctx() below reads 1 GB free.
+    criticalFreeGB: 10,
   };
   return { root, facts };
 }
@@ -64,7 +66,7 @@ function runners(root: string) {
 
 function ctx(o: { procs?: ProcLite[]; log?: (r: string) => string | undefined; alive?: (pid: number) => boolean } = {}): SlotContext {
   const procs = o.procs ?? [];
-  return { host: 'test', alive: o.alive ?? (() => false), procs: procs.map((p) => p.cmd), procList: procs, runnerLog: o.log ?? (() => idleLog(NOW - HOUR)) };
+  return { host: 'test', alive: o.alive ?? (() => false), procs: procs.map((p) => p.cmd), procList: procs, runnerLog: o.log ?? (() => idleLog(NOW - HOUR)), freeBytes: async () => 2 ** 30 };
 }
 
 test('w5235 runners: an idle runner\'s job folders are DELETE, its _tool, _actions, bin and settings KEEP', async (t) => {
@@ -217,7 +219,7 @@ test("w5499: remove of a runner job folder a fenced worker gets EPERM on says th
   const code = await removeFolders([job], facts, NOW, (s) => void out.push(s), async () => c, new Map(), { log: path.join(root, 'removed.jsonl'), cwd: root });
   rm.mock.restore();
   assert.equal(code, 1);
-  assert.match(out.join(''), /KEEP .*\n.*a fenced worker cannot delete an FFU runner's folders \(EPERM.*the daemon's rule ffu-runner-work takes it while no job runs: by itself only after 14 days untouched, or 15 min when the disk is low, and at once on a machine_cleanup pass/);
+  assert.match(out.join(''), /KEEP .*\n.*a fenced worker cannot delete an FFU runner's folders \(EPERM.*the daemon's rule ffu-runner-work takes it while no job runs: by itself only after 14 days untouched, or 15 min when the disk is critically low .*a low or machine_cleanup pass above that line prunes/);
   assert.match(out.join(''), /On a disk clean-up request of this machine run mcp__machine__machine_cleanup yourself; on any other request it stays until then/, 'w5929: says up front how it goes, or that it stays and why');
 });
 

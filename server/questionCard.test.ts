@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { answerMessage, answersText, cardMedia, cardParts, cardQuestions, checkAsks, legacySteps, MAX_ASKS, namesForPaths, ownerAnswerMessage, partCardId, partTestId, plainQuestion } from '../shared/questionCard.ts';
-import { asksANoteAnswers } from '../shared/waitSummary.ts';
+import { asksANoteAnswers, summaryBrief, summaryText, waitSummary } from '../shared/waitSummary.ts';
 import type { WorkItem, WorkNeedsYou } from '../shared/types.ts';
 
 // w1597, Ben: "just ask the question clearly, give me the option selections and thats it".
@@ -130,4 +130,48 @@ test('w6925: asksANoteAnswers: the question named, never one already answered; e
   assert.deepEqual(asksANoteAnswers({ ...r, answeredAsks: [2] }, 'No', 3), { hit: [], open: [0, 1], left: [0, 1] }, 'already answered: nothing');
   assert.deepEqual(asksANoteAnswers(r, 'Keep frames see-through please').hit, [1], 'the label quoted (w1868)');
   assert.deepEqual(asksANoteAnswers(r, 'Yes').hit, [0, 1, 2], 'a short Yes with no number answers the whole wait, as before');
+});
+
+test('w9197: asksANoteAnswers("all") answers every remaining question even when a note quotes one option, and waitSummary keeps original question numbers stable', () => {
+  const opts = (a: string, b: string) => [{ label: a, description: '' }, { label: b, description: '' }];
+  const asks = [
+    { question: 'First pick?', options: opts('Use the blue shader', 'Use the red shader') },
+    { question: 'Second pick?', options: opts('Keep frames see-through', 'Solid frames always') },
+    { question: 'Third pick?', options: opts('Ship on Monday', 'Wait until Friday') },
+    { question: 'Fourth pick?', options: opts('Enable logs', 'Disable logs') },
+  ];
+  const r = {
+    key: 'k',
+    kind: 'declared' as const,
+    question: 'Four picks',
+    who: ['Lothsahn'],
+    to: ['lothsahn'],
+    at: '2026-12-14T10:00:00Z',
+    worker: 'wk123456',
+    previews: [],
+    prs: [],
+    asks,
+    answeredAsks: [0],
+  };
+  // Without "all", quoting option labels of questions 2 and 4 matches only [1, 3] and leaves question 3 (index 2) open.
+  assert.deepEqual(asksANoteAnswers(r, 'Keep frames see-through, ship Monday, enable logs').hit, [1, 3]);
+  // With "all", every remaining open question (2, 3, 4 -> indices 1, 2, 3) is answered at once.
+  assert.deepEqual(asksANoteAnswers(r, 'Keep frames see-through, ship Monday, enable logs', 'all'), { hit: [1, 2, 3], open: [1, 2, 3], left: [] });
+
+  // waitSummary / summaryText / summaryBrief keep original 1-based numbers (2 of 4, 3 of 4, 4 of 4) instead of renumbering to 1 of 3.
+  const w = { id: 'w8878', title: 'Four picks', brief: 'Pick four things.', needsYou: r, log: [] } as unknown as WorkItem;
+  const s = waitSummary({ w, live: { state: 'waiting', why: 'waiting on Lothsahn', worker: 'wk123456' }, ask: 'answer', on: ['Lothsahn'], since: '2026-12-14T10:00:00Z', text: 'Four picks' });
+  assert.deepEqual(s.askNumbers, [2, 3, 4]);
+  assert.equal(s.asksTotal, 4);
+  const full = summaryText(s, Date.parse('2026-12-14T11:00:00Z'));
+  const brief = summaryBrief(s, Date.parse('2026-12-14T11:00:00Z'));
+  for (const out of [full, brief]) {
+    assert.match(out, /Question 2 of 4: Second pick\?/);
+    assert.match(out, /Question 3 of 4: Third pick\?/);
+    assert.match(out, /Question 4 of 4: Fourth pick\?/);
+    assert.doesNotMatch(out, /Question 1 of 3/);
+  }
+  // Even when only 1 of 4 remains, it keeps "Question 4 of 4".
+  const lastOne = waitSummary({ w: { ...w, needsYou: { ...r, answeredAsks: [0, 1, 2] } } as unknown as WorkItem, live: { state: 'waiting', why: 'waiting on Lothsahn', worker: 'wk123456' }, ask: 'answer', on: ['Lothsahn'], since: '2026-12-14T10:00:00Z', text: 'Four picks' });
+  assert.match(summaryText(lastOne, Date.parse('2026-12-14T11:00:00Z')), /Question 4 of 4: Fourth pick\?/);
 });

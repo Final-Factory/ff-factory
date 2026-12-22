@@ -14,6 +14,7 @@ import { sealStore, type SealStore } from './transcriptSeal.ts';
 import { removedUpload } from './mediaRetention.ts';
 import { pairText, repairText, transientPairAvoids } from '../shared/capacity.ts';
 import { settleOutcome } from './findings.ts';
+import { migrateModelSettings } from '../shared/modelPriority.ts';
 
 /** Everything the UI hears about goes through here and out the WebSocket. */
 export const bus = new EventEmitter<{ event: [ServerEvent] }>();
@@ -210,6 +211,11 @@ export class Store {
   /** w7316: what people decided against (server/declines.ts), data/declines.json. */
   readonly declines: DeclineStore;
   private readonly seqs = new Map<string, number>();
+  /**
+   * Counts amend and deleteTranscript: lines already on file changed or went. With a transcript's last seq, which every
+   * append raises, it tells an answer kept about a transcript that the file is as it was (w8938, server/forMePoll.ts).
+   */
+  transcriptRewrites = 0;
   /** lastSeqAsync's unzips, one after another (w2026). */
   private unzipQueue: Promise<unknown> = Promise.resolve();
   /** Transcripts whose last line this process has checked is complete (see appendLine). */
@@ -242,6 +248,12 @@ export class Store {
       const loadedAt = new Date().toISOString();
       for (const m of p.machines ?? []) this.machines.set(m.id, { ...m, online: false, ...(m.online ? { lastSeen: loadedAt } : {}) });
       this.settings = { ...this.settings, ...p.settings };
+      // w9100: the w8628 default models become model lists once (shared/modelPriority.ts); the old keys stay, unread.
+      const lists = migrateModelSettings(this.settings);
+      if (lists) {
+        this.settings = { ...this.settings, modelLists: lists };
+        console.log(`model lists (w9100): migrated the default models of ${Object.keys(lists).join(', ') || 'nobody'} into model lists`);
+      }
     }
     const w = readJsonDurable<{ seq?: number; items?: WorkItem[] }>(workFile, { check: checkWork });
     if (w) {
@@ -606,6 +618,7 @@ export class Store {
     const i = all.findIndex((e) => e.seq === seq);
     if (i < 0) return;
     all[i] = redactValue({ ...all[i], ...patch } as TranscriptEvent);
+    this.transcriptRewrites++;
     writeFileDurable(this.transcriptPath(sessionId), all.map((e) => JSON.stringify(e)).join('\n') + '\n', { generations: 0 });
     emit({ type: 'transcript', sessionId, event: all[i] });
   }
@@ -836,6 +849,7 @@ export class Store {
 
   deleteTranscript(sessionId: string) {
     this.seqs.delete(sessionId);
+    this.transcriptRewrites++;
     fs.rmSync(this.transcriptPath(sessionId), { force: true });
     fs.rmSync(`${this.transcriptPath(sessionId)}.gz.tail`, { force: true });
     fs.rmSync(`${this.transcriptPath(sessionId)}.gz`, { force: true });

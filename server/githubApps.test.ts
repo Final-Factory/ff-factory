@@ -335,9 +335,9 @@ test('the daemon side: the tokens file round trip (0600), the run environment on
   if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.deepEqual(readGhAppTokens(path.join(dir, 'none.json')), []);
   const setup = { bin: path.join(dir, 'gh-app', 'bin'), file, helper: '!helper credential' };
-  assert.deepEqual(ghAppRunEnv({ GH_TOKEN: LOTH }, setup, 'PATH', '/usr/bin'), {});
+  assert.deepEqual(ghAppRunEnv({ GH_TOKEN: LOTH }, setup, 'PATH', '/usr/bin'), { PATH: [setup.bin, '/usr/bin'].join(path.delimiter) }, 'w9813: the gh shim (the throttle) for every GH_TOKEN run');
   assert.deepEqual(ghAppRunEnv({ FF_GH_APP_NAMES: 'a' }, setup, 'PATH', '/usr/bin'), {}, 'no vault GitHub token: nothing');
-  assert.deepEqual(ghAppRunEnv({ FF_GH_APP_NAMES: 'a', GH_TOKEN: LOTH }, setup, 'Path', 'C:\\x'), {}, 'no session file: nothing (w5547)');
+  assert.deepEqual(ghAppRunEnv({ FF_GH_APP_NAMES: 'a', GH_TOKEN: LOTH }, setup, 'Path', 'C:\\x'), { Path: [setup.bin, 'C:\\x'].join(path.delimiter) }, 'no session file: no App token (w5547), only the shim (w9813)');
   const own = path.join(dir, 'gh-app', 'sessions', 's1', 'tokens.json');
   assert.deepEqual(ghAppRunEnv({ FF_GH_APP_NAMES: 'a', GH_TOKEN: LOTH }, setup, 'Path', 'C:\\x', own), { FF_GH_APP_SESSION_FILE: own, FF_GH_APP_FILE: path.join(dir, 'gh-app', GH_APP_MOVED_FILE), FF_GH_APP_HELPER: '!helper credential', Path: [setup.bin, 'C:\\x'].join(path.delimiter) });
   assert.ok(!Object.values(ghAppRunEnv({ FF_GH_APP_NAMES: 'a', GH_TOKEN: LOTH }, setup, 'PATH', '', own)).includes(file), 'the machine file is never in a run environment (w5547)');

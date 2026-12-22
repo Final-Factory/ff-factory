@@ -32,6 +32,17 @@ export interface SelfRebootInfo {
   last?: SelfRebootEvent;
   /** The guard holding the reboot back in the episode going on now (someone at the console, the rate limit, the off switch). */
   skip?: { at: string; why: string };
+  /**
+   * w8521: daemons the supervisor could not end (stuck mid-exit, its kill refused) that still run, each left behind at `since`.
+   * The portal tells a person once per pid: nothing ends them but a person or a reboot, and a machine reboots only if opted in.
+   */
+  abandoned?: SelfRebootAbandoned[];
+}
+
+export interface SelfRebootAbandoned {
+  pid: number;
+  since: string;
+  why: string;
 }
 
 const MAX = 400;
@@ -54,6 +65,14 @@ export function sanitizeSelfReboot(raw: unknown): SelfRebootInfo | undefined {
   if (l && typeof l === 'object' && time(l.at) && mode(l.mode) && str(l.why)) out.last = { at: time(l.at)!, mode: mode(l.mode)!, why: str(l.why)!, ...(time(l.stuckSince) ? { stuckSince: time(l.stuckSince) } : {}), ...(str(l.failed) ? { failed: str(l.failed) } : {}) };
   const s = r.skip as Record<string, unknown> | undefined;
   if (s && typeof s === 'object' && time(s.at) && str(s.why)) out.skip = { at: time(s.at)!, why: str(s.why)! };
+  // PowerShell 5.1 may write a list of one as the object itself.
+  const ab = Array.isArray(r.abandoned) ? r.abandoned : r.abandoned && typeof r.abandoned === 'object' ? [r.abandoned] : [];
+  const abandoned = ab
+    .map((a) => a as Record<string, unknown>)
+    .filter((a) => a && typeof a === 'object' && Number.isInteger(a.pid) && (a.pid as number) > 0 && (a.pid as number) < 2 ** 32 && time(a.since) && str(a.why))
+    .slice(0, 8)
+    .map((a) => ({ pid: a.pid as number, since: time(a.since)!, why: str(a.why)! }));
+  if (abandoned.length) out.abandoned = abandoned;
   return out;
 }
 
@@ -66,7 +85,7 @@ export function selfRebootEligibility(s: SelfRebootInfo): string {
 
 /** The machine panel's chip (w6792): on, warn only, off (not eligible), or not read yet; red while a stuck episode goes on. */
 export function selfRebootChip(s: SelfRebootInfo): { label: string; tone: 'green' | 'amber' | 'grey' | 'red' } {
-  if (s.stuckSince) return { label: 'stuck', tone: 'red' };
+  if (s.stuckSince || s.abandoned?.length) return { label: 'stuck', tone: 'red' };
   if (s.eligible === undefined) return { label: 'not read yet', tone: 'grey' };
   if (!s.eligible) return { label: 'off', tone: 'grey' };
   return s.mode === 'live' ? { label: 'on', tone: 'green' } : { label: 'warn only', tone: 'amber' };

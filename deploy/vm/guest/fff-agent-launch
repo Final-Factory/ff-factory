@@ -4,6 +4,11 @@
 # namespace: the portal's folders through fff-agent-views, no secrets folder, no vault key, and no fff process's /proc.
 # stdin and stdout are the socket.
 #
+# The same for a project cell's agents (w8913 S2c, docs/multi-project.md 4.7): fff-<id>-agent@.service runs this as
+# fff-<id>-agent for one connection to its own fff-<id>-agent.socket, with PORTAL_DIR the cell's folder
+# ($FFF_ROOT/projects/<id>) and AGENT_UNIT fff-<id>-agent; its namespace holds the cell's views and the release, nothing of
+# the hub's folders. A cell's portal starts nothing on ERR (no fallback); it alerts.
+#
 # The portal (server/agentAccount.ts agentSpawner) sends one header line first, fff-ops-launch's plus where to run:
 #   {"v":1,"sdkVersion":"0.3.284","args":[...],"env":{...},"cwd":"/srv/fff/base","configDir":"/srv/fff/home/.claude"}
 # This answers "OK" and becomes claude (exec), or answers "ERR <why>" and exits; on ERR the portal starts that agent as fff
@@ -16,6 +21,9 @@ export PATH=/usr/bin:/bin
 OPS_LIB=${OPS_LIB:-/usr/local/lib/fff/ops}
 FFF_ROOT=${FFF_ROOT:-/srv/fff}
 AGENT_ROOT=${AGENT_ROOT:-/srv/fff-agent}
+# The portal whose agents these are: the hub's ($FFF_ROOT) or a cell's ($FFF_ROOT/projects/<id>), and its units' name.
+PORTAL_DIR=${PORTAL_DIR:-$FFF_ROOT}
+AGENT_UNIT=${AGENT_UNIT:-fff-agent}
 me=$(id -un)
 # As pid 1 (PrivatePIDs=) a signal with no handler is ignored: until the trap below, systemd's stop ends this at once.
 trap 'exit 143' TERM INT HUP
@@ -37,11 +45,19 @@ if [ "$(printf '%s' "$header" | jq -r 'if .v == 1 and .fence == true then "fence
     err=$(sh -c 'exec 3<"$1"' fence "$2" 2>&1) && { echo "OPENED: $1 ($2)"; return; }
     echo "refused: $1 ($2): ${err##*: }"
   }
-  echo "== inside fff-agent@ as $me (w5841)"
+  echo "== inside $AGENT_UNIT@ as $me (w5841)"
   probe "the vault key" /etc/fff/vault.key
-  probe "a Claude login in the portal's home" "$FFF_ROOT/home/.claude/.credentials.json"
-  probe "the push private key" "$FFF_ROOT/data/vapid.json"
-  probe "the secrets folder" "$FFF_ROOT/secrets"
+  probe "a Claude login in the portal's home" "$PORTAL_DIR/home/.claude/.credentials.json"
+  probe "the push private key" "$PORTAL_DIR/data/vapid.json"
+  probe "the secrets folder" "$PORTAL_DIR/secrets"
+  if [ "$PORTAL_DIR" != "$FFF_ROOT" ]; then
+    # A cell's agents (w8913): nothing of the hub's folders nor of the cells' keys, and their own portal's data.
+    probe "the cells' vault keys" /etc/fff/cells
+    probe "the hub's data folder" "$FFF_ROOT/data"
+    probe "the hub's secrets folder" "$FFF_ROOT/secrets"
+    probe "the hub's home" "$FFF_ROOT/home"
+    echo "sees its portal's data folder ($PORTAL_DIR/data): $([ -d "$PORTAL_DIR/data" ] && echo yes || echo no)"
+  fi
   echo "its own pid namespace: $([ "$$" = 1 ] && echo yes || echo no)"
   exit 0
 fi
@@ -56,9 +72,15 @@ if [ -z "$want" ] || [ "$want" != "$have" ]; then
 fi
 cwd=$(printf '%s' "$header" | jq -r '.cwd')
 config=$(printf '%s' "$header" | jq -r '.configDir')
-# Only the portal's own folders, which this unit binds through the views; never a path that climbs out of them.
-case "$cwd/" in "$FFF_ROOT"/*) ;; *) answer_err "the agent's folder $cwd is not under $FFF_ROOT" ;; esac
-case "$config/" in "$FFF_ROOT"/*) ;; *) answer_err "Claude Code's folder $config is not under $FFF_ROOT" ;; esac
+# Only the portal's own folders, which this unit binds through the views; never a path that climbs out of them. A cell's
+# agents (w8913): its own folder, or the release.
+if [ "$PORTAL_DIR" = "$FFF_ROOT" ]; then
+  case "$cwd/" in "$FFF_ROOT"/*) ;; *) answer_err "the agent's folder $cwd is not under $FFF_ROOT" ;; esac
+  case "$config/" in "$FFF_ROOT"/*) ;; *) answer_err "Claude Code's folder $config is not under $FFF_ROOT" ;; esac
+else
+  case "$cwd/" in "$PORTAL_DIR"/* | "$FFF_ROOT"/app/*) ;; *) answer_err "the agent's folder $cwd is not under $PORTAL_DIR" ;; esac
+  case "$config/" in "$PORTAL_DIR"/*) ;; *) answer_err "Claude Code's folder $config is not under $PORTAL_DIR" ;; esac
+fi
 case "$cwd/$config/" in *"/../"* | *"/./"*) answer_err "a folder in the header climbs (.. or .)" ;; esac
 
 args=()
@@ -92,12 +114,12 @@ token=""
 apikey=""
 # What would fail after the OK fails here instead, so the portal starts the agent as before.
 if ! mkdir -p "$AGENT_ROOT/home" 2>/dev/null || ! chmod 0700 "$AGENT_ROOT/home"; then answer_err "cannot make its home $AGENT_ROOT/home"; fi
-cd "$cwd" 2>/dev/null || answer_err "cannot enter $cwd (fff-agent-views, fff-agent@.service BindReadOnlyPaths)"
+cd "$cwd" 2>/dev/null || answer_err "cannot enter $cwd ($AGENT_UNIT-views, $AGENT_UNIT@.service BindReadOnlyPaths)"
 mkdir -p "$config" 2>/dev/null || answer_err "cannot make Claude Code's folder $config"
 probe="$config/.fff-agent-probe.$$"
 if ! : >"$probe" 2>/dev/null; then answer_err "cannot write Claude Code's folder $config (its view is not writable as $me)"; fi
 rm -f "$probe"
-memory="$FFF_ROOT/data/orchestrator-memory"
+memory="$PORTAL_DIR/data/orchestrator-memory"
 if [ -d "$memory" ]; then
   probe="$memory/.fff-agent-probe.$$"
   if ! : >"$probe" 2>/dev/null; then answer_err "cannot write the orchestrators' memory $memory as $me"; fi

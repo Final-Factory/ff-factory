@@ -21,7 +21,9 @@
 import { liveCrashHolds } from './crashHolds.ts';
 import { holdReason, placeId, type Computer, type ExclusionMode, type PlacementPrefs } from './placement.ts';
 import type { WorkItem } from '../shared/types.ts';
-import { buildWorkOf } from '../shared/capacity.ts';
+import { barredWorkOf } from '../shared/capacity.ts';
+import { workBarText } from '../shared/workSettings.ts';
+import { excludedMachinesFromText } from './timedLegPlace.ts';
 
 export type ExclusionReasonKind = 'crash-hold' | 'machine-hold' | 'config' | 'capability' | 'person' | 'failed-leg' | 'subject';
 
@@ -79,7 +81,7 @@ function personSaysNot(text: string | undefined, machine: string): boolean {
   return new RegExp(String.raw`\b(?:not|never|no|avoid|except|without|off)\b[^.;\n]{0,40}\b${m}\b`, 'i').test(text);
 }
 
-type Subject = Pick<WorkItem, 'id' | 'constraints' | 'notes' | 'needs' | 'pair'>;
+type Subject = Pick<WorkItem, 'id' | 'constraints' | 'notes' | 'needs' | 'pair'> & Partial<Pick<WorkItem, 'title' | 'brief' | 'timedLeg' | 'timedMark' | 'machinePin'>>;
 
 const NEGATED = String.raw`\b(?:not|never|no|avoid|except|without|off)\b[^.;\n]{0,40}?`;
 
@@ -124,6 +126,11 @@ function personWords(w: Subject, machine: string, parent?: Subject): string | un
  */
 export function exclusionReason(machine: string, w: Subject, facts: ExclusionFacts, parent?: Subject): { kind: ExclusionReasonKind; reason: string } | undefined {
   const id = placeId(machine);
+  // w9287: a live machine pin (dispatcher or timed_place) excludes every other computer.
+  const pinIds = (w.machinePin?.ids ?? []).map(placeId);
+  if (pinIds.length && !pinIds.includes(id)) {
+    return { kind: 'subject', reason: `${w.id} is pinned to ${pinIds.join(' or ')} (${w.machinePin!.why})` };
+  }
   // w6754 (the w6697 review, 5): only this request's own hold, or that of the request its pair run is for.
   const crash = facts.crashHolds.find((h) => h.machine === id && (h.request === w.id || (!!w.pair?.for && h.request === w.pair.for)));
   if (crash) return { kind: 'crash-hold', reason: `${crash.request}'s crash hold on ${id} (${hhmm(crash.at)})` };
@@ -137,11 +144,13 @@ export function exclusionReason(machine: string, w: Subject, facts: ExclusionFac
   const c = facts.computers.find((x) => placeId(x.id) === id);
   if (!c) return { kind: 'capability', reason: `${id} is no computer this portal has` };
   if (!c.online) return { kind: 'machine-hold', reason: `${id} is offline${c.offlineSince ? ` since ${hhmm(c.offlineSince)}` : ''}` };
-  // w8420: a computer that takes no build or test work (LothLaptop) is kept off any work that builds, tests or times.
-  if (c.noBuildWork) {
-    const what = buildWorkOf({ title: '', brief: '', ...w } as Parameters<typeof buildWorkOf>[0]);
-    if (what) return { kind: 'capability', reason: `${id} takes no build or test work (${c.noBuildWork}): this is ${what}` };
-  }
+  // w8420, w8509: a computer's work settings (noBuildWork, noGpuWork, noLoadTests) keep the work they name off it.
+  const bar = barredWorkOf(c, { title: '', brief: '', ...w } as Parameters<typeof barredWorkOf>[1]);
+  if (bar) return { kind: 'capability', reason: workBarText(id, bar) };
+  // w9287: a timed leg or timed work never goes on a computer that takes no timed runs (m5, w1861) or no load tests (BEAST, w8509).
+  const isTimed = Boolean(w.timedLeg || w.pair?.timed || w.timedMark?.timed);
+  if (isTimed && c.noTimedRuns) return { kind: 'capability', reason: `${id} takes no timed runs (${c.noTimedRuns})` };
+  if (isTimed && c.noLoadTests) return { kind: 'capability', reason: `${id} takes no load tests (${c.noLoadTests})` };
   // A retry filed before w6754 has no failedOn: the cite the server itself wrote then stands for it (w6758, the w6756 review, 3).
   const legacy = w.pair?.retryOf && !w.pair.failedOn && w.pair.avoidWhy?.[id] === `an earlier leg of ${w.pair.retryOf} failed there (w2041)`;
   if (legacy) return { kind: 'failed-leg', reason: `a leg of ${w.pair!.retryOf} failed on ${id} (w2041, as the server cited it)` };
@@ -157,6 +166,13 @@ export function exclusionReason(machine: string, w: Subject, facts: ExclusionFac
   if (w.needs === 'game' && c.maxEditors === 0) return { kind: 'capability', reason: `${id} runs no editor` };
   const words = personWords(w, id, parent);
   if (words) return { kind: 'person', reason: words };
+  // w9287: explicit machine exclusions in a timed leg's brief (or its parent's brief), ignoring stale crash-hold lines.
+  if (w.timedLeg) {
+    const legEx = excludedMachinesFromText(w.brief, [id])[id];
+    if (legEx) return { kind: 'person', reason: `${w.id}'s ${legEx}` };
+    const parentEx = excludedMachinesFromText(parent?.brief, [id])[id];
+    if (parentEx) return { kind: 'person', reason: `${parent!.id}'s ${parentEx}` };
+  }
   return undefined;
 }
 
@@ -183,7 +199,19 @@ export function auditExclusions(w: WorkItem, facts: ExclusionFacts, parent?: Wor
     const person = /^a person's words\b/.test(why) || /^its constraints\b/.test(why);
     for (const m of pinIds) {
       const subject = person ? undefined : pinSubject(w, m, why);
-      out.push(person ? { source: 'machinePin', machine: m, keep: true, kind: 'person', reason: why } : subject ? { source: 'machinePin', machine: m, keep: true, kind: 'subject', reason: subject } : { source: 'machinePin', machine: m, keep: false, reason: `a pin with no person's words (${why.slice(0, 160)})` });
+      // w9287: if every other computer has a live exclusion reason (e.g. noLoadTests, noTimedRuns), the pin has a live basis.
+      const others = facts.computers.filter((c) => !pinIds.includes(placeId(c.id)));
+      const unpinned = { ...w, machinePin: undefined };
+      const allOthersExcluded = !person && !subject && others.length > 0 && others.every((c) => !!exclusionReason(c.id, unpinned, facts, parent));
+      out.push(
+        person
+          ? { source: 'machinePin', machine: m, keep: true, kind: 'person', reason: why }
+          : subject
+            ? { source: 'machinePin', machine: m, keep: true, kind: 'subject', reason: subject }
+            : allOthersExcluded
+              ? { source: 'machinePin', machine: m, keep: true, kind: 'capability', reason: `every other computer is excluded for a live reason (${why.slice(0, 120)})` }
+              : { source: 'machinePin', machine: m, keep: false, reason: `a pin with no person's words (${why.slice(0, 160)})` },
+      );
     }
   }
   const needs = w.status === 'queued' ? w.queuedFor?.needs : undefined;

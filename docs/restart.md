@@ -231,7 +231,7 @@ an elevated portal no longer elevates them.) Layers that keep the app non-elevat
 
 | File | Written by | Meaning |
 |---|---|---|
-| `restart.request` | scripts, `request_app_update`, the VM's `fffctl migrate --cut-over` | empty: stop now. JSON: drain first (`drain`, `drainMinutes`, `reason`, `update`, `hold`, and `relocate`: a portal base URL every connected daemon is sent to once the drain is done, before `drain.done`; a bad URL refuses the whole request) |
+| `restart.request` | scripts, `request_app_update`, the VM's `fffctl migrate --cut-over` | empty: stop now. JSON: drain first (`drain`, `drainMinutes`, `reason`, `update`, `hold`, and `relocate`: a portal base URL, or a project's `<hub>/p/<id>` (w8913), every connected daemon is sent to once the drain is done, before `drain.done`; a bad URL refuses the whole request) |
 | `relocate.result.json` | server | that relocate's outcome: `url`, `at`, `ok`, `error`, and per connected machine `machine`, `ok`, `note` |
 | `drain.done` | server | the drain finished (and the relocate, when asked); `restart.ps1` may stop the supervisor |
 | `resume.json` / `resume.done.json` | server | sessions to resume / the last one used |

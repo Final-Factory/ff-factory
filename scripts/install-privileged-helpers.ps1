@@ -92,11 +92,11 @@ function Remove-DedupRepairAce {
   "removed $RepairTask's ACE from refsdedupsvc ($tsid)"
 }
 $results = Join-Path $dir 'results'
-$actions = if ($Actions.Count) { @($Actions | ForEach-Object { $_ -split ',' } | Where-Object { $_ }) } else { @('mount', 'trim', 'compact', 'detach', 'reboot') + $(if ($PagefileGB -ge 4) { 'pagefile' } else { @() }) }
+$actions = if ($Actions.Count) { @($Actions | ForEach-Object { $_ -split ',' } | Where-Object { $_ }) } else { @('mount', 'trim', 'compact', 'detach') + $(if ($PagefileGB -ge 4) { 'pagefile' } else { @() }) }
 
 if ($Uninstall) {
   # -Actions limits the uninstall too (devdrive.ps1 remove takes deduprepair away this way: its arguments name no VHDX).
-  $gone = if ($Actions.Count) { $actions } else { @('mount', 'trim', 'compact', 'detach', 'reboot', 'pagefile', 'grow', 'dedup', 'deduprepair') }
+  $gone = if ($Actions.Count) { $actions } else { @('mount', 'trim', 'compact', 'detach', 'reboot', 'pagefile', 'grow', 'dedup', 'livedumps', 'deduprepair') }
   if ($gone -contains 'deduprepair') { Remove-DedupRepairAce }
   foreach ($a in $gone) { Unregister-ScheduledTask -TaskName "ffsb-helper-$a" -Confirm:$false -ErrorAction SilentlyContinue }
   "removed the tasks ffsb-helper-$($gone -join ', ffsb-helper-') (left $dir for its results)"
@@ -147,6 +147,13 @@ function Register-DedupRepair([string]$appSid) {
 }
 $svc = New-Object -ComObject Schedule.Service
 $svc.Connect()
+# w8513 (lothsahn: "never reboot LothDesktop or BEAST"): the reboot task is no longer one of the defaults, and an install with
+# the defaults takes an earlier one away. -Actions reboot still registers it, and even then the helper refuses to reboot unless
+# an administrator put may-reboot beside it in $dir.
+if (-not $Actions.Count -and (Get-ScheduledTask -TaskName 'ffsb-helper-reboot' -ErrorAction SilentlyContinue)) {
+  Unregister-ScheduledTask -TaskName 'ffsb-helper-reboot' -Confirm:$false
+  'removed the task ffsb-helper-reboot (w8513: no machine reboots unless it opts in)'
+}
 foreach ($a in $actions) {
   $name = "ffsb-helper-$a"
   if ($a -eq 'deduprepair') { Register-DedupRepair $sid; continue }
@@ -165,6 +172,8 @@ foreach ($a in $actions) {
   # dedup (w4502): a full pass every Sunday at 04:00, after the daily incremental job (02:00, about 30 min); the job caps
   # itself at 5 h, the task at 6 h. Only on a drive with ReFS dedup enabled: install it with -Actions dedup.
   if ($a -eq 'dedup') { $extra.Trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At '04:00'; $limit = New-TimeSpan -Hours 6 }
+  # livedumps (w9489): daily at 03:30 and at boot (a hang ends in a reset, and its dump must not wait a day for room).
+  if ($a -eq 'livedumps') { $boot = New-ScheduledTaskTrigger -AtStartup; $boot.Delay = 'PT2M'; $extra.Trigger = @($boot, (New-ScheduledTaskTrigger -Daily -At '03:30')); $limit = New-TimeSpan -Minutes 15 }
   $task = New-ScheduledTask @extra `
     -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $taskArgs) `
     -Principal (New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest) `

@@ -74,7 +74,7 @@ export function shortSlowTurns(t: { after: (fn: () => void) => void }) {
 export const BEN: Requester = { userId: 'ben', displayName: 'Ben' };
 export const LOTH: Requester = { userId: 'lothsahn', displayName: 'Lothsahn' };
 export const PEOPLE: UserInfo[] = [
-  { ...BEN, role: 'owner' },
+  { ...BEN, role: 'owner', portal: true },
   { ...LOTH, role: 'member' },
 ];
 /** Someone who is neither owner (w627: the message_person count still holds for her). */
@@ -115,7 +115,7 @@ export async function untilTurns(what: string, cond: () => boolean, turns = 500)
   }
 }
 
-export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number } = {}) {
+export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number; autoDispatch?: 'off' | 'shadow' | 'live' } = {}) {
   useFakeVault();
   t.after(() => setVaultContext(undefined));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-orch-'));
@@ -129,7 +129,8 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
     defaultModel: 'opus',
     protectedPaths: [],
     limits: { maxSessions: 30, maxUnity: 2, maxSandboxes: 4, minFreeGB: 0, minFreeRamGB: 0 },
-    orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: opts.notify ?? true },
+    // Existing dispatcher tests call decide_work/start_agent directly as the simulated dispatcher; keep shadow by default here while production defaults to live (w9223).
+    orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: opts.notify ?? true, autoDispatch: opts.autoDispatch ?? 'shadow' },
     worker: { permissionMode: 'bypassPermissions', effort: 'low' },
     unity: {},
   } as unknown as Config;
@@ -169,9 +170,9 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
     const r = await tool.handler(args);
     return { text: r.content.map((c) => c.text).join('\n'), isError: !!r.isError };
   };
-  /** Harness messages a session got carrying `tag` (notices gathered into one message each keep their tag at a line start). */
+  /** Harness messages a session got carrying `tag` (woken user/system turns or display-only system feed lines, w9224). */
   const heard = (id: string, tag: string) =>
-    store.readTranscript(id).filter((e): e is Extract<TranscriptEvent, { kind: 'user' }> => e.kind === 'user' && e.from === 'system' && e.text.split('\n').some((l) => l.startsWith(tag)));
+    store.readTranscript(id).filter((e): e is Extract<TranscriptEvent, { kind: 'user' | 'system' }> => ((e.kind === 'user' && e.from === 'system') || e.kind === 'system') && e.text.split('\n').some((l) => l.startsWith(tag)));
   /** What a personal orchestrator is told about message_person: its tool's description and its brief. */
   const toldAbout = (info: SessionInfo) =>
     `${agents.orchestratorBelt(info).find((x) => x.name === 'message_person')!.description}
@@ -189,7 +190,7 @@ export async function setupOnMachine(t: { after: (fn: () => void | Promise<void>
 
 // ---------------------------------------------------------------- w677: owners work across each other's requests
 
-export const OWNERS: UserInfo[] = [{ ...BEN, role: 'owner' }, { ...LOTH, role: 'owner' }, { ...CARA, role: 'member' }];
+export const OWNERS: UserInfo[] = [{ ...BEN, role: 'owner', portal: true }, { ...LOTH, role: 'owner', portal: true }, { ...CARA, role: 'member' }];
 export type UserEv = Extract<TranscriptEvent, { kind: 'user' }>;
 
 // ---------------------------------------------------------------- w343: which threads and reports a request claims
@@ -259,7 +260,7 @@ export const firstSaid = (store: Store, id: string) => (store.readTranscript(id)
 
 /** Each person has a Claude token of their own (config userClaudeEnv), so a process records whose it started on (ranFor). */
 export async function setupTwoAccounts(t: Parameters<typeof setupOnMachine>[0]) {
-  const env = await setupOnMachine(t, { people: [{ ...BEN, role: 'owner' }, { ...LOTH, role: 'owner' }] });
+  const env = await setupOnMachine(t, { people: [{ ...BEN, role: 'owner', portal: true }, { ...LOTH, role: 'owner', portal: true }] });
   (env.cfg as { userClaudeEnv?: Record<string, Record<string, string>> }).userClaudeEnv = {
     ben: { CLAUDE_CODE_OAUTH_TOKEN: `sk-ant-oat01-${'b'.repeat(40)}` },
     lothsahn: { CLAUDE_CODE_OAUTH_TOKEN: `sk-ant-oat01-${'l'.repeat(40)}` },

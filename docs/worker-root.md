@@ -439,6 +439,12 @@ when a new place in the daemon names the home folder, AppData or the system temp
 | Backtrace's crash database | `<persistentDataPath>/backtrace` | same | same | **fixed** (w5348, game PR #4260): when `FF_GAME_DATA_DIR` is set, `BacktraceVersionedDatabase.Redirect` points the client's database at `<root>/gamedata/backtrace` before any `Awake`, where `NativeCrashCollector` already read its sessions; players keep `${Application.persistentDataPath}/backtrace` (`Assets/Main Backtrace Configuration.asset:44`). A branch or build from before that PR still writes the old folder |
 | The Unity editor's Analytics file (`Unity/<project cloud id>/Editor/Analytics/values`, about 140 bytes of engine and app version) | `AppData\LocalLow\Never Games\finalfactory\Unity\...` | `~/Library/Application Support/Never Games/finalfactory/Unity/...` (expected; not seen) | `~/.config/unity3d/Never Games/finalfactory/Unity/...` | **exception** (w5348): the editor's own analytics writes it under `persistentDataPath` on every launch even with the project's Unity Analytics off (`ProjectSettings/UnityConnectSettings.asset` `UnityAnalyticsSettings.m_Enabled: 0`; BEAST's copy last written 2026-11-23 14:11 by a 6000.3.19f1 editor). Unity documents no command-line option or environment variable that moves or stops it: the manual's only switch is Preferences > General > Disable Editor Analytics (an EditorPrefs value, a person's setting) or the Unity ID privacy page ([EditorAnalytics](https://docs.unity3d.com/Manual/EditorAnalytics.html)). `persistentDataPath` itself has no setting on Windows (the LocalLow known folder) or macOS (the home folder); on Linux it follows `XDG_CONFIG_HOME` ([persistentDataPath](https://docs.unity.com/en-us/engine/6000.3/script-reference/unityengine/application/persistentdatapath)), but setting that for the editor also moves every child process's config (git, gh) and Unity still writes some files to `~/.config/unity3d` ([UUM issue, Won't Fix](https://issuetracker.unity3d.com/issues/linux-editor-saves-some-data-to-slash-dot-config-slash-unity3d-even-if-xdg-config-home-is-redefined)), so it is not used. Slot players write no such file (none on BEAST) |
 | Steam | the Steam client's own folders | same | same | **exception**: the person's Steam |
+| Hugging Face's folder (the voice tools' Whisper and Kokoro; any child that loads a model by name) | `%USERPROFILE%\.cache\huggingface` | `~/.cache/huggingface` | same | **fixed** (w9769): the portal's and each daemon's voice tools set `HF_HOME=<toolsDir>/hf-home` for the setup and the running workers (`server/voiceSetup.ts` hfHome, voiceSetupEnv; `server/voice.ts` PyCommand). Their models were always downloaded into `<toolsDir>/models` (`download_model(..., output_dir)`). On macOS and Linux every other daemon child has `XDG_CACHE_HOME=<root>/cache/xdg`, which huggingface_hub follows. A run outside FF Factory (a person's own `scripts/narration/narration_import.py`, which loads faster-whisper by model name) still writes `~/.cache/huggingface`. The 7.1 GB there on m5 (w9767) comes from no writer in this code today; its owner decides whether to keep it |
+| Codex: `~/.codex`, `~/.cache/codex-runtimes`; `~/.cache/firefly2` | — | yes | — | **not FF Factory** (w9769): no code here starts Codex or names `CODEX_HOME` (`server/outsideWrites.test.ts` fails if one does). `server/strayWrite.ts` only leaves a worker's own `$HOME/.codex` open to its Write tool, and that `$HOME` is the worker's home under `<root>/home/workers` where worker isolation is on. Nothing in this repo, the game repo's scripts or the ff-agents skills names `firefly`. All three are the person's own tools |
+| `~/.config/finalfactory/unity-slots.json`, `~/.config/finalfactory/player-slots.json` | `%ProgramData%\FinalFactory\player-slots.json` | yes | yes | **exception** (w469, w576, w5377): pointers of a few hundred bytes. `scripts/worker/worker.ts` (writeSlotsPointer, writeMacSlotConfig) writes them once at install, so that `unity_slot.py` and `player_slots.py` started outside the daemon find the root, and its uninstall removes them. The scripts only read them. Inside FF Factory, `FF_UNITY_SLOTS` and `FF_PLAYER_SLOT_ROOT` come first |
+| `~/.config/ffdiscord`, `~/.config/ffbox`, `~/ff-pipeline` | same under the profile | yes | yes | **exception** (w9769): the Discord bot's config (its token) and read cursors, which a person sets up on the watch host (`FFDISCORD_HOME` moves them). A sandbox worker's `~` is its own home under `<root>/home/workers` where worker isolation is on, and its Max posts go through the daemon (`FF_MAX_EVENTS`). `~/ff-pipeline` belongs to the game repo's standalone `scripts/pipeline`, which no FF Factory code starts (`FF_PIPELINE_HOME` moves it) |
+| The person's Claude Code folder: `~/.claude/projects` transcripts from before w5305, `~/.claude.json` | `%USERPROFILE%\.claude` | `~/.claude` | same | **exception** (w9769, measured on m3 2026-12-18): no FF Factory session has made a transcript under `~/.claude/projects` since 2026-11-23 11:33 (file birth times; only the person's own sessions since). Later modified times there (2026-12-13 on m3; on m5 w9767 saw 2026-12-12, by the same pattern but not measured there) come from the daemon's transcript scrubber, which masks secrets in the old files in place (`machine/daemon.ts` CliScrubber `legacyProjectsDirs`). The usage probe runs on the machine's own login there with `persistSession: false` (no transcript), and Claude Code keeps `~/.claude.json` up to date. `agentClaudeEnv` still falls back to `~/.claude` for a launch without its own credential (none since the vault: every agent carries a vault token) or before the tools publish has installed the plugins (2.8). The old FF Factory transcripts (2.9 GB on m5) stay until their owner decides (w9769) |
+| `~/.cache/uv`, `~/.cache/gh`, `~/.cache/watch_video` written by runs outside FF Factory | — | yes | yes | **not FF Factory** (w9769, measured on m3): the daemon gives every child `UV_CACHE_DIR`, `XDG_CACHE_HOME` and `FF_WORKER_ROOT` (`rootEnv`, applied to its own `process.env` at start). On m3 the newest `~/.cache/gh` file is from 2026-11-23 02:14 (the w5297 move) and `~/.cache/watch_video` from 2026-09-30. `~/.cache/uv` was still written on 2026-12-17 by `uvx` installing a FastMCP server (cyclopts, fastapi): the person's own Claude Code MCP entries (`~/.claude.json`, `~/.local/bin/uvx`), not a daemon child |
 | `ff-leftovers launch` (a program for a person) | its temp and home | same | same | **exception** (w4047): the person goes on using it |
 
 ### 2.8 Claude Code's folder (w5305)
@@ -1666,6 +1672,61 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       per `rd` or `rm` call, as its copies do (on Windows a remove may run `rd` twice, by the plain path and then the
       `\\?\` one). A leftover `.ff-gone-` folder whose remove fails or runs out of time waits an hour and is named in the
       log line, and leftovers go after the gone sandboxes, so one never stops the rest.
+  - *Dead slot caches* (`pruneDead`, w8594, lothsahn: "why did they not get cleaned up by the daemon automatically?"). The
+    gone rule never takes a light folder's cache: a light folder stays listed (idle) until it is deleted, and its id is
+    reused. On 2026-12-06 w8581 freed about 19 GB of V: on LothDesktop by hand from 18 such caches (2.6 to 13.8 GB each).
+    In the same gone lane, a folder under `cache/slots` is dead when all of these hold:
+    - its sandbox is a light folder (`agentN`) the pool lists as idle, or a light folder the pool no longer lists, not on
+      disk, whose folder is younger than `GONE_MS` (older ones are the gone rule's);
+    - the daemon has its welcome and the ledger's owners, and no session of the ledger with a request not closed works in
+      that sandbox (this covers a stopped worker after a daemon restart). No entry of that sandbox runs (its process or agent
+      host) or is waited for (`resumable`). An agent host whose sandbox the daemon does not know counts every sandbox in use,
+      and so does a check that throws;
+    - it is a plain folder, not a link, its uv clone is not being pruned, and the clones' lane is not making or refreshing it;
+    - nothing in it two levels down changed for 2 h (`DEAD_MS`).
+
+    Game sandboxes (`slotN`) are never judged, so their warm caches stay. daemon.json `deadSlotCacheMode` sets what
+    happens, and takes effect at the daemon's next start (its start line says the mode; from the portal: `ops_worker
+    machine_update` with `dead_slot_cache: "off"|"warn"|"on"`, w8623):
+    - `"warn"` (the default) logs each dead cache once per daemon start (and again when it changes), with its size measured
+      off the daemon's loop and outside the gone lane (warn removes nothing), and lists it in the
+      cleanup facts (`deadSlotCaches`). `ff-leftovers` shows it as a KEEP row of kind `slot-cache` saying it is dead and
+      that the daemon would remove it under `"on"`. It is never a DELETE row: a worker's plain delete has no merge-back and
+      no last check, and under warn it would enforce the rule.
+    - `"on"` also removes it, as the gone rule does: the in-use check runs again just before the rename, then the folder is
+      renamed, merged back and removed (a light folder made again under that id meanwhile keeps it). Under `"on"` the clones' pass neither refreshes an idle light folder's cache nor
+      clones one for an idle light folder with no cache folder (otherwise it would be made only to be removed again 2 h
+      later). A worker that starts there makes the folder busy, so it gets a clone at the clones' next pass, and its tools
+      fill a cold cache until then. A newly made light folder is cloned at once (`ensure()`).
+      Under `sharedLock` `"on"` (w8623, review of the enforce) it removes only the caches of light folders that are gone;
+      an idle light folder the pool still lists keeps its cache, said once as `slot caches: on, kept warn-only: ...`. A
+      worker resumed in its old light folder is started with no create op, so no `ensure()`, and `slotCacheEnv` points it
+      at the missing clones: it would run on cold caches until the clones' next pass reached that folder.
+    - `"off"` is the way back: nothing is judged or listed, as before w8594.
+
+    Turning it `"on"` is lothsahn's call.
+  - *Clones on a disk with no block clones* (w9062): on Linux ext4 (biscuit) `cp -a --reflink=auto` makes a full copy, so
+    15 light folders' clones took 86 GB, about 8 GB each, most of it the seed's uv. Four things bound that:
+    - **Hard links for content-addressed entries.** On Linux, when a probe copy with `COPYFILE_FICLONE_FORCE` in the slot
+      folder fails (ext4: EOPNOTSUPP), the clone hard-links (`cp -al`) only the entries a tool replaces by rename and never
+      writes in place: uv's `archive-v<N>`, npm's `_cacache/content-v<N>` and Playwright's browser revisions. The rest
+      (uv's wheel pointers and indexes, cacache's `index-v5`, which it appends to in place, Playwright's `.links`, all of
+      cargo and the Unity package cache) is copied as before. The marker lists the linked tools (`linked`) and the clone
+      line ends `hard-linked the seed's content-addressed entries of ...`. A link `cp` refuses is copied instead and named.
+      Residual: uv itself hard-links archive files into a project's `.venv` on Linux (its default `link-mode`), so a
+      program that edits an installed file in place, instead of reinstalling, would change the seed's copy and every
+      linked slot's. uv's own cache has this property on any machine with one shared cache; a reinstall replaces the file.
+    - **Never under `sharedLock` `"on"`.** Its fence (lockIn.ts) requires the seed's files to have one link each, since a
+      link is a way in. Under `"on"` a linked tool counts as missing: `sharedLockBlockers` names the folder, and the
+      clones' pass remakes it as a copy once the sandbox is idle. daemon.json `slotCacheLinks: "off"` turns linking off
+      everywhere (default on; Linux only).
+    - **The uv seed is pruned before it is cloned** (`UvCachePruner.fresh`, unless a prune ran in the last 6 h), so its
+      garbage (6.1 GB freed on biscuit at one prune) is never copied into a new clone.
+    - **No clone while the disk is short of space.** While the pool's disk state is not `ok`, or the last clean-up pass
+      ended below its soft threshold, the clones' pass and `ensure()` make and refresh nothing (said once when it starts
+      and once when it ends); tools run on cold caches meanwhile.
+    - **Lazy clones under `sharedLock` `"warn"`** too: an idle light folder with no cache folder waits for `ensure()` or its
+      first worker, as it already did under `deadSlotCacheMode` `"on"`.
   - *An idle listed slot's uv clone* (`pruneUvClones`): each environment a slot builds unpacks wheels into `archive-v0`
     (slot4's held 8.5 GB in 214k files a day after its clone, against the 2.4 GB seed).
     - Once a day per slot, counted from its clone or its last prune, while the sandbox is idle (no agent, editor or

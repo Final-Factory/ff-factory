@@ -172,7 +172,7 @@ function at(root: string, session: string, live: string[], mode?: CheckoutPinMod
   return {
     ...real,
     max: 1,
-    facts: { at: new Date(NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live, resumable: [], open: [], closed: [], owners } as unknown as FfuSlotDeps['facts'],
+    facts: { at: new Date(NOW + 60_000).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live, resumable: [], open: [], closed: [], owners } as unknown as FfuSlotDeps['facts'],
     now: () => NOW + 60_000,
     freeGB: () => 500,
     write: () => undefined,
@@ -189,7 +189,7 @@ function plantedSlot(t: { after: (fn: () => void) => void }) {
   fs.writeFileSync(path.join(wt, 'wip.rs'), '// not committed\n');
   const own = path.join(w.base, 'own.git');
   g(['init', '-q', '--bare', own]);
-  fs.rmSync(path.join(wt, '.git'));
+  fs.rmSync(path.join(wt, '.git'), { recursive: true, force: true });
   fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${fwd(own)}\n`);
   return { ...w, wt };
 }
@@ -298,6 +298,8 @@ test('w7100 (w7324 L1): under enforce a worker switching its own clean slot to a
   const gitDir = path.resolve(wt, g(['rev-parse', '--git-dir'], wt));
   const outside = path.join(w.base, 'victim');
   fs.writeFileSync(outside, 'keep');
+  // w5616: a slot clone's take fetches into its own git folder, so FETCH_HEAD is already there.
+  fs.rmSync(path.join(gitDir, 'FETCH_HEAD'), { force: true });
   fs.linkSync(outside, path.join(gitDir, 'FETCH_HEAD'));
   const a = at(w.root, 'aaaa1111', ['aaaa1111'], 'enforce');
   let err = '';

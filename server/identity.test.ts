@@ -66,7 +66,7 @@ test('logins: the first is the owner, later ones members; names and roles are ke
   await auth.setUser('ben', 'correct horse battery');
   await auth.setUser('lothsahn', 'another long password', { displayName: 'Lothsahn' });
   assert.deepEqual(auth.userInfos(), [
-    { userId: 'ben', displayName: 'ben', role: 'owner' },
+    { userId: 'ben', displayName: 'ben', role: 'owner', portal: true },
     { userId: 'lothsahn', displayName: 'Lothsahn', role: 'member' },
   ]);
   await auth.setUser('lothsahn', 'a third long password');

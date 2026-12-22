@@ -1,5 +1,6 @@
-# FF Factory (w6038): sourced by the hooks beside it, which every ffu slot's checkout runs (ffu-slot take sets the shared
-# clone's core.hooksPath to this folder, in FF Factory's own code, which no worker writes). A worker's git write in a slot
+# FF Factory (w6038): sourced by the hooks beside it, which every ffu slot's checkout runs (ffu-slot take sets the slot
+# clone's own core.hooksPath to this folder at every take, w5616, and the shared clone's; in FF Factory's own code, which
+# no worker writes). A worker's git write in a slot
 # its session (FF_SESSION_ID) does not hold, or on a branch other than the one ffu-slot recorded for the slot, is refused,
 # naming the slot, its holder and the holder's branch (w5681 merged into another worker's branch from a slot path a saved
 # script named). The holder is read from `<slot>/holder`, which ffu-slot writes beside the checkout with slots.json

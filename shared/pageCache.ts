@@ -53,14 +53,26 @@ export function bootFrom(raw: unknown, build: string | undefined, now: number): 
   return { base: app, user: r.user, show: !!build && r.build === build && age >= 0 && age < PAGE_CACHE_SHOW_MS, savedAt: r.savedAt };
 }
 
-/** What the first socket of a page with a saved copy sends: the copy's rev, its parts' hashes and whose it is. */
-export function bootQuery(boot: PageBoot): { have: string | undefined; parts: string | undefined; u: string } {
-  return { have: boot.base.sessionsRev, parts: partsHave(boot.base), u: boot.user };
+/**
+ * Whose copy a page holds (w8913, F9): the person, and on a cell's page the project as well (`wingman:ben`), so a copy
+ * saved in one project's tab is never taken for another project's by the same person. Final Factory's is the person
+ * alone, as before.
+ */
+export function copyOwner(user: string, project?: string): string {
+  return project ? `${project}:${user}` : user;
 }
 
-/** The server takes a page's rev and hashes only from a copy of the signed-in person's (`u` absent: a page's own state). */
-export function holdsOwnCopy(u: string | null | undefined, user: string | undefined): boolean {
-  return u === null || u === undefined || u === user;
+/** What the first socket of a page with a saved copy sends: the copy's rev, its parts' hashes and whose it is. */
+export function bootQuery(boot: PageBoot, project?: string): { have: string | undefined; parts: string | undefined; u: string } {
+  return { have: boot.base.sessionsRev, parts: partsHave(boot.base), u: copyOwner(boot.user, project) };
+}
+
+/**
+ * The server takes a page's rev and hashes only from a copy of the signed-in person's (`u` absent: a page's own state).
+ * `project`: the project the server answers for when it is a cell (w8913); Final Factory's hub passes none.
+ */
+export function holdsOwnCopy(u: string | null | undefined, user: string | undefined, project?: string): boolean {
+  return u === null || u === undefined || (user !== undefined && u === copyOwner(user, project));
 }
 
 /**

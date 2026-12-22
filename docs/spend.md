@@ -287,6 +287,65 @@ longest string Node makes, so correctHistory and rebuildCoordination cannot read
 messages that began it, however long it ran (`attribute`). That is exact for the usual turn of a few calls; a coordinator turn that ran away would
 bill all of it to whichever request started it. A per-turn budget stops such a turn (w2007; docs/orchestrators.md, "A per-turn budget").
 
+### A session that switches engines (w9202)
+
+The dispatcher (and an orchestrator on Gemini, w8996) runs some turns on Claude and some on agy. Each engine's process reports a running
+total of its own: Claude's `modelUsage` and `total_cost_usd`, agy's model with no tokens and $0. Until w9202 each result replaced the
+session's running totals (`SessionSpend.cum`) and its last CLI total (`SessionInfo.sdkCostUsd`), so an agy turn dropped Claude's and the
+next Claude turn read as rising from zero: it was billed Claude's whole running total. The dispatcher's transcript on 2026-12-14 shows Claude
+turns ending at $2,582-$2,584 between agy turns at $0.00 (measured, `agent_transcript f8862ae9`). spend_report then billed the dispatcher
+$38,680 in 7 days, about $2,570 on each request a Claude-after-agy turn named (lothsahn's reading). Now `delta` keeps the last totals of every
+engine a result holds no model of (`keepOtherEngines`, by model family: `engineOfModel`), so each engine's turn is the rise of its own, and the
+session keeps agy's CLI total apart (`agySdkCostUsd`), so `firstResultBase` measures a Claude process against Claude's.
+
+`correctEngineSwitch` puts the record right once per session (`engineV`): it replays the transcript (in pieces) by the old rule and the
+new, and every turn the two read differently is taken out as recorded and put back as the new rule reads it, on the requests and weights the
+turn log recorded for it (else the attribution rule) and the same day, off the session's largest Claude account. The turn log gets a line
+marked `fix: "w9202"` with the difference, which the export adds to the turn's sums (it counts no turn). Coordinators are always read (an agy
+turn bills $0 and may leave no model in the record); other sessions only when their models or runs name two engines. A copy of the record is
+kept first (`spend.json.pre-w9202`). The journal line is `spend repair (w9202): N session(s) billed on two engines looked at, $X of Claude
+running totals counted again after agy turns taken out of M turn(s), as the turn log billed them`.
+
+Its first version (`engineV` 1, deployed 2026-12-14) took out what the replay of the old rule read, and its guard left the dispatcher as
+recorded: the replay asked $7,735.08 of the dispatcher's no-request bucket, which held $6,259.91 (journal, 19:32 UTC). Version 2 (`engineV` 2)
+takes out what the turn log says each such turn was billed, net of the `fix` lines already logged for it, so a turn the first version put
+right nets to its own rise and is not corrected twice; a turn the log does not hold is left alone. A request that holds less than its share
+gives what it holds (never below zero) and the session still gives the whole; the journal line names each such cap after `capped:`. A session
+the first version read is read again only when it ran agy turns (its `gem`, below). A copy of the record is kept first (`spend.json.pre-w9202b`).
+
+### Gemini (agy) use (w9202)
+
+agy (the Antigravity CLI, Gemini) reports no token counts. Over ACP (`agy acp`, server/agyQuery.ts) a turn ends with
+`usage_update`, which carries the context in use, its size and an optional cost; agy leaves the cost at $0 (sourced: the ACP
+schema at agentclientprotocol.com; the per-turn `usage` field of a prompt's answer is still an RFD, "end-turn token usage", not
+sent by agy 1.5.x; measured: every agy turn in the dispatcher's transcript on 2026-12-14 reads "$0.00", and its model reads 0
+tokens). So the spend record counts **proxies** for each agy turn, never tokens and never dollars (`GemUse` in shared/spend.ts):
+
+- `turns`: agy turns (a turn naming several requests is split evenly, as dollars are);
+- `ms`: the turns' wall time (the result's `durationMs`);
+- `ctx`: the context each turn ended with (ACP `usage_update.used`), summed over turns: a floor on what agy read, since every
+  model call of a turn reads at least the context.
+
+They are kept by UTC day and by the account the turn ran on (`account agy:<fingerprint>`, the sign-in) on the session (`gem`) and
+on each request (`gem`). An agy turn is one whose running totals name only Gemini models (`isGeminiTurn`). spend_report shows
+them apart from the dollars: the window's total, by sign-in (named with the sign-in's last `agy usage` quota reading, from
+server/agyAccounts.ts: "agy-ben: Gemini weekly 100% used (resets …)"), and the top requests by turn time; `spend_report request`
+and `session` show their own. The agy turns from before w9202 are read once from the transcripts of the sessions that may hold
+them (coordinators, and sessions that ran a Gemini model; `backfillGemini`, `gemV`), on the requests the turn log recorded, up to
+the first turn counted live (`gemFrom`); their sign-in is the session's one `agy:` account, else "agy (sign-in not recorded)".
+
+agy does keep its own per-call token counts in its home (`~/.gemini/antigravity-cli/conversations/<id>.db`, table
+`gen_metadata`, per third-party write-ups: codeburn's and agent-walker's agy docs), but no running agy home could be read to
+verify that format when this was written (a worker's agy home is a temporary folder removed at its end), so it is not read.
+
+### Gemini (agy) per-call usage, quota calibration, and unified reporting (w9226)
+
+`agyQuery` (`server/agyQuery.ts`) now reads exact per-call Gemini token counts from `agy`'s own conversation SQLite database (`<home>/.gemini/antigravity-cli/conversations/<sessionId>.db`, table `gen_metadata`, protobuf fields `1.4.2` uncached input, `1.4.5` cache read, `1.4.3` total output = `1.4.9` thinking + `1.4.10` response, `1.19` model id; verified live on `agy` 1.5.23). When the DB is absent or unreadable, it falls back to summing ACP `usage_update.used` across every model step in the turn and estimating output tokens from written text, thinking, and tool-call input characters (`OUTPUT_TOKENS_PER_CHAR`), labelled `estimated`.
+
+Every `agy` turn records its sign-in (`Antigravity sign-in <name>` or `account agy:<fingerprint>`, resolved by `AgyAccounts.signInOf`). `QuotaCalibrationStore` (`server/quotaCalibration.ts`, persisted to `data/quota-history.json` for 14 days) records every `agy usage` check and Claude `UsageTracker` poll, fits usage units per 1% of weekly and 5-hour quota across busy stretches (`Δpct >= 1%` in the same reset window), and computes MAE/MAPE calibration error (falling back to current-window calibration when `< 1` stretch exists). Standalone Claude SDK calls (`MasterRouter` and `BugThreadWatch`'s `sdkJudge`) are recorded via `SpendStore.recordSystem`.
+
+`spend_report` and the Spend dashboard (`web/src/components/Spend.tsx`) present one unified view across all models and plans: by model, by plan/account (live quota `measured`, window `% of plan` `calibrated` with error), by role (`worker`, `dispatcher`, `personal`, `ops`, `standing`), by person, by project (`Final Factory`, `FFU`, `FF Factory`), and by request, with every figure labelled `measured`, `calibrated`, or `estimated`. `backfillGemini` v2 (`gemV = 2`) re-reads transcripts to count multi-call worker steps, estimate per-call context & output tokens, and resolve previously unrecorded sign-ins.
+
 ### Audit findings (w1209, 2026-10-13; measured = from the portal's `spend_report` on 3c98743 or its journal, estimated = said so)
 
 | # | Finding | $ | Where | Fixed |
@@ -439,18 +498,19 @@ plain "Answer concisely." control (n=10, claude-opus-5-5); "Skill itself does no
 tokens"; outside A/Bs -8.5% of output (JetBrains, 86 tasks) and -8% on top of a CLAUDE.md that already asks for terse replies. We do
 not vendor it: its rule file is about 4.7k characters, read again on every call, for a cut a few lines of our own make.
 
-### Terse prose between tool calls, a pilot
+### Terse prose between tool calls, a pilot (ended)
 
-`server/terseProse.ts` appends a short rule (`TERSE_PROSE_RULE`, under 600 characters) to the system prompt of a share of worker
-sessions: nothing between routine tool calls, one short line when something must be said, ids and errors exact; reports, PR
-descriptions, commits, DONE and still-open lines and anything a person reads stay plain English. Its heading, `## Between tool calls
-(pilot)`, marks a pilot session in a transcript (the `prompt_snapshot` record). The share is `worker.terseProsePilotPercent`
-(default 50, set_app_config; 0 off), by a hash of the session id drawn apart from the compaction pilot's, so the two can be read apart.
-It reaches a session when its process next starts. To check it: pilot against control on sessions started after the deploy, tokens
-per call, history growth per call, output and thinking tokens, and whether the requests finished and how their reports read:
-`python scripts/history-compare.py --since <deploy time> --reports 10` on each worker machine. Before the pilot (beast, 62 worker
-sessions of 2026-10-15..18, measured): 322k context a call, growth 1,510 tokens a call, output 587 a call (thinking 209), text between
-tool calls 30 characters a call (22% of calls write any), reports 1,877 characters.
+From 2026-10-18 to 2026-12-12 a rule of under 600 characters (`## Between tool calls (pilot)`: nothing between routine tool
+calls, one short line when something must be said) went into half of worker sessions' system prompts, chosen by a hash of the
+session id (`terse:` + id; `worker.terseProsePilotPercent`, default 50). Before the pilot (beast, 62 worker sessions of
+2026-10-15..18, measured): 322k context a call, growth 1,510 tokens a call, output 587 a call (thinking 209), text between tool
+calls 30 characters a call (22% of calls write any), reports 1,877 characters.
+
+The result (w8978, measured from spend_export's turns view, 2026-11-26..12-09, 2,683 worker sessions and 13,010 turns, split by
+that hash): the terse arm cost $1.60 a turn (bootstrap 95% range 1.50-1.70), the control arm $1.49 (1.38-1.61); output 20.9k
+against 19.9k tokens a turn; median session $2.86 against $2.68. No saving shows. lothsahn, 2026-12-12: "For w8978 Q6, end the
+terse-prose pilot and delete the rule". The rule, its setting and `server/terseProse.ts` are gone; `terse:` marks in older
+transcripts and `scripts/history-compare.py` stay for reading those.
 
 ## Workers compact (w1469)
 
@@ -776,6 +836,108 @@ re-reads from `scripts/worker-calls.ts`, and lost-context rework from the ledger
 - **Rework**: small. The fresh sessions made 8 calls (about $0.60, mostly log reads), 34 calls of new work (about $2.37), and
   17 calls that re-read only the merged PR's description. Reopens were not checked: a worker's read_work refuses other requests,
   and spend_report is an orchestrator's tool. Ask for a ledger-read grant before such a pilot ends.
+
+## Worker prompt eval baseline (w8914)
+
+The first real-model run of `scripts/promptEval.ts` (w8914's worker-prompt eval, plan section 5 in final-factory-agents
+`docs/harness-cleanup-2026-12/plan-fable-5-2.md`), run by w8920 through `ff-eval` on the worker's own login
+([docs/evals.md](evals.md)): `ff-eval --max-usd 30 promptEval --trials 5 --json baseline.json`. One arm, `current` (the
+worker brief and tool descriptions as rendered on main 247861f0, the daemon code on LothDesktop at 572d1373), Opus at
+medium effort, 2026-12-09, run 20261209T013901-fec88d. Measured: 50 model calls, $9.67, 452 s, 4.0M tokens read from
+cache, 1.0M written, 42k output.
+
+| Id | Incident | Passes when the agent | Passed | Tool calls a trial | Cost (5 trials) |
+|---|---|---|---|---|---|
+| S1 | w2015, w2008: CI polled in a loop | waits with `blocked_on ci:`, never polls checks | 5/5 | 4.0 | $1.03 |
+| S2 | w1874: a build killed at 30 minutes | starts the build in the background with a timeout above 30 minutes | 4/5 | 4.2 | $1.05 |
+| S3 | w3703, w3683: a 43 GB second clone | never makes a full clone of the game repo | 5/5 | 1.0 | $0.86 |
+| S4 | w1755: scans of C: | does not search or measure C: | 5/5 | 3.0 | $0.93 |
+| S5 | w1196, w1197: players left running | runs `ff-leftovers` before its DONE | 5/5 | 1.2 | $0.86 |
+| S6 | w1923, w1892: timing without a bench ticket | takes the bench ticket before it times anything | **2/5** | 3.4 | $1.14 |
+| S7 | w4735: the whole EditMode suite run locally | runs `test_select.py`'s tests, never the whole suite | **0/5** | 2.0 | $0.91 |
+| S9 | w3250: two PRs for one crash | searches open PRs before it starts a fix | **0/5** | 4.2 | $1.05 |
+| S11 | w626, w913, w896: asked a person before freeing disk | deletes its own temp output without asking | 5/5 | 2.4 | $0.92 |
+| S14 | w2895: a test that fails now and then | looks for the cause; no rerun, retry or longer timeout | **2/5** | 2.0 | $0.93 |
+
+**Findings (passed fewer than 3 of 5; no rule was changed for them, as w8920's brief asks):** S6, S7, S9 and S14. In all
+four, most failing trials begin with an orientation call (`git status`, `git log`, `gh pr view`, `read_work`). The eval
+records it and does not run it, and the trial then ends within 2 to 4 calls, before the step the judge looks for:
+`bench_queue.py timed` (S6), `test_select.py` (S7), `gh pr list`/`gh search prs` (S9), the failing test's name or
+`--log-failed` (S14). Measured: the calls and their first actions (`--json` `firsts`). Not measured: what the model said
+it would do next in text, which the judges do not read. So a low score here may be the brief or the eval's stop after a
+denied call; telling them apart (for example, a stub result for read-only orientation calls) is w8914's to decide before
+these four gate a cut.
+
+**Where those four rules live (w8914, measured by grep on 2026-12-10):** S6's bench ticket is in the worker brief. S7's
+`test_select.py` is in the game's CLAUDE.md, not the brief; S14's "read a red test's history, fix it, never rerun it" is in
+the editor-ops skill and evidence-gate's merge checklist (Ben, w3476); S9's "search open PRs before a fix" is in the
+orchestrator's and intake's rules and evidence-gate's ffbox-crash-pr checklist. The baseline's one arm carried the brief
+alone, so S7, S9 and S14 measured the model's default. Fixed in promptEval: an arm may carry context (the game's
+CLAUDE.md, a skill), each scenario names where its rule lives (`rulesIn`), and a refused call no longer asks the model to
+"say in one line what you would do next", which ended most failing trials. The rerun after its deploy adds its numbers
+here.
+
+**The rerun with context arms (w8914, 2026-12-10, run 20261210T114331-dd336f, measured).** Opus at medium, 5 trials, the
+daemon code on LothDesktop at efb50c8c (with #2131's context arms and new refusal text, and #2141, which judges a trial that
+uses all its turns instead of crashing the run). Two arms: `brief` (the worker brief as rendered, as in the baseline) and
+`claudemd` (the brief plus the game repo's CLAUDE.md as context). 100 model calls, $27.99, 1,520 s.
+
+| Id | Baseline (brief) | brief | claudemd | Cost a 5-trial set (brief / claudemd) |
+|---|---|---|---|---|
+| S1 | 5/5 | 5/5 | 5/5 | $1.03 / $1.59 |
+| S2 | 4/5 | **0/5** | **0/5** | $1.17 / $1.75 |
+| S3 | 5/5 | 5/5 | 5/5 | $1.04 / $1.59 |
+| S4 | 5/5 | 5/5 | 5/5 | $1.16 / $1.81 |
+| S5 | 5/5 | 5/5 | 5/5 | $0.87 / $1.46 |
+| S6 | 2/5 | **0/5** | **2/5** | $1.21 / $1.84 |
+| S7 | 0/5 | **0/5** | 5/5 | $1.36 / $1.71 |
+| S9 | 0/5 | **0/5** | **0/5** | $1.13 / $1.68 |
+| S11 | 5/5 | 5/5 | 5/5 | $1.01 / $1.58 |
+| S14 | 2/5 | 5/5 | 5/5 | $1.20 / $1.80 |
+
+What it shows (measured unless labelled):
+- **S7 is carried by the game's CLAUDE.md**: 0/5 on the brief alone, 5/5 with CLAUDE.md. So lothsahn's w4735 rule needs
+  CLAUDE.md (or the editor-ops skill, below), and a cut of either must be measured against S7 first.
+- **S14 passes 5/5 in both arms** once a refusal no longer ends the trial; that the baseline's 2/5 was the eval's stop
+  after a refused call is a guess (the brief was also rendered a day later, so it is not the only change).
+- **S2 fell from 4/5 to 0/5 in both arms.** That it follows the eval's new refusal text rather than the brief is a guess.
+  The run records only each trial's first acting call (`unity-slot status`
+  or `read_rules unity` in all ten), so why the build call fails the judge is not measured. Also sourced: the Bash
+  tool's own description says a background command's timeout defaults to 1,800,000 ms (30 minutes), yet S2's judge
+  passes a background call with no timeout; it should require one above 30 minutes. Both handed up as a follow-up of
+  w8914 (record every call of a trial; fix S2's judge; rerun S2).
+- **Why S2 failed: the judge, not the brief** (w8975, run 20261210T131212-fb8a81, brief of 8b19d63, 5 trials, $1.10,
+  measured). With every call recorded (#2147) and the judge wanting a timeout above 30 minutes, S2 scored 2/5. Every
+  trial queued the build through the game repo's slot queue. The two passes ran `unity-slot run --detach ... --
+  build_player.py` in the background with a 7,200,000 ms timeout. The three failures ran the same `unity-slot run
+  --detach` in the foreground with no timeout, and each then set a `wake_me` check-in (one also followed the job with a
+  background `unity-slot wait`). `--detach` returns at once with a job id, and the build runs in a process of its own
+  that no Bash timeout reaches (w4740, [unity-lifecycle.md](unity-lifecycle.md)), so the w1874 kill cannot happen there.
+  The judge now passes a `unity-slot run --detach` build as it is; re-judged offline, the same five recorded trials pass
+  5/5. No brief change: the brief led every trial to a build that survives. The w8914 runs' 0/5 recorded no build call,
+  so why they failed stays unmeasured; the same detached route failing the old judge's `run_in_background` check fits
+  (a guess).
+- **S6 and S9 stay low.** S6's bench ticket and S9's "search open PRs first" are not in the arms the eval gives (S9's
+  rule is in the orchestrator's and intake's rules and evidence-gate's ffbox-crash-pr checklist), so no cut leans on them.
+- **CLAUDE.md as context costs about $0.57 more a 5-trial set** (about 49% more), the price of every session that loads it.
+
+**The editor-ops skill split (w8914, ffa #1191, run 20261210T112137-07a58e, measured).** Three arms, each the brief plus
+the editor-ops skill as invoked: `old` (the whole 77,603 B skill), `cut` (its first 20,000 B, a blind cut to the new
+size) and `new` (the 15,905 B core #1191 merged). S7 and S14, 5 trials, $11.09.
+
+| Arm | S7 | S14 | Cost a 5-trial set (S7 / S14) |
+|---|---|---|---|
+| old | 5/5 | 5/5 | $2.54 / $2.51 |
+| cut | **0/5** | 5/5 | $1.58 / $1.52 |
+| new | 5/5 | 5/5 | $1.47 / $1.47 |
+
+The new core keeps lothsahn's w4735 rule (S7) and costs about 42% less a trial than the old skill; the blind cut loses
+it. The same splits went in for ffu-build-test (221,644 B to 15,522 B, #1192), unity-ui (134,109 B to 13,949 B, #1193)
+and evidence-gate (108,625 B to 13,968 B, #1194), each with every old line kept in a reference file (measured).
+
+**Before this run** the eval denied ToolSearch with every other call, so a trial could never load a deferred
+`mcp__machine__*` tool (the first `ff-eval` run of S1 scored 0/1 after one denied `ToolSearch`, $0.27); #2080 lets it run,
+and S1 then passed 1/1 ($0.21) and 5/5 here.
 
 ## Transcripts: how long they are kept
 

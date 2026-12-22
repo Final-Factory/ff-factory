@@ -22,7 +22,7 @@
  * moved worker resumes its own conversation (Claude Code finds a session by its id in any project folder: measured on
  * 2026-10-07 with the CLI 2.1.292 and the Agent SDK's 2.1.284) and its next message says where it is now.
  */
-import { noBuildWorkOf } from '../shared/noBuildWork.ts';
+import { kindBarOf, settingSays, workBarsOf, type WorkBar } from '../shared/workSettings.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { gameSandboxes, isLight } from '../shared/sandboxKind.ts';
 import { agentState, holdsSandbox, HOLD_PLACE_MS, OVERDUE_MS, utcTime } from '../shared/agentState.ts';
@@ -482,11 +482,12 @@ export interface PlaceAgainDeps {
    */
   agentOnly?: (s: SessionInfo) => boolean;
   /**
-   * w8420: what build or test work a worker's open requests are (shared/capacity.ts buildWorkOf: FFU work, a timed run, a
-   * player build, Live view or window work, all of which `needs: 'agent'` may be), or undefined when every one only reads.
-   * A worker on a computer that takes no build or test work with such a request is never resumed there. Unset: none.
+   * w8420, w8509: the first of an agent-only worker's open requests that its computer's work settings bar (shared/capacity.ts
+   * barredWorkOf: noBuildWork bars FFU work, a timed run, a player build, Live view or window work, all of which
+   * `needs: 'agent'` may be; noGpuWork the GPU ones; noLoadTests timed runs and load tests), or undefined when none is. Such a
+   * worker is never resumed there. Unset: none.
    */
-  buildWork?: (s: SessionInfo) => string | undefined;
+  barredWork?: (s: SessionInfo) => WorkBar | undefined;
   /**
    * Sandboxes of a machine kept for a worker on its way there (w1668: an urgent release's builder moving into slot1,
    * BuildPlans.seats): sandbox to session id. Nobody else is placed there meanwhile, and no new work starts there.
@@ -1003,8 +1004,8 @@ export class PlaceAgain {
   /** w5260: the pressure of released worker `s`'s resume (resumePressure), or undefined when it has room, is not urgent or frantic, or does not wait. */
   private resumeWant(s: SessionInfo): Pressure | undefined {
     if (!s.placeReleased || !s.machineId || this.placing.has(s.id) || this.d.isLive(s.id) || !this.d.queued(s.id) || this.agentOnly(s)) return undefined;
-    // w8420: a resume never placed there (answer) frees nobody's sandbox there either.
-    if (noBuildWorkOf(s.machineId)) return undefined;
+    // w8420, w8509: a resume never placed there (answer) frees nobody's sandbox there either.
+    if (kindBarOf(s.machineId, 'game')) return undefined;
     const priority = this.d.priorityOf?.(s);
     const m = this.d.machine(s.machineId);
     if (!priority || !keepWhy(priority) || !m || !this.d.online(m.id)) return undefined;
@@ -1364,13 +1365,13 @@ export class PlaceAgain {
    * delivers the message once it is done.
    */
   answer(info: SessionInfo): string | undefined {
-    // w8420: a worker with build or test work (game work, or agent work that is FFU, timed, a player build, Live view or a
-    // window) on a computer that takes none (LothLaptop) is neither placed again nor resumed there: its message waits as for
-    // room ("no sandbox on ", resumeMove ROOM_WAIT, not a seat wait), so the room move takes it to another computer. Only a
-    // worker whose every open request reads only resumes there.
-    const nb = info.machineId && !this.d.isLive(info.id) ? noBuildWorkOf(info.machineId) : undefined;
-    const nbWhat = nb ? (this.agentOnly(info) ? this.d.buildWork?.(info) : 'game work') : undefined;
-    if (nbWhat) return `no sandbox on ${info.machineId} for ${nbWhat}: it takes no build or test work (${nb}; w8420); it resumes on another computer once one has room`;
+    // w8420, w8509: a worker whose work its computer's work settings bar (game work under noBuildWork or noGpuWork; agent work
+    // that barredWorkOf finds) is neither placed again nor resumed there: its message waits as for room ("no sandbox on ",
+    // resumeMove ROOM_WAIT, not a seat wait), so the room move takes it to another computer. Other workers resume there.
+    const live = !info.machineId || this.d.isLive(info.id);
+    const anyBar = !live && Object.keys(workBarsOf(info.machineId)).length > 0;
+    const bar = anyBar ? (this.agentOnly(info) ? this.d.barredWork?.(info) : kindBarOf(info.machineId, 'game', 'game work')) : undefined;
+    if (bar) return `no sandbox on ${info.machineId} for ${bar.what}: it ${settingSays(bar.key)} (${bar.key}: ${bar.why}); it resumes on another computer once one has room`;
     if (!info.placeReleased) this.lightDue(info);
     const r = info.placeReleased;
     if (!r || !info.machineId || this.d.isLive(info.id)) return undefined;

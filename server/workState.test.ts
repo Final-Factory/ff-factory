@@ -94,9 +94,9 @@ test('workState: waiting on input, and on whom', () => {
   assert.equal(asksAPerson('Done: merged as #9, nothing left.'), false);
 });
 
-test('w643: Queued is capacity only: queued for capacity, or a message held for a free slot; not dispatched yet is Working (the dispatcher has it)', () => {
+test('w643: Queued is capacity only: queued for capacity, or a message held for a free slot; w9482: not dispatched yet is Queued for the dispatcher', () => {
   const fresh = one(item('w1', { status: 'new', updatedAt: ago(0.1) }));
-  assert.deepEqual([fresh?.state, fresh?.why], ['working', 'the dispatcher has it to decide, since 6 min ago']);
+  assert.deepEqual([fresh?.state, fresh?.why, fresh?.roomOn], ['queued', 'waiting for the dispatcher to decide it, since 6 min ago', undefined]);
   const q = one(item('w2', { status: 'queued' }));
   assert.deepEqual([q?.state, q?.why, q?.roomOn], ['queued', 'queued for capacity', undefined]);
   const held = one(item('w3', { sessionIds: ['a'] }), [session('a', { status: 'stopped' })], [], { a: 'all 4 slots busy' });
@@ -147,12 +147,13 @@ test('w643: a machine with room: nothing is wrongly Queued; a request queued any
   const mac = { ...w, queuedFor: { at: ago(1), needs: ['m5'] } };
   assert.deepEqual(workLive(mac, { items: [mac], session: () => undefined, room: ['lothdesktop'], now: NOW })?.roomOn, undefined);
   assert.deepEqual(workLive(mac, { items: [mac], session: () => undefined, room: ['M5'], now: NOW })?.roomOn, ['M5']);
-  // Nothing else is ever Queued while there is room: every other open status reads another state.
+  // Nothing else is ever Queued while there is room: every other open status reads another state, or (w9482: not decided yet)
+  // Queued for the dispatcher, unflagged.
   const others = workLiveAll(
     [item('a1', { status: 'new' }), item('a2', { status: 'blocked', blocked: { kind: 'deploy', what: 'the next portal deploy', at: ago(2), by: 'dispatcher' } }), item('a3', { status: 'question', question: { text: 'Which save?', at: ago(1) } }), item('a4'), item('a5', { status: 'new', approval: { state: 'pending' } })],
     { session: () => undefined, room: ['lothdesktop'], now: NOW },
   );
-  assert.deepEqual([...others.values()].map((l) => l.state), ['working', 'blocked', 'waiting', 'stalled', 'waiting']);
+  assert.deepEqual([...others.values()].map((l) => [l.state, l.roomOn]), [['queued', undefined], ['blocked', undefined], ['waiting', undefined], ['stalled', undefined], ['waiting', undefined]]);
 });
 
 test('w643: Blocked names its blocker, for every kind; a message held for its machine is Blocked on that machine', () => {
@@ -712,4 +713,40 @@ test("w1841 (e): a worker waiting on files from another request's worker is Bloc
   assert.deepEqual([l.state, l.waitsOn], ['blocked', ['w1761']]);
   assert.match(l.why, /^b45c63e0 waits on w1761: "w1818: still open: needs the w1761 Calculations window stills/);
   assert.equal(one(w, [s], [item('w1761', { status: 'done' })])?.state, 'stalled', 'a closed request is no blocker');
+});
+
+test('w9032 (w8486): a request blocked only on another request since its worker last said it waits on a person is Blocked on that request, not Waiting on the person', () => {
+  const report = 'w8486: still open: waiting on lothsahn to pick the layout';
+  const d = session('d', { status: 'idle', lastResult: report, lastResultAt: ago(3), lastActivityAt: ago(3) });
+  const free = item('w8486', { sessionIds: ['d'], requestedBy: LOTH, requesters: [LOTH] });
+  assert.equal(one(free, [d])?.state, 'waiting', 'without the gate it waits on lothsahn');
+  const child = item('w8965', { status: 'active' });
+  const gated = item('w8486', { sessionIds: ['d'], requestedBy: LOTH, requesters: [LOTH], status: 'blocked', blocked: { kind: 'request', ref: 'w8965', what: 'w8965 first', at: ago(1), by: 'w8486' } });
+  const l = one(gated, [d], [child]);
+  assert.equal(l?.state, 'blocked', String(l?.why));
+  // A report written after the gate still counts: the worker asks a person anew.
+  const later = one(gated, [{ ...d, lastResultAt: ago(0.5), lastActivityAt: ago(0.5) }], [child]);
+  assert.equal(later?.state, 'waiting', String(later?.why));
+});
+
+test('w9482: a backlog larger than capacity: only requests with a live worker are Working; the undecided rest are Queued with what they wait for', () => {
+  // 2026-12-16 22:44Z: ~150 FFU fix requests in the dispatcher's pile showed Working beside ~19 live workers (lothsahn: "If
+  // they're queued why are they working in the dispatchers view?").
+  const live = Array.from({ length: 3 }, (_, i) => item(`w${100 + i}`, { sessionIds: [`s${i}`] }));
+  const pile = Array.from({ length: 12 }, (_, i) => item(`w${200 + i}`, { status: 'new', needs: 'agent', updatedAt: ago(0.2) }));
+  const sessions = new Map(live.map((_, i) => [`s${i}`, session(`s${i}`, { status: 'running' })]));
+  const all = [...live, ...pile];
+  const states = workLiveAll(all, { session: (id) => sessions.get(id), room: [], agentRoom: [], now: NOW });
+  const n = liveCounts(states.values());
+  assert.equal(n.working, 3, 'only the three with a worker mid-turn');
+  assert.equal(n.queued, 12);
+  assert.deepEqual([states.get('w200')?.why, states.get('w200')?.roomOn], ['waiting for the dispatcher to decide it, since 12 min ago; no computer that could take it has an agent slot now', undefined]);
+  // With room, it says where, and is not flagged WRONG: the dispatcher has not decided it yet (it turns Stalled past w2217's bound).
+  const room = workLive(pile[0], { items: all, session: (id) => sessions.get(id), room: [], agentRoom: ['lothdesktop'], now: NOW });
+  assert.deepEqual([room?.state, room?.why, room?.roomOn], ['queued', 'waiting for the dispatcher to decide it, since 12 min ago; lothdesktop has an agent slot for it', undefined]);
+  // Room unknown: the dispatcher's decision alone.
+  assert.equal(workLive(pile[0], { items: all, session: () => undefined, now: NOW })?.why, 'waiting for the dispatcher to decide it, since 12 min ago');
+  // A queued one beside room keeps its WRONG flag (w643).
+  const q = item('w300', { status: 'queued', needs: 'agent', queuedFor: { at: ago(1) } });
+  assert.deepEqual(workLive(q, { items: [q], session: () => undefined, agentRoom: ['lothdesktop'], now: NOW })?.roomOn, ['lothdesktop']);
 });

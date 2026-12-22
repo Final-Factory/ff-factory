@@ -137,6 +137,27 @@ test('no daemon answering: the worker is told why within its timeout, and leaves
   }
 });
 
+test('the broker replaces a link planted at its mailbox, never answering in the folder it led to (review w9115, w5616)', async (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'procs-link-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const held = path.join(root, 'held');
+  fs.mkdirSync(held);
+  fs.writeFileSync(path.join(held, 'ask-x.json'), '{"op":"procs"}');
+  const dir = procsMailbox(path.join(root, 'unity-slots'));
+  fs.mkdirSync(path.dirname(dir), { recursive: true });
+  try {
+    fs.symlinkSync(held, dir, 'dir');
+  } catch (e) {
+    return t.skip(`no link here (${(e as Error).message})`);
+  }
+  if (!fs.lstatSync(dir).isSymbolicLink()) return t.skip('lstat does not see the link here');
+  let answered = 0;
+  await new ProcsBroker({ dir, answer: async () => ++answered }).tick();
+  assert.ok(!fs.lstatSync(dir).isSymbolicLink() && fs.lstatSync(dir).isDirectory());
+  assert.equal(answered, 0);
+  assert.deepEqual(fs.readdirSync(held), ['ask-x.json'], 'no answer written where the link led');
+});
+
 test('the daemon drops a stale ask unanswered and removes answers nobody took', async () => {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'procs-stale-'));
   try {

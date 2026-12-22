@@ -173,7 +173,7 @@ test('a question card has the chat mic: the words land in its answer box for rev
   await say(page, `use the second one because it matches the load menu, and tell the player why ${tag}`);
   await bar2.getByRole('button', { name: 'Done' }).click();
   await expect(box2).toHaveValue(`use the second one because it matches the load menu, and tell the player why ${tag}`);
-  await expect(card2.getByTestId('qc-send')).toHaveText('Send');
+  await expect(card2.getByTestId('qc-send')).toHaveAccessibleName('Send');
   // What was dictated shows whole, for review: the box grew instead of cutting the second line off.
   expect(await box2.evaluate((el) => el.scrollHeight <= el.clientHeight)).toBe(true);
   await shot('q2-dictated');
@@ -257,5 +257,5 @@ test('w3712: a question card answer box fills live while talking, then holds the
   await bar.getByRole('button', { name: 'Done' }).click();
   await expect(box).toHaveValue(`the newest save first ${tag}`);
   expect(calls.filter((c) => !c.partial)).toHaveLength(1);
-  await expect(card.getByTestId('qc-send')).toHaveText('Send');
+  await expect(card.getByTestId('qc-send')).toHaveAccessibleName('Send');
 });

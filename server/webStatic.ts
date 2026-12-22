@@ -84,6 +84,11 @@ export function brandedManifest(json: string, brand: WebBrand): string {
   return JSON.stringify(m, null, 2);
 }
 
+/** w8913: the service worker (web/public/sw.js), at the root so its scope is every project's page. */
+const SW_PATH = '/sw.js';
+/** w8913: every script the app page runs: the hub's hashed bundles, the voice tap's AudioWorklet and the service worker. */
+const SCRIPT_PATHS = ['/assets/', '/voice-tap.js', SW_PATH];
+
 /**
  * The app page's Content-Security-Policy (w5518, finding 12 of the w5452 audit): scripts only from this origin, so markup an
  * agent's text or a diagram slips into the page cannot run script; no plug-ins; no framing (clickjacking). What the built app
@@ -93,18 +98,23 @@ export function brandedManifest(json: string, brand: WebBrand): string {
  * A remote image in agent text no longer loads (img-src has no remote origin). The voice tap's AudioWorklet is a file of its
  * own (web/public/voice-tap.js), so script-src needs no blob:. `host` (the request's Host) names the socket's origin
  * outright as well as 'self', for browsers that do not match ws: and wss: to 'self'; an odd Host is left out.
+ *
+ * w8913 (S2b, docs/multi-project.md §8): one origin serves every project's page, and each cell's own routes sit under it
+ * (`/p/<id>/...`, proxied by the hub). Scripts and the worker are named by path instead of 'self', so nothing a cell
+ * serves can run as script in any project's page: only the hub's bundles (/assets/), the voice tap and the service
+ * worker. 'self' takes no path, so they are named on the request's Host; an odd Host keeps 'self'.
  */
 export function appCsp(host?: string): string {
   const okHost = !!host && /^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:\d{1,5})?$/.test(host);
   return [
     "default-src 'self'",
-    "script-src 'self'",
+    `script-src ${okHost ? SCRIPT_PATHS.map((p) => `${host}${p}`).join(' ') : "'self'"}`,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "media-src 'self' blob:",
     `connect-src 'self'${okHost ? ` wss://${host} ws://${host}` : ''}`,
     "font-src 'self' data:",
-    "worker-src 'self'",
+    `worker-src ${okHost ? `${host}${SW_PATH}` : "'self'"}`,
     "manifest-src 'self'",
     "object-src 'none'",
     "base-uri 'none'",
@@ -159,13 +169,21 @@ export async function serveStatic(webDir: string, req: http.IncomingMessage, url
     .pipe(res);
 }
 
-function serveIndex(webDir: string, req: http.IncomingMessage, res: http.ServerResponse, brand?: WebBrand) {
+/**
+ * w8913 (S2b): a project's page at `/p/<id>/...`: the hub's own index.html, named for the project. `tag` (what the brand
+ * was made from) gives it an ETag of its own, so a copy the browser kept under another name is not taken for it.
+ */
+export function servePage(webDir: string, req: http.IncomingMessage, res: http.ServerResponse, brand: WebBrand | undefined, tag: string) {
+  serveIndex(webDir, req, res, brand, tag);
+}
+
+function serveIndex(webDir: string, req: http.IncomingMessage, res: http.ServerResponse, brand?: WebBrand, tag?: string) {
   const index = readIndex(webDir);
   if (!index) {
     res.writeHead(200, { 'content-type': 'text/plain', 'cache-control': 'no-store' });
     return res.end('Web UI not built. Run: npm run build');
   }
-  const etag = `"${index.build}"`;
+  const etag = tag ? `"${index.build}-${crypto.createHash('sha256').update(tag).digest('hex').slice(0, 8)}"` : `"${index.build}"`;
   const headers = { 'content-type': TYPES['.html'], 'cache-control': REVALIDATE, etag, 'content-security-policy': appCsp(req.headers.host), 'x-content-type-options': 'nosniff' };
   if (etagMatches(req.headers['if-none-match'], etag)) {
     res.writeHead(304, headers);

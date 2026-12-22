@@ -212,9 +212,10 @@ export function spendExport(store: SpendStore, a: ExportArgs, nowMs = Date.now()
       return page({ head, columns: ['at', 'session', 'role', 'machine', 'sandbox', 'model', 'effort', 'src', 'requests', 'in', 'out', 'cache_read', 'cache_write', 'usd', 'estimated'], rows }, offset, limit);
     }
     const groups = new Map<string, { turns: number; tok: Tok; est: number; sessions: Set<string> }>();
-    const put = (k: string, tok: Tok, f: number, sid: string, est: boolean) => {
+    // a correction line (w9202 `fix`) changes its turn's figures; it is no turn of its own
+    const put = (k: string, tok: Tok, f: number, sid: string, est: boolean, fix = false) => {
       const e = groups.get(k) ?? { turns: 0, tok: zeroTok(), est: 0, sessions: new Set<string>() };
-      e.turns += f;
+      if (!fix) e.turns += f;
       e.tok = addTok(e.tok, scaleTok(tok, f));
       if (est) e.est += tok.usd * f;
       e.sessions.add(sid);
@@ -222,8 +223,8 @@ export function spendExport(store: SpendStore, a: ExportArgs, nowMs = Date.now()
     };
     for (const t of turns) {
       const tok = sumTok(Object.values(t.models));
-      if (g === 'request') for (const [id, w] of t.req.length ? t.req : [['(none)', 1] as [string, number]]) put(id, tok, w, t.s, !!t.est);
-      else put(g === 'session' ? t.s : g === 'model' ? (t.model ?? 'unknown') : g === 'effort' ? `${t.effort ?? 'unknown'}` : g === 'role' ? t.role : t.at.slice(0, 10), tok, 1, t.s, !!t.est);
+      if (g === 'request') for (const [id, w] of t.req.length ? t.req : [['(none)', 1] as [string, number]]) put(id, tok, w, t.s, !!t.est, !!t.fix);
+      else put(g === 'session' ? t.s : g === 'model' ? (t.model ?? 'unknown') : g === 'effort' ? `${t.effort ?? 'unknown'}` : g === 'role' ? t.role : t.at.slice(0, 10), tok, 1, t.s, !!t.est, !!t.fix);
     }
     const rows = [...groups.entries()].sort((x, y) => y[1].tok.usd - x[1].tok.usd).map(([k, e]) => row([k, Math.round(e.turns * 100) / 100, e.sessions.size, int(e.tok.in), int(e.tok.out), int(e.tok.cr), int(e.tok.cw), usd(e.tok.usd), usd(e.est)]));
     return page({ head, columns: [g, 'turns', 'sessions', 'in', 'out', 'cache_read', 'cache_write', 'usd', 'estimated_usd'], rows }, offset, limit);

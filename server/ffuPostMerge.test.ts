@@ -12,7 +12,7 @@ import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { useFakeVault } from './testVault.ts';
 import type { Config } from './config.ts';
 import { JOB_SKIPPED, ghMasterBatch, parseJobs, type BatchRun, type MasterBatchGh, type PrFacts, type RunJob } from './masterBatch.ts';
-import { CULPRIT_JOB, FfuPostMergeWatch, ffuPostMergeSettings, parsePostMergeVerdict, RUNS_PER_PAGE } from './ffuPostMerge.ts';
+import { CULPRIT_JOB, FfuPostMergeWatch, ffuPostMergeSettings, parsePostMergeVerdict, type PostMergeVerdict, RUNS_PER_PAGE } from './ffuPostMerge.ts';
 import type { RunResult } from './proc.ts';
 import type { RevertOpened } from './batchRevert.ts';
 import type { Requester, UserInfo, WorkItem } from '../shared/types.ts';
@@ -162,7 +162,8 @@ function setup(t: { after: (fn: () => void) => void }) {
   const identity = { systemPayer: () => BEN, requester: (id?: string) => (id ? known.get(id) : undefined) };
   const gh = new FakeGh();
   const clock = { t: NOW };
-  const make = (reverts?: FakeReverts) => new FfuPostMergeWatch({ cfg, store: { work } as never, identity: identity as never, orchestrators: orchestrators as never, gh, reverts, now: () => clock.t });
+  const make = (reverts?: FakeReverts, onVerdict?: (repo: string, v: PostMergeVerdict) => void) =>
+    new FfuPostMergeWatch({ cfg, store: { work } as never, identity: identity as never, orchestrators: orchestrators as never, gh, reverts, onVerdict, now: () => clock.t });
   return { dir, work, told, people, answer, gh, make, clock };
 }
 
@@ -258,6 +259,47 @@ test('w4930: not reproduced, already reverted, a dry run, a skipped culprit job 
   assert.ok(!gh.calls.includes('log 35'), 'a run still going is read when it finishes');
 });
 
+// w8718: what ffu's tools/ci-runners/culprit_queue.py prints (its turn(), ffu #2031, w8713) when a newer red's bisect covers
+// this one: the job ran no check. On 2026-12-06 that would have been several "verdict FF Factory does not know" a day.
+const superseded = (o: Record<string, unknown> = {}) => ({
+  tip: TIP,
+  branch: 'main',
+  check: '',
+  checks: [],
+  culprit: null,
+  pr: null,
+  revert: null,
+  verdict: 'superseded',
+  why: 'culprit run 47685885894 bisects the newer red of ci run 47680065487 at bfd27a7676 and covers this one (ci run 47637913784 attempt 1, early, a7cb4849d8): it bisects check-oracle over a range that holds this one. No check ran here',
+  superseded_by: 47685885894,
+  ...o,
+});
+
+test('w8718: a superseded culprit run opens no revert, tells nobody and stays out of the test history', async (t) => {
+  const { work, told, people, gh, make } = setup(t);
+  // A request that lists a PR: a superseded line that names one (it never does) still reverts nothing.
+  work.set('w900', item('w900', { prs: [{ repo: REPO, number: 921, state: 'merged', via: 'line' }] }));
+  gh.list = [run(36, { conclusion: 'success' }), run(37, { conclusion: 'success' }), run(38)];
+  gh.logs.set(36, `${ts} not superseded yet\n${ts} POSTMERGE_VERDICT ${JSON.stringify(superseded())}\n`);
+  gh.logs.set(37, logOf(superseded({ pr: 921, culprit: CULPRIT, superseded_by: 'the newest' })));
+  gh.logs.set(38, logOf(verdict({ verdict: 'not reproduced', culprit: null, pr: null, revert: null })));
+  const reverts = new FakeReverts();
+  const kept: string[] = [];
+  const w = make(reverts, (_repo, v) => void kept.push(v.verdict));
+  const did = await w.tick();
+  assert.deepEqual([people.length, told.length, reverts.asked.length], [0, 0, 0], did.join('; '));
+  assert.deepEqual(kept, ['not reproduced'], 'only a run that judged the commit reaches the test history');
+  assert.ok(did.includes('run 36: superseded by culprit run 47685885894, nobody told'), did.join('; '));
+  assert.ok(did.includes('run 37: superseded, nobody told'), did.join('; '));
+  // Handled once: the next look reads neither log again.
+  gh.calls.length = 0;
+  await w.tick();
+  assert.ok(!gh.calls.some((c) => c === 'log 36' || c === 'log 37'), gh.calls.join('; '));
+  const v = parsePostMergeVerdict(logOf(superseded()))!;
+  assert.deepEqual([v.verdict, v.said, v.tip, v.supersededBy, v.culprit, v.pr, v.revert], ['superseded', 'superseded', TIP, 47685885894, null, null, null]);
+  assert.equal(parsePostMergeVerdict(logOf(verdict()))!.supersededBy, null);
+});
+
 test('w4930: a run finished more than 48 hours ago is never acted on', async (t) => {
   const { people, gh, make } = setup(t);
   gh.list = [run(40, { updatedAt: new Date(NOW - 49 * 3_600_000).toISOString() })];
@@ -334,10 +376,10 @@ test('w4930: end to end on the real ledger: a done request is reopened with the 
 // ---------------------------------------------------------------- w7754: a named culprit's revert is a pull request
 
 class FakeReverts {
-  asked: { repo: string; pr: number; body: string; by: string }[] = [];
+  asked: { repo: string; pr: number; body: string; by: string; tip?: string }[] = [];
   answer: RevertOpened = { ok: true, number: 1601, url: `https://github.com/${REPO}/pull/1601`, repeat: false };
-  async open(a: { repo: string; pr: number; title?: string; body: string; by: string }): Promise<RevertOpened> {
-    this.asked.push({ repo: a.repo, pr: a.pr, body: a.body, by: a.by });
+  async open(a: { repo: string; pr: number; title?: string; body: string; by: string; tip?: string }): Promise<RevertOpened> {
+    this.asked.push({ repo: a.repo, pr: a.pr, body: a.body, by: a.by, tip: a.tip });
     return this.answer;
   }
   attached: string[] = [];
@@ -392,6 +434,33 @@ test('w7754: a named culprit FF Factory cannot revert goes to the ops people; a 
   gh.logs.set(63, named());
   await make(reverts).tick();
   assert.equal(people.length, 3);
+  assert.deepEqual(told, []);
+});
+
+test('w9204: a culprit named again on a tip from before its merged revert tells nobody; a real repeat break tells the ops people', async (t) => {
+  const { work, told, people, gh, make } = setup(t);
+  work.set('w900', item('w900', { prs: [{ repo: REPO, number: 921, state: 'merged', via: 'line' }] }));
+  const named = () => logOf(verdict({ verdict: 'named', revert: null }));
+  // Stale (ffu culprit runs 49267016920 and 49316025676): the bisected tip is from before the revert merged.
+  gh.list = [run(70)];
+  gh.logs.set(70, named());
+  const reverts = new FakeReverts();
+  reverts.answer = { ok: true, number: 1601, url: '', repeat: true, stale: { merge: 'b'.repeat(40) } };
+  const did = await make(reverts).tick();
+  assert.equal(reverts.asked[0].tip, TIP, 'the verdict\'s tip is passed on');
+  assert.deepEqual([people.length, told.length], [0, 0], did.join('; '));
+  assert.match(did.join('; '), /run 70: PR #921 named again on tip \w{10}, from before its revert PR #1601 merged; already handled, nobody told/);
+  // GitHub unreadable: the run is read again at the next look, nobody told yet.
+  gh.list.push(run(71));
+  gh.logs.set(71, named());
+  reverts.answer = { ok: false, why: 'could not read its revert PR #1601: HTTP 502', later: true };
+  await make(reverts).tick();
+  assert.equal(people.length, 0);
+  // A real repeat break (the revert is in the tip): the ops people hear, as before w9204.
+  reverts.answer = { ok: false, why: "FF Factory already opened (or tried to open) a revert of PR #921 once; a second culprit verdict on it is a person's to read: its revert, PR #1601 (bbbbbbbbbb), is in the bisected tip aaaaaaaaaa, so PR #921 landed again and broke main again" };
+  await make(reverts).tick();
+  assert.equal(people.length, 1, people.map((p) => p.text).join('\n'));
+  assert.match(people[0].text, /A person must look: .*run 71 .*is in the bisected tip/);
   assert.deepEqual(told, []);
 });
 

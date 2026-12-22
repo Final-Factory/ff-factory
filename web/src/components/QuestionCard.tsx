@@ -1,3 +1,5 @@
+import { questionParts, type FollowUp } from '../../../shared/waitSummary';
+import { at, projectApi } from '../base';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { splitMedia, type Ask } from '../../../shared/ask';
 import { cardMedia } from '../../../shared/questionCard';
@@ -21,17 +23,21 @@ export interface CardMedia {
 }
 
 /** /api/image for a path: the review folder needs no session; a worker's own file is read through its session. */
-const mediaSrc = (path: string, session?: string) => `/api/image?${new URLSearchParams({ ...(session ? { session } : {}), path })}`;
+/** Read from the page's own project, or from the project whose base is given (a card drawn outside its project's page). */
+const mediaSrc = (path: string, session?: string, base?: string) => {
+  const q = new URLSearchParams({ ...(session ? { session } : {}), path });
+  return base === undefined ? at(`/api/image?${q}`) : projectApi(base, `/image?${q}`);
+};
 
 /**
  * The stills as thumbnails (a click opens them full size) and the clips as players that play in the card (w1868, Ben on a
  * w1762 card: "You don't put the clip in this little intake waiting for input box, so I can't see it").
  */
-export function Previews({ media, session }: { media: CardMedia[]; session?: string }) {
+export function Previews({ media, session, base }: { media: CardMedia[]; session?: string; base?: string }) {
   const [broken, setBroken] = useState<Set<string>>(new Set());
   const shown = media.filter((m) => !broken.has(m.url));
   if (!shown.length) return null;
-  const items = shown.map((m) => ({ src: mediaSrc(m.url, session), name: m.alt || m.url.split(/[\\/]/).pop() || 'still', video: isVideoPath(m.url) }));
+  const items = shown.map((m) => ({ src: mediaSrc(m.url, session, base), name: m.alt || m.url.split(/[\\/]/).pop() || 'still', video: isVideoPath(m.url) }));
   const lost = (url: string) => setBroken((b) => new Set([...b, url]));
   const clips = shown.map((m, i) => ({ m, it: items[i] })).filter((x) => x.it.video);
   const stills = shown.map((m, i) => ({ m, it: items[i] })).filter((x) => !x.it.video);
@@ -44,12 +50,12 @@ export function Previews({ media, session }: { media: CardMedia[]; session?: str
         </figure>
       ))}
       {stills.map(({ m, it }, i) => (
-        // w6825: the file's name under the still, as under a clip, so a still that is still loading is not a blank frame.
+        // w6825 + w9238: show the still's caption (what to look at and which side is which), falling back to its filename.
         <figure key={m.url} className="qc-still-fig">
           <button type="button" className="qc-thumb" data-testid="qc-still" title={`${it.name}: open full size`} aria-label={`Open ${it.name} full size`} onClick={() => openLightbox(stills.map((x) => x.it), i)}>
             <img ref={watchStill('card')} src={it.src} alt={it.name} loading="eager" onError={(e) => (reportStill(e.currentTarget, 'card', 'error'), lost(m.url))} />
           </button>
-          <figcaption className="small dim qc-cap">{m.url.split(/[\\/]/).pop()}</figcaption>
+          <figcaption className="small dim qc-cap">{it.name}</figcaption>
         </figure>
       ))}
     </div>
@@ -58,8 +64,12 @@ export function Previews({ media, session }: { media: CardMedia[]; session?: str
 
 /** The six parts a waiting card says besides its question and answers (w1868, shared/waitSummary.ts). */
 export interface CardSummary {
+  /** w9022: the request it is about (its number, a link, and its title whole), the card's first line. Absent: the title. */
+  head?: ReactNode;
   /** 1. What it is, in one plain line. */
   what: string;
+  /** w9022: a hand-up's follow-ups, each listed whole with what it does (its full brief one click away). */
+  followUps?: FollowUp[];
   /** 2. Who must act and how long it has waited. */
   meta: ReactNode;
   /** 4. For an input with no answers to pick: the one step. */
@@ -85,6 +95,11 @@ export interface QuestionCardProps {
   previews: string[];
   /** The worker whose files the media are, when they are not in the review folder. */
   mediaSession?: string;
+  /**
+   * The project the media are read from, as its base path ('' for the hub's own, "/p/<id>" for a cell), on a card drawn
+   * outside its project's page (the All projects view, w8938). Absent: the page's own project.
+   */
+  mediaBase?: string;
   /** Whether the viewer answers it; otherwise the card says who does and its buttons are off. */
   mine: boolean;
   /** Who answers it, when it is not the viewer. */
@@ -118,8 +133,6 @@ export interface QuestionCardProps {
   busy?: boolean;
   /** What it is, who acts and since when, and what follows the answer (w1868): shown under the answers, in place of the title. */
   summary?: CardSummary;
-  /** What it is about goes right under the question, above the answers, not down with the rest (an intake approval, w7369: every card). */
-  subject?: boolean;
   /** Answering it lets a worker go on (w2856): said beside who acts. */
   holds?: boolean;
   /**
@@ -165,6 +178,14 @@ export function QuestionCard(p: QuestionCardProps) {
     const el = freeBox.current;
     if (!el) return;
     const fit = () => {
+      // w9493: in a hidden pane (the All projects Waiting pane on a phone is `display: none` until shown) every size
+      // reads 0, and fitting then pinned the box at 0 px: shown, all the boxes grew back a frame later and WebKit
+      // dropped the scroll to the card a notice's Answer had just started. Unlaid out, the box keeps its own height
+      // (its rows) and is fitted once it has a width (the observer below).
+      if (!el.clientWidth) {
+        el.style.height = '';
+        return;
+      }
       el.style.height = 'auto';
       el.style.height = `${Math.min(el.scrollHeight + el.offsetHeight - el.clientHeight, 160)}px`;
     };
@@ -317,11 +338,12 @@ export function QuestionCard(p: QuestionCardProps) {
       />
     </>
   );
+  const sendLabel = n > 1 && step < n - 1 ? 'Next' : 'Send';
   const free = p.mine && p.onAnswer && !p.done && (
     <>
       {p.attachable && <PendingFileChips ownerId={filesKey} files={attach.files} thumbs />}
       <div
-        className={`qc-free${p.attachable ? ' qc-free-files' : ''}${dragging ? ' dragging' : ''}`}
+        className={`composer-box qc-free${dragging ? ' dragging' : ''}`}
         onDragOver={(e) => {
           if (!p.attachable || !e.dataTransfer.types.includes('Files')) return;
           e.preventDefault();
@@ -336,7 +358,7 @@ export function QuestionCard(p: QuestionCardProps) {
         <textarea
           ref={freeBox}
           data-kept
-          className="input qc-free-text"
+          className="composer-input qc-free-text"
           rows={options.length ? 1 : 2}
           placeholder={freePrompt}
           aria-label={freePrompt}
@@ -349,18 +371,22 @@ export function QuestionCard(p: QuestionCardProps) {
           }}
           onKeyDown={(e) => void voice.keyDown(e)}
         />
-        {attachButton}
-        <MicButton d={voice.d} className="qc-mic" />
-        <button
-          type="button"
-          className={`btn btn-sm ${typed.trim() || attachments.length ? 'btn-primary' : 'btn-outline'}`}
-          disabled={!live || waitingForFiles || (!typed.trim() && !attachments.length)}
-          title={waitingForFiles ? 'Waiting for the attachments to upload' : undefined}
-          onClick={() => void give(typed)}
-          data-testid="qc-send"
-        >
-          {n > 1 && step < n - 1 ? 'Next' : 'Send'}
-        </button>
+        {/* w8930: the chat box's own parts at a compact size: the field, then the paperclip, the mic and a round send inside it. */}
+        <div className="composer-actions qc-free-actions">
+          {attachButton}
+          <MicButton d={voice.d} className="qc-mic" />
+          <button
+            type="button"
+            className="btn btn-primary btn-icon btn-send"
+            disabled={!live || waitingForFiles || (!typed.trim() && !attachments.length)}
+            title={waitingForFiles ? 'Waiting for the attachments to upload' : sendLabel}
+            aria-label={sendLabel}
+            onClick={() => void give(typed)}
+            data-testid="qc-send"
+          >
+            <Icon name="send" size={16} />
+          </button>
+        </div>
       </div>
       <DictationBar d={voice.d} />
     </>
@@ -371,29 +397,45 @@ export function QuestionCard(p: QuestionCardProps) {
       <div className="qc-details-body">{p.details}</div>
     </details>
   );
-  const others = !p.mine && <p className="small dim">{p.answeredBy ? `${p.answeredBy} answers this.` : 'Someone else answers this.'}</p>;
+  // w8983: who answers it, where the answer box would be (its buttons are off), not under Details where it looked like a note.
+  const others = !p.mine && (
+    <p className="small dim qc-others" data-testid="qc-others">
+      {p.answeredBy ? `${p.answeredBy} answers this.` : 'Someone else answers this.'}
+    </p>
+  );
   // The question's own stills and clips first, then the review files the wait names (w1868: a clip that sat only in Details
   // was never seen), then each answer's own under the answers.
   const media = cardMedia(ask, p.previews);
   const optionMedia = options.map((o) => ({ label: o.label, media: cardMedia(undefined, splitMedia(o.description ?? '').media.map((m) => m.url)) })).filter((x) => x.media.length);
   const sum = p.summary;
-  // w2856 (lothsahn: "have it have the question at the top so it's easy to answer"): the question first, whatever the wait;
+  const holdsChip = p.holds && (
+    <span className="chip chip-amber qc-holds" data-testid="qc-holds">
+      A worker waits on this
+    </span>
+  );
+  // w2856 (lothsahn: "have it have the question at the top so it's easy to answer"): the question is the card's big line;
   // one with no words of its own leads with its one step, else with what it is.
   const top = q || sum?.step || sum?.what || p.title;
   const stepOnTop = !q && !!sum?.step;
-  // w7369: what it is goes right under the question, above the answers, on every card that says it (it once sat below them).
-  const subject = p.subject && sum && top !== sum.what ? sum.what : undefined;
-  const whatBelow = sum && !subject && top !== sum.what ? sum.what : undefined;
+  // w9022 (lothsahn: "I don't understand enough context to answer"): one small line above it names the request (its number
+  // and whole title) and one says what it is in plain words, so the question is read knowing what it decides. w8983's one
+  // order holds: every card, here and in the All projects view, is head, what, question, answers, then who acts and Details.
+  const what = sum && sum.what !== top && sum.what !== p.title ? sum.what : undefined;
   return (
     <article className={`qc${p.mine ? ' mine' : ''}${p.holds ? ' qc-holding' : ''}`} data-testid={p.testId}>
       {progress}
-      {p.lead}
-      <QuestionText q={top} legacy={!ask && !stepOnTop && !!q} />
-      {subject && (
-        <p className="qc-subject" data-testid="qc-what">
-          {subject}
+      <header className="qc-head" data-testid="qc-head">
+        {sum?.head ?? <span className="qc-title">{p.title}</span>}
+        {holdsChip}
+      </header>
+      {what && (
+        <p className="qc-what" data-testid="qc-what">
+          {what}
         </p>
       )}
+      {p.lead}
+      <QuestionText q={top} legacy={!ask && !stepOnTop && !!q} />
+      {!!sum?.followUps?.length && <FollowUps items={sum.followUps} />}
       {sum?.stale && (
         <p className="small dim qc-stale" data-testid="qc-stale">
           <span className="tone-amber">May be out of date:</span> {sum.stale}
@@ -404,7 +446,7 @@ export function QuestionCard(p: QuestionCardProps) {
           {p.note}
         </p>
       )}
-      <Previews media={media} session={p.mediaSession} />
+      <Previews media={media} session={p.mediaSession} base={p.mediaBase} />
       {sum?.noMedia && (
         <p className="small tone-amber" data-testid="qc-no-media">
           It asks about something you have to see, but no still or clip came with it: ask for one before you answer.
@@ -427,11 +469,12 @@ export function QuestionCard(p: QuestionCardProps) {
           {optionMedia.map((x) => (
             <div key={x.label} className="qc-opt-media" data-testid="qc-opt-media">
               <span className="small dim">{x.label}:</span>
-              <Previews media={x.media} session={p.mediaSession} />
+              <Previews media={x.media} session={p.mediaSession} base={p.mediaBase} />
             </div>
           ))}
           {p.extra}
           {free}
+          {others}
         </>
       )}
       {p.done && p.extra}
@@ -440,37 +483,55 @@ export function QuestionCard(p: QuestionCardProps) {
           <span className="dim">After you answer:</span> {sum.after}
         </p>
       )}
-      {/* What it is, who acts and since when (w1868), below the answers since w2856: context, not the ask. */}
-      <footer className="qc-context" data-testid="qc-context">
-        {whatBelow && (
-          <span className="qc-what" data-testid="qc-what">
-            {whatBelow}
-          </span>
-        )}
-        {sum ? (
+      {/* Who acts and since when (w1868), under the answers: the request and what it is lead the card (w9022). */}
+      {sum?.meta && (
+        <footer className="qc-context" data-testid="qc-context">
           <span className="small dim qc-meta" data-testid="qc-meta">
-            {p.holds && (
-              <span className="chip chip-amber qc-holds" data-testid="qc-holds">
-                A worker waits on this
-              </span>
-            )}
             {sum.meta}
           </span>
-        ) : (
-          <span className="qc-title">{p.title}</span>
-        )}
-      </footer>
-      {others}
+        </footer>
+      )}
       {details}
     </article>
   );
 }
 
+/**
+ * w9022: a hand-up's follow-ups, numbered, each its whole title and the sentence that says what it does; the rest of its
+ * brief opens under it (no title cut at 70 characters, no "and more").
+ */
+export function FollowUps({ items }: { items: FollowUp[] }) {
+  return (
+    <ol className="qc-followups" data-testid="qc-followups">
+      {items.map((f, i) => (
+        <li key={i} className="qc-followup" data-testid="qc-followup">
+          <span className="qc-followup-title">{f.title}</span>
+          {f.gist && <span className="small qc-followup-gist">{f.gist}</span>}
+          {f.brief && (
+            <details className="qc-followup-brief">
+              <summary className="small dim">Its whole brief</summary>
+              <p className="small">{f.brief}</p>
+            </details>
+          )}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 /** The question's words; a free-text one from before w1597 (no answers given) a size smaller. */
 function QuestionText({ q, legacy }: { q: string; legacy: boolean }) {
+  // w9022: a long question's reasons in plain text, its ask in bold under them (critic: eight lines of bold read as a wall).
+  // A free-text question (no answers to pick) too: its ask set off from the report before it (critic: it read as a status).
+  const { lead, ask } = questionParts(q);
   return (
-    <p className={`qc-q${legacy ? ' qc-q-legacy' : ''}`} data-testid="qc-question">
-      {q}
+    <p className={`qc-q${legacy && !lead ? ' qc-q-legacy' : ''}${lead ? ' qc-q-split' : ''}`} data-testid="qc-question">
+      {lead && (
+        <>
+          <span className="qc-q-lead">{lead}</span>{' '}
+        </>
+      )}
+      {lead ? <span className="qc-q-ask">{ask}</span> : ask}
     </p>
   );
 }

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { IMMUTABLE, REVALIDATE, appCsp, brandedManifest, serveStatic, webBuild, withBrand, withBuildMeta } from './webStatic.ts';
+import { IMMUTABLE, REVALIDATE, appCsp, brandedManifest, servePage, serveStatic, webBuild, withBrand, withBuildMeta } from './webStatic.ts';
 import { BUILD_META } from '../shared/freshness.ts';
 
 const INDEX_V1 = '<!doctype html><html><head><script type="module" src="/assets/index-aaaa.js"></script></head><body></body></html>';
@@ -51,7 +51,9 @@ test('the app page and /login carry the CSP (scripts from this origin only, no f
     for (const p of ['/', '/login', '/index.html']) {
       const r = await get(p);
       const csp = String(r.headers['content-security-policy'] ?? '');
-      assert.match(csp, /(^|; )script-src 'self'(;|$)/, p);
+      // w8913: by path on this host, never all of 'self' (a cell's routes share the origin).
+      assert.match(csp, /(^|; )script-src 127\.0\.0\.1:\d+\/assets\/ 127\.0\.0\.1:\d+\/voice-tap\.js 127\.0\.0\.1:\d+\/sw\.js(;|$)/, p);
+      assert.match(csp, /(^|; )worker-src 127\.0\.0\.1:\d+\/sw\.js(;|$)/, p);
       assert.match(csp, /(^|; )frame-ancestors 'none'(;|$)/, p);
       assert.match(csp, /(^|; )object-src 'none'(;|$)/, p);
       assert.doesNotMatch(csp, /script-src[^;]*(unsafe|blob:|data:)/, p);
@@ -67,6 +69,50 @@ test('the CSP names the socket origin of a plain Host, and leaves out an odd one
   assert.match(appCsp('127.0.0.1:8790'), /connect-src 'self' wss:\/\/127\.0\.0\.1:8790 ws:\/\/127\.0\.0\.1:8790;/);
   assert.match(appCsp('[::1]:8790'), /wss:\/\/\[::1\]:8790/);
   for (const odd of [undefined, '', "evil; script-src *", 'a b', 'x:99999999']) assert.match(appCsp(odd), /connect-src 'self';/, String(odd));
+});
+
+test('w8913: scripts and the worker are named by path, so nothing under /p/<id>/ runs as script; an odd Host keeps self', () => {
+  const csp = appCsp('fff.example.ts.net');
+  assert.match(csp, /(^|; )script-src fff\.example\.ts\.net\/assets\/ fff\.example\.ts\.net\/voice-tap\.js fff\.example\.ts\.net\/sw\.js;/);
+  assert.match(csp, /(^|; )worker-src fff\.example\.ts\.net\/sw\.js;/);
+  assert.doesNotMatch(csp, /script-src[^;]*'self'/);
+  for (const odd of [undefined, '', "evil; script-src *", 'a b']) {
+    assert.match(appCsp(odd), /(^|; )script-src 'self';/, String(odd));
+    assert.match(appCsp(odd), /(^|; )worker-src 'self';/, String(odd));
+  }
+});
+
+test('w8913: a project page is the same index.html with its own name and an ETag of its own', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webstatic-page-'));
+  fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html><head><title>FF Factory</title><meta name="apple-mobile-web-app-title" content="FF Factory"></head><body></body></html>');
+  const server = http.createServer((req, res) => servePage(dir, req, res, { title: 'Ryding Factory for Wingman', short: 'Wingman' }, 'wingman'));
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address() as { port: number };
+  const get = (headers: Record<string, string> = {}) =>
+    new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
+      http
+        .get({ host: '127.0.0.1', port, path: '/p/wingman/', headers }, (res) => {
+          let body = '';
+          res.on('data', (c: Buffer) => (body += c));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+        })
+        .on('error', reject);
+    });
+  try {
+    const build = webBuild(dir)!;
+    const r = await get();
+    assert.equal(r.status, 200);
+    assert.ok(r.body.includes('<title>Ryding Factory for Wingman</title>'));
+    assert.ok(r.body.includes(`content="${build}"`), 'it names the hub’s build');
+    assert.match(String(r.headers.etag), new RegExp(`^"${build}-[0-9a-f]{8}"$`));
+    assert.match(String(r.headers['content-security-policy']), /script-src 127\.0\.0\.1:\d+\/assets\//);
+    assert.equal((await get({ 'if-none-match': String(r.headers.etag) })).status, 304);
+    assert.equal((await get({ 'if-none-match': `"${build}"` })).status, 200, 'Final Factory’s page is not this one');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  }
 });
 
 test('the page (/, index.html and any app route) revalidates every time and names its build; hashed bundles are kept for good', async () => {

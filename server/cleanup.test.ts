@@ -312,7 +312,7 @@ test('runner: hourly, every 15 minutes below the soft threshold, one notice a da
   assert.equal(low?.belowSoft, true);
   assert.equal(low?.failed, 1);
   assert.equal(notices.length, 1);
-  assert.match(notices[0], /freed 2\.0 GB \(1 item\(s\)\) but only 100\.0 GB is free on disk(?: \([^)]*\))?, below the soft threshold of 120 GB/);
+  assert.match(notices[0], /freed 2\.0 GB \(1 item\(s\)\) but only 100\.0 GB is free on disk(?: \([^)]*\))*, below the soft threshold of 120 GB/);
   assert.match(notices[0], /Biggest remaining: C:\/Users\/rydin\/FFAlt 110\.0 GB/);
   assert.match(notices[0], /FFAlt\/Library \(400 days\)/);
   for (let i = 0; i < 4; i++) {
@@ -330,7 +330,7 @@ test('runner: hourly, every 15 minutes below the soft threshold, one notice a da
   now += 15 * 60_000;
   await r.tick();
   assert.equal(notices.length, 3, 'a new episode notices at once');
-  assert.match(describeCleanup(r.last!), /^2026-09-\d\d \d\d:\d\d \(low-space\): 1 item\(s\), 2\.0 GB, 1 skipped, 100\.0 GB free on disk \(below the soft 120 GB\)\./);
+  assert.match(describeCleanup(r.last!), /^2026-09-\d\d \d\d:\d\d \(low-space\): 1 item\(s\), 2\.0 GB, 1 skipped, 100\.0 GB free on disk(?: \(the volume of [^)]*\))? \(below the soft 120 GB\)\./);
 });
 
 test('thresholds: host soft default, per-machine settings, and what set_app_config accepts', (t) => {
@@ -394,7 +394,7 @@ test('runner: a RAM-backed temp folder (the VM\'s tmpfs /tmp) is never the disk;
   assert.equal(s?.belowSoft, false);
   assert.deepEqual(s?.temp, [{ path: '/tmp', freeBytes: 1.9 * GB, totalBytes: 2 * GB, ram: true }]);
   assert.equal(notices.length, 0, 'no "cannot free enough disk space" notice');
-  assert.match(describeCleanup(s!), /: 0 item\(s\), 0\.0 GB, 101\.0 GB free on disk\. Temp, apart from the disk: \/tmp 1\.9 GB free of 2\.0 GB \(RAM, tmpfs\)\./);
+  assert.match(describeCleanup(s!), /: 0 item\(s\), 0\.0 GB, 101\.0 GB free on disk(?: \(the volume of [^)]*\))?\. Temp, apart from the disk: \/tmp 1\.9 GB free of 2\.0 GB \(RAM, tmpfs\)\./);
 
   // The disk itself low: the low-space mode and the notice key off its figure, not the tmpfs's.
   vols['/srv/fff/data'] = { ...vols['/srv/fff/data'], free: 50 * GB };
@@ -403,7 +403,7 @@ test('runner: a RAM-backed temp folder (the VM\'s tmpfs /tmp) is never the disk;
   assert.equal(low?.trigger, 'low-space');
   assert.equal(low?.freeBytes, 50 * GB);
   assert.equal(low?.belowSoft, true);
-  assert.match(notices[0], /only 50\.0 GB is free on disk(?: \([^)]*\))?, below the soft threshold of 60 GB/);
+  assert.match(notices[0], /only 50\.0 GB is free on disk(?: \([^)]*\))*, below the soft threshold of 60 GB/);
 
   // A temp folder on the disk's own volume (Ubuntu 24.04, or tmp.mount masked) is not listed again.
   vols['/srv/fff/data'] = { ...vols['/srv/fff/data'], free: 101 * GB };
@@ -490,7 +490,7 @@ test("a sandbox's Library caches (w898, w2752): only stale entries routinely, ne
   const all = [idle, recent, busy, open];
 
   const rules = cleanupRules({ platform: 'win32', home, tmp: path.join(w.root, 'Temp'), cacheRoots: [sandboxes] }, DEFAULT_CLEANUP).map((r) => ({ ...r, dir: r.dir.replace(/[\/]/g, path.sep) }));
-  assert.deepEqual(rules.filter((r) => r.id.startsWith('sandbox-lib-cache')).map((r) => [r.id, r.when ?? 'always']), [['sandbox-lib-cache-stale', 'always'], ['sandbox-lib-cache-last-resort', 'critical']]);
+  assert.deepEqual(rules.filter((r) => r.id.startsWith('sandbox-lib-')).map((r) => [r.id, r.when ?? 'always']), [['sandbox-lib-cache-stale', 'always'], ['sandbox-lib-jit-idle', 'always'], ['sandbox-lib-cache-last-resort', 'critical']]);
   assert.ok(!cleanupRules({ platform: 'win32', home, tmp: 'C:\T' }, DEFAULT_CLEANUP).some((r) => r.id.startsWith('sandbox-lib-cache')), 'only where there are sandboxes');
   const guard: CleanupGuard = { home, keep: [sandboxes], inUse: [] };
   const plan = async (o: { low?: boolean; critical?: boolean; guard?: CleanupGuard } = {}) => (await planCleanup({ rules, guard: o.guard ?? guard, low: o.low, critical: o.critical, now: w.now })).map((i) => i.path).sort();
@@ -556,7 +556,7 @@ test("w1918: the soft threshold is at most a quarter of the volume's size, never
   free = 15 * GB;
   const low = await r.run('hourly');
   assert.equal(low?.belowSoft, true);
-  assert.match(notices[0], /only 15\.0 GB is free on disk(?: \([^)]*\))?, below the soft threshold of 20 GB/);
+  assert.match(notices[0], /only 15\.0 GB is free on disk(?: \([^)]*\))*, below the soft threshold of 20 GB/);
 });
 
 test('w6551: the notice reports free space read when a long pass ends, says when, and notes the overrun', async () => {
@@ -583,6 +583,6 @@ test('w6551: the notice reports free space read when a long pass ends, says when
   const s = await r.run('hourly');
   assert.equal(s?.freeBytes, 10.9 * GB, 'the figure from the end, not the start (10 GB)');
   assert.equal(s?.overranMinutes, 30);
-  assert.match(notices[0], /only 10\.9 GB is free on disk \(read at 00:52:00Z, when the pass ended\)/);
+  assert.match(notices[0], /only 10\.9 GB is free on disk \(the volume of \/d, the fullest one watched\) \(read at 00:52:00Z, when the pass ended\)/);
   assert.match(notices[0], /ran 52\.0 min, longer than its 30 min interval/);
 });

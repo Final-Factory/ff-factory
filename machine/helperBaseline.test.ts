@@ -263,7 +263,7 @@ test("helperBaselineLine: only a Windows daemon that reads the machine; an older
   assert.equal(helperBaselineLine('win32', { 'install.firewallGroups': '0', 'install.portalSsh': 'no' }), undefined);
   assert.equal(helperBaselineLine('darwin', { 'install.nodeRule': 'missing' }), undefined);
   assert.deepEqual(helperDrift({ 'install.firewallGroups': '0', 'flag.x': 'y' }), []);
-  assert.equal(HELPER_KEYS.length, 6);
+  assert.equal(HELPER_KEYS.length, 7);
 });
 
 test('readHelperBaseline: off Windows reads nothing; a failed read is unread; a test install skips the slot config', async () => {
@@ -296,7 +296,8 @@ test("installFlags: Windows reads the machine with root.json's pairs and key; a 
   assert.deepEqual(await installFlags(undefined, 'win32', async () => ''), {});
 });
 
-test('readUnixHelpers: a Mac or Linux install is read from the machine: the slot config and the key where an sshd runs (w6913)', async () => {
+// POSIX paths through path.join: on Windows they come back with backslashes (w8914: the nightly whole-suite run).
+test('readUnixHelpers: a Mac or Linux install is read from the machine: the slot config and the key where an sshd runs (w6913)', { skip: process.platform === 'win32' }, async () => {
   const home = '/Users/w';
   const cfg = unixSlotConfig(home);
   assert.equal(cfg, '/Users/w/.config/finalfactory/player-slots.json');

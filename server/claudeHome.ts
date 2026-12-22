@@ -492,23 +492,55 @@ export const slotStageDir = (workerDir: string): string => path.join(path.dirnam
  * after everything in it (so no Low process can plant a junction in a folder it has yet to walk) and Medium before it reads
  * a folder's entries. Loaded at the call, on Windows only: transcriptLabels.ts imports this module. Undefined elsewhere,
  * where the fences are by path (Landlock, Seatbelt) and tools-medium is read-only to every worker. Exported for its test.
+ *
+ * w8730: `helperDir` (the worker root's tools-medium, which no worker can write) is where the label helper is built and
+ * run from (transcriptLabels.ts labelHelper, machine/winLabel.cs): a slot's labels then take about 15 processes, not one
+ * icacls per folder, twice (390 a slot; on LothDesktop at 100% CPU each start took 2.5-3 s, a tools publish over 40
+ * minutes for 54 slots). Built at the first walk; without `helperDir`, or when it cannot be built or set a label, icacls
+ * sets them as before. `launches` counts the processes both started, for the seed's log line.
  */
-export function stageLabels(platform: NodeJS.Platform = process.platform): { low: (p: string, fresh?: boolean) => void; medium: (p: string) => { links: string[]; odd: string[] } } | undefined {
+export function stageLabels(
+  platform: NodeJS.Platform = process.platform,
+  helperDir?: string,
+): { low: (p: string, fresh?: boolean) => void; medium: (p: string) => { links: string[]; odd: string[] }; launches: () => number } | undefined {
   if (platform !== 'win32') return undefined;
   const t = createRequire(import.meta.url)('./transcriptLabels.ts') as typeof import('./transcriptLabels.ts');
+  const said = new Set<string>();
+  // Once per process, to stderr: the child's stdout is its one JSON line (slotHomeChild.ts).
+  const log = (line: string) => {
+    if (said.has(line.slice(0, 60))) return;
+    said.add(line.slice(0, 60));
+    console.error(line);
+  };
+  let batch: import('./transcriptLabels.ts').LabelBatch | undefined;
+  let walk: import('./transcriptLabels.ts').LabelWalk | undefined;
+  let looked = false;
+  const opts = () => {
+    if (!looked && helperDir) {
+      looked = true;
+      const exe = t.labelHelper(helperDir, log);
+      if (exe) {
+        batch = t.helperBatch(exe, log);
+        walk = t.helperWalk(exe, log);
+      }
+    }
+    return batch ? { oneCall: true, batch, ...(walk ? { walk } : {}) } : { oneCall: true };
+  };
+  const at = t.labelLaunches.icacls + t.labelLaunches.helper;
   return {
     low: (p, fresh = false) => {
       const found: string[] = [];
       const odd: string[] = [];
-      t.labelTreeSync(p, 'low', undefined, undefined, found, odd, { fresh, oneCall: true });
+      t.labelTreeSync(p, 'low', undefined, undefined, found, odd, { fresh, ...opts() });
       if (found.length || odd.length) throw new Error(`${p} holds a junction or link, or a name ending in a dot or a space (${[...found, ...odd][0]}): not put in`);
     },
     medium: (p) => {
       const links: string[] = [];
       const odd: string[] = [];
-      t.labelTreeSync(p, 'medium', undefined, undefined, links, odd, { oneCall: true });
+      t.labelTreeSync(p, 'medium', undefined, undefined, links, odd, opts());
       return { links, odd };
     },
+    launches: () => t.labelLaunches.icacls + t.labelLaunches.helper - at,
   };
 }
 
@@ -578,7 +610,8 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
     const build = path.join(stage, 'plugins');
     const old = path.join(stage, 'old');
     const stateFile = path.join(stage, STAGE_STATE);
-    const labels = stageLabels();
+    // w8730: the label helper is built in and run from tools-medium, checked just above to be the root's own folder.
+    const labels = stageLabels(undefined, path.dirname(parent));
     let state: StageState = { key, copied: false, low: false };
     const save = () => {
       fs.writeFileSync(`${stateFile}.new`, JSON.stringify(state));
@@ -639,9 +672,16 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
       const realDir = realOf(dir);
       if (!realDir || isLink(to) || realOf(to) !== keyOf(path.join(realDir, 'plugins'))) return `plugins not seeded: ${to} is no longer a folder of its own (a link?); ${fill}`;
       // Seeded now: a backup that cannot be kept is a note, never a "not seeded" (review w7436 P3-1).
-      if (had) kept = [kept, safeKeep(old, path.join(parent, `${slot}.replaced`), labels)].filter(Boolean).join('; ');
+      if (had) {
+        const backup = path.join(parent, `${slot}.replaced`);
+        const keptNow = safeKeep(old, backup, labels);
+        // w9921: the ff-agents version the slot's running agents loaded goes back in beside the new one, taken from the
+        // backup only once it is kept (Medium on Windows, its links taken away), so no worker can swap a folder under it.
+        const carried = keptNow.startsWith('what stood at plugins moved to') ? carryLoadedPlugin(backup, to, realDir, read) : '';
+        kept = [kept, keptNow, carried].filter(Boolean).join('; ');
+      }
       finished = true;
-      const notes = [resumed ? 'resumed the stage folder an ended try left' : '', settingsMoved, kept].filter(Boolean);
+      const notes = [resumed ? 'resumed the stage folder an ended try left' : '', settingsMoved, kept, labels ? `${labels.launches()} label processes` : ''].filter(Boolean);
       return `plugins seeded from ${medium}${notes.length ? ` (${notes.join('; ')})` : ''}`;
     } finally {
       // Never throws, so the stage folder is always removed here (review w7436 P3-1): after a seed, and after a step that
@@ -654,6 +694,41 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
     }
   } catch (e) {
     return `plugins not seeded (${(e as Error).message}); ${fill}`;
+  }
+}
+
+/**
+ * w9921: an agent's FF_SKILLS (server/pluginPaths.ts) and the "Base directory for this skill" lines Claude Code gives it name
+ * the ff-agents version installed when it started, `<slot>/plugins/cache/final-factory-agents/ff-agents/<version>`. A seed
+ * swaps the whole plugins folder, so that folder went with it while the agent ran: on 2026-12-19 BEAST's slot2 and slot4
+ * and biscuit's slot1 agents found `$FF_SKILLS/...` gone (1.37.202) after 1.37.204 was published (w9878, w9876, w9873).
+ * The version the replaced folder's installed_plugins.json names for ff-agents, when the new folder lacks it, is renamed
+ * from the kept backup (`from`, `<slot>.replaced` in tools-medium: Medium on Windows with its links taken away, so no worker
+ * can swap a folder on its path) into the new one (`to`), so every agent started since the last seed keeps its scripts until
+ * the next seed; older ones stay in the backup. Its agents read it and cannot write it (Medium on Windows); nothing of it
+ * enters the build. Moved only when no folder on either path is a link (each real path is where its name says): a link is
+ * never followed, nothing is moved then. Never throws; answers what it did, for the log.
+ */
+function carryLoadedPlugin(from: string, to: string, realDir: string, read: (p: string) => string): string {
+  try {
+    const json = JSON.parse(read(path.join(from, 'installed_plugins.json'))) as { plugins?: Record<string, { scope?: string; version?: unknown }[]> };
+    const list = json.plugins?.['ff-agents@final-factory-agents'];
+    const entry = Array.isArray(list) ? (list.find((e) => e?.scope === 'user') ?? list[0]) : undefined;
+    const version = typeof entry?.version === 'string' ? entry.version : '';
+    if (!/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(version) || version.includes('..')) return '';
+    const rel = path.join('cache', 'final-factory-agents', 'ff-agents');
+    const src = path.join(from, rel, version);
+    const dest = path.join(to, rel, version);
+    if (fs.existsSync(dest) || isLink(dest) || !fs.existsSync(path.join(to, rel))) return '';
+    const realFrom = realOf(from);
+    const steps = (base: string) => [base, ...rel.split(path.sep).map((_, i, a) => path.join(base, ...a.slice(0, i + 1)))];
+    const own = (base: string, real: string | undefined) => !!real && steps(base).every((p, i) => !isLink(p) && realOf(p) === keyOf(path.join(real, ...rel.split(path.sep).slice(0, i))));
+    if (!own(from, realFrom) || !own(to, keyOf(path.join(realDir, 'plugins')))) return `ff-agents ${version} not kept beside the new plugins: a folder on its path is a link`;
+    if (isLink(src) || !fs.existsSync(src) || realOf(src) !== keyOf(path.join(realFrom!, rel, version))) return '';
+    fs.renameSync(src, dest);
+    return `ff-agents ${version}, which its running agents loaded, kept beside the new plugins`;
+  } catch (e) {
+    return `ff-agents' loaded version not kept (${(e as Error).message})`;
   }
 }
 
@@ -788,11 +863,13 @@ const REPLACED_SUFFIX = '.replaced';
  * one a live seed holds. A listed slot's `<slot>.stage` stays: the next seed resumes it. A listed slot's `<slot>.replaced` (the
  * one backup) stays; a gone slot's goes, under the same rules (5 of 30 on BEAST, 21 MB each, 2026-12-02). Answers what it removed, for the log.
  */
-export function sweepSlotStages(workerDir: string, slots: string[], now = Date.now(), labels = stageLabels()): string[] {
+export function sweepSlotStages(workerDir: string, slots: string[], now = Date.now(), labels?: ReturnType<typeof stageLabels>): string[] {
   const parent = slotStageDir(workerDir);
   if (!fs.existsSync(parent)) return [];
   const root = realOf(path.dirname(workerDir));
   if (!root || isLink(parent) || realOf(parent) !== keyOf(path.join(root, TOOLS_MEDIUM_CHILD, SLOT_STAGE_CHILD))) throw new Error(`${parent} is not a folder of its own (a link?): not swept`);
+  // w8730: after the check, so the label helper is only ever built in the root's own tools-medium.
+  labels ??= stageLabels(undefined, path.dirname(parent));
   const listed = new Set(slots);
   const removed: string[] = [];
   const old = (p: string): boolean => {
@@ -1030,8 +1107,11 @@ function legacyEnv<E extends Env>(env: E): E {
   return out;
 }
 
-/** Whether the run carries its own Claude credential (a vault token); without one it runs on the machine's stored login. */
-export const hasOwnCredential = (env: Env) => !!(env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN);
+/**
+ * Whether the run carries its own credential (a Claude vault token, or an Antigravity sign-in — agyQuery.ts AGY_BUNDLE_ENV,
+ * w9576); without one it runs on the machine's stored claude.ai login in the legacy ~/.claude folder.
+ */
+export const hasOwnCredential = (env: Env) => !!(env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.FF_AGY_BUNDLE);
 
 /**
  * The folder one agent launch uses (part 2): the worker folder once its plugins are in, else the legacy one; the legacy one

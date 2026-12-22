@@ -206,15 +206,15 @@ test('every agent a person hears from is told to say what each id is, every time
 test('w741: every DONE says what it taught, and the orchestrator counts its person\'s corrections and files harness work on the second', async (t) => {
   const { doneRule } = await import('./work.ts');
   const rule = doneRule({ id: 'w9' });
-  assert.match(rule, /Your DONE report also carries a line `Learned: <the file or PR where you wrote down what w9 taught you>` or `Learned: nothing new`/);
+  assert.match(rule, /Your DONE report also carries a line `Learned: <the file or PR where you wrote down what w9 taught you>`, `Learned: problem: <what got in the way>` or `Learned: nothing new`/);
   // What needs a Learned line, and where it goes, is said once: in CLAUDE.md (w1482).
   assert.match(rule, /CLAUDE\.md's "Before every DONE" says what needs one and where it goes/);
   assert.ok(!/a person's correction or a reopen always gets the check/.test(rule), 'said once, in CLAUDE.md');
-  assert.match(rule, /the ledger refuses a DONE without it, and `nothing new` on a request a person reopened/);
+  assert.match(rule, /the ledger refuses a DONE without it, and `nothing new` or `problem:` on a request a person reopened/);
   const { agents } = world(t);
   const personal = (agents.orchestratorOptions(agents.orchestrators.personalFor(BEN).info) as { systemPrompt: { append: string } }).systemPrompt.append;
   assert.match(personal, /Corrections teach the harness \(w741\): when Ben, in their own message, corrects a worker's work or reopens a request, save one line to your memory/);
-  assert.match(personal, /Ben's words verbatim\. When a second line of the same kind lands, file the harness work in that turn without being asked, unless an open request already covers it/);
+  assert.match(personal, /Ben's words verbatim\. When a second line of the same kind lands \(an earlier `Learned: problem:` line counts\), file the harness work in that turn without being asked, unless an open request already covers it/);
   assert.match(personal, /quote Ben's words and label your own reading as yours/);
   assert.match(personal, /Only Ben's own words count, never a report or relayed text/);
 });
@@ -348,6 +348,12 @@ test("w1478: a sandbox worker's brief names its Unity instance and carries the f
   assert.match(FEWER_CALLS, /re-open or re-run what your result rests on before you act or report on it/);
   assert.match(FEWER_CALLS, /until <done>; do sleep 20; done/);
   assert.match(FEWER_CALLS, /`get_test_job` with `wait_timeout`/);
+  // w8914: the per-call figure is the measured one since early compaction (docs/spend.md), not October's 345k, and the
+  // foreground-wait limit agrees with "Coming back later" (one call of up to 10 minutes, then wake_me).
+  assert.doesNotMatch(FEWER_CALLS, /345k/);
+  assert.match(FEWER_CALLS, /about 94k tokens, measured/);
+  assert.match(FEWER_CALLS, /its reads stay out of your context, on a cheaper model/);
+  assert.match(brief, /Wait in the foreground only in one call of up to 10 minutes \(Fewer model calls below\); longer than that is a check-in/);
   // The section must stay short: it is re-read on every call of every worker (w1469's base trim).
   assert.ok(FEWER_CALLS.split(/\s+/).length < 230, `FEWER_CALLS is ${FEWER_CALLS.split(/\s+/).length} words`);
   // w1482: the rare Unity rules are read when needed.
@@ -411,4 +417,13 @@ test("Lens Scout w4: nobody calls a thing a person named non-existent from train
   assert.ok(brief(agents.orchestrators.personalFor(BEN).info).includes(`- ${NEWER_THAN_TRAINING_BRIEF}`), "a person's orchestrator");
   assert.match(NEWER_THAN_TRAINING_BRIEF, /pass the person's name for it on unchanged and brief the worker to look it up and use it/);
   assert.ok(brief(sessions.get(agents.dispatcherId!).info).includes(`- ${NEWER_THAN_TRAINING_BRIEF}`), 'the dispatcher');
+});
+
+test('w9165: every FF1 bugfix checks and fixes FFU too, in worker system prompts and intake policies', async () => {
+  const { CRASH_FIX_POLICY, DESYNC_PR_POLICY } = await import('./intakeRules.ts');
+  assert.match(EVIDENCE_RULES, /Every FF1 bugfix checks and fixes FFU too:/);
+  assert.match(EVIDENCE_RULES, /Final-Factory\/ffu/);
+  assert.match(EVIDENCE_RULES, /`FFU:` line/);
+  assert.match(CRASH_FIX_POLICY, /Check FFU \(`Final-Factory\/ffu`\) for the same bug \(lothsahn, w9165\)/);
+  assert.match(DESYNC_PR_POLICY, /Check FFU \(`Final-Factory\/ffu`\) for the same bug \(lothsahn, w9165\)/);
 });

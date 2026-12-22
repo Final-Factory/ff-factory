@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LEFTOVER, LeftoverReaper, forPerson, personStarted, launchForPerson, personEnv, waitLoop, callerPids, envFrom, installLeftoversShim, kindOf, macEnvLine, orphanVerdict, ownLeftovers, personGames, pathlessGame, confirmPersons, readEnvs, readLeases, realInspect, sameRoot, sessionVerdict, sessionTempRoot, msysParents, slotOf, tempSessionInArgs, tempSessionOf, winEnvScript, type LeftoverDeps, type PlayerLease, type ProcEnv } from '../machine/leftovers.ts';
+import { ShellGroupTracker, readShellGroups, shellGroupsDir, type KnownSessionHost, type ShellGroup } from '../machine/shellGroups.ts';
 import { realDeps as realUnityDeps, type Proc, type UnityPlatform } from '../machine/unity.ts';
 import { playerText, unitySlotsLine } from '../shared/fleet.ts';
 import { tmpDir } from './testTmp.ts';
@@ -34,7 +35,23 @@ interface Session {
 }
 
 /** A fake machine: processes with their environments, start times and CPU, sessions, leases and a clock. */
-function machine(procs: (Proc & { env?: ProcEnv; born?: number; cpu?: number })[], o: { platform?: UnityPlatform; sessions?: Record<string, Session>; leases?: PlayerLease[]; ready?: boolean; known?: string[]; personPlay?: boolean; root?: string; slotRoots?: string[]; tempRoot?: string } = {}) {
+function machine(
+  procs: (Proc & { env?: ProcEnv; born?: number; cpu?: number })[],
+  o: {
+    platform?: UnityPlatform;
+    sessions?: Record<string, Session>;
+    leases?: PlayerLease[];
+    ready?: boolean;
+    known?: string[];
+    personPlay?: boolean;
+    root?: string;
+    slotRoots?: string[];
+    tempRoot?: string;
+    shellGroups?: () => ShellGroup[];
+    shellHosts?: () => KnownSessionHost[];
+    shellGroupTracker?: ShellGroupTracker;
+  } = {},
+) {
   const t0 = 1_000 * HOUR;
   for (const p of procs) p.born ??= t0 - 30 * HOUR;
   const st = {
@@ -52,9 +69,12 @@ function machine(procs: (Proc & { env?: ProcEnv; born?: number; cpu?: number })[
     platform: o.platform ?? 'linux',
     machineId: 'biscuit',
     ...(o.root ? { root: o.root } : {}),
-    procs: async () => st.procs.map(({ pid, ppid, cmd, name }) => ({ pid, ppid, cmd, ...(name ? { name } : {}) })),
+    procs: async () => st.procs.map(({ pid, ppid, pgid, cmd, name }) => ({ pid, ppid, ...(pgid !== undefined ? { pgid } : {}), cmd, ...(name ? { name } : {}) })),
     envOf: async (pids) => new Map(st.procs.filter((p) => pids.includes(p.pid) && p.env).map((p) => [p.pid, p.env!])),
     inspect: async (pids) => st.procs.filter((p) => pids.includes(p.pid)).map((p) => ({ pid: p.pid, startedAt: p.born, cpuMs: p.cpu ?? 0 })),
+    ...(o.shellGroups ? { shellGroups: o.shellGroups } : {}),
+    ...(o.shellHosts ? { shellHosts: o.shellHosts } : {}),
+    ...(o.shellGroupTracker ? { shellGroupTracker: o.shellGroupTracker } : {}),
     sessionLive: (id) => !!st.sessions[id]?.live,
     sessionKnown: (id) => id in st.sessions || (o.known ?? []).includes(id),
     resumable: (id) => !!st.sessions[id]?.resumable,
@@ -350,6 +370,24 @@ test("w3714, BEAST 2026-11-08: a second FF Factory's worker on the same computer
   assert.deepEqual(envFrom(['FF_SESSION_ID=a2148455', 'FF_MACHINE_ID=beast', 'FF_WORKER_ROOT=F:\\ffw\\ben-factory\\worker']), { session: 'a2148455', machine: 'beast', root: 'F:\\ffw\\ben-factory\\worker' });
   assert.deepEqual(envFrom(['FF_SESSION_ID=a', 'FF_WORKER_ROOT=']), { session: 'a' });
   assert.deepEqual(macEnvLine('  812 /usr/bin/claude TERM=xterm FF_SESSION_ID=d51d7def FF_MACHINE_ID=m3 FF_WORKER_ROOT=/Users/b/ben-factory/worker')?.env, { session: 'd51d7def', machine: 'm3', root: '/Users/b/ben-factory/worker' });
+});
+
+test("w8913 S3: a child daemon's worker (same machine id, its sibling root ff-<project>) is never the parent's reaper's, even in a session the parent knows as stopped and in the child's temp folder", async () => {
+  const child = '/home/u/ff-wingman';
+  const procs = [
+    SYSTEMD,
+    { pid: 600, ppid: 9212, cmd: `/usr/bin/sleep 999 ${child}/tmp/gone/x`, env: { session: 'gone', sandbox: 'slot1', machine: 'biscuit', root: child } },
+    { pid: 601, ppid: 9212, cmd: '/usr/bin/claude --model opus', env: { session: 'c-1', machine: 'biscuit', root: child } },
+    { pid: 602, ppid: 9212, cmd: '/usr/bin/sleep 998', env: { session: 'gone', sandbox: 'slot1', machine: 'biscuit', root: ROOT } },
+  ];
+  const m = machine(procs, { sessions: { gone: {} }, root: ROOT });
+  for (let i = 0; i < 30; i++) await m.look(10);
+  assert.ok(m.alive(600), "the child's leftover is its own daemon's to judge");
+  assert.ok(m.alive(601), "the child's agent is spared");
+  assert.ok(!m.alive(602), "the parent's own root's leftover ends");
+  assert.ok(!m.st.signals.some((s) => / 60[01]$/.test(s)));
+  for (const platform of ['win32', 'darwin', 'linux'] as const) assert.equal(sameRoot(child, ROOT, platform), false);
+  assert.equal(sameRoot('F:\\ff-wingman', 'F:\\ffw', 'win32'), false);
 });
 
 test('w2410, BEAST 2026-10-27: a stopped worker\'s own `unity-slot run` names the daemon\'s folder, yet it and its bench ticket\'s helper end like its other leftovers; the agent host is still spared', async () => {
@@ -1075,6 +1113,11 @@ test('on this machine (w4047): a program started with `ff-leftovers launch` surv
   assert.equal(launched.code, 0, said.join(''));
   const app = launched.pid!;
   const leftover = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { env: { ...process.env, ...ownEnv }, stdio: 'ignore' });
+  // w9095: whether the leftover still runs is told by its own exit, never by probing its pid: once it is ended and reaped
+  // Windows may hand that pid to another process (on a CI runner the other test files start many), which a probe then
+  // reads as the leftover still running.
+  const leftoverExit = new Promise<void>((r) => leftover.once('exit', () => r()));
+  const leftoverRuns = () => leftover.exitCode === null && leftover.signalCode === null;
   const alive = (pid: number) => {
     try {
       process.kill(pid, 0);
@@ -1095,9 +1138,14 @@ test('on this machine (w4047): a program started with `ff-leftovers launch` surv
     assert.equal(envs.get(leftover.pid!)?.session, session);
     // The daemon's sweep, reading this machine's environments and sending real signals; the session stopped, nothing waits for it.
     const fake = machine([], { sessions: { [session]: {} } });
-    const procs = () => [app, leftover.pid!].filter(alive).map((pid) => ({ pid, ppid: 9212, cmd: `node sleeper ${pid}` }));
+    // w9095: their parent and the daemon are this test's own process, as they really are, never the fake's fixed pids
+    // (systemd 9212, the daemon 100): a real pid can be one of those, and the sweep spares the daemon and its parent, and
+    // spares the tree of the person's program (on CI the leftover was then never ended).
+    const procs = () =>
+      [...(alive(app) ? [app] : []), ...(leftoverRuns() ? [leftover.pid!] : [])].map((pid) => ({ pid, ppid: process.pid, cmd: `node sleeper ${pid}` }));
     const reaper = new LeftoverReaper({
       ...fake.reaper['d'],
+      self: () => [process.pid],
       machineId: 'testbox',
       root: dir,
       procs: async () => procs(),
@@ -1117,8 +1165,10 @@ test('on this machine (w4047): a program started with `ff-leftovers launch` surv
       fake.st.now += 2 * MIN;
       await reaper.look();
     }
-    for (let i = 0; i < 50 && alive(leftover.pid!); i++) await new Promise((r) => setTimeout(r, 100));
-    assert.equal(alive(leftover.pid!), false, 'the ordinary leftover was ended');
+    let bound: NodeJS.Timeout | undefined;
+    await Promise.race([leftoverExit, new Promise((r) => (bound = setTimeout(r, 5_000)))]);
+    clearTimeout(bound);
+    assert.equal(leftoverRuns(), false, `the ordinary leftover was ended (pid ${leftover.pid}, the person's program pid ${app}; the sweep said: ${fake.st.logs.join(' | ') || 'nothing'})`);
     assert.equal(alive(app), true, 'the program started for a person runs on');
   } finally {
     leftover.kill('SIGKILL');
@@ -1229,4 +1279,99 @@ test("w4336, the daemon: Notepad a person opened on a worker's log is never swep
   assert.deepEqual(ended.flatMap((e) => e.pids), [90]);
   assert.ok(m.alive(8100), "the person's Notepad stays");
   assert.match(m.st.logs.join('\n'), /spared pid 8100, started by a person/);
+});
+
+test("w9136: LeftoverReaper sweeps a real worker shell's orphaned group via remembered ancestry, while ignoring forged records targeting Terminal, a peer's shell, another sandbox, an unknown session, or the top folder under slot_fence on", async () => {
+  const slots = tmpDir('leftovers-w9136-');
+  try {
+    const t0 = 1_000 * HOUR;
+    const top = shellGroupsDir(slots);
+    fs.mkdirSync(path.join(top, 'slot1'), { recursive: true });
+    fs.mkdirSync(path.join(top, 'slot2'), { recursive: true });
+
+    const sLine = (pid: number, bornMs: number, session: string, sandbox: string) =>
+      `s\t${pid}\t${bornMs / 1000}\t${session}\t${sandbox}\tbiscuit\t${ROOT}\n`;
+
+    // Real worker shell 500 under s1 (slot1), PLUS forged lines in slot1/s1.tsv for:
+    // - person's Terminal shell (900)
+    // - peer s2's zsh (600)
+    // - dead-leader orphan (749 -> child 750)
+    // - another sandbox (slot2)
+    fs.writeFileSync(
+      path.join(top, 'slot1', 's1.tsv'),
+      sLine(500, t0 - 10_000, 's1', 'slot1') +
+        sLine(900, t0 - 100_000, 's1', 'slot1') +
+        sLine(600, t0 - 10_000, 's1', 'slot1') +
+        sLine(749, t0 - 10_000, 's1', 'slot1') +
+        sLine(900, t0 - 100_000, 's1', 'slot2'),
+    );
+    // Forged unknown session file in slot1 and forged top-folder file (ignored under skipTop: true).
+    fs.writeFileSync(path.join(top, 'slot1', 'unknown.tsv'), sLine(900, t0 - 100_000, 'unknown', 'slot1'));
+    fs.writeFileSync(path.join(top, 's1.tsv'), sLine(900, t0 - 100_000, 's1', ''));
+
+    const tracker = new ShellGroupTracker();
+    let hosts: KnownSessionHost[] = [
+      { session: 's1', pid: 50, startedAt: t0 - 60_000, sandbox: 'slot1' },
+      { session: 's2', pid: 60, startedAt: t0 - 60_000, sandbox: 'slot2' },
+    ];
+    const m = machine(
+      [
+        DAEMON,
+        // s1's agent host (names ROOT/daemon, so its whole live subtree is in `spared` during Look 1!)
+        { pid: 50, ppid: 1, pgid: 50, cmd: `/usr/bin/node ${ROOT}/daemon/app/machine/agentHost.ts ${ROOT}/daemon/hosts/s1`, born: t0 - 60_000 },
+        { pid: 100, ppid: 50, pgid: 100, cmd: 'claude --print', env: { session: 's1', sandbox: 'slot1', machine: 'biscuit', root: ROOT }, born: t0 - 59_000 },
+        { pid: 500, ppid: 100, pgid: 500, cmd: '/bin/zsh -c sleep 600', born: t0 - 10_000 },
+        { pid: 501, ppid: 500, pgid: 500, cmd: 'sleep 600', born: t0 - 9_000 },
+        // Peer s2's tree in slot2 (also live)
+        { pid: 60, ppid: 1, pgid: 60, cmd: `/usr/bin/node ${ROOT}/daemon/app/machine/agentHost.ts ${ROOT}/daemon/hosts/s2`, born: t0 - 60_000 },
+        { pid: 200, ppid: 60, pgid: 200, cmd: 'claude --print', env: { session: 's2', sandbox: 'slot2', machine: 'biscuit', root: ROOT }, born: t0 - 59_000 },
+        { pid: 600, ppid: 200, pgid: 600, cmd: '/bin/zsh -c cargo build', born: t0 - 10_000 },
+        // Person's Terminal tree (empty env, as macOS hides Apple binaries' env)
+        { pid: 800, ppid: 1, pgid: 800, cmd: '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal', born: t0 - 300_000 },
+        { pid: 899, ppid: 800, pgid: 899, cmd: 'login -fp ben', born: t0 - 200_000 },
+        { pid: 900, ppid: 899, pgid: 900, cmd: '-zsh', born: t0 - 100_000 },
+        { pid: 901, ppid: 900, pgid: 900, cmd: 'vim notes.txt', born: t0 - 50_000 },
+        // Unverified dead-leader orphan
+        { pid: 750, ppid: 1, pgid: 749, cmd: 'sleep 999', born: t0 - 9_000 },
+      ],
+      {
+        platform: 'darwin',
+        root: ROOT,
+        sessions: { s1: { live: true, sandbox: 'slot1' }, s2: { live: true, sandbox: 'slot2' } },
+        shellGroupTracker: tracker,
+        shellHosts: () => hosts,
+        shellGroups: () => {
+          const liveInSandbox = new Set(hosts.filter((h) => h.sandbox).map((h) => `${h.sandbox}\0${h.session}`));
+          return readShellGroups(top, {
+            skipTop: true,
+            allowSession: (sb, s) => liveInSandbox.has(`${sb}\0${s}`) || tracker.hasVerified(sb, s),
+          });
+        },
+      },
+    );
+
+    // Look 1 (while s1 is live): reaper verifies shell 500 against full procs (even though 500 is under spared host 50).
+    assert.deepEqual(await m.look(0), []);
+    assert.equal(tracker.hasVerified('slot1', 's1'), true, 'real shell 500 was verified while alive');
+
+    // Now s1 stops: host 50, claude 100, and shell 500 exit, leaving orphan sleep 501 (ppid 1, pgid 500).
+    // Also simulate peer s2's host 60 exiting so 600 is no longer spared either (s2's shell 600 must STILL not be ended as s1's!).
+    fs.appendFileSync(path.join(top, 'slot1', 's1.tsv'), `e\t500\t${(t0 + 10_000) / 1000}\n`);
+    m.st.sessions.s1.live = false;
+    hosts = hosts.filter((h) => h.session !== 's1');
+    m.st.procs = m.st.procs
+      .filter((p) => p.pid !== 50 && p.pid !== 100 && p.pid !== 500)
+      .map((p) => (p.pid === 501 ? { ...p, ppid: 1 } : p));
+
+    // Advance 4 minutes across multiple looks: s1's real orphan 501 ends; every forged target survives untouched.
+    const ended = [];
+    for (let i = 0; i < 4; i++) ended.push(...(await m.look(1)));
+    assert.deepEqual(ended.flatMap((e) => e.pids), [501], "only s1's real verified shell group's orphan is swept");
+    assert.ok(!m.alive(501), 'real orphan 501 ended');
+    for (const pid of [600, 750, 800, 899, 900, 901]) {
+      assert.ok(m.alive(pid), `forged target pid ${pid} must never be ended`);
+    }
+  } finally {
+    fs.rmSync(slots, { recursive: true, force: true });
+  }
 });

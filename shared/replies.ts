@@ -171,6 +171,26 @@ export function splitVia(text: string): { via?: string; text: string } {
   return m ? { via: m[1], text: text.slice(m[0].length) } : { text };
 }
 
+// ---------------------------------------------------------------- a message dictated by voice (w8923)
+
+/**
+ * A message the person dictated, wholly or in part, with the page's own mic (Whisper or the browser's speech engine) starts
+ * with this line: the agent reads misheard words and names as transcription errors, not as what the person meant, and the
+ * page shows a mic badge instead of the line. Dictation the phone's or computer's keyboard does itself (iOS, macOS) cannot
+ * be told from typing (docs/voice.md, "Voice-marked messages"), so only the page's mic marks.
+ */
+export const VOICE_LINE = '[voice: transcribed from speech; expect misheard words and names]\n';
+
+/** A dictated message's text as the agent reads it: the voice line first. Empty or already marked text is left as it is. */
+export function voiceText(text: string): string {
+  return !text.trim() || text.startsWith(VOICE_LINE) ? text : VOICE_LINE + text;
+}
+
+/** Whether a message was dictated, and the text without the voice line. */
+export function splitVoice(text: string): { voice: boolean; text: string } {
+  return text.startsWith(VOICE_LINE) ? { voice: true, text: text.slice(VOICE_LINE.length) } : { voice: false, text };
+}
+
 // ---------------------------------------------------------------- a reply sent straight to another person (w1831)
 
 /** The longest message one person sends another (message_person, and a reply from the bubble). */

@@ -5,7 +5,7 @@ import { execFileSync, type spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { deniesDeleteChild, explicitMedium, isLink, labelTree, labelTreeSync, liveSessionIds, lockTranscripts, lowTranscriptSpawner, ownFiles, probeTranscriptLock, setLabelSync, unlockTranscripts, type IcaclsSync } from './transcriptLabels.ts';
+import { deniesDeleteChild, explicitMedium, isLink, helperBatch, labelTree, labelTreeSync, liveSessionIds, lockTranscripts, lowTranscriptSpawner, ownFiles, probeTranscriptLock, setLabelSync, unlockTranscripts, type IcaclsSync, type LabelBatch, type LabelCall } from './transcriptLabels.ts';
 import { ensureSlotHome, projectSlug } from './claudeHome.ts';
 import { hasTrickName } from './fsLink.ts';
 import type { Exec } from '../machine/lowIntegrity.ts';
@@ -677,4 +677,88 @@ test('w7646: a fresh slot stage is labelled Low with one icacls per folder: no r
   assert.equal(med[0][0], tree);
   assert.equal(med[1][0], path.join(tree, '*'));
   assert.ok(med.length < calls('medium').length);
+});
+
+/** w8730: a tree of 5 folders (two levels) and the walks' fakes: an icacls that records, a batch that records and answers `ok`. */
+function w8730Tree() {
+  const tree = path.join(tmpDir('w8730-'), 'plugins');
+  for (const d of ['a/b', 'a/c', 'd']) fs.mkdirSync(path.join(tree, d), { recursive: true });
+  for (const f of ['x.json', 'a/y.md', 'a/b/z.js', 'a/c/w.js', 'd/v.txt']) fs.writeFileSync(path.join(tree, f), 'x');
+  const classic = (level: 'low' | 'medium', fresh?: boolean) => {
+    const r = recorder(() => ({ code: 0, out: 'Mandatory Label\\Medium Mandatory Level' }));
+    labelTreeSync(tree, level, r.icacls, 'HOST\\me', undefined, undefined, { fresh, oneCall: true });
+    return r.calls.map((a) => ({ target: a[0], label: a[2] }));
+  };
+  const batches: LabelCall[][] = [];
+  const batch = (ok: (n: number) => boolean = () => true): LabelBatch => (calls) => (batches.push(calls), ok(batches.length));
+  return { tree, classic, batches, batch };
+}
+
+test('w8730: a fresh walk to Low hands the helper the calls icacls got, in their order, in one process', () => {
+  const { tree, classic, batches, batch } = w8730Tree();
+  const r = recorder();
+  assert.equal(labelTreeSync(tree, 'low', r.icacls, 'HOST\\me', undefined, undefined, { fresh: true, oneCall: true, batch: batch() }), 0);
+  assert.equal(batches.length, 1);
+  assert.deepEqual(batches[0], classic('low', true));
+  assert.deepEqual(r.calls, [], 'no icacls');
+  // Not fresh (a tree a worker may have written in): the walk reads labels as it goes, so it stays with icacls.
+  labelTreeSync(tree, 'low', r.icacls, 'HOST\\me', undefined, undefined, { oneCall: true, batch: batch() });
+  assert.equal(batches.length, 1);
+  assert.ok(r.calls.length > 0);
+});
+
+test('w8730: a helper that fails leaves the walk to Low to icacls, as a walk that is not fresh, and names each link once', () => {
+  const { tree, batch, batches } = w8730Tree();
+  fs.symlinkSync(path.join(tree, 'd'), path.join(tree, 'a', 'link'), 'junction');
+  const r = recorder((args) => ({ code: 0, out: args.length === 1 ? 'Mandatory Label\\Medium Mandatory Level' : 'ok' }));
+  const found: string[] = [];
+  assert.equal(labelTreeSync(tree, 'low', r.icacls, 'HOST\\me', found, undefined, { fresh: true, oneCall: true, batch: batch(() => false) }), 1);
+  assert.equal(batches.length, 1);
+  assert.deepEqual(found, [path.join(tree, 'a', 'link')]);
+  // It reads each folder's label first (the helper may have set some Low already) and labels the root last.
+  assert.ok(r.calls.some((a) => a.length === 1), 'labels are read: the walk is not fresh');
+  assert.deepEqual(r.calls.at(-1), [tree, '/setintegritylevel', '(OI)(CI)low']);
+  assert.ok(!r.calls.some((a) => a[0].startsWith(path.join(tree, 'a', 'link'))), 'the link is never handed to icacls');
+  // With the helper working, the link is named once too, and its folder's entries are named one by one, never by a\*.
+  const again: string[] = [];
+  labelTreeSync(tree, 'low', () => assert.fail('no icacls'), 'HOST\\me', again, undefined, { fresh: true, oneCall: true, batch: batch() });
+  assert.deepEqual(again, found);
+  assert.ok(!batches[1].some((c) => c.target === path.join(tree, 'a', '*') || c.target.startsWith(path.join(tree, 'a', 'link'))));
+});
+
+test('w8730: the walk to Medium hands the helper a level at a time: the same labels, and a folder is Medium before its entries are named', () => {
+  const { tree, classic, batches, batch } = w8730Tree();
+  const r = recorder();
+  assert.equal(labelTreeSync(tree, 'medium', r.icacls, 'HOST\\me', undefined, undefined, { oneCall: true, batch: batch() }), 0);
+  assert.deepEqual(r.calls, [], 'no icacls');
+  const key = (c: LabelCall) => `${c.label} ${c.target}`;
+  assert.deepEqual(batches.flat().map(key).sort(), classic('medium').map(key).sort(), 'the same labels on the same targets');
+  // The root alone, then its entries, then its folders' entries: 3 processes for 5 folders (icacls: one a folder with entries, and the root).
+  assert.deepEqual(batches.map((b) => b.map((c) => path.relative(tree, c.target))), [[''], ['*'], [path.join('a', '*'), path.join('d', '*')], [path.join('a', 'b', '*'), path.join('a', 'c', '*')]]);
+  assert.ok(batches.flat().every((c) => c.label === '(OI)(CI)medium'));
+});
+
+test('w8730: a level the helper cannot set is set by icacls call by call, and a link is named, never handed on', () => {
+  const { tree, batches, batch } = w8730Tree();
+  fs.symlinkSync(path.join(tree, 'd'), path.join(tree, 'a', 'link'), 'junction');
+  const r = recorder();
+  const found: string[] = [];
+  // The third process (the level under the root) fails.
+  assert.equal(labelTreeSync(tree, 'medium', r.icacls, 'HOST\\me', found, undefined, { oneCall: true, batch: batch((n) => n !== 3) }), 1);
+  assert.deepEqual(found, [path.join(tree, 'a', 'link')]);
+  assert.deepEqual(r.calls.map((a) => a.slice(0, 3)), batches[2].map((c) => [c.target, '/setintegritylevel', c.label]));
+  // a holds a link: its entries one by one (the file plain, the folders to inherit), never a\*.
+  const rel = (c: LabelCall) => `${path.relative(tree, c.target)} ${c.label}`;
+  assert.deepEqual(batches[2].map(rel).sort(), [`${path.join('a', 'b')} (OI)(CI)medium`, `${path.join('a', 'c')} (OI)(CI)medium`, `${path.join('a', 'y.md')} medium`, `${path.join('d', '*')} (OI)(CI)medium`].sort());
+  assert.equal(batches.length, 4);
+});
+
+test('w8730: helperBatch leaves a name with a tab or a line end, and a helper that does not start, to icacls', () => {
+  const said: string[] = [];
+  const batch = helperBatch(path.join(tmpDir('w8730-'), 'no-such.exe'), (l) => said.push(l));
+  assert.equal(batch([]), true, 'nothing to set');
+  assert.equal(batch([{ target: 'C:\\x\ty', label: 'low' }]), false);
+  assert.deepEqual(said, [], 'not started for it');
+  assert.equal(batch([{ target: 'C:\\x', label: 'low' }]), false);
+  assert.match(said[0], /label helper/);
 });

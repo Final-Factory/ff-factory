@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { dropNested, hasLocalWork, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem } from './cleanup.ts';
+import { dropNested, hasLocalWork, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
-import { mentions, real } from './ownLeftovers.ts';
+import { expandShortNamesAsync, mentions, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
+import { isLink } from './fsLink.ts';
 import { gitIgnores, strayCargoOutput } from './cleanupFolders.ts';
 import { isPublished, type PublishedRecord } from './published.ts';
 import { gitExecFile } from './safeGit.ts';
@@ -12,7 +13,7 @@ import { benchLockDir, pidAlive } from '../machine/benchLock.ts';
 import { bootFor, lockDeadSinceBoot, oursFor } from '../machine/pids.ts';
 import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine/benchRunners.ts';
 import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
-import { cargoUnitHashes, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
+import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
 
 /**
  * Leftovers inside the install folder (w899, docs/self-recovery.md "Install-folder leftovers"): what w876 had to remove
@@ -127,8 +128,9 @@ export interface InstallLeftoverSettings {
    * one of the three falls back to the default. Off by default since w6291's decision (lothsahn, 2026-11-28: "Drop FF Factory's
    * sweep; the CI's own cap is enough."): ffu's tools/ci-runners/keep_target.sh trims the runner's target/ at every job's end
    * (units unused 3 days, a 20 GB cap, cargo clean under 30 GB free), and in warn this rule listed nothing on LothDesktop: CI
-   * makes target/ before cargo does, so it has no CACHEDIR.TAG and isCargoTarget skips it. Not wired yet: installLeftoverSettings(raw) parses it, but machine/daemon.ts reads
-   * no daemon.json key into it and passes planInstallLeftovers no `settings`, so today the default is what runs.
+   * makes target/ before cargo does, so it has no CACHEDIR.TAG and isCargoTarget skips it (2026-11-28; w8741 re-measures it).
+   * w8741: daemon.json `runnerTargetMode` sets it (runnerFirstSettings, the daemon's start line says it), switched per machine
+   * by `ops_worker machine_update runner_target_cap off|warn|on`.
    */
   runnerTargetMode: 'off' | 'warn' | 'on';
   /**
@@ -145,6 +147,18 @@ export interface InstallLeftoverSettings {
    */
   runnerFirstMode: 'off' | 'warn' | 'on';
   /**
+   * w8522: the ffu slots' stale-unit sweep and over-cap trims of a HELD slot in the first step of every pass (scope 'ffu-slots'),
+   * by the same verdicts the later cap or stale step gives (no slot is taken whole for being held, nothing is swept while a
+   * cargo process builds in it or a program runs from it). Until now the first step took only released slots' targets whole,
+   * and the sweep of a held slot waited for the cap step, which runs after the regular step. On m3, 2026-12-05 22:36Z to
+   * 2026-12-06 00:42Z, three passes in a row were cut off in their regular or own step by daemon updates (29, 36 and 59 min in)
+   * having removed nothing, while all three slots were held: their targets grew to 10, 25 and 15 GB, and the disk fell from 30
+   * to 10 GB free in about an hour (w8520). 'on' takes what the sweep plans, 'warn' (the default) lists it in the log
+   * ("warn-only (ffuFirstSweepMode warn, w8522)"), 'off' leaves the step as it was; a value that is not one of the three falls
+   * back to the default. daemon.json `ffuFirstSweepMode` switches it at the next daemon start (runnerFirstSettings).
+   */
+  ffuFirstSweepMode: 'off' | 'warn' | 'on';
+  /**
    * An idle FFU runner's cargo target keeps what its workspace built within this many hours of its newest build, and everything
    * that build used (server/cargoGraphSweep.ts, w6291); the window narrows to 24, 6, 1 h and 15 min only while the target is over
    * runnerTargetCapGB. Measured on ffu-lothdesktop-1 (2026-11-27, 2049 units): a 48 h window kept all of them (frees 0), 24 h freed
@@ -160,6 +174,60 @@ export interface InstallLeftoverSettings {
    * runner near 24 GB instead of letting it grow until a low pass. 0: no cap.
    */
   runnerTargetCapGB: number;
+  /**
+   * w8507: what a low pass that is not critical does to an idle FFU runner's job folder. 'prune' (the default): its cargo
+   * targets lose their stale units (the runnerTargets sweep at runnerLowKeepHours, narrowing to 15 min only while over
+   * runnerTargetCapGB), and the whole job folder goes only below the critical line or once untouched runnerWorkDays. 'whole':
+   * the rule before w8507, the whole job folder after the settle time. On LothDesktop the low passes took a runner's whole
+   * job folder (10 to 12.6 GB) about 16 times in 29 h (2026-12-05/06, cleanup-log.jsonl), and each next job checked out
+   * afresh (115 to 140 s) and built cold (503 sccache misses, 1815 s on check (Windows), run 47619320025), while runners that
+   * kept theirs missed 12 or 13. lothsahn, 2026-12-06: "Prune only stale build parts; delete the whole workspace only when
+   * critical." daemon.json `runnerLowMode` ("whole") switches back with no code change at the next daemon start.
+   * w8825: the prune reached no real runner, whose targets have no CACHEDIR.TAG (keep_target.sh), so a low pass above the
+   * critical line freed nothing from an idle runner; an untagged target (isRunnerCargoTarget) is pruned by runnerTargetMode
+   * ('warn' lists, 'on' takes, 'off' skips).
+   */
+  runnerLowMode: 'prune' | 'whole';
+  /**
+   * w8507: a low pass's window for a runner target's stale units: what no build within this many hours of its newest build
+   * used. 1 h freed 4.5 GB of 2049 units on ffu-lothdesktop-1 (w6291's measure, 2026-11-27), 6 h 0.51 GB.
+   */
+  runnerLowKeepHours: number;
+  /**
+   * w8942: what a pass above the critical line does to an ffu slot's target that no running or resumable worker holds. 'trim'
+   * (the default): a low pass sweeps its stale units with the window narrowing only until it fits ffuSlotTargetCapGB, and
+   * takes its idle debug/incremental, never the whole target; a target still over the cap after that goes whole unless it is
+   * the machine's most recently written ffu slot target, which stays (one warm target per machine). 'whole': the rule before
+   * w8942, the whole target on every low pass once settled, and whole over the cap. Below the critical line the whole target
+   * goes as before. Why: on m3 every low pass took a released target whole (15.0, 12.8 and 9.7 GB on 2026-12-07, daemon.log),
+   * so each next take built cold and wrote 12 to 22 GB within an hour, the disk falling about 10 GB in 8 to 16 min (w8725),
+   * while the same graph sweep keeps a 13.7 GB live set of a 15.7 GB target (m3 slot2, 2026-12-10). daemon.json
+   * `ffuSlotLowMode` ("whole") switches back with no code change at the next daemon start.
+   */
+  ffuSlotLowMode: 'trim' | 'whole';
+  /**
+   * w9544 (building on w9542): dead-leftover rules for strictly unreusable leftovers that never touch warm caches:
+   * stale ParrelSync clones (`<slot>_clone_<N>`), stray sibling cargo targets inside an ffu slot (`target-*` with
+   * CACHEDIR.TAG), and old git-ignored `cicd/builds` in a sandbox.
+   * 'off': disabled (instant way back via daemon.json `deadLeftoversMode: "off"`).
+   * 'warn': logs what 'on' would remove in `listed`, deletes nothing.
+   * 'on': deletes verified dead leftovers.
+   */
+  deadLeftoversMode: 'off' | 'warn' | 'on';
+  /** Stale ParrelSync clones (`<slot>_clone_<N>`) untouched this many days with no running editor go (w9542/w9544). */
+  parrelSyncCloneDays: number;
+  /** Stray sibling cargo targets inside an ffu slot (`slot<N>/<name>` with CACHEDIR.TAG, not `target/`) untouched this many hours go (w9542/w9544). */
+  strayTargetHours: number;
+  /** Git-ignored `cicd/builds/*` entries inside a sandbox untouched this many days go (w9542/w9544). */
+  cicdBuildDays: number;
+  /** w9594: per-CARGO_HOME cap in GB (shared cache/ffu-shared/cargo gets 2x); oldest registry/cache, registry/src & git/checkouts > cargoHomeKeepDays pruned down to 75% of cap. 0: off. */
+  cargoHomeCapGB: number;
+  /** w9594: minimum untouched age in days before a CARGO_HOME crate/checkout entry may be pruned under cargoHomeCapGB. */
+  cargoHomeKeepDays: number;
+  /** w9594: newest entries kept in <root>/player-cache/ (matching player_cache.py default 8); older untouched entries go. 0: off. */
+  playerCacheKeep: number;
+  /** w9594: hours an excess <root>/player-cache/ entry must be untouched before removal (low pass uses lowCacheSettleMinutes). */
+  playerCacheUntouchedHours: number;
 }
 
 export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
@@ -183,18 +251,69 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   ffuSlotIdleDays: 7,
   ffuSlotKeepHours: 48,
   ffuSlotReleasedKeepHours: 1,
-  runnerTargetMode: 'off',
+  runnerTargetMode: 'on',
   runnerFirstMode: 'on',
+  ffuFirstSweepMode: 'on',
   runnerTargetKeepHours: 48,
   runnerTargetCapGB: 24,
+  runnerLowMode: 'prune',
+  runnerLowKeepHours: 1,
+  ffuSlotLowMode: 'trim',
+  deadLeftoversMode: 'on',
+  parrelSyncCloneDays: 7,
+  strayTargetHours: 24,
+  cicdBuildDays: 7,
+  cargoHomeCapGB: 4,
+  cargoHomeKeepDays: 14,
+  playerCacheKeep: 8,
+  playerCacheUntouchedHours: 24,
 };
 
 /**
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown }): InstallLeftoverSettings {
-  return installLeftoverSettings(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode });
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; deadLeftoversMode?: unknown }): InstallLeftoverSettings {
+  return installLeftoverSettings({
+    ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
+    ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
+    ...(cfg.runnerLowMode === undefined ? {} : { runnerLowMode: cfg.runnerLowMode }),
+    ...(cfg.runnerTargetMode === undefined ? {} : { runnerTargetMode: cfg.runnerTargetMode }),
+    ...(cfg.ffuSlotLowMode === undefined ? {} : { ffuSlotLowMode: cfg.ffuSlotLowMode }),
+    ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
+  });
+}
+
+/** The daemon's start line for deadLeftoversMode (w9544), so a person sees a daemon.json switch took. */
+export function deadLeftoversModeLine(cfg: { deadLeftoversMode?: unknown }): string {
+  const v = cfg.deadLeftoversMode;
+  const mode = runnerFirstSettings(cfg).deadLeftoversMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json deadLeftoversMode)' : ` (daemon.json deadLeftoversMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `dead leftovers (ParrelSync clones, stray slot cargo targets, old cicd/builds): ${mode}${said} (w9544)`;
+}
+
+/** The daemon's start line for ffuFirstSweepMode (w8522), so a person sees a daemon.json switch took. */
+export function ffuFirstSweepModeLine(cfg: { ffuFirstSweepMode?: unknown }): string {
+  const v = cfg.ffuFirstSweepMode;
+  const mode = runnerFirstSettings(cfg).ffuFirstSweepMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuFirstSweepMode)' : ` (daemon.json ffuFirstSweepMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `ffu slots' stale units and over-cap trims in the first step's second part: ${mode}${said} (w8522)`;
+}
+
+/** The daemon's start line for ffuSlotLowMode (w8942), so a person sees a daemon.json switch took. */
+export function ffuSlotLowModeLine(cfg: { ffuSlotLowMode?: unknown }): string {
+  const v = cfg.ffuSlotLowMode;
+  const mode = runnerFirstSettings(cfg).ffuSlotLowMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuSlotLowMode)' : ` (daemon.json ffuSlotLowMode ${JSON.stringify(v)} is not "trim" or "whole")`;
+  return `released ffu slot targets above the critical line: ${mode === 'trim' ? 'trimmed to the cap, the newest kept warm' : 'taken whole'}: ${mode}${said} (w8942)`;
+}
+
+/** The daemon's start line for runnerTargetMode (w8741, rule ffu-runner-target of w6291), so a person sees a daemon.json switch took. */
+export function runnerTargetModeLine(cfg: { runnerTargetMode?: unknown }): string {
+  const v = cfg.runnerTargetMode;
+  const mode = runnerFirstSettings(cfg).runnerTargetMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json runnerTargetMode)' : ` (daemon.json runnerTargetMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `idle FFU runners' cargo targets between jobs (stale units, then the runner cap): ${mode}${said} (w6291, w8741); a low pass's prune of a target without CACHEDIR.TAG goes by it too (w8825)`;
 }
 
 /** The daemon's start line for runnerFirstMode (w6547), so a person sees a daemon.json switch took. */
@@ -209,7 +328,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -233,9 +352,49 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     ffuSlotReleasedKeepHours: n('ffuSlotReleasedKeepHours', 0, 24 * 365),
     runnerTargetMode: r.runnerTargetMode === 'off' || r.runnerTargetMode === 'warn' || r.runnerTargetMode === 'on' ? r.runnerTargetMode : d.runnerTargetMode,
     runnerFirstMode: r.runnerFirstMode === 'off' || r.runnerFirstMode === 'warn' || r.runnerFirstMode === 'on' ? r.runnerFirstMode : d.runnerFirstMode,
+    ffuFirstSweepMode: r.ffuFirstSweepMode === 'off' || r.ffuFirstSweepMode === 'warn' || r.ffuFirstSweepMode === 'on' ? r.ffuFirstSweepMode : d.ffuFirstSweepMode,
     runnerTargetKeepHours: n('runnerTargetKeepHours', 0, 24 * 365),
     runnerTargetCapGB: n('runnerTargetCapGB', 0, 10_000),
+    runnerLowMode: r.runnerLowMode === 'prune' || r.runnerLowMode === 'whole' ? r.runnerLowMode : d.runnerLowMode,
+    runnerLowKeepHours: n('runnerLowKeepHours', 0, 24 * 365),
+    ffuSlotLowMode: r.ffuSlotLowMode === 'trim' || r.ffuSlotLowMode === 'whole' ? r.ffuSlotLowMode : d.ffuSlotLowMode,
+    deadLeftoversMode: r.deadLeftoversMode === 'off' || r.deadLeftoversMode === 'warn' || r.deadLeftoversMode === 'on' ? r.deadLeftoversMode : d.deadLeftoversMode,
+    parrelSyncCloneDays: n('parrelSyncCloneDays', 1, 365),
+    strayTargetHours: n('strayTargetHours', 1, 24 * 365),
+    cicdBuildDays: n('cicdBuildDays', 1, 365),
+    cargoHomeCapGB: n('cargoHomeCapGB', 0, 1000),
+    cargoHomeKeepDays: n('cargoHomeKeepDays', 1, 365),
+    playerCacheKeep: n('playerCacheKeep', 0, 100),
+    playerCacheUntouchedHours: n('playerCacheUntouchedHours', 1, 24 * 30),
   };
+}
+
+/** w9542/w9544: ParrelSync clone folder name (`<slot>_clone_<N>`) and marker check (`.clone` or `.parrelsyncarg`). */
+export const PARRELSYNC_CLONE_NAME = /^.+_clone_\d+$/i;
+
+export function isParrelSyncClone(dir: string): boolean {
+  if (!PARRELSYNC_CLONE_NAME.test(path.basename(dir))) return false;
+  try {
+    if (isLink(dir)) return false;
+    return fs.existsSync(path.join(dir, '.clone')) || fs.existsSync(path.join(dir, '.parrelsyncarg'));
+  } catch {
+    return false;
+  }
+}
+
+/** Reserved direct children of an ffu slot (`ffu-sandboxes/slot<N>/*`) that are never treated as a stray sibling cargo target. */
+export const FFU_SLOT_RESERVED_CHILDREN = new Set(['target', 'ffu', 'cargo', 'sccache-tmp', 'holder']);
+
+/** w9542/w9544: a sibling cargo target inside an ffu slot (`slot<N>/<name>`, e.g. `target-mine`), verified by CACHEDIR.TAG. */
+export function isStraySlotCargoTarget(dir: string): boolean {
+  const name = path.basename(dir).toLowerCase();
+  if (FFU_SLOT_RESERVED_CHILDREN.has(name)) return false;
+  try {
+    if (isLink(dir)) return false;
+  } catch {
+    return false;
+  }
+  return isCargoTarget(dir);
 }
 
 /**
@@ -291,7 +450,7 @@ export function timingHeld(root: string, inFlight?: string, alive: (pid: number)
  * time, with its job check and its rename-aside unchanged.
  */
 export function runnerWorkRoute(s: Pick<InstallLeftoverSettings, 'runnerWorkDays' | 'lowCacheSettleMinutes'> = INSTALL_LEFTOVER_DEFAULTS): string {
-  return `the daemon's rule ffu-runner-work takes it while no job runs: by itself only after ${s.runnerWorkDays} days untouched, or ${s.lowCacheSettleMinutes} min when the disk is low, and at once on a machine_cleanup pass (an asked pass counts as a low one and takes a job folder untouched ${s.lowCacheSettleMinutes} min). On a disk clean-up request of this machine run mcp__machine__machine_cleanup yourself; on any other request it stays until then: name it in your report for the dispatcher's machine_cleanup on this machine`;
+  return `the daemon's rule ffu-runner-work takes it while no job runs: by itself only after ${s.runnerWorkDays} days untouched, or ${s.lowCacheSettleMinutes} min when the disk is critically low (below the pool's disk_critical_gb); a low or machine_cleanup pass above that line prunes the stale units of its cargo target and keeps the job folder warm (w8507). On a disk clean-up request of this machine run mcp__machine__machine_cleanup yourself; on any other request it stays until then: name it in your report for the dispatcher's machine_cleanup on this machine`;
 }
 
 /**
@@ -366,16 +525,33 @@ export function ffuSlotBusyNow(
   return async (it) => {
     // w6240: every ffu slot target item (a sweep, a trim, a whole target, a stray ffu/target) is checked again right before its
     // removal for a program running from the slot, which may have started since the plan.
-    if (it.rule === 'ffu-slot-target' && root) {
+    if ((it.rule === 'ffu-slot-target' || it.rule === 'ffu-slot-stray-target') && root) {
       const base = path.join(root, FFU_SLOTS_DIR);
       const id = within(it.path, base) ? path.relative(base, it.path).split(/[\\/]/)[0] : '';
       if (/^slot\d+$/.test(id)) {
         const slot = path.join(base, id);
         const stray = path.join(slot, 'ffu', 'target');
-        const [t, cwdRoot] = within(it.path, stray) ? [stray, stray] : [path.join(slot, 'target'), slot];
-        const why = runsFromDir(t, cwdRoot, await procs().catch(() => undefined), await places().catch(() => undefined));
+        const [t, cwdRoot] = it.rule === 'ffu-slot-stray-target' ? [it.path, it.path] : within(it.path, stray) ? [stray, stray] : [path.join(slot, 'target'), slot];
+        const pList = await procs().catch(() => undefined);
+        const why = runsFromDir(t, cwdRoot, pList, await places().catch(() => undefined));
         if (why) return `since the plan: ${why}`;
+        if (it.rule === 'ffu-slot-stray-target') {
+          const runners = cargoTargetRunners(it.path, pList);
+          if (runners.length || (await cargoTargetBusy(it.path, slot, pList, Infinity, now(), runners))) return 'since the plan: a cargo build is running in the stray target';
+        }
       }
+    }
+    if (it.rule === 'parrelsync-clone') {
+      const cloneRoot = path.basename(it.path).toLowerCase() === 'library' ? path.dirname(it.path) : it.path;
+      const lock = path.join(cloneRoot, 'Temp', 'UnityLockfile');
+      const lockSt = fs.statSync(lock, { throwIfNoEntry: false });
+      if (lockSt && lockSt.mtimeMs > now() - 24 * HOUR) return 'since the plan: UnityLockfile is present and recent';
+      const why = runsFromDir(cloneRoot, cloneRoot, await procs().catch(() => undefined), await places().catch(() => undefined));
+      if (why) return `since the plan: ${why}`;
+    }
+    if (it.rule === 'sandbox-cicd-builds') {
+      const why = runsFromDir(it.path, it.path, await procs().catch(() => undefined), await places().catch(() => undefined));
+      if (why) return `since the plan: ${why}`;
     }
     if (!it.ffuSlot) return undefined;
     if (!root) return 'no install root to read the slot state again';
@@ -429,11 +605,12 @@ const GB = 1024 ** 3;
 /** Names that are never looked into, under any place. */
 const NEVER_SEGMENT = /^(library|assets|projectsettings|packages|usersettings|inbox|\.git|\.claude|node_modules)$/i;
 /**
- * Fixture repos of tests (ffbox-test-*; ff-factory's e2e/server.ts ffsb-e2e-<port>/base; the game repo's scripts/tests
- * mkdtemp repos, which Windows leaves half deleted since rmtree(ignore_errors=True) skips git's read-only objects): scratch
- * though they hold commits by design. Any folder on the way to the repo may carry the name.
+ * Fixture repos of tests (ffbox-test-*; ff-factory's e2e/server.ts ffsb-e2e-<port>/base; agentTools.test.ts agent-tools-*;
+ * cleanupFolders.test.ts ffw-w1379-*; the game repo's scripts/tests mkdtemp repos, which Windows leaves half deleted since
+ * rmtree(ignore_errors=True) skips git's read-only objects): scratch though they hold commits by design. Any folder on the
+ * way to the repo may carry the name (w9785).
  */
-const FIXTURE_REPO = /^(ffbox-test-|ffsb-e2e-|build-player-restore-|w\d+-lostlines-|w\d+-lines-)/i;
+const FIXTURE_REPO = /^(ffbox-test-|ffsb-e2e-|build-player-restore-|w\d+-lostlines-|w\d+-lines-|agent-tools-|ffw-w1379-)/i;
 /** How deep a stopped session's folder is taken apart when it cannot go whole. */
 const SPLIT_DEPTH = 3;
 /**
@@ -487,6 +664,22 @@ export function isCargoTarget(p: string): boolean {
   }
 }
 
+/**
+ * An FFU CI runner's cargo target (w8741): cargo's CACHEDIR.TAG, or else cargo's own `.rustc_info.json` file at its top.
+ * Cargo writes the tag only when it makes target/ itself, and ffu's keep_target.sh runs `mkdir -p target` after a `cargo clean`
+ * to leave its mark, so a runner's target loses the tag for good after its first clean (the 2026-11-28 warn listed nothing on
+ * LothDesktop for that reason). Used only for `_work/<entry>/target` and `_work/<entry>/<child>/target` of a runner. In a low
+ * pass a target known only by this mark goes by runnerTargetMode (w8825), a tagged one as before.
+ */
+export function isRunnerCargoTarget(p: string): boolean {
+  if (isCargoTarget(p)) return true;
+  try {
+    return fs.lstatSync(path.join(p, '.rustc_info.json')).isFile() && fs.lstatSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** A process that builds into, or runs from, a cargo target: cargo, the compiler and linkers, a build script (w3396). */
 const CARGO_PROC = /(^|[\\/\s"'])(cargo|rustc|rustdoc|clippy-driver|rust-lld|lld-link|link|ld|cc|build-script-[\w-]+)(\.exe)?(["'\s]|$)/i;
 
@@ -497,17 +690,29 @@ const CARGO_PROC = /(^|[\\/\s"'])(cargo|rustc|rustdoc|clippy-driver|rust-lld|lld
  * or something in the target was written after `since` (a build adds files to deps/, .fingerprint/ and incremental/, which
  * moves those folders' times: the top three levels are read, not the tens of thousands of artifacts). No process list: kept.
  */
-export async function cargoTargetBusy(target: string, session: string, procs: ProcLite[] | undefined, since: number, now = Date.now(), runners: ProcLite[] = []): Promise<string | undefined> {
+export async function cargoTargetBusy(target: string, session: string, procs: (ProcLite & { expanded?: string })[] | undefined, since: number, now = Date.now(), runners: ProcLite[] = []): Promise<string | undefined> {
   if (!procs) return 'the process list could not be read, so a build in it cannot be ruled out';
   const ran = new Set(runners.map((r) => r.pid));
   // A runner's ancestors (the `cargo test` that started it, the shell that ran that) are past their build: cargo builds
   // every test binary before it runs the first.
   const above = new Set<number>();
   for (const r of runners) for (let p = procs.find((x) => x.pid === r.ppid); p && !above.has(p.pid); p = procs.find((x) => x.pid === p!.ppid)) above.add(p.pid);
-  const user = procs.find((p) => !ran.has(p.pid) && mentions(p.cmd, target));
+  const [realTarget, realSession] = await Promise.all([realAsync(target), realAsync(session)]);
+  const expanded = await Promise.all(procs.map((p) => (p.expanded !== undefined ? Promise.resolve(p.expanded) : expandShortNamesAsync(p.cmd))));
+  let user: ProcLite | undefined;
+  for (let i = 0; i < procs.length; i++) {
+    const p = procs[i]!;
+    if (!ran.has(p.pid) && mentionsKnown(expanded[i]!, target, realTarget)) {
+      user = p;
+      break;
+    }
+  }
   if (user) return `a running process uses it (pid ${user.pid}: ${user.cmd.slice(0, 160)})`;
   const tree = new Map<number, ProcLite>();
-  for (const p of procs) if (mentions(p.cmd, session)) for (const d of [p, ...descendants(procs, p.pid)]) tree.set(d.pid, d);
+  for (let i = 0; i < procs.length; i++) {
+    const p = procs[i]!;
+    if (mentionsKnown(expanded[i]!, session, realSession)) for (const d of [p, ...descendants(procs, p.pid)]) tree.set(d.pid, d);
+  }
   const builder = [...tree.values()].find((p) => !ran.has(p.pid) && !above.has(p.pid) && CARGO_PROC.test(p.cmd));
   if (builder) return `its worker runs a build (pid ${builder.pid}: ${builder.cmd.slice(0, 160)})`;
   const stack: { p: string; depth: number }[] = [{ p: target, depth: 0 }];
@@ -527,8 +732,10 @@ export async function cargoTargetBusy(target: string, session: string, procs: Pr
  * its deps/ or a profile folder. A long test run kept LothDesktop's ffu slot targets whole for hours (29.8 and 29.3 GB,
  * 2026-11-15) though cargo was done with them; the stale-unit sweep runs beside them, sparing the units they run.
  */
-export function cargoTargetRunners(target: string, procs: ProcLite[] | undefined): ProcLite[] {
-  return (procs ?? []).filter((p) => mentions(p.cmd, target) && !CARGO_PROC.test(p.cmd) && !/(^|[\\/\s"'])(cargo|rustc)[\w-]*(\.exe)?(["'\s]|$)/i.test(p.cmd));
+export function cargoTargetRunners(target: string, procs: (ProcLite & { expanded?: string })[] | undefined): ProcLite[] {
+  if (!procs?.length) return [];
+  const realTarget = real(target);
+  return procs.filter((p) => (p.expanded !== undefined ? mentionsKnown(p.expanded, target, realTarget) : mentions(p.cmd, target)) && !CARGO_PROC.test(p.cmd) && !/(^|[\\/\s"'])(cargo|rustc)[\w-]*(\.exe)?(["'\s]|$)/i.test(p.cmd));
 }
 
 /**
@@ -539,15 +746,20 @@ export function cargoTargetRunners(target: string, procs: ProcLite[] | undefined
  * 2026-11-27: the sweep took 62 of 257 test executables from slot4's target while `python3 tools/run_tests_parallel.py`, its
  * working folder the slot's checkout, ran them. A process list or places that cannot be read keep it.
  */
-export function runsFromDir(target: string, cwdRoot: string, procs: ProcLite[] | undefined, places: ProcPlace[] | undefined): string | undefined {
+export function runsFromDir(target: string, cwdRoot: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined): string | undefined {
   if (!procs) return 'the process list could not be read, so a program running from it cannot be ruled out';
-  const named = procs.find((p) => mentions(p.cmd, target) || mentions(p.cmd, cwdRoot));
+  const realTarget = real(target);
+  const realCwdRoot = real(cwdRoot);
+  const match = (p: ProcLite & { expanded?: string }, raw: string, resolved: string) => (p.expanded !== undefined ? mentionsKnown(p.expanded, raw, resolved) : mentions(p.cmd, raw));
+  const named = procs.find((p) => match(p, target, realTarget) || match(p, cwdRoot, realCwdRoot));
   if (named) return `a running process names it (pid ${named.pid}: ${named.cmd.slice(0, 120)})`;
   if (!places) return "the processes' executables and working folders could not be read, so a program running from it cannot be ruled out";
-  const inside = (p: string | undefined, root: string) => !!p && [...new Set([root, real(root)])].some((r) => within(p, r) || within(real(p), r));
-  const exe = places.find((x) => inside(x.exe, target));
+  const targetRoots = [...new Set([target, realTarget])];
+  const cwdRoots = [...new Set([cwdRoot, realCwdRoot])];
+  const inside = (p: string | undefined, roots: string[]) => !!p && roots.some((r) => within(p, r) || within(real(p), r));
+  const exe = places.find((x) => inside(x.exe, targetRoots));
   if (exe) return `a program runs from it (pid ${exe.pid}: ${exe.exe})`;
-  const cwd = places.find((x) => inside(x.cwd, cwdRoot));
+  const cwd = places.find((x) => inside(x.cwd, cwdRoots));
   if (cwd) return `a process works in it (pid ${cwd.pid}, working folder ${cwd.cwd}${procs.find((p) => p.pid === cwd.pid) ? `: ${procs.find((p) => p.pid === cwd.pid)!.cmd.slice(0, 120)}` : ''})`;
   return undefined;
 }
@@ -579,6 +791,20 @@ async function libraryCopiesIn(dir: string, depth = 1, out: { project: string; l
   for (const e of await children(dir)) {
     if (!e.isDirectory() || /^\.git$/i.test(e.name) || (depth === 1 && /^claude/i.test(e.name)) || NEVER_SEGMENT.test(e.name)) continue;
     if (depth < CACHE_DEPTH) await libraryCopiesIn(path.join(dir, e.name), depth + 1, out);
+  }
+  return out;
+}
+
+/**
+ * w9569: lean finder for cargo targets (CACHEDIR.TAG) under `dir` up to CACHE_DEPTH, used by `capCargo` so the hourly
+ * `cargo-cap` pass never opens `.tar`/`.raw` files, scans `frames/`, or runs `mentions()` on every process per folder.
+ */
+async function cargoTargetsIn(dir: string, depth = 1, out: string[] = []): Promise<string[]> {
+  for (const e of await children(dir)) {
+    if (!e.isDirectory() || /^\.git$/i.test(e.name) || e.name === 'node_modules' || (depth === 1 && /^claude/i.test(e.name)) || NEVER_SEGMENT.test(e.name)) continue;
+    const p = path.join(dir, e.name);
+    if (isCargoTarget(p)) out.push(p);
+    else if (depth < CACHE_DEPTH) await cargoTargetsIn(p, depth + 1, out);
   }
   return out;
 }
@@ -1039,7 +1265,20 @@ export async function linkOnPath(root: string, p: string, walk: boolean, realRoo
     }
     for (const e of ents) {
       const c = path.join(d, e.name);
-      if (e.isSymbolicLink()) return `${c} is a link or junction`;
+      // review of #2045: a slot target holds harmless links of its own (sdl3-sys's CMake install: out/lib/libSDL3.dylib ->
+      // libSDL3.0.dylib); a link whose real path stays inside the item is allowed and not followed, as is a dangling one off
+      // Windows (rm unlinks a link there). Anything else, or unreadable, refuses.
+      if (e.isSymbolicLink()) {
+        let rl: string | null;
+        try {
+          rl = await fs.promises.realpath(c);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return `${c}: a link whose real path is unreadable (${errCode(err)})`;
+          rl = null;
+        }
+        if (rl === null ? process.platform !== 'win32' : within(rl, want(p))) continue;
+        return `${c} is a link or junction${rl ? ` to ${rl}` : ''}`;
+      }
       if (!e.isDirectory()) continue;
       try {
         const rc = await fs.promises.realpath(c);
@@ -1055,12 +1294,15 @@ export async function linkOnPath(root: string, p: string, walk: boolean, realRoo
 }
 
 /**
- * The re-check for runCleanup (w6291, review w6301): an ffu-runner-target item again right before its removal, by linkOnPath: the
+ * The re-check for runCleanup (w6291, review w6301): an ffu-runner-target item (and since w8623 an ffu-slot-target one) again right before its removal, by linkOnPath: the
  * whole target walked, or each member (a folder member walked). A link or junction made since the plan keeps the item whole.
  */
 export function runnerTargetLinksNow(root: string | undefined): (it: { rule: string; path: string; members?: string[] }) => Promise<string | undefined> {
   return async (it) => {
-    if (it.rule !== 'ffu-runner-target') return undefined;
+    // w8623 (review of the ffuFirstSweepMode enforce): an ffu slot's target too. Node's lstat calls a junction a folder on
+    // Windows and ReFS (diskUsageWalk.ts), so a recursive removal could follow one out of the install folder (LothDesktop's V:
+    // to C:); the slot sweeps run on every pass once ffuFirstSweepMode is on.
+    if (it.rule !== 'ffu-runner-target' && it.rule !== 'ffu-slot-target' && it.rule !== 'ffu-slot-stray-target' && it.rule !== 'parrelsync-clone' && it.rule !== 'sandbox-cicd-builds') return undefined;
     if (!root) return 'no install folder to check the target against';
     let rr: string;
     try {
@@ -1113,13 +1355,23 @@ export async function planInstallLeftovers(o: {
    * cargo-target-cap rule over the sessions' temp folders, for the passes the stale-output rules skip (w3471); since w3674 it
    * covers the Unity Library copy cap (library-copy-cap) too. 'ffu-slots': only the released ffu slots' cargo targets, the
    * first step of every pass (w6044: BEAST's released targets held 190.6 GB while every pass was cut off before the rule ran).
+   * 'ffu-slots-sweep' (w8522): right after it, the same slots' later-step verdicts (stale-unit sweeps, trims, whole over the
+   * cap) for every slot the first part did not take whole, by ffuFirstSweepMode; nothing with 'off', a list with 'warn'.
    * 'ffu-busy-retry': only the ffu slots in `slots`, with the same rule a pass runs on them (w6290: the re-check, minutes after a
    * pass, of a slot target that pass kept over ffuSlotTargetCapGB because a build or a test ran from it). */
-  scope?: 'all' | 'sandboxes' | 'cargo-cap' | 'ffu-slots' | 'ffu-busy-retry';
+  scope?: 'all' | 'sandboxes' | 'cargo-cap' | 'ffu-slots' | 'ffu-slots-sweep' | 'ffu-busy-retry';
   /** With scope 'ffu-busy-retry': the slots (slot1, slot2, ...) to judge; the rest are not read. */
   slots?: string[];
+  /** w9569: with scope 'cargo-cap', skip ffuSlotTargets when firstSweep already ran in 'on' mode in the same pass. */
+  skipFfuSlots?: boolean;
   /** Free space is below the soft threshold (or a person asked for a pass): stopped sessions' caches go after lowCacheSettleMinutes (w1813). */
   low?: boolean;
+  /**
+   * Free space is below the critical line (the pool's disk_critical_gb, or a 'critical' trigger; server/cleanup.ts). w8507: only
+   * then does a low pass take an idle FFU runner's whole job folder (runnerLowMode 'prune'); above it a low pass prunes the
+   * runner's cargo target's stale units instead.
+   */
+  critical?: boolean;
   /** A low pass says which check kept a temp folder's rebuildable caches once they reach this size (plan.held; default 256 MiB). */
   heldMinBytes?: number;
   /** Session folders of finished workers: stopped, every request they were on closed, held only by the reopen window (w2223). */
@@ -1144,14 +1396,16 @@ export async function planInstallLeftovers(o: {
    * again (a miss: still on disk, no longer stale at the recorded window). Absent: nothing is counted or written.
    */
   runnerWarnFile?: string;
+  /** w9564: remember kept repo verdicts across passes while HEAD and mtime are unchanged. */
+  repoCache?: RepoVerdictCache;
 }): Promise<InstallPlan> {
   const plan: InstallPlan = { items: [], listed: [], strays: [] };
   if (!o.root) return plan; // not a worker-root install: nothing here is the install folder
   const root = o.root;
   const s = o.settings ?? INSTALL_LEFTOVER_DEFAULTS;
   const now = o.now ?? Date.now();
-  const localWork = o.localWork ?? ((d: string) => hasLocalWork(d, 60_000));
-  const unpushedWork = o.unpushedWork ?? (async (d: string) => (await unpushedWorkWhy(d, 60_000)) !== undefined);
+  const localWork = o.localWork ?? (o.repoCache ? async (d: string) => (await o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000), now)) !== undefined : (d: string) => hasLocalWork(d, 60_000));
+  const unpushedWork = o.unpushedWork ?? (o.repoCache ? async (d: string) => (await o.repoCache!.check('unpushed', d, () => unpushedWorkWhy(d, 60_000), now)) !== undefined : async (d: string) => (await unpushedWorkWhy(d, 60_000)) !== undefined);
   const closed = new Set((o.closed ?? []).map(norm));
   const items = new Map<string, CleanupItem>();
   const listed = new Map<string, string>();
@@ -1159,6 +1413,54 @@ export async function planInstallLeftovers(o: {
   const ctx = o.ctx && now - Date.parse(o.ctx.at) < CONTEXT_MAX_AGE_HOURS * HOUR ? o.ctx : undefined;
   const open = new Set(ctx?.open ?? []);
   const finished = new Set((o.finished ?? []).map(norm));
+  // w6240/w9544: read process working folders once per pass and share across ffuSlotTargets and dead-leftover rules.
+  let placesRead: Promise<ProcPlace[] | undefined> | undefined;
+  const places = () => (placesRead ??= Array.isArray(o.places) ? Promise.resolve(o.places) : (o.places ?? (() => procPlaces()))().catch(() => undefined));
+
+  // w9564: expand Windows short names in o.procs ONCE per pass off the event loop (ownLeftovers.ts expandShortNamesAsync)
+  // and memoize realAsync(path). Calling synchronous mentions() inside o.procs.some/find across ~176 ffa-* folders ran
+  // hundreds of thousands of fs.realpathSync.native calls, blocking BEAST's event loop 9-13 s per folder and stalling
+  // cap/stale passes for 30-144 min.
+  type ExpandedProc = ProcLite & { expanded: string };
+  let expandedProcsRead: Promise<ExpandedProc[] | undefined> | undefined;
+  const expandedProcs = (): Promise<ExpandedProc[] | undefined> =>
+    (expandedProcsRead ??= o.procs
+      ? Promise.all(o.procs.map(async (p) => ({ ...p, expanded: await expandShortNamesAsync(p.cmd) })))
+      : Promise.resolve(undefined));
+  const realCache = new Map<string, Promise<string>>();
+  const cachedReal = (p: string): Promise<string> => {
+    let hit = realCache.get(p);
+    if (!hit) {
+      hit = realAsync(p);
+      realCache.set(p, hit);
+    }
+    return hit;
+  };
+  const procMentioning = async (p: string): Promise<ProcLite | undefined> => {
+    const ps = await expandedProcs();
+    if (!ps?.length) return undefined;
+    const rp = await cachedReal(p);
+    return ps.find((x) => mentionsKnown(x.expanded, p, rp));
+  };
+  const procsMentioning = async (p: string, exclude?: Set<number>): Promise<ProcLite[]> => {
+    const ps = await expandedProcs();
+    if (!ps?.length) return [];
+    const rp = await cachedReal(p);
+    return ps.filter((x) => (!exclude || !exclude.has(x.pid)) && mentionsKnown(x.expanded, p, rp));
+  };
+  const makeProjectOpen = (ps: ExpandedProc[] | undefined) => {
+    if (!ps) return () => true;
+    const syncReal = new Map<string, string>();
+    return (d: string) => {
+      let rp = syncReal.get(d);
+      if (rp === undefined) {
+        rp = real(d);
+        syncReal.set(d, rp);
+      }
+      return ps.some((p) => mentionsKnown(p.expanded, d, rp));
+    };
+  };
+
   const relaxed = (base: string): CleanupGuard => ({ ...o.guard, keep: o.guard.keep.filter((k) => !(norm(base) === norm(k) || norm(base).startsWith(norm(k) + '/'))) });
   const live = (p: string) => o.guard.inUse.some((k) => k && (within(p, k) || within(k, p)));
 
@@ -1218,7 +1520,7 @@ export async function planInstallLeftovers(o: {
    */
   const closedSession = async (dir: string, t: string): Promise<boolean> => {
     if (!closed.has(norm(dir)) || live(dir)) return false;
-    if (!o.procs || o.procs.some((p) => mentions(p.cmd, dir))) return true;
+    if (!o.procs || (await procMentioning(dir))) return true;
     const mins = s.closedSessionMinutes || 15;
     await takeApart(dir, t, `the temp folder of a stopped worker whose requests all closed, untouched for ${mins} min (w3656)`, mins * 60_000, 0, true);
     return true;
@@ -1248,7 +1550,7 @@ export async function planInstallLeftovers(o: {
     for (const { b } of dated.slice(s.keepBuilds)) {
       if (items.has(b) || !within(b, root)) continue;
       if (neverDelete(b, sessionRelaxed(session, relaxed(t)))) continue;
-      if ((o.procs ?? []).some((p) => mentions(p.cmd, b))) continue;
+      if (await procMentioning(b)) continue;
       if (await touchedSince(b, now - s.buildUntouchedHours * HOUR)) continue;
       items.set(b, { path: b, rule: 'session-old-build', why: `a player build beyond its session's newest ${s.keepBuilds}, untouched for ${s.buildUntouchedHours} h (rebuildable)`, base: t, inSession: session });
     }
@@ -1306,12 +1608,11 @@ export async function planInstallLeftovers(o: {
     if (!s.cargoTargetCapGB && !holdsSlot) return;
     const capBytes = holdsSlot ? 0 : s.cargoTargetCapGB * 1024 ** 3;
     const gb = (b: number) => `${(b / 1024 ** 3).toFixed(1)} GB`;
-    const projectOpen = (d: string) => o.procs!.some((p) => mentions(p.cmd, d));
     const settle = s.lowCacheSettleMinutes || 15;
     const targets: { path: string; what: string; bytes: number; newest: number }[] = [];
-    for (const c of await idleCachesIn(session, 1, [], { projectOpen, quick: true })) {
-      if (!/cargo target/.test(c.what) || items.has(c.path) || !within(c.path, root)) continue;
-      targets.push({ path: c.path, what: c.what, bytes: await sizeOf(c.path), newest: await newestTopWrite(c.path) });
+    for (const targetPath of await cargoTargetsIn(session)) {
+      if (items.has(targetPath) || !within(targetPath, root)) continue;
+      targets.push({ path: targetPath, what: 'a Rust build folder (cargo target)', bytes: await sizeOf(targetPath, 300_000), newest: await newestTopWrite(targetPath) });
     }
     let total = targets.reduce((a, c) => a + c.bytes, 0);
     if (total <= capBytes) return;
@@ -1325,7 +1626,7 @@ export async function planInstallLeftovers(o: {
     const why = `with no cargo process and no write for ${settle} min (rebuildable)`;
     const idle: { path: string; what: string; bytes: number; inc: number }[] = [];
     for (const c of targets) {
-      const busy = await cargoTargetBusy(c.path, session, o.procs, now - settle * 60_000, now);
+      const busy = await cargoTargetBusy(c.path, session, await expandedProcs(), now - settle * 60_000, now);
       const no = busy ?? neverDelete(c.path, sessionRelaxed(session, relaxed(t))) ?? (await gitHolds(c.path, session));
       // On every pass, not only a low one (w3471): an hourly pass lists no kept item, so a target over the cap that stays
       // could not be told from a rule that never looked at it.
@@ -1371,7 +1672,7 @@ export async function planInstallLeftovers(o: {
     for (const c of await libraryCopiesIn(session)) {
       const st = await fs.promises.lstat(c.library).catch(() => undefined);
       if (!st?.isDirectory() || items.has(c.library) || !within(c.library, root) || o.sandboxes.some((sb) => within(c.library, sb) || within(sb, c.library))) continue;
-      copies.push({ ...c, bytes: await sizeOf(c.library), newest: await newestTopWrite(c.library) });
+      copies.push({ ...c, bytes: await sizeOf(c.library, 300_000), newest: await newestTopWrite(c.library) });
     }
     let total = copies.reduce((a, c) => a + c.bytes, 0);
     if (total <= capBytes) return;
@@ -1379,7 +1680,7 @@ export async function planInstallLeftovers(o: {
     copies.sort((a, b) => a.newest - b.newest || a.library.localeCompare(b.library));
     for (const c of copies) {
       if (total <= capBytes) break;
-      const user = o.procs.find((p) => mentions(p.cmd, c.project));
+      const user = await procMentioning(c.project);
       const busy = user
         ? `a running process names the project (pid ${user.pid}: ${user.cmd.slice(0, 160)})`
         : c.newest > now - settle * 60_000
@@ -1403,9 +1704,9 @@ export async function planInstallLeftovers(o: {
     // A live session's caches are its worker's: only a low pass looks at them, to say so (w1813).
     const isLive = live(session);
     if (isLive && !o.low) return;
-    const named = (o.procs ?? []).find((p) => mentions(p.cmd, session));
+    const named = await procMentioning(session);
     if (named && !o.low) return;
-    const projectOpen = (d: string) => !o.procs || o.procs.some((p) => mentions(p.cmd, d));
+    const projectOpen = makeProjectOpen(await expandedProcs());
     const full = s.idleCacheHours ? await idleCachesIn(session, 1, [], { projectOpen }) : [];
     const quick = quickOn ? await idleCachesIn(session, 1, [], { projectOpen, quick: true }) : [];
     if (!full.length && !quick.length) return;
@@ -1419,7 +1720,7 @@ export async function planInstallLeftovers(o: {
           rest.push(c);
           continue;
         }
-        const why = await cargoTargetBusy(c.path, session, o.procs, now - s.lowCacheSettleMinutes * 60_000, now);
+        const why = await cargoTargetBusy(c.path, session, await expandedProcs(), now - s.lowCacheSettleMinutes * 60_000, now);
         if (why) {
           await hold(c.path, [c], why);
           continue;
@@ -1464,9 +1765,10 @@ export async function planInstallLeftovers(o: {
     if (!within(session, root) || !finished.has(norm(session)) || live(session)) return;
     const quickOn = !!o.low && s.lowCacheSettleMinutes > 0;
     if (!s.idleCacheHours && !quickOn) return;
-    if ((o.procs ?? []).some((p) => mentions(p.cmd, session))) return;
-    const projectOpen = (d: string) => !o.procs || o.procs.some((p) => mentions(p.cmd, d));
-    const bulk = await finishedBulkIn(session, { published: o.published, localWork: o.localWhy, ignoredEvidence: o.ignoredEvidence, projectOpen });
+    if (await procMentioning(session)) return;
+    const projectOpen = makeProjectOpen(await expandedProcs());
+    const bulkLocalWork = o.localWhy ?? (o.repoCache ? (d: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000), now) : undefined);
+    const bulk = await finishedBulkIn(session, { published: o.published, localWork: bulkLocalWork, ignoredEvidence: o.ignoredEvidence, projectOpen });
     for (const k of bulk.keep) if (k.path !== session) listed.set(k.path, `in a finished worker's folder: ${k.why}`);
     if (!bulk.take.length) return;
     const ageCut = now - s.idleCacheHours * HOUR;
@@ -1520,9 +1822,13 @@ export async function planInstallLeftovers(o: {
   // (25-35 GB each, 11-21 GB of it an idle incremental cache) because the rule ran only in the full plan.
   // w6044: the 'ffu-slots' scope, the first step of a pass, takes released slots' targets whole only (no running or resumable
   // holder, nothing running from the target): on a low pass once settled, without the cargo-graph sweep (up to five plans of
-  // the whole target) or a size walk that the whole removal made moot; on any other pass once idle ffuSlotIdleDays. Every
-  // sweep and trim, a held slot's included, stays with the later step.
-  const firstOnly = o.scope === 'ffu-slots';
+  // the whole target) or a size walk that the whole removal made moot; on any other pass once idle ffuSlotIdleDays. w8522: with
+  // ffuFirstSweepMode warn or on, every other slot then gets the later step's verdicts here too (the stale-unit sweep, the trims
+  // over the cap), so a restart that cuts the pass off in a slow step no longer leaves held slots growing; warn lists them.
+  const firstOnly = o.scope === 'ffu-slots' || o.scope === 'ffu-slots-sweep';
+  const firstSweep = o.scope === 'ffu-slots-sweep' && s.ffuFirstSweepMode !== 'off';
+  // w8522: what the first step planned past its released-whole verdicts, the part warn mode only lists.
+  const sweptFirst = new Set<string>();
   const ffuSlotTargets = async () => {
     // ---- ffu slots' cargo targets (w3764, machine/ffuSlots.ts): <install>/ffu-sandboxes/slot<N>/target, kept warm between
     // workers on purpose (a cold workspace test build costs minutes, a warm one seconds: docs/ffu-sandboxes.md). Only the target
@@ -1543,9 +1849,22 @@ export async function planInstallLeftovers(o: {
     const ffuBase = path.join(root, FFU_SLOTS_DIR);
     const ffuState = fs.existsSync(ffuBase) ? readSlotState(root) : { slots: [] };
     const holderUp = (holder: string | undefined) => ffuHolderUp(holder, o.guard);
-    // w6240: read once, on the first target judged.
-    let placesRead: Promise<ProcPlace[] | undefined> | undefined;
-    const places = () => (placesRead ??= Array.isArray(o.places) ? Promise.resolve(o.places) : (o.places ?? (() => procPlaces()))().catch(() => undefined));
+    // w8942: above the critical line a released target is trimmed, not taken whole; one still over the cap after its trims stays
+    // whole only if it is the machine's most recently written slot target (read once, when first asked).
+    const trimMode = s.ffuSlotLowMode === 'trim' && !o.critical;
+    let warmestRead: Promise<string | undefined> | undefined;
+    const warmest = () =>
+      (warmestRead ??= (async () => {
+        let best: string | undefined;
+        let at = -Infinity;
+        for (const d of await children(ffuBase)) {
+          const t = path.join(ffuBase, d.name, 'target');
+          if (!d.isDirectory() || !/^slot\d+$/.test(d.name) || !isCargoTarget(t)) continue;
+          const w = await newestTopWrite(t);
+          if (w > at) [best, at] = [d.name, w];
+        }
+        return best;
+      })());
     // w5796: a cargo target inside a slot's checkout (ffu/target) is a build that missed the slot's own target: a build run with
     // its working folder outside the slot (cargo reads .cargo/config.toml from the working folder up, not from the manifest's),
     // or a script that named $repo/target/<dir> itself (ffu's check_snapshot_compat.sh, rolling_deploy.sh and sim_switch.sh
@@ -1556,9 +1875,10 @@ export async function planInstallLeftovers(o: {
     const strayInTreeTarget = async (slot: string, id: string) => {
       const stray = path.join(slot, 'ffu', 'target');
       if (items.has(stray) || !fs.existsSync(stray) || !(isCargoTarget(stray) || strayCargoOutput(slot))) return;
-      const runners = cargoTargetRunners(stray, o.procs);
-      if (runners.length || (await cargoTargetBusy(stray, path.join(slot, 'ffu'), o.procs, Infinity, now, runners)) || neverDelete(stray, o.guard)) return;
-      if (runsFromDir(stray, stray, o.procs, await places())) return;
+      const eps = await expandedProcs();
+      const runners = cargoTargetRunners(stray, eps);
+      if (runners.length || (await cargoTargetBusy(stray, path.join(slot, 'ffu'), eps, Infinity, now, runners)) || neverDelete(stray, o.guard)) return;
+      if (runsFromDir(stray, stray, eps, await places())) return;
       const newest = await newestTopWrite(stray);
       const held = holderUp(ffuState.slots.find((x) => x.id === id)?.holder);
       const keepMs = held ? s.ffuSlotKeepHours * HOUR : settleMs;
@@ -1575,12 +1895,36 @@ export async function planInstallLeftovers(o: {
       if (!e.isDirectory() || !/^slot\d+$/.test(e.name)) continue;
       if (o.scope === 'ffu-busy-retry' && !(o.slots ?? []).includes(e.name)) continue;
       const slot = path.join(ffuBase, e.name);
-      // The first step takes the slots' own targets only: a stray ffu/target may be in a held slot (review of #1358).
-      if (!firstOnly) await strayInTreeTarget(slot, e.name);
+      // The first step takes the slots' own targets only: a stray ffu/target or sibling target-* may be in a held slot (review of #1358).
+      if (!firstOnly) {
+        await strayInTreeTarget(slot, e.name);
+        // w9542/w9544: stray sibling cargo targets inside an ffu slot (e.g. slot4/target-mine with CACHEDIR.TAG).
+        if (s.deadLeftoversMode !== 'off') {
+          for (const ch of await children(slot)) {
+            if (!ch.isDirectory() || ch.isSymbolicLink()) continue;
+            const stray = path.join(slot, ch.name);
+            if (items.has(stray) || !isStraySlotCargoTarget(stray)) continue;
+            const eps = await expandedProcs();
+            const runners = cargoTargetRunners(stray, eps);
+            if (runners.length || (await cargoTargetBusy(stray, slot, eps, Infinity, now, runners)) || neverDelete(stray, o.guard)) continue;
+            if (runsFromDir(stray, stray, eps, await places())) continue;
+            if (await linkOnPath(root, stray, true)) continue;
+            const newest = await newestTopWrite(stray);
+            const isHeld = holderUp(ffuState.slots.find((x) => x.id === e.name)?.holder);
+            const keepMs = isHeld ? s.strayTargetHours * HOUR : settleMs;
+            if (!newest || newest > now - keepMs) continue;
+            const bytes = await sizeOf(stray);
+            const why = `a stray cargo target inside ffu ${e.name} (${ch.name}, ${(bytes / GB).toFixed(1)} GB, CACHEDIR.TAG, not target/); no build runs in it and nothing written for ${agoText(now - newest)} (w9542/w9544)`;
+            if (s.deadLeftoversMode === 'warn') listed.set(stray, `warn-only (deadLeftoversMode warn, w9544): would take ${why}`);
+            else items.set(stray, { path: stray, rule: 'ffu-slot-stray-target', why, base: slot });
+          }
+        }
+      }
       const target = path.join(slot, 'target');
       if (items.has(target) || !isCargoTarget(target)) continue;
       const gbs = (b: number) => `${(b / GB).toFixed(1)} GB`;
-      const runners = cargoTargetRunners(target, o.procs);
+      const eps = await expandedProcs();
+      const runners = cargoTargetRunners(target, eps);
       const cap = s.ffuSlotTargetCapGB * GB;
       // Kept whole: said on every pass once over the cap, not only on a low one (w4258: LothDesktop's 03:29 pass on 2026-11-15
       // kept all four slot targets, 71 GB, without a line saying why).
@@ -1593,42 +1937,53 @@ export async function planInstallLeftovers(o: {
       // Only a build in it stops the sweep (since: Infinity reads processes only). A recent write does not: a slot in steady use
       // is written every few minutes, which kept the sweep off every used slot (w4258); the sweep spares units written within
       // the settle time, and the trims and whole removals below still wait for it.
-      const busy = await cargoTargetBusy(target, path.join(slot, 'ffu'), o.procs, Infinity, now, runners);
+      const busy = await cargoTargetBusy(target, path.join(slot, 'ffu'), eps, Infinity, now, runners);
       const no = busy ?? neverDelete(target, o.guard);
       if (no) {
-        if (!firstOnly) await keptSlot(no);
+        if (!firstOnly || firstSweep) await keptSlot(no);
         continue;
       }
       // w6240: anything running from the slot keeps its whole target (no sweep, no trim): the test executables a run is about
       // to start are files no unit graph can see in use.
-      const runs = runsFromDir(target, slot, o.procs, await places());
+      const runs = runsFromDir(target, slot, eps, await places());
       if (runs) {
-        if (!firstOnly) await keptSlot(runs);
+        if (!firstOnly || firstSweep) await keptSlot(runs);
         continue;
       }
-      const holder = ffuState.slots.find((x) => x.id === e.name)?.holder;
+      // w8597 (seventh review): a slot freed while others waited and not yet taken counts as its old holder's: a trim there would
+      // change the target times the slot rules read as its use, and its warm target waits for the next taker
+      const rec = ffuState.slots.find((x) => x.id === e.name);
+      const holder = rec?.holder ?? (rec?.freedContended ? rec.freedFrom : undefined);
       const holding = holderUp(holder) ? `held by running or resumable worker ${holder}` : undefined;
       const running = runners.length ? `${runners.length === 1 ? 'a program runs' : `${runners.length} programs run`} from it (pid ${runners[0].pid}: ${runners[0].cmd.slice(0, 120)})` : undefined;
-      if (firstOnly && (holding || running)) continue;
+      if (firstOnly && !firstSweep && (holding || running)) continue;
       const newest = await newestTopWrite(target);
       const recent = newest > now - settleMs ? `written ${agoText(now - newest)} ago, within the settle time` : undefined;
       const kept = holding ?? running ?? recent;
       // w6044: the first step takes a released target whole only, on a low pass once settled, on any other pass once idle
       // ffuSlotIdleDays (the rule below's first verdict). Its sweeps and over-cap verdicts stay with the later cap or stale step,
       // which would plan them again in the same pass (review of #1353). The slot's mark rides the item for ffuSlotBusyNow.
+      // w8522: in the second part (scope 'ffu-slots-sweep', firstSweep), planned after the first part's removal, these whole
+      // verdicts are dropped (they are the first part's) and a slot not taken whole goes on to the sweep below; its items carry no mark (ffuSlotBusyNow
+      // refuses a marked item whose holder runs), only the re-check every ffu slot item gets (a program running from it).
       if (firstOnly) {
         const ffuSlot = { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) };
         const whose = holder ? `its holder ${holder} neither runs nor can resume` : 'no worker holds the slot';
-        if (kept) continue;
-        if (o.low) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is low, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
+        if (kept) {
+          if (!firstSweep) continue;
+        } else if (o.low && !trimMode) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is ${o.critical ? 'critically low' : 'low'}, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         else if (now - newest > s.ffuSlotIdleDays * DAY) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, ${whose}, nothing runs from it and nothing in it was written for ${s.ffuSlotIdleDays} days; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
-        continue;
+        if (!firstSweep || items.has(target)) continue;
       }
       const bytes = await sizeOf(target);
       o.ffuSized?.(e.name, bytes);
       const incremental = path.join(target, 'debug', 'incremental');
       const inc = await sizeOf(incremental);
-      const whole = (why: string) => items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target (${gbs(bytes)}), ${why}; the next build in the slot rebuilds it`, base: slot });
+      // w8522: a whole target the first step plans carries the slot's mark, as its released-whole verdicts do (it is never held).
+      const whole = (why: string) => {
+        items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target (${gbs(bytes)}), ${why}; the next build in the slot rebuilds it`, base: slot, ...(firstOnly ? { ffuSlot: { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) } } : {}) });
+        if (firstOnly) sweptFirst.add(target);
+      };
       let trimmed = false;
       const trim = (why: string) => {
         if (inc <= 0 || trimmed) return;
@@ -1641,6 +1996,7 @@ export async function planInstallLeftovers(o: {
           sweep.members = [...sweep.members.filter((m) => !within(m, incremental)), incremental];
           sweep.why += `; and ${text}`;
         } else items.set(incremental, { path: incremental, rule: 'ffu-slot-target', why: text, base: slot });
+        if (firstOnly) sweptFirst.add(sweep?.members ? target : incremental);
       };
       const idleFor = now - newest;
       if (!kept && idleFor > s.ffuSlotIdleDays * DAY) {
@@ -1651,6 +2007,7 @@ export async function planInstallLeftovers(o: {
       // w5503: an incremental cache no build wrote for the settle time goes on this pass anyway (the w5499 trim below), so
       // the cap is weighed without it: a slot whose 14 GB of incremental took it over no longer loses warm units to a 1 h window.
       const incIdle = inc > 0 && (await newestTopWrite(incremental)) <= now - settleMs ? inc : 0;
+      const leaf = await idleLeafDirs(target, settleMs, now);
       const released = !holding && !running;
       if (s.ffuSlotKeepHours > 0) {
         const first = released && s.ffuSlotReleasedKeepHours > 0 ? Math.min(s.ffuSlotKeepHours, s.ffuSlotReleasedKeepHours) : s.ffuSlotKeepHours;
@@ -1660,19 +2017,26 @@ export async function planInstallLeftovers(o: {
         for (const h of windows) {
           plan = await planCargoSweep(target, { keepHours: h, pinned: runners.map((r) => r.cmd), settleMs, now });
           hours = h;
-          const after = bytes - plan.bytes - Math.max(0, incIdle - plan.incrementalBytes);
-          if (!o.low && !(cap && after > cap)) break;
+          const after = bytes - plan.bytes - Math.max(0, incIdle - plan.incrementalBytes) - leaf.bytes;
+          // w8942: a released target on a low pass above the critical line narrows only until it fits the cap.
+          if ((!o.low || (trimMode && released)) && !(cap && after > cap)) break;
         }
-        if (plan && plan.paths.length) {
-          swept = plan;
-          const units = plan.paths.length - plan.objects;
+        const rawMembers = plan?.paths ?? [];
+        const deduped = leaf.paths.length ? [...rawMembers.filter((p) => !leaf.paths.some((d) => within(p, d))), ...leaf.paths] : rawMembers;
+        const leafExtraBytes = leaf.paths.length ? leaf.bytes : 0;
+        const totalPlanBytes = (plan?.bytes ?? 0) + leafExtraBytes;
+        if (deduped.length) {
+          swept = { bytes: totalPlanBytes, incrementalBytes: plan?.incrementalBytes ?? 0 };
+          const units = rawMembers.length - (plan?.objects ?? 0);
+          const leafNote = leaf.paths.length ? `, ${leaf.paths.length} idle examples/hot-reload dir(s) (${gbs(leaf.bytes)})` : '';
           items.set(target, {
             path: target,
             rule: 'ffu-slot-target',
-            why: `stale build output in ffu ${e.name}'s cargo target (${gbs(plan.bytes)} of ${gbs(bytes)}): ${units} entries of units no workspace build of the last ${hours < 1 ? `${hours * 60} min` : `${hours} h`}${released && hours === first && first < s.ffuSlotKeepHours ? ' before its last worker released it' : ''} uses${plan.objects ? `, ${plan.objects} superseded object files` : ''}; ${plan.live} of ${plan.units} units stay${kept ? ` (${kept})` : ''}`,
+            why: `stale build output in ffu ${e.name}'s cargo target (${gbs(totalPlanBytes)} of ${gbs(bytes)}): ${units} entries of units no workspace build of the last ${hours < 1 ? `${hours * 60} min` : `${hours} h`}${released && hours === first && first < s.ffuSlotKeepHours ? ' before its last worker released it' : ''} uses${plan?.objects ? `, ${plan.objects} superseded object files` : ''}${leafNote}; ${plan?.live ?? 0} of ${plan?.units ?? 0} units stay${kept ? ` (${kept})` : ''}`,
             base: slot,
-            members: plan.paths,
+            members: deduped,
           });
+          if (firstOnly) sweptFirst.add(target);
         }
       }
       const left = bytes - swept.bytes;
@@ -1681,10 +2045,14 @@ export async function planInstallLeftovers(o: {
         if (cap && left - Math.max(0, incIdle - swept.incrementalBytes) > cap) await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units, ${recent}`);
       } else if (cap && left > cap) {
         if (left - incLeft <= cap || kept) trim(`over the ${s.ffuSlotTargetCapGB} GB slot cap after its stale units, with no cargo process and no write for ${settleMs / 60_000} min${kept ? ` (${kept})` : ''}`);
-        else whole(`over the ${s.ffuSlotTargetCapGB} GB slot cap even without its stale units and incremental cache, no worker holds the slot, and nothing was written for ${settleMs / 60_000} min`);
+        else if (trimMode && (await warmest()) === e.name) {
+          trim(`over the ${s.ffuSlotTargetCapGB} GB slot cap after its stale units; the rest is kept as the machine's one warm ffu target, its most recently written (w8942)`);
+          await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units and incremental cache, kept as the machine's one warm ffu target (w8942)`);
+        } else whole(`over the ${s.ffuSlotTargetCapGB} GB slot cap even without its stale units and incremental cache, no worker holds the slot, and nothing was written for ${settleMs / 60_000} min${trimMode ? `; another slot's target (${await warmest()}) is the machine's warm one (w8942)` : ''}`);
         if (kept && left - incLeft > cap) await keptBig(target, `an ffu slot's cargo target over the ${s.ffuSlotTargetCapGB} GB cap kept whole: ${kept}`);
       } else if (o.low) {
-        if (!kept) whole(`the disk is low, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min`);
+        if (!kept && trimMode) trim(`the disk is low, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min; the rest, under the ${s.ffuSlotTargetCapGB} GB cap, stays warm (w8942)`);
+        else if (!kept) whole(`the disk is ${o.critical ? 'critically low' : 'low'}, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min`);
         else trim(`the disk is low and nothing in it was written for ${settleMs / 60_000} min (${kept})`);
       }
       // w5499: ffu slots build with incremental off (machine/ffuSlots.ts writeSlotCargoConfig), so a slot's incremental cache is
@@ -1697,9 +2065,105 @@ export async function planInstallLeftovers(o: {
     }
   };
 
+  // ---- FFU runners' job folders (w3502): <install>/ffu-runners/<runner>/_work, which the actions-work rule (server/cleanup.ts,
+  // actions-runner* under home or a drive root) never matched. A job recreates them (a cold cargo build costs minutes), so they
+  // go only while that runner runs no job: once untouched runnerWorkDays, or lowCacheSettleMinutes in a low pass. _tool and
+  // _actions stay, as in actions-work.
+  // w6291: an active runner is never runnerWorkDays untouched, so its cargo target (`_work/ffu/ffu/target`, 19.8 GB on
+  // ffu-lothdesktop-1, measured 2026-11-27) had no cap until a low pass took the whole job folder. While no job runs and the disk
+  // is not low, its targets (`_work/<entry>/target`, `_work/<entry>/<child>/target`) get the ffu slots' rule: the stale units
+  // (cargoGraphSweep.ts) at runnerTargetKeepHours, the window narrowing only while over runnerTargetCapGB, then the whole target
+  // over the cap once settled. Mode 'warn' (the default) plans nothing: it lists what 'on' would take and counts the units a later
+  // pass found live again (runnerWarnFile), the measure of "zero misses" before enforcement flips the default.
+  // w8507: a low pass that is not critical runs the same sweep on an idle runner (`low`, runnerLowMode 'prune') at
+  // runnerLowKeepHours instead of taking the whole job folder, whatever runnerTargetMode says for a tagged target (an untagged one goes by it, w8825); `listOnly` is the low first
+  // step in runnerFirstMode 'warn'. Defined before runnerJobs, which the first step's scope runs before the rest of the plan.
+  const warn = s.runnerTargetMode === 'warn';
+  const runnerWarn = warn ? readRunnerWarn(o.runnerWarnFile) : {};
+  let warnDirty = false;
+  const runnerTargets = async (runner: string, name: string, work: string, entries: fs.Dirent[], low = false, listOnly = false) => {
+    const found: string[] = [];
+    for (const e of entries) {
+      const entry = path.join(work, e.name);
+      // The runner's own folders (_temp, _PipelineMapping) hold no job's target; an entry planned whole goes with its target.
+      if (!e.isDirectory() || e.name.startsWith('_') || items.has(entry)) continue;
+      found.push(path.join(entry, 'target'));
+      for (const c of await children(entry)) if (c.isDirectory()) found.push(path.join(entry, c.name, 'target'));
+    }
+    const gbs = (b: number) => `${(b / GB).toFixed(1)} GB`;
+    const cap = s.runnerTargetCapGB * GB;
+    const keep = low ? s.runnerLowKeepHours : s.runnerTargetKeepHours;
+    const warnHere = low ? listOnly : warn;
+    for (const target of found) {
+      // w8741: a runner's target also counts by cargo's .rustc_info.json (isRunnerCargoTarget): no real runner's target has the
+      // tag (w8822 biscuit, w8823 LothDesktop, 2026-12-07). w8825: so the low prune (w8507) saw none of them. It takes a tagged
+      // target as before; one known only by .rustc_info.json goes by runnerTargetMode, the per-machine switch of the same
+      // recognition between jobs: 'off' skips it (the rule before w8825), 'warn' lists what the low prune would take, 'on' takes it.
+      if (items.has(target) || !isRunnerCargoTarget(target) || neverDelete(target, relaxed(runner))) continue;
+      const untagged = low && !isCargoTarget(target);
+      if (untagged && s.runnerTargetMode === 'off') continue;
+      const untaggedWarn = untagged && s.runnerTargetMode === 'warn';
+      // Review w6301 of #1427: a junction on the way to the target, or inside it, led the removal outside the install folder.
+      const link = await linkOnPath(root, target, true);
+      if (link) {
+        listed.set(target, `refused (w6291): FFU runner ${name}'s cargo target is never swept through a link or junction: ${link}`);
+        continue;
+      }
+      const bytes = await sizeOf(target);
+      const leaf = await idleLeafDirs(target, settleMs, now);
+      let sweep: CargoSweep | undefined;
+      let hours = 0;
+      if (keep > 0) {
+        for (const h of [...new Set([keep, 24, 6, 1, 0.25].filter((x) => x <= keep))]) {
+          sweep = await planCargoSweep(target, { keepHours: h, settleMs, now });
+          hours = h;
+          if (!(cap && bytes - sweep.bytes - leaf.bytes > cap)) break;
+        }
+      }
+      // The warn period's count: a unit the last warn plan would have swept that is still on disk and no longer stale at that
+      // plan's window was used by a build since (or written within the settle time): a miss.
+      let tail = '';
+      if (warn && !low && o.runnerWarnFile) {
+        const rec = runnerWarn[target];
+        let { checks, misses, missedUnits } = rec ?? { checks: 0, misses: 0, missedUnits: [] as string[] };
+        if (rec?.units.length) {
+          const again = sweep && rec.keepHours === hours ? sweep : await planCargoSweep(target, { keepHours: rec.keepHours, settleMs, now });
+          const staleNow = new Set(sweptUnits(again).map((k) => k.slice(-16)));
+          const onDisk = await cargoUnitHashes(target);
+          const missed = rec.units.filter((k) => onDisk.has(k.slice(-16)) && !staleNow.has(k.slice(-16)));
+          checks++;
+          misses += missed.length;
+          missedUnits = [...missedUnits, ...missed].slice(-MISSED_KEPT);
+        }
+        runnerWarn[target] = { at: new Date(now).toISOString(), keepHours: hours, units: sweep ? sweptUnits(sweep) : [], checks, misses, missedUnits };
+        warnDirty = true;
+        tail = `; misses so far: ${misses} in ${checks} checks`;
+      }
+      const rawStale = sweep?.paths ?? [];
+      const dedupedRunner = leaf.paths.length ? [...rawStale.filter((p) => !leaf.paths.some((d) => within(p, d))), ...leaf.paths] : rawStale;
+      const staleBytes = (sweep?.bytes ?? 0) + leaf.bytes;
+      const left = bytes - staleBytes;
+      let why: string | undefined;
+      let members: string[] | undefined;
+      if (dedupedRunner.length) {
+        members = dedupedRunner;
+        const leafNote = leaf.paths.length ? `, ${leaf.paths.length} idle examples/hot-reload dir(s) (${gbs(leaf.bytes)})` : '';
+        why = `stale build output in FFU runner ${name}'s cargo target (${gbs(staleBytes)} of ${gbs(bytes)}): ${rawStale.length - (sweep?.objects ?? 0)} entries of units no workspace build of the last ${hours < 1 ? `${hours * 60} min` : `${hours} h`} uses${sweep?.objects ? `, ${sweep.objects} superseded object files` : ''}${leafNote}; ${sweep?.live ?? 0} of ${sweep?.units ?? 0} units stay; the next job rebuilds only those (w6291)`;
+      }
+      if (cap && left > cap && (await newestTopWrite(target)) <= now - settleMs) {
+        members = undefined;
+        why = `FFU runner ${name}'s cargo target (${gbs(bytes)}) is over the ${s.runnerTargetCapGB} GB runner cap${dedupedRunner.length ? ` even without its ${gbs(staleBytes)} of stale units` : ''}, no job runs and nothing in it was written for ${settleMs / 60_000} min; the next job rebuilds it cold (w6291)`;
+      }
+      if (!why) continue;
+      if (untaggedWarn) listed.set(target, `warn-only (runnerTargetMode warn, w8825): the low prune would take ${why}`);
+      else if (warnHere) listed.set(target, low ? `warn-only (runnerFirstMode warn, w8507): the low first step would take ${why}` : `warn-only (runnerTargetMode warn, w6291): would take ${why}${tail}`);
+      else items.set(target, { path: target, rule: 'ffu-runner-target', why, base: runner, runner, ...(members ? { members } : {}) });
+    }
+  };
   /**
-   * The FFU runners' job folders (rule ffu-runner-work) and, outside a low pass, their cargo targets (ffu-runner-target).
-   * firstStep (w6524): the low first step's run, job folders only, by runnerFirstMode ('warn' lists, 'on' takes).
+   * The FFU runners' job folders (rule ffu-runner-work) and their cargo targets (ffu-runner-target): outside a low pass by
+   * runnerTargetMode, in a low pass that is not critical by runnerLowMode 'prune' (w8507: stale units, not the job folder).
+   * firstStep (w6524): the low first step's run, by runnerFirstMode ('warn' lists, 'on' takes).
    */
   const runnerJobs = async (firstStep: boolean) => {
     const runners = path.join(root, 'ffu-runners');
@@ -1714,10 +2178,12 @@ export async function planInstallLeftovers(o: {
         if (!firstStep) await keptBig(work, `an FFU runner's job folders kept: ${busy}`);
         continue;
       }
-      const age = o.low ? settleMs : s.runnerWorkDays * DAY;
+      // w8507: whole after the settle time only below the critical line (or runnerLowMode 'whole'); else as when not low.
+      const prune = !!o.low && !o.critical && s.runnerLowMode === 'prune';
+      const age = o.low && !prune ? settleMs : s.runnerWorkDays * DAY;
       for (const e of entries) {
         const p = path.join(work, e.name);
-        const why = `FFU runner ${r.name}'s job folder (${e.name}), no job running, untouched for ${o.low ? `${age / 60_000} min (the disk is low)` : `${s.runnerWorkDays} days`}; the next job recreates it`;
+        const why = `FFU runner ${r.name}'s job folder (${e.name}), no job running, untouched for ${o.low && !prune ? `${age / 60_000} min (the disk is ${o.critical ? 'critically low' : 'low'})` : `${s.runnerWorkDays} days`}; the next job recreates it`;
         if (firstStep && s.runnerFirstMode === 'warn') {
           await take(p, runner, 'ffu-runner-work', why, age, true);
           const it = items.get(p);
@@ -1727,8 +2193,10 @@ export async function planInstallLeftovers(o: {
           }
         } else await take(p, runner, 'ffu-runner-work', why, age, true);
       }
-      // A low pass keeps today's rule: the whole job folder goes after the settle time, target and all.
-      if (!firstStep && !o.low && s.runnerTargetMode !== 'off') await runnerTargets(runner, r.name, work, entries);
+      // A critical low pass (or runnerLowMode 'whole') keeps the rule before w8507: the whole job folder goes after the settle
+      // time, target and all. A low pass that is not critical prunes the targets' stale units (w8507).
+      if (prune) await runnerTargets(runner, r.name, work, entries, true, firstStep && s.runnerFirstMode === 'warn');
+      else if (!firstStep && !o.low && s.runnerTargetMode !== 'off') await runnerTargets(runner, r.name, work, entries);
     }
   };
 
@@ -1741,6 +2209,26 @@ export async function planInstallLeftovers(o: {
     return plan;
   }
 
+  // w8522: the second part of the first step, planned after the first part's removals: only what it plans past the released-whole
+  // verdicts (those are the first part's), taken with 'on', listed with 'warn'; and the slots a build kept, for the busy re-check.
+  if (o.scope === 'ffu-slots-sweep') {
+    if (!firstSweep) return plan;
+    await ffuSlotTargets();
+    dropNested(items);
+    for (const [p, it] of [...items]) {
+      if (sweptFirst.has(p)) {
+        if (s.ffuFirstSweepMode !== 'warn') continue;
+        listed.set(p, `warn-only (ffuFirstSweepMode warn, w8522): the first step would take ${it.why}`);
+      }
+      items.delete(p);
+    }
+    plan.items = [...items.values()];
+    const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
+    if (kept.length) plan.held = kept;
+    if (listed.size) plan.listed = [...listed].map(([p, why]) => ({ path: p, why }));
+    return plan;
+  }
+
   // w6290: the busy-slot re-check (machine/ffuBusyRetry.ts): the named slots' targets only, by the rule above, with what it
   // kept (plan.held) so the re-check knows a slot is still busy.
   if (o.scope === 'ffu-busy-retry') {
@@ -1749,6 +2237,7 @@ export async function planInstallLeftovers(o: {
     plan.items = [...items.values()];
     const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
     if (kept.length) plan.held = kept;
+    o.repoCache?.save(now);
     return plan;
   }
 
@@ -1756,20 +2245,24 @@ export async function planInstallLeftovers(o: {
     for (const t of [...new Set(o.tempRoots)]) {
       if (!within(t, root)) continue;
       for (const e of await children(t)) {
-        if (!e.isDirectory() || !/^ffa-/i.test(e.name) || !within(path.join(t, e.name), root)) continue;
-        await capLibraries(path.join(t, e.name), t);
-        await capCargo(path.join(t, e.name), t);
-        // A closed worker's folder goes on the hourly pass too, not only on a low or daily one (w3656).
-        await closedSession(path.join(t, e.name), t);
+        if (!e.isDirectory() || !/^ffa-/i.test(e.name)) continue;
+        const sessionDir = path.join(t, e.name);
+        if (!within(sessionDir, root)) continue;
+        // w9569: run closedSession first so a closed/orphan session planned whole skips capLibraries & capCargo walks.
+        await closedSession(sessionDir, t);
+        if (items.has(sessionDir)) continue;
+        await capLibraries(sessionDir, t);
+        await capCargo(sessionDir, t);
       }
     }
-    await ffuSlotTargets();
+    if (!o.skipFfuSlots) await ffuSlotTargets();
     dropNested(items);
     plan.items = [...items.values()];
     for (const l of [...listed.keys()]) if (plan.items.some((i) => within(l, i.path))) listed.delete(l);
     if (listed.size) plan.listed = [...listed].map(([p, why]) => ({ path: p, why }));
     const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
     if (kept.length) plan.held = kept;
+    o.repoCache?.save(now);
     return plan;
   }
 
@@ -1782,6 +2275,72 @@ export async function planInstallLeftovers(o: {
     }
     for (const e of await children(path.join(sb, '.nightly-builds'))) {
       if (e.isDirectory() && /^(clips|shots)$/i.test(e.name)) await take(path.join(sb, '.nightly-builds', e.name), sb, 'capture-output', `capture output (${e.name}) untouched for ${s.captureDays} days`, s.captureDays * DAY);
+    }
+    // w9542/w9544: old git-ignored cicd/builds entries inside a sandbox (local release lane output).
+    // Skipped in releaseSweep (scope 'sandboxes') so daemon.json deadLeftoversMode is always honored.
+    if (s.deadLeftoversMode !== 'off' && o.scope !== 'sandboxes') {
+      const cicdBuilds = path.join(sb, 'cicd', 'builds');
+      const cicdIgnored = fs.existsSync(cicdBuilds) && !isLink(cicdBuilds) ? await gitIgnores(sb, cicdBuilds) : false;
+      for (const e of await children(cicdBuilds)) {
+        if (e.isSymbolicLink()) continue;
+        const p = path.join(cicdBuilds, e.name);
+        if (items.has(p) || isLink(p) || neverDelete(p, relaxed(sb))) continue;
+        if (!(cicdIgnored || (await gitIgnores(sb, p)))) continue;
+        if (!o.procs || runsFromDir(p, p, await expandedProcs(), await places())) continue;
+        if (await linkOnPath(root, p, e.isDirectory())) continue;
+        const newest = await newestTopWrite(p);
+        if (!newest || newest > now - s.cicdBuildDays * DAY) continue;
+        if (await touchedSince(p, now - s.cicdBuildDays * DAY)) continue;
+        const why = `an old git-ignored cicd/builds entry (${e.name}) untouched for ${s.cicdBuildDays} days (w9542/w9544)`;
+        if (s.deadLeftoversMode === 'warn') listed.set(p, `warn-only (deadLeftoversMode warn, w9544): would take ${why}`);
+        else items.set(p, { path: p, rule: 'sandbox-cicd-builds', why, base: sb });
+      }
+    }
+  }
+
+  // w9542/w9544: stale ParrelSync clones (<slot>_clone_<N>/Library) beside managed sandboxes.
+  // Targets Library/ specifically (99.5% of disk space; zero junctions to parent sandbox) and verifies linkOnPath.
+  // w9768: measured as `ff-leftovers folders` measures it (judgeParrelClonePath): the Library's own writes and Temp's, not the
+  // clone's top (its Assets, Packages, ProjectSettings and FMODProject links into the live sandbox). Every clone it keeps is
+  // listed with the reason: m5's slot2_clone_0/Library (25.3 GB, 22 days unwritten) was DELETE in `ff-leftovers folders`
+  // and absent from every daemon pass, with no line saying why.
+  if (s.deadLeftoversMode !== 'off' && o.scope !== 'sandboxes') {
+    const managed = new Set(o.sandboxes.map((sb) => norm(sb)));
+    const parents = [...new Set(o.sandboxes.map((sb) => path.dirname(sb)))];
+    const idleMs = s.parrelSyncCloneDays * DAY;
+    for (const parent of parents) {
+      if (!within(parent, root)) continue;
+      for (const e of await children(parent)) {
+        if (!e.isDirectory() || e.isSymbolicLink()) continue;
+        const p = path.join(parent, e.name);
+        if (managed.has(norm(p)) || !within(p, root) || !isParrelSyncClone(p)) continue;
+        const lib = path.join(p, 'Library');
+        if (!fs.existsSync(lib) || isLink(lib) || items.has(lib)) continue;
+        const keep = (why: string) => listed.set(lib, `a ParrelSync clone's Library (${e.name}/Library) kept: ${why} (w9768)`);
+        if (fs.existsSync(path.join(p, '.git'))) { keep('the clone holds a .git (a checkout of its own, not a ParrelSync link set)'); continue; }
+        // w9785: relax the sandboxes parent directory itself (cleanupGuard puts it in guard.keep) while keeping every
+        // managed sandbox (e.g. slot2) and any explicit guard entry inside parent intact.
+        const no = neverDelete(lib, relaxed(parent));
+        if (no) { keep(`the guard keeps it (${no})`); continue; }
+        if (!o.procs) { keep('the running processes could not be read'); continue; }
+        const runs = runsFromDir(p, p, await expandedProcs(), await places());
+        if (runs) { keep(runs); continue; }
+        const held = await procMentioning(p);
+        if (held) { keep(`a running process names it (pid ${held.pid}: ${held.cmd.slice(0, 120)})`); continue; }
+        // POSIX: rm unlinks a link inside without following it, so only the Library's own path is checked; Windows walks it.
+        const link = await linkOnPath(root, lib, process.platform === 'win32');
+        if (link) { keep(link); continue; }
+        // An editor killed or crashed leaves Temp/UnityLockfile behind: a lock whose Temp was not written for the idle days is
+        // not an open editor (judgeParrelClonePath reads it the same way).
+        const tempLast = fs.existsSync(path.join(p, 'Temp', 'UnityLockfile')) ? await newestTopWrite(path.join(p, 'Temp')) : 0;
+        if (tempLast > now - idleMs) { keep(`an editor or batchmode build has it open (Temp/UnityLockfile, Temp written ${agoText(now - tempLast)} ago)`); continue; }
+        const newest = await newestTopWrite(lib);
+        if (!newest) { keep('its write times could not be read'); continue; }
+        if (newest > now - idleMs) { keep(`its Library was written ${agoText(now - newest)} ago, within ${s.parrelSyncCloneDays} days`); continue; }
+        const why = `a stale ParrelSync clone's Library (${e.name}/Library) untouched for ${agoText(now - newest)} with no running editor (w9542/w9544)`;
+        if (s.deadLeftoversMode === 'warn') listed.set(lib, `warn-only (deadLeftoversMode warn, w9544): would take ${why}`);
+        else items.set(lib, { path: lib, rule: 'parrelsync-clone', why, base: parent });
+      }
     }
   }
 
@@ -1802,6 +2361,13 @@ export async function planInstallLeftovers(o: {
       if (e.isFile()) await take(path.join(nightly, 'logs', e.name), nightly, 'nightly-log', `a nightly log untouched for ${s.nightlyRunDays} days`, s.nightlyRunDays * DAY);
     }
   }
+
+  // ---- the Steam lobby gate (w3087, <root>/steam-lobby-gate): per-commit player builds in builds/ and old runs in runs/.
+  // w9563: BEAST accumulated 28 builds (44.6 GiB) with no automatic pruning; project/, state/, queue/ and gate.log stay.
+  const lobbyGate = path.join(root, 'steam-lobby-gate');
+  await keepNewest(path.join(lobbyGate, 'builds'), lobbyGate, 'steam-lobby-gate-build', 'a Steam lobby gate player build');
+  const lobbyRuns = await newestFirst(path.join(lobbyGate, 'runs'));
+  for (const e of lobbyRuns.slice(1)) await take(path.join(lobbyGate, 'runs', e.name), lobbyGate, 'steam-lobby-gate-run', `a Steam lobby gate run (not the newest) untouched for ${s.nightlyRunDays} days`, s.nightlyRunDays * DAY);
 
   // ---- the timed runner's own folders (w3502, machine/timedRunner.ts): its build pieces in timing/cache (it trims them to 8 GB
   // itself after a run) and the builds it lays out of them in timing/builds/b<i>. Nothing else trimmed them: on LothDesktop
@@ -1826,85 +2392,6 @@ export async function planInstallLeftovers(o: {
     }
   }
 
-  // ---- FFU runners' job folders (w3502): <install>/ffu-runners/<runner>/_work, which the actions-work rule (server/cleanup.ts,
-  // actions-runner* under home or a drive root) never matched. A job recreates them (a cold cargo build costs minutes), so they
-  // go only while that runner runs no job: once untouched runnerWorkDays, or lowCacheSettleMinutes in a low pass. _tool and
-  // _actions stay, as in actions-work.
-  // w6291: an active runner is never runnerWorkDays untouched, so its cargo target (`_work/ffu/ffu/target`, 19.8 GB on
-  // ffu-lothdesktop-1, measured 2026-11-27) had no cap until a low pass took the whole job folder. While no job runs and the disk
-  // is not low, its targets (`_work/<entry>/target`, `_work/<entry>/<child>/target`) get the ffu slots' rule: the stale units
-  // (cargoGraphSweep.ts) at runnerTargetKeepHours, the window narrowing only while over runnerTargetCapGB, then the whole target
-  // over the cap once settled. Mode 'warn' (the default) plans nothing: it lists what 'on' would take and counts the units a later
-  // pass found live again (runnerWarnFile), the measure of "zero misses" before enforcement flips the default.
-  const warn = s.runnerTargetMode === 'warn';
-  const runnerWarn = warn ? readRunnerWarn(o.runnerWarnFile) : {};
-  let warnDirty = false;
-  const runnerTargets = async (runner: string, name: string, work: string, entries: fs.Dirent[]) => {
-    const found: string[] = [];
-    for (const e of entries) {
-      const entry = path.join(work, e.name);
-      // The runner's own folders (_temp, _PipelineMapping) hold no job's target; an entry planned whole goes with its target.
-      if (!e.isDirectory() || e.name.startsWith('_') || items.has(entry)) continue;
-      found.push(path.join(entry, 'target'));
-      for (const c of await children(entry)) if (c.isDirectory()) found.push(path.join(entry, c.name, 'target'));
-    }
-    const gbs = (b: number) => `${(b / GB).toFixed(1)} GB`;
-    const cap = s.runnerTargetCapGB * GB;
-    const keep = s.runnerTargetKeepHours;
-    for (const target of found) {
-      if (items.has(target) || !isCargoTarget(target) || neverDelete(target, relaxed(runner))) continue;
-      // Review w6301 of #1427: a junction on the way to the target, or inside it, led the removal outside the install folder.
-      const link = await linkOnPath(root, target, true);
-      if (link) {
-        listed.set(target, `refused (w6291): FFU runner ${name}'s cargo target is never swept through a link or junction: ${link}`);
-        continue;
-      }
-      const bytes = await sizeOf(target);
-      let sweep: CargoSweep | undefined;
-      let hours = 0;
-      if (keep > 0) {
-        for (const h of [...new Set([keep, 24, 6, 1, 0.25].filter((x) => x <= keep))]) {
-          sweep = await planCargoSweep(target, { keepHours: h, settleMs, now });
-          hours = h;
-          if (!(cap && bytes - sweep.bytes > cap)) break;
-        }
-      }
-      // The warn period's count: a unit the last warn plan would have swept that is still on disk and no longer stale at that
-      // plan's window was used by a build since (or written within the settle time): a miss.
-      let tail = '';
-      if (warn && o.runnerWarnFile) {
-        const rec = runnerWarn[target];
-        let { checks, misses, missedUnits } = rec ?? { checks: 0, misses: 0, missedUnits: [] as string[] };
-        if (rec?.units.length) {
-          const again = sweep && rec.keepHours === hours ? sweep : await planCargoSweep(target, { keepHours: rec.keepHours, settleMs, now });
-          const staleNow = new Set(sweptUnits(again).map((k) => k.slice(-16)));
-          const onDisk = await cargoUnitHashes(target);
-          const missed = rec.units.filter((k) => onDisk.has(k.slice(-16)) && !staleNow.has(k.slice(-16)));
-          checks++;
-          misses += missed.length;
-          missedUnits = [...missedUnits, ...missed].slice(-MISSED_KEPT);
-        }
-        runnerWarn[target] = { at: new Date(now).toISOString(), keepHours: hours, units: sweep ? sweptUnits(sweep) : [], checks, misses, missedUnits };
-        warnDirty = true;
-        tail = `; misses so far: ${misses} in ${checks} checks`;
-      }
-      const stale = sweep?.paths.length ? sweep : undefined;
-      const left = bytes - (stale?.bytes ?? 0);
-      let why: string | undefined;
-      let members: string[] | undefined;
-      if (stale) {
-        members = stale.paths;
-        why = `stale build output in FFU runner ${name}'s cargo target (${gbs(stale.bytes)} of ${gbs(bytes)}): ${stale.paths.length - stale.objects} entries of units no workspace build of the last ${hours < 1 ? `${hours * 60} min` : `${hours} h`} uses${stale.objects ? `, ${stale.objects} superseded object files` : ''}; ${stale.live} of ${stale.units} units stay; the next job rebuilds only those (w6291)`;
-      }
-      if (cap && left > cap && (await newestTopWrite(target)) <= now - settleMs) {
-        members = undefined;
-        why = `FFU runner ${name}'s cargo target (${gbs(bytes)}) is over the ${s.runnerTargetCapGB} GB runner cap${stale ? ` even without its ${gbs(stale.bytes)} of stale units` : ''}, no job runs and nothing in it was written for ${settleMs / 60_000} min; the next job rebuilds it cold (w6291)`;
-      }
-      if (!why) continue;
-      if (warn) listed.set(target, `warn-only (runnerTargetMode warn, w6291): would take ${why}${tail}`);
-      else items.set(target, { path: target, rule: 'ffu-runner-target', why, base: runner, runner, ...(members ? { members } : {}) });
-    }
-  };
   await runnerJobs(false);
   if (warnDirty && o.runnerWarnFile) {
     for (const t of Object.keys(runnerWarn)) if (!fs.existsSync(t)) delete runnerWarn[t]; // a target a job folder's removal took
@@ -1912,6 +2399,88 @@ export async function planInstallLeftovers(o: {
   }
 
   await ffuSlotTargets();
+
+  // ---- w9594: <root>/player-cache/ retention (keeps newest playerCacheKeep entries, matching player_cache.py default 8;
+  // skips hidden/staging entries like .fetch-* and .building-*).
+  if (s.playerCacheKeep > 0) {
+    const playerCache = path.join(root, 'player-cache');
+    const entries = (await newestFirst(playerCache)).filter((e) => !e.name.startsWith('.'));
+    const pcAge = o.low ? settleMs : s.playerCacheUntouchedHours * HOUR;
+    for (const e of entries.slice(s.playerCacheKeep)) {
+      const p = path.join(playerCache, e.name);
+      await take(p, playerCache, 'player-cache-old', `a cached player build beyond the newest ${s.playerCacheKeep}, untouched for ${o.low ? `${pcAge / 60_000} min (the disk is low)` : `${s.playerCacheUntouchedHours} h`} (w9594)`, pcAge);
+    }
+  }
+
+  // ---- w9594: bound CARGO_HOME (registry/cache, registry/src, git/checkouts) across shared caches, ffu slots and runners.
+  // Never touches .package-cache, bin/, config.toml, registry/index or git/db; skips busy slots/runners and links.
+  if (s.cargoHomeCapGB > 0) {
+    const cargoHomes: { dir: string; capBytes: number; base: string; busy?: boolean }[] = [
+      { dir: path.join(root, 'cache', 'cargo'), capBytes: s.cargoHomeCapGB * GB, base: path.join(root, 'cache') },
+      { dir: path.join(root, 'cache', 'ffu-shared', 'cargo'), capBytes: s.cargoHomeCapGB * 2 * GB, base: path.join(root, 'cache') },
+      { dir: path.join(root, 'cache-medium', 'cargo'), capBytes: s.cargoHomeCapGB * GB, base: path.join(root, 'cache-medium') },
+    ];
+    const ffuRunnersDir = path.join(root, 'ffu-runners');
+    const runnerCargo = path.join(ffuRunnersDir, 'cargo');
+    if (fs.existsSync(runnerCargo)) {
+      let anyRunnerBusy = false;
+      for (const r of await children(ffuRunnersDir)) {
+        if (!r.isDirectory() || r.name === 'cargo') continue;
+        if (runnerJobWhy(path.join(ffuRunnersDir, r.name), o.procs, now, o.runnerLog)) {
+          anyRunnerBusy = true;
+          break;
+        }
+      }
+      cargoHomes.push({ dir: runnerCargo, capBytes: s.cargoHomeCapGB * 2 * GB, base: ffuRunnersDir, busy: anyRunnerBusy });
+    }
+    const ffuSandboxesDir = path.join(root, 'ffu-sandboxes');
+    for (const sb of await children(ffuSandboxesDir)) {
+      if (!sb.isDirectory() || !/^slot\d+$/i.test(sb.name)) continue;
+      const slotDir = path.join(ffuSandboxesDir, sb.name);
+      const slotCargo = path.join(slotDir, 'cargo');
+      if (!fs.existsSync(slotCargo)) continue;
+      const busy = !!(o.procs && runsFromDir(slotDir, slotDir, o.procs, await places())) || (await newestTopWrite(slotCargo)) > now - settleMs;
+      cargoHomes.push({ dir: slotCargo, capBytes: s.cargoHomeCapGB * GB, base: slotDir, busy });
+    }
+    const keepCutoff = now - s.cargoHomeKeepDays * DAY;
+    const gbs = (b: number) => `${(b / GB).toFixed(2)} GB`;
+    for (const home of cargoHomes) {
+      if (home.busy || !fs.existsSync(home.dir) || isLink(home.dir) || !within(home.dir, root)) continue;
+      if (neverDelete(home.dir, relaxed(home.base)) || (await linkOnPath(root, home.dir, true))) continue;
+      const candidates: { p: string; mtime: number; bytes: number }[] = [];
+      for (const sub of ['registry/cache', 'registry/src', 'git/checkouts']) {
+        const subDir = path.join(home.dir, ...sub.split('/'));
+        if (!fs.existsSync(subDir) || isLink(subDir)) continue;
+        for (const idx of await children(subDir)) {
+          if (!idx.isDirectory() || idx.isSymbolicLink()) continue;
+          const idxDir = path.join(subDir, idx.name);
+          for (const e of await children(idxDir)) {
+            if (e.isSymbolicLink()) continue;
+            const p = path.join(idxDir, e.name);
+            if (isLink(p) || neverDelete(p, relaxed(home.base))) continue;
+            const st = fs.statSync(p, { throwIfNoEntry: false });
+            if (!st) continue;
+            const bytes = e.isDirectory() ? await sizeOf(p, 50_000) : st.size;
+            candidates.push({ p, mtime: st.mtimeMs, bytes });
+          }
+        }
+      }
+      let total = candidates.reduce((a, c) => a + c.bytes, 0);
+      if (total <= home.capBytes) continue;
+      const targetBytes = home.capBytes * 0.75;
+      for (const c of candidates.sort((a, b) => a.mtime - b.mtime)) {
+        if (total <= targetBytes) break;
+        if (c.mtime > keepCutoff) continue;
+        items.set(c.p, {
+          path: c.p,
+          rule: 'cargo-home-cap',
+          why: `CARGO_HOME ${path.relative(root, home.dir)} over ${gbs(home.capBytes)} cap (${gbs(total)}): removing cached crate/checkout untouched > ${s.cargoHomeKeepDays} d (w9594)`,
+          base: home.base,
+        });
+        total -= c.bytes;
+      }
+    }
+  }
 
   // ---- stale scratch: named after an open request it stays; the rest goes by age
   const scratch = path.join(root, 'scratch');
@@ -1944,7 +2513,7 @@ export async function planInstallLeftovers(o: {
         const no = (await blocked(b.file, t, undefined))?.why;
         if (no) continue;
         items.set(b.file, { path: b.file, rule: 'oversize-output', why: `a task output of a stopped session past ${s.outputCapGB} GB (${(b.bytes / GB).toFixed(1)} GB)`, base: t });
-        const holders = (procs ?? []).filter((p) => !self.has(p.pid) && mentions(p.cmd, dir));
+        const holders = await procsMentioning(dir, self);
         const all = new Map<number, ProcLite>();
         for (const h of holders) for (const p of [h, ...descendants(procs ?? [], h.pid)]) if (!self.has(p.pid)) all.set(p.pid, p);
         for (const p of all.values()) if (!plan.strays.some((x) => x.pid === p.pid)) plan.strays.push({ pid: p.pid, cmd: p.cmd.slice(0, 300), dir, why: `holds ${b.file} (${(b.bytes / GB).toFixed(1)} GB)` });
@@ -1963,6 +2532,7 @@ export async function planInstallLeftovers(o: {
   // A folder that goes whole (its session stopped long enough) is not also said to be kept.
   const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
   if (kept.length) plan.held = kept;
+  o.repoCache?.save(now);
   return plan;
 }
 

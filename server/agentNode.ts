@@ -777,7 +777,7 @@ export const posixDaemonNodeExe = (root: string) => path.posix.join(root, 'daemo
 /** What a node's `--version` gave: its answer, undefined when it failed, or `timedOut` when it did not answer in 10 s. */
 export type NodeVersionAnswer = string | undefined | { timedOut: true };
 const runNodeVersion = (exe: string): NodeVersionAnswer => {
-  const r = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 10_000 });
+  const r = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 10_000, windowsHide: true });
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return { timedOut: true };
   return r.status === 0 ? r.stdout.trim() : undefined;
 };
@@ -830,6 +830,42 @@ export const TAILNET_FORMS = ['100.64.0.0/255.192.0.0', '100.64.0.0/10', 'fd7a:1
 export const HOME_FORMS = [...TAILNET_FORMS, 'LocalSubnet'];
 
 /**
+ * w8462: where Windows refuses the firewall cmdlets to this account ("Access is denied" on LothDesktop and LothLaptop,
+ * where netsh asks for elevation too), the same rules are read from the firewall's own registry stores (the local one
+ * and Group Policy's), which any account may read: one value per rule, its name the rule's id and its data
+ * "v2.33|Action=Allow|Active=TRUE|Dir=In|Profile=Private|RA4=LocalSubnet|App=...|Name=...|EmbedCtxt=<group>|". Each
+ * becomes the fields the cmdlets give: an absent Profile is 'Any', several are joined as the cmdlet does, and absent
+ * remote addresses are 'Any'. Read only; "via=registry" on the read line says it was used.
+ */
+const REGISTRY_READ = `if (-not $apps.Count -or -not $inbound.Count) {
+  $rApps = @(); $rAddrs = @(); $rIn = @(); $rSeen = @{}
+  foreach ($store in @('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules', 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\WindowsFirewall\\FirewallRules')) {
+    try { $key = Get-Item -LiteralPath $store -ErrorAction Stop } catch { continue }
+    foreach ($id in @($key.GetValueNames())) {
+      try {
+        if (-not $id -or $rSeen.ContainsKey($id)) { continue }
+        $f = @{}; $pro = @(); $ra = @()
+        foreach ($part in ([string]$key.GetValue($id)).Split('|')) {
+          $i = $part.IndexOf('=')
+          if ($i -lt 1) { continue }
+          $kk = $part.Substring(0, $i); $vv = $part.Substring($i + 1)
+          if ($kk -eq 'Profile') { $pro += $vv } elseif ($kk -match '^RA[46]2?$') { $ra += $vv } elseif (-not $f.ContainsKey($kk)) { $f[$kk] = $vv }
+        }
+        if ($f['Dir'] -ne 'In') { continue }
+        $rSeen[$id] = 1
+        $ra = @($ra | Select-Object -Unique)
+        if (-not $ra.Count) { $ra = @('Any') }
+        if ($f['App']) { $rApps += [pscustomobject]@{ InstanceID = $id; Program = $f['App'] } }
+        $rAddrs += [pscustomobject]@{ InstanceID = $id; RemoteAddress = $ra }
+        $rIn += [pscustomobject]@{ Name = $id; DisplayName = [string]$f['Name']; Enabled = $(if ($f['Active'] -eq 'TRUE') { 'True' } else { 'False' }); Action = [string]$f['Action']; Group = [string]$f['EmbedCtxt']; Profile = $(if ($pro.Count) { $pro -join ', ' } else { 'Any' }) }
+      } catch { }
+    }
+  }
+  if ($rIn.Count) { $apps = $rApps; $addrs = $rAddrs; $inbound = $rIn; $via = 'registry' }
+}
+`;
+
+/**
  * The PowerShell that reads, with no administrator rights, whether Windows Firewall lets each program listen without a
  * prompt (w1742): "ok <path>" when an enabled inbound Allow rule names that exact path and no enabled Block does, else
  * "missing <path>"; then "stale=<n>", the inbound rules earlier prompts left for programs under `tmp` (outside the
@@ -876,11 +912,13 @@ export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: st
   const two = twoPairs.length ? `@(${twoPairs.map(q).join(', ')})` : '@()';
   return `$ErrorActionPreference = 'Stop'
 $progs = @{}
-$apps = @(Get-NetFirewallApplicationFilter)
-$raw = @{}
+try { $apps = @(Get-NetFirewallApplicationFilter) } catch { $apps = @() }
+try { $addrs = @(Get-NetFirewallAddressFilter) } catch { $addrs = @() }
+try { $inbound = @(Get-NetFirewallRule -Direction Inbound) } catch { $inbound = @() }
+$via = 'cim'
+${REGISTRY_READ}$raw = @{}
 foreach ($f in $apps) { if ($f.Program) { $progs[[string]$f.InstanceID] = ([string]$f.Program).ToLowerInvariant(); $raw[[string]$f.InstanceID] = [string]$f.Program } }
 $from = @{}
-$addrs = @(Get-NetFirewallAddressFilter)
 foreach ($a in $addrs) { $from[[string]$a.InstanceID] = @($a.RemoteAddress | ForEach-Object { [string]$_ }) }
 $allow = @{}; $block = @{}; $rules = @{}; $prof = @{}; $stale = 0
 # w8386: a Block rule on the Public profile alone (what Windows' allow-access prompt leaves for the profile left
@@ -894,7 +932,6 @@ function Blocks-Us([string]$pv) {
   if ((-not $pv) -or $pv -eq 'Any' -or $pv -match 'Domain|Private') { return $true }
   return $tsPublic
 }
-$inbound = @(Get-NetFirewallRule -Direction Inbound)
 foreach ($r in $inbound) {
   $p = $progs[[string]$r.Name]
   if (-not $p) { continue }
@@ -902,7 +939,7 @@ foreach ($r in $inbound) {
   if ([string]$r.Enabled -eq 'True') { if ([string]$r.Action -eq 'Allow') { $allow[$p] = 1; $rules[$p] = @($rules[$p]) + [string]$r.Name } elseif ([string]$r.Action -eq 'Block' -and (Blocks-Us ([string]$r.Profile))) { $block[$p] = 1 } }
   if ($p.StartsWith(${q(under)}) -and ([string]$r.Group) -notlike 'Final Factory*') { $stale++ }
 }
-"read apps=$($apps.Count) addrs=$($addrs.Count) inbound=$($inbound.Count)"
+"read apps=$($apps.Count) addrs=$($addrs.Count) inbound=$($inbound.Count) via=$via"
 foreach ($e in @(${exes.map(q).join(', ')})) {
   $k = $e.ToLowerInvariant()
   if (-not (Test-Path -LiteralPath $e)) { "absent $e" }
@@ -983,6 +1020,13 @@ ${prompts ? PROMPT_LINES : ''}"stale=$stale"
 const PROMPT_LINES = `# A refused read (an account without the right, through a runner that does not stop on it) reads no rules at all: said
 # as unread, never as none (a real Windows install has hundreds of inbound rules).
 if (-not $apps.Count -or -not $inbound.Count) { "prompt unread||||||the firewall read gave no rules (apps=$($apps.Count) inbound=$($inbound.Count)): the read was refused or failed" }
+# w8483: as firewall.ps1's RemoveGone region (only a fixed drive; no linked folder); a test defines its own first.
+if (-not (Get-Command Get-DriveKind -CommandType Function -ErrorAction SilentlyContinue)) {
+  function Get-DriveKind([string]$d) { [string]([IO.DriveInfo]::new($d)).DriveType }
+}
+if (-not (Get-Command Test-Linked -CommandType Function -ErrorAction SilentlyContinue)) {
+  function Test-Linked([string]$d) { try { [bool]([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) } catch { $true } }
+}
 $seenPath = @{}
 foreach ($r in $inbound) {
   try {
@@ -993,11 +1037,26 @@ foreach ($r in $inbound) {
     $pr = $raw[[string]$r.Name]
     # A path the account may not look into throws or reads false: 'unknown' when it throws, so the rule is still listed.
     # A network path (\\\\server\\share, or one an expanded variable makes) is not looked at: it could stall the read.
-    $full = [Environment]::ExpandEnvironmentVariables($pr)
+    # w8483: the same "gone" as firewall.ps1 -RemoveGone (Get-ProgramThere), which removes exactly the rules said gone here:
+    # a path with an environment variable (the elevated account's would differ), one not on a drive letter, on a network
+    # drive or on a drive not present is not looked at.
+    $full = $pr
     if ($seenPath.ContainsKey($full)) { $there = $seenPath[$full] }
-    elseif ($full.StartsWith('\\\\') -or $full.StartsWith('//')) { $there = 'unknown' }
-    elseif ($full -match '^[A-Za-z]:' -and $(try { ([IO.DriveInfo]::new($full.Substring(0, 2))).DriveType -eq 'Network' } catch { $true })) { $there = 'unknown' }
-    else { try { $there = if (Test-Path -LiteralPath $full) { 'there' } else { 'gone' } } catch { $there = 'unknown' } }
+    elseif ($full -match '%' -or $full -notmatch '^[A-Za-z]:[\\\\/]') { $there = 'unknown' }
+    else {
+      try {
+        if ((Get-DriveKind $full.Substring(0, 2)) -ne 'Fixed') { $there = 'unknown' }
+        elseif (-not (Test-Path -LiteralPath $full.Substring(0, 3))) { $there = 'unknown' }
+        elseif (Test-Path -LiteralPath $full) { $there = 'there' }
+        else {
+          # A linked folder (junction, symlink, mount) above the program's place may point at what is offline: unknown.
+          $there = 'gone'
+          $d = [IO.Path]::GetDirectoryName($full)
+          while ($d.Length -gt 3 -and -not (Test-Path -LiteralPath $d)) { $d = [IO.Path]::GetDirectoryName($d) }
+          while ($d.Length -gt 3) { if (Test-Linked $d) { $there = 'unknown'; break }; $d = [IO.Path]::GetDirectoryName($d) }
+        }
+      } catch { $there = 'unknown' }
+    }
     $seenPath[$full] = $there
     $ra = $from[[string]$r.Name]
     if ($null -eq $ra -and $addrs.Count) { try { $ra = @(Get-NetFirewallRule -Name $r.Name | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress } | ForEach-Object { [string]$_ }) } catch { $ra = @() } }

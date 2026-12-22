@@ -33,6 +33,15 @@
  *   eighth login       attacher / e2e-password-814, "Attach Tester", a member whose own orchestrator only
  *                      e2e/waitingAttach.spec.ts asks: other files' cards on the owner's Waiting on input tab come and go above
  *                      its card, moved the paperclip under a click, and no file chooser opened (w3945)
+ *   ninth login        juggler / e2e-password-357, "Many Projects", a member of Final Factory and Wingman whose own
+ *                      orchestrator only e2e/master.spec.ts writes to: the All projects view (w8925) sends to it there. No
+ *                      token of its own: its work runs on attacher's pool, so the accounts list stays at eight
+ *   tenth login        probe-0e2e0e2e / e2e-password-929, a probe login (w8927, server/probeChat.ts) of Final Factory and
+ *                      Wingman: its own orchestrator never runs and answers with the probe's line and card; only
+ *                      e2e/masterProbe.spec.ts signs in as it. No token of its own, and it needs none
+ *   eleventh login     probe-0e2e0e2f / e2e-password-931, an owner probe (w8939, fffctl user probe --owner): the owner of
+ *                      Final Factory and a member of Wingman, so the master view offers it the portal; only
+ *                      e2e/pickerProbe.spec.ts signs in as it. Its router asks no model, and it runs no orchestrator
  *   dispatcher turns   POST <port + 200> (e2e/fixtures.ts, sendToChat): the only way a test makes the dispatcher take a turn
  *   Max                a mock Discord on <port + 100> (e2e/mockDiscord.ts) with a bot token in a scratch ffbox config, and
  *                      five seeded events from the gallery worker (e2e/max.spec.ts)
@@ -68,7 +77,26 @@ export const SCROLLER_PASSWORD = 'e2e-password-135';
 export const REPLIER = 'replier';
 export const REPLIER_PASSWORD = 'e2e-password-579';
 export const RELOADER = 'reloader';
+/** w8913: a login of another project only (Wingman), with no Final Factory grant (e2e/projects.spec.ts). */
+export const OUTSIDER = 'outsider';
+export const OUTSIDER_PASSWORD = 'e2e-password-864';
+/** w8944: an owner of Wingman only, without the portal grant until the admin gives it (e2e/masterSettings.spec.ts). */
+export const KEEPER = 'keeper';
+export const KEEPER_PASSWORD = 'e2e-password-8944';
+/**
+ * w8913 (S2b): the portal's admin, who holds every project (the tab bar, e2e/projects.spec.ts). No vault token, so the
+ * accounts list the meters and provider screenshots count on stays as it was; nothing else signs in as it.
+ */
+export const ADMIN = 'boss';
+export const ADMIN_PASSWORD = 'e2e-password-975';
 export const RELOADER_PASSWORD = 'e2e-password-680';
+/** w8925: a login of two projects on attacher's pool, for the All projects view (e2e/master.spec.ts). */
+export const JUGGLER = 'juggler';
+export const JUGGLER_PASSWORD = 'e2e-password-357';
+export const PROBE_LOGIN = 'probe-0e2e0e2e';
+export const PROBE_PASSWORD = 'e2e-password-929';
+export const OWNER_PROBE = 'probe-0e2e0e2f';
+export const OWNER_PROBE_PASSWORD = 'e2e-password-931';
 export const ATTACHER = 'attacher';
 export const ATTACHER_PASSWORD = 'e2e-password-814';
 const withProvider = process.env.E2E_PROVIDER === '1';
@@ -170,7 +198,7 @@ fs.writeFileSync(
       // Worker updates reach people's own orchestrators (docs/orchestrators.md; e2e/orchestrators.spec.ts).
       // Automatic compaction (w535) only when a test asks for it ("#ctx 950000"): the fake's context grows 5k a message.
       // It checks 200 ms after a turn's end, not 2 s: another test's turn ending meanwhile puts the check off again.
-      orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: true, compactAtTokens: 900_000, compactAtTurnUsd: 0, compactSettleMs: 200 },
+      orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: true, compactAtTokens: 900_000, compactAtTurnUsd: 0, compactSettleMs: 200, autoDispatch: 'shadow' },
       worker: { permissionMode: 'bypassPermissions', effort: 'low' },
       voice: { enabled: false, autoInstall: false, tts: false },
       // The live view (w1398, e2e/live.spec.ts): on here, with a stand-in game in the machine "pc" (server/testLiveGame.ts).
@@ -315,6 +343,14 @@ await auth.setUser(SCROLLER, SCROLLER_PASSWORD, { displayName: 'Scroll Tester', 
 await auth.setUser(REPLIER, REPLIER_PASSWORD, { displayName: 'Reply Tester', role: 'member' });
 await auth.setUser(RELOADER, RELOADER_PASSWORD, { displayName: 'Reload Tester', role: 'member' });
 await auth.setUser(ATTACHER, ATTACHER_PASSWORD, { displayName: 'Attach Tester', role: 'member' });
+// w8913: a second project in the registry, and a login that holds it alone (data/people.json).
+fs.writeFileSync(path.join(dataDir, 'projects.json'), JSON.stringify({ projects: [{ id: 'wingman', name: 'Wingman' }] }));
+await auth.setUser(OUTSIDER, OUTSIDER_PASSWORD, { displayName: 'Out Sider' }, { projects: { wingman: 'member' } });
+await auth.setUser(JUGGLER, JUGGLER_PASSWORD, { displayName: 'Many Projects', role: 'member' }, { projects: { 'final-factory': 'member', wingman: 'member' } });
+await auth.setUser(PROBE_LOGIN, PROBE_PASSWORD, { displayName: 'w8927 probe', role: 'member', probe: true }, { projects: { 'final-factory': 'member', wingman: 'member' } });
+await auth.setUser(OWNER_PROBE, OWNER_PROBE_PASSWORD, { displayName: 'w8939 owner probe', probe: true }, { portal: true, projects: { 'final-factory': 'owner', wingman: 'member' } });
+await auth.setUser(KEEPER, KEEPER_PASSWORD, { displayName: 'Wingman Keeper' }, { projects: { wingman: 'owner' } });
+await auth.setUser(ADMIN, ADMIN_PASSWORD, { displayName: 'Project Admin' }, { admin: true });
 fs.writeFileSync(path.join(base, 'teammate-key.txt'), auth.createApiKey('teammate-laptop', MATE));
 // FFBox's key for Max's escalations (docs/intake.md), scoped to POST /api/intake/ffbox (e2e/provider.spec.ts).
 if (withProvider) fs.writeFileSync(path.join(base, 'ffbox-key.txt'), auth.createApiKey('ffbox', undefined, 'ffbox'));
@@ -324,6 +360,8 @@ setQueryForTesting(fakeQuery() as never);
 
 const { internals } = await import('../server/index.ts');
 await pc.connect(internals.machines);
+// w8925: juggler's work runs on attacher's pool, so the vault keeps one token per earlier login (e2e/meters.spec.ts counts them).
+internals.agents.setPool(JUGGLER, ATTACHER, 'e2e');
 // A kept-alive connection is not closed under a request (w1758): Playwright's page.request and route.fetch keep their idle
 // sockets with no time limit (an http.Agent with keepAlive and no timeout, playwright-core), and this server closed an idle
 // one after Node's default 5 s, so a request sent on a socket just as it closed died with "read ECONNRESET" or "socket hang

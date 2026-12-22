@@ -5,9 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_CLEANUP, DEFAULT_WORKER_EFFORT, HOST_GUARD_DEFAULTS, DEFAULT_USAGE_POLL_MINUTES, LOOP_GUARD_RANGE, ROOT, VAULT_ENTRY_NAME, VAULT_PINNED_PREFIX, VOICE_DEFAULTS, DISPATCHER_POOL_PREFIX, POOL_PERSON, dispatcherPoolOf, machineActivityPause, machineCleanupSettings, machinePersonPlay, pinnedVaultEntry, type ClaudeAccount, type Config, type IntakeConfig } from './config.ts';
+import { coordinatorGeminiModel } from './modelPrefs.ts';
 import { SECRET_KEYS, maskSecret } from './secrets.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash, secretsDirOf, writeFfboxTokenHash } from './configMigration.ts';
-import { vaultContext } from './vault.ts';
+import { parseAgyPin, vaultContext } from './vault.ts';
 import { PROVIDER_TOKEN, tokenSha256 } from './providerProtocol.ts';
 import { USER_ID } from './identity.ts';
 import { writeFileDurable } from './durable.ts';
@@ -52,8 +53,13 @@ export const SETTABLE_KEYS = [
   'machines.cleanup.staleOutput',
   // How often every Claude account's plan usage is polled, here and by the machines' daemons (the endpoint rate-limits).
   'usagePollMinutes',
+  // w9491: the portal's cap on each Antigravity sign-in's weekly Gemini quota (server/agyCap.ts).
+  'agyCap.weeklyPercent',
+  'agyCap.staleMinutes',
   // The address machines and the outside watchdog reach this portal at (the Tailscale Funnel URL).
   'publicUrl',
+  // Optional LAN-only HTTPS address offered in the offline/reconnecting banner when publicUrl is unreachable (w9248).
+  'lanUrl',
   // The front door (docs/identity.md), the owner's only: believe a local proxy's X-Forwarded-For/-Proto (Tailscale Funnel),
   // and whether a member's login from a new browser waits for an owner's approval ("off" or "members").
   'trustProxy',
@@ -135,9 +141,11 @@ export const SETTABLE_KEYS = [
   'vault.pool.reserveSessionPercent',
   // The dispatcher token's stop line (w1109): its workers are asked to save and stop, and no new one starts on it.
   'vault.pool.dispatcherStopPercent',
-  // The near-reset rule (w1539): its window in hours before a token's weekly reset (0: off), and the burst floor in tokens.
+  // The near-reset rule (w1539): its window in hours before a token's weekly reset (0: off), and the burst floor in tokens;
+  // and the weighted quota score's soft offset in hours (w1659, restored w9194).
   'vault.pool.nearResetHours',
   'vault.pool.nearResetFloorTokens',
+  'vault.pool.resetOffsetHours',
   // A token's own weekly cap (w2785, docs/vault.md section 4): a map of vault entry name to percent, merged into the one set
   // ({ "vault-ben-3": 90 }; a name set to null drops its cap; null drops them all). At its cap a token is retired for all work.
   'vault.pool.weeklyCapPercent',
@@ -215,8 +223,6 @@ export const SETTABLE_KEYS = [
   'worker.earlyCompactPilotPercent',
   'worker.earlyCompactAtTokens',
   'worker.earlyCompactMidTurnTokens',
-  // The share of workers that write terse prose between tool calls (w1480, server/terseProse.ts).
-  'worker.terseProsePilotPercent',
   // The share of workers nudged to hand a long read/search chain to a subagent (w2014, server/readChain.ts).
   'worker.readChainPilotPercent',
   // The share of requests whose green PRs FF Factory merges itself, filing the report the worker left (w2045, server/mergeOnGreen.ts).
@@ -238,13 +244,19 @@ export const SETTABLE_KEYS = [
   // and how long after a turn on orchestrator.model they stay on it.
   'orchestrator.routineModel',
   'orchestrator.routineAfterMinutes',
+  // w8996: every coordinator on Gemini through the Antigravity CLI ("neon", "neon-xhigh", a gemini-* id, or "off"), and the
+  // vault sign-in they run on. The owners' only.
+  'orchestrator.gemini',
+  'orchestrator.agySignIn',
+  // w9223: deterministic server-side dispatch for routine mechanical decisions ("off", "shadow", "live").
+  'orchestrator.autoDispatch',
 ] as const;
 export type SettableKey = (typeof SETTABLE_KEYS)[number];
 
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -552,7 +564,8 @@ const TRUST_PROXY_ENFORCE =
 export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config, users?: readonly string[]): unknown {
   if (value === null || value === undefined) {
     // w5721: a reset to the default is a reset to enforce, so it takes the same lockout-pair check as "enforce".
-    if (key === 'machineLinkTailnet' && cfg?.trustProxy === false) throw new Error(TRUST_PROXY_ENFORCE);
+    // In cell mode (docs/multi-project.md §4.6), trustProxy is intentionally false and daemons connect through the hub.
+    if (key === 'machineLinkTailnet' && !cfg?.cellMode && cfg?.trustProxy === false) throw new Error(TRUST_PROXY_ENFORCE);
     return undefined;
   }
   switch (key) {
@@ -651,12 +664,17 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (typeof value !== 'string' || !/^https?:\/\/[^/\s]+\/?$/.test(value.trim())) throw new Error("publicUrl is the portal's base URL, e.g. https://<host>.<tailnet>.ts.net");
       return value.trim().replace(/\/+$/, '');
     }
+    case 'lanUrl': {
+      if (value === null || value === undefined || value === '') return undefined;
+      if (typeof value !== 'string' || !/^https?:\/\/[^/\s]+\/?$/.test(value.trim())) throw new Error("lanUrl is the portal's LAN base URL, e.g. https://192.168.1.10:18790 (or null to clear)");
+      return value.trim().replace(/\/+$/, '');
+    }
     case 'trustProxy': {
       if (value === true || value === 'true') return true;
       if (value === false || value === 'false') {
         // w5575: every daemon comes in through Tailscale Serve, a hop on this machine; with trustProxy off its X-Forwarded-For
         // is not believed, so under enforce each one is judged by that hop and refused.
-        if (cfg && (cfg.machineLinkTailnet === undefined || cfg.machineLinkTailnet === 'enforce')) throw new Error(TRUST_PROXY_ENFORCE);
+        if (cfg && !cfg.cellMode && (cfg.machineLinkTailnet === undefined || cfg.machineLinkTailnet === 'enforce')) throw new Error(TRUST_PROXY_ENFORCE);
         return false;
       }
       throw new Error("trustProxy is true (believe X-Forwarded-For/-Proto from a proxy on this machine, such as Tailscale Funnel) or false");
@@ -674,7 +692,7 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'machineLinkTailnet': {
       if (value === undefined || value === null) return undefined;
       if (value === 'off' || value === 'warn' || value === 'enforce') {
-        if (value === 'enforce' && cfg?.trustProxy === false) throw new Error(TRUST_PROXY_ENFORCE);
+        if (value === 'enforce' && !cfg?.cellMode && cfg?.trustProxy === false) throw new Error(TRUST_PROXY_ENFORCE);
         return value;
       }
       throw new Error('machineLinkTailnet is "warn" (log a daemon link from outside the tailnet, let it in), "enforce" (refuse it) or "off" (no check: the recovery switch); null puts back the default, "enforce"');
@@ -743,6 +761,16 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === false || value === 'false') return false;
       throw new Error("privacyGuards is true (workers get the privacy guard: no whole-desktop capture, no person's own files, no remote access; docs/privacy.md), false, or null for the default (on for every factory but Final Factory)");
     }
+    case 'agyCap.weeklyPercent': {
+      const n = Number(value);
+      if (!Number.isFinite(n) || n < 0 || n > 100) throw new Error('agyCap.weeklyPercent is the share (0 to 100) of each Antigravity sign-in’s weekly Gemini quota the portal may use; 100 turns the cap off (w9491)');
+      return n;
+    }
+    case 'agyCap.staleMinutes': {
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 10 || n > 720) throw new Error('agyCap.staleMinutes is a whole number of minutes from 10 to 720: a Gemini meter older than that counts as over the cap (w9491)');
+      return n;
+    }
     case 'usagePollMinutes': {
       const n = Number(value);
       if (!Number.isInteger(n) || n < 5 || n > 240) throw new Error('usagePollMinutes is a whole number of minutes from 5 to 240');
@@ -791,8 +819,9 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       return Object.keys(merged).length ? merged : undefined;
     }
     case 'vault.pool.nearResetHours':
-    case 'vault.pool.nearResetFloorTokens': {
-      // The near-reset rule (w1539): hours from 0 (off) to 168, and a whole number of tokens from 0 to 10.
+    case 'vault.pool.nearResetFloorTokens':
+    case 'vault.pool.resetOffsetHours': {
+      // The near-reset rule (w1539): hours from 0 (off) to 168, and a whole number of tokens from 0 to 10; the score's soft offset (w1659, restored w9194): hours from 0 (off) to 168.
       const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
       const why = poolSettingProblem(key.slice('vault.pool.'.length) as PoolConfigKey, n);
       if (why) throw new Error(why.replace('config vault.pool.', 'vault.pool.'));
@@ -828,7 +857,6 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'worker.compactPilotPercent':
     case 'worker.earlyCompactPilotPercent':
-    case 'worker.terseProsePilotPercent':
     case 'worker.readChainPilotPercent':
     case 'worker.mergeOnGreenPilotPercent':
     case 'worker.freshAfterMergePilotPercent': {
@@ -848,7 +876,23 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'orchestrator.routineModel': {
       const m = String(value).trim();
-      if (!/^(off|opus|sonnet|haiku|claude-[a-z0-9.-]{3,40})$/.test(m)) throw new Error('orchestrator.routineModel is a model ("claude-sonnet-5-5", "sonnet") or "off" (every coordinator turn on orchestrator.model)');
+      if (!/^(off|opus|sonnet|haiku|claude-[a-z0-9.-]{3,40})$/.test(m)) throw new Error('orchestrator.routineModel is a model ("sonnet", "opus", "haiku") or "off" (every coordinator turn on orchestrator.model)');
+      return m;
+    }
+    case 'orchestrator.gemini': {
+      const m = String(value).trim();
+      if (m !== 'off' && !coordinatorGeminiModel(m)) throw new Error('orchestrator.gemini is "neon" (gemini-4-neon), "neon-xhigh", a gemini-* model id, or "off" (every coordinator on orchestrator.model)');
+      return m;
+    }
+    case 'orchestrator.agySignIn': {
+      const n = String(value).trim();
+      // w9028: the forms claudeAccounts takes for a Claude pin, and w8996's bare entry name
+      if (!parseAgyPin(n)) throw new Error('orchestrator.agySignIn names a vault Antigravity sign-in as claudeAccounts names a Claude one: "vault:<entry name>" (e.g. "vault:agy-ben"), "pool:<login>" (the sign-in in that person\'s pool, e.g. "pool:ben"), or the bare entry name ("agy-ben")');
+      return n;
+    }
+    case 'orchestrator.autoDispatch': {
+      const m = String(value).trim();
+      if (m !== 'off' && m !== 'shadow' && m !== 'live') throw new Error('orchestrator.autoDispatch is "off", "shadow" (compute alongside the model and log agreements/disagreements) or "live" (execute routine mechanical dispatch in code), or null for the default');
       return m;
     }
     case 'orchestrator.routineAfterMinutes': {
@@ -1212,6 +1256,8 @@ export function setMachineAppConfigFields(file: string, cfg: Config, id: string,
 
 export function setAppConfig(file: string, cfg: Config, key: SettableKey, value: unknown, opts: { machine?: string; users?: readonly string[] } = {}): { before: unknown; after: unknown } {
   if (!SETTABLE_KEYS.includes(key)) throw new Error(`${key} cannot be changed by an agent; allowed: ${SETTABLE_KEYS.join(', ')}`);
+  // w8913 (docs/multi-project.md §3.1): a cell's publicUrl is the hub's to set, over /internal/project.
+  if (cfg.cellMode && (key === 'publicUrl' || key === 'lanUrl')) throw new Error(`${key} of a project cell is set by the hub (docs/multi-project.md §3.1)`);
   const perMachine = key === 'machines.githubFromVault' || key.startsWith('machines.activityPause.') || key.startsWith('machines.personPlay.') || (key.startsWith('machines.cleanup.') && key !== 'machines.cleanup.staleOutput');
   if (opts.machine !== undefined && (!perMachine || !MACHINE_KEY.test(opts.machine))) throw new Error(`machine is only for machines.githubFromVault, machines.activityPause.*, machines.personPlay.* and machines.cleanup.*, and is a machine id such as "m5"`);
   const v = normalizeSetting(key, value, cfg, opts.users);
@@ -1236,6 +1282,10 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'voice.ttsVoice') cfg.voice.ttsVoice = (v as string | undefined) ?? VOICE_DEFAULTS.ttsVoice;
   else if (key === 'hostGuard.devDriveVhdx') cfg.hostGuard.devDriveVhdx = (v as string | undefined) ?? '';
   else if (key === 'publicUrl') cfg.publicUrl = v as string | undefined;
+  else if (key === 'lanUrl') {
+    if (v === undefined) delete cfg.lanUrl;
+    else cfg.lanUrl = v as string;
+  }
   else if (key === 'trustProxy') cfg.trustProxy = v as boolean;
   else if (key === 'deviceApproval') cfg.deviceApproval = v as 'off' | 'members' | undefined;
   else if (key === 'ownerDeviceApproval') {
@@ -1353,7 +1403,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'machines.cleanup.staleOutput') cfg.machines = { ...cfg.machines, cleanup: { ...cfg.machines?.cleanup, staleOutput: v as Partial<StaleOutputSettings> | undefined } };
   else if (key === 'hostGuard.cleanup.ageRules') cfg.hostGuard.cleanup.ageRules = (v as { path: string; olderThanDays: number }[] | undefined) ?? [];
   else if (key === 'orchestrator.compactAtTokens') cfg.orchestrator = { ...cfg.orchestrator, compactAtTokens: v as number | undefined };
-  else if (key === 'worker.compactAtTokens' || key === 'worker.compactBeforeWaitTokens' || key === 'worker.compactPilotPercent' || key === 'worker.earlyCompactPilotPercent' || key === 'worker.earlyCompactAtTokens' || key === 'worker.earlyCompactMidTurnTokens' || key === 'worker.terseProsePilotPercent' || key === 'worker.readChainPilotPercent' || key === 'worker.freshAfterMergePilotPercent' || key === 'worker.mergeOnGreenPilotPercent') cfg.worker = { ...cfg.worker, [key.slice('worker.'.length)]: v as number | undefined };
+  else if (key === 'worker.compactAtTokens' || key === 'worker.compactBeforeWaitTokens' || key === 'worker.compactPilotPercent' || key === 'worker.earlyCompactPilotPercent' || key === 'worker.earlyCompactAtTokens' || key === 'worker.earlyCompactMidTurnTokens' || key === 'worker.readChainPilotPercent' || key === 'worker.freshAfterMergePilotPercent' || key === 'worker.mergeOnGreenPilotPercent') cfg.worker = { ...cfg.worker, [key.slice('worker.'.length)]: v as number | undefined };
   // Live: each worker's launch spec reads it when its session starts (agents.ts machineSandboxSpec, standing.ts).
   else if (key === 'worker.effort') cfg.worker = { ...cfg.worker, effort: (v as Config['worker']['effort'] | undefined) ?? DEFAULT_WORKER_EFFORT };
   else if (key === 'orchestrator.compactAtTurnUsd') cfg.orchestrator = { ...cfg.orchestrator, compactAtTurnUsd: v as number | undefined };
@@ -1368,6 +1418,14 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'orchestrator.quietChat') cfg.orchestrator = { ...cfg.orchestrator, quietChat: v as Record<string, boolean> | undefined };
   else if (key === 'orchestrator.routineModel') cfg.orchestrator = { ...cfg.orchestrator, routineModel: v as string | undefined };
   else if (key === 'orchestrator.routineAfterMinutes') cfg.orchestrator = { ...cfg.orchestrator, routineAfterMinutes: v as number | undefined };
+  // Live: each coordinator's next start reads them (Agents.orchestratorEnv), and one running on the other runtime is stopped
+  // between turns within 30 s (Agents.applyAccountConfig), its conversation kept.
+  else if (key === 'orchestrator.gemini') cfg.orchestrator = { ...cfg.orchestrator, gemini: v as string | undefined };
+  else if (key === 'orchestrator.agySignIn') cfg.orchestrator = { ...cfg.orchestrator, agySignIn: v as string | undefined };
+  else if (key === 'orchestrator.autoDispatch') cfg.orchestrator = { ...cfg.orchestrator, autoDispatch: v as 'off' | 'shadow' | 'live' | undefined };
+  // Live: every agy start and model pick reads it (server/agyCap.ts), and the cap's minute timer tells people of a change.
+  else if (key === 'agyCap.weeklyPercent') cfg.agyCap = { ...cfg.agyCap, weeklyPercent: v as number | undefined };
+  else if (key === 'agyCap.staleMinutes') cfg.agyCap = { ...cfg.agyCap, staleMinutes: v as number | undefined };
   else if (key === 'usagePollMinutes') cfg.usagePollMinutes = (v as number | undefined) ?? DEFAULT_USAGE_POLL_MINUTES;
   else if (key === 'hostGuard.cleanup.everyMinutes') cfg.hostGuard.cleanup.everyMinutes = (v as number | undefined) ?? DEFAULT_CLEANUP.everyMinutes;
   else if (key === 'hostGuard.cleanup.softFreeGB') cfg.hostGuard.cleanup.softFreeGB = (v as number | undefined) ?? DEFAULT_CLEANUP.softFreeGB;

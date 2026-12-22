@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fetchBytes, type AgentGitDeps } from './agentGit.ts';
 import { labelProblem, readProblem } from './agentNode.ts';
 import { isLink, openRegular, readRegularFile } from './fsLink.ts';
-import { PINNED_AGY, PINNED_GH, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGhPin.ts';
+import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGhPin.ts';
 
 /**
  * The uv and gh on a Windows worker root (w7004 step 2, docs/worker-install.md "The agent tools"): `<root>\tools\uv`
@@ -26,19 +26,21 @@ export interface AgentUvGhDeps extends Pick<AgentGitDeps, 'exec' | 'say' | 'plat
   arch?: string;
   /** Tests: the digest to expect instead of the pinned one. */
   sha256?: string;
+  /** The first wait before a held rename is tried again, in ms (each later wait one more of it); tests pass 0. Default 1000. */
+  retryMs?: number;
 }
 
 /** What one of the two tools is on Windows. */
 interface Spec {
   /** The folder's name in `<root>\tools`, and the stamp's (`<name>.json`). */
-  name: 'uv' | 'gh' | 'agy';
+  name: 'uv' | 'gh' | 'agy' | 'shellcheck' | 'gitleaks';
   label: string;
   pin: PinnedTool;
   /** The programs, relative to the folder: each is hashed into the stamp; the first says the version. */
   exes: string[];
   /** The version a `--version` line says, or undefined. */
   says: (stdout: string) => string | undefined;
-  /** Lays the unpacked archive out as `exes` name it, before anything is checked or run (agy: antigravity.exe to bin\agy.exe). */
+  /** Lays the unpacked archive out as `exes` name it, before anything is checked or run (agy: antigravity.exe to bin\agy.exe; shellcheck and gitleaks: their .exe into bin). */
   arrange?: (unpacked: string) => void;
   /** What the placed line says it is for. */
   use?: string;
@@ -62,6 +64,33 @@ const AGY: Spec = {
   },
   use: 'on agents\' PATH, w8014',
 };
+/**
+ * ShellCheck and gitleaks (w8987, `npm run prepush`'s two checks): each zip holds the program at its top (beside the licence and
+ * a readme), moved to bin\<name>.exe so PATH gets that folder and nothing else. `shellcheck --version` prints four lines, the
+ * second `version: 0.11.0`; `gitleaks --version` prints `gitleaks version 8.30.1`.
+ */
+const moveIntoBin = (u: string, name: string) => {
+  fs.mkdirSync(path.join(u, 'bin'), { recursive: true });
+  fs.renameSync(path.join(u, `${name}.exe`), path.join(u, 'bin', `${name}.exe`));
+};
+const SHELLCHECK: Spec = {
+  name: 'shellcheck',
+  label: 'Agent shellcheck',
+  pin: PINNED_SHELLCHECK,
+  exes: [path.join('bin', 'shellcheck.exe')],
+  says: (s) => /^version:\s*(\S+)/m.exec(s)?.[1],
+  arrange: (u) => moveIntoBin(u, 'shellcheck'),
+  use: "on agents' PATH, w8987",
+};
+const GITLEAKS: Spec = {
+  name: 'gitleaks',
+  label: 'Agent gitleaks',
+  pin: PINNED_GITLEAKS,
+  exes: [path.join('bin', 'gitleaks.exe')],
+  says: (s) => /^gitleaks version (\S+)/.exec(s.trim())?.[1],
+  arrange: (u) => moveIntoBin(u, 'gitleaks'),
+  use: "on agents' PATH, w8987",
+};
 
 export const agentUvDir = (root: string) => path.join(root, 'tools', 'uv');
 export const agentGhDir = (root: string) => path.join(root, 'tools', 'gh');
@@ -69,6 +98,10 @@ export const agentUvStamp = (root: string) => path.join(root, 'tools', 'uv.json'
 export const agentGhStamp = (root: string) => path.join(root, 'tools', 'gh.json');
 export const agentAgyDir = (root: string) => path.join(root, 'tools', 'agy');
 export const agentAgyStamp = (root: string) => path.join(root, 'tools', 'agy.json');
+export const agentShellcheckDir = (root: string) => path.join(root, 'tools', 'shellcheck');
+export const agentShellcheckStamp = (root: string) => path.join(root, 'tools', 'shellcheck.json');
+export const agentGitleaksDir = (root: string) => path.join(root, 'tools', 'gitleaks');
+export const agentGitleaksStamp = (root: string) => path.join(root, 'tools', 'gitleaks.json');
 
 /** What a placement leaves: where the tool is, and whether this run put it there. */
 export type AgentUvGhResult = { dir: string; status: 'current' | 'installed' };
@@ -197,6 +230,27 @@ export function rmInside(base: string, target: string, opts: fs.RmOptions = { re
     throw new Error(`refused to remove ${JSON.stringify(target)}: not an absolute path inside ${JSON.stringify(base)}`);
   }
   fs.rmSync(target, opts);
+}
+
+/** The error codes Windows gives a rename of a folder while a file in it is held open (a scanner, an indexer, a program still running). */
+const HELD = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+/**
+ * fs.renameSync, tried again on a held folder (w9875): Windows refuses to rename a folder while any file under it is open
+ * without delete sharing, and a virus scanner opens a program just written or just run (the unpacked one ran `--version` a
+ * moment before) for a while. Six tries, waiting `retryMs`, then twice, three times it, and so on (15 s at the default); the
+ * last error is thrown. Any other error is thrown at once.
+ */
+export async function renameHeld(from: string, to: string, retryMs = 1000, tries = 6): Promise<void> {
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (e) {
+      if (i >= tries - 1 || !HELD.has((e as NodeJS.ErrnoException).code ?? '')) throw e;
+      await new Promise((res) => setTimeout(res, retryMs * (i + 1)));
+    }
+  }
 }
 
 /** A stage or a put-aside copy this old is a crashed run's (w7041 review N2, N3), never one in flight. */
@@ -362,16 +416,39 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
     if (fs.existsSync(dir)) {
       old = path.join(tools, `${s.name}.old-${run}`);
       try {
-        fs.renameSync(dir, old);
+        await renameHeld(dir, old, d.retryMs);
       } catch (e) {
         d.say(`${s.label}: the ${s.name} at ${dir} is in use (${(e as NodeJS.ErrnoException).code}); it stays until the next rollout.`);
         fs.rmSync(stage, { recursive: true, force: true });
         return undefined;
       }
     }
-    fs.renameSync(unpacked, dir);
+    try {
+      await renameHeld(unpacked, dir, d.retryMs);
+    } catch (e) {
+      // w9875 (BEAST's gitleaks, LothDesktop's gh): the unpacked folder stayed held through every try, which refuses a rename
+      // of the folder but not a read of its files, so they are copied into place instead; the stamp below hashes the copy. A
+      // copy that fails leaves nothing half there: the catch below puts the old copy back.
+      const code = (e as NodeJS.ErrnoException).code ?? '';
+      if (!HELD.has(code)) throw e;
+      try {
+        fs.cpSync(unpacked, dir, { recursive: true, errorOnExist: true, force: false, verbatimSymlinks: true });
+      } catch (c) {
+        try {
+          rmInside(tools, dir);
+        } catch {
+          // left for the next run, which finds an unstamped copy and replaces it
+        }
+        throw new Error(`${(e as Error).message}; copying it into place instead failed too: ${(c as Error).message}`);
+      }
+      d.say(`${s.label}: ${unpacked} was still held (${code}) after every try to move it, so its files were copied to ${dir} instead.`);
+    }
     fs.writeFileSync(stampFile, `${JSON.stringify({ version: s.pin.version, archive: want, tree: true, files: tree(dir).files } satisfies Stamp)}\n`);
-    fs.rmSync(stage, { recursive: true, force: true });
+    try {
+      fs.rmSync(stage, { recursive: true, force: true });
+    } catch {
+      // a stage still held stays for tidyLeftovers: the new copy is in place and stamped (w9875)
+    }
     // w8273: the new copy is in place and stamped. On Windows a program still running from the copy put aside (an agent's
     // agy.exe, measured on LothDesktop) lets its folder be renamed but not its file removed (EPERM), so a removal that fails
     // here is no failure of the install: the copy stays aside, and tidyLeftovers removes it on a later run once nothing holds it.
@@ -419,6 +496,12 @@ export const ensureAgentGh = (root: string, d: AgentUvGhDeps): Promise<AgentUvGh
 /** Put Google's pinned Antigravity CLI at `<root>\tools\agy` (bin\agy.exe), unless it is there already (w8014). Windows only; never throws. */
 export const ensureAgentAgy = (root: string, d: AgentUvGhDeps): Promise<AgentUvGhResult | undefined> => ensure(root, d, AGY);
 
+/** Put the pinned ShellCheck at `<root>\tools\shellcheck` (bin\shellcheck.exe), unless it is there already (w8987). Windows only; never throws. */
+export const ensureAgentShellcheck = (root: string, d: AgentUvGhDeps): Promise<AgentUvGhResult | undefined> => ensure(root, d, SHELLCHECK);
+
+/** Put the pinned gitleaks at `<root>\tools\gitleaks` (bin\gitleaks.exe), unless it is there already (w8987). Windows only; never throws. */
+export const ensureAgentGitleaks = (root: string, d: AgentUvGhDeps): Promise<AgentUvGhResult | undefined> => ensure(root, d, GITLEAKS);
+
 /**
  * Whether the uv at `<root>\tools\uv` is the pinned one right now, for the daemon to run it (w7004 step 3b, machine/sharedCaches.ts
  * pinnedUv): the stamp check `ensure` starts from, with the archive digest it would compute (`arch` is process.arch by
@@ -444,3 +527,9 @@ function ready(spec: Spec, dir: string, stamp: string, arch: string): { ok: bool
 
 /** The same for the agy at `<root>\tools\agy` (w8014, machine/sharedCaches.ts pinnedAgy). Never throws. */
 export const pinnedAgyReady = (root: string, arch: string = process.arch): { ok: boolean; why: string } => ready(AGY, agentAgyDir(root), agentAgyStamp(root), arch);
+
+/** The same for the shellcheck at `<root>\tools\shellcheck` (w8987, machine/sharedCaches.ts pinnedShellcheck). Never throws. */
+export const pinnedShellcheckReady = (root: string, arch: string = process.arch): { ok: boolean; why: string } => ready(SHELLCHECK, agentShellcheckDir(root), agentShellcheckStamp(root), arch);
+
+/** The same for the gitleaks at `<root>\tools\gitleaks` (w8987, machine/sharedCaches.ts pinnedGitleaks). Never throws. */
+export const pinnedGitleaksReady = (root: string, arch: string = process.arch): { ok: boolean; why: string } => ready(GITLEAKS, agentGitleaksDir(root), agentGitleaksStamp(root), arch);

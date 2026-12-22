@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { gitExecFile } from './safeGit.ts';
+import { guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
 import { hasLocalWork, neverDelete, norm, removeRenamed, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
 
 /**
@@ -28,6 +29,8 @@ import { hasLocalWork, neverDelete, norm, removeRenamed, touchedSince, within, t
 export const OWN_LEFTOVER_DEFAULTS = {
   /** A slot goes once nothing in it changed for this long (a fill or a running player's lease refresh touches it). */
   slotUntouchedHours: 24,
+  /** w9569: on a low/asked pass (when running processes are checked), an unleased idle slot goes after this settle time. */
+  slotLowUntouchedMinutes: 15,
   /** player_slots.py's DEFAULT_MAX_AGE_H: an older lease no longer holds its slot. */
   leaseMaxAgeHours: 12,
   /** A worktree goes once unused (its git state, top-level entries, Library, Temp, Logs) for this long. */
@@ -181,10 +184,25 @@ export function playerSlotRoots(o: { platform: string; home: string; workerRoot?
   });
 }
 
-/** The slots in `roots` that nobody holds and nothing touched for a day, and leftovers of a removal that failed. */
-export async function planPlayerSlots(o: { roots: string[]; guard: CleanupGuard; host: string; alive: (pid: number) => boolean; now?: number; untouchedHours?: number; leaseMaxAgeHours?: number }): Promise<OwnLeftoverPlan> {
+/** The slots in `roots` that nobody holds and nothing touched for the untouched window, and leftovers of a removal that failed. */
+export async function planPlayerSlots(o: {
+  roots: string[];
+  guard: CleanupGuard;
+  host: string;
+  alive: (pid: number) => boolean;
+  now?: number;
+  untouchedHours?: number;
+  lowUntouchedMinutes?: number;
+  leaseMaxAgeHours?: number;
+  /** w9569: when true (low/asked pass) and `procs` is provided, use `lowUntouchedMinutes` (15 min) instead of 24 h. */
+  low?: boolean;
+  procs?: string[];
+}): Promise<OwnLeftoverPlan> {
   const now = o.now ?? Date.now();
   const untouched = o.untouchedHours ?? OWN_LEFTOVER_DEFAULTS.slotUntouchedHours;
+  const lowMinutes = o.lowUntouchedMinutes ?? OWN_LEFTOVER_DEFAULTS.slotLowUntouchedMinutes;
+  const useLow = !!o.low && !!o.procs;
+  const cut = useLow ? now - lowMinutes * 60_000 : now - untouched * HOUR;
   const maxAgeHours = o.leaseMaxAgeHours ?? OWN_LEFTOVER_DEFAULTS.leaseMaxAgeHours;
   const plan: OwnLeftoverPlan = { items: [], listed: [] };
   for (const root of o.roots) {
@@ -208,13 +226,22 @@ export async function planPlayerSlots(o: { roots: string[]; guard: CleanupGuard;
         }
       }
       if (leases.some((l) => leaseLive(l, { host: o.host, now, maxAgeHours, alive: o.alive }))) continue;
+      // w9569: respect an active slot fill (slot.json "filling", matching judgePlayerSlot) and any process naming the slot.
+      try {
+        const marker = JSON.parse(await fs.promises.readFile(path.join(p, 'slot.json'), 'utf8')) as { state?: string; filled?: number };
+        if (marker?.state === 'filling' && now - Number(marker.filled) * 1000 < maxAgeHours * HOUR) continue;
+      } catch {
+        // no slot.json or unreadable
+      }
+      if (o.procs?.some((c) => mentions(c, p))) continue;
       const no = neverDelete(p, o.guard);
       if (no) {
         plan.listed.push({ path: p, why: `a player slot nobody holds, kept: ${no}` });
         continue;
       }
-      if (await touchedSince(p, now - untouched * HOUR)) continue;
-      plan.items.push({ path: p, rule: 'player-slot', why: `a player slot nobody holds (no live lease), untouched for ${untouched} h; the next launch fills it again` });
+      if (await touchedSince(p, cut)) continue;
+      const ageWhy = useLow ? `${lowMinutes} min (the disk is low)` : `${untouched} h`;
+      plan.items.push({ path: p, rule: 'player-slot', why: `a player slot nobody holds (no live lease), untouched for ${ageWhy}; the next launch fills it again` });
     }
   }
   return plan;
@@ -380,7 +407,7 @@ export const projectVersionOf = (text: string) => /m_EditorVersion:\s*(\S+)/.exe
  * version is kept too), and every Unity project up to three folders under `recentRoots` opened within `recentDays`
  * (a person's own project).
  */
-export async function unityVersionsInUse(o: { projects: string[]; clones: string[]; recentRoots: string[]; recentDays?: number; now?: number; git?: GitRunner }): Promise<Set<string>> {
+export async function unityVersionsInUse(o: { projects: string[]; clones: string[]; recentRoots: string[]; recentDays?: number; now?: number; git?: GitRunner; walk?: { late: boolean } }): Promise<Set<string>> {
   const out = new Set<string>();
   const git = o.git ?? runGit;
   const add = (t: string | undefined) => {
@@ -396,6 +423,7 @@ export async function unityVersionsInUse(o: { projects: string[]; clones: string
   const recent = (o.recentDays ?? OWN_LEFTOVER_DEFAULTS.recentProjectDays) * DAY;
   const skip = /^(\.|node_modules$|appdata$|library$|temp$|logs$|packages$|assets$)/i;
   const visit = async (dir: string, left: number) => {
+    if (guardedMediaFolder(dir, roots)) return;
     const pv = path.join(dir, 'ProjectSettings', 'ProjectVersion.txt');
     if (fs.existsSync(pv)) {
       let newest = Math.max(await mtime(path.join(dir, 'Library')), await mtime(path.join(dir, 'Temp')), await mtime(path.join(dir, 'Logs')), await mtime(path.join(dir, 'UserSettings')));
@@ -404,9 +432,10 @@ export async function unityVersionsInUse(o: { projects: string[]; clones: string
       return;
     }
     if (left <= 0) return;
-    for (const e of await children(dir)) if (e.isDirectory() && !skip.test(e.name)) await visit(path.join(dir, e.name), left - 1);
+    for (const e of await homeWalkEntries(dir, { roots, onLate: () => o.walk && (o.walk.late = true) })) if (e.isDirectory() && !skip.test(e.name)) await visit(path.join(dir, e.name), left - 1);
   };
-  for (const r of new Set(o.recentRoots)) await visit(r, 3);
+  const roots = [...new Set(o.recentRoots)];
+  for (const r of roots) await visit(r, 3);
   return out;
 }
 
@@ -487,16 +516,24 @@ export interface OwnLeftoverInputs {
   now?: number;
   git?: GitRunner;
   localWork?: (dir: string) => Promise<boolean>;
+  /** w9569: low/asked pass: empty idle player slots after slotLowUntouchedMinutes (15 min) once no process uses them. */
+  low?: boolean;
+  /** w9569: hourly non-low pass: only check idle player slots (skipping worktree/editor walks). */
+  slotsOnly?: boolean;
 }
 
 /** Everything this module would remove now, and what it saw and kept. Reads only. */
 export async function planOwnLeftovers(i: OwnLeftoverInputs): Promise<OwnLeftoverPlan & { prune: string[] }> {
-  const slots = await planPlayerSlots({ roots: i.slotRoots, guard: i.guard, host: i.host, alive: i.alive, now: i.now });
-  if (!i.procs) return { ...slots, prune: [] };
+  const slots = await planPlayerSlots({ roots: i.slotRoots, guard: i.guard, host: i.host, alive: i.alive, now: i.now, low: i.low, procs: i.procs });
+  if (i.slotsOnly || !i.procs) return { ...slots, prune: [] };
   const trees = await planWorktrees({ clones: i.clones, sandboxes: i.sandboxes, busy: i.busy, relax: i.relax, guard: i.guard, procs: i.procs, now: i.now, git: i.git, localWork: i.localWork });
-  const keep = i.homeOffLimits ? new Set<string>() : await unityVersionsInUse({ projects: i.sandboxes, clones: i.clones, recentRoots: [i.home], now: i.now, git: i.git });
-  // An empty keep set plans nothing (planUnityEditors): with the home folder off limits no editor goes.
-  const editors = await planUnityEditors({ editorDirs: i.homeOffLimits ? [] : i.editorDirs, keep, procs: i.procs, guard: i.guard });
+  const walk = { late: false };
+  const keep = i.homeOffLimits ? new Set<string>() : await unityVersionsInUse({ projects: i.sandboxes, clones: i.clones, recentRoots: [i.home], now: i.now, git: i.git, walk });
+  // An empty keep set plans nothing (planUnityEditors): with the home folder off limits no editor goes. w8616: nor when a
+  // folder of the home walk went unread for want of time: a person's project in it would not be in `keep`.
+  const editors = walk.late
+    ? { items: [], listed: [{ path: i.home, why: 'Unity editors: none planned, a folder of the home folder did not answer in time, so what its projects use is not known (w8616)' }] }
+    : await planUnityEditors({ editorDirs: i.homeOffLimits ? [] : i.editorDirs, keep, procs: i.procs, guard: i.guard });
   return {
     items: [...slots.items, ...trees.items, ...editors.items],
     listed: [...slots.listed, ...trees.listed, ...editors.listed],
@@ -524,12 +561,13 @@ export async function runOwnLeftovers(plan: OwnLeftoverPlan & { prune?: string[]
 }
 
 /** The recheck the daemon uses: an item's own rule again, right before it goes. */
-export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' | 'alive'> & { procs: () => Promise<string[]>; clock?: () => number }) {
+export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' | 'alive' | 'low'> & { procs: () => Promise<string[]>; clock?: () => number }) {
   return async (it: OwnLeftoverItem): Promise<string | undefined> => {
     const now = i.clock?.() ?? Date.now();
     if (it.rule === 'leftover') return undefined;
     if (it.rule === 'player-slot') {
-      const again = await planPlayerSlots({ roots: [path.dirname(it.path)], guard: i.guard, host: i.host, alive: i.alive, now });
+      const procs = await i.procs().catch(() => undefined);
+      const again = await planPlayerSlots({ roots: [path.dirname(it.path)], guard: i.guard, host: i.host, alive: i.alive, now, low: i.low, procs });
       return again.items.some((x) => norm(x.path) === norm(it.path)) ? undefined : 'held or used since it was planned';
     }
     const procs = await i.procs().catch(() => undefined);

@@ -46,6 +46,11 @@ updater (the update over the daemon's link, `ops_worker machine_update`), CI scr
   next update and a new machine gets it at install. It is never left as a hand fix on that machine (a command over ssh, a
   file edited in place, a registry key or service setting set by hand) or a setting only that machine has. When a hand fix
   was needed to get a machine working now, the same PR or a handed-up follow-up builds it in.
+- **A machine's operating-system settings change only on its owner's explicit OK** (lothsahn, 2026-12-17, w9529: "Please
+  don't change system settings without asking."), even when a brief calls the change safe or allowed: registry values,
+  scheduled tasks and services, system config, dump/WER and power settings, and an installer or update step that would set
+  one (#2292 did, under w9489). The worker asks with what it is, why, its recommendation and how to undo it. FF Factory's own
+  files in its install folder are not system settings.
 
 A PR for any of these carries a `## Platforms` section: one line per OS (built and tested; built, tested by CI only; or left
 out, with the missing capability and its evidence), the rollout's stages ending "on for every worker", and, for a fix found
@@ -251,7 +256,9 @@ later, the supervisor ends it again, and if it is still there leaves it behind a
 supervisor first, by `logs\daemon-restart-request.json`, with no Task Scheduler or WMI. `machine_daemon start` says when the
 task was already running, so the start changed nothing. Details: [machines.md](machines.md), "A daemon stuck mid-exit". A root install the portal sees offline 10 minutes while ssh reaches it gets a `machine_daemon restart` from the portal (warn-only for now: [machines.md](machines.md), "The offline backstop").
 
-**A machine that comes back by itself reboots itself when its daemon stays stuck** (w6792): when the recovery above
+**A machine that opted in and comes back by itself reboots itself when its daemon stays stuck** (w6792; opt-in since
+w8513, off everywhere by default: only a machine whose daemon folder holds a file `supervisor-may-reboot` does this, and
+no install writes it): when the recovery above
 brings back no working daemon (one linked to the portal, `logs\daemon-alive.json`) within 15 minutes, the supervisor logs
 `self-reboot: rebooting now, reason: ...` in supervisor.log and runs `shutdown /r /f /t 0` (with `NtShutdownSystem` as
 the fallback); after the reboot the machine's panel shows when and why. Only a machine with automatic logon to the
@@ -520,7 +527,26 @@ reach its port 22 (desktop-coosego) can now be updated, restarted and unloaded a
    commit, the job moves the new code to `app.failed` and `app.old` back to `app`, restarts the daemon (its agents run on)
    and waits up to 3 minutes, restarting once after one, for the portal to see the old commit online. A job a reboot cut off
    starts again at logon and only checks and puts back. The job is the watcher outside the daemon's process that the
-   request asked for.
+   request asked for. A portal that refuses the daemon as a project's cell (403 "not from the hub": its daemon.json
+   `portalUrl` names the cell, not `<hub>/p/<project>`) ends the wait at once and nothing is put back: the old code would
+   be refused the same way, and the report says which `portalUrl` to set (w8913, docs/multi-project.md §4.6).
+5a. **A sleeping laptop is deferred, not rolled back** (w9199, `scripts/worker/sleepAware.ts`). On 2026-12-14 m5, a
+   MacBook on battery in Maintenance Sleep (awake a few seconds about every 15 min; caffeinate's PreventSystemSleep does
+   not hold on battery), rolled back two updates whose new daemon had started and connected: the waits counted 680 to
+   1037 s of sleep at a time as a silent daemon. Now, on every OS (the waits are the same TypeScript on macOS, Windows and
+   Linux):
+   - **Before it starts**, a Mac on battery (`pmset -g batt`) that slept in the last 30 min (`sysctl kern.sleeptime`) changes nothing and reports **"machine
+     asleep on battery, update deferred"**.
+   - **The waits count awake time only**: the installer's wait for the new daemon (5 min of log silence, 40 min at most)
+     and the job's put-back wait read a clock that leaves out every gap where a 5 s timer fired over 30 s late (the
+     machine slept or the process was frozen).
+   - **A wait that saw sleep** ends after 45 min of wall time (under the portal's 90 min wait for the report): when the
+     new daemon wrote a start of its own since the install (and is not crash-looping), the job reports **deferred**, the
+     new code stays and nothing is put back. When it never started, the code before is put back as for any failure.
+   - The report carries `deferred: 'asleep'`; the portal's rollout marks the machine **pending** ("asleep: its update job
+     deferred ..."), not failed, sends the update again 15 min later (`ROLLOUT_LIMITS.asleepRetryMs`), and counts it
+     current once its daemon says hello on the new commit.
+   A daemon that crashes, never starts, or stays unseen for the whole wait while awake is still put back.
 6. **The report**: `<daemon>/update/result.json`, sent by the daemon that runs afterwards (`self_update_report`, the new one
    or the old one put back); then the job's task or LaunchAgent is removed. The report carries the installer's lines
    (`Before:`, `After:`, any `~ key: before -> after`), never a credential (any `ffm_` token is cut to its machine id).
@@ -900,7 +926,8 @@ same steps, so a re-run of either updates what is there.
 | git-lfs (w6924) | git-lfs's static release build of `GIT_LFS.version` (`server/gitLfsPin.ts`, 3.8.1 today), checked against the SHA-256 pinned in tools.sh for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/git-lfs-<version>` (given back by the read fence, `daemonReads.ts` `FENCE_READ_ALLOW`), stamped the same way, its archive kept in `<root>/daemon/git-lfs-package`. That folder goes first on the installer's PATH and on the daemon's (the LaunchAgent's or unit's PATH, on a fresh install and on every update, `unixTools.ts` `pathWithFirst`), so the daemon and its agents run it when git asks for `git-lfs`. Without it, the computer's own, offered through Homebrew on a Mac, else named as missing. |
 | uv, with uvx (w7004) | astral-sh's release build of `PINNED_UV.version` (`server/uvGhPin.ts`, 0.13.10 today), checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each), unpacked at `<root>/daemon/uv-<version>` (`uv` and `uvx`), given back to reads by the read fence (`daemonReads.ts` `FENCE_READ_ALLOW`, w7004 step 3a) so the agents can run it, stamped the same way, its archive kept in `<root>/daemon/uv-package`. **The daemon runs it, and its folder is first on agents' PATH after the node** (w7004 step 3b: the Unity MCP's uvx, the cache warm-up, the prune and the agents' own `uv`, once both programs are files; see step 8a). |
 | gh (w7004) | GitHub's release build of `PINNED_GH.version` (`server/uvGhPin.ts`, 2.106.0 today), checked the same way for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/gh-<version>` (`bin/gh`), given back to reads the same way, kept in `<root>/daemon/gh-package`. **The daemon runs it, and its folder is on agents' PATH after the uv's** (w7004 step 4: the gh-app shim, `ff-pr`, agents' shells and the daemon's own gh, once `bin/gh` is a file; see step 8a). |
-| Antigravity CLI, `agy` (w8014) | Google's release build of `PINNED_AGY.version` (`server/uvGhPin.ts`, 1.5.23 today; github.com/google-antigravity/antigravity-cli), checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each, digests from GitHub's own asset digests), unpacked at `<root>/daemon/agy-<version>` with the archive's one program, `antigravity`, moved to `bin/agy` (the name Google's own install.sh gives it), given back to reads by the read fence, kept in `<root>/daemon/agy-package`. **Its folder is on agents' PATH after the gh's** (`pinnedAgy`, logged `agy: the pinned Antigravity CLI 1.5.23 at <path> (w8014)` once per daemon start); the daemon never runs it and no agent is routed to it. Windows: `<root>\tools\agy\bin\agy.exe`, placed and stamped as the gh (step 8a). The CLI updates itself in the background where it can write its own file; each install and update puts the pinned one back. Its sign-in and settings live in the user's `~/.gemini` (`antigravity-cli/`), not in the root. |
+| Antigravity CLI, `agy` (w8014, w9251) | Google's release build of `PINNED_AGY.version` (`server/uvGhPin.ts`, 1.5.30 today; github.com/google-antigravity/antigravity-cli), checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each, digests from GitHub's own asset digests), unpacked at `<root>/daemon/agy-<version>` with the archive's one program, `antigravity`, moved to `bin/agy` (the name Google's own install.sh gives it), given back to reads by the read fence, kept in `<root>/daemon/agy-package`. **Its folder is on agents' PATH after the gh's** (`pinnedAgy`, logged `agy: the pinned Antigravity CLI 1.5.30 at <path> (w8014)` once per daemon start); the daemon never runs it and no agent is routed to it. Windows: `<root>\tools\agy\bin\agy.exe`, placed and stamped as the gh (step 8a). The CLI updates itself in the background where it can write its own file; each install and update puts the pinned one back. Its sign-in and settings live in the user's `~/.gemini` (`antigravity-cli/`), not in the root. |
+| ShellCheck and gitleaks (w8987) | The two checks `npm run prepush` runs (`scripts/prepush.ts` printed SKIPPED for each on a machine without it). ShellCheck's release build of `PINNED_SHELLCHECK.version` (0.11.0 today, the version CI's vm-scripts lint job runs, so it moves with CI's; github.com/koalaman/shellcheck) and gitleaks' of `PINNED_GITLEAKS.version` (8.30.1 today; github.com/gitleaks/gitleaks), both in `server/uvGhPin.ts`, checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each on a Mac and Linux, a zip on Windows; ShellCheck's from GitHub's own asset digests, gitleaks' from its `checksums.txt`; ShellCheck's `.tar.xz` is not used so the installer needs no xz), unpacked at `<root>/daemon/shellcheck-<version>` and `<root>/daemon/gitleaks-<version>` with just the program moved to `bin/shellcheck` and `bin/gitleaks` (the rest of the archive stays beside `bin`, so PATH gets nothing else), given back to reads by the read fence, kept in `<root>/daemon/shellcheck-package` and `gitleaks-package`. **Their folders are on agents' PATH after the agy's** (`pinnedShellcheck`, `pinnedGitleaks`, each logged once per daemon start); the daemon never runs them. Windows: `<root>\tools\shellcheck\bin\shellcheck.exe` and `<root>\tools\gitleaks\bin\gitleaks.exe`, placed and stamped as the gh (step 8a). Windows on Arm has no pinned build of either (none is placed, as for gh). |
 | rustup and Rust (w7004) | rustup 1.29.3 (`server/rustPin.ts`) and the one toolchain 1.94.0 (minimal profile, clippy and rustfmt), on every machine whether it has a rust slot or not. rustup-init is checked against the SHA-256 pinned in tools.sh for each of the four, put at `<root>/daemon/rust-1.94.0/bin/rustup` (never run in its installer mode, which would write the user's `~/.profile`, `~/.cargo` and `~/.rustup`), and run from there with `RUSTUP_HOME` and `CARGO_HOME` inside the stage and `RUSTUP_TOOLCHAIN` unset: `toolchain install 1.94.0 --profile minimal -c clippy -c rustfmt --no-self-update`, then `default 1.94.0`; the stage's `cargo`, `rustup/downloads` and `rustup/tmp` are removed, and its `rustc` and `cargo` must say 1.94.0 before the swap. Stamped `.ff-pinned` with the rustup's SHA. Since w7183 its toolchain `bin` is first on every agent's PATH (see 8c); the baseline's `rustc` and `cargo` lines probe its toolchain `bin` once it is placed, so the drift check covers them. A failure prints `WARNING: Pinned Rust:` and changes nothing else. `FF_TOOLS_RUSTUP_BASE` overrides the download folder in tests. |
 | The agents' python (w7004 step 6) | A copy of its own of `DAEMON_PYTHON.version` (3.13.17 today), installed by the pinned uv (`uv python install <version> --no-bin`), which checks the build against the SHA-256 uv 0.13.10 carries for it (`HashMismatch` otherwise), in a stage of this run's own with uv's install, cache and temp folders inside it, `UV_NO_CONFIG=1`, `UV_PYTHON_DOWNLOADS=manual` and no other `UV_` or `PYTHON` setting of the computer; then `bin/python3 -I` must import ssl and sqlite3 and say that version, and the copy is marked `.ff-pinned` (after a re-pin the older copy is marked `.ff-retired` and removed by an update `FF_AGENT_PYTHON_GRACE`, 7 days, later, since agents run it from their own PATH, which `ps` does not show; a grace that is not a number counts as 7 days, a mark in the future as now, and the current copy's own mark is cleared, w7119 review) and moved to `<root>/daemon/agent-python-<version>` (`AGENT_PYTHON_FOLDER`, given back to reads by the read fence). Apart from the daemon's own python above, so nothing an agent does to it reaches the daemon. **Its `bin` goes on agents' PATH after the gh's, and the python shim looks there first** (once `bin/python3` is a file). Warn-only: `WARNING: Agents' python:` and nothing changes. |
 | Claude Code | **Agents run the Agent SDK's own claude** (w7004 step 5, every OS): `@anthropic-ai/claude-agent-sdk-<os>-<arch>`, which package-lock.json fixes by version and hash and the install's and every update's `npm ci` place in the daemon's code folder (`PINNED_TOOLS` claude, 2.1.323 today, kept equal to the SDK's `claudeCodeVersion` by a test). The daemon decides once per start and logs `claude: agents run the pinned claude <version> at <path> (w7004)`; the Low copy, the usage probe and the baseline's `claude` are the same one, and every agent gets `DISABLE_AUTOUPDATER=1`. The computer's own (`daemon.json` `claude`, probed at install; offered from `claude.ai/install.sh`, else named as missing) is used only when that binary is missing or `pinnedClaude` is `off`, and for the logins and the plugin install. w7462: that binary's folder also goes on the agents' PATH front, ahead of the profile's npm and `~/.local/bin` folders (which stay), so a plain `claude` in an agent's shell is the pinned one; only when the folder holds claude and its package's README.md, LICENSE.md and package.json, else PATH stays as it was. Logged `claude: a plain \`claude\` in agents' shells is the pinned one, <folder> ...` or `claude: agents' PATH left as it was for claude: <why> (w7462)`. |
@@ -1086,7 +1113,7 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    `WARNING: worker integrity: unity-slot status at Low fails (exit N: ...)`. Its environment is the daemon's bare one,
    so on a machine whose agents reach the slots through the daemon's calls the answer can be "no slot arbiter ... missing
    or stale": that still exits 0 and proves node runs.
-8a. Windows: puts the pinned uv 0.13.10 (`uv.exe`, `uvx.exe`) at `<root>\tools\uv`, gh 2.106.0 at `<root>\tools\gh` and Google's Antigravity CLI 1.5.23 at `<root>\tools\agy` (`bin\agy.exe`, the zip's `antigravity.exe` renamed, stamp `tools\agy.json`; w8014)
+8a. Windows: puts the pinned uv 0.13.10 (`uv.exe`, `uvx.exe`) at `<root>\tools\uv`, gh 2.106.0 at `<root>\tools\gh` and Google's Antigravity CLI 1.5.30 at `<root>\tools\agy` (`bin\agy.exe`, the zip's `antigravity.exe` renamed, stamp `tools\agy.json`; w8014, w9251)
    (`bin\gh.exe`, as its zip lays it out) (w7004 step 2, `server/agentUvGh.ts`, pins in `server/uvGhPin.ts`), each from the
    publisher's release zip checked against its pinned SHA-256, unpacked with Windows' `tar.exe` into a stage of this run's
    own (`<name>-<version>.part-<time>`; stages and put-aside `.old-<time>` copies an hour old are removed), run once (`--version` must say the pinned version) and swapped in, with a stamp
@@ -1110,6 +1137,10 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    uv or none>`; a copy placed later (an update) is used from the next start, and until then everything runs the computer's
    uv as before (nothing fails). **The daemon and the agents run the gh** (w7004 step 4): its folder goes on every agent's PATH after the uv's (`slotEnv`), so the gh-app shim's `findRealGh`, `ff-pr` and agents' shells find it first, and the daemon's own gh (its login watch, `trustedGh`, the Low self-test, the baseline's `gh` probe) is the same one: `<root>\tools\gh\bin\gh.exe` only when its stamp matches every file, on Mac and Linux `<daemon folder>/gh-2.106.0/bin/gh` when it is a file (`pinnedGh`). Decided once per start and logged (`gh: the pinned gh 2.106.0 at <path> (w7004)` or `gh: the pinned gh is not placed here yet (<why>); keeping the gh on PATH`); until it is placed, the computer's gh as before. The guard and the portal keep the gh on their PATH. A failure to place either
    prints `WARNING: Agent uv:` / `Agent gh:` and changes nothing, not the exit code either.
+   w8987: the same step also puts ShellCheck 0.11.0 at `<root>\tools\shellcheck` and gitleaks 8.30.1 at `<root>\tools\gitleaks`
+   (`bin\shellcheck.exe`, `bin\gitleaks.exe`: each zip holds its program at the top and it is moved into `bin`, so PATH gets
+   nothing else; stamps `tools\shellcheck.json`, `tools\gitleaks.json`), checked, stamped and Medium exactly as the gh is, and
+   their `bin` folders go on agents' PATH after the agy's. A failure prints `WARNING: Agent shellcheck:` / `Agent gitleaks:`.
 8b. Windows: puts the agents' python 3.13.17 at `<root>\tools\python` (w7004 step 6, `server/agentPython.ts`), after 8a and
    only once the pinned uv's stamp checks: `uv python install 3.13.17 --no-bin --no-registry` into a stage of this run's own
    (`python-<version>.part-<time>`, with uv's install, cache and temp folders inside it and no `UV_` or `PYTHON` setting of the
@@ -1207,7 +1238,12 @@ makes the helpers" above):
   and never compared across machines while `PROMPT_RULES_STAGE` is `warn`; nothing removes them until lothsahn's go, and
   that enforce stage (firewall.ps1 removing them, helperDrift counting them) is not built. `install`/`update` on Windows
   says every one under a `WARNING: Windows-prompt firewall rules` line, and `node scripts/worker/worker.ts prompt-rules`
-  lists them alone, read only, as the account running it, each with its rule id; the install's firewall step still
+  lists them alone, read only, as the account running it, each with its rule id (`prompt-rules --root <root>
+  --remove-gone`, w8483, deletes through the administrator step only the listed rules whose program is gone, never one
+  naming port 22 or sshd, by `firewall.ps1 -RemoveGone`, which skips the groups' rebuild; run by hand per machine, and
+  the list said before and after; w8518: an account that cannot read root.json, BEAST's agent account, gets `cannot read
+  root.json (access denied)` and has the daemon run it instead with the worker tool `firewall_remove_gone`, whose whole
+  output comes back as a `[remove-gone]` message; machine/removeGone.ts); the install's firewall step still
   removes, as before, such rules on its own slot and editor programs and under its tmp folder). Only a positive read
   is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
   rule's addresses were read and are all the tailnet (w5581). The hello waits at most 15 s for the read (as long as it
@@ -1219,6 +1255,48 @@ makes the helpers" above):
 - every update, tools run, fresh install and join: `WARNING: helper baseline (w6913): ...`, or a line saying
   it is as the installer gives it. It is a report, never a verdict: a read that fails or throws is said and the update
   goes on as it would without it (a link update is never put back for it).
+
+### Dev Drive Microsoft Defender performance mode and exclusions (w9743)
+
+On Windows, every worker install with a Dev Drive configures Microsoft Defender in the installer's same single
+administrator step (`scripts/worker/defender.ps1`, run alongside `firewall.ps1`; opt out with `--no-defender` or a
+test install's `--firewall-suffix`):
+
+1. **Dev Drive trust + Microsoft Defender Performance Mode:** ensures the Dev Drive volume is marked trusted
+   (`fsutil devdrv trust <Letter>:`) and Defender Performance Mode is enabled
+   (`Set-MpPreference -PerformanceModeStatus Enabled`; `Get-MpPreference` reports `PerformanceModeStatus = 1` when
+   enabled and `0` when disabled, per Microsoft Learn *"Protect Dev Drive using performance mode"*). This enables
+   asynchronous scanning on the Dev Drive while leaving standard synchronous real-time protection intact on `C:` and
+   all other volumes.
+2. **Scoped Dev Drive path exclusion:** Microsoft's Performance Mode documentation notes that Performance Mode alone
+   does not eliminate high `MsMpEng.exe` CPU / I/O contention during heavy builds (such as Rust linking on ReFS). The
+   installer therefore also adds a Microsoft Defender path exclusion (`Add-MpPreference -ExclusionPath`) strictly scoped
+   to the worker's dedicated Dev Drive (`<Letter>:\`) and, when the worker root lives outside the Dev Drive (legacy
+   layout), the worker install folder itself. Both `defender.ps1` and `elevatedCheck.ts` refuse `C:`, the system drive,
+   non-Dev-Drive volume roots, and `\Users\` paths. Uninstall (`defender.ps1 -Action remove`) removes only the path
+   exclusion(s) the installer added and leaves global Performance Mode enabled.
+3. **A root on its own ReFS drive (w9801):** an install whose root sits on a ReFS volume the installer did not make
+   (BEAST's `F:\ffw`; `root.json` has no `devDrive`) is configured too, since that volume is a Dev Drive in all but
+   name. The drive gets trust and Performance Mode as above, but the exclusion is the worker root alone
+   (`defender.ps1 -WorkerRoot <root> -RootOnly`), never the whole drive, which may hold other things. Before w9801 such
+   a machine was skipped and its baseline said `ok (no Dev Drive)`. The exclusion check reads the paths
+   `defender.ps1` recorded in `root.json`, so a root-only exclusion is judged against the root, not the drive.
+
+The installer only ever adds and removes its own entries: exclusions a person made (a machine's own `C:\` or `D:\`
+folders) are never touched, and the baseline does not count them against the machine.
+
+**Applying it with nobody at the PC.** Under `helper_heal on`, an update over the daemon's link asks one administrator
+prompt on the desktop; with nobody there it is cancelled (Windows code 1223), and the baseline then says
+`devDriveDefender missing`. An `ops_worker machine_update <machine>` over the portal's administrator ssh runs elevated
+in-process and applies it with no prompt (see "Recovery" above). A machine with no sshd (LothLaptop) needs its prompt
+accepted at the desktop.
+
+`machine/helperBaseline.ts` reads Defender unelevated (`Get-MpPreference`, combined with the elevated verification
+record in `root.json` since Windows 11 hides `ExclusionPath` from non-administrators) and reports a canonical,
+drive-letter-independent `install.devDriveDefender` flag (`ok (excluded, performance mode on, trusted)`,
+`ok (no Dev Drive)`, `missing`, `performance mode off`, `exclusion missing`, `untrusted`) in the machine baseline and
+as `Dev Drive Defender (w9743): ...` in `list_machines`. Any non-`ok` value is helper baseline drift healed by the next
+install or update under `helper_heal on`. macOS and Linux have no Windows Defender or Dev Drive and skip this step.
 
 The baseline is what the one installer gives every Windows worker (w6913). daemon.json `helperHeal` (`ops_worker
 machine_update helper_heal off|warn|on`, `install.ps1 -Update -HelperHeal`, install.sh `--helper-heal`, which a Mac or
@@ -1318,6 +1396,13 @@ What the read believes (review w7353):
   status's age stands for it. The task runs the runner at boot and every hour, and runs a missed hour on waking. This
   install's runner with a status older than that reads `baselineRunner not-running runner-<sha12>.ps1` (its task is gone,
   disabled or failing; the step registers it again). An older status never counts as "replaces itself" under enforce.
+  w8941: an update that finds the status old first waits for the runner's next hour, since a PC back from days off
+  runs its missed hour only on waking (LothLaptop, 2026-12-09: back after 36 h offline, updated 28 s later, and a UAC
+  prompt for a runner that was fine). Until the same old status has been seen for 2 hours (`BASELINE_OLD_STATUS_WAIT_MS`,
+  kept in `<root>\baseline-status-seen.json`; a gap of more than 26 hours between two reads starts the wait over), it
+  reads `baselineRunner unread old-status runner-<sha12>.ps1`, which raises no prompt on its own; so does an enforce
+  runner of another install, which may replace itself on that hour. A fresh status ends the wait; a task that is
+  really gone is `not-running` at the first update 2 hours on, one prompt, and a declined one is not asked again.
   An hour whose fetch from GitHub failed (its status `result=failed: could not read main's commit ...` and the like,
   `BASELINE_FETCH_FAILED`, written with `effective=off`) says nothing of main's cap, so under local enforce it still counts
   as replacing itself rather than raising a prompt. Any other failure stays from hour to hour and never replaces the
@@ -1599,13 +1684,25 @@ which needs no administrator: a session that is not elevated gets `Get-DiskImage
 VHDX) and `Get-Partition -DiskNumber` gives the letter. Until w1633 it piped the image into `Get-Disk`, which fails there, and
 every automatic update on lothdesktop read its mounted `V:` as "not attached" (2026-10-20; `scripts/devdrive.test.ts`, w1633).
 
-**A helper task an older drive lacks** (`ffsb-helper-grow`, `-dedup`, `-deduprepair`) comes from one administrator step in an
+**A helper task an older drive lacks** (`ffsb-helper-grow`, `-dedup`, `-deduprepair`, `-livedumps`) comes from one administrator step in an
 update (`ensureHelperTask`, worker.ts): a UAC prompt for "Node.js JavaScript Runtime" on the PC's desktop, waited for 5 minutes,
 even in an update the portal asks for over the daemon's link. It asks with the strict launch (w6665) and checks the task after
 it; a declined or failed ask is written into `devdrive-asks.json` beside `devdrive.json`, and later updates over the link skip
 that task and say so in update-job.log (w6906: LothLaptop was asked in eight updates in a row for `ffsb-helper-dedup`). An
 update run at the PC, an elevated one or the installer asks once more; a task found installed
 clears its note.
+
+**Live kernel dumps are kept (w9489).** On 2026-12-16 LothDesktop's V: froze for 80 minutes until a power-button reset; Windows'
+ResourceTimeout asked for a full live kernel dump three times and was refused each time (STATUS_ALLOTED_SPACE_EXCEEDED, WerKernel
+event 1001), because Windows keeps one full live dump by default and GPU watchdog dumps had already met that limit, so nothing was
+left to say what held the lock. `devdrive.ps1 ensure` therefore sets, through `Set-LiveDumpRetention` (devdrive-lib.ps1), the WER
+settings Microsoft documents (learn.microsoft.com/en-us/windows/win32/wer/wer-settings): `FullLiveReportsMax` 3,
+`SystemThrottleThreshold` 0 and `ComponentThrottleThreshold` 24 under `CrashControl\FullLiveKernelReports`, and
+`LiveKernelReportsPath` `\??\<host folder>\livedumps` under `CrashControl\LiveKernelReports` (beside the VHDX: never the Dev
+Drive, and left at Windows' own folder when the host folder is on the system drive). Windows makes that folder with the first dump.
+`ffsb-helper-livedumps` (SYSTEM, at boot and daily at 03:30) keeps the newest dump per component there and deletes the others and
+any older than 30 days, so a run of GPU watchdog dumps cannot use up the slots; it never cleans a folder on the system drive.
+Its result is `results\livedumps.json`. Open a dump with WinDbg: `!analyze -v`, `!locks`, `!stacks 2`.
 
 **The boot mount.** `scripts/install-privileged-helpers.ps1` (run by the installer, elevated) copies
 `ffsb-helper.ps1` and `devdrive-lib.ps1` to `%ProgramData%\ffsb-helpers` (writable by SYSTEM and Administrators only) and
@@ -1905,7 +2002,43 @@ ensure` again, elevated, which registers the helpers with `grow` among them. Tha
 desktop, waited for 5 minutes (the daemon runs in the user's session, so its update can show one; an ssh session, in session 0,
 cannot, and says so). Declined or unanswered, the want is still written, and the grow waits for the task.
 
-Tested: `scripts/devdrive.test.ts` (the helper against faked disks: grown, never smaller, never past the host volume, never under
+**What the update's report says about the drive (w9543,** lothsahn: "Please update the grow job so you can get positive
+confirmation in the future"). LothLaptop's update of 2026-12-17 (200 to 280 GB) ended with baseline items and "Settings: none
+changed": the installer's `Dev Drive:` lines fell out of the report's last lines, and the daemon's "grown" went only to the
+dispatcher. Now every update that names `dev_drive_max_gb`, `dev_drive` or `move_to_dev_drive` on Windows prints one block,
+read on the machine (`scripts/worker/worker.ts` `setupDevDrive`, `server/devDriveReport.ts`):
+
+```
+Dev Drive report: VHDX C:\ffw\devdrive.vhdx (V:), 280 GB asked
+Dev Drive report: before: maximum 200 GB; V: 200.0 GB total, 31.2 GB free
+Dev Drive report: after: maximum 200 GB; V: 200.0 GB total, 31.2 GB free
+Dev Drive report: outcome: asked of the daemon: devdrive.json asks for 280 GB; ...
+```
+
+The total and free GB come from `devdrive.ps1 -Action status` (`[IO.DriveInfo]`, no administrator rights), with the host
+volume's, so a size larger than that volume is refused before anything is written. The outcome is one of: **made** (a new
+drive), **already that size** (the maximum is what was asked; a pending grow is taken back), **asked of the daemon** (the larger maximum is in `devdrive.json`), **refused** (smaller than the maximum, or more than
+the host volume), **waiting on the administrator prompt for the grow task** (`ffsb-helper-grow` is not installed), or
+**failed** with the error. A larger maximum shows in the report's Settings as `~ devDriveMaxGB: 200 -> 280`.
+
+The portal keeps the block whole in the `[machine update for wNNN]` message (`server/machineRollout.ts` `linkReportSummary`,
+`server/opsWorker.ts` `linkUpdateMessage`). For a grow left to the daemon, it adds the daemon's own word if it came first
+(`Dev Drive: grown` with the size measured after it, `grow pending` with what holds it, `grow failed` with the error) or says
+it has not grown yet; then it watches that machine's host guard reports (`OpsWorker.devDriveHostReport`, saved in
+`ops-worker.json` across a portal restart, for 7 days) and sends the requester's orchestrator one follow-up once it grows or
+fails: "[machine update for wNNN] <machine>'s Dev Drive: grown, after its update (read on the machine): grew V: from 200 to
+280 GB ...; measured now: V: 280.0 GB total, 111.2 GB free; VHDX ...". The host guard's grown report carries that measured
+size and the VHDX (`machine/hostGuard.ts` `growIfIdle`).
+
+**A paused machine takes the update and grows (w9543, read in the code).** A tray pause ends the machine's runs, editors and
+agent hosts (`machine/pauseStop.ts`) and refuses new ones; nothing in the link update (`server/machines.ts` `linkUpdate`,
+`scripts/worker/linkJob.ts`), the daemon's rollout or the host guard's grow (`machine/hostGuard.ts` `growIfIdle`) checks the
+pause. So `machine_update` runs on a paused machine, and its grow runs sooner there: what holds a grow (an editor, an agent
+mid-turn, a CI job on the drive) is what the pause stops. A person's hold on a request is not a gate on either. Only an
+offline daemon (no link) stops the update.
+
+Tested: `server/devDriveReport.test.ts` (the report's block for each outcome, the daemon's outcome in it, the Settings line
+behind many baseline items), `server/opsWorker.test.ts` (w9543: the follow-up, across a portal restart), `scripts/devdrive.test.ts` (the helper against faked disks: grown, never smaller, never past the host volume, never under
 an editor, reattached after a failed expand), `server/machineGuard.test.ts` (waits while anything is in a sandbox, holds new work
 while it grows, retries a failure after 30 minutes), and the real VHDX in `scripts/worker/test/devdrive-e2e.ts` (64 to 72 GB,
 data kept, CI's `dev-drive.yml`).

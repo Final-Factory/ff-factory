@@ -31,7 +31,8 @@ async function onScreen(page: Page) {
     return {
       header: box('.orch-head'),
       composer: box('.orch .composer-box'),
-      shell: Math.round(document.querySelector('.shell')!.getBoundingClientRect().height),
+      // The app's whole height: the project tab bar (w8937: an owner sees it) and the shell under it.
+      shell: Math.round(document.querySelector('.with-tabs')!.getBoundingClientRect().height),
       layout: window.innerHeight,
       visible: Math.round(vv.height),
       scrollY: window.scrollY,

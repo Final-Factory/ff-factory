@@ -563,7 +563,7 @@ test('w1600: a Live view marks its request; a bench lock holds its editor; stop_
   assert.match((await move()).text, /beast is on hold \(Ben testing\).*stays on pc\/alpha/);
   cfg.placement = {};
   const places = agents.places.bind(agents);
-  agents.places = () => places().map((p) => (p.id === 'beast' ? { ...p, live: p.maxAgents, midTurn: p.maxAgents } : p));
+  agents.places = () => places().map((p) => (p.id === 'beast' ? { ...p, live: p.maxAgents, midTurn: p.maxAgents, gameMidTurn: p.maxAgents } : p));
   assert.match((await move()).text, /beast has no room for game work now \(\d+ agents mid-turn of \d+\): \w+ stays on pc\/alpha/);
   agents.places = places;
   assert.equal(store.work.get('w1')!.status, 'active');
@@ -599,7 +599,7 @@ test('w1606: a worker declares its build: the build computer is held, a worker t
   // pc is the build computer here (placement.build), and beast is full: the other worker there cannot move, so it is paused.
   cfg.placement = { build: ['pc'] };
   const places = agents.places.bind(agents);
-  agents.places = () => places().map((p) => (p.id === 'beast' ? { ...p, live: p.maxAgents, midTurn: p.maxAgents } : p));
+  agents.places = () => places().map((p) => (p.id === 'beast' ? { ...p, live: p.maxAgents, midTurn: p.maxAgents, gameMidTurn: p.maxAgents } : p));
   putRequests(store, [{ id: 'w1', by: BEN, status: 'active' }, { id: 'w2', by: BEN, status: 'active' }]);
   const a = await startedFor(env, 'w1');
   const b = await startedFor(env, 'w2');
@@ -972,10 +972,8 @@ test('w1841: a worker on a real portal: a reporter wait is Waiting with no [need
   const live = async () => (await call(dispatcher().info, 'list_work', { id: 'w2' })).text;
   const spec = machines.hooks!.specFor(info, store.machines.get('pc')!);
   // (d) Every worker's prompt says pair checks and builds are its own work, and how to wait on another request's worker.
-  assert.match(spec.append, /Two-machine and pair checks, builds, test runs and your own CI are your own work: run them; never end a turn waiting on the orchestrator for them\. A check that needs two or more computers at once \(a host and a client on two machines\) is `mcp__machine__request_pair`/);
-  // w1945: and never holds its sandbox for a second machine's worker.
-  assert.match(spec.append, /Never hold your sandbox waiting for a second machine's worker\./);
-  assert.match(spec.append, /Files or results another request's worker makes for you: `blocked_on` with reports/);
+  assert.match(spec.append, /Pair checks, builds, test runs and CI are your own work: run them \(use `mcp__machine__request_pair` for multi-machine checks; never hold your sandbox waiting for another worker\)/);
+  assert.match(spec.append, /`mcp__machine__blocked_on`[^\n]*reports/);
 
   // (b) w1778: a wait on the reporter is Waiting on input on them, and nobody's orchestrator is asked.
   const reporter = 'w2: still open: waiting on the reporter Reteoteigam to answer in the Discord thread (when the asteroid vanished); FFBox passes the answer on.';

@@ -122,6 +122,10 @@ Sonnet for workers. A coordinator's turn that no person's own message started ru
 (default `claude-sonnet-5-5`); a turn a person's own words started runs on `orchestrator.model` (Opus). Workers,
 standing agents and the ops worker are never switched (`server/turnModel.ts` returns nothing for them).
 
+With `orchestrator.gemini` set (w8996), every coordinator runs on that Gemini model through the Antigravity CLI and this
+per-turn switch is not applied; when agy fails it answers on `orchestrator.model` for a while and the chat says so
+(docs/agy-runtime.md "Coordinators on Neon").
+
 - **A person's turn**: any message sent as `human`: the person's chat, their words matched by FFBox
   (`[via FFBox: …]`, w831), a remote session (`[via …]`), voice. One that arrives mid-turn moves the rest of that turn
   to `orchestrator.model` at once.
@@ -175,8 +179,10 @@ next message on, with no restart; `orchestrator.routineAfterMinutes` (0-1440) ch
 ### Which model a worker starts on (w2010)
 
 lothsahn, 2026-10-24: "workers should be opus medium thinking", then "if the dispatcher is confident the task is
-small, it can start a sonnet worker directly". A worker starts on config `defaultModel` (`opus`, `DEFAULT_WORKER_MODEL`
-in `server/config.ts`) at `worker.effort` (`medium`). `start_agent` keeps its `model` argument, and an orchestrator that
+small, it can start a sonnet worker directly". A worker starts on its person's own default model when they set one
+(Settings, read live at the start, w8628/w8744), else on Auto: config `defaultModel` is `"auto"`, which starts it on Opus
+(`DEFAULT_WORKER_MODEL` in `server/config.ts`, `autoWorkerModel`), at `worker.effort` (`medium`). Under Auto another
+model needs `small:` (Sonnet or Haiku) or `asked:`; any other reason is refused (w8744). `start_agent` keeps its `model` argument, and an orchestrator that
 names any other model must give `model_reason` (`server/workerModel.ts` `workerModelChoice`): `small: <why it is sure>`
 for a task it is sure is small (one or two named files, a mechanical or contained change with done-criteria in the brief,
 no simulation, determinism, netcode or save state, no design question, no investigation: the dispatcher's brief,
@@ -186,6 +192,16 @@ every leg included, and the reply says the model either way (`... on opus, reque
 (`from: human`, a portal button or `/mcp`) names a model with no reason. A standing agent's suggested model and a review
 job's `Model:` line stay suggestions under the same test. Tests: `server/workerModel.test.ts`, and the two w2010 tests in
 `server/orchestrators*.test.ts`.
+
+**A person's Workers and Small tasks lists (w9100).** A worker started for a person starts on their Workers list's pick, a
+`start_agent` whose `model_reason` starts "small:" on their Small tasks list's, and a running worker follows a change within
+its engine only (docs/vault.md section 4, "Model lists"). The w8628 setting below migrated into those lists.
+
+**A person's Default model (w8628).** When the person a worker is started for picked a Default model (Settings, "Claude pool";
+docs/vault.md section 4, "Default model"), every worker started for them runs on it: a `start_agent` that names no model,
+or names one with `small: …`, starts on the person's model, and only `asked: <their words>` (or a person's own start) keeps
+another. Auto, the default, is the rule above. The person's orchestrator follows it on every turn (`server/turnModel.ts`);
+the dispatcher stays on Auto.
 
 Opus workers in turn hand small, well-specified pieces to a Sonnet implementer subagent: that guidance is the game repo's
 (its `CLAUDE.md` "Delegation agents"), not this portal's.
@@ -577,7 +593,8 @@ Between owners (the `owner` role, `Orchestrators.isOwnerRole`; non-owners keep t
   worker), and the asked owner's cards about it leave their tab; `question_for` moves the question between the owners
   (`handQuestion`: the new owner gets it as `[needs you]`, the old owner's cards close, and `questionFor` takes it off
   their Waiting tab); a priority changes it (the request stays on its people's pool, `runsFor` untouched; an answer
-  moves it, as a note in their turn does). The log quotes the acting owner's own message (`Lothsahn (an owner, on Ben's
+  moves it, as a note in their turn does, while keeping the previous reachable GitHub token if the answering owner's
+  token cannot reach the request's repository: w9511, `docs/vault.md` section 10). The log quotes the acting owner's own message (`Lothsahn (an owner, on Ben's
   request, in their own words: "…")`), and the request's people get `[from another owner] Lothsahn answered the question
   on it: <note>, on your w1 "…"` with those words. A non-owner's request, and a question that waits on a non-owner,
   stay theirs. Tests: `w3606:` in `server/orchestrators*.test.ts`.
@@ -654,8 +671,8 @@ workers are working on vs which are waiting on input"). It is derived live from 
 | **Blocked** | a message to a worker it serves waits in the send queue for its machine (offline, its daemon outdated, the host guard) | on that machine |
 | **Queued** | a message to a worker it serves waits in the send queue for a free agent slot or sandbox | the queue's reason |
 | **Blocked** | the dispatcher blocked it on a thing (status `blocked`, `blocked` below), or the cleanup did (a merged request whose only step left is a deploy) | on what ("w633 finishing", "a portal deploy", "lothdesktop coming back online", "CI on owner/repo#12"), what for, since when and who set it |
-| **Working** | not decided yet (`new`): the dispatcher has it, its `[work request]` went out when it was filed or reopened | since when |
-| **Stalled** | still not decided (`new`) 5 minutes after FF Factory offered it to the dispatcher again: the blocker watch re-offers a request left undecided for 15 minutes, once, with the line `Offered again by FF Factory (w2217)` and a log line (w2217: w2192, a pair run, sat 3 h as Working with no decision) | "undecided for N min" and when it was offered again |
+| **Queued** (for the dispatcher) | not decided yet (`new`): its `[work request]` went to the dispatcher when it was filed or reopened, and it has no worker, no sandbox and no agent slot. Queued, not Working (w9482, lothsahn: "If they're queued why are they working in the dispatchers view?": ~150 FFU fix requests in the dispatcher's pile showed as Working beside ~19 live workers; w643 had made it Working). No WRONG flag: one left undecided turns Stalled (next row). While the dispatcher's every turn ends on its usage limit it is **Blocked** on that limit (w5921) | "waiting for the dispatcher to decide it, since N min ago", then what a computer it could take has: "lothdesktop has an agent slot for it", or "no computer that could take it has an agent slot now" with each that has room but cannot take it and why (all its FFU build slots held, a Mac, ...) |
+| **Stalled** | still not decided (`new`) 5 minutes after FF Factory offered it to the dispatcher again: the blocker watch re-offers a request left undecided for 15 minutes, and again every 15 minutes while it stays undecided (w8685: once, before, and 18 requests sat up to 5 h on 2026-12-06 after that one offer was lost), with the line `Offered again by FF Factory (w2217)` and a log line (w2217: w2192, a pair run, sat 3 h as Working, now Queued, with no decision) | "undecided for N min" and when it was offered again |
 | **Queued** | queued for capacity (`queued`) | for which computers; and, flagged in red (`WRONG` in list_work), the computers that have room when one that could take it does |
 | **Paused** | its worker wrote `wNNN: paused: <why>` (or answered a wrap-up with it): it set the request aside until the request it is on first is done (w915) | "worker ab12cd34 on w911 first"; ends when that request closes or the worker says DONE for it, or the worker is sent this one again |
 | **Merged, follow-up pending** | its PRs merged, none is open, and it is still open | the cleanup's own reason ("still open: its brief asks for a step after the merge"), or that the cleanup has not looked yet |
@@ -746,6 +763,14 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      setting change returns a live read-back; nobody tells the person it is held before the read-back shows it HELD.
      ([machines.md](machines.md), "A person's hold reaches what sets it").
      `placement.avoid` is softer: an avoided computer takes work when nothing else has room, so it does count as room.
+   - **A computer's work settings are `machine_settings`** (w8509; lothsahn: "you should be able to control all 3
+     settings ... so you can adjust load on machines dynamically as things change"). The dispatcher and a person's
+     orchestrator turn `noBuildWork` (no build or test work), `noLoadTests` (no load, stress, soak or CPU-saturation test)
+     or `noGpuWork` (no Unity editor, game player, player build, window, capture or timed run; CPU builds, tests and FFU
+     work still go) `on` or `off` for a computer with a `why` (quote the person's words when a person asked), or back to its
+     `default` (LothLaptop: noLoadTests and noGpuWork; BEAST: noLoadTests). It persists across portal restarts, is logged with
+     who and why, steers only new work and never ends a running worker; `list_machines` shows all three for every computer,
+     and `machine_settings` with only `machine` reads them back ([machines.md](machines.md), "A computer's work settings").
    - **A reserved computer is named too** (w1643, config `placement.minPriority`, [machines.md](machines.md), "Placing
      work"). A computer reserved for high or urgent work is room only for a request whose priority now reaches its level:
      a normal request queued while only it has room is correctly Queued, its reason reads "beast has room but takes urgent
@@ -1742,6 +1767,147 @@ blocker-watch look), `ciHoldRelease` (a held wait whose own verdict would wake i
 a held repo); and the `afterHold` and cancelled-on-a-conflict branches of the `ci` verdict in shared/blockers.ts. Tests:
 server/w7945CiHold.test.ts and server/w7945CiHoldWatch.test.ts (through the whole blocker-watch look).
 
+### The trunk-red hold and mass merge mode (w9701)
+
+On the night of 2026-12-17 Final-Factory/ffu's `main` stopped building twice. The first was a clippy `int_plus_one` in
+`crates/ffu-sim/tests/it/waypoints.rs:1458:9`, from 23:18Z until its fix (#2656) merged at 00:31Z. The second was an
+E0061 in `crates/ffu-client/src/sound.rs:1085:17` (#2675), from 03:16Z until #2644 merged at 03:49Z. Every pull request
+gate run merges `main` in, so each one failed on the same line. Of the 56 gate jobs started in the first window, one
+passed (measured from the Actions API). The rest each held a runner for about 11 minutes and woke a worker, which re-ran
+or re-pushed and failed again. FF Factory now stops that on its own, per repo (`REPO_CI` in server/repoCi.ts: ffu `main`,
+FinalFactory `master`).
+
+**The trunk-red hold (automatic).** `TrunkWatch` (server/trunkWatch.ts, a look every 2 minutes at the start of the
+blocker watch) reads each repo's failed gate runs of the last 2 hours. For each failed run it reads the log of the
+failed build or lint step once and finds the first compiler or clippy error (`firstBuildError` in server/trunkHold.ts:
+`file:line:col` plus the message, or `CSxxxx` for FinalFactory). It holds when:
+
+- two different branches failed on the same error (`detectBreak`), or
+- in FinalFactory, the trunk's own newest run failed to build.
+
+The hold is FF Factory's own (`ffu-trunk-N` in the portal's settings, `by: FF Factory`), and `ci_hold` lists it. While
+it holds:
+
+- Every CI wait in that repo is held as under a person's hold (above). A failure on the break, meaning a run whose head
+  is one the break was read on, does not wake its worker. A failure of the worker's own still wakes it at once.
+- Queued and running PR gate runs are cancelled. That frees runners; their result was already known. A run created
+  before the first one seen failing on the break is spared: it may be on the trunk before the break.
+- Never cancelled, and never held: a pull request that changes the broken file, or has `fixes-trunk` in its title or
+  labels (the fix, `isFix`); the trunk's own runs; release and tag runs; anything not a `pull_request` run.
+- Merging is never blocked. The hold cancels and holds CI only; it never touches branch protection or merge queues.
+
+It clears at the first of:
+
+- the trunk changed the broken file since the break's base commit (the fix or a revert landed);
+- a trunk run started after the hold began built and linted it (`trunkBuild` in server/repoCi.ts: ffu's `ci.yml`
+  `check (Linux)` and `check (Windows)` test build, clippy inside it; FinalFactory's `main.yml` "Test in editmode"),
+  read while it still runs, or passed whole. Its tests are not waited for: ffu's main batch failed its GPU test legs all
+  night on 2026-12-17 after it built again, and `mainhash.yml` runs no clippy;
+- 6 hours have passed.
+
+Then each held worker is woken once, a minute apart, oldest first. It is told the trunk builds again, not to re-run its
+old runs, and to run `ff-pr push --merge-base` (`trunkLiftText`). Two new failures on the same error after a clear hold
+again. Failures from before the clear are not counted, since their base is the trunk before the fix.
+
+**Mass merge mode (an operator's call, never automatic).** Merging many pull requests at once is very disruptive.
+Each merge moves the trunk, so every open PR's CI and every trunk run is out of date at once. On 2026-12-17, w9674 (the
+batch merge of about 44 ffu pull requests) merged without it, and its main runs and PR re-runs queued behind each other
+for hours. Use mass merge mode only when lothsahn or ben ask for it in their own words (lothsahn: "We should only Mass
+merge when an operator calls for it. It's very disruptive."). An orchestrator may *suggest* one to its operator when
+100 or more pull requests wait only on CI and the queue is not draining. The suggestion states the numbers: PRs waiting
+on CI, queued runs, the oldest wait and runners busy. The orchestrator never starts one on its own judgment.
+
+The runbook, in order:
+
+1. **Operator** (lothsahn or ben): asks for a mass merge of a repo, in their own words, naming or approving the batch.
+2. **Orchestrator** of that operator: files the batch request if none exists (the batch worker's request, e.g. "merge
+   the green and near-green ffu PRs"). Before the first merge it calls `ci_hold` with `mode: "mass-merge"`, `repo`,
+   `request` (the batch request) and `why` (the operator's words quoted), in the operator's own turn or with `words`.
+   The tool answers "Started mass merge wNNNN.hN … Held now: …".
+3. **FF Factory**, at once and then every 2 minutes: holds every CI wait in the repo, as under any hold. It cancels
+   every queued or running PR run except the batch request's own gates, and cancels the trunk's own runs (ffu: `ci`,
+   `mainhash` and `culprit` on `main`) started after the hold. Releases are never touched.
+4. **Batch worker**: merges the batch oldest first, with `gh pr merge --merge` (not `ff-pr merge`, which waits for
+   green CI that is now cancelled). It skips any PR that conflicts and lists it. A batch worker never merges a second
+   batch under the same hold.
+5. **Batch worker**: after the last merge, tells its orchestrator "batch merged". **Orchestrator**: calls `ci_hold` with
+   `merged: "wNNNN.hN"`. No operator words are needed for this step.
+6. **FF Factory**: dispatches the trunk's check once (ffu: `ci.yml` on `main`), at the trunk's tip. If that check fails,
+   it dispatches again only when a new commit lands on the trunk.
+7. **Batch worker** (or a worker the orchestrator files): if the check fails, fixes the trunk in a pull request titled
+   with `fixes-trunk`. That PR's CI runs through the hold. It merges on green. Repeat until the check passes.
+8. **FF Factory**: when a trunk check started after step 5 builds and lints the trunk (or passes whole), the hold
+   clears. Each held worker is woken once, a
+   minute apart, to run `ff-pr push --merge-base`. The orchestrator checks that `ci_hold` (no arguments) shows the hold
+   cleared, then reports to the operator: PRs merged, skipped, runs cancelled (the hold's `cancelled` counts) and
+   workers woken.
+
+Checks before moving on: after step 2, `ci_hold` lists the hold and the queued runs fall (`gh run list --status queued`).
+After step 5, the hold reads "checking". Never set a second mass merge on a repo that already has one. The hold lapses
+after 24 hours, or when the batch request closes, so an abandoned batch does not hold a repo for ever.
+
+A replay of the rules over the night's measured ffu runs (21:00Z to 05:00Z; `firstBuildError`, `detectBreak`,
+`addToBreak` and the clear rule run over every failed gate run, one look every 2 minutes) held three times: paste.rs at
+22:30Z (6 min, cleared by #2599), waypoints.rs from 23:20Z to 00:32Z (cleared by #2656), and sound.rs from 03:18Z to
+03:50Z (cleared by #2644). Between 23:00Z and 05:00Z those holds would have held or cancelled 74 gate runs (45 branches in the first, 13 in the second):
+46 of them failed on the break as they ran, 4 passed, and the runs that finished used 13.8 runner-hours after a hold began.
+For w9674's batch (45 merges from 22:48Z to 23:13Z), a mass merge would have held or cancelled 131 PR gate jobs (63
+failed, 7 passed as they ran; 17.2 runner-hours of finished jobs). It would also have cancelled the one `mainhash.yml`
+run left running, which waited 74 minutes for a runner and failed. `mainhash.yml` already batches a burst of pushes
+(w7642: 36 of its 37 runs in that window were replaced before they started), so on ffu a mass merge saves PR runs far
+more than trunk runs.
+
+The code is in server/trunkHold.ts (the pure rules: `firstBuildError`, `detectBreak`, `isFix`, `trunkHoldClears`,
+`cancelPlan` and texts), server/trunkWatch.ts (the GitHub reads, cancels and dispatches), server/repoCi.ts (per-repo
+settings and Actions helpers), and `Orchestrators.ciHold`, `startMassMerge`, `ciHoldCatch` and `brokeOnTrunk` in
+server/orchestrators.ts. The hold model (`CiHold.kind`: `prs`, `trunk-red` or `mass-merge`, kept on a request or in
+the portal's settings, one record per hold, per repo) is what w9702 (the shared CI priority queue) builds on. Tests:
+server/w9701TrunkHold.test.ts and server/w9701TrunkWatch.test.ts.
+
+### The CI priority queue (w9702)
+
+GitHub hands a repo's queued jobs to its self-hosted runners first come, first served, and knows nothing of request
+priority. On 2026-12-17 ffu's PR gate jobs waited a median 36.9 min and up to 9.3 h for a runner (measured), with a frantic
+CI fix (ffu#2686) waiting 61 min behind normal work. And a pull_request run tests the merge GitHub made when it was
+*created*, not when it starts: a run that queued 9.4 h tested main 56 merges old (measured, job 154086732798). Over that
+week, 52% of ffu's gate runs started after main had moved (measured).
+
+FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQueue.ts`, `server/ciQueueWatch.ts`,
+`queue` in `server/repoCi.ts`). Once a minute per repo:
+
+- **Room:** idle online org runners carrying the gate's labels (ffu: `ffu`; FinalFactory: `ffgithubrunners`), plus one,
+  less the jobs queued for that pool by runs the queue does not order, less admissions not started yet; **never fewer
+  than 2 runs** (`QUEUE_FLOOR`). The floor came from the first live day (2026-12-18, measured): without it the room was
+  almost always 0, because FFBox's and scheduled jobs kept GitHub's queue full, and the queue admitted 1 of 17 held-back
+  ffu runs and 0 of 5 FinalFactory runs (3 of them frantic) in four hours. GitHub gives a freed runner to the oldest
+  queued job, so the queue's top two runs must wait in GitHub's queue beside the others to get one.
+- **Order:** the PR gate runs of requests Blocked on CI there, by request priority (frantic > urgent > high > normal >
+  low), then oldest wait. Every 4th place goes to the oldest waiter whatever its priority, so low and normal work still
+  moves during a stream of urgent work.
+- **Held back:** a run queued in GitHub past the room (and one place more) is cancelled while it is still queued, so no
+  runner time is lost. Its worker's CI wait reads `held back in FF Factory's CI queue, place N of M` and does not wake.
+- **Admitted** as runners free, in order, on today's trunk: if the branch already holds the trunk's tip its run is
+  re-run; otherwise FF Factory merges the trunk in on GitHub (update-branch), the wait moves to the new head, and that
+  push starts a fresh run. A conflict wakes the worker to resolve, `ff-pr push` and block again; it keeps its place by
+  age. `ff-pr push` merges commits the remote branch has and the clone lacks before pushing.
+- **Never held back:** PRs no request waits on (Ben's own pushes, FFBox, Dependabot, a worker that has not blocked on CI
+  yet), the trunk's own runs, releases, tags, schedules and dispatches. Their queued jobs are counted against the room.
+- **Holds:** a CI hold of any kind in a repo (an owner's, trunk-red, mass merge) pauses the queue there: it holds back
+  and admits nothing while the hold does its own cancels and give-backs.
+- **Fail open:** nothing changes in the workflows. FF Factory down means nothing is cancelled and every push runs as
+  before. A held-back wait whose queue has not looked for 10 min (FF Factory stopped, GitHub refusing it) reads as a
+  plain cancel again, and its worker is woken to re-run it. An admission GitHub refuses drops the entry the same way.
+
+**Seeing it:** `ci_hold` with no arguments lists the holds, then each repo's queue in order (`1. Final-Factory/ffu#2686
+w9696 in GitHub's queue (frantic, waiting since 03:05Z)`), with counts of held back, admitted, merged-in and conflicts. A
+held-back request's CI wait text names its place. The portal log has `ci queue:` lines for every hold-back and admission
+(`portal_logs` with `ci queue`).
+
+**Modes per repo** (`queue.mode` in `REPO_CI`): `on` acts, `dry` only logs `ci queue: dry: would hold back ...`, `off`
+does nothing. Both ffu (`jobs: 1`) and FinalFactory (`jobs: 2`: its PR main.yml starts 4 jobs, about 18 runner-minutes over a
+13-minute run) are `on`. A look with nothing to order (no wait's gate run queued, nothing held back) reads only the
+repo's unfinished runs, one call a minute.
+
 ### Capacity is never a question (w2147)
 
 lothsahn, 2026-10-25: "Stop asking to bring computers online. It's a cluster where computers are sometimes online and
@@ -2086,9 +2252,12 @@ were the vSync findings?" for w3639 had meant reading two workers' transcripts: 
 characters, a log line at 300, and the first worker's findings were gone once the second took the request.
 
 - **Worker reports, kept by the server.** Every report a worker (or the ops worker) ends a turn with joins the record of
-  each request that turn was on (only the ones it names, when it names some), whole up to 3,000 characters
-  (`Orchestrators.workerTurnEnded`, `server/findings.ts`). The record is on the request, so a hand-off or a move keeps
-  the earlier worker's reports. It stays under 9,000 characters: older reports shrink to their first 600 characters (the
+  each request that turn was on (only the ones it names, when it names some), whole up to 6,000 characters
+  (`Orchestrators.workerTurnEnded`, `server/findings.ts`); a longer one keeps its head and its last lines from a line start:
+  from its first request status line (still open, paused, DONE) in the last 2,000 characters (`FINDING_TAIL_MAX`), else
+  up to its last 800 (`FINDING_TAIL`), where its DONE, still-open and Learned lines are (w8662, lothsahn: 3,000 "cuts reviewers' lists", and
+  cut from the head it lost the still-open line the hand-over flag below reads). The record is on the request, so a
+  hand-off or a move keeps the earlier worker's reports. It stays under 15,000 characters: older reports shrink to their first 600 characters (the
   TL;DR) and then the oldest go, each worker's first report after its later ones.
 - **The final outcome, written by every close.** `Store.putWork`, the one place a request is saved, writes
   `finalOutcome` whenever the request is closed (done, cancelled, rejected, merged), whatever closed it: a DONE, a
@@ -2318,6 +2487,22 @@ stalled. Ben's requests are included. In this order, the first that fits applies
    its workers' last activity) is stalled with the reason: no worker ever started, its last worker's own status line
    ("its worker said: "w12: still open: the portal deploy"", w631), or its last worker ended and its report is not clear.
 
+**Handed to a worker that is not on it** (w8545, lothsahn, 2026-12-06). Every pass (the 5-minute one too), before the
+rules above, a request whose last worker report hands it to worker X (its own still-open line starts with the hand-over:
+"w8487: still open: handed to worker X", "still open: handed over to the new worker on m3 (X)"; `handedOnTo`: anything
+before "handed", such as "not", "should be" or "if it is", a question mark before X, or "me", "from" or "by" between
+them, is no hand-over; a reporter still on it counts only when it is the request's rescue session, `isRescueSession`, and not mid-turn, and is read by
+the test its release uses, `plainHandOverTo` (w8661), so a line that keeps the work ("I merge after") is no hand-over; X a worker it
+was moved off, not a date or a commit) while X is not on it (one moved off and linked again since is on it) and no other worker with work left is, and the request not
+handed back to the queue, is flagged once
+per report (`LedgerSweep.handedAwayStep`, `handedAway`; `data/ledger.json` `handedNoted`): a `ledger cleanup: its last
+report (worker …) says it was handed to worker X, but X is not on it … (w8545)` line in its log, a note for its people,
+and a `[ledger cleanup]` notice for the dispatcher to place it again (start_agent with its work_id, or `decide_work` id,
+action link, session_ids [X] and a note, then message_agent X). A rescue session reporting it was taken off it when its
+report was kept (machines.md, w8545, w8661), so it holds it no more either. w8487's stand-down session 454c2019 ended at
+00:02Z on 2026-12-06 with "still open: handed to worker 1d9bd364 on m3" after the w2079 move had taken w8487 off
+1d9bd364, and it sat Stalled for 3 h with nobody on it.
+
 **Never while blocked, waiting on a person, or just moved** (w2493, lothsahn, 2026-10-29: "the cleanup never closes a
 request that is blocked (on a time, another request, a machine or a person) ... including after the dispatcher moves it to
 another machine"). w2443 (pausing a machine stops its runs) and w2014 (read-chain pilot) closed at 00:00Z on 2026-10-29
@@ -2500,7 +2685,10 @@ worker on the request while `pendingOn` finds work pending on it: a wake_me chec
 machine going offline made (`stoppedOffline`, `shared/agentState.ts`; not one on purpose). Such a worker is resumed by its
 check-in, its gate or the ledger cleanup (which resumes, re-places or escalates, w1870), or waits on its person; another
 worker's DONE records only its own part. And `workerEnded` never closes a request on the orchestration worker's DONE
-alone: that DONE is for its job (a deploy, a restart), so the request waits for its own worker's DONE.
+alone: that DONE is for its job (a deploy, a restart), so the request waits for its own worker's DONE. Nor do
+`doneMarkers` or `recheckDone` (the "its PRs have merged or closed since" pass) close it on that DONE while another
+worker of it has work left (`opsHeldBy`, w8991), even one the dispatcher has since sent other work, which `stillOn` no
+longer counts: w8913 closed so at 17:16 UTC on 2026-12-10.
 
 **A worker stopped on a paused or offline computer does not hold a finished request open** (w2566, lothsahn: "When a
 request has moved off a worker, that worker must no longer count as still on it"). On 2026-10-29 w2542 moved off
@@ -2827,6 +3015,38 @@ breaking the site?", and: "Make that setting a toggle in case I want to debug, b
 - **Not changed**: the turn-end push and in-page notice (`server/notify.ts`) still fire for a hidden turn (a follow-up
   of w7859 may quiet them too).
 
+### Display-only harness messages skip waking personal orchestrators (w9224)
+
+Routine harness status notices that need no orchestrator action do not wake personal orchestrators (`shared/displayOnly.ts`
+`classifyOrchestratorNotice`, `Orchestrators.toPeople`, `SessionManager.deliverDisplayOnly`). This is a single shared code path
+for **every** personal orchestrator the portal runs — every person (`lothsahn`, `ben`, and any future person), both their
+project and portal orchestrators, and every project cell on the multi-project portal — with no per-person config.
+
+- **What skips waking** (explicit allowlist; everything else fails open to wake):
+  - Routine `[dispatch]` status lines: `started worker`, `sent to worker` / `sent to FFBox`, `linked to`, `queued for capacity`
+    (without a repeat-reject note), `blocked on` (without `coming back online` or a portal auto-deploy deadlock note),
+    `unblocked: it waited on` CI / request / PR / portal deploy / disk / usage (machine-online and machine-update unblocks still wake),
+    `the deploy happened (...); its worker ... carries on`, and `merged into wNNN`.
+  - Status-only `[worker update]` lines: a non-empty, short (<= 400 chars) final message with no published files, no `DONE:` /
+    `SUPERSEDED:` / `PERF-ESCALATION`, no errors/quota/questions/person-waits, where every line is a routine `wNNN: still open:`
+    wait on CI, a PR, another request, a check-in, deploy, or build.
+  - `[intake auto-closed]` notices (work already merged; nothing to approve or do).
+  - Routine `[ledger cleanup]` notices with no `escalated to you`, `stalled`, `for your attention`, or error items.
+- **What ALWAYS keeps waking** (hard guard checked first, fail-open):
+  - Anything `parseNotice(text).attention` marks (`[needs you]`, `[person message]`, worker permission waits, `[unity blocked]`,
+    `[standing agent]` delegations, `[dispatch]` `a question`).
+  - Anything quiet chat's `ALWAYS_SHOWS` marks (`[heartbeat]`, `[from another owner]`, `[from another person]`, `[app restarted]`
+    picking up a cut-off turn, `[dispatch]` `stalled:`, `may wait forever:`, `handed to you`).
+  - `[orchestrator step]`, `[follow-ups to file]`, `[ledger]` closed-as-done notices, empty/error/quota/substantive `[worker update]`s,
+    non-CI machine unblocks, `[ops worker]`, `[wake_me]`, `[timer ...]`, `[ffu main RED]`, and any unrecognized notice.
+- **What the person and the orchestrator see**:
+  - The notice is appended straight to the person's chat feed as a plain system line (`kind: 'system'`, rendered as `.sys-line`),
+    so the person still sees every update in the feed with zero orchestrator turns spent.
+  - A compact one-line summary (`HH:MMZ ...`, collapsing consecutive duplicates with `(×N)`, capped at 40 entries with an omitted
+    count) is persisted on `SessionInfo.displayDigest` (surviving portal restarts) and injected into the orchestrator's prompt at
+    its next real turn under `[digest of routine updates shown in chat since your last turn]`, then cleared. The person's own
+    transcript bubble stays clean.
+
 ## Evidence and labels
 
 In October 2026 an ad campaign went live on click caps nobody had researched, relayed to the person as recommendations,
@@ -2900,14 +3120,16 @@ before a check changed, and the checks came only when he asked for them (w718, w
 different worker, so only his orchestrator saw it happen twice; and a rule written as prose had been in project-memory
 since 2026-09-22 without stopping it. So the learning is enforced where agents act, not left to prose:
 
-- **Every DONE says what it taught** (`doneRule`, `server/work.ts`): a line `Learned: <file or PR>` or `Learned:
-  nothing new`. The ledger refuses a live DONE without it (`learnedProblem`, `server/ledgerRules.ts`), and refuses
-  "nothing new" on a request a person reopened: a reopen is a correction, so the DONE names the check that would have
+- **Every DONE says what it taught** (`doneRule`, `server/work.ts`): a line `Learned: <file or PR>`, `Learned:
+  problem: <what got in the way, where>` (w8978: a task may report a problem instead of adding a rule; lothsahn for
+  Ben, 2026-12-22) or `Learned: nothing new`. The ledger refuses a live DONE without it (`learnedProblem`,
+  `server/ledgerRules.ts`), and refuses "nothing new" or "problem:" on a request a person reopened: a reopen is a correction, so the DONE names the check that would have
   caught the miss, or says `no check possible: <why>`. Only a DONE as it is said is asked; a DONE stored before the
   rule still closes its request on a re-check.
 - **The orchestrator counts corrections** (the "Corrections teach the harness" line of `personalBrief`): one memory
   line per correction its person makes in their own message (date, request, kind, the words verbatim), and on the
-  second of a kind it files one harness request in that turn, unless an open one covers it. Memory writes are allowed
+  second of a kind it files one harness request in that turn (a worker's earlier `Learned: problem:` line of that kind
+  counts as one, w8978), unless an open one covers it. Memory writes are allowed
   only in the person's own turn, so a report or relayed text cannot start one. Its briefs quote the person and label
   its own reading (w732's "0 overlapping HUD element rects" was the orchestrator's, not Ben's).
 - **Where it goes**: the `evidence-gate` skill's `lessons/lessons-belong-in-the-harness-repo.md` (a tool check first,
@@ -3148,17 +3370,24 @@ A timer is a standing job (`server/timers.ts`):
   `set_timer {title, note, schedule, jitter_minutes?, until?, max_fires?, skip_if_busy?}` answers its id;
   `list_timers` (an ended timer is listed with its note for a day, then only counted, w1866); `update_timer {id, …}` (any field, or `enabled` false to pause and true to resume, counting on from now
   with nothing owed for the pause); `cancel_timer {id}`. `schedule` is one of `at` (once, an ISO time), `every_minutes`
-  (at least 5) or `daily` ("HH:MM", with an optional IANA `tz`, default the server's).
+  (5 to 10080, i.e. up to 7 days), `daily` ("HH:MM"), or `monthly` (`{ day: 1..31, time: "HH:MM" }`, days 29–31 clamped to
+  the month's last day in shorter months), with an optional IANA `tz` (default the server's) for `daily` and `monthly`.
 - **Kept** in `data/timers.json` through the crash-safe writer (`server/durable.ts`), so a restart loses none. A person's
   message does not touch a timer (it still cancels `wake_me`); a timer stops only by `cancel_timer`, a pause, its `until`,
   its `max_fires`, its one fire, or its person in the UI. "New conversation" keeps them: they move to the new session
   (`Timers.rehome`).
-- **Firing.** A tick every 30 s marks each due timer and moves it on. The fire is delivered as the harness's message,
+- **Firing and batching (w9225).** A tick every 30 s marks each due timer and moves it on. The fire is delivered as the harness's message,
   `[timer <id> "<title>"] <note>`, waking the orchestrator when it is idle; mid-turn, it waits for the turn's end
-  (`turnEnd`) and is never dropped. Timers due together go in one message. A fire that comes while one still waits joins
-  it ("fired 3 times since it was last delivered"). What came due while FF Factory was down goes once at startup, with
-  the count ("5 fire(s) missed while FF Factory was down"), and the next fire is set from now, not a burst. With
-  `skip_if_busy`, a fire during a turn is skipped instead.
+  (`turnEnd`) and is never dropped. Timers due together go in one message. In addition, recurring timers of 60 min or
+  more that come due while another active timer of the same orchestrator (and same person, for ops-worker) is due within
+  the batching window (45 min, capped at 25% of the waiting timer's own period) hold briefly until that sibling fires so
+  both go in one turn carrying every timer's note — without altering anyone's timer schedule. One-shot (`at`) timers,
+  sub-hourly polls, startup catch-ups and budget-held fires never wait (though a recurring timer due shortly before a
+  one-shot timer will ride with it). `set_timer` and `list_timers` also surface overlapping or close-firing active timers
+  so orchestrators merge them (`update_timer` + `cancel_timer`) instead of adding duplicates. A fire that comes while one
+  still waits joins it ("fired 3 times since it was last delivered"). What came due while FF Factory was down goes once at
+  startup, with the count ("5 fire(s) missed while FF Factory was down"), and the next fire is set from now, not a burst.
+  With `skip_if_busy`, a fire during a turn is skipped instead.
 - **Caps, and why.** 20 active timers per orchestrator (standing jobs are a handful; more is a loop). Every N minutes
   at least 5 (anything faster belongs in code, not a model's turn). 96 timer messages per orchestrator in any 24 hours,
   one every 15 minutes all day: messages are turns, which is what costs tokens, and coalescing means one message per
@@ -3240,7 +3469,19 @@ compacts every orchestrator of this portal, the dispatcher included, by itself (
   until the conversation has had no turn for `orchestrator.compactIdleSeconds` (default 120): no message from its person,
   no harness message (a worker's report, a dispatch, a timer, a wake_me), and nothing mid-turn. Every message opens a
   turn, so anything that arrives starts the wait again from that turn's end. From the hard threshold on, it compacts
-  after the turn as below, however busy the conversation is. A hard threshold at or under `compactAtTokens` (or 0), or
+  after the turn as below, however busy the conversation is: at the turn's end itself, with `/compact` put ahead of any
+  message its process has not read yet (w9025). Checked 2 s later instead, a burst never let it in: an orchestrator on agy
+  answers one message per turn and says idle after each, so the next turn of a burst started within milliseconds, and
+  lothsahn's (204dd77f) ran from under its soft trigger (quiet at 07:21 UTC, no compaction) to 284,524 tokens through the 150,000 hard limit while 37 Sunday-hold lifts
+  sent it dispatch notices (2026-12-12). On agy it does not even wait for the turn's end (w9038): agy compacts nothing
+  inside a turn, and the dispatcher (f8862ae9) grew to 228,468 tokens the same morning in turns of up to 34 tool calls.
+  So when a tool of an agy coordinator's turn answers with the context at the hard limit and a compaction due (the
+  same rules as at a turn's end: none retried or just cut off), FF Factory stops the turn there, as a person's stop
+  does (the transcript says "FF Factory stopped this turn at a tool boundary at N tokens …"), compacts at once, and
+  sends a `[FF Factory] Your last turn was stopped …` note behind the compaction: carry on with that turn's work,
+  quoting the message the turn was answering (who sent it, its first 1,500 characters). A Claude Code orchestrator's
+  CLI compacts inside a turn by itself and is never stopped (server/autoCompact.ts `midTurn`, SessionHandle
+  `stopToCompact`; e2e/fakeAgent.ts `#steps` is the long turn the tests run). A hard threshold at or under `compactAtTokens` (or 0), or
   0 seconds, compacts at once, as before w1538: with this portal's `compactAtTokens` 80,000 the defaults give "after 2
   quiet minutes from 80k, at once from 100k", and with the code's default 200,000 they change nothing. Both are set live
   with `set_app_config` (seconds 0-3,600; tokens 0 or 50,000-900,000) and read at each check. On the portal VM,
@@ -3324,13 +3565,61 @@ timer), the two answers after it had, between them, all 23 eight-character ids (
 and 61 of the 62 request ids: w478 was missing,
 but the question it labelled ("brighten the lamps after w478?") was kept.
 
+## Doing what the page does: `portal_action` (w8928)
+
+Ben, 2026-12-09: "in general everything this webapp can do, like new users or whatever, should be able to be done
+agentically. very rarely should i have to use the UI as a human". A person's own orchestrator has `portal_action` (group
+`admin`): it runs one of the page's own HTTP routes in the portal's process, signed in as its person. The route is the
+same handler their click calls, with the same checks: an admin's route checks the admin flag, an owner's the owner role.
+The orchestrator reaches exactly what its person's page reaches. The dispatcher, workers and standing agents do not
+have the tool.
+
+- **No method:** it answers the list of what it runs and what stays the person's click, each with why.
+- **GET:** any route the page reads, with no words (`/api/admin/people`, `/api/devices`, `/api/vault`, `/api/standing`).
+- **A change** (adding a login, a set-password link, project grants, renaming or archiving a project, assigning a
+  machine, lending vault entries, approving a delegation, a timer, a permission answer): a turn of the person's own,
+  or their words for it verbatim in `words` after a relayed message joined, the same gate as `set_app_config`.
+- **A delete, remove, revoke, unassign or interrupt** (unassigning a machine, removing a vault entry, revoking a
+  machine's credential, deciding a device, stopping or deleting a session, deleting a standing agent, removing a
+  machine): only in a turn the person started with a message of their own. A check-in, a timer or a relay is not one.
+- **A Google sign-in to Antigravity CLI** (w8013): `POST /api/vault-agy/start` with `{name, owner}` (e.g. `agy-ben`)
+  starts it and answers `page`, a link to the portal's own sign-in page. Hand the person that one link (it holds no
+  secret): they sign in to Google there and paste the code Google shows, or that page's whole address, on the same page.
+  The code never goes through a chat, a ledger or a log. `GET /api/vault-agy/<id>` shows where it got to, and the
+  account's plan and quota once it is done (docs/vault.md section 16).
+- **Stays the person's click:** a secret they type (adding a vault entry, rotating one), the code of Google's sign-in
+  for Antigravity, their browser's push subscription, microphone and speaker, their own files to attach, signing in or out
+  and choosing their password, and speaking as them in a chat (a message, a reaction, a card's answer, marking messages
+  read). An agent speaks as itself (`message_agent`, `message_person`, `ask_person`). Resetting an orchestrator is
+  refused because it would end the conversation the call runs in.
+- **A set-password link** (`POST /api/admin/people`, `POST /api/admin/people/<login>/link`) comes back to the person's
+  own orchestrator only, as they asked. It goes to them in their chat, never into a brief, a ledger note or a log.
+- **Logged:** every change is logged with the person, the route, the answer's status and their words (never the body).
+- **Device decisions:** under `ownerDeviceApproval` "enforce", an owner reaches their own orchestrator only from an
+  approved browser or the tailnet, so a decision in a turn they started counts as theirs from an approved channel.
+
+`server/portalAct.ts` lists every route of `server/index.ts` that changes something, with its class. `portalAct.test.ts`
+fails when a new route is not in the list, so a button added to the page is never left without a route for agents. The
+synthetic request carries no cookie and is never from this machine's own address. Only a request object the portal
+made itself is signed in (`Auth.actAs`).
+
+Examples, as Ben's orchestrator calls them on his words:
+
+- Lend his Claude sign-in to Wingman (Vault, "Your Claude sign-in in your projects"):
+  `portal_action {method: "PUT", path: "/api/vault/lending", body: {project: "wingman", on: true}}`.
+- Kyle's set-password link (Projects & People, "Link"): `portal_action {method: "POST", path: "/api/admin/people/kyled/link"}`.
+- A new login on Wingman: `portal_action {method: "POST", path: "/api/admin/people", body: {username: "...", displayName: "...", projects: {wingman: "member"}}}`.
+
+Never give a person click-steps for something `portal_action` or another tool does. When neither does, hand up a
+request to add a route (evidence-gate lesson `research-the-route-before-you-say-cant.md`, "No click-steps for what an agent route does").
+
 ## Where messages go
 
 | message | to |
 |---|---|
 | `[work request]`, `[work update]` | the dispatcher, gathered for 1.5 s per person |
-| `[dispatch]` (a decision) | the orchestrators of the people the request is for; a question only to its filer |
-| `[worker update]` (a turn an orchestrator started ended, or a permission is waiting) | the orchestrators of the people the worker works for: its requests' requesters, else whoever started it, else the system payer. The ledger records the worker's last line; the dispatcher is not woken |
+| `[dispatch]` (a decision) | the orchestrators of the people the request is for; a question only to its filer. Routine status decisions (`started`, `queued`, `blocked`, CI `unblocked`, `sent`, `linked`, `merged`) go straight to chat as plain system lines without waking the orchestrator and batch into its next real turn's digest ([Display-only harness messages](#display-only-harness-messages-skip-waking-personal-orchestrators-w9224)) |
+| `[worker update]` (a turn an orchestrator started ended, or a permission is waiting) | the orchestrators of the people the worker works for: its requests' requesters, else whoever started it, else the system payer. Status-only `still open:` updates skip waking the orchestrator and go straight to chat + next-turn digest (w9224). The ledger records the worker's last line; the dispatcher is not woken |
 | `[ledger]` | the dispatcher: after a restart or a fresh conversation, the requests still waiting (what it had not answered died with its process); and when requests are queued and a worker ends a turn, after 30 s of quiet, at least 2 minutes apart and at most 20 an hour (a wake that comes too soon waits) |
 | a failed worker of an open request | the dispatcher, as a `[work update]` |
 | a worker's still-open line handing the dispatcher legs to start ("the dispatcher starts the ten rows above"), with its report; a request running fewer legs than its people's standing "keep N running" (w2956) | the dispatcher, as a `[work update]` |
@@ -3510,7 +3799,8 @@ orchestrator's `ask_person`):
 
 - **One question per decision**, in a plain sentence a person understands without opening anything. Several decisions are
   several questions; each is a card of its own with its own buttons (w6925), its answer recorded with
-  update_work answers_question <n>, and the wait clears when the last is answered.
+  `update_work` `answers_question <n>` (1-based original question number, kept stable as earlier questions are answered, or
+  `"all"` to answer every remaining open question in one note, w9197), and the wait clears when the last is answered.
 - **2 to 4 answers**, each a full sentence in the person's voice ("Put it in, without the newest step"), the one you recommend
   marked `recommended` (shown first, marked). An action is a question too: "Have you rebooted the m3 and logged in?" with
   "Done: the m3 is back" / "Not today".
@@ -3820,6 +4110,21 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   them ([Calls a gate refused](#calls-a-gate-refused-w830)), and recording a conditional decision is not counted. In a
   turn the person's own timer started the limit is theirs in `orchestrator.timerFilingsPerMessage` (Lothsahn's 100,
   w1867; [Timers](#timers)), counted with the rest.
+- **Notes and priorities are not filings** (w9350). An update_work that only adds a note (an answer included) or sets
+  a priority on the person's own request creates no work, so it counts toward no limit, in any turn (`notesOnly`,
+  `spendUpdate`); it is still tallied for the investigation bug. A close, reopen, hand-off, hold, report mark or grant
+  counts as before, and so does a note on another owner's request.
+- **Handed-up follow-ups have a budget of their own** (w9350). On 2026-12-16 nine FFU parity passes (w9307,
+  w9309-w9316) handed lothsahn about 140 bugs, and lothsahn's standing rule is to file them at once; the filings limit
+  filed 20 and held the rest until lothsahn wrote ("Why are you waiting for my message to file the bugs?"). Now
+  file_follow_ups and the hand-up card's File (`fileFollowUps`, `fileHandUps`: `file(..., { followUp: true })`) count
+  against `FOLLOW_UP_FILINGS_PER_MESSAGE` (200) since the person last wrote, in any kind of turn, and never against
+  `orchestrator.filingsPerMessage` (nor does that limit hold them). Every other guard of request_work still holds (a
+  repeat returns the open request, declines, gates). Each is a brief a worker wrote and nobody filed yet, so a loop of
+  the orchestrator alone cannot make more; the ceiling stops a runaway of hand-ups: the 201st is held and offered back
+  with the person's next message, and reaching 200 files an investigation bug ("Investigate: <person>'s orchestrator
+  filed 200 handed-up follow-ups ...", its own tally, so a real backlog does not also trip the 100-filings one).
+  A request_work with follow_up_of stays on the filings limit.
 - **At 100 filings FF Factory files an investigation bug itself** (w1867, lothsahn: "The bug filing should be allowed at
   the 100 limit. It should be part of the harness for any turn. Any orchestrator that hits 100 in a turn should file an
   investigation bug, the orchestrator should not have to do it."). Every filing a personal orchestrator makes is
@@ -3893,7 +4198,7 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   `RELAYED_MARK` (`shared/conditional.ts`) in an orchestrator. In such a turn `Orchestrators.turnOwnWords` passes a gate
   above only with `words` quoted from the person's own message (`inPersonWords`), or their click on a card
   (`reactionTurn`); a turn only they wrote passes as before, words or not. The gates: `ops_worker` `send`/`deploy`/
-  `restart` (`deploy`'s text counts as words), `set_app_config`, `set_ffbox_config`, `set_pool`, `approve_delegation`,
+  `restart` (`deploy`'s text counts as words), `set_app_config`, `set_ffbox_config`, `set_pool`, `set_default_model`, `approve_delegation`,
   `delete_memory`, `restore_memory`, `request_work` and `update_work` (`humanAsked`, approve/decline, close/reopen of
   another's, `main_clone`, `when`, an owner acting on another owner's request), the `message_person` loop guard and
   `dispatcherHeardPerson`. A refusal inside `request_work`/`update_work` stays a `GateRefused`, so it is held and
@@ -4137,6 +4442,14 @@ orchestrator asks every question to its person with **`ask_person`**, one at a t
   allowlist" was), so the evidence-gate checklist for cards (ff-agents) carries the rest. A wait recorded without a good
   `about` (from before, or the dispatcher's own) shows the request's own first sentence instead (`whatOf`), and its
   [needs you] asks the orchestrator to say what the request does before it asks.
+- **Plain, short cards with no internals** (w9137). lothsahn, 2026-12-13: "These cards are still complex. Can you make
+  sure each card gives me only what you think I need to make a decision and communicate it to you?". `shared/cardContext.ts`
+  `cardClarityProblem` runs on `ask_person`, `waiting_on_person` and `decide_work ask`: questions are capped at 200
+  characters of words (`CARD_QUESTION_MAX`), option consequences at 200 (`CARD_DESCRIPTION_MAX`), and file names/paths,
+  backtick code, `snake_case`/`camelCase`/`::` code identifiers, CLI flags, worker/session/commit ids, curated internal
+  jargon (`daemon`, `per-slot`, `warn-only`, `shell-group`, `TSV`, `ffu-lint`, `PR gate`, etc.) and bare request/report
+  ids without plain meaning beside them are refused with what to say instead. `about` (w7369) stays required so cards
+  keep plain-English context without leaking internals.
 - **Stills and clips in the card** (w1419). Ben, 2026-10-16: "I need to see screenshots of what you're talking about", then
   "i dont see any previews". Since w1397 a look to OK or a placement to pick is asked with `ask_person`, and the card printed
   its question and descriptions as plain text: an `![Option A at 1280](</srv/fff/review/…png>)` in an option showed as those

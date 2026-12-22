@@ -12,7 +12,7 @@ import { factoryInstalls, type PrivacyContext } from './privacyGuard.ts';
 import { portalDropReader } from './rerunGuard.ts';
 import { localPluginEnv } from './pluginPaths.ts';
 import { editorBenchGateFor, GATE_HOOK_TIMEOUT_S } from '../machine/editorBenchGate.ts';
-import { foreignTimedHold, ownTimedHold, readCrashHold, readTimedAsk } from '../machine/benchLock.ts';
+import { foreignTimedHold, ownTimedHold, readBenchRefusal, readCrashHold, readTimedAsk, readWorkBars } from '../machine/benchLock.ts';
 import { personHoldReason } from '../machine/personPlay.ts';
 import { closedRefusalFor } from '../machine/benchTurn.ts';
 import { writeLockSpawner } from '../machine/writeLock.ts';
@@ -89,16 +89,41 @@ export const questionsShape = (bare = false) => {
   };
   const words = d(`ONE plain question of at most ${CARD_QUESTION_CHARS} characters (its stills aside), readable without opening anything; no file paths, PR lists or ids. A still: ![what](<absolute path>).`);
   const label = d('A full-sentence answer in their voice, sent as their words; never just "Yes". Over 90 characters it is shortened and the full text goes in its description.');
-  const desc = d('One line: what it means.');
+  const desc = d('One line: what it changes and what it costs/saves (or "not measured"). Prefer structured changes + cost fields.');
+  const changes = d('Structured: what picking this option changes, in a few plain words (w9238).');
+  const cost = d('Structured: what it costs or saves with basis, or "not measured" / "no change" (w9238).');
   const rec = d('true on the ONE you recommend.');
+  const stillShape = z.object({
+    path: str(400, 1, d('Published portal path (/srv/fff/review/...) from publish_review.')),
+    look_at: str(200, 1, d('What to look at or compare in this still ("jagged vs smooth station edges").')),
+    sides: str(120, 0, d('Which side is which in a comparison ("left: off, right: 2x").')).optional(),
+  });
+  const stills = z.array(stillShape).max(4).optional().describe('Structured stills/clips (<=4): portal assembles each into a captioned preview (w9238).');
   const options = z.array(
-    z.object({
-      label: str(LABEL_INPUT_CHARS, 1, label),
-      description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
-      recommended: rec ? z.boolean().optional().describe(rec) : z.boolean().optional(),
-    }),
+    bare
+      ? z.object({
+          label: str(LABEL_INPUT_CHARS, 1, label),
+          description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
+          recommended: z.boolean().optional(),
+        })
+      : z.object({
+          label: str(LABEL_INPUT_CHARS, 1, label),
+          description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
+          changes: str(160, 0, changes).optional(),
+          cost: str(120, 0, cost).optional(),
+          stills,
+          recommended: rec ? z.boolean().optional().describe(rec) : z.boolean().optional(),
+        }),
   );
-  const asks = z.array(z.object({ question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words), options: bare ? options : options.min(MIN_OPTIONS).max(MAX_OPTIONS) }));
+  const asks = z.array(
+    bare
+      ? z.object({ question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words), options })
+      : z.object({
+          question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words),
+          stills,
+          options: options.min(MIN_OPTIONS).max(MAX_OPTIONS),
+        }),
+  );
   return bare ? asks : asks.min(1).max(MAX_ASKS);
 };
 
@@ -133,6 +158,12 @@ export interface LaunchSpec {
    * start down to DISK_CLEANUP_FLOOR_GB free. An older daemon ignores it, and the worker waits as before.
    */
   diskCleanup?: boolean;
+  /**
+   * w5616 (lease stage 3): a request this worker serves is in the ffu repo (WorkItem.repo, shared/capacity.ts isCargoRepo):
+   * under daemon.json `ffuSlotLease` "start" the daemon takes an ffu slot for it before its agent starts (machine/daemon.ts
+   * leaseAtStart). An older daemon ignores it, and the worker takes its slot itself.
+   */
+  ffuWorker?: boolean;
   /** w2014: add the read-chain nudge (server/readChainHook.ts), a PostToolUse hook; a pilot worker's. An older daemon ignores it. */
   readChainNudge?: boolean;
   /** Only the MCP servers named here (plus `mcp`); false loads the user's own too. */
@@ -175,6 +206,8 @@ export interface LaunchSpec {
      * then judges commands naming it one by one (server/mainCloneGuard.ts). An older daemon ignores it and refuses them all.
      */
     mainClone?: { path: string; requests: string[] };
+    /** w8934: repos this worker may not change: not every person it acts for is an owner of Final Factory (server/githubAuthority.ts). An older daemon ignores it. */
+    ownerOnlyRepos?: string[];
     /** w3670: the daemon's folder a worker reads its diagnostic files in (server/daemonReads.ts). An older daemon ignores it. */
     daemonReads?: { dir: string; root?: string };
     /** w17: the privacy guards (server/privacyGuard.ts), worked out where it runs. An older daemon ignores it. */
@@ -203,6 +236,8 @@ export interface LaunchSpec {
   transcriptLabels?: boolean;
   /** w5702: the transcripts folder, when the lock lets claude write only its own conversation's (machine/transcriptLock.ts). */
   writeLockTranscripts?: string;
+  /** w5616: slot fence "on" on Linux: this agent's slot Claude home; a launch in another home gets `claude` whole (writeLock.ts slotClaudeArgs). */
+  writeLockSlotClaude?: { sandbox: string; claudeHome: string; claudeDir: string };
   /** Created before the process starts: `cwd` itself, and these files (relative to cwd) when missing. */
   init?: { files?: Record<string, string> };
 }
@@ -260,6 +295,8 @@ export const CATALOG = {
   machine_cleanup: {
     dry_run: z.boolean().optional().describe('List what the pass would remove and what it would keep, removing nothing.'),
   },
+  /** w8518: a worker asks its own Windows machine's daemon to run prompt-rules --remove-gone (Agents.workerRemoveGone). */
+  firewall_remove_gone: {},
   /** w2969 (docs/orchestrators.md, "Follow-up requests"): briefs a worker wrote for new requests, which only an orchestrator can file. */
   hand_up_requests: {
     items: z
@@ -295,7 +332,8 @@ export const CATALOG = {
     who: z.string().min(1).max(120).describe('Whose action it waits on: a name ("Ben"), several separated by commas, or "a reviewer".'),
     what: z.string().min(1).max(400).describe('What they must do, in a line ("reboot the m3 and log in: FileVault asks for a password").'),
     questions: questionsShape().describe(`What their card on the dashboard asks: ONE question per decision (several decisions: one each, at most ${MAX_ASKS}, a card each, w6925), each with 2 to 4 full-sentence answers as buttons, your pick marked recommended, each answer's description saying what it does and costs (time, spend, risk). An action ("reboot the m3") is a question too: "Have you rebooted the m3 and logged in?" with "Done: the m3 is back" / "Not today". Stills and clips go in as ![what](<path>) previews, by the path publish_review answers (a path on your own machine shows on no card); pull requests, ids and report text stay in your report.`),
-    about: z.string().min(1).max(WAIT_LINE_CHARS).describe('What the request is and why you ask now, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead; the fix is ready and needs your go"); shown under the question, above the answers. Not the title again; an id or a PR number is no word (w7369: at least 8 plain words).'),
+    about: z.string().min(1).max(WAIT_LINE_CHARS).optional().describe('What the request is and why you ask now, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead; the fix is ready and needs your go"); shown under the question, above the answers. Not the title again; an id or a PR number is no word (w7369: at least 8 plain words).'),
+    what_changed: z.string().min(1).max(WAIT_LINE_CHARS).optional().describe('Alias for about: what changed and why it matters now, in one plain line (w9238).'),
     after: z.string().min(1).max(WAIT_LINE_CHARS).describe('What happens once they answer ("I merge the fix and it ships in the next dev build"; "I build the picked look and bring you its clip").'),
     request: z.string().max(16).optional().describe('The request ("w665") it is about, when you serve several; default: all of them.'),
     decided_override: z.string().max(300).optional().describe('Only after a refusal that their note already decided it (w2085), or that their own notes on the request may settle a question (w2756): what those notes leave open, for each question. Logged on the request.'),
@@ -490,7 +528,7 @@ export const CATALOG = {
     state: z
       .union([LIVE_STATE, z.array(LIVE_STATE).min(1).max(WORK_LIVE_STATES.length)])
       .optional()
-      .describe('Only requests in these live states: working (mid-turn, or between turns with its own work going), sleeping (its worker is stopped until its own check-in and holds no sandbox, agent slot or job), waiting (on input: a person must act), queued (capacity only), blocked (on a thing: another request, a deploy, a machine, a usage limit, a lock, a time, CI), paused (its worker set it aside for another request), followup (merged, follow-up pending), stalled.'),
+      .describe('Only requests in these live states: working (mid-turn, or between turns with its own work going), sleeping (its worker is stopped until its own check-in and holds no sandbox, agent slot or job), waiting (on input: a person must act), queued (capacity only, or not decided by the dispatcher yet), blocked (on a thing: another request, a deploy, a machine, a usage limit, a lock, a time, CI), paused (its worker set it aside for another request), followup (merged, follow-up pending), stalled.'),
     person: z.string().max(64).optional().describe('Only the requests of this person (user id or display name).'),
     offset: rangedNumber(0, undefined, 'Skip this many matching requests (the next page).').optional(),
     limit: rangedNumber(1, 50, 'Requests per page, default 20; a page also stops at 40,000 characters.').optional(),
@@ -733,7 +771,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   })());
   // w3758: a worker with a vault GitHub token keeps the token's last calls for the portal's CI waits and merges, and hears
   // when one command of its own spent hundreds of them (server/ghSpendHook.ts).
-  const spend = spec.env?.GH_TOKEN ? ghSpendHooks(rateLimitReader(spec.env.GH_TOKEN)) : undefined;
+  // w9813: and its commands that would fan GitHub calls out in parallel are refused (server/ghFanOut.ts).
+  const spend = spec.env?.GH_TOKEN ? ghSpendHooks(rateLimitReader(spec.env.GH_TOKEN), Date.now, { env: agentEnv }) : undefined;
   const hooks = [
     sandboxGuard({
       sandboxId: g.id,
@@ -748,6 +787,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       junctionRmEnforce: g.junctionRmFence === 'on',
       ...(g.daemonReads ? { daemonReads: g.daemonReads } : {}),
       mainClone: g.mainClone,
+      ...(g.ownerOnlyRepos?.length ? { ownerOnlyRepos: g.ownerOnlyRepos } : {}),
       ...(g.privacy ? { privacy: privacyContext(g, agentEnv) } : {}),
       ...(sshRefused ? { workerSsh: true } : {}),
       editorRunning,
@@ -763,6 +803,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       ...(g.workerRoot ? { personBusy: () => personHoldReason(g.workerRoot) } : {}),
       // w3740: no game player for a request whose player or timed leg here last took the machine down, until a person says yes.
       ...(g.workerRoot ? { crashHeld: () => readCrashHold(g.workerRoot, agentEnv.FF_SESSION_ID) } : {}),
+      // w9771: enforce noGpuWork, noLoadTests, and refused exclusive bench-lock guards (even when a brief names this machine).
+      ...(g.workerRoot ? { workBars: () => readWorkBars(g.workerRoot), benchRefusal: () => readBenchRefusal(g.workerRoot, agentEnv.FF_SESSION_ID) } : {}),
       // w1829: no Unity MCP call into an editor another worker's timed run closed; it says why and when it comes back.
       ...(g.workerRoot ? { benchClosed: () => closedRefusalFor(g.workerRoot, g.id) } : {}),
       // w1923: no timing measurement (an editor snippet reading a clock, a Performance test, a profiler capture) without an
@@ -824,6 +866,6 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     ...(spec.claudeExecutable ? { pathToClaudeCodeExecutable: spec.claudeExecutable } : {}),
     ...(spec.fence ? { spawnClaudeCodeProcess: fenceSpawner(spec.fence) } : {}),
     ...(spec.transcriptLabels && process.platform === 'win32' ? { spawnClaudeCodeProcess: lowTranscriptSpawner() } : {}),
-    ...(spec.writeLock && process.platform === 'linux' ? { spawnClaudeCodeProcess: writeLockSpawner(spec.writeLock, { transcripts: spec.writeLockTranscripts }) } : {}),
+    ...(spec.writeLock && process.platform === 'linux' ? { spawnClaudeCodeProcess: writeLockSpawner(spec.writeLock, { transcripts: spec.writeLockTranscripts, ...(spec.writeLockSlotClaude ? { slotClaude: spec.writeLockSlotClaude } : {}) }) } : {}),
   };
 }

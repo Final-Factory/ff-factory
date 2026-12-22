@@ -1,3 +1,4 @@
+import { socketUrl } from '../base';
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import type { LiveViewInfo } from '../../../shared/types';
 import { liveReady, type LiveReady } from '../../../shared/liveReady';
@@ -100,7 +101,7 @@ function useLiveFrames(sessionId: string, enabled: boolean, canvas: RefObject<HT
 
     const open = () => {
       if (stopped || sock || document.visibilityState === 'hidden') return;
-      const s = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/live/${encodeURIComponent(sessionId)}`);
+      const s = new WebSocket(socketUrl(`/live/${encodeURIComponent(sessionId)}`));
       s.binaryType = 'blob';
       sock = s;
       received = 0;

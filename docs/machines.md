@@ -48,7 +48,7 @@ login, restarts if it dies, and reconnects by itself: every ~2 s for the first t
 ends at once), then backing off to 30 s; a ping every 20 s, and a dead connection is dropped after 45 s
 without a pong. Either side judges the other only on a heartbeat that ran on time: a beat that comes more than 10 s late
 means its own event loop was blocked, so it pings and judges on the next beat (`linkBeat`, `server/loopWatch.ts`; the
-portal since w1377, the daemon since w4926, after BEAST dropped eight times in 96 minutes on 2026-11-20). The daemon's own
+portal since w1377, the daemon since w4926, after BEAST dropped eight times in 96 minutes on 2026-11-20). The daemon's side beat (w8416, `machine/linkBeat.ts`, `server/sideBeat.ts`) keeps the link through a main loop held inside one long native call, which no stack read or priority reaches (BEAST, 2026-12-05: 45 to 186 s inside a file call while CPU-hog legs ran): a thread of its own POSTs `/machine/beat` `{ mainAgeMs }` with the machine's token every 10 s once the main loop is 15 s late, and the portal keeps a link whose pongs stopped while that beat is under 30 s old and the hold under 170 s (`SIDE_KEEP_MS`, just under the freeze watch's kill). Its log lines are `link beat: ...` in daemon.log and `the link is kept (w8416)` in the portal's; `FF_LINK_BEAT=off` turns the thread off. The daemon's own
 loop watch writes `event loop: blocked for N s ...: the daemon answered nothing meanwhile` to daemon.log for any block of
 5 s or more, and a 10-minute summary line. That line comes only once the block is over, so the freeze watch
 (`machine/freezeWatch.ts`, w6555) says it during one: a thread of the daemon's own, with an event loop of its own, reads a
@@ -131,6 +131,31 @@ daemon, a reboot is the one fix left that needs nobody at the machine, but only 
 It came in two reviewed stages (lothsahn's lockout rule): stage 1 only logged `would reboot now (warn only)`; stage 2
 reboots ("Build the live stage now; it gets its own independent review before it merges", lothsahn). The switch is
 `SUPERVISOR_REBOOT_LIVE` in `server/machineDeployWin.ts`; set to false, the supervisor goes back to warn only.
+- **Opt-in per machine, off by default (w8513).** lothsahn's standing rule: never reboot LothDesktop or BEAST. On
+  2026-12-05 at 23:49:42Z BEAST's supervisor rebooted BEAST (`self-reboot: rebooting now`, then `shutdown.exe started the
+  reboot` in supervisor.log; the System log's event 6008 for the shutdown, no bugcheck) after a daemon the freeze watch
+  killed stayed stuck mid-exit (`Kill`: "Access is denied") under a full-core load. A machine now reboots itself only when
+  its daemon's folder holds the file `supervisor-may-reboot`, which no install or update writes. Without it the episode
+  is logged (`self-reboot: stuck N min, no reboot: this machine has not opted in to rebooting itself (...)`) and the
+  machine's panel shows it not eligible with that reason: the alert, while the supervisor keeps ending and restarting the
+  daemon as a process. `Reboot-Now` and `Nt-Now`, the two functions that call `shutdown.exe` and `NtShutdownSystem`, read
+  the file too, so no path reboots without it (`server/supervisorWinReboot.test.ts`). macOS and Linux have no reboot path:
+  their launchd and systemd supervisors only restart the daemon (`server/noReboot.test.ts`).
+  Each install and each rollback also writes `supervisor-no-reboot` on a machine without `supervisor-may-reboot`, since a
+  supervisor from before w8513 (one a rollback puts back from `run-daemon.ps1.old`) reboots unless that file is there. To
+  opt a machine in, an administrator creates `supervisor-may-reboot` and deletes `supervisor-no-reboot`.
+- **A daemon that won't end is told to a person (w8521).** Each daemon the supervisor could not end (its kill refused, stuck
+  mid-exit) goes into `logs/supervisor-reboot.json` as `abandoned` ({pid, since, why}) while it still runs (checked on the
+  held process handle, not by pid). The portal tells the orchestrator and the host's devices once per pid (`stuckAlert`),
+  even when a fresh daemon links beside it at once, and once per stuck episode whose reboot a guard held back; the
+  machine's panel shows the pid. A supervisor that starts again (an update) keeps telling a leftover from the state file, but
+  only the same process (one started before it was left behind, held by its handle). A machine offline 30 minutes whose last state
+  had `stuckSince` is alerted with or without work waiting, saying a daemon process would not end; a leftover beside a
+  working daemon was told when it was left behind, so offline after that is the ordinary alert. Ending it is a person's step
+  at that machine (Task Manager or `taskkill /F /PID <pid>` as an administrator, or a restart): FF Factory never reboots for
+  it unless the machine opted in. Limits: the daemon sends its state only while linked, so a machine where no daemon links
+  at all is heard only through the offline alert, and only when its last state reached the portal; the offline alert is
+  kept in memory, so a portal restart can send it once more.
 - **A stuck episode** begins when `run-daemon.ps1` finds its daemon stuck mid-exit (its marker named it and it is still there,
   counted from the marker's time) or a restart asked of it ends nothing. It ends when the daemon running then says it works:
   every 30 s the daemon writes `logs\daemon-alive.json` (`{pid, at, linked}`, `machine/selfReboot.ts`), and one from the
@@ -140,8 +165,8 @@ reboots ("Build the live stage now; it gets its own independent review before it
   welcomed this link, not only that a socket opened.
 - **After 15 minutes** (`SUPERVISOR_REBOOT_AFTER_S`, from when the stuck state began) of an episode still going, the
   supervisor reboots the machine, once per episode, unless a guard holds it, said once per guard: `self-reboot: stuck N
-  min, no reboot: <why> (w6792)`. The guards, in order: a file `supervisor-no-reboot` in the daemon's folder (the off
-  switch); the machine would not come back by itself, or that is not read yet (below); a daemon started under 2 minutes
+  min, no reboot: <why> (w6792)`. The guards, in order: no file `supervisor-may-reboot` in the daemon's folder (the opt-in,
+  w8513); a file `supervisor-no-reboot` there (the off switch); the machine would not come back by itself, or that is not read yet (below); a daemon started under 2 minutes
   ago (it gets as long as a link takes); a daemon that works but cannot reach the portal (below); another session at the
   console; the console's idle time unreadable; keyboard or mouse input at the console in the last 30 minutes
   (`GetLastInputInfo`, the console session's own reading); a reboot of its own in the last 6 hours (`lastLiveAt`, kept
@@ -417,6 +442,22 @@ daemon.json `"env"`.
   mid-turn only, and a message that finds them full waits in the portal's queue instead of being refused; the daemon's
   own start check counts the same way, and idle finished workers are stopped by the portal's reaper
   ([orchestrators.md](orchestrators.md#agent-limits-and-idle-workers), w384).
+- **Light-agent headroom and queue-wait exclusion** (w9530, `shared/agentBudget.ts`). Lightweight agent-only workers in
+  light agent folders (w5924, measured peak ~0.7 GB RAM on `m5` vs. 8–12 GB for a Unity editor) previously shared the
+  same flat `max_sandbox_agents` cap as heavy game-sandbox workers, and workers waiting idle in local resource queues
+  (`ffu-slot`, `bench`, Unity slots) still held mid-turn slots. On multi-slot machines (`agentCap >= 2`) whose daemon
+  advertises `lightCap` in its hello:
+  - Total mid-turn capacity across game sandboxes, light folders and standing agents is `totalAgentCap(baseCap, true)` =
+    `2 × agentCap` (`beast` 6→12, `m5` 6→12, `lothdesktop` 10→20, `biscuit` 4→8; 1-slot machines such as `lothlaptop`
+    stay at 1 to preserve w1832/w2055).
+  - Heavy game-sandbox workers remain capped at `agentCap` (plus free sandboxes, `max_unity`, and 85% RAM), so light
+    agents no longer block game work when game sandboxes and editors are free.
+  - Extra light-agent headroom above `agentCap` pauses at `RAM_BUSY_PCT` (85%), and all new agent-only starts stop at
+    `AGENT_RAM_CRITICAL_PCT` (95%).
+  - Active local queue waiters (`queueWaitingSessions`: `ffu-slot` waiters seen within 3 minutes and not holding a slot,
+    `bench` waiters not running, and `unity` slot waiters) are excluded from the mid-turn count on both portal and daemon.
+  - `loadOf` (w2054) divides active `midTurn` by the effective total cap so light agents no longer report a false 100%
+    load when CPU and RAM have headroom.
 - **Count census** (w5972, warn only). The two counts can disagree. On 2026-11-26 placement counted beast at "2 of 6"
   while its daemon counted six agent hosts it had adopted at start, some of them stale copies of moved requests. The
   daemon's agent-cap refusals now name the agents they counted (`; counted: 11a84ee9 (slot1, running), d732483b (slot3,
@@ -1069,7 +1110,10 @@ CPU went to 93-94% (the portal's placement lines, 08:49-08:50Z), it stopped answ
 jobs died with it. So `machine/noCiRunners.ts` NO_CI_RUNNERS names the machines that run no CI runner, ffu's or the game's,
 by daemon id; lothlaptop is the only one. The rule is in the daemon's code, not in daemon.json or the portal's config,
 because the machine standard heal raises daemon.json's runner modes again at each update, and a portal hold lapses after
-12 h without the portal and resumes a suspended listener for 10 minutes a week. On a machine named there:
+12 h without the portal and resumes a suspended listener for 10 minutes a week. Since w8509 LothLaptop takes CPU build
+and test work from the portal again (its noGpuWork and noLoadTests settings, "A computer's work settings" below), but its
+CI runners stay off here: four gate builds at once are the load that took it down, and a runner takes jobs the portal
+cannot steer. On a machine named there:
 
 - **No start route.** RunnerEnv never restarts or revives a runner (`held`); the load gate starts none after a hold (its
   answer is "not started: this machine runs no CI runner", so the root is not tried again); the host guard starts none after
@@ -1094,7 +1138,66 @@ because the machine standard heal raises daemon.json's runner modes again at eac
   `gh api -X DELETE orgs/Final-Factory/actions/runners/<id>`): the vault's GitHub tokens read runners only (docs/vault.md,
   "Self-hosted runners (organization)"; a delete answered 403 on 2026-12-05). Meanwhile they stay offline, and GitHub hands
   a job only to an online runner.
-- **Lifting it** is a PR that removes the machine's line, then renaming the files back there.
+- **Lifting it** no longer needs a PR for the runners: the `ci_runners` setting (w9551, "Scaling CI runners" below) says how many of each kind run there, and its code default for LothLaptop is the w9541 allowance (all four). Its other routes (adopt, place, logon entry, revive, start after a hold or a grow) stay off until its line leaves the table.
+- **Allowed runners (w9541).** `CI_RUNNERS_ALLOWED` names runners a machine in the table runs all the same. lothsahn,
+  2026-12-17: "Actually turn on all 4": LothLaptop runs `ffu-lothlaptop-1..4` again. Every other route stays off there
+  (no adopt, place, logon entry, revive, or start after a hold or a grow); the look itself, every 2 minutes there instead
+  of 10, puts an allowed runner's set-aside registration back (only where the file itself is missing), sets its `.env`
+  build lines (lothsahn, the same day: "Just turn them on", "If the laptop shuts off, it shuts off": `FFU_BUILD_SLOTS=4`,
+  so all four build at once; `FFU_BUILD_JOBS` and `CARGO_BUILD_JOBS` 16; `RUST_TEST_THREADS` 32), never ends its listener, and starts it
+  through its own scheduled task (`Start-ScheduledTask`, the task unchanged) when no listener of it runs. Each look logs
+  `no ci runners: health:` with every thermal zone in °C, its passive limit and throttle reasons, CPU % and free memory.
+  Labels on GitHub: 3 and 4 `self-hosted, Windows, X64, ffu-windows, ffu`; 1 and 2 also `ffu-gpu` (pinned to the NVIDIA
+  card by their `.env`, never the Radeon iGPU); only an organization admin changes a label. To stop them again, drop the
+  machine's entry from `CI_RUNNERS_ALLOWED`: the next look sets their registrations aside and ends them.
+
+### Scaling CI runners (w9551)
+
+lothsahn, 2026-12-17: "make the number of workers that are enabled on a machine (for each type, category, whatever)
+configurable via a setting you can just adjust. That way it's not hardcoded in code and doesn't require a PR. You should be
+able to upscale and downscale CI runners, as long as those runners are already created in github (or I make them in github)".
+So each machine's CI runner count, by kind, is a live setting like noGpuWork: the `ci_runners` tool (dispatcher and person
+agents, group machines) sets and reads it, the portal keeps it in the machine's record (`ciRunnerCounts`, kept across
+restarts, each entry with who set it, when and why), and the daemon applies it on its next pass. No PR, deploy or update.
+
+- **Kinds**, by the runner's GitHub labels (`shared/ciRunnerCounts.ts` `runnerKindOf`): `ffu-gpu` (label `ffu-gpu`), then
+  `ffu-world` (label `ffu-world`), then `game` (label `ffgithubrunners`, the game repo's CI), then `ffu` (label `ffu` or any
+  `ffu-*`), else `other`.
+- **Setting a count:** `ci_runners machine=<id> kind=<kind> count=<n> why="..."`; `count=all` runs every installed one
+  (no limit), `count=default` drops the entry so the code default holds. Without a kind or count it only reads back. The
+  call logs `[machines] <id> ci_runners <kind> <n> by <who>: <why> (was ..., now ...; w9551)` and answers the read-back:
+  each kind's count and where it came from (set by whom, a default, or all), then each runner on the machine with its kind,
+  its state there (busy, running, suspended: scaled down, hold, timed run or CPU gate, stopped, set aside), the plan's word
+  (on or off) and GitHub's status (online or offline, busy). `list_machines` shows the same line for each machine.
+- **Defaults** (`CI_RUNNER_COUNT_DEFAULTS`): only LothLaptop has one, `ffu-gpu 2, ffu 2, every other kind 0`: its four ffu
+  runners on (w9541: `ffu-lothlaptop-1..2` carry `ffu-gpu`, 3 and 4 `ffu`), nothing else. Every other machine has none:
+  every installed runner runs, as before.
+- **The plan.** Every minute, and at once after a change, the portal works out each machine's plan from its daemon's report
+  (the runners installed there and their live state), GitHub's runner lists (read every 3 minutes with etags: the
+  organization's and the ffu and game repositories'; a list the token may not read is skipped for an hour) and the counts:
+  for each kind with a count, that many runners are on, busy ones first, then running ones, then by name; the rest are off.
+  It sends `ci_runner_plan` when the plan changes and every 10 minutes; the daemon keeps it in
+  `<root>/tmp-daemon/ci-runner-plan.json`, so a restarted daemon applies it before the portal speaks again. A runner GitHub
+  does not list is never planned: it is not registered, so it is left as it is.
+- **Scaling down** never ends a job and deletes nothing: the load gate (`machine/loadRunners.ts`) treats an off runner like
+  a hold, so an idle listener is suspended at once and a busy one when its job ends (`ci runners: runner X (listener pid N)
+  suspended: the ci_runners setting scaled its kind down ...`). GitHub then shows it offline after a minute or so and hands
+  it no job. Its registration, folder and scheduled task stay as they are.
+- **Scaling up** resumes a suspended listener on the daemon's next pass (15 s), and, on Windows, starts an off runner that is
+  stopped, registered and installed (its `.runner` in place) through its own scheduled task or `run.cmd`
+  (`hostGuard.ts runnerRestartScript`), at most once every 10 minutes per runner, never during a portal hold or a timed run,
+  and never on a machine in `NO_CI_RUNNERS` (w8413's look starts its allowed runners there). On Linux and macOS a stopped
+  runner's systemd unit or launchd job restarts it by itself; the setting resumes the suspended ones.
+- **On LothLaptop** (w8413's table) the look also reads the plan: a runner the plan turns on is allowed as w9541 did (its
+  registration put back, its listener never ended, its task started), and one it turns off is left to the load gate (spared:
+  not set aside, not ended), so a scale-down there is a clean drain too. Until the portal's first plan the code default
+  (w9541's `CI_RUNNERS_ALLOWED`) holds.
+- **Never:** this creates, registers, unregisters or deletes no GitHub runner, and changes no label (lothsahn, w9551: "only
+  already-registered ones are scaled. lothsahn creates new ones in GitHub himself"). To add a runner, register and install
+  it on the machine first (an organization admin), then raise the count.
+- The daemon reports its runners (`ci_runners`, every 15 s when they change); its lines start `ci runners:` in the daemon
+  log, the portal's `[machines] <id> ci_runners plan:`. Tests: `server/w9551CiRunners.test.ts`.
+
 
 ### Setting up a Windows PC (for its owner)
 
@@ -1800,7 +1903,10 @@ row per sandbox (label, branch, editor, a **FREE** badge) with its agents under 
 page (`#/overview`) shows the same as one card per computer. A machine sandbox has its own page,
 `#/machine/<machine>/sandbox/<id>`: its agents as tabs, its editor (start, stop, the log read through the daemon), its
 git state and a branch switch (`POST /api/machines/<machine>/sandboxes/<id>/unity`, `GET …/unity-log`,
-`POST …/switch-branch`). The machine's own page (from its Overview card) shows its daemon, folders and sandboxes, and
+`POST …/switch-branch`). The machine's own page (`#/machine/<machine>`, from its Overview card) is titled with the
+computer's name, its label beside its state when it has one (w8938: it was titled with the label, so a computer
+without one read "Unused"), and lists its sandboxes as the Overview's rows, each a link to the sandbox's page, the
+free ones too (`ComputerPlaces` in `web/src/components/Fleet.tsx`). Its details show its daemon, folders and sandboxes, and
 its running agents against its agent cap; a machine's main clone takes no editor, branch or gallery command from the
 portal (`unity` and `switch_branch` with a machine alone are refused, and the daemon lists no images there).
 
@@ -2250,9 +2356,58 @@ No pair-run leg goes there either (`shared/capacity.ts` `unfitWhy`, used by pair
 STATE flag). Its daemon's bench queue is unchanged (it follows `no_timed_runs` alone), so a worker already there may still
 time its editor.
 
-**A computer that takes no build or test work** (w8420; `server/machines.ts` `NO_BUILD_WORK`, in code so no machine record
-or update lifts it unsaid; lothlaptop is the only one, with lothsahn's standing rule: "LothLaptop takes no build or test
-work. It shuts off (overheats) when our work runs on it"). Only read-only agent work goes there: an agent slot that reads,
+**A computer's work settings: noBuildWork, noLoadTests, noGpuWork** (w8509; lothsahn, 2026-12-05: "lothLaptop can do
+build and test work. It just can't run load tests or stuff on its integrated GPU", then "We should have a no build work
+setting per worker, and you should be able to control all 3 settings you just mentioned, so you can adjust load on
+machines dynamically as things change. THose settings should be visible to you and changeable to you, like pausing is
+visible to you"). Each computer has three settings, each on or off:
+
+- **noBuildWork**: no build or test work at all, only read-only agent work started there by name (the rule below).
+- **noGpuWork**: nothing that runs on its GPU. GPU work is game-repo work (a game sandbox and its Unity editor: play
+  mode, EditMode or PlayMode tests in an editor), a Unity editor start or restart, Live view, a pair run or any game player,
+  a timed or bench run (built players), a player build, and anything that draws or captures a window or a screenshot
+  (`shared/capacity.ts` `gpuWorkOf`). FFU work (an ffu-repo request, or agent work with no repo whose words name
+  ffu, as w8527 was filed,; a request with a portal repo naming ffu is portal work; one with no repo is read as FFU work, the safe side, since FFBox escalations and follow-ups name real FFU GPU work) counts too when it times or captures the renderer
+  (w8539): a frame-time, frame-rate or fps A/B, comparison, probe or drop, comparing or measuring frame times before and
+  after, GPU time, a timed run or leg, `timed_place`, an offscreen A/B, a decide_work timed mark, taking or rendering stills
+  or an offscreen still, or a window. A clause that rules it out does not count ("don't run a frame-time A/B", "skip the
+  timed run", "... is not needed", "... is a separate request", "... was done already"), nor does a newer "not timed work"
+  note or decide_work timed false (for timing only: stills and renders stay GPU work). A bare
+  "A/B" (an sccache build A/B), "perf fix", "profiling" or "frame-rate independent" is CPU work, and a CPU benchmark of
+  FFU code is a load test (noLoadTests). CPU work still goes there: npm, cargo and other CPU builds and tests, FFU work in an ffu
+  slot, headless agent work and reading.
+- **noLoadTests**: no load test: work whose title, brief, notes or start prompt name a stress, soak, saturation, burn-in
+  or torture test or run, a load test (not a save or scene load's test), CPU saturation, a full-core run, a busy loop or
+  a CPU hog, other than to rule one out ("avoid load tests", "no stress tests") (`loadWorkOf`). Ordinary builds and tests
+  still go there, and so do timed runs: a timed run times one game player, which is GPU work (noGpuWork), not a load test,
+  so BEAST keeps its timed runs.
+
+Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a
+deploy): LothLaptop has noLoadTests and noGpuWork on (its integrated GPU; it overheated under load, w8413), BEAST has
+noLoadTests on (lothsahn: "Avoid load tests on beast as it has a failing CPU"). No computer has noBuildWork by default.
+The dispatcher and a person's orchestrator change them at runtime with **`machine_settings`** (machine, setting, value
+`on`, `off` or `default`, why): an entry is kept on the machine record (`Machine.workSettings`, saved with the store's
+state like a drain, so it survives portal restarts), wins over the default (an `off` entry turns a default off),
+`default` removes it, and each change is logged in the journal as `[machines] <id> <setting> <value> by <who>: <why>
+(was ..., now ...; w8509)`. A change steers new work from the next placement on: no running worker is ended or moved by
+it (a worker there resumes elsewhere only when its own work is barred, as below). `machine_settings` with only a machine
+reads them back, and `list_machines` shows a `work settings` line for every computer: each setting on or off, and who set
+it, when and why, or `(default: ...)`.
+
+Where they apply (`barredWorkOf` checks noBuildWork, then noGpuWork, then noLoadTests; `kindBarOf` for a kind of work):
+game room (`busyReasons`: noBuildWork or noGpuWork), `unfitWhy` (the capacity lines and room fit), timed placement and the
+timed run queue (noBuildWork, noGpuWork), a pinned start, a pair leg, a `message_agent`, `decide_work` pin, link or queue, the
+`unity` and `live_view` tools (noBuildWork or noGpuWork), a worker's move or resume there (`PlaceAgain.answer`,
+`moveWorker`, the room and away moves' targets and `startMoved`, which a lost worker's restart uses too), the w7581 ffu
+move offer's targets (`server/ffuMove.ts` `barOf`, w8539: lothlaptop was offered for w8527, a frame-time A/B), `machinePinOf`
+and the exclusion audit. A worker that starts on a computer with noGpuWork or noLoadTests is
+told so in its first words. Only noBuildWork takes a computer out of `pickComputer` and `roomNow` for agent work; the ffu kind
+and ffu slots are barred by noBuildWork only, and FFU work that renders by noGpuWork as above. CI runners are their own setting, `ci_runners` (w9551, "Scaling CI runners" below). Tests: `server/w8509WorkSettings.test.ts`.
+
+**A computer that takes no build or test work** (w8420; since w8509 its noBuildWork setting, set with `machine_settings`;
+no computer has it by default. Until w8509 it was `server/machines.ts` `NO_BUILD_WORK` in code, with lothlaptop and
+lothsahn's rule of that day: "LothLaptop takes no build or test work. It shuts off (overheats) when our work runs on it";
+lothsahn lifted it on 2026-12-05 for noLoadTests and noGpuWork above). Only read-only agent work goes there: an agent slot that reads,
 with no build, no test and no timing. Game-repo work never has room there (`busyReasons`, so no game placement, room
 move, away move or `moveWorker` names it); FFU work passes it over in `pickComputer` and its room fit never shows an ffu
 slot to take; no ffu move offer names it (`server/ffuMove.ts`); timed work skips it through `timedPlacementRefusalOf`
@@ -2263,7 +2418,7 @@ or a `decide_work` link that gives a worker there a request of that kind; a refu
 picks it for any work (`pickComputer`: agent work too; its line counts the computers left out and names none), since most agent work
 runs a repo's tests and a resume move, an away move or a lost worker's restart cannot tell read-only work; `moveWorker`
 moves nothing there. Read-only agent work goes there only when it is started there by name (start_agent with machine
-"lothlaptop"), and a worker that starts there is told in its first words to work only by reading (`machineSandboxBrief`).
+"lothlaptop"; any computer with the setting), and a worker that starts there is told in its first words to work only by reading (`machineSandboxBrief`).
 The ffu move pass still reads its slot report, so a worker waiting there for a slot is offered a move off it. Room now
 (`roomNow`: the ledger's room ping, a queue refusal, the "queued while room" flag) never offers it either, held or reserved alike, and
 `ffu_runner_adopt` refuses it. A worker there starts no Unity editor and no Live view (the `unity` and `live_view` tools
@@ -2272,7 +2427,7 @@ queue` refuses needs that name only it for build work, and the exclusion audit (
 capability reason, so enforcing exclusions never adds it back to a request's needs. The portal cannot tell a test run from reading in a brief (`buildWorkOf` sees game, FFU,
 pair, timed, Live view, build and window needs), so for work started there by name the guard is the brief's first line. The timed run queue
 never targets it, play-only or not (`server/timedRuns.ts` `targets()`). The machine id is read in any case. Its CI runners are the daemon's (`machine/noCiRunners.ts`
-`NO_CI_RUNNERS`, w8413). Lifting it is a PR that removes its line. A worker already there with build or test work (game work, or agent work that is FFU, a pair run, a timed leg or window work: `buildWorkOf`) is neither resumed nor placed again there: `PlaceAgain.answer` gives its message a wait for room ("no sandbox on lothlaptop for FFU work: ..."), so the room move takes it to another computer; a worker whose open requests only read resumes there. An urgent resume there frees nobody's sandbox there, and a worker in a light folder there (no branch known) is moved rather than kept for its branch. A pin of build work to it (`decide_work pin`, or a request's constraints) is refused or dropped (`machinePinOf`); read-only work may be pinned there. A timed run queued for it before the rule fails at dispatch with a note, and is never sent.
+`NO_CI_RUNNERS`, w8413). Lifting it is `machine_settings` with `noBuildWork` `off` or `default`. A worker already there with build or test work (game work, or agent work that is FFU, a pair run, a timed leg or window work: `buildWorkOf`) is neither resumed nor placed again there: `PlaceAgain.answer` gives its message a wait for room ("no sandbox on lothlaptop for FFU work: ..."), so the room move takes it to another computer; a worker whose open requests only read resumes there. An urgent resume there frees nobody's sandbox there, and a worker in a light folder there (no branch known) is moved rather than kept for its branch. A pin of build work to it (`decide_work pin`, or a request's constraints) is refused or dropped (`machinePinOf`); read-only work may be pinned there. A timed run queued for it before the rule fails at dispatch with a note, and is never sent.
 
 **Where a timed leg runs: the worker asks first** (w1969; lothsahn, 2026-10-24: "Why are these on the big machines and not
 scheduled for m3 or even biscuit? The scheduler should favor running exclusive locks on machines with a small number of
@@ -2667,7 +2822,14 @@ fewest agent slots. On a worker computer the daemon (`machine/timedRunner.ts` `w
   with the boot, so a pid that answers now is another process's. The boot is the earliest `wall clock - os.uptime` seen
   in this boot (`bootedAtMs`), kept in `<root>/daemon/boot-anchor.json` across daemon restarts and sampled each minute:
   a wall clock set forward moves `os.uptime`'s boot later by the step, and would make a live lock read as older than the
-  boot. A process with no anchor (anything but the daemon) keeps the old answer. The run's leases carry no `pid_created`: the
+  boot. At each start the daemon logs one line when the anchor file is an earlier boot's, `boot anchor: ... an earlier
+  boot's (w7207, warn-only: ...)`: once per restart of the computer, never for a daemon restart within a boot (w8850;
+  before it the line came only when the uptime test had missed the restart, so five real restarts left none). The line
+  says whether the anchor started again (the uptime went back: what happens today) or was kept (`kept`: the boot ran
+  less long than this one had at daemon start; the file then carries `suspect`, and only then). A restart whose clock was
+  set back past the last save logs `an earlier boot's that the save time misses` instead. Temp files that interrupted
+  saves left beside the anchor (`boot-anchor.json.<pid>.tmp`) are removed at daemon start. Warn-only: no line changes
+  which boot is used (enforce is w7228). A process with no anchor (anything but the daemon) keeps the old answer. The run's leases carry no `pid_created`: the
   daemon reads its owner's start from `ps -o lstart` (local time, so wrong by an hour in the repeated hour of a
   daylight-saving change, and moved by a Linux clock step), and `player_slots.py` would then free the live lease. EPERM still means a process with that pid runs (Windows: OpenProcess refused access; macOS and Linux: another
   user's), so it counts for a lock written after the boot. Only one written within 10 minutes before the boot (a clock
@@ -3511,8 +3673,11 @@ LothDesktop and Beast, not just when BEAST is full").
     each on 2026-11-01 and turned the game repo's "Shared shader and material users" check red (PRs #2967, #2968). A
     modified `.mat` counts as noise only when every changed line is a known editor kind (HideFlags 0 to 32, the
     `MOTIONVECTORS` pass re-enabled, `_EMISSION` in `m_ValidKeywords`, `m_LightmapFlags` EmissiveIsBlack, a custom render
-    queue back to 2000, URP Lit defaults added, a float re-rounded within 1e-6, the animated `_BeamTime`); one other line
-    and the whole file is saved, noise included. All 346 `.mat` diffs in the 187 earlier auto-saves were noise by that
+    queue back to 2000, URP Lit defaults added, a float re-rounded within 1e-6, the animated `_BeamTime`, or an appended
+    URP `AssetVersion` MonoBehaviour block, w10063); one other line and the whole file is saved, noise included.
+    `ProjectSettings/URPProjectSettings.asset` rewrites (`m_ProjectSettingFolderPath: URPDefaultResources`, w10063) and
+    dynamic TMP font atlas growth (`fontAtlasNoise`, w5067) are restored the same way. Auto-save commit messages list the
+    saved files so a resuming worker sees what the commit holds (w10063). All 346 `.mat` diffs in the 187 earlier auto-saves were noise by that
     rule; of 799 in other master commits it flagged 28, each itself editor noise or a revert of it (measured).
     GitHub refuses a file over 100 MiB and warns from 50 MiB ("About large files on GitHub"), and a worker's new
     scripts and `.meta` files are a few kB each; on the M3 on 2026-10-07 slot1 held 41,491 untracked files, about
@@ -3671,6 +3836,56 @@ LothDesktop and Beast, not just when BEAST is full").
     - A message for a worker whose requests all went to other workers is forwarded to the worker each request is with now
       (`Agents.forwardToHeirs`: "[forwarded, w5942] This message was queued for worker …", keeping its sender), not dropped.
       A gate resume (`resumeOf`) or a check-in (`[wake_me] …`) stays dropped: the new worker sets its own wait.
+    - **A message for a worker a request moved off never takes the request back** (w8545, lothsahn, 2026-12-06).
+      `message_agent` with a `work_id` for a worker the request was moved off (`offSince`), while another worker is on
+      the open request (`Agents.currentWorkerOf`: newest first, one at work with work left first), is refused: no new
+      session starts, the answer names the worker holding it, says a stand-down needs no message (`stop_agent` ends the old worker; a message without `work_id` that waits for room is forwarded to the holder, w5942), or how to give
+      the request back to it (`decide_work` link first), and a `… was not delivered (w8545)` line goes in the request's
+      log. With nobody else with work left on it the message starts it again as before. Nor does it while the request's
+      new worker is still starting (`Agents.startUnderWay`: a start_agent's sandbox prep, a timed leg, a lost check-in's
+      fresh worker) and nobody holds it yet: a stand-down sent in the same dispatcher turn as that start_agent is refused
+      the same way, with a `… was not delivered (w8662)` line (w8662, the race w8545's review 7 named).
+      When another worker is still on the request (one that said DONE for its part; at w8500's 00:00 stand-down e85161c5
+      still had work left, so this refusal is what stops that case), the session the message lands in is marked as the
+      request's rescue session (`WorkItem.rescueSessions`, `Orchestrators.markRescue`; read with `ledgerRules.ts`
+      `isRescueSession`), on both routes (w8661): a new session (`Agents.startFreshSession`) and the old session put back
+      in place (message_agent `session` "same", `Agents.rescueBeside`). Each mark writes a `worker … is marked as …'s
+      rescue session (w8545): <route>` line in the request's log. With nobody on it the session is its only worker and is
+      not marked, and a rescue session on it is nobody to be beside (two would leave it with no holder). Only a
+      deliberate give-back clears the mark: `decide_work` link, or a start or link of a session not on
+      the request already (`linkWorker`, `unmarkRescue`); a second message with its `work_id` to a marked session (a second
+      "Stand down") keeps it. A merge of the request into another (`decide_work` merge) carries the mark with the session,
+      unless the target placed that session itself; a rescue session moved for room is marked again in its new sandbox
+      (`Agents.startMoved`), and one a message replaces with a new session (`session` "new", an account clash) passes the
+      mark to it. The w2079 move (`otherWorkerOn` with `workLeft`) does not take the request off its worker
+      for a rescue session, this refusal does not name one as the holder, and a message queued for a worker the request
+      was moved off goes to its real worker, never to a rescue session (`heirOf`, w5942). A rescue session lets the
+      request go when its turn ends:
+      - with nothing of its own pending (no check-in, no gate it set such as CI on a PR it pushed, one a CI hold set
+        aside included, no question to a person: its `waiting_on_person` or a still-open line waiting on a person, read in
+        the turn that ends, before the question goes to the person's orchestrator) and no DONE for it, while another worker that is not a rescue session is on it, whatever its report says
+        (a `taken off worker …: its rescue session ended its turn with nothing pending beside worker X (w8661)` line).
+        lothsahn asked (w8661 item 5) whether a line that names no hand-over should let go: it does, because the session
+        was never the request's worker, and work it did push waits on CI through `blocked_on`, a gate, so it keeps the
+        request then;
+      - else when its report hands the request to a worker on it or one it was moved off (its own still-open line starts
+        with it: "w8487: still open: handed to worker X", "moved to worker X", "passed to worker X"; `plainHandOverTo`:
+        markdown, a bracket, "on m3", "now" and first person ("I'm standing down") are fine, but words right after the id
+        that give it a purpose ("to rerun the Mac tests", "for testing") or a line that keeps work with the reporter ("I
+        merge after", "I keep it", "back to me", "this session merges") are no hand-over).
+
+      Either way it is taken off the request when the report is kept (`Orchestrators.workerTurnEnded`, a `taken off
+      worker …: its report handed it to worker X (w8545)` line for the second; never a pair run's leg), and the request is
+      checked for a close at once (`recheckDone`), so a holder's DONE that came first closes it then. A worker the
+      request was moved off and later linked again (`decide_work` link, the fix for the w8487 shape) is on it, so a
+      rescue session handing to it lets go and nothing is flagged. A worker placed any other way (start_agent, a link, a move, a later
+      message to it) keeps its request whatever its report says: its title, its wording and its link time
+      (`links[].at`, rewritten on every message) say nothing about how it was placed. Text after the id that makes it a
+      guess or a plan ("X's branch", a "?", "once", "when", "if", "until", "unless", "for review") is no hand-over. At
+      00:00Z on 2026-12-06 a "Stand down" for w8487's moved worker c25439db started 454c2019 in beast/agent8, the w2079 move
+      then took w8487 off its current worker 1d9bd364 on m3 ("its worker 454c2019 works on it"), and 454c2019 ended
+      "handed to 1d9bd364": nobody held it for 3 h. w8500's stand-down session 1972c6ad ended 00:01Z "still open: moved to
+      worker e85161c5 on m3", pushed nothing, and held w8500 open past e85161c5's DONE at 05:11.
     - Warn only (lothsahn's lockout rule): a worker whose work moved off it (`movedAway`) and that its daemon's hello still
       reports live, or that a resume after a drop would wake, is journalled and reported "[machines] … (w5942, warn only)"
       (`Machines.warnMovedAway`). On 2026-11-25 beast came back at 06:20:26Z still running d732483b and 847ebd50 while w5869
@@ -3893,9 +4108,12 @@ LothDesktop and Beast, not just when BEAST is full").
       count every one (`sandboxTarget`). Low 2: the bundle is published first, and its LFS archive only once the bundle is an
       attachment; a bundle kept here keeps its archive beside it. Low 3: a failed read of the other branches (`for-each-ref`,
       `rev-list --branches`) no longer stops HEAD's own work being saved; it is `othersError`, named in the handover and
-      counted as found work. Info: a partial LFS pack's note is kept beside the keep note. The tests are in three files
-      (`moveRescue`, `moveRescueGuards`, `moveRescueTips`, with `moveRescueTestKit.ts`), each well under the Windows job's
-      180 s per-file cap (w7156). Mutation check: 11 of 11, and 9 of 9 for the placement anchor.
+      counted as found work. Info: a partial LFS pack's note is kept beside the keep note. The tests are in five files
+      (`moveRescue`, `moveRescueGuards`, `moveRescueTips`, and since w9941 `moveRescueLfs` and `moveRescueOthers`, with
+      `moveRescueTestKit.ts`), each well under the Windows job's 180 s per-file cap (w7156): `moveRescueTips` alone reached
+      186 s on a Windows shard (run 50482404120), so w9941 split it again and the kit builds each git fixture once per file
+      and copies it (a fresh one was about 2.4 s of git a test there). Mutation check: 11 of 11, and 9 of 9 for the
+      placement anchor.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended
@@ -4076,6 +4294,13 @@ must hold its main clone.
   anything changes, while agents run there.
 - **One local machine at most.** A machine whose clone is not on this computer cannot become it.
 - **The migration script** rewrites a copy of `state.json` with the same function (portal-on-ffbox-host.md 7.3, step 5).
+
+**Full-profile child daemon (w8946, H4).** Most project child daemons run in `profile: 'light'` (plain agent folders, no game checkout or Unity). A project that owns the machine's game checkout, Unity editors, sandboxes, and FFU runners (Final Factory once it runs as `/p/final-factory/`) is assigned with `profile: 'full'`:
+
+- **At most one per machine:** `Projects.setMachine` refuses a second active `profile: 'full'` project on the same machine.
+- **In-place game root, isolated child secrets:** The child sets `sharedRoot` to the parent's worker root so it uses `<root>/repo`, `<root>/sandboxes`, and Unity in place without cloning or moving 50+ GB of sandboxes, while keeping its own `daemon.json`, `secrets/`, `temp/`, and `rpc/` under `<root>/children/<project>/`.
+- **Ownership handover (`gameOwner`):** On `project-assign` with `profile: 'full'`, the parent hands over `sandboxes.json` and yields game/Unity ownership (`gameOwner`) to the child; on `project-unassign`, the parent reclaims it.
+- **Offline machines (`pendingAssign`):** Assigning a full-profile project while a machine is offline records `pendingAssign: true` in `projects.json`; when the machine reconnects (`onFullProfileHello`), the hub issues the cell credential and pushes the assignment automatically.
 
 ## Not in v1
 

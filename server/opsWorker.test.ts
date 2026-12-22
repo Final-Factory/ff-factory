@@ -52,6 +52,8 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     'timeout 30 ssh m3 hostname',
     'fffctl status',
     'fffctl logs 300',
+    'fffctl logs migrate-h4',
+    'fffctl logs migrate-h4 100',
     // w743: the critical units, read only (fff-ops-priv takes only these two forms)
     'fffctl units',
     'fffctl units --check',
@@ -70,6 +72,13 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     // w1864: the logins, and deleting a member login for the person whose job it is
     'fffctl user list',
     'fffctl user delete w1021-test --by lothsahn',
+    // w8913: Ben's login made the portal's admin (fff-ops-priv passes only this form)
+    'fffctl user admin ben --by ben',
+    // w8913: the per-role check (a throwaway member login of its own, deleted after)
+    'fffctl user probe --projects final-factory --by ben',
+    // w8913: the hub's projects, and a portal on an enrolled machine added as a remote cell (Ben's Settings form)
+    'fffctl project list',
+    'fffctl project add-remote audiology-demo --name "Audiology demo" --url http://100.86.157.116:8890 --machine beast --by ben',
     // w676: the portal's machine ssh tool, through fff-ops-priv (which takes only --check, --key and --pin)
     'fff-machine-ssh --check',
     'fff-machine-ssh --key',
@@ -123,7 +132,7 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     ['fffctl apikey', /a person's/],
     ['fffctl apikey export w1021-m3', /a person's/],
     ['fffctl user', /a person's/],
-    ['fffctl user add w1021-test', /a person's/],
+    ['fffctl user passwd w1021-test', /a person's/],
     ['fffctl migrate --cut-over', /a person's/],
     ['fffctl migrate --key', /a person's/],
     // w1537: a secret's key or a token as a value never reaches sudo's log.
@@ -1069,6 +1078,12 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, 'warn'), ['-WorkerCaps warn']);
   assert.deepEqual(workerUpdateFlags('darwin', {}, {}, undefined, 'enforce'), ['--worker-caps enforce']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined), [], 'unset: no flag, the install keeps its mode');
+  // w5768: the cap on parallel rustc and linker jobs (`rust_build_jobs`): 1 to 256, or 0 to clear; 0 is a flag too, unset is none.
+  assert.deepEqual(machineUpdateSshFlags('darwin', { rustBuildJobs: 12 }), ['--rust-build-jobs 12']);
+  assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'unset: no flag, the install keeps its cap');
+  assert.deepEqual(machineUpdateSshFlags('win32', { rustBuildJobs: 12 }), ['-RustBuildJobs 12']);
+  assert.deepEqual(machineUpdateSshFlags('linux', { rustBuildJobs: 0 }), ['--rust-build-jobs 0']);
+  for (const bad of [-1, 257, 1.5, NaN]) assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', rustBuildJobs: bad }), /rust_build_jobs: a whole number from 1 to 256, or 0 to clear/, String(bad));
   // w5702: the transcript lock's switch: on or off and nothing else, Linux only (beast is Windows, biscuit is Linux here).
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', transcriptLock: 'maybe' as never }), /transcript_lock: on or off/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', transcriptLock: '' as never }), /transcript_lock: on or off/);
@@ -1393,6 +1408,14 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   const beforeCaps = asked.length;
   assert.throws(() => ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', workerCaps: 'on' as never }), /worker_caps: off, warn or enforce/);
   assert.equal(asked.length, beforeCaps, 'a refused value asks nothing');
+  // w5768: the rust build jobs cap alone is a valid update too, 0 (clear) carried as named; a value off the range never goes.
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', rustBuildJobs: 12 });
+  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { rustBuildJobs: 12 } });
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', rustBuildJobs: 0 });
+  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { rustBuildJobs: 0 } });
+  const beforeJobs = asked.length;
+  assert.throws(() => ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', rustBuildJobs: 257 }), /rust_build_jobs: a whole number from 1 to 256, or 0 to clear/);
+  assert.equal(asked.length, beforeJobs, 'a refused value asks nothing');
   assert.equal(recorded.length, 0, 'the caps switch is no limit: the record is left alone');
   // w6378: the live-run guard alone is a valid update over the link on every OS; a value off the list never goes.
   for (const [id, m] of [['coosego', 'off'], ['penguin', 'warn']] as const) {
@@ -1435,13 +1458,13 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.equal(asked.length, beforeSch, 'a refused value asks nothing');
   ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', slotClaudeHome: 'warn' });
   assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { slotClaudeHome: 'warn' } }, 'a Windows PC too');
-  // w5616: the ffu slot lease setting alone is a valid update over the link on every OS (off or on and nothing else), and the ssh route carries it too.
-  for (const m of ['off', 'on'] as const) {
+  // w5616: the ffu slot lease setting alone is a valid update over the link on every OS (off, on or start and nothing else), and the ssh route carries it too.
+  for (const m of ['off', 'on', 'start'] as const) {
     ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuSlotLease: m });
     assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { ffuSlotLease: m } });
   }
   const beforeFsl = asked.length;
-  for (const bad of ['yes', 'warn', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuSlotLease: bad as never }), /ffu_slot_lease: off or on/);
+  for (const bad of ['yes', 'warn', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuSlotLease: bad as never }), /ffu_slot_lease: off, on or start/);
   assert.equal(asked.length, beforeFsl, 'a refused value asks nothing');
   ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', ffuSlotLease: 'on' });
   assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { ffuSlotLease: 'on' } }, 'a Windows PC too');
@@ -1449,6 +1472,35 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.deepEqual(machineUpdateSshFlags('darwin', { ffuSlotLease: 'off' }), ['--ffu-slot-lease off']);
   assert.deepEqual(machineUpdateSshFlags('linux', { ffuSlotLease: 'on' }), ['--ffu-slot-lease on'], 'every OS');
   assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'unset: no flag, the install keeps what daemon.json has');
+  // w8814/w9593: the shared compile caches switch, the same way: off, cargo or on alone is a valid update over the link, and the ssh route carries it.
+  for (const m of ['off', 'cargo', 'on'] as const) {
+    ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuCacheShare: m });
+    assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { ffuCacheShare: m } });
+  }
+  const beforeFcs = asked.length;
+  for (const bad of ['yes', 'warn', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuCacheShare: bad as never }), /ffu_cache_share: off, cargo or on/);
+  assert.equal(asked.length, beforeFcs, 'a refused value asks nothing');
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', ffuCacheShare: 'cargo' });
+  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { ffuCacheShare: 'cargo' } }, 'a Windows PC too');
+  assert.deepEqual(machineUpdateSshFlags('win32', { ffuCacheShare: 'cargo' }), ['-FfuCacheShare cargo']);
+  assert.deepEqual(machineUpdateSshFlags('win32', { ffuCacheShare: 'on' }), ['-FfuCacheShare on']);
+  assert.deepEqual(machineUpdateSshFlags('darwin', { ffuCacheShare: 'off' }), ['--ffu-cache-share off']);
+  assert.deepEqual(machineUpdateSshFlags('linux', { ffuCacheShare: 'on' }), ['--ffu-cache-share on'], 'every OS');
+  // w8623: the four delete-and-cap switches and the take admission's, each alone a valid update over the link on every OS (off, warn or on and nothing else), and the ssh route carries it too.
+  for (const [key, snake, win, sh] of [['ffuTakeSweep', 'ffu_take_sweep', '-FfuTakeSweep', '--ffu-take-sweep'], ['ffuFirstSweep', 'ffu_first_sweep', '-FfuFirstSweep', '--ffu-first-sweep'], ['deadSlotCache', 'dead_slot_cache', '-DeadSlotCache', '--dead-slot-cache'], ['ffuTakeAdmission', 'ffu_take_admission', '-FfuTakeAdmission', '--ffu-take-admission'], ['runnerTargetCap', 'runner_target_cap', '-RunnerTargetCap', '--runner-target-cap']] as const) {
+    for (const m of ['off', 'warn', 'on'] as const) {
+      ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', [key]: m });
+      assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { [key]: m } }, `${key} ${m}`);
+      assert.deepEqual(machineUpdateSshFlags('win32', { [key]: m }), [`${win} ${m}`]);
+      assert.deepEqual(machineUpdateSshFlags('darwin', { [key]: m }), [`${sh} ${m}`]);
+      assert.deepEqual(machineUpdateSshFlags('linux', { [key]: m }), [`${sh} ${m}`], 'every OS');
+    }
+    const before: number = asked.length;
+    for (const bad of ['yes', 'enforce', 'ON', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', [key]: bad as never }), new RegExp(`${snake}: off, warn or on`));
+    assert.equal(asked.length, before, `${key}: a refused value asks nothing`);
+    ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', [key]: 'warn' });
+    assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { [key]: 'warn' } }, 'a Windows PC too');
+  }
   // w5833: the editor temp folder alone is a valid update over the link; a value off the list, or a Windows machine, never goes.
   ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', editorTmpdir: 'on' });
   assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { editorTmpdir: 'on' } });
@@ -1705,4 +1757,67 @@ test("sdkVersion finds the SDK from the portal's own folder, whatever the proces
   } finally {
     process.chdir(was);
   }
+});
+
+test('w9543: a Dev Drive grow left to the daemon by a link update: the report carries its outcome, and a later grow goes to the requester as a follow-up, across a portal restart', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-devdrive-');
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  const told: string[] = [];
+  const log = [
+    'Before: daemon 1111111',
+    String.raw`Dev Drive report: VHDX C:\ffw\devdrive.vhdx (V:), 280 GB asked`,
+    'Dev Drive report: before: maximum 200 GB; V: 200.0 GB total, 31.2 GB free',
+    'Dev Drive report: after: maximum 200 GB; V: 200.0 GB total, 31.2 GB free',
+    'Dev Drive report: outcome: asked of the daemon: devdrive.json asks for 280 GB',
+    'After: daemon c5a93e0 (was 1111111).',
+    'Settings changed (daemon.json; everything else carried):',
+    '  ~ devDriveMaxGB: 200 -> 280 (devdrive.json: the daemon grows the drive to it)',
+    ...Array.from({ length: 16 }, (_, i) => `- task FFFactoryItem${i}`),
+  ].join('\n');
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const make = () =>
+    new OpsWorker({
+      sessions,
+      store,
+      options: () => ({}),
+      tellOrchestrator: (_p, text) => void told.push(text),
+      personTurn: () => false,
+      file: path.join(dir, 'ops-worker.json'),
+      workProblem: () => undefined,
+      machine: (id) => (id === 'coosego' ? { id, root: 'D:\\ffw', platform: 'win32', target: 'not an ssh target' } : undefined),
+      ownRequestProblem: () => undefined,
+      linkUpdate: async () => (await gate, { id: 'j', form: 'update', commit: 'c'.repeat(40), ok: true, exit: 0, before: '1111111', after: 'c5a93e0', log, at: '' }),
+      setRecordLimits: () => undefined,
+    });
+  let ops = make();
+  const ben = orch('be', BEN);
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', devDriveMaxGB: 280 });
+  // The daemon says the grow waits on an agent before the update's report is in: the report shows it.
+  ops.devDriveHostReport('CooSeGo', 'Dev Drive: grow pending', 'the Dev Drive grows from 200 to 280 GB once no agent that would lose work and no editor is in a sandbox; 1 agent(s) (agent1: running) there now');
+  assert.equal(told.length, 0, 'a deferral before the report is kept for it, not sent alone');
+  release();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(told.length, 1);
+  assert.match(told[0], /~ devDriveMaxGB: 200 -> 280/);
+  assert.match(told[0], /Dev Drive report: VHDX C:\\ffw\\devdrive\.vhdx \(V:\), 280 GB asked/);
+  assert.match(told[0], /Dev Drive report: outcome: deferred: .*agent1: running.*follow-up with the measured new size/);
+  // A portal restart (a deploy) in between: the watch is saved and read back.
+  ops.close();
+  ops = make();
+  ops.devDriveHostReport('coosego', 'Dev Drive: CI runners started again', 'x');
+  ops.devDriveHostReport('coosego', 'Dev Drive: grow pending', 'still waiting on agent1');
+  assert.equal(told.length, 1, 'another deferral or an unrelated report sends nothing');
+  ops.devDriveHostReport('coosego', 'Dev Drive: grown', 'grew V: from 200 to 280 GB; measured now: V: 280.0 GB total, 111.2 GB free; VHDX C:\\ffw\\devdrive.vhdx');
+  assert.equal(told.length, 2);
+  assert.match(told[1], /^\[machine update for w847\] coosego's Dev Drive: grown, after its update \(read on the machine\): grew V: from 200 to 280 GB; measured now: V: 280\.0 GB total, 111\.2 GB free/);
+  ops.devDriveHostReport('coosego', 'Dev Drive: grown', 'again');
+  assert.equal(told.length, 2, 'the watch ends with the grow');
+  ops.close();
+  ops = make();
+  ops.devDriveHostReport('coosego', 'Dev Drive: grown', 'again');
+  assert.equal(told.length, 2, 'and stays ended after a restart');
+  ops.close();
 });

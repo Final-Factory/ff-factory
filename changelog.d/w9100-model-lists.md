@@ -1,0 +1,1 @@
+- Settings, Models: separate Chat, Workers and Small tasks model lists per person, and a Dispatcher list an owner sets, each with a Primary tier (the usable model whose quota resets soonest, across Claude and Antigravity) and a Fallback tier (in order). The old Default model settings migrate into them (w9100).

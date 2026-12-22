@@ -71,6 +71,40 @@ export function writeJson(file: string, v: unknown) {
   fs.renameSync(`${file}.tmp`, file);
 }
 
+/**
+ * w9796: readJson and writeJson off the event loop, for the updater's tick and its link handlers. On BEAST's F: (a ReFS Dev
+ * Drive) their sync twins held the daemon 16.6 s (daemon.log stall profiles, 2026-12-18 10:47Z). The sync ones stay for
+ * code that runs once (the hello's offer, the installers).
+ */
+export async function readJsonAsync<T>(file: string): Promise<T | undefined> {
+  try {
+    const text = await fs.promises.readFile(file, 'utf8');
+    return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text) as T;
+  } catch {
+    return undefined;
+  }
+}
+
+let writeSeq = 0;
+/**
+ * writeJson off the event loop (w9796): written whole to a temp file of its own (never the update job's `<file>.tmp`), then
+ * renamed over it; a failure leaves no temp file. Only the file's own folder is made, never its parents: a write still in
+ * flight never makes again a folder a clean-up (or a test) removed.
+ */
+export async function writeJsonAsync(file: string, v: unknown): Promise<void> {
+  await fs.promises.mkdir(path.dirname(file)).catch((e: NodeJS.ErrnoException) => {
+    if (e.code !== 'EEXIST') throw e;
+  });
+  const tmp = `${file}.${process.pid}.${++writeSeq}.tmp`;
+  try {
+    await fs.promises.writeFile(tmp, `${JSON.stringify(v, null, 2)}\n`);
+    await fs.promises.rename(tmp, file);
+  } catch (e) {
+    await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+    throw e;
+  }
+}
+
 /** Whether a process with this pid runs (signal 0 checks without touching it). */
 export function alive(pid: number | undefined): boolean {
   if (!pid) return false;
@@ -504,6 +538,68 @@ export function keepRootJson(root: string, appDir: string): string | undefined {
   }
 }
 
+/** installOf off the event loop (w9796). */
+export async function installOfAsync(root: string): Promise<{ service: string; platform?: string } | undefined> {
+  const m = await readJsonAsync<{ service?: string; platform?: string }>(path.join(root, 'root.json'));
+  return m?.service ? { service: m.service, platform: m.platform } : undefined;
+}
+
+/** keepRootJson off the event loop (w9796): the same steps with fs.promises; root.json lies on the Dev Drive. Never throws. */
+export async function keepRootJsonAsync(root: string, appDir: string): Promise<string | undefined> {
+  const file = path.join(root, 'root.json');
+  const spare = rootBackupOf(appDir);
+  const P = fs.promises;
+  try {
+    const raw = await P.readFile(file, 'utf8').catch(() => undefined);
+    const text = raw?.replace(/^\uFEFF/, '');
+    let have: { service?: string } | undefined;
+    try {
+      have = text === undefined ? undefined : (JSON.parse(text) as { service?: string });
+    } catch {
+      have = undefined;
+    }
+    if (have?.service) {
+      if ((await P.readFile(spare, 'utf8').catch(() => undefined)) !== text) {
+        await P.mkdir(appDir, { recursive: true });
+        const tmp = `${spare}.${process.pid}.${++writeSeq}.tmp`;
+        try {
+          await P.writeFile(tmp, text!);
+          await P.rename(tmp, spare);
+        } catch (e) {
+          await P.rm(tmp, { force: true }).catch(() => undefined);
+          throw e;
+        }
+      }
+      return undefined;
+    }
+    const copy = await readJsonAsync<{ service?: string; devDrive?: { rootOnDrive?: boolean } }>(spare);
+    if (!copy?.service || !copy.devDrive?.rootOnDrive) return undefined;
+    const was = raw === undefined ? 'missing' : 'unreadable';
+    // The root's folder is made again when its drive is there (w1918), as the sync one does.
+    await P.mkdir(root, { recursive: true });
+    await writeJsonAsync(file, copy);
+    return `${file} was ${was}: put back from ${spare}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** pendingReport off the event loop (w9796). */
+export async function pendingReportAsync(appDir: string): Promise<LinkUpdateReport | undefined> {
+  const f = updateFiles(appDir);
+  const job = await readJsonAsync<UpdateJob>(f.job);
+  const r = await readJsonAsync<LinkUpdateReport>(f.result);
+  if (!job || job.reported || !r || r.id !== job.id) return undefined;
+  return r;
+}
+
+/** markReported off the event loop (w9796). */
+export async function markReportedAsync(appDir: string, id: string): Promise<void> {
+  const f = updateFiles(appDir);
+  const job = await readJsonAsync<UpdateJob>(f.job);
+  if (job?.id === id) await writeJsonAsync(f.job, { ...job, reported: true });
+}
+
 /** The job's command line: node (with the daemon's own TypeScript flags) on linkJob.ts in the install's checkout. */
 export function jobArgs(appDir: string, nodeArgs: string[]): string[] {
   const f = updateFiles(appDir);
@@ -554,6 +650,8 @@ export interface SelfUpdaterDeps {
    * Where a commit must be published before it is checked out (w5516): GitHub's ff-factory main unless daemon.json's
    * `updateOrigin` names another (the link end-to-end test's local repository). Read at each update.
    */
+  /** w8946: true in child daemons so a child never advertises selfUpdate or runs self_update/daemon_control. */
+  disabled?: boolean;
   published?: () => PublishedOrigin | undefined;
 }
 
@@ -606,6 +704,14 @@ export class SelfUpdater {
     return installOf(this.deps.root);
   }
 
+  /** install off the event loop (w9796), for the tick and the link's handlers; offered() (the hello) keeps the sync one. */
+  private async installAsync() {
+    if (!this.deps.root) return undefined;
+    const put = await keepRootJsonAsync(this.deps.root, this.deps.appDir);
+    if (put) this.deps.log(`worker install record: ${put}`);
+    return installOfAsync(this.deps.root);
+  }
+
   private now() {
     return (this.deps.now ?? Date.now)();
   }
@@ -642,8 +748,9 @@ export class SelfUpdater {
     return `this daemon is not a worker root install whose root.json names its service: ${path.join(this.deps.root, 'root.json')} is missing or unreadable, and ${rootBackupOf(this.deps.appDir)} holds no copy to put back (a daemon from w1918 on keeps one; an install or update writes both)`;
   }
 
-  /** Whether the hello offers `selfUpdate`: a worker root install whose service is known. */
+  /** Whether the hello offers `selfUpdate`: a worker root install whose service is known (never in a child daemon). */
   offered(): boolean {
+    if (this.deps.disabled) return false;
     return !!this.install();
   }
 
@@ -653,9 +760,10 @@ export class SelfUpdater {
 
   private async start(job: UpdateJob, service: string): Promise<string> {
     const f = updateFiles(this.deps.appDir);
-    writeJson(f.job, job);
-    fs.rmSync(f.result, { force: true });
-    fs.mkdirSync(path.dirname(f.log), { recursive: true });
+    await fs.promises.mkdir(f.dir, { recursive: true });
+    await writeJsonAsync(f.job, job);
+    await fs.promises.rm(f.result, { force: true });
+    await fs.promises.mkdir(path.dirname(f.log), { recursive: true });
     return (this.deps.launch ?? launchJob)({ service, node: this.deps.node ?? process.execPath, args: jobArgs(this.deps.appDir, this.deps.nodeArgs ?? []), cwd: this.deps.appDir, log: f.log }, this.platform);
   }
 
@@ -665,15 +773,17 @@ export class SelfUpdater {
       this.deps.log(`update over the link refused: ${error}`);
       this.answer({ type: 'self_update_ack', id: msg.id, ok: false, error });
     };
-    const inst = this.install();
+    if (this.deps.disabled) return refuse('child daemons do not self-update; update the parent daemon instead');
+    const inst = await this.installAsync();
     if (!inst) return refuse(this.noInstall());
     const why = selfUpdateProblem(msg);
     if (why) return refuse(why);
     const f = updateFiles(this.deps.appDir);
     await this.endOverdue();
-    await this.removing;
+    const prior = await readJsonAsync<UpdateJob>(f.job);
+    // w9796: checked after the last await, in the turn that sets busy (a removal the tick started meanwhile is waited for).
+    while (this.removing) await this.removing;
     if (this.busy) return refuse('an update job of this machine is still running (this daemon is fetching or starting one)');
-    const prior = readJson<UpdateJob>(f.job);
     if (jobInFlight(prior)) return refuse(inFlightRefusal(prior, this.now(), this.holdOf(prior)));
     this.busy = true;
     try {
@@ -696,6 +806,7 @@ export class SelfUpdater {
     const answer = (ok: boolean, error?: string) => {
       this.answer({ type: 'daemon_control_result', id: msg.id, ok, ...(error ? { error } : {}) });
     };
+    if (this.deps.disabled) return answer(false, 'child daemons do not accept daemon_control; control the parent daemon instead');
     if (msg.action === 'read-fence-off' || msg.action === 'read-fence-warn' || msg.action === 'read-fence-on') {
       if (!this.deps.readFence) return answer(false, 'this daemon has no read fence switch');
       try {
@@ -713,19 +824,23 @@ export class SelfUpdater {
       setTimeout(() => this.deps.exit(), 300);
       return;
     }
-    const inst = this.install();
+    const inst = await this.installAsync();
     if (!inst) return answer(false, this.noInstall());
-    if (!fs.existsSync(path.join(updateFiles(this.deps.appDir).src, 'scripts', 'worker', 'linkJob.ts'))) return answer(false, "the install's checkout has no update job (scripts/worker/linkJob.ts): update it first");
+    if (!(await fs.promises.access(path.join(updateFiles(this.deps.appDir).src, 'scripts', 'worker', 'linkJob.ts')).then(() => true, () => false))) return answer(false, "the install's checkout has no update job (scripts/worker/linkJob.ts): update it first");
     await this.endOverdue();
-    await this.removing;
-    const prior = readJson<UpdateJob>(updateFiles(this.deps.appDir).job);
+    const prior = await readJsonAsync<UpdateJob>(updateFiles(this.deps.appDir).job);
+    // w9796: as onSelfUpdate, and busy while the job is written and started (start awaits its file steps now).
+    while (this.removing) await this.removing;
     if (this.busy || jobInFlight(prior)) return answer(false, this.busy ? 'an update job of this machine is still running' : inFlightRefusal(prior, this.now(), this.holdOf(prior)));
+    this.busy = true;
     try {
       const how = await this.start(this.job('uninstall', msg.id, inst.service), inst.service);
       this.deps.log(`unload over the link: job ${msg.id} started as ${how}`);
       answer(true);
     } catch (e) {
       answer(false, (e as Error).message);
+    } finally {
+      this.busy = false;
     }
   }
 
@@ -743,7 +858,7 @@ export class SelfUpdater {
   }
   private async endOverdueOnce(): Promise<void> {
     const f = updateFiles(this.deps.appDir);
-    const job = readJson<UpdateJob>(f.job);
+    const job = await readJsonAsync<UpdateJob>(f.job);
     if (!job || job.phase === 'done') return;
     const now = this.now();
     const look: JobLook = {};
@@ -751,7 +866,7 @@ export class SelfUpdater {
     const fresh = (seen: number | undefined) => seen === undefined || now - seen > JOB_LIMIT.gapMs || now < seen;
     let size = -1;
     try {
-      size = fs.statSync(f.log).size;
+      size = (await fs.promises.stat(f.log)).size;
     } catch {
       // no log yet
     }
@@ -802,42 +917,50 @@ export class SelfUpdater {
       }
     }
     // Its process may have taken it, or ended it, meanwhile: only the job as it was seen is ended.
-    const now2 = readJson<UpdateJob>(f.job);
-    if (!now2 || now2.id !== job.id || now2.phase !== job.phase || now2.pid !== job.pid || readJson<LinkUpdateReport>(f.result)?.id === job.id) return;
+    const now2 = await readJsonAsync<UpdateJob>(f.job);
+    if (!now2 || now2.id !== job.id || now2.phase !== job.phase || now2.pid !== job.pid || (await readJsonAsync<LinkUpdateReport>(f.result))?.id === job.id) return;
     const note = `the daemon ended the job: ${end.reason}; this machine takes updates again, its daemon runs on (w5938)`;
     const at = new Date(now).toISOString();
     try {
-      fs.mkdirSync(path.dirname(f.log), { recursive: true });
+      await fs.promises.mkdir(path.dirname(f.log), { recursive: true });
       const head = job.phase === 'staged' ? `\n${at} FF Factory update job ${job.id}: ${job.form}${job.commit ? ` to ff-factory ${job.commit.slice(0, 12)}` : ''} (never started by its process).\n` : '';
-      fs.appendFileSync(f.log, `${head}${at} job ${job.id}: FAILED (${note}).\n`);
+      await fs.promises.appendFile(f.log, `${head}${at} job ${job.id}: FAILED (${note}).\n`);
     } catch {
       // the result still says why
     }
     let log = '';
     try {
-      log = scrub(jobSection(fs.readFileSync(f.log, 'utf8').slice(-512 * 1024), job.id)).slice(-12_000);
+      log = scrub(jobSection((await fs.promises.readFile(f.log, 'utf8')).slice(-512 * 1024), job.id)).slice(-12_000);
     } catch {
       // no log
     }
     const report: LinkUpdateReport = { id: job.id, form: job.form === 'tools' ? 'tools' : 'update', commit: job.commit ?? '', ok: false, exit: 1, ...(job.before ? { before: job.before } : {}), note, log, at };
-    writeJson(f.result, report);
-    writeJson(f.job, { ...job, phase: 'done', pid: undefined });
+    await writeJsonAsync(f.result, report);
+    await writeJsonAsync(f.job, { ...job, phase: 'done', pid: undefined });
     this.deps.log(`update over the link: FAILED ${note}`);
   }
 
   /** Send a result the portal has not had; once sent and the job's process is gone, remove the job's task or LaunchAgent. */
-  async tick(): Promise<void> {
+  /** w9796: one tick at a time; a tick asked for while one runs is that one (its file steps may take seconds on a slow disk). */
+  private ticking: Promise<void> | undefined;
+  tick(): Promise<void> {
+    this.ticking ??= this.tickOnce().finally(() => (this.ticking = undefined));
+    return this.ticking;
+  }
+
+  private async tickOnce(): Promise<void> {
     // The spare copy of root.json kept fresh, and root.json put back once a reset drive is there again (w1918).
-    this.install();
-    // An overdue job is ended first (w5938), so its failed result goes in this tick. Only one not done is looked at, so a
-    // finished job's removal below still starts in this same turn of the loop (the command that arrives then waits for it).
-    if (readJson<UpdateJob>(updateFiles(this.deps.appDir).job)?.phase !== 'done') await this.endOverdue();
-    const r = pendingReport(this.deps.appDir);
+    // w9796: every file step of the tick is off the event loop (16.6 s on BEAST's F:). A command that arrives meanwhile
+    // checks busy only after its own last read, in the same turn as it sets busy, so it and the removal below never overlap.
+    await this.installAsync();
+    // An overdue job is ended first (w5938), so its failed result goes in this tick.
+    if ((await readJsonAsync<UpdateJob>(updateFiles(this.deps.appDir).job))?.phase !== 'done') await this.endOverdue();
+    const r = await pendingReportAsync(this.deps.appDir);
     if (r && this.deps.send({ type: 'self_update_report', report: r })) {
-      markReported(this.deps.appDir, r.id);
+      await markReportedAsync(this.deps.appDir, r.id);
       this.deps.log(`update over the link: job ${r.id} reported (${r.ok ? 'ok' : 'failed'}${r.rollback ? `, put back: ${r.rollback}` : ''})`);
     }
-    const job = readJson<UpdateJob>(updateFiles(this.deps.appDir).job);
+    const job = await readJsonAsync<UpdateJob>(updateFiles(this.deps.appDir).job);
     const over = jobOverdue(job, this.now());
     if (over && job && !this.overdueWarned.has(job.id)) {
       this.overdueWarned.add(job.id);
@@ -850,9 +973,9 @@ export class SelfUpdater {
       this.busy = true;
       this.removing = (async () => {
         try {
-          const inst = this.install();
+          const inst = await this.installAsync();
           if (inst) await (this.deps.remove ?? removeJob)(inst.service, this.platform).catch(() => undefined);
-          if (readJson<UpdateJob>(updateFiles(this.deps.appDir).job)?.id === job.id) writeJson(updateFiles(this.deps.appDir).job, { ...job, removed: true });
+          if ((await readJsonAsync<UpdateJob>(updateFiles(this.deps.appDir).job))?.id === job.id) await writeJsonAsync(updateFiles(this.deps.appDir).job, { ...job, removed: true }).catch(() => undefined);
         } finally {
           this.busy = false;
           this.removing = undefined;

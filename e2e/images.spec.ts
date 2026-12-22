@@ -258,11 +258,11 @@ test('w1419: a question with buttons (ask_person) shows the stills and clips its
   const tag = uniq('w1419ask');
   const me = await appState(page.request);
   const q = {
-    question: `Where should Save New Blueprint go (${tag})? ![Today](<${review}/option-a-1280.png>)`,
+    question: `Where should Save New Blueprint go (${tag})? ![Current blueprint bar layout](<${review}/option-a-1280.png>)`,
     about: 'The blueprint bar is getting a Save New Blueprint button, and its place on screen is the one thing left to pick',
     options: [
-      { label: `Option A, left of the item rows (${tag})`, description: `Left of the hotbar. ![Option A at 1280](<${review}/option-a-1280.png>)`, recommended: true },
-      { label: `Option B, above the hint (${tag})`, description: `Above the held-blueprint hint. ![Option B clip](<${review}/clip.webm>)` },
+      { label: `Option A, left of the item rows (${tag})`, description: `Left of the hotbar. No performance change. ![Option A button placement](<${review}/option-a-1280.png>)`, recommended: true },
+      { label: `Option B, above the hint (${tag})`, description: `Above the held-blueprint hint. No performance change. ![Option B button placement clip](<${review}/clip.webm>)` },
     ],
   };
   expect(await useTool(page.request, me.orchestratorId, 'ask_person', q)).not.toMatch(/^ERROR/);
@@ -301,7 +301,7 @@ test("w1602: the Warden question's shape: a message with its clips, then a card 
   await onScreen(message);
   if (browserName === 'chromium') await expect(message.locator('.md-video video')).toHaveCount(1);
   const bare = {
-    question: `Is the Warden halo of w000 right as it is (${tag})?`,
+    question: `Is the Warden halo of w000 (Warden halo) right as it is (${tag})?`,
     about: 'The Warden boss got a glowing halo, and the clip of it is recorded; it ships once you say it looks right',
     options: [
       { label: `OK as is (${tag})`, description: 'Ship it as it is.', recommended: true },
@@ -310,12 +310,13 @@ test("w1602: the Warden question's shape: a message with its clips, then a card 
   };
   const refused = await useTool(page.request, me.orchestratorId!, 'ask_person', bare);
   expect(refused).toMatch(/Not shown: this question is about w000/);
-  expect(refused).toMatch(/!\[[^\]]+\]\(<[^>]*\/review\/w000-[^>]+\.(png|webm)>\)/);
+  // The lines to paste name the files as this OS writes them (server/reviewMedia.ts mediaLine): backslashes on Windows (w8987).
+  expect(refused).toMatch(/!\[[^\]]+\]\(<[^>]*[\\/]review[\\/]w000-[^>]+\.(png|webm)>\)/);
   await expect(page.getByTestId('ask').filter({ hasText: tag })).toHaveCount(0);
   const withMedia = {
     ...bare,
-    question: `${bare.question} ![Halo today](<${review}/option-a-1280.png>)`,
-    options: [{ ...bare.options[0], description: `Ship it as it is. ![Halo clip](<${review}/clip.webm>)` }, bare.options[1]],
+    question: `${bare.question} ![Warden halo glow today](<${review}/option-a-1280.png>)`,
+    options: [{ ...bare.options[0], description: `Ship it as it is. ![Warden halo glow clip](<${review}/clip.webm>)` }, bare.options[1]],
   };
   expect(await useTool(page.request, me.orchestratorId!, 'ask_person', withMedia)).not.toMatch(/Not shown|^ERROR/);
   const card = page.getByTestId('ask').filter({ hasText: tag });

@@ -1,6 +1,6 @@
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { request as pwRequest } from '@playwright/test';
-import { expect, openSidebar, test, uniq } from './fixtures.ts';
+import { expect, openPortalSettings, test, uniq } from './fixtures.ts';
 import type { VaultView } from '../shared/types.ts';
 
 /**
@@ -26,16 +26,14 @@ test('vault: only an owner reaches it; a member gets 403', async ({ authed: page
 test('vault: add a secret in the settings sheet; it shows only its last four, never comes back, and goes', async ({ authed: page }) => {
   const name = uniq('v').toLowerCase().replace(/[^a-z0-9-]/g, '');
   const value = randomBytes(18).toString('base64url');
-  const sidebar = await openSidebar(page);
-  await sidebar.getByRole('button', { name: 'Settings' }).click();
-  const vault = page.locator('.modal').getByTestId('vault');
-  await expect(vault.getByTestId('vault-key')).toHaveText('Key loaded');
+  const vault = (await openPortalSettings(page)).getByTestId('vault');
+  await expect(vault.getByTestId('vault-key')).toHaveText(/^Unlocked: the portal can hand out what is saved here/);
   await vault.getByRole('button', { name: 'Add a token' }).click();
   await vault.getByLabel('name').fill(name);
   await vault.getByLabel('kind').selectOption('env');
   await vault.getByLabel('variable').fill('FFE2E_TOKEN');
   await vault.getByLabel('share').selectOption('anyone');
-  await vault.getByLabel('machines').fill('m3');
+  await vault.getByLabel('computers').fill('m3');
   await vault.getByLabel('value').fill(value);
   const added = page.waitForResponse((r) => r.url().endsWith('/api/vault') && r.request().method() === 'POST');
   await vault.getByRole('button', { name: 'Add', exact: true }).click();
@@ -45,7 +43,7 @@ test('vault: add a secret in the settings sheet; it shows only its last four, ne
   const row = vault.getByTestId(`vault-${name}`);
   await expect(row).toContainText(`…${value.slice(-4)}`);
   await expect(row).toContainText('FFE2E_TOKEN');
-  await expect(row).toContainText('any run; workers, standing on m3');
+  await expect(row).toContainText("any run · for worker runs and the portal's own agents · on m3");
   // The row shows as soon as the list comes back; the add form (a controlled input, whose value attribute holds the
   // typed token) closes a tick later. page.content() read in between found the token (WebKit, 2026-10-09).
   await expect(vault.getByLabel('value')).toHaveCount(0);
@@ -53,16 +51,14 @@ test('vault: add a secret in the settings sheet; it shows only its last four, ne
   expect(await (await page.request.get('/api/vault')).text()).not.toContain(value);
 
   await row.getByRole('button', { name: 'Remove' }).click();
-  await row.getByRole('button', { name: 'Really remove?' }).click();
+  await row.getByRole('button', { name: /^Really remove\?/ }).click();
   await expect(row).toHaveCount(0);
 });
 
 test('vault (w785): a Claude token takes the account email at add time; it can be set, changed and cleared afterwards without the token; absent shows "email not recorded"', async ({ authed: page }) => {
   const name = `vault-e2e-${uniq('c').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
   const value = `sk-ant-oat01-${randomBytes(40).toString('base64url')}`;
-  const sidebar = await openSidebar(page);
-  await sidebar.getByRole('button', { name: 'Settings' }).click();
-  const vault = page.locator('.modal').getByTestId('vault');
+  const vault = (await openPortalSettings(page)).getByTestId('vault');
   await vault.getByRole('button', { name: 'Add a token' }).click();
   await vault.getByLabel('name').fill(name);
   await vault.getByLabel('kind').selectOption('claude');
@@ -89,7 +85,7 @@ test('vault (w785): a Claude token takes the account email at add time; it can b
   expect(bad.status()).toBe(400);
   expect(await (await page.request.get('/api/vault')).text()).not.toContain(value);
   await row.getByRole('button', { name: 'Remove' }).click();
-  await row.getByRole('button', { name: 'Really remove?' }).click();
+  await row.getByRole('button', { name: /^Really remove\?/ }).click();
   await expect(row).toHaveCount(0);
 });
 
@@ -97,9 +93,7 @@ test('vault (w1519): a GitHub App goes in from the page, its .pem chosen as a fi
   const name = `app-e2e-${uniq('a').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
   const pem = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs1', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } }).privateKey;
   const body = pem.replace(/-----[A-Z ]+-----/g, '').replace(/\s+/g, '');
-  const sidebar = await openSidebar(page);
-  await sidebar.getByRole('button', { name: 'Settings' }).click();
-  const vault = page.locator('.modal').getByTestId('vault');
+  const vault = (await openPortalSettings(page)).getByTestId('vault');
   await vault.getByRole('button', { name: 'Add a token or GitHub App' }).click();
   await vault.getByLabel('name').fill(name);
   await vault.getByLabel('kind').selectOption('github-app');
@@ -138,7 +132,7 @@ test('vault (w1519): a GitHub App goes in from the page, its .pem chosen as a fi
   await expect(banner).toBeVisible({ timeout: 15_000 }).catch(() => undefined);
 
   await row.getByRole('button', { name: 'Remove' }).click();
-  await row.getByRole('button', { name: 'Really remove?' }).click();
+  await row.getByRole('button', { name: /^Really remove\?/ }).click();
   await expect(row).toHaveCount(0);
   // Its banner goes with it, not at the next 20-second refresh: left up, it covered the orchestrator's visual baseline in the
   // test that ran next (w1745, ff-factory #528's first CI run).

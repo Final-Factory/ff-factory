@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AppSettings, UserInfo } from '../shared/types.ts';
+import type { Auth } from './auth.ts';
 import { LOGIN_ID, PROTECTED_LOGINS } from './memberKeys.ts';
 import { memoryTrashDir } from './orchestratorMemory.ts';
 
@@ -21,11 +22,13 @@ const refuse = (msg: string): never => {
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
 export interface LoginDeleteDeps {
-  auth: { userInfos(): UserInfo[]; deleteUser(username: string): { keys: string[]; sessions: number; devices: number } };
+  auth: Pick<Auth, 'accounts' | 'account' | 'project' | 'deleteUser'>;
   settings(): AppSettings;
   putSettings(patch: Partial<AppSettings>): void;
   /** The person's own orchestrator session, if they have one (Orchestrators.personalOf). */
   personalOf(userId: string): { id: string; status: string } | undefined;
+  /** w8945: their portal orchestrator, if they have one (Orchestrators.personalOf with portal). */
+  portalOf?(userId: string): { id: string; status: string } | undefined;
   /** Remove a session: stops its process, drops it and its transcript (SessionManager.remove). */
   removeSession(id: string): void;
   /** The endpoints of the login's push subscriptions, and how to drop one (Notifier). */
@@ -34,6 +37,8 @@ export interface LoginDeleteDeps {
   /** The memory root and the login's memory folder (memoryDirFor, not made). */
   memoryRoot: string;
   memoryDir(userId: string): string;
+  /** w8945: their portal orchestrator's memory folder (memoryDirFor with portal, not made). */
+  portalMemoryDir?(userId: string): string;
   now?: () => Date;
 }
 
@@ -71,7 +76,9 @@ export interface LoginDeleted {
 export function loginDeleteProblem(d: Pick<LoginDeleteDeps, 'auth' | 'settings'>, r: LoginDeleteRequest): string | undefined {
   if (typeof r.user !== 'string' || !LOGIN_ID.test(r.user)) return `not a login id: '${String(r.user).slice(0, 40)}' (2-32 letters, digits, . _ -)`;
   if (typeof r.by !== 'string' || !LOGIN_ID.test(r.by)) return `--by names the login this is run as (the person who asked): not '${String(r.by).slice(0, 40)}'`;
-  const all = d.auth.userInfos();
+  // w8913: every login, with its role in this portal's project ("member" for a login without one, so the owner rules
+  // below never count it as an owner here).
+  const all = d.auth.accounts().map((a) => ({ userId: a.userId, role: a.projects[d.auth.project] ?? ('member' as const) }));
   const info = all.find((u) => u.userId === r.user);
   if (!info) {
     const near = all.find((u) => same(u.userId, r.user));
@@ -93,10 +100,13 @@ export function loginDeleteProblem(d: Pick<LoginDeleteDeps, 'auth' | 'settings'>
 export function deleteLogin(d: LoginDeleteDeps, r: LoginDeleteRequest): LoginDeleted {
   const why = loginDeleteProblem(d, r);
   if (why) refuse(why);
-  const info = d.auth.userInfos().find((u) => u.userId === r.user)!;
+  const acct = d.auth.account(r.user)!;
+  const info = { userId: acct.userId, displayName: acct.displayName, role: acct.projects[d.auth.project] ?? ('member' as const) };
   // The orchestrator first: its process stops before the login it runs for goes.
   const orch = d.personalOf(r.user);
   if (orch) d.removeSession(orch.id);
+  const portalOrch = d.portalOf?.(r.user);
+  if (portalOrch) d.removeSession(portalOrch.id);
   const { keys, sessions, devices } = d.auth.deleteUser(r.user);
 
   const s = d.settings();
@@ -116,7 +126,9 @@ export function deleteLogin(d: LoginDeleteDeps, r: LoginDeleteRequest): LoginDel
   const push = d.pushEndpoints(r.user);
   for (const e of push) d.unsubscribe(e);
 
-  const { files, trash } = trashMemory(d.memoryRoot, d.memoryDir(r.user), (d.now ?? (() => new Date()))());
+  const { files: own, trash } = trashMemory(d.memoryRoot, d.memoryDir(r.user), (d.now ?? (() => new Date()))());
+  // w8945: and their portal orchestrator's memory, the same way.
+  const files = own + (d.portalMemoryDir ? trashMemory(d.memoryRoot, d.portalMemoryDir(r.user), (d.now ?? (() => new Date()))()).files : 0);
   const out: LoginDeleted = {
     user: r.user,
     displayName: info.displayName,

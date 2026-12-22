@@ -1,0 +1,1 @@
+- **Plan: one portal for every project** (w8913): `docs/multi-project.md` describes projects as tabs, machines registered once and assigned per project, a shared census of machine load, and per-project grants for logins. It is revised for the adversarial review in `docs/multi-project-review.md` (findings F1 to F16), and its stages S1 to S6 say which findings gate each one.

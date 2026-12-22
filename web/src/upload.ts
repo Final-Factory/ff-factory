@@ -1,3 +1,4 @@
+import { at } from './base';
 import { useSyncExternalStore } from 'react';
 import { MAX_ATTACHMENTS } from '../../shared/attachments';
 import type { AttachmentRef } from '../../shared/types';
@@ -22,7 +23,7 @@ const abortError = () => new DOMException('Upload cancelled', 'AbortError');
 function putChunk(uploadId: string, offset: number, blob: Blob, onLoaded: (bytes: number) => void, signal: AbortSignal) {
   return new Promise<{ received: number; size: number; attachment?: AttachmentRef }>((resolve, reject) => {
     const x = new XMLHttpRequest();
-    x.open('PUT', `/api/attachments/uploads/${uploadId}?offset=${offset}`);
+    x.open('PUT', at(`/api/attachments/uploads/${uploadId}?offset=${offset}`));
     x.setRequestHeader('Content-Type', 'application/octet-stream');
     x.setRequestHeader('X-FF-Upload', '1');
     // A chunk is 8 MB: minutes even on a slow link. A link that stalls longer than this is retried from where it got.

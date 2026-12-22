@@ -164,7 +164,8 @@ async function sweepProfile(prof: string, o: CargoSweepOptions, out: CargoSweep)
     }
   }
   out.units += deps.size;
-  out.live += live.size;
+  // Only units with a fingerprint count (w8651): a newest executable whose unit has none (an example's) made m3's slot3 line say -3 stale.
+  out.live += [...live].filter((h) => deps.has(h)).length;
   const fresh = o.now - o.settleMs;
   // Superseded objects need each live unit's newest other artifact first.
   const newestOther = new Map<string, number>();
@@ -207,6 +208,41 @@ export async function planCargoSweep(target: string, o: CargoSweepOptions): Prom
   const out: CargoSweep = { paths: [], bytes: 0, units: 0, live: 0, executables: 0, objects: 0, incrementalBytes: 0 };
   for (const prof of await cargoProfiles(target)) await sweepProfile(prof, o, out);
   return out;
+}
+
+const LEAF_DIRS = ['examples', 'hot-reload'] as const;
+
+/**
+ * w9593: idle leaf directories (`<profile>/examples`, `<profile>/hot-reload`) whose unhashed uplifted binaries
+ * (`hud.exe`, `hud.pdb`, ...) are invisible to `planCargoSweep` (which only matches 16-hex hashed units).
+ * Safe to remove once untouched for `settleMs`: no crate or test depends on them (4.2-9.0 GiB per BEAST slot).
+ */
+export async function idleLeafDirs(target: string, settleMs: number, now: number): Promise<{ paths: string[]; bytes: number }> {
+  const fresh = now - settleMs;
+  const paths: string[] = [];
+  let bytes = 0;
+  for (const prof of await cargoProfiles(target)) {
+    for (const sub of LEAF_DIRS) {
+      const dir = path.join(prof, sub);
+      const st = await lstat(dir);
+      if (!st?.isDirectory()) continue;
+      let newest = st.mtimeMs;
+      let dirBytes = 0;
+      const entries = await list(dir);
+      if (!entries.length) continue;
+      for (const e of entries) {
+        const p = path.join(dir, e.name);
+        const est = await lstat(p);
+        if (!est) continue;
+        if (est.mtimeMs > newest) newest = est.mtimeMs;
+        dirBytes += await bytesOf(p);
+      }
+      if (newest > fresh || dirBytes <= 0) continue;
+      paths.push(dir);
+      bytes += dirBytes;
+    }
+  }
+  return { paths, bytes };
 }
 
 /**

@@ -7,7 +7,8 @@
 // - Sizing (agents, editors, sandboxes, disk thresholds, a cache trim's kept builds): never compared (w6603).
 // - OS capability: a switch that acts on one OS only (OS_KEYS) is compared only on that OS.
 // - A machine's role (ROLE_KEYS): winCiFirst acts on LothDesktop only (WIN_CI_FIRST) and runnerPriority never enforces on
-//   BEAST (runnerPriority.ts), so the value is left to the machine.
+//   BEAST (runnerPriority.ts), so the value is left to the machine. ffuCacheShare is a prototype on LothDesktop alone
+//   (w8814) until lothsahn decides its rollout.
 // Everything else is drift: two machines of one OS on different values, or one machine off the standard.
 //
 // The standard value is the furthest stage that already runs on some machine of that OS, plus the end state the w7745
@@ -51,6 +52,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ciHookRestart: '"enforce"',
   licenseClientHeal: '"enforce"',
   runnerEnvHeal: '"warn"',
+  runnerListenerHeal: '"warn"',
   workerSsh: '"off"',
   runnerPlace: '"warn"',
   runnerStart: '"enforce"',
@@ -69,10 +71,21 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   machineConfigWriters: '"warn"',
   editorGitPackages: '"warn"',
   longRuns: '"warn"',
+  evalRuns: '"on"', // w8920: ff-eval, on unless daemon.json says off
   sandboxCacheTrim: 'on',
   unityMcpScopedHome: 'true',
   pinnedClaude: '"on"',
   ffuSlotLease: '"off"',
+  // w8814: off everywhere; a prototype on LothDesktop only, set by hand (--ffu-cache-share on). No STANDARD or HEAL entry: nothing raises it.
+  ffuCacheShare: '"off"',
+  ffuTakeSweepMode: '"on"',
+  ffuFirstSweepMode: '"on"',
+  // w8942: unset reads trim (released ffu slot targets trimmed to the cap above the critical line, not deleted whole).
+  ffuSlotLowMode: '"trim"',
+  deadSlotCacheMode: '"on"',
+  ffuTakeAdmissionMode: '"warn"',
+  runnerTargetMode: '"on"',
+  deadLeftoversMode: '"on"',
   machineStandard: '"heal"',
 };
 
@@ -103,7 +116,7 @@ export const OS_KEYS: Record<string, readonly Os[]> = {
 };
 
 /** Switches whose value follows the machine's role, not its OS: never compared (see the header). */
-export const ROLE_KEYS: ReadonlySet<string> = new Set(['winCiFirst', 'runnerPriority']);
+export const ROLE_KEYS: ReadonlySet<string> = new Set(['winCiFirst', 'runnerPriority', 'ffuCacheShare']);
 
 /** A probe's answer, not a setting: a helper the daemon has not read yet is never drift. */
 const UNREAD = new Set(['unread', 'pending']);
@@ -141,6 +154,9 @@ export const STANDARD: Record<string, string | Partial<Record<Os, string>>> = {
   machineConfig: '"enforce"',
   'portal.slotRepos': 'all',
   'portal.belowNormal': { win32: 'on' },
+  // w8630 (lothsahn on w8507, 2026-12-06: "Yes, turn on the fixed cargo home per slot."): each ffu slot builds with its own
+  // cargo home, so a slot taken by a worker of another sandbox keeps its dependencies built (docs/ffu-sandboxes.md "The lease").
+  ffuSlotLease: '"on"',
 };
 
 /** Moves an update may make without a go: the w7745 brief asked for slot repos on every machine (idle sandboxes only). */
@@ -270,6 +286,13 @@ export const HEAL: Readonly<Record<string, Heal>> = {
   workerIntegrityLockGameData: { to: true, from: [undefined, false], os: ['win32'] },
   hostRestage: { to: 'on', from: [undefined, 'warn'] },
   workerTranscriptLabels: { to: true, from: [undefined, false], os: ['win32'] },
+  // w8630 (lothsahn, 2026-12-06: "Yes, turn on the fixed cargo home per slot."). The way back: --ffu-slot-lease off.
+  ffuSlotLease: { to: 'on', from: [undefined, 'off'] },
+  // w9594 (lothsahn, 2026-12-17: standing bounded build output on every machine): raise proven cleanup switches to "on" everywhere.
+  ffuTakeSweepMode: { to: 'on', from: [undefined, 'off', 'warn'] },
+  ffuFirstSweepMode: { to: 'on', from: [undefined, 'off', 'warn'] },
+  deadSlotCacheMode: { to: 'on', from: [undefined, 'off', 'warn'] },
+  runnerTargetMode: { to: 'on', from: [undefined, 'off', 'warn'] },
 };
 
 /**

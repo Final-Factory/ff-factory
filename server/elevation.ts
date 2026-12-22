@@ -208,7 +208,7 @@ export async function checkElevation(dataDir: string): Promise<ElevationStatus |
   const script = path.join(ROOT, 'scripts', 'restart.ps1');
   try {
     await launchIndependent('powershell.exe', [
-      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', script,
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script,
       '-NoDrain', '-Reason', `the server started elevated; handing it to the Limited ${TASK_NAME} task`, '-ExitingServerPid', String(process.pid),
     ]);
   } catch (e) {

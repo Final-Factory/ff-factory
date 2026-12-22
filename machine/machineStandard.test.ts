@@ -102,6 +102,17 @@ test('the heal raises only weaker stages, leaves the rest, and lets this run\'s 
   assert.equal(h.daemon.workerIntegrityLockGameData, true);
   assert.equal(h.daemon.storeLock, 'on');
   assert.equal(h.daemon.runnerPlace, 'move');
+  assert.equal(h.daemon.ffuSlotLease, 'on', 'lothsahn approved it on 2026-12-06 (w8630)');
+  assert.equal(healToStandard('linux', { ffuSlotLease: 'off' }, { heal: true, worktrees: 0 }).daemon.ffuSlotLease, 'on', 'every OS, from off too');
+  assert.equal(healToStandard('win32', { ffuSlotLease: 'start' }, { heal: true, worktrees: 0 }).daemon.ffuSlotLease, 'start', 'w5616 stage 3: the heal never lowers start (on plus the take at worker start) to on');
+  assert.deepEqual(healKeep({}, { ffuSlotLease: 'off' }), ['ffuSlotLease'], '--ffu-slot-lease off keeps it off against the heal (the way back)');
+  assert.equal(healToStandard('darwin', withKeep({ ffuSlotLease: 'off' }, ['ffuSlotLease']), { heal: true, worktrees: 0 }).daemon.ffuSlotLease, 'off');
+  // w8814: the shared compile caches are a prototype on LothDesktop: off by default, in no heal, so only an explicit flag turns it on.
+  assert.equal(h.daemon.ffuCacheShare, undefined, 'the heal never writes it');
+  assert.equal(healToStandard('win32', { ffuCacheShare: 'on' }, { heal: true, worktrees: 0 }).daemon.ffuCacheShare, 'on', 'a machine that has it on keeps it');
+  assert.equal('ffuCacheShare' in HEAL || 'ffuCacheShare' in STANDARD, false);
+  assert.equal(FLAG_DEFAULTS.ffuCacheShare, '"off"');
+  for (const os of ['win32', 'darwin', 'linux'] as const) assert.equal(standardOf(os, 'ffuCacheShare'), undefined, `${os}: a role key, left to the machine`);
   assert.equal(d.sharedLock, 'warn', 'the input is not changed');
   const mac = healToStandard('darwin', {}, { heal: true, worktrees: 0 });
   assert.equal(mac.daemon.workerIntegrityLockGameData, undefined, 'a Windows-only switch is not written on macOS');

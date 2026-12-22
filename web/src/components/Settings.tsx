@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { NOTIFY_KINDS, type AppVersion } from '../../../shared/types';
 import { disablePush, enableInTab, enablePush, pushMode, setPref, testNotification, usePush } from '../notify';
 import { api } from '../api';
@@ -6,11 +6,15 @@ import { attempt, logout, toast, toastError, useStore } from '../store';
 import { SHORTCUT_LABEL, VOICE_PREF_DEFAULTS, refreshVoiceStatus, setVoicePrefs, useVoicePrefs, useVoiceStatus, type TtsEnginePref } from '../voice/dictation';
 import { browserSpeechSupported } from '../voice/browserSpeech';
 import type { VoiceEnginePref } from '../../../shared/voice';
-import { Modal } from './ui';
+import { Icon, Modal } from './ui';
 import { versionLabel } from '../util';
 import { VaultSettings } from './Vault';
 import { DeviceSettings } from './Devices';
+import { PeopleSettings } from './Projects';
+import { ModelLists } from './ModelLists';
 import { useProduct } from '../brand';
+import { PROJECT } from '../base';
+import { setPortalSettingsOpen } from '../master';
 
 /** This device's settings: notifications and voice input. */
 export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () => void }) {
@@ -20,12 +24,13 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
   const mode = pushMode(p);
   const on = mode === 'push';
   const inTab = mode === 'tab';
+  const blocked = p.permission === 'denied' && !p.needsHomeScreen;
   const inTabCapable = !p.supported && !p.needsHomeScreen && p.permission !== 'unsupported' && p.permission !== 'denied';
 
   const status = p.needsHomeScreen
     ? `On iPhone and iPad, add ${product} to the Home Screen first (Share → Add to Home Screen), open it from there, then turn notifications on here.`
     : p.permission === 'denied'
-      ? 'Notifications are blocked for this site. Allow them in the browser’s site settings, then come back.'
+      ? 'Notifications are blocked for this site, so nothing below reaches you. To allow them, open the site’s settings (the icon at the left of the address bar), set Notifications to Allow, then reload this page.'
       : on
         ? `On: this device gets notifications even when ${product} is closed.`
         : inTab
@@ -76,12 +81,16 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
       }
     >
       <div className="form">
-        <p className={`small ${on ? 'tone-green' : 'dim'}`}>{status}</p>
-        <div className="field">
+        {/* w8984: blocked is a warning with the way out, and the choices below are dimmed: none of them can reach you. */}
+        <p className={`small ${blocked ? 'notify-blocked' : on ? 'tone-green' : 'dim'}`} role={blocked ? 'alert' : undefined} data-testid="notify-status">
+          {blocked && <Icon name="alert" size={14} />}
+          {status}
+        </p>
+        <div className={`field${blocked ? ' notify-off' : ''}`}>
           <span>Tell me when</span>
           {NOTIFY_KINDS.map((k) => (
             <label key={k.value} className="check">
-              <input type="checkbox" checked={p.prefs[k.value]} onChange={(e) => void setPref(k.value, e.target.checked).catch(toastError)} />
+              <input type="checkbox" checked={p.prefs[k.value]} disabled={blocked} onChange={(e) => void setPref(k.value, e.target.checked).catch(toastError)} />
               <span>
                 {k.label} <small className="dim">{k.hint}</small>
               </span>
@@ -91,8 +100,10 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
         <p className="dim small">These choices belong to this device; your phone and your desktop can differ. While the app is in front, nothing pops up.</p>
         <VoiceSettings />
         <PoolSettings />
-        <VaultSettings />
-        <DeviceSettings />
+        <ModelLists />
+        {/* w8937: a cell's own vault is its project's; the hub's is the portal's, in the portal's settings. */}
+        {PROJECT ? <VaultSettings /> : null}
+        <PortalSettingsLink onOpen={onClose} />
         {app && (
           <div className="field about" data-testid="about-version">
             <span>About</span>
@@ -109,37 +120,117 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
   );
 }
 
+const PORTAL_SECTIONS = [
+  { id: 'vault', name: 'Token vault' },
+  { id: 'people-admin', name: 'Projects & People' },
+  { id: 'devices', name: 'Devices' },
+];
+
+/**
+ * w8937 (docs/multi-project.md §8): the portal's own settings, the master settings, for who manages the portal (the admin
+ * and, w8944, who holds the portal grant). They open from the All projects view: the portal's vault with its lending and
+ * sign-ins, Projects & People (the admin's), and device approval. Each section shows only what its route answers the
+ * caller, so an owner of one project sees no other project's people (multi-project.md §3.2, F4).
+ */
+export function PortalSettingsModal({ onClose }: { onClose: () => void }) {
+  // w8986: the sheet is long; a row of its sections at the top jumps to each. A section the caller is not answered never
+  // draws, so the row lists only the ones that did (watched as they load).
+  const sheet = useRef<HTMLDivElement>(null);
+  const [shown, setShown] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    const el = sheet.current;
+    if (!el) return;
+    const read = () => {
+      const next = PORTAL_SECTIONS.filter((x) => el.querySelector(`[data-testid="${x.id}"]`));
+      setShown((old) => (old.length === next.length && old.every((x, i) => x.id === next[i].id) ? old : next));
+    };
+    read();
+    const watch = new MutationObserver(read);
+    watch.observe(el, { childList: true, subtree: true });
+    return () => watch.disconnect();
+  }, []);
+  return (
+    <Modal title="Portal settings" onClose={onClose} wide>
+      <div className="form portal-settings" data-testid="portal-settings" ref={sheet}>
+        <p className="dim small">Settings for the whole portal, every project. Each project’s own settings are in its tab.</p>
+        {shown.length > 1 ? (
+          <nav className="settings-nav" aria-label="Sections" data-testid="portal-settings-nav">
+            {shown.map((x) => (
+              <button key={x.id} type="button" className="btn btn-sm btn-ghost" onClick={() => sheet.current?.querySelector(`[data-testid="${x.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
+                {x.name}
+              </button>
+            ))}
+          </nav>
+        ) : null}
+        <VaultSettings where="hub" />
+        <PeopleSettings />
+        <DeviceSettings />
+      </div>
+    </Modal>
+  );
+}
+
+/** w8937: in a project's Settings, the way to the portal's own (for who may open them; nobody else sees the line). */
+function PortalSettingsLink({ onOpen }: { onOpen: () => void }) {
+  const portal = useStore((s) => !!s.tabsPortal);
+  if (!portal) return null;
+  return (
+    <div className="field" data-testid="portal-settings-link">
+      <span>Portal</span>
+      <p className="small dim">The vault, people and devices belong to the whole portal: their settings are in Portal settings, at the end of the project tab bar.</p>
+      <div>
+        <button
+          type="button"
+          className="btn btn-sm btn-outline"
+          data-testid="portal-settings-link-open"
+          onClick={() => {
+            onOpen();
+            setPortalSettingsOpen(true);
+          }}
+        >
+          Open portal settings
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Whose Claude pool the signed-in person's work runs on (w1717, docs/vault.md section 4, "Picking another person's pool"):
  * "self" by default, or another operator's. lothsahn: "It should just be one row that allows me to override my default pool
  * for another operator (ben) and then all my billing goes there, or vice versa". The server checks the pick.
+ * Each person's models are under it (ModelLists, w9100; they replaced w8628's Default model and Default Gemini model).
  */
 function PoolSettings() {
   const me = useStore((s) => s.app?.me?.userId);
   const people = useStore((s) => s.app?.poolPeople);
-  const pools = useStore((s) => s.app?.settings?.pool);
-  if (!me || !people?.length) return null;
+  const settings = useStore((s) => s.app?.settings);
+  if (!me) return null;
+  const pools = settings?.pool;
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-  const set = Object.entries(pools ?? {}).find(([k]) => same(k, me))?.[1];
+  const mine = (m: Record<string, string> | undefined) => Object.entries(m ?? {}).find(([k]) => same(k, me))?.[1];
+  const set = mine(pools);
   const value = set && !same(set, me) ? set : 'self';
-  const others = people.filter((o) => !same(o.userId, me) && (o.hasPool || same(o.userId, value)));
-  if (!others.length && value === 'self') return null;
+  const others = (people ?? []).filter((o) => !same(o.userId, me) && (o.hasPool || same(o.userId, value)));
+  const showPool = others.length > 0 || value !== 'self';
   // No toast: the menu shows what the server kept (the settings event), and a refusal shows as an error.
   const pick = (to: string) => void attempt(api.setPool(to));
   return (
     <div className="field" data-testid="pool-settings">
       <span>Claude pool</span>
-      <label className="voice-engine pool-pick">
-        <span>Bill my work to</span>
-        <select className="input" value={value} onChange={(e) => pick(e.target.value)}>
-          <option value="self">My own pool</option>
-          {others.map((o) => (
-            <option key={o.userId} value={o.userId}>
-              {o.displayName}’s pool
-            </option>
-          ))}
-        </select>
-      </label>
+      {showPool && (
+        <label className="voice-engine pool-pick">
+          <span>Bill my work to</span>
+          <select className="input" value={value} onChange={(e) => pick(e.target.value)}>
+            <option value="self">My own pool</option>
+            {others.map((o) => (
+              <option key={o.userId} value={o.userId}>
+                {o.displayName}’s pool
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
     </div>
   );
 }

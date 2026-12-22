@@ -237,7 +237,58 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // older), and an older portal never sends it.
 // w8417 (no bump): `longRuns` on `stats` (daemon to portal): the live agents a night runs under, optional; an older portal
 // drops it, and from an older daemon none comes, so the portal holds no move (as before).
-const DECIDED = { protocol: 9, fingerprint: '8f85583cfd0b3de6' };
+// w8518 (no bump): `remove_gone_now` (portal to daemon) and `remove_gone_result` (daemon to portal), both new; an older daemon
+// has no case for remove_gone_now and drops it (the worker's firewall_remove_gone ends at its 22-minute limit saying the
+// daemon is older), and an older portal never sends it.
+// w8920 (no bump): `eval_cost` (daemon to portal, new): what an ff-eval run spent, for the session's request; an older portal has
+// no case for it and drops it (the run is not charged), and an older daemon has no eval/run route, so none comes.
+// w8913 S3 (no bump): `childDaemons` on hello (daemon to portal, optional), `project_assign`, `project_unassign` and
+// `project_sync` (portal to daemon, new) and `project_rollout` (daemon to portal, new). An older portal drops the hello
+// field and never sends project_*, so no child starts and no project_rollout comes; an older daemon says no
+// childDaemons, so the portal sends it none of project_*, and assigning a machine to a project there
+// is refused as needing an update.
+// w8913 S4 (no bump): `projects` on `stats` (daemon to portal, optional, only while children run): an older portal drops it,
+// and an older daemon sends none, which the hub reads as no other project there.
+// w8913 S5a (no bump): `cellSecrets` on hello (daemon to portal, optional), `cell_secret` (portal to daemon, new) and
+// `cell_secret_saved` (daemon to portal, new). An older daemon says no cellSecrets, so the portal sends it no secret and the
+// admin is told its daemon needs an update; an older portal drops the hello field and cell_secret_saved, and never sends one.
+// w8934 (no bump): LaunchSpec.guard ownerOnlyRepos (portal to daemon, optional). An older daemon ignores it, so its member-driven
+// workers are not refused FF Factory pushes until it updates (the automatic update after a deploy); an older portal never sends it.
+// w8946 (no bump): `fullProfileChild` on hello (daemon to portal, optional) and `profile` on `project_assign` (portal to daemon,
+// optional). An older portal ignores fullProfileChild and never sends profile; an older daemon sends no fullProfileChild, so the
+// hub refuses/defers full-profile assignment until the daemon updates.
+// w5616 stage 3 (no bump): LaunchSpec.ffuWorker (portal to daemon, optional) and DaemonSettings.ffuSlotLease 'start'. An older
+// daemon ignores ffuWorker, so its ffu workers take their slot themselves as before; an older portal never sends it, and a daemon
+// only runs 'start' once its own update wrote it (the update's flag parser is the new code's).
+// w5616 enforcing slot fence (no bump): LaunchSpec.writeLockSlotClaude (optional), which the daemon sets on its own launches
+// (runSpec) and the portal never sends; an older daemon never sets it.
+// w9269 (no bump): `process_throttle` (daemon to portal, new): ci_first lower/raise and bench_quiet suspend/resume events for a
+// session; an older portal has no case for it and drops it, and an older daemon never sends it (portal_logs process_throttle stays empty).
+// w9491 (no bump): `fresh` on `send` (portal to daemon, optional): the weekly Gemini cap moved a worker to Claude, so its
+// daemon drops the stored conversation id and starts a new one. An older daemon ignores it and tries the Gemini id, which the
+// w9304 lost-conversation heal answers with a hand-off; an older portal never sends it.
+// w9530 (no bump): `lightCap?: boolean` on `hello` (daemon to portal, optional): advertises that the daemon enforces the 2x
+// total agent cap for light-agent headroom while keeping game sandboxes at the base cap. An older portal ignores it; an older
+// daemon omits it and the portal stays at the base cap for that machine.
+// w9551 (no bump): `ci_runner_plan` (portal to daemon, new) and `ci_runners` (daemon to portal, new), the ci_runners setting's
+// plan and each runner's live state. Neither switch has a case for an unknown type, so an older daemon drops the plan (its
+// runners keep running as before, w8413's code defaults included) and an older portal drops the report; an older daemon never
+// sends a report, so the portal never plans for it.
+// w9596 (no bump): `renameSandbox?: boolean` on `hello` (daemon to portal, optional) and `sandbox` op `rename` (portal to
+// daemon, sent only to a daemon offering `renameSandbox`, answered by `sandbox_result`). An older portal ignores `renameSandbox`
+// and never sends `rename`; an older daemon omits `renameSandbox` and the portal refuses `rename_sandbox` until it updates.
+// w9691 (no bump): `usage_sample` and `usage_history_sync` (daemon to portal, new): 10-minute machine usage samples for
+// portal_logs usage_history / system_status history mode. An older portal has no case for them and drops them; an older daemon
+// never sends them (usage history stays empty until it updates).
+// w9771 (no bump): `workBars?: WorkBars` on `bench_priorities` (portal to daemon, optional): pushes per-machine work bars
+// (noBuildWork, noLoadTests, noGpuWork) to priorities.json so the daemon's guard enforces them locally. An older daemon
+// ignores workBars; an older portal omits it and the daemon leaves work_bars unset.
+// w9813 (no bump): `gh_permit`, `gh_done`, `gh_runs` and `gh_jobs` (daemon to portal, new rpc methods for the GitHub throttle
+// and ff-runs). An older portal answers them as unknown and the gh shim runs gh unthrottled (it fails open); an older daemon
+// never sends them.
+// w10137 (no bump): `claudeSmoke` in the hello (optional: an older portal ignores it), `claude_smoke`, sent only to a
+// daemon that offered `claudeSmoke`, answered by `claude_smoke_result`, which an older portal never asks for and drops.
+const DECIDED = { protocol: 9, fingerprint: '58359323e580ac6b' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

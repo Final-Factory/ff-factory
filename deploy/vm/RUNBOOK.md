@@ -139,6 +139,25 @@ mountpoint, the owner name and the tokens), and inside the VM it does only what 
 where to put it: exit code 2. `GUEST_TAILSCALE=skip` and `GUEST_GITHUB=skip` in `fff-vm.conf` leave those out on
 purpose (CI does). Parts on their own: `--host-only`, `--guest-only`.
 
+### Optional LAN-only HTTPS access (w9237)
+
+To also reach the portal from computers on the FFBox host's home LAN without touching Tailscale Funnel or the VM's
+existing ports, set `LAN_PROXY_BIND` (the host's LAN IPv4, e.g. `192.168.51.10`) and an unused high `LAN_PROXY_PORT`
+(default `18790`) in `/etc/fff-vm/fff-vm.conf`, then re-run `sudo deploy/vm/host/install.sh --host-only --yes`.
+`install.sh` installs `haproxy` (without touching `/etc/haproxy`), mints a self-signed TLS certificate with SAN
+`IP:<LAN_PROXY_BIND>` in `/etc/fff-vm/lan-tls/`, runs `fff-vm-lan-proxy.service` as an unprivileged `fff-lan-proxy`
+user, and adds `table inet fff_vm` rules allowing only the host's connected LAN subnet on that interface (dropping
+non-LAN, IPv6, VM, and non-root host/container connections). The portal's existing login, `Secure` cookies, HSTS, CSP
+and WebSocket origin checks all apply unchanged.
+
+`install.sh` intentionally never edits `ufw` or other host firewall tables. If the host runs `ufw` (or another
+default-deny `input` firewall), allow `LAN_PROXY_PORT/tcp` from the LAN subnet only (`install.sh` prints the exact
+command as a warning when `ufw` is active without an `ALLOW` rule for that port):
+
+```bash
+sudo ufw allow from <LAN_PROXY_ALLOW> to <LAN_PROXY_BIND> port <LAN_PROXY_PORT> proto tcp comment 'FF Factory portal LAN proxy (w9237)'
+```
+
 ### The backups' age keys (Ben and Lothsahn, each on their own computer)
 
 The backups are encrypted to age public keys, one per person. As of 2026-11-25 nobody is known to have made one
@@ -477,6 +496,32 @@ lines to read first, in the order they help (`portal_logs` for a worker, `fffctl
   once: the portal's loop was blocked, not their network. A single machine dropping alone is that machine's link.
 - `/api/health did not answer (n of m)` with the count going back to 1: a slow portal that answers between misses. m grows
   with each restart within the hour (4, 8, 16, 32): fff-health backs off instead of restarting every 4 minutes.
+
+## 11. Project cells (w8913)
+
+A project other than Final Factory runs as a cell: its own portal, account (`fff-<id>`), folder
+(`/srv/fff/projects/<id>`, 0700) and vault key (`/etc/fff/cells/<id>/vault.key`), behind the hub at `/p/<id>`
+(docs/multi-project.md 4.7). The hub makes and archives cells through request files; these are the same steps by hand:
+
+```bash
+sudo fffctl cell list                                   # id, port, recorded state, the unit's state, name
+sudo fffctl cell status ID                              # the record, unit, folder and key owners and modes, health
+sudo fffctl cell create ID --port 7411 --name 'Light Tree' --public-url https://fff.tailedfcad.ts.net/p/ID
+sudo fffctl cell archive ID                             # stop and disable; the folder, account, key and port stay
+sudo fffctl cell apply                                  # act on data/cell-requests now (fff-cell-apply.path does it)
+journalctl -u fff-cell@ID -u fff-cell-apply --no-pager -n 100
+```
+
+- `create` needs the hub's secret for the cell first (`/srv/fff/secrets/cells/ID`, 64 hex characters, which the hub
+  writes). It is safe to run again: it repairs the account, folder, key and config and never wipes data. It refuses a
+  port another cell or service uses, and a different port for an existing cell.
+- A cell that crashed 5 times in 10 minutes stays down: read its journal, fix the cause, then `fffctl cell create ID
+  --port N` again (it resets the failure and starts it).
+- After a deploy the running cells restart one at a time (`journalctl -u fff-cell-rollout`). One that does not come back
+  is reported to the dispatcher; the hub is not touched. A cell has no rollback of its own: it runs the hub's release.
+- A cell runs no agents yet. Its unit cannot execute anything under `/srv` or `/tmp`, so an agent it tries to start fails.
+- Restoring a cell from a backup: see the comment at the top of `fff-backup`. The cell's folder goes back to `fff-ID`,
+  never `fff`.
 
 ## If it must come off again
 

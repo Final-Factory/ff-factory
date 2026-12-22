@@ -4,6 +4,7 @@ import { api } from '../api';
 import { attempt, openSession, reloadTranscript, toast, useStore } from '../store';
 import { Composer } from './Composer';
 import { IdLinksOn } from './IdLink';
+import { NoticeSourceProvider } from './NoticeAnswer';
 import { PeopleMessages } from './PeopleMessages';
 import { ModeSelect } from './SessionView';
 import { Transcript } from './Transcript';
@@ -11,10 +12,10 @@ import { useKeptState } from '../keep';
 import { AttentionButton, DrawerButton, WaitingButton } from './ShellButtons';
 import { Confirm, Icon, Menu, ModelChip, StateText } from './ui';
 import { chatOwner, contextGlance, fmtCost, fmtRelative, sessionLabel, sessionTone, useNow } from '../util';
-import { accountOf } from './SystemMeters';
+import { accountOf, sessionAccountName } from './SystemMeters';
 import { TimersButton } from './Timers';
-
-const SUGGESTIONS = ["What's running, and what needs me?", 'Start work on spec 098', 'Play the tutorial single-player and log the bugs', 'Read the Discord forums and find bugs'];
+import { homeSuggestions } from '../../../shared/projectHome';
+import { pageProject } from '../brand';
 
 const HEARTBEATS = [10, 15, 30, 60];
 
@@ -115,7 +116,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
       <h1>{project?.heading ?? 'What should the factory work on?'}</h1>
       <p>Say it in plain words. Your orchestrator checks what is already in flight, hands the work to the dispatcher, and reports back here.</p>
       <div className="chips">
-        {(project?.suggestions ?? SUGGESTIONS).map((s) => (
+        {homeSuggestions(pageProject(project)).map((s) => (
           <button key={s} className="suggest" onClick={() => setPrefill(s)}>
             {s}
           </button>
@@ -140,8 +141,8 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
         <ModelChip session={session} />
         {ctxChip}
         <TimersButton sessionId={session.id} />
-        {!compact && <WaitingButton />}
-        {!compact && <AttentionButton />}
+        {!compact && <WaitingButton portal={!!session.portal} />}
+        {!compact && <AttentionButton portal={!!session.portal} />}
         <Menu label="Conversation options" className="orch-menu">
           {(close) => (
             <>
@@ -190,7 +191,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
               </button>
               <div className="menu-foot">
                 {session.model ?? 'default model'}
-                {account ? ` on ${account.label}` : ''} · {fmtCost(session.costUsd)} over {session.turns} turns · active {fmtRelative(session.lastActivityAt, now)}
+                {account ? ` on ${sessionAccountName(account).label}` : ''} · {fmtCost(session.costUsd)} over {session.turns} turns · active {fmtRelative(session.lastActivityAt, now)}
                 {ctx && (
                   <>
                     <br />
@@ -204,7 +205,10 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
       </header>
       {/* The ids its messages name open their page in the right panel (w6216, ./IdLink.tsx). */}
       <IdLinksOn.Provider value>
-        <Transcript session={session} size={compact ? 'normal' : 'large'} empty={empty} interactive hideRoutine={quiet && !showRoutine} />
+        {/* w9956: the portal owners' All projects chat answers its notices where they are (NoticeAnswer.tsx). */}
+        <NoticeSourceProvider on={!!session.portal}>
+          <Transcript session={session} size={compact ? 'normal' : 'large'} empty={empty} interactive hideRoutine={quiet && !showRoutine} />
+        </NoticeSourceProvider>
       </IdLinksOn.Provider>
       <div className="orch-composer-wrap">
         {/* Messages from other people, unread until cleared here (w1546): right over the box, where you look to write. */}
@@ -217,7 +221,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
           confirmLabel="New conversation"
           body="Your orchestrator starts fresh. Your requests, sandboxes and worker agents carry on."
           onConfirm={async () => {
-            const ok = await attempt(api.resetOrchestrator('mine'));
+            const ok = await attempt(api.resetOrchestrator(session.portal ? 'portal' : 'mine'));
             if (ok !== undefined) reloadTranscript(ok.id);
           }}
           onClose={() => setConfirmReset(false)}

@@ -217,7 +217,7 @@ test('w4739: the w3031 replay: a design request closing with no open questions h
   const info = store.sessions.get(id)!;
   await firstTurn(info);
   const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
-  assert.match(machines.hooks!.specFor(info, store.machines.get('pc')!).append, /ask them all together on one card \(one `waiting_on_person` call with every one in `questions`\)/);
+  assert.match(machines.hooks!.specFor(info, store.machines.get('pc')!).append, /ask all open questions together on one `waiting_on_person` card/);
   // Revisions 1 to 3 left questions open; the link keeps them.
   await h.file_report!({ title: 'Multi-selecting mobile stations to move them: options and recommendation', kind: 'design', body: '## Open questions\n1. **Q4:** control groups in v1?\n2. **Q5:** cap the selection?\n' });
   assert.deepEqual(store.work.get('w1')!.reports![0].openQuestions, ['Q4: control groups in v1?', 'Q5: cap the selection?']);
@@ -642,6 +642,72 @@ test('w3328: disk_cleanup marks a request a disk clean-up of a machine, from req
   // A flag for another machine does not reach a worker on this one.
   store.work.get('w3')!.diskCleanup = { machine: 'elsewhere', by: 'Ben', at: '' };
   assert.equal(spec3().diskCleanup, undefined);
+});
+
+test("w8518: firewall_remove_gone has the worker's own Windows machine's daemon run prompt-rules --remove-gone in the background, one at a time, and the whole output comes as a message", async (t) => {
+  const { store, agents, machines, dispatcher, chat, call, heard } = await setupOnMachine(t);
+  const ben = chat(BEN);
+  const m = store.machines.get('pc')!;
+  const coolDown = () => (agents as unknown as { removeGoneLastAt: Map<string, number> }).removeGoneLastAt.clear();
+  await call(ben.info, 'request_work', { title: 'Remove gone firewall rules on pc', brief: 'Run prompt-rules --remove-gone on pc.', needs: 'agent' });
+  const r = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'go', title: 'w1: job', work_id: 'w1', override_duplicate: 'separate test request', extra_agent: true });
+  assert.equal(r.isError, false, r.text);
+  const info = store.sessions.get(/Started agent (\w+)/.exec(r.text)![1])!;
+  assert.ok(machines.hooks!.specFor(info, m).mcp!.tools.some((x) => x.name === 'firewall_remove_gone'), 'a worker is offered the tool');
+  const tool = () => machines.hooks!.handlersFor(info, m)!.firewall_remove_gone!({});
+  const asked: string[] = [];
+  let finish!: (a: { ok: boolean; output: string; error?: string }) => void;
+  let online = true;
+  t.mock.method(machines, 'isOnline', () => online);
+  t.mock.method(machines, 'removeGoneNow', (id: string) => {
+    asked.push(id);
+    return new Promise((resolve) => (finish = resolve));
+  });
+
+  // Not a Windows computer: refused, and the daemon is not asked.
+  m.platform = 'darwin';
+  await assert.rejects(tool(), /firewall_remove_gone is for Windows worker installs; pc is not one/);
+  assert.equal(asked.length, 0);
+
+  m.platform = 'win32';
+  assert.match(String(await tool()), /The daemon on pc is running prompt-rules --remove-gone.*UAC prompt.*\[remove-gone\] message/);
+  assert.deepEqual(asked, ['pc']);
+  assert.match(String(await tool()), /still running/, 'one at a time per machine');
+  assert.equal(asked.length, 1);
+  finish({ ok: true, output: 'Before:\nremoved: r1 | Rule r1 | F:\\gone\\finalfactory.exe\nOK: removed 1\nAfter:' });
+  await until('the worker hears the output', () => heard(info.id, '[remove-gone]').length === 1);
+  const said = heard(info.id, '[remove-gone]')[0]!.text;
+  assert.match(said, /The firewall_remove_gone you started on pc finished\. Its output:\nBefore:\nremoved: r1 .*\nOK: removed 1\nAfter:/);
+
+  // Any run may have raised a prompt: no new one for a while (w6906), finished or failed.
+  await assert.rejects(tool(), /ended less than 15 min ago .* no new UAC prompt for 15 more min/);
+  assert.equal(asked.length, 1);
+  coolDown();
+
+  // An offline daemon: refused at once, not a run that fails later.
+  online = false;
+  await assert.rejects(tool(), /pc's daemon is offline/);
+  online = true;
+
+  // A failed run says why, with what it printed.
+  assert.match(String(await tool()), /is running/, 'free again once the cool-down passed');
+  finish({ ok: false, output: 'Before:\nAfter:', error: 'prompt-rules --remove-gone exited 1' });
+  await until('the worker hears the failure', () => heard(info.id, '[remove-gone]').length === 2);
+  assert.match(heard(info.id, '[remove-gone]')[1]!.text, /failed: prompt-rules --remove-gone exited 1\. Its output:\nBefore:\nAfter:/);
+
+  await assert.rejects(tool(), /no new UAC prompt/, 'a failed run (a declined prompt is one) cools down too');
+  assert.equal(asked.length, 2);
+  coolDown();
+
+  // A request that does not ask for it on this machine: refused before anything is asked of the daemon.
+  const w = store.work.get('w1')!;
+  w.title = 'Remove gone firewall rules on beast';
+  w.brief = 'Run prompt-rules --remove-gone on beast.';
+  await assert.rejects(tool(), /only for a request that asks for it/, 'one that names another machine');
+  w.title = 'Fix a typo';
+  w.brief = 'Fix the typo on the pc dashboard.';
+  await assert.rejects(tool(), /only for a request that asks for it/, 'one that does not name remove-gone');
+  assert.equal(asked.length, 2);
 });
 
 test("w5929: a disk clean-up request's worker runs machine_cleanup on its own machine, in the background, and hears the result; any other worker is refused", async (t) => {
@@ -1076,7 +1142,7 @@ test('w3615: every decide_work action but ask settles a pending question, and so
   for (const id of ['w1', 'w2', 'w3', 'w4', 'w5', 'w7']) assert.equal(store.work.get(id)!.question, undefined, `${id}'s question is closed`);
   assert.equal(store.work.get('w7')!.status, 'active');
   // A new ask keeps a question open, and its card.
-  const again = await decide('w6', { action: 'ask', note: 'And what should it wait for?', questions: [{ question: 'What should w6 wait for now?', options: [{ label: 'Wait for w9 to finish first', recommended: true }, { label: 'Start it now without waiting' }] }] });
+  const again = await decide('w6', { action: 'ask', note: 'And what should it wait for?', questions: [{ question: 'What should w6 (the pending task) wait for now?', options: [{ label: 'Wait for w9 to finish first', recommended: true }, { label: 'Start it now without waiting' }] }] });
   assert.equal(again.isError, false, again.text);
   assert.ok(store.work.get('w6')!.question);
   assert.deepEqual((chat(BEN).info.openAsks ?? []).map((a) => a.request), ['w6']);
@@ -1768,4 +1834,55 @@ test('w6925: the dispatcher\'s two questions are a card each: the first answer k
   assert.notEqual(done.status, 'question');
   assert.equal(done.question, undefined);
   assert.ok(done.needsYou?.answered);
+});
+
+test('w9430: file_follow_ups never files a handed-up item twice: one with a title longer than a stored title, filed in an earlier call, is "Already filed"', async (t) => {
+  const { store, chat, call } = setup(t);
+  const loth = chat(LOTH).info;
+  const parent = /Filed (w\d+)/.exec((await call(loth, 'request_work', { title: 'FFU vs FF1 parity pass, logistics', brief: 'Compare FFU logistics with FF1.' })).text)![1];
+  // w9311's item 12: a title past the 120 characters a request's title is stored with.
+  const long = 'FFU: logistics power gates differ: unpowered requester still supplied, holds need >0 not 50%, towers >0 not 10% (w9311 finding, logistics pass)';
+  assert.ok(long.length > 120);
+  const items = [
+    { title: 'FFU: drone hop limit differs from FF1', brief: 'Drones in FFU hop further than FF1 allows.' },
+    { title: long, brief: 'Fix all three gates to FF1 thresholds.' },
+    { title: 'FFU: cargo hold filter ignored by bots', brief: 'Bots ignore a hold filter in FFU.' },
+  ];
+  const w = store.work.get(parent)!;
+  store.putWork({ ...w, handedUp: { worker: 'abc12345', at: new Date().toISOString(), count: items.length, items, to: ['lothsahn'], filed: [] } });
+  const first = await call(loth, 'file_follow_ups', { request: parent, items: [2] });
+  assert.equal(first.isError, false, first.text);
+  const filedAs = /2\. "[^"]*": .*?Filed (w\d+)/.exec(first.text)?.[1];
+  assert.ok(filedAs, first.text);
+  assert.deepEqual(store.work.get(parent)!.handedUp!.filedItems, [{ n: 2, id: filedAs }]);
+  const before = store.work.size;
+  // All of them, no items: item 2 is not filed again; the other two are.
+  const all = await call(loth, 'file_follow_ups', { request: parent });
+  assert.equal(all.isError, false, all.text);
+  assert.match(all.text, new RegExp(`2\. "[^"]*": Already filed as ${filedAs}`));
+  assert.equal(store.work.size, before + 2, all.text);
+  assert.equal([...store.work.values()].filter((x) => x.title.startsWith('FFU: logistics power gates differ')).length, 1, 'one request for item 2');
+  // request_work with that long title again finds the stored, clipped one too.
+  const again = await call(loth, 'request_work', { title: long, brief: 'Fix all three gates.' });
+  assert.match(again.text, new RegExp(`Already filed as ${filedAs}`));
+});
+
+test('w9197: close_question on a [for you] message already closed by the person’s direct reply says "already closed by their reply" (w9430: not an error)', async (t) => {
+  const { store, o, chat, call } = setup(t);
+  store.onEvent = (sid, e) => o.observeAsk(sid, e);
+  const loth = chat(LOTH);
+  const fy = store.append(loth.info.id, { kind: 'assistant', text: '[for you] Should I file the monthly check?' }).seq;
+  assert.deepEqual((o.personalOf('lothsahn')!.info.forYou ?? []).map((m) => m.seq), [fy]);
+  // Lothsahn replies directly to that [for you] message, which closes it by itself.
+  store.append(loth.info.id, { kind: 'user', from: 'human', text: o.replyWords(loth.info.id, 'Yes, do it.', fy), requestedBy: LOTH });
+  assert.equal(o.personalOf('lothsahn')!.info.forYou, undefined, 'the reply closed the [for you]');
+  const r = await call(loth.info, 'close_question', { seq: fy, why: 'lothsahn replied' });
+  // w9430: nothing is left to close, so that is the answer, not an error.
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /already closed by their reply/);
+  // A seq that was never a [for you] message keeps the plain refusal.
+  const plain = store.append(loth.info.id, { kind: 'assistant', text: 'w12 started.' }).seq;
+  const r2 = await call(loth.info, 'close_question', { seq: plain, why: 'x' });
+  assert.equal(r2.isError, true);
+  assert.match(r2.text, /is not an open question or \[for you\] message of yours/);
 });

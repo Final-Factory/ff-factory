@@ -1,10 +1,13 @@
 import { createContext, lazy, memo, Suspense, useContext, useMemo, useRef, useState, type ComponentProps } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { attachmentDownloadId, linkAttachmentsInTree } from '../../../shared/attachments';
+import type { IdHastNode } from '../../../shared/idLinks';
 import { DATA_IMAGE_URI, isVideoPath, localPath, MAX_DATA_URI } from '../../../shared/imagePaths';
 import { sanitizeSvg } from '../../../shared/svg';
 import { reportStill, watchStill } from '../mediaTrouble';
 import { openLightbox, type LightboxItem } from '../store';
+import { AttachmentBase, AttachmentChip, attachmentUrl } from './Attachments';
 import { baseName, FullQualityLink, PreviewVideo } from './Images';
 import { IdRef, useIdLinkPlugin } from './IdLink';
 import { CopyButton, Icon } from './ui';
@@ -130,8 +133,25 @@ function MdImage({ src, alt }: ComponentProps<'img'> & ExtraProps) {
  */
 const urlTransform = (url: string, key: string) => (localPath(url) || (key === 'src' && url.startsWith('data:image/')) ? url : defaultUrlTransform(url));
 
+/**
+ * A link in rendered Markdown: a portal attachment download path (`/api/attachments/<id>/download`) resolves through
+ * the project's base-path helper and opens as a download instead of being caught as a local filesystem path (w9241).
+ */
+function MdLink({ node: _node, ...props }: ComponentProps<'a'> & ExtraProps) {
+  const base = useContext(AttachmentBase);
+  const attId = attachmentDownloadId(props.href);
+  if (attId) {
+    return (
+      <a {...props} href={attachmentUrl(attId, base)} download data-attachment-id={attId}>
+        {props.children}
+      </a>
+    );
+  }
+  return props.href && localPath(props.href) ? <code>{props.children}</code> : <a {...props} target="_blank" rel="noreferrer noopener" />;
+}
+
 const components: Components = {
-  a: ({ node: _node, ...props }) => (props.href && localPath(props.href) ? <code>{props.children}</code> : <a {...props} target="_blank" rel="noreferrer noopener" />),
+  a: MdLink,
   img: ({ node: _node, ...props }) => <MdImage {...props} />,
   table: ({ node: _node, ...props }) => (
     <div className="md-table-wrap">
@@ -139,18 +159,27 @@ const components: Components = {
     </div>
   ),
   pre: CodeBlock,
-  // A word shaped like an id in an orchestrator's chat (w6216, ./IdLink.tsx): a link while the page knows what it names.
+  // A bare attachment id (w9241) becomes a download chip; an id in an orchestrator's chat (w6216, ./IdLink.tsx) links while known.
   span: ({ node: _node, ...props }) => {
+    const attId = (props as Record<string, unknown>)['data-att-id'];
+    if (typeof attId === 'string') return <AttachmentChip id={attId} />;
     const token = (props as Record<string, unknown>)['data-id-token'];
     return typeof token === 'string' ? <IdRef token={token} /> : <span {...props} />;
   },
 };
 
 const REMARK = [remarkGfm];
+const ATT_REHYPE = () => (tree: IdHastNode) => linkAttachmentsInTree(tree);
 
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const idLinks = useIdLinkPlugin();
-  const rehype = useMemo(() => (idLinks ? [idLinks] : []), [idLinks]);
+  const hasAtt = text.includes('att_');
+  const rehype = useMemo(() => {
+    const list: Array<() => (tree: IdHastNode) => void> = [];
+    if (idLinks) list.push(idLinks);
+    if (hasAtt) list.push(ATT_REHYPE);
+    return list;
+  }, [idLinks, hasAtt]);
   return (
     <div className="md">
       <ReactMarkdown remarkPlugins={REMARK} rehypePlugins={rehype} components={components} urlTransform={urlTransform}>

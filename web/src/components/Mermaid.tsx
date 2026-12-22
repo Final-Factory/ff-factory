@@ -9,7 +9,36 @@ type MermaidApi = (typeof import('mermaid'))['default'];
 let loading: Promise<MermaidApi> | undefined;
 const load = () =>
   (loading ??= import('mermaid').then(({ default: m }) => {
-    m.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark', layout: 'dagre' });
+    // w8929: drawn in the portal's own colours (styles.css :root), not mermaid's grey dark theme: navy boxes with the
+    // code blocks' border, labels on the page's background, the page's font.
+    m.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      layout: 'dagre',
+      theme: 'base',
+      themeVariables: {
+        darkMode: true,
+        fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--font').trim() || 'system-ui, sans-serif',
+        fontSize: '14px',
+        background: '#111820',
+        primaryColor: '#1c2531',
+        primaryTextColor: '#dbe3ec',
+        primaryBorderColor: '#3a4a5e',
+        secondaryColor: '#161e28',
+        tertiaryColor: '#0d1218',
+        lineColor: '#8391a2',
+        textColor: '#dbe3ec',
+        mainBkg: '#1c2531',
+        nodeBorder: '#3a4a5e',
+        clusterBkg: '#0d1218',
+        clusterBorder: '#2b3645',
+        edgeLabelBackground: '#111820',
+        titleColor: '#dbe3ec',
+        noteBkgColor: '#2a2214',
+        noteTextColor: '#dbe3ec',
+        noteBorderColor: '#7a5a1c',
+      },
+    });
     return m;
   }));
 

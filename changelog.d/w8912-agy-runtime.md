@@ -1,0 +1,1 @@
+- w8912: a portal can run its agents on Google's Antigravity CLI (Gemini) instead of Claude Code: config `agentProvider` ("agy", or per role), each run signed in with its person's Google account from the vault, over ACP with streaming, the portal's MCP tools, resume, stop and its tool guards (docs/agy-runtime.md).

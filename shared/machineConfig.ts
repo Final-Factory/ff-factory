@@ -53,6 +53,8 @@ export const DAEMON_CHOICE_KEYS = [
   'unityPath',
   'unityMcpServer',
   'unitySlotsDir',
+  // w5768: the machine's cap on parallel rustc and linker jobs (unset on all but the machine its memory limits).
+  'rustBuildJobs',
   // w7745 (w7780 review F1): the switches an explicit flag holds below the machine standard, kept by the file too.
   'machineStandardKeep',
 ] as const;
@@ -97,6 +99,12 @@ export const DERIVED_DAEMON_KEYS: readonly string[] = [
   'sandboxes',
   // Tests only (updateOrigin, w5516's update e2e).
   'updateOrigin',
+  // A child daemon's (w8913 S3 / w8946): its project, its parent's admission channel and its own RPC key file, written by
+  // the parent's childConfig, never by the installer; a machine's own daemon.json holds none of them.
+  'project',
+  'parentAdmission',
+  'rpcKeyFile',
+  'sharedRoot',
 ];
 
 /** daemon.json keys that hold a secret: never in the config, never printed. */
@@ -184,6 +192,9 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   backstopAt: 'state',
   pause: 'state',
   drain: 'state',
+  workSettings: 'state',
+  ciRunnerCounts: 'state',
+  ciRunners: 'state',
   daemonExtras: 'daemon',
   guard: 'state',
   fence: 'state',

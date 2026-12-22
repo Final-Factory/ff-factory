@@ -19,6 +19,7 @@ export const PAGE_OMITTED_SESSION_FIELDS = [
   'ranFor',
   'ranOn',
   'sdkCostUsd',
+  'agySdkCostUsd',
   'peopleMessaged',
   'lastTurnCostUsd',
   'compactOwed',

@@ -446,6 +446,55 @@ export function baselineStatusFresh(st: BaselineStatus | undefined, now: number)
 }
 
 /**
+ * w8941: how long an update waits, after it first finds the runner's status older than BASELINE_STATUS_MAX_AGE_MS, before
+ * that counts as a runner that does not run. Its task runs at boot and every hour, a missed hour on waking
+ * (StartWhenAvailable), so a PC back from days off writes a fresh status within about an hour of waking; an update
+ * that comes first (LothLaptop, 2026-12-09: 28 s after it was back online) must not take the old one for drift.
+ */
+export const BASELINE_OLD_STATUS_WAIT_MS = 2 * 3600_000;
+
+/** w8941: when an update first and last found the runner's status old, kept in `<root>/baseline-status-seen.json`. */
+export type OldStatusSeen = { at: string; first: string; last: string };
+
+/**
+ * w8941: whether an old runner status (not baselineStatusFresh) is still waited for, and the record to keep after this read
+ * (undefined: remove it). Waited for until the same status (its `at`) has been found old for BASELINE_OLD_STATUS_WAIT_MS,
+ * with no gap between two reads longer than BASELINE_STATUS_MAX_AGE_MS (a gap that long, the PC may have been off again,
+ * so the wait starts over). A fresh status, or none, ends the wait. A task that is really gone or disabled still counts
+ * as drift, at the first update at least two hours after one found it old.
+ */
+export function baselineOldStatusWait(st: BaselineStatus | undefined, seen: OldStatusSeen | undefined, now: number): { wait: boolean; seen: OldStatusSeen | undefined } {
+  if (!st || baselineStatusFresh(st, now)) return { wait: false, seen: undefined };
+  const iso = new Date(now).toISOString();
+  const first = seen && seen.at === st.at ? Date.parse(seen.first) : NaN, last = seen && seen.at === st.at ? Date.parse(seen.last) : NaN;
+  // a record of another status, unreadable times, one ahead of the clock or a gap too long: the wait starts now
+  if (!Number.isFinite(first) || !Number.isFinite(last) || first > now || last > now || now - last > BASELINE_STATUS_MAX_AGE_MS) return { wait: true, seen: { at: st.at, first: iso, last: iso } };
+  return { wait: now - first < BASELINE_OLD_STATUS_WAIT_MS, seen: { at: st.at, first: seen!.first, last: iso } };
+}
+
+const oldStatusFile = (root: string) => path.join(root, 'baseline-status-seen.json');
+
+/** w8941: the kept OldStatusSeen, or undefined when there is none or it does not parse. */
+export function readOldStatusSeen(root: string): OldStatusSeen | undefined {
+  try {
+    const o = JSON.parse(fs.readFileSync(oldStatusFile(root), 'utf8'));
+    return o && typeof o.at === 'string' && typeof o.first === 'string' && typeof o.last === 'string' ? { at: o.at, first: o.first, last: o.last } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** w8941: keeps `seen`, or removes the record when undefined. Never throws: an unwritable root waits again from the next read. */
+export function writeOldStatusSeen(root: string, seen: OldStatusSeen | undefined): void {
+  try {
+    if (seen) fs.writeFileSync(oldStatusFile(root), JSON.stringify(seen, null, 2));
+    else fs.rmSync(oldStatusFile(root), { force: true });
+  } catch {
+    /* nothing to do */
+  }
+}
+
+/**
  * w7327: the helper heal's drift entry for a Windows runner that is not this install's, so an unattended update raises
  * its one administrator prompt for it (an update over the daemon's link once made nothing for a stale runner: LothDesktop,
  * 2026-12-01). It names the runner this install would place, so a prompt declined for one runner is asked again for the
@@ -458,15 +507,21 @@ export function baselineStatusFresh(st: BaselineStatus | undefined, now: number)
  *   this: a stale runner still gets its prompt, so the runner is current when main turns it back on.
  * - This install's runner whose status is older than BASELINE_STATUS_MAX_AGE_MS: `not-running` (its task is gone or
  *   disabled; the step registers it again). None while it has not written one yet.
+ * - `waitOld` (w8941, baselineOldStatusWait): that old status was first seen less than BASELINE_OLD_STATUS_WAIT_MS ago,
+ *   so the PC may just be back from a long sleep or a day off, before its task's missed hour ran (LothLaptop,
+ *   2026-12-09: back after 36 h offline, updated 28 s later, and a UAC prompt for a runner that was fine). Then the
+ *   current runner, or an enforce one that may replace itself, is `unread old-status`: no prompt on its own.
  * - None while the runner replaces itself with main's (an update's own older code would undo that): local enforce and,
  *   by a status within BASELINE_STATUS_MAX_AGE_MS, effective enforce (review w7348: main capping it at warn stops the
  *   self-refresh, so then it is drift; review w7353: so does a status from a runner that stopped). A runner with local
  *   enforce and no status yet counts as replacing itself.
  */
-export function baselineRunnerDrift(state: 'current' | 'stale' | 'missing', local: 'off' | 'warn' | 'enforce' | undefined, name: string, st?: BaselineStatus, now = Date.now(), foreign?: string): string | undefined {
+export function baselineRunnerDrift(state: 'current' | 'stale' | 'missing', local: 'off' | 'warn' | 'enforce' | undefined, name: string, st?: BaselineStatus, now = Date.now(), foreign?: string, waitOld = false): string | undefined {
   if (foreign) return `baselineRunner foreign-folder ${name}`;
   if (local === 'off') return undefined;
   const fresh = baselineStatusFresh(st, now);
+  // w8941: an old status read before the runner had its hour back (baselineOldStatusWait) says nothing yet: unread, never a prompt alone.
+  if (st && !fresh && waitOld && (state === 'current' || local === 'enforce')) return `baselineRunner unread old-status ${name}`;
   if (state === 'current') return st && !fresh ? `baselineRunner not-running ${name}` : undefined;
   // review w7353 (03d3781a P3-2b): an hour whose fetch of main failed writes effective=off; it says nothing of the cap.
   // Review w7356: only a fetch (BASELINE_FETCH_FAILED): a failure that stays (an archive not ff-factory's, a code folder

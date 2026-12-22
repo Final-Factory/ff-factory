@@ -149,10 +149,11 @@ test('w528: the paperclip opens the phone chooser (photos, camera, files), never
   const bubble = page.locator('.orch .msg-user', { hasText: `from my phone ${tag}` });
   await expect(bubble.locator('.img-strip img')).toHaveCount(1);
   const id = (await bubble.locator('.attach-chip').getAttribute('href'))!.match(/^\/api\/attachments\/(att_[a-z0-9]{12})\/download$/)![1];
-  // The orchestrator got the image and the video, by its id and SHA-256.
+  // The orchestrator got the image and the video, by its id and SHA-256; its echoed bare att_ id renders as a download chip (w9241).
   const reply = page.locator('.orch .msg-assistant', { hasText: `from my phone ${tag}` });
   await expect(reply).toContainText('(1 image)');
-  await expect(reply).toContainText(`${id} "PXL_${tag}.mp4": file, 3.0 MB (3,145,728 bytes)`);
+  await expect(reply.locator(`a.attach-chip[href="/api/attachments/${id}/download"]`).first()).toContainText(`PXL_${tag}.mp4`);
+  await expect(reply).toContainText(`"PXL_${tag}.mp4": file, 3.0 MB (3,145,728 bytes)`);
   await expect(reply).toContainText(`sha256 ${sha(video)}`);
 });
 
@@ -235,4 +236,72 @@ test('an upload goes on while its chat is closed: switch to another chat and bac
   await sendFrom(page, '.sb-panel', `came back ${tag}`);
   await expect(page.locator('.sb-panel .msg-user', { hasText: `came back ${tag}` }).locator('.attach-chip')).toContainText(`big-${tag}.zip`);
   await expect(page.locator('.sb-panel .composer-file')).toHaveCount(0);
+});
+
+test('w9241: chat messages render /api/attachments/<id>/download links and bare att_ ids as working downloads', async ({ authed: page }) => {
+  const tag = uniq('chatatt');
+  const mdBody = Buffer.from(`# Issue report ${tag}\nDetails here.\n`);
+  const zipBody = Buffer.from(`PK-fake-zip-${tag}\n`);
+
+  async function uploadViaApi(name: string, data: Buffer): Promise<{ id: string; name: string; size: number }> {
+    const begin = await (await page.request.post('/api/attachments', { data: { name, size: data.length } })).json();
+    const put = await page.request.put(`/api/attachments/uploads/${begin.uploadId}?offset=0`, {
+      data,
+      headers: { 'content-type': 'application/octet-stream', 'x-ff-upload': '1' },
+    });
+    expect(put.status()).toBe(200);
+    return (await put.json()).attachment;
+  }
+
+  const md = await uploadViaApi(`issue-${tag}.md`, mdBody);
+  const zip = await uploadViaApi(`leak-${tag}.zip`, zipBody);
+
+  // The fake agent echoes the prompt back as an assistant reply: send both forms (Markdown download link + bare id),
+  // plus an inline-code id and an unknown id that must stay plain text.
+  const prompt = `Files ${tag}: [issue-${tag}.md](/api/attachments/${md.id}/download) and ${zip.id} (code \`${zip.id}\`, missing att_000000000000).`;
+  await sendFrom(page, '.orch', prompt);
+  const reply = page.locator('.orch .msg-assistant', { hasText: `Files ${tag}:` });
+
+  // 1. Markdown link to /api/attachments/<id>/download renders as a real download anchor (not <code>).
+  const mdLink = reply.locator(`a[data-attachment-id="${md.id}"]:not(.attach-chip)`);
+  await expect(mdLink).toBeVisible();
+  await expect(mdLink).toHaveText(`issue-${tag}.md`);
+  await expect(mdLink).toHaveAttribute('href', `/api/attachments/${md.id}/download`);
+  await expect(mdLink).toHaveAttribute('download', '');
+  const mdRes = await page.request.get((await mdLink.getAttribute('href'))!);
+  expect(mdRes.status()).toBe(200);
+  expect(await mdRes.body()).toEqual(mdBody);
+
+  // 2. Bare att_ id renders as a download chip with its name and size, and downloads the file on click.
+  const chip = reply.locator(`a.attach-chip[data-attachment-id="${zip.id}"]`);
+  await expect(chip).toBeVisible();
+  await expect(chip.locator('.attach-name')).toHaveText(`leak-${tag}.zip`);
+  await expect(chip.locator('.attach-size')).toContainText(`${zip.size} B`);
+  await expect(chip).toHaveAttribute('href', `/api/attachments/${zip.id}/download`);
+  await expect(chip).toHaveAttribute('download', `leak-${tag}.zip`);
+  const dlPromise = page.waitForEvent('download');
+  await chip.click();
+  const dl = await dlPromise;
+  expect(dl.suggestedFilename()).toBe(`leak-${tag}.zip`);
+  const dlPath = await dl.path();
+  expect(dlPath).toBeTruthy();
+  expect(fs.readFileSync(dlPath!)).toEqual(zipBody);
+
+  // 3. Inline code stays code and unknown att_ id stays plain text (not a chip).
+  await expect(reply.locator('code', { hasText: zip.id })).toHaveCount(1);
+  await expect(reply.locator('a[data-attachment-id="att_000000000000"]')).toHaveCount(0);
+  await expect(reply).toContainText('att_000000000000');
+
+  // Optional review still (set CHAT_ATT_SHOTS to a directory to capture the chat with the working link and chip).
+  if (process.env.CHAT_ATT_SHOTS) {
+    const mobile = await page.evaluate(() => window.innerWidth < 700);
+    await page.screenshot({ path: path.join(process.env.CHAT_ATT_SHOTS, `chat-attachments-${mobile ? 'phone' : 'desktop'}.png`), animations: 'disabled' });
+  }
+
+  // 4. Worker chat (where IdLinksOn is off) also renders both forms.
+  const w = await startWorker(page.request, `Worker files ${tag}: [issue-${tag}.md](/api/attachments/${md.id}/download) and ${zip.id}`, { title: `ChatAtt ${tag}` });
+  const panel = await openSandbox(page, ALPHA, w.id);
+  const wReply = panel.locator('.msg-assistant', { hasText: `Worker files ${tag}:` });
+  await expect(wReply.locator(`a[data-attachment-id="${md.id}"]:not(.attach-chip)`)).toHaveAttribute('href', `/api/attachments/${md.id}/download`);
+  await expect(wReply.locator(`a.attach-chip[data-attachment-id="${zip.id}"] .attach-name`)).toHaveText(`leak-${tag}.zip`);
 });

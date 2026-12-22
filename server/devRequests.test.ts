@@ -76,7 +76,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, ext
     defaultModel: 'opus',
     protectedPaths: [],
     limits: { maxSessions: 30, maxUnity: 2, maxSandboxes: 4, minFreeGB: 0, minFreeRamGB: 0 },
-    orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: false },
+    orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: false, autoDispatch: 'shadow' },
     worker: { permissionMode: 'bypassPermissions', effort: 'low' },
     unity: {},
     ...(extra.attachmentsMB ? { attachments: { maxMB: extra.attachmentsMB } } : {}),

@@ -143,7 +143,7 @@ test('w920: only the listed sources are read: another name, a path or a link is 
     if (machine === '') continue;
     await assert.rejects(readPortalLogs(d, { source: 'cleanup', machine }), /machine: /, machine);
   }
-  await assert.rejects(readPortalLogs(d, { source: 'portal', machine: 'm5' }), /only the cleanup and bench_hours sources take one/);
+  await assert.rejects(readPortalLogs(d, { source: 'portal', machine: 'm5' }), /only the cleanup, bench_hours, process_throttle and usage_history sources take one/);
   // A link in the data folder is not followed, to a file in or outside it.
   if (links) {
     await assert.rejects(readPortalLogs(d, { source: 'cleanup', machine: 'm5' }), /a link: refused/);
@@ -215,6 +215,25 @@ test('w1420: the journal of tailscaled is a source of its own (Funnel, control r
   ]);
   assert.ok(!out.includes('a1b2c3d4e5f6'), 'a login link reached the answer');
   assert.ok(LOG_SOURCES.tailscaled, 'tailscaled is listed');
+});
+
+test('w9538: migrate_h4 reads fff-migrate-h4.service journal with secrets redacted', async (t) => {
+  const secret = 'ghp_' + 'a'.repeat(36);
+  const lines = [
+    '2026-12-17T07:36:23+0000 fff fff-migrate-h4[101]: off-VM backup failed (tar=1 tee=0 ssh=0)',
+    `2026-12-17T07:21:35+0000 fff fff-migrate-h4[101]: leaked ${secret}`,
+  ];
+  let asked: Parameters<JournalReader>[0] | undefined;
+  const d = deps(tmpData(t), async (q) => {
+    asked = q;
+    return { lines };
+  });
+  const out = await readPortalLogs(d, { source: 'migrate_h4' });
+  assert.deepEqual(asked?.units, ['fff-migrate-h4.service']);
+  assert.match(out, /migrate_h4 \(fff-migrate-h4\.service\)/);
+  assert.match(out, /off-VM backup failed/);
+  assert.ok(!out.includes(secret), 'secret leaked into migrate_h4 journal output');
+  assert.ok(LOG_SOURCES.migrate_h4, 'migrate_h4 is listed');
 });
 
 test('w920: a page stops at its size cap, a window that holds more says so, and a journal that cannot be read says why', async (t) => {
@@ -411,4 +430,21 @@ test('w4777: path_health shows which ff-factory commit the host watch was instal
   assert.match(body(r), /"commit": "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c"/);
   assert.match(body(r), /"at": "2026-11-19T10:00:00Z"/);
   assert.match(await readPortalLogs({ ...deps(dataDir), pathHealth: () => file }, {}), /- path_health: .*installed: commit, at/);
+});
+
+// w8603: a cut-off pass and a first step run alone said so on no line of the portal's clean-up log, so a cut-off pass read as a
+// finished one and a grep for "cut off" found nothing.
+test('w8603: the clean-up log says a pass was cut off, and a first step run alone beside a low pass', async (t) => {
+  const dataDir = tmpData(t);
+  fs.mkdirSync(path.join(dataDir, 'cleanup', 'm5'), { recursive: true });
+  const cut = { at: '2026-12-06T04:44:10Z', trigger: 'low-space', cutOff: true, startedAt: '2026-12-06T03:42:00Z', passMs: 62 * 60_000, cutOffStep: 'own', cutOffStepMs: 61 * 60_000, removed: 1, freedBytes: 12.8 * 1024 ** 3, text: 'clean-up: the low-space pass started 03:42Z was cut off 62 min later, in its own step (w5795).' };
+  const alone = { at: '2026-12-06T05:34:00Z', trigger: 'low-space', ffuFirstAlone: true, duringLow: true, removed: 1, freedBytes: 30.2 * 1024 ** 3 };
+  fs.writeFileSync(path.join(dataDir, 'cleanup', 'm5', 'cleanup-log.jsonl'), JSON.stringify(cut) + '\n' + JSON.stringify(alone) + '\n');
+  const d = deps(dataDir);
+  const cutLines = body(await readPortalLogs(d, { source: 'cleanup', machine: 'm5', grep: 'cut off' })).split('\n');
+  assert.equal(cutLines.length, 1, cutLines.join('\n'));
+  assert.match(cutLines[0], /^\[2026-12-06T04:44:10Z\] 2026-12-06 04:44 \(low-space, cut off by a restart\): .*in its own step.* Removed before then: 1 item\(s\), 12\.8 GB\./);
+  const aloneLines = body(await readPortalLogs(d, { source: 'cleanup', machine: 'm5', grep: 'alone beside a low pass' })).split('\n');
+  assert.equal(aloneLines.length, 1, aloneLines.join('\n'));
+  assert.match(aloneLines[0], /^\[2026-12-06T05:34:00Z\] .*\(low-space, the released ffu slots' first step alone beside a low pass\): 1 item\(s\), 30\.2 GB/);
 });

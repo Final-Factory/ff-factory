@@ -382,7 +382,8 @@ export function sandboxEditorEnv(env: NodeJS.ProcessEnv, sandbox: string, root: 
   // w6000: without its own TMPDIR the editor gets the system temp folder back, not the daemon's (<root>/tmp-daemon).
   const own = editorTmpdirEnv(root, sandbox, tmpdir, platform);
   // w5615: with the shared lock, the sandbox's own clones of the tool caches and its own determinism-audit folder.
-  return { ...sandboxGameDataEnv(env, sandbox), ...testHistoryEnv(root, sandbox), ...sandboxUvEnv(env, root), ...slotCacheEnv(root, sandbox, sharedLock, platform), ...(own.TMPDIR ? own : editorSystemTempEnv(env, platform)) };
+  // w9328: and silent: FF1's AudioController mutes every sound under FF_MUTE, as it does a worker's players (server/agents.ts).
+  return { FF_MUTE: '1', ...sandboxGameDataEnv(env, sandbox), ...testHistoryEnv(root, sandbox), ...sandboxUvEnv(env, root), ...slotCacheEnv(root, sandbox, sharedLock, platform), ...(own.TMPDIR ? own : editorSystemTempEnv(env, platform)) };
 }
 
 /**
@@ -1185,6 +1186,80 @@ export class SandboxPool {
     this.endBoot(id);
     this.changed();
     return `Released sandbox ${id}; ${r.path} and its editor are left as they are.`;
+  }
+
+  /**
+   * w9596: rename a game sandbox in place (`fromId` -> `toId`) on the same volume, never copying (so ReFS block clones,
+   * APFS clones and hard links stay intact). Refuses while busy, creating, deleting, trimming, or while an editor, build
+   * or live run holds the folder. Updates git worktree metadata (or renames a slot repo directly) and sandboxes.json.
+   */
+  async rename(fromId: string, toId: string): Promise<{ from: string; to: string; oldPath: string; newPath: string; kind: 'slot-repo' | 'worktree' | 'plain' }> {
+    const r = this.require(fromId);
+    if (fromId === toId) throw new Error(`sandbox "${fromId}" already has that name`);
+    if (!SLUG.test(toId)) throw new Error(`"${toId}" is not a usable sandbox name`);
+    if (this.recs.has(toId)) throw new Error(`sandbox "${toId}" already exists on this machine`);
+    if (this.busy.has(fromId) || this.provisioning.has(fromId) || r.status === 'creating' || r.status === 'deleting' || r.status === 'cleanup') {
+      throw new Error(`sandbox ${fromId} is ${r.status}; wait until it is done`);
+    }
+    const s = this.need();
+    if (!deletable(r.path, r.id, s.root, this.o.repoPath)) {
+      throw new Error(`refusing to rename ${r.path}: not a direct child of ${s.root}`);
+    }
+    const newPath = path.join(s.root, toId);
+    if (!deletable(newPath, toId, s.root, this.o.repoPath)) {
+      throw new Error(`refusing to rename into ${newPath}: not a direct child of ${s.root}`);
+    }
+    if (!fs.existsSync(r.path)) throw new Error(`${r.path} does not exist`);
+    if (fs.existsSync(newPath)) throw new Error(`${newPath} already exists on disk`);
+    const ed = this.editors.get(fromId);
+    if (ed && ed.unity.editors(await this.d.procs()).length) {
+      throw new Error(`sandbox ${fromId}'s Unity editor is running; stop it first`);
+    }
+    if (projectOpen(r.path)) {
+      throw new Error(`sandbox ${fromId} has an open Unity lockfile (${path.join(r.path, 'Temp', 'UnityLockfile')}); stop its editor or build first`);
+    }
+    const runs = await this.o.liveRun?.(fromId, r.path).catch(() => []);
+    if (runs?.length) {
+      throw new Error(`sandbox ${fromId} still has running process(es): ${runs.join('; ')}; stop them first`);
+    }
+
+    const oldPath = r.path;
+    let kind: 'slot-repo' | 'worktree' | 'plain' = 'plain';
+    this.busy.add(fromId);
+    try {
+      if (isSlotRepo(oldPath)) {
+        kind = 'slot-repo';
+        fs.renameSync(oldPath, newPath);
+      } else if (isWorktree(oldPath)) {
+        kind = 'worktree';
+        await withBaseRepoLock(async () => {
+          const res = await this.d.git(['worktree', 'move', oldPath, newPath], { timeoutMs: 10 * 60_000 });
+          if (res.code !== 0) throw new Error(`git worktree move ${oldPath} -> ${newPath} failed (${res.code}): ${tail(res.stderr || res.stdout)}`);
+        });
+      } else {
+        fs.renameSync(oldPath, newPath);
+      }
+    } finally {
+      this.busy.delete(fromId);
+    }
+
+    r.id = toId;
+    r.path = newPath;
+    if (r.logPath) {
+      const rel = path.relative(oldPath, r.logPath);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) r.logPath = path.join(newPath, rel);
+    }
+    this.recs.delete(fromId);
+    this.recs.set(toId, r);
+    this.editors.get(fromId)?.unity.release?.();
+    this.editors.delete(fromId);
+    this.unityState.delete(fromId);
+    this.git.delete(fromId);
+    this.endBoot(fromId);
+    this.git.set(toId, await this.d.gitStatus(newPath).catch(() => undefined));
+    this.changed();
+    void this.tick();
+    return { from: fromId, to: toId, oldPath, newPath, kind };
   }
 
   /**

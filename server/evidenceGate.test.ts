@@ -5,7 +5,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 type PlatformPath = typeof path.posix;
-import { evidenceGated, installPythonShim, repointPythonShim, repointPythonShims, trustedGh, useDaemonGh, evidencePython, evidenceVerdict, fetchHudData, findPrEvidence, portalPrEvidence, type GitRun } from '../machine/evidenceGate.ts';
+import { EVIDENCE_REFRESH_COOLDOWN_MS, EVIDENCE_REFRESH_OP, evidenceGated, evidenceRefreshRpcHandler, installPythonShim, isSharedWorkerClaudeDir, repointPythonShim, repointPythonShims, rpcRefreshEvidenceSync, trustedGh, updateEvidencePlugin, useDaemonGh, evidencePython, evidenceVerdict, fetchHudData, findPrEvidence, portalPrEvidence, type GitRun } from '../machine/evidenceGate.ts';
+import { DaemonRpc, makeToken, RPC_ENV, TOKEN_ENV } from '../machine/daemonRpc.ts';
+import crypto from 'node:crypto';
 import { prMain, type PrDeps, type Ran } from '../machine/prFlow.ts';
 import { ghMerge } from './blockerWatch.ts';
 import { checkShell, type EvidenceResolver } from './guard.ts';
@@ -526,4 +528,129 @@ test('w7004 step 6e: a shim write after the pinned python is placed (the retry o
   assert.equal(installPythonShim(bin, usr, 'linux', can, pinned), 'removed');
   assert.ok(!fs.existsSync(shim));
   assert.equal(installPythonShim(bin, usr, 'win32', can, pinned), 'none');
+});
+
+test('w9186: isSharedWorkerClaudeDir flags sandbox workers whose CLAUDE_CONFIG_DIR is unset or the shared worker folder', () => {
+  assert.equal(isSharedWorkerClaudeDir({}), false, 'non-sandbox process');
+  assert.equal(isSharedWorkerClaudeDir({ FF_SANDBOX_ID: 'slot1', FF_CLAUDE_WORKER_DIR: '/w/claude', CLAUDE_CONFIG_DIR: '/w/claude' }), true);
+  assert.equal(isSharedWorkerClaudeDir({ FF_SANDBOX_ID: 'slot1', FF_WORKER_ROOT: '/w', CLAUDE_CONFIG_DIR: '/w/claude' }), true);
+  assert.equal(isSharedWorkerClaudeDir({ FF_SANDBOX_ID: 'slot1', FF_CLAUDE_WORKER_DIR: '/w/claude' }), true, 'unset falls back to ~/.claude');
+  assert.equal(isSharedWorkerClaudeDir({ FF_SANDBOX_ID: 'slot1', FF_CLAUDE_WORKER_DIR: '/w/claude', CLAUDE_CONFIG_DIR: '/w/claude/ff-slots/slot1' }), false, 'slot own home');
+});
+
+test('w9186: updateEvidencePlugin routes stale refresh through daemon RPC, never runs in-fence marketplace update against shared claude/plugins', () => {
+  const rpcEnv = { FF_SANDBOX_ID: 'slot1', FF_CLAUDE_WORKER_DIR: '/w/claude', CLAUDE_CONFIG_DIR: '/w/claude', [RPC_ENV]: '/w/daemon/rpc/rpc.json', [TOKEN_ENV]: 'tok' };
+  let localCalls = 0;
+  const localUpdate = () => {
+    localCalls++;
+    return undefined;
+  };
+
+  // Daemon RPC succeeds: localUpdate is never called.
+  assert.equal(updateEvidencePlugin(rpcEnv, 'linux', undefined, { rpcRefresh: () => 'ok', localUpdate }), undefined);
+  assert.equal(localCalls, 0);
+
+  // Daemon RPC fails: returns error, never falls back to in-fence update.
+  const err = updateEvidencePlugin(rpcEnv, 'linux', undefined, { rpcRefresh: () => ({ error: 'network down' }), localUpdate });
+  assert.match(err ?? '', /daemon evidence\/refresh: network down/);
+  assert.equal(localCalls, 0);
+
+  // Older daemon (404 / unsupported) with shared worker claude dir: refuses to hit Permission denied on shared claude/plugins.
+  const unsup = updateEvidencePlugin(rpcEnv, 'linux', undefined, { rpcRefresh: () => 'unsupported', localUpdate });
+  assert.match(unsup ?? '', /read-only under the fence/);
+  assert.equal(localCalls, 0);
+
+  // Older daemon (404 / unsupported) with slot's own writable home: falls back to localUpdate.
+  const slotHomeEnv = { ...rpcEnv, CLAUDE_CONFIG_DIR: '/w/claude/ff-slots/slot1' };
+  assert.equal(updateEvidencePlugin(slotHomeEnv, 'linux', undefined, { rpcRefresh: () => 'unsupported', localUpdate }), undefined);
+  assert.equal(localCalls, 1);
+
+  // Outside FF Factory (no daemon RPC, not a sandbox worker): uses localUpdate as before.
+  assert.equal(updateEvidencePlugin({}, 'linux', undefined, { localUpdate }), undefined);
+  assert.equal(localCalls, 2);
+
+  // Sandbox worker without daemon RPC and with shared claude dir: skips in-fence refresh.
+  const noRpcShared = { FF_SANDBOX_ID: 'slot1', FF_CLAUDE_WORKER_DIR: '/w/claude', CLAUDE_CONFIG_DIR: '/w/claude' };
+  assert.match(updateEvidencePlugin(noRpcShared, 'linux', undefined, { localUpdate }) ?? '', /skipping in-fence plugin refresh/);
+  assert.equal(localCalls, 2);
+});
+
+test('w9186: evidenceRefreshRpcHandler refreshes tools-medium/final-factory-agents, coalesces concurrent calls and respects cooldown', async () => {
+  const root = tmpDir('ffev-');
+  let now = 1_000_000;
+  let calls = 0;
+  const seen: string[] = [];
+  const logs: string[] = [];
+  const handler = evidenceRefreshRpcHandler({
+    root,
+    now: () => now,
+    log: (l) => logs.push(l),
+    refresh: async (co) => {
+      calls++;
+      seen.push(co);
+      await new Promise((r) => setTimeout(r, 20));
+      return undefined;
+    },
+  });
+  const caller = { session: 's1', sandbox: 'slot1' };
+  const [a, b] = await Promise.all([handler(caller, {}, new AbortController().signal), handler(caller, {}, new AbortController().signal)]);
+  assert.equal(calls, 1, 'concurrent calls coalesce onto one fetch');
+  assert.equal(seen[0], path.join(path.resolve(root), 'tools-medium', 'final-factory-agents'));
+  assert.equal((a as { ok: boolean }).ok, true);
+  assert.equal((b as { ok: boolean }).ok, true);
+
+  // Within cooldown: cached, no second fetch.
+  now += EVIDENCE_REFRESH_COOLDOWN_MS - 1;
+  const c = (await handler(caller, {}, new AbortController().signal)) as { ok: boolean; cached?: boolean };
+  assert.equal(c.ok, true);
+  assert.equal(c.cached, true);
+  assert.equal(calls, 1);
+
+  // Past cooldown: fetches again.
+  now += 2;
+  await handler(caller, {}, new AbortController().signal);
+  assert.equal(calls, 2);
+  assert.ok(logs.some((l) => l.includes('evidence refresh: updated')));
+});
+
+test('w9186: --rpc-refresh CLI round-trips against DaemonRpc over localhost', async (t) => {
+  const dir = tmpDir('ffevrpc-');
+  const key = crypto.randomBytes(32);
+  const infoFile = path.join(dir, 'rpc.json');
+  let refreshed = 0;
+  const rpc = new DaemonRpc({
+    key,
+    infoFile,
+    handlers: {
+      [EVIDENCE_REFRESH_OP]: evidenceRefreshRpcHandler({
+        root: dir,
+        refresh: async () => {
+          refreshed++;
+          return undefined;
+        },
+      }),
+    },
+  });
+  await rpc.start();
+  t.after(() => rpc.close());
+  const env = { ...process.env, [RPC_ENV]: infoFile, [TOKEN_ENV]: makeToken(key, { session: 's1', sandbox: 'slot1' }) };
+  // Spawn asynchronously so this process's DaemonRpc event loop can answer the child's HTTP request.
+  const { spawn } = await import('node:child_process');
+  const gate = path.resolve(import.meta.dirname, '..', 'machine', 'evidenceGate.ts');
+  const nodeArgs = process.execArgv.filter((a) => /strip-types|transform-types/.test(a));
+  const res = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+    const child = spawn(process.execPath, [...nodeArgs, gate, '--rpc-refresh'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (err += d));
+    child.on('close', (code) => resolve({ code, out, err }));
+  });
+  assert.equal(res.code, 0, res.err);
+  assert.equal(res.out.trim(), 'ok');
+  assert.equal(refreshed, 1);
+  // Also verify rpcRefreshEvidenceSync's status-to-result mapping directly.
+  assert.equal(rpcRefreshEvidenceSync(env, (() => ({ status: 0, stdout: 'ok\n', stderr: '' })) as unknown as typeof spawnSync), 'ok');
+  assert.equal(rpcRefreshEvidenceSync(env, (() => ({ status: 4, stdout: '', stderr: '404' })) as unknown as typeof spawnSync), 'unsupported');
+  assert.deepEqual(rpcRefreshEvidenceSync(env, (() => ({ status: 1, stdout: '', stderr: 'boom' })) as unknown as typeof spawnSync), { error: 'boom' });
 });

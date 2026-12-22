@@ -13,7 +13,8 @@
  *   warn: log what a sweep would free, once per slot and holder, and free nothing;
  *   off: nothing.
  * Only holders that no longer run are freed (sweepSlots skips running ones when it has no session); a running holder's stale
- * slot is left to the next take. The sweep runs in a child process, so a failure is a log line and never stops the daemon; the portal's
+ * slot is left to the next take. w8597: except one free on the contended limits (another worker with no slot asks and none is
+ * free), which the sweep frees for the line. The sweep runs in a child process, so a failure is a log line and never stops the daemon; the portal's
  * machines.cleanup.staleOutput.ffuSlotSweep turns it off again with nobody at the machine.
  *
  * w6803: a report that names a rescue not on origin yet (unpushedRescues, due RESCUE_RETRY_MS after its last try) runs a
@@ -33,9 +34,11 @@ export interface FfuSlotAutoSweepDeps {
 
 /** The slots a sweep would free now: free by w5885's rule, and held by a session (a released slot needs nothing). */
 export function staleSlotsOf(r: FfuSlotsReport | undefined): FfuSlotsReport['slots'] {
-  // Review of #1500: only holders that no longer run (stopped or gone). A running holder's slot freed with no take behind it
+  // Review of #1500: holders that no longer run (stopped or gone), and since w8597 a running one's only on the contended limits. A running holder's slot freed with no take behind it
   // would lose what that holder writes next to the next take's reset; a take frees and hands it over in one locked step.
-  return (r?.slots ?? []).filter((s) => s.stale && s.free && !!s.holder && (s.holderIs === 'stopped' || s.holderIs === 'gone'));
+  // w8597: and a running holder's slot free on the shorter limits while another worker asks and none is free (contended): the
+  // report and the sweep run as the daemon, which sees every process, and the waiter's next take (every 30 s) gets it
+  return (r?.slots ?? []).filter((s) => s.stale && s.free && !!s.holder && (s.holderIs === 'stopped' || s.holderIs === 'gone' || (s.holderIs === 'live' && !!s.contended)));
 }
 
 export class FfuSlotAutoSweep {
@@ -63,7 +66,9 @@ export class FfuSlotAutoSweep {
     const unpushed = r?.unpushedRescues ?? [];
     const due = unpushed.filter((x) => x.due);
     for (const b of this.warnedRescues) if (!unpushed.some((x) => x.branch === b)) this.warnedRescues.delete(b);
-    if ((!stale.length && !due.length) || mode === 'off' || this.running) return [];
+    // w8597 (fourth review): a slot freed on the contended limits and still unused is checked again by a sweep (on only)
+    const recheck = (r?.slots ?? []).some((s) => s.recheck) && mode === 'on';
+    if ((!stale.length && !due.length && !recheck) || mode === 'off' || this.running) return [];
     if (mode === 'warn') {
       for (const x of due.filter((x) => !this.warnedRescues.has(x.branch))) {
         this.warnedRescues.add(x.branch);

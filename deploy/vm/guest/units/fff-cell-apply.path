@@ -1,0 +1,9 @@
+[Unit]
+Description=FF Factory project cells: the hub asked for one to be made or archived (data/cell-requests)
+
+[Path]
+PathExistsGlob=/srv/fff/data/cell-requests/*.json
+Unit=fff-cell-apply.service
+
+[Install]
+WantedBy=multi-user.target

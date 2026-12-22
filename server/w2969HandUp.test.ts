@@ -86,7 +86,7 @@ test('w2969: the [follow-ups to file] message carries the line, the report and t
   );
   assert.match(text, /^\[follow-ups to file\] w2194 "Ancient Dragon design"\nIts worker c68864ef wrote 5 follow-up requests to file/);
   assert.match(text, /Ben's newest note on w2194 \(2026-10-28 09:50 UTC\): "Build it in the five stages as designed/);
-  assert.match(text, /request_work, related_ids \["w2194"\]/);
+  assert.match(text, /request_work, follow_up_of "w2194" and related_ids \["w2194"\]/);
   assert.match(text, /If Ben already decided against them, or they are outdated, drop them: file_follow_ups request "w2194" drop true, reason quoting Ben.s words/);
 });
 
@@ -108,7 +108,7 @@ test('w5577, w6581: an unfiled hand-up is its orchestrator’s backlog, Working,
   assert.deepEqual(card.waitsOn, ['Ben']);
   assert.equal(card.handUpCard, true);
   assert.ok(!card.backlog && !card.orchestrator);
-  assert.match(card.why, /Ben files them or drops them \(w5577: a hand-up never files itself\)/);
+  assert.match(card.why, /Ben files them or drops them$/);
   h.dropped = { at: '2026-11-15T14:00:00.000Z', by: 'Ben' };
   assert.equal(handUpsPending(w), 0);
   assert.equal(handUpLive(w as never, Date.parse('2026-11-15T15:00:00.000Z')), undefined);

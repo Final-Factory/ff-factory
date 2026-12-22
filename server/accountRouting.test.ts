@@ -10,7 +10,8 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { IntakeManager, type DiscordReader } from './intake.ts';
 import { parseBugThread, type DiscordMessage, type DiscordThread } from './intakeRules.ts';
-import { PoolHeldError, Vault, fingerprintOf, newKeyText, tokenPersonForWork, type KeySource, type VaultContext } from './vault.ts';
+import { PoolHeldError, Vault, fingerprintOf, githubPersonForWork, newKeyText, setVaultContext, tokenPersonForWork, type KeySource, type VaultContext } from './vault.ts';
+import { GithubTokens } from './githubTokens.ts';
 import { machineRunEnv, poolRunEnv } from './secrets.ts';
 import { poolLimits } from './tokenPool.ts';
 import { describeItem } from './work.ts';
@@ -31,8 +32,8 @@ setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
 const BEN: Requester = { userId: 'ben', displayName: 'Ben' };
 const LOTH: Requester = { userId: 'lothsahn', displayName: 'Lothsahn' };
 const PEOPLE: UserInfo[] = [
-  { ...BEN, role: 'owner' },
-  { ...LOTH, role: 'owner' },
+  { ...BEN, role: 'owner', portal: true },
+  { ...LOTH, role: 'owner', portal: true },
 ];
 const GUILD = '530867164866150410';
 const BUGS = '1069745561672106015';
@@ -440,7 +441,7 @@ test('spend_report attributes each turn to the account its process ran on, and a
   assert.deepEqual(Object.fromEntries(Object.entries(r.accounts!).map(([k, v]) => [k, Math.round(v.usd * 100) / 100])), { [info.ranAs]: 0.7, "vault token vault-ben-1 …bbbb (ben's pool, docs/vault.md)": 0.5 });
   assert.match(renderRequest(spend, 'w1', (id) => `#/session/${id}`, 7), /Per Claude account[^]*vault-lothsahn-1 …EAAA[^]*vault-ben-1 …bbbb/);
   const report = buildReport(spend, T0 + 600_000, { days: 1 });
-  assert.deepEqual(report.accounts.map((a) => a.account), ["vault token vault-lothsahn-1 …EAAA (lothsahn's pool, docs/vault.md)", "vault token vault-ben-1 …bbbb (ben's pool, docs/vault.md)"]);
+  assert.deepEqual(report.accounts.map((a) => a.account), ['vault-lothsahn-1 …EAAA', 'vault-ben-1 …bbbb']);
   assert.match(renderReport(report), /By Claude account the turns ran on[^\n]*vault-lothsahn-1 …EAAA[^\n]*\$0\.70/);
   assert.equal(spend.session('s1')!.accounts![info.ranAs]!.usd.toFixed(2), '0.70');
   // a session that left no account is not credited to one it never ran on
@@ -706,4 +707,239 @@ test('w4810: request_work files a game desync, crash or hang urgent unless asked
   assert.equal((await file({ title: 'Hitch when autosaving a big base', brief: 'The game hangs for half a second.' })).priority, 'normal', 'a hitch is not a hang');
   assert.equal((await file({ title: 'Portal crashes on a bad config', brief: 'x', repo: 'Final-Factory/ff-factory' })).priority, 'normal', 'not a game request');
   assert.equal((await file({ title: 'Tidy the research panel', brief: 'x', priority: 'low' })).priority, 'low');
+});
+
+test("each person's default model (w8628): set_default_model on their own words, their orchestrator and ops jobs follow it, the dispatcher stays on Auto", async (t) => {
+  const { agents, store, call, human, o, cfg, bug } = setup(t);
+  const turn = (info: SessionInfo, from: 'human' | 'system', text: string) => (agents as unknown as { sessions: SessionManager }).sessions.turnModel!(info, from, text, true)?.model;
+  const loth = human(LOTH);
+  assert.equal(turn(loth.info, 'human', 'hi'), 'opus', 'Auto: today');
+  const set = await call(loth.info, 'set_default_model', { model: 'sonnet', gemini_model: 'neon' });
+  assert.equal(set.isError, false, set.text);
+  assert.deepEqual(store.settings.model, { lothsahn: 'sonnet' });
+  assert.deepEqual(store.settings.geminiModel, { lothsahn: 'neon' });
+  assert.equal(turn(loth.info, 'human', 'hi'), 'sonnet', 'their orchestrator from its next turn');
+  assert.equal(turn(loth.info, 'system', '[timer t-1 "x"] check'), 'sonnet', 'routine turns too');
+  assert.equal(turn(human(BEN).info, 'human', 'hi'), 'opus', "Ben's stays on Auto");
+  const disp = (agents as unknown as { sessions: SessionManager }).sessions.sessions.get(agents.dispatcherId!)!;
+  assert.equal(turn(disp.info, 'system', '[work request] w1'), cfg.orchestrator.model, 'the dispatcher (nobody asked for it) stays on Auto');
+  assert.equal(agents.opsModelFor({ requestedBy: LOTH }), 'sonnet', 'an ops job for them');
+  assert.equal(agents.opsModelFor({ requestedBy: BEN }), 'opus', "an ops job for Ben: the ops worker's own");
+  // a new orchestrator of theirs starts on it
+  o.resetPersonal(LOTH);
+  assert.equal(o.personalOf('lothsahn')!.info.model, 'sonnet');
+  // checked: a bad value changes nothing; a harness turn is not their words
+  const haiku = await call(human(LOTH).info, 'set_default_model', { model: 'haiku' });
+  assert.equal(haiku.isError, true);
+  assert.match(haiku.text, /model is one of auto, fable, opus, sonnet/);
+  assert.equal((await call(human(LOTH, 'system').info, 'set_default_model', { model: 'fable' })).isError, true);
+  assert.deepEqual(store.settings.model, { lothsahn: 'sonnet' });
+  // back to Auto: no key left
+  assert.equal((await call(human(LOTH).info, 'set_default_model', { model: 'auto', gemini_model: 'auto' })).isError, false);
+  assert.deepEqual(store.settings.model, {});
+  assert.deepEqual(store.settings.geminiModel, {});
+  assert.equal(agents.setModelPref('Ben', 'claude', 'FABLE', 'Ben'), 'fable');
+  assert.deepEqual(store.settings.model, { ben: 'fable' });
+  assert.equal(turn(disp.info, 'system', '[work request] w1'), cfg.orchestrator.model, "the dispatcher stays on Auto with the system payer's pick set");
+  assert.throws(() => agents.setModelPref('sam', 'claude', 'opus', 'Ben'), /sam is not a login here/);
+  // w8744: work nobody asked for, filed under the system payer (Ben here), takes the setting of the person it bills to
+  // (vault.unattributed, lothsahn by default), not Ben's
+  const w = bug();
+  assert.equal(w.requestedBy.userId, 'ben');
+  assert.equal(agents.modelPersonFor(w.id, 'ben'), 'lothsahn', "unattributed work: its payer's setting");
+  assert.equal(agents.modelPersonFor(undefined, 'ben'), 'ben', 'no request: the start is for Ben');
+  // both values are checked before either is written
+  const half = await call(human(LOTH).info, 'set_default_model', { model: 'opus', gemini_model: 'bogus' });
+  assert.equal(half.isError, true, half.text);
+  assert.match(half.text, /gemini_model is one of auto, neon, neon-xhigh/);
+  assert.deepEqual(store.settings.model, { ben: 'fable' }, 'the valid half was not written');
+});
+
+test('w9100: set_default_model takes Chat, Workers, small-task and dispatcher lists; workers follow their list within their engine', async (t) => {
+  const { agents, store, call, human } = setup(t);
+  const loth = human(LOTH);
+  const set = await call(loth.info, 'set_default_model', { chat: { primary: ['sonnet'] }, workers: { primary: ['gemini-4-neon'], fallback: ['opus'] }, small_workers: { primary: ['fable'] }, dispatcher: { primary: ['opus'] } });
+  assert.equal(set.isError, false, set.text);
+  assert.deepEqual(store.settings.modelLists?.lothsahn, { chat: { primary: ['sonnet'], fallback: [] }, worker: { primary: ['gemini-4-neon'], fallback: ['opus'] }, small: { primary: ['fable'], fallback: [] } });
+  assert.deepEqual(store.settings.dispatcherModels, { primary: ['opus'], fallback: [] });
+  // no Antigravity sign-in here: Gemini is skipped, and the Fallback (Opus) is the pick
+  const w = agents.modelListViews('lothsahn', true).worker!;
+  assert.deepEqual([w.model, w.tier, w.skipped[0]?.model], ['opus', 'fallback', 'gemini-4-neon']);
+  assert.equal(agents.workerForcedModel('lothsahn', false), 'opus', 'a new worker of theirs starts on the list pick');
+  assert.equal(agents.workerForcedModel('lothsahn', false, 'gemini-4-neon'), undefined, 'a running agy worker is never moved to Claude');
+  assert.equal(agents.workerForcedModel('lothsahn', false, 'sonnet'), 'opus', 'a running Claude worker follows within Claude');
+  assert.equal(agents.workerForcedModel('lothsahn', true), 'fable', 'a small start follows the small-task list');
+  assert.equal(agents.workerForcedModel('ben', false), undefined, 'Ben stays on Auto');
+  assert.equal(agents.opsModelFor({ requestedBy: LOTH }), 'opus', "an ops job takes the list's Claude pick");
+  // checked before anything is written: one bad list changes nothing
+  const bad = await call(loth.info, 'set_default_model', { chat: { primary: ['opus'] }, workers: { primary: ['haiku'] } });
+  assert.equal(bad.isError, true);
+  assert.deepEqual(store.settings.modelLists?.lothsahn?.chat, { primary: ['sonnet'], fallback: [] });
+  // back to Auto
+  assert.equal((await call(loth.info, 'set_default_model', { chat: 'auto', workers: 'auto', small_workers: 'auto', dispatcher: 'auto' })).isError, false);
+  assert.equal(store.settings.modelLists?.lothsahn, undefined);
+  assert.equal(store.settings.dispatcherModels, undefined);
+  assert.equal(Agents.smallStart('small: a one-line fix'), true);
+  assert.equal(Agents.smallStart('Opus: a design'), false);
+});
+
+test('w9135: Auto workerForcedModel forces gemini-4-neon when Gemini wins Primary, and returns undefined when Claude default wins', (t) => {
+  const { agents } = setup(t);
+  const viewsNoAgy = agents.modelListViews('ben', false);
+  assert.equal(viewsNoAgy.chat?.auto, true);
+  assert.deepEqual(viewsNoAgy.chat?.primary, ['opus']);
+  assert.deepEqual(viewsNoAgy.chat?.fallback, ['gemini-4-neon']);
+  assert.equal(viewsNoAgy.worker?.auto, true);
+  assert.deepEqual(viewsNoAgy.worker?.primary, ['gemini-4-neon', 'opus']);
+  assert.deepEqual(viewsNoAgy.worker?.fallback, []);
+  assert.equal(viewsNoAgy.small?.auto, true);
+  assert.deepEqual(viewsNoAgy.small?.primary, ['gemini-4-neon', 'sonnet']);
+  assert.deepEqual(viewsNoAgy.small?.fallback, []);
+  // No Antigravity sign-in: Claude default wins -> undefined (Auto Claude rules apply)
+  assert.equal(agents.workerForcedModel('ben', false), undefined);
+  assert.equal(agents.workerForcedModel('ben', true), undefined);
+  // Antigravity available (resets sooner than Claude): Auto forces gemini-4-neon for workers and small tasks
+  const soon = new Date(Date.now() + 3600_000).toISOString();
+  const later = new Date(Date.now() + 48 * 3600_000).toISOString();
+  (agents as unknown as { gemini: () => { resetsAt: string } }).gemini = () => ({ resetsAt: soon });
+  (agents as unknown as { claudePool: () => { resetsAt: string } }).claudePool = () => ({ resetsAt: later });
+  assert.equal(agents.workerForcedModel('ben', false), 'gemini-4-neon');
+  assert.equal(agents.workerForcedModel('ben', true), 'gemini-4-neon');
+  assert.equal(agents.workerForcedModel('ben', false, 'opus'), undefined, 'a running Claude worker is never moved to agy');
+  // Chat Auto stays on Primary opus even when Fallback gemini-4-neon resets sooner
+  assert.equal(agents.resolveModels('chat', 'ben').model, 'opus');
+});
+
+test('w8912: a role on agy (config agentProvider) gets the person\'s Antigravity sign-in and no Claude token; none, no start', (t) => {
+  const { v } = vaultOf(t);
+  const bundle = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': Buffer.from('{}').toString('base64') } });
+  v.add({ name: 'agy-ben', kind: 'antigravity', value: bundle, owner: 'ben', share: 'owner' });
+  const ctx = { ...ctxOf(v), providerOf: (role: string) => (role === 'workers' || role === 'orchestrator' ? 'agy' : 'claude') as 'agy' | 'claude', agyPath: () => '/opt/agy', agyModelFor: () => 'gemini-4-neon' };
+  const w = machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: BEN, sessionId: 's1' }, ctx);
+  assert.equal(w.env.FF_AGY_BUNDLE, bundle);
+  assert.equal(w.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  assert.equal(w.env.FF_AGY_PATH, undefined, 'a machine runs its own pinned agy from PATH');
+  assert.equal(w.env.FF_AGY_MODEL, 'gemini-4-neon');
+  assert.ok(w.secretEnv.includes('FF_AGY_BUNDLE'));
+  assert.match(w.account, /^Antigravity sign-in agy-ben/);
+  const o = poolRunEnv({ role: 'orchestrator', personId: 'ben', sessionId: 's2' }, ctx);
+  assert.equal(o.env.FF_AGY_BUNDLE, bundle);
+  assert.equal(o.env.FF_AGY_PATH, '/opt/agy');
+  assert.equal(o.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  // the orchestration worker stays on Claude here
+  assert.equal(poolRunEnv({ role: 'ops', personId: 'ben', sessionId: 's3' }, ctx).env.CLAUDE_CODE_OAUTH_TOKEN, B1);
+  // w8946: a worker started on a Gemini model runs on agy at that model even where workers are on Claude
+  const claudeWorkers = { ...ctx, providerOf: () => 'claude' as const };
+  const g = machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: BEN, sessionId: 's5', geminiModel: 'gemini-4-neon' }, claudeWorkers);
+  assert.equal(g.env.FF_AGY_BUNDLE, bundle);
+  assert.equal(g.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  assert.equal(g.env.FF_AGY_MODEL, 'gemini-4-neon');
+  assert.equal(machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: BEN, sessionId: 's6' }, claudeWorkers).env.CLAUDE_CODE_OAUTH_TOKEN, B1, 'a Claude-model worker stays on Claude');
+  // lothsahn has no sign-in of his own and none is shared: his agy run does not start, with the reason
+  assert.throws(() => machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: LOTH, sessionId: 's4' }, ctx), /no Antigravity sign-in of lothsahn's/);
+});
+
+test("w8912: a person whose pool setting names another's pool runs on agy on that person's sign-in, like the Claude token; no setting, no borrowing", (t) => {
+  // ben, 2026-12-10: "scott can make requests through his orchestrator into my machines, thats the whole point"
+  const { v } = vaultOf(t);
+  const bundle = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': Buffer.from('{}').toString('base64') } });
+  v.add({ name: 'agy-ben', kind: 'antigravity', value: bundle, owner: 'ben', share: 'owner' });
+  const SCOTT = { userId: 'scott', displayName: 'Scott' };
+  const poolOf = (p: string) => (p === 'scott' ? 'ben' : p);
+  const ctx = { ...ctxOf(v), poolOf, providerOf: () => 'agy' as const, agyPath: () => '/opt/agy' };
+  const w = machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: SCOTT, sessionId: 's1' }, ctx);
+  assert.equal(w.env.FF_AGY_BUNDLE, bundle, "Scott's worker runs on Ben's sign-in: his pool setting names Ben's pool");
+  assert.match(w.account, /agy-ben .*scott's pool setting names ben's/);
+  const o = poolRunEnv({ role: 'orchestrator', personId: 'scott', sessionId: 's2' }, ctx);
+  assert.equal(o.env.FF_AGY_BUNDLE, bundle, "and so does Scott's orchestrator");
+  // the dispatcher on "pool:scott" runs on scott's own pool whatever his setting names (w5891): none of his, no start
+  assert.throws(() => poolRunEnv({ role: 'orchestrator', personId: 'scott', sessionId: 's3', ownPool: true }, ctx), /no Antigravity sign-in of scott's/);
+  // lothsahn's setting names his own pool: Ben's owner-only sign-in is not his
+  assert.throws(() => machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: LOTH, sessionId: 's4' }, ctx), /no Antigravity sign-in of lothsahn's/);
+  assert.throws(() => poolRunEnv({ role: 'orchestrator', personId: 'lothsahn', sessionId: 's5' }, ctx), /no Antigravity sign-in of lothsahn's/);
+});
+
+test("w9511: an owner answering another's FFU request switches Claude billing to them, but keeps the requester's GitHub token when theirs lacks Final-Factory/ffu", async (t) => {
+  const { cfg, store, agents, o, call, human, newest } = setup(t);
+  const { v } = vaultOf(t);
+  const BEN_GH = `github_pat_${'b'.repeat(40)}`;
+  const LOTH_GH = `github_pat_${'l'.repeat(40)}`;
+  v.add({ name: 'vault-ben-github', kind: 'github', value: BEN_GH, owner: 'ben', share: 'owner' });
+  v.add({ name: 'vault-lothsahn-github', kind: 'github', value: LOTH_GH, owner: 'lothsahn', share: 'owner' });
+
+  // Probe both tokens: Lothsahn reaches both FinalFactory and ffu; Ben reaches FinalFactory, not ffu (404).
+  const fakeFetch = async (url: string, init: { headers: Record<string, string> }) => {
+    const isBen = init.headers.Authorization === `Bearer ${BEN_GH}`;
+    const headers = { get: () => null };
+    if (url.endsWith('/user')) return { status: 200, headers, json: async () => ({ login: isBen ? 'bryding' : 'Lothsahn', id: isBen ? 1 : 2 }) };
+    if (isBen && /\/repos\/Final-Factory\/ffu(\b|\/|$)/i.test(url)) return { status: 404, headers, json: async () => ({ message: 'Not Found' }) };
+    return { status: 200, headers, json: async () => ({ data: { repository: { discussions: { totalCount: 0 } } } }) };
+  };
+  const ghCfg = { machines: { githubFromVault: true } };
+  const github = new GithubTokens({
+    vault: () => v,
+    cfg: ghCfg,
+    fetch: fakeFetch,
+    repos: () => ['Final-Factory/FinalFactory', 'Final-Factory/ffu'],
+    probePortalLogin: false,
+  });
+  await github.tick(true);
+  assert.equal(github.canReachRepo('lothsahn', 'Final-Factory/ffu'), true);
+  assert.equal(github.canReachRepo('ben', 'Final-Factory/ffu'), false);
+  assert.equal(github.canReachRepo('ben', 'Final-Factory/FinalFactory'), true);
+
+  const ctx: VaultContext = {
+    ...ctxOf(v),
+    githubUsable: github.usable,
+    githubCanReach: (person, repo) => github.canReachRepo(person, repo),
+  };
+  setVaultContext(ctx);
+  t.after(() => setVaultContext(undefined));
+
+  const tokenUserOf = (agents as unknown as { tokenUserOf(id: string): string | undefined }).tokenUserOf.bind(agents);
+  const githubUserOf = (agents as unknown as { githubUserOf(id: string): string | undefined }).githubUserOf.bind(agents);
+
+  // 1. Lothsahn files an FFU request; a question waits on Lothsahn; Ben answers as another owner (w3606).
+  await call(human(LOTH).info, 'request_work', { title: 'FFU hotbar icons', brief: 'Fix dark icons in ffu', repo: 'Final-Factory/ffu' });
+  const ffu = newest();
+  ffu.status = 'question';
+  ffu.question = { text: 'Use bright tint?', at: new Date().toISOString(), for: [LOTH] };
+  ffu.sessionIds = ['s-ffu'];
+  ffu.links = { 's-ffu': { at: new Date().toISOString(), how: 'sent' } };
+  store.putWork(ffu);
+
+  const ans = await call(human(BEN).info, 'update_work', { id: ffu.id, note: 'Yes, use the bright tint.' });
+  assert.equal(ans.isError, false, ans.text);
+  assert.equal(ffu.runsFor?.userId, 'ben', 'Claude/AI billing moves to the answering owner (w3606)');
+  assert.equal(ffu.runsFor?.githubUserId, 'lothsahn', "GitHub token stays Lothsahn's because Ben's lacks Final-Factory/ffu");
+  assert.match(ffu.log.join('\n'), /keeping lothsahn's GitHub token because Ben's lacks final-factory\/ffu/);
+  assert.match(describeItem(ffu, () => ''), /their Claude pool, lothsahn's GitHub token\./);
+  assert.equal(tokenUserOf('s-ffu'), 'ben');
+  assert.equal(githubUserOf('s-ffu'), 'lothsahn');
+
+  const envFfu = machineRunEnv(ghCfg, { id: 'm3' }, { role: 'workers', requestedBy: LOTH, sessionId: 's-ffu', tokenUser: tokenUserOf('s-ffu'), githubUser: githubUserOf('s-ffu') }, ctx);
+  assert.equal(envFfu.env.CLAUDE_CODE_OAUTH_TOKEN, B1, "worker bills Ben's Claude pool");
+  assert.equal(envFfu.env.GH_TOKEN, LOTH_GH, "worker gets Lothsahn's GitHub token which reaches Final-Factory/ffu");
+  assert.match(envFfu.github ?? '', /^vault-lothsahn-github /);
+
+  // 2. On a shared repo Ben CAN reach (Final-Factory/FinalFactory), answering switches both Claude and GitHub tokens to Ben.
+  await call(human(LOTH).info, 'request_work', { title: 'FF1 tooltip tweak', brief: 'Fix tooltip in FinalFactory', repo: 'Final-Factory/FinalFactory' });
+  const ff1 = newest();
+  ff1.status = 'question';
+  ff1.question = { text: 'Hide on hover?', at: new Date().toISOString(), for: [LOTH] };
+  ff1.sessionIds = ['s-ff1'];
+  ff1.links = { 's-ff1': { at: new Date().toISOString(), how: 'sent' } };
+  store.putWork(ff1);
+
+  const ans1 = await call(human(BEN).info, 'update_work', { id: ff1.id, note: 'Yes, hide it.' });
+  assert.equal(ans1.isError, false, ans1.text);
+  assert.equal(ff1.runsFor?.userId, 'ben');
+  assert.equal(ff1.runsFor?.githubUserId, undefined, 'Ben can reach Final-Factory/FinalFactory, so GitHub switches too');
+  const envFf1 = machineRunEnv(ghCfg, { id: 'm3' }, { role: 'workers', requestedBy: LOTH, sessionId: 's-ff1', tokenUser: tokenUserOf('s-ff1'), githubUser: githubUserOf('s-ff1') }, ctx);
+  assert.equal(envFf1.env.CLAUDE_CODE_OAUTH_TOKEN, B1);
+  assert.equal(envFf1.env.GH_TOKEN, BEN_GH);
+
+  // 3. Safety net: even if runsFor was recorded before the probe ran (no githubUserId), githubPersonForWork falls back to the reachable requester.
+  const preProbe = { ...ffu, runsFor: { userId: 'ben', displayName: 'Ben', at: new Date().toISOString(), why: 'Ben answered' } };
+  assert.equal(githubPersonForWork(cfg, preProbe), 'lothsahn');
 });

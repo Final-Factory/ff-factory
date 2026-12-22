@@ -54,6 +54,8 @@ async function firstStep(root: string, daemonJson: { runnerFirstMode?: unknown }
     now: NOW,
     localWork: async () => false,
     low: true,
+    // w8507: the whole job folder goes in a low pass only below the critical line.
+    critical: true,
     heldMinBytes: 0,
     alive: () => true,
     runnerLog: () => idleLog(NOW - HOUR),

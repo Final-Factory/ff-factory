@@ -3,9 +3,10 @@ import type { AppState, EffortLevel, StandingAgent, StandingToolGroup, StandingT
 import { EFFORT_LEVELS, STANDING_TOOL_GROUPS } from '../../../shared/types';
 import { api } from '../api';
 import { attempt, upsertStanding } from '../store';
-import { displayName, FREE_TEXT, navigate } from '../util';
+import { computerName, FREE_TEXT, navigate } from '../util';
 import { useTextareaDictation } from '../voice/useTextareaDictation';
 import { DictationBar, MicButton } from './Mic';
+import { myDefaultModel } from './Modals';
 import { Modal } from './ui';
 
 type TriggerKind = StandingTrigger['kind'];
@@ -17,7 +18,7 @@ export function StandingAgentModal({ app, agent, onClose }: { app: AppState; age
   const [charter, setCharter] = useState(agent?.charter ?? '');
   const charterRef = useRef<HTMLTextAreaElement>(null);
   const voice = useTextareaDictation({ value: charter, setValue: setCharter, ref: charterRef });
-  const [model, setModel] = useState(agent?.model ?? app.config.defaultModel);
+  const [model, setModel] = useState(agent?.model ?? myDefaultModel(app));
   const [kind, setKind] = useState<TriggerKind>(t?.kind ?? 'interval');
   const [minutes, setMinutes] = useState(String(t?.kind === 'interval' ? t.minutes : 60));
   const [cron, setCron] = useState(t?.kind === 'cron' ? t.expr : '0 9 * * 1-5');
@@ -76,7 +77,8 @@ export function StandingAgentModal({ app, agent, onClose }: { app: AppState; age
     }
   };
 
-  const models = app.config.models.includes(app.config.defaultModel) ? app.config.models : [app.config.defaultModel, ...app.config.models];
+  const def = myDefaultModel(app);
+  const models = app.config.models.includes(def) ? app.config.models : [def, ...app.config.models];
 
   return (
     <Modal
@@ -119,7 +121,7 @@ export function StandingAgentModal({ app, agent, onClose }: { app: AppState; age
               {models.map((m) => (
                 <option key={m} value={m}>
                   {m}
-                  {m === app.config.defaultModel ? ' (default)' : ''}
+                  {m === def ? ' (default)' : ''}
                 </option>
               ))}
             </select>
@@ -169,22 +171,22 @@ export function StandingAgentModal({ app, agent, onClose }: { app: AppState; age
         {app.machines.length === 0 ? (
           <div className="field">
             <span>Runs on</span>
-            <small className="tone-amber">Standing agents run on a machine, not in the portal. Add a machine first.</small>
+            <small className="tone-amber">Standing agents run on a computer, not in the portal. Add a computer first.</small>
           </div>
         ) : (
           <label className="field">
             <span>Runs on</span>
             <select className="input" value={machineId} onChange={(e) => setMachineId(e.target.value)}>
               <option value="" disabled>
-                Pick a machine
+                Pick a computer
               </option>
               {app.machines.map((m) => (
                 <option key={m.id} value={m.id}>
-                  {m.id} · {displayName(m)} {m.online ? '' : '(offline)'}
+                  {computerName(m)}{m.online ? '' : ' (offline)'}
                 </option>
               ))}
             </select>
-            {agent && !agent.machineId && <small className="tone-amber">It has no machine, so it does not run: standing agents run on a machine, not in the portal.</small>}
+            {agent && !agent.machineId && <small className="tone-amber">It has no computer, so it does not run: standing agents run on a computer, not in the portal.</small>}
             {agent && (agent.machineId ?? '') !== machineId && <small className="tone-amber">Moving it starts a fresh conversation there; NOTES.md does not move.</small>}
           </label>
         )}

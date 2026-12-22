@@ -1,0 +1,1 @@
+- Replying in the All projects chat: the locked "To" chip hugs its project's name, the box says "Reply to <project>" ("Message <project>" when one is picked), and the quote over the box is brighter, at 6.6:1 (w8982).

@@ -283,7 +283,7 @@ function main(argv: string[]): void {
   const child = spawn(exe, rec ? [...args, ...reportArgs(args)] : args, {
     stdio: ['inherit', rec ? 'pipe' : 'inherit', 'inherit'],
     env: rec ? { ...process.env, RUSTC_BOOTSTRAP: '1' } : process.env,
-    windowsHide: false,
+    windowsHide: true,
   });
   // a reader that went away early (`| head`): stop passing output on, never crash
   process.stdout.on('error', () => undefined);

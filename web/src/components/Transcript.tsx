@@ -1,6 +1,6 @@
 import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Machine, PendingPermission, SessionInfo, StandingAgent, TranscriptEvent } from '../../../shared/types';
-import { NOTICE_TAG, parseNotice, type Notice, type NoticeKind } from '../../../shared/notices';
+import { labelParts, needsYouForPerson, NOTICE_TAG, parseNotice, type Notice, type NoticeKind } from '../../../shared/notices';
 import { parseReaction, reactionsByMessage } from '../../../shared/replies';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
@@ -12,19 +12,21 @@ import { keptMap, useKeptState } from '../keep';
 import { api } from '../api';
 import { sessionRoute } from '../attention';
 import { attempt, clearFocusEvent, focusEvent, focusPermission, sessionIndex, useStore } from '../store';
-import { displayName, fmtClock, fmtCost, fmtDivider, fmtDuration, FREE_TEXT, navigate, sameTitle, useNow, type Route } from '../util';
+import { computerName, fmtClock, fmtCost, fmtDivider, fmtDuration, FREE_TEXT, navigate, sameTitle, useNow, type Route } from '../util';
 import { AnsweredQuotes } from './AnsweredQuotes';
 import { LocalImages, Markdown } from './Markdown';
 import { fileUrl, ImageStrip, MentionedImages, uploadUrl } from './Images';
 import { AttachmentList } from './Attachments';
 import { prettyJson, summarizeToolInput, toolDisplayName, toolLabel, toolsSummary } from './toolSummary';
 import { Icon, type IconName } from './ui';
+import { NoticeAnswer, noticeLinks, NoticeDone, NoticeSourceContext, wordsLink } from './NoticeAnswer';
 import { ChatActionsContext, glance, MessageActions, quoteLabel, Reactions, useActionsHost, type ChatActions } from './MessageActions';
 
 type ToolUse = Extract<TranscriptEvent, { kind: 'tool_use' }>;
 type ToolResult = Extract<TranscriptEvent, { kind: 'tool_result' }>;
 type PermissionEv = Extract<TranscriptEvent, { kind: 'permission' }>;
 type UserEv = Extract<TranscriptEvent, { kind: 'user' }>;
+type SystemEv = Extract<TranscriptEvent, { kind: 'system' }>;
 type AssistantEv = Extract<TranscriptEvent, { kind: 'assistant' }>;
 type ThinkingEv = Extract<TranscriptEvent, { kind: 'thinking' }>;
 type ResultEv = Extract<TranscriptEvent, { kind: 'result' }>;
@@ -40,7 +42,7 @@ type Step = { kind: 'tool'; use: ToolUse; result?: ToolResult } | { kind: 'orpha
 type Item =
   | { type: 'divider'; key: string; label: string }
   | { type: 'user'; key: string; ev: UserEv }
-  | { type: 'notice'; key: string; ev: UserEv }
+  | { type: 'notice'; key: string; ev: UserEv | SystemEv }
   | { type: 'assistant'; key: string; ev: AssistantEv; end?: ResultEv }
   | { type: 'activity'; key: string; steps: Step[] }
   | { type: 'event'; key: string; ev: TranscriptEvent }
@@ -124,6 +126,9 @@ function buildItems(events: TranscriptEvent[], now: number): Item[] {
       items.push({ type: e.from === 'system' ? 'notice' : 'user', key: `u${e.seq}`, ev: e });
       replyIdx = -1;
       if (e.from === 'human') answerSeq = undefined;
+    } else if (e.kind === 'system' && NOTICE_TAG.test(e.text)) {
+      // w9224: display-only harness notices (kind 'system') render as the same notice row in the person's chat.
+      items.push({ type: 'notice', key: `s${e.seq}`, ev: e });
     } else if (e.kind === 'assistant') {
       items.push({ type: 'assistant', key: `m${e.seq}`, ev: e });
       replyIdx = items.length - 1;
@@ -151,7 +156,7 @@ const HOLD_MS = 4000;
 const broughtUp = new Set<string>();
 /** How far below the top edge the answer above a question card starts, px. */
 const ANSWER_MARGIN = 8;
-// The room the jump pill takes at the chat's bottom edge (.jump-pill: 36 px tall, 12 px up, and its shadow).
+// The room the jump pill takes at the chat's bottom edge (.jump-pill: 36 px tall, 8 px up, and the faded foot around it).
 const PILL_ZONE = 56;
 /** How long the place is held after the view is resized (a phone turned, a keyboard opened): the layout may still be settling, a frame at a time. */
 const RESIZE_HOLD_MS = 1500;
@@ -238,6 +243,12 @@ export const Transcript = memo(function Transcript({
     const all = events ?? [];
     return buildItems(quiet?.size ? all.filter((e) => !quiet.has(e.seq)) : all, Date.now());
   }, [events, quiet]);
+  // w9956: in the portal owners' All projects chat, each notice's card (NoticeAnswer.tsx), by item key; elsewhere none.
+  const noticeSource = useContext(NoticeSourceContext);
+  const links = useMemo(
+    () => (noticeSource ? noticeLinks(items.flatMap((it) => (it.type === 'notice' ? [{ key: it.key, n: noticeOfEv(it.ev), at: it.ev.t }] : [])), noticeSource) : undefined),
+    [items, noticeSource],
+  );
   // Reactions on each message (w866), kept as one object while they do not change so a message does not redraw for another's.
   const reactionsKey = useMemo(() => JSON.stringify([...reactionsByMessage((events ?? []).filter((e): e is Extract<TranscriptEvent, { kind: 'user' | 'system' }> => e.kind === 'user' || e.kind === 'system'))]), [events]);
   const actions = useMemo<ChatActions | undefined>(
@@ -308,6 +319,7 @@ export const Transcript = memo(function Transcript({
   const onScroll = () => {
     const el = scroller.current;
     if (!el) return;
+    markFoot(el);
     // The view was resized and the browser moved its scroll position to fit (WebKit tells us before the ResizeObserver below
     // does): the reader did not scroll, so neither the bottom they were pinned to nor the place they were at is theirs to
     // forget. The ResizeObserver puts both back.
@@ -541,7 +553,7 @@ export const Transcript = memo(function Transcript({
     <ReadOnly.Provider value={readOnlyFor}>
     <ChatActionsContext.Provider value={actions}>
     <LocalImages.Provider value={liveImage}>
-    <div className={`transcript transcript-${size}`}>
+    <div className={`transcript transcript-${size}${jump !== 'none' ? ' is-up' : ''}`}>
       <div className="transcript-scroll" ref={scroller} onScroll={onScroll} onWheel={released} onTouchStart={released} onPointerDown={released} onKeyDown={released}>
         <div className="transcript-inner">
           {!loaded && !events && (
@@ -551,7 +563,7 @@ export const Transcript = memo(function Transcript({
           )}
           {isEmpty && (empty ?? <div className="transcript-empty">No messages yet.</div>)}
           {items.map((it) => (
-            <ItemView key={it.key} it={it} sessionId={session.id} pending={pendingById} live={it.key === liveGroup} owner={session.requestedBy?.userId} />
+            <ItemView key={it.key} it={it} sessionId={session.id} pending={pendingById} live={it.key === liveGroup} owner={session.requestedBy?.userId} link={links?.get(it.key)} />
           ))}
           {orphanPending.map((p) => (
             <PermissionCard key={p.requestId} sessionId={session.id} requestId={p.requestId} toolName={p.toolName} input={p.input} reason={p.reason} pending />
@@ -565,13 +577,14 @@ export const Transcript = memo(function Transcript({
         </div>
       </div>
       {jump !== 'none' && (
-        <button className={`jump-pill${jump === 'new' ? ' has-new' : ''}`} onClick={() => {
+        <JumpPill
+          fresh={jump === 'new'}
+          label={endAsk && !streaming ? 'Question below' : 'New messages'}
+          onJump={() => {
             markJump();
             followEnd(true);
-          }} aria-label="Jump to latest" title="Jump to the latest message">
-          {jump === 'new' && <span>{endAsk && !streaming ? 'Question below' : 'New messages'}</span>}
-          <Icon name="arrowDown" size={16} />
-        </button>
+          }}
+        />
       )}
     </div>
     </LocalImages.Provider>
@@ -580,7 +593,39 @@ export const Transcript = memo(function Transcript({
   );
 });
 
-const ItemView = memo(function ItemView({ it, sessionId, pending, live, owner }: { it: Item; sessionId: string; pending: Map<string, PendingPermission>; live: boolean; owner?: string }) {
+/**
+ * Marks a chat's scroller while its last line is out of view (w8982): its foot then fades (styles.css, "The chat's
+ * foot"), so a line cut by the edge fades out instead of losing half its letters. Set on the element itself, not
+ * through React: it changes on every scroll event, and a render per event would cost the chat.
+ */
+export function markFoot(el: HTMLElement) {
+  const off = el.scrollHeight - el.scrollTop - el.clientHeight > 1;
+  if (off !== (el.dataset.offEnd === '')) {
+    if (off) el.dataset.offEnd = '';
+    else delete el.dataset.offEnd;
+  }
+}
+
+/** The pill at a chat's bottom edge while the latest line is out of view; with `fresh`, it says new lines came (w8929: shared with the All projects chat). */
+export function JumpPill({ fresh, label, onJump }: { fresh: boolean; label: string; onJump: () => void }) {
+  return (
+    <button className={`jump-pill${fresh ? ' has-new' : ''}`} onClick={onJump} aria-label="Jump to latest" title="Jump to the latest message">
+      {fresh && <span>{label}</span>}
+      <Icon name="arrowDown" size={16} />
+    </button>
+  );
+}
+
+/** The tag of an orchestrator's "[for you]" message (w3253; w8929: shared with the All projects chat). */
+export function ForYouTag({ title = 'Your orchestrator marked it for you' }: { title?: string }) {
+  return (
+    <span className="msg-for-you" title={title} data-testid="for-you-tag">
+      For you
+    </span>
+  );
+}
+
+const ItemView = memo(function ItemView({ it, sessionId, pending, live, owner, link }: { it: Item; sessionId: string; pending: Map<string, PendingPermission>; live: boolean; owner?: string; link?: string }) {
   switch (it.type) {
     case 'divider':
       return (
@@ -591,7 +636,7 @@ const ItemView = memo(function ItemView({ it, sessionId, pending, live, owner }:
     case 'user':
       return it.ev.from === 'orchestrator' ? <Brief ev={it.ev} /> : <UserMessage ev={it.ev} sessionId={sessionId} owner={owner} />;
     case 'notice':
-      return <NoticeRow ev={it.ev} />;
+      return <NoticeRow ev={it.ev} link={link} />;
     case 'assistant':
       return <AssistantMessage ev={it.ev} end={it.end} sessionId={sessionId} />;
     case 'ask':
@@ -631,8 +676,9 @@ function UserMessage({ ev, sessionId, owner }: { ev: UserEv; sessionId: string; 
   const host = useActionsHost(!!chat?.interactive);
   // A reply carries the message it answers after their words (shared/replies.ts): the words are the bubble, the quote sits above it.
   // A message from Claude Code or Desktop starts with its client's label line (w1021): shown as a tag, not as text.
+  // A message dictated with the page's mic starts with the voice line (w8923): shown as a mic tag.
   // A reply sent straight to another person from the bubble over the message box carries FF Factory's note (w1831): a tag.
-  const { words, quote, via, sentTo } = useMemo(() => personMessageView(ev.text), [ev.text]);
+  const { words, quote, via, sentTo, voice } = useMemo(() => personMessageView(ev.text), [ev.text]);
   const q = quote && quoteLabel(quote.from, quote.excerpt, chat?.me?.displayName);
   const mine = !ev.requestedBy || ev.requestedBy.userId === chat?.me?.userId;
   return (
@@ -654,6 +700,11 @@ function UserMessage({ ev, sessionId, owner }: { ev: UserEv; sessionId: string; 
           <div className="bubble">
             <div className="bubble-text">{words}</div>
           </div>
+        )}
+        {voice && (
+          <span className="msg-via msg-sent" title="Dictated: your orchestrator reads it as speech, with misheard words likely" data-testid="msg-voice">
+            <Icon name="mic" size={11} /> voice
+          </span>
         )}
         {via && (
           <span className="msg-via" title="Sent from outside this page" data-testid="msg-via">
@@ -726,11 +777,7 @@ function AssistantMessage({ ev, end, sessionId }: { ev: AssistantEv; end?: Resul
     <div className={`msg msg-assistant${host.open ? ' actions-open' : ''}`} data-seq={ev.seq} data-turn-end={end ? (end.ok ? 'ok' : 'stopped') : undefined} ref={host.ref} onClick={host.onClick}>
       {chat && <MessageActions seq={ev.seq} from="Orchestrator" excerpt={glance(forYou.text)} onDone={host.close} />}
       {/* A message that waits for its person (w3253): its mark shows as a tag, and it sits in the bubble over the message box. */}
-      {forYou.forYou && (
-        <span className="msg-for-you" title="It waits over your message box until you reply to it or clear it" data-testid="for-you-tag">
-          For you
-        </span>
-      )}
+      {forYou.forYou && <ForYouTag title="It waits over your message box until you reply to it or clear it" />}
       <LocalImages.Provider value={src}>
         <Markdown text={forYou.text} />
       </LocalImages.Provider>
@@ -797,7 +844,8 @@ const EventRow = memo(function EventRow({ ev, sessionId, pending }: { ev: Transc
 
 // ---------------------------------------------------------------- harness notices
 
-const NOTICE_ICON: Record<NoticeKind, IconName> = {
+/** The icon of each kind of notice, here and in the All projects chat (MasterView). */
+export const NOTICE_ICON: Record<NoticeKind, IconName> = {
   'worker-done': 'bot',
   'worker-permission': 'bell',
   heartbeat: 'pulse',
@@ -841,7 +889,7 @@ function useNoticeRefs(n: Notice): NoticeRefs {
 /** A notice's line with today's names (a session's title, a sandbox's label), and where it points. */
 function describeNotice(n: Notice, { s, m, standing, orchestratorId }: NoticeRefs): { text: string; route?: Route; where?: string } {
   const agent = s?.title ?? n.agentTitle;
-  const placeName = m ? displayName(m) : (n.sandboxId ?? n.machineId);
+  const placeName = m ? computerName(m) : (n.sandboxId ?? n.machineId);
   const where = placeName && !(agent && sameTitle(agent, placeName)) ? placeName : undefined;
   const route: Route | undefined = s && orchestratorId !== undefined ? sessionRoute(s, { orchestratorId }) : m ? { view: 'machine', machineId: m.id } : undefined;
   switch (n.kind) {
@@ -870,9 +918,23 @@ function describeNotice(n: Notice, { s, m, standing, orchestratorId }: NoticeRef
   }
 }
 
-/** A message from the harness, not from the user: one quiet line with an icon; amber when it needs the user. */
-function NoticeRow({ ev }: { ev: UserEv }) {
-  const n = useMemo(() => parseNotice(ev.text), [ev.text]);
+/** A notice's parsed form, kept with its event: the portal's All projects chat works out every notice's card per read (w9956). */
+const parsedNotices = new WeakMap<UserEv | SystemEv, Notice>();
+function noticeOfEv(ev: UserEv | SystemEv): Notice {
+  let n = parsedNotices.get(ev);
+  if (!n) parsedNotices.set(ev, (n = parseNotice(ev.text)));
+  return n;
+}
+
+/**
+ * A message from the harness, not from the user: one quiet line with an icon; amber when it needs the user. w9956: in the
+ * portal owners' All projects chat, `link` (NoticeAnswer.tsx noticeLinks) adds what the notice offers (Allow and Deny,
+ * Approve, Answer) or how it was answered, as the All projects chat without the portal grant does (MasterView, w8979, w9012).
+ */
+function NoticeRow({ ev, link }: { ev: UserEv | SystemEv; link?: string }) {
+  const n = noticeOfEv(ev);
+  const card = useMemo(() => (link ? wordsLink(link) : undefined), [link]);
+  const src = useContext(NoticeSourceContext);
   const d = describeNotice(n, useNoticeRefs(n));
   // A message from another person, or a question for you (w1378), is to be read, not skimmed: it starts open.
   const [open, setOpen] = useState(n.kind === 'person-message' || n.kind === 'needs-you');
@@ -910,9 +972,19 @@ function NoticeRow({ ev }: { ev: UserEv }) {
       {open && (
         <div className="notice-body">
           {n.answers && <AnsweredQuotes answers={n.answers} whose={n.toName && n.toName !== chat?.me?.displayName ? `${n.toName}'s` : 'your'} />}
-          {n.kind === 'worker-done' || n.kind === 'auto-finished' || n.kind === 'needs-you' ? <Markdown text={n.body ?? ev.text} /> : <div className="pre-wrap">{n.body ?? ev.text}</div>}
+          {/* w9011: a question reads as the All projects chat words it (shared/notices.ts needsYouForPerson): the person's
+              parts under their labels, not how its orchestrator is to ask it. */}
+          {n.kind === 'needs-you' && n.body ? (
+            <Markdown text={labelParts(needsYouForPerson(n.body))} />
+          ) : n.kind === 'worker-done' || n.kind === 'auto-finished' || n.kind === 'needs-you' ? (
+            <Markdown text={n.body ?? ev.text} />
+          ) : (
+            <div className="pre-wrap">{n.body ?? ev.text}</div>
+          )}
         </div>
       )}
+      {card?.state === 'done' && <NoticeDone link={card} testId={`notice-${ev.seq}`} />}
+      {card?.state === 'waiting' && src && <NoticeAnswer link={card} answerer={src.answerer} testId={`notice-${ev.seq}-answer`} />}
       <Reactions seq={ev.seq} />
     </div>
   );

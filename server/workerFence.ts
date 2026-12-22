@@ -22,6 +22,8 @@ import { STORE_CHILD } from '../machine/storeLock.ts';
 import { MAC_READ_LOG_DIR } from '../machine/readLogNames.ts';
 import { sharedLockParents, sharedLockRel } from '../machine/sharedLockPaths.ts';
 import { fencedDenyTcpPorts, SLOT_SOCKET_DIR, slotServerTag } from '../machine/compileCachePorts.ts';
+import type { SlotScope } from '../machine/slotFence.ts';
+import { markFencedSpawner } from './agyQuery.ts';
 
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 
@@ -37,6 +39,8 @@ export interface WorkerFence {
   extraWritable?: string[];
   /** The daemon's folder when it is not `<root>/daemon` (an install whose daemon lives elsewhere): read-denied too. */
   appDir?: string;
+  /** w8946: parent daemon's appDir when running as a child daemon whose app/ code lives in the parent's folder. */
+  codeAppDir?: string;
   /** Per run, more paths no worker may read (resolved; a folder covers all below it): w5548's gh login, for example. */
   readDenied?: string[];
   /** Per run, paths inside a read-denied folder this run may read (its own GitHub App tokens folder, w5547); a folder covers all below it. */
@@ -70,6 +74,49 @@ export interface WorkerFence {
    * That a rename of a parent counts as a write to each path under it was never measured, so it is not relied on.
    */
   sharedLockParents?: string[];
+  /**
+   * w5616: slot fence "on", one sandbox agent's per-slot grants (machine/slotFence.ts slotScope, resolved: slotFenceFor).
+   * `claudeOpen`: its Claude home is not the slot's own (the shared home, or a slot home not ready). `claude` stays closed to
+   * it all the same, but the transcripts (review w9115 R1: the shared home's settings, hooks and plugins run in every peer).
+   */
+  slot?: SlotScope & { claudeOpen?: boolean };
+}
+
+/**
+ * w5616: task ports, the same+task rules measured by w5600 on m5: a worker gets no task port, not even the name port, of a
+ * process outside its own fence (the daemon, a peer slot's agents, the owner's apps), so it cannot read or write another's
+ * memory or threads either. `ps` is no change: it is setuid and refused inside the fence already, and the daemon's procs
+ * broker reads for a worker (docs/worker-fence.md, "Setuid programs"). Untried under these rules: lsof's fields of a process
+ * outside the fence (the enforcing fence's day on a Mac, docs/worker-fence.md "The enforcing fence", is the check).
+ */
+export const TASK_RULES = [
+  ";; task ports: only of this fence's own processes (w5616, w5600's same+task rules)",
+  '(deny mach-priv-task-port)',
+  '(allow mach-priv-task-port (target same-sandbox))',
+  '(deny mach-task-name)',
+  '(allow mach-task-name (target same-sandbox))',
+];
+
+/**
+ * w5616: slot fence "on": the per-slot block. Its closed children are already left out of the open list; here the
+ * partly-open ones lose their per-slot folder (`cache/slots`, `home/workers`, `home/editors`) and the shut folders of the
+ * open ones (`unity-slots/{procs,shell-groups,zsh}`, `ffu-sandboxes/build-gate`, slotFence.ts slotShut: review w9113 B1),
+ * then the slot's own folders, its own Claude home and, with no rule for its own conversation, the transcripts are given
+ * back. A Claude home that is not the slot's own opens nothing more (review w9115 R1, slotForHome).
+ */
+export function slotRules(f: WorkerFence, own?: OwnTranscript): string[] {
+  const s = f.slot;
+  if (!s) return [];
+  const partly = [...Object.entries(s.partly).flatMap(([c, names]) => names.map((n) => mac.join(f.root, c, n))), ...s.shut];
+  return [
+    `;; slot fence (w5616): this agent writes only slot ${s.sandbox}'s own folders where each slot has one`,
+    ...(partly.length ? [`(deny file-link file-write* ${partly.map((p) => `(subpath ${lit(p)})`).join(' ')})`] : []),
+    '(allow file-link file-write*',
+    ...s.own.map((p) => `  (subpath ${lit(p)})`),
+    `  (subpath ${lit(s.claudeHome)})`,
+    ...(own ? [] : [`  (subpath ${lit(s.projects)})`]),
+    ')',
+  ];
 }
 
 /**
@@ -198,6 +245,9 @@ export function sccacheRules(root: string, holder?: string): string[] {
  */
 export const LINK_RULES = [';; hard links only from where writes are allowed (w8297)', '(deny file-link)'];
 
+/** w5616: a root child the slot fence takes out of the open list (`claude` stays when the agent's Claude home is not its slot's). */
+const closedBySlot = (f: WorkerFence, c: string) => !!f.slot && f.slot.closed.includes(c);
+
 export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
   const home = (p: string) => mac.join(f.home, p);
   const extra = (f.extraWritable ?? []).filter((p) => mac.isAbsolute(p));
@@ -209,7 +259,7 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
     ...LINK_RULES,
     ';; only the root folders workers write (w5569): a portal, an instances folder or a new root folder stays read-only',
     '(allow file-link file-write*',
-    ...(f.open ?? openChildren(f.root)).map((c) => `  (subpath ${lit(mac.join(f.root, c))})`),
+    ...(f.open ?? openChildren(f.root)).filter((c) => !closedBySlot(f, c)).map((c) => `  (subpath ${lit(mac.join(f.root, c))})`),
     ')',
     ';; device nodes every shell writes to',
     '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx")',
@@ -233,6 +283,7 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
     `  (subpath ${lit(home('Library/Unity/licenses'))})`,
     ';; Unity per-user caches with no project setting: GI cache, Bee, CurlRequestCache.db (a player build logged "Failed to create GICache directory" 81,224 times without it)',
     `  (subpath ${lit(home('Library/Caches/com.unity3d.UnityEditor'))}))`,
+    ...slotRules(f, own),
     ...(own ? ownTranscriptRules(own) : []),
     ';; inside the root, read-only for workers',
     '(deny file-link file-write*',
@@ -244,6 +295,7 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
     ')',
     ...(f.readOff ? [";; reads: the read fence is switched off on this machine (daemon_control read-fence-off, w5546)"] : readRules(f)),
     ...SIGNAL_RULES,
+    ...(f.slot ? TASK_RULES : []),
     ...READ_LOG_SOCKET_RULES,
     ...sccacheRules(f.root, f.sccacheHolder),
     // One preference rule for both switches: w5659's workerPrefFence, or the owner-secret rules under the read fence (w5560).
@@ -270,6 +322,8 @@ function readRules(f: WorkerFence): string[] {
     '(allow file-read-data',
     `  (literal ${lit(daemon)})`,
     ...FENCE_READ_ALLOW.map((p) => `  (${spot(p)} ${lit(mac.join(daemon, p))})`),
+    // w8946: when a child daemon's code lives in the parent's appDir, give back parent's app/ so shims & node scripts run.
+    ...(f.codeAppDir && f.codeAppDir !== daemon ? [`  (subpath ${lit(mac.join(f.codeAppDir, 'app'))})`] : []),
     // w5957 (N6): the bench queue in the root's own daemon folder (person.json: unity-slot run's person-play hold).
     ...fenceRootReadBack(f.root, mac.join).map((p) => `  (subpath ${lit(p)})`),
     ...(f.readAllowed ?? []).filter((p) => mac.isAbsolute(p)).map((p) => `  (subpath ${lit(p)})`),
@@ -373,15 +427,39 @@ export function ownTranscriptOf(f: WorkerFence, o: { args: string[]; cwd?: strin
 }
 
 /**
+ * w5616: the fence with one sandbox agent's slot scope (machine/slotFence.ts slotScope), its paths as Seatbelt matches them:
+ * each at its anchored real path when the daemon gave them (`at`, slotFence.ts slotAnchor: review w9113 B2), so a link
+ * planted at a granted folder or on the way to it carries no grant to where it leads; a grant with no anchor is not given.
+ */
+export function slotFenceFor(f: WorkerFence, s: SlotScope): WorkerFence {
+  const at = (p: string) => (s.at ? s.at[p] : real(p));
+  return { ...f, slot: { ...s, own: s.own.map(at).filter((p): p is string => !!p), shut: s.shut.map((p) => s.at?.[p] ?? real(p)), claudeHome: at(s.claudeHome) ?? real(s.claudeHome), claudeDir: real(s.claudeDir), projects: at(s.projects) ?? real(s.projects) } };
+}
+
+/**
+ * w5616: the slot scope for the Claude home this process runs in. Its slot's own home: as is. Any other (the shared home, a
+ * slot home not ready, claudeHome.ts agentClaudeEnv): logged, and `claude` stays closed to it but the transcripts (review
+ * w9115 R1: the shared home's settings.json, hooks and plugins run in every peer that starts there, and a peer's slot home
+ * in that peer). Its writes to that home are refused; the daemon enforces only with slot_claude_home on (slotScopeFor), where
+ * every ready slot home is the agent's own.
+ */
+export function slotForHome(s: NonNullable<WorkerFence['slot']>, home: string | undefined, log: (line: string) => void): NonNullable<WorkerFence['slot']> {
+  if (home && path.isAbsolute(home) && real(home) === s.claudeHome) return s;
+  log(`slot fence: slot ${s.sandbox}'s agent runs in the Claude home ${home ?? '(none)'}, not its slot's own (${s.claudeHome}): ${s.claudeDir} stays closed to it but ${s.projects}, so its writes to that home are refused`);
+  return { ...s, claudeOpen: true };
+}
+
+/**
  * Options.spawnClaudeCodeProcess: the SDK's claude, inside the fence. sandbox-exec execs the command, so the child's pid
  * is claude's own and the SDK's kill and abort reach it. Its stderr's tail is logged when it exits non-zero (a profile
  * the kernel refuses exits 65 before claude starts).
  */
 export function fenceSpawner(f: WorkerFence, run: typeof spawn = spawn, log: (line: string) => void = (l) => console.warn(l)) {
-  return (o: SpawnOptions): SpawnedProcess => {
+  return markFencedSpawner((o: SpawnOptions): SpawnedProcess => {
     fs.mkdirSync(o.env.CLAUDE_CODE_TMPDIR ?? fenceEnv(f).CLAUDE_CODE_TMPDIR, { recursive: true });
     const holder = o.env.FF_SESSION_ID;
-    const [cmd, ...args] = fencedArgv(holder ? { ...f, sccacheHolder: holder } : f, o.command, o.args, ownTranscriptOf(f, o));
+    const g = { ...f, ...(holder ? { sccacheHolder: holder } : {}), ...(f.slot ? { slot: slotForHome(f.slot, o.env.CLAUDE_CONFIG_DIR, log) } : {}) };
+    const [cmd, ...args] = fencedArgv(g, o.command, o.args, ownTranscriptOf(f, o));
     const child: ChildProcess = run(cmd, args, { cwd: o.cwd, env: o.env as NodeJS.ProcessEnv, signal: o.signal, stdio: ['pipe', 'pipe', 'pipe'] });
     let tail = '';
     child.stderr?.on('data', (c: Buffer) => (tail = (tail + c.toString()).slice(-2000)));
@@ -389,5 +467,5 @@ export function fenceSpawner(f: WorkerFence, run: typeof spawn = spawn, log: (li
       if (code) log(`worker fence: claude exited ${code}${tail ? `; stderr: ${tail.trim().split('\n').slice(-5).join(' | ')}` : ''}`);
     });
     return child as unknown as SpawnedProcess;
-  };
+  });
 }

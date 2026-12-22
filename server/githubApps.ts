@@ -443,5 +443,5 @@ export function githubAppHealthLine(h: GithubAppHealth): string {
 
 /** The banner: the app, what it lacks, where it is fixed (docs/github-apps.md). Never a value. */
 export function githubAppBannerText(h: GithubAppHealth): string {
-  return `GitHub App ${h.name} …${h.last4}${h.slug ? ` (${h.slug})` : ''} lacks: ${(h.problems ?? []).join('; ')}. Steps: docs/github-apps.md; the portal reads it again within the hour, or at once with Re-check now on Settings, Token vault.`;
+  return `GitHub App ${h.name} …${h.last4}${h.slug ? ` (${h.slug})` : ''} lacks: ${(h.problems ?? []).join('; ')}. Steps: docs/github-apps.md; the portal reads it again within the hour, or at once with Re-check now in the portal's Settings (All projects), Token vault.`;
 }

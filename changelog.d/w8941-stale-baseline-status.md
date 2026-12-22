@@ -1,0 +1,1 @@
+- Windows updates no longer raise an administrator (UAC) prompt only because the baseline runner's last status is older than 26 hours after the PC was off or asleep for days: the update waits 2 hours for the runner's missed hour before an old status counts as `not-running` (w8941).

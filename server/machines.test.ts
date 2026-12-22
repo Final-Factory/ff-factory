@@ -1623,6 +1623,27 @@ test('w1377: a heartbeat that runs late (the event loop was blocked) drops no li
   assert.equal(mm.isOnline('mx'), false, 'an on-time beat drops a link silent for over 45 s');
 });
 
+test('w8416: a fresh side beat keeps a link whose pongs stopped while the daemon main loop is held; a stale one drops it', async (t) => {
+  const { mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon();
+  await until('online', () => mm.isOnline('mx'));
+  const inside = mm as unknown as { links: Map<string, { lastPong: number }>; lastBeat: number; heartbeat: (now?: number) => void };
+  const now = Date.now();
+  // 2026-12-05 12:32Z on BEAST: the main loop sat in one file call; the WebSocket answered no ping for over 45 s.
+  inside.links.get('mx')!.lastPong = now - 60_000;
+  inside.lastBeat = now - 20_000;
+  assert.deepEqual(mm.sideBeat('mx', { mainAgeMs: 58_000 }), { linked: true });
+  inside.heartbeat(now);
+  assert.equal(mm.isOnline('mx'), true, 'the side beat says it is alive: the link is kept');
+  assert.equal(mm.sideBeat('mx', { mainAgeMs: 'x' }).error !== undefined, true, 'a bad body is refused');
+  // No side beat for over 30 s: dropped at the next on-time beat, as before.
+  inside.links.get('mx')!.lastPong = now - 60_000;
+  inside.lastBeat = now + 20_000;
+  inside.heartbeat(now + 40_000);
+  assert.equal(mm.isOnline('mx'), false, 'a stale side beat keeps nothing');
+});
+
 test('machine: createJoin makes the waiting record and a code for its tailnet device; an installed or ssh machine and a bad limit are refused (w1592)', async (t) => {
   const { store, mm, cleanup } = await setup();
   t.after(cleanup);
@@ -2240,4 +2261,124 @@ test('w6806: daemonStartingSince reads a start after a point in time that still 
   assert.equal(daemonStartingSince(writing, since, late - 60_000, DAEMON_START_HOLD_MS), true, 'under 45 min');
   assert.equal(daemonStartingSince(writing, since, late, DAEMON_START_HOLD_MS), false, '45 min: no more a start');
   assert.equal(daemonStartingSince(writing, since, late), true, 'the update job passes no cap');
+});
+
+test('machine: a daemon its supervisor could not end is told to a person once per pid, and a stuck episode it gave up on once (w8513, w8521)', async (t) => {
+  const { store, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info);
+  const alerts: { id: string; title: string; text: string }[] = [];
+  mm.stuckAlert = (id, title, text) => alerts.push({ id, title, text });
+  const send = (selfReboot: unknown) => (mm as unknown as { onMessage(id: string, msg: unknown): void }).onMessage('mx', { type: 'self_reboot', selfReboot });
+  const stuckSince = '2026-12-05T23:34:40.000Z';
+  const why = 'this machine has not opted in to rebooting itself (F:\\ffw\\daemon\\supervisor-may-reboot is absent): a stuck daemon is reported, never ended by a reboot (w8513)';
+  const pid1 = { pid: 16100, since: '2026-12-05T23:34:55.000Z', why: 'it said it ends (freeze watch) and did not exit, and ending it did not take (Access is denied)' };
+  const base = { mode: 'live', eligible: false, why: 'not opted in' };
+  send(base);
+  send({ ...base, stuckSince });
+  assert.equal(alerts.length, 0, 'nothing while the supervisor is still trying');
+  // The common case: the kill is refused and a fresh daemon links beside the old one. Its first message still carries the
+  // episode (the daemon writes its heartbeat and sends in the same step, before the supervisor sees it live).
+  send({ ...base, stuckSince, abandoned: [pid1] });
+  send({ ...base, abandoned: [pid1] });
+  assert.equal(alerts.length, 1, 'once per pid');
+  assert.equal(alerts[0].id, 'mx');
+  assert.equal(alerts[0].title, 'mx: a daemon process would not end (pid 16100)');
+  assert.match(alerts[0].text, /^\[machine mx\] Its supervisor could not end daemon pid 16100 \(it said it ends \(freeze watch\) and did not exit, and ending it did not take \(Access is denied\)\); left behind at 2026-12-05T23:34:55\.000Z, it still runs, and a fresh daemon was started beside it\. Nothing in FF Factory ends it/);
+  assert.doesNotMatch(alerts[0].text, /No working daemon/);
+  assert.match(alerts[0].text, /taskkill \/F \/PID 16100/);
+  // A second one left behind is told too; the first is not told again.
+  const pid2 = { ...pid1, pid: 4242, since: '2026-12-06T00:10:00.000Z' };
+  send({ ...base, abandoned: [pid1, pid2] });
+  assert.equal(alerts.length, 2);
+  assert.match(alerts[1].title, /pid 4242/);
+  // An episode whose reboot a guard held back: once per episode, whatever its reason says later.
+  send({ ...base, stuckSince, abandoned: [pid1, pid2], skip: { at: '2026-12-05T23:49:40.000Z', why } });
+  send({ ...base, stuckSince, abandoned: [pid1, pid2], skip: { at: '2026-12-05T23:55:00.000Z', why: 'someone used the console since' } });
+  assert.equal(alerts.length, 3, 'once per episode');
+  assert.equal(alerts[2].title, 'mx: its daemon was stuck, and its supervisor held back a reboot');
+  assert.match(alerts[2].text, /^\[machine mx\] Its daemon has been stuck since 2026-12-05T23:34:40\.000Z, and its supervisor held back a reboot: this machine has not opted in/);
+  assert.doesNotMatch(alerts[2].text, /no working daemon/);
+  // Sanitized: a bad pid or a missing reason never lands.
+  send({ ...base, abandoned: [{ pid: -1, since: pid1.since, why: 'x' }, { pid: 7, since: 'nope', why: 'x' }, { pid: 8, since: pid1.since }] });
+  assert.equal(store.machines.get('mx')?.selfReboot?.abandoned, undefined);
+  assert.equal(alerts.length, 3);
+  // PowerShell 5.1 can write a list of one as the object itself.
+  send({ ...base, abandoned: pid1 });
+  assert.deepEqual(store.machines.get('mx')?.selfReboot?.abandoned, [pid1]);
+});
+
+test('machine: one offline whose daemon was last stuck is alerted with no work waiting, and says a process would not end (w8521)', async (t) => {
+  const { store, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  fastReconnect(t);
+  const alerts: { title: string; text: string }[] = [];
+  mm.offlineAlert = (_id, title, text) => alerts.push({ title, text });
+  mm.report = () => {};
+  const unreachable = async () => false;
+  const d = daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info);
+  (mm as unknown as { onMessage(id: string, msg: unknown): void }).onMessage('mx', { type: 'self_reboot', selfReboot: { mode: 'live', eligible: false, why: 'not opted in', stuckSince: '2026-12-05T23:34:40.000Z', abandoned: [{ pid: 16100, since: '2026-12-05T23:34:55.000Z', why: 'it said it ends and did not exit' }] } });
+  d.shutdown();
+  await until('offline', () => !mm.isOnline('mx'));
+  const t0 = Date.now();
+  await mm.watchOffline(t0, unreachable);
+  await mm.watchOffline(t0 + 29 * 60_000, unreachable);
+  assert.equal(alerts.length, 0, 'not before 30 min');
+  await mm.watchOffline(t0 + 31 * 60_000, unreachable);
+  assert.equal(alerts.length, 1, 'with no work waiting on it');
+  assert.equal(alerts[0].title, 'mx offline for 31 min: its daemon was stuck');
+  assert.match(alerts[0].text, /stuck since 2026-12-05T23:34:40\.000Z, with daemon process\(es\) its supervisor could not end still running \(pid 16100\)\. A daemon process would not end: this is not sleep or the network\./);
+  assert.doesNotMatch(alerts[0].text, /asleep|Ask nobody/);
+  await mm.watchOffline(t0 + 300 * 60_000, unreachable);
+  assert.equal(alerts.length, 1, 'once per outage');
+});
+
+test('machine: one offline with only a daemon left behind beside a working one, and no work waiting, is not alerted as stuck (w8521)', async (t) => {
+  const { store, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  fastReconnect(t);
+  const alerts: { title: string; text: string }[] = [];
+  mm.offlineAlert = (_id, title, text) => alerts.push({ title, text });
+  mm.report = () => {};
+  const unreachable = async () => false;
+  const d = daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info);
+  (mm as unknown as { onMessage(id: string, msg: unknown): void }).onMessage('mx', { type: 'self_reboot', selfReboot: { mode: 'live', eligible: false, why: 'not opted in', abandoned: [{ pid: 16100, since: '2026-12-05T23:34:55.000Z', why: 'it said it ends and did not exit' }] } });
+  d.shutdown();
+  await until('offline', () => !mm.isOnline('mx'));
+  const t0 = Date.now();
+  await mm.watchOffline(t0, unreachable);
+  await mm.watchOffline(t0 + 31 * 60_000, unreachable);
+  assert.equal(alerts.length, 0, 'told when it was left behind; offline with nothing waiting is the ordinary case');
+});
+
+test('w8913: a project cell installs no daemon of its own (the Wingman cell re-pointed BEAST\'s FFFactoryDaemon task, 2026-12-10)', async (t) => {
+  const tmp = tmpDir('ffsb-celldeploy-', t);
+  const cfg = { dataDir: tmp, limits: { maxSessions: 6 }, repo: { url: 'x' }, worker: { effort: 'high' }, cellMode: { project: 'wingman', hubPeer: 'loopback', secretFile: path.join(tmp, 's') } } as unknown as Config;
+  const store = new Store(tmp);
+  // The record the Wingman cell's add_machine made of its own host: local, not a worker root install, never connected.
+  store.putMachine({ id: 'beast', host: 'localhost', local: true, purpose: 'unused', status: 'error', online: false, repoPath: 'F:\r', home: 'C:\Users\rydin', portalUrl: 'http://127.0.0.1:8894', sessionIds: [], createdAt: '' } as never);
+  const mm = new MachineManager(cfg, store, new SessionManager(cfg, store));
+  const reports: string[] = [];
+  mm.report = (text) => reports.push(text);
+  for (const local of [true, false]) {
+    assert.throws(() => mm.deployMachine({ id: 'beast', local }), /cell of the project "wingman": it installs no daemon on beast itself.*PUT \/api\/admin\/projects\/wingman\/machines\/beast/);
+    assert.throws(() => mm.deployMachine({ id: 'm3', local }), /installs no daemon on m3 itself/);
+  }
+  // A record a worker installer fills is still made, and nothing is installed by it.
+  assert.equal(mm.deployMachine({ id: 'm7', workerInstall: true, portalUrl: 'https://hub.example.ts.net' }).id, 'm7');
+  // The offline watch, which redeployed it every 30 minutes, leaves it alone and says nothing of a failed redeploy.
+  const t0 = Date.now();
+  for (const at of [t0, t0 + 2 * 60_000, t0 + 32 * 60_000, t0 + 62 * 60_000]) assert.deepEqual(await mm.watchOffline(at, async () => true), []);
+  assert.deepEqual(reports.filter((r) => /redeploy/.test(r)), []);
+});
+
+test('w8913: on the hub a local add_machine is not refused by the cell rule', () => {
+  const tmp = tmpDir('ffsb-hubdeploy-');
+  const cfg = { dataDir: tmp, limits: { maxSessions: 6 }, repo: { url: 'x' }, worker: { effort: 'high' } } as unknown as Config;
+  const store = new Store(tmp);
+  const mm = new MachineManager(cfg, store, new SessionManager(cfg, store));
+  assert.equal(mm.cellDeployRefusal('beast'), undefined);
 });

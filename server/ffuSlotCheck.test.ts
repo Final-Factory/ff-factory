@@ -172,7 +172,9 @@ test('w5240: an idle sandbox\'s superseded Burst player builds are DELETE, the n
   const rows = (await planFolders(f, { slots: ctx(), sizes: 'none' })).filter((r) => r.kind === 'sandbox-library');
   assert.ok(rows.length >= 2 && rows.every((r) => r.verdict === 'delete'));
   assert.ok(!rows.some((r) => r.path.includes(hashes[3]!)));
-  assert.equal((await at(`Library/BurstCache/Windows-Intel/${hashes[0]}.dll`, f, [`bash in ${sb}`])).verdict, 'keep');
+  // w9081: a Unity process naming the sandbox keeps it; a command line that merely names its path does not.
+  assert.equal((await at(`Library/BurstCache/Windows-Intel/${hashes[0]}.dll`, f, [`Unity.exe -batchmode -projectPath ${sb}`])).verdict, 'keep');
+  assert.equal((await at(`Library/BurstCache/Windows-Intel/${hashes[0]}.dll`, f, [`bash in ${sb}`])).verdict, 'delete');
   assert.equal((await at(`Library/BurstCache/Windows-Intel/${hashes[0]}.dll`, { ...f, live: ['wk1'], owners: { wk1: { sandbox: 'slot1', requests: ['w1'] } } as never })).verdict, 'keep');
   fs.mkdirSync(path.join(sb, 'Temp'));
   fs.writeFileSync(path.join(sb, 'Temp', 'UnityLockfile'), '');

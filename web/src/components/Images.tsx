@@ -1,3 +1,4 @@
+import { at } from '../base';
 import { useEffect, useMemo, useState } from 'react';
 import { isVideoPath, mentionedPaths } from '../../../shared/imagePaths';
 import type { ImageFile, ImageRef } from '../../../shared/types';
@@ -9,14 +10,14 @@ import { Icon } from './ui';
 /** Where an image file lives, for /api/image: a session's, sandbox's or machine's folders. */
 export type ImagePlace = { session: string } | { sandbox: string } | { machine: string };
 
-export const uploadUrl = (sessionId: string, ref: ImageRef) => `/api/uploads/${encodeURIComponent(sessionId)}/${encodeURIComponent(ref.id)}`;
-export const fileUrl = (place: ImagePlace, path: string) => `/api/image?${new URLSearchParams({ ...place, path })}`;
+export const uploadUrl = (sessionId: string, ref: ImageRef) => at(`/api/uploads/${encodeURIComponent(sessionId)}/${encodeURIComponent(ref.id)}`);
+export const fileUrl = (place: ImagePlace, path: string) => at(`/api/image?${new URLSearchParams({ ...place, path })}`);
 export const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
 export { isVideoPath, mentionedPaths };
 /** "#t=0.1" makes Safari (iPad) and Chrome paint the first frame as the poster before playing. */
 export const posterSrc = (src: string) => `${src}#t=0.1`;
 /** A video's web preview (w1248): a review clip at most 1920 px, CRF 28, its index first; the server sends the original for anything else. */
-export const previewSrc = (src: string) => (src.startsWith('/api/image?') ? `${src}&preview=1` : src);
+export const previewSrc = (src: string) => (src.startsWith(at('/api/image?')) ? `${src}&preview=1` : src);
 
 /**
  * A video player on the clip's web preview, which starts at once and streams. On an error it plays the original once

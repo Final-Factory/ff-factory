@@ -100,6 +100,8 @@ export interface BugThreadDeps {
   fixPrs?: () => Promise<FixPr[] | undefined>;
   /** FFBox's conversations as its connector reported them (server/providers.ts). */
   conversations?: () => ProviderConversation[];
+  /** w9226: record each judge turn's real Claude usage in SpendStore. */
+  onSpend?: (usd: number, models: Record<string, { in: number; out: number; cr: number; cw: number; usd: number }>, login: string, account?: string) => void;
   now?: () => number;
   log?: (line: string) => void;
 }
@@ -190,10 +192,13 @@ export function parseVerdict(out: unknown): AckVerdict {
 export function sdkJudge(
   cfg: Pick<Config, 'dataDir' | 'claudeExecutable'>,
   model: () => string,
-  envFor: (login: string) => Record<string, string | undefined> = (login) => poolRunEnv({ role: 'orchestrator', personId: login }).env,
+  envFor?: (login: string) => Record<string, string | undefined>,
+  /** w8920: each turn's cost and usage, for scripts/ownerAckEval.ts's spend report (scripts/evalSpend.ts) and w9226 SpendStore. */
+  spent?: (usd: number, usage: Record<string, number> | undefined, model: string, modelUsage?: Record<string, { inputTokens?: number; outputTokens?: number; cacheReadInputTokens?: number; cacheCreationInputTokens?: number; costUSD?: number }>, login?: string, account?: string) => void | Promise<void>,
 ): AckJudge {
   return async (input, login) => {
-    const env = envFor(login);
+    let account: string | undefined;
+    const env = envFor ? envFor(login) : (() => { const r = poolRunEnv({ role: 'orchestrator', personId: login }); account = r.account; return r.env; })();
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 120_000);
     timer.unref();
@@ -217,6 +222,7 @@ export function sdkJudge(
       });
       for await (const m of q) {
         if (m.type !== 'result') continue;
+        await spent?.(m.total_cost_usd ?? 0, m.usage as unknown as Record<string, number> | undefined, model(), m.modelUsage as never, login, account);
         if (m.subtype !== 'success') throw new Error(`the judge's turn ended ${m.subtype}`);
         return parseVerdict(m.result);
       }
@@ -534,7 +540,17 @@ export class BugThreadWatch {
       // no starter readable: the title still makes a report
     }
     const r = parseBugThread(t, starter, { guildId: dc.guildId, channel: `#${t.channel.replace(/_/g, '-')}` });
-    const judge = this.d.judge ?? sdkJudge(this.d.cfg, () => this.settings.judgeModel);
+    const judge =
+      this.d.judge ??
+      sdkJudge(this.d.cfg, () => this.settings.judgeModel, undefined, (usd, _u, _m, modelUsage, login, account) => {
+        if (!this.d.onSpend) return;
+        const models: Record<string, { in: number; out: number; cr: number; cw: number; usd: number }> = {};
+        for (const [k, u] of Object.entries(modelUsage ?? {})) {
+          if (!u) continue;
+          models[k] = { in: u.inputTokens ?? 0, out: u.outputTokens ?? 0, cr: u.cacheReadInputTokens ?? 0, cw: u.cacheCreationInputTokens ?? 0, usd: u.costUSD ?? 0 };
+        }
+        this.d.onSpend(usd, models, login ?? 'unknown', account);
+      });
     const verdict = await judge(
       {
         title: r.title,

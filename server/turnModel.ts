@@ -6,8 +6,8 @@
 import type { Config } from './config.ts';
 import type { SessionInfo } from '../shared/types.ts';
 
-/** The routine model by default (lothsahn, w1158: "use sonnet"). config orchestrator.routineModel "off" keeps every turn on the coordinator's own. */
-export const ROUTINE_MODEL_DEFAULT = 'claude-sonnet-5-5';
+/** The routine model by default (lothsahn, w1158: "use sonnet"; w10137: alias, no hardcoded version id). config orchestrator.routineModel "off" keeps every turn on the coordinator's own. */
+export const ROUTINE_MODEL_DEFAULT = 'sonnet';
 
 /**
  * How long after a turn on the coordinator's own model its routine turns stay on it (config
@@ -60,18 +60,29 @@ export class TurnModels {
   private readonly cfg: () => Pick<Config, 'orchestrator'>;
   private readonly now: () => number;
 
-  constructor(cfg: () => Pick<Config, 'orchestrator'>, now: () => number = Date.now) {
+  /** w8628: the model a coordinator's person forced (Settings, "Claude pool" > "Default model"), or undefined for Auto. */
+  private readonly forcedOf: (info: Pick<SessionInfo, 'id' | 'kind' | 'orchestratorRole' | 'requestedBy'>) => string | undefined;
+
+  constructor(cfg: () => Pick<Config, 'orchestrator'>, now: () => number = Date.now, forcedOf: (info: Pick<SessionInfo, 'id' | 'kind' | 'orchestratorRole' | 'requestedBy'>) => string | undefined = () => undefined) {
     this.cfg = cfg;
     this.now = now;
+    this.forcedOf = forcedOf;
   }
 
   /**
    * The model for the message being sent, or undefined to leave the session's model as it is. `opens`: it starts a turn
    * (a message joining a running turn changes nothing, except a person's, which moves the rest of the turn to the own model).
    */
-  pick(info: Pick<SessionInfo, 'id' | 'kind' | 'orchestratorRole'>, from: 'human' | 'orchestrator' | 'system', text: string, opens: boolean): { model: string; kind: TurnKind } | undefined {
+  pick(info: Pick<SessionInfo, 'id' | 'kind' | 'orchestratorRole' | 'requestedBy'>, from: 'human' | 'orchestrator' | 'system', text: string, opens: boolean): { model: string; kind: TurnKind } | undefined {
     if (info.kind !== 'orchestrator') return undefined;
     const cfg = this.cfg();
+    // w8628: a person who picked a default model has every turn of their orchestrator on it, routine ones included ("Fable,
+    // Opus or Sonnet forces that model"); Auto (undefined) keeps the routine and own models below.
+    const forced = this.forcedOf(info);
+    if (forced) {
+      const kind = turnKind(info.orchestratorRole === 'dispatcher' ? 'dispatcher' : 'personal', from, text);
+      return opens || kind === 'person' ? { model: forced, kind } : undefined;
+    }
     // Its own model is the config's (every coordinator is created on it): info.model follows the live process (its init
     // message), so after a routine turn it names the routine model.
     const own = cfg.orchestrator.model;

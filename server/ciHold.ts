@@ -13,6 +13,28 @@
 import type { CiHold, WorkBlocker } from '../shared/types.ts';
 import type { PrState } from './blockerWatch.ts';
 import { CI_RERUN_WAIT_MS } from '../shared/blockers.ts';
+import { repoTrunkName, trunkHoldClears, trunkHoldLine, trunkHoldTold, trunkLiftText } from './trunkHold.ts';
+import { repoCi } from './repoCi.ts';
+
+/**
+ * w9701: a hold that waits for the trunk, not for pull requests: FF Factory's own while the trunk does not build
+ * ('trunk-red'), or an operator's mass merge. Its held requests are woken once when it clears, to merge the trunk and push.
+ */
+export function waitsForTrunk(h: Pick<CiHold, 'kind'>): boolean {
+  return h.kind === 'trunk-red' || h.kind === 'mass-merge';
+}
+
+/** w9701: the trunk branch of a hold's repo ("main", "master"). */
+export function trunkOf(h: Pick<CiHold, 'repo'>): string {
+  return repoCi(h.repo)?.trunk ?? repoTrunkName(h);
+}
+
+/** What a held wait waits for, in a line: "PRs #1, #2 merging", "main building again", "the mass merge of …". */
+export function holdWaitsFor(h: CiHold): string {
+  if (h.kind === 'trunk-red') return `${trunkOf(h)} of ${h.repo} building again`;
+  if (h.kind === 'mass-merge') return `the mass merge of ${h.repo} to end with ${trunkOf(h)} green`;
+  return `${prList(h.prs)} merging`;
+}
 
 /** The gap between two held requests getting their CI wait back, so their fall-back re-runs do not all start at once. */
 export const CI_HOLD_STAGGER_MS = 60_000;
@@ -68,6 +90,8 @@ export function holdRefs(h: CiHold): string[] {
  * its request closed, or past CI_HOLD_MAX_MS.
  */
 export function ciHoldClears(h: CiHold, f: { now: number; holderOpen: boolean; pr: (ref: string) => PrState | undefined }): string | undefined {
+  // w9701: a trunk hold clears on the trunk (server/trunkWatch.ts reads it); here only by its request closing or lapsing.
+  if (waitsForTrunk(h)) return trunkHoldClears(h, { now: f.now }, f.holderOpen);
   if (!f.holderOpen) return 'the request it was set on closed';
   const age = f.now - (Date.parse(h.at) || f.now);
   if (age >= CI_HOLD_MAX_MS) return `it lapsed after ${Math.round(age / 3600_000)} h with ${prList(h.prs)} not all merged`;
@@ -79,12 +103,14 @@ export function ciHoldClears(h: CiHold, f: { now: number; holderOpen: boolean; p
 
 /** One line for a hold: id, what, who and why, and whether it cleared. */
 export function ciHoldLine(h: CiHold): string {
+  if (waitsForTrunk(h)) return trunkHoldLine(h);
   const state = h.cleared ? `cleared ${h.cleared.at.slice(0, 16).replace('T', ' ')}Z: ${h.cleared.why}` : 'holding';
   return `${h.id}: PR CI on ${h.repo} waits for ${prList(h.prs)} merging; set by ${h.by} at ${h.at.slice(0, 16).replace('T', ' ')}Z ("${h.why}"); ${state}`;
 }
 
 /** What a worker in a turn is told once when a hold sets its CI wait aside. */
 export function ciHoldTold(h: CiHold, request: string, refs: readonly string[]): string {
+  if (waitsForTrunk(h)) return trunkHoldTold(h, request, refs, trunkOf(h));
   return (
     `[CI hold] ${h.by} holds PR CI on ${h.repo} until ${prList(h.prs)} merge (${h.id}: "${h.why}"). ${request}'s wait on CI on ${refs.join(', ')} now waits for that instead, and its runs may be cancelled meanwhile on purpose. ` +
     `Do not re-run, re-push or dispatch its CI. Finish what you are doing and end your turn with your still-open line: FF Factory gives the CI wait back when the hold clears and wakes you once, when its re-run finishes, or after ${CI_RERUN_WAIT_MS / 60_000} minutes with no re-run so you re-run it yourself, once.`
@@ -93,6 +119,7 @@ export function ciHoldTold(h: CiHold, request: string, refs: readonly string[]):
 
 /** The line the given-back wait carries (afterHold.text): what the hold was and why it ended. */
 export function afterHoldText(h: CiHold): string {
+  if (waitsForTrunk(h)) return trunkLiftText(h, trunkOf(h));
   return `PR CI on ${h.repo} was held for ${prList(h.prs)} by ${h.by} (${h.id}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"), and the hold cleared: ${h.cleared?.why ?? 'it was lifted'}`;
 }
 
@@ -103,6 +130,8 @@ export function holderOf(h: Pick<CiHold, 'id'>): string {
 
 /** The hint a worker woken for cancelled runs gets while a hold holds its repo (a request that also waited on other things). */
 export function heldNote(h: CiHold): string {
+  if (waitsForTrunk(h))
+    return ` Its runs were cancelled, not failed, and on purpose: PR CI on ${h.repo} is held for ${holdWaitsFor(h)} (${h.id}, ${h.by}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"). Do not re-run, re-push, merge ${trunkOf(h)} again or dispatch its CI now: block on its CI again (blocked_on), and FF Factory holds that wait until the hold clears, then wakes you once to merge ${trunkOf(h)} and push (\`ff-pr push --merge-base\`).`;
   return ` Its runs were cancelled, not failed, and on purpose (if its log says a job hit its time limit, it hung: that is yours to fix): ${h.by} holds PR CI on ${h.repo} until ${prList(h.prs)} merge (${h.id}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"). Do not re-run, re-push or dispatch its CI now: block on its CI again (blocked_on), and FF Factory holds that wait until the hold clears and then gives it back.`;
 }
 
@@ -112,6 +141,8 @@ export function heldNote(h: CiHold): string {
  * again: it waits for the hold's pull requests instead, then re-runs once.
  */
 export function crossHoldNote(h: CiHold): string {
+  if (waitsForTrunk(h))
+    return ` Its runs were cancelled, not failed, and on purpose: PR CI on ${h.repo} is held for ${holdWaitsFor(h)} (${h.id}, ${h.by}). Do not re-run, re-push or dispatch its CI now. Your cancelled CI is in more than one repository, so no hold can park it: set a check-in (wake_me) of 30 minutes and end your turn; then merge ${trunkOf(h)} and push (\`ff-pr push --merge-base\`) if ${trunkOf(h)} builds again, or set another.`;
   return ` Its runs were cancelled, not failed, and on purpose (if its log says a job hit its time limit, it hung: that is yours to fix): ${h.by} holds PR CI on ${h.repo} until ${prList(h.prs)} merge (${h.id}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"). Do not re-run, re-push or dispatch its CI now. Your cancelled CI is in more than one repository, so no hold can park it: block on ${holdRefs(h).join(', ')} merging instead (blocked_on prs), then re-run its cancelled runs once (if one still shows in progress, wait for it to end first: gh run watch <run>) and block on its CI again.`;
 }
 

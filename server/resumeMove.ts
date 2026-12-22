@@ -127,7 +127,7 @@ export interface MoveFacts {
    */
   away?: string;
   /**
-   * w8420: its computer takes no build or test work (NO_BUILD_WORK), with why. Its build work is never resumed there, so a
+   * w8420, w8509: its computer's work settings bar this worker's own work (agents.ts workBarOfWorker), with why. Its build work is never resumed there, so a
    * branch nobody knows (a light folder's) does not keep it there: a fresh session elsewhere reads the request again, and the
    * light folder, kept while it holds unpushed commits, stays on that computer.
    */

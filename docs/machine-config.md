@@ -410,7 +410,7 @@ and each portal setting that is not sizing, per OS. This stage only warns and ch
 
 | Kind | What | Why it may differ |
 |---|---|---|
-| Sizing | agents, editors, sandboxes, disk thresholds, a cache trim's kept builds | hardware (w6603) |
+| Sizing | agents, editors, sandboxes, disk thresholds, a cache trim's kept builds, `rustBuildJobs` (w5768, docs/worker-caps.md: a cap on parallel rustc and linker jobs, set on biscuit only) | hardware (w6603) |
 | Hardware | sandbox drive: Dev Drive V: on LothDesktop and LothLaptop, ReFS F: on BEAST | the disks each computer has (w6603) |
 | OS | the fences (`workerFence` seatbelt on macOS, `workerIntegrity` low on Windows, `writeLock` on Linux); every key in `OS_KEYS` | each acts on one OS only |
 | Role | `winCiFirst` (acts on LothDesktop only, `WIN_CI_FIRST`); `runnerPriority` (never enforced on BEAST) | the machine's job, not its OS |
@@ -497,6 +497,7 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
 | slotClaudeHome | on | unset, off, warn | |
 | workerSsh | refuse | unset, off | |
 | workerIntegrityLockGameData (Windows) | true | unset, false | |
+| ffuSlotLease (w8630) | on | unset, off (`start`, w5616 stage 3, is left as it is) | |
 | machineConfig | enforce | anything but enforce (unless `--machine-config` is given) | |
 
 - The heal only raises a value from the list. A value it does not know is left alone and stays on the warning line.
@@ -567,10 +568,15 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
   kept in daemon.json (`machineStandard`) and the file, so later updates only warn. `heal` turns it back on. One healed
   switch is turned off with its own flag, and stays off as above. Every healed switch has one, on every route:
   `shared_lock`, `store_lock`, `runner_place`, `update_lock`, `runner_env_heal`, `worker_isolation`, `slot_claude_home`,
-  `worker_ssh`, `host_restage`, `integrity_lock_game_data` and `transcript_labels` (both Windows) on the ops worker;
+  `worker_ssh`, `host_restage`, `ffu_slot_lease` (w8630), `integrity_lock_game_data` and `transcript_labels` (both Windows) on the ops worker;
   install.ps1, install.sh and worker.ts take the same (docs/ops-worker.md). Below-normal priority's way back is the
   portal's own: `add_machine` with `unity_below_normal` false, which the portal writes into the file; slot repos' is
   `slot_repos off` (or `new`) the same way, and a slot-repo sandbox goes back to a worktree by deleting and recreating it.
+- `ffuCacheShare` (w8814/w9593, `ffu_cache_share`, `--ffu-cache-share`, `-FfuCacheShare`) is not in the heal and has no standard other
+  than its default, `off`. With `cargo` (w9593), the ffu slots share one cargo home (`<root>/cache/ffu-shared/cargo`) while keeping
+  each slot's target warm on release and the existing sccache store. With `on` (w8814), they also share one sccache store
+  (`<root>/cache/ffu-shared/sccache`, capped, no `SCCACHE_BASEDIRS`), and a released slot's target folder is deleted. No install or
+  update turns either on by itself.
 - The code: `machineStandardBefore` in `scripts/worker/worker.ts` (both the install and the update call it), and
   `HEAL`, `healKeep` and `healToStandard` in `shared/machineStandard.ts`. Its tests: `machine/machineStandardHeal.test.ts`.
 

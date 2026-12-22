@@ -1,0 +1,5 @@
+- The Intake tab says what each source does in one plain line; its settings fold under Details, and its on/off states are a dot and words, not chips that looked like the switches beside them (w8984).
+- FFBox's page, while it is not connected, says how many of its 3 steps are left; each step is one line, with its commands under Details (w8984).
+- Max's activity rows share one layout: a failed post says so in a red chip and red words, and messages are in the body font (w8984).
+- The Spend tab names models as the header does ("Opus 5.5"), counts in words ("1 session", not "session(s)"), and folds "How is this counted?" (w8984).
+- A model chip no longer says "(configured)"; its hover still does (w8984).

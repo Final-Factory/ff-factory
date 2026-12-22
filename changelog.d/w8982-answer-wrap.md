@@ -1,0 +1,1 @@
+- An answer on a waiting card now breaks at the edge of its button on a phone. Before, it broke about a quarter short of the edge (w8982).

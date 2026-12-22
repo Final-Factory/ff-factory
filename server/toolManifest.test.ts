@@ -23,13 +23,13 @@ const M = TOOL_MANIFEST as Record<string, ToolEntry>;
  */
 const BEFORE: Record<AgentKind, string[]> = {
   dispatcher:
-    'ci_hold add_machine agent_transcript hold_machine approve_delegation attach_review_file build_plan cancel_timer cleanup_log disk_usage compact_conversation delete_memory restore_memory convert_machine create_sandbox create_standing_agent decide_work delete_sandbox delete_standing_agent ffbox_activity host_recovery interrupt_agent list_branches list_delegation_requests list_machines list_sandboxes list_standing_agents list_timers list_work machine_cleanup machine_daemon max_activity message_agent pause_standing_agent read_rules reject_delegation relocate_machines remove_machine republish_public request_app_update resume_standing_agent run_standing_agent_now search_transcripts send_to_ffbox set_agent_title set_app_config set_ffbox_config set_machine_label set_timer spend_report start_agent stop_agent stop_standing_agent_run switch_branch system_status unity update_standing_agent update_timer wake_me list_reports read_report test_history'.split(' '),
+    'ci_hold add_machine agent_transcript hold_machine machine_settings ci_runners approve_delegation attach_review_file build_plan cancel_timer cleanup_log disk_usage compact_conversation delete_memory restore_memory convert_machine create_sandbox create_standing_agent decide_work delete_sandbox rename_sandbox delete_standing_agent ffbox_activity host_recovery interrupt_agent list_branches list_delegation_requests list_machines list_sandboxes list_standing_agents list_timers list_work machine_cleanup machine_daemon max_activity message_agent pause_standing_agent read_rules reject_delegation relocate_machines remove_machine republish_public request_app_update resume_standing_agent run_standing_agent_now search_transcripts send_to_ffbox set_agent_title set_app_config set_ffbox_config set_machine_label set_timer spend_report start_agent stop_agent stop_standing_agent_run switch_branch system_status unity update_standing_agent update_timer wake_me list_reports read_report test_history'.split(' '),
   personal:
-    'agent_transcript disk_usage approve_delegation ask_person close_bug_threads open_bug_threads attach_review_file cancel_timer close_question compact_conversation delete_memory restore_memory conditional_decisions grant_bench_turn clear_crash_hold ci_hold stop_bench_ticket ffbox_activity list_branches list_delegation_requests list_machines list_sandboxes list_standing_agents list_timers list_work max_activity message_agent message_person ops_worker post_as_max read_rules reply_to_ffbox request_work file_follow_ups record_decline search_transcripts set_app_config set_ffbox_config set_heartbeat set_pool set_timer spend_report system_status update_timer update_work wake_me list_reports read_report test_history'.split(' '),
+    'clear_token_mark agent_transcript disk_usage machine_settings ci_runners approve_delegation ask_person other_chat_asks close_bug_threads open_bug_threads attach_review_file cancel_timer close_question compact_conversation delete_memory restore_memory conditional_decisions grant_bench_turn clear_crash_hold ci_hold stop_bench_ticket portal_action ask_project route_to_project ffbox_activity list_branches list_delegation_requests list_machines list_sandboxes list_standing_agents list_timers list_work max_activity message_agent message_person ops_worker post_as_max read_rules reply_to_ffbox request_work file_follow_ups record_decline search_transcripts set_app_config set_ffbox_config set_heartbeat set_pool set_default_model set_timer spend_report system_status update_timer update_work wake_me list_reports read_report test_history'.split(' '),
   remote:
-    'add_machine agent_transcript approve_delegation ask_orchestrator attach_review_file cancel_timer cleanup_log disk_usage convert_machine create_sandbox create_standing_agent delete_sandbox delete_standing_agent ffbox_activity host_recovery interrupt_agent list_branches list_delegation_requests list_machines list_sandboxes list_standing_agents list_timers list_work machine_cleanup machine_daemon max_activity message_agent orchestrator_attach orchestrator_inbox orchestrator_send orchestrator_transcript pause_standing_agent read_rules reject_delegation relocate_machines remove_machine republish_public request_app_update resume_standing_agent run_standing_agent_now search_transcripts set_agent_title set_app_config set_heartbeat set_pool set_machine_label set_timer spend_report start_agent stop_agent stop_standing_agent_run switch_branch system_status unity update_standing_agent update_timer wake_me list_reports read_report test_history'.split(' '),
+    'add_machine agent_transcript approve_delegation ask_orchestrator attach_review_file cancel_timer cleanup_log disk_usage convert_machine create_sandbox create_standing_agent delete_sandbox rename_sandbox delete_standing_agent ffbox_activity host_recovery interrupt_agent list_branches list_delegation_requests list_machines list_sandboxes list_standing_agents list_timers list_work machine_cleanup machine_daemon max_activity message_agent orchestrator_attach orchestrator_inbox orchestrator_send orchestrator_transcript pause_standing_agent read_rules reject_delegation relocate_machines remove_machine republish_public request_app_update resume_standing_agent run_standing_agent_now search_transcripts set_agent_title set_app_config set_heartbeat set_pool set_default_model set_machine_label set_timer spend_report start_agent stop_agent stop_standing_agent_run switch_branch system_status unity update_standing_agent update_timer wake_me list_reports read_report test_history'.split(' '),
   ops: 'cancel_timer disk_usage list_machines list_sandboxes list_timers set_timer system_status update_timer wake_me'.split(' '),
-  worker: 'agent_transcript blocked_on build_plan cancel_wake fetch_attachment fetch_discord_thread_files fetch_review fetch_ffbox_history fetch_ffbox_report fetch_ffbox_symbols fetch_lab_fixture file_ffbox_symbols file_report hand_up_requests list_ffbox_files list_reports live_view machine_cleanup message_pair portal_logs post_as_max publish_attachment publish_review read_report read_rules read_work request_pair search_transcripts spend_export steam_upload switch_branch test_history timed_place timed_run unity waiting_on_person wake_me work_timing'.split(' '),
+  worker: 'agent_transcript blocked_on build_plan cancel_wake fetch_attachment fetch_discord_thread_files fetch_review fetch_ffbox_history firewall_remove_gone fetch_ffbox_report fetch_ffbox_symbols fetch_lab_fixture file_ffbox_symbols file_report hand_up_requests list_ffbox_files list_reports live_view machine_cleanup message_pair portal_logs post_as_max publish_attachment publish_review read_report read_rules read_work request_pair search_transcripts spend_export steam_upload switch_branch test_history timed_place timed_run unity waiting_on_person wake_me work_timing'.split(' '),
   standing: ['my_delegations', 'request_delegation'],
 };
 
@@ -89,7 +89,7 @@ test('w1163: each kind still has every tool it had before the manifest, and only
     // The gates stay: the dispatcher's user-asked tools still take the work_id their guard reads, a person's own tools stay theirs.
     const disp = agents.orchestratorBelt(kinds.find(([n]) => n === 'dispatcher')![1]);
     for (const t of disp.filter((x) => USER_ASKED_TOOLS.has(x.name))) assert.ok('work_id' in t.schema, `${t.name}: still gated on who asked (work_id)`);
-    for (const t of ['request_work', 'update_work', 'conditional_decisions', 'grant_bench_turn', 'stop_bench_ticket', 'message_person', 'reply_to_ffbox', 'ops_worker', 'set_heartbeat']) assert.ok(!b.names.dispatcher.includes(t), `the dispatcher has no ${t}`);
+    for (const t of ['request_work', 'update_work', 'conditional_decisions', 'grant_bench_turn', 'stop_bench_ticket', 'portal_action', 'ask_project', 'route_to_project', 'message_person', 'reply_to_ffbox', 'ops_worker', 'set_heartbeat']) assert.ok(!b.names.dispatcher.includes(t), `the dispatcher has no ${t}`);
     for (const t of ['decide_work', 'send_to_ffbox', 'compact_conversation', 'delete_memory', 'restore_memory']) assert.ok(!b.names.remote.includes(t), `an /mcp key has no ${t}`);
   });
 });
@@ -130,5 +130,47 @@ test('w1163: the dispatcher and a person\'s orchestrator say how to load a defer
       const prompt = (agents.orchestratorOptions(info) as { systemPrompt: { append: string } }).systemPrompt.append;
       assert.ok(prompt.includes(deferredToolsLine(kind === 'dispatcher' ? 'dispatcher' : 'personal')), kind);
     }
+  });
+});
+
+test('w9197: orchestrator MCP schemas enforce and document the five limits up front', async () => {
+  const { z } = await import('zod');
+  await withCoordinators((agents, kinds) => {
+    const info = (k: string) => kinds.find(([name]) => name.startsWith(k))![1];
+    const personalBelt = agents.orchestratorBelt(info('owner (Ben)'));
+    const dispatcherBelt = agents.orchestratorBelt(info('dispatcher'));
+
+    // 1. message_agent hides dispatcher-only fields from personal orchestrators and marks them "Dispatcher only" for the dispatcher.
+    const pMsg = personalBelt.find((t) => t.name === 'message_agent')!;
+    for (const f of ['work_id', 'title', 'session', 'session_reason', 'for_user', 'override_gate']) assert.ok(!(f in pMsg.schema), `personal message_agent omits ${f}`);
+    assert.match(pMsg.description, /\[about wNNN\]/);
+    const dMsg = dispatcherBelt.find((t) => t.name === 'message_agent')!;
+    for (const f of ['work_id', 'title', 'session', 'session_reason']) {
+      assert.ok(f in dMsg.schema, `dispatcher message_agent has ${f}`);
+      assert.match((dMsg.schema[f] as { description?: string }).description ?? '', /^Dispatcher only/);
+    }
+
+    // 2. set_timer enforces every_minutes max 10080 and supports monthly { day, time }.
+    const pTimer = personalBelt.find((t) => t.name === 'set_timer')!;
+    const timerSchema = z.object(pTimer.schema);
+    assert.equal(timerSchema.safeParse({ title: 'x', note: 'y', schedule: { every_minutes: 10080 } }).success, true);
+    assert.equal(timerSchema.safeParse({ title: 'x', note: 'y', schedule: { every_minutes: 10081 } }).success, false);
+    assert.equal(timerSchema.safeParse({ title: 'x', note: 'y', schedule: { every_minutes: 43200 } }).success, false);
+    assert.equal(timerSchema.safeParse({ title: 'x', note: 'y', schedule: { monthly: { day: 1, time: '09:00' }, tz: 'America/New_York' } }).success, true);
+    assert.equal(timerSchema.safeParse({ title: 'x', note: 'y', schedule: { monthly: { day: 32, time: '09:00' } } }).success, false);
+    assert.match(pTimer.description, /10080/);
+    assert.match(pTimer.description, /monthly/);
+
+    // 3 & 4. update_work documents multi-worker note routing and accepts answers_question 1..6 or "all".
+    const pUpdate = personalBelt.find((t) => t.name === 'update_work')!;
+    const updateSchema = z.object(pUpdate.schema);
+    assert.match((pUpdate.schema.note as { description?: string }).description ?? '', /more than one worker/);
+    assert.equal(updateSchema.safeParse({ id: 'w1', note: 'yes', answers_question: 2 }).success, true);
+    assert.equal(updateSchema.safeParse({ id: 'w1', note: 'yes', answers_question: 'all' }).success, true);
+    assert.equal(updateSchema.safeParse({ id: 'w1', note: 'yes', answers_question: 'other' }).success, false);
+
+    // 5. close_question documents that direct replies close [for you] automatically.
+    const pClose = personalBelt.find((t) => t.name === 'close_question')!;
+    assert.match(pClose.description, /closes it by itself/);
   });
 });

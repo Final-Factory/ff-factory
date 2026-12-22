@@ -4,13 +4,17 @@
 //
 //   node --import ./scripts/testEnv.ts scripts/ownerAckEval.ts [model]
 //
+// From a worker's shell, whose Claude login is a vault token the shell never sees (docs/vault.md), run it through the daemon on
+// that token instead (w8920, docs/evals.md): `ff-eval ownerAckEval [model]`.
+//
 // It exits 1 when any verdict differs from the fixture's.
 import os from 'node:os';
 import { sdkJudge } from '../server/bugThreads.ts';
 import { ACK_CASES } from '../server/bugThreads.fixtures.ts';
+import { evalSpent, evalTotal, tokensOf } from './evalSpend.ts';
 
 const model = process.argv[2] ?? 'haiku';
-const judge = sdkJudge({ dataDir: os.tmpdir() }, () => model, () => ({ ...process.env }));
+const judge = sdkJudge({ dataDir: os.tmpdir() }, () => model, () => ({ ...process.env }), (usd, u, m) => evalSpent(usd, tokensOf(u), m));
 let wrong = 0;
 for (const [i, c] of ACK_CASES.entries()) {
   const v = await judge({ title: c.title, report: c.report, earlier: [], owner: 'Ben', message: c.reply }, 'ben');
@@ -18,5 +22,5 @@ for (const [i, c] of ACK_CASES.entries()) {
   if (!ok) wrong++;
   console.log(`${ok ? 'ok  ' : 'WRONG'} ${i + 1}. ${c.ack ? 'ack ' : 'not '} "${c.reply}" -> ${v.acknowledged}: ${v.reason}`);
 }
-console.log(`${ACK_CASES.length - wrong}/${ACK_CASES.length} agree with the fixtures (${model})`);
+console.log(`${ACK_CASES.length - wrong}/${ACK_CASES.length} agree with the fixtures (${model}): $${evalTotal().toFixed(2)}`);
 process.exit(wrong ? 1 : 0);

@@ -16,6 +16,8 @@ import { GITHUB_ORG, GITHUB_REQUIRED_PERMISSIONS, GITHUB_REQUIRED_REPOS, GITHUB_
 import { ghRepoOf } from '../shared/githubAppRoute.ts';
 import type { GithubApps } from './githubApps.ts';
 import { noteGhCall } from './ghBudget.ts';
+import { throttledRun } from './ghThrottleHub.ts';
+import { fingerprintOf } from './vault.ts';
 
 /** The machine id machines.githubFromVault uses for the portal's own GitHub reads. */
 export const PORTAL_MACHINE = 'portal';
@@ -171,6 +173,30 @@ export class GithubTokens {
 
   usable = (fingerprint: string) => !this.unusable(fingerprint);
 
+  /**
+   * Whether `person`'s usable vault GitHub token can reach `repo` ("owner/name", case-insensitive) (w9511).
+   * False when `person` has no usable GitHub token (while the vault holds GitHub tokens) or the last probe saw
+   * `repo` as `not-selected` or `denied` (404/403 on GET /repos/{repo}). True when reachable, not yet probed, or
+   * the repo is outside the probed set (so an unprobed token or a transient network error never blocks a switch).
+   */
+  canReachRepo(person: string, repo: string): boolean {
+    const v = this.o.vault();
+    if (!v) return true;
+    const all = v.list().filter((e) => e.kind === 'github' && !e.disabled);
+    if (!all.length) return true;
+    const p = person.toLowerCase();
+    const order = (e: VaultEntryMeta) => `${e.owner?.toLowerCase() === p ? 0 : 1}${e.name}`;
+    const entry = all
+      .filter((e) => (e.share === 'anyone' || e.owner?.toLowerCase() === p) && this.usable(e.fingerprint))
+      .sort((a, b) => order(a).localeCompare(order(b)))[0];
+    if (!entry) return false;
+    const h = this.health.get(entry.fingerprint);
+    if (!h?.repos) return true;
+    const r = h.repos.find((x) => x.repo.toLowerCase() === repo.toLowerCase());
+    if (!r) return true;
+    return r.access.metadata !== 'not-selected' && r.access.metadata !== 'denied';
+  }
+
   /** A token was used for `what` (handed to a worker, a portal read). */
   noteUse(e: Pick<VaultEntryMeta, 'fingerprint' | 'name' | 'owner' | 'last4'>, what: string) {
     this.of(e).lastUse = { at: this.at(), what };
@@ -208,6 +234,21 @@ export class GithubTokens {
   }
 
   /**
+   * The account whose GitHub budget a token (by fingerprint, never its value) spends, for the throttle (w9813): its GitHub
+   * user once probed, so a person's tokens and the portal's login on the same account share one budget; else the token itself.
+   */
+  accountOf(fingerprint: string): string {
+    const h = this.health.get(fingerprint);
+    const id = h?.userId ?? h?.rateLimit?.userId;
+    if (id) return `github user ${id}`;
+    if (h?.login) {
+      const same = [...this.health.values()].find((o) => o.login?.toLowerCase() === h.login!.toLowerCase() && (o.userId ?? o.rateLimit?.userId));
+      return same ? `github user ${same.userId ?? same.rateLimit?.userId}` : `github ${h.login.toLowerCase()}`;
+    }
+    return fingerprint === PORTAL_LOGIN.fingerprint ? PORTAL_LOGIN.fingerprint : `token ${fingerprint.slice(0, 6)}`;
+  }
+
+  /**
    * The token a portal gh call for `person`'s work (no person: the system payer's) uses: theirs where
    * machines.githubFromVault has "portal" on and they have a usable one (else one shared with anyone); undefined means the
    * portal's own gh login. Never another person's own token.
@@ -225,8 +266,11 @@ export class GithubTokens {
   runner(person: string | undefined, what: string): Runner {
     const raw = this.o.run ?? runProc;
     // w3758: every call counted by caller (server/ghBudget.ts), so the log says who spends the budget.
+    // w9813: and every call on an account takes the fleet's throttle first (server/ghThrottleHub.ts), merges ahead of reads.
     const run: Runner = async (cmd, args, opts) => {
-      const r = await raw(cmd, args, opts);
+      const go = () => raw(cmd, args, opts);
+      const token = opts?.env?.GH_TOKEN;
+      const r = cmd === 'gh' ? await throttledRun(this.accountOf(token ? fingerprintOf(token) : PORTAL_LOGIN.fingerprint), args, what, go) : await go();
       if (cmd === 'gh') noteGhCall(what, args, r);
       return r;
     };
@@ -658,7 +702,7 @@ export function githubBannerText(h: GithubTokenHealth): string {
     : h.bad
       ? `Make a new token on github.com with the settings of docs/vault.md 13.2 and put it in the host's people/${h.owner ?? '<person>'}/github-token, then sudo fff-vm vault-sync`
       : `Edit the token on github.com (Settings, Developer settings, Fine-grained tokens): Repository access and Permissions. Its value stays, so nothing changes in the vault`;
-  return `${tokenName(h)}${h.login ? ` (GitHub ${h.login})` : ''} lacks: ${(h.problems ?? []).join('; ')}. ${fix}; the probe reads it again within 6 hours, or at once with Re-check now on Settings, Token vault. Not checked (they cannot be read without writing): ${GITHUB_UNPROBED}.`;
+  return `${tokenName(h)}${h.login ? ` (GitHub ${h.login})` : ''} lacks: ${(h.problems ?? []).join('; ')}. ${fix}; the probe reads it again within 6 hours, or at once with Re-check now in the portal's Settings (All projects), Token vault. Not checked (they cannot be read without writing): ${GITHUB_UNPROBED}.`;
 }
 
 const clockUtc = (iso: string) => `${iso.slice(11, 16)}Z`;
@@ -723,7 +767,8 @@ export function ghRunner(person: string | undefined, what: string): Runner {
   return current
     ? current.runner(person, what)
     : async (cmd, args, opts = {}) => {
-        const r = await runProc(cmd, args, { ...opts, env: { ...process.env, ...opts.env, GH_PROMPT_DISABLED: '1' } });
+        const go = () => runProc(cmd, args, { ...opts, env: { ...process.env, ...opts.env, GH_PROMPT_DISABLED: '1' } });
+        const r = cmd === 'gh' ? await throttledRun(PORTAL_LOGIN.fingerprint, args, what, go) : await go();
         if (cmd === 'gh') noteGhCall(what, args, r);
         return r;
       };

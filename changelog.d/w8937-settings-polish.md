@@ -1,0 +1,1 @@
+- Portal settings opens as the wider sheet, and on a phone the project tabs fit: the current tab scrolls into view and Settings shows as its gear (w8937).

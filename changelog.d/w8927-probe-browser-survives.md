@@ -1,0 +1,1 @@
+- The live browser probe (`fffctl user probe --browser`) can launch its headless Chromium after a deploy: the browser folder is now root's once fetched, so the system setup that runs after every build no longer deletes it, and each update checks the launch again after that setup (w8927).

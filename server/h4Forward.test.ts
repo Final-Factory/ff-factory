@@ -1,0 +1,199 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Auth, HUB_PROJECT } from './auth.ts';
+import { CellIdentity } from './cellIdentity.ts';
+import { CellProxy, matchCellPath } from './cellProxy.ts';
+import { H4Forward, LEGACY_FF_API } from './h4Forward.ts';
+import { Projects, cellSecret } from './projects.ts';
+
+function tmpDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown) {
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
+
+describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake proxy', () => {
+  it('matchCellPath recognizes provider alongside api/ws/live/mcp/machine', () => {
+    assert.deepEqual(matchCellPath('/p/final-factory/provider'), {
+      id: 'final-factory',
+      kind: 'provider',
+      cellPath: '/provider',
+    });
+    assert.ok(LEGACY_FF_API.test('/api/max/activity'));
+    assert.ok(LEGACY_FF_API.test('/api/providers/ffbox/conversations'));
+    assert.ok(LEGACY_FF_API.test('/api/reports/r441'));
+    assert.equal(LEGACY_FF_API.test('/api/me'), false);
+    assert.equal(LEGACY_FF_API.test('/api/projects'), false);
+  });
+
+  it('forwards /api/intake/*, /mcp, and legacy FF /api/* to final-factory cell while enforcing w8913 isolation', async () => {
+    const dir = tmpDir('ff-w8946-h4fwd-');
+    const hubData = path.join(dir, 'hub-data');
+    const hubSecrets = path.join(dir, 'hub-secrets');
+    const cellData = path.join(dir, 'cell-data');
+    fs.mkdirSync(hubData, { recursive: true });
+    fs.mkdirSync(hubSecrets, { recursive: true });
+    fs.mkdirSync(cellData, { recursive: true });
+
+    const secretHex = cellSecret(hubSecrets, HUB_PROJECT);
+    const cellSecretFile = path.join(cellData, 'hub-secret');
+    fs.writeFileSync(cellSecretFile, secretHex + '\n', { mode: 0o600 });
+
+    const hubAuth = new Auth(hubData, { trustProxy: false, portalOnly: true, onTailnet: () => true });
+    await hubAuth.setUser('ben', 'password-123456', { displayName: 'Ben' }, { admin: true, portal: true, projects: { [HUB_PROJECT]: 'owner' } });
+    await hubAuth.setUser('scott', 'password-123456', { displayName: 'Scott' }, { portal: false, projects: { wingman: 'owner' } });
+
+    const benKey = hubAuth.createApiKey('ben-mcp', 'ben');
+    const scottKey = hubAuth.createApiKey('scott-mcp', 'scott');
+
+    const cellAuth = new Auth(cellData, {
+      trustProxy: false,
+      project: HUB_PROJECT,
+      signedUser: () => 'ben',
+    });
+    cellAuth.writeHubPeople([{ userId: 'ben', displayName: 'Ben', role: 'owner' }]);
+    const nightlyKey = cellAuth.createApiKey('nightly', undefined, 'nightly');
+
+    const cellId = new CellIdentity({ project: HUB_PROJECT, hubPeer: 'loopback', secretFile: cellSecretFile }, (u) => u === 'ben');
+    const cellHits: string[] = [];
+
+    const cellServer = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const v = cellId.verify(req, url.pathname);
+      if (!v.ok) return sendJson(res, v.status, { error: v.why });
+      if (url.pathname === '/internal/people') return sendJson(res, 200, { ok: true, changed: false, removed: [] });
+      if (url.pathname === '/api/intake/nightly') {
+        const who = cellAuth.bearer(req, { scopedOnly: true });
+        if (!who.ok) return sendJson(res, who.status, { error: 'bad key' });
+        cellHits.push(`intake:${who.scope}`);
+        return sendJson(res, 200, { ok: true, scope: who.scope });
+      }
+      cellHits.push(`${url.pathname}:${v.user}`);
+      return sendJson(res, 200, { cell: true, path: url.pathname, user: v.user });
+    });
+
+    await new Promise<void>((r) => cellServer.listen(0, '127.0.0.1', r));
+    const cellPort = (cellServer.address() as { port: number }).port;
+
+    const projects = new Projects(hubData, () => 'Final Factory', { finalFactoryCell: true });
+    fs.writeFileSync(
+      path.join(hubData, 'projects.json'),
+      JSON.stringify({ projects: [{ id: HUB_PROJECT, name: 'Final Factory', cell: { port: cellPort } }] }),
+    );
+
+    const proxy = new CellProxy({
+      auth: hubAuth,
+      projects,
+      secretsDir: hubSecrets,
+      send: sendJson,
+      machineLinkMode: () => 'off',
+      publicUrl: () => 'http://127.0.0.1',
+    });
+
+    const fwd = new H4Forward({
+      cfg: () => ({ hub: { finalFactoryCell: true, forwardLegacyFinalFactory: true, forwardUnboundMcp: true } }),
+      auth: hubAuth,
+      projects,
+      cellProxy: proxy,
+      send: sendJson,
+      hasHubLiveView: () => false,
+      hasHubReport: (id) => id === 'r100',
+      ownerUserId: () => 'ben',
+      log: () => {},
+    });
+
+    const hubServer = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (await proxy.handle(req, res, url)) return;
+      if (await fwd.handle(req, res, url)) return;
+      return sendJson(res, 200, { hub: true, path: url.pathname, query: url.search });
+    });
+
+    await new Promise<void>((r) => hubServer.listen(0, '127.0.0.1', r));
+    const hubPort = (hubServer.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${hubPort}`;
+
+    try {
+      // 1. Legacy POST /api/intake/nightly forwards to FF cell and validates scoped key
+      const rIntakeOk = await fetch(`${base}/api/intake/nightly`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${nightlyKey}`, 'content-type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(rIntakeOk.status, 200);
+      assert.equal(((await rIntakeOk.json()) as { scope: string }).scope, 'nightly');
+
+      // 2. Direct /p/final-factory/api/intake/nightly also works
+      const rCellIntake = await fetch(`${base}/p/final-factory/api/intake/nightly`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${nightlyKey}`, 'content-type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(rCellIntake.status, 200);
+
+      // 3. POST /mcp with Ben's key forwards to FF cell
+      const rMcpBen = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${benKey}`, 'content-type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(rMcpBen.status, 200);
+      assert.deepEqual(await rMcpBen.json(), { cell: true, path: '/mcp', user: 'ben' });
+
+      // 4. POST /mcp?portal=1 stays at hub
+      const rMcpPortal = await fetch(`${base}/mcp?portal=1`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${benKey}`, 'content-type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(rMcpPortal.status, 200);
+      assert.equal(((await rMcpPortal.json()) as { hub?: boolean }).hub, true);
+
+      // 5. POST /mcp with Scott's Wingman-only key returns 404 (never reaches FF cell!)
+      const rMcpScott = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${scottKey}`, 'content-type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(rMcpScott.status, 404);
+
+      // 6. Legacy /api/max/activity: Ben forwards to cell, Scott gets 404
+      const benLogin = await hubAuth.login({ headers: {}, socket: { remoteAddress: '127.0.0.1' } } as any, 'ben', 'password-123456');
+      const scottLogin = await hubAuth.login({ headers: {}, socket: { remoteAddress: '127.0.0.1' } } as any, 'scott', 'password-123456');
+      assert.equal(benLogin.ok, true);
+      assert.equal(scottLogin.ok, true);
+      const benCookie = benLogin.ok ? benLogin.cookie.split(';')[0] : '';
+      const scottCookie = scottLogin.ok ? scottLogin.cookie.split(';')[0] : '';
+
+      const rMaxBen = await fetch(`${base}/api/max/activity`, { headers: { cookie: benCookie } });
+      assert.equal(rMaxBen.status, 200);
+      assert.deepEqual(await rMaxBen.json(), { cell: true, path: '/api/max/activity', user: 'ben' });
+
+      const rMaxScott = await fetch(`${base}/api/max/activity`, { headers: { cookie: scottCookie } });
+      assert.equal(rMaxScott.status, 404);
+
+      // 7. Hub report r100 stays on hub; FF report r441 forwards to FF cell
+      const rRepHub = await fetch(`${base}/api/reports/r100`, { headers: { cookie: benCookie } });
+      assert.equal(rRepHub.status, 200);
+      assert.equal(((await rRepHub.json()) as { hub?: boolean }).hub, true);
+
+      const rRepCell = await fetch(`${base}/api/reports/r441`, { headers: { cookie: benCookie } });
+      assert.equal(rRepCell.status, 200);
+      assert.deepEqual(await rRepCell.json(), { cell: true, path: '/api/reports/r441', user: 'ben' });
+
+      // Scott never reached the cell at all
+      assert.equal(cellHits.some((h) => h.includes('scott')), false);
+    } finally {
+      hubServer.close();
+      cellServer.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

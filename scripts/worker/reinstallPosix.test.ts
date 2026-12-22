@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
+import { DAEMON_GITLEAKS_FOLDER, DAEMON_SHELLCHECK_FOLDER } from '../../server/uvGhPin.ts';
 import { tmpDir } from '../../server/testTmp.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { ancestorsRun, reinstallProblems, type Manifest } from './worker.ts';
@@ -46,6 +47,14 @@ test('reinstall in place: the old install goes aside but the kept folders and th
   assert.equal(fs.readFileSync(path.join(root, 'secrets', 'token'), 'utf8'), 't');
   assert.ok(fs.existsSync(path.join(back.failed, 'daemon', 'daemon.json')), 'what the new install made is in failed-<stamp> for the caller to delete');
   assert.deepEqual(leftoverAside(root), [], 'old-<stamp> is gone');
+});
+
+test('w8987: a reinstall keeps the pinned shellcheck and gitleaks and their archives in the daemon folder, so nothing is downloaded again', () => {
+  const root = oldInstall();
+  const kept = [DAEMON_SHELLCHECK_FOLDER, 'shellcheck-package', DAEMON_GITLEAKS_FOLDER, 'gitleaks-package'];
+  for (const k of kept) fs.mkdirSync(path.join(root, 'daemon', k));
+  setOldInstallAside(root, ['secrets', 'repo', 'tmp', '.reinstall'], 'S8987');
+  for (const k of kept) assert.ok(fs.existsSync(path.join(root, 'daemon', k)), `${k} stays in the new daemon folder`);
 });
 
 test('reinstall in place: a pinned tool that will not come back into the new daemon folder puts everything back (review r401 finding 3)', () => {

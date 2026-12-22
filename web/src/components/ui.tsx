@@ -31,7 +31,7 @@ export type IconName =
   | 'menu' | 'plus' | 'send' | 'stop' | 'trash' | 'copy' | 'check' | 'x' | 'chevron' | 'back'
   | 'expand' | 'play' | 'power' | 'log' | 'refresh' | 'bell' | 'chat' | 'branch' | 'folder' | 'bot' | 'logout'
   | 'clock' | 'pause' | 'edit' | 'wallet' | 'image' | 'download' | 'paperclip' | 'bellOff' | 'search' | 'mic' | 'wave' | 'more'
-  | 'pulse' | 'alert' | 'inbox' | 'info' | 'tools' | 'arrowDown' | 'bulb' | 'settings' | 'monitor' | 'file' | 'camera' | 'reply' | 'smile';
+  | 'pulse' | 'alert' | 'inbox' | 'info' | 'tools' | 'arrowDown' | 'bulb' | 'settings' | 'monitor' | 'file' | 'camera' | 'reply' | 'smile' | 'external';
 
 const PATHS: Record<IconName, ReactNode> = {
   pulse: <path d="M3 12h4l2.5-6 4 12 2.5-6H21" />,
@@ -62,11 +62,13 @@ const PATHS: Record<IconName, ReactNode> = {
   ),
   tools: <path d="M14.7 6.3a4 4 0 0 0-5.4 5.1L4.5 16.2a1.8 1.8 0 0 0 2.5 2.5l4.8-4.8a4 4 0 0 0 5.1-5.4l-2.4 2.4-2.1-.4-.4-2.1z" />,
   arrowDown: <path d="M12 5v14M6.5 13.5L12 19l5.5-5.5" />,
+  external: <path d="M14 4h6v6M10 14L20 4M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />,
   bulb: <path d="M9.5 18h5M10.5 21h3M12 3.5a5.5 5.5 0 0 0-3.3 9.9c.6.5.9 1.1.9 1.9V16h4.8v-.7c0-.8.3-1.4.9-1.9A5.5 5.5 0 0 0 12 3.5z" />,
   settings: (
     <>
+      {/* w8986: a gear (Lucide's "settings", ISC); the rays read as a sun, a light/dark switch (w8938). */}
+      <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
       <circle cx="12" cy="12" r="3" />
-      <path d="M12 3.5v2.2M12 18.3v2.2M20.5 12h-2.2M5.7 12H3.5M18 6l-1.6 1.6M7.6 16.4L6 18M18 18l-1.6-1.6M7.6 7.6L6 6" />
     </>
   ),
   monitor: (
@@ -353,8 +355,8 @@ export function ModelChip({ session, className = '', who }: { session: Pick<Sess
       data-testid="active-model"
       data-source={g.configured ? 'configured' : 'reply'}
     >
+      {/* w8984: one name for a model on every page; the hover says when it is the configured one, before a first reply. */}
       {g.name}
-      {g.configured && <span className="model-chip-mark"> (configured)</span>}
     </span>
   );
 }
@@ -362,7 +364,9 @@ export function ModelChip({ session, className = '', who }: { session: Pick<Sess
 /**
  * A row of tabs that may be wider than its pane (w6907: the Dispatcher's, beside the chat on a 1440 px desktop and on a
  * phone). It scrolls sideways; the end that has more fades out (as `.wc-chips` does) and shows an arrow that scrolls a
- * pane's width that way, so no tab is cut off unseen. The selected tab is scrolled into view.
+ * pane's width that way, so no tab is cut off unseen. The selected tab is scrolled clear of the fades (w8938: one that
+ * was only "in view" could stand half under a fade). A row narrower than 720 px sets its tabs closer and drops a label's
+ * `.tab-tail` ("Waiting<span> on input</span>") from sight, not from the tab's name (styles.css .tab-row).
  */
 export function TabRow({ children, selected }: { children: ReactNode; selected?: string }) {
   const ref = useRef<HTMLElement>(null);
@@ -400,10 +404,25 @@ export function TabRow({ children, selected }: { children: ReactNode; selected?:
     const el = ref.current;
     const tab = el?.querySelector<HTMLElement>('[aria-selected="true"]');
     if (!el || !tab) return;
+    const max = el.scrollWidth - el.clientWidth;
+    if (max <= 1) return;
     // The row is the tab's offset parent (.tab-row > .tabs is positioned): offsetLeft is in its scrolled content.
     const left = tab.offsetLeft;
-    if (left < el.scrollLeft) el.scrollLeft = left - 24;
-    else if (left + tab.offsetWidth > el.scrollLeft + el.clientWidth) el.scrollLeft = left + tab.offsetWidth - el.clientWidth + 24;
+    const right = left + tab.offsetWidth;
+    // The fade's width (128 px, styles.css .tab-row), as page() uses: a tab nearer than that to an end with more is dimmed.
+    const fade = 128;
+    const lo = right - el.clientWidth + fade; // from this scroll on, the tab is clear of the end's fade
+    const hi = left - fade; // up to this one, clear of the start's
+    const at = el.scrollLeft;
+    let to: number;
+    // The row's own start and end carry no fade: where the tab reads whole there, the row rests there, not part-way.
+    if (lo <= 0 && at > hi) to = 0;
+    else if (hi >= max && at < lo) to = max;
+    // A tab wider than the clear part between the fades: its middle in the row's.
+    else if (lo > hi) to = (lo + hi) / 2;
+    else to = Math.min(Math.max(at, lo), hi);
+    to = Math.min(Math.max(to, 0), max);
+    if (Math.abs(to - at) > 1) el.scrollLeft = to;
   }, [selected]);
   // A page that way, to a tab's edge: the first tab cut by the far end (or the last cut by the near one) lands just inside
   // the fade the arrow leaves on the other side, so no label stops half under it.

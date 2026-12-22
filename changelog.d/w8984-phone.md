@@ -1,0 +1,4 @@
+- On a phone, the Overview's summary ("0 agents live · 0 busy") gets its own line under the title, and the Machines and Workers switch keeps its distance from the screen's edge (w8984).
+- The search box says "Search every transcript", and the hint about "quoted phrases" reads in full under it until the first search (w8984).
+- On the Spend tab, a section with one row that is all of the spend says "All of it: …" in one line, rather than a full bar that looked like the next one (w8984).
+- Notifications that the browser blocks show a warning in this device's settings that says how to allow them; the choices they make moot are dimmed (w8984).

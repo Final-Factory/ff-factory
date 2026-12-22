@@ -54,6 +54,7 @@ import {
   prsOf,
   reportVerdict,
   stallCandidate,
+  handedAway,
   stillOpenIn,
   supersededBy,
   type OpenedPr,
@@ -112,6 +113,8 @@ interface Persisted {
   prRepairAt?: string;
   /** The one-time check of the automatic closes before w1870 ran: which closed on an errored turn, and what happens now. */
   errorCloseCheckAt?: string;
+  /** w8545: the report each request was last flagged for as "handed to" a worker no longer on it (`<by>@<at>`), told once. */
+  handedNoted?: Record<string, string>;
 }
 
 /**
@@ -250,6 +253,7 @@ export class LedgerSweep {
         // until the dispatcher places it again), the workers it was moved off. w2443 and w2014 had no worker at 00:00Z on
         // 2026-10-29, three minutes after their move, so their last "still open" reports went unread and they closed.
         const reporters = workers.length ? workers : this.movedOffWorkers(live);
+        this.handedAwayStep(live, workers, acts);
         // A DONE refused while a PR was open, whose PRs are all merged or closed now (w515): it closes on that DONE, unless its
         // latest worker's turn since ended in an error or was interrupted (w1870): that is handled below instead.
         if (Object.keys(doneOf(live)).length && !(live.prs ?? []).some((p) => p.state === 'open') && !this.troubleOf(workers) && !heldOpenReason(live, reporters) && this.d.orchestrators.recheckDone(live.id, 'its PRs have merged or closed since')) {
@@ -1013,6 +1017,40 @@ export class LedgerSweep {
     );
     acts.push({ id: w.id, title: w.title, who: w.requesters, kind: 'asked', text: `worker ${d.worker.id}, no word for ${d.quietHours} h` });
     return true;
+  }
+
+  /**
+   * w8545: a request whose last worker report says it was handed to worker X while X is no longer on it, and no other worker
+   * is: nobody may hold it. Flagged once per report: a line in its log, a note for its people, and the dispatcher told to
+   * place it again. w8487's stand-down session 454c2019 ended at 00:02Z on 2026-12-06 with "still open: handed to worker
+   * 1d9bd364 on m3" after the w2079 move had taken w8487 off 1d9bd364: it sat Stalled for 3 h with no worker.
+   */
+  private handedAwayStep(w: WorkItem, workers: readonly SessionInfo[], acts: Action[]) {
+    let h: ReturnType<typeof handedAway>;
+    try {
+      h = handedAway(w);
+    } catch (e) {
+      console.warn(`ledger cleanup: reading ${w.id}'s last report for a hand-over failed: ${(e as Error).message}`);
+      return;
+    }
+    // Another worker with work left on it holds it (one that said DONE for its part does not); a reporter mid-turn may
+    // still change its mind; a request handed back to the queue (HANDED BACK, w1532) was told already.
+    const done = doneOf(w);
+    if (!h || w.status === 'queued' || workers.some((s) => s.id !== h.by && !done[s.id]) || workers.some((s) => s.id === h.by && BUSY.has(s.status))) return;
+    const key = `${h.by}@${h.at}`;
+    const noted = (this.data.handedNoted ??= {});
+    if (noted[w.id] === key) return;
+    noted[w.id] = key;
+    // Keep the record to the open requests (a closed one is never read again).
+    for (const id of Object.keys(noted)) {
+      const x = this.d.store.work.get(id);
+      if (!x || !(isOpen(x) || x.status === 'stalled')) delete noted[id];
+    }
+    const off = w.movedOff?.[h.to];
+    const text = `its last report (worker ${h.by}, ${h.at.slice(11, 16)}Z) says it was handed to worker ${h.to}, but ${h.to} is not on it${off ? ` (moved off ${off.slice(11, 16)}Z)` : ''} and no other worker holds it (w8545)`;
+    this.d.orchestrators.noteMove(w.id, `ledger cleanup: ${text}`);
+    this.d.orchestrators.toDispatcher(`[ledger cleanup] ${w.id} "${clip(w.title, 80)}": ${text}. Nobody may hold it: place it again (start_agent with work_id "${w.id}"; or, if worker ${h.to} is to go on, decide_work id "${w.id}" action "link" with session_ids ["${h.to}"] and a note, then message_agent ${h.to} with its work_id), or close it with decide_work.`);
+    acts.push({ id: w.id, title: w.title, who: w.requesters, kind: 'note', text });
   }
 
   /** Nothing running and nothing touched for 24 hours: covered by newer finished work, or simply stalled. Never closed. */

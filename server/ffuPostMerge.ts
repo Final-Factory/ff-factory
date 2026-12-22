@@ -14,7 +14,10 @@
 // - "not reverted", "no culprit", a job that printed no verdict or one this does not know, and a revert whose pull request
 //   leads to no request that can take it: the ops people's orchestrators (OPS_PEOPLE) are told a person must look;
 // - "not reproduced" (the red was the runner's), "already reverted" (another run's culprit job did it, and that run's
-//   verdict was routed) and "would revert" (a dry run) only log a line.
+//   verdict was routed) and "would revert" (a dry run) only log a line;
+// - "superseded" (w8718; ffu's tools/ci-runners/culprit_queue.py, w8713): the job ran no check, because a newer red's
+//   bisect (the culprit.yml run in `superseded_by`) covers this one. It only logs a line, and the test history is not
+//   given it: the verdict that counts for that red is the newer run's, routed when that run finishes.
 //
 // The GitHub reads and the pull request to request lookup are masterBatch.ts's (ghMasterBatch, requestsForPr). Each run
 // attempt is handled once, kept in <dataDir>/ffu-postmerge.json, and the mark on a request's log keeps a request from being
@@ -107,8 +110,8 @@ export function ffuPostMergeSettings(cfg: Pick<Config, 'ffuPostMerge'>): FfuPost
 
 // ---------------------------------------------------------------- the verdict line
 
-/** The verdicts postmerge_culprit.py prints (its finish() calls). */
-export const VERDICTS = ['named', 'reverted', 'not reverted', 'no culprit', 'not reproduced', 'already reverted', 'would revert'] as const;
+/** The verdicts postmerge_culprit.py prints (its finish() calls), and culprit_queue.py's `superseded` (w8718). */
+export const VERDICTS = ['named', 'reverted', 'not reverted', 'no culprit', 'not reproduced', 'already reverted', 'would revert', 'superseded'] as const;
 export type PostMergeVerdictKind = (typeof VERDICTS)[number];
 
 export interface PostMergeVerdict {
@@ -121,6 +124,8 @@ export interface PostMergeVerdict {
   pr: number | null;
   revert: string | null;
   why: string;
+  /** With 'superseded' (w8718): the culprit.yml run whose bisect covers this one, or null when the line names none. */
+  supersededBy: number | null;
 }
 
 const SHA40 = /^[0-9a-f]{40}$/;
@@ -156,6 +161,7 @@ export function parsePostMergeVerdict(log: string): PostMergeVerdict | undefined
   const said = cleanLine(body.verdict, 60);
   const verdict = (VERDICTS as readonly string[]).includes(body.verdict) ? (body.verdict as PostMergeVerdictKind) : 'unknown';
   const pr = typeof body.pr === 'number' && Number.isInteger(body.pr) && body.pr > 0 && body.pr < 1e9 ? body.pr : null;
+  const by = body.superseded_by;
   return {
     verdict,
     said,
@@ -165,6 +171,7 @@ export function parsePostMergeVerdict(log: string): PostMergeVerdict | undefined
     pr,
     revert: sha40(body.revert),
     why: typeof body.why === 'string' ? cleanLine(body.why, 400) : '',
+    supersededBy: typeof by === 'number' && Number.isSafeInteger(by) && by > 0 ? by : null,
   };
 }
 
@@ -351,7 +358,9 @@ export class FfuPostMergeWatch {
       }
       // False when the reverted pull request could not be read: looked at again at the next look, until it is 48 hours old.
       const verdict = parsePostMergeVerdict(log);
-      if (verdict) {
+      // A superseded run judged nothing (w8718): kept out of the test history, where it would replace the verdict another
+      // stage's run gave at the same commit.
+      if (verdict && verdict.verdict !== 'superseded') {
         try {
           this.d.onVerdict?.(s.repo, verdict);
         } catch (e) {
@@ -383,6 +392,10 @@ export class FfuPostMergeWatch {
       case 'would revert':
         console.log(`ffu post-merge: run ${run.id}: ${v.verdict}: ${v.why}${where}`);
         did.push(`run ${run.id}: ${v.verdict}, nobody told`);
+        return true;
+      case 'superseded':
+        console.log(`ffu post-merge: run ${run.id}: superseded by ${v.supersededBy ? `culprit run ${v.supersededBy}` : 'a newer bisect'}, whose verdict counts: ${v.why}${where}`);
+        did.push(`run ${run.id}: superseded${v.supersededBy ? ` by culprit run ${v.supersededBy}` : ''}, nobody told`);
         return true;
       case 'not reverted':
         this.toOps(run, `its post-merge checks were red and the ${CULPRIT_JOB} job found ${what} but did NOT revert it: ${v.why || 'no reason given'}. Main may still be red: a person decides what to revert or fix.`, did);
@@ -419,9 +432,20 @@ export class FfuPostMergeWatch {
       '',
       `FF Factory opened this revert and merges it by itself once its checks pass (w7754; ff-factory docs/intake.md, "Reverting a batch culprit"). The culprit's request lands the fix again on a new pull request. Do not merge another revert of #${v.pr} beside it.`,
     ].join('\n');
-    const r = await this.d.reverts.open({ repo: s.repo, pr: v.pr, body, by: `ffu's post-merge run ${run.id}` });
+    const r = await this.d.reverts.open({ repo: s.repo, pr: v.pr, body, by: `ffu's post-merge run ${run.id}`, tip: v.tip });
+    // w9204: GitHub could not be read to tell a stale verdict from a new break: read again at the next look.
+    if (!r.ok && r.later) {
+      console.warn(`ffu post-merge: run ${run.id}: PR #${v.pr} named again; read again next look: ${r.why}`);
+      return false;
+    }
     if (!r.ok) {
       this.toOps(run, `its post-merge checks were red and the ${CULPRIT_JOB} job named PR #${v.pr} (${culprit}), but FF Factory did not open its revert: ${r.why}. Main may still be red: a person reverts it.`, did);
+      return true;
+    }
+    if (r.ok && r.stale) {
+      // w9204: the bisect ran on a tip from before the revert merged; that revert already handled this break.
+      console.log(`ffu post-merge: run ${run.id}: PR #${v.pr} named again on tip ${short(v.tip)}, which is from before its revert PR #${r.number} merged (${short(r.stale.merge)}): already handled, nobody told.${run.url ? ` Run: ${run.url}` : ''}`);
+      did.push(`run ${run.id}: PR #${v.pr} named again on tip ${short(v.tip)}, from before its revert PR #${r.number} merged; already handled, nobody told`);
       return true;
     }
     if (r.repeat) {

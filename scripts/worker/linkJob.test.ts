@@ -110,6 +110,12 @@ test('w1596: a job a reboot cut off only checks: the new daemon seen is done; on
   assert.ok(lost.steps.includes('swapBack'));
 });
 
+test('w5768: rustBuildJobs goes through to the installer update as named, 0 included; unnamed and a value off the wire are not passed', () => {
+  for (const n of [0, 1, 12, 256]) assert.deepEqual(updateFlagsOf('/src', { rustBuildJobs: n }), { source: '/src', rustBuildJobs: n });
+  assert.deepEqual(updateFlagsOf('/src', {}), { source: '/src' }, 'unset: carried');
+  for (const bad of [-1, 257, 1.5, NaN, '12', null]) assert.deepEqual(updateFlagsOf('/src', { rustBuildJobs: bad as never }), { source: '/src' }, String(bad));
+});
+
 test('w5554: the worker caps mode goes through to the installer update as named; an unnamed one and a value off the wire are not passed', () => {
   for (const m of ['off', 'warn', 'enforce'] as const) assert.deepEqual(updateFlagsOf('/src', { workerCaps: m }), { source: '/src', workerCaps: m });
   assert.deepEqual(updateFlagsOf('/src', { workerCaps: 'off', workerFence: 'on' }), { source: '/src', workerFence: 'on', workerCaps: 'off' });
@@ -162,8 +168,16 @@ test('w5554: the worker caps mode goes through to the installer update as named;
   for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { slotClaudeHome: m }), { source: '/src', slotClaudeHome: m });
   assert.deepEqual(updateFlagsOf('/src', { slotClaudeHome: 'enforce' as never }), { source: '/src' });
   // w5616: ffu slot lease, off or on from the wire; anything else is dropped.
-  for (const m of ['off', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { ffuSlotLease: m }), { source: '/src', ffuSlotLease: m });
+  for (const m of ['off', 'on', 'start'] as const) assert.deepEqual(updateFlagsOf('/src', { ffuSlotLease: m }), { source: '/src', ffuSlotLease: m });
   assert.deepEqual(updateFlagsOf('/src', { ffuSlotLease: 'warn' as never }), { source: '/src' });
+  // w8814/w9593: ffu cache share, off, cargo or on from the wire; anything else is dropped.
+  for (const m of ['off', 'cargo', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { ffuCacheShare: m }), { source: '/src', ffuCacheShare: m });
+  assert.deepEqual(updateFlagsOf('/src', { ffuCacheShare: 'warn' as never }), { source: '/src' });
+  // w8623: the delete rules' three switches, off, warn or on from the wire; anything else is dropped.
+  for (const k of ['ffuTakeSweep', 'ffuFirstSweep', 'deadSlotCache', 'ffuTakeAdmission', 'runnerTargetCap'] as const) {
+    for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { [k]: m }), { source: '/src', [k]: m });
+    assert.deepEqual(updateFlagsOf('/src', { [k]: 'enforce' as never }), { source: '/src' });
+  }
   assert.deepEqual(updateFlagsOf('/src', { workerCaps: 'on' as never }), { source: '/src' });
 });
 
@@ -548,4 +562,24 @@ test('w7646: daemonLogWatch: busy while the daemon writes its own stamped lines;
     assert.equal(busy(), i <= DAEMON_LOOP_STARTS, `start ${i}: ${i <= DAEMON_LOOP_STARTS ? 'a restart or two is still a start' : 'a crash loop'}`);
   }
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('w8913: a cell that refuses the daemon (its portalUrl is wrong, not its code) ends the wait at once, and nothing is put back', async () => {
+  const m = machine({ updateOk: false, comesBack: 'new' });
+  const refused = "the portal at http://127.0.0.1:8891 is a project's cell now and answers only the hub (not from the hub)";
+  m.deps.view = async () => ({ online: false, refused });
+  const said: string[] = [];
+  m.deps.say = (l) => void said.push(l);
+  const r = await runJob(job(), m.deps);
+  assert.deepEqual([r.ok, r.exit, r.rollback, r.after], [false, 1, undefined, NEW.slice(0, 12)], 'the new code stays in app');
+  assert.match(r.note ?? '', /^nothing put back: the portal at http:\/\/127\.0\.0\.1:8891 is a project's cell/);
+  assert.deepEqual(m.steps, [`save ${OLD}`, 'update'], 'no swapBack, no restart');
+  // A job a reboot cut off stops at the refusal too, without waiting out PUT_BACK.
+  const again = machine({ comesBack: 'new' });
+  again.deps.view = async () => ({ online: false, refused });
+  const t0 = Date.now();
+  const r2 = await runJob(job({ before: OLD }), again.deps, true);
+  assert.equal(r2.rollback, undefined);
+  assert.deepEqual(again.steps, [], 'nothing restarted or swapped');
+  assert.ok(Date.now() - t0 < 5_000);
 });

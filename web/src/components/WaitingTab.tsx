@@ -1,20 +1,22 @@
+import { at } from '../base';
 import { useEffect, useRef, type ReactNode } from 'react';
 import type { Ask } from '../../../shared/ask';
 import { answerMessage, answersText, cardMedia, cardParts, ownerAnswerMessage, cardQuestions, legacySteps, namesForPaths, partCardId, partTestId, plainQuestion, type CardPart } from '../../../shared/questionCard';
 import { FLAG_LABEL, type AppState, type WorkDigest, type WorkItem } from '../../../shared/types';
 import { holdsWorker, intakeRecommendation, ownerAnswersFor, receiptFor, waitAge, waitOrder, type AskItem, type WaitingItem } from '../../../shared/waiting';
-import { APPROVE_LABEL, DECLINE_LABEL, FILE_HANDUPS_LABEL, approveAsk, handUpAsk, waitSummary, waitedFor, whatOf, type WaitSummary } from '../../../shared/waitSummary';
+import { APPROVE_LABEL, DECLINE_LABEL, approveAsk, handUpAsk, waitSummary, waitedFor, whatOf, type WaitSummary } from '../../../shared/waitSummary';
 import { digestCaption, digestHeading, digestMissing, digestRows } from '../../../shared/intakeDigest';
 import { namesReporter, sourceLabel, untrustedLabel } from '../../../shared/workLabels';
 import { api } from '../api';
 import { promptFrom, sessionRoute, useOnYou } from '../attention';
 import { handUpCardOf } from '../../../shared/workState';
-import { attempt, focusWait, sessionsByIds, toast, useStore } from '../store';
+import { attempt, flushPendingClear, focusWait, sessionsByIds, toast, useStore } from '../store';
 import { fmtClock, fmtRelative, href, navigate } from '../util';
 import { LocalImages, Markdown } from './Markdown';
 import { DetailLine, Previews, QuestionCard, type CardSummary } from './QuestionCard';
 import { PermissionCard } from './Transcript';
 import { Icon } from './ui';
+import { NothingWaits } from './NothingWaits';
 import { OnYouCard, countLine } from './WaitingPanel';
 import { currentProduct } from '../brand';
 
@@ -70,6 +72,12 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
     }
     focusWait(null);
   }, [focusId, items.length]);
+  // Nothing waits on anyone (w8938): one centred state, as the Waiting on you panel's, not a summary line, a heading with a
+  // zero and a second "nothing" line.
+  if (!onYou && !items.length && !list.others.length)
+    return (
+      <NothingWaits className="waiting-none" testId="waiting-tab" titleTestId="waiting-summary" rootRef={root} />
+    );
   return (
     <div className="sa-scroll waiting-tab" data-testid="waiting-tab" ref={root}>
       <p className="dim small ledger-none" data-testid="waiting-summary">
@@ -83,7 +91,7 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
           {ownCards.map((c) => c.el)}
         </div>
       ) : (
-        <p className="dim small ledger-none">Nothing waits on you.</p>
+        <NothingWaits className="wp-empty-line" note={null} testId="waiting-mine-none" mark={<Icon name="check" size={14} />} />
       )}
       {ownerCards.map((g) => (
         <section key={g.who} data-testid="waiting-owner">
@@ -105,7 +113,7 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
       {backlog.length > 0 && (
         <>
           <h3 className="intake-h">Orchestrators' backlog · {backlog.length}</h3>
-          <p className="dim small ledger-none">Follow-up requests a worker handed up for its requester's orchestrator to file. Nobody needs to answer them: FF Factory files any still unfiled 12 h after the hand-up at low priority, drops those that other work covers, and closes the request.</p>
+          <p className="dim small ledger-none">Follow-up requests a worker handed up for its requester's orchestrator to file. Nobody needs to answer them: {currentProduct()} files any still unfiled 12 h after the hand-up at low priority, drops those that other work covers, and closes the request.</p>
           <div className="wait-list" data-testid="waiting-backlog">
             {backlogCards.map((c) => c.el)}
           </div>
@@ -165,7 +173,7 @@ function PrLink({ pr }: { pr: string }) {
  * Stills in Details text: a review still needs no session; any other path is read through the worker that waits (w2576:
  * without it every such still was refused with 400 and showed only its alt text).
  */
-export const detailsImage = (worker?: string) => (p: string) => `/api/image?${new URLSearchParams({ ...(worker ? { session: worker } : {}), path: p })}`;
+export const detailsImage = (worker?: string) => (p: string) => at(`/api/image?${new URLSearchParams({ ...(worker ? { session: worker } : {}), path: p })}`);
 
 /**
  * Everything a card does not ask (w1597, behind its Details link): who asked and when, the request, the worker's own words
@@ -251,28 +259,33 @@ export { APPROVE_LABEL, DECLINE_LABEL };
 export function cardSummary(s: WaitSummary, now: number, title?: string, id?: string): CardSummary {
   const age = waitAge(s.since, now);
   return {
+    ...(id || title ? { head: <RequestHead id={id} title={title} /> } : {}),
     what: s.what,
+    ...(s.followUps?.length ? { followUps: s.followUps } : {}),
     meta: (
-      <>
-        <span className={age === 'fresh' ? '' : `tone-${AGE_TONE[age]}`}>
-          {s.who} must act · waiting {waitedFor(s.since, now)}
-        </span>
-        {id ? (
-          <>
-            {' · '}
-            <a className="mono qc-id" href={href({ view: 'dispatcher', tab: id })} data-testid={`work-id-${id}`}>
-              {id}
-            </a>
-          </>
-        ) : null}
-        {title ? <span title={title}> · {title}</span> : null}
-      </>
+      <span className={age === 'fresh' ? '' : `tone-${AGE_TONE[age]}`}>
+        {s.who} must act · waiting {waitedFor(s.since, now)}
+      </span>
     ),
     ...(s.step ? { step: s.step } : {}),
-    after: s.after,
+    ...(s.after ? { after: s.after } : {}),
     ...(s.stale ? { stale: s.stale } : {}),
     ...(s.noMedia ? { noMedia: true } : {}),
   };
+}
+
+/** w9022: the card's first line: the request's number (a link to it) and its whole title. */
+export function RequestHead({ id, title }: { id?: string | undefined; title?: string | undefined }) {
+  return (
+    <span className="qc-req">
+      {id && (
+        <a className="mono qc-id" href={href({ view: 'dispatcher', tab: id })} data-testid={`work-id-${id}`}>
+          {id}
+        </a>
+      )}
+      {title && <span className="qc-title">{title}</span>}
+    </span>
+  );
 }
 
 /**
@@ -334,7 +347,6 @@ export function ApproveCard({ app, w, mine, reviewers, details, testId, summary 
       details={details}
       {...(summary ? { summary } : {})}
       {...(w.source?.digest ? { lead: <DigestLead d={w.source.digest} /> } : digestMissing(w) ? { lead: <DigestMissingLead text={digestMissing(w)!} /> } : {})}
-      subject
     />
   );
 }
@@ -346,13 +358,14 @@ export function ApproveCard({ app, w, mine, reviewers, details, testId, summary 
  */
 function HandUpCard({ w, mine, details, testId, summary }: { w: WorkItem; mine: boolean; details: ReactNode; testId: string; summary?: CardSummary }) {
   const onAnswer = async (text: string) => {
-    if (text === FILE_HANDUPS_LABEL) {
+    const [file, drop] = handUpAsk(w).options;
+    if (text === file!.label) {
       const r = await attempt(api.fileHandUps(w.id));
       if (r === undefined) return false;
       toast(r.left ? `${w.id}: not all filed (${r.left} left): ${r.text.slice(0, 200)}` : `${w.id}'s follow-ups are filed.`);
       return true;
     }
-    const ok = await attempt(api.dropHandUps(w.id, text.startsWith('Drop them') ? undefined : text.slice(0, 300)));
+    const ok = await attempt(api.dropHandUps(w.id, text === drop!.label ? undefined : text.slice(0, 300)));
     if (ok !== undefined) toast(`${w.id}'s follow-ups dropped.`);
     return ok !== undefined;
   };
@@ -370,7 +383,6 @@ function HandUpCard({ w, mine, details, testId, summary }: { w: WorkItem; mine: 
       freeLabel="Or drop them with a reason"
       details={details}
       {...(summary ? { summary } : {})}
-      subject
     />
   );
 }
@@ -396,8 +408,8 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
   const reviewers = app.intake?.reviewers.join(' or ') || 'A reviewer';
   // The six parts (w1868, shared/waitSummary.ts): what it is, who acts and since when, the question, its answers, media, what follows.
   const sum = waitSummary(item, { session: (id) => app.sessions.find((x) => x.id === id), reviewers: app.intake?.reviewers.join(' or ') });
-  // Its number, not its title again: the line above says what it is in plain words (w2856).
-  const summary = cardSummary(sum, now, undefined, w.id);
+  // w9022: its number and whole title lead the card; the line under them says what it is in plain words.
+  const summary = cardSummary(sum, now, w.title, w.id);
   if (ask === 'approve') return <ApproveCard app={app} w={w} mine={mine} reviewers={reviewers} details={details} testId={`wait-${w.id}`} summary={summary} />;
   if (handUpCardOf(w)) return <HandUpCard w={w} mine={mine} details={details} testId={`wait-${w.id}`} summary={summary} />;
   const r = w.needsYou;
@@ -419,6 +431,7 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
     const words = answersText(asks, answers);
     const left = asks.length > 1 && answers.length < asks.length ? asks.map((_, i) => i + 1).slice(answers.length) : [];
     const message = whom ? ownerAnswerMessage(w, words, forOwner!, left, own ? part : undefined) : answerMessage(w, words, own ? part : undefined);
+    await flushPendingClear(app.orchestratorId);
     const ok = await attempt(api.sendMessage(app.orchestratorId, message, undefined, files));
     if (ok === undefined) return false;
     toast(whom ? `Sent to your orchestrator: it records your answer on ${w.id} for ${whom}, who is told.` : `Sent to your orchestrator: it records the answer on ${w.id}.`);
@@ -471,7 +484,6 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
       details={details}
       summary={summary}
       holds={!!holds}
-      subject
     />
   );
 }
@@ -486,6 +498,7 @@ export function AskWaitCard({ app, item, now, holds }: { app: AppState; item: As
   const sent = useStore((s) => !!s.answered[`ask.${sessionId}.${a.seq}`]);
   const me = app.me?.displayName ?? 'you';
   const summary: CardSummary = {
+    ...(w ? { head: <RequestHead id={w.id} title={w.title} /> } : {}),
     // w7369: the orchestrator's own line on what it is and why it asks now, else the request's.
     what: a.ask.about ?? (w ? whatOf(w) : 'A question from your orchestrator, in your chat with it.'),
     meta: (
@@ -494,10 +507,12 @@ export function AskWaitCard({ app, item, now, holds }: { app: AppState; item: As
         {item.closedRequest && w ? ` (${w.status === 'stalled' ? 'stalled' : 'closed'} since; the question still waits)` : ''}
       </span>
     ),
-    after: a.after ?? 'Your orchestrator carries on with your answer, as if you had clicked it in your chat.',
+    // w9022: only the orchestrator's own line; "it carries on with your answer" on every card said nothing.
+    ...(a.after ? { after: a.after } : {}),
   };
   const onAnswer = async (text: string, _answers: string[], files: string[]) => {
     const i = a.ask.options.findIndex((o) => o.label === text);
+    await flushPendingClear(sessionId);
     const ok = i >= 0 ? await attempt(api.answer(sessionId, a.seq, i, files)) : await attempt(api.sendMessage(sessionId, text, undefined, files, a.seq));
     if (ok === undefined) return false;
     toast('Sent to your orchestrator as your answer.');
@@ -535,7 +550,6 @@ export function AskWaitCard({ app, item, now, holds }: { app: AppState; item: As
       details={details}
       summary={summary}
       holds={!!holds}
-      subject
     />
   );
 }

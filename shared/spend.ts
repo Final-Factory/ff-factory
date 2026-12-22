@@ -140,6 +140,14 @@ export interface TurnUsage {
    * switchModel; effort absent: none was passed, so the CLI's own default). Absent on a daemon older than w2653.
    */
   run?: TurnRun;
+  /** w9226: whether Gemini (agy) token counts came from agy's gen_metadata DB ('measured') or ACP step/char fallback ('estimated'). */
+  agySource?: 'measured' | 'estimated';
+  /** w9226: number of model calls inside a Gemini (agy) turn. */
+  agyCalls?: number;
+  /** w9226: ending context size of a Gemini (agy) turn (ACP usage_update.used), kept beside per-call tokens. */
+  agyCtxEnd?: number;
+  /** w9226: safe label of the account / sign-in the process ran this turn on (never a token or secret). */
+  account?: string;
 }
 
 /** w2653: what a turn ran on. */
@@ -807,6 +815,52 @@ export type SpendRole = 'worker' | 'dispatcher' | 'personal' | 'ops' | 'standing
 /** How a turn was tied to a request: the `[about]` line, the request the worker was last sent, the ids a message named, or none. */
 export type How = 'about' | 'link' | 'message' | 'bucket' | 'backfill';
 
+/** w9226: provenance label for every spend figure shown in spend_report and the dashboard. */
+export type SpendBasis = 'measured' | 'calibrated' | 'estimated';
+
+/**
+ * w9202 / w9226: what agy (Antigravity, Gemini) turns used.
+ * Measured from agy's per-call `gen_metadata` SQLite table when readable (exact `in`, `cr`, `out`, `calls`),
+ * else estimated from per-step ACP `usage_update` sums and written characters (`estTurns > 0`).
+ * `ctx` keeps the ending context sum for backwards compatibility with pre-w9226 records.
+ */
+export interface GemUse {
+  turns: number;
+  ms: number;
+  ctx: number;
+  /** w9226: model calls inside the turns. */
+  calls?: number;
+  /** w9226: uncached input tokens. */
+  in?: number;
+  /** w9226: cache-read / per-call context-sum input tokens. */
+  cr?: number;
+  /** w9226: output tokens (thinking + response). */
+  out?: number;
+  /** w9226: turns whose token counts were estimated (ACP fallback or transcript backfill) rather than measured from gen_metadata. */
+  estTurns?: number;
+}
+/** w9226: total tokens (in + cr + out) of a GemUse record, falling back to `ctx` for pre-w9226 records. */
+export const gemTotalTokens = (g: GemUse): number => {
+  const tok = (g.in ?? 0) + (g.cr ?? 0) + (g.out ?? 0);
+  return tok > 0 ? tok : g.ctx;
+};
+/**
+ * w9226: weighted token units for quota calibration (uncached input 1x, cache read 0.1x, output 5x — standard Gemini/LLM
+ * pricing weight ratios), falling back to `ctx * 0.1` for pre-w9226 records that have no per-call breakdown.
+ */
+export const gemEffectiveTokens = (g: GemUse): number => {
+  const has = (g.in ?? 0) + (g.cr ?? 0) + (g.out ?? 0) > 0;
+  return has ? (g.in ?? 0) + (g.cr ?? 0) * 0.1 + (g.out ?? 0) * 5 : g.ctx * 0.1;
+};
+/** w9226: provenance of a GemUse record: measured when all turns came from gen_metadata, else estimated. */
+export const gemBasis = (g: GemUse): 'measured' | 'estimated' => {
+  const has = (g.in ?? 0) + (g.cr ?? 0) + (g.out ?? 0) > 0;
+  if (!has) return 'estimated';
+  return (g.estTurns ?? 0) > 0 ? 'estimated' : 'measured';
+};
+/** w9202: GemUse by UTC day, then by the account the turn ran on (`account agy:<fingerprint>` or `Antigravity sign-in <name>`). */
+export type GemDays = Record<string, Record<string, GemUse>>;
+
 /** One session's spend, over every request it served. */
 export interface SessionSpend {
   id: string;
@@ -855,6 +909,14 @@ export interface SessionSpend {
   carriedV?: number;
   /** The seq of the first result the carried-totals rule recorded (w2007): the turns from it on are right already. */
   carriedFrom?: number;
+  /** `engineV` 2: correctEngineSwitch has looked at this session (w9202; 1: its first version, which read the old rule's replay, not the turn log): no Claude turn after an agy turn is billed Claude's whole running total. */
+  engineV?: number;
+  /** w9202: its agy turns (GemUse), by day and sign-in. */
+  gem?: GemDays;
+  /** `gemV` 2: backfillGemini v2 (per-call step & output estimate + sign-in resolution) has read its agy turns before `gemFrom` (1 was w9202's ending-context-only pass). */
+  gemV?: number;
+  /** The seq of the first agy turn recorded live (w9202 / w9226): backfillGemini reads only the turns before it. */
+  gemFrom?: number;
   /** `acctV` 1: its accounts are right after correctHistory (repairAccounts, w1209). */
   acctV?: number;
   coordFrom?: number;
@@ -875,6 +937,8 @@ export interface RequestSpend {
   status?: string;
   kind: string;
   person?: string;
+  /** w9226: project / repository this request belongs to (e.g. "Final Factory", "FFU", "FF Factory"). */
+  project?: string;
   firstAt: string;
   lastAt: string;
   closedAt?: string;
@@ -901,6 +965,8 @@ export interface RequestSpend {
    * split get their days from `rebuildCoordination`, an estimate (docs/spend.md).
    */
   coordDays?: Record<string, Record<string, Tok>>;
+  /** w9202: its agy turns (proxies: GemUse), by weight like `days`, by day and sign-in. */
+  gem?: GemDays;
 }
 
 /** The sessions whose turns are billed as coordination: they run the work, they do not do it. */
@@ -920,11 +986,102 @@ export interface Coordination {
   by: { who: string; usd: number }[];
 }
 
+/** w9226: quota calibration fit for one account/sign-in (how many dollars or effective tokens = 1% of plan limit). */
+export interface PlanCalibration {
+  /** Fitted units (USD for Claude, effective tokens for Gemini) per 1% of weekly plan quota. */
+  unitsPerWeeklyPct?: number;
+  /** Fitted units per 1% of 5-hour plan quota. */
+  unitsPerFiveHourPct?: number;
+  /** Number of busy stretches (Δpct >= 1% with Δusage > 0 in the same reset window) used for weekly fit. */
+  weeklyStretches: number;
+  /** Number of busy stretches used for 5-hour fit. */
+  fiveHourStretches: number;
+  /** Mean absolute error in percentage points across weekly stretches (when weeklyStretches >= 2). */
+  weeklyMaePct?: number;
+  /** Mean relative error (0..1+) across weekly stretches (when weeklyStretches >= 2). */
+  weeklyMape?: number;
+  /** Mean absolute error in percentage points across 5-hour stretches (when fiveHourStretches >= 2). */
+  fiveHourMaePct?: number;
+  /** Mean relative error across 5-hour stretches (when fiveHourStretches >= 2). */
+  fiveHourMape?: number;
+  /** How the fit was obtained: 'stretches' (delta between polls) or 'window' (current window total / current %). */
+  method: 'stretches' | 'window' | 'none';
+}
+
+/** w9226: one plan/account row in the unified spend report (Claude vault token/pool or Gemini Antigravity sign-in). */
+export interface SpendPlanRow {
+  account: string;
+  label: string;
+  provider: 'claude' | 'gemini';
+  usd: number;
+  tokens: Tok;
+  gemini?: GemUse;
+  /** Current live quota reading from the last poll (measured). */
+  weeklyPct?: number;
+  fiveHourPct?: number;
+  weeklyResetsAt?: string;
+  fiveHourResetsAt?: string;
+  /** True when the last quota poll failed / is stale, so live % is unavailable rather than 0%. */
+  quotaStale?: boolean;
+  quotaAsOf?: string;
+  /** Calibrated % of weekly / 5-hour plan consumed in this report window. */
+  windowWeeklyPct?: number;
+  windowFiveHourPct?: number;
+  calibration?: PlanCalibration;
+  basis: SpendBasis;
+}
+
+/** w9226: one role's combined usage across Claude and Gemini. */
+export interface SpendRoleRow {
+  role: SpendRole;
+  label: string;
+  usd: number;
+  tokens: Tok;
+  gemini?: GemUse;
+  /** Calibrated % of weekly plan consumed in this window (summed across accounts with calibration). */
+  claudeWeeklyPct?: number;
+  geminiWeeklyPct?: number;
+  basis: SpendBasis;
+}
+
+/** w9226: one person's combined usage across Claude and Gemini. */
+export interface SpendPersonRow {
+  person: string;
+  usd: number;
+  tokens: Tok;
+  gemini?: GemUse;
+  requests: number;
+  basis: SpendBasis;
+}
+
+/** w9226: one project's combined usage across Claude and Gemini. */
+export interface SpendProjectRow {
+  project: string;
+  usd: number;
+  tokens: Tok;
+  gemini?: GemUse;
+  requests: number;
+  basis: SpendBasis;
+}
+
 export interface ReportOptions {
   /** Days back (default 7). */
   days?: number;
   top?: number;
   includeBuckets?: boolean;
+  /** w9202: an agy account key's sign-in, with its last quota reading, for the Gemini lines ("agy-ben, weekly 100% used, resets …"). */
+  agySignIn?: (account: string) => string | undefined;
+  /** w9226: live quota + calibration lookup per account key (Claude or Gemini), for plan % and calibration error. */
+  planQuota?: (account: string, provider: 'claude' | 'gemini') => {
+    label?: string;
+    weeklyPct?: number;
+    fiveHourPct?: number;
+    weeklyResetsAt?: string;
+    fiveHourResetsAt?: string;
+    quotaStale?: boolean;
+    quotaAsOf?: string;
+    calibration?: PlanCalibration;
+  } | undefined;
 }
 
 export interface SpendReport {
@@ -953,6 +1110,19 @@ export interface SpendReport {
   reread?: { n: number; chars: number; afterCompact: number };
   /** w2018: the workers' metered dollars by phase and their pushes, fleet-wide, by machine and for the top requests (absent: none in the window). */
   phases?: { fleet: PhaseRow; machines: (PhaseRow & { machine: string })[]; requests: (PhaseRow & { id: string; title: string })[] };
+  /** w9202 / w9226: agy (Gemini) use in the window, by sign-in, by role, and by request (absent: no agy turn in the window). */
+  gemini?: {
+    total: GemUse;
+    basis: SpendBasis;
+    bySignIn: ({ account: string; signIn?: string; weeklyPct?: number; fiveHourPct?: number; windowWeeklyPct?: number; calibration?: PlanCalibration } & GemUse)[];
+    byRole?: ({ role: SpendRole; label: string; windowWeeklyPct?: number } & GemUse)[];
+    byRequest: ({ id: string; title: string; person?: string; project?: string; windowWeeklyPct?: number } & GemUse)[];
+  };
+  /** w9226: unified breakdowns across all models (Claude + Gemini + future models). */
+  byRole?: SpendRoleRow[];
+  byPerson?: SpendPersonRow[];
+  byProject?: SpendProjectRow[];
+  plans?: SpendPlanRow[];
 }
 
 /** A phase reading over a window (w2018): list-price dollars by phase, worker sessions with a reading, and their pushes. */

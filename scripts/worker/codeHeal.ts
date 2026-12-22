@@ -156,6 +156,22 @@ export function daemonLogWatch(logFile: string, now: () => number = Date.now, si
   };
 }
 
+/**
+ * w9199: whether the daemon wrote a start of its own (the probe guard's line) stamped at or after `since`, and not more than
+ * DAEMON_LOOP_STARTS of them (a crash loop): a daemon that started, whatever the portal sees, as a sleeping machine's wait
+ * defers on (sleepAware.ts waitForDaemon) instead of putting the code before back.
+ */
+export function daemonStarted(logFile: string, since: number): boolean {
+  const text = logTailText(logFile);
+  if (text === undefined) return false;
+  let starts = 0;
+  for (const line of text.split(/\r?\n/)) {
+    const m = STAMPED.exec(line);
+    if (m && START.test(m[2]) && Date.parse(m[1]) >= since) starts++;
+  }
+  return starts > 0 && starts <= DAEMON_LOOP_STARTS;
+}
+
 /** Restart the daemon's service (its agents run on). */
 export async function restartDaemon(appDir: string, service: string, platform: NodeJS.Platform = process.platform, run = script): Promise<void> {
   if (platform === 'win32') await run('restarting the daemon', platform, win.controlScript('restart', appDir, { task: service, only: true }));

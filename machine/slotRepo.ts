@@ -133,16 +133,22 @@ async function readConfig(git: StoreGit, file: string, signal?: AbortSignal): Pr
 
 /**
  * A git config file holding `entries` in order, one section per section and subsection. Values are quoted with `\\`,
- * `"`, newline and tab escaped, so git reads back exactly what --list gave (configText's test reads it back).
+ * `"`, newline and tab escaped, so git reads back exactly what --list gave (configText's test reads it back); a subsection
+ * with only `\\` and `"` escaped, and an entry whose key holds a newline, CR or NUL is left out.
  */
 export function configText(entries: [string, string][]): string {
   const q = (v: string) => `"${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\t/g, '\\t')}"`;
+  // A subsection takes only `\\` and `\"` escapes (git reads `\n` there as `n`), and no newline or NUL can be written in one:
+  // an entry with either is left out (review of #2135, R1: stripping `\n` after quoting let a crafted subsection close its
+  // quote early and write the rest of the line as config, `[core] fsmonitor = <command>`).
+  const sub = (v: string) => `"${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
   const sections = new Map<string, string[]>();
   for (const [k, v] of entries) {
     const a = k.indexOf('.');
     const b = k.lastIndexOf('.');
     if (a <= 0 || b === k.length - 1) continue;
-    const head = a === b ? `[${k.slice(0, a)}]` : `[${k.slice(0, a)} ${q(k.slice(a + 1, b)).replace(/\\n|\\t/g, '')}]`;
+    if (/[\n\r\0]/.test(k) || /\0/.test(v)) continue;
+    const head = a === b ? `[${k.slice(0, a)}]` : `[${k.slice(0, a)} ${sub(k.slice(a + 1, b))}]`;
     if (!sections.has(head)) sections.set(head, []);
     sections.get(head)!.push(`\t${k.slice(b + 1)} = ${q(v)}`);
   }

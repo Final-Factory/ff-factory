@@ -205,7 +205,8 @@ export interface LongRunsDeps {
   /** Whether the portal marks this session exempt "nightly" (benchMarks). */
   isNightly: (session: string) => boolean;
   /** The Low node copy, or undefined. */
-  lowNode: () => string | undefined;
+  /** w9796: may answer later (the daemon makes the copy off its event loop). */
+  lowNode: () => string | undefined | Promise<string | undefined>;
   /** Git Bash, the one agents run (server/agentGit.ts agentGitBash), or undefined. */
   bash: () => string | undefined;
   /** The job helper exe (workerCaps.ts jobHelper), or undefined. */
@@ -335,9 +336,9 @@ function sameRun(d: LongRunsDeps, c: Caller, b: Record<string, unknown>): LongRu
 }
 
 /** What stands in the way of starting it now, or undefined. */
-function blocker(d: LongRunsDeps, platform: NodeJS.Platform): { node?: string; helper?: string; why?: string } {
+async function blocker(d: LongRunsDeps, platform: NodeJS.Platform): Promise<{ node?: string; helper?: string; why?: string }> {
   if (platform !== 'win32') return { why: `not built for ${platform} yet (w6367 measured Windows); start the run yourself as before` };
-  const node = d.lowNode();
+  const node = await d.lowNode();
   if (!node) return { why: "no Low node copy: a worker's run is never started at the daemon's Medium integrity" };
   const bash = d.bash();
   if (!bash || !fs.existsSync(bash)) return { why: `no Git Bash for agents (${bash ?? 'none'})` };
@@ -575,7 +576,7 @@ export function longRunsRpcHandlers(d: LongRunsDeps): Record<string, RpcHandler>
       const id = `lr-${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}-${randomBytes(3).toString('hex')}`;
       const plan = planOf(d, c, b, id);
       const live = liveRuns(d).filter((r) => r.sandbox === c.sandbox);
-      const k = blocker(d, platform);
+      const k = await blocker(d, platform);
       const caps = d.capsMode();
       const how = `at Low integrity, in a job of its own (caps ${caps === 'enforce' ? 'enforce' : 'warn'})`;
       if (mode === 'warn') {

@@ -2,10 +2,12 @@ import { useState, type ReactNode } from 'react';
 import type { AppState, SessionInfo } from '../../../shared/types';
 import type { FleetComputer } from '../../../shared/fleet';
 import { sessionIndex, useStore } from '../store';
+import { PAGE_PATH, PROJECT } from '../base';
 import { useAttention, type AttentionItem } from '../attention';
 import {
   contextGlance,
   chatOwner,
+  otherChats,
   dispatcherGlance,
   fmtCost,
   isBusy,
@@ -27,11 +29,15 @@ import { SettingsModal } from './Settings';
 import { SystemFooter } from './SystemMeters';
 import { ExternalStrip } from './External';
 import { FleetGroups, fleetFor, type FleetSelection } from './Fleet';
-import { brandOf, productOf } from '../brand';
+import { brandOf, pageProject, productOf } from '../brand';
+import { scopeWork } from '../../../shared/ledgerScope';
+import { usePortalViews } from '../ledgerScope';
 
 export function Sidebar({
   app,
   route,
+  portalScope,
+  portalOnly,
   onNewSandbox,
   onNewStanding,
   onNewMachine,
@@ -39,6 +45,8 @@ export function Sidebar({
 }: {
   app: AppState;
   route: Route;
+  portalScope?: boolean;
+  portalOnly?: boolean;
   onNewSandbox: () => void;
   onNewStanding: () => void;
   onNewMachine: () => void;
@@ -50,23 +58,33 @@ export function Sidebar({
   const [settings, setSettings] = useState(false);
   const attention = useAttention(app);
   const sessionsById = sessionIndex(app.sessions);
-  const orch = sessionsById.get(app.orchestratorId);
+  const orchId = portalScope && app.portalOrchestratorId ? app.portalOrchestratorId : app.orchestratorId;
+  const orch = sessionsById.get(orchId);
   // Messages from people still unread in your chat, and your orchestrator's own "[for you]" ones (w3253): those its bubble
   // cleared and can still undo are not counted (w1546).
-  const clearing = useStore((s) => s.clearing[app.orchestratorId]);
+  const clearing = useStore((s) => s.clearing[orchId]);
   const unread = unreadHere(bubbleItems(orch), clearing);
   // The other people's own orchestrators (read only here), and the dispatcher with its open requests (docs/orchestrators.md).
-  const others = app.sessions.filter((s) => s.id !== app.orchestratorId && chatOwner(s)).sort((a, b) => a.title.localeCompare(b.title));
+  // w9026: one row per person, never the viewer's own project orchestrator (All projects) nor anyone's portal one.
+  const others = otherChats(app.sessions, [orchId, app.orchestratorId], app.me?.userId);
   const dispatcher = app.dispatcherId ? sessionsById.get(app.dispatcherId) : undefined;
   // The one orchestration worker in the portal VM (w597, docs/ops-worker.md): its own row, never game capacity.
   const ops = app.sessions.find((s) => s.kind === 'ops');
   // The same live states the Dispatcher page counts (w1089): one workLiveAll map, so the row and the page always agree.
   const live = useWorkLive(app, app.work ?? [], now);
-  const ledger = dispatcherGlance(dispatcher, (app.work ?? []).filter(isOpenWork), live, app.me?.userId);
+  // w8997 / w9008: scope the Dispatcher row to the portal ledger in All projects, and the project ledger in a project tab.
+  const portalViews = usePortalViews();
+  const scopedWork = portalScope ? scopeWork(app.work, 'portal') : portalViews ? scopeWork(app.work, 'project') : (app.work ?? []);
+  const ledger = dispatcherGlance(dispatcher, scopedWork.filter(isOpenWork), live, app.me?.userId);
   // Something waits on this person at the dispatcher (w1228): its row opens the page that clears it.
   const waitsOnMe = attention.some((i) => i.kind === 'wait');
   const selection = selectionOf(route, sessionsById);
   const fleet = fleetFor(app);
+  // w8913: a cell's page reads as its project (its tab's name, once the tab bar has it).
+  useStore((s) => s.tabs);
+  // w8984: this page's project by its tab's name, when the login has more than one.
+  const tabName = useStore((s) => ((s.tabs?.length ?? 0) > 1 ? s.tabs?.find((t) => t.path === PAGE_PATH)?.name : undefined));
+  const project = pageProject(app.config?.project);
 
   const go = (r: Route) => {
     navigate(r);
@@ -83,10 +101,23 @@ export function Sidebar({
             <circle cx="24" cy="22" r="3" fill="var(--accent)" />
           </svg>
         </div>
-        {/* w15: another job's install reads "Ryding Factory" over "for <project>"; Final Factory's keeps its host name beside. */}
-        <div className={`brand-text${app.config?.project?.custom ? ' brand-stacked' : ''}`} title={brandOf(app.config?.project)}>
-          <span className="brand-name">{productOf(app.config?.project)}</span>
-          {app.config?.project?.custom ? <span className="brand-host">{app.config.project.product ? `for ${app.config.project.name}` : app.config.project.name}</span> : app.system?.hostname && <span className="brand-host">{app.system.hostname}</span>}
+        {/* w15: another job's install reads "Ryding Factory" over "for <project>". w9003: Final Factory's too reads "Ryding
+            Factory" over its project or host name, stacked: beside the longer name the host was squeezed a letter a line. */}
+        <div className="brand-text brand-stacked" title={brandOf(project)}>
+          <span className="brand-name">{productOf(project)}</span>
+          {project?.custom ? (
+            <span className="brand-host">{project.product ? `for ${project.name}` : project.name}</span>
+          ) : tabName ? (
+            // w8984 (the w8938 walk): with more than one project the drawer names the one it belongs to; the host is its hover.
+            <>
+              <span className="brand-host brand-project" title={app.system?.hostname ? `on ${app.system.hostname}` : undefined} data-testid="brand-project">
+                {tabName}
+              </span>
+              {app.system?.hostname && <span className="brand-host brand-host-wide">{app.system.hostname}</span>}
+            </>
+          ) : (
+            app.system?.hostname && <span className="brand-host">{app.system.hostname}</span>
+          )}
         </div>
         <button className="btn btn-ghost btn-icon side-icon" title="Search every conversation" aria-label="Search" onClick={() => go({ view: 'search' })}>
           <Icon name="search" size={17} />
@@ -99,15 +130,15 @@ export function Sidebar({
       <div className="side-scroll">
         {orch && (
           <Row
-            active={route.view === 'home'}
+            active={portalScope ? (portalOnly ? route.view === 'home' : route.view === 'portal-home') : route.view === 'home'}
             icon="chat"
             tone={agentView(orch).tone}
             pulse={orch.status === 'running'}
             title="Orchestrator"
             sub={<span className={`tone-${agentView(orch).tone}`}>{agentView(orch).text}</span>}
-            hint={ctxHint('Your own orchestrator', orch)}
+            hint={ctxHint(portalScope ? 'Your master (All projects) orchestrator' : 'Your own orchestrator', orch)}
             badge={unread.length ? { count: unread.length, hint: `Unread: ${peopleMessagesHint(unread)}` } : undefined}
-            onClick={() => go({ view: 'home' })}
+            onClick={() => go(portalScope && !portalOnly ? { view: 'portal-home' } : { view: 'home' })}
           />
         )}
         {others.map((s) => {
@@ -133,14 +164,20 @@ export function Sidebar({
         })}
         {dispatcher && (
           <Row
-            active={route.view === 'dispatcher'}
+            active={route.view === 'dispatcher' && (portalScope ? portalOnly || !!route.portal : !route.portal)}
             icon="inbox"
             tone={ledger.tone}
             pulse={isBusy(dispatcher)}
             title="Dispatcher"
             sub={<span className={`tone-${ledger.tone}`}>{ledger.label}</span>}
             hint={ctxHint(waitsOnMe ? 'Requests that wait on you to approve, decline or answer' : 'Everyone’s requests for work and what became of them', dispatcher)}
-            onClick={() => go({ view: 'dispatcher', ...(waitsOnMe ? { tab: 'waiting' } : {}) })}
+            onClick={() =>
+              go(
+                portalScope && !portalOnly
+                  ? { view: 'dispatcher', portal: true }
+                  : { view: 'dispatcher', ...(waitsOnMe ? { tab: 'waiting' } : {}) },
+              )
+            }
           />
         )}
         {ops && (
@@ -156,27 +193,29 @@ export function Sidebar({
                 <span className={`tone-${agentView(ops).tone}`}>{agentView(ops).text}</span>
               </>
             }
-            hint="The shell Lothsahn's and Ben's orchestrators run orchestration jobs with (ssh to the machines, portal state, machine credentials): every command it runs is in its transcript"
+            hint="The shell portal owners' orchestrators run orchestration jobs with (ssh to the computers, portal state, computer credentials): every command it runs is in its transcript"
             onClick={() => go({ view: 'session', sessionId: ops.id })}
           />
         )}
 
         <Row
-          active={route.view === 'overview'}
+          active={portalScope ? route.view === 'overview' || route.view === 'workers' || route.view === 'computers' : route.view === 'overview' && !route.portal}
           icon="monitor"
           tone={fleet.some((c) => c.busy > 0) ? 'blue' : 'grey'}
           title="Overview"
           sub={<span>{overviewLine(fleet)}</span>}
-          onClick={() => go({ view: 'overview' })}
+          onClick={() => go(portalScope && !portalOnly ? { view: 'overview', portal: true } : { view: 'overview' })}
         />
 
         {attention.length > 0 && <AttentionList items={attention} onPick={onNavigate} />}
 
         <Section title="Computers" count={app.machines.filter((m) => !m.local).length + 1 + (app.providers?.length ?? 0)} add="New sandbox" onAdd={onNewSandbox}>
           <FleetGroups app={app} sel={selection} go={go} onNewSandbox={onNewSandbox} />
-          <button className="link-btn fl-add-machine" onClick={onNewMachine}>
-            {app.machines.length ? 'Add a machine' : 'Add a Mac or Windows PC where agents can work'}
-          </button>
+          {!PROJECT && (
+            <button className="link-btn fl-add-machine" onClick={onNewMachine}>
+              {app.machines.length ? 'Add a computer' : 'Add a Mac or Windows PC where agents can work'}
+            </button>
+          )}
         </Section>
 
         {(app.providers ?? []).length > 0 && (

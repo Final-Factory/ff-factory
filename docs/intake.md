@@ -806,7 +806,14 @@ pull request runs the same required checks any merge does, and opening it needs 
 - **Open.** GitHub's own revert (GraphQL `revertPullRequest` on the culprit PR's node id, the PR must be MERGED), on the
   system payer's token, with a body that says `Reverts #<pr>.`, which run named it and why, and "Do not merge another revert
   beside it". Once per repo and culprit PR, ever (`<dataDir>/batch-reverts.json`, the last 400): a later run naming the same
-  PR while the revert is open only adds a line; after it closed, nothing is opened again (a person reads it). A culprit with
+  PR while the revert is open only adds a line; after it closed, nothing is opened again (a person reads it), except a stale
+  verdict (w9204, ben): a later verdict whose bisected tip is from before the revert merged (the revert PR's merge commit is
+  not in the tip, `gh api repos/<repo>/compare/<merge>...<tip>`: behind or diverged) was handled already, so ffu's watch
+  logs `named again on tip …, from before its revert PR #R merged … already handled, nobody told` and tells nobody. Twice
+  on 2026-12-14 a culprit run bisected an older red tip (run 49267016920 on 909e321eda, before revert #2291 of #2274 merged;
+  run 49316025676 on 423c442d8d, before revert #2302 of #2296 merged). A revert in the tip (the PR landed again and broke
+  main again), one that never merged, or one opened before w9204 (no revert number kept) is still a person's; an unreadable
+  GitHub is asked again at the next look. A culprit with
   no PR number, a dry run or a refusal (a revert that does not apply) opens nothing: the master batch's request reverts by
   hand with the reason in its brief, and ffu's run goes to the ops people.
 - **Merge.** Every 2 minutes each open revert is read (`gh pr view`: state, head, mergeable) and its checks at that head
@@ -855,7 +862,10 @@ master batch, the revert is done already: what is left is landing the fix again.
   only a cancelled or rejected request): the ops people's orchestrators (`OPS_PEOPLE`, Lothsahn and Ben; else the system
   payer) get `[ffu post-merge] A person must look: …` with the run, and the portal log a warning.
 - **Logged only.** `not reproduced` (the red was the runner's), `already reverted` (another run's culprit job reverted it,
-  and that run was routed) and `would revert` (a dry run of the script).
+  and that run was routed), `would revert` (a dry run of the script) and `superseded` (w8718: the job ran no check
+  because a newer red's bisect, the culprit.yml run in the line's `superseded_by`, covers it; ffu's
+  `tools/ci-runners/culprit_queue.py`, w8713). A superseded run's verdict is not kept in the test history: the newer
+  run's verdict is the one that counts.
 - **Once.** Each run attempt is handled once, kept in `<dataDir>/ffu-postmerge.json`, and the mark on the request's log
   stops a second tell. No baseline on a first start (the culprit job is new); a run finished more than 48 hours ago is never
   acted on. `ffuPostMerge.enabled` (default true), `ffuPostMerge.repo` (`Final-Factory/ffu`), `ffuPostMerge.workflow`

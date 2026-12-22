@@ -55,7 +55,23 @@ export function tailnetAddress(ip: string): boolean {
  * Funnel request is refused even if the header were ever missing. The address is clientAddress's (server/clientAddress.ts,
  * w5535): the last forwarded entry from a trusted proxy on this machine, else the connection's own.
  */
+/**
+ * w8913 cell mode (docs/multi-project.md §4.2, item 5): every request reaches a cell from the hub, so its own address says
+ * nothing. A cell sets this to read where the hub judged the request came from (its signed x-ff-reach); a request the hub
+ * did not sign has no reach and is treated as from outside. Unset (the hub, every portal that is not a cell), nothing changes.
+ */
+let signedReach: ((req: Pick<http.IncomingMessage, 'headers' | 'socket'>) => 'tailnet' | 'funnel' | 'outside' | undefined) | undefined;
+export function useSignedReach(fn: typeof signedReach) {
+  signedReach = fn;
+}
+
 export function tailnetOnly(req: Pick<http.IncomingMessage, 'headers' | 'socket'>, what = 'the orchestrator chat'): string | undefined {
+  if (signedReach) {
+    const reach = signedReach(req);
+    if (reach === 'tailnet') return undefined;
+    if (reach === 'funnel') return `this request came in through Tailscale Funnel (the public internet); ${what} is tailnet-only`;
+    return `this request did not come from the tailnet (a Tailscale address); ${what} is tailnet-only`;
+  }
   if (req.headers['tailscale-funnel-request'] !== undefined) return `this request came in through Tailscale Funnel (the public internet); ${what} is tailnet-only`;
   // A proxy on this machine forwarded it, but trustProxy is off, so its client is unknown: not "this machine" (w5535).
   if (untrustedProxied(req)) return `this request came through a proxy the portal does not trust (trustProxy is off); ${what} is tailnet-only`;

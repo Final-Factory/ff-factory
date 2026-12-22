@@ -1,0 +1,1 @@
+- The Waiting on you list, while it reads your projects, shows the same grey line with a spinner as the chat beside it, on the same line (w8982).

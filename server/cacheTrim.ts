@@ -24,7 +24,8 @@ export const LIBRARY_CACHES = ['BuildCache', 'BurstCache'];
  *   newest build wrote (within an hour of the newest write), then the newest folders up to `buildCacheGB`, like that prune's
  *   least-recently-used order (V: keeps no access times: a file's access time is its write time, measured 2026-11-01).
  * - Never: BurstCache/JIT (the editor's own Burst code; an entry of an unchanged package assembly is old and still in use,
- *   and nothing on disk tells which by its write time; `ff-leftovers` alone goes by access time, idleJitEntries, w5280), PlayerDataCache and EntitySceneBundles (a build trusts them whole), Artifacts, Bee,
+ *   and nothing on disk tells which by its write time; it goes by access time instead, idleJitEntries, w5280: in `ff-leftovers` and,
+ *   since w9081, the daemon's hourly and low passes, rule `sandbox-lib-jit-idle`), PlayerDataCache and EntitySceneBundles (a build trusts them whole), Artifacts, Bee,
  *   ScriptAssemblies, PackageCache. Those go only as a last resort (cleanup.ts, `sandbox-lib-cache-last-resort`).
  *
  * Never while an editor or a batchmode build has the project open (Temp/UnityLockfile).
@@ -156,6 +157,14 @@ export async function staleCacheEntries(project: string, policy: TrimPolicy = TR
  */
 export const JIT_IDLE_DAYS = 14;
 
+/**
+ * Cap for BurstCache/JIT on volumes that do not record access times (Windows ReFS Dev Drives F:/V:, noatime mounts; w9563).
+ * A healthy working Unity sandbox holds ~1.4 GiB of JIT libraries (BEAST slot1, measured 2026-12-17), whereas uncapped
+ * noatime sandboxes grew to 26.8–27.4 GiB each (25.8 GiB >30 days old). Above this cap, libraries older than JIT_IDLE_DAYS
+ * are pruned oldest-first down to the cap; Burst recompiles any evicted bundle on demand.
+ */
+export const JIT_NOATIME_CAP_BYTES = 8 * 1024 ** 3;
+
 /** An access time an hour past the write time somewhere in the folder: the volume records reads (V: does not, w4394). */
 const READS_RECORDED_MS = 3_600_000;
 
@@ -177,37 +186,68 @@ async function newestTouch(p: string): Promise<{ bytes: number; touched: number;
 }
 
 /**
- * The JIT bundles of `<project>/Library/BurstCache/JIT` nobody loaded for `days` (w5280): `<hash>.bundle` and its
- * `<hash>.bundle.dSYM` go together, judged by the newest access or write time of either. The manifest
- * (BurstCacheManifest.cm) and Hashes stay; Burst compiles a missing bundle again on its next load. Nothing where the volume
- * keeps no access times (no entry read an hour after it was written: Windows' V:, a noatime mount), since there an old
- * bundle in daily use looks idle. Never for the Library seed: nothing loads it, so its access times say nothing, and every one
- * of m5's 1,589 seed bundles was in a sandbox read within 14 days (measured 2026-11-23). Reads only.
+ * A Burst JIT library's own file, by the editor's OS (w9061): `<hash>.bundle` on macOS, `<hash>.so` on Linux (biscuit's slot1:
+ * 2,276 of them, 23 GB, measured 2026-12-12), `<hash>.dll` on Windows; Burst.Compiler.IL.dll names all three, with `.dSYM` and
+ * `.pdb` beside them. Its sidecars are the entries named `<hash>.<more>` (`<hash>.bundle.dSYM`, `<hash>.pdb`, a debug file).
  */
-export async function idleJitEntries(project: string, days = JIT_IDLE_DAYS, now = Date.now()): Promise<StaleEntry[]> {
+const JIT_LIB = /^([^.]+)\.(?:bundle|so|dll)$/i;
+
+/**
+ * The JIT libraries of `<project>/Library/BurstCache/JIT` nobody loaded for `days` (w5280, w9061): `<hash>.bundle`, `.so` or
+ * `.dll` and its sidecars (`<hash>.bundle.dSYM`, `<hash>.pdb`) go together, judged by the newest access or write time of any of
+ * them. The manifest (BurstCacheManifest.cm) and Hashes stay; Burst compiles a missing library again on its next load. Nothing
+ * where the volume keeps no access times (no entry read an hour after it was written: Windows' V:, a noatime mount), since there
+ * an old library in daily use looks idle. Never for the Library seed: nothing loads it, so its access times say nothing, and
+ * every one of m5's 1,589 seed bundles was in a sandbox read within 14 days (measured 2026-11-23). Reads only.
+ */
+export async function idleJitEntries(project: string, days = JIT_IDLE_DAYS, now = Date.now(), noAtimeCapBytes = JIT_NOATIME_CAP_BYTES): Promise<StaleEntry[]> {
   const jit = path.join(project, 'Library', 'BurstCache', 'JIT');
-  const names = (await fs.promises.readdir(jit).catch(() => [] as string[])).filter((n) => /\.bundle$/i.test(n));
-  const seen: { bundle: string; parts: { path: string; bytes: number }[]; touched: number }[] = [];
-  let reads = false;
+  const names = await fs.promises.readdir(jit).catch(() => [] as string[]);
+  const libs = new Map<string, { lib: string; members: string[] }>();
   for (const n of names) {
+    const m = JIT_LIB.exec(n);
+    if (m) libs.set(m[1].toLowerCase(), { lib: n, members: [] });
+  }
+  for (const n of names) libs.get(n.split('.')[0].toLowerCase())?.members.push(n);
+  const seen: { bundle: string; parts: { path: string; bytes: number }[]; bytes: number; touched: number }[] = [];
+  let reads = false;
+  for (const { lib, members } of libs.values()) {
     const parts: { path: string; bytes: number }[] = [];
+    let bytes = 0;
     let touched = 0;
-    for (const p of [path.join(jit, n), path.join(jit, `${n}.dSYM`)]) {
+    for (const p of members.map((n) => path.join(jit, n))) {
       const t = await newestTouch(p);
       if (!t) continue;
       parts.push({ path: p, bytes: t.bytes });
+      bytes += t.bytes;
       touched = Math.max(touched, t.touched);
       reads ||= t.read;
     }
-    seen.push({ bundle: n, parts, touched });
+    seen.push({ bundle: lib, parts, bytes, touched });
   }
-  if (!reads) return [];
   const cut = now - days * 86_400_000;
   const stale: StaleEntry[] = [];
+  if (!reads) {
+    // w9563: on noatime volumes (Windows ReFS Dev Drives F:/V:), only prune once total JIT bytes exceed noAtimeCapBytes,
+    // keeping everything younger than `days` and the newest bundles up to the cap.
+    const total = seen.reduce((n, s) => n + s.bytes, 0);
+    if (!noAtimeCapBytes || total <= noAtimeCapBytes) return [];
+    const sorted = [...seen].sort((a, b) => b.touched - a.touched || a.bundle.localeCompare(b.bundle));
+    let kept = 0;
+    for (const s of sorted) {
+      if (s.touched >= cut || kept + s.bytes <= noAtimeCapBytes) {
+        kept += s.bytes;
+        continue;
+      }
+      const ago = Math.floor((now - s.touched) / 86_400_000);
+      for (const p of s.parts) stale.push({ path: p.path, bytes: p.bytes, why: `a Burst JIT bundle written ${ago} days ago past the ${(noAtimeCapBytes / 1024 ** 3).toFixed(1)} GB noatime cap (${s.bundle} and its debug files; w9563)` });
+    }
+    return stale;
+  }
   for (const s of seen) {
     if (s.touched >= cut) continue;
     const ago = Math.floor((now - s.touched) / 86_400_000);
-    for (const p of s.parts) stale.push({ path: p.path, bytes: p.bytes, why: `a Burst JIT bundle nobody loaded for ${ago} days (the newest access or write of ${s.bundle} and its dSYM; ${days} days idle go, w5280)` });
+    for (const p of s.parts) stale.push({ path: p.path, bytes: p.bytes, why: `a Burst JIT bundle nobody loaded for ${ago} days (the newest access or write of ${s.bundle} and its debug files; ${days} days idle go, w5280, w9061)` });
   }
   return stale;
 }

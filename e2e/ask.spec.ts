@@ -246,9 +246,9 @@ test('w2664: a 4-option design pick with 2 stills each shows all 10 stills and a
   const src = path.join(review, 'w000-options', '1-option-A-left-of-item-rows-1920.png');
   const names = ['q-desk', 'q-dock', ...['strip', 'card', 'tiles', 'banner'].flatMap((n) => [`${n}-desk`, `${n}-dock`])];
   for (const n of names) fs.copyFileSync(src, path.join(dir, `${n}.png`));
-  const p = (n: string) => `![${n}](<${dir.split(path.sep).join('/')}/${n}.png>)`;
+  const p = (n: string) => `![Station info ${n} layout preview](<${dir.split(path.sep).join('/')}/${n}.png>)`;
   const tag = uniq('w2664');
-  const opt = (l: string, n: string) => ({ label: `${l} ${tag}`, description: `What ${l} does. ${p(`${n}-desk`)} ${p(`${n}-dock`)}` });
+  const opt = (l: string, n: string) => ({ label: `${l} ${tag}`, description: `What ${l} does; no performance change. ${p(`${n}-desk`)} ${p(`${n}-dock`)}` });
   const me = await appState(page.request);
   await useTool(page.request, me.orchestratorId, 'ask_person', {
     question: `Which Station Info design should I build? ${tag} ${p('q-desk')} ${p('q-dock')}`,
@@ -273,11 +273,11 @@ test('w2664: a 4-option design pick with 2 stills each shows all 10 stills and a
 // w7369 (lothsahn, 2026-12-01: "What is this question about?"): a card stands on its own. One with no plain line on what the
 // request is and why it asks now is refused, saying what to add; the line shows under the question, above the answers, in the
 // chat and on the Waiting tab.
-test('w7369: a card with no line on what it is about is refused; the line shows under the question, above the answers', async ({ authed: page }) => {
+test('w7369: a card with no line on what it is about is refused; the line shows in the chat under the question, and on a Waiting card under the answers (w8983)', async ({ authed: page }) => {
   const tag = uniq('w7369');
   const me = await appState(page.request);
   const bare = {
-    question: `Post the review of w7355 (${tag})?`,
+    question: `Post the review of w7355 (folder read change, ${tag})?`,
     options: [
       { label: `Post it from my account (${tag})`, description: 'I post the review comment under your name today.', recommended: true },
       { label: `Skip it (${tag})`, description: 'Nothing is posted; the review stays in my report.' },
@@ -298,6 +298,7 @@ test('w7369: a card with no line on what it is about is refused; the line shows 
   await page.goto('/#/dispatcher/waiting');
   const wait = page.getByTestId('waiting-tab').locator('.qc').filter({ hasText: tag });
   await expect(wait.getByTestId('qc-what')).toHaveText(about);
-  expect(await y(wait.getByTestId('qc-what'))).toBeLessThan(await y(wait.getByTestId('qc-option').first()));
+  // w9022 (lothsahn): what it is about leads the card, above the question, the same on every card.
+  expect(await y(wait.getByTestId('qc-what'))).toBeLessThan(await y(wait.getByTestId('qc-question')));
   await shot(page, 'w7369-waiting', wait);
 });

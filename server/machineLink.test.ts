@@ -137,9 +137,10 @@ test('w1596: a worker install says it updates over its link; the portal sends th
   assert.equal(r.commit, s.repo.commit);
   const f = updateFiles(s.appDir);
   assert.equal(git(f.src, 'rev-parse', 'HEAD'), s.repo.commit, "the install's checkout is at the portal's commit");
+  // w9796: the mark is written off the event loop, just after the report went
+  await until('the daemon marked the report sent', () => readJson<UpdateJob>(f.job)?.reported === true);
   const job = readJson<UpdateJob>(f.job)!;
   assert.deepEqual([job.form, job.commit, job.flags, job.service, job.root], ['update', s.repo.commit, { maxUnity: 2 }, 'com.fffactory.linktest', s.root]);
-  assert.equal(job.reported, true, 'the daemon marked the report sent');
   await s.d.selfUpdate.tick();
   assert.deepEqual(removed, ['com.fffactory.linktest'], "the ended job's task or LaunchAgent is removed once reported");
   assert.equal(readJson<UpdateJob>(f.job)?.removed, true);
@@ -358,7 +359,8 @@ test('w1596: a restart over the link answers, then the daemon exits for its supe
     await new Promise((r) => setTimeout(r, 300));
   };
   const ticking = s.d.selfUpdate.tick();
-  assert.equal(removal, true, 'the removal is under way');
+  // w9796: the tick reads the job off the event loop first
+  await until('the removal is under way', () => removal);
   await s.mm.linkControl('mx', 'uninstall');
   await ticking;
   assert.equal(readJson<UpdateJob>(updateFiles(s.appDir).job)?.form, 'uninstall');
@@ -681,27 +683,36 @@ test('w5938: a stall check that comes late (the daemon blocked its own loop) is 
   const seen: (string | null)[] = [];
   const port = await new Promise<number>((r) => portal.on('message', (m: { port?: number; range?: string | null }) => (m.port ? r(m.port) : seen.push(m.range ?? null))));
   // beast, 2026-11-26: LoopWatch logged the loop blocked 40-72 s; here 4 s or more, outside a timer (a sync call in an
-  // immediate callback), from just after the first 1000 bytes are written, so the stall check (3 s) falls due inside
-  // the block and the next turn of the loop runs it, late, before it reads the bytes the portal sent meanwhile. The stall
-  // window is 3 s, not 300 ms: at load 55-90 the portal thread took over 300 ms, and once over 1 s, to send its first
+  // immediate callback), from just after the first 1000 bytes are written and counted, so the stall check (3 s) falls due
+  // inside the block and the next turn of the loop runs it, late, before it reads the bytes the portal sent meanwhile. The
+  // stall window is 3 s, not 300 ms: at load 55-90 the portal thread took over 300 ms, and once over 1 s, to send its first
   // bytes (biscuit, w6057), a real stall by this rule; 3 s keeps that out and still falls due inside the block.
-  const blockAfterFirstBytes = (part: string) => {
-    const block = () => {
-      portal.postMessage('send');
-      const at = Date.now();
-      Atomics.wait(flag, 0, 0, 10_000);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, 4000 - (Date.now() - at)));
-    };
-    // The part on disk at 1000 bytes; one more turn so the loop has taken the write's completion (the download's count).
-    const look = () => ((fs.statSync(part, { throwIfNoEntry: false })?.size ?? 0) >= 1000 ? setImmediate(block) : setImmediate(look));
-    setImmediate(look);
+  // w9492: trigger the block from downloadBundle's `counted` hook (added in w6967), not by polling the part's size on disk
+  // with setImmediate + fs.statSync. The write lands on disk on libuv's threadpool before its completion resumes the loop
+  // and increments `size`, so on a loaded runner (CI run 49941032435) the block ran while `size` was still 0 and the late
+  // check logged `at 0 of 20000 bytes` (filtered out below) instead of `at 1000 of 20000 bytes`.
+  const block = () => {
+    portal.postMessage('send');
+    const at = Date.now();
+    Atomics.wait(flag, 0, 0, 10_000);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, 4000 - (Date.now() - at)));
   };
   const run = async (sub: string, lateMs: number) => {
     const lines: string[] = [];
+    let blocked = false;
     Atomics.store(flag, 0, 0);
     Atomics.store(flag, 1, 1);
-    blockAfterFirstBytes(path.join(dir, sub, `${b.sha256.slice(0, 16)}.bundle.part`));
-    const file = await downloadBundle(`http://127.0.0.1:${port}`, 'tok', b, path.join(dir, sub), fetch, { stallMs: 3000, lateMs, log: (l) => lines.push(l) });
+    const file = await downloadBundle(`http://127.0.0.1:${port}`, 'tok', b, path.join(dir, sub), fetch, {
+      stallMs: 3000,
+      lateMs,
+      log: (l) => lines.push(l),
+      counted: (n) => {
+        if (!blocked && n >= 1000) {
+          blocked = true;
+          setImmediate(block);
+        }
+      },
+    });
     assert.equal(createHash('sha256').update(fs.readFileSync(file)).digest('hex'), b.sha256);
     assert.equal(Atomics.load(flag, 0), 1, 'the portal sent the rest while this loop was blocked');
     return lines;

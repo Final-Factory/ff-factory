@@ -45,6 +45,7 @@ const discovered: Record<string, string[]> = {
   'machine-credential': [...file('server/vaultCli.ts').matchAll(/sub === '([a-z-]+)'/g)].map((m) => m[1]),
   apikey: [...file('server/memberKeyCli.ts').matchAll(/sub === '([a-z-]+)'/g)].map((m) => m[1]),
   user: [...file('server/userCli.ts').matchAll(/sub === '([a-z-]+)'/g)].map((m) => m[1]),
+  cell: labels(file('deploy/vm/guest/fff-cell'), /^case "\$\{1:-help\}" in\n/m, '  ').filter((x) => /^[a-z]/.test(x)),
   migrate: [...file('scripts/fff-migrate.ts').matchAll(/'(--[a-z-]+)': '[a-z-]+'/g)].map((m) => m[1]).concat(file('scripts/fff-migrate.ts').includes("case '--help'") ? ['--help'] : []),
 };
 
@@ -76,7 +77,7 @@ test("the server's guard lets through every allowed form and refuses every chang
     }
     for (const a of f.allowed) assert.equal(shell(`fffctl ${cmd} ${a === 'N' ? '300' : a}`.trim()), undefined, `fffctl ${cmd} ${a}`);
     for (const o of f.ops ?? []) assert.equal(shell(`fffctl ${cmd} ${o}`), undefined, `fffctl ${cmd} ${o}`);
-    if (['vault', 'machine-credential', 'migrate', 'apikey', 'user'].includes(cmd)) {
+    if (['vault', 'machine-credential', 'migrate', 'apikey', 'user', 'cell'].includes(cmd)) {
       for (const c of f.changes.filter((x) => !(f.ops ?? []).includes(x))) assert.match(shell(`fffctl ${cmd} ${c}`) ?? '', /a person's/, `fffctl ${cmd} ${c}`);
     }
   }
@@ -98,5 +99,8 @@ test('fff-ops-priv has a case for exactly the commands the guard lets through, a
   assert.deepEqual([...new Set(real)].sort(), [...new Set(OPS_FFFCTL)].sort(), 'the guard (OPS_FFFCTL) and fff-ops-priv disagree');
   for (const [cmd, f] of Object.entries(FFFCTL_FORMS)) if (!OPS_FFFCTL.includes(cmd)) assert.ok(!real.includes(cmd), `fff-ops-priv has a case for ${cmd}, which is a person's`);
   // The wrapper pins the vault's forms in its source: list, list --names, help, and nothing that changes it.
-  for (const w of FFFCTL_FORMS.vault.changes) assert.ok(!new RegExp(`^\\s+${w}\\)`, 'm').test(main), `fff-ops-priv has a ${w} case`);
+  // (Within its vault case: `user add` is the ops worker's, w8913, `vault add` a person's.)
+  const vault = main.slice(main.indexOf('\n  vault)'), main.indexOf('\n  machine-credential)'));
+  assert.ok(vault.length > 100 && vault.includes('vault list --names'), 'found the vault case');
+  for (const w of FFFCTL_FORMS.vault.changes) assert.ok(!new RegExp(`^\\s+${w}\\)`, 'm').test(vault), `fff-ops-priv has a vault ${w} case`);
 });

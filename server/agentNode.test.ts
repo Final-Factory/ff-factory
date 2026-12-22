@@ -833,7 +833,7 @@ test('w5581: the firewall read, run, finds BEAST\'s wide node rule and passes a 
   assert.deepEqual(wide?.wide, [node], 'BEAST: RemoteAddress Any is wide');
   assert.deepEqual(wide?.missing, []);
   assert.deepEqual(wide?.peers, [], 'loopback and tailnet peers, and connections to other ports, are not counted');
-  assert.equal(wide?.read, 'apps=2 addrs=2 inbound=1');
+  assert.equal(wide?.read, 'apps=2 addrs=2 inbound=1 via=cim');
   assert.deepEqual(parseFirewallCheck(runCheck(node, ['100.64.0.0/255.192.0.0', 'fd7a:115c:a1e0::/48']))?.wide, [], 'tailnet only');
   assert.deepEqual(parseFirewallCheck(runCheck(node, ['100.64.0.0/255.192.0.0', 'LocalSubnet']))?.wide, [node], 'anything beside the tailnet is wide');
   assert.deepEqual(parseFirewallCheck(runCheck(node, ['Any'], { inBulk: false }))?.wide, [node], 'a rule missing from the bulk read is read on its own');

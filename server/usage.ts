@@ -4,10 +4,11 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { HOST_ROLES, roleNames, type Config, type HostRole } from './config.ts';
-import { noSessionLimit, type AccountUsage, type PlanUsage, type SessionInfo, type SessionKind, type UsageMeter } from '../shared/types.ts';
+import { noSessionLimit, type AccountUsage, type AgyPlan, type PlanUsage, type SessionInfo, type SessionKind, type UsageMeter } from '../shared/types.ts';
 import { checkObject, readJsonDurable, SnapshotFile, writeJsonDurable } from './durable.ts';
 import { dryRun } from './dryRun.ts';
 import { tokenPipeOptions } from './tokenPipe.ts';
+import { agyPlanView } from '../shared/agyPlanView.ts';
 
 /**
  * The user's Claude plan usage: the weekly limit, the 5-hour session limit and any per-model weekly limit,
@@ -132,6 +133,26 @@ export function accountLines(accounts: AccountUsage[], sessions: Map<string, Acc
       const live = a.sessionIds.map((id) => sessions.get(id)).filter((s): s is AccountSession => !!s && s.status !== 'stopped' && s.status !== 'error');
       const who = live.length ? live.map(agentName).join(', ') : 'no agent right now';
       return `- ${a.label} [${[...a.where, `agents on it: ${who}`].join('; ')}]: ${usageSummary(a.usage, now)}`;
+    }),
+  ];
+}
+
+/**
+ * w9097: the same lines for the Antigravity CLI sign-ins (AppState.antigravity), after the Claude accounts': the orchestrator
+ * sees both engines' quota and who runs on each. Nothing when there are none.
+ */
+export function agyPlanLines(plans: AgyPlan[], sessions: Map<string, AccountSession>, now: Date): string[] {
+  if (!plans.length) return [];
+  return [
+    `Antigravity sign-ins in use (${plans.length}):`,
+    ...plans.map((p) => {
+      const v = agyPlanView(p);
+      const live = p.sessionIds.map((id) => sessions.get(id)).filter((s): s is AccountSession => !!s && s.status !== 'stopped' && s.status !== 'error');
+      const who = live.length ? live.map(agentName).join(', ') : 'no agent right now';
+      const asOf = p.checkedAt ? `, as of ${new Date(p.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
+      const meters = v.groups.flatMap((g) => g.meters.filter((m) => m.pct !== undefined).map((m) => `${g.name} ${m.label} ${m.value} used${m.resetsAt ? `, ${describeReset(m.resetsAt, now)}` : ''}`));
+      const usage = meters.length ? `Antigravity plan usage${asOf}: ${meters.join('; ')}` : `Antigravity plan ${v.unknown ?? 'usage unknown'}${asOf}`;
+      return `- ${p.name}${p.owner ? ` (${p.owner}'s)` : ''} [agents on it: ${who}]: ${usage}${v.error ? `; last check failed: ${v.error}` : ''}`;
     }),
   ];
 }
@@ -273,6 +294,8 @@ export const machineLogin = (machineId: string) => `login:${machineId}`;
  * SessionInfo.account when the process starts (server/sessions.ts).
  */
 export function accountKeyOf(env: Record<string, string | undefined>): string {
+  // w8912: a session on agy runs on a Google sign-in, never on the host's Claude login: its own key, by the bundle's hash
+  if (env.FF_AGY_BUNDLE) return tokenKey(env.FF_AGY_BUNDLE).replace(/^token:/, 'agy:');
   const t = env.CLAUDE_CODE_OAUTH_TOKEN;
   return t ? tokenKey(t) : HOST_LOGIN;
 }
@@ -661,12 +684,30 @@ interface UsageFile {
   holds?: Record<string, { noScopeAt?: number; retryAt?: number }>;
   /** Tokens Claude refused (w1745), by token key: which window, until when, why. */
   outs?: Record<string, TokenOutMark>;
+  /** Tokens Claude refused outright (w8924, an auth or entitlement refusal), by token key: when and why. */
+  refused?: Record<string, TokenRefusal>;
+}
+
+/**
+ * w8924: Claude refused a vault token itself, not by a limit: a turn ended on an auth or entitlement refusal (ledgerRules
+ * authRefused: "Your organization has disabled Claude subscription access for Claude Code", "Invalid API key", a revoked
+ * token, a disabled account). Unlike an out mark it has no reset: the token is unusable for every job until a person clears
+ * it (clearOuts: clear_token_mark, the Refresh usage button) or rotates the token (a new value is a new key).
+ */
+export interface TokenRefusal {
+  /** Epoch ms: when it was refused. */
+  at: number;
+  /** What refused it and where: the refusal's own words, the session. */
+  why: string;
 }
 
 /**
  * A vault token Claude refused (w1745, docs/vault.md "When a token runs out"): a session on it got a rejected rate-limit answer
  * or ended its turn on Claude's usage-limit line. That window counts as 100% (used up) until `until`, whatever a poll reads
- * meanwhile, so no agent is handed it again, and none is moved back onto it, before its reset.
+ * meanwhile, so no agent is handed it again, and none is moved back onto it, before its reset. A poll never ends or
+ * shortens a mark: the meters do not show every limit (a model's own weekly limit refuses a token whose weekly meter is
+ * low). Only a person ends one early (w8737, clearOuts: the Refresh usage button, an owner's clear_token_mark), and at its
+ * reset one real request checks it, once (recheckOuts): refused again, it is marked until the reset that refusal names.
  */
 export interface TokenOutMark {
   field: 'session' | 'weekly';
@@ -686,6 +727,48 @@ export function withOut(u: PlanUsage | undefined, o: TokenOutMark | undefined, n
   return { ...base, [o.field]: meter };
 }
 
+/** A mark with its token's key and label ("vault-ben-1 …nQAA"), for a list or a clear's answer. Never a token. */
+export type OutLine = TokenOutMark & { key: string; label: string; refused?: true };
+
+/** What one real request on a token answered (probeToken): served, or refused by a plan limit, with what the refusal named. */
+export type TokenProbe = { ok: true } | { ok: false; field?: 'session' | 'weekly'; resetAt?: number };
+
+/** After a mark's reset, how long until its one re-check (w8737): the reset has settled on Claude's side. */
+const RECHECK_AFTER_MS = 5_000;
+
+/**
+ * One real request on a token (w8737, the re-check at a mark's reset): the one-output-token Haiku request fetchTokenLimits
+ * makes, read for whether Claude served it. HTTP 429 that is not marked allowed is a plan-limit refusal; its headers name
+ * the window (anthropic-ratelimit-unified-representative-claim) and its reset (-reset, else that window's own). Anything
+ * else that is not a success throws: it says nothing about the limit.
+ */
+export async function probeToken(token: string, fetchImpl: typeof fetch = fetch, timeoutMs = 30_000): Promise<TokenProbe> {
+  let res: Response;
+  try {
+    res = await fetchImpl(MESSAGES_URL, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20', 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-haiku-4-5-20251001',
+        max_tokens: 1,
+        system: "You are Claude Code, Anthropic's official CLI for Claude.",
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    await res.text();
+  } catch (e) {
+    throw new UsageFetchError(`the API could not be reached: ${scrub((e as Error).message).slice(0, 150)}`);
+  }
+  if (res.ok) return { ok: true };
+  const head = (k: string) => res.headers.get(`anthropic-ratelimit-unified-${k}`) ?? '';
+  if (res.status !== 429 || /^allowed/.test(head('status'))) throw new UsageFetchError(`the probe got HTTP ${res.status}`, undefined, res.status);
+  const claim = head('representative-claim');
+  const field = claim === 'five_hour' ? 'session' : claim.startsWith('seven_day') ? 'weekly' : undefined;
+  const secs = [head('reset'), head(field === 'session' ? '5h-reset' : '7d-reset')].map(Number).find((n) => Number.isFinite(n) && n > 0);
+  return { ok: false, field, resetAt: secs === undefined ? undefined : secs * 1000 };
+}
+
 /** How the tracker reaches the network and its log; tests pass fakes. */
 export interface UsageDeps {
   /** This host's stored login, through the CLI (fetchPlanUsage). */
@@ -694,6 +777,8 @@ export interface UsageDeps {
   fetchToken?: (token: string) => Promise<UsageReply>;
   /** A token's weekly and session numbers from the API's rate-limit headers (fetchTokenLimits), while the endpoint rate-limits it. */
   fetchTokenLimits?: (token: string) => Promise<UsageReply>;
+  /** One real request on a token (probeToken): the re-check at a mark's reset (w8737). */
+  probeToken?: (token: string) => Promise<TokenProbe>;
   /** One line per poll: which credential, whether it answered. Never a credential. */
   log?: (line: string) => void;
   /** Tests: the per-request deadline (ANSWER_MS). */
@@ -745,6 +830,11 @@ export class UsageTracker {
   private readonly freshKeys = new Set<string>();
   /** Tokens Claude refused, by token key (w1745, markOut). */
   private readonly outs = new Map<string, TokenOutMark>();
+  /** Tokens Claude refused outright (w8924, markRefused), by token key: no reset, a person clears them. */
+  private readonly refusals = new Map<string, TokenRefusal>();
+  /** Each mark's one re-check at its reset (w8737, armRecheck), by token key. */
+  private readonly recheckTimers = new Map<string, NodeJS.Timeout>();
+  private readonly probe: NonNullable<UsageDeps['probeToken']>;
 
   constructor(cfg: Config, changed: () => void, deps: UsageDeps = {}) {
     this.cfg = cfg;
@@ -752,6 +842,7 @@ export class UsageTracker {
     this.fetchLogin = deps.fetchLogin ?? ((env) => fetchPlanUsage(env, { cwd: this.cfg.dataDir, claudeExecutable: this.cfg.claudeExecutable }));
     this.fetchToken = deps.fetchToken ?? ((token) => fetchTokenUsage(token));
     this.fetchTokenLimits = deps.fetchTokenLimits ?? ((token) => fetchTokenLimits(token));
+    this.probe = deps.probeToken ?? ((token) => probeToken(token));
     this.log = deps.log ?? ((line) => console.log(line));
     this.answerMs = deps.answerMs ?? ANSWER_MS;
     this.file = path.join(cfg.dataDir, 'usage.json');
@@ -774,7 +865,11 @@ export class UsageTracker {
           if (h.noScopeAt && now - h.noScopeAt < NO_SCOPE_RETRY_MS) this.noScope.set(k, h.noScopeAt);
           if (h.retryAt && h.retryAt > now) this.retryAt.set(k, h.retryAt);
         }
-        for (const [k, o] of Object.entries(f.outs ?? {})) if (o && o.until > now && (o.field === 'session' || o.field === 'weekly')) this.outs.set(k, o);
+        for (const [k, o] of Object.entries(f.outs ?? {})) if (o && o.until > now && (o.field === 'session' || o.field === 'weekly')) {
+          this.outs.set(k, o);
+          this.armRecheck(k);
+        }
+        for (const [k, r] of Object.entries(f.refused ?? {})) if (r && typeof r.at === 'number' && typeof r.why === 'string') this.refusals.set(k, r);
       }
     } catch {
       // first run
@@ -797,20 +892,150 @@ export class UsageTracker {
    */
   usageOf(key: string, now: number = Date.now()): PlanUsage | undefined {
     const u = this.entries.get(key)?.usage;
-    return withOut(effectiveUsage(u, now, !!u && (!this.freshKeys.has(key) || !!u.error)), this.outOf(key, now), now);
+    const read = withOut(effectiveUsage(u, now, !!u && (!this.freshKeys.has(key) || !!u.error)), this.outOf(key, now), now);
+    const r = this.refusals.get(key);
+    if (!r) return read;
+    // w8924: a refused token reads as refused whatever its meters say (judge: pool:refused, unusable for every job).
+    return { ...(read ?? { available: false, asOf: new Date(r.at).toISOString(), models: [] }), refused: { at: new Date(r.at).toISOString(), why: r.why } };
+  }
+
+  /**
+   * w8924: Claude refused this token itself (an auth or entitlement refusal, ledgerRules authRefused). It is unusable for every
+   * job, every role's pick included, until a person clears it (clearOuts) or rotates the token. True when it is newly marked
+   * (the caller tells the token's owner once); false when it already was, or the key is no vault token's.
+   */
+  markRefused(key: string, r: TokenRefusal, label?: string): boolean {
+    if (!key.startsWith('token:') || this.refusals.has(key)) return false;
+    this.refusals.set(key, r);
+    this.log(`usage: ${label ?? 'a vault token'} is refused (w8924): ${r.why}; it is unusable for every job until a person clears its mark (clear_token_mark, Refresh usage) or rotates it`);
+    this.save();
+    this.changed();
+    return true;
+  }
+
+  /** The token's refusal (w8924), else undefined. */
+  refusedOf(key: string): TokenRefusal | undefined {
+    return this.refusals.get(key);
+  }
+
+  /** Every refused token (w8924), by key. */
+  refusedNow(): [string, TokenRefusal][] {
+    return [...this.refusals];
   }
 
   /**
    * Claude refused this token (w1745): a rejected rate-limit answer, or a turn that ended on its usage-limit line. Its window
    * counts as used up (100%) until `mark.until` (its reset), so the pool skips it for every new process and the agents on it
-   * move at their next turn. A mark that ends later replaces an earlier one; a poll never shortens it.
+   * move at their next turn. A mark that ends later replaces an earlier one; a poll never shortens it. A person clears it
+   * (clearOuts, w8737), and at its end one probe re-checks the token (recheckOuts).
    */
   markOut(key: string, mark: TokenOutMark, label?: string) {
     if (!key.startsWith('token:') || !(mark.until > mark.at)) return;
     const was = this.outOf(key, mark.at);
     if (was && was.until >= mark.until) return;
     this.outs.set(key, mark);
+    this.armRecheck(key);
     this.log(`usage: ${label ?? 'a vault token'} is out (w1745): ${mark.why}; its ${mark.field === 'weekly' ? 'weekly' : '5-hour'} window counts as used up until ${new Date(mark.until).toISOString()}`);
+    this.save();
+    this.changed();
+  }
+
+  /** A marked token's label for a log line or an answer ("vault-ben-1 …nQAA"): its entry's, else the vault's. Never a token. */
+  private outLabel(key: string): string {
+    return this.entries.get(key)?.label ?? this.tokens().find((x) => tokenKey(x.token) === key)?.label ?? 'a vault token';
+  }
+
+  /** Every mark that holds now (w1745), with its token's label: what clear_token_mark lists. */
+  outsList(now: number = Date.now()): OutLine[] {
+    return [...this.outsNow(now).map(([key, o]) => ({ ...o, key, label: this.outLabel(key) })), ...[...this.refusals].map(([k, r]) => this.refusalLine(k, r))];
+  }
+
+  /** A refusal (w8924) as a mark's line: no reset (`until` is when it was refused), `refused` set. */
+  private refusalLine(key: string, r: TokenRefusal): OutLine {
+    return { key, label: this.outLabel(key), field: 'weekly', until: r.at, at: r.at, why: r.why, refused: true };
+  }
+
+  /**
+   * A person clears marks (w8737; lothsahn, 2026-12-06: "manually clicking refresh usage in the portal removes all marks
+   * too", "you should have a tool to clear a mark"): `which` is "all", or one token by its label, its vault name or its
+   * last four characters. Each goes from memory and from usage.json, with one journal line; its re-check is dropped. The
+   * token counts by its readings again, and a token Claude still refuses is marked again at its next refusal (markOut).
+   * Used after a plan limit reset: on 2026-12-06 vault-lothsahn-1 was refused at 21:57Z, its plan was reset at 22:08Z and
+   * the mark held the pool "used up" for a week more. Returns what it cleared.
+   */
+  clearOuts(which: string, by: string): OutLine[] {
+    const want = which.trim().toLowerCase().replace(/^…/, '');
+    const cleared: OutLine[] = [];
+    for (const line of this.outsList()) {
+      if (line.refused) continue;
+      const l = line.label.toLowerCase();
+      const [name, last4 = ''] = l.split(' …');
+      if (want !== 'all' && want !== l && want !== name && want !== last4) continue;
+      this.outs.delete(line.key);
+      clearTimeout(this.recheckTimers.get(line.key));
+      this.recheckTimers.delete(line.key);
+      this.log(`usage: ${line.label} is no longer out (w8737): ${by} cleared its mark (its ${line.field === 'weekly' ? 'weekly' : '5-hour'} window counted as used up until ${new Date(line.until).toISOString()}: ${line.why}); a refusal marks it again`);
+      cleared.push(line);
+    }
+    // w8924: a refusal is cleared the same way (a person says the token works again); a token Claude still refuses is marked again.
+    for (const [k, r] of [...this.refusals]) {
+      const lbl = this.outLabel(k);
+      const l = lbl.toLowerCase();
+      const [name, last4 = ''] = l.split(' …');
+      if (want !== 'all' && want !== l && want !== name && want !== last4) continue;
+      this.refusals.delete(k);
+      this.log(`usage: ${lbl} is no longer refused (w8924): ${by} cleared its mark (${r.why}); a refusal marks it again`);
+      cleared.push(this.refusalLine(k, r));
+    }
+    if (cleared.length) {
+      this.save();
+      this.changed();
+    }
+    return cleared;
+  }
+
+  /** One timer per mark, for its one re-check just after its reset (w8737); a new mark for the token replaces it. */
+  private armRecheck(key: string) {
+    clearTimeout(this.recheckTimers.get(key));
+    const o = this.outs.get(key);
+    if (!o) return;
+    const timer = setTimeout(() => void this.recheckOuts(), Math.min(2 ** 31 - 1, Math.max(0, o.until - Date.now()) + RECHECK_AFTER_MS));
+    timer.unref();
+    this.recheckTimers.set(key, timer);
+  }
+
+  /**
+   * The re-check at a mark's reset (w8737; lothsahn, 2026-12-06: "It can recheck marks after a plan reset", "I just didn't
+   * want it rechecking every 15 minutes"): each mark whose reset has passed is taken off and its token asked one real
+   * request (probeToken), once per mark and never before its reset, never on the usage poll. Served: the token is in the
+   * pool by its readings, as it was at a mark's end before. Refused: it is marked again until the reset the refusal names,
+   * else the next weekly reset, and re-checked once then. A probe that could not be made leaves it as a mark's end did.
+   */
+  async recheckOuts(now: number = Date.now()): Promise<void> {
+    const due = [...this.outs].filter(([, o]) => o.until <= now);
+    if (!due.length) return;
+    for (const [key] of due) {
+      this.outs.delete(key);
+      this.recheckTimers.delete(key);
+    }
+    await Promise.all(
+      due.map(async ([key, o]) => {
+        const label = this.outLabel(key);
+        const token = this.tokens().find((x) => tokenKey(x.token) === key)?.token;
+        if (!token) return;
+        try {
+          const p = await this.probe(token);
+          if (p.ok) return this.log(`usage: ${label} is past its reset (w8737): the one re-check was served, so its mark has ended`);
+          const field = p.field ?? o.field;
+          let until = p.resetAt && p.resetAt > now ? p.resetAt : Date.parse(this.entries.get(key)?.usage?.weekly?.resetsAt ?? '');
+          if (!Number.isFinite(until)) until = now + WEEK_MS;
+          while (until <= now) until += WEEK_MS;
+          this.markOut(key, { field, until, at: now, why: `Claude still refused it at the re-check after its reset (w8737${p.resetAt && p.resetAt > now ? '' : '; the refusal named no reset, so until the next weekly one'})` }, label);
+        } catch (e) {
+          this.log(`usage: ${label} is past its reset (w8737): the one re-check could not be made (${scrub(e instanceof Error ? e.message : String(e)).slice(0, 150)}); its mark has ended, and a refusal marks it again`);
+        }
+      }),
+    );
     this.save();
     this.changed();
   }
@@ -959,16 +1184,29 @@ export class UsageTracker {
     this.spendSnap.changed();
   }
 
+  /** w8920: spend a session made outside its own turns (an ff-eval run on its credential): added to today's total. */
+  recordExtra(usd: number) {
+    if (!(usd > 0)) return;
+    this.ledger = addSpend(this.ledger, localDay(), usd);
+    this.spendSnap.changed();
+  }
+
   /** Save the day totals now (shutdown, tests). */
   flush() {
     if (this.spendSnap.pending) this.spendSnap.flushSync();
   }
 
+  /** w9226: called whenever a Claude account/token poll returns an available PlanUsage, for QuotaCalibrationStore. */
+  onQuota?: (key: string, label: string | undefined, u: PlanUsage) => void;
+
   /** A machine daemon reported its Mac's own login (protocol 4). */
   report(machineId: string, account: AccountIdentity, usage: PlanUsage) {
     const key = machineLogin(machineId);
     const prev = this.entries.get(key);
-    if (usage.available) this.freshKeys.add(key);
+    if (usage.available) {
+      this.freshKeys.add(key);
+      this.onQuota?.(key, account.email ?? machineId, usage);
+    }
     // As for this host: a failed fetch keeps the last good numbers (stale by their asOf) and who it was.
     const failed = !usage.available && /^could not fetch/.test(usage.why ?? '');
     const kept = failed && prev?.usage?.available ? { ...prev.usage, error: usage.why?.slice(0, 200) } : usage;
@@ -1084,6 +1322,7 @@ export class UsageTracker {
       return;
     }
     if (!u.available) u.spendWeekUsd = weekSpend(this.ledger, localDay());
+    else this.onQuota?.(key, label, u);
     this.entries.set(key, { kind: 'token', label, usage: u, direct: true });
     this.log(`usage: ${label} (${key}, asked with that token itself, via ${via}): ${u.available ? 'ok' : 'failed'}, ${brief(u)}`);
   }
@@ -1095,7 +1334,8 @@ export class UsageTracker {
       for (const [k, at] of this.noScope) if (now - at < NO_SCOPE_RETRY_MS) holds[k] = { ...holds[k], noScopeAt: at };
       for (const [k, at] of this.retryAt) if (at > now) holds[k] = { ...holds[k], retryAt: at };
       const outs = Object.fromEntries([...this.outs].filter(([, o]) => o.until > now));
-      writeJsonDurable(this.file, { entries: Object.fromEntries(this.entries), ...(Object.keys(holds).length ? { holds } : {}), ...(Object.keys(outs).length ? { outs } : {}) } satisfies UsageFile);
+      const refused = Object.fromEntries(this.refusals);
+      writeJsonDurable(this.file, { entries: Object.fromEntries(this.entries), ...(Object.keys(holds).length ? { holds } : {}), ...(Object.keys(outs).length ? { outs } : {}), ...(Object.keys(refused).length ? { refused } : {}) } satisfies UsageFile);
     } catch {
       // not fatal
     }

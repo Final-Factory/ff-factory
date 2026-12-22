@@ -1,0 +1,627 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { z } from 'zod';
+import { AGY_NO_MODEL, agyQuery, agyArgs, bridgeMcp, emptyTurnNudge, isAgyEnv, modelOptionFor, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf, toolResultText } from './agyQuery.ts';
+import { agentProviderFor, checkProviderConfig } from './config.ts';
+import { CATALOG } from './launch.ts';
+import { toolsOf } from './toolManifest.ts';
+import { PINNED_AGY } from './uvGhPin.ts';
+import { tmpDir } from './testTmp.ts';
+
+/** w8912: sessions on the Antigravity CLI over ACP (server/agyQuery.ts), against a fake `agy acp` (testdata/fakeAcpAgent.mjs). */
+
+const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'testdata', 'fakeAcpAgent.mjs');
+// As a sign-in made on the hub (Linux) holds it: the token, and agy's .config/antigravity beside it (w8946).
+const BUNDLE = JSON.stringify({
+  v: 1,
+  files: {
+    '.gemini/antigravity-cli/oauth_token.json': Buffer.from('{"t":"x"}').toString('base64'),
+    '.config/antigravity/credential-user-scope': Buffer.from('user').toString('base64'),
+  },
+});
+
+function inputQueue() {
+  const items: SDKUserMessage[] = [];
+  let wake: (() => void) | undefined;
+  let ended = false;
+  return {
+    push(text: string) {
+      items.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, session_id: '', uuid: `u-${text}` } as SDKUserMessage);
+      wake?.();
+    },
+    end() {
+      ended = true;
+      wake?.();
+    },
+    async *[Symbol.asyncIterator]() {
+      for (;;) {
+        while (!items.length && !ended) await new Promise<void>((r) => (wake = r));
+        if (!items.length) return;
+        yield items.shift()!;
+      }
+    },
+  };
+}
+
+function run(opts: Partial<Options> = {}) {
+  const dir = tmpDir('agyq-');
+  const logFile = path.join(dir, 'acp.log');
+  const input = inputQueue();
+  const q = agyQuery({
+    tmpDir: dir,
+    spawn: (_cmd, args, o) => spawn(process.execPath, [FAKE, ...args], { cwd: o.cwd, env: { ...o.env, FAKE_ACP_LOG: logFile }, stdio: 'pipe' }),
+  })({ prompt: input, options: { cwd: dir, env: { FF_AGY_BUNDLE: BUNDLE, CLAUDE_CODE_OAUTH_TOKEN: 'sk-should-not-pass', PATH: process.env.PATH ?? '' }, ...opts } as Options });
+  const seen: SDKMessage[] = [];
+  const it = q[Symbol.asyncIterator]();
+  const until = async (pred: (m: SDKMessage) => boolean) => {
+    for (;;) {
+      const r = await it.next();
+      if (r.done) throw new Error('the stream ended');
+      seen.push(r.value);
+      if (pred(r.value)) return r.value;
+    }
+  };
+  const sent = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { method: string; params: Record<string, unknown> }) : []);
+  return { q, input, seen, until, sent, dir };
+}
+
+const isResult = (m: SDKMessage) => m.type === 'result';
+const textOf = (m: SDKMessage) => (m as { result?: string }).result;
+
+test('a turn on agy streams its words and ends with a result and idle, as Claude Code does', async () => {
+  const r = run();
+  const init = await r.until((m) => m.type === 'system');
+  assert.equal((init as { session_id: string }).session_id, 'acp-1');
+  r.input.push('hello');
+  const res = await r.until(isResult);
+  assert.equal(textOf(res), 'Hi there');
+  assert.equal((res as { is_error: boolean }).is_error, false);
+  const deltas = r.seen.filter((m) => m.type === 'stream_event').map((m) => (m as { event: { delta: { text: string } } }).event.delta.text);
+  assert.deepEqual(deltas, ['Hi ', 'there']);
+  const kinds = r.seen.filter((m) => m.type === 'assistant').flatMap((m) => (m as { message: { content: { type: string }[] } }).message.content.map((c) => c.type));
+  assert.deepEqual(kinds, ['thinking', 'text']);
+  const idle = await r.until((m) => m.type === 'system' && (m as { subtype?: string }).subtype === 'session_state_changed');
+  assert.equal((idle as { state: string }).state, 'idle');
+  assert.deepEqual(await r.q.getContextUsage(), { categories: [], totalTokens: 1234, maxTokens: 1000000, settings: {} } as never);
+  r.q.close();
+});
+
+test('the sign-in reaches agy through --gemini-dir, never its environment, and no Claude token passes', async () => {
+  const r = run();
+  await r.until((m) => m.type === 'system');
+  r.input.push('env');
+  assert.equal(textOf(await r.until(isResult)), 'bundle=false claude=false signedIn=true');
+  r.q.close();
+});
+
+test("a tool agy asks to run goes through the portal's guard and canUseTool; a refusal reaches agy as a rejection", async () => {
+  const asked: string[] = [];
+  let allow = true;
+  const r = run({
+    canUseTool: async (name, input) => {
+      asked.push(`${name}:${String((input as { command?: string }).command)}`);
+      return allow ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: 'no' };
+    },
+  });
+  await r.until((m) => m.type === 'system');
+  r.input.push('tool');
+  assert.equal(textOf(await r.until(isResult)), 'ran it');
+  const use = r.seen.find((m) => m.type === 'assistant' && JSON.stringify(m).includes('tool_use')) as { message: { content: { name: string; id: string }[] } };
+  assert.equal(use.message.content[0].name, 'Bash');
+  assert.ok(r.seen.some((m) => m.type === 'user' && JSON.stringify(m).includes('"tool_use_id":"t1"') && JSON.stringify(m).includes('clean')));
+  allow = false;
+  r.input.push('tool');
+  assert.equal(textOf(await r.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, ['Bash:git status', 'Bash:git status']);
+  r.q.close();
+});
+
+test('w8946: the session\'s permission mode and allowed tools answer before canUseTool, as Claude Code does', async () => {
+  // A worker runs in bypassPermissions: the Neon planning worker 25592f94 asked a person to read its own request.
+  const asked: string[] = [];
+  const canUseTool = async (name: string, input: Record<string, unknown>) => {
+    asked.push(name);
+    return { behavior: 'allow' as const, updatedInput: input };
+  };
+  const bypass = run({ permissionMode: 'bypassPermissions', canUseTool, disallowedTools: ['mcp__ffsb'] });
+  await bypass.until((m) => m.type === 'system');
+  bypass.input.push('mcptool');
+  assert.equal(textOf(await bypass.until(isResult)), 'ran it');
+  const use = bypass.seen.find((m) => m.type === 'assistant' && JSON.stringify(m).includes('tool_use')) as { message: { content: { name: string }[] } };
+  assert.equal(use.message.content[0].name, 'mcp__machine__read_work', 'the guards see Claude Code\'s name for the MCP tool');
+  bypass.input.push('tool');
+  assert.equal(textOf(await bypass.until(isResult)), 'ran it');
+  assert.deepEqual(asked, []);
+  bypass.q.close();
+
+  // Default mode: a tool in allowedTools runs unasked, any other is asked; a disallowed one is refused even in bypass.
+  const listed = run({ allowedTools: ['Read', 'mcp__machine'], canUseTool });
+  await listed.until((m) => m.type === 'system');
+  listed.input.push('mcptool');
+  assert.equal(textOf(await listed.until(isResult)), 'ran it');
+  listed.input.push('tool');
+  assert.equal(textOf(await listed.until(isResult)), 'ran it');
+  assert.deepEqual(asked, ['Bash']);
+  listed.q.close();
+
+  const fenced = run({ permissionMode: 'bypassPermissions', disallowedTools: ['mcp__machine'], canUseTool });
+  await fenced.until((m) => m.type === 'system');
+  fenced.input.push('mcptool');
+  assert.equal(textOf(await fenced.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, ['Bash']);
+  fenced.q.close();
+});
+
+test('w8946: agy MCP titles map to Claude Code names; permission rules match as Claude Code\'s do', () => {
+  assert.equal(toolNameOf({ title: 'Run mcp_machine_read_work', kind: 'other' }), 'mcp__machine__read_work');
+  assert.equal(toolNameOf({ title: 'mcp_machine_read_work' }, ['machine']), 'mcp__machine__read_work');
+  assert.equal(toolNameOf({ title: 'Run mcp_unity_bridge_eval' }, ['unity_bridge', 'machine']), 'mcp__unity_bridge__eval');
+  assert.equal(toolNameOf({ title: 'Run ls', kind: 'execute' }), 'Bash');
+  // w8998: the shape agy 1.5.23 asked live on the portal: a shell-like call whose raw input names the MCP tool
+  const live = { title: 'MCP Tool list_work', kind: 'execute', rawInput: { Arguments: { id: 'w8014' }, ServerName: 'sandboxes', ToolName: 'list_work', command: 'MCP Tool list_work' } };
+  assert.equal(toolNameOf(live, ['sandboxes']), 'mcp__sandboxes__list_work');
+  assert.deepEqual(toolInputOf(live), { id: 'w8014' }, 'the guards see the tool own arguments');
+  assert.deepEqual(toolInputOf({ ...live, rawInput: { ...live.rawInput, Arguments: undefined } }), {});
+  assert.equal(permissionRule('mcp__machine__read_work', { allowedTools: ['mcp__machine'] }), 'allow');
+  assert.equal(permissionRule('mcp__machine__read_work', { allowedTools: ['mcp__machine__*'] }), 'allow');
+  assert.equal(permissionRule('mcp__machinery__x', { allowedTools: ['mcp__machine'] }), undefined);
+  assert.equal(permissionRule('Bash', { allowedTools: ['Read'] }), undefined);
+  assert.equal(permissionRule('Edit', { permissionMode: 'acceptEdits' }), 'allow');
+  assert.equal(permissionRule('mcp__ffsb__x', { permissionMode: 'bypassPermissions', disallowedTools: ['mcp__ffsb'] }), 'deny');
+  assert.equal(permissionRule('Bash', undefined), undefined);
+});
+
+test('a PreToolUse guard that denies stops the tool before canUseTool is asked', async () => {
+  let asked = 0;
+  const r = run({
+    canUseTool: async (_n, input) => {
+      asked++;
+      return { behavior: 'allow', updatedInput: input };
+    },
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'fenced' } })] }] },
+  });
+  await r.until((m) => m.type === 'system');
+  r.input.push('tool');
+  assert.equal(textOf(await r.until(isResult)), 'not allowed');
+  assert.equal(asked, 0);
+  r.q.close();
+});
+
+test('interrupt cancels the turn over ACP: no result for it, and the next turn runs', async () => {
+  const r = run();
+  await r.until((m) => m.type === 'system');
+  r.input.push('slow');
+  await r.until((m) => m.type === 'stream_event');
+  await r.q.interrupt();
+  r.input.push('hello');
+  const res = await r.until(isResult);
+  assert.equal(textOf(res), 'Hi there');
+  assert.equal(r.seen.filter(isResult).length, 1, 'the cancelled turn gave no result');
+  assert.ok(r.sent().some((m) => m.method === 'session/cancel'));
+  r.q.close();
+});
+
+test('a conversation resumes by its ACP id; one agy no longer has starts afresh', async () => {
+  const a = run({ resume: 'acp-7' });
+  const init = await a.until((m) => m.type === 'system');
+  assert.equal((init as { session_id: string }).session_id, 'acp-7');
+  assert.ok(a.sent().some((m) => m.method === 'session/resume' && m.params.sessionId === 'acp-7'));
+  a.q.close();
+  const b = run({ resume: 'gone' });
+  const init2 = await b.until((m) => m.type === 'system');
+  assert.equal((init2 as { session_id: string }).session_id, 'acp-1');
+  b.q.close();
+});
+
+test("the portal's in-process MCP servers reach agy as stdio servers through the relay", async () => {
+  const srv = createSdkMcpServer({ name: 'machine', version: '1', tools: [tool('read_work', 'reads', { id: z.string() }, async () => ({ content: [{ type: 'text', text: 'ok' }] }))] });
+  const r = run({ mcpServers: { machine: srv } });
+  await r.until((m) => m.type === 'system');
+  r.input.push('mcp');
+  assert.equal(textOf(await r.until(isResult)), 'machine: read_work');
+  r.q.close();
+});
+
+test('the system prompt is appended through ACP _meta; the model a person picked is set', async () => {
+  const r = run({ systemPrompt: { type: 'preset', preset: 'claude_code', append: 'You are on Wingman.' }, env: { FF_AGY_BUNDLE: BUNDLE, FF_AGY_MODEL: 'gemini-4-neon-pro', PATH: process.env.PATH ?? '' } });
+  await r.until((m) => m.type === 'system');
+  const created = r.sent().find((m) => m.method === 'session/new')!;
+  assert.deepEqual((created.params._meta as { antigravity: unknown }).antigravity, { systemPrompt: { append: 'You are on Wingman.' } });
+  assert.ok(r.sent().some((m) => m.method === 'session/set_model' && m.params.modelId === 'gemini-4-neon-pro'));
+  r.q.close();
+});
+
+test("w8946: a worker started on a Gemini model runs on it at its effort as agy's thought level", async () => {
+  const notes: string[] = [];
+  const r = run({ model: 'gemini-4-neon', effort: 'high', stderr: (d: string) => notes.push(d), env: { FF_AGY_BUNDLE: BUNDLE, FF_AGY_MODEL: 'gemini-4-neon-pro', PATH: process.env.PATH ?? '' } } as Partial<Options>);
+  await r.until((m) => m.type === 'system');
+  assert.ok(r.sent().some((m) => m.method === 'session/set_model' && m.params.modelId === 'gemini-4-neon'), "the run's own model wins over the person's pick");
+  assert.ok(r.sent().some((m) => m.method === 'session/set_config_option' && m.params.configId === 'thinking' && m.params.value === 'HIGH'));
+  assert.ok(notes.some((n) => /thought level HIGH \(effort high\)/.test(n)));
+  r.q.close();
+});
+
+test('w8946: thoughtLevelFor picks the thought_level option and the value of the same name, else the nearest end', () => {
+  const opts = [{ id: 'mode', category: 'mode', options: [{ value: 'auto' }] }, { id: 't', name: 'Thinking', category: 'thought_level', options: [{ group: 'g', options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] }] }];
+  assert.deepEqual(thoughtLevelFor(opts, 'medium'), { configId: 't', value: 'medium' });
+  assert.deepEqual(thoughtLevelFor(opts, 'max'), { configId: 't', value: 'high' });
+  assert.deepEqual(thoughtLevelFor(opts, 'low'), { configId: 't', value: 'low' });
+  assert.deepEqual(thoughtLevelFor([{ id: 'reasoning_effort', options: [{ value: 'HIGH' }] }], 'high'), { configId: 'reasoning_effort', value: 'HIGH' });
+  assert.equal(thoughtLevelFor(undefined, 'high'), undefined);
+  assert.equal(thoughtLevelFor([{ id: 'mode', category: 'mode', options: [] }], 'high'), undefined);
+});
+
+test('tool names and inputs map to the ones the portal guards know; agy args and the env marker', () => {
+  assert.equal(toolNameOf({ kind: 'execute', title: 'ls' }), 'Bash');
+  assert.equal(toolNameOf({ kind: 'edit' }), 'Edit');
+  assert.equal(toolNameOf({ title: 'mcp__machine__read_work', kind: 'other' }), 'mcp__machine__read_work');
+  assert.deepEqual(toolInputOf({ kind: 'execute', rawInput: { CommandLine: 'ls -la' } }), { CommandLine: 'ls -la', command: 'ls -la' });
+  assert.deepEqual(agyArgs('/h').slice(0, 2), ['acp', '--gemini-dir']);
+  // w8946: a home holding .config/antigravity (a hub sign-in) still gets no --app-data-dir, which agy takes as a name.
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'agyargs-'));
+  fs.mkdirSync(path.join(h, '.config', 'antigravity'), { recursive: true });
+  assert.deepEqual(agyArgs(h), ['acp', '--gemini-dir', path.join(h, '.gemini')]);
+  fs.rmSync(h, { recursive: true, force: true });
+  assert.equal(isAgyEnv({ FF_AGY_BUNDLE: 'x' }), true);
+  assert.equal(isAgyEnv({}), false);
+});
+
+test('config agentProvider: one value, or per role; Claude by default; a bad one refused', () => {
+  assert.equal(agentProviderFor({}, 'workers'), 'claude');
+  assert.equal(agentProviderFor({ agentProvider: 'agy' }, 'dispatcher'), 'agy');
+  assert.equal(agentProviderFor({ agentProvider: { workers: 'agy' } }, 'workers'), 'agy');
+  assert.equal(agentProviderFor({ agentProvider: { workers: 'agy' } }, 'orchestrator'), 'claude');
+  assert.doesNotThrow(() => checkProviderConfig({ agentProvider: { ops: 'agy', standing: 'claude' } }));
+  assert.throws(() => checkProviderConfig({ agentProvider: 'gemini' as never }), /agentProvider is "claude" or "agy"/);
+  assert.throws(() => checkProviderConfig({ agentProvider: { worker: 'agy' } as never }), /agentProvider\.worker: no such role/);
+});
+
+test("the Claude plugin marketplaces' Antigravity plugin lists reach agy's global plugins.json in the session's gemini dir", async () => {
+  const { marketplacePluginLists, writePluginBridge } = await import('./agyQuery.ts');
+  const root = tmpDir('agyb-');
+  const claude = path.join(root, 'claude');
+  fs.mkdirSync(path.join(claude, 'plugins', 'marketplaces', 'wingman-agents', '.agents'), { recursive: true });
+  fs.mkdirSync(path.join(claude, 'plugins', 'marketplaces', 'claude-only'), { recursive: true });
+  const list = path.join(claude, 'plugins', 'marketplaces', 'wingman-agents', '.agents', 'plugins.json');
+  fs.writeFileSync(list, '{"entries":[{"path":"../plugins"}]}');
+  assert.deepEqual(marketplacePluginLists({ CLAUDE_CONFIG_DIR: claude }), [list]);
+  assert.deepEqual(marketplacePluginLists({}), []);
+  const gem = path.join(root, '.gemini');
+  assert.equal(writePluginBridge(gem, []), undefined);
+  const file = writePluginBridge(gem, [list])!;
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { inherits: [{ path: list.replace(/\\/g, '/') }] });
+  writePluginBridge(gem, [list]);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inherits.length, 1, 'no duplicate on a second write');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("w8996: the portal's /compact on agy: a summary turn the chat never sees, a new session seeded with it, and Claude Code's compaction messages", async () => {
+  const r = run();
+  await r.until((m) => m.type === 'system');
+  r.input.push('hello');
+  await r.until(isResult);
+  const before = r.seen.length;
+  r.input.push('/compact the open requests');
+  const init = await r.until((m) => m.type === 'system' && (m as { subtype?: string }).subtype === 'init');
+  assert.equal((init as { session_id: string }).session_id, 'acp-2');
+  const boundary = await r.until((m) => m.type === 'system' && (m as { subtype?: string }).subtype === 'compact_boundary');
+  const meta = (boundary as { compact_metadata: { trigger: string; pre_tokens: number; post_tokens: number } }).compact_metadata;
+  assert.deepEqual([meta.trigger, meta.pre_tokens, meta.post_tokens], ['manual', 1234, 300]);
+  const res = await r.until(isResult);
+  assert.equal((res as { is_error: boolean }).is_error, false);
+  assert.deepEqual((res as { user_message_uuids: string[] }).user_message_uuids, ['u-/compact the open requests']);
+  // nothing of the summary turns reached the chat
+  assert.ok(!r.seen.slice(before).some((m) => m.type === 'assistant' || m.type === 'stream_event'));
+  const prompts = r.sent().filter((m) => m.method === 'session/prompt').map((m) => m.params as { sessionId: string; prompt: { text: string }[] });
+  const ask = prompts.find((p) => p.prompt[0].text.startsWith('The portal is compacting'))!;
+  assert.equal(ask.sessionId, 'acp-1');
+  assert.match(ask.prompt[0].text, /Focus the summary on: the open requests$/);
+  const seed = prompts.find((p) => p.prompt[0].text.startsWith('This conversation continues'))!;
+  assert.equal(seed.sessionId, 'acp-2');
+  assert.match(seed.prompt[0].text, /SUMMARY of acp-1/);
+  // the next turn runs in the new session
+  r.input.push('hello');
+  assert.equal(textOf(await r.until(isResult)), 'Hi there');
+  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').at(-1)!.params.sessionId, 'acp-2');
+  r.q.close();
+});
+
+test('w8996: a /compact that gets no summary fails as Claude Code says it, and the conversation stays the old one', async () => {
+  const r = run();
+  await r.until((m) => m.type === 'system');
+  r.input.push('/compact nothing');
+  const status = await r.until((m) => m.type === 'system' && (m as { subtype?: string }).subtype === 'status');
+  assert.equal((status as { compact_result: string }).compact_result, 'failed');
+  assert.match((status as { compact_error: string }).compact_error, /no summary/);
+  const res = await r.until(isResult);
+  assert.equal((res as { is_error: boolean }).is_error, true);
+  assert.equal((res as { session_id: string }).session_id, 'acp-1');
+  assert.equal(r.sent().filter((m) => m.method === 'session/new').length, 1);
+  r.q.close();
+});
+
+test("w8996: a coordinator's agy home (FF_AGY_HOME) keeps its conversations after the process, never the sign-in", async () => {
+  const home = path.join(tmpDir('agyhome-'), 'coord');
+  const r = run({ env: { FF_AGY_BUNDLE: BUNDLE, FF_AGY_HOME: home, PATH: process.env.PATH ?? '' } });
+  await r.until((m) => m.type === 'system');
+  r.input.push('home');
+  assert.equal(textOf(await r.until(isResult)), 'saved');
+  r.q.close();
+  assert.ok(fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'conversations', 'acp-1.pb')));
+  assert.ok(!fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'oauth_token.json')));
+  assert.ok(!fs.existsSync(path.join(home, '.config', 'antigravity', 'credential-user-scope')));
+});
+
+test("w8996: a session limited to some tools (a coordinator's) gets none of agy's others: its shell is refused before canUseTool", async () => {
+  const asked: string[] = [];
+  const r = run({
+    tools: ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'ToolSearch'],
+    canUseTool: async (name, input) => {
+      asked.push(name);
+      return { behavior: 'allow', updatedInput: input };
+    },
+  });
+  await r.until((m) => m.type === 'system');
+  r.input.push('tool');
+  assert.equal(textOf(await r.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, []);
+  assert.ok(r.seen.some((m) => m.type === 'user' && JSON.stringify(m).includes("Bash is not among this session's tools")));
+  r.input.push('mcptool');
+  assert.equal(textOf(await r.until(isResult)), 'ran it');
+  assert.deepEqual(asked, ['mcp__machine__read_work']);
+  r.q.close();
+});
+
+test("w8998: a coordinator's portal tools (mcp__sandboxes__*) run call after call with nobody asked, as on Claude; others are still asked", async () => {
+  // Ben: "clicking Allow only approves a single call and every subsequent mcp__sandboxes__* call blocks on a permission
+  // prompt". The coordinator's allowedTools name the server (agents.ts orchestratorOptions), and the portal answers agy's
+  // request_permission from them before canUseTool, so no profile setting or --dangerously-skip-permissions is needed.
+  const asked: string[] = [];
+  const r = run({
+    tools: ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'ToolSearch'],
+    allowedTools: ['Read', 'Glob', 'Grep', 'ToolSearch', 'mcp__sandboxes'],
+    mcpServers: { sandboxes: { type: 'stdio', command: 'none' } } as never,
+    canUseTool: async (name, input) => {
+      asked.push(name);
+      return { behavior: 'allow', updatedInput: input };
+    },
+  });
+  await r.until((m) => m.type === 'system');
+  for (let turn = 0; turn < 2; turn++) {
+    r.input.push('sandboxes3');
+    assert.equal(textOf(await r.until(isResult)), 'ran 3');
+  }
+  assert.deepEqual(asked, [], 'six portal-tool calls, no prompt');
+  const names = r.seen.flatMap((m) => (m.type === 'assistant' ? ((m as { message: { content: { type: string; name?: string }[] } }).message.content.filter((c) => c.type === 'tool_use').map((c) => c.name)) : []));
+  assert.deepEqual(names.slice(0, 3), ['mcp__sandboxes__list_work', 'mcp__sandboxes__read_work', 'mcp__sandboxes__message_agent']);
+  r.q.close();
+});
+
+test('w9251: PINNED_AGY is >= 1.5.26 so ACP client MCP servers lazy-load instead of dropping large machine tools', () => {
+  // agy 1.5.23 loaded ACP mcpServers eagerly into a ~60 KB budget and silently dropped timed_place, blocked_on,
+  // waiting_on_person, timed_run, request_pair, test_history, list_ffbox_files (and read_work beside UnityMCP).
+  // agy 1.5.26+ switches ACP MCP servers to lazy loading through call_mcp_tool by default.
+  const parts = PINNED_AGY.version.split('.').map(Number);
+  assert.equal(parts.length, 3, `expected semver, got ${PINNED_AGY.version}`);
+  const [major, minor, patch] = parts;
+  const atLeast1526 = major > 1 || (major === 1 && minor > 5) || (major === 1 && minor === 5 && patch >= 26);
+  assert.ok(atLeast1526, `PINNED_AGY.version (${PINNED_AGY.version}) must be >= 1.5.26 for ACP lazy MCP tool loading`);
+});
+
+test('w9251: bridgeMcp relays every worker machine tool intact and call_mcp_tool maps them to mcp__machine__*', async () => {
+  const workerTools = toolsOf('worker');
+  for (const required of ['timed_place', 'blocked_on', 'waiting_on_person', 'read_work', 'timed_run', 'request_pair']) {
+    assert.ok(workerTools.includes(required as never), `worker manifest includes ${required}`);
+    // Lazy call_mcp_tool shape from agy 1.5.26+: { ServerName, ToolName, Arguments }
+    const call = { title: `MCP Tool ${required}`, kind: 'execute', rawInput: { ServerName: 'machine', ToolName: required, Arguments: { what: 'check' } } };
+    assert.equal(toolNameOf(call, ['machine']), `mcp__machine__${required}`);
+    assert.deepEqual(toolInputOf(call), { what: 'check' });
+    assert.equal(permissionRule(`mcp__machine__${required}`, { permissionMode: 'bypassPermissions' }), 'allow');
+  }
+  const srv = createSdkMcpServer({
+    name: 'machine',
+    version: '1.0.0',
+    tools: workerTools.map((name) => tool(name, `desc for ${name}`, CATALOG[name as keyof typeof CATALOG], async () => ({ content: [{ type: 'text', text: 'ok' }] }))),
+  });
+  const mcp = await bridgeMcp({ machine: srv });
+  try {
+    const entry = mcp.list[0] as { name: string; command: string; args: string[]; env: { name: string; value: string }[] };
+    assert.equal(entry.name, 'machine');
+    const relayEnv = Object.fromEntries(entry.env.map((e) => [e.name, e.value]));
+    const child = spawn(entry.command, entry.args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...relayEnv } });
+    try {
+      const lines: Record<string, unknown>[] = [];
+      let buf = '';
+      child.stdout.setEncoding('utf8');
+      const waitForId = (id: number) =>
+        new Promise<Record<string, unknown>>((resolve, reject) => {
+          const check = () => {
+            const found = lines.find((m) => m.id === id);
+            if (found) resolve(found);
+          };
+          child.stdout.on('data', (chunk: string) => {
+            buf += chunk;
+            let i: number;
+            while ((i = buf.indexOf('\n')) >= 0) {
+              const line = buf.slice(0, i).trim();
+              buf = buf.slice(i + 1);
+              if (line) lines.push(JSON.parse(line) as Record<string, unknown>);
+            }
+            check();
+          });
+          child.once('error', reject);
+          child.once('exit', (code) => reject(new Error(`relay exited ${code}`)));
+          check();
+        });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } }) + '\n');
+      await waitForId(1);
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+      const res = await waitForId(2);
+      const listed = ((res.result as { tools?: { name: string }[] })?.tools ?? []).map((t) => t.name).sort();
+      assert.deepEqual(listed, [...workerTools].sort(), 'every worker machine tool crosses agyMcpRelay intact');
+    } finally {
+      child.kill();
+    }
+  } finally {
+    mcp.close();
+  }
+});
+
+// w9497: worker 19e7a812 on beast (2026-12-17 01:00Z, gemini-4-neon) got agy's "⚠ failed to construct executor: plan model not
+// specified" as its whole first turn, ended as a success, and the ledger filed the warning as the worker's report.
+const ENV = { FF_AGY_BUNDLE: BUNDLE, PATH: process.env.PATH ?? '' };
+
+test('w9497: the model is set even when the run and the person name none (agy is never left to find its own)', async () => {
+  const r = run({ env: ENV });
+  await r.until((m) => m.type === 'system');
+  assert.ok(r.sent().some((m) => m.method === 'session/set_model' && m.params.modelId === 'gemini-4-neon'));
+  r.q.close();
+});
+
+test('w9497: when agy refuses session/set_model, its model config option takes the id, and stderr says so', async () => {
+  const notes: string[] = [];
+  const r = run({ model: 'gemini-4-neon', stderr: (d: string) => notes.push(d), env: { ...ENV, FAKE_ACP_SET_MODEL: 'refuse' } } as Partial<Options>);
+  await r.until((m) => m.type === 'system');
+  assert.ok(r.sent().some((m) => m.method === 'session/set_config_option' && m.params.configId === 'model' && m.params.value === 'gemini-4-neon'));
+  assert.ok(notes.some((n) => /set_model gemini-4-neon failed .*config option model/.test(n)), notes.join(''));
+  r.q.close();
+});
+
+test('w9497: a turn agy runs without a model is sent once more with the model set again, and answers', async () => {
+  const notes: string[] = [];
+  const r = run({ model: 'gemini-4-neon', stderr: (d: string) => notes.push(d), env: { ...ENV, FAKE_ACP_NO_MODEL: '1' } } as Partial<Options>);
+  await r.until((m) => m.type === 'system');
+  r.input.push('hello');
+  const res = await r.until(isResult);
+  assert.equal(textOf(res), 'Hi there');
+  assert.equal((res as { is_error: boolean }).is_error, false);
+  assert.equal(r.seen.filter(isResult).length, 1, 'the warning is not filed as a finished turn');
+  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').length, 2);
+  assert.equal(r.sent().filter((m) => m.method === 'session/set_model').length, 2, 'set at the start and again before the second send');
+  assert.ok(notes.some((n) => /ran without a model .*sending the message once more/.test(n)), notes.join(''));
+  r.q.close();
+});
+
+test('w9497: a second turn without a model fails the run (an error, not a finished turn)', async () => {
+  const r = run({ model: 'gemini-4-neon', env: { ...ENV, FAKE_ACP_NO_MODEL: '5' } } as Partial<Options>);
+  await r.until((m) => m.type === 'system');
+  r.input.push('hello');
+  await assert.rejects(r.until(isResult), /could not start a turn on gemini-4-neon: ⚠ failed to construct executor: plan model not specified/);
+  assert.equal(r.seen.filter(isResult).length, 0);
+  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').length, 2);
+  r.q.close();
+});
+
+test('w9497: modelOptionFor finds the model option by value or name; AGY_NO_MODEL matches agy 1.5.30 words only', () => {
+  const offered = [
+    { id: 'model', category: 'model', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }, { group: 'more', options: [{ value: 'm-argon', name: 'Gemini 4 Argon' }] }] },
+    { id: 'thinking', category: 'thought_level', options: [{ value: 'LOW', name: 'Low' }] },
+  ];
+  assert.deepEqual(modelOptionFor(offered, 'gemini-4-neon'), { configId: 'model', value: 'gemini-4-neon' });
+  assert.deepEqual(modelOptionFor(offered, 'gemini-4-argon'), { configId: 'model', value: 'm-argon' });
+  assert.equal(modelOptionFor(offered, 'gemini-9'), undefined);
+  assert.equal(modelOptionFor(undefined, 'gemini-4-neon'), undefined);
+  assert.ok(AGY_NO_MODEL.test('⚠ failed to construct executor: plan model not specified; you must specify a valid model'));
+  assert.ok(!AGY_NO_MODEL.test('I picked a model for the plan and ran the tests.'));
+});
+
+// w9509: Gemini workers on m5 (cc3fe005, cff1b819) ended turns silently ("ok", empty text) after a PreToolUse guard
+// refused a Bash call; sibling Read calls in the same batch got empty tool_call_update errors.
+test('w9509: toolResultText never returns an empty error for a failed tool_call_update', () => {
+  assert.equal(toolResultText({ status: 'failed' }, 'Refused in daemon folder'), 'tool cancelled by agy after an earlier permission refusal in this turn (Refused in daemon folder)');
+  assert.equal(toolResultText({ status: 'failed', content: [], rawOutput: {} }), 'tool failed (agy returned no error text)');
+  assert.equal(toolResultText({ status: 'failed', error: { message: 'permission denied' } }), 'permission denied');
+  assert.equal(toolResultText({ status: 'completed' }), '', 'completed tools may still have empty output');
+  assert.match(emptyTurnNudge(['Refused in daemon folder']), /Refused in daemon folder/);
+  assert.match(emptyTurnNudge([]), /no final reply/);
+});
+
+test('w9509: sibling failed Read gets a clear error and a turn aborted after refusal is nudged once with the guard reason', async () => {
+  const notes: string[] = [];
+  const r = run({
+    stderr: (d: string) => notes.push(d),
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Refused in the FF Factory daemon folder' } })] }] },
+  });
+  await r.until((m) => m.type === 'system');
+  r.input.push('refuse-batch');
+  const res = await r.until(isResult);
+  assert.equal((res as { is_error: boolean }).is_error, false);
+  assert.match(textOf(res) ?? '', /recovered:.*Refused in the FF Factory daemon folder/);
+  const readResult = r.seen
+    .filter((m) => m.type === 'user')
+    .flatMap((m) => (m as { message: { content: { tool_use_id: string; content: string; is_error?: boolean }[] } }).message.content)
+    .find((b) => b.tool_use_id === 'r1');
+  assert.ok(readResult, 'sibling Read emitted a tool_result');
+  assert.equal(readResult.is_error, true);
+  assert.match(readResult.content, /cancelled by agy after an earlier permission refusal.*Refused in the FF Factory daemon folder/);
+  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').length, 2, 'original prompt plus one nudge');
+  assert.ok(notes.some((n) => /nudging once \(w9509\)/.test(n)), notes.join(''));
+  r.q.close();
+});
+
+test('w9509: a turn that stays empty even after the nudge is reported as failed (error_during_execution), never ok', async () => {
+  const r = run({
+    env: { ...ENV, FAKE_ACP_STAY_EMPTY: '1' },
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'w3703 full clone refused' } })] }] },
+  });
+  await r.until((m) => m.type === 'system');
+  r.input.push('refuse-batch');
+  const res = await r.until(isResult);
+  assert.equal((res as { is_error: boolean }).is_error, true);
+  assert.equal((res as { subtype: string }).subtype, 'error_during_execution');
+  assert.match(textOf(res) ?? '', /no final text after a nudge.*w3703 full clone refused/);
+  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').length, 2);
+  r.q.close();
+});
+
+test('w9509: an empty turn without a permission refusal is also nudged once and fails if still empty; narration before a refusal still triggers the nudge', async () => {
+  const silent = run({ env: { ...ENV, FAKE_ACP_STAY_EMPTY: '1' } });
+  await silent.until((m) => m.type === 'system');
+  silent.input.push('silent-empty');
+  const res = await silent.until(isResult);
+  assert.equal((res as { is_error: boolean }).is_error, true);
+  assert.equal((res as { subtype: string }).subtype, 'error_during_execution');
+  assert.match(textOf(res) ?? '', /no final text after a nudge/);
+  const failedRead = silent.seen
+    .filter((m) => m.type === 'user')
+    .flatMap((m) => (m as { message: { content: { tool_use_id: string; content: string; is_error?: boolean }[] } }).message.content)
+    .find((b) => b.tool_use_id === 'r2');
+  assert.equal(failedRead?.content, 'tool failed (agy returned no error text)');
+  silent.q.close();
+
+  const narrated = run({
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'daemon guard' } })] }] },
+  });
+  await narrated.until((m) => m.type === 'system');
+  narrated.input.push('narrate-then-refuse');
+  const res2 = await narrated.until(isResult);
+  assert.equal((res2 as { is_error: boolean }).is_error, false);
+  assert.match(textOf(res2) ?? '', /recovered:.*daemon guard/);
+  assert.equal(narrated.sent().filter((m) => m.method === 'session/prompt').length, 2);
+  narrated.q.close();
+
+  // w9509 follow-up: if agy narrated before a refusal (like cff1b819 turn 3) and then stays empty after the nudge,
+  // stale pre-refusal narration in lastSaid must NOT mask the empty post-nudge turn as ok.
+  const narratedEmpty = run({
+    env: { ...ENV, FAKE_ACP_STAY_EMPTY: '1' },
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'daemon guard' } })] }] },
+  });
+  try {
+    await narratedEmpty.until((m) => m.type === 'system');
+    narratedEmpty.input.push('narrate-then-refuse');
+    const res3 = await narratedEmpty.until(isResult);
+    assert.equal((res3 as { is_error: boolean }).is_error, true);
+    assert.equal((res3 as { subtype: string }).subtype, 'error_during_execution');
+    assert.match(textOf(res3) ?? '', /no final text after a nudge.*daemon guard/);
+    assert.equal(narratedEmpty.sent().filter((m) => m.method === 'session/prompt').length, 2);
+  } finally {
+    narratedEmpty.q.close();
+  }
+});

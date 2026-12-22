@@ -101,6 +101,6 @@ test('w1996: with no hours yet it says so, and a damaged file is reported, not t
 test('w1996: the tool texts name the source', () => {
   assert.ok(LOG_SOURCES.bench_hours);
   assert.match(String((CATALOG.portal_logs.source as unknown as { description?: string }).description), /bench_hours/);
-  assert.match(fs.readFileSync(new URL('./agents.ts', import.meta.url), 'utf8'), /and bench_hours \(w1996/);
+  assert.match(fs.readFileSync(new URL('./agents.ts', import.meta.url), 'utf8'), /bench_hours \(exclusive bench ticket/);
   assert.match(fs.readFileSync(new URL('../docs/portal-logs.md', import.meta.url), 'utf8'), /`bench_hours`/);
 });

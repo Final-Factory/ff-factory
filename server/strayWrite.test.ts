@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { checkStrayWrite, resolvedPath } from './strayWrite.ts';
 import { sandboxGuard } from './guard.ts';
 
@@ -99,4 +102,29 @@ test('w5885: checkStrayWrite opens every held slot folder (one per branch)', () 
   const held = { ...mac, heldFfuSlot: () => ['/Users/benryding/ffw/ffu-sandboxes/slot2', '/Users/benryding/ffw/ffu-sandboxes/slot3'] };
   assert.equal(checkStrayWrite('/Users/benryding/ffw/ffu-sandboxes/slot3/ffu/src/new.rs', held), undefined);
   assert.ok(checkStrayWrite('/Users/benryding/ffw/ffu-sandboxes/slot1/ffu/src/new.rs', held));
+});
+
+test('w8597 (sixth review): an Edit in an ffu slot checkout another session holds, or none does, is refused; in its own it passes', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w8597-'));
+  try {
+    const slot = path.join(root, 'ffu-sandboxes', 'slot2');
+    fs.mkdirSync(path.join(slot, 'ffu', 'src'), { recursive: true });
+    const file_path = path.join(slot, 'ffu', 'src', 'lib.rs');
+    fs.writeFileSync(file_path, '// x\n');
+    const decide = async (session: string, ffuSlotEnforce = true) => {
+      const g = sandboxGuard({ sandboxId: 'agent1', sandboxPath: path.join(root, 'sandboxes', 'agent1'), protectedPaths: [], prBase: () => undefined, evidence: () => undefined, home: path.join(root, 'home'), workerRoot: root, env: { TMPDIR: path.join(root, 'tmp') }, session, ffuSlotEnforce });
+      const input = { hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { file_path, old_string: 'x', new_string: 'y' }, tool_use_id: 'x', session_id: 's', transcript_path: '', cwd: '' };
+      const r = (await g(input as never, 'x', { signal: new AbortController().signal })) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
+      return r.hookSpecificOutput?.permissionDecision === 'deny' ? (r.hookSpecificOutput.permissionDecisionReason ?? 'deny') : 'allow';
+    };
+    fs.writeFileSync(path.join(slot, 'holder'), 'holder bbbb2222\nbranch feat\n');
+    assert.match(await decide('aaaa1111'), /refused: Edit in ffu slot slot2 .*which session bbbb2222 holds/);
+    // seventh review: with the slot fence off ("warn"), the edit passes, as cargo does
+    assert.equal(await decide('aaaa1111', false), 'allow');
+    assert.equal(await decide('bbbb2222'), 'allow');
+    fs.writeFileSync(path.join(slot, 'holder'), 'holder\nbranch feat\n');
+    assert.match(await decide('aaaa1111'), /which no session holds/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

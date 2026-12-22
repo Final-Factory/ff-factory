@@ -49,8 +49,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
 import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, planFolders, renderFolders, type CleanupFacts, type FolderRow, type SlotContext } from '../server/cleanupFolders.ts';
+import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { isAlive } from '../server/proc.ts';
 import { freeableBytes, norm, within, type Freeable } from '../server/cleanup.ts';
+import { apfsPrivateBytes } from '../server/apfsPrivate.ts';
 import { runnerWorkRoute } from '../server/installLeftovers.ts';
 import { publishedFile, readPublished } from '../server/published.ts';
 import { parsePsJson } from '../server/watchdog.ts';
@@ -61,7 +63,7 @@ import { mountsIn, unmountOwnFuse, type Mount } from '../server/deadMounts.ts';
 import { gamePlayers, isUnityBinary, slotsDir, splitArgs, unityProcesses } from './unitySlots.ts';
 import { inspectProcs, type ProcFacts } from './unityReaper.ts';
 import { askDaemon, orDaemon, procsMailbox, type ProcsAsk, type ProcsWho } from './procsBroker.ts';
-import { readShellGroups, shellGroupsDir, withShellGroups, type ShellGroup } from './shellGroups.ts';
+import { ShellGroupTracker, readShellGroups, shellGroupsDir, withShellGroups, type KnownSessionHost, type ShellGroup } from './shellGroups.ts';
 import { isLink } from '../server/fsLink.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -114,12 +116,17 @@ export const LEFTOVER = {
 export type LeftoverKind = 'player' | 'display' | 'unity-batch' | 'unity-worker' | 'editor' | 'server' | 'process';
 
 /** The FF Factory variables of a process's environment that say who started it. */
+/** w8946: daemon ownership scope in worker environments ('hub' for parent, '<project>' for child daemons). */
+export const DAEMON_SCOPE_ENV = 'FF_DAEMON_SCOPE';
+
 export interface ProcEnv {
   session?: string;
   sandbox?: string;
   machine?: string;
   /** FF_WORKER_ROOT: the worker install folder of the daemon whose worker started it (w3714). */
   root?: string;
+  /** FF_DAEMON_SCOPE: which daemon on a shared root spawned this worker ('hub' or project id, w8946). */
+  scope?: string;
   /** FF_FOR_PERSON: the session that started it for a person with `ff-leftovers launch` (w4047); never a leftover. */
   person?: string;
   /**
@@ -163,12 +170,23 @@ export interface LeftoverDeps {
    * the same computer has the same machine id and another root: its workers' processes are never this one's.
    */
   root?: string;
+  /** w8946: this daemon's ownership scope ('hub' for parent, project id for child) so shared-root daemons never reap each other. */
+  scope?: string;
+  /** w8946: sessions owned by a sibling/parent daemon on a shared root to spare even when env-less (path/arg match). */
+  sparedSessions?: () => ReadonlySet<string>;
   procs(): Promise<Proc[]>;
   /** FF_SESSION_ID, FF_SANDBOX_ID and FF_MACHINE_ID of the given processes, where the machine lets them be read. */
   envOf(pids: number[]): Promise<Map<number, ProcEnv>>;
   inspect(pids: number[]): Promise<ProcFacts[]>;
   /** w5401: macOS worker shells' records (machine/shellGroups.ts), for processes whose environment shows no session. */
   shellGroups?(): ShellGroup[];
+  /**
+   * w9136: live known agent hosts on this daemon, for verifying that a shell-group record's leader descends
+   * from its session's own agent host before it is trusted.
+   */
+  shellHosts?(): KnownSessionHost[];
+  /** w9136: shared tracker of verified shell-group leaders (defaults to a per-reaper tracker when `shellHosts` is set). */
+  shellGroupTracker?: ShellGroupTracker;
   /** The session's agent process runs here (the daemon's entry, or its agent host still up). */
   sessionLive(id: string): boolean;
   /** A session this machine runs or ran (the daemon's entries, the portal's list in its welcome). */
@@ -551,9 +569,11 @@ export class LeftoverReaper {
   /** w4589: the CPU time of each worker's own job at the last look (by pid and command line), and the busy ones of the last look. */
   private jobCpu = new Map<string, { cpuMs: number; at: number; busyAt?: number; perMin?: number }>();
   private busyJobs: BusyJob[] = [];
+  private readonly groupTracker: ShellGroupTracker;
 
   constructor(d: LeftoverDeps) {
     this.d = d;
+    this.groupTracker = d.shellGroupTracker ?? new ShellGroupTracker();
   }
 
   async tick(): Promise<void> {
@@ -718,11 +738,13 @@ export class LeftoverReaper {
       if (!INIT.test(c) && !WORKER_CLI.test(c) && prot.some((re) => re.test(c))) spare(p.pid);
     }
     // w5401: on a Mac an Apple program's environment reads empty; the worker shells' records name its session.
+    // w9136: verify each record's leader against the full process list (including spared agent hosts) before accepting it.
     const env = await withShellGroups(
       procs.filter((p) => p.pid > 0 && !spared.has(p.pid)),
       await d.envOf(procs.map((p) => p.pid).filter((pid) => pid > 0 && !spared.has(pid))),
       d.shellGroups?.() ?? [],
       (pids) => d.inspect(pids),
+      d.shellHosts ? { verify: { tracker: this.groupTracker, hosts: d.shellHosts(), allProcs: procs, now: d.now() } } : undefined,
     );
     // w4047: a program a worker started for a person (`ff-leftovers launch`) is the person's, and so is what it runs, whatever
     // its path or arguments name (an installer in the worker's temp folder): said once in the log, never ended.
@@ -767,7 +789,9 @@ export class LeftoverReaper {
       if (e?.session) {
         // Ours: a process of this machine's workers, or of a session this machine runs or ran.
         // w3714: a process another daemon's worker started (another FF Factory on this computer, same machine id) is not.
-        const ours = sameRoot(e.root, d.root, d.platform) && (e.machine ? e.machine.toLowerCase() === d.machineId.toLowerCase() : d.sessionKnown(e.session));
+        // w8946: on a shared root, only processes matching our daemon scope (or untagged legacy ones) are ours.
+        const scopeOk = !e.scope || !d.scope || e.scope === d.scope;
+        const ours = sameRoot(e.root, d.root, d.platform) && scopeOk && (e.machine ? e.machine.toLowerCase() === d.machineId.toLowerCase() : d.sessionKnown(e.session));
         if (!ours) continue;
         c = { p, kind, session: e.session, sandbox: e.sandbox, via: 'env', slot };
       } else {
@@ -782,6 +806,7 @@ export class LeftoverReaper {
         // w2994: every slot player is the pool's, never a person's (personGames), so one with no lease of its own is judged
         // as an orphan whether or not a person's game is looked for (w1196: kept while its starter runs).
         else if (kind === 'player' && slot) c = { p, kind, slot, sandbox: leaseSandbox(lease?.sandbox) ?? slotSandbox(slot) };
+        if (c?.session && d.sparedSessions?.().has(c.session)) c = undefined;
       }
       if (c) cands.push(c);
     }
@@ -948,7 +973,7 @@ export class LeftoverReaper {
 
 // ---------------------------------------------------------------- the real machine
 
-const WANT = /^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(.*)$/;
+const WANT = /^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(.*)$/;
 
 /**
  * w3714: whether a process's FF_WORKER_ROOT is this daemon's root. Either unknown (a process of a worker from before
@@ -978,6 +1003,8 @@ export function envFrom(entries: Iterable<string>): ProcEnv {
       if (m[2]) o.run = m[2];
     } else if (m[1] === 'FF_UNITY_MCP') {
       if (m[2]) o.mcp = m[2];
+    } else if (m[1] === 'FF_DAEMON_SCOPE') {
+      if (m[2]) o.scope = m[2];
     } else if (m[2]) o.root = m[2];
   }
   return o;
@@ -992,7 +1019,7 @@ export function macEnvLine(line: string): { pid: number; env: ProcEnv } | undefi
   const m = /^\s*(\d+)\s+(.*)$/.exec(line);
   if (!m) return undefined;
   const env: ProcEnv = {};
-  for (const x of m[2].matchAll(/(?:^|\s)(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(\S+)/g)) Object.assign(env, envFrom([`${x[1]}=${x[2]}`]));
+  for (const x of m[2].matchAll(/(?:^|\s)(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(\S+)/g)) Object.assign(env, envFrom([`${x[1]}=${x[2]}`]));
   return { pid: Number(m[1]), env };
 }
 
@@ -1046,7 +1073,7 @@ export function winEnvScript(pids: number[], ci = false, unread = false): string
   const unreadArm = unread ? " elseif (-not $b -and (Get-Process -Id $id -ErrorAction SilentlyContinue)) { [pscustomobject]@{ pid = [int]$id; unread = $true } }" : '';
   return [
     `Add-Type -TypeDefinition @'\n${WIN_ENV_CS}\n'@`,
-    `$out = foreach ($id in @(${list || '0'})) { $b = $null; try { $b = [FFProcEnv]::Block([int]$id) } catch { }; if ($b -and ($b.Contains('FF_SESSION_ID=') -or $b.Contains('FF_FOR_PERSON=')${ciTest})) { $m = @{}; foreach ($kv in $b.Split([char]0)) { if ($kv -match '^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(.*)$') { $m[$matches[1]] = $matches[2] } }; [pscustomobject]@{ pid = [int]$id; session = $m['FF_SESSION_ID']; sandbox = $m['FF_SANDBOX_ID']; machine = $m['FF_MACHINE_ID']; root = $m['FF_WORKER_ROOT']; person = $m['FF_FOR_PERSON']; run = $m['FF_TIMED_RUN']; mcp = $m['FF_UNITY_MCP']${ciField} } }${unreadArm} }`,
+    `$out = foreach ($id in @(${list || '0'})) { $b = $null; try { $b = [FFProcEnv]::Block([int]$id) } catch { }; if ($b -and ($b.Contains('FF_SESSION_ID=') -or $b.Contains('FF_FOR_PERSON=')${ciTest})) { $m = @{}; foreach ($kv in $b.Split([char]0)) { if ($kv -match '^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(.*)$') { $m[$matches[1]] = $matches[2] } }; [pscustomobject]@{ pid = [int]$id; session = $m['FF_SESSION_ID']; sandbox = $m['FF_SANDBOX_ID']; machine = $m['FF_MACHINE_ID']; root = $m['FF_WORKER_ROOT']; scope = $m['FF_DAEMON_SCOPE']; person = $m['FF_FOR_PERSON']; run = $m['FF_TIMED_RUN']; mcp = $m['FF_UNITY_MCP']${ciField} } }${unreadArm} }`,
     `@($out) | ConvertTo-Json -Compress`,
   ].join('\n');
 }
@@ -1186,11 +1213,22 @@ export interface ProcsScope {
  * under them that carries no other session, and the parents of those (the agent's host; launchd for an orphan) without
  * their environment, unless one carries another session.
  */
-export async function sessionScope(who: ProcsWho, readers: ProcReaders, groups: (session: string) => ShellGroup[] = () => []): Promise<ProcsScope> {
+export async function sessionScope(
+  who: ProcsWho,
+  readers: ProcReaders,
+  groups: (session: string) => ShellGroup[] = () => [],
+  verify?: () => { tracker: ShellGroupTracker; hosts: KnownSessionHost[] },
+): Promise<ProcsScope> {
   const all = await readers.procs();
   const byPid = new Map(all.map((p) => [p.pid, p]));
   if (!byPid.has(who.pid)) throw new Error(`process ${who.pid} is not running: the daemon answers a worker only about its own processes`);
-  const env = await withShellGroups(all, await readers.envs(all.map((p) => p.pid)), groups(who.session), (pids) => readers.inspect(pids));
+  const env = await withShellGroups(
+    all,
+    await readers.envs(all.map((p) => p.pid)),
+    groups(who.session),
+    (pids) => readers.inspect(pids),
+    verify ? { verify: { ...verify(), allProcs: all } } : undefined,
+  );
   let claimed: string | undefined;
   const seen = new Set<number>();
   for (let x = byPid.get(who.pid); x && !seen.has(x.pid) && !claimed; x = byPid.get(x.ppid)) {
@@ -1233,10 +1271,14 @@ export function censusLine(cmd: string, root: string | undefined): boolean {
  * limited to the asking worker's own processes (w5558, sessionScope); the census for the clean-up's KEEP checks.
  * `root`: the install folder the census lines must name; `groups`: a session's shell records (machine/shellGroups.ts).
  */
-export function answerProcsAsk(platform: UnityPlatform, readers: ProcReaders = localReaders(platform), o: { root?: string; groups?: (session: string) => ShellGroup[] } = {}) {
+export function answerProcsAsk(
+  platform: UnityPlatform,
+  readers: ProcReaders = localReaders(platform),
+  o: { root?: string; groups?: (session: string) => ShellGroup[]; verify?: () => { tracker: ShellGroupTracker; hosts: KnownSessionHost[] } } = {},
+) {
   return async (a: ProcsAsk): Promise<unknown> => {
     if (!a.who) throw new Error('the ask names no session: the daemon answers a worker only about its own processes');
-    const scope = await sessionScope(a.who, readers, o.groups);
+    const scope = await sessionScope(a.who, readers, o.groups, o.verify);
     // Without the install folder the census would miss what uses it, and the clean-up would take that for idle: no answer.
     if (a.op === 'census' && !o.root) throw new Error('the daemon knows no install folder to take a census of');
     if (a.op === 'census') return scope.all.filter((p) => censusLine(p.cmd, o.root)).map((p) => ({ pid: p.pid, ppid: p.ppid, cmd: p.cmd, ...(p.pgid !== undefined ? { pgid: p.pgid } : {}) }));
@@ -1413,6 +1455,20 @@ export function readCleanupFacts(file: string | undefined): CleanupFacts | undef
 /** One path for `check`: by the ledger, and inside a finished worker's kept folder by its rebuildable bulk (w2223). */
 async function checkPath(p: string, facts: CleanupFacts, now: number, published: ReturnType<typeof readPublished>, slots?: SlotContext): Promise<Pick<FolderRow, 'verdict' | 'why'>> {
   const r = await judgeWithGit(p, facts, now, slots);
+  if (r.kind === 'slot-cache' && process.platform === 'darwin' && fs.existsSync(p)) {
+    try {
+      const [priv, sz] = await Promise.all([apfsPrivateBytes([p]), freeableBytes([p])]);
+      const pBytes = priv?.[0];
+      const logical = sz.together.bytes;
+      if (typeof pBytes === 'number' && logical > 0) {
+        const shared = Math.max(0, logical - pBytes);
+        const fmt = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`);
+        return { verdict: r.verdict, why: `${r.why} [measured APFS: ${fmt(pBytes)} private, ${fmt(shared)} shared with clones, ${fmt(logical)} logical]` };
+      }
+    } catch {
+      // best-effort annotation only
+    }
+  }
   if (r.verdict === 'delete' || r.kind !== 'session-temp' || !facts.tempRoot) return r;
   const name = norm(p).slice(norm(facts.tempRoot).length + 1).split('/')[0]!;
   const dir = path.join(facts.tempRoot, name);
@@ -1455,14 +1511,18 @@ export function slotProcList(procs: Proc[], self: number, callers: number[] = []
 }
 
 /** The player slots' context for `folders`, `check` and `remove-slot` (w2796): this host, live pids and the running processes' command lines. */
-export async function slotContext(o: { procs?: () => Promise<Proc[]>; self?: number; callers?: number[]; session?: string } = {}): Promise<SlotContext> {
+export async function slotContext(o: { procs?: () => Promise<Proc[]>; places?: () => Promise<ProcPlace[] | undefined>; self?: number; callers?: number[]; session?: string } = {}): Promise<SlotContext> {
   const platform: UnityPlatform = process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin';
   const list = o.procs ?? workerCensus(platform, procsMailbox(slotsDir(), process.env.FF_SANDBOX_ID));
   const all = await list().catch(() => undefined);
   const procList = all && slotProcList(all, o.self ?? process.pid, o.callers ?? callerPids(process.env.FF_LEFTOVERS_CALLERS));
   const procs = procList?.map((p) => p.cmd);
   const self = o.session ?? process.env.FF_SESSION_ID;
-  return { host: os.hostname().toLowerCase(), alive: isAlive, procs, ...(procList ? { procList } : {}), ...(self ? { self } : {}), ...(all ? { hosts: hostSessionsIn(all.map((p) => p.cmd)) } : {}) };
+  // w9081: where the processes work, read once when a sandbox's Library entry asks (projectHolder), the caller's own left out.
+  let placesRead: Promise<ProcPlace[] | undefined> | undefined;
+  const pids = procList && new Set(procList.map((p) => p.pid));
+  const places = () => (placesRead ??= (o.places ?? procPlaces)().then((p) => (p && pids ? p.filter((x) => pids.has(x.pid)) : p)));
+  return { host: os.hostname().toLowerCase(), alive: isAlive, procs, ...(procList ? { procList, places } : {}), ...(self ? { self } : {}), ...(all ? { hosts: hostSessionsIn(all.map((p) => p.cmd)) } : {}) };
 }
 
 /** An agent's host command line, with its session (hostSessionsIn, censusLine). */
@@ -1624,6 +1684,35 @@ export function removeFenceProblem(p: string, root: string, o: { home: string; d
   return undefined;
 }
 
+/**
+ * w9768: why this process cannot delete `p` itself, or undefined. A sandbox worker's write fence (Seatbelt, w5333) refuses
+ * writes to other workers' folders and to a sibling ParrelSync clone, which `folders` judges DELETE all the same: on m5 a
+ * worker's `remove` of sandboxes/slot2_clone_0/Library (25.3 GB) and seven dead tmp/ffa-* folders failed EPERM on each
+ * (w3133, 2026-12-18). access(W_OK) does not ask the fence, so a real write answers: a probe folder made and removed in
+ * the folder to delete (its entries are unlinked from it), or in its parent for a file. The probe changes nothing a verdict
+ * reads when it is refused, and the folder goes next when it is not.
+ */
+export function fenceRefusesRemove(p: string): string | undefined {
+  let dir = p;
+  try {
+    if (!fs.lstatSync(p).isDirectory()) dir = path.dirname(p);
+  } catch {
+    return undefined;
+  }
+  try {
+    fs.rmdirSync(fs.mkdtempSync(path.join(dir, '.ff-leftovers-probe-')));
+    return undefined;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'EPERM' || code === 'EACCES' ? code : undefined;
+  }
+}
+
+/** w9768: the KEEP line for a DELETE row this worker's fence cannot write: the daemon's pass takes it, not this worker. */
+export function fenceRefusedWhy(code: string): string {
+  return `this worker cannot write here (${code}: the worker write fence, or a folder made read-only), so nothing was touched; the FF Factory daemon runs outside the fence and its own clean-up pass removes such a leftover by the same rules (hourly; on a disk clean-up request of this machine, mcp__machine__machine_cleanup runs that pass now) (w9768)`;
+}
+
 export async function removeFolders(
   args: string[],
   facts: CleanupFacts | undefined,
@@ -1687,6 +1776,11 @@ export async function removeFolders(
     const fenceAgain = removeFenceProblem(p, root, { home, daemonDir: o.daemonDir, cwd });
     if (again.verdict !== 'delete' || fenceAgain) {
       no(a, `${fenceAgain ?? again.why} (seen on the second look, just before the delete)`);
+      continue;
+    }
+    const denied = fenceRefusesRemove(p);
+    if (denied) {
+      no(a, fenceRefusedWhy(denied));
       continue;
     }
     const freeBefore = apfs ? await volume(path.dirname(p)) : undefined;
@@ -1789,7 +1883,8 @@ export async function foldersMain(cmd: 'folders' | 'check' | 'remove-slot' | 're
     }
     return kept ? 1 : 0;
   }
-  const rows = factsProblem(facts, now) ? [] : await planFolders(facts!, { now, published, slots: await slots() });
+  // w9542: --cache-cost also measures the per-agent slot caches' apparent and real (APFS-private) size: minutes on a big machine.
+  const rows = factsProblem(facts, now) ? [] : await planFolders(facts!, { now, published, slots: await slots(), cacheCost: args.includes('--cache-cost') });
   out(renderFolders(rows, facts, now));
   return factsProblem(facts, now) ? 1 : 0;
 }
@@ -1803,7 +1898,7 @@ export async function leftoversMain(argv: string[], e: NodeJS.ProcessEnv = proce
   const platform: UnityPlatform = t.platform ?? (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin');
   if (session && cmd === 'launch' && argv.length > 1) return (await launchForPerson(argv.slice(1), session, e, platform)).code;
   if (!session || !['list', 'end'].includes(cmd)) {
-    process.stdout.write(`usage: ff-leftovers [list|end|launch <program> [args]...|folders|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
+    process.stdout.write(`usage: ff-leftovers [list|end|launch <program> [args]...|folders [--cache-cost]|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders); --cache-cost also measures the per-agent slot caches' apparent and real (APFS clone) size, a few minutes (w9542)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
     return session ? 2 : 1;
   }
   const { realDeps } = await import('./unity.ts');
@@ -1891,7 +1986,7 @@ export function unmountText(r: { cleared: string[]; left: Mount[] }, out: (s: st
 }
 
 /** A worker's variables that say it owns a process, or hold its credentials: never handed to a person's program (w4047). */
-const NOT_FOR_PERSON = /^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_LEFTOVERS_\w+|FF_CLEANUP_FACTS|CLAUDECODE|(CLAUDE|ANTHROPIC)_\w+|GH_TOKEN|GITHUB_TOKEN)$/i;
+const NOT_FOR_PERSON = /^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_LEFTOVERS_\w+|FF_CLEANUP_FACTS|CLAUDECODE|(CLAUDE|ANTHROPIC)_\w+|GH_TOKEN|GITHUB_TOKEN)$/i;
 
 /**
  * w4047: the environment of a program a worker starts for a person. On Ben's m5 (w4046) the Epic Games Launcher a worker
@@ -1993,10 +2088,10 @@ export function installLeftoversShim(bin: string, node = process.execPath, nodeA
   const q = (s: string) => `"${s.replace(/(["$`\\])/g, '\\$1')}"`;
   fs.mkdirSync(bin, { recursive: true });
   const sh = path.join(bin, 'ff-leftovers');
-  fs.writeFileSync(`${sh}.tmp`, `#!/bin/sh\n# FF Factory: what this worker started that still runs (machine/leftovers.ts). Written by the machine daemon at start.\n${MSYS_CALLERS}${factsFile ? `FF_CLEANUP_FACTS=${q(fwd(factsFile))}\nexport FF_CLEANUP_FACTS\n` : ''}exec ${[fwd(node), ...nodeArgs, fwd(script)].map(q).join(' ')} "$@"\n`);
+  fs.writeFileSync(`${sh}.tmp`, `#!/bin/sh\n# FF Factory: what this worker started that still runs (machine/leftovers.ts). Written by the machine daemon at start.\n${MSYS_CALLERS}${factsFile ? `FF_CLEANUP_FACTS="\${FF_CLEANUP_FACTS:-${fwd(factsFile).replace(/(["$`\\])/g, '\\$1')}}"\nexport FF_CLEANUP_FACTS\n` : ''}exec ${[fwd(node), ...nodeArgs, fwd(script)].map(q).join(' ')} "$@"\n`);
   fs.chmodSync(`${sh}.tmp`, 0o755);
   fs.renameSync(`${sh}.tmp`, sh);
-  fs.writeFileSync(`${sh}.cmd`, `@echo off\r\nrem FF Factory: what this worker started that still runs (machine/leftovers.ts).\r\n${factsFile ? `set "FF_CLEANUP_FACTS=${factsFile}"\r\n` : ''}${[node, ...nodeArgs, script].map((s) => `"${s}"`).join(' ')} %*\r\n`);
+  fs.writeFileSync(`${sh}.cmd`, `@echo off\r\nrem FF Factory: what this worker started that still runs (machine/leftovers.ts).\r\n${factsFile ? `if not defined FF_CLEANUP_FACTS set "FF_CLEANUP_FACTS=${factsFile}"\r\n` : ''}${[node, ...nodeArgs, script].map((s) => `"${s}"`).join(' ')} %*\r\n`);
 }
 
 // Run when started directly (the ff-leftovers shim).

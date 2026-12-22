@@ -237,6 +237,27 @@ test('a new session\'s first result is exact; the next is the difference of the 
   assert.equal(r.days['2026-10-08'].usd, r.total.usd);
 });
 
+test('w8920: an ff-eval run\'s spend is charged to the session\'s request, keeps the turn\'s texts, and is logged with ev', () => {
+  const w = world([item('w1', { sessionIds: ['s1'], links: { s1: { at: iso(T0), how: 'sent' } } })], [session('s1')]);
+  w.spend.observe('s1', userEvent(T0 + 1000, 'w1: run the eval'));
+  w.spend.recordExtra('s1', iso(T0 + 30_000), { opus: tok({ in: 100, out: 2000, cr: 50_000, cw: 9000, usd: 1.25 }) }, 'ff-eval promptEval 20261208-abc');
+  let r = w.spend.request('w1')!;
+  assert.equal(r.total.usd, 1.25);
+  assert.equal(r.models.opus.cr, 50_000);
+  assert.equal(w.spend.session('s1')!.total.usd, 1.25);
+  // The turn's own result still finds its texts (recordExtra took none of them) and adds its own spend.
+  w.spend.observe('s1', resultEvent(T0 + 60_000, { cum: { 'claude-opus-5-5': tok({ in: 1, out: 10, cr: 0, cw: 0, usd: 0.5 }) } }, 0.5));
+  r = w.spend.request('w1')!;
+  assert.equal(r.total.usd, 1.75);
+  const lines = fs.readFileSync(path.join(w.dir, 'spend-turns', '2026-10.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { ev?: string; req: [string, number][] });
+  assert.equal(lines[0].ev, 'ff-eval promptEval 20261208-abc');
+  assert.deepEqual(lines[0].req, [['w1', 1]]);
+  assert.equal(lines[1].ev, undefined);
+  // Nothing spent: nothing recorded.
+  w.spend.recordExtra('s1', iso(T0 + 90_000), {}, 'ff-eval x');
+  assert.equal(w.spend.request('w1')!.total.usd, 1.75);
+});
+
 test('a session that ran before: the first sighting is the main loop\'s own usage, estimated; then exact differences', () => {
   const w = world([item('w1', { sessionIds: ['s1'], links: { s1: { at: iso(T0), how: 'sent' } } })], [session('s1')], { s1: 7 });
   const cum1: ModelTok = { 'claude-sonnet-5-5': tok({ in: 100, out: 90_000, cr: 9_000_000, cw: 400_000, usd: 8 }) };

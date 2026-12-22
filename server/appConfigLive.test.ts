@@ -26,6 +26,8 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'voice.ttsVoice': 'am_adam',
   'publicGitIdentity.name': 'Final Factory',
   'publicGitIdentity.email': '1+ff@users.noreply.github.com',
+  'agyCap.weeklyPercent': 70,
+  'agyCap.staleMinutes': 45,
   'hostGuard.devDriveVhdx': 'D:\\dev.vhdx',
   'hostGuard.warnFreeGB': 60,
   'hostGuard.criticalFreeGB': 20,
@@ -39,6 +41,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'machines.cleanup.staleOutput': { tempHours: 12 },
   usagePollMinutes: 30,
   publicUrl: 'https://portal.example.ts.net',
+  lanUrl: 'https://192.168.1.10:18790',
   trustProxy: true,
   deviceApproval: 'members',
   ownerDeviceApproval: 'enforce',
@@ -73,6 +76,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'vault.pool.dispatcherStopPercent': 97,
   'vault.pool.nearResetHours': 6,
   'vault.pool.nearResetFloorTokens': 5,
+  'vault.pool.resetOffsetHours': 12,
   'vault.pool.weeklyCapPercent': { 'vault-ben-1': 90 },
   systemPayer: 'ben',
   'attachments.maxMB': 50,
@@ -112,7 +116,6 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'worker.earlyCompactPilotPercent': 50,
   'worker.earlyCompactAtTokens': 120000,
   'worker.earlyCompactMidTurnTokens': 150000,
-  'worker.terseProsePilotPercent': 50,
   'worker.readChainPilotPercent': 50,
   'worker.mergeOnGreenPilotPercent': 50,
   'worker.freshAfterMergePilotPercent': 50,
@@ -124,6 +127,9 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'orchestrator.quietChat': { ben: true },
   'orchestrator.routineModel': 'sonnet',
   'orchestrator.routineAfterMinutes': 30,
+  'orchestrator.gemini': 'neon',
+  'orchestrator.agySignIn': 'agy-ben',
+  'orchestrator.autoDispatch': 'live',
 };
 
 /** Keys that take a machine id (they are kept per machine). */

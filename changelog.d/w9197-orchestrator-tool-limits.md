@@ -1,0 +1,6 @@
+- **Orchestrator MCP tool schemas & limits (w9197):**
+  - `message_agent`: hid dispatcher-only fields (`work_id`, `title`, `session`, `session_reason`, `for_user`, `override_gate`) from personal orchestrators' schemas, led their descriptions as dispatcher-only for other callers, and pointed personal orchestrators to `[about wNNN]` in `text`.
+  - `set_timer` / `update_timer`: enforced and documented the `every_minutes` maximum (`10080`, 7 days) in both schema and description, and added a `monthly` schedule (`{ day: 1..31, time: "HH:MM" }` with optional `tz`, clamping days 29–31 to the month's last day).
+  - `update_work`: documented the multi-worker session-id requirement up front on `note` and `answers_question`, and routed `answers_question` calls cleanly to the worker with the open `[needs you]` wait even when a request has multiple workers.
+  - `answers_question`: kept original 1-based question numbers stable in `waitSummary` / `list_work` as earlier questions are answered (e.g., `Question 2 of 4` instead of `Question 1 of 3`), and added `answers_question: "all"` to answer every remaining open question in one call.
+  - `close_question`: refused calls on a `[for you]` message already closed by the person's direct reply with `"already closed by their reply"`.

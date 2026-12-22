@@ -160,7 +160,7 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }, intakeCfg
     const r = await tool.handler(args);
     return { text: r.content.map((c) => c.text).join('\n'), isError: !!r.isError };
   };
-  const heard = (id: string, tag: string) => store.readTranscript(id).filter((e): e is Extract<TranscriptEvent, { kind: 'user' }> => e.kind === 'user' && e.from === 'system' && e.text.split('\n').some((l) => l.startsWith(tag)));
+  const heard = (id: string, tag: string) => store.readTranscript(id).filter((e): e is Extract<TranscriptEvent, { kind: 'user' | 'system' }> => ((e.kind === 'user' && e.from === 'system') || e.kind === 'system') && e.text.split('\n').some((l) => l.startsWith(tag)));
   const work = () => [...store.work.values()];
   return { dir, cfg, store, sessions, machines, closers, agents, o, intake, discord, dispatcher, call, heard, work, attention };
 }
@@ -1537,19 +1537,23 @@ test("w830: w824 as it happened: the filings limit refuses Lothsahn's 4th note i
   loth.lastFrom = 'human';
   for (const [i, title] of ['One', 'Two', 'Three', 'Four'].entries()) putMine(store, `w${i + 1}`, title);
   const note = (id: string) => call(loth.info, 'update_work', { id, note: 'lothsahn, in his own words: "Please move all work requests I\'ve created to beast"' });
-  for (const id of ['w1', 'w2', 'w3']) assert.equal((await note(id)).isError, false);
-  const fourth = await note('w4');
+  // w9350: since then a note on his own request files no work and counts toward no limit: all four go through.
+  for (const id of ['w1', 'w2', 'w3', 'w4']) assert.equal((await note(id)).isError, false);
+  // The limit still holds for new requests: the 4th is refused, held and offered back.
+  const ask = (n: string) => call(loth.info, 'request_work', { title: `Move ${n} to beast`, brief: 'lothsahn, in his own words: "Please move all work requests I\'ve created to beast"' });
+  for (const n of ['one', 'two', 'three']) assert.equal((await ask(n)).isError, false);
+  const fourth = await ask('four');
   assert.equal(fourth.isError, true);
   assert.match(fourth.text, /^ERROR: 3 filings since Lothsahn last wrote \(a limit against loops\)\. Held: FF Factory offers this call back to you on Lothsahn's next message\. If Lothsahn already decided it, do it on their next message; don't ask Lothsahn again\.$/);
   // His next message (here through FFBox's authenticated operator turn) carries the held call, marked as FF Factory's.
   agents.operatorTurn(LOTH, 'how is it going?');
   const sent = store.readTranscript(loth.info.id).filter((e) => e.kind === 'user' && e.from === 'human').at(-1) as { text: string };
   assert.ok(sent.text.startsWith(`how is it going?\n\n${HELD_MARK}\n`), sent.text);
-  assert.match(sent.text, /- \d\d-\d\d \d\d:\d\d UTC: update_work \{"id":"w4","note":"lothsahn, in his own words: .*"\}, refused: 3 filings since Lothsahn last wrote/);
+  assert.match(sent.text, /- \d\d-\d\d \d\d:\d\d UTC: request_work \{"title":"Move four to beast","brief":"lothsahn, in his own words: .*"\}, refused: 3 filings since Lothsahn last wrote/);
   // In that turn the call goes through as it stands: no second ask.
   loth.lastFrom = 'human';
-  assert.equal((await note('w4')).isError, false);
-  assert.match(work()[3].log.at(-1)!, /Lothsahn: note: lothsahn, in his own words/);
+  assert.match((await ask('four')).text, /Filed w\d+/);
+  assert.ok(work().some((w) => w.title === 'Move four to beast'));
   assert.equal(o.heldOffer(loth.info.id), '', 'nothing held any more');
 });
 

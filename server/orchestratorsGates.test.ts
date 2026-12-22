@@ -272,6 +272,37 @@ test('w754: a gate that stalls stalls the request, naming that gate; one closed 
   assert.deepEqual([w4.blocked, w4.alsoBlocked], [undefined, undefined]);
 });
 
+test('w9032: a request stalled because the request it waits on stalled is Blocked on it again once that one moves, never left Waiting on a person', async (t) => {
+  const { store, agents, o, dispatcher, call } = setup(t);
+  agentsRoom(agents, []);
+  putRequests(store, [{ id: 'w1', status: 'active' }, { id: 'w2', status: 'active' }, { id: 'w3' }]);
+  await call(dispatcher().info, 'decide_work', { id: 'w3', action: 'block', note: 'x', blockers: [{ kind: 'request', ref: 'w1', what: 'w1 first' }, { kind: 'request', ref: 'w2', what: 'w2 first' }] });
+  const watch = new BlockerWatch({ store, orchestrators: o });
+  store.work.get('w2')!.status = 'stalled';
+  store.work.get('w2')!.stalled = { at: T0, kind: 'idle', reason: 'no activity for 24 hours; its worker said: w2: still open: waiting on lothsahn to pick' };
+  await watch.tick();
+  assert.equal(store.work.get('w3')!.status, 'stalled');
+  assert.deepEqual(store.work.get('w3')!.stalled!.gates!.map((g) => g.ref), ['w1', 'w2'], 'the stall keeps the gates it had');
+  // w2 is answered and resumed: w3 waits on it again, on both its gates.
+  store.work.get('w2')!.status = 'active';
+  store.work.get('w2')!.stalled = undefined;
+  await watch.tick();
+  const w3 = store.work.get('w3')!;
+  assert.equal(w3.status, 'blocked');
+  assert.equal(w3.stalled, undefined);
+  assert.deepEqual([w3.blocked?.ref, w3.alsoBlocked?.map((g) => g.ref)], ['w1', ['w2']]);
+  assert.match(w3.log.at(-1)!, /blocked again, no longer stalled.*\(w9032\)/);
+  const live = agents.workLive().get('w3')!;
+  assert.notEqual(live.state, 'waiting', live.why);
+  // While w2 is still stalled, nothing moves.
+  store.work.get('w2')!.status = 'stalled';
+  store.work.get('w2')!.stalled = { at: T0, kind: 'idle', reason: 'idle' };
+  await watch.tick();
+  assert.equal(store.work.get('w3')!.status, 'stalled');
+  await watch.tick();
+  assert.equal(store.work.get('w3')!.status, 'stalled', 'still stalled while w2 is');
+});
+
 test('w754: a worker whose request waits only on a PR and another request calls blocked_on: Blocked, its check-in cancelled, no polling; cancel_wake and decide_work block cancel check-ins too; the gates clear one by one and resume it', async (t) => {
   const { store, machines, agents, o, dispatcher, call, heard } = await setupOnMachine(t);
   agentsRoom(agents, ['pc']);
@@ -285,8 +316,8 @@ test('w754: a worker whose request waits only on a PR and another request calls 
   const h = machines.hooks!.handlersFor(info, m);
   const spec = machines.hooks!.specFor(info, m);
   for (const name of ['blocked_on', 'cancel_wake']) assert.ok(spec.mcp?.tools.find((x) => x.name === name), `a worker has ${name}`);
-  assert.match(spec.mcp!.tools.find((x) => x.name === 'blocked_on')!.description, /Never poll for them with wake_me and gh pr view/);
-  assert.match(spec.append, /## Waiting on other requests or pull requests[\s\S]*mcp__machine__blocked_on[\s\S]*Do NOT poll for it with `wake_me`/);
+  assert.match(spec.mcp!.tools.find((x) => x.name === 'blocked_on')!.description, /Never poll with wake_me/);
+  assert.match(spec.append, /## Waiting on other requests or pull requests[\s\S]*mcp__machine__blocked_on[\s\S]*do NOT poll with `wake_me`/);
   const live = async () => (await call(dispatcher().info, 'list_work', { id: 'w2' })).text;
 
   // The bug: a worker polling every 20 minutes shows Working.
@@ -1562,7 +1593,7 @@ test('w3906: a not-mergeable refusal is told apart from the other refusals, whic
 test("w2153: w2146 as it happened: two legs each wait on their own PR's CI with merge on green; the second leg's blocked_on keeps the first's gate, the first leg is not stopped as idle when the second merges and says DONE, and it is merged when its own CI is green", async (t) => {
   const own = ownPrs((ref) => (ref.endsWith('#2524') ? 'aaaa1111bbbb' : 'cccc2222dddd'));
   const env = await setupOnMachine(t);
-  const { store, agents, o } = env;
+  const { store, agents, o, sessions } = env;
   agentsRoom(agents, ['pc']);
   putRequests(store, [{ id: 'w1' }, { id: 'w1x' }]);
   mergeOnGreenArm(o, (id) => id === 'w1');
@@ -1575,7 +1606,7 @@ test("w2153: w2146 as it happened: two legs each wait on their own PR's CI with 
     [client, running(client)],
   ]);
   const merges: string[] = [];
-  const watch = new BlockerWatch({ store, orchestrators: o, prHealth: own, ci: async (ref) => checks.get(ref), merge: async (ref) => void merges.push(ref) });
+  const watch = new BlockerWatch({ store, orchestrators: o, prHealth: own, ci: async (ref) => checks.get(ref), merge: async (ref) => void merges.push(ref), pr: async (ref) => ({ state: 'open' as const, text: `${ref} is open` }) });
   const tick = async () => {
     (watch as unknown as { ciSeen: Map<string, unknown> }).ciSeen.clear();
     return watch.tick();
@@ -1589,9 +1620,18 @@ test("w2153: w2146 as it happened: two legs each wait on their own PR's CI with 
   assert.deepEqual(gateRefs(store.work.get('w1')!), [`worker ${a.id}: ci ${host}`, `worker ${b.id}: ci ${client}`].sort(), "the client leg's wait does not drop the host leg's");
   assert.equal(agents.workOver(a.info), undefined, 'the host leg is still with its request');
   // #2525 is green first: FF Factory merges it and files the client leg's DONE for its part.
+  // w8912: with no model turn: the client leg is sent nothing (a "part recorded" notice started its turn, and the CI read below
+  // then saw it Working, 1 run in a Linux CI shard).
+  const toB: string[] = [];
+  const send = sessions.send.bind(sessions);
+  sessions.send = ((id: string, text: string, ...rest: unknown[]) => {
+    if (id === b.id) toB.push(text);
+    return (send as (...x: unknown[]) => unknown)(id, text, ...rest);
+  }) as typeof sessions.send;
   checks.set(client, green(client));
   await tick();
   assert.deepEqual(merges, [client]);
+  assert.deepEqual(toB, [], 'the client leg is not messaged: the merge on green saves its turn');
   let w = store.work.get('w1')!;
   assert.ok(w.done?.[b.id], `the client leg's report is filed: ${w.log.slice(-3).join(' | ')}`);
   assert.equal(w.status, 'blocked', w.log.slice(-3).join(' | '));

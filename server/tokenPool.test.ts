@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { POOL_DEFAULTS, bySoonestReset, judgePool, pickOrder, checkPoolConfig, clock, heldReason, judge, metersOf, outOfPool, poolLabel, usable, pickPool, poolBanner, poolKind, poolLimits, reserveOf, reserveReason, resetIn, warningsForUser, type PoolToken } from './tokenPool.ts';
+import { POOL_DEFAULTS, MIN_HOURS_TO_RESET, byScore, bySoonestReset, effectiveHours, judgePool, pickOrder, rankPoolTokens, scoreOf, checkPoolConfig, clock, heldReason, judge, metersOf, outOfPool, poolLabel, usable, pickPool, poolBanner, poolKind, poolLimits, reserveOf, reserveReason, resetIn, warningsForUser, type PoolToken } from './tokenPool.ts';
 import type { PlanUsage } from '../shared/types.ts';
 
 const NOW = Date.parse('2026-10-09T12:00:00Z');
@@ -31,7 +31,7 @@ const L = POOL_DEFAULTS;
 const pickAt = (tokens: PoolToken[], o: { orchestrator: boolean; ops?: boolean; limits: typeof L; sticky?: string }) => pickPool(tokens, { ...o, now: NOW });
 
 test('pool limits: defaults 80 / 95 / 99 and 5% a day + 20%, config overrides, bad values refused', () => {
-  assert.deepEqual(poolLimits(undefined), { sessionHold: 80, onePerWeekly: 95, retireWeekly: 99, reservePerDay: 5, reserveSession: 20, dispatcherStop: 95, nearResetHours: 12, nearResetFloor: 1 });
+  assert.deepEqual(poolLimits(undefined), { sessionHold: 80, onePerWeekly: 95, retireWeekly: 99, reservePerDay: 5, reserveSession: 20, dispatcherStop: 95, nearResetHours: 12, nearResetFloor: 1, resetOffsetHours: 24 });
   assert.equal(poolLimits({ vault: { pool: { sessionHoldPercent: 70, reservePerDayPercent: 8 } } }).sessionHold, 70);
   assert.equal(poolLimits({ vault: { pool: { sessionHoldPercent: 70, reservePerDayPercent: 8 } } }).reservePerDay, 8);
   assert.equal(poolLimits({ vault: { pool: { sessionHoldPercent: 700 } } }).sessionHold, 80, 'a value out of range is the default');
@@ -324,34 +324,77 @@ test('w747: a pool banner is for its own person only; the whole-system banners a
   assert.equal(warningsForUser(undefined, 'ben'), undefined);
 });
 
-// ---------------------------------------------------------------- w2722: the soonest weekly reset first
+// ---------------------------------------------------------------- w9194: restored weighted quota score (w971 / w1659)
 
-test('w2722: the soonest weekly reset first, not the most headroom: the 3%-left token resetting in 3 days before the 73%-left one in 4', () => {
-  // lothsahn, 2026-10-31: "Now that there is no session limit for most of the subscriptions, we just want to use the one that will reset soonest."
+test('w9194: weighted quota score: weekly % left per effective hour × 5-hour room ranks highest first (73%-left in 4 days beats 3%-left in 3 days)', () => {
   const ben2 = tok('vault-ben-2', { weekly: 97, weeklyDays: 3, session: 0 });
   const ben1 = tok('vault-ben-1', { weekly: 27, weeklyDays: 4, session: 0 });
   const ben3 = tok('vault-ben-3', { weekly: 5, weeklyDays: 6, session: 0 });
+  const order = pickOrder(L, NOW);
   for (const list of [[ben2, ben1, ben3], [ben3, ben1, ben2], [ben1, ben3, ben2]]) {
-    for (const orchestrator of [false, true]) assert.equal(pickAt(list, { orchestrator, limits: L }).token?.name, 'vault-ben-2');
-    assert.deepEqual([...list].sort(pickOrder).map((t) => t.name), ['vault-ben-2', 'vault-ben-1', 'vault-ben-3']);
+    for (const orchestrator of [false, true]) assert.equal(pickAt(list, { orchestrator, limits: L }).token?.name, 'vault-ben-1');
+    assert.deepEqual([...list].sort(order).map((t) => t.name), ['vault-ben-1', 'vault-ben-3', 'vault-ben-2']);
   }
+  assert.ok(scoreOf(ben1, NOW, L.resetOffsetHours).perDay! > scoreOf(ben3, NOW, L.resetOffsetHours).perDay!);
+  assert.ok(scoreOf(ben3, NOW, L.resetOffsetHours).perDay! > scoreOf(ben2, NOW, L.resetOffsetHours).perDay!);
+  assert.equal(effectiveHours(0, 24), MIN_HOURS_TO_RESET);
+  assert.ok(Math.abs(effectiveHours(26, 24) - 10.12) < 0.05);
 });
 
-test('w2722: no 5-hour factor in the order: a busy 5-hour window under its hold, or none at all, is ordered by its weekly reset alone', () => {
+test('w9194: 5-hour room scales the score, and a plan with no 5-hour limit keeps full 5-hour room (never halved like r36)', () => {
   const busy5 = tok('busy5', { weekly: 20, weeklyDays: 2, session: 70, sessionHours: 1 });
   const calm5 = tok('calm5', { weekly: 20, weeklyDays: 3, session: 0 });
-  assert.equal(pickAt([calm5, busy5], { orchestrator: false, limits: L }).token?.name, 'busy5', '70% of its 5-hour window is under the 80% hold');
+  assert.equal(pickAt([calm5, busy5], { orchestrator: false, limits: L }).token?.name, 'calm5', '70% 5-hour usage cuts busy5 score to 0.3x, so calm5 wins');
   const ultra = tok('ultra', { weekly: 20, weeklyDays: 2.5 });
   delete ultra.usage!.session;
-  assert.deepEqual([calm5, ultra, busy5].sort(pickOrder).map((t) => t.name), ['busy5', 'ultra', 'calm5']);
-  // The 5-hour reset is no tie-break any more: same weekly reset, the sooner 5-hour reset does not go first.
-  const a = tok('a', { weekly: 20, weeklyDays: 2, session: 10, sessionHours: 1 });
-  const b = tok('b', { weekly: 20, weeklyDays: 2, session: 10, sessionHours: 4 });
-  assert.deepEqual([b, a].sort(pickOrder).map((t) => t.name), ['a', 'b'], 'by name');
-  assert.deepEqual([a, b].sort(pickOrder).map((t) => t.name), ['a', 'b']);
+  const order = pickOrder(L, NOW);
+  // ultra has no 5-hour limit -> session = 0 -> full 1.0x room, so 80% in 2.5d beats calm5 (80% in 3d) and busy5 (0.3x)
+  assert.deepEqual([calm5, ultra, busy5].sort(order).map((t) => t.name), ['ultra', 'calm5', 'busy5']);
+  const explicitZero = tok('zero', { weekly: 20, weeklyDays: 2.5, session: 0 });
+  assert.equal(scoreOf(ultra, NOW, L.resetOffsetHours).perDay, scoreOf(explicitZero, NOW, L.resetOffsetHours).perDay, 'no-5h-limit token gets full 1.0x room, never 0.5x');
+  // Equal score tie-break: soonest weekly reset, then soonest 5-hour reset, then fewer live runs, then name.
+  const a = tok('a', { weekly: 20, weeklyDays: 2, session: 10, sessionHours: 4 });
+  const b = tok('b', { weekly: 20, weeklyDays: 2, session: 10, sessionHours: 1 });
+  assert.deepEqual([a, b].sort(order).map((t) => t.name), ['b', 'a'], 'equal score breaks by 5-hour reset');
 });
 
-test('w2722: every cap still applies first: the soonest token is skipped when held, one-at-a-time and busy, retired, used up or reserved', () => {
+test('w9194 hybrid: all weekly-only tokens order by soonest weekly reset; mixed compares best 5-hour against soonest-expiring weekly-only', () => {
+  const ultra = (name: string, weekly: number, weeklyDays: number) => {
+    const t = tok(name, { weekly, weeklyDays });
+    delete t.usage!.session;
+    return t;
+  };
+  // Case 1: All weekly-only (no 5-hour limit): soonest weekly reset wins even with less headroom (3%-left in 2d before 80%-left in 4d).
+  const uSoon = ultra('ultra-soon', 97, 2);
+  const uMid = ultra('ultra-mid', 20, 4);
+  const uLate = ultra('ultra-late', 5, 6);
+  for (const list of [[uSoon, uMid, uLate], [uLate, uMid, uSoon], [uMid, uSoon, uLate]]) {
+    assert.deepEqual(rankPoolTokens(list, L, NOW).map((t) => t.name), ['ultra-soon', 'ultra-mid', 'ultra-late']);
+    assert.equal(pickAt(list, { orchestrator: false, limits: L }).token?.name, 'ultra-soon');
+  }
+
+  // Case 2: Mixed — 5-hour token vs soonest-expiring weekly-only token:
+  // uSoon has 3% left in 2d (eff ~27.2h -> 2.65%/day); uMid has 80% left in 4d (eff ~72.4h -> 26.5%/day).
+  // max5h has 70% left in 3d with 0% 5-hour used (eff ~49.2h -> 34.1%/day).
+  // max5h beats uSoon (34.1 > 2.65), and even after max5h is picked, uSoon STILL comes before uMid because weekly-only tokens stay in soonest-reset order.
+  const max5hFresh = tok('max-5h', { weekly: 30, weeklyDays: 3, session: 0 });
+  assert.deepEqual(rankPoolTokens([uMid, max5hFresh, uSoon], L, NOW).map((t) => t.name), ['max-5h', 'ultra-soon', 'ultra-mid']);
+  assert.equal(pickAt([uMid, max5hFresh, uSoon], { orchestrator: false, limits: L }).token?.name, 'max-5h');
+
+  // If uSoon has an imminent reset with substantial quota left (40% left in 1d -> 108.7%/day > max5hFresh 34.1*3 = 102.4), uSoon wins over max5hFresh.
+  const uSoonUrgent = ultra('ultra-soon', 60, 1);
+  assert.deepEqual(rankPoolTokens([uMid, max5hFresh, uSoonUrgent], L, NOW).map((t) => t.name), ['ultra-soon', 'max-5h', 'ultra-mid']);
+  assert.equal(pickAt([uMid, max5hFresh, uSoonUrgent], { orchestrator: false, limits: L }).token?.name, 'ultra-soon');
+
+  // If uSoon resets in 2d with 50% left (44.1%/day), max5hFresh (34.1*3 = 102.4) STILL wins when its 5-hour window is fresh
+  // so it consumes its 5-hour sessions as it goes, and yields to uSoon once its 5-hour window fills (e.g. 60% used -> 41.0 < 44.1).
+  const uSoon2d = ultra('ultra-soon', 50, 2);
+  assert.equal(pickAt([uMid, max5hFresh, uSoon2d], { orchestrator: false, limits: L }).token?.name, 'max-5h', 'fresh 5-hour plan gets steady use even when weekly-only resets sooner');
+  const max5hBusy = tok('max-5h', { weekly: 30, weeklyDays: 3, session: 60 });
+  assert.equal(pickAt([uMid, max5hBusy, uSoon2d], { orchestrator: false, limits: L }).token?.name, 'ultra-soon', 'once 5-hour window fills up, weekly-only plan takes over');
+});
+
+test('w9194: every cap still applies first: the highest-scoring token is skipped when held, one-at-a-time and busy, retired, used up or reserved', () => {
   const later = tok('later', { weekly: 10, weeklyDays: 5, session: 0 });
   const soon = (o: { weekly?: number; session?: number; others?: number }) => tok('soon', { weekly: o.weekly ?? 30, session: o.session ?? 0, others: o.others ?? 0, weeklyDays: 2, sessionHours: 2 });
   assert.equal(pickAt([later, soon({})], { orchestrator: false, limits: L }).token?.name, 'soon', 'it passes: it goes first');
@@ -366,22 +409,25 @@ test('w2722: every cap still applies first: the soonest token is skipped when he
   skipped(soon({ weekly: 100 }), 'exhausted', 'used up at 100%');
   const reserved = { ...soon({}), reserve: { weekly: 30, session: 20, daysLeft: 2, noReading: false, inReserve: true, weeklyIn: true, sessionIn: false, stopSession: false, stopWeekly: false, stopLine: 95 } };
   skipped(reserved, 'reserved', "inside the dispatcher's reserve");
-  // One at a time with its slot free still serves, and goes first by its reset.
-  assert.equal(pickAt([later, soon({ weekly: 96 })], { orchestrator: false, limits: L }).token?.name, 'soon');
+  // One at a time with its slot free still serves when it outscores the other.
+  const nearlyFullSoon = tok('soon', { weekly: 96, session: 0, weeklyDays: 0.25 }); // 4% left in 6h (effectiveHours(6, 24) = 1.0) -> 96%/day
+  assert.equal(pickAt([later, nearlyFullSoon], { orchestrator: false, limits: L }).token?.name, 'soon');
 });
 
-test('w2722: a token with no weekly reset time goes after every one with; ties: the fewer live runs, then the name', () => {
+test('w9194: a token with no weekly reset time goes after every scored one; ties: soonest reset, fewer live runs, then name', () => {
   const fresh = tok('fresh', { none: true });
   const noReset = tok('no-reset', { weekly: 5 });
   const known = tok('known', { weekly: 90, weeklyDays: 6 });
+  const order = pickOrder(L, NOW);
   assert.equal(pickAt([fresh, noReset, known], { orchestrator: false, limits: L }).token?.name, 'known');
-  assert.deepEqual([fresh, noReset, known].sort(pickOrder).map((t) => t.name), ['known', 'fresh', 'no-reset'], 'the two with none: by name');
-  // Equal weekly resets: the fewer live runs, then the name.
+  assert.deepEqual([fresh, noReset, known].sort(order).map((t) => t.name), ['known', 'fresh', 'no-reset'], 'the two unscored: by name');
+  // Equal score and resets: fewer live runs, then the name.
   const x = tok('x', { weekly: 50, weeklyDays: 2, others: 2 });
   const y = tok('y', { weekly: 50, weeklyDays: 2, others: 1 });
   const z = tok('z', { weekly: 50, weeklyDays: 2, others: 1 });
-  assert.deepEqual([x, z, y].sort(pickOrder).map((t) => t.name), ['y', 'z', 'x']);
+  assert.deepEqual([x, z, y].sort(order).map((t) => t.name), ['y', 'z', 'x']);
   assert.equal(pickAt([x, z, y], { orchestrator: false, limits: L }).token?.name, 'y');
+  assert.equal(byScore(NOW, 0)(y, z) < 0, true);
 });
 
 test('w2722: stickiness is unchanged: a session keeps its token while it passes, even when another resets sooner', () => {
@@ -560,10 +606,11 @@ test('w1539: the caps change for no token far from its reset', () => {
   }
 });
 
-test('w1539: the settings: hours 0 (off) to 168, the floor a whole number of tokens 0 to 10; the retired offset (w1659) still loads', () => {
-  // w2722 retired the score's soft offset with the score: a config.json that still sets it loads, and it changes nothing.
+test('w1539 / w9194: the settings: hours 0 (off) to 168, the floor a whole number of tokens 0 to 10; resetOffsetHours restored (default 24)', () => {
   assert.equal(checkPoolConfig({ resetOffsetHours: 24 }), undefined);
-  assert.deepEqual(poolLimits({ vault: { pool: { resetOffsetHours: 18 } as never } }), L);
+  assert.equal(poolLimits({ vault: { pool: { resetOffsetHours: 18 } } }).resetOffsetHours, 18);
+  assert.equal(poolLimits({ vault: { pool: { resetOffsetHours: 0 } } }).resetOffsetHours, 0);
+  assert.match(checkPoolConfig({ resetOffsetHours: 169 }) ?? '', /resetOffsetHours is a number of hours from 0 \(off\) to 168/);
   assert.match(checkPoolConfig({ resetOffsetMinutes: 5 }) ?? '', /resetOffsetMinutes is not a setting/);
   assert.equal(poolLimits({ vault: { pool: { nearResetHours: 0 } } }).nearResetHours, 0);
   assert.equal(poolLimits({ vault: { pool: { nearResetHours: 24, nearResetFloorTokens: 2 } } }).nearResetFloor, 2);
@@ -586,7 +633,7 @@ test('a plan with no 5-hour window (w2709): weekly only, 0% on that meter, so th
   assert.equal(v.shown, 'weekly 79%', 'no session text at all (lothsahn: "display the weekly limit only")');
   assert.equal(metersOf(t.usage).session, 0);
   assert.equal(metersOf(t.usage).noSessionLimit, true);
-  assert.deepEqual([tok('later', { session: 0, weekly: 10, weeklyDays: 4 }), t].sort(pickOrder).map((x) => x.name), ['ultra', 'later'], 'ordered by its weekly reset like any other (w2722)');
+  assert.deepEqual([tok('later', { session: 0, weekly: 10, weeklyDays: 4 }), t].sort(pickOrder(L, NOW)).map((x) => x.name), ['later', 'ultra'], 'higher weekly headroom per effective hour wins, and ultra keeps full 1.0x 5-hour room');
   const r = reserveOf(t.usage, L, NOW);
   assert.equal(r.sessionIn || r.stopSession, false);
   // A reading with the 5-hour window and no weekly one keeps the weekly as unknown, labelled, never a bare 50%.
@@ -644,4 +691,13 @@ test('w2785: the weeklyCapPercent config is a map of vault entry name to a perce
   assert.match(checkPoolConfig({ weeklyCapPercent: 90 }) ?? '', /map of vault entry name/);
   assert.match(checkPoolConfig({ weeklyCapPercent: { 'a b': 90 } }) ?? '', /not a vault entry name/);
   assert.equal(poolLimits({ vault: { pool: { weeklyCapPercent: { x: 500 } } } }).weeklyCaps, undefined, 'a bad map is read as none');
+});
+
+test("w9203: a token's own weekly cap (w2785) bounds its weighted score, so the pool does not plan with its owner's share", () => {
+  const a = tok('a', { weekly: 60, weeklyDays: 3, session: 0 });
+  const b = tok('b', { weekly: 75, weeklyDays: 3, session: 0 });
+  assert.deepEqual(rankPoolTokens([a, b], L, NOW).map((t) => t.name), ['a', 'b'], 'no cap: 40% left beats 25% left');
+  const capped = { ...L, weeklyCaps: { a: 70 } };
+  assert.deepEqual(rankPoolTokens([a, b], capped, NOW).map((t) => t.name), ['b', 'a'], 'a capped at 70%: 10% left, so b leads');
+  assert.equal(scoreOf(a, NOW, 0, { a: 70 }).perDay! * 4, scoreOf(a, NOW, 0).perDay!, 'room 10 is a quarter of room 40');
 });

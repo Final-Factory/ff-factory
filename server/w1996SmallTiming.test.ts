@@ -1,4 +1,4 @@
-// w8420: the small timed computer here was lothlaptop, which now takes no build or test work (NO_BUILD_WORK); lunalaptop stands in (it sorts where lothlaptop did).
+// w8420: the small timed computer here was lothlaptop, which takes no timed runs (its noGpuWork setting, w8509); lunalaptop stands in (it sorts where lothlaptop did).
 // w1996: big computers build, small computers time. lothsahn, 2026-10-24: "figure out how to efficiently use the machines
 // with a small number of slots for jobs that do exclusive locks and the machines with a large number of slots to do builds
 // and functional runs. We're wasting system resources like crazy locking beast down to a single timing job."

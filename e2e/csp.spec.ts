@@ -8,7 +8,9 @@ test('the app page and /login carry the CSP, nosniff and no framing', async ({ r
     const r = await request.get(p);
     expect(r.ok(), p).toBeTruthy();
     const csp = r.headers()['content-security-policy'] ?? '';
-    expect(csp, p).toContain("script-src 'self';");
+    // w8913: scripts and the worker by path on this host, so nothing under a cell's /p/<id>/ runs as script.
+    expect(csp, p).toMatch(/(^|; )script-src [^ ;]+\/assets\/ [^ ;]+\/voice-tap\.js [^ ;]+\/sw\.js;/);
+    expect(csp, p).toMatch(/(^|; )worker-src [^ ;]+\/sw\.js;/);
     expect(csp, p).toContain("frame-ancestors 'none'");
     expect(csp, p).toContain("object-src 'none'");
     expect(csp, p).not.toMatch(/script-src[^;]*unsafe/);

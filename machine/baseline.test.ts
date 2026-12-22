@@ -7,11 +7,12 @@ import { agentClaude, pinnedClaude, probeBaseline, resolveTool, toolCommands, to
 import { installHelpersOf } from './installSsh.ts';
 import { AGENT_NODE } from '../server/agentNode.ts';
 import { AGENT_GIT } from '../server/agentGit.ts';
-import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
+import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, rustToolchainFolder } from '../server/rustPin.ts';
 import { pinnedRust } from './sharedCaches.ts';
 import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
 import { BASELINE_TOOLS, FEATURE_KEYS, MIN_TOOLS, NON_FEATURE_KEYS, PINNED_DAEMON_NODE, belowMin, PINNED_TOOLS, ROOT_TOOLS, baselineDrift, daemonNodePinLine, driftLine, pinnedToolsLine, featureFlags, flagValue, portalSettings, sanitizeBaseline, versionOf } from '../shared/machineBaseline.ts';
+import { tmpDir } from '../server/testTmp.ts';
 
 test('w6603: versionOf reads the version from each tool line, past node warnings', () => {
   assert.equal(versionOf('git version 2.56.1.windows.1\n'), '2.56.1.windows.1');
@@ -169,19 +170,24 @@ test('w6899: with the daemon\'s folder, the baseline probes the python the daemo
   assert.deepEqual(toolCommands({ ...o, env: {}, exists: (p) => p === own }).python, [own, ['--version']]);
 });
 
-test("w7004: every pin is the version the repo places: node, python, git, and the Agent SDK's claude", () => {
+test("w7004/w10137: every pinned tool matches the repo's source, and claude is unpinned (tracks the Agent SDK) while staying in ROOT_TOOLS", () => {
   const sh = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'tools.sh'), 'utf8');
   const shVar = (k: string) => new RegExp(`^${k}=(\\S+)$`, 'm').exec(sh)?.[1];
-  const sdk = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'package.json'), 'utf8')) as { claudeCodeVersion: string };
+  const sdk = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'package.json'), 'utf8')) as { claudeCodeVersion?: string };
+  assert.ok(sdk.claudeCodeVersion, 'Agent SDK declares claudeCodeVersion');
   for (const os of ['win32', 'darwin', 'linux'] as const) {
     const pins = PINNED_TOOLS[os];
     assert.equal(`v${pins.daemonNode}`, AGENT_NODE.version, os);
     assert.equal(`v${pins.agentNode}`, AGENT_NODE.version, os);
     assert.equal(pins.python, DAEMON_PYTHON.version, os);
-    assert.equal(pins.claude, sdk.claudeCodeVersion, os);
+    assert.equal(pins.claude, undefined, `${os}: claude is not hardcoded in PINNED_TOOLS (w10137)`);
+    assert.ok(ROOT_TOOLS[os].includes('claude'), `${os}: claude stays in ROOT_TOOLS so agents run it from ffw`);
     assert.ok(ROOT_TOOLS[os].includes('uv') && ROOT_TOOLS[os].includes('gh'), os);
     assert.equal(pins.gh, PINNED_GH.version, os);
     assert.equal(pins.agy, PINNED_AGY.version, os);
+    assert.equal(pins.shellcheck, PINNED_SHELLCHECK.version, os);
+    assert.equal(pins.gitleaks, PINNED_GITLEAKS.version, os);
+    assert.ok(ROOT_TOOLS[os].includes('shellcheck') && ROOT_TOOLS[os].includes('gitleaks') && BASELINE_TOOLS.includes('shellcheck') && BASELINE_TOOLS.includes('gitleaks'), os);
     assert.equal(pins.uv, PINNED_UV.version, os);
     assert.equal(pins.rustc, PINNED_RUST.toolchain, os);
     assert.equal(pins.cargo, PINNED_RUST.toolchain, os);
@@ -206,9 +212,9 @@ test('w7004: pinnedToolsLine names each tool off its pin or not run from the roo
   const b = (tools: Record<string, string>) => ({ tools, flags: {} });
   assert.equal(
     pinnedToolsLine('win32', b({ claude: '2.1.312', 'claude.from': 'profile', uv: '0.11.26', 'uv.from': 'profile', gh: '2.102.0', 'gh.from': 'system', python: '3.13.17', 'python.from': 'ffw' })),
-    'off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; gh 2.102.0, not the pinned 2.106.0, from system; uv 0.11.26, not the pinned 0.13.10, from profile',
+    'off the pins: gh 2.102.0, not the pinned 2.106.0, from system; uv 0.11.26, not the pinned 0.13.10, from profile; claude from profile',
   );
-  assert.equal(pinnedToolsLine('win32', b({ claude: '2.1.323', 'claude.from': 'ffw', git: '2.56.1.windows.1', 'git.from': 'ffw' })), undefined);
+  assert.equal(pinnedToolsLine('win32', b({ claude: '2.1.355', 'claude.from': 'ffw', git: '2.56.1.windows.1', 'git.from': 'ffw' })), undefined);
   // git and bash from the system are expected on a Mac or Linux, and their version has no pin there.
   assert.equal(pinnedToolsLine('linux', b({ git: '2.43.0', 'git.from': 'system', bash: '5.2', 'bash.from': 'system' })), undefined);
   assert.equal(pinnedToolsLine('darwin', b({ daemonNode: '26.5.0' })), 'off the pins: daemonNode 26.5.0, not the pinned 24.22.1');
@@ -270,7 +276,7 @@ test('w7004 step 3b: the uv probe is the pinned uv once it is placed, else the o
   }
   assert.equal(toolCommands({ platform: 'linux', exists: both }).uv[0], 'uv', 'no root or daemon folder: PATH');
   // Windows: only a copy whose whole-tree stamp checks (none here).
-  assert.equal(toolCommands({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'uvprobe-')), appDir: app, platform: 'win32', exists: () => true }).uv[0], 'uv');
+  assert.equal(toolCommands({ root: tmpDir('uvprobe-'), appDir: app, platform: 'win32', exists: () => true }).uv[0], 'uv');
 });
 
 test('w7004 step 4: the gh probe is the pinned gh once it is placed, else the one on PATH', () => {
@@ -281,7 +287,7 @@ test('w7004 step 4: the gh probe is the pinned gh once it is placed, else the on
     assert.equal(toolCommands({ root: '/w', appDir: app, platform, exists: () => false }).gh[0], 'gh', `${platform}: not placed`);
   }
   assert.equal(toolCommands({ platform: 'linux', exists: () => true }).gh[0], 'gh', 'no root or daemon folder: PATH');
-  assert.equal(toolCommands({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'ghprobe-')), appDir: app, platform: 'win32', exists: () => true }).gh[0], 'gh', 'Windows: no stamped copy');
+  assert.equal(toolCommands({ root: tmpDir('ghprobe-'), appDir: app, platform: 'win32', exists: () => true }).gh[0], 'gh', 'Windows: no stamped copy');
 });
 
 test('w7004 step 5: pinnedClaude is the Agent SDK\'s own binary for this OS when it is a file, else undefined and why', () => {
@@ -321,6 +327,12 @@ test("w7004 step 6 (w7110 review): the baseline's agentPython line uses the daem
   assert.ok(!seen.some((p) => /python\.json$/.test(p)), 'no stamp read');
   const src = fs.readFileSync(path.join(import.meta.dirname, 'daemon.ts'), 'utf8');
   assert.equal(src.split('agentPython: this.agentPythonDir() ?? null').length - 1, 2, 'both daemon probes pass it');
+});
+
+test('w8987: versionOf reads shellcheck\'s `version:` line (its first line is its name) and gitleaks\' bare number', () => {
+  assert.equal(versionOf('ShellCheck - shell script analysis tool\nversion: 0.11.0\nlicense: GNU General Public License, version 3\nwebsite: https://www.shellcheck.net\n'), '0.11.0');
+  assert.equal(versionOf('gitleaks version 8.30.1\n'), '8.30.1');
+  assert.equal(versionOf('8.30.1\n'), '8.30.1');
 });
 
 test('w7004: versionOf reads the version from rustc and cargo, past the commit and date', () => {
@@ -371,7 +383,7 @@ test('w7004: the rustc and cargo probes are the pinned toolchain once it is plac
   assert.equal(pinnedRust('X:/w', 'X:/w/app', 'win32', { ready: () => ({ ok: false, why: 'none there' }), arch, why: (w) => not.push(w) }), undefined);
   assert.deepEqual(not, ['none there']);
   assert.equal(pinnedRust(undefined, 'X:/w/app', 'win32', { arch }), undefined, 'no root');
-  assert.equal(toolCommands({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'rustprobe-')), appDir: app, platform: 'win32', exists: () => true }).rustc[0], 'rustc', 'Windows: no stamped copy');
+  assert.equal(toolCommands({ root: tmpDir('rustprobe-'), appDir: app, platform: 'win32', exists: () => true }).rustc[0], 'rustc', 'Windows: no stamped copy');
 });
 
 test("w7004: the baseline's rustc and cargo lines use the daemon's decision, never checking the Windows tree's stamp again", async () => {

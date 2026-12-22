@@ -157,10 +157,10 @@ function rig(o: RigOpts = {}) {
   return out;
 }
 
-test('lothdesktop is the one Windows CI-first machine, Idle (its runners run their jobs at BelowNormal)', () => {
+test('lothdesktop is the one Windows CI-first machine, BelowNormal (w9269: runners run at Normal via runnerPriority)', () => {
   assert.equal(WIN_CI_FIRST.lothdesktop, LOTHDESKTOP_CI_FIRST);
   assert.deepEqual(Object.keys(WIN_CI_FIRST), ['lothdesktop']);
-  assert.equal(LOTHDESKTOP_CI_FIRST.priority, P.PRIORITY_LOW);
+  assert.equal(LOTHDESKTOP_CI_FIRST.priority, P.PRIORITY_BELOW_NORMAL);
   assert.equal(priorityName(P.PRIORITY_LOW), 'Idle');
   assert.equal(priorityName(P.PRIORITY_NORMAL), 'Normal');
   assert.equal(priorityName(P.PRIORITY_BELOW_NORMAL), 'BelowNormal');
@@ -364,7 +364,7 @@ test("enforce: beside a job only an agent's tools go to BelowNormal, recorded wi
   assert.deepEqual(r.set, [[22, P.PRIORITY_BELOW_NORMAL]]);
   for (const pid of [10, 11, 12, 20, 21, 24, 30]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `pid ${pid}`);
   assert.equal(r.prio.get(31), P.PRIORITY_ABOVE_NORMAL);
-  assert.deepEqual(r.record(), { '22@122': { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20 } });
+  assert.deepEqual(r.record(), { '22@122': { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20, session: 'aaaa1111', image: 'python.exe' } });
   assert.match(r.lines.join('\n'), /lowered 1 of the agents' tools' process\(es\) to BelowNormal beside the CI job\(s\), so the jobs go first \(w6110\): 22 python\.exe/);
   assert.match(r.lines.join('\n'), /1 of their tools' process\(es\) lowered to BelowNormal so far/);
   // the next tick finds it BelowNormal already: nothing set again
@@ -714,7 +714,7 @@ test('tick: one asked for while a tick runs runs once more after it (a turn that
 
 test("Idle: a tool at BelowNormal is lowered to Idle and raised back to BelowNormal; a Unity batch run below a tool is not raised", async () => {
   const procs = [...BASE, { pid: 25, ppid: 22, cmd: '"C:\\U\\Unity.exe" -batchmode -projectPath x' }];
-  const r = rig({ procs, mode: 'enforce', settings: LOTHDESKTOP_CI_FIRST, prio: [[22, P.PRIORITY_BELOW_NORMAL]] });
+  const r = rig({ procs, mode: 'enforce', settings: { ...LOTHDESKTOP_CI_FIRST, priority: P.PRIORITY_LOW }, prio: [[22, P.PRIORITY_BELOW_NORMAL]] });
   r.started.set(25, 1_010_000);
   r.prio.set(25, P.PRIORITY_LOW); // the bench turn's lowerBuild put it at Idle
   await r.cf.tick();
@@ -783,8 +783,8 @@ test('w6217: enforce: the orphaned tools go to the priority with the rest, recor
   assert.equal(res?.lowered, 3, '22, 41 and 42');
   for (const pid of [22, 41, 42]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `${pid}`);
   for (const pid of [40, 50, 51, 60, 70, 80]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `${pid} keeps its own`);
-  assert.deepEqual(r.record()['41@141'], { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20 });
-  assert.deepEqual(r.record()['42@142'], { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20 });
+  assert.deepEqual(r.record()['41@141'], { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20, session: 'aaaa1111', image: 'cargo.exe' });
+  assert.deepEqual(r.record()['42@142'], { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20, session: 'aaaa1111', image: 'rustc.exe' });
   assert.match(r.lines.find((l) => /found by their session's environment/.test(l))!, /lowered with the rest: 41 cargo\.exe \(aaaa1111\) lowered, 42 rustc\.exe \(aaaa1111\) lowered$/);
   assert.match(r.lines.find((l) => /ci first: lowered 3/.test(l))!, /: 22 python\.exe, 41 cargo\.exe, 42 rustc\.exe/);
   // the job ends: everything lowered goes back, the orphans too

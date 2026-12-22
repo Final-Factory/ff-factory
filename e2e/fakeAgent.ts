@@ -20,7 +20,8 @@
  *   "#bg"          starts a background task (a background command, a watcher) and ends the turn
  *   "#printenv <NAME>..."  a Bash call that prints those variables with their values, URL-encoded and base64 (w1688), also
  *                  written to Claude Code's own transcript under CLAUDE_CONFIG_DIR when it is set
- *   "#whoami"      says the sender line the message came with: "Sender: [from …]", or "Sender: none" (w389)
+ *   "#whoami"      says the sender line the message came with: "Sender: [from …]", or "Sender: none" (w389), and
+ *                  " [voice]" after it when the voice line (shared/replies.ts VOICE_LINE, w8923) came next
  *   "/compact [focus]"  Claude Code's /compact, as the CLI answers it when the message is the command itself (w518):
  *                  "compacting", a compact_boundary with the context before and the summary's size, a result of no
  *                  turns; getContextUsage() then says the smaller context. With "#fail" in the focus the compaction
@@ -31,6 +32,9 @@
  *   "[FF Factory] PAUSE:"  the notice a worker on a paused machine gets (w1532, server/machinePause.ts): it commits what is
  *                  in its folder, pushes its branch and ends with "<id>: handed back: branch <branch> pushed; …" for each
  *                  request the notice names, as a real worker does
+ *   "#steps <n> [+<tokens>]"  (at a line's start) one long turn of n tool calls (a Read each), every call adding that many tokens (default
+ *                  10,000) to the context its usage reports, as a coordinator's long turn on agy does (w9038); an
+ *                  interrupt stops it after the call in flight, else it says "Did <n> steps."
  *   "#tool <name> <json>"  (one per line) calls that tool of the session's in-process MCP server (an orchestrator's
  *                  belt) with those arguments, and says what it answered: "Called <name>: <answer>". Only in a
  *                  person's own message (the "[from <name>]" line), so a notice quoting the tag never sets it off.
@@ -168,7 +172,10 @@ export function fakeQuery(fake: FakeOptions = {}) {
         const spend = /#spend\s+([\d.]+)/.exec(said);
         if (spend) extra += Number(spend[1]);
         // The harness's "[from the orchestrator]" / "[from <person>]" line (server/sessions.ts, promptText) is not the message.
-        const words = said.replace(/^\[from [^\]\n]*\]\n/, '');
+        // So is the voice line of a dictated message (w8923): #whoami says it came, the echo leaves it out.
+        const afterFrom = said.replace(/^\[from [^\]\n]*\]\n/, '');
+        const voiced = afterFrom.startsWith('[voice: ');
+        const words = voiced ? afterFrom.slice(afterFrom.indexOf('\n') + 1) : afterFrom;
         const byPerson = /^\[from (?!the orchestrator)[^\]\n]*\]\n/.test(said);
         const calls = byPerson ? [...words.matchAll(/^#tool\s+([\w-]+)\s+(\{.*\})\s*$/gm)] : [];
         if (calls.length) {
@@ -295,7 +302,7 @@ export function fakeQuery(fake: FakeOptions = {}) {
           yield text(`It printed:\n${out}`);
           yield result(uuid, true, `It printed:\n${out}`);
         } else if (/#whoami\b/i.test(words)) {
-          const line = /^\[from [^\]\n]*\]/.exec(said)?.[0] ?? 'none';
+          const line = (/^\[from [^\]\n]*\]/.exec(said)?.[0] ?? 'none') + (voiced ? ' [voice]' : '');
           yield text(`Sender: ${line}`);
           yield result(uuid, true, `Sender: ${line}`);
         } else if (/#bg\b/i.test(words)) {
@@ -343,6 +350,23 @@ export function fakeQuery(fake: FakeOptions = {}) {
           }
           yield text(`Waited ${secs} s.`);
           yield result(uuid, true, `Waited ${secs} s.`);
+        } else if (/^#steps\s+\d+/im.test(words)) {
+          const [, n, per] = /^#steps\s+(\d+)(?:\s+\+(\d+))?/im.exec(words)!;
+          let did = 0;
+          while (did < Number(n) && !interrupted) {
+            context += Number(per ?? 10_000);
+            const toolId = `tool-${++msgId}`;
+            yield { ...toolUse(toolId, 'Read', { file_path: `/fake/${did}` }), message: { id: `m${msgId}`, role: 'assistant', model: answering, content: [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: `/fake/${did}` } }], usage: usage() } } as never;
+            await sleep(step);
+            yield toolResult(toolId, `step ${++did}`);
+            await sleep(step);
+          }
+          if (interrupted) {
+            interrupted = false;
+            continue;
+          }
+          yield text(`Did ${did} steps.`);
+          yield result(uuid, true, `Did ${did} steps.`);
         } else if (/#fail\b/i.test(words)) {
           yield text('Something went wrong.');
           yield result(uuid, false, 'failed');

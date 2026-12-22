@@ -14,7 +14,7 @@ Under the worker install folder (`FF_WORKER_ROOT`: `F:\ffw` on BEAST, `V:\ffw` o
 | Path | What |
 |---|---|
 | `ffu-sandboxes/repo` | one bare clone of ffu per machine, fetched under the lock by every `take` that gets a slot; a refused one fetches at most every 2 min (w7548) |
-| `ffu-sandboxes/slot<N>/ffu` | a git worktree of it: the worker's checkout |
+| `ffu-sandboxes/slot<N>/ffu` | the worker's checkout: a clone of its own that borrows the shared clone's objects (`.git/objects/info/alternates`), so a worker's commit writes only its slot (w5616, lease stage 2). A slot made before was a worktree of the shared clone and becomes a clone in place at its next reset, its branch and files kept |
 | `ffu-sandboxes/slot<N>/target` | the slot's `CARGO_TARGET_DIR`, kept between workers. It sits outside the checkout, so a reset or a `git clean` never touches it |
 | `ffu-sandboxes/slot<N>/.cargo/config.toml` | `[build] target-dir` naming the slot's target (w4258), written on every `take`: cargo reads config from the folders above where it runs, so a build in the checkout lands in the slot's target even in a shell without `CARGO_TARGET_DIR` |
 | `ffu-sandboxes/slot<N>/.cargo/ffu-test-runner.ts` | FF Factory's cargo runner (w7904, `machine/ffuTestRunner.ts`), named in that `config.toml` and rewritten on every take and every daemon slot report (`ffu-slot list --json`): it records a worker's libtest results and times for the test history ([test-history.md](test-history.md#ffus-tests-w7904)) and runs every other binary untouched. Its node is the workers' (`slotRunnerNode`, w7946): `<root>\tools\node\node.exe` on Windows (no runner before it is in place), the shims' node on macOS and Linux (there the daemon's own); on Windows never the daemon's, which sits in its closed folder ("Access is denied" in every slot, LothDesktop 2026-12-03). A take warns when the config names a node that is missing or, on Windows, in the daemon's folder (`slotRunnerProblem`) |
@@ -97,7 +97,8 @@ slot you hold. Test: `server/ffuSlots.test.ts`, "one worker, two branches".
 `take` keeps the slot you already hold on that branch (with no `--branch`, the one you used last). Otherwise it picks a free slot: first one last used on your branch, then the
 one used most recently (the warmest target), a slot with no work to save before one whose holder's work must be rescued.
 It makes a new slot (a cold target) only when no slot is free. Exit 4 means no slot can be had now: all
-`FF_FFU_SLOTS_MAX` slots are held, or the drive has under 40 GB free. Exit 3 is any other failure.
+`FF_FFU_SLOTS_MAX` slots are held, the drive has under 40 GB free, or (admission `on`, w8726, below) the disk cannot hold
+the cold build the hand-over would start. Exit 3 is any other failure.
 
 **No free slot: wait, never build elsewhere** (w5885, lothsahn: "Update instructions so workers block on those slots
 instead of doing builds in temp directories to workaround and causing space issues"). Until w5885 the exit 3 message said
@@ -127,7 +128,7 @@ when the file last changed (w7548: dropping those made the waiter's next rewrite
 cannot be opened); a ticket write, read or delete that fails EPERM, EBUSY or EACCES is tried again on the next poll; and `take --wait`
 looks again after such an error on the lock or its line (5 in a row end it, said as a permissions problem; a lock folder that fails so for 20 polls in a row, 5 s, ends the take naming the code, and a lock whose owner file could not be written is removed at once, w7571), and
 treats a lock still held after 10 min like a held slot and looks again within its own limit. A refused worker goes in
-line (`slots.json` `waiters`, by when it first asked): while it still asks (within 3 min, as `take --wait` does every
+line (`slots.json` `waiters`, by its request's priority and then by when it first asked, w8597): while it still asks (within 3 min, as `take --wait` does every
 30 s), a freed slot goes to it before anyone who asked later (each waiter ahead is set aside one slot it could take, never one it
 holds itself, review w7552), and a later take is refused with exit 4 naming who is
 ahead. One that stopped asking (a wake_me check-in) holds nothing back but keeps its place for 30 min. A worker refused
@@ -169,7 +170,10 @@ docs/orchestrators.md, "FFU rows on the same files run at once".
 
 Your branch is checked out from `origin/<branch>`, or from a new branch made from `origin/main`. A local branch that
 holds commits origin lacks is kept as it is. If another slot already has your branch checked out, you get a detached
-checkout at its tip, because git allows a branch in one worktree only; push it with `git push origin HEAD:<branch>`.
+checkout at its tip (that slot's own, its unpushed commits included), so a take never puts two slots on one branch; push
+it with `git push origin HEAD:<branch>`. Each slot is a clone of its own, so git itself does not stop a `git switch <branch>`
+there: two slots on one branch then move it each their own way, and the second push is refused as not a fast-forward
+(nothing is lost; pull, then push).
 
 A slot is free when (`machine/ffuSlots.ts` `slotFree`):
 - no one holds it, or
@@ -179,12 +183,15 @@ A slot is free when (`machine/ffuSlots.ts` `slotFree`):
 - its holder is on no open request (`owners`, while the daemon is connected to the portal): it finished, or
 - its holder stopped, or every request it works on waits (blocked, a question, queued), and the slot went unused for
   `FFU_SLOT_WAIT_GRACE_MS` (30 min), or
-- the slot went unused for `FFU_SLOT_IDLE_MS` (2 h), whatever its holder does.
+- the slot went unused for `FFU_SLOT_IDLE_MS` (2 h), whatever its holder does, or
+- while others wait, the shorter limits below (w8597);
+
+and in no case while a running process names the slot and its holder runs or the slot was used within 2 h (w8597).
 
 **The holder is the session, not its process** (w7295). A holder that does not run now but that a request still waits for
 (`resumable`) while that request is open and not waiting (Working: stopped on a wake_me check-in, or between its process's
 stop and start on an FF Factory update) keeps its slot however long the stop, dirty or clean; the grace and idle limits
-above do not apply to it. On biscuit, 2026-11-30, the daemon's sweep freed w7254's session dfb35944 from slot3 during its
+above do not apply to it (the shorter limits while others wait do, w8597, below). On biscuit, 2026-11-30, the daemon's sweep freed w7254's session dfb35944 from slot3 during its
 90 min check-in; it resumed on the new code, wrote its docs in the released checkout, the hook refused its commit, and its
 own `take` saved them onto `rescue/ffu-slot/slot3-dfb35944-20dbcdf2` and reset the tree to origin/main.
 
@@ -197,6 +204,125 @@ request CI took 123 min at the median and 190 min at p90 (measured, 92 runs, `gh
 2026-11-26), so a slot held through a whole CI wait sat idle for hours, and a resumed worker takes one back cheaply: a
 slot last on its branch is picked first. The 2 h is a guess, long beside the ffu loop's slowest step (a cold workspace
 build, 221 to 366 s), so only a worker that moved on to other work loses its slot.
+
+**While others wait, shorter limits, and never under a running build** (w8597, lothsahn: "A holder that isn't building
+(stopped, waiting on CI, or idle past a sensible limit) gives up its slot"; "Strict priority: an urgent waiter gets the
+next free slot ahead of lower priorities"). On LothDesktop on 2026-12-06 all four slots were held 20 to 50 min while five
+workers waited, urgent w8564 among them. Worker 1225a205 (w8531) held slot1 unused for 47 min while it ran window captures
+from its temp folder; it kept it under the 2 h limit, as a running holder on a working request, until the orchestrator
+asked it to release it by hand at 06:40 UTC. The other three holders built again every 14 to 18 min (measured: their
+targets' `deps` folders and `ffu-slot list`). A stopped holder on a check-in kept its slot however long the stop (w7295).
+So, while another worker asks for a slot (a `take`, or a waiter that asked within 3 min), and the older rules leave none free
+and no new slot can be made (the cap, or under 40 GB free, `FFU_NEW_SLOT_MIN_FREE_GB`), `slotFree` also frees:
+- a running holder on a working request whose slot went unused for `FFU_SLOT_CONTENDED_IDLE_MS` (25 min), and
+- a stopped holder (including a resumable one on a check-in), or one whose requests all wait, after
+  `FFU_SLOT_CONTENDED_WAIT_MS` (10 min).
+
+A take with room makes a new slot instead (review of w8597: a take freed an idle holder's slot with room for a new one).
+The second review of w8597 added four rules:
+- **No more than the line needs:** a sweep frees on these limits only as many slots as the workers asking can take.
+  The lowest priority holder's slot goes first, then a stopped or waiting holder's before a running one's, then the one unused
+  longest (`contendedOrder`, used by `limitContended` and a take's pick).
+- **One waiting in line keeps its own:** a holder that is itself in line for another slot keeps the one it has.
+- **The portal must know the holder:** with no word from the portal on holders (disconnected: state unknown), these limits
+  free nothing.
+- **A freed holder that goes on working:** a running holder freed so is not told. If it writes in the slot afterwards, or a
+  process names the slot, no other take resets it until it goes unused for 25 min again. Its own next take gets it back. One
+  that did not write gets it back only when no waiter of at least its priority asks. Its message says where a rescue put its
+  work and that the checkout was detached. Until then its edits, cargo and git writes in a checkout handed on are refused;
+  other shell writes there (`sed -i`, a script) are not, and land in the next holder's tree (eighth review). Each shell call
+  starts outside the slot, so such a write must name the slot's path, and `ffu-slot where` no longer gives it.
+
+The third review added two more:
+- **Only for a worker with no slot:** the shorter limits free a slot only for a waiter that holds none. A worker that already
+  holds a slot and asks for a second branch has its own clean slot switched, never another worker's slot taken for it.
+- **A partial view and a freed slot:** a take that sees only part of the processes (a Low worker's own take) resets a slot the
+  daemon freed on these limits only within `FREED_FRESH_MS` (3 min) of that free. After that it cannot tell whether the old
+  holder started a process there, so it keeps the slot for the old holder while it runs and used the slot within 2 h.
+
+The fourth review added:
+- **The daemon checks a freed slot again:** while a slot freed on these limits stays unclaimed, each daemon report marks it
+  `recheck` and the auto sweep (on) stamps `freedChecked` when it still finds it unused with the whole view. The 3 min window
+  runs from the latest check, so a waiter back from a 15 min check-in still gets the slot instead of stranding it.
+- **An edit counts as use:** the files `git status` lists in a freed checkout count as writes by their modification time
+  (`editedAt`); the free left the checkout clean, since its work was rescued first.
+- **An unreadable process list keeps a freed slot** for its old holder while it runs, as it keeps a held one.
+- **Priority decides who gives up a slot:** the lowest priority holder's slot goes first, and these limits never free a
+  holder of a higher priority than every worker asking (`top`).
+- **A second look:** a sweep or take reads the process list once more just before a contended free's rescue and reset.
+  Still open: a cargo started in the checkout shows on no command line until its first rustc or build script.
+- **Not changed:** a finished holder's slot is kept while a process names it and its holder runs, with no time limit; a
+  leftover `slotN/bin` server keeps it until it ends. Processes whose command line Windows does not give (elevated, another
+  user) are not in the list.
+
+The fifth review added:
+- **Each slot freed goes to a worker of at least its holder's priority:** for each priority, no more slots of holders at or
+  above it are freed than workers at or above it ask (`askers`, `limitContended`). An urgent and a low waiter free one normal
+  holder's slot, not two.
+- **A slot freed for a worker with none is not another's second:** while a worker with no slot asks, a holder asking for a
+  second branch does not take a slot freed on these limits, and does not stand ahead of it in line for one.
+- **Edits keep a held slot too:** a held slot past the shorter limit by git and target times is kept while a file `git status`
+  lists was changed within the limit. The old holder's take-back counts edits as writes too.
+- **The guards refuse a freed holder's writes in the checkout handed to another** (`slotWriteRefusal`): a cargo whose folder,
+  `cd` or `--manifest-path` names a slot checkout another session holds or none holds (`checkFfuBuildOutsideSlot`, sixth
+  review), and an Edit, Write or NotebookEdit there (`server/guard.ts`, sixth review), as the slot's git hooks refuse its
+  commits. A freed holder is told on its next take.
+- **Lothsahn's w8597 ask overrides w7295 under contention:** a holder stopped on a check-in keeps its slot however long only
+  while nobody waits; with a waiter it gives it up after 10 min, its work rescued first.
+- **A stray process keeps a freed slot no longer than 2 h**, as it keeps a held one.
+- Still open: a waiter on a check-in longer than 3 min loses its place in line, and `freedChecked` is stamped only with the
+  auto sweep on. A rescue whose push fails still frees the slot: the work stays on the rescue branch in the shared clone and
+  a later sweep pushes it again (w6803), as for the older rules.
+
+The seventh review added:
+- **A take that sees every process pairs freed slots with askers too:** a take run by the daemon under the lease, or any take
+  on macOS, applies the same pairing as the sweep (`limitContended`), and never takes a slot of a holder above its own
+  priority on these limits.
+- **A stalled request counts for priority,** as it counts as open for the holder's state.
+- **The leftovers sweep keeps a freed slot as its old holder's** until someone takes it, so its trim does not change the
+  target times the slot rules read as use, and the warm target waits for the next taker.
+- **The cargo guard judges where the command goes:** the folders after `cd`, `pushd`, `-C` and `--manifest-path`, and the
+  shell's folder only when the command does not move. A path the command only mentions (an `ls` of another slot) is not
+  judged, and `cd <own slot>/ffu && cargo` from a freed slot passes.
+- **The eighth review narrowed the cargo guard:** `eval "$(ffu-slot take|where ...)"` counts as a move into the session's
+  own slot, `-C` counts only as cargo's own, and an absolute path counts only under this install's root.
+- **The edit guard follows the slot fence:** it refuses only with `ffuSlotFence` on, as the cargo guard does, so "warn" stays
+  the escape.
+- Still open, documented: between the second look at the process list and the rescue's reset there is a window of a few
+  seconds (the rescue's commit and push) in which a cargo started in the checkout is not seen: the slot is reset and handed on
+  under it. Its target stays warm, and the guards refuse that holder's next cargo there.
+
+No rule frees a slot that a running process names (`slotInUse`) while its holder runs or within 2 h of its last use, not
+these and not the older ones. That covers a cargo,
+rustc or linker writing into its target, a test binary from it, or a process whose command line names its checkout.
+- **Where the list comes from:** `Win32_Process` on Windows (`listCommandLinesSync`); on LothDesktop one read took 1.5 to
+  3.1 s for about 300 processes. On macOS and Linux it is `ps -axww`.
+- **Only from a whole view:** the shorter limits free a slot only when this process sees every process (`partialView`,
+  `machine/procView.ts`, moved from w8544's take sweep). Below Medium integrity on Windows, `Win32_Process` lists no Medium
+  process, so a Low worker's own take applies only the older rules.
+- **The daemon frees it, and whole-view takes:** the daemon's slot report and sweep run at Medium, and so does a take the
+  daemon runs under the lease; on macOS every take sees every process (seventh review). The report marks such a slot `contended`, and
+  the auto sweep (`staleSlotsOf`, `ffuSlotSweep` on) frees it even from a running holder. The waiter's next look (every
+  30 s) then takes it, so the slot moves within about one report (2 min) of passing its limit.
+- **When the list cannot be read:** the shorter limits free nothing, and the older rules apply as before.
+- **Not checked:** a process's working folder, only its command line. A cargo started in the checkout with no path on its
+  command line is seen through its rustc children (`--out-dir`) and its test binaries, not during its first fingerprint
+  checks.
+- **A ceiling for strays:** a process keeps a slot on the older rules only while its holder runs or the slot was used within
+  `FFU_SLOT_IDLE_MS` (2 h). A leftover process naming a gone holder's slot, with nothing written there for longer, keeps it
+  no more. A real build writes in its target all the time.
+- **Waiting on a check-in:** a waiter that stops asking (a wake_me instead of `take --wait`) loses its place after 3 min,
+  as before, so strict priority holds only for waiters that keep asking.
+- **Process-list timeout:** 20 s, well inside the report's 60 s.
+
+A freed holder's work is saved on a rescue branch first, and its target stays warm. A stopped holder freed so resumes with
+its checkout under someone else: its next `take` tells it where its work went (`rescue/ffu-slot/...`). "Unused" now also
+counts the target's `build` and `incremental` folders.
+
+The line orders waiters by priority first, then by when each first asked. A worker not yet in line goes in by its priority,
+so an urgent worker's first take gets a free slot ahead of normal ones already waiting. The priority is the highest priority
+of the open requests the waiter works on, as the portal sends it in `owners` (`server/resumable.ts`, `sessionPriority`). An
+older portal sends none, and that counts as normal.
 
 **Who frees a stale slot (w6484).** Until w6484 only the next `take` or a hand-run `ffu-slot sweep` freed one: the rule
 above judged a slot free, but nothing acted on it while no worker needed a slot. So stale holds stayed "held" on the page
@@ -352,6 +478,21 @@ before their ref update (git has no hook before them), so the ref stays but the 
 files merged (`git merge --abort` puts them back). Recovery if the check ever misfires: `ffu-slot take` rewrites the holder
 file, and a shell with `FF_SESSION_ID` unset skips the check.
 
+**So a worker's git write in a slot it does not hold is refused before git runs** (w9993). On beast on 2026-12-19 a former
+holder (w9860's worker) ran `cd F:/ffw/ffu-sandboxes/slot2/ffu && git checkout -q --detach origin/main` in the slot w9302's
+worker held: the `reference-transaction` hook refused the HEAD move, but the files and the index were already origin/main's
+(the holder's 8 committed files reverted and staged, 225 files changed, mid ci_local). The PreToolUse guard
+(`server/ffuSlotGitGuard.ts`, beside the cargo fence) now refuses any git command that is not read-only (checkout, switch,
+reset, restore, stash, clean, add, commit, merge, pull, rebase, `checkout -- <path>`, an alias, ...) when it runs in a slot
+checkout whose holder file names another session or none. It follows where git runs as the cargo fence does: the shell's cwd,
+`cd`/`pushd`/`Set-Location`, `git -C`, `--git-dir`/`--work-tree` and `GIT_DIR`/`GIT_WORK_TREE`, in Windows, forward-slash and
+Git Bash (`/f/ffw/...`) spellings, only under this machine's install folder. Let through: read-only git (status, log, diff,
+show, fetch, rev-parse, `branch`/`tag`/`stash`/`remote`/`config` in their listing forms), the holder (on any branch, so
+`git switch <its branch>` still takes it back), git after `eval "$(ffu-slot take ...)" &&`, and a folder the text cannot follow.
+A script's own git (`bash x.sh`) is not seen; the hooks above stay for it. Config `ffuSlotFence` "warn" turns this off with
+the cargo fence. Tested with a real fixture slot (`server/ffuSlotGitGuard.test.ts`): a non-holder's checkout, switch,
+`reset --hard`, restore, stash and `checkout -- <path>` leave HEAD, the index and the files as they were; the holder's run.
+
 **On Windows the slots run a native `reference-transaction`** (w6062). Git runs that hook at every phase of every ref
 transaction: 7 times for one `git commit` (preparing, prepared, committed; preparing, aborted, prepared, committed), and each
 start of Git Bash's `sh` cost about 30 ms on LothDesktop, so the shell hooks added about 210 ms per commit (measured; the
@@ -415,8 +556,18 @@ Otherwise:
 | Every pass | the stale units (below): what no workspace unit built within `ffuSlotKeepHours` (48) of the newest one uses, and superseded object files |
 | No running or resumable worker holds the slot and nothing runs from it (released, w5503) | the sweep's window starts at `ffuSlotReleasedKeepHours` (1 h): what the last worker built in its last hour, and the dependencies that used, stay warm; older variants go |
 | Over `ffuSlotTargetCapGB` (16 GB), or a low pass | the sweep's window narrows to 24, 6, 1 h, then 15 min until the target fits. An incremental cache no build wrote for the settle time goes on this pass anyway, so it is not counted (w5503) |
-| Still over the cap | `debug/incremental`; the whole target only when no worker holds the slot and nothing runs from it (a held one is kept and listed) |
-| A low pass (the drive under its soft threshold) | the whole target of a slot no running or resumable worker holds; only `debug/incremental` of a held one |
+| Still over the cap | `debug/incremental`; the whole target only when no worker holds the slot and nothing runs from it (a held one is kept and listed), and, since w8942, not when it is the machine's most recently written slot target (one warm target per machine: kept and listed) |
+| A low pass (the drive under its soft threshold) | since w8942 (`ffuSlotLowMode` "trim"): a released slot's stale units, the window narrowing only until it fits the cap, and its idle `debug/incremental`, never the whole target; only `debug/incremental` of a held one |
+| A critical pass (below the pool's `disk_critical_gb`), or `ffuSlotLowMode` "whole" | the whole target of a slot no running or resumable worker holds, as before w8942 |
+
+**Trim, not whole (w8942).** On m3 every low pass took a released target whole (15.0 GB at 01:33Z, 12.8 GB at 02:53Z and
+9.7 GB at 08:49Z on 2026-12-07, daemon.log), so each next take built cold and wrote 12 to 22 GB within the hour, the disk
+falling about 10 GB in 8 to 16 min (w8725). A dry run of the graph sweep on m3's slot2 (15.7 GB, 2026-12-10) kept 810 of
+1346 units, 13.7 GB, at every window from 48 h to 15 min: one build's live set fits the 16 GB cap. It did not always: the
+over-cap rule took slot2 whole at 19.9 GB on 2026-12-07, so a target still over the cap after its trims is kept when it is
+the machine's most recently written one. Three slots at the cap is 48 GB at most, and below the critical line the whole
+targets still go. daemon.json `ffuSlotLowMode` ("whole") switches back at the next daemon start; the daemon's start line says
+which mode runs.
 
 **The bound (w5503).** A released slot's target goes back to its last worker's last hour of builds within an hour of the
 release, and to nothing after `ffuSlotIdleDays`; any slot over the cap is swept down to that slot's 15 min of builds, and
@@ -454,14 +605,97 @@ any sweep. Setting `ffuBusyRetry` to `off` (portal config `cleanup.staleOutput`)
 **Released targets first (w6044).** A pass plans and removes the released slots' targets before every slower step (the
 `ffu-slots` scope, `cleanupPass`'s `first` step in `server/staleOutput.ts`): a slot no running or resumable worker holds and
 nothing runs from, taken whole only. On a low pass a settled one goes, with no sweep or size walk; on any other pass one idle
-`ffuSlotIdleDays`. Sweeps, trims and over-cap verdicts stay with the later `cap` or `stale` step, and a held slot is never
-touched in the first step. Right before each rename `ffuSlotBusyNow` (`server/installLeftovers.ts`) reads `slots.json` and
+`ffuSlotIdleDays`. Since w8942 a low pass above the critical line takes none whole here: the first step's second part
+(`ffuFirstSweepMode` on) or the later step trims them. Sweeps, trims and over-cap verdicts stay with the later `cap` or `stale` step (and the first step's second
+part below, w8522), and a held slot is never touched in this part. Right before each rename `ffuSlotBusyNow` (`server/installLeftovers.ts`) reads `slots.json` and
 the process list again: a slot taken since the plan (holder or take time moved), a cargo build or a program in it, or an
 unreadable state keeps the target. With the stale-output mode `dry-run` the step only says its plan; `off` skips it. The
 daemon logs `clean-up: ffu slots first (w6044): N item(s) planned in S s, M removed (G GB): ...`. Why: on BEAST,
 2026-11-26, three released targets held 190.6 GB (49.2, 57.7 and 83.6 GB) while no pass had finished since 2026-11-25
 04:09Z; the 09:10Z low pass was cut off 4 min into its `regular` step, before the ffu rule ran in its `stale` step. Stage 1
 (#1353) only said the plan; stage 2 removes it.
+
+**Slots' stale units in the first step (w8522).** With daemon.json `ffuFirstSweepMode` `on`, the first step gets a second
+part (`cleanupPass`'s `firstSweep`, scope `ffu-slots-sweep`), planned only after the first part's released targets are
+removed, so its slower planning never delays them. It gives every slot the first part did not take whole, held or released,
+the later step's verdicts: the stale-unit sweep (`server/cargoGraphSweep.ts`, units no live fingerprint names), the
+incremental trim and the narrowed windows over `ffuSlotTargetCapGB`. On a low pass it is the low stale step's rule: every
+slot it looks at, held ones included and whatever their size, keeps only the units a workspace build used in the last
+15 minutes. A slot a cargo build or a program runs in is kept and noted for the busy re-check (`ffuBusyRetry`). Its items
+get the same re-check right before the rename as the cap step's (a program running from the slot, or on macOS and Linux a
+process whose working folder is in it); on Windows, which reports no working folder, a build that starts after the plan
+and whose command line names neither the checkout nor the target is not seen again, as in the cap step today. `warn` (the default) plans the same
+and only logs it: `clean-up: ffu slots first, sweep (w8522): N slot item(s) listed, none removed: ...`. `off` skips the part.
+The daemon says the mode in its start line. Why: on m3, 2026-12-05 22:36Z to 2026-12-06 00:42Z, three passes in a row were
+cut off by daemon updates in their `regular` or `own` step (29, 36 and 59 min in) while all three slots were held, so the cap
+step never ran; the targets grew to 10, 25 and 15 GB and the disk fell from 30 to 10 GB free in about an hour (w8520).
+Recovery: set it to `off` and restart the daemon; a unit swept by mistake is rebuilt by the next build in that slot. From the portal: `ops_worker machine_update` with `ffu_first_sweep: "off"` (w8623; `"on"` and `"warn"` the same way), which writes daemon.json for the daemon's next start.
+
+**A slot's stale units go when it changes hands (w8544).** `ffu-slot take` sweeps the slot's target right after it claims a
+slot whose `lastHolder` (the session that last took it, kept after a release or a sweep frees it) is another session (`machine/ffuSlotTakeSweep.ts`), before the new holder gets its environment: every reuse
+passes through a take (after a release, after the daemon's auto sweep frees a stale slot, a take that frees a stale holder),
+the claim keeps every other session's take off the slot, and the new holder has not built yet. It is `planCargoSweep` with the released
+window (1 h, `ffuSlotReleasedKeepHours`' default: units the last holder built within 1 h of its newest stay), sparing what was
+written in the last 15 min, plus `debug/incremental` once idle that long. A slot a cargo build or a program runs in is kept
+whole, as the clean-up pass keeps it (the process list is `machine/unity.ts` realDeps', with a pgrep and lsof fallback on macOS below; one that fails or is
+empty keeps it whole), and a running program's units are pinned. daemon.json `ffuTakeSweepMode` (every OS): `warn` (the default) logs what it would
+take, `on` takes it, `off` does nothing; the daemon sets `FF_FFU_TAKE_SWEEP` for its brokered takes and every agent, and says
+the mode in its start line. It also writes the mode to `<root>/ffu-take-sweep.json`, which every take reads first: agents' hosts outlive a daemon restart and keep their old environment, so the file is how a flip back to `off` reaches them (as w7100's `checkout-pin.json`). Where the take sees only part of the machine's processes, `on` only plans and says why: on Windows below Medium integrity (a Low agent's own take, without the lease) the process list misses every Medium process (the daemon, a Medium agent's build, a person's shell); on Linux inside a `writeLock` Landlock domain a process outside it refuses a read of its working folder (EACCES), so a test runner working in the slot that names no target is not seen; a localised Windows, whose label `integrityOf` does not read, only plans too. A take the daemon brokers under `ffuSlotLease` runs outside the fence and sweeps. A take run outside FF Factory (no `FF_FFU_TAKE_SWEEP`) sweeps nothing. On macOS inside the worker fence `ps` is refused ("operation not permitted", w8585 on m3), so the take lists processes with `pgrep -alf .` (command lines; `-a` keeps the take's own ancestors in) and `lsof -R -d cwd` (parent pids) instead (w8651); before that every agent's take on m3 said `kept whole: the process list could not be read`. With no process list at all, `warn` still plans and its line carries `view partial: the process list could not be read, so on would keep it whole` (before the ` (from …)` part), so its bytes can be checked; `on` keeps the slot whole. Checking a warn line against a count of older-hash files per crate name (w8520's `dups.py`) overcounts: on m3 at 09:43Z all 3.12 GB of slot2's and 2.04 GB of slot3's older-hash files were units a build of the last hour still uses (one crate built with two feature sets or for the host and the target has two hashes), and the sweep's 0.06 GB for slot2 was exactly the files with no fingerprint. One line per take goes to the taker and to `<root>/ffu-sandboxes/take-sweep.log`: `ffu-slot take
+sweep (w8544): slotN [mode] would take|took K stale unit(s) of N, ...: E entries, G GB; plan P ms[; delete D ms] (from <last holder>, cargo home same|changed)`; K counts units outside the window, some of which the 15 min settle still spares. It runs as
+its own process with a limit of 45 s in `warn` (a take runs inside an agent's 2 min tool call) and 120 s in `on`, so a slow disk delays a take by at most that and never fails it; a sweep stopped at the limit or ended by an error is logged by the take. Why: the clean-up pass
+skips a slot while a build or a program runs from it and keeps 48 h of units under the cap, and m3's slots are almost always
+busy: its 02:49Z pass on 2026-12-06 planned nothing while about 10 GB of units under older hashes sat in them (w8541 took them
+by hand). Each holder builds with its own `CARGO_HOME`, which is part of cargo's unit hash, so the last holder's units are dead
+weight to the next one when the home changed (the line says whether it did: under the lease and for a sandbox's own reused home it stays the same, and then the 1 h window may take units the next holder could reuse); a per-slot cargo home (`ffuSlotLease` `on`) would leave fewer of them. Recovery: `off` and restart
+the daemon (the file reaches running agents); a unit swept by mistake is rebuilt by the next build. From the portal: `ops_worker machine_update` with `ffu_take_sweep: "off"` (w8623).
+
+**A take is admitted by the disk its cold build needs (w8726, part of w8623).** The 40 GB check above covers only a NEW slot,
+yet a take of an existing slot whose target is empty, or was emptied by the clean-up, starts the same cold build: on m3 on
+2026-12-06 two or three cold builds started together and took the disk under its 10 GB critical line (17:18Z) before any
+clean-up pass could act. So before `takeLocked` hands a slot over (before any rescue or reset), `admit`
+(`machine/ffuSlots.ts`, numbers in `machine/ffuSlotAdmission.ts`) works out:
+- **what the hand-over is likely to write**: nothing for a target of 3.5 GB or more on the taker's own branch (a warm slot,
+  never refused); else a cold build less what the target holds. A cold build is **14 GB, measured on m3 on 2026-12-06**
+  (11 to 14 GB into a fresh target; 20 to 24 GB over a long session), **a guess on every other machine**. The target is
+  sized by a walk of at most 2 s that follows no link and counts a hard-linked file once; a walk cut off counts as a full
+  target, so a slow disk never makes a worker wait. A size is reused for 2 min while the target folder's mtime is unchanged
+  (a taker in line looks every 30 s). The other holders' targets are walked only when the slot has a need.
+- **the room**: free disk, less what the other live holders' cold builds still have to write (a holder counts for an hour
+  after its take, a guess from m3's three cold builds taking 22 to 40 min, and at most what its take was judged to need:
+  a warm take of its own branch adds nothing, unless its target has shrunk since, as a clean-up that emptied it makes the
+  build cold again; a take that was refused records nothing), less the machine's warning line
+  (cleanup-facts.json `warnFreeGB`, the pool's `diskWarnGB`, else 15 GB).
+
+A slot the worker already holds is never judged. When it switches to another branch (or its checkout is made again), its
+take is dated anew, so the others' sums count its build for an hour from the switch, and the record of the need its last
+hand-over was judged goes, since the switch was not judged (w8948). A slot a sweep freed and gives back is judged like any
+hand-over and dated anew. With several free slots, the first that fits is handed over (a full target
+of another branch rebuilds inside what it has). daemon.json `ffuTakeAdmissionMode` (every OS):
+- `warn` (the default): refuses nothing. Every judged hand-over writes one line to `ffu-sandboxes/take-sweep.log`
+  (`<iso> ffu-slot w8726 admission (warn): fits|would wait|warm, nothing to check: needs N GB, M GB free (...) for <session>`),
+  and a would-wait one is said to the taker too. GB are printed with one decimal, rounded the verdict's way (a refusal shows
+  free disk and the room rounded down and the need rounded up, a fit the other way round), so a line never reads "needs 14,
+  14 left" beside "would wait" as m3's whole numbers did on 2026-12-07 when the room was 13.5 to 14 GB (w8782, w8948).
+- `on`: a take that does not fit first asks the daemon for the ffu first clean-up step (the released slots' targets,
+  w6044/w8603; `CleanupRunner.firstForTake`, at most every 5 min, only with the stale-output step on, never beside a pass
+  still in its own first step, nor during a timed run's hold above its floor, and only for a session that slots.json shows
+  in line refused for disk), and looks again only when the step freed something. Still short, it answers as "no free
+  slot" does: exit 4 with the reason and the GB numbers, and the taker keeps its place in line, so `ffu-slot take --wait`
+  queues it, and `--wait N` (or `--wait=N`) keeps its N minutes across the ask. A taker waiting for disk (`disk` in the line) sets no slot
+  aside, but while it still asks every later take with a need waits behind it, whatever the free slots or the slots that
+  can be made (it needs the same room; w8597's order stands): only a warm take of its own branch, which needs none, goes
+  past it. The log gets a `waits` line when the wait starts (and in the worker's own process one more, `waits (after the
+  first clean-up step)`) and one `fits` line when it ends, so a wait's length is the time
+  between them. The step takes released slots' targets only, never a live holder's; one of them may be the very slot the
+  taker wanted, which then needs its whole cold build, so the step helps through the other released targets it frees.
+  A worker already holding a slot, at the machine's limit, whose free slots none fit waits too: its own clean slot is not
+  switched instead (accepted, fifth review).
+- `off`: no check.
+
+The daemon sets `FF_FFU_TAKE_ADMISSION` for its brokered takes and every agent, says the mode in its start line and writes
+`<root>/ffu-take-admission.json`, which every take reads first (as `ffu-take-sweep.json`). A take run by hand outside FF
+Factory checks nothing. Recovery: `off` and restart the daemon. From the portal: `ops_worker machine_update` with
+`ffu_take_admission: "on"` (or `"warn"`, `"off"`), which writes daemon.json for the daemon's next start.
 
 **Alone during a pass that is not low (w6044 stage 3).** A low-space tick, an asked pass or a critical one that meets a
 pass in flight that is not low (an hourly one) runs the first step alone, at low (`CleanupRunner`'s `firstAlone`,
@@ -472,6 +706,16 @@ pass's own first step had run with the 7-day idle rule: on BEAST, 2026-11-26, ho
 slot2 held a 78 GB target. The daemon logs `clean-up: ffu slots first, alone during a pass that is not low (<trigger>, ...)
 (w6044): ...`. Stage 3a (#1384) only said its plan; stage 3b removes it with the stale-output mode on (dry-run says it,
 off skips it), and writes what it freed to the clean-up history (`cleanup-log.jsonl`, `ffuFirstAlone: true`).
+
+**Alone beside a low pass too, past its own first step (w8603).** A low pass's own first step runs once, at its start.
+Once the pass is past it (its step callback names a later step: `own`, `regular`, ...), a low-space tick (at most every
+15 min, counted from the pass's start) or an asked or critical pass runs the first step alone beside it as well. The
+daemon logs `clean-up: ffu slots first, alone during a low pass past its own first step (w8603) (<trigger>, ...)`, and the
+history entry carries `duringLow: true`. Why: on m3, 2026-12-06 (its daemon.log, read by w8605), an asked pass from 02:49Z
+and a low pass from 03:42Z sat 51 and 62 min in their `own` step until the 03:41 and 04:44Z deploy restarts cut them off,
+and a low pass from 06:29Z ran on past 07:42Z with the disk at 10 to 15 GB free. Beside those low passes nothing ran the
+first step, so a target released after a pass began stayed until a pass finished, which a restart about every hour kept
+from happening. On m5 an asked pass at 06:50Z was refused "already running" with 8.9 GB free.
 
 The sweep and the trims that go with one pass are one clean-up item. Before w5503 the incremental trim, an item inside the
 swept target, was dropped from the plan, so a slot swept on every pass kept its cache. Measured on LothDesktop at
@@ -580,12 +824,35 @@ dispatcher has it, and since w5929 so does a worker on a disk clean-up request o
 LothDesktop's 9.9 GB `_work\ffu` at 2026-11-24 19:34 and 2026-11-25 03:24 UTC (portal clean-up log); a CI job builds it
 again.
 
+Since w8507 that holds only below the pool's critical line (`diskCriticalGB`): a low or asked pass above it prunes the
+stale units of the runner's cargo targets (rule `ffu-runner-target`, `runnerLowKeepHours`) and keeps the job folder, by
+lothsahn's rule of 2026-12-06, "Prune only stale build parts; delete the whole workspace only when critical." `ff-leftovers`
+follows the same line since w8691 (`judgeRunnerWorkPath`, `server/cleanupFolders.ts`): `check` and `folders` give an idle
+runner's job folder a DELETE row only while free space on its volume, read at that moment, is below the critical line the
+daemon writes into the clean-up facts (`CleanupFacts.criticalFreeGB`). Above the line, or where the line or the free space
+is unknown (a daemon from before w8691, a machine with no pool), the row is KEEP and names the prune. Before w8691 the row
+was DELETE after 15 min idle whatever the disk, so a clean-up worker on Linux or macOS could wipe a warm workspace: on
+LothDesktop the next job then paid 115 to 140 s of checkout and a cold build of up to 1815 s (measured in w8507).
+
 ## The lease: the daemon takes and releases (w5616, daemon.json `ffuSlotLease`)
 
 lothsahn, 2026-12-02 (r406): "Lease one ffu slot to an FFU worker when it starts, writable by that worker only." The
 per-slot fence (docs/worker-fence.md) closes `ffu-sandboxes` to workers; a worker may then write only the slot it holds.
 That needs, in stages, each off by default (`ffuSlotLease`, machine_update `ffu_slot_lease`, install `--ffu-slot-lease` /
 `-FfuSlotLease`):
+
+**Stage 1 is the machine standard since w8630** (lothsahn on w8507, 2026-12-06: "Yes, turn on the fixed cargo home per
+slot."): `ffuSlotLease` is in the installer's heal (`HEAL` in `shared/machineStandard.ts`, docs/machine-config.md "The
+heal"), so every install and daemon update raises it from unset or `off` to `on`, on every OS, and the daemon's restart at
+the end of that update puts it in effect. The way back is the switch's own flag: `machine_update ffu_slot_lease: off` or
+an update's `--ffu-slot-lease off` (install.sh `--update`) / `-FfuSlotLease off` (install.ps1 `-Update`), which the heal
+then remembers (`machineStandardKeep`) and leaves; `--ffu-slot-lease on` gives it back to the heal. The costs: each slot's
+cargo home is a real copy of the machine's (`seedCargoHome`: registry index and cache, git db; about 1.1 GB of registry)
+plus its own unpacked sources, per slot. sccache across slots was once a cost too ("What was measured" below: a registry
+crate's path differs per slot), but since w8433 a take remaps the slot's cargo home to `/cargo` on every OS
+(`cargoHomeRemap` in `machine/compileCache.ts`, 423 of 427 hits measured), so the entries still hit unless a cargo home
+path holds whitespace (not remapped). The target a slot keeps across holders is the larger win (with the lease off, each of LothDesktop's 3 takes in `take-sweep.log` on 2026-12-06 said "cargo home
+changed", with 296 to 526 of 1926 to 2255 units stale).
 
 1. **The daemon takes, releases and sweeps** (this stage). With `ffuSlotLease` "on", the daemon puts `FF_FFU_SLOT_LEASE=on`
    in a sandbox agent's environment, and `ffu-slot take`, `release` and `sweep` ask the daemon (`ffu/slot`,
@@ -637,14 +904,77 @@ That needs, in stages, each off by default (`ffuSlotLease`, machine_update `ffu_
    slot-fence warn watch skips each `slot<N>` under the lease (`slotOwnedTop`); writes to `repo`, `slots.json` (and its
    `.tmp`), the lock or `hooks` (the native hooks' `.build-*` folders are inside it) outside the daemon's run are still
    logged (`FFU_SLOT_RPC_OWNED`).
+   The daemon's automatic sweep is marked with the same list (`ffuSlotOwnedPaths`, w5616), and an event that arrives after
+   the run is dated by its entry (docs/worker-fence.md, "Late events").
    Before the fence closes (stage 3), `seedCargoHome` must refuse a link in its target or `.seed`, and the lease must
    require the checkout pin's enforce mode (review w7747 F, a note for later; not done in stage 1).
    One thing to watch on the first machine: the daemon's run fetches the private ffu repo with the daemon's git
    credentials, as its rescues' pushes already do.
-2. **Each slot its own clone** (next): a commit in a worktree writes the shared bare repo's objects and refs, so each
-   slot gets a clone of its own that borrows the shared objects read-only (alternates).
-3. **The lease at worker start**: the daemon takes a slot for an FFU worker when it starts it, and the slot it holds is
-   in that worker's write set from its next turn (Seatbelt and Landlock are fixed at spawn).
+2. **Each slot its own clone** (built, w5616): a commit in a worktree wrote the shared bare repo's objects and refs, so
+   each slot's checkout is now a clone of its own (`machine/ffuSlots.ts` `makeSlotClone`) that borrows the shared objects
+   through `objects/info/alternates`; a worker's git there writes only the slot's own `.git`. What the take does:
+   - A new slot is built and checked out in `ffu/.git.new` and moved into place last, so a `.git` folder is always a whole
+     clone with its files out. A make cut off before that rename leaves a `.git.new` with no `worktree-pointer`, which the
+     next take removes and makes again (`dropHalfMade`; review of #2066, F1 and F2: `git init` writes HEAD at once, and
+     `finishConversion` had moved such a half-made folder into place).
+   - A slot made before (a worktree) is converted in place at its next reset, after the dirty check
+     (`convertSlotWorktree`): HEAD, index and branch come along, the `.git` pointer file goes, the clone's folder moves in,
+     and its record under `repo/worktrees` goes last. A cut between the last two is finished at the next take (`slotRepo.ts`
+     `finishConversion`, shared with the game repo's slot repos, w5614); a pointer file left beside a `.git` folder
+     (`.git.worktree`, from a run before) is removed before any look at the checkout's changes (`dropLeftoverPointer`), so
+     no rescue takes it for work. The branch's commits origin lacks are copied into the clone's own objects (a bundle of
+     `<branch> --not --remotes=origin`), so a shared clone made again loses none of them (review of #2066, F4). Its pack
+     is marked kept (`.keep`): the slot's gc repacks `--local`, leaving out what an alternate holds, and would drop the
+     copy again (review of #2135, R2).
+   - Each take copies origin's refs from the shared clone into the slot (`fetch --prune` of `refs/remotes/origin/*`, no
+     objects move) and sets the slot's `core.hooksPath` and `core.autocrlf=input` again. A take for a new holder writes the
+     slot's whole config again as a fresh clone's, keeping only each branch's upstream on origin (`resetSlotConfig`; review
+     of #2066, F7: a key the last holder set, such as `core.alternateRefsCommand`, would run in the next holder's own git).
+   - A branch the slot lacks but the shared clone holds (a worktree holder's, from before) is fetched into the slot, and the
+     shared clone's copy then moves to `refs/ffu-slot-legacy/<branch>` (`retireLegacyBranch`, also at a conversion), so a
+     later slot follows origin's instead of taking in a stale copy (review of #2066, F6). A rescue branch stays, and so does
+     one a worktree still has checked out. A branch another slot is on is fetched from that slot's checkout, once the pin
+     finds that checkout as FF Factory made it (review of #2066, F3), and checked out detached at its tip.
+   - A rescue (w5885) makes its branch in the slot and fetches it into the shared clone, where it is pushed from as
+     before; the holder's branch goes back to origin's in the slot and, if it still has one, in the shared clone.
+   - The shared clone keeps every object a slot borrows: `ensureRepo` sets `gc.pruneExpire=never` on it at every take,
+     before its fetch (gc then repacks unreachable objects instead of pruning them). Forced, since workers write that
+     config (w6099). Deleting the shared clone still loses what only it holds: a commit a slot borrowed and origin no
+     longer has (a force-pushed branch), and a worktree's detached commits from before. Its unpushed work is under
+     `refs/ffu-slot-legacy/` too, which `git log --branches --not --remotes` and the rescues' checks (`refs/heads`
+     only) do not show: look there as well before removing it (review of #2135, R3).
+   - A take for a new holder keeps an upstream only for a plain branch name (`slotBranchName`: nothing a config
+     subsection needs quoted), and `configText` writes a subsection with only `\` and `"` escaped and leaves out a key
+     with a newline or NUL (review of #2135, R1: a crafted subsection had closed its quote early and written
+     `[core] fsmonitor` into the next holder's config). The new config goes through a fresh random temp file
+     (`writeFresh`), never through a link at a fixed name (R4).
+   - The checkout pin (`server/checkoutPin.ts`) accepts the slot's alternates only into `repo/objects`
+     (`slotStores`), and the move rescue passes the same (`RescueTarget.stores`).
+   The take itself still writes the shared clone (its fetch from origin, a rescue's branch); a worker's git in its slot no
+   longer does, which is what lets stage 3 leave `repo` out of a worker's write set.
+3. **The lease at worker start** (w5616 stage 3, `ffuSlotLease` "start"): the daemon takes a slot for an FFU worker when it
+   starts it, and the slot it holds is in that worker's write set from its next turn (Seatbelt and Landlock are fixed at spawn).
+   - "start" is "on" plus this take (`ffuLeaseOn` in `machine/ffuSlots.ts`; every check of the lease reads it, so the
+     `ffu/slot` call, `FF_FFU_SLOT_LEASE` and the slot-fence watch all run as under "on"). It is set by hand, LothDesktop first
+     (lothsahn: "Prototype worker changes in LothDesktop for now."): `machine_update ffu_slot_lease: start`, install.sh
+     `--ffu-slot-lease start`, install.ps1 `-FfuSlotLease start`. The heal leaves it (it raises only unset and `off`); the
+     dashboard shows it off the standard ("on") until it becomes the standard.
+   - The portal marks an ffu request's worker (`isCargoRepo` on the request's repo) with `ffuWorker` in its launch spec
+     (`server/agents.ts` machineSandboxSpec). The daemon's `send`, for an agent not yet running, after its admission and
+     before its first message, runs `ffuLeaseAtStart` (`machine/daemon.ts`; the gate is `wantsLeaseAtStart`): a take through the
+     same `ffu/slot` handler a worker's own take asks, so it is seeded and logged alike. It asks for the branch this worker
+     last had a slot on (`lastBranchOf`: the newest free slot whose `lastHolder` it is), so a worker started again gets its
+     warm slot back on that branch (review w9084 L4); a new worker's take has no branch. A session that holds a slot already (a resumed
+     worker) takes none. It waits at most `LEASE_AT_START_BOUND_MS` (2 min); a slower take goes on and is logged when it
+     ends. A refusal never stops the start. The agent's first message says which slot it got, or that none was free.
+   - A start refused after the take (the agent cap, admission, or attachments that could not be fetched) gives the slot back
+     (`startLease`, `ffuReleaseLeased`: `release --slot` through the same handler), whether the take ended before the refusal or
+     after it (review w9084 L2).
+   - A new worker's slot is taken on no branch. The worker's first `ffu-slot take --branch <b>` switches that slot (when it holds no
+     work: `checkoutWork`) instead of leasing a second one beside it (`takeLocked`, the `mine` pick).
+   - `slotWriteSet` takes the held slots (`ffuSlots`: each `<root>/ffu-sandboxes/<slot>`). Passing them from slots.json, and
+     restaging a session's host when it takes or gives one back (`HostedSession.restageIfOther` compares only the lock env
+     today), come with the fence that enforces the set (docs/worker-fence.md "Per-slot fence").
 
 ## Cargo's home on the worker fence
 
@@ -919,7 +1249,7 @@ reachable. Workers off that LAN build as they did before.
   done within 28 s at the very worst (the probe, then two tries of 2 + 3 + 4 + 2 s, the second only with the remote level) and a `where`, which stops nothing, within 18 s (the probe and two tries of 4 + 2 s); a take with no cache server is 11 s at most. Then it prints no sccache line and one warning on
   stderr, and the build is a plain build. The lines: `RUSTC_WRAPPER`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE=<gb>G` (daemon.json's `gb`, 10 by default),
   `SCCACHE_LOCAL_RW_MODE=READ_WRITE` (w8290), `SCCACHE_BASEDIRS` (the slot's checkout, its CARGO_HOME and, since w8324, the slot folder that holds its `target`, so build scripts' OUT_DIR paths strip to `target/...` as in CI, whose target is `<checkout>/target`; joined with `;` on Windows and
-  `:` elsewhere), `SCCACHE_SERVER_PORT` (the slot's registry port), `SCCACHE_IDLE_TIMEOUT=600`, `SCCACHE_ALLOW_INCREMENTAL=1` and
+  `:` elsewhere), `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH` (w9265: keeps `sccache` from stripping `SCCACHE_BASEDIRS` out of `CARGO_MANIFEST_DIR`/`CARGO_MANIFEST_PATH` when a crate reads them via `env!()`/`option_env!()`, so crates that bake their registry path into compiled output — such as `sdl3-src`, `sdl3-image-src`, `sdl3-mixer-src`, `sdl3-ttf-src`, and `intel_tex_2` — are never shared across different `CARGO_HOME`s or checkouts, while crates that do not read those variables keep the same keys and still hit cross-slot and CI entries; omitted and unset in `ffuCacheShare` mode where `SCCACHE_BASEDIRS` is not set), `SCCACHE_SERVER_PORT` (the slot's registry port), `SCCACHE_IDLE_TIMEOUT=600`, `SCCACHE_ALLOW_INCREMENTAL=1` and
   `SCCACHE_IGNORE_SERVER_IO_ERROR=1` (a server's own I/O error does not fail the build) and `SCCACHE_DIRECT=false` (w8218: no
   preprocessor cache mode for C/C++; sccache 0.20.1 creates `<SCCACHE_DIR>/preprocessor` for it even when READ_ONLY, which a
   Low-fenced worker may not do in the Medium-labelled machine folder on Windows, so every C/C++ compile failed with a cache error.
@@ -929,7 +1259,12 @@ reachable. Workers off that LAN build as they did before.
   In a test crate of those three crates, writer on and reader off gave 0 of 74, both off 74 of 74 from another checkout, cargo
   home and target (measured on LothDesktop). A clean LothDesktop slot build hit 74 of 74 from the machine folder (measured by
   w8432); that a slot wrote those entries is inferred (slots write since w8290; LothDesktop runs no ffu CI). A slot against a real
-  CI job's entries is still to be measured: CI jobs keep their target warm and rarely rebuild the C/C++ crates.
+  CI job's entries hit 74 of 74 too (measured by w8463, LothDesktop, 2026-12-06 UTC): a repeat.yml job on ffu-lothdesktop-2 (run
+  47585262519, CI's env), on a throwaway probe branch whose `build_gate.sh` built into a clean target with its own sccache server
+  writing into an empty folder, missed 74 C/C++ (74 `-EP` calls and no `-E` in its debug log); a build of the same commit in
+  slot1, into a new empty target, with a READ_ONLY server reading only that folder, hit 74 of 74 C/C++ (stopped once they were
+  done). Both ran on one machine, so the same cl.exe and Windows SDK; across two machines it is not measured. Normal CI
+  jobs keep their target warm and rarely rebuild the C/C++ crates, so they seldom write these entries.
   The slots stay off because of w8218; change the two together. Rust keys do not read the variable: sccache's rust.rs hashes
   CARGO_* and rustc's env-deps, and the test crate's Rust hits were 19 of 23 either way). A slot
   writes the disk level and never the LAN server's (its conf file's WebDAV level is READ_ONLY; the server then says
@@ -993,7 +1328,7 @@ reachable. Workers off that LAN build as they did before.
   match, not that the remap takes the path out of rustc's output: the biscuit measurement shows that). The variable is picked by Node's `process.arch` (an x64 Node under
   Rosetta picks `X86_64_APPLE_DARWIN`, which matches what its x64 cargo builds for). A `cargoEnv` setting for that variable on
   Linux or macOS holds the other flags only: `take` appends the remap itself.
-- **The ffu_\* crates miss CI's entries, and slots keep building them with plain rustc for now (w8431).** ffu's `ci.yml`
+- **Slots check out LF; the ffu_\* crates still miss CI's entries while slots build them with plain rustc (w8431, w8459).** ffu's `ci.yml`
   builds and tests with `RUSTC=rustc RUSTC_WORKSPACE_WRAPPER=clippy-driver CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__`
   on the gate, `check`, `check-oracle` and `test` (w7943: the test build is the clippy run), not on `check-release`. A slot's
   build of the 23 ffu_\* rlibs never shares CI's sccache 0.20.1 keys for them, for three reasons:
@@ -1003,7 +1338,15 @@ reachable. Workers off that LAN build as they did before.
     `core.autocrlf=true` (`V:/ffw/tools/git` on LothDesktop, `server/agentGit.ts`). The runners use the machine's Git for
     Windows. ffu's
     `.gitattributes` has no rule for `.rs` or `.toml`. On LothDesktop every slot's `crates/ffu-lint/src/lib.rs` had 82 CRs
-    and the runner checkout's had none. Registry dependencies are the same bytes on both sides, so they are expected to
+    and the runner checkout's had none. **Fixed by w8459:** `ensureRepo` sets `core.autocrlf=input` in the shared clone
+    (`V:/ffw/ffu-sandboxes/repo`; a clone's own value beats PortableGit's system one, and every slot worktree, a worker's own
+    git in it included, reads it), so slots check out what is committed, as CI does. `input`, not `false`, keeps a CRLF
+    line an editor writes out of a commit; ffu's `*.cmd text eol=crlf` still checks out CRLF. Checkouts made before keep
+    their CRLF copies (git rewrites only the files a checkout changes), so `prepare` (on a clean tree, after rescuing any
+    work) deletes each file `git ls-files --eol` shows `i/lf w/crlf` without an `eol=crlf` rule and checks it out again,
+    once; the first take of an old slot says how many it rewrote, and cargo rebuilds those crates once. A CRLF file whose
+    index stat is stale shows as modified under `input` with an empty diff; the four LothDesktop slots showed the same
+    changes under `true` and `input` (0, 0, 138 and 50 files), so `input` is no worse here than `true` (measured). Registry dependencies are the same bytes on both sides, so they are expected to
     hit (not measured against CI here).
   - **clippy-driver's dep-info lists `CLIPPY_ARGS` and `CLIPPY_CONF_DIR` as env-deps**, and sccache hashes every env-dep's
     value.
@@ -1017,8 +1360,8 @@ reachable. Workers off that LAN build as they did before.
     `-3c2b8f13fed23395`, and the entry's mtime (sccache sets it on a hit) moved. ffu-lint has no dependencies, the easiest case: the other 22 crates
     were not measured.
 
-  Two ways remain to make slots hit. Both need LF checkouts of the whole slot first (on Windows; slots elsewhere are probably
-  LF already, a guess, not measured):
+  Two ways remain to make slots hit, now that slots are LF (on Windows; slots elsewhere are probably LF already, a guess,
+  not measured):
   - **(a) Slots build like CI.** This breaks builds CI never lints. `CLIPPY_ARGS` must be CI's exact `-D warnings` value to
     share a key, and take's exports reach every cargo command in a slot. A release build, another feature set or a single
     package would then fail on any warning in a workspace crate.
@@ -1033,7 +1376,22 @@ reachable. Workers off that LAN build as they did before.
   - **(b) CI also writes plain-rustc entries.** That is a second build of the 23 rlibs in each such job, on runners that are
     short of CPU. With LF slots it should hit (a prediction, not measured).
 
-  Until a slot checks out LF, neither helps, so neither is in; the LF change is a follow-up of w8431. A worker who wants CI's lint locally runs it on purpose, as
+  Measured with LF slots (w8459, LothDesktop, ffu 415082e84d, clean `cargo test --workspace --all-features --locked
+  --no-run` from an empty target):
+  - **CI's three values (leg LFC): 13 of the 23 ffu_\* rlibs hit CI's entries.** Each hit's cache file was created at
+    01:17, 01:18 or 04:46, when CI's jobs ran, and was read during the leg. The 10 misses were ffu_agent, ffu_bots,
+    ffu_gateway, ffu_headless, ffu_mcp, ffu_oracle, ffu_platform, ffu_render, ffu_server and ffu_ui. Why those 10 missed
+    was not settled (a guess: CI's local entries for them came from jobs with other features or flags than
+    `--all-features`). sccache: 419 Rust hits, 10 misses; 508 s.
+  - **Plain rustc (leg LFP): 1 of 23 hit**, ffu_testdir, from an entry written on this machine at 07:02, not by CI. sccache:
+    407 Rust hits, 22 misses; 526 s.
+  - Hits and misses were split by each cache file's creation time against the leg's start (sccache moves the mtime on
+    a hit, so mtime alone counts both). Registry dependencies hit in both legs.
+  - The legs took 508 s and 526 s: one run each, in order, on a busy machine where two earlier plain legs differed by
+    322 s, so the 18 s gap is noise. So these legs show no time gain for (a): a guess is that linting the uncached `--test` builds and
+    binaries costs about what the 13 hits save. Not settled either way.
+
+  **Decision (lothsahn, 2026-12-05): (c), neither.** Slots keep plain rustc and CI writes no extra entries, as measured above. A worker who wants CI's lint locally runs it on purpose, as
   ffu's `docs/testing.md` says (`cargo clippy --all-targets` or the wrapper form).
 - **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
   miss, and a server that accepts and never answers holds each read for its timeout, whatever the `take` found when it
@@ -1094,8 +1452,11 @@ reachable. Workers off that LAN build as they did before.
     `workerIntegrity: "low"`. Other OS accounts reaching the cache are left open too (lothsahn: "Let's just leave the
     security risk open for now."). The port rule names ports, not addresses: it refuses those ports on every host, a remote one too
     (a fenced worker cannot reach `example.com:4433` or `:4443`), and every loopback form (`127.0.0.1`, `0.0.0.0`, `::1`;
-    all three are in the live test). TCP Fast Open (`sendto` with `MSG_FASTOPEN`) connects without `connect(2)`;
-    the Linux live test sends it to a pool port and asserts it is refused.
+    all three are in the live test). TCP Fast Open (`sendto` with `MSG_FASTOPEN`) connects without `connect(2)`:
+    Landlock ABI 4+ only refuses it on kernels carrying the upstream fix `landlock: Fix TCP Fast Open connection bypass`
+    (backported to Ubuntu `resolute` in `linux 7.0.0-41.41`, LP: #2169641; unpatched kernels such as `7.0.0-38-generic`
+    let `tcp_sendmsg_fastopen()` bypass `LANDLOCK_ACCESS_NET_CONNECT_TCP`, w9588); the Linux live test sends
+    `MSG_FASTOPEN` to a pool port on both `127.0.0.1` and `::1` and asserts it is refused.
   - **Tests**: `server/w8066SccacheFence.test.ts`. The whole macOS profile is compiled by libsandbox on every Mac run (inside
     a fenced worker too; m3, 2026-12-03); the kernel's refusals run on CI's macOS runner (worker-update.yml), since a fenced
     worker cannot nest `sandbox-exec`, and on Linux where the kernel has ABI 4. The macOS live test connects to
@@ -1179,6 +1540,69 @@ reachable. Workers off that LAN build as they did before.
   so slots hit one another's entries as well as what the CI runners filled** (measured on macOS, real sccache 0.20.1: a second
   server on the same folder hits the first one's miss); a runner hits a slot's only when its CARGO_* equal CI's (above). A build that
   gets no hit builds as it did. The Windows form of `SCCACHE_BASEDIRS` (forward slashes, `;`) has not been run on a Windows machine, and nothing here has been run on Linux or Windows.
+
+## Shared caches: one cargo home, one store, a throwaway target (w8814, daemon.json `ffuCacheShare`)
+
+A prototype, on for LothDesktop only (lothsahn, w8814: "I want to trust the workers. We need to share data as much as
+possible to reduce disk, and we need compiles to go faster. However, I'm worried about things like baked in absolute
+paths, which is a form of cache poisoning"). Off everywhere else, and no machine's standard turns it on: the rollout is
+lothsahn's to decide. Set it through the ops worker (`machine_update` with `ffu_cache_share: "on"`) or the installer
+(`--ffu-cache-share on`, `-FfuCacheShare on`); the daemon then gives each agent `FF_FFU_CACHE_SHARE=on`, and an
+`ffu-slot take` after that is in the mode. A slot switches over at its next take; nothing is wiped under a holder.
+
+What the mode changes for a slot:
+
+| | Before (`off`) | With `ffuCacheShare` `cargo` (w9593) | With `ffuCacheShare` `on` (w8814) |
+|---|---|---|---|
+| Cargo home | one per slot (`ffu-sandboxes/<slot>/cargo`, the lease) | one for every slot: `cache/ffu-shared/cargo` | one for every slot: `cache/ffu-shared/cargo` |
+| sccache store | `cache/sccache`, 10 GiB, shared with the CI runners' servers | unchanged (`cache/sccache`) | `cache/ffu-shared/sccache`, 40 GiB at least (`compileCache.gb` when that is more), slots only |
+| `SCCACHE_BASEDIRS` | the slot's checkout, cargo home and target's folder | unchanged | none, and take unsets one an earlier take left in the shell |
+| `--remap-path-prefix` of the cargo home | set | unchanged | not set |
+| The cross-machine server (`compileCache.url`) | read when it answers | unchanged | not used |
+| A released slot's target | stays warm for the next holder | stays warm for the next holder | set aside in one rename under the slots lock, then deleted |
+
+**Why no base dirs.** `SCCACHE_BASEDIRS` strips the listed folders from a compile's key, so two slots get the same key
+for a crate that reads its own path at compile time (`env!("CARGO_MANIFEST_DIR")`, `env!("OUT_DIR")`), and one slot is
+handed the other's build with the other's path in it. Measured before w8814: `cargo test -p ffu-lint` ran another slot's
+`tools/` scripts (32 of 34 tests), and sdl3-sys's build script failed on another slot's cargo registry path. Without
+base dirs sccache's key holds the compiler's whole command line and the `CARGO_*` variables cargo sets, absolute paths
+included. So:
+
+- a registry crate has the same paths in every slot, because the cargo home is one folder: every slot shares its build.
+  That is the bulk of a cold build;
+- a crate of the workspace, and anything that reads a build script's `OUT_DIR`, has the slot's own path in its key: it is
+  served only to a build at the same path, which is the same slot. No slot can be handed a path that is not its own.
+
+What is given up is sharing the workspace's own crates between slots. They are the crates a worker's branch changes,
+and ffu's own check, `tools/canary_checkouts.py`, fails a cache that shares them wrongly.
+
+**Why sccache and not cargo's own shared build folder.** Cargo 1.94 has `build.build-dir` (stable), which may point
+several checkouts at one folder of intermediate files. Cargo holds that folder's lock for a whole build, so four slots
+on one build-dir would build one at a time, and its fingerprints hold a workspace crate's path, so the slots would
+share only the registry crates, which sccache shares already without a lock. Cargo's docs name sccache as the tool for
+sharing builds across workspaces (doc.rust-lang.org/cargo/reference/build-cache.html, "Shared cache").
+
+**Why one server per slot still.** Each slot's own sccache server (its port from the registry) writes the one store. A
+single server for the machine would have to be the daemon's, run every worker's compiler outside the worker's fence,
+and write files a Low-integrity worker cannot replace. The cost of several servers on one folder: each keeps its own
+list of what the folder holds, read when it starts, so a crate another slot compiled after this slot's server started
+is compiled once more here, and each server evicts by its own count. Take starts the server anew, so every take begins
+with all that the store holds.
+
+**The target.** `ffu-slot release` renames `<slot>/target` to `<slot>/target.gone-<ms>` while it holds the slots lock
+(`setTargetAside`), so the next holder never waits for a delete, and the folder is deleted afterwards: by the daemon
+once it answered (`ffuSlotRpcHandler`, `dropTargets`), or by the worker's own `ffu-slot` where the lease is off
+(`dropTargetsSync`). A target that will not move (on Windows, a program still running from it) stays as it was, and a
+`target.gone-*` a delete left behind goes with the slot's next release. A slot that is held all day is not released, so
+its target still grows until its holder's request ends; the clean-up rule `ffu-slot-target` (above) is unchanged.
+
+**The CI runners** keep `cache/sccache` and their base dirs. The path they could be handed was the same hazard; ffu's
+`ffu_lint::repo()` now finds its checkout when it runs (ffu's `tools/check_baked_paths.py` holds the list of the
+compile-time paths left).
+
+Code: `machine/compileCache.ts` (`compileCacheLines`, `ffuSharedCargoHome`, `ffuSharedSccacheDir`),
+`machine/ffuSlots.ts` (`cargoHomeFor`, `sharedCacheEnv`, `setTargetAside`, `dropTargets`), `machine/sharedLockPaths.ts`
+(`cache/ffu-shared` is a folder workers write). Tests: `server/w8814FfuCacheShare.test.ts`.
 
 ## Windows Firewall: ffu-server (w5442)
 

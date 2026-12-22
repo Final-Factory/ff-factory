@@ -180,7 +180,7 @@ EOF
   priv() { FFF_LIB=$plib bash $G/fff-ops-priv "$@" 2>&1; }
   # logs: the journal goes through the release's redactor, with the vault key and config, from the release's folder; with
   # no redactor in the release nothing is printed (fails closed).
-  printf '#!/bin/sh\necho "2026-11-25T10:00:00+0000 fff node[1]: started"\necho "2026-11-25T10:00:01+0000 fff node[1]: token PLANTED-abc123 in a line"\n' >"$plib/journalctl"
+  printf '#!/bin/sh\necho "ARGS=$*"\necho "2026-11-25T10:00:00+0000 fff node[1]: started"\necho "2026-11-25T10:00:01+0000 fff node[1]: token PLANTED-abc123 in a line"\n' >"$plib/journalctl"
   chmod +x "$plib/journalctl"
   # fff-ops-priv sets its own PATH, so the fake journalctl comes in as a function of a lib.sh of its own
   llib=$tmp/llib
@@ -188,16 +188,27 @@ EOF
   cp "$plib/lib.sh" "$llib/lib.sh"
   printf 'journalctl() { "%s/journalctl" "$@"; }\n' "$plib" >>"$llib/lib.sh"
   out=$(FFF_LIB=$llib bash $G/fff-ops-priv logs 5 2>&1)
+  printf '%s' "$out" | matches -F 'ARGS=-u fff-portal.service -n 5 --no-pager -o short-iso' || fail "priv: logs did not read fff-portal.service: $out"
   printf '%s' "$out" | matches -F 'token [redacted by the release] in a line' || fail "priv: logs did not go through the release's redactor: $out"
   if printf '%s' "$out" | matches -F PLANTED; then fail "priv: logs printed a planted secret: $out"; fi
   printf '%s' "$out" | matches -F 'fff node[1]: started' || fail "priv: logs lost an ordinary line: $out"
   matches -Fx "config=$tmp/fffroot/config/config.json key=/etc/fff/vault.key cwd=$tmp/fffroot/current" "$tmp/redact-env" || fail "priv: the redactor did not get the vault key, the config and the release folder: $(cat "$tmp/redact-env")"
+  # w9538: logs migrate-h4 [N] reads fff-migrate-h4.service through the same redactor, and refuses bad counts/extra args.
+  out=$(FFF_LIB=$llib bash $G/fff-ops-priv logs migrate-h4 25 2>&1)
+  printf '%s' "$out" | matches -F 'ARGS=-u fff-migrate-h4.service -n 25 --no-pager -o short-iso' || fail "priv: logs migrate-h4 did not read fff-migrate-h4.service: $out"
+  if printf '%s' "$out" | matches -F PLANTED; then fail "priv: logs migrate-h4 printed a planted secret: $out"; fi
+  out=$(FFF_LIB=$llib bash $G/fff-ops-priv logs migrate-h4 2>&1)
+  printf '%s' "$out" | matches -F 'ARGS=-u fff-migrate-h4.service -n 200 --no-pager -o short-iso' || fail "priv: logs migrate-h4 default count: $out"
+  for bad in 'logs migrate-h4 0' 'logs migrate-h4 2001' 'logs migrate-h4 -f' 'logs migrate-h4 10 extra' 'logs 10 extra'; do
+    # shellcheck disable=SC2086
+    if FFF_LIB=$llib bash $G/fff-ops-priv $bad >/dev/null 2>&1; then fail "priv: '$bad' was allowed"; fi
+  done
   mv "$tmp/fffroot/current/server/redactLogsCli.ts" "$tmp/redactLogsCli.ts.away"
   rc=0; out=$(FFF_LIB=$llib bash $G/fff-ops-priv logs 5 2>&1) || rc=$?
   [ "$rc" -eq 2 ] || fail "priv: logs with no redactor in the release exited $rc: $out"
   if printf '%s' "$out" | matches -F PLANTED; then fail "priv: logs with no redactor printed the journal: $out"; fi
   mv "$tmp/redactLogsCli.ts.away" "$tmp/fffroot/current/server/redactLogsCli.ts"
-  echo "ok: fff-ops-priv logs pipes the journal through the release's redactor (vault key, config, release folder) and prints nothing without it"
+  echo "ok: fff-ops-priv logs (portal and migrate-h4) pipes the journal through the release's redactor and prints nothing without it"
   [ "$(priv machine-ssh --check)" = "MSSH HOME=$tmp/fffroot/home: [--check]" ] || fail "priv: machine-ssh --check: $(priv machine-ssh --check)"
   [ "$(priv machine-ssh-check)" = "MSSH HOME=$tmp/fffroot/home: [--check]" ] || fail "priv: machine-ssh-check is not --check"
   [ "$(priv machine-ssh --key)" = "MSSH HOME=$tmp/fffroot/home: [--key]" ] || fail "priv: machine-ssh --key"
@@ -260,6 +271,17 @@ EOF
     if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
   done
   echo "ok: fff-ops-priv disk-usage reaches fffctl with no option; any other word is refused"
+  # agy-cap (w9491): read only; --json and --percent N (a number) only.
+  [ "$(upriv agy-cap)" = "FFFCTL [agy-cap]" ] || fail "priv: agy-cap: $(upriv agy-cap)"
+  [ "$(upriv agy-cap --percent 50 --json)" = "FFFCTL [agy-cap] [--percent] [50] [--json]" ] || fail "priv: agy-cap --percent 50 --json: $(upriv agy-cap --percent 50 --json)"
+  for bad in 'agy-cap --percent' 'agy-cap --percent x' 'agy-cap --percent 5;id' 'agy-cap --sign-in a' 'agy-cap set 70' 'agy-cap extra'; do
+    rc=0
+    # shellcheck disable=SC2086 # the words are the arguments
+    out=$(upriv $bad) || rc=$?
+    [ "$rc" -eq 2 ] || fail "priv: '$bad' was not refused (exit $rc): $out"
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
+  done
+  echo "ok: fff-ops-priv agy-cap reaches fffctl with --json and --percent N only"
   # fence-check (w5506): read only, no option at all.
   [ "$(upriv fence-check)" = "FFFCTL [fence-check]" ] || fail "priv: fence-check: $(upriv fence-check)"
   for bad in 'fence-check /etc/fff/vault.key' 'fence-check --pid 1' 'fence-check extra' 'fence-check;id' 'fencecheck'; do
@@ -457,7 +479,19 @@ EOF
   # ---- user (w1864): list, and delete a member login for the person whose job it is, always with --members-only.
   for bad in 'user' 'user list extra' 'user delete' 'user delete w1021-test' 'user delete w1021-test --by carol' 'user delete w1021-test --by Ben' \
     'user delete ben --by lothsahn' 'user delete LOTHSAHN --by ben' 'user delete a;id --by ben' 'user delete w1021-test --by ben --members-only' \
-    'user delete w1021-test --by ben extra' 'user delete w1021-test --as ben' 'user remove w1021-test' 'user add x'; do
+    'user delete w1021-test --by ben extra' 'user delete w1021-test --as ben' 'user remove w1021-test' 'user add x' \
+    'user add kyled --projects light-tree' 'user add kyled --projects light-tree --by lothsahn' 'user add ben --projects light-tree --by ben' \
+    'user add kyled --projects final-factory --by ben' 'user add kyled --projects light-tree,final-factory --by ben' 'user add kyled --projects Light --by ben' \
+    'user add a;b --projects light-tree --by ben' 'user add kyled --projects light-tree --by ben extra' 'user add kyled --name Kyle --projects light-tree --by ben' \
+    'user add kyled --projects light-tree --name $x --by ben' 'user probe --like kyled --by carol' 'user probe --like a;b --by ben' 'user probe --like kyled --projects x' \
+    'user probe --projects a,b --browser ../x --by ben' 'user probe --projects a,b --browser Master --by ben' 'user probe --projects a,b --by ben --browser x' \
+    'user probe --projects a,b --browser x --by carol' 'user probe --projects a,b --browser --by ben' 'user probe --like a;b --browser x --by ben' \
+    'user probe --like kyled --owner --by ben' 'user probe --projects a,b --browser x --owner --by ben' 'user probe --projects a,b --owner --owner --by ben' 'user probe --projects a,b --owner --by carol' \
+    'user admin' 'user admin ben' 'user admin lothsahn --by ben' 'user admin ben --by lothsahn' 'user admin ben --by ben --off' \
+    'user admin w1021-test --by ben' 'user admin Ben --by ben' 'user admin ben --by ben extra' \
+    'user link' 'user link kyled' 'user link kyled --by lothsahn' 'user link kyled --by carol' 'user link ben --by ben' 'user link Lothsahn --by ben' \
+    'user link a;b --by ben' 'user link kyled --hours 2x --by ben' 'user link kyled --hours 1000 --by ben' 'user link kyled --by ben extra' \
+    'user link kyled --by ben --hours 2' 'user link kyled --projects light-tree --by ben'; do
     clear_logs
     rc=0
     # shellcheck disable=SC2086 # the words are the arguments
@@ -468,6 +502,38 @@ EOF
   clear_logs
   kpriv user list >/dev/null || fail "priv: user list failed"
   kpriv user delete w1021-test --by lothsahn >/dev/null || fail "priv: user delete failed"
-  [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only')" ] || fail "priv: user list and delete: $(cat "$klib/fffctl.log")"
-  echo "ok: fff-ops-priv user passes list, and delete only for a member login, --by ben or lothsahn, with --members-only; it refuses ben, lothsahn and every other word"
+  kpriv user admin ben --by ben >/dev/null || fail "priv: user admin failed"
+  kpriv user add kyled --projects light-tree --name 'Kyle Daling' --by ben >/dev/null || fail "priv: user add failed"
+  kpriv user add kyled --projects light-tree --by ben >/dev/null || fail "priv: user add without a name failed"
+  kpriv user probe --like kyled --by ben >/dev/null || fail "priv: user probe --like failed"
+  kpriv user probe --projects final-factory,lens-scout --browser master-view --by ben >/dev/null || fail "priv: user probe --browser failed"
+  kpriv user probe --like kyled --browser master-view --by lothsahn >/dev/null || fail "priv: user probe --like --browser failed"
+  kpriv user probe --projects final-factory,wingman --owner --browser picker --by ben >/dev/null || fail "priv: user probe --owner --browser failed"
+  kpriv user link kyled --by ben >/dev/null || fail "priv: user link failed"
+  kpriv user link kyled --hours 48 --by ben >/dev/null || fail "priv: user link --hours failed"
+  [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only\nuser admin ben --by ben\nuser add kyled --projects light-tree --name Kyle Daling --by ben\nuser add kyled --projects light-tree --by ben\nuser probe --like kyled --by ben\nuser probe --projects final-factory,lens-scout --browser master-view --by ben\nuser probe --like kyled --browser master-view --by lothsahn\nuser probe --projects final-factory,wingman --owner --browser picker --by ben\nuser link kyled --by ben\nuser link kyled --hours 48 --by ben')" ] || fail "priv: user list, delete, admin, add, probe, probe --browser and link: $(cat "$klib/fffctl.log")"
+  echo "ok: fff-ops-priv user passes list, delete only for a member login, --by ben or lothsahn, with --members-only, admin only as 'admin ben --by ben', and add, probe (with --browser) and link (--by ben, never ben's or lothsahn's login); it refuses every other word"
+  # ---- migrate-h4 (w8946): dry-run, status, help; apply and rollback (--join) asynchronously (--no-wait) for Ben only.
+  for bad in 'migrate-h4' 'migrate-h4 run-request' 'migrate-h4 status extra' 'migrate-h4 help extra' \
+    'migrate-h4 apply' 'migrate-h4 apply --by lothsahn' 'migrate-h4 apply --port 80 --by ben' \
+    'migrate-h4 apply --agy-owner other --by ben' 'migrate-h4 apply --backup-target -oProxyCommand=sh --by ben' \
+    'migrate-h4 apply --backup-dir ../escape --by ben' 'migrate-h4 apply --public-url https://evil --by ben' \
+    'migrate-h4 dry-run --measure-minutes 31' 'migrate-h4 dry-run --measure-minutes x' 'migrate-h4 dry-run --backup-dir ../x' \
+    'migrate-h4 rollback' 'migrate-h4 rollback --by lothsahn' 'migrate-h4 rollback --restore-backup /tmp/x --by ben'; do
+    clear_logs
+    rc=0
+    # shellcheck disable=SC2086 # the words are the arguments
+    out=$(kpriv $bad) || rc=$?
+    [ "$rc" -eq 2 ] || fail "priv: '$bad' was not refused (exit $rc): $out"
+    [ -z "$(klogs)" ] || fail "priv: '$bad' reached fffctl: $(klogs)"
+  done
+  clear_logs
+  kpriv migrate-h4 dry-run >/dev/null || fail "priv: migrate-h4 dry-run failed"
+  kpriv migrate-h4 dry-run --port 7411 --agy-owner hub >/dev/null || fail "priv: migrate-h4 dry-run opts failed"
+  kpriv migrate-h4 dry-run --backup-target m3 --backup-dir fff-h4-backups --measure-minutes 20 >/dev/null || fail "priv: migrate-h4 dry-run backup opts failed"
+  kpriv migrate-h4 status >/dev/null || fail "priv: migrate-h4 status failed"
+  kpriv migrate-h4 apply --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben >/dev/null || fail "priv: migrate-h4 apply failed"
+  kpriv migrate-h4 rollback --by ben >/dev/null || fail "priv: migrate-h4 rollback failed"
+  [ "$(cat "$klib/fffctl.log")" = "$(printf 'migrate-h4 dry-run\nmigrate-h4 dry-run --port 7411 --agy-owner hub\nmigrate-h4 dry-run --backup-target m3 --backup-dir fff-h4-backups --measure-minutes 20\nmigrate-h4 status\nmigrate-h4 apply --no-wait --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben\nmigrate-h4 rollback --no-wait --by ben')" ] || fail "priv: migrate-h4 args: $(cat "$klib/fffctl.log")"
+  echo "ok: fff-ops-priv migrate-h4 passes dry-run, status, apply --no-wait --by ben, and rollback --no-wait --by ben; refuses run-request and bad options"
 fi

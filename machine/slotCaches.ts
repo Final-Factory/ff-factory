@@ -8,7 +8,13 @@
  * - made when the daemon sees a sandbox without one (a new sandbox, or the first run after this ships), in the background;
  *   counted cache by cache, so a cache whose clone failed is made at a later tick (w6284);
  * - a block clone where the disk has one (APFS clonefile, a reflink on Btrfs or XFS, the Windows copy engine on a ReFS Dev
- *   Drive), a full copy elsewhere (server/proc.ts copyTree);
+ *   Drive), a full copy elsewhere (server/proc.ts copyTree); w9062: on Linux with no block clone (ext4) and never under
+ *   "on", the entries a tool names by content and never writes in place (uv's archive-v0, npm's content-v2, Playwright's
+ *   browser revisions: SlotCacheTool.link) are hard-linked from the seed instead (linkedCopy), and the uv seed gets `uv
+ *   cache prune` first (biscuit, 2026-12-12: 15 light folders' clones, full copies, reached 86 GB; one prune of cache/uv
+ *   freed 6.10 GB each clone had copied);
+ * - w9062: none made or refreshed while the disk is short of space (lowDisk), and none for an idle light folder with no
+ *   folder under "warn" (its agents use the seeds; ensure clones it when the portal makes it);
  * - refreshed once a day while the sandbox is idle: what is new in the clone goes back into the seed first (mergeBack), then
  *   the clone is made again from the seed, so every slot gets what any slot downloaded;
  * - each sandbox agent's and editor's environment names its own clone (UV_CACHE_DIR, PIP_CACHE_DIR and the rest).
@@ -33,7 +39,7 @@ import path from "node:path";
 import { sharedCacheDir } from "./sharedCaches.ts";
 import { isLinkAt, plainDirAt, writeFileSafe, type WorkerCopy } from "./workerCopy.ts";
 import { sharedLockParents, sharedLockRel } from "./sharedLockPaths.ts";
-import { isLink, linkSame } from "../server/fsLink.ts";
+import { isDeadWatchName, isLink, linkSame } from "../server/fsLink.ts";
 import type { ProcPlace } from "../server/procPlaces.ts";
 
 export type SharedLockSetting = "off" | "warn" | "on";
@@ -95,6 +101,15 @@ export interface SlotCacheTool {
    * daily line says so and nothing goes. A tool with no merge rule never grows its seed.
    */
   bound?: "entries" | "uv" | "warn";
+  /**
+   * w9062: the entries a tool names by their content and never writes in place, as paths of folder-name patterns from the
+   * tool's folder (`[[/^archive-v\d+$/]]`: each folder under the first match whole). On a disk with no block clone (Linux
+   * ext4) and never under "on", a clone hard-links them from the seed instead of copying them (linkedCopy), so N slots
+   * cost one copy of them, not N. Only for entries the tool replaces by a rename and never opens to write: an in-place
+   * write through one slot's link would change the seed and every other slot's (cacache's index-v5 is appended to, so
+   * npm links only content-v2; cargo trusts what sits in its home and is never linked).
+   */
+  link?: RegExp[][];
 }
 
 /**
@@ -119,6 +134,8 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
       dirs: [{ top: /^archive-v\d+$/, depth: 1 }],
       files: [/^wheels-v\d+$/],
     },
+    // uv unpacks each wheel into a temporary folder and renames it into archive-v0 whole; nothing writes it after
+    link: [[/^archive-v\d+$/]],
   },
   {
     dir: "pip",
@@ -127,7 +144,7 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
     bound: "entries",
   },
   // npm: an index entry whose content is gone, or content no index names, is a miss and fetched again (cacache checks integrity)
-  { dir: "npm", env: "npm_config_cache", merge: { files: [/^_cacache$/] }, bound: "entries" },
+  { dir: "npm", env: "npm_config_cache", merge: { files: [/^_cacache$/] }, bound: "entries", link: [[/^_cacache$/, /^content-v\d+$/]] },
   {
     dir: path.join("nuget", "packages"),
     env: "NUGET_PACKAGES",
@@ -143,6 +160,8 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
       dirs: [{ top: /^[^.]/, depth: 0, done: "INSTALLATION_COMPLETE" }],
     },
     bound: "warn",
+    // a browser revision is installed into its own folder once and only run after
+    link: [[/^[^.]/]],
   },
   { dir: "cargo", env: "CARGO_HOME", lateClone: true },
 ];
@@ -157,6 +176,12 @@ export interface SlotMarker {
   made: number;
   /** Tools cloned, by folder. */
   tools: string[];
+  /**
+   * w9062: the tools whose clone hard-links content-addressed entries of the seed (SlotCacheTool.link). Under "on" such a
+   * clone counts as missing (missingSlotCaches `linkedMissing`) and is made again as a copy: a seed file with a second name
+   * in a folder workers write is a way in (machine/lockIn.ts).
+   */
+  linked?: string[];
 }
 
 export function readMarker(dir: string): SlotMarker | undefined {
@@ -164,7 +189,7 @@ export function readMarker(dir: string): SlotMarker | undefined {
     const m = JSON.parse(
       fs.readFileSync(path.join(dir, MARKER), "utf8"),
     ) as SlotMarker;
-    return m && m.v === 1 && Number.isFinite(m.made) && Array.isArray(m.tools)
+    return m && m.v === 1 && Number.isFinite(m.made) && Array.isArray(m.tools) && (m.linked === undefined || Array.isArray(m.linked))
       ? m
       : undefined;
   } catch {
@@ -188,12 +213,82 @@ export function missingSlotCaches(
   sandbox: string,
   platform: NodeJS.Platform = process.platform,
   exists: (p: string) => boolean = fs.existsSync,
+  /** w9062: a clone the marker says is hard-linked to the seed counts as missing too (the shared lock "on"). */
+  linkedMissing = false,
 ): string[] {
   const dir = slotCacheDir(root, sandbox);
   const m = readMarker(dir);
   return slotCacheTools(platform)
-    .filter((t) => !m?.tools.includes(t.dir) || !exists(path.join(dir, t.dir)))
+    .filter((t) => !m?.tools.includes(t.dir) || !exists(path.join(dir, t.dir)) || (linkedMissing && !!m.linked?.includes(t.dir)))
     .map((t) => t.dir);
+}
+
+/**
+ * w9062: whether the disk at `dir` makes block clones (a Btrfs or XFS reflink): a one-byte file copied with
+ * COPYFILE_FICLONE_FORCE, which fails where the disk has none (Linux ext4: EOPNOTSUPP or EXDEV). Meaningful on Linux only,
+ * where links are made: libuv forces a clone with the FICLONE ioctl there and answers ENOSYS elsewhere (macOS too). A probe
+ * file that cannot be written counts as a disk with clones, so nothing is linked on a guess.
+ */
+export function hasBlockClone(dir: string): boolean {
+  const a = path.join(dir, `.ff-clone-probe-${process.pid}-${Date.now()}`);
+  const b = `${a}.copy`;
+  try {
+    fs.writeFileSync(a, "x", { flag: "wx" });
+  } catch {
+    return true;
+  }
+  try {
+    fs.copyFileSync(a, b, fs.constants.COPYFILE_FICLONE_FORCE);
+    return true;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return !(code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EXDEV" || code === "EINVAL" || code === "ENOSYS");
+  } finally {
+    fs.rmSync(a, { force: true });
+    fs.rmSync(b, { force: true });
+  }
+}
+
+/**
+ * w9062: `seed` copied to `fresh` (which must not exist) with each entry `link` names hard-linked (`copy` with hardLink:
+ * GNU `cp -al`, a worker's rights), the rest copied as before. Folders on the way to a linked entry are made here, one
+ * level at a time, from what readdir says is a folder (never a link). An entry whose link fails (another disk, the fence
+ * refuses it) is copied instead and named in `fellBack`. Returns the entries linked and the ones that fell back.
+ */
+export async function linkedCopy(
+  seed: string,
+  fresh: string,
+  link: RegExp[][],
+  copy: WorkerCopy,
+  removeTree: (dir: string) => Promise<void>,
+): Promise<{ linked: number; fellBack: string[] }> {
+  let linked = 0;
+  const fellBack: string[] = [];
+  const walk = async (rel: string, pats: RegExp[][]) => {
+    fs.mkdirSync(path.join(fresh, rel));
+    for (const e of fs.readdirSync(path.join(seed, rel), { withFileTypes: true })) {
+      const r = path.join(rel, e.name);
+      const src = path.join(seed, r);
+      const dst = path.join(fresh, r);
+      const here = e.isDirectory() && !e.isSymbolicLink() ? pats.filter((p) => p[0]!.test(e.name)) : [];
+      if (here.some((p) => p.length === 1)) {
+        try {
+          await copy(src, dst, { links: "keep", hardLink: true });
+          linked++;
+          continue;
+        } catch (err) {
+          fellBack.push(`${r} (${(err as Error).message.split("\n")[0]!.slice(0, 120)})`);
+          if (fs.existsSync(dst)) await removeTree(dst);
+        }
+      } else if (here.length) {
+        await walk(r, here.map((p) => p.slice(1)));
+        continue;
+      }
+      await copy(src, dst, { links: "keep" });
+    }
+  };
+  await walk("", link);
+  return { linked, fellBack };
 }
 
 /**
@@ -284,7 +379,67 @@ export interface SlotCachesDeps {
   platform?: NodeJS.Platform;
   /** w8448: the rename of a clone (fs.renameSync; tests stand in a refusal). */
   rename?: (from: string, to: string) => void;
+  /** w8594: what the dead-cache rule (pruneDead) does: daemon.json deadSlotCacheMode (default here "off"; the daemon's "warn"). */
+  deadMode?: DeadSlotCacheMode;
+  /**
+   * w8623 (review of the enforce): under deadMode "on", why an IDLE light folder the pool still lists keeps its cache, warn
+   * only: under sharedLock "on" a worker resumed in that folder is started with no create op, so no ensure(), and is pointed at
+   * the missing clones (cold caches for its whole run). Unset: removed as before. A gone folder's cache is removed either way.
+   */
+  keepIdleListed?: string;
+  /**
+   * w8594: whether a worker that runs or that a request still waits for (a stopped one, on CI or a person) belongs to this
+   * sandbox: its cache is never dead. A throw counts as true. Missing: none (tests).
+   */
+  inUse?: (id: string) => boolean;
+  /** w8594: how long a dead slot cache must be untouched before the rule takes it (default DEAD_MS). */
+  deadMs?: number;
+  /** w8594: a folder's bytes, for the warn line (default treeBytes, off the loop). */
+  sizeOf?: (dir: string) => Promise<number>;
+  /**
+   * w9062: a clone may hard-link the seed's content-addressed entries (SlotCacheTool.link) where the disk has no block
+   * clone, never under "on". The daemon sets it on Linux (daemon.json slotCacheLinks "off" unsets it). Missing: never.
+   */
+  hardLinks?: boolean;
+  /** w9062: whether the disk at a slot folder makes block clones (default hasBlockClone). */
+  blockClone?: (dir: string) => boolean;
+  /**
+   * w9062: a `uv cache prune` of the uv seed no older than SEED_UV_FRESH_MS, waited for before the seed is cloned
+   * (sharedCaches.ts UvCachePruner.fresh): the bytes freed, undefined when none was due. Missing: not pruned.
+   */
+  pruneSeedUv?: (maxAgeMs: number) => Promise<number | undefined>;
+  /**
+   * w9062: why the disk is short of space now (the daemon's low-space signal), or undefined. While it says so no clone is
+   * made or refreshed: a sandbox without one keeps the shared seeds under "warn" and starts its own empty under "on".
+   */
+  lowDisk?: () => string | undefined;
 }
+
+/**
+ * w8594 (lothsahn: "The recent cleanups--why did they not get cleaned up by the daemon automatically?"): daemon.json
+ * `deadSlotCacheMode`, every OS. "warn" (the default) logs each dead slot cache once per daemon start (and again when it
+ * changed) with its size, and lists it in the cleanup facts' deadSlotCaches, an ff-leftovers KEEP row that says it is dead;
+ * "on" also removes it in the gone lane; "off" does neither (the way back). Anything else is "warn".
+ */
+export type DeadSlotCacheMode = "off" | "warn" | "on";
+export function deadSlotCacheMode(v: unknown): DeadSlotCacheMode {
+  const s = typeof v === "string" ? v.trim().toLowerCase() : "";
+  return s === "warn" || s === "off" ? s : "on";
+}
+/** w8594: the daemon's start line for the mode, naming where it came from. */
+export function deadSlotCacheModeLine(v: unknown): string {
+  const mode = deadSlotCacheMode(v);
+  const said = v === undefined ? " (the default)" : typeof v === "string" && v.trim().toLowerCase() === mode ? " (daemon.json deadSlotCacheMode)" : ` (daemon.json deadSlotCacheMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `slot caches: dead slot cache rule ${mode}${said} (w8594)`;
+}
+/**
+ * w8594: a dead slot cache, the folder of an idle light folder (no live agent, editor or build, and no worker a request
+ * waits for) or of a sandbox the pool no longer lists, goes once nothing in it changed for this long. Measured on
+ * LothDesktop 2026-12-06 (w8581): 18 such folders, 2.6 to 13.8 GB each, untouched 2 h or more, while the gone rule
+ * (GONE_MS) waited for a day and never saw a light folder that was still on disk.
+ */
+export const DEAD_MS = 2 * 3600_000;
+const LIGHT_SANDBOX = /^agent\d{1,3}$/;
 
 
 /**
@@ -381,6 +536,8 @@ export const SEED_CAP_BYTES = 5 * 2 ** 30;
 export const SEED_PRUNE_TO = 0.8;
 /** w8088: an entry younger than this never goes from a seed, whatever its size: the slots cloned lately rely on it. */
 export const SEED_KEEP_MS = 30 * 24 * 3600_000;
+/** w9062: a seed uv cache pruned longer ago than this is pruned again before a clone of it is made. */
+export const SEED_UV_FRESH_MS = 6 * 3600_000;
 
 /**
  * w8088: the newest change in a slot's cache folder, two levels down (the folder, each cache in it and their first level),
@@ -630,7 +787,9 @@ export class SlotCaches {
    * w8088: the gone sandboxes' lane (pruneGone), apart from busy, so a refresh that runs long, or whose copy or remove
    * never answers, no longer holds the removal of folders that no sandbox uses. The two lanes touch different folders:
    * pass, ensure and the uv prunes only listed sandboxes' folders, pruneGone only folders of sandboxes neither listed nor
-   * on disk; both may add entries to a seed, each by a rename or a link that never replaces one.
+   * on disk; both may add entries to a seed, each by a rename or a link that never replaces one. w8594: pruneDead removes
+   * idle light folders' folders too, never the one the clones' lane makes or refreshes now (making), and under "on" pass
+   * neither refreshes an idle light folder nor clones one with no folder.
    */
   private pruning = false;
   /** w8088: when the clones' lane took busy, and the step it is at, for the line of a tick that has run STUCK_MS. */
@@ -640,6 +799,29 @@ export class SlotCaches {
   private d: SlotCachesDeps;
   /** Sandboxes whose last clone had a failed cache, and when tick may try them again (w6284). */
   private retryAt = new Map<string, number>();
+  /** w9062: the low-disk reason last logged, so the line is said once per change. */
+  private lowSaid?: string;
+  /**
+   * w9062: the disk's low-space reason now (lowDisk), logged once when it starts and once when it ends; a throw counts as
+   * not low (the clones go on as before).
+   */
+  private lowNow(): string | undefined {
+    let why: string | undefined;
+    try {
+      why = this.d.lowDisk?.();
+    } catch {
+      why = undefined;
+    }
+    if (why !== this.lowSaid) {
+      this.d.log(
+        why
+          ? `slot caches: the disk is short of space (${why}): no clone is made or refreshed until it is not; a sandbox without one keeps the shared seeds under "warn" and starts its own empty under "on" (w9062)`
+          : `slot caches: the disk is no longer short of space: clones are made again (w9062)`,
+      );
+      this.lowSaid = why;
+    }
+    return why;
+  }
   constructor(d: SlotCachesDeps) {
     this.d = d;
   }
@@ -716,17 +898,44 @@ export class SlotCaches {
     return l;
   }
 
+  /** w9564: run the gone/dead-cache lane now (called from cleanupPass before the long walks when deadMode is "on"). */
+  async runGoneNow(): Promise<string | undefined> {
+    if (this.d.deadMode !== "on") return undefined;
+    return this.goneLane();
+  }
+
   /** w8088: the folders of sandboxes neither listed nor on disk, from a list read now (none when that read fails). */
   private async goneLane(): Promise<string | undefined> {
     if (this.pruning) return undefined;
     this.pruning = true;
+    let all: { id: string; idle: boolean }[] | undefined;
+    const lines: (string | undefined)[] = [];
     try {
-      const all = await this.readSandboxes();
-      return all ? await this.pruneGone(new Set(all.map((s) => s.id))) : undefined;
+      all = await this.readSandboxes();
+      // review w8594 8: a failed read judges nothing dead, so ff-leftovers lists nothing from an old pass
+      if (!all) {
+        this.deadIds = [];
+        return undefined;
+      }
+      lines.push(await this.pruneGone(new Set(all.map((s) => s.id))));
+      if (this.d.deadMode === "on") lines.push(await this.pruneDead(all));
     } finally {
       this.pruning = false;
     }
+    // w8594 (review 2 of the second look): under warn, which removes nothing, the size walk runs with the lane let go, so
+    // exclusive() and ensure never wait for it; one at a time.
+    if (this.d.deadMode === "warn" && !this.deadWarnRunning) {
+      this.deadWarnRunning = true;
+      try {
+        lines.push(await this.pruneDead(all));
+      } finally {
+        this.deadWarnRunning = false;
+      }
+    }
+    const said = lines.filter(Boolean);
+    return said.length ? said.join("; ") : undefined;
   }
+  private deadWarnRunning = false;
 
   /** The pool's sandboxes now, or undefined when the read failed or timed out. */
   private async readSandboxes(): Promise<{ id: string; idle: boolean }[] | undefined> {
@@ -904,10 +1113,12 @@ export class SlotCaches {
     try {
       const dir = slotCacheDir(this.d.root, sandbox);
       const due =
-        missingSlotCaches(this.d.root, sandbox).length > 0 ||
+        missingSlotCaches(this.d.root, sandbox, undefined, undefined, this.d.setting === "on").length > 0 ||
         this.now() - (readMarker(dir)?.made ?? 0) > (this.d.refreshMs ?? REFRESH_MS);
       // review w8154 (c): never while its uv clone is being pruned (pass picks it up at a later tick)
       if (!due || this.pruningUv(sandbox)) return undefined;
+      const low = this.lowNow();
+      if (low) return `slot caches: ${sandbox}: not cloned, the disk is short of space (${low}) (w9062)`;
       const any = this.seeds().some((t) => fs.existsSync(path.join(dir, t.dir)));
       return await this.attempt(sandbox, any, until);
     } finally {
@@ -1055,29 +1266,9 @@ export class SlotCaches {
       }
       // review w8126 2: renamed away at once after the checks above, so a sandbox of this id made later gets a folder of
       // its own (ensure, pass) and never this one; the merge-back reads the renamed folder.
-      const away = path.join(slots, `${GONE_PREFIX}${id}-${this.now()}`);
-      try {
-        fs.renameSync(dir, away);
-        let merged = 0;
-        const seedRoot = sharedCacheDir(root);
-        for (const t of this.seeds()) {
-          const own = path.join(away, t.dir);
-          const seed = path.join(seedRoot, t.dir);
-          if (!t.merge || isLink(own) || !fs.existsSync(own)) continue;
-          // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
-          if (plainDirsTo(seedRoot, t.dir))
-            merged += await mergeBack(own, seed, t.merge, this.d.copy, this.now(), QUIET_MS, path.join(away, ".ff-merge"), this.d.lockIn);
-        }
-        await this.d.removeTree(away);
-        if (fs.existsSync(away)) throw new Error(`${away} is still there after removing it`);
-        this.goneRetryAt.delete(id);
-        removed.push(merged ? `${id} (${merged} new entr${merged === 1 ? "y" : "ies"} merged back first)` : id);
-      } catch (err) {
-        this.goneRetryAt.set(id, this.now() + RETRY_MS);
-        // review w8191 A: once renamed, the next tick sees it as a leftover; it waits the same hour, not one tick
-        if (fs.existsSync(away)) this.goneRetryAt.set(path.basename(away), this.now() + RETRY_MS);
-        failed.push(`${id} (${(err as Error).message.split("\n")[0].slice(0, 200)})`);
-      }
+      const r = await this.removeAway(id, dir);
+      if ("removed" in r) removed.push(r.removed);
+      else failed.push(r.failed);
     }
     // A remove the daemon did not finish (it stopped, the remove failed or ran out of time): the folder is no sandbox's any
     // more. After the gone sandboxes, and each one that fails waits RETRY_MS and is named (review w8184 1): one leftover
@@ -1103,6 +1294,158 @@ export class SlotCaches {
     return line;
   }
 
+  /**
+   * w8088: one judged folder away: renamed to .ff-gone-<id>-<time> at once (review w8126 2: a sandbox of this id made later
+   * gets a folder of its own, never this one), what it downloaded that the seed lacks merged back from there, then removed.
+   * A failure waits RETRY_MS (review w8191 A: the renamed leftover too).
+   */
+  private async removeAway(id: string, dir: string): Promise<{ removed: string } | { failed: string }> {
+    const root = this.d.root;
+    const away = path.join(slotCachesRoot(root), `${GONE_PREFIX}${id}-${this.now()}`);
+    try {
+      fs.renameSync(dir, away);
+      let merged = 0;
+      const seedRoot = sharedCacheDir(root);
+      for (const t of this.seeds()) {
+        const own = path.join(away, t.dir);
+        const seed = path.join(seedRoot, t.dir);
+        if (!t.merge || isLink(own) || !fs.existsSync(own)) continue;
+        // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
+        if (plainDirsTo(seedRoot, t.dir))
+          merged += await mergeBack(own, seed, t.merge, this.d.copy, this.now(), QUIET_MS, path.join(away, ".ff-merge"), this.d.lockIn);
+      }
+      await this.d.removeTree(away);
+      if (fs.existsSync(away)) throw new Error(`${away} is still there after removing it`);
+      this.goneRetryAt.delete(id);
+      return { removed: merged ? `${id} (${merged} new entr${merged === 1 ? "y" : "ies"} merged back first)` : id };
+    } catch (err) {
+      this.goneRetryAt.set(id, this.now() + RETRY_MS);
+      if (fs.existsSync(away)) this.goneRetryAt.set(path.basename(away), this.now() + RETRY_MS);
+      return { failed: `${id} (${(err as Error).message.split("\n")[0].slice(0, 200)})` };
+    }
+  }
+
+  /** w8594: the ids the last gone-lane pass judged dead (pruneDead), for the cleanup facts' deadSlotCaches. */
+  private deadIds: string[] = [];
+  /** w8594: under warn, each dead folder is logged once per its last change (id lowercased, to its lastTouched). */
+  private deadWarned = new Map<string, number>();
+  /** w8594: the slot caches the dead-cache rule judged dead at its last pass, whose sandbox no worker uses now. */
+  deadCaches(): string[] {
+    return this.deadIds.filter((id) => !this.inUse(id));
+  }
+
+  /** w8594: a worker uses `id`'s sandbox (inUse), or this keeper's other lane works in its folder now. */
+  private busyWith(id: string): boolean {
+    return this.inUse(id) || this.pruningUv(id) || this.making === id.toLowerCase();
+  }
+
+  /** w8594: inUse; a throw counts as in use. */
+  private inUse(id: string): boolean {
+    try {
+      return this.d.inUse?.(id) ?? false;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * w8594: the dead slot caches. A folder in cache/slots is dead when:
+   * - its sandbox is a light folder (agentN) the pool lists as idle (no live agent, no editor, nothing holding its tree), or
+   *   a light folder the pool no longer lists and that is not on disk (stillThere) whose folder is younger than GONE_MS
+   *   (older ones are pruneGone's);
+   * - no worker that runs, or that a request still waits for, belongs to that sandbox (inUse);
+   * - it is a plain folder, not a link, and neither its uv clone is being pruned nor the clones' lane makes it (busyWith);
+   * - nothing in it, two levels down, changed for DEAD_MS.
+   * Game sandboxes (slotN) are never judged: their warm caches stay. "warn" logs each once with its size; "on" removes it as
+   * pruneGone does (removeAway: renamed, merged back into the seeds, removed), checking inUse again just before.
+   */
+  async pruneDead(all: { id: string; idle: boolean }[]): Promise<string | undefined> {
+    const mode = this.d.deadMode ?? "off";
+    this.deadIds = [];
+    if (mode === "off" || all.length === 0) return undefined;
+    const root = this.d.root;
+    const slots = slotCachesRoot(root);
+    if (!fs.existsSync(slots) || !plainDirAt(slots, root, path.relative(root, slots))) return undefined;
+    const listed = new Map(all.map((s) => [s.id.toLowerCase(), s]));
+    const deadMs = this.d.deadMs ?? DEAD_MS;
+    const goneMs = this.d.goneMs ?? GONE_MS;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(slots, { withFileTypes: true });
+    } catch {
+      return undefined;
+    }
+    const found: { id: string; dir: string; touched: number; why: string }[] = [];
+    for (const e of entries) {
+      const id = e.name;
+      if (!okSandboxId(id) || id.startsWith(".")) continue;
+      const dir = path.join(slots, id);
+      if (isLink(dir) || !e.isDirectory()) continue;
+      // review w8594 6: light folders only, listed or not; a game sandbox's (slotN) cache is never this rule's
+      if (!LIGHT_SANDBOX.test(id)) continue;
+      const s = listed.get(id.toLowerCase());
+      let why: string;
+      if (s) {
+        if (!s.idle) continue;
+        why = "its light folder is idle";
+      } else {
+        if (this.stillThere(id)) continue;
+        why = "the pool no longer lists its light folder";
+      }
+      if (this.busyWith(id)) continue;
+      const touched = lastTouched(dir);
+      const age = this.now() - touched;
+      if (age < deadMs || (!s && age >= goneMs)) continue;
+      found.push({ id, dir, touched, why });
+    }
+    this.deadIds = found.map((f) => f.id);
+    const hours = (t: number) => `${((this.now() - t) / 3600_000).toFixed(1)} h`;
+    const keep = mode === "on" ? this.d.keepIdleListed : undefined;
+    const warnOnly = mode === "warn" ? found : keep ? found.filter((f) => listed.has(f.id.toLowerCase())) : [];
+    let said: string | undefined;
+    const fresh = warnOnly.filter((f) => this.deadWarned.get(f.id.toLowerCase()) !== f.touched);
+    if (fresh.length) {
+      let total = 0;
+      // review w8594 3: measured off the loop (a dead clone is 80k to 110k files; entrySize's walk blocked 8 to 13 s each)
+      const sizes: number[] = [];
+      // review of #2045 N3: the kept line is said inside the gone lane, so it is not sized (warn sizes with the lane let go)
+      if (!keep) for (const f of fresh) sizes.push(await (this.d.sizeOf ?? treeBytes)(f.dir).catch(() => 0));
+      const parts = fresh.map((f, i) => {
+        this.deadWarned.set(f.id.toLowerCase(), f.touched);
+        if (keep) return `${f.id} (untouched ${hours(f.touched)}, ${f.why})`;
+        const b = sizes[i]!;
+        total += b;
+        return `${f.id} ${(b / 2 ** 30).toFixed(1)} GB (untouched ${hours(f.touched)}, ${f.why})`;
+      });
+      said = keep
+        ? `slot caches: on, kept warn-only: ${fresh.length} idle light folder cache${fresh.length === 1 ? "" : "s"}: ${parts.join(", ")}; ${keep} (w8623)`
+        : `slot caches: warn: would remove ${fresh.length} dead slot cache${fresh.length === 1 ? "" : "s"}, ${(total / 2 ** 30).toFixed(1)} GB on paper (block-cloned or hard-linked files free less): ${parts.join(", ")}; no worker runs or waits in their sandboxes. daemon.json deadSlotCacheMode "on" removes them, "off" stops this (w8594)`;
+      this.d.log(said);
+    }
+    if (mode === "warn") return said;
+    // review of #2045 N1: a kept cache is not one the daemon removes, so ff-leftovers does not say it is
+    if (warnOnly.length) this.deadIds = this.deadIds.filter((id) => !warnOnly.some((f) => f.id === id));
+    const t0 = this.now();
+    const removed: string[] = [];
+    const failed: string[] = [];
+    for (const f of found) {
+      if (warnOnly.includes(f)) continue;
+      if ((this.goneRetryAt.get(f.id) ?? -Infinity) > this.now()) continue;
+      if (this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS)) break;
+      // checked again right before the rename: a worker may have started there since the list was read, or (review 1 of the
+      // second look) a light folder of that id was made again meanwhile (the portal reuses the first free id)
+      if (this.busyWith(f.id) || lastTouched(f.dir) !== f.touched || (!listed.has(f.id.toLowerCase()) && this.stillThere(f.id))) continue;
+      const r = await this.removeAway(f.id, f.dir);
+      if ("removed" in r) removed.push(`${r.removed} (untouched ${hours(f.touched)}, ${f.why})`);
+      else failed.push(r.failed);
+    }
+    this.deadIds = this.deadIds.filter((id) => fs.existsSync(path.join(slots, id)));
+    if (!removed.length && !failed.length) return said;
+    const l = `slot caches: removed ${removed.length} dead slot cache${removed.length === 1 ? "" : "s"}${removed.length ? `: ${removed.join(", ")}` : ""}${failed.length ? `; failed, tried again in ${RETRY_MS / 60_000} min: ${failed.join("; ")}` : ""}; no worker ran or waited in their sandboxes, and a worker that starts there later gets a fresh clone of the seeds at the clones' next pass (w8594)`;
+    this.d.log(l);
+    return l;
+  }
+
   /** One sandbox at most: the first that lacks a cache, else the first idle one due its refresh. */
   private async pass(): Promise<string | undefined> {
     this.step = "the pool's sandboxes";
@@ -1114,9 +1457,26 @@ export class SlotCaches {
       // a worker runs: its own folder is made beside, renamed in, and named in the environment only from its next run on).
       // Counted cache by cache (w6284); no clone at all goes first, and one that just failed waits RETRY_MS or retryNow.
       const due = (id: string) => (this.retryAt.get(id) ?? -Infinity) <= this.now();
-      const lacking = all.filter(
-        (s) => due(s.id) && missingSlotCaches(this.d.root, s.id).length > 0,
-      );
+      // w8594: under deadSlotCacheMode "on", an idle light folder with no cache folder at all gets none from here (the rule
+      // removed it, or nobody ran there yet): ensure() clones it when an agent starts there, so it is not made only to be
+      // removed again DEAD_MS later.
+      // w9062: under "warn" too, whatever the dead rule: such a folder's agents use the shared seeds until it has clones, so
+      // a clone made for every idle light folder (agent1..N, 8 GB each as full copies on biscuit's ext4) bought nothing.
+      const waitsForEnsure = (s: { id: string; idle: boolean }) =>
+        (this.d.setting === "warn" || (this.d.deadMode === "on" && !this.d.keepIdleListed)) &&
+        s.idle && LIGHT_SANDBOX.test(s.id) && !fs.existsSync(slotCacheDir(this.d.root, s.id));
+      // w9062: no clone or refresh while the disk is short of space
+      if (this.lowNow()) return undefined;
+      const on = this.d.setting === "on";
+      // w9062: under "on" a clone hard-linked to the seed is made again as a copy, but only while its sandbox is idle (the
+      // copy replaces a folder its agents may be using)
+      const lacking = all.filter((s) => {
+        if (!due(s.id) || waitsForEnsure(s)) return false;
+        const miss = missingSlotCaches(this.d.root, s.id, undefined, undefined, on);
+        if (!miss.length) return false;
+        const linked = on ? (readMarker(slotCacheDir(this.d.root, s.id))?.linked ?? []) : [];
+        return s.idle || miss.some((t) => !linked.includes(t) || !fs.existsSync(path.join(slotCacheDir(this.d.root, s.id), t)));
+      });
       const none =
         lacking.find((s) => !readMarker(slotCacheDir(this.d.root, s.id))) ??
         lacking[0];
@@ -1128,6 +1488,10 @@ export class SlotCaches {
         (s) =>
           s.idle &&
           due(s.id) &&
+          !waitsForEnsure(s) &&
+          // review w8594 5: under on an idle light folder's cache is not refreshed: the dead rule takes it once 2 h old
+          // review of #2045 N2: with keepIdleListed the dead rule keeps them, so they are refreshed as under warn
+          !(this.d.deadMode === "on" && !this.d.keepIdleListed && LIGHT_SANDBOX.test(s.id)) &&
           !this.pruningUv(s.id) &&
           this.now() -
             (readMarker(slotCacheDir(this.d.root, s.id))?.made ?? 0) >
@@ -1151,14 +1515,20 @@ export class SlotCaches {
    */
   private async attempt(sandbox: string, refresh: boolean, until?: number): Promise<string> {
     try {
+      this.making = sandbox.toLowerCase();
       return await this.make(sandbox, refresh, until);
     } catch (e) {
       this.retryAt.set(sandbox, this.now() + RETRY_MS);
       const l = `slot caches: ${sandbox}: ${(e as Error).message}; tried again in ${RETRY_MS / 60_000} min (w6284)`;
       this.d.log(l);
       return l;
+    } finally {
+      this.making = undefined;
     }
   }
+
+  /** review w8594 5: the sandbox the clones' lane makes or refreshes now (lowercased): pruneDead leaves its folder alone. */
+  private making?: string;
 
   /**
    * Make a sandbox's clones (again). `refresh`: the sandbox is idle and had clones: merge what is new back into the seed
@@ -1193,6 +1563,11 @@ export class SlotCaches {
     const refused: string[] = [];
     const rename = this.d.rename ?? fs.renameSync;
     const platform = this.d.platform ?? process.platform;
+    /** w9062: the caches this pass hard-linked from the seed, and the entries whose link fell back to a copy. */
+    const linkedNow: string[] = [];
+    const fellBack: string[] = [];
+    let linking: boolean | undefined;
+    const mayLink = () => (linking ??= !!this.d.hardLinks && this.d.setting !== "on" && !(this.d.blockClone ?? hasBlockClone)(dir));
     /** The process list, read once per refresh (and again after a refused rename). */
     let places: Promise<readonly ProcPlace[] | undefined> | undefined;
     const readPlaces = (again = false) => {
@@ -1236,7 +1611,9 @@ export class SlotCaches {
     for (const t of this.seeds()) {
       const own = path.join(dir, t.dir);
       const seed = path.join(seedRoot, t.dir);
-      if (refresh && t.merge && fs.existsSync(own)) {
+      // w9062: under "on" a clone hard-linked to the seed is replaced by a copy, as a refresh replaces it
+      const replace = refresh || (this.d.setting === "on" && !!before?.linked?.includes(t.dir));
+      if (replace && t.merge && fs.existsSync(own)) {
         // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
         this.step = `${sandbox}: merging its ${t.dir} back into the seed`;
         if (plainDirsTo(seedRoot, t.dir))
@@ -1252,7 +1629,7 @@ export class SlotCaches {
           );
       }
       // Not refreshed: a clone already there stays (the slot may use it). Refreshed or new: made beside, renamed in.
-      if (!refresh && fs.existsSync(own)) {
+      if (!replace && fs.existsSync(own)) {
         tools.push(t.dir);
         continue;
       }
@@ -1274,7 +1651,7 @@ export class SlotCaches {
         for (const p of fs.existsSync(own) ? [fresh, gone] : [fresh])
           if (fs.existsSync(p)) throw new Error(`${path.basename(p)}, left by an earlier pass, could not be removed`);
         // w8448: a clone a process runs from is left as it was (merged back above: that only reads it); no copy is made.
-        if (refresh && fs.existsSync(own)) {
+        if (replace && fs.existsSync(own)) {
           this.step = `${sandbox}: looking for processes running from its ${t.dir} clone`;
           const list = await readPlaces();
           const held = list ? placesIn(own, list) : [];
@@ -1289,13 +1666,22 @@ export class SlotCaches {
           // Review w6374: like the merge-back above, never through a link a worker planted under off or warn.
           if (!plainDirAt(seed, seedRoot, t.dir))
             throw new Error(`${seed} is a link or junction, or lies below one; not cloned from (w6374)`);
+          // w9062: the garbage a day of uv runs leaves in the seed is pruned first, not copied into every clone
+          if (t.bound === "uv" && this.d.pruneSeedUv) {
+            this.step = `${sandbox}: pruning the uv seed before it is cloned`;
+            await this.d.pruneSeedUv(SEED_UV_FRESH_MS).catch(() => undefined);
+          }
           this.step = `${sandbox}: copying the ${t.dir} seed`;
-          await this.d.copy(seed, fresh, { links: "keep" });
+          if (t.link && mayLink()) {
+            const r = await linkedCopy(seed, fresh, t.link, this.d.copy, this.d.removeTree);
+            if (r.linked) linkedNow.push(t.dir);
+            fellBack.push(...r.fellBack.map((f) => `${t.dir}/${f}`));
+          } else await this.d.copy(seed, fresh, { links: "keep" });
         }
         else fs.mkdirSync(fresh, { recursive: true });
         // Review w6394: a folder that is there now and was not to be replaced (a first clone: a worker made it while this
         // copied), or that a worker may be writing in (ensure's create answered), is kept: the copy goes, never the folder.
-        if (fs.existsSync(own) && (!refresh || (until !== undefined && this.now() > until))) {
+        if (fs.existsSync(own) && (!replace || (until !== undefined && this.now() > until))) {
           this.step = `${sandbox}: dropping its fresh ${t.dir} copy (a folder is there it must keep)`;
           await this.d.removeTree(fresh);
           left.push(t.dir);
@@ -1351,10 +1737,12 @@ export class SlotCaches {
     // goes by it.
     const kept = tools.filter((x) => !madeNow.includes(x));
     const completing = !refresh && !!before;
+    const linked = tools.filter((x) => (madeNow.includes(x) ? linkedNow.includes(x) : !!before?.linked?.includes(x)));
     const marker: SlotMarker = {
       v: 1,
       made: completing ? before.made : this.now(),
       tools,
+      ...(linked.length ? { linked } : {}),
     };
     writeFileSafe(path.join(dir, MARKER), JSON.stringify(marker));
     if (failed.length) this.retryAt.set(sandbox, this.now() + RETRY_MS);
@@ -1365,7 +1753,7 @@ export class SlotCaches {
       : refresh && !madeNow.length
         ? `nothing made again from the shared seed (${secs} s)`
         : `${refresh ? "made again" : "made"} from the shared seed in ${secs} s (${(refresh ? madeNow : tools).join(", ")})`;
-    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${busy.length ? `; kept as it was, in use: ${busy.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${refused.length ? `; kept as it was, the OS refused to move it aside: ${refused.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${freshHeld.length ? `; kept as it was, its fresh copy could not be renamed in: ${freshHeld.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""} (w5615)`;
+    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${busy.length ? `; kept as it was, in use: ${busy.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${refused.length ? `; kept as it was, the OS refused to move it aside: ${refused.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${freshHeld.length ? `; kept as it was, its fresh copy could not be renamed in: ${freshHeld.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""}${linkedNow.length ? `; hard-linked the seed's content-addressed entries of ${linkedNow.join(", ")} (no block clones on this disk, w9062)` : ""}${fellBack.length ? `; copied, their link failed: ${fellBack.slice(0, 5).join("; ")}${fellBack.length > 5 ? ` and ${fellBack.length - 5} more` : ""} (w9062)` : ""} (w5615)`;
     this.d.log(line);
     return line;
   }
@@ -1406,6 +1794,19 @@ export function inFolder(folder: string, p: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
+/** w9694: Pre-normalized path for DaemonWrites hot path (resolved once; lowercased on Windows). */
+function normWatchPath(p: string): string {
+  const r = path.resolve(p);
+  return process.platform === "win32" ? r.toLowerCase() : r;
+}
+
+/** w9694: Whether pre-normalized `p` is `folder` or inside it, without calling path.resolve/path.relative. */
+function sameOrUnderNorm(folder: string, p: string): boolean {
+  if (p === folder) return true;
+  const prefix = folder.endsWith(path.sep) ? folder : `${folder}${path.sep}`;
+  return p.startsWith(prefix);
+}
+
 /**
  * The daemon's own writes in the shared-lock folders, per folder (w6314, review w6316 finding 3): a write marks only the
  * folders it touches, while it runs and for the grace after it ends (macOS reports its events late, w6274), so a worker's
@@ -1414,6 +1815,8 @@ export function inFolder(folder: string, p: string): boolean {
 export class DaemonWrites {
   private readonly active = new Map<string, number>();
   private readonly ended = new Map<string, number>();
+  /** w5616: the finished writes (folder, start, end), oldest first, kept DAEMON_WINDOW_KEEP_MS for events that arrive late. */
+  private past: { f: string; from: number; to: number }[] = [];
   private readonly o: { graceMs?: number; now?: () => number };
   constructor(o: { graceMs?: number; now?: () => number } = {}) {
     this.o = o;
@@ -1423,7 +1826,8 @@ export class DaemonWrites {
   }
   /** Marks `folders` as being written; the answer ends the mark (once). */
   begin(folders: string[]): () => void {
-    const fs0 = [...new Set(folders.map((f) => path.resolve(f)))];
+    const fs0 = [...new Set(folders.map((f) => normWatchPath(f)))];
+    const from = this.now();
     for (const f of fs0) this.active.set(f, (this.active.get(f) ?? 0) + 1);
     let done = false;
     return () => {
@@ -1435,7 +1839,10 @@ export class DaemonWrites {
         if (n > 0) this.active.set(f, n);
         else this.active.delete(f);
         this.ended.set(f, t);
+        this.past.push({ f, from, to: t });
       }
+      if (this.past.length > DAEMON_WINDOWS_MAX || this.past[0].to < t - DAEMON_WINDOW_KEEP_MS)
+        this.past = this.past.filter((w) => w.to >= t - DAEMON_WINDOW_KEEP_MS).slice(-DAEMON_WINDOWS_MAX);
     };
   }
   async run<T>(folders: string[], f: () => T | Promise<T>): Promise<T> {
@@ -1449,14 +1856,29 @@ export class DaemonWrites {
   /**
    * Whether a change to `file` is the daemon's: it is inside a folder being written or written within the grace, or it
    * is a folder above one (a watch that names the folder it watches, or FSEvents coalescing to a parent).
+   *
+   * w5616, `changed`: when the entry last changed (its mtime or ctime, whichever is later), or null when it is gone; left
+   * out, only the event's arrival `t` is judged, as before. An event that arrives after the grace is still the daemon's when
+   * the entry changed inside one of its writes there (the change is dated, not its report), and a gone entry's when a write
+   * there ended within DAEMON_GONE_GRACE_MS (a delete leaves no date to read).
    */
-  owns(file: string, t = this.now()): boolean {
+  owns(file: string, t = this.now(), changed?: number | null): boolean {
+    if (this.active.size === 0 && this.ended.size === 0 && (changed === undefined || this.past.length === 0)) return false;
     const grace = this.o.graceMs ?? DAEMON_GRACE_MS;
-    const hit = (f: string) => inFolder(f, file) || inFolder(file, f);
+    const fileNorm = normWatchPath(file);
+    const hit = (f: string) => sameOrUnderNorm(f, fileNorm) || sameOrUnderNorm(fileNorm, f);
     for (const f of this.active.keys()) if (hit(f)) return true;
     for (const [f, at] of this.ended) {
       if (t - at >= grace) this.ended.delete(f);
       else if (hit(f)) return true;
+    }
+    if (changed === undefined) return false;
+    for (let i = this.past.length - 1; i >= 0; i--) {
+      const w = this.past[i]!;
+      const timeOk = changed === null
+        ? t - w.to < DAEMON_GONE_GRACE_MS
+        : changed > w.from - DAEMON_MTIME_SLACK_MS && changed < w.to + grace;
+      if (timeOk && hit(w.f)) return true;
     }
     return false;
   }
@@ -1500,7 +1922,8 @@ export function sharedLockBlockers(
   const none = ids.filter((s) => !readMarker(slotCacheDir(root, s)));
   const part = ids
     .filter((s) => !none.includes(s))
-    .map((s) => ({ s, miss: missingSlotCaches(root, s, platform).filter((dir) => !SLOT_CACHE_TOOLS.find((t) => t.dir === dir)?.lateClone) }))
+    // w9062: a clone hard-linked to the seed holds "on" off as a missing one does, until it is made again as a copy
+    .map((s) => ({ s, miss: missingSlotCaches(root, s, platform, undefined, true).filter((dir) => !SLOT_CACHE_TOOLS.find((t) => t.dir === dir)?.lateClone) }))
     .filter((x) => x.miss.length > 0);
   return [
     ...linked.map(
@@ -1525,6 +1948,23 @@ export function sharedLockBlockers(
  * after it. 2 s covers that with room; a worker's write inside the window goes unlogged, which warn-only can afford.
  */
 export const DAEMON_GRACE_MS = 2_000;
+/**
+ * w5616: how long a finished daemon write is remembered, to judge an event that arrives after the grace by when its entry
+ * changed. On m5 (2026-12-06 and 12-07, 15 h) 22 of the 27 `ffu-sandboxes` warn lines came 2.0 to 9.0 s after a daemon-run
+ * take or release ended, and two named a lock ticket of a run 16 min and 2 h 12 min before: reports of the daemon's own
+ * writes, late (docs/worker-fence.md, "Late events").
+ */
+export const DAEMON_WINDOW_KEEP_MS = 3600_000;
+/** At most this many finished writes are remembered (a busy hour's oldest go first). */
+export const DAEMON_WINDOWS_MAX = 512;
+/**
+ * w5616: a gone entry in a folder the daemon wrote counts as its own this long after that write ended. A lock ticket is
+ * made and removed inside the run, so its late event finds nothing to date; m5's came within 9 s of the run's end, but for those two.
+ * A worker's delete there inside the window goes unlogged, which warn-only can afford.
+ */
+export const DAEMON_GONE_GRACE_MS = 30_000;
+/** An entry's time may be up to this much before the write began (a file system that keeps whole seconds). */
+export const DAEMON_MTIME_SLACK_MS = 1_000;
 /** An event on an entry whose mtime and ctime are both older than this is no write (a clone's read, an atime). */
 export const STALE_MS = 10_000;
 /**
@@ -1544,8 +1984,8 @@ export interface SharedWatchOptions {
   daemonBusy?: () => boolean;
   /** When the daemon's last write in these folders ended (ms); events within graceMs of it are its own. */
   lastDaemonWrite?: () => number;
-  /** A change to this file is the daemon's own, per folder (DaemonWrites.owns; w6314). */
-  daemonOwns?: (file: string, t: number) => boolean;
+  /** A change to this file is the daemon's own, per folder (DaemonWrites.owns; w6314). `changed`: when the entry last changed, null when it is gone (w5616). */
+  daemonOwns?: (file: string, t: number, changed?: number | null) => boolean;
   graceMs?: number;
   now?: () => number;
   /** w5616: a first-level entry of a watched folder that is neither logged nor watched (a slot's own folder there). */
@@ -1590,24 +2030,31 @@ export function sharedEventHandler(
     )
       return;
     if (dir === top && o.skipTop?.(top, n)) return;
+    // w9694: compute dedup key before lstatSync + daemonOwns so repeated events for an already-logged key take 0 syscalls.
+    const grouped = RANDOM_TMP.test(n);
+    const atomicOf = n.replace(ATOMIC_TMP, "");
+    const cleanName = !grouped && atomicOf ? atomicOf : n;
+    const file = path.join(dir, cleanName);
+    // perFolder: a top entry keys as its own path, the key its contents log under, so a folder and a file in it are one
+    // line (Windows reports the folder too when a file in it is written, w5616).
+    const key = grouped ? `${dir}/.tmp*` : o.perFolder ? (dir === top ? file : dir) : `${top}/${cleanName}`;
+    if ((said.get(key) ?? -Infinity) > t - 3600_000) return;
     const written = path.join(dir, n);
+    // w9694: check active/grace daemonOwns before lstatSync so active daemon writes take 0 syscalls.
     if (o.daemonOwns?.(written, t)) return;
+    // w5616: dated by when the entry changed, not only by when its event arrived (macOS reports a daemon write seconds late
+    // under load): null when it is gone.
+    let changed: number | null | undefined;
     if (n) {
       try {
         const st = fs.lstatSync(written);
-        if (Math.max(st.mtimeMs, st.ctimeMs) < t - STALE_MS) return;
+        changed = Math.max(st.mtimeMs, st.ctimeMs);
       } catch {
-        // gone: a delete counts
+        changed = null; // gone: a delete counts
       }
     }
-    const grouped = RANDOM_TMP.test(n);
-    const atomicOf = n.replace(ATOMIC_TMP, "");
-    if (!grouped && atomicOf) n = atomicOf;
-    const file = path.join(dir, n);
-    // perFolder: a top entry keys as its own path, the key its contents log under, so a folder and a file in it are one
-    // line (Windows reports the folder too when a file in it is written, w5616).
-    const key = grouped ? `${dir}/.tmp*` : o.perFolder ? (dir === top ? file : dir) : `${top}/${n}`;
-    if ((said.get(key) ?? -Infinity) > t - 3600_000) return;
+    if (changed !== undefined && o.daemonOwns?.(written, t, changed)) return;
+    if (typeof changed === "number" && changed < t - STALE_MS) return;
     if (o.topCap && dir === top && !grouped) {
       const c = topNames.get(top);
       if (!c || c.since <= t - 3600_000) topNames.set(top, { since: t, names: 1 });
@@ -1639,9 +2086,13 @@ export function watchShared(
   const ws: fs.FSWatcher[] = [];
   const watchOne = (dir: string, top: string) => {
     try {
-      const w = fs.watch(dir, { persistent: false }, (_ev, name) =>
-        on(dir, top, typeof name === "string" ? name : ""),
-      );
+      const w = fs.watch(dir, { persistent: false }, (_ev, name) => {
+        if (isDeadWatchName(name)) {
+          w.close();
+          return;
+        }
+        on(dir, top, typeof name === "string" ? name : "");
+      });
       w.on("error", () => undefined);
       ws.push(w);
     } catch {
@@ -1667,4 +2118,28 @@ export function watchShared(
   return () => {
     for (const w of ws) w.close();
   };
+}
+
+/**
+ * w8594 (review 3): the bytes of the files under `dir` by their sizes, read with fs.promises so the daemon's loop keeps
+ * running (a dead slot cache is 80k to 110k files). Links are counted, never followed; an unreadable entry counts 0.
+ */
+export async function treeBytes(dir: string): Promise<number> {
+  let total = 0;
+  const stack = [dir];
+  while (stack.length) {
+    const d = stack.pop()!;
+    let es: fs.Dirent[];
+    try {
+      es = await fs.promises.readdir(d, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of es) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) stack.push(p);
+      else if (e.isFile()) total += await fs.promises.lstat(p).then((st) => st.size, () => 0);
+    }
+  }
+  return total;
 }

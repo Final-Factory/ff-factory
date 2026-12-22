@@ -1,0 +1,1 @@
+- The All projects chat on a phone: the "not running" banner sits on the chat's column, a notice's fold mark stands at its row's end on every screen, a tapped first-message suggestion no longer stays lit, and the new-project form puts each name over a full-width field (w8982).

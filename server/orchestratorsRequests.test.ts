@@ -333,6 +333,34 @@ test('w362: set_timer, list_timers, update_timer, cancel_timer are each orchestr
   assert.equal(agents.timers.list(o.personalFor(BEN).info.id).length, 1, 'still only Ben\'s own (ended) one');
 });
 
+test('w9225: set_timer and list_timers surface overlapping timers for every person across multiple projects', async (t) => {
+  // Two independent project instances (Final Factory & Wingman), each with two people (Ben & Lothsahn).
+  const proj1 = setup(t);
+  const proj2 = setup(t);
+  for (const [label, env] of [['Project 1', proj1], ['Project 2', proj2]] as const) {
+    for (const person of [BEN, LOTH]) {
+      const orch = env.chat(person);
+      const first = await env.call(orch.info, 'set_timer', {
+        title: 'FFBox desync PR scan',
+        note: 'Check FFBox for new desync PRs.',
+        schedule: { every_minutes: 240 },
+      });
+      assert.equal(first.isError, false, `${label} ${person.userId}: ${first.text}`);
+      assert.doesNotMatch(first.text, /overlaps existing timer/, 'first timer has no overlap');
+      const second = await env.call(orch.info, 'set_timer', {
+        title: 'Desync backlog watch',
+        note: 'Check FFBox desync backlog.',
+        schedule: { every_minutes: 240 },
+      });
+      assert.equal(second.isError, false, `${label} ${person.userId}: ${second.text}`);
+      assert.match(second.text, /overlaps existing timer\(s\):.*FFBox desync PR scan/, `${label} ${person.userId}: set_timer flags overlap`);
+      assert.match(second.text, /update_timer \+ cancel_timer/);
+      const listed = await env.call(orch.info, 'list_timers', {});
+      assert.match(listed.text, /Possible overlaps \(consider merging with update_timer \+ cancel_timer/, `${label} ${person.userId}: list_timers flags overlap`);
+    }
+  }
+});
+
 test('w362: a timer\'s turn carries no one\'s authority: a person-only tool refuses it', async (t) => {
   const { agents, store, dispatcher, call } = await setupOnMachine(t);
   const d = dispatcher();
@@ -565,10 +593,10 @@ test("w631: closes a person asks for in their own turn do not count toward the f
     const r = await call(ben.info, 'update_work', { id, close: 'cancelled', note: 'Lothsahn dropped it' });
     assert.equal(r.isError, false, `${id}: ${r.text}`);
   }
-  // Notes in the same turn still count: the cap holds for anything but a close.
+  // New requests in the same turn still count: the cap holds for anything but a close (and, w9350, a note or a priority).
   for (let i = 0; i < FILINGS_PER_MESSAGE; i++) assert.equal((await call(ben.info, 'request_work', { title: `New thing ${i}`, brief: 'x' })).isError, false);
   const later = [...store.work.values()].filter((w) => w.requestedBy.userId === 'ben' && w.status === 'new').map((w) => w.id);
-  assert.match((await call(ben.info, 'update_work', { id: later[0], note: 'one more detail' })).text, new RegExp(`${FILINGS_PER_MESSAGE} filings since Ben last wrote`));
+  assert.match((await call(ben.info, 'request_work', { title: 'One too many', brief: 'x' })).text, new RegExp(`${FILINGS_PER_MESSAGE} filings since Ben last wrote`));
   // A close in a harness turn (a check-in, a relayed report) counts as before.
   ben.lastFrom = 'system';
   assert.match((await call(ben.info, 'update_work', { id: later[0], close: 'done', note: 'x' })).text, new RegExp(`${FILINGS_PER_MESSAGE} filings since Ben last wrote`));
@@ -645,7 +673,7 @@ test('w1867: turns a person starts, worker reports and dispatches keep the filin
   const told = (agents as unknown as { personalBrief(r: Requester): string }).personalBrief(LOTH);
   assert.match(told, /A timer's turn is not Lothsahn's: what needs their own words still does, and it may file up to 100 times since Lothsahn wrote \(w1867\)\./);
   assert.match((agents as unknown as { personalBrief(r: Requester): string }).personalBrief(BEN), new RegExp(`it may file up to ${FILINGS_PER_MESSAGE} times since Ben wrote`));
-  assert.match(agents.orchestratorBelt(loth.info).find((x) => x.name === 'request_work')!.description, new RegExp(`At most ${FILINGS_PER_MESSAGE} filings between two messages of your person, 100 when turns your own timers started made them \\(counted with the rest\\)\\. At 100 in one turn FF Factory files a bug`));
+  assert.match(agents.orchestratorBelt(loth.info).find((x) => x.name === 'request_work')!.description, new RegExp(`At most ${FILINGS_PER_MESSAGE} filings between two messages of your person, 100 when turns your own timers started made them \\(counted with the rest\\); a note or a priority on your person's own request \\(update_work\\) is no filing, and handed-up follow-ups filed with file_follow_ups have their own 200 \\(w9350\\)\\. At 100 in one turn FF Factory files a bug`));
 });
 
 test("w1867: FF Factory files the investigation bug for any person's orchestrator at 100 filings in one turn that no timer started (Ben's, in his own turn): once, against no limit", async (t) => {
@@ -1117,9 +1145,9 @@ test('w920: a worker has portal_logs on the machine tool belt and in its brief, 
   const tool = spec.mcp?.tools.find((x) => x.name === 'portal_logs');
   assert.ok(tool, 'a worker has portal_logs');
   assert.match(tool.description, /read-only/);
-  assert.match(tool.description, /never state\.json, the vault, logins, sessions, keys/);
+  assert.match(tool.description, /Secrets are redacted before filtering; fixed allow-list only/);
   assert.match(spec.append, /mcp__machine__portal_logs/);
-  assert.match(spec.append, /Check what FF Factory itself did \(a deploy, a clean-up, a restart, a tool that behaved oddly\) with `mcp__machine__portal_logs` before you infer it/);
+  assert.match(spec.append, /Check FF Factory events .* with `mcp__machine__portal_logs` before inferring/);
   const h = machines.hooks!.handlersFor(info, m);
   assert.equal(typeof h.portal_logs, 'function');
 

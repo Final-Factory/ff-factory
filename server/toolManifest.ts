@@ -52,6 +52,7 @@ export const TOOL_MANIFEST = {
   delete_memory: { group: 'core', kinds: [D, P] },
   restore_memory: { group: 'core', kinds: [D, P] },
   ask_person: { group: 'core', kinds: [P], always: [P] },
+  other_chat_asks: { group: 'core', kinds: [P] },
   close_question: { group: 'core', kinds: [P] },
   message_person: { group: 'core', kinds: [P], always: [P] },
   // ledger
@@ -91,6 +92,7 @@ export const TOOL_MANIFEST = {
   list_sandboxes: { group: 'sandboxes', kinds: [D, P, R, O], always: [D, O] },
   create_sandbox: { group: 'sandboxes', kinds: [D, R] },
   delete_sandbox: { group: 'sandboxes', kinds: [D, R] },
+  rename_sandbox: { group: 'sandboxes', kinds: [D, R] },
   list_branches: { group: 'sandboxes', kinds: [D, P, R] },
   switch_branch: { group: 'sandboxes', kinds: [D, R, W], always: [D] },
   unity: { group: 'sandboxes', kinds: [D, R, W], always: [D] },
@@ -99,14 +101,20 @@ export const TOOL_MANIFEST = {
   // machines
   list_machines: { group: 'machines', kinds: [D, P, R, O], always: [D, P, O] },
   system_status: { group: 'machines', kinds: [D, P, R, O], always: [D, P, O] },
+  // w8737: an owner's orchestrator clears a token-out mark (w1745) after a plan limit reset
+  clear_token_mark: { group: 'machines', kinds: [P] },
   add_machine: { group: 'machines', kinds: [D, R] },
   set_machine_label: { group: 'machines', kinds: [D, R] },
   hold_machine: { group: 'machines', kinds: [D] },
+  machine_settings: { group: 'machines', kinds: [D, P] },
+  ci_runners: { group: 'machines', kinds: [D, P] },
   machine_daemon: { group: 'machines', kinds: [D, R] },
   convert_machine: { group: 'machines', kinds: [D, R] },
   relocate_machines: { group: 'machines', kinds: [D, R] },
   // w5929: a worker on a disk clean-up request runs it on its own machine only (Agents.workerCleanup).
   machine_cleanup: { group: 'machines', kinds: [D, R, W] },
+  // w8518: a worker on a Windows install has its own daemon run prompt-rules --remove-gone (Agents.workerRemoveGone).
+  firewall_remove_gone: { group: 'machines', kinds: [W] },
   cleanup_log: { group: 'machines', kinds: [D, R] },
   // w8091: read only, the daemon's kept disk breakdown.
   disk_usage: { group: 'machines', kinds: [D, P, R, O], always: [O] },
@@ -126,6 +134,7 @@ export const TOOL_MANIFEST = {
   set_heartbeat: { group: 'timers', kinds: [P, R] },
   // w1717: whose Claude pool a person's work runs on (AppSettings.pool), like the Settings menu's.
   set_pool: { group: 'admin', kinds: [P, R] },
+  set_default_model: { group: 'admin', kinds: [P, R] },
   cancel_wake: { group: 'timers', kinds: [W] },
   blocked_on: { group: 'timers', kinds: [W] },
   // w1945: a check on several computers at once, and its legs talking to each other.
@@ -156,6 +165,9 @@ export const TOOL_MANIFEST = {
   // admin
   set_app_config: { group: 'admin', kinds: [D, P, R] },
   set_ffbox_config: { group: 'admin', kinds: [D, P] },
+  portal_action: { group: 'admin', kinds: [P] },
+  ask_project: { group: 'admin', kinds: [P] },
+  route_to_project: { group: 'admin', kinds: [P] },
   request_app_update: { group: 'admin', kinds: [D, R] },
   republish_public: { group: 'admin', kinds: [D, R] },
   // standing

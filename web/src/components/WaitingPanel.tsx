@@ -18,6 +18,7 @@ import { DelegationActions } from './StandingPanel';
 import { PermissionCard } from './Transcript';
 import { AskWaitCard, WaitCard } from './WaitingTab';
 import { Icon } from './ui';
+import { NothingWaits } from './NothingWaits';
 
 type Card = Exclude<OnYouItem, { kind: 'permission' }>;
 type Answered = Record<string, AnsweredCard>;
@@ -76,15 +77,20 @@ function rowWords(app: AppState, it: Card): { question: string; chips: string[];
     }
     case 'wait': {
       const { w, ask } = it.item;
-      // w6925: a question's own card of several shows its own question.
-      const one = it.part ? (w.needsYou?.asks?.length ? w.needsYou.asks : w.question?.asks)?.[it.part.index] : undefined;
+      // w6925 + w9238: always show the actual structured question when one exists (both multi-card parts and single-question cards),
+      // never a summary `what` or worker status line in its place.
+      const asks = w.needsYou && !w.needsYou.answered && w.needsYou.asks?.length ? w.needsYou.asks : w.question?.asks;
+      const openIdx = it.part
+        ? it.part.index
+        : asks?.findIndex((_, i) => !(w.needsYou?.answeredAsks ?? []).includes(i));
+      const one = openIdx !== undefined && openIdx >= 0 ? asks?.[openIdx] : undefined;
       const q = one ? splitMedia(one.question).text : w.needsYou && !w.needsYou.answered ? w.needsYou.question : w.question?.text ?? w.flag?.text ?? it.item.text;
-      const chips = [ask === 'approve' ? 'Approve or decline' : '', it.part ? `Question ${it.part.index + 1} of ${it.part.of}` : '', it.holds ? 'A worker waits' : ''].filter(Boolean);
+      const chips = [ask === 'approve' ? 'Approve or decline' : '', it.part ? `Question ${it.part.index + 1} of ${it.part.of}` : '', it.holds ? 'A worker waits on this' : ''].filter(Boolean);
       return { question: ask === 'approve' ? `${w.title}` : q, chips, about: `${w.id} · ${clip(w.title, 60)}` };
     }
     case 'ask': {
       const { a, w } = it.item;
-      return { question: a.ask.question, chips: it.holds ? ['A worker waits'] : [], about: w ? `${w.id} · ${clip(w.title, 60)}` : 'your orchestrator' };
+      return { question: a.ask.question, chips: it.holds ? ['A worker waits on this'] : [], about: w ? `${w.id} · ${clip(w.title, 60)}` : 'your orchestrator' };
     }
   }
 }
@@ -160,11 +166,23 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
   }, [answered, cards, now]);
   const scroll = useKeepScroll(page ? 'waiting-page' : 'waiting-panel');
   const root = useRef<HTMLDivElement | null>(null);
-  // A row clicked elsewhere (the sidebar's Needs you) brings its card into view.
+  // A row clicked elsewhere (the sidebar's Needs you, a notice's Answer) brings its card into view, and marks it: a card
+  // already open and in view showed nothing for the press (w9956, a fresh critic).
+  const asks = useStore((s) => s.waitOpenN);
   useEffect(() => {
     if (!wanted) return;
-    root.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(wanted)}"]`)?.scrollIntoView({ block: 'nearest' });
-  }, [wanted]);
+    const el = root.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(wanted)}"]`);
+    if (!el) return;
+    // On the phone's page, at the top: "nearest" left it half under the fold (a critic).
+    el.scrollIntoView({ block: page ? 'start' : 'nearest' });
+    // The ring on the card itself, so it follows the card's rounded corners (a critic: square on a round card).
+    const card = (el.firstElementChild as HTMLElement | null) ?? el;
+    card.classList.remove('flash');
+    void card.offsetWidth;
+    card.classList.add('flash');
+    const t = setTimeout(() => card.classList.remove('flash'), 1600);
+    return () => clearTimeout(t);
+  }, [wanted, asks, page]);
   const byId = new Map(app.sessions.map((s) => [s.id, s]));
   const total = list.items.length;
   return (
@@ -241,7 +259,7 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
                 );
               const words = rowWords(app, it);
               return (
-                <button key={it.key} className="wp-row" data-key={it.key} data-testid={`wp-row-${it.key}`} onClick={() => openWait(it.key)}>
+                <button key={it.key} className={`wp-row${it.holds ? ' wp-row-holding' : ''}`} data-key={it.key} data-testid={`wp-row-${it.key}`} onClick={() => openWait(it.key)}>
                   <span className="wp-row-body">
                     <span className="wp-row-q">{words.question}</span>
                     <span className="wp-row-meta small">
@@ -262,13 +280,7 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
           </section>
         )}
         {total === 0 && (
-          <div className="wp-empty" data-testid="wp-empty">
-            <div className="wp-empty-icon">
-              <Icon name="check" size={22} />
-            </div>
-            <strong>Nothing waits on you</strong>
-            <p className="dim small">Questions, approvals and permission prompts land here the moment an agent asks.</p>
-          </div>
+          <NothingWaits testId="wp-empty" />
         )}
         {list.others.length > 0 && (
           <section className="wp-sec" data-testid="wp-others">

@@ -57,7 +57,7 @@ test('w643: the migration runs once, blocks what its notes name, and writes the 
   assert.match(table, /\| w641 \| Request w641 \| queued \| Queued \(the dispatcher queued it for capacity\) \| blocked \| Blocked on a portal deploy \(held for the next portal deploy/);
   assert.match(table, /\| w642 \| Request w642 \| queued \| Queued \(the dispatcher queued it for capacity\) \| queued \| Queued \(queued for capacity\) \|/);
   assert.match(table, /\| w650 \| Request w650 \| new \| Waiting on input on a reviewer \(an intake request waiting for a reviewer to approve or decline it\) \| new \| Waiting on input on a reviewer/);
-  assert.match(table, /\| w651 \| Request w651 \| new \| Queued \(waiting for the dispatcher to decide it\) \| new \| Working \(the dispatcher has it to decide/);
+  assert.match(table, /\| w651 \| Request w651 \| new \| Queued \(waiting for the dispatcher to decide it\) \| new \| Queued \(waiting for the dispatcher to decide it/, 'w9482: Queued again, for the dispatcher');
   assert.match(table, /\| w633 \| Request w633 \| active \| Waiting \(k1 between turns: check-in [^|]*\) \| active \| Working \(k1 between turns/);
   assert.doesNotMatch(table, /w600/, 'closed ones are not in it');
   assert.match(told[0], /^\[ledger\] The ledger's states changed \(w643\).*Blocked from your own queue notes: w634, w641/s);

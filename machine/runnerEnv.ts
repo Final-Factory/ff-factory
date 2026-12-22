@@ -109,9 +109,19 @@ export function runnerEnvTempDir(root: string, workerRoot: string | undefined, p
   return platform === 'win32' ? out.replace(/\//g, '\\') : out;
 }
 
-/** The environment a runner gets: Windows' .NET and tools read TMP and TEMP, macOS's TMPDIR. */
+/**
+ * w9116: how long a listener waits for a new Runner.Worker to take its job message (runner 2.338.2 JobDispatcher.cs: 30 s
+ * by default, GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT clamped to 30..300). Past it the listener kills the worker and tells
+ * GitHub nothing ("not finish the job request since the job haven't run on worker at all"), so the job fails when its
+ * 10-minute lock lapses, with no steps and a BlobNotFound log. Measured on BEAST's ffu-beast-2: 47 such kills from
+ * 2026-11-23 to 12-13 (Runner_*.log "Job request message sending for job ... been cancelled, kill running worker"), the
+ * worker's own log stopping after 4 HostContext lines while the loaded machine took 6 s to start the process.
+ */
+export const CHANNEL_TIMEOUT_S = '300';
+
+/** The environment a runner gets: Windows' .NET and tools read TMP and TEMP, macOS's TMPDIR; every one the channel timeout. */
 export function wantedEnv(tmp: string, platform: EnvPlatform): [string, string][] {
-  const tail: [string, string][] = [['DOTNET_EnableDiagnostics', '0']];
+  const tail: [string, string][] = [['DOTNET_EnableDiagnostics', '0'], ['GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT', CHANNEL_TIMEOUT_S]];
   return platform === 'win32' ? [['TEMP', tmp], ['TMP', tmp], ['TMPDIR', tmp], ...tail] : [['TMPDIR', tmp], ...tail];
 }
 
@@ -961,9 +971,13 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       configure: async (r, want) => {
         const plist = r.plist!;
         keepOriginal(workerRoot!, r.name, plist, '.plist');
-        const j = (await readPlist(plist)) as { EnvironmentVariables?: unknown };
+        const j = (await readPlist(plist)) as { EnvironmentVariables?: unknown; KeepAlive?: unknown };
         if (!j.EnvironmentVariables || typeof j.EnvironmentVariables !== 'object') await o.exec('plutil', ['-insert', 'EnvironmentVariables', '-xml', '<dict/>', plist]);
         for (const [k, v] of want) await o.exec('plutil', ['-replace', `EnvironmentVariables.${k}`, '-string', v, plist]);
+        // w9597: ensure launchd restarts the runner listener on exit (keep any existing KeepAlive dictionary as-is)
+        if (j.KeepAlive !== true && !(j.KeepAlive && typeof j.KeepAlive === 'object')) {
+          await o.exec('plutil', ['-replace', 'KeepAlive', '-bool', 'true', plist]);
+        }
       },
       current: async (r, _pid, want) => {
         const env = launchctlEnv(await o.exec('launchctl', ['print', job(r)]).catch(() => undefined));

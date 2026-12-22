@@ -36,7 +36,12 @@ const anon = ['-c', 'credential.helper=', '-c', 'credential.interactive=never'];
  * not the runner's network, so a leg that reaches GitHub is run again, up to twice after a short pause, when and only when
  * git says it never connected. Every other failure (a refusal, a missing ref, a fence error) stays fatal on its first try.
  */
-const connectFailure = (text: string) => /Failed to connect to|Couldn't connect to server|Could not connect to server|Could not resolve host/i.test(text);
+/**
+ * w8416: GitHub also refuses anonymous git for a moment now and then: on run 47572124893 (macos-latest, 2026-12-05 21:37Z)
+ * three clones of public repos in the same second got "fatal: unable to get password from user / fatal: expected flush after
+ * ref listing", an auth prompt for a repo that needs none. That answer is retried too; a plain 403 or "not found" stays fatal.
+ */
+const connectFailure = (text: string) => /Failed to connect to|Couldn't connect to server|Could not connect to server|Could not resolve host|expected flush after ref listing/i.test(text);
 const RETRY_PAUSES_MS = [5_000, 15_000];
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -73,6 +78,8 @@ test('w6141: only a connect failure is retried, at most twice; every other failu
     // Linux's newer curl (measured on biscuit, git clone https://127.0.0.1:9/x.git):
     "fatal: unable to access 'https://127.0.0.1:9/x.git/': Failed to connect to 127.0.0.1 port 9 after 0 ms: Could not connect to server",
     'Could not connect to server',
+    // GitHub refusing anonymous git for a moment (w8416, run 47572124893):
+    'fatal: unable to get password from user\nfatal: expected flush after ref listing',
   ]) assert.equal(connectFailure(t), true, t);
   for (const t of [
     "fatal: Remote branch nope not found in upstream origin",
@@ -172,7 +179,11 @@ test('w5573: worker.ts tools clones, then fast-forwards, the tools checkout and 
     const lines: string[] = [];
     for (const leg of ['clone', 'fetch']) {
       lines.length = 0;
-      const code = await publishAgentTools(root, d);
+      // w8416: retried as the other legs are, when and only when GitHub was not reached (connectFailure).
+      const { code } = await retryExec(async () => {
+        lines.length = 0;
+        return { code: await publishAgentTools(root, d), stderr: lines.join('\n') };
+      });
       assert.equal(code, 0, `${leg}: ${lines.join('\n')}`);
       assert.ok(fs.existsSync(path.join(toolsCheckout(root), 'registerAgents.sh')), `${leg}: the tools checkout is there`);
     }

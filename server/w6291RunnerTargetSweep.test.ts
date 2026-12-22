@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
-import { INSTALL_LEFTOVER_DEFAULTS, anyBusyNow, installLeftoverSettings, linkOnPath, planInstallLeftovers, runnerBusyNow, runnerTargetLinksNow, type InstallLeftoverSettings, type ProcLite } from './installLeftovers.ts';
+import { INSTALL_LEFTOVER_DEFAULTS, anyBusyNow, installLeftoverSettings, linkOnPath, planInstallLeftovers, runnerBusyNow, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, isRunnerCargoTarget, type InstallLeftoverSettings, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
 import { sweptUnits, unitKeyOf } from './cargoGraphSweep.ts';
 
@@ -74,6 +74,7 @@ function quiet(target: string, ageH: number) {
 
 interface Opts {
   low?: boolean;
+  critical?: boolean;
   procs?: ProcLite[];
   settings?: Partial<InstallLeftoverSettings>;
   warnFile?: string;
@@ -92,6 +93,7 @@ async function plan(root: string, o: Opts = {}) {
     now: NOW,
     localWork: async () => false,
     low: o.low,
+    ...(o.critical ? { critical: true } : {}),
     heldMinBytes: 0,
     alive: () => true,
     runnerLog: o.runnerLog ?? (() => idleLog(NOW - HOUR)),
@@ -105,11 +107,11 @@ const hashesOf = (paths: string[]) => [...new Set(paths.map((p) => /-([0-9a-f]{1
 const WARN = { runnerTargetMode: 'warn' as const };
 const H = { serde: '0000000000000001', glam: '0000000000000002', simNow: '0000000000000003', simOld: '0000000000000004' };
 
-test('w6291: the default is off: nothing is planned or listed for a runner target', async (t) => {
+test('w6291: the default is on (w9594); off plans and lists nothing for a runner target', async (t) => {
   const root = install(t);
   world(root);
-  assert.equal(INSTALL_LEFTOVER_DEFAULTS.runnerTargetMode, 'off');
-  const p = await plan(root);
+  assert.equal(INSTALL_LEFTOVER_DEFAULTS.runnerTargetMode, 'on');
+  const p = await plan(root, { settings: { runnerTargetMode: 'off' } });
   assert.deepEqual(p.items.map((i) => i.rule), []);
   assert.deepEqual(warnLines(root, p), []);
 });
@@ -233,13 +235,13 @@ test('w6291: mode off does nothing, and writes nothing', async (t) => {
   assert.ok(!fs.existsSync(warnFile));
 });
 
-test('w6291: a low pass keeps today\'s rule: the whole job folder after the settle time, no ffu-runner-target item', async (t) => {
+test('w6291/w8507: a critical low pass keeps today\'s rule: the whole job folder after the settle time, no ffu-runner-target item', async (t) => {
   const root = install(t);
   world(root);
   const warnFile = path.join(root, 'daemon', 'ffu-runner-sweep-warn.json');
   ageAll(path.join(runnerOf(root), '_work', 'ffu'), 2);
   for (const mode of ['warn', 'on'] as const) {
-    const p = await plan(root, { low: true, settings: { runnerTargetMode: mode, runnerTargetCapGB: 0.00001 }, warnFile });
+    const p = await plan(root, { low: true, critical: true, settings: { runnerTargetMode: mode, runnerTargetCapGB: 0.00001 }, warnFile });
     assert.deepEqual(p.items.filter((i) => /^ffu-runner/.test(i.rule)).map((i) => `${i.rule} ${rel(root, i.path)}`), ['ffu-runner-work ffu-runners/r1/_work/ffu'], mode);
     assert.equal(targetItems(p).length, 0);
     assert.equal(warnLines(root, p).length, 0);
@@ -365,10 +367,10 @@ test('w6291: a unit key drops the lib prefix and the extension; a superseded obj
 
 test('w6291: the settings parse: only off, warn and on are modes; hours and cap are held to their ranges', () => {
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  assert.deepEqual([d.runnerTargetMode, d.runnerTargetKeepHours, d.runnerTargetCapGB], ['off', 48, 24]);
-  assert.equal(installLeftoverSettings({}).runnerTargetMode, 'off');
-  assert.equal(installLeftoverSettings(undefined).runnerTargetMode, 'off');
-  for (const bad of ['enforce', 'ON', '', 1, true, null, {}]) assert.equal(installLeftoverSettings({ runnerTargetMode: bad }).runnerTargetMode, 'off', String(bad));
+  assert.deepEqual([d.runnerTargetMode, d.runnerTargetKeepHours, d.runnerTargetCapGB], ['on', 48, 24]);
+  assert.equal(installLeftoverSettings({}).runnerTargetMode, 'on');
+  assert.equal(installLeftoverSettings(undefined).runnerTargetMode, 'on');
+  for (const bad of ['enforce', 'ON', '', 1, true, null, {}]) assert.equal(installLeftoverSettings({ runnerTargetMode: bad }).runnerTargetMode, 'on', String(bad));
   for (const ok of ['off', 'warn', 'on'] as const) assert.equal(installLeftoverSettings({ runnerTargetMode: ok }).runnerTargetMode, ok);
   assert.equal(installLeftoverSettings({ runnerTargetKeepHours: 0 }).runnerTargetKeepHours, 0);
   assert.equal(installLeftoverSettings({ runnerTargetKeepHours: 24 * 365 }).runnerTargetKeepHours, 24 * 365);
@@ -441,6 +443,9 @@ test('w6291 (review w6301): a junction made between the plan and the removal kee
   assert.ok(fs.existsSync(path.join(out, 'deps', `libglam-${H.glam}.rlib`)), 'the stale unit outside, behind the junction, stays');
   // The whole-target form is walked too.
   assert.match((await runnerTargetLinksNow(root)({ rule: 'ffu-runner-target', path: w.target })) ?? '', /link or junction/);
+  // w8623: an ffu slot's target item is checked the same way, whole or by members.
+  assert.match((await runnerTargetLinksNow(root)({ rule: 'ffu-slot-target', path: w.target })) ?? '', /link or junction/);
+  assert.match((await runnerTargetLinksNow(root)({ rule: 'ffu-slot-target', path: w.target, members: [path.join(w.target, 'debug', 'deps')] })) ?? '', /link or junction is in the target/);
   // Other rules pass this check untouched.
   assert.equal(await runnerTargetLinksNow(root)({ rule: 'ffu-runner-work', path: w.target }), undefined);
 });
@@ -452,4 +457,115 @@ test('w6291 (review w6301): the warn file is written whole through a rename, and
   await plan(root, { warnFile, settings: WARN });
   assert.ok(JSON.parse(fs.readFileSync(warnFile, 'utf8')).targets);
   assert.deepEqual(fs.readdirSync(path.dirname(warnFile)), ['ffu-runner-sweep-warn.json']);
+});
+
+test('w8623 (review of #2045): a link inside the item that stays inside it passes (sdl3-sys out/lib/libSDL3.dylib); one leading out of the item refuses', async (t) => {
+  const root = install(t);
+  const w = world(root);
+  const lib = path.join(w.target, 'debug', 'build', 'sdl3-sys-1', 'out', 'lib');
+  fs.mkdirSync(lib, { recursive: true });
+  fs.writeFileSync(path.join(lib, 'libSDL3.0.dylib'), 'x');
+  fs.symlinkSync('libSDL3.0.dylib', path.join(lib, 'libSDL3.dylib'));
+  const check = runnerTargetLinksNow(root);
+  assert.equal(await check({ rule: 'ffu-slot-target', path: w.target }), undefined, 'whole: an internal link passes');
+  const run = path.join(w.target, 'debug', 'build', 'sdl3-sys-1');
+  assert.equal(await check({ rule: 'ffu-slot-target', path: w.target, members: [run] }), undefined, 'member: an internal link passes');
+  // a member whose link leads elsewhere in the target (outside the member) refuses: rm of the member keeps what it points at,
+  // but the walk cannot tell that from a junction, so it keeps the item
+  const other = path.join(w.target, 'debug', 'build', 'other-2');
+  fs.mkdirSync(other, { recursive: true });
+  fs.symlinkSync(path.join(w.target, 'debug', 'deps'), path.join(other, 'deps-link'));
+  assert.match((await check({ rule: 'ffu-slot-target', path: w.target, members: [other] })) ?? '', /link or junction is in the target/);
+  if (process.platform !== 'win32') {
+    const dangling = path.join(w.target, 'debug', 'build', 'dangle-3');
+    fs.mkdirSync(dangling, { recursive: true });
+    fs.symlinkSync('missing.dylib', path.join(dangling, 'x.dylib'));
+    assert.equal(await check({ rule: 'ffu-slot-target', path: w.target, members: [dangling] }), undefined, 'a dangling link passes off Windows');
+  }
+});
+
+test('w8741: daemon.json runnerTargetMode reaches the plan through runnerFirstSettings: warn lists, on and unset (w9594) plan, off (the way back) does nothing', async (t) => {
+  for (const [cfg, items, lines] of [[{}, 1, 0], [{ runnerTargetMode: 'off' }, 0, 0], [{ runnerTargetMode: 'warn' }, 0, 1], [{ runnerTargetMode: 'on' }, 1, 0], [{ runnerTargetMode: 'enforce' }, 1, 0]] as const) {
+    const root = install(t);
+    world(root);
+    const p = await plan(root, { settings: runnerFirstSettings(cfg) });
+    assert.equal(targetItems(p).length, items, `${JSON.stringify(cfg)}: items`);
+    assert.equal(warnLines(root, p).length, lines, `${JSON.stringify(cfg)}: warn lines`);
+  }
+  assert.equal(runnerFirstSettings({ runnerTargetMode: 'warn', runnerFirstMode: 'off' }).runnerFirstMode, 'off', 'the other keys still pass');
+});
+
+test('w8741: the daemon start line says runnerTargetMode and where it came from', () => {
+  assert.equal(runnerTargetModeLine({}), "idle FFU runners' cargo targets between jobs (stale units, then the runner cap): on (the default) (w6291, w8741); a low pass's prune of a target without CACHEDIR.TAG goes by it too (w8825)");
+  assert.match(runnerTargetModeLine({ runnerTargetMode: 'warn' }), /: warn \(daemon\.json runnerTargetMode\) \(w6291, w8741\); a low pass/);
+  assert.match(runnerTargetModeLine({ runnerTargetMode: 'on' }), /: on \(daemon\.json runnerTargetMode\)/);
+  assert.match(runnerTargetModeLine({ runnerTargetMode: 'yes' }), /: on \(daemon\.json runnerTargetMode "yes" is not "on", "warn" or "off"\)/);
+});
+
+test('w8741: a runner target without CACHEDIR.TAG (keep_target.sh made target/ after a cargo clean) counts by cargo\'s .rustc_info.json between jobs', async (t) => {
+  const root = install(t);
+  const w = world(root);
+  fs.rmSync(path.join(w.target, 'CACHEDIR.TAG'));
+  assert.deepEqual(warnLines(root, await plan(root, { settings: WARN })), [], 'no tag and no .rustc_info.json: not a cargo target');
+  fs.writeFileSync(path.join(w.target, '.rustc_info.json'), '{"rustc_fingerprint":1,"outputs":{}}');
+  assert.equal(isRunnerCargoTarget(w.target), true);
+  assert.deepEqual(warnLines(root, await plan(root, { settings: WARN })).map((l) => l.path), [TARGET], 'warn lists it');
+  assert.equal(targetItems(await plan(root, { settings: { runnerTargetMode: 'on' } })).length, 1, 'on plans it');
+  const notFile = path.join(root, 'x', 'target');
+  fs.mkdirSync(path.join(notFile, '.rustc_info.json'), { recursive: true });
+  assert.equal(isRunnerCargoTarget(notFile), false, 'a folder named .rustc_info.json is no mark');
+  assert.equal(isRunnerCargoTarget(path.join(root, 'missing')), false);
+});
+
+test('w8825: the low prune (w8507) takes a runner target known only by .rustc_info.json by runnerTargetMode: off skips it, warn lists it, on takes it; a tagged one as before, whatever the mode', async (t) => {
+  const root = install(t);
+  const w = world(root);
+  const lowWarn = (p: { listed: { path: string; why: string }[] }) => p.listed.filter((l) => /^warn-only \(runnerTargetMode warn, w8825\): the low prune would take /.test(l.why)).map((l) => rel(root, l.path));
+  for (const mode of ['off', 'warn', 'on'] as const) {
+    assert.equal(targetItems(await plan(root, { low: true, settings: { runnerTargetMode: mode } })).length, 1, `tagged, ${mode}: the low prune plans it as before w8825`);
+  }
+  fs.rmSync(path.join(w.target, 'CACHEDIR.TAG'));
+  fs.writeFileSync(path.join(w.target, '.rustc_info.json'), '{"rustc_fingerprint":1,"outputs":{}}');
+  const unset = await plan(root, { low: true });
+  assert.equal(targetItems(unset).length, 1, 'unset (on, w9594): takes its stale units');
+  assert.deepEqual(lowWarn(unset), []);
+  const off = await plan(root, { low: true, settings: { runnerTargetMode: 'off' } });
+  assert.equal(targetItems(off).length, 0, 'off is the way back');
+  assert.deepEqual(lowWarn(off), []);
+  const warn = await plan(root, { low: true, settings: WARN });
+  assert.equal(targetItems(warn).length, 0, 'warn removes nothing');
+  assert.deepEqual(lowWarn(warn), [TARGET], 'warn lists what the low prune would take');
+  assert.deepEqual(warnLines(root, warn), [], 'and not as the between-jobs rule');
+  const on = targetItems(await plan(root, { low: true, settings: { runnerTargetMode: 'on' } }));
+  assert.equal(on.length, 1, 'on takes its stale units');
+  assert.ok(on[0]!.members?.length, 'as members, never the whole target under the cap');
+  assert.equal(targetItems(await plan(root, { low: true, critical: true, settings: { runnerTargetMode: 'on' } })).length, 0, 'a critical pass does not prune: the whole-job-folder rule is its own (w8507)');
+});
+
+test('w8825: an untagged runner target in a low pass: a runner running a job is never planned or listed, and the low first step (scope ffu-slots) follows runnerTargetMode too', async (t) => {
+  const root = install(t);
+  const w = world(root);
+  fs.rmSync(path.join(w.target, 'CACHEDIR.TAG'));
+  fs.writeFileSync(path.join(w.target, '.rustc_info.json'), '{"rustc_fingerprint":1,"outputs":{}}');
+  const lowWarn = (p: { listed: { path: string; why: string }[] }) => p.listed.filter((l) => l.why.startsWith('warn-only (runnerTargetMode warn, w8825)'));
+  for (const mode of ['warn', 'on'] as const) {
+    const busy = await plan(root, { low: true, settings: { runnerTargetMode: mode }, procs: [listener(root, 'r1', 100), worker(root, 'r1', 101, 100)] });
+    assert.equal(targetItems(busy).length, 0, `${mode}: a Runner.Worker runs, nothing planned`);
+    assert.equal(lowWarn(busy).length, 0, `${mode}: a Runner.Worker runs, nothing listed`);
+  }
+  const guard: CleanupGuard = { keep: [path.join(root, 'sandboxes'), path.join(root, 'repo')], inUse: [], home: path.join(root, 'home') };
+  const first = (settings: Partial<InstallLeftoverSettings>) =>
+    planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard, procs: [listener(root, 'r1', 100)], settings: { ...installLeftoverSettings({}), ...settings }, now: NOW, localWork: async () => false, low: true, scope: 'ffu-slots', alive: () => true, runnerLog: () => idleLog(NOW - HOUR) });
+  for (const firstMode of ['warn', 'on'] as const) {
+    const off = await first({ runnerFirstMode: firstMode, runnerTargetMode: 'off' });
+    assert.equal(targetItems(off).length, 0, `first step ${firstMode}, off: skipped`);
+    assert.equal(lowWarn(off).length, 0);
+    const warn = await first({ runnerFirstMode: firstMode, runnerTargetMode: 'warn' });
+    assert.equal(targetItems(warn).length, 0, `first step ${firstMode}, warn: nothing planned`);
+    assert.equal(lowWarn(warn).length, 1, `first step ${firstMode}, warn: listed`);
+  }
+  assert.equal(targetItems(await first({ runnerFirstMode: 'on', runnerTargetMode: 'on' })).length, 1, 'first step on, on: planned');
+  const both = await first({ runnerFirstMode: 'warn', runnerTargetMode: 'on' });
+  assert.equal(targetItems(both).length, 0, 'first step warn, on: the first step still only lists');
+  assert.equal(both.listed.filter((l) => l.why.startsWith('warn-only (runnerFirstMode warn, w8507)')).length, 1);
 });

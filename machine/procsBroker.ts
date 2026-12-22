@@ -26,6 +26,7 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { ensureOwnDir } from "./ownDir.ts";
 
 export type ProcsOp = "procs" | "env" | "inspect" | "census";
 /** Who asks (w5558): the worker's session (FF_SESSION_ID) and the asking process. */
@@ -146,7 +147,10 @@ export class ProcsBroker {
     this.busy = true;
     try {
       if (!this.made) {
-        fs.mkdirSync(this.d.dir, { recursive: true });
+        // Review w9115 (w5616): a link a slot planted at the mailbox is replaced, never followed: its peers' asks and
+        // the answers would be in a folder it holds.
+        fs.mkdirSync(path.dirname(this.d.dir), { recursive: true });
+        ensureOwnDir(this.d.dir);
         this.made = true;
       }
       const now = (this.d.now ?? Date.now)();

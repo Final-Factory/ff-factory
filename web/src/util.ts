@@ -1,16 +1,17 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { agentState, type AgentState, type WaitKind } from '../../shared/agentState.ts';
 import { PAUSED_STATE, unavailableAs } from '../../shared/availability.ts';
+import { portalHash, portalViewOf } from '../../shared/ledgerScope.ts';
 import { ledgerGlance, workLiveAll, type WorkLive } from '../../shared/workState.ts';
 import { agentQueueAll, agentQueueFacts, queueWaitsAll, type AgentQueue, type QueueWait } from '../../shared/queueWaits.ts';
 import type { AppState, BenchLock, AppVersion, CompactionTrigger, ImageInput, Machine, MachineSandbox, MaxSummary, PermissionMode, PersonPlayReport, Provider, Sandbox, SessionInfo, WorkItem, WorkStatus, SessionStatus, UnityState, SandboxStatus, StandingAgent, StandingRunOutcome, StandingTrigger } from '../../shared/types';
-import { displayName, isUnused } from '../../shared/labels';
+import { computerName, displayName, isUnused } from '../../shared/labels';
 import { questionFor } from '../../shared/types';
 import { playGlance } from '../../shared/personPlay';
 import { updaterHealth } from '../../shared/updaterHealth';
 import { devRequestsHealth } from '../../shared/devRequestsHealth';
 
-export { displayName, isUnused };
+export { computerName, displayName, isUnused };
 
 // ---------- formatting ----------
 
@@ -313,8 +314,7 @@ export function workTone(s: WorkStatus): Tone {
 
 export const isOpenWork = (w: Pick<WorkItem, 'status'>) => w.status === 'new' || w.status === 'question' || w.status === 'queued' || w.status === 'blocked' || w.status === 'active';
 
-/** Whose orchestrator a session is (a person's own), or undefined for the dispatcher and every other session. */
-export const chatOwner = (s: SessionInfo | undefined) => (s?.kind === 'orchestrator' && s.orchestratorRole === 'personal' ? s.requestedBy : undefined);
+export { chatOwner, otherChats } from './chatRows.ts';
 
 /**
  * What each open or stalled request is doing now (shared/workState.ts, w418), from the page's own sessions: it follows them
@@ -345,6 +345,8 @@ export function useWorkLive(app: AppState, work: readonly WorkItem[], now: numbe
     const holds = app.buildHolds;
     return workLiveAll(work, {
       session: (id) => byId.get(id),
+      // w9032: one spelling of each person, as the server writes them.
+      ...(app.owners ? { people: app.owners } : {}),
       ...(app.room ? { room: app.room } : {}),
       ...(app.agentRoom ? { agentRoom: app.agentRoom } : {}),
       ...(app.heldRoom ? { heldRoom: app.heldRoom } : {}),
@@ -358,7 +360,7 @@ export function useWorkLive(app: AppState, work: readonly WorkItem[], now: numbe
       queueWaits: waits,
       now,
     });
-  }, [app.sessions, app.room, app.agentRoom, app.heldRoom, app.reservedRoom, app.roomFit, app.roomSince, app.roomSlots, app.buildHolds, app.machines, locks, waits, work, now]);
+  }, [app.sessions, app.owners, app.room, app.agentRoom, app.heldRoom, app.reservedRoom, app.roomFit, app.roomSince, app.roomSlots, app.buildHolds, app.machines, locks, waits, work, now]);
 }
 
 /**
@@ -454,7 +456,7 @@ export function machineGlance(m: Machine, sessions: SessionInfo[], now: number, 
   if (m.pause?.paused) return { tone: 'amber', label: PAUSED_STATE, detail: m.pause.detail, attention };
   // A person plays Final Factory there (w1894): its agents yield and it takes no new work until the grace after the game.
   if (play) return { tone: 'amber', label: 'Playing', detail: playGlance(play), attention };
-  const g = agentsGlance(displayName(m), sessions, attention, undefined, false);
+  const g = agentsGlance(computerName(m), sessions, attention, undefined, false);
   return g.label === 'Idle' || g.label === 'No agents' ? { ...g, tone: 'green', label: 'Online' } : g;
 }
 
@@ -494,7 +496,7 @@ export function standingGlance(a: StandingAgent, pendingDelegations: number, now
   if (pendingDelegations) return { tone: 'amber', label: 'Needs you', detail: `${pendingDelegations} request${pendingDelegations === 1 ? '' : 's'}`, attention };
   if (a.state === 'running') return { tone: 'blue', label: 'Running', attention };
   // Its run waits (w643): for its machine, offline (Blocked), or for a free agent slot (Queued).
-  if (a.state === 'waiting') return /^blocked/.test(a.stateDetail ?? '') ? { tone: 'violet', label: 'Blocked on its machine', detail: a.stateDetail, attention } : { tone: 'grey', label: 'Queued for a slot', attention };
+  if (a.state === 'waiting') return /^blocked/.test(a.stateDetail ?? '') ? { tone: 'violet', label: 'Blocked on its computer', detail: a.stateDetail, attention } : { tone: 'grey', label: 'Queued for a slot', attention };
   const last = lastRun(a);
   if (last && (last.outcome === 'error' || last.outcome === 'budget' || last.outcome === 'timeout')) {
     return { tone: 'red', label: outcomeLabel[last.outcome], detail: a.state === 'paused' ? 'paused' : undefined, attention };
@@ -516,6 +518,18 @@ export function fmtDivider(iso: string, now: number): string {
   return `${d.toLocaleDateString([], { day: 'numeric', month: 'short' })}, ${time}`;
 }
 
+/** The day alone, for a chat whose lines carry their own times (the All projects chat, w8938): "Today", "Yesterday", "Wednesday", "9 Dec". */
+export function fmtDay(iso: string, now: number): string {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((day(new Date(now)) - day(d)) / 86_400_000);
+  if (days === 0) return 'Today';
+  if (days === 1) return 'Yesterday';
+  if (days > 1 && days < 7) return d.toLocaleDateString([], { weekday: 'long' });
+  return d.toLocaleDateString([], { day: 'numeric', month: 'short', ...(d.getFullYear() === new Date(now).getFullYear() ? {} : { year: 'numeric' }) });
+}
+
 export const PERMISSION_MODES: { value: PermissionMode; label: string; hint: string }[] = [
   { value: 'default', label: 'Ask', hint: 'Ask before risky tools' },
   { value: 'acceptEdits', label: 'Accept edits', hint: 'Auto-approve file edits' },
@@ -531,7 +545,7 @@ export type Route =
   /** Someone else's own orchestrator, read only (docs/orchestrators.md). */
   | { view: 'chat'; userId: string }
   /** The dispatcher: its requests (the ledger), one request (a work id), or its conversation. */
-  | { view: 'dispatcher'; tab?: string }
+  | { view: 'dispatcher'; tab?: string; portal?: true }
   | { view: 'sandbox'; sandboxId: string; sessionId?: string }
   | { view: 'session'; sessionId: string }
   | { view: 'agent'; agentId: string; tab?: string }
@@ -539,7 +553,14 @@ export type Route =
   /** A sandbox on a machine (docs/machines.md, "Machine sandboxes"): #/machine/lothdesktop/sandbox/sb1. */
   | { view: 'msandbox'; machineId: string; sandboxId: string; sessionId?: string }
   /** Every computer and what it is working on, as a board. */
-  | { view: 'overview' }
+  | { view: 'overview'; portal?: true }
+  /**
+   * w9008 / w8997 (shared/ledgerScope.ts): the All projects view's master orchestrator home (`#/portal`),
+   * Dispatcher (`#/portal/dispatcher[/<tab>]`), Overview/Workers/Computers, and Waiting on you.
+   */
+  | { view: 'portal-home' }
+  | { view: 'workers'; portal: true }
+  | { view: 'computers'; portal: true }
   /** item: the tab's one thing, e.g. #/provider/ffbox/conversation/812 (w426). */
   | { view: 'provider'; providerId: string; tab?: string; item?: string }
   | { view: 'max'; tab?: string }
@@ -547,10 +568,19 @@ export type Route =
   | { view: 'live'; sessionId: string }
   | { view: 'search'; q?: string }
   /** w6825: the Waiting on you list as a page, below 1280 px (from 1280 px it is the home page's right panel). */
-  | { view: 'waiting' };
+  | { view: 'waiting'; portal?: true };
 
 export function parseRoute(hash: string): Route {
   const parts = hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+  const portal = portalViewOf(parts);
+  if (portal) {
+    if (portal.view === 'chat') return { view: 'portal-home' };
+    if (portal.view === 'workers') return { view: 'workers', portal: true };
+    if (portal.view === 'computers') return { view: 'computers', portal: true };
+    if (portal.view === 'overview') return { view: 'overview', portal: true };
+    if (portal.view === 'waiting') return { view: 'waiting', portal: true };
+    return { view: 'dispatcher', tab: portal.tab, portal: true };
+  }
   if (parts[0] === 'chat' && parts[1]) return { view: 'chat', userId: parts[1] };
   if (parts[0] === 'dispatcher') return { view: 'dispatcher', tab: parts[1] };
   if (parts[0] === 'sandbox' && parts[1]) return { view: 'sandbox', sandboxId: parts[1], sessionId: parts[2] };
@@ -567,14 +597,30 @@ export function parseRoute(hash: string): Route {
   return { view: 'home' };
 }
 
+/**
+ * w8989: the first element matching `selector` that is on screen. The pages of other projects kept mounted are hidden
+ * in the same document (App.tsx ProjectPage), so a lookup across the document can find theirs first (a request's row
+ * id, an open overlay).
+ */
+export function shownEl<T extends Element = HTMLElement>(selector: string): T | null {
+  for (const el of document.querySelectorAll<T>(selector)) if (el.getClientRects().length) return el;
+  return null;
+}
+
 export function href(r: Route): string {
   switch (r.view) {
     case 'home':
       return '#/';
+    case 'portal-home':
+      return portalHash({ view: 'chat' });
     case 'chat':
       return `#/chat/${encodeURIComponent(r.userId)}`;
     case 'dispatcher':
-      return `#/dispatcher${r.tab ? '/' + encodeURIComponent(r.tab) : ''}`;
+      return r.portal ? portalHash({ view: 'dispatcher', tab: r.tab }) : `#/dispatcher${r.tab ? '/' + encodeURIComponent(r.tab) : ''}`;
+    case 'workers':
+      return portalHash({ view: 'workers' });
+    case 'computers':
+      return portalHash({ view: 'computers' });
     case 'sandbox':
       return `#/sandbox/${encodeURIComponent(r.sandboxId)}${r.sessionId ? '/' + encodeURIComponent(r.sessionId) : ''}`;
     case 'session':
@@ -586,7 +632,7 @@ export function href(r: Route): string {
     case 'msandbox':
       return `#/machine/${encodeURIComponent(r.machineId)}/sandbox/${encodeURIComponent(r.sandboxId)}${r.sessionId ? '/' + encodeURIComponent(r.sessionId) : ''}`;
     case 'overview':
-      return '#/overview';
+      return r.portal ? portalHash({ view: 'overview' }) : '#/overview';
     case 'agent':
       return `#/agent/${encodeURIComponent(r.agentId)}${r.tab ? '/' + encodeURIComponent(r.tab) : ''}`;
     case 'provider':
@@ -596,7 +642,7 @@ export function href(r: Route): string {
     case 'live':
       return `#/live/${encodeURIComponent(r.sessionId)}`;
     case 'waiting':
-      return '#/waiting';
+      return r.portal ? portalHash({ view: 'waiting' }) : '#/waiting';
   }
 }
 
@@ -612,8 +658,28 @@ function subscribeHash(cb: () => void) {
   return () => window.removeEventListener('hashchange', cb);
 }
 
+/**
+ * w8989: the project whose page a component is in (`BASE` of it), set by App's page for each project it keeps mounted.
+ * A page kept hidden reads the state it was left with, never the project now on screen, so nothing of the other project
+ * draws in it, and on its return the state is that same object again: no selector moves and nothing draws anew.
+ * Outside any page (the tab bar, All projects): undefined, the live state. (store.ts useStore and useRoute read it.)
+ */
+export const PageBaseContext = createContext<string | undefined>(undefined);
+
+/** The route a page kept hidden shows, by its base (store.ts: where it was left); undefined for the page on screen. */
+let keptHash: (base: string) => string | undefined = () => undefined;
+export function setKeptHash(of: (base: string) => string | undefined) {
+  keptHash = of;
+}
+
+/**
+ * The route of the page the component is in. w8989 (the live tabs probe on c72ab8e: Final Factory opened again was on
+ * screen 169 ms after its click): a page kept hidden keeps the route it was left on, not the other project's in the URL,
+ * so its return finds the route it last drew and nothing in it renders again (its sidebar's rows, its chat).
+ */
 export function useRoute(): Route {
-  const hash = useSyncExternalStore(subscribeHash, () => location.hash);
+  const base = useContext(PageBaseContext);
+  const hash = useSyncExternalStore(subscribeHash, () => (base === undefined ? undefined : keptHash(base)) ?? location.hash);
   return parseRoute(hash);
 }
 

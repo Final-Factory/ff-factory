@@ -61,7 +61,7 @@ test('w3706: a report is kept whole on the requests it names (all of them when i
   assert.equal(a.findings!.at(-1)!.chars, FINDING_CHARS * 2 + 13);
   // Many turns: the record stays under its budget, the newest whole, older ones shrunk to their heads; each worker's first
   // report (what it found first) outlives its later ones.
-  for (let i = 0; i < 12; i++) recordFinding(a, 's2', `Turn ${i}: ${'y'.repeat(2_000)}`);
+  for (let i = 0; i < 30; i++) recordFinding(a, 's2', `Turn ${i}: ${'y'.repeat(2_000)}`);
   const kept = a.findings!;
   assert.ok(kept.reduce((n, f) => n + f.text.length, 0) <= FINDINGS_CHARS);
   assert.equal(kept.at(-1)!.text.length, 2_009, 'the newest is whole');

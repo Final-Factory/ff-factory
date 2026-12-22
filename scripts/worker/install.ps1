@@ -120,8 +120,41 @@
   With -Update (w5616: lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker
   only): set daemon.json's ffuSlotLease, as ops_worker machine_update ffu_slot_lease does, every OS. on: ffu-slot take and
   release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each
-  slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at
+  slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at
   the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER FfuCacheShare
+  With -Update (w8814/w9593): set daemon.json's ffuCacheShare, as ops_worker machine_update ffu_cache_share does, every OS.
+  cargo: ffu slots share one cargo home (<root>/cache/ffu-shared/cargo) while keeping each slot's target warm on release and
+  the existing sccache store; on: also shares one sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS)
+  and deletes a released slot's target folder; off or unset: each slot keeps its own, as before. Takes effect at the daemon's
+  next start. Left out: the install keeps what it has.
+.PARAMETER RustBuildJobs
+  With -Update (w5768, docs/worker-caps.md): cap the parallel rustc and linker jobs of every worker this machine's daemon starts, as
+  ops_worker machine_update rust_build_jobs does, every OS: a whole number from 1 to 256 is written as daemon.json's
+  rustBuildJobs (each worker then gets CARGO_BUILD_JOBS and FF_RUST_BUILD_JOBS set to it), 0 deletes the key (the default:
+  unset, cargo's own default). Takes effect for each worker started after the update. Left out: the install keeps what it has.
+.PARAMETER FfuTakeSweep
+  With -Update (w8623): set daemon.json's ffuTakeSweepMode (w8544, ffu-slot take's stale-unit sweep), as ops_worker machine_update ffu_take_sweep does, every OS. warn (the
+  daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
+  out: the install keeps what it has.
+.PARAMETER FfuFirstSweep
+  With -Update (w8623): set daemon.json's ffuFirstSweepMode (w8522, the cleanup first step's sweep of the ffu slots), as ops_worker machine_update ffu_first_sweep does, every OS. warn (the
+  daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
+  out: the install keeps what it has.
+.PARAMETER DeadSlotCache
+  With -Update (w8623): set daemon.json's deadSlotCacheMode (w8594, a dead slot cache), as ops_worker machine_update dead_slot_cache does, every OS. warn (the
+  daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
+  out: the install keeps what it has.
+
+.PARAMETER FfuTakeAdmission
+  With -Update (w8726): set daemon.json's ffuTakeAdmissionMode (ffu-slot take's admission by projected disk need, every OS), as ops_worker
+  machine_update ffu_take_admission does. off, warn or on; the default is warn, which only logs "would wait"; on makes a take wait
+  (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. Left out: the install keeps what it has.
+
+.PARAMETER RunnerTargetCap
+  With -Update (w8741): set daemon.json's runnerTargetMode (w6291, an idle FFU CI runner's cargo target: stale units, then
+  the 24 GB cap), as ops_worker machine_update runner_target_cap does, every OS. off (the daemon's default) leaves it, warn
+  only logs what would go, on deletes. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER HelperHeal
   With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. on (the default):
   an update over the daemon's link that finds this PC off what the installer gives every Windows worker (firewall
@@ -248,6 +281,7 @@ param(
     [ValidateSet('warn', 'on')][string]$HostRestage,
     [ValidateSet('off', 'warn', 'on')][string]$LongRuns,
     [ValidateSet('off', 'warn', 'enforce')][string]$RunnerEnvHeal,
+    [ValidateSet('off', 'warn', 'enforce')][string]$RunnerListenerHeal,
     [ValidateSet('off', 'refuse')][string]$WorkerSsh,
     [ValidateSet('off', 'warn')][string]$LiveRunGuard,
     [ValidateSet('off', 'configs', 'home', 'path', 'configs+path', 'home+path')][string]$WorkerIsolation,
@@ -255,7 +289,14 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
-    [ValidateSet('off', 'on')][string]$FfuSlotLease,
+    [ValidateSet('off', 'on', 'start')][string]$FfuSlotLease,
+    [ValidateSet('off', 'cargo', 'on')][string]$FfuCacheShare,
+    [string]$RustBuildJobs,
+    [ValidateSet('off', 'warn', 'on')][string]$FfuTakeSweep,
+    [ValidateSet('off', 'warn', 'on')][string]$FfuFirstSweep,
+    [ValidateSet('off', 'warn', 'on')][string]$DeadSlotCache,
+    [ValidateSet('off', 'warn', 'on')][string]$FfuTakeAdmission,
+    [ValidateSet('off', 'warn', 'on')][string]$RunnerTargetCap,
     [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
     [ValidateSet('warn', 'enforce')][string]$MachineConfig,
     [ValidateSet('warn', 'enforce')][string]$MachineConfigWriters,
@@ -547,6 +588,7 @@ if ($Update) {
     if ($HostRestage) { $argv += @('--host-restage', $HostRestage) }
     if ($LongRuns) { $argv += @('--long-runs', $LongRuns) }
     if ($RunnerEnvHeal) { $argv += @('--runner-env-heal', $RunnerEnvHeal) }
+    if ($RunnerListenerHeal) { $argv += @('--runner-listener-heal', $RunnerListenerHeal) }
     if ($WorkerSsh) { $argv += @('--worker-ssh', $WorkerSsh) }
     if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
     if ($WorkerIsolation) { $argv += @('--worker-isolation', $WorkerIsolation) }
@@ -555,6 +597,14 @@ if ($Update) {
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
     if ($SlotClaudeHome) { $argv += @('--slot-claude-home', $SlotClaudeHome) }
     if ($FfuSlotLease) { $argv += @('--ffu-slot-lease', $FfuSlotLease) }
+    if ($FfuCacheShare) { $argv += @('--ffu-cache-share', $FfuCacheShare) }
+    # A string, so that 0 (clear) is named: PowerShell's "0" is true, only an unbound parameter is not.
+    if ($RustBuildJobs) { $argv += @('--rust-build-jobs', $RustBuildJobs) }
+    if ($FfuTakeSweep) { $argv += @('--ffu-take-sweep', $FfuTakeSweep) }
+    if ($FfuFirstSweep) { $argv += @('--ffu-first-sweep', $FfuFirstSweep) }
+    if ($DeadSlotCache) { $argv += @('--dead-slot-cache', $DeadSlotCache) }
+    if ($FfuTakeAdmission) { $argv += @('--ffu-take-admission', $FfuTakeAdmission) }
+    if ($RunnerTargetCap) { $argv += @('--runner-target-cap', $RunnerTargetCap) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
     if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
     if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }

@@ -34,6 +34,11 @@ parsing, no preview.
   save is big). The composer refuses a bigger file before uploading anything; the server refuses it too.
 - In the transcript each file is a chip with its name and size. A click downloads it. Its tooltip has its kind, id,
   SHA-256 and, when an agent did not get its copy, why.
+- **Agents handing a file to a person in chat (w9241)**: write the bare attachment id in plain text (for example
+  `att_4jzi7uujice4`, not in backticks and without building a URL). The chat resolves its metadata through the
+  message's project base and renders it as a clickable download chip with its name and size on every project tab
+  (including All projects) and on desktop and phone. Markdown links to `/api/attachments/<id>/download` in messages
+  also resolve through the same base-path helper and open as downloads.
 
 ## In the question cards (w1912)
 
@@ -45,6 +50,9 @@ box's own code (`web/src/upload.ts`, with its limits from `config.attachments`).
 and stored as an attachment (an `att_` id, name, size, type, SHA-256), so the orchestrator gets the same `[attachments]`
 block as for a chat message and can pass the ids on. Each file shows as a chip, a picture as its own thumbnail, with a
 retry for a failed upload and a remove control; Send waits for the uploads.
+Since w8930 the answer box is drawn with the chat box's own classes at a card's size (`composer-box`, `composer-input`,
+`composer-actions`, `btn-send` in `QuestionCard.tsx`): a rounded field with the paperclip, the mic and a round send (an
+arrow; "Next" on a multi-step card, by its label) inside it, no resize grip, and the same drag light.
 
 - A request's card sends its answer to your orchestrator as a message (`POST /api/sessions/<id>/message`, `attachments:
   [ids]`); a question's typed answer is the same message as a reply to it, and a click on one of its answers is

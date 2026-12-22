@@ -373,6 +373,34 @@ export function readJsonDurable<T>(file: string, o: { check?: Check; generations
   return undefined;
 }
 
+/** A file's identity now (its time, size and inode), or 'missing'; a write by rename changes it. */
+export function statKey(file: string): string {
+  try {
+    const s = fs.statSync(file, { bigint: true });
+    return `${s.mtimeNs}:${s.ctimeNs}:${s.size}:${s.ino}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+const cachedReads = new Map<string, { key: string; value: unknown }>();
+
+/**
+ * readJsonDurable, but a file unchanged since the last read (statKey) is not read and parsed again (w8913, S2a review L7:
+ * the hub reads users.json and projects.json for every request it proxies to a cell). Each call gets its own copy, so a
+ * caller may change what it gets. A write by another process (fffctl) changes the file's stat, so it is read again.
+ */
+export function readJsonCached<T>(file: string, o: Parameters<typeof readJsonDurable>[1] = {}): T | undefined {
+  const before = statKey(file);
+  const hit = cachedReads.get(file);
+  if (hit && hit.key === before) return structuredClone(hit.value) as T | undefined;
+  const value = readJsonDurable<T>(file, o);
+  // Kept only when nothing wrote the file while it was read: else the next call reads it again.
+  if (statKey(file) === before) cachedReads.set(file, { key: before, value: structuredClone(value) });
+  else cachedReads.delete(file);
+  return value;
+}
+
 /** One line on a recovery, for logs and the restart summary. */
 export function describeRecovery(r: DataRecovery): string {
   const name = r.label ?? path.basename(r.file);

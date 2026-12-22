@@ -303,3 +303,52 @@ test('w5920: the guard refuses only with ffuSlotEnforce (config ffuSlotFence "on
   const warn = (await sandboxGuard({ ...base, ffuSlotEnforce: false })(input, 'u2', { signal: new AbortController().signal })) as { hookSpecificOutput?: { permissionDecision?: string } };
   assert.notEqual(warn.hookSpecificOutput?.permissionDecision, 'deny');
 });
+
+test('w8597 (fifth review): cargo in a slot checkout another session holds, or none does, is refused; in its own slot it is not', (t) => {
+  const m = machine(t, { holder: 'aaaa1111' });
+  const co = path.join(m.slots, 'slot1', 'ffu');
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder bbbb2222\nbranch feat\n');
+  assert.match(checkFfuBuildOutsideSlot('cargo build -p ffu-sim', co, m.ctx) ?? '', /refused: `cargo` in ffu slot slot1 .*which session bbbb2222 holds/);
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder\nbranch feat\n');
+  assert.match(checkFfuBuildOutsideSlot('cargo test', co, m.ctx) ?? '', /which no session holds \(released/);
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder aaaa1111\nbranch\n');
+  assert.equal(checkFfuBuildOutsideSlot('cargo build -p ffu-sim', co, m.ctx), undefined, 'its own slot');
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder bbbb2222\nbranch feat\n');
+  assert.equal(checkFfuBuildOutsideSlot('git status', co, m.ctx), undefined, 'not a cargo command');
+});
+
+test('w8597 (sixth review): cargo aimed at another session\'s slot checkout by a cd or --manifest-path is refused too', (t) => {
+  const m = machine(t, { holder: 'aaaa1111' });
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder bbbb2222\nbranch feat\n');
+  const fwdSlot = path.join(m.slots, 'slot1', 'ffu').replace(/\\/g, '/');
+  const bash = /^[A-Za-z]:/.test(fwdSlot) ? `/${fwdSlot[0]!.toLowerCase()}${fwdSlot.slice(2)}` : fwdSlot;
+  for (const cmd of [`cd "${path.join(m.slots, 'slot1', 'ffu')}" && cargo build -p ffu-sim`, `cd ${bash} && cargo test`, `cargo build --manifest-path ${fwdSlot}/Cargo.toml`])
+    assert.match(checkFfuBuildOutsideSlot(cmd, m.tmp, m.ctx) ?? '', /refused: `cargo` in ffu slot slot1 .*bbbb2222/, cmd);
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder aaaa1111\nbranch\n');
+  assert.equal(checkFfuBuildOutsideSlot(`cd ${bash} && cargo test`, m.tmp, m.ctx), undefined, 'its own slot');
+});
+
+test('w8597 (seventh review): the cargo guard judges where the command goes, not the shell\'s folder after a cd or a path it only mentions', (t) => {
+  const m = machine(t, { holder: 'aaaa1111' });
+  fs.mkdirSync(path.join(m.slots, 'slot2', 'ffu'), { recursive: true });
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder bbbb2222\nbranch feat\n');
+  fs.writeFileSync(path.join(m.slots, 'slot2', 'holder'), 'holder aaaa1111\nbranch\n');
+  const s1 = path.join(m.slots, 'slot1', 'ffu');
+  const s2 = path.join(m.slots, 'slot2', 'ffu').replace(/\\/g, '/');
+  assert.equal(checkFfuBuildOutsideSlot(`cd ${s2} && cargo test`, s1, m.ctx), undefined, 'a cd from the freed slot into its own');
+  assert.equal(checkFfuBuildOutsideSlot(`cargo test && ls ${s1.replace(/\\/g, '/')}/../target`, s2, m.ctx), undefined, 'another slot only mentioned');
+  assert.match(checkFfuBuildOutsideSlot('cargo test', s1, m.ctx) ?? '', /bbbb2222/, 'run in the other slot');
+});
+
+test('w8597 (eighth review): the cargo guard lets the take one-liner through from a released slot, and ignores git -C and paths under another root', (t) => {
+  const m = machine(t, { holder: 'aaaa1111' });
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder\nbranch feat\n');
+  const s1 = path.join(m.slots, 'slot1', 'ffu');
+  assert.equal(checkFfuBuildOutsideSlot('eval "$(ffu-slot take --branch b)" && cargo test', s1, m.ctx), undefined, 'the take moves the shell');
+  assert.equal(checkFfuBuildOutsideSlot('eval "$(ffu-slot where)" && cargo test', s1, m.ctx), undefined, 'so does where');
+  const other = path.join(os.tmpdir(), 'fixture', 'ffu-sandboxes', 'slot1', 'ffu');
+  assert.equal(checkFfuBuildOutsideSlot(`cd ${other} && cargo test`, undefined, m.ctx), undefined, 'a slot path under another root');
+  assert.equal(checkFfuBuildOutsideSlot(`git -C ${s1} log && cargo test`, undefined, m.ctx), undefined, "git's -C");
+  assert.match(checkFfuBuildOutsideSlot(`cargo -C ${s1} test`, undefined, m.ctx) ?? '', /no session holds/, "cargo's own -C");
+  assert.match(checkFfuBuildOutsideSlot(`cd ${s1} && cargo test`, undefined, m.ctx) ?? '', /no session holds/, 'a cd into it');
+});

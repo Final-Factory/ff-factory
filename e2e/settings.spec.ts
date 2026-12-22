@@ -96,7 +96,7 @@ test('settings: notifications on and off, per-kind choices, and the version', as
   await sidebar.getByRole('button', { name: 'Settings' }).click();
   const sheet = page.getByRole('dialog');
   await expect(sheet.locator('.modal-head h2')).toHaveText('This device');
-  await expect(sheet.getByTestId('about-version')).toContainText(`FF Factory ${version}`);
+  await expect(sheet.getByTestId('about-version')).toContainText(`Ryding Factory ${version}`);
   await expect(sheet.getByTestId('about-version').getByRole('link', { name: 'changelog' })).toHaveAttribute('href', /CHANGELOG\.md$/);
   // Voice is turned off on this server: the sheet says so instead of offering it.
   await expect(sheet).toContainText('Local Whisper: unavailable (turned off in config.json (voice.enabled))');
@@ -106,7 +106,7 @@ test('settings: notifications on and off, per-kind choices, and the version', as
 
   if (browserName === 'webkit') {
     // iPhone: push only works from the Home Screen app, and the sheet says how to get there.
-    await expect(status).toContainText('add FF Factory to the Home Screen first (Share → Add to Home Screen)');
+    await expect(status).toContainText('add Ryding Factory to the Home Screen first (Share → Add to Home Screen)');
     await expect(turnOn).toHaveCount(0);
     await expect(sheet.getByRole('button', { name: 'Send a test' })).toHaveCount(0);
     // The choices still work locally (kept for when it is added to the Home Screen).
@@ -119,7 +119,7 @@ test('settings: notifications on and off, per-kind choices, and the version', as
     const subscribed = page.waitForResponse((r) => r.url().endsWith('/api/push/subscribe') && r.ok());
     await turnOn.click();
     await subscribed;
-    await expect(status).toHaveText('On: this device gets notifications even when FF Factory is closed.');
+    await expect(status).toHaveText('On: this device gets notifications even when Ryding Factory is closed.');
     await expect(sheet.getByRole('button', { name: 'Turn off' })).toBeVisible();
     await expect(sheet.getByRole('button', { name: 'Send a test' })).toBeVisible();
 
@@ -243,7 +243,7 @@ test("settings: the Claude pool row (w1717) is the signed-in operator's own, def
   await sidebar.getByRole('button', { name: 'Settings' }).click();
   const pools = page.getByRole('dialog').getByTestId('pool-settings');
   await expect(pools).toContainText('Claude pool');
-  // one row, the signed-in tester's own
+  // one row, the signed-in tester's own (the model lists are their own section since w9100)
   const mine = pools.getByRole('combobox', { name: 'Bill my work to' });
   await expect(pools.getByRole('combobox')).toHaveCount(1);
   await expect(mine).toHaveValue('self');
@@ -252,7 +252,8 @@ test("settings: the Claude pool row (w1717) is the signed-in operator's own, def
   await expect(mine.locator('option', { hasText: /^tester’s pool$/i })).toHaveCount(0);
   // pick another operator's: the server keeps it under the tester's own id and the page hears it
   await mine.selectOption('teammate');
-  await expect.poll(async () => (await appState(page.request)).settings.pool).toEqual({ tester: 'teammate' });
+  // The tester's own key only: juggler's is set by e2e/server.ts (w8925).
+  await expect.poll(async () => (await appState(page.request)).settings.pool?.tester).toBe('teammate');
   await expect(mine).toHaveValue('teammate');
   // the server refuses what the menu never offers
   const bad = await page.request.post('/api/settings', { data: { pool: 'nobody' } });
@@ -262,5 +263,98 @@ test("settings: the Claude pool row (w1717) is the signed-in operator's own, def
   expect(shape.status(), "only the caller's own: no person to name").toBe(400);
   // back to self: no key left
   await mine.selectOption('self');
-  await expect.poll(async () => (await appState(page.request)).settings.pool).toEqual({});
+  await expect.poll(async () => Object.hasOwn((await appState(page.request)).settings.pool ?? {}, 'tester')).toBe(false);
+});
+
+test('settings: model lists (w9100) start on Auto, are the operator\'s own, reorder live, and the server checks them', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/');
+  const sidebar = await openSidebar(page);
+  await sidebar.getByRole('button', { name: 'Settings' }).click();
+  const lists = page.getByRole('dialog').getByTestId('model-lists');
+  for (const kind of ['chat', 'worker', 'small']) {
+    await expect(lists.getByTestId(`model-list-${kind}-auto`)).toBeVisible();
+    await expect(lists.getByTestId(`model-list-${kind}-now`)).not.toBeEmpty();
+  }
+  // Auto chat: Neon first, Opus as its fallback
+  await expect(lists.getByTestId('model-list-chat-primary').getByTestId('model-row-chat-opus')).toBeVisible();
+  await expect(lists.getByTestId('model-list-chat-fallback').getByTestId('model-row-chat-gemini-4-neon')).toBeVisible();
+  // Primary and Fallback hover/focus tooltips (w9133)
+  const tip = page.getByTestId('model-tier-tip');
+  if (await lists.getByTestId('model-list-dispatcher').isVisible()) {
+    await expect(lists.getByTestId('model-list-dispatcher')).toContainText('This is a global portal setting.');
+  }
+  for (const kind of ['chat', 'worker', 'small', 'dispatcher']) {
+    if (!(await lists.getByTestId(`model-list-${kind}`).isVisible())) continue;
+    const primaryLabel = lists.getByTestId(`model-tier-label-${kind}-primary`);
+    const fallbackLabel = lists.getByTestId(`model-tier-label-${kind}-fallback`);
+    await primaryLabel.hover();
+    await expect(tip).toBeVisible();
+    await expect(tip).toHaveAttribute('role', 'tooltip');
+    await expect(tip).toContainText(/weighted quota score/i);
+    await expect(primaryLabel).toHaveAttribute('aria-describedby', (await tip.getAttribute('id'))!);
+    await fallbackLabel.hover();
+    await expect(tip).toBeVisible();
+    await expect(tip).toContainText(/no Primary model can run/i);
+    await expect(fallbackLabel).toHaveAttribute('aria-describedby', (await tip.getAttribute('id'))!);
+    await page.mouse.move(0, 0);
+    await expect(tip).toBeHidden();
+  }
+  // Keyboard focus shows the tooltip and Escape dismisses it without closing Settings
+  const chatPrimary = lists.getByTestId('model-tier-label-chat-primary');
+  await chatPrimary.focus();
+  await expect(tip).toBeVisible();
+  await expect(tip).toContainText(/weighted quota score/i);
+  await page.keyboard.press('Escape');
+  await expect(tip).toBeHidden();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  // Workers: add Sonnet to Primary, then move it up; the server keeps the order
+  const worker = lists.getByTestId('model-list-worker');
+  await worker.getByTestId('model-add-worker-primary').selectOption('sonnet');
+  await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker?.primary).toEqual(['gemini-4-neon', 'opus', 'sonnet']);
+  await worker.getByRole('button', { name: 'Move Sonnet 5.5 up' }).click();
+  await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker?.primary).toEqual(['gemini-4-neon', 'sonnet', 'opus']);
+  await expect(worker.getByTestId('model-list-worker-auto')).toBeHidden();
+  const models = await (await page.request.get('/api/models')).json();
+  expect(models.lists.worker.primary).toEqual(['gemini-4-neon', 'sonnet', 'opus']);
+  expect(models.catalog.map((m: { id: string }) => m.id)).toContain('gemini-4-neon');
+  // the server checks a list: an unknown model, a model twice, an unknown kind
+  for (const tiers of [{ primary: ['haiku'] }, { primary: ['opus'], fallback: ['opus'] }]) {
+    const bad = await page.request.post('/api/settings', { data: { modelList: { kind: 'chat', tiers } } });
+    expect(bad.status(), JSON.stringify(tiers)).toBe(400);
+  }
+  expect((await page.request.post('/api/settings', { data: { modelList: { kind: 'nope', tiers: null } } })).status()).toBe(400);
+  // the legacy keys are still checked
+  const bad = await page.request.post('/api/settings', { data: { model: 'haiku' } });
+  expect(bad.status()).toBe(400);
+  expect(await bad.text()).toContain('model: one of auto, fable, opus, sonnet');
+  expect((await page.request.post('/api/settings', { data: { geminiModel: 'opus' } })).status()).toBe(400);
+  // back to Auto
+  await worker.getByTestId('model-list-worker-reset').click();
+  await expect(worker.getByTestId('model-list-worker-auto')).toBeVisible();
+  await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker).toBeUndefined();
+});
+
+test('settings: notifications the browser blocks show a warning with the way to allow them, and the choices dimmed (w8984)', async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit', 'an iPhone first needs the Home Screen app, which the sheet says instead');
+  await page.addInitScript(() => {
+    stubPushBlocked();
+    function stubPushBlocked() {
+      Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'denied' });
+      PushManager.prototype.getSubscription = async () => null;
+    }
+  });
+  await signIn(page);
+  await page.goto('/');
+  const sidebar = await openSidebar(page);
+  await sidebar.getByRole('button', { name: 'Settings' }).click();
+  const sheet = page.getByRole('dialog');
+  const status = sheet.getByTestId('notify-status');
+  await expect(status).toHaveClass(/notify-blocked/);
+  await expect(status).toHaveAttribute('role', 'alert');
+  await expect(status).toContainText('set Notifications to Allow, then reload this page');
+  const boxes = sheet.locator('.notify-off input[type=checkbox]');
+  await expect(boxes).toHaveCount(NOTIFY_KINDS.length);
+  for (const box of await boxes.all()) await expect(box).toBeDisabled();
+  await expect(sheet.getByRole('button', { name: 'Turn on' })).toHaveCount(0);
 });

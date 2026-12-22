@@ -51,8 +51,9 @@ export function readFenceOnHeld(appDir: string, platform: string = process.platf
  * held (readFenceOnHeld). The mode file is read at each start, so `read-fence-off` takes effect for the next run with
  * nobody at the machine (the unattended way back).
  */
-export function readRulesForNewRun(appDir: string, probePassed: boolean, platform: string = process.platform): boolean {
-  return readFenceMode(appDir) === 'on' && probePassed && !readFenceOnHeld(appDir, platform);
+export function readRulesForNewRun(appDir: string, probePassed: boolean, platform: string = process.platform, codeAppDir: string = appDir): boolean {
+  // `codeAppDir`: the daemon folder whose code runs; a child daemon's is its parent's (w8913 S3, childDaemons.ts ChildFence).
+  return readFenceMode(appDir) === 'on' && probePassed && !readFenceOnHeld(codeAppDir, platform);
 }
 
 export function writeReadFenceMode(appDir: string, mode: ReadFenceMode): void {
@@ -139,7 +140,7 @@ function filesIn(dir: string): string[] {
  * refuse a closed folder's own open; a closed folder with no files is then not probed.
  * `owner`: the owner-secret paths closed with them (w5747).
  */
-export function readFenceProbeTargets(o: { root: string; appDir: string; secrets: readonly string[]; tokenFile?: string; allowBack: readonly string[]; rootBack?: readonly string[]; exists?: (p: string) => boolean; linux?: boolean; owner?: readonly string[] }): { closed: string[]; open: string[] } {
+export function readFenceProbeTargets(o: { root: string; appDir: string; codeAppDir?: string; secrets: readonly string[]; tokenFile?: string; allowBack: readonly string[]; rootBack?: readonly string[]; exists?: (p: string) => boolean; linux?: boolean; owner?: readonly string[] }): { closed: string[]; open: string[] } {
   const exists = o.exists ?? ((p: string) => fs.existsSync(p));
   const linux = o.linux ?? process.platform === 'linux';
   const closed = [
@@ -153,7 +154,7 @@ export function readFenceProbeTargets(o: { root: string; appDir: string; secrets
     ...(o.owner ?? []),
   ];
   // w5957 (N6): rootBack, what is given back in the root's own daemon folder (daemonReads.ts fenceRootReadBack), absolute.
-  const open = [...o.allowBack.map((a) => path.join(o.appDir, a)), ...(o.rootBack ?? []), path.join(o.appDir, 'app', 'machine', 'ghApp.ts')];
+  const open = [...o.allowBack.map((a) => path.join(o.appDir, a)), ...(o.rootBack ?? []), path.join(o.codeAppDir ?? o.appDir, 'app', 'machine', 'ghApp.ts')];
   const uniq = (l: string[]) => [...new Set(l)].filter(exists);
   // On Linux the daemon's own temp folder is left out (w6024 review, point 3): its files come and go, and one gone by the
   // probe's open (ENOENT) would count as not judged and turn the read rules off until the next check. Elsewhere the folder

@@ -20,7 +20,7 @@ import { personFile } from './personPlay.ts';
 import { DAEMON_NODE_FOLDER, daemonNodeExe, shimNode } from '../server/agentNode.ts';
 import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON_FOLDER } from '../server/daemonPythonPin.ts';
 import { DAEMON_GIT_LFS_FOLDER } from '../server/gitLfsPin.ts';
-import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_UV_FOLDER } from '../server/uvGhPin.ts';
+import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_GITLEAKS_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_UV_FOLDER } from '../server/uvGhPin.ts';
 import { DAEMON_RUST_FOLDER } from '../server/rustPin.ts';
 
 const tmp = (n: string) => fs.mkdtempSync(path.join(os.tmpdir(), `w5957-${n}-`));
@@ -31,8 +31,8 @@ const src = (f: string) => fs.readFileSync(path.join(import.meta.dirname, '..', 
 
 test('w5957 N5: every file the fences give back in the daemon folder names how it is written, and none is written by rename', () => {
   // The daemon's node folder (node-v24.22.1, w6603) ends in what looks like an extension; it is a folder, made by rename
-  // before the daemon starts, and the daemon's start labels it. So does its python's (python-3.13.17, w6899), and the uv's and gh's (w7004), and the Antigravity CLI's (agy-1.5.23, w8014).
-  const folders = [DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER, DAEMON_AGY_FOLDER, AGENT_PYTHON_FOLDER, DAEMON_RUST_FOLDER];
+  // before the daemon starts, and the daemon's start labels it. So does its python's (python-3.13.17, w6899), and the uv's and gh's (w7004), and the Antigravity CLI's (agy-1.5.23, w8014), and the shellcheck's and gitleaks' (w8987).
+  const folders = [DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER, DAEMON_AGY_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_GITLEAKS_FOLDER, AGENT_PYTHON_FOLDER, DAEMON_RUST_FOLDER];
   const files = FENCE_READ_ALLOW.filter((p) => /\.[a-z0-9]+$/i.test(p) && !folders.includes(p));
   assert.deepEqual(files.filter((f) => !FENCE_FILE_WRITERS[f]), [], 'a given-back file with no writer listed in FENCE_FILE_WRITERS');
   assert.deepEqual(Object.keys(FENCE_FILE_WRITERS).filter((f) => !files.includes(f)), [], 'FENCE_FILE_WRITERS names a file that is not given back');

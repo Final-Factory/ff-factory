@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { benchQueueDir, newestBenchQueueScript, pythonExe, queueTickets, refreshTrustedBenchAsync, supportsPlace, trustedBenchRun, trustedBenchScript, type BenchMode, type TrustedBench } from './benchQueue.ts';
+import { clearBenchRefusal, recordBenchRefusal } from './benchLock.ts';
 import { RpcRefused, type Caller } from './daemonRpc.ts';
 
 const HANDLE = /^h[0-9a-f]{16}$/;
@@ -161,6 +162,18 @@ export class BenchProxy {
       } catch {
         // released and swept
       }
+      // w9771: record a refused exclusive bench-lock attempt so the shell guard blocks running game/FFU/load work unticketed afterwards.
+      if (rec.mode === 'exclusive' && !fs.existsSync(`${this.status(handle)}.release`)) {
+        let line = '';
+        try {
+          line = fs.readFileSync(this.status(handle), 'utf8').trim().split(/\r?\n/)[0] ?? '';
+        } catch {
+          // status file may not have been written before an immediate refusal exit
+        }
+        if (!/^(?:released|revoked)\b/i.test(line) && ((code !== null && code !== 0) || /^(?:gave up|refused)\b/i.test(line))) {
+          recordBenchRefusal(this.d.root, rec.session, { at: new Date(this.now()).toISOString(), ...(rec.what ? { what: rec.what } : {}), reason: line || `exclusive bench ticket refused (exit ${code ?? -1})` }, this.now());
+        }
+      }
     });
     this.d.log?.(`bench proxy: ${handle} ${mode} "${rec.what}" for ${c.session}${c.sandbox ? ` (${c.sandbox})` : ''}, owner ${ownerPid} (${ownerKind}), helper ${child.pid}`);
     return { handle, ownerKind };
@@ -186,7 +199,10 @@ export class BenchProxy {
     const extra = { ...(warn ? { warn } : {}), ...(exit !== undefined ? { exit } : {}) };
     const g = /^granted (t\d{8})/.exec(line);
     const gone = exit !== undefined || (r.pid !== undefined && !this.d.alive(r.pid));
-    if (g && !gone) return { kind: 'granted', ticket: g[1], line, ...extra };
+    if (g && !gone) {
+      if (r.mode === 'exclusive') clearBenchRefusal(this.d.root, r.session);
+      return { kind: 'granted', ticket: g[1], line, ...extra };
+    }
     if (/^(gave up|revoked|released)/.test(line)) return { kind: 'failed', line, ...extra };
     if (gone) return { kind: 'failed', line: `the bench queue helper ended${exit !== undefined ? ` (exit ${exit})` : ''}${line ? ` after: ${line}` : ''}`, ...extra };
     return { kind: 'waiting', line: line.replace(/^waiting /, '') || 'taking a ticket', ...extra };

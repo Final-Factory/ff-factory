@@ -19,7 +19,9 @@ export type IdTarget =
   | { kind: 'session'; sessionId: string }
   | { kind: 'sandbox'; machineId: string; sandboxId: string }
   | { kind: 'machine'; machineId: string }
-  | { kind: 'request'; id: string };
+  | { kind: 'request'; id: string }
+  /** w9011: a pull request, "Final-Factory/ff-factory#2172" by its shape, or "#2172" when this page knows one PR of that number. */
+  | { kind: 'pr'; repo: string; number: number; url: string };
 
 /** The ids a page knows, from its state. Build it once per state (idIndex caches it by the lists it was made from). */
 export interface IdIndex {
@@ -35,12 +37,14 @@ export interface IdIndex {
   sandboxes: Map<string, { machineId: string; sandboxId: string }>;
   /** Ledger ids ("w6215"). */
   requests: Set<string>;
+  /** w9011: the pull requests the ledger links, by number: the one PR of it, or null when two repos share the number. */
+  prs: Map<number, { repo: string; url: string } | null>;
 }
 
 export interface IdSources {
   sessions: readonly { id: string }[];
   machines: readonly { id: string; name?: string; sandboxes?: readonly { id: string }[] }[];
-  work?: readonly { id: string }[];
+  work?: readonly { id: string; prs?: readonly { repo: string; number: number; url?: string }[] }[];
 }
 
 export function buildIdIndex(src: IdSources): IdIndex {
@@ -61,22 +65,48 @@ export function buildIdIndex(src: IdSources): IdIndex {
     for (const w of [m.id, m.name, m.id.toUpperCase()]) if (w) machineWords.set(w, m.id);
     for (const sb of m.sandboxes ?? []) sandboxes.set(`${m.id}/${sb.id}`.toLowerCase(), { machineId: m.id, sandboxId: sb.id });
   }
-  return { prefixes, sessions, machines, machineWords, sandboxes, requests: new Set((src.work ?? []).map((w) => w.id)) };
+  const prs = new Map<number, { repo: string; url: string } | null>();
+  for (const w of src.work ?? [])
+    for (const pr of w.prs ?? []) {
+      const had = prs.get(pr.number);
+      if (had === null || (had && had.repo.toLowerCase() !== pr.repo.toLowerCase())) prs.set(pr.number, null);
+      else if (!had) prs.set(pr.number, { repo: pr.repo, url: pr.url ?? prUrl(pr.repo, pr.number) });
+    }
+  return { prefixes, sessions, machines, machineWords, sandboxes, requests: new Set((src.work ?? []).map((w) => w.id)), prs };
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX8 = /^[0-9a-f]{8}$/i;
 const REQUEST = /^w\d+$/;
 const SANDBOX = /^[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/;
+/** w9011: a pull request named with its repo ("Final-Factory/ff-factory#2172"), or by its number alone ("#2172"). */
+const PR_IN_REPO = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/;
+const PR_BARE = /^#(\d+)$/;
+
+/** A pull request's page on GitHub. */
+export const prUrl = (repo: string, n: number) => `https://github.com/${repo}/pull/${n}`;
+
+/** A pull request a token names by its shape alone ("owner/repo#12"), which needs no page state to link. */
+export function prOfToken(token: string): { repo: string; number: number; url: string } | undefined {
+  const m = PR_IN_REPO.exec(token);
+  return m ? { repo: m[1], number: Number(m[2]), url: prUrl(m[1], Number(m[2])) } : undefined;
+}
 
 /**
  * A word, or a "machine/sandbox" pair, standing on its own: not inside a path, a URL, an instance name ("slot2@4a15d577"),
  * a dotted name or a "#123" number. Its characters are those of every id above; the class around it keeps the edges.
  */
-const TOKEN = /(?<![\w/.@#:-])[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?(?![\w/@-])/g;
+const TOKEN = /(?<![\w/.@#:-])(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+(?![\w/@#-])|#\d+(?![\w/@#-])|[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?(?![\w/@-]))/g;
 
 /** What a token links to on this page, or undefined: it stays text. */
 export function resolveIdToken(token: string, ix: IdIndex): IdTarget | undefined {
+  const pr = prOfToken(token);
+  if (pr) return { kind: 'pr', ...pr };
+  const bare = PR_BARE.exec(token);
+  if (bare) {
+    const known = ix.prs.get(Number(bare[1]));
+    return known ? { kind: 'pr', ...known, number: Number(bare[1]) } : undefined;
+  }
   if (SANDBOX.test(token)) {
     const sb = ix.sandboxes.get(token.toLowerCase());
     return sb && { kind: 'sandbox', ...sb };
@@ -102,7 +132,7 @@ export function resolveIdToken(token: string, ix: IdIndex): IdTarget | undefined
  * page's live state, so a message is not drawn again for every session that starts.
  */
 export function isIdCandidate(token: string, machineWords: { has(w: string): boolean }): boolean {
-  return SANDBOX.test(token) || REQUEST.test(token) || UUID.test(token) || HEX8.test(token) || machineWords.has(token);
+  return SANDBOX.test(token) || REQUEST.test(token) || PR_IN_REPO.test(token) || PR_BARE.test(token) || UUID.test(token) || HEX8.test(token) || machineWords.has(token);
 }
 
 /** A run of text: plain, or a token `pick` chose, with what it gave for it. */

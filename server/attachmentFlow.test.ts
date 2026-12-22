@@ -64,7 +64,7 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { h
     defaultModel: 'opus',
     protectedPaths: [],
     limits: { maxSessions: 30, maxUnity: 2, maxSandboxes: 4, minFreeGB: 0, minFreeRamGB: 0 },
-    orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: true },
+    orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: true, autoDispatch: 'shadow' },
     worker: { permissionMode: 'bypassPermissions', effort: 'low' },
     unity: {},
   } as unknown as Config;

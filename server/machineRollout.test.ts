@@ -35,6 +35,8 @@ interface FakeMachine extends RolloutMachine {
   linkProblem?: string;
   /** w4674: its install joined with -NoSsh (server/machines.ts noSshProblem). */
   noSsh?: boolean;
+  /** w10137: post-update Claude smoke session result for this machine. */
+  smoke?: () => { ok: boolean; cliVersion?: string; modelId?: string; error?: string; skipped?: boolean; durationMs: number };
   linkRun?: (form: 'update' | 'tools', commit: string) => { report?: Partial<LinkUpdateReport>; throws?: string; notReached?: boolean; after?: { online: boolean; daemon?: string }; hang?: boolean };
 }
 
@@ -109,6 +111,14 @@ function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: bo
     requesterOf: () => o.requester,
     timedRun: (id) => find(id).timed,
     diskRoom: (id) => find(id).disk,
+    ...(machines.some((m) => m.smoke)
+      ? {
+          smokeClaude: async (id) => {
+            const fn = find(id).smoke;
+            return fn ? fn() : { ok: true, skipped: true, durationMs: 0 };
+          },
+        }
+      : {}),
   };
   const make = () =>
     new MachineRollout({ host, dataDir: dir, enabled: () => o.enabled !== false, tools: () => o.tools !== false, now: () => clock, sleep: async (ms) => void (clock += ms), limits: { settleMs: 10_000, graceMs: 10 * 60_000, ...o.limits } });
@@ -997,4 +1007,166 @@ The portal sees ${id} online running ${NEW.slice(0, 7)}.`, before: OLD.slice(0, 
   // The wait over the link is longer than the job's own limit (90 minutes since w7646), so the job's failed report comes first.
   for (const c of w.linkCalls.filter((x) => x.form === 'tools')) assert.equal(c.timeoutMs, 95 * 60_000);
   assert.ok(ROLLOUT_LIMITS.toolsLinkMs > TOOLS_JOB_MS && ROLLOUT_LIMITS.toolsDeadlineMs > ROLLOUT_LIMITS.toolsLinkMs);
+});
+
+test('w9199: a link job deferred because the Mac slept on battery is pending, not failed, and sent again after asleepRetryMs', async () => {
+  let tries = 0;
+  const m = mac('m5', {
+    linkRun: () => (++tries === 1 ? { report: { ok: false, exit: 0, deferred: 'asleep', note: 'machine asleep on battery, update deferred: it slept 2614 s', log: '' } } : { report: { ok: true }, after: { online: true, daemon: NEW.slice(0, 7) } }),
+  });
+  const w = world([m], { tools: false });
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(w.linkCalls.length, 1);
+  assert.equal(r.state.machines.m5.status, 'pending');
+  assert.equal(r.state.machines.m5.rollback, undefined);
+  assert.match(r.state.machines.m5.note ?? '', /^asleep: its update job deferred \(machine asleep on battery/);
+  assert.ok(!w.told.some((t) => /m5: FAILED/.test(t.text)), 'not reported as a failed update');
+  await r.tick();
+  assert.equal(w.linkCalls.length, 1, 'not sent again before asleepRetryMs');
+  w.advance(ROLLOUT_LIMITS.asleepRetryMs);
+  await r.tick();
+  assert.equal(w.linkCalls.length, 2);
+  assert.equal(r.state.machines.m5.status, 'ok');
+});
+
+test('w9562: an update refused because a prior tools job is still running waits boundedly and succeeds once it ends without blocking other machines', async () => {
+  let beastTries = 0;
+  const beast = mac('beast', {
+    platform: 'win32',
+    root: 'F:\\ffw',
+    linkRun: (form) => {
+      if (form === 'tools') return { report: { log: toolsOut() } };
+      beastTries++;
+      if (beastTries <= 2) return { throws: 'beast refused it: an update job of this machine is still running (job fc863d0a, tools, 19 min since it was made)' };
+      return { report: { ok: true }, after: { online: true, daemon: NEW.slice(0, 7) } };
+    },
+  });
+  const m5 = mac('m5', { linkRun: (form) => (form === 'tools' ? { report: { log: toolsOut() } } : { report: { ok: true }, after: { online: true, daemon: NEW.slice(0, 7) } }) });
+  const w = world([beast, m5]);
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(r.state.machines.m5.status, 'ok', 'other machines update immediately');
+  assert.equal(r.state.machines.beast.status, 'pending', 'beast stays pending, not permanently failed');
+  assert.match(r.state.machines.beast.note ?? '', /waiting for its running update job to finish/);
+  // Before inFlightRetryMs elapses, beast is not spammed again.
+  w.advance(ROLLOUT_LIMITS.inFlightRetryMs - 1_000);
+  await r.tick();
+  assert.equal(beastTries, 1);
+  // After inFlightRetryMs, retries again (still running -> still pending).
+  w.advance(1_000);
+  await r.tick();
+  assert.equal(beastTries, 2);
+  assert.equal(r.state.machines.beast.status, 'pending');
+  // Next retry succeeds, updates beast, and runs its tools.
+  w.advance(ROLLOUT_LIMITS.inFlightRetryMs);
+  await r.tick();
+  assert.equal(beastTries, 3);
+  assert.equal(r.state.machines.beast.status, 'ok');
+  assert.equal(r.state.machines.beast.inFlight, undefined);
+  assert.equal(r.state.machines.beast.tools?.status, 'ok');
+});
+
+test('w9562: an update refused for an in-flight job fails cleanly once inFlightWaitMs elapses', async () => {
+  const beast = mac('beast', {
+    platform: 'win32',
+    root: 'F:\\ffw',
+    linkRun: () => ({ throws: 'beast refused it: an update job of this machine is still running (job fc863d0a, tools, 19 min since it was made)' }),
+  });
+  const w = world([beast], { tools: false });
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(r.state.machines.beast.status, 'pending');
+  w.advance(ROLLOUT_LIMITS.inFlightWaitMs);
+  await r.tick();
+  assert.equal(r.state.machines.beast.status, 'failed');
+  assert.equal(r.state.machines.beast.inFlight, undefined);
+  assert.match(r.state.machines.beast.note ?? '', /still running after waiting 20 min/);
+});
+
+test('w10137: canary (lothdesktop) updates and smoke-checks first, then remaining machines roll out', async () => {
+  const order: string[] = [];
+  const makeLink = (id: string) =>
+    mac(id, {
+      platform: id === 'm5' ? 'darwin' : 'win32',
+      root: id === 'm5' ? '/Users/Shared/ffw-m5' : `D:\\ffw-${id}`,
+      linkRun: (_form, commit) => {
+        order.push(`${id}:${commit.slice(0, 7)}`);
+        return { after: { online: true, daemon: commit.slice(0, 7) } };
+      },
+      smoke: () => ({ ok: true, cliVersion: '2.1.355', modelId: 'claude-sonnet-5-6', durationMs: 80 }),
+    });
+  // Intentionally pass lothdesktop last in the list to prove canary ordering puts it first.
+  const w = world([makeLink('beast'), makeLink('m5'), makeLink('lothdesktop')], { tools: false, requester: LOTH });
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.deepEqual(order, [`lothdesktop:${NEW.slice(0, 7)}`, `beast:${NEW.slice(0, 7)}`, `m5:${NEW.slice(0, 7)}`]);
+  assert.equal(r.state.halted, undefined);
+  assert.equal(r.state.machines.lothdesktop.status, 'ok');
+  assert.equal(r.state.machines.lothdesktop.smoke?.cliVersion, '2.1.355');
+  assert.equal(r.state.machines.lothdesktop.smoke?.modelId, 'claude-sonnet-5-6');
+  assert.equal(w.told.length, 1);
+  assert.match(w.told[0]!.text, /Claude smoke: CLI 2\.1\.355 \(claude-sonnet-5-6\)/);
+});
+
+test('w10137: when canary (lothdesktop) fails Claude smoke check, it rolls back automatically and halts the rest of the fleet', async () => {
+  const linkOps: string[] = [];
+  const loth = mac('lothdesktop', {
+    platform: 'win32',
+    root: 'D:\\ffw',
+    linkRun: (_form, commit) => {
+      linkOps.push(`lothdesktop:${commit.slice(0, 7)}`);
+      return { after: { online: true, daemon: commit.slice(0, 7) } };
+    },
+    smoke: () => ({ ok: false, cliVersion: '2.1.999', error: 'broken CLI init', durationMs: 40 }),
+  });
+  const beast = mac('beast', {
+    platform: 'win32',
+    root: 'F:\\ffw',
+    linkRun: (_form, commit) => {
+      linkOps.push(`beast:${commit.slice(0, 7)}`);
+      return { after: { online: true, daemon: commit.slice(0, 7) } };
+    },
+    smoke: () => ({ ok: true, cliVersion: '2.1.999', modelId: 'claude-sonnet-5-6', durationMs: 40 }),
+  });
+  const w = world([beast, loth], { tools: false, requester: LOTH });
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  // lothdesktop updated to NEW, failed smoke, automatically rolled back to OLD; beast was NEVER touched!
+  assert.deepEqual(linkOps, [`lothdesktop:${NEW.slice(0, 7)}`, `lothdesktop:${OLD.slice(0, 7)}`]);
+  assert.equal(r.state.machines.lothdesktop.status, 'failed');
+  assert.equal(r.state.machines.lothdesktop.rollback, 'ok');
+  assert.equal(r.state.machines.lothdesktop.after, OLD.slice(0, 7));
+  assert.match(r.state.machines.lothdesktop.note ?? '', /Claude smoke check failed.*rolled back/);
+  assert.ok(r.state.halted);
+  assert.equal(r.state.halted.by, 'lothdesktop');
+  assert.equal(r.state.machines.beast.status, 'skipped');
+  assert.match(r.state.machines.beast.note ?? '', /halted: canary lothdesktop failed/);
+});
+
+test('w10137: when a non-canary machine fails Claude smoke check, it rolls back automatically without reverting earlier healthy machines', async () => {
+  const loth = mac('lothdesktop', {
+    platform: 'win32',
+    root: 'D:\\ffw',
+    linkRun: (_form, commit) => ({ after: { online: true, daemon: commit.slice(0, 7) } }),
+    smoke: () => ({ ok: true, cliVersion: '2.1.355', modelId: 'claude-sonnet-5-6', durationMs: 40 }),
+  });
+  const m5 = mac('m5', {
+    linkRun: (_form, commit) => ({ after: { online: true, daemon: commit.slice(0, 7) } }),
+    smoke: () => ({ ok: false, error: 'macOS binary failed', durationMs: 30 }),
+  });
+  const w = world([loth, m5], { tools: false });
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(r.state.machines.lothdesktop.status, 'ok');
+  assert.equal(r.state.machines.m5.status, 'failed');
+  assert.equal(r.state.machines.m5.rollback, 'ok');
+  assert.equal(r.state.machines.m5.after, OLD.slice(0, 7));
+  assert.equal(r.state.halted, undefined);
 });

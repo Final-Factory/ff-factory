@@ -23,7 +23,11 @@ import { probeBegin } from './probeGuard.ts';
  * apply as they do there. Plain JavaScript, so the thread below runs the same code.
  */
 const GROUP_EXEC_JS = `function groupExec(spawn, cmd, args, opts, done) {
-  const c = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal: opts.signal });
+  const c = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, detached: true, windowsHide: true, stdio: [opts.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'], signal: opts.signal });
+  if (opts.input !== undefined && c.stdin) {
+    c.stdin.on('error', () => {});
+    c.stdin.end(opts.input);
+  }
   const max = opts.maxBuffer === undefined ? 1024 * 1024 : opts.maxBuffer;
   let out = '';
   let err = '';
@@ -68,7 +72,7 @@ const groupExec = new Function(`${GROUP_EXEC_JS}; return groupExec;`)() as (
   spawnFn: typeof spawn,
   cmd: string,
   args: string[],
-  opts: { cwd?: string | URL; env?: NodeJS.ProcessEnv; timeout?: number; maxBuffer?: number; signal?: AbortSignal },
+  opts: { cwd?: string | URL; env?: NodeJS.ProcessEnv; timeout?: number; maxBuffer?: number; signal?: AbortSignal; input?: string },
   done: (err: unknown, stdout: string, stderr: string) => void,
 ) => ReturnType<typeof spawn>;
 
@@ -92,7 +96,13 @@ parentPort.on('message', (m) => {
     parentPort.postMessage({ id: m.id, err: err ? { message: err.message, code: err.code, signal: err.signal, killed: err.killed } : null, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
   };
   try {
-    c = m.opts.detached ? groupExec(spawn, m.cmd, m.args, m.opts, done) : execFile(m.cmd, m.args, m.opts, done);
+    const hasInput = m.input !== undefined;
+    const opts = { windowsHide: true, ...m.opts };
+    c = opts.detached ? groupExec(spawn, m.cmd, m.args, hasInput ? { ...opts, input: m.input } : opts, done) : execFile(m.cmd, m.args, opts, done);
+    if (hasInput && !m.opts.detached && c.stdin) {
+      c.stdin.on('error', () => {});
+      c.stdin.end(m.input);
+    }
   } catch (e) {
     return done(e, '', '');
   }
@@ -136,6 +146,8 @@ export interface ThreadExecOptions {
   probe?: string;
   /** Start it as a process group of its own (a Mac or Linux), so it can be ended with all it started (w5616). */
   detached?: boolean;
+  /** Written to stdin and closed (w9564: gitWithInput off the event loop). */
+  input?: string;
   /** Told the program's pid once it started (w5616: the ffu slot lease kills a run's whole tree, not the program alone). Stays on this side. */
   onPid?: (pid: number) => void;
 }
@@ -256,7 +268,7 @@ function thread(): Worker | undefined {
  * code -1, as its "never throws" promises). A thread that dies ends its running programs and answers them code -1.
  */
 export function execFileOffThread(cmd: string, args: string[], opts: ThreadExecOptions, outer: ExecCallback): void {
-  const { probe, onPid, ...execOpts } = opts;
+  const { probe, onPid, input, ...execOpts } = opts;
   // w6784: a timed program is a probe of a kind; while one of its kind lingers past its kill, the guard warns (or refuses).
   let answered = false;
   const cb: ExecCallback = (err, stdout, stderr) => {
@@ -286,7 +298,14 @@ export function execFileOffThread(cmd: string, args: string[], opts: ThreadExecO
         ticket.done();
         cb(err as Parameters<ExecCallback>[0], String(stdout), String(stderr));
       };
-      child = execOpts.detached ? groupExec(spawn, cmd, args, execOpts, after) : execFile(cmd, args, { ...execOpts, encoding: execOpts.encoding ?? 'utf8' }, after);
+      const opts = { windowsHide: true, ...execOpts };
+      child = opts.detached
+        ? groupExec(spawn, cmd, args, input !== undefined ? { ...opts, input } : opts, after)
+        : execFile(cmd, args, { ...opts, encoding: opts.encoding ?? 'utf8' }, after);
+      if (input !== undefined && !execOpts.detached && child.stdin) {
+        child.stdin.on('error', () => {});
+        child.stdin.end(input);
+      }
     } catch (e) {
       ticket.done();
       throw e;
@@ -316,7 +335,7 @@ export function execFileOffThread(cmd: string, args: string[], opts: ThreadExecO
   pending.set(id, finish);
   w.ref();
   try {
-    w.postMessage({ id, cmd, args, opts: { ...rest, env: { ...(rest.env ?? process.env) }, encoding: rest.encoding ?? 'utf8' } });
+    w.postMessage({ id, cmd, args, opts: { ...rest, env: { ...(rest.env ?? process.env) }, encoding: rest.encoding ?? 'utf8' }, ...(input !== undefined ? { input } : {}) });
   } catch (e) {
     pending.delete(id);
     if (!pending.size && !launches.size) w.unref();

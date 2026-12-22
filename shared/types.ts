@@ -129,6 +129,8 @@ export type UserRole = 'owner' | 'member';
 
 export interface UserInfo extends Requester {
   role: UserRole;
+  /** w8945: holds the portal grant (auth.ts portalRole): has a portal orchestrator at the hub. Only the hub sets it. */
+  portal?: true;
 }
 
 export type SessionStatus =
@@ -207,11 +209,37 @@ export interface SessionInfo {
    */
   followUpOn?: { id: string; at: string; by: string };
   model?: string;
+  /**
+   * w8703: why a worker's model does not follow its person's default model (Settings, "Claude pool"): "asked", a person
+   * named it (a dashboard start on another model, or start_agent with model_reason "asked: <their words>"); "auto", it was
+   * started for nobody (the dispatcher's own start with no request) and stays on Auto. Absent: its next process starts on
+   * its person's default model when that differs from the one it runs on (server/workerModel.ts workerModelWant).
+   */
+  modelPinned?: 'asked' | 'auto';
+  /** w9100: started as a small task (start_agent "small: <why>"): its model follows its person's small-task list, not Workers. */
+  modelList?: 'small';
+  /**
+   * w8703: the model Auto gives this worker (config defaultModel, or the model it ran on before its person's default model
+   * moved it), kept while a default model forces another, so a return to Auto moves it back.
+   */
+  modelAuto?: string;
   permissionMode: PermissionMode;
   /** Reasoning effort for this session's model; unset = the server default (config worker.effort). */
   effort?: EffortLevel;
   /** The Claude Code session id, used to resume after a restart. */
   sdkSessionId?: string;
+  /**
+   * w8996: the runtime a coordinator's sdkSessionId belongs to ("agy": an Antigravity CLI conversation; absent: Claude Code's),
+   * and its conversation on the other one, kept while it runs here, so a fall back to Claude and the move back each resume theirs.
+   */
+  runtime?: 'agy';
+  otherRuntimeSession?: string;
+  /**
+   * w9304: the conversation its last resume asked for that its runtime no longer has ("No conversation found with session
+   * ID"), set by its process as it cleared sdkSessionId. `heal`: the portal starts it again in a fresh conversation with a
+   * hand-off from its transcript (server/conversationHeal.ts); false when one was healed less than an hour before (a loop guard).
+   */
+  conversationLost?: { id: string; at: string; heal: boolean };
   /**
    * The Claude account its current process started on, as an account source key (server/usage.ts
    * accountKeyOf: "token:<sha256 prefix>" or "host:login"). Set by this host's own sessions only; a Mac's
@@ -250,6 +278,8 @@ export interface SessionInfo {
    * ahead of it (a process that started from zero adds to costUsd, not to this). Absent on sessions older than w1161.
    */
   sdkCostUsd?: number;
+  /** w9202: the same for the session's agy processes (a coordinator switches engines per turn): sdkCostUsd stays Claude's. */
+  agySdkCostUsd?: number;
   pendingPermissions: PendingPermission[];
   /** Last assistant text of the most recent finished turn, trimmed; for cards and summaries. */
   lastResult?: string;
@@ -263,6 +293,11 @@ export interface SessionInfo {
   requestedBy?: Requester;
   /** Kind 'orchestrator' only: the dispatcher or a person's own. Absent on an orchestrator older than this field. */
   orchestratorRole?: OrchestratorRole;
+  /**
+   * w8945 (docs/multi-project.md §8.1 H3): a person's own orchestrator for the portal (FF Factory's own work, the portal's
+   * ledger), beside their orchestrator for the hub's project. Role 'personal'; personalOf finds it only when asked for it.
+   */
+  portal?: true;
   /** Who the latest message a person (or the orchestrator for a person) sent this session came from. */
   lastRequestedBy?: Requester;
   /**
@@ -276,6 +311,13 @@ export interface SessionInfo {
    * same bubble until the person replies to one, the orchestrator closes it (close_question) or the person clears it.
    */
   forYou?: ForYouMark[];
+  /**
+   * w9224: compact one-line digest of display-only harness notices appended as plain system lines in this personal
+   * orchestrator's chat feed while it slept. Delivered to the orchestrator on its next real turn and then cleared.
+   */
+  displayDigest?: string[];
+  /** w9224: how many older displayDigest lines were dropped after hitting MAX_DISPLAY_DIGEST. */
+  displayDigestOmitted?: number;
   /**
    * Where this chat's transcript was (its last seq) when it last messaged each person, by lowercased user id (w2758): their
    * [person message]s after it are the ones a message to them may answer (Orchestrators.answersFor).
@@ -326,6 +368,11 @@ export interface SessionInfo {
    * (close_question) or its request closes. Server/orchestrators.ts observeAsk keeps it.
    */
   openAsks?: OpenAsk[];
+  /**
+   * w9232: recently answered or closed ask_person cards of this orchestrator chat (bounded to 30 days / RECENT_ASKS_KEPT),
+   * so other chats of the same person can detect cross-chat duplicates and relay existing decisions instead of re-asking.
+   */
+  recentAsks?: RecentAsk[];
   /**
    * Machine sessions (w691): a message to it found no agent host to run in ("could not start its agent host: …"). Nothing
    * runs for it whatever its status says (an older daemon went on reporting it mid-turn): the ledger shows its request
@@ -725,6 +772,19 @@ export interface MachineStats extends HostStats {
   playerCache?: PlayerCacheReport;
   /** Its ffu build slots (w5912, machine/ffuSlots.ts slotsReport); absent: an older daemon, or no slot made there yet. */
   ffuSlots?: FfuSlotsReport;
+  /**
+   * w8913 S4: the other projects' agents there, as this page's person may see them (server/machineCensus.ts labelOthers):
+   * a project's name only with a grant to it, the rest summed as "other projects". Added per person as it is sent.
+   */
+  others?: OtherProjectCount[];
+}
+
+/** w8913 S4: another project's agents on a machine, for one viewer: `project` and `cap` only with a grant to it. */
+export interface OtherProjectCount {
+  name: string;
+  workers: number;
+  project?: string;
+  cap?: number;
 }
 
 /**
@@ -748,6 +808,10 @@ export interface FfuSlotView {
   usedAt?: string;
   free: boolean;
   stale: boolean;
+  /** w8597: free only on the shorter limits while another worker asks and none is free: the daemon's sweep frees it even from a running holder. */
+  contended?: boolean;
+  /** w8597: freed on the shorter limits and still unused: the daemon's sweep marks it checked, so a Low worker's take may reset it. */
+  recheck?: boolean;
   /** Why it is or is not free, as `ffu-slot list` says it. Left out of the page state (server/ffuSlotsView.ts pageStats). */
   why?: string;
   /** Its target's size as the daemon's last clean-up pass measured it (bytes), and when (ISO); absent: not measured yet. */
@@ -772,7 +836,7 @@ export interface FfuSlotsReport {
    * `since` is when each first asked, `seen` when it last did. The portal offers one that has waited long a move to a computer
    * with a free slot (shared/capacity.ts ffuMoveOffers).
    */
-  waiters?: { session: string; since: string; seen: string; branch?: string }[];
+  waiters?: { session: string; since: string; seen: string; branch?: string; disk?: boolean }[];
 }
 
 /**
@@ -1393,6 +1457,19 @@ export interface Machine {
    */
   noPlayers?: string;
   /**
+   * w8509: its work settings (noBuildWork, noLoadTests, noGpuWork) as machine_settings set them, with who, why and when. A
+   * setting with no entry takes its default (shared/workSettings.ts WORK_SETTING_DEFAULTS: LothLaptop no load tests and no
+   * GPU work, BEAST no load tests); an entry with on: false turns a default off.
+   */
+  workSettings?: import('./workSettings.ts').WorkSettingsRecord;
+  /**
+   * w9551: how many CI runners of each kind it runs, as ci_runners set them, with who, why and when. A kind with no entry
+   * takes its default (shared/ciRunnerCounts.ts CI_RUNNER_COUNT_DEFAULTS), else all its runners.
+   */
+  ciRunnerCounts?: import('./ciRunnerCounts.ts').CiRunnerCountsRecord;
+  /** w9551: its CI runners and their live state, as its daemon last said (machine/ciRunnerScale.ts). */
+  ciRunners?: import('./ciRunnerCounts.ts').CiRunnersReport;
+  /**
    * Why it is play-only (w1946, add_machine play_only; docs/machines.md "A play-only timing machine"): it takes no workers,
    * no standing agents and no sandbox, and runs the timed A/B legs other computers build (timed_run, server/timedRuns.ts)
    * under its own exclusive bench ticket. Unset or "": an ordinary computer.
@@ -1413,7 +1490,7 @@ export interface Machine {
   sessionIds: string[];
   /** Reported by the daemon. */
   /** baseline (w6603, shared/machineBaseline.ts): its tools' versions and feature keys, for the per-OS drift check. */
-  info?: { hostname: string; os: string; node: string; claude?: string; daemon: string; platform?: MachinePlatform; baseline?: MachineBaseline; machineConfig?: MachineConfigReport };
+  info?: { hostname: string; os: string; node: string; claude?: string; daemon: string; platform?: MachinePlatform; baseline?: MachineBaseline; machineConfig?: MachineConfigReport; terminalWindows?: number };
   /** Its own gh login as its daemon last read it (w1463, shared/ghLogin.ts): the account and scope names, never the token. */
   gh?: GhLogin;
   /** Its Steam client as its daemon last read it (w2459, shared/steam.ts): installed, running, the signed-in account id and name. */
@@ -2226,6 +2303,8 @@ export interface CleanupSummary {
   failed?: number;
   /** Free space after the pass on the fullest disk volume it watches (home, data, ...): never a RAM-backed one (w566). */
   freeBytes?: number;
+  /** w9602: a path on the volume freeBytes was read from (the fullest watched), so the figure names its drive. */
+  freePath?: string;
   /** Temp folders on a volume apart from that disk, each as RAM (a tmpfs) or a disk volume of its own: shown, never counted. */
   temp?: { path: string; freeBytes?: number; totalBytes?: number; ram: boolean }[];
   softFreeGB: number;
@@ -2263,6 +2342,16 @@ export interface CleanupSummary {
   freeReadAt?: string;
   /** The pass's interval in minutes, set when the pass ran longer than it (w6551). */
   overranMinutes?: number;
+  /** w8623: the after-pass measurements ("stale libraries", "consumers") that did not answer in time and were dropped. */
+  cutShort?: string[];
+  /** w8603: a pass a daemon restart cut off (cutOffEntry): its step, how long it was in it, and the line that says so. */
+  cutOff?: boolean;
+  cutOffStep?: string;
+  cutOffStepMs?: number;
+  text?: string;
+  /** w6044/w8603: the released ffu slots' first step run alone beside a pass; duringLow when that pass was low. */
+  ffuFirstAlone?: boolean;
+  duringLow?: boolean;
 }
 
 export interface DrainStatus {
@@ -2327,6 +2416,12 @@ export interface PlanUsage {
    * passed counts as 0% either way. Never stored; computed when the numbers are read.
    */
   reading?: { kind: 'persisted' | 'stale'; asOf: string; ageMs: number; why: string };
+  /**
+   * w8924: Claude refused the token itself (an auth or entitlement refusal: organization disabled, subscription revoked, an
+   * invalid or revoked token), as UsageTracker.markRefused recorded it: unusable for every job until a person clears the mark
+   * (clear_token_mark, the Refresh usage button) or the token is rotated. Never stored with the reading; added when read.
+   */
+  refused?: { at: string; why: string };
 }
 
 /**
@@ -2387,6 +2482,16 @@ export interface AppSettings {
   /** Each person's heartbeat, by user id: while their workers are mid-turn, their orchestrator is woken every N minutes. */
   heartbeat?: Record<string, number>;
   /**
+   * w9701: the portal's own repo-wide CI holds, kept on no request: a trunk-red hold per repo (server/trunkHold.ts) while
+   * its trunk does not build. Cleared ones stay a week for their record.
+   */
+  ciHolds?: CiHold[];
+  /**
+   * w9702: the CI priority queue of each repo (server/ciQueue.ts), by "owner/repo" lower-case: the PR gate runs FF Factory
+   * holds back (cancelled while queued, on no runner) until a runner is free for them, highest priority first.
+   */
+  ciQueue?: Record<string, CiQueueState>;
+  /**
    * The events each person closed a banner about, by user id (lowercase): a restart the VM watchdog made, as
    * `shared/dismissals.ts` unitEventKey. The banner stays hidden for those events and returns for a new one (w751).
    */
@@ -2397,6 +2502,46 @@ export interface AppSettings {
    * set_pool. Only the Claude token follows it: the GitHub token stays the person's own.
    */
   pool?: Record<string, string>;
+  /**
+   * Each person's default Claude model, by user id (w8628, server/modelPrefs.ts): "fable", "opus" or "sonnet" forces that
+   * model on their orchestrator and the workers and ops jobs started for them; no key is "auto" (today's
+   * per-role models). Set in Settings, "Claude pool", or with set_default_model.
+   */
+  model?: Record<string, string>;
+  /** Each person's Antigravity CLI (agy) model, by user id (w8628): "neon" or "neon-xhigh"; no key is "auto" (agy's default, Neon). */
+  geminiModel?: Record<string, string>;
+  /**
+   * w9100 / w9194: each person's model lists, by user id (shared/modelPriority.ts): "chat" (their orchestrator), "worker" and
+   * "small" (workers the dispatcher is sure are small), each a Primary tier (across Claude and Gemini: the usable one with the
+   * highest weighted quota score is used) and a Fallback tier (strict order, when no primary model can run). A list not kept is
+   * Auto. Replaces `model` and `geminiModel`, migrated into it once at load (migrateModelSettings) and not read after.
+   */
+  modelLists?: Record<string, { chat?: ModelTiers; worker?: ModelTiers; small?: ModelTiers }>;
+  /** w9100: the dispatcher's model list, for the whole portal (owners set it); absent: Auto. */
+  dispatcherModels?: ModelTiers;
+}
+
+/** w9100: a model list's two tiers (shared/modelPriority.ts ModelTiers). */
+export interface ModelTiers {
+  primary: string[];
+  fallback: string[];
+}
+
+/** w9100: the model a person's lists pick now (GET /api/models), for the Settings page. */
+export interface ModelListView {
+  primary: string[];
+  fallback: string[];
+  auto: boolean;
+  /** The model in use now, its tier, its quota's reset and weighted score (%/day) when known. */
+  model: string;
+  tier: 'primary' | 'fallback';
+  resetsAt?: string;
+  score?: number;
+  /** Models that cannot run now, and why. */
+  skipped: { model: string; why: string }[];
+  /** Usable primary models it was picked over, with their resets and scores. */
+  passed: { model: string; resetsAt?: string; score?: number }[];
+  none?: true;
 }
 
 /** A person as the Settings pool menu lists them (w1717): whether they have a Claude pool another's work could run on. */
@@ -2643,8 +2788,10 @@ export interface WorkItem {
    * (answered its question, approved, declined, added a note, reopened, changed its priority, or joined it from Discord or
    * FFBox). Wins over `unattributed` and `requestedBy` (server/vault.ts tokenPersonForWork). Absent: nobody has acted since
    * it was filed, so the filer's (or the intake's default) apply. `why` is the log line's words; `at` the action's time.
+   * `githubUserId` (w9511): set when `userId`'s GitHub token cannot reach this request's repository, so the previous
+   * reachable GitHub token is kept while Claude/AI billing still switches to `userId`.
    */
-  runsFor?: { userId: string; displayName: string; at: string; why: string };
+  runsFor?: { userId: string; displayName: string; at: string; why: string; githubUserId?: string };
   /** Everyone it is for, the filer first, then the people whose requests were merged into it. They hear its news. */
   requesters: Requester[];
   /** Filed in a turn the person started (their own message), which the destructive tools require. */
@@ -2939,10 +3086,11 @@ export interface WorkItem {
   crashHolds?: CrashHold[];
   /**
    * w2217 (w2192 sat 3 h as "the dispatcher has it to decide"): how long it has sat undecided, status `new`. `since`: when
-   * the blocker watch first saw it so (its updatedAt then); `reofferedAt`: when FF Factory offered it to the dispatcher again,
-   * once, past UNDECIDED_BOUND_MS (shared/workState.ts). Cleared when it leaves `new`.
+   * the blocker watch first saw it so (its updatedAt then); `reofferedAt`: when FF Factory first offered it to the dispatcher
+   * again, past UNDECIDED_BOUND_MS (shared/workState.ts; Stalled counts from it); w8685: `lastOfferAt` its latest such offer
+   * and `offers` how many, one every UNDECIDED_BOUND_MS while it stays undecided. Cleared when it leaves `new`.
    */
-  undecided?: { since: string; reofferedAt?: string };
+  undecided?: { since: string; reofferedAt?: string; lastOfferAt?: string; offers?: number };
   /** The computers the dispatcher said can take it when it queued it for capacity (decide_work queue `needs`, w643). */
   queuedFor?: { at: string; needs?: string[] };
   /**
@@ -3015,10 +3163,24 @@ export interface WorkItem {
    */
   movedOff?: Record<string, string>;
   /**
+   * Sessions a message for a worker it had been moved off put on it beside another worker still on it (w8545, w8661:
+   * Orchestrators.markRescue, from Agents.startFreshSession or the same session put back), session id to when: a
+   * stand-down or rescue session. It is never the worker the w2079 move, a message for its old worker or a forwarded
+   * message (heirOf) counts as holding the request. Its turn end takes it off when nothing of its own is pending beside
+   * another worker, or its report hands the request on (plainHandOverTo). Only a give-back (decide_work link) clears it;
+   * a merge and a move for room carry it.
+   */
+  rescueSessions?: Record<string, string>;
+  /**
    * The repository the work is in, "owner/name" (w1098; request_work `repo`). Placement reads `needs`, which is derived
    * from it when the request is filed, never guessed later from the brief.
    */
   repo?: string;
+  /**
+   * w8945 (docs/multi-project.md §8.1 H3): the ledger the request is in. 'portal': the portal's own (FF Factory's work),
+   * listed and answered at the All projects view's FF Factory entry; absent: the hub's project's (Final Factory's).
+   */
+  ledger?: 'portal';
   /**
    * w4553: the files an ffu row is expected to edit, the paths its start_agent prompt named. With the paths its
    * title and brief name, they are checked before another ffu row starts (server/ffuOverlap.ts).
@@ -3094,6 +3256,11 @@ export interface WorkHandedUp {
   to: string[];
   /** The requests filed for it since (their ids). */
   filed: string[];
+  /**
+   * w9430: which item (1-based, as file_follow_ups numbers them) became which request, for the ones file_follow_ups filed or
+   * found filed already, so a later call never files that item again (w9474 re-filed w9311's item 12, filed as w9394).
+   */
+  filedItems?: { n: number; id: string }[];
   /** When the requester's orchestrator was sent them again (once, 2 h after the hand-up: Orchestrators.handUpStep, w4352). */
   remindedAt?: string;
   /**
@@ -3107,6 +3274,13 @@ export interface WorkHandedUp {
    * request_work limit included) or Drop them. Nothing files them by itself.
    */
   card?: string;
+  /**
+   * w9032 (w8829: "is active: question_for hands on a question it waits on" refused): the person they were handed on to
+   * (update_work question_for): the card and its Waiting on input are theirs from then on (handUpPerson).
+   */
+  for?: Requester;
+  /** w9032: when its card closed with its person's question about it; a card again HAND_UP_CARD_MS after (handUpStep). */
+  cardDeferredAt?: string;
   /**
    * w5577: the person dropped them (the card's Drop, Orchestrators.dropHandUps), or w6581 their orchestrator did
    * (file_follow_ups drop, with a reason quoting the person or naming what made them outdated): nothing is pending after it.
@@ -3194,6 +3368,24 @@ export interface OpenAsk {
   request?: string;
   /** What happens once it is answered, as the orchestrator put it. */
   after?: string;
+  /** How many times the person typed a question back instead of clicking an option (w9238). */
+  askedBack?: number;
+}
+
+/** An ask_person question recently answered or closed (w9232, SessionInfo.recentAsks). */
+export interface RecentAsk {
+  seq: number;
+  at: string;
+  closedAt: string;
+  ask: Ask;
+  request?: string;
+  outcome: 'answered' | 'closed';
+  /** The person's chosen option/reply, or the reason it was closed. */
+  answer?: string;
+  /** How many times the person typed a question back on this card before it closed (w9238). */
+  askedBack?: number;
+  /** True when the person typed a free-text reply instead of clicking one of the card's options (w9238). */
+  typedReply?: boolean;
 }
 
 export interface WorkPr {
@@ -3360,6 +3552,77 @@ export interface CiHold {
   cleared?: { at: string; why: string };
   /** When it last gave a held request its CI wait back (the next waits CI_HOLD_STAGGER_MS from it). */
   releasedAt?: string;
+  /**
+   * w9701: what holds the CI. Absent or 'prs': PR CI waits for `prs` merging (w7945). 'trunk-red': FF Factory's own hold
+   * while the repo's trunk does not build (server/trunkHold.ts), kept on the portal (AppSettings.ciHolds), not a request.
+   * 'mass-merge': an operator's mass merge, kept on the batch request. Both wake each held worker once when they clear,
+   * staggered, to merge the trunk and push; neither ever stops a merge.
+   */
+  kind?: 'prs' | 'trunk-red' | 'mass-merge';
+  /** w9701, a trunk-red hold: the break it holds for. */
+  trunk?: TrunkBreak;
+  /** w9701, a mass merge: 'merging' while the batch merges (the trunk's own runs are coalesced), then 'checking'. */
+  phase?: 'merging' | 'checking';
+  /** w9701: when a mass merge's batch was marked merged and its one trunk check dispatched. */
+  mergedAt?: string;
+  /** w9701: runs FF Factory cancelled under this hold (counted, for its record and the report). */
+  cancelled?: { pr: number; trunk: number };
+  /** w9701, a mass merge: the trunk commit its last trunk check was dispatched at, and when (one check a trunk commit). */
+  checkSha?: string;
+  checkAt?: string;
+}
+
+/**
+ * w9702: one pull request FF Factory's CI queue holds back: its gate run was cancelled while it queued (or by a hold), and
+ * it is started again (re-run, or the trunk merged in first) when it is admitted.
+ */
+export interface CiQueueEntry {
+  /** "owner/repo#123". */
+  ref: string;
+  /** The head commit whose run was held back (moved to the new head when FF Factory merged the trunk in). */
+  head: string;
+  /** The run cancelled (re-run on admission when the branch already holds the trunk's tip). */
+  run: number;
+  /** When it joined the queue: its run's creation, kept through re-pushes, so it keeps its place by age. */
+  since: string;
+  /** Why it is held back: 'queue' (no free runner), or a hold's id that cancelled it. */
+  why: string;
+  /** Set when admitted: its run was re-run or the trunk merged in, and its new run is let through. */
+  admittedAt?: string;
+  /** How it was started: 'rerun', or 'merged' (the trunk merged in on GitHub; `head` then names the new head once read). */
+  how?: 'rerun' | 'merged';
+  /** The head before FF Factory merged the trunk in (its waits are moved from it to `head`). */
+  from?: string;
+  /** Set when merging the trunk in conflicted: its worker was woken to resolve it; a new head of its own re-queues it. */
+  conflict?: string;
+}
+
+/** w9702: a repo's CI queue state (AppSettings.ciQueue). */
+export interface CiQueueState {
+  entries: CiQueueEntry[];
+  /** The last look that read the runners and runs (fail open: past QUEUE_STALE_MS a held-back wait wakes as before). */
+  lookedAt?: string;
+  /** Counts, for its record and the report. */
+  counts?: { deferred: number; admitted: number; merged: number; conflicts: number };
+}
+
+/** w9701: a trunk build break, as read from the gate's build step logs (server/trunkHold.ts). */
+export interface TrunkBreak {
+  /** When the first run seen failing on it was created: a PR run created before it may be on the trunk before the break, so it is not cancelled. */
+  since?: string;
+  /** The first error, normalised: "<file>:<line>:<col> <message>". */
+  key: string;
+  /** The file it is in (forward slashes, repo-relative). */
+  file: string;
+  /** The error line itself, as the compiler printed it (clipped). */
+  error: string;
+  /** The trunk commits the failing runs merged into (newest last). */
+  bases: string[];
+  /** The runs and branches it was read from (the first two set the hold). */
+  runs: number[];
+  branches: string[];
+  /** The pull request heads whose gate failed on it: a CI wait on one of them is held, not woken (it failed on the trunk). */
+  heads?: string[];
 }
 
 /** w7945: the CI waits of a request that a repo-wide CI hold set aside. */
@@ -3430,6 +3693,8 @@ export interface WorkStalled {
   reason: string;
   /** superseded: the finished request that probably covers it. */
   by?: string;
+  /** w9032: blocked: the gates it had when what it waited on stalled, to be Blocked on again once that moves (BlockerWatch). */
+  gates?: WorkBlocker[];
 }
 
 /** Why and how the intake closed a request on its own: its branch or PR merged, or the request it is linked to is done. */
@@ -3834,7 +4099,8 @@ export interface BuildHold {
 /**
  * The project as the web app shows it (config `project`, docs/project.md; w2932): `custom` when it is not Final Factory,
  * so the sidebar names it; `product` is the product's name there (w15); `community` false hides the Max and FFBox strip; `heading` and `suggestions` replace the
- * orchestrator page's empty state. Absent from a server older than the field.
+ * orchestrator page's empty state, and `timerExample` the Timers dialog's example (w8938): each is sent only when the
+ * project's config sets it, and shared/projectHome.ts holds what the page shows without one. Absent from a server older than the field.
  */
 export interface ProjectView {
   name: string;
@@ -3844,6 +4110,7 @@ export interface ProjectView {
   community: boolean;
   heading?: string;
   suggestions?: string[];
+  timerExample?: string;
 }
 
 export interface AppState {
@@ -3887,10 +4154,14 @@ export interface AppState {
   usage?: PlanUsage;
   /** Every Claude account in use, with its plan usage; absent from a server older than this field. */
   accounts?: AccountUsage[];
+  /** w9018: every Antigravity CLI sign-in in the vault with its quota (Gemini 4 Neon); absent from a server older than this field. */
+  antigravity?: AgyPlan[];
   /** Each online machine's load, by machine id; absent from a server older than this field. */
   machineStats?: Record<string, MachineStats>;
   /** The signed-in person's own orchestrator: the chat the home page shows (docs/orchestrators.md). */
   orchestratorId: string;
+  /** w9008: the signed-in portal owner's master ("All projects") orchestrator at the hub; absent for non-portal users and cells. */
+  portalOrchestratorId?: string;
   /** The dispatcher; absent from a server older than this field. */
   dispatcherId?: string;
   /** Who this page is signed in as; absent from a server older than this field. */
@@ -3908,7 +4179,7 @@ export interface AppState {
   /** Computers with room that placement.minPriority reserves for higher work (w1643), with their lowest priority: a request at that level may use them. */
   reservedRoom?: { id: string; min: 'normal' | 'high' | 'urgent'; for: readonly ('game' | 'agent')[] }[];
   /** Each computer with room, id to its platform and no-timed-runs reason (w1944): work it cannot run is not Queued wrongly beside it. */
-  roomFit?: Record<string, { platform?: string; noTimedRuns?: string; noPlayers?: string; noBuildWork?: string }>;
+  roomFit?: Record<string, { platform?: string; noTimedRuns?: string; noPlayers?: string; noBuildWork?: string; noLoadTests?: string; noGpuWork?: string }>;
   /** Since when each computer has had room, `${kind}:${id}` to epoch ms (w1944): room younger than ROOM_STAND_MS is not yet WRONG. */
   roomSince?: Record<string, number>;
   /** How many more workers each computer with room takes, `${kind}:${id}` (w1944): its room goes to that many queued requests, in queue order. */
@@ -3919,7 +4190,7 @@ export interface AppState {
   intake?: IntakeSummary;
   /** The ledger cleanup (docs/orchestrators.md, "Ledger cleanup"): its switches and its last run. */
   ledger?: LedgerCleanupState;
-  config: { defaultModel: string; models: string[]; defaultBase: string; attachments: AttachmentSettings; live?: { enabled: boolean }; project?: ProjectView; quietChat?: boolean };
+  config: { defaultModel: string; models: string[]; defaultBase: string; attachments: AttachmentSettings; live?: { enabled: boolean }; project?: ProjectView; quietChat?: boolean; publicUrl?: string; lanUrl?: string };
   settings: AppSettings;
   /** The people the Settings pool menu offers (w1717); absent from a server older than the field. */
   poolPeople?: PoolPerson[];
@@ -4071,6 +4342,8 @@ export type ServerEvent =
   | { type: 'host'; host: HostStatus }
   | { type: 'usage'; usage: PlanUsage }
   | { type: 'accounts'; accounts: AccountUsage[] }
+  /** w9097: every Antigravity CLI sign-in with its quota and agents, as `AppState.antigravity`, whenever it changed. */
+  | { type: 'antigravity'; antigravity: AgyPlan[] }
   /** null: the machine went offline and its numbers are gone. */
   | { type: 'machine_stats'; id: string; stats: MachineStats | null }
   /** Keep-alive, every SOCKET_PING_MS: a page that hears nothing for longer treats its socket as dead. */
@@ -4090,6 +4363,8 @@ export interface CreateSandboxRequest {
   /** Copy the warm Library seed into the worktree (needed for a fast Unity start). Default true. */
   seedLibrary?: boolean;
   startUnity?: boolean;
+  /** The computer to make it on (w8985: a computer's page offers one there). Defaults to this host's own daemon. */
+  machine?: string;
 }
 
 export interface StartSessionRequest {
@@ -4112,6 +4387,8 @@ export interface SendMessageRequest {
   replyTo?: number;
   /** Names this send (w893): the page sends the same id again after an answer that never came, and the server takes the message once. */
   clientId?: string;
+  /** Dictated, wholly or in part, with the page's mic (w8923): the agent reads it with shared/replies.ts VOICE_LINE first. */
+  voice?: boolean;
 }
 
 /** An emoji reaction on a message of a person's orchestrator chat (w866), or taking it back with on: false. */
@@ -4139,10 +4416,13 @@ export interface PermissionDecisionRequest {
 // ---------------------------------------------------------------- the token vault (docs/vault.md, w512)
 
 /**
+ * `antigravity` (w8013): a person's Google account signed in to Google's Antigravity CLI (`agy`) on the portal, the files agy
+ * wrote at sign-in (vault.ts agyBundleProblem); it runs on the person's Google AI plan, not per-token billing. No run is given
+ * it yet; server/agyAccounts.ts checks it daily with `agy usage`.
  * `gemini` (w8013): a Google Gemini credential, an AI Studio API key on a person's Google account, held for a later Gemini
  * runtime. No run is given it yet (vault.ts `eligible`); server/geminiAccounts.ts checks it with one tiny call a day.
  */
-export type VaultKind = 'claude' | 'github' | 'env' | 'github-app' | 'gemini';
+export type VaultKind = 'claude' | 'github' | 'env' | 'github-app' | 'gemini' | 'antigravity';
 /**
  * The roles a machine run has (config claudeAccounts' names): sandbox workers, standing agents. `releases` (w5551) is no
  * run's: an entry granted to it reaches no agent and is read by the portal only for the daemon's own release jobs
@@ -4183,12 +4463,31 @@ export interface VaultEntryMeta {
   /** kind github-app: uninstall the app from accounts not in appOwners (DELETE /app/installations/{id}); default off. */
   uninstallOthers?: boolean;
   disabled?: boolean;
+  /**
+   * w8926 (docs/vault.md §17): a Claude entry the main portal lends this project's cell, its owner's own, kept in step
+   * with the main portal's vault while the owner allows it. id is the entry's id there; adopted: the cell held the same
+   * value under this name before, and the main portal took it over. Changed and removed only on the main portal.
+   */
+  fromHub?: { id: string; adopted?: true };
   /** The first 12 hex characters of the value's SHA-256 (for a Claude token, the usage meters' key without "token:"). */
   fingerprint: string;
   last4: string;
   createdAt: string;
   updatedAt: string;
   rotatedAt?: string;
+}
+
+/**
+ * w8926 (docs/vault.md §17): one project with a cell that the signed-in person owns, on the main portal's vault page:
+ * whether their own Claude entries are lent to it, whether that is their choice (else the default: on for the admin's
+ * own projects, off for everyone else), and the names of the entries that go.
+ */
+export interface VaultLending {
+  project: string;
+  name: string;
+  on: boolean;
+  chosen: boolean;
+  entries: string[];
 }
 
 export interface VaultStatus {
@@ -4213,6 +4512,67 @@ export type GithubAccess = 'read' | 'denied' | 'not-selected' | 'error';
  * quota or reset time for an API key (measured 2026-12-04: no rate-limit headers on a 200); a 429's QuotaFailure names the
  * limit that was hit, and that is all there is. Never its value.
  */
+/** A vault Antigravity CLI sign-in's last check (w8013, server/agyAccounts.ts): `agy usage`, and a one-word prompt when asked. */
+export interface AgyAccountHealth {
+  name: string;
+  owner?: string;
+  email?: string;
+  /** The vault entry's fingerprint: a session on it has the account `agy:<fingerprint>` (server/usage.ts accountKeyOf). */
+  fingerprint?: string;
+  checkedAt: number;
+  ok: boolean;
+  /** What `agy usage` printed (quota lines), secrets masked, at most 20 lines. */
+  usage?: string[];
+  /** w9018: those lines read as meters (server/agyAccounts.ts parseAgyUsage); absent when none could be read. */
+  quota?: AgyQuotaGroup[];
+  /** The one-word prompt's model and answer (a sign-in or a forced check only). */
+  model?: string;
+  reply?: string;
+  latencyMs?: number;
+  /** agy refreshed the sign-in during the check and the vault now holds the new files. */
+  refreshed?: boolean;
+  error?: string;
+}
+
+/**
+ * w9018: one quota group of an Antigravity plan as `agy usage` prints it (agy 1.5.23: "Gemini Models", "Claude and GPT
+ * models"), each window as a meter of the share used (agy prints the share remaining). A window agy did not print is absent.
+ */
+export interface AgyQuotaGroup {
+  group: string;
+  weekly?: UsageMeter;
+  fiveHour?: UsageMeter;
+}
+
+/**
+ * w9018: an Antigravity CLI sign-in on the usage sheet, beside the Claude accounts: its quota from the last check, and the
+ * portal's agents on it. No email, no token, no file of the sign-in.
+ */
+export interface AgyPlan {
+  name: string;
+  owner?: string;
+  /** When `agy usage` last ran for it (ms), 0 while not checked yet. */
+  checkedAt: number;
+  ok: boolean;
+  error?: string;
+  quota?: AgyQuotaGroup[];
+  /** The portal's agents whose process started on this sign-in, and how many of them are running. */
+  sessionIds: string[];
+  live: number;
+}
+
+/** The vault page's Antigravity sign-in in progress (server/agySignIn.ts): never holds a code or a token. */
+export interface AgySignInView {
+  id: string;
+  name: string;
+  owner?: string;
+  state: 'starting' | 'link' | 'finishing' | 'done' | 'failed';
+  /** The Google sign-in link the person opens (no secret: the code it gives back needs this sign-in's own verifier). */
+  url?: string;
+  startedAt: number;
+  error?: string;
+}
+
 export interface GeminiAccountHealth {
   name: string;
   fingerprint: string;
@@ -4340,4 +4700,22 @@ export interface VaultView {
   githubApps?: GithubAppHealth[];
   /** The Gemini credentials' last checks (w8013). */
   gemini?: GeminiAccountHealth[];
+  /** The Antigravity CLI sign-ins' last checks (w8013). */
+  antigravity?: AgyAccountHealth[];
+  /** The Antigravity CLI sign-in in progress on the vault page, if any (w8013). */
+  agySignIn?: AgySignInView;
+  /**
+   * w8924: each pooled Claude token's state as the pool reads it, by fingerprint: `pool:ok priority`, `pool:refused` ... and
+   * the line behind it (the meters, or why it is out). `refused`: Claude refuses the token itself, with when and why.
+   */
+  claude?: VaultClaudeState[];
+}
+
+/** w8924: a Claude token's pool state on the vault page. */
+export interface VaultClaudeState {
+  fingerprint: string;
+  /** `pool:ok priority`, `pool:refused`, ... (poolLabel). */
+  label: string;
+  text: string;
+  refused?: { at: string; why: string };
 }

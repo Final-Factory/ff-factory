@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { type Deps, type InstanceList, type State, followSelf, listProblem, lockHeld, logExits, takeLock, readState, rollTasks, settingsDiff, stableTarget, startScriptProblem, tick, writeJson } from './instance/update-all.ts';
+import { type Deps, type InstanceList, type State, DOWN_ALERT_STARTS, DOWN_START_MINUTES, StepTimeout, dirMark, followSelf, runWatched, listProblem, lockHeld, logExits, takeLock, readState, rollTasks, settingsDiff, stableTarget, startScriptProblem, tick, writeJson } from './instance/update-all.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
 const A = 'a'.repeat(40);
@@ -13,7 +13,7 @@ const B = 'b'.repeat(40);
 const LEAD = 'https://lead.test';
 
 /** A computer with instances: each portal answers its commit on its port; git moves HEAD; the portal drains on request. */
-function world(names: string[], o: { headOf?: Record<string, string>; failBuild?: (sha: string) => boolean; noHealth?: Set<string>; onMain?: boolean; ahead?: Set<string>; noControl?: Set<string> } = {}) {
+function world(names: string[], o: { headOf?: Record<string, string>; failBuild?: (sha: string) => boolean; noHealth?: Set<string>; onMain?: boolean; ahead?: Set<string>; noControl?: Set<string>; hang?: (name: string, where: 'prepare' | 'build', sha: string) => boolean } = {}) {
   const root = tmpDir('w14-');
   const port: Record<string, number> = {};
   const head: Record<string, string> = {};
@@ -60,7 +60,13 @@ function world(names: string[], o: { headOf?: Record<string, string>; failBuild?
     build(app) {
       const n = byApp(app);
       calls.push(`${n}: build ${head[n].slice(0, 1)}`);
+      if (o.hang?.(n, 'build', head[n])) throw new StepTimeout(`npm ci in ${app} made no progress for 8 min (no output and no change in node_modules, .bin), after 9 min; ended pid 1 and its children`);
       if (o.failBuild?.(head[n])) throw new Error('npm ci failed: boom');
+    },
+    async prepare(i, target) {
+      calls.push(`${i.name}: prepare ${target.slice(0, 1)}`);
+      assert.ok(up[i.name], 'the staging install runs while the portal still answers');
+      if (o.hang?.(i.name, 'prepare', target)) throw new StepTimeout(`npm ci in ${i.app}-staging ran over its limit of 20 min, after 20 min; ended pid 1 and its children`);
     },
     async stop(i) {
       calls.push(`${i.name}: stop`);
@@ -144,6 +150,7 @@ test('roll: each instance in turn is drained, stopped, updated, started, verifie
   assert.deepEqual(w.calls.filter((c) => c.startsWith('demo') && !c.includes('git rev-parse') && !c.includes('merge-base') && !c.includes('status')), [
     'demo: git fetch origin',
     'demo: control',
+    'demo: prepare b',
     'demo: stop',
     `demo: git checkout ${B}`,
     'demo: build b',
@@ -360,6 +367,7 @@ const d = {
     if (args.includes('checkout')) { w.head = args[args.length - 1]; keep(); }
     return { code: 0, out: '' };
   },
+  async prepare() {},
   build() {
     // The stand-in for npm ci: says it started, then sleeps until the test kills this process (and it).
     spawnSync(process.execPath, ['-e', 'require("fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 20000)', cfg.installingFile], { stdio: 'ignore' });
@@ -441,7 +449,7 @@ test('w7265: the marker is on disk before the task check and follows each step, 
   const w = world(['demo']);
   const s = stableState(w.root);
   await tick(w.list, s, w.d);
-  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['check', 'drain', 'stop', 'update', 'start', 'none']);
+  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['check', 'prepare', 'drain', 'stop', 'update', 'start', 'none']);
   assert.deepEqual(w.saved[0].rolling?.demo.tasks, ['ffdemo-portal']);
 });
 
@@ -459,7 +467,7 @@ test('w7265: a health check that fails after the roll puts the old commit back, 
   assert.deepEqual([...w.off], []);
   assert.equal(s.rolling, undefined);
   assert.equal(s.alerts, undefined, 'back on its old commit: nothing for a person');
-  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['check', 'drain', 'stop', 'update', 'start', 'rollback', 'none']);
+  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['check', 'prepare', 'drain', 'stop', 'update', 'start', 'rollback', 'none']);
 });
 
 test('w7265: a rollback that does not come up still enables the tasks and raises an ALERT in the log and the state', async () => {
@@ -576,6 +584,50 @@ test('w7265: a portal that is down with its tasks disabled and no roll of ours i
   assert.equal(s.alerts?.lens, undefined);
 });
 
+test('w8913: a portal down with its task enabled and no roll of ours gets its task started after 10 minutes, lead or no lead', async () => {
+  // left-to-solve, 2026-12-06: the roll's stop timed out, its Start found the task still running, then the portal exited
+  // cleanly; nothing started it again for 2.5 days.
+  const w = world(['demo', 'lens']);
+  const s = stableState(w.root);
+  w.setLead(undefined);
+  w.up.lens = false;
+  await tick(w.list, s, w.d);
+  w.advance(6);
+  await tick(w.list, s, w.d);
+  assert.ok(!w.calls.includes('lens: start'), `not before ${DOWN_START_MINUTES} min: ${w.calls.join(' | ')}`);
+  assert.ok(w.log.some((l) => l.startsWith('lens: its portal on') && l.includes('it may be starting')));
+  w.advance(5);
+  await tick(w.list, s, w.d, { dryRun: true });
+  assert.ok(!w.calls.includes('lens: start'), 'a dry run only says so');
+  assert.ok(w.log.some((l) => l.includes('lens: ') && l.includes('would start its task (dry run)')));
+  await tick(w.list, s, w.d);
+  assert.deepEqual(w.calls.filter((c) => c.endsWith(': start')), ['lens: start'], 'only the one that is down');
+  assert.equal(s.down?.lens?.starts, 1);
+  await tick(w.list, s, w.d);
+  assert.equal(s.down?.lens, undefined, 'it answers again');
+  assert.ok(w.log.some((l) => l.startsWith('lens: its portal answers again')));
+  assert.equal(s.alerts?.lens, undefined);
+
+  // A portal its starts do not bring back: started every 10 minutes, and a person alerted once after the third.
+  const start = w.d.start;
+  w.d.start = (i) => {
+    w.calls.push(`${i.name}: start`);
+  };
+  w.up.lens = false;
+  for (let k = 0; k < 5; k++) {
+    await tick(w.list, s, w.d);
+    w.advance(DOWN_START_MINUTES);
+  }
+  assert.equal(w.calls.filter((c) => c === 'lens: start').length, 1 + 4);
+  assert.equal(w.log.filter((l) => l.startsWith('lens: ALERT:') && l.includes(`started ${DOWN_ALERT_STARTS} times or more`)).length, 1, w.log.join(' | '));
+  w.d.start = start;
+  w.up.lens = true;
+  w.setLead(B.slice(0, 7));
+  await tick(w.list, s, w.d);
+  assert.equal(s.down?.lens, undefined);
+  assert.ok(w.log.some((l) => l.startsWith('lens: alert over')), 'the alert ends once it answers');
+});
+
 test('w7265: readState keeps the marker, the alerts and the last pass', (t) => {
   const dir = tmpDir('w7265-state-', t);
   const f = path.join(dir, 'update-all.json');
@@ -583,6 +635,9 @@ test('w7265: readState keeps the marker, the alerts and the last pass', (t) => {
   s.rolling = { demo: { from: A, to: B, at: 'x', step: 'update', tasks: ['t'], attempts: 1, pid: 1 } };
   s.alerts = { demo: 'down' };
   s.lastPass = { at: 'y', result: 'rolled none' };
+  // w9520: the portal-down clock (w8913) and the timed-out rolls' waits survive the pass too.
+  s.down = { demo: { since: 'a', last: 'b', starts: 1 } };
+  s.deferred = { demo: { to: B, until: 'z', why: 'npm ci ran over' } };
   writeJson(f, s);
   assert.deepEqual(readState(f), s);
 });
@@ -1115,4 +1170,119 @@ test('w7265: the lock is created exclusively; a stale one is taken over once and
   assert.equal(takeLock(lock, o, (l) => lines.push(l)), undefined);
   assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid));
   assert.match(lines.join(' | '), /took over a stale lock \(999999/);
+});
+
+test('w9520: an install that hangs beside the running portal never stops it, marks nothing failed, and the next instance still rolls', async () => {
+  const w = world(['lens', 'wingman'], { hang: (n, where) => n === 'lens' && where === 'prepare' });
+  const s = readState(path.join(w.root, 'none.json'));
+  await tick(w.list, s, w.d);
+  w.advance(6);
+  const r = await tick(w.list, s, w.d);
+  assert.deepEqual(r.rolled, ['wingman'], 'the cell behind it is not held up');
+  assert.equal(r.failed, undefined);
+  assert.ok(r.skipped.includes('lens'));
+  assert.ok(!w.calls.some((c) => c === 'lens: stop'), 'lens was never stopped: no downtime');
+  assert.equal(w.head.lens, A);
+  assert.ok(w.up.lens);
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.failed[B], undefined, 'a hung install says nothing about the commit');
+  assert.equal(s.rolling, undefined);
+  assert.equal(s.deferred?.lens.to, B);
+  assert.match(w.log.join('\n'), /lens: TIMEOUT: the roll to bbbbbbbbb timed out \(the install of bbbbbbbbb beside it timed out: npm ci in .* ran over its limit of 20 min.*Going on with the next instance/);
+  // Not tried again while it waits; tried again once retryMinutes have passed, and rolled once its install works.
+  w.calls.length = 0;
+  await tick(w.list, s, w.d);
+  assert.ok(!w.calls.some((c) => c.startsWith('lens: prepare')));
+  w.advance(61);
+  w.calls.length = 0;
+  const later = await tick(w.list, s, w.d);
+  assert.ok(w.calls.includes('lens: prepare b'), 'tried again after the wait');
+  assert.equal(later.skipped.includes('lens'), true, 'still hanging: waits again');
+  const w2 = world(['lens'], { hang: () => false });
+  const s2 = readState(path.join(w2.root, 'none.json'));
+  s2.deferred = { lens: { to: B, until: '2026-11-14T19:00:00.000Z', why: 'timed out' } };
+  await tick(w2.list, s2, w2.d);
+  w2.advance(6);
+  assert.deepEqual((await tick(w2.list, s2, w2.d)).rolled, ['lens'], 'a wait that is over does not hold it');
+  assert.equal(s2.deferred?.lens, undefined);
+});
+
+test('w9520: an install that hangs after the stop is ended, rolled back with the tasks enabled, and the next instance rolls', async () => {
+  let hangs = true;
+  const w = world(['lens', 'wingman'], { hang: (n, where, sha) => hangs && n === 'lens' && where === 'build' && sha === B });
+  const s = readState(path.join(w.root, 'none.json'));
+  await tick(w.list, s, w.d);
+  w.advance(6);
+  const r = await tick(w.list, s, w.d);
+  assert.deepEqual(r.rolled, ['wingman'], 'Wingman behind it is not held up');
+  assert.equal(r.failed, undefined);
+  assert.equal(w.head.lens, A, 'back on the previous commit');
+  assert.ok(w.up.lens, 'its portal answers again');
+  assert.deepEqual([...w.off], [], 'its tasks are enabled again');
+  assert.deepEqual(w.calls.filter((c) => c.startsWith('lens: ') && /prepare|stop|checkout|build|start/.test(c)), [
+    'lens: prepare b', 'lens: stop', `lens: git checkout ${B}`, 'lens: build b', `lens: git checkout ${A}`, 'lens: build a', 'lens: start',
+  ]);
+  assert.equal(s.failed[B], undefined);
+  assert.equal(s.rolling, undefined);
+  assert.equal(s.last.lens.ok, false);
+  assert.match(s.last.lens.note, /made no progress for 8 min.*rolled back/);
+  const res = JSON.parse(fs.readFileSync(path.join(w.data('lens'), 'update.result.json'), 'utf8'));
+  assert.equal(res.ok, false);
+  assert.match(w.log.join('\n'), /lens: TIMEOUT in its install of bbbbbbbbb with its portal stopped: npm ci .* made no progress/);
+  assert.match(w.log.join('\n'), /lens: TIMEOUT: the roll to bbbbbbbbb timed out/);
+  // The next try after the wait goes through.
+  hangs = false;
+  w.advance(61);
+  assert.deepEqual((await tick(w.list, s, w.d)).rolled, ['lens']);
+  assert.equal(w.head.lens, B);
+  assert.equal(s.deferred?.lens, undefined);
+});
+
+test('w9520: a real command that hangs silently is ended with its children for making no progress', async (t) => {
+  const dir = tmpDir('w9520-hang-', t);
+  const pidFile = path.join(dir, 'grandchild.pid');
+  // A parent that starts a child which sleeps silently (npm, and the node it runs), and sleeps itself.
+  const script = `const {spawn}=require('child_process');const c=spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore'});require('fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));setTimeout(()=>{},60000)`;
+  const t0 = Date.now();
+  await assert.rejects(runWatched(process.execPath, ['-e', script], { cwd: dir, what: 'npm ci in test', limitMs: 20_000, stallMs: 600, pollMs: 100, watch: [path.join(dir, 'node_modules')] }), (e: Error) => {
+    assert.ok(e instanceof StepTimeout);
+    assert.match(e.message, /^npm ci in test made no progress for \d+ s \(no output and no change in node_modules\)/);
+    return true;
+  });
+  assert.ok(Date.now() - t0 < 15_000, 'ended long before its own end');
+  if (process.platform !== 'win32') {
+    const gc = Number(fs.readFileSync(pidFile, 'utf8'));
+    let gone = false;
+    for (let k = 0; k < 100 && !gone; k++) {
+      try {
+        process.kill(gc, 0);
+        await new Promise((r) => setTimeout(r, 100));
+      } catch {
+        gone = true;
+      }
+    }
+    assert.ok(gone, 'its child was ended too');
+  }
+});
+
+test('w9520: output or a growing folder is progress; the hard limit still ends it; a failure is not a timeout', async (t) => {
+  const dir = tmpDir('w9520-progress-', t);
+  // Prints every 100 ms: never stalls, so only the limit ends it.
+  await assert.rejects(runWatched(process.execPath, ['-e', 'setInterval(()=>console.log("GET 200 x"),100)'], { cwd: dir, what: 'npm ci', limitMs: 1200, stallMs: 500, pollMs: 100 }), (e: Error) => {
+    assert.ok(e instanceof StepTimeout);
+    assert.match(e.message, /ran over its limit of 1 s.*last output: GET 200 x/);
+    return true;
+  });
+  // Silent, but adds a package folder every 100 ms for 1.5 s: progress, so it finishes.
+  const nm = path.join(dir, 'node_modules');
+  fs.mkdirSync(nm);
+  const grow = `let k=0;const t=setInterval(()=>{require('fs').mkdirSync(require('path').join(${JSON.stringify(nm)},'p'+k++));if(k>15)clearInterval(t)},100)`;
+  const ok = await runWatched(process.execPath, ['-e', grow], { cwd: dir, what: 'npm ci', limitMs: 20_000, stallMs: 500, pollMs: 100, watch: [nm] });
+  assert.ok(ok.ms >= 1400);
+  assert.notEqual(dirMark([nm]), dirMark([path.join(dir, 'nothing')]));
+  await assert.rejects(runWatched(process.execPath, ['-e', 'console.error("npm ERR! code EINTEGRITY");process.exit(1)'], { cwd: dir, what: 'npm ci', limitMs: 20_000, stallMs: 5000 }), (e: Error) => {
+    assert.ok(!(e instanceof StepTimeout));
+    assert.match(e.message, /npm ci failed \(code 1\): npm ERR! code EINTEGRITY/);
+    return true;
+  });
 });

@@ -126,7 +126,7 @@ export function smallTimedStates(places: readonly Computer[], prefs: PlacementPr
   const hold = holdOf(prefs);
   const avoid = avoidOf(prefs);
   return places
-    .filter((p) => !p.noTimedRuns && isSmallTimed(p) && p.id !== here && (!platform || p.platform === platform))
+    .filter((p) => !p.noTimedRuns && !p.noLoadTests && !p.noBuildWork && !p.noGpuWork && isSmallTimed(p) && p.id !== here && (!platform || p.platform === platform))
     .map((p): SmallState => {
       if (hold.has(p.id)) return { id: p.id, state: 'unable', why: `${p.id} is held (${hold.get(p.id)})` };
       if (avoid.has(p.id)) return { id: p.id, state: 'unable', why: `${p.id} is avoided (${avoid.get(p.id)})` };
@@ -241,11 +241,38 @@ export function decideTimedPlace(a: TimedPlaceInput): TimedPlaceDecision {
   const os = a.platform === 'win32' ? ' on Windows' : a.platform === 'darwin' ? ' on macOS' : '';
   if (a.exempt === 'approved') return { verdict: 'here', why: `a person approved this worker a longer exclusive turn on ${here?.id ?? 'this computer'} (w3186)` };
   if (a.exempt) return { verdict: 'here', why: 'the nightly times on its own computer (w1832)' };
+  const barOf = (c: Computer | undefined): string | undefined =>
+    !c
+      ? undefined
+      : c.noTimedRuns
+        ? `${c.id} takes no timed runs (${c.noTimedRuns}; w1861)`
+        : c.noGpuWork
+          ? `${c.id} takes no GPU work (${c.noGpuWork}; w8509, w9771)`
+          : c.noLoadTests
+            ? `${c.id} takes no load tests (${c.noLoadTests}; w8509, w9287, w9771)`
+            : c.noBuildWork
+              ? `${c.id} takes no build work (${c.noBuildWork}; w8509)`
+              : undefined;
   if (a.pinned) {
     // w2521: before every other rule, w2055's idle computer and same_machine included: a pin is a hardware need, not a cost.
+    // w9771: except when the pinned machine's work settings bar timed/GPU/load work (noLoadTests, noGpuWork, noBuildWork,
+    // noTimedRuns) — never run there even when the brief names it; measure on a permitted timing machine and scale.
     const id = a.pinned.id;
+    const p = a.places.find((c) => c.id === id) ?? (here?.id === id ? here : undefined);
+    const pinnedBar = barOf(p);
+    if (pinnedBar) {
+      const smallForPin = smallTimedRank(a.places, a.prefs, a.platform, id, a.now, a.waitMs);
+      const allForPin = [...a.places].filter((c) => c.id !== id && !timedEligible(c, a.prefs ?? {}, a.platform)).sort(bySize).map((c) => c.id);
+      const needs = smallForPin.length ? smallForPin.map((c) => c.id) : allForPin;
+      const where = smallForPin.length ? smallForPin.map(sizeText).join(' > ') : needs.length ? needs.join(' > ') : 'a permitted timing machine';
+      return {
+        verdict: 'elsewhere',
+        needs,
+        ...(a.ownLeg ? { ownLeg: a.ownLeg.id } : {}),
+        why: `${pinnedBar}, even though the brief names ${id} (${a.pinned.why}): do not run timed or load work on ${id}. Measure on a permitted timing machine (${where}) instead and scale the numbers for ${id}, labeling scaled numbers as estimates (w9771)`,
+      };
+    }
     if (here?.id === id) return { verdict: 'here', pinned: true, why: `it must run on ${id} (${a.pinned.why}), and this is ${id}` };
-    const p = a.places.find((c) => c.id === id);
     const state = !p ? 'not known to the portal now' : !p.online ? 'offline now' : hasRoom(p) ? 'free now' : `busy now (${p.live} of ${p.maxAgents} agent slot${p.maxAgents === 1 ? '' : 's'} live)`;
     return { verdict: 'elsewhere', needs: [id], pinned: true, ...(a.ownLeg ? { ownLeg: a.ownLeg.id } : {}), why: `it must run on ${id} only (${a.pinned.why}): the leg waits on ${id}, which is ${state}, and starts there by itself when ${id} can take it; it never falls back to another computer, however idle (w2521)` };
   }
@@ -255,21 +282,22 @@ export function decideTimedPlace(a: TimedPlaceInput): TimedPlaceDecision {
   // w4621: the computers a leg was filed for that take no timed runs now (the m3, which runs no game players: w4584 was filed
   // for it before the portal knew) drop out, so the leg never moves toward a computer that cannot run it.
   const filed = a.ownLeg ? ownLegTargets(a.ownLeg.small, a.places) : undefined;
-  if (here.noTimedRuns && a.ownLeg) {
+  const hereNo = barOf(here);
+  if (hereNo && a.ownLeg) {
     const need = filed!.ok.filter((id) => id !== here.id);
     const to = need.length ? need : small.map((c) => c.id);
-    return { verdict: 'elsewhere', ownLeg: a.ownLeg.id, needs: to, why: `${here.id} takes no timed runs (${here.noTimedRuns}; w1861), and ${a.ownLeg.id} is itself the timed leg: it moves${to.length ? ` to ${to.join(' > ')}` : ''}, and no new leg is filed (w2610)${filed!.dropped.length ? `; not ${filed!.dropped.join('; ')} (w4621)` : ''}` };
+    return { verdict: 'elsewhere', ownLeg: a.ownLeg.id, needs: to, why: `${hereNo}, and ${a.ownLeg.id} is itself the timed leg: it moves${to.length ? ` to ${to.join(' > ')}` : ''}, and no new leg is filed (w2610)${filed!.dropped.length ? `; not ${filed!.dropped.join('; ')} (w4621)` : ''}` };
   }
-  if (here.noTimedRuns) {
+  if (hereNo) {
     if (!small.length) {
       // w2147 (lothsahn: "Stop asking to bring computers online ... Use and schedule resources based on what you have. Don't
       // ask for permission"): no small computer can take it now, so the leg is still filed, Queued for every computer that
       // takes timed runs (smallest first, offline ones included); timedLegStep re-places it each pass (w2055) and it starts
       // by itself on the first that fits. Never "ask an operator".
       const all = [...a.places].filter((c) => c.id !== here.id && !timedEligible(c, a.prefs ?? {}, a.platform)).sort(bySize).map((c) => c.id);
-      return { verdict: 'elsewhere', needs: all, why: `${here.id} takes no timed runs (${here.noTimedRuns}; w1861) and no small computer${os} that takes them can take it now: the leg waits Queued${all.length ? ` for ${all.join(' > ')}` : ''} and starts by itself on the first that comes online or frees up, in the timing order (w2055; w2147: a capacity wait, never a question for a person)` };
+      return { verdict: 'elsewhere', needs: all, why: `${hereNo} and no small computer${os} that takes them can take it now: the leg waits Queued${all.length ? ` for ${all.join(' > ')}` : ''} and starts by itself on the first that comes online or frees up, in the timing order (w2055; w2147: a capacity wait, never a question for a person)` };
     }
-    return { verdict: 'elsewhere', needs: small.map((c) => c.id), why: `${here.id} takes no timed runs (${here.noTimedRuns}; w1861): the leg goes to ${smallText}` };
+    return { verdict: 'elsewhere', needs: small.map((c) => c.id), why: `${hereNo}: the leg goes to ${smallText}` };
   }
   const sm = a.sameMachine?.replace(/\s+/g, ' ').trim();
   if (sm) return { verdict: 'here', why: `its numbers must come from ${here.id}: "${sm.slice(0, 200)}" (both sides of an A/B stay on one machine)` };
@@ -331,6 +359,9 @@ export function ownLegTargets(ids: readonly string[], places: readonly Computer[
   for (const id of ids) {
     const c = places.find((p) => p.id === id);
     if (c?.noTimedRuns) dropped.push(`${id} takes no timed runs (${c.noTimedRuns})`);
+    else if (c?.noLoadTests) dropped.push(`${id} takes no load tests (${c.noLoadTests})`);
+    else if (c?.noBuildWork) dropped.push(`${id} takes no build or test work (${c.noBuildWork})`);
+    else if (c?.noGpuWork) dropped.push(`${id} takes no GPU work (${c.noGpuWork})`);
     else ok.push(id);
   }
   return { ok, dropped };

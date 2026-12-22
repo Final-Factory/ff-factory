@@ -33,6 +33,7 @@ import { daemonStateFile, readDaemonState, removeDaemonState, writeDaemonState }
 import type { RunnerCensus } from './benchRunners.ts';
 import type { Proc } from './unity.ts';
 import { sameRoot as sameRootOn } from './leftovers.ts';
+import { MAX_THROTTLE_PROCS, type ProcessThrottleEvent, type ProcessThrottleProc } from '../shared/processThrottle.ts';
 
 export interface WinCiFirstSettings {
   /** The os.setPriority value agents' processes go to (os.constants.priority: BELOW_NORMAL 10, LOW 19 is the idle class). */
@@ -43,12 +44,11 @@ export interface WinCiFirstSettings {
   warnEveryMs: number;
 }
 
-// Idle, not BelowNormal: LothDesktop's runners run their jobs at BelowNormal themselves (the daemon restarts a runner
-// with Start-ScheduledTask, whose default task priority 7 is BelowNormal, and a job's processes inherit it; measured
-// 2026-11-26 17:46Z, both workers at BelowNormal). BelowNormal would only put the agents' tools level with the jobs. Since
-// w6163 machine/runnerPriority.ts raises LothDesktop's runners to Normal; Idle keeps the tools below the jobs either way.
+// BelowNormal, not Idle (w9269): machine/runnerPriority.ts (w6163) raises LothDesktop's CI runners to Normal, so
+// BelowNormal still yields to CI builds without starving agents' processes (such as ffu.exe) to a fake hang. At Idle
+// beside a Normal busy loop, ffu.exe used 0.1 s CPU in 150 s (w9252).
 export const LOTHDESKTOP_CI_FIRST: WinCiFirstSettings = {
-  priority: os.constants.priority.PRIORITY_LOW,
+  priority: os.constants.priority.PRIORITY_BELOW_NORMAL,
   warnCores: 4,
   warnEveryMs: 5 * 60_000,
 };
@@ -64,7 +64,7 @@ export type WinCiFirstMode = 'off' | 'warn' | 'enforce';
  * What enforcing lowered, by `pid@start`: the priority it had, when it was lowered, its host's pid, and when it was raised
  * back (kept one more raise, for what it started in the seconds before that, which the listing could not show yet).
  */
-export type Lowered = Record<string, { prev: number; at: number; host?: number; raisedAt?: number; /** w8348: taken from the old <root>/tmp record, which a worker can write. */ old?: true }>;
+export type Lowered = Record<string, { prev: number; at: number; host?: number; session?: string; image?: string; raisedAt?: number; /** w8348: taken from the old <root>/tmp record, which a worker can write. */ old?: true }>;
 
 export interface ProcFact {
   pid: number;
@@ -107,6 +107,8 @@ export interface WinCiFirstDeps {
   root?: string;
   now: () => number;
   log: (line: string) => void;
+  /** w9269: called when a session's processes are lowered or raised back, so the session and portal_logs record it. */
+  onEvent?: (e: ProcessThrottleEvent) => void;
 }
 
 export interface WinCiFirstResult {
@@ -229,12 +231,14 @@ export function readLowered(root: string, log?: (line: string) => void): Lowered
     const out: Lowered = {};
     for (const [k, l] of Object.entries(v as Record<string, unknown>)) {
       const r = l as { prev?: unknown; at?: unknown };
-      const { host: h, raisedAt: ra, old: o } = l as { host?: unknown; raisedAt?: unknown; old?: unknown };
+      const { host: h, session: sess, image: img, raisedAt: ra, old: o } = l as { host?: unknown; session?: unknown; image?: unknown; raisedAt?: unknown; old?: unknown };
       if (/^\d+@\d+$/.test(k) && typeof r?.prev === 'number' && typeof r?.at === 'number')
         out[k] = {
           prev: old ? NORMAL : r.prev,
           at: r.at,
           ...(typeof h === 'number' ? { host: h } : {}),
+          ...(typeof sess === 'string' && sess ? { session: sess } : {}),
+          ...(typeof img === 'string' && img ? { image: img } : {}),
           ...(typeof ra === 'number' ? { raisedAt: ra } : {}),
           ...(old || o === true ? { old: true as const } : {}),
         };
@@ -476,26 +480,46 @@ export class WinCiFirst {
     let failed = 0;
     let alive = 0;
     const keep: Lowered = {};
+    const hostSession = new Map(this.d.hosts().map((h) => [h.pid, h.session]));
+    const raisedBySession = new Map<string, ProcessThrottleProc[]>();
+    const noteRaised = (session: string | undefined, pid: number, img?: string) => {
+      if (!session) return;
+      const list = raisedBySession.get(session) ?? [];
+      if (list.length < MAX_THROTTLE_PROCS) list.push({ pid, image: img || imageOf(procOf.get(pid)) });
+      raisedBySession.set(session, list);
+    };
     // true: raised or nothing to raise; false: setPriority failed
-    const up = (pid: number, to: number): boolean => {
+    // w9269: raise anything at or below s.priority (so processes lowered to Idle before the switch to BelowNormal are also raised back)
+    const up = (pid: number, to: number, session?: string, img?: string): boolean => {
       done.add(pid);
-      if (this.d.priorityOf(pid) !== s.priority) return true;
+      const cur = this.d.priorityOf(pid);
+      if (cur === undefined || cur < s.priority || cur <= to) return true;
       if (this.d.setPriority!(pid, to)) {
         n++;
+        noteRaised(session, pid, img);
         return true;
       }
       failed++;
       return false;
     };
-    const entry = (r: (typeof rec)[number], raisedAt?: number) => ({ prev: r.prev, at: r.at, ...(r.host !== undefined ? { host: r.host } : {}), ...(raisedAt !== undefined ? { raisedAt } : {}), ...(r.old ? { old: true as const } : {}) });
+    const entry = (r: (typeof rec)[number], raisedAt?: number) => ({
+      prev: r.prev,
+      at: r.at,
+      ...(r.host !== undefined ? { host: r.host } : {}),
+      ...(r.session ? { session: r.session } : {}),
+      ...(r.image ? { image: r.image } : {}),
+      ...(raisedAt !== undefined ? { raisedAt } : {}),
+      ...(r.old ? { old: true as const } : {}),
+    });
     const stamp: string[] = []; // raised here: raisedAt is the time the raise is done, set below
     for (const r of rec) {
+      const sess = r.session ?? (r.host !== undefined ? hostSession.get(r.host) : undefined);
       const now = byPid.get(r.pid)?.startedAt;
       const same = now === r.start;
       let failedHere = false;
       if (same) {
         alive++;
-        if (r.raisedAt === undefined && !done.has(r.pid) && !up(r.pid, r.prev)) {
+        if (r.raisedAt === undefined && !done.has(r.pid) && !up(r.pid, r.prev, sess, r.image)) {
           failedHere = true;
           const tries = (this.raiseFails.get(r.k) ?? 0) + 1;
           this.raiseFails.set(r.k, tries);
@@ -520,7 +544,7 @@ export class WinCiFirst {
         // A Unity editor or batch run, and what it started, is never ours (never lowered): the bench turn's lowerBuild puts
         // batch runs at Idle during a person's turn, and raising them here would undo that.
         if (underUnity(c, r.pid)) continue;
-        up(c, r.prev);
+        up(c, r.prev, sess);
       }
     }
     const raisedAt = this.d.now();
@@ -533,6 +557,12 @@ export class WinCiFirst {
       this.d.log(
         `ci first: raised ${n} process(es) back to the priority they had (${why}; ${fresh} were recorded as lowered, ${alive} of the recorded still run${failed ? `, ${failed} could not be raised` : ''})`,
       );
+    if (this.d.onEvent) {
+      const at = new Date(raisedAt).toISOString();
+      for (const [session, list] of raisedBySession) {
+        this.d.onEvent({ at, source: 'ci_first', action: 'raised', session, procs: list, why });
+      }
+    }
     return n;
   }
 
@@ -790,15 +820,16 @@ export class WinCiFirst {
       const p = this.d.priorityOf(pid);
       return p !== undefined && p < s.priority;
     });
+    const sessionOf = new Map(real.map((h) => [h.pid, h.session]));
     let above = 0;
-    const loweredNow: { k: string; pid: number; prev: number }[] = [];
+    const loweredNow: { k: string; pid: number; prev: number; host: number }[] = [];
     let lowerFailed = 0;
     const low = new Set<number>(); // hosts with a tool at the lowered priority now
     const lowering = enforcing && !held && !isHeld(); // a turn that began during the read is honoured now
     const cands: { k: string; pid: number; prev: number; host: number }[] = [];
     for (const [pid, host] of tools) {
       const p = this.d.priorityOf(pid);
-      if (p === s.priority && lowering) low.add(host);
+      if (p !== undefined && p >= s.priority && lowering) low.add(host);
       if (p === undefined || p >= s.priority) continue;
       above++;
       const f = byPid.get(pid);
@@ -815,7 +846,15 @@ export class WinCiFirst {
         const was = before[c.k];
         // w8348: an entry of the old <root>/tmp record is not taken as this daemon's: the priority seen now is kept instead
         const mine = was && !was.old ? was : undefined;
-        this.lowered[c.k] = { prev: mine?.prev ?? c.prev, at: mine?.at ?? now, host: c.host };
+        const sess = sessionOf.get(c.host);
+        const img = imageOf(procOf.get(c.pid));
+        this.lowered[c.k] = {
+          prev: mine?.prev ?? c.prev,
+          at: mine?.at ?? now,
+          host: c.host,
+          ...(sess ? { session: sess } : {}),
+          ...(img ? { image: img } : {}),
+        };
       }
       if (!this.save()) {
         this.lowered = before;
@@ -867,6 +906,21 @@ export class WinCiFirst {
       this.d.log(
         `ci first: lowered ${loweredNow.length} of the agents' tools' process(es) to ${priorityName(s.priority)} beside the CI job(s), so the jobs go first (w6110)${lowerFailed ? `; ${lowerFailed} could not be lowered` : ''}${names.length ? `: ${names.slice(0, 8).join(', ')}${names.length > 8 ? ', ...' : ''}` : ''}`,
       );
+      if (this.d.onEvent && loweredNow.length) {
+        const bySession = new Map<string, ProcessThrottleProc[]>();
+        for (const l of loweredNow) {
+          const sess = sessionOf.get(l.host);
+          if (!sess) continue;
+          const list = bySession.get(sess) ?? [];
+          if (list.length < MAX_THROTTLE_PROCS) list.push({ pid: l.pid, image: imageOf(procOf.get(l.pid)) });
+          bySession.set(sess, list);
+        }
+        const at = new Date(now).toISOString();
+        const prio = priorityName(s.priority);
+        for (const [session, list] of bySession) {
+          this.d.onEvent({ at, source: 'ci_first', action: 'lowered', session, procs: list, priority: prio, why: 'CI job(s) running' });
+        }
+      }
     }
     // An entry whose process had ended by the listing (not in it, nor running now) and left nothing it started (no listed
     // process has its pid as parent) is done: what it started after the listing, it started before the listing.
@@ -882,7 +936,6 @@ export class WinCiFirst {
       }
       if (pruned) this.save();
     }
-    const sessionOf = new Map(real.map((h) => [h.pid, h.session]));
     const newly = orphanAbove.filter((pid) => !this.orphansSaid.has(keyOf(byPid.get(pid)!)));
     const liveKeys = new Set(facts.map(keyOf));
     for (const k of [...this.orphansSaid]) if (!liveKeys.has(k)) this.orphansSaid.delete(k);

@@ -4,6 +4,8 @@ import type { PortalSshConfig } from './machineSsh.ts';
 import type { AttachmentConfig } from './attachments.ts';
 import type { ReviewConfig } from './review.ts';
 import type { DevRequestsConfig } from './devRequests.ts';
+import type { CellModeConfig } from './cellIdentity.ts';
+import net from 'node:net';
 import { gitExecFileSync } from './safeGit.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -206,8 +208,13 @@ export interface ProjectConfig {
   workerBriefFile?: string;
   /** The orchestrator page's empty-state heading (default "What should the factory work on?"). Optional. */
   heading?: string;
-  /** The orchestrator page's suggestion chips, at most 6 (default Final Factory's). Optional. */
+  /**
+   * The orchestrator page's suggestion chips, at most 6. Optional: without them Final Factory keeps its own and every
+   * other project gets neutral ones (w8938, shared/projectHome.ts).
+   */
   suggestions?: string[];
+  /** The standing job the Timers dialog gives as its example, e.g. "check the nightly export every morning at 7". Optional, defaulted like the chips. */
+  timerExample?: string;
 }
 
 export const PROJECT_DEFAULTS: ProjectConfig = {
@@ -219,8 +226,10 @@ export const PROJECT_DEFAULTS: ProjectConfig = {
 };
 
 /** This portal's project with the defaults filled in. */
-export function projectOf(cfg: Partial<Pick<Config, 'project'>>): ProjectConfig {
-  return { ...PROJECT_DEFAULTS, ...cfg.project };
+export function projectOf(cfg: Partial<Pick<Config, 'project' | 'cellMode'>>): ProjectConfig {
+  // w8946: non-Final-Factory cells default community to false unless explicitly set true in config.json.
+  const communityDefault = cfg.cellMode && cfg.cellMode.project !== 'final-factory' ? false : PROJECT_DEFAULTS.community;
+  return { ...PROJECT_DEFAULTS, community: communityDefault, ...cfg.project };
 }
 
 /** w17: whether this portal's privacy guards are on (config privacyGuards; by default every factory but Final Factory). */
@@ -229,22 +238,30 @@ export function privacyGuardsOn(cfg: Partial<Pick<Config, 'project' | 'privacyGu
 }
 
 /**
- * The shared product's name (w15, Ben, 2026-11-14: "Ryding Factory"). Final Factory's own install keeps "FF Factory"
- * for itself; every other install shows "Ryding Factory", e.g. "Ryding Factory for Lens Scout" (docs/project.md).
+ * The shared product's name (w15, Ben, 2026-11-14: "Ryding Factory"), on every install's pages, Final Factory's included
+ * since w9003 (Ben: "change the name of the main thing so its not FF factory but Ryding factory, its confusing with Final
+ * Factory cell"). Another install's title reads "Ryding Factory for Lens Scout" (docs/project.md).
  */
 export const PRODUCT_NAME = 'Ryding Factory';
-/** What Final Factory's install calls the product: its name before w15, kept for it. */
+/**
+ * The product's old name, "FF Factory": still in agents' briefs and tool texts, which Final Factory's install keeps as
+ * they are and every other install reads with "Ryding Factory" in its place (branded). No page shows it since w9003.
+ */
 export const FINAL_FACTORY_PRODUCT_NAME = 'FF Factory';
 
-/** The product's name on this install: "FF Factory" on Final Factory's, "Ryding Factory" on any other. */
-export function productName(cfg: Partial<Pick<Config, 'project'>>): string {
-  return projectOf(cfg).name === PROJECT_DEFAULTS.name ? FINAL_FACTORY_PRODUCT_NAME : PRODUCT_NAME;
+/** The product's name on this install's pages: "Ryding Factory" on every one (w9003; "FF Factory" before on Final Factory's). */
+export function productName(_cfg: Partial<Pick<Config, 'project'>>): string {
+  return PRODUCT_NAME;
 }
 
-/** The install's name as a title: "FF Factory" on Final Factory's, else "Ryding Factory for <project>". */
+/** Whether this install is Final Factory's own (the default project), not another project's portal. */
+export function isFinalFactoryInstall(cfg: Partial<Pick<Config, 'project'>>): boolean {
+  return projectOf(cfg).name === PROJECT_DEFAULTS.name;
+}
+
+/** The install's name as a title: "Ryding Factory" on Final Factory's (the hub), else "Ryding Factory for <project>". */
 export function brandName(cfg: Partial<Pick<Config, 'project'>>): string {
-  const product = productName(cfg);
-  return product === FINAL_FACTORY_PRODUCT_NAME ? product : `${product} for ${projectOf(cfg).name}`;
+  return isFinalFactoryInstall(cfg) ? PRODUCT_NAME : `${PRODUCT_NAME} for ${projectOf(cfg).name}`;
 }
 
 /**
@@ -253,8 +270,7 @@ export function brandName(cfg: Partial<Pick<Config, 'project'>>): string {
  * (the "[FF Factory] PAUSE:" notice, machinePause.ts) or an identifier.
  */
 export function branded(text: string, cfg: Partial<Pick<Config, 'project'>>): string {
-  const product = productName(cfg);
-  return product === FINAL_FACTORY_PRODUCT_NAME ? text : text.replaceAll(FINAL_FACTORY_PRODUCT_NAME, product);
+  return isFinalFactoryInstall(cfg) ? text : text.replaceAll(FINAL_FACTORY_PRODUCT_NAME, PRODUCT_NAME);
 }
 
 /** What the web app shows of the project (AppState.config.project). */
@@ -267,6 +283,7 @@ export function projectView(cfg: Partial<Pick<Config, 'project'>>): ProjectView 
     community: p.community,
     ...(p.heading ? { heading: p.heading } : {}),
     ...(p.suggestions?.length ? { suggestions: p.suggestions } : {}),
+    ...(p.timerExample ? { timerExample: p.timerExample } : {}),
   };
 }
 
@@ -292,7 +309,7 @@ export function checkProjectConfig(cfg: Partial<Pick<Config, 'project'>>): void 
   const p = cfg.project;
   if (p === undefined) return;
   if (typeof p !== 'object' || p === null || Array.isArray(p)) throw new Error('config project is an object, e.g. { "name": "Ken Martin Audiology", "unity": false }');
-  for (const key of ['name', 'description', 'worldBriefFile', 'orchestratorBriefFile', 'workerBriefFile', 'heading'] as const) {
+  for (const key of ['name', 'description', 'worldBriefFile', 'orchestratorBriefFile', 'workerBriefFile', 'heading', 'timerExample'] as const) {
     if (p[key] !== undefined && (typeof p[key] !== 'string' || !p[key]!.trim())) throw new Error(`config project.${key} is a non-empty string`);
   }
   for (const key of ['unity', 'community'] as const) {
@@ -334,6 +351,14 @@ export interface Config {
    * "warn" logs what would be refused and lets it in, "off" skips the check (the recovery switch, docs/machines.md).
    */
   machineLinkTailnet?: 'off' | 'warn' | 'enforce';
+  /**
+   * w8913 (docs/multi-project.md §4.2, §4.8): this portal is a project's cell behind the hub. Every request must come
+   * from the hub, signed with the secret in secretFile; its own logins, passwords, API keys and device approval are off,
+   * and so is every service that belongs to the host (the ops worker, deploys, FFBox, Max, the intake, the watchdogs).
+   * hubPeer: "loopback" for a cell on the hub's machine, else the hub's tailnet address (loopback is then refused).
+   * Unset (every portal today): nothing changes.
+   */
+  cellMode?: CellModeConfig;
   /**
    * The portal VM's agents (orchestrators, the dispatcher, the bug-thread judge) as their own OS account (w5598,
    * server/agentAccount.ts, docs/vault.md "In the VM"): "on" starts them through fff-agent.socket as fff-agent, "warn"
@@ -414,6 +439,11 @@ export interface Config {
    */
   publicUrl?: string;
   /**
+   * Optional LAN-only HTTPS address for the portal (w9237 / w9248), e.g. "https://192.168.51.10:18790".
+   * Offered by the offline/reconnecting banner when the Tailscale/public address cannot connect.
+   */
+  lanUrl?: string;
+  /**
    * The name of the person who runs this portal. Agents' prompts call them "the user"; with a name set,
    * each prompt adds one line saying who that is (ownerLine), so agents can address them by name.
    */
@@ -429,6 +459,13 @@ export interface Config {
    * login and people's own tokens, and each machine daemon's login. Default 15. The usage endpoint rate-limits.
    */
   usagePollMinutes: number;
+  /**
+   * w9491 (ben: "make sure that this portal cannot use more than 80% of my weekly google usage so i have 20% for my personal
+   * use"): the share of each Antigravity sign-in's weekly Gemini quota the portal may use (weeklyPercent, default 80; 100 or
+   * more: off), the age after which an unread meter counts as over it (staleMinutes, default 60), and the sign-ins it applies
+   * to (signIns, vault entry names; absent: every one). server/agyCap.ts; docs/agy-runtime.md "The weekly cap".
+   */
+  agyCap?: import('./agyCap.ts').AgyCapConfig;
   /**
    * Filing caps of the work ledger's automated sources (docs/orchestrators.md): requests an hour and a day per
    * requester, default 10 and 40 each. People filing through their own orchestrator are never capped.
@@ -451,6 +488,15 @@ export interface Config {
    * (default 5) and when it is busy (default 60); between, it grows with the load.
    */
   timing?: { unavailableIdleMinutes?: number; unavailableBusyMinutes?: number };
+  /**
+   * w8946 (docs/multi-project.md §8.1 H4): hub-level switches for running Final Factory in its own project cell
+   * (`/p/final-factory/`) while the hub at `/` is portal-only. All default false (legacy pre-cutover behavior).
+   */
+  hub?: {
+    finalFactoryCell?: boolean;
+    forwardLegacyFinalFactory?: boolean;
+    forwardUnboundMcp?: boolean;
+  };
   masterBatch?: { enabled?: boolean; autoApprove?: { enabled?: boolean; maxPerDay?: number }; repo?: string; workflow?: string; branches?: string[] };
   /** ffu's post-merge revert verdicts, handed to the reverted PR's request (w4930, server/ffuPostMerge.ts): on, Final-Factory/ffu, ci.yml by default; culpritWorkflow, ffu's culprit.yml (w8162), is read beside it. */
   ffuPostMerge?: { enabled?: boolean; repo?: string; workflow?: string; culpritWorkflow?: string };
@@ -474,6 +520,12 @@ export interface Config {
    * and branch (main): default this checkout's origin and main.
    */
   autoDeploy?: { enabled?: boolean; quietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number; repo?: string; branch?: string };
+  /**
+   * Automatic `@anthropic-ai/claude-agent-sdk` updater (w10137, server/claudeSdkUpdater.ts): checks npm periodically
+   * (default every 6 hours), smoke-tests candidates in an isolated staging directory before touching `main`, skips
+   * known-bad versions, and files an update request when a newer version passes smoke. On unless `enabled` is false.
+   */
+  claudeSdkAutoUpdate?: { enabled?: boolean; checkHours?: number };
   /**
    * Repos whose history is public, and the identity agents commit to them with. The guard refuses a push
    * to one of `repos` (default: this app's own origin) when a commit in it has an author or committer
@@ -549,6 +601,11 @@ export interface Config {
      * worker root machine (server/agentTools.ts, w1476). On unless this is false.
      */
     publishAgentToolsAfterDeploy?: boolean;
+    /**
+     * Canary machine updated and Claude smoke-checked first in every rollout (w10137, default `'lothdesktop'`). If the
+     * canary fails its update or smoke check, it is rolled back automatically and the rest of the rollout halts.
+     */
+    rolloutCanary?: string;
   };
   /**
    * Which vault token THIS host's agents run on, per role (docs/accounts.md): the orchestrators on their person's pool
@@ -566,6 +623,12 @@ export interface Config {
    * ENABLE_CLAUDEAI_MCP_SERVERS=false for any other process. docs/accounts.md, "claude.ai connectors".
    */
   claudeAiConnectors?: Partial<Record<ConnectorRole, boolean>>;
+  /**
+   * Which agent runtime each role's sessions run on (w8912): `claude` (Claude Code, the default) or `agy` (Google's
+   * Antigravity CLI over ACP, signed in with a person's Google account from the vault: server/agyQuery.ts). One value for
+   * every role, or an object of role → value (orchestrator, dispatcher, ops, workers, standing). docs/agy-runtime.md.
+   */
+  agentProvider?: AgentProvider | Partial<Record<ProviderRole, AgentProvider>>;
   /**
    * The token vault (docs/vault.md, w512): `keyFile`, the file holding its key (32 bytes, base64), outside the data folder.
    * In the VM the systemd credential fff-vault-key wins (deploy/vm/guest/units/fff-portal.service). The vault itself is
@@ -589,8 +652,8 @@ export interface Config {
      * set_app_config: sessionHoldPercent (80), onePerWeeklyPercent (95), retireWeeklyPercent (99), reservePerDayPercent
      * (5: the dispatcher's token keeps this per day left until its weekly reset), reserveSessionPercent (20) and
      * dispatcherStopPercent (95: either meter of the dispatcher's token at or above it stops its workers, w1109),
-     * nearResetHours (12: the near-reset caps' window before a token's weekly reset, 0 off, w1539), nearResetFloorTokens (1).
-     * resetOffsetHours (w1659) is retired with the score (w2722): accepted, does nothing.
+     * nearResetHours (12: the near-reset caps' window before a token's weekly reset, 0 off, w1539), nearResetFloorTokens (1),
+     * and resetOffsetHours (24: the weighted score's soft offset off the hours to a weekly reset, 0 off, w1659, restored w9194).
      * weeklyCapPercent (w2785): a token's own weekly cap by vault entry name ({ "vault-ben-3": 90 }), docs/vault.md section 4.
      */
     pool?: PoolConfig;
@@ -666,6 +729,8 @@ export interface Config {
   retiredKeys?: string[];
   /** The startup line for a defaultBase naming a retired branch, read as the trunk (w1517): retiredBaseLine. */
   retiredBase?: string;
+  /** w8744: config.json still says "defaultModel": "opus", which pruneRetiredConfig rewrites to "auto". */
+  retiredModel?: boolean;
   /** The startup line for a config with no "host" (w5538): hostDefaultWarning. Logged where the server listens, never by a CLI. */
   hostWarning?: string;
   repo: {
@@ -787,6 +852,12 @@ export interface Config {
     /** Tests only (e2e/server.ts): how long after a turn's end the automatic compaction checks, ms (default 2,000, SETTLE_MS). */
     compactSettleMs?: number;
     /**
+     * Deterministic dispatcher (w9223, server/autoDispatch.ts): "off", "shadow" (compute and log agreements/disagreements
+     * alongside the dispatcher model) or "live" (execute routine mechanical dispatch decisions in server code and
+     * suppress purely informational no-op notices from waking the model). Default "live".
+     */
+    autoDispatch?: 'off' | 'shadow' | 'live';
+    /**
      * The loop guards (w571, server/orchestrators.ts loopGuards, docs/orchestrators.md "Loops, limits and safety"), each
      * a whole number from 1 to 100 that a person's own message starts again. Filings (request_work, update_work) a
      * person's orchestrator makes between two of their messages, default 3.
@@ -814,6 +885,20 @@ export interface Config {
     routineModel?: string | null;
     /** Minutes after a turn on `model` during which routine turns stay on `model` too (w1158), default 60: switching back and forth rewrites the conversation into each model's cache. */
     routineAfterMinutes?: number;
+    /**
+     * w8996 (ben, 2026-12-10: "I want Neon to be our orchestrator agent for everything"): every coordinator of this portal (each
+     * person's orchestrator, the portal's own chats and the dispatcher) runs on Gemini through the Antigravity CLI: "neon"
+     * (gemini-4-neon), "neon-xhigh", or a gemini-* model id. Absent or "off": on Claude (`model`). The sign-in is
+     * `agySignIn`'s, whoever the coordinator is for. When agy cannot start or its quota or sign-in is refused, the coordinator
+     * answers on `model` for an hour, and its chat says so (docs/agy-runtime.md "Coordinators on Neon").
+     */
+    gemini?: string | null;
+    /**
+     * w8996: the vault's Antigravity sign-in every coordinator on `gemini` runs on; absent: the system payer's own. w9028: written
+     * as claudeAccounts writes a Claude pin, "vault:<entry name>" or "pool:<login>" (the sign-in in that person's pool); a bare
+     * entry name ("agy-ben", the live value) is still read as "vault:<name>".
+     */
+    agySignIn?: string | null;
   };
   worker: {
     permissionMode: PermissionMode;
@@ -840,12 +925,6 @@ export interface Config {
     earlyCompactPilotPercent?: number;
     earlyCompactAtTokens?: number;
     earlyCompactMidTurnTokens?: number;
-    /**
-     * The share of worker sessions (by a hash of their id, apart from the compaction pilot's) that write terse prose between
-     * tool calls, 0-100 (w1480's pilot, server/terseProse.ts, docs/spend.md "Terse prose between tool calls"): default 50.
-     * It reaches a session when its process next starts.
-     */
-    terseProsePilotPercent?: number;
     /**
      * The share of worker sessions (by a hash of their id, apart from the other pilots') whose agent host adds the read-chain
      * nudge after five reads or searches in a row, 0-100 (w2014's pilot, server/readChain.ts, docs/spend.md "Read chains handed
@@ -956,7 +1035,7 @@ export const DEFAULT_USAGE_POLL_MINUTES = 15;
 
 /** Workers' reasoning effort when start_agent names none (config worker.effort, settable: set_app_config, w2000). */
 export const DEFAULT_WORKER_EFFORT: Config['worker']['effort'] = 'medium';
-/** The model workers start on when start_agent names none (config defaultModel; w2010). */
+/** The model Auto starts a worker on when start_agent names none and its person has no default model (w2010, w8744). */
 export const DEFAULT_WORKER_MODEL = 'opus';
 
 /** The models config offers when it names none (config models). */
@@ -975,9 +1054,11 @@ const DEFAULTS: Omit<Config, 'sandboxRoot' | 'standingRoot' | 'repo' | 'unity' |
   // claude-fable-5-2 by its id for the pickers (w5, Ben: the Lens Scout weighing on Fable 5.2); start_agent also takes
   // any full id of a listed family (server/workerModel.ts modelAllowed).
   models: [...DEFAULT_CONFIG_MODELS],
-  // Workers start on Opus at medium effort (lothsahn, 2026-10-24, w2010: "workers should be opus medium thinking"); the
-  // dispatcher may name sonnet for a task it is sure is small, with a model_reason (server/workerModel.ts).
-  defaultModel: DEFAULT_WORKER_MODEL,
+  // The portal-wide default is Auto (w8744, lothsahn, 2026-12-06: "The global default should always be auto for both Claude
+  // and the Gemini"): workers start on DEFAULT_WORKER_MODEL (Opus) at medium effort (w2010), the dispatcher may name sonnet
+  // for a task it is sure is small (server/workerModel.ts autoWorkerModel), and each person's own default model (Settings,
+  // "Claude pool", server/modelPrefs.ts) replaces it for their work.
+  defaultModel: 'auto',
   orchestrator: { model: 'opus', effort: 'medium', notifyOnWorkerEvents: true },
   worker: { permissionMode: 'bypassPermissions', effort: DEFAULT_WORKER_EFFORT },
 };
@@ -1050,19 +1131,29 @@ export function withoutRetiredKeys(raw: any): any {
  * RETIRED_CONFIG_KEYS, which nothing reads, and defaultBase's value (trunkBase); every other key and its value stays as
  * it was. Returns the keys it took out and the base it changed (none, and nothing written, when there was nothing).
  */
-export function pruneRetiredConfig(file: string): { keys: string[]; base?: { from: string; to: string } } {
+export function pruneRetiredConfig(file: string): { keys: string[]; base?: { from: string; to: string }; model?: { from: string; to: 'auto' } } {
   const text = fs.readFileSync(file, 'utf8');
   const raw = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
   const keys = retiredConfigKeys(raw);
   const from: unknown = raw?.defaultBase;
   const base = typeof from === 'string' && trunkBase(from) !== from ? { from, to: trunkBase(from) } : undefined;
-  if (!keys.length && !base) return { keys: [] };
+  const model = autoModelMigrates(raw) ? { from: raw.defaultModel as string, to: 'auto' as const } : undefined;
+  if (!keys.length && !base && !model) return { keys: [] };
   const out = withoutRetiredKeys(raw);
   if (base) out.defaultBase = base.to;
+  if (model) out.defaultModel = model.to;
   writeFileDurable(`${file}.prev`, text, { generations: 0 });
   writeFileDurable(file, JSON.stringify(out, null, 2) + '\n');
-  return base ? { keys, base } : { keys };
+  return { keys, ...(base ? { base } : {}), ...(model ? { model } : {}) };
 }
+
+/**
+ * Whether a raw config's "defaultModel" is the old shipped "opus", which the portal-wide Auto replaces (w8744, lothsahn:
+ * "The global default should always be auto"). Auto starts workers on Opus, so the rewrite changes no start; another value
+ * (a test portal's "haiku") is a rig's own pick and stays.
+ */
+export const autoModelMigrates = (raw: any): boolean =>
+  typeof raw?.defaultModel === 'string' && raw.defaultModel.trim().toLowerCase() === DEFAULT_WORKER_MODEL;
 
 /** The game repo's branches retired as a base (w1137: `develop`; `master` is the one trunk). */
 export const RETIRED_BASES = ['develop'];
@@ -1283,6 +1374,38 @@ export function hostDefaultWarning(file: string, raw: { host?: unknown }): strin
   return `[config] ${file} has no "host": the portal listens on 127.0.0.1 only (the default since w5538). Set "host": "0.0.0.0" where something reaches it on its own address, as the portal VM's host check does (docs/portal-bind-address.md).`;
 }
 
+/** w8913: config cellMode checked (docs/multi-project.md §4.2, §4.6); throws on a bad one. */
+export function checkCellMode(c: unknown): CellModeConfig | undefined {
+  if (c === undefined) return undefined;
+  if (!c || typeof c !== 'object' || Array.isArray(c)) throw new Error('config cellMode is { "project": "<id>", "hubPeer": "loopback" | "<tailnet address of the hub>", "secretFile": "<absolute path>" }');
+  const m = c as Record<string, unknown>;
+  if (typeof m.project !== 'string' || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(m.project)) throw new Error('config cellMode.project is a project id (2-32 lowercase letters, digits and -)');
+  if (typeof m.hubPeer !== 'string' || (m.hubPeer !== 'loopback' && !net.isIP(m.hubPeer))) throw new Error('config cellMode.hubPeer is "loopback" or the tailnet IP address of the hub');
+  if (m.hubPeer !== 'loopback' && /^(127\.|::1$|::ffff:127\.)/i.test(m.hubPeer)) throw new Error('config cellMode.hubPeer: write "loopback" for a hub on this machine');
+  if (typeof m.secretFile !== 'string' || !path.isAbsolute(m.secretFile)) throw new Error('config cellMode.secretFile is the absolute path of the hub secret');
+  return { project: m.project, hubPeer: m.hubPeer, secretFile: path.resolve(m.secretFile) };
+}
+
+/** w8913: whether this portal runs as a project's cell (config cellMode); every §4.8 service checks it where it is built. */
+export const isCell = (cfg: Pick<Config, 'cellMode'>): boolean => !!cfg.cellMode;
+
+/** w8946 (H4): true when this process is the portal-only hub (Final Factory lives in its own cell). */
+export const isPortalOnlyHub = (cfg: Partial<Pick<Config, 'cellMode' | 'hub'>>): boolean => !cfg.cellMode && cfg.hub?.finalFactoryCell === true;
+
+/**
+ * w8946 (H4): whether Final-Factory-style project features (Max, FFBox provider, intake, bug threads, lab fixtures,
+ * batch reverts, master batch watch, ffu post-merge watch, CI test history, gate tuning) run in this process.
+ * - Legacy hub (pre-H4): true.
+ * - Portal-only hub (post-H4): false (those live in the final-factory cell).
+ * - Cell: true for `final-factory`, or when `config.project.community === true` is explicitly set; false for other cells.
+ */
+export function projectFeaturesOn(cfg: Partial<Pick<Config, 'cellMode' | 'hub' | 'project'>>): boolean {
+  if (isPortalOnlyHub(cfg)) return false;
+  if (!cfg.cellMode) return true;
+  if (cfg.cellMode.project === 'final-factory') return true;
+  return cfg.project?.community === true;
+}
+
 export function loadConfig(): Config {
   const file = configPath();
   // Damaged by a crash: the newest good version (config.json.1.., or the .prev setAppConfig keeps) takes its place.
@@ -1293,6 +1416,7 @@ export function loadConfig(): Config {
   const cfg = withDefaults(raw);
   cfg.retiredKeys = retiredConfigKeys(raw);
   cfg.retiredBase = retiredBaseLine(raw);
+  if (autoModelMigrates(raw)) cfg.retiredModel = true;
   cfg.hostWarning = hostDefaultWarning(file, raw);
   // The portal keeps no sandboxes (w510): only the base clone the orchestrators read is required.
   if (!cfg.repo) throw new Error('config.json is missing "repo"');
@@ -1300,7 +1424,9 @@ export function loadConfig(): Config {
   if (windowsOnly.length) throw new Error(`config.json names Windows paths on ${process.platform}: ${windowsOnly.join(', ')}. Use this computer's paths (the portal VM's template is deploy/vm/guest/config.vm.example.json).`);
   checkAccountConfig(cfg);
   checkConnectorConfig(cfg);
+  checkProviderConfig(cfg);
   checkProjectConfig(cfg);
+  cfg.cellMode = checkCellMode(raw.cellMode);
   cfg.dataDir = path.resolve(ROOT, cfg.dataDir);
   cfg.sandboxRoot = path.resolve(cfg.sandboxRoot || path.join(cfg.dataDir, 'sandboxes'));
   cfg.standingRoot = path.resolve(raw.standingRoot ?? path.join(cfg.sandboxRoot, '_agents'));
@@ -1427,6 +1553,35 @@ export function connectorEnv(cfg: Pick<Config, 'claudeAiConnectors'>, role: Conn
   return claudeAiConnectorsFor(cfg, role) ? {} : { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' };
 }
 
+/** The agent runtimes config agentProvider names (w8912). */
+export type AgentProvider = 'claude' | 'agy';
+export const AGENT_PROVIDERS: readonly AgentProvider[] = ['claude', 'agy'];
+/** The roles config agentProvider names: the connector roles and the orchestration worker. */
+export type ProviderRole = ConnectorRole | 'ops';
+export const PROVIDER_ROLES: readonly ProviderRole[] = [...CONNECTOR_ROLES, 'ops'];
+
+/** The runtime a role's sessions run on (config agentProvider); Claude unless it names agy. */
+export function agentProviderFor(cfg: Pick<Config, 'agentProvider'>, role: ProviderRole): AgentProvider {
+  const v = cfg.agentProvider;
+  if (typeof v === 'string') return v;
+  return v?.[role] ?? 'claude';
+}
+
+/** Throws when config agentProvider is malformed. */
+export function checkProviderConfig(cfg: Pick<Config, 'agentProvider'>) {
+  const c: unknown = cfg.agentProvider;
+  if (c === undefined) return;
+  const one = (v: unknown, where: string) => {
+    if (!AGENT_PROVIDERS.includes(v as AgentProvider)) throw new Error(`config ${where} is ${AGENT_PROVIDERS.map((x) => `"${x}"`).join(' or ')}`);
+  };
+  if (typeof c === 'string') return one(c, 'agentProvider');
+  if (typeof c !== 'object' || c === null || Array.isArray(c)) throw new Error('config agentProvider is "claude", "agy", or an object of role → one of them, e.g. { "workers": "agy" }');
+  for (const [role, v] of Object.entries(c)) {
+    if (!PROVIDER_ROLES.includes(role as ProviderRole)) throw new Error(`config agentProvider.${role}: no such role (${PROVIDER_ROLES.join(', ')})`);
+    one(v, `agentProvider.${role}`);
+  }
+}
+
 /** Throws when config claudeAiConnectors is malformed: an object of role → true or false. */
 export function checkConnectorConfig(cfg: Pick<Config, 'claudeAiConnectors'>) {
   const c: unknown = cfg.claudeAiConnectors;
@@ -1443,12 +1598,19 @@ export const SENDER_RULE =
   'Each message names its sender on its first line: "[from <name>]" when a person wrote it, "[from the orchestrator, for <name>]" when an orchestrator sent it on their behalf. Attribute an approval, a hold, an override or a decision only to the person a message names (or the ledger records as asking), in PR descriptions, release notes, ledger notes and reports. When a message names nobody, write "unconfirmed" and ask; never write a name.';
 
 /**
+ * How to read a message a person dictated (w8923, ben: "sometimes the transcription can be weird"): the page marks it with
+ * shared/replies.ts VOICE_LINE. Every agent reads it, since an orchestrator quotes or relays those words to workers.
+ */
+export const VOICE_RULE =
+  'Text starting "[voice: …]" was dictated: read it for intent, map misheard names to the known requests, people and machines, keep the line when you relay it, and ask back only if the meaning is truly unclear.';
+
+/**
  * The lines agents' prompts add about who runs the portal and whose a message is. Several people use the portal, so
  * the owner is named as the one who runs it, never as the one speaking (w389).
  */
 export function ownerLine(cfg: Pick<Config, 'ownerName'>): string {
   const n = cfg.ownerName?.replace(/\s+/g, ' ').trim();
-  return n ? `\nThe person who runs this portal is ${n}; others use it too, so that does not make ${n} the sender of a message. ${SENDER_RULE}\n` : `\n${SENDER_RULE}\n`;
+  return n ? `\nThe person who runs this portal is ${n}; others use it too, so that does not make ${n} the sender of a message. ${SENDER_RULE} ${VOICE_RULE}\n` : `\n${SENDER_RULE} ${VOICE_RULE}\n`;
 }
 
 let appOrigin: string | undefined | null = null;

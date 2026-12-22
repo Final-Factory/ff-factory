@@ -39,7 +39,7 @@ if [ -f "$CONF" ]; then load_conf "$CONF"; else warn "no $CONF; using the defaul
 have_virsh() { command -v virsh >/dev/null && v version >/dev/null 2>&1; }
 
 log "1/6 timers and services"
-for u in fff-vm-nightly.timer fff-vm-watch.timer fff-vm-events.service fff-vm-nightly.service fff-vm-watch.service; do
+for u in fff-vm-lan-proxy.service fff-vm-nightly.timer fff-vm-vault-pull.timer fff-vm-watch.timer fff-vm-events.service fff-vm-nightly.service fff-vm-vault-pull.service fff-vm-watch.service; do
   if systemctl list-unit-files "$u" >/dev/null 2>&1 && systemctl cat "$u" >/dev/null 2>&1; then run_cmd systemctl disable --now "$u"; fi
 done
 
@@ -106,8 +106,8 @@ if nft list table inet fff_vm >/dev/null 2>&1; then
   nft list table inet fff_vm | matches -F "$FFF_VM_MARK" || refuse "the table inet fff_vm is not fff-vm's"
   run_cmd nft delete table inet fff_vm
 fi
-for f in /etc/systemd/system/fff-vm-firewall.service /etc/systemd/system/fff-vm-watch.service /etc/systemd/system/fff-vm-watch.timer \
-  /etc/systemd/system/fff-vm-nightly.service /etc/systemd/system/fff-vm-nightly.timer /etc/systemd/system/fff-vm-events.service \
+for f in /etc/systemd/system/fff-vm-firewall.service /etc/systemd/system/fff-vm-lan-proxy.service /etc/systemd/system/fff-vm-watch.service /etc/systemd/system/fff-vm-watch.timer \
+  /etc/systemd/system/fff-vm-nightly.service /etc/systemd/system/fff-vm-nightly.timer /etc/systemd/system/fff-vm-vault-pull.service /etc/systemd/system/fff-vm-vault-pull.timer /etc/systemd/system/fff-vm-events.service \
   /usr/local/sbin/fff-vm; do
   [ ! -e "$f" ] || run_cmd rm -f "$f"
 done

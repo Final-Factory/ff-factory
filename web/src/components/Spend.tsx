@@ -3,8 +3,10 @@
 // Dollars and tokens are Claude Code's own per-turn usage; what is estimated says so where it is shown.
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { AppState } from '../../../shared/types';
-import { CATEGORY_LABEL, COORDINATION_NOTE, isCoordinatorRole, type SpendReportReply, type SpendRequestReply, type SpendSummaryReply } from '../../../shared/spend';
+import { modelName } from '../../../shared/models';
+import { CATEGORY_LABEL, COORDINATION_NOTE, gemBasis, isCoordinatorRole, type GemUse, type SpendReportReply, type SpendRequestReply, type SpendSummaryReply } from '../../../shared/spend';
 import { api } from '../api';
+import { onBaseChange } from '../base';
 import { sessionRoute } from '../attention';
 import { fmtCost, fmtTokens, href, navigate } from '../util';
 
@@ -14,6 +16,11 @@ type Summary = SpendSummaryReply['requests'];
 let summary: Summary = {};
 let timer: ReturnType<typeof setInterval> | undefined;
 const listeners = new Set<() => void>();
+// w8913: a tab switch drops the last project's costs (its request ids are not this one's) and reads this one's.
+onBaseChange(() => {
+  summary = {};
+  if (timer) loadSummary();
+});
 const loadSummary = () => void api.spendSummary().then((r) => { summary = r.requests; listeners.forEach((l) => l()); }).catch(() => {});
 function subscribe(l: () => void) {
   listeners.add(l);
@@ -34,7 +41,18 @@ export const useSpendSummary = (): Summary => useSyncExternalStore(subscribe, ()
 
 const money = (usd: number) => (usd >= 100 ? `$${Math.round(usd)}` : fmtCost(usd));
 const pct = (x: number) => `${Math.round(x * 100)}%`;
+/** w8984: "1 turn", "2 turns": a count with its noun, never "turn(s)" or "1 turns". */
+const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const tokLine = (t: { in: number; out: number; cr: number; cw: number }) => `in ${fmtTokens(t.in)} · out ${fmtTokens(t.out)} · cache read ${fmtTokens(t.cr)} · cache write ${fmtTokens(t.cw)}`;
+const gemSummary = (g: GemUse) => {
+  const h = g.ms / 3_600_000;
+  const dur = h >= 1 ? `${h.toFixed(1)} h` : `${Math.round(g.ms / 60_000)} min`;
+  const hasTok = (g.in ?? 0) + (g.cr ?? 0) + (g.out ?? 0) > 0;
+  const calls = g.calls && g.calls > 0 ? ` (${Math.round(g.calls)} calls)` : '';
+  return hasTok
+    ? `${Math.round(g.turns)} turns${calls} · ${dur} · in ${fmtTokens(g.in ?? 0)} · read ${fmtTokens(g.cr ?? 0)} · out ${fmtTokens(g.out ?? 0)} [${gemBasis(g)}]`
+    : `${Math.round(g.turns)} turns · ${dur} · ${fmtTokens(g.ctx)} end-ctx [${gemBasis(g)}]`;
+};
 
 /** A request's cost so far, small, for its row. */
 export function CostChip({ id, summary }: { id: string; summary: Summary }) {
@@ -42,7 +60,7 @@ export function CostChip({ id, summary }: { id: string; summary: Summary }) {
   if (!c || (c.usd <= 0 && c.coordinationUsd <= 0)) return null;
   // the workers' own cost; the dispatcher's and orchestrators' turns on the request are billed beside it (w1160)
   return (
-    <span className="mono dim" title={`Workers: ${tokLine(c)}${c.estimatedUsd > 0.005 ? ` · ${money(c.estimatedUsd)} of the request's cost estimated` : ''} · ${c.sessions} session(s)${c.coordinationUsd > 0.005 ? ` · Coordination ${money(c.coordinationUsd)}. ${COORDINATION_NOTE}` : ''}`} data-testid={`cost-${id}`}>
+    <span className="mono dim" title={`Workers: ${tokLine(c)}${c.estimatedUsd > 0.005 ? ` · ${money(c.estimatedUsd)} of the request's cost estimated` : ''} · ${count(c.sessions, 'session')}${c.coordinationUsd > 0.005 ? ` · Coordination ${money(c.coordinationUsd)}. ${COORDINATION_NOTE}` : ''}`} data-testid={`cost-${id}`}>
       {' '}
       · {money(c.usd)}
       {c.coordinationUsd > 0.005 ? ` + ${money(c.coordinationUsd)} coord.` : ''}
@@ -76,7 +94,7 @@ export function RequestSpendBlock({ id, app }: { id: string; app: AppState }) {
     <div className="spend-block" data-testid={`spend-${id}`}>
       <p className="small">
         <strong>Workers {money(Math.max(0, q.total.usd - coordUsd))}</strong>
-        {coordUsd > 0.005 ? <span> · <strong>Coordination {money(coordUsd)}</strong></span> : null} · all together {money(q.total.usd)} · {tokLine(q.total)} · {Math.round(q.turns)} turn(s)
+        {coordUsd > 0.005 ? <span> · <strong>Coordination {money(coordUsd)}</strong></span> : null} · all together {money(q.total.usd)} · {tokLine(q.total)} · {count(Math.round(q.turns), 'turn')}
         {q.estimated.usd > 0.005 ? <span className="tone-amber"> · {money(q.estimated.usd)} of it backfilled or estimated: its tokens are estimates</span> : null}
       </p>
       {coordUsd > 0.005 && <p className="small dim">{COORDINATION_NOTE}</p>}
@@ -122,7 +140,7 @@ export function RequestSpendBlock({ id, app }: { id: string; app: AppState }) {
                 {isCoordinatorRole(s.role) ? `coordination (${s.role})` : s.role}
                 {s.machine ? ` on ${s.machine}` : ''}
               </span>{' '}
-              “{s.title}” · {money(s.share.total.usd)} · {tokLine(s.share.total)} · {Math.round(s.share.turns)} turn(s)
+              “{s.title}” · {money(s.share.total.usd)} · {tokLine(s.share.total)} · {count(Math.round(s.share.turns), 'turn')}
               {Object.keys(s.share.how).length ? <span className="dim"> · tied by {Object.entries(s.share.how).map(([h, n]) => `${h} ${Math.round(n)}`).join(', ')}</span> : null}
               <span className="dim"> · {kept}</span>
             </li>
@@ -139,7 +157,23 @@ export function RequestSpendBlock({ id, app }: { id: string; app: AppState }) {
   );
 }
 
-function Bars({ rows }: { rows: { key: string; label: string; pct: number; note: string; title?: string }[] }) {
+/** Bars, one per row; with no rows, `empty` says so in one line (w8938: a heading with nothing under it read as broken). */
+function Bars({ rows, empty }: { rows: { key: string; label: string; pct: number; note: string; title?: string }[]; empty?: string }) {
+  if (!rows.length && empty) return <p className="small dim spend-none">{empty}</p>;
+  // w8984: one row is all of it; a full bar says nothing, and two full bars on one page read as the same thing twice.
+  if (rows.length === 1 && rows[0].pct >= 0.995)
+    return (
+      <p className="small spend-all" title={rows[0].title} data-testid="spend-all">
+        All of it: <strong>{rows[0].label}</strong>
+        {/* Each figure keeps its label on its line. */}
+        {rows[0].note.split(' · ').map((part) => (
+          <span key={part} className="dim nowrap">
+            {' · '}
+            {part}
+          </span>
+        ))}
+      </p>
+    );
   return (
     <div className="spend-bars">
       {rows.map((r) => (
@@ -183,7 +217,7 @@ export function SpendTab() {
       <p className="small">
         <label>
           Last{' '}
-          <select value={days} onChange={(e) => setDays(Number(e.target.value))}>
+          <select className="input input-sm spend-days" value={days} onChange={(e) => setDays(Number(e.target.value))} data-testid="spend-days">
             {[1, 3, 7, 14, 30].map((d) => (
               <option key={d} value={d}>
                 {d} day{d > 1 ? 's' : ''}
@@ -198,45 +232,170 @@ export function SpendTab() {
         Workers’ own cost on requests <strong>{money(p.workers.usd)}</strong> · coordination on requests <strong>{money(p.coordination.usd)}</strong>
         {p.coordination.by.length ? ` (${p.coordination.by.map((b) => `${b.who} ${money(b.usd)}`).join(', ')})` : ''} · no request’s {money(p.buckets.reduce((a, b) => a + b.usd, 0))}
       </p>
-      <p className="small dim">{COORDINATION_NOTE}</p>
+      <details className="spend-how small">
+        <summary>How is this counted?</summary>
+        <p className="dim">{COORDINATION_NOTE}</p>
+      </details>
       {r.backfill && (
         <p className="small dim">
-          Backfilled {r.backfill.at.slice(0, 10)} from {r.backfill.sessions} transcripts that ran before the record: {r.backfill.turns} turns, {money(r.backfill.usd)} (dollars as recorded then; tokens estimated).
+          Backfilled {r.backfill.at.slice(0, 10)} from {count(r.backfill.sessions, 'transcript')} that ran before the record: {count(r.backfill.turns, 'turn')}, {money(r.backfill.usd)} (dollars as recorded then; tokens estimated).
         </p>
       )}
       <h3 className="small">By model</h3>
-      <Bars rows={Object.entries(p.models).sort((a, b) => b[1].usd - a[1].usd).map(([m, t]) => ({ key: m, label: m.replace('claude-', ''), pct: t.usd / total, note: `${money(t.usd)} · out ${fmtTokens(t.out)} · read ${fmtTokens(t.cr)} · write ${fmtTokens(t.cw)}` }))} />
+      <Bars rows={Object.entries(p.models).sort((a, b) => b[1].usd - a[1].usd || (b[1].in + b[1].cr + b[1].out) - (a[1].in + a[1].cr + a[1].out)).map(([m, t]) => ({ key: m, label: modelName(m) ?? m, title: m, pct: t.usd > 0 ? t.usd / total : 0, note: `${t.usd > 0 ? `${money(t.usd)} · ` : ''}in ${fmtTokens(t.in)} · out ${fmtTokens(t.out)} · read ${fmtTokens(t.cr)} · write ${fmtTokens(t.cw)}` }))} empty="No spend in this window yet." />
+      {p.byRole && p.byRole.length > 0 && (
+        <>
+          <h3 className="small">By role (all models)</h3>
+          <table className="spend-table small" data-testid="spend-by-role">
+            <thead>
+              <tr>
+                <th>Role</th>
+                <th>Claude</th>
+                <th>Gemini (agy)</th>
+                <th>Basis</th>
+              </tr>
+            </thead>
+            <tbody>
+              {p.byRole.map((row) => (
+                <tr key={row.role}>
+                  <td>{row.label}</td>
+                  <td className="mono">
+                    {row.usd > 0.005 ? `${money(row.usd)}${row.claudeWeeklyPct !== undefined ? ` (~${row.claudeWeeklyPct}% wk)` : ''}` : '–'}
+                  </td>
+                  <td className="mono">
+                    {row.gemini?.turns ? `${gemSummary(row.gemini)}${row.geminiWeeklyPct !== undefined ? ` · ~${row.geminiWeeklyPct}% wk` : ''}` : '–'}
+                  </td>
+                  <td className="dim">{row.basis}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {p.plans && p.plans.length > 0 && (
+        <>
+          <h3 className="small">By plan / account</h3>
+          <table className="spend-table small" data-testid="spend-plans">
+            <thead>
+              <tr>
+                <th>Plan / Account</th>
+                <th>Window usage</th>
+                <th>Live quota (measured)</th>
+                <th>Plan % (calibrated)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {p.plans.map((pl) => (
+                <tr key={`${pl.provider}:${pl.account}`}>
+                  <td>
+                    {pl.label} <span className="dim">({pl.provider})</span>
+                  </td>
+                  <td className="mono">{pl.provider === 'claude' ? money(pl.usd) : pl.gemini ? gemSummary(pl.gemini) : '–'}</td>
+                  <td className="mono">
+                    {[pl.weeklyPct !== undefined ? `wk ${Math.round(pl.weeklyPct)}%` : '', pl.fiveHourPct !== undefined ? `5h ${Math.round(pl.fiveHourPct)}%` : ''].filter(Boolean).join(' · ') || '–'}
+                  </td>
+                  <td className="mono">
+                    {pl.windowWeeklyPct !== undefined ? `~${pl.windowWeeklyPct}% wk` : '–'}
+                    {pl.calibration?.weeklyMaePct !== undefined ? <span className="dim"> (±{pl.calibration.weeklyMaePct.toFixed(1)}pp, {pl.calibration.weeklyStretches} stretches)</span> : null}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {p.byPerson && p.byPerson.length > 0 && (
+        <>
+          <h3 className="small">By person</h3>
+          <Bars
+            rows={p.byPerson.slice(0, 10).map((row) => ({
+              key: row.person,
+              label: row.person,
+              pct: row.usd > 0 ? row.usd / total : 0,
+              note: [row.usd > 0.005 ? money(row.usd) : '', row.gemini?.turns ? `Gemini ${gemSummary(row.gemini)}` : '', `${count(row.requests, 'request')} [${row.basis}]`].filter(Boolean).join(' · '),
+            }))}
+          />
+        </>
+      )}
+      {p.byProject && p.byProject.length > 0 && (
+        <>
+          <h3 className="small">By project</h3>
+          <Bars
+            rows={p.byProject.map((row) => ({
+              key: row.project,
+              label: row.project,
+              pct: row.usd > 0 ? row.usd / total : 0,
+              note: [row.usd > 0.005 ? money(row.usd) : '', row.gemini?.turns ? `Gemini ${gemSummary(row.gemini)}` : '', `${count(row.requests, 'request')} [${row.basis}]`].filter(Boolean).join(' · '),
+            }))}
+          />
+        </>
+      )}
+      {p.gemini && (
+        <>
+          <h3 className="small">Gemini (agy) — top requests</h3>
+          <p className="small dim">
+            Total: {gemSummary(p.gemini.total)} · ranked by effective per-call tokens.
+          </p>
+          {p.gemini.byRequest.length > 0 && (
+            <table className="spend-table small" data-testid="spend-gemini-requests">
+              <thead>
+                <tr>
+                  <th>Request</th>
+                  <th>Usage</th>
+                  <th>Plan %</th>
+                </tr>
+              </thead>
+              <tbody>
+                {p.gemini.byRequest.slice(0, 10).map((q) => (
+                  <tr key={q.id}>
+                    <td>
+                      <a href={href({ view: 'dispatcher', tab: q.id })}>{q.id}</a> {q.title.slice(0, 70)}
+                      {q.project ? <span className="dim"> [{q.project}]</span> : null}
+                    </td>
+                    <td className="mono">{gemSummary(q)}</td>
+                    <td className="mono">{q.windowWeeklyPct !== undefined ? `~${q.windowWeeklyPct}% wk` : '–'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </>
+      )}
       <h3 className="small">Top requests by the workers’ own cost</h3>
-      <table className="spend-table small">
-        <thead>
-          <tr>
-            <th>Request</th>
-            <th>Workers</th>
-            <th>Coordination</th>
-            <th>Kind</th>
-            <th>Where its tokens went</th>
-          </tr>
-        </thead>
-        <tbody>
-          {p.top.map((t) => (
-            <tr key={t.id}>
-              <td>
-                <a href={href({ view: 'dispatcher', tab: t.id })}>{t.id}</a> {t.title.slice(0, 70)}
-                <div className="dim">
-                  {t.sessions} session(s){t.person ? ` · ${t.person}` : ''}
-                  {t.closed ? ' · closed' : ''}
-                </div>
-              </td>
-              <td className="mono">{money(t.usd)}</td>
-              <td className="mono" title={t.coordination.by.map((b) => `${b.who} ${money(b.usd)}`).join(', ')}>{t.coordination.usd > 0.005 ? money(t.coordination.usd) : '–'}</td>
-              <td>{t.kind}</td>
-              <td>{t.cats.length ? t.cats.map((c) => `${c.cat} ${pct(c.pct)}`).join(', ') : <span className="dim">no context reading yet</span>}</td>
+      {p.top.length === 0 ? (
+        <p className="small dim spend-none">No request has spent anything in this window yet.</p>
+      ) : (
+        <table className="spend-table small">
+          <thead>
+            <tr>
+              <th>Request</th>
+              <th>Workers</th>
+              <th>Coordination</th>
+              <th>Kind</th>
+              <th>Where its tokens went</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {p.top.map((t) => (
+              <tr key={t.id}>
+                <td>
+                  <a href={href({ view: 'dispatcher', tab: t.id })}>{t.id}</a> {t.title.slice(0, 70)}
+                  <div className="dim">
+                    {count(t.sessions, 'session')}{t.person ? ` · ${t.person}` : ''}
+                    {t.closed ? ' · closed' : ''}
+                  </div>
+                </td>
+                <td className="mono">{money(t.usd)}</td>
+                <td className="mono" title={t.coordination.by.map((b) => `${b.who} ${money(b.usd)}`).join(', ')}>{t.coordination.usd > 0.005 ? money(t.coordination.usd) : '–'}</td>
+                <td>{t.kind}</td>
+                <td>{t.cats.length ? t.cats.map((c) => `${c.cat} ${pct(c.pct)}`).join(', ') : <span className="dim">no context reading yet</span>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       <h3 className="small">By kind of work</h3>
-      <Bars rows={p.kinds.map((k) => ({ key: k.kind, label: k.kind, pct: k.usd / total, note: `${money(k.usd)} over ${k.requests} · ${money(k.avg)} each · coordination ${money(k.coordination)}` }))} />
+      <Bars rows={p.kinds.map((k) => ({ key: k.kind, label: k.kind, pct: k.usd / total, note: `${money(k.usd)} over ${k.requests} · ${money(k.avg)} each · coordination ${money(k.coordination)}` }))} empty="No requests to sort by kind in this window yet." />
       <h3 className="small">Where the money goes inside sessions</h3>
       {p.where.length ? (
         <>
@@ -247,7 +406,7 @@ export function SpendTab() {
           </p>
         </>
       ) : (
-        <p className="small dim">No context readings in this window yet: they come from agents running this version (a machine’s daemon, once updated).</p>
+        <p className="small dim spend-none">No context readings in this window yet: they come from agents running this version (a computer’s daemon, once updated).</p>
       )}
       {p.buckets.length > 0 && (
         <>
@@ -257,7 +416,7 @@ export function SpendTab() {
       )}
       <h3 className="small">Transcripts</h3>
       <p className="small">
-        {f.files} file(s), {(f.bytes / GB).toFixed(2)} GB, and {f.gzFiles} compressed ({(f.gzBytes / GB).toFixed(2)} GB). About {(f.growthPerDay / GB).toFixed(2)} GB a day; in 7 days {(f.projected7d.plain / GB).toFixed(1)} GB plain
+        {count(f.files, 'file')}, {(f.bytes / GB).toFixed(2)} GB, and {f.gzFiles} compressed ({(f.gzBytes / GB).toFixed(2)} GB). About {(f.growthPerDay / GB).toFixed(2)} GB a day; in 7 days {(f.projected7d.plain / GB).toFixed(1)} GB plain
         {f.gzipRatio ? `, ${(f.projected7d.compressed / GB).toFixed(1)} GB compressed (measured ratio ${f.gzipRatio.toFixed(2)})` : ''}.
         {f.disk ? ` The disk is ${Math.round((f.disk.usedBytes / f.disk.totalBytes) * 100)}% used.` : ''}
       </p>
@@ -268,7 +427,6 @@ export function SpendTab() {
         <button className="link-btn small" onClick={() => navigate({ view: 'dispatcher' })}>
           Back to the requests
         </button>
-        {' · '}Orchestrators read the same with the spend_report tool.
       </p>
     </div>
   );

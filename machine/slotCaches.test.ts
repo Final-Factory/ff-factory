@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
+import { isDeadWatchName } from "../server/fsLink.ts";
 import {
   MARKER,
   QUIET_MS,
@@ -30,6 +31,10 @@ import {
   inFolder,
   sharedEventHandler,
   DAEMON_GRACE_MS,
+  DAEMON_GONE_GRACE_MS,
+  DAEMON_MTIME_SLACK_MS,
+  DAEMON_WINDOW_KEEP_MS,
+  DAEMON_WINDOWS_MAX,
   STALE_MS,
   placesIn,
   holderList,
@@ -1348,6 +1353,76 @@ test("sharedEventHandler with daemonOwns: a daemon write to players hides only p
   assert.match(lines[0], /worker-wrote/);
 });
 
+// w5616: m5's ffu-sandboxes warn lines (2026-12-06/07) were the daemon's own takes and releases, reported 2 to 10 s after the
+// run ended (past the grace), and a lock ticket's twice 16 min and over 2 h after. A change is dated by its entry, not its event.
+test("DaemonWrites (w5616): an event past the grace is the daemon's when its entry changed inside the write; a gone entry's for 30 s", () => {
+  let clock = 100_000;
+  const w = new DaemonWrites({ now: () => clock });
+  const base = path.resolve("/ffw/ffu-sandboxes");
+  const state = path.join(base, "slots.json");
+  const end = w.begin([state, path.join(base, ".lock-line")]);
+  clock += 4_000; // the run: 100 000 to 104 000
+  end();
+  clock += 7_600; // m5, 03:17:53Z: slots.json logged 7.6 s after its take ended
+  assert.ok(!w.owns(state, clock), "by arrival alone it is past the grace, as before");
+  assert.ok(w.owns(state, clock, 103_900), "changed inside the run: the daemon's");
+  assert.ok(w.owns(state, clock, 104_000 + DAEMON_GRACE_MS - 1), "changed within the grace after it");
+  assert.ok(w.owns(state, clock, 100_000 - DAEMON_MTIME_SLACK_MS + 1), "a whole-second file time just before the start");
+  assert.ok(!w.owns(state, clock, 104_000 + DAEMON_GRACE_MS), "changed after the grace: a worker's");
+  assert.ok(!w.owns(state, clock, 100_000 - DAEMON_MTIME_SLACK_MS), "changed before the run: a worker's");
+  assert.ok(!w.owns(path.join(base, "repo", "config"), clock, 103_900), "another entry of that folder is not covered");
+  const ticket = path.join(base, ".lock-line", "000000000100050-0000006861-325ljr");
+  assert.ok(w.owns(ticket, clock, null), "a gone ticket 7.6 s after the run");
+  clock = 104_000 + DAEMON_GONE_GRACE_MS;
+  assert.ok(!w.owns(ticket, clock, null), "a gone entry after the gone grace is logged");
+  assert.ok(w.owns(state, clock, 103_900), "a dated one is still the daemon's");
+  clock = 104_000 + DAEMON_WINDOW_KEEP_MS + 1;
+  w.begin([path.join(base, "repo")])();
+  assert.ok(!w.owns(state, clock + DAEMON_GRACE_MS, 103_900), "a write older than the hour kept is forgotten");
+});
+
+test("DaemonWrites (w5616): at most DAEMON_WINDOWS_MAX finished writes are remembered, the newest", () => {
+  let clock = 1_000_000;
+  const w = new DaemonWrites({ now: () => clock });
+  const f = (i: number) => path.resolve(`/ffw/players/slot${i}`);
+  for (let i = 0; i <= DAEMON_WINDOWS_MAX; i++) {
+    w.begin([f(i)])();
+    clock += 10;
+  }
+  clock += DAEMON_GRACE_MS;
+  assert.ok(!w.owns(path.join(f(0), "x"), clock, 1_000_000), "the oldest was dropped");
+  assert.ok(w.owns(path.join(f(1), "x"), clock, 1_000_010));
+  assert.ok(w.owns(path.join(f(DAEMON_WINDOWS_MAX), "x"), clock, 1_000_000 + 10 * DAEMON_WINDOWS_MAX));
+});
+
+test("sharedEventHandler (w5616): a daemon write's event that arrives late is not logged; a worker's write after it is", async (t) => {
+  const root = tmp(t);
+  const base = path.join(root, "ffu-sandboxes");
+  fs.mkdirSync(path.join(base, ".lock-line"), { recursive: true });
+  const state = path.join(base, "slots.json");
+  let clock = Date.now();
+  const w = new DaemonWrites({ now: () => clock });
+  const lines: string[] = [];
+  const on = sharedEventHandler((l) => lines.push(l), { daemonOwns: (f, tt, changed) => w.owns(f, tt, changed), now: () => clock });
+  await w.run([state, path.join(base, ".lock-line")], () => {
+    fs.writeFileSync(state, "{}");
+    fs.utimesSync(state, new Date(clock), new Date(clock));
+  });
+  clock += 7_600;
+  on(base, base, "slots.json");
+  on(path.join(base, ".lock-line"), base, "000000000100050-0000006861-325ljr");
+  assert.deepEqual(lines, [], "the take's own slots.json and its removed ticket, 7.6 s late");
+  // A worker rewrites the file after the run: its time is past the run's, so it is logged though a daemon write is recent.
+  fs.utimesSync(state, new Date(clock - 500), new Date(clock - 500));
+  on(base, base, "slots.json");
+  assert.equal(lines.length, 1, lines.join("\n"));
+  assert.match(lines[0], /slots\.json/);
+  // And a ticket gone after the gone grace is logged (its key differs from slots.json's).
+  clock += DAEMON_GONE_GRACE_MS;
+  on(path.join(base, ".lock-line"), base, "000000000100050-0000006861-325ljr");
+  assert.equal(lines.length, 2, lines.join("\n"));
+});
+
 // w6316 finding 1: the uv warm of the shared seed writes cache/uv; run as the daemon's write, its events are not logged.
 test("a uv warm of the shared seed run through asDaemonWrite is the daemon's; a warm of a folder outside the locked set is not marked", async (t) => {
   const root = tmp(t);
@@ -1684,4 +1759,68 @@ test("review w8278 1, 2: eachUvClone lets a waiting ensure in between clones, an
   await ensured;
   assert.equal(arounds, 3);
   assert.ok(order.indexOf("ensure") < order.indexOf("agent3"), `ensure got the lane before the sweep ended: ${order.join(", ")}`);
+});
+
+test("w9694: isDeadWatchName matches Windows \\\\?\\ deleted-directory sentinel only", () => {
+  assert.equal(isDeadWatchName("\\\\?\\F:\\ffw\\tools\\gh"), true);
+  assert.equal(isDeadWatchName("gh"), false);
+  assert.equal(isDeadWatchName("sub\\file.txt"), false);
+  assert.equal(isDeadWatchName(""), false);
+  assert.equal(isDeadWatchName(null), false);
+  assert.equal(isDeadWatchName(undefined), false);
+});
+
+test("w9694: watchShared closes a watched subdir when it is renamed and deleted without spinning or logging \\\\?\\ paths", async (t) => {
+  const folder = path.join(tmp(t), "tools");
+  const sub = path.join(folder, "gh");
+  const old = path.join(folder, "gh.old-1");
+  fs.mkdirSync(sub, { recursive: true });
+  await wait(300);
+  const lines: string[] = [];
+  let ownsCalls = 0;
+  const stop = watchShared([folder], (l) => lines.push(l), {
+    daemonOwns: () => {
+      ownsCalls++;
+      return false;
+    },
+  });
+  t.after(stop);
+  fs.renameSync(sub, old);
+  fs.rmSync(old, { recursive: true, force: true });
+  await wait(400);
+  assert.equal(
+    lines.some((l) => l.includes("\\?\\")),
+    false,
+    `must not log dead-watcher \\\\?\\ paths: ${lines.join("\n")}`,
+  );
+  // Before w9694 on Windows ReFS, deleting a watched subdir spun ~130k events/s forever.
+  assert.ok(ownsCalls < 200, `expected watcher to stop cleanly, saw ${ownsCalls} daemonOwns calls`);
+});
+
+test("w9694: sharedEventHandler skips daemonOwns after hourly dedup hit and skips second call on active write", () => {
+  let clock = 10_000;
+  const lines: string[] = [];
+  let ownsCalls = 0;
+  let active = false;
+  const on = sharedEventHandler((l) => lines.push(l), {
+    now: () => clock,
+    daemonOwns: (_f, _t, changed) => {
+      ownsCalls++;
+      return active && changed === undefined;
+    },
+  });
+  const top = path.resolve("/ffw/tools");
+  // First event for a missing file: calls daemonOwns(written, t) then daemonOwns(written, t, null), then logs.
+  on(top, top, "foo.txt");
+  assert.equal(lines.length, 1);
+  const afterFirst = ownsCalls;
+  // Repeated events for the same key within the hour must return before lstatSync + daemonOwns.
+  for (let i = 0; i < 100; i++) on(top, top, "foo.txt");
+  assert.equal(ownsCalls, afterFirst, "already-logged key should not call daemonOwns again");
+  // Active daemon write: returns on the first (pre-lstat) daemonOwns check.
+  active = true;
+  const beforeActive = ownsCalls;
+  on(top, top, "bar.txt");
+  assert.equal(ownsCalls, beforeActive + 1, "active daemon write should return before lstatSync");
+  assert.equal(lines.length, 1);
 });

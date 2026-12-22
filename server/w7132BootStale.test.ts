@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BOOT_CLOCK_SLACK_MS, anchorFromEarlierBoot, anchorSavedMs, bootAnchorWarning, bootedAtMs, initBootAnchor, lockDeadSinceBoot, pidAlive, pidState, resetBootAnchor } from '../machine/pids.ts';
+import { BOOT_CLOCK_SLACK_MS, anchorFromEarlierBoot, anchorSavedMs, bootAnchorWarning, bootAnchorSaved, bootedAtMs, initBootAnchor, lockDeadSinceBoot, pidAlive, pidState, resetBootAnchor } from '../machine/pids.ts';
 import { borrowPair, foreignTicket, launchCheck, layOut, linkInto, refillSlot, slotFree } from '../machine/timedRunner.ts';
 import { benchQueueDir, queueTickets } from '../machine/benchQueue.ts';
 import { benchLockDir } from '../machine/benchLock.ts';
@@ -34,7 +34,7 @@ test('w7132: lockDeadSinceBoot: before boot is dead; within the clock slack only
   assert.equal(lockDeadSinceBoot(NaN, 6336, BOOT, ours), false, 'no time written: says nothing');
 });
 
-test('w7132: a player-slot lease from before boot is free though its pid answers; a live lease after boot still holds', (t) => {
+test('w7132: a player-slot lease from before boot is free though its pid answers; a live lease after boot still holds', async (t) => {
   const root = path.join(tmpDir('w7132slots-', t), 'players');
   const now = BOOT + 15 * 60_000; // 22:43Z, the second failed run
   const alive = (pid: number) => [35188, 6336, 4242].includes(pid); // 35188 and 6336 answered EPERM after the reboot
@@ -55,7 +55,7 @@ test('w7132: a player-slot lease from before boot is free though its pid answers
   assert.equal(borrowPair(root, ['slot1'], 2, { ownerPid: 4242, run: 'tr_2', session: 's' }, alive, now, BOOT), undefined);
 });
 
-test('w7132: with the system\'s own pid check, a lease from just before boot whose pid answers EPERM is free; after boot it holds', (t) => {
+test('w7132: with the system\'s own pid check, a lease from just before boot whose pid answers EPERM is free; after boot it holds', async (t) => {
   const foreign = process.platform === 'win32' ? 4 : 1; // System / launchd, init: EPERM for a process that is not root
   if (pidState(foreign) !== 'foreign') return t.skip(`pid ${foreign} answers ${pidState(foreign)} here (running as root?)`);
   const root = path.join(tmpDir('w7132real-', t), 'players');
@@ -73,7 +73,7 @@ test('w7132: with the system\'s own pid check, a lease from just before boot who
   assert.equal(slotFree(path.join(root, 'slot2-0'), pidAlive, now, boot + 20 * 60_000), true, 'long before a later boot: free though it answers');
 });
 
-test('w7132: a bench ticket from before boot is no one\'s (foreignTicket, queueTickets, timingHeld); one after boot still is', (t) => {
+test('w7132: a bench ticket from before boot is no one\'s (foreignTicket, queueTickets, timingHeld); one after boot still is', async (t) => {
   const root = tmpDir('w7132tickets-', t);
   const q = benchQueueDir(benchLockDir(root));
   const ticket = (name: string, pid: number, created: number) => {
@@ -91,7 +91,7 @@ test('w7132: a bench ticket from before boot is no one\'s (foreignTicket, queueT
   assert.match(timingHeld(root, undefined, alive, BOOT) ?? '', /t00000002/);
 });
 
-test('w7132: a long run started before boot is not live', (t) => {
+test('w7132: a long run started before boot is not live', async (t) => {
   const dir = tmpDir('w7132runs-', t);
   fs.writeFileSync(path.join(dir, 'a.json'), JSON.stringify({ id: 'a', pid: 7, sandbox: 'sb1', startedAt: new Date(BOOT - 3600_000).toISOString() }));
   fs.writeFileSync(path.join(dir, 'b.json'), JSON.stringify({ id: 'b', pid: 7, sandbox: 'sb1', startedAt: new Date(BOOT + 60_000).toISOString() }));
@@ -160,9 +160,10 @@ test('w7132: a slot that fails the launch check (zeroed by a power cut) is laid 
   assert.ok(await launchCheck(bad, dir, async () => {}));
 });
 
-test('w7132 review: the boot is the earliest seen in this boot, so a clock set forward frees no live lock; a restart keeps it, a reboot starts again', (t) => {
+test('w7132 review: the boot is the earliest seen in this boot, so a clock set forward frees no live lock; a restart keeps it, a reboot starts again', async (t) => {
   t.after(resetBootAnchor);
   const file = path.join(tmpDir('w7132anchor-', t), 'daemon', 'boot-anchor.json');
+  await bootAnchorSaved();
   resetBootAnchor();
   assert.equal(bootedAtMs(), undefined, 'no anchor in this process: the rule is off');
   const root = path.join(tmpDir('w7132anchorslots-', t), 'players');
@@ -177,31 +178,39 @@ test('w7132 review: the boot is the earliest seen in this boot, so a clock set f
   assert.equal(lockDeadSinceBoot(writtenMs, 4242, bootedAtMs(after.now, after.up), () => true), false, 'still live');
   assert.equal(lockDeadSinceBoot(writtenMs, 4242, after.now - after.up * 1000, () => true), true, 'what the raw boot would have said');
   // a restarted daemon (a deploy) after the step reads the anchor back
+  await bootAnchorSaved();
   resetBootAnchor();
   assert.equal(initBootAnchor(file, after.now + 60_000, after.up + 60), BOOT);
   // a clock set back moves it earlier at once
   assert.equal(bootedAtMs(BOOT + 50 * 60_000 - 3600_000, 50 * 60), BOOT - 3600_000);
   // after a reboot (the uptime is less than the one saved) it starts again
+  await bootAnchorSaved();
   resetBootAnchor();
   const reboot = BOOT + 5 * 3600_000;
   assert.equal(initBootAnchor(file, reboot + 90_000, 90), reboot);
 });
 
-test('w7207: an anchor saved before this boot began is an earlier boot\'s (power flapping); warn-only, it is still taken; this boot\'s own anchor is not flagged', (t) => {
+test('w7207: an anchor saved before this boot began is an earlier boot\'s (power flapping); warn-only, it is still taken; this boot\'s own anchor is not flagged', async (t) => {
   t.after(resetBootAnchor);
   const file = path.join(tmpDir('w7207anchor-', t), 'daemon', 'boot-anchor.json');
+  await bootAnchorSaved();
   resetBootAnchor();
   // a long boot, then a cut: the anchor file says boot BOOT, last saved at uptime 3 h
   initBootAnchor(file, BOOT + 60_000, 60);
   bootedAtMs(BOOT + 3 * 3600_000, 3 * 3600);
-  // a short boot after it: 20 min, cut again. Its uptime (20 min) is less than the saved 3 h: started again, no warning
+  await bootAnchorSaved();
+  // a short boot after it: 20 min, cut again. Its uptime (20 min) is less than the saved 3 h: started again, and since
+  // w8850 with the line that says the save-time rule saw this restart too (server/w8850BootAnchorWarn.test.ts)
+  await bootAnchorSaved();
   resetBootAnchor();
   const short = BOOT + 3 * 3600_000 + 30_000;
   assert.equal(initBootAnchor(file, short + 60_000, 60), short);
-  assert.equal(bootAnchorWarning, undefined);
+  assert.match(bootAnchorWarning ?? '', /an earlier boot's \(w7207, warn-only: the uptime, 60 s now, says so too/);
   bootedAtMs(short + 20 * 60_000, 20 * 60);
+  await bootAnchorSaved();
   // the next boot comes up 10 s after that cut and its daemon starts at uptime 25 min (longer than the short boot ran):
   // the uptime test alone takes the short boot's anchor; its last save (the short boot's minute 20) is before this boot began
+  await bootAnchorSaved();
   resetBootAnchor();
   const next = short + 20 * 60_000 + 10_000;
   const s = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -216,6 +225,8 @@ test('w7207: an anchor saved before this boot began is an earlier boot\'s (power
   assert.equal(anchorFromEarlierBoot(JSON.parse(fs.readFileSync(file, 'utf8')), next), false);
   // the running daemon saved at its minute 39, after the step (it saves once a minute)
   bootedAtMs(next + 39 * 60_000 + 2 * 3600_000, 39 * 60);
+  await bootAnchorSaved();
+  await bootAnchorSaved();
   resetBootAnchor();
   initBootAnchor(file, next + 40 * 60_000 + 2 * 3600_000, 40 * 60);
   assert.equal(bootAnchorWarning, undefined, 'saved each minute with the stepped clock, so not older than the raw boot');
@@ -225,6 +236,7 @@ test('w7207: an anchor saved before this boot began is an earlier boot\'s (power
   const f = JSON.parse(fs.readFileSync(file, 'utf8'));
   delete f.suspect;
   fs.writeFileSync(file, JSON.stringify(f));
+  await bootAnchorSaved();
   resetBootAnchor();
   assert.equal(initBootAnchor(file, next + 41 * 60_000 + 50 * 3600_000, 41 * 60), short);
   assert.match(bootAnchorWarning ?? '', /warn-only/);
@@ -233,7 +245,7 @@ test('w7207: an anchor saved before this boot began is an earlier boot\'s (power
   assert.equal(anchorSavedMs({ boot: 1000, uptime: 2, at: 'x' }), 3000);
 });
 
-test('w7207 review (w7214): the earlier-boot verdict stays in the anchor file across saves and restarts, and goes once the anchor moves; nothing changes the boot taken', (t) => {
+test('w7207 review (w7214): the earlier-boot verdict stays in the anchor file across saves and restarts, and goes once the anchor moves; nothing changes the boot taken', async (t) => {
   t.after(resetBootAnchor);
   const file = path.join(tmpDir('w7214anchor-', t), 'daemon', 'boot-anchor.json');
   const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -242,23 +254,28 @@ test('w7207 review (w7214): the earlier-boot verdict stays in the anchor file ac
   fs.mkdirSync(path.dirname(file), { recursive: true });
   // the short boot's last save: at its minute 20
   fs.writeFileSync(file, JSON.stringify({ boot: short, uptime: 1200, at: new Date(short + 1200_000).toISOString() }));
+  await bootAnchorSaved();
   resetBootAnchor();
   assert.equal(initBootAnchor(file, next + 25 * 60_000, 25 * 60), short, 'warn-only: taken');
   assert.deepEqual(read().suspect, { boot: short, saved: new Date(short + 1200_000).toISOString() }, 'the verdict is in the file');
   bootedAtMs(next + 26 * 60_000, 26 * 60);
+  await bootAnchorSaved();
   assert.equal(read().suspect?.boot, short, 'kept in the once-a-minute save');
+  await bootAnchorSaved();
   resetBootAnchor();
   assert.equal(initBootAnchor(file, next + 30 * 60_000, 30 * 60), short);
   assert.equal(bootAnchorWarning, undefined, 'a restarted daemon does not log it again');
   assert.equal(read().suspect?.boot, short, 'but carries it on');
   // a clock set back far enough that the raw boot is earlier than the suspect one: the anchor moves and the verdict goes
   bootedAtMs(next + 31 * 60_000 - 3 * 3600_000, 31 * 60);
+  await bootAnchorSaved();
   assert.equal(read().suspect, undefined);
   // the slack's edge: saved exactly ANCHOR_SAVE_SLACK_MS before the raw boot is this boot's; 1 ms more is an earlier boot's
   assert.equal(anchorFromEarlierBoot({ at: new Date(next - 5_000).toISOString() }, next), false);
   assert.equal(anchorFromEarlierBoot({ at: new Date(next - 5_001).toISOString() }, next), true);
   // a corrupt but valid boot (beyond what a Date can print) is still taken as before, never the later raw boot
   fs.writeFileSync(file, JSON.stringify({ boot: -1e17, uptime: 10, at: '2026-11-01T00:00:00.000Z' }));
+  await bootAnchorSaved();
   resetBootAnchor();
   assert.equal(initBootAnchor(file, next + 3600_000, 3600), -1e17);
   assert.match(bootAnchorWarning ?? '', /-100000000000000000/);

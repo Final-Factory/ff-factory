@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CleanupRunner, passMarkerFile, describeCutOff, type CleanupRun } from './cleanup.ts';
+import { CleanupRunner, passMarkerFile, describeCutOff, cutOffEntry, biggestConsumers, describeShortfall, type CleanupRun, type CleanupEnv } from './cleanup.ts';
 
 const GB = 1024 ** 3;
 
@@ -306,5 +306,128 @@ test('cleanupPass removes the released ffu targets first, before the regular ste
     assert.deepEqual(off, [], 'not planned in a dry run or with the stale-output rules off');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// w8522: the first step's second part (the ffu slots' stale units by ffuFirstSweepMode) is planned only after the first part's
+// removal, so its slower planning never delays the released targets, and it is removed before the regular step too.
+test('cleanupPass plans firstSweep after the first removal and removes it before the regular step (w8522)', async () => {
+  const { cleanupPass } = await import('./staleOutput.ts');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-ffusweep-'));
+  try {
+    const mk = (slot: string, f: string) => {
+      const t = path.join(root, 'ffu-sandboxes', slot, 'target', 'debug', 'deps');
+      fs.mkdirSync(t, { recursive: true });
+      fs.writeFileSync(path.join(t, f), Buffer.alloc(100));
+      return path.join(t, f);
+    };
+    const released = path.dirname(path.dirname(path.dirname(mk('slot1', 'x.rlib'))));
+    const stale = mk('slot2', 'old-4444444444444444.rlib');
+    const steps: string[] = [];
+    let sweepSawReleased: boolean | undefined;
+    let regularSawStale: boolean | undefined;
+    const said: number[] = [];
+    const r = await cleanupPass({
+      opts: { stale: false, dryRun: false, step: (n: string) => void steps.push(n) },
+      guard: { keep: [], inUse: [], home: path.join(root, 'nobody') },
+      mode: 'on',
+      regular: async () => ((regularSawStale = fs.existsSync(stale)), []),
+      stale: async () => ({ items: [], listed: [] }),
+      first: { plan: async () => ({ items: [{ path: released, rule: 'ffu-slot-target', why: 'test' }], listed: [] }) },
+      firstSweep: {
+        plan: async () => ((sweepSawReleased = fs.existsSync(released)), { items: [{ path: stale, rule: 'ffu-slot-target', why: 'test' }], listed: [] }),
+        report: (items) => void said.push(items.length),
+      },
+      root,
+    });
+    assert.deepEqual(steps.slice(0, 5), ['ffu first', 'ffu firstRemove', 'ffu firstSweep', 'ffu firstSweepRemove', 'regular']);
+    assert.equal(sweepSawReleased, false, 'planned after the released target went');
+    assert.equal(regularSawStale, false);
+    assert.deepEqual(said, [1]);
+    assert.deepEqual(r.removed.map((x) => x.path).sort(), [released, stale].sort());
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// w8603: m5's and m3's passes cut off by deploy restarts (2026-12-06) showed in no portal log, and the machine's own entry
+// said removed 0 whatever the pass had removed. The entry now carries the step, the time and what went by then.
+test('cutOffEntry: the step, how long, the steps done and what the pass removed before it was cut off (w8603)', () => {
+  const started = Date.parse('2026-12-06T03:32:00Z');
+  const now = Date.parse('2026-12-06T04:36:30Z');
+  const e = cutOffEntry({ startedAt: started, trigger: 'hourly', step: 'stale', stepAt: started + 20 * 60_000, done: { 'ffu first': 4_000, own: 60_000, regular: 1_100_000 }, soFar: { removed: 3, bytes: 5 * 1024 ** 3 } }, now);
+  assert.equal(e.cutOff, true);
+  assert.equal(e.trigger, 'hourly');
+  assert.equal(e.startedAt, '2026-12-06T03:32:00.000Z');
+  assert.equal(e.at, '2026-12-06T04:36:30.000Z');
+  assert.equal(e.passMs, now - started);
+  assert.equal(e.cutOffStep, 'stale');
+  assert.equal(e.cutOffStepMs, now - started - 20 * 60_000);
+  assert.deepEqual(e.phasesMs, { 'ffu first': 4_000, own: 60_000, regular: 1_100_000 });
+  assert.equal(e.removed, 3);
+  assert.equal(e.freedBytes, 5 * 1024 ** 3);
+  assert.match(String(e.text), /was cut off 6[45] min later, in its stale step/);
+  // A pass cut off before its first step: no step fields, nothing removed.
+  const bare = cutOffEntry({ startedAt: started, trigger: 'low-space' }, started + 1000);
+  assert.equal(bare.removed, 0);
+  assert.equal(bare.freedBytes, 0);
+  assert.equal('cutOffStep' in bare, false);
+  assert.equal('phasesMs' in bare, false);
+});
+
+// w8623: m3's low pass of 2026-12-06 18:06Z stood 145 min "in its listed step" (the last step the marker knew) until a
+// restart: the runner's consumer scan after the pass had no deadline, and every pass after it answered "already running".
+test('runner: w8623: a consumer scan that never answers is named in the marker, dropped after its deadline, and the next pass runs', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-marker-'));
+  try {
+    let now = Date.parse('2026-12-06T18:06:00Z');
+    const marker = passMarkerFile(dir);
+    let duringConsumers: unknown;
+    let passes = 0;
+    const r = new CleanupRunner({
+      settings: () => ({ everyMinutes: 60, softFreeGB: 30 }),
+      diskPaths: () => ['/'],
+      statfs: async () => ({ free: 12 * GB, total: 460 * GB }),
+      pass: async () => (passes++, { removed: [], failed: [], bytes: 0 }),
+      stale: async () => [],
+      consumers: () => {
+        duringConsumers = marker.load();
+        return new Promise(() => undefined);
+      },
+      log: () => undefined,
+      done: () => undefined,
+      now: () => now,
+      marker,
+      afterPassMs: 40,
+    });
+    const s = await r.tick();
+    assert.equal((duringConsumers as { step?: string }).step, 'consumers');
+    assert.deepEqual(s?.cutShort, ['consumers']);
+    assert.deepEqual(s?.consumers, []);
+    assert.match(describeShortfall(s!), /did not answer in time and was dropped/);
+    assert.equal(marker.load(), undefined, 'the pass ended');
+    now += 16 * 60_000;
+    assert.ok(await r.tick(), 'the next low pass starts');
+    assert.equal(passes, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('biggestConsumers: w8623: a guarded media library is never opened', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-consumers-'));
+  try {
+    fs.mkdirSync(path.join(home, 'Music', 'Music'), { recursive: true });
+    fs.writeFileSync(path.join(home, 'Music', 'Music', 'library.db'), Buffer.alloc(4096));
+    fs.writeFileSync(path.join(home, 'Music', 'loose.bin'), Buffer.alloc(1000));
+    fs.mkdirSync(path.join(home, 'work'));
+    fs.writeFileSync(path.join(home, 'work', 'a.bin'), Buffer.alloc(3000));
+    const env = { platform: 'darwin', home, tmp: path.join(home, 'none-tmp') } as CleanupEnv;
+    const got = await biggestConsumers(env, [], { top: 50 });
+    const by = new Map(got.map((g) => [path.relative(home, g.path), g.bytes]));
+    assert.equal(by.get('work'), 3000);
+    assert.equal(by.get('Music'), 1000, 'Music without its guarded library');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

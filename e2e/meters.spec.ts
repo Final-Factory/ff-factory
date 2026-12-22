@@ -1,5 +1,5 @@
 import type { Locator, Page } from '@playwright/test';
-import type { AccountUsage, AppState, CleanupSummary, Machine, MachineStats, ServerEvent, SystemStats } from '../shared/types.ts';
+import type { AccountUsage, AgyPlan, AppState, CleanupSummary, Machine, MachineStats, ServerEvent, SystemStats } from '../shared/types.ts';
 import { appState, expect, openSidebar, settle, signIn, test } from './fixtures.ts';
 
 // The sidebar footer: every computer's load and every Claude account's usage. The page's WebSocket is
@@ -83,10 +83,14 @@ const ACCOUNTS = (agentIds: string[]): AccountUsage[] => [
 
 type Shape = 'machines' | 'host-only' | 'old-server';
 
+/** w9097: each page's socket as the fixed world serves it, for a test to send the page a live event of its own. */
+const toPage = new WeakMap<Page, (e: ServerEvent) => void>();
+
 /** Serve the page a fixed world: the orchestrator only, no sandboxes, and the machines and accounts of `shape`. */
-async function fixedWorld(page: Page, shape: Shape, extra: AccountUsage[] = [], m5Cleanup?: CleanupSummary) {
+async function fixedWorld(page: Page, shape: Shape, extra: AccountUsage[] = [], m5Cleanup?: CleanupSummary, antigravity: AgyPlan[] = []) {
   await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
     const server = ws.connectToServer();
+    toPage.set(page, (e) => ws.send(JSON.stringify(e)));
     let orchId = '';
     server.onMessage((raw) => {
       const e = JSON.parse(String(raw)) as ServerEvent;
@@ -106,6 +110,7 @@ async function fixedWorld(page: Page, shape: Shape, extra: AccountUsage[] = [], 
           machineStats: shape === 'machines' ? { m5: M5 } : {},
           usage: ACCOUNTS([]).at(1)!.usage,
           accounts: shape === 'machines' ? [...ACCOUNTS([orchId, 'w-busy']), ...extra] : ACCOUNTS([orchId, 'w-busy']).slice(0, 1),
+          antigravity,
         };
         if (shape === 'old-server') {
           delete fixed.accounts;
@@ -115,7 +120,7 @@ async function fixedWorld(page: Page, shape: Shape, extra: AccountUsage[] = [], 
         return;
       }
       // Whatever else the live server says about the footer's inputs is someone else's test.
-      if (['system', 'host', 'usage', 'accounts', 'machine_stats', 'machine', 'machine_removed', 'sandbox', 'sandbox_removed', 'standing', 'delegation', 'provider'].includes(e.type)) return;
+      if (['system', 'host', 'usage', 'accounts', 'antigravity', 'machine_stats', 'machine', 'machine_removed', 'sandbox', 'sandbox_removed', 'standing', 'delegation', 'provider'].includes(e.type)) return;
       if ((e.type === 'session' && e.session.id !== orchId) || e.type === 'session_removed') return;
       ws.send(raw);
     });
@@ -184,6 +189,76 @@ test('meters: open, every computer is a row and every account its limits and age
   await expect(foot.locator('.sys-detail')).toHaveScreenshot('meters-open.png');
 });
 
+test('meters (w9018, w9069): each Antigravity sign-in is one more line of the plan list, its hover card saying what type it is', async ({ page }) => {
+  const foot = await fixedWorld(page, 'machines', [], undefined, [
+    {
+      name: 'agy-ben',
+      owner: 'ben',
+      checkedAt: NOW.getTime() - 2 * 3600_000,
+      ok: true,
+      quota: [{ group: 'Gemini Models', weekly: { label: 'Gemini Models weekly', percent: 17, resetsAt: at(90) }, fiveHour: { label: 'Gemini Models 5-hour', percent: 10, resetsAt: at(3) } }],
+      sessionIds: ['w-busy'],
+      live: 1,
+    },
+    { name: 'agy-scott', owner: 'scott', checkedAt: NOW.getTime() - 3600_000, ok: false, error: 'agy usage: Error: Please sign in', sessionIds: [], live: 0 },
+  ]);
+  await foot.locator('.sys-toggle').click();
+  await settle(page);
+  await expect(foot.locator('.sys-sheet-title')).toHaveText('Computers & plan usage');
+  // No block of its own: the sign-ins are rows of the plan list, after the Claude accounts, in the same format.
+  await expect(foot.getByTestId('agy-plans')).toHaveCount(0);
+  const list = foot.getByTestId('plans-table');
+  const rows = list.locator('.plan-item');
+  const ben = list.getByTestId('agy-agy-ben');
+  await expect(ben).toHaveClass(/plan-item pl-blue/);
+  await expect(ben.locator('.plan-item-name')).toHaveText('agy-ben');
+  await expect(ben.locator('.plan-item-tail')).toHaveText(/weekly 17%, session 10%/);
+  await expect(rows.nth((await rows.count()) - 2)).toHaveAttribute('data-testid', 'agy-agy-ben');
+  const scott = list.getByTestId('agy-agy-scott');
+  await expect(scott.locator('.plan-item-tail')).toHaveText(/usage unavailable/);
+  // The hover is the plan list's own card: its type, who runs on it, a bar per window.
+  await ben.hover();
+  const tip = page.getByTestId('plan-tip');
+  await expect(tip.getByTestId('plan-tip-type')).toHaveText('Antigravity (Gemini) sign-in');
+  await expect(tip).toContainText("ben's · in use now: 1 agent");
+  await expect(tip.locator('.meter')).toHaveCount(2);
+  await expect(tip.locator('.meter').nth(0)).toContainText(/Gemini session \(5 h\)\s*10%/);
+  await expect(tip.locator('.meter').nth(1)).toContainText(/Gemini weekly\s*17%/);
+  await expect(tip).toContainText('checked 2h ago');
+  if (process.env.W9069_SHOT) await foot.locator('.sys-detail').screenshot({ path: process.env.W9069_SHOT });
+  await scott.hover();
+  await expect(tip.getByTestId('plan-tip-type')).toHaveText('Antigravity (Gemini) sign-in');
+  await expect(tip.locator('.meter')).toHaveCount(0);
+  await expect(tip).toContainText('usage unknown: the check failed');
+  await expect(tip).toContainText('Please sign in');
+  if (process.env.W9069_SHOT2) await foot.locator('.sys-detail').screenshot({ path: process.env.W9069_SHOT2 });
+});
+
+test('meters (w9097): an open page takes the Antigravity sign-ins live, as the Claude accounts, without a reload', async ({ page }) => {
+  const ben = (over: Partial<AgyPlan>): AgyPlan => ({ name: 'agy-ben', owner: 'ben', checkedAt: 0, ok: false, sessionIds: [], live: 0, ...over });
+  const foot = await fixedWorld(page, 'machines', [], undefined, [ben({})]);
+  await foot.locator('.sys-toggle').click();
+  const row = foot.getByTestId('plans-table').getByTestId('agy-agy-ben');
+  // A page that connected while the portal started: the sign-in is listed, its check not done yet.
+  await expect(row.locator('.plan-item-tail')).toHaveText(/not fetched yet/);
+  const send = toPage.get(page)!;
+  const quota = (weekly: number, fiveHour: number) => [{ group: 'Gemini Models', weekly: { label: 'Gemini Models weekly', percent: weekly, resetsAt: at(90) }, fiveHour: { label: 'Gemini Models 5-hour', percent: fiveHour, resetsAt: at(3) } }];
+  // The startup check ends: the portal pushes the list, and the open page shows it.
+  send({ type: 'antigravity', antigravity: [ben({ checkedAt: NOW.getTime() - 60_000, ok: true, quota: quota(17, 10) })] });
+  await expect(row.locator('.plan-item-tail')).toHaveText(/weekly 17%, session 10%/);
+  await expect(row).toHaveClass(/pl-blue/);
+  // Refresh usage: the forced check's new reading arrives the same way.
+  await foot.getByTestId('usage-refresh').click();
+  send({ type: 'antigravity', antigravity: [ben({ checkedAt: NOW.getTime(), ok: true, quota: quota(91, 40), sessionIds: ['w-busy'], live: 1 })] });
+  await expect(row.locator('.plan-item-tail')).toHaveText(/weekly 91%, session 40%/);
+  await expect(row).toHaveClass(/pl-yellow/);
+  // A failed check, then a sign-in removed from the vault: the row says so, then goes.
+  send({ type: 'antigravity', antigravity: [ben({ checkedAt: NOW.getTime(), ok: false, error: 'agy usage: Error: Please sign in' })] });
+  await expect(row.locator('.plan-item-tail')).toHaveText(/usage unavailable/);
+  send({ type: 'antigravity', antigravity: [] });
+  await expect(row).toHaveCount(0);
+});
+
 test('meters: Refresh usage polls every account now; each account says as of when', async ({ page }) => {
   const foot = await fixedWorld(page, 'machines');
   await foot.locator('.sys-toggle').click();
@@ -206,6 +281,17 @@ test('meters: with more than one account, a session says which one it runs on', 
   await page.getByRole('button', { name: 'Details' }).click();
   await expect(page.getByTestId('session-account').first()).toHaveText('…9AAA');
   await expect(page.getByTestId('session-account').first()).toHaveAttribute('title', 'Claude account: host token …9AAA');
+});
+
+test('meters (w9097): a session on an Antigravity sign-in says so, as one on a Claude account does', async ({ page }) => {
+  await fixedWorld(page, 'machines');
+  await page.goto('/#/session/w-busy');
+  await page.getByRole('button', { name: 'Details' }).click();
+  const send = toPage.get(page)!;
+  send({ type: 'accounts', accounts: ACCOUNTS([]) });
+  send({ type: 'antigravity', antigravity: [{ name: 'agy-ben', owner: 'ben', checkedAt: NOW.getTime(), ok: true, sessionIds: ['w-busy'], live: 1 }] });
+  await expect(page.getByTestId('session-account').first()).toHaveText('agy-ben');
+  await expect(page.getByTestId('session-account').first()).toHaveAttribute('title', 'Antigravity sign-in: agy-ben');
 });
 
 test('meters: a server from before per-account usage still shows the host and its one plan', async ({ page }) => {

@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PlaceAgain } from './placeAgain.ts';
-import { NO_BUILD_WORK } from './machines.ts';
+import { WORK_SETTING_DEFAULTS } from './machines.ts';
 import type { Pressure } from './priorityReclaim.ts';
 import type { Machine, MachineSandbox, SessionInfo, WorkPriority } from '../shared/types.ts';
 
@@ -80,7 +80,7 @@ function rig(sessions: SessionInfo[], sbs: MachineSandbox[], prio: Record<string
 
 test('w8420: a frantic released game worker on a computer that takes no build or test work frees no sandbox there; it waits as for room (control: without the rule it frees one)', (t) => {
   const run = (rule: boolean) => {
-    if (rule) (NO_BUILD_WORK as Record<string, string>).beast = 'test: beast stands in for LothLaptop';
+    if (rule) WORK_SETTING_DEFAULTS.beast = { noBuildWork: 'test: beast stands in for LothLaptop' };
     try {
       const f = worker('f', 'slot5', { placeReleased: { at: iso(T0 - 88 * MIN), sandbox: 'slot5', branch: 'w5186-burst-power-icon', why: 'waits on CI', wait: true }, queuedSend: iso(T0) });
       const a = worker('a', 'slot5', { status: 'idle', lastActivityAt: iso(T0 - 2 * MIN) });
@@ -97,7 +97,7 @@ test('w8420: a frantic released game worker on a computer that takes no build or
       r.p.tick();
       return { first, freeing, events: r.events, bReleased: !!b.placeReleased };
     } finally {
-      delete (NO_BUILD_WORK as Record<string, string>).beast;
+      delete WORK_SETTING_DEFAULTS.beast;
     }
   };
   void t;

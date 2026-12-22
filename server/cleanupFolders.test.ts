@@ -182,7 +182,7 @@ test('w1379: the shim hands the facts file to the command', (t) => {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w1379-bin-'));
   t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
   installLeftoversShim(bin, 'node', [], 'leftovers.ts', path.join(bin, 'cleanup-facts.json'));
-  assert.match(fs.readFileSync(path.join(bin, 'ff-leftovers'), 'utf8'), /FF_CLEANUP_FACTS=".*cleanup-facts\.json"\nexport FF_CLEANUP_FACTS\n/);
+  assert.match(fs.readFileSync(path.join(bin, 'ff-leftovers'), 'utf8'), /FF_CLEANUP_FACTS="\$\{FF_CLEANUP_FACTS:-.*cleanup-facts\.json\}"\nexport FF_CLEANUP_FACTS\n/);
   assert.match(fs.readFileSync(path.join(bin, 'ff-leftovers.cmd'), 'utf8'), /set "FF_CLEANUP_FACTS=.*cleanup-facts\.json"/);
 });
 
@@ -1026,4 +1026,20 @@ test('w5168: remove empties a DELETE player slot as remove-slot does, reports wh
   out.length = 0;
   assert.equal(await remove(d), 1);
   assert.match(out.join(''), /KEEP .*slot3-0\n\s+not removed: an empty player slot/);
+});
+
+const asRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+test('w9768: remove does not touch a DELETE row this worker cannot write and names the daemon pass as its route', { skip: process.platform === 'win32' || asRoot ? 'POSIX permissions as a non-root user' : false }, async (t) => {
+  const { tempRoot, log, out, remove } = removeWorld(t);
+  const closed = path.join(tempRoot, 'ffa-b0b0b0b0');
+  // A read-only folder answers the probe as m5's fence did (EPERM there, EACCES here): no entry inside can be unlinked.
+  fs.chmodSync(closed, 0o555);
+  const before = fs.readdirSync(closed).sort();
+  const code = await remove(closed).finally(() => fs.chmodSync(closed, 0o755));
+  assert.equal(code, 1, out.join(''));
+  assert.match(out.join(''), /KEEP .*ffa-b0b0b0b0\n\s+not removed: this worker cannot write here \(EACCES.*the FF Factory daemon runs outside the fence.*machine_cleanup.*\(w9768\)/);
+  assert.doesNotMatch(out.join(''), /failed part-way/);
+  assert.deepEqual(fs.readdirSync(closed).sort(), before, 'nothing inside was removed, and no probe folder was left');
+  assert.equal(fs.existsSync(log), false);
 });

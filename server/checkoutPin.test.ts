@@ -215,7 +215,7 @@ function at(root: string, session: string, live: string[]): FfuSlotDeps & { said
   return {
     ...real,
     max: 1,
-    facts: { at: new Date(NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live, resumable: [], open: [], closed: [], owners } as unknown as FfuSlotDeps['facts'],
+    facts: { at: new Date(NOW + 60_000).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live, resumable: [], open: [], closed: [], owners } as unknown as FfuSlotDeps['facts'],
     now: () => NOW + 60_000,
     freeGB: () => 500,
     write: () => undefined,
@@ -267,7 +267,7 @@ test('w7089: a slot whose .git names a git folder of the holder\'s own is said i
   const r = rescueLeg(t, (wt, _outside, base) => {
     const own = path.join(base, 'own.git');
     g(['init', '-q', '--bare', own]);
-    fs.rmSync(path.join(wt, '.git'));
+    fs.rmSync(path.join(wt, '.git'), { recursive: true, force: true }); // w5616: a slot clone's .git is a folder
     fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${fwd(own)}\n`);
   });
   assert.match(r.said + r.err, /w7089 warn: not pinned: its \.git file names .*, not a worktree of /);
@@ -280,7 +280,7 @@ test('w7089 S-1: the ffu slot rescue does not follow a .git file the holder poin
     g(['--git-dir', own, 'config', 'core.bare', 'false']);
     g(['--git-dir', own, 'config', 'core.worktree', fwd(outside)]);
     g(['--git-dir', own, 'symbolic-ref', 'HEAD', 'refs/heads/feat']);
-    fs.rmSync(path.join(wt, '.git')); // hidden (core.hideDotFiles): Windows refuses a plain overwrite with EPERM
+    fs.rmSync(path.join(wt, '.git'), { recursive: true, force: true }); // hidden (core.hideDotFiles): Windows refuses a plain overwrite with EPERM
     fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${fwd(own)}\n`);
   });
   assert.ok(!r.files.includes('standin-secret.txt'), `the stand-in is on a branch of the shared clone: ${r.err} ${JSON.stringify(r.rescue)}`);

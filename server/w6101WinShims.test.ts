@@ -8,8 +8,10 @@ import { enforcedShimDir } from '../machine/pathFence.ts';
 import { writeShims } from '../machine/unitySlots.ts';
 import { installLeftoversShim } from '../machine/leftovers.ts';
 import { installPrShim } from '../machine/prFlow.ts';
+import { installEvalShim } from '../machine/evalCli.ts';
 import { installPythonShim } from '../machine/evidenceGate.ts';
 import { installFfuSlotShim } from '../machine/ffuSlots.ts';
+import { installRunsShim } from '../machine/ghRuns.ts';
 
 // w6101 (item 3 of w6085): the Windows shims move to <root>/tools-medium/shims, the one name on every OS.
 
@@ -32,6 +34,8 @@ test('w6101: WINDOWS_SHIM_FILES is what the daemon writes in the shims folder on
     writeShims(bin);
     installLeftoversShim(bin, undefined, undefined, undefined, path.join(tmp, 'facts.json'));
     installPrShim(bin);
+    installRunsShim(bin);
+    installEvalShim(bin);
     assert.equal(installPythonShim(bin, '', 'win32'), 'none');
     installFfuSlotShim(bin, path.join(tmp, 'facts.json'), 4);
     assert.deepEqual(fs.readdirSync(bin).sort(), [...WINDOWS_SHIM_FILES].sort());

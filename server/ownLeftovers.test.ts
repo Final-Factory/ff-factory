@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { neverDelete, type CleanupGuard } from './cleanup.ts';
 import { cleanupPass, STALE_OUTPUT_DEFAULTS } from './staleOutput.ts';
+import { homeWalkEntries, stuckHomeFolders, useHomeWalkLog } from './homeWalk.ts';
 import {
   editorFolderOf,
   leaseLive,
@@ -353,4 +354,29 @@ test('w6553: expandShortNamesAsync, realAsync and mentionsKnown give exactly wha
     for (const p of [root, tilde, target, link, path.join(link, 'x'), path.join(root, 'AB'), path.join(root, 'missing')]) {
       assert.equal(mentionsKnown(await expandShortNamesAsync(c), p, await realAsync(p)), mentions(c, p), `${c} names ${p}`);
     }
+});
+
+test('w8616: a home folder that did not answer in time plans no Unity editor (its projects are not known); answered, it does', async (t) => {
+  const root = tmp(t);
+  const home = path.join(root, 'home');
+  const docs = path.join(home, 'Docs');
+  put(path.join(docs, 'Game', 'ProjectSettings', 'ProjectVersion.txt'), 'm_EditorVersion: 2022.3.10f1\n');
+  put(path.join(docs, 'Game', 'Library', 'ArtifactDB'));
+  const sb = path.join(root, 'ffsb', 'slot1');
+  put(path.join(sb, 'ProjectSettings', 'ProjectVersion.txt'), 'm_EditorVersion: 6000.3.2f1\n');
+  const hub = path.join(root, 'Unity', 'Hub', 'Editor');
+  for (const v of ['6000.3.2f1', '2022.3.10f1', '6000.0.5f1']) put(path.join(hub, v, 'Editor', 'Unity.exe'));
+  const inputs = { platform: process.platform, home, guard: guardFor(root, []), slotRoots: [], host: 'h', alive: () => true, clones: [], sandboxes: [sb], busy: [], relax: [], editorDirs: [hub], procs: [], now: NOW };
+  let answer: (v: fs.Dirent[]) => void = () => undefined;
+  useHomeWalkLog(() => undefined);
+  t.after(() => useHomeWalkLog((l) => console.warn(l)));
+  await homeWalkEntries(docs, { roots: [home], ms: 1, read: () => new Promise<fs.Dirent[]>((res) => (answer = res)) });
+  assert.deepEqual(stuckHomeFolders(), [docs]);
+  const late = await planOwnLeftovers(inputs);
+  assert.deepEqual(late.items.filter((i) => i.rule === 'unity-editor'), [], 'nothing goes on a partial picture: 2022.3.10f1 is the unread project\'s');
+  assert.match(late.listed.map((l) => l.why).join('\n'), /did not answer in time/);
+  answer([]);
+  await new Promise((r) => setImmediate(r));
+  const full = await planOwnLeftovers(inputs);
+  assert.deepEqual(full.items.filter((i) => i.rule === 'unity-editor').map((i) => path.basename(i.path)), ['6000.0.5f1']);
 });
