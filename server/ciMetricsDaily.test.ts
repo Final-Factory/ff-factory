@@ -32,7 +32,7 @@ function snap(overrides: Partial<CiWindowSnapshot> = {}): CiWindowSnapshot {
       byReason: {},
       byJob: [],
       byStepCategory: {},
-      waste: { totalRunnerHours: 4.0, cancelled: 1.0, repeats: 1.0, brokenMainFails: 0, flakyReruns: 0, redMain: 2.0 },
+      waste: { totalRunnerHours: 4.0, cancelled: 1.0, repeats: 1.0, brokenMainFails: 0, flakyReruns: 0, redMain: 2.0, rerunAfterFailOrCancel: 0, rerunAfterNeverStarted: 0 },
       greenCache: { hits: 10, misses: 2, hitPct: 83.3 },
     },
     speed: {
@@ -83,7 +83,7 @@ test('evaluateDailyFindings fires on real break-rate, cause-cost, waste, and spe
       ...snap().cost,
       totalRunnerHours: 110,
       runnerHoursPerMergedPr: 2.2,
-      waste: { totalRunnerHours: 18.0, cancelled: 3.0, repeats: 2.0, brokenMainFails: 1.0, flakyReruns: 0, redMain: 12.0 },
+      waste: { totalRunnerHours: 18.0, cancelled: 3.0, repeats: 2.0, brokenMainFails: 1.0, flakyReruns: 0, redMain: 12.0, rerunAfterFailOrCancel: 0, rerunAfterNeverStarted: 0 },
     },
     speed: { ...snap().speed, openedToMergedMin: { p50: 42.0, p90: 120.0, mean: 55.0 } },
   });
