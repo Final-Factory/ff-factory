@@ -66,8 +66,8 @@ test('w10222: afterMergeReason does not misread a report ending in wNNN: DONE as
   assert.match(afterMergeReason(base, [stillOpenReport]) ?? '', /more is coming/);
 });
 
-async function workerOn(t: Parameters<typeof setupOnMachine>[0], title = 'Fix it', brief = 'Make it work.') {
-  const env = await setupOnMachine(t);
+async function workerOn(t: Parameters<typeof setupOnMachine>[0], title = 'Fix it', brief = 'Make it work.', sandboxes?: string[]) {
+  const env = await setupOnMachine(t, {}, sandboxes ? { sandboxes } : {});
   const { store, machines, agents, dispatcher, chat, call } = env;
   const ben = chat(BEN).info;
   await call(ben, 'request_work', { title, brief });
@@ -186,5 +186,106 @@ test('w10222: dropped follow-up notifies worker mid-turn, resumes when stopped w
     const dropped = await call(ben, 'file_follow_ups', { request: 'w1', drop: true, reason: 'Already covered by w10207.' });
     assert.equal(dropped.isError, false, dropped.text);
     assert.equal(agents.waker.pending(id), undefined, 'finished request never wakes mid-turn worker');
+  });
+});
+
+test('w10222: replaced or failed earlier worker stops counting as "still on it" once its replacement says DONE (w10187, w9203)', async (t) => {
+  async function withReplacement(tt: Parameters<typeof setupOnMachine>[0]) {
+    const env = await workerOn(tt, 'FFU name tag settings', 'Wire player_names and own_name.', ['alpha', 'beta']);
+    const { store, dispatcher, call, id: oldId, info: oldInfo } = env;
+    // Older worker ends turn with a still-open line (w10187's 148f310f on beast/agent8).
+    const earlier = new Date(Date.now() - 60_000).toISOString();
+    Object.assign(oldInfo, {
+      status: 'stopped',
+      lastResult: 'All 4 FFU slots on beast are held.\n\nw1: still open: waiting for a free ffu-slot (or move to a computer with a free ffu-slot) to implement, test, and open the PR.',
+      lastResultAt: earlier,
+      lastActivityAt: earlier,
+    });
+    // Ensure distinct link timestamp for the replacement worker.
+    await new Promise((res) => setTimeout(res, 15));
+    const started = await call(dispatcher().info, 'start_agent', {
+      sandbox: 'pc/beta',
+      prompt: 'Continue w1 on a free slot',
+      title: 'w1: FFU name tag settings',
+      work_id: 'w1',
+      override_duplicate: 'Previous worker stopped waiting for a free ffu-slot',
+    });
+    assert.equal(started.isError, false, started.text);
+    const newId = /Started agent (\w+)/.exec(started.text)![1];
+    const newInfo = store.sessions.get(newId)!;
+    await firstTurn(newInfo);
+    return { ...env, oldId, oldInfo, newId, newInfo };
+  }
+
+  await t.test('failed earlier worker (status=error, "no sandbox agent8") does not hold request open after replacement DONE', async (tt) => {
+    const { o, oldId, oldInfo, newInfo, w } = await withReplacement(tt);
+    Object.assign(oldInfo, { status: 'error', statusDetail: 'On beast: no sandbox "agent8" on this machine' });
+    o.workerTurnEnded(newInfo, 'Merged ffu#3033 on green CI.\n\nDONE: w1\nLearned: nothing new');
+    assert.equal(w().status, 'done', w().log.join('\n'));
+    assert.ok(!w().sessionIds.includes(oldId), 'failed earlier worker removed from sessionIds');
+    assert.ok(w().movedOff?.[oldId], 'failed earlier worker recorded in movedOff');
+    assert.doesNotMatch(w().log.join('\n'), new RegExp(`still on it: ${oldId}`));
+  });
+
+  await t.test('stopped earlier worker whose light folder was released (placeReleased) is taken off and its stray wake cancelled on replacement DONE', async (tt) => {
+    const { o, agents, oldId, oldInfo, newInfo, w } = await withReplacement(tt);
+    oldInfo.placeReleased = { at: new Date().toISOString(), sandbox: 'alpha', branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' };
+    agents.waker.schedule(oldId, 10, 'Retry ffu-slot take for w1');
+    o.workerTurnEnded(newInfo, 'Merged ffu#3033 on green CI.\n\nDONE: w1\nLearned: nothing new');
+    assert.equal(w().status, 'done', w().log.join('\n'));
+    assert.ok(!w().sessionIds.includes(oldId));
+    assert.equal(agents.waker.pending(oldId), undefined, 'stray check-in on replaced worker is cancelled');
+  });
+
+  await t.test('stopped earlier worker with nothing to wake it (stale still-open report, w10187 after restart / w9203) closes on replacement DONE', async (tt) => {
+    const { o, oldId, newInfo, w } = await withReplacement(tt);
+    o.workerTurnEnded(newInfo, 'Merged ffu#3033 on green CI.\n\nDONE: w1\nLearned: nothing new');
+    assert.equal(w().status, 'done', w().log.join('\n'));
+    assert.ok(!w().sessionIds.includes(oldId));
+    assert.ok(w().movedOff?.[oldId]);
+  });
+
+  await t.test('already-stuck request with replacement DONE recorded closes on recheckDone (w9203 recovery)', async (tt) => {
+    const { o, store, oldId, newId, w } = await withReplacement(tt);
+    const cur = w();
+    cur.done = { [newId]: { at: new Date().toISOString(), report: 'Verified live picks.', text: 'Verified live picks.\n\nDONE: w1\nLearned: nothing new' } };
+    store.putWork(cur);
+    assert.equal(o.recheckDone('w1', 'ledger sweep'), true);
+    assert.equal(w().status, 'done', w().log.join('\n'));
+    assert.ok(!w().sessionIds.includes(oldId));
+  });
+
+  await t.test('guards: live co-worker, stopped co-worker with active check-in, or waitingOn still holds request open', async (tt) => {
+    // Active check-in on non-released, non-errored stopped worker keeps it open.
+    const { o, agents, oldId, oldInfo, newInfo, w } = await withReplacement(tt);
+    agents.waker.schedule(oldId, 10, 'Check soak test');
+    o.workerTurnEnded(newInfo, 'My part is in.\n\nDONE: w1\nLearned: nothing new');
+    assert.equal(w().status, 'active', 'stopped co-worker with active check-in still holds request');
+    assert.match(w().log.join('\n'), new RegExp(`still on it: ${oldId}`));
+
+    // Waiting on a person keeps it open even without a wake.
+    agents.waker.cancel(oldId);
+    oldInfo.waitingOn = { who: 'Ben', what: 'approve the layout', at: new Date().toISOString(), request: 'w1' };
+    assert.equal(o.recheckDone('w1', 'recheck'), false, 'worker waiting on a person still holds request');
+    assert.equal(w().status, 'active');
+
+    // Live co-worker keeps it open.
+    oldInfo.waitingOn = undefined;
+    oldInfo.status = 'idle';
+    assert.equal(o.recheckDone('w1', 'recheck'), false, 'live co-worker still holds request');
+    assert.equal(w().status, 'active');
+  });
+
+  await t.test('guard: newer worker failing does NOT get dropped by an older worker DONE', async (tt) => {
+    const { o, oldInfo, newId, newInfo, w } = await withReplacement(tt);
+    oldInfo.status = 'idle';
+    Object.assign(newInfo, {
+      status: 'error',
+      statusDetail: 'spawn failed',
+      lastResult: 'w1: still open: failed to run tests',
+    });
+    o.workerTurnEnded(oldInfo, 'My earlier part is done.\n\nDONE: w1\nLearned: nothing new');
+    assert.equal(w().status, 'active', 'older worker DONE must not drop a newer failed worker');
+    assert.ok(w().sessionIds.includes(newId));
   });
 });
