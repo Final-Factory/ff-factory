@@ -90,6 +90,7 @@ export async function checkPreMergeFreshness(
   c: RepoCi,
   pr: number,
   head: string,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
 ): Promise<FreshCheckResult> {
   try {
     // 1. Find the green gate run for this exact head commit to know when GitHub built its merge with trunk.
@@ -127,8 +128,16 @@ export async function checkPreMergeFreshness(
         why: `${c.trunk} moved in ${full ? 'workspace/CI files' : crates.join(', ')} since the green gate and merging ${c.trunk} into #${pr} conflicts`,
       };
     }
-    const after = await prHead(gh, c, pr);
+    // PUT /pulls/{pr}/update-branch is asynchronous (202 Accepted): GitHub typically creates the merge commit 1-5 s
+    // after returning. Poll prHead briefly so we see the new head instead of falling through to merge on the old head
+    // (which fails with "Head branch was modified", seen live on Final-Factory/ffu#3007).
+    let after = await prHead(gh, c, pr);
+    for (let i = 0; i < 6 && (!after.head || after.head.toLowerCase() === head.toLowerCase()); i++) {
+      await sleep(1500);
+      after = await prHead(gh, c, pr);
+    }
     if (!after.head || after.head.toLowerCase() === head.toLowerCase()) {
+      console.warn(`fresh before merge: ${c.repo}#${pr}: update-branch returned ok but head stayed ${head.slice(0, 10)} after retries`);
       return { action: 'merge', why: 'update-branch did not advance PR head (already up to date)' };
     }
     return {
