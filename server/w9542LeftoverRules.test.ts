@@ -158,7 +158,7 @@ test('w9542: `folders` lists all three as DELETE and the slot caches as one KEEP
   age(cicd, 30 * DAY);
   age(path.join(slot, 'target-mine'), 2 * DAY);
   const plan = await planFolders(facts, { now: Date.now(), slots: ctx(), platform: 'linux' });
-  const del = plan.filter((r) => r.verdict === 'delete').map((r) => path.relative(root, r.path)).sort();
+  const del = plan.filter((r) => r.verdict === 'delete').map((r) => path.relative(root, r.path).replaceAll('\\', '/')).sort();
   assert.deepEqual(del, ['ffu-sandboxes/slot4/target-mine', 'sandboxes/slot1/cicd/build-green.log', 'sandboxes/slot1/cicd/builds/abc123-mac', 'sandboxes/slot2_clone_0']);
   const caches = plan.find((r) => r.path === path.join(root, 'cache', 'slots'))!;
   assert.equal(caches.verdict, 'keep');

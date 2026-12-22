@@ -10,7 +10,7 @@ import { poolLimits } from './tokenPool.ts';
 import type { Config } from './config.ts';
 import type { PlanUsage, SessionInfo } from '../shared/types.ts';
 
-const NOW = Date.parse('2026-12-22T07:00:00Z');
+const NOW = Date.now();
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
 const iso = (ms: number) => new Date(ms).toISOString();
