@@ -44,6 +44,7 @@ import type {
 import type { ForMe } from '../../shared/forMe';
 import type { TranscribeRequest, TranscribeResult, VoiceStatus } from '../../shared/voice';
 import type { SpendReportReply, SpendRequestReply, SpendSummaryReply } from '../../shared/spend';
+import type { CiScoreboardReply, MainBreakSummary } from '../../shared/ciMetrics';
 
 export class UnauthorizedError extends Error {
   constructor() {
@@ -273,6 +274,20 @@ export const api = {
   report: (id: string, rev?: number) => request<Report>('GET', at(`/api/reports/${encodeURIComponent(id)}${rev ? `?rev=${rev}` : ''}`)),
   spendRequest: (id: string) => request<SpendRequestReply>('GET', at(`/api/spend/request/${encodeURIComponent(id)}`)),
   spendReport: (days = 7, top = 10) => request<SpendReportReply>('GET', at(`/api/spend/report?days=${days}&top=${top}`)),
+  ciScoreboard: (o: { repo?: string; days?: number; compareDate?: string; comparePr?: number; compareDays?: number; includeRetired?: boolean } = {}) => {
+    const q = new URLSearchParams();
+    if (o.repo) q.set('repo', o.repo);
+    if (o.days) q.set('days', String(o.days));
+    if (o.compareDate) q.set('compareDate', o.compareDate);
+    if (o.comparePr) q.set('comparePr', String(o.comparePr));
+    if (o.compareDays) q.set('compareDays', String(o.compareDays));
+    if (o.includeRetired) q.set('includeRetired', '1');
+    return request<CiScoreboardReply>('GET', at(`/api/ci-metrics/scoreboard?${q.toString()}`));
+  },
+  ciBreaks: (repo = 'ffu', days = 7) =>
+    request<{ repo: string; days: number; breaks: MainBreakSummary[] }>('GET', at(`/api/ci-metrics/breaks?repo=${encodeURIComponent(repo)}&days=${days}`)),
+  ciAddMarker: (body: { repo: string; at?: string; pr?: number; request?: string; label: string }) =>
+    request<{ id: number; repo: string; at: string; pr: number | null; request: string | null; label: string }>('POST', at('/api/ci-metrics/markers'), body),
   // FFBox, as its connector reported it (docs/ffbox-integration.md): newest first.
   providerConversations: (limit = 100) => request<ProviderConversation[]>('GET', at(`/api/providers/ffbox/conversations?limit=${limit}`)),
   providerIntake: (limit = 200) => request<ProviderIntakeEvent[]>('GET', at(`/api/providers/ffbox/intake?limit=${limit}`)),
