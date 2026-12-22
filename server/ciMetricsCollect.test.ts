@@ -55,6 +55,10 @@ test('stepCategoryOf categorizes both FFU and FinalFactory steps', () => {
   assert.equal(stepCategoryOf('the fast suite of the selected crates\' test binaries'), 'test');
   assert.equal(stepCategoryOf('Activate Unity and run tests'), 'test');
   assert.equal(stepCategoryOf('Run rm -rf crosscheck-out && cargo test'), 'test');
+  assert.equal(stepCategoryOf('renderer golden images'), 'test');
+  assert.equal(stepCategoryOf('Run tools/fuzz/fuzz.sh'), 'test');
+  assert.equal(stepCategoryOf("offer the workspace to the host's cache"), 'cache');
+  assert.equal(stepCategoryOf("the pull request's builds"), 'compile');
   assert.equal(stepCategoryOf('Run python3 tools/ci-runners/inherited.py'), 'inherited');
   assert.equal(stepCategoryOf('Run actions/upload-artifact@043fb46d'), 'upload');
   assert.equal(stepCategoryOf('Hand the test results to the host'), 'upload');
