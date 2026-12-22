@@ -127,6 +127,15 @@ test('w10063 editor noise: appended URP AssetVersion block in .mat and URPProjec
     ),
     [urpSettings],
   );
+  // Empty m_ProjectSettingFolderPath filled with URPDefaultResources is also noise; overwriting a non-empty folder is kept.
+  assert.deepEqual(
+    noiseFiles(diff(urpSettings, [['  m_ProjectSettingFolderPath: '], ['  m_ProjectSettingFolderPath: URPDefaultResources']])),
+    [urpSettings],
+  );
+  assert.deepEqual(
+    noiseFiles(diff(urpSettings, [['  m_ProjectSettingFolderPath: CustomResources'], ['  m_ProjectSettingFolderPath: URPDefaultResources']])),
+    [],
+  );
   // Real changes to URPProjectSettings.asset (e.g. a Unity upgrade bumping m_LastMaterialVersion or a custom folder) are kept.
   assert.deepEqual(noiseFiles(diff(urpSettings, [['  m_LastMaterialVersion: 10'], ['  m_LastMaterialVersion: 11']])), []);
   assert.deepEqual(noiseFiles(diff(urpSettings, [[], ['  m_ProjectSettingFolderPath: CustomResources']])), []);

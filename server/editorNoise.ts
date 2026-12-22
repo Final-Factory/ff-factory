@@ -138,19 +138,18 @@ function hunkIsNoise(removed: string[], added: string[]): boolean {
 
 /** Whether one hunk of ProjectSettings/URPProjectSettings.asset is editor noise (w10063). */
 function urpSettingsHunkIsNoise(removed: string[], added: string[]): boolean {
-  const r = [...removed];
-  const a = added.filter((l) => !URP_SETTINGS_ADDED.some((re) => re.test(l)));
-  if (r.length !== a.length) return false;
-  for (const l of r) {
+  const a = [...added];
+  for (const l of removed) {
     const k = a.findIndex(
       (x) =>
-        l === '  m_EditorClassIdentifier:' &&
-        /^ {2}m_EditorClassIdentifier: (?:Unity\.RenderPipelines\.Universal\.Editor::)?UnityEditor\.Rendering\.Universal\.URPProjectSettings$/.test(x),
+        (l === '  m_EditorClassIdentifier:' &&
+          /^ {2}m_EditorClassIdentifier: (?:Unity\.RenderPipelines\.Universal\.Editor::)?UnityEditor\.Rendering\.Universal\.URPProjectSettings$/.test(x)) ||
+        (l === '  m_ProjectSettingFolderPath:' && x === '  m_ProjectSettingFolderPath: URPDefaultResources'),
     );
     if (k < 0) return false;
     a.splice(k, 1);
   }
-  return true;
+  return a.every((l) => URP_SETTINGS_ADDED.some((re) => re.test(l)));
 }
 
 /**
