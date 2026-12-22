@@ -58,9 +58,17 @@ interface VaultFile {
   deleted?: Record<string, VaultTombstone>;
 }
 
+/** w10138: persisted per-session Claude account picks (vault-picks.json), kept outside vault.json so picks never rewrite secrets. */
+interface VaultPicksFile {
+  version: 1;
+  picks: Record<string, string>;
+}
+
 /** The systemd credential the portal's unit loads (deploy/vm/guest/units/fff-portal.service, LoadCredential). */
 export const VAULT_CREDENTIAL = 'fff-vault-key';
 export const VAULT_FILE = 'vault.json';
+export const VAULT_PICKS_FILE = 'vault-picks.json';
+const MAX_LAST_PICKS = 5000;
 
 const NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 const MACHINE = /^[a-z0-9][a-z0-9-]*$/;
@@ -617,6 +625,8 @@ export interface RunSecrets {
 export interface VaultOptions {
   /** data/vault.json */
   file: string;
+  /** w10138: path to vault-picks.json (session id -> entry id); defaults to vault-picks.json beside `file`. */
+  picksFile?: string;
   /** Where the key is, asked at each use (a key loaded or replaced later applies without a restart). */
   key: () => KeySource;
   /** Every value the vault holds, whenever they change: redaction learns them (server/secrets.ts registerSecretValues). */
@@ -627,6 +637,18 @@ export interface VaultOptions {
 }
 
 const HUB_ID = /^[A-Za-z0-9_-]{1,40}$/;
+
+/** Shape-check of vault-picks.json (w10138): version 1 and a string-to-string map of session id to vault entry id. */
+function checkVaultPicks(v: unknown): string | undefined {
+  const c = checkObject(v);
+  if (c) return c;
+  const f = v as Partial<VaultPicksFile>;
+  if (f.version !== 1) return 'not a version 1 vault picks file';
+  const pc = checkObject(f.picks);
+  if (pc) return 'vault picks map is malformed';
+  for (const val of Object.values(f.picks as Record<string, unknown>)) if (typeof val !== 'string') return 'a vault pick entry is malformed';
+  return undefined;
+}
 
 /** Shape-check of a vault file: entries with the fields the code reads. */
 function checkVault(v: unknown): string | undefined {
@@ -680,20 +702,39 @@ export interface HubSync {
 
 export class Vault {
   private readonly o: VaultOptions;
+  private readonly picksFile: string;
   private data: VaultFile = { version: 1, entries: [] };
   private mtime = -1;
-  /** session id → the Claude entry it ran on last (pickClaude's sticky). */
+  /** session id → the Claude entry it ran on last (pickClaude's sticky), persisted to vault-picks.json (w10138). */
   private readonly lastPick = new Map<string, string>();
   /** token fingerprint → session id → when it was picked: a process not yet in the live counts (PENDING_MS). */
   private readonly recent = new Map<string, Map<string, number>>();
 
   constructor(o: VaultOptions) {
     this.o = o;
+    this.picksFile = o.picksFile ?? path.join(path.dirname(o.file), VAULT_PICKS_FILE);
     this.reload();
+    this.loadPicks();
   }
 
   private now() {
     return (this.o.now?.() ?? new Date()).toISOString();
+  }
+
+  /** w10138: load persisted per-session Claude account picks from vault-picks.json on startup. */
+  private loadPicks() {
+    const f = readJsonDurable<VaultPicksFile>(this.picksFile, { check: checkVaultPicks, generations: 1, mode: 0o600 });
+    if (!f?.picks) return;
+    const entries = Object.entries(f.picks).slice(-MAX_LAST_PICKS);
+    for (const [sid, id] of entries) {
+      if (this.byId(id)) this.lastPick.set(sid, id);
+    }
+  }
+
+  /** w10138: atomically persist per-session Claude account picks to vault-picks.json. */
+  private savePicks() {
+    const payload: VaultPicksFile = { version: 1, picks: Object.fromEntries(this.lastPick) };
+    writeJsonOwned(this.picksFile, payload, this.o.chownLike, 1);
   }
 
   /** Read the file again if it changed on disk (fffctl edits it while the portal runs). */
@@ -707,6 +748,16 @@ export class Vault {
     if (m === this.mtime) return;
     this.mtime = m;
     this.data = (m ? readJsonDurable<VaultFile>(this.o.file, { check: checkVault, generations: 0, mode: 0o600 }) : undefined) ?? { version: 1, entries: [] };
+    if (this.lastPick.size) {
+      let pruned = false;
+      for (const [s, id] of this.lastPick) {
+        if (!this.byId(id)) {
+          this.lastPick.delete(s);
+          pruned = true;
+        }
+      }
+      if (pruned) this.savePicks();
+    }
     this.publishValues();
   }
 
@@ -881,7 +932,14 @@ export class Vault {
     return this.change(() => {
       const e = this.find(name);
       this.data.entries = this.data.entries.filter((x) => x.id !== e.id);
-      for (const [s, id] of this.lastPick) if (id === e.id) this.lastPick.delete(s);
+      let pickChanged = false;
+      for (const [s, id] of this.lastPick) {
+        if (id === e.id) {
+          this.lastPick.delete(s);
+          pickChanged = true;
+        }
+      }
+      if (pickChanged) this.savePicks();
       if (!e.fromHub) {
         this.data.deleted ??= {};
         this.data.deleted[e.name] = { at: this.now(), fingerprint: e.fingerprint, kind: e.kind, ...(e.owner ? { owner: e.owner } : {}) };
@@ -1053,12 +1111,19 @@ export class Vault {
         Object.assign(e, { fingerprint: fingerprintOf(i.value), last4: lastFourOf(i.kind ?? 'claude', i.value), rotatedAt: at, sealed: seal(key!, e, i.value), keyId: keyIdOf(key!) });
       };
       const wanted = new Set(take.map((i) => i.id));
+      let pickChanged = false;
       for (const e of [...this.data.entries]) {
         if (!e.fromHub || wanted.has(e.fromHub.id)) continue;
         this.data.entries = this.data.entries.filter((x) => x.id !== e.id);
-        for (const [s, id] of this.lastPick) if (id === e.id) this.lastPick.delete(s);
+        for (const [s, id] of this.lastPick) {
+          if (id === e.id) {
+            this.lastPick.delete(s);
+            pickChanged = true;
+          }
+        }
         out.removed.push(e.name);
       }
+      if (pickChanged) this.savePicks();
       for (const i of take) {
         const fp = fingerprintOf(i.value);
         const clash = (e: VaultEntry) => this.data.entries.find((x) => x.fingerprint === fp && x.id !== e.id);
@@ -1293,7 +1358,7 @@ export class Vault {
     return out;
   }
 
-  /** The fingerprint of the Claude entry a session ran on last (this portal run), for attributing its stopped session. */
+  /** The fingerprint of the Claude entry a session ran on last (persisted across restarts, w10138), for attributing its stopped session. */
   lastPickOf(sessionId: string): string | undefined {
     const id = this.lastPick.get(sessionId);
     return id ? this.byId(id)?.fingerprint : undefined;
@@ -1348,10 +1413,16 @@ export class Vault {
         const v = this.open(key, e);
         if (v) {
           if (run.sessionId) {
+            const prev = this.lastPick.get(run.sessionId);
             this.lastPick.delete(run.sessionId);
             this.lastPick.set(run.sessionId, e.id);
             // Oldest first: a portal that runs for months keeps the last few thousand sessions' picks only.
-            if (this.lastPick.size > 5000) this.lastPick.delete(this.lastPick.keys().next().value!);
+            let evicted = false;
+            if (this.lastPick.size > MAX_LAST_PICKS) {
+              this.lastPick.delete(this.lastPick.keys().next().value!);
+              evicted = true;
+            }
+            if (prev !== e.id || evicted) this.savePicks();
             const r = this.recent.get(e.fingerprint) ?? new Map<string, number>();
             r.set(run.sessionId, now);
             this.recent.set(e.fingerprint, r);
@@ -1361,6 +1432,10 @@ export class Vault {
         }
         tried.add(pick.token.id);
         out.problems.push(`vault entry ${pick.token.name} does not open with this key (rotate it)`);
+      }
+      if (!out.claude && run.sessionId && sticky && tried.has(sticky)) {
+        this.lastPick.delete(run.sessionId);
+        this.savePicks();
       }
     }
     return out;
