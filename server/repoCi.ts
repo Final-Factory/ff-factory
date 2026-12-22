@@ -194,12 +194,18 @@ export async function dispatch(gh: Runner, c: RepoCi, workflow: string, ref: str
   if (r.code !== 0) throw new Error(`dispatch ${workflow} on ${ref}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
 }
 
-/** The files a pull request changes, its labels and title (for a fix's bypass). */
-export async function prFacts(gh: Runner, c: RepoCi, pr: number): Promise<{ files: string[]; labels: string[]; title: string; head?: string }> {
-  const r = await gh('gh', ['pr', 'view', String(pr), '-R', c.repo, '--json', 'files,labels,title,headRefOid']);
+/** The files a pull request changes, its labels, title and branch (for a fix's bypass). */
+export async function prFacts(gh: Runner, c: RepoCi, pr: number): Promise<{ files: string[]; labels: string[]; title: string; head?: string; branch?: string }> {
+  const r = await gh('gh', ['pr', 'view', String(pr), '-R', c.repo, '--json', 'files,labels,title,headRefOid,headRefName']);
   if (r.code !== 0) throw new Error(`gh pr view ${pr}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
-  const j = JSON.parse(r.stdout) as { files?: { path: string }[]; labels?: { name: string }[]; title?: string; headRefOid?: string };
-  return { files: (j.files ?? []).map((f) => f.path), labels: (j.labels ?? []).map((l) => l.name), title: j.title ?? '', ...(j.headRefOid ? { head: j.headRefOid } : {}) };
+  const j = JSON.parse(r.stdout) as { files?: { path: string }[]; labels?: { name: string }[]; title?: string; headRefOid?: string; headRefName?: string };
+  return {
+    files: (j.files ?? []).map((f) => f.path),
+    labels: (j.labels ?? []).map((l) => l.name),
+    title: j.title ?? '',
+    ...(j.headRefOid ? { head: j.headRefOid } : {}),
+    ...(j.headRefName ? { branch: j.headRefName } : {}),
+  };
 }
 
 /** The files changed between two commits (`base...head`; GitHub lists at most 300). */
@@ -266,4 +272,31 @@ export async function updateBranch(gh: Runner, c: RepoCi, pr: number, head: stri
 export async function prHead(gh: Runner, c: RepoCi, pr: number): Promise<{ head: string; state: string }> {
   const j = await ghJson<{ head?: string; state?: string }>(gh, [`repos/${c.repo}/pulls/${pr}`, '--jq', '{head: .head.sha, state: .state}']);
   return { head: j.head ?? '', state: j.state ?? '' };
+}
+
+/** w10234: when a workflow run was created on GitHub (ISO), for checking whether a PR run predates a merged fix on trunk. */
+export async function runCreatedAt(gh: Runner, c: RepoCi, run: number): Promise<string | undefined> {
+  const j = await ghJson<{ created_at?: string }>(gh, [`repos/${c.repo}/actions/runs/${run}`, '--jq', '{created_at: .created_at}']);
+  return j.created_at || undefined;
+}
+
+/** w10234: the newest commit on `c.trunk` touching `file` (repo-relative path), or undefined when none. */
+export async function latestFileCommit(gh: Runner, c: RepoCi, file: string): Promise<{ sha: string; date: string } | undefined> {
+  const p = new URLSearchParams({ sha: c.trunk, path: file, per_page: '1' });
+  const j = await ghJson<{ sha?: string; date?: string } | null>(gh, [
+    `repos/${c.repo}/commits?${p}`,
+    '--jq',
+    'if length > 0 then {sha: .[0].sha, date: (.[0].commit.committer.date // .[0].commit.author.date)} else null end',
+  ]);
+  return j?.sha && j?.date ? { sha: j.sha, date: j.date } : undefined;
+}
+
+/** w10234: whether `descendant` contains `ancestor` in git history (i.e. `ancestor...descendant` is identical or ahead). */
+export async function commitContains(gh: Runner, c: RepoCi, ancestor: string, descendant: string): Promise<boolean> {
+  const j = await ghJson<{ status?: string; behind_by?: number }>(gh, [
+    `repos/${c.repo}/compare/${ancestor}...${descendant}`,
+    '--jq',
+    '{status: .status, behind_by: .behind_by}',
+  ]);
+  return j.status === 'identical' || j.status === 'ahead' || j.behind_by === 0;
 }

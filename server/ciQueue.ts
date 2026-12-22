@@ -135,9 +135,10 @@ export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQ
   const room = Math.max(0, Math.floor((o.idle + QUEUE_BUFFER - o.otherQueued - o.pending) / Math.max(1, o.jobs)));
   if (o.paused) return { room, order, cancel: [], admit: [] };
   const protectedCount = order.filter((c) => c.trunkFix || c.admitted || c.recheck).length;
-  const places = Math.max(room, o.floor ?? QUEUE_FLOOR, protectedCount);
+  const hasQueuedTrunkFix = order.some((c) => c.trunkFix && c.queued);
+  const places = hasQueuedTrunkFix ? Math.max(room, protectedCount) : Math.max(room, o.floor ?? QUEUE_FLOOR, protectedCount);
   const admit = order.slice(0, places).filter((c) => !c.queued && !c.admitted);
-  const cancel = order.slice(places + 1).filter((c) => c.queued && !c.admitted && !c.trunkFix && !c.recheck);
+  const cancel = order.slice(hasQueuedTrunkFix ? places : places + 1).filter((c) => c.queued && !c.admitted && !c.trunkFix && !c.recheck);
   return { room, order, cancel, admit };
 }
 
