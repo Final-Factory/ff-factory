@@ -70,8 +70,8 @@ test('ffboxAutoIntake: ON names the settle time, the cap and the payer, and each
   assert.match(lines[1], /^Intake conversations FFBox opened in the last 24 h: 1 \(1 closed; ids 684\)/, 'only intake conversations of the last 24 h');
   assert.match(text, /FF1 reports received in the last 24 h: 3, 1 with a diagnosis conversation of their own/);
   assert.match(text, /6102d405dc FF1 crash 0\.50\.0\.76 WindowsPlayer: diagnosed in FFBox conversation 684 \(closed NEEDS-INFO\)/);
-  assert.match(text, /aaaaaaaaaa crash .*: no conversation of its own yet \(received 2 min ago, still inside the settle time\)/);
-  assert.match(text, /bbbbbbbbbb desync .* from the client: no conversation of its own yet \(received 70 min ago\)/);
+  assert.match(text, /aaaaaaaaaa FF1 crash .*: no conversation of its own yet \(received 2 min ago, still inside the settle time\)/);
+  assert.match(text, /bbbbbbbbbb FF1 desync .* from the client: no conversation of its own yet \(received 70 min ago\)/);
   assert.doesNotMatch(text, /not built|phase 4|would start/);
 });
 
