@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { SAVE_GIT_IDENTITY, saveWork, savedBranch } from './saveWork.ts';
+import { formatSaveMessage, SAVE_GIT_IDENTITY, saveWork, savedBranch } from './saveWork.ts';
 import { tmpFont } from './tmpFontFixture.ts';
 
 function repos() {
@@ -259,4 +259,70 @@ test('w7790 save: the push runs under the daemon\'s protocol list, which a local
   const res = await saveWork({ dir: r.work, branch: 'w1-feature', message: MSG });
   assert.equal(res.pushed, false);
   assert.throws(() => r.git(r.origin, 'rev-parse', '--verify', '--quiet', 'refs/heads/w1-feature'), 'nothing was pushed');
+});
+
+test('w10063 save: URPProjectSettings, .mat AssetVersion and TMP font atlas noise leave PR branch untouched; real edits are saved with file list in commit message', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  const matRel = 'Assets/Art/Models/ConnectorItems/CircuitModule2ConnectorItemCircuitModuleMaterialGlow.mat';
+  const urpRel = 'ProjectSettings/URPProjectSettings.asset';
+  const matPath = path.join(r.work, ...matRel.split('/'));
+  const urpPath = path.join(r.work, ...urpRel.split('/'));
+  const fontPath = path.join(r.work, ...FONT.split('/'));
+  fs.mkdirSync(path.dirname(matPath), { recursive: true });
+  fs.mkdirSync(path.dirname(urpPath), { recursive: true });
+  fs.mkdirSync(path.dirname(fontPath), { recursive: true });
+
+  const baseMat = `%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000\nMaterial:\n  serializedVersion: 8\n  m_ObjectHideFlags: 0\n  m_Name: CircuitModuleMaterialGlow\n  m_BuildTextureStacks: []\n  m_AllowLocking: 1\n`;
+  const assetVersionBlock =
+    `--- !u!114 &3802068765536429219\nMonoBehaviour:\n  m_ObjectHideFlags: 11\n  m_CorrespondingSourceObject: {fileID: 0}\n` +
+    `  m_PrefabInstance: {fileID: 0}\n  m_PrefabAsset: {fileID: 0}\n  m_GameObject: {fileID: 0}\n  m_Enabled: 1\n` +
+    `  m_EditorHideFlags: 0\n  m_Script: {fileID: 11500000, guid: d0353a89b1f911e48b9e16bdc9f2e058, type: 3}\n` +
+    `  m_Name: \n  m_EditorClassIdentifier: Unity.RenderPipelines.Universal.Editor::UnityEditor.Rendering.Universal.AssetVersion\n  version: 10\n`;
+  const baseUrp =
+    `%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &1\nMonoBehaviour:\n  m_ObjectHideFlags: 61\n  m_Name: \n` +
+    `  m_EditorClassIdentifier: \n  m_LastMaterialVersion: 10\n`;
+
+  fs.writeFileSync(matPath, baseMat);
+  fs.writeFileSync(urpPath, baseUrp);
+  fs.writeFileSync(fontPath, tmpFont({ pairs: 2 }));
+  r.git(r.work, 'add', '-A');
+  r.git(r.work, 'commit', '-q', '-m', 'worker PR commit');
+  r.git(r.work, 'push', '-q', '-u', 'origin', 'w1-feature');
+  const prHead = r.git(r.work, 'rev-parse', 'HEAD');
+
+  // Case 1: Only editor noise is dirty (exact e088ee96a0 files + TMP font atlas rewrite) -> PR branch stays untouched.
+  fs.writeFileSync(matPath, baseMat + assetVersionBlock);
+  fs.writeFileSync(urpPath, `${baseUrp}  m_ProjectSettingFolderPath: URPDefaultResources\n`);
+  fs.writeFileSync(fontPath, tmpFont({ pairs: 40, glyphs: 3, pixels: 'deadbeef' }));
+  const onlyNoise = await saveWork({ dir: r.work, branch: 'w1-feature', message: MSG });
+  assert.equal(onlyNoise.sha, undefined, 'no commit created for editor noise');
+  assert.equal(onlyNoise.files, 0);
+  assert.equal(onlyNoise.pushed, false);
+  assert.equal(r.git(r.work, 'rev-parse', 'HEAD'), prHead, 'local PR branch unchanged');
+  assert.equal(r.git(r.origin, 'rev-parse', 'w1-feature'), prHead, 'remote PR branch unchanged');
+  assert.equal(r.git(r.work, 'status', '--porcelain'), '', 'worktree is clean after restoring noise');
+  assert.equal(fs.readFileSync(matPath, 'utf8').replaceAll('\r\n', '\n'), baseMat);
+  assert.equal(fs.readFileSync(urpPath, 'utf8').replaceAll('\r\n', '\n'), baseUrp);
+  assert.equal(fs.readFileSync(fontPath, 'utf8').replaceAll('\r\n', '\n'), tmpFont({ pairs: 2 }));
+  assert.match(onlyNoise.notes[0], /^restored 3 file\(s\) /);
+
+  // Case 2: Same editor noise + real uncommitted worker edits -> only real edits are saved, and commit message lists them.
+  fs.writeFileSync(matPath, baseMat + assetVersionBlock);
+  fs.writeFileSync(urpPath, `${baseUrp}  m_ProjectSettingFolderPath: URPDefaultResources\n`);
+  fs.writeFileSync(fontPath, tmpFont({ pairs: 45 }));
+  fs.writeFileSync(path.join(r.work, 'a.cs'), 'worker edit');
+  fs.writeFileSync(path.join(r.work, 'Feature.cs'), 'new file');
+  const saved = await saveWork({ dir: r.work, branch: 'w1-feature', message: MSG });
+  assert.equal(saved.files, 2);
+  assert.equal(saved.pushed, true);
+  assert.deepEqual(r.git(r.work, 'show', '--name-only', '--format=', 'HEAD').split('\n').sort(), ['Feature.cs', 'a.cs']);
+  assert.equal(r.git(r.work, 'status', '--porcelain'), '', 'worktree is clean');
+  const body = r.git(r.origin, 'log', '-1', '--format=%B', 'w1-feature');
+  assert.match(body, /Saved files \(2\):\n- Feature\.cs\n- a\.cs/);
+  assert.doesNotMatch(body, /URPProjectSettings\.asset|CircuitModule2ConnectorItemCircuitModuleMaterialGlow\.mat|LiberationSans/);
+
+  // formatSaveMessage caps long lists cleanly.
+  const many = Array.from({ length: 5 }, (_, i) => `f${i}.cs`);
+  assert.match(formatSaveMessage(MSG, many, 3), /Saved files \(5\):\n- f0\.cs\n- f1\.cs\n- f2\.cs\n- \.\.\. and 2 more$/);
 });
