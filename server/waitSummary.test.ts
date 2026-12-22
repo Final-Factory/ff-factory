@@ -258,3 +258,91 @@ test('w1868: the live cards after the deploy: a reporter’s wait shown whole, a
   assert.equal(b.noMedia, undefined, '"still open" is not a still');
   assert.equal(briefSentence('Ben said, verbatim: ship it now.'), undefined);
 });
+
+test('w10066: "What it is" never uses a brief role or instruction preamble ("You are an Opus verifier…")', () => {
+  const opusBrief = [
+    'You are an Opus verifier for the nightly merge review. Repo Final-Factory/FinalFactory, base origin/master. Work on branch `regress/2026-12-19-settings-fps-sky`.',
+    '',
+    '## What changed (merged 2026-12-19, in no release yet)',
+    '1. **#4821 (w9858) "Frame cap slider\'s top stop is Unlimited"**: DisplaySettingsController.cs.',
+    '',
+    '## Suspected regressions',
+    'A. **Every default player now runs uncapped (#4821).**',
+  ].join('\n');
+  assert.equal(briefSentence(opusBrief), undefined);
+  // A preamble followed by a plain summary sentence keeps the summary and skips the preamble.
+  assert.equal(
+    briefSentence('You are an Opus verifier for the nightly merge review. Repo Final-Factory/FinalFactory, base origin/master. Work on branch `regress/foo`.\n\nVerify that Unlimited frame cap keeps the menu and background wait caps under it.'),
+    'Verify that Unlimited frame cap keeps the menu and background wait caps under it.',
+  );
+  // Individual instruction preambles are skipped, while real sentences starting with similar words stay.
+  assert.equal(briefSentence('Repo Final-Factory/ff-factory, base origin/main. Branch: fix/cards. Machine: biscuit.'), undefined);
+  assert.equal(briefSentence('Machine exclusions logged no false warnings for an hour.'), 'Machine exclusions logged no false warnings for an hour.');
+
+  const cases = waitingCases(NOW);
+  const base = cases.find((x) => x.w.id === 'w1797')!;
+  const w9936 = {
+    ...base.w,
+    id: 'w9936',
+    source: undefined,
+    title: 'Regression check: frame cap Unlimited default, skybox setting removal, bug-report pointer (#4821, #4840, #4837)',
+    brief: opusBrief,
+    needsYou: { ...base.w.needsYou!, question: 'Keep Unlimited as the default frame cap on laptops?', previews: [], asks: undefined, about: undefined, after: undefined },
+  } as WorkItem;
+  const regular = waitSummary(waitingItemOf(w9936, base.live), facts(cases));
+  assert.doesNotMatch(regular.what, /You are an Opus verifier|Repo Final-Factory|Work on branch/i);
+  assert.match(regular.what, /Regression check: frame cap Unlimited default/);
+  assert.match(summaryText(regular, NOW), /What it is: The request “Regression check: frame cap Unlimited default/);
+});
+
+test('w10066: follow-up hand-up cards describe the follow-up itself, not the parent brief\'s preamble or first line', () => {
+  const cases = waitingCases(NOW);
+  const base = cases.find((x) => x.w.id === 'w1797')!;
+  const opusBrief = 'You are an Opus verifier for the nightly merge review. Repo Final-Factory/FinalFactory, base origin/master. Work on branch `regress/2026-12-19-settings-fps-sky`.\n\n## What changed\n1. #4821 frame cap.';
+  const w9936HandUp = {
+    ...base.w,
+    id: 'w9936',
+    source: undefined,
+    title: 'Regression check: frame cap Unlimited default, skybox setting removal, bug-report pointer (#4821, #4840, #4837)',
+    brief: opusBrief,
+    needsYou: undefined,
+    handedUp: {
+      worker: 'bae8e0f0',
+      at: new Date(NOW - 13 * 3600_000).toISOString(),
+      count: 1,
+      items: [
+        {
+          title: 'Time the Unlimited frame-cap fix in a built game on LothLaptop',
+          brief: 'Measure frame rate and GPU power on LothLaptop after #4868 merges so we know the wait cap holds on a 240 Hz screen.',
+        },
+      ],
+      to: ['ben'],
+      filed: [],
+      card: new Date(NOW - 3600_000).toISOString(),
+    },
+  } as WorkItem;
+  const live = { state: 'waiting' as const, why: 'its follow-ups are still not filed', handUpCard: true };
+  const s = waitSummary(waitingItemOf(w9936HandUp, live), facts(cases));
+  assert.equal(s.asks[0]!.question, 'File this follow-up as a new request?');
+  assert.doesNotMatch(s.what, /You are an Opus verifier/i);
+  assert.match(s.what, /Time the Unlimited frame-cap fix in a built game on LothLaptop/);
+  assert.match(s.what, /Measure frame rate and GPU power on LothLaptop/);
+
+  // Multiple follow-ups from a preamble-only parent brief also avoid the preamble and name the parent check and follow-ups.
+  const multi = {
+    ...w9936HandUp,
+    handedUp: {
+      ...w9936HandUp.handedUp!,
+      count: 2,
+      items: [
+        { title: 'Time the Unlimited frame-cap fix on LothLaptop', brief: 'Measure frame rate and GPU power on LothLaptop.' },
+        { title: 'Check Accessibility tab on 1280x800 after upgrade', brief: 'Verify no row overlaps at Steam Deck resolution.' },
+      ],
+    },
+  } as WorkItem;
+  const sm = waitSummary(waitingItemOf(multi, live), facts(cases));
+  assert.equal(sm.asks[0]!.question, 'File these 2 follow-ups as new requests?');
+  assert.doesNotMatch(sm.what, /You are an Opus verifier/i);
+  assert.match(sm.what, /Regression check: frame cap Unlimited default/);
+  assert.match(sm.what, /Time the Unlimited frame-cap fix on LothLaptop/);
+});
