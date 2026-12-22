@@ -61,7 +61,7 @@ import { autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, cr
 import { readDiscordConfig } from './discordConfig.ts';
 import { LIMIT_END, doneIdsIn, isRescueSession, plainHandOverTo, unmarkRescue, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
-import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpCardOf, handUpPerson, handUpsPending, holdsOf, orchestratorAskIn, standingTargetOf, personWaitIn, questionShareKey, reportWaitKey, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
+import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpCardOf, handUpPerson, handUpsPending, handUpWaitIn, holdsOf, lastOpenLine, orchestratorAskIn, standingTargetOf, personWaitIn, personWaitOn, questionShareKey, reportAt, reportWaitKey, requestWaitOf, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
 import { capacityBlockProblem, capacityWaitIn, noteAsksGame, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
 import { mentionsSteam, saysNoSteam, STEAM_NONE, STEAM_READ } from '../shared/steam.ts';
 import { mentionsMenus, MENUS_NONE, MENUS_READ, needsWindow, saysNone } from '../shared/desktop.ts';
@@ -2133,6 +2133,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     console.log(`ledger: ${HAND_UP_TAG} ${w.id}: ${by.userId} dropped ${left} (w5577)`);
     this.handUpSettled(w);
     this.recheckDone(w.id, `${by.displayName} dropped its handed-up follow-ups (w5577)`);
+    this.resumeDroppedHandUpWait(w.id, by.displayName, h.dropped.note);
     return this.store.work.get(w.id) ?? w;
   }
 
@@ -2267,6 +2268,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     console.log(`ledger: ${HAND_UP_TAG} ${w.id}: ${owner.userId}'s orchestrator dropped ${left - now}; ${now} left (w6581)`);
     if (!now) this.handUpSettled(w);
     if (!now) this.recheckDone(w.id, `${by} dropped its handed-up follow-ups (w6581)`);
+    if (!now) this.resumeDroppedHandUpWait(w.id, by, why);
     return `${w.id}: dropped ${left - now} handed-up follow-up${left - now === 1 ? '' : 's'} ("${why}")${skip.length ? `; ${skip.join(', ')} filed or dropped already` : ''}; ${now ? `${now} still to file or drop` : 'none left, and its card, if it had one, is gone'} (w6581).`;
   }
 
@@ -2284,6 +2286,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       this.stamp(w, `follow-up ${filed.id} "${clip(filed.title, 80)}" filed for it; ${left ? `${left} still to file` : 'all its follow-ups are filed'} (w2969)`);
       this.store.putWork(w);
       this.tellFollowUpFiled(w, filed);
+      this.tieHandUpWait(w, filed);
       if (!left) this.handUpSettled(w);
       if (!left) this.recheckDone(w.id, 'its follow-up requests are filed (w2969)');
     }
@@ -2322,6 +2325,116 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       `If ${w.id} waits on it, call blocked_on with requests ["${filed.id}"] and end your turn: you are resumed when ${filed.id} closes, as done or not. ` +
       `If nothing of yours waits on it, carry on.`;
     if (this.wakeNow(sid, note)) this.stamp(w, `worker ${sid}, mid-turn, is told its follow-up's id ${filed.id} (w6397)`);
+  }
+
+  /**
+   * w10144: if `sid` (the worker that handed up a follow-up on `w`) stopped waiting on that follow-up
+   * ("wN: still open: blocked on the follow-up I handed up"), return the wait line, timestamp and dedupe key —
+   * with no 3-day REPORTED_WAIT_MS expiry (w6806 waited 12 days for w9587 to be filed) and even when its session
+   * is gone. Returns undefined when the worker is mid-turn, done/moved off, superseded by a newer live worker,
+   * waiting on a person or a specifically named request, or did not say it waits on the follow-up.
+   */
+  private handUpWaitOf(w: WorkItem, sid: string | undefined): { sid: string; line: string; at: number; key: string; gone: boolean } | undefined {
+    if (!sid || w.done?.[sid] || w.movedOff?.[sid]) return undefined;
+    const newest = newestFirst(w).find((x) => this.store.sessions.get(x) && !w.done?.[x] && !w.movedOff?.[x]);
+    if (newest && newest !== sid) return undefined;
+    const now = this.now().getTime();
+    const team = [...new Set([w.requestedBy, ...w.requesters].map((r) => r.displayName))];
+    const s = this.store.sessions.get(sid);
+    if (s) {
+      if (BUSY.includes(s.status) || s.queuedSend) return undefined;
+      const l = lastOpenLine(w, s, now);
+      if (!l || personWaitOn(l.line, team) || requestWaitOf(l.line, w.id) || !handUpWaitIn(l.line)) return undefined;
+      const at = l.at ?? reportAt(s);
+      if (!at || (w.gateEndedAt && at <= w.gateEndedAt)) return undefined;
+      return { sid, line: l.line, at, key: `${sid}@${at}`, gone: false };
+    }
+    const l = lastOpenLine(w, { id: sid, lastResult: undefined }, now);
+    const line = l?.line ?? (w.outcome ? stillOpenIn(w.outcome).get(w.id) : undefined);
+    if (!line || personWaitOn(line, team) || requestWaitOf(line, w.id) || !handUpWaitIn(line)) return undefined;
+    const at = l?.at ?? (Date.parse(w.handedUp?.at ?? '') || now);
+    if (w.gateEndedAt && at <= w.gateEndedAt) return undefined;
+    return { sid, line, at, key: `${sid}@${at}`, gone: true };
+  }
+
+  /**
+   * w10144: when a handed-up follow-up is filed, immediately tie a stopped (or gone) waiting parent worker's wait
+   * to `filed.id` (or resume it if `filed` is already closed), rather than waiting on BlockerWatch's 3-day window.
+   */
+  private tieHandUpWait(w: WorkItem, filed: WorkItem) {
+    const wait = this.handUpWaitOf(w, w.handedUp?.worker);
+    if (!wait) return;
+    if (workClosed(filed)) {
+      if ((w.status === 'active' || w.status === 'stalled') && !gatesOf(w).length) {
+        this.resumeClosedWait(w.id, wait.sid, { ref: filed.id, handedUp: true, line: wait.line, key: wait.key });
+      }
+      return;
+    }
+    if (!isOpen(filed)) return;
+    if ((w.status === 'active' || w.status === 'stalled') && !gatesOf(w).length) {
+      this.recordReportedWait(w.id, wait.sid, { ref: filed.id, onReport: false, line: wait.line, at: wait.at, key: wait.key });
+      return;
+    }
+    if (w.status === 'blocked' && w.waitRecorded === wait.key && !gatesOf(w).some((g) => g.kind === 'request' && g.ref?.toLowerCase() === filed.id.toLowerCase())) {
+      const gate = this.makeGate({ kind: 'request', ref: filed.id, what: `${filed.id} finishing` }, new Date(wait.at).toISOString(), `worker ${wait.sid}`);
+      gate.reported = wait.key;
+      w.alsoBlocked = [...(w.alsoBlocked ?? []), gate];
+      noteWaitedOn(w, [gate]);
+      this.stamp(w, `also blocked on ${gatesName([gate], this.now().getTime())} (follow-up handed up by worker ${wait.sid}, w10144)`);
+      this.store.putWork(w);
+    }
+  }
+
+  /**
+   * w10144: hand a parent request back to the dispatcher when the follow-up it waited on finishes or is dropped
+   * and its worker's session is gone or its machine is offline.
+   */
+  private handBackToDispatcher(w: WorkItem, sid: string, reason: string, outcome: string) {
+    const s = this.store.sessions.get(sid);
+    const whyGone = !s ? `its worker ${sid} is gone` : `its worker ${sid} is on offline machine ${s.machineId}`;
+    w.status = 'new';
+    w.stalled = undefined;
+    this.stamp(w, `handed back to the dispatcher (${whyGone}): ${clip(reason, 220)} (w10144)`);
+    this.store.putWork(w);
+    this.toPeople(w.requesters, dispatchNotice(w, `${reason}; ${whyGone}, so the dispatcher starts it on an online machine next`));
+    const msg = `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}): ${reason}. ${outcome} Because ${whyGone}, place it on an online machine now: start_agent with work_id "${w.id}". If no computer that can take it has room, decide_work queue it; if it still waits on something, decide_work block it on that (w10144).`;
+    this.dispatchOrSend(w, 'start_now', w.requestedBy, msg);
+  }
+
+  /**
+   * w10144: when all pending handed-up follow-ups are settled via a drop (and none remain open), resume a worker
+   * that stopped waiting on the follow-up it handed up, telling it the follow-up was dropped (or hand back to the
+   * dispatcher if its machine is offline or its session is gone). Never resumes a worker that was not waiting, or twice.
+   */
+  private resumeDroppedHandUpWait(id: string, who: string, reason: string | undefined) {
+    const w = this.store.work.get(id);
+    const h = w?.handedUp;
+    if (!w || !h || handUpsPending(w) > 0) return;
+    if ((w.status !== 'active' && w.status !== 'stalled') || gatesOf(w).length) return;
+    if (h.filed.some((fid) => { const t = this.store.work.get(fid.toLowerCase()); return !!t && !workClosed(t); })) return;
+    const wait = this.handUpWaitOf(w, h.worker);
+    if (!wait) return;
+    const told = `${wait.sid}>dropped@${wait.at}`;
+    if (w.closedWaitsTold?.includes(told)) return;
+    const why = reason?.trim() ? `: "${clip(reason.trim(), 300)}"` : '';
+    const s = this.store.sessions.get(wait.sid);
+    const offline = !!s?.machineId && this.d.machineOnline?.(s.machineId) === false;
+    w.closedWaitsTold = [...(w.closedWaitsTold ?? []), told].slice(-20);
+    w.waitRecorded = wait.key;
+    if (!s || offline) {
+      this.handBackToDispatcher(w, wait.sid, `the follow-up it handed up was dropped by ${who}${why}`, `Nothing was filed for it, so decide how ${w.id} goes on without it.`);
+      return;
+    }
+    const note =
+      `[follow-up dropped] ${w.id}: the follow-up you handed up was dropped by ${who}${why} (w10144). ` +
+      `Nothing was filed for it, so decide how ${w.id} goes on without it (carry on, adjust your plan, or say DONE).`;
+    if (!this.wakeNow(wait.sid, note, w.id)) return;
+    if (w.status === 'stalled') {
+      w.status = 'active';
+      w.stalled = undefined;
+    }
+    this.stamp(w, `its worker ${wait.sid} is resumed: the follow-up it handed up was dropped by ${who}${why} (w10144)`);
+    this.store.putWork(w);
   }
 
   /**
@@ -5860,6 +5973,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const owner = this.gateOwner(w, gates);
     if (!owner) return [];
     const sid = owner.sid;
+    // w10144: when a handed-up follow-up clears while the parent worker's machine is offline, do not queue a wake on
+    // the offline machine — return [] so unblock hands the parent back to the dispatcher to place on an online machine.
+    const isHandUpGate = gates.some((g) => g.kind === 'request' && !!g.ref && !!w.handedUp?.filed.some((x) => x.toLowerCase() === g.ref!.toLowerCase()));
+    const ownerSession = this.store.sessions.get(sid);
+    if (isHandUpGate && ownerSession?.machineId && this.d.machineOnline?.(ownerSession.machineId) === false) return [];
     // w2433: a worker its machine's drop stopped mid-turn. One whose process lived through the drop runs on: nothing to resume.
     const cutOff = gates.filter((g) => g.kind === 'machine' && g.by === `worker ${sid}`);
     const status = this.store.sessions.get(sid)?.status;
@@ -7838,6 +7956,19 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const told = `${sessionId}>${t.id}`;
     if (w.closedWaitsTold?.includes(told)) return false;
     const how = closedOutcome(t);
+    const s = this.store.sessions.get(sessionId);
+    const offline = !!s?.machineId && this.d.machineOnline?.(s.machineId) === false;
+    if (a.handedUp && (!s || offline)) {
+      w.closedWaitsTold = [...(w.closedWaitsTold ?? []), told].slice(-20);
+      w.waitRecorded = a.key;
+      this.handBackToDispatcher(
+        w,
+        sessionId,
+        `waited on the follow-up it handed up (${t.id} "${clip(t.title, 100)}"), which has closed already`,
+        `${how}. Read it in full with read_work ${t.id}.`,
+      );
+      return true;
+    }
     const note =
       `[wait over] ${w.id}: your report waits on ${a.handedUp ? `the follow-up you handed up, filed as ${t.id} "${clip(t.title, 100)}"` : t.id}, and ${t.id} has closed already, so nothing is left to wait for (w7433). ` +
       `${how}. Read it in full with read_work ${t.id}, then go on with ${w.id} from that result (merge, fix what it found, or say DONE). ` +
@@ -11379,9 +11510,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       return;
     }
     const worker = newestFirst(w).find((sid) => this.store.sessions.get(sid));
+    const workerSession = worker ? this.store.sessions.get(worker) : undefined;
+    const workerOffline = !!workerSession?.machineId && this.d.machineOnline?.(workerSession.machineId) === false;
     this.toPeople(w.requesters, dispatchNotice(w, `unblocked: it waited on ${name} (${b.what}), and ${why}; the dispatcher starts it next`));
-    const msg = `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) is unblocked: it waited on ${name} (${b.what}), and ${why}. Start it now: start_agent with work_id "${w.id}"${worker ? `, or message_agent with work_id to its worker ${worker}` : ''}. If no computer that can take it has room, decide_work queue it; if it still waits on something, decide_work block it on that.`;
-    if (worker) this.toDispatcher(msg, w.requestedBy);
+    const msg = `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) is unblocked: it waited on ${name} (${b.what}), and ${why}.${workerOffline ? ` Its worker ${worker} is on offline machine ${workerSession!.machineId}.` : ''} Start it now: start_agent with work_id "${w.id}"${worker && !workerOffline ? `, or message_agent with work_id to its worker ${worker}` : ''}. If no computer that can take it has room, decide_work queue it; if it still waits on something, decide_work block it on that.`;
+    if (worker && !workerOffline) this.toDispatcher(msg, w.requestedBy);
     else this.dispatchOrSend(w, 'start_now', w.requestedBy, msg);
   }
 
@@ -11497,7 +11630,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // without it, so it is resumed with the news (its resume names the follow-up and how it closed), not its person asked.
     const followUp = g.kind === 'request' && !!g.ref && !!w.handedUp?.filed.some((x) => x.toLowerCase() === g.ref!.toLowerCase());
     const setter = gateSetter(g);
-    if (followUp && setter && this.store.sessions.get(setter) && onRequest(w, setter)) {
+    if (followUp && setter && onRequest(w, setter)) {
       const news = `${why}: the follow-up it handed up will not deliver, so decide how ${w.id} goes on without it (w6397)`;
       // Its other waits go with it (it blocks again on what still holds), unless another worker set them.
       if (gatesOf(w).every((x) => gateSetter(x) === setter)) this.unblock(w.id, news);
