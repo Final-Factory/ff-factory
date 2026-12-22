@@ -43,7 +43,7 @@ import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
-import { TestHistory, localRunKey, localRunTags, parseLocalRecord, queryTestHistory, type QueryArgs } from './testHistory.ts';
+import { TestHistory, localRunKey, localRunTags, parseLocalRecord, queryTestHistory, recentPrGateTestFailures, type QueryArgs } from './testHistory.ts';
 import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
 import { GateTuningJob } from './gateTuning.ts';
 import { runWaitsMigration } from './waitsMigration.ts';
@@ -1593,8 +1593,12 @@ agents.orchestrators.ciQueueListing = () => ciQueue.listing();
 const blockerWatch = new BlockerWatch({
   store,
   orchestrators: agents.orchestrators,
-  // w9701: PR CI held while a repo's trunk does not build, and an operator's mass merge, read and cancelled on the portal's token.
-  trunkWatch: new TrunkWatch({ ledger: agents.orchestrators, gh: (repo) => ghRunner(undefined, `w9701 trunk hold on ${repo}`) }),
+  // w9701 / w10234: PR CI held while a repo's trunk does not build or has a broken test, and an operator's mass merge.
+  trunkWatch: new TrunkWatch({
+    ledger: agents.orchestrators,
+    gh: (repo) => ghRunner(undefined, `w9701 trunk hold on ${repo}`),
+    testFailures: (repo, since) => recentPrGateTestFailures(testHistory, repo, since),
+  }),
   // w9702: the CI priority queue: PR gate runs past the free runners held back, admitted by priority on today's trunk.
   ciQueue,
   portalSha: () => appVersion().sha,

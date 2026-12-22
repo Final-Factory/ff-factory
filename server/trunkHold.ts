@@ -27,6 +27,27 @@ export const TRUNK_HOLD_MAX_MS = 6 * 3600_000;
 export const MASS_MERGE_MAX_MS = 24 * 3600_000;
 /** The label or title mark that says a pull request is the trunk's fix: it runs while a trunk-red hold holds. */
 export const FIX_MARK = 'fixes-trunk';
+/** w10234: distinct branches failing the same test in PR gates within TRUNK_DETECT_WINDOW_MS to treat trunk as broken. */
+export const TRUNK_TEST_BRANCHES = 3;
+
+/** w10234: one PR gate test failure (from test_history), for detecting a test broken on the trunk. */
+export interface TestFailure {
+  run: number;
+  branch: string;
+  pr?: number;
+  /** When the run finished (ISO). */
+  at: string;
+  /** Full test name, e.g. "ffu-ui/no_battle_zones::no_player_facing_crate_names_or_reads_a_battle_zone". */
+  test: string;
+  /** Optional repo-relative source file named in the failure message (forward slashes). */
+  file?: string;
+  /** Clipped failure message. */
+  error: string;
+  /** Trunk base sha if recorded. */
+  base?: string;
+  /** PR head sha if recorded. */
+  head?: string;
+}
 
 /** One gate build failure, as read from its run and job log. */
 export interface BuildFailure {
@@ -126,8 +147,37 @@ function breakOf(fs: readonly BuildFailure[]): TrunkBreak {
   };
 }
 
+/**
+ * w10234: detect a test broken on the trunk when at least TRUNK_TEST_BRANCHES distinct branches fail the exact same test
+ * in PR gates within TRUNK_DETECT_WINDOW_MS (after `since`, when the last trunk-red hold cleared).
+ */
+export function detectTestBreak(fails: readonly TestFailure[], o: { since?: string; now: number; minBranches?: number }): TrunkBreak | undefined {
+  const since = Date.parse(o.since ?? '') || 0;
+  const minBranches = o.minBranches ?? TRUNK_TEST_BRANCHES;
+  const fresh = fails.filter((f) => !!f.branch && (Date.parse(f.at) || 0) > since && o.now - (Date.parse(f.at) || 0) <= TRUNK_DETECT_WINDOW_MS);
+  const byTest = new Map<string, TestFailure[]>();
+  for (const f of fresh) byTest.set(f.test, [...(byTest.get(f.test) ?? []), f]);
+  const hits = [...byTest.values()].filter((fs) => new Set(fs.map((f) => f.branch)).size >= minBranches);
+  if (!hits.length) return undefined;
+  hits.sort((a, b) => new Set(b.map((f) => f.branch)).size - new Set(a.map((f) => f.branch)).size || Math.max(...b.map((f) => Date.parse(f.at) || 0)) - Math.max(...a.map((f) => Date.parse(f.at) || 0)));
+  const s = [...hits[0]].sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
+  const file = s.find((f) => f.file)?.file ?? '';
+  return {
+    kind: 'test',
+    test: s[0].test,
+    key: `test:${s[0].test}`,
+    file,
+    since: s[0].at,
+    error: clip(s[0].error || s[0].test, 300),
+    bases: [...new Set(s.map((f) => f.base).filter((b): b is string => !!b))],
+    runs: [...new Set(s.map((f) => f.run))],
+    branches: [...new Set(s.map((f) => f.branch))],
+    heads: [...new Set(s.map((f) => f.head).filter((h): h is string => !!h))],
+  };
+}
+
 /** A failure on the hold's break read while it holds, added to its record (its head then never wakes a worker). */
-export function addToBreak(b: TrunkBreak, f: BuildFailure): boolean {
+export function addToBreak(b: TrunkBreak, f: Pick<BuildFailure, 'key' | 'run' | 'branch' | 'base' | 'head'>): boolean {
   if (b.key !== f.key || b.runs.includes(f.run)) return false;
   b.runs = [...b.runs, f.run].slice(-200);
   if (!b.branches.includes(f.branch)) b.branches = [...b.branches, f.branch].slice(-200);
@@ -136,9 +186,14 @@ export function addToBreak(b: TrunkBreak, f: BuildFailure): boolean {
   return true;
 }
 
-/** Whether a pull request is the trunk's fix and runs through a trunk-red hold: it changes the broken file, or is marked. */
-export function isFix(b: Pick<TrunkBreak, 'file'>, pr: { files?: readonly string[]; labels?: readonly string[]; title?: string }): boolean {
-  if ((pr.files ?? []).some((f) => f.replace(/\\/g, '/') === b.file)) return true;
+/** Whether a pull request is the trunk's fix and runs through a trunk-red hold: it changes the broken file, is its fix request/PR, or is marked. */
+export function isFix(
+  b: Pick<TrunkBreak, 'file' | 'fixRequest' | 'fixPr'>,
+  pr: { number?: number; request?: string; files?: readonly string[]; labels?: readonly string[]; title?: string },
+): boolean {
+  if (b.fixRequest && pr.request && pr.request === b.fixRequest) return true;
+  if (b.fixPr && pr.number && pr.number === b.fixPr) return true;
+  if (b.file && (pr.files ?? []).some((f) => f.replace(/\\/g, '/') === b.file)) return true;
   if ((pr.labels ?? []).some((l) => l.toLowerCase() === FIX_MARK)) return true;
   return (pr.title ?? '').toLowerCase().includes(`[${FIX_MARK}]`);
 }
@@ -154,6 +209,8 @@ export interface TrunkFacts {
   trunkRuns?: readonly Pick<ActionsRun, 'id' | 'conclusion' | 'created_at' | 'head_sha' | 'path'>[];
   /** The newest trunk run that built and linted the trunk (RepoCi.trunkBuild), whatever its tests did. */
   built?: Pick<ActionsRun, 'id' | 'created_at' | 'head_sha' | 'path'>;
+  /** w10234: the fix PR for a trunk-red hold merged onto the trunk. */
+  fixMerged?: { pr: number; sha?: string };
 }
 
 /** Why a trunk-red or mass-merge hold clears now, or undefined while it holds. (A 'prs' hold clears by ciHoldClears.) */
@@ -173,11 +230,13 @@ export function trunkHoldClears(h: CiHold, f: TrunkFacts, holderOpen = true): st
   }
   if (h.kind !== 'trunk-red' || !h.trunk) return undefined;
   if (age >= TRUNK_HOLD_MAX_MS) return `it lapsed after ${Math.round(age / 3600_000)} h (FF Factory never holds a repo's PR checks longer on its own reading)`;
-  if (f.changedSinceBase?.includes(h.trunk.file)) return `${c} changed ${h.trunk.file} since the break${f.tip ? ` (now at ${f.tip.slice(0, 10)})` : ''}: the fix is in, or a revert`;
+  if (f.fixMerged) return `the fix pull request #${f.fixMerged.pr} merged into ${c}${f.fixMerged.sha ? ` (${f.fixMerged.sha.slice(0, 10)})` : ''}`;
+  if (h.trunk.file && f.changedSinceBase?.includes(h.trunk.file)) return `${c} changed ${h.trunk.file} since the break${f.tip ? ` (now at ${f.tip.slice(0, 10)})` : ''}: the fix is in, or a revert`;
   const since = Date.parse(h.at) || 0;
   const green = (f.trunkRuns ?? []).find((r) => (Date.parse(r.created_at ?? '') || 0) >= since && r.conclusion === 'success');
   if (green) return `${c}'s own CI passed after the break (${workflowOf(green)} run ${green.id})`;
-  if (f.built && (Date.parse(f.built.created_at ?? '') || 0) >= since) return `${c} builds and lints again (${workflowOf(f.built)} run ${f.built.id})`;
+  // w10234: a build-only check clears a build break, never a test break (the trunk already compiles when a test is broken).
+  if (h.trunk.kind !== 'test' && f.built && (Date.parse(f.built.created_at ?? '') || 0) >= since) return `${c} builds and lints again (${workflowOf(f.built)} run ${f.built.id})`;
   return undefined;
 }
 
@@ -212,6 +271,9 @@ export function cancelPlan(h: CiHold, c: RepoCi, runs: readonly ActionsRun[], th
 
 /** The hold's reason line for a trunk-red hold. */
 export function trunkWhy(b: TrunkBreak, trunk: string): string {
+  if (b.kind === 'test') {
+    return `${trunk} has a broken test: ${b.branches.length} pull requests' gates failed on ${b.test ?? b.key}${b.bases.length ? ` (${trunk} at ${b.bases[b.bases.length - 1].slice(0, 10)})` : ''}`;
+  }
   return `${trunk} does not build: ${b.branches.length} pull requests' gates failed on the same error, ${b.key}${b.bases.length ? ` (${trunk} at ${b.bases[b.bases.length - 1].slice(0, 10)})` : ''}`;
 }
 
@@ -220,7 +282,9 @@ export function trunkHoldTold(h: CiHold, request: string, refs: readonly string[
   const what =
     h.kind === 'mass-merge'
       ? `${h.by} started a mass merge of ${h.repo} (${h.id}: "${clip(h.why, 160)}"): PR checks there are held and their runs cancelled while the batch merges, and until ${trunk} is green again after it.`
-      : `${trunk} of ${h.repo} does not build (${h.id}: ${clip(h.trunk?.key ?? h.why, 200)}): every pull request gate there would fail on it, so FF Factory holds PR checks and cancels their runs until ${trunk} is fixed.`;
+      : h.trunk?.kind === 'test'
+        ? `${trunk} of ${h.repo} has a broken test (${h.id}: ${clip(h.trunk.test ?? h.why, 200)}): pull request gates there hit it until fixed, so FF Factory holds PR checks and cancels their runs until the fix merges.`
+        : `${trunk} of ${h.repo} does not build (${h.id}: ${clip(h.trunk?.key ?? h.why, 200)}): every pull request gate there would fail on it, so FF Factory holds PR checks and cancels their runs until ${trunk} is fixed.`;
   return (
     `[CI hold] ${what} ${request}'s wait on CI on ${refs.join(', ')} now waits for that. ` +
     `Do not re-run, re-push, merge ${trunk} again or dispatch its CI: nothing you push can pass meanwhile. Finish what you are doing and end your turn with your still-open line. ` +
@@ -231,7 +295,12 @@ export function trunkHoldTold(h: CiHold, request: string, refs: readonly string[
 
 /** What a held worker is woken with when the hold clears: merge the trunk and push, once. */
 export function trunkLiftText(h: CiHold, trunk: string): string {
-  const what = h.kind === 'mass-merge' ? `the mass merge of ${h.repo} (${h.id}, ${h.by})` : `${trunk} of ${h.repo} not building (${h.id}: ${clip(h.trunk?.key ?? h.why, 160)})`;
+  const what =
+    h.kind === 'mass-merge'
+      ? `the mass merge of ${h.repo} (${h.id}, ${h.by})`
+      : h.trunk?.kind === 'test'
+        ? `a broken test on ${trunk} of ${h.repo} (${h.id}: ${clip(h.trunk.test ?? h.why, 160)})`
+        : `${trunk} of ${h.repo} not building (${h.id}: ${clip(h.trunk?.key ?? h.why, 160)})`;
   return (
     `PR CI was held for ${what}, and the hold cleared: ${h.cleared?.why ?? 'it was lifted'}. ` +
     `Its old runs tested the old ${trunk}: do not re-run them. Merge ${trunk} into your branch and push (\`ff-pr push --merge-base\`), then block on its CI with the new head (one run).`

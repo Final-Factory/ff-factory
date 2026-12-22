@@ -20,6 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
+import type { TestFailure } from './trunkHold.ts';
 import { DatabaseSync } from 'node:sqlite';
 import type { GateTuning } from './gateTuning.ts';
 
@@ -1397,6 +1398,49 @@ export function allApart(file: string, sql: string, args: readonly (string | num
       clearTimeout(timer);
       reject(e);
     });
+  });
+}
+
+/** w10234: extract a repo-relative source file path (crates/... or Assets/...) from a test failure message. */
+export function extractRepoFileFromFailure(message: string | null | undefined): string | undefined {
+  if (!message) return undefined;
+  const m = /(?:^|[\s"'(/\\])((?:crates\/[A-Za-z0-9_-]+\/(?:src|tests)\/[^\s:)"']+?\.rs|Assets\/[^\s:)"']+?\.cs))(?:[:\s)"']|$)/.exec(message.replace(/\\/g, '/'));
+  return m?.[1];
+}
+
+/**
+ * w10234: recent PR gate test failures in `repo` since `sinceIso` (ISO), read off-loop via allApart.
+ * Includes failures from runs that passed via inherited.py on ffu so TrunkWatch sees broken-main tests immediately.
+ */
+export async function recentPrGateTestFailures(h: TestHistory, repo: string, sinceIso: string): Promise<TestFailure[]> {
+  const rows = await allApart(
+    h.file,
+    `SELECT r.id AS run_id, r.ci_run, r.pr, r.branch, r.sha, r.base, r.finished, t.name AS test_name, f.message
+       FROM failures f
+       JOIN runs r ON f.run_id = r.id
+       JOIN tests t ON f.test_id = t.id
+      WHERE r.repo = ? AND r.source = 'pr-gate' AND r.finished >= ? AND COALESCE(r.branch, '') != ''
+      ORDER BY r.finished ASC
+      LIMIT 500`,
+    [repo, sinceIso],
+  );
+  return rows.map((row) => {
+    const msg = String(row.message ?? '');
+    const file = extractRepoFileFromFailure(msg);
+    const pr = typeof row.pr === 'number' && row.pr > 0 ? row.pr : undefined;
+    const base = typeof row.base === 'string' && row.base ? row.base : undefined;
+    const head = typeof row.sha === 'string' && row.sha ? row.sha : undefined;
+    return {
+      run: Number(row.ci_run || row.run_id),
+      branch: String(row.branch ?? ''),
+      ...(pr ? { pr } : {}),
+      at: String(row.finished ?? sinceIso),
+      test: String(row.test_name ?? ''),
+      ...(file ? { file } : {}),
+      error: msg.slice(0, 300),
+      ...(base ? { base } : {}),
+      ...(head ? { head } : {}),
+    };
   });
 }
 

@@ -59,6 +59,10 @@ export interface QueueCand {
   since: number;
   /** Admitted already: its run is let through and never cancelled. */
   admitted?: boolean;
+  /** w10234: fixes a broken trunk (red main): always goes first, bypasses throttle, never held back. */
+  trunkFix?: boolean;
+  /** w10234: in-flight pre-merge freshness recheck: never cancelled/re-queued by the queue. */
+  recheck?: boolean;
   /** A repo-wide hold holds it: neither admitted nor cancelled by the queue. */
   held?: boolean;
 }
@@ -89,13 +93,15 @@ const byPriority = (a: QueueCand, b: QueueCand) => prio(b) - prio(a) || a.since 
 const byAge = (a: QueueCand, b: QueueCand) => a.since - b.since || a.ref.localeCompare(b.ref);
 
 /**
- * The queue's order: admitted runs first, then by priority and age, with every ADMIT_OLDEST_EVERY-th place (counted on
- * from `admittedSoFar`, the repo's admissions ever) given to the oldest waiter left. Held ones are left out.
+ * The queue's order: trunk-fix PRs first, then admitted/recheck runs, then by priority and age, with every
+ * ADMIT_OLDEST_EVERY-th place (counted on from `admittedSoFar`, the repo's admissions ever) given to the oldest waiter
+ * left. Held ones are left out.
  */
 export function queueOrder(cands: readonly QueueCand[], admittedSoFar = 0): QueueCand[] {
-  const first = cands.filter((c) => c.admitted && !c.held).sort(byAge);
-  const rest = cands.filter((c) => !c.admitted && !c.held);
-  const out = [...first];
+  const fixes = cands.filter((c) => c.trunkFix && !c.held).sort(byAge);
+  const first = cands.filter((c) => !c.trunkFix && (c.admitted || c.recheck) && !c.held).sort(byAge);
+  const rest = cands.filter((c) => !c.trunkFix && !c.admitted && !c.recheck && !c.held);
+  const out = [...fixes, ...first];
   const left = new Set(rest);
   for (let k = 0; left.size; k++) {
     const pool = [...left];
@@ -128,10 +134,10 @@ export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQ
   const order = queueOrder(o.cands, o.admittedSoFar ?? 0);
   const room = Math.max(0, Math.floor((o.idle + QUEUE_BUFFER - o.otherQueued - o.pending) / Math.max(1, o.jobs)));
   if (o.paused) return { room, order, cancel: [], admit: [] };
-  const admitted = order.filter((c) => c.admitted).length;
-  const places = Math.max(room, o.floor ?? QUEUE_FLOOR, admitted);
+  const protectedCount = order.filter((c) => c.trunkFix || c.admitted || c.recheck).length;
+  const places = Math.max(room, o.floor ?? QUEUE_FLOOR, protectedCount);
   const admit = order.slice(0, places).filter((c) => !c.queued && !c.admitted);
-  const cancel = order.slice(places + 1).filter((c) => c.queued && !c.admitted);
+  const cancel = order.slice(places + 1).filter((c) => c.queued && !c.admitted && !c.trunkFix && !c.recheck);
   return { room, order, cancel, admit };
 }
 

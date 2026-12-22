@@ -91,7 +91,7 @@ export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?:
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'moveCiHead' | 'ciQueuePaused'>>;
+    Partial<Pick<Orchestrators, 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -809,14 +809,16 @@ export class BlockerWatch {
    * gate started. Returns true if the branch was updated and merge is deferred for the fast recheck; false to merge now.
    * Throws on a merge conflict so afterRefusal keeps the report and wakes the worker to resolve it.
    */
-  private async checkFreshBeforeMerge(w: WorkItem, g: { ref?: string; head?: string; mergeOnGreen?: { head: string } }): Promise<boolean> {
+  private async checkFreshBeforeMerge(w: WorkItem, g: { ref?: string; head?: string; mergeOnGreen?: { head: string; rechecks?: number } }): Promise<boolean> {
     const m = CI_REF.exec(g.ref ?? '');
     if (!m || !g.mergeOnGreen) return false;
     const c = repoCi(m[1]);
     if (!this.d.freshCheck && (!c?.freshBeforeMerge || this.d.merge)) return false;
     if (this.d.orchestrators.ciQueuePaused?.(m[1])) return false;
+    // w10234: a PR fixing a red trunk (build or test) must merge on its first green run without trunk-merge restarts.
+    if (this.d.orchestrators.isTrunkFixWork?.(w, m[1], Number(m[2]))) return false;
     const key = `${w.id} ${g.ref}`;
-    const n = this.freshRechecks.get(key) ?? 0;
+    const n = Math.max(this.freshRechecks.get(key) ?? 0, g.mergeOnGreen.rechecks ?? 0);
     if (n >= MAX_FRESH_RECHECKS) return false;
     const res = this.d.freshCheck
       ? await this.d.freshCheck(g.ref!, g.mergeOnGreen.head, this.d.githubPerson?.(w))
@@ -825,7 +827,7 @@ export class BlockerWatch {
     if (res.action === 'conflict') throw new Error(`not merged: Pull request is not mergeable (${res.why})`);
     if (!this.d.orchestrators.moveCiHead) return false;
     this.freshRechecks.set(key, n + 1);
-    this.d.orchestrators.moveCiHead(g.ref!, g.mergeOnGreen.head, res.newHead);
+    this.d.orchestrators.moveCiHead(g.ref!, g.mergeOnGreen.head, res.newHead, { by: 'fresh-before-merge', recheck: true });
     console.log(`blocker watch: ${w.id}: ${g.ref} stale before merge (${res.why}); merged trunk -> ${res.newHead.slice(0, 10)} for fast recheck (${n + 1}/${MAX_FRESH_RECHECKS})`);
     return true;
   }
