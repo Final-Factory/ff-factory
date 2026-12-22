@@ -138,3 +138,40 @@ test('vault (w1519): a GitHub App goes in from the page, its .pem chosen as a fi
   // test that ran next (w1745, ff-factory #528's first CI run).
   await expect(banner).toHaveCount(0, { timeout: 5_000 });
 });
+
+test('vault (w9742): groups personal entries under People and shared/build entries under Global, and Add form lets user pick scope', async ({ authed: page }) => {
+  const personalName = `gh-e2e-${uniq('p').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
+  const steamName = `steam-e2e-${uniq('s').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
+  const ghVal = `github_pat_${randomBytes(24).toString('base64url').replace(/[^A-Za-z0-9_]/g, 'a').slice(0, 34)}`;
+  const steamVal = `steam-pw-${randomBytes(12).toString('base64url')}`;
+
+  // Seed one personal non-standard GitHub entry and one global build/release entry owned by a person (like lothsahn-steam).
+  const r1 = await page.request.post('/api/vault', { data: { name: personalName, kind: 'github', owner: 'tester', share: 'owner', roles: ['workers', 'standing'], machines: ['*'], value: ghVal } });
+  expect(r1.ok(), await r1.text()).toBeTruthy();
+  const r2 = await page.request.post('/api/vault', { data: { name: steamName, kind: 'env', env: 'FFSTEAM_PASSWORD', owner: 'tester', share: 'anyone', roles: ['releases'], machines: ['*'], value: steamVal } });
+  expect(r2.ok(), await r2.text()).toBeTruthy();
+
+  try {
+    const vault = (await openPortalSettings(page)).getByTestId('vault');
+    const personGroup = vault.getByTestId('vault-group-person-tester');
+    const globalGroup = vault.getByTestId('vault-group-global');
+
+    await expect(personGroup).toBeVisible();
+    await expect(personGroup.getByTestId(`vault-${personalName}`)).toBeVisible();
+    await expect(personGroup.getByTestId(`vault-scope-${personalName}`)).toHaveText(/^Personal · /);
+
+    await expect(globalGroup).toBeVisible();
+    await expect(globalGroup.getByTestId(`vault-${steamName}`)).toBeVisible();
+    await expect(globalGroup.getByTestId(`vault-scope-${steamName}`)).toHaveText('Global');
+
+    // Add form scope selector switches cleanly between Personal and Global and shows matching host path hint.
+    await vault.getByRole('button', { name: 'Add a token or GitHub App' }).click();
+    await vault.getByLabel('scope').selectOption('personal');
+    await expect(vault.getByTestId('vault-add-scope-hint')).toContainText('people/');
+    await vault.getByLabel('scope').selectOption('global');
+    await expect(vault.getByTestId('vault-add-scope-hint')).toContainText('vault-extra/');
+  } finally {
+    await page.request.delete(`/api/vault/${personalName}`).catch(() => undefined);
+    await page.request.delete(`/api/vault/${steamName}`).catch(() => undefined);
+  }
+});

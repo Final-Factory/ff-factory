@@ -4491,6 +4491,14 @@ export interface VaultEntryMeta {
   uninstallOthers?: boolean;
   disabled?: boolean;
   /**
+   * w9742: whether this entry is personal (stored under `/etc/fff-vm/secrets/people/<id>/` on the FFBox host) or global
+   * (shared / build / release account under `vault-extra/`, or VM-only for `github-app`). Derived by `vaultScopeOf`
+   * (matching w9741's host sync rules), never from `owner` alone.
+   */
+  scope?: 'personal' | 'global';
+  /** w9742: relative host storage path (`people/<id>/...`, `vault-extra/<name>`, or `vm-only` for `github-app`). */
+  hostPath?: string;
+  /**
    * w8926 (docs/vault.md §17): a Claude entry the main portal lends this project's cell, its owner's own, kept in step
    * with the main portal's vault while the owner allows it. id is the entry's id there; adopted: the cell held the same
    * value under this name before, and the main portal took it over. Changed and removed only on the main portal.
