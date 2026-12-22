@@ -76,13 +76,14 @@ export function computerOfRunner(runner: string | null | undefined): string | nu
 /** Normalize a step name into a cross-repo category for cost and speed breakdowns. */
 export function stepCategoryOf(name: string): CiStepCategory {
   const s = name.toLowerCase();
-  if (/^(?:complete job|complete runner|post run |post )/.test(s) || /keep target\/|runner health|rm -rf|clean ?up/.test(s)) return 'cleanup';
   if (/inherited\.py|re-run at main/.test(s)) return 'inherited';
+  if (/crosscheck|renderer golden images|world-wide sim switch|fuzz\.sh/.test(s)) return 'test';
+  if (/^(?:complete job|complete runner|post run |post )/.test(s) || /keep target\/|runner health|rm -rf|clean ?up/.test(s)) return 'cleanup';
   if (/upload-artifact|hand the test results|post test-results|dump unity editor log|print test result/.test(s)) return 'upload';
-  if (/actions\/cache|rust-cache|compile cache|cargo home|mark this change green|refresh the branch entry/.test(s)) return 'cache';
+  if (/actions\/cache|rust-cache|compile cache|cargo home|mark this change green|refresh the branch entry|offer the workspace to the host's cache/.test(s)) return 'cache';
   if (/actions\/checkout|host mirrors|warm workspace|restore the workspace|wait for the host git mirror|materialize git lfs/.test(s)) return 'checkout';
   if (/^(?:set up job|set up runner)/.test(s) || /toolchain|ffu-runner|empty test results|what the drive|fuzz\/cargo\.lock|sanitize branch|does this change|which ffbox|gate_select\.py|green_reuse\.py/.test(s)) return 'setup';
-  if (/test build|clippy|cargo build|cargo check|\bcompile\b|\bbuild\b/.test(s) && !/run tests|fast suite/.test(s)) return 'compile';
+  if (/test build|clippy|cargo build|cargo check|'s builds|builds without|\bcompile\b|\bbuild\b/.test(s) && !/run tests|fast suite/.test(s)) return 'compile';
   if (/fast suite|activate unity and run tests|run_tests_parallel|cargo test|crosscompare|crosscheck|playmode|editmode|master batch|culprit|ui_drive|\btest\b|\btests\b/.test(s)) return 'test';
   return 'other';
 }

@@ -25,7 +25,11 @@ function tmpHistory(now = () => Date.parse('2026-12-22T20:00:00Z')) {
     history,
     cleanup: () => {
       history.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {
+        // Windows can keep the WAL handle open briefly while the writer thread exits.
+      }
     },
   };
 }
@@ -50,6 +54,7 @@ test('stepCategoryOf categorizes both FFU and FinalFactory steps', () => {
   assert.equal(stepCategoryOf('the test build, clippy inside it; beside it the pull request\'s row numbers'), 'compile');
   assert.equal(stepCategoryOf('the fast suite of the selected crates\' test binaries'), 'test');
   assert.equal(stepCategoryOf('Activate Unity and run tests'), 'test');
+  assert.equal(stepCategoryOf('Run rm -rf crosscheck-out && cargo test'), 'test');
   assert.equal(stepCategoryOf('Run python3 tools/ci-runners/inherited.py'), 'inherited');
   assert.equal(stepCategoryOf('Run actions/upload-artifact@043fb46d'), 'upload');
   assert.equal(stepCategoryOf('Hand the test results to the host'), 'upload');
