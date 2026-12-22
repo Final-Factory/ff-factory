@@ -2911,6 +2911,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * (queued message, waitingOn, own open gate, non-released pending check-in, or brief machine-offline drop).
    */
   private releaseReplacedAfterDone(w: WorkItem): string[] {
+    // Pair runs have their own multi-leg replacement rule (w2239): a single leg's DONE must not drop earlier legs before the newest attempt's verdict is in.
+    if (w.pair) return [];
     const full = requestDonesOf(w);
     const nonOps = Object.keys(full).filter((id) => id !== OPS_ID);
     if (!nonOps.length) return [];
@@ -2927,7 +2929,6 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (si <= bi) continue;
       const s = this.store.sessions.get(sid);
       if (!s || s.kind !== 'worker' || (s.status !== 'stopped' && s.status !== 'error')) continue;
-      if (w.pair?.started?.legs.some((l) => l.session === sid)) continue;
       if (gates.some((g) => gateSetter(g) === sid)) continue;
       if (s.waitingOn && (!s.waitingOn.request || s.waitingOn.request === w.id)) continue;
       if (queuedIds.has(sid)) continue;
