@@ -339,6 +339,13 @@ export function CiMetricsTab() {
                   )}
                 </tbody>
               </table>
+              {(data.prev7d.cost.waste.rerunAfterFailOrCancel > 0 || data.prev7d.cost.waste.rerunAfterNeverStarted > 0) && (
+                <p className="small dim" style={{ marginTop: 6 }}>
+                  Non-waste reruns (excluded from waste): after fail/cancel{' '}
+                  <span className="mono">{data.prev7d.cost.waste.rerunAfterFailOrCancel.toFixed(2)} rh</span> · after never-started{' '}
+                  <span className="mono">{data.prev7d.cost.waste.rerunAfterNeverStarted.toFixed(2)} rh</span>
+                </p>
+              )}
             </div>
 
             <div style={{ flex: '1 1 380px' }}>
