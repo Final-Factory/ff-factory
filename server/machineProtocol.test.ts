@@ -286,7 +286,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w9813 (no bump): `gh_permit`, `gh_done`, `gh_runs` and `gh_jobs` (daemon to portal, new rpc methods for the GitHub throttle
 // and ff-runs). An older portal answers them as unknown and the gh shim runs gh unthrottled (it fails open); an older daemon
 // never sends them.
-const DECIDED = { protocol: 9, fingerprint: 'bbe5318219df8145' };
+// w10137 (no bump): `claudeSmoke` in the hello (optional: an older portal ignores it), `claude_smoke`, sent only to a
+// daemon that offered `claudeSmoke`, answered by `claude_smoke_result`, which an older portal never asks for and drops.
+const DECIDED = { protocol: 9, fingerprint: '58359323e580ac6b' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

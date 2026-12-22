@@ -33,6 +33,7 @@ import { MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VE
 import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
 import { StallProfiler } from '../server/stallProfile.ts';
+import { runClaudeSmoke } from '../server/claudeSmoke.ts';
 import { USAGE_HISTORY_EVERY_MS } from '../shared/usageHistory.ts';
 import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
 import { collectUsageSample } from './usageHistory.ts';
@@ -4812,6 +4813,8 @@ export class Daemon {
       ...(this.steamStarter() ? { steamStart: true } : {}),
       // w7650: it adopts a registered ffu runner on a person's ask (machine/runnerAdopt.ts).
       ...(this.runnerAdopter ? { runnerAdopt: true } : {}),
+      // w10137: it runs a minimal 1-turn Claude Code smoke session on request (claude_smoke).
+      claudeSmoke: true,
       // Its owner's pause (w1532): a paused machine is held and its workers hand their requests back.
       pause: this.pause.current(),
       // It updates, restarts and unloads itself on the portal's word over this link (w1596): a worker root install.
@@ -8569,6 +8572,18 @@ export class Daemon {
         } catch (e) {
           this.send({ type: 'disk_usage_result', id: msg.id, ok: false, error: (e as Error).message });
         }
+        return;
+      case 'claude_smoke':
+        void runClaudeSmoke({
+          claudeExecutable: this.agentClaude(),
+          ...(msg.model ? { model: msg.model } : {}),
+          ...(msg.token ? { env: { CLAUDE_CODE_OAUTH_TOKEN: msg.token } } : {}),
+          cwd: this.cfg.tempDir ?? os.tmpdir(),
+          ...(msg.timeoutMs ? { timeoutMs: msg.timeoutMs } : {}),
+        }).then(
+          (r) => this.send({ type: 'claude_smoke_result', id: msg.id, ...r }),
+          (e) => this.send({ type: 'claude_smoke_result', id: msg.id, ok: false, error: (e as Error).message }),
+        );
         return;
       case 'cleanup_now':
         void this.cleaner.run('asked', { dryRun: !!msg.dryRun }).then(

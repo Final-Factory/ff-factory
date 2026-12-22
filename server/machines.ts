@@ -33,6 +33,7 @@ import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, RELOCA
 import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, unwaitedAnswer } from './machineLink.ts';
 import type { OutsideWatchConfig } from '../machine/outsideWatch.ts';
 import type { PortalPinStatus } from '../machine/portalPin.ts';
+import type { ClaudeSmokeResult } from './claudeSmoke.ts';
 import { branchProblem, normalizePurpose, slugify } from './sandboxes.ts';
 import { gameSandboxes, lightFolders } from '../shared/sandboxKind.ts';
 import { isLightId, lightName } from '../machine/lightFolders.ts';
@@ -1779,7 +1780,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightCap?: boolean; childDaemons?: boolean; fullProfileChild?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightCap?: boolean; childDaemons?: boolean; fullProfileChild?: boolean; cellSecrets?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -3370,6 +3371,12 @@ export class MachineManager {
       this.runnerAdoptCalls.delete(cid);
       c.reject(new Error(`${id} went offline before it answered the runner adoption; ask again once it is back: a runner adopted already is answered "already"`));
     }
+    for (const [cid, c] of this.claudeSmokeCalls) {
+      if (c.machine !== id) continue;
+      clearTimeout(c.timer);
+      this.claudeSmokeCalls.delete(cid);
+      c.reject(new Error(`${id} went offline before it answered the Claude smoke check`));
+    }
     if (this.stats.delete(id)) emit({ type: 'machine_stats', id, stats: null });
     if (this.occupancyFromBeats) this.occupancy.clear(id);
     const m = this.store.machines.get(id);
@@ -3460,7 +3467,7 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightCap ? { lightCap: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightCap ? { lightCap: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
@@ -3840,6 +3847,21 @@ export class MachineManager {
         clearTimeout(p.timer);
         if (msg.ok) p.resolve(`${msg.state}: ${String(msg.text ?? '')}`);
         else p.reject(new Error(`${msg.state}: ${String(msg.text || 'failed')}`));
+        return;
+      }
+      case 'claude_smoke_result': {
+        const p = this.claudeSmokeCalls.get(msg.id);
+        if (!p) return;
+        this.claudeSmokeCalls.delete(msg.id);
+        clearTimeout(p.timer);
+        p.resolve({
+          ok: !!msg.ok,
+          ...(msg.cliVersion ? { cliVersion: msg.cliVersion } : {}),
+          ...(msg.sdkVersion ? { sdkVersion: msg.sdkVersion } : {}),
+          ...(msg.modelId ? { modelId: msg.modelId } : {}),
+          ...(msg.error ? { error: msg.error } : {}),
+          durationMs: typeof msg.durationMs === 'number' ? msg.durationMs : 0,
+        });
         return;
       }
       case 'steam_start_result': {
@@ -4752,6 +4774,42 @@ export class MachineManager {
   }
 
   private readonly runnerAdoptCalls = new Map<string, { machine: string; resolve: (text: string) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  private readonly claudeSmokeCalls = new Map<string, { machine: string; resolve: (r: ClaudeSmokeResult) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+
+  /** Whether a machine's daemon is online and runs a Claude Code smoke session on request (w10137: hello offered `claudeSmoke`). */
+  canClaudeSmoke(machineId: string): boolean {
+    return this.isOnline(machineId) && !!this.hellos.get(machineId)?.claudeSmoke;
+  }
+
+  /**
+   * Run a minimal 1-turn Claude Code smoke session on a connected machine daemon (w10137) to verify its active
+   * Claude Code binary starts and resolves the requested model alias (default `'sonnet'`).
+   */
+  smokeClaude(machineId: string, o: { model?: string; token?: string; timeoutMs?: number } = {}): Promise<ClaudeSmokeResult> {
+    if (!this.canClaudeSmoke(machineId)) return Promise.reject(new Error(`${machineId}'s daemon does not support claude_smoke (offline or predates w10137)`));
+    const timeoutMs = o.timeoutMs ?? 75_000;
+    return new Promise<ClaudeSmokeResult>((resolve, reject) => {
+      const id = randomUUID();
+      const timer = setTimeout(() => {
+        this.claudeSmokeCalls.delete(id);
+        reject(new Error(`machine ${machineId} did not answer claude_smoke within ${Math.round(timeoutMs / 1000)} s`));
+      }, timeoutMs);
+      this.claudeSmokeCalls.set(id, { machine: machineId, resolve, reject, timer });
+      try {
+        this.post(machineId, {
+          type: 'claude_smoke',
+          id,
+          ...(o.model ? { model: o.model } : {}),
+          ...(o.token ? { token: o.token } : {}),
+          timeoutMs: Math.max(10_000, timeoutMs - 5_000),
+        });
+      } catch (e) {
+        clearTimeout(timer);
+        this.claudeSmokeCalls.delete(id);
+        reject(e as Error);
+      }
+    });
+  }
 
   /** Whether a machine's daemon is online and adopts a registered ffu runner on a person's ask (w7650: its hello offered `runnerAdopt`). */
   canRunnerAdopt(machineId: string): boolean {

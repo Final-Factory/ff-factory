@@ -10,6 +10,10 @@ import { jobSection, settingsOfLog } from './updateLog.ts';
 import { DEV_DRIVE_REPORT, parseDevDriveReport, type ParsedDevDriveReport } from './devDriveReport.ts';
 import { UpdateNotReached } from './machineLink.ts';
 import { diskAboveLine, sameCommit } from '../shared/blockers.ts';
+import type { ClaudeSmokeResult } from './claudeSmoke.ts';
+
+/** Default canary machine updated and smoke-checked first in every rollout (w10137, lothsahn: "LothDesktop first"). */
+export const ROLLOUT_CANARY_DEFAULT = 'lothdesktop';
 
 /**
  * The machine rollout (w887, lothsahn 2026-10-10: "Update FFFactory so that after updating the portal and validating, it
@@ -141,6 +145,8 @@ export interface RolloutHost {
   timedRun?(id: string): string | undefined;
   /** w4421: its sandbox volume's free bytes and its pool's warning line, as its daemon last reported them (server/machines.ts diskRoom). */
   diskRoom?(id: string): { freeBytes: number; warnGB: number } | undefined;
+  /** w10137: run a minimal 1-turn Claude Code smoke session on this machine after an update; failure triggers automatic rollback. */
+  smokeClaude?(id: string): Promise<ClaudeSmokeResult>;
 }
 
 /** The agent tools publish on one machine (w1476). */
@@ -196,6 +202,8 @@ export interface MachineOutcome {
   inFlight?: { since: string; retryAt: string; attempts: number };
   /** w9562: tools publish refused because another update job is still running; retried boundedly until inFlightWaitMs. */
   toolsInFlight?: { since: string; retryAt: string; attempts: number };
+  /** w10137: post-update Claude Code smoke session result (CLI version and resolved model id). */
+  smoke?: { ok: boolean; cliVersion?: string; modelId?: string; error?: string; skipped?: boolean };
 }
 
 export interface RolloutState {
@@ -207,6 +215,8 @@ export interface RolloutState {
   tools?: boolean;
   /** The main report went out. */
   reported?: boolean;
+  /** w10137: set when the canary machine fails its update or Claude smoke check; remaining machines are halted. */
+  halted?: { by: string; reason: string; at: string };
   machines: Record<string, MachineOutcome>;
 }
 
@@ -218,6 +228,8 @@ export interface RolloutDeps {
   enabled: () => boolean;
   /** The agent tools publish (w1476); off with machines.publishAgentToolsAfterDeploy false. Default on. */
   tools?: () => boolean;
+  /** w10137: canary machine id updated and smoke-checked first (default `'lothdesktop'`; empty/null disables canary gating). */
+  canary?: () => string | null | undefined;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   limits?: Partial<typeof ROLLOUT_LIMITS>;
@@ -394,16 +406,26 @@ export class MachineRollout {
       const sha = this.state.sha;
       if (!sha) return;
       // A machine removed since is not waited for.
-      const known = new Set(this.d.host.machines().map((m) => m.id));
+      const ordered = this.orderedMachines();
+      const known = new Set(ordered.map((m) => m.id));
       for (const id of Object.keys(this.state.machines)) if (!known.has(id)) delete this.state.machines[id];
-      for (const m of this.d.host.machines()) {
+      for (const m of ordered) {
         const o = (this.state.machines[m.id] ??= { status: 'pending' });
+        if (this.state.halted) {
+          if (o.status === 'pending') {
+            Object.assign(o, { status: 'skipped', note: `halted: canary ${this.state.halted.by} failed (${clip(this.state.halted.reason, 160)})`, at: new Date(this.now()).toISOString() });
+          }
+          continue;
+        }
         this.retryDiskFull(m.id, o);
         this.retryCutDownload(m.id, o);
         this.retryInFlightTools(m.id, o);
         if (o.status !== 'pending') {
           if (this.toolsDue(m, o)) publishing.push(this.publishTools(m, o));
           this.save();
+          if (this.isCanary(m.id) && o.status === 'failed' && !o.diskFull && !o.cutDownload) {
+            this.haltFromCanary(m.id, o.note ?? 'canary update failed');
+          }
           continue;
         }
         if (m.local) {
@@ -418,16 +440,20 @@ export class MachineRollout {
         } else if (!this.d.host.hello(m.id)) {
           // Connected, but its hello (which carries its commit) has not come yet: w970, beast was read as "unknown" and skipped.
           o.note = 'connected, but its daemon has not said hello yet';
+          if (this.isCanary(m.id)) break;
           continue;
         } else if (!this.viaLink(m.id) && this.d.host.linkProblem?.(m.id)) {
           // A connected daemon is not sent to ssh (w1918): said why, and tried again at the next deploy.
           Object.assign(o, { status: 'failed', note: this.d.host.linkProblem(m.id), at: new Date(this.now()).toISOString() });
           console.log(`machine rollout: ${m.id}: failed (${o.note})`);
+          if (this.isCanary(m.id)) this.haltFromCanary(m.id, o.note ?? 'link problem');
         } else if (o.asleepUntil && this.needsUpdate(m.id, sha) && Date.parse(o.asleepUntil) > this.now()) {
           // w9199: the machine slept through its last try (a laptop on battery): looked at again from asleepUntil.
+          if (this.isCanary(m.id)) break;
           continue;
         } else if (o.inFlight && this.needsUpdate(m.id, sha) && Date.parse(o.inFlight.retryAt) > this.now()) {
           // w9562: another update job was still running on this machine; wait until retryAt without blocking other machines.
+          if (this.isCanary(m.id)) break;
           continue;
         } else if (!this.needsUpdate(m.id, sha)) {
           delete o.inFlight;
@@ -436,10 +462,19 @@ export class MachineRollout {
           const held = this.heldBack(m.id);
           if (held) {
             Object.assign(o, { note: held, held: true });
+            if (this.isCanary(m.id)) break;
             continue;
           }
           delete o.held;
           await this.updateOne(m, o, sha);
+          const afterStatus = o.status as MachineOutcome['status'];
+          if (this.isCanary(m.id) && afterStatus === 'failed' && !o.diskFull && !o.cutDownload) {
+            this.haltFromCanary(m.id, o.note ?? 'canary update failed');
+          }
+          if (this.isCanary(m.id) && afterStatus === 'pending') {
+            this.save();
+            break;
+          }
         }
         this.save();
         if (this.toolsDue(m, o)) publishing.push(this.publishTools(m, o));
@@ -627,6 +662,102 @@ export class MachineRollout {
     return workerUpdateRemote({ root: m.root!, platform: m.platform }, sha, flag);
   }
 
+  /** w10137: configured canary machine id (default `lothdesktop`), lower-cased; undefined when disabled. */
+  private canaryId(): string | undefined {
+    const raw = this.d.canary ? this.d.canary() : ROLLOUT_CANARY_DEFAULT;
+    const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    return s || undefined;
+  }
+
+  private isCanary(id: string): boolean {
+    const c = this.canaryId();
+    return !!c && id.toLowerCase() === c;
+  }
+
+  /** w10137: order machines so the canary (`lothdesktop`) updates and smoke-checks before any other machine. */
+  private orderedMachines(): RolloutMachine[] {
+    const list = this.d.host.machines();
+    const c = this.canaryId();
+    if (!c) return list;
+    const canary: RolloutMachine[] = [];
+    const rest: RolloutMachine[] = [];
+    for (const m of list) (m.id.toLowerCase() === c ? canary : rest).push(m);
+    return [...canary, ...rest];
+  }
+
+  private haltFromCanary(id: string, reason: string): void {
+    if (this.state.halted) return;
+    this.state.halted = { by: id, reason, at: new Date(this.now()).toISOString() };
+    console.log(`machine rollout: HALTED after canary ${id} failed (${reason}); remaining machines will not be updated`);
+  }
+
+  /**
+   * w10137: verify the updated machine's Claude Code CLI starts and resolves its model id via a 1-turn smoke session.
+   * On failure, automatically roll the machine back to `before` (its last known-good commit) so a bad Claude Code
+   * release cannot break workers.
+   */
+  private async verifyClaudeSmoke(m: RolloutMachine, o: MachineOutcome, sha: string, before: string | undefined): Promise<void> {
+    const host = this.d.host;
+    let res: ClaudeSmokeResult;
+    try {
+      res = await host.smokeClaude!(m.id);
+    } catch (e) {
+      res = { ok: false, error: (e as Error).message, durationMs: 0 };
+    }
+    if (res.skipped) {
+      o.smoke = { ok: true, skipped: true };
+      return;
+    }
+    if (res.ok) {
+      o.smoke = {
+        ok: true,
+        ...(res.cliVersion ? { cliVersion: res.cliVersion } : {}),
+        ...(res.modelId ? { modelId: res.modelId } : {}),
+      };
+      console.log(`machine rollout: ${m.id}: Claude smoke OK (CLI ${res.cliVersion ?? '?'}, model ${res.modelId ?? '?'})`);
+      return;
+    }
+    const err = res.error ?? 'Claude smoke check failed';
+    o.smoke = {
+      ok: false,
+      ...(res.cliVersion ? { cliVersion: res.cliVersion } : {}),
+      ...(res.modelId ? { modelId: res.modelId } : {}),
+      error: err,
+    };
+    console.log(`machine rollout: ${m.id}: Claude smoke FAILED (${err}); rolling back to ${before?.slice(0, 9) ?? 'unknown'}`);
+    let rolledBack = false;
+    if (before && SHA.test(before) && !sameCommit(before, sha)) {
+      if (this.viaLink(m.id)) {
+        try {
+          const rb = await host.linkUpdate!(m.id, 'update', before);
+          rolledBack = rb.ok;
+          o.rollback = rolledBack ? 'ok' : 'failed';
+        } catch {
+          o.rollback = 'failed';
+        }
+      } else if (!host.noSsh?.(m.id)) {
+        try {
+          const rb = await host.ssh(m.target, this.installCommand(m, sha, before), this.lim.installMs);
+          rolledBack = rb.code === 0 || (await this.waitOnline(m.id));
+          o.rollback = rolledBack ? 'ok' : 'failed';
+        } catch {
+          o.rollback = 'failed';
+        }
+      } else {
+        o.rollback = 'failed';
+      }
+      if (rolledBack) o.after = host.daemon(m.id) ?? before;
+    } else {
+      o.rollback = 'failed';
+    }
+    Object.assign(o, {
+      status: 'failed',
+      note: rolledBack
+        ? `Claude smoke check failed (${err}); rolled back to ${before?.slice(0, 9)}`
+        : `Claude smoke check failed (${err}); rollback to ${before?.slice(0, 9) ?? 'unknown'} failed`,
+    });
+  }
+
   /**
    * w5516: an update counts only when the daemon then says hello on the verified commit. One that comes back on another
    * commit (an installer that took a branch's head) is a failure, named, and left running: it is online.
@@ -655,6 +786,7 @@ export class MachineRollout {
     else if (this.viaLink(m.id)) await this.updateOverLink(m, o, sha, before);
     else await this.updateOverSsh(m, o, sha, before);
     if (o.status === 'ok') await this.checkEnded(m.id, o, sha);
+    if (o.status === 'ok' && this.d.host.smokeClaude) await this.verifyClaudeSmoke(m, o, sha, before);
     o.at = new Date(this.now()).toISOString();
     if (o.status === 'failed' && DISK_FULL.test([o.note, ...(o.summary ?? [])].join('\n'))) {
       o.diskFull = { at: o.at, retries: o.diskFull?.retries ?? 0 };
@@ -853,11 +985,16 @@ export class MachineRollout {
             ? ` AGENTS THAT ENDED (${o.ended.length} of ${o.agentsBefore}): ${o.ended.map((a) => `${a.id} "${clip(a.title, 60)}"`).join(', ')}; the portal resumes the mid-turn ones, an idle one comes back on its next message.`
             : ` Agents: ${o.adopted ?? 0} of ${o.agentsBefore} adopted by the new daemon, none ended.`;
     const limits = o.status === 'ok' || o.status === 'failed' ? (o.settingsChanged?.length ? ` SETTINGS CHANGED although none was asked for: ${o.settingsChanged.join('; ')}.` : ' Limits unchanged.') : '';
+    const smoke = o.smoke && !o.smoke.skipped
+      ? o.smoke.ok
+        ? ` Claude smoke: CLI ${o.smoke.cliVersion ?? '?'} (${o.smoke.modelId ?? '?'}).`
+        : ` Claude smoke FAILED (${o.smoke.error ?? 'unknown error'}).`
+      : '';
     const commits = o.before || o.after ? ` ${o.before?.slice(0, 9) ?? '?'} → ${o.after?.slice(0, 9) ?? '?'}.` : '';
     const head =
-      o.status === 'ok' ? `updated.${commits}${limits}${agents}`
+      o.status === 'ok' ? `updated.${commits}${smoke}${limits}${agents}`
       : o.status === 'current' ? `already on the deployed commit (${o.after?.slice(0, 9) ?? 'unknown'}); its daemon was left alone.`
-      : o.status === 'failed' ? `FAILED: ${o.note}.${commits}${limits}${agents}${o.rollback ? ` Rollback: ${o.rollback}.` : ''}`
+      : o.status === 'failed' ? `FAILED: ${o.note}.${commits}${smoke}${limits}${agents}${o.rollback ? ` Rollback: ${o.rollback}.` : ''}`
       : o.status === 'skipped' ? `skipped: ${o.note}.`
       : o.status === 'updating' ? 'updating now.'
       : o.held ? `waiting: ${o.note}.`
