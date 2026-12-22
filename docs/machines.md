@@ -3662,8 +3662,11 @@ LothDesktop and Beast, not just when BEAST is full").
     each on 2026-11-01 and turned the game repo's "Shared shader and material users" check red (PRs #2967, #2968). A
     modified `.mat` counts as noise only when every changed line is a known editor kind (HideFlags 0 to 32, the
     `MOTIONVECTORS` pass re-enabled, `_EMISSION` in `m_ValidKeywords`, `m_LightmapFlags` EmissiveIsBlack, a custom render
-    queue back to 2000, URP Lit defaults added, a float re-rounded within 1e-6, the animated `_BeamTime`); one other line
-    and the whole file is saved, noise included. All 346 `.mat` diffs in the 187 earlier auto-saves were noise by that
+    queue back to 2000, URP Lit defaults added, a float re-rounded within 1e-6, the animated `_BeamTime`, or an appended
+    URP `AssetVersion` MonoBehaviour block, w10063); one other line and the whole file is saved, noise included.
+    `ProjectSettings/URPProjectSettings.asset` rewrites (`m_ProjectSettingFolderPath: URPDefaultResources`, w10063) and
+    dynamic TMP font atlas growth (`fontAtlasNoise`, w5067) are restored the same way. Auto-save commit messages list the
+    saved files so a resuming worker sees what the commit holds (w10063). All 346 `.mat` diffs in the 187 earlier auto-saves were noise by that
     rule; of 799 in other master commits it flagged 28, each itself editor noise or a revert of it (measured).
     GitHub refuses a file over 100 MiB and warns from 50 MiB ("About large files on GitHub"), and a worker's new
     scripts and `.meta` files are a few kB each; on the M3 on 2026-10-07 slot1 held 41,491 untracked files, about

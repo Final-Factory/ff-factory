@@ -6,7 +6,7 @@ import { run } from './proc.ts';
 import { checkoutPin, FOREIGN_FILE, pinRefusal, writeBeside, type CheckoutPin, type CheckoutPinMode } from './checkoutPin.ts';
 import { clearStaleIndexLock, clearStaleLockIn, gitFailure, STATUS_TIMEOUT_MS } from './staleGitLock.ts';
 import { parseStatus } from './gitStatus.ts';
-import { fontAtlasNoise, mayBeDynamicFont, noiseFiles } from './editorNoise.ts';
+import { fontAtlasNoise, mayBeDynamicFont, noiseFiles, URP_PROJECT_SETTINGS } from './editorNoise.ts';
 import { guardedNetEnv, guardRemote } from './remoteGuard.ts';
 
 /**
@@ -201,11 +201,12 @@ export async function untrackedProblem(dir: string, limits = SAVE_LIMITS, skip: 
 
 /**
  * Restore to HEAD the modified files whose every change is the Unity editor's own, and name them: .mat files the editor
- * re-serialized (editorNoise.ts, w2782) and dynamic TMP font assets that only grew their atlas (fontAtlasNoise, w5067).
+ * re-serialized or appended a URP AssetVersion block to (editorNoise.ts, w2782/w10063), ProjectSettings/URPProjectSettings.asset
+ * rewrites (w10063), and dynamic TMP font assets that only grew their atlas (fontAtlasNoise, w5067).
  * The diff is against HEAD, so a staged change counts like an unstaged one; the restore resets both.
  */
 export async function restoreEditorNoise(dir: string): Promise<string[]> {
-  const diff = await must(dir, ['diff', 'HEAD', '-U0', '--no-color', '--no-ext-diff', '--no-renames', '--no-textconv', '--', '*.mat'], 'reading the material changes');
+  const diff = await must(dir, ['diff', 'HEAD', '-U0', '--no-color', '--no-ext-diff', '--no-renames', '--no-textconv', '--', '*.mat', `:(literal)${URP_PROJECT_SETTINGS}`], 'reading the material and URP settings changes');
   const files = noiseFiles(diff);
   const assets = (await must(dir, ['diff', 'HEAD', '--name-only', '-z', '--diff-filter=M', '--no-renames', '--', '*.asset'], 'listing the changed assets')).split('\0').filter(Boolean);
   for (const f of assets) {
@@ -221,6 +222,14 @@ export async function restoreEditorNoise(dir: string): Promise<string[]> {
   }
   if (files.length) await must(dir, ['checkout', 'HEAD', '--', ...files.map((f) => `:(literal)${f}`)], 'restoring editor noise');
   return files;
+}
+
+/** Append the list of saved files to the auto-save commit message so a resuming worker sees what it holds (w10063). */
+export function formatSaveMessage(message: string, files: string[], maxFiles = 50): string {
+  if (!files.length) return message;
+  const shown = files.slice(0, maxFiles).map((f) => `- ${f}`);
+  if (files.length > maxFiles) shown.push(`- ... and ${files.length - maxFiles} more`);
+  return `${message.trimEnd()}\n\nSaved files (${files.length}):\n${shown.join('\n')}`;
 }
 
 /** The side branch a held save goes to on origin (w5067), one per save, like switchBranch's backups: nothing force-pushes it. */
@@ -261,7 +270,7 @@ async function savePinned(opts: { dir: string; branch: string; message: string; 
   const problem = st.untracked ? await untrackedProblem(dir, opts.limits, foreign) : undefined;
   if (problem) throw new Error(problem);
   const restored = st.dirty ? await restoreEditorNoise(dir) : [];
-  const noise = restored.length ? [`restored ${restored.length} file(s) the Unity editor only rewrote by itself (re-serialized materials, w2782; a dynamic font atlas that grew, w5067) to HEAD instead of saving them: ${restored.join(', ')}`] : [];
+  const noise = restored.length ? [`restored ${restored.length} file(s) the Unity editor only rewrote by itself (re-serialized materials, w2782/w10063; URP project settings, w10063; a dynamic font atlas that grew, w5067) to HEAD instead of saving them: ${restored.join(', ')}`] : [];
   if (unlocked) noise.unshift(unlocked);
   const left = foreign.size ? (await untrackedFiles(dir)).filter((f) => foreign.has(f)) : [];
   if (left.length) noise.push(`left ${left.length} untracked file(s) uncommitted that were already in the sandbox when it was switched to ${branch}, so not this worker's (w2988): ${someFiles(left)}`);
@@ -281,9 +290,10 @@ async function savePinned(opts: { dir: string; branch: string; message: string; 
   } finally {
     fs.rmSync(specDir, { recursive: true, force: true });
   }
-  const files = (await must(dir, ['diff', '--cached', '--name-only', '-z'], 'listing what is saved')).split('\0').filter(Boolean).length;
+  const savedFiles = (await must(dir, ['diff', '--cached', '--name-only', '-z'], 'listing what is saved')).split('\0').filter(Boolean);
+  const files = savedFiles.length;
   if (!files) return { files: 0, pushed: false, notes: [...noise, restored.length || left.length ? 'nothing else to save' : `nothing to save (build output in ${SAVE_SKIPS.join(' or ')} stays, uncommitted)`] };
-  await must(dir, [...(await saveIdentityArgs(dir)), 'commit', '-q', '--no-verify', '-m', opts.message], 'git commit');
+  await must(dir, [...(await saveIdentityArgs(dir)), 'commit', '-q', '--no-verify', '-m', formatSaveMessage(opts.message, savedFiles)], 'git commit');
   const sha = (await must(dir, ['rev-parse', '--short', 'HEAD'], 'reading the commit')).trim();
   const notes = [...noise, `committed ${files} file(s) on ${branch} as ${sha}`];
   if (no) {
