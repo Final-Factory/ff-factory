@@ -158,7 +158,7 @@ import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { barredWorkOf, buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { barredWorkOf, buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
@@ -7531,6 +7531,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           const bar = this.workBarOfWorker(info, id);
           return bar ? workBarText(id, bar) : undefined;
         },
+        prefs: this.placement(),
       },
       now,
     );
@@ -9485,6 +9486,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ...(ffuSlotsFullOf(st?.ffuSlots, ffuPlaced) ? { ffuSlotsFull: ffuSlotsFullOf(st?.ffuSlots, ffuPlaced) } : {}),
         ...(ffuSlotFreeOf(st?.ffuSlots, ffuPlaced) ? { ffuSlotFree: true } : {}),
         ...(ffuPlaced ? { ffuPlaced } : {}),
+        ...(st?.ffuSlots ? { ffuSlotsFree: Math.max(0, ffuSlotsToTake(st.ffuSlots) - ffuPlaced), ffuSlotsMax: st.ffuSlots.max } : {}),
         // Its CPU use over the last minute (w2054): placement spills past it at placement.spillAtPercent.
         ...(this.machines.cpuOf(m.id) !== undefined ? { cpuPct: this.machines.cpuOf(m.id) } : {}),
         // w10073: busy CI runners on this computer (Machine.ciRunners) count toward loadOf so local builds avoid CI-busy boxes.

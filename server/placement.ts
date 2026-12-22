@@ -103,6 +103,9 @@ export interface Computer {
   ffuSlotFree?: boolean;
   /** w7622 (ffuPlacedSince): FFU workers started here since its last ffu slot report that hold no slot yet; absent when none. */
   ffuPlaced?: number;
+  /** w10073: ffu build slots still free to take (ffuSlotsToTake - ffuPlaced), and max ffu build slots reported by daemon. */
+  ffuSlotsFree?: number;
+  ffuSlotsMax?: number;
   /** w10073: count of CI runners currently running a job on this computer (from Machine.ciRunners); absent when 0/unknown. */
   ciBusy?: number;
   /**
@@ -723,19 +726,31 @@ export function loadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'm
   return Math.min(100, Math.max(agents + ci, p.cpuPct ?? 0, ramLoad));
 }
 
+/**
+ * Effective load for FFU work (w10073): factors FFU build-slot utilization (used / max) into loadOf so new FFU builds
+ * spread across computers with free FFU slots before any box saturates its slots and Rust compiler CPU/RAM.
+ */
+export function ffuLoadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'maxTotalAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes' | 'ffuSlotsFree' | 'ffuSlotsMax'>): number {
+  const base = loadOf(p);
+  if (!p.ffuSlotsMax || p.ffuSlotsMax <= 0 || p.ffuSlotsFree === undefined) return base;
+  const used = Math.max(0, p.ffuSlotsMax - p.ffuSlotsFree);
+  const slotPct = Math.min(100, Math.round((100 * used) / p.ffuSlotsMax));
+  return Math.max(base, slotPct);
+}
+
 /** "beast 62% (CPU 62%, 2 of 6 agents mid-turn)": a computer's load as the spill tiers read it (w2054, w10073), for the notes and the log. */
 export const loadText = (p: Computer) => `${p.id} ${loadOf(p)}% (CPU ${p.cpuPct !== undefined ? `${p.cpuPct}%` : 'unknown'}, ${p.midTurn} of ${effectiveAgentCap(p)} agents mid-turn${p.ciBusy ? `, ${p.ciBusy} CI job${p.ciBusy === 1 ? '' : 's'}` : ''})`;
 
 /**
- * Pick the least-loaded computer among `cs` (already ordered by placement.prefer): lowest loadOf, breaking ties by fewer
+ * Pick the least-loaded computer among `cs` (already ordered by placement.prefer): lowest load, breaking ties by fewer
  * midTurn agents, then placement.prefer order (w10073).
  */
-function pickLeastLoaded(cs: readonly Computer[]): Computer {
+function pickLeastLoaded(cs: readonly Computer[], loadFn: (p: Computer) => number = loadOf): Computer {
   let best = cs[0]!;
-  let bestLoad = loadOf(best);
+  let bestLoad = loadFn(best);
   for (let i = 1; i < cs.length; i++) {
     const c = cs[i]!;
-    const l = loadOf(c);
+    const l = loadFn(c);
     if (l < bestLoad || (l === bestLoad && c.midTurn < best.midTurn)) {
       best = c;
       bestLoad = l;
@@ -781,17 +796,16 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
   if (prefs.ffu) {
     // w7548: FFU work passes over a computer whose ffu build slots are all held (its worker would wait 30 to 60 minutes for
     // one) while a computer it may use has room and a slot to take; with none, it is placed as any other work. A hold, the
-    // avoid list and the gates below still apply to the computers left.
-    const rest = { ...prefs, ffu: false };
+    // avoid list and the gates below still apply to the computers left. Keep prefs.ffu set through the spill tiers below so
+    // ffuLoadOf spreads builds across free FFU slots (w10073).
     const hold = holdOf(prefs);
     const avoid = avoidOf(prefs);
     const usable = (p: Computer) => hasRoomFor(p, kind) && !hold.has(p.id) && !avoid.has(p.id);
     const full = places.filter((p) => p.ffuSlotsFull && usable(p));
     if (full.length && places.some((p) => p.ffuSlotFree && usable(p))) {
-      const p = pickComputer(places.filter((x) => !x.ffuSlotsFull), last, rest, kind, workflows, live);
+      const p = pickComputer(places.filter((x) => !x.ffuSlotsFull), last, prefs, kind, workflows, live);
       if (p) return { pick: p.pick, why: `FFU work, and ${full.map((x) => `${x.id}: ${x.ffuSlotsFull}`).join('; ')}: passed over for a computer with an ffu slot to take; ${p.why}` };
     }
-    return pickComputer(places, last, rest, kind, workflows, live);
   }
   const firstKind: FirstKind | undefined = live === true ? 'live' : live || undefined;
   if (firstKind?.startsWith('timed') && kind === 'game') {
@@ -847,12 +861,13 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
   const tiers = spill < 100 && prefer.length > 0;
   const preferred = prefer.map((id) => usable.find((x) => x.id === id)).filter((p): p is Computer => !!p);
   const overflow = usable.filter((p) => !prefer.includes(p.id));
-  const under = (p: Computer) => tiers && loadOf(p) < spill;
+  const load = (p: Computer) => (prefs.ffu ? ffuLoadOf(p) : loadOf(p));
+  const under = (p: Computer) => tiers && load(p) < spill;
   const loads = tiers ? `; loads: ${usable.map(loadText).join(', ')}` : '';
   const order = prefer.length ? ` (${prefer.join(' > ')})` : '';
   const underPreferred = preferred.filter(under);
   if (underPreferred.length) {
-    const chosen = pickLeastLoaded(underPreferred);
+    const chosen = pickLeastLoaded(underPreferred, load);
     const idx = preferred.indexOf(chosen);
     const past = preferred.slice(0, idx);
     const allPastOver = past.length > 0 && past.every((p) => !under(p));
@@ -872,7 +887,7 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
   }
   const full = tiers ? `every computer with room is at ${spill}% load or more, so ${preferred.length ? 'least loaded in placement.prefer up to capacity (w10073)' : 'the overflow spread by room (w2054)'}: ` : '';
   if (preferred.length) {
-    const chosen = tiers ? pickLeastLoaded(preferred) : preferred[0]!;
+    const chosen = tiers ? pickLeastLoaded(preferred, load) : preferred[0]!;
     return { pick: chosen, why: `${full}${chosen === preferred[0] ? `first with room in placement.prefer${order}` : `least loaded in placement.prefer${order}`}${loads}${tail}` };
   }
   if (usable.length) {
