@@ -2499,6 +2499,11 @@ export interface AppSettings {
    */
   ciQueue?: Record<string, CiQueueState>;
   /**
+   * w10234: ISO timestamp when the broken-test trunk hold rule first went live on this portal (persisted on first boot so
+   * test failures from before the rule was deployed are never counted).
+   */
+  trunkTestWatchSince?: string;
+  /**
    * The events each person closed a banner about, by user id (lowercase): a restart the VM watchdog made, as
    * `shared/dismissals.ts` unitEventKey. The banner stays hidden for those events and returns for a new one (w751).
    */
@@ -3629,6 +3634,8 @@ export interface TrunkBreak {
   fixPr?: number;
   /** When the first run seen failing on it was created: a PR run created before it may be on the trunk before the break, so it is not cancelled. */
   since?: string;
+  /** w10234: when the newest run seen failing on it was created (or finished), so fixes merged or passes after it clear the hold. */
+  latestFailAt?: string;
   /** The first error, normalised: "<file>:<line>:<col> <message>" or "test:<testName>". */
   key: string;
   /** The file it is in (forward slashes, repo-relative; may be empty for a test break whose log names no file). */

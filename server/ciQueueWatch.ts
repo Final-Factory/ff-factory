@@ -5,7 +5,8 @@
 import type { CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
 import type { Runner } from './githubTokens.ts';
 import { ADMIT_DROP_MS, ADMIT_GRACE_MS, QUEUE_LOOK_MS, needsPool, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand } from './ciQueue.ts';
-import { REPO_CI, behindTrunk, cancelRun, orgRunners, prHead, rerunRun, runJobs, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
+import { REPO_CI, behindTrunk, cancelRun, orgRunners, prHead, prOfRun, rerunRun, runJobs, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
+import { isRevertBranch } from './trunkHold.ts';
 
 /** One request's CI wait on a pull request of a queue repo, as the ledger has it. */
 export interface CiQueueWait {
@@ -33,6 +34,8 @@ export interface CiQueueLedger {
   moveCiHead(ref: string, from: string, to: string, opts?: { by?: 'ci-queue' | 'fresh-before-merge'; recheck?: boolean }): void;
   /** Merging the trunk in conflicted: wake the requests waiting on `ref` with `why`. */
   wakeCiWait(ref: string, why: string): string[];
+  /** w10234: PR numbers of open automatic batch-revert PRs in `repo` (first in the CI queue). */
+  pendingReverts?: (repo: string) => number[];
 }
 
 export interface CiQueueWatchDeps {
@@ -144,7 +147,7 @@ export class CiQueueWatch {
         }
       }
       const run = runs.find((r) => r.head_sha && sameSha(r.head_sha, e.head) && workflowOf(r) === c.gateWorkflow);
-      if ((run && run.status === 'in_progress') || age > ADMIT_DROP_MS || (!run && age > ADMIT_GRACE_MS && !(e.how === 'merged' && e.from && sameSha(e.head, e.from)))) s.entries = s.entries.filter((x) => x !== e);
+      if ((run && run.status === 'in_progress') || (!run && age > ADMIT_DROP_MS) || (!run && age > ADMIT_GRACE_MS && !(e.how === 'merged' && e.from && sameSha(e.head, e.from)))) s.entries = s.entries.filter((x) => x !== e);
     }
     // 2. Entries whose wait is gone (unblocked, closed, a new push) end; a conflict's entry stays until its next wait, for its place.
     s.entries = s.entries.filter((e) => e.admittedAt || waits.some((w) => w.ref.toLowerCase() === e.ref.toLowerCase() && (e.conflict || (w.head && (sameSha(w.head, e.head) || (e.from && sameSha(w.head, e.from)))))));
@@ -185,6 +188,27 @@ export class CiQueueWatch {
         since,
         ...(w.trunkFix ? { trunkFix: true } : {}),
         ...(w.recheck ? { recheck: true } : {}),
+      });
+    }
+    // w10234: automatic batch-revert PRs (branch `revert-<n>-<head>` or open in BatchReverts) have no blocked worker wait,
+    // yet must count as trunk fixes: first in the CI queue and never held back.
+    const pendingReverts = new Set(this.d.ledger.pendingReverts?.(c.repo) ?? []);
+    const candRunIds = new Set(cands.map((x) => x.run));
+    for (const q of gate) {
+      if (q.status === 'in_progress' || candRunIds.has(q.id)) continue;
+      const pr = prOfRun(q);
+      if (!isRevertBranch(q.head_branch) && !(pr !== undefined && pendingReverts.has(pr))) continue;
+      const prNum = pr ?? 0;
+      cands.push({
+        ref: prNum ? `${c.repo}#${prNum}` : `${c.repo}@${q.head_branch ?? q.id}`,
+        pr: prNum,
+        head: q.head_sha ?? '',
+        run: q.id,
+        queued: true,
+        request: 'batch-revert',
+        priority: 'frantic',
+        since: Date.parse(q.created_at ?? '') || now,
+        trunkFix: true,
       });
     }
     // Nothing to order (no wait's gate run queued, nothing held back or admitted): no runner or job reads, the look ends here.

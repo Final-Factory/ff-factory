@@ -103,6 +103,8 @@ export interface BatchRevertsDeps {
   merged?: (p: PendingRevert, head: string) => void;
   /** A culprit request attach() named hears that the revert cannot merge (Orchestrators.revertFailed). */
   toRequest?: (id: string, a: { mark: string; line: string; text: string }) => unknown;
+  /** w10234: when a revert cannot merge (e.g. conflicts) and no open culprit request takes it, file a frantic fix. */
+  fileFranticFix?: (p: PendingRevert, what: string) => string | undefined;
   gh?: RevertGh;
   now?: () => number;
 }
@@ -274,12 +276,13 @@ export class BatchReverts {
         console.warn(`batch reverts: could not tell ${id} about ${p.repo}#${p.revert}: ${said(e)}`);
       }
     }
+    const filedFix = final && told.length === 0 ? this.d.fileFranticFix?.(p, what) : undefined;
     const who = !final
       ? 'The culprit\'s request is not told yet: it may still merge.'
       : [
           told.length ? `${told.join(', ')} ${told.length > 1 ? 'were' : 'was'} told to revert it by hand.` : '',
           not.length ? `${not.join(', ')} could not be told (closed another way, or gone).` : '',
-          told.length ? '' : 'No culprit request takes it, so a person reverts it.',
+          filedFix ? `Filed frantic fix ${filedFix} to revert it.` : told.length ? '' : 'No culprit request takes it, so a person reverts it.',
         ]
           .filter(Boolean)
           .join(' ');

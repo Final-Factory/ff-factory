@@ -425,7 +425,7 @@ test('w1180: no-results files one request per tip; failing tests no merge explai
   s.gh.logs.set(103, logOf(verdict({ run: '103', tip: sha('f'), culprits: [], unresolved: ['Tests.A', 'Tests.B'] })));
   await w.tick();
   assert.deepEqual(s.filed.map((f) => f.title), ['Master batch red at aaaaaaaaa: no results (compile error or crash)', 'Master batch red: 2 tests not bisected']);
-  assert.deepEqual(s.filed.map((f) => f.priority), ['urgent', 'urgent']);
+  assert.deepEqual(s.filed.map((f) => f.priority), ['frantic', 'frantic']);
   assert.equal(s.told.length, 0);
 });
 
@@ -563,7 +563,7 @@ test('w5415: an unresolved batch files the unbisected request\'s variant: reprod
   assert.equal(s.filed.length, 1);
   const f = s.filed[0];
   assert.equal(f.title, 'Master batch red: 1 tests not confirmed (the confirm run gave no results)');
-  assert.equal(f.priority, 'urgent');
+  assert.equal(f.priority, 'frantic');
   assert.equal(f.source.masterBatch?.kind, 'unbisected');
   assert.ok(f.brief.includes('Failing tests, not confirmed:'));
   assert.ok(f.brief.includes('confirm at aaaaaaaaa: gave no results, another Unity instance had the project open'));

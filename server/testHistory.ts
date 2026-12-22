@@ -20,7 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
-import type { TestFailure } from './trunkHold.ts';
+import type { TestFailure, TestPass } from './trunkHold.ts';
 import { DatabaseSync } from 'node:sqlite';
 import type { GateTuning } from './gateTuning.ts';
 
@@ -1415,7 +1415,7 @@ export function extractRepoFileFromFailure(message: string | null | undefined): 
 export async function recentPrGateTestFailures(h: TestHistory, repo: string, sinceIso: string): Promise<TestFailure[]> {
   const rows = await allApart(
     h.file,
-    `SELECT r.id AS run_id, r.ci_run, r.pr, r.branch, r.sha, r.base, r.finished, t.name AS test_name, f.message
+    `SELECT r.id AS run_id, r.ci_run, r.pr, r.branch, r.sha, r.base, r.started, r.finished, t.name AS test_name, f.message
        FROM failures f
        JOIN runs r ON f.run_id = r.id
        JOIN tests t ON f.test_id = t.id
@@ -1430,14 +1430,51 @@ export async function recentPrGateTestFailures(h: TestHistory, repo: string, sin
     const pr = typeof row.pr === 'number' && row.pr > 0 ? row.pr : undefined;
     const base = typeof row.base === 'string' && row.base ? row.base : undefined;
     const head = typeof row.sha === 'string' && row.sha ? row.sha : undefined;
+    const started = typeof row.started === 'string' && row.started ? row.started : undefined;
     return {
       run: Number(row.ci_run || row.run_id),
       branch: String(row.branch ?? ''),
       ...(pr ? { pr } : {}),
       at: String(row.finished ?? sinceIso),
+      ...(started ? { started } : {}),
       test: String(row.test_name ?? ''),
       ...(file ? { file } : {}),
       error: msg.slice(0, 300),
+      ...(base ? { base } : {}),
+      ...(head ? { head } : {}),
+    };
+  });
+}
+
+/**
+ * w10234: recent passing runs of `test` in `repo` since `sinceIso` (master-batch and pr-gate), read off-loop via allApart.
+ * Used by TrunkWatch to avoid false holds when main already passes the test and to clear holds once main passes it.
+ */
+export async function recentTestPasses(h: TestHistory, repo: string, test: string, sinceIso: string): Promise<TestPass[]> {
+  const rows = await allApart(
+    h.file,
+    `SELECT r.id AS run_id, r.source, r.ci_run, r.pr, r.branch, r.sha, r.base, r.started, r.finished, t.name AS test_name
+       FROM results res
+       JOIN runs r ON res.run_id = r.id
+       JOIN tests t ON res.test_id = t.id
+      WHERE r.repo = ? AND t.name = ? AND res.outcome = 'pass' AND r.source IN ('master-batch', 'pr-gate') AND r.finished >= ?
+      ORDER BY r.finished DESC
+      LIMIT 50`,
+    [repo, test, sinceIso],
+  );
+  return rows.map((row) => {
+    const pr = typeof row.pr === 'number' && row.pr > 0 ? row.pr : undefined;
+    const base = typeof row.base === 'string' && row.base ? row.base : undefined;
+    const head = typeof row.sha === 'string' && row.sha ? row.sha : undefined;
+    const started = typeof row.started === 'string' && row.started ? row.started : undefined;
+    return {
+      run: Number(row.ci_run || row.run_id),
+      source: row.source === 'master-batch' ? 'master-batch' : 'pr-gate',
+      branch: String(row.branch ?? ''),
+      ...(pr ? { pr } : {}),
+      at: String(row.finished ?? sinceIso),
+      ...(started ? { started } : {}),
+      test: String(row.test_name ?? test),
       ...(base ? { base } : {}),
       ...(head ? { head } : {}),
     };
