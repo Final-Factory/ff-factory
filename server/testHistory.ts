@@ -29,6 +29,10 @@ export const TEST_HISTORY_FILE = 'test-history.db';
 export const KEEP_RESULTS_DAYS = 60;
 /** The per-test, per-day rollup: what the queries count; a year of it. */
 export const KEEP_DAYS_DAYS = 365;
+/** w10240: CI step rows are kept this long (~1.5 MB/day across both repos); jobs 180 d, runs & PRs 365 d. */
+export const KEEP_CI_STEPS_DAYS = 60;
+export const KEEP_CI_JOBS_DAYS = 180;
+export const KEEP_CI_RUNS_DAYS = 365;
 /** A failure that nothing has decided after this long is labelled unknown. */
 export const DECIDE_WITHIN_DAYS = 7;
 const DAY = 86_400_000;
@@ -382,6 +386,35 @@ CREATE TABLE IF NOT EXISTS relabel_log(
 CREATE TABLE IF NOT EXISTS main_verdicts(
   repo TEXT NOT NULL, sha TEXT NOT NULL, verdict TEXT NOT NULL, culprit TEXT, pr INTEGER, why TEXT, at TEXT NOT NULL, PRIMARY KEY(repo, sha)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS gate_tuning(day TEXT PRIMARY KEY, at TEXT NOT NULL, summary TEXT NOT NULL, json TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ci_runs(
+  repo TEXT NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL, workflow TEXT NOT NULL, name TEXT,
+  event TEXT NOT NULL, reason TEXT NOT NULL, branch TEXT, sha TEXT, pr INTEGER, request TEXT,
+  status TEXT NOT NULL, conclusion TEXT, created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT,
+  queue_s INTEGER, run_s INTEGER, runner_s INTEGER, green_key TEXT, url TEXT, recorded TEXT NOT NULL,
+  PRIMARY KEY(repo, run_id, attempt)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs(repo, created_at);
+CREATE INDEX IF NOT EXISTS ci_runs_pr ON ci_runs(repo, pr);
+CREATE INDEX IF NOT EXISTS ci_runs_reason ON ci_runs(repo, reason, created_at);
+CREATE TABLE IF NOT EXISTS ci_jobs(
+  repo TEXT NOT NULL, job_id INTEGER NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL,
+  name TEXT NOT NULL, status TEXT NOT NULL, conclusion TEXT, runner TEXT, computer TEXT,
+  created_at TEXT, started_at TEXT, completed_at TEXT, queue_s INTEGER, run_s INTEGER, cache_hit INTEGER,
+  PRIMARY KEY(repo, job_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ci_jobs_run ON ci_jobs(repo, run_id, attempt);
+CREATE INDEX IF NOT EXISTS ci_jobs_started ON ci_jobs(repo, started_at);
+CREATE TABLE IF NOT EXISTS ci_steps(
+  repo TEXT NOT NULL, job_id INTEGER NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL,
+  step_num INTEGER NOT NULL, name TEXT NOT NULL, category TEXT NOT NULL, conclusion TEXT,
+  started_at TEXT, completed_at TEXT, run_s INTEGER,
+  PRIMARY KEY(repo, job_id, step_num)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ci_steps_run ON ci_steps(repo, run_id, attempt);
+CREATE INDEX IF NOT EXISTS ci_steps_cat ON ci_steps(repo, category);
+CREATE TABLE IF NOT EXISTS ci_prs(
+  repo TEXT NOT NULL, pr INTEGER NOT NULL, title TEXT, branch TEXT, base TEXT, head_sha TEXT, merge_sha TEXT,
+  request TEXT, author TEXT, state TEXT NOT NULL, created_at TEXT NOT NULL, merged_at TEXT, closed_at TEXT, updated_at TEXT NOT NULL,
+  PRIMARY KEY(repo, pr)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ci_prs_merged ON ci_prs(repo, merged_at);
+CREATE INDEX IF NOT EXISTS ci_prs_branch ON ci_prs(repo, branch);
 `;
 
 export type Row = Record<string, string | number | null>;
@@ -430,12 +463,89 @@ export interface NextPass {
   changes: string | null;
 }
 
+/** w10240: normalized reason a CI run executed. */
+export type CiRunReason = 'pr-gate' | 'recheck' | 'main-batch' | 'culprit' | 'schedule' | 'release' | 'other';
+export const CI_RUN_REASONS = ['pr-gate', 'recheck', 'main-batch', 'culprit', 'schedule', 'release', 'other'] as const satisfies readonly CiRunReason[];
+
+/** w10240: normalized step category for cross-repo cost and speed rollups. */
+export type CiStepCategory = 'setup' | 'checkout' | 'cache' | 'compile' | 'test' | 'inherited' | 'upload' | 'cleanup' | 'other';
+
+export interface CiStepRecord {
+  stepNum: number;
+  name: string;
+  category: CiStepCategory;
+  conclusion: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  runS: number | null;
+}
+
+export interface CiJobRecord {
+  jobId: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  runner: string | null;
+  computer: string | null;
+  createdAt: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  queueS: number | null;
+  runS: number | null;
+  cacheHit: number | null;
+  steps: CiStepRecord[];
+}
+
+export interface CiRunRecord {
+  repo: string;
+  runId: number;
+  attempt: number;
+  workflow: string;
+  name: string | null;
+  event: string;
+  reason: CiRunReason;
+  branch: string | null;
+  sha: string | null;
+  pr: number | null;
+  request: string | null;
+  status: string;
+  conclusion: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  queueS: number | null;
+  runS: number | null;
+  runnerS: number | null;
+  greenKey: string | null;
+  url: string | null;
+  jobs: CiJobRecord[];
+}
+
+export interface CiPrRecord {
+  repo: string;
+  pr: number;
+  title: string | null;
+  branch: string | null;
+  base: string | null;
+  headSha: string | null;
+  mergeSha: string | null;
+  request: string | null;
+  author: string | null;
+  state: string;
+  createdAt: string;
+  mergedAt: string | null;
+  closedAt: string | null;
+  updatedAt: string;
+}
+
 /** What the writer thread is asked (server/testHistoryWriter.ts): one run to record, or a prune, at the caller's time. */
 export type WriterJob =
   | { op: 'addRun'; run: RunInfo; tests: readonly TestCase[] }
   | { op: 'addNunit'; run: RunInfo; xmlFile: string }
   | { op: 'prune'; keepDays: number }
-  | { op: 'dedupeCiFiles' };
+  | { op: 'dedupeCiFiles' }
+  | { op: 'addCiRuns'; runs: readonly CiRunRecord[] }
+  | { op: 'addCiPrs'; prs: readonly CiPrRecord[] };
 export type WriterAsk = { id: number; now: number } & WriterJob;
 export type WriterAnswer = { id: number; result?: unknown; error?: string };
 
@@ -554,6 +664,118 @@ export class TestHistory {
   /** prune in the writer thread (a day of old results is hundreds of thousands of rows). */
   pruneApart(keepDays = KEEP_RESULTS_DAYS): Promise<number> {
     return this.ask({ op: 'prune', keepDays });
+  }
+
+  /** w10240: batch-insert CI runs, jobs and steps in the writer thread so the portal loop never blocks. */
+  addCiRunsApart(runs: readonly CiRunRecord[]): Promise<{ runs: number; jobs: number; steps: number }> {
+    return this.ask({ op: 'addCiRuns', runs });
+  }
+
+  /** w10240: batch-upsert PR metadata in the writer thread. */
+  addCiPrsApart(prs: readonly CiPrRecord[]): Promise<number> {
+    return this.ask({ op: 'addCiPrs', prs });
+  }
+
+  /** w10240: whether a completed (repo, run_id, attempt) is already recorded in ci_runs. */
+  hasCiRun(repo: string, runId: number, attempt: number): boolean {
+    return !!this.db.prepare('SELECT 1 FROM ci_runs WHERE repo = ? AND run_id = ? AND attempt = ?').get(repo, runId, attempt);
+  }
+
+  /** w10240: whether an earlier completed success run on this PR recorded the same green_key (identifies recheck runs). */
+  hasPriorGreenKey(repo: string, pr: number, greenKey: string, beforeIso: string): boolean {
+    return !!this.db
+      .prepare("SELECT 1 FROM ci_runs WHERE repo = ? AND pr = ? AND green_key = ? AND conclusion = 'success' AND created_at < ? LIMIT 1")
+      .get(repo, pr, greenKey, beforeIso);
+  }
+
+  /** w10240: look up PR metadata by head_sha or branch when GitHub omits pull_requests on a workflow_run. */
+  findCiPr(repo: string, sha: string | null, branch: string | null): { pr: number; request: string | null } | undefined {
+    if (sha) {
+      const r = this.db.prepare('SELECT pr, request FROM ci_prs WHERE repo = ? AND head_sha = ? ORDER BY updated_at DESC LIMIT 1').get(repo, sha) as Row | undefined;
+      if (r) return { pr: Number(r.pr), request: (r.request as string | null) ?? null };
+    }
+    if (branch) {
+      const r = this.db.prepare('SELECT pr, request FROM ci_prs WHERE repo = ? AND branch = ? ORDER BY updated_at DESC LIMIT 1').get(repo, branch) as Row | undefined;
+      if (r) return { pr: Number(r.pr), request: (r.request as string | null) ?? null };
+    }
+    return undefined;
+  }
+
+  /** w10240: record a batch of CI runs, jobs, and steps in one transaction. */
+  addCiRuns(runs: readonly CiRunRecord[]): { runs: number; jobs: number; steps: number } {
+    if (!runs.length) return { runs: 0, jobs: 0, steps: 0 };
+    return this.tx(() => {
+      const recorded = new Date(this.now()).toISOString();
+      const upRun = this.db.prepare(
+        `INSERT INTO ci_runs(repo, run_id, attempt, workflow, name, event, reason, branch, sha, pr, request, status, conclusion,
+          created_at, started_at, completed_at, queue_s, run_s, runner_s, green_key, url, recorded)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(repo, run_id, attempt) DO UPDATE SET
+          reason = excluded.reason, pr = coalesce(excluded.pr, ci_runs.pr), request = coalesce(excluded.request, ci_runs.request),
+          status = excluded.status, conclusion = excluded.conclusion, started_at = excluded.started_at, completed_at = excluded.completed_at,
+          queue_s = excluded.queue_s, run_s = excluded.run_s, runner_s = excluded.runner_s, green_key = coalesce(excluded.green_key, ci_runs.green_key),
+          url = coalesce(excluded.url, ci_runs.url), recorded = excluded.recorded`,
+      );
+      const upJob = this.db.prepare(
+        `INSERT INTO ci_jobs(repo, job_id, run_id, attempt, name, status, conclusion, runner, computer, created_at, started_at, completed_at, queue_s, run_s, cache_hit)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(repo, job_id) DO UPDATE SET
+          status = excluded.status, conclusion = excluded.conclusion, runner = excluded.runner, computer = excluded.computer,
+          started_at = excluded.started_at, completed_at = excluded.completed_at, queue_s = excluded.queue_s, run_s = excluded.run_s,
+          cache_hit = coalesce(excluded.cache_hit, ci_jobs.cache_hit)`,
+      );
+      const upStep = this.db.prepare(
+        `INSERT INTO ci_steps(repo, job_id, run_id, attempt, step_num, name, category, conclusion, started_at, completed_at, run_s)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(repo, job_id, step_num) DO UPDATE SET
+          name = excluded.name, category = excluded.category, conclusion = excluded.conclusion,
+          started_at = excluded.started_at, completed_at = excluded.completed_at, run_s = excluded.run_s`,
+      );
+      let nRuns = 0;
+      let nJobs = 0;
+      let nSteps = 0;
+      for (const r of runs) {
+        upRun.run(
+          r.repo, r.runId, r.attempt, r.workflow, r.name, r.event, r.reason, r.branch, r.sha, r.pr, r.request,
+          r.status, r.conclusion, r.createdAt, r.startedAt, r.completedAt, r.queueS, r.runS, r.runnerS, r.greenKey, r.url, recorded,
+        );
+        nRuns++;
+        for (const j of r.jobs) {
+          upJob.run(
+            r.repo, j.jobId, r.runId, r.attempt, j.name, j.status, j.conclusion, j.runner, j.computer,
+            j.createdAt, j.startedAt, j.completedAt, j.queueS, j.runS, j.cacheHit,
+          );
+          nJobs++;
+          for (const s of j.steps) {
+            upStep.run(r.repo, j.jobId, r.runId, r.attempt, s.stepNum, s.name, s.category, s.conclusion, s.startedAt, s.completedAt, s.runS);
+            nSteps++;
+          }
+        }
+      }
+      return { runs: nRuns, jobs: nJobs, steps: nSteps };
+    });
+  }
+
+  /** w10240: batch-upsert PR metadata in one transaction. */
+  addCiPrs(prs: readonly CiPrRecord[]): number {
+    if (!prs.length) return 0;
+    return this.tx(() => {
+      const up = this.db.prepare(
+        `INSERT INTO ci_prs(repo, pr, title, branch, base, head_sha, merge_sha, request, author, state, created_at, merged_at, closed_at, updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(repo, pr) DO UPDATE SET
+          title = excluded.title, branch = excluded.branch, base = excluded.base, head_sha = excluded.head_sha,
+          merge_sha = coalesce(excluded.merge_sha, ci_prs.merge_sha), request = coalesce(excluded.request, ci_prs.request),
+          author = excluded.author, state = excluded.state, merged_at = coalesce(excluded.merged_at, ci_prs.merged_at),
+          closed_at = coalesce(excluded.closed_at, ci_prs.closed_at), updated_at = excluded.updated_at`,
+      );
+      let n = 0;
+      for (const p of prs) {
+        up.run(p.repo, p.pr, p.title, p.branch, p.base, p.headSha, p.mergeSha, p.request, p.author, p.state, p.createdAt, p.mergedAt, p.closedAt, p.updatedAt);
+        n++;
+      }
+      return n;
+    });
   }
 
   meta(k: string): string | undefined {
@@ -871,6 +1093,14 @@ export class TestHistory {
     this.db.prepare('DELETE FROM test_days WHERE day < ?').run(new Date(this.now() - KEEP_DAYS_DAYS * DAY).toISOString().slice(0, 10));
     // A start whose record never came within a week (its file was lost): a running file is sent within STALE_MS of its end.
     this.db.prepare('DELETE FROM run_starts WHERE at < ?').run(new Date(this.now() - 7 * DAY).toISOString());
+    // w10240: keep CI steps bounded to 60 d, jobs to 180 d, runs and PRs to 365 d.
+    const stepsCutoff = new Date(this.now() - KEEP_CI_STEPS_DAYS * DAY).toISOString();
+    const jobsCutoff = new Date(this.now() - KEEP_CI_JOBS_DAYS * DAY).toISOString();
+    const runsCutoff = new Date(this.now() - KEEP_CI_RUNS_DAYS * DAY).toISOString();
+    this.db.prepare('DELETE FROM ci_steps WHERE EXISTS (SELECT 1 FROM ci_runs r WHERE r.repo = ci_steps.repo AND r.run_id = ci_steps.run_id AND r.attempt = ci_steps.attempt AND r.created_at < ?)').run(stepsCutoff);
+    this.db.prepare('DELETE FROM ci_jobs WHERE EXISTS (SELECT 1 FROM ci_runs r WHERE r.repo = ci_jobs.repo AND r.run_id = ci_jobs.run_id AND r.attempt = ci_jobs.attempt AND r.created_at < ?)').run(jobsCutoff);
+    this.db.prepare('DELETE FROM ci_runs WHERE created_at < ?').run(runsCutoff);
+    this.db.prepare('DELETE FROM ci_prs WHERE coalesce(merged_at, closed_at, updated_at) < ?').run(runsCutoff);
     return Number(r.changes);
   }
 
