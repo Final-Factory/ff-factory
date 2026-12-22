@@ -47,16 +47,29 @@ export const watchShifts = () =>
   })();
 
 /**
- * The All projects view is usable: it is on screen and neither pane says "Reading your projects…" (the chat's spinner
- * `.master-empty`, the Waiting list's `reading` tone). Answers performance.now() at the first frame it holds.
+ * The All projects view is usable:
+ * - Member login (MasterView): `[data-testid="master-view"]` is on screen and neither pane says "Reading your projects…"
+ *   (the chat's spinner `.master-empty`, the Waiting list's `reading` tone).
+ * - Portal owner (w9008, PR #2213): All projects opens the unified master orchestrator Shell (`#/portal`, `.orch`, no
+ *   `master-view`): `project-tab-all` is current, no login card, a visible `.orch` (not `.orch-missing`) has no visible
+ *   `.transcript-loading`.
+ * Answers performance.now() at the first frame it holds.
  */
 export async function usableAt(page: Page, timeout = 60_000): Promise<number> {
   const h = await page.waitForFunction(
     () => {
       const v = document.querySelector('[data-testid="master-view"]');
-      if (!v || v.querySelector('.master-empty')) return false;
-      const none = v.querySelector('[data-testid="master-none"]');
-      if (none?.classList.contains('reading')) return false;
+      if (v) {
+        if (v.querySelector('.master-empty')) return false;
+        const none = v.querySelector('[data-testid="master-none"]');
+        if (none?.classList.contains('reading')) return false;
+        return performance.now();
+      }
+      if (!document.querySelector('[data-testid="project-tab-all"][aria-current="page"]')) return false;
+      if (document.querySelector('.login-card')) return false;
+      const orch = [...document.querySelectorAll('.orch')].find((e) => (e as HTMLElement).getClientRects().length > 0);
+      if (!orch || orch.classList.contains('orch-missing')) return false;
+      if ([...orch.querySelectorAll('.transcript-loading')].some((e) => (e as HTMLElement).getClientRects().length > 0)) return false;
       return performance.now();
     },
     undefined,
@@ -78,9 +91,77 @@ export async function firstForMe(page: Page): Promise<Record<string, { took: num
 
 export const nowIn = (page: Page) => page.evaluate(() => performance.now());
 
-/** Opens All projects from the bar and waits until it is usable. */
+/** Opens All projects from the bar and waits until it is usable (MasterView for members, unified .orch for portal owners). */
 export async function openAll(page: Page) {
   await page.getByTestId('project-tab-all').click();
-  await expect(page.getByTestId('master-view')).toBeVisible();
+  await expect(page.getByTestId('master-view').or(page.locator('.orch')).first()).toBeVisible();
   await usableAt(page);
+}
+
+/** True after `openAll(page)` when the login is a portal owner on the unified master orchestrator Shell (w9008). */
+export async function isOwnerAll(page: Page): Promise<boolean> {
+  return (await page.getByTestId('master-view').count()) === 0;
+}
+
+/** Which projects in `projects` are up, from their project tab's `down` class (works for both members and portal owners). */
+export async function upProjects(page: Page, projects: readonly string[]): Promise<string[]> {
+  const up: string[] = [];
+  for (const p of projects) {
+    if (!/\bdown\b/.test((await page.getByTestId(`project-tab-${p}`).getAttribute('class')) ?? '')) up.push(p);
+  }
+  return up;
+}
+
+/**
+ * Sends one message in the All projects chat and times:
+ * - `shown`: Send click to the message appearing in the transcript
+ * - `answered`: Send click to the probe's reply appearing (`replyWords`)
+ * Handles both member MasterView (`project` required) and portal owner unified `.orch` (w9008, no project picker).
+ */
+export async function timeAllChatTurn(page: Page, o: { owner: boolean; project?: string; words: string; replyWords: string }): Promise<{ shown: number; answered: number }> {
+  if (o.owner) {
+    const orch = page.locator('.orch').filter({ visible: true }).first();
+    await orch.locator('.composer-input').fill(o.words);
+    const replies = await page.evaluate((reply) => {
+      const t = [...document.querySelectorAll('.orch .transcript')].find((e) => (e as HTMLElement).getClientRects().length > 0);
+      return t ? [...t.querySelectorAll('.msg-assistant')].filter((e) => e.textContent?.includes(reply)).length : 0;
+    }, o.replyWords);
+    const t0 = await nowIn(page);
+    await orch.getByRole('button', { name: 'Send', exact: true }).click();
+    const h1 = await page.waitForFunction(
+      (w) => {
+        const t = [...document.querySelectorAll('.orch .transcript')].find((e) => (e as HTMLElement).getClientRects().length > 0);
+        return t && [...t.querySelectorAll('*')].some((e) => e.childElementCount === 0 && e.textContent?.includes(w)) ? performance.now() : false;
+      },
+      o.words,
+      { polling: 'raf', timeout: 30_000 },
+    );
+    const h2 = await page.waitForFunction(
+      ({ n, reply }) => {
+        const t = [...document.querySelectorAll('.orch .transcript')].find((e) => (e as HTMLElement).getClientRects().length > 0);
+        return t && [...t.querySelectorAll('.msg-assistant')].filter((e) => e.textContent?.includes(reply)).length > n ? performance.now() : false;
+      },
+      { n: replies, reply: o.replyWords },
+      { polling: 'raf', timeout: 30_000 },
+    );
+    return { shown: ((await h1.jsonValue()) as number) - t0, answered: ((await h2.jsonValue()) as number) - t0 };
+  }
+  const p = o.project!;
+  const composer = page.locator('.master-composer');
+  await page.getByTestId('master-to').selectOption(p);
+  await composer.locator('.composer-input').fill(o.words);
+  const replies = await page.evaluate(({ id, reply }) => [...document.querySelectorAll(`[data-testid^="master-line-${id}-"]`)].filter((e) => e.textContent?.includes(reply)).length, { id: p, reply: o.replyWords });
+  const t0 = await nowIn(page);
+  await composer.getByRole('button', { name: 'Send', exact: true }).click();
+  const h1 = await page.waitForFunction(
+    (w) => ([...document.querySelectorAll('[data-testid="master-lines"] *')].some((e) => e.childElementCount === 0 && e.textContent?.includes(w)) ? performance.now() : false),
+    o.words,
+    { polling: 'raf', timeout: 30_000 },
+  );
+  const h2 = await page.waitForFunction(
+    ({ id, n, reply }) => ([...document.querySelectorAll(`[data-testid^="master-line-${id}-"]`)].filter((e) => e.textContent?.includes(reply)).length > n ? performance.now() : false),
+    { id: p, n: replies, reply: o.replyWords },
+    { polling: 'raf', timeout: 30_000 },
+  );
+  return { shown: ((await h1.jsonValue()) as number) - t0, answered: ((await h2.jsonValue()) as number) - t0 };
 }
