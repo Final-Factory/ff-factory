@@ -59,7 +59,7 @@ import {
 } from './work.ts';
 import { autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, crashPeersBlock, identityKeys, ownApprovalCount, parseMarkers, quoteUntrusted, sourceTag, titleOnly } from './intakeRules.ts';
 import { readDiscordConfig } from './discordConfig.ts';
-import { LIMIT_END, doneIdsIn, isRescueSession, plainHandOverTo, unmarkRescue, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
+import { LIMIT_END, doneIdsIn, isRescueSession, malformedDoneLine, plainHandOverTo, unmarkRescue, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
 import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpCardOf, handUpPerson, handUpsPending, handUpWaitIn, holdsOf, lastOpenLine, orchestratorAskIn, standingTargetOf, personWaitIn, personWaitOn, questionShareKey, reportAt, reportWaitKey, requestWaitOf, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
 import { capacityBlockProblem, capacityWaitIn, noteAsksGame, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
@@ -2124,8 +2124,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     h.dropped = { at: this.now().toISOString(), by: by.displayName, ...(note?.trim() ? { note: clip(note.trim(), 300) } : {}) };
     // w7316: kept as declines; the card's Drop is the person's own click.
     const filedTitles = new Set(h.filed.map((f) => this.store.work.get(f)?.title.trim().toLowerCase()).filter(Boolean));
+    const droppedTitles: string[] = [];
     for (const [i, it] of h.items.entries()) {
       if (filedTitles.has(it.title.trim().toLowerCase()) || h.droppedItems?.some((d) => d.n === i + 1)) continue;
+      droppedTitles.push(it.title);
       this.recordDecline({ what: it.title, from: w.id, words: h.dropped.note ?? `dropped on the follow-ups card by ${by.displayName}`, by: by.displayName, userId: by.userId, at: h.dropped.at, via: 'card' });
     }
     this.stamp(w, `${by.displayName} dropped its ${left} unfiled handed-up follow-up${left === 1 ? '' : 's'}${h.dropped.note ? `: "${h.dropped.note}"` : ''} (w5577)`);
@@ -2133,6 +2135,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     console.log(`ledger: ${HAND_UP_TAG} ${w.id}: ${by.userId} dropped ${left} (w5577)`);
     this.handUpSettled(w);
     this.recheckDone(w.id, `${by.displayName} dropped its handed-up follow-ups (w5577)`);
+    this.tellFollowUpDropped(w, droppedTitles, by.displayName, h.dropped.note);
     this.resumeDroppedHandUpWait(w.id, by.displayName, h.dropped.note);
     return this.store.work.get(w.id) ?? w;
   }
@@ -2255,7 +2258,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const take = named.filter((n) => !settled(n));
     if (named.length && !take.length) throw new Error(`${w.id}'s item${skip.length === 1 ? '' : 's'} ${skip.join(', ')} ${skip.length === 1 ? 'is' : 'are'} filed or dropped already`);
     // w7316: each item dropped is kept as a decline, so a filing of the same idea later is held with these words.
-    for (const n of named.length ? take : open) this.recordDecline({ what: h.items[n - 1].title, from: w.id, words: why, by: owner.displayName, userId: owner.userId, at, via: 'drop' });
+    const droppedNums = named.length ? take : open;
+    const droppedTitles = droppedNums.map((n) => h.items[n - 1].title);
+    for (const n of droppedNums) this.recordDecline({ what: h.items[n - 1].title, from: w.id, words: why, by: owner.displayName, userId: owner.userId, at, via: 'drop' });
     if (!named.length || take.length >= left || (open.length > 0 && open.every((n) => take.includes(n)))) {
       h.dropped = { at, by, note: why };
       this.stamp(w, `${by} dropped its ${left} unfiled handed-up follow-up${left === 1 ? '' : 's'}: "${why}" (w6581)`);
@@ -2268,6 +2273,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     console.log(`ledger: ${HAND_UP_TAG} ${w.id}: ${owner.userId}'s orchestrator dropped ${left - now}; ${now} left (w6581)`);
     if (!now) this.handUpSettled(w);
     if (!now) this.recheckDone(w.id, `${by} dropped its handed-up follow-ups (w6581)`);
+    this.tellFollowUpDropped(w, droppedTitles, by, why);
     if (!now) this.resumeDroppedHandUpWait(w.id, by, why);
     return `${w.id}: dropped ${left - now} handed-up follow-up${left - now === 1 ? '' : 's'} ("${why}")${skip.length ? `; ${skip.join(', ')} filed or dropped already` : ''}; ${now ? `${now} still to file or drop` : 'none left, and its card, if it had one, is gone'} (w6581).`;
   }
@@ -2325,6 +2331,28 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       `If ${w.id} waits on it, call blocked_on with requests ["${filed.id}"] and end your turn: you are resumed when ${filed.id} closes, as done or not. ` +
       `If nothing of yours waits on it, carry on.`;
     if (this.wakeNow(sid, note)) this.stamp(w, `worker ${sid}, mid-turn, is told its follow-up's id ${filed.id} (w6397)`);
+  }
+
+  /**
+   * w10222: mirror of tellFollowUpFiled for drops (w10186's worker e2bada0d was mid-turn when its follow-up was dropped,
+   * so resumeDroppedHandUpWait skipped it and it ended its turn waiting on the dropped follow-up). Never notifies a
+   * finished request or a worker that already said DONE.
+   */
+  private tellFollowUpDropped(w: WorkItem, titles: readonly string[], who: string, reason: string | undefined) {
+    const cur = this.store.work.get(w.id) ?? w;
+    if (!(isOpen(cur) || cur.status === 'stalled')) return;
+    const sid = cur.handedUp?.worker;
+    const s = sid ? this.store.sessions.get(sid) : undefined;
+    if (!sid || !s || cur.done?.[sid] || !onRequest(cur, sid) || !BUSY.includes(s.status)) return;
+    const why = reason?.trim() ? `: "${clip(reason.trim(), 300)}"` : '';
+    const what = titles.length === 1 ? `, "${clip(titles[0], 100)}",` : titles.length > 1 ? ` (${titles.length} items)` : '';
+    const note =
+      `[follow-up dropped] ${cur.id}: the follow-up you handed up${what} was dropped by ${who}${why} (w10222). ` +
+      `Nothing was filed for it, so decide how ${cur.id} goes on without it (carry on, adjust your plan, or say DONE).`;
+    if (this.wakeNow(sid, note, cur.id)) {
+      this.stamp(cur, `worker ${sid}, mid-turn, is told its follow-up was dropped by ${who}${why} (w10222)`);
+      this.store.putWork(cur);
+    }
   }
 
   /**
@@ -9440,7 +9468,22 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    */
   private doneMarkers(s: SessionInfo, text: string, ops?: { workIds: ReadonlySet<string>; by: Requester; tell: (lines: string[]) => void }, mergedOnGreen?: true) {
     const ids = doneIdsIn(text);
-    if (!ids.length) return;
+    if (!ids.length) {
+      const bad = malformedDoneLine(text);
+      if (!bad) return;
+      const open = ops
+        ? [...ops.workIds].map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && (isOpen(w) || w.status === 'stalled'))
+        : this.itemsOf(s.id).filter((w) => isOpen(w) || w.status === 'stalled');
+      if (!open.length) return;
+      const sample = open[0].id;
+      const msg = `your line "${clip(bad, 120)}" looks like a DONE but could not be read: end with \`DONE: ${sample}\` or \`${sample}: DONE\` on its own line (one request per line)`;
+      for (const w of open) {
+        this.stamp(w, `worker ${s.id} wrote an unreadable DONE line ("${clip(bad, 120)}"), refused (w10222)`);
+        this.store.putWork(w);
+      }
+      this.tellRefused(s, [msg], ops?.tell);
+      return;
+    }
     const refused: string[] = [];
     const parts: string[] = [];
     const live: string[] = [];
@@ -9488,8 +9531,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.done = { ...doneOf(w), [s.id]: { at: this.now().toISOString(), report, text: (was ? `${was}\n\n${text}` : text).slice(-DONE_TEXT_CHARS) } };
       this.releaseAfterDone(w);
       if (!ops) this.dropWorkerWaitsOf(w, s.id);
-      // w6397: its follow-up's id, sent mid-turn (tellFollowUpFiled), would resume it after this DONE for nothing (w6401).
-      if (this.d.pendingWake?.(s.id)?.note.startsWith(`[follow-up filed] The follow-up you handed up for ${w.id},`)) this.d.cancelWake?.(s.id);
+      // w6397 / w10222: its follow-up's id or drop notice, sent mid-turn, would resume it after this DONE for nothing (w6401).
+      const pendingNote = this.d.pendingWake?.(s.id)?.note ?? '';
+      if (
+        pendingNote.startsWith(`[follow-up filed] The follow-up you handed up for ${w.id},`) ||
+        pendingNote.startsWith(`[follow-up dropped] ${w.id}:`)
+      ) this.d.cancelWake?.(s.id);
       const others = this.stillOn(w, s.id);
       if (others.length && !ops) this.tellLegsRunOver(w, s.id, others);
       // w8991: the ops worker's DONE closes it only when no worker of it has work left on it.
