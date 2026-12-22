@@ -4,7 +4,6 @@
 // MachineRollout (lothdesktop canary first, with automatic rollback on failure).
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { query as defaultQuery, type Options, type Query } from '@anthropic-ai/claude-agent-sdk';
@@ -41,7 +40,7 @@ export interface ClaudeSmokeOptions {
   model?: string;
   /** Extra environment variables (e.g. `CLAUDE_CODE_OAUTH_TOKEN`). `DISABLE_AUTOUPDATER=1` is always forced. */
   env?: Record<string, string | undefined>;
-  /** Working directory for the smoke session (default: `os.tmpdir()`). */
+  /** Working directory for the smoke session (default: `rootDir`). */
   cwd?: string;
   /** Root directory containing `node_modules/@anthropic-ai/claude-agent-sdk` (defaults to this repo's root). */
   rootDir?: string;
@@ -190,7 +189,7 @@ export async function runClaudeSmoke(opts: ClaudeSmokeOptions = {}): Promise<Cla
       prompt: 'Reply with OK',
       options: {
         model: opts.model ?? CLAUDE_SMOKE_MODEL_DEFAULT,
-        cwd: opts.cwd ?? os.tmpdir(),
+        cwd: opts.cwd ?? rootDir,
         settingSources: [],
         persistSession: false,
         maxTurns: 1,

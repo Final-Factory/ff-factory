@@ -8578,7 +8578,7 @@ export class Daemon {
           claudeExecutable: this.agentClaude(),
           ...(msg.model ? { model: msg.model } : {}),
           ...(msg.token ? { env: { CLAUDE_CODE_OAUTH_TOKEN: msg.token } } : {}),
-          cwd: this.cfg.tempDir ?? os.tmpdir(),
+          ...(this.cfg.tempDir ? { cwd: this.cfg.tempDir } : {}),
           ...(msg.timeoutMs ? { timeoutMs: msg.timeoutMs } : {}),
         }).then(
           (r) => this.send({ type: 'claude_smoke_result', id: msg.id, ...r }),
