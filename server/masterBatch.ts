@@ -359,8 +359,8 @@ export interface MasterBatchDraft {
   source: WorkSource;
   triage: WorkTriage;
   constraints: string;
-  /** Urgent when absent (a red batch blocks master); the hung note is normal (w5415). */
-  priority?: 'normal';
+  /** Urgent when absent; master no-culprit/unbisected/no-results/conflicting-revert fixes are frantic (w10234); the hung note is normal (w5415). */
+  priority?: 'frantic' | 'urgent' | 'normal';
 }
 
 const CONSTRAINTS = 'Do not touch Steam branches or the release lane.';
@@ -434,6 +434,8 @@ export function culpritDraft(a: { repo: string; run: BatchRun; v: BatchVerdict; 
     source: { kind: 'master-batch', untrusted: false, channel: 'master batch', ...(run.url ? { url: run.url } : {}), masterBatch: { run: String(run.id), tip: v.tip, kind: 'culprit', sha: c.sha, ...(c.pr ? { pr: c.pr } : {}), ...branchField(b) } },
     triage: { class: 'regression', reason: `master batch: ${c.tests.length || v.failed} failing tests, culprit ${short(c.sha)}${c.pr ? ` (PR #${c.pr})` : ''}` },
     constraints: CONSTRAINTS,
+    // w10234: when the automatic revert could not be opened on master (e.g. conflict), file frantic so a worker reverts immediately.
+    ...(b === BRANCH && a.revert && !a.revert.ok ? { priority: 'frantic' as const } : {}),
   };
 }
 
@@ -457,6 +459,8 @@ export function noResultsDraft(a: { repo: string; run: BatchRun; v: BatchVerdict
     source: { kind: 'master-batch', untrusted: false, channel: 'master batch', ...(run.url ? { url: run.url } : {}), masterBatch: { run: String(run.id), tip: v.tip, kind: 'no-results', ...branchField(b) } },
     triage: { class: 'regression', reason: `master batch: no results at ${short(v.tip)}` },
     constraints: CONSTRAINTS,
+    // w10234: a red master batch with no culprit (compile error or crash) files a frantic fix.
+    ...(b === BRANCH ? { priority: 'frantic' as const } : {}),
   };
 }
 
@@ -496,6 +500,8 @@ export function unbisectedDraft(a: { repo: string; run: BatchRun; v: BatchVerdic
     source: { kind: 'master-batch', untrusted: false, channel: 'master batch', ...(run.url ? { url: run.url } : {}), masterBatch: { run: String(run.id), tip: v.tip, kind: 'unbisected', ...branchField(b) } },
     triage: { class: 'regression', reason: unconfirmed ? `master batch: ${n} failing tests at ${short(v.tip)}, the confirm run gave no results` : `master batch: ${n} failing tests not traced to a merge at ${short(v.tip)}` },
     constraints: CONSTRAINTS,
+    // w10234: a red master batch with no culprit (unbisected or unresolved) files a frantic fix.
+    ...(b === BRANCH ? { priority: 'frantic' as const } : {}),
   };
 }
 

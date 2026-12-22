@@ -809,14 +809,14 @@ export class BlockerWatch {
    * gate started. Returns true if the branch was updated and merge is deferred for the fast recheck; false to merge now.
    * Throws on a merge conflict so afterRefusal keeps the report and wakes the worker to resolve it.
    */
-  private async checkFreshBeforeMerge(w: WorkItem, g: { ref?: string; head?: string; mergeOnGreen?: { head: string; rechecks?: number } }): Promise<boolean> {
+  private async checkFreshBeforeMerge(w: WorkItem, g: { ref?: string; head?: string; mergeOnGreen?: { head: string; headRef?: string; rechecks?: number } }): Promise<boolean> {
     const m = CI_REF.exec(g.ref ?? '');
     if (!m || !g.mergeOnGreen) return false;
     const c = repoCi(m[1]);
     if (!this.d.freshCheck && (!c?.freshBeforeMerge || this.d.merge)) return false;
     if (this.d.orchestrators.ciQueuePaused?.(m[1])) return false;
-    // w10234: a PR fixing a red trunk (build or test) must merge on its first green run without trunk-merge restarts.
-    if (this.d.orchestrators.isTrunkFixWork?.(w, m[1], Number(m[2]))) return false;
+    // w10234: a PR fixing a red trunk (build, test, or automatic revert) must merge on its first green run without trunk-merge restarts.
+    if (this.d.orchestrators.isTrunkFixWork?.(w, m[1], Number(m[2]), g.mergeOnGreen.headRef)) return false;
     const key = `${w.id} ${g.ref}`;
     const n = Math.max(this.freshRechecks.get(key) ?? 0, g.mergeOnGreen.rechecks ?? 0);
     if (n >= MAX_FRESH_RECHECKS) return false;

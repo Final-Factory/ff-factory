@@ -79,7 +79,7 @@ import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
 import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, holdWaitsFor, numOfRef, ownHoldNote, repoOfRef, holderOf, trunkOf, waitsForTrunk, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
 import { repoCi, type RepoCi } from './repoCi.ts';
-import { FIX_MARK, MASS_MERGE_MAX_MS } from './trunkHold.ts';
+import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, chosenIn, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
@@ -118,6 +118,21 @@ import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDir
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
 import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, WorkFfbox, WorkFfboxDev, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
+
+/** w10234: extract method & module/class needles from Rust (`crate/mod::fn`) or NUnit (`Tests.Ns.Class.Method(...)`) test names. */
+function testNameNeedles(test: string | undefined): { shortName: string; modName: string } {
+  if (!test) return { shortName: '', modName: '' };
+  const clean = test.replace(/\(.*$/, '').trim();
+  if (clean.includes('::')) {
+    const shortName = clean.split('::').pop()?.toLowerCase() ?? '';
+    const modName = clean.split('/').pop()?.split('::')[0]?.toLowerCase() ?? '';
+    return { shortName, modName };
+  }
+  const parts = clean.split('.').filter(Boolean);
+  const shortName = parts.at(-1)?.toLowerCase() ?? '';
+  const modName = parts.length >= 2 ? parts.at(-2)!.toLowerCase() : '';
+  return { shortName, modName };
+}
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
 import { auditExclusions, exclusionMode, exclusionReason, markText, needsUnreasoned, warnLine, type ExclusionFacts, type ExclusionVerdict } from './exclusionAudit.ts';
@@ -6541,6 +6556,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /** w9702: the CI queue's listing for ci_hold (set by the portal once its queue watch exists). */
   ciQueueListing?: () => string;
 
+  /** w10234: open automatic batch-revert PR numbers in `repo` (wired to BatchReverts.pending()). */
+  pendingReverts?: (repo: string) => number[];
+
   /** w9702 / w10234: the open CI waits on pull requests of `repo` the CI queue orders (Blocked requests' ci gates no hold set aside). */
   ciQueueWaits(repo: string): { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string; trunkFix?: boolean; recheck?: boolean }[] {
     const r = repo.toLowerCase();
@@ -6554,7 +6572,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const key = `${g.ref.toLowerCase()}@${(g.head ?? '').toLowerCase()}`;
         if (pr === undefined || seen.has(key)) continue;
         seen.add(key);
-        const trunkFix = this.isTrunkFixWork(w, repo, pr);
+        const trunkFix = this.isTrunkFixWork(w, repo, pr, g.mergeOnGreen?.headRef);
         const recheck = !!g.mergeOnGreen?.recheck;
         out.push({
           request: w.id,
@@ -6572,11 +6590,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
-   * w10234: whether `w` (and optionally its PR `pr` in `repo`) is fixing a broken trunk (red main).
-   * Safe signals: linked to an active trunk-red hold (`fixRequest` / `fixPr` / matching test or file in title),
-   * or a frantic request explicitly marked `[fixes-trunk]`.
+   * w10234: whether `w` (and optionally its PR `pr` / branch `headRef` in `repo`) is fixing a broken trunk (red main / master).
+   * Safe signals: automatic or manual revert branch (`revert-<n>-<head>`), pending BatchReverts PR, linked to an active
+   * trunk-red hold (`fixRequest` / `fixPr` / matching test or file in title), frantic master-batch fix, or frantic `[fixes-trunk]`.
    */
-  isTrunkFixWork(w: WorkItem, repo: string, pr?: number): boolean {
+  isTrunkFixWork(w: WorkItem, repo: string, pr?: number, headRef?: string): boolean {
+    if (isRevertBranch(headRef)) return true;
+    if (pr !== undefined && (this.pendingReverts?.(repo) ?? []).includes(pr)) return true;
     const r = repo.toLowerCase();
     const red = this.allCiHolds().find(({ h }) => !h.cleared && h.kind === 'trunk-red' && h.repo.toLowerCase() === r)?.h;
     if (red?.trunk) {
@@ -6584,13 +6604,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (pr !== undefined && red.trunk.fixPr === pr) return true;
       const title = (w.title ?? '').toLowerCase();
       if (red.trunk.test) {
-        const shortName = red.trunk.test.split('::').pop()?.toLowerCase() ?? '';
-        const modName = red.trunk.test.split('/').pop()?.split('::')[0]?.toLowerCase() ?? '';
+        const { shortName, modName } = testNameNeedles(red.trunk.test);
         if ((shortName.length >= 6 && title.includes(shortName)) || (modName.length >= 6 && title.includes(modName))) return true;
       }
       if (red.trunk.file && title.includes(red.trunk.file.toLowerCase())) return true;
     }
     if (w.priority === 'frantic' && (w.title ?? '').toLowerCase().includes(`[${FIX_MARK}]`)) return true;
+    if (w.priority === 'frantic' && w.source?.kind === 'master-batch' && w.source.masterBatch?.kind !== 'hung' && w.source.masterBatch?.kind !== 'gate-miss') return true;
     return false;
   }
 
@@ -6628,8 +6648,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (cur && !workClosed(cur)) return { id: cur.id, action: 'existing' };
     }
     const repoShort = c.repo.split('/')[1]?.toLowerCase() ?? c.repo.toLowerCase();
-    const needleTest = brk.test?.split('::').pop()?.toLowerCase() ?? '';
-    const needleMod = brk.test?.split('/').pop()?.split('::')[0]?.toLowerCase() ?? '';
+    const { shortName: needleTest, modName: needleMod } = testNameNeedles(brk.test);
     const needleFile = brk.file?.toLowerCase() ?? '';
     const open = [...this.store.work.values()].filter((w) => !workClosed(w));
     const existing = open.find((w) => {
@@ -6665,7 +6684,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       `\nInclude \`[${FIX_MARK}]\` in the PR title (or the \`${FIX_MARK}\` label) so it bypasses the trunk hold and merges on its first green run without pre-merge freshness restarts.`,
       `\nDone when: root cause on ${c.trunk} is fixed without weakening or skipping the test, CI is green, and the PR is merged.`,
     ].filter(Boolean).join('\n');
-    const isFfu = c.repo.toLowerCase() === 'final-factory/ffu';
+    const placed = resolveNeeds({ repo: c.repo, title, brief }, repoSlug(this.d.cfg.repo.url));
     const w: WorkItem = {
       id: `w${++this.store.workSeq}`,
       title,
@@ -6683,7 +6702,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       asks: 0,
       log: [],
       approval: { state: 'approved', by: 'auto', at: now.toISOString() },
-      ...(isFfu ? { needsGameSandbox: false, headless: true } : {}),
+      repo: c.repo,
+      needs: placed.needs,
     };
     this.stamp(w, `auto-filed frantic fix by FF Factory for trunk-red hold ${h.id}`);
     this.store.putWork(w);
@@ -10257,12 +10277,65 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const w = this.store.work.get(id);
     if (!w) return false;
     if (w.log.some((l) => l.includes(a.mark))) return 'already';
+    // w10234: when an automatic revert fails or conflicts, raise the culprit's request to frantic so trunk is unblocked immediately.
+    if (w.priority !== 'frantic') {
+      const old = w.priority;
+      w.priority = 'frantic';
+      this.stamp(w, `raised to frantic from ${old} by FF Factory (batch revert failed)`);
+    }
     if (w.status !== 'blocked' || !w.blocked) return this.tellPostMergeRevert(id, a, 'FF Factory (batch revert)');
     w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: 'FF Factory (batch revert)', text: a.text.slice(0, 2000) }].slice(-20);
     this.stamp(w, a.line);
     this.store.putWork(w);
     this.unblock(id, a.text);
     return 'unblocked';
+  }
+
+  /**
+   * w10234: when an automatic batch revert conflicts or cannot merge and no open culprit request takes it, file a frantic
+   * fix request with the right repo and slot kind (`game` for FF1, `agent` for FFU) so a worker reverts by hand immediately.
+   */
+  fileRevertConflictFix(p: { repo: string; culprit: number; revert: number; url: string; by: string }, what: string): string | undefined {
+    const key = `batch-revert-failed:${p.repo.toLowerCase()}#${p.culprit}`;
+    const open = [...this.store.work.values()].find((w) => !workClosed(w) && w.keys.includes(key));
+    if (open) return open.id;
+    const now = this.now();
+    const by = asRequester(this.d.identity.systemPayer());
+    const repoShort = p.repo.split('/')[1] ?? p.repo;
+    const title = clip(`${repoShort}: revert PR #${p.culprit} (automatic revert #${p.revert} failed) [${FIX_MARK}]`, 120);
+    const brief = [
+      `Repo ${p.repo} (auto-filed frantic fix by FF Factory after automatic revert PR #${p.revert} failed).`,
+      '',
+      `FF Factory's automatic revert of PR #${p.culprit}, PR #${p.revert} (${p.url}), which ${p.by} named as the culprit, ${what}`,
+      '',
+      `No open culprit request was available to revert it by hand. Revert PR #${p.culprit} now: resolve conflicts on PR #${p.revert} (or close it and open a clean \`revert-${p.culprit}\` branch from the trunk) and merge it on green CI.`,
+      `Include \`[${FIX_MARK}]\` in the PR title so it goes first in the CI queue and merges on its first green run.`,
+    ].join('\n');
+    const placed = resolveNeeds({ repo: p.repo, title, brief }, repoSlug(this.d.cfg.repo.url));
+    const w: WorkItem = {
+      id: `w${++this.store.workSeq}`,
+      title,
+      brief: clip(brief, 8000),
+      priority: 'frantic',
+      keys: [key, `pr:${p.repo.toLowerCase()}#${p.culprit}`],
+      requestedBy: by,
+      requesters: [by],
+      humanAsked: false,
+      status: 'new',
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      sessionIds: [],
+      overlaps: [],
+      asks: 0,
+      log: [],
+      approval: { state: 'approved', by: 'auto', at: now.toISOString() },
+      repo: p.repo,
+      needs: placed.needs,
+    };
+    this.stamp(w, `auto-filed frantic fix by FF Factory: revert PR #${p.revert} of #${p.culprit} failed (${clip(what, 140)})`);
+    this.store.putWork(w);
+    this.dispatchOrGather(w, 'work_request', by, `[batch revert] Auto-filed frantic fix ${w.id} "${w.title}": revert #${p.revert} of #${p.culprit} ${what} Start it immediately.`);
+    return w.id;
   }
 
   /**

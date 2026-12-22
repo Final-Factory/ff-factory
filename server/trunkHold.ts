@@ -186,13 +186,19 @@ export function addToBreak(b: TrunkBreak, f: Pick<BuildFailure, 'key' | 'run' | 
   return true;
 }
 
-/** Whether a pull request is the trunk's fix and runs through a trunk-red hold: it changes the broken file, is its fix request/PR, or is marked. */
+/** w10234: whether a branch name is an automatic or manual revert branch (`revert-<n>-<head>` or `revert-<n>`). */
+export function isRevertBranch(branch: string | undefined): boolean {
+  return !!branch && /^revert-\d+(?:-|$)/i.test(branch.trim());
+}
+
+/** Whether a pull request is the trunk's fix and runs through a trunk-red hold: it changes the broken file, is its fix request/PR, is a revert branch, or is marked. */
 export function isFix(
   b: Pick<TrunkBreak, 'file' | 'fixRequest' | 'fixPr'>,
-  pr: { number?: number; request?: string; files?: readonly string[]; labels?: readonly string[]; title?: string },
+  pr: { number?: number; request?: string; branch?: string; files?: readonly string[]; labels?: readonly string[]; title?: string },
 ): boolean {
   if (b.fixRequest && pr.request && pr.request === b.fixRequest) return true;
   if (b.fixPr && pr.number && pr.number === b.fixPr) return true;
+  if (isRevertBranch(pr.branch)) return true;
   if (b.file && (pr.files ?? []).some((f) => f.replace(/\\/g, '/') === b.file)) return true;
   if ((pr.labels ?? []).some((l) => l.toLowerCase() === FIX_MARK)) return true;
   return (pr.title ?? '').toLowerCase().includes(`[${FIX_MARK}]`);

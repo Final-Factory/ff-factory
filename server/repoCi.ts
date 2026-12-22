@@ -194,12 +194,18 @@ export async function dispatch(gh: Runner, c: RepoCi, workflow: string, ref: str
   if (r.code !== 0) throw new Error(`dispatch ${workflow} on ${ref}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
 }
 
-/** The files a pull request changes, its labels and title (for a fix's bypass). */
-export async function prFacts(gh: Runner, c: RepoCi, pr: number): Promise<{ files: string[]; labels: string[]; title: string; head?: string }> {
-  const r = await gh('gh', ['pr', 'view', String(pr), '-R', c.repo, '--json', 'files,labels,title,headRefOid']);
+/** The files a pull request changes, its labels, title and branch (for a fix's bypass). */
+export async function prFacts(gh: Runner, c: RepoCi, pr: number): Promise<{ files: string[]; labels: string[]; title: string; head?: string; branch?: string }> {
+  const r = await gh('gh', ['pr', 'view', String(pr), '-R', c.repo, '--json', 'files,labels,title,headRefOid,headRefName']);
   if (r.code !== 0) throw new Error(`gh pr view ${pr}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
-  const j = JSON.parse(r.stdout) as { files?: { path: string }[]; labels?: { name: string }[]; title?: string; headRefOid?: string };
-  return { files: (j.files ?? []).map((f) => f.path), labels: (j.labels ?? []).map((l) => l.name), title: j.title ?? '', ...(j.headRefOid ? { head: j.headRefOid } : {}) };
+  const j = JSON.parse(r.stdout) as { files?: { path: string }[]; labels?: { name: string }[]; title?: string; headRefOid?: string; headRefName?: string };
+  return {
+    files: (j.files ?? []).map((f) => f.path),
+    labels: (j.labels ?? []).map((l) => l.name),
+    title: j.title ?? '',
+    ...(j.headRefOid ? { head: j.headRefOid } : {}),
+    ...(j.headRefName ? { branch: j.headRefName } : {}),
+  };
 }
 
 /** The files changed between two commits (`base...head`; GitHub lists at most 300). */
