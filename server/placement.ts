@@ -742,14 +742,48 @@ export function ffuLoadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' |
 export const loadText = (p: Computer) => `${p.id} ${loadOf(p)}% (CPU ${p.cpuPct !== undefined ? `${p.cpuPct}%` : 'unknown'}, ${p.midTurn} of ${effectiveAgentCap(p)} agents mid-turn${p.ciBusy ? `, ${p.ciBusy} CI job${p.ciBusy === 1 ? '' : 's'}` : ''})`;
 
 /**
- * Pick the least-loaded computer among `cs` (already ordered by placement.prefer): lowest load, breaking ties by fewer
- * midTurn agents, then placement.prefer order (w10073).
+ * Load margin (%) within which game-work placement prefers a computer that already has a warm idle Unity editor
+ * (`idleEditors > 0`) over a slightly less-loaded cold computer (w10073), saving 2-5 min of Unity cold startup.
  */
-function pickLeastLoaded(cs: readonly Computer[], loadFn: (p: Computer) => number = loadOf): Computer {
-  let best = cs[0]!;
+export const WARM_EDITOR_MARGIN_PCT = 10;
+
+/**
+ * Pick a free game sandbox on a computer (w10073): prefers a free sandbox whose Unity editor is already warm
+ * (`running` or `starting`) over a cold sandbox, avoiding unnecessary cold starts and leaving fewer idle editors.
+ */
+export function pickFreeGameSandbox<T extends { unity: { state: string } }>(sandboxes: readonly T[], isFree: (sb: T) => boolean): T | undefined {
+  let fallback: T | undefined;
+  for (const sb of sandboxes) {
+    if (!isFree(sb)) continue;
+    if (sb.unity.state === 'running' || sb.unity.state === 'starting') return sb;
+    fallback ??= sb;
+  }
+  return fallback;
+}
+
+/**
+ * Pick the least-loaded computer among `cs` (already ordered by placement.prefer): lowest load, breaking ties by fewer
+ * midTurn agents, then placement.prefer order (w10073). When `preferWarmGame` is true (game work), prefers computers
+ * with an existing free sandbox (`freeSandboxes > 0`) over cold sandbox creation, and within `WARM_EDITOR_MARGIN_PCT`
+ * of the lowest load prefers a computer with a warm idle Unity editor (`idleEditors > 0`).
+ */
+function pickLeastLoaded(cs: readonly Computer[], loadFn: (p: Computer) => number = loadOf, preferWarmGame = false): Computer {
+  let pool: readonly Computer[] = cs;
+  if (preferWarmGame) {
+    const withFree = pool.filter((c) => c.freeSandboxes > 0);
+    if (withFree.length) pool = withFree;
+    let minLoad = Infinity;
+    for (const c of pool) {
+      const l = loadFn(c);
+      if (l < minLoad) minLoad = l;
+    }
+    const warm = pool.filter((c) => (c.idleEditors ?? 0) > 0 && loadFn(c) <= minLoad + WARM_EDITOR_MARGIN_PCT);
+    if (warm.length) pool = warm;
+  }
+  let best = pool[0]!;
   let bestLoad = loadFn(best);
-  for (let i = 1; i < cs.length; i++) {
-    const c = cs[i]!;
+  for (let i = 1; i < pool.length; i++) {
+    const c = pool[i]!;
     const l = loadFn(c);
     if (l < bestLoad || (l === bestLoad && c.midTurn < best.midTurn)) {
       best = c;
@@ -867,7 +901,7 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
   const order = prefer.length ? ` (${prefer.join(' > ')})` : '';
   const underPreferred = preferred.filter(under);
   if (underPreferred.length) {
-    const chosen = pickLeastLoaded(underPreferred, load);
+    const chosen = pickLeastLoaded(underPreferred, load, kind === 'game');
     const idx = preferred.indexOf(chosen);
     const past = preferred.slice(0, idx);
     const allPastOver = past.length > 0 && past.every((p) => !under(p));
@@ -879,7 +913,9 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
           : `least loaded in placement.prefer${order}, under ${spill}% load (w10073)`;
     return { pick: chosen, why: `${why}${loads}${tail}` };
   }
-  const light = overflow.filter(under);
+  const lightAll = overflow.filter(under);
+  const lightWithFree = kind === 'game' ? lightAll.filter((p) => p.freeSandboxes > 0) : [];
+  const light = lightWithFree.length ? lightWithFree : lightAll;
   if (light.length) {
     const s = spread(light, last, kind);
     const head = preferred.length ? `every computer in placement.prefer with room is at ${spill}% load or more (${preferred.map((p) => p.id).join(', ')}), so the overflow under ${spill}% (w2054, placement.spillAtPercent)` : `none in placement.prefer has room; the overflow under ${spill}% load first (w2054)`;
@@ -887,7 +923,7 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
   }
   const full = tiers ? `every computer with room is at ${spill}% load or more, so ${preferred.length ? 'least loaded in placement.prefer up to capacity (w10073)' : 'the overflow spread by room (w2054)'}: ` : '';
   if (preferred.length) {
-    const chosen = tiers ? pickLeastLoaded(preferred, load) : preferred[0]!;
+    const chosen = tiers ? pickLeastLoaded(preferred, load, kind === 'game') : preferred[0]!;
     return { pick: chosen, why: `${full}${chosen === preferred[0] ? `first with room in placement.prefer${order}` : `least loaded in placement.prefer${order}`}${loads}${tail}` };
   }
   if (usable.length) {
