@@ -52,6 +52,7 @@ import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './
 import type { AttachmentStore } from './attachments.ts';
 import type { BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
+import { ffuSlotFreeOf, ffuSlotsFullOf } from '../shared/capacity.ts';
 import { pageStats } from './ffuSlotsView.ts';
 import type { StaleContext } from './staleOutput.ts';
 import { checkStringMap, readJsonDurable, writeJsonDurable } from './durable.ts';
@@ -3108,6 +3109,8 @@ export class MachineManager {
   onOnline?: (machineId: string) => void;
   /** w4468: a person's game there ended, so its play hold lifted: Queued work may be placed there again. */
   onPlayEnded?: (machineId: string) => void;
+  /** w10073: an ffu build slot (or disk admission) freed on a previously full computer: Queued FFU work may start. */
+  onFfuSlotFreed?: (machineId: string) => void;
   private readonly liveWss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024, perMessageDeflate: false });
 
   /** The token check of an upgrade from a daemon (lockout, dry run); the socket is answered when it fails. */
@@ -3955,9 +3958,11 @@ export class MachineManager {
         const stats: MachineStats = { ...msg.stats, ...(msg.unity ? { unity: msg.unity } : {}), ...(msg.benchLock ? { benchLock: msg.benchLock } : {}), ...(msg.benchQueue ? { benchQueue: msg.benchQueue } : {}), ...(msg.bench ? { bench: msg.bench } : {}), ...(msg.personPlay ? { personPlay: msg.personPlay } : {}), ...(msg.playerCache ? { playerCache: msg.playerCache } : {}), ...(msg.ffuSlots ? { ffuSlots: msg.ffuSlots } : {}), at: new Date().toISOString() };
         // w1894: a person's game starting or ending there is logged once (portal_logs shows it)
         const was = this.stats.get(id)?.personPlay;
+        const wasFfuFull = !!ffuSlotsFullOf(this.stats.get(id)?.ffuSlots);
         if (!!was !== !!msg.personPlay) console.log(`machine ${id}: ${msg.personPlay ? `${msg.personPlay.who} is playing Final Factory there (pid ${(msg.personPlay.pids ?? []).join(', ')}): held, its agents yield (w1894)` : `the person's game there ended and its grace passed: it takes work again (w1894)`}`);
         this.stats.set(id, stats);
         if (was && !msg.personPlay) this.onPlayEnded?.(id);
+        if (wasFfuFull && ffuSlotFreeOf(msg.ffuSlots)) this.onFfuSlotFreed?.(id);
         if (msg.bench) noteBench(this.playerSeen.get(id) ?? this.playerSeen.set(id, new Map()).get(id)!, msg.bench, Date.now());
         this.noteCpu(id, msg.stats.loadPct);
         if (this.occupancyFromBeats) this.occupancy.note(id, msg.projects, Date.now());
