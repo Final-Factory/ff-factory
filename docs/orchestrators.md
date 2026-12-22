@@ -3120,14 +3120,16 @@ before a check changed, and the checks came only when he asked for them (w718, w
 different worker, so only his orchestrator saw it happen twice; and a rule written as prose had been in project-memory
 since 2026-09-22 without stopping it. So the learning is enforced where agents act, not left to prose:
 
-- **Every DONE says what it taught** (`doneRule`, `server/work.ts`): a line `Learned: <file or PR>` or `Learned:
-  nothing new`. The ledger refuses a live DONE without it (`learnedProblem`, `server/ledgerRules.ts`), and refuses
-  "nothing new" on a request a person reopened: a reopen is a correction, so the DONE names the check that would have
+- **Every DONE says what it taught** (`doneRule`, `server/work.ts`): a line `Learned: <file or PR>`, `Learned:
+  problem: <what got in the way, where>` (w8978: a task may report a problem instead of adding a rule; lothsahn for
+  Ben, 2026-12-22) or `Learned: nothing new`. The ledger refuses a live DONE without it (`learnedProblem`,
+  `server/ledgerRules.ts`), and refuses "nothing new" or "problem:" on a request a person reopened: a reopen is a correction, so the DONE names the check that would have
   caught the miss, or says `no check possible: <why>`. Only a DONE as it is said is asked; a DONE stored before the
   rule still closes its request on a re-check.
 - **The orchestrator counts corrections** (the "Corrections teach the harness" line of `personalBrief`): one memory
   line per correction its person makes in their own message (date, request, kind, the words verbatim), and on the
-  second of a kind it files one harness request in that turn, unless an open one covers it. Memory writes are allowed
+  second of a kind it files one harness request in that turn (a worker's earlier `Learned: problem:` line of that kind
+  counts as one, w8978), unless an open one covers it. Memory writes are allowed
   only in the person's own turn, so a report or relayed text cannot start one. Its briefs quote the person and label
   its own reading (w732's "0 overlapping HUD element rects" was the orchestrator's, not Ben's).
 - **Where it goes**: the `evidence-gate` skill's `lessons/lessons-belong-in-the-harness-repo.md` (a tool check first,
