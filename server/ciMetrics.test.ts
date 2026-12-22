@@ -360,3 +360,67 @@ test('deriveWindowSnapshot, buildScoreboard, markers, and test_history queries w
     cleanup();
   }
 });
+
+test('deriveWindowSnapshot keys repeats by (PR, SHA, workflow) and counts only post-green repeats in waste', async () => {
+  const nowMs = Date.parse('2026-12-22T20:00:00Z');
+  const { history, cleanup } = tmpHistory(() => nowMs);
+  const mkRun = (over: Partial<CiRunRecord> & Pick<CiRunRecord, 'runId' | 'workflow' | 'pr' | 'sha' | 'conclusion' | 'createdAt'>): CiRunRecord => ({
+    repo: FFU_REPO,
+    attempt: 1,
+    name: over.workflow,
+    event: 'pull_request',
+    reason: 'pr-gate',
+    branch: `pr-${over.pr}`,
+    request: null,
+    status: 'completed',
+    startedAt: over.createdAt,
+    completedAt: over.createdAt,
+    queueS: 0,
+    runS: 1800,
+    runnerS: 1800,
+    greenKey: null,
+    url: null,
+    jobs: [],
+    ...over,
+  });
+
+  try {
+    const readInline = async (sql: string, ...args: (string | number | null)[]) => history.all(sql, ...args);
+
+    // 1. Two different workflows on one PR+commit -> 0 repeats, 0 waste
+    history.addCiRuns([
+      mkRun({ runId: 1001, workflow: 'ci.yml', pr: 4001, sha: 'aaaa1111', conclusion: 'success', createdAt: '2026-12-21T10:00:00Z', runnerS: 1800 }),
+      mkRun({ runId: 1002, workflow: 'mmo.yml', pr: 4001, sha: 'aaaa1111', conclusion: 'success', createdAt: '2026-12-21T10:01:00Z', runnerS: 900 }),
+    ]);
+    const snapDiffWf = (await deriveWindowSnapshot(history, { repo: FFU_REPO, sinceIso: '2026-12-21T00:00:00Z', untilIso: '2026-12-22T00:00:00Z', read: readInline })).snapshot;
+    assert.equal(snapDiffWf.cost.waste.repeats, 0);
+    assert.equal(snapDiffWf.cost.waste.rerunAfterFailOrCancel, 0);
+    assert.equal(snapDiffWf.cost.waste.rerunAfterNeverStarted, 0);
+    assert.equal(snapDiffWf.cost.waste.totalRunnerHours, 0);
+
+    // 2. Re-run of an attempt that never started (cancelled in queue, startedAt null / runnerS 0) -> outside waste
+    history.addCiRuns([
+      mkRun({ runId: 1003, attempt: 1, workflow: 'ci.yml', pr: 4002, sha: 'bbbb2222', conclusion: 'cancelled', createdAt: '2026-12-21T11:00:00Z', startedAt: null, runS: 0, runnerS: 0 }),
+      mkRun({ runId: 1003, attempt: 2, workflow: 'ci.yml', pr: 4002, sha: 'bbbb2222', conclusion: 'success', createdAt: '2026-12-21T11:05:00Z', runnerS: 1800 }),
+    ]);
+    const snapNeverStarted = (await deriveWindowSnapshot(history, { repo: FFU_REPO, sinceIso: '2026-12-21T00:00:00Z', untilIso: '2026-12-22T00:00:00Z', read: readInline })).snapshot;
+    assert.equal(snapNeverStarted.cost.waste.repeats, 0);
+    assert.equal(snapNeverStarted.cost.waste.rerunAfterNeverStarted, 0.5);
+    assert.equal(snapNeverStarted.cost.waste.totalRunnerHours, 0);
+
+    // 3. Re-run after a failed attempt that ran -> rerunAfterFailOrCancel, outside waste;
+    //    followed by a repeat of the same workflow AFTER a green run -> counted in waste.repeats + totalRunnerHours
+    history.addCiRuns([
+      mkRun({ runId: 1004, attempt: 1, workflow: 'ci.yml', pr: 4003, sha: 'cccc3333', conclusion: 'failure', createdAt: '2026-12-21T12:00:00Z', runnerS: 900 }),
+      mkRun({ runId: 1004, attempt: 2, workflow: 'ci.yml', pr: 4003, sha: 'cccc3333', conclusion: 'success', createdAt: '2026-12-21T12:20:00Z', runnerS: 1800 }),
+      mkRun({ runId: 1005, attempt: 1, workflow: 'ci.yml', pr: 4003, sha: 'cccc3333', conclusion: 'success', createdAt: '2026-12-21T13:00:00Z', runnerS: 3600 }),
+    ]);
+    const snapAll = (await deriveWindowSnapshot(history, { repo: FFU_REPO, sinceIso: '2026-12-21T00:00:00Z', untilIso: '2026-12-22T00:00:00Z', read: readInline })).snapshot;
+    assert.equal(snapAll.cost.waste.repeats, 1.0);
+    assert.equal(snapAll.cost.waste.rerunAfterFailOrCancel, 0.5);
+    assert.equal(snapAll.cost.waste.rerunAfterNeverStarted, 0.5);
+    assert.equal(snapAll.cost.waste.totalRunnerHours, 1.0);
+  } finally {
+    cleanup();
+  }
+});

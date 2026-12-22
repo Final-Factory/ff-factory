@@ -363,12 +363,13 @@ export async function deriveWindowSnapshot(
   );
   const mergedPrs = prRows.length;
 
-  // 3. All CI runs in window
+  // 3. All CI runs in window (chronological so repeat/rerun classification sees prior attempts in order)
   const runRows = await read(
-    `SELECT run_id, attempt, reason, pr, sha, conclusion, created_at, started_at, completed_at,
+    `SELECT run_id, attempt, workflow, reason, pr, sha, conclusion, created_at, started_at, completed_at,
             coalesce(queue_s, 0) AS queue_s, coalesce(run_s, 0) AS run_s, coalesce(runner_s, 0) AS runner_s
        FROM ci_runs
-      WHERE repo = ? AND created_at >= ? AND created_at < ?`,
+      WHERE repo = ? AND created_at >= ? AND created_at < ?
+      ORDER BY created_at ASC, run_id ASC, attempt ASC`,
     repo,
     sinceIso,
     untilIso,
@@ -378,12 +379,16 @@ export async function deriveWindowSnapshot(
   const byReason: Record<string, { runs: number; runnerHours: number }> = {};
   let cancelledS = 0;
   let repeatsS = 0;
-  const seenPrSha = new Map<string, number>();
+  let rerunAfterFailOrCancelS = 0;
+  let rerunAfterNeverStartedS = 0;
+  const seenPrShaWf = new Map<string, { hadGreen: boolean; lastStartedAt: string | null; lastRunnerS: number }>();
 
   for (const r of runRows) {
     const rs = Number(r.runner_s ?? 0);
     const reason = String(r.reason ?? 'other');
     const conc = String(r.conclusion ?? '');
+    const wf = String(r.workflow ?? '');
+    const startedAt = (r.started_at as string | null) ?? null;
     totalRunnerS += rs;
     const entry = byReason[reason] ?? { runs: 0, runnerHours: 0 };
     entry.runs++;
@@ -394,10 +399,29 @@ export async function deriveWindowSnapshot(
     const pr = r.pr === null ? null : Number(r.pr);
     const sha = r.sha as string | null;
     if (pr && sha && (reason === 'pr-gate' || reason === 'recheck')) {
-      const k = `${pr}:${sha}`;
-      const prev = seenPrSha.get(k) ?? 0;
-      if (prev > 0 || Number(r.attempt ?? 1) > 1) repeatsS += rs;
-      seenPrSha.set(k, prev + 1);
+      const k = `${pr}:${sha}:${wf}`;
+      const prev = seenPrShaWf.get(k);
+      const attempt = Number(r.attempt ?? 1);
+      if (prev) {
+        if (prev.hadGreen) {
+          // (a) Same workflow run again after a green run of the same commit = waste
+          repeatsS += rs;
+        } else if (!prev.lastStartedAt || prev.lastRunnerS <= 0) {
+          // (c) Re-run of an attempt that never started on a runner (shown apart, outside waste)
+          rerunAfterNeverStartedS += rs;
+        } else {
+          // (b) Re-run after a failed or cancelled attempt that ran (shown apart, outside waste)
+          rerunAfterFailOrCancelS += rs;
+        }
+      } else if (attempt > 1) {
+        // Prior attempt not in window/DB (e.g. backfill of a re-run): keep outside waste
+        rerunAfterFailOrCancelS += rs;
+      }
+      seenPrShaWf.set(k, {
+        hadGreen: (prev?.hadGreen ?? false) || conc === 'success',
+        lastStartedAt: startedAt,
+        lastRunnerS: rs,
+      });
     }
   }
 
@@ -634,6 +658,8 @@ export async function deriveWindowSnapshot(
   const runnerHoursPerMergedPr = mergedPrs > 0 ? round2(totalRunnerHours / mergedPrs) : null;
   const wasteCancelled = round2(cancelledS / 3600);
   const wasteRepeats = round2(repeatsS / 3600);
+  const rerunAfterFailOrCancel = round2(rerunAfterFailOrCancelS / 3600);
+  const rerunAfterNeverStarted = round2(rerunAfterNeverStartedS / 3600);
   const wasteBrokenMain = round2(brokenMainFailsS / 3600);
   const wasteFlaky = round2(flakyRerunsS / 3600);
   const wasteTotal = round2(wasteCancelled + wasteRepeats + wasteBrokenMain + wasteFlaky + redMainRunnerHours);
@@ -647,7 +673,7 @@ export async function deriveWindowSnapshot(
     }
   }
   if (wasteCancelled > 0) topCauses.push({ kind: 'waste', name: 'cancelled runs (runner time lost)', runnerHours: wasteCancelled, sharePct: pctOfTotal(wasteCancelled), count: 0 });
-  if (wasteRepeats > 0) topCauses.push({ kind: 'waste', name: 'repeat runs on same PR+SHA', runnerHours: wasteRepeats, sharePct: pctOfTotal(wasteRepeats), count: 0 });
+  if (wasteRepeats > 0) topCauses.push({ kind: 'waste', name: 'repeat runs after green (same PR+SHA+workflow)', runnerHours: wasteRepeats, sharePct: pctOfTotal(wasteRepeats), count: 0 });
   if (wasteFlaky > 0) topCauses.push({ kind: 'waste', name: 'flaky PR reruns (all-fp)', runnerHours: wasteFlaky, sharePct: pctOfTotal(wasteFlaky), count: 0 });
   if (wasteBrokenMain > 0) topCauses.push({ kind: 'waste', name: 'PR failures on already-broken main', runnerHours: wasteBrokenMain, sharePct: pctOfTotal(wasteBrokenMain), count: 0 });
   for (const [cat, v] of Object.entries(byStepCategory)) {
@@ -704,6 +730,8 @@ export async function deriveWindowSnapshot(
           brokenMainFails: wasteBrokenMain,
           flakyReruns: wasteFlaky,
           redMain: redMainRunnerHours,
+          rerunAfterFailOrCancel,
+          rerunAfterNeverStarted,
         },
         greenCache: { hits: greenHits, misses: greenMisses, hitPct: greenCacheHitPct },
       },
@@ -888,6 +916,11 @@ export function formatScoreboardText(s: CiScoreboardReply): string {
   lines.push('cause | runner_h | share_pct | count');
   for (const c of s.prev7d.topCausesByCost.slice(0, 8)) {
     lines.push(`${c.name} | ${c.runnerHours.toFixed(2)} | ${c.sharePct.toFixed(1)}% | ${c.count || ''}`);
+  }
+  const nwFail = s.prev7d.cost.waste.rerunAfterFailOrCancel;
+  const nwNever = s.prev7d.cost.waste.rerunAfterNeverStarted;
+  if (nwFail > 0 || nwNever > 0) {
+    lines.push(`Non-waste reruns (prev 7d, excluded from waste): after fail/cancel ${nwFail.toFixed(2)} rh | after never-started ${nwNever.toFixed(2)} rh`);
   }
   lines.push('');
   lines.push(

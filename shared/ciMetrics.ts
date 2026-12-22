@@ -249,10 +249,15 @@ export interface CiWindowSnapshot {
     waste: {
       totalRunnerHours: number;
       cancelled: number;
+      /** Same workflow run again after a green run of the same (PR, SHA) — counted in totalRunnerHours. */
       repeats: number;
       brokenMainFails: number;
       flakyReruns: number;
       redMain: number;
+      /** Re-runs of the same (PR, SHA, workflow) after a failed or cancelled attempt (shown apart, excluded from waste). */
+      rerunAfterFailOrCancel: number;
+      /** Re-runs of an attempt that never started on a runner (shown apart, excluded from waste). */
+      rerunAfterNeverStarted: number;
     };
     greenCache: { hits: number; misses: number; hitPct: number | null };
   };
