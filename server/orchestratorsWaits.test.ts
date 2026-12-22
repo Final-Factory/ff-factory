@@ -2146,3 +2146,46 @@ test('w9238 (w9675): follow-up turn ending with a status line never overwrites a
   assert.equal(afterRecord.asks?.length, 3, 'all 3 structured questions and options stay intact');
   assert.equal(heard(loth.id, '[needs you]').length, 1, 'no second bogus [needs you] sent');
 });
+
+test("w10073: report-wait notices skip a running worker and batch multiple waiters into one message in retellReportWaits", async (t) => {
+  const { store, sessions, agents, o, dispatcher, call } = await setupOnMachine(t);
+  agentsRoom(agents, ['pc']);
+  putRequests(store, [{ id: 'w1', by: BEN }, { id: 'w2', by: BEN }, { id: 'w3', by: BEN }, { id: 'w4', by: BEN }]);
+  const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Review stills', title: 'w1: review', work_id: 'w1' });
+  assert.equal(started.isError, false, started.text);
+  const id = /Started agent (\w+)/.exec(started.text)![1];
+  await firstTurn(store.sessions.get(id)!);
+
+  // Simulate w1's worker being mid-turn (status === 'running') when 3 requests block on its report (like w10136 / 2d7d4d24).
+  store.putSession({ ...store.sessions.get(id)!, status: 'running' });
+  const sent: string[] = [];
+  const origSend = sessions.send.bind(sessions);
+  sessions.send = ((sid: string, text: string, ...rest: unknown[]) => {
+    if (sid === id) sent.push(text);
+    return origSend(sid, text, ...(rest as [never]));
+  }) as typeof sessions.send;
+
+  for (const wid of ['w2', 'w3', 'w4']) {
+    const r = await call(dispatcher().info, 'decide_work', {
+      id: wid,
+      action: 'block',
+      note: 'Waiting on w1 review.',
+      blocker: { kind: 'request', ref: 'w1', on: 'report', what: 'w1 review naming GO vs FLAGGED' },
+    });
+    assert.equal(r.isError, false, r.text);
+  }
+  assert.equal(sent.length, 0, 'no messages queued onto a running worker (avoids post-DONE wake storm)');
+
+  // Now the worker finishes its turn still open (idle) -> retellReportWaits sends ONE batched message for all 3 waiters.
+  store.putSession({ ...store.sessions.get(id)!, status: 'idle' });
+  const did = o.retellReportWaits();
+  assert.equal(did.length, 3, 'all 3 waiters recorded as told');
+  assert.equal(sent.length, 1, 'exactly ONE batched message sent instead of 3 separate turns');
+  assert.match(sent[0]!, /3 requests are blocked/);
+  assert.match(sent[0]!, /- w2 \(/);
+  assert.match(sent[0]!, /- w3 \(/);
+  assert.match(sent[0]!, /- w4 \(/);
+  // Calling retellReportWaits again sends nothing (all 3 already told).
+  assert.equal(o.retellReportWaits().length, 0);
+  assert.equal(sent.length, 1);
+});

@@ -5209,7 +5209,10 @@ ${note}`, 'orchestrator', undefined, { requestedBy: asRequester(by) });
       if (!on.length) this.noteNobodyToTell(x, waiter, g);
       for (const sid of on) {
         const s = this.store.sessions.get(sid);
-        if (!s || s.kind !== 'worker' || s.status === 'error' || s.waitingOn || !servedBy(sid, all).has(x.id) || out.includes(sid) || told.has(sid)) continue;
+        // w10073: never queue report-wait notices onto a worker currently mid-turn (status === 'running'): if that turn
+        // finishes with DONE, every waiter unblocks from the finished report without waking the worker again (w10136's
+        // 2d7d4d24 was woken ~30 times after DONE). If the turn ends still-open, retellReportWaits batches them into one turn.
+        if (!s || s.kind !== 'worker' || s.status === 'error' || s.status === 'running' || s.waitingOn || !servedBy(sid, all).has(x.id) || out.includes(sid) || told.has(sid)) continue;
         try {
           this.sessions.send(sid, `[about ${x.id} "${clip(x.title, 80)}"]
 ${waiter.id} ("${clip(waiter.title, 80)}") is blocked until a report of yours on ${x.id} carries: ${g.what}.
@@ -5249,13 +5252,62 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * each look. Returns the waiting requests and whom it told.
    */
   retellReportWaits(): [string, string][] {
+    const all = [...this.store.work.values()];
     const did: [string, string][] = [];
-    for (const w of [...this.store.work.values()]) {
+    // w10073: batch multiple blocked requests waiting on the same (x.id, worker) into a single message so the worker
+    // handles all of them in one turn instead of waking once per blocked request.
+    const groups = new Map<string, { x: WorkItem; sid: string; items: { waiter: WorkItem; gate: WorkBlocker }[] }>();
+    for (const w of all) {
       if (w.status !== 'blocked') continue;
       const gates = gatesOf(w).filter((g) => g.kind === 'request' && g.on === 'report' && !!g.ref);
-      if (!gates.length) continue;
-      const told = this.tellReportWaited(w, gates);
-      if (told.length) did.push([w.id, `told ${told.join(', ')} to mark its result "For ${w.id}:" (w3289)`]);
+      for (const g of gates) {
+        const x = this.store.work.get(g.ref!.toLowerCase());
+        if (!x || !isOpen(x)) continue;
+        const told = toldOf(g, x, w.id);
+        const still = this.stillOn(x);
+        const live = still.filter((sid) => this.store.sessions.get(sid)?.status !== 'stopped');
+        const on = live.length ? live : newestFirst(x).filter((sid) => still.includes(sid)).slice(0, 1);
+        if (!on.length) {
+          this.noteNobodyToTell(x, w, g);
+          continue;
+        }
+        for (const sid of on) {
+          const s = this.store.sessions.get(sid);
+          if (!s || s.kind !== 'worker' || s.status === 'error' || s.status === 'running' || s.waitingOn || !servedBy(sid, all).has(x.id) || told.has(sid)) continue;
+          const key = `${x.id}\0${sid}`;
+          let grp = groups.get(key);
+          if (!grp) {
+            grp = { x, sid, items: [] };
+            groups.set(key, grp);
+          }
+          if (!grp.items.some((it) => it.waiter.id === w.id && it.gate === g)) grp.items.push({ waiter: w, gate: g });
+        }
+      }
+    }
+    for (const { x, sid, items } of groups.values()) {
+      if (items.length === 1) {
+        const { waiter, gate } = items[0]!;
+        const told = this.tellReportWaited(waiter, [gate]);
+        if (told.length) did.push([waiter.id, `told ${told.join(', ')} to mark its result "For ${waiter.id}:" (w3289)`]);
+        continue;
+      }
+      const list = items.map(({ waiter, gate }) => `- ${waiter.id} ("${clip(waiter.title, 80)}"): ${gate.what}`).join('\n');
+      try {
+        this.sessions.send(sid, `[about ${x.id} "${clip(x.title, 80)}"]
+${items.length} requests are blocked until a report of yours on ${x.id} carries what they wait for:
+${list}
+${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line "For <id>: <the result, or where it is>" and its "DONE: ${x.id}", or every leg's "DONE: ${x.id}", unblocks each; another leg's turn end never does, whatever it says.` : `When one does, put a line "For <id>: <the result, or where it is>" in that report (one per ready request): that line, or your "DONE: ${x.id}", unblocks them. They need not wait for your DONE or for an after-check still open on ${x.id}: once what they wait for has happened, write the lines in one reply (w3289/w10073).`} A "${x.id}: still open:" progress line does not. If any have happened already, end this turn with those lines now. Nothing else changes: carry on with your work, and a check-in you set stays set.`, 'system');
+      } catch {
+        continue;
+      }
+      for (const { waiter, gate } of items) {
+        const told = toldOf(gate, x, waiter.id);
+        gate.told = [...told, sid].slice(-20);
+        this.stamp(x, `${waiter.id} waits on its report (${gate.what}): told ${sid} to mark it "For ${waiter.id}:"`);
+        this.store.putWork(waiter);
+        did.push([waiter.id, `told ${sid} to mark its result "For ${waiter.id}:" (w3289)`]);
+      }
+      this.store.putWork(x);
     }
     return did;
   }
