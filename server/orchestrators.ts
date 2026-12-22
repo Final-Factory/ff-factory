@@ -2891,14 +2891,62 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return out;
   }
 
-  /** w2566: once a worker said DONE for its part of `w`, its workers stopped on an away computer no longer hold it open. */
+  /** w2566, w10222: once a worker said DONE for its part of `w`, its workers stopped on an away computer (w2566) or replaced/failed earlier workers (w10222) no longer hold it open. */
   private releaseAfterDone(w: WorkItem): string[] {
     const done = doneOf(w);
     const by = Object.keys(done).sort((a, b) => done[b].at.localeCompare(done[a].at))[0];
     if (!by) return [];
     // w8991: the ops worker's DONE is for its job's part: a worker of the request with work left on it is not taken off.
     const opsOnly = Object.keys(done).every((id) => id === OPS_ID);
-    return this.releaseStoppedAway(w, (sid) => !done[sid] && !(opsOnly && this.workLeftOn(w, sid)),(_sid, away) => `it is stopped and ${away}, and worker ${by} said DONE for its part, so it no longer holds ${w.id} open (w2566)`);
+    const away = this.releaseStoppedAway(w, (sid) => !done[sid] && !(opsOnly && this.workLeftOn(w, sid)), (_sid, a) => `it is stopped and ${a}, and worker ${by} said DONE for its part, so it no longer holds ${w.id} open (w2566)`);
+    const replaced = this.releaseReplacedAfterDone(w);
+    return [...away, ...replaced];
+  }
+
+  /**
+   * w10222: once a newer non-ops worker said full DONE for `w` (requestDonesOf: never LEG DONE, never OPS_ID), an earlier
+   * stopped or failed worker still listed on `w` (e.g. w10187's 148f310f on beast/agent8, failed with "no sandbox agent8"
+   * after its light folder was deleted, or w9203's bcce13f1 stopped days earlier with a stale "still open" report) stops
+   * holding `w` open. Keeps live co-workers, pair-run legs, and stopped co-workers that still have an active wait or wake
+   * (queued message, waitingOn, own open gate, non-released pending check-in, or brief machine-offline drop).
+   */
+  private releaseReplacedAfterDone(w: WorkItem): string[] {
+    // Pair runs have their own multi-leg replacement rule (w2239): a single leg's DONE must not drop earlier legs before the newest attempt's verdict is in.
+    if (w.pair) return [];
+    const full = requestDonesOf(w);
+    const nonOps = Object.keys(full).filter((id) => id !== OPS_ID);
+    if (!nonOps.length) return [];
+    const by = nonOps.sort((a, b) => full[b].at.localeCompare(full[a].at))[0];
+    const order = newestFirst(w);
+    const bi = order.indexOf(by);
+    if (bi < 0) return [];
+    const queuedIds = new Set(this.sessions.queued().map((q) => q.id));
+    const gates = gatesOf(w);
+    const out: string[] = [];
+    for (const sid of [...w.sessionIds]) {
+      if (sid === by || doneOf(w)[sid] || !onRequest(w, sid)) continue;
+      const si = order.indexOf(sid);
+      if (si <= bi) continue;
+      const s = this.store.sessions.get(sid);
+      if (!s || s.kind !== 'worker' || (s.status !== 'stopped' && s.status !== 'error')) continue;
+      if (gates.some((g) => gateSetter(g) === sid)) continue;
+      if (s.waitingOn && (!s.waitingOn.request || s.waitingOn.request === w.id)) continue;
+      if (queuedIds.has(sid)) continue;
+      let why: string | undefined;
+      if (s.status === 'error') {
+        why = `it failed (${clip(s.statusDetail || 'error', 120)}) and replacement worker ${by} said DONE, so it no longer holds ${w.id} open (w10222)`;
+      } else if (s.placeReleased) {
+        why = `it is stopped with its sandbox released (${clip(s.placeReleased.why, 120)}) and replacement worker ${by} said DONE, so it no longer holds ${w.id} open (w10222)`;
+      } else if (!this.d.pendingWake?.(sid) && !stoppedOffline(s) && !w.question) {
+        why = `it is stopped with nothing pending to wake it and replacement worker ${by} said DONE, so it no longer holds ${w.id} open (w10222)`;
+      }
+      if (!why) continue;
+      this.moveOff(w, sid, why);
+      if (!this.handsOf(sid).length) this.d.cancelWake?.(sid);
+      console.log(`ledger: ${w.id}: taken off replaced/failed worker ${sid} after ${by} said DONE (w10222)`);
+      out.push(sid);
+    }
+    return out;
   }
 
   /**
@@ -9415,7 +9463,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const done = doneOf(w);
       if (!isOpen(w) || !onRequest(w, s.id) || !Object.keys(done).length || done[s.id]) continue;
       if (this.releaseAfterDone(w).includes(s.id)) {
-        this.recheckDone(w.id, `its worker ${s.id} ended on a paused or offline computer after another worker's DONE (w2566)`);
+        this.recheckDone(w.id, `its worker ${s.id} ended after another worker's DONE (w2566, w10222)`);
         continue;
       }
       if (this.stillOn(w, s.id).length) continue;
