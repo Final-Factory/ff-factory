@@ -103,6 +103,8 @@ export interface Computer {
   ffuSlotFree?: boolean;
   /** w7622 (ffuPlacedSince): FFU workers started here since its last ffu slot report that hold no slot yet; absent when none. */
   ffuPlaced?: number;
+  /** w10073: count of CI runners currently running a job on this computer (from Machine.ciRunners); absent when 0/unknown. */
+  ciBusy?: number;
   /**
    * The legs requests hold for it in the ledger (w1863, WorkItem.legs), by priority then oldest: work already promised the
    * next place there, so they count as its queued timed work and the Capacity block names them.
@@ -694,20 +696,53 @@ export const spillOf = (prefs: PlacementPrefs): number => {
 };
 
 /**
- * How full a computer is for the spill tiers (w2054), %: the larger of its CPU use over the last minute and its agents
- * mid-turn over its agent cap. CPU is the speed loss lothsahn named (on 8 cores with SMT the second thread of each core and
- * the boost clock go above 50%), but it lags: a worker just placed holds its share of the cap before its editor compiles.
- * The agents' share is what placement already promised there (w2048 reads the fleet's load the same way), but misses load
- * that is not an agent: a person's game, a batch build, a player. The larger catches both; CPU unknown is the agents' share.
+ * Each busy CI runner job adds this much to a computer's effective load % (w10073): CI jobs saturate CPU, disk and RAM
+ * (and trigger ci_first throttling of local agent builds), so placement routes new local work away from CI-busy computers
+ * before CPU spikes.
  */
-export function loadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'maxTotalAgents'>): number {
+export const CI_BUSY_LOAD_PCT = 25;
+
+/**
+ * RAM utilization % at or above which RAM pressure enters loadOf (w10073): prevents piling work onto a RAM-bound machine
+ * (e.g. 18 GB m3 at 75% RAM) when its CPU happens to be low, before it hits the 85% hard busy wall.
+ */
+export const RAM_LOAD_FLOOR_PCT = 70;
+
+/**
+ * How full a computer is for the spill tiers and load-balancing (w2054, w10073), %: the largest of:
+ * - its agents mid-turn over its agent cap plus CI_BUSY_LOAD_PCT per busy CI job (capped at 100),
+ * - its CPU use over the last minute,
+ * - its RAM % when >= RAM_LOAD_FLOOR_PCT (70%).
+ */
+export function loadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'maxTotalAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes'>): number {
   const cap = effectiveAgentCap(p);
   const agents = cap > 0 ? Math.round((100 * p.midTurn) / cap) : 100;
-  return Math.max(agents, p.cpuPct ?? 0);
+  const ci = (p.ciBusy ?? 0) * CI_BUSY_LOAD_PCT;
+  const ram = memPct(p);
+  const ramLoad = ram !== undefined && ram >= RAM_LOAD_FLOOR_PCT ? ram : 0;
+  return Math.min(100, Math.max(agents + ci, p.cpuPct ?? 0, ramLoad));
 }
 
-/** "beast 62% (CPU 62%, 2 of 6 agents mid-turn)": a computer's load as the spill tiers read it (w2054), for the notes and the log. */
-export const loadText = (p: Computer) => `${p.id} ${loadOf(p)}% (CPU ${p.cpuPct !== undefined ? `${p.cpuPct}%` : 'unknown'}, ${p.midTurn} of ${effectiveAgentCap(p)} agents mid-turn)`;
+/** "beast 62% (CPU 62%, 2 of 6 agents mid-turn)": a computer's load as the spill tiers read it (w2054, w10073), for the notes and the log. */
+export const loadText = (p: Computer) => `${p.id} ${loadOf(p)}% (CPU ${p.cpuPct !== undefined ? `${p.cpuPct}%` : 'unknown'}, ${p.midTurn} of ${effectiveAgentCap(p)} agents mid-turn${p.ciBusy ? `, ${p.ciBusy} CI job${p.ciBusy === 1 ? '' : 's'}` : ''})`;
+
+/**
+ * Pick the least-loaded computer among `cs` (already ordered by placement.prefer): lowest loadOf, breaking ties by fewer
+ * midTurn agents, then placement.prefer order (w10073).
+ */
+function pickLeastLoaded(cs: readonly Computer[]): Computer {
+  let best = cs[0]!;
+  let bestLoad = loadOf(best);
+  for (let i = 1; i < cs.length; i++) {
+    const c = cs[i]!;
+    const l = loadOf(c);
+    if (l < bestLoad || (l === bestLoad && c.midTurn < best.midTurn)) {
+      best = c;
+      bestLoad = l;
+    }
+  }
+  return best;
+}
 
 /** The w416 spread among `open` (all with room): most room; within EVEN_MARGIN, fewer live agents, then taking turns. */
 function spread(open: Computer[], last: string | undefined, kind: NeedKind): { pick: Computer; why: string } {
@@ -815,13 +850,19 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
   const under = (p: Computer) => tiers && loadOf(p) < spill;
   const loads = tiers ? `; loads: ${usable.map(loadText).join(', ')}` : '';
   const order = prefer.length ? ` (${prefer.join(' > ')})` : '';
-  const first = preferred.find(under);
-  if (first) {
-    const past = preferred.slice(0, preferred.indexOf(first));
-    const why = past.length
-      ? `spilled past ${past.map((p) => p.id).join(', ')} (at ${spill}% load or more) to the first in placement.prefer under ${spill}%${order} (w2054, placement.spillAtPercent)`
-      : `first with room in placement.prefer${order}${tiers ? `, under ${spill}% load (w2054)` : ''}`;
-    return { pick: first, why: `${why}${loads}${tail}` };
+  const underPreferred = preferred.filter(under);
+  if (underPreferred.length) {
+    const chosen = pickLeastLoaded(underPreferred);
+    const idx = preferred.indexOf(chosen);
+    const past = preferred.slice(0, idx);
+    const allPastOver = past.length > 0 && past.every((p) => !under(p));
+    const why =
+      idx === 0
+        ? `first with room in placement.prefer${order}${tiers ? `, under ${spill}% load (w2054)` : ''}`
+        : allPastOver
+          ? `spilled past ${past.map((p) => p.id).join(', ')} (at ${spill}% load or more) to the least loaded in placement.prefer under ${spill}%${order} (w10073, placement.spillAtPercent)`
+          : `least loaded in placement.prefer${order}, under ${spill}% load (w10073)`;
+    return { pick: chosen, why: `${why}${loads}${tail}` };
   }
   const light = overflow.filter(under);
   if (light.length) {
@@ -829,8 +870,11 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
     const head = preferred.length ? `every computer in placement.prefer with room is at ${spill}% load or more (${preferred.map((p) => p.id).join(', ')}), so the overflow under ${spill}% (w2054, placement.spillAtPercent)` : `none in placement.prefer has room; the overflow under ${spill}% load first (w2054)`;
     return { pick: s.pick, why: `${head}: ${light.length === 1 ? `${s.pick.id} the only one under it` : s.why}${loads}${tail}` };
   }
-  const full = tiers ? `every computer with room is at ${spill}% load or more, so ${preferred.length ? "placement.prefer's order up to capacity" : 'the overflow spread by room'} (w2054): ` : '';
-  if (preferred.length) return { pick: preferred[0], why: `${full}first with room in placement.prefer${order}${loads}${tail}` };
+  const full = tiers ? `every computer with room is at ${spill}% load or more, so ${preferred.length ? 'least loaded in placement.prefer up to capacity (w10073)' : 'the overflow spread by room (w2054)'}: ` : '';
+  if (preferred.length) {
+    const chosen = tiers ? pickLeastLoaded(preferred) : preferred[0]!;
+    return { pick: chosen, why: `${full}${chosen === preferred[0] ? `first with room in placement.prefer${order}` : `least loaded in placement.prefer${order}`}${loads}${tail}` };
+  }
   if (usable.length) {
     const s = spread(usable, last, kind);
     const why = prefer.length ? `none in placement.prefer has room; ${s.why}` : s.why;
@@ -871,7 +915,8 @@ const loadPart = (p: Computer) => {
   const cap = effectiveAgentCap(p);
   const waiting = p.queueWaiting ? `, ${p.queueWaiting} waiting in queue` : '';
   const gameNote = p.maxTotalAgents ? `; game cap ${p.maxAgents}` : '';
-  return `load ${loadOf(p)}% (CPU ${p.cpuPct !== undefined ? `${p.cpuPct}%` : 'unknown'} over the last minute; w2054); ${p.live} live agents of ${cap} (${p.midTurn} mid-turn${waiting}${gameNote}); ${p.freeSandboxes} of ${p.maxSandboxes} sandboxes free${p.sandboxes < p.maxSandboxes ? ` (${p.maxSandboxes - p.sandboxes} more can be made)` : ''}${ram}${p.maxEditors ? `; editors ${p.editors ?? 0} of ${p.maxEditors}${p.editorsDetail ? `: ${p.editorsDetail}` : ''}` : ''}${p.voiceVramMiB ? `; Whisper holds ~${(p.voiceVramMiB / 1024).toFixed(1)} GB VRAM (unloaded for the editors when VRAM runs short)` : ''}${p.resumesWaiting ? `; ${p.resumesWaiting} released worker(s) wait to resume there and take the next sandbox that frees` : ''}${p.benchLock ? `; ${benchText(p.benchLock)}` : ''}${p.noTimedRuns ? '; no timed runs (w1861)' : ''}${p.untimed ? `; ${p.untimed} (w1923)` : ''}${p.legs?.length ? `; ${legsText(p.legs)}` : ''}`;
+  const ciNote = p.ciBusy ? `; ${p.ciBusy} CI job${p.ciBusy === 1 ? '' : 's'} running` : '';
+  return `load ${loadOf(p)}% (CPU ${p.cpuPct !== undefined ? `${p.cpuPct}%` : 'unknown'} over the last minute; w2054); ${p.live} live agents of ${cap} (${p.midTurn} mid-turn${waiting}${gameNote})${ciNote}; ${p.freeSandboxes} of ${p.maxSandboxes} sandboxes free${p.sandboxes < p.maxSandboxes ? ` (${p.maxSandboxes - p.sandboxes} more can be made)` : ''}${ram}${p.maxEditors ? `; editors ${p.editors ?? 0} of ${p.maxEditors}${p.editorsDetail ? `: ${p.editorsDetail}` : ''}` : ''}${p.voiceVramMiB ? `; Whisper holds ~${(p.voiceVramMiB / 1024).toFixed(1)} GB VRAM (unloaded for the editors when VRAM runs short)` : ''}${p.resumesWaiting ? `; ${p.resumesWaiting} released worker(s) wait to resume there and take the next sandbox that frees` : ''}${p.benchLock ? `; ${benchText(p.benchLock)}` : ''}${p.noTimedRuns ? '; no timed runs (w1861)' : ''}${p.untimed ? `; ${p.untimed} (w1923)` : ''}${p.legs?.length ? `; ${legsText(p.legs)}` : ''}`;
 };
 
 /** "the ledger holds legs for it: w1789 (since 06:45Z), w1785 (since 06:46Z)" (w1863). */
