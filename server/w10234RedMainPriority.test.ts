@@ -824,3 +824,236 @@ test('w10234: active test-break hold clears when main passes the test or fix mer
     assert.equal(orch.allCiHolds().filter(({ h }) => !h.cleared).length, 0);
   }
 });
+
+test('w10234 replay 2026-12-22 21:11Z-21:14Z: red-main fixes ffu#3050 (w10227) and ffu#3057 (w10236) merge on first green even when w10141 is not blocked on them', async (t) => {
+  const { store, o: orch } = setup(t);
+  mergeOnGreenArm(orch, () => true);
+  const now = Date.parse('2026-12-22T21:14:00Z');
+  const h3050 = 'b62df58a7d88ecc6ff8034edc3b2a84be7603535';
+  const h3057 = '4b658a207ebe58db6e12abdd6776a750621ca822';
+  const h3070 = '7070707070707070707070707070707070707070';
+  const hFeat = '9999999999999999999999999999999999999999';
+  const mkWork = (id: string, partial: Partial<WorkItem>): WorkItem => ({
+    id,
+    title: id,
+    brief: id,
+    priority: 'normal',
+    keys: [],
+    requestedBy: { userId: 'lothsahn', displayName: 'lothsahn' },
+    requesters: [{ userId: 'lothsahn', displayName: 'lothsahn' }],
+    humanAsked: false,
+    status: 'blocked',
+    createdAt: '2026-12-22T19:30:00Z',
+    updatedAt: '2026-12-22T21:10:00Z',
+    sessionIds: [],
+    overlaps: [],
+    asks: 0,
+    log: [],
+    ...partial,
+  });
+
+  // w10141 is open and working on its own PR (#3070), NOT blocked on w10227 or w10236.
+  const w10141 = mkWork('w10141', {
+    title: 'FFU main red: fix/revert post-merge failure blamed on ffu#2953',
+    priority: 'frantic',
+    repo: ffu.repo,
+    blocked: { kind: 'ci', ref: 'Final-Factory/ffu#3070', head: h3070, at: '2026-12-22T21:10:00Z', by: 's0', what: 'CI' },
+  });
+  // w10227 was raised from normal to frantic with a note citing w10141 (no [fixes-trunk] in title).
+  const w10227 = mkWork('w10227', {
+    title: 'ffu-client: fix Windows hot-reload DLL copy and skip hot-reload for --ui-script',
+    priority: 'frantic',
+    repo: ffu.repo,
+    notes: [{ at: '2026-12-22T20:05:00Z', by: 'lothsahn', text: 'Raised to frantic: needed for w10141 to get main green' }],
+    blocked: {
+      kind: 'ci',
+      ref: 'Final-Factory/ffu#3050',
+      head: h3050,
+      at: '2026-12-22T20:50:46Z',
+      by: 's1',
+      what: 'CI',
+      mergeOnGreen: { head: h3050, headRef: 'fix/w10227-win-hot-reload', report: 'fixed', session: 's1' },
+    },
+  });
+  // w10236 has UI gate in its title (no [fixes-trunk] and no active trunk-red hold yet).
+  const w10236 = mkWork('w10236', {
+    title: 'FFU UI gate: fix ru 1280x800 research requires overflow',
+    priority: 'frantic',
+    repo: ffu.repo,
+    blocked: {
+      kind: 'ci',
+      ref: 'Final-Factory/ffu#3057',
+      head: h3057,
+      at: '2026-12-22T20:37:41Z',
+      by: 's2',
+      what: 'CI',
+      mergeOnGreen: { head: h3057, headRef: 'w10236-ru-research-requires-overflow', report: 'fixed', session: 's2' },
+    },
+  });
+  // Unrelated frantic feature work must NOT be misclassified as a trunk fix.
+  const wFeat = mkWork('w10990', {
+    title: 'Ship 1.0 launch trailer assets',
+    priority: 'frantic',
+    repo: ffu.repo,
+    blocked: { kind: 'ci', ref: 'Final-Factory/ffu#3090', head: hFeat, at: '2026-12-22T21:00:00Z', by: 's3', what: 'CI' },
+  });
+  for (const w of [w10141, w10227, w10236, wFeat]) store.putWork(w);
+
+  assert.equal(orch.isTrunkFixWork(w10141, ffu.repo, 3070), true);
+  assert.equal(orch.isTrunkFixWork(w10227, ffu.repo, 3050), true);
+  assert.equal(orch.isTrunkFixWork(w10236, ffu.repo, 3057), true);
+  assert.equal(orch.isTrunkFixWork(wFeat, ffu.repo, 3090), false);
+
+  // BlockerWatch must merge both #3050 and #3057 on their first green run with 0 freshness restarts.
+  let freshCalls = 0;
+  const merged: string[] = [];
+  const bw = new BlockerWatch({
+    store,
+    orchestrators: orch,
+    now: () => now,
+    freshCheck: async () => {
+      freshCalls++;
+      return { action: 'recheck', newHead: '5'.repeat(40), crates: ['ffu-client'], why: 'main moved in workspace/CI files' };
+    },
+    merge: async (ref) => {
+      merged.push(ref);
+    },
+    ci: async (ref, _person, head) => {
+      if (ref === 'Final-Factory/ffu#3050' || ref === 'Final-Factory/ffu#3057') {
+        return { done: true, green: true, text: 'green', head: head ?? '' };
+      }
+      return { done: false, text: 'pending', head: head ?? '' };
+    },
+    prHealth: async (ref) => ({
+      state: 'open',
+      head: ref.endsWith('#3050') ? h3050 : h3057,
+      headRef: ref.endsWith('#3050') ? 'fix/w10227-win-hot-reload' : 'w10236-ru-research-requires-overflow',
+      headRepo: 'Final-Factory/ffu',
+    }),
+  });
+  await bw.tick();
+  assert.equal(freshCalls, 0, 'red-main fixes #3050 and #3057 must never trigger freshBeforeMerge');
+  assert.deepEqual(merged.sort(), ['Final-Factory/ffu#3050', 'Final-Factory/ffu#3057']);
+});
+
+test('w10234 replay 2026-12-22 ffu#3032 (w10174): ordinary PR survives ADMIT_DROP_MS while queued, portal restarts, and never loops 7 trunk merges', async (t) => {
+  const { store, o: orch } = setup(t);
+  mergeOnGreenArm(orch, () => true);
+  const h0 = '39b8e13be6000000000000000000000000000000';
+  const h1 = '86c5c93b57000000000000000000000000000000';
+  const h2 = 'f0dfeb389a000000000000000000000000000000';
+  let now = Date.parse('2026-12-22T18:05:00Z');
+
+  const w3032: WorkItem = {
+    id: 'w10174',
+    title: 'FFU: add Community Credits screen and Main Menu external links',
+    brief: 'feature',
+    priority: 'high',
+    repo: ffu.repo,
+    keys: [],
+    requestedBy: { userId: 'lothsahn', displayName: 'lothsahn' },
+    requesters: [{ userId: 'lothsahn', displayName: 'lothsahn' }],
+    humanAsked: false,
+    status: 'blocked',
+    createdAt: '2026-12-22T16:30:00Z',
+    updatedAt: '2026-12-22T17:36:00Z',
+    sessionIds: [],
+    overlaps: [],
+    asks: 0,
+    log: [],
+    blocked: {
+      kind: 'ci',
+      ref: 'Final-Factory/ffu#3032',
+      head: h0,
+      at: '2026-12-22T17:36:00Z',
+      by: 's1',
+      what: 'CI',
+      mergeOnGreen: { head: h0, headRef: 'feat/w10174-community-credits-links', report: 'done', session: 's1' },
+    },
+  };
+  store.putWork(w3032);
+
+  // 1. Admitted entry sitting queued for 25 min (> ADMIT_DROP_MS = 20 min) must NOT be dropped and re-cancelled by CiQueueWatch.
+  orch.putCiQueue(ffu.repo, {
+    entries: [{ ref: 'Final-Factory/ffu#3032', head: h0, run: 51130000001, since: '2026-12-22T17:30:00Z', why: 'queue', admittedAt: '2026-12-22T17:36:00Z', how: 'merged', from: 'cedd3cc48c000000000000000000000000000000' }],
+    counts: { deferred: 1, admitted: 1, merged: 1, conflicts: 0 },
+  });
+  const cancelled: number[] = [];
+  let queuedHead = h0;
+  let queuedRunId = 51130000002;
+  const gh = async (_cmd: string, args: string[]) => {
+    const joined = args.join(' ');
+    if (joined.includes('/actions/runs?status=')) {
+      const runs = joined.includes('status=queued')
+        ? [{ id: queuedRunId, path: '.github/workflows/ci.yml', event: 'pull_request', status: 'queued', head_branch: 'feat/w10174-community-credits-links', head_sha: queuedHead, created_at: new Date(now).toISOString(), pull_requests: [{ number: 3032 }] }]
+        : [];
+      return { code: 0, stdout: JSON.stringify({ workflow_runs: runs }), stderr: '' };
+    }
+    if (joined.includes('/cancel')) {
+      const m = /runs\/(\d+)\/cancel/.exec(joined);
+      if (m) cancelled.push(Number(m[1]));
+      return { code: 0, stdout: '{}', stderr: '' };
+    }
+    return { code: 0, stdout: '{}', stderr: '' };
+  };
+  const qWatch = new CiQueueWatch({
+    ledger: orch,
+    gh: () => gh as any,
+    now: () => now,
+    repos: [ffu],
+    log: () => {},
+    floor: 0,
+    runners: async () => [{ id: 1, name: 'r1', status: 'online', busy: true, labels: ['ffu-linux-gate'] }],
+  });
+  await qWatch.look(ffu);
+  assert.deepEqual(cancelled, [], 'admitted run still queued past ADMIT_DROP_MS must never be cancelled/re-merged');
+
+  // 2. Across two portal restarts, BlockerWatch caps freshBeforeMerge at MAX_FRESH_RECHECKS (2),
+  //    CiQueueWatch never cancels the in-flight rechecks, and the 3rd green run merges immediately.
+  let freshCalls = 0;
+  const mergedHeads: string[] = [];
+  const nextHeads = [h1, h2];
+  const makeBw = () =>
+    new BlockerWatch({
+      store,
+      orchestrators: orch,
+      now: () => now,
+      freshCheck: async () => {
+        const next = nextHeads[freshCalls++] ?? 'e'.repeat(40);
+        return { action: 'recheck', newHead: next, crates: ['ffu-ui'], why: 'main moved in workspace/CI files' };
+      },
+      merge: async (_ref, head) => {
+        mergedHeads.push(head);
+      },
+      ci: async (_ref, _person, head) => ({ done: true, green: true, text: 'green', head: head ?? '' }),
+      prHealth: async () => ({
+        state: 'open',
+        head: store.work.get('w10174')!.blocked!.head!,
+        headRef: 'feat/w10174-community-credits-links',
+        headRepo: 'Final-Factory/ffu',
+      }),
+    });
+
+  // Recheck 1/2 -> recheck=true protects it from CiQueueWatch even with 0 idle runners.
+  await makeBw().tick();
+  assert.equal(freshCalls, 1);
+  assert.equal(store.work.get('w10174')?.blocked?.head, h1);
+  queuedHead = h1;
+  queuedRunId = 51141559732;
+  await qWatch.look(ffu);
+  assert.deepEqual(cancelled, [], 'in-flight recheck 1/2 must not be cancelled by CiQueueWatch');
+
+  // Portal restart (fresh BlockerWatch) -> Recheck 2/2 -> recheck=true still protects it.
+  await makeBw().tick();
+  assert.equal(freshCalls, 2);
+  assert.equal(store.work.get('w10174')?.blocked?.head, h2);
+  queuedHead = h2;
+  queuedRunId = 51171616962;
+  await qWatch.look(ffu);
+  assert.deepEqual(cancelled, [], 'in-flight recheck 2/2 must not be cancelled by CiQueueWatch');
+
+  // Portal restart again (fresh BlockerWatch) -> hits MAX_FRESH_RECHECKS (2) and merges immediately!
+  await makeBw().tick();
+  assert.equal(freshCalls, MAX_FRESH_RECHECKS);
+  assert.deepEqual(mergedHeads, [h2]);
+});

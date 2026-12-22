@@ -6609,12 +6609,15 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const refs = [...gatesOf(w).map((g) => (g.ref ? repoOfRef(g.ref) : undefined)), ...(w.prs ?? []).map((p) => p.repo.toLowerCase())].filter((x): x is string => !!x);
       return refs.length === 0 || refs.includes(r);
     };
+    const redTrunkPhrase = /\b(red\s+(main|master)|main\s+red|master\s+red|broken\s+(main|master)|fix\s+(red\s+)?(main|master)|main\s+is\s+red|master\s+is\s+red|main\s+batch|master\s+batch|post-merge\s+fail|unblock\s+(main|master)|blocking\s+(main|master)|ui\s+gate|pr\s+gate|ci\s+gate)\b/i;
     const isRedTrunkTracker = (w: WorkItem): boolean => {
       if (workClosed(w) || !repoMatches(w)) return false;
       if (activeFixReqs.has(w.id)) return true;
       if (w.source?.kind === 'master-batch' && w.source.masterBatch?.kind !== 'hung' && w.source.masterBatch?.kind !== 'gate-miss') return true;
-      const title = (w.title ?? '').toLowerCase();
-      if (w.priority === 'frantic' && (title.includes(`[${FIX_MARK}]`) || /\b(red\s+(main|master)|main\s+red|master\s+red|broken\s+(main|master)|fix\s+(red\s+)?(main|master)|main\s+is\s+red|master\s+is\s+red|main\s+batch|master\s+batch)\b/i.test(title))) return true;
+      if (w.priority === 'frantic') {
+        const text = [w.title ?? '', w.brief ?? '', ...(w.notes ?? []).map((n) => n.text)].join('\n');
+        if (text.toLowerCase().includes(`[${FIX_MARK}]`) || redTrunkPhrase.test(text)) return true;
+      }
       if ((w.keys ?? []).some((k) => k.startsWith('trunk-break:') || k.startsWith('master-batch:'))) return true;
       return false;
     };
@@ -6627,9 +6630,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       queue.push(w);
     };
     for (const w of this.store.work.values()) if (isRedTrunkTracker(w)) addWork(w);
-    // Walk up to 3 hops of `request` / `pr` / `ci` gates that a red-trunk request waits on.
+    // Walk up to 3 hops of `request` / `pr` / `ci` gates and `relatedIds` linked to an open red-trunk tracker
+    // (including reverse links from open frantic requests whose relatedIds/notes/brief cite a red-trunk tracker).
     for (let depth = 0; depth < 3 && queue.length; depth++) {
       const batch = queue.splice(0, queue.length);
+      const batchIds = new Set(batch.map((w) => w.id.toLowerCase()));
       for (const w of batch) {
         for (const p of w.prs ?? []) if (p.repo.toLowerCase() === r) prs.add(p.number);
         for (const g of gatesOf(w)) {
@@ -6639,6 +6644,24 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           } else if (g.kind === 'request' && g.ref) {
             const target = this.store.work.get(g.ref);
             if (target && !workClosed(target)) addWork(target);
+          }
+        }
+        for (const rid of w.relatedIds ?? []) {
+          const target = this.store.work.get(rid);
+          if (target && !workClosed(target) && repoMatches(target)) addWork(target);
+        }
+      }
+      for (const cand of this.store.work.values()) {
+        if (seen.has(cand.id) || workClosed(cand) || cand.priority !== 'frantic' || !repoMatches(cand)) continue;
+        if ((cand.relatedIds ?? []).some((rid) => batchIds.has(rid.toLowerCase()))) {
+          addWork(cand);
+          continue;
+        }
+        const text = [cand.brief ?? '', ...(cand.notes ?? []).map((n) => n.text)].join('\n').toLowerCase();
+        for (const tid of batchIds) {
+          if (new RegExp(`\\b${tid}\\b`).test(text)) {
+            addWork(cand);
+            break;
           }
         }
       }

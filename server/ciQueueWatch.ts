@@ -147,7 +147,7 @@ export class CiQueueWatch {
         }
       }
       const run = runs.find((r) => r.head_sha && sameSha(r.head_sha, e.head) && workflowOf(r) === c.gateWorkflow);
-      if ((run && run.status === 'in_progress') || age > ADMIT_DROP_MS || (!run && age > ADMIT_GRACE_MS && !(e.how === 'merged' && e.from && sameSha(e.head, e.from)))) s.entries = s.entries.filter((x) => x !== e);
+      if ((run && run.status === 'in_progress') || (!run && age > ADMIT_DROP_MS) || (!run && age > ADMIT_GRACE_MS && !(e.how === 'merged' && e.from && sameSha(e.head, e.from)))) s.entries = s.entries.filter((x) => x !== e);
     }
     // 2. Entries whose wait is gone (unblocked, closed, a new push) end; a conflict's entry stays until its next wait, for its place.
     s.entries = s.entries.filter((e) => e.admittedAt || waits.some((w) => w.ref.toLowerCase() === e.ref.toLowerCase() && (e.conflict || (w.head && (sameSha(w.head, e.head) || (e.from && sameSha(w.head, e.from)))))));
