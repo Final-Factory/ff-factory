@@ -5502,10 +5502,11 @@ const claudeSdkUpdater = new ClaudeSdkUpdater({
   checkMs: () => Math.max(1, cfg.claudeSdkAutoUpdate?.checkHours ?? 6) * 3_600_000,
   claudeToken: () => {
     const ctx = vaultContext();
+    const payer = identity.systemPayer().userId;
     return ctx?.vault.forRun(
-      { role: 'standing', userId: identity.systemPayer().userId, machineId: 'portal' },
+      { role: 'ops', userId: payer, claudeOwner: ctx.poolOf?.(payer) ?? payer, machineId: 'portal' },
       { claude: true, usageOf: ctx.usageOf, limits: ctx.limits, now: ctx.now },
-    ).env.CLAUDE_CODE_OAUTH_TOKEN;
+    ).claude?.token;
   },
   fileUpdate: (info) => {
     const owner = identity.systemPayer();

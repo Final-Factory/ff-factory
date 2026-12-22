@@ -1463,10 +1463,11 @@ export class Agents {
         smokeClaude: async (id) => {
           if (!machines.canClaudeSmoke(id)) return { ok: true, skipped: true, durationMs: 0 };
           const ctx = vaultContext();
+          const payer = identity.systemPayer().userId;
           const token = ctx?.vault.forRun(
-            { role: 'standing', userId: identity.systemPayer().userId, machineId: id },
+            { role: 'ops', userId: payer, claudeOwner: ctx.poolOf?.(payer) ?? payer, machineId: id },
             { claude: true, usageOf: ctx.usageOf, limits: ctx.limits, now: ctx.now },
-          ).env.CLAUDE_CODE_OAUTH_TOKEN;
+          ).claude?.token;
           if (!token) return { ok: true, skipped: true, durationMs: 0 };
           return machines.smokeClaude(id, { model: 'sonnet', token });
         },
