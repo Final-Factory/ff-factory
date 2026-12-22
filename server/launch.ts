@@ -42,7 +42,7 @@ export const REPORT_FILTER = {
 };
 /** test_history's arguments (w4922, server/testHistory.ts QueryArgs), for workers and orchestrators alike. */
 export const TEST_HISTORY_ARGS = {
-  query: z.enum(TEST_HISTORY_QUERIES).describe('summary, slowest, false_positives, detections, never_caught, failures, test, local_runs, sql, set_label (a hand label), or relabel (recompute the labeller\'s own local fp labels with today\'s rules; a dry run unless dryRun is false).'),
+  query: z.enum(TEST_HISTORY_QUERIES).describe('summary, slowest, false_positives, detections, never_caught, failures, test, local_runs, gate_tuning, ci_scoreboard (today vs prev 7d, change, top causes by cost, before/after for compareDate/comparePr), ci_breaks (main breaks by cause), ci_markers, ci_mark (mark a merged change on the trend), sql, set_label, or relabel.'),
   days: z.number().int().min(1).max(3650).optional().describe('The window in days; default 30.'),
   limit: z.number().int().min(1).max(200).optional().describe('At most this many rows; default 20 (sql: 200).'),
   sources: z.array(z.enum(TEST_HISTORY_SOURCES)).max(5).optional().describe('Only runs of these sources; default all.'),
@@ -58,7 +58,10 @@ export const TEST_HISTORY_ARGS = {
   failureId: z.number().int().min(1).optional().describe('set_label: the failure (failure_id in query failures).'),
   dryRun: z.boolean().optional().describe('relabel: report only (the default); false writes and logs every change.'),
   batch: z.string().max(40).optional().describe('relabel: undo this batch (its id as the write reported it).'),
-  reason: z.string().max(500).optional().describe('set_label: what shows it (a re-run, the commit that fixed it).'),
+  reason: z.string().max(500).optional().describe('set_label: what shows it (a re-run, the commit that fixed it). ci_mark: short label for the marked change.'),
+  compareDate: z.string().max(40).optional().describe('ci_scoreboard / ci_mark: ISO date/time ("2026-12-22") for before/after comparison or trend marker.'),
+  comparePr: z.number().int().min(1).optional().describe('ci_scoreboard / ci_mark: PR number for before/after comparison or trend marker.'),
+  includeRetired: z.boolean().optional().describe('ci_scoreboard: include retired metrics\' retained history.'),
 };
 import { DESCRIPTION_CHARS, LABEL_INPUT_CHARS, MAX_OPTIONS, MEDIA_CHARS, MIN_OPTIONS } from '../shared/ask.ts';
 import { CARD_QUESTION_CHARS, MAX_ASKS } from '../shared/questionCard.ts';
