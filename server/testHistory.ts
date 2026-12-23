@@ -1757,7 +1757,14 @@ export async function recentTestPasses(h: TestHistory, repo: string, test: strin
 }
 
 /** The answer of the test_history tool: a ready-made query or ad-hoc SQL, as text. */
-export async function queryTestHistory(h: TestHistory, a: QueryArgs, now = Date.now(), by?: string, spend?: Pick<SpendStore, 'request'>): Promise<string> {
+export async function queryTestHistory(
+  h: TestHistory,
+  a: QueryArgs,
+  now = Date.now(),
+  by?: string,
+  spend?: Pick<SpendStore, 'request'>,
+  refreshPr?: (repo: string, pr: number) => Promise<CiPrRecord | undefined>,
+): Promise<string> {
   // A hand write waits for the writer thread's runs, so it never waits on their lock on the portal's loop.
   if (a.query === 'set_label' || a.query === 'relabel') {
     await h.idle();
@@ -1771,10 +1778,19 @@ export async function queryTestHistory(h: TestHistory, a: QueryArgs, now = Date.
     let at = a.compareDate ? new Date(a.compareDate.length === 10 ? `${a.compareDate}T00:00:00Z` : a.compareDate).toISOString() : new Date(now).toISOString();
     let req = a.request ?? null;
     if (a.comparePr) {
-      const prRow = h.all('SELECT merged_at, created_at, request FROM ci_prs WHERE repo = ? AND pr = ?', repo, a.comparePr)[0];
-      if (prRow?.merged_at) at = String(prRow.merged_at);
-      else if (prRow?.created_at) at = String(prRow.created_at);
-      if (!req && prRow?.request) req = String(prRow.request);
+      const prRow = h.all('SELECT merged_at, request FROM ci_prs WHERE repo = ? AND pr = ?', repo, a.comparePr)[0];
+      let mergedAt = prRow?.merged_at ? String(prRow.merged_at) : null;
+      let prReq = prRow?.request ? String(prRow.request) : null;
+      if (!mergedAt && refreshPr) {
+        const live = await refreshPr(repo, a.comparePr);
+        if (live) {
+          mergedAt = live.mergedAt;
+          prReq = prReq ?? live.request;
+        }
+      }
+      if (mergedAt) at = mergedAt;
+      else if (!a.compareDate) throw new Error(`PR #${a.comparePr} is not merged yet (pass compareDate to mark a specific time)`);
+      if (!req && prReq) req = prReq;
     }
     const id = h.addCiMarker({ repo, at, pr: a.comparePr ?? null, request: req, label, by: by ?? 'auto' });
     return `Marked change #${id} on ${repo} at ${at.slice(0, 16)}Z${a.comparePr ? ` (PR #${a.comparePr})` : ''}: ${label}`;
@@ -1790,6 +1806,7 @@ export async function queryTestHistory(h: TestHistory, a: QueryArgs, now = Date.
       compareDays: a.days ? Math.min(30, Math.max(1, a.days)) : 3,
       includeRetired: !!a.includeRetired,
       spend,
+      refreshPr,
     });
     return formatScoreboardText(sb);
   }

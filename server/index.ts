@@ -1118,7 +1118,7 @@ machines.benchHours = (id, rows) => {
 // The per-test history (w4922, docs/test-history.md): every worker's local test run, sent by its daemon, and CI's runs
 // (server/testHistoryCi.ts); the test_history tool reads it.
 const testHistory = new TestHistory({ dataDir: cfg.dataDir });
-agents.testHistoryQuery = (a, by) => queryTestHistory(testHistory, a as unknown as QueryArgs, Date.now(), by, spend);
+agents.testHistoryQuery = (a, by) => queryTestHistory(testHistory, a as unknown as QueryArgs, Date.now(), by, spend, (repo, pr) => ciMetricsCollector.fetchPr(repo, pr));
 machines.testHistory = (id, sandbox, file, record) => {
   const r = parseLocalRecord(record);
   if (!r) return { ok: false, error: 'not a test history record (version 1)' };
@@ -2800,7 +2800,16 @@ route('GET', '/api/ci-metrics/scoreboard', async (_r, _m, url) => {
   const comparePr = Number.isInteger(comparePrRaw) && comparePrRaw > 0 ? comparePrRaw : undefined;
   const compareDays = Number(url.searchParams.get('compareDays')) || 3;
   const includeRetired = url.searchParams.get('includeRetired') === '1';
-  return buildScoreboard(testHistory, { repo, trendDays: days, compareDate, comparePr, compareDays, includeRetired, spend });
+  return buildScoreboard(testHistory, {
+    repo,
+    trendDays: days,
+    compareDate,
+    comparePr,
+    compareDays,
+    includeRetired,
+    spend,
+    refreshPr: (r, pr) => ciMetricsCollector.fetchPr(r, pr),
+  });
 });
 route('GET', '/api/ci-metrics/breaks', async (_r, _m, url) => {
   const repo = repoNamed(url.searchParams.get('repo') ?? undefined) ?? FFU_REPO;
@@ -2822,10 +2831,19 @@ route('POST', '/api/ci-metrics/markers', async (req) => {
   const pr = typeof body?.pr === 'number' && Number.isInteger(body.pr) && body.pr > 0 ? body.pr : null;
   let request = typeof body?.request === 'string' && /^w\d+$/.test(body.request) ? body.request : null;
   if (pr) {
-    const prRow = testHistory.all('SELECT merged_at, created_at, request FROM ci_prs WHERE repo = ? AND pr = ?', repo, pr)[0];
-    if (prRow?.merged_at) at = String(prRow.merged_at);
-    else if (prRow?.created_at) at = String(prRow.created_at);
-    if (!request && prRow?.request) request = String(prRow.request);
+    const prRow = testHistory.all('SELECT merged_at, request FROM ci_prs WHERE repo = ? AND pr = ?', repo, pr)[0];
+    let mergedAt = prRow?.merged_at ? String(prRow.merged_at) : null;
+    let prReq = prRow?.request ? String(prRow.request) : null;
+    if (!mergedAt) {
+      const live = await ciMetricsCollector.fetchPr(repo, pr);
+      if (live) {
+        mergedAt = live.mergedAt;
+        prReq = prReq ?? live.request;
+      }
+    }
+    if (mergedAt) at = mergedAt;
+    else if (!body?.at?.trim()) throw new HttpError(400, `PR #${pr} is not merged yet (pass an explicit date to mark a non-merged PR)`);
+    if (!request && prReq) request = prReq;
   }
   const id = testHistory.addCiMarker({ repo, at, pr, request, label, by: 'portal' });
   return { id, repo, at, pr, request, label };
