@@ -1918,8 +1918,8 @@ server/w9701TrunkHold.test.ts and server/w9701TrunkWatch.test.ts.
 
 ### The CI priority queue (w9702)
 
-GitHub hands a repo's queued jobs to its self-hosted runners first come, first served, and knows nothing of request
-priority. On 2026-12-17 ffu's PR gate jobs waited a median 36.9 min and up to 9.3 h for a runner (measured), with a frantic
+GitHub hands a repo's queued jobs to its self-hosted runners knowing nothing of request priority, and **not oldest first**
+(the order it was measured to use is below). On 2026-12-17 ffu's PR gate jobs waited a median 36.9 min and up to 9.3 h for a runner (measured), with a frantic
 CI fix (ffu#2686) waiting 61 min behind normal work. And a pull_request run tests the merge GitHub made when it was
 *created*, not when it starts: a run that queued 9.4 h tested main 56 merges old (measured, job 154086732798). Over that
 week, 52% of ffu's gate runs started after main had moved (measured).
@@ -1931,11 +1931,19 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
   less the jobs queued for that pool by runs the queue does not order, less admissions not started yet; **never fewer
   than 2 runs** (`QUEUE_FLOOR`). The floor came from the first live day (2026-12-18, measured): without it the room was
   almost always 0, because FFBox's and scheduled jobs kept GitHub's queue full, and the queue admitted 1 of 17 held-back
-  ffu runs and 0 of 5 FinalFactory runs (3 of them frantic) in four hours. GitHub gives a freed runner to the oldest
-  queued job, so the queue's top two runs must wait in GitHub's queue beside the others to get one.
+  ffu runs and 0 of 5 FinalFactory runs (3 of them frantic) in four hours. A run must wait in GitHub's queue beside the
+  others to get a runner at all, so the queue's top two always do. A runner that a runner group keeps for the trunk is no
+  room (w10518): `ffu-beast-3` (group `ffu-main-reserved`, only ci.yml on main) lists as online and idle with the `ffu`
+  label and still takes no pull request's job. The groups are read every 30 min; if GitHub refuses, `queue.reserved` in
+  `REPO_CI` names them.
 - **Order:** the PR gate runs of requests Blocked on CI there, by request priority (frantic > urgent > high > normal >
   low), then oldest wait. Every 4th place goes to the oldest waiter whatever its priority, so low and normal work still
   moves during a stream of urgent work.
+- **Frantic runs are not raced (w10518):** while a frantic run or a trunk fix waits for a runner, nothing lower joins
+  GitHub's queue, and lower runs queued there are held back, except onto idle runners left over once every waiting job has
+  one. After 45 min of that without a break (`FRANTIC_ALONE_MS`; the longest wait measured for a gate that ran was 40.3
+  min) the oldest lower run gets one place at a time, so a stream of frantic work, or a frantic job GitHub never starts,
+  cannot stop the rest. Runs the queue does not order (FFBox, Ben's pushes, main's) can still pass a frantic one.
 - **Held back:** a run queued in GitHub past the room (and one place more) is cancelled while it is still queued, so no
   runner time is lost. Its worker's CI wait reads `held back in FF Factory's CI queue, place N of M` and does not wake.
 - **Admitted** as runners free, in order, on today's trunk: if the branch already holds the trunk's tip its run is
@@ -1949,6 +1957,15 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
 - **Fail open:** nothing changes in the workflows. FF Factory down means nothing is cancelled and every push runs as
   before. A held-back wait whose queue has not looked for 10 min (FF Factory stopped, GitHub refusing it) reads as a
   plain cancel again, and its worker is woken to re-run it. An admission GitHub refuses drops the entry the same way.
+
+**The order GitHub uses (measured, w10518):** it leans to the oldest job and promises nothing. In 26 h of ffu's PR `gate`
+jobs (2026-12-22 10:09Z to 12-23 12:21Z: 465 gates, 326 of them started, all asking only for `ffu`), at the 119 starts with
+3 or more gates waiting the oldest got the runner 63 times (53%; a random pick would give 29%) and the newest 19 times
+(16%). Of 315 pairs waiting together, the newer started first in 94 (30%), as often when queued over 15 min apart (9 of 33)
+as under 5 (41 of 133). Every kind of runner did it (FFBox's, BEAST's, biscuit's, LothLaptop's). One gate was passed by 7
+later ones; the frantic ffu#3148 waited 48 min on 2026-12-23 while later gates started, and never ran. Why GitHub picks a
+later job is not known. To measure again: `ff-runs -R Final-Factory/ffu -w ci.yml -L 500 --jobs`; a gate was queued when its
+run's skipped jobs read `started_at`.
 
 **Seeing it:** `ci_hold` with no arguments lists the holds, then each repo's queue in order (`1. Final-Factory/ffu#2686
 w9696 in GitHub's queue (frantic, waiting since 03:05Z)`), with counts of held back, admitted, merged-in and conflicts. A

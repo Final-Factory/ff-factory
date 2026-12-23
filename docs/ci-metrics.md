@@ -72,9 +72,49 @@ Open **Dispatcher -> CI** (`web/src/components/CiMetrics.tsx`) for the compact s
 
 ## How w10223, w10073, and the daily FFU test-suite audit use it
 
-- **w10223 (w10154 48h after-check):** run `test_history {query: "ci_scoreboard", repo: "ffu", comparePr: 3038, days: 2}` and `test_history {query: "ci_breaks", repo: "ffu", days: 3}`, plus SQL on `ci_runs WHERE reason = 'recheck'` and `ci_jobs.cache_hit` for `.ffu-green` hit rates.
+- **w10223 (w10154 48h after-check):** run `test_history {query: "ci_scoreboard", repo: "ffu", comparePr: 3038, days: 2}` and `test_history {query: "ci_breaks", repo: "ffu", days: 3}`, plus the SQL and the baseline in "Repeat runs of an ffu pull request" below.
 - **w10073 (dispatcher throughput & token efficiency):** run `test_history {query: "ci_scoreboard", repo: "ffu", compareDate: "2026-12-22", days: 2}` (and `repo: "FinalFactory"`) for PR opened->merged median/p90, queue wait, and agent CI turns/tokens per merged PR.
 - **Daily FFU test-suite audit (e.g. w10143):** run `test_history {query: "ci_scoreboard", repo: "ffu"}` and `test_history {query: "ci_breaks", repo: "ffu", days: 2}` alongside `slowest` and `false_positives` to link test runtime and flakes directly to runner-hours and main breaks.
+
+## Repeat runs of an ffu pull request (w10400, for w10223)
+
+**What the fields mean.** `ci_runs.reason = 'recheck'`: this change (the same `green_key`) had already passed on this pull
+request. It does not say the gate took its quick mode. Until w10400 it also held every run whose head commit was
+"Merge branch 'main'", so `recheck` falls and `pr-gate` rises on the day w10400 deployed; stored rows keep their old label, so
+compare across that day by `green_key`, as below. `ci_jobs.cache_hit` is not null when the earlier green's mark was found.
+Rows from before w10400 hold 0 for that, because actions/cache answers `cache-hit: false` for a restore by key prefix, the only
+kind ffu does: the scoreboard's 0 % was wrong. A mark the API recovered shows only in runs with the `mark=` step (ffu's w10400
+pull request), so in older ones it counts as a miss.
+
+**The mode of a run** is in a step's name, `green_reuse.py said mode=<reuse|quick|full> mark=<cache|api|none>`:
+
+```sql
+SELECT s.name, j.conclusion, count(*) AS runs, round(sum(j.run_s) / 3600.0, 1) AS runner_h, round(avg(j.run_s) / 60.0, 1) AS mean_min
+  FROM ci_runs r CROSS JOIN ci_jobs j INDEXED BY ci_jobs_run ON j.repo = r.repo AND j.run_id = r.run_id AND j.attempt = r.attempt
+  CROSS JOIN ci_steps s INDEXED BY ci_steps_run ON s.repo = r.repo AND s.run_id = r.run_id AND s.attempt = r.attempt
+ WHERE r.repo = 'Final-Factory/ffu' AND r.created_at >= '<from>' AND j.name = 'gate' AND s.name LIKE 'green_reuse.py said mode=%'
+ GROUP BY s.name, j.conclusion
+```
+
+**Finished gate runs labelled `recheck`, by cause** (measured, 2026-12-21 10:30Z to 12-23 about 10:40Z, 238 runs, about 57 runner-hours;
+"before" means a finished run inside that window):
+
+| Cause | Green | Failed | Runner-hours | Mode |
+|---|---|---|---|---|
+| No finished run before: a first gate, mislabelled | 53 | 30 | 20.4 | full |
+| New change after a failure (the author's fix) | 37 | 13 | 12.1 | full |
+| New change after a green | 19 | 2 | 4.9 | full |
+| Same change after a failure | 11 | 3 | 3.0 | full |
+| Same change after a green | 66 | 4 | 17.0 | quick |
+
+**Before, same change after a green** (measured, 2026-12-22 15:15Z to 12-23 07:05Z, 73 runs, another query of the same table):
+median 12.8 min, mean 14.6 min, 17.7 runner-hours in 16 h. Medians by computer: FFBox (loth2400) 14.6 (31 runs), biscuit 4.8 (10),
+LothLaptop 11.7 (19), BEAST 17.5 (13). The mark was restored in 56 of 73; 14 of the 17 others ran on FFBox, whose container could
+not unpack a mark saved on Windows (file owner), so the API recovered it.
+
+**Why they were slow.** Quick mode narrowed the tests only: it built and linted all 27 crates, about two thirds of the job. Of 62
+quick runs replayed from their logs through the new rule (build only what both the pull request and main's move reach), 1 needs
+no build, 14 need 1 to 3 crates, 21 need 4 to 11, 20 need 12 to 20 and 6 need all. The 4 that failed keep the crate that was red.
 
 ## Collection, retention, and daily regression check
 

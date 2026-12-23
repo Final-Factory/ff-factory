@@ -1,6 +1,10 @@
 // w9702: FF Factory's CI priority queue, the pure half (the GitHub half is server/ciQueueWatch.ts). GitHub hands a repo's
-// queued jobs to its self-hosted runners first come, first served: on 2026-12-17 ffu#2686, a frantic CI fix, waited about
-// 30 minutes behind some 40 normal PR gate runs. FF Factory now decides when each of its own PR gate runs starts:
+// queued jobs to its self-hosted runners knowing nothing of priority: on 2026-12-17 ffu#2686, a frantic CI fix, waited about
+// 30 minutes behind some 40 normal PR gate runs. Nor is its order oldest first (w10518, measured on 26 h of ffu's PR gates,
+// 2026-12-22 10:09Z to 12-23 12:21Z): with 3 or more gates waiting the oldest got the runner in 63 of 119 starts (53%; a
+// random pick would give 29%), and of two gates waiting together the newer started first in 94 of 315 pairs (30%), alike
+// on every runner. So a run's place in GitHub's queue promises nothing; only what is kept out of that queue cannot pass it.
+// FF Factory now decides when each of its own PR gate runs starts:
 //
 // - Only about as many gate runs as there are idle matching runners, plus a buffer of QUEUE_BUFFER jobs (and never fewer
 //   than QUEUE_FLOOR runs, so the queue's top runs are never starved by other people's queued jobs), sit in GitHub's
@@ -10,6 +14,10 @@
 //   low), then oldest. Every ADMIT_OLDEST_EVERY-th place goes to the oldest waiter whatever its priority, so normal and
 //   low PRs still move during a stream of urgent ones (ageing alone would let a backlog of aged normals outrank a fresh
 //   frantic).
+// - While a frantic run (or a trunk fix) waits for a runner, nothing lower joins GitHub's queue and what waits there is held
+//   back, unless idle runners are left over for it: any of them could take the runner first (w10518: ffu#3148 was passed by
+//   later, lower gates for 48 min). After FRANTIC_ALONE_MS of that without a break, the oldest lower one gets one place at a
+//   time, so neither a stream of frantic runs nor one GitHub never starts can stop the rest.
 // - On admission the run starts on today's trunk: a branch that already holds the trunk's tip has its run re-run; any
 //   other has the trunk merged in on GitHub (update-branch), whose push starts a fresh run. A conflict starts nothing: the
 //   worker is woken to resolve it, and keeps its place by age when it pushes.
@@ -28,14 +36,20 @@ import type { ActionsRunner } from './repoCi.ts';
 export const QUEUE_BUFFER = 1;
 /**
  * The places that stay in or join GitHub's queue however busy the pool is. Live on 2026-12-18 (09:04Z to 13:08Z) the room
- * alone admitted 1 of 17 held-back ffu runs and 0 of 5 FinalFactory runs (3 of them frantic): GitHub hands a freed runner
- * to the oldest queued job, and the jobs of runs the queue does not order (FFBox, schedules) were always queued, so the
- * room stayed 0 and the queue's own runs starved behind them. With this floor the queue's top runs always wait in GitHub's
- * queue beside the others; the throttle still keeps the rest out of it.
+ * alone admitted 1 of 17 held-back ffu runs and 0 of 5 FinalFactory runs (3 of them frantic): the jobs of runs the queue
+ * does not order (FFBox, schedules) were always queued, so the room stayed 0 and the queue's own runs never got to compete
+ * for a runner. With this floor the queue's top runs always wait in GitHub's queue beside the others; the throttle still
+ * keeps the rest out of it. While a frantic run waits, only frantic runs and trunk fixes use the floor (w10518).
  */
 export const QUEUE_FLOOR = 2;
 /** Every this many admissions one goes to the oldest waiter, whatever its priority (anti-starvation). */
 export const ADMIT_OLDEST_EVERY = 4;
+/**
+ * w10518: how long without a break waiting frantic runs keep every lower run out of GitHub's queue; past it the oldest lower
+ * run gets one place at a time. Longer than any ffu PR gate that ran had waited for its runner (median 4.4 min, 90th
+ * percentile 18.4, longest 40.3; 326 gates, 2026-12-22/23).
+ */
+export const FRANTIC_ALONE_MS = 45 * 60_000;
 /** An admitted run not seen yet counts against the runners this long (a re-run or a merge push takes seconds). */
 export const ADMIT_GRACE_MS = 5 * 60_000;
 /** An admitted entry whose new run never came (a docs-only change runs nothing) is dropped after this. */
@@ -67,10 +81,13 @@ export interface QueueCand {
   held?: boolean;
 }
 
-/** The runners that can take a job asking for `labels` (each one carries them all), and how many are idle. */
+/**
+ * The runners that can take a pull request's job asking for `labels` (each one carries them all), and how many are idle.
+ * w10518: one a runner group reserves for the trunk is left out: idle, it still takes no gate (ffu-beast-3, 2026-12-23).
+ */
 export function poolOf(runners: readonly ActionsRunner[], labels: readonly string[]): { online: number; idle: number } {
   const want = labels.map((l) => l.toLowerCase());
-  const pool = runners.filter((r) => r.status === 'online' && want.every((l) => r.labels.some((x) => x.toLowerCase() === l)));
+  const pool = runners.filter((r) => r.status === 'online' && !r.reserved && want.every((l) => r.labels.some((x) => x.toLowerCase() === l)));
   return { online: pool.length, idle: pool.filter((r) => !r.busy).length };
 }
 
@@ -79,6 +96,7 @@ export function needsPool(runners: readonly ActionsRunner[], pool: readonly stri
   const want = pool.map((l) => l.toLowerCase());
   const job = labels.map((l) => l.toLowerCase());
   return runners.some((r) => {
+    if (r.reserved) return false;
     const has = r.labels.map((x) => x.toLowerCase());
     return want.every((l) => has.includes(l)) && job.every((l) => has.includes(l));
   });
@@ -91,6 +109,9 @@ const prio = (c: QueueCand) => {
 };
 const byPriority = (a: QueueCand, b: QueueCand) => prio(b) - prio(a) || a.since - b.since || a.ref.localeCompare(b.ref);
 const byAge = (a: QueueCand, b: QueueCand) => a.since - b.since || a.ref.localeCompare(b.ref);
+
+/** w10518: a run nothing lower may race for a runner: a frantic one, or a fix of a broken trunk. */
+export const leads = (c: QueueCand) => !!c.trunkFix || c.priority === 'frantic';
 
 /**
  * The queue's order: trunk-fix PRs first, then admitted/recheck runs, then by priority and age, with every
@@ -129,14 +150,31 @@ export interface QueuePlan {
  * The first `room` places (at least QUEUE_FLOOR) stay in or join GitHub's queue; a queued run past them (and one place more, so a run that
  * would start next is not cancelled and started again) is held back. While `paused` (a hold that stops every admission),
  * nothing is admitted or cancelled: the hold cancels what it holds.
+ *
+ * w10518: while a frantic run or a trunk fix waits (`leads`), those alone have the places; the others get only the idle
+ * runners left once every queued job, and each of those, has one. `franticFor`: how long that has lasted; past
+ * FRANTIC_ALONE_MS the oldest of the others has one place. Admitted and recheck runs are never cancelled, and use up that room.
  */
-export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQueued: number; pending: number; jobs: number; admittedSoFar?: number; paused?: boolean; floor?: number }): QueuePlan {
+export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQueued: number; pending: number; jobs: number; admittedSoFar?: number; paused?: boolean; floor?: number; franticFor?: number }): QueuePlan {
   const order = queueOrder(o.cands, o.admittedSoFar ?? 0);
   const room = Math.max(0, Math.floor((o.idle + QUEUE_BUFFER - o.otherQueued - o.pending) / Math.max(1, o.jobs)));
   if (o.paused) return { room, order, cancel: [], admit: [] };
   const protectedCount = order.filter((c) => c.trunkFix || c.admitted || c.recheck).length;
   const hasQueuedTrunkFix = order.some((c) => c.trunkFix && c.queued);
   const places = hasQueuedTrunkFix ? Math.max(room, protectedCount) : Math.max(room, o.floor ?? QUEUE_FLOOR, protectedCount);
+  const lead = order.filter(leads);
+  if (lead.length) {
+    const kept = (c: QueueCand) => !!(c.admitted || c.recheck);
+    const others = order.filter((c) => !leads(c));
+    const overdue = (o.franticFor ?? 0) >= FRANTIC_ALONE_MS;
+    const spare = Math.floor((o.idle - o.otherQueued - o.pending) / Math.max(1, o.jobs)) - lead.length;
+    const left = Math.max(0, Math.max(spare, overdue ? 1 : 0) - others.filter(kept).length);
+    const waiting = others.filter((c) => !kept(c));
+    if (overdue) waiting.sort(byAge);
+    const start = [...lead.slice(0, places), ...others.filter(kept), ...waiting.slice(0, left)];
+    const back = [...lead.slice(hasQueuedTrunkFix ? places : places + 1), ...waiting.slice(left)];
+    return { room, order, admit: start.filter((c) => !c.queued && !c.admitted), cancel: back.filter((c) => c.queued && !kept(c) && !c.trunkFix) };
+  }
   const admit = order.slice(0, places).filter((c) => !c.queued && !c.admitted);
   const cancel = order.slice(hasQueuedTrunkFix ? places : places + 1).filter((c) => c.queued && !c.admitted && !c.trunkFix && !c.recheck);
   return { room, order, cancel, admit };

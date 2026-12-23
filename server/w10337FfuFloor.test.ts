@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Daemon } from '../machine/daemon.ts';
 import { cargoFloorGB, cargoShortOf, isCargoShortWhy } from '../shared/capacity.ts';
 import { CleanupRunner, passLineBytes, runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
 import { DiskRefusals } from './diskRefusals.ts';
@@ -413,4 +414,20 @@ test('w10337: a slot folder that is a link to somewhere else keeps what it point
   slots(root, [{ id: 'slot1' }]);
   assert.equal((await passOver(root, 'on', [])).removed.length, 0);
   assert.ok(fs.existsSync(there));
+});
+
+test('w10337: until the portal has said which workers wait, the daemon tells its clean-up that nobody knows', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337d-'));
+  const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w10337-box', token: 't', repoPath: root, appDir: root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null });
+  t.after(() => {
+    d.shutdown();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const dd = d as unknown as { cleanupGuard(): CleanupGuard; welcomed: boolean; owners?: Record<string, string> };
+  assert.equal(dd.cleanupGuard().waitersUnknown, true);
+  dd.welcomed = true;
+  dd.owners = undefined;
+  assert.equal(dd.cleanupGuard().waitersUnknown, true, 'a portal that names no owners');
+  dd.owners = {};
+  assert.equal(dd.cleanupGuard().waitersUnknown, undefined);
 });

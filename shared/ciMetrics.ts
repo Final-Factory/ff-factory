@@ -95,8 +95,8 @@ export const CI_METRICS: readonly CiMetricDef[] = [
     label: '.ffu-green cache hit rate',
     unit: 'pct',
     direction: 'higher-is-better',
-    goal: 'Reuse prior green runs across runners during pre-merge rechecks',
-    decision: 'Fix cross-runner cache key/compression mismatches when hit rate drops',
+    goal: 'Find the earlier green of a change that already passed, on whichever runner its next run lands',
+    decision: 'Fix the restore of the mark (cache key, compression, file owners) when the rate drops',
     status: 'active',
   },
   // Speed

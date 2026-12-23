@@ -3632,6 +3632,8 @@ export interface CiQueueEntry {
 /** w9702: a repo's CI queue state (AppSettings.ciQueue). */
 export interface CiQueueState {
   entries: CiQueueEntry[];
+  /** w10518: since when, without a break, a frantic run or a trunk fix has waited for a runner (ISO); absent when none does. */
+  franticSince?: string;
   /** The last look that read the runners and runs (fail open: past QUEUE_STALE_MS a held-back wait wakes as before). */
   lookedAt?: string;
   /** Counts, for its record and the report. */

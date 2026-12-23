@@ -15,7 +15,7 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { ADMIT_OLDEST_EVERY, QUEUE_FLOOR, QUEUE_STALE_MS, heldBackText, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
+import { ADMIT_OLDEST_EVERY, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, heldBackText, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
 import { repoCi, type ActionsRun, type ActionsRunner } from './repoCi.ts';
 import { gatesOf } from '../shared/blockers.ts';
 import type { Runner } from './githubTokens.ts';
@@ -45,7 +45,7 @@ test('w9702 order: frantic > urgent > high > normal > low, then oldest; every 4t
 });
 
 test('w9702 plan: room is the idle runners plus one, less other queued jobs and pending admissions; one place more is kept, the rest held back', () => {
-  const cs = [cand('a', 'normal', 0), cand('b', 'normal', 1), cand('c', 'normal', 2), cand('d', 'frantic', 3)];
+  const cs = [cand('a', 'normal', 0), cand('b', 'normal', 1), cand('c', 'normal', 2), cand('d', 'urgent', 3)];
   // No idle runner: room 1 (the buffer). Order d, a, b, c: d keeps its place, a is the one place more, b and c are held back.
   let p = queuePlan({ cands: cs, idle: 0, otherQueued: 0, pending: 0, jobs: 1, floor: 0 });
   assert.equal(p.room, 1);
@@ -73,11 +73,11 @@ test('w9702 plan: room is the idle runners plus one, less other queued jobs and 
   p = queuePlan({ cands: cs, idle: 0, otherQueued: 6, pending: 0, jobs: 1 });
   assert.equal(p.room, 0);
   assert.deepEqual(p.cancel.map((c) => c.ref), ['c'], 'd and a in the floor, b the one place more');
-  const starving = [cand('f', 'frantic', 5, { queued: false }), cand('h', 'high', 0, { queued: false }), cand('n', 'normal', -10, { queued: false })];
+  const starving = [cand('f', 'urgent', 5, { queued: false }), cand('h', 'high', 0, { queued: false }), cand('n', 'normal', -10, { queued: false })];
   p = queuePlan({ cands: starving, idle: 0, otherQueued: 6, pending: 0, jobs: 2 });
-  assert.deepEqual(p.admit.map((c) => c.ref), ['f', 'h'], 'the frantic one is admitted at once into a busy pool');
+  assert.deepEqual(p.admit.map((c) => c.ref), ['f', 'h'], 'the urgent one is admitted at once into a busy pool');
   // An admission not started yet fills a floor place: no more admitted until it shows.
-  p = queuePlan({ cands: [cand('f', 'frantic', 5, { queued: false, admitted: true }), cand('h', 'high', 0, { queued: false, admitted: true }), cand('n', 'normal', -10, { queued: false })], idle: 0, otherQueued: 6, pending: 2, jobs: 1 });
+  p = queuePlan({ cands: [cand('f', 'urgent', 5, { queued: false, admitted: true }), cand('h', 'high', 0, { queued: false, admitted: true }), cand('n', 'normal', -10, { queued: false })], idle: 0, otherQueued: 6, pending: 2, jobs: 1 });
   assert.deepEqual(p.admit, []);
 });
 
@@ -109,6 +109,10 @@ test('w9702 fail open: a queue that has not looked for 10 min holds nothing back
 class FakeGitHub {
   runs: ActionsRun[] = [];
   runners: ActionsRunner[] = [];
+  /** The runner groups restricted to selected workflows, or undefined: GitHub refuses the read (403). */
+  restricted?: Record<number, string[]>;
+  /** Runs that start between the queue's read of the runs and its cancel. */
+  startsLate = new Set<number>();
   behind = new Map<string, number>();
   conflict = new Set<number>();
   heads = new Map<number, string>();
@@ -146,10 +150,17 @@ class FakeGitHub {
     }
     if ((m = /pulls\/(\d+)$/.exec(url))) return ok({ head: this.heads.get(Number(m[1])) ?? '', state: 'open' });
     if ((m = /compare\/main\.\.\.(.+)$/.exec(url))) return ok({ behind_by: this.behind.get(m[1]) ?? 0 });
+    if (/orgs\/Final-Factory\/actions\/runner-groups/.test(url)) {
+      if (!this.restricted) return { code: 1, stdout: '', stderr: 'gh: Resource not accessible by personal access token (HTTP 403)' };
+      const g = /runner-groups\/(\d+)\/runners/.exec(url);
+      if (g) return ok({ runners: this.restricted[Number(g[1])].map((name) => ({ name })) });
+      return ok({ runner_groups: [{ id: 7, restricted_to_workflows: false }, ...Object.keys(this.restricted).map((id) => ({ id: Number(id), restricted_to_workflows: true }))] });
+    }
     if (/orgs\/Final-Factory\/actions\/runners/.test(url)) return ok({ runners: this.runners.map((r) => ({ ...r, labels: r.labels.map((name) => ({ name })) })) });
     if ((m = /actions\/runs\?status=(\w+)/.exec(url))) return ok({ workflow_runs: this.runs.filter((r) => r.status === m![1]) });
     if ((m = /actions\/runs\/(\d+)\/jobs/.exec(url))) {
       const r = this.runs.find((x) => x.id === Number(m![1]));
+      if (r && this.startsLate.has(r.id)) r.status = 'in_progress';
       return ok({ jobs: [{ id: Number(m[1]) * 10, name: 'gate', status: r?.status === 'in_progress' ? 'in_progress' : 'queued', labels: ['ffu'] }] });
     }
     return { code: 1, stdout: '', stderr: `fake gh: no route for ${args.join(' ')}` };
@@ -292,7 +303,7 @@ test('w9702 watch: the floor admits held-back runs while other people\'s jobs ke
   s.waiter('w1', 101, 'aaa1111', 'normal', -40);
   s.waiter('w2', 102, 'bbb2222', 'normal', -30);
   s.waiter('w3', 103, 'ccc3333', 'normal', -20);
-  s.waiter('w4', 104, 'ddd4444', 'frantic', -1);
+  s.waiter('w4', 104, 'ddd4444', 'urgent', -1);
   for (const [i, h] of ['aaa1111', 'bbb2222', 'ccc3333', 'ddd4444'].entries()) s.gh.gate(11 + i, h);
   for (let i = 0; i < 4; i++) s.gh.gate(50 + i, `eee555${i}`, 'queued', { head_branch: `ffbox-${i}` });
   await s.run(1, 1);
@@ -435,4 +446,90 @@ test('w9702: the trunk merged in by the queue moves the merge on green to the ne
   assert.equal(store.work.get('w1')!.blocked!.mergeOnGreen!.head, to.toLowerCase(), 'merged at the commit whose CI the gate waits on');
   assert.equal(store.work.get('w1')!.blocked!.mergeOnGreen!.report, 'DONE: w1', 'the report it left is kept');
   assert.equal(store.work.get('w2')!.blocked!.mergeOnGreen!.head, 'c'.repeat(40), 'another pull request is untouched');
+});
+
+// ——— w10518: a waiting frantic run is not raced by lower ones; a runner reserved for the trunk is no room ———
+
+test('w10518 plan: while a frantic run waits nothing lower joins or stays in GitHub\'s queue, but idle runners left over are used', () => {
+  const cs = [cand('f', 'frantic', 5), cand('u', 'urgent', 0), cand('h', 'high', -5, { queued: false }), cand('l', 'low', -90, { queued: false })];
+  const plan = (o: Partial<Parameters<typeof queuePlan>[0]>) => {
+    const p = queuePlan({ cands: cs, idle: 0, otherQueued: 6, pending: 0, jobs: 1, ...o });
+    return { admit: p.admit.map((c) => c.ref), cancel: p.cancel.map((c) => c.ref) };
+  };
+  assert.deepEqual(plan({}), { admit: [], cancel: ['u'] });
+  // Not even on the oldest waiter's turn, nor for the one idle runner the frantic run itself is to take.
+  assert.deepEqual(plan({ admittedSoFar: ADMIT_OLDEST_EVERY - 1 }), { admit: [], cancel: ['u'] });
+  assert.deepEqual(plan({ idle: 1, otherQueued: 0 }), { admit: [], cancel: ['u'] });
+  // Runners to spare once every queued job and the frantic run have one: no race, so no runner idles.
+  assert.deepEqual(plan({ idle: 3, otherQueued: 0 }), { admit: ['h'], cancel: [] });
+  // A held-back frantic run is admitted alone; a CI-held one leads nothing.
+  assert.deepEqual(plan({ cands: [{ ...cs[0], queued: false }, ...cs.slice(1)] }), { admit: ['f'], cancel: ['u'] });
+  assert.deepEqual(plan({ cands: [{ ...cs[0], held: true }, ...cs.slice(1)] }), { admit: ['h'], cancel: [] });
+  // Runs already let through (admitted, a freshness recheck) are never cancelled.
+  assert.deepEqual(plan({ cands: [cs[0], cand('a', 'high', 0, { admitted: true }), cand('r', 'low', 0, { recheck: true })] }), { admit: [], cancel: [] });
+});
+
+test('w10518 plan: past FRANTIC_ALONE_MS the oldest lower run gets one place at a time (no starvation)', () => {
+  const f = cand('f', 'frantic', 5);
+  const u = cand('u', 'urgent', 0);
+  const l = cand('l', 'low', -90, { queued: false });
+  const plan = (cands: QueueCand[], franticFor: number) => queuePlan({ cands, idle: 0, otherQueued: 6, pending: 0, jobs: 1, franticFor });
+  assert.deepEqual(plan([f, u, l], FRANTIC_ALONE_MS - 1).admit, []);
+  const p = plan([f, u, l], FRANTIC_ALONE_MS);
+  assert.deepEqual([p.admit.map((c) => c.ref), p.cancel.map((c) => c.ref)], [['l'], ['u']]);
+  // Its place stays taken until its run starts.
+  assert.deepEqual(plan([f, { ...u, queued: false }, { ...l, admitted: true, queued: true }], FRANTIC_ALONE_MS).admit, []);
+});
+
+test('w10518 watch: lower runs wait held back until the frantic run starts; after 45 min of waiting the oldest goes in', async (t) => {
+  const s = await setup(t, repoCi(FFU)!, QUEUE_FLOOR);
+  s.gh.pool(0, 2);
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'urgent', -30);
+  s.waiter('w3', 103, 'ccc3333', 'frantic', -1);
+  for (const [i, h] of ['aaa1111', 'bbb2222', 'ccc3333'].entries()) s.gh.gate(11 + i, h);
+  await s.run(1, 1);
+  assert.deepEqual(s.gh.cancelled.sort(), [11, 12]);
+  await s.run(2, 44);
+  assert.deepEqual(s.gh.reran, [], 'nothing lower while the frantic run waits');
+  await s.run(46, 47);
+  assert.deepEqual(s.gh.reran, [11], 'the oldest, one at a time');
+  s.gh.runs.find((r) => r.id === 13)!.status = 'in_progress';
+  await s.run(48, 48);
+  assert.deepEqual(s.gh.reran, [11, 12], 'the frantic run started: the floor is open again');
+  assert.equal(s.store.settings.ciQueue?.['final-factory/ffu']?.franticSince, undefined);
+  assert.equal(s.wakes.length, 0);
+});
+
+test('w10518 watch: a run that started after the queue read the runs is not cancelled', async (t) => {
+  const s = await setup(t);
+  s.gh.pool(0, 2);
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'frantic', -1);
+  s.gh.gate(11, 'aaa1111');
+  s.gh.gate(12, 'bbb2222');
+  s.gh.startsLate.add(11);
+  await s.run(1, 1);
+  assert.deepEqual(s.gh.cancelled, []);
+  assert.match(s.lines.join('\n'), /#101: not held back, run 11 has started/);
+});
+
+test('w10518 pool: an idle runner reserved for the trunk by its runner group is no room for a PR gate', async (t) => {
+  const labels = ['self-hosted', 'Windows', 'ffu-windows', 'ffu'];
+  assert.deepEqual(poolOf([{ name: 'r', status: 'online', busy: false, labels, reserved: true }, { name: 'b', status: 'online', busy: true, labels }], ['ffu']), { online: 1, idle: 0 });
+  // GitHub's own list of restricted groups; and, when it answers 403, the repo's configured names.
+  for (const [restricted, name] of [[{ 8: ['main-only'] }, 'main-only'], [undefined, 'ffu-beast-3']] as const) {
+    const s = await setup(t);
+    s.gh.restricted = restricted as Record<number, string[]> | undefined;
+    s.gh.pool(0, 2);
+    s.gh.runners.push({ name, status: 'online', busy: false, labels });
+    for (const [i, h] of ['aaa1111', 'bbb2222', 'ccc3333'].entries()) {
+      s.waiter(`w${i + 1}`, 101 + i, h, 'normal', -40 + i);
+      s.gh.gate(11 + i, h);
+    }
+    await s.run(1, 1);
+    // Room 0 idle + 1, and one place more: the third is held back. Counted idle, the reserved runner kept all three queued.
+    assert.deepEqual(s.gh.cancelled, [13], name);
+    assert.match(s.lines.join('\n'), /run 13: 0 of 2 runners idle/);
+  }
 });
