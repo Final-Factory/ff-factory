@@ -1,7 +1,7 @@
+import { execFileOffThread } from './spawnThread.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
 import { gitExecFile } from './safeGit.ts';
 import type { CleanupPolicy } from './config.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from '../shared/types.ts';
@@ -1009,7 +1009,8 @@ export type GithubContains = (slug: string, sha: string, timeoutMs: number) => P
 
 const gh = (args: string[], timeoutMs: number) =>
   new Promise<string>((resolve, reject) =>
-    execFile('gh', args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' } }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
+    // w10397: started off the loop: this start held LothDesktop's daemon 31.1 s (2026-12-23 07:05Z)
+    execFileOffThread('gh', args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' } }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
   );
 
 const defaultBranches = new Map<string, string>();
