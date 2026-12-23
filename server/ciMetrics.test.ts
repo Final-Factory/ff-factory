@@ -45,6 +45,39 @@ test('CI_METRICS registry defines goal, decision, and status for every metric', 
   assert.equal(metricChangeState({ direction: 'higher-is-better' }, 50, 80), 'better');
 });
 
+test('green marks: a restored one is a hit whatever cache-hit said, a missed one a miss, a first gate neither (w10400)', async () => {
+  const { history, cleanup } = tmpHistory();
+  try {
+    const run = (runId: number, hour: number, greenKey: string, cacheHit: 0 | 1 | null, conclusion = 'success'): CiRunRecord => {
+      const at = `2026-12-21T${String(hour).padStart(2, '0')}:00:00Z`;
+      const times = { createdAt: at, startedAt: at, completedAt: at.replace(':00:00Z', ':10:00Z'), queueS: 0, runS: 600 };
+      return {
+        repo: FFU_REPO, runId, attempt: 1, workflow: 'ci.yml', name: 'ci', event: 'pull_request', reason: 'pr-gate', branch: 'b',
+        sha: String(runId), pr: 5, request: null, status: 'completed', conclusion, ...times, runnerS: 600, greenKey, url: null,
+        jobs: [{ jobId: runId * 10, name: 'gate', status: 'completed', conclusion, runner: 'r', computer: 'c', ...times, cacheHit, steps: [] }],
+      };
+    };
+    history.addCiRuns([
+      run(1, 1, 'aaaa', null, 'failure'), // a first gate, red
+      run(2, 2, 'aaaa', null), // the same change, no green yet
+      run(3, 3, 'aaaa', 0), // restored, as stored before w10400
+      run(4, 4, 'aaaa', 1), // restored
+      run(5, 5, 'aaaa', null), // passed before, mark not found
+      run(6, 6, 'aaaa', null, 'cancelled'),
+      run(7, 7, 'bbbb', null), // a new change
+    ]);
+    const { snapshot } = await deriveWindowSnapshot(history, {
+      repo: FFU_REPO,
+      sinceIso: '2026-12-21T00:00:00Z',
+      untilIso: '2026-12-22T00:00:00Z',
+      read: async (sql, ...args) => history.all(sql, ...args),
+    });
+    assert.deepEqual(snapshot.cost.greenCache, { hits: 2, misses: 1, hitPct: 66.7 });
+  } finally {
+    cleanup();
+  }
+});
+
 test('percentile interpolates median and p90 accurately', () => {
   assert.equal(percentile([], 50), null);
   assert.equal(percentile([10], 50), 10);
@@ -180,7 +213,7 @@ test('deriveWindowSnapshot, buildScoreboard, markers, and test_history queries w
             completedAt: '2026-12-20T10:18:00Z',
             queueS: 120,
             runS: 900,
-            cacheHit: 0,
+            cacheHit: null,
             steps: [
               { stepNum: 1, name: 'test build', category: 'compile', conclusion: 'success', startedAt: '2026-12-20T10:03:00Z', completedAt: '2026-12-20T10:13:00Z', runS: 600 },
               { stepNum: 2, name: 'fast suite', category: 'test', conclusion: 'success', startedAt: '2026-12-20T10:13:00Z', completedAt: '2026-12-20T10:18:00Z', runS: 300 },
@@ -328,8 +361,8 @@ test('deriveWindowSnapshot, buildScoreboard, markers, and test_history queries w
     assert.equal(snapshot.mergedPrs, 2);
     assert.equal(snapshot.mainHealth.breaks, 1);
     assert.equal(snapshot.cost.greenCache.hits, 1);
-    assert.equal(snapshot.cost.greenCache.misses, 1);
-    assert.equal(snapshot.cost.greenCache.hitPct, 50);
+    assert.equal(snapshot.cost.greenCache.misses, 0);
+    assert.equal(snapshot.cost.greenCache.hitPct, 100);
     assert.equal(snapshot.speed.openedToMergedMin.p50, 17.5); // median of 20m and 15m
 
     const sb = await buildScoreboard(history, {

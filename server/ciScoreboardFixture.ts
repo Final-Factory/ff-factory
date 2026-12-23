@@ -78,7 +78,7 @@ export function scoreboardFixture(dataDir: string, scale = 1): TestHistory {
   const addRun = insert('runs', 'source,key,repo,ci_run,attempt,sha,pr,branch,finished,tests,passed,failed,skipped,total_ms,changes,recorded');
   const addResult = insert('results', 'run_id,test_id,outcome,ms');
   const addFailure = insert('failures', 'run_id,test_id,message,label,reason');
-  const addCiRun = insert('ci_runs', 'repo,run_id,attempt,workflow,event,reason,branch,sha,pr,status,conclusion,created_at,started_at,completed_at,queue_s,run_s,runner_s,recorded,compile_error');
+  const addCiRun = insert('ci_runs', 'repo,run_id,attempt,workflow,event,reason,branch,sha,pr,status,conclusion,created_at,started_at,completed_at,queue_s,run_s,runner_s,recorded,compile_error,green_key');
   const addJob = insert('ci_jobs', 'repo,job_id,run_id,attempt,name,status,conclusion,created_at,started_at,completed_at,queue_s,run_s,cache_hit');
   const addStep = insert('ci_steps', 'repo,job_id,run_id,attempt,step_num,name,category,conclusion,started_at,completed_at,run_s');
   const addPr = insert('ci_prs', 'repo,pr,title,merge_sha,request,state,created_at,merged_at,updated_at,blames');
@@ -149,7 +149,7 @@ export function scoreboardFixture(dataDir: string, scale = 1): TestHistory {
         const queue = int(0, 300);
         const ran = conclusion === 'cancelled' && rnd() < 0.5 ? 0 : int(60, 1800);
         const done = at + (queue + ran) * 1000;
-        addCiRun(repo, id, attempt, p.workflow, main ? 'push' : 'pull_request', p.reason, main ? 'main' : 'b', sha, p.ofPr?.pr ?? null, 'completed', conclusion, iso(at), ran ? iso(at + queue * 1000) : null, iso(done), queue, ran, ran * 3, iso(done), compile ? 'error[E0308]: mismatched types' : null);
+        addCiRun(repo, id, attempt, p.workflow, main ? 'push' : 'pull_request', p.reason, main ? 'main' : 'b', sha, p.ofPr?.pr ?? null, 'completed', conclusion, iso(at), ran ? iso(at + queue * 1000) : null, iso(done), queue, ran, ran * 3, iso(done), compile ? 'error[E0308]: mismatched types' : null, !main && p.ofPr ? `key-${p.ofPr.pr}-${id % 2}` : null);
         const jobs = Math.max(1, Math.round(shape.jobs + int(-2, 2)));
         for (let j = 0; j < jobs; j++) {
           const jobRan = ran && int(Math.ceil(ran / 2), ran);

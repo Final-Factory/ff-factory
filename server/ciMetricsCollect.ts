@@ -107,7 +107,10 @@ export function stepCategoryOf(name: string): CiStepCategory {
   return 'other';
 }
 
-/** Extract green_reuse tree-diff key and cache hit status from ffu gate step names (zero log downloads). */
+/** Extract green_reuse's change key, and whether an earlier green's mark was found, from ffu gate step names (zero log
+ *  downloads). cacheHit is 1 when it was, else null (no earlier green, or not found). w10400: actions/cache's cache-hit
+ *  is `true` only on an exact key and ffu restores by prefix, so `--hit "false"` means restored too. A mark the API
+ *  recovered shows only in the `mark=` step name. */
 export function extractGreenReuseInfo(steps: readonly { name: string }[]): { greenKey: string | null; cacheHit: 0 | 1 | null } {
   let greenKey: string | null = null;
   let cacheHit: 0 | 1 | null = null;
@@ -115,8 +118,7 @@ export function extractGreenReuseInfo(steps: readonly { name: string }[]): { gre
     if (!s.name.includes('green_reuse.py')) continue;
     const km = /--key\s+"?([0-9a-f]{12,64})"?/i.exec(s.name);
     if (km) greenKey = km[1]!.toLowerCase();
-    const hm = /--hit\s+"?(true|false)"?/i.exec(s.name);
-    if (hm) cacheHit = hm[1]!.toLowerCase() === 'true' ? 1 : 0;
+    if (/--hit\s+"?(?:true|false)"?/i.test(s.name) || /\bmark=(?:cache|api)\b/.test(s.name)) cacheHit = 1;
   }
   return { greenKey, cacheHit };
 }
@@ -197,8 +199,8 @@ export function classifyRunReason(
   if (ev === 'schedule') return 'schedule';
   if (ev === 'pull_request' || ev === 'pull_request_target') {
     const greenHit = jobs.some((j) => j.cacheHit === 1);
-    const mergeMainMsg = !!run.commitMessage && /^merge (?:branch ['"]main['"]|remote-tracking branch ['"]origin\/main['"])/i.test(run.commitMessage);
-    if (greenHit || hasPriorGreen || (mergeMainMsg && wf === 'ci.yml')) return 'recheck';
+    // Not on a "Merge branch 'main'" head commit alone (w10400): 83 of 238 such runs were the pull request's first gate.
+    if (greenHit || hasPriorGreen) return 'recheck';
     return 'pr-gate';
   }
   return 'other';
