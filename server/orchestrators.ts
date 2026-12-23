@@ -72,7 +72,7 @@ import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKi
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
-import { barredWorkOf, minPriorityText } from '../shared/capacity.ts';
+import { barredWorkOf, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
 import { workBarText, workBarsOf } from '../shared/workSettings.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
@@ -5057,6 +5057,19 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
+   * w10337: say outright whether a request builds an FFU checkout (decide_work ffu_build): isFfuCargoWork then reads neither its
+   * repo nor its words. One that builds none takes no ffu build slot and is not held to the disk space of a cold cargo build.
+   */
+  setFfuBuildMark(w: WorkItem, build: boolean, by: string, note: string): string {
+    const was = isFfuCargoWork(w);
+    w.ffuBuildMark = { build, at: this.now().toISOString(), by, note: clip(note.trim(), 300) };
+    this.roomFlags.delete(w.id);
+    this.stamp(w, `${by}: ${build ? 'builds an FFU checkout' : 'builds no FFU checkout'}, said outright (w10337; it read as ${was ? 'FFU build work' : 'no FFU build work'}): ${clip(note.trim(), 200)}`);
+    this.store.putWork(w);
+    return build ? `${w.id} is FFU build work now (w10337): it needs an ffu build slot and room for a cold cargo build.` : `${w.id} builds no FFU checkout now (w10337), whatever its repo or words say: it takes no ffu build slot, and only the ordinary disk warning line holds for it.`;
+  }
+
+  /**
    * w6931: what `w` needs of a computer, said outright after it was filed (decide_work seat, update_work needs, or a
    * requester's note saying "needs game"). Filing decides it once (w1098, resolveNeeds), and a guess from the words can be
    * wrong: w5403 named ff-factory early in its brief, was guessed agent, and three starts in its game sandbox
@@ -5533,7 +5546,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** The dispatcher decides about a request (decide_work); the requesters' orchestrators get the reply. */
-  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; seat?: 'game' | 'agent'; pin?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined>; _autoDispatch?: boolean }): string {
+  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; ffu_build?: boolean; seat?: 'game' | 'agent'; pin?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined>; _autoDispatch?: boolean }): string {
     let keptBefore: WorkBlocker[] = [];
     const w = this.requireWork(input.id);
     if (w.approval?.state === 'pending') throw new Error(`${w.id} waits for a person to approve it (intake); it is not yours to decide yet`);
@@ -5553,6 +5566,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (input.window !== undefined) {
       const decided = this.decide({ ...input, window: undefined });
       return `${this.setWindowMark(this.requireWork(input.id), input.window, 'dispatcher', input.note)} ${decided}`.trim();
+    }
+    // w10337: whether it builds an FFU checkout, said outright: isFfuCargoWork reads no words for it after this.
+    if (input.ffu_build !== undefined) {
+      const decided = this.decide({ ...input, ffu_build: undefined });
+      return `${this.setFfuBuildMark(this.requireWork(input.id), input.ffu_build, 'dispatcher', input.note)} ${decided}`.trim();
     }
     // w6931: what it needs of a computer, said outright: start_agent places it by this after.
     if (input.seat !== undefined) {

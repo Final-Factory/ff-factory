@@ -798,6 +798,13 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      work, so the request reads "lothdesktop: its sandbox drive has 12.5 GB free, under the 30 GB a new FFU (cargo) worker
      needs (w3396)" and stays Queued. start_agent refuses the dispatcher the same (unless `disk_cleanup`). Unknown free
      space fits. Other work is not held by it: the host guard's 20 GB and 10 GB lines (hostHealth) still apply to all.
+   - **Work that builds no FFU checkout is not FFU build work** (w10337). A standalone repro program filed under
+     Final-Factory/ffu (w10329) waited hours for 30 GB of free space and an ffu build slot it never needed. `isFfuCargoWork`
+     (`shared/capacity.ts`) now answers no for a request marked `decide_work ffu_build: false` (`WorkItem.ffuBuildMark`; true
+     marks it as build work whatever its words say), and for one whose title, brief or start prompt says outright that the
+     work needs, uses, takes or builds no ffu slot, checkout or build (`saysNoFfuBuild`). It then needs neither a slot nor
+     the 30 GB; the host guard's own disk lines still hold. Ledger notes are not read for it: "waiting on CI, uses no ffu
+     slot" is about that hour. A computer barred from build work (`noBuildWork`) still goes by the repo and the words.
    - **FFU rows on the same files run at once, each told of the other** (w5197, lothsahn, 2026-11-23: "Let FFU look requests
      run at once; each merges main before pushing, and the later PR fixes conflicts"). w4553 had held an FFU request Blocked
      while other FFU work in flight edited one of its files: five look requests on `crates/ffu-render/src/mesh.wgsl` (w5147,

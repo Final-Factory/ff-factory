@@ -12204,6 +12204,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           report: z.union([z.enum(REPORT_KINDS), z.literal(false)]).optional().describe('w2541, with any action: false takes a report mark back. w5223: mark none (yours files a worker note, no DONE gate).'),
           timed: z.boolean().optional().describe('w3720: false: times nothing (a determinism pair); true: measures timing. Beats its words.'),
           window: z.boolean().optional().describe('true: draws a window (never on a locked screen); false: headless'),
+          ffu_build: z.boolean().optional().describe('w10337: false: builds no FFU checkout (no ffu slot, no 30 GB disk floor)'),
           pin: z.string().max(60).optional().describe('The one computer it can run on; why in note; "none" lifts'),
           seat: z.enum(['game', 'agent']).optional().describe('w6931: game (editor, player) or agent (light folder)'),
           blockers: z.array(BLOCKER_SHAPE).max(6).optional().describe(`block: SEVERAL things it waits on (a request waiting for w727's PR and w752's fix has two). It starts only when ALL have cleared. Replaces what it waited on. Same shape as blocker.`),
@@ -12228,12 +12229,12 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           }
           // w4634: without an action only the flags change; the action's own fields need one.
           if (!a.action) {
-            const flags = a.seat !== undefined || a.timed !== undefined || a.window !== undefined || a.pin !== undefined || a.report !== undefined || a.pair_legs !== undefined || a.pair_menus !== undefined || a.pair_steam !== undefined || a.pair_split !== undefined || !!a.pair_allow?.length;
+            const flags = a.seat !== undefined || a.timed !== undefined || a.window !== undefined || a.ffu_build !== undefined || a.pin !== undefined || a.report !== undefined || a.pair_legs !== undefined || a.pair_menus !== undefined || a.pair_steam !== undefined || a.pair_split !== undefined || !!a.pair_allow?.length;
             const actionOnly = (['into', 'session_ids', 'needs', 'drop_leg', 'blocker', 'blockers', 'add_blocker', 'override_gate', 'for', 'no_previews'] as const).filter((k) => a[k] !== undefined);
             if (questions !== undefined) actionOnly.push('questions' as never);
             if (title !== undefined) actionOnly.push('title' as never);
             if (actionOnly.length) throw new Error(`decide_work: ${actionOnly.join(', ')} belong${actionOnly.length === 1 ? 's' : ''} to an action; give the action (${DECISIONS.join(', ')}).`);
-            if (!flags) throw new Error(`decide_work needs an action (${DECISIONS.join(', ')}), or, to change only a flag, that flag alone (seat, timed, window, pin, report, pair_legs, pair_menus, pair_steam, pair_split, pair_allow) with no action (w4634).`);
+            if (!flags) throw new Error(`decide_work needs an action (${DECISIONS.join(', ')}), or, to change only a flag, that flag alone (seat, timed, window, ffu_build, pin, report, pair_legs, pair_menus, pair_steam, pair_split, pair_allow) with no action (w4634).`);
           }
           // Workers given a request are titled for it (w575): link names the job. (A merge moves no worker: only a request
           // nobody works on yet can be merged.)

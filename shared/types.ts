@@ -3164,6 +3164,12 @@ export interface WorkItem {
    */
   windowMark?: { window: boolean; at: string; by: string; note: string };
   /**
+   * w10337: whether its work builds an FFU checkout, said outright (decide_work ffu_build true or false): isFfuCargoWork then
+   * reads no words for it. false: it takes no ffu build slot and only the ordinary disk warning line holds for it, not the
+   * 30 GB a cold cargo build needs.
+   */
+  ffuBuildMark?: { build: boolean; at: string; by: string; note: string };
+  /**
    * Its last hand-back (w1532, server/machinePause.ts): its worker's machine was paused, so it was taken off that worker and
    * Queued for another computer, whose worker picks it up from `branch` with `note` (the worker's own line, or where it
    * stopped) and the `message` that would have resumed it, in its handover.
