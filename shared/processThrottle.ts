@@ -21,9 +21,13 @@ export interface ProcessThrottleEvent {
   action: 'lowered' | 'raised' | 'suspended' | 'resumed';
   /** Affected worker session id. */
   session: string;
-  /** Affected processes (pid and image name, capped at MAX_THROTTLE_PROCS). */
+  /** Affected processes (pid and image name, capped at MAX_THROTTLE_PROCS; game servers and players first, throttleProcs). */
   procs: ProcessThrottleProc[];
-  /** Target priority class name (e.g. "BelowNormal") for `ci_first` lowered events. */
+  /** w10355: how many processes were affected, when `procs` was cut. */
+  total?: number;
+  /** w10355: how long the longest of them had been lowered or suspended, for `raised` and `resumed` events. */
+  ms?: number;
+  /** Target priority class name for `ci_first` events: "BelowNormal" when lowered; "Normal" when a live game process was raised. */
   priority?: string;
   /** Bench ticket id (e.g. "t00002321") for `bench_quiet` events. */
   ticket?: string;
@@ -34,41 +38,63 @@ export interface ProcessThrottleEvent {
 export const MAX_THROTTLE_PROCS = 12;
 export const THROTTLE_LOG_FILE = 'throttle-log.jsonl';
 
-function procList(procs: readonly ProcessThrottleProc[], cap = 8): string {
-  const head = procs.slice(0, cap).map((p) => `${p.pid} ${p.image}`).join(', ');
-  return procs.length > cap ? `${head}, ... (+${procs.length - cap} more)` : head;
+/** Game servers first, then other game processes, then build tools: a cut list still names what a playtest feels. */
+function rank(image: string): number {
+  if (/^ffu-server/i.test(image)) return 0;
+  return /^(ffu|ffu-bots[\w-]*|finalfactory)(\.exe)?$/i.test(image) ? 1 : 2;
+}
+
+/** w10355: an event's `procs` (capped, game processes first) and, when that cut some, `total`. */
+export function throttleProcs(all: readonly ProcessThrottleProc[]): Pick<ProcessThrottleEvent, 'procs' | 'total'> {
+  const procs = [...all].sort((a, b) => rank(a.image) - rank(b.image)).slice(0, MAX_THROTTLE_PROCS);
+  return { procs, ...(all.length > procs.length ? { total: all.length } : {}) };
+}
+
+const countOf = (e: ProcessThrottleEvent) => Math.max(e.total ?? 0, e.procs.length);
+
+function procList(e: ProcessThrottleEvent, cap = 8): string {
+  const head = e.procs.slice(0, cap).map((p) => `${p.pid} ${p.image}`).join(', ');
+  const more = countOf(e) - Math.min(cap, e.procs.length);
+  return more > 0 ? `${head}, ... (+${more} more)` : head;
+}
+
+function span(ms: number): string {
+  const s = Math.round(ms / 1000);
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`;
 }
 
 /** Concise one-line notice delivered to the affected session's next tool result (w9269). */
 export function formatThrottleNote(e: ProcessThrottleEvent): string {
-  const n = e.procs.length;
-  const list = n ? `: ${procList(e.procs)}` : '';
+  const n = countOf(e);
+  const list = e.procs.length ? `: ${procList(e)}` : '';
+  const after = e.ms !== undefined ? ` after up to ${span(e.ms)}` : '';
   const why = e.why ? ` (${e.why})` : '';
   if (e.source === 'ci_first') {
     if (e.action === 'lowered') {
       const prio = e.priority ?? 'BelowNormal';
       return `[FF Factory] ${e.at}: ci first lowered ${n} of your process(es) to ${prio}${why}${list}. Your processes still run at lower priority than CI, so timings may be slower than normal.`;
     }
-    return `[FF Factory] ${e.at}: ci first raised ${n} of your process(es) back to their previous priority${why}${list}.`;
+    return `[FF Factory] ${e.at}: ci first raised ${n} of your process(es) ${e.priority ? `to ${e.priority}` : 'back to their previous priority'}${after}${why}${list}.`;
   }
   const ticket = e.ticket ? ` (${e.ticket})` : '';
   if (e.action === 'suspended') {
     return `[FF Factory] ${e.at}: bench quiet${ticket} suspended ${n} of your process(es)${why}${list}. Delays or timeouts during this window are from this external pause, not a hang.`;
   }
-  return `[FF Factory] ${e.at}: bench quiet${ticket} resumed ${n} of your process(es)${why}${list}.`;
+  return `[FF Factory] ${e.at}: bench quiet${ticket} resumed ${n} of your process(es)${after}${why}${list}.${e.ms !== undefined ? ' They did not run in that time: leave it out of timings, tick rates and soak lengths.' : ''}`;
 }
 
 /** One grep-friendly line for `portal_logs` (`source: "process_throttle"`). */
 export function formatThrottleLogLine(machine: string, e: ProcessThrottleEvent): string {
-  const list = e.procs.length ? `: ${procList(e.procs, MAX_THROTTLE_PROCS)}` : '';
+  const list = e.procs.length ? `: ${procList(e, MAX_THROTTLE_PROCS)}` : '';
   const detail = [
     e.priority ? `to=${e.priority}` : '',
     e.ticket ? `ticket=${e.ticket}` : '',
+    e.ms !== undefined ? `after=${Math.round(e.ms / 1000)}s` : '',
     e.why ? `(${e.why})` : '',
   ]
     .filter(Boolean)
     .join(' ');
-  return `[${e.at}] ${machine} session=${e.session} ${e.source} ${e.action} ${e.procs.length} proc(s)${detail ? ` ${detail}` : ''}${list}`;
+  return `[${e.at}] ${machine} session=${e.session} ${e.source} ${e.action} ${countOf(e)} proc(s)${detail ? ` ${detail}` : ''}${list}`;
 }
 
 /** Validate and clamp a wire/file event before storing or formatting. */
@@ -92,6 +118,8 @@ export function sanitizeThrottleEvent(raw: unknown): ProcessThrottleEvent | unde
     const image = String((p as Record<string, unknown>).image ?? '?').slice(0, 80);
     if (Number.isInteger(pid) && pid > 0) procs.push({ pid, image });
   }
+  const total = Number.isInteger(r.total) && (r.total as number) > procs.length ? (r.total as number) : undefined;
+  const ms = typeof r.ms === 'number' && Number.isFinite(r.ms) && r.ms >= 0 ? r.ms : undefined;
   const priority = typeof r.priority === 'string' && r.priority ? r.priority.slice(0, 32) : undefined;
   const ticket = typeof r.ticket === 'string' && r.ticket ? r.ticket.slice(0, 32) : undefined;
   const why = typeof r.why === 'string' && r.why ? r.why.slice(0, 160) : undefined;
@@ -101,6 +129,8 @@ export function sanitizeThrottleEvent(raw: unknown): ProcessThrottleEvent | unde
     action,
     session,
     procs,
+    ...(total !== undefined ? { total } : {}),
+    ...(ms !== undefined ? { ms } : {}),
     ...(priority ? { priority } : {}),
     ...(ticket ? { ticket } : {}),
     ...(why ? { why } : {}),
