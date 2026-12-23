@@ -65,6 +65,33 @@ test('w10285: run 51237712274 check-oracle OOM log is classified as a machine fa
   assert.equal(classifyMachineFailure(CHECK_ORACLE_JOB, realFail), undefined);
 });
 
+test('w10546: warp_tests SIGKILL (runs 51258057318 and 51271866357) is classified as a machine kill; a timed-out test is not', () => {
+  // Run 51258057318 (PR #3098 leg 1): warp_tests reports (exit -9, SIGKILL: ...) with low swap.
+  const leg1 = [
+    '2026-12-23T06:46:05.769Z warp_tests: FAILED: ffu-render ffu_render 2/2 (exit -9, SIGKILL: the kernel\'s OOM killer, likely; peak 3121 MB); ffu-render ffu_render 1/2 (exit -9, SIGKILL: the kernel\'s OOM killer, likely; peak 3638 MB)',
+    '2026-12-23T06:46:05.925Z 06:46:05Z build gate: done after 530 s, exit 1; 6.1 of 26.5 GB available, swap 0.1 of 8.0 GB free',
+    '2026-12-23T06:46:06.059Z ##[error]Process completed with exit code 1.',
+  ].join('\n');
+  assert.match(oomKill(leg1)!, /warp_tests: FAILED.*swap 0\.1 of 8\.0 GB free/);
+  assert.equal(classifyMachineFailure({ conclusion: 'failure' }, leg1)?.kind, 'oom');
+
+  // Run 51271866357 (PR #3098 leg 2): OOM kill freed 3.5 GB before build_gate logged swap 2.2 of 8.0 GB free.
+  const leg2 = [
+    '2026-12-23T08:30:27.982Z warp_tests: FAILED: ffu-render ffu_render 2/2 (exit -9, SIGKILL: the kernel\'s OOM killer, likely; peak 3579 MB)',
+    '2026-12-23T08:30:28.149Z 08:30:28Z build gate: done after 391 s, exit 1; 10.3 of 26.5 GB available, swap 2.2 of 8.0 GB free',
+    '2026-12-23T08:30:28.277Z ##[error]Process completed with exit code 1.',
+  ].join('\n');
+  assert.equal(classifyMachineFailure({ conclusion: 'failure' }, leg2)?.kind, 'exit-137');
+
+  // A run_tests_parallel test timeout ("exit -9: timed out:") must NOT be classified as a machine kill.
+  const timeout = [
+    '2026-12-23T09:16:26.000Z exit -9: timed out: world_ff1::the_ff1_worlds_station_sits_in_its_cells after 600s (limit 600s)',
+    '2026-12-23T09:16:26.100Z ##[error]Process completed with exit code 1.',
+  ].join('\n');
+  assert.equal(oomKill(timeout), undefined);
+  assert.equal(classifyMachineFailure({ conclusion: 'failure' }, timeout), undefined);
+});
+
 test('w10285: FfuPostMergeWatch suppresses red-main alarm, triggers one automatic job rerun, and records infrastructure verdict for OOM kill', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10285-'));
   const alarms: string[] = [];

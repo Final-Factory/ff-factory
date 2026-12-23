@@ -237,3 +237,111 @@ test('the collector reads each red main run\'s logs once, tries a failed read ag
     assert.deepEqual(asked.sort(), [11, 20, 20]);
     assert.deepEqual(pages, [1, 2, 1, 1]);
   }));
+
+test('w10546: OOM-killed red main runs (#3087 exit 137, #3098 warp_tests SIGKILL) classify as infrastructure, not gate-missed or flaky', () =>
+  withFixture(async (f) => {
+    const oom3087 = [
+      '2026-12-23T03:45:22.271Z run_tests_parallel: waits for memory: -786 MB free, 5392 MB needed (9.2 of 26.5 GB available, swap 0.2 of 8.0 GB free)',
+      '2026-12-23T03:46:24.708Z ##[error]Process completed with exit code 137.',
+    ].join('\n');
+    const oom3098Leg1 = [
+      '2026-12-23T06:46:05.769Z warp_tests: FAILED: ffu-render ffu_render 2/2 (exit -9, SIGKILL: the kernel\'s OOM killer, likely; peak 3121 MB)',
+      '2026-12-23T06:46:05.925Z build gate: done after 530 s, exit 1; 6.1 of 26.5 GB available, swap 0.1 of 8.0 GB free',
+      '2026-12-23T06:46:06.059Z ##[error]Process completed with exit code 1.',
+    ].join('\n');
+    const oom3098Leg2 = [
+      '2026-12-23T08:30:27.982Z warp_tests: FAILED: ffu-render ffu_render 2/2 (exit -9, SIGKILL: the kernel\'s OOM killer, likely; peak 3579 MB)',
+      '2026-12-23T08:30:28.277Z ##[error]Process completed with exit code 1.',
+    ].join('\n');
+    const downstreamMissingArtifact = '2026-12-23T06:56:57.526Z ##[error]artifact download incomplete: linux windows\n2026-12-23T06:56:57.570Z ##[error]Process completed with exit code 1.';
+
+    f.merged(3087, '2026-12-23T03:26:00Z');
+    f.merged(3098, '2026-12-23T05:34:00Z');
+    // #3087 had no main_verdicts row and a failed step "Run rm -rf crosscheck-out" (category: test).
+    // #3098 leg 1 had verdict "not reproduced" before w10285 deployed.
+    f.h.noteMainVerdict(FFU_REPO, { tip: shaOf(3098), verdict: 'not reproduced' });
+
+    const mkRun = (id: number, pr: number, at: string, conclusion: string) => ({
+      id, runAttempt: 1, workflow: 'ci.yml', name: 'ci', event: 'workflow_dispatch', branch: 'main', sha: shaOf(pr),
+      pr: null, status: 'completed', conclusion, createdAt: at, startedAt: at, updatedAt: at, commitMessage: null, url: null,
+    });
+    const mkJob = (id: number, name: string, conclusion: string, stepName: string) => ({
+      id, name, status: 'completed', conclusion, runnerName: 'ffu-biscuit', createdAt: '2026-12-23T03:27:00Z',
+      startedAt: '2026-12-23T03:27:00Z', completedAt: '2026-12-23T03:46:00Z',
+      steps: [{ number: 1, name: stepName, conclusion, startedAt: '2026-12-23T03:27:00Z', completedAt: '2026-12-23T03:46:00Z' }],
+    });
+    const jobsByRun: Record<number, ReturnType<typeof mkJob>[]> = {
+      100: [mkJob(1001, 'check-oracle', 'failure', 'Run rm -rf crosscheck-out')],
+      101: [mkJob(1011, 'check-oracle', 'success', 'Run rm -rf crosscheck-out')],
+      102: [
+        mkJob(1021, 'check (Linux)', 'failure', 'renderer golden images on lavapipe'),
+        mkJob(1022, 'crosscompare', 'failure', 'download'),
+      ],
+      103: [mkJob(1031, 'check (Linux)', 'failure', 'renderer golden images on lavapipe')],
+    };
+    const logsByJob: Record<number, string> = {
+      1001: oom3087,
+      1021: oom3098Leg1,
+      1022: downstreamMissingArtifact,
+      1031: oom3098Leg2,
+    };
+    f.h.setMeta(`ci_metrics_pr_backfill_done:${FFU_REPO}`, SINCE);
+    const collector = new CiMetricsCollector({
+      cfg: { dataDir: '', testHistory: { enabled: true, repo: GAME_REPO, ffuRepo: FFU_REPO } },
+      history: f.h,
+      now: () => Date.parse('2026-12-23T09:00:00.000Z'),
+      backfillDays: 2,
+      gh: {
+        runs: async (repo, { page, created }) =>
+          repo === FFU_REPO && page === 1 && !created
+            ? [
+                mkRun(100, 3087, '2026-12-23T03:27:00Z', 'failure'),
+                mkRun(101, 3090, '2026-12-23T04:40:00Z', 'success'),
+                mkRun(102, 3098, '2026-12-23T05:43:00Z', 'failure'),
+                mkRun(103, 3099, '2026-12-23T07:03:00Z', 'failure'),
+              ]
+            : [],
+        jobs: async (_repo, id) => jobsByRun[id]!,
+        prs: async () => [],
+        jobLog: async (_repo, id) => logsByJob[id],
+      },
+    });
+    await collector.look();
+
+    const breaks = (await deriveMainBreaks(f.h, FFU_REPO, SINCE, '2026-12-23T09:00:00.000Z', async (sql, ...args) => f.h.all(sql, ...args))).breaks;
+    assert.deepEqual(
+      breaks.map((b) => ({ pr: b.pr, cause: b.cause })),
+      [
+        { pr: 3087, cause: 'infrastructure' },
+        { pr: 3098, cause: 'infrastructure' },
+      ],
+    );
+  }));
+
+test('w10546: an fp-labelled flake does not hijack failedTests[0] ahead of non-fp failures in the same red batch', () =>
+  withFixture(async (f) => {
+    const FLAKE = 'ffu-client/ui_drive::flying_up_to_the_first_guardian_field_plays_the_guardian_cinematic';
+    const HANG = 'ffu-headless/crosscheck_golden::(binary)';
+    f.merged(3100, '2026-12-23T05:00:00Z');
+    // PR #3100 had a green gate that ran FLAKE (but not HANG).
+    f.h.addCiRuns([
+      {
+        repo: FFU_REPO, runId: 50, attempt: 1, workflow: 'ci.yml', name: 'ci', event: 'pull_request', reason: 'pr-gate', branch: 'b3100',
+        sha: shaOf(3100), pr: 3100, request: null, status: 'completed', conclusion: 'success',
+        createdAt: '2026-12-23T04:00:00Z', startedAt: '2026-12-23T04:00:00Z', completedAt: '2026-12-23T04:30:00Z',
+        queueS: 0, runS: 1800, runnerS: 1800, greenKey: null, url: null, jobs: [],
+      },
+    ]);
+    f.h.addRun(
+      { source: 'pr-gate', key: 'gate3100', repo: FFU_REPO, ciRun: 50, attempt: 1, sha: shaOf(3100), pr: 3100, finished: '2026-12-23T04:30:00Z' },
+      [{ name: FLAKE, outcome: 'pass', ms: 100 }],
+    );
+    f.batch(51, '2026-12-23T05:10:00Z', 3100, 'failure', { legs: [[200, [FLAKE]], [8700, [HANG]]] });
+    const flakeRow = f.h.all('SELECT f.id FROM failures f JOIN tests t ON t.id = f.test_id WHERE t.name = ?', FLAKE)[0]!;
+    f.h.label(Number(flakeRow.id), 'fp', 'passed alone on rerun', 'worker:test');
+
+    const breaks = await f.breaks();
+    assert.equal(breaks.length, 1);
+    assert.equal(breaks[0]!.test, HANG);
+    assert.equal(breaks[0]!.cause, 'gate-missed');
+  }));

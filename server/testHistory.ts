@@ -394,7 +394,7 @@ CREATE TABLE IF NOT EXISTS ci_runs(
   repo TEXT NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL, workflow TEXT NOT NULL, name TEXT,
   event TEXT NOT NULL, reason TEXT NOT NULL, branch TEXT, sha TEXT, pr INTEGER, request TEXT,
   status TEXT NOT NULL, conclusion TEXT, created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT,
-  queue_s INTEGER, run_s INTEGER, runner_s INTEGER, green_key TEXT, url TEXT, recorded TEXT NOT NULL, compile_error TEXT,
+  queue_s INTEGER, run_s INTEGER, runner_s INTEGER, green_key TEXT, url TEXT, recorded TEXT NOT NULL, compile_error TEXT, machine_kill TEXT,
   PRIMARY KEY(repo, run_id, attempt)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs(repo, created_at);
 CREATE INDEX IF NOT EXISTS ci_runs_pr ON ci_runs(repo, pr);
@@ -561,7 +561,8 @@ export type WriterJob =
   | { op: 'dedupeCiFiles' }
   | { op: 'addCiRuns'; runs: readonly CiRunRecord[] }
   | { op: 'addCiPrs'; prs: readonly CiPrRecord[] }
-  | { op: 'noteCompileError'; repo: string; runId: number; attempt: number; error: string };
+  | { op: 'noteCompileError'; repo: string; runId: number; attempt: number; error: string }
+  | { op: 'noteMachineKill'; repo: string; runId: number; attempt: number; reason: string };
 export type WriterAsk = { id: number; now: number } & WriterJob;
 export type WriterAnswer = { id: number; result?: unknown; error?: string };
 
@@ -591,6 +592,8 @@ export class TestHistory {
     if (!(this.db.prepare('PRAGMA table_info(tests)').all() as Row[]).some((c) => c.name === 'repo')) this.db.exec('ALTER TABLE tests ADD COLUMN repo TEXT');
     // w10304: a database made before a red main run's compile error and a fix's blamed pull requests were kept.
     if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'compile_error')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN compile_error TEXT');
+    // w10546: a database made before a red main run's machine/OOM kill was kept.
+    if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'machine_kill')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN machine_kill TEXT');
     if (!(this.db.prepare('PRAGMA table_info(ci_prs)').all() as Row[]).some((c) => c.name === 'blames')) this.db.exec('ALTER TABLE ci_prs ADD COLUMN blames TEXT');
     this.db.prepare('UPDATE tests SET repo = ? WHERE repo IS NULL').run(GAME_REPO);
     this.db.exec('CREATE INDEX IF NOT EXISTS tests_repo ON tests(repo)');
@@ -705,10 +708,20 @@ export class TestHistory {
     this.db.prepare('UPDATE ci_runs SET compile_error = ? WHERE repo = ? AND run_id = ? AND attempt = ?').run(error.slice(0, 200), repo, runId, attempt);
   }
 
-  /** w10304: red main batches since `sinceIso` whose logs no one has read for a compile error, newest first, with their failed jobs. */
+  /** noteMachineKill in the writer thread. */
+  noteMachineKillApart(repo: string, runId: number, attempt: number, reason: string): Promise<void> {
+    return this.ask({ op: 'noteMachineKill', repo, runId, attempt, reason });
+  }
+
+  /** w10546: keep what a red main run's logs say of a machine/OOM kill; '' = read, none there (null = not read yet). */
+  noteMachineKill(repo: string, runId: number, attempt: number, reason: string) {
+    this.db.prepare('UPDATE ci_runs SET machine_kill = ? WHERE repo = ? AND run_id = ? AND attempt = ?').run(reason.slice(0, 200), repo, runId, attempt);
+  }
+
+  /** w10304, w10546: red main batches since `sinceIso` whose logs no one has read for a compile error or machine kill, newest first, with their failed jobs. */
   unreadRedMainRuns(repo: string, sinceIso: string, limit: number): { runId: number; attempt: number; jobs: number[] }[] {
     const rows = this.db
-      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion = 'failure' AND compile_error IS NULL AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
+      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion = 'failure' AND (compile_error IS NULL OR machine_kill IS NULL) AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
       .all(repo, sinceIso, limit) as Row[];
     const jobs = this.db.prepare("SELECT job_id FROM ci_jobs WHERE repo = ? AND run_id = ? AND attempt = ? AND conclusion = 'failure' ORDER BY job_id");
     return rows.map((r) => ({

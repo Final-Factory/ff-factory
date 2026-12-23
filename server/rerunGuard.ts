@@ -181,8 +181,8 @@ function segments(lines: string[]): string[][] {
   return out;
 }
 
-/** w6140: a SIGKILLed process: bash's job report ("<script>: line 51: 344007 Killed"), exit 137, or cargo's signal 9, or Python subprocess's negative return code (ffu's run_tests_parallel.py: "(exit -9)", w6229; only -9). */
-const KILLED = /\bline \d+:\s+\d+ Killed\b|##\[error\]Process completed with exit code 137\.|signal: 9, SIGKILL|\(exit -9\)/;
+/** w6140, w10546: a SIGKILLed process: bash's job report ("<script>: line 51: 344007 Killed"), exit 137, cargo's signal 9, or Python subprocess's negative return code (run_tests_parallel.py: "(exit -9)", w6229; warp_tests.py: "(exit -9, SIGKILL: ...)", w10546; only -9). */
+const KILLED = /\bline \d+:\s+\d+ Killed\b|##\[error\]Process completed with exit code 137\.|signal: 9, SIGKILL|\(exit -9(?:,|\))/;
 const STEP_START = /##\[group\]Run /;
 const STEP_FAILED = /##\[error\]Process completed with exit code \d+\./;
 /** w6140: ffu's tools/ci-runners/runner_health.sh line, and its warning when swap is over 90 % full. */
@@ -190,8 +190,8 @@ const HEALTH = /runner health \(([^)]*)\): available (\d+) MB of (\d+) MB, swap 
 const SWAP_FULL = /##\[warning\]swap is 100 % full/;
 /** w10285: ffu's run_tests_parallel.py / build_gate.py swap line (e.g. "swap 0.0 of 8.0 GB free" right before an OOM kill that frees swap before runner_health.sh runs). */
 const GATE_SWAP = /\bswap (\d+(?:\.\d+)?) of (\d+(?:\.\d+)?) GB free\b/i;
-/** w10285: a step killed by SIGKILL (exit code 137) with no real failure anywhere in the log. */
-const EXIT_137 = /##\[error\]Process completed with exit code 137\./;
+/** w10285, w10546: a step or warp_tests process killed by SIGKILL (exit code 137 or `(exit -9, SIGKILL...`) with no real failure anywhere in the log (does not match `exit -9: timed out:`). */
+const EXIT_137 = /##\[error\]Process completed with exit code 137\.|\(exit -9,\s*SIGKILL\b/;
 /**
  * w6140: available memory under this share of RAM at the health step counts as memory pressure. The step runs after the
  * kill freed the killed process's memory (biscuit-2 read 5611 of 27186 MB then, 21 %), so a low reading there means the
