@@ -1514,6 +1514,12 @@ every worker's PATH read it (`machine/leftovers.ts`, beside `ff-leftovers list/e
   not listed", and `check` calls it KEEP. In w5165 (LothDesktop, 2026-11-23) the 12 slots read 1.3 GB each (15.7 GB) as
   DELETE, `remove` refused them, emptying them with `remove-slot` freed almost nothing, and the emptied slots stayed DELETE
   rows at 0 MB.
+  Each row is printed once judged (folders needing no git check first, four at a time), and the command stops 90 s after its
+  start (`--seconds <n>`, 0 for none; w10362). A step with no progress for 60 s, or still waiting at the end, is printed as
+  `STALLED` with the repo or read it waited on; its folder is KEEP, the ones never reached are listed under `NOT JUDGED`, and
+  the exit code is 3. Why: on LothDesktop, 2026-12-23, it looked hung for 19 minutes. With the CPUs at 100% and about 160
+  threads queued every process start took 2-9 s (`whoami` too), and it started about nine gits per repo for 102 repos, one
+  after another, and printed nothing before the last.
 - `ff-leftovers check <path>...`: the same verdict for paths about to be deleted; exit 1 if any is to be kept. The check's own
   process and the shells that ran it never count as "a running process plays from" a slot (w3204).
 - `ff-leftovers remove-slot <slot>...`: empties idle player slots (`<install>/players/slot<K>-<P>`) as `player_slots.py prune`

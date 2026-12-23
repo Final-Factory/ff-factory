@@ -1306,7 +1306,7 @@ export interface Freeable {
  * is inside what is deleted; links are matched by device and inode (bigint: NTFS file ids pass 2^53), which Node reads on
  * Windows, macOS and Linux. A file whose inode is unknown (0) and has more than one link counts as not freed.
  */
-export async function freeableBytes(roots: string[], o: { inTotal?: boolean[]; budget?: number } = {}): Promise<{ each: Freeable[]; together: Freeable }> {
+export async function freeableBytes(roots: string[], o: { inTotal?: boolean[]; budget?: number; onRoot?: (root: string) => void } = {}): Promise<{ each: Freeable[]; together: Freeable }> {
   const budget = o.budget ?? 2_000_000;
   const links = new Map<string, { size: number; nlink: number; per: number[] }>();
   const each: Freeable[] = roots.map(() => ({ bytes: 0, freed: 0 }));
@@ -1315,6 +1315,7 @@ export async function freeableBytes(roots: string[], o: { inTotal?: boolean[]; b
   const nested = roots.map((r, i) => !counted[i] || roots.some((x, j) => j !== i && counted[j] && within(r, x) && (norm(r) !== norm(x) || j < i)));
   const together: Freeable = { bytes: 0, freed: 0 };
   for (let i = 0; i < roots.length; i++) {
+    o.onRoot?.(roots[i]!);
     const stack = [roots[i]!];
     let seen = 0;
     while (stack.length && seen++ < budget) {
