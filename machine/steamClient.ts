@@ -1,9 +1,11 @@
 // The machine's Steam client (w2459, shared/steam.ts): installed, running, signed in, as which account, read cheaply and
 // reported to the portal, which places a pair run that needs Steam only on computers signed in to it. It reads only Steam's
-// own keys and files: on Windows `reg query` of HKCU\Software\Valve\Steam (SteamPath, ActiveProcess\ActiveUser, which Steam
-// sets to the signed-in account id and back to 0 at sign-out) and `tasklist` for steam.exe; on macOS and Linux Steam's
-// registry.vdf (the same keys) and pgrep. The display name comes from <Steam>/config/loginusers.vdf, read for the signed-in
-// account's PersonaName and WantsOfflineMode only: its login name is never kept, logged or sent. No drive is scanned.
+// own keys and files: on Windows `reg query` of HKCU\Software\Valve\Steam (SteamPath, ActiveProcess\ActiveUser and
+// ActiveProcess\pid, which Steam sets to the running steam.exe pid and signed-in account id, and back to 0 at clean exit)
+// and `tasklist /FI "PID eq <pid>"` to verify that exact pid is a live steam.exe (w10717: a stale ActiveProcess with a
+// missing, dead, or reused pid reads as not running); on macOS and Linux Steam's registry.vdf (the same keys) and pgrep.
+// The display name comes from <Steam>/config/loginusers.vdf, read for the signed-in account's PersonaName and
+// WantsOfflineMode only: its login name is never kept, logged or sent. No drive is scanned.
 // Beside it, the desktop session (readDesktopSession): whether the screen is locked, since a pair run's menus need clicks.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -70,6 +72,31 @@ export function unixSteamPlaces(platform: NodeJS.Platform, home: string): { root
   ];
 }
 
+/** Whether `tasklist /FI "PID eq <pid>" /NH /FO CSV` shows `image` running at that exact `pid`. */
+export function tasklistHasPid(stdout: string, pid: number, image: string): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  const wantImage = image.toLowerCase();
+  const wantPid = String(pid);
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.startsWith('"')) continue;
+    const fields = [...line.matchAll(/"((?:[^"]|"")*)"/g)].map((m) => m[1].replace(/""/g, '"'));
+    if (fields[0]?.toLowerCase() === wantImage && fields[1] === wantPid) return true;
+  }
+  return false;
+}
+
+/** Positive integer PIDs from `pgrep` stdout (one per line). */
+export function parsePids(stdout: string): Set<number> {
+  const out = new Set<number>();
+  for (const token of stdout.trim().split(/\s+/)) {
+    if (/^\d+$/.test(token)) {
+      const n = Number(token);
+      if (Number.isInteger(n) && n > 0) out.add(n);
+    }
+  }
+  return out;
+}
+
 /** Read the Steam client once. Never throws. */
 export async function readSteamClient(d: SteamClientDeps): Promise<SteamClient> {
   const checkedAt = d.now().toISOString();
@@ -81,18 +108,30 @@ export async function readSteamClient(d: SteamClientDeps): Promise<SteamClient> 
       const base = await d.run('reg', ['query', 'HKCU\\Software\\Valve\\Steam', '/v', 'SteamPath'], RUN);
       root = base.code === 0 ? regValue(base.stdout, 'SteamPath') : undefined;
       if (!root || !d.exists(path.join(root, 'steam.exe'))) return { checkedAt, installed: false, running: false };
-      const act = await d.run('reg', ['query', 'HKCU\\Software\\Valve\\Steam\\ActiveProcess', '/v', 'ActiveUser'], RUN);
+      const act = await d.run('reg', ['query', 'HKCU\\Software\\Valve\\Steam\\ActiveProcess'], RUN);
       accountId = act.code === 0 ? dword(regValue(act.stdout, 'ActiveUser')) : undefined;
-      const t = await d.run('tasklist', ['/FI', 'IMAGENAME eq steam.exe', '/NH', '/FO', 'CSV'], RUN);
-      running = /^"steam\.exe"/im.test(t.stdout);
+      const activePid = act.code === 0 ? dword(regValue(act.stdout, 'pid')) : undefined;
+      if (activePid && activePid > 0) {
+        const t = await d.run('tasklist', ['/FI', `PID eq ${activePid}`, '/NH', '/FO', 'CSV'], RUN);
+        running = t.code === 0 && tasklistHasPid(t.stdout, activePid, 'steam.exe');
+      } else {
+        running = false;
+      }
     } else {
       const place = unixSteamPlaces(d.platform, d.home).find((p) => d.exists(path.join(p.root, 'config')) || d.exists(p.registry));
       if (!place) return { checkedAt, installed: false, running: false };
       root = place.root;
       const reg = d.read(place.registry);
-      accountId = reg ? dword(String(vdfGet(parseVdf(reg), 'Registry', 'HKCU', 'Software', 'Valve', 'Steam', 'ActiveProcess', 'ActiveUser') ?? '')) : undefined;
+      const active = reg ? vdfGet(parseVdf(reg), 'Registry', 'HKCU', 'Software', 'Valve', 'Steam', 'ActiveProcess') : undefined;
+      accountId = dword(String(vdfGet(active, 'ActiveUser') ?? ''));
+      const activePid = dword(String(vdfGet(active, 'pid') ?? ''));
       const p = await d.run('pgrep', ['-x', d.platform === 'darwin' ? 'steam_osx' : 'steam'], RUN);
-      running = p.code === 0 && /\d/.test(p.stdout);
+      const livePids = p.code === 0 ? parsePids(p.stdout) : new Set<number>();
+      running = livePids.size > 0;
+      if (activePid !== undefined && !(activePid > 0 && livePids.has(activePid))) {
+        // Stale ActiveProcess (pid 0, dead, or belonging to another process): never trust its ActiveUser.
+        accountId = undefined;
+      }
     }
     const base: SteamClient = { checkedAt, installed: true, running };
     if (!running || !accountId) return base;

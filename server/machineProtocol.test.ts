@@ -292,7 +292,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // portal-queued FFU requests for machine-side ffu-slot contention. An older daemon ignores it; an older portal omits it.
 // w10337 (no bump): `cleanup_room` (portal to daemon): FFU work was just refused there for disk space, run a low-space pass now.
 // Nothing answers it. An older daemon's switch has no such case and drops it, so its passes stay on their timer; an older portal never sends it.
-const DECIDED = { protocol: 9, fingerprint: 'cec6d3cdb0500839' };
+// w10659 (no bump): `lightRetire?` in the hello and `retire?` on the `sandbox` delete op (portal to daemon), both optional. An older
+// daemon offers no lightRetire, so it is never asked to retire; an older portal ignores the first and never sends the second.
+const DECIDED = { protocol: 9, fingerprint: '14505eea8a891db0' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -1,0 +1,53 @@
+/**
+ * The limit on light agent folders per computer (w10659). A folder was deleted only once its workers' requests were over, so a
+ * computer kept one for every worker waiting on CI, a build slot or a person: lothdesktop had 41 on 2026-12-23, each with its
+ * clones and its copy of the tool caches (`cache/slots/agentN`), beside 9 GB free. Nothing here refuses a start: above the
+ * limit the release pass retires folders (PlaceAgain.lightRetire), those of the longest stopped workers first, and such a
+ * worker resumes in a new folder.
+ */
+export type LightCapMode = 'off' | 'warn' | 'on';
+
+/** Config lightFolderCap: how it runs everywhere (`default`), and a computer's own mode, or its own limit as a number. */
+export interface LightFolderCapConfig {
+  default?: LightCapMode;
+  machines?: Record<string, LightCapMode | number>;
+}
+
+/** The least a derived limit is: a computer set to run one or two agents still keeps some waiting workers' folders. */
+export const LIGHT_CAP_FLOOR = 4;
+
+const isMode = (v: unknown): v is LightCapMode => v === 'off' || v === 'warn' || v === 'on';
+const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 999;
+
+/**
+ * What applies on `machine`. The limit is `agents`, the agents that may be mid-turn there at once (totalAgentCapOf: 20 for
+ * lothdesktop), so every agent that can run has a folder and only waiting ones lose theirs, but never under LIGHT_CAP_FLOOR. A value the portal does not know
+ * (a hand-edited config) reads as "warn", the side that deletes nothing.
+ */
+export function lightCapOf(c: unknown, machine: string, agents: number): { mode: LightCapMode; cap: number } {
+  agents = Math.max(LIGHT_CAP_FLOOR, agents);
+  if (c === undefined || c === null) return { mode: 'on', cap: agents };
+  if (typeof c !== 'object') return { mode: 'warn', cap: agents };
+  const cfg = c as LightFolderCapConfig;
+  const mode = cfg.default === undefined ? 'on' : isMode(cfg.default) ? cfg.default : 'warn';
+  const own = cfg.machines && typeof cfg.machines === 'object' ? Object.entries(cfg.machines).find(([k]) => k.toLowerCase() === machine.toLowerCase())?.[1] : undefined;
+  if (own === undefined) return { mode, cap: agents };
+  if (isCount(own)) return { mode, cap: own };
+  return { mode: isMode(own) ? own : 'warn', cap: agents };
+}
+
+/** Why `v` is no valid lightFolderCap setting (set_app_config), or undefined. */
+export function lightCapConfigError(v: unknown): string | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return 'lightFolderCap must be an object: { default?: "off"|"warn"|"on", machines?: { <machine id>: "off"|"warn"|"on"|<limit> } }';
+  const c = v as Record<string, unknown>;
+  for (const k of Object.keys(c)) if (k !== 'default' && k !== 'machines') return `lightFolderCap has no key "${k}" (default, machines)`;
+  if (c.default !== undefined && !isMode(c.default)) return 'lightFolderCap.default must be "off", "warn" or "on"';
+  if (c.machines !== undefined) {
+    if (!c.machines || typeof c.machines !== 'object' || Array.isArray(c.machines)) return 'lightFolderCap.machines must be an object of machine id to "off", "warn", "on" or a limit';
+    for (const [k, m] of Object.entries(c.machines)) if (!isMode(m) && !isCount(m)) return `lightFolderCap.machines.${k} must be "off", "warn", "on" or a whole number from 1 to 999`;
+  }
+  return undefined;
+}
+
+/** What a retiring delete's answer lists the folder's repositories after (machine/lightFolders.ts), for the worker's next message. */
+export const RETIRED_HELD = ' It held: ';
