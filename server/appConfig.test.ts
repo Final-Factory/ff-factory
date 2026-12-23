@@ -742,6 +742,24 @@ test('app config (w10758): ciGroupedRecheck is "off" or "on", owner-only, live; 
   assert.equal(cfg.ciGroupedRecheck, undefined);
 });
 
+test('app config (w10758): ciEarlyConflictFront is "off", "on" or integer 1..50, owner-only, live; null puts back default ("off")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciEarlyConflictFront'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciEarlyConflictFront'));
+  assert.throws(() => normalizeSetting('ciEarlyConflictFront', 'yes'), /"off"/);
+  assert.throws(() => normalizeSetting('ciEarlyConflictFront', 0), /1\.\.50/);
+  assert.throws(() => normalizeSetting('ciEarlyConflictFront', 51), /1\.\.50/);
+  assert.throws(() => normalizeSetting('ciEarlyConflictFront', 4.5), /1\.\.50/);
+  setAppConfig(file, cfg, 'ciEarlyConflictFront', 'on');
+  assert.equal(cfg.ciEarlyConflictFront, 'on');
+  setAppConfig(file, cfg, 'ciEarlyConflictFront', 5);
+  assert.equal(cfg.ciEarlyConflictFront, 5);
+  setAppConfig(file, cfg, 'ciEarlyConflictFront', 'off');
+  assert.equal(cfg.ciEarlyConflictFront, 'off');
+  setAppConfig(file, cfg, 'ciEarlyConflictFront', null);
+  assert.equal(cfg.ciEarlyConflictFront, undefined);
+});
+
 test('app config (w7100): checkoutPin is settable by an admin (not owner-only, so the way back needs no owner), validated; null puts back the built-in default', (t) => {
   const { file, cfg } = setup(t);
   assert.ok(SETTABLE_KEYS.includes('checkoutPin'));
