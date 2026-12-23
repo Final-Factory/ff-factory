@@ -442,6 +442,9 @@ echo "ok: the vault key is root's and loaded by the portal; values and credentia
 # Whose tokens (w512, docs/vault.md): a person's tokens kept on the host go into the vault with fff-vm vault-sync, never
 # printed; a classic GitHub token is refused; a second sync changes nothing; a removed file removes its entry; the key's
 # spare copy on the host matches the VM's key.
+# Pause the periodic vault-pull timer while this section tests manual vault-sync/add-claude/vault-pull; otherwise a
+# scheduled fff-vm-vault-pull.service tick can race with `fff-vm vault-pull` and copy vault-ci3-1 first.
+systemctl stop fff-vm-vault-pull.timer fff-vm-vault-pull.service
 # No head at the end of the pipe: under pipefail its early exit would SIGPIPE the writers.
 rnd() { local s; s=$(head -c 96 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9'); printf '%s' "${s:0:$1}"; }
 ct="sk-ant-oat01-$(rnd 44)"
@@ -507,6 +510,7 @@ rm -f "$f"
 /usr/local/sbin/fff-vm vault-sync --prune >/dev/null 2>&1 || true
 if g 'sudo fffctl vault list --names' | matches -x 'vault-ci3-1'; then fail "deleting the host file and syncing did not remove the entry"; fi
 rm -rf /etc/fff-vm/secrets/people/ci3
+systemctl start fff-vm-vault-pull.timer
 echo "ok: fffctl vault add-claude from stdin, the host's copy (0600, logged by name and last four characters), a sync keeps the entry, delete + sync removes it"
 # fffctl migrate (w499) in a real guest: the wrapper, node in the release, ssh as fff with the portal's key. No BEAST here,
 # so it cannot connect: it says so, prints the line that authorizes the key, and changes nothing. (The modes themselves
