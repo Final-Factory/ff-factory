@@ -1,14 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Query, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import {
   CLAUDE_SMOKE_MODEL_DEFAULT,
   installedSdkVersion,
+  isLinuxMusl,
   parseClaudeVersion,
   resolveSdkBinary,
   runClaudeSmoke,
   type SmokeQueryFn,
 } from './claudeSmoke.ts';
+import { tmpDir } from './testTmp.ts';
 
 function fakeQueryStream(messages: Partial<SDKMessage>[], delayMs = 0): SmokeQueryFn {
   return () =>
@@ -111,4 +115,135 @@ test('w10137: runClaudeSmoke fails on SDK error result, missing model id, or tim
   });
   assert.equal(timedOut.ok, false);
   assert.match(timedOut.error ?? '', /timed out/);
+});
+
+test('w10281: isLinuxMusl detects glibc vs musl without process.report.getReport', () => {
+  const origGetReport = process.report?.getReport;
+  if (process.report) {
+    process.report.getReport = () => {
+      throw new Error('process.report.getReport must not be called');
+    };
+  }
+  try {
+    // Non-Linux platforms never read /proc/self/maps or /lib.
+    assert.equal(
+      isLinuxMusl({
+        platform: 'win32',
+        readFile: () => assert.fail('must not read /proc/self/maps on win32'),
+        readdir: () => assert.fail('must not read /lib on win32'),
+      }),
+      false,
+    );
+    assert.equal(
+      isLinuxMusl({
+        platform: 'darwin',
+        readFile: () => assert.fail('must not read /proc/self/maps on darwin'),
+        readdir: () => assert.fail('must not read /lib on darwin'),
+      }),
+      false,
+    );
+
+    // Linux glibc detected from /proc/self/maps even if /lib has a musl loader installed.
+    assert.equal(
+      isLinuxMusl({
+        platform: 'linux',
+        readFile: () => '7f0000-7f1000 r-xp 00000000 08:01 123 /lib/x86_64-linux-gnu/libc.so.6\n',
+        readdir: () => ['ld-musl-x86_64.so.1'],
+      }),
+      false,
+    );
+
+    // Linux musl detected from /proc/self/maps.
+    assert.equal(
+      isLinuxMusl({
+        platform: 'linux',
+        readFile: () => '7f0000-7f1000 r-xp 00000000 08:01 123 /lib/ld-musl-x86_64.so.1\n',
+        readdir: () => [],
+      }),
+      true,
+    );
+    assert.equal(
+      isLinuxMusl({
+        platform: 'linux',
+        readFile: () => '7f0000-7f1000 r-xp 00000000 08:01 123 /usr/lib/libc.musl-aarch64.so.1\n',
+        readdir: () => [],
+      }),
+      true,
+    );
+
+    // Fallback to /lib/ld-musl-*.so.1 when /proc/self/maps is unreadable.
+    assert.equal(
+      isLinuxMusl({
+        platform: 'linux',
+        readFile: () => {
+          throw new Error('EACCES');
+        },
+        readdir: () => ['ld-musl-aarch64.so.1'],
+      }),
+      true,
+    );
+    assert.equal(
+      isLinuxMusl({
+        platform: 'linux',
+        readFile: () => {
+          throw new Error('EACCES');
+        },
+        readdir: () => ['x86_64-linux-gnu'],
+      }),
+      false,
+    );
+    assert.equal(
+      isLinuxMusl({
+        platform: 'linux',
+        readFile: () => {
+          throw new Error('EACCES');
+        },
+        readdir: () => {
+          throw new Error('ENOENT');
+        },
+      }),
+      false,
+    );
+  } finally {
+    if (process.report && origGetReport) process.report.getReport = origGetReport;
+  }
+});
+
+test('w10281: resolveSdkBinary handles win32, darwin, linux glibc, and linux musl without calling process.report.getReport', () => {
+  const dir = tmpDir('sdk-bin-');
+  const place = (pkg: string, bin: string) => {
+    const full = path.join(dir, 'node_modules', pkg, bin);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, 'bin');
+    return full;
+  };
+  const winBin = place('@anthropic-ai/claude-agent-sdk-win32-x64', 'claude.exe');
+  const macBin = place('@anthropic-ai/claude-agent-sdk-darwin-arm64', 'claude');
+  const glibcBin = place('@anthropic-ai/claude-agent-sdk-linux-x64', 'claude');
+  const muslBin = place('@anthropic-ai/claude-agent-sdk-linux-x64-musl', 'claude');
+  const glibcArmBin = place('@anthropic-ai/claude-agent-sdk-linux-arm64', 'claude');
+
+  const origGetReport = process.report?.getReport;
+  if (process.report) {
+    process.report.getReport = () => {
+      throw new Error('process.report.getReport must not be called');
+    };
+  }
+  try {
+    assert.equal(resolveSdkBinary(dir, 'win32', 'x64'), winBin);
+    assert.equal(resolveSdkBinary(dir, 'darwin', 'arm64'), macBin);
+    assert.equal(resolveSdkBinary(dir, 'linux', 'x64', { musl: false }), glibcBin);
+    assert.equal(resolveSdkBinary(dir, 'linux', 'x64', { musl: true }), muslBin);
+    assert.equal(resolveSdkBinary(dir, 'linux', 'arm64', { musl: true }), glibcArmBin, 'musl falls back to glibc package when -musl is absent');
+    assert.equal(resolveSdkBinary(dir, 'linux', 'x64'), glibcBin, 'default resolution never calls getReport');
+    // On glibc, a musl-only package is not selected.
+    const muslOnlyDir = tmpDir('sdk-bin-musl-only-');
+    const onlyMusl = path.join(muslOnlyDir, 'node_modules', '@anthropic-ai', 'claude-agent-sdk-linux-x64-musl', 'claude');
+    fs.mkdirSync(path.dirname(onlyMusl), { recursive: true });
+    fs.writeFileSync(onlyMusl, 'bin');
+    assert.equal(resolveSdkBinary(muslOnlyDir, 'linux', 'x64', { musl: false }), undefined);
+    assert.equal(resolveSdkBinary(muslOnlyDir, 'linux', 'x64', { musl: true }), onlyMusl);
+  } finally {
+    if (process.report && origGetReport) process.report.getReport = origGetReport;
+  }
 });

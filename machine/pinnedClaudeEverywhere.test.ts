@@ -32,6 +32,17 @@ test('w7004 step 7: on a musl Linux the pinned claude is the SDK\'s -musl build,
   assert.equal(pinnedClaude('linux', 'arm64', { resolve: () => { throw new Error('x'); }, isFile, musl: true, why: (w) => void whys.push(w) }), undefined);
   assert.deepEqual(whys, ['no @anthropic-ai/claude-agent-sdk-linux-arm64-musl or @anthropic-ai/claude-agent-sdk-linux-arm64 installed']);
   if (process.platform !== 'linux') assert.equal(isMusl(), false);
+  // w10281: isMusl detects musl vs glibc from /proc/self/maps and /lib fallback without calling process.report.getReport.
+  const origGetReport = process.report?.getReport;
+  if (process.report) process.report.getReport = () => { throw new Error('must not call getReport'); };
+  try {
+    assert.equal(isMusl({ platform: 'win32' }), false);
+    assert.equal(isMusl({ platform: 'linux', readFile: () => '7f00 /lib/x86_64-linux-gnu/libc.so.6\n', readdir: () => ['ld-musl-x86_64.so.1'] }), false);
+    assert.equal(isMusl({ platform: 'linux', readFile: () => '7f00 /lib/ld-musl-x86_64.so.1\n', readdir: () => [] }), true);
+    assert.equal(isMusl({ platform: 'linux', readFile: () => { throw new Error('EACCES'); }, readdir: () => ['ld-musl-aarch64.so.1'] }), true);
+  } finally {
+    if (process.report && origGetReport) process.report.getReport = origGetReport;
+  }
   // The lockfile carries both musl builds at the SDK's version, so npm ci can place them.
   const lock = fs.readFileSync(path.join(import.meta.dirname, '..', 'package-lock.json'), 'utf8');
   assert.ok(lock.includes('"node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl"') && lock.includes('"node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64-musl"'));

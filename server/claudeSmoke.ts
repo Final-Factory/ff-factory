@@ -75,18 +75,60 @@ export function installedSdkVersion(rootDir: string = DEFAULT_ROOT): string | un
   }
 }
 
-/** Resolve the platform's `@anthropic-ai/claude-agent-sdk-<os>-<arch>` binary inside `rootDir/node_modules`. */
-export function resolveSdkBinary(rootDir: string = DEFAULT_ROOT, platform: NodeJS.Platform = process.platform, arch: string = process.arch): string | undefined {
-  const base = `@anthropic-ai/claude-agent-sdk-${platform}-${arch}`;
-  const isMusl = platform === 'linux' && (() => {
-    try {
-      const r = process.report?.getReport?.() as { header?: { glibcVersionRuntime?: string } } | undefined;
-      return r ? !r.header?.glibcVersionRuntime : false;
-    } catch {
-      return false;
+let cachedLinuxMusl: boolean | undefined;
+
+/**
+ * Detect whether the running Linux host uses musl libc (cached once per process).
+ * Reads `/proc/self/maps` (in-memory kernel procfs) with a `/lib/ld-musl-*.so.1` fallback,
+ * avoiding `process.report.getReport()`, which enumerates network handles and runs reverse DNS
+ * synchronously on the event loop (w10281: froze the portal for 149.9 s).
+ */
+export function isLinuxMusl(opts?: {
+  platform?: NodeJS.Platform;
+  readFile?: (p: string, enc: BufferEncoding) => string;
+  readdir?: (p: string) => string[];
+}): boolean {
+  const platform = opts?.platform ?? process.platform;
+  if (platform !== 'linux') return false;
+  const custom = opts?.platform !== undefined || opts?.readFile !== undefined || opts?.readdir !== undefined;
+  if (!custom && cachedLinuxMusl !== undefined) return cachedLinuxMusl;
+  const readFile = opts?.readFile ?? ((p: string, enc: BufferEncoding) => fs.readFileSync(p, enc));
+  const readdir = opts?.readdir ?? ((p: string) => fs.readdirSync(p));
+  let musl = false;
+  let decided = false;
+  try {
+    const maps = readFile('/proc/self/maps', 'utf8');
+    if (/(?:^|\/)(?:ld-musl-|libc\.musl-)/m.test(maps)) {
+      musl = true;
+      decided = true;
+    } else if (/(?:^|\/)(?:ld-linux-|libc\.so(?:\.\d+)?\b|libc-\d)/m.test(maps)) {
+      musl = false;
+      decided = true;
     }
-  })();
-  const pkgs = isMusl ? [`${base}-musl`, base] : [base];
+  } catch {
+    // fall through to /lib loader check
+  }
+  if (!decided) {
+    try {
+      musl = readdir('/lib').some((name) => /^ld-musl-.*\.so\.1$/.test(name));
+    } catch {
+      musl = false;
+    }
+  }
+  if (!custom) cachedLinuxMusl = musl;
+  return musl;
+}
+
+/** Resolve the platform's `@anthropic-ai/claude-agent-sdk-<os>-<arch>` binary inside `rootDir/node_modules`. */
+export function resolveSdkBinary(
+  rootDir: string = DEFAULT_ROOT,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  opts?: { musl?: boolean },
+): string | undefined {
+  const base = `@anthropic-ai/claude-agent-sdk-${platform}-${arch}`;
+  const musl = platform === 'linux' && (opts?.musl ?? (platform === process.platform ? isLinuxMusl() : false));
+  const pkgs = musl ? [`${base}-musl`, base] : [base];
   const bin = platform === 'win32' ? 'claude.exe' : 'claude';
   for (const pkg of pkgs) {
     const exe = path.join(rootDir, 'node_modules', pkg, bin);
