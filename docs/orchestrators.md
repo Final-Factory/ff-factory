@@ -1797,18 +1797,43 @@ it holds:
   labels (the fix, `isFix`); the trunk's own runs; release and tag runs; anything not a `pull_request` run.
 - Merging is never blocked. The hold cancels and holds CI only; it never touches branch protection or merge queues.
 
+- One other pull request run goes through as a **probe** (w10270, `pickProbe`): created after the newest failure, one
+  already running first. If it passes the broken test (or builds, for a build break) the hold clears; if it fails, or says
+  nothing within 10 minutes of finishing, the next run takes its place. No probe runs beside a mass merge.
+
 It clears at the first of:
 
+- a pull request that fixes it merged after the newest failing run was created: one of the hold's fix request, one of any
+  request that names the broken test, or any trunk commit whose diff names it (w10270);
+- the probe passed;
 - the trunk changed the broken file since the break's base commit (the fix or a revert landed);
 - a trunk run started after the hold began built and linted it (`trunkBuild` in server/repoCi.ts: ffu's `ci.yml`
   `check (Linux)` and `check (Windows)` test build, clippy inside it; FinalFactory's `main.yml` "Test in editmode"),
   read while it still runs, or passed whole. Its tests are not waited for: ffu's main batch failed its GPU test legs all
   night on 2026-12-17 after it built again, and `mainhash.yml` runs no clippy;
+- 45 minutes have passed with no new failure on it (`TRUNK_QUIET_MS`, w10270);
 - 6 hours have passed.
 
 Then each held worker is woken once, a minute apart, oldest first. It is told the trunk builds again, not to re-run its
 old runs, and to run `ff-pr push --merge-base` (`trunkLiftText`). Two new failures on the same error after a clear hold
 again. Failures from before the clear are not counted, since their base is the trunk before the fix.
+
+**A broken test (w10234, w10270).** The hold is also set when three branches' gates failed the same test within 2 hours
+(`detectTestBreak`, from the test history), the same for ffu and FinalFactory. On 2026-12-23 `ffu-trunk-4` held ffu's
+CI for 36 minutes over a test that hung now and then, 33 of them after its fix (#3084) had merged. So before it holds
+(`verifyTestBreak`):
+
+- A test program that was killed is recorded as `<crate>/<bin>::(binary)`, whichever test hung. It counts under the tests
+  its message names as running (`testsOfFailure`), and under none when it names none.
+- Runs are ordered by when GitHub created them, since a run tests the trunk as it was then. Failures from before a fix
+  landed do not count.
+- Failures from before the test last passed on the trunk do not count: a trunk run passed it, or gates of two different
+  branches did, a fix's own branch left out (`passEvidence`). If it passed between its failures it fails now and then: one
+  fix request is raised or filed at `high` (`ensureFlakyFix`), and nothing is held.
+- With an open fix whose gate is green and which can merge, nothing is held: merging it is all that is left.
+
+A hold on a test also clears when the test passes on the trunk by the same measure. Replays of that day are in
+server/w10270TrunkHoldFalseHolds.test.ts.
 
 **Mass merge mode (an operator's call, never automatic).** Merging many pull requests at once is very disruptive.
 Each merge moves the trunk, so every open PR's CI and every trunk run is out of date at once. On 2026-12-17, w9674 (the

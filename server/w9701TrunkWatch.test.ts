@@ -165,7 +165,8 @@ test('w9701 watch: two branches failing on one error hold PR CI; the held fail i
   s.gh.breakRun(11, 1500, 'abc1234aaaa', -20 * MIN);
   s.gh.breakRun(12, 1501, 'def5678bbbb', -10 * MIN);
   s.gh.run(21, { pull_requests: [{ number: 1600 }] }); // queued PR run: cancelled
-  s.gh.run(22, { status: 'in_progress', pull_requests: [{ number: 1601 }] }); // running PR run: fails on the break anyway
+  s.gh.run(22, { status: 'in_progress', pull_requests: [{ number: 1601 }] }); // running PR run: the hold's probe (w10270)
+  s.gh.run(26, { status: 'in_progress', created_at: at(-MIN), pull_requests: [{ number: 1603 }] }); // another: fails on the break anyway
   s.gh.run(23, { pull_requests: [{ number: 1602 }] }); // the fix: it changes waypoints.rs
   s.gh.prFiles.set(1602, [KEY_FILE]);
   s.gh.run(24, { event: 'workflow_dispatch', head_branch: 'main' }); // main's own batch
@@ -176,7 +177,8 @@ test('w9701 watch: two branches failing on one error hold PR CI; the held fail i
   assert.equal(holds[0].id, 'ffu-trunk-1');
   assert.equal(holds[0].kind, 'trunk-red');
   assert.equal(holds[0].trunk?.file, KEY_FILE);
-  assert.deepEqual(s.gh.cancelled.sort(), [21, 22]);
+  assert.deepEqual(s.gh.cancelled.sort(), [21, 26]);
+  assert.equal(holds[0].trunk?.probe?.run, 22);
   assert.deepEqual(holds[0].cancelled, { pr: 2, trunk: 0 });
   assert.equal(s.wakes.length, 0, 'the gate that failed on the break does not wake its worker');
   assert.equal(s.store.work.get('w100')!.ciHeld?.hold, 'ffu-trunk-1');
