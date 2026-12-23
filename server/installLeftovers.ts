@@ -829,7 +829,7 @@ const NESTED_SCRIPT = /(check_snapshot_compat|rolling_deploy|sim_switch)/i;
 export async function nestedTargetBusy(nested: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined, settleMs: number, now: number): Promise<string | undefined> {
   // No process at all is a list that could not be read, never an idle computer: the scripts are looked for in it by name.
   if (procs && !procs.length) return 'the process list came back empty, so a build or a script that uses it cannot be ruled out';
-  const runs = runsFromDir(nested, nested, procs, places);
+  const runs = await runsFromDir(nested, nested, procs, places);
   if (runs) return runs;
   const script = procs!.find((p) => NESTED_SCRIPT.test(p.cmd));
   if (script) return `a script or test that uses it runs (pid ${script.pid}: ${script.cmd.slice(0, 120)})`;
