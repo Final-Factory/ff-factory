@@ -531,7 +531,7 @@ export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0, freeBy
     }
     return `all ${r.slots.length} of its ffu build slots are held (up to ${r.max}), so a new FFU worker there waits for one (w7548)`;
   }
-  return `its ${take} ffu build slot${take === 1 ? '' : 's'} to take ${take === 1 ? 'goes' : 'go'} to the ${placed} FFU worker${placed === 1 ? '' : 's'} placed there since its last slot report at ${r.at.slice(11, 16)} UTC, so a new FFU worker there waits for one (w7548)`;
+  return `its ${take} ffu build slot${take === 1 ? '' : 's'} to take ${take === 1 ? 'goes' : 'go'} to the ${placed} FFU worker${placed === 1 ? '' : 's'} there that hold none yet (slot report of ${r.at.slice(11, 16)} UTC), so a new FFU worker there waits for one (w7548)`;
 }
 
 /** w7548/w10073: the ffu build slots a computer's report shows a new FFU worker can take now: free ones, and those it may still make (when free disk >= FFU_NEW_SLOT_MIN_FREE_GB). */
@@ -541,14 +541,30 @@ export const ffuSlotsToTake = (r: FfuSlotsReport, freeBytes?: number): number =>
 };
 
 /**
- * w7548: of the FFU `workers` placed on a computer (its sandbox workers on open FFU requests), how many started after its
- * slot report `r` and hold no slot in it: each will take one of its slots to take that the report still shows (P2-2).
+ * w10397: how long before a slot report a worker may have started and still count as about to take a slot. Measured on
+ * lothdesktop, 2026-12-23 09:24 to 10:04Z: its new FFU workers first asked for one 2 to 26 minutes after they started.
+ */
+export const FFU_PLACED_GRACE_MS = 30 * 60_000;
+
+/** w10397: how old a slot report may be and still stand in for one the daemon could not make (Machines, the stats message). */
+export const FFU_REPORT_KEEP_MS = 30 * 60_000;
+
+/** w10397: the report to keep when a daemon's stats bring none (its listing failed, or it just restarted): the last, unless too old. */
+export const keptFfuReport = (now: FfuSlotsReport | undefined, last: FfuSlotsReport | undefined, at: number): FfuSlotsReport | undefined =>
+  now ?? (last && at - Date.parse(last.at) < FFU_REPORT_KEEP_MS ? last : undefined);
+
+/**
+ * w7548: of the FFU `workers` placed on a computer (its sandbox workers on open FFU requests), how many will take one of the
+ * slots its report `r` still shows (P2-2): those that hold no slot in it and started after it, or less than
+ * FFU_PLACED_GRACE_MS before it (w10397: counting only those after it forgot each one at the next report, 2 minutes later,
+ * so 17 workers were sent to lothdesktop's 4 slots in 20 minutes), and those in line for one in it.
  */
 export function ffuPlacedSince(r: FfuSlotsReport | undefined, workers: readonly { id: string; createdAt: string }[]): number {
   if (!r) return 0;
-  const at = Date.parse(r.at);
+  const from = Date.parse(r.at) - FFU_PLACED_GRACE_MS;
   const holders = new Set(r.slots.map((s) => s.holder).filter(Boolean));
-  return workers.filter((w) => Date.parse(w.createdAt) > at && !holders.has(w.id)).length;
+  const coming = new Set([...workers.filter((w) => Date.parse(w.createdAt) > from).map((w) => w.id), ...(r.waiters ?? []).map((w) => w.session)]);
+  return [...coming].filter((id) => !holders.has(id)).length;
 }
 
 /**
