@@ -116,6 +116,10 @@ class FakeGitHub {
   behind = new Map<string, number>();
   conflict = new Set<number>();
   heads = new Map<number, string>();
+  /** Called as GitHub has taken a cancel, before the queue hears back (the portal may stop right there). */
+  onCancel?: () => void;
+  /** GitHub refuses every cancel (HTTP 500). */
+  refuseCancel = false;
   cancelled: number[] = [];
   reran: number[] = [];
   updated: number[] = [];
@@ -129,8 +133,10 @@ class FakeGitHub {
     if ((m = /actions\/runs\/(\d+)\/cancel$/.exec(url))) {
       const r = this.runs.find((x) => x.id === Number(m![1]));
       if (!r || r.status === 'completed') return { code: 1, stdout: '', stderr: 'HTTP 409' };
+      if (this.refuseCancel) return { code: 1, stdout: '', stderr: 'HTTP 500' };
       Object.assign(r, { status: 'completed', conclusion: 'cancelled' });
       this.cancelled.push(r.id);
+      this.onCancel?.();
       return ok({});
     }
     if ((m = /actions\/runs\/(\d+)\/rerun$/.exec(url))) {
@@ -162,6 +168,10 @@ class FakeGitHub {
       const r = this.runs.find((x) => x.id === Number(m![1]));
       if (r && this.startsLate.has(r.id)) r.status = 'in_progress';
       return ok({ jobs: [{ id: Number(m[1]) * 10, name: 'gate', status: r?.status === 'in_progress' ? 'in_progress' : 'queued', labels: ['ffu'] }] });
+    }
+    if ((m = /actions\/runs\/(\d+)$/.exec(url))) {
+      const r = this.runs.find((x) => x.id === Number(m![1]));
+      return r ? ok(r) : { code: 1, stdout: '', stderr: 'HTTP 404' };
     }
     return { code: 1, stdout: '', stderr: `fake gh: no route for ${args.join(' ')}` };
   };
@@ -532,4 +542,117 @@ test('w10518 pool: an idle runner reserved for the trunk by its runner group is 
     assert.deepEqual(s.gh.cancelled, [13], name);
     assert.match(s.lines.join('\n'), /run 13: 0 of 2 runners idle/);
   }
+});
+
+// ——— w10624: a hold back survives the portal's restart, and the queue's own cancel never reads as a plain one ———
+
+const queueState = (s: Awaited<ReturnType<typeof setup>>) => s.store.settings.ciQueue?.['final-factory/ffu'];
+
+/** w3 held back (run 13) behind w1 and w2 on two busy runners, with a merge on green left on its wait. */
+async function heldThird(t: Parameters<typeof setup>[0], first?: (s: Awaited<ReturnType<typeof setup>>) => void) {
+  const s = await setup(t);
+  s.gh.pool(0, 2);
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -30);
+  s.waiter('w3', 103, 'ccc3333', 'normal', -20);
+  const w = s.store.work.get('w3')!;
+  w.blocked = { ...w.blocked!, mergeOnGreen: { head: 'ccc3333', report: 'DONE: w3', session: 's-w3' } };
+  s.store.putWork(w);
+  for (const [i, h] of ['aaa1111', 'bbb2222', 'ccc3333'].entries()) s.gh.gate(11 + i, h);
+  first?.(s);
+  await s.run(1, 1);
+  return s;
+}
+const free = (s: Awaited<ReturnType<typeof setup>>) => {
+  for (const id of [11, 12]) s.gh.runs.find((r) => r.id === id)!.status = 'in_progress';
+  s.gh.pool(2, 2);
+};
+
+test('w10624: the portal stops right after a cancel, mid-look: started again from its saved state the wait stays blocked, and the run is admitted later', async (t) => {
+  let saved = '';
+  const s = await heldThird(t, (s) => {
+    // stopServer saves the state as it is and exits: what the stopped look would have written afterwards is lost.
+    s.gh.onCancel = () => (saved = JSON.stringify(queueState(s) ?? null));
+  });
+  assert.deepEqual(s.gh.cancelled, [13]);
+  s.gh.onCancel = undefined;
+  s.store.putSettings({ ciQueue: { 'final-factory/ffu': JSON.parse(saved) ?? undefined } });
+  s.restart();
+  await s.run(2, 15);
+  assert.equal(s.wakes.length, 0, 'its worker sleeps on');
+  assert.equal(s.s('w3').status, 'blocked');
+  assert.match(s.s('w3').blocked!.read?.text ?? '', /held back in FF Factory's CI queue/);
+  assert.equal(s.s('w3').blocked!.mergeOnGreen?.report, 'DONE: w3', 'the merge on green it left is kept');
+  assert.equal(queueState(s)?.entries[0]?.since, at(-20 * MIN), 'and its place by age');
+  free(s);
+  await s.run(16, 16);
+  assert.deepEqual(s.gh.reran, [13]);
+  assert.equal(s.wakes.length, 0);
+});
+
+test('w10624: a wait set again on the head whose run the queue cancelled stays blocked, keeps its age and is admitted', async (t) => {
+  const s = await heldThird(t);
+  await s.run(2, 2);
+  // Woken by something else (a person's message): its wait goes, and its entry with it.
+  const w = s.store.work.get('w3')!;
+  s.store.putWork({ ...w, status: 'active', blocked: undefined } as WorkItem);
+  await s.run(3, 4);
+  assert.equal(queueState(s)?.entries.length, 0);
+  s.waiter('w3', 103, 'ccc3333', 'normal', 5);
+  await s.run(5, 6);
+  assert.equal(s.wakes.length, 0, 'never "cancelled, not failed" for the queue\'s own cancel');
+  assert.match(s.s('w3').blocked!.read?.text ?? '', /held back in FF Factory's CI queue/);
+  assert.equal(queueState(s)?.entries[0]?.since, at(-20 * MIN));
+  free(s);
+  await s.run(7, 7);
+  assert.deepEqual(s.gh.reran, [13]);
+  // Its run started, so the cancel is forgotten: someone else's cancel later wakes its worker as ever.
+  s.gh.runs.find((r) => r.id === 13)!.status = 'in_progress';
+  await s.run(8, 8);
+  assert.deepEqual(queueState(s)?.cancelled, []);
+  Object.assign(s.gh.runs.find((r) => r.id === 13)!, { status: 'completed', conclusion: 'cancelled' });
+  await s.run(9, 11);
+  assert.deepEqual(s.wakes.map((x) => x.sid), ['s-w3']);
+});
+
+test('w10624: the portal stops as it merges the trunk in: started again it follows the merged head', async (t) => {
+  const s = await heldThird(t);
+  await s.run(2, 2);
+  s.gh.behind.set('ccc3333', 7);
+  free(s);
+  let saved = '';
+  const gh = s.gh.gh;
+  s.gh.gh = async (cmd, args) => {
+    const r = await gh(cmd, args);
+    if (args.some((a) => a.endsWith('/update-branch'))) saved = JSON.stringify(queueState(s));
+    return r;
+  };
+  await s.run(3, 3);
+  assert.deepEqual(s.gh.updated, [103]);
+  s.store.putSettings({ ciQueue: { 'final-factory/ffu': JSON.parse(saved) } });
+  s.restart();
+  await s.run(4, 4);
+  assert.equal(s.head('w3'), 'merged103000000');
+  assert.equal(s.wakes.length, 0);
+});
+
+test('w10624: a refused cancel is tried again and dropped once its run starts; a held-back run that passed meanwhile is not re-run', async (t) => {
+  const s = await heldThird(t, (s) => (s.gh.refuseCancel = true));
+  assert.equal(queueState(s)?.counts?.deferred, 0);
+  assert.doesNotMatch(s.s('w3').blocked!.read?.text ?? '', /held back/, 'its run still waits in GitHub\'s queue');
+  s.gh.runs.find((r) => r.id === 13)!.status = 'in_progress';
+  await s.run(2, 2);
+  assert.deepEqual([queueState(s)?.entries, queueState(s)?.cancelled], [[], []], 'started: not held back');
+  s.gh.runs.find((r) => r.id === 13)!.status = 'queued';
+  await s.run(3, 3);
+  s.gh.refuseCancel = false;
+  await s.run(4, 4);
+  assert.deepEqual(s.gh.cancelled, [13]);
+  assert.equal(queueState(s)?.counts?.deferred, 1);
+  // Re-run by hand and passed while the portal was down: never re-run again, its result stands.
+  Object.assign(s.gh.runs.find((r) => r.id === 13)!, { status: 'completed', conclusion: 'success' });
+  free(s);
+  await s.run(5, 5);
+  assert.deepEqual(s.gh.reran, []);
+  assert.deepEqual(queueState(s)?.entries, []);
 });
