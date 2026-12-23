@@ -241,9 +241,9 @@ export async function deriveMainBreaks(
     repo,
   );
   const legRowsOf = await perRun(`SELECT ci_run AS run_id, attempt, tests FROM runs WHERE coalesce(repo, ?) = ? AND ci_run IN (${ids}) AND tests > 0`, repo, repo);
-  const jobsOf = await perRun(`SELECT run_id, attempt, conclusion, name FROM ci_jobs WHERE repo = ? AND run_id IN (${ids}) ORDER BY job_id`, repo);
+  const jobsOf = await perRun(`SELECT run_id, attempt, conclusion, name FROM ci_jobs INDEXED BY ci_jobs_run WHERE repo = ? AND run_id IN (${ids}) ORDER BY job_id`, repo);
   const stepsOf = await perRun(
-    `SELECT run_id, attempt, category, name FROM ci_steps
+    `SELECT run_id, attempt, category, name FROM ci_steps INDEXED BY ci_steps_run
       WHERE repo = ? AND run_id IN (${ids}) AND conclusion IN ('failure', 'timed_out') ORDER BY job_id, step_num`,
     repo,
   );

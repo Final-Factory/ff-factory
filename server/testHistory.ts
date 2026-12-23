@@ -364,6 +364,7 @@ CREATE TABLE IF NOT EXISTS runs(
   skipped INTEGER NOT NULL, total_ms INTEGER NOT NULL, verdict TEXT, changes TEXT, url TEXT, recorded TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS runs_line ON runs(source, branch, finished);
 CREATE INDEX IF NOT EXISTS runs_finished ON runs(finished);
+CREATE INDEX IF NOT EXISTS runs_ci_run ON runs(ci_run);
 CREATE TABLE IF NOT EXISTS results(
   run_id INTEGER NOT NULL, test_id INTEGER NOT NULL, outcome TEXT NOT NULL, ms INTEGER NOT NULL,
   PRIMARY KEY(run_id, test_id)) WITHOUT ROWID;
@@ -1200,6 +1201,11 @@ export class TestHistory {
     return allApart(this.file, sql, args);
   }
 
+  /** One thread and connection for many reads, in turn, where a thread for each (allApart) would cost more than the reads. */
+  reader(timeoutMs = APART_TIMEOUT_MS): { read: ReadRows; close: () => void } {
+    return rowReader(this.file, timeoutMs);
+  }
+
   /** The daily merge-gate tuning's own row (server/gateTuning.ts, w4928): one per day, the newest replacing that day's. */
   saveGateTuning(day: string, at: string, summary: string, json: string) {
     this.db.prepare('INSERT INTO gate_tuning(day, at, summary, json) VALUES(?,?,?,?) ON CONFLICT(day) DO UPDATE SET at = excluded.at, summary = excluded.summary, json = excluded.json').run(day, at, summary, json);
@@ -1704,6 +1710,54 @@ export function allApart(file: string, sql: string, args: readonly (string | num
       reject(e);
     });
   });
+}
+
+const READER_WORKER = `
+const { parentPort, workerData } = require('node:worker_threads');
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(workerData.file, { readOnly: true });
+db.exec('PRAGMA busy_timeout = 5000');
+parentPort.on('message', ({ id, sql, args }) => {
+  try {
+    parentPort.postMessage({ id, rows: db.prepare(sql).all(...args) });
+  } catch (e) {
+    parentPort.postMessage({ id, error: String(e && e.message || e) });
+  }
+});`;
+
+/** Like allApart, with one thread and connection for every read until `close`. `timeoutMs` is the limit for all of them together. */
+export function rowReader(file: string, timeoutMs = APART_TIMEOUT_MS): { read: ReadRows; close: () => void } {
+  const w = new Worker(READER_WORKER, { eval: true, workerData: { file } });
+  const asked = new Map<number, { resolve: (rows: Row[]) => void; reject: (e: Error) => void }>();
+  let nextId = 1;
+  let ended: Error | undefined;
+  const end = (why: Error) => {
+    if (ended) return;
+    ended = why;
+    clearTimeout(timer);
+    void w.terminate();
+    for (const a of asked.values()) a.reject(why);
+    asked.clear();
+  };
+  const timer = setTimeout(() => end(new Error(`queries stopped after ${timeoutMs / 1000} s`)), timeoutMs);
+  w.on('message', (m: { id: number; rows?: Row[]; error?: string }) => {
+    const a = asked.get(m.id);
+    asked.delete(m.id);
+    if (m.error) a?.reject(new Error(`sql: ${m.error}`));
+    else a?.resolve(m.rows ?? []);
+  });
+  w.on('error', (e) => end(e instanceof Error ? e : new Error(String(e))));
+  w.on('exit', (code) => end(new Error(`the reader thread stopped (exit ${code})`)));
+  return {
+    read: (sql, ...args) =>
+      new Promise((resolve, reject) => {
+        if (ended) return reject(ended);
+        const id = nextId++;
+        asked.set(id, { resolve, reject });
+        w.postMessage({ id, sql, args });
+      }),
+    close: () => end(new Error('the reader is closed')),
+  };
 }
 
 /** w10234: extract a repo-relative source file path (crates/... or Assets/...) from a test failure message. */

@@ -55,6 +55,14 @@ Each metric documents:
 To **add** a metric: add one entry to `CI_METRICS` in `shared/ciMetrics.ts` and populate its value in `deriveWindowSnapshot` (`server/ciMetrics.ts`).
 To **retire** a metric: set `status: 'retired'` (with `retiredAt` and `retiredReason`) in `shared/ciMetrics.ts`. The daily job immediately stops collecting new snapshots of it and the scoreboard/portal UI stops displaying it, while its historical rows in `ci_metric_history` remain readable (via `includeRetired: true` or SQL) until normal 365-day retention clean-up.
 
+## Keeping the scoreboard fast (w10318)
+
+The history database has no planner statistics (`ANALYZE` is never run), so SQLite guesses, and for a run's jobs or steps it guesses the
+primary key: it then reads all the repository's jobs once per run. A query that joins `ci_runs` to `ci_jobs` or `ci_steps` therefore says
+`CROSS JOIN` (keep this order) and `INDEXED BY ci_jobs_run` / `ci_steps_run`. Look at a new query with `EXPLAIN QUERY PLAN` first:
+`SEARCH ci_jobs ... (repo=?)` is the slow form. `server/ciScoreboardSpeed.test.ts` refuses it, and any whole-table scan, and checks that the
+figures stay the same on the fixture of `server/ciScoreboardFixture.ts`. A change that means to move a figure updates the hashes there.
+
 ## Portal page
 
 Open **Dispatcher -> CI** (`web/src/components/CiMetrics.tsx`) for the compact scoreboard, daily trend bar charts with marked changes, before/after comparator by `#PR` or `YYYY-MM-DD`, top cost causes, and recent main breaks.

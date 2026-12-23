@@ -2,7 +2,7 @@
 // hours red, 4-class break causes), cost (runner-hours/merged PR by job/step/reason, wasted hours, cache hit rate),
 // speed (PR opened->merged median/p90 split into runner wait, build, tests, reruns, red-main wait), agent time
 // (turns & tokens from SpendStore), daily trends, markers, and before/after comparisons for any date or PR.
-// All database reads go through TestHistory.allApart (off-loop worker thread).
+// All database reads run off the loop: a scoreboard's in one thread of its own (TestHistory.reader), others by allApart.
 import type { SpendStore } from './spend.ts';
 import {
   activeCiMetrics,
@@ -153,14 +153,16 @@ export async function deriveWindowSnapshot(
     }
   }
 
+  // The joins below name their index and start from the window's runs (w10318): the database keeps no planner statistics, and
+  // without them SQLite read every job of the repository again for each run in the window (2 s a window on 65,000 jobs).
   // 4. Jobs by name & green cache hit rate
   const jobAgg = await read(
     `SELECT j.name, count(*) AS runs, sum(coalesce(j.run_s, 0)) AS run_s,
             sum(CASE WHEN j.cache_hit = 1 THEN 1 ELSE 0 END) AS hits,
             sum(CASE WHEN j.cache_hit = 0 THEN 1 ELSE 0 END) AS misses
-       FROM ci_jobs j JOIN ci_runs r ON r.repo = j.repo AND r.run_id = j.run_id AND r.attempt = j.attempt
+       FROM ci_runs r CROSS JOIN ci_jobs j INDEXED BY ci_jobs_run ON j.repo = r.repo AND j.run_id = r.run_id AND j.attempt = r.attempt
       WHERE r.repo = ? AND r.created_at >= ? AND r.created_at < ? AND coalesce(j.run_s, 0) > 0
-      GROUP BY j.name ORDER BY run_s DESC LIMIT 15`,
+      GROUP BY j.name ORDER BY run_s DESC, j.name DESC LIMIT 15`,
     repo,
     sinceIso,
     untilIso,
@@ -178,9 +180,9 @@ export async function deriveWindowSnapshot(
   // 5. Steps by category
   const stepAgg = await read(
     `SELECT s.category, sum(coalesce(s.run_s, 0)) AS run_s
-       FROM ci_steps s JOIN ci_runs r ON r.repo = s.repo AND r.run_id = s.run_id AND r.attempt = s.attempt
+       FROM ci_runs r CROSS JOIN ci_steps s INDEXED BY ci_steps_run ON s.repo = r.repo AND s.run_id = r.run_id AND s.attempt = r.attempt
       WHERE r.repo = ? AND r.created_at >= ? AND r.created_at < ?
-      GROUP BY s.category ORDER BY run_s DESC`,
+      GROUP BY s.category ORDER BY run_s DESC, s.category`,
     repo,
     sinceIso,
     untilIso,
@@ -225,7 +227,8 @@ export async function deriveWindowSnapshot(
          JOIN failures f ON f.run_id = tr.id
          JOIN tests t ON t.id = f.test_id
         WHERE cr.repo = ? AND cr.created_at >= ? AND cr.created_at < ?
-          AND cr.reason IN ('pr-gate', 'recheck') AND cr.conclusion = 'failure'`,
+          AND cr.reason IN ('pr-gate', 'recheck') AND cr.conclusion = 'failure'
+        ORDER BY cr.run_id, cr.attempt`,
       repo,
       repo,
       sinceIso,
@@ -252,16 +255,15 @@ export async function deriveWindowSnapshot(
   const redWaits: number[] = [];
 
   if (mergedPrs > 0) {
-    const prNums = prRows.map((p) => Number(p.pr));
-    const prSet = new Set(prNums);
+    const mergedHere = prRows.map((p) => Number(p.pr)).join(',');
     // Fetch all PR runs and step category sums for these PRs (look back 14 days before window start for PRs opened earlier)
     const prRunSince = new Date(Date.parse(sinceIso) - 14 * DAY_MS).toISOString();
     const prRuns = await read(
       `SELECT pr, run_id, attempt, reason, conclusion, created_at, completed_at,
               coalesce(queue_s, 0) AS queue_s, coalesce(run_s, 0) AS run_s
-         FROM ci_runs
-        WHERE repo = ? AND pr IS NOT NULL AND reason IN ('pr-gate', 'recheck') AND created_at >= ? AND created_at < ?
-        ORDER BY created_at ASC`,
+         FROM ci_runs INDEXED BY ci_runs_created
+        WHERE repo = ? AND pr IN (${mergedHere}) AND reason IN ('pr-gate', 'recheck') AND created_at >= ? AND created_at < ?
+        ORDER BY created_at ASC, run_id ASC, attempt ASC`,
       repo,
       prRunSince,
       untilIso,
@@ -269,15 +271,15 @@ export async function deriveWindowSnapshot(
     const runsByPr = new Map<number, Row[]>();
     for (const r of prRuns) {
       const pr = Number(r.pr);
-      if (!prSet.has(pr)) continue;
       const list = runsByPr.get(pr) ?? [];
       list.push(r);
       runsByPr.set(pr, list);
     }
     const prStepRows = await read(
       `SELECT r.pr, s.category, sum(coalesce(s.run_s, 0)) AS run_s
-         FROM ci_steps s JOIN ci_runs r ON r.repo = s.repo AND r.run_id = s.run_id AND r.attempt = s.attempt
-        WHERE r.repo = ? AND r.pr IS NOT NULL AND r.reason IN ('pr-gate', 'recheck') AND r.created_at >= ? AND r.created_at < ?
+         FROM ci_runs r INDEXED BY ci_runs_created
+         CROSS JOIN ci_steps s INDEXED BY ci_steps_run ON s.repo = r.repo AND s.run_id = r.run_id AND s.attempt = r.attempt
+        WHERE r.repo = ? AND r.pr IN (${mergedHere}) AND r.reason IN ('pr-gate', 'recheck') AND r.created_at >= ? AND r.created_at < ?
         GROUP BY r.pr, s.category`,
       repo,
       prRunSince,
@@ -286,7 +288,6 @@ export async function deriveWindowSnapshot(
     const stepsByPr = new Map<number, { buildS: number; testS: number }>();
     for (const s of prStepRows) {
       const pr = Number(s.pr);
-      if (!prSet.has(pr)) continue;
       const e = stepsByPr.get(pr) ?? { buildS: 0, testS: 0 };
       const cat = String(s.category);
       if (cat === 'setup' || cat === 'checkout' || cat === 'cache' || cat === 'compile') e.buildS += Number(s.run_s ?? 0);
@@ -517,24 +518,33 @@ export async function deriveDailyTrend(
  * The ONE cheap scoreboard query (w10240): today (last 24h), previous 7 days, change, top causes by cost,
  * daily trend, markers, and optional before/after comparison for a given date or PR.
  */
-export async function buildScoreboard(
-  h: TestHistory,
-  opts: {
-    repo: string;
-    nowMs?: number;
-    trendDays?: number;
-    compareDate?: string;
-    comparePr?: number;
-    compareDays?: number;
-    includeRetired?: boolean;
-    spend?: Pick<SpendStore, 'request'>;
-    read?: ReadRows;
-    /** On-demand live PR refresh when `comparePr` is missing or not yet marked merged in `ci_prs`. */
-    refreshPr?: (repo: string, pr: number) => Promise<{ title: string | null; state: string; mergedAt: string | null; createdAt: string } | undefined>;
-  },
-): Promise<CiScoreboardReply> {
+export async function buildScoreboard(h: TestHistory, opts: ScoreboardOptions): Promise<CiScoreboardReply> {
+  if (opts.read) return scoreboardFrom(h, opts, opts.read);
+  // A scoreboard is a few hundred small reads: a thread for each took longer than the reads (w10318).
+  const reader = h.reader();
+  try {
+    return await scoreboardFrom(h, opts, reader.read);
+  } finally {
+    reader.close();
+  }
+}
+
+export interface ScoreboardOptions {
+  repo: string;
+  nowMs?: number;
+  trendDays?: number;
+  compareDate?: string;
+  comparePr?: number;
+  compareDays?: number;
+  includeRetired?: boolean;
+  spend?: Pick<SpendStore, 'request'>;
+  read?: ReadRows;
+  /** On-demand live PR refresh when `comparePr` is missing or not yet marked merged in `ci_prs`. */
+  refreshPr?: (repo: string, pr: number) => Promise<{ title: string | null; state: string; mergedAt: string | null; createdAt: string } | undefined>;
+}
+
+async function scoreboardFrom(h: TestHistory, opts: ScoreboardOptions, read: ReadRows): Promise<CiScoreboardReply> {
   const nowMs = opts.nowMs ?? Date.now();
-  const read: ReadRows = opts.read ?? ((sql, ...args) => h.allApart(sql, ...args));
   const untilIso = new Date(nowMs).toISOString();
   const todaySince = new Date(nowMs - DAY_MS).toISOString();
   const prev7Since = new Date(nowMs - 8 * DAY_MS).toISOString();

@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import type { SpendStore } from './spend.ts';
+import { buildScoreboard } from './ciMetrics.ts';
+import { FIXTURE_NOW, scoreboardFixture } from './ciScoreboardFixture.ts';
+import { FFU_REPO, GAME_REPO, type ReadRows, type TestHistory } from './testHistory.ts';
+
+/** A spend store in which every request cost something else. */
+const spend = {
+  request: (id: string) => {
+    const n = Number(id.slice(1));
+    return { turns: (n % 50) + 1, total: { in: n * 10, out: 5, cr: 0, cw: 0, usd: 1 }, phaseDays: {} };
+  },
+} as unknown as Pick<SpendStore, 'request'>;
+
+async function withFixture(run: (h: TestHistory) => Promise<void>, scale = 0.1) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-ci-speed-'));
+  const h = scoreboardFixture(dir, scale);
+  try {
+    await run(h);
+  } finally {
+    h.close();
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      /* Windows WAL handle may still be releasing from worker thread */
+    }
+  }
+}
+
+/**
+ * What the scoreboard of commit c8f3c5ed4, before w10318 touched its queries, says of the same fixture. A change that means
+ * to move a figure sets these anew; one that means to make it faster must not.
+ */
+const BEFORE = [
+  { repo: FFU_REPO, comparePr: undefined, sha: 'b371085d2888ad77' },
+  { repo: FFU_REPO, comparePr: 300, sha: 'ecfff8182c3287dc' },
+  { repo: GAME_REPO, comparePr: undefined, sha: '9fd2930833d52fb4' },
+  { repo: GAME_REPO, comparePr: 90, sha: 'bb2ffb7912edf377' },
+];
+
+test('w10318: every figure of the scoreboard is what it was before its queries were made fast', () =>
+  withFixture(async (h) => {
+    for (const { repo, comparePr, sha } of BEFORE) {
+      const sb = await buildScoreboard(h, { repo, comparePr, nowMs: FIXTURE_NOW, spend });
+      assert.equal(!!sb.comparison, !!comparePr);
+      assert.ok(sb.trend.some((d) => d.breaks > 0) && sb.prev7d.mergedPrs > 0, `${repo}: the fixture must have breaks and merges to compare`);
+      assert.equal(createHash('sha256').update(JSON.stringify(sb)).digest('hex').slice(0, 16), sha, `${repo} comparePr ${comparePr}`);
+    }
+  }, 0.3));
+
+// By plan, not by the clock: CI runs no timing tests (w1173), and a plan is the same on every machine.
+test('w10318: no scoreboard query reads a whole table, or a repository\'s every job or step', () =>
+  withFixture(async (h) => {
+    const plans = new Map<string, string[]>();
+    const read: ReadRows = async (sql, ...args) => {
+      plans.set(sql, h.all(`EXPLAIN QUERY PLAN ${sql}`, ...args).map((r) => String(r.detail)));
+      return h.all(sql, ...args);
+    };
+    for (const { repo, comparePr } of BEFORE) await buildScoreboard(h, { repo, comparePr, nowMs: FIXTURE_NOW, spend, read });
+    assert.ok([...plans.keys()].some((s) => s.includes('FROM results')), 'the culprit\'s gate was looked up');
+    for (const [sql, plan] of plans) {
+      for (const step of plan) {
+        assert.doesNotMatch(step, /^SCAN /, sql);
+        assert.doesNotMatch(step, /^SEARCH (j|s|ci_jobs|ci_steps) .*\(repo=\?\)$/, sql);
+      }
+    }
+  }));
+
+test('w10318: a reader answers many reads, passes on an error, and refuses once it is closed', () =>
+  withFixture(async (h) => {
+    const reader = h.reader();
+    const [one, bad, two] = await Promise.allSettled([reader.read('SELECT ? AS n', 1), reader.read('SELECT missing'), reader.read('SELECT ? AS n', 2)]);
+    assert.deepEqual([one, two].map((r) => r.status === 'fulfilled' && r.value[0]!.n), [1, 2]);
+    assert.match(String(bad.status === 'rejected' && bad.reason), /no such column/);
+    const cut = reader.read('SELECT 3');
+    reader.close();
+    await assert.rejects(cut, /closed/);
+    await assert.rejects(reader.read('SELECT 4'), /closed/);
+    await assert.rejects(h.reader(1).read('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000000) SELECT max(i) FROM n'), /stopped after/);
+  }));
