@@ -3938,9 +3938,9 @@ button.react-chip:hover {
   border-bottom: none;
 }
 
-/* A narrow row (w8938: the Dispatcher's is about 556 px beside the chat on a 1440 px desktop, where its six tabs ran 34 px
+/* A narrow row (w8938: the Dispatcher's is about 556 px beside the chat on a 1440 px desktop, where its tabs ran
    over and the last was cut) sets its tabs closer and drops a label's tail (`.tab-tail`: "Waiting<span> on input</span>"),
-   so all of them show there. By the row's own width, not the window's: a wide row (the pane by itself, a 1920 px desktop)
+   so all seven show there (w10240 adds CI). By the row's own width, not the window's: a wide row (the pane by itself, a 1920 px desktop)
    is drawn as before. */
 @container tab-row (max-width: 719px) {
   .tab-row > .tabs {
@@ -3948,8 +3948,8 @@ button.react-chip:hover {
   }
 
   .tab-row .tab {
-    padding-left: var(--s-2);
-    padding-right: var(--s-2);
+    padding-left: 6px;
+    padding-right: 6px;
   }
 
   /* Out of sight, not out of the page: a screen reader still reads the tab's whole name. */
