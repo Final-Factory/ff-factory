@@ -133,7 +133,7 @@ import { cargoFloorGB } from '../shared/capacity.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
-import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, newestTopWrite, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, newestTopWrite, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
@@ -565,6 +565,8 @@ export interface DaemonConfig {
   runnerTargetMode?: 'off' | 'warn' | 'on';
   /** w9544: dead-leftover rules (ParrelSync clones, stray slot cargo targets, old cicd/builds): 'off', 'warn', or 'on'. */
   deadLeftoversMode?: 'off' | 'warn' | 'on';
+  /** w10356: unused nested targets of busy ffu slots on a low pass (server/installLeftovers.ts, ffuNestedTargetMode). */
+  ffuNestedTargetMode?: 'off' | 'warn' | 'on';
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -1114,6 +1116,8 @@ export class Daemon {
   private readonly shellGroupTracker = new ShellGroupTracker();
   /** Answers fenced workers' process reads (machine/procsBroker.ts, w5397); a real daemon on a Mac only. */
   private procsBroker?: ProcsBroker;
+  /** An uncached process list (`procs` may be 5 s old), for the check right before a busy slot's nested target goes (w10356). */
+  private freshProcs?: Daemon['procs'];
   /** Closes the other editors and players while another worker's timed run holds the bench lock (machine/benchTurn.ts, w1829). */
   readonly benchTurn: BenchTurn;
   /** Pauses this machine's idle CI runners and ends CI leftovers while a timed run holds the bench lock (w3112). */
@@ -1626,6 +1630,7 @@ export class Daemon {
     const real = !makeSession && !poolDeps && !testRun;
     // w8946: machine-wide CI runner managers run ONLY in the parent daemon, never in a child daemon.
     const machineReal = real && !cfg.parentAdmission;
+    if (machineReal) this.freshProcs = () => realUnityDeps(platform).procs();
     if (machineReal && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
       this.runnerAdopter = new RunnerAdopt(realRunnerAdoptDeps({ machine: cfg.id, root: cfg.root, appDir: appDirOfConfig(cfg), procs: () => pd.procs(), freshProcs: () => realUnityDeps(platform).procs(), log: (line) => log(line) }));
     }
@@ -1822,6 +1827,7 @@ export class Daemon {
     log(ffuFloorModeLine(cfg));
     log(runnerTargetModeLine(cfg));
     log(deadLeftoversModeLine(cfg));
+    log(ffuNestedTargetModeLine(cfg)); // w10356
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
@@ -2830,7 +2836,7 @@ export class Daemon {
 
   /** Asked right before each removal (runnerBusyNow, ffuSlotBusyNow): a runner's job or a slot taken since the plan keeps it. */
   private cleanupBusyNow() {
-    return anyBusyNow(runnerBusyNow(() => this.procs()), runnerTargetLinksNow(this.cfg.root), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard()));
+    return anyBusyNow(runnerBusyNow(() => this.procs()), runnerTargetLinksNow(this.cfg.root), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
   }
 
   /** The free space of the sandbox drive, by the same volume the portal's placement judges (the pool's disk check). */

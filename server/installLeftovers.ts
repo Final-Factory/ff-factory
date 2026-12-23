@@ -221,6 +221,15 @@ export interface InstallLeftoverSettings {
    * 'on': deletes verified dead leftovers.
    */
   deadLeftoversMode: 'off' | 'warn' | 'on';
+  /**
+   * w10356: on a low pass, a nested cargo target of an ffu slot (NESTED_TARGETS, made by ffu's own check scripts) goes whole once
+   * nothing uses it and nothing wrote it for `ffuNestedSettleMinutes`, though the slot is held and a build or a test runs from the
+   * rest of its target. 'off': never (the way back, daemon.json `ffuNestedTargetMode`). 'warn': listed only. 'on': removed.
+   * Default: 'warn' everywhere, until the lines real low passes write have been read (w10356).
+   */
+  ffuNestedTargetMode: 'off' | 'warn' | 'on';
+  /** How long nothing may have written a nested target: longer than the head build a check script runs between its base build and its use. */
+  ffuNestedSettleMinutes: number;
   /** Stale ParrelSync clones (`<slot>_clone_<N>`) untouched this many days with no running editor go (w9542/w9544). */
   parrelSyncCloneDays: number;
   /** Stray sibling cargo targets inside an ffu slot (`slot<N>/<name>` with CACHEDIR.TAG, not `target/`) untouched this many hours go (w9542/w9544). */
@@ -268,6 +277,8 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   ffuSlotLowMode: 'trim',
   ffuFloorMode: 'warn',
   deadLeftoversMode: 'on',
+  ffuNestedTargetMode: 'warn',
+  ffuNestedSettleMinutes: 60,
   parrelSyncCloneDays: 7,
   strayTargetHours: 24,
   cicdBuildDays: 7,
@@ -281,7 +292,7 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown }): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
@@ -290,7 +301,16 @@ export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSw
     ...(cfg.ffuSlotLowMode === undefined ? {} : { ffuSlotLowMode: cfg.ffuSlotLowMode }),
     ...(cfg.ffuFloorMode === undefined ? {} : { ffuFloorMode: cfg.ffuFloorMode }),
     ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
+    ffuNestedTargetMode: ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : 'warn',
   });
+}
+
+/** The daemon's start line for ffuNestedTargetMode (w10356), so a person sees a daemon.json switch took. */
+export function ffuNestedTargetModeLine(cfg: { ffuNestedTargetMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+  const v = cfg.ffuNestedTargetMode;
+  const mode = runnerFirstSettings(cfg, platform).ffuNestedTargetMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuNestedTargetMode)' : ` (daemon.json ffuNestedTargetMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `ffu slots' unused nested targets (${NESTED_TARGETS.join(', ')}) on a low pass, busy slots included: ${mode}${said} (w10356)`;
 }
 
 /** The daemon's start line for deadLeftoversMode (w9544), so a person sees a daemon.json switch took. */
@@ -345,7 +365,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'ffuFloorMode' | 'deadLeftoversMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode' | 'ffuNestedTargetMode' | 'ffuFloorMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -376,6 +396,8 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     runnerLowKeepHours: n('runnerLowKeepHours', 0, 24 * 365),
     ffuSlotLowMode: r.ffuSlotLowMode === 'trim' || r.ffuSlotLowMode === 'whole' ? r.ffuSlotLowMode : d.ffuSlotLowMode,
     ffuFloorMode: r.ffuFloorMode === 'off' || r.ffuFloorMode === 'warn' || r.ffuFloorMode === 'on' ? r.ffuFloorMode : d.ffuFloorMode,
+    ffuNestedTargetMode: r.ffuNestedTargetMode === 'off' || r.ffuNestedTargetMode === 'warn' || r.ffuNestedTargetMode === 'on' ? r.ffuNestedTargetMode : d.ffuNestedTargetMode,
+    ffuNestedSettleMinutes: n('ffuNestedSettleMinutes', 15, 7 * 24 * 60),
     deadLeftoversMode: r.deadLeftoversMode === 'off' || r.deadLeftoversMode === 'warn' || r.deadLeftoversMode === 'on' ? r.deadLeftoversMode : d.deadLeftoversMode,
     parrelSyncCloneDays: n('parrelSyncCloneDays', 1, 365),
     strayTargetHours: n('strayTargetHours', 1, 24 * 365),
@@ -539,8 +561,16 @@ export function ffuSlotBusyNow(
   guard?: () => CleanupGuard,
   now: () => number = Date.now,
   places: () => Promise<ProcPlace[] | undefined> = () => procPlaces(),
+  freshProcs: () => Promise<ProcLite[] | undefined> = procs,
 ): (it: CleanupItem) => Promise<string | undefined> {
   return async (it) => {
+    // w10356: a nested target is judged by itself (its slot is usually busy), with the same checks as the plan's, on a
+    // process list read now (`procs` may be some seconds old) and read last: a script that just started is found by its name in it.
+    if (it.rule === 'ffu-slot-nested-target') {
+      const where = await places().catch(() => undefined);
+      const why = await nestedTargetBusy(it.path, await freshProcs().catch(() => undefined), where, INSTALL_LEFTOVER_DEFAULTS.ffuNestedSettleMinutes * 60_000, now());
+      return why ? `since the plan: ${why}` : undefined;
+    }
     // w6240: every ffu slot target item (a sweep, a trim, a whole target, a stray ffu/target) is checked again right before its
     // removal for a program running from the slot, which may have started since the plan.
     if ((it.rule === 'ffu-slot-target' || it.rule === 'ffu-slot-stray-target') && root) {
@@ -780,6 +810,34 @@ export function runsFromDir(target: string, cwdRoot: string, procs: (ProcLite & 
   const cwd = places.find((x) => inside(x.cwd, cwdRoots));
   if (cwd) return `a process works in it (pid ${cwd.pid}, working folder ${cwd.cwd}${procs.find((p) => p.pid === cwd.pid) ? `: ${procs.find((p) => p.pid === cwd.pid)!.cmd.slice(0, 120)}` : ''})`;
   return undefined;
+}
+
+/**
+ * The cargo targets ffu's own check scripts keep inside a slot's target (w10356): tools/check_snapshot_compat.sh builds the base
+ * commit's ffu-headless into compat-base, tools/rolling_deploy.sh and tools/sim_switch.sh its ffu-server into deploy-base, and
+ * sim_switch.sh a planted copy into sim-switch-b. Each held 1.7 to 1.8 GB on m5 (2026-12-23). No other build reads
+ * them, and of the tests only ffu's sim_switch and rolling_deploy, which take the server built there from the script that runs them;
+ * so a run elsewhere in the slot's target cannot miss them, and the next run of the script builds its own again.
+ */
+export const NESTED_TARGETS = ['compat-base', 'deploy-base', 'sim-switch-b'] as const;
+/** The scripts, and the tests of the same names (`cargo test --test sim_switch`, `sim_switch-<hash>`), which may run without their script. */
+const NESTED_SCRIPT = /(check_snapshot_compat|rolling_deploy|sim_switch)/i;
+
+/**
+ * Why a nested target must stay now, or undefined: a process that names it, runs from it or works in it; one of the scripts
+ * running anywhere (between its base build and its use of it, no process names the folder); a write within the settle time; or a
+ * process list or places that cannot be read.
+ */
+export async function nestedTargetBusy(nested: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined, settleMs: number, now: number): Promise<string | undefined> {
+  // No process at all is a list that could not be read, never an idle computer: the scripts are looked for in it by name.
+  if (procs && !procs.length) return 'the process list came back empty, so a build or a script that uses it cannot be ruled out';
+  const runs = runsFromDir(nested, nested, procs, places);
+  if (runs) return runs;
+  const script = procs!.find((p) => NESTED_SCRIPT.test(p.cmd));
+  if (script) return `a script or test that uses it runs (pid ${script.pid}: ${script.cmd.slice(0, 120)})`;
+  const newest = await newestTopWrite(nested);
+  if (!newest) return 'its last write could not be read';
+  return newest > now - settleMs ? `written ${agoText(now - newest)} ago, within its settle time of ${settleMs / 60_000} min` : undefined;
 }
 
 /** The newest write in a cargo target's top three levels (cargoTargetBusy reads the same): what a build touches, without its artifacts. */
@@ -1320,7 +1378,7 @@ export function runnerTargetLinksNow(root: string | undefined): (it: { rule: str
     // w8623 (review of the ffuFirstSweepMode enforce): an ffu slot's target too. Node's lstat calls a junction a folder on
     // Windows and ReFS (diskUsageWalk.ts), so a recursive removal could follow one out of the install folder (LothDesktop's V:
     // to C:); the slot sweeps run on every pass once ffuFirstSweepMode is on.
-    if (it.rule !== 'ffu-runner-target' && it.rule !== 'ffu-slot-target' && it.rule !== 'ffu-slot-stray-target' && it.rule !== 'parrelsync-clone' && it.rule !== 'sandbox-cicd-builds') return undefined;
+    if (it.rule !== 'ffu-runner-target' && it.rule !== 'ffu-slot-target' && it.rule !== 'ffu-slot-stray-target' && it.rule !== 'ffu-slot-nested-target' && it.rule !== 'parrelsync-clone' && it.rule !== 'sandbox-cicd-builds') return undefined;
     if (!root) return 'no install folder to check the target against';
     let rr: string;
     try {
@@ -1914,6 +1972,20 @@ export async function planInstallLeftovers(o: {
         base: slot,
       });
     };
+    // w10356: the unused nested targets of one slot's target, by path with their size and why.
+    const nestedOf = async (target: string, id: string) => {
+      const out = new Map<string, { bytes: number; why: string }>();
+      if (!o.low || s.ffuNestedTargetMode === 'off' || (firstOnly && !firstSweep)) return out;
+      for (const name of NESTED_TARGETS) {
+        const p = path.join(target, name);
+        if (items.has(p) || !isCargoTarget(p) || neverDelete(p, o.guard) || (await linkOnPath(root, p, true))) continue;
+        if (await nestedTargetBusy(p, await expandedProcs(), await places(), s.ffuNestedSettleMinutes * 60_000, now)) continue;
+        const bytes = await sizeOf(p);
+        out.set(p, { bytes, why: `ffu ${id}'s nested cargo target ${name} (${(bytes / GB).toFixed(1)} GB), the disk is low, no process uses it and nothing in it was written for ${agoText(now - (await newestTopWrite(p)))}; ffu's check script rebuilds it at its next run (w10356)` });
+      }
+      return out;
+    };
+    const nested = new Map<string, Map<string, { bytes: number; why: string }>>();
     for (const e of await children(ffuBase)) {
       if (!e.isDirectory() || !/^slot\d+$/.test(e.name)) continue;
       if (o.scope === 'ffu-busy-retry' && !(o.slots ?? []).includes(e.name)) continue;
@@ -1945,6 +2017,9 @@ export async function planInstallLeftovers(o: {
       }
       const target = path.join(slot, 'target');
       if (items.has(target) || !isCargoTarget(target)) continue;
+      const own = await nestedOf(target, e.name);
+      if (s.ffuNestedTargetMode === 'on') nested.set(target, own);
+      else for (const [p, n] of own) listed.set(p, `warn-only (ffuNestedTargetMode warn, w10356): would take ${n.why}`);
       const gbs = (b: number) => `${(b / GB).toFixed(1)} GB`;
       const eps = await expandedProcs();
       const runners = cargoTargetRunners(target, eps);
@@ -1998,7 +2073,8 @@ export async function planInstallLeftovers(o: {
         else if (now - newest > s.ffuSlotIdleDays * DAY) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, ${whose}, nothing runs from it and nothing in it was written for ${s.ffuSlotIdleDays} days; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         if (!firstSweep || items.has(target)) continue;
       }
-      const bytes = await sizeOf(target);
+      // Without the nested targets that go in this pass, so they never cost a released slot its warm target at the cap.
+      const bytes = (await sizeOf(target)) - [...(nested.get(target)?.values() ?? [])].reduce((sum, n) => sum + n.bytes, 0);
       o.ffuSized?.(e.name, bytes);
       const incremental = path.join(target, 'debug', 'incremental');
       const inc = await sizeOf(incremental);
@@ -2084,6 +2160,23 @@ export async function planInstallLeftovers(o: {
       const wholeTaken = items.has(target) && !items.get(target)!.members;
       if (incLeft > 0 && !wholeTaken && !trimmed && incIdle > 0) {
         trim(`no build has written it for ${settleMs / 60_000} min and ffu slots now build with incremental off, as ffu CI does (w5499)${kept ? ` (${kept})` : ''}`);
+      }
+    }
+    // w10356: each nested target as an item of its own, so it goes though the rest of a busy slot stays. Beside a sweep of the
+    // same target it joins the sweep's members (an item inside another is dropped from the plan); a target taken whole has it.
+    for (const [target, own] of nested) {
+      if (!own.size) continue;
+      const it = items.get(target);
+      if (it && !it.members) continue;
+      if (it?.members) {
+        it.members = [...it.members.filter((m) => ![...own.keys()].some((p) => within(m, p))), ...own.keys()];
+        it.recheck = [...own.keys()];
+        it.why += `; and ${[...own.values()].map((n) => n.why).join('; and ')}`;
+        continue;
+      }
+      for (const [p, n] of own) {
+        items.set(p, { path: p, rule: 'ffu-slot-nested-target', why: n.why, base: path.dirname(target) });
+        if (firstOnly) sweptFirst.add(p);
       }
     }
   };

@@ -168,7 +168,7 @@ export interface FfuSlot {
   /** w8726: its cargo target's size as a take's admission last measured it (admit), used again for ADMISSION_SIZE_FRESH_MS. */
   sized?: { gb: number; whole: boolean; at: string; mtime?: number };
   /** w8726: what its last hand-over was judged to need (GB), and when: a warm take adds nothing to others' sums. */
-  admitted?: { gb: number; at: string; holder?: string; targetGB?: number };
+  admitted?: { gb: number; at: string; holder?: string; targetGB?: number; /** targetGB is a whole walk's (w10356). */ whole?: boolean };
 }
 
 /** w5885: work a freed slot's holder had left in it, kept on a branch of the shared clone (and pushed to origin when it could be). */
@@ -283,7 +283,7 @@ export interface FfuSlotDeps {
    * target, and take-sweep.log). `canAsk`: a take refused here may ask the daemon's first clean-up step once (ffu-slot's
    * main does, outside the lock, then looks again); `refused` and `asked` are that exchange's marks.
    */
-  admission?: { mode: () => AdmissionMode; sizeOf?: (dir: string) => TargetSize; log?: (line: string) => void; canAsk?: boolean; refused?: boolean; asked?: boolean; askLogged?: boolean; waitUntil?: number; judged?: { slot: string; gb: number; targetGB: number } };
+  admission?: { mode: () => AdmissionMode; sizeOf?: (dir: string) => TargetSize; log?: (line: string) => void; canAsk?: boolean; refused?: boolean; asked?: boolean; askLogged?: boolean; waitUntil?: number; judged?: { slot: string; gb: number; targetGB: number; whole: boolean } };
   /**
    * w8597: the command lines of the machine's running processes, or undefined when they cannot be read (slotInUse then
    * frees nothing on the shorter limits). Read at most once per call that needs it; absent (tests): not readable.
@@ -1809,17 +1809,22 @@ function admissionSizer(d: FfuSlotDeps, a: NonNullable<FfuSlotDeps['admission']>
 
 /**
  * w8726: the need its current take was judged to have, when that judgement belongs to this take: written by the hand-over
- * to this holder (within a minute of its take), and the target not shrunk since by more than half a GB (a clean-up that
- * emptied it after the judgement makes the build cold again, so the cap no longer holds).
+ * to this holder (within a minute of its take). A target a clean-up shrank since by more than half a GB is judged again from
+ * its size now (w10356): what a cold build lacks, never less than the need it had, since the build may still write all of it.
  */
-function admittedNeed(s: FfuSlot, targetGB: number): number | undefined {
+function admittedNeed(s: FfuSlot, target: TargetSize): { needGB?: number; fromGB?: number } {
   const m = s.admitted;
-  if (!m || m.holder !== s.holder) return undefined;
+  if (!m || m.holder !== s.holder) return {};
   const at = Date.parse(m.at);
   const taken = Date.parse(s.takenAt ?? '');
-  if (!(at >= taken - 60_000)) return undefined;
-  if (m.targetGB !== undefined && targetGB < m.targetGB - 0.5) return undefined;
-  return m.gb;
+  if (!(at >= taken - 60_000)) return {};
+  if (m.targetGB !== undefined && target.gb < m.targetGB - 0.5) {
+    if (!target.whole) return {};
+    m.gb = Math.max(m.gb, Math.round((FFU_COLD_BUILD_GB - target.gb) * 10) / 10);
+    m.targetGB = target.gb;
+    m.whole = true;
+  }
+  return { needGB: m.gb, ...(m.whole && target.whole ? { fromGB: m.targetGB } : {}) };
 }
 
 /**
@@ -1829,7 +1834,7 @@ function admittedNeed(s: FfuSlot, targetGB: number): number | undefined {
  * have waited. Mode on: the first whose need fits (a warm target of the taker's own branch needs nothing, so it is never
  * refused), else DiskShort with the numbers. No free-disk reading, mode off or no `admission`: the first, unjudged.
  * Others' cold builds count only for a live holder within FFU_COLD_PENDING_MS of its take; a walk cut off by its time
- * counts as a full target (it never makes a need).
+ * counts as a full cold build (on another branch it still needs FFU_HANDOVER_GB, w10356).
  */
 function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[] | 'new', more?: () => FfuSlot[]): FfuSlot | undefined {
   const first = cands === 'new' ? undefined : cands[0];
@@ -1844,13 +1849,13 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
   const judge = (s?: FfuSlot): AdmissionVerdict => {
     const ownBranch = !!s && !!o.branch && s.branch === o.branch;
     const target = s ? size(s) : { gb: 0, whole: true };
-    // No need (a warm slot of the own branch, a full target): the other holders' targets are not walked.
+    // No need (a warm slot of the own branch): the other holders' targets are not walked.
     const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch }) > 0;
     const others = !needs ? [] : st.slots
       .filter((x) => x !== s && !!x.holder && now - (Date.parse(x.takenAt ?? '') || 0) <= FFU_COLD_PENDING_MS && (x.holder === d.session || holderRuns(d, x.holder)))
       .map((x) => {
-        const t = size(x).gb;
-        return { slot: x.id, gb: pendingGB({ targetGB: t, takenMsAgo: now - (Date.parse(x.takenAt ?? '') || 0), live: true, needGB: admittedNeed(x, t) }) };
+        const t = size(x);
+        return { slot: x.id, gb: pendingGB({ targetGB: t.gb, takenMsAgo: now - (Date.parse(x.takenAt ?? '') || 0), live: true, ...admittedNeed(x, t) }) };
       })
       .filter((x) => x.gb >= 0.5);
     return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB, others, warnGB: d.facts?.warnFreeGB });
@@ -1880,7 +1885,7 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
     if (!v.fits) d.say(`${admissionLine(mode, '', v)}; warn mode refuses nothing, the take goes on\n`);
     // Third review: what this hand-over was judged to need, so others' sums charge a warm take nothing (pendingGB). Kept
     // aside here and written on the slot only by a hand-over that completes (takeLocked), never by a look that is refused.
-    a.judged = pick ? { slot: pick.id, gb: v.needGB, targetGB: size(pick).gb } : undefined;
+    a.judged = pick ? { slot: pick.id, gb: v.needGB, targetGB: size(pick).gb, whole: size(pick).whole } : undefined;
     return pick;
   }
   a.refused = true;
@@ -2163,7 +2168,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       const sorted = pool.sort((a, b) => (cont(a) && cont(b) ? corder(a, b) : cont(a) !== cont(b) ? Number(cont(a)) - Number(cont(b)) : used(b) - used(a)));
       // w8726: before any rescue or reset: under "on" the first of them whose build the disk can hold, else a free slot outside
       // that order: the branch's own free slots (a warm one is found even when the order above went elsewhere), then those with
-      // no work to rescue (a full target of another branch rebuilds inside what it has); else the take waits.
+      // no work to rescue (a smaller need, w10356); else the take waits.
       pick = sorted.length ? admit(d, st, o, sorted, () => [...onBranch, ...clean(free)].sort((a, b) => Number(b.branch === o.branch) - Number(a.branch === o.branch) || used(b) - used(a))) : undefined;
       // No other slot to lease (or at the cap): a slot of your own with no work switches to the branch, the least used first.
       const own = () => [...held].reverse().find((s) => !checkoutWork(d, s.id));
@@ -2260,7 +2265,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     const judged = d.admission?.judged;
     // w8948: a slot of its own set up again (a branch switch, a checkout made again) was not judged: its old record goes.
     if (pick !== mine || restarted) {
-      if (judged?.slot === pick.id) pick.admitted = { gb: judged.gb, at, holder: d.session, targetGB: judged.targetGB };
+      if (judged?.slot === pick.id) pick.admitted = { gb: judged.gb, at, holder: d.session, targetGB: judged.targetGB, whole: judged.whole };
       else delete pick.admitted;
     }
     if (d.admission) d.admission.judged = undefined;

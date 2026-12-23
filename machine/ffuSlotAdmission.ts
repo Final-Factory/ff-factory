@@ -28,6 +28,14 @@ import { DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
  */
 export const FFU_COLD_BUILD_GB = 14;
 /**
+ * w10356: what a hand-over to another branch writes at least, in GB, however full the target is: cargo keeps the last branch's
+ * units beside the new ones. MEASURED ON M5 on 2026-12-23, target sizes at the take and one to four hours later: slot1 9.7 to
+ * 19.3 GB, slot4 11.2 to 20.7, slot2 9.6 to 17.3 (7.7 to 9.6 GB each). Until then a target of 14 GB or more needed nothing, and
+ * a take at 19.5 GB free was logged "warm, nothing to check". A guess on every other machine. With the 15 GB warning line and
+ * the cold build above, a machine at the 30 GB placement floor with no other build writing still admits any take.
+ */
+export const FFU_HANDOVER_GB = 8;
+/**
  * What a target grows to over a long session, in GB: 20-24 measured on m3 the same day, a guess elsewhere. Not used to refuse
  * (the clean-up's 16 GB cap and its stale-unit sweeps answer that growth); each line says it, so the switch can be judged.
  */
@@ -94,14 +102,14 @@ export interface TargetSize {
 }
 
 /**
- * The size of a cargo target, by a walk that stops at `budgetMs` or once it has counted `stopGB` (past a cold build's size
- * there is nothing more to learn). Links and junctions are never followed. A folder that is not there is 0 GB, whole.
+ * The size of a cargo target, by a walk that stops at `budgetMs` or once it has counted `stopGB` (past a long
+ * session's size there is nothing more to learn). Links and junctions are never followed. A folder that is not there is 0 GB, whole.
  * Never throws: what cannot be read counts for nothing.
  */
 export function targetSizeGB(dir: string, o: { budgetMs?: number; stopGB?: number; now?: () => number } = {}): TargetSize {
   const now = o.now ?? Date.now;
   const until = now() + (o.budgetMs ?? ADMISSION_WALK_MS);
-  const stop = (o.stopGB ?? FFU_COLD_BUILD_GB) * 1024 ** 3;
+  const stop = (o.stopGB ?? FFU_LONG_SESSION_GB) * 1024 ** 3;
   let bytes = 0;
   let n = 0;
   // cargo hard-links its outputs (deps/ and the profile folder): each file is counted once, by its device and inode.
@@ -141,16 +149,21 @@ export function targetSizeGB(dir: string, o: { budgetMs?: number; stopGB?: numbe
 
 /**
  * What handing a slot over is likely to write, in GB: nothing for a warm target on the taker's own branch (never refused),
- * else what a cold build's target still lacks (a warm target of another branch rebuilds what differs, at most that).
+ * else what a cold build's target still lacks, and on another branch never under FFU_HANDOVER_GB (w10356).
  */
 export function admissionNeedGB(o: { targetGB: number; ownBranch: boolean }): number {
   if (o.ownBranch && o.targetGB >= FFU_WARM_TARGET_MIN_GB) return 0;
-  return Math.max(0, FFU_COLD_BUILD_GB - o.targetGB);
+  return Math.max(o.ownBranch ? 0 : FFU_HANDOVER_GB, FFU_COLD_BUILD_GB - o.targetGB);
 }
 
-/** What another holder's cold build still has to write: only within FFU_COLD_PENDING_MS of its take, and only while it runs. */
-export function pendingGB(o: { targetGB: number; takenMsAgo: number; live: boolean; needGB?: number }): number {
+/**
+ * What another holder's build still has to write: only within FFU_COLD_PENDING_MS of its take, and only while it runs. With the
+ * need its take was judged to have and the size its target had then (`fromGB`, both sizes whole walks), the need less what the
+ * target grew since (w10356); else what a cold build's target still lacks, at most the need.
+ */
+export function pendingGB(o: { targetGB: number; takenMsAgo: number; live: boolean; needGB?: number; fromGB?: number }): number {
   if (!o.live || !(o.takenMsAgo >= 0) || o.takenMsAgo > FFU_COLD_PENDING_MS) return 0;
+  if (o.needGB !== undefined && o.fromGB !== undefined) return Math.max(0, Math.min(o.needGB, o.needGB - (o.targetGB - o.fromGB)));
   // A take judged to need less (a warm slot of its own branch: 0) writes no more than that.
   return Math.max(0, Math.min(FFU_COLD_BUILD_GB - o.targetGB, o.needGB ?? Infinity));
 }
@@ -192,8 +205,8 @@ export function judgeAdmission(i: AdmissionInput): AdmissionVerdict {
   const roomGB = i.freeGB - pending - warnGB;
   const fits = needGB <= 0 || needGB <= roomGB + 1e-9; // w8948: a tie exact in GB but not in floats fits
   const target = i.fresh ? 'a new slot, no target' : `target ${i.target.whole ? '' : 'at least '}${i.target.gb.toFixed(1)} GB${i.ownBranch ? ', its own branch' : ''}`;
-  const others = i.others.length ? `${n1(pending)} GB the other holders' cold builds still have to write (${i.others.map((o) => `${o.slot} ${n1(o.gb)}`).join(', ')})` : 'no other cold build writing';
-  const text = `needs ${tenth(needGB, !fits)} GB, ${tenth(i.freeGB, fits)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n1(warnGB)} GB; ${tenth(roomGB, fits)} GB left for it; a cold build is ${FFU_COLD_BUILD_GB} GB and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3, a guess elsewhere)`;
+  const others = i.others.length ? `${n1(pending)} GB the other holders' builds still have to write (${i.others.map((o) => `${o.slot} ${n1(o.gb)}`).join(', ')})` : 'no other build writing';
+  const text = `needs ${tenth(needGB, !fits)} GB, ${tenth(i.freeGB, fits)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n1(warnGB)} GB; ${tenth(roomGB, fits)} GB left for it; a cold build is ${FFU_COLD_BUILD_GB} GB, a hand-over to another branch ${FFU_HANDOVER_GB} GB or more and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3 and, for the other branch, m5; a guess elsewhere)`;
   return { fits, needGB, roomGB, pendingGB: pending, warnGB, text };
 }
 
