@@ -189,7 +189,7 @@ import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { decideTimedPlace, fleetLoad, isSmallTimed, smallTimedStates, timedAskMark, unavailableWait, TIMED_VERDICT_MS, TIMED_WAIT_IDLE_MIN } from './timedAsk.ts';
 import { machinePinOf, pinFromText, pinRefusal, type MachinePin } from './machinePin.ts';
 import { awayLead, awayLine, awayOf, longAway, namesMachine, type Away, type AwayFacts } from './machineAway.ts';
-import { excludedMachinesFromText, notIdle, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant } from './timedLegPlace.ts';
+import { excludedMachinesFromText, notIdle, pinnedLegHold, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant, type PinnedLeg } from './timedLegPlace.ts';
 import { machineAskProblem, placementForkProblem } from '../shared/machineAsk.ts';
 import { releaseBranchAskProblem } from '../shared/releaseBranchAsk.ts';
 import { StandingAgents } from './standing.ts';
@@ -7327,7 +7327,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const p = this.places().find((c) => c.id === m);
     if (p) {
       const exclude = this.timedLegExclusions(cur);
-      const ineligible = timedEligible(p, this.placement(), undefined, exclude);
+      const ineligible = timedEligible(p, this.placement(), undefined, exclude, pin ? needsOf(cur) : 'game');
       if (ineligible) return `${m} is no longer eligible for timed leg ${id}: ${ineligible} (w9287)`;
     }
     return undefined;
@@ -7338,7 +7338,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * one timed_place was asked for; a leg from before w2055 has none, and goes by its small computers' platform when they
    * share one.
    */
-  timedLegStepFor(w: WorkItem): { step: LegStep; big: boolean } | undefined {
+  timedLegStepFor(w: WorkItem): { step: LegStep; big: boolean; pinned?: boolean } | undefined {
     const leg = w.timedLeg;
     if (!leg) return undefined;
     const places = this.places();
@@ -7350,7 +7350,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const input = { id: w.id, priority: w.priority, ...(platform ? { platform } : {}), places, prefs: this.placement(), occupants, now: Date.now(), blipMs: this.timedBlip().ms, ...(Object.keys(exclude).length ? { exclude } : {}) };
     // w2521: a leg pinned to its computer (a display, a GPU) starts or waits there alone, and never widens.
     const pin = this.pinOf(w);
-    if (pin) return { step: pinnedLegStep(input, pin), big: false };
+    if (pin) return { step: pinnedLegStep({ ...input, kind: needsOf(w), ffu: isFfuCargoWork(w) }, pin), big: false, pinned: true };
     const step = timedLegStep(input);
     const ids = 'widen' in step ? step.widen : 'wait' in step ? step.wait : [];
     return { step, big: reachesBig(ids, places) };
@@ -7539,8 +7539,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     // The sandbox the leg starts in: free now (a moved worker's release frees it as its process stops).
     let sb: MachineSandbox | undefined;
+    const agentLeg = needsOf(w) === 'agent';
+    // w10795: a leg that needs no Unity (an FFU build) starts in a light folder of its own, so it waits for no game sandbox.
+    if (agentLeg && this.machines.offersLight(machine)) {
+      const preAbort = this.timedLegStartAbortReason(w.id, machine);
+      if (preAbort) throw new Error(preAbort);
+      sb = await this.machines.createLightFolder(machine, w.id);
+    }
     for (let n = 0; n < 40 && !sb; n++) {
-      sb = (this.store.machines.get(machine)?.sandboxes ?? []).filter((x) => this.free(x, machine)).sort((a, b) => Number(a.unity.state !== 'stopped') - Number(b.unity.state !== 'stopped') || a.id.localeCompare(b.id))[0];
+      sb = gameSandboxes(this.store.machines.get(machine)?.sandboxes).filter((x) => this.free(x, machine)).sort((a, b) => Number(a.unity.state !== 'stopped') - Number(b.unity.state !== 'stopped') || a.id.localeCompare(b.id))[0];
       if (!sb) await new Promise((r) => setTimeout(r, 500));
     }
     if (!sb) throw new Error(`no free sandbox on ${machine}`);
@@ -7548,7 +7555,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (midAbort) throw new Error(midAbort);
     let cur = this.store.work.get(w.id)!;
     const key = `${machine}/${sb.id}`;
-    const handed = await this.prepareForNewWork(sb.id, machine, cur.id, cur.source, false);
+    const handed = await this.prepareForNewWork(sb.id, machine, cur.id, cur.source, agentLeg);
     // w2548, w9287: checked again after the wait, in the same synchronous turn as startWorker below, so a pin or another start in between always wins.
     const lateAbort = this.timedLegStartAbortReason(w.id, machine);
     if (lateAbort) throw new Error(lateAbort);
@@ -7559,7 +7566,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (has.length) throw new Error(`it already has ${has.map((id) => this.orchestrators.workerLine(id)).join(', ')} (w2548)`);
     const there = this.sessionsOf(sb.sessionIds).filter((x) => x.kind === 'worker' && occupies(x, !!this.sessions.sessions.get(x.id)?.live));
     if (there.length) throw new Error(`${key} is no longer free: ${there.map((x) => this.orchestrators.workerLine(x.id)).join(', ')} (w2548)`);
-    const head = `[timed leg, w2055] FF Factory started this timed leg in ${key} by itself: ${why}. Build and time it here under this computer's exclusive bench ticket, as the brief says.\n\n${cur.brief}`;
+    const head = `[timed leg, w2055] FF Factory started this timed leg in ${key} by itself: ${why}. Build and time it here under this computer's exclusive bench ticket, as the brief says.${agentLeg ? '' : ' Take the ticket before you open Unity: it pauses the idle CI runners here, and a Unity launch waits for free RAM while a CI job runs (w10285, w10795).'}\n\n${cur.brief}`;
     const t = this.target(sb.id, machine);
     const prompt = `${head}${requestAsFiled(cur, head)}${this.handoverFor(cur, t, handed.branch)}${cur.source ? workerRules(cur, handed.branch ?? this.sandboxBranchOf(t)) : ''}${requestLineRule(cur)}`;
     const s = this.startWorker({ sandbox: sb.id, machine, prompt, title: jobTitle(cur.id, cur.title.replace(/^Timed leg for /, 'timed leg for '), { clip: true }), from: 'orchestrator', ...(cur.requestedBy ? { requestedBy: cur.requestedBy } : {}), workId: cur.id });
@@ -9025,10 +9032,20 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const rank = (p: WorkPriority | undefined) => priorityIndex(p ?? 'normal');
     const age = (x: Pick<WorkItem, 'createdAt' | 'queuedFor'>) => Date.parse(x.createdAt) || Date.parse(x.queuedFor?.at ?? '') || 0;
     const mine = w ? age(w) || Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
+    const before = (l: WorkItem) => rank(l.priority) > rank(w?.priority) || (rank(l.priority) === rank(w?.priority) && age(l) < mine);
+    const order = (x: WorkItem, y: WorkItem) => rank(y.priority) - rank(x.priority) || age(x) - age(y);
+    // w10795: a Queued timed leg pinned to this computer can start nowhere else, so its room there is held while it waits.
+    const pinned: PinnedLeg[] = [...this.store.work.values()]
+      .filter((l) => l.status === 'queued' && l.timedLeg && l.id !== w?.id && before(l) && this.pinOf(l)?.ids.includes(place.id))
+      .filter((l) => !timedEligible(place, this.placement(), l.timedLeg!.platform, this.timedLegExclusions(l), needsOf(l)))
+      .sort(order)
+      .map((l) => ({ id: l.id, title: l.title, priority: l.priority ?? 'normal', since: l.queuedFor?.at ?? l.createdAt, kind: needsOf(l), ffu: isFfuCargoWork(l) }));
+    const pinnedHold = pinnedLegHold(place, pinned, { sandbox: takes === 'sandbox', game: !w || needsOf(w) === 'game', ffu: !!w && isFfuCargoWork(w) });
+    if (pinnedHold) return pinnedHold;
     const ahead = [...this.store.work.values()]
       .filter((l) => isOpen(l) && l.id !== w?.id && l.legs?.some((g) => g.needs.some((n) => placeId(n) === place.id)))
-      .filter((l) => rank(l.priority) > rank(w?.priority) || (rank(l.priority) === rank(w?.priority) && age(l) < mine))
-      .sort((x, y) => rank(y.priority) - rank(x.priority) || age(x) - age(y));
+      .filter(before)
+      .sort(order);
     if (!ahead.length) return undefined;
     const games = ahead.filter((l) => needsOf(l) === 'game').length;
     const slots = Math.max(0, Math.min(place.maxAgents - place.midTurn, place.agentSeats ?? Number.MAX_SAFE_INTEGER));
