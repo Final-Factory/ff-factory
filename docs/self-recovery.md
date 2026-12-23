@@ -960,7 +960,8 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
 - **A pass every 15 minutes while free space is below the soft threshold** (`softFreeGB`), which also runs
   the rules that empty whole caches. On the portal's dedicated VM the soft threshold defaults to its warn level,
   **20 GB** (`hostSoftFreeGB`, w1101; it was warn + 40 = 120 GB for BEAST's sandbox drive, when the portal ran there and
-  kept sandboxes); on the machines it is **80 GB**. The volumes
+  kept sandboxes); on the machines it is **80 GB**. A computer with ffu slots
+  starts these passes under 45 GB of its sandbox drive already, above the 30 GB FFU work needs (w10337, docs/ffu-sandboxes.md, "Room for FFU work"). The volumes
   measured are the disk's: the home folder's, (host) the data folder's and `hostDiskPaths`, (machine) the clone's
   and the sandboxes'; the fullest one counts. A RAM-backed filesystem (tmpfs, ramfs) never counts, and the temp
   folder is shown apart (`temp` in the summary: RAM, or a disk volume of its own) unless it is on that disk (w566:
@@ -1939,6 +1940,12 @@ working inside it. A command line that only names the path, such as a script run
 caches whole of the one idle sandbox whose project was opened longest ago, costing its next build the cold numbers above. Before
 w2752 a pass wiped whole caches after 48 h unused, over 6 GB, and in every idle sandbox while space was low. Every entry is
 renamed first, so one with an open file is skipped.
+
+**A lock a dead editor left** (w10337, `server/staleLock.ts`): `Temp/UnityLockfile` alone no longer keeps a project's stale
+cache entries. It counts as stale when the running processes could be read, no Unity process names the project, no editor runs
+without naming one, and `Temp` was not written for 24 h; any doubt keeps it held. Under `ffuFloorMode` `"warn"` (the default)
+the pass only logs `Unity lock looks stale`, under `"on"` it takes the stale entries, and `"off"` reads the file alone, as
+before. The last-resort rule that takes a project's caches whole still goes by the file.
 
 **Seeds.** A new sandbox's Library comes from the configured `librarySeed`, which keeps its caches (a warm start; lothdesktop's is
 0.7 + 2.5 GB). When the seed is missing the copy falls back to the main clone's or a sandbox's Library, and now leaves their

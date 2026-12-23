@@ -63,6 +63,7 @@ import { beatWasLate } from './loopWatch.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
 import { movedAwayMode } from './movedAwayEnforce.ts';
+import { DiskRefusals } from './diskRefusals.ts';
 import { DAEMON_START_HOLD_MS, daemonStartingSince } from './daemonStartLog.ts';
 import { keptBySideBeat, parseSideBeat, type SideBeat } from './sideBeat.ts';
 
@@ -1534,6 +1535,29 @@ export class MachineManager {
         reject(e as Error);
       }
     });
+  }
+
+  /**
+   * w10337: FFU work was refused on a machine for disk space alone: it is asked for a pass now. Answers whether it was asked: not
+   * while it is offline, nor this host, whose disk its own guard cleans.
+   */
+  private readonly diskRefusals = new DiskRefusals({
+    ask: (id, why) => {
+      const m = this.store.machines.get(id);
+      if (!m || m.local || !this.links.has(m.id)) return false;
+      this.post(m.id, { type: 'cleanup_room', why });
+      return true;
+    },
+    log: (line) => console.log(line),
+  });
+
+  /** One request a computer could not take, with the reason; only a disk-space reason does anything. */
+  diskRefused(workId: string, machineId: string, why: string): void {
+    try {
+      this.diskRefusals.note(workId, machineId, why);
+    } catch (e) {
+      console.log(`disk refusal of ${workId} on ${machineId} could not be passed on: ${(e as Error).message}`);
+    }
   }
 
   /**
