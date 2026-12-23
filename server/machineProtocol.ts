@@ -88,6 +88,9 @@ export interface ProjectOccupancy {
  * answered by `ffu_runner_adopt_result`, which an older portal never asks for.
  * Also (w10137, no bump): `claudeSmoke` in the hello and `claude_smoke`, sent only to a daemon that offered it,
  * answered by `claude_smoke_result`, which an older portal never asks for and drops.
+ * Also (w10073, no bump): `ffuQueued?: number[]` on `welcome` and `resumable` (portal to daemon, optional): priority
+ * ranks of portal-queued FFU requests that can run on the machine, for contended ffu-slot freeing. An older daemon
+ * ignores it; an older portal omits it.
  */
 export const PROTOCOL_VERSION = 9;
 
