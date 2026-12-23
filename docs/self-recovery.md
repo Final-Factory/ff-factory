@@ -742,8 +742,10 @@ start) the same tick lowers those tools' processes to `BelowNormal` while a job 
 `machine/runnerPriority.ts` raised LothDesktop's runners to `Normal` in w6163 — `Idle` starved agents' `ffu.exe` to
 fake hangs beside CI builds, w9252), and what they start inherits it. Lower/raise events (and `bench quiet`
 suspend/resume events) are delivered inline to the affected session's next tool result (`machine/agentHost.ts` `note`)
-and recorded in `portal_logs` under `source: "process_throttle"`:
-- **What is lowered**: an agent's tools only, what its claude starts (shells, cargo, rustc, python, players). The host and
+and recorded in `portal_logs` under `source: "process_throttle"`. A notice counts every process, names at most 12 with
+game servers first, and a raise or resume says how long the longest was lowered or stopped (w10355):
+- **What is lowered**: an agent's tools only, what its claude starts (shells, cargo, rustc, python), apart from live
+  game processes (below). The host and
   its direct children (claude) keep their priority, so the agent's own loop and its heartbeat are not starved. No Unity
   editor or what it started is lowered (one a lowered tool starts later inherits Idle), nor the daemon, another
   host or a runner's tree. Windows reuses pids, so each tick reads every candidate's start time: a process started after
@@ -751,6 +753,17 @@ and recorded in `portal_logs` under `source: "process_throttle"`:
   host (a job's process that got it stays the job's). Between that read and the lowering a pid could still change hands
   (milliseconds, against a listing at most 6 s old); that gap is accepted: the worst case is one process at Idle
   until the job ends.
+- **Live game processes keep their priority** (w6596, w10355): a Final Factory player and an FFU process that keeps
+  real time, with what they start. For FFU (`isLiveFfu`) that is `ffu-server` and its variants, `ffu-bots`, and `ffu`
+  as a server, a window or a client with `--connect` or `--gateway`. At `BelowNormal` beside a job on a full machine
+  they stalled: w10166's five-player playtest had 4.4 s server stalls, and a shard of w10167's soak ran 13 ticks in
+  74 s (0.17 a second, of 20). Still tools: offline renders (`--still`, `--clip`, `--offscreen`), `ffu --headless`,
+  `ffu --audio`, `ffu-headless`, and any FFU process below a cargo test binary (`target/.../deps/<name>-<hash>`).
+  One that inherited a lowered shell's class is raised to `Normal`, and its worker is told; while a job runs, a 5 s
+  check of the process listing (`sawNewLive`) finds new ones, so that takes about 15 s and not the next minute's tick.
+- **CI's share** (w10355): the live FFU processes together may use `liveCores` (6 of LothDesktop's 16 threads), judged
+  over 30 s or more (`LIVE_WINDOW_MS`). Over it, the heaviest are lowered until the rest fit, bots and windows before
+  any server, and stay lowered until no job runs. Their worker's notice says the cores were the reason.
 - **The hang watch** (w3673) reads exactly those tools' CPU; a silent agent with a tool at Idle beside a job at the
   last tick is kept and looked at again (`toolsLowered`), since starved tools say little about a hang.
 - **Only with a record**: what a tick is about to lower is written to `<root>/tmp-daemon/ci-first-lowered.json` (w8348) first; if that
@@ -795,7 +808,7 @@ and recorded in `portal_logs` under `source: "process_throttle"`:
 - **Recovery**: `ops_worker machine_update win_ci_first warn` (or `off`, which also stops the logging); the daemon restarts
   with it and raises everything back, needing nobody at the machine.
 
-Tests: `server/w6110CiFirstWin.test.ts`.
+Tests: `server/w6110CiFirstWin.test.ts`, `machine/processThrottle.test.ts`.
 
 ## 3. The VHDX policy
 

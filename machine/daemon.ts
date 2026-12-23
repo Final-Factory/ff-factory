@@ -3872,6 +3872,9 @@ export class Daemon {
               if (held !== wasHeld) {
                 wasHeld = held;
                 tick();
+              } else if (!held) {
+                // w10355: an FFU server started beside a CI job is at its own priority within seconds
+                void this.winCiFirst.sawNewLive().then((due) => due && tick());
               }
             }),
             5_000,
