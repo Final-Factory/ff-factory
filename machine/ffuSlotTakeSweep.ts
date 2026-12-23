@@ -130,8 +130,8 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
   const readPlaces = o.places ?? (() => procPlaces().catch(() => undefined));
   const keptWhy = async () => {
     const procs = await readProcs();
-    const runners = cargoTargetRunners(target, procs);
-    return (await cargoTargetBusy(target, path.join(slotDir, 'ffu'), procs, Infinity, now, runners)) ?? runsFromDir(target, slotDir, procs, await readPlaces());
+    const runners = await cargoTargetRunners(target, procs);
+    return (await cargoTargetBusy(target, path.join(slotDir, 'ffu'), procs, Infinity, now, runners)) ?? (await runsFromDir(target, slotDir, procs, await readPlaces()));
   };
   // w8651: with no process list at all, warn still plans (it deletes nothing), so its line carries the bytes on would weigh;
   // on keeps the slot whole, as before.
@@ -140,7 +140,7 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
   if (kept) return say(`kept whole: ${kept}`);
   const blindNote = blind ? `; view partial: ${BLIND}, so on would keep it whole` : '';
   // Programs started from the target since (a test binary) pin their units, as the clean-up pass's sweep pins them.
-  const pinned = blind ? [] : cargoTargetRunners(target, await readProcs()).map((p) => p.cmd);
+  const pinned = blind ? [] : (await cargoTargetRunners(target, await readProcs())).map((p) => p.cmd);
   const t0 = clock();
   const capBytes = (o.capGB ?? INSTALL_LEFTOVER_DEFAULTS.ffuSlotTargetCapGB) * GB;
   const incremental = path.join(target, 'debug', 'incremental');

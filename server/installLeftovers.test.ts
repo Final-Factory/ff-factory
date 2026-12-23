@@ -874,7 +874,8 @@ test('w9564: cargo-cap saves repoCache and pre-expanded procs guard closedSessio
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(sBusy, { recursive: true });
   fs.writeFileSync(path.join(sBusy, 'log.txt'), 'hi');
-  const git = (args: string[]) => execFileSync('git', ['-C', repo, ...args], { stdio: 'ignore' });
+  // w10397: no detached `git maintenance` after the commit: its maintenance.lock came and went under ageAll's walk (ENOENT in CI)
+  const git = (args: string[]) => execFileSync('git', ['-C', repo, '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', ...args], { stdio: 'ignore' });
   git(['init']);
   git(['config', 'user.email', 'dev@finalfactory.com']);
   git(['config', 'user.name', 'Dev']);

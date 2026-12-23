@@ -123,6 +123,17 @@ export function mentionsKnown(expanded: string, p: string, realP: string): boole
   return named(expanded, p, realP);
 }
 
+/**
+ * The first command line that names `p`, off the event loop (w10397): `p` is resolved once, not once per process as
+ * mentions() does. On LothDesktop (2026-12-23, its disk at 100%) the daemon stood still 25.7 s, almost all in realpath.
+ */
+export async function procNaming(cmds: readonly string[], p: string): Promise<string | undefined> {
+  if (!cmds.length) return undefined;
+  const realP = await realAsync(p);
+  for (const c of cmds) if (named(await expandShortNamesAsync(c), p, realP)) return c;
+  return undefined;
+}
+
 function named(expanded: string, p: string, realP: string): boolean {
   const c = expanded.replace(/\\/g, '/').toLowerCase();
   for (const n of new Set([norm(p), norm(realP)])) {
@@ -233,7 +244,7 @@ export async function planPlayerSlots(o: {
       } catch {
         // no slot.json or unreadable
       }
-      if (o.procs?.some((c) => mentions(c, p))) continue;
+      if (o.procs && (await procNaming(o.procs, p)) !== undefined) continue;
       const no = neverDelete(p, o.guard);
       if (no) {
         plan.listed.push({ path: p, why: `a player slot nobody holds, kept: ${no}` });
@@ -350,6 +361,14 @@ export async function planWorktrees(o: {
   const localWork = o.localWork ?? ((d: string) => hasLocalWork(d, 180_000));
   const plan: OwnLeftoverPlan & { prune: string[] } = { items: [], listed: [], prune: [] };
   const seen = new Set<string>();
+  // Real paths off the event loop, each worked out once per plan (w10397).
+  const reals = new Map<string, Promise<string>>();
+  const realOf = (p: string): Promise<string> => {
+    let hit = reals.get(p);
+    if (!hit) reals.set(p, (hit = realAsync(p)));
+    return hit;
+  };
+  const allReal = (ps: readonly string[]) => Promise.all(ps.map(realOf));
   for (const clone of o.clones) {
     if (seen.has(norm(clone)) || !fs.existsSync(clone)) continue;
     seen.add(norm(clone));
@@ -365,18 +384,18 @@ export async function planWorktrees(o: {
       if (w.bare || w.prunable || w.locked || !fs.existsSync(p)) continue;
       // Git writes long paths; the pool's, a config's or os.tmpdir() may be another form of the same folder (an 8.3
       // short name on Windows, a symlink on a Mac): every comparison is between real paths.
-      const rp = real(p);
+      const rp = await realOf(p);
       if (seen.has(norm(rp))) continue;
       seen.add(norm(rp));
-      if (o.sandboxes.some((s) => within(real(s), rp))) continue; // a sandbox, or a folder holding one
-      if (o.busy.some((b) => within(rp, real(b)))) continue; // inside a sandbox an agent works in now
-      if (o.procs?.some((c) => mentions(c, p) || mentions(c, rp))) continue; // a process runs from it (an editor)
+      if ((await allReal(o.sandboxes)).some((s) => within(s, rp))) continue; // a sandbox, or a folder holding one
+      if ((await allReal(o.busy)).some((b) => within(rp, b))) continue; // inside a sandbox an agent works in now
+      if (o.procs && (await procNaming(o.procs, p)) !== undefined) continue; // a process runs from it (an editor)
       // Inside the clone or the sandbox root only a Claude Code worktree (<x>/.claude/worktrees/<name>) is taken: a
       // sandbox the pool does not list (being made, forgotten) is never mistaken for a leftover.
-      const relaxed = o.relax.filter((r) => r && within(rp, real(r)));
+      const relaxed = (await allReal(o.relax.filter(Boolean))).filter((r) => within(rp, r));
       if (relaxed.length && !CLAUDE_WORKTREE.test(norm(rp))) continue;
       // The guard in real paths too; the kept clone or sandbox root holding it no longer covers it (the shape rule above did).
-      const guard = { home: real(o.guard.home), inUse: o.guard.inUse.filter(Boolean).map(real), keep: o.guard.keep.filter(Boolean).map(real).filter((k) => !relaxed.some((r) => norm(real(r)) === norm(k))) };
+      const guard = { home: await realOf(o.guard.home), inUse: await allReal(o.guard.inUse.filter(Boolean)), keep: (await allReal(o.guard.keep.filter(Boolean))).filter((k) => !relaxed.some((r) => norm(r) === norm(k))) };
       const no = neverDelete(rp, guard, { claudeWorktrees: true });
       if (no) {
         plan.listed.push({ path: p, why: `a worktree of ${clone}, kept: ${no}` });
@@ -467,7 +486,7 @@ export async function planUnityEditors(o: { editorDirs: string[]; keep: Set<stri
       }
       if (!e.isDirectory() || !UNITY_VERSION.test(e.name) || o.keep.has(e.name)) continue;
       if (!fs.existsSync(path.join(p, 'Editor', 'Unity.exe')) && !fs.existsSync(path.join(p, 'Unity.app'))) continue;
-      const no = editorBlocked(p, o.guard, o.procs);
+      const no = await editorBlocked(p, o.guard, o.procs);
       if (no) {
         plan.listed.push({ path: p, why: `Unity ${e.name}, which nothing here needs, kept: ${no}` });
         continue;
@@ -479,8 +498,8 @@ export async function planUnityEditors(o: { editorDirs: string[]; keep: Set<stri
 }
 
 /** Why an editor folder must stay: a process runs from it, or it holds something kept or in use (the machine's unity_path). */
-export function editorBlocked(p: string, g: CleanupGuard, procs: string[]): string | undefined {
-  if (procs.some((c) => mentions(c, p))) return 'a process runs from it';
+export async function editorBlocked(p: string, g: CleanupGuard, procs: string[]): Promise<string | undefined> {
+  if ((await procNaming(procs, p)) !== undefined) return 'a process runs from it';
   for (const k of [...g.keep, ...g.inUse]) if (k && within(k, p)) return `holds ${k}`;
   if (norm(p).split('/').filter(Boolean).length < 3) return 'too close to a drive root';
   return undefined;
@@ -574,8 +593,9 @@ export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' 
     if (!procs) return 'the process list could not be read';
     if (it.rule === 'unity-editor') return editorBlocked(it.path, i.guard, procs);
     // old-worktree
-    if (i.busy.some((b) => within(real(it.path), real(b)))) return 'an agent works in its sandbox now';
-    if (procs.some((c) => mentions(c, it.path) || mentions(c, real(it.path)))) return 'a process runs from it';
+    const rp = await realAsync(it.path);
+    if ((await Promise.all(i.busy.map(realAsync))).some((b) => within(rp, b))) return 'an agent works in its sandbox now';
+    if ((await procNaming(procs, it.path)) !== undefined) return 'a process runs from it';
     if (now - (await worktreeLastUsed(it.path)) < OWN_LEFTOVER_DEFAULTS.worktreeUnusedDays * DAY) return 'used since it was planned';
     return undefined;
   };
