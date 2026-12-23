@@ -154,6 +154,7 @@ import { FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, las
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
+import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
 import { agentNodePathDir, pinnedPosixNode, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
 import { EVIDENCE_REFRESH_OP, evidenceRefreshRpcHandler, installPythonShim, repointPythonShims, trustedGh, useDaemonGh } from './evidenceGate.ts';
@@ -1303,6 +1304,16 @@ export class Daemon {
       this.keepCheckoutPin(),
       this.sharedWrite(() => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX, checkoutPin: this.checkoutPinMode() }), ffuSlotOwnedPaths(this.cfg.root!))
     ),
+    log,
+  });
+  /** w10397: git's own maintenance of the slots' shared clone, daily, which the slots' git no longer runs under their lock. */
+  private readonly ffuUpkeep = new FfuRepoUpkeep({
+    root: () => this.cfg.root,
+    run: (repo) =>
+      this.sharedWrite(
+        () => new Promise<void>((resolve, reject) => gitExecFile(UPKEEP_GIT, { cwd: repo, timeout: UPKEEP_LIMIT_MS, windowsHide: true, maxBuffer: 1 << 20 }, (err, _out, e) => (err ? reject(new Error((e || err.message).trim().slice(0, 300))) : resolve()))),
+        ffuSlotOwnedPaths(this.cfg.root!),
+      ),
     log,
   });
   /** The machine's continuous clean-up (server/cleanup.ts), with the settings the portal sent. */
@@ -5000,6 +5011,7 @@ export class Daemon {
     void readFfuSlotsReport({ root: this.cfg.root, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX, sizes: this.ffuSizes, log })
       .then(async (r) => {
         this.ffuReport = r;
+        void this.ffuUpkeep.look();
         // w6484: a stale slot is freed here (or, warn-only, said), not only by the next worker's take; then read again.
         if ((await this.ffuAutoSweep.onReport(r)).length && staleOutputSettings(this.cleanupSettings.staleOutput).ffuSlotSweep === 'on') this.ffuReportAt = 0;
       })

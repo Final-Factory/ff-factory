@@ -171,6 +171,7 @@ function at(root: string, session: string, live: string[], mode?: CheckoutPinMod
   const owners = { [session]: { requests: [{ id: 'w1', status: 'active', with: true }] } };
   return {
     ...real,
+    refusalFreshMs: undefined, // w10397: every look judges the slots
     max: 1,
     facts: { at: new Date(NOW + 60_000).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live, resumable: [], open: [], closed: [], owners } as unknown as FfuSlotDeps['facts'],
     now: () => NOW + 60_000,

@@ -22,6 +22,7 @@ Under the worker install folder (`FF_WORKER_ROOT`: `F:\ffw` on BEAST, `V:\ffw` o
 | `ffu-sandboxes/slots.json` | each slot's holder (the session id), branch and last use |
 | `ffu-sandboxes/.lock` | a folder made atomically around every change, its `owner` naming the session and process; another worker takes it over at once when that process no longer runs, else after 15 min (w7548) |
 | `ffu-sandboxes/.lock-line` | one ticket per contender for the lock (`<time>-<pid>`): the oldest whose process runs goes next (w7548) |
+| `ffu-sandboxes/.line-seen` | one small file per waiting session (`since=<ms> seen=<ms>`), stamped before and while its take waits for the lock, so a held lock costs nobody their place (w10397) |
 
 The cargo registry, its index and git dependencies are one `CARGO_HOME` per machine, inside the install folder (w5501),
 shared by every slot and every worker's cargo:
@@ -109,6 +110,14 @@ Bash tool's 10 min), or sets a wake_me check-in and ends its turn, then takes ag
 clone or a worktree of its own. A light clone with no cargo build, for reading or a `git merge` only, is fine: it holds no
 target (the disk cost was the targets: 15.4 GB in one worker's `$TMPDIR/ffu-target`, w3330).
 
+**What a take's git may do under the lock** (w10397). On LothDesktop on 2026-12-23 one take held the lock from 10:41:34Z to about
+10:54:35Z with 18 takes behind it. Its fetch had a 20 min limit, and the shared clone's refs and packs were rewritten meanwhile:
+Git for Windows cannot run `gc --auto` in the background, so the fetch that starts it repacks the clone in the foreground. Now the
+slots' git starts no automatic maintenance (`maintenance.auto=false`); the daemon runs it once a day outside the lock
+(`machine/ffuRepoUpkeep.ts`). A call to GitHub never waits for a login and is stopped after 2 min (`NET_GIT_LIMIT_MS`, a guess).
+When a fetch fails, a take that would be refused anyway goes on with the refs it has, the takes behind it do not try again for 2 min,
+and a take that would get a slot does not get it on old commits: with `--wait` it looks again.
+
 **The line for a slot, and the lock** (w7548, lothsahn: waiters "served fairly", and "a cancelled wait must not leave the
 lock held"). On LothDesktop on 2026-12-01 evening nine workers (w7508, w7515, w7518, w7524, w7526, w7539, w7540, w7542,
 w7544; their transcripts) waited 30 to 60 min on four slots held by running workers. Three things made it worse than the
@@ -127,7 +136,14 @@ minute is dropped too (Windows soon reuses a pid, review w7552), but an empty or
 when the file last changed (w7548: dropping those made the waiter's next rewrite fail EPERM on Windows, where a file being deleted
 cannot be opened); a ticket write, read or delete that fails EPERM, EBUSY or EACCES is tried again on the next poll; and `take --wait`
 looks again after such an error on the lock or its line (5 in a row end it, said as a permissions problem; a lock folder that fails so for 20 polls in a row, 5 s, ends the take naming the code, and a lock whose owner file could not be written is removed at once, w7571), and
-treats a lock still held after 10 min like a held slot and looks again within its own limit. A refused worker goes in
+treats a lock still held after 10 min like a held slot and looks again within its own limit. 
+A look that finds every slot held leaves its answer in `slots.json` `refused` (w10397, `machine/ffuSlotPlaces.ts`): for 60 s, while the
+slots, their holders' state in the clean-up facts and the queue are as they were judged, a later look by a worker holding no slot and of
+no higher priority gets the same answer without judging every slot again (some git runs per slot, under the lock), and under the lease the daemon
+answers a waiter so without starting a process. A look with a partial process list leaves no such answer. A command that held the lock 30 s
+or more says so, and the daemon logs it (`held the slots' lock for`). When the daemon restarts under a `take`, `ffu-slot` asks again every 5 s for
+up to 5 min, for what is left of its `--wait`; other commands, and a take whose deadline ran out, are not asked twice.
+A refused worker goes in
 line (`slots.json` `waiters`, by its request's priority and then by when it first asked, w8597): while it still asks (within 3 min, as `take --wait` does every
 30 s), a freed slot goes to it before anyone who asked later (each waiter ahead is set aside one slot it could take, never one it
 holds itself, review w7552), and a later take is refused with exit 4 naming who is

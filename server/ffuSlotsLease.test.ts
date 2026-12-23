@@ -67,11 +67,12 @@ test("w3764: a stopped holder's slot frees itself when its work is pushed, and w
 test("w5991: ffu-slot's own git runs no hook but on a push, and keeps the caller's config entries", () => {
   const env = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_VALUE_0: 'c' };
   const e = slotGitEnv(['-C', 'x', 'checkout', '--quiet', 'feat'], env);
-  assert.equal(e.GIT_CONFIG_COUNT, '2');
+  assert.equal(e.GIT_CONFIG_COUNT, '3'); // w10397: and maintenance.auto=false
   assert.equal(e.GIT_CONFIG_KEY_0, 'a.b');
   assert.equal(e.GIT_CONFIG_KEY_1, 'core.hooksPath');
   assert.ok(fs.statSync(e.GIT_CONFIG_VALUE_1 ?? '').isFile(), 'a regular file: git finds no hook there');
-  assert.equal(slotGitEnv(['push', '--quiet', 'origin', 'x'], env), env, "a push keeps git-lfs's pre-push");
+  const push = slotGitEnv(['push', '--quiet', 'origin', 'x'], env);
+  assert.ok(!Object.values(push).includes('core.hooksPath'), "a push keeps git-lfs's pre-push");
 });
 
 test('w3764: no new slot below the free-disk floor, and take prints the lines eval runs', (t) => {

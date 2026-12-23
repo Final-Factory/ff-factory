@@ -1,0 +1,128 @@
+/**
+ * w10397: an ffu slot waiter's place in line, kept without the slots' lock, and the look that needs no lock at all.
+ *
+ * On LothDesktop (2026-12-23, CPU at 100%, some 20 agents and 4 ffu slots) takes gave up after 10 min on the slots' lock, and
+ * a waiter's place went back from 06:33Z to 10:00Z: its `seen` was written only by a look that got the lock, so 30 min without
+ * one dropped it from the line. Two things here:
+ * - a place file per waiting session (`ffu-sandboxes/.line-seen/<session>`), stamped before and during the wait for the lock;
+ *   a reader takes the newer of it and slots.json's `seen` (mergePlaces), and a new entry in line starts at its `since`.
+ * - a remembered refusal (slots.json `refused`): while nothing it was judged on changed (refusalKey), another look within
+ *   REFUSAL_FRESH_MS answers the same refusal instead of judging every slot again, some git runs per slot, under the lock.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import type { CleanupFacts } from '../server/cleanupFolders.ts';
+import type { FfuSlotState, FfuWaiter } from './ffuSlots.ts';
+
+export const PLACES_DIR = '.line-seen';
+/** How long a refusal "all slots are held" stands for later looks while nothing it was judged on changed. */
+export const REFUSAL_FRESH_MS = 60_000;
+/** How often a take waiting for the lock stamps its place. */
+export const PLACE_STAMP_MS = 15_000;
+
+export interface RefusedLook {
+  at: string;
+  key: string;
+  /** The priority it was judged for: a waiter above it is judged itself (the shorter limits go by priority). */
+  rank: number;
+  why: string;
+}
+
+const placeFile = (base: string, session: string) => path.join(base, PLACES_DIR, session.replace(/[^\w.-]/g, '_'));
+
+function parsePlace(text: string): { since: number; seen: number } | undefined {
+  const m = /^since=(\d+) seen=(\d+)\n/.exec(text);
+  return m ? { since: Number(m[1]), seen: Number(m[2]) } : undefined;
+}
+
+export function readPlace(base: string, session: string): { since: number; seen: number } | undefined {
+  try {
+    return parsePlace(fs.readFileSync(placeFile(base, session), 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+const placeText = (was: { since: number; seen: number } | undefined, now: number, keepMs: number) =>
+  `since=${was && now - was.seen < keepMs ? was.since : now} seen=${now}\n`;
+
+/** Stamp the session's place. Best effort: a folder this process may not write leaves the line as slots.json has it. */
+export function keepPlace(base: string, session: string, now: number, keepMs: number): void {
+  if (!session) return;
+  try {
+    fs.mkdirSync(path.join(base, PLACES_DIR), { recursive: true });
+    fs.writeFileSync(placeFile(base, session), placeText(readPlace(base, session), now, keepMs));
+  } catch {
+    // the look itself still writes `seen` once it has the lock
+  }
+}
+
+export function dropPlace(base: string, session: string): void {
+  if (!session) return;
+  try {
+    fs.rmSync(placeFile(base, session), { force: true });
+  } catch {
+    // read by another take just now: it only ages out
+  }
+}
+
+/** The waiters with the newer of slots.json's `seen` and their place file's. */
+export function mergePlaces(base: string, waiters: readonly FfuWaiter[]): FfuWaiter[] {
+  return waiters.map((w) => {
+    const p = readPlace(base, w.session);
+    return p && p.seen > (Date.parse(w.seen) || 0) ? { ...w, seen: new Date(p.seen).toISOString() } : w;
+  });
+}
+
+/** What a refusal was judged on, but for what only time or a checkout changes: the slots, their holders' state, who is queued. */
+export function refusalKey(st: FfuSlotState, max: number, facts: CleanupFacts | undefined): string {
+  const holders = st.slots.map((s) => {
+    const o = s.holder ? facts?.owners?.[s.holder] : undefined;
+    return [s.id, s.holder ?? '', s.branch ?? '', s.freedFrom ?? '', s.holder ? !!facts?.live?.includes(s.holder) : '', o?.requests.map((r) => `${r.id}:${r.status}:${r.with ? 1 : 0}:${r.priority ?? ''}`) ?? ''];
+  });
+  return JSON.stringify([max, !!facts?.connected, facts?.ffuQueued ?? [], holders]);
+}
+
+/**
+ * The remembered refusal, when it answers this session's look too: it holds no slot, none was swept from it, no rescue waits to
+ * be told to it, and it is no more urgent than the look that was judged. `inLine`: only for a session already in line (a look
+ * outside the lock, which cannot add it).
+ */
+export function standingRefusal(st: FfuSlotState, o: { session: string; branch?: string; max: number; facts?: CleanupFacts; rank: number; now: number; freshMs: number; inLine: boolean }): string | undefined {
+  const r = st.refused;
+  const age = r ? o.now - (Date.parse(r.at) || 0) : Infinity;
+  if (!r || !o.session || age < 0 || age >= o.freshMs || o.rank > r.rank) return undefined;
+  if (st.slots.some((s) => s.holder === o.session || s.freedFrom === o.session)) return undefined;
+  if (st.rescues?.some((x) => x.holder === o.session && !x.told)) return undefined;
+  if (o.inLine) {
+    const me = st.waiters?.find((w) => w.session === o.session);
+    if (!me || me.disk || (o.branch && me.branch !== o.branch)) return undefined;
+  }
+  return refusalKey(st, o.max, o.facts) === r.key ? r.why : undefined;
+}
+
+/**
+ * The daemon's look for a waiter without a process: slots.json and the facts read off the event loop, the remembered refusal,
+ * the place stamped. Undefined: a real look is due. Under load a waiter's look cost a node start every 30 s.
+ */
+export async function lookWithoutRun(o: { base: string; factsFile: string; session: string; branch?: string; max: number; rank: (f: CleanupFacts | undefined, session: string) => number; state: (text: string) => FfuSlotState; now: () => number; keepMs: number; write?: (f: () => Promise<void>) => Promise<void> }): Promise<string | undefined> {
+  try {
+    const st = o.state(await fs.promises.readFile(path.join(o.base, 'slots.json'), 'utf8'));
+    if (!st.refused) return undefined;
+    const facts = JSON.parse(await fs.promises.readFile(o.factsFile, 'utf8')) as CleanupFacts;
+    const now = o.now();
+    const why = standingRefusal(st, { session: o.session, branch: o.branch, max: o.max, facts, rank: o.rank(facts, o.session), now, freshMs: REFUSAL_FRESH_MS, inLine: true });
+    if (why === undefined) return undefined;
+    const f = placeFile(o.base, o.session);
+    const was = parsePlace(await fs.promises.readFile(f, 'utf8').catch(() => ''));
+    // The place must be stamped, or the line would read this waiter as gone: a real look then.
+    const stamp = async () => {
+      await fs.promises.mkdir(path.dirname(f), { recursive: true });
+      await fs.promises.writeFile(f, placeText(was, now, o.keepMs));
+    };
+    await (o.write ? o.write(stamp) : stamp());
+    return why;
+  } catch {
+    return undefined;
+  }
+}
