@@ -186,8 +186,16 @@ export async function deriveMainBreaks(
   repo: string,
   sinceIso: string,
   untilIso: string,
-  read: ReadRows = (sql, ...args) => h.allApart(sql, ...args),
+  read?: ReadRows,
 ): Promise<{ breaks: MainBreakSummary[]; redIntervals: { startMs: number; endMs: number }[]; redMainRunnerHours: number }> {
+  if (!read) {
+    const reader = h.reader();
+    try {
+      return await deriveMainBreaks(h, repo, sinceIso, untilIso, reader.read);
+    } finally {
+      reader.close();
+    }
+  }
   const sinceMs = Date.parse(sinceIso);
   const untilMs = Date.parse(untilIso);
   const lookbackIso = new Date(sinceMs - LOOKBACK_MS).toISOString();
@@ -365,19 +373,26 @@ export async function deriveMainBreaks(
     for (const b of among) cost.set(b, cost.get(b)! + r.runnerS / among.length);
   }
 
-  const breaks: MainBreakSummary[] = [];
-  const spans: { startMs: number; endMs: number }[] = [];
-  for (const b of kept) {
-    const { first, startedAt, fixedAt } = lasted(b);
-    const redRuns = redRunsOf(b);
-    // The test red in the most batches speaks for the break; whole-binary deaths come last.
-    const failedTests = [...b.episodes]
+  /** The test red in the most batches speaks for the break; whole-binary deaths come last. */
+  const failedTestsOf = (b: Break) =>
+    [...b.episodes]
       .sort((x, y) => Number(isBinary(x)) - Number(isBinary(y)) || y.reds.length - x.reds.length || (x.key < y.key ? -1 : 1))
       .flatMap((e) => (e.last ? [e.last] : []));
+  const breaks: MainBreakSummary[] = [];
+  const spans: { startMs: number; endMs: number }[] = [];
+  // Asked for all breaks at once: one after another, each answer waited for its own turn of the portal's busy loop (w10318).
+  const causes = await Promise.all(
+    kept.map(async (b) => {
+      const failedTests = failedTestsOf(b);
+      return { b, failedTests, gate: await gateOf(read, repo, b.pr, lasted(b).first.createdAt, failedTests[0]?.name ?? null) };
+    }),
+  );
+  for (const { b, failedTests, gate } of causes) {
+    const { first, startedAt, fixedAt } = lasted(b);
+    const redRuns = redRunsOf(b);
     const steps = redRuns.flatMap(stepsOf);
     const jobs = redRuns.flatMap(jobsOf);
     const compileError = isCompile(b) ? (redRuns.map((r) => r.compileError).find(Boolean) ?? null) : null;
-    const gate = await gateOf(read, repo, b.pr, first.createdAt, failedTests[0]?.name ?? null);
     const cause = isHiccup(b)
       ? 'infrastructure'
       : classifyBreakCause({
