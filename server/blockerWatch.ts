@@ -36,7 +36,8 @@ import { steamShortIn } from '../shared/capacity.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, isAwayLeg, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, offlineByMachine, type Leg, type Runner as AwayRunner } from '../machine/awayRunners.ts';
 import { mergeTimeProblem } from './mergeOwner.ts';
 import type { GithubStatusRead } from './githubStatus.ts';
-import { checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshCheckResult } from './freshBeforeMerge.ts';
+import { assessPreMergeFreshness, checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshCheckResult } from './freshBeforeMerge.ts';
+import type { GroupedRecheck } from './groupedRecheck.ts';
 import { ciQueueScaleMode } from './ciQueue.ts';
 import { repoCi } from './repoCi.ts';
 
@@ -159,6 +160,8 @@ export interface BlockerWatchDeps {
   };
   /** w10758: live config ciQueueScale ('off' | 'poll-only' | 'on'; unset = 'on'). */
   scaleMode?: () => unknown;
+  /** w10758: grouped repeat check (K=2) for already-green PRs needing pre-merge freshness rechecks. */
+  groupedRecheck?: GroupedRecheck;
   /** w8934: why FF Factory may not merge this request's PR (an owner-only repo, and not every person of it an owner of Final Factory), else undefined. Absent: not checked. */
   ownerOnlyMerge?: (w: WorkItem, ref: string) => string | undefined;
   /**
@@ -472,6 +475,8 @@ export class BlockerWatch {
       await this.d.trunkWatch?.tick().catch((e: Error) => console.log(`trunk hold: ${e.message}`));
       // w9702: the CI queue holds back and admits PR gate runs, after the holds (a hold pauses it).
       await this.d.ciQueue?.tick().catch((e: Error) => console.log(`ci queue: ${e.message}`));
+      // w10758: advance any in-flight grouped recheck batches before judging gates so passed pairs merge on this tick.
+      await this.d.groupedRecheck?.tick().catch((e: Error) => console.log(`grouped recheck: ${e.message}`));
       const scaleMode = ciQueueScaleMode(this.d.scaleMode?.());
       // w10758: PRs whose in-progress gate run just disappeared from unfinishedRuns get their cache invalidated
       // so BlockerWatch reads their completion and merges on green immediately on this tick.
@@ -669,6 +674,8 @@ export class BlockerWatch {
           await judge(w);
         }
       }
+      // w10758: pair and dispatch any stale green PRs enqueued during this tick's judge loop immediately.
+      await this.d.groupedRecheck?.tick().catch((e: Error) => console.log(`grouped recheck: ${e.message}`));
       // w2357: a wait cycle (A Blocked on B, B Blocked on A) clears by itself never: the side that can act is resumed, and it
       // is logged. w2335 and its timed leg w2338 waited on each other until the 4-hourly unjam sweep found them.
       for (const cycle of waitCycles(this.d.store.work.values(), (w) => this.saysWaitsOn(w))) {
@@ -834,13 +841,15 @@ export class BlockerWatch {
       const said = clipLine((e as Error).message, 1200);
       if (this.retryMerge(w, g.ref!, said)) return;
       console.warn(`blocker watch: ${w.id}: merge on green of ${g.ref} failed: ${said}`);
+      this.d.groupedRecheck?.noteFailedMerge(g.ref!, g.mergeOnGreen!.head);
       return this.d.orchestrators.unblock(w.id, `${why}; FF Factory tried to merge it: ${said}. ${this.afterRefusal(w, g as WorkBlocker, said)}`);
     }
     // Merged: its state is read back from GitHub (noteMerged, w7730) and other gates on it judged on that.
     this.mergeTries.delete(`${w.id} ${g.ref}`);
     this.freshRechecks.delete(`${w.id} ${g.ref}`);
     this.d.orchestrators.mergedOnGreen(w.id, why);
-    await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
+    const mergeSha = await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
+    this.d.groupedRecheck?.noteMerged(g.ref!, g.mergeOnGreen!.head, mergeSha);
   }
 
   /**
@@ -859,6 +868,38 @@ export class BlockerWatch {
     const key = `${w.id} ${g.ref}`;
     const n = Math.max(this.freshRechecks.get(key) ?? 0, g.mergeOnGreen.rechecks ?? 0);
     if (n >= MAX_FRESH_RECHECKS) return false;
+    // w10758: grouped repeat check (K=2) for already-green PRs when ciGroupedRecheck is 'on'.
+    const gr = this.d.groupedRecheck;
+    if (gr && !this.d.freshCheck && gr.enabled()) {
+      const st = gr.status(g.ref!, g.mergeOnGreen.head);
+      if (st === 'pending' || st === 'running') return true;
+      if (st === 'ready') {
+        const post = await gr.verifyReadyToMerge(g.ref!, g.mergeOnGreen.head);
+        if (post.action === 'merge') return false;
+        // Another overlapping commit landed while the batch ran: count the batch as 1 recheck and fall back to solo if under cap.
+        this.freshRechecks.set(key, n + 1);
+        if (n + 1 >= MAX_FRESH_RECHECKS) return false;
+      } else if (st === 'none') {
+        const assessed = await assessPreMergeFreshness(
+          ghRunner(this.d.githubPerson?.(w), `freshness assess of ${g.ref}`),
+          c!,
+          Number(m[2]),
+          g.mergeOnGreen.head,
+        );
+        if (assessed.action === 'merge') return false;
+        gr.enqueue({
+          workId: w.id,
+          repo: c!.repo,
+          ref: g.ref!,
+          pr: Number(m[2]),
+          head: g.mergeOnGreen.head,
+          person: this.d.githubPerson?.(w),
+          files: assessed.files,
+        });
+        return true;
+      }
+      // st === 'solo' falls through to normal solo checkPreMergeFreshness below.
+    }
     const res = this.d.freshCheck
       ? await this.d.freshCheck(g.ref!, g.mergeOnGreen.head, this.d.githubPerson?.(w))
       : await checkPreMergeFreshness(ghRunner(this.d.githubPerson?.(w), `freshness check of ${g.ref}`), c!, Number(m[2]), g.mergeOnGreen.head);
@@ -939,13 +980,15 @@ export class BlockerWatch {
         const said = clipLine((e as Error).message, 1200);
         if (this.retryMerge(w, g.ref!, said)) continue;
         console.warn(`blocker watch: ${w.id}: merge on green of ${g.ref} failed: ${said}`);
+        this.d.groupedRecheck?.noteFailedMerge(g.ref!, g.mergeOnGreen!.head);
         rest.push({ g, v: { why: `${x.v.why}; FF Factory tried to merge it: ${said}. ${this.afterRefusal(w, g, said)}` } });
         continue;
       }
       this.mergeTries.delete(`${w.id} ${g.ref}`);
       this.freshRechecks.delete(`${w.id} ${g.ref}`);
       this.d.orchestrators.mergedOnGreen!(w.id, x.v.why, g);
-      await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
+      const mergeSha = await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
+      this.d.groupedRecheck?.noteMerged(g.ref!, g.mergeOnGreen!.head, mergeSha);
     }
     if (rest.length) this.d.orchestrators.gatesCleared(w.id, rest.map((x) => x.g), rest.map((x) => x.v.why).join('; '));
   }
@@ -1229,13 +1272,17 @@ export class BlockerWatch {
    * w7730: FF Factory merged `ref` on green: its state is read again now, and once GitHub says merged every pr gate on it is
    * judged on that in this look.
    */
-  private async noteMerged(ref: string, person?: string) {
+  private async noteMerged(ref: string, person?: string): Promise<string | undefined> {
     // Read back, not assumed: on a branch with a merge queue, gh pr merge exiting 0 can mean queued, not merged.
     this.prSeen.delete(ref.toLowerCase());
     const state = await this.prOf(ref, person);
-    if (state?.state === 'merged') this.mergedThisLook.set(ref.toLowerCase(), state);
+    if (state?.state === 'merged') {
+      this.mergedThisLook.set(ref.toLowerCase(), state);
+      return state.sha;
+    }
     // Not merged yet: the next look reads it fresh, as before w7730, not from this read's cache.
-    else this.prSeen.delete(ref.toLowerCase());
+    this.prSeen.delete(ref.toLowerCase());
+    return undefined;
   }
 
   /**

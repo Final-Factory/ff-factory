@@ -431,6 +431,12 @@ export interface Config {
    */
   ciDeathSpiralAlert?: 'off' | 'on';
   /**
+   * w10758 (server/groupedRecheck.ts, server/blockerWatch.ts): grouped repeat check (K=2) for already-green PRs
+   * needing a pre-merge freshness recheck ("off" unset = disabled; "on" = enabled; setting "off" cancels in-flight
+   * pairs and falls back to solo checks at once). Read live.
+   */
+  ciGroupedRecheck?: 'off' | 'on';
+  /**
    * w10758 (server/ciQueueWatch.ts): limit early conflict checks to the front N held-back PRs ("off" unset = uncapped,
    * preserving w10750's full sweep; "on" = front 5 PRs; integer 1..50 = that front window size). Read live.
    */

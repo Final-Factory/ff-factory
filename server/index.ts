@@ -84,7 +84,7 @@ import { PATH_HEALTH_FILE, PathHealthMonitor, filePathHealth } from './pathHealt
 import { withDismissed } from '../shared/dismissals.ts';
 import { quietChatOn } from '../shared/quietTurns.ts';
 import { voiceText } from '../shared/replies.ts';
-import { diskCriticalNotice } from '../shared/blockers.ts';
+import { diskCriticalNotice, gatesOf } from '../shared/blockers.ts';
 import { UNIT_WATCHDOG_FILE, UnitWatchdogMonitor, fileUnitWatchdog } from './unitWatchdog.ts';
 import { backupStatusLines } from './backupStatus.ts';
 import { ActScope, NOT_YOURS, type ActPolicy } from '../shared/actAccess.ts';
@@ -116,6 +116,7 @@ import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel } fr
 import { MODEL_CATALOG, agyGeminiQuota, firstOfEngine, migrateModelSettings, modelListProblem, storedModelTiers, type AnyModelList } from '../shared/modelPriority.ts';
 import { TrunkWatch } from './trunkWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
+import { GroupedRecheck } from './groupedRecheck.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
 import { NEUTRAL_GIT_IDENTITY } from './publicGit.ts';
 import { GithubApps } from './githubApps.ts';
@@ -1650,6 +1651,16 @@ const blockerWatch = new BlockerWatch({
   // w9702 / w10758: the CI priority queue: PR gate runs past the free runners held back, admitted by priority on today's trunk.
   ciQueue,
   scaleMode: () => cfg.ciQueueScale,
+  groupedRecheck: new GroupedRecheck({
+    gh: (repo, person) => ghRunner(person, `w10758 grouped recheck on ${repo}`),
+    mode: () => cfg.ciGroupedRecheck,
+    hasIdleRunner: (repo) => ciQueue.hasIdleRunner(repo),
+    isStillWaiting: (workId, ref, head) => {
+      const w = store.work.get(workId.toLowerCase());
+      if (!w || w.status !== 'blocked') return false;
+      return gatesOf(w).some((g) => g.kind === 'ci' && g.ref?.toLowerCase() === ref.toLowerCase() && g.head?.toLowerCase() === head.toLowerCase());
+    },
+  }),
   portalSha: () => appVersion().sha,
   daemonSha: (id) => agents.daemonSha?.(id),
   // w2474: online once its daemon has said hello on this link, not when the socket opens: the hello lifts the waits of
