@@ -875,7 +875,8 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
 **An update does not stop running work** (w605). Each agent process runs in an agent host of its own
 (`machine/agentHost.ts`), started detached from the daemon, so it outlives the daemon ([machines.md](machines.md),
 "Agents outlive their daemon"). The update (and a re-run of the install) stops only the daemon and its supervisor (`Stop-FFDaemon` without `-Agents`
-on Windows, `launchctl` on a Mac). Agents mid-turn carry on: their shells, builds and players keep running, and so do
+on Windows, `launchctl` on a Mac). Agents mid-turn carry on: their shells, builds and players keep running with their bench
+tickets (w10523, [unity-lifecycle.md](unity-lifecycle.md)), and so do
 idle agents' processes. Unity editors keep running as before. The new daemon finds the hosts in
 `<root>\daemon\hosts\`, takes them back, forwards to the portal whatever they recorded meanwhile, and their turns
 report to the portal as if nothing happened. An agent whose host is gone (the computer restarted, it crashed) is resumed

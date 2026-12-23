@@ -1720,6 +1720,7 @@ export class Daemon {
         sandboxPath: (id) => this.pool.list().find((sb) => sb.id === id)?.path,
         alive: isAlive,
         sessionOf: async (pid) => (real ? (await readEnvs(platform, [pid])).get(pid)?.session : undefined),
+        startedAt: (pids) => processStartTimes(pids),
         log: (line) => log(line),
       });
     }
@@ -3919,6 +3920,11 @@ export class Daemon {
     if (this.runnerCache) this.timers.push(setInterval(loopLabel('timer runnerCache.tick', () => void this.runnerCache?.tick()), 60_000));
     if (this.compileBreaker) this.timers.push(setInterval(loopLabel('timer compileBreaker.tick', () => void this.compileBreaker?.tick()), BREAKER_EVERY_MS));
     // w1829: another worker's timed run holds the bench lock: the other editors and players close, and come back after.
+    if (this.benchProxy) {
+      // w10523: a job outlives the daemon that started its ticket's helper; its ticket gets a new helper.
+      void this.benchProxy.restoreAll(true);
+      this.timers.push(setInterval(loopLabel('timer benchProxy.restoreAll', () => void this.benchProxy!.restoreAll()), 60_000));
+    }
     this.timers.push(setInterval(loopLabel('timer benchTurn.tick', () => void this.benchTurn.tick()), 5_000));
     this.timers.push(setInterval(loopLabel('timer benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
     this.timers.push(setInterval(loopLabel('timer benchQuiet.tick', () => void this.benchQuiet.tick()), 5_000));
@@ -4255,6 +4261,7 @@ export class Daemon {
     // w8095 finding 2: the build tools an exclusive bench turn paused run again (exitWhenWritten waits for it)
     this.quietReleased = this.benchQuiet.release();
     this.slotHomesStop.abort();
+    this.timed?.daemonStops();
     this.rpc?.close();
     this.tray?.stop();
     this.pause.stop();

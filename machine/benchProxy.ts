@@ -8,17 +8,29 @@
 // A handle is one helper. Its record (<dir>/<handle>.json: session, sandbox, helper pid) and its status file live in the
 // daemon's folder too, so a handle outlives a daemon restart (the helper is detached; the Linux unit's KillMode=process
 // leaves it running) and only its own session may read, register under or release it.
+//
+// w10523: a helper can still die while its job runs on (LothDesktop, 2026-12-23: Stop-FFDaemon ended six of them with the
+// daemon that had started them, and an exclusive ticket was granted beside a batch Unity whose ticket was one). A ticket is
+// therefore taken with `hold --keep`: the queue itself keeps a granted ticket while the process it follows runs (pid and
+// start), so nothing can be granted in the gap, daemon or no daemon. restore() then puts a new helper on the same ticket
+// (`hold --resume`): at the daemon's start, when a helper of its own exits, and when its job asks for its state.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { benchQueueDir, newestBenchQueueScript, pythonExe, queueTickets, refreshTrustedBenchAsync, supportsPlace, trustedBenchRun, trustedBenchScript, type BenchMode, type TrustedBench } from './benchQueue.ts';
+import { benchQueueDir, newestBenchQueueScript, pythonExe, queueTickets, refreshTrustedBenchAsync, supportsKeep, supportsPlace, trustedBenchRun, trustedBenchScript, type BenchMode, type HelperLoss, type TrustedBench } from './benchQueue.ts';
 import { clearBenchRefusal, recordBenchRefusal } from './benchLock.ts';
 import { RpcRefused, type Caller } from './daemonRpc.ts';
 
 const HANDLE = /^h[0-9a-f]{16}$/;
 /** A finished handle's files go this long after its helper ended (the client has read its last line by then). */
 export const DONE_KEEP_MS = 30 * 60_000;
+/** w10523: the wait before another try to put a helper on a kept ticket, doubled at each one up to the second number. */
+export const RESTORE_RETRY_MS = [5_000, 10 * 60_000] as const;
+/** bench_queue.py EXIT_NO_RESUME: the queue has nothing to hold again (revoked, asked back, its owner ended). */
+const EXIT_NO_RESUME = 80;
+/** A helper starts within this long of its record's `pidAt`; a process that started later has a reused pid. */
+const PID_START_SLACK_MS = 30_000;
 
 export interface BenchHandleRecord {
   handle: string;
@@ -30,6 +42,11 @@ export interface BenchHandleRecord {
   mode: BenchMode;
   what: string;
   createdAt: string;
+  /** When `pid` was started (w10523). */
+  pidAt?: string;
+  /** w10523: taken with --keep; the `hold` arguments, for restore(). */
+  keep?: { args: string[]; tries: number; triedAt?: number; /** the lost helper's status line, until a new one writes its own */ was?: string };
+  loss?: HelperLoss;
 }
 
 export interface BenchProxyDeps {
@@ -43,6 +60,8 @@ export interface BenchProxyDeps {
   alive: (pid: number) => boolean;
   /** The FF_SESSION_ID a process runs under (machine/leftovers.ts readEnvs), or undefined when it cannot be read. */
   sessionOf: (pid: number) => Promise<string | undefined>;
+  /** w10523: when processes started (machine/processStart.ts), to tell a helper from a process that got its pid. */
+  startedAt?: (pids: number[]) => Promise<Map<number, number>>;
   now?: () => number;
   log?: (line: string) => void;
   /** w5572: run the game repo's master copy the daemon fetched, never a sandbox's (the daemon passes it; tests may not). */
@@ -51,7 +70,7 @@ export interface BenchProxyDeps {
   spawnHelper?: (python: string, args: string[], o: { cwd?: string; env: NodeJS.ProcessEnv }) => { pid?: number; onExit(cb: (code: number | null) => void): void };
 }
 
-export type ProxyState = { kind: 'waiting' | 'granted' | 'failed'; line: string; ticket?: string; warn?: string; exit?: number };
+export type ProxyState = { kind: 'waiting' | 'granted' | 'failed'; line: string; ticket?: string; warn?: string; exit?: number; loss?: HelperLoss };
 
 /** w5616: timing.jsonl rotates to timing.1.jsonl above this size; a line keeps at most this many markers. */
 const TIMING_LOG_MAX = 2 * 1024 * 1024;
@@ -60,6 +79,9 @@ const str = (v: unknown, max: number) => (typeof v === 'string' ? v.slice(0, max
 
 export class BenchProxy {
   private readonly d: BenchProxyDeps;
+  /** Helpers whose pid another process has now ("<handle> <pid>", w10523). */
+  private readonly reused = new Set<string>();
+  private readonly restoring = new Set<string>();
   constructor(d: BenchProxyDeps) {
     this.d = d;
   }
@@ -104,6 +126,23 @@ export class BenchProxy {
     return r;
   }
 
+  /** The queue script to run for a session's ticket, and the environment and folder it runs in. */
+  private async script(c: Caller): Promise<{ script: string; python: string; pre: string[]; cwd?: string; env: NodeJS.ProcessEnv }> {
+    const cwd = c.sandbox ? this.d.sandboxPath(c.sandbox) : undefined;
+    // The ticket says who asked from the token alone. The daemon's own token and secrets stay out of the helper.
+    const { FF_DAEMON_TOKEN: _t, FF_DAEMON_RPC: _r, FF_BENCH_TICKET: _h, ...base } = process.env;
+    const askEnv: NodeJS.ProcessEnv = { ...base, FF_SESSION_ID: c.session, FF_SANDBOX_ID: c.sandbox ?? '', FF_BENCH_SESSION: '', ...(cwd ? { FF_SANDBOX_PATH: cwd } : {}) };
+    // w5973: an old copy is fetched first without holding the daemon's loop; then trustedBenchRun finds it fresh.
+    const fetchFailed = this.d.trusted ? await refreshTrustedBenchAsync(this.d.trusted, this.d.root) : undefined;
+    // With no copy at all, what the fetch said is the refusal (not "fetching": it has just failed).
+    if (fetchFailed && this.d.trusted && !fs.existsSync(trustedBenchScript(this.d.trusted.appDir))) throw new RpcRefused(`no trusted bench_queue.py in the daemon's folder (w5572): ${fetchFailed}`);
+    const tr = this.d.trusted ? trustedBenchRun(this.d.trusted, this.d.root, askEnv) : undefined;
+    if (tr && 'why' in tr) throw new RpcRefused(tr.why);
+    const script = tr ? tr.script : newestBenchQueueScript([cwd], this.d.root);
+    if (!script) throw new RpcRefused('no scripts/bench/bench_queue.py in any sandbox here');
+    return tr ? { script, python: tr.python, pre: tr.pythonArgs ?? [], cwd: tr.cwd, env: tr.env } : { script, python: pythonExe(askEnv), pre: [], cwd, env: askEnv };
+  }
+
   /** Take a ticket for the caller: the daemon's helper holds it, following `ownerPid` (the caller's process). */
   async take(c: Caller, b: Record<string, unknown>): Promise<{ handle: string; ownerKind: 'script' | 'service' }> {
     const mode = b.mode === 'exclusive' ? 'exclusive' : b.mode === 'shared' ? 'shared' : undefined;
@@ -118,18 +157,7 @@ export class BenchProxy {
     if (!this.d.alive(ownerPid) && !(winpidGiven && this.d.alive(ownerWinpid))) throw new RpcRefused(`ownerPid ${ownerPid}${winpidGiven ? ` (ownerWinpid ${ownerWinpid})` : ''} is not running`);
     const lock = this.d.lock();
     if (!lock) throw new RpcRefused('no worker root here to keep the bench queue under');
-    const cwd = c.sandbox ? this.d.sandboxPath(c.sandbox) : undefined;
-    // The ticket says who asked from the token alone. The daemon's own token and secrets stay out of the helper.
-    const { FF_DAEMON_TOKEN: _t, FF_DAEMON_RPC: _r, FF_BENCH_TICKET: _h, ...base } = process.env;
-    const askEnv: NodeJS.ProcessEnv = { ...base, FF_SESSION_ID: c.session, FF_SANDBOX_ID: c.sandbox ?? '', FF_BENCH_SESSION: '', ...(cwd ? { FF_SANDBOX_PATH: cwd } : {}) };
-    // w5973: an old copy is fetched first without holding the daemon's loop; then trustedBenchRun finds it fresh.
-    const fetchFailed = this.d.trusted ? await refreshTrustedBenchAsync(this.d.trusted, this.d.root) : undefined;
-    // With no copy at all, what the fetch said is the refusal (not "fetching": it has just failed).
-    if (fetchFailed && this.d.trusted && !fs.existsSync(trustedBenchScript(this.d.trusted.appDir))) throw new RpcRefused(`no trusted bench_queue.py in the daemon's folder (w5572): ${fetchFailed}`);
-    const tr = this.d.trusted ? trustedBenchRun(this.d.trusted, this.d.root, askEnv) : undefined;
-    if (tr && 'why' in tr) throw new RpcRefused(tr.why);
-    const script = tr ? tr.script : newestBenchQueueScript([cwd], this.d.root);
-    if (!script) throw new RpcRefused('no scripts/bench/bench_queue.py in any sandbox here');
+    const run = await this.script(c);
     // A script owner's revoked turn is stopped by the helper (SIGTERM to the owner and what it started, w1656): only for
     // an owner that runs under the caller's own session, so no worker can point a revoke at another's process.
     let ownerKind: 'script' | 'service' = b.ownerKind === 'script' ? 'script' : 'service';
@@ -140,7 +168,7 @@ export class BenchProxy {
     this.sweep();
     fs.mkdirSync(this.d.dir, { recursive: true });
     const handle = `h${randomBytes(8).toString('hex')}`;
-    const args = [script, '--lock', lock, 'hold', '--mode', mode, '--what', str(b.what, 200) || `${c.session}`, '--owner-pid', String(ownerPid), '--status', this.status(handle)];
+    const args = ['--lock', lock, 'hold', '--mode', mode, '--what', str(b.what, 200) || `${c.session}`, '--owner-pid', String(ownerPid), '--status', this.status(handle)];
     if (winpidGiven) args.push('--owner-winpid', String(ownerWinpid));
     const start = str(b.ownerStart, 60);
     if (start && /^[\w.:-]+$/.test(start)) args.push('--owner-start', start);
@@ -148,14 +176,15 @@ export class BenchProxy {
     if (Number.isFinite(maxMin) && maxMin > 0) args.push('--max-min', String(maxMin));
     if (b.reason === 'timing' || b.reason === 'machine') args.push('--reason', b.reason);
     const place = Number(b.place);
-    if (mode === 'exclusive' && Number.isFinite(place) && place > 0 && supportsPlace(script)) args.push('--place', String(place));
+    if (mode === 'exclusive' && Number.isFinite(place) && place > 0 && supportsPlace(run.script)) args.push('--place', String(place));
     if (b.detached === true) args.push('--detached');
     args.push('--owner-kind', ownerKind);
-    const rec: BenchHandleRecord = { handle, session: c.session, ...(c.sandbox ? { sandbox: c.sandbox } : {}), ownerPid, ownerKind, mode, what: str(b.what, 200), createdAt: new Date(this.now()).toISOString() };
-    const child = tr ? (this.d.spawnHelper ?? spawnDetached)(tr.python, [...tr.pythonArgs, ...args], { cwd: tr.cwd, env: tr.env }) : (this.d.spawnHelper ?? spawnDetached)(pythonExe(askEnv), args, { cwd, env: askEnv });
+    const keep = supportsKeep(run.script);
+    if (keep) args.push('--keep');
+    const at = new Date(this.now()).toISOString();
+    const rec: BenchHandleRecord = { handle, session: c.session, ...(c.sandbox ? { sandbox: c.sandbox } : {}), ownerPid, ownerKind, mode, what: str(b.what, 200), createdAt: at, ...(keep ? { keep: { args, tries: 0 } } : {}) };
+    const child = this.start(rec, run, args);
     if (!child.pid) throw new RpcRefused('the bench queue helper did not start');
-    rec.pid = child.pid;
-    fs.writeFileSync(this.rec(handle), JSON.stringify(rec));
     child.onExit((code) => {
       try {
         fs.writeFileSync(`${this.status(handle)}.exit`, String(code ?? -1));
@@ -174,9 +203,137 @@ export class BenchProxy {
           recordBenchRefusal(this.d.root, rec.session, { at: new Date(this.now()).toISOString(), ...(rec.what ? { what: rec.what } : {}), reason: line || `exclusive bench ticket refused (exit ${code ?? -1})` }, this.now());
         }
       }
+      void this.restore(rec.handle);
     });
     this.d.log?.(`bench proxy: ${handle} ${mode} "${rec.what}" for ${c.session}${c.sandbox ? ` (${c.sandbox})` : ''}, owner ${ownerPid} (${ownerKind}), helper ${child.pid}`);
     return { handle, ownerKind };
+  }
+
+  /** Start a helper for `rec` and write its pid down. */
+  private start(rec: BenchHandleRecord, run: { script: string; python: string; pre: string[]; cwd?: string; env: NodeJS.ProcessEnv }, args: string[]) {
+    const child = (this.d.spawnHelper ?? spawnDetached)(run.python, [...run.pre, run.script, ...args], { cwd: run.cwd, env: run.env });
+    if (child.pid) {
+      rec.pid = child.pid;
+      rec.pidAt = new Date(this.now()).toISOString();
+      this.reused.delete(`${rec.handle} ${rec.pid}`);
+      this.write(rec);
+    }
+    return child;
+  }
+
+  /** The record, whole or not at all: a daemon killed mid-write must not lose the handle (w10523). */
+  private write(rec: BenchHandleRecord) {
+    const tmp = `${this.rec(rec.handle)}.new`;
+    fs.writeFileSync(tmp, JSON.stringify(rec));
+    fs.renameSync(tmp, this.rec(rec.handle));
+  }
+
+  private helperRuns(r: BenchHandleRecord): boolean {
+    return r.pid !== undefined && this.d.alive(r.pid) && !this.reused.has(`${r.handle} ${r.pid}`);
+  }
+
+  private firstLine(f: string): string {
+    try {
+      return fs.readFileSync(f, 'utf8').trim().split(/\r?\n/)[0] ?? '';
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * w10523: the granted ticket of a handle whose helper is gone, as the queue has it: `held` while the queue keeps it for its
+   * owner, `revoked` with why. Undefined: it is no kept ticket, was asked back, or has left the queue.
+   */
+  private keptTicket(r: BenchHandleRecord): { ticket: string; held: boolean; revoked?: string } | undefined {
+    const lock = this.d.lock();
+    const ticket = /^granted (t\d{8})/.exec(this.firstLine(this.status(r.handle)))?.[1];
+    if (!r.keep || !lock || !ticket || fs.existsSync(`${this.status(r.handle)}.release`)) return undefined;
+    const dir = path.join(benchQueueDir(lock), ticket);
+    const read = (f: string) => {
+      try {
+        return JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as Record<string, unknown>;
+      } catch {
+        return undefined;
+      }
+    };
+    if (read('info.json')?.keep === undefined) return undefined;
+    if (fs.existsSync(path.join(dir, 'revoked'))) {
+      const v = read('revoked');
+      return { ticket, held: false, revoked: `revoked ${ticket} at ${String(v?.at ?? '?')}: ${String(v?.why ?? 'its turn was ended')}` };
+    }
+    return { ticket, held: true };
+  }
+
+  /**
+   * w10523: put a new helper on a granted ticket whose helper died while its job runs on. The queue decides whether there is
+   * anything to hold again (bench_queue.py resume: same owner process, not revoked, not asked back), under its own lock, so
+   * two helpers can never hold one ticket and a revoked ticket is never taken again.
+   */
+  async restore(handle: string): Promise<boolean> {
+    if (this.restoring.has(handle)) return false;
+    this.restoring.add(handle);
+    try {
+      const first = this.read(handle);
+      if (!first || this.helperRuns(first)) return false;
+      const kept = this.keptTicket(first);
+      if (!kept?.held) return false;
+      const now = this.now();
+      const k = first.keep!;
+      if (k.triedAt !== undefined && now - k.triedAt < Math.min(RESTORE_RETRY_MS[0] * 2 ** (k.tries - 1), RESTORE_RETRY_MS[1])) return false;
+      if (!first.loss || first.loss.back) {
+        first.loss = { at: new Date(now).toISOString() };
+        this.d.log?.(`bench proxy: the helper (pid ${first.pid}) of ${handle}, ticket ${kept.ticket} "${first.what}", is gone while its owner ${first.ownerPid} runs: the queue keeps the ticket (w10523)`);
+      }
+      first.keep = { ...k, tries: k.tries + 1, triedAt: now, was: this.firstLine(this.status(handle)) };
+      this.write(first);
+      const run = await this.script({ session: first.session, ...(first.sandbox ? { sandbox: first.sandbox } : {}) });
+      if (!supportsKeep(run.script)) return false;
+      fs.rmSync(`${this.status(handle)}.exit`, { force: true });
+      const child = this.start(first, run, [...k.args, '--resume', kept.ticket]);
+      if (!child.pid) return false;
+      this.d.log?.(`bench proxy: ${handle} ticket ${kept.ticket}: new helper ${child.pid} (try ${first.keep.tries})`);
+      child.onExit((code) => {
+        try {
+          fs.writeFileSync(`${this.status(handle)}.exit`, String(code ?? -1));
+        } catch {
+          // released and swept
+        }
+        if (code === EXIT_NO_RESUME) this.d.log?.(`bench proxy: ${handle}: the queue has no ticket ${kept.ticket} to hold again for owner ${first.ownerPid} (it ended, or the ticket was revoked or let go)`);
+        else void this.restore(handle);
+      });
+      return true;
+    } catch (e) {
+      this.d.log?.(`bench proxy: ${handle}: could not put a new helper on its ticket: ${(e as Error).message}`);
+      return false;
+    } finally {
+      this.restoring.delete(handle);
+    }
+  }
+
+  /**
+   * w10523: every held ticket whose helper is gone gets a new one; the daemon runs it at its start and once a minute.
+   * `checkPids` (the start): a helper from before this daemon counts as running only when its pid is still the process
+   * that was started for it, since a pid is given out again.
+   */
+  async restoreAll(checkPids = false): Promise<number> {
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(this.d.dir);
+    } catch {
+      return 0;
+    }
+    const recs = names.flatMap((n) => {
+      const r = /^h[0-9a-f]{16}\.json$/.test(n) ? this.read(n.slice(0, -5)) : undefined;
+      return r?.keep ? [r] : [];
+    });
+    if (checkPids && this.d.startedAt) {
+      const old = recs.filter((r) => this.helperRuns(r) && r.pidAt);
+      const at = old.length ? await this.d.startedAt(old.map((r) => r.pid!)).catch(() => new Map<number, number>()) : new Map<number, number>();
+      for (const r of old) if ((at.get(r.pid!) ?? 0) > Date.parse(r.pidAt!) + PID_START_SLACK_MS) this.reused.add(`${r.handle} ${r.pid}`);
+    }
+    let n = 0;
+    for (const r of recs) if (await this.restore(r.handle)) n++;
+    return n;
   }
 
   /** What the helper says now (the lines BenchTicket.state reads), and its warning line. */
@@ -198,14 +355,36 @@ export class BenchProxy {
     const exit = exitText !== undefined && /^-?\d+$/.test(exitText) ? Number(exitText) : undefined;
     const extra = { ...(warn ? { warn } : {}), ...(exit !== undefined ? { exit } : {}) };
     const g = /^granted (t\d{8})/.exec(line);
-    const gone = exit !== undefined || (r.pid !== undefined && !this.d.alive(r.pid));
+    const gone = exit !== undefined || (r.pid !== undefined && !this.helperRuns(r));
     if (g && !gone) {
       if (r.mode === 'exclusive') clearBenchRefusal(this.d.root, r.session);
-      return { kind: 'granted', ticket: g[1], line, ...extra };
+      const loss = r.loss && this.resumed(r, line) ? { loss: r.loss } : {};
+      return { kind: 'granted', ticket: g[1], line, ...extra, ...loss };
+    }
+    // w10523: its helper is gone, the ticket is not: the queue keeps it for its owner, and a new helper goes on it.
+    const kept = g ? this.keptTicket(r) : undefined;
+    if (kept?.revoked) return { kind: 'failed', line: kept.revoked, ...extra };
+    if (kept) {
+      void this.restore(r.handle);
+      return { kind: 'granted', ticket: kept.ticket, line, ...(warn ? { warn } : {}), ...(r.loss ? { loss: r.loss } : {}) };
     }
     if (/^(gave up|revoked|released)/.test(line)) return { kind: 'failed', line, ...extra };
     if (gone) return { kind: 'failed', line: `the bench queue helper ended${exit !== undefined ? ` (exit ${exit})` : ''}${line ? ` after: ${line}` : ''}`, ...extra };
     return { kind: 'waiting', line: line.replace(/^waiting /, '') || 'taking a ticket', ...extra };
+  }
+
+  /** w10523: once the new helper has written its own granted line (it names its own pid, so it differs), the loss is over: noted once. */
+  private resumed(r: BenchHandleRecord, line: string): boolean {
+    if (r.loss && !r.loss.back && r.keep && line !== r.keep.was) {
+      r.loss.back = new Date(this.now()).toISOString();
+      r.keep.tries = 0;
+      try {
+        this.write(r);
+      } catch {
+        // noted at the next ask
+      }
+    }
+    return true;
   }
 
   /** Let go: the helper sees `<status>.release` and frees the ticket (its own only). */
@@ -280,7 +459,7 @@ export class BenchProxy {
       if (!m) continue;
       const r = this.read(m[1]);
       const st = fs.statSync(this.rec(m[1]), { throwIfNoEntry: false });
-      const done = !r || (r.pid !== undefined && !this.d.alive(r.pid));
+      const done = !r || (r.pid !== undefined && !this.helperRuns(r) && !this.keptTicket(r));
       if (!done || !st || now - st.mtimeMs < DONE_KEEP_MS) continue;
       for (const f of [this.rec(m[1]), this.status(m[1]), `${this.status(m[1])}.warn`, `${this.status(m[1])}.release`, `${this.status(m[1])}.exit`, `${this.status(m[1])}.tmp`]) fs.rmSync(f, { force: true });
     }

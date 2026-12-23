@@ -18,7 +18,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { heldNotStarted, unitySlotsLine } from '../shared/fleet.ts';
-import { benchLockPath, benchQueueDir, benchTicketFor, heldTicket, sessionTempOf, HELD_WAIT_CAP_MS, RpcBenchTicket, type BenchMode, type TicketLike } from './benchQueue.ts';
+import { benchLockPath, benchQueueDir, benchTicketFor, heldTicket, sessionTempOf, HELD_WAIT_CAP_MS, RpcBenchTicket, ticketNews, type BenchMode, type TicketLike } from './benchQueue.ts';
 import { asWorkPriority, priorityRank, raiseOne, type PairRaise, type UnitySlotsReport, type WorkPriority } from '../shared/types.ts';
 import { benchLockDir, foreignTimedHold } from './benchLock.ts';
 import { editorBenchSession } from './benchRaise.ts';
@@ -1890,9 +1890,11 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     // release) ends the run: its helper is a service owner and stops nothing itself, and a build that went on ran beside
     // the timed run granted next (the bench_queue.py `run` does the same: SIGTERM to the tree, then a hard stop).
     let revoked: string | undefined;
+    const news = ticketNews(ticketName);
     const watch = ticket
       ? setInterval(() => {
           const s = ticket!.state();
+          if (!revoked && child.exitCode === null) for (const line of news(s, ticket instanceof RpcBenchTicket ? ticket.loss : undefined)) d.say(`bench queue: ${line}`);
           if (revoked || s.kind !== 'failed' || !/^revoked/.test(s.line) || child.exitCode !== null || !child.pid) return;
           revoked = s.line;
           d.say(`bench queue: ${s.line}`);

@@ -639,6 +639,7 @@ export class TimedRunner {
   private stop?: { id: string; why: string };
   private readonly wakers = new Set<() => void>();
   private child?: ChildProcess;
+  private halted = false;
   /** w5564: this machine's player fence, probed at the first leg. */
   private fenceMemo?: PlayerFence;
   private ownFence(): PlayerFence {
@@ -682,6 +683,16 @@ export class TimedRunner {
     void killTree(this.child);
     for (const w of [...this.wakers]) w();
     return true;
+  }
+
+  /**
+   * w10523: the daemon stops. A leg's exclusive ticket and its run end with the daemon (the next daemon starts the run anew),
+   * so its player does too: on macOS and Linux it played on, and the queue could grant another ticket beside it. The run
+   * says nothing more: its end would read as a failed run.
+   */
+  daemonStops() {
+    this.halted = true;
+    void killTree(this.child);
   }
 
   private checkStop(id: string) {
@@ -1162,7 +1173,7 @@ export class TimedRunner {
     const csv = [`"time","cpuPct","memPct"`];
     let running = true;
     const sampler = (async () => {
-      while (running) {
+      while (running && !this.halted) {
         const c = await cpuLoad(this.d.pollMs ? 10 : 2000);
         csv.push(`"${new Date().toISOString()}",${c.toFixed(1)},${mem()}`);
       }
@@ -1170,7 +1181,9 @@ export class TimedRunner {
     const child = (this.d.spawnPlayer ?? ((e, a, cwd) => spawn(e, a, { cwd, env, stdio: 'ignore', windowsHide: false })))(launch.cmd, launch.args, path.dirname(exe));
     this.child = child;
     const bound = legTimeoutS(o.settings) * 1000;
+    if (this.halted) void killTree(child);
     const code = await legExit(child, bound);
+    if (this.halted) await new Promise<never>(() => undefined);
     this.child = undefined;
     running = false;
     await sampler;
