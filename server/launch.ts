@@ -307,6 +307,8 @@ export const CATALOG = {
         z.object({
           title: z.string().min(1).max(160).describe('The request title, as its dashboard row shows it: "w2194 stage 1: the dragon model and rig".'),
           brief: z.string().min(1).max(4000).describe('The brief as a new worker needs it, whole: what to build, where the design is (file and commit), what done is, what it waits for.'),
+          repo: z.string().max(120).optional().describe('The repository the work is in, "owner/name" ("Final-Factory/ffu", "Final-Factory/FinalFactory" for the game). Default: your own request\'s; set it when this item is in another one (w10341).'),
+          attachments: z.array(z.string().max(40)).max(10).optional().describe('Ids of files the new request takes along ("att_k2m9x0q7p3a1"): yours from publish_attachment, or your request\'s own. Naming an id only in the brief attaches nothing (w10341).'),
         }),
       )
       .min(1)
