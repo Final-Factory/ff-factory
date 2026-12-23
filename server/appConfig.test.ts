@@ -716,6 +716,19 @@ test('app config (w10758): ciQueueScale is "off", "poll-only" or "on", owner-onl
   assert.equal(cfg.ciQueueScale, undefined);
 });
 
+test('app config (w10758): ciDeathSpiralAlert is "off" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciDeathSpiralAlert'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciDeathSpiralAlert'));
+  assert.throws(() => normalizeSetting('ciDeathSpiralAlert', 'yes'), /"off"/);
+  setAppConfig(file, cfg, 'ciDeathSpiralAlert', 'off');
+  assert.equal(cfg.ciDeathSpiralAlert, 'off');
+  setAppConfig(file, cfg, 'ciDeathSpiralAlert', 'on');
+  assert.equal(cfg.ciDeathSpiralAlert, 'on');
+  setAppConfig(file, cfg, 'ciDeathSpiralAlert', null);
+  assert.equal(cfg.ciDeathSpiralAlert, undefined);
+});
+
 test('app config (w7100): checkoutPin is settable by an admin (not owner-only, so the way back needs no owner), validated; null puts back the built-in default', (t) => {
   const { file, cfg } = setup(t);
   assert.ok(SETTABLE_KEYS.includes('checkoutPin'));

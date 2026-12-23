@@ -1834,7 +1834,21 @@ const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, l
 if (!projectFeatureSkips('CI test history')) testHistoryCi.start();
 const ciMetricsCollector = new CiMetricsCollector({ cfg, history: testHistory, store, identity, log: (line) => console.log(line) });
 if (!projectFeatureSkips('CI metrics collector')) ciMetricsCollector.start();
-const ciMetricsDaily = new CiMetricsDailyJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, spend, log: (line) => console.log(line) });
+const ciMetricsDaily = new CiMetricsDailyJob({
+  cfg,
+  history: testHistory,
+  store,
+  identity,
+  orchestrators: agents.orchestrators,
+  spend,
+  // w10758: alert lothsahn's FF Factory chat when gates/merged PR rises while the FFU PR backlog grows.
+  alertChat: (text) => {
+    const loth = identity.list().find((u) => u.userId.toLowerCase() === 'lothsahn' || u.displayName.toLowerCase() === 'lothsahn');
+    const sid = loth ? agents.orchestrators.personalFor({ userId: loth.userId, displayName: loth.displayName }).info.id : undefined;
+    if (sid) sessions.note(sid, text);
+  },
+  log: (line) => console.log(line),
+});
 if (!projectFeatureSkips('CI metrics daily check')) ciMetricsDaily.start();
 const gateTuning = new GateTuningJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, log: (line) => console.log(line) });
 if (!projectFeatureSkips('gate tuning')) gateTuning.start();

@@ -12,6 +12,7 @@ import {
   MAIN_BREAK_CAUSES,
   metricChangeState,
   retiredCiMetrics,
+  type BacklogThroughputRow,
   type CiDailyPoint,
   type CiMarker,
   type CiScoreboardReply,
@@ -402,6 +403,9 @@ export async function deriveWindowSnapshot(
 
   const totalRunnerHours = round2(totalRunnerS / 3600);
   const runnerHoursPerMergedPr = mergedPrs > 0 ? round2(totalRunnerHours / mergedPrs) : null;
+  // w10758: gates per merged PR (pr-gate or recheck runs > 60 runner-s divided by merged PRs).
+  const gateRunCount = runRows.filter((r) => (r.reason === 'pr-gate' || r.reason === 'recheck') && Number(r.runner_s ?? 0) > 60).length;
+  const gatesPerMergedPr = mergedPrs > 0 ? round2(gateRunCount / mergedPrs) : null;
   const wasteCancelled = round2(cancelledS / 3600);
   const wasteRepeats = round2(repeatsS / 3600);
   const rerunAfterFailOrCancel = round2(rerunAfterFailOrCancelS / 3600);
@@ -433,6 +437,7 @@ export async function deriveWindowSnapshot(
     main_red_hours_per_day: round2(mainRedHours / days),
     break_to_fix_min_p50: breakToFixMinP50,
     runner_h_per_merged_pr: runnerHoursPerMergedPr,
+    gates_per_merged_pr: gatesPerMergedPr,
     wasted_runner_h_per_day: round2(wasteTotal / days),
     green_cache_hit_pct: greenCacheHitPct,
     pr_merge_min_p50: speed.openedToMergedMin.p50,
@@ -566,11 +571,12 @@ async function scoreboardFrom(h: TestHistory, opts: ScoreboardOptions, read: Rea
   const todaySince = new Date(nowMs - DAY_MS).toISOString();
   const prev7Since = new Date(nowMs - 8 * DAY_MS).toISOString();
 
-  const [todayRes, prev7Res, trend, markerRows] = await Promise.all([
+  const [todayRes, prev7Res, trend, markerRows, backlogThroughput] = await Promise.all([
     deriveWindowSnapshot(h, { repo: opts.repo, sinceIso: todaySince, untilIso, spend: opts.spend, read }),
     deriveWindowSnapshot(h, { repo: opts.repo, sinceIso: prev7Since, untilIso: todaySince, spend: opts.spend, read }),
     deriveDailyTrend(h, opts.repo, nowMs, Math.min(30, Math.max(1, opts.trendDays ?? 14)), read),
     read('SELECT id, repo, at, pr, request, label, by, created_at FROM ci_markers WHERE repo = ? ORDER BY at DESC LIMIT 50', opts.repo),
+    deriveBacklogThroughput(read, opts.repo, prev7Since, untilIso),
   ]);
 
   const markers: CiMarker[] = markerRows.map((m) => ({
@@ -667,6 +673,7 @@ async function scoreboardFrom(h: TestHistory, opts: ScoreboardOptions, read: Rea
     prev7d: prev7Res.snapshot,
     trend,
     markers,
+    ...(backlogThroughput.length ? { backlogThroughput } : {}),
     ...(comparison ? { comparison } : {}),
     ...(comparisonNote ? { comparisonNote } : {}),
     ...(retiredHistory ? { retiredHistory } : {}),
@@ -705,6 +712,14 @@ export function formatScoreboardText(s: CiScoreboardReply): string {
       `queue p50 ${s.prev7d.speed.runnerWaitMin.p50 ?? '—'}m | build p50 ${s.prev7d.speed.buildMin.p50 ?? '—'}m | tests p50 ${s.prev7d.speed.testsMin.p50 ?? '—'}m | ` +
       `reruns p50 ${s.prev7d.speed.rerunsMin.p50 ?? '—'}m | red-main wait p50 ${s.prev7d.speed.redMainWaitMin.p50 ?? '—'}m`,
   );
+  if (s.backlogThroughput?.length) {
+    lines.push('');
+    lines.push('Merges/h by backlog size (last 7d):');
+    lines.push('open_prs | hours | avg_open | merges/h | gates/merge');
+    for (const b of s.backlogThroughput) {
+      lines.push(`${b.bucket} | ${b.hours} | ${b.avgOpen.toFixed(1)} | ${b.mergesPerHour.toFixed(2)} | ${b.gatesPerMerge === null ? '—' : b.gatesPerMerge.toFixed(2)}`);
+    }
+  }
   if (s.comparison) {
     lines.push('');
     lines.push(`Before vs After ${s.comparison.pivotLabel} (${s.comparison.pivotAt.slice(0, 16)}Z, ±${s.comparison.windowDays}d):`);
@@ -730,3 +745,78 @@ export function formatScoreboardText(s: CiScoreboardReply): string {
 }
 
 export { CI_METRICS };
+
+/** w10758: Merges per hour and gates per merge binned by open-PR backlog size (0-14, 15-24, 25-39, 40+ open PRs). */
+export async function deriveBacklogThroughput(
+  read: ReadRows,
+  repo: string,
+  sinceIso: string,
+  untilIso: string,
+): Promise<BacklogThroughputRow[]> {
+  const [prs, gates] = await Promise.all([
+    read(
+      'SELECT created_at, merged_at, closed_at FROM ci_prs WHERE repo = ? AND created_at < ? AND (closed_at IS NULL OR closed_at >= ?) AND (merged_at IS NULL OR merged_at >= ?)',
+      repo,
+      untilIso,
+      sinceIso,
+      sinceIso,
+    ),
+    read(
+      "SELECT substr(created_at, 1, 13) AS hr, count(*) AS n FROM ci_runs INDEXED BY ci_runs_created WHERE repo = ? AND reason IN ('pr-gate', 'recheck') AND coalesce(runner_s, 0) > 60 AND created_at >= ? AND created_at < ? GROUP BY hr",
+      repo,
+      sinceIso,
+      untilIso,
+    ),
+  ]);
+  const startMs = Date.parse(sinceIso);
+  const endMs = Date.parse(untilIso);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return [];
+
+  const gatesByHr = new Map<string, number>();
+  for (const g of gates) gatesByHr.set(String(g.hr), Number(g.n ?? 0));
+
+  const parsedPrs = prs.map((p) => ({
+    openMs: Date.parse(String(p.created_at)),
+    mergedMs: p.merged_at ? Date.parse(String(p.merged_at)) : null,
+    endMs: p.merged_at ? Date.parse(String(p.merged_at)) : p.closed_at ? Date.parse(String(p.closed_at)) : Infinity,
+  }));
+
+  const bins = [
+    { label: '00-14 open', min: 0, max: 14, hours: 0, openSum: 0, merged: 0, gates: 0 },
+    { label: '15-24 open', min: 15, max: 24, hours: 0, openSum: 0, merged: 0, gates: 0 },
+    { label: '25-39 open', min: 25, max: 39, hours: 0, openSum: 0, merged: 0, gates: 0 },
+    { label: '40+ open', min: 40, max: Infinity, hours: 0, openSum: 0, merged: 0, gates: 0 },
+  ];
+
+  const firstHour = Math.floor(startMs / 3_600_000) * 3_600_000;
+  for (let hMs = firstHour; hMs < endMs; hMs += 3_600_000) {
+    const hEnd = hMs + 3_600_000;
+    const mid = hMs + 1_800_000;
+    const hrKey = new Date(hMs).toISOString().slice(0, 13);
+    const gateN = gatesByHr.get(hrKey) ?? 0;
+    let mergedN = 0;
+    let openN = 0;
+    for (const p of parsedPrs) {
+      if (p.openMs <= mid && p.endMs > mid) openN++;
+      if (p.mergedMs !== null && p.mergedMs >= hMs && p.mergedMs < hEnd) mergedN++;
+    }
+    if (gateN === 0 && mergedN === 0) continue;
+    const bin = bins.find((b) => openN >= b.min && openN <= b.max) ?? bins[bins.length - 1]!;
+    bin.hours++;
+    bin.openSum += openN;
+    bin.merged += mergedN;
+    bin.gates += gateN;
+  }
+
+  return bins
+    .filter((b) => b.hours > 0)
+    .map((b) => ({
+      bucket: b.label,
+      hours: b.hours,
+      avgOpen: round1(b.openSum / b.hours),
+      mergedPrs: b.merged,
+      mergesPerHour: round2(b.merged / b.hours),
+      gates: b.gates,
+      gatesPerMerge: b.merged > 0 ? round2(b.gates / b.merged) : null,
+    }));
+}

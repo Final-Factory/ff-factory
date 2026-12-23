@@ -177,15 +177,51 @@ export function evaluateDailyFindings(
 }
 
 export interface CiMetricsDailyDeps {
-  cfg: Pick<Config, 'dataDir' | 'testHistory' | 'gateTuning' | 'intake'>;
+  cfg: Pick<Config, 'dataDir' | 'testHistory' | 'gateTuning' | 'intake' | 'ciDeathSpiralAlert'>;
   history: TestHistory;
   store?: Pick<Store, 'work'>;
   identity?: Pick<Identity, 'systemPayer'>;
   orchestrators?: Pick<Orchestrators, 'fileIntake'>;
   spend?: Pick<SpendStore, 'request'>;
+  /** w10758: post a death-spiral alert line to lothsahn's FF Factory chat. */
+  alertChat?: (text: string) => void;
   now?: () => number;
   log?: (line: string) => void;
   thresholds?: DailyThresholds;
+}
+
+export interface DeathSpiralInput {
+  repo: string;
+  recentMergedPrs: number;
+  recentGatesPerMerge: number | null;
+  baselineGatesPerMerge: number | null;
+  backlogNow: number;
+  backlogPrev: number;
+}
+
+export const DEATH_SPIRAL_THRESHOLDS = {
+  minMergedPrs: 8,
+  minBacklog: 25,
+  minBacklogGrowth: 5,
+  gatesPerMergeFloor: 2.6,
+  gatesPerMergeFactor: 1.25,
+  cooldownMs: 6 * 3_600_000,
+};
+
+/** w10758: pure death-spiral detector — fires only when gates/merge rises while the open PR backlog grows. */
+export function evaluateDeathSpiral(input: DeathSpiralInput): string | undefined {
+  const t = DEATH_SPIRAL_THRESHOLDS;
+  if (input.recentMergedPrs < t.minMergedPrs || input.recentGatesPerMerge === null) return undefined;
+  if (input.backlogNow < t.minBacklog || input.backlogNow - input.backlogPrev < t.minBacklogGrowth) return undefined;
+  const base = input.baselineGatesPerMerge ?? 0;
+  const limit = Math.max(base * t.gatesPerMergeFactor, t.gatesPerMergeFloor);
+  if (input.recentGatesPerMerge < limit) return undefined;
+  return (
+    `CI death-spiral alert (${input.repo}): gates/merged PR rose to ${r2(input.recentGatesPerMerge)} ` +
+    `(vs ${base > 0 ? r2(base) : 'n/a'} prior 24h, limit ${r2(limit)}) while open PR backlog grew from ` +
+    `${input.backlogPrev} to ${input.backlogNow} (+${input.backlogNow - input.backlogPrev}). ` +
+    `Run test_history {query: "ci_scoreboard", repo: "${input.repo.split('/').pop() ?? input.repo}"} to inspect.`
+  );
 }
 
 export interface DailyRunResult {
@@ -217,17 +253,64 @@ export class CiMetricsDailyJob {
     if (this.startTimer) clearTimeout(this.startTimer);
   }
 
-  /** Run once per UTC day after hourUtc (default 9 UTC). */
+  /** Run once per UTC day after hourUtc (default 9 UTC), plus 30-min death-spiral check (w10758). */
   async tick(): Promise<DailyRunResult | undefined> {
     const s = testHistorySettings(this.d.cfg);
     if (!s.enabled || this.busy) return undefined;
     const now = (this.d.now ?? Date.now)();
+    await this.checkDeathSpiral(now).catch((e: Error) => this.d.log?.(`ci death-spiral check: ${e.message}`));
     const day = new Date(now).toISOString().slice(0, 10);
     const lastDay = this.d.history.meta('ci_metrics_daily_day');
     const hourUtc = this.d.cfg.gateTuning?.hourUtc ?? DEFAULT_HOUR_UTC;
     if (lastDay === day) return undefined;
     if (lastDay && new Date(now).getUTCHours() < hourUtc) return undefined;
     return this.run();
+  }
+
+  /** w10758: alert lothsahn's FF Factory chat when gates/merged PR rises while the FFU PR backlog grows (6h cooldown). */
+  async checkDeathSpiral(now = (this.d.now ?? Date.now)()): Promise<string | undefined> {
+    if (this.d.cfg.ciDeathSpiralAlert === 'off' || !this.d.alertChat) return undefined;
+    const s = testHistorySettings(this.d.cfg);
+    const repo = s.ffuRepo;
+    if (!repo) return undefined;
+    const metaKey = `ci_death_spiral_alert_at:${repo}`;
+    const lastAt = Number(this.d.history.meta(metaKey) ?? 0);
+    if (lastAt > 0 && now - lastAt < DEATH_SPIRAL_THRESHOLDS.cooldownMs) return undefined;
+
+    const nowIso = new Date(now).toISOString();
+    const h6Ago = new Date(now - 6 * 3_600_000).toISOString();
+    const h30Ago = new Date(now - 30 * 3_600_000).toISOString();
+    const reader = this.d.history.reader();
+    try {
+      const [recentMergedRow, recentGatesRow, baseMergedRow, baseGatesRow, openNowRow, openPrevRow] = await Promise.all([
+        reader.read('SELECT count(*) AS n FROM ci_prs WHERE repo = ? AND merged_at >= ? AND merged_at < ?', repo, h6Ago, nowIso),
+        reader.read("SELECT count(*) AS n FROM ci_runs INDEXED BY ci_runs_created WHERE repo = ? AND reason IN ('pr-gate','recheck') AND coalesce(runner_s,0) > 60 AND created_at >= ? AND created_at < ?", repo, h6Ago, nowIso),
+        reader.read('SELECT count(*) AS n FROM ci_prs WHERE repo = ? AND merged_at >= ? AND merged_at < ?', repo, h30Ago, h6Ago),
+        reader.read("SELECT count(*) AS n FROM ci_runs INDEXED BY ci_runs_created WHERE repo = ? AND reason IN ('pr-gate','recheck') AND coalesce(runner_s,0) > 60 AND created_at >= ? AND created_at < ?", repo, h30Ago, h6Ago),
+        reader.read('SELECT count(*) AS n FROM ci_prs WHERE repo = ? AND created_at <= ? AND (closed_at IS NULL OR closed_at > ?) AND (merged_at IS NULL OR merged_at > ?)', repo, nowIso, nowIso, nowIso),
+        reader.read('SELECT count(*) AS n FROM ci_prs WHERE repo = ? AND created_at <= ? AND (closed_at IS NULL OR closed_at > ?) AND (merged_at IS NULL OR merged_at > ?)', repo, h6Ago, h6Ago, h6Ago),
+      ]);
+      const recentMerged = Number(recentMergedRow[0]?.n ?? 0);
+      const recentGates = Number(recentGatesRow[0]?.n ?? 0);
+      const baseMerged = Number(baseMergedRow[0]?.n ?? 0);
+      const baseGates = Number(baseGatesRow[0]?.n ?? 0);
+      const msg = evaluateDeathSpiral({
+        repo,
+        recentMergedPrs: recentMerged,
+        recentGatesPerMerge: recentMerged > 0 ? recentGates / recentMerged : null,
+        baselineGatesPerMerge: baseMerged > 0 ? baseGates / baseMerged : null,
+        backlogNow: Number(openNowRow[0]?.n ?? 0),
+        backlogPrev: Number(openPrevRow[0]?.n ?? 0),
+      });
+      if (!msg) return undefined;
+      await this.d.history.idle();
+      this.d.history.setMeta(metaKey, String(now));
+      this.d.alertChat(msg);
+      this.d.log?.(msg);
+      return msg;
+    } finally {
+      reader.close();
+    }
   }
 
   async run(): Promise<DailyRunResult> {

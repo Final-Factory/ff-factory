@@ -426,6 +426,11 @@ export interface Config {
    */
   ciQueueScale?: 'off' | 'poll-only' | 'on';
   /**
+   * w10758 (server/ciMetricsDaily.ts): alert lothsahn's FF Factory chat when gates per merged PR rises while the FFU
+   * PR backlog grows ("on" unset = enabled; "off" = disabled at once). Read live.
+   */
+  ciDeathSpiralAlert?: 'off' | 'on';
+  /**
    * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
    * everywhere, each computer's limit its agent cap for light work (totalAgentCapOf). `machines` gives a computer its own
    * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.
