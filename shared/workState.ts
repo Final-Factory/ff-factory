@@ -1042,7 +1042,7 @@ export function roomShares(items: readonly WorkItem[], f: RoomFacts, extra?: { w
   if (!f.roomSlots) return undefined;
   const queue: { key: string; w: WorkItem; wanted?: readonly string[] }[] = items
     .filter((w) => live(w) && w.id !== extra?.w.id && (w.status === 'queued' || w.legs?.length))
-    .map((w) => (w.status === 'queued' ? { key: w.id, w, wanted: queuedNeeds(w) } : { key: `${w.id}:leg`, w, wanted: w.legs!.flatMap((l) => l.needs) }));
+    .map((w) => (w.status === 'queued' ? { key: w.id, w, wanted: queuedNeeds(w) } : { key: `${w.id}:leg`, w, wanted: (w.legs ?? []).flatMap((l) => l.needs) }));
   if (extra) queue.push({ key: extra.w.id, w: extra.w, wanted: extra.wanted });
   queue.sort((a, b) => PRIORITY_RANK[asWorkPriority(a.w.priority) ?? 'normal'] - PRIORITY_RANK[asWorkPriority(b.w.priority) ?? 'normal'] || a.w.createdAt.localeCompare(b.w.createdAt) || a.key.localeCompare(b.key));
   const left = new Map(Object.entries(f.roomSlots));
