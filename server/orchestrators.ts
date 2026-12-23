@@ -407,7 +407,6 @@ export const personMessageId = (m: { id?: string; at: string }) => m.id ?? m.at;
 const GATHER_MS = 1500;
 /** Intake requests reach the dispatcher gathered this long, so a poll's reports arrive as one turn it can batch. */
 const INTAKE_GATHER_MS = 60_000;
-/** "Capacity may have freed" wakes of the dispatcher: after a quiet spell, at least this far apart, at most this many an hour. */
 /**
  * w10772: the capacity pass over every Queued request gives the event loop back this often, and leaves it free this long after
  * each start. One pass over 160 requests blocked the portal 6.1 s on 2026-12-23. A request is assessed whole, so a stretch can
@@ -419,29 +418,37 @@ export const CAPACITY_PASS = { sliceMs: 50, startGapMs: 250, retryMs: 1000 };
  * w10772: `each` over `items` in order, in synchronous stretches of CAPACITY_PASS.sliceMs with the event loop free between
  * them. `once` wraps each stretch (a memo that must not outlive it). An item that has work to await answers it as a function:
  * the stretch ends there, and the function runs outside `once` before the next item. `resumed` runs before each later stretch.
- * One stretch that covers every item never yields.
+ * One stretch that covers every item, with nothing to await, is done when this returns: it answers undefined, not a promise.
  */
-export async function inSlices<T>(
+export function inSlices<T>(
   items: readonly T[],
   o: { each: (item: T) => void | (() => Promise<void>); once?: <R>(fn: () => R) => R; resumed?: () => void },
-): Promise<void> {
+): Promise<void> | undefined {
   const once = o.once ?? (<R>(fn: () => R) => fn());
-  for (let i = 0; i < items.length; ) {
-    if (i) {
-      await new Promise<void>((r) => setImmediate(r));
-      o.resumed?.();
-    }
-    const act = once(() => {
+  let i = 0;
+  const slice = () =>
+    once(() => {
       const until = performance.now() + CAPACITY_PASS.sliceMs;
-      do {
-        const next = o.each(items[i++]!);
-        if (next) return next;
-      } while (i < items.length && performance.now() < until);
+      while (i < items.length) {
+        const act = o.each(items[i++]!);
+        if (act) return act;
+        if (performance.now() >= until) break;
+      }
       return undefined;
     });
-    if (act) await act();
-  }
+  const first = slice();
+  if (!first && i >= items.length) return undefined;
+  return (async () => {
+    if (first) await first();
+    while (i < items.length) {
+      await new Promise<void>((r) => setImmediate(r));
+      o.resumed?.();
+      const act = slice();
+      if (act) await act();
+    }
+  })();
 }
+/** "Capacity may have freed" wakes of the dispatcher: after a quiet spell, at least this far apart, at most this many an hour. */
 const CAPACITY = { quietMs: 30_000, gapMs: 2 * 60_000, perHour: 20, maxQuietMs: 2 * 60_000 };
 /**
  * w2956: a request with a standing target ("keep 8 to 10 rows running") is checked this long after a worker on it ends a
@@ -12689,7 +12696,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // again after each yield. A queue one slice covers never yields.
       this.capacityAssessing = true;
       try {
-        await inSlices(queued, {
+        const rest = inSlices(queued, {
           once: this.d.placesOnce,
           resumed: () => (facts = this.roomNow()),
           each: (w) => {
@@ -12701,6 +12708,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
             if (f.ids.length) usable.push(w);
           },
         });
+        // Awaited only when it yielded: a queue one slice covers is pinged in this same tick, as before.
+        if (rest) await rest;
       } finally {
         this.capacityAssessing = false;
       }
@@ -12798,7 +12807,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     };
     this.capacityAssessing = true;
     try {
-      await inSlices(works, {
+      const rest = inSlices(works, {
         once: this.d.autoAssessOnce,
         each: (w) => {
           const current = this.store.work.get(w.id);
@@ -12827,6 +12836,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           };
         },
       });
+      // As in fire: done in one slice, the flag below clears in this same tick.
+      if (rest) await rest;
     } finally {
       this.capacityAssessing = false;
     }

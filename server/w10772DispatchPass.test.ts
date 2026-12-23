@@ -98,7 +98,7 @@ function pass(t: { after(fn: () => void): void }, set: Partial<typeof CAPACITY_P
 }
 
 test('w10772: a pass over 220 queued requests starts and defers what the old loop did, with one placement result per slice', async (t) => {
-  pass(t, { sliceMs: 60_000, startGapMs: 0 });
+  pass(t, { sliceMs: Infinity, startGapMs: 0 });
   const [was, now] = [await env(t), await env(t)];
   const leftWas = await oldLoop(was, queued(was));
   let places = 0;
