@@ -873,7 +873,7 @@ export class Agents {
    */
   messageMaster?: (a: { username: string; displayName: string; senderSession: string; message: string; personWords?: string; humanTurn: boolean }) => string | Promise<string>;
   /** w10760: daemon-link update (+ optional tools + daemon restart) for a worker-root machine in a project cell (hub only). */
-  cellMachineUpdate?: (o: { project: string; machine: string; workId: string; person: Requester; flags: import('./machineProtocol.ts').LinkUpdateFlags; tools: boolean; restartAfterTools: boolean }) => Promise<string>;
+  cellMachineUpdate?: (o: { project: string; machine: string; workId: string; person: Requester; flags: import('./machineProtocol.ts').LinkUpdateFlags; tools: boolean; restartAfterTools: boolean; callerSessionId?: string }) => Promise<string>;
   /** More lines for system_status (the outside watchdog; wired by index.ts). */
   extraStatusLines?: () => string[];
   /**
@@ -1416,7 +1416,11 @@ export class Agents {
       sessions,
       store,
       options: this.opsOptions,
-      tellOrchestrator: (person, text) => void this.sessions.send(this.orchestrators.personalFor(person, isPortalOnlyHub(cfg)).info.id, text, 'system', undefined, { requestedBy: person }),
+      tellOrchestrator: (person, text, callerSessionId) => {
+        const fallbackPortal = this.orchestrators.holdsPortal(person.userId) || isPortalOnlyHub(cfg);
+        const target = this.orchestrators.callbackTargetFor(person, callerSessionId, fallbackPortal);
+        void this.sessions.send(target.info.id, text, 'system', undefined, { requestedBy: person });
+      },
       personTurn: (id, words) => this.personTurn(id, words),
       personTurnNeed: (id, words) => this.orchestrators.ownWordsNeed(id, words),
       reactionCovers: (id, need) => this.orchestrators.reactionCovers(id, need),
@@ -1475,7 +1479,7 @@ export class Agents {
         noSsh: (id) => !!machines.noSshProblem(id),
         linkUpdate: (id, form, commit, timeoutMs) => machines.linkUpdate(id, { form, commit, ...(timeoutMs ? { timeoutMs } : {}) }),
         tell: (person, text) => {
-          const to = person ? this.orchestrators.personalFor(person, isPortalOnlyHub(cfg)).info.id : store.orchestratorId;
+          const to = person ? this.orchestrators.personalFor(person, this.orchestrators.holdsPortal(person.userId)).info.id : store.orchestratorId;
           if (to) void sessions.send(to, text, 'system', undefined, person ? { requestedBy: person } : undefined);
         },
         requesterOf: (at) => this.ops.deployRequester(at),
@@ -3936,9 +3940,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /** News for these people's own orchestrators: their workers' turns, permissions, delegations, restarts. */
-  private notifyPeople(people: Requester[], text: string) {
+  private notifyPeople(people: Requester[], text: string, portal?: boolean) {
     if (!this.cfg.orchestrator.notifyOnWorkerEvents) return;
-    this.orchestrators.toPeople(people, text);
+    this.orchestrators.toPeople(people, text, false, portal);
   }
 
   private label(s: SessionHandle) {
@@ -3956,6 +3960,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // Who started this turn, read first: the ledger may message the worker as the turn ends (a refused DONE, or the
     // status ask, w631), and that message is the next turn's.
     const from = s.lastFrom;
+    // w10800: capture linked requests before workerTurnEnded may close a DONE request so portal-ledger routing stays exact.
+    const beforeWorkIds = this.workIdsOf(s.info);
     this.orchestrators.workerTurnEnded(s.info, text);
     // w2043: a pilot worker whose pull request merged and that holds no open request is ended now; a request that goes on
     // continues in a fresh session at its next message (freshStart).
@@ -3985,11 +3991,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const people = this.orchestrators.audienceOf(s.info);
     const by = s.info.lastRequestedBy;
     if (by && !people.some((r) => r.userId.toLowerCase() === by.userId.toLowerCase())) people.push(by);
+    const workIds = [...new Set([...beforeWorkIds, ...this.workIdsOf(s.info)])];
+    const portal = workIds.some((id) => this.orchestrators.inPortalLedger(id));
     this.notifyPeople(
       people,
       // The report alone (w1866): what to do with it is the brief's (its [worker update] and Evidence and labels lines);
       // the paragraph that followed every report until then was 22% of what these messages added to lothsahn's orchestrator.
       `[worker update] ${this.label(s)} finished a turn. Its final message:\n\n${text.slice(0, 3000)}${this.publishedFilesNote(s.info)}`,
+      portal,
     );
   }
 
@@ -4150,6 +4159,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (s.info.kind !== 'worker' || s.lastFrom !== 'orchestrator') return;
     // A machine's daemon sends the signal without the request (machine/daemon.ts): it is the session's newest pending one.
     const p = arg ?? s.info.pendingPermissions.at(-1) ?? { toolName: 'a tool', input: undefined };
+    const portal = this.workIdsOf(s.info).some((id) => this.orchestrators.inPortalLedger(id));
     this.notifyPeople(
       this.orchestrators.audienceOf(s.info),
       `[worker update] ${this.label(s)} is waiting for permission to use ${p.toolName} with ${JSON.stringify(p.input ?? null).slice(0, 600)}` +
@@ -4159,6 +4169,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           ? 'FF Factory already asked the worker for a route that needs no approval and this is its answer; a request to build that route is filed or linked on the ledger. A message you send it, or its turn ending, clears the card. '
           : '') +
         `You cannot approve it; tell the user it needs them (the approval card is in that sandbox's panel).`,
+      portal,
     );
   }
 

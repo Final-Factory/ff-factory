@@ -5096,8 +5096,9 @@ if (cellProxy) {
       const cell = projects.cellOf(project);
       return cell ? proxy.call(cell, 'POST', p, body, true) : { status: 0, body: 'no cell' };
     },
-    tell: (person, text) => {
-      const target = agents.orchestrators.personalFor(person, isPortalOnlyHub(cfg));
+    tell: (person, text, callerSessionId) => {
+      const fallbackPortal = auth.ownsPortal(person.userId) || isPortalOnlyHub(cfg);
+      const target = agents.orchestrators.callbackTargetFor(person, callerSessionId, fallbackPortal);
       try {
         sessions.send(target.info.id, text, 'system', undefined, { requestedBy: person });
       } catch (e) {
@@ -5709,7 +5710,7 @@ const autoDeploy = new AutoDeploy({
     }
     return out;
   },
-  tell: (person, text) => void sessions.send(agents.orchestrators.personalFor(person, isPortalOnlyHub(cfg)).info.id, text, 'system', undefined, { requestedBy: person }),
+  tell: (person, text) => void sessions.send(agents.orchestrators.personalFor(person, auth.ownsPortal(person.userId)).info.id, text, 'system', undefined, { requestedBy: person }),
   // w2140: a hold on failed CI reaches the requests blocked on a deploy, and the worker of the merge that broke it.
   held: (h) => void agents.orchestrators.deployHeld({ sha: h.sha, text: heldLine(h), prs: h.prs, repo: appSlug }),
 }).start();
