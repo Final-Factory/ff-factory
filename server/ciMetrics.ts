@@ -22,7 +22,10 @@ import {
   type SpeedBreakdown,
 } from '../shared/ciMetrics.ts';
 import { allTokens } from '../shared/spend.ts';
+import { deriveMainBreaks } from './mainBreaks.ts';
 import type { ReadRows, Row, TestHistory } from './testHistory.ts';
+
+export { classifyBreakCause, deriveMainBreaks } from './mainBreaks.ts';
 
 const DAY_MS = 86_400_000;
 const round1 = (n: number) => Math.round(n * 10) / 10;
@@ -45,283 +48,6 @@ export function meanOf(values: readonly number[]): number | null {
   const valid = values.filter(Number.isFinite);
   if (!valid.length) return null;
   return round1(valid.reduce((s, v) => s + v, 0) / valid.length);
-}
-
-const CULPRIT_PR_RE = /PR #(\d+)/;
-
-/** Classify a main-line break incident into w10154's 4 classes. */
-export function classifyBreakCause(opts: {
-  verdict?: string | null;
-  failedTests: readonly { name: string; label: string | null }[];
-  failedSteps: readonly { category: string; name: string }[];
-  jobConclusions: readonly string[];
-  culpritPrGateRanTest: boolean | null;
-  culpritPrHadGreenGate: boolean;
-  culpritPrGateStale: boolean;
-}): MainBreakCause {
-  const v = (opts.verdict ?? '').toLowerCase();
-  // 0. Explicit infrastructure / machine-kill verdict (w10285: OOM kill, exit 137 with no failed test, runner lost)
-  if (v === 'infrastructure' || v === 'machine failure') return 'infrastructure';
-  // 1. Flaky: culprit job couldn't reproduce it, or every failing test was labelled fp
-  if (v === 'not reproduced') {
-    const infraOnly = opts.failedTests.length === 0 && (opts.jobConclusions.includes('timed_out') || opts.failedSteps.some((s) => s.category === 'setup' || s.category === 'checkout' || s.category === 'cache'));
-    return infraOnly ? 'infrastructure' : 'flaky';
-  }
-  if (opts.failedTests.length > 0 && opts.failedTests.every((t) => t.label === 'fp')) return 'flaky';
-
-  // 2. Infrastructure: no test failures and failed in setup/checkout/cache/upload/cleanup or timed_out/cancelled
-  const hasCompileFail = opts.failedSteps.some((s) => s.category === 'compile');
-  const hasTestFail = opts.failedTests.length > 0 || opts.failedSteps.some((s) => s.category === 'test');
-  if (!hasTestFail && !hasCompileFail) return 'infrastructure';
-  if (opts.failedTests.length === 0 && !hasCompileFail && opts.jobConclusions.some((c) => c === 'timed_out' || c === 'cancelled')) return 'infrastructure';
-
-  // 3. Merge clash: culprit PR had a green gate against an older base and broke compile or a test that WAS in its gate
-  if (opts.culpritPrHadGreenGate && (hasCompileFail || opts.culpritPrGateRanTest === true || opts.culpritPrGateStale)) {
-    if (hasCompileFail || opts.culpritPrGateRanTest === true) return 'merge-clash';
-  }
-
-  // 4. Gate did not run the test: main-only checks (.ffs, ui_drive, check-oracle, crosscompare, PlayMode) or gate skipped the test
-  if (opts.culpritPrGateRanTest === false) return 'gate-missed';
-  if (opts.failedTests.some((t) => /\.ffs|ui_drive|crosscompare|oracle|playmode/i.test(t.name))) return 'gate-missed';
-  if (opts.culpritPrGateStale && opts.culpritPrHadGreenGate) return 'merge-clash';
-  return 'gate-missed';
-}
-
-interface MainRunRow {
-  runId: number;
-  attempt: number;
-  workflow: string;
-  reason: string;
-  sha: string | null;
-  conclusion: string | null;
-  createdAt: string;
-  startedAt: string | null;
-  completedAt: string | null;
-  runnerS: number;
-}
-
-/** Derive distinct main-line break incidents in [sinceIso, untilIso) for `repo`. */
-export async function deriveMainBreaks(
-  h: TestHistory,
-  repo: string,
-  sinceIso: string,
-  untilIso: string,
-  read: ReadRows = (sql, ...args) => h.allApart(sql, ...args),
-): Promise<{ breaks: MainBreakSummary[]; redIntervals: { startMs: number; endMs: number }[]; redMainRunnerHours: number }> {
-  // Fetch main-batch and culprit runs in the window (plus 12h lookahead to find recovery green run)
-  const lookaheadIso = new Date(Date.parse(untilIso) + 12 * 3_600_000).toISOString();
-  const runRows = await read(
-    `SELECT run_id, attempt, workflow, reason, sha, conclusion, created_at, started_at, completed_at, coalesce(runner_s, 0) AS runner_s
-       FROM ci_runs
-      WHERE repo = ? AND reason IN ('main-batch', 'culprit') AND created_at >= ? AND created_at < ?
-      ORDER BY created_at ASC`,
-    repo,
-    sinceIso,
-    lookaheadIso,
-  );
-  const runs: MainRunRow[] = runRows.map((r) => ({
-    runId: Number(r.run_id),
-    attempt: Number(r.attempt),
-    workflow: String(r.workflow ?? ''),
-    reason: String(r.reason ?? ''),
-    sha: (r.sha as string | null) ?? null,
-    conclusion: (r.conclusion as string | null) ?? null,
-    createdAt: String(r.created_at),
-    startedAt: (r.started_at as string | null) ?? null,
-    completedAt: (r.completed_at as string | null) ?? null,
-    runnerS: Number(r.runner_s ?? 0),
-  }));
-
-  const mainRuns = runs.filter((r) => r.reason === 'main-batch' && (r.conclusion === 'success' || r.conclusion === 'failure' || r.conclusion === 'timed_out'));
-  const culpritRuns = runs.filter((r) => r.reason === 'culprit' && r.createdAt < untilIso);
-
-  // Load main_verdicts for this repo
-  const verdictRows = await read('SELECT sha, verdict, pr, why FROM main_verdicts WHERE repo = ?', repo);
-  const verdictBySha = new Map<string, { verdict: string; pr: number | null; why: string }>();
-  for (const v of verdictRows) {
-    verdictBySha.set(String(v.sha), {
-      verdict: String(v.verdict),
-      pr: v.pr === null ? null : Number(v.pr),
-      why: String(v.why ?? ''),
-    });
-  }
-
-  // Group consecutive red main-batch runs into distinct break streaks (started inside [sinceIso, untilIso))
-  interface Streak {
-    redRuns: MainRunRow[];
-    fixedRun: MainRunRow | null;
-  }
-  const streaks: Streak[] = [];
-  let cur: MainRunRow[] = [];
-  for (const r of mainRuns) {
-    const isRed = r.conclusion === 'failure' || r.conclusion === 'timed_out';
-    if (isRed) {
-      if (r.createdAt < untilIso || cur.length > 0) cur.push(r);
-    } else if (r.conclusion === 'success') {
-      if (cur.length > 0) {
-        if (cur[0]!.createdAt < untilIso) streaks.push({ redRuns: cur, fixedRun: r });
-        cur = [];
-      }
-    }
-  }
-  if (cur.length > 0 && cur[0]!.createdAt < untilIso) streaks.push({ redRuns: cur, fixedRun: null });
-
-  const breaks: MainBreakSummary[] = [];
-  const redIntervals: { startMs: number; endMs: number }[] = [];
-  let redMainRunnerS = 0;
-
-  for (const r of runs) {
-    if (r.createdAt >= untilIso) continue;
-    if (r.reason === 'culprit' || r.conclusion === 'failure' || r.conclusion === 'timed_out') {
-      redMainRunnerS += r.runnerS;
-    }
-  }
-
-  for (let i = 0; i < streaks.length; i++) {
-    const st = streaks[i]!;
-    const first = st.redRuns[0]!;
-    const inWindowRed = st.redRuns.filter((r) => r.createdAt < untilIso);
-    const shas = [...new Set(st.redRuns.map((r) => r.sha).filter((s): s is string => !!s))];
-    const runIds = st.redRuns.map((r) => r.runId);
-
-    // Match verdict by any sha in the streak
-    const verdict = shas.map((s) => verdictBySha.get(s)).find((v) => !!v);
-
-    // Query test failures linked to these ci_runs
-    const inRunIds = runIds.join(',');
-    const failRows = runIds.length
-      ? await read(
-          `SELECT t.name, f.label, f.reason
-             FROM failures f JOIN runs r ON r.id = f.run_id JOIN tests t ON t.id = f.test_id
-            WHERE coalesce(r.repo, ?) = ? AND r.ci_run IN (${inRunIds})
-            LIMIT 50`,
-          repo,
-          repo,
-        )
-      : [];
-    const failedTests = failRows.map((f) => ({ name: String(f.name), label: (f.label as string | null) ?? null, reason: String(f.reason ?? '') }));
-
-    // Query failed jobs & steps for these runs
-    const jobRows = runIds.length
-      ? await read(`SELECT conclusion, name FROM ci_jobs WHERE repo = ? AND run_id IN (${inRunIds})`, repo)
-      : [];
-    const stepRows = runIds.length
-      ? await read(`SELECT category, name FROM ci_steps WHERE repo = ? AND run_id IN (${inRunIds}) AND conclusion IN ('failure', 'timed_out')`, repo)
-      : [];
-
-    // Culprit PR from verdict or bisect reason or merge_sha match in ci_prs
-    let pr: number | null = verdict?.pr ?? null;
-    if (pr === null) {
-      for (const ft of failedTests) {
-        const m = CULPRIT_PR_RE.exec(ft.reason);
-        if (m) {
-          pr = Number(m[1]);
-          break;
-        }
-      }
-    }
-    if (pr === null && first.sha) {
-      const mPr = (await read('SELECT pr FROM ci_prs WHERE repo = ? AND merge_sha = ? LIMIT 1', repo, first.sha))[0];
-      if (mPr) pr = Number(mPr.pr);
-    }
-
-    // Check culprit PR's gate run if PR is known
-    let culpritPrHadGreenGate = false;
-    let culpritPrGateStale = false;
-    let culpritPrGateRanTest: boolean | null = null;
-    let prMergedAt: string | null = null;
-    if (pr !== null) {
-      const prRow = (await read('SELECT merged_at FROM ci_prs WHERE repo = ? AND pr = ?', repo, pr))[0];
-      prMergedAt = (prRow?.merged_at as string | null) ?? null;
-      const gateRow = (await read(
-        `SELECT run_id, completed_at FROM ci_runs
-          WHERE repo = ? AND pr = ? AND reason IN ('pr-gate', 'recheck') AND conclusion = 'success' AND created_at <= ?
-          ORDER BY created_at DESC LIMIT 1`,
-        repo,
-        pr,
-        first.createdAt,
-      ))[0];
-      if (gateRow) {
-        culpritPrHadGreenGate = true;
-        if (prMergedAt && typeof gateRow.completed_at === 'string') {
-          // If another PR merged between the gate's completion and this PR's merge, gate was stale
-          const between = (await read(
-            'SELECT count(*) AS n FROM ci_prs WHERE repo = ? AND merged_at > ? AND merged_at < ? AND pr <> ?',
-            repo,
-            gateRow.completed_at,
-            prMergedAt,
-            pr,
-          ))[0];
-          culpritPrGateStale = Number(between?.n ?? 0) > 0;
-        }
-        if (failedTests.length > 0) {
-          const gateCiRun = Number(gateRow.run_id);
-          const testName = failedTests[0]!.name;
-          const ran = (await read(
-            `SELECT count(*) AS n FROM results x JOIN runs r ON r.id = x.run_id JOIN tests t ON t.id = x.test_id
-              WHERE r.ci_run = ? AND t.name = ?`,
-            gateCiRun,
-            testName,
-          ))[0];
-          const hasAnyGateTests = (await read('SELECT count(*) AS n FROM runs WHERE ci_run = ? AND tests > 0', gateCiRun))[0];
-          if (Number(hasAnyGateTests?.n ?? 0) > 0) {
-            culpritPrGateRanTest = Number(ran?.n ?? 0) > 0;
-          }
-        }
-      }
-    }
-
-    const cause = classifyBreakCause({
-      verdict: verdict?.verdict ?? null,
-      failedTests,
-      failedSteps: stepRows.map((s) => ({ category: String(s.category), name: String(s.name) })),
-      jobConclusions: jobRows.map((j) => String(j.conclusion ?? '')),
-      culpritPrGateRanTest,
-      culpritPrHadGreenGate,
-      culpritPrGateStale,
-    });
-
-    const startedAt = prMergedAt && prMergedAt <= first.createdAt ? prMergedAt : first.createdAt;
-    const detectedAt = first.completedAt ?? first.createdAt;
-    const fixedAt = st.fixedRun ? (st.fixedRun.completedAt ?? st.fixedRun.createdAt) : null;
-    const startMs = Date.parse(startedAt);
-    const detectMs = Date.parse(detectedAt);
-    const endMs = fixedAt ? Date.parse(fixedAt) : Date.parse(untilIso);
-    const clampedEnd = Math.min(endMs, Date.parse(untilIso));
-    const clampedStart = Math.max(startMs, Date.parse(sinceIso));
-    const redHours = clampedEnd > clampedStart ? round2((clampedEnd - clampedStart) / 3_600_000) : 0;
-    if (clampedEnd > clampedStart) redIntervals.push({ startMs: clampedStart, endMs: clampedEnd });
-
-    // Associated culprit runs overlapping this streak
-    const streakCulpritS = culpritRuns
-      .filter((c) => c.createdAt >= first.createdAt && c.createdAt <= (fixedAt ?? untilIso))
-      .reduce((s, c) => s + c.runnerS, 0);
-    const streakRedS = inWindowRed.reduce((s, r) => s + r.runnerS, 0);
-
-    const primaryTest =
-      failedTests[0]?.name ??
-      (stepRows[0] ? `${String(stepRows[0].name).slice(0, 80)}` : null) ??
-      (jobRows.find((j) => j.conclusion === 'failure' || j.conclusion === 'timed_out')?.name as string | null) ??
-      null;
-
-    breaks.push({
-      id: `${repo}#${first.runId}`,
-      repo,
-      cause,
-      pr,
-      test: primaryTest,
-      startedAt,
-      detectedAt,
-      fixedAt,
-      breakToDetectMin: Number.isFinite(detectMs - startMs) ? round1(Math.max(0, (detectMs - startMs) / 60_000)) : null,
-      breakToFixMin: fixedAt && Number.isFinite(endMs - startMs) ? round1(Math.max(0, (endMs - startMs) / 60_000)) : null,
-      redHours,
-      runnerHours: round2((streakRedS + streakCulpritS) / 3600),
-      redRuns: inWindowRed.length,
-    });
-  }
-
-  return { breaks, redIntervals, redMainRunnerHours: round2(redMainRunnerS / 3600) };
 }
 
 /** Overlap in ms between [aStart, aEnd] and a list of [startMs, endMs] intervals. */
@@ -646,15 +372,17 @@ export async function deriveWindowSnapshot(
     infrastructure: { breaks: 0, runnerHours: 0 },
     flaky: { breaks: 0, runnerHours: 0 },
   };
+  // w10304: a break that began before the window costs hours here, but it was counted in the window it began in.
+  const begun = breaks.filter((b) => !b.carriedIn);
   for (const b of breaks) {
-    byCause[b.cause].breaks++;
+    if (!b.carriedIn) byCause[b.cause].breaks++;
     byCause[b.cause].runnerHours = round2(byCause[b.cause].runnerHours + b.runnerHours);
   }
-  const mainRedHours = round2(breaks.reduce((s, b) => s + b.redHours, 0));
-  const breaksPerMergedPrPct = mergedPrs > 0 ? round2((100 * breaks.length) / mergedPrs) : null;
-  const breakToDetectMinP50 = percentile(breaks.map((b) => b.breakToDetectMin).filter((x): x is number => x !== null), 50);
-  const breakToFixMinP50 = percentile(breaks.map((b) => b.breakToFixMin).filter((x): x is number => x !== null), 50);
-  const breakToFixMinP90 = percentile(breaks.map((b) => b.breakToFixMin).filter((x): x is number => x !== null), 90);
+  const mainRedHours = round2(redIntervals.reduce((s, i) => s + (i.endMs - i.startMs), 0) / 3_600_000);
+  const breaksPerMergedPrPct = mergedPrs > 0 ? round2((100 * begun.length) / mergedPrs) : null;
+  const breakToDetectMinP50 = percentile(begun.map((b) => b.breakToDetectMin).filter((x): x is number => x !== null), 50);
+  const breakToFixMinP50 = percentile(begun.map((b) => b.breakToFixMin).filter((x): x is number => x !== null), 50);
+  const breakToFixMinP90 = percentile(begun.map((b) => b.breakToFixMin).filter((x): x is number => x !== null), 90);
 
   const totalRunnerHours = round2(totalRunnerS / 3600);
   const runnerHoursPerMergedPr = mergedPrs > 0 ? round2(totalRunnerHours / mergedPrs) : null;
@@ -711,7 +439,7 @@ export async function deriveWindowSnapshot(
       totalRuns: runRows.length,
       metrics,
       mainHealth: {
-        breaks: breaks.length,
+        breaks: begun.length,
         breaksPerMergedPrPct,
         mainRedHours,
         breakToDetectMinP50,

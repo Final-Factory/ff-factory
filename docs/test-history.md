@@ -276,7 +276,7 @@ loop the old way. In the writer thread the loop was held at most 29 ms.
 - `meta(k, v)`: `recorded_since`, `ci_oldest`, `coverage_sha`, and the gate tuning's `gate_tuning_baseline` and
   `gate_tuning_handled`.
 - `gate_tuning(day, at, summary, json)`: the daily merge-gate tuning's result, one row a day ([gate-tuning.md](gate-tuning.md)).
-- `ci_runs`, `ci_jobs`, `ci_steps`, `ci_prs`, `ci_markers`, `ci_metric_history` (w10240): automated CI run/job/step/PR telemetry, trend markers, and daily active-metric snapshots for `Final-Factory/ffu` and `Final-Factory/FinalFactory` ([ci-metrics.md](ci-metrics.md)). Retention: steps 60 d, jobs 180 d, runs/PRs/markers/history 365 d.
+- `ci_runs`, `ci_jobs`, `ci_steps`, `ci_prs`, `ci_markers`, `ci_metric_history` (w10240): automated CI run/job/step/PR telemetry, trend markers, and daily active-metric snapshots for `Final-Factory/ffu` and `Final-Factory/FinalFactory` ([ci-metrics.md](ci-metrics.md)). `ci_runs.compile_error` is a red main run's compile error from its logs and `ci_prs.blames` the pull requests a fix names as the cause (JSON), both for `ci_breaks` (w10304). Retention: steps 60 d, jobs 180 d, runs/PRs/markers/history 365 d.
 
 ## Querying
 

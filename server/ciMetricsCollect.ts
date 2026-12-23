@@ -3,6 +3,7 @@
 // Final-Factory/FinalFactory into the existing test-history.db (tables ci_runs, ci_jobs, ci_steps, ci_prs).
 // Plain code, no model turns, off-loop writes through testHistoryWriter.ts, conditional ETag reads via ghGet,
 // and day-sliced backfill (avoiding GitHub's 1,000-result pagination cap on actions/runs).
+import { blamesOf, compileErrorIn } from './breakEvidence.ts';
 import type { Config } from './config.ts';
 import type { Identity } from './identity.ts';
 import type { RunOptions, RunResult } from './proc.ts';
@@ -41,6 +42,10 @@ const BACKFILL_MAX_DAYS = 90;
 const BACKFILL_DEFAULT_DAYS = 30;
 const PR_BACKFILL_PAGES_PER_LOOK = 2;
 const HARD_LOW_REMAINING = 150;
+/** Red main runs whose job logs one look reads for a compile error, one log after another (w10304). */
+const COMPILE_READS_PER_LOOK = 6;
+const COMPILE_READ_DAYS = 14;
+const COMPILE_READ_TRIES = 3;
 
 /** Choose how many backfill runs to fetch per repo in one look based on remaining GitHub REST budget. */
 export function backfillBudgetFor(remaining: number | undefined): number {
@@ -286,6 +291,8 @@ export interface CiMetricsGh {
   prs(repo: string, page: number): Promise<CiPrRecord[]>;
   /** Fetch a single pull request by number (for on-demand merge-time refresh). */
   pr?(repo: string, pr: number): Promise<CiPrRecord | undefined>;
+  /** One job's log text; undefined when GitHub no longer has it. */
+  jobLog?(repo: string, jobId: number): Promise<string | undefined>;
 }
 
 const said = (r: RunResult) => (r.stderr || r.stdout || `exit ${r.code}`).trim().split('\n')[0]!.slice(0, 200);
@@ -384,6 +391,7 @@ export function parseGhPrs(repo: string, body: unknown): CiPrRecord[] {
       mergedAt,
       closedAt: str(p.closed_at),
       updatedAt: str(p.updated_at) ?? str(p.created_at) ?? new Date().toISOString(),
+      blames: JSON.stringify(blamesOf(title, bodyText, branch)),
     });
   }
   return out;
@@ -419,6 +427,17 @@ export function ghCiMetrics(runnerFor: (what: string) => Runner, who?: () => str
       const q = `repos/${repo}/pulls/${pr}`;
       return parseGhPrs(repo, [await get(`PR #${pr} of ${repo}`, q)])[0];
     },
+    jobLog: async (repo, jobId) => {
+      const run = runnerFor(`the log of job ${jobId} of ${repo}`);
+      const logs = `repos/${repo}/actions/jobs/${jobId}/logs`;
+      const opts: RunOptions = { timeoutMs: 120_000, env: { ...process.env, GH_PROMPT_DISABLED: '1' } };
+      // gh 2.102 refuses a log with terminal colours unless asked; an older gh knows no such flag (masterBatch.ts jobLogById).
+      let r = await run('gh', ['api', '--allow-escape-sequences', logs], opts);
+      if (r.code !== 0 && /unknown flag/i.test(r.stderr)) r = await run('gh', ['api', logs], opts);
+      if (r.code === 0) return r.stdout;
+      if (/\b(?:404|410)\b|BlobNotFound|Not Found/i.test(r.stderr)) return undefined;
+      throw new Error(`gh api ${logs}: ${said(r)}`);
+    },
   };
 }
 
@@ -448,6 +467,8 @@ export class CiMetricsCollector {
   private closed = false;
   private busy = false;
   private lastError = '';
+  /** Failed reads of a red main run's logs, by repo#run#attempt. */
+  private readonly logTries = new Map<string, number>();
   private readonly d: CiMetricsCollectorDeps;
   private readonly gh: CiMetricsGh;
 
@@ -559,6 +580,13 @@ export class CiMetricsCollector {
     const enrichedLivePrs = this.enrichPrRequests(repo, livePrs);
     if (enrichedLivePrs.length) prsRecorded += await h.addCiPrsApart(enrichedLivePrs);
 
+    // w10304: pull requests recorded before `blames` was kept are read once more.
+    if (allowBackfill && !h.meta(`ci_metrics_pr_blames:${repo}`)) {
+      await h.idle();
+      h.setMeta(`ci_metrics_pr_backfill_done:${repo}`, '');
+      h.setMeta(`ci_metrics_pr_backfill_page:${repo}`, '2');
+      h.setMeta(`ci_metrics_pr_blames:${repo}`, new Date(now).toISOString());
+    }
     if (allowBackfill && !h.meta(`ci_metrics_pr_backfill_done:${repo}`)) {
       let prPage = Number(h.meta(`ci_metrics_pr_backfill_page:${repo}`) ?? '2') || 2;
       for (let i = 0; i < PR_BACKFILL_PAGES_PER_LOOK; i++) {
@@ -660,9 +688,39 @@ export class CiMetricsCollector {
       }
     }
 
-    if (!built.length) return { runs: 0, jobs: 0, steps: 0, prs: prsRecorded };
-    const written = await h.addCiRunsApart(built);
+    const written = built.length ? await h.addCiRunsApart(built) : { runs: 0, jobs: 0, steps: 0 };
+    await this.readCompileErrors(repo, now, who);
     return { ...written, prs: prsRecorded };
+  }
+
+  /**
+   * w10304: whether a red main batch failed to compile is only in its jobs' logs (ffu builds inside its test steps), so each
+   * is read once, one at a time. A log that cannot be read is tried again on later looks, then counted as saying nothing.
+   */
+  private async readCompileErrors(repo: string, now: number, who: string | undefined) {
+    const jobLog = this.gh.jobLog?.bind(this.gh);
+    if (!jobLog) return;
+    const h = this.d.history;
+    const since = new Date(now - COMPILE_READ_DAYS * DAY_MS).toISOString();
+    for (const run of h.unreadRedMainRuns(repo, since, COMPILE_READS_PER_LOOK)) {
+      const b = budgetOf(who, (this.d.now ?? Date.now)());
+      if (this.closed || (b && b.remaining < GH_LOW_REMAINING)) return;
+      const key = `${repo}#${run.runId}#${run.attempt}`;
+      let error: string | null = null;
+      try {
+        for (const id of run.jobs) {
+          error = compileErrorIn((await jobLog(repo, id)) ?? '');
+          if (error) break;
+        }
+      } catch (e) {
+        const tries = (this.logTries.get(key) ?? 0) + 1;
+        this.logTries.set(key, tries);
+        if (tries < COMPILE_READ_TRIES) continue;
+        this.d.log?.(`ci metrics: gave up on the logs of run ${run.runId} of ${repo}: ${(e as Error).message}`);
+      }
+      this.logTries.delete(key);
+      await h.noteCompileErrorApart(repo, run.runId, run.attempt, error ?? '');
+    }
   }
 
   private enrichPrRequests(repo: string, prs: readonly CiPrRecord[]): CiPrRecord[] {
