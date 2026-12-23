@@ -17,9 +17,9 @@ const spend = {
   },
 } as unknown as Pick<SpendStore, 'request'>;
 
-async function withFixture(run: (h: TestHistory) => Promise<void>) {
+async function withFixture(run: (h: TestHistory) => Promise<void>, scale = 0.1) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-ci-speed-'));
-  const h = scoreboardFixture(dir, 0.1);
+  const h = scoreboardFixture(dir, scale);
   try {
     await run(h);
   } finally {
@@ -37,10 +37,10 @@ async function withFixture(run: (h: TestHistory) => Promise<void>) {
  * to move a figure sets these anew; one that means to make it faster must not.
  */
 const BEFORE = [
-  { repo: FFU_REPO, comparePr: undefined, sha: 'cad9d4e10a7ca469' },
-  { repo: FFU_REPO, comparePr: 100, sha: '76cd5aac8552897b' },
-  { repo: GAME_REPO, comparePr: undefined, sha: '470a865f65cd4349' },
-  { repo: GAME_REPO, comparePr: 30, sha: '8327ff4b1b245871' },
+  { repo: FFU_REPO, comparePr: undefined, sha: 'b371085d2888ad77' },
+  { repo: FFU_REPO, comparePr: 300, sha: 'ecfff8182c3287dc' },
+  { repo: GAME_REPO, comparePr: undefined, sha: '9fd2930833d52fb4' },
+  { repo: GAME_REPO, comparePr: 90, sha: 'bb2ffb7912edf377' },
 ];
 
 test('w10318: every figure of the scoreboard is what it was before its queries were made fast', () =>
@@ -51,7 +51,7 @@ test('w10318: every figure of the scoreboard is what it was before its queries w
       assert.ok(sb.trend.some((d) => d.breaks > 0) && sb.prev7d.mergedPrs > 0, `${repo}: the fixture must have breaks and merges to compare`);
       assert.equal(createHash('sha256').update(JSON.stringify(sb)).digest('hex').slice(0, 16), sha, `${repo} comparePr ${comparePr}`);
     }
-  }));
+  }, 0.3));
 
 // By plan, not by the clock: CI runs no timing tests (w1173), and a plan is the same on every machine.
 test('w10318: no scoreboard query reads a whole table, or a repository\'s every job or step', () =>
@@ -74,12 +74,12 @@ test('w10318: no scoreboard query reads a whole table, or a repository\'s every 
 test('w10318: a reader answers many reads, passes on an error, and refuses once it is closed', () =>
   withFixture(async (h) => {
     const reader = h.reader();
-    const [one, bad, two] = await Promise.allSettled([reader.read('SELECT ? AS n', 1), reader.read('SELECT nothing'), reader.read('SELECT ? AS n', 2)]);
+    const [one, bad, two] = await Promise.allSettled([reader.read('SELECT ? AS n', 1), reader.read('SELECT missing'), reader.read('SELECT ? AS n', 2)]);
     assert.deepEqual([one, two].map((r) => r.status === 'fulfilled' && r.value[0]!.n), [1, 2]);
     assert.match(String(bad.status === 'rejected' && bad.reason), /no such column/);
     const cut = reader.read('SELECT 3');
     reader.close();
     await assert.rejects(cut, /closed/);
     await assert.rejects(reader.read('SELECT 4'), /closed/);
-    await assert.rejects(h.reader(1).read('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT max(i) FROM n'), /stopped after/);
+    await assert.rejects(h.reader(1).read('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000000) SELECT max(i) FROM n'), /stopped after/);
   }));
