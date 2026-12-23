@@ -232,6 +232,18 @@ export interface InstallLeftoverSettings {
   ffuNestedTargetMode: 'off' | 'warn' | 'on';
   /** How long nothing may have written a nested target: longer than the head build a check script runs between its base build and its use. */
   ffuNestedSettleMinutes: number;
+  /**
+   * w10361: individual entries inside an FFU runner's `_work/_temp/` that predate the current job (with a safety margin) and
+   * that no running process uses go even while Runner.Worker runs a job. 'off': disabled (daemon.json `runnerTempMode`).
+   * 'warn': listed only (default for warn-first rollout). 'on': removed.
+   */
+  runnerTempMode: 'off' | 'warn' | 'on';
+  /**
+   * w10361: replaced tool copies (`<root>/tools/<tool>.old-<ts>` with the live `<tool>` beside it, and `<root>/cache/uv-old-<ts>`)
+   * at least an hour old once nothing runs from them. 'off': disabled (daemon.json `oldToolsMode`).
+   * 'warn': listed only (default for warn-first rollout). 'on': removed.
+   */
+  oldToolsMode: 'off' | 'warn' | 'on';
   /** Stale ParrelSync clones (`<slot>_clone_<N>`) untouched this many days with no running editor go (w9542/w9544). */
   parrelSyncCloneDays: number;
   /** Stray sibling cargo targets inside an ffu slot (`slot<N>/<name>` with CACHEDIR.TAG, not `target/`) untouched this many hours go (w9542/w9544). */
@@ -281,6 +293,8 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   deadLeftoversMode: 'on',
   ffuNestedTargetMode: 'warn',
   ffuNestedSettleMinutes: 60,
+  runnerTempMode: 'warn',
+  oldToolsMode: 'warn',
   parrelSyncCloneDays: 7,
   strayTargetHours: 24,
   cicdBuildDays: 7,
@@ -294,7 +308,7 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown; runnerTempMode?: unknown; oldToolsMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
@@ -306,7 +320,26 @@ export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSw
     ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
     // On unless daemon.json says otherwise (m5's warn pass of 2026-12-23 12:16Z listed eight, 12.7 GB, none written since); a mistyped value lists only.
     ffuNestedTargetMode: cfg.ffuNestedTargetMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : 'warn',
+    // w10361: warn-first until measured clean on LothDesktop; a mistyped value lists only.
+    runnerTempMode: cfg.runnerTempMode === undefined ? 'warn' : ['off', 'warn', 'on'].includes(cfg.runnerTempMode as string) ? cfg.runnerTempMode : 'warn',
+    oldToolsMode: cfg.oldToolsMode === undefined ? 'warn' : ['off', 'warn', 'on'].includes(cfg.oldToolsMode as string) ? cfg.oldToolsMode : 'warn',
   });
+}
+
+/** The daemon's start line for runnerTempMode (w10361), so a person sees a daemon.json switch took. */
+export function runnerTempModeLine(cfg: { runnerTempMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+  const v = cfg.runnerTempMode;
+  const mode = runnerFirstSettings(cfg, platform).runnerTempMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json runnerTempMode)' : ` (daemon.json runnerTempMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `FFU runners' old _work/_temp entries predating the current job: ${mode}${said} (w10361)`;
+}
+
+/** The daemon's start line for oldToolsMode (w10361), so a person sees a daemon.json switch took. */
+export function oldToolsModeLine(cfg: { oldToolsMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+  const v = cfg.oldToolsMode;
+  const mode = runnerFirstSettings(cfg, platform).oldToolsMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json oldToolsMode)' : ` (daemon.json oldToolsMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `replaced tool copies (tools/*.old-*, cache/uv-old-*) once idle: ${mode}${said} (w10361)`;
 }
 
 /** The daemon's start line for ffuNestedTargetMode (w10356), so a person sees a daemon.json switch took. */
@@ -369,7 +402,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode' | 'ffuNestedTargetMode' | 'ffuFloorMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode' | 'ffuNestedTargetMode' | 'ffuFloorMode' | 'runnerTempMode' | 'oldToolsMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -402,6 +435,8 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     ffuFloorMode: r.ffuFloorMode === 'off' || r.ffuFloorMode === 'warn' || r.ffuFloorMode === 'on' ? r.ffuFloorMode : d.ffuFloorMode,
     ffuNestedTargetMode: r.ffuNestedTargetMode === 'off' || r.ffuNestedTargetMode === 'warn' || r.ffuNestedTargetMode === 'on' ? r.ffuNestedTargetMode : d.ffuNestedTargetMode,
     ffuNestedSettleMinutes: n('ffuNestedSettleMinutes', 15, 7 * 24 * 60),
+    runnerTempMode: r.runnerTempMode === 'off' || r.runnerTempMode === 'warn' || r.runnerTempMode === 'on' ? r.runnerTempMode : d.runnerTempMode,
+    oldToolsMode: r.oldToolsMode === 'off' || r.oldToolsMode === 'warn' || r.oldToolsMode === 'on' ? r.oldToolsMode : d.oldToolsMode,
     deadLeftoversMode: r.deadLeftoversMode === 'off' || r.deadLeftoversMode === 'warn' || r.deadLeftoversMode === 'on' ? r.deadLeftoversMode : d.deadLeftoversMode,
     parrelSyncCloneDays: n('parrelSyncCloneDays', 1, 365),
     strayTargetHours: n('strayTargetHours', 1, 24 * 365),
@@ -429,10 +464,24 @@ export function isParrelSyncClone(dir: string): boolean {
 /** Reserved direct children of an ffu slot (`ffu-sandboxes/slot<N>/*`) that are never treated as a stray sibling cargo target. */
 export const FFU_SLOT_RESERVED_CHILDREN = new Set(['target', 'ffu', 'cargo', 'sccache-tmp', 'holder']);
 
+/** w10361: a slot target already renamed aside for deletion by `setTargetAside` (`machine/ffuSlots.ts`, GONE_TARGET_PREFIX). */
+export const GONE_SLOT_TARGET = /^target\.gone-\d+$/i;
+
+/** w10361: true when `dir` is a non-link `target.gone-<ms>` folder inside an ffu slot (with or without CACHEDIR.TAG). */
+export function isGoneSlotTarget(dir: string): boolean {
+  if (!GONE_SLOT_TARGET.test(path.basename(dir))) return false;
+  try {
+    if (isLink(dir)) return false;
+    return fs.lstatSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** w9542/w9544: a sibling cargo target inside an ffu slot (`slot<N>/<name>`, e.g. `target-mine`), verified by CACHEDIR.TAG. */
 export function isStraySlotCargoTarget(dir: string): boolean {
   const name = path.basename(dir).toLowerCase();
-  if (FFU_SLOT_RESERVED_CHILDREN.has(name)) return false;
+  if (FFU_SLOT_RESERVED_CHILDREN.has(name) || GONE_SLOT_TARGET.test(name)) return false;
   try {
     if (isLink(dir)) return false;
   } catch {
@@ -440,6 +489,19 @@ export function isStraySlotCargoTarget(dir: string): boolean {
   }
   return isCargoTarget(dir);
 }
+
+/** w10361: replaced tool copies in `<root>/tools/` (agentGit, agentNode, agentPython, agentRust, agentSccache, agentUvGh). */
+export const OLD_TOOL_COPY = /^(git|node|python|rust|sccache|uv|gh|agy|shellcheck|gitleaks)\.old-(\d+)$/i;
+/** w10361: replaced uv cache copy in `<root>/cache/` (machine/sharedCaches.ts UV_OLD_NAME). */
+export const OLD_CACHE_COPY = /^uv-old-(\d+)$/i;
+/** w10361: minimum age (by timestamp in the folder name) before a replaced tool copy may be removed (matches LEFTOVER_MS in agent*.ts). */
+export const OLD_TOOL_MIN_AGE_MS = 60 * 60_000;
+/** w10361: safety margin before the current CI job's start time when pruning old `_work/_temp/*` entries on a busy runner. */
+export const RUNNER_TEMP_JOB_MARGIN_MS = 15 * 60_000;
+/** w10361: minimum untouched age for `_work/_temp/*` entries on a normal pass (low pass uses lowCacheSettleMinutes). */
+export const RUNNER_TEMP_IDLE_AGE_MS = 60 * 60_000;
+/** Runner internal `_work/_temp` folders skipped while a job is running. */
+export const RUNNER_TEMP_INTERNAL = /^_(github|runner)_/i;
 
 /**
  * The limits when a sandbox is released (w913): its last worker is gone and its editor is down, so what that worker built is
@@ -521,12 +583,67 @@ export function runnerJobWhy(runner: string, procs: ProcLite[] | undefined, now:
 }
 
 /**
+ * w10361: the newest write time an entry inside `<runner>/_work/_temp/` may have to be pruned safely. When the runner is
+ * busy, entries must predate the current job's start time (from the listener _diag log) minus RUNNER_TEMP_JOB_MARGIN_MS; if
+ * the job start time cannot be read while busy, `skip` is returned so nothing in `_temp` is touched.
+ */
+export function runnerTempCutoff(
+  runner: string,
+  procs: ProcLite[] | undefined,
+  now: number,
+  minAgeMs: number,
+  readLog: (runner: string) => string | undefined = readListenerLog,
+): { cutoff: number; busy: boolean; jobStart?: number } | { skip: string } {
+  if (!procs) return { skip: 'the process list could not be read, so a running job cannot be ruled out' };
+  const busy = runnerJobWhy(runner, procs, now, readLog);
+  if (!busy) return { cutoff: now - minAgeMs, busy: false };
+  const log = listenerLog(readLog(runner));
+  if (log.state !== 'job' || log.at === undefined) {
+    return { skip: `${busy}, and the current job start time could not be read from the runner listener log` };
+  }
+  return { cutoff: Math.min(log.at - RUNNER_TEMP_JOB_MARGIN_MS, now - minAgeMs), busy: true, jobStart: log.at };
+}
+
+/**
+ * w10361: newest write or metadata change of a `_work/_temp/*` entry. Includes top-level `ctimeMs` (when not in the future
+ * relative to `now`) so an archive extracted during the current job with preserved old mtimes is never pruned.
+ */
+async function runnerTempActivity(p: string, now: number): Promise<number> {
+  const newest = await newestTopWrite(p);
+  if (!newest) return 0;
+  const st = await fs.promises.lstat(p).catch(() => undefined);
+  const ctime = st && st.ctimeMs <= now + 60_000 ? st.ctimeMs : 0;
+  return Math.max(newest, ctime);
+}
+
+/**
  * The re-check for runCleanup (w5502): for an ffu-runner-work item (and since w6291 an ffu-runner-target one, a sweep of its
  * cargo target or the whole target), runnerJobWhy again with a fresh process list right before the rename, since a job may have
- * been handed out after the plan. Any other item passes. An unreadable list keeps the item.
+ * been handed out after the plan. For ffu-runner-temp (w10361), re-checks that the entry still predates the current job and
+ * that nothing uses it. Any other item passes. An unreadable list keeps the item.
  */
-export function runnerBusyNow(procs: () => Promise<ProcLite[] | undefined>, now: () => number = Date.now, readLog?: (runner: string) => string | undefined): (it: { rule: string; runner?: string }) => Promise<string | undefined> {
+export function runnerBusyNow(
+  procs: () => Promise<ProcLite[] | undefined>,
+  now: () => number = Date.now,
+  readLog?: (runner: string) => string | undefined,
+  places: () => Promise<ProcPlace[] | undefined> = () => procPlaces(),
+  settleMs = INSTALL_LEFTOVER_DEFAULTS.lowCacheSettleMinutes * 60_000,
+): (it: { rule: string; path?: string; movedTo?: string; runner?: string }) => Promise<string | undefined> {
   return async (it) => {
+    if (it.rule === 'ffu-runner-temp' && it.runner && it.path) {
+      const t = now();
+      if (RUNNER_TEMP_INTERNAL.test(path.basename(it.path))) return 'since the plan: runner internal _temp folder is never pruned by ffu-runner-temp';
+      const pList = await procs().catch(() => undefined);
+      const cut = runnerTempCutoff(it.runner, pList, t, settleMs, readLog);
+      if ('skip' in cut) return `since the plan: ${cut.skip}`;
+      const where = await places().catch(() => undefined);
+      const runs = (await runsFromDir(it.path, it.path, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
+      if (runs) return `since the plan: ${runs}`;
+      const newest = await runnerTempActivity(it.movedTo ?? it.path, t);
+      if (!newest) return 'since the plan: its last write could not be read';
+      if (newest > cut.cutoff) return `since the plan: written ${agoText(t - newest)} ago, no longer predating the current job or settle time`;
+      return undefined;
+    }
     if ((it.rule !== 'ffu-runner-work' && it.rule !== 'ffu-runner-target') || !it.runner) return undefined;
     const why = runnerJobWhy(it.runner, await procs(), now(), readLog);
     return why ? `a job may have started on the FFU runner since the plan: ${why}` : undefined;
@@ -617,6 +734,24 @@ export function ffuSlotBusyNow(
           if (runners.length || (await cargoTargetBusy(it.path, slot, pList, Infinity, now(), runners))) return 'since the plan: a cargo build is running in the stray target';
         }
       }
+    }
+    // w10361: target.gone-* is judged by processes using that folder itself, never by processes using the live slot/target.
+    if (it.rule === 'ffu-slot-gone-target') {
+      const where = await places().catch(() => undefined);
+      const pList = await freshProcs().catch(() => undefined);
+      const why = (await runsFromDir(it.path, it.path, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
+      if (why) return `since the plan: ${why}`;
+      const newest = await newestTopWrite(it.movedTo ?? it.path);
+      if (newest > now() - INSTALL_LEFTOVER_DEFAULTS.lowCacheSettleMinutes * 60_000) return `since the plan: written ${agoText(now() - newest)} ago, within the settle time`;
+      return undefined;
+    }
+    // w10361: replaced tool copy (tools/*.old-*, cache/uv-old-*) checked again right before removal.
+    if (it.rule === 'old-tool-copy') {
+      const where = await places().catch(() => undefined);
+      const pList = await freshProcs().catch(() => undefined);
+      const why = (await runsFromDir(it.path, it.path, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
+      if (why) return `since the plan: ${why}`;
+      return undefined;
     }
     if (it.rule === 'parrelsync-clone') {
       const cloneRoot = path.basename(it.path).toLowerCase() === 'library' ? path.dirname(it.path) : it.path;
@@ -1443,7 +1578,7 @@ export function runnerTargetLinksNow(root: string | undefined): (it: { rule: str
     // w8623 (review of the ffuFirstSweepMode enforce): an ffu slot's target too. Node's lstat calls a junction a folder on
     // Windows and ReFS (diskUsageWalk.ts), so a recursive removal could follow one out of the install folder (LothDesktop's V:
     // to C:); the slot sweeps run on every pass once ffuFirstSweepMode is on.
-    if (it.rule !== 'ffu-runner-target' && it.rule !== 'ffu-slot-target' && it.rule !== 'ffu-slot-stray-target' && it.rule !== 'ffu-slot-nested-target' && it.rule !== 'parrelsync-clone' && it.rule !== 'sandbox-cicd-builds') return undefined;
+    if (it.rule !== 'ffu-runner-target' && it.rule !== 'ffu-runner-temp' && it.rule !== 'ffu-slot-target' && it.rule !== 'ffu-slot-stray-target' && it.rule !== 'ffu-slot-gone-target' && it.rule !== 'ffu-slot-nested-target' && it.rule !== 'old-tool-copy' && it.rule !== 'parrelsync-clone' && it.rule !== 'sandbox-cicd-builds') return undefined;
     if (!root) return 'no install folder to check the target against';
     let rr: string;
     try {
@@ -2065,6 +2200,26 @@ export async function planInstallLeftovers(o: {
       // The first step takes the slots' own targets only: a stray ffu/target or sibling target-* may be in a held slot (review of #1358).
       if (!firstOnly) {
         await strayInTreeTarget(slot, e.name);
+        // w10361: target.gone-* folders (already renamed aside for deletion by setTargetAside) are judged by processes
+        // using that target.gone-* folder itself, never by processes using the live slot or slot/target.
+        for (const ch of await children(slot)) {
+          if (!ch.isDirectory() || ch.isSymbolicLink()) continue;
+          const gone = path.join(slot, ch.name);
+          if (items.has(gone) || !isGoneSlotTarget(gone)) continue;
+          const eps = await expandedProcs();
+          if (neverDelete(gone, o.guard)) continue;
+          if (await runsFromDir(gone, gone, eps, await places())) continue;
+          if (await linkOnPath(root, gone, true)) continue;
+          const newest = await newestTopWrite(gone);
+          if (!newest || newest > now - settleMs) continue;
+          const bytes = await sizeOf(gone);
+          items.set(gone, {
+            path: gone,
+            rule: 'ffu-slot-gone-target',
+            why: `a renamed-for-deletion target inside ffu ${e.name} (${ch.name}, ${(bytes / GB).toFixed(1)} GB); no process uses ${ch.name} itself and nothing written for ${agoText(now - newest)} (w10361)`,
+            base: slot,
+          });
+        }
         // w9542/w9544: stray sibling cargo targets inside an ffu slot (e.g. slot4/target-mine with CACHEDIR.TAG).
         if (s.deadLeftoversMode !== 'off') {
           for (const ch of await children(slot)) {
@@ -2351,6 +2506,33 @@ export async function planInstallLeftovers(o: {
     }
   };
   /**
+   * w10361: individual entries inside `<runner>/_work/_temp/` that predate the current job (with a safety margin) and that
+   * nothing uses, even while Runner.Worker runs a job. Controlled by `runnerTempMode` ('off' | 'warn' | 'on').
+   */
+  const runnerTempEntries = async (runner: string, name: string, work: string) => {
+    if (s.runnerTempMode === 'off') return;
+    const tempDir = path.join(work, '_temp');
+    if (items.has(tempDir) || !fs.existsSync(tempDir) || isLink(tempDir)) return;
+    const minAge = o.low ? settleMs : RUNNER_TEMP_IDLE_AGE_MS;
+    const cut = runnerTempCutoff(runner, o.procs, now, minAge, o.runnerLog);
+    if ('skip' in cut) return;
+    const eps = await expandedProcs();
+    const where = await places();
+    for (const e of await children(tempDir)) {
+      if (e.isSymbolicLink() || RUNNER_TEMP_INTERNAL.test(e.name)) continue;
+      const p = path.join(tempDir, e.name);
+      if (items.has(p) || isLink(p) || neverDelete(p, relaxed(runner))) continue;
+      if (await runsFromDir(p, p, eps, where)) continue;
+      if (await linkOnPath(root, p, e.isDirectory())) continue;
+      const newest = await runnerTempActivity(p, now);
+      if (!newest || newest > cut.cutoff) continue;
+      const why = `old FFU runner ${name} _work/_temp entry (${e.name}), untouched for ${agoText(now - newest)}${cut.busy && cut.jobStart !== undefined ? ` (predates current job started ${new Date(cut.jobStart).toISOString()})` : ', no job running'}, and no process uses it (w10361)`;
+      if (s.runnerTempMode === 'warn') listed.set(p, `warn-only (runnerTempMode warn, w10361): would take ${why}`);
+      else items.set(p, { path: p, rule: 'ffu-runner-temp', why, base: runner, runner });
+    }
+  };
+
+  /**
    * The FFU runners' job folders (rule ffu-runner-work) and their cargo targets (ffu-runner-target): outside a low pass by
    * runnerTargetMode, in a low pass that is not critical by runnerLowMode 'prune' (w8507: stale units, not the job folder).
    * firstStep (w6524): the low first step's run, by runnerFirstMode ('warn' lists, 'on' takes).
@@ -2365,7 +2547,10 @@ export async function planInstallLeftovers(o: {
       if (!entries.length) continue;
       const busy = runnerJobWhy(runner, o.procs, now, o.runnerLog);
       if (busy) {
-        if (!firstStep) await keptBig(work, `an FFU runner's job folders kept: ${busy}`);
+        if (!firstStep) {
+          await keptBig(work, `an FFU runner's job folders kept: ${busy}`);
+          await runnerTempEntries(runner, r.name, work);
+        }
         continue;
       }
       // w8507: whole after the settle time only below the critical line (or runnerLowMode 'whole'); else as when not low.
@@ -2383,6 +2568,7 @@ export async function planInstallLeftovers(o: {
           }
         } else await take(p, runner, 'ffu-runner-work', why, age, true);
       }
+      if (!firstStep) await runnerTempEntries(runner, r.name, work);
       // A critical low pass (or runnerLowMode 'whole') keeps the rule before w8507: the whole job folder goes after the settle
       // time, target and all. A low pass that is not critical prunes the targets' stale units (w8507).
       if (prune) await runnerTargets(runner, r.name, work, entries, true, firstStep && s.runnerFirstMode === 'warn');
@@ -2586,6 +2772,40 @@ export async function planInstallLeftovers(o: {
   if (warnDirty && o.runnerWarnFile) {
     for (const t of Object.keys(runnerWarn)) if (!fs.existsSync(t)) delete runnerWarn[t]; // a target a job folder's removal took
     writeRunnerWarn(o.runnerWarnFile, runnerWarn);
+  }
+
+  // ---- w10361: replaced tool copies (`<root>/tools/<tool>.old-<ts>` and `<root>/cache/uv-old-<ts>`) once at least an
+  // hour old by the timestamp in their name, with the live tool beside them (for tools/), and nothing running from them.
+  if (s.oldToolsMode !== 'off') {
+    const eps = await expandedProcs();
+    const where = await places();
+    const checkOldCopy = async (parent: string, name: string, ts: number, label: string) => {
+      if (Math.abs(now - ts) < OLD_TOOL_MIN_AGE_MS) return;
+      const p = path.join(parent, name);
+      if (items.has(p) || isLink(p) || neverDelete(p, relaxed(parent))) return;
+      if (await runsFromDir(p, p, eps, where)) return;
+      if (await linkOnPath(root, p, true)) return;
+      const newest = await newestTopWrite(p);
+      if (!newest || newest > now - settleMs) return;
+      const why = `replaced ${label} (${name}), put aside ${agoText(Math.abs(now - ts))} ago and nothing runs from it (w10361)`;
+      if (s.oldToolsMode === 'warn') listed.set(p, `warn-only (oldToolsMode warn, w10361): would take ${why}`);
+      else items.set(p, { path: p, rule: 'old-tool-copy', why, base: parent });
+    };
+    const toolsDir = path.join(root, 'tools');
+    for (const e of await children(toolsDir)) {
+      if (!e.isDirectory() || e.isSymbolicLink()) continue;
+      const m = OLD_TOOL_COPY.exec(e.name);
+      if (!m) continue;
+      if (!fs.existsSync(path.join(toolsDir, m[1]!))) continue; // keep if live replacement is missing
+      await checkOldCopy(toolsDir, e.name, Number(m[2]), `tool copy tools/${m[1]}`);
+    }
+    const cacheDir = path.join(root, 'cache');
+    for (const e of await children(cacheDir)) {
+      if (!e.isDirectory() || e.isSymbolicLink()) continue;
+      const m = OLD_CACHE_COPY.exec(e.name);
+      if (!m) continue;
+      await checkOldCopy(cacheDir, e.name, Number(m[1]), 'uv cache copy cache/uv');
+    }
   }
 
   await ffuSlotTargets();

@@ -134,7 +134,7 @@ import { cargoFloorGB } from '../shared/capacity.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
-import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, newestTopWrite, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, newestTopWrite, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
@@ -569,6 +569,10 @@ export interface DaemonConfig {
   deadLeftoversMode?: 'off' | 'warn' | 'on';
   /** w10356: unused nested targets of busy ffu slots on a low pass (server/installLeftovers.ts, ffuNestedTargetMode). */
   ffuNestedTargetMode?: 'off' | 'warn' | 'on';
+  /** w10361: old entries inside FFU runners' `_work/_temp/` predating the current job (runnerTempMode). */
+  runnerTempMode?: 'off' | 'warn' | 'on';
+  /** w10361: replaced tool copies (`tools/*.old-*`, `cache/uv-old-*`) once idle (oldToolsMode). */
+  oldToolsMode?: 'off' | 'warn' | 'on';
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -1851,6 +1855,8 @@ export class Daemon {
     log(runnerTargetModeLine(cfg));
     log(deadLeftoversModeLine(cfg));
     log(ffuNestedTargetModeLine(cfg)); // w10356
+    log(runnerTempModeLine(cfg)); // w10361
+    log(oldToolsModeLine(cfg)); // w10361
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
@@ -2865,7 +2871,7 @@ export class Daemon {
       const v = await volumeStat(this.sandboxRoot() ?? HOME).catch(() => undefined);
       return v && v.free < passLineBytes({ softFreeGB: this.cleanupSettings.softFreeGB, ...this.ffuRoom() }, v.total);
     };
-    return anyBusyNow(sceneArchiveBusyNow(short), runnerBusyNow(() => this.procs()), runnerTargetLinksNow(this.cfg.root), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
+    return anyBusyNow(sceneArchiveBusyNow(short), runnerBusyNow(() => (this.freshProcs ?? this.procs)().catch(() => undefined), Date.now, undefined, () => procPlaces()), runnerTargetLinksNow(this.cfg.root), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
   }
 
   /** The free space of the sandbox drive, by the same volume the portal's placement judges (the pool's disk check). */

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isLink, removeLink } from './fsLink.ts';
 
 /**
  * Remove-by-rename (w5268). Clean-up renames a folder to `<name>.ffclean-<ms>` before it deletes it, so an entry with a file
@@ -69,15 +70,65 @@ export async function makeTreeWritable(root: string): Promise<number> {
 }
 
 /**
+ * w10361: remove any symbolic links or Windows junctions inside `root` without following them. On Windows ReFS Dev Drives
+ * (Node 24), a dangling `\??\Global\...` junction returns ENOENT to lstat while readdir still lists it (fsLink.ts, w7023),
+ * so fs.rm skips it and fails on the parent with EPERM/ENOTEMPTY. Walking with Dirents and removing links via removeLink
+ * (rmdir for junctions) clears them without ever touching a live target.
+ */
+export async function removeLinksInTree(root: string): Promise<number> {
+  if (isLink(root)) {
+    try {
+      removeLink(root);
+      return 1;
+    } catch {
+      return 0;
+    }
+  }
+  let removed = 0;
+  const stack = [root];
+  while (stack.length) {
+    const d = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(d, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      const child = path.join(d, e.name);
+      if (e.isSymbolicLink() || (!e.isFile() && isLink(child))) {
+        try {
+          removeLink(child);
+          removed++;
+        } catch {
+          // leave for the caller's retry or error
+        }
+        continue;
+      }
+      if (e.isDirectory()) stack.push(child);
+    }
+  }
+  return removed;
+}
+
+/**
  * fs.rm of a whole tree; one refused for permissions (EACCES, EPERM) off Windows gets its folders made writable
- * (makeTreeWritable) and is tried once more (w9768). Any other error, or the second refusal, is thrown.
+ * (makeTreeWritable) and is tried once more (w9768). On Windows, EPERM/EACCES/ENOTEMPTY clears any dangling/Global
+ * junctions inside via removeLinksInTree (never following them) and retries once (w10361). Any other error, or the
+ * second refusal, is thrown.
  */
 export async function removeTree(p: string, platform: NodeJS.Platform = process.platform): Promise<void> {
   try {
     await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    if (platform === 'win32' || (code !== 'EACCES' && code !== 'EPERM')) throw e;
+    if (platform === 'win32') {
+      if (code !== 'EACCES' && code !== 'EPERM' && code !== 'ENOTEMPTY') throw e;
+      if (!(await removeLinksInTree(p))) throw e;
+      await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
+      return;
+    }
+    if (code !== 'EACCES' && code !== 'EPERM') throw e;
     if (!(await makeTreeWritable(p))) throw e;
     await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
   }

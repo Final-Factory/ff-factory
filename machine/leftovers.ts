@@ -65,6 +65,7 @@ import { inspectProcs, type ProcFacts } from './unityReaper.ts';
 import { askDaemon, orDaemon, procsMailbox, type ProcsAsk, type ProcsWho } from './procsBroker.ts';
 import { ShellGroupTracker, readShellGroups, shellGroupsDir, withShellGroups, type KnownSessionHost, type ShellGroup } from './shellGroups.ts';
 import { isLink } from '../server/fsLink.ts';
+import { removeLinksInTree } from '../server/renameAway.ts';
 import { isMainModule } from './isMain.ts';
 
 const MIN = 60_000;
@@ -1785,9 +1786,19 @@ export async function removeFolders(
     }
     const freeBefore = apfs ? await volume(path.dirname(p)) : undefined;
     try {
-      fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 });
+      try {
+        fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 });
+      } catch (firstErr) {
+        const firstCode = (firstErr as NodeJS.ErrnoException).code;
+        if ((o.platform ?? process.platform) === 'win32' && (firstCode === 'EPERM' || firstCode === 'EACCES' || firstCode === 'ENOTEMPTY') && (await removeLinksInTree(p)) > 0) {
+          fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 });
+        } else {
+          throw firstErr;
+        }
+      }
     } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
+      const err = e as NodeJS.ErrnoException;
+      const code = err.code;
       // w5499: an FFU runner's folders carry Windows' Medium integrity label with no-write-up (icacls on BEAST's ffu-runners:
       // "Mandatory Label\Medium Mandatory Level:(OI)(CI)(NW)"), so a fenced worker at Low integrity gets EPERM on every file
       // in them, whether a job runs or not. The daemon runs at Medium: its rule ffu-runner-work takes the same folder on its
@@ -1798,7 +1809,11 @@ export async function removeFolders(
         no(a, `a fenced worker cannot delete an FFU runner's folders (${code}: they carry a Medium integrity label a Low integrity process cannot write); ${runnerWorkRoute()}`);
         continue;
       }
-      no(a, `the delete failed part-way (${code ?? (e as Error).message})${fs.existsSync(p) ? '; what is left stays: run it again, or report it' : ''}`);
+      const at = err.path && norm(err.path) !== norm(p) ? ` at ${err.path}` : '';
+      const winFence = (o.platform ?? process.platform) === 'win32' && (code === 'EPERM' || code === 'EACCES')
+        ? '; a file or subfolder inside may carry a Medium integrity label or open handle that a fenced worker cannot remove (the daemon runs outside the fence and removes it on its next clean-up pass, or mcp__machine__machine_cleanup on a disk clean-up request) (w10361)'
+        : '';
+      no(a, `the delete failed part-way (${code ?? (e as Error).message}${at})${winFence}${fs.existsSync(p) ? '; what is left stays: run it again, or report it' : ''}`);
       continue;
     }
     const freeAfter = freeBefore === undefined ? undefined : await volume(path.dirname(p));

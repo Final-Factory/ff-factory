@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { gitExecFile } from './safeGit.ts';
+import { isLink } from './fsLink.ts';
 import { freeableBytes, localWorkWhy, norm, unpushedWorkWhy, volumeStat, OUTSIDE_ROOT_WHY, within } from './cleanup.ts';
 import { requestIdsIn, CONTEXT_MAX_AGE_HOURS } from './staleOutput.ts';
 import type { SessionOwner } from './resumable.ts';
-import { finishedBulkIn, INSTALL_LEFTOVER_DEFAULTS, isCargoTarget, newestTopWrite, newestWrite, runnerJobWhy, runnerWorkRoute, RUNNER_KEPT, type ProcLite } from './installLeftovers.ts';
+import { finishedBulkIn, GONE_SLOT_TARGET, INSTALL_LEFTOVER_DEFAULTS, isCargoTarget, isGoneSlotTarget, newestTopWrite, newestWrite, OLD_CACHE_COPY, OLD_TOOL_COPY, OLD_TOOL_MIN_AGE_MS, RUNNER_KEPT, RUNNER_TEMP_IDLE_AGE_MS, RUNNER_TEMP_INTERNAL, runnerJobWhy, runnerTempCutoff, runnerWorkRoute, type ProcLite } from './installLeftovers.ts';
 import { idleJitEntries, LIBRARY_CACHES, projectOpen, staleCacheEntries, type StaleEntry } from './cacheTrim.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
@@ -420,6 +421,7 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
   const slot = path.join(base, id);
   const stray = rel[1] === 'ffu' && rel[2] === 'target';
   const top = rel[1] ? path.relative(slot, p).split(/[\\/]/)[0]! : undefined; // its own case: norm lowers it
+  if (top && GONE_SLOT_TARGET.test(top) && isGoneSlotTarget(path.join(slot, top))) return goneSlotTargetRow(p, id, slot, top, now, ctx);
   if (top && rel[1] !== 'target' && rel[1] !== 'ffu' && isCargoTarget(path.join(slot, top))) return otherSlotTargetRow(p, id, slot, top, now, ctx);
   if (rel[1] !== 'target' && !stray) return row('keep', `ffu ${id}'s checkout or own files: never deleted (it may hold a worker's work); only its target/, a stray ffu/target/ cargo made and another cargo target idle ${INSTALL_LEFTOVER_DEFAULTS.idleCacheHours} h are candidates`);
   const target = stray ? path.join(slot, 'ffu', 'target') : path.join(slot, 'target');
@@ -458,6 +460,33 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
   const held = holder ? `held by worker ${holder}, which neither runs nor has a request not closed` : 'released (ffu-slot list)';
   const inside = norm(p) === norm(target) ? '' : `inside ${what}: `;
   return row('delete', `${inside}${what}, a slot ${held}, no running process names the slot and nothing in it was written for ${settle} min; the next build in the slot rebuilds it (rule ffu-slot-target)`);
+}
+
+/**
+ * w10361: a slot target already renamed aside for deletion (`<slot>/target.gone-<ms>`, machine/ffuSlots.ts setTargetAside).
+ * Judged by processes using that `target.gone-*` folder itself (never processes using the live slot or `slot/target`),
+ * and waits only the settle time.
+ */
+async function goneSlotTargetRow(p: string, id: string, slot: string, name: string, now: number, ctx?: SlotContext): Promise<FolderRow> {
+  const dir = path.join(slot, name);
+  const what = `renamed-for-deletion target ${name}/ in ffu ${id}`;
+  const row = (verdict: FolderRow['verdict'], why: string): FolderRow => ({ path: p, kind: 'ffu-slot-target', verdict, why });
+  if (!ctx?.procs) return row('keep', `${what}: the running processes could not be read to see that nothing uses it`);
+  const user = ctx.procs.find((c) => mentions(c, dir));
+  if (user) return row('keep', `${what}: a running process names ${name} (${user.slice(0, 160)})`);
+  if (ctx.places) {
+    const pl = await ctx.places().catch(() => undefined);
+    if (!pl) return row('keep', `${what}: the processes' executables and working folders could not be read`);
+    const roots = [...new Set([dir, real(dir)])];
+    const hit = pl.find((x) => (x.exe && roots.some((r) => within(x.exe!, r))) || (x.cwd && roots.some((r) => within(x.cwd!, r))));
+    if (hit) return row('keep', `${what}: process ${hit.pid} runs from or works in ${name}`);
+  }
+  const settle = INSTALL_LEFTOVER_DEFAULTS.lowCacheSettleMinutes;
+  const last = await newestTopWrite(dir);
+  if (!last) return row('keep', `${what}: its write times could not be read`);
+  if (last > now - settle * 60_000) return row('keep', `${what}: written ${agoMin(now - last)} ago, within the ${settle} min settle time`);
+  const inside = norm(p) === norm(dir) ? '' : `inside ${what}: `;
+  return row('delete', `${inside}${what}: no running process uses ${name} itself and nothing in it was written for ${settle} min (w10361)`);
 }
 
 /**
@@ -734,6 +763,33 @@ export async function judgeRunnerWorkPath(p: string, f: CleanupFacts, now: numbe
   if (rel[1]?.toLowerCase() !== '_work' || rel.length < 3) return row('keep', `FFU runner ${name}'s own files (bin, _diag, its settings, the _work folder itself): only a job folder inside _work is a candidate`);
   if (RUNNER_KEPT.test(rel[2]!)) return row('keep', `FFU runner ${name}'s ${rel[2]} (its tool cache or action downloads): kept, as the daemon's rule ffu-runner-work keeps them`);
   const runner = path.join(base, name);
+  // w10361: an individual entry inside `_work/_temp/<entry>` can be judged even while Runner.Worker runs a job, as long as
+  // it predates the current job and nothing uses it. Kept as a daemon-owned rule while runnerTempMode is warn-first so
+  // `ff-leftovers remove` never bypasses daemon.json runnerTempMode ("warn"/"off").
+  if (rel[2]!.toLowerCase() === '_temp' && rel.length >= 4) {
+    const tempDir = path.join(runner, '_work', rel[2]!);
+    const tempEntry = path.join(tempDir, rel[3]!);
+    const what = `FFU runner ${name}'s _work/_temp entry (${rel[3]})`;
+    if (isLink(tempDir) || isLink(tempEntry)) return row('keep', `${what}: a link or junction is never removed`);
+    if (RUNNER_TEMP_INTERNAL.test(rel[3]!)) return row('keep', `${what}: runner internal folder kept`);
+    if (!ctx?.procList || !ctx.procs) return row('keep', `${what}: the running processes could not be read, so a running job cannot be ruled out`);
+    const minAge = f.low ? INSTALL_LEFTOVER_DEFAULTS.lowCacheSettleMinutes * 60_000 : RUNNER_TEMP_IDLE_AGE_MS;
+    const cut = runnerTempCutoff(runner, ctx.procList, now, minAge, ctx.runnerLog);
+    if ('skip' in cut) return row('keep', `${what}: ${cut.skip}`);
+    const user = ctx.procs.find((c) => mentions(c, tempEntry));
+    if (user) return row('keep', `${what}: a running process names it (${user.slice(0, 160)})`);
+    if (ctx.places) {
+      const pl = await ctx.places().catch(() => undefined);
+      if (!pl) return row('keep', `${what}: the processes' executables and working folders could not be read`);
+      const roots = [...new Set([tempEntry, real(tempEntry)])];
+      const hit = pl.find((x) => (x.exe && roots.some((r) => within(x.exe!, r))) || (x.cwd && roots.some((r) => within(x.cwd!, r))));
+      if (hit) return row('keep', `${what}: process ${hit.pid} runs from or works in it`);
+    }
+    const newest = await newestTopWrite(tempEntry);
+    if (!newest || newest > cut.cutoff) return row('keep', `${what}: written ${newest ? `${agoMin(now - newest)} ago` : 'at an unknown time'}, does not predate the current job or settle time`);
+    const inside = norm(p) === norm(tempEntry) ? '' : `inside ${what}: `;
+    return row('keep', `${inside}${what}, untouched for ${agoMin(now - newest)}${cut.busy && cut.jobStart !== undefined ? ` (predates current job started ${new Date(cut.jobStart).toISOString()})` : ', no job running'}, and no process uses it; managed by the daemon's rule ffu-runner-temp (daemon.json runnerTempMode, w10361)`);
+  }
   const entry = path.join(runner, '_work', rel[2]!);
   const what = `FFU runner ${name}'s job folder (${rel[2]})`;
   if (!ctx?.procList) return row('keep', `${what}: the running processes could not be read, so a running job cannot be ruled out`);
@@ -1029,6 +1085,53 @@ export async function withGitCheck(r: FolderRow, root: string | undefined, local
 }
 
 /**
+ * w10361: a replaced tool copy (`<root>/tools/<tool>.old-<ts>` or `<root>/cache/uv-old-<ts>`), or undefined for any other path.
+ * Kept while newer than OLD_TOOL_MIN_AGE_MS, while the live replacement tool is missing, or while any process uses it.
+ */
+export async function judgeOldToolPath(p: string, f: CleanupFacts, now: number, ctx?: SlotContext): Promise<FolderRow | undefined> {
+  if (factsProblem(f, now) || !f.root || !within(p, f.root) || norm(p) === norm(f.root)) return undefined;
+  const rel = path.relative(f.root, p).split(/[\\/]+/);
+  if (rel.length < 2) return undefined;
+  const top = rel[0]!.toLowerCase();
+  const name = rel[1]!;
+  let ts: number;
+  let label: string;
+  if (top === 'tools') {
+    const m = OLD_TOOL_COPY.exec(name);
+    if (!m) return undefined;
+    ts = Number(m[2]);
+    label = `replaced tool copy tools/${name}`;
+    if (!fs.existsSync(path.join(f.root, 'tools', m[1]!))) return { path: p, kind: 'other', verdict: 'keep', why: `${label}: live tools/${m[1]} is missing` };
+  } else if (top === 'cache') {
+    const m = OLD_CACHE_COPY.exec(name);
+    if (!m) return undefined;
+    ts = Number(m[1]);
+    label = `replaced uv cache copy cache/${name}`;
+  } else {
+    return undefined;
+  }
+  const dir = path.join(f.root, rel[0]!, name);
+  const row = (verdict: FolderRow['verdict'], why: string): FolderRow => ({ path: p, kind: 'other', verdict, why });
+  if (isLink(dir)) return row('keep', `${label}: a link or junction is never removed`);
+  if (Math.abs(now - ts) < OLD_TOOL_MIN_AGE_MS) return row('keep', `${label}: put aside less than 1 h ago (kept in case of rollback)`);
+  if (!ctx?.procs) return row('keep', `${label}: the running processes could not be read to see that nothing runs from it`);
+  const user = ctx.procs.find((c) => mentions(c, dir));
+  if (user) return row('keep', `${label}: a running process names it (${user.slice(0, 160)})`);
+  if (ctx.places) {
+    const pl = await ctx.places().catch(() => undefined);
+    if (!pl) return row('keep', `${label}: the processes' executables and working folders could not be read`);
+    const roots = [...new Set([dir, real(dir)])];
+    const hit = pl.find((x) => (x.exe && roots.some((r) => within(x.exe!, r))) || (x.cwd && roots.some((r) => within(x.cwd!, r))));
+    if (hit) return row('keep', `${label}: process ${hit.pid} runs from or works in it`);
+  }
+  const settle = INSTALL_LEFTOVER_DEFAULTS.lowCacheSettleMinutes;
+  const last = await newestTopWrite(dir);
+  if (!last) return row('keep', `${label}: its write times could not be read`);
+  if (last > now - settle * 60_000) return row('keep', `${label}: written ${agoMin(now - last)} ago, within the ${settle} min settle time`);
+  return row('keep', `${label}: put aside over 1 h ago and nothing runs from it; managed by the daemon's rule old-tool-copy (daemon.json oldToolsMode, w10361)`);
+}
+
+/**
  * One path judged by the ledger, then by the git repos in it (planFolders, and `ff-leftovers check`). A temp folder of a
  * worker whose requests all closed, or of no request, is held only by commits on no remote or a stash (w3656, cleanup.ts
  * unpushedWorkWhy, as the daemon's own pass judges it); every other DELETE row by any local work (localWorkWhy). Until
@@ -1036,7 +1139,7 @@ export async function withGitCheck(r: FolderRow, root: string | undefined, local
  * "its git state could not be read" and KEEP while the pass judged it DELETE (ffa-f1beecb0 on LothDesktop, 2026-11-08).
  */
 export async function judgeWithGit(p: string, f: CleanupFacts, now: number, slots?: SlotContext, o: { localWork?: (dir: string) => Promise<string | undefined>; unpushedWork?: (dir: string) => Promise<string | undefined> } = {}): Promise<FolderRow> {
-  const judged = (await judgeFfuSlotPath(p, f, now, slots)) ?? (await judgeParrelClonePath(p, f, now, slots)) ?? (await judgeSandboxCicdPath(p, f, now, slots)) ?? (await judgeSandboxLibraryPath(p, f, slots, now)) ?? (await judgeSeedLibraryPath(p, f, slots, now)) ?? (await judgeRunnerWorkPath(p, f, now, slots)) ?? (await judgePlayerCachePath(p, f, now, slots)) ?? judgePath(p, f, now, slots);
+  const judged = (await judgeFfuSlotPath(p, f, now, slots)) ?? (await judgeParrelClonePath(p, f, now, slots)) ?? (await judgeSandboxCicdPath(p, f, now, slots)) ?? (await judgeSandboxLibraryPath(p, f, slots, now)) ?? (await judgeSeedLibraryPath(p, f, slots, now)) ?? (await judgeRunnerWorkPath(p, f, now, slots)) ?? (await judgePlayerCachePath(p, f, now, slots)) ?? (await judgeOldToolPath(p, f, now, slots)) ?? judgePath(p, f, now, slots);
   // A runner's checkout is CI's own scratch (w5235): actions/checkout (clean: true, its default) runs git clean -ffdx and
   // git reset --hard before every job, so its uncommitted files are a build's leftovers that the next job wipes anyway.
   if (judged.kind === 'ffu-runner-work') return judged;
@@ -1098,7 +1201,8 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
     if (!e.isDirectory() || !/^slot\d+$/.test(e.name)) continue;
     for (const t of [path.join(ffu, e.name, 'target'), path.join(ffu, e.name, 'ffu', 'target')]) if (fs.existsSync(t)) paths.push(t);
     // w9542: another cargo target at the slot's top (a worker's own CARGO_TARGET_DIR), judged by otherSlotTargetRow.
-    for (const o of entries(path.join(ffu, e.name))) if (o.isDirectory() && !['target', 'ffu'].includes(o.name.toLowerCase()) && isCargoTarget(path.join(ffu, e.name, o.name))) paths.push(path.join(ffu, e.name, o.name));
+    // w10361: target.gone-* (renamed aside for deletion) listed even if CACHEDIR.TAG was already removed.
+    for (const o of entries(path.join(ffu, e.name))) if (o.isDirectory() && !['target', 'ffu'].includes(o.name.toLowerCase()) && (isGoneSlotTarget(path.join(ffu, e.name, o.name)) || isCargoTarget(path.join(ffu, e.name, o.name)))) paths.push(path.join(ffu, e.name, o.name));
   }
   // w5235: the FFU runners' job folders and the cached players, judged by judgeRunnerWorkPath and judgePlayerCachePath.
   const runners = path.join(f.root!, 'ffu-runners');
@@ -1106,6 +1210,9 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
     if (!r.isDirectory()) continue;
     for (const e of entries(path.join(runners, r.name, '_work'))) if (e.isDirectory() && !RUNNER_KEPT.test(e.name)) paths.push(path.join(runners, r.name, '_work', e.name));
   }
+  // w10361: replaced tool copies (tools/*.old-*, cache/uv-old-*), judged by judgeOldToolPath.
+  for (const e of entries(path.join(f.root!, 'tools'))) if (e.isDirectory() && OLD_TOOL_COPY.test(e.name)) paths.push(path.join(f.root!, 'tools', e.name));
+  for (const e of entries(path.join(f.root!, 'cache'))) if (e.isDirectory() && OLD_CACHE_COPY.test(e.name)) paths.push(path.join(f.root!, 'cache', e.name));
   for (const e of entries(path.join(f.root!, 'player-cache'))) if (e.isDirectory() && PLAYER_CACHE_ENTRY.test(e.name)) paths.push(path.join(f.root!, 'player-cache', e.name));
   // w8594: the dead slot caches the daemon named, listed as KEEP rows that say so (judgePath checks each again).
   for (const id of f.deadSlotCaches ?? []) if (/^[A-Za-z0-9_-]{1,64}$/.test(id)) paths.push(path.join(f.root!, 'cache', 'slots', id));
