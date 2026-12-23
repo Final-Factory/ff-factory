@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LOOP_BEAT_MS, LOOP_SUMMARY_MS, LoopWatch, beatWasLate, linkBeat, loopLabel, loopRun } from './loopWatch.ts';
+import { LOOP_BEAT_MS, LOOP_SUMMARY_MS, LoopWatch, PageBeat, beatWasLate, linkBeat, loopLabel, loopRun } from './loopWatch.ts';
 
 test('w1377: beatWasLate tells a timer the event loop held up from one on time', () => {
   assert.equal(beatWasLate(20_000, 0, 20_000), false, 'on time');
@@ -131,4 +131,23 @@ test('w5973: the stall line names the labelled run that held the loop longest, e
   t += LOOP_BEAT_MS + 6000;
   w.beat();
   assert.match(lines[2], /; last ran: timer long$/);
+});
+
+test('w10772: a ping round after a freeze drops no page; a page still silent on the next one is dropped', () => {
+  const b = new PageBeat<{ id: string }>(15_000, 0);
+  const [ok, dead, fresh] = [{ id: 'ok' }, { id: 'dead' }, { id: 'fresh' }];
+  const sockets = new Set([ok, dead, fresh]);
+  const round = (now: number) => {
+    const said: string[] = [];
+    const late = b.beat(sockets, { ping: (c) => said.push(`ping ${c.id}`), drop: (c) => (sockets.delete(c), said.push(`drop ${c.id}`)), spared: (c) => c === fresh }, now);
+    return [late, ...said];
+  };
+  b.heard(ok);
+  b.heard(dead);
+  assert.deepEqual(round(15_000), [false, 'ping ok', 'ping dead', 'ping fresh']);
+  // A 25.9 s freeze, as on 2026-12-23: the round runs before the answers that came meanwhile are read.
+  assert.deepEqual(round(41_000), [true, 'ping ok', 'ping dead', 'ping fresh']);
+  b.heard(ok);
+  assert.deepEqual(round(56_000), [false, 'ping ok', 'drop dead', 'ping fresh']);
+  assert.deepEqual(round(71_100), [false, 'drop ok', 'ping fresh'], 'silent for a whole round on time: dropped as before');
 });
