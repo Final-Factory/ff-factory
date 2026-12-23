@@ -189,7 +189,7 @@ import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { decideTimedPlace, fleetLoad, isSmallTimed, smallTimedStates, timedAskMark, unavailableWait, TIMED_VERDICT_MS, TIMED_WAIT_IDLE_MIN } from './timedAsk.ts';
 import { machinePinOf, pinFromText, pinRefusal, type MachinePin } from './machinePin.ts';
 import { awayLead, awayLine, awayOf, longAway, namesMachine, type Away, type AwayFacts } from './machineAway.ts';
-import { excludedMachinesFromText, notIdle, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant } from './timedLegPlace.ts';
+import { excludedMachinesFromText, notIdle, pinnedLegHold, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant, type PinnedLeg } from './timedLegPlace.ts';
 import { machineAskProblem, placementForkProblem } from '../shared/machineAsk.ts';
 import { releaseBranchAskProblem } from '../shared/releaseBranchAsk.ts';
 import { StandingAgents } from './standing.ts';
@@ -890,7 +890,7 @@ export class Agents {
     humanTurn: boolean;
   }) => string | Promise<string>;
   /** w10760: daemon-link update (+ optional tools + daemon restart) for a worker-root machine in a project cell (hub only). */
-  cellMachineUpdate?: (o: { project: string; machine: string; workId: string; person: Requester; flags: import('./machineProtocol.ts').LinkUpdateFlags; tools: boolean; restartAfterTools: boolean }) => Promise<string>;
+  cellMachineUpdate?: (o: { project: string; machine: string; workId: string; person: Requester; flags: import('./machineProtocol.ts').LinkUpdateFlags; tools: boolean; restartAfterTools: boolean; callerSessionId?: string }) => Promise<string>;
   /** More lines for system_status (the outside watchdog; wired by index.ts). */
   extraStatusLines?: () => string[];
   /**
@@ -1241,9 +1241,7 @@ export class Agents {
         const h = sessions.sessions.get(id);
         return h ? this.keepIdle(h, true, !!h.info.machineId && machines.canSaveWork(h.info.machineId)) : 'gone';
       },
-      // w6428: within a page's read (pageRead) the queued ids once: each ask copied the whole send queue, once per released
-      // worker in claims and again in waiting (live 2026-11-27 18:04Z: place{free 62ms x39 claims 49ms x6}).
-      queued: (id) => (this.pageMemo ? (this.pageMemo.queued ??= new Set(sessions.queued().map((q) => q.id))).has(id) : sessions.queued().some((q) => q.id === id)),
+      queued: (id) => sessions.hasQueued(id),
       stopLive: (id, why) => {
         const h = sessions.sessions.get(id);
         if (!h) return;
@@ -1351,6 +1349,8 @@ export class Agents {
       spendHoldAsk: (workId) => this.spendHoldAskIfInForce(workId),
       autoDispatch: this.autoDispatch,
       autoAssessAndRun: (w, trigger) => this.assessAndRunAutoDispatch(w, trigger),
+      autoAssess: (w, trigger) => this.assessAutoDispatch(w, trigger),
+      autoAssessOnce: (fn) => this.assessOnce(fn),
       cfg,
       store,
       sessions,
@@ -1433,7 +1433,11 @@ export class Agents {
       sessions,
       store,
       options: this.opsOptions,
-      tellOrchestrator: (person, text) => void this.sessions.send(this.orchestrators.personalFor(person, isPortalOnlyHub(cfg)).info.id, text, 'system', undefined, { requestedBy: person }),
+      tellOrchestrator: (person, text, callerSessionId) => {
+        const fallbackPortal = this.orchestrators.holdsPortal(person.userId) || isPortalOnlyHub(cfg);
+        const target = this.orchestrators.callbackTargetFor(person, callerSessionId, fallbackPortal);
+        void this.sessions.send(target.info.id, text, 'system', undefined, { requestedBy: person });
+      },
       personTurn: (id, words) => this.personTurn(id, words),
       personTurnNeed: (id, words) => this.orchestrators.ownWordsNeed(id, words),
       reactionCovers: (id, need) => this.orchestrators.reactionCovers(id, need),
@@ -1492,7 +1496,7 @@ export class Agents {
         noSsh: (id) => !!machines.noSshProblem(id),
         linkUpdate: (id, form, commit, timeoutMs) => machines.linkUpdate(id, { form, commit, ...(timeoutMs ? { timeoutMs } : {}) }),
         tell: (person, text) => {
-          const to = person ? this.orchestrators.personalFor(person, isPortalOnlyHub(cfg)).info.id : store.orchestratorId;
+          const to = person ? this.orchestrators.personalFor(person, this.orchestrators.holdsPortal(person.userId)).info.id : store.orchestratorId;
           if (to) void sessions.send(to, text, 'system', undefined, person ? { requestedBy: person } : undefined);
         },
         requesterOf: (at) => this.ops.deployRequester(at),
@@ -1735,7 +1739,7 @@ export class Agents {
     // w8417: a night runs under its process (its daemon's stats, machine/longRunHold.ts); stopping the process ends it.
     const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
     if (night) return `${night} runs under its process (w8417)`;
-    if (this.sessions.queued().some((q) => q.id === i.id)) return 'a message to it is queued';
+    if (this.sessions.hasQueued(i.id)) return 'a message to it is queued';
     const git = i.machineId && i.machineSandbox ? this.store.machines.get(i.machineId)?.sandboxes?.find((x) => x.id === i.machineSandbox)?.git : undefined;
     if (git && git.dirty > 0 && !ignoreDirty) return `its sandbox has ${git.dirty} uncommitted change(s)`;
     return undefined;
@@ -3953,9 +3957,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /** News for these people's own orchestrators: their workers' turns, permissions, delegations, restarts. */
-  private notifyPeople(people: Requester[], text: string) {
+  private notifyPeople(people: Requester[], text: string, portal?: boolean) {
     if (!this.cfg.orchestrator.notifyOnWorkerEvents) return;
-    this.orchestrators.toPeople(people, text);
+    this.orchestrators.toPeople(people, text, false, portal);
   }
 
   private label(s: SessionHandle) {
@@ -3973,6 +3977,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // Who started this turn, read first: the ledger may message the worker as the turn ends (a refused DONE, or the
     // status ask, w631), and that message is the next turn's.
     const from = s.lastFrom;
+    // w10800: capture linked requests before workerTurnEnded may close a DONE request so portal-ledger routing stays exact.
+    const beforeWorkIds = this.workIdsOf(s.info);
     this.orchestrators.workerTurnEnded(s.info, text);
     // w2043: a pilot worker whose pull request merged and that holds no open request is ended now; a request that goes on
     // continues in a fresh session at its next message (freshStart).
@@ -4002,11 +4008,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const people = this.orchestrators.audienceOf(s.info);
     const by = s.info.lastRequestedBy;
     if (by && !people.some((r) => r.userId.toLowerCase() === by.userId.toLowerCase())) people.push(by);
+    const workIds = [...new Set([...beforeWorkIds, ...this.workIdsOf(s.info)])];
+    const portal = workIds.some((id) => this.orchestrators.inPortalLedger(id));
     this.notifyPeople(
       people,
       // The report alone (w1866): what to do with it is the brief's (its [worker update] and Evidence and labels lines);
       // the paragraph that followed every report until then was 22% of what these messages added to lothsahn's orchestrator.
       `[worker update] ${this.label(s)} finished a turn. Its final message:\n\n${text.slice(0, 3000)}${this.publishedFilesNote(s.info)}`,
+      portal,
     );
   }
 
@@ -4167,6 +4176,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (s.info.kind !== 'worker' || s.lastFrom !== 'orchestrator') return;
     // A machine's daemon sends the signal without the request (machine/daemon.ts): it is the session's newest pending one.
     const p = arg ?? s.info.pendingPermissions.at(-1) ?? { toolName: 'a tool', input: undefined };
+    const portal = this.workIdsOf(s.info).some((id) => this.orchestrators.inPortalLedger(id));
     this.notifyPeople(
       this.orchestrators.audienceOf(s.info),
       `[worker update] ${this.label(s)} is waiting for permission to use ${p.toolName} with ${JSON.stringify(p.input ?? null).slice(0, 600)}` +
@@ -4176,6 +4186,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           ? 'FF Factory already asked the worker for a route that needs no approval and this is its answer; a request to build that route is filed or linked on the ledger. A message you send it, or its turn ending, clears the card. '
           : '') +
         `You cannot approve it; tell the user it needs them (the approval card is in that sandbox's panel).`,
+      portal,
     );
   }
 
@@ -6253,7 +6264,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w6782 (review w6777, N3): a message already waiting for it (a gate's resume held for room, say) wakes it; one sent now
     // would queue behind it and be delivered as a second turn. Tried again on a later pass while the lost check-in stands.
     // A parked one too (review w6783, nit 1): a wake sent behind it is parked with it, and both go when its pool clears.
-    if (this.sessions.queued().some((q) => q.id === info.id) || this.sessions.parked(info.id).length) return undefined;
+    if (this.sessions.hasQueued(info.id) || this.sessions.parked(info.id).length) return undefined;
     // Keyed by the worker, not the request (review w6775, B1): a worker on two open requests holds the same lost check-in on
     // each, and is woken once for both. In memory only: a portal restart while a send is held could send it once more.
     const key = `${info.id}@${l.due}`;
@@ -7344,7 +7355,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const p = this.places().find((c) => c.id === m);
     if (p) {
       const exclude = this.timedLegExclusions(cur);
-      const ineligible = timedEligible(p, this.placement(), undefined, exclude);
+      const ineligible = timedEligible(p, this.placement(), undefined, exclude, pin ? needsOf(cur) : 'game');
       if (ineligible) return `${m} is no longer eligible for timed leg ${id}: ${ineligible} (w9287)`;
     }
     return undefined;
@@ -7355,7 +7366,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * one timed_place was asked for; a leg from before w2055 has none, and goes by its small computers' platform when they
    * share one.
    */
-  timedLegStepFor(w: WorkItem): { step: LegStep; big: boolean } | undefined {
+  timedLegStepFor(w: WorkItem): { step: LegStep; big: boolean; pinned?: boolean } | undefined {
     const leg = w.timedLeg;
     if (!leg) return undefined;
     const places = this.places();
@@ -7367,7 +7378,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const input = { id: w.id, priority: w.priority, ...(platform ? { platform } : {}), places, prefs: this.placement(), occupants, now: Date.now(), blipMs: this.timedBlip().ms, ...(Object.keys(exclude).length ? { exclude } : {}) };
     // w2521: a leg pinned to its computer (a display, a GPU) starts or waits there alone, and never widens.
     const pin = this.pinOf(w);
-    if (pin) return { step: pinnedLegStep(input, pin), big: false };
+    if (pin) return { step: pinnedLegStep({ ...input, kind: needsOf(w), ffu: isFfuCargoWork(w) }, pin), big: false, pinned: true };
     const step = timedLegStep(input);
     const ids = 'widen' in step ? step.widen : 'wait' in step ? step.wait : [];
     return { step, big: reachesBig(ids, places) };
@@ -7556,8 +7567,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     // The sandbox the leg starts in: free now (a moved worker's release frees it as its process stops).
     let sb: MachineSandbox | undefined;
+    const agentLeg = needsOf(w) === 'agent';
+    // w10795: a leg that needs no Unity (an FFU build) starts in a light folder of its own, so it waits for no game sandbox.
+    if (agentLeg && this.machines.offersLight(machine)) {
+      const preAbort = this.timedLegStartAbortReason(w.id, machine);
+      if (preAbort) throw new Error(preAbort);
+      sb = await this.machines.createLightFolder(machine, w.id);
+    }
     for (let n = 0; n < 40 && !sb; n++) {
-      sb = (this.store.machines.get(machine)?.sandboxes ?? []).filter((x) => this.free(x, machine)).sort((a, b) => Number(a.unity.state !== 'stopped') - Number(b.unity.state !== 'stopped') || a.id.localeCompare(b.id))[0];
+      sb = gameSandboxes(this.store.machines.get(machine)?.sandboxes).filter((x) => this.free(x, machine)).sort((a, b) => Number(a.unity.state !== 'stopped') - Number(b.unity.state !== 'stopped') || a.id.localeCompare(b.id))[0];
       if (!sb) await new Promise((r) => setTimeout(r, 500));
     }
     if (!sb) throw new Error(`no free sandbox on ${machine}`);
@@ -7565,7 +7583,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (midAbort) throw new Error(midAbort);
     let cur = this.store.work.get(w.id)!;
     const key = `${machine}/${sb.id}`;
-    const handed = await this.prepareForNewWork(sb.id, machine, cur.id, cur.source, false);
+    const handed = await this.prepareForNewWork(sb.id, machine, cur.id, cur.source, agentLeg);
     // w2548, w9287: checked again after the wait, in the same synchronous turn as startWorker below, so a pin or another start in between always wins.
     const lateAbort = this.timedLegStartAbortReason(w.id, machine);
     if (lateAbort) throw new Error(lateAbort);
@@ -7576,7 +7594,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (has.length) throw new Error(`it already has ${has.map((id) => this.orchestrators.workerLine(id)).join(', ')} (w2548)`);
     const there = this.sessionsOf(sb.sessionIds).filter((x) => x.kind === 'worker' && occupies(x, !!this.sessions.sessions.get(x.id)?.live));
     if (there.length) throw new Error(`${key} is no longer free: ${there.map((x) => this.orchestrators.workerLine(x.id)).join(', ')} (w2548)`);
-    const head = `[timed leg, w2055] FF Factory started this timed leg in ${key} by itself: ${why}. Build and time it here under this computer's exclusive bench ticket, as the brief says.\n\n${cur.brief}`;
+    const head = `[timed leg, w2055] FF Factory started this timed leg in ${key} by itself: ${why}. Build and time it here under this computer's exclusive bench ticket, as the brief says.${agentLeg ? '' : ' Take the ticket before you open Unity: it pauses the idle CI runners here, and a Unity launch waits for free RAM while a CI job runs (w10285, w10795).'}\n\n${cur.brief}`;
     const t = this.target(sb.id, machine);
     const prompt = `${head}${requestAsFiled(cur, head)}${this.handoverFor(cur, t, handed.branch)}${cur.source ? workerRules(cur, handed.branch ?? this.sandboxBranchOf(t)) : ''}${requestLineRule(cur)}`;
     const s = this.startWorker({ sandbox: sb.id, machine, prompt, title: jobTitle(cur.id, cur.title.replace(/^Timed leg for /, 'timed leg for '), { clip: true }), from: 'orchestrator', ...(cur.requestedBy ? { requestedBy: cur.requestedBy } : {}), workId: cur.id });
@@ -8720,7 +8738,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * w6428: within pageRead (a read that changes nothing), the send queue's ids and each worker's requests (workIdsOf, by
    * session id and title, at the ledger's workRev), read once: the page's placement asked both per released worker twice.
    */
-  private pageMemo?: { queued?: Set<string>; work: Map<string, { rev: number; title: string | undefined; ids: string[] }> };
+  private pageMemo?: { work: Map<string, { rev: number; title: string | undefined; ids: string[] }> };
 
   /** w6428: pageMemo's requests by worker, and the ledger's holdsIndex, kept across page builds at one Store.workRev. */
   private pageKept?: { rev: number; work: Map<string, { rev: number; title: string | undefined; ids: string[] }>; holds?: { rev: number } & ReturnType<typeof holdsIndex> };
@@ -9042,10 +9060,20 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const rank = (p: WorkPriority | undefined) => priorityIndex(p ?? 'normal');
     const age = (x: Pick<WorkItem, 'createdAt' | 'queuedFor'>) => Date.parse(x.createdAt) || Date.parse(x.queuedFor?.at ?? '') || 0;
     const mine = w ? age(w) || Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
+    const before = (l: WorkItem) => rank(l.priority) > rank(w?.priority) || (rank(l.priority) === rank(w?.priority) && age(l) < mine);
+    const order = (x: WorkItem, y: WorkItem) => rank(y.priority) - rank(x.priority) || age(x) - age(y);
+    // w10795: a Queued timed leg pinned to this computer can start nowhere else, so its room there is held while it waits.
+    const pinned: PinnedLeg[] = [...this.store.work.values()]
+      .filter((l) => l.status === 'queued' && l.timedLeg && l.id !== w?.id && before(l) && this.pinOf(l)?.ids.includes(place.id))
+      .filter((l) => !timedEligible(place, this.placement(), l.timedLeg!.platform, this.timedLegExclusions(l), needsOf(l)))
+      .sort(order)
+      .map((l) => ({ id: l.id, title: l.title, priority: l.priority ?? 'normal', since: l.queuedFor?.at ?? l.createdAt, kind: needsOf(l), ffu: isFfuCargoWork(l) }));
+    const pinnedHold = pinnedLegHold(place, pinned, { sandbox: takes === 'sandbox', game: !w || needsOf(w) === 'game', ffu: !!w && isFfuCargoWork(w) });
+    if (pinnedHold) return pinnedHold;
     const ahead = [...this.store.work.values()]
       .filter((l) => isOpen(l) && l.id !== w?.id && l.legs?.some((g) => g.needs.some((n) => placeId(n) === place.id)))
-      .filter((l) => rank(l.priority) > rank(w?.priority) || (rank(l.priority) === rank(w?.priority) && age(l) < mine))
-      .sort((x, y) => rank(y.priority) - rank(x.priority) || age(x) - age(y));
+      .filter(before)
+      .sort(order);
     if (!ahead.length) return undefined;
     const games = ahead.filter((l) => needsOf(l) === 'game').length;
     const slots = Math.max(0, Math.min(place.maxAgents - place.midTurn, place.agentSeats ?? Number.MAX_SAFE_INTEGER));
@@ -13463,6 +13491,36 @@ ${w.repo ?? ''}
    * falls back to waking the dispatcher model on any refusal or error.
    */
   async assessAndRunAutoDispatch(w: WorkItem, trigger: AutoDispatchTrigger): Promise<'handled' | 'wake_model'> {
+    const res = this.assessAutoDispatch(w, trigger);
+    return typeof res === 'function' ? res() : res;
+  }
+
+  /**
+   * w10772: runs `fn`, synchronous code that assesses requests and changes nothing placement reads, with the computers, the
+   * claims, the room and the holds' facts worked out once for all of them. A start, a queue or any other change comes after it
+   * (assessAutoDispatch answers it as a function to call), and nothing is kept past `fn`: no other code runs while it is under
+   * way, so a result never outlives a worker's start or stop, or a change of a slot, a hold or a machine.
+   */
+  assessOnce<T>(fn: () => T): T {
+    if (this.assessPass) return fn();
+    this.assessPass = { why: new Map() };
+    try {
+      return this.machines.withLiveCounts(() => this.withPlacesOnce(() => this.placeAgain.withClaimsMemo(fn)));
+    } finally {
+      this.assessPass = undefined;
+    }
+  }
+  private assessPass?: HoldMemo;
+
+  /**
+   * The synchronous half of assessAndRunAutoDispatch: what to do with the request, changing nothing. 'handled' or 'wake_model'
+   * when there is nothing to do, else the start or the queueing as a function, called outside assessOnce.
+   */
+  assessAutoDispatch(w: WorkItem, trigger: AutoDispatchTrigger): 'handled' | 'wake_model' | (() => Promise<'handled' | 'wake_model'>) {
+    return this.assessOnce(() => this.assessAutoDispatchNow(w, trigger, this.assessPass!));
+  }
+
+  private assessAutoDispatchNow(w: WorkItem, trigger: AutoDispatchTrigger, memo: HoldMemo): 'handled' | 'wake_model' | (() => Promise<'handled' | 'wake_model'>) {
     const mode = autoDispatchMode(this.cfg.orchestrator.autoDispatch);
     if (mode === 'off') return 'wake_model';
     const fresh = this.store.work.get(w.id) ?? w;
@@ -13497,63 +13555,64 @@ ${w.repo ?? ''}
 
     const plan: AutoDispatchPlan = earlyDefer
       ? { decision: 'defer_to_model', reason: earlyDefer }
-      : this.machines.withLiveCounts(() =>
-          this.withPlacesOnce(() =>
-            this.placeAgain.withClaimsMemo(() => {
-              const facts = this.roomFacts();
-              const fitting = roomForWork(facts, fresh, pinIds);
-              for (const u of fitting.unfit) this.machines.diskRefused(fresh.id, u.id, u.why);
-              const workflows = changesWorkflows(`${fresh.title}\n${fresh.brief}\n${fresh.repo ?? ''}\n`);
-              const first: FirstKind | false = needsLive(fresh, prompt) ? 'live' : needsBuild(fresh, prompt) ? 'build' : timedKind(needsTimed(fresh, prompt));
-              const timed = timedKind(needsTimed(fresh, prompt));
+      : (() => {
+        const facts = (memo.facts ??= this.roomFacts());
+        const fitting = roomForWork(facts, fresh, pinIds);
+        for (const u of fitting.unfit) this.machines.diskRefused(fresh.id, u.id, u.why);
+        const workflows = changesWorkflows(`${fresh.title}\n${fresh.brief}\n${fresh.repo ?? ''}\n`);
+        const first: FirstKind | false = needsLive(fresh, prompt) ? 'live' : needsBuild(fresh, prompt) ? 'build' : timedKind(needsTimed(fresh, prompt));
+        const timed = timedKind(needsTimed(fresh, prompt));
 
-              const fittingMachines: { id: string; sandbox?: string }[] = [];
-              const unfitReasons: string[] = fitting.unfit.map((u) => `${u.id}: ${u.why}`);
-              if (fitting.short) unfitReasons.push(fitting.short);
+        const fittingMachines: { id: string; sandbox?: string }[] = [];
+        const unfitReasons: string[] = fitting.unfit.map((u) => `${u.id}: ${u.why}`);
+        if (fitting.short) unfitReasons.push(fitting.short);
 
-              for (const id of fitting.ids) {
-                if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt)) continue;
-                if (this.awayProblem(id, fresh)) continue;
-                if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
-                if (isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.diskCleanup && (() => { const dr = this.machines.diskRoom(id); return cargoShortOf(dr?.freeBytes, dr?.warnGB); })()) continue;
-                if (this.reservedProblem(id, fresh)) continue;
-                if (this.timedPinProblem(id, timed)) continue;
-                if (pinRefusal(fresh.id, pin, id)) continue;
-                if (this.timedOrderProblem(id, fresh, prompt)) continue;
-                if (this.legHoldProblem(id, fresh, kind === 'game' ? 'sandbox' : 'seat')) continue;
-                if (kind === 'game') {
-                  if (this.pairHoldProblem(id, fresh)) continue;
-                  if (this.timedHoldProblem(id, fresh, !!fresh.timedLeg || !!timed)) continue;
-                  const sb = pickFreeGameSandbox(gameSandboxes(this.store.machines.get(id)?.sandboxes), (x) => this.free(x, id));
-                  if (!sb) continue;
-                  fittingMachines.push({ id, sandbox: `${id}/${sb.id}` });
-                } else {
-                  if (!this.machines.offersLight(id)) continue;
-                  fittingMachines.push({ id });
-                }
-              }
+        for (const id of fitting.ids) {
+          if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt)) continue;
+          if (this.awayProblem(id, fresh)) continue;
+          if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
+          if (isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.diskCleanup && (() => { const dr = this.machines.diskRoom(id); return cargoShortOf(dr?.freeBytes, dr?.warnGB); })()) continue;
+          if (this.reservedProblem(id, fresh)) continue;
+          if (this.timedPinProblem(id, timed)) continue;
+          if (pinRefusal(fresh.id, pin, id)) continue;
+          if (this.timedOrderProblem(id, fresh, prompt)) continue;
+          if (this.legHoldProblem(id, fresh, kind === 'game' ? 'sandbox' : 'seat', memo)) continue;
+          if (kind === 'game') {
+            if (this.pairHoldProblem(id, fresh, memo)) continue;
+            if (this.timedHoldProblem(id, fresh, !!fresh.timedLeg || !!timed, memo)) continue;
+            const sb = pickFreeGameSandbox(gameSandboxes(this.store.machines.get(id)?.sandboxes), (x) => this.free(x, id));
+            if (!sb) continue;
+            fittingMachines.push({ id, sandbox: `${id}/${sb.id}` });
+          } else {
+            if (!this.machines.offersLight(id)) continue;
+            fittingMachines.push({ id });
+          }
+        }
 
-              const ctx: AutoDispatchAssessContext = {
-                ...earlyCtx,
-                fittingMachines,
-                pickBest: (ids) => {
-                  const allowed = new Set(ids.map((x) => placeId(x)));
-                  const places = (workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places()).filter((p) => allowed.has(placeId(p.id)));
-                  const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.pair), kind, workflows, first);
-                  return p ? { id: p.pick.id, why: p.why } : undefined;
-                },
-                unfitSummary: unfitReasons.slice(0, 4).join('; '),
-              };
-              return assessWork(fresh, trigger, ctx);
-            }),
-          ),
-        );
+        const ctx: AutoDispatchAssessContext = {
+          ...earlyCtx,
+          fittingMachines,
+          pickBest: (ids) => {
+            const allowed = new Set(ids.map((x) => placeId(x)));
+            const places = (workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places()).filter((p) => allowed.has(placeId(p.id)));
+            const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.pair), kind, workflows, first);
+            return p ? { id: p.pick.id, why: p.why } : undefined;
+          },
+          unfitSummary: unfitReasons.slice(0, 4).join('; '),
+        };
+        return assessWork(fresh, trigger, ctx);
+        })();
     this.autoDispatch.recordWorkPlan(fresh.id, trigger, plan, mode);
     if (mode !== 'live') return 'wake_model';
 
     if (plan.decision === 'defer_to_model') return 'wake_model';
     if (plan.decision === 'noop_stay_queued') return 'handled';
 
+    return () => this.runAutoDispatchPlan(fresh, plan, prompt);
+  }
+
+  /** Carries out what assessAutoDispatch planned: the start or the queueing. */
+  private async runAutoDispatchPlan(fresh: WorkItem, plan: Extract<AutoDispatchPlan, { decision: 'start' | 'queue' }>, prompt: string): Promise<'handled' | 'wake_model'> {
     if (plan.decision === 'start') {
       try {
         const res = await this.runStartAgent(

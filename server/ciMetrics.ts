@@ -25,6 +25,7 @@ import {
 import { allTokens } from '../shared/spend.ts';
 import { deriveMainBreaks } from './mainBreaks.ts';
 import type { ReadRows, Row, TestHistory } from './testHistory.ts';
+import { GROUP_RECHECK_BRANCH_PREFIX } from './groupedRecheck.ts';
 
 export { classifyBreakCause, deriveMainBreaks } from './mainBreaks.ts';
 
@@ -174,6 +175,7 @@ export async function deriveWindowSnapshot(
 
   // Green marks (w10400): of the finished runs whose change had already passed, how many found its mark. Any value in
   // cache_hit means found: rows from before w10400 hold 0 for a mark restored by key prefix, which is how all of them are.
+  // A grouped repeat check (w10798) looks for no mark, so it is neither a hit nor a miss.
   const markAgg = await read(
     `SELECT sum(restored) AS hits, sum(CASE WHEN restored = 0 AND prior = 1 THEN 1 ELSE 0 END) AS misses FROM (
        SELECT EXISTS (SELECT 1 FROM ci_jobs j INDEXED BY ci_jobs_run
@@ -183,10 +185,12 @@ export async function deriveWindowSnapshot(
                          AND p.created_at < r.created_at) AS prior
          FROM ci_runs r INDEXED BY ci_runs_created
         WHERE r.repo = ? AND r.created_at >= ? AND r.created_at < ? AND r.green_key IS NOT NULL
-          AND r.conclusion IN ('success', 'failure'))`,
+          AND r.conclusion IN ('success', 'failure')
+          AND NOT (r.event = 'workflow_dispatch' AND coalesce(r.branch, '') LIKE ?))`,
     repo,
     sinceIso,
     untilIso,
+    `${GROUP_RECHECK_BRANCH_PREFIX}%`,
   );
   const greenHits = Number(markAgg[0]?.hits ?? 0);
   const greenMisses = Number(markAgg[0]?.misses ?? 0);

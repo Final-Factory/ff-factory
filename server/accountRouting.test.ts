@@ -529,7 +529,7 @@ test("the pool setting is checked on the server (w1717): a login that exists, a 
   agents.hasPool = (u) => u === 'ben';
   assert.throws(() => agents.setPool('sam', 'ben', 'Ben'), /sam is not a login here/);
   assert.throws(() => agents.setPool('ben', 'sam', 'Ben'), /sam is not a login here/);
-  assert.throws(() => agents.setPool('ben', 'lothsahn', 'Ben'), /lothsahn has no Claude pool/);
+  assert.throws(() => agents.setPool('ben', 'lothsahn', 'Ben'), /lothsahn has no Claude or Google pool/);
   assert.equal(agents.poolOf('ben'), 'ben', 'nothing written');
   assert.equal(agents.setPool('LOTHSAHN', 'Ben', 'Lothsahn'), 'ben', "kept in the logins' own spelling");
   assert.deepEqual(store.settings.pool, { lothsahn: 'ben' });

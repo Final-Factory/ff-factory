@@ -12,9 +12,10 @@
 // refuses a ticket-taking command until the worker has asked (checkTimedAsk). Placement from words stays as w1872 left it:
 // it moves a whole request, most of whose turns are code work, while the ask moves only the leg (docs/machines.md, "Where a
 // timed leg runs").
+import { isCargoRepo, isFfuCargoWork } from '../shared/capacity.ts';
 import { avoidOf, classOf, classRank, holdOf, hasRoom, type Computer, type PlacementPrefs } from './placement.ts';
 import { bySize, notIdle, timedEligible } from './timedLegPlace.ts';
-import type { TimedAskMark, TimedVerdict, TimedVerdictKind } from '../shared/types.ts';
+import type { TimedAskMark, TimedVerdict, TimedVerdictKind, WorkItem } from '../shared/types.ts';
 
 /**
  * A computer at or under this many agent slots is small (a judgment, w1969). An exclusive turn idles every other slot of
@@ -97,6 +98,20 @@ export function unavailableWait(load: number, s: TimedWaitSettings = {}): { ms: 
  * and widens only when no small computer it may use is available (smallTimedStates). Kept for the history the ledger holds.
  */
 export const TIMED_LEG_WAIT_MS = 60 * 60_000;
+
+/** How long a leg pinned to one computer waits Queued before its log says which condition holds it (w10795), and how often again. */
+export const PINNED_STUCK_MS = 2 * 60 * 60_000;
+
+/**
+ * Whether a timed leg is FFU work that opens no Unity editor (w10795), so it needs an agent seat and an ffu slot, not a game
+ * sandbox: w10612, an FFU leg filed as game work, waited hours for a Unity editor's RAM it never used. Read from the
+ * asker's own words, before FF Factory's lines on player builds are added to the brief.
+ */
+export function ffuTimedLeg(w: Pick<WorkItem, 'repo'>, x: { what: string; brief: string }): boolean {
+  const words = `${x.what}\n${x.brief}`.replace(/\b(?:no|not|without|never)\b[^.;\n]{0,20}\bunity\b/gi, '');
+  if (/\bunity\b|\bff1\b|\beditmode\b|\bplaymode\b/i.test(words)) return false;
+  return isCargoRepo(w.repo) || isFfuCargoWork({ needs: 'agent', title: x.what, brief: x.brief });
+}
 
 /** How long a verdict holds for its worker (an A/B investigation's legs span hours); asked again, the new one replaces it. */
 export const TIMED_VERDICT_MS = 12 * 3_600_000;

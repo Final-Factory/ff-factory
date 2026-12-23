@@ -70,9 +70,9 @@ import { machinePinOf } from './machinePin.ts';
 import { needsAwayText } from '../shared/availability.ts';
 import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKindOf, unusableText, type RoomNow, type TimedFacts, type TimedKind } from './placement.ts';
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
-import { TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
+import { ffuTimedLeg, PINNED_STUCK_MS, TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
-import { barredWorkOf, isCargoShortWhy, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
+import { barredWorkOf, isCargoRepo, isCargoShortWhy, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
 import { workBarText, workBarsOf } from '../shared/workSettings.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
@@ -407,6 +407,47 @@ export const personMessageId = (m: { id?: string; at: string }) => m.id ?? m.at;
 const GATHER_MS = 1500;
 /** Intake requests reach the dispatcher gathered this long, so a poll's reports arrive as one turn it can batch. */
 const INTAKE_GATHER_MS = 60_000;
+/**
+ * w10772: the capacity pass over every Queued request gives the event loop back this often, and leaves it free this long after
+ * each start. One pass over 160 requests blocked the portal 6.1 s on 2026-12-23. A request is assessed whole, so a stretch can
+ * pass sliceMs by one request's time.
+ */
+export const CAPACITY_PASS = { sliceMs: 50, startGapMs: 250, retryMs: 1000 };
+
+/**
+ * w10772: `each` over `items` in order, in synchronous stretches of CAPACITY_PASS.sliceMs with the event loop free between
+ * them. `once` wraps each stretch (a memo that must not outlive it). An item that has work to await answers it as a function:
+ * the stretch ends there, and the function runs outside `once` before the next item. `resumed` runs before each later stretch.
+ * One stretch that covers every item, with nothing to await, is done when this returns: it answers undefined, not a promise.
+ */
+export function inSlices<T>(
+  items: readonly T[],
+  o: { each: (item: T) => void | (() => Promise<void>); once?: <R>(fn: () => R) => R; resumed?: () => void },
+): Promise<void> | undefined {
+  const once = o.once ?? (<R>(fn: () => R) => fn());
+  let i = 0;
+  const slice = () =>
+    once(() => {
+      const until = performance.now() + CAPACITY_PASS.sliceMs;
+      while (i < items.length) {
+        const act = o.each(items[i++]!);
+        if (act) return act;
+        if (performance.now() >= until) break;
+      }
+      return undefined;
+    });
+  const first = slice();
+  if (!first && i >= items.length) return undefined;
+  return (async () => {
+    if (first) await first();
+    while (i < items.length) {
+      await new Promise<void>((r) => setImmediate(r));
+      o.resumed?.();
+      const act = slice();
+      if (act) await act();
+    }
+  })();
+}
 /** "Capacity may have freed" wakes of the dispatcher: after a quiet spell, at least this far apart, at most this many an hour. */
 const CAPACITY = { quietMs: 30_000, gapMs: 2 * 60_000, perHour: 20, maxQuietMs: 2 * 60_000 };
 /**
@@ -492,7 +533,7 @@ export interface OrchestratorsDeps {
    */
   timedSmall?: () => { states: SmallState[]; waitWhy: string };
   /** A Queued timed leg's next step, and whether its needs reach the big computers (w2055, Agents.timedLegStepFor). */
-  timedLegStep?: (w: WorkItem) => { step: LegStep; big: boolean } | undefined;
+  timedLegStep?: (w: WorkItem) => { step: LegStep; big: boolean; pinned?: boolean } | undefined;
   /**
    * w2417: the files request `w`'s workers published (publish_attachment), as one "Published files" block, or '' (Agents
    * publishedFilesOf). Every relay of a request's report to a worker waiting on it carries it outside the report's cut.
@@ -552,6 +593,10 @@ export interface OrchestratorsDeps {
   /** w9223: deterministic auto-dispatch tracker (shadow comparison & live counters) and planner/executor. */
   autoDispatch?: AutoDispatchTracker;
   autoAssessAndRun?: (w: WorkItem, trigger: AutoDispatchTrigger) => Promise<'handled' | 'wake_model'>;
+  /** w10772: its synchronous half: the outcome, or the start or queueing it planned, to call outside autoAssessOnce (Agents.assessAutoDispatch). */
+  autoAssess?: (w: WorkItem, trigger: AutoDispatchTrigger) => 'handled' | 'wake_model' | (() => Promise<'handled' | 'wake_model'>);
+  /** w10772: runs `fn` with placement worked out once for every request it assesses (Agents.assessOnce). */
+  autoAssessOnce?: <T>(fn: () => T) => T;
   /** A worker's pending wake_me check-in, if any (w829: kept before a block cancels it). */
   pendingWake?: (sessionId: string) => { at: string; note: string } | undefined;
   /**
@@ -1176,6 +1221,21 @@ export class Orchestrators {
   /** w8945: the chat a person hears about request `w` in: their portal orchestrator for a portal request, else their own. */
   chatAbout(r: Requester, w: Pick<WorkItem, 'ledger'> | undefined): SessionHandle {
     return this.personalFor(r, w?.ledger === 'portal');
+  }
+
+  /**
+   * w10800: resolve the orchestrator session for a hub callback (ops_worker, cell machine_update).
+   * Delivers directly to `callerSessionId` when it names an existing personal orchestrator of `person`,
+   * otherwise falls back to `personalFor(person, fallbackPortal)`.
+   */
+  callbackTargetFor(person: Requester, callerSessionId: string | undefined, fallbackPortal: boolean): SessionHandle {
+    if (callerSessionId) {
+      const h = this.sessions.sessions.get(callerSessionId);
+      if (h && this.isPersonal(h.info) && h.info.requestedBy && same(h.info.requestedBy.userId, person.userId)) {
+        return h;
+      }
+    }
+    return this.personalFor(person, fallbackPortal);
   }
 
   /** w8945: a person's orchestrators that exist (their project's and their portal one), for closing their cards. */
@@ -2597,10 +2657,12 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * Send each of these people's own orchestrators a harness message (made if missing; `existing`: only to one they have, w5921).
    * w8945: a message about a request in the portal's ledger (the request it names first, as every work notice does) goes
    * to their portal orchestrator, its new home, for who holds the portal grant.
+   * w10800: callers that already know whether the notice belongs to the portal ledger pass `portalOverride` explicitly
+   * instead of relying on regex-scanning the first 240 chars.
    */
-  toPeople(people: readonly Requester[], text: string, existing = false) {
+  toPeople(people: readonly Requester[], text: string, existing = false, portalOverride?: boolean) {
     const seen = new Set<string>();
-    const portal = this.inPortalLedger(/\bw\d+\b/.exec(text.slice(0, 240))?.[0]);
+    const portal = portalOverride ?? this.inPortalLedger(/\bw\d+\b/.exec(text.slice(0, 240))?.[0]);
     // w9224: shared no-wake rule for EVERY personal orchestrator (every person, every project, hub and cells).
     const route = classifyOrchestratorNotice(text);
     for (const r of people) {
@@ -7771,7 +7833,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.store.putWork(w);
   }
 
-  /** The request fileTimedLeg files (w1969): the asking request's people and priority, a game sandbox, Queued for the small computers. */
+  /** The request fileTimedLeg files (w1969): the asking request's people and priority, a game sandbox (an agent seat for an FFU leg, w10795), Queued for the small computers. */
   private newTimedLeg(w: WorkItem, sessionId: string, x: { what: string; brief: string; from: string; needs: string[]; why: string; platform?: string; pinned?: { id: string; why: string } }): WorkItem {
     const now = this.now().toISOString();
     const title = clip(`Timed leg for ${w.id}: ${x.what}`, 120);
@@ -7784,10 +7846,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       ].join('\n'),
       8000,
     );
+    const ffu = ffuTimedLeg(w, x);
     const leg: WorkItem = {
       id: `w${++this.store.workSeq}`,
       title,
       brief,
+      ...(ffu && isCargoRepo(w.repo) ? { repo: w.repo } : {}),
       constraints: x.pinned ? `Must run on ${x.pinned.id} only (w2521: ${x.pinned.why}); never on any other computer, however idle` : `a timed leg (w1969): runs on ${x.needs.join(' or ')}`,
       ...(x.pinned ? { machinePin: { ids: [x.pinned.id], why: x.pinned.why } } : {}),
       priority: w.priority,
@@ -7802,7 +7866,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       createdAt: now,
       updatedAt: now,
       sessionIds: [],
-      needs: 'game',
+      needs: ffu ? 'agent' : 'game',
       timedLeg: { for: w.id, forSession: sessionId, from: x.from, small: [...x.needs], ask: timedAskKey(x.brief), ...(x.platform ? { platform: x.platform } : {}) },
       overlaps: [],
       asks: 0,
@@ -7919,6 +7983,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const r = this.d.timedLegStep?.(w);
       if (!r) continue;
       const { step, big } = r;
+      if (r.pinned && 'wait' in step) this.notePinnedStuck(w, step.short?.join('; ') || step.why);
       if ('start' in step || 'preempt' in step) {
         const to = 'start' in step ? step.start : step.preempt;
         if (this.d.startTimedLeg?.(w, to, step.why, 'preempt' in step ? step.moves : [])) {
@@ -7926,6 +7991,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           this.store.putWork(w);
           console.log(`timed leg (w2055): ${w.id} (timed leg of ${leg.for}, ${w.priority}) ${'preempt' in step ? 'pre-empts' : 'starts on'} ${to}: ${step.why}`);
           did(w.id);
+        } else if (r.pinned) {
+          const held = this.d.heldFor?.(to, w);
+          if (held) this.notePinnedStuck(w, held);
         }
         continue;
       }
@@ -7935,7 +8003,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (was.length === needs.length && was.every((x, i) => x === needs[i])) continue;
       w.queuedFor = { at: w.queuedFor?.at ?? w.createdAt, needs: [...needs] };
       const first = big && !leg.widened;
-      const { widened: _w, ...rest } = leg;
+      const { widened: _w, ...rest } = w.timedLeg ?? leg;
       w.timedLeg = big ? { ...rest, widened: leg.widened ?? this.now().toISOString() } : rest;
       this.roomFlags.delete(w.id);
       this.stamp(w, `${big ? 'ledger: BIG-COMPUTER FALLBACK (w2048, w2055)' : 'ledger: timed leg queue (w2055)'}: ${step.why}; Queued for ${needs.join(' > ')}${big ? '. Its numbers then come from that one computer only and compare with no other computer\'s: its worker runs every side there, the baseline included' : ''}`);
@@ -7954,6 +8022,29 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         `[ledger] Timed legs that may now go to a big computer (w2048 fallback; w2055: high or urgent with no idle or freeable small computer, or every smaller class offline): ${widened.map((id) => `${id} "${clip(this.store.work.get(id)?.title ?? '', 80)}"`).join('; ')}. Start each on the first of its needs with room (start_agent with its work_id). Its worker calls timed_place there and is told: ${bigFallbackRules('that computer')}.`,
       );
     return done;
+  }
+
+  /**
+   * w10795: a pinned leg Queued for PINNED_STUCK_MS says in its log and its asker's which condition its computer fails, the
+   * measured value beside the needed one, and again every PINNED_STUCK_MS: w10600 waited 7 h with no reason on it.
+   */
+  private notePinnedStuck(w: WorkItem, why: string): void {
+    const leg = w.timedLeg;
+    if (!leg) return;
+    const now = this.now();
+    const since = Date.parse(w.queuedFor?.at ?? w.createdAt);
+    if (!(now.getTime() - Math.max(since, Date.parse(leg.stuckNotedAt ?? '') || 0) >= PINNED_STUCK_MS)) return;
+    const hours = Math.floor((now.getTime() - since) / 3_600_000);
+    w.timedLeg = { ...leg, stuckNotedAt: now.toISOString() };
+    const line = `has waited ${hours} h and cannot start on its pinned computer (w10795): ${why}`;
+    this.stamp(w, `ledger: PINNED LEG STUCK: it ${line}`);
+    this.store.putWork(w);
+    const asker = this.store.work.get(leg.for);
+    if (asker && isOpen(asker)) {
+      this.stamp(asker, `ledger: its timed leg ${w.id} ${line}`);
+      this.store.putWork(asker);
+    }
+    console.log(`timed leg (w10795): ${w.id} ${line}`);
   }
 
   /** A line on a timed leg FF Factory could not start itself (w2055). */
@@ -12642,7 +12733,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.capacityEvents = [...this.capacityEvents, { what, at }].slice(-5);
     this.capacityFirstAt ??= at;
     clearTimeout(this.capacityTimer);
-    const fire = () => {
+    const fire = async () => {
+      // w10772: a pass gives the loop back between requests, so the next can come due meanwhile: it waits for this one's
+      // assessing to end (seconds), not for a start it awaits.
+      if (this.capacityAssessing) {
+        this.capacityTimer = setTimeout(run, CAPACITY_PASS.retryMs);
+        this.capacityTimer.unref?.();
+        return;
+      }
+      const events = this.capacityEvents;
+      if (!events.length) return;
       const now = this.now().getTime();
       while (this.capacityWakes.length && now - this.capacityWakes[0] > 3_600_000) this.capacityWakes.shift();
       // By priority, then started work that runs only on named computers (w2049), then oldest (capacityOrder): the order the
@@ -12654,7 +12754,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.capacityJumps = new Set(jumps);
       // The room now, not the room when the event happened: only a queued request that a computer with room could take is worth
       // a ping; w1944: one it can run on (no Mac for an MP scenario, no m5 for timed work).
-      const facts = this.roomNow();
+      let facts = this.roomNow();
       // w2358: nor a computer whose last free sandbox start_agent would refuse it (held for an older pair run or timed work).
       const fit = (w: WorkItem) => {
         const r = roomForWork(facts, w, roomNeeds(w));
@@ -12662,24 +12762,45 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         return held.length ? { ...r, ids: r.ids.filter((id) => !held.some((h) => h.id === id)), unfit: [...r.unfit, ...held] } : r;
       };
       // w10337: a computer passed over for its disk alone is asked for a clean-up at once.
-      for (const w of queued) for (const u of fit(w).unfit) this.d.diskRefused?.(w.id, u.id, u.why);
-      const usable = queued.filter((w) => fit(w).ids.length);
+      const usable: WorkItem[] = [];
+      const unfit: string[] = [];
+      // w10772: each request's fit once, in slices (it was worked out up to three times, all in one block); the room is read
+      // again after each yield. A queue one slice covers never yields.
+      this.capacityAssessing = true;
+      try {
+        const rest = inSlices(queued, {
+          once: this.d.placesOnce,
+          resumed: () => (facts = this.roomNow()),
+          each: (w) => {
+            const f = fit(w);
+            for (const u of f.unfit) {
+              this.d.diskRefused?.(w.id, u.id, u.why);
+              unfit.push(`${w.id}: ${u.why}`);
+            }
+            if (f.ids.length) usable.push(w);
+          },
+        });
+        // Awaited only when it yielded: a queue one slice covers is pinged in this same tick, as before.
+        if (rest) await rest;
+      } finally {
+        this.capacityAssessing = false;
+      }
       // Too soon after the last wake, or too many this hour: wait until one is allowed rather than dropping it. w1944: urgent
       // work that fits is not held by the hourly cap, only by the gap.
       const hourly = this.capacityWakes.length >= CAPACITY.perHour && !usable.some((w) => atLeast(w.priority, 'urgent')) ? this.capacityWakes[0] + 3_600_000 - now : 0;
       const wait = Math.max((this.capacityWakes.at(-1) ?? 0) + CAPACITY.gapMs - now, hourly);
       if (wait > 0 && usable.length) {
         if (hourly > 0) console.log(`ledger: capacity ping waits ${Math.round(wait / 1000)} s: ${this.capacityWakes.length} this hour (at most ${CAPACITY.perHour}); fitting ${usable.map((w) => w.id).join(', ')}`);
-        this.capacityTimer = setTimeout(fire, wait);
+        clearTimeout(this.capacityTimer);
+        this.capacityTimer = setTimeout(run, wait);
         this.capacityTimer.unref?.();
         return;
       }
-      const events = this.capacityEvents;
-      this.capacityEvents = [];
-      this.capacityFirstAt = undefined;
+      // w10772: an event that came while this pass yielded keeps its own timer, and is not this pass's.
+      this.capacityEvents = this.capacityEvents.filter((e) => !events.includes(e));
+      this.capacityFirstAt = this.capacityEvents[0]?.at;
       if (!queued.length) return;
       if (!usable.length) {
-        const unfit = queued.flatMap((w) => fit(w).unfit.map((u) => `${w.id}: ${u.why}`));
         console.log(`ledger: no capacity ping: ${events.map((e) => e.what).join('; ')}, but no computer with room can take ${queued.map((w) => w.id).join(', ')} now${unfit.length ? ` (room it cannot use: ${clip(unfit.join('; '), 600)})` : ''}`);
         return;
       }
@@ -12711,43 +12832,88 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         this.toDispatcher(`[ledger] Capacity may have freed (${events.map(old).join('; ')}). Room now: ${room}. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: ${liveUsable.map(line).join('; ')}.${rest.length ? ` Queued with no room for them now: ${rest.map(restLine).join(', ')}.` : ''} Start what fits now (start_agent into a FREE sandbox: list_sandboxes marks them, and check the sandbox is still free); leave queued only what no computer with room can take, and block what waits on something else. A computer's room goes to started work that runs only there before general work of its priority or lower (w2049); higher work that fits another computer with room starts there.`);
       };
       const adMode = autoDispatchMode(this.d.cfg.orchestrator.autoDispatch);
-      const runAd = this.d.autoAssessAndRun;
-      if (adMode === 'off' || !runAd) {
+      const assess = this.d.autoAssess;
+      if (adMode === 'off' || !assess) {
         sendPing(usable);
         return;
       }
       if (adMode === 'shadow') {
-        for (const w of usable) void runAd(w, 'capacity_freed').catch((e) => console.warn(`[auto-dispatch] shadow capacity assess error on ${w.id}: ${(e as Error).message}`));
+        void this.assessForCapacity(usable, assess, 'shadow');
         sendPing(usable);
         return;
       }
       // live mode: try each fitting queued request in strict capacityOrder; only wake the dispatcher for any left unhandled.
       void (async () => {
         try {
-          const remaining: WorkItem[] = [];
-          for (const w of usable) {
-            const current = this.store.work.get(w.id);
-            if (!current || !waitsForRoom(current)) continue;
-            try {
-              const res = await runAd(current, 'capacity_freed');
-              if (res !== 'handled') remaining.push(current);
-            } catch (e) {
-              console.warn(`[auto-dispatch] live capacity assess error on ${w.id}: ${(e as Error).message}`);
-              remaining.push(current);
-            }
-          }
+          const remaining = await this.assessForCapacity(usable, assess, 'live');
           const stillWaiting = remaining
             .map((w) => this.store.work.get(w.id))
             .filter((w): w is WorkItem => !!w && waitsForRoom(w));
-          sendPing(stillWaiting);
+          // w10772: the rest of the queue's reasons read placement once, not once per request.
+          this.d.placesOnce ? this.d.placesOnce(() => sendPing(stillWaiting)) : sendPing(stillWaiting);
         } catch (e) {
           console.warn(`[auto-dispatch] live capacity ping error: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
         }
       })();
     };
+    const run = () => void fire().catch((e) => console.warn(`ledger: capacity pass failed: ${e instanceof Error ? e.stack ?? e.message : String(e)}`));
     // w1944: the quiet spell, but never past CAPACITY.maxQuietMs after the first event, so a busy fleet still gets its ping.
-    this.capacityTimer = setTimeout(fire, Math.max(0, Math.min(CAPACITY.quietMs, this.capacityFirstAt + CAPACITY.maxQuietMs - at)));
+    this.capacityTimer = setTimeout(run, Math.max(0, Math.min(CAPACITY.quietMs, this.capacityFirstAt + CAPACITY.maxQuietMs - at)));
     this.capacityTimer.unref?.();
+  }
+
+  /** w10772: a capacity pass is assessing (yielding between slices), not awaiting a start: the next one waits for it. */
+  private capacityAssessing = false;
+
+  /**
+   * w9223, w10772: assess each of `works` in order for room that freed, and carry out what each assessment planned before the
+   * next one. Requests in one slice share one placement result (autoAssessOnce); a slice ends at CAPACITY_PASS.sliceMs or at
+   * the first request with something to do, so whatever starts, or whatever else runs while the loop is free, is read afresh
+   * by the next. Answers the requests left to the dispatcher.
+   */
+  private async assessForCapacity(works: readonly WorkItem[], assess: NonNullable<OrchestratorsDeps['autoAssess']>, mode: 'live' | 'shadow'): Promise<WorkItem[]> {
+    const remaining: WorkItem[] = [];
+    const failed = (w: WorkItem, e: unknown) => {
+      console.warn(`[auto-dispatch] ${mode} capacity assess error on ${w.id}: ${(e as Error).message}`);
+      remaining.push(w);
+    };
+    this.capacityAssessing = true;
+    try {
+      const rest = inSlices(works, {
+        once: this.d.autoAssessOnce,
+        each: (w) => {
+          const current = this.store.work.get(w.id);
+          if (!current || !waitsForRoom(current)) return;
+          let res: ReturnType<typeof assess>;
+          try {
+            res = assess(current, 'capacity_freed');
+          } catch (e) {
+            failed(current, e);
+            return;
+          }
+          if (typeof res !== 'function') {
+            if (res !== 'handled') remaining.push(current);
+            return;
+          }
+          const act = res;
+          return async () => {
+            this.capacityAssessing = false;
+            try {
+              if ((await act()) === 'handled') await new Promise((r) => setTimeout(r, CAPACITY_PASS.startGapMs));
+              else remaining.push(current);
+            } catch (e) {
+              failed(current, e);
+            }
+            this.capacityAssessing = true;
+          };
+        },
+      });
+      // As in fire: done in one slice, the flag below clears in this same tick.
+      if (rest) await rest;
+    } finally {
+      this.capacityAssessing = false;
+    }
+    return remaining;
   }
 }
 
