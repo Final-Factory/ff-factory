@@ -304,12 +304,13 @@ test("a machine worker's permission signal carries no request (the daemon drops 
   assert.match(heard(ben.id, '[worker update]')[1].text, /is waiting for permission to use Bash with \{"command":"git push"\}/);
 });
 
-test("follow-ups: a person's orchestrator messages only its person's own workers, a few times per message of theirs", async (t) => {
+test("follow-ups: a non-owner's orchestrator messages only its person's own workers, a few times per message of theirs", async (t) => {
   const { o, agents, chat, call, heard } = await setupOnMachine(t);
   const loth = chat(LOTH).info;
   const ben = chat(BEN).info;
+  const bensWorker = agents.startWorker({ sandbox: 'pc/alpha', prompt: 'Look at Ben UI', title: 'Ben look', from: 'human', requestedBy: BEN });
+  assert.equal((await call(loth, 'message_agent', { session_id: bensWorker.info.id, text: 'hi' })).text, `ERROR: ${bensWorker.info.id} "Ben look" is Ben's work: follow up only on Lothsahn's own workers; for anything else, request_work`);
   const v = agents.startWorker({ sandbox: 'pc/alpha', prompt: 'Look at the inventory UI', title: 'Inventory look', from: 'human', requestedBy: LOTH });
-  assert.equal((await call(ben, 'message_agent', { session_id: v.info.id, text: 'hi' })).text, `ERROR: ${v.info.id} "Inventory look" is Lothsahn's work: follow up only on Ben's own workers and other owners' workers; for anything else, request_work`);
   const sent = await call(loth, 'message_agent', { session_id: v.info.id, text: 'Also check the tooltips' });
   assert.equal(sent.text, 'Sent, for Lothsahn.');
   // The turn the follow-up started is reported back to Lothsahn only (the first turn too, when it was still running).
@@ -321,12 +322,12 @@ test("follow-ups: a person's orchestrator messages only its person's own workers
   assert.equal((await call(loth, 'message_agent', { session_id: v.info.id, text: 'after they wrote' })).isError, false);
 });
 
-test("w431: a worker another person started, linked to Ben's request, takes Ben's follow-ups, says which request; an unlinked one still refuses", async (t) => {
+test("w431: a worker another person started, linked to a member's request, takes their follow-ups, says which request; an unlinked one still refuses", async (t) => {
   const { store, o, agents, dispatcher, chat, call } = await setupOnMachine(t);
-  const ben = chat(BEN).info;
-  const v = agents.startWorker({ sandbox: 'pc/alpha', prompt: 'Look at the inventory UI', title: 'Inventory look', from: 'human', requestedBy: LOTH });
-  const other = agents.startWorker({ sandbox: 'pc/alpha', prompt: 'Something else', title: 'Unlinked', from: 'human', requestedBy: LOTH });
-  await call(ben, 'request_work', { title: 'Fix switch_branch refusals', brief: 'The caller is counted as mid-turn.' });
+  const loth = chat(LOTH).info;
+  const v = agents.startWorker({ sandbox: 'pc/alpha', prompt: 'Look at the inventory UI', title: 'Inventory look', from: 'human', requestedBy: BEN });
+  const other = agents.startWorker({ sandbox: 'pc/alpha', prompt: 'Something else', title: 'Unlinked', from: 'human', requestedBy: BEN });
+  await call(loth, 'request_work', { title: 'Fix switch_branch refusals', brief: 'The caller is counted as mid-turn.' });
   // Handed a request it is not on, a worker needs a title for it (w575), and is retitled.
   const untitled = await call(dispatcher().info, 'message_agent', { session_id: v.info.id, text: 'Take w1 too.', work_id: 'w1' });
   assert.equal(untitled.isError, true);
@@ -337,30 +338,30 @@ test("w431: a worker another person started, linked to Ben's request, takes Ben'
   assert.equal(sent.isError, false, sent.text);
   assert.equal(v.info.title, 'w1: switch_branch refusals');
   const said = (id: string) => store.readTranscript(id).filter((e) => e.kind === 'user').map((e) => (e as { text: string }).text);
-  // Linked by the dispatcher's work_id: Ben's orchestrator may follow up, and the worker reads which request it is about.
-  const r = await call(ben, 'message_agent', { session_id: v.info.id, text: 'Push it now, GitHub works again.' });
+  // Linked by the dispatcher's work_id: Lothsahn's orchestrator may follow up, and the worker reads which request it is about.
+  const r = await call(loth, 'message_agent', { session_id: v.info.id, text: 'Push it now, GitHub works again.' });
   assert.equal(r.isError, false, r.text);
   await until('the follow-up reached the worker', () => said(v.info.id).at(-1) === '[about w1 "Fix switch_branch refusals"]\nPush it now, GitHub works again.');
-  // A stalled request is still Ben's to ask about (w426), and so is one closed in the last 7 days (w427/w428/w430).
+  // A stalled request is still Lothsahn's to ask about (w426), and so is one closed in the last 7 days (w427/w428/w430).
   const w = store.work.get('w1')!;
   w.status = 'stalled';
   store.putWork(w);
-  o.personWrote(ben.id);
-  assert.equal((await call(ben, 'message_agent', { session_id: v.info.id, text: 'Still there?' })).isError, false);
+  o.personWrote(loth.id);
+  assert.equal((await call(loth, 'message_agent', { session_id: v.info.id, text: 'Still there?' })).isError, false);
   w.status = 'done';
   store.putWork(w);
-  assert.equal((await call(ben, 'message_agent', { session_id: v.info.id, text: 'One question about it' })).isError, false);
+  assert.equal((await call(loth, 'message_agent', { session_id: v.info.id, text: 'One question about it' })).isError, false);
   await until('the follow-up reached the worker', () => said(v.info.id).at(-1) === '[about w1 "Fix switch_branch refusals" (done)]\nOne question about it');
-  // The limit still holds: three since Ben last wrote.
-  assert.equal((await call(ben, 'message_agent', { session_id: v.info.id, text: 'a third' })).isError, false);
-  assert.match((await call(ben, 'message_agent', { session_id: v.info.id, text: 'a fourth' })).text, /3 follow-ups to .* since Ben last wrote/);
+  // The limit still holds: three since Lothsahn last wrote.
+  assert.equal((await call(loth, 'message_agent', { session_id: v.info.id, text: 'a third' })).isError, false);
+  assert.match((await call(loth, 'message_agent', { session_id: v.info.id, text: 'a fourth' })).text, /3 follow-ups to .* since Lothsahn last wrote/);
   // Closed more than 7 days ago: no longer his to follow up on.
-  o.personWrote(ben.id);
+  o.personWrote(loth.id);
   w.updatedAt = new Date(Date.now() - 8 * 86_400_000).toISOString();
   store.putWork(w);
-  assert.match((await call(ben, 'message_agent', { session_id: v.info.id, text: 'late' })).text, /is Lothsahn's work: follow up only on Ben's own workers and other owners' workers/);
-  // A worker with no request of Ben's on it: refused, as before.
-  assert.match((await call(ben, 'message_agent', { session_id: other.info.id, text: 'hi' })).text, /^ERROR: \w+ "Unlinked" is Lothsahn's work: follow up only on Ben's own workers and other owners' workers; for anything else, request_work$/);
+  assert.match((await call(loth, 'message_agent', { session_id: v.info.id, text: 'late' })).text, /is Ben's work: follow up only on Lothsahn's own workers/);
+  // A worker with no request of Lothsahn's on it: refused, as before.
+  assert.match((await call(loth, 'message_agent', { session_id: other.info.id, text: 'hi' })).text, /^ERROR: \w+ "Unlinked" is Ben's work: follow up only on Lothsahn's own workers; for anything else, request_work$/);
 });
 
 test("w677: an owner follows up on another owner's worker: the worker reads who and whose, its owner is told, it keeps its requester", async (t) => {
@@ -414,7 +415,7 @@ test("w677: an owner follows up on another owner's worker: the worker reads who 
   await until('Ben is told again', () => heard(ben.id, '[from another owner]').some((e) => e.text.startsWith(`[from another owner] Lothsahn messaged your worker ${own.info.id} "Belt profile": Try the 0.50 save.`)));
 });
 
-test("w677: a non-owner still follows up only on their own workers; an owner not on a non-owner's; the tool says which", async (t) => {
+test("w677 / w10806: a non-owner still follows up only on their own workers; an owner may follow up on a member's worker and the member's orchestrator is told", async (t) => {
   const { agents, dispatcher, chat, call, heard } = await setupOnMachine(t, { people: OWNERS });
   const ben = chat(BEN).info;
   const cara = chat(CARA).info;
@@ -423,8 +424,10 @@ test("w677: a non-owner still follows up only on their own workers; an owner not
   const r = await call(cara, 'message_agent', { session_id: id, text: 'hi' });
   assert.equal(r.text, `ERROR: ${id} "w1: GPU fault" is Ben's work: follow up only on Cara's own workers; for anything else, request_work`);
   const hers = agents.startWorker({ sandbox: 'pc/alpha', prompt: 'Look', title: 'Cara look', from: 'human', requestedBy: CARA });
-  assert.equal((await call(ben, 'message_agent', { session_id: hers.info.id, text: 'hi' })).text, `ERROR: ${hers.info.id} "Cara look" is Cara's work: follow up only on Ben's own workers and other owners' workers; for anything else, request_work`);
-  assert.equal(heard(ben.id, '[from another owner]').length, 0);
+  const ownerFollow = await call(ben, 'message_agent', { session_id: hers.info.id, text: 'Try the new branch' });
+  assert.equal(ownerFollow.isError, false, ownerFollow.text);
+  assert.match(ownerFollow.text, /Cara's orchestrator is told/);
+  await until('Cara is told', () => heard(cara.id, '[from another owner]').some((e) => e.text.includes('Ben messaged your worker')));
   const desc = (info: SessionInfo) => agents.orchestratorBelt(info).find((x) => x.name === 'message_agent')!.description;
   // The tool names the w677 permission; the brief (below) carries the rule in full (w1158: said once, not twice).
   assert.match(desc(ben), /own workers, or another owner's \(w677\), as your brief's follow-up rule says/);
@@ -460,12 +463,16 @@ test("w677: an owner's note on another owner's request reaches the dispatcher an
   assert.deepEqual([m.from, m.requestedBy], ['orchestrator', LOTH]);
   await until('Ben is told', () => heard(ben.info.id, '[from another owner]').some((e) => e.text.startsWith('[from another owner] Lothsahn added a note to your w1 "Mac GPU page fault": Measured on the M3: the crash is in the Metal cache.\n')));
   await until('the dispatcher hears it', () => heard(dispatcher().info.id, '[work update]').some((e) => /w1 "Mac GPU page fault" \(question\) from Lothsahn: a note on Ben's request from Lothsahn, an owner \(w677\): Measured on the M3/.test(e.text) && e.text.includes(`Its worker ${id} got it already.`)));
-  // A priority stays Ben's; a note on a member's request stays refused, and a member still adds none to anyone's.
   // w3606: outside his own turn a priority waits for his own words.
   assert.match((await call(loth.info, 'update_work', { id: 'w1', priority: 'urgent' })).text, /changes its priority only on Lothsahn's own words/);
-  await call(chat(CARA).info, 'request_work', { title: "Cara's thing", brief: 'x' });
-  assert.match((await call(loth.info, 'update_work', { id: 'w2', note: 'more' })).text, /^ERROR: w2 is Cara's request, not Lothsahn's: an owner adds notes only to another owner's request/);
-  assert.match((await call(chat(CARA).info, 'update_work', { id: 'w1', note: 'more' })).text, /^ERROR: w1 is Ben's request, not Cara's; only an owner closes or reopens another person's request, or adds a note to another owner's$/);
+  // w10806: an owner can add a note to a member's request and the member's orchestrator is told; a member still adds none to anyone's.
+  const caraChat = chat(CARA);
+  await call(caraChat.info, 'request_work', { title: "Cara's thing", brief: 'x' });
+  const memberNote = await call(loth.info, 'update_work', { id: 'w2', note: 'more' });
+  assert.equal(memberNote.isError, false, memberNote.text);
+  assert.match(memberNote.text, /Noted on w2 \(Cara's request\)/);
+  await until('Cara hears the note', () => heard(caraChat.info.id, '[from another owner]').some((e) => e.text.includes('Lothsahn added a note to your w2')));
+  assert.match((await call(caraChat.info, 'update_work', { id: 'w1', note: 'more' })).text, /^ERROR: w1 is Ben's request, not Cara's; only an owner closes or reopens another person's request, or adds a note to another owner's$/);
   assert.equal(w().notes!.length, 1);
 });
 
@@ -609,7 +616,10 @@ test('requests: a question goes to its filer, whose answer brings it back; closi
   await new Promise((r) => setTimeout(r, 1800));
   assert.equal(heard(dispatcher().info.id, '[work').length, before);
   assert.equal(store.work.get('w1')!.outcome, 'Found none');
-  assert.match((await call(chat(BEN).info, 'update_work', { id: 'w1', note: 'mine now' })).text, /is Lothsahn's request, not Ben's/);
+  // w10806: Ben (an owner) may note a member's open request, so a closed one fails on status rather than ownership; a member (Lothsahn) still cannot note Ben's request.
+  assert.match((await call(chat(BEN).info, 'update_work', { id: 'w1', note: 'mine now' })).text, /w1 is done; reopen it first/);
+  await call(chat(BEN).info, 'request_work', { title: 'Owner-only check', brief: 'Verify member cannot note owner request.' });
+  assert.match((await call(loth, 'update_work', { id: 'w2', note: 'mine now' })).text, /is Ben's request, not Lothsahn's/);
 });
 
 test('overlaps reach every computer: a worker in a machine sandbox is found by the branch it is on', async (t) => {

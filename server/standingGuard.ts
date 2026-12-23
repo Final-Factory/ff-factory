@@ -113,6 +113,15 @@ const normPath = (p: string) =>
 
 // ---- a small shell reader: quote-aware split into simple commands ----
 
+export interface ShellHeredoc {
+  /** Index in `commands` of the simple command that opened this heredoc. */
+  commandIndex: number;
+  /** Raw body text between the opening line and the terminator line. */
+  body: string;
+  /** True when the delimiter was quoted (e.g. `<<'EOF'`, `<<"EOF"`, `<<\EOF`), so the local shell performs no expansions. */
+  quoted: boolean;
+}
+
 export interface ShellScan {
   /** Each simple command's words, quotes removed. */
   commands: string[][];
@@ -124,12 +133,33 @@ export interface ShellScan {
    * (a file named `--output=x` in the folder, or `{-o,out}`).
    */
   expanding: string[];
+  /** Parsed heredoc bodies (w10806), kept out of `commands` so quoted remote scripts are not tokenized as local commands. */
+  heredocs: ShellHeredoc[];
+}
+
+/** Scan an unquoted heredoc body line for local shell expansions (`$(...)`, backticks, `$var`), respecting backslash escapes. */
+function scanUnquotedHeredocLine(line: string, problems: Set<string>): void {
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    const next = line[i + 1];
+    if (c === '\\' && next !== undefined && (next === '$' || next === '`' || next === '\\')) {
+      i++;
+      continue;
+    }
+    if (c === '`') problems.add('backtick command substitution');
+    else if (c === '$' && next === '(') problems.add('$( ) command substitution');
+    else if (c === '$' && next !== undefined && /[A-Za-z_{0-9@*#?$!-]/.test(next)) {
+      problems.add('shell variables and $\'…\' quoting (write the value out)');
+    }
+  }
 }
 
 export function scanShell(cmd: string): ShellScan {
   const commands: string[][] = [];
   const problems = new Set<string>();
   const expanding: string[] = [];
+  const heredocs: ShellHeredoc[] = [];
+  const pendingHeredocs: Array<{ delim: string; stripTabs: boolean; quoted: boolean; commandIndex: number }> = [];
   let words: string[] = [];
   let word = '';
   let inWord = false;
@@ -184,7 +214,67 @@ export function scanShell(cmd: string): ShellScan {
       i++;
       continue;
     }
-    if (c === '<' && (next === '(' || next === '<')) problems.add(next === '(' ? 'process substitution' : 'heredoc (write the text to a file in your folder with Write, then pass the file)');
+    if (c === '<' && next === '(') problems.add('process substitution');
+    if (c === '<' && next === '<') {
+      problems.add('heredoc (write the text to a file in your folder with Write, then pass the file)');
+      endWord();
+      if (cmd[i + 2] === '<') {
+        // Here-string (`<<<`), not a heredoc.
+        i += 2;
+        continue;
+      }
+      let j = i + 2;
+      let stripTabs = false;
+      if (cmd[j] === '-') {
+        stripTabs = true;
+        j++;
+      }
+      while (j < cmd.length && (cmd[j] === ' ' || cmd[j] === '\t')) j++;
+      let delim = '';
+      let quoted = false;
+      let dq: '' | "'" | '"' = '';
+      while (j < cmd.length) {
+        const ch = cmd[j];
+        if (dq === "'") {
+          if (ch === "'") dq = '';
+          else delim += ch;
+          j++;
+          continue;
+        }
+        if (dq === '"') {
+          if (ch === '\\' && j + 1 < cmd.length) {
+            delim += cmd[j + 1];
+            j += 2;
+          } else if (ch === '"') {
+            dq = '';
+            j++;
+          } else {
+            delim += ch;
+            j++;
+          }
+          continue;
+        }
+        if (ch === "'" || ch === '"') {
+          dq = ch;
+          quoted = true;
+          j++;
+          continue;
+        }
+        if (ch === '\\' && j + 1 < cmd.length) {
+          delim += cmd[j + 1];
+          quoted = true;
+          j += 2;
+          continue;
+        }
+        if (/[\s;|&<>()]/.test(ch)) break;
+        delim += ch;
+        j++;
+      }
+      if (dq) problems.add('an unterminated quote');
+      if (delim) pendingHeredocs.push({ delim, stripTabs, quoted, commandIndex: commands.length });
+      i = j - 1;
+      continue;
+    }
     if (c === '>' && next === '(') problems.add('process substitution');
     if (c === '>') {
       // Only discarding output is allowed: 2>&1, >/dev/null, 2>/dev/null, >$null.
@@ -199,6 +289,35 @@ export function scanShell(cmd: string): ShellScan {
     }
     if (c === ';' || c === '\n' || c === '|' || c === '&') {
       endCmd();
+      if (c === '\n' && pendingHeredocs.length > 0) {
+        // w10806: consume pending heredoc bodies line-by-line until each delimiter line so quoted remote scripts
+        // (e.g. `ssh beast 'powershell -NoProfile -Command -' <<'EOF'`) are not tokenized as local commands.
+        let pos = i + 1;
+        while (pendingHeredocs.length > 0) {
+          const hd = pendingHeredocs.shift()!;
+          const bodyLines: string[] = [];
+          let found = false;
+          while (pos <= cmd.length) {
+            if (pos === cmd.length) break;
+            const nl = cmd.indexOf('\n', pos);
+            const lineEnd = nl === -1 ? cmd.length : nl;
+            const rawLine = cmd.slice(pos, lineEnd);
+            const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+            const candidate = hd.stripTabs ? line.replace(/^\t+/, '') : line;
+            pos = nl === -1 ? cmd.length : nl + 1;
+            if (candidate === hd.delim) {
+              found = true;
+              break;
+            }
+            bodyLines.push(line);
+            if (!hd.quoted) scanUnquotedHeredocLine(line, problems);
+          }
+          if (found) heredocs.push({ commandIndex: hd.commandIndex, body: bodyLines.join('\n'), quoted: hd.quoted });
+          else problems.add('an unterminated heredoc');
+        }
+        i = pos - 1;
+        continue;
+      }
       if ((c === '|' || c === '&') && next === c) i++;
       continue;
     }
@@ -211,8 +330,9 @@ export function scanShell(cmd: string): ShellScan {
     inWord = true;
   }
   if (quote) problems.add('an unterminated quote');
+  if (pendingHeredocs.length > 0) problems.add('an unterminated heredoc');
   endCmd();
-  return { commands, problems: [...problems], expanding };
+  return { commands, problems: [...problems], expanding, heredocs };
 }
 
 // ---- the allowlist ----

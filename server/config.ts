@@ -1602,8 +1602,9 @@ export const AGENT_PROVIDERS: readonly AgentProvider[] = ['claude', 'agy'];
 export type ProviderRole = ConnectorRole | 'ops';
 export const PROVIDER_ROLES: readonly ProviderRole[] = [...CONNECTOR_ROLES, 'ops'];
 
-/** The runtime a role's sessions run on (config agentProvider); Claude unless it names agy. */
+/** The runtime a role's sessions run on (config agentProvider); Claude unless it names agy. ops always stays on Claude (w10806). */
 export function agentProviderFor(cfg: Pick<Config, 'agentProvider'>, role: ProviderRole): AgentProvider {
+  if (role === 'ops') return 'claude';
   const v = cfg.agentProvider;
   if (typeof v === 'string') return v;
   return v?.[role] ?? 'claude';
@@ -1621,6 +1622,9 @@ export function checkProviderConfig(cfg: Pick<Config, 'agentProvider'>) {
   for (const [role, v] of Object.entries(c)) {
     if (!PROVIDER_ROLES.includes(role as ProviderRole)) throw new Error(`config agentProvider.${role}: no such role (${PROVIDER_ROLES.join(', ')})`);
     one(v, `agentProvider.${role}`);
+    if (role === 'ops' && v === 'agy') {
+      throw new Error('config agentProvider.ops cannot be "agy": the orchestration worker runs only on Claude inside the fff-ops OS sandbox (fff-ops.socket has no agy runner)');
+    }
   }
 }
 

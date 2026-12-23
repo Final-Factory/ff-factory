@@ -277,7 +277,9 @@ test('config agentProvider: one value, or per role; Claude by default; a bad one
   assert.equal(agentProviderFor({ agentProvider: 'agy' }, 'dispatcher'), 'agy');
   assert.equal(agentProviderFor({ agentProvider: { workers: 'agy' } }, 'workers'), 'agy');
   assert.equal(agentProviderFor({ agentProvider: { workers: 'agy' } }, 'orchestrator'), 'claude');
-  assert.doesNotThrow(() => checkProviderConfig({ agentProvider: { ops: 'agy', standing: 'claude' } }));
+  assert.equal(agentProviderFor({ agentProvider: 'agy' }, 'ops'), 'claude', 'w10806: ops stays on Claude even with string agentProvider "agy"');
+  assert.doesNotThrow(() => checkProviderConfig({ agentProvider: { ops: 'claude', standing: 'claude' } }));
+  assert.throws(() => checkProviderConfig({ agentProvider: { ops: 'agy', standing: 'claude' } }), /agentProvider\.ops cannot be "agy"/);
   assert.throws(() => checkProviderConfig({ agentProvider: 'gemini' as never }), /agentProvider is "claude" or "agy"/);
   assert.throws(() => checkProviderConfig({ agentProvider: { worker: 'agy' } as never }), /agentProvider\.worker: no such role/);
 });

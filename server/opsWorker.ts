@@ -13,6 +13,7 @@ import { isMidTurn, type SessionHandle, type SessionManager } from './sessions.t
 import type { Store } from './store.ts';
 import { readProblem, realReadFs, type ReadCtx, type SecretRules } from './secretGuard.ts';
 import { scanShell } from './standingGuard.ts';
+import { markOpsSpawner } from './agyQuery.ts';
 import { redactSecrets } from './secrets.ts';
 import type { TimerAuthority } from './timers.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from './machineProtocol.ts';
@@ -305,7 +306,8 @@ export function checkOpsShell(cmd: string, read: ReadCtx, rules = opsSecretRules
   const scan = scanShell(cmd);
   const subst = scan.problems.find((p) => /substitution|unterminated/.test(p));
   if (subst) return `${subst}: run each command on its own (send commands to a machine in single quotes: ssh m5 'hostname')`;
-  for (const words of scan.commands) {
+  for (let ci = 0; ci < scan.commands.length; ci++) {
+    const words = scan.commands[ci];
     let i = 0;
     // VAR=value prefixes, then wrappers that run the next word (with their own options: timeout -s KILL 10 cmd).
     while (i < words.length) {
@@ -349,6 +351,13 @@ export function checkOpsShell(cmd: string, read: ReadCtx, rules = opsSecretRules
       if (c > 0 && words[c + 1] !== undefined) {
         if (depth >= 2) return 'nested shells: run the command itself';
         const inner = checkOpsShell(words[c + 1], read, rules, depth + 1);
+        if (inner) return inner;
+      }
+      // w10806: a local shell fed a heredoc (`bash <<'EOF'\ngit status\nEOF`) runs that body locally: check it too.
+      for (const hd of scan.heredocs) {
+        if (hd.commandIndex !== ci) continue;
+        if (depth >= 2) return 'nested shells: run the command itself';
+        const inner = checkOpsShell(hd.body, read, rules, depth + 1);
         if (inner) return inner;
       }
     }
@@ -597,7 +606,7 @@ const INTERRUPT = (id: string) => `${JSON.stringify({ type: 'control_request', r
  * once; the wait is the next process's.
  */
 export function opsSpawner(socketPath = OPS_PATHS.socket, version = sdkVersion(), connect: (p: string) => net.Socket = (p) => net.createConnection({ path: p, allowHalfOpen: true }), slot = OPS_SLOT) {
-  return (o: SpawnOptions): SpawnedProcess => {
+  return markOpsSpawner((o: SpawnOptions): SpawnedProcess => {
     const ev = new EventEmitter();
     // The SDK writes at once; what it writes waits here until the launcher's OK, then flows to the socket.
     const stdin = new PassThrough();
@@ -723,7 +732,7 @@ export function opsSpawner(socketPath = OPS_PATHS.socket, version = sdkVersion()
       once: (e: string, l: (...a: unknown[]) => void) => void ev.once(e, l),
       off: (e: string, l: (...a: unknown[]) => void) => void ev.off(e, l),
     } as unknown as SpawnedProcess;
-  };
+  });
 }
 
 // ---------------------------------------------------------------- the brief

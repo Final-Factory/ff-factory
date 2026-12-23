@@ -3945,7 +3945,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (input.close || input.reopen || input.priority) throw new Error('question_for stands alone (a note giving the reason is fine): it hands the open question on and keeps the request open');
       if (forOwner) {
         const to = this.personNamed(input.question_for, `to move ${w.id}'s question to`);
-        if (!this.isOwnerRole(to.userId)) throw new Error(`${w.id} is ${names(w.requesters)}'s request: another owner moves its question only to an owner, and ${to.displayName} is not one (w3606)`);
+        if (!this.isOwnerRole(to.userId) && !isFor(w, to.userId)) throw new Error(`${w.id} is ${names(w.requesters)}'s request: an owner moves its question only to an owner or its requester, and ${to.displayName} is not one (w3606, w10806)`);
         this.stamp(w, `${owner.displayName} (an owner, on ${names(w.requesters)}'s request) moved its question from ${names(asked)} to ${to.displayName}, in their own words: ${this.ownWords(chat, note)}`);
       }
       const moved = this.handQuestion(chat, w, owner, input.question_for, note, input.already_asked, forOwner, asked, input.words);
@@ -5428,22 +5428,22 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    */
   private ownerActsForOwner(chat: SessionHandle, by: Requester, w: WorkItem, input: UpdateInput): boolean {
     if (input.close || input.reopen || input.assign_to) return false;
-    if (!this.isOwnerRole(by.userId) || !w.requesters.every((r) => this.isOwnerRole(r.userId)) || !this.isOwnerRole(w.requestedBy.userId)) return false;
+    // w3606 / w10806: any project owner may answer/move questions, reprioritize, or set/lift a hold on another person's
+    // request (owner or member) in their own words, with attribution recorded and the requester's orchestrator notified.
+    if (!this.isOwnerRole(by.userId)) return false;
     const open = !['done', 'cancelled'].includes(w.status) && (w.status === 'question' || !!w.question || !!w.flag || (!!w.needsYou && !w.needsYou.answered));
-    const answer = !!input.note?.trim() && open && !input.priority && !input.question_for;
-    if (!answer && !input.priority && !input.question_for) return false;
+    const answer = !!input.note?.trim() && open && !input.priority && !input.question_for && !input.hold;
+    if (!answer && !input.priority && !input.question_for && !input.hold) return false;
     const whose = `${names(w.requesters)}'s`;
-    const act = input.question_for ? 'moves its question' : input.priority ? 'changes its priority' : 'answers its question';
+    const act = input.question_for ? 'moves its question' : input.priority ? 'changes its priority' : input.hold ? 'changes its hold' : 'answers its question';
     const mine = this.turnOwnWords(chat, input.words);
     if (!mine.own) {
-      // A note alone outside their turn stays a note (w677); a priority or a move waits for their own words. A turn a
+      // A note alone outside their turn stays a note (w677, w10806); a priority, hold or move waits for their own words. A turn a
       // relayed message joined takes their words quoted (w5507).
       if (answer) return false;
       throw new GateRefused(`${w.id} is ${whose} request, not ${by.displayName}'s: ${by.displayName}'s orchestrator ${act} only on ${by.displayName}'s own words (w3606)${mine.hint}`);
     }
     if (input.priority && input.question_for) throw new Error('question_for stands alone (a note giving the reason is fine): it hands the open question on and keeps the request open');
-    const asked = questionFor(w);
-    if ((answer || input.question_for) && !asked.every((r) => this.isOwnerRole(r.userId))) throw new Error(`${w.id}'s question waits on ${names(asked)}, not on an owner: it stays theirs (w3606: owners answer or move only each other's questions)`);
     return true;
   }
 
@@ -5479,7 +5479,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const whose = `${names(w.requesters)}'s`;
     const note = text?.trim();
     if (!note) throw new Error(`${w.id} is ${whose} request, not ${by.displayName}'s: another owner may add a note to it, or close or reopen it (with a note saying why)`);
-    if (!this.isOwnerRole(w.requestedBy.userId)) throw new Error(`${w.id} is ${whose} request, not ${by.displayName}'s: an owner adds notes only to another owner's request; for anything else, request_work (related_ids: ["${w.id}"])`);
+    // w10806: project owners may add notes to member requests as well as other owners' requests, with attribution and notification.
     const problem = updateProblem(w, {}, this.now().getTime());
     if (problem) throw new Error(problem);
     this.spend(chat, by, `note on ${w.id}`);
@@ -12008,15 +12008,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
-   * Another owner's work this worker is on (w677), for an owner's follow-up: the requests of other owners linked to it
-   * (as followUpItems), or none when another owner started it; and whose they are. Undefined when it is no other owner's.
+   * Another person's work this worker is on (w677, w10806), for an owner's follow-up: the requests of other people
+   * (owners or members) linked to it (as followUpItems), or none when another person started it; and whose they are.
+   * Undefined when it is nobody else's.
    */
   private otherOwnersWork(worker: SessionInfo, sender: Requester): { about: WorkItem[]; people: Requester[] } | undefined {
-    const ownerOf = (r: Requester) => !same(r.userId, sender.userId) && this.isOwnerRole(r.userId);
-    const about = this.workerItems(worker.id, (w) => w.requesters.some(ownerOf));
+    const otherPerson = (r: Requester) => !same(r.userId, sender.userId);
+    const about = this.workerItems(worker.id, (w) => w.requesters.some(otherPerson));
     const people = new Map<string, Requester>();
-    for (const w of about) for (const r of w.requesters) if (!same(r.userId, sender.userId)) people.set(r.userId.toLowerCase(), asRequester(r));
-    if (!people.size && worker.requestedBy && ownerOf(worker.requestedBy)) people.set(worker.requestedBy.userId.toLowerCase(), asRequester(worker.requestedBy));
+    for (const w of about) for (const r of w.requesters) if (otherPerson(r)) people.set(r.userId.toLowerCase(), asRequester(r));
+    if (!people.size && worker.requestedBy && otherPerson(worker.requestedBy)) people.set(worker.requestedBy.userId.toLowerCase(), asRequester(worker.requestedBy));
     return people.size ? { about, people: [...people.values()] } : undefined;
   }
 

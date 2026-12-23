@@ -73,12 +73,26 @@ export function isAgyEnv(env: Record<string, string | undefined> | undefined): b
  */
 export const FENCED_COMMAND_SPAWNER = Symbol.for('ff.fencedCommandSpawner');
 
+/**
+ * w10806: marks `opsSpawner` (Claude-only inside `fff-ops.socket`) so `agyQuery` refuses to bypass it and spawn `agy`
+ * directly as the portal's own OS user outside the `fff-ops` sandbox.
+ */
+export const OPS_SANDBOX_SPAWNER = Symbol.for('ff.opsSandboxSpawner');
+
 export function markFencedSpawner<T extends (...args: never[]) => unknown>(fn: T): T {
   return Object.assign(fn, { [FENCED_COMMAND_SPAWNER]: true });
 }
 
 export function isFencedSpawner(fn: unknown): boolean {
   return typeof fn === 'function' && !!(fn as { [FENCED_COMMAND_SPAWNER]?: boolean })[FENCED_COMMAND_SPAWNER];
+}
+
+export function markOpsSpawner<T extends (...args: never[]) => unknown>(fn: T): T {
+  return Object.assign(fn, { [OPS_SANDBOX_SPAWNER]: true });
+}
+
+export function isOpsSpawner(fn: unknown): boolean {
+  return typeof fn === 'function' && !!(fn as { [OPS_SANDBOX_SPAWNER]?: boolean })[OPS_SANDBOX_SPAWNER];
 }
 
 type Json = Record<string, unknown>;
@@ -946,6 +960,10 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       const agy = env[AGY_PATH_ENV] || 'agy';
       const runEnv = agyRunEnv(env, home);
       const args = agyArgs(home);
+      // w10806: never bypass opsSpawner — ops-worker runs only on Claude inside fff-ops.socket's OS sandbox.
+      if (isOpsSpawner(options?.spawnClaudeCodeProcess)) {
+        throw new Error('agyQuery refuses to run ops-worker: opsSpawner is Claude-only inside fff-ops.socket and cannot be bypassed');
+      }
       // w9154: on Linux and macOS, sandbox workers carry the OS-fenced launcher (`writeLockSpawner` / `fenceSpawner`) in
       // `options.spawnClaudeCodeProcess`; run `agy acp` through it so Gemini workers stay inside the same per-slot fence
       // as Claude workers. Claude-only spawners (hub sockets, Windows transcript labels) are not marked and stay bypassed.
