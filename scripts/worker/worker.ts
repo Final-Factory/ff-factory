@@ -234,17 +234,42 @@ export function manifestProblem(root: string): string {
   }
 }
 
+/** renameOver's hands, for its tests. */
+export interface RenameHands {
+  platform: NodeJS.Platform;
+  rename: (from: string, to: string) => void;
+  sleep: (ms: number) => void;
+}
+
+/**
+ * Rename a finished file over the one it replaces. Windows refuses that while any process has the old one open (the daemon,
+ * just started again, reads root.json; a virus scanner reads what was just written), for a moment: EPERM, EACCES or EBUSY. On
+ * 2026-12-23 one such moment failed a whole worker update in CI ("EPERM ... rename root.json.tmp", w10337). So on Windows it is
+ * tried again for up to 5.5 s in all, then the last error is thrown; any other error, and any other platform, throws at once.
+ */
+export function renameOver(from: string, to: string, h: RenameHands = { platform: process.platform, rename: fs.renameSync, sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }): void {
+  for (let i = 1; ; i++) {
+    try {
+      h.rename(from, to);
+      return;
+    } catch (e) {
+      if (h.platform !== 'win32' || i > 10 || !['EPERM', 'EACCES', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+      h.sleep(100 * i);
+    }
+  }
+}
+
 function writeManifest(root: string, m: Manifest) {
   const l = layoutOf(root, anchorOf(m));
   const text = JSON.stringify(m, null, 2) + '\n';
   fs.writeFileSync(l.manifest + '.tmp', text);
-  fs.renameSync(l.manifest + '.tmp', l.manifest);
+  renameOver(l.manifest + '.tmp', l.manifest);
   // Its spare copy in the daemon's folder (w1918), off the Dev Drive for a root on it: the daemon puts root.json back from it
   // when a reset drive took it (machine/selfUpdate.ts keepRootJson). Once the daemon's folder is made.
   if (!fs.existsSync(l.daemon)) return;
   const spare = rootBackupOf(l.daemon);
   fs.writeFileSync(spare + '.tmp', text);
-  fs.renameSync(spare + '.tmp', spare);
+  renameOver(spare + '.tmp', spare);
 }
 
 /**
