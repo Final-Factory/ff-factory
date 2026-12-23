@@ -42,6 +42,7 @@ import { ghRunner } from './githubTokens.ts';
 import { cleanLine } from './intakeRules.ts';
 import { requestIdsIn } from './ledgerRules.ts';
 import { JOB_SKIPPED, ghMasterBatch, requestsForPr, type BatchRun, type MasterBatchGh, type RunJob } from './masterBatch.ts';
+import { classifyMachineFailure, type MachineFailure } from './rerunGuard.ts';
 import { OPS_PEOPLE } from './opsWorker.ts';
 import type { BatchReverts } from './batchRevert.ts';
 import type { Requester, WorkItem } from '../shared/types.ts';
@@ -110,8 +111,8 @@ export function ffuPostMergeSettings(cfg: Pick<Config, 'ffuPostMerge'>): FfuPost
 
 // ---------------------------------------------------------------- the verdict line
 
-/** The verdicts postmerge_culprit.py prints (its finish() calls), and culprit_queue.py's `superseded` (w8718). */
-export const VERDICTS = ['named', 'reverted', 'not reverted', 'no culprit', 'not reproduced', 'already reverted', 'would revert', 'superseded'] as const;
+/** The verdicts postmerge_culprit.py prints (its finish() calls), culprit_queue.py's `superseded` (w8718), and w10285's `infrastructure` machine-kill verdict. */
+export const VERDICTS = ['named', 'reverted', 'not reverted', 'no culprit', 'not reproduced', 'already reverted', 'would revert', 'superseded', 'infrastructure'] as const;
 export type PostMergeVerdictKind = (typeof VERDICTS)[number];
 
 export interface PostMergeVerdict {
@@ -183,6 +184,8 @@ interface Persisted {
   seen: string[];
   /** w8162: run attempts of ci.yml whose red leg the ops people were told ("<id>#<attempt>"), newest last. */
   noticed?: string[];
+  /** w10285: job ids automatically re-run once after a machine/OOM kill, newest last. */
+  rerunJobs?: number[];
   /** w8162 (w8176's review): culprit.yml is listed each look until this time (ms), set by a red ci.yml run on main. */
   culpritDueUntil?: number;
 }
@@ -235,8 +238,9 @@ export class FfuPostMergeWatch {
       raw = undefined;
     }
     const strings = (a: unknown) => (Array.isArray(a) ? a.filter((x): x is string => typeof x === 'string') : []);
+    const nums = (a: unknown) => (Array.isArray(a) ? a.filter((x): x is number => typeof x === 'number' && Number.isInteger(x) && x > 0) : []);
     const due = raw?.culpritDueUntil;
-    this.data = { v: 1, seen: strings(raw?.seen), noticed: strings(raw?.noticed), ...(typeof due === 'number' && Number.isFinite(due) ? { culpritDueUntil: due } : {}) };
+    this.data = { v: 1, seen: strings(raw?.seen), noticed: strings(raw?.noticed), rerunJobs: nums(raw?.rerunJobs), ...(typeof due === 'number' && Number.isFinite(due) ? { culpritDueUntil: due } : {}) };
   }
 
   private now() {
@@ -263,6 +267,7 @@ export class FfuPostMergeWatch {
   private save() {
     this.data.seen = this.data.seen.slice(-KEEP_SEEN);
     this.data.noticed = (this.data.noticed ?? []).slice(-KEEP_NOTICED);
+    this.data.rerunJobs = (this.data.rerunJobs ?? []).slice(-KEEP_SEEN);
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       writeJsonDurable(this.file, this.data);
@@ -390,6 +395,7 @@ export class FfuPostMergeWatch {
       case 'not reproduced':
       case 'already reverted':
       case 'would revert':
+      case 'infrastructure':
         console.log(`ffu post-merge: run ${run.id}: ${v.verdict}: ${v.why}${where}`);
         did.push(`run ${run.id}: ${v.verdict}, nobody told`);
         return true;
@@ -545,9 +551,62 @@ export class FfuPostMergeWatch {
       }
       const red = jobs.filter(isRedJob).sort((a, b) => Date.parse(a.completedAt ?? '') - Date.parse(b.completedAt ?? ''));
       if (!red.length) continue;
-      const first = red[0];
+      // w10285: classify each red leg with the shared rerun-guard machine-kill list before alarming or bisecting.
+      const realRed: RunJob[] = [];
+      const infraKills: { job: RunJob; fault: MachineFailure }[] = [];
+      for (const j of red) {
+        let log: string | { missing: true } | undefined;
+        if (j.id && this.gh.jobLogById) {
+          try {
+            log = await this.gh.jobLogById(s.repo, j.id);
+          } catch (e) {
+            this.readFailed(`jobLog ${j.id}`, `the log of job ${j.id} of run ${run.id}`, e);
+          }
+        }
+        const fault = classifyMachineFailure(j, log);
+        if (fault) infraKills.push({ job: j, fault });
+        else realRed.push(j);
+      }
+      if (!realRed.length && infraKills.length) {
+        const rerunJobs = (this.data.rerunJobs ??= []);
+        const rerunIds: number[] = [];
+        for (const { job: j } of infraKills) {
+          const attempt = j.runAttempt ?? run.attempt;
+          if (j.id && attempt === 1 && !rerunJobs.includes(j.id) && this.gh.rerunJob) {
+            try {
+              await this.gh.rerunJob(s.repo, j.id);
+              rerunJobs.push(j.id);
+              rerunIds.push(j.id);
+            } catch (e) {
+              console.warn(`ffu post-merge: run ${run.id} job ${j.id}: automatic infra rerun failed: ${(e as Error).message}`);
+            }
+          }
+        }
+        const summary = infraKills.map(({ job: j, fault }) => `${cleanLine(j.name, 60)} (${fault.kind}: ${cleanLine(fault.reason, 120)})`).join('; ');
+        try {
+          this.d.onVerdict?.(s.repo, {
+            verdict: 'infrastructure',
+            said: 'infrastructure',
+            tip: run.sha,
+            branch: BRANCH,
+            culprit: null,
+            pr: null,
+            revert: null,
+            why: cleanLine(`machine kill on ${summary}`, 400),
+            supersededBy: null,
+          });
+        } catch (e) {
+          console.warn(`ffu post-merge: could not record infra failure for run ${run.id}: ${(e as Error).message}`);
+        }
+        console.log(`ffu post-merge: run ${run.id} (${short(run.sha)}): infrastructure failure (${summary}); no red-main alarm, no bisect${rerunIds.length ? `, reran job ${rerunIds.join(', ')}` : ''}`);
+        noticed.push(key);
+        did.push(`run ${run.id}: infrastructure failure (${infraKills.map((x) => cleanLine(x.job.name, 60)).join(', ')}), no red alarm${rerunIds.length ? `, reran job ${rerunIds.join(', ')}` : ''}`);
+        this.save();
+        continue;
+      }
+      const first = realRed[0]!;
       const at = first.completedAt ? ` at ${first.completedAt.slice(11, 16)}Z` : '';
-      const legs = red.map((j) => cleanLine(j.name, 60)).join(', ');
+      const legs = realRed.map((j) => cleanLine(j.name, 60)).join(', ');
       const people = OPS_PEOPLE.map((id) => this.d.identity.requester(id)).filter((r): r is Requester => !!r);
       const to = people.length ? people : [this.d.identity.systemPayer()];
       const text =

@@ -60,6 +60,8 @@ export function classifyBreakCause(opts: {
   culpritPrGateStale: boolean;
 }): MainBreakCause {
   const v = (opts.verdict ?? '').toLowerCase();
+  // 0. Explicit infrastructure / machine-kill verdict (w10285: OOM kill, exit 137 with no failed test, runner lost)
+  if (v === 'infrastructure' || v === 'machine failure') return 'infrastructure';
   // 1. Flaky: culprit job couldn't reproduce it, or every failing test was labelled fp
   if (v === 'not reproduced') {
     const infraOnly = opts.failedTests.length === 0 && (opts.jobConclusions.includes('timed_out') || opts.failedSteps.some((s) => s.category === 'setup' || s.category === 'checkout' || s.category === 'cache'));

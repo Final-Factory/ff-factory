@@ -49,6 +49,42 @@ export const LOTHDESKTOP_GATE: LoadGateSettings = { pauseAtPct: 70, resumeBelowP
 export const LOAD_GATES: Record<string, LoadGateSettings> = {};
 
 /**
+ * w10285: memory admission gate for shared low-RAM CI hosts (e.g. biscuit, 26.5 GB RAM + 8 GB swap).
+ * Suspends idle runner listeners while available RAM or swap free is below the CI job's headroom (never touches a
+ * running CI job, never changes runner count), and resumes them automatically once memory recovers.
+ */
+export interface MemGateSettings {
+  /** Suspend idle runners when available RAM falls below this (GB). */
+  pauseBelowAvailGB: number;
+  /** Resume idle runners once available RAM reaches at least this (GB). */
+  resumeAtAvailGB: number;
+  /** Suspend idle runners when swap free (with SwapTotal > 0) falls below this (GB). */
+  pauseBelowSwapGB: number;
+  /** Resume idle runners once swap free reaches at least this (GB). */
+  resumeAtSwapGB: number;
+  /** The runners gated: their root folder's last part matches. */
+  runners: RegExp;
+}
+
+export interface MemSnapshot {
+  availGB: number;
+  totalGB: number;
+  swapFreeGB?: number;
+  swapTotalGB?: number;
+}
+
+/** biscuit (26.5 GB RAM + 8 GB swap): pause idle ffu-* runners when free RAM < 13 GB (10 GB CI + 3 GB reserve) or swap free < 1 GB. */
+export const BISCUIT_MEM_GATE: MemGateSettings = {
+  pauseBelowAvailGB: 13,
+  resumeAtAvailGB: 15,
+  pauseBelowSwapGB: 1.0,
+  resumeAtSwapGB: 1.5,
+  runners: /^ffu-/i,
+};
+
+export const MEM_GATES: Record<string, MemGateSettings> = { biscuit: BISCUIT_MEM_GATE };
+
+/**
  * w5916: a person's hold on this machine (config placement.hold, or a drain set by hold_machine), as the portal last said
  * it. While it is on, every runner but an operations runner (isOpsRunner) drains: a listener with a job keeps it and is
  * suspended once the job ends, an idle settled one at once. `confirmedAt` is the portal's last word on it: past
@@ -63,6 +99,8 @@ export interface RunnerHold {
 export interface LoadGateState {
   /** The CPU gate (w3305) is closed. */
   closed: boolean;
+  /** w10285: the memory admission gate is closed (idle runners paused while worker builds hold memory). */
+  memClosed?: boolean;
   /** When the gate last closed or opened. */
   since?: string;
   /** Suspended listeners. Written before each suspend (w5916), so a daemon that dies mid-suspend still resumes it. */
@@ -92,6 +130,10 @@ export const RESUME_RETRY_MAX_MS = 10 * 60_000;
 
 export interface LoadGateDeps {
   settings: LoadGateSettings | undefined;
+  /** w10285: memory admission gate for idle CI runners on low-RAM shared hosts. */
+  memGate?: MemGateSettings;
+  /** w10285: current available RAM and swap snapshot, for memGate. */
+  mem?(): MemSnapshot | undefined;
   procs(): Promise<Proc[]>;
   /** An uncached listing for the look after a suspend (procs may answer with the listing taken before it). */
   freshProcs?(): Promise<Proc[]>;
@@ -145,6 +187,7 @@ export class LoadGate {
     const h = s?.hold;
     this.st = {
       closed: !!s?.closed,
+      ...(s?.memClosed ? { memClosed: true } : {}),
       since: s?.since,
       suspended: Array.isArray(s?.suspended) ? s.suspended : [],
       ...(h && typeof h.why === 'string' && typeof h.since === 'string' && typeof h.confirmedAt === 'string' ? { hold: h } : {}),
@@ -251,12 +294,36 @@ export class LoadGate {
         why = `CPU ${lo.toFixed(0)}% over the last ${g.resumeOverMs / 1000} s (under ${g.resumeBelowPct}%)`;
       }
     }
+    const mg = this.d.memGate;
+    if (!mg) {
+      if (this.st.memClosed) {
+        this.st = { ...this.st, memClosed: false };
+        this.d.write(this.st);
+      }
+    } else {
+      const m = this.d.mem?.();
+      if (m) {
+        const swapLow = !!(m.swapTotalGB && m.swapTotalGB > 0 && m.swapFreeGB !== undefined && m.swapFreeGB < mg.pauseBelowSwapGB);
+        const swapOk = !m.swapTotalGB || m.swapFreeGB === undefined || m.swapFreeGB >= mg.resumeAtSwapGB;
+        if (!this.st.memClosed && (m.availGB < mg.pauseBelowAvailGB || swapLow)) {
+          this.st = { ...this.st, memClosed: true, since: new Date(now).toISOString() };
+          const swapNote = m.swapTotalGB ? `, swap ${m.swapFreeGB?.toFixed(1) ?? '?'} of ${m.swapTotalGB.toFixed(1)} GB free` : '';
+          this.d.log(`ci mem gate: ${m.availGB.toFixed(1)} of ${m.totalGB.toFixed(1)} GB RAM available${swapNote}: idle CI runners wait until >= ${mg.resumeAtAvailGB} GB RAM and >= ${mg.resumeAtSwapGB} GB swap free (w10285)`);
+          this.d.write(this.st);
+        } else if (this.st.memClosed && m.availGB >= mg.resumeAtAvailGB && swapOk) {
+          this.st = { ...this.st, memClosed: false, since: new Date(now).toISOString() };
+          this.d.write(this.st);
+          why = `memory recovered (${m.availGB.toFixed(1)} GB available${m.swapTotalGB && m.swapFreeGB !== undefined ? `, swap ${m.swapFreeGB.toFixed(1)} GB free` : ''})`;
+        }
+      }
+    }
     const held = !!this.st.hold;
     const cpuClosed = !!g && this.st.closed;
+    const memClosed = !!mg && !!this.st.memClosed;
     const scaled = (root: string) => !!this.d.scaledOff?.(root) && !this.d.opsRunner?.(root);
-    // The hold drains every runner but an operations runner; the CPU gate only its own (w3305); the ci_runners setting the
+    // The hold drains every runner but an operations runner; the CPU/mem gates only their own (w3305, w10285); the ci_runners setting the
     // runners it scaled down (w9551).
-    const wants = (root: string) => (held && !this.d.opsRunner?.(root)) || (cpuClosed && !!g && g.runners.test(base(root))) || scaled(root);
+    const wants = (root: string) => (held && !this.d.opsRunner?.(root)) || (cpuClosed && !!g && g.runners.test(base(root))) || (memClosed && !!mg && mg.runners.test(base(root))) || scaled(root);
     // w7060: mustResume is a listener that took a job as it was suspended and whose resume failed: resumed whatever the gate says.
     // w8348: an entry from the old <root>/tmp file (old) is resumed whatever the gate says, and suspended again by this look if
     // the gate or a hold wants it: a forged one never stands for a listener that is in fact running (review of w8348)
@@ -270,7 +337,7 @@ export class LoadGate {
     }
     for (const [pid, until] of this.reconnect) if (until <= now) this.reconnect.delete(pid);
     if (!held && this.st.startOnLift?.length) await this.startLifted();
-    if (held || cpuClosed || this.d.scaledAny?.()) await this.suspendIdle(wants, scaled);
+    if (held || cpuClosed || memClosed || this.d.scaledAny?.()) await this.suspendIdle(wants, scaled);
     else this.report = undefined;
   }
 

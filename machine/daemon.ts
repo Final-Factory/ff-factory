@@ -198,7 +198,7 @@ import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from '.
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { formatThrottleNote, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
-import { cpuSampler, LOAD_GATES, LoadGate, readLoadGateFile, winSuspendScript, writeLoadGateFile } from './loadRunners.ts';
+import { cpuSampler, LOAD_GATES, LoadGate, MEM_GATES, readLoadGateFile, winSuspendScript, writeLoadGateFile, type MemSnapshot } from './loadRunners.ts';
 import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
@@ -1571,6 +1571,8 @@ export class Daemon {
       preempt: (p, why) => this.slotPreemptClose(p, why),
       ramPct: () => this.ramPct(),
       ramWords: () => warnOnly('reading the commit figure', () => this.commitCheck.words(), log),
+      memSnapshot: () => this.memSnapshot(),
+      ciJobs: () => this.runningCiJobs(),
       onGrant: (r) => {
         void warnOnly('a unity-slot grant', () => this.commitCheck.check(`a unity-slot grant to "${r.label}" (${r.holder})`, r.count), log);
         // w6902: an orphaned licensing client would fail the batch Unity this grant starts (machine/licenseHeal.ts)
@@ -1932,6 +1934,8 @@ export class Daemon {
     }
     this.loadGate = new LoadGate({
       settings: machineReal ? LOAD_GATES[cfg.id.toLowerCase()] : undefined,
+      memGate: machineReal ? MEM_GATES[cfg.id.toLowerCase()] : undefined,
+      mem: machineReal ? () => this.memSnapshot() : undefined,
       procs: machineReal ? () => pd.procs() : async () => [],
       freshProcs: machineReal ? () => realUnityDeps(platform).procs() : async () => [],
       cpu: cpuSampler(),
@@ -4996,6 +5000,41 @@ export class Daemon {
     if (l && Date.now() - l.at < 60_000 && l.stats.memTotalBytes) return Math.round((100 * (l.stats.memUsedBytes ?? l.stats.memTotalBytes - l.stats.memFreeBytes)) / l.stats.memTotalBytes);
     // Windows' own numbers; on Linux os.freemem() is MemAvailable (page cache counts as free), so the same sum holds.
     return process.platform === 'win32' || process.platform === 'linux' ? Math.round((100 * (os.totalmem() - os.freemem())) / os.totalmem()) : undefined;
+  }
+
+  /** w10285: active non-parked CI jobs seen within the last 2 min, for CI-aware Unity launch admission. */
+  private runningCiJobs(): number | undefined {
+    if (!this.ciJobsSeen || Date.now() - this.ciJobsSeen.at >= 2 * 60_000) return undefined;
+    return Math.max(0, this.ciJobsSeen.n - (this.ciJobsSeen.parked ?? 0));
+  }
+
+  /** w10285: available RAM and (on Linux) swap snapshot in GB, for CI-aware Unity admission and runner memory gating. */
+  private memSnapshot(): MemSnapshot | undefined {
+    const GB = 1024 ** 3;
+    if (process.platform === 'linux') {
+      try {
+        const text = fs.readFileSync('/proc/meminfo', 'utf8');
+        const read = (k: string) => {
+          const m = new RegExp(`^${k}:\\s+(\\d+)\\s+kB`, 'm').exec(text);
+          return m ? Number(m[1]) / (1024 * 1024) : undefined;
+        };
+        const totalGB = read('MemTotal');
+        const availGB = read('MemAvailable');
+        if (totalGB !== undefined && availGB !== undefined) {
+          const swapTotalGB = read('SwapTotal');
+          const swapFreeGB = read('SwapFree');
+          return { availGB, totalGB, ...(swapTotalGB !== undefined ? { swapTotalGB } : {}), ...(swapFreeGB !== undefined ? { swapFreeGB } : {}) };
+        }
+      } catch {
+        // fall through to lastStats / os.freemem
+      }
+    }
+    const l = this.lastStats;
+    if (l && Date.now() - l.at < 60_000 && l.stats.memTotalBytes) {
+      const used = l.stats.memUsedBytes ?? l.stats.memTotalBytes - l.stats.memFreeBytes;
+      return { availGB: Math.max(0, (l.stats.memTotalBytes - used) / GB), totalGB: l.stats.memTotalBytes / GB };
+    }
+    return { availGB: os.freemem() / GB, totalGB: os.totalmem() / GB };
   }
 
   /** Every Unity editor here, counted now (unity status). */
