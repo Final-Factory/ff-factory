@@ -558,6 +558,7 @@ Otherwise:
 | Over `ffuSlotTargetCapGB` (16 GB), or a low pass | the sweep's window narrows to 24, 6, 1 h, then 15 min until the target fits. An incremental cache no build wrote for the settle time goes on this pass anyway, so it is not counted (w5503) |
 | Still over the cap | `debug/incremental`; the whole target only when no worker holds the slot and nothing runs from it (a held one is kept and listed), and, since w8942, not when it is the machine's most recently written slot target (one warm target per machine: kept and listed) |
 | A low pass (the drive under its soft threshold) | since w8942 (`ffuSlotLowMode` "trim"): a released slot's stale units, the window narrowing only until it fits the cap, and its idle `debug/incremental`, never the whole target; only `debug/incremental` of a held one |
+| A low pass, the slot busy or not (w10356) | each nested target of ffu's own check scripts (`target/compat-base`, `deploy-base`, `sim-switch-b`) that no process uses and nothing wrote for an hour, by `ffuNestedTargetMode` |
 | A critical pass (below the pool's `disk_critical_gb`), or `ffuSlotLowMode` "whole" | the whole target of a slot no running or resumable worker holds, as before w8942 |
 
 **Trim, not whole (w8942).** On m3 every low pass took a released target whole (15.0 GB at 01:33Z, 12.8 GB at 02:53Z and
@@ -568,6 +569,16 @@ over-cap rule took slot2 whole at 19.9 GB on 2026-12-07, so a target still over 
 the machine's most recently written one. Three slots at the cap is 48 GB at most, and below the critical line the whole
 targets still go. daemon.json `ffuSlotLowMode` ("whole") switches back at the next daemon start; the daemon's start line says
 which mode runs.
+
+**Nested targets of a busy slot (w10356).** A slot with a build or a test running keeps its whole target (w6240), and on m5 on
+2026-12-23 all four slots were busy: a low pass at 12 GB free took nothing. ffu's check scripts (`tools/check_snapshot_compat.sh`,
+`rolling_deploy.sh`, `sim_switch.sh`) keep whole cargo targets inside the slot's, 0.4 to 1.8 GB each. No other
+build reads them, and of ffu's tests only `sim_switch` and `rolling_deploy`, handed the server built there. A low pass takes one as an item of its own when all of these hold, checked in the plan and again right before
+the rename, on a fresh process list: no process names it, runs from it or works in it; none of the three scripts, nor a test of the same name, runs anywhere on the machine; nothing in
+it was written for `ffuNestedSettleMinutes` (60); the process list was read and is not empty; it carries cargo's `CACHEDIR.TAG`
+and holds no link. The next run of the script builds its own again. daemon.json `ffuNestedTargetMode`: `warn` (the
+default: listed only, until the lines of real low passes have been read; a read-only run of the planner over m5's slots listed
+4 idle ones, 5.8 GB, and kept the 2 in use), `on` (removed), `off` (the way back, at the next daemon start). The start line says which runs.
 
 **The bound (w5503).** A released slot's target goes back to its last worker's last hour of builds within an hour of the
 release, and to nothing after `ffuSlotIdleDays`; any slot over the cap is swept down to that slot's 15 min of builds, and
@@ -655,10 +666,12 @@ yet a take of an existing slot whose target is empty, or was emptied by the clea
 clean-up pass could act. So before `takeLocked` hands a slot over (before any rescue or reset), `admit`
 (`machine/ffuSlots.ts`, numbers in `machine/ffuSlotAdmission.ts`) works out:
 - **what the hand-over is likely to write**: nothing for a target of 3.5 GB or more on the taker's own branch (a warm slot,
-  never refused); else a cold build less what the target holds. A cold build is **14 GB, measured on m3 on 2026-12-06**
+  never refused); else a cold build less what the target holds, and on another branch at least **8 GB** (w10356): three
+  targets on m5 (9.6 to 11.2 GB) grew 7.7, 9.5 and 9.6 GB after such a hand-over on 2026-12-23, counted until then as 2.8 to
+  4.4 GB, and a full one as nothing. A target a sweep shrinks after the take counts on from its smaller size, never for less. A cold build is **14 GB, measured on m3 on 2026-12-06**
   (11 to 14 GB into a fresh target; 20 to 24 GB over a long session), **a guess on every other machine**. The target is
   sized by a walk of at most 2 s that follows no link and counts a hard-linked file once; a walk cut off counts as a full
-  target, so a slow disk never makes a worker wait. A size is reused for 2 min while the target folder's mtime is unchanged
+  target, so a slow disk never makes a take look like a cold build. A size is reused for 2 min while the target folder's mtime is unchanged
   (a taker in line looks every 30 s). The other holders' targets are walked only when the slot has a need.
 - **the room**: free disk, less what the other live holders' cold builds still have to write (a holder counts for an hour
   after its take, a guess from m3's three cold builds taking 22 to 40 min, and at most what its take was judged to need:
@@ -669,8 +682,7 @@ clean-up pass could act. So before `takeLocked` hands a slot over (before any re
 A slot the worker already holds is never judged. When it switches to another branch (or its checkout is made again), its
 take is dated anew, so the others' sums count its build for an hour from the switch, and the record of the need its last
 hand-over was judged goes, since the switch was not judged (w8948). A slot a sweep freed and gives back is judged like any
-hand-over and dated anew. With several free slots, the first that fits is handed over (a full target
-of another branch rebuilds inside what it has). daemon.json `ffuTakeAdmissionMode` (every OS):
+hand-over and dated anew. With several free slots, the first that fits is handed over. daemon.json `ffuTakeAdmissionMode` (every OS):
 - `warn` (the default): refuses nothing. Every judged hand-over writes one line to `ffu-sandboxes/take-sweep.log`
   (`<iso> ffu-slot w8726 admission (warn): fits|would wait|warm, nothing to check: needs N GB, M GB free (...) for <session>`),
   and a would-wait one is said to the taker too. GB are printed with one decimal, rounded the verdict's way (a refusal shows
