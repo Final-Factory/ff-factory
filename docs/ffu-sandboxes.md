@@ -22,6 +22,7 @@ Under the worker install folder (`FF_WORKER_ROOT`: `F:\ffw` on BEAST, `V:\ffw` o
 | `ffu-sandboxes/slots.json` | each slot's holder (the session id), branch and last use |
 | `ffu-sandboxes/.lock` | a folder made atomically around every change, its `owner` naming the session and process; another worker takes it over at once when that process no longer runs, else after 15 min (w7548) |
 | `ffu-sandboxes/.lock-line` | one ticket per contender for the lock (`<time>-<pid>`): the oldest whose process runs goes next (w7548) |
+| `ffu-sandboxes/.line-seen` | one small file per waiting session (`since=<ms> seen=<ms>`), stamped before and while its take waits for the lock, so a held lock costs nobody their place (w10397) |
 
 The cargo registry, its index and git dependencies are one `CARGO_HOME` per machine, inside the install folder (w5501),
 shared by every slot and every worker's cargo:
@@ -127,7 +128,14 @@ minute is dropped too (Windows soon reuses a pid, review w7552), but an empty or
 when the file last changed (w7548: dropping those made the waiter's next rewrite fail EPERM on Windows, where a file being deleted
 cannot be opened); a ticket write, read or delete that fails EPERM, EBUSY or EACCES is tried again on the next poll; and `take --wait`
 looks again after such an error on the lock or its line (5 in a row end it, said as a permissions problem; a lock folder that fails so for 20 polls in a row, 5 s, ends the take naming the code, and a lock whose owner file could not be written is removed at once, w7571), and
-treats a lock still held after 10 min like a held slot and looks again within its own limit. A refused worker goes in
+treats a lock still held after 10 min like a held slot and looks again within its own limit. 
+A look that finds every slot held leaves its answer in `slots.json` `refused` (w10397, `machine/ffuSlotPlaces.ts`): for 60 s, while the
+slots, their holders' state in the clean-up facts and the queue are as they were judged, a later look by a worker holding no slot and of
+no higher priority gets the same answer without judging every slot again (some git runs per slot, under the lock), and under the lease the daemon
+answers a waiter so without starting a process. A look with a partial process list leaves no such answer. A command that held the lock 30 s
+or more says so, and the daemon logs it (`held the slots' lock for`). When the daemon restarts under a `take`, `ffu-slot` asks again every 5 s for
+up to 5 min, for what is left of its `--wait`; other commands, and a take whose deadline ran out, are not asked twice.
+A refused worker goes in
 line (`slots.json` `waiters`, by its request's priority and then by when it first asked, w8597): while it still asks (within 3 min, as `take --wait` does every
 30 s), a freed slot goes to it before anyone who asked later (each waiter ahead is set aside one slot it could take, never one it
 holds itself, review w7552), and a later take is refused with exit 4 naming who is
