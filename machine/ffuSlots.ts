@@ -47,7 +47,7 @@ import path from 'node:path';
 import { gitSpawnSync, splitGlobal } from '../server/safeGit.ts';
 import type { CleanupFacts } from '../server/cleanupFolders.ts';
 import { MEDIUM_AGENT_VAR } from './mediumFolders.ts';
-import { partialView } from './procView.ts';
+import { cmdlinePartialView } from './procView.ts';
 import { WORK_OPEN, priorityRank, type FfuSlotsReport, type FfuSlotView } from '../shared/types.ts';
 import { FFU_MOVE_AFTER_MS } from '../shared/ffuSlots.ts';
 import { workerCargoHome } from './sharedCaches.ts';
@@ -79,7 +79,7 @@ const FACTS_FRESH_MS = 15 * 60_000;
  * runs to 2026-11-26), so holding a slot through a whole CI wait idles a warm target for hours, and a resumed worker takes
  * one back cheaply: a slot last on its branch is picked first.
  */
-export const FFU_SLOT_WAIT_GRACE_MS = 30 * 60_000;
+export const FFU_SLOT_WAIT_GRACE_MS = 5 * 60_000;
 /**
  * w5885: a holder on a request still marked working keeps its slot this long with no use of it (no take, git index or cargo
  * write), then it is taken like a waiting one. A guess, long beside the ffu loop's slowest measured step (a cold workspace
@@ -101,7 +101,7 @@ export const FFU_SLOT_IDLE_MS = 2 * 60 * 60_000;
 export const FFU_SLOT_CONTENDED_IDLE_MS = 25 * 60_000;
 /** w8597 (third review): how long after the daemon's whole-view free a take with a partial view may still reset the slot. */
 export const FREED_FRESH_MS = 3 * 60_000;
-export const FFU_SLOT_CONTENDED_WAIT_MS = 10 * 60_000;
+export const FFU_SLOT_CONTENDED_WAIT_MS = 5 * 60_000;
 /**
  * w5885 (lothsahn's note, 2026-11-26: "A worker with two checkouts may lease a second ffu slot, one slot per checkout and per
  * branch, when one is free"): the most slots one worker holds at once. Two covers the case that note came from (w5475: a map
@@ -1955,7 +1955,9 @@ function contention(d: FfuSlotDeps, st: FfuSlotState, asking: boolean, never = f
   };
   // Third review: the shorter limits take a slot only for a worker that has none, never someone's first for another's second
   const takers = active.filter((w) => heldSlots(st, w.session).length === 0).length;
-  if (never || (!asking && !takers)) return quiet;
+  // w10073: portal-queued FFU requests (held Queued by PR #2387 instead of entering the local wait line) also count as contention.
+  const queued = d.facts?.at && d.now() - Date.parse(d.facts.at) <= FACTS_FRESH_MS ? (d.facts.ffuQueued ?? []) : [];
+  if (never || (!asking && !takers && !queued.length)) return quiet;
   // Review: only when the older rules leave no slot free for another and no new slot can be made (the cap, or the disk): a take
   // with room makes a slot instead of resetting a holder's checkout
   const gb = d.freeGB(d.root);
@@ -1965,8 +1967,8 @@ function contention(d: FfuSlotDeps, st: FfuSlotState, asking: boolean, never = f
   const verdicts = new Map(st.slots.map((s) => [s, slotFree(d, s, quiet)] as const));
   if (st.slots.some((s) => s.holder !== d.session && verdicts.get(s)!.free && !pinBarred(d, s.id))) return { ...quiet, verdicts };
   const askers = [...(asking ? [d.session] : []), ...active.filter((w) => heldSlots(st, w.session).length === 0).map((w) => w.session)];
-  const ranks = askers.map((x) => sessionPriority(d.facts, x));
-  return { ...quiet, contended: true, need: (asking ? 1 : 0) + takers, top: Math.max(...ranks), askers: ranks };
+  const ranks = [...askers.map((x) => sessionPriority(d.facts, x)), ...queued];
+  return { ...quiet, contended: true, need: (asking ? 1 : 0) + takers + queued.length, top: Math.max(...ranks), askers: ranks };
 }
 
 type SlotVerdict = ReturnType<typeof slotFree>;
@@ -2956,7 +2958,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     say: (s) => void process.stderr.write(s),
     sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
     procs: () => listCommandLinesSync(),
-    partialView: () => partialView(),
+    partialView: () => cmdlinePartialView(),
   };
 }
 

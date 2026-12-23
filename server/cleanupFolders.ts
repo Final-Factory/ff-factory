@@ -92,6 +92,12 @@ export interface CleanupFacts {
   deadSlotCaches?: string[];
   /** w8594: the dead-cache rule's mode, with deadSlotCaches. */
   deadSlotCacheMode?: 'warn' | 'on';
+  /**
+   * w10073: priority ranks of open Queued FFU requests in the ledger that can run on this machine.
+   * Since PR #2387 holds excess FFU work Queued on the portal instead of starting workers on full machines,
+   * `machine/ffuSlots.ts` treats non-empty `ffuQueued` as contention so idle/stopped/CI-waiting slots free promptly.
+   */
+  ffuQueued?: number[];
 }
 
 export interface FolderRow {

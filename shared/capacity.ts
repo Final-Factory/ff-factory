@@ -453,6 +453,27 @@ export function isCargoRepo(repo: string | undefined): boolean {
   return n === 'final-factory/ffu' || n === 'ffu';
 }
 
+/**
+ * w10073: whether a request is FFU (Rust/cargo) work for ffu-slot placement, disk admission and in-flight counting.
+ * Matches explicit `Final-Factory/ffu` repos (isCargoRepo) and agent-seat requests filed without `repo` whose title
+ * or brief clearly targets FFU (e.g. "FFU: ...", "Repo Final-Factory/ffu", `crates/ffu-`), while excluding explicit
+ * non-FFU repos, game-sandbox (Unity) requests, and portal/ffbox/ff-agents/skill requests that merely mention FFU.
+ */
+export function isFfuCargoWork(
+  w: Partial<Pick<WorkItem, 'repo' | 'needs' | 'title' | 'brief'>> | undefined,
+  text = '',
+): boolean {
+  if (!w) return false;
+  if (isCargoRepo(w.repo)) return true;
+  if (w.repo?.trim()) return false;
+  if (w.needs === 'game') return false;
+  const title = w.title ?? '';
+  if (NON_GAME.test(title) || /\bff\s+factory\b|\bskill\b/i.test(title)) return false;
+  if (/\bffu\b/i.test(title)) return true;
+  const body = [w.brief, text].filter((t): t is string => !!t);
+  return body.some((t) => /\bfinal-factory\/ffu\b|\bcrates\/ffu-|\bffu-slot\b/i.test(t));
+}
+
 /** The cargoShort reason for a drive with `freeBytes` free (w3396/w10073), or undefined when it has room. */
 export function cargoShortOf(freeBytes: number | undefined, warnGB?: number): string | undefined {
   if (freeBytes === undefined) return undefined;
@@ -538,8 +559,8 @@ export function ffuMoveOffers(places: readonly { id: string; online: boolean; ro
  * of `ids` is known to have one, or none is known to be full, or `w` is not FFU work, every one stays (a computer with no
  * report is neither). `passed`: the full ones left out, each with why. `given`: that pass already made (roomShares), used instead.
  */
-export function ffuSlotsPass(w: Partial<Pick<WorkItem, 'repo'>>, ids: readonly string[], fit: Readonly<Record<string, RoomFit>> | undefined, given?: readonly { id: string; why: string }[]): { ids: string[]; passed: { id: string; why: string }[] } {
-  if (!isCargoRepo(w.repo)) return { ids: [...ids], passed: [] };
+export function ffuSlotsPass(w: Partial<Pick<WorkItem, 'repo' | 'needs' | 'title' | 'brief'>>, ids: readonly string[], fit: Readonly<Record<string, RoomFit>> | undefined, given?: readonly { id: string; why: string }[]): { ids: string[]; passed: { id: string; why: string }[] } {
+  if (!isFfuCargoWork(w)) return { ids: [...ids], passed: [] };
   // The pass the room shares made for it against the room older work leaves (RoomShare.ffuPassed): the Queued line, the WRONG
   // flag and decide_work queue read that one, so they name the computer its share names.
   if (given) return { ids: ids.filter((id) => !given.some((g) => g.id === id)), passed: given.filter((g) => ids.includes(g.id)) };
@@ -581,7 +602,7 @@ export function legacyUnfitWhy(pair: Pick<WorkPair, 'legacyData'>, id: string, f
 export function buildWorkOf(w: (Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'> & Partial<Pick<WorkItem, 'timedBrief' | 'timedMark' | 'timedLeg' | 'repo' | 'windowMark' | 'liveView' | 'build'>> & { pair?: unknown }) | undefined, text = ''): string | undefined {
   if (!w) return 'game-repo work (a game sandbox and its Unity editor)';
   if (needsOf(w) === 'game') return 'game-repo work (a game sandbox and its Unity editor)';
-  if (isCargoRepo(w.repo)) return 'FFU work (an ffu build slot, cargo builds and tests)';
+  if (isFfuCargoWork(w, text)) return 'FFU work (an ffu build slot, cargo builds and tests)';
   if (w.pair) return 'a pair run (game players on two computers)';
   if (w.timedLeg || needsTimed(w as Parameters<typeof needsTimed>[0], text)) return 'timed work (a benchmark, a perf A/B or a probe)';
   if (needsLive(w, text)) return 'Live view work (an editor with a window)';
@@ -768,7 +789,7 @@ export function unfitWhy(w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'
   // w5965: a player from before w5297 (the 0.50 line) writes the owner's own data folder, which a fenced worker cannot
   // write (Windows: LocalLow, labelled Medium; SHGetKnownFolderPath ignores a child's USERPROFILE, so it cannot be moved).
   // w3396: an FFU worker's cargo target grows to many GB; a drive under the line takes none until the clean-up frees it.
-  if (f.cargoShort && isCargoRepo(w.repo)) return `${id}: ${f.cargoShort}`;
+  if (f.cargoShort && isFfuCargoWork(w)) return `${id}: ${f.cargoShort}`;
   // w2459: a pair run that needs Steam (lobbies, a Steam host or join) goes only where Steam is signed in.
   if (w.pair?.steam) {
     const lacks = steamLacks(id, f.steam);

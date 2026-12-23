@@ -1320,6 +1320,8 @@ export class Daemon {
   private owners?: Record<string, SessionOwner>;
   /** w9027: when the portal last sent owners (cleanup facts' ownersAt). */
   private ownersAt?: string;
+  /** w10073: priority ranks of open Queued FFU requests on the portal that can run here. */
+  private ffuQueued: number[] = [];
   private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
 
   /**
@@ -3367,6 +3369,7 @@ export class Daemon {
       live: sessionIds,
       resumable: [...this.resumable],
       ...(this.owners ? { owners: this.owners, ...(this.ownersAt ? { ownersAt: this.ownersAt } : {}) } : {}),
+      ...(this.ffuQueued.length ? { ffuQueued: this.ffuQueued } : {}),
       open: this.staleCtx?.open ?? [],
       closed: this.staleCtx?.closed ?? [],
       ...(this.staleCtx ? { contextAt: this.staleCtx.at } : {}),
@@ -8648,6 +8651,7 @@ export class Daemon {
           this.owners = msg.owners;
           this.ownersAt = new Date().toISOString();
         }
+        this.ffuQueued = msg.ffuQueued ?? [];
         this.writeCleanupFacts();
         return;
       case 'welcome': {
@@ -8659,6 +8663,7 @@ export class Daemon {
           this.owners = msg.owners;
           this.ownersAt = new Date().toISOString();
         }
+        this.ffuQueued = msg.ffuQueued ?? [];
         this.portalSessions = new Set(msg.sessions.map((s) => s.id));
         this.welcomed = true;
         this.welcomedLink = this.ws;
