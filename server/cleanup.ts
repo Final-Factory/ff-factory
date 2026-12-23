@@ -137,6 +137,8 @@ export interface CleanupItem {
   members?: string[];
   /** Those of `members` that are asked about again, each by itself, right before their rename (w10356: a busy slot's nested targets). */
   recheck?: string[];
+  /** Set only for the look after a nested target's rename (w10356): the name it has until it is deleted or put back. */
+  movedTo?: string;
   /** An ffu-runner-work item: its runner's folder, so a job started since the plan is found again right before the rename (w5502). */
   runner?: string;
   /**
@@ -1677,6 +1679,26 @@ type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
 const NESTED_RULE = 'ffu-slot-nested-target';
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
 
+/**
+ * w10356: a nested target is asked about once more after its rename, while the delete can still be called off. A script that
+ * started after the last look, and would reuse the folder without writing to it, is in this process list: the folder gets its
+ * name back. One that starts later finds no folder and builds its own. Why it was kept, or undefined when the renamed copy may go,
+ * which it also may once the script has made the folder again: nothing knows the copy's name.
+ */
+async function putBackIfUsed(from: string, doomed: string, why: string, busyNow?: BusyNow): Promise<string | undefined> {
+  if (doomed === from) return undefined;
+  const busy = await askAgain({ path: from, rule: NESTED_RULE, why, movedTo: doomed }, busyNow);
+  if (!busy) return undefined;
+  if (await fs.promises.lstat(from).catch(() => undefined)) return undefined;
+  try {
+    await fs.promises.rename(doomed, from);
+    return `kept: ${busy} (put back after its rename)`;
+  } catch (e) {
+    // Never deleted here: made again in this moment, or refused. The renamed copy goes as a leftover on a later pass.
+    return `renamed, not deleted: ${busy}, and it could not be put back (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`;
+  }
+}
+
 async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow): Promise<boolean> {
   if (it.members) return removeMembers(it, out, busyNow);
   // A dead FUSE mount inside comes off first (EBUSY otherwise); a live one refuses the entry whole (w5276).
@@ -1703,6 +1725,13 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
     // Already gone (an item inside one removed earlier in the pass, or planned twice): neither failed nor freed (w5284).
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return true;
     out.failed.push({ path: it.path, why: `in use (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
+    return false;
+  }
+  const used = nested ? await putBackIfUsed(it.path, doomed, it.why, busyNow) : undefined;
+  if (used) {
+    await noteOurDelete(it.path, times);
+    await restoreFolderTimes(times);
+    out.failed.push({ path: it.path, why: used });
     return false;
   }
   try {
@@ -1767,6 +1796,11 @@ async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow
         const busy = it.recheck?.includes(m) ? await askAgain({ path: m, rule: NESTED_RULE, why: it.why }, busyNow) : undefined;
         if (busy) throw new Error(`kept: ${busy}`);
         const doomed = await renameAway(m);
+        const used = it.recheck?.includes(m) ? await putBackIfUsed(m, doomed, it.why, busyNow) : undefined;
+        if (used) {
+          await noteOurDelete(m, times);
+          throw new Error(used);
+        }
         await removeTree(doomed);
       } else await fs.promises.unlink(m);
       bytes += size;

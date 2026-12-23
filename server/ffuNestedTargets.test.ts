@@ -40,7 +40,7 @@ test('w10356: a busy slot gives up its unused nested targets on a low pass, and 
   const p = await plan(root, { low: true, procs, settings: ON });
   assert.deepEqual(p.items.map((i) => rel(root, i.path)).sort(), NESTED_TARGETS.map((n) => `ffu-sandboxes/slot1/target/${n}`));
   assert.ok((p.held ?? []).some((h) => h.path === tg), 'the busy target itself is still kept, and said');
-  // The first step's second part sees a busy slot too. The busy re-check plans without `low` (machine/daemon.ts), so it takes none.
+  // The first step's second part sees a busy slot too. The busy re-check takes none on a disk with room; under the ffu floor it plans `low` too (machine/daemon.ts, w10337).
   assert.equal(taken(root, await plan(root, { low: true, procs, settings: ON, scope: 'ffu-slots-sweep' })).length, 3);
   assert.equal(taken(root, await plan(root, { procs, settings: ON, scope: 'ffu-busy-retry', slots: ['slot1'] })).length, 0);
   // Not on a disk with room; not with the switch off; only listed with warn.
@@ -66,6 +66,11 @@ test('w10356: a nested target stays while anything uses it: a process, its scrip
   for (const s of ['check_snapshot_compat', 'rolling_deploy', 'sim_switch']) await kept(s, { procs: [...busy, { pid: 6, ppid: 1, name: 'bash', cmd: `bash tools/${s}.sh` }] });
   // Its test run by hand, with no script around it: it takes the server's path from its environment.
   await kept('the test itself', { procs: [...busy, { pid: 6, ppid: 1, name: 'cargo', cmd: 'cargo test --test sim_switch' }] });
+  await kept('its crate tested by hand', { procs: [...busy, { pid: 6, ppid: 1, name: 'cargo', cmd: 'cargo test -p ffu-server' }] });
+  await kept('a relative path', { procs: [...busy, { pid: 6, ppid: 1, name: 'x', cmd: 'x --from target/deploy-base/release/ffu-server' }] });
+  await kept('a Git Bash path', { procs: [...busy, { pid: 6, ppid: 1, name: 'x', cmd: '/d/ffw/ffu-sandboxes/slot1/target/deploy-base/release/ffu-server' }] });
+  for (const cmd of ['bash.exe', 'cargo.exe', 'ffu-server.exe']) await kept(`${cmd}, its command line unreadable`, { procs: [...busy, { pid: 6, ppid: 1, name: cmd, cmd }] });
+  assert.deepEqual(taken(root, await plan(root, { low: true, settings: ON, procs: [...busy, { pid: 6, ppid: 1, name: 'cargo', cmd: 'cargo test -p ffu-sim' }, { pid: 7, ppid: 1, name: 'git', cmd: 'git log feature-deploy-base' }] })), [own], 'another crate, another word');
   await kept('the process list came back empty', { procs: [], places: [{ pid: 9, cwd: root }] });
   nested(tg, 'deploy-base', 59);
   await kept('written 59 min ago', { procs: busy });
@@ -125,6 +130,78 @@ test('w10356: a script that starts while a nested target is measured keeps it; a
   assert.ok(Math.abs(fs.statSync(tg).mtimeMs - before) < 5, "the slot's target keeps its own last write");
 });
 
+const SCRIPT = { pid: 6, ppid: 1, name: 'bash', cmd: 'bash tools/rolling_deploy.sh' };
+const cleanCopies = (tg: string) => fs.readdirSync(tg).filter((n) => /\.ffclean-\d+$/.test(n));
+
+test('w10356: a script that starts between the last look and the rename gets the folder back, alone or in a sweep', async (t) => {
+  const root = setup(t);
+  const tg = target(root, 'slot1', 3);
+  const n = nested(tg, 'deploy-base', 61);
+  const before = fs.statSync(tg).mtimeMs;
+  const item = { path: n, rule: 'ffu-slot-nested-target', why: 'x', base: path.dirname(tg) };
+  // In no list while the folder has its name, in the first one after.
+  const renamed = async () => (fs.existsSync(n) ? [LAUNCHD] : [LAUNCHD, SCRIPT]);
+  const run = await runCleanup([item], guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD], undefined, () => NOW, async () => [], renamed));
+  assert.deepEqual([run.removed, run.bytes], [[], 0]);
+  assert.match(run.failed[0]!.why, /^kept: since the plan: a script.*put back after its rename/);
+  assert.equal(fs.statSync(path.join(n, 'release', 'ffu-server')).size, 100);
+  assert.deepEqual(cleanCopies(tg), []);
+  assert.ok(Math.abs(fs.statSync(tg).mtimeMs - before) < 5, 'the look leaves no write on the slot');
+  // A program started from it shows the new name after the rename; an unreadable list keeps it as well.
+  const places = async () => cleanCopies(tg).map((c) => ({ pid: 9, exe: path.join(tg, c, 'release', 'ffu-server') }));
+  const ran = await runCleanup([item], guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD], undefined, () => NOW, places));
+  assert.match(ran.failed[0]!.why, /a program runs from it.*put back/);
+  const blind = await runCleanup([item], guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD], undefined, () => NOW, async () => [], async () => (fs.existsSync(n) ? [LAUNCHD] : undefined)));
+  assert.match(blind.failed[0]!.why, /could not be read.*put back/);
+  assert.ok(fs.existsSync(path.join(n, 'release', 'ffu-server')));
+  // The script made its own again meanwhile: that one stays, the renamed copy goes.
+  const remade = async () => {
+    if (fs.existsSync(n)) return [LAUNCHD];
+    fs.mkdirSync(n);
+    fs.writeFileSync(path.join(n, 'mine'), '');
+    return [LAUNCHD, SCRIPT];
+  };
+  const again = await runCleanup([item], guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD], undefined, () => NOW, async () => [], remade));
+  assert.deepEqual([again.failed, fs.readdirSync(n), cleanCopies(tg)], [[], ['mine'], []]);
+  // As a member of a sweep of the whole target.
+  const root2 = setup(t);
+  const tg2 = unitTarget(root2, 'slot1');
+  const n2 = nested(tg2, 'compat-base', 24 * 60);
+  const p2 = await plan(root2, { low: true, procs: [LAUNCHD], settings: ON });
+  const swept = await runCleanup(p2.items, guard(root2), ffuSlotBusyNow(root2, async () => [LAUNCHD], undefined, () => NOW, async () => [], async () => (fs.existsSync(n2) ? [LAUNCHD] : [LAUNCHD, SCRIPT])));
+  assert.match(swept.failed[0]!.why, /put back after its rename/);
+  assert.ok(fs.existsSync(path.join(n2, 'release', 'ffu-server')));
+  assert.deepEqual(cleanCopies(tg2), []);
+});
+
+test('w10356: a renamed copy an interrupted removal left is taken by a later low pass, tag or not', async (t) => {
+  const root = setup(t);
+  const tg = target(root, 'slot1', 0);
+  const c = nested(tg, 'deploy-base.ffclean-1', 61);
+  fs.rmSync(path.join(c, 'CACHEDIR.TAG'));
+  fs.utimesSync(c, (NOW - 61 * MIN) / 1000, (NOW - 61 * MIN) / 1000);
+  nested(tg, 'other.ffclean-1', 61);
+  const p = await plan(root, { low: true, procs: [test_bin(tg)], settings: ON });
+  assert.deepEqual(taken(root, p), ['ffu-sandboxes/slot1/target/deploy-base.ffclean-1']);
+  await runCleanup(p.items.filter((i) => i.path === c), guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD], undefined, () => NOW, async () => []));
+  assert.ok(!fs.existsSync(c));
+});
+
+test('w10356: with nothing in daemon.json a low pass removes them, and off or warn there does not', async (t) => {
+  for (const [cfg, left] of [[{}, false], [{ ffuNestedTargetMode: 'warn' }, true], [{ ffuNestedTargetMode: 'off' }, true], [{ ffuNestedTargetMode: 'On' }, true]] as const) {
+    const root = setup(t);
+    const tg = target(root, 'slot1', 0);
+    const n = nested(tg, 'deploy-base', 61);
+    const bin = path.join(tg, 'debug', 'deps', 'ffu_sim-1');
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.writeFileSync(bin, 'x');
+    const { ffuNestedTargetMode } = runnerFirstSettings(cfg, 'darwin');
+    const p = await plan(root, { low: true, procs: [test_bin(tg)], settings: { ffuNestedTargetMode } });
+    await runCleanup(p.items, guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD, test_bin(tg)], undefined, () => NOW, async () => []));
+    assert.deepEqual([fs.existsSync(n), fs.existsSync(bin)], [left, true], JSON.stringify(cfg));
+  }
+});
+
 test('w10356: right before the removal it is checked again, by itself: a run elsewhere in the slot does not stop it, a use of it does', async (t) => {
   const root = setup(t);
   const tg = target(root, 'slot1', 0);
@@ -143,13 +220,13 @@ test('w10356: right before the removal it is checked again, by itself: a run els
   assert.match((await links(item))!, /link or junction/);
 });
 
-test('w10356: the switch: warn everywhere, daemon.json wins, and the start line says it', () => {
+test('w10356: the switch: on everywhere, daemon.json wins, a mistyped value only lists, and the start line says it', () => {
   const mode = (cfg: object, p: NodeJS.Platform) => runnerFirstSettings(cfg, p).ffuNestedTargetMode;
-  assert.deepEqual([mode({}, 'darwin'), mode({}, 'win32'), mode({}, 'linux')], ['warn', 'warn', 'warn']);
+  assert.deepEqual([mode({}, 'darwin'), mode({}, 'win32'), mode({}, 'linux')], ['on', 'on', 'on']);
   assert.equal(mode({ ffuNestedTargetMode: 'off' }, 'darwin'), 'off');
   assert.equal(mode({ ffuNestedTargetMode: 'on' }, 'win32'), 'on');
   assert.equal(mode({ ffuNestedTargetMode: 'of' }, 'darwin'), 'warn', 'a mistyped way back removes nothing');
   assert.equal(INSTALL_LEFTOVER_DEFAULTS.ffuNestedTargetMode, 'warn', 'a caller that says nothing removes nothing');
   assert.match(ffuNestedTargetModeLine({ ffuNestedTargetMode: 'off' }, 'darwin'), /: off \(daemon\.json ffuNestedTargetMode\)/);
-  assert.match(ffuNestedTargetModeLine({}, 'darwin'), /: warn \(the default\)/);
+  assert.match(ffuNestedTargetModeLine({}, 'darwin'), /: on \(the default\)/);
 });

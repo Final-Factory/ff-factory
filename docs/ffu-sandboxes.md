@@ -613,12 +613,24 @@ which mode runs.
 **Nested targets of a busy slot (w10356).** A slot with a build or a test running keeps its whole target (w6240), and on m5 on
 2026-12-23 all four slots were busy: a low pass at 12 GB free took nothing. ffu's check scripts (`tools/check_snapshot_compat.sh`,
 `rolling_deploy.sh`, `sim_switch.sh`) keep whole cargo targets inside the slot's, 0.4 to 1.8 GB each. No other
-build reads them, and of ffu's tests only `sim_switch` and `rolling_deploy`, handed the server built there. A low pass takes one as an item of its own when all of these hold, checked in the plan and again right before
-the rename, on a fresh process list: no process names it, runs from it or works in it; none of the three scripts, nor a test of the same name, runs anywhere on the machine; nothing in
-it was written for `ffuNestedSettleMinutes` (60); the process list was read and is not empty; it carries cargo's `CACHEDIR.TAG`
-and holds no link. The next run of the script builds its own again. daemon.json `ffuNestedTargetMode`: `warn` (the
-default: listed only, until the lines of real low passes have been read; a read-only run of the planner over m5's slots listed
-4 idle ones, 5.8 GB, and kept the 2 in use), `on` (removed), `off` (the way back, at the next daemon start). The start line says which runs.
+build reads them, and of ffu's tests only `sim_switch` and `rolling_deploy`, handed the server built there. A low pass takes one
+as an item of its own when all of these hold, checked in the plan, again right before the rename and once more after it, each
+time on a fresh process list:
+- no process names it (a relative or Git Bash path too), runs from it or works in it;
+- none of the three scripts, a test of the same name, or a `cargo test` of `ffu-server` runs anywhere on the machine;
+- no `bash.exe`, `sh.exe`, `cargo.exe` or `ffu*.exe` runs whose command line Windows will not show;
+- nothing in it was written for `ffuNestedSettleMinutes` (60);
+- the process list was read and is not empty;
+- it carries cargo's `CACHEDIR.TAG` and holds no link.
+
+A use found after the rename gives the folder its name back, so a script that starts at the last moment keeps it. What is left
+is a script that starts, and reads the folder, in the instant between the look and the rename and needs it again before it is
+put back: that run fails and its next one rebuilds. The next run of a script always builds its own again.
+
+daemon.json `ffuNestedTargetMode`: `on` (the default since m5's first low pass in `warn`, 2026-12-23 12:16Z at 17.6 GB free, listed
+eight of them, 12.7 GB, unwritten for 66 min to 7.4 h), `warn` (listed only; a mistyped value too), `off` (the way back, at the
+next daemon start). On a machine with `machineConfig: "enforce"` set it in the machine config file's `daemon` section as well
+([machine-config.md](machine-config.md)): an update takes a key the file lacks out of daemon.json, and unset means `on`. The start line says which runs.
 
 **The bound (w5503).** A released slot's target goes back to its last worker's last hour of builds within an hour of the
 release, and to nothing after `ffuSlotIdleDays`; any slot over the cap is swept down to that slot's 15 min of builds, and

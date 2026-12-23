@@ -88,8 +88,8 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ffuTakeAdmissionMode: '"warn"',
   runnerTargetMode: '"on"',
   deadLeftoversMode: '"on"',
-  // w10356: INSTALL_LEFTOVER_DEFAULTS (server/installLeftovers.ts).
-  ffuNestedTargetMode: '"warn"',
+  // w10356: unset reads on (runnerFirstSettings, server/installLeftovers.ts).
+  ffuNestedTargetMode: '"on"',
   machineStandard: '"heal"',
 };
 
