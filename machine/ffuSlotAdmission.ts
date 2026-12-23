@@ -31,10 +31,11 @@ export const FFU_COLD_BUILD_GB = 14;
  * w10356: what a hand-over to another branch writes at least, in GB, however full the target is: cargo keeps the last branch's
  * units beside the new ones. MEASURED ON M5 on 2026-12-23, target sizes at the take and one to four hours later: slot1 9.7 to
  * 19.3 GB, slot4 11.2 to 20.7, slot2 9.6 to 17.3 (7.7 to 9.6 GB each). Until then a target of 14 GB or more needed nothing, and
- * a take at 19.5 GB free was logged "warm, nothing to check". A guess on every other machine. With the 15 GB warning line and
+ * a take at 19.5 GB free was logged "warm, nothing to check". A guess on every other machine, but no lower on Linux: a whole test
+ * build in a slot there is 9.3 GB once ffu #3166 drops split-debuginfo (w10522; w6298's figure of 2026-11-27, not measured again). With the 15 GB warning line and
  * the cold build above, a machine at the 30 GB placement floor with no other build writing still admits any take.
  */
-export const FFU_HANDOVER_GB = 8;
+export const FFU_HANDOVER_GB = 10;
 /**
  * What a target grows to over a long session, in GB: 20-24 measured on m3 the same day, a guess elsewhere. Not used to refuse
  * (the clean-up's 16 GB cap and its stale-unit sweeps answer that growth); each line says it, so the switch can be judged.

@@ -726,7 +726,7 @@ yet a take of an existing slot whose target is empty, or was emptied by the clea
 clean-up pass could act. So before `takeLocked` hands a slot over (before any rescue or reset), `admit`
 (`machine/ffuSlots.ts`, numbers in `machine/ffuSlotAdmission.ts`) works out:
 - **what the hand-over is likely to write**: nothing for a target of 3.5 GB or more on the taker's own branch (a warm slot,
-  never refused); else a cold build less what the target holds, and on another branch at least **8 GB** (w10356): three
+  never refused); else a cold build less what the target holds, and on another branch at least **10 GB** (w10356): three
   targets on m5 (9.6 to 11.2 GB) grew 7.7, 9.5 and 9.6 GB after such a hand-over on 2026-12-23, counted until then as 2.8 to
   4.4 GB, and a full one as nothing. A target a sweep shrinks after the take counts on from its smaller size, never for less. A cold build is **14 GB, measured on m3 on 2026-12-06**
   (11 to 14 GB into a fresh target; 20 to 24 GB over a long session), **a guess on every other machine**. The target is
@@ -1088,7 +1088,10 @@ What the design takes from them:
   three switches. The cap would then trim it constantly, and every build on it waits behind cargo's lock. The lock
   count in the table is 0 only because the builds ran with `--quiet`, which hides cargo's "Blocking waiting for file
   lock" message, so it does not show whether the builds waited.
-- **The cap is 16 GB.** That is about 2.4 × a fresh target (6.8 GB), so roughly two branches stay warm. With the default
+- **The cap is 16 GB.** That is about 2.4 × a fresh target (6.8 GB), so roughly two branches stay warm. On Linux a
+  whole test build is 9.3 GB once ffu #3166 drops `split-debuginfo` (w10522; 7.7 before, w6298's figures of 2026-11-27): one
+  build fits, two do not, so the sweep narrows to the newest. That change gives every unit a new hash. The old ones, `.dwo`
+  files included, go by the rule above once each test binary has been built again; until then a slot holds both (about 17 GB). With the default
   of 4 slots the worst case is 64 GB.
 
 The Mac leg (the same script, `measure-portable.sh`) was handed up as its own request. On w3747 (ffu CI on FFBox),
