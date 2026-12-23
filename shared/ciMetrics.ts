@@ -312,5 +312,6 @@ export interface CiScoreboardReply {
     before: CiWindowSnapshot;
     after: CiWindowSnapshot;
   };
+  comparisonNote?: string;
   retiredHistory?: { metricId: string; label: string; retiredAt?: string; retiredReason?: string; daysRecorded: number; lastDay?: string; lastValue?: number }[];
 }

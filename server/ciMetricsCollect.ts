@@ -26,15 +26,29 @@ import {
 type Runner = (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>;
 
 const EVERY_MS = 5 * 60_000;
+const BACKFILL_FAST_EVERY_MS = 45_000;
 const INITIAL_DELAY_MS = 45_000;
 const DAY_MS = 86_400_000;
-/** Max job-detail API calls per repo per 5-min tick: keeps REST usage well below GitHub's 5,000/hr limit. */
+/** Max job-detail API calls per repo per tick: scales with GitHub REST budget headroom while staying well below 5,000/hr. */
 const LIVE_JOBS_PER_LOOK = 25;
-const BACKFILL_JOBS_PER_LOOK = 20;
+const BACKFILL_JOBS_FAST = 120;
+const BACKFILL_JOBS_MEDIUM = 40;
+const BACKFILL_JOBS_LOW = 20;
+const BACKFILL_FAST_REMAINING = 2000;
+const BACKFILL_MEDIUM_REMAINING = 1000;
+const JOB_FETCH_CONCURRENCY = 4;
 const BACKFILL_MAX_DAYS = 90;
 const BACKFILL_DEFAULT_DAYS = 30;
 const PR_BACKFILL_PAGES_PER_LOOK = 2;
 const HARD_LOW_REMAINING = 150;
+
+/** Choose how many backfill runs to fetch per repo in one look based on remaining GitHub REST budget. */
+export function backfillBudgetFor(remaining: number | undefined): number {
+  if (remaining === undefined || remaining >= BACKFILL_FAST_REMAINING) return BACKFILL_JOBS_FAST;
+  if (remaining >= BACKFILL_MEDIUM_REMAINING) return BACKFILL_JOBS_MEDIUM;
+  if (remaining >= GH_LOW_REMAINING) return BACKFILL_JOBS_LOW;
+  return 0;
+}
 
 // ---------------------------------------------------------------- pure classification & parsing
 
@@ -270,6 +284,8 @@ export interface CiMetricsGh {
   jobs(repo: string, runId: number, attempt: number): Promise<RawGhJob[]>;
   /** Pull requests sorted by updated_at desc. */
   prs(repo: string, page: number): Promise<CiPrRecord[]>;
+  /** Fetch a single pull request by number (for on-demand merge-time refresh). */
+  pr?(repo: string, pr: number): Promise<CiPrRecord | undefined>;
 }
 
 const said = (r: RunResult) => (r.stderr || r.stdout || `exit ${r.code}`).trim().split('\n')[0]!.slice(0, 200);
@@ -399,6 +415,10 @@ export function ghCiMetrics(runnerFor: (what: string) => Runner, who?: () => str
       const q = `repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`;
       return parseGhPrs(repo, await get(`PRs of ${repo}`, q));
     },
+    pr: async (repo, pr) => {
+      const q = `repos/${repo}/pulls/${pr}`;
+      return parseGhPrs(repo, [await get(`PR #${pr} of ${repo}`, q)])[0];
+    },
   };
 }
 
@@ -424,6 +444,8 @@ function dayMinus(isoDay: string, days: number): string {
 export class CiMetricsCollector {
   private timer?: NodeJS.Timeout;
   private startTimer?: NodeJS.Timeout;
+  private backfillTimer?: NodeJS.Timeout;
+  private closed = false;
   private busy = false;
   private lastError = '';
   private readonly d: CiMetricsCollectorDeps;
@@ -441,6 +463,7 @@ export class CiMetricsCollector {
 
   start() {
     if (dryRun()) return this;
+    this.closed = false;
     this.timer = setInterval(() => void this.look(), EVERY_MS);
     this.timer.unref?.();
     this.startTimer = setTimeout(() => void this.look(), INITIAL_DELAY_MS);
@@ -449,8 +472,24 @@ export class CiMetricsCollector {
   }
 
   close() {
+    this.closed = true;
     if (this.timer) clearInterval(this.timer);
     if (this.startTimer) clearTimeout(this.startTimer);
+    if (this.backfillTimer) clearTimeout(this.backfillTimer);
+  }
+
+  /** Fetch one PR live from GitHub and upsert into `ci_prs` (used when `comparePr` or `ci_mark` needs a fresh `merged_at`). */
+  async fetchPr(repo: string, pr: number): Promise<CiPrRecord | undefined> {
+    if (!this.gh.pr) return undefined;
+    try {
+      const rec = await this.gh.pr(repo, pr);
+      if (!rec) return undefined;
+      const enriched = this.enrichPrRequests(repo, [rec]);
+      await this.d.history.addCiPrsApart(enriched);
+      return enriched[0];
+    } catch {
+      return undefined;
+    }
   }
 
   /** One collection pass: recent PRs, live completed runs, and bounded day-sliced backfill per repo. */
@@ -467,12 +506,14 @@ export class CiMetricsCollector {
         this.d.log?.(`ci metrics: skipped look (GitHub REST remaining ${b.remaining} < ${HARD_LOW_REMAINING})`);
         return totals;
       }
-      const allowBackfill = !b || b.remaining >= GH_LOW_REMAINING;
+      const backfillLimit = backfillBudgetFor(b?.remaining);
       const backfillDays = Math.min(BACKFILL_MAX_DAYS, Math.max(1, this.d.backfillDays ?? Math.max(s.backfillDays, BACKFILL_DEFAULT_DAYS)));
       // Final-Factory/ffu first, then Final-Factory/FinalFactory with the same code.
       const repos = [...new Set([...(s.ffuRepo ? [s.ffuRepo] : []), s.repo].filter(Boolean))];
       for (const repo of repos) {
-        const r = await this.collectRepo(repo, now, backfillDays, allowBackfill);
+        const curBudget = budgetOf(who, (this.d.now ?? Date.now)());
+        const repoBackfill = backfillBudgetFor(curBudget?.remaining ?? b?.remaining);
+        const r = await this.collectRepo(repo, now, backfillDays, Math.min(backfillLimit, repoBackfill), who);
         totals.runs += r.runs;
         totals.jobs += r.jobs;
         totals.steps += r.steps;
@@ -480,6 +521,14 @@ export class CiMetricsCollector {
       }
       if (totals.runs || totals.prs) {
         this.d.log?.(`ci metrics: recorded ${totals.runs} runs (${totals.jobs} jobs, ${totals.steps} steps), ${totals.prs} PRs`);
+      }
+      // While backfill is still catching up and GitHub REST budget is plentiful, run again in 45s instead of waiting 5 min.
+      const afterBudget = budgetOf(who, (this.d.now ?? Date.now)());
+      const needsBackfill = repos.some((repo) => !this.d.history.meta(`ci_metrics_backfill_done:${repo}`));
+      if (!this.closed && this.timer && needsBackfill && totals.runs > 0 && (!afterBudget || afterBudget.remaining >= BACKFILL_FAST_REMAINING)) {
+        if (this.backfillTimer) clearTimeout(this.backfillTimer);
+        this.backfillTimer = setTimeout(() => void this.look(), BACKFILL_FAST_EVERY_MS);
+        this.backfillTimer.unref?.();
       }
       this.lastError = '';
       return totals;
@@ -497,11 +546,13 @@ export class CiMetricsCollector {
     repo: string,
     now: number,
     backfillDays: number,
-    allowBackfill: boolean,
+    backfillLimit: number,
+    who: string | undefined,
   ): Promise<{ runs: number; jobs: number; steps: number; prs: number }> {
     const h = this.d.history;
     let prsRecorded = 0;
     const cutoffIso = new Date(now - backfillDays * DAY_MS).toISOString();
+    const allowBackfill = backfillLimit > 0;
 
     // 1. Live PR sync (page 1, ETag-cached) + incremental PR backfill
     const livePrs = await this.gh.prs(repo, 1);
@@ -540,7 +591,7 @@ export class CiMetricsCollector {
     }
 
     // 3. Day-sliced backfill (avoids GitHub's 1,000-result pagination cap on actions/runs)
-    let backfillBudget = allowBackfill ? BACKFILL_JOBS_PER_LOOK : 0;
+    let backfillBudget = backfillLimit;
     if (backfillBudget > 0 && !h.meta(`ci_metrics_backfill_done:${repo}`)) {
       const today = new Date(now).toISOString().slice(0, 10);
       const minDay = dayMinus(today, backfillDays);
@@ -582,24 +633,31 @@ export class CiMetricsCollector {
       }
     }
 
-    // 4. Fetch jobs/steps for pending runs (oldest first so green_key recheck detection sees prior green runs first)
+    // 4. Fetch jobs/steps for pending runs in small parallel chunks (oldest first so green_key recheck detection sees prior green runs first)
     pending.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     const built: CiRunRecord[] = [];
     const seenGreen = new Set<string>();
-    for (const raw of pending) {
-      const rawJobs = await this.gh.jobs(repo, raw.id, raw.runAttempt);
-      const matched = raw.pr ? undefined : h.findCiPr(repo, raw.sha, raw.branch);
-      const pr = raw.pr ?? matched?.pr ?? null;
-      const storeReqs = pr && this.d.store ? requestsForPr(this.d.store.work.values(), repo, pr) : [];
-      const request = storeReqs[0]?.id ?? matched?.request ?? extractRequestFromText(raw.branch);
-      const greenKey = rawJobs.map((j) => extractGreenReuseInfo(j.steps).greenKey).find((k): k is string => !!k) ?? null;
-      const priorKey = pr && greenKey ? `${pr}:${greenKey}` : null;
-      const hasPriorGreen =
-        !!(priorKey && seenGreen.has(priorKey)) ||
-        !!(pr && greenKey && h.hasPriorGreenKey(repo, pr, greenKey, raw.createdAt));
-      const rec = buildCiRunRecord(repo, raw, rawJobs, { pr, request, hasPriorGreen });
-      built.push(rec);
-      if (priorKey && rec.conclusion === 'success') seenGreen.add(priorKey);
+    for (let i = 0; i < pending.length; i += JOB_FETCH_CONCURRENCY) {
+      const b = budgetOf(who, (this.d.now ?? Date.now)());
+      if (b && b.remaining < GH_LOW_REMAINING && built.length > 0) break;
+      const chunk = pending.slice(i, i + JOB_FETCH_CONCURRENCY);
+      const jobLists = await Promise.all(chunk.map((raw) => this.gh.jobs(repo, raw.id, raw.runAttempt)));
+      for (let j = 0; j < chunk.length; j++) {
+        const raw = chunk[j]!;
+        const rawJobs = jobLists[j]!;
+        const matched = raw.pr ? undefined : h.findCiPr(repo, raw.sha, raw.branch);
+        const pr = raw.pr ?? matched?.pr ?? null;
+        const storeReqs = pr && this.d.store ? requestsForPr(this.d.store.work.values(), repo, pr) : [];
+        const request = storeReqs[0]?.id ?? matched?.request ?? extractRequestFromText(raw.branch);
+        const greenKey = rawJobs.map((job) => extractGreenReuseInfo(job.steps).greenKey).find((k): k is string => !!k) ?? null;
+        const priorKey = pr && greenKey ? `${pr}:${greenKey}` : null;
+        const hasPriorGreen =
+          !!(priorKey && seenGreen.has(priorKey)) ||
+          !!(pr && greenKey && h.hasPriorGreenKey(repo, pr, greenKey, raw.createdAt));
+        const rec = buildCiRunRecord(repo, raw, rawJobs, { pr, request, hasPriorGreen });
+        built.push(rec);
+        if (priorKey && rec.conclusion === 'success') seenGreen.add(priorKey);
+      }
     }
 
     if (!built.length) return { runs: 0, jobs: 0, steps: 0, prs: prsRecorded };

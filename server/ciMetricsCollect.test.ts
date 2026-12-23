@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  backfillBudgetFor,
   buildCiRunRecord,
   CiMetricsCollector,
   classifyRunReason,
@@ -320,4 +321,46 @@ test('buildCiRunRecord computes runner_s from started jobs only', () => {
   assert.equal(rec.runnerS, 1776);
   assert.equal(rec.jobs[0]!.computer, 'loth2400');
   assert.equal(rec.jobs[1]!.runS, 0);
+});
+
+test('backfillBudgetFor scales with GitHub REST remaining and fetchPr upserts merged PR', async () => {
+  assert.equal(backfillBudgetFor(undefined), 120);
+  assert.equal(backfillBudgetFor(3500), 120);
+  assert.equal(backfillBudgetFor(1500), 40);
+  assert.equal(backfillBudgetFor(700), 20);
+  assert.equal(backfillBudgetFor(499), 0);
+
+  const { dir, history, cleanup } = tmpHistory();
+  try {
+    const gh: CiMetricsGh = {
+      runs: async () => [],
+      jobs: async () => [],
+      prs: async () => [],
+      pr: async (repo, pr) => ({
+        repo,
+        pr,
+        title: 'Freshly merged PR',
+        branch: 'w10243-fix',
+        base: 'main',
+        headSha: 'abc123',
+        mergeSha: 'def456',
+        request: 'w10243',
+        author: 'lothsahn',
+        state: 'merged',
+        createdAt: '2026-12-22T21:49:01Z',
+        mergedAt: '2026-12-23T01:35:50Z',
+        closedAt: '2026-12-23T01:35:50Z',
+        updatedAt: '2026-12-23T01:35:50Z',
+      }),
+    };
+    const collector = new CiMetricsCollector({ cfg: { dataDir: dir }, history, gh });
+    const got = await collector.fetchPr(FFU_REPO, 3067);
+    assert.equal(got?.mergedAt, '2026-12-23T01:35:50Z');
+    await history.idle();
+    const row = history.all('SELECT state, merged_at FROM ci_prs WHERE repo = ? AND pr = ?', FFU_REPO, 3067)[0];
+    assert.equal(row?.state, 'merged');
+    assert.equal(row?.merged_at, '2026-12-23T01:35:50Z');
+  } finally {
+    cleanup();
+  }
 });

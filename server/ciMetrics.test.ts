@@ -424,3 +424,62 @@ test('deriveWindowSnapshot keys repeats by (PR, SHA, workflow) and counts only p
     cleanup();
   }
 });
+
+test('comparePr cuts only at merge time, refreshes stale PRs, and never falls back to open time', async () => {
+  const { history, cleanup } = tmpHistory(() => Date.parse('2026-12-23T02:00:00Z'));
+  try {
+    const readInline = async (sql: string, ...args: (string | number | null)[]) => history.all(sql, ...args);
+    // Insert a PR that was cached while still open (mergedAt: null)
+    history.addCiPrs([
+      {
+        repo: FFU_REPO,
+        pr: 3067,
+        title: 'CI: cancel runs on closed PR',
+        branch: 'w10243-cancel',
+        base: 'main',
+        headSha: 'abc3067',
+        mergeSha: null,
+        request: 'w10243',
+        author: 'lothsahn',
+        state: 'open',
+        createdAt: '2026-12-22T21:49:01Z',
+        mergedAt: null,
+        closedAt: null,
+        updatedAt: '2026-12-22T22:00:00Z',
+      },
+    ]);
+
+    // 1. Without refresh (still unmerged): MUST NOT fall back to created_at; emits comparisonNote
+    const unmerged = await buildScoreboard(history, {
+      repo: FFU_REPO,
+      nowMs: Date.parse('2026-12-23T02:00:00Z'),
+      comparePr: 3067,
+      compareDays: 3,
+      read: readInline,
+    });
+    assert.equal(unmerged.comparison, undefined);
+    assert.match(unmerged.comparisonNote ?? '', /not merged yet.*merge time/);
+    assert.match(formatScoreboardText(unmerged), /Before vs After: PR #3067 is not merged yet/);
+
+    // 2. With live refresh returning mergedAt: cuts at mergedAt (2026-12-23T01:35:50Z), NOT createdAt (21:49Z)
+    const refreshed = await buildScoreboard(history, {
+      repo: FFU_REPO,
+      nowMs: Date.parse('2026-12-23T02:00:00Z'),
+      comparePr: 3067,
+      compareDays: 3,
+      read: readInline,
+      refreshPr: async () => ({
+        title: 'CI: cancel runs on closed PR',
+        state: 'merged',
+        mergedAt: '2026-12-23T01:35:50Z',
+        createdAt: '2026-12-22T21:49:01Z',
+      }),
+    });
+    assert.ok(refreshed.comparison);
+    assert.equal(refreshed.comparison.pivotAt, '2026-12-23T01:35:50Z');
+    assert.equal(refreshed.comparison.before.until, '2026-12-23T01:35:50Z');
+    assert.equal(refreshed.comparison.after.since, '2026-12-23T01:35:50Z');
+  } finally {
+    cleanup();
+  }
+});

@@ -799,6 +799,8 @@ export async function buildScoreboard(
     includeRetired?: boolean;
     spend?: Pick<SpendStore, 'request'>;
     read?: ReadRows;
+    /** On-demand live PR refresh when `comparePr` is missing or not yet marked merged in `ci_prs`. */
+    refreshPr?: (repo: string, pr: number) => Promise<{ title: string | null; state: string; mergedAt: string | null; createdAt: string } | undefined>;
   },
 ): Promise<CiScoreboardReply> {
   const nowMs = opts.nowMs ?? Date.now();
@@ -825,16 +827,33 @@ export async function buildScoreboard(
     createdAt: String(m.created_at),
   }));
 
-  // Optional before/after comparison for a date or PR
+  // Optional before/after comparison for a date or PR (PR comparisons always cut at merge time, never open time).
   let comparison: CiScoreboardReply['comparison'];
+  let comparisonNote: string | undefined;
   let pivotAt: string | undefined;
   let pivotLabel = '';
   if (opts.comparePr) {
-    const prRow = (await read('SELECT pr, title, merged_at, created_at FROM ci_prs WHERE repo = ? AND pr = ?', opts.repo, opts.comparePr))[0];
-    const t = (prRow?.merged_at as string | null) ?? (prRow?.created_at as string | null);
-    if (t) {
-      pivotAt = t;
-      pivotLabel = `PR #${opts.comparePr}${prRow?.title ? ` (${String(prRow.title).slice(0, 60)})` : ''}`;
+    const prRow = (await read('SELECT pr, title, state, merged_at, created_at FROM ci_prs WHERE repo = ? AND pr = ?', opts.repo, opts.comparePr))[0];
+    let mergedAt = (prRow?.merged_at as string | null) ?? null;
+    let title = (prRow?.title as string | null) ?? null;
+    let state = (prRow?.state as string | null) ?? null;
+    let createdAt = (prRow?.created_at as string | null) ?? null;
+    if (!mergedAt && opts.refreshPr) {
+      const live = await opts.refreshPr(opts.repo, opts.comparePr);
+      if (live) {
+        mergedAt = live.mergedAt;
+        title = live.title ?? title;
+        state = live.state ?? state;
+        createdAt = live.createdAt ?? createdAt;
+      }
+    }
+    if (mergedAt) {
+      pivotAt = mergedAt;
+      pivotLabel = `PR #${opts.comparePr}${title ? ` (${String(title).slice(0, 60)})` : ''}`;
+    } else if (prRow || state || createdAt) {
+      comparisonNote = `PR #${opts.comparePr} is not merged yet (state: ${state ?? 'unknown'}${createdAt ? `, opened ${createdAt.slice(0, 16)}Z` : ''}); before/after comparison cuts at merge time.`;
+    } else {
+      comparisonNote = `PR #${opts.comparePr} was not found in ${opts.repo}.`;
     }
   } else if (opts.compareDate) {
     const parsed = Date.parse(opts.compareDate.length === 10 ? `${opts.compareDate}T00:00:00Z` : opts.compareDate);
@@ -892,6 +911,7 @@ export async function buildScoreboard(
     trend,
     markers,
     ...(comparison ? { comparison } : {}),
+    ...(comparisonNote ? { comparisonNote } : {}),
     ...(retiredHistory ? { retiredHistory } : {}),
   };
 }
@@ -937,6 +957,9 @@ export function formatScoreboardText(s: CiScoreboardReply): string {
       const a = s.comparison.after.metrics[def.id] ?? null;
       lines.push(`${def.label} | ${formatMetricValue(def, b)} | ${formatMetricValue(def, a)} | ${metricChangeState(def, b, a)}`);
     }
+  } else if (s.comparisonNote) {
+    lines.push('');
+    lines.push(`Before vs After: ${s.comparisonNote}`);
   }
   if (s.markers.length) {
     lines.push('');
