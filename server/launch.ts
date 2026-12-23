@@ -433,7 +433,7 @@ export const CATALOG = {
   },
   /** docs/ffbox.md, "Release symbols and diagnosis files" (w1542). The portal asks FFBox; nothing on the machine is read. */
   list_ffbox_files: {
-    what: z.enum(['symbols', 'reports', 'diagnosis', 'threads', 'open_threads']).describe('symbols: the release symbol store (every version, or with version its files). reports: players\' crash, desync and hang reports. diagnosis (needs id): the files FFBox\'s diagnosis of one report kept. threads: the Discord threads created in #bug-reports and dev_bug_reports between since and until, each with its URL, channel, title, created time, FFBox conversation id and verdict. open_threads: every open thread of #bug_reports, dev_bug_reports and #feedback_and_suggestions with its opening post (author, time, files, text), paged with offset and limit.'),
+    what: z.enum(['symbols', 'reports', 'diagnosis', 'threads', 'open_threads', 'archived_threads']).describe('symbols: the release symbol store (every version, or with version its files). reports: players\' crash, desync and hang reports. diagnosis (needs id): the files FFBox\'s diagnosis of one report kept. threads: the Discord threads created in #bug-reports and dev_bug_reports between since and until, each with its URL, channel, title, created time, FFBox conversation id and verdict. open_threads: every open thread of #bug_reports, dev_bug_reports and #feedback_and_suggestions with its opening post (author, time, files, text), paged with offset and limit. archived_threads: the closed threads of #bug_reports or dev_bug_reports back to the oldest (February 2024), paged with before and limit; with thread, that thread\'s opening post and replies.'),
     version: z.string().max(64).optional().describe('symbols: one release\'s files, e.g. "1.0.0.0". reports: that game version exactly.'),
     commit: z.string().max(40).optional().describe('symbols: the builds made from this commit (7 to 40 hex digits).'),
     name: z.string().max(128).optional().describe('symbols: files whose name holds this, any case (e.g. "burst"); searches every version without version.'),
@@ -444,9 +444,11 @@ export const CATALOG = {
     game: z.enum(['ff', 'ffu', 'unknown']).optional().describe('reports only: ff, Final Factory\'s reports (default), ffu, Final Factory Universe\'s (FFU), which FFBox keeps apart, or unknown, those FFBox could not place.'),
     since: z.string().max(40).optional().describe('reports: received from this ISO time with a zone. threads: created from this ISO time with a zone, e.g. 2026-10-28T22:44:00Z (default 7 days ago).'),
     until: z.string().max(40).optional().describe('reports: received up to this ISO time with a zone. threads: created up to this time (default now).'),
-    channel: z.string().max(64).optional().describe('threads and open_threads: one channel by its alias as the list shows it (default every bug channel; open_threads also the feedback channel).'),
-    thread: z.string().max(25).optional().describe('open_threads only: one thread by its Discord id, with its whole opening post (up to 4000 characters).'),
-    limit: rangedNumber(1, 500, 'How many (symbols default 200, reports default 20, threads default 200, open_threads default 20 and at most 50); a page also stops at about 40 KB.').optional(),
+    channel: z.string().max(64).optional().describe('threads and open_threads: one channel by its alias as the list shows it (default every bug channel; open_threads also the feedback channel). archived_threads: bug_reports (default) or dev_bug_reports.'),
+    before: z.string().max(40).optional().describe('archived_threads: the next page, as the last one gave it: an ISO time with a zone (threads archived before it), or with thread a message id (the messages before it).'),
+    after: z.string().max(25).optional().describe('archived_threads with thread: the messages after this message id, as the last page gave it.'),
+    thread: z.string().max(25).optional().describe('open_threads: one thread by its Discord id, with its whole opening post (up to 4000 characters). archived_threads: that thread\'s messages, oldest first, open or closed.'),
+    limit: rangedNumber(1, 500, 'How many (symbols default 200, reports default 20, threads default 200, open_threads default 20 and at most 50, archived_threads default 50 and at most 100); a page also stops at about 40 KB.').optional(),
     offset: rangedNumber(0, 100000, 'Skip this many, for the next page (the answer says it).').optional(),
   },
   /** docs/ffbox.md, "Release symbols and diagnosis files" (w1542). The portal fetches the parts from FFBox; the daemon the file. */
