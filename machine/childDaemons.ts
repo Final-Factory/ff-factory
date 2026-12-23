@@ -126,6 +126,7 @@ const MACHINE_WIDE_OFF = {
   liveRunGuard: 'off',
   ffuTakeSweepMode: 'off',
   deadSlotCacheMode: 'off',
+  idleSlotCacheFloorMode: 'off',
 } as const;
 
 /**

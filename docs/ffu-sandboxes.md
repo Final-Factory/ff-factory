@@ -583,6 +583,7 @@ Otherwise:
 | Still over the cap | `debug/incremental`; the whole target only when no worker holds the slot and nothing runs from it (a held one is kept and listed), and, since w8942, not when it is the machine's most recently written slot target (one warm target per machine: kept and listed) |
 | A low pass (the drive under its soft threshold) | since w8942 (`ffuSlotLowMode` "trim"): a released slot's stale units, the window narrowing only until it fits the cap, and its idle `debug/incremental`, never the whole target; only `debug/incremental` of a held one |
 | A low pass, the slot busy or not (w10356) | each nested target of ffu's own check scripts (`target/compat-base`, `deploy-base`, `sim-switch-b`) that no process uses and nothing wrote for an hour, by `ffuNestedTargetMode` |
+| The drive under the FFU floor, on a disk with no block clones (w10379, `idleSlotCacheFloorMode`, `warn` by default) | idle light folders' tool caches (`cache/slots/agentN`), the longest untouched first, one at a time until the floor is met; made again when a worker starts there (worker-root.md) |
 | The last step of any pass, the drive still under the FFU floor (w10337, `ffuFloorMode`) | released slots' whole targets, the longest unwritten first, one at a time until the floor is met |
 | A critical pass (below the pool's `disk_critical_gb`), or `ffuSlotLowMode` "whole" | the whole target of a slot no running or resumable worker holds, as before w8942 |
 

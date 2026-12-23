@@ -1688,12 +1688,12 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
     Game sandboxes (`slotN`) are never judged, so their warm caches stay. daemon.json `deadSlotCacheMode` sets what
     happens, and takes effect at the daemon's next start (its start line says the mode; from the portal: `ops_worker
     machine_update` with `dead_slot_cache: "off"|"warn"|"on"`, w8623):
-    - `"warn"` (the default) logs each dead cache once per daemon start (and again when it changes), with its size measured
+    - `"warn"` logs each dead cache once per daemon start (and again when it changes), with its size measured
       off the daemon's loop and outside the gone lane (warn removes nothing), and lists it in the
       cleanup facts (`deadSlotCaches`). `ff-leftovers` shows it as a KEEP row of kind `slot-cache` saying it is dead and
       that the daemon would remove it under `"on"`. It is never a DELETE row: a worker's plain delete has no merge-back and
       no last check, and under warn it would enforce the rule.
-    - `"on"` also removes it, as the gone rule does: the in-use check runs again just before the rename, then the folder is
+    - `"on"` (the default since w9594) also removes it, as the gone rule does: the in-use check runs again just before the rename, then the folder is
       renamed, merged back and removed (a light folder made again under that id meanwhile keeps it). Under `"on"` the clones' pass neither refreshes an idle light folder's cache nor
       clones one for an idle light folder with no cache folder (otherwise it would be made only to be removed again 2 h
       later). A worker that starts there makes the folder busy, so it gets a clone at the clones' next pass, and its tools
@@ -1704,7 +1704,26 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       at the missing clones: it would run on cold caches until the clones' next pass reached that folder.
     - `"off"` is the way back: nothing is judged or listed, as before w8594.
 
-    Turning it `"on"` is lothsahn's call.
+  - *Idle light folders' caches under the FFU floor* (w10379, `idleSlotCacheFloorMode`): the caches `sharedLock` `"on"` keeps
+    above are, on a disk with no block clones, full copies: 34 of them held 96.6 GB on biscuit (ext4, 2026-12-23), all of it
+    freed by deleting them. While the drive is under the FFU floor (30 GB) a clean-up pass takes them one at a time, the
+    longest untouched first, until the floor is met. Only a light folder's, idle, untouched for 2 h, whose worker neither
+    runs, starts nor has an open request, and looked at again right before it goes.
+    - The way back: a worker started in such a folder gets its clones before it starts (`ensureStart`), on a short disk too;
+      only a critical disk, or one with no room for a full copy, starts it on a cold cache.
+    - `"warn"` (the default) logs what would go, in order, once per change (`warn-only, would remove idle light folders'
+      caches`); `"on"` removes; `"off"` does neither. It never does more than `ffuFloorMode`.
+    - Disks with block clones are left alone, since a clone shares its blocks with the seed. Measured 2026-12-23: 42 caches,
+      153.6 GB by size, freed 0.6 GB on m5 (APFS); 27 caches and the seeds, 174 GB by size, hold 17 GB on beast (ReFS).
+  - *What goes back to the uv seed* (w10379): uv unpacks a wheel under a random id, so every slot has its own copy of the
+    same wheel, and only the pointer in `wheels-v<N>` says which one counts. A merge takes an archive only with a pointer the
+    seed lacks. Before, each slot's copy went back as well, unnamed, and into every clone made from that seed until the next
+    prune: 158 of the 315 archives in beast's agent11 (6.6 of 7.8 GB) had no pointer, and biscuit's agent6 held the same
+    wheels 3 to 5 times. On macOS and Linux the pointer is a symlink, which is never merged, so no archive goes back there.
+  - *The seed's prune and the clones' lane* (w10379): on Windows under `"on"` the daemon makes `cache/uv` anew once per
+    process, inside the clones' lane. That is now asked for before the lane is taken (`seedReady`). Asked for from inside it,
+    by the prune before a clone, the two waited on each other for 35 minutes and the seed was cloned unpruned (`could not be
+    made anew ... the slot caches' clones lane was still taken`, about 14 times in a day on beast).
   - *Clones on a disk with no block clones* (w9062): on Linux ext4 (biscuit) `cp -a --reflink=auto` makes a full copy, so
     15 light folders' clones took 86 GB, about 8 GB each, most of it the seed's uv. Four things bound that:
     - **Hard links for content-addressed entries.** On Linux, when a probe copy with `COPYFILE_FICLONE_FORCE` in the slot
