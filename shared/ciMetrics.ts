@@ -4,7 +4,7 @@
 // while historical rows in ci_metric_history stay readable until normal retention clean-up).
 
 export type CiMetricGroup = 'main-health' | 'cost' | 'speed' | 'agent';
-export type CiMetricUnit = 'pct' | 'hours' | 'min' | 'runner-h' | 'turns' | 'tokens' | 'count';
+export type CiMetricUnit = 'pct' | 'hours' | 'min' | 'runner-h' | 'turns' | 'tokens' | 'count' | 'ratio';
 export type CiMetricDirection = 'lower-is-better' | 'higher-is-better';
 export type CiMetricStatus = 'active' | 'retired';
 
@@ -77,6 +77,16 @@ export const CI_METRICS: readonly CiMetricDef[] = [
     direction: 'lower-is-better',
     goal: 'Reduce CI CPU and runner time per delivered change',
     decision: 'Optimize compile/test/cache steps or recheck scope when runner cost per PR grows',
+    status: 'active',
+  },
+  {
+    id: 'gates_per_merged_pr',
+    group: 'cost',
+    label: 'Gates / merged PR',
+    unit: 'ratio',
+    direction: 'lower-is-better',
+    goal: 'Prevent CI death spirals where a growing PR backlog multiplies repeat gates per merge (w10758)',
+    decision: 'Investigate stale-branch recheck loops, queue wait, or API throttling when gates/merge climbs with backlog',
     status: 'active',
   },
   {
@@ -174,6 +184,8 @@ export function formatMetricValue(def: Pick<CiMetricDef, 'unit'>, val: number | 
       return val >= 1_000_000 ? `${(val / 1_000_000).toFixed(2)}M` : val >= 1_000 ? `${(val / 1_000).toFixed(0)}k` : `${Math.round(val)}`;
     case 'count':
       return `${Math.round(val)}`;
+    case 'ratio':
+      return `${val.toFixed(2)}`;
   }
 }
 
@@ -300,6 +312,16 @@ export interface CiDailyPoint {
   prMergeMinP90: number | null;
 }
 
+export interface BacklogThroughputRow {
+  bucket: string;
+  hours: number;
+  avgOpen: number;
+  mergedPrs: number;
+  mergesPerHour: number;
+  gates: number;
+  gatesPerMerge: number | null;
+}
+
 export interface CiScoreboardReply {
   repo: string;
   generatedAt: string;
@@ -308,6 +330,7 @@ export interface CiScoreboardReply {
   prev7d: CiWindowSnapshot;
   trend: CiDailyPoint[];
   markers: CiMarker[];
+  backlogThroughput?: BacklogThroughputRow[];
   comparison?: {
     pivotAt: string;
     pivotLabel: string;

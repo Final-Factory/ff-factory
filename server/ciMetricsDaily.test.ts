@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DAILY_THRESHOLDS, evaluateDailyFindings } from './ciMetricsDaily.ts';
+import { DAILY_THRESHOLDS, evaluateDailyFindings, evaluateDeathSpiral } from './ciMetricsDaily.ts';
 import type { CiWindowSnapshot } from '../shared/ciMetrics.ts';
 
 function snap(overrides: Partial<CiWindowSnapshot> = {}): CiWindowSnapshot {
@@ -95,4 +95,28 @@ test('evaluateDailyFindings fires on real break-rate, cause-cost, waste, and spe
   assert.ok(kinds.has('waste'));
   assert.ok(kinds.has('merge-speed'));
   assert.ok(kinds.has('runner-cost'));
+});
+
+test('w10758 evaluateDeathSpiral fires only when gates/merge rises while backlog grows', () => {
+  // Normal: backlog flat or gates/merge flat -> silent
+  assert.equal(
+    evaluateDeathSpiral({ repo: 'Final-Factory/ffu', recentMergedPrs: 20, recentGatesPerMerge: 2.1, baselineGatesPerMerge: 2.0, backlogNow: 35, backlogPrev: 25 }),
+    undefined,
+  );
+  assert.equal(
+    evaluateDeathSpiral({ repo: 'Final-Factory/ffu', recentMergedPrs: 20, recentGatesPerMerge: 3.0, baselineGatesPerMerge: 2.0, backlogNow: 20, backlogPrev: 18 }),
+    undefined,
+  );
+  // Death spiral: gates/merge rises >= 1.25x & >= 2.6 while backlog >= 25 and grew >= 5 -> fires
+  const alert = evaluateDeathSpiral({
+    repo: 'Final-Factory/ffu',
+    recentMergedPrs: 20,
+    recentGatesPerMerge: 2.85,
+    baselineGatesPerMerge: 2.1,
+    backlogNow: 45,
+    backlogPrev: 30,
+  });
+  assert.ok(alert && /CI death-spiral alert/.test(alert));
+  assert.match(alert!, /2\.85/);
+  assert.match(alert!, /30 to 45/);
 });
