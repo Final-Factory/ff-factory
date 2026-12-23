@@ -65,9 +65,10 @@ test("w10397: a check's own error comes back with its message, and asks are answ
 test('w10397: a lost thread rejects what was asked, never answers it, and the next ask starts a new one', async (t) => {
   const d = tmp(t);
   await offLoop('areLinks', [d]);
-  const asked = offLoop('areLinks', [d]);
-  const lost = assert.rejects(asked, /the file-check thread stopped/);
-  await stopFsChecksForTests();
+  // Stopped first, asked at once after it: a quick thread could answer an ask made before the stop (CI, #2433).
+  const stopped = stopFsChecksForTests();
+  const lost = assert.rejects(offLoop('areLinks', [d]), /the file-check thread stopped/);
+  await stopped;
   await lost;
   assert.deepEqual(await offLoop('areLinks', [d]), [false]);
 });
