@@ -82,6 +82,8 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ffuFirstSweepMode: '"on"',
   // w8942: unset reads trim (released ffu slot targets trimmed to the cap above the critical line, not deleted whole).
   ffuSlotLowMode: '"trim"',
+  // w10337: unset reads the code's default (server/installLeftovers.ts), warn until its warn-only passes were read.
+  ffuFloorMode: '"warn"',
   deadSlotCacheMode: '"on"',
   ffuTakeAdmissionMode: '"warn"',
   runnerTargetMode: '"on"',
