@@ -23,13 +23,13 @@ export const FFU_ROOM_MARGIN_GB = 5;
 export const ffuRoomLineGB = (warnGB?: number): number => Math.max(cargoFloorGB(warnGB), FFU_NEW_SLOT_MIN_FREE_GB) + FFU_ROOM_MARGIN_GB;
 
 /**
- * The soft line in force: the configured one, raised to ffuRoomLineGB while the sandbox drive itself is under that. Judged by
- * that drive alone: the clean-up watches the home folder's too, and a full C: on Windows is no reason to clear F:'s caches.
+ * The line and floor the clean-up's passes go by (CleanupSettings.room) while the sandbox drive itself is under the line. Judged
+ * by that drive alone: the clean-up watches the home folder's too, and a full C: on Windows is no reason to clear F:'s caches.
  */
-export function ffuRoomSoftGB(o: { configuredGB: number; mode: FfuFloorMode; hasSlots: boolean; warnGB?: number; sandboxFreeBytes?: number }): number {
-  if (o.mode === 'off' || !o.hasSlots || o.sandboxFreeBytes === undefined) return o.configuredGB;
-  const line = ffuRoomLineGB(o.warnGB);
-  return o.sandboxFreeBytes < line * GB ? Math.max(o.configuredGB, line) : o.configuredGB;
+export function ffuRoom(o: { mode: FfuFloorMode; hasSlots: boolean; warnGB?: number; sandboxFreeBytes?: number }): { lineGB: number; floorGB: number } | undefined {
+  if (o.mode === 'off' || !o.hasSlots || o.sandboxFreeBytes === undefined) return undefined;
+  const lineGB = ffuRoomLineGB(o.warnGB);
+  return o.sandboxFreeBytes < lineGB * GB ? { lineGB, floorGB: cargoFloorGB(o.warnGB) } : undefined;
 }
 
 /** Whether the sandbox drive is under the floor itself, where FFU work is refused. Unknown free space: no. */
@@ -82,7 +82,7 @@ export async function runFfuFloor(s: FfuFloorStep, remove: (items: CleanupItem[]
     done.failed.push(...r.failed);
     done.bytes += r.bytes;
   }
-  const short = start + gained < s.floorBytes ? `, still ${gb(s.floorBytes - start - gained)} short: what is left is in use` : '';
+  const short = start + gained < s.floorBytes ? `, still ${gb(s.floorBytes - start - gained)} short: what is left is held, in use, just written or could not be judged` : '';
   const head = `ffu floor (w10337): ${gb(start)} free, under the ${gb(s.floorBytes)} a new FFU worker needs`;
   if (s.mode === 'warn') s.report?.(`${head}; warn-only, would remove ${would.length} released slot target(s), ${gb(gained)}${short}${would.length ? `: ${would.join('; ')}` : ''}`);
   else s.report?.(`${head}; removed ${done.removed.length} of ${items.length} released slot target(s), ${gb(done.bytes)}${short}${done.failed.length ? `; kept: ${done.failed.map((f) => `${f.path} (${f.why})`).join('; ')}` : ''}`);

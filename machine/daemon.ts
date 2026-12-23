@@ -128,7 +128,7 @@ import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageR
 import { onInstallDrive } from '../server/rootFence.ts';
 import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
-import { ffuFloorRetryMinutes, ffuRoomSoftGB, releasedTargetsOldestFirst, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
+import { ffuFloorRetryMinutes, ffuRoom, releasedTargetsOldestFirst, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
@@ -2644,7 +2644,7 @@ export class Daemon {
     });
     this.cleaner = new CleanupRunner({
       // Below the pool's disk_critical_gb a pass may take a live Unity cache, the last resort (w2752).
-      settings: () => ({ everyMinutes: this.cleanupSettings.everyMinutes, ...this.ffuRoomLine(), criticalFreeGB: this.currentPool()?.diskCriticalGB, staleOutput: staleOutputSettings(this.cleanupSettings.staleOutput) }),
+      settings: () => ({ everyMinutes: this.cleanupSettings.everyMinutes, softFreeGB: this.cleanupSettings.softFreeGB, ...this.ffuRoom(), criticalFreeGB: this.currentPool()?.diskCriticalGB, staleOutput: staleOutputSettings(this.cleanupSettings.staleOutput) }),
       // The portal's one soft threshold for every machine, fitted to this one's drive (w1918: an empty 80 GB V: read as low).
       fitSoftToVolume: true,
       // A timed run defers a pass while the disk keeps disk_warn_gb + 5 GB free; below that the pass runs (w3700).
@@ -2709,7 +2709,7 @@ export class Daemon {
                 self: [process.pid, process.ppid],
                 // Below the soft threshold (or asked), stopped sessions' caches go after minutes, not a day (w1813).
                 low,
-                aboveFfuFloor: !this.underFfuFloor(),
+                ...this.aboveFfuFloor(),
                 // w8507: below the critical line only, a low pass takes an idle FFU runner's whole job folder; above it, its stale units.
                 ...(opts.critical ? { critical: true } : {}),
                 settings: runnerFirstSettings(this.cfg),
@@ -2847,20 +2847,23 @@ export class Daemon {
 
   /** w10337: whether the sandbox drive is under the floor at which FFU work is refused, as the pool last read it. */
   private underFfuFloor(): boolean {
-    return underFfuFloor(this.pool?.diskState().freeBytes, this.currentPool()?.diskWarnGB);
+    return runnerFirstSettings(this.cfg).ffuFloorMode !== 'off' && underFfuFloor(this.pool?.diskState().freeBytes, this.currentPool()?.diskWarnGB);
   }
 
-  /** w10337: the soft line in force here: the portal's, raised on a computer with ffu slots so passes start above the FFU floor. */
-  private ffuRoomLine(): { softFreeGB: number; noticeFreeGB?: number } {
-    const configuredGB = this.cleanupSettings.softFreeGB;
-    const softFreeGB = ffuRoomSoftGB({
-      configuredGB,
+  /** w10337: the line this computer's passes start at while its ffu slots need room; none without slots or with ffuFloorMode off. */
+  private ffuRoom() {
+    const room = ffuRoom({
       mode: runnerFirstSettings(this.cfg).ffuFloorMode,
       hasSlots: !!this.cfg.root && fs.existsSync(path.join(this.cfg.root, 'ffu-sandboxes')),
       warnGB: this.currentPool()?.diskWarnGB,
       sandboxFreeBytes: this.pool?.diskState().freeBytes,
     });
-    return softFreeGB > configuredGB ? { softFreeGB, noticeFreeGB: configuredGB } : { softFreeGB };
+    return room ? { room } : {};
+  }
+
+  /** w10337: said to a plan only while ffuFloorMode is not off: its way back is the rules as they were. */
+  private aboveFfuFloor(): { aboveFfuFloor?: boolean } {
+    return runnerFirstSettings(this.cfg).ffuFloorMode === 'off' ? {} : { aboveFfuFloor: !this.underFfuFloor() };
   }
 
   /**
@@ -2877,7 +2880,7 @@ export class Daemon {
       free: this.sandboxFree,
       plan: async () => {
         const settings = { ...runnerFirstSettings(this.cfg), runnerFirstMode: 'off' as const };
-        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard: this.cleanupGuard(), procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots', low: true, critical: true, settings });
+        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard: this.cleanupGuard(), procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots', low: true, critical: true, floor: true, settings });
         return releasedTargetsOldestFirst(p.items, newestTopWrite);
       },
       size: async (it) => (await sizePlan([it])).reduce((n, x) => n + x.bytes, 0),
@@ -2889,7 +2892,7 @@ export class Daemon {
   private ffuFirstStep(low: boolean, guard: CleanupGuard, mid: string, critical = false) {
     return {
       plan: async () => {
-        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots', low, ...(critical ? { critical } : {}), settings: runnerFirstSettings(this.cfg) });
+        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots', low, ...this.aboveFfuFloor(), ...(critical ? { critical } : {}), settings: runnerFirstSettings(this.cfg) });
         // w6524: what the low first step would take of the FFU runners' job folders, in warn mode, said where the log shows it.
         const warned = (p.listed ?? []).filter((l) => l.why.startsWith('warn-only (runnerFirstMode'));
         if (warned.length) log(`clean-up: ffu slots first${mid} (w6524): ${warned.length} runner job folder(s) listed, none removed: ${warned.slice(0, 4).map((l) => `${l.path} (${l.why.slice(0, 200)})`).join('; ')}`);
@@ -2912,7 +2915,7 @@ export class Daemon {
     if (mode === 'off') return undefined;
     return {
       plan: async () => {
-        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots-sweep', low, aboveFfuFloor: !this.underFfuFloor(), ...(critical ? { critical } : {}), settings: runnerFirstSettings(this.cfg) });
+        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots-sweep', low, ...this.aboveFfuFloor(), ...(critical ? { critical } : {}), settings: runnerFirstSettings(this.cfg) });
         const swept = (p.listed ?? []).filter((l) => l.why.startsWith('warn-only (ffuFirstSweepMode'));
         if (swept.length) log(`clean-up: ffu slots first, sweep (w8522): ${swept.length} slot item(s) listed, none removed: ${swept.map((l) => `${l.path} (${l.why.slice(0, 300)})`).join('; ')}`);
         // With the sweep on, the slots a build kept busy go to the busy re-check (w6290) from here too.
@@ -8704,6 +8707,10 @@ export class Daemon {
         return;
       case 'cleanup_room':
         // w10337: FFU work was refused here for disk space (server/diskRefusals.ts).
+        if (runnerFirstSettings(this.cfg).ffuFloorMode === 'off') {
+          log(`clean-up for FFU room (w10337; ${msg.why}): not started, ffuFloorMode is off`);
+          return;
+        }
         void this.cleaner.forRoom().then(
           (did) => log(`clean-up for FFU room (w10337; ${msg.why}): ${did === 'ran' ? 'a pass ran' : did === 'running' ? 'a pass is running already' : did === 'recent' ? 'a pass ended minutes ago' : 'waits for the timed run here'}`),
           (e) => log(`clean-up for FFU room failed: ${(e as Error).message}`),

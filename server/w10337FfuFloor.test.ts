@@ -4,10 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { cargoFloorGB, cargoShortOf, isCargoShortWhy } from '../shared/capacity.ts';
-import { CleanupRunner, type CleanupGuard, type CleanupItem } from './cleanup.ts';
+import { CleanupRunner, passLineBytes, runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
 import { DiskRefusals } from './diskRefusals.ts';
-import { ffuFloorRetryMinutes, ffuRoomLineGB, ffuRoomSoftGB, releasedTargetsOldestFirst, runFfuFloor, underFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
-import { ffuFloorModeLine, installLeftoverSettings, newestTopWrite, runnerFirstSettings } from './installLeftovers.ts';
+import { ffuFloorRetryMinutes, ffuRoom, ffuRoomLineGB, releasedTargetsOldestFirst, runFfuFloor, underFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
+import { ffuFloorModeLine, ffuSlotBusyNow, installLeftoverSettings, newestTopWrite, runnerFirstSettings, type ProcLite } from './installLeftovers.ts';
 import { cleanupPass } from './staleOutput.ts';
 import { NOW, plan, rel, target } from './ffuSlotsTestKit.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
@@ -18,14 +18,18 @@ test('w10337: a pass starts above the floor under which FFU work is refused, by 
   assert.ok(ffuRoomLineGB(15) > cargoFloorGB(15), 'the line is above the floor');
   assert.equal(ffuRoomLineGB(15), 45);
   assert.equal(ffuRoomLineGB(40), 59, 'a higher warn line raises both');
-  const base = { configuredGB: 20, mode: 'on' as const, hasSlots: true, warnGB: 15 };
-  assert.equal(ffuRoomSoftGB({ ...base, sandboxFreeBytes: 28 * GB }), 45);
-  assert.equal(ffuRoomSoftGB({ ...base, mode: 'warn', sandboxFreeBytes: 28 * GB }), 45, 'warn holds back only the last step');
-  assert.equal(ffuRoomSoftGB({ ...base, mode: 'off', sandboxFreeBytes: 28 * GB }), 20);
-  assert.equal(ffuRoomSoftGB({ ...base, hasSlots: false, sandboxFreeBytes: 28 * GB }), 20);
-  assert.equal(ffuRoomSoftGB({ ...base, sandboxFreeBytes: 200 * GB }), 20, 'a full home drive does not clear the sandbox drive');
-  assert.equal(ffuRoomSoftGB({ ...base, sandboxFreeBytes: undefined }), 20);
-  assert.equal(ffuRoomSoftGB({ ...base, configuredGB: 60, sandboxFreeBytes: 28 * GB }), 60, 'never lowered');
+  const base = { mode: 'on' as const, hasSlots: true, warnGB: 15 };
+  const room = { lineGB: 45, floorGB: 30 };
+  assert.deepEqual(ffuRoom({ ...base, sandboxFreeBytes: 28 * GB }), room);
+  assert.deepEqual(ffuRoom({ ...base, mode: 'warn', sandboxFreeBytes: 28 * GB }), room, 'warn holds back only the last step');
+  assert.equal(ffuRoom({ ...base, mode: 'off', sandboxFreeBytes: 28 * GB }), undefined);
+  assert.equal(ffuRoom({ ...base, hasSlots: false, sandboxFreeBytes: 28 * GB }), undefined);
+  assert.equal(ffuRoom({ ...base, sandboxFreeBytes: 200 * GB }), undefined, 'a full home drive does not clear the sandbox drive');
+  assert.equal(ffuRoom({ ...base, sandboxFreeBytes: undefined }), undefined);
+  assert.equal(passLineBytes({ softFreeGB: 20, room }, undefined), 45 * GB);
+  assert.equal(passLineBytes({ softFreeGB: 60, room }, undefined), 60 * GB, 'never lowered');
+  assert.equal(passLineBytes({ softFreeGB: 20 }, 900 * GB), 20 * GB);
+  assert.equal(passLineBytes({ softFreeGB: 20, room }, 100 * GB), 35 * GB, 'a small drive: a quarter of it is under the floor, the line is not');
   assert.equal(underFfuFloor(29 * GB, 15), true);
   assert.equal(underFfuFloor(30 * GB, 15), false);
   assert.equal(underFfuFloor(undefined, 15), false);
@@ -75,6 +79,9 @@ test('w10337: in warn mode the last step removes nothing and says what would go'
   assert.doesNotMatch(w.said[0], /slot3/);
 });
 
+/** A process list that was read and names no slot. */
+const OTHER: ProcLite[] = [{ pid: 1, ppid: 0, cmd: '/sbin/init' }];
+
 /** A real pass over an install folder with a drive of 18 GB free, the first two steps absent. */
 async function passOver(root: string, mode: 'warn' | 'on', inUse: string[], busyNow?: (it: CleanupItem) => Promise<string | undefined>) {
   const guard: CleanupGuard = { keep: [], inUse, home: path.join(root, 'home') };
@@ -90,7 +97,7 @@ async function passOver(root: string, mode: 'warn' | 'on', inUse: string[], busy
       mode,
       floorBytes: 30 * GB,
       free: async () => 18 * GB,
-      plan: async () => releasedTargetsOldestFirst((await plan(root, { low: true, critical: true, scope: 'ffu-slots', inUse })).items, newestTopWrite),
+      plan: async () => releasedTargetsOldestFirst((await plan(root, { low: true, critical: true, scope: 'ffu-slots', floor: true, procs: OTHER, inUse })).items, newestTopWrite),
       size: async () => GB,
     },
   });
@@ -129,16 +136,16 @@ test('w10337: ffuFloorMode is warn unless daemon.json says otherwise, and off is
   assert.match(ffuFloorModeLine({ ffuFloorMode: 'off' }), /: off \(daemon\.json ffuFloorMode\) \(w10337\)/);
 });
 
-function runner(o: { free: number; soft?: number; notice?: number; hold?: string }) {
+function runner(o: { free: number; soft?: number; freed?: number; hold?: string }) {
   let now = Date.parse('2026-12-23T08:00:00Z');
   const passes: string[] = [];
   const notices: (string | undefined)[] = [];
   let hold = o.hold;
   const r = new CleanupRunner({
-    settings: () => ({ everyMinutes: 60, softFreeGB: o.soft ?? 45, ...(o.notice ? { noticeFreeGB: o.notice } : {}) }),
+    settings: () => ({ everyMinutes: 60, softFreeGB: o.soft ?? 20, room: { lineGB: 45, floorGB: 30 } }),
     diskPaths: () => ['/'],
     statfs: async () => ({ free: o.free * GB, total: 900 * GB }),
-    pass: async (low) => (passes.push(low ? 'low' : 'not low'), { removed: [], failed: [], bytes: 0 }),
+    pass: async (low) => (passes.push(low ? 'low' : 'not low'), { removed: [], failed: [], bytes: (o.freed ?? 0) * GB }),
     consumers: async () => [],
     log: () => {},
     done: (_s, notice) => void notices.push(notice),
@@ -166,14 +173,76 @@ test('w10337: a refusal starts a pass at once, not one after another, nor beside
   assert.equal(await runner({ free: 12, hold: 'a timed run is in flight here' }).r.forRoom(), 'ran', 'under the hold floor it runs anyway');
 });
 
-test('w10337: the raised line tells nobody of a shortfall; the configured one still does', async () => {
-  const above = runner({ free: 35, notice: 20 });
+test('w10337: the FFU line starts low passes, and only the soft threshold says the computer is short', async () => {
+  const above = runner({ free: 35 });
   await above.r.tick();
   assert.deepEqual(above.passes, ['low']);
   assert.deepEqual(above.notices, [undefined]);
-  const below = runner({ free: 15, notice: 20 });
+  assert.equal(above.r.last?.belowSoft, false, 'the disk meter, the slot caches and ff-leftovers read this');
+  assert.equal(above.r.last?.softFreeGB, 20);
+  const below = runner({ free: 15 });
   await below.r.tick();
   assert.match(below.notices[0] ?? '', /below the soft threshold of 20 GB/);
+  assert.equal(below.r.last?.belowSoft, true);
+});
+
+test('w10337: between the floor and the line a pass that freed little waits an hour, one that freed something 15 min', async () => {
+  const passesIn = async (o: { free: number; freed?: number }, min: number) => {
+    const a = runner(o);
+    await a.r.tick();
+    a.later(min);
+    await a.r.tick();
+    return a.passes.length;
+  };
+  assert.equal(await passesIn({ free: 40 }, 16), 1);
+  assert.equal(await passesIn({ free: 40 }, 61), 2);
+  assert.equal(await passesIn({ free: 40, freed: 3 }, 16), 2);
+  assert.equal(await passesIn({ free: 28 }, 16), 2, 'under the floor nothing slows it');
+});
+
+test('w10337: the last step keeps a slot freed from a worker that can resume, and everything on an unread process list', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337f-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const t1 = target(root, 'slot1', 5);
+  const state = path.join(root, 'ffu-sandboxes', 'slots.json');
+  const freed = JSON.stringify({ slots: [{ id: 'slot1', freedFrom: 'wait0001' }] });
+  fs.writeFileSync(state, freed);
+  const waiting = [path.join(root, 'tmp', 'ffa-wait0001')];
+  const planned = async (o: { inUse?: string[]; procs?: ProcLite[] }) => (await plan(root, { low: true, critical: true, scope: 'ffu-slots', floor: true, procs: OTHER, ...o })).items;
+  assert.deepEqual(await planned({ inUse: waiting }), [], 'its request is open: it keeps its build output');
+  assert.deepEqual(await planned({ procs: [] }), [], 'an empty list was not read');
+  const [it] = await planned({});
+  assert.equal(it.path, t1);
+
+  // The same two, at the check right before the removal.
+  const guard: CleanupGuard = { keep: [], inUse: [], home: path.join(root, 'home') };
+  let procs: ProcLite[] = OTHER;
+  const check = ffuSlotBusyNow(root, async () => OTHER, () => guard, () => NOW, async () => [], async () => procs);
+  assert.equal(await check(it), undefined);
+  procs = [];
+  assert.match((await check(it)) ?? '', /process list could not be read/);
+  procs = OTHER;
+  guard.inUse.push(...waiting);
+  assert.match((await check(it)) ?? '', /holder wait0001 runs or can resume again/);
+});
+
+test('w10337: a slot taken while its target is measured keeps it', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337r-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const t1 = target(root, 'slot1', 5);
+  let asked = 0;
+  const run = await runCleanup([{ ...item(t1), base: path.dirname(t1) }], { keep: [], inUse: [], home: path.join(root, 'home') }, async () => (++asked > 1 ? 'ffu slot1 was taken since the plan' : undefined));
+  assert.equal(asked, 2);
+  assert.ok(fs.existsSync(t1));
+  assert.match(run.failed[0].why, /taken since the plan/);
+});
+
+test('w10337: ffuSlotLowMode "whole" takes a released target only under the floor, not for the line above it', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337w-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  target(root, 'slot1', 5);
+  const n = async (aboveFfuFloor: boolean) => (await plan(root, { low: true, aboveFfuFloor, scope: 'ffu-slots', settings: { ffuSlotLowMode: 'whole' } })).items.length;
+  assert.deepEqual([await n(true), await n(false)], [0, 1]);
 });
 
 test('w10337: a disk refusal is said once an hour and asks its computer for a pass at most every 10 min', () => {

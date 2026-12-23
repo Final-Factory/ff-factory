@@ -143,7 +143,8 @@ export interface CleanupItem {
    * An ffu slot target taken in a pass's first step (w6044): the slot's holder and take time when it was planned, so a worker
    * that took the slot since, or a cargo build started in it, keeps it right before the rename (ffuSlotBusyNow).
    */
-  ffuSlot?: { id: string; mark: string };
+  /** `strict` (w10337): judged by the last step's stricter rules (InstallLeftoverInput.floor). */
+  ffuSlot?: { id: string; mark: string; strict?: true };
 }
 
 export interface CleanupRun {
@@ -1671,7 +1672,7 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeft
 }
 
 type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
-/** An item inside a slot that is usually busy: the check before the size walk is too old by the rename, so it is asked again (w10356). */
+/** An item inside a slot that is usually busy: the check before the size walk is too old by the rename, so it is asked again (w10356), as a slot's whole target is (w10337). */
 const NESTED_RULE = 'ffu-slot-nested-target';
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
 
@@ -1685,7 +1686,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
   }
   const bytes = await sizeOf(it.path);
   const nested = it.rule === NESTED_RULE;
-  const busy = nested ? await askAgain(it, busyNow) : undefined;
+  const busy = nested || it.ffuSlot ? await askAgain(it, busyNow) : undefined;
   if (busy) {
     out.failed.push({ path: it.path, why: `kept: ${busy}` });
     return false;
@@ -2050,6 +2051,19 @@ export function softFreeBytes(softFreeGB: number, totalBytes: number | undefined
   if (!totalBytes || totalBytes <= 0) return set;
   return Math.min(set, Math.max(CLEANUP_SOFT_GB_DEFAULT * GB, Math.floor(totalBytes / 4)));
 }
+/** w10337: a small drive's FFU line stays this far above the floor, however little a quarter of the drive is. */
+export const ROOM_LINE_MARGIN_GB = 5;
+/** w10337: between the soft threshold and the FFU line, a pass that freed less than this is repeated only this often. */
+export const ROOM_PASS_WORTH_BYTES = GB;
+export const ROOM_IDLE_PASS_MINUTES = 60;
+/** The free space under which a pass runs early and by the low rules: the soft threshold, or the FFU line above it (w10337). */
+export function passLineBytes(s: { softFreeGB: number; room?: { lineGB: number; floorGB: number } }, totalBytes: number | undefined): number {
+  const soft = softFreeBytes(s.softFreeGB, totalBytes);
+  if (!s.room) return soft;
+  const line = s.room.lineGB * GB;
+  const fit = totalBytes && totalBytes > 0 ? Math.min(line, Math.max((s.room.floorGB + ROOM_LINE_MARGIN_GB) * GB, Math.floor(totalBytes / 4))) : line;
+  return Math.max(soft, fit);
+}
 /**
  * The free space below which a timed run no longer defers a clean-up pass (w3700): the pool's disk_warn_gb, where the host
  * guard stops new editors and agents, plus 5 GB, so the pass starts before the guard trips. Unknown warn line: 20 GB.
@@ -2068,8 +2082,11 @@ export interface CleanupSettings {
   everyMinutes: number;
   /** Below this much free space on any watched volume: a pass every LOW_PASS_MINUTES, and the 'low' rules. */
   softFreeGB: number;
-  /** w10337: the configured line, when softFreeGB is raised above it: a shortfall is told to people only below this. */
-  noticeFreeGB?: number;
+  /**
+   * w10337: a computer with ffu slots starts low passes under `lineGB` already, so placement never refuses FFU work (under
+   * `floorGB`) for what they hold. Only passes go by it: people, the disk meter and other steps are told of the soft threshold alone.
+   */
+  room?: { lineGB: number; floorGB: number };
   /**
    * Below this much free space a pass is critical (its 'critical' rules count: a live Unity cache, the last resort), as a
    * 'critical' trigger is. Absent: only that trigger (the portal's host, hostHealth.ts criticalFreeGB).
@@ -2314,6 +2331,9 @@ export class CleanupRunner {
     const since = (this.now() - this.lastPassAt) / 60_000;
     const soft = softFreeBytes(s.softFreeGB, totalBytes);
     if (freeBytes !== undefined && (freeBytes < soft || this.projectedLow(freeBytes, soft)) && since >= LOW_PASS_MINUTES) return 'low-space';
+    // w10337: under the FFU line alone, a pass that freed little is not repeated every 15 min while the floor itself holds.
+    const idle = this.last !== undefined && (this.last.freedBytes ?? 0) < ROOM_PASS_WORTH_BYTES && !(s.room && freeBytes !== undefined && freeBytes < s.room.floorGB * GB);
+    if (freeBytes !== undefined && freeBytes < passLineBytes(s, totalBytes) && since >= (idle ? ROOM_IDLE_PASS_MINUTES : LOW_PASS_MINUTES)) return 'low-space';
     if (s.everyMinutes > 0 && since >= s.everyMinutes) return 'hourly';
     return undefined;
   }
@@ -2390,7 +2410,7 @@ export class CleanupRunner {
       const before = first.free;
       const resume = !dryRun ? this.resumeFrom : undefined;
       if (!dryRun) this.resumeFrom = undefined;
-      const low = trigger === 'critical' || trigger === 'asked' || trigger === 'low-space' || !!resume?.low || (before !== undefined && before < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? first.total : undefined));
+      const low = trigger === 'critical' || trigger === 'asked' || trigger === 'low-space' || !!resume?.low || (before !== undefined && before < passLineBytes(s, this.d.fitSoftToVolume ? first.total : undefined));
       if (!dryRun) this.runningLow = low;
       // w8603: a low pass's own first step counts as the last first step: the first alone beside it comes LOW_PASS_MINUTES on.
       if (!dryRun && low) this.aloneAt = this.now();
@@ -2497,16 +2517,13 @@ export class CleanupRunner {
         summary.freeReadAt = new Date(this.now()).toISOString();
       };
       await reread();
-      // w10337: a line raised to keep room for FFU work starts passes, but only the configured one tells people of a shortfall.
-      const noticeGB = Math.min(s.softFreeGB, s.noticeFreeGB ?? s.softFreeGB);
-      const short = () => summary.belowSoft && (summary.freeBytes === undefined || summary.freeBytes < softFreeBytes(noticeGB, this.d.fitSoftToVolume ? vols.total : undefined));
-      if (!short()) this.noticeAt = 0;
+      if (!summary.belowSoft) this.noticeAt = 0;
       else if (!this.noticeAt || this.now() - this.noticeAt > NOTICE_REPEAT_HOURS * 3_600_000) {
         summary.consumers = await after1('consumers', () => this.d.consumers());
         await reread(); // the consumer scan can be slow too
-        if (short()) {
+        if (summary.belowSoft) {
           this.noticeAt = this.now();
-          notice = describeShortfall(noticeGB < s.softFreeGB ? { ...summary, softFreeGB: Math.round(softFreeBytes(noticeGB, this.d.fitSoftToVolume ? vols.total : undefined) / GB) } : summary);
+          notice = describeShortfall(summary);
         } else this.noticeAt = 0;
       }
       this.d.log({ ...summary, freeBeforeBytes: before, removedAll: r.removed, failedAll: r.failed.slice(0, 50), plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
@@ -2535,7 +2552,7 @@ export class CleanupRunner {
     if (this.now() - this.aloneAt < LOW_PASS_MINUTES * 60_000) return;
     const v = await this.volumes();
     const s = this.d.settings();
-    if (v.free === undefined || v.free >= softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? v.total : undefined)) return;
+    if (v.free === undefined || v.free >= passLineBytes(s, this.d.fitSoftToVolume ? v.total : undefined)) return;
     const floor = this.d.holdFloorGB?.();
     if (this.d.hold?.() && !(floor !== undefined && v.free < floor * GB)) return;
     // w8507: below the critical line the step alone is critical too, so it may still take a runner's whole job folder.

@@ -603,7 +603,7 @@ export function ffuSlotBusyNow(
     }
     if (!it.ffuSlot) return undefined;
     if (!root) return 'no install root to read the slot state again';
-    let slot: { holder?: string; takenAt?: string; usedAt?: string } | undefined;
+    let slot: { holder?: string; freedFrom?: string; takenAt?: string; usedAt?: string } | undefined;
     try {
       slot = readSlotState(root).slots.find((x) => x.id === it.ffuSlot!.id);
     } catch (e) {
@@ -612,17 +612,18 @@ export function ffuSlotBusyNow(
     const mark = ffuSlotMark(slot);
     if (mark !== it.ffuSlot.mark) return `ffu ${it.ffuSlot.id} was taken since the plan (holder@takenAt@usedAt ${it.ffuSlot.mark} → ${mark})`;
     // A holder that was down at the plan and runs or can resume now (a fresh guard, not the pass's).
-    if (slot?.holder && guard) {
+    const holder = slot?.holder ?? (it.ffuSlot.strict ? slot?.freedFrom : undefined);
+    if (holder && guard) {
       let g: CleanupGuard;
       try {
         g = guard();
       } catch (e) {
         return `the sessions could not be read again (${(e as Error).message})`;
       }
-      if (ffuHolderUp(slot.holder, g)) return `ffu ${it.ffuSlot.id}'s holder ${slot.holder} runs or can resume again`;
+      if (ffuHolderUp(holder, g)) return `ffu ${it.ffuSlot.id}'s holder ${holder} runs or can resume again`;
     }
-    const list = await procs();
-    if (!list) return 'the process list could not be read again';
+    const list = await (it.ffuSlot.strict ? freshProcs() : procs());
+    if (!list || (it.ffuSlot.strict && !list.length)) return 'the process list could not be read again';
     const runners = cargoTargetRunners(it.path, list);
     if (runners.length) return `a program runs from it since the plan (pid ${runners[0].pid})`;
     const busy = await cargoTargetBusy(it.path, path.join(path.dirname(it.path), 'ffu'), list, Infinity, now(), runners);
@@ -1453,6 +1454,11 @@ export async function planInstallLeftovers(o: {
    * units narrow only until it fits the cap, as a released one's do, and its warm units stay.
    */
   aboveFfuFloor?: boolean;
+  /**
+   * w10337: the plan of a pass's last step (server/ffuFloor.ts), with scope 'ffu-slots': a slot freed from a worker that can still
+   * resume is kept as held, contended or not, and an empty process list counts as unread (a Mac where `ps` may not run gives one).
+   */
+  floor?: boolean;
   /** A low pass says which check kept a temp folder's rebuildable caches once they reach this size (plan.held; default 256 MiB). */
   heldMinBytes?: number;
   /** Session folders of finished workers: stopped, every request they were on closed, held only by the reopen window (w2223). */
@@ -2051,10 +2057,11 @@ export async function planInstallLeftovers(o: {
       // w8597 (seventh review): a slot freed while others waited and not yet taken counts as its old holder's: a trim there would
       // change the target times the slot rules read as its use, and its warm target waits for the next taker
       const rec = ffuState.slots.find((x) => x.id === e.name);
-      const holder = rec?.holder ?? (rec?.freedContended ? rec.freedFrom : undefined);
+      const holder = rec?.holder ?? (rec?.freedContended || o.floor ? rec?.freedFrom : undefined);
       const holding = holderUp(holder) ? `held by running or resumable worker ${holder}` : undefined;
       const running = runners.length ? `${runners.length === 1 ? 'a program runs' : `${runners.length} programs run`} from it (pid ${runners[0].pid}: ${runners[0].cmd.slice(0, 120)})` : undefined;
       if (firstOnly && !firstSweep && (holding || running)) continue;
+      if (o.floor && !eps?.length) continue;
       const newest = await newestTopWrite(target);
       const recent = newest > now - settleMs ? `written ${agoText(now - newest)} ago, within the settle time` : undefined;
       const kept = holding ?? running ?? recent;
@@ -2065,11 +2072,11 @@ export async function planInstallLeftovers(o: {
       // verdicts are dropped (they are the first part's) and a slot not taken whole goes on to the sweep below; its items carry no mark (ffuSlotBusyNow
       // refuses a marked item whose holder runs), only the re-check every ffu slot item gets (a program running from it).
       if (firstOnly) {
-        const ffuSlot = { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) };
+        const ffuSlot = { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)), ...(o.floor ? { strict: true as const } : {}) };
         const whose = holder ? `its holder ${holder} neither runs nor can resume` : 'no worker holds the slot';
         if (kept) {
           if (!firstSweep) continue;
-        } else if (o.low && !trimMode) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is ${o.critical ? 'critically low' : 'low'}, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
+        } else if (o.low && !trimMode && !(o.aboveFfuFloor && !o.critical)) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is ${o.critical ? 'critically low' : 'low'}, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         else if (now - newest > s.ffuSlotIdleDays * DAY) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, ${whose}, nothing runs from it and nothing in it was written for ${s.ffuSlotIdleDays} days; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         if (!firstSweep || items.has(target)) continue;
       }

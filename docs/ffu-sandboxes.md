@@ -565,21 +565,25 @@ Otherwise:
 **Room for FFU work (w10337).** Placement refuses FFU work under `cargoFloorGB` (30 GB), but low passes began at 20 GB, so on
 2026-12-23 m5, m3 and biscuit sat at 10 to 28 GB free with free agent seats and nothing cleaned until somebody asked. Now:
 
-- On a computer with ffu slots the soft line is at least **45 GB** of the sandbox drive (`ffuRoomLineGB`: the 40 GB a new
-  slot needs plus 5 GB, what m5 lost in 15 min that day). Only the configured line still tells people of a shortfall. A
-  held slot above the floor is trimmed as on any pass; its window narrows to 15 min only under the floor.
+- On a computer with ffu slots low passes start under **45 GB** free on the sandbox drive (`ffuRoomLineGB`: the 40 GB a new
+  slot needs plus 5 GB, what m5 lost in 15 min that day; on a drive under 180 GB a quarter of it, never under 35 GB). Such a
+  pass runs by the low rules, so between the soft threshold and 45 GB package caches unused for a day, idle runner units and
+  stopped sessions' caches go too. Above the floor a held slot is trimmed as on any pass and `ffuSlotLowMode` "whole" takes
+  nothing; and after a pass that freed under 1 GB the next low one comes in an hour, not 15 min. The soft threshold itself stays
+  as configured: people, the disk meter, `ff-leftovers` and the slot caches go by it alone.
 - A request refused only for disk asks that computer for a low pass at once, at most every 10 min per computer
   (`server/diskRefusals.ts`), and one that ended under 5 min ago is not repeated. The portal logs
   `disk refusal (w10337): <request> on <computer>: <why>` once an hour per request and computer: count these.
 - The pass's last step (`server/ffuFloor.ts`): still under the floor after everything safer went, it takes released slots'
-  whole targets, the longest unwritten first, and reads the free space again after each. A slot held by a running or
-  resumable worker, one with a process in it and one just written are never in its plan, and each is checked again right
-  before it goes.
+  whole targets, the longest unwritten first, and reads the free space again after each. A slot held by, or freed from, a
+  worker that runs or can resume, one with a process in it and one just written are never in its plan, nor is any when the
+  process list came back empty. Each is checked again before it is measured and right before it goes. It runs in passes that
+  remove stale output (`staleOutput.mode` "on").
 - Under the floor a slot kept because a build ran is judged again every 2 min (`ffuBusyRetryMinutes`, 5, otherwise).
 
 daemon.json `ffuFloorMode`: `warn` (the default until its lines are read: the last step only logs `ffu floor (w10337): …
-warn-only, would remove …`; the line, the asked passes and the 2 min re-check run), `on`, or `off` (the way back for all but the asked
-pass, at the next daemon start). It also rules a Unity lock a dead editor left (docs/self-recovery.md).
+warn-only, would remove …`; the line, the asked passes and the 2 min re-check run), `on`, or `off` (the way back for all of
+this, at the next daemon start). A timed run still holds a pass while more than 20 GB is free. It also rules a Unity lock a dead editor left (docs/self-recovery.md).
 
 **Trim, not whole (w8942).** On m3 every low pass took a released target whole (15.0 GB at 01:33Z, 12.8 GB at 02:53Z and
 9.7 GB at 08:49Z on 2026-12-07, daemon.log), so each next take built cold and wrote 12 to 22 GB within the hour, the disk
