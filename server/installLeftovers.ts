@@ -695,7 +695,7 @@ const FLOOR_GIVEN_BACK_SETTLE_MS = 5 * 60_000;
 /**
  * The floor step's settle time for a slot (w10337). The 15 min stand in for not knowing whether a worker is between two builds. A
  * slot given back (no holder, nobody it was freed from, its use time set by the release) has no such worker, so 5 min are enough:
- * m3 sat at 15 GB free on 2026-12-23 while two released slots held 26 GB "written 3 min ago" and "5 min ago" at one pass after the
+ * m3 sat at 15 GB free on 2026-12-23 while two released slots held 20 GB "written 3 min ago" and "5 min ago" at one pass after the
  * other. Windows keeps the 15: it does not say which folder a program works in, so a test run left behind could go unseen.
  */
 export const floorSettleMs = (slot: { holder?: string; freedFrom?: string; usedAt?: string } | undefined, platform: string = process.platform) =>
@@ -2332,7 +2332,7 @@ export async function planInstallLeftovers(o: {
           // w10337: said in the pass's log: a released slot under the cap was kept without a word (m3 slot3, 2026-12-23).
           if (o.floor && kept === recent && o.heldMinBytes !== Infinity) await keptSlot(kept);
           if (!firstSweep) continue;
-        } else if (o.low && !trimMode && !(o.aboveFfuFloor && !o.critical)) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is ${o.critical ? 'critically low' : 'low'}, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
+        } else if (o.low && !trimMode && !(o.aboveFfuFloor && !o.critical)) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is ${o.critical ? 'critically low' : 'low'}, ${whose}, nothing runs from it and nothing in it was written for ${slotSettleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         else if (now - newest > s.ffuSlotIdleDays * DAY) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, ${whose}, nothing runs from it and nothing in it was written for ${s.ffuSlotIdleDays} days; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         if (!firstSweep || items.has(target)) continue;
       }

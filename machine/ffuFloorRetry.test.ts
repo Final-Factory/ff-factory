@@ -72,6 +72,15 @@ test('w10337: the re-check waits for a pass and a timed run, and does nothing in
   assert.equal(short.w.removed.length, 1, 'a timed run is left alone from 20 GB free on');
 });
 
+test('w10337: a timed run that starts while the re-check plans is left alone', async () => {
+  let asked = 0;
+  const { w, minutes } = world({ holdFloorBytes: () => (++asked > 1 ? 10 * GB : undefined) });
+  w.now += 5 * MIN;
+  await minutes(1);
+  assert.equal(w.plans, 1);
+  assert.deepEqual([w.removed, w.entries], [[], []]);
+});
+
 test('w10337: a pass that starts while the re-check plans gets the slots', async () => {
   let asked = 0;
   const { w, minutes } = world({ waits: () => ++asked > 1 });

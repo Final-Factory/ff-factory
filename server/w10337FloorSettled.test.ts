@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runCleanup, type CleanupGuard } from './cleanup.ts';
+import { describeShortfall, runCleanup, type CleanupGuard } from './cleanup.ts';
 import { ffuFloorStepOf } from './ffuFloor.ts';
 import * as leftovers from './installLeftovers.ts';
 import { cleanupPass } from './staleOutput.ts';
@@ -68,4 +68,10 @@ test('w10337: the settle time by slot and system, and the release counts as a us
   const said = await plan(c.root, { low: true, critical: true, scope: 'ffu-slots', floor: true, procs: [{ pid: 1, ppid: 0, cmd: '/sbin/init' }], inUse: [path.join(c.root, 'tmp', 'ffa-cbb75b1e')] });
   assert.deepEqual(said.held?.map((h) => rel(c.root, h.path)).sort(), ['ffu-sandboxes/slot2/target', 'ffu-sandboxes/slot3/target'], 'the released ones, not the held slot (the other rules say that one)');
   assert.match(said.held![0]!.why, /written or released 2 min ago, within the settle time/);
+});
+
+test('w10337: the low-disk notice does not call a released slot kept for its settle time a warm cache', () => {
+  const notice = (why: string) => describeShortfall({ removed: 0, freedBytes: 0, freeBytes: 14 * GB, softFreeGB: 20, held: [{ path: '/ffw/ffu-sandboxes/slot2/target', bytes: 21 * GB, why: `an ffu slot's cargo target kept: ${why}` }] } as unknown as Parameters<typeof describeShortfall>[0]);
+  assert.doesNotMatch(notice('written or released 3 min ago, within the settle time'), /must NOT be trimmed/);
+  assert.match(notice('held by running or resumable worker abc'), /must NOT be trimmed/);
 });

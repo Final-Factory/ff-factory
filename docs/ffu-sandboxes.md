@@ -625,7 +625,7 @@ Otherwise:
   whoever used it last.
 
 daemon.json `ffuFloorMode`: `on` (the default), `warn` (the last step only logs `ffu floor (w10337): … warn-only, would remove
-…`; the line, the asked passes and the 2 min re-check run), or `off` (neither). `warn` and `off` are the way back, at the next
+…`; the line, the asked passes and the 2 min re-check of busy slots run, the last step between passes does not), or `off` (neither). `warn` and `off` are the way back, at the next
 daemon start; a mistyped value warns. On a computer with `machineConfig: "enforce"` set it in the machine config file's `daemon`
 section too (docs/machine-config.md): an update drops a daemon.json key that file lacks. A timed run still holds a pass while
 more than 20 GB is free. What it took is in the daemon log (`ffu floor (w10337): … removed N of M`) and the pass's removals.

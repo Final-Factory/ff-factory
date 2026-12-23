@@ -1,7 +1,7 @@
 /**
  * w10337: the FFU floor step (server/ffuFloor.ts) between passes. A pass keeps a released slot's target while it was in use minutes
  * ago, and the next pass is 15 min away (LOW_PASS_MINUTES): m3, 2026-12-23, slots 2 and 3 released at 18:02Z and 17:56Z, passes at
- * 17:59Z and 18:07Z at 16 and 15 GB free, both targets "within the settle time" at each, 26 GB left in place until a worker took
+ * 17:59Z and 18:07Z at 16 and 15 GB free, both targets "within the settle time" at each, 20 GB left in place until a worker took
  * them by hand. So while the sandbox drive is under the floor the same step runs every FFU_FLOOR_RETRY_MINUTES, with the same plan
  * and the same checks right before each delete: it takes nothing a pass would not take at that moment.
  */
@@ -43,14 +43,17 @@ export class FfuFloorRetry {
     if (!step || step.mode !== 'on' || this.d.staleMode() !== 'on') return undefined;
     this.ticking = true;
     try {
-      const hold = this.d.holdFloorBytes();
-      if (hold !== undefined && ((await step.free()) ?? 0) >= hold) return undefined;
+      const held = async () => {
+        const hold = this.d.holdFloorBytes();
+        return hold !== undefined && ((await step.free()) ?? 0) >= hold;
+      };
+      if (await held()) return undefined;
       const said: string[] = [];
       const none: CleanupRun = { removed: [], failed: [], bytes: 0 };
       const run = await runFfuFloor(
         { ...step, plan: async () => this.d.fence(await step.plan()), report: (t) => void said.push(t) },
-        // A pass that started since the plan ends with this step itself.
-        async (items) => (this.d.waits() ? none : this.d.remove(items)),
+        // A pass that started since the plan ends with this step itself; a timed run that started since is left alone too.
+        async (items) => ((await held()) || this.d.waits() ? none : this.d.remove(items)),
       );
       if (run && (run.removed.length || run.failed.length)) for (const t of said) step.report?.(`between passes, ${t}`);
       if (run?.removed.length) this.d.record({ at: new Date(now).toISOString(), trigger: 'ffu-floor-retry', removed: run.removed.length, freedBytes: run.bytes, removedAll: run.removed, failed: run.failed.length, failedAll: run.failed });
