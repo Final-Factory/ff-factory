@@ -108,7 +108,7 @@ import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
-import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, poolPeopleFrom, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
@@ -772,7 +772,7 @@ const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name, { finalFac
 /** w8926 (docs/vault.md §17): each owner's choice of the project cells their Claude entries are lent to. The hub's. */
 const claudeLending = new ClaudeLending(cfg.dataDir);
 /** w8913: the hub's proxy to its project cells (§4.2); answers nothing while projects.json lists no cell. A cell has none. */
-const cellProxy = cfg.cellMode
+const cellProxy: CellProxy | undefined = cfg.cellMode
   ? undefined
   : new CellProxy({
       auth,
@@ -784,8 +784,12 @@ const cellProxy = cfg.cellMode
       // S2c (§4.9): a cell's notice goes to the phones of the people who hold a grant to it, checked as it is sent. The
       // polls that call this start below, once the notifier exists.
       relay: (id, n, users) => notifier.relay(n, users, (u) => !!auth.roleIn(u, id)),
-      // w8926: what each cell is lent of its owners' Claude entries, by their choice (server/claudeLending.ts).
-      claude: (cell) => lentFor({ id: cell.id, remote: cell.remote, machine: projects.list().find((p) => p.id === cell.id)?.cell?.machine }, auth, claudeLending, (owner) => vault.lendable(owner)),
+      // w8926, w10803: what each cell is lent of its owners' Claude/Antigravity entries, by their choice (server/claudeLending.ts).
+      claude: (cell) => {
+        const proj = projects.list().find((p) => p.id === cell.id);
+        const cellMachines = [...new Set([...Object.keys(proj?.machines ?? {}), ...(cellProxy?.enrolledMachinesOf(cell.id) ?? [])])];
+        return lentFor({ id: cell.id, remote: cell.remote, machine: proj?.cell?.machine, machines: cellMachines }, auth, claudeLending, (owner) => vault.lendable(owner));
+      },
     });
 // w8913 S3: at each welcome, a parent daemon is told the projects its machine is assigned to (one unassigned meanwhile stops),
 // and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
@@ -1867,10 +1871,9 @@ if (!projectFeatureSkips('gate tuning')) gateTuning.start();
 
 let lastSystem: SystemStats | undefined;
 
-/** The people the Settings pool menu lists (w1717), from the vault's metadata: no token is opened for it. */
+/** The people the Settings pool menu lists (w1717, w10803), from the vault's metadata: no token is opened for it. */
 function poolPeople(): PoolPerson[] {
-  const owners = vault.list().filter((e) => e.kind === 'claude' && !e.disabled && e.owner).map((e) => e.owner!.toLowerCase());
-  return identity.list().map((u) => ({ userId: u.userId, displayName: u.displayName, hasPool: owners.includes(u.userId.toLowerCase()) }));
+  return poolPeopleFrom(vault.list(), identity.list());
 }
 
 /** When each session last changed, for a reconnecting page's state (w5907, server/pageState.ts). */
@@ -2757,7 +2760,8 @@ const lendingView = (me: string) =>
     .filter((p) => !p.builtIn && !p.archived && p.cell && auth.roleIn(me, p.id) === 'owner')
     .map((p) => {
       const cell = projects.cells().find((c) => c.id === p.id);
-      const lent = (cell ? lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine }, { accounts: () => [{ userId: me }], roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) : []) ?? [];
+      const cellMachines = [...new Set([...Object.keys(p.machines ?? {}), ...(cellProxy?.enrolledMachinesOf(p.id) ?? [])])];
+      const lent = (cell ? lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine, machines: cellMachines }, { accounts: () => [{ userId: me }], roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) : []) ?? [];
       const choice = claudeLending.choice(me, p.id);
       return { project: p.id, name: p.name, on: claudeLending.lends(auth, me, p.id), chosen: choice !== undefined, entries: lent.map((e) => e.name) };
     });
@@ -3913,7 +3917,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         claude: (body) => {
           const items = checkLentBody(body);
           // The hub asks first whether this cell takes lent entries; it sends a token only after a yes.
-          if (items === 'probe') return vault.status().key === 'loaded' ? { status: 200, body: { probe: 'ok' } } : { status: 503, body: { error: 'this project has no vault key loaded' } };
+          if (items === 'probe') return vault.status().key === 'loaded' ? { status: 200, body: { probe: 'ok', machines: [...new Set([...enrolledMachines(cfg.dataDir), ...store.machines.keys()])] } } : { status: 503, body: { error: 'this project has no vault key loaded' } };
           if (typeof items === 'string') return { status: 400, body: { error: items } };
           try {
             const r = vault.syncFromHub(items, (p) => auth.roleIn(p, cellIdentity!.project) === 'owner');
@@ -5328,7 +5332,7 @@ agents.tokenStopped = (account) => {
 // w1375: a retired or used-up token is one the pool skips for every new job; a live worker process on it restarts on its person's usable account at its next message.
 // w1717: who owns the vault token a live process runs on, so a pool setting change moves an idle worker at its next message.
 agents.tokenOwner = (account) => vault.list().find((e) => e.kind === 'claude' && `token:${e.fingerprint}` === account)?.owner;
-agents.hasPool = (userId) => vault.hasClaudeFor(userId);
+agents.hasPool = (userId) => vault.hasClaudeFor(userId) || vault.hasAgyFor(userId);
 agents.tokenUnusable = (account) => {
   for (const list of gatePoolsRaw().values()) {
     for (const t of list) {
