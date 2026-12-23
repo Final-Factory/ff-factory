@@ -631,12 +631,24 @@ which mode runs.
 **Nested targets of a busy slot (w10356).** A slot with a build or a test running keeps its whole target (w6240), and on m5 on
 2026-12-23 all four slots were busy: a low pass at 12 GB free took nothing. ffu's check scripts (`tools/check_snapshot_compat.sh`,
 `rolling_deploy.sh`, `sim_switch.sh`) keep whole cargo targets inside the slot's, 0.4 to 1.8 GB each. No other
-build reads them, and of ffu's tests only `sim_switch` and `rolling_deploy`, handed the server built there. A low pass takes one as an item of its own when all of these hold, checked in the plan and again right before
-the rename, on a fresh process list: no process names it, runs from it or works in it; none of the three scripts, nor a test of the same name, runs anywhere on the machine; nothing in
-it was written for `ffuNestedSettleMinutes` (60); the process list was read and is not empty; it carries cargo's `CACHEDIR.TAG`
-and holds no link. The next run of the script builds its own again. daemon.json `ffuNestedTargetMode`: `warn` (the
-default: listed only, until the lines of real low passes have been read; a read-only run of the planner over m5's slots listed
-4 idle ones, 5.8 GB, and kept the 2 in use), `on` (removed), `off` (the way back, at the next daemon start). The start line says which runs.
+build reads them, and of ffu's tests only `sim_switch` and `rolling_deploy`, handed the server built there. A low pass takes one
+as an item of its own when all of these hold, checked in the plan, again right before the rename and once more after it, each
+time on a fresh process list:
+- no process names it (a relative or Git Bash path too), runs from it or works in it;
+- none of the three scripts, a test of the same name, or a `cargo test` that names `ffu-server` runs anywhere on the machine (one of the whole workspace does not count: most
+  busy slots run one, and the test that reads the folder is seen by its own name once it starts);
+- no `bash.exe`, `sh.exe`, `cargo.exe` or `ffu*.exe` runs whose command line Windows will not show;
+- nothing in it was written for `ffuNestedSettleMinutes` (60);
+- the process list was read and is not empty;
+- it carries cargo's `CACHEDIR.TAG` and holds no link.
+
+A use found after the rename gives the folder its name back, so a script that starts at the last moment keeps it. What is left
+is a script that starts, and reads the folder, between the look and the put-back (a rename and one process listing, some seconds on Windows): that run fails and its next one rebuilds. The next run of a script always builds its own again.
+
+daemon.json `ffuNestedTargetMode`: `on` (the default since m5's first low pass in `warn`, 2026-12-23 12:16Z at 17.6 GB free, listed
+eight of them, 12.7 GB, unwritten for 66 min to 7.4 h), `warn` (listed only; a mistyped value too), `off` (the way back, at the
+next daemon start). On a machine with `machineConfig: "enforce"` set it in the machine config file's `daemon` section as well
+([machine-config.md](machine-config.md)): an update takes a key the file lacks out of daemon.json, and unset means `on`. The start line says which runs.
 
 **The bound (w5503).** A released slot's target goes back to its last worker's last hour of builds within an hour of the
 release, and to nothing after `ffuSlotIdleDays`; any slot over the cap is swept down to that slot's 15 min of builds, and
@@ -724,7 +736,7 @@ yet a take of an existing slot whose target is empty, or was emptied by the clea
 clean-up pass could act. So before `takeLocked` hands a slot over (before any rescue or reset), `admit`
 (`machine/ffuSlots.ts`, numbers in `machine/ffuSlotAdmission.ts`) works out:
 - **what the hand-over is likely to write**: nothing for a target of 3.5 GB or more on the taker's own branch (a warm slot,
-  never refused); else a cold build less what the target holds, and on another branch at least **8 GB** (w10356): three
+  never refused); else a cold build less what the target holds, and on another branch at least **10 GB** (w10356): three
   targets on m5 (9.6 to 11.2 GB) grew 7.7, 9.5 and 9.6 GB after such a hand-over on 2026-12-23, counted until then as 2.8 to
   4.4 GB, and a full one as nothing. A target a sweep shrinks after the take counts on from its smaller size, never for less. A cold build is **14 GB, measured on m3 on 2026-12-06**
   (11 to 14 GB into a fresh target; 20 to 24 GB over a long session), **a guess on every other machine**. The target is
@@ -1086,7 +1098,10 @@ What the design takes from them:
   three switches. The cap would then trim it constantly, and every build on it waits behind cargo's lock. The lock
   count in the table is 0 only because the builds ran with `--quiet`, which hides cargo's "Blocking waiting for file
   lock" message, so it does not show whether the builds waited.
-- **The cap is 16 GB.** That is about 2.4 × a fresh target (6.8 GB), so roughly two branches stay warm. With the default
+- **The cap is 16 GB.** That is about 2.4 × a fresh target (6.8 GB), so roughly two branches stay warm. On Linux a
+  whole test build is 9.3 GB once ffu #3166 drops `split-debuginfo` (w10522; 7.7 before, w6298's figures of 2026-11-27): one
+  build fits, two do not, so the sweep narrows to the newest. That change gives every unit a new hash. The old ones, `.dwo`
+  files included, go by the rule above once each test binary has been built again; until then a slot holds both (about 17 GB). With the default
   of 4 slots the worst case is 64 GB.
 
 The Mac leg (the same script, `measure-portable.sh`) was handed up as its own request. On w3747 (ffu CI on FFBox),

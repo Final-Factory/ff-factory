@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { hasCleanSuffix, withoutCleanSuffix } from './renameAway.ts';
 import path from 'node:path';
 import type { FfuFloorMode } from './ffuFloor.ts';
 import { dropNested, hasLocalWork, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
@@ -226,7 +227,7 @@ export interface InstallLeftoverSettings {
    * w10356: on a low pass, a nested cargo target of an ffu slot (NESTED_TARGETS, made by ffu's own check scripts) goes whole once
    * nothing uses it and nothing wrote it for `ffuNestedSettleMinutes`, though the slot is held and a build or a test runs from the
    * rest of its target. 'off': never (the way back, daemon.json `ffuNestedTargetMode`). 'warn': listed only. 'on': removed.
-   * Default: 'warn' everywhere, until the lines real low passes write have been read (w10356).
+   * A daemon runs 'on' unless daemon.json says otherwise (runnerFirstSettings); the default here, for a caller that says nothing, is 'warn'.
    */
   ffuNestedTargetMode: 'off' | 'warn' | 'on';
   /** How long nothing may have written a nested target: longer than the head build a check script runs between its base build and its use. */
@@ -303,7 +304,8 @@ export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSw
     // w10337: a daemon enforces the floor step unless daemon.json says otherwise; a mistyped value only warns.
     ffuFloorMode: cfg.ffuFloorMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.ffuFloorMode as string) ? cfg.ffuFloorMode : 'warn',
     ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
-    ffuNestedTargetMode: ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : 'warn',
+    // On unless daemon.json says otherwise (m5's warn pass of 2026-12-23 12:16Z listed eight, 12.7 GB, none written since); a mistyped value lists only.
+    ffuNestedTargetMode: cfg.ffuNestedTargetMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : 'warn',
   });
 }
 
@@ -587,8 +589,12 @@ export function ffuSlotBusyNow(
     // w10356: a nested target is judged by itself (its slot is usually busy), with the same checks as the plan's, on a
     // process list read now (`procs` may be some seconds old) and read last: a script that just started is found by its name in it.
     if (it.rule === 'ffu-slot-nested-target') {
+      const newest = await newestTopWrite(it.movedTo ?? it.path);
       const where = await places().catch(() => undefined);
-      const why = await nestedTargetBusy(it.path, await freshProcs().catch(() => undefined), where, INSTALL_LEFTOVER_DEFAULTS.ffuNestedSettleMinutes * 60_000, now());
+      const procsNow = await freshProcs().catch(() => undefined);
+      // After the rename (movedTo) a program that runs from it shows the new name, and one that was given its path the old one.
+      const moved = it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, procsNow, where) : undefined;
+      const why = moved ?? (await nestedTargetBusy(it.path, procsNow, where, INSTALL_LEFTOVER_DEFAULTS.ffuNestedSettleMinutes * 60_000, now(), newest));
       return why ? `since the plan: ${why}` : undefined;
     }
     // w6240: every ffu slot target item (a sweep, a trim, a whole target, a stray ffu/target) is checked again right before its
@@ -871,20 +877,30 @@ export async function runsFromDir(target: string, cwdRoot: string, procs: (ProcL
 export const NESTED_TARGETS = ['compat-base', 'deploy-base', 'sim-switch-b'] as const;
 /** The scripts, and the tests of the same names (`cargo test --test sim_switch`, `sim_switch-<hash>`), which may run without their script. */
 const NESTED_SCRIPT = /(check_snapshot_compat|rolling_deploy|sim_switch)/i;
+/** A path to one of the folders in a form runsFromDir does not match: relative, or Git Bash's `/d/...`. */
+const NESTED_NAME = new RegExp(`[\\\\/](${NESTED_TARGETS.join('|')})(?![\\w.-])`, 'i');
+/** The crate those tests are in, tested by hand: they take the folder's path from the environment, which no process list shows. */
+const NESTED_CRATE_TEST = /\bcargo(\.exe)?\b.*\b(t|test|nextest)\b.*\bffu-server\b/i;
+/** Windows gives only a program's name when it may not read its command line (machine/unity.ts parseWinProcs): what it runs is unknown. */
+const NESTED_UNREADABLE = /^(bash|sh|cargo|ffu[\w-]*)\.exe$/i;
 
 /**
  * Why a nested target must stay now, or undefined: a process that names it, runs from it or works in it; one of the scripts
  * running anywhere (between its base build and its use of it, no process names the folder); a write within the settle time; or a
  * process list or places that cannot be read.
  */
-export async function nestedTargetBusy(nested: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined, settleMs: number, now: number): Promise<string | undefined> {
+export async function nestedTargetBusy(nested: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined, settleMs: number, now: number, lastWrite?: number): Promise<string | undefined> {
   // No process at all is a list that could not be read, never an idle computer: the scripts are looked for in it by name.
   if (procs && !procs.length) return 'the process list came back empty, so a build or a script that uses it cannot be ruled out';
   const runs = await runsFromDir(nested, nested, procs, places);
   if (runs) return runs;
   const script = procs!.find((p) => NESTED_SCRIPT.test(p.cmd));
   if (script) return `a script or test that uses it runs (pid ${script.pid}: ${script.cmd.slice(0, 120)})`;
-  const newest = await newestTopWrite(nested);
+  const other = procs!.find((p) => NESTED_NAME.test(p.cmd) || NESTED_CRATE_TEST.test(p.cmd));
+  if (other) return `a process names such a folder, or tests the crate that uses it (pid ${other.pid}: ${other.cmd.slice(0, 120)})`;
+  const unread = procs!.find((p) => NESTED_UNREADABLE.test(p.cmd.trim()));
+  if (unread) return `the command line of ${unread.cmd.trim()} (pid ${unread.pid}) could not be read, so a script that uses it cannot be ruled out`;
+  const newest = lastWrite ?? (await newestTopWrite(nested));
   if (!newest) return 'its last write could not be read';
   return newest > now - settleMs ? `written ${agoText(now - newest)} ago, within its settle time of ${settleMs / 60_000} min` : undefined;
 }
@@ -2030,9 +2046,11 @@ export async function planInstallLeftovers(o: {
     const nestedOf = async (target: string, id: string) => {
       const out = new Map<string, { bytes: number; why: string }>();
       if (!o.low || s.ffuNestedTargetMode === 'off' || (firstOnly && !firstSweep)) return out;
-      for (const name of NESTED_TARGETS) {
+      // A renamed copy whose delete was cut short, or that could not be put back, goes too, with or without its tag.
+      const copies = (await children(target)).filter((e) => e.isDirectory() && hasCleanSuffix(e.name) && (NESTED_TARGETS as readonly string[]).includes(withoutCleanSuffix(e.name))).map((e) => e.name);
+      for (const name of [...NESTED_TARGETS, ...copies]) {
         const p = path.join(target, name);
-        if (items.has(p) || !isCargoTarget(p) || neverDelete(p, o.guard) || (await linkOnPath(root, p, true))) continue;
+        if (items.has(p) || (!isCargoTarget(p) && !copies.includes(name)) || neverDelete(p, o.guard) || (await linkOnPath(root, p, true))) continue;
         if (await nestedTargetBusy(p, await expandedProcs(), await places(), s.ffuNestedSettleMinutes * 60_000, now)) continue;
         const bytes = await sizeOf(p);
         out.set(p, { bytes, why: `ffu ${id}'s nested cargo target ${name} (${(bytes / GB).toFixed(1)} GB), the disk is low, no process uses it and nothing in it was written for ${agoText(now - (await newestTopWrite(p)))}; ffu's check script rebuilds it at its next run (w10356)` });

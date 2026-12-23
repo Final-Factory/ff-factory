@@ -143,7 +143,7 @@ export interface CleanupItem {
    * one item and one log line for thousands of files, each removed on its own, and one in use skipped alone.
    */
   members?: string[];
-  /** Set only for the look after a released ffu slot target's rename (w10337): the name it has until it is deleted or put back. */
+  /** Set only for the look after the rename of a released ffu slot's target (w10337) or a nested one (w10356): the name it has until it is deleted or put back. */
   movedTo?: string;
   /** Those of `members` that are asked about again, each by itself, right before their rename (w10356: a busy slot's nested targets). */
   recheck?: string[];
@@ -1720,9 +1720,10 @@ const NESTED_RULE = 'ffu-slot-nested-target';
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
 
 /**
- * w10337: a released ffu slot's target is asked about once more after its rename, while the delete can still be called off: a
- * worker that took the slot, or a program that started from it, after the last look gets the folder back under its name. Why it
- * was kept, or undefined when the renamed copy may go.
+ * w10337, w10356: a released ffu slot's target, or a busy slot's nested one, is asked about once more after its rename, while the
+ * delete can still be called off: a worker that took the slot, or a program that started from the folder, after the last look gets
+ * it back under its name. One that starts later finds no folder and builds its own. Why it was kept, or undefined when the renamed
+ * copy may go.
  */
 async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow): Promise<string | undefined> {
   if (doomed === it.path) return undefined;
@@ -1774,8 +1775,12 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
     out.failed.push({ path: it.path, why: `in use (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
     return false;
   }
-  const used = it.ffuSlot ? await putBackIfUsed(it, doomed, busyNow) : undefined;
+  const used = nested || it.ffuSlot ? await putBackIfUsed(it, doomed, busyNow) : undefined;
   if (used) {
+    if (nested) {
+      await noteOurDelete(it.path, times);
+      await restoreFolderTimes(times);
+    }
     out.failed.push({ path: it.path, why: used });
     return false;
   }
@@ -1827,6 +1832,7 @@ async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow
   let bytes = 0;
   let skipped = 0;
   let first = '';
+  const keptNested: string[] = [];
   const times: FolderTimes = new Map();
   for (const m of it.members ?? []) {
     if (!within(m, it.path) || norm(m) === norm(it.path)) continue;
@@ -1841,6 +1847,11 @@ async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow
         const busy = it.recheck?.includes(m) ? await askAgain({ path: m, rule: NESTED_RULE, why: it.why }, busyNow) : undefined;
         if (busy) throw new Error(`kept: ${busy}`);
         const doomed = await renameAway(m);
+        const used = it.recheck?.includes(m) ? await putBackIfUsed({ path: m, rule: NESTED_RULE, why: it.why }, doomed, busyNow) : undefined;
+        if (used) {
+          await noteOurDelete(m, times);
+          throw new Error(used);
+        }
         await removeTree(doomed);
       } else await fs.promises.unlink(m);
       bytes += size;
@@ -1848,12 +1859,14 @@ async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue; // gone meanwhile (w5284)
       skipped++;
+      if (it.recheck?.includes(m)) keptNested.push(path.basename(m));
       first ||= `${m}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`;
     }
   }
   await restoreFolderTimes(times);
   if (bytes) {
-    out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
+    // The plan's line names the nested targets it meant to take: say which ones stayed (w10356).
+    out.removed.push({ path: it.path, bytes, rule: it.rule, why: keptNested.length ? `${it.why}; kept after all: ${keptNested.join(', ')}` : it.why });
     out.bytes += bytes;
   }
   if (skipped) out.failed.push({ path: it.path, why: `${skipped} of ${it.members!.length} entries in use or not removable (first: ${first}); the next pass tries again` });

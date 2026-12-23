@@ -123,7 +123,7 @@ test('w8726: the estimate: a warm target on the own branch needs nothing, anythi
   assert.equal(admissionNeedGB({ targetGB: 20, ownBranch: false }), FFU_HANDOVER_GB, 'w10356: a full target of another branch still grows');
   assert.equal(admissionNeedGB({ targetGB: 0, ownBranch: true }), FFU_COLD_BUILD_GB, 'no target: a whole cold build, own branch or not');
   assert.equal(admissionNeedGB({ targetGB: 1, ownBranch: true }), FFU_COLD_BUILD_GB - 1, 'far under a warm size: cold');
-  assert.equal(admissionNeedGB({ targetGB: 5, ownBranch: false }), FFU_COLD_BUILD_GB - 5);
+  assert.equal(admissionNeedGB({ targetGB: 2, ownBranch: false }), FFU_COLD_BUILD_GB - 2);
   assert.equal(pendingGB({ targetGB: 2, takenMsAgo: 60_000, live: true }), FFU_COLD_BUILD_GB - 2);
   assert.equal(pendingGB({ targetGB: 2, takenMsAgo: FFU_COLD_PENDING_MS + 1, live: true }), 0, 'past the hour a small target is a holder that does not build');
   assert.equal(pendingGB({ targetGB: 2, takenMsAgo: 60_000, live: false }), 0, 'a holder that does not run writes nothing');
@@ -265,10 +265,10 @@ test('w8726 on: a warm slot on the own branch is never refused, a slot held is n
   r.sizes.slot1 = 16;
   releaseSlot(a, {});
   releaseSlot(c, {});
-  r.free = 25; // holds the 8 GB a hand-over to another branch grows (w10356), not a cold build
+  r.free = 25; // holds the 10 GB a hand-over to another branch grows (w10356), not a cold build
   r.log.length = 0;
   assert.equal(takeSlot(b, { branch: 'other', remote }), 'slot1', "slot2 is on its branch but cold, and 14 GB do not fit: the full target's slot instead");
-  assert.match(r.log.at(-1) ?? '', /fits: needs 8\.0 GB, 25\.0 GB free \(slot1: target 16\.0 GB;/);
+  assert.match(r.log.at(-1) ?? '', /fits: needs 10\.0 GB, 25\.0 GB free \(slot1: target 16\.0 GB;/);
 });
 
 test("w8726 on: the other live holders' cold builds still writing are taken off free disk, for an hour from their take", (t) => {
@@ -358,7 +358,7 @@ test('w8726 on: a walk cut off by its time counts as a full target, and a measur
   const b = deps(root, 'bbbb2222', r, { live: ['aaaa1111', 'bbbb2222'] });
   b.admission!.sizeOf = (dir) => (r.walks.push(path.basename(path.dirname(dir))), { gb: 0.4, whole: false });
   assert.equal(takeSlot(b, { branch: 'other', remote }), 'slot1', 'a size that is not known never asks for a cold build, only for what any hand-over to another branch grows (w10356)');
-  assert.match(r.log.at(-1) ?? '', /needs 8\.0 GB, 25\.0 GB free \(slot1: target at least 14\.0 GB;/);
+  assert.match(r.log.at(-1) ?? '', /needs 10\.0 GB, 25\.0 GB free \(slot1: target at least 14\.0 GB;/);
   assert.equal(readSlotState(root).slots[0].sized?.whole, false);
   // The line's looks every 30 s do not walk the same target each time.
   releaseSlot(b, {});
@@ -741,7 +741,7 @@ test('w10356: a full target of another branch needs its hand-over growth: m5 at 
   // m5, 2026-12-23 07:55Z: logged "warm, nothing to check" at 19.5 GB free; the slot then grew to 18.1 GB.
   const m5 = judgeAdmission({ slot: 'slot3', target: { gb: 14, whole: false }, ownBranch: false, freeGB: 19.5, others: [], warnGB: 15 });
   assert.equal(m5.fits, false);
-  assert.match(admissionLine('on', 'x', m5), /waits: needs 8\.0 GB, 19\.5 GB free/);
+  assert.match(admissionLine('on', 'x', m5), /waits: needs 10\.0 GB, 19\.5 GB free/);
   // A machine at the 30 GB placement floor with no other build writing admits every take, a cold one included.
   assert.equal(judgeAdmission({ slot: 'new', fresh: true, target: { gb: 0, whole: true }, ownBranch: false, freeGB: 30, others: [], warnGB: 15 }).fits, true);
   // An admitted holder: the need less what its target grew since.
@@ -782,11 +782,11 @@ test('w10356: a sweep that shrinks an admitted holder\'s target does not drop it
   r.sizes = { slot1: 20 };
   r.now += 3 * 60_000;
   assert.equal(takeSlot(deps(root, 'bbbb2222', r, { live, max: 1 }), { branch: 'other', remote }), 'slot1');
-  assert.equal(pending(), '8.0');
+  assert.equal(pending(), '10.0');
   r.sizes = { slot1: 16 };
-  assert.equal(pending(), '8.0', 'a sweep took 4 GB: the build still has its 8 GB to write');
+  assert.equal(pending(), '10.0', 'a sweep took 4 GB: the build still has its 10 GB to write');
   r.sizes = { slot1: 19 };
-  assert.equal(pending(), '5.0', 'and what it writes from there counts');
+  assert.equal(pending(), '7.0', 'and what it writes from there counts');
   r.sizes = { slot1: 2 };
   assert.equal(pending(), '12.0', 'nearly emptied: what a cold build lacks');
 });
