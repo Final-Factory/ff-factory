@@ -68,12 +68,23 @@ export const EARLY_CONFLICT_BUDGET_PER_LOOK = 8;
 export const CONFLICT_PASSOVER_MAX = 3;
 /** w10750: max uncached PR file-list reads per 1-min look. */
 export const FILE_FETCH_BUDGET_PER_LOOK = 12;
+/** w10758: how long without a break queued rechecks keep fresh normal runs out of GitHub's queue (anti-starvation). */
+export const RECHECK_ALONE_MS = 30 * 60_000;
+/** w10758: max extra held-back candidates tried per look when admission-time updateBranch hits a conflict. */
+export const MAX_CONFLICT_BACKFILLS = 4;
 
 export type CiQueueConflictsMode = 'off' | 'early' | 'on';
 
 /** w10750: config ciQueueConflicts as read. Unset is 'on'; 'off' disables all w10750 behaviour at once. */
 export function ciQueueConflictsMode(v: unknown): CiQueueConflictsMode {
   return v === 'off' || v === 'early' || v === 'on' ? v : 'on';
+}
+
+export type CiQueueScaleMode = 'off' | 'poll-only' | 'on';
+
+/** w10758: config ciQueueScale as read. Unset is 'on'; 'off' disables all w10758 behaviour at once. */
+export function ciQueueScaleMode(v: unknown): CiQueueScaleMode {
+  return v === 'off' || v === 'poll-only' || v === 'on' ? v : 'on';
 }
 
 /** One pull request the queue orders: a gate run queued in GitHub now, or one it held back. */
@@ -228,7 +239,7 @@ function pickConflictAwareAdmits(
  * runners left once every queued job, and each of those, has one. `franticFor`: how long that has lasted; past
  * FRANTIC_ALONE_MS the oldest of the others has one place. Admitted and recheck runs are never cancelled, and use up that room.
  */
-export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQueued: number; pending: number; jobs: number; admittedSoFar?: number; paused?: boolean; floor?: number; franticFor?: number; conflictAware?: boolean; inFlightFiles?: ReadonlySet<string> }): QueuePlan {
+export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQueued: number; pending: number; jobs: number; admittedSoFar?: number; paused?: boolean; floor?: number; franticFor?: number; recheckExclusive?: boolean; recheckFor?: number; conflictAware?: boolean; inFlightFiles?: ReadonlySet<string> }): QueuePlan {
   const order = queueOrder(o.cands, o.admittedSoFar ?? 0);
   const room = Math.max(0, Math.floor((o.idle + QUEUE_BUFFER - o.otherQueued - o.pending) / Math.max(1, o.jobs)));
   if (o.paused) return { room, order, cancel: [], admit: [] };
@@ -246,6 +257,20 @@ export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQ
     if (overdue) waiting.sort(byAge);
     const start = [...lead.slice(0, places), ...others.filter(kept), ...waiting.slice(0, left)];
     const back = [...lead.slice(hasQueuedTrunkFix ? places : places + 1), ...waiting.slice(left)];
+    return { room, order, admit: start.filter((c) => !c.queued && !c.admitted), cancel: back.filter((c) => c.queued && !kept(c) && !c.trunkFix) };
+  }
+  // w10758: when a pre-merge freshness recheck is waiting in GitHub's queue (and no frantic/trunk-fix leads),
+  // hold back fresh non-admitted runs beyond spare idle runners so the recheck grabs the next free runner immediately
+  // instead of waiting 15-48 min in GitHub's non-FIFO queue and going stale again (capped by RECHECK_ALONE_MS).
+  const rechecks = o.recheckExclusive ? order.filter((c) => c.recheck && c.queued) : [];
+  if (rechecks.length) {
+    const kept = (c: QueueCand) => !!(c.admitted || c.recheck);
+    const others = order.filter((c) => !kept(c));
+    const overdue = (o.recheckFor ?? 0) >= RECHECK_ALONE_MS;
+    const spare = Math.floor((o.idle - o.otherQueued - o.pending) / Math.max(1, o.jobs)) - order.filter(kept).length;
+    const left = Math.max(0, Math.max(spare, overdue ? 1 : 0));
+    const start = [...order.filter(kept), ...others.slice(0, left)];
+    const back = others.slice(left);
     return { room, order, admit: start.filter((c) => !c.queued && !c.admitted), cancel: back.filter((c) => c.queued && !kept(c) && !c.trunkFix) };
   }
   const cancel = order.slice(hasQueuedTrunkFix ? places : places + 1).filter((c) => c.queued && !c.admitted && !c.trunkFix && !c.recheck);

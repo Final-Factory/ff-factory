@@ -8789,7 +8789,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const pr = prHeads?.get(ref);
     const notOwn = mergeOwnerProblem(ref, pr, this.mergeOwnerOf(w, sessionId));
     if (notOwn) throw new Error(mergeOwnerRefusal(ref, notOwn));
-    gates[0].mergeOnGreen = { head: head!.trim().toLowerCase(), report: text.slice(0, MERGE_ON_GREEN_REPORT_CHARS), session: sessionId, headRef: pr!.headRef! };
+    gates[0].mergeOnGreen = {
+      head: head!.trim().toLowerCase(),
+      report: text.slice(0, MERGE_ON_GREEN_REPORT_CHARS),
+      session: sessionId,
+      headRef: pr!.headRef!,
+      ...(kept?.rechecks ? { rechecks: kept.rechecks } : {}),
+    };
     w.keptMergeReport = undefined;
     this.stamp(w, `${MERGE_ON_GREEN_MARK}: worker ${sessionId} ${kept ? `re-armed with the report kept from the refused merge at ${kept.head.slice(0, 12)} (w3906)` : 'left its after-merge report'} (${clip(firstLine(text), 160)}); FF Factory merges ${gates[0].ref} on green at ${head!.trim().slice(0, 12)}`);
     return { merge: true, ...(kept ? { rearmed: true as const } : {}) };
@@ -8961,7 +8967,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const w = this.store.work.get(id);
     const m = gate.mergeOnGreen;
     if (!w || !m || !gate.ref) return;
-    w.keptMergeReport = { ref: gate.ref, head: m.head, report: m.report, session: m.session, at: this.now().toISOString() };
+    w.keptMergeReport = {
+      ref: gate.ref,
+      head: m.head,
+      report: m.report,
+      session: m.session,
+      at: this.now().toISOString(),
+      ...(m.rechecks ? { rechecks: m.rechecks } : {}),
+    };
     this.stamp(w, `${MERGE_ON_GREEN_MARK}: GitHub refused the merge of ${gate.ref} at ${m.head.slice(0, 12)} on green CI as not mergeable (${clip(said, 200)}); worker ${m.session}'s report is kept, and re-arms when it blocks on ${gate.ref} again (w3906)`);
     this.store.putWork(w);
   }
