@@ -13,7 +13,7 @@ Under the worker install folder (`FF_WORKER_ROOT`: `F:\ffw` on BEAST, `V:\ffw` o
 
 | Path | What |
 |---|---|
-| `ffu-sandboxes/repo` | one bare clone of ffu per machine, fetched under the lock by every `take` that gets a slot; a refused one fetches at most every 2 min (w7548) |
+| `ffu-sandboxes/repo` | one bare clone of ffu per machine, fetched under the looks' lock (`.look-lock`) by every `take` that gets a slot; a refused one fetches at most every 2 min (w7548) |
 | `ffu-sandboxes/slot<N>/ffu` | the worker's checkout: a clone of its own that borrows the shared clone's objects (`.git/objects/info/alternates`), so a worker's commit writes only its slot (w5616, lease stage 2). A slot made before was a worktree of the shared clone and becomes a clone in place at its next reset, its branch and files kept |
 | `ffu-sandboxes/slot<N>/target` | the slot's `CARGO_TARGET_DIR`, kept between workers. It sits outside the checkout, so a reset or a `git clean` never touches it |
 | `ffu-sandboxes/slot<N>/.cargo/config.toml` | `[build] target-dir` naming the slot's target (w4258), written on every `take`: cargo reads config from the folders above where it runs, so a build in the checkout lands in the slot's target even in a shell without `CARGO_TARGET_DIR` |
@@ -22,6 +22,7 @@ Under the worker install folder (`FF_WORKER_ROOT`: `F:\ffw` on BEAST, `V:\ffw` o
 | `ffu-sandboxes/slots.json` | each slot's holder (the session id), branch and last use |
 | `ffu-sandboxes/.lock` | a folder made atomically around every change, its `owner` naming the session and process; another worker takes it over at once when that process no longer runs, else after 15 min (w7548) |
 | `ffu-sandboxes/.lock-line` | one ticket per contender for the lock (`<time>-<pid>`): the oldest whose process runs goes next (w7548) |
+| `ffu-sandboxes/.look-lock`, `.look-line` | the same pair for a take's look: its fetch and its judging of the slots, outside `.lock` (w10397) |
 | `ffu-sandboxes/.line-seen` | one small file per waiting session (`since=<ms> seen=<ms>`), stamped before and while its take waits for the lock, so a held lock costs nobody their place (w10397) |
 
 The cargo registry, its index and git dependencies are one `CARGO_HOME` per machine, inside the install folder (w5501),
@@ -118,6 +119,13 @@ slots' git starts no automatic maintenance (`maintenance.auto=false`); the daemo
 When a fetch fails, a take that would be refused anyway goes on with the refs it has, the takes behind it do not try again for 2 min,
 and a take that would get a slot does not get it on old commits: with `--wait` it looks again.
 
+**A take looks outside the slots' lock** (w10397). After that fix refused takes still held `.lock` for 31 to 201 s on computers at
+100% CPU (LothDesktop, BEAST, m5, 2026-12-23): fetching and judging every slot starts about 8 to 10 processes. A take now does that
+under a second lock, `.look-lock`, one take at a time; when every slot is held it takes `.lock` only to write its place in line. A
+take that can have a slot but whose refs are older than itself joins the line, lets `.lock` go, fetches under `.look-lock` and then
+takes; a fetch another take began after it asked counts as its own. No process waits for one of the two locks while it holds the
+other. Handing a slot over (checkout, reset, clean), releases and the daemon's sweep still run under `.lock`.
+
 **The line for a slot, and the lock** (w7548, lothsahn: waiters "served fairly", and "a cancelled wait must not leave the
 lock held"). On LothDesktop on 2026-12-01 evening nine workers (w7508, w7515, w7518, w7524, w7526, w7539, w7540, w7542,
 w7544; their transcripts) waited 30 to 60 min on four slots held by running workers. Three things made it worse than the
@@ -139,9 +147,9 @@ looks again after such an error on the lock or its line (5 in a row end it, said
 treats a lock still held after 10 min like a held slot and looks again within its own limit. 
 A look that finds every slot held leaves its answer in `slots.json` `refused` (w10397, `machine/ffuSlotPlaces.ts`): for 60 s, while the
 slots, their holders' state in the clean-up facts and the queue are as they were judged, a later look by a worker holding no slot and of
-no higher priority gets the same answer without judging every slot again (some git runs per slot, under the lock), and under the lease the daemon
+no higher priority gets the same answer without judging every slot again (some git runs per slot, under the looks' lock), and under the lease the daemon
 answers a waiter so without starting a process. A look with a partial process list leaves no such answer. A command that held the lock 30 s
-or more says so, and the daemon logs it (`held the slots' lock for`). When the daemon restarts under a `take`, `ffu-slot` asks again every 5 s for
+or more says so, and the daemon logs it (`held the slots' lock for`, or `looked at the slots for`, each with its slowest steps). When the daemon restarts under a `take`, `ffu-slot` asks again every 5 s for
 up to 5 min, for what is left of its `--wait`; other commands, and a take whose deadline ran out, are not asked twice.
 A refused worker goes in
 line (`slots.json` `waiters`, by its request's priority and then by when it first asked, w8597): while it still asks (within 3 min, as `take --wait` does every

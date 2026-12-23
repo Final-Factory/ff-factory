@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DAEMON_BACK_MS, LOCK_LONG_TAG, ffuSlotBrokered, ffuSlotMain, readSlotState, releaseSlot, sessionPriority, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { DAEMON_BACK_MS, LOCK_LONG_TAG, LOOK_LOCK, ffuSlotBrokered, ffuSlotMain, readSlotState, releaseSlot, sessionPriority, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import { PLACES_DIR, REFUSAL_FRESH_MS, lookWithoutRun, readPlace } from '../machine/ffuSlotPlaces.ts';
 import { RpcDropped, RpcRefused, RpcUnavailable } from '../machine/daemonRpc.ts';
 
@@ -68,11 +68,11 @@ test('w10397: while the slots are as judged, later looks run no git and take no 
     const d = at(root, session, when, { live, owners: o, max: 1 });
     const n = counted(d);
     const code = ffuSlotMain(['take'], d);
-    return { code, git: n.git, said: d.said.join('') };
+    return { code, git: n.git, judged: readSlotState(root).refused?.at === new Date(when).toISOString(), said: d.said.join('') };
   };
   const first = look('bbbb2222', NOW + MIN);
   assert.equal(first.code, 4);
-  assert.ok(first.git > 0);
+  assert.ok(first.judged);
   const again = look('bbbb2222', NOW + MIN + 30_000);
   assert.deepEqual([again.code, again.git], [4, 0]);
   assert.match(again.said, /all 1 ffu slots are held/);
@@ -83,8 +83,8 @@ test('w10397: while the slots are as judged, later looks run no git and take no 
   assert.deepEqual(readSlotState(root).waiters?.map((w) => w.session), ['bbbb2222', 'cccc3333']);
   const urgent = structuredClone(owners);
   urgent.dddd4444.requests[0].priority = 'urgent';
-  assert.ok(look('dddd4444', NOW + MIN + 32_000, urgent).git > 0, 'a more urgent worker is judged itself');
-  assert.ok(look('bbbb2222', NOW + 4 * MIN).git > 0, 'too old');
+  assert.ok(look('dddd4444', NOW + MIN + 32_000, urgent).judged, 'a more urgent worker is judged itself');
+  assert.ok(look('bbbb2222', NOW + 4 * MIN).judged, 'too old');
   releaseSlot(at(root, 'aaaa1111', NOW + 4 * MIN + 1000, { live, owners, max: 1 }));
   assert.equal(look('dddd4444', NOW + 4 * MIN + 2000, urgent).code, 0, 'a freed slot is taken at once');
 });
@@ -151,5 +151,58 @@ test('w10397: a lock held long is said', (t) => {
   const git = a.git;
   a.git = (...x) => ((clock += 5000), git(...x));
   takeSlot(a, { remote });
-  assert.match(a.said.join(''), new RegExp(`${LOCK_LONG_TAG} \\d+ s`));
+  assert.match(a.said.join(''), new RegExp(`${LOCK_LONG_TAG} \\d+ s \\(git \\S+( \\(GitHub\\))? x\\d+ \\d+\\.\\d s`), 'with its slowest steps');
+});
+
+test("w10397: a take that finds every slot held judges them outside the slots' lock, and a release goes through meanwhile", (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW, { live, owners, max: 2 }), { remote });
+  takeSlot(at(root, 'cccc3333', NOW + 1000, { live, owners, max: 2 }), { remote });
+  const lock = path.join(base(root), '.lock');
+  const b = at(root, 'bbbb2222', NOW + 10 * MIN, { live, owners, max: 2 });
+  const under: string[] = [];
+  let steps = 0;
+  const git = b.git;
+  b.git = (...x) => {
+    steps++;
+    if (fs.existsSync(lock)) under.push(x[0].join(' '));
+    return git(...x);
+  };
+  b.procs = () => {
+    steps++;
+    if (fs.existsSync(lock)) under.push('process list');
+    return [];
+  };
+  assert.throws(() => takeSlot(b, { remote }), /all 2 ffu slots are held/);
+  assert.ok(steps > 0);
+  assert.deepEqual(under, []);
+  assert.deepEqual(readSlotState(root).waiters?.map((w) => w.session), ['bbbb2222']);
+  // Another take is looking (it holds the looks' lock): a release does not wait for it.
+  fs.mkdirSync(path.join(base(root), LOOK_LOCK.lock));
+  const a = at(root, 'aaaa1111', NOW + 11 * MIN, { live, owners, max: 2 });
+  a.sleep = () => assert.fail('the release waited');
+  releaseSlot(a);
+  assert.equal(readSlotState(root).slots.find((s) => s.id === 'slot1')?.holder, undefined);
+});
+
+test("w10397: a take that can have a slot fetches outside the slots' lock, in line meanwhile, and gets the newest commits", (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW, { live, owners, max: 1 }), { remote });
+  releaseSlot(at(root, 'aaaa1111', NOW + 1000, { live, owners, max: 1 }));
+  // Refs fetched just before it asked: fresh enough to judge the slots by, too old to be handed one.
+  fs.utimesSync(path.join(base(root), 'repo', 'FETCH_HEAD'), (NOW + 1000) / 1000, (NOW + 1000) / 1000);
+  const b = at(root, 'bbbb2222', NOW + 2000, { live, owners, max: 1 });
+  const git = b.git;
+  let fetches = 0;
+  b.git = (...x) => {
+    if (x[0].includes('fetch') && x[1] === path.join(base(root), 'repo')) {
+      fetches++;
+      assert.ok(!fs.existsSync(path.join(base(root), '.lock')), 'not under the lock');
+      assert.deepEqual(readSlotState(root).waiters?.map((w) => w.session), ['bbbb2222'], 'in line while it fetches');
+    }
+    return git(...x);
+  };
+  assert.equal(takeSlot(b, { remote }), 'slot1');
+  assert.equal(fetches, 1);
+  assert.deepEqual(readSlotState(root).waiters ?? [], []);
 });
