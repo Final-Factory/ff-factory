@@ -219,6 +219,9 @@ interface Piped {
 
 /** How often the hub sends each cell its people and settings again even when nothing changed (a restarted cell). */
 const RESEND_MS = 10 * 60_000;
+/** Bounded backoff for transient `{ probe: true }` failures (status 0 / 5xx): 15 s -> 30 s -> 60 s (w10803). */
+const CLAUDE_PROBE_BACKOFF_MIN_MS = 15_000;
+const CLAUDE_PROBE_BACKOFF_MAX_MS = 60_000;
 
 export class CellProxy {
   private readonly d: CellProxyDeps;
@@ -234,6 +237,10 @@ export class CellProxy {
    * A cell older than w8926 (404) or one whose vault key is missing (503) never is.
    */
   private readonly claudeReady = new Set<string>();
+  /** w10803: per-cell bounded backoff after a transient `{ probe: true }` failure (status 0 or 5xx). */
+  private readonly claudeProbeBackoff = new Map<string, { fails: number; retryAt: number }>();
+  /** w10803: worker machines each cell reported as enrolled when answering `{ probe: true }`. */
+  private readonly claudeCellMachines = new Map<string, string[]>();
   /** The cells the hub sent no list because its own vault key could not open the entries, logged once each. */
   private readonly claudeHeld = new Set<string>();
   private readonly log: (line: string) => void;
@@ -623,6 +630,11 @@ export class CellProxy {
     void this.pushAll(true);
   }
 
+  /** w10803: worker machines a cell reported as enrolled on `{ probe: true }`. */
+  enrolledMachinesOf(id: string): string[] {
+    return this.claudeCellMachines.get(id) ?? [];
+  }
+
   /**
    * w8926: send `id`'s cell an empty list of lent Claude entries now, taking back what it holds (before the project is
    * archived, after which it gets no pushes). Undefined when it took them back or never took any (404), else why not.
@@ -632,6 +644,7 @@ export class CellProxy {
     if (!cell || !this.d.claude) return undefined;
     const r = await this.call(cell, 'PUT', '/internal/claude', { entries: [] });
     this.sent.delete(`${id} /internal/claude`);
+    this.claudeProbeBackoff.delete(id);
     return (r.status >= 200 && r.status < 300) || r.status === 404 ? undefined : String(r.status || 'unreachable');
   }
 
@@ -781,27 +794,58 @@ export class CellProxy {
         this.log(`cell ${cell.id}: lent Claude entries held back: the hub's vault cannot open them now (its key); the cell keeps what it has`);
       }
     }
-    for (const [p, body] of bodies) {
+    for (const [p, initialBody] of bodies) {
+      let body = initialBody;
       const key = `${cell.id} ${p}`;
-      const text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+      let text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
       const last = this.sent.get(key);
       if (!force && last && last.body === text && now - last.at < RESEND_MS) continue;
       if (p === '/internal/claude' && !this.claudeReady.has(cell.id)) {
+        const back = this.claudeProbeBackoff.get(cell.id);
+        if (!force && back && now < back.retryAt) continue;
         // No token goes to a cell before it says it takes them: an older cell (404) or one with no vault key (503).
         const q = await this.call(cell, 'PUT', p, { probe: true });
         if (q.status === 404) {
+          this.claudeProbeBackoff.delete(cell.id);
           this.sent.set(key, { at: now, body: text });
           if (!this.noClaudeRoute.has(cell.id)) this.log(`cell ${cell.id}: takes no lent Claude entries yet (PUT /internal/claude answered 404; it runs code older than w8926)`);
           this.noClaudeRoute.add(cell.id);
           continue;
         }
-        if (q.status < 200 || q.status >= 300) {
-          this.sent.set(key, { at: now, body: text });
-          this.log(`cell ${cell.id}: takes no lent Claude entries now (${q.status || 'unreachable'}): ${q.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+        if (q.status === 0 || q.status >= 500) {
+          // w10803: transient failure (timeout / unreachable / 5xx) must NOT write this.sent (10 min suppression); use short bounded backoff.
+          const fails = (back?.fails ?? 0) + 1;
+          const delayMs = Math.min(CLAUDE_PROBE_BACKOFF_MAX_MS, CLAUDE_PROBE_BACKOFF_MIN_MS * 2 ** (fails - 1));
+          this.claudeProbeBackoff.set(cell.id, { fails, retryAt: this.now() + delayMs });
+          this.log(`cell ${cell.id}: takes no lent Claude entries now (${q.status || 'unreachable'}, retry in ${Math.round(delayMs / 1000)}s): ${q.body.replace(/\s+/g, ' ').slice(0, 200)}`);
           continue;
         }
+        if (q.status < 200 || q.status >= 300) {
+          this.claudeProbeBackoff.delete(cell.id);
+          this.sent.set(key, { at: now, body: text });
+          this.log(`cell ${cell.id}: takes no lent Claude entries now (${q.status}): ${q.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+          continue;
+        }
+        this.claudeProbeBackoff.delete(cell.id);
         this.noClaudeRoute.delete(cell.id);
         this.claudeReady.add(cell.id);
+        // w10803: a cell may report its directly-enrolled worker machines in its probe answer; recompute lent entries if so.
+        try {
+          const parsed = JSON.parse(q.body) as { machines?: unknown };
+          if (Array.isArray(parsed.machines)) {
+            const list = parsed.machines.filter((m): m is string => typeof m === 'string' && m.length > 0 && m.length <= 64);
+            this.claudeCellMachines.set(cell.id, list);
+            if (list.length && this.d.claude) {
+              const refreshed = this.d.claude(cell);
+              if (refreshed) {
+                body = { entries: refreshed };
+                text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+              }
+            }
+          }
+        } catch {
+          // older cell or non-JSON probe answer
+        }
       }
       const r = await this.call(cell, 'PUT', p, body);
       if (r.status >= 200 && r.status < 300) {

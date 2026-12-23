@@ -346,9 +346,9 @@ export function poolOwnerOf(pools: Readonly<Record<string, string>> | undefined,
 }
 
 /**
- * The pool settings with `person`'s set to `from` (w1717): a person's own pool (or null, or "self") removes their key, so
+ * The pool settings with `person`'s set to `from` (w1717, w10803): a person's own pool (or null, or "self") removes their key, so
  * "self" is the absence of a setting and everything behaves as before. `people` are the logins (user ids); `hasPool` says
- * whether one has a Claude pool (Vault.hasClaudeFor). Throws, nothing changed, on an unknown login or a pool that is not one.
+ * whether one has a Claude or Google (Antigravity) pool (`hasClaudeFor(u) || hasAgyFor(u)`). Throws, nothing changed, on an unknown login or a pool that is not one.
  */
 export function withPool(pools: Readonly<Record<string, string>> | undefined, person: string, from: string | null | undefined, people: readonly string[], hasPool: (userId: string) => boolean): Record<string, string> {
   const login = (id: string) => people.find((u) => u.toLowerCase() === id.trim().toLowerCase());
@@ -359,9 +359,25 @@ export function withPool(pools: Readonly<Record<string, string>> | undefined, pe
   if (!raw || raw.toLowerCase() === 'self' || raw.toLowerCase() === who.toLowerCase()) return out;
   const to = login(raw);
   if (!to) throw new Error(`${raw} is not a login here (${people.join(', ')}); "self" is ${who}'s own pool`);
-  if (!hasPool(to)) throw new Error(`${to} has no Claude pool: no enabled Claude token of theirs in the vault that its key opens, so ${who}'s work would not start`);
+  if (!hasPool(to)) throw new Error(`${to} has no Claude or Google pool: no enabled Claude token or Antigravity sign-in of theirs in the vault that its key opens, so ${who}'s work would not start`);
   out[who] = to;
   return out;
+}
+
+/**
+ * The people the Settings pool menu lists (w1717, w10803), from vault entry metadata: includes owners of enabled Claude
+ * tokens and Antigravity (Google) sign-ins (`SUBSCRIPTION_KINDS`), without opening any token.
+ */
+export function poolPeopleFrom(
+  entries: readonly Pick<VaultEntryMeta, 'kind' | 'disabled' | 'owner'>[],
+  people: readonly { userId: string; displayName: string }[],
+): { userId: string; displayName: string; hasPool: boolean }[] {
+  const owners = new Set(
+    entries
+      .filter((e) => (SUBSCRIPTION_KINDS as readonly string[]).includes(e.kind) && !e.disabled && e.owner)
+      .map((e) => e.owner!.toLowerCase()),
+  );
+  return people.map((u) => ({ userId: u.userId, displayName: u.displayName, hasPool: owners.has(u.userId.toLowerCase()) }));
 }
 
 /** Whether two people are one (user ids compare without case). */
@@ -1201,6 +1217,16 @@ export class Vault {
     const { key } = this.key();
     if (!key) return false;
     return this.data.entries.some((e) => e.kind === 'claude' && !e.disabled && same(e.owner, person) && !!this.open(key, e));
+  }
+
+  /**
+   * Whether `person` has an Antigravity (Google) pool: an enabled Antigravity sign-in they own that the key opens (w10803).
+   */
+  hasAgyFor(person: string): boolean {
+    this.reload();
+    const { key } = this.key();
+    if (!key) return false;
+    return this.data.entries.some((e) => e.kind === 'antigravity' && !e.disabled && same(e.owner, person) && !!this.open(key, e));
   }
 
   /** Every enabled Antigravity CLI sign-in the key opens, with its bundle: the daily check's list (server/agyAccounts.ts, w8013). */
