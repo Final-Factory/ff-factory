@@ -528,7 +528,7 @@ export class BlockerWatch {
       const heldReads = blocked.flatMap((w) => (w.ciHeld?.gates ?? []).filter((g) => g.kind === 'ci' && g.ref).map((g) => ({ w, g })));
       for (const { w, g } of heldReads) {
         if (!health.has(g.ref!)) health.set(g.ref!, await this.healthOf(g.ref!, this.d.githubPerson?.(w)));
-        if (!ci.has(ciKey(g.ref!, g.head))) ci.set(ciKey(g.ref!, g.head), await this.ciOf(g.ref!, this.d.githubPerson?.(w), health.get(g.ref!), g.head));
+        if (!ci.has(ciKey(g.ref!, g.head))) ci.set(ciKey(g.ref!, g.head), await this.ciOf(g.ref!, this.d.githubPerson?.(w), health.get(g.ref!), g.head, scaleMode === 'on'));
       }
       // w9702: a run FF Factory's CI queue held back (cancelled while queued) or just admitted reads as waiting, not done, so
       // its worker sleeps on; while the queue is not looking (FF Factory stopped, an error) the cancel reads as a cancel.
