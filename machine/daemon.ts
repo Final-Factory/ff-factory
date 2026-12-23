@@ -997,6 +997,8 @@ interface Entry {
 const HOME = os.homedir();
 /** A knob's later moves within this long amend its line in the conversation instead of adding one (a drag is one line). */
 const LIVE_LINE_MERGE_MS = 5000;
+/** w10659: a light folder sent a message this recently is not retired: its worker may be starting, or have just stopped. */
+const RETIRE_QUIET_MS = 15 * 60_000;
 const STATS_MS = 15_000;
 /** w6595: how old a session's cached host start (hostSinceCached) may be before it is read again, off the loop. */
 const HOST_SINCE_MS = 20_000;
@@ -1103,6 +1105,8 @@ export class Daemon {
   readonly pool: SandboxPool;
   /** Light agent folders (w5924, machine/lightFolders.ts): agent-only workers' plain folders under the sandbox root, reported with the sandboxes. */
   readonly light: LightFolders;
+  /** When a message was last sent to an agent of each light folder (lightBusy). */
+  private readonly lightSent = new Map<string, number>();
   /**
    * w8913 S3: the child daemons of a worker root install's own daemon (machine/childDaemons.ts), one per other project this
    * machine is assigned to, and the machine's admission over them. Undefined in a child, or a daemon with no root; with no
@@ -3728,6 +3732,7 @@ export class Daemon {
   }
 
   start() {
+    void this.light.emptyTrash().then((gone) => gone.length && log(`light folders: removed what a delete cut short left: ${gone.join(', ')}`));
     // The agents the daemon before this one left running (w605), before the hello names the live ones.
     try {
       this.adoptHosts();
@@ -4938,6 +4943,8 @@ export class Daemon {
       renameSandbox: true,
       // w9530: it enforces the higher total agent cap for light folders and excludes active local queue waiters from its mid-turn count.
       lightCap: true,
+      // w10659: its light folder delete takes `retire` (refuses what a new clone would lack, answers what the folder held).
+      lightRetire: true,
       // w8913 S3 / w8946: it runs child daemons (light and full-profile) for projects the hub assigns this machine to.
       ...(this.children ? { childDaemons: true, fullProfileChild: true } : {}),
       // w8913 S5a: it keeps the hub's secret of a remote cell on this machine (machine/cellSecrets.ts); a parent only.
@@ -8424,6 +8431,14 @@ export class Daemon {
     return false;
   }
 
+  /**
+   * What keeps a light folder from being deleted (w10659): its live agents, old hosts still closing in it, and a message sent
+   * to it since `since` (its process may not be up yet).
+   */
+  private lightBusy(id: string, since: number): number {
+    return this.liveIn(id) + this.lingeringHosts().filter((l) => l.sandbox === id).length + ((this.lightSent.get(id) ?? 0) >= since ? 1 : 0);
+  }
+
   /** Live agents in one place: a sandbox, or outside sandboxes (standing agents, sandbox undefined). */
   private liveIn(sandbox: string | undefined) {
     return [...this.entries.values()].filter((e) => e.s.live && e.spec?.sandbox === sandbox).length;
@@ -8885,6 +8900,7 @@ export class Daemon {
       }
       case 'send': {
         const id = msg.info.id;
+        if (isLightId(msg.spec.sandbox)) this.lightSent.set(msg.spec.sandbox!, Date.now());
         // w8913 S3: a child's start also needs its parent's admission (asked below, before delivery); its refusal goes back to
         // the queue like a cap's (server/machines.ts AGENT_CAP_REFUSAL).
         let parentWhy: string | undefined;
@@ -9079,7 +9095,10 @@ export class Daemon {
           const live = msg.op === 'create' || msg.op === 'log' ? 0 : this.liveIn(msg.sandbox);
           if (live) reply(Promise.reject(new Error(`${live} agent(s) still run in light folder ${msg.sandbox}; stop them first`)));
           else if (msg.op === 'create') reply(Promise.resolve().then(() => this.light.create(msg.sandbox)).then((text) => this.lightClones(msg.sandbox, text)));
-          else if (msg.op === 'delete') reply(this.light.remove(msg.sandbox, msg.force === true));
+          else if (msg.op === 'delete') {
+            const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
+            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, busy: () => this.lightBusy(msg.sandbox, since) }));
+          }
           else if (msg.op === 'log') reply(Promise.resolve(`light folder ${msg.sandbox} has no editor, so no editor log`));
           else reply(Promise.resolve(`light folder ${msg.sandbox} released (it stays on disk until it is deleted)`));
           return;

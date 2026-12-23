@@ -2306,8 +2306,38 @@ takes such work".
 - **Clean-up.** Each release pass (`PlaceAgain.lightSweep`) deletes a light folder older than `LIGHT_GRACE_MS` (15 min)
   whose workers are all stopped with their work over, or that holds none. Those workers are marked released first, so a
   reopen places them in a new folder. The daemon refuses the delete while a repository in the folder holds uncommitted or
-  untracked files, commits on no remote branch, or a stash (`unsavedWork`), and nothing is deleted then; the portal says
-  so once and tries again after `LIGHT_RETRY_MS` (6 h). A game sandbox is never deleted or recreated by any of this.
+  untracked files, commits its remotes lack (on a branch or a detached HEAD), or a stash (`unsavedWork`), and nothing is
+  deleted then; the portal says so once and tries again after `LIGHT_RETRY_MS` (6 h). Before it believes that commits are
+  missing it asks the network remotes (`git ls-remote`): a tip they list, a merged pull request's `refs/pull/N/head`
+  among them, is pushed (w10659). A game sandbox is never deleted or recreated by any of this.
+- **The limit per computer (w10659).** Until it, a folder stayed as long as its worker's request was open: lothdesktop had
+  41 on 2026-12-23, most for workers waiting on CI, a build slot or a person. The limit (`server/lightCap.ts`) is the
+  computer's agent cap for light work (`totalAgentCapOf`: 20 on lothdesktop; at least 4), so every agent that can be mid-turn at once
+  has a folder. It never refuses a start. Above it each release pass, after the sweep, retires folders
+  (`PlaceAgain.lightRetire`), the longest stopped worker's first, two at a time per computer:
+  - Only when everyone in the folder is stopped for 30 min (`RELEASE_AFTER_MS`) with no check-in due within 30 min, no
+    permission, queued message, background job, pair run, Live view or old agent host still closing there.
+  - The daemon (hello `lightRetire`, delete with `retire`) refuses what the plain delete refuses, and all a new clone would
+    lack (`onlyHere`): files outside every repository (attachment copies in `Inbox` aside: they are fetched again), ignored
+    files no build makes again (a `.env`, or a note in `build/`), submodules and clones inside a clone or build output, edits
+    under assume-unchanged or skip-worktree, an unfinished rebase or merge, linked worktrees, an origin that is no network
+    remote, and commits or local tags the remotes do not have now (asked with `git ls-remote`; a remote-tracking ref alone
+    is not believed). A git call that fails counts as work. It also refuses within 15 min of a message sent to an agent
+    there. A refused folder is tried again after 6 h. Commits only a reflog holds are not looked for.
+  - The daemon renames the folder to `.trash-<id>-<time>` before it deletes anything in it, so a delete cut short never leaves
+    half a folder under its name; the daemon's next start removes the rest.
+  - The worker is marked before the daemon is asked (`placeReleased.retired` `"asked"`), so a message meanwhile waits for
+    the answer and no turn starts in a folder that is going. Refused: the folder is its own again. Deleted: it resumes in a
+    new folder and its next message (`movedNote`) names the repositories, branches and commits the old one held. Its temp
+    folder stays. No answer (a portal restart, a lost link): `settleRetired` reads the computer's own list, so the folder is
+    gone if it is not listed, and the worker's again if it is still there after 15 min.
+  - A new folder takes the first free id, and so that id's tool caches (`cache/slots/agentN`) if they are still there. The
+    caches of a gone id go by the dead slot cache rule ([bounded-build-output.md](bounded-build-output.md)). On lothdesktop's
+    ReFS drive those copies share blocks: deleting one freed 0 to 1.78 GB, mostly 0.1 to 0.4 GB, whatever size it lists
+    (measured, w10653), so the limit is worth the folders' clones and a stop to growth, not the caches' listed sizes.
+  - `lightFolderCap` (set_app_config, owner-only, read live): `{ "default": "off"|"warn"|"on", "machines": { "<id>":
+    "off"|"warn"|"on"|<limit> } }`. Unset is on everywhere. `"warn"` journals what would go; `{"default":"off"}` is the way
+    back, nobody at the machine. A value the portal does not know reads as `"warn"`.
 - **Workers that left a folder id (w6993).** A folder id is reused (the first free one), and the store keeps every worker
   it ever had under that id: lothdesktop/agent2's sweep line on 2026-11-29 named 19. A worker released from an earlier
   folder of the id (`placeReleased`; a worker placed in a folder has it cleared) left it. Its reopened work resumes in a

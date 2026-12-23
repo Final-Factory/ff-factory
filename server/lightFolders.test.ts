@@ -7,7 +7,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LIGHT_DIR, LightFolders, isLightId, lightName, reposIn, scanRepos, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
+import { RETIRED_HELD, lightCapConfigError, lightCapOf, type LightCapMode } from './lightCap.ts';
+import { LIGHT_DIR, LightFolders, bareRemote, isLightId, isNetworkRemote, lightName, looseFiles, onlyHere, reposIn, scanRepos, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { capacityLines, hasRoomFor, type Computer } from './placement.ts';
 import { LIGHT_GRACE_MS, PlaceAgain, movedNote } from './placeAgain.ts';
@@ -15,6 +16,7 @@ import type { Machine, MachineSandbox, SessionInfo } from '../shared/types.ts';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { execFileSync } from 'node:child_process';
+import { run } from './proc.ts';
 import { Store } from './store.ts';
 import { SessionManager } from './sessions.ts';
 import { MachineManager } from './machines.ts';
@@ -184,7 +186,7 @@ const worker = (id: string, over: Partial<SessionInfo> = {}): SessionInfo => ({
   ...over,
 });
 
-function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
+function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; pairHold?: () => string | undefined; liveHold?: () => string | undefined; lightCap?: () => { mode: LightCapMode; cap: number } | undefined; retireLight?: (m: string, id: string) => Promise<string>; now?: () => number; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
   const machine = { id: 'pc', online: true, sandboxes } as unknown as Machine;
   const made: string[] = [];
   const notes: string[] = [];
@@ -208,7 +210,11 @@ function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { workOver
     note: (_id, text) => void notes.push(text),
     report: (text) => void reports.push(text),
     drain: () => void drained++,
-    now: () => NOW,
+    now: o.now ?? (() => NOW),
+    lightCap: o.lightCap,
+    retireLight: o.retireLight,
+    pairHold: o.pairHold,
+    liveHold: o.liveHold,
     agentOnly: () => o.agentOnly ?? true,
     seats: () => 2,
     light: () => o.light ?? true,
@@ -487,4 +493,327 @@ test('w7787: a worker the light sweep released (no branch) whose work is over re
   assert.deepEqual(switched, []);
   assert.equal(v.machineSandbox, 'slot1');
   assert.equal(v.placeReleased, undefined);
+});
+
+// ---------------------------------------------------------------- the limit per computer (w10659)
+
+test('w10659: the limit is the computer\'s agent cap, on everywhere; a computer can have its own limit or mode, and an unknown value deletes nothing', () => {
+  assert.deepEqual(lightCapOf(undefined, 'lothdesktop', 20), { mode: 'on', cap: 20 });
+  assert.deepEqual(lightCapOf({ machines: { LothDesktop: 12 } }, 'lothdesktop', 20), { mode: 'on', cap: 12 });
+  assert.deepEqual(lightCapOf({ machines: { lothdesktop: 'off' } }, 'lothdesktop', 20), { mode: 'off', cap: 20 });
+  assert.deepEqual(lightCapOf({ default: 'warn', machines: { m5: 'on' } }, 'beast', 8), { mode: 'warn', cap: 8 });
+  assert.deepEqual(lightCapOf(undefined, 'pc', 1), { mode: 'on', cap: 4 }, 'a derived limit has a floor');
+  assert.deepEqual(lightCapOf({ machines: { pc: 2 } }, 'pc', 1), { mode: 'on', cap: 2 }, 'an explicit one does not');
+  for (const bad of ['on', { default: 'yes' }, { machines: { beast: 0 } }]) assert.equal(lightCapOf(bad, 'beast', 8).mode, 'warn');
+  assert.equal(lightCapConfigError({ default: 'on', machines: { lothdesktop: 20, m5: 'off' } }), undefined);
+  for (const bad of ['on', [], { cap: 3 }, { default: 3 }, { machines: { m5: 0 } }, { machines: { m5: 1.5 } }]) assert.ok(lightCapConfigError(bad));
+});
+
+test('w10659: remotes on this computer do not count as a copy, and an address loses its token', () => {
+  for (const u of ['https://github.com/o/r.git', 'ssh://git@github.com/o/r', 'git@github.com:o/r.git']) assert.ok(isNetworkRemote(u), u);
+  for (const u of ['/srv/r.git', '../r', 'C:\\r', 'C:/r', 'file:///srv/r', 'http://localhost:3000/o/r', 'ssh://git@127.0.0.1/r', 'git@localhost:r.git', 'http://[::1]/r', '']) assert.ok(!isNetworkRemote(u), u);
+  assert.equal(bareRemote('https://x-access-token:abc@github.com/o/r.git'), 'https://github.com/o/r.git');
+  assert.equal(bareRemote('https://me:p@ss/w@github.com/o/r.git?token=abc#x'), 'https://github.com/o/r.git');
+  assert.ok(isNetworkRemote('https://localhost.example.com/o/r'));
+});
+
+const settle = () => new Promise((r) => setTimeout(r, 10));
+const waiting = (id: string, folder: string, idleMin: number, over: Partial<SessionInfo> = {}) => worker(id, { machineSandbox: folder, wakeAt: undefined, lastActivityAt: iso(NOW - idleMin * MIN), ...over });
+
+test('w10659: above the limit the longest waiting worker\'s folder is retired; it resumes in a new one and is told what to clone; at the limit nothing goes', async () => {
+  const [a, b, c] = [waiting('a', 'agent1', 60), waiting('b', 'agent2', 300), waiting('c', 'agent3', 120)];
+  const sbs = [light('agent1', { sessionIds: ['a'] }), light('agent2', { sessionIds: ['b'] }), light('agent3', { sessionIds: ['c'] })];
+  const gone: string[] = [];
+  let cap = 3;
+  let answer!: () => void;
+  const k = kit([a, b, c], sbs, {
+    dropLight: async () => assert.fail('the plain delete checks less'),
+    lightCap: () => ({ mode: 'on', cap }),
+    retireLight: (_m, id) =>
+      new Promise((res) => {
+        answer = () => {
+          gone.push(id);
+          sbs.splice(sbs.findIndex((s) => s.id === id), 1);
+          res(`Deleted light folder ${id} (/x).${RETIRED_HELD}ffu (https://github.com/o/ffu, branch w1-x at abc)`);
+        };
+      }),
+  });
+  assert.ok(!k.p.tick().some((l) => /retiring/.test(l)), 'three folders, limit three');
+  cap = 2;
+  assert.ok(k.p.tick().some((l) => /retiring the light agent folder pc\/agent2 of b, stopped for 5\.0 h: 3 folders, the limit is 2/.test(l)));
+  assert.ok(!k.p.tick().some((l) => /retiring/.test(l)), 'the one going is counted as gone');
+  assert.match(k.p.answer(b) ?? '', /checking whether its light agent folder can go/, 'no turn starts in a folder that is going');
+  answer();
+  await settle();
+  assert.deepEqual(gone, ['agent2']);
+  assert.equal(b.placeReleased?.retired, 'gone');
+  assert.match(k.p.answer(b) ?? '', /new light agent folder/);
+  await settle();
+  assert.equal(b.placeReleased, undefined);
+  const note = movedNote({ id: 'pc' }, b.movedFrom!, { id: b.machineSandbox!, path: '/sb/agent-work/new' });
+  assert.match(note, /pc\/agent2 .* was deleted to free disk space/);
+  assert.match(note, /https:\/\/github\.com\/o\/ffu, branch w1-x at abc/);
+  assert.equal(a.placeReleased, undefined);
+  assert.equal(c.placeReleased, undefined);
+});
+
+test('w10659: a worker that runs, asks, is due soon, has a message, job or pair run, or stopped just now keeps its folder', async () => {
+  const keep: Partial<SessionInfo>[] = [
+    { status: 'running' },
+    { status: 'idle' },
+    { pendingPermissions: [{}] as unknown as SessionInfo['pendingPermissions'] },
+    { queuedSend: {} as unknown as SessionInfo['queuedSend'] },
+    { wakeAt: iso(NOW + 10 * MIN) },
+    { backgroundJobs: [{ type: 'shell', description: 'x' }] },
+    { lastActivityAt: iso(NOW - 5 * MIN) },
+  ];
+  const sessions = keep.map((o, i) => waiting(`k${i}`, `agent${i + 1}`, 300, o));
+  const sbs = keep.map((_, i) => light(`agent${i + 1}`, { sessionIds: [`k${i}`] }));
+  const k = kit(sessions, sbs, { dropLight: async (_m, id) => assert.fail(id), lightCap: () => ({ mode: 'on', cap: 1 }), retireLight: async (_m, id) => assert.fail(id) });
+  assert.ok(!k.p.tick().some((l) => /retiring/.test(l)));
+  await settle();
+  // The same worker with none of these does lose it.
+  const free = kit([waiting('f', 'agent1', 300)], [light('agent1'), light('agent2', { createdAt: iso(NOW) })], { dropLight: async (_m, id) => assert.fail(id), lightCap: () => ({ mode: 'on', cap: 1 }), retireLight: async () => 'Deleted' });
+  assert.ok(free.p.tick().some((l) => /retiring the light agent folder pc\/agent1/.test(l)));
+  await settle();
+});
+
+test('w10659: a refused retire leaves the folder its worker\'s and tries another', async () => {
+  const b = waiting('b', 'agent1', 300);
+  const c = waiting('c', 'agent2', 200);
+  const sbs = [light('agent1', { sessionIds: ['b'] }), light('agent2', { sessionIds: ['c'] }), light('agent3', { createdAt: iso(NOW) })];
+  const asked: string[] = [];
+  const k = kit([b, c], sbs, {
+    dropLight: async (_m, id) => assert.fail(id),
+    lightCap: () => ({ mode: 'on', cap: 2 }),
+    retireLight: async (_m, id) => {
+      asked.push(id);
+      if (id !== 'agent1') return `Deleted light folder ${id} (/x).`;
+      throw new Error('delete refused: light folder agent1 holds what a new clone would lack (ffu: ignored file(s) nothing builds again: .env); nothing was deleted');
+    },
+  });
+  k.p.tick();
+  await settle();
+  assert.equal(b.placeReleased, undefined);
+  assert.equal(k.p.answer(b), undefined, 'it resumes where it was');
+  k.p.tick();
+  await settle();
+  assert.deepEqual(asked, ['agent1', 'agent2']);
+  assert.match(k.p.answer(c) ?? '', /new light agent folder/);
+  await settle();
+});
+
+test('w10659: a retire with no answer (a portal restart) never lets the plain sweep delete the folder; it is its worker\'s again after a while', async () => {
+  let now = NOW;
+  const b = waiting('b', 'agent1', 300, { placeReleased: { at: iso(NOW - MIN), sandbox: 'agent1', branch: '', why: 'x', retired: 'asked' } });
+  const k = kit([b], [light('agent1', { sessionIds: ['b'] })], { now: () => now, dropLight: async () => assert.fail('open work'), lightCap: () => ({ mode: 'off', cap: 1 }) });
+  k.p.tick();
+  assert.equal(b.placeReleased?.retired, 'asked');
+  assert.match(k.p.answer(b) ?? '', /checking whether its light agent folder can go/, 'the daemon may still be deleting it');
+  now += 20 * MIN;
+  k.p.tick();
+  await settle();
+  assert.equal(b.placeReleased, undefined);
+});
+
+test('w10659: "warn" and "off" retire nothing, nor does a daemon that cannot check', async () => {
+  for (const lightCap of [() => ({ mode: 'warn' as const, cap: 1 }), () => ({ mode: 'off' as const, cap: 1 }), () => undefined]) {
+    const s = [waiting('a', 'agent1', 300), waiting('b', 'agent2', 200)];
+    const k = kit(s, [light('agent1', { sessionIds: ['a'] }), light('agent2', { sessionIds: ['b'] })], { dropLight: async (_m, id) => assert.fail(id), lightCap, retireLight: async (_m, id) => assert.fail(id) });
+    k.p.tick();
+    await settle();
+    assert.ok(s.every((x) => !x.placeReleased));
+  }
+});
+
+test('w10659: with real git: a tip only the remote lists (a merged pull request) is pushed, a newer commit is not, and a detached one counts', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-light-git-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const bare = path.join(root, 'r.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+  const dir = path.join(root, LIGHT_DIR, 'agent1');
+  const repo = path.join(dir, 'r');
+  fs.mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['clone', '-q', bare, repo], { stdio: 'ignore' });
+  sh(repo, 'checkout', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'target/\n.env\n');
+  sh(repo, 'add', '.');
+  sh(repo, 'commit', '-q', '-m', 'one');
+  sh(repo, 'push', '-q', 'origin', 'main');
+  // The bare repo answers under a network address, as GitHub would.
+  const git: GitRun = async (cwd, args) => {
+    try {
+      const stdout = args[0] === 'remote' && args[1] === 'get-url' ? 'https://tok@github.com/o/r.git\n' : execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      return { code: 0, stdout, stderr: '' };
+    } catch (e) {
+      return { code: (e as { status?: number }).status ?? 1, stdout: '', stderr: String((e as { stderr?: string }).stderr ?? '') };
+    }
+  };
+  sh(repo, 'checkout', '-q', '-b', 'w1');
+  sh(repo, 'commit', '-q', '--allow-empty', '-m', 'two');
+  assert.deepEqual(await unsavedWork(dir, git), ['r: 1 commit(s) on no remote branch']);
+  sh(repo, 'push', '-q', 'origin', 'w1:refs/pull/7/head');
+  assert.deepEqual(await unsavedWork(dir, git), []);
+  const local: GitRun = (cwd, args) => (args[1] === 'get-url' ? Promise.resolve({ code: 0, stdout: `${bare}\n`, stderr: '' }) : git(cwd, args));
+  assert.deepEqual(await unsavedWork(dir, local), ['r: 1 commit(s) on no remote branch'], 'a remote on this computer is not asked');
+  sh(repo, 'checkout', '-q', '--detach');
+  sh(repo, 'commit', '-q', '--allow-empty', '-m', 'three');
+  assert.deepEqual(await unsavedWork(dir, git), ['r: 1 commit(s) on no remote branch']);
+  sh(repo, 'checkout', '-q', 'w1');
+
+  fs.mkdirSync(path.join(repo, 'target'));
+  fs.writeFileSync(path.join(repo, 'target', 'x.o'), '');
+  fs.mkdirSync(path.join(dir, 'Inbox'));
+  fs.writeFileSync(path.join(dir, 'Inbox', 'att_abcdef123456-save.zip'), '');
+  assert.deepEqual(await onlyHere(dir, git), [], 'build output and attachments may go');
+  assert.match((await onlyHere(dir, local)).join('\n'), /not a remote it can be cloned from again/);
+  fs.writeFileSync(path.join(repo, '.env'), 'x');
+  fs.writeFileSync(path.join(dir, 'notes.md'), 'x');
+  sh(repo, 'worktree', 'add', '-q', path.join(root, 'wt'), 'main');
+  const only = await onlyHere(dir, git);
+  assert.match(only.join('\n'), /outside any repository: notes\.md\nr: ignored file\(s\) nothing builds again: \.env\nr: it has 1 linked worktree/);
+  assert.deepEqual(await looseFiles(dir, [repo]), { loose: ['notes.md'], hidden: [] });
+  const lf = new LightFolders({ root: () => root, git });
+  await assert.rejects(lf.remove('agent1', { retire: true }), /^Error: delete refused: light folder agent1 holds what a new clone would lack/);
+  fs.rmSync(path.join(dir, 'notes.md'));
+  fs.rmSync(path.join(repo, '.env'));
+  sh(repo, 'worktree', 'remove', path.join(root, 'wt'));
+  await assert.rejects(lf.remove('agent1', { retire: true, busy: () => 1 }), /delete refused: 1 agent\(s\) run/);
+  assert.match(await lf.remove('agent1', { retire: true }), /^Deleted light folder agent1 .* It held: r \(https:\/\/github\.com\/o\/r\.git, branch w1 at [0-9a-f]{40}\)$/);
+  assert.deepEqual(fs.readdirSync(path.dirname(dir)), []);
+});
+
+test('w10659: a folder that went while nobody answered is never resumed in; one just asked about, or on a computer that lists none, waits', async () => {
+  const asked = (min: number) => ({ placeReleased: { at: iso(NOW - min * MIN), sandbox: 'agent1', branch: '', why: 'x', retired: 'asked' as const } });
+  const other = light('agent2', { createdAt: iso(NOW - 600 * MIN) });
+  const off = { lightCap: () => ({ mode: 'off' as const, cap: 1 }) };
+  const gone = waiting('a', 'agent1', 300, asked(1));
+  kit([gone], [other], off).p.tick();
+  assert.equal(gone.placeReleased?.retired, 'gone');
+  const reused = waiting('b', 'agent1', 300, asked(5));
+  kit([reused], [light('agent1', { createdAt: iso(NOW - MIN) })], off).p.tick();
+  assert.equal(reused.placeReleased?.retired, 'gone', 'the id is another worker\'s folder now');
+  const unread = waiting('c', 'agent1', 300, asked(1));
+  kit([unread], [], off).p.tick();
+  assert.equal(unread.placeReleased?.retired, 'asked');
+  // Nothing recorded at all: the save was lost, or a person deleted the folder.
+  const lost = waiting('d', 'agent1', 300);
+  const k = kit([lost], [other], off);
+  k.p.tick();
+  assert.equal(lost.placeReleased?.retired, 'gone');
+  assert.match(k.p.answer(lost) ?? '', /new light agent folder/);
+  await settle();
+  assert.match(movedNote({ id: 'pc' }, lost.movedFrom!, { id: 'agent3', path: '/n' }), /was not recorded: clone what you need/);
+  for (const [s, sbs] of [[waiting('e', 'agent1', 300), []], [waiting('f', 'agent1', 5), [other]], [waiting('g', 'agent1', 300, { status: 'idle' }), [other]]] as const) {
+    kit([s], [...sbs], off).p.tick();
+    assert.equal(s.placeReleased, undefined, s.id);
+  }
+});
+
+test('w10659: no folder goes with a pair run, a Live view or an old host in it, and at most two go at once', async () => {
+  const cap = { lightCap: () => ({ mode: 'on' as const, cap: 1 }), dropLight: async (_m: string, id: string) => assert.fail(id) };
+  const two = () => [light('agent1', { sessionIds: ['a'] }), light('agent9', { createdAt: iso(NOW) })];
+  for (const hold of [{ pairHold: () => 'its pair run' }, { liveHold: () => 'its Live view' }]) {
+    const k = kit([waiting('a', 'agent1', 300)], two(), { ...cap, ...hold, retireLight: async (_m, id) => assert.fail(id) });
+    assert.ok(!k.p.tick().some((l) => /retiring/.test(l)), Object.keys(hold)[0]);
+  }
+  const lingering = two();
+  lingering[0]!.lingering = [{ sessionId: 'old', pid: 1, since: iso(NOW) }];
+  assert.ok(!kit([waiting('a', 'agent1', 300)], lingering, { ...cap, retireLight: async (_m, id) => assert.fail(id) }).p.tick().some((l) => /retiring/.test(l)));
+  const many = [1, 2, 3, 4, 5].map((n) => waiting(`m${n}`, `agent${n}`, 300 + n));
+  const k = kit(many, many.map((s) => light(s.machineSandbox!, { sessionIds: [s.id] })), { ...cap, retireLight: () => new Promise(() => undefined) });
+  assert.equal(k.p.tick().filter((l) => /retiring/.test(l)).length, 2);
+  assert.equal(k.p.tick().filter((l) => /retiring/.test(l)).length, 0);
+});
+
+/** A light folder `agent1` with a pushed clone `r` in it, whose remote is a bare repo that answers under a network address. */
+function cloned(t: { after: (f: () => void) => void }) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-light-git-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', '-c', 'protocol.file.allow=always', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const bare = path.join(root, 'r.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+  const dir = path.join(root, LIGHT_DIR, 'agent1');
+  const repo = path.join(dir, 'r');
+  fs.mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['clone', '-q', bare, repo], { stdio: 'ignore' });
+  sh(repo, 'checkout', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'build/\nnode_modules/\nscratch/\n');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n');
+  sh(repo, 'add', '.');
+  sh(repo, 'commit', '-q', '-m', 'one');
+  sh(repo, 'push', '-q', '-u', 'origin', 'main');
+  const git: GitRun = async (cwd, args) => {
+    if (args[0] === 'remote' && args[1] === 'get-url') return { code: 0, stdout: 'https://github.com/o/r.git\n', stderr: '' };
+    return run('git', ['-C', cwd, ...args], { timeoutMs: 60_000 });
+  };
+  const write = (rel: string, text = 'x') => {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), text);
+  };
+  return { root, bare, dir, repo, sh, git, write };
+}
+
+const LOSSES: [string, RegExp, (c: ReturnType<typeof cloned>) => void][] = [
+  ['a submodule', /submodules|repositories inside others/, ({ repo, bare, sh }) => (sh(repo, 'submodule', 'add', '-q', bare, 'sub'), sh(repo, 'commit', '-q', '-m', 'sub'), sh(repo, 'push', '-q', 'origin', 'main'))],
+  ['a clone in an ignored folder', /repositories inside others.*scratch.other/, ({ repo }) => void execFileSync('git', ['init', '-q', path.join(repo, 'scratch', 'other')])],
+  ['a clone deep in build output', /repositories inside others.*deep/, ({ dir }) => void execFileSync('git', ['init', '-q', path.join(dir, 'node_modules', 'x', 'y', 'deep')])],
+  ['a note in an ignored build folder', /nothing builds again: build\/notes\.md/, ({ write }) => write('r/build/notes.md')],
+  ['a .env in an ignored build folder', /nothing builds again: build\/x\/\.env/, ({ write }) => write('r/build/x/.env')],
+  ['an own file in Inbox', /outside any repository: Inbox.mine\.txt/, ({ write }) => write('Inbox/mine.txt')],
+  ['an edit git was told to assume away', /told to ignore changes in: a\.txt/, ({ repo, sh, write }) => (sh(repo, 'update-index', '--assume-unchanged', 'a.txt'), write('r/a.txt', 'mine'))],
+  ['an edit under skip-worktree', /told to ignore changes in: a\.txt/, ({ repo, sh, write }) => (sh(repo, 'update-index', '--skip-worktree', 'a.txt'), write('r/a.txt', 'mine'))],
+  ['a rebase that stopped', /unfinished git operation \(rebase-merge/, ({ repo }) => fs.mkdirSync(path.join(repo, '.git', 'rebase-merge'))],
+  ['a commit only a local tag holds', /1 commit\(s\) its remotes do not have now/, ({ repo, sh }) => (sh(repo, 'checkout', '-q', '--detach'), sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'tag', 'keep'), sh(repo, 'checkout', '-q', 'main'))],
+  ['a pushed branch the remote dropped unmerged', /1 commit\(s\) its remotes do not have now/, ({ repo, bare, sh }) => (sh(repo, 'checkout', '-q', '-b', 'w2'), sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'push', '-q', 'origin', 'w2'), sh(bare, 'branch', '-D', 'w2'))],
+];
+for (const [what, why, make] of LOSSES) {
+  test(`w10659: with real git: a folder with ${what} is not retired, and is whole after`, async (t) => {
+    const c = cloned(t);
+    assert.deepEqual(await onlyHere(c.dir, c.git), [], 'clean before');
+    make(c);
+    const before = fs.readdirSync(c.dir, { recursive: true }).length;
+    await assert.rejects(new LightFolders({ root: () => c.root, git: c.git }).remove('agent1', { retire: true }), (e: Error) => /^delete refused: /.test(e.message) && why.test(e.message));
+    assert.ok(fs.readdirSync(c.dir, { recursive: true }).length >= before);
+  });
+}
+
+test('w10659: with real git: build output, a merged branch behind main and a sparse checkout do not keep a folder', async (t) => {
+  const c = cloned(t);
+  c.write('r/build/x.o');
+  c.write('r/node_modules/p/README.md');
+  c.write('Inbox/.gitignore', '*');
+  c.sh(c.repo, 'branch', 'old');
+  c.sh(c.repo, 'commit', '-q', '--allow-empty', '-m', 'two');
+  c.sh(c.repo, 'push', '-q', 'origin', 'main');
+  c.sh(c.repo, 'update-index', '--skip-worktree', 'a.txt');
+  fs.rmSync(path.join(c.repo, 'a.txt'));
+  assert.deepEqual(await onlyHere(c.dir, c.git), []);
+});
+
+test('w10659: a git call that fails is never read as clean', async (t) => {
+  const c = cloned(t);
+  for (const [args, plain] of [[['stash', 'list'], true], [['rev-parse', '--verify', '--quiet', 'HEAD'], true], [['status', '--porcelain', '--ignored'], false], [['ls-files', '-v'], false], [['ls-remote'], false], [['for-each-ref'], false], [['rev-parse', '--absolute-git-dir'], false], [['worktree', 'list'], false]] as [string[], boolean][]) {
+    const failing: GitRun = async (cwd, a) => (args.every((x, i) => a[i] === x) ? { code: 124, stdout: '', stderr: 'timed out' } : c.git(cwd, a));
+    if (plain) assert.equal((await unsavedWork(c.dir, failing)).length, 1, args.join(' '));
+    else assert.ok((await onlyHere(c.dir, failing)).length, args.join(' '));
+    await assert.rejects(new LightFolders({ root: () => c.root, git: failing }).remove('agent1', { retire: true }), /delete refused/, args.join(' '));
+  }
+  assert.ok(fs.existsSync(c.repo));
+});
+
+test('w10659: a delete cut short leaves no folder under its name, and the next daemon start removes the rest', async (t) => {
+  const c = cloned(t);
+  const at = path.join(c.root, LIGHT_DIR);
+  const lf = new LightFolders({ root: () => c.root, git: c.git });
+  let seen: string[] = [];
+  const watch = new LightFolders({ root: () => c.root, git: c.git, onChange: () => setImmediate(() => (seen = seen.length ? seen : fs.readdirSync(at))) });
+  await watch.remove('agent1', { retire: true });
+  assert.ok(!seen.includes('agent1'), `renamed before anything in it goes: ${seen.join(', ')}`);
+  fs.mkdirSync(path.join(at, '.trash-agent1-123', 'half'), { recursive: true });
+  fs.mkdirSync(path.join(at, 'agent2'));
+  assert.deepEqual(lf.list().map((s) => s.id), ['agent2']);
+  assert.deepEqual(await lf.emptyTrash(), [path.join(at, '.trash-agent1-123')]);
+  assert.deepEqual(fs.readdirSync(at), ['agent2']);
 });

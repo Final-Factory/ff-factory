@@ -371,7 +371,7 @@ export type ToDaemon =
    * comes in `sandboxes` snapshots), delete (returns when it is gone), log (the tail of its editor log).
    */
   | { type: 'sandbox'; id: string; op: 'create'; sandbox: string; branch: string; base: string; seedLibrary: boolean; startUnity: boolean }
-  | { type: 'sandbox'; id: string; op: 'delete'; sandbox: string; deleteBranch?: boolean; force?: boolean }
+  | { type: 'sandbox'; id: string; op: 'delete'; sandbox: string; deleteBranch?: boolean; force?: boolean; /** w10659: a light folder whose worker still has open work (hello.lightRetire). */ retire?: boolean }
   | { type: 'sandbox'; id: string; op: 'log'; sandbox: string; lines: number }
   /**
    * Protocol 6: take a worktree that already exists into the pool as it is (the host migration): nothing on disk is
@@ -648,6 +648,8 @@ export type FromDaemon =
       renameSandbox?: boolean;
       /** w9530: it enforces the higher total agent cap for light agent folders (totalAgentCap) and excludes active local queue waiters (ffu-slot, bench, Unity slot) from its mid-turn count. */
       lightCap?: boolean;
+      /** w10659: its light folder delete takes `retire`. An older daemon would ignore the word and check less, so the portal retires folders only where it is set. */
+      lightRetire?: boolean;
       /** w8913 S3: it starts and supervises child daemons for the projects this machine is assigned to (`project_assign`). An older portal ignores it. */
       childDaemons?: boolean;
       /** w8946: it supports a full-profile child daemon taking over game sandboxes & Unity in place (`profile: 'full'`). */

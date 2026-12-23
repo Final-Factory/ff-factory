@@ -90,6 +90,7 @@ import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts'
 import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
 import { ciRunnersText } from './ciRunners.ts';
 import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, settingSays, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
+import { lightCapOf } from './lightCap.ts';
 import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
 import { searchTranscripts } from './search.ts';
@@ -1195,6 +1196,8 @@ export class Agents {
       makeLight: (id, why) => machines.createLightFolder(id, why),
       dropLight: (id, sb) => machines.deleteLightFolder(id, sb),
       lightSweepLeft: () => this.cfg.lightSweepLeft,
+      lightCap: (m) => (machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, machines.totalAgentCapOf(m)) : undefined),
+      retireLight: (id, sb) => machines.deleteLightFolder(id, sb, false, true),
       soon: () => void setTimeout(() => !this.closed && this.placeAgain.tick(), 5000).unref?.(),
       pass: (run) => {
         this.workByWorker = workByWorker(this.store.work.values());
@@ -6060,7 +6063,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       to,
       why: d.move.why,
       ...(branch ? { branch } : {}),
-      lost: info.placeReleased ? `its sandbox was released before ${m} went away, and its work saved and pushed then` : unpushedText(sb?.git && (!branch || sb.git.branch === branch) ? sb.git : undefined),
+      lost: info.placeReleased?.retired ? retiredText(info.placeReleased) : info.placeReleased ? `its sandbox was released before ${m} went away, and its work saved and pushed then` : unpushedText(sb?.git && (!branch || sb.git.branch === branch) ? sb.git : undefined),
       timedLeg: reqs.some((w) => !!w.timedLeg),
     });
     const entry = { to, texts: q ? [movedText(q)] : (texts ?? []), sends: q ? [q] : [], how: `moved by FF Factory: ${a.line} (w2544)`, lead, reason: `${a.line}, and ${to} has room (w2544)`, away: a.line };
@@ -6625,7 +6628,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const released = info.placeReleased;
     const branch = released?.branch ?? this.branchNow(info);
     let saved: string | undefined;
-    if (!released && branch) {
+    if (released?.retired) saved = retiredText(released);
+    else if (!released && branch) {
       try {
         const r = await this.saveSandboxWork(info, branch, `FF Factory: WIP saved from ${info.id} before its work moved to ${to} (w2046)\n\n${reqs.map((w) => w.id).join(', ')} moved: ${reason}. \`git reset HEAD~1\` gives the work back uncommitted.`, `before its move to ${to}`);
         saved = r.sha ? `its sandbox's uncommitted work (${r.files} file(s)) was saved as WIP commit ${r.sha.slice(0, 10)} on ${branch}${r.pushed ? ' and pushed' : `, not pushed (${r.notes.join('; ')})`}` : `its sandbox had no uncommitted work on ${branch}`;
@@ -7635,7 +7639,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const branch = this.branchNow(info);
     let saved: string | undefined;
     // w5260: released, its old sandbox is another worker's now: nothing there is its to save (its work was saved on its branch when it was released).
-    if (branch && info.placeReleased) saved = `its sandbox ${from} was released while it waited (${info.placeReleased.why}); its work is on ${branch}`;
+    if (info.placeReleased?.retired) saved = retiredText(info.placeReleased);
+    else if (branch && info.placeReleased) saved = `its sandbox ${from} was released while it waited (${info.placeReleased.why}); its work is on ${branch}`;
     else if (branch) {
       try {
         const r = await this.saveSandboxWork(info, branch, `FF Factory: WIP saved from ${info.id} before its move to ${target} (w1600)\n\n${reqs.map((w) => w.id).join(', ')} moved: ${reason}. \`git reset HEAD~1\` gives the work back uncommitted.`, `before its move to ${target}`);
@@ -13700,4 +13705,10 @@ export function releasedFrom(info: Pick<SessionInfo, 'placeReleased' | 'machineS
 /** The quiet chat line of a person's brief (w7859), also sent to their running orchestrator when the setting changes. */
 export function quietChatRule(n: string): string {
   return `${n} has quiet chat on (w7859): their chat hides a turn no person started that asks them nothing (no ask_person), leaves no [for you] message and whose replies are empty, a bare "-", or only "ok", "noted", "ack", "nothing to report" or "no action needed" (a bare "Done." shows). So in such a turn (a [dispatch], a [worker update], a timer, a check-in, a ledger sweep) with nothing they need, do your work as ever and reply "-" instead of the line you would relay; what they must see (a decision, a failure, a merge they wait for, anything stuck) goes in words, a [for you] message or ask_person, and shows. Replies to ${n}'s own messages, a [heartbeat], [from another owner], and a [dispatch] that asks a question, says stalled, may wait forever or hands them a request always show: answer those as ever.`;
+}
+
+/** w10659: what the next worker of a request is told of a light folder retired while its worker waited. */
+export function retiredText(r: NonNullable<SessionInfo['placeReleased']>): string {
+  if (r.retired === 'asked') return `its light agent folder ${r.sandbox} was being checked for a clean-up while it waited: it is deleted only when all its work is on its remotes, else it is still there`;
+  return r.held ? `its light agent folder ${r.sandbox} was deleted to free disk space while it waited; it held, all of it on its remotes: ${r.held}` : `its light agent folder ${r.sandbox} was deleted to free disk space while it waited`;
 }
