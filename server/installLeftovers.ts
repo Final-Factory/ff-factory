@@ -218,8 +218,7 @@ export interface InstallLeftoverSettings {
    * w10356: on a low pass, a nested cargo target of an ffu slot (NESTED_TARGETS, made by ffu's own check scripts) goes whole once
    * nothing uses it and nothing wrote it for `ffuNestedSettleMinutes`, though the slot is held and a build or a test runs from the
    * rest of its target. 'off': never (the way back, daemon.json `ffuNestedTargetMode`). 'warn': listed only. 'on': removed.
-   * Default (nestedTargetModeDefault): on for macOS, where a warn-only pass over m5's slots was read before it was enforced;
-   * warn on Windows and Linux until theirs are.
+   * Default: 'warn' everywhere, until the lines real low passes write have been read (w10356).
    */
   ffuNestedTargetMode: 'off' | 'warn' | 'on';
   /** How long nothing may have written a nested target: longer than the head build a check script runs between its base build and its use. */
@@ -239,9 +238,6 @@ export interface InstallLeftoverSettings {
   /** w9594: hours an excess <root>/player-cache/ entry must be untouched before removal (low pass uses lowCacheSettleMinutes). */
   playerCacheUntouchedHours: number;
 }
-
-/** What ffuNestedTargetMode is when daemon.json does not say (w10356). */
-export const nestedTargetModeDefault = (platform: NodeJS.Platform = process.platform): 'warn' | 'on' => (platform === 'darwin' ? 'on' : 'warn');
 
 export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   keepBuilds: 2,
@@ -296,7 +292,7 @@ export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSw
     ...(cfg.runnerTargetMode === undefined ? {} : { runnerTargetMode: cfg.runnerTargetMode }),
     ...(cfg.ffuSlotLowMode === undefined ? {} : { ffuSlotLowMode: cfg.ffuSlotLowMode }),
     ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
-    ffuNestedTargetMode: ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : cfg.ffuNestedTargetMode === undefined ? nestedTargetModeDefault(platform) : 'warn',
+    ffuNestedTargetMode: ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : 'warn',
   });
 }
 

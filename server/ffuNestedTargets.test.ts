@@ -143,13 +143,13 @@ test('w10356: right before the removal it is checked again, by itself: a run els
   assert.match((await links(item))!, /link or junction/);
 });
 
-test('w10356: the switch: on for macOS, warn elsewhere, daemon.json wins, and the start line says it', () => {
+test('w10356: the switch: warn everywhere, daemon.json wins, and the start line says it', () => {
   const mode = (cfg: object, p: NodeJS.Platform) => runnerFirstSettings(cfg, p).ffuNestedTargetMode;
-  assert.deepEqual([mode({}, 'darwin'), mode({}, 'win32'), mode({}, 'linux')], ['on', 'warn', 'warn']);
+  assert.deepEqual([mode({}, 'darwin'), mode({}, 'win32'), mode({}, 'linux')], ['warn', 'warn', 'warn']);
   assert.equal(mode({ ffuNestedTargetMode: 'off' }, 'darwin'), 'off');
   assert.equal(mode({ ffuNestedTargetMode: 'on' }, 'win32'), 'on');
   assert.equal(mode({ ffuNestedTargetMode: 'of' }, 'darwin'), 'warn', 'a mistyped way back removes nothing');
   assert.equal(INSTALL_LEFTOVER_DEFAULTS.ffuNestedTargetMode, 'warn', 'a caller that says nothing removes nothing');
   assert.match(ffuNestedTargetModeLine({ ffuNestedTargetMode: 'off' }, 'darwin'), /: off \(daemon\.json ffuNestedTargetMode\)/);
-  assert.match(ffuNestedTargetModeLine({}, 'darwin'), /: on \(the default\)/);
+  assert.match(ffuNestedTargetModeLine({}, 'darwin'), /: warn \(the default\)/);
 });

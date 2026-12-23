@@ -576,9 +576,9 @@ which mode runs.
 build reads them, and of ffu's tests only `sim_switch` and `rolling_deploy`, handed the server built there. A low pass takes one as an item of its own when all of these hold, checked in the plan and again right before
 the rename, on a fresh process list: no process names it, runs from it or works in it; none of the three scripts, nor a test of the same name, runs anywhere on the machine; nothing in
 it was written for `ffuNestedSettleMinutes` (60); the process list was read and is not empty; it carries cargo's `CACHEDIR.TAG`
-and holds no link. The next run of the script builds its own again. daemon.json `ffuNestedTargetMode`: `on` (the default on
-macOS, after a read-only run of the planner over m5's slots listed 4 idle ones, 5.8 GB, and kept the 2 in use), `warn` (the
-default on Windows and Linux: listed only), `off` (the way back, at the next daemon start). The start line says which runs.
+and holds no link. The next run of the script builds its own again. daemon.json `ffuNestedTargetMode`: `warn` (the
+default: listed only, until the lines of real low passes have been read; a read-only run of the planner over m5's slots listed
+4 idle ones, 5.8 GB, and kept the 2 in use), `on` (removed), `off` (the way back, at the next daemon start). The start line says which runs.
 
 **The bound (w5503).** A released slot's target goes back to its last worker's last hour of builds within an hour of the
 release, and to nothing after `ffuSlotIdleDays`; any slot over the cap is swept down to that slot's 15 min of builds, and
