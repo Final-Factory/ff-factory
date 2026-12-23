@@ -15,7 +15,7 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, ciQueueConflictsMode, heldBackText, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
+import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, RECHECK_ALONE_MS, ciQueueConflictsMode, ciQueueScaleMode, heldBackText, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
 import { repoCi, type ActionsRun, type ActionsRunner } from './repoCi.ts';
 import { gatesOf } from '../shared/blockers.ts';
 import type { Runner } from './githubTokens.ts';
@@ -821,4 +821,67 @@ test('w10750 watch (b): skips held PR overlapping an in-flight gate run and reco
   assert.deepEqual(s.gh.reran, [12]);
   assert.equal(queueState(s)?.entries.find((e) => e.ref === `${FFU}#101`)?.passovers, 1);
   assert.equal(queueState(s)?.counts?.conflictPassovers, 1);
+});
+
+test('w10758: ciQueueScaleMode defaults to on and accepts off, poll-only, on', () => {
+  assert.equal(ciQueueScaleMode(undefined), 'on');
+  assert.equal(ciQueueScaleMode('on'), 'on');
+  assert.equal(ciQueueScaleMode('poll-only'), 'poll-only');
+  assert.equal(ciQueueScaleMode('off'), 'off');
+  assert.equal(ciQueueScaleMode('bogus'), 'on');
+});
+
+test('w10758 plan: recheckExclusive holds back fresh normal PRs while a recheck is queued, keeps frantic first, and respects RECHECK_ALONE_MS', () => {
+  const rec = cand(`${FFU}#1`, 'normal', 20, { run: 1, queued: true, recheck: true });
+  const freshQ = cand(`${FFU}#2`, 'high', 10, { run: 2, queued: true });
+  const freshH = cand(`${FFU}#3`, 'normal', 5, { run: 3, queued: false });
+
+  // No idle runners: recheck stays, fresh queued PR is held back, held fresh PR is not admitted.
+  const p1 = queuePlan({ cands: [rec, freshQ, freshH], idle: 0, otherQueued: 0, pending: 0, jobs: 1, recheckExclusive: true });
+  assert.deepEqual(p1.cancel.map((c) => c.pr), [2]);
+  assert.deepEqual(p1.admit.map((c) => c.pr), []);
+
+  // Overdue past RECHECK_ALONE_MS: one fresh PR gets through (anti-starvation).
+  const pOverdue = queuePlan({ cands: [rec, freshQ, freshH], idle: 0, otherQueued: 0, pending: 0, jobs: 1, recheckExclusive: true, recheckFor: RECHECK_ALONE_MS });
+  assert.deepEqual(pOverdue.cancel.map((c) => c.pr), []);
+
+  // Off switch (recheckExclusive: false): fresh queued PR stays under QUEUE_FLOOR.
+  const pOff = queuePlan({ cands: [rec, freshQ, freshH], idle: 0, otherQueued: 0, pending: 0, jobs: 1, recheckExclusive: false });
+  assert.deepEqual(pOff.cancel.map((c) => c.pr), []);
+
+  // Frantic still strictly beats recheck when frantic is waiting.
+  const frantic = cand(`${FFU}#9`, 'frantic', 30, { run: 9, queued: false });
+  const pFrantic = queuePlan({ cands: [rec, freshQ, frantic], idle: 0, otherQueued: 0, pending: 0, jobs: 1, recheckExclusive: true });
+  assert.deepEqual(pFrantic.admit.map((c) => c.pr), [9]);
+  assert.deepEqual(pFrantic.cancel.map((c) => c.pr), [2]);
+});
+
+test('w10758 watch: backfills admission conflict from next held-back PR in same look, and skips held-back polling in BlockerWatch', async (t) => {
+  const s = await setup(t, repoCi(FFU)!, 0);
+  s.gh.pool(0, 2);
+  // Queue #100 and #101 (places=1 + 1 slack), #102 (will conflict on admission), #103 (clean backfill).
+  s.waiter('w0', 100, '0000000', 'urgent', -60);
+  s.waiter('w1', 101, 'aaa1111', 'urgent', -50);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -40);
+  s.waiter('w3', 103, 'ccc3333', 'normal', -30);
+  s.gh.gate(10, '0000000');
+  s.gh.gate(11, 'aaa1111');
+  s.gh.gate(12, 'bbb2222');
+  s.gh.gate(13, 'ccc3333');
+  await s.run(1, 1);
+  // #102 and #103 held back
+  assert.deepEqual(s.gh.cancelled.sort(), [12, 13]);
+  assert.match(s.s('w2').blocked!.read?.text ?? '', /held back in FF Factory's CI queue/);
+  assert.match(s.s('w3').blocked!.read?.text ?? '', /held back in FF Factory's CI queue/);
+  // Now #100 and #101 start running (0 idle, QUEUE_BUFFER=1 -> room=1) -> admits #102, which conflicts -> #103 is backfilled in the SAME look!
+  s.gh.runs.find((r) => r.id === 10)!.status = 'in_progress';
+  s.gh.runs.find((r) => r.id === 11)!.status = 'in_progress';
+  s.gh.pool(0, 2);
+  s.gh.behind.set('bbb2222', 3);
+  s.gh.conflict.add(102);
+  s.gh.behind.set('ccc3333', 0);
+  await s.run(2, 2);
+  assert.deepEqual(s.wakes.map((x) => x.sid), ['s-w2'], 'conflicting #102 woke its worker');
+  assert.deepEqual(s.gh.reran, [13], 'clean #103 was backfilled immediately in the same look');
+  assert.equal(queueState(s)?.counts?.conflictBackfills, 1);
 });

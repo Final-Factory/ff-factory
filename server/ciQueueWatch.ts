@@ -4,7 +4,7 @@
 // held-back ones as runners free, on today's trunk. Never throws; a failed read does nothing this look (fail open).
 import type { CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
 import type { Runner } from './githubTokens.ts';
-import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_BUDGET_PER_LOOK, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FILE_FETCH_BUDGET_PER_LOOK, QUEUE_LOOK_MS, cancelOf, ciQueueConflictsMode, entryOf, leads, needsPool, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand } from './ciQueue.ts';
+import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_BUDGET_PER_LOOK, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, QUEUE_LOOK_MS, cancelOf, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, needsPool, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand } from './ciQueue.ts';
 import { REPO_CI, behindTrunk, cancelRun, orgRunners, prFilePaths, prHead, prMergeable, prOfRun, rerunRun, reservedRunners, runJobs, runOf, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
 import { isRevertBranch } from './trunkHold.ts';
 
@@ -50,6 +50,8 @@ export interface CiQueueWatchDeps {
   floor?: number;
   /** w10750: live config ciQueueConflicts ('off' | 'early' | 'on'; unset = 'on'). */
   conflictsMode?: () => unknown;
+  /** w10758: live config ciQueueScale ('off' | 'poll-only' | 'on'; unset = 'on'). */
+  scaleMode?: () => unknown;
 }
 
 /** Max cached PR file-path lists kept in memory (keyed by repo#pr@head). */
@@ -72,6 +74,10 @@ export class CiQueueWatch {
   private prFilesCache = new Map<string, string[]>();
   /** w10750: carry early-wake history across conflict re-pushes for the same PR. */
   private earlyHistory = new Map<string, { wakes: number; lastAt?: string }>();
+  /** w10758: in-progress gate runs seen on the previous look per repo (`ref@head` -> lower-case ref). */
+  private prevInProgress = new Map<string, Map<string, string>>();
+  /** w10758: PR refs whose in-progress gate run disappeared since the last look (just finished -> poll immediately). */
+  private justFinished = new Set<string>();
   private d: CiQueueWatchDeps;
 
   constructor(d: CiQueueWatchDeps) {
@@ -132,6 +138,34 @@ export class CiQueueWatch {
     return undefined;
   }
 
+  /**
+   * w10758: O(1) check (zero GitHub API calls) whether `ref` at `head` is currently held back in the CI queue
+   * (cancelled and not yet admitted or conflicted). BlockerWatch uses this to skip per-PR polling of held-back PRs,
+   * eliminating the O(N) GitHub REST rate-limit death spiral at 100-500 waiting PRs.
+   */
+  isHeldBack(ref: string, head: string | undefined): string | undefined {
+    if (ciQueueScaleMode(this.d.scaleMode?.()) === 'off') return undefined;
+    const c = this.repos().find((x) => ref.toLowerCase().startsWith(`${x.repo.toLowerCase()}#`));
+    if (!c || c.queue.mode !== 'on') return undefined;
+    const s = this.d.ledger.getCiQueue(c.repo);
+    if (!queueAlive(s, this.now(), this.startedAt)) return undefined;
+    const order = (this.orders.get(c.repo) ?? []).map((x) => x.ref);
+    const p = placeOf(s, ref, head, order.length ? order : undefined);
+    if (!p) {
+      const x = cancelOf(s, ref, head);
+      return x ? heldBackText(ref, { place: order.length + 1, of: order.length + 1, entry: entryOf(x) }) : undefined;
+    }
+    if (p.entry.conflict || p.entry.admittedAt) return undefined;
+    return heldBackText(ref, p);
+  }
+
+  /** w10758: consume PR refs whose in-progress gate run finished since the last look (so BlockerWatch merges them immediately). */
+  consumeJustFinished(): Set<string> {
+    const out = new Set(this.justFinished);
+    this.justFinished.clear();
+    return out;
+  }
+
   /** ci_hold's listing: one block per queue repo. */
   listing(): string {
     return this.repos()
@@ -155,6 +189,20 @@ export class CiQueueWatch {
     };
     const runs = await unfinishedRuns(gh, c);
     const gate = runs.filter((r) => r.event === 'pull_request' && workflowOf(r) === c.gateWorkflow);
+    // w10758: track in-progress gate runs that disappeared since the last look (just completed -> immediate BlockerWatch poll).
+    const curInProg = new Map<string, string>();
+    for (const r of gate) {
+      if (r.status !== 'in_progress' || !r.head_sha) continue;
+      const pr = prOfRun(r);
+      if (pr) curInProg.set(`${c.repo.toLowerCase()}#${pr}@${r.head_sha.toLowerCase()}`, `${c.repo.toLowerCase()}#${pr}`);
+    }
+    const prevInProg = this.prevInProgress.get(c.repo);
+    if (prevInProg) {
+      for (const [key, ref] of prevInProg) {
+        if (!curInProg.has(key)) this.justFinished.add(ref);
+      }
+    }
+    this.prevInProgress.set(c.repo, curInProg);
     const running = (head: string) => gate.some((r) => r.status === 'in_progress' && r.head_sha && sameSha(r.head_sha, head));
     const forget = (ref: string) => (s.cancelled = s.cancelled!.filter((x) => x.ref.toLowerCase() !== ref.toLowerCase()));
     // w10624: the runs the queue cancelled, kept past their entry until they run again.
@@ -273,6 +321,7 @@ export class CiQueueWatch {
     const pending = s.entries.filter((e) => e.admittedAt && !cands.some((x) => x.ref === e.ref && x.queued)).length * c.queue.jobs;
     const paused = this.d.ledger.ciQueuePaused(c.repo);
     const conflictsMode = ciQueueConflictsMode(this.d.conflictsMode?.());
+    const scaleMode = ciQueueScaleMode(this.d.scaleMode?.());
     // w10750 (b): when conflict-aware admission is on and there are held-back PRs, attach cached PR file lists and
     // collect files of currently in-flight gate runs so overlapping PRs in the same priority tier are not gated concurrently.
     let inFlightFiles: Set<string> | undefined;
@@ -281,9 +330,16 @@ export class CiQueueWatch {
     }
     if (cands.some((x) => leads(x) && !x.held)) s.franticSince = prev?.franticSince ?? iso(now);
     const franticFor = s.franticSince ? now - Date.parse(s.franticSince) : 0;
+    const hasQueuedRecheck = cands.some((x) => x.recheck && x.queued && !x.held);
+    if (scaleMode === 'on' && hasQueuedRecheck && !cands.some((x) => leads(x) && !x.held)) {
+      s.recheckSince = prev?.recheckSince ?? iso(now);
+    }
+    const recheckFor = s.recheckSince ? now - Date.parse(s.recheckSince) : 0;
     const plan = queuePlan({
       cands,
       franticFor,
+      recheckExclusive: scaleMode === 'on',
+      recheckFor,
       idle: pool.idle,
       otherQueued,
       pending,
@@ -337,8 +393,13 @@ export class CiQueueWatch {
       // drops it once the run has started. A wait whose run is not cancelled reads its run as ever.
       else this.log(`${x.ref}: the cancel of run ${x.run} was not confirmed; looked at again next time`);
     }
-    // 6. Admit, on today's trunk.
-    for (const x of plan.admit) {
+    // 6. Admit, on today's trunk. w10758: when an admission hits a merge conflict (and scaleMode is 'on'),
+    // backfill that freed slot from the next eligible held-back candidate in plan.order so runners never sit idle.
+    const triedAdmit = new Set(plan.admit.map((x) => x.ref.toLowerCase()));
+    const admitQueue = [...plan.admit];
+    let backfills = 0;
+    for (let ai = 0; ai < admitQueue.length; ai++) {
+      const x = admitQueue[ai];
       const e = s.entries.find((y) => y.ref.toLowerCase() === x.ref.toLowerCase());
       if (!e) continue;
       // w10624: only a cancelled run is started again (one that finished while the portal was down keeps its result).
@@ -369,6 +430,21 @@ export class CiQueueWatch {
             s.counts!.conflicts++;
             const woke = this.d.ledger.wakeCiWait(x.ref, `${x.ref}: FF Factory's CI queue admitted it, but merging ${c.trunk} into it conflicts: merge ${c.trunk} in and resolve, ff-pr push, and block on CI again (it keeps its place in the queue)`);
             this.log(`admit ${x.ref} ${x.request}: merging ${c.trunk} in conflicts; woke ${woke.join(', ') || 'nobody'}`);
+            if (scaleMode === 'on' && backfills < MAX_CONFLICT_BACKFILLS) {
+              const next = plan.order.find(
+                (y) =>
+                  !y.queued &&
+                  !y.admitted &&
+                  !triedAdmit.has(y.ref.toLowerCase()) &&
+                  (!cands.some((z) => leads(z) && !z.held) || leads(y)),
+              );
+              if (next) {
+                triedAdmit.add(next.ref.toLowerCase());
+                admitQueue.push(next);
+                backfills++;
+                s.counts!.conflictBackfills = (s.counts!.conflictBackfills ?? 0) + 1;
+              }
+            }
             continue;
           }
           s.counts!.merged++;

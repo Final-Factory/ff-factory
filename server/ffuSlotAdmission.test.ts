@@ -154,12 +154,13 @@ test('w8726: the estimate: a warm target on the own branch needs nothing, anythi
   assert.match(admissionLine('warn', 'x', just), /: fits: needs 14\.0 GB, 29\.1 GB free .*; 14\.1 GB left for it;/);
 });
 
-test('w8726: the mode: warn unless daemon.json says on or off, the file before the env var, and a start line that says it', (t) => {
-  assert.equal(admissionModeOf({}), 'warn');
+test('w8726: the mode: on unless daemon.json says warn or off (w10363), the file before the env var, and a start line that says it', (t) => {
+  assert.equal(admissionModeOf({}), 'on');
+  assert.equal(admissionModeOf({ ffuTakeAdmissionMode: 'warn' }), 'warn');
   assert.equal(admissionModeOf({ ffuTakeAdmissionMode: ' ON ' }), 'on');
   assert.equal(admissionModeOf({ ffuTakeAdmissionMode: 'off' }), 'off');
   assert.equal(admissionModeOf({ ffuTakeAdmissionMode: 'enforce' }), 'warn', 'anything else is warn: refuses nothing');
-  assert.match(admissionModeLine({}), /: warn \(the default\): a take that would wait is only logged \(w8726\)$/);
+  assert.match(admissionModeLine({}), /: on \(the default\): a take waits when the disk cannot hold its cold build \(w8726\)$/);
   assert.match(admissionModeLine({ ffuTakeAdmissionMode: 'on' }), /: on \(daemon\.json ffuTakeAdmissionMode\): a take waits when the disk cannot hold its cold build/);
   assert.match(admissionModeLine({ ffuTakeAdmissionMode: 'yes' }), /: warn \(daemon\.json ffuTakeAdmissionMode "yes" is not "on", "warn" or "off"\)/);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w8726-mode-'));

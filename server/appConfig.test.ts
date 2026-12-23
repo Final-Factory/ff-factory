@@ -703,6 +703,19 @@ test('app config (w10750): ciQueueConflicts is "off", "early" or "on", owner-onl
   assert.equal(cfg.ciQueueConflicts, undefined);
 });
 
+test('app config (w10758): ciQueueScale is "off", "poll-only" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciQueueScale'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciQueueScale'));
+  assert.throws(() => normalizeSetting('ciQueueScale', 'yes'), /"poll-only"/);
+  setAppConfig(file, cfg, 'ciQueueScale', 'poll-only');
+  assert.equal(cfg.ciQueueScale, 'poll-only');
+  setAppConfig(file, cfg, 'ciQueueScale', 'off');
+  assert.equal(cfg.ciQueueScale, 'off');
+  setAppConfig(file, cfg, 'ciQueueScale', null);
+  assert.equal(cfg.ciQueueScale, undefined);
+});
+
 test('app config (w10758): ciDeathSpiralAlert is "off" or "on", owner-only, live; null puts back the default ("on")', (t) => {
   const { file, cfg } = setup(t);
   assert.ok(SETTABLE_KEYS.includes('ciDeathSpiralAlert'));

@@ -183,3 +183,20 @@ test('w7745: the heal raises slot repos to all in the file\'s portal section on 
   }
   assert.equal(healPortalToStandard('darwin', {}, { heal: false }).raised.length, 0, 'machineStandard warn changes nothing');
 });
+
+test('w10363: every install and update raises the disk check of ffu-slot take to on, and a flag that lowers it lasts', () => {
+  assert.equal(FLAG_DEFAULTS.ffuTakeAdmissionMode, '"on"');
+  for (const os of ['win32', 'darwin', 'linux'] as const) {
+    for (const daemon of [{}, { ffuTakeAdmissionMode: 'warn' }, { ffuTakeAdmissionMode: 'off' }]) {
+      assert.equal(healToStandard(os, daemon, { heal: true, worktrees: 0 }).daemon.ffuTakeAdmissionMode, 'on', `${os} ${JSON.stringify(daemon)}`);
+    }
+  }
+  // These switches' flags are not named as their daemon.json keys.
+  const flags = { ffuTakeAdmissionMode: 'ffuTakeAdmission', ffuTakeSweepMode: 'ffuTakeSweep', ffuFirstSweepMode: 'ffuFirstSweep', deadSlotCacheMode: 'deadSlotCache', runnerTargetMode: 'runnerTargetCap' };
+  for (const [key, flag] of Object.entries(flags)) {
+    assert.deepEqual(healKeep({}, { [flag]: 'warn' }), [key], `${flag} warn is kept`);
+    const lowered = withKeep({ [key]: 'warn' }, [key]);
+    assert.equal(healToStandard('linux', lowered, { heal: true, worktrees: 0 }).daemon[key], 'warn', `a later update leaves ${key}`);
+    assert.deepEqual(healKeep(lowered, { [flag]: 'on' }), [], `${flag} on gives it back to the heal`);
+  }
+});

@@ -8789,7 +8789,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const pr = prHeads?.get(ref);
     const notOwn = mergeOwnerProblem(ref, pr, this.mergeOwnerOf(w, sessionId));
     if (notOwn) throw new Error(mergeOwnerRefusal(ref, notOwn));
-    gates[0].mergeOnGreen = { head: head!.trim().toLowerCase(), report: text.slice(0, MERGE_ON_GREEN_REPORT_CHARS), session: sessionId, headRef: pr!.headRef! };
+    gates[0].mergeOnGreen = {
+      head: head!.trim().toLowerCase(),
+      report: text.slice(0, MERGE_ON_GREEN_REPORT_CHARS),
+      session: sessionId,
+      headRef: pr!.headRef!,
+      ...(kept?.rechecks ? { rechecks: kept.rechecks } : {}),
+    };
     w.keptMergeReport = undefined;
     this.stamp(w, `${MERGE_ON_GREEN_MARK}: worker ${sessionId} ${kept ? `re-armed with the report kept from the refused merge at ${kept.head.slice(0, 12)} (w3906)` : 'left its after-merge report'} (${clip(firstLine(text), 160)}); FF Factory merges ${gates[0].ref} on green at ${head!.trim().slice(0, 12)}`);
     return { merge: true, ...(kept ? { rearmed: true as const } : {}) };
@@ -8961,7 +8967,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const w = this.store.work.get(id);
     const m = gate.mergeOnGreen;
     if (!w || !m || !gate.ref) return;
-    w.keptMergeReport = { ref: gate.ref, head: m.head, report: m.report, session: m.session, at: this.now().toISOString() };
+    w.keptMergeReport = {
+      ref: gate.ref,
+      head: m.head,
+      report: m.report,
+      session: m.session,
+      at: this.now().toISOString(),
+      ...(m.rechecks ? { rechecks: m.rechecks } : {}),
+    };
     this.stamp(w, `${MERGE_ON_GREEN_MARK}: GitHub refused the merge of ${gate.ref} at ${m.head.slice(0, 12)} on green CI as not mergeable (${clip(said, 200)}); worker ${m.session}'s report is kept, and re-arms when it blocks on ${gate.ref} again (w3906)`);
     this.store.putWork(w);
   }
@@ -12658,20 +12671,31 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         return;
       }
       const sendPing = (forUsable: WorkItem[]) => {
-        if (!forUsable.length) return;
+        // w10753: re-check live state before sending; requests can stop waiting for capacity during live auto-dispatch awaits.
+        const liveUsable = forUsable
+          .map((w) => this.store.work.get(w.id))
+          .filter((w): w is WorkItem => !!w && waitsForRoom(w));
+        if (!liveUsable.length) return;
         this.capacityWakes.push(now);
-        console.log(`ledger: capacity ping: ${events.map((e) => e.what).join('; ')}; fitting ${forUsable.map((w) => w.id).join(', ')}`);
+        console.log(`ledger: capacity ping: ${events.map((e) => e.what).join('; ')}; fitting ${liveUsable.map((w) => w.id).join(', ')}`);
         const old = (e: { what: string; at: number }) => `${e.what}, ${Math.max(0, Math.round((now - e.at) / 60_000))} min ago`;
-        const line = (w: WorkItem) => `${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}${roomNeeds(w)?.length ? `; needs ${roomNeeds(w)!.join(' or ')}` : ''}${needsOf(w) === 'agent' ? '; needs only an agent slot' : ''}${startedPinned(w) ? '; started, runs only there' : ''}${w.status !== 'queued' ? `; a leg, its own worker elsewhere: ${clip(w.legs!.map((l) => l.what).join('; '), 120)}` : ''}${w.pair ? `; ${pairText(w.pair)}: start its legs together, e.g. on ${pairRoom(w, fit(w).ids, facts.fit).pick?.join(' + ')} (start_agent with pair_sandboxes)${w.pair.warm ? `; ${warmText(w.pair.warm)}` : ''}` : ''})`;
+        const line = (w: WorkItem) => {
+          const rn = roomNeeds(w);
+          const legText = w.status !== 'queued' && w.legs?.length ? `; a leg, its own worker elsewhere: ${clip(w.legs.map((l) => l.what).join('; '), 120)}` : '';
+          return `${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}${rn?.length ? `; needs ${rn.join(' or ')}` : ''}${needsOf(w) === 'agent' ? '; needs only an agent slot' : ''}${startedPinned(w) ? '; started, runs only there' : ''}${legText}${w.pair ? `; ${pairText(w.pair)}: start its legs together, e.g. on ${pairRoom(w, fit(w).ids, facts.fit).pick?.join(' + ')} (start_agent with pair_sandboxes)${w.pair.warm ? `; ${warmText(w.pair.warm)}` : ''}` : ''})`;
+        };
         const room = [facts.game.length ? `game work: ${facts.game.join(', ')}` : '', facts.agent.length ? `agent-slot work: ${facts.agent.join(', ')}` : '', facts.held.length ? heldText(facts.held) : '', ...(facts.reserved ?? []).map((r) => `${r.id} has room for ${minPriorityText(r.min)} (placement.minPriority)`)].filter(Boolean).join('; ');
-        const rest = queued.filter((w) => !forUsable.includes(w));
+        const usableIds = new Set(liveUsable.map((w) => w.id));
+        const rest = queued
+          .map((w) => this.store.work.get(w.id))
+          .filter((w): w is WorkItem => !!w && waitsForRoom(w) && !usableIds.has(w.id));
         // w1944: why the room now is no room for one, when that is it ("w1941: m5 is a Mac, which refuses ...").
         const restLine = (w: WorkItem) => {
           const { unfit: u, short } = fit(w);
           const why = [...(short ? [short] : []), ...u.map((x) => x.why)];
           return why.length ? `${w.id} (${why.join('; ')})` : w.id;
         };
-        this.toDispatcher(`[ledger] Capacity may have freed (${events.map(old).join('; ')}). Room now: ${room}. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: ${forUsable.map(line).join('; ')}.${rest.length ? ` Queued with no room for them now: ${rest.map(restLine).join(', ')}.` : ''} Start what fits now (start_agent into a FREE sandbox: list_sandboxes marks them, and check the sandbox is still free); leave queued only what no computer with room can take, and block what waits on something else. A computer's room goes to started work that runs only there before general work of its priority or lower (w2049); higher work that fits another computer with room starts there.`);
+        this.toDispatcher(`[ledger] Capacity may have freed (${events.map(old).join('; ')}). Room now: ${room}. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: ${liveUsable.map(line).join('; ')}.${rest.length ? ` Queued with no room for them now: ${rest.map(restLine).join(', ')}.` : ''} Start what fits now (start_agent into a FREE sandbox: list_sandboxes marks them, and check the sandbox is still free); leave queued only what no computer with room can take, and block what waits on something else. A computer's room goes to started work that runs only there before general work of its priority or lower (w2049); higher work that fits another computer with room starts there.`);
       };
       const adMode = autoDispatchMode(this.d.cfg.orchestrator.autoDispatch);
       const runAd = this.d.autoAssessAndRun;
@@ -12686,17 +12710,26 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       }
       // live mode: try each fitting queued request in strict capacityOrder; only wake the dispatcher for any left unhandled.
       void (async () => {
-        const remaining: WorkItem[] = [];
-        for (const w of usable) {
-          try {
-            const res = await runAd(w, 'capacity_freed');
-            if (res !== 'handled') remaining.push(w);
-          } catch (e) {
-            console.warn(`[auto-dispatch] live capacity assess error on ${w.id}: ${(e as Error).message}`);
-            remaining.push(w);
+        try {
+          const remaining: WorkItem[] = [];
+          for (const w of usable) {
+            const current = this.store.work.get(w.id);
+            if (!current || !waitsForRoom(current)) continue;
+            try {
+              const res = await runAd(current, 'capacity_freed');
+              if (res !== 'handled') remaining.push(current);
+            } catch (e) {
+              console.warn(`[auto-dispatch] live capacity assess error on ${w.id}: ${(e as Error).message}`);
+              remaining.push(current);
+            }
           }
+          const stillWaiting = remaining
+            .map((w) => this.store.work.get(w.id))
+            .filter((w): w is WorkItem => !!w && waitsForRoom(w));
+          sendPing(stillWaiting);
+        } catch (e) {
+          console.warn(`[auto-dispatch] live capacity ping error: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
         }
-        sendPing(remaining);
       })();
     };
     // w1944: the quiet spell, but never past CAPACITY.maxQuietMs after the first event, so a busy fleet still gets its ping.

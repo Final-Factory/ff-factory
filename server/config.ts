@@ -419,6 +419,13 @@ export interface Config {
    */
   ciQueueConflicts?: 'off' | 'early' | 'on';
   /**
+   * w10758 (server/ciQueue.ts, server/ciQueueWatch.ts, server/blockerWatch.ts): anti-death-spiral backlog scaling:
+   * "on" (unset) skips polling held-back PRs in BlockerWatch (O(1) API), merges active PRs immediately on green,
+   * prioritizes queued rechecks over fresh normal PRs, and backfills admission conflicts;
+   * "poll-only" skips held-back polling only; "off" disables all w10758 behaviour at once. Read live.
+   */
+  ciQueueScale?: 'off' | 'poll-only' | 'on';
+  /**
    * w10758 (server/ciMetricsDaily.ts): alert lothsahn's FF Factory chat when gates per merged PR rises while the FFU
    * PR backlog grows ("on" unset = enabled; "off" = disabled at once). Read live.
    */

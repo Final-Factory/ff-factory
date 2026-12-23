@@ -54,7 +54,7 @@ import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { NOT_FROM_HUB, cellRefusalNote } from '../../server/machineProtocol.ts';
 import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
-import { HEAL, healKeep, healPortalToStandard, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
+import { HEAL, healFlag, healKeep, healPortalToStandard, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
 import { mainCloneWorktrees } from '../../machine/storeLock.ts';
 import type { MachinePlatform } from '../../shared/types.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
@@ -3064,7 +3064,7 @@ export interface UpdateFlags {
   ffuFirstSweep?: 'off' | 'warn' | 'on';
   /** w8623: daemon.json `deadSlotCacheMode` (w8594, the slot caches' removal of a dead slot cache), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start. */
   deadSlotCache?: 'off' | 'warn' | 'on';
-  /** w8726: daemon.json `ffuTakeAdmissionMode` (ffu-slot take's admission by projected disk need, every OS): off, warn or on; the default is warn, which only logs "would wait"; on makes a take wait (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. */
+  /** w8726: daemon.json `ffuTakeAdmissionMode` (ffu-slot take's admission by projected disk need, every OS): off, warn or on; the default is on (w10363); warn only logs "would wait"; on makes a take wait (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. */
   ffuTakeAdmission?: 'off' | 'warn' | 'on';
   /** w8741: daemon.json `runnerTargetMode` (w6291, rule ffu-runner-target: an idle FFU CI runner's cargo target, its stale units then the 24 GB cap), every OS: off (the daemon's default), warn (lists what on would take, ffu-runner-sweep-warn.json counts misses) or on, which deletes. Takes effect at the daemon's next start. */
   runnerTargetCap?: 'off' | 'warn' | 'on';
@@ -3491,7 +3491,7 @@ export function applyWorkerPrefFence(config: Record<string, unknown>, setting: b
 
 /** The switches this run's own flags set among the ones the heal raises: left to the flags (an update's flag wins). */
 export function healExplicit(f: object): string[] {
-  return Object.keys(HEAL).filter((k) => (f as Record<string, unknown>)[k] !== undefined);
+  return Object.keys(HEAL).filter((k) => healFlag(f, k) !== undefined);
 }
 
 /** What an install or update says about the heal (w7745). Exported for tests. */
@@ -3535,8 +3535,8 @@ export function applySlotClaudeHome(config: Record<string, unknown>, setting: 'o
 
 /**
  * daemon.json with the delete rules' switches set (w8623: ffuTakeSweepMode, ffuFirstSweepMode, deadSlotCacheMode; w8726: ffuTakeAdmissionMode; w8741: runnerTargetMode), every
- * platform; one named stays as daemon.json has it otherwise. None is a HEAL key (shared/machineStandard.ts), so no
- * machineStandardKeep entry is made: the heal never raises them. Exported for tests.
+ * platform; one named stays as daemon.json has it otherwise. All are HEAL keys (shared/machineStandard.ts), so a
+ * flag that lowers one is kept in machineStandardKeep (healKeep), and later updates leave it there. Exported for tests.
  */
 export function applySweepModes(config: Record<string, unknown>, f: Pick<UpdateFlags, 'ffuTakeSweep' | 'ffuFirstSweep' | 'deadSlotCache' | 'ffuTakeAdmission' | 'runnerTargetCap'>): Record<string, unknown> {
   return {
@@ -5697,7 +5697,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              if it has none)
             [--ffu-take-admission off|warn|on] (w8726, every OS: daemon.json ffuTakeAdmissionMode, ffu-slot take's admission by projected
              disk need; warn only logs "would wait", on makes a take wait (exit 4) when the disk cannot hold the slot's cold build, off
-             is the way back; takes effect at the daemon's next start; default: as daemon.json has it, warn if it has none)
+             is the way back; takes effect at the daemon's next start; default: as daemon.json has it, on if it has none)
             [--runner-target-cap off|warn|on] (w8741, every OS: daemon.json runnerTargetMode (w6291, an idle FFU CI runner's cargo
              target: stale units, then the 24 GB cap); warn only logs what would go, on deletes, off is the way back; takes effect at
              the daemon's next start; default: as daemon.json has it, off if it has none)

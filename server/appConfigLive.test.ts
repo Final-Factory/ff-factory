@@ -58,6 +58,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   lostCheckIns: 'warn',
   lightSweepLeft: 'off',
   ciQueueConflicts: 'off',
+  ciQueueScale: 'off',
   ciDeathSpiralAlert: 'off',
   lightFolderCap: { machines: { lothdesktop: 20 } },
   privacyGuards: false,

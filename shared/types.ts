@@ -3046,7 +3046,7 @@ export interface WorkItem {
    * pull request with no merge_on_green re-arms the merge with this report (Orchestrators.mergeOnGreenAsk). Ffu #588, #593 (three
    * times) and #606 lost their reports so on 2026-11-09. `head`: the commit GitHub refused.
    */
-  keptMergeReport?: { ref: string; head: string; report: string; session: string; at: string };
+  keptMergeReport?: { ref: string; head: string; report: string; session: string; at: string; rechecks?: number };
   /**
    * w1094: the workers its gates' clearing resumed, until each is seen to take the message (it shows in its transcript).
    * The blocker watch's sweep resumes again, loudly, one that has nothing pending for it 5 minutes later (no check-in
@@ -3666,12 +3666,14 @@ export interface CiQueueState {
   cancelled?: CiQueueCancel[];
   /** w10518: since when, without a break, a frantic run or a trunk fix has waited for a runner (ISO); absent when none does. */
   franticSince?: string;
+  /** w10758: since when, without a break, a queued recheck has held fresh non-frantic runs out of GitHub's queue (ISO). */
+  recheckSince?: string;
   /** The last look that read the runners and runs (fail open: past QUEUE_STALE_MS a held-back wait wakes as before). */
   lookedAt?: string;
   /** w10750: last trunk tip SHA observed by the queue, for early conflict re-checks after merges. */
   lastTrunkTip?: string;
   /** Counts, for its record and the report. */
-  counts?: { deferred: number; admitted: number; merged: number; conflicts: number; earlyConflicts?: number; conflictPassovers?: number };
+  counts?: { deferred: number; admitted: number; merged: number; conflicts: number; earlyConflicts?: number; conflictPassovers?: number; conflictBackfills?: number };
 }
 
 /** w9701 / w10234: a trunk break (build error or broken test), as read from gate logs or test history (server/trunkHold.ts). */
