@@ -3264,22 +3264,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w1749: the orchestrators' compactions the last server owed (cut off by its stop, or a retry it had timed) run now.
     const owed = this.autoCompact.boot();
     if (owed) console.log(`auto-compact: ${owed} compaction(s) owed across the restart`);
-    // The orchestration worker is never resumed by itself after a restart: the person whose job it was hears it.
+    // w10644: if a portal restart cut off the ops worker mid-turn, OpsWorker.start() automatically recovers it
+    // (delivering a preserved result if one was produced, else waiting for the old process to exit and retrying cleanly).
     // w8913 (docs/multi-project.md §4.8): a project's cell runs neither; they are the host's.
+    const opsCut = cutOff.find((i) => i.id === OPS_ID);
     if (!this.cfg.cellMode) {
-      this.ops.start();
+      this.ops.start(undefined, { cutOff: opsCut, skipRecovery: dryRun() });
       this.rollout.start();
     }
-    const opsCut = cutOff.find((i) => i.id === OPS_ID);
-    const opsBy = opsCut?.lastRequestedBy ?? opsCut?.requestedBy;
-    if (opsBy) setTimeout(() => {
-      if (this.closed) return;
-      try {
-        this.sessions.send(this.orchestrators.personalFor(opsBy).info.id, `[ops worker] The portal restarted while the orchestration worker (${OPS_ID}) was mid-turn; that turn was cut off and it was not resumed. Read its transcript (agent_transcript ${OPS_ID}) and message it with ops_worker to carry on.`, 'system', undefined, { requestedBy: opsBy });
-      } catch (e) {
-        console.warn('ops-worker: could not tell the orchestrator about the restart:', (e as Error).message);
-      }
-    }, 5000).unref?.();
     this.standing.boot();
     this.orchestrators.boot();
     void this.refreshRecentCommits();
