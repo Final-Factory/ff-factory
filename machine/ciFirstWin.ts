@@ -33,7 +33,7 @@ import { daemonStateFile, readDaemonState, removeDaemonState, writeDaemonState }
 import type { RunnerCensus } from './benchRunners.ts';
 import type { Proc } from './unity.ts';
 import { sameRoot as sameRootOn } from './leftovers.ts';
-import { MAX_THROTTLE_PROCS, type ProcessThrottleEvent, type ProcessThrottleProc } from '../shared/processThrottle.ts';
+import { throttleProcs, type ProcessThrottleEvent, type ProcessThrottleProc } from '../shared/processThrottle.ts';
 
 export interface WinCiFirstSettings {
   /** The os.setPriority value agents' processes go to (os.constants.priority: BELOW_NORMAL 10, LOW 19 is the idle class). */
@@ -42,6 +42,11 @@ export interface WinCiFirstSettings {
   warnCores: number;
   /** ...at most once per this many ms (a job start or end is always logged). */
   warnEveryMs: number;
+  /**
+   * w10355: the cores the agents' live FFU processes (isLiveFfu) may use together at their own priority beside a CI job.
+   * Over it, the heaviest go to `priority` until the rest fit, servers last, so the jobs keep their share.
+   */
+  liveCores: number;
 }
 
 // BelowNormal, not Idle (w9269): machine/runnerPriority.ts (w6163) raises LothDesktop's CI runners to Normal, so
@@ -51,6 +56,7 @@ export const LOTHDESKTOP_CI_FIRST: WinCiFirstSettings = {
   priority: os.constants.priority.PRIORITY_BELOW_NORMAL,
   warnCores: 4,
   warnEveryMs: 5 * 60_000,
+  liveCores: 6, // of 16 threads (w10355)
 };
 
 /** The Windows machines whose CI jobs go ahead of FF Factory's agents, by machine id. */
@@ -296,6 +302,46 @@ const imageOf = (p: WinProc | undefined) => p?.name || (p?.cmd ?? '?').trim().re
  * their own priority, as Unity editors do.
  */
 export const isGamePlayer = (p: WinProc | undefined) => !!p && /^finalfactory(\.exe)?$/i.test(imageOf(p));
+/** The arguments of a process's command line, its executable left out. */
+const argsOf = (p: WinProc) =>
+  p.cmd
+    .trim()
+    .replace(/^("[^"]*"|\S+)\s*/, '')
+    .split(/\s+/)
+    .filter(Boolean);
+/** w10355: an FFU sector or world server (`ffu-server`, its variants such as ffu-server-fi, or `ffu --server`). */
+export const isFfuServer = (p: WinProc | undefined) =>
+  !!p && (/^ffu-server(-\w+)?(\.exe)?$/i.test(imageOf(p)) || (/^ffu(\.exe)?$/i.test(imageOf(p)) && argsOf(p)[0] === '--server'));
+/**
+ * w10355: an FFU process that keeps real time: a server, the bot fleet (`ffu-bots`), or `ffu` as a window or a connected
+ * client. Below Normal beside a CI job on a full machine a server stalls for seconds (w10166: 4.4 s; w10167's soak ran at
+ * 0.17 of its 20 ticks a second), so these keep their priority as game players do, up to `liveCores`. An offline render
+ * (`--still`, `--clip`, `--offscreen` with no `--connect` or `--gateway`), `ffu --headless` and `ffu --audio` keep no
+ * real time and stay tools.
+ */
+export const isLiveFfu = (p: WinProc | undefined): boolean => {
+  if (!p) return false;
+  if (isFfuServer(p) || /^ffu-bots(-\w+)?(\.exe)?$/i.test(imageOf(p))) return true;
+  if (!/^ffu(\.exe)?$/i.test(imageOf(p)) || !p.cmd.trim()) return false;
+  const args = argsOf(p);
+  if (args[0] === '--headless' || args[0] === '--audio') return false;
+  const has = (...names: string[]) => args.some((a) => names.includes(a.split('=')[0]));
+  return has('--connect', '--gateway') || !has('--still', '--clip', '--offscreen');
+};
+/** A cargo test binary (target/<...>/deps/<name>-<16 hex>): the FFU processes it starts are its tests', and stay tools. */
+const isCargoTest = (p: WinProc | undefined) => !!p && /^("[^"]*|\S*)[\\/]deps[\\/][\w-]+-[0-9a-f]{16}(\.exe)?("|\s|$)/i.test(p.cmd.trim());
+/** `p` or a process above it is a cargo test binary, by parent pids (a parent started after its child is another process's pid). */
+const underCargoTest = (p: WinProc | undefined, procOf: Map<number, WinProc>, started: Map<number, number>): boolean => {
+  for (let x = p, i = 0; x && i < 64; i++) {
+    if (isCargoTest(x)) return true;
+    const [up, own] = [started.get(x.ppid), started.get(x.pid)];
+    if (up !== undefined && own !== undefined && up > own + 1_000) return false;
+    x = procOf.get(x.ppid);
+  }
+  return false;
+};
+/** w10355: live FFU CPU is judged over at least this long, so a start's burst (loading a world) lowers nothing. */
+export const LIVE_WINDOW_MS = 30_000;
 /** A process listing can be this old when it is answered (machine/sandboxes.ts realPoolDeps caches it for 5 s). */
 export const LIST_MAX_AGE_MS = 5_000;
 /** A raise that fails is tried again this many ticks, then dropped from the record with a line in the log. */
@@ -329,6 +375,12 @@ export class WinCiFirst {
   private orphansSaid = new Set<string>();
   /** w6596: the game players (pid@start) already named in the log, so each is named once. */
   private playersSaid = new Set<string>();
+  /** w10355: live FFU processes' CPU (pid@start -> ms) at the start of the window liveCores is judged over. */
+  private live?: { at: number; cpu: Map<string, number> };
+  /** w10355: live FFU processes over liveCores: tools until no CI job runs, so none goes up and down. */
+  private overLive = new Set<string>();
+  /** w10355: live FFU processes sawNewLive has seen, pid -> when first (undefined once a tick was asked for it). */
+  private liveSeen = new Map<number, number | undefined>();
 
   constructor(d: WinCiFirstDeps) {
     this.d = d;
@@ -378,6 +430,72 @@ export class WinCiFirst {
     } finally {
       this.ticking = false;
     }
+  }
+
+  /**
+   * w10355: an FFU server started from a lowered shell inherits its class, and the next minute's tick is long in a
+   * playtest. True once for each live FFU process that appeared beside a CI job, when it is old enough for a tick to act
+   * on (step's cutoff). Asked every 5 s (machine/daemon.ts); reads only the process listing, and only while a job runs.
+   */
+  async sawNewLive(): Promise<boolean> {
+    if (!this.d.settings || this.mode !== 'enforce' || !this.jobKey) {
+      this.liveSeen.clear();
+      return false;
+    }
+    let procs: WinProc[];
+    try {
+      procs = await this.d.procs();
+    } catch {
+      return false; // the tick says it
+    }
+    const now = this.d.now();
+    const procOf = new Map(procs.map((p) => [p.pid, p]));
+    // a test's servers come and go: they stay tools, so they ask for no tick
+    const live = new Set(procs.filter((p) => isLiveFfu(p) && !underCargoTest(p, procOf, new Map())).map((p) => p.pid));
+    for (const pid of [...this.liveSeen.keys()]) if (!live.has(pid)) this.liveSeen.delete(pid);
+    let due = false;
+    for (const pid of live) {
+      if (!this.liveSeen.has(pid)) this.liveSeen.set(pid, now);
+      const at = this.liveSeen.get(pid);
+      if (at === undefined || now - at <= (this.d.listMaxAgeMs ?? LIST_MAX_AGE_MS) + 1_000) continue;
+      this.liveSeen.set(pid, undefined);
+      due = true;
+    }
+    return due;
+  }
+
+  /**
+   * w10355: of these live FFU processes, the ones over liveCores, by the CPU each used since the last window's start:
+   * the heaviest first, servers after everything else (a stalled server stalls every player), until the rest fit.
+   */
+  private judgeLive(s: WinCiFirstSettings, live: { k: string; pid: number; cpuMs?: number; server: boolean }[], now: number): void {
+    const cpu = () => new Map(live.flatMap((l) => (l.cpuMs === undefined ? [] : [[l.k, l.cpuMs] as const])));
+    if (!this.live) {
+      this.live = { at: now, cpu: cpu() };
+      return;
+    }
+    const ms = now - this.live.at;
+    if (ms < LIVE_WINDOW_MS) return;
+    const was = this.live.cpu;
+    // one that was not there at the window's start is judged in the next window (its load is no steady use)
+    const used = live
+      .filter((l) => !this.overLive.has(l.k) && l.cpuMs !== undefined && was.has(l.k))
+      .map((l) => ({ ...l, cores: Math.max(0, l.cpuMs! - was.get(l.k)!) / ms }))
+      .sort((a, b) => Number(a.server) - Number(b.server) || b.cores - a.cores);
+    this.live = { at: now, cpu: cpu() };
+    let sum = used.reduce((a, u) => a + u.cores, 0);
+    const total = sum;
+    const over: string[] = [];
+    for (const u of used) {
+      if (sum <= s.liveCores) break;
+      this.overLive.add(u.k);
+      over.push(`${u.pid} (${u.cores.toFixed(1)} cores)`);
+      sum -= u.cores;
+    }
+    if (over.length)
+      this.d.log(
+        `ci first: the agents' live FFU processes used ${total.toFixed(1)} cores beside the CI job(s), over their ${s.liveCores}: ${over.length} go below the jobs until no CI job runs (w10355): ${over.slice(0, 8).join(', ')}${over.length > 8 ? ', ...' : ''}`,
+      );
   }
 
   private save(): boolean {
@@ -482,21 +600,23 @@ export class WinCiFirst {
     const keep: Lowered = {};
     const hostSession = new Map(this.d.hosts().map((h) => [h.pid, h.session]));
     const raisedBySession = new Map<string, ProcessThrottleProc[]>();
-    const noteRaised = (session: string | undefined, pid: number, img?: string) => {
+    const loweredAt = new Map<string, number>(); // session -> when the first of what is raised now was lowered
+    const noteRaised = (session: string | undefined, pid: number, img?: string, at?: number) => {
       if (!session) return;
       const list = raisedBySession.get(session) ?? [];
-      if (list.length < MAX_THROTTLE_PROCS) list.push({ pid, image: img || imageOf(procOf.get(pid)) });
+      list.push({ pid, image: img || imageOf(procOf.get(pid)) });
       raisedBySession.set(session, list);
+      if (at !== undefined) loweredAt.set(session, Math.min(at, loweredAt.get(session) ?? at));
     };
     // true: raised or nothing to raise; false: setPriority failed
     // w9269: raise anything at or below s.priority (so processes lowered to Idle before the switch to BelowNormal are also raised back)
-    const up = (pid: number, to: number, session?: string, img?: string): boolean => {
+    const up = (pid: number, to: number, session?: string, img?: string, at?: number): boolean => {
       done.add(pid);
       const cur = this.d.priorityOf(pid);
       if (cur === undefined || cur < s.priority || cur <= to) return true;
       if (this.d.setPriority!(pid, to)) {
         n++;
-        noteRaised(session, pid, img);
+        noteRaised(session, pid, img, at);
         return true;
       }
       failed++;
@@ -519,7 +639,7 @@ export class WinCiFirst {
       let failedHere = false;
       if (same) {
         alive++;
-        if (r.raisedAt === undefined && !done.has(r.pid) && !up(r.pid, r.prev, sess, r.image)) {
+        if (r.raisedAt === undefined && !done.has(r.pid) && !up(r.pid, r.prev, sess, r.image, r.at)) {
           failedHere = true;
           const tries = (this.raiseFails.get(r.k) ?? 0) + 1;
           this.raiseFails.set(r.k, tries);
@@ -560,7 +680,8 @@ export class WinCiFirst {
     if (this.d.onEvent) {
       const at = new Date(raisedAt).toISOString();
       for (const [session, list] of raisedBySession) {
-        this.d.onEvent({ at, source: 'ci_first', action: 'raised', session, procs: list, why });
+        const from = loweredAt.get(session);
+        this.d.onEvent({ at, source: 'ci_first', action: 'raised', session, ...throttleProcs(list), ...(from !== undefined ? { ms: Math.max(0, raisedAt - from) } : {}), why });
       }
     }
     return n;
@@ -716,6 +837,8 @@ export class WinCiFirst {
     const changed = key !== this.jobKey;
     if (!census.workers.length) {
       if (changed) this.d.log('ci first: no CI job running now');
+      this.live = undefined;
+      this.overLive.clear();
       this.jobKey = key;
       this.last = undefined;
       return { jobs: 0, above: 0, raised };
@@ -791,11 +914,12 @@ export class WinCiFirst {
     // w6596: a game player, or a process below one, is no tool: it keeps its own priority, as a Unity editor does (at Idle
     // beside a job a player's main loop starves and its HangWatchdog says HANG). The walk up goes only to a parent that
     // started no later than its child (w6600 review: a parent's pid reused by a player must not make a tool a player's).
+    // w10355: an FFU process that keeps real time is one too, unless a cargo test started it.
     const playerOf = (pid: number): number | undefined => {
       const seen = new Set<number>();
       for (let x: number | undefined = pid; x !== undefined && procOf.has(x) && !seen.has(x); ) {
         seen.add(x);
-        if (isGamePlayer(procOf.get(x))) return x;
+        if (isGamePlayer(procOf.get(x)) || (isLiveFfu(procOf.get(x)) && !underCargoTest(procOf.get(x), procOf, started))) return x;
         const pp: number = procOf.get(x)!.ppid;
         const ps = started.get(pp);
         const st = started.get(x);
@@ -810,6 +934,20 @@ export class WinCiFirst {
         if (playerOf(pid) === undefined) continue;
         kept.set(pid, host);
         m.delete(pid);
+      }
+    const liveFfu = [...kept.keys()].flatMap((pid) => {
+      const f = byPid.get(pid);
+      const p = procOf.get(pid);
+      return f?.startedAt !== undefined && isLiveFfu(p) ? [{ k: keyOf(f), pid, cpuMs: f.cpuMs, server: isFfuServer(p) }] : [];
+    });
+    if (enforcing && !held) this.judgeLive(s, liveFfu, now);
+    else this.live = undefined; // a turn's window says nothing of the time beside a job
+    const liveKeyNow = new Set(liveFfu.map((l) => l.k));
+    for (const k of [...this.overLive]) if (!liveKeyNow.has(k)) this.overLive.delete(k);
+    for (const l of liveFfu)
+      if (this.overLive.has(l.k)) {
+        tools.set(l.pid, kept.get(l.pid)!);
+        kept.delete(l.pid);
       }
     const orphanAbove = [...orphaned.keys()].filter((pid) => {
       const p = this.d.priorityOf(pid);
@@ -879,16 +1017,19 @@ export class WinCiFirst {
     // parent's Idle or BelowNormal) to Normal. Only the player itself; the record entry goes once it is raised.
     const normal = os.constants.priority.PRIORITY_NORMAL;
     const raisedPlayers: string[] = [];
+    const raisedLive = new Map<string, ProcessThrottleProc[]>(); // by session, for its worker's notice (w10355)
     if (lowering && !unwritten) {
       let recChanged = false;
       for (const pid of kept.keys()) {
         const f = byPid.get(pid);
-        if (!isGamePlayer(procOf.get(pid)) || f?.startedAt === undefined || f.startedAt > cutoff) continue;
+        if (!(isGamePlayer(procOf.get(pid)) || isLiveFfu(procOf.get(pid))) || f?.startedAt === undefined || f.startedAt > cutoff) continue;
         const p = this.d.priorityOf(pid);
         if (p === undefined || p <= normal) continue;
         const k = keyOf(f);
         const to = this.lowered[k]?.prev ?? normal;
         if (p <= to || !this.d.setPriority!(pid, to)) continue;
+        const sess = sessionOf.get(kept.get(pid)!);
+        if (sess) raisedLive.set(sess, [...(raisedLive.get(sess) ?? []), { pid, image: imageOf(procOf.get(pid)) }]);
         raisedPlayers.push(`${pid} ${imageOf(procOf.get(pid))} ${priorityName(p)} to ${priorityName(to)}${this.lowered[k] ? ' (lowered here before)' : ' (inherited)'}`);
         if (this.lowered[k]) {
           delete this.lowered[k];
@@ -896,6 +1037,8 @@ export class WinCiFirst {
         }
       }
       if (recChanged) this.save();
+      for (const [session, list] of raisedLive)
+        this.d.onEvent?.({ at: new Date(now).toISOString(), source: 'ci_first', action: 'raised', session, ...throttleProcs(list), priority: 'Normal', why: 'game processes keep Normal beside CI jobs' });
       if (raisedPlayers.length)
         this.d.log(`ci first: raised ${raisedPlayers.length} game player(s) beside the CI job(s), so their main loop is not starved (w6596): ${raisedPlayers.slice(0, 8).join(', ')}${raisedPlayers.length > 8 ? ', ...' : ''}`);
     }
@@ -907,19 +1050,19 @@ export class WinCiFirst {
         `ci first: lowered ${loweredNow.length} of the agents' tools' process(es) to ${priorityName(s.priority)} beside the CI job(s), so the jobs go first (w6110)${lowerFailed ? `; ${lowerFailed} could not be lowered` : ''}${names.length ? `: ${names.slice(0, 8).join(', ')}${names.length > 8 ? ', ...' : ''}` : ''}`,
       );
       if (this.d.onEvent && loweredNow.length) {
-        const bySession = new Map<string, ProcessThrottleProc[]>();
+        const why = (l: { k: string }) =>
+          this.overLive.has(l.k) ? `CI job(s) running, and live FFU processes used over ${s.liveCores} cores together` : 'CI job(s) running';
+        const groups = new Map<string, { session: string; why: string; list: ProcessThrottleProc[] }>();
         for (const l of loweredNow) {
-          const sess = sessionOf.get(l.host);
-          if (!sess) continue;
-          const list = bySession.get(sess) ?? [];
-          if (list.length < MAX_THROTTLE_PROCS) list.push({ pid: l.pid, image: imageOf(procOf.get(l.pid)) });
-          bySession.set(sess, list);
+          const session = sessionOf.get(l.host);
+          if (!session) continue;
+          const g = groups.get(`${session} ${why(l)}`) ?? { session, why: why(l), list: [] };
+          g.list.push({ pid: l.pid, image: imageOf(procOf.get(l.pid)) });
+          groups.set(`${session} ${why(l)}`, g);
         }
         const at = new Date(now).toISOString();
         const prio = priorityName(s.priority);
-        for (const [session, list] of bySession) {
-          this.d.onEvent({ at, source: 'ci_first', action: 'lowered', session, procs: list, priority: prio, why: 'CI job(s) running' });
-        }
+        for (const g of groups.values()) this.d.onEvent({ at, source: 'ci_first', action: 'lowered', session: g.session, ...throttleProcs(g.list), priority: prio, why: g.why });
       }
     }
     // An entry whose process had ended by the listing (not in it, nor running now) and left nothing it started (no listed

@@ -131,7 +131,7 @@ import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sceneArchiveBusyNow, sessionTempDir, sessionTempEnv, softFreeBytes, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
-import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuSlotBusyNow, ffuSlotLowModeLine, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuSlotLowModeLine, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
@@ -154,6 +154,7 @@ import { FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, las
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
+import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
 import { agentNodePathDir, pinnedPosixNode, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
 import { EVIDENCE_REFRESH_OP, evidenceRefreshRpcHandler, installPythonShim, repointPythonShims, trustedGh, useDaemonGh } from './evidenceGate.ts';
@@ -557,6 +558,8 @@ export interface DaemonConfig {
   runnerTargetMode?: 'off' | 'warn' | 'on';
   /** w9544: dead-leftover rules (ParrelSync clones, stray slot cargo targets, old cicd/builds): 'off', 'warn', or 'on'. */
   deadLeftoversMode?: 'off' | 'warn' | 'on';
+  /** w10356: unused nested targets of busy ffu slots on a low pass (server/installLeftovers.ts, ffuNestedTargetMode). */
+  ffuNestedTargetMode?: 'off' | 'warn' | 'on';
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -1106,6 +1109,8 @@ export class Daemon {
   private readonly shellGroupTracker = new ShellGroupTracker();
   /** Answers fenced workers' process reads (machine/procsBroker.ts, w5397); a real daemon on a Mac only. */
   private procsBroker?: ProcsBroker;
+  /** An uncached process list (`procs` may be 5 s old), for the check right before a busy slot's nested target goes (w10356). */
+  private freshProcs?: Daemon['procs'];
   /** Closes the other editors and players while another worker's timed run holds the bench lock (machine/benchTurn.ts, w1829). */
   readonly benchTurn: BenchTurn;
   /** Pauses this machine's idle CI runners and ends CI leftovers while a timed run holds the bench lock (w3112). */
@@ -1299,6 +1304,16 @@ export class Daemon {
       this.keepCheckoutPin(),
       this.sharedWrite(() => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX, checkoutPin: this.checkoutPinMode() }), ffuSlotOwnedPaths(this.cfg.root!))
     ),
+    log,
+  });
+  /** w10397: git's own maintenance of the slots' shared clone, daily, which the slots' git no longer runs under their lock. */
+  private readonly ffuUpkeep = new FfuRepoUpkeep({
+    root: () => this.cfg.root,
+    run: (repo) =>
+      this.sharedWrite(
+        () => new Promise<void>((resolve, reject) => gitExecFile(UPKEEP_GIT, { cwd: repo, timeout: UPKEEP_LIMIT_MS, windowsHide: true, maxBuffer: 1 << 20 }, (err, _out, e) => (err ? reject(new Error((e || err.message).trim().slice(0, 300))) : resolve()))),
+        ffuSlotOwnedPaths(this.cfg.root!),
+      ),
     log,
   });
   /** The machine's continuous clean-up (server/cleanup.ts), with the settings the portal sent. */
@@ -1618,6 +1633,7 @@ export class Daemon {
     const real = !makeSession && !poolDeps && !testRun;
     // w8946: machine-wide CI runner managers run ONLY in the parent daemon, never in a child daemon.
     const machineReal = real && !cfg.parentAdmission;
+    if (machineReal) this.freshProcs = () => realUnityDeps(platform).procs();
     if (machineReal && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
       this.runnerAdopter = new RunnerAdopt(realRunnerAdoptDeps({ machine: cfg.id, root: cfg.root, appDir: appDirOfConfig(cfg), procs: () => pd.procs(), freshProcs: () => realUnityDeps(platform).procs(), log: (line) => log(line) }));
     }
@@ -1813,6 +1829,7 @@ export class Daemon {
     log(ffuSlotLowModeLine(cfg));
     log(runnerTargetModeLine(cfg));
     log(deadLeftoversModeLine(cfg));
+    log(ffuNestedTargetModeLine(cfg)); // w10356
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
@@ -2823,7 +2840,7 @@ export class Daemon {
       const v = await volumeStat(this.sandboxRoot() ?? HOME).catch(() => undefined);
       return v && v.free < softFreeBytes(this.cleanupSettings.softFreeGB, v.total);
     };
-    return anyBusyNow(sceneArchiveBusyNow(short), runnerBusyNow(() => this.procs()), runnerTargetLinksNow(this.cfg.root), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard()));
+    return anyBusyNow(sceneArchiveBusyNow(short), runnerBusyNow(() => this.procs()), runnerTargetLinksNow(this.cfg.root), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
   }
 
   /** The released ffu slots' first step (w6044), its plan at `low` and its log line; `mid` names a step run apart from a pass. */
@@ -3871,6 +3888,9 @@ export class Daemon {
               if (held !== wasHeld) {
                 wasHeld = held;
                 tick();
+              } else if (!held) {
+                // w10355: an FFU server started beside a CI job is at its own priority within seconds
+                void this.winCiFirst.sawNewLive().then((due) => due && tick());
               }
             }),
             5_000,
@@ -4996,6 +5016,7 @@ export class Daemon {
     void readFfuSlotsReport({ root: this.cfg.root, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX, sizes: this.ffuSizes, log })
       .then(async (r) => {
         this.ffuReport = r;
+        void this.ffuUpkeep.look();
         // w6484: a stale slot is freed here (or, warn-only, said), not only by the next worker's take; then read again.
         if ((await this.ffuAutoSweep.onReport(r)).length && staleOutputSettings(this.cleanupSettings.staleOutput).ffuSlotSweep === 'on') this.ffuReportAt = 0;
       })

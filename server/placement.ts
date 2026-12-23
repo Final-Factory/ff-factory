@@ -417,6 +417,21 @@ export const memPct = (p: Pick<Computer, 'memUsedBytes' | 'memTotalBytes'>): num
 /** Effective total mid-turn agent cap (w9530): maxTotalAgents when light-agent headroom is active, else maxAgents. */
 export const effectiveAgentCap = (p: Pick<Computer, 'maxAgents' | 'maxTotalAgents'>): number => p.maxTotalAgents ?? p.maxAgents;
 
+/** CPU over the last minute, %, at which a computer counts as swamped once half its agents are mid-turn (w10397). */
+export const CPU_FULL_PCT = 95;
+
+/**
+ * w10397: why a computer is swamped, or undefined: its CPU has been at CPU_FULL_PCT or more over the last minute AND at least
+ * half its agent cap is mid-turn. More work there only slows what runs: on 2026-12-23 placement took lothdesktop from 6 to 21
+ * agents mid-turn in 40 minutes at 100% CPU, and its daemon stalled up to 25.7 s. CPU alone is no reason: one cargo build fills
+ * every core, and a computer with few agents still takes work then (w10073, lothsahn: speed is the measure).
+ */
+export function swampedWhy(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'maxTotalAgents'>): string | undefined {
+  const cap = effectiveAgentCap(p);
+  if (p.cpuPct === undefined || p.cpuPct < CPU_FULL_PCT || p.midTurn < Math.max(1, Math.ceil(cap / 2))) return undefined;
+  return `CPU ${p.cpuPct}% over the last minute with ${p.midTurn} of ${cap} agents mid-turn: new work waits until it eases (w10397)`;
+}
+
 export function busyReasons(p: Computer): string[] {
   const out: string[] = [];
   if (!p.online) out.push('offline');
@@ -429,6 +444,10 @@ export function busyReasons(p: Computer): string[] {
   const totalCap = effectiveAgentCap(p);
   if (gameMid >= p.maxAgents) out.push(`${gameMid} agents mid-turn of ${p.maxAgents}`);
   else if (p.midTurn >= totalCap) out.push(`${p.midTurn} agents mid-turn of ${totalCap}`);
+  else {
+    const swamped = swampedWhy(p);
+    if (swamped) out.push(swamped);
+  }
   const pct = memPct(p);
   if (pct !== undefined && pct >= RAM_BUSY_PCT) out.push(`RAM ${pct}% used`);
   else if (p.ciBusy && p.ciBusy > 0 && p.memTotalBytes && p.memUsedBytes !== undefined) {
@@ -471,6 +490,10 @@ export function agentBusyReasons(p: Computer): string[] {
   if (p.fenceFailed) out.push(`worker fence failed: ${p.fenceFailed}`);
   const cap = effectiveAgentCap(p);
   if (p.midTurn >= cap) out.push(`${p.midTurn} agents mid-turn of ${cap}`);
+  else {
+    const swamped = swampedWhy(p);
+    if (swamped) out.push(swamped);
+  }
   const pct = memPct(p);
   if (pct !== undefined && pct >= AGENT_RAM_CRITICAL_PCT) out.push(`RAM ${pct}% used`);
   else if (pct !== undefined && pct >= RAM_BUSY_PCT && p.maxTotalAgents && p.midTurn >= p.maxAgents) out.push(`RAM ${pct}% used (light-agent headroom paused above ${p.maxAgents} mid-turn)`);

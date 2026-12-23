@@ -140,6 +140,8 @@ export interface CleanupItem {
    * one item and one log line for thousands of files, each removed on its own, and one in use skipped alone.
    */
   members?: string[];
+  /** Those of `members` that are asked about again, each by itself, right before their rename (w10356: a busy slot's nested targets). */
+  recheck?: string[];
   /** An ffu-runner-work item: its runner's folder, so a job started since the plan is found again right before the rename (w5502). */
   runner?: string;
   /**
@@ -1650,7 +1652,7 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
       out.failed.push({ path: it.path, why: `kept: ${busy}` });
       continue;
     }
-    await removeRenamed(it, out, failedLeftovers);
+    await removeRenamed(it, out, failedLeftovers, busyNow);
   }
   failedLeftovers?.save();
   return out;
@@ -1671,7 +1673,7 @@ const atOrInside = (p: string, dir: string) => p === dir || p.startsWith(dir.end
  * flight waits for that one and counts nothing (neither removed nor failed); a removal of a folder that holds one in flight waits
  * for it first. The check and the claim are one synchronous step, so a third removal at the same moment sees the first.
  */
-export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache): Promise<boolean> {
+export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow): Promise<boolean> {
   const key = removalKey(it.path);
   for (const [k, p] of removing) {
     if (!atOrInside(key, k)) continue;
@@ -1681,7 +1683,7 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeft
   const below = [...removing].filter(([k]) => atOrInside(k, key)).map(([, p]) => p);
   const run = (async () => {
     await Promise.allSettled(below);
-    return removeRenamedNow(it, out, failedLeftovers);
+    return removeRenamedNow(it, out, failedLeftovers, busyNow);
   })();
   removing.set(key, run);
   try {
@@ -1691,8 +1693,13 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeft
   }
 }
 
-async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache): Promise<boolean> {
-  if (it.members) return removeMembers(it, out);
+type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
+/** An item inside a slot that is usually busy: the check before the size walk is too old by the rename, so it is asked again (w10356). */
+const NESTED_RULE = 'ffu-slot-nested-target';
+const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
+
+async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow): Promise<boolean> {
+  if (it.members) return removeMembers(it, out, busyNow);
   // A dead FUSE mount inside comes off first (EBUSY otherwise); a live one refuses the entry whole (w5276).
   const mounts = await clearDeadMounts(it.path);
   if (mounts.live) {
@@ -1700,6 +1707,15 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
     return false;
   }
   const bytes = await sizeOf(it.path);
+  const nested = it.rule === NESTED_RULE;
+  const busy = nested ? await askAgain(it, busyNow) : undefined;
+  if (busy) {
+    out.failed.push({ path: it.path, why: `kept: ${busy}` });
+    return false;
+  }
+  // Its removal must not read as a build's write to the slot's target (w8623).
+  const times: FolderTimes = new Map();
+  if (nested) await rememberFolderTime(it.path, times);
   let doomed = it.path;
   try {
     // A scene archive is one file: unlinked where it is, so it either goes whole or stays whole, never a renamed half (w10378).
@@ -1719,6 +1735,8 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
   }
   try {
     await removeTree(doomed);
+    if (nested) await noteOurDelete(it.path, times);
+    await restoreFolderTimes(times);
     out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
     out.bytes += bytes;
     return true;
@@ -1759,7 +1777,7 @@ async function restoreFolderTimes(times: FolderTimes): Promise<void> {
 }
 
 /** removeRenamed for an item with members: each member inside `it.path` goes on its own; one entry for the lot. */
-async function removeMembers(it: CleanupItem, out: CleanupRun): Promise<boolean> {
+async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow): Promise<boolean> {
   let bytes = 0;
   let skipped = 0;
   let first = '';
@@ -1774,6 +1792,8 @@ async function removeMembers(it: CleanupItem, out: CleanupRun): Promise<boolean>
       if (st.isDirectory()) {
         const live = (await clearDeadMounts(m)).live;
         if (live) throw new Error(`a live mount inside (${live})`);
+        const busy = it.recheck?.includes(m) ? await askAgain({ path: m, rule: NESTED_RULE, why: it.why }, busyNow) : undefined;
+        if (busy) throw new Error(`kept: ${busy}`);
         const doomed = await renameAway(m);
         await removeTree(doomed);
       } else await fs.promises.unlink(m);

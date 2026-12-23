@@ -4,7 +4,7 @@
 // it is placed as before.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsPass, ffuSlotsToTake } from '../shared/capacity.ts';
+import { FFU_REPORT_KEEP_MS, keptFfuReport, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsPass, ffuSlotsToTake } from '../shared/capacity.ts';
 import { roomShares, workLiveAll, type WorkLiveFacts } from '../shared/workState.ts';
 import type { FfuSlotsReport, FfuSlotView, Requester, WorkItem } from '../shared/types.ts';
 import { capacityLines, fitOf, forFfu, pickComputer, placementHint, roomForWork, roomNow, type Computer, type PlacementPrefs } from './placement.ts';
@@ -186,19 +186,37 @@ test('w7548 P2-1: the second FFU request\'s Queued line names the computer its r
 test('w7548 P2-2: FFU workers placed since the last slot report use up its slots to take; then it counts as full', () => {
   assert.equal(ffuSlotsToTake(ONE_FREE), 2, 'slot3 free, and a fourth it may make');
   const after = (id: string, min: number) => ({ id, createdAt: `2026-12-01T23:${String(min).padStart(2, '0')}:00.000Z` });
-  assert.equal(ffuPlacedSince(ONE_FREE, [after('s-new1', 1), after('s-old', 0), { id: 's-before', createdAt: '2026-12-01T22:59:00.000Z' }]), 1, 'only those after the report');
+  assert.equal(ffuPlacedSince(ONE_FREE, [after('s-new1', 1), after('s-old', 0), { id: 's-before', createdAt: '2026-12-01T22:29:00.000Z' }]), 2, 'after the report, or within the grace before it (w10397)');
   assert.equal(ffuPlacedSince(ONE_FREE, [after('s-slot1', 1)]), 0, 'one that already holds a slot in it is in the report');
   assert.equal(ffuPlacedSince(undefined, [after('s-new1', 1)]), 0);
   assert.equal(ffuSlotFreeOf(ONE_FREE, 1), true);
   assert.equal(ffuSlotsFullOf(ONE_FREE, 1), undefined);
   assert.equal(ffuSlotFreeOf(ONE_FREE, 2), false);
-  assert.match(ffuSlotsFullOf(ONE_FREE, 2)!, /^its 2 ffu build slots to take go to the 2 FFU workers placed there since its last slot report at 23:00 UTC/);
+  assert.match(ffuSlotsFullOf(ONE_FREE, 2)!, /^its 2 ffu build slots to take go to the 2 FFU workers there that hold none yet \(slot report of 23:00 UTC\)/);
   // A burst: m5 takes FFU work while its slots to take last, then queues once both are full (w10073).
   const m5 = (placed: number) => pc('m5', undefined, { platform: 'darwin', maxAgents: 10, ...(ffuSlotsFullOf(ONE_FREE, placed) ? { ffuSlotsFull: ffuSlotsFullOf(ONE_FREE, placed) } : {}), ...(ffuSlotFreeOf(ONE_FREE, placed) ? { ffuSlotFree: true } : {}) });
   const picks = [0, 1, 2, 3].map((placed) => pickComputer([LOTH, m5(placed)], undefined, forFfu(PREFS, true), 'agent')?.pick.id);
   assert.deepEqual(picks, ['m5', 'm5', undefined, undefined]);
   // And in the Queued room: m5 full after two, lothdesktop full: neither fits, stays queued.
   assert.deepEqual(roomForWork(roomNow([LOTH, m5(2)]), item('w7544', '2026-12-01T23:00:00.000Z')).ids, []);
+});
+
+// w10397: 2026-12-23, 09:24 to 09:44Z: 17 FFU workers went to lothdesktop's 4 slots, each forgotten at the next 2-minute report.
+test('w10397: a worker placed before the next slot report still counts until it holds a slot, and so does one in line', () => {
+  const early = [{ id: 's-a', createdAt: '2026-12-01T22:58:00.000Z' }, { id: 's-b', createdAt: '2026-12-01T22:35:00.000Z' }];
+  assert.equal(ffuPlacedSince(ONE_FREE, early), 2);
+  assert.match(ffuSlotsFullOf(ONE_FREE, ffuPlacedSince(ONE_FREE, early))!, /go to the 2 FFU workers there that hold none yet/);
+  const inLine = { ...ONE_FREE, waiters: [{ session: 's-w', since: '2026-12-01T21:00:00.000Z', seen: '2026-12-01T22:59:50.000Z' }, { session: 's-a', since: '2026-12-01T22:59:00.000Z', seen: '2026-12-01T22:59:50.000Z' }] };
+  assert.equal(ffuPlacedSince(inLine, early), 3, 'the one in line for hours counts, and s-a once');
+  assert.equal(ffuPlacedSince({ ...inLine, waiters: [{ ...inLine.waiters[0]!, session: 's-slot1' }] }, []), 0, 'a holder is not coming');
+});
+
+test('w10397: a failed slot listing keeps the last report for a while, then the slots are unknown', () => {
+  const at = Date.parse(ALL_HELD.at);
+  assert.equal(keptFfuReport(undefined, ALL_HELD, at + 5 * 60_000), ALL_HELD);
+  assert.equal(keptFfuReport(ONE_FREE, ALL_HELD, at + 5 * 60_000), ONE_FREE, 'a new one always wins');
+  assert.equal(keptFfuReport(undefined, ALL_HELD, at + FFU_REPORT_KEEP_MS), undefined);
+  assert.equal(keptFfuReport(undefined, undefined, at), undefined);
 });
 
 // P3: pair runs were not left out everywhere: an FFU pair leg's resume or agent-cap move preferred a computer by its slots.
