@@ -553,7 +553,8 @@ export async function cleanupPass(o: {
     const unmeasured = (l: { why: string }) => (l.why.includes('(size not measured: ') ? 1 : 0);
     return sized.sort((a, b) => unmeasured(b) - unmeasured(a) || b.bytes - a.bytes);
   };
-  const held = (plan.held ?? []).filter((h) => onDrive(h.path)).sort((a, b) => b.bytes - a.bytes);
+  const floorKept = (floor?.kept?.() ?? []).filter((k) => !plan.held?.some((h) => norm(h.path) === norm(k.path)) && !r.removed.some((x) => norm(x.path) === norm(k.path)));
+  const held = [...(plan.held ?? []), ...floorKept].filter((h) => onDrive(h.path)).sort((a, b) => b.bytes - a.bytes);
   const kept = { ...(held.length ? { held } : {}), phasesMs };
   if (dry) {
     const listed = await measureListed();

@@ -84,6 +84,11 @@ export class FfuBusyRetry {
     for (const id of busySlotsOf(plan?.held, this.d.root())) this.watch.set(id, until);
   }
 
+  /** A re-check is running now (machine/ffuFloorRetry.ts waits for it). */
+  get busy() {
+    return this.ticking;
+  }
+
   private lastTick = 0;
   /** Called every minute (the daemon's timers): a re-check once retryMinutes passed since the last one. */
   async maybeTick() {

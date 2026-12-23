@@ -689,6 +689,20 @@ function slotsOrNone(root: string): ReturnType<typeof readSlotState> {
 
 /** How long nothing may have written a target before the floor step takes it (w10337): the plan's settle time, asked again at the delete. */
 const FLOOR_SETTLE_MS = 15 * 60_000;
+/** The same for a slot its worker gave back (floorSettleMs). */
+const FLOOR_GIVEN_BACK_SETTLE_MS = 5 * 60_000;
+
+/**
+ * The floor step's settle time for a slot (w10337). The 15 min stand in for not knowing whether a worker is between two builds. A
+ * slot given back (no holder, nobody it was freed from, its use time set by the release) has no such worker, so 5 min are enough:
+ * m3 sat at 15 GB free on 2026-12-23 while two released slots held 26 GB "written 3 min ago" and "5 min ago" at one pass after the
+ * other. Windows keeps the 15: it does not say which folder a program works in, so a test run left behind could go unseen.
+ */
+export const floorSettleMs = (slot: { holder?: string; freedFrom?: string; usedAt?: string } | undefined, platform: string = process.platform) =>
+  slot?.usedAt && !slot.holder && !slot.freedFrom && platform !== 'win32' ? FLOOR_GIVEN_BACK_SETTLE_MS : FLOOR_SETTLE_MS;
+
+/** When a slot's target was last in use for the floor step: its last write, or the release when that came later. */
+const floorLastUse = (newest: number, slot: { usedAt?: string } | undefined) => Math.max(newest, Date.parse(slot?.usedAt ?? '') || 0);
 
 /**
  * The re-check for runCleanup (w6044): for an ffu slot target planned in a pass's first step, right before the rename, slots.json
@@ -778,8 +792,8 @@ export function ffuSlotBusyNow(
       if (!slot) return `the slot state has no ${it.ffuSlot.id}`;
       const link = await linkOnPath(root, it.movedTo ?? it.path, false);
       if (link) return link;
-      const newest = await newestTopWrite(it.movedTo ?? it.path);
-      if (newest > now() - FLOOR_SETTLE_MS) return `written ${agoText(now() - newest)} ago, within the settle time`;
+      const newest = floorLastUse(await newestTopWrite(it.movedTo ?? it.path), slot);
+      if (newest > now() - floorSettleMs(slot)) return `written or released ${agoText(now() - newest)} ago, within the settle time`;
     }
     const mark = ffuSlotMark(slot);
     if (mark !== it.ffuSlot.mark) return `ffu ${it.ffuSlot.id} was taken since the plan (holder@takenAt@usedAt ${it.ffuSlot.mark} → ${mark})`;
@@ -2301,8 +2315,9 @@ export async function planInstallLeftovers(o: {
       if (firstOnly && !firstSweep && (holding || running)) continue;
       // w10337: what cannot be read or is not said yet is no proof that a slot is free.
       if (o.floor && (!eps?.length || !rec || o.guard.waitersUnknown || (await linkOnPath(root, target, false)))) continue;
-      const newest = await newestTopWrite(target);
-      const recent = newest > now - settleMs ? `written ${agoText(now - newest)} ago, within the settle time` : undefined;
+      const slotSettleMs = o.floor ? floorSettleMs(rec) : settleMs;
+      const newest = o.floor ? floorLastUse(await newestTopWrite(target), rec) : await newestTopWrite(target);
+      const recent = newest > now - slotSettleMs ? `${o.floor ? 'written or released' : 'written'} ${agoText(now - newest)} ago, within the settle time` : undefined;
       const kept = holding ?? running ?? recent;
       // w6044: the first step takes a released target whole only, on a low pass once settled, on any other pass once idle
       // ffuSlotIdleDays (the rule below's first verdict). Its sweeps and over-cap verdicts stay with the later cap or stale step,
@@ -2314,6 +2329,8 @@ export async function planInstallLeftovers(o: {
         const ffuSlot = { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)), ...(o.floor ? { strict: true as const } : {}) };
         const whose = holder ? `its holder ${holder} neither runs nor can resume` : 'no worker holds the slot';
         if (kept) {
+          // w10337: said in the pass's log: a released slot under the cap was kept without a word (m3 slot3, 2026-12-23).
+          if (o.floor && kept === recent && o.heldMinBytes !== Infinity) await keptSlot(kept);
           if (!firstSweep) continue;
         } else if (o.low && !trimMode && !(o.aboveFfuFloor && !o.critical)) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is ${o.critical ? 'critically low' : 'low'}, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         else if (now - newest > s.ffuSlotIdleDays * DAY) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, ${whose}, nothing runs from it and nothing in it was written for ${s.ffuSlotIdleDays} days; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
@@ -2608,6 +2625,7 @@ export async function planInstallLeftovers(o: {
     dropNested(items);
     plan.items = [...items.values()];
     if (listed.size) plan.listed = [...listed].map(([p, why]) => ({ path: p, why }));
+    if (o.floor && held.length) plan.held = held;
     return plan;
   }
 

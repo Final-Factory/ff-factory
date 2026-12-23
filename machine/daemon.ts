@@ -139,6 +139,7 @@ import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
 import { FfuBusyRetry } from './ffuBusyRetry.ts';
+import { FfuFloorRetry } from './ffuFloorRetry.ts';
 import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, staleOutputSettings, type StaleContext, type StalePlace } from '../server/staleOutput.ts';
 import { MACHINE_CLEANUP_DEFAULTS } from '../server/config.ts';
 import { editorFolderOf, ownRecheck, planOwnLeftovers, playerSlotRoots, procNaming, runOwnLeftovers, type OwnLeftoverInputs } from '../server/ownLeftovers.ts';
@@ -1344,6 +1345,7 @@ export class Daemon {
   /** w8091: the du-style disk breakdown of the install folder (machine/diskUsage.ts), read through the portal's disk_usage. */
   readonly diskUsage: DiskUsage;
   private ffuRetry?: FfuBusyRetry;
+  private ffuFloorRetry?: FfuFloorRetry;
   /** The shared uv cache's daily `uv cache prune` (w5281); only with a worker root. */
   private uvPruner?: UvCachePruner;
   private mediumUvPruner?: UvCachePruner;
@@ -2661,6 +2663,7 @@ export class Daemon {
     // w5565: the daemon's and Medium agents' own cache, pruned on its own clock.
     if (cfg.root) this.mediumUvPruner = new UvCachePruner({ dir: mediumUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(mediumUvCacheDir(cfg.root)) });
     this.ffuRetry = this.makeFfuRetry();
+    this.ffuFloorRetry = this.makeFfuFloorRetry();
     this.diskUsage = new DiskUsage({
       machine: cfg.id,
       appDir: appDirOfConfig(cfg),
@@ -2864,6 +2867,25 @@ export class Daemon {
     });
   }
 
+  /** w10337: the floor step again between passes (machine/ffuFloorRetry.ts), for released slots that settled since the last one. */
+  private makeFfuFloorRetry(): FfuFloorRetry | undefined {
+    if (!this.cfg.root) return undefined;
+    const roots = [this.cfg.root, ...(this.cfg.extraRoots ?? [])];
+    return new FfuFloorRetry({
+      step: () => this.ffuFloorStep(false),
+      staleMode: () => staleOutputSettings(this.cleanupSettings.staleOutput).mode,
+      waits: () => this.cleaner.inPass || !!this.ffuRetry?.busy,
+      // As for a pass (hold, holdFloorGB above): a timed run is left alone until space gets really short.
+      holdFloorBytes: () => (this.timed?.busy() ? cleanupHoldFloorGB(this.currentPool()?.diskWarnGB) * 1024 ** 3 : undefined),
+      fence: (items) => fenceToRoot(items, roots).inside,
+      remove: (items) => runCleanup(items, this.cleanupGuard(), this.cleanupBusyNow()),
+      record: (e) => {
+        appendCleanupLog(appDirOfConfig(this.cfg), e);
+        this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
+      },
+    });
+  }
+
   /** Asked right before each removal (runnerBusyNow, ffuSlotBusyNow): a runner's job or a slot taken since the plan keeps it. */
   private cleanupBusyNow() {
     // w10378: superseded scene archives go one by one, only while the sandboxes' volume is still short.
@@ -2906,8 +2928,9 @@ export class Daemon {
    * running or resumable worker holds, with nothing running from them and settled, so each item carries its slot's mark and is
    * checked again right before it goes.
    */
-  private ffuFloorStep(): FfuFloorStep | undefined {
+  private ffuFloorStep(sayKept = true): FfuFloorStep | undefined {
     return ffuFloorStepOf({
+      sayKept,
       cfg: this.cfg,
       floorBytes: cargoFloorGB(this.currentPool()?.diskWarnGB) * 1024 ** 3,
       free: this.sandboxFree,
@@ -4169,6 +4192,7 @@ export class Daemon {
     );
     // w6290: the busy ffu slots a pass kept over the cap, judged again between passes.
     this.timers.push(setInterval(loopLabel('timer ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
+    this.timers.push(setInterval(loopLabel('timer ffuFloorRetry.tick', () => void this.ffuFloorRetry?.maybeTick().catch((e) => log(`clean-up: ffu floor re-check failed (w10337): ${(e as Error).message}`))), 60_000));
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
     const logsDir = path.join(appDirOfConfig(this.cfg), 'logs');
     const keepLogs = () => {

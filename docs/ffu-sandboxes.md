@@ -607,6 +607,13 @@ Otherwise:
   process list came back empty. Each is checked again before it is measured and right before it goes. It runs in passes that
   remove stale output (`staleOutput.mode` "on").
 - Under the floor a slot kept because a build ran is judged again every 2 min (`ffuBusyRetryMinutes`, 5, otherwise).
+- "Just written" is 15 min since the last write or the release, whichever is later, and 5 min for a slot its worker gave back
+  (no holder, no `freedFrom`; 15 on Windows, which does not say which folder a program works in). A pass that keeps a released
+  slot for it says so in its `held` list (`written or released 3 min ago, within the settle time`).
+- Under the floor the last step also runs between passes, every 2 min (`machine/ffuFloorRetry.ts`), with the same plan and the
+  same checks; not beside a pass, nor while a timed run holds clean-up, nor in `warn`. What it took is a clean-up log entry with
+  the trigger `ffu-floor-retry`. (On m3 on 2026-12-23 two released slots settled between the passes of 18:07Z and 18:17Z, and a
+  worker had to remove their 20 GB by hand at 15 GB free.)
 
   A slot given back (by its worker's `ffu-slot release`, which refuses while the checkout holds work, or by the daemon for a take cut off or a start refused) is nobody's: its target
   goes though that worker still runs or waits on CI. One a sweep freed counts as that worker's until it neither runs nor can
