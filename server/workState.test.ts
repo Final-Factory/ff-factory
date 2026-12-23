@@ -750,3 +750,34 @@ test('w9482: a backlog larger than capacity: only requests with a live worker ar
   const q = item('w300', { status: 'queued', needs: 'agent', queuedFor: { at: ago(1) } });
   assert.deepEqual(workLive(q, { items: [q], session: () => undefined, agentRoom: ['lothdesktop'], now: NOW })?.roomOn, ['lothdesktop']);
 });
+
+test('w10691: merged with a step left and its only worker stopped is Stalled, unless something brings it back', () => {
+  const pr = { repo: 'Final-Factory/ffu', number: 3180, state: 'merged' as const, at: ago(4) };
+  const w = item('w10476', { sessionIds: ['a'], prs: [pr], log: ['14:10 PR #3180 merged; still open: the regression check'] });
+  const l = one(w, [session('a', { status: 'stopped', lastActivityAt: ago(3) })]);
+  assert.equal(l?.state, 'stalled', `${l?.why}`);
+  assert.match(l!.why, /nothing runs it: its worker a stopped, .*left: the regression check$/);
+  assert.equal(one(w, [session('a', { status: 'error', lastActivityAt: ago(3) })])?.state, 'stalled');
+  assert.equal(one(w, [])?.state, 'stalled', 'its worker is gone');
+  assert.equal(one(w, [session('a', { status: 'stopped', lastActivityAt: ago(0.1) })])?.state, 'followup', 'just stopped: its next message may be on its way');
+  assert.equal(one(w, [session('a')])?.state, 'followup', 'an idle worker is still there');
+  assert.notEqual(one(w, [session('a', { status: 'stopped', lastActivityAt: ago(3) })], [], { a: 'waits for a slot' })?.state, 'stalled', 'a message waits to be sent to it');
+  assert.equal(one(w, [session('a', { status: 'stopped', lastActivityAt: ago(3), wakeAt: ago(-0.2) })])?.state, 'sleeping', 'its check-in is pending');
+  assert.equal(one({ ...w, sessionIds: ['a', 'b'] }, [session('a', { status: 'stopped', lastActivityAt: ago(3) }), session('b')])?.state, 'followup');
+});
+
+test('w10691: a CI wait (or CI hold) one request records counts for its worker\'s other requests on the same pull request', () => {
+  const pr = { repo: 'Final-Factory/ffu', number: 3196, state: 'open' as const };
+  const gate = { kind: 'ci' as const, ref: 'Final-Factory/ffu#3196', what: 'CI on ffu#3196', at: ago(1), by: 'a' };
+  const other = item('w10547', { sessionIds: ['a'], prs: [pr], status: 'blocked', blocked: gate });
+  const w = item('w10385', { sessionIds: ['a'], prs: [pr] });
+  const a = session('a', { status: 'stopped' });
+  const l = one(w, [a], [other]);
+  assert.equal(l?.state, 'blocked', `${l?.why}`);
+  assert.match(l!.why, /^CI on ffu#3196 .*recorded on w10547/);
+  assert.equal(one(w, [a], [{ ...other, blocked: { ...gate, kind: 'pr', ciHold: 'w9.h1' } }])?.state, 'blocked', 'a CI hold');
+  assert.equal(one({ ...w, status: 'stalled', stalled: { at: ago(1), kind: 'cut-off', reason: 'x' } }, [a], [other])?.state, 'blocked', 'the cleanup marked it before');
+  assert.equal(one(w, [a], [{ ...other, blocked: { ...gate, ref: 'Final-Factory/ffu#1' } }])?.state, 'stalled', 'another pull request');
+  assert.equal(one(w, [a, session('b')], [{ ...other, sessionIds: ['b'] }])?.state, 'stalled', "another worker's wait");
+  assert.equal(one(w, [a], [{ ...other, status: 'active', blocked: undefined }])?.state, 'stalled', 'the wait is over');
+});

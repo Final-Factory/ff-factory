@@ -726,6 +726,10 @@ it running, mid-turn or idle. The next daemon takes it back.
     host made no progress ..."), and the portal resumes it once (`HOST_DIED`, w2884). Its clock is kept across daemons in
     the host folder's `daemon.progress`. A claude Bash call ends by 10 min and an FF MCP call by 20 min (`RPC_ANSWER_MS`),
     so 30 min silent mid-turn is no wait of the agent's own.
+  - **A message is kept until its worker has it** (w10691): `server/unreportedSends.ts` holds each message that starts a turn
+    (`data/unreported-sends.json`) from its hand-over until the worker's transcript shows it. Lost (its host died first, or
+    nothing ran for it in 10 min, a portal restart included), it is sent again up to 3 times, then said on its requests; a
+    check-in then goes the lost check-in's way (w6768). A late look at a host that was replaced is dropped (`launchGen`).
   - **An interrupt is answered** (w3673): the daemon logs every `interrupt` and answers `interrupt_result` (delivered; its
     turn stopped within 20 s, or not, naming the host's log); `interrupt_agent` returns that, or says the machine is offline
     or did not answer in 30 s. It used to say "Interrupted." whatever happened, and a link down dropped it silently.

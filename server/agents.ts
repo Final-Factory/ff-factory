@@ -1285,6 +1285,11 @@ export class Agents {
     machines.enforceMovedAway = (id, sids, how) => this.enforceMovedAway(id, sids, how);
     // w2884: a worker whose agent host died mid-turn, resumed by Machines: said on its requests' logs.
     machines.workerNote = (sid, text) => void this.orchestrators.noteOnHeld(sid, text);
+    // w10691: a check-in whose message never reached its worker, sent as often as it is, is a lost check-in (w6768).
+    machines.sendLost = (sid, text, at, why) => {
+      const note = /\[wake_me\] [\s\S]*?Your note: ([\s\S]*)/.exec(text)?.[1];
+      if (note !== undefined) this.lostCheckIn(sid, { at, note }, why);
+    };
     // w7581: a worker waiting long for an ffu slot while another computer has one: the dispatcher is offered its move.
     const ffuMoveTick = setInterval(() => {
       try {
