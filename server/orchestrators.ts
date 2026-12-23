@@ -70,9 +70,9 @@ import { machinePinOf } from './machinePin.ts';
 import { needsAwayText } from '../shared/availability.ts';
 import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKindOf, unusableText, type RoomNow, type TimedFacts, type TimedKind } from './placement.ts';
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
-import { TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
+import { ffuTimedLeg, PINNED_STUCK_MS, TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
-import { barredWorkOf, isCargoShortWhy, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
+import { barredWorkOf, isCargoRepo, isCargoShortWhy, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
 import { workBarText, workBarsOf } from '../shared/workSettings.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
@@ -533,7 +533,7 @@ export interface OrchestratorsDeps {
    */
   timedSmall?: () => { states: SmallState[]; waitWhy: string };
   /** A Queued timed leg's next step, and whether its needs reach the big computers (w2055, Agents.timedLegStepFor). */
-  timedLegStep?: (w: WorkItem) => { step: LegStep; big: boolean } | undefined;
+  timedLegStep?: (w: WorkItem) => { step: LegStep; big: boolean; pinned?: boolean } | undefined;
   /**
    * w2417: the files request `w`'s workers published (publish_attachment), as one "Published files" block, or '' (Agents
    * publishedFilesOf). Every relay of a request's report to a worker waiting on it carries it outside the report's cut.
@@ -7803,7 +7803,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.store.putWork(w);
   }
 
-  /** The request fileTimedLeg files (w1969): the asking request's people and priority, a game sandbox, Queued for the small computers. */
+  /** The request fileTimedLeg files (w1969): the asking request's people and priority, a game sandbox (an agent seat for an FFU leg, w10795), Queued for the small computers. */
   private newTimedLeg(w: WorkItem, sessionId: string, x: { what: string; brief: string; from: string; needs: string[]; why: string; platform?: string; pinned?: { id: string; why: string } }): WorkItem {
     const now = this.now().toISOString();
     const title = clip(`Timed leg for ${w.id}: ${x.what}`, 120);
@@ -7816,10 +7816,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       ].join('\n'),
       8000,
     );
+    const ffu = ffuTimedLeg(w, x);
     const leg: WorkItem = {
       id: `w${++this.store.workSeq}`,
       title,
       brief,
+      ...(ffu && isCargoRepo(w.repo) ? { repo: w.repo } : {}),
       constraints: x.pinned ? `Must run on ${x.pinned.id} only (w2521: ${x.pinned.why}); never on any other computer, however idle` : `a timed leg (w1969): runs on ${x.needs.join(' or ')}`,
       ...(x.pinned ? { machinePin: { ids: [x.pinned.id], why: x.pinned.why } } : {}),
       priority: w.priority,
@@ -7834,7 +7836,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       createdAt: now,
       updatedAt: now,
       sessionIds: [],
-      needs: 'game',
+      needs: ffu ? 'agent' : 'game',
       timedLeg: { for: w.id, forSession: sessionId, from: x.from, small: [...x.needs], ask: timedAskKey(x.brief), ...(x.platform ? { platform: x.platform } : {}) },
       overlaps: [],
       asks: 0,
@@ -7951,6 +7953,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const r = this.d.timedLegStep?.(w);
       if (!r) continue;
       const { step, big } = r;
+      if (r.pinned && 'wait' in step) this.notePinnedStuck(w, step.short?.join('; ') || step.why);
       if ('start' in step || 'preempt' in step) {
         const to = 'start' in step ? step.start : step.preempt;
         if (this.d.startTimedLeg?.(w, to, step.why, 'preempt' in step ? step.moves : [])) {
@@ -7958,6 +7961,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           this.store.putWork(w);
           console.log(`timed leg (w2055): ${w.id} (timed leg of ${leg.for}, ${w.priority}) ${'preempt' in step ? 'pre-empts' : 'starts on'} ${to}: ${step.why}`);
           did(w.id);
+        } else if (r.pinned) {
+          const held = this.d.heldFor?.(to, w);
+          if (held) this.notePinnedStuck(w, held);
         }
         continue;
       }
@@ -7967,7 +7973,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (was.length === needs.length && was.every((x, i) => x === needs[i])) continue;
       w.queuedFor = { at: w.queuedFor?.at ?? w.createdAt, needs: [...needs] };
       const first = big && !leg.widened;
-      const { widened: _w, ...rest } = leg;
+      const { widened: _w, ...rest } = w.timedLeg ?? leg;
       w.timedLeg = big ? { ...rest, widened: leg.widened ?? this.now().toISOString() } : rest;
       this.roomFlags.delete(w.id);
       this.stamp(w, `${big ? 'ledger: BIG-COMPUTER FALLBACK (w2048, w2055)' : 'ledger: timed leg queue (w2055)'}: ${step.why}; Queued for ${needs.join(' > ')}${big ? '. Its numbers then come from that one computer only and compare with no other computer\'s: its worker runs every side there, the baseline included' : ''}`);
@@ -7986,6 +7992,29 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         `[ledger] Timed legs that may now go to a big computer (w2048 fallback; w2055: high or urgent with no idle or freeable small computer, or every smaller class offline): ${widened.map((id) => `${id} "${clip(this.store.work.get(id)?.title ?? '', 80)}"`).join('; ')}. Start each on the first of its needs with room (start_agent with its work_id). Its worker calls timed_place there and is told: ${bigFallbackRules('that computer')}.`,
       );
     return done;
+  }
+
+  /**
+   * w10795: a pinned leg Queued for PINNED_STUCK_MS says in its log and its asker's which condition its computer fails, the
+   * measured value beside the needed one, and again every PINNED_STUCK_MS: w10600 waited 7 h with no reason on it.
+   */
+  private notePinnedStuck(w: WorkItem, why: string): void {
+    const leg = w.timedLeg;
+    if (!leg) return;
+    const now = this.now();
+    const since = Date.parse(w.queuedFor?.at ?? w.createdAt);
+    if (!(now.getTime() - Math.max(since, Date.parse(leg.stuckNotedAt ?? '') || 0) >= PINNED_STUCK_MS)) return;
+    const hours = Math.floor((now.getTime() - since) / 3_600_000);
+    w.timedLeg = { ...leg, stuckNotedAt: now.toISOString() };
+    const line = `has waited ${hours} h and cannot start on its pinned computer (w10795): ${why}`;
+    this.stamp(w, `ledger: PINNED LEG STUCK: it ${line}`);
+    this.store.putWork(w);
+    const asker = this.store.work.get(leg.for);
+    if (asker && isOpen(asker)) {
+      this.stamp(asker, `ledger: its timed leg ${w.id} ${line}`);
+      this.store.putWork(asker);
+    }
+    console.log(`timed leg (w10795): ${w.id} ${line}`);
   }
 
   /** A line on a timed leg FF Factory could not start itself (w2055). */
