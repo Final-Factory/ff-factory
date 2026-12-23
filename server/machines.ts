@@ -211,7 +211,7 @@ export { MAIN_CLONE_NO_AGENTS };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 /** What a daemon was told of its resumable sessions and their check-ins, so a change is sent once (w1097, w1196). */
-const resumableKey = (ids: string[], wakes: Record<string, string>, owners: Record<string, SessionOwner> = {}) => `${ids.join(',')}|${Object.entries(wakes).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}@${v}`).join(',')}|${JSON.stringify(owners)}`;
+const resumableKey = (ids: string[], wakes: Record<string, string>, owners: Record<string, SessionOwner> = {}, ffuQueued: number[] = []) => `${ids.join(',')}|${Object.entries(wakes).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}@${v}`).join(',')}|${JSON.stringify(owners)}${ffuQueued.length ? `|${ffuQueued.join(',')}` : ''}`;
 
 
 /** Machine ids: short, lower-case, safe in a path and a LaunchAgent label. */
@@ -3192,9 +3192,9 @@ export class MachineManager {
     if (late.length) sessions = [...sessions, ...late.map((sid) => ({ id: sid, lastSeq: this.store.lastSeqNow(sid) ?? 0 }))];
     // A worker root install (w513) whose record has no pool of its own yet keeps daemon.json's until its hello says it.
     const pool = m.sandboxRoot || !m.root ? poolSettingsOf(m) : undefined;
-    const { ids: resumable, wakes, owners, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
+    const { ids: resumable, wakes, owners, ffuQueued, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
     this.sentResumable.set(m.id, key);
-    return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners };
+    return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}) };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
@@ -3209,7 +3209,20 @@ export class MachineManager {
     const wakes = this.wakesOf(m, index);
     const ids = this.resumableOf(m, index, wakes);
     const owners = this.ownersOfMachine(m, index);
-    return { ids, wakes, owners, key: resumableKey(ids, wakes, owners) };
+    const ffuQueued = this.ffuQueuedFor(m.id, index);
+    return { ids, wakes, owners, ffuQueued, key: resumableKey(ids, wakes, owners, ffuQueued) };
+  }
+
+  /** w10073: priority ranks of open Queued FFU requests that can run on `machineId` (from the single-pass resumableIndex). */
+  private ffuQueuedFor(machineId: string, index: ResumableIndex): number[] {
+    if (!index.ffuQueued.length) return [];
+    const target = machineId.toLowerCase();
+    const ranks: number[] = [];
+    for (const q of index.ffuQueued) {
+      if (q.needs && !q.needs.includes(target)) continue;
+      ranks.push(q.rank);
+    }
+    return ranks.sort((a, b) => b - a);
   }
 
   /** A machine's sessions that a request or a pending check-in (`wakes`, wakesOf) still waits for: their temp folders survive a stop (server/resumable.ts, w1097, w2987). */
@@ -3260,10 +3273,10 @@ export class MachineManager {
       const m = this.store.machines.get(id);
       if (!m) continue;
       index ??= resumableIndex(this.store.work.values());
-      const { ids, wakes, owners, key } = this.resumableNow(m, index);
+      const { ids, wakes, owners, ffuQueued, key } = this.resumableNow(m, index);
       if (this.sentResumable.get(id) === key) continue;
       this.sentResumable.set(id, key);
-      link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners } satisfies ToDaemon));
+      link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}) } satisfies ToDaemon));
     }
   }
 
@@ -3990,11 +4003,13 @@ export class MachineManager {
         const stats: MachineStats = { ...msg.stats, ...(msg.unity ? { unity: msg.unity } : {}), ...(msg.benchLock ? { benchLock: msg.benchLock } : {}), ...(msg.benchQueue ? { benchQueue: msg.benchQueue } : {}), ...(msg.bench ? { bench: msg.bench } : {}), ...(msg.personPlay ? { personPlay: msg.personPlay } : {}), ...(msg.playerCache ? { playerCache: msg.playerCache } : {}), ...(msg.ffuSlots ? { ffuSlots: msg.ffuSlots } : {}), at: new Date().toISOString() };
         // w1894: a person's game starting or ending there is logged once (portal_logs shows it)
         const was = this.stats.get(id)?.personPlay;
-        const wasFfuFull = !!ffuSlotsFullOf(this.stats.get(id)?.ffuSlots);
+        const prevDiskFree = this.diskRoom(id)?.freeBytes;
+        const wasFfuFull = !!ffuSlotsFullOf(this.stats.get(id)?.ffuSlots, 0, prevDiskFree);
         if (!!was !== !!msg.personPlay) console.log(`machine ${id}: ${msg.personPlay ? `${msg.personPlay.who} is playing Final Factory there (pid ${(msg.personPlay.pids ?? []).join(', ')}): held, its agents yield (w1894)` : `the person's game there ended and its grace passed: it takes work again (w1894)`}`);
         this.stats.set(id, stats);
         if (was && !msg.personPlay) this.onPlayEnded?.(id);
-        if (wasFfuFull && ffuSlotFreeOf(msg.ffuSlots)) this.onFfuSlotFreed?.(id);
+        const nowDiskFree = this.diskRoom(id)?.freeBytes;
+        if (wasFfuFull && ffuSlotFreeOf(msg.ffuSlots, 0, nowDiskFree)) this.onFfuSlotFreed?.(id);
         if (msg.bench) noteBench(this.playerSeen.get(id) ?? this.playerSeen.set(id, new Map()).get(id)!, msg.bench, Date.now());
         this.noteCpu(id, msg.stats.loadPct);
         if (this.occupancyFromBeats) this.occupancy.note(id, msg.projects, Date.now());

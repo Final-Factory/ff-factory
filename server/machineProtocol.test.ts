@@ -288,7 +288,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // never sends them.
 // w10137 (no bump): `claudeSmoke` in the hello (optional: an older portal ignores it), `claude_smoke`, sent only to a
 // daemon that offered `claudeSmoke`, answered by `claude_smoke_result`, which an older portal never asks for and drops.
-const DECIDED = { protocol: 9, fingerprint: '58359323e580ac6b' };
+// w10073 (no bump): `ffuQueued?: number[]` on `welcome` and `resumable` (portal to daemon, optional): priority ranks of
+// portal-queued FFU requests for machine-side ffu-slot contention. An older daemon ignores it; an older portal omits it.
+const DECIDED = { protocol: 9, fingerprint: '778d8bbd05b696a1' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

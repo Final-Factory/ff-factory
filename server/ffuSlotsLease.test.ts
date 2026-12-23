@@ -152,7 +152,7 @@ test('w5885: a waiting holder keeps its slot for the short-wait grace, then give
   const early = at(root, 'bbbb2222', NOW + FFU_SLOT_WAIT_GRACE_MS - 60_000, { live: ['aaaa1111', 'bbbb2222'], owners });
   assert.equal(ffuSlotMain(['take'], early), 4, 'inside the grace a waiting holder keeps it');
   const said = early.said.join('');
-  assert.match(said, /which waits, used 29 min ago/);
+  assert.match(said, new RegExp(`which waits, used ${Math.round((FFU_SLOT_WAIT_GRACE_MS - 60_000) / 60_000)} min ago`));
   assert.match(said, /Do not build ffu anywhere else/, 'the refusal says to wait');
   assert.doesNotMatch(said, /Build in your temp folder|ffu-target/, 'and no longer says to build in the temp folder');
   const late = at(root, 'bbbb2222', NOW + FFU_SLOT_WAIT_GRACE_MS + 60_000, { live: ['aaaa1111', 'bbbb2222'], owners });

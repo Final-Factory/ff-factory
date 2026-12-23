@@ -105,7 +105,7 @@ import { junctionRmSignalLine } from './junctionRmWarn.ts';
 import { WORKER_READ_RULES_TOOL, workerRuleText } from './workerRules.ts';
 import { activityLine, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
-import { EVEN_MARGIN, RAM_BUSY_PCT, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
+import { EVEN_MARGIN, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
 import { drainOf, newDrain, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
@@ -159,7 +159,7 @@ import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { barredWorkOf, buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { barredWorkOf, buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isCargoRepo, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
@@ -1082,7 +1082,7 @@ export class Agents {
         const kind: NeedKind = open.every((w) => needsOf(w) === 'agent') ? 'agent' : 'game';
         // A move is a placement (w1643): only to a computer that takes every request it serves.
         // w7548: FFU work prefers a computer with an ffu build slot to take.
-        return pickComputer(this.places().filter((p) => p.id !== placeId(from)), this.lastPlaced, forFfu(forWork(forPriority(this.placement(), lowestPriority(open)), open.map((w) => w.id)), open.some((w) => isCargoRepo(w.repo) && !w.pair)), kind)?.pick.id;
+        return pickComputer(this.places().filter((p) => p.id !== placeId(from)), this.lastPlaced, forFfu(forWork(forPriority(this.placement(), lowestPriority(open)), open.map((w) => w.id)), open.some((w) => isFfuCargoWork(w) && !w.pair)), kind)?.pick.id;
       },
       move: (id, to, why) => this.moveWorker(id, to, why),
       // w1668: an urgent release builds in its computer's slot1: its builder is moved there first.
@@ -6172,7 +6172,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const places = (workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => (!pin?.ids?.length || namesMachine(pin.ids, p.id)) && !barredWorkOf(workBarsOf(p.id), w));
     const kind: NeedKind = needsOf(w) === 'agent' ? 'agent' : 'game';
     const first: FirstKind | false = needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w));
-    const pick = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), w.priority), w.id), isCargoRepo(w.repo) && !w.pair), kind, workflows, first);
+    const pick = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), w.priority), w.id), isFfuCargoWork(w) && !w.pair), kind, workflows, first);
     if (!pick) {
       this.lostFailed.set(w.id, now);
       console.log(`lost check-in: ${w.id}: ${lostLine(l)}; no computer has room for a fresh worker now, tried again in 10 min (w6768)`);
@@ -6590,7 +6590,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           ...(first ? { first } : {}),
           ...(needsUi(w) ? { ui: true } : {}),
           // w7548: not a pair run's, whose legs need computers at once (the review's P3).
-          ...(isCargoRepo(w.repo) && !w.pair ? { ffu: true } : {}),
+          ...(isFfuCargoWork(w) && !w.pair ? { ffu: true } : {}),
           // w2521: its constraints' "must run on X" pins it too (w2499 went to m3 by this move at 02:48Z on 2026-10-29).
           // w5860: so do the computers its legs wait for (decide_work queue with needs, w1863): at 00:23Z on 2026-11-26 the
           // agent-cap move took w5857, queued for beast or biscuit to keep it off held lothdesktop, to lothdesktop/slot1.
@@ -7614,9 +7614,18 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (timedPin) throw new Error(`${timedPin} ${sessionId} stays on ${from}.`);
     const timedOrder = this.openWorkOf(info).map((w) => this.timedOrderProblem(target, w)).find(Boolean);
     if (timedOrder) throw new Error(`${timedOrder} ${sessionId} stays on ${from}.`);
-    if (!hasRoom(place)) throw new Error(`${target} has no room for game work now (${busyReasons(place).join('; ')}): ${sessionId} stays on ${from}. Move it when list_sandboxes shows room there.`);
-    if (isMidTurn(info) || info.pendingPermissions.length) throw new Error(`${sessionId} is mid-turn, and a move waits for its turn to end by design (it hands its requests to a new session, and a turn cut off loses its step): call stop_agent with move_to again after its turn-end [worker update], or, when it must go now, stop_agent without move_to first (its turn is cut off) and then move it.`);
     const reqs = this.openWorkOf(info);
+    // w10073: check agent room (light folders) for agent-only workers instead of requiring a free Unity game sandbox,
+    // and refuse moving FFU workers onto machines with full ffu slots or under FFU disk admission.
+    const moveKind: NeedKind = reqs.length > 0 && reqs.every((w) => needsOf(w) === 'agent') ? 'agent' : 'game';
+    if (!hasRoomFor(place, moveKind)) {
+      const whyBusy = moveKind === 'game' ? busyReasons(place) : agentBusyReasons(place);
+      throw new Error(`${target} has no room for ${moveKind} work now (${whyBusy.join('; ')}): ${sessionId} stays on ${from}. Move it when list_sandboxes shows room there.`);
+    }
+    const ffuMove = reqs.some((w) => isFfuCargoWork(w) && !w.pair);
+    if (ffuMove && place.cargoShort) throw new Error(`${target} cannot take FFU work now (${place.cargoShort}): ${sessionId} stays on ${from}.`);
+    if (ffuMove && place.ffuSlotsFull) throw new Error(`${target} has no free ffu build slot now (${place.ffuSlotsFull}): ${sessionId} stays on ${from}.`);
+    if (isMidTurn(info) || info.pendingPermissions.length) throw new Error(`${sessionId} is mid-turn, and a move waits for its turn to end by design (it hands its requests to a new session, and a turn cut off loses its step): call stop_agent with move_to again after its turn-end [worker update], or, when it must go now, stop_agent without move_to first (its turn is cut off) and then move it.`);
     if (!reqs.length) throw new Error(`${sessionId} serves no open request: nothing to move (stop_agent without move_to stops it)`);
     const reason = why.replace(/\s+/g, ' ').trim().slice(0, 200) || `moved to ${target} by the dispatcher`;
     if (h.live) {
@@ -8439,7 +8448,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     this.launchedAuthority.set(info.id, authority);
     const clone = this.mainCloneGrantOf(info, m);
     const cleanup = this.diskCleanupOf(info, m).length > 0;
-    const ffuWorker = this.workIdsOf(info).some((id) => isCargoRepo(this.store.work.get(id)?.repo));
+    const ffuWorker = this.workIdsOf(info).some((id) => isFfuCargoWork(this.store.work.get(id)));
     return {
       cwd: sb.path,
       sandbox: sb.id,
@@ -9465,7 +9474,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // w7548: its workers on open FFU requests started since its last ffu slot report and holding none in it.
       // Only those started since the report are looked up, by the requests-by-worker index (w7753: workOfIndexed).
       const ffuAt = st?.ffuSlots ? Date.parse(st.ffuSlots.at) : NaN;
-      const ffuPlaced = st?.ffuSlots ? ffuPlacedSince(st.ffuSlots, mine.filter((x) => Date.parse(x.info.createdAt) > ffuAt && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isCargoRepo(w.repo))).map((x) => x.info)) : 0;
+      const ffuPlaced = st?.ffuSlots ? ffuPlacedSince(st.ffuSlots, mine.filter((x) => Date.parse(x.info.createdAt) > ffuAt && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : 0;
       out.push({
         id: m.id,
         // w2358: not before its daemon's first report since this portal started (one every 15 s): until then a person playing
@@ -9524,15 +9533,22 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ...(m.desktop ? { desktop: m.desktop } : {}),
         // The players its shared player cache holds (w4601): a pair leg goes where its commit's player already is.
         ...(st?.playerCache?.entries.length ? { playerCache: st.playerCache } : {}),
-        // w3396/w10073: a sandbox drive under disk admission (max(30 GB, warnGB + 14 GB)) takes no new FFU (cargo) worker.
-        ...(() => { const dr = this.machines.diskRoom(m.id); const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB); return cs ? { cargoShort: cs } : {}; })(),
-        // w7548: its ffu build slots, all held or one to take: FFU work goes where a worker need not wait 30 to 60 min for one.
-        // The FFU workers placed there since its last slot report count against its slots to take (P2-2): a burst of FFU work
-        // does not all go to the one computer with a free slot while the report (every 2 min) still shows it free.
-        ...(ffuSlotsFullOf(st?.ffuSlots, ffuPlaced) ? { ffuSlotsFull: ffuSlotsFullOf(st?.ffuSlots, ffuPlaced) } : {}),
-        ...(ffuSlotFreeOf(st?.ffuSlots, ffuPlaced) ? { ffuSlotFree: true } : {}),
-        ...(ffuPlaced ? { ffuPlaced } : {}),
-        ...(st?.ffuSlots ? { ffuSlotsFree: Math.max(0, ffuSlotsToTake(st.ffuSlots) - ffuPlaced), ffuSlotsMax: st.ffuSlots.max } : {}),
+        // w3396/w10073: a sandbox drive under disk admission (max(30 GB, warnGB + 14 GB)) takes no new FFU (cargo) worker;
+        // a drive under 40 GB (FFU_NEW_SLOT_MIN_FREE_GB) also cannot create a new ffu slot beyond those already made.
+        ...(() => {
+          const dr = this.machines.diskRoom(m.id);
+          const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB);
+          const full = ffuSlotsFullOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes);
+          const free = ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes);
+          const slotsFree = st?.ffuSlots ? Math.max(0, ffuSlotsToTake(st.ffuSlots, dr?.freeBytes) - ffuPlaced) : undefined;
+          return {
+            ...(cs ? { cargoShort: cs } : {}),
+            ...(full ? { ffuSlotsFull: full } : {}),
+            ...(free ? { ffuSlotFree: true } : {}),
+            ...(ffuPlaced ? { ffuPlaced } : {}),
+            ...(st?.ffuSlots ? { ffuSlotsFree: slotsFree, ffuSlotsMax: st.ffuSlots.max } : {}),
+          };
+        })(),
         // Its CPU use over the last minute (w2054): placement spills past it at placement.spillAtPercent.
         ...(this.machines.cpuOf(m.id) !== undefined ? { cpuPct: this.machines.cpuOf(m.id) } : {}),
         // w10073: busy CI runners on this computer (Machine.ciRunners) count toward loadOf so local builds avoid CI-busy boxes.
@@ -9912,7 +9928,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             const timedPin = this.timedPinProblem(on.toLowerCase(), timedKind(needsTimed(w)));
             if (timedPin) throw new Error(timedPin);
             // Read before it is made: the new sandbox would count as in use (w416).
-            const hint = this.placeNote(on.toLowerCase(), w?.needs ?? 'game', undefined, needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w)), w?.priority, w?.id, isCargoRepo(w?.repo) && !w?.pair);
+            const hint = this.placeNote(on.toLowerCase(), w?.needs ?? 'game', undefined, needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w)), w?.priority, w?.id, isFfuCargoWork(w) && !w?.pair);
             const made = await this.machines.createSandbox(on, { name: a.name, branch, base: a.base, startUnity: a.start_unity, seedLibrary: a.seed_library });
             this.lastPlaced = on.toLowerCase();
             return `${made}${hint}`;
@@ -13199,7 +13215,8 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     const wouldNot = pinOn && w && needsWindow(w, a.prompt) ? linuxLockWarn(pinOn, this.store.machines.get(pinOn)?.desktop) : undefined;
     if (wouldNot) console.log(`${w!.id} on ${pinOn}: ${wouldNot}`);
     // w3396/w10073: no new FFU (cargo) worker on a sandbox drive under disk admission or with all ffu build slots held; it stays Queued.
-    const cargoOn = role === 'dispatcher' && w && isCargoRepo(w.repo) && !a.disk_cleanup ? (lightOn ?? this.newWorkOn(a.sandbox, a.machine)) : undefined;
+    const ffuCargo = !!w && isFfuCargoWork({ ...w, needs }, a.prompt);
+    const cargoOn = role === 'dispatcher' && ffuCargo && !a.disk_cleanup ? (lightOn ?? this.newWorkOn(a.sandbox, a.machine)) : undefined;
     const cargoDisk = cargoOn ? this.machines.diskRoom(cargoOn) : undefined;
     const cargoNo = cargoDisk ? cargoShortOf(cargoDisk.freeBytes, cargoDisk.warnGB) : undefined;
     if (cargoNo) throw new Error(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${cargoNo}. Leave it Queued: it starts there, or on a computer with room, once the clean-up frees the drive.`);
@@ -13211,7 +13228,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     }
     // w4553, w5197: an ffu row that would edit files other ffu work in flight edits starts all the same, told so.
     let ffuShared: FfuClash[] = [];
-    if (role === 'dispatcher' && w && isCargoRepo(w.repo) && !a.disk_cleanup) {
+    if (role === 'dispatcher' && ffuCargo && !a.disk_cleanup) {
       ffuShared = await this.ffuShared(w, a.prompt);
       // The paths its start prompt names count for the rows started after it (its brief is read again each time).
       const named = expectedFiles(undefined, a.prompt, []);
@@ -13263,9 +13280,9 @@ ${w.brief}
 ${w.repo ?? ''}
 ` : ''}${a.prompt}`) ? { person: w ? personForWork(this.cfg, w) : requestedBy.userId } : undefined;
     // Work that needs a Live view goes to placement.live first (w1600): said in the note, by request or prompt.
-    const hint = this.placeNote(newOn, needs, workflows, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, w?.id, isCargoRepo(w?.repo) && !w?.pair);
+    const hint = this.placeNote(newOn, needs, workflows, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, w?.id, ffuCargo && !w?.pair);
     // w2054: what placement named for it and each computer's load at that moment, read before it is placed; portal_logs shows it.
-    const placedLog = newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, isCargoRepo(w?.repo) && !w?.pair) : undefined;
+    const placedLog = newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, ffuCargo && !w?.pair) : undefined;
     // A sandbox a waiting worker released on its own branch is switched to a fresh one first (w640), never for work
     // that needs only an agent seat, nor under a worker there (w1607). branch (w5278): switched to that one instead.
     // w2548: the request is held from here until its worker is linked, and checked again after the wait in the same
@@ -13432,7 +13449,7 @@ ${w.repo ?? ''}
                 if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt)) continue;
                 if (this.awayProblem(id, fresh)) continue;
                 if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
-                if (isCargoRepo(fresh.repo) && !fresh.diskCleanup && (() => { const dr = this.machines.diskRoom(id); return cargoShortOf(dr?.freeBytes, dr?.warnGB); })()) continue;
+                if (isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.diskCleanup && (() => { const dr = this.machines.diskRoom(id); return cargoShortOf(dr?.freeBytes, dr?.warnGB); })()) continue;
                 if (this.reservedProblem(id, fresh)) continue;
                 if (this.timedPinProblem(id, timed)) continue;
                 if (pinRefusal(fresh.id, pin, id)) continue;
@@ -13456,7 +13473,7 @@ ${w.repo ?? ''}
                 pickBest: (ids) => {
                   const allowed = new Set(ids.map((x) => placeId(x)));
                   const places = (workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places()).filter((p) => allowed.has(placeId(p.id)));
-                  const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isCargoRepo(fresh.repo) && !fresh.pair), kind, workflows, first);
+                  const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.pair), kind, workflows, first);
                   return p ? { id: p.pick.id, why: p.why } : undefined;
                 },
                 unfitSummary: unfitReasons.slice(0, 4).join('; '),

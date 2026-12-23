@@ -842,16 +842,16 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
     // w7548/w10073: count free ffu build slots (and disk admission) as capacity before placing FFU work.
     // A computer whose ffu build slots are all held or blocked on disk admission (ffuSlotsFull) is excluded
     // so new FFU work queues instead of starting workers that idle waiting for a slot. Unknown (no report) stays.
-    const full = places.filter((p) => p.ffuSlotsFull);
+    const full = places.filter((p) => p.ffuSlotsFull || p.cargoShort);
     if (full.length) {
-      const avail = places.filter((x) => !x.ffuSlotsFull);
+      const avail = places.filter((x) => !x.ffuSlotsFull && !x.cargoShort);
       const p = avail.length ? pickComputer(avail, last, prefs, kind, workflows, live) : undefined;
       if (!p) return undefined;
       const hold = holdOf(prefs);
       const avoid = avoidOf(prefs);
       const usableFull = full.filter((x) => hasRoomFor(x, kind) && !hold.has(x.id) && !avoid.has(x.id));
       if (usableFull.length) {
-        return { pick: p.pick, why: `FFU work, and ${usableFull.map((x) => `${x.id}: ${x.ffuSlotsFull}`).join('; ')}: passed over for a computer with an ffu slot to take; ${p.why}` };
+        return { pick: p.pick, why: `FFU work, and ${usableFull.map((x) => `${x.id}: ${x.ffuSlotsFull ?? x.cargoShort}`).join('; ')}: passed over for a computer with an ffu slot to take; ${p.why}` };
       }
       return p;
     }

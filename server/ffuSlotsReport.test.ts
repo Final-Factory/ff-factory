@@ -78,7 +78,7 @@ test('w5912: the report gives each slot its holder, whether the holder runs, its
   assert.match(s2.why!, /no longer runs, and its work is pushed/);
   // Stopped with an uncommitted edit, used just now: kept for a short wait, not stale yet.
   assert.deepEqual([s3.holderIs, s3.free, s3.stale], ['stopped', false, false], s3.why ?? '');
-  assert.match(s3.why!, /kept 30 min for a short wait/);
+  assert.match(s3.why!, new RegExp(`kept ${Math.round(FFU_SLOT_WAIT_GRACE_MS / 60_000)} min for a short wait`));
   assert.deepEqual([s4.holder, s4.holderIs, s4.free, s4.stale, s4.why], [undefined, undefined, true, false, 'released']);
   // Past the grace the stopped holder's slot is stale too, its edit to be saved on a rescue branch first.
   // From the slot's own last use, which includes the checkout's real file times: NOW was taken when the file loaded, and a
