@@ -462,6 +462,15 @@ export interface SessionInfo {
      * or far: its resume waits for a sandbox on its own computer for HOME_WAIT_MS before a room move (server/resumeMove.ts).
      */
     wait?: boolean;
+    /**
+     * w10659 (PlaceAgain.lightRetire): its light folder is retired above the computer's limit while its work is still open.
+     * "asked": its daemon was asked and may yet keep the folder, which is then its own again; "gone": it is never placed in
+     * that folder again. `deleted`: its daemon said so itself, so a folder of that id is another one. `held`: the clones that were in it, for its next message; `path`: where it was.
+     */
+    retired?: 'asked' | 'gone';
+    deleted?: true;
+    held?: string;
+    path?: string;
   };
   /**
    * Machine sandbox workers (w3507, server/priorityReclaim.ts): its sandbox was last taken for higher-priority queued work
@@ -486,7 +495,7 @@ export interface SessionInfo {
   savedWork?: { sha: string; files: number; pushed: boolean; branch: string; at: string; sideRef?: string };
   /** Placed again in another sandbox than the one it stopped in (w640): its next message says where, then this goes. */
   /** `shared` (w1135): work that is not the game's, resumed on an agent seat beside another agent; its game tree is that agent's. */
-  movedFrom?: { sandbox: string; path: string; at: string; why: string; branch: string; shared?: true; light?: true };
+  movedFrom?: { sandbox: string; path: string; at: string; why: string; branch: string; shared?: true; light?: true; /** w10659: its light folder was retired; the clones it held, "" when none or not known. */ retired?: string };
   /**
    * Its Live view ended because its sandbox was released while it waited (w1582, server/placeAgain.ts liveLostNote): its
    * next message asks it to stage the view again with these settings, then this goes.

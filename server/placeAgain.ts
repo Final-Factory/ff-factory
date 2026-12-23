@@ -22,6 +22,7 @@
  * moved worker resumes its own conversation (Claude Code finds a session by its id in any project folder: measured on
  * 2026-10-07 with the CLI 2.1.292 and the Agent SDK's 2.1.284) and its next message says where it is now.
  */
+import { RETIRED_HELD, type LightCapMode } from './lightCap.ts';
 import { kindBarOf, settingSays, workBarsOf, type WorkBar } from '../shared/workSettings.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { gameSandboxes, isLight } from '../shared/sandboxKind.ts';
@@ -33,6 +34,7 @@ import type { SaveResult } from './saveWork.ts';
 import { unityInstanceName } from '../shared/unityInstance.ts';
 import type { WorkPriority } from '../shared/types.ts';
 import { PREEMPT_STANDS_MS, RECLAIM_STANDS_MS, outrankedOn, pickReclaim, preemptNotice, preemptResume, protectedUntil, rankOf, topPriority, type Pressure, type SandboxHolders } from './priorityReclaim.ts';
+import { isLightId } from '../machine/lightFolders.ts';
 
 /**
  * A stopped worker's check-in further away than this releases its sandbox. Moving it costs a few minutes when it comes
@@ -67,6 +69,11 @@ export const LIGHT_GRACE_MS = 15 * 60_000;
 /** w5924: a light folder whose delete was refused (unpushed work in it) is tried again after this. */
 export const LIGHT_RETRY_MS = 6 * 3_600_000;
 
+/** w10659: folders one computer retires at once: each is a git check and a delete of some GB beside its agents' work. */
+const RETIRES_AT_ONCE = 2;
+/** w10659: past this a retire's answer is not coming (deleteLightFolder waits 10 min for it). */
+const RETIRE_ANSWER_MS = 15 * 60_000;
+
 /**
  * w6993: config lightSweepLeft as read. Unset is "on" (w7077, lothsahn's go: "turn the light folder sweep on"); a value it
  * does not know (a hand-edited config) is "warn", the side that deletes nothing.
@@ -87,8 +94,11 @@ export function madeAfter(sb: MachineSandbox, at: string): boolean {
   return Number.isFinite(made) && Number.isFinite(left) && made > left;
 }
 
-export function leftLightFolder(s: SessionInfo, live: boolean, now: number): boolean {
-  if (!s.placeReleased || live || s.status !== 'stopped' || s.pendingPermissions.length > 0 || s.queuedSend) return false;
+export function leftLightFolder(s: SessionInfo, live: boolean, now: number, sb?: MachineSandbox): boolean {
+  if (!s.placeReleased || live || s.status !== 'stopped' || s.pendingPermissions.length > 0) return false;
+  // Released before this folder was made: it resumes in a new one (toLight), never here, whatever it has ahead (w10659).
+  if (sb && madeAfter(sb, s.placeReleased.at)) return true;
+  if (s.queuedSend) return false;
   return !(s.wakeAt && Date.parse(s.wakeAt) > now);
 }
 
@@ -445,6 +455,9 @@ export function liveLostNote(l: NonNullable<SessionInfo['liveLost']>): string {
 export function movedNote(m: Pick<Machine, 'id'>, from: NonNullable<SessionInfo['movedFrom']>, to: Pick<MachineSandbox, 'id' | 'path'>): string {
   const branch = from.branch;
   // w5924: agent-only work resumes in a light agent folder of its own.
+  if (from.retired !== undefined) {
+    return `[moved] While you were stopped your light agent folder ${m.id}/${from.sandbox} (\`${from.path}\`) is gone: ${from.why}. You work in a new, empty one now, ${m.id}/${to.id} (\`${to.path}\`). ${from.retired ? `The old one held, all of it on its remotes: ${from.retired}. Clone what you need again here and check out the branch you were on.` : 'What it held was not recorded: clone what you need again here and check out your branch.'} Paths into the old folder are dead, or another worker's by now. Your temp folder ($TMPDIR) and what is in it are as you left them. Files people attached are fetched again by id (fetch_attachment). Then carry on.`;
+  }
   if (from.light) {
     return `[moved] Your work needs only an agent slot, so you now work in a light agent folder of your own, ${m.id}/${to.id} (\`${to.path}\`), not in the game sandbox ${m.id}/${from.sandbox} (${from.why}). It is a plain folder: no game checkout and no Unity editor. Your temp folder ($TMPDIR) and the clones in it are as you left them; keep working in them, or clone into this folder. Nothing of yours in the game sandbox was moved: if you left files there, commit and push them from that sandbox's path only if they are yours. FFU builds still take an ffu slot (\`ffu-slot take\`).`;
   }
@@ -505,6 +518,10 @@ export interface PlaceAgainDeps {
   dropLight?: (machineId: string, id: string) => Promise<unknown>;
   /** w6993: config lightSweepLeft, read live (lightSweepLeftMode; unset is "on", w7077). */
   lightSweepLeft?: () => unknown;
+  /** w10659: the computer's limit on light folders (server/lightCap.ts), or undefined where its daemon cannot retire one. */
+  lightCap?: (m: Machine) => { mode: LightCapMode; cap: number } | undefined;
+  /** w10659: delete the light folder of workers with open work; the daemon also refuses what a new clone would lack. Its answer lists what the folder held. */
+  retireLight?: (machineId: string, id: string) => Promise<string>;
   /** Run the release pass again soon (a worker was just stopped to release its sandbox: w890 frees it within a minute of its turn's end). */
   soon?: () => void;
   /** Runs a release pass (w2026): AgentManager indexes the requests by worker for its length, so workOver, ciWait and waitOn read a worker's own requests, not all of them. */
@@ -618,6 +635,10 @@ export class PlaceAgain {
   private readonly dropRefused = new Map<string, number>();
   /** w6993: the light folders (machine/id@createdAt) lightSweepLeft "warn" has journalled as ones "on" would delete. */
   private readonly leftWarned = new Set<string>();
+  /** w10659: "<machine>/<folder>" being retired (each is in `dropping` too), when a retire of it was refused, and the folders last journalled per computer in warn mode. */
+  private readonly retiring = new Set<string>();
+  private readonly retireRefused = new Map<string, number>();
+  private readonly retireWarned = new Map<string, string>();
   /** "<machine>/<sandbox>" to when and why its last save failed. */
   private readonly saveFailed = new Map<string, { at: number; why: string }>();
   /** Saves under way, for tests to wait on. */
@@ -975,6 +996,7 @@ export class PlaceAgain {
       }
     }
     this.orphanSave(did);
+    this.settleRetired(did);
     this.lightSweep(did);
     for (const line of did) console.log(`place again: ${line}`);
     // A worker stopped to release its sandbox is released by the next pass: do not leave that a minute away (w890).
@@ -1233,7 +1255,7 @@ export class PlaceAgain {
           // released from an earlier folder of this id (placeReleased; a worker placed in a folder has it cleared) left it:
           // its open work resumes in a new folder (toLight), so it holds this one only while it is live, running, asking, or
           // has a check-in or queued message ahead.
-          left = holders.filter((s) => leftLightFolder(s, this.d.isLive(s.id), now));
+          left = holders.filter((s) => !this.retireMarked(s, sb) && leftLightFolder(s, this.d.isLive(s.id), now, sb));
           const mode = lightSweepLeftMode(this.d.lightSweepLeft?.());
           if (mode === 'off' || left.length < holders.length) continue;
           if (mode === 'warn') {
@@ -1270,7 +1292,154 @@ export class PlaceAgain {
           });
         this.pending.add(p);
       }
+      this.lightRetire(m, (id) => sessionsIn(m.id, id), did);
     }
+  }
+
+  /**
+   * w10659: `s` was retired from the folder `sb` itself, not an earlier one of its id, so while `sb` is listed it holds it:
+   * no answer settled it yet ("asked"), or the folder was taken for gone and is not ("gone": its drive was away).
+   */
+  private retireMarked(s: SessionInfo, sb: MachineSandbox): boolean {
+    const r = s.placeReleased;
+    return !!r?.retired && !r.deleted && r.sandbox === sb.id && !madeAfter(sb, r.at);
+  }
+
+  /** w10659: the folder `s` was retired from is there after all, long enough after the ask that no older list says so, and nobody else's. */
+  private stillThere(s: SessionInfo, sb: MachineSandbox | undefined, now: number): boolean {
+    return this.listedAgain(s, sb) && now - Date.parse(s.placeReleased!.at) > RETIRE_ANSWER_MS;
+  }
+
+  private listedAgain(s: SessionInfo, sb: MachineSandbox | undefined): boolean {
+    if (!sb || sb.status !== 'ready' || !this.retireMarked(s, sb)) return false;
+    for (const o of this.d.sessions()) if (o !== s && o.machineId === s.machineId && o.machineSandbox === sb.id && !o.placeReleased) return false;
+    return true;
+  }
+
+  /**
+   * w10659: what a retire with no answer came to (the portal restarted, or the link broke), read from the folders each computer
+   * lists: gone when its folder is not among them, its worker's again when it is still there after RETIRE_ANSWER_MS. Until then
+   * no turn starts there (answer): the daemon may be deleting it. One taken for gone that is listed again is its worker's again. A worker with open work whose folder is gone with nothing
+   * recorded gets a new one too, where the limit is not off. A computer that lists no light folder at all may just not have read them, so only the asked
+   * ones are settled there, and only after the wait.
+   */
+  private settleRetired(did: string[]) {
+    if (!this.d.machines) return;
+    const now = this.now();
+    const on = new Map([...this.d.machines()].filter((m) => m.sandboxes && this.d.online(m.id)).map((m) => [m.id, m]));
+    for (const s of this.d.sessions()) {
+      const r = s.placeReleased;
+      if (r ? !r.retired : !isLightId(s.machineSandbox)) continue;
+      const m = s.machineId ? on.get(s.machineId) : undefined;
+      if (!m || this.placing.has(s.id) || this.retiring.has(`${m.id}/${r?.sandbox}`)) continue;
+      const sb = m.sandboxes!.find((x) => x.id === (r?.sandbox ?? s.machineSandbox));
+      const listed = m.sandboxes!.some((x) => isLight(x) && x.status === 'ready');
+      if (r?.retired === 'gone') {
+        if (this.stillThere(s, sb, now)) this.unretire(s);
+      } else if (r) {
+        const late = now - Date.parse(r.at) > RETIRE_ANSWER_MS;
+        if (!sb || madeAfter(sb, r.at)) {
+          if (listed || late) this.retired(s, '');
+        } else if (late && sb.status === 'ready') this.unretire(s);
+      } else if (!sb && listed && (this.d.lightCap?.(m)?.mode ?? 'off') !== 'off' && s.status === 'stopped' && !this.d.isLive(s.id) && now - Date.parse(s.lastActivityAt) > LIGHT_GRACE_MS && !this.d.workOver(s)) {
+        s.placeReleased = { at: new Date(now).toISOString(), sandbox: s.machineSandbox!, branch: '', why: 'its light agent folder is not on its computer any more', retired: 'gone' };
+        this.d.save(s);
+        did.push(`${s.id} gets a new light agent folder when it resumes: ${m.id} does not list its own, ${s.machineSandbox}, any more (w10659)`);
+      }
+    }
+  }
+
+  /**
+   * w10659: while `m` has more light folders than its limit (server/lightCap.ts), retire those of workers that only wait, a
+   * few at once: first the ones with no check-in, the longest stopped first, then the one whose check-in is farthest off (the
+   * next one due would only need a new folder at once). The sweep above has taken the free ones and the finished workers' already. A folder
+   * goes only when everyone in it is stopped with nothing due within RELEASE_AFTER_MS, and its daemon finds nothing in it that
+   * a new clone would lack; a refused one is asked about again after LIGHT_RETRY_MS. Its workers are marked before the ask, so
+   * a message meanwhile waits for the answer (answer) and no turn starts in a folder that is going.
+   */
+  private lightRetire(m: Machine, sessionsIn: (id: string) => SessionInfo[], did: string[]) {
+    const now = this.now();
+    const folders = (m.sandboxes ?? []).filter((sb) => isLight(sb) && sb.status === 'ready' && !this.dropping.has(`${m.id}/${sb.id}`));
+    const limit = this.d.lightCap?.(m);
+    if (!limit || !this.d.retireLight || limit.mode === 'off' || folders.length <= limit.cap) return;
+    const waiting = folders
+      .filter((sb) => !sb.lingering?.length && !(now - Date.parse(sb.createdAt) < LIGHT_GRACE_MS) && now - (this.retireRefused.get(`${m.id}/${sb.id}`) ?? -Infinity) >= LIGHT_RETRY_MS)
+      .map((sb) => ({ sb, here: sessionsIn(sb.id) }))
+      .filter(({ sb, here }) => here.some((s) => !s.placeReleased) && here.every((s) => !this.retireMarked(s, sb) && this.mayRetire(s, sb, now)))
+      .map((f) => {
+        const out = f.here.filter((s) => !s.placeReleased);
+        return { ...f, since: Math.max(...out.map((s) => Date.parse(s.lastActivityAt) || 0)), due: Math.min(...out.map((s) => (s.wakeAt ? Date.parse(s.wakeAt) || 0 : Infinity))) };
+      })
+      .sort((a, b) => (a.due === b.due ? a.since - b.since : b.due - a.due));
+    const under = [...this.retiring].filter((k) => k.startsWith(`${m.id}/`)).length;
+    const over = folders.length - limit.cap;
+    if (limit.mode === 'warn') {
+      const which = waiting.slice(0, over).map((f) => f.sb.id).join(', ');
+      if (which && this.retireWarned.get(m.id) !== which) {
+        this.retireWarned.set(m.id, which);
+        console.log(`place again: ${m.id} has ${folders.length} light agent folders, its limit is ${limit.cap}: would retire ${which} (lightFolderCap "warn", w10659)`);
+      }
+      return;
+    }
+    for (const { sb, here, since } of waiting.slice(0, Math.min(over, RETIRES_AT_ONCE - under))) {
+      const key = `${m.id}/${sb.id}`;
+      const out = here.filter((s) => !s.placeReleased);
+      for (const s of out) {
+        s.placeReleased = { at: new Date(now).toISOString(), sandbox: sb.id, branch: '', why: `${m.id} had ${folders.length} light agent folders, more than its limit of ${limit.cap}, and its worker was waiting`, retired: 'asked', path: sb.path };
+        this.d.save(s);
+      }
+      this.dropping.add(key);
+      this.retiring.add(key);
+      did.push(`retiring the light agent folder ${key} of ${out.map((s) => s.id).join(', ')}, stopped for ${span(now - since)}: ${folders.length} folders, the limit is ${limit.cap} (w10659)`);
+      const p = this.d
+        .retireLight(m.id, sb.id)
+        .then((text) => {
+          const held = text.includes(RETIRED_HELD) ? text.slice(text.indexOf(RETIRED_HELD) + RETIRED_HELD.length) : '';
+          for (const s of out) this.retired(s, held, text.startsWith('Deleted light folder'));
+          console.log(`place again: retired the light agent folder ${key}${held ? `, which held ${held}` : ''}`);
+        })
+        .catch((e) => {
+          const why = (e as Error).message;
+          this.retireRefused.set(key, this.now());
+          // Refused: the folder is untouched and theirs. No answer: settleRetired finds out from the computer's own list.
+          if (/^delete refused|agent\(s\) still run/.test(why)) for (const s of out) this.unretire(s);
+          console.warn(`place again: light agent folder ${key} not retired: ${why}`);
+        })
+        .finally(() => {
+          this.dropping.delete(key);
+          this.retiring.delete(key);
+          this.pending.delete(p);
+          this.changes++;
+          this.d.drain();
+        });
+      this.pending.add(p);
+    }
+  }
+
+  /** w10659: whether a worker's light folder may go: its work is over, it left, or it is stopped with nothing about to start. */
+  private mayRetire(s: SessionInfo, sb: MachineSandbox, now: number): boolean {
+    if (this.d.isLive(s.id) || s.status !== 'stopped' || s.pendingPermissions.length || this.placing.has(s.id)) return false;
+    if (s.placeReleased && madeAfter(sb, s.placeReleased.at)) return true;
+    if (s.queuedSend) return false;
+    if (s.placeReleased || this.d.workOver(s)) return !(s.wakeAt && Date.parse(s.wakeAt) > now);
+    if (s.wakeAt && Date.parse(s.wakeAt) - now <= RELEASE_AFTER_MS) return false;
+    if (s.backgroundJobs?.length || s.backgroundTasks || this.d.pairHold?.(s) || this.d.liveHold?.(s)) return false;
+    return now - Date.parse(s.lastActivityAt) >= RELEASE_AFTER_MS;
+  }
+
+  private retired(s: SessionInfo, held: string, deleted = false) {
+    if (!s.placeReleased?.retired) return;
+    s.placeReleased.retired = 'gone';
+    if (held) s.placeReleased.held = held;
+    if (deleted) s.placeReleased.deleted = true;
+    this.d.save(s);
+    this.d.note(s.id, `Its light agent folder ${s.machineId}/${s.placeReleased.sandbox} was deleted to free disk space while it waited (w10659): ${held ? `it held ${held}, all on its remotes` : 'its work is on its remotes'}. It resumes in a new one.`);
+  }
+
+  private unretire(s: SessionInfo) {
+    if (!s.placeReleased?.retired) return;
+    delete s.placeReleased;
+    this.d.save(s);
   }
 
   private orphanSave(did: string[]) {
@@ -1377,6 +1546,7 @@ export class PlaceAgain {
     if (!r || !info.machineId || this.d.isLive(info.id)) return undefined;
     const busy = this.placing.get(info.id);
     if (busy) return `being placed again in ${busy.machine}/${busy.sandbox}`;
+    if (r.retired === 'asked' && this.d.online(info.machineId)) return `being placed again: ${info.machineId} is checking whether its light agent folder can go (w10659)`;
     const m = this.d.machine(info.machineId);
     if (!m) return undefined;
     if (!this.d.online(m.id)) return `${m.id} is offline: it is placed again once its daemon is back`;
@@ -1416,7 +1586,7 @@ export class PlaceAgain {
       const own = m.sandboxes?.find((x) => x.id === info.machineSandbox);
       // w6993: not a folder the light sweep is deleting (its work would go with it), and not a folder made after it left:
       // lightName reuses the first free id, so that one is another worker's, not the one it left.
-      if (isLight(own) && own!.status === 'ready' && !this.dropping.has(`${m.id}/${own!.id}`) && !madeAfter(own!, r.at)) {
+      if ((r.retired !== 'gone' || this.stillThere(info, own, this.now())) && isLight(own) && own!.status === 'ready' && !this.dropping.has(`${m.id}/${own!.id}`) && !madeAfter(own!, r.at)) {
         // Its own folder is still there: it resumes in it, as it left it.
         this.changes++;
         delete info.placeReleased;
@@ -1424,6 +1594,8 @@ export class PlaceAgain {
         this.d.save(info);
         return undefined;
       }
+      // Moved now, it would leave that folder to the sweep, whose delete does not look for files outside a repository.
+      if (r.retired === 'gone' && this.listedAgain(info, own)) return `waiting to see whether its light agent folder ${m.id}/${own!.id}, taken for gone and listed again, is still there (w10659)`;
       void this.toLight(info, m);
       return `being placed in a new light agent folder on ${m.id} (its work needs only an agent slot, w5924)`;
     }
@@ -1483,7 +1655,7 @@ export class PlaceAgain {
       const fresh = this.d.machine(m.id) ?? m;
       const from = info.machineSandbox!;
       const old = fresh.sandboxes?.find((x) => x.id === from);
-      info.movedFrom = { sandbox: from, path: old?.path ?? from, at: new Date(this.now()).toISOString(), why: r.why, branch: r.branch, light: true };
+      info.movedFrom = { sandbox: from, path: r.path ?? old?.path ?? from, at: new Date(this.now()).toISOString(), why: r.why, branch: r.branch, light: true, ...(r.retired ? { retired: r.held ?? '' } : {}) };
       info.machineSandbox = sb.id;
       for (const x of fresh.sandboxes ?? []) x.sessionIds = x.id === sb.id ? [...x.sessionIds.filter((i) => i !== info.id), info.id] : x.sessionIds.filter((i) => i !== info.id);
       this.d.saveMachine(fresh);
@@ -1491,7 +1663,7 @@ export class PlaceAgain {
       backFrom(info, this.now());
       this.d.save(info);
       const where = `in its own light agent folder ${m.id}/${sb.id} (its work needs only an agent slot, w5924)`;
-      this.d.note(info.id, `Placed again ${where}; it was in ${m.id}/${from}, whose branch ${r.branch} is untouched.`);
+      this.d.note(info.id, `Placed again ${where}; it was in ${m.id}/${from}${r.branch ? `, whose branch ${r.branch} is untouched` : ''}.`);
       this.d.report?.(`[machines] ${info.id} "${info.title}" resumes ${where}: it had left ${m.id}/${from} (${r.why}).`);
       console.log(`place again: ${info.id} placed ${where}`);
     } catch (e) {

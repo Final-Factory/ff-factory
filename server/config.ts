@@ -1,4 +1,5 @@
 import type { MoveRescueConfig } from './moveRescue.ts';
+import type { LightFolderCapConfig } from './lightCap.ts';
 import type { CheckoutPinConfig } from './checkoutPin.ts';
 import type { PortalSshConfig } from './machineSsh.ts';
 import type { AttachmentConfig } from './attachments.ts';
@@ -411,6 +412,12 @@ export interface Config {
    * line (the recovery switch). Read live.
    */
   lightSweepLeft?: 'off' | 'warn' | 'on';
+  /**
+   * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
+   * everywhere, each computer's limit its agent cap for light work (totalAgentCapOf). `machines` gives a computer its own
+   * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.
+   */
+  lightFolderCap?: LightFolderCapConfig;
   /**
    * w5985 (server/agentCensus.ts, placementCountOf): "on" makes placement count a machine's agents as capFull does (turns
    * sent and not yet reported included, standing agents too) and take the larger of that and its daemon's census while
