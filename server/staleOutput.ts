@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { OwnLeftoverPlan } from './ownLeftovers.ts';
 import { boundedSizes, guardedMediaFolder } from './homeWalk.ts';
 import { onInstallDrive } from './rootFence.ts';
+import { runFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
 import { fenceToRoot, hasLocalWork, neverDelete, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type FailedLeftoverCache, type PassOptions } from './cleanup.ts';
 
 /**
@@ -397,6 +398,8 @@ export async function cleanupPass(o: {
   deadSlotCaches?: () => Promise<string | undefined>;
   /** w9564: skip `.ffclean-*` folders that failed with ENOTEMPTY while unchanged. */
   failedLeftovers?: FailedLeftoverCache;
+  /** w10337: the last step that removes anything (server/ffuFloor.ts): released ffu slots' whole targets, only while the drive is still under the FFU floor. */
+  floor?: FfuFloorStep;
   /** Ends the plan's strays, before its items go (a deleted file's space comes back only when its writer ends); not in a dry run. */
   /** Asked right before an item's removal: a reason to keep it now, or undefined (w5502: a runner's job started since the plan). */
   busyNow?: (it: CleanupItem) => Promise<string | undefined>;
@@ -524,6 +527,13 @@ export async function cleanupPass(o: {
     // Ends the plan's strays, before its items go (a deleted file's space comes back only when its writer ends).
     if (plan.strays?.length && o.endStrays) await o.endStrays(plan.strays).catch(() => undefined);
     await removeNow('removeStale', plan.items);
+  }
+  // w10337: after everything safer went. A warm target is taken only when nothing else made the room.
+  const floor = o.floor;
+  if (floor && !dry && o.mode === 'on') {
+    const fenced = { ...floor, plan: async () => fence(await floor.plan()) };
+    const run = await timed('ffu floor', () => runFfuFloor(fenced, remove).catch((e) => (floor.report?.(`ffu floor (w10337) failed: ${(e as Error).message}`), undefined)));
+    if (run) add(run);
   }
   // On Windows nothing off the install drive is measured or listed (w1755, lothsahn: "You need to only look at v:.  Stop
   // messing with my c:"): a listed C: folder was a clean-up worker's cue to measure it.

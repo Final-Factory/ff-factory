@@ -9,6 +9,7 @@ import { Store } from './store.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo } from '../shared/types.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
+import { until } from './testWait.ts';
 
 /**
  * w535: the orchestrators compact their conversations by themselves, between turns, once the context or a turn's cost
@@ -57,14 +58,6 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }, orchestra
 
 /** w1749: the retries' waits here, ms (the portal's are 10 s to 5 min). */
 const RETRIES = [30, 30, 30, 30, 30];
-
-async function until(pred: () => boolean, what: string, ms = 4000) {
-  const end = Date.now() + ms;
-  while (!pred()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 5));
-  }
-}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const systemLines = (store: Store, id: string) => store.readTranscript(id).filter((e) => e.kind === 'system').map((e) => ('text' in e ? e.text : ''));
@@ -167,6 +160,22 @@ test('past the threshold, an orchestrator compacts by itself after its turn: one
   await sleep(60);
   assert.equal(compactions.length, 1);
   assert.equal(auto.check(o.info.id), 'not due');
+});
+
+test('w10436: a file write that blocks the process in the turn delays the compaction, and does not lose it', async (t) => {
+  const { store, compactions, make, say } = setup(t);
+  const o = make();
+  const append = store.append.bind(store);
+  let blocked = 0;
+  store.append = (id, e) => {
+    // The reply's line, as on a disk that stalls: longer than the wait below allows.
+    if (e.kind === 'assistant' && !blocked++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600);
+    return append(id, e);
+  };
+  say(o.info.id, 'a long one #ctx 60000');
+  await until(() => compacted(store, o.info.id).length === 1 && o.info.status === 'idle' && !!o.info.lastCompaction, 'the automatic compaction', 500);
+  assert.equal(blocked > 0, true);
+  assert.equal(compactions.length, 1);
 });
 
 test('the dispatcher gets the same, with its own focus', async (t) => {
@@ -291,7 +300,8 @@ function quietSetup(t: Parameters<typeof setup>[0], idleSeconds: number) {
   const env = setup(t, { compactAtTokens: 50_000, compactHardAtTokens: 100_000, compactIdleSeconds: idleSeconds });
   const turnEnds: number[] = [];
   const compactedAt: number[] = [];
-  env.sessions.events.on('turnEnd', (_h: SessionHandle, _text: string, meta?: TurnEndMeta) => {
+  // w10436: ahead of AutoCompactor's own listener, so a process held up between the two never makes the quiet wait look short.
+  env.sessions.events.prependListener('turnEnd', (_h: SessionHandle, _text: string, meta?: TurnEndMeta) => {
     if (!meta?.compaction) turnEnds.push(Date.now());
   });
   const real = env.sessions.compact;
@@ -309,7 +319,7 @@ test('w1538: above the soft threshold, after the quiet wait with no message, it 
   await until(() => o.info.status === 'idle' && turnEnds.length === 1, 'the turn');
   await sleep(100);
   assert.equal(compactions.length, 0, 'not at the turn end: under 100,000 tokens it waits for quiet');
-  assert.match(auto.check(o.info.id), /^not yet: the context passed 50,000 tokens; it compacts after 0.4 s without a turn/);
+  assert.match(auto.check(o.info.id, turnEnds[0] + 100), /^not yet: the context passed 50,000 tokens; it compacts after 0.4 s without a turn/);
   await until(() => compacted(store, o.info.id).length === 1, 'the compaction after the quiet wait');
   assert.equal(compactions.length, 1);
   assert.equal(compactions[0].auto?.trigger, 'tokens');

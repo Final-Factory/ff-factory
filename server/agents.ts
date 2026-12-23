@@ -1328,6 +1328,7 @@ export class Agents {
       recentCommits: () => this.recentCommits,
       room: () => this.roomNow(),
       roomFacts: () => this.roomFacts(),
+      diskRefused: (workId, id, why) => machines.diskRefused(workId, id, why),
       legacyFit: (w) => legacyFit(this.places(), w),
       heldFor: (m, w) => this.heldFor(m, w),
       timedFacts: (t) => timedFacts(this.places(), this.placement(), t),
@@ -13223,6 +13224,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     const cargoOn = role === 'dispatcher' && ffuCargo && !a.disk_cleanup ? (lightOn ?? this.newWorkOn(a.sandbox, a.machine)) : undefined;
     const cargoDisk = cargoOn ? this.machines.diskRoom(cargoOn) : undefined;
     const cargoNo = cargoDisk ? cargoShortOf(cargoDisk.freeBytes, cargoDisk.warnGB) : undefined;
+    if (cargoNo) this.machines.diskRefused(w!.id, cargoOn!, cargoNo);
     if (cargoNo) throw new Error(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${cargoNo}. Leave it Queued: it starts there, or on a computer with room, once the clean-up frees the drive.`);
     if (cargoOn && !w!.pair) {
       const ffuPlace = this.places().find((p) => placeId(p.id) === placeId(cargoOn));
@@ -13441,6 +13443,7 @@ ${w.repo ?? ''}
             this.placeAgain.withClaimsMemo(() => {
               const facts = this.roomFacts();
               const fitting = roomForWork(facts, fresh, pinIds);
+              for (const u of fitting.unfit) this.machines.diskRefused(fresh.id, u.id, u.why);
               const workflows = changesWorkflows(`${fresh.title}\n${fresh.brief}\n${fresh.repo ?? ''}\n`);
               const first: FirstKind | false = needsLive(fresh, prompt) ? 'live' : needsBuild(fresh, prompt) ? 'build' : timedKind(needsTimed(fresh, prompt));
               const timed = timedKind(needsTimed(fresh, prompt));

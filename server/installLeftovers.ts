@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { FfuFloorMode } from './ffuFloor.ts';
 import { dropNested, hasLocalWork, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
 import { expandShortNamesAsync, mentions, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
@@ -206,6 +207,12 @@ export interface InstallLeftoverSettings {
    */
   ffuSlotLowMode: 'trim' | 'whole';
   /**
+   * w10337 (server/ffuFloor.ts): keep the free space a new FFU worker needs. 'on': passes start above that floor, and a pass still
+   * under it at its end takes released slots' whole targets, the longest unwritten first, until it is met. 'warn': the same, but
+   * that last step only says what it would take. 'off': neither, as before w10337.
+   */
+  ffuFloorMode: FfuFloorMode;
+  /**
    * w9544 (building on w9542): dead-leftover rules for strictly unreusable leftovers that never touch warm caches:
    * stale ParrelSync clones (`<slot>_clone_<N>`), stray sibling cargo targets inside an ffu slot (`target-*` with
    * CACHEDIR.TAG), and old git-ignored `cicd/builds` in a sandbox.
@@ -268,6 +275,7 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   runnerLowMode: 'prune',
   runnerLowKeepHours: 1,
   ffuSlotLowMode: 'trim',
+  ffuFloorMode: 'warn',
   deadLeftoversMode: 'on',
   ffuNestedTargetMode: 'warn',
   ffuNestedSettleMinutes: 60,
@@ -284,13 +292,14 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
     ...(cfg.runnerLowMode === undefined ? {} : { runnerLowMode: cfg.runnerLowMode }),
     ...(cfg.runnerTargetMode === undefined ? {} : { runnerTargetMode: cfg.runnerTargetMode }),
     ...(cfg.ffuSlotLowMode === undefined ? {} : { ffuSlotLowMode: cfg.ffuSlotLowMode }),
+    ...(cfg.ffuFloorMode === undefined ? {} : { ffuFloorMode: cfg.ffuFloorMode }),
     ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
     ffuNestedTargetMode: ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : 'warn',
   });
@@ -328,6 +337,14 @@ export function ffuSlotLowModeLine(cfg: { ffuSlotLowMode?: unknown }): string {
   return `released ffu slot targets above the critical line: ${mode === 'trim' ? 'trimmed to the cap, the newest kept warm' : 'taken whole'}: ${mode}${said} (w8942)`;
 }
 
+/** The daemon's start line for ffuFloorMode (w10337), so a person sees a daemon.json switch took. */
+export function ffuFloorModeLine(cfg: { ffuFloorMode?: unknown }): string {
+  const v = cfg.ffuFloorMode;
+  const mode = runnerFirstSettings(cfg).ffuFloorMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuFloorMode)' : ` (daemon.json ffuFloorMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `the free space a new FFU worker needs, kept by the clean-up (released slot targets last): ${mode}${said} (w10337)`;
+}
+
 /** The daemon's start line for runnerTargetMode (w8741, rule ffu-runner-target of w6291), so a person sees a daemon.json switch took. */
 export function runnerTargetModeLine(cfg: { runnerTargetMode?: unknown }): string {
   const v = cfg.runnerTargetMode;
@@ -348,7 +365,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode' | 'ffuNestedTargetMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode' | 'ffuNestedTargetMode' | 'ffuFloorMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -378,6 +395,7 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     runnerLowMode: r.runnerLowMode === 'prune' || r.runnerLowMode === 'whole' ? r.runnerLowMode : d.runnerLowMode,
     runnerLowKeepHours: n('runnerLowKeepHours', 0, 24 * 365),
     ffuSlotLowMode: r.ffuSlotLowMode === 'trim' || r.ffuSlotLowMode === 'whole' ? r.ffuSlotLowMode : d.ffuSlotLowMode,
+    ffuFloorMode: r.ffuFloorMode === 'off' || r.ffuFloorMode === 'warn' || r.ffuFloorMode === 'on' ? r.ffuFloorMode : d.ffuFloorMode,
     ffuNestedTargetMode: r.ffuNestedTargetMode === 'off' || r.ffuNestedTargetMode === 'warn' || r.ffuNestedTargetMode === 'on' ? r.ffuNestedTargetMode : d.ffuNestedTargetMode,
     ffuNestedSettleMinutes: n('ffuNestedSettleMinutes', 15, 7 * 24 * 60),
     deadLeftoversMode: r.deadLeftoversMode === 'off' || r.deadLeftoversMode === 'warn' || r.deadLeftoversMode === 'on' ? r.deadLeftoversMode : d.deadLeftoversMode,
@@ -585,7 +603,7 @@ export function ffuSlotBusyNow(
     }
     if (!it.ffuSlot) return undefined;
     if (!root) return 'no install root to read the slot state again';
-    let slot: { holder?: string; takenAt?: string; usedAt?: string } | undefined;
+    let slot: { holder?: string; freedFrom?: string; takenAt?: string; usedAt?: string } | undefined;
     try {
       slot = readSlotState(root).slots.find((x) => x.id === it.ffuSlot!.id);
     } catch (e) {
@@ -594,17 +612,18 @@ export function ffuSlotBusyNow(
     const mark = ffuSlotMark(slot);
     if (mark !== it.ffuSlot.mark) return `ffu ${it.ffuSlot.id} was taken since the plan (holder@takenAt@usedAt ${it.ffuSlot.mark} → ${mark})`;
     // A holder that was down at the plan and runs or can resume now (a fresh guard, not the pass's).
-    if (slot?.holder && guard) {
+    const holder = slot?.holder ?? (it.ffuSlot.strict ? slot?.freedFrom : undefined);
+    if (holder && guard) {
       let g: CleanupGuard;
       try {
         g = guard();
       } catch (e) {
         return `the sessions could not be read again (${(e as Error).message})`;
       }
-      if (ffuHolderUp(slot.holder, g)) return `ffu ${it.ffuSlot.id}'s holder ${slot.holder} runs or can resume again`;
+      if (ffuHolderUp(holder, g)) return `ffu ${it.ffuSlot.id}'s holder ${holder} runs or can resume again`;
     }
-    const list = await procs();
-    if (!list) return 'the process list could not be read again';
+    const list = await (it.ffuSlot.strict ? freshProcs() : procs());
+    if (!list || (it.ffuSlot.strict && !list.length)) return 'the process list could not be read again';
     const runners = cargoTargetRunners(it.path, list);
     if (runners.length) return `a program runs from it since the plan (pid ${runners[0].pid})`;
     const busy = await cargoTargetBusy(it.path, path.join(path.dirname(it.path), 'ffu'), list, Infinity, now(), runners);
@@ -1430,6 +1449,16 @@ export async function planInstallLeftovers(o: {
    * runner's cargo target's stale units instead.
    */
   critical?: boolean;
+  /**
+   * w10337: the pass is low only by the line raised for FFU room, and the drive is still above the floor: a held slot's stale
+   * units narrow only until it fits the cap, as a released one's do, and its warm units stay.
+   */
+  aboveFfuFloor?: boolean;
+  /**
+   * w10337: the plan of a pass's last step (server/ffuFloor.ts), with scope 'ffu-slots': a slot freed from a worker that can still
+   * resume is kept as held, contended or not, and an empty process list counts as unread (a Mac where `ps` may not run gives one).
+   */
+  floor?: boolean;
   /** A low pass says which check kept a temp folder's rebuildable caches once they reach this size (plan.held; default 256 MiB). */
   heldMinBytes?: number;
   /** Session folders of finished workers: stopped, every request they were on closed, held only by the reopen window (w2223). */
@@ -2028,10 +2057,11 @@ export async function planInstallLeftovers(o: {
       // w8597 (seventh review): a slot freed while others waited and not yet taken counts as its old holder's: a trim there would
       // change the target times the slot rules read as its use, and its warm target waits for the next taker
       const rec = ffuState.slots.find((x) => x.id === e.name);
-      const holder = rec?.holder ?? (rec?.freedContended ? rec.freedFrom : undefined);
+      const holder = rec?.holder ?? (rec?.freedContended || o.floor ? rec?.freedFrom : undefined);
       const holding = holderUp(holder) ? `held by running or resumable worker ${holder}` : undefined;
       const running = runners.length ? `${runners.length === 1 ? 'a program runs' : `${runners.length} programs run`} from it (pid ${runners[0].pid}: ${runners[0].cmd.slice(0, 120)})` : undefined;
       if (firstOnly && !firstSweep && (holding || running)) continue;
+      if (o.floor && !eps?.length) continue;
       const newest = await newestTopWrite(target);
       const recent = newest > now - settleMs ? `written ${agoText(now - newest)} ago, within the settle time` : undefined;
       const kept = holding ?? running ?? recent;
@@ -2042,11 +2072,11 @@ export async function planInstallLeftovers(o: {
       // verdicts are dropped (they are the first part's) and a slot not taken whole goes on to the sweep below; its items carry no mark (ffuSlotBusyNow
       // refuses a marked item whose holder runs), only the re-check every ffu slot item gets (a program running from it).
       if (firstOnly) {
-        const ffuSlot = { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) };
+        const ffuSlot = { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)), ...(o.floor ? { strict: true as const } : {}) };
         const whose = holder ? `its holder ${holder} neither runs nor can resume` : 'no worker holds the slot';
         if (kept) {
           if (!firstSweep) continue;
-        } else if (o.low && !trimMode) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is ${o.critical ? 'critically low' : 'low'}, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
+        } else if (o.low && !trimMode && !(o.aboveFfuFloor && !o.critical)) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is ${o.critical ? 'critically low' : 'low'}, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         else if (now - newest > s.ffuSlotIdleDays * DAY) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, ${whose}, nothing runs from it and nothing in it was written for ${s.ffuSlotIdleDays} days; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         if (!firstSweep || items.has(target)) continue;
       }
@@ -2095,7 +2125,7 @@ export async function planInstallLeftovers(o: {
           hours = h;
           const after = bytes - plan.bytes - Math.max(0, incIdle - plan.incrementalBytes) - leaf.bytes;
           // w8942: a released target on a low pass above the critical line narrows only until it fits the cap.
-          if ((!o.low || (trimMode && released)) && !(cap && after > cap)) break;
+          if ((!o.low || (trimMode && (released || o.aboveFfuFloor))) && !(cap && after > cap)) break;
         }
         const rawMembers = plan?.paths ?? [];
         const deduped = leaf.paths.length ? [...rawMembers.filter((p) => !leaf.paths.some((d) => within(p, d))), ...leaf.paths] : rawMembers;

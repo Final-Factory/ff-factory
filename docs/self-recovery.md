@@ -960,7 +960,8 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
 - **A pass every 15 minutes while free space is below the soft threshold** (`softFreeGB`), which also runs
   the rules that empty whole caches. On the portal's dedicated VM the soft threshold defaults to its warn level,
   **20 GB** (`hostSoftFreeGB`, w1101; it was warn + 40 = 120 GB for BEAST's sandbox drive, when the portal ran there and
-  kept sandboxes); on the machines it is **80 GB**. The volumes
+  kept sandboxes); on the machines it is **80 GB**. A computer with ffu slots
+  starts these passes under 45 GB of its sandbox drive already, above the 30 GB FFU work needs (w10337, docs/ffu-sandboxes.md, "Room for FFU work"). The volumes
   measured are the disk's: the home folder's, (host) the data folder's and `hostDiskPaths`, (machine) the clone's
   and the sandboxes'; the fullest one counts. A RAM-backed filesystem (tmpfs, ramfs) never counts, and the temp
   folder is shown apart (`temp` in the summary: RAM, or a disk volume of its own) unless it is on that disk (w566:
@@ -1527,6 +1528,12 @@ every worker's PATH read it (`machine/leftovers.ts`, beside `ff-leftovers list/e
   not listed", and `check` calls it KEEP. In w5165 (LothDesktop, 2026-11-23) the 12 slots read 1.3 GB each (15.7 GB) as
   DELETE, `remove` refused them, emptying them with `remove-slot` freed almost nothing, and the emptied slots stayed DELETE
   rows at 0 MB.
+  Each row is printed once judged (folders needing no git check first, four at a time), and the command stops 90 s after its
+  start (`--seconds <n>`, 0 for none; w10362). A step with no progress for 60 s, or still waiting at the end, is printed as
+  `STALLED` with the repo or read it waited on; its folder is KEEP, the ones never reached are listed under `NOT JUDGED`, and
+  the exit code is 3. Why: on LothDesktop, 2026-12-23, it looked hung for 19 minutes. With the CPUs at 100% and about 160
+  threads queued every process start took 2-9 s (`whoami` too), and it started about nine gits per repo for 102 repos, one
+  after another, and printed nothing before the last.
 - `ff-leftovers check <path>...`: the same verdict for paths about to be deleted; exit 1 if any is to be kept. The check's own
   process and the shells that ran it never count as "a running process plays from" a slot (w3204).
 - `ff-leftovers remove-slot <slot>...`: empties idle player slots (`<install>/players/slot<K>-<P>`) as `player_slots.py prune`
@@ -1941,6 +1948,12 @@ Why this is safe, with the builds that measured it: `docs/sandbox-disk.md`, "Sce
 caches whole of the one idle sandbox whose project was opened longest ago, costing its next build the cold numbers above. Before
 w2752 a pass wiped whole caches after 48 h unused, over 6 GB, and in every idle sandbox while space was low. Every entry is
 renamed first, so one with an open file is skipped.
+
+**A lock a dead editor left** (w10337, `server/staleLock.ts`): `Temp/UnityLockfile` alone no longer keeps a project's stale
+cache entries. It counts as stale when the running processes could be read, no Unity process names the project, no editor runs
+without naming one, and `Temp` was not written for 24 h; any doubt keeps it held. Under `ffuFloorMode` `"warn"` (the default)
+the pass only logs `Unity lock looks stale`, under `"on"` it takes the stale entries, and `"off"` reads the file alone, as
+before. The last-resort rule that takes a project's caches whole still goes by the file.
 
 **Seeds.** A new sandbox's Library comes from the configured `librarySeed`, which keeps its caches (a warm start; lothdesktop's is
 0.7 + 2.5 GB). When the seed is missing the copy falls back to the main clone's or a sandbox's Library, and now leaves their
