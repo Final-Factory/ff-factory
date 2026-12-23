@@ -20,6 +20,7 @@ import { UNRECORDED_ACCOUNT, zeroTok, type ModelTok } from '../shared/spend.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo, TranscriptEvent, UserInfo, WorkItem } from '../shared/types.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
+import { until } from './testMachine.ts';
 
 /**
  * Whose Claude pool and GitHub token a request's workers run on (w1031): the person who last acted on it, the intake's
@@ -952,8 +953,9 @@ test("w9511 / w10192: takeover switches Claude billing to the answering owner, k
   benReq.sessionIds = ['s-ben'];
   benReq.links = { 's-ben': { at: new Date().toISOString(), how: 'sent' } };
   store.putWork(benReq);
-  // Let the [from another owner] notification turn in Lothsahn's chat finish (fakeQuery stepMs=1) before Lothsahn's own turn.
-  await new Promise((r) => setTimeout(r, 30));
+  // A [from another owner] notice may be running as a harness turn in Lothsahn's chat, and nothing said in it counts as
+  // Lothsahn's own. Wait for that turn to end, however long it takes: a fixed 30 ms failed CI three times (w10270).
+  await until("the notice's turn in Lothsahn's chat to end", () => human(LOTH).turnFrom === 'human');
   const ansBen = await call(human(LOTH).info, 'update_work', { id: benReq.id, note: 'Yes, center it.' });
   assert.equal(ansBen.isError, false, ansBen.text);
   assert.equal(benReq.runsFor?.userId, 'lothsahn');
