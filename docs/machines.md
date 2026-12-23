@@ -72,6 +72,11 @@ dropped, and its Mac answers ssh, the portal redeploys it by itself (as `add_mac
 every 30 minutes and never while its agents are running. So after a restart, give daemons a minute
 before redeploying by hand.
 
+The folder checks and small file reads that a slow disk held longest (LothDesktop, 2026-12-23: 61.5 s in one realpath) run on
+a thread of their own (w10397, `server/fsChecks.ts` `offLoop`): the same synchronous checks, asked one at a time. A lost thread
+rejects what was asked and the next ask starts another; no check falls back to the event loop. New daemon code that asks
+`isLink`, `readRegularText` or `ownFolderUnder` on a timer or per runner goes through it.
+
 **A daemon stuck mid-exit (w6784).** A Windows process ended by TerminateProcess can stay in the kernel half-exited, with no
 user code running and its handle never signalled: on 2026-11-28 BEAST's daemon was frozen 181 s at 07:41:20Z, the freeze
 watch ended it at 07:41:25Z, and pid 16100 was still there hours later (two threads), with `run-daemon.ps1` waiting on it and

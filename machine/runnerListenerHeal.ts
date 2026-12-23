@@ -21,6 +21,7 @@
 //   LISTENER_HEAL_COOLDOWN_MS (10 min) between attempts.
 // - Obeys daemon.json runnerListenerHeal ("off" | "warn" | "enforce", default "warn", read at every look, following
 //   machine/runnerHeal.ts). Reports per-runner health on machine status (shared/ciRunnerCounts.ts CiRunnerHealth).
+import { twinRuns } from './runnerPlace.ts';
 import path from 'node:path';
 import type { CiRunnerHealth } from '../shared/ciRunnerCounts.ts';
 import type { RunnerCensus } from './benchRunners.ts';
@@ -241,7 +242,7 @@ export interface RunnerListenerHealDeps {
   /** Operations runner (ff-ops-runner): never restarted. */
   opsRunner(root: string): boolean;
   /** GitHub runner agentName from .runner, to avoid starting a duplicate when registered elsewhere. */
-  agentName?(root: string): string | undefined;
+  agentName?(root: string): string | undefined | Promise<string | undefined>;
   /** Why this runner cannot be restarted (e.g. Windows service `.service`), or undefined. */
   unrestartable?(r: ListenerHealRunner, pid: number): Promise<string | undefined>;
   /** Start a dead runner (returns description of how it was started). */
@@ -387,8 +388,8 @@ export class RunnerListenerHeal {
       // Case 1: Dead listener (no Runner.Listener process for this registered folder)
       if (!l) {
         this.stallLooks.delete(r.name);
-        const agent = this.d.agentName?.(r.root);
-        if (agent && census.listeners.some((x) => rootKey(x.root, this.d.platform) !== rk && this.d.agentName?.(x.root) === agent)) {
+        const agent = await this.d.agentName?.(r.root);
+        if (agent && (await twinRuns(census.listeners, (x) => rootKey(x.root, this.d.platform) !== rk, agent, (root) => this.d.agentName?.(root)))) {
           this.deadLooks.delete(r.name);
           this.sayOnce(`${r.name}/twin`, `runner listener heal: ${r.name} (${r.root}) has no listener, but registration ${agent} runs from another folder: not started (w9597)`);
           continue;

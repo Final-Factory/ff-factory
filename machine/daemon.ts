@@ -4,6 +4,7 @@
 // everything they record back.
 //
 //   node machine/daemon.ts [config.json]      (default <home>/.ff-factory/daemon.json; a deploy passes it)
+import { offLoop } from '../server/fsChecks.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -189,9 +190,9 @@ import {
   type TaskRestartRow,
 } from './runnerListenerHeal.ts';
 import { ensureSshRefuse, sshRefuseDir, workerSshLine, workerSshMode, workerSshSpecEnv } from '../server/workerSsh.ts';
-import { RunnerPlace, isFfuRunner, quietRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
+import { RunnerPlace, isFfuRunner, quietRunner, readRegistrationOffLoop, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
-import { darwinStartedAt, hookRestartMode, linuxStartedAt, readHookEnv } from './hookRestart.ts';
+import { darwinStartedAt, hookRestartMode, linuxStartedAt } from './hookRestart.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, rawLogBlobs, pinnedHookDir, pinnedHookWrite, readText, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { RunnerCacheFiles } from './runnerCacheFile.ts';
@@ -2042,7 +2043,7 @@ export class Daemon {
             for (const r of await placeRunners()) {
               // an ffu runner of this install's, the only kind RunnerCacheFiles gives a port to; read only (peek), since a pause runs
               // with the cache off too, or where runnerCacheSafe() gives no runner a port (review w8250)
-              if (!owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env') || !isFfuRunner(readRegistration(r.root))) continue;
+              if (!owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env') || !isFfuRunner(await readRegistrationOffLoop(r.root))) continue;
               const port = peek(runnerPortKey(r.root));
               if (port !== undefined) out.push({ what: `runner ${r.name}`, at: { port }, runnerRoot: r.root });
             }
@@ -2091,7 +2092,7 @@ export class Daemon {
       held: () => !!this.loadGate.state().hold || !!noCiRunnersWhy(cfg.id),
       // w7320: an idle listener started before its .env named the ci-park hook, restarted once (daemon.json ciHookRestart)
       hookRestartMode: () => ciHookRestartMode(cfg, real),
-      hookEnv: (root) => readHookEnv(root),
+      hookEnv: (root) => offLoop('readHookEnv', root),
       startedAt: (pid) => linuxStartedAt(pid),
       ...(real && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!, log), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
       systemctl: (args) =>
@@ -2141,7 +2142,7 @@ export class Daemon {
         ...(envPlatform === 'win32'
           ? {
               reviveMode: () => runnerEnvHealMode(cfg),
-              agentName: (root: string) => readRegistration(root)?.agentName,
+              agentName: async (root: string) => (await readRegistrationOffLoop(root))?.agentName,
               moving: (root: string) => {
                 if (!cfg.root) return false;
                 const st = readJsonFile<PlaceState>(placeStateFileOf(cfg.root));
@@ -2153,7 +2154,7 @@ export class Daemon {
           : {}),
         // w7320: macOS only (Windows' .env check already restarts it): daemon.json ciHookRestart
         hookRestartMode: () => ciHookRestartMode(cfg, real),
-        hookEnv: (root) => readHookEnv(root),
+        hookEnv: (root) => offLoop('readHookEnv', root),
         startedAt: (pid) => darwinStartedAt(pid, runnerEnvExec),
         census: async () => runnerCensus(await pd.procs()),
         diag: (root) => readListenerLog(root),
@@ -2210,7 +2211,7 @@ export class Daemon {
         },
         restarting: (r) => !!this.runnerEnv?.restarting(r),
         opsRunner: (r) => isOpsRunner(r),
-        agentName: (r) => readRegistration(r)?.agentName,
+        agentName: async (r) => (await readRegistrationOffLoop(r))?.agentName,
         ...(healEnvOps?.unrestartable ? { unrestartable: (r, pid) => healEnvOps.unrestartable!({ name: r.name, root: r.root, ...(r.unit ? { plist: r.unit } : {}) }, pid) } : {}),
         start: async (r) => {
           if (healEnvOps) return healEnvOps.start({ name: r.name, root: r.root, ...(r.unit ? { plist: r.unit } : {}) });
@@ -2262,7 +2263,7 @@ export class Daemon {
       this.runnerCache = new RunnerCacheFiles({
         platform: process.platform,
         root: cfg.root,
-        serves: (root) => isFfuRunner(readRegistration(root)),
+        serves: async (root) => isFfuRunner(await readRegistrationOffLoop(root)),
         runners: async () => (await placeRunners()).filter((r) => owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env')),
         // w8066: none where a fenced worker could still reach a runner's server (runnerCacheSafe): the file is then removed
         // w8297: on Linux with the fence the job's server and stop step run in (withRunnerFence)
@@ -2276,7 +2277,7 @@ export class Daemon {
       runners: placeRunners,
       // the rule alone, never warn mode's "all of them"; under the caller name whose once-only lines are already said here
       owns: (root) => owners.owns(root, process.platform === 'linux' ? 'runner units' : 'runner env'),
-      registration: (root) => readRegistration(root),
+      registration: (root) => readRegistrationOffLoop(root),
       log: (line) => log(line),
       mode: () => {
         // w8413: a machine that runs no CI runner moves and starts none
@@ -2368,7 +2369,7 @@ export class Daemon {
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
       // only an install with a worker root; an unreadable root.json (the drive not attached yet) skips the look
       host: async () => (startRoot ? hostFolderOf(startRoot, readJsonFile<unknown>(path.join(startRoot, 'root.json')), await daemonReal(startRoot), process.platform === 'win32' ? 'win32' : 'linux') : undefined),
-      owned: (r) => isFfuRunner(readRegistration(r.root)) && owners.owns(r.root, process.platform === 'linux' ? 'runner units' : 'runner env'),
+      owned: async (r) => isFfuRunner(await readRegistrationOffLoop(r.root)) && owners.owns(r.root, process.platform === 'linux' ? 'runner units' : 'runner env'),
       runners: placeRunners,
       entry: async (r) => {
         if (process.platform === 'win32') {
@@ -3444,13 +3445,29 @@ export class Daemon {
     }
   }
 
+  private factsWriting: Promise<void> | undefined;
+  private factsAgain = false;
+
+  /** One write at a time: a call made while one runs is written after it, with the facts as they are then. */
   private writeCleanupFacts() {
+    if (this.factsWriting) {
+      this.factsAgain = true;
+      return;
+    }
     const file = cleanupFactsFile(appDirOfConfig(this.cfg));
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       // In place, not by rename (w5546 lockout review): a fenced worker's grant on this file (Landlock, by inode) and its
       // Windows read label stay on the file a rename would replace.
-      writeInPlace(file, JSON.stringify(this.cleanupFacts()));
+      // w10397: off the loop (its open alone held LothDesktop's daemon 44.7 s, 2026-12-23 08:11Z)
+      this.factsWriting = offLoop('writeInPlace', file, JSON.stringify(this.cleanupFacts()))
+        .catch((e: Error) => log(`clean-up facts: could not write ${file}: ${e.message}`))
+        .finally(() => {
+          this.factsWriting = undefined;
+          if (!this.factsAgain) return;
+          this.factsAgain = false;
+          this.writeCleanupFacts();
+        });
     } catch (e) {
       log(`clean-up facts: could not write ${file}: ${(e as Error).message}`);
     }
