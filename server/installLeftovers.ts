@@ -13,7 +13,7 @@ import { benchQueueDir } from '../machine/benchQueue.ts';
 import { benchLockDir, pidAlive } from '../machine/benchLock.ts';
 import { bootFor, lockDeadSinceBoot, oursFor } from '../machine/pids.ts';
 import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine/benchRunners.ts';
-import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
+import { FFU_SLOTS_DIR, readSlotState, readSlotStateStrict } from '../machine/ffuSlots.ts';
 import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
 
 /**
@@ -550,7 +550,25 @@ export const ffuSlotMark = (s: { holder?: string; takenAt?: string; usedAt?: str
 
 /** Whether an ffu slot's holder runs or can resume, by the guard's in-use and resumable session folders (ffa-<holder>). */
 export const ffuHolderUp = (holder: string | undefined, guard: CleanupGuard) =>
-  !!holder && [...guard.inUse, ...(guard.resumable ?? [])].some((k) => !!k && path.basename(k).toLowerCase() === `ffa-${holder}`.toLowerCase());
+  !!holder && (guard.waitersUnknown || [...guard.inUse, ...(guard.resumable ?? [])].some((k) => !!k && path.basename(k).toLowerCase() === `ffa-${holder}`.toLowerCase()));
+
+/**
+ * Whose build output a slot's target is, for the floor step (w10337): its holder, else the worker it was freed from or that
+ * released it. A worker that released its slot while its request is still open keeps its output.
+ */
+const floorOwner = (slot: { holder?: string; freedFrom?: string; lastHolder?: string } | undefined) => slot?.holder ?? slot?.freedFrom ?? slot?.lastHolder;
+
+/** The floor step's slot state (w10337): one that cannot be read names no slot, and a slot it does not name is kept. */
+function slotsOrNone(root: string): ReturnType<typeof readSlotState> {
+  try {
+    return readSlotStateStrict(root);
+  } catch {
+    return { slots: [] };
+  }
+}
+
+/** How long nothing may have written a target before the floor step takes it (w10337): the plan's settle time, asked again at the delete. */
+const FLOOR_SETTLE_MS = 15 * 60_000;
 
 /**
  * The re-check for runCleanup (w6044): for an ffu slot target planned in a pass's first step, right before the rename, slots.json
@@ -608,23 +626,32 @@ export function ffuSlotBusyNow(
     }
     if (!it.ffuSlot) return undefined;
     if (!root) return 'no install root to read the slot state again';
-    let slot: { holder?: string; freedFrom?: string; takenAt?: string; usedAt?: string } | undefined;
+    let slot: { holder?: string; freedFrom?: string; lastHolder?: string; takenAt?: string; usedAt?: string } | undefined;
     try {
-      slot = readSlotState(root).slots.find((x) => x.id === it.ffuSlot!.id);
+      slot = (it.ffuSlot.strict ? readSlotStateStrict : readSlotState)(root).slots.find((x) => x.id === it.ffuSlot!.id);
     } catch (e) {
       return `the slot state could not be read again (${(e as Error).message})`;
+    }
+    if (it.ffuSlot.strict) {
+      if (!slot) return `the slot state has no ${it.ffuSlot.id}`;
+      const link = await linkOnPath(root, it.movedTo ?? it.path, false);
+      if (link) return link;
+      const newest = await newestTopWrite(it.movedTo ?? it.path);
+      if (newest > now() - FLOOR_SETTLE_MS) return `written ${agoText(now() - newest)} ago, within the settle time`;
     }
     const mark = ffuSlotMark(slot);
     if (mark !== it.ffuSlot.mark) return `ffu ${it.ffuSlot.id} was taken since the plan (holder@takenAt@usedAt ${it.ffuSlot.mark} → ${mark})`;
     // A holder that was down at the plan and runs or can resume now (a fresh guard, not the pass's).
-    const holder = slot?.holder ?? (it.ffuSlot.strict ? slot?.freedFrom : undefined);
-    if (holder && guard) {
+    const holder = it.ffuSlot.strict ? floorOwner(slot) : slot?.holder;
+    if (it.ffuSlot.strict && !guard) return 'no sessions to judge its worker by';
+    if (guard && (holder || it.ffuSlot.strict)) {
       let g: CleanupGuard;
       try {
         g = guard();
       } catch (e) {
         return `the sessions could not be read again (${(e as Error).message})`;
       }
+      if (it.ffuSlot.strict && g.waitersUnknown) return 'the portal has not said yet which workers a request waits for';
       if (ffuHolderUp(holder, g)) return `ffu ${it.ffuSlot.id}'s holder ${holder} runs or can resume again`;
     }
     const list = await (it.ffuSlot.strict ? freshProcs() : procs());
@@ -1919,7 +1946,7 @@ export async function planInstallLeftovers(o: {
     }
   };
 
-  const settleMs = (s.lowCacheSettleMinutes || 15) * 60_000;
+  const settleMs = o.floor ? FLOOR_SETTLE_MS : (s.lowCacheSettleMinutes || 15) * 60_000;
   const keptBig = async (p: string, why: string) => {
     if (!o.low || !fs.existsSync(p)) return;
     const bytes = await sizeOf(p, 300_000);
@@ -1955,7 +1982,7 @@ export async function planInstallLeftovers(o: {
     //   target only when no worker holds the slot and nothing runs from it;
     // - a low pass: debug/incremental of a held target, the whole target of one no running or resumable worker holds.
     const ffuBase = path.join(root, FFU_SLOTS_DIR);
-    const ffuState = fs.existsSync(ffuBase) ? readSlotState(root) : { slots: [] };
+    const ffuState = o.floor ? slotsOrNone(root) : fs.existsSync(ffuBase) ? readSlotState(root) : { slots: [] };
     const holderUp = (holder: string | undefined) => ffuHolderUp(holder, o.guard);
     // w8942: above the critical line a released target is trimmed, not taken whole; one still over the cap after its trims stays
     // whole only if it is the machine's most recently written slot target (read once, when first asked).
@@ -2078,11 +2105,12 @@ export async function planInstallLeftovers(o: {
       // w8597 (seventh review): a slot freed while others waited and not yet taken counts as its old holder's: a trim there would
       // change the target times the slot rules read as its use, and its warm target waits for the next taker
       const rec = ffuState.slots.find((x) => x.id === e.name);
-      const holder = rec?.holder ?? (rec?.freedContended || o.floor ? rec?.freedFrom : undefined);
+      const holder = o.floor ? floorOwner(rec) : rec?.holder ?? (rec?.freedContended ? rec?.freedFrom : undefined);
       const holding = holderUp(holder) ? `held by running or resumable worker ${holder}` : undefined;
       const running = runners.length ? `${runners.length === 1 ? 'a program runs' : `${runners.length} programs run`} from it (pid ${runners[0].pid}: ${runners[0].cmd.slice(0, 120)})` : undefined;
       if (firstOnly && !firstSweep && (holding || running)) continue;
-      if (o.floor && !eps?.length) continue;
+      // w10337: what cannot be read or is not said yet is no proof that a slot is free.
+      if (o.floor && (!eps?.length || !rec || o.guard.waitersUnknown || (await linkOnPath(root, target, false)))) continue;
       const newest = await newestTopWrite(target);
       const recent = newest > now - settleMs ? `written ${agoText(now - newest)} ago, within the settle time` : undefined;
       const kept = holding ?? running ?? recent;

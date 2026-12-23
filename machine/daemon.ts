@@ -129,7 +129,7 @@ import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageR
 import { onInstallDrive } from '../server/rootFence.ts';
 import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
-import { ffuFloorRetryMinutes, ffuRoom, releasedTargetsOldestFirst, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
+import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
@@ -2900,20 +2900,14 @@ export class Daemon {
    * checked again right before it goes.
    */
   private ffuFloorStep(): FfuFloorStep | undefined {
-    const mode = runnerFirstSettings(this.cfg).ffuFloorMode;
-    if (mode === 'off' || !this.cfg.root) return undefined;
-    return {
-      mode,
+    return ffuFloorStepOf({
+      cfg: this.cfg,
       floorBytes: cargoFloorGB(this.currentPool()?.diskWarnGB) * 1024 ** 3,
       free: this.sandboxFree,
-      plan: async () => {
-        const settings = { ...runnerFirstSettings(this.cfg), runnerFirstMode: 'off' as const };
-        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard: this.cleanupGuard(), procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots', low: true, critical: true, floor: true, settings });
-        return releasedTargetsOldestFirst(p.items, newestTopWrite);
-      },
-      size: async (it) => (await sizePlan([it])).reduce((n, x) => n + x.bytes, 0),
+      guard: () => this.cleanupGuard(),
+      procs: () => this.procs().catch(() => undefined),
       report: (text) => log(`clean-up: ${text}`),
-    };
+    });
   }
 
   /** The released ffu slots' first step (w6044), its plan at `low` and its log line; `mid` names a step run apart from a pass. */
@@ -3359,6 +3353,7 @@ export class Daemon {
       home: HOME,
       // Before the portal's welcome nobody knows which stopped workers a request waits for (w1379): every worker folder stays.
       resumable: this.welcomed ? [...this.resumable].flatMap((id) => this.sessionTemps(id)) : this.agentTempRoots(),
+      ...(this.welcomed && this.owners ? {} : { waitersUnknown: true }),
     };
   }
 

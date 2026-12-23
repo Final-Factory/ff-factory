@@ -123,6 +123,8 @@ export interface CleanupGuard {
    * since the worker comes back to them (a wait for CI, a person, a pause).
    */
   resumable?: string[];
+  /** The portal has not yet said which stopped workers a request waits for (w10337): any slot's holder counts as one of them. */
+  waitersUnknown?: boolean;
 }
 
 export interface CleanupItem {
@@ -1720,13 +1722,14 @@ const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await 
 /**
  * w10337: a released ffu slot's target is asked about once more after its rename, while the delete can still be called off: a
  * worker that took the slot, or a program that started from it, after the last look gets the folder back under its name. Why it
- * was kept, or undefined when the renamed copy may go, which it also may once a build has made the folder again.
+ * was kept, or undefined when the renamed copy may go.
  */
 async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow): Promise<string | undefined> {
   if (doomed === it.path) return undefined;
   const busy = await askAgain({ ...it, movedTo: doomed }, busyNow);
   if (!busy) return undefined;
-  if (await fs.promises.lstat(it.path).catch(() => undefined)) return undefined;
+  // Made again in this moment: the copy may still be what the program runs from, so it stays for a later pass to judge.
+  if (await fs.promises.lstat(it.path).catch(() => undefined)) return `renamed, not deleted: ${busy}, and its folder was made again`;
   try {
     await fs.promises.rename(doomed, it.path);
     return `kept: ${busy} (put back after its rename)`;

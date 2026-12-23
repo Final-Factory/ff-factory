@@ -359,6 +359,13 @@ export function readSlotState(root: string): FfuSlotState {
   }
 }
 
+/** readSlotState for a caller that deletes by it (w10337): a missing, unreadable or cut-short state throws, never reads as "nobody holds a slot". */
+export function readSlotStateStrict(root: string): FfuSlotState {
+  const text = fs.readFileSync(stateFile(root), 'utf8');
+  if (!Array.isArray((JSON.parse(text) as Partial<FfuSlotState> | null)?.slots)) throw new Error('slots.json has no slot list');
+  return slotStateOf(text);
+}
+
 /** w10397: readSlotState with each waiter's place file read too (ffuSlotPlaces.ts): for ffu-slot's own runs, never the daemon's loop. */
 function readSlotLine(root: string): FfuSlotState {
   const st = readSlotState(root);

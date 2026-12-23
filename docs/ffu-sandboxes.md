@@ -597,6 +597,9 @@ Otherwise:
   remove stale output (`staleOutput.mode` "on").
 - Under the floor a slot kept because a build ran is judged again every 2 min (`ffuBusyRetryMinutes`, 5, otherwise).
 
+  A slot counts as its last worker's until that worker neither runs nor can resume, released or not: a request still open keeps
+  its build output. What cannot be told keeps the target too: `slots.json` unreadable or silent about the slot, the portal's
+  list of waiting workers not here yet, a link on the way to the folder.
   Once a target is renamed for its delete, all of that is asked a last time: a slot taken, or a program started, in that moment
   gets the folder back under its name (`putBackIfUsed`, server/cleanup.ts), with nothing in it deleted.
 
