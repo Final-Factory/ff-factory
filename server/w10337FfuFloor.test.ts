@@ -362,10 +362,19 @@ test('w10337: a target is kept while anything about its worker, its slot or its 
   const check = ffuSlotBusyNow(early.root, async () => OTHER, () => guard, Date.now, async () => [], async () => OTHER);
   assert.match((await check({ path: early.t1, rule: 'ffu-slot-target', why: '', ffuSlot: { id: 'slot1', mark: 'wait0001@@', strict: true } })) ?? '', /has not said yet/);
 
-  const released = world([{ id: 'slot1', lastHolder: 'wait0001' }]);
-  await passOver(released.root, 'on', [], undefined, { guard: released.waiting });
-  assert.ok(fs.existsSync(released.t1), 'its worker released the slot, but its request is still open');
-  assert.equal((await passOver(released.root, 'on', [])).removed.length, 1, 'and goes once that worker is finished');
+  for (const who of [{ holder: 'wait0001' }, { freedFrom: 'wait0001' }]) {
+    const kept = world([{ id: 'slot1', lastHolder: 'wait0001', ...who }]);
+    await passOver(kept.root, 'on', [], undefined, { guard: kept.waiting });
+    assert.ok(fs.existsSync(kept.t1), `its worker can resume and did not give it back: ${JSON.stringify(who)}`);
+  }
+  const released = world([{ id: 'slot1', lastHolder: 'wait0001', usedAt: 'a' }]);
+  const taken = await passOver(released.root, 'on', [], undefined, { guard: released.waiting, planned: () => slots(released.root, [{ id: 'slot1', lastHolder: 'wait0001', holder: 'wait0001', usedAt: 'b' }]) });
+  assert.match(taken.failed[0].why, /was taken since the plan/, 'taken again before the delete');
+  assert.ok(fs.existsSync(released.t1));
+  slots(released.root, [{ id: 'slot1', lastHolder: 'wait0001', usedAt: 'c' }]);
+  const gone = await passOver(released.root, 'on', [], undefined, { guard: released.waiting });
+  assert.equal(gone.removed.length, 1, 'its worker gave the slot back itself: its open request (it waits on CI, say) keeps nothing');
+  assert.ok(!fs.existsSync(released.t1));
 
   for (const text of ['{"slots":[{"id":"slot1","hol', '{}', undefined]) {
     const cut = world([]);

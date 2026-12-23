@@ -555,10 +555,11 @@ export const ffuHolderUp = (holder: string | undefined, guard: CleanupGuard) =>
   !!holder && (guard.waitersUnknown || [...guard.inUse, ...(guard.resumable ?? [])].some((k) => !!k && path.basename(k).toLowerCase() === `ffa-${holder}`.toLowerCase()));
 
 /**
- * Whose build output a slot's target is, for the floor step (w10337): its holder, else the worker it was freed from or that
- * released it. A worker that released its slot while its request is still open keeps its output.
+ * Whose build output a slot's target is, for the floor step (w10337): its holder, else the worker a sweep freed it from. A worker
+ * that gave its slot back itself owns nothing there (`ffu-slot release` refuses while the checkout holds work, and the next taker
+ * builds over it), so its open request does not keep the target. m3, 2026-12-23: two released slots kept 21 GB that way at 13 GB free.
  */
-const floorOwner = (slot: { holder?: string; freedFrom?: string; lastHolder?: string } | undefined) => slot?.holder ?? slot?.freedFrom ?? slot?.lastHolder;
+const floorOwner = (slot: { holder?: string; freedFrom?: string } | undefined) => slot?.holder ?? slot?.freedFrom;
 
 /** The floor step's slot state (w10337): one that cannot be read names no slot, and a slot it does not name is kept. */
 function slotsOrNone(root: string): ReturnType<typeof readSlotState> {
@@ -632,7 +633,7 @@ export function ffuSlotBusyNow(
     }
     if (!it.ffuSlot) return undefined;
     if (!root) return 'no install root to read the slot state again';
-    let slot: { holder?: string; freedFrom?: string; lastHolder?: string; takenAt?: string; usedAt?: string } | undefined;
+    let slot: { holder?: string; freedFrom?: string; takenAt?: string; usedAt?: string } | undefined;
     try {
       slot = (it.ffuSlot.strict ? readSlotStateStrict : readSlotState)(root).slots.find((x) => x.id === it.ffuSlot!.id);
     } catch (e) {
