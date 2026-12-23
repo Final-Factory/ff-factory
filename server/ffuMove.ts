@@ -38,9 +38,10 @@ export function ffuMovePass(d: FfuMoveDeps, now: number): string[] {
   const offers = ffuMoveOffers(
     d.places.map((p) => {
       const r = reports.get(p.id);
-      // w8420: a computer that takes no build or test work is never offered as a place to move FFU work to; its report stays,
-      // so a worker waiting there for a slot is still offered a move off it
-      return { id: p.id, online: p.online, room: hasAgentRoom(p) && !p.noBuildWork, ...(p.ffuSlotFree && !p.noBuildWork ? { ffuSlotFree: true } : {}), ...(r ? { report: r } : {}) };
+      // w8420/w10073: a computer that takes no build/test work or is under FFU disk admission (cargoShort) is never offered as a move target;
+      // its report stays so a worker waiting there for a slot is still offered a move off it.
+      const eligible = !p.noBuildWork && !p.cargoShort;
+      return { id: p.id, online: p.online, room: hasAgentRoom(p) && eligible, ...(p.ffuSlotFree && eligible ? { ffuSlotFree: true } : {}), ...(r ? { report: r } : {}) };
     }),
     now,
   );
@@ -50,7 +51,7 @@ export function ffuMovePass(d: FfuMoveDeps, now: number): string[] {
   const left = new Map<string, number>();
   for (const p of d.places) {
     const r = reports.get(p.id);
-    if (r) left.set(p.id, Math.max(0, ffuSlotsToTake(r) - (p.ffuPlaced ?? 0)));
+    if (r) left.set(p.id, p.cargoShort ? 0 : (p.ffuSlotsFree ?? Math.max(0, ffuSlotsToTake(r) - (p.ffuPlaced ?? 0))));
   }
   const prefs = d.prefs ?? {};
   const hold = holdOf(prefs);

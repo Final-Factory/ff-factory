@@ -492,18 +492,29 @@ export function cargoShortOf(freeBytes: number | undefined, warnGB?: number): st
  * without them a burst of FFU work all went to the one computer with a free slot; once they use up its slots to take, it
  * counts as full too.
  */
-export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0): string | undefined {
+/** Minimum free disk (GB) required to create a new ffu slot (matches machine/ffuSlots.ts FFU_NEW_SLOT_MIN_FREE_GB). */
+export const FFU_NEW_SLOT_MIN_FREE_GB = 40;
+
+export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number): string | undefined {
   if (!r) return undefined;
   // w10073: if a live waiter is already blocked on w8726 disk admission, new FFU workers placed here would wait on disk too.
   if (r.waiters?.some((w) => w.disk)) return `a worker there is already waiting on FFU disk admission (w8726), so a new FFU worker there would wait too (w10073)`;
-  const take = ffuSlotsToTake(r);
+  const take = ffuSlotsToTake(r, freeBytes);
   if (take > placed) return undefined;
-  if (!take) return `all ${r.slots.length} of its ffu build slots are held (up to ${r.max}), so a new FFU worker there waits for one (w7548)`;
+  if (!take) {
+    if (r.slots.length < r.max && freeBytes !== undefined && freeBytes < FFU_NEW_SLOT_MIN_FREE_GB * 1024 ** 3) {
+      return `all ${r.slots.length} of its ffu build slots are held (cannot make slot ${r.slots.length + 1} with ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under ${FFU_NEW_SLOT_MIN_FREE_GB} GB), so a new FFU worker there waits for one (w10073)`;
+    }
+    return `all ${r.slots.length} of its ffu build slots are held (up to ${r.max}), so a new FFU worker there waits for one (w7548)`;
+  }
   return `its ${take} ffu build slot${take === 1 ? '' : 's'} to take ${take === 1 ? 'goes' : 'go'} to the ${placed} FFU worker${placed === 1 ? '' : 's'} placed there since its last slot report at ${r.at.slice(11, 16)} UTC, so a new FFU worker there waits for one (w7548)`;
 }
 
-/** w7548: the ffu build slots a computer's report shows a new FFU worker can take now: free ones, and those it may still make. */
-export const ffuSlotsToTake = (r: FfuSlotsReport): number => r.slots.filter((s) => s.free).length + Math.max(0, r.max - r.slots.length);
+/** w7548/w10073: the ffu build slots a computer's report shows a new FFU worker can take now: free ones, and those it may still make (when free disk >= FFU_NEW_SLOT_MIN_FREE_GB). */
+export const ffuSlotsToTake = (r: FfuSlotsReport, freeBytes?: number): number => {
+  const canMake = freeBytes === undefined || freeBytes >= FFU_NEW_SLOT_MIN_FREE_GB * 1024 ** 3;
+  return r.slots.filter((s) => s.free).length + (canMake ? Math.max(0, r.max - r.slots.length) : 0);
+};
 
 /**
  * w7548: of the FFU `workers` placed on a computer (its sandbox workers on open FFU requests), how many started after its
@@ -520,7 +531,7 @@ export function ffuPlacedSince(r: FfuSlotsReport | undefined, workers: readonly 
  * w7548: whether a computer's report shows an ffu build slot a new FFU worker can take now, or room to make one, that the
  * `placed` FFU workers started there since that report have not taken yet; false when unknown.
  */
-export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0): boolean => !!r && !r.waiters?.some((w) => w.disk) && ffuSlotsToTake(r) > placed;
+export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number): boolean => !!r && !r.waiters?.some((w) => w.disk) && ffuSlotsToTake(r, freeBytes) > placed;
 
 /** w7581: a worker that has waited long for an ffu slot on `from`, and the computers that have one to take now (`to`). */
 export interface FfuMoveOffer {

@@ -123,3 +123,30 @@ test('w10073: stopped/CI-waiting slots free after 5 min and portal-queued ffuQue
   queued.facts!.ffuQueued = [priorityRank('high')];
   assert.deepEqual(sweepSlots(queued), ['slot1']);
 });
+
+test('w10073: m3 with 3/3 slots held (max 4) and 23 GB free (< 40 GB new-slot floor) is full, not advertised as Next FFU work', () => {
+  const m3Report: FfuSlotsReport = {
+    at: '2026-12-23T05:35:00.000Z',
+    max: 4,
+    slots: [slot('slot1', true), slot('slot2', true), slot('slot3', true)],
+  };
+  const gb23 = 23 * 1024 ** 3;
+  const gb45 = 45 * 1024 ** 3;
+
+  // Under 40 GB: cannot make slot 4 -> full, not free.
+  assert.match(ffuSlotsFullOf(m3Report, 0, gb23)!, /cannot make slot 4 with 23\.0 GB free, under 40 GB/);
+  assert.equal(ffuSlotFreeOf(m3Report, 0, gb23), false);
+
+  // At 45 GB: can make slot 4 -> free, not full.
+  assert.equal(ffuSlotsFullOf(m3Report, 0, gb45), undefined);
+  assert.equal(ffuSlotFreeOf(m3Report, 0, gb45), true);
+
+  // pickComputer(ffu) skips m3 (23 GB) and queues when m3 is the only computer.
+  const m3Low: Computer = {
+    ...pc('m3', undefined),
+    ffuSlotsFull: ffuSlotsFullOf(m3Report, 0, gb23),
+    ffuSlotFree: ffuSlotFreeOf(m3Report, 0, gb23),
+    cargoShort: cargoShortOf(gb23, 15),
+  };
+  assert.equal(pickComputer([m3Low], undefined, forFfu(PREFS, true), 'agent'), undefined);
+});

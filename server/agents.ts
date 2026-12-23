@@ -105,7 +105,7 @@ import { junctionRmSignalLine } from './junctionRmWarn.ts';
 import { WORKER_READ_RULES_TOOL, workerRuleText } from './workerRules.ts';
 import { activityLine, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
-import { EVEN_MARGIN, RAM_BUSY_PCT, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
+import { EVEN_MARGIN, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
 import { drainOf, newDrain, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
@@ -7614,9 +7614,18 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (timedPin) throw new Error(`${timedPin} ${sessionId} stays on ${from}.`);
     const timedOrder = this.openWorkOf(info).map((w) => this.timedOrderProblem(target, w)).find(Boolean);
     if (timedOrder) throw new Error(`${timedOrder} ${sessionId} stays on ${from}.`);
-    if (!hasRoom(place)) throw new Error(`${target} has no room for game work now (${busyReasons(place).join('; ')}): ${sessionId} stays on ${from}. Move it when list_sandboxes shows room there.`);
-    if (isMidTurn(info) || info.pendingPermissions.length) throw new Error(`${sessionId} is mid-turn, and a move waits for its turn to end by design (it hands its requests to a new session, and a turn cut off loses its step): call stop_agent with move_to again after its turn-end [worker update], or, when it must go now, stop_agent without move_to first (its turn is cut off) and then move it.`);
     const reqs = this.openWorkOf(info);
+    // w10073: check agent room (light folders) for agent-only workers instead of requiring a free Unity game sandbox,
+    // and refuse moving FFU workers onto machines with full ffu slots or under FFU disk admission.
+    const moveKind: NeedKind = reqs.length > 0 && reqs.every((w) => needsOf(w) === 'agent') ? 'agent' : 'game';
+    if (!hasRoomFor(place, moveKind)) {
+      const whyBusy = moveKind === 'game' ? busyReasons(place) : agentBusyReasons(place);
+      throw new Error(`${target} has no room for ${moveKind} work now (${whyBusy.join('; ')}): ${sessionId} stays on ${from}. Move it when list_sandboxes shows room there.`);
+    }
+    const ffuMove = reqs.some((w) => isFfuCargoWork(w) && !w.pair);
+    if (ffuMove && place.cargoShort) throw new Error(`${target} cannot take FFU work now (${place.cargoShort}): ${sessionId} stays on ${from}.`);
+    if (ffuMove && place.ffuSlotsFull) throw new Error(`${target} has no free ffu build slot now (${place.ffuSlotsFull}): ${sessionId} stays on ${from}.`);
+    if (isMidTurn(info) || info.pendingPermissions.length) throw new Error(`${sessionId} is mid-turn, and a move waits for its turn to end by design (it hands its requests to a new session, and a turn cut off loses its step): call stop_agent with move_to again after its turn-end [worker update], or, when it must go now, stop_agent without move_to first (its turn is cut off) and then move it.`);
     if (!reqs.length) throw new Error(`${sessionId} serves no open request: nothing to move (stop_agent without move_to stops it)`);
     const reason = why.replace(/\s+/g, ' ').trim().slice(0, 200) || `moved to ${target} by the dispatcher`;
     if (h.live) {
@@ -9524,15 +9533,22 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ...(m.desktop ? { desktop: m.desktop } : {}),
         // The players its shared player cache holds (w4601): a pair leg goes where its commit's player already is.
         ...(st?.playerCache?.entries.length ? { playerCache: st.playerCache } : {}),
-        // w3396/w10073: a sandbox drive under disk admission (max(30 GB, warnGB + 14 GB)) takes no new FFU (cargo) worker.
-        ...(() => { const dr = this.machines.diskRoom(m.id); const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB); return cs ? { cargoShort: cs } : {}; })(),
-        // w7548: its ffu build slots, all held or one to take: FFU work goes where a worker need not wait 30 to 60 min for one.
-        // The FFU workers placed there since its last slot report count against its slots to take (P2-2): a burst of FFU work
-        // does not all go to the one computer with a free slot while the report (every 2 min) still shows it free.
-        ...(ffuSlotsFullOf(st?.ffuSlots, ffuPlaced) ? { ffuSlotsFull: ffuSlotsFullOf(st?.ffuSlots, ffuPlaced) } : {}),
-        ...(ffuSlotFreeOf(st?.ffuSlots, ffuPlaced) ? { ffuSlotFree: true } : {}),
-        ...(ffuPlaced ? { ffuPlaced } : {}),
-        ...(st?.ffuSlots ? { ffuSlotsFree: Math.max(0, ffuSlotsToTake(st.ffuSlots) - ffuPlaced), ffuSlotsMax: st.ffuSlots.max } : {}),
+        // w3396/w10073: a sandbox drive under disk admission (max(30 GB, warnGB + 14 GB)) takes no new FFU (cargo) worker;
+        // a drive under 40 GB (FFU_NEW_SLOT_MIN_FREE_GB) also cannot create a new ffu slot beyond those already made.
+        ...(() => {
+          const dr = this.machines.diskRoom(m.id);
+          const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB);
+          const full = ffuSlotsFullOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes);
+          const free = ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes);
+          const slotsFree = st?.ffuSlots ? Math.max(0, ffuSlotsToTake(st.ffuSlots, dr?.freeBytes) - ffuPlaced) : undefined;
+          return {
+            ...(cs ? { cargoShort: cs } : {}),
+            ...(full ? { ffuSlotsFull: full } : {}),
+            ...(free ? { ffuSlotFree: true } : {}),
+            ...(ffuPlaced ? { ffuPlaced } : {}),
+            ...(st?.ffuSlots ? { ffuSlotsFree: slotsFree, ffuSlotsMax: st.ffuSlots.max } : {}),
+          };
+        })(),
         // Its CPU use over the last minute (w2054): placement spills past it at placement.spillAtPercent.
         ...(this.machines.cpuOf(m.id) !== undefined ? { cpuPct: this.machines.cpuOf(m.id) } : {}),
         // w10073: busy CI runners on this computer (Machine.ciRunners) count toward loadOf so local builds avoid CI-busy boxes.
