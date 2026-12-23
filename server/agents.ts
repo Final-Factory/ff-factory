@@ -865,13 +865,30 @@ export class Agents {
    * orchestrator at the hub to the same person's own orchestrator in a target project; answers at once and relays the
    * initial reply as a `[routed reply <id>]` line. Wired by index.ts on the hub only.
    */
-  routeToProject?: (a: { username: string; displayName: string; askerSession: string; askerPortal: boolean; project: string; message: string; personWords?: string }) => Promise<string>;
+  routeToProject?: (a: {
+    username: string;
+    displayName: string;
+    askerSession: string;
+    askerPortal: boolean;
+    project: string;
+    message: string;
+    personWords?: string;
+    verifiedPersonWords?: boolean;
+  }) => Promise<string>;
   /**
    * w10694: message_master, direct messaging from a person's project-cell (or built-in hub project) orchestrator to
    * that same person's All projects (master) orchestrator; answers at once and delivers the outcome back as a
    * `[master reply <id>]` line. Wired by index.ts.
    */
-  messageMaster?: (a: { username: string; displayName: string; senderSession: string; message: string; personWords?: string; humanTurn: boolean }) => string | Promise<string>;
+  messageMaster?: (a: {
+    username: string;
+    displayName: string;
+    senderSession: string;
+    message: string;
+    personWords?: string;
+    verifiedPersonWords?: boolean;
+    humanTurn: boolean;
+  }) => string | Promise<string>;
   /** w10760: daemon-link update (+ optional tools + daemon restart) for a worker-root machine in a project cell (hub only). */
   cellMachineUpdate?: (o: { project: string; machine: string; workId: string; person: Requester; flags: import('./machineProtocol.ts').LinkUpdateFlags; tools: boolean; restartAfterTools: boolean }) => Promise<string>;
   /** More lines for system_status (the outside watchdog; wired by index.ts). */
@@ -12040,6 +12057,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             project: a.project,
             message: a.message,
             personWords: a.person_words,
+            verifiedPersonWords: a.person_words?.trim() ? o.verifyHumanWords(c.info.id, a.person_words) : false,
           });
         }),
       ),
@@ -12062,6 +12080,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             senderSession: c.info.id,
             message: a.message,
             personWords: a.person_words,
+            verifiedPersonWords: a.person_words?.trim() ? o.verifyHumanWords(c.info.id, a.person_words) : false,
             humanTurn: this.personStartedTurn(c.info.id),
           });
         }),

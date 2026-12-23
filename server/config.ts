@@ -556,7 +556,7 @@ export interface Config {
    * portal VM (systemd). drainMinutes (30, at most 60): how long the deploy's drain waits for busy turns. repo (owner/name)
    * and branch (main): default this checkout's origin and main.
    */
-  autoDeploy?: { enabled?: boolean; quietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number; repo?: string; branch?: string };
+  autoDeploy?: { enabled?: boolean; quietMinutes?: number; urgentQuietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number; repo?: string; branch?: string };
   /**
    * Automatic `@anthropic-ai/claude-agent-sdk` updater (w10137, server/claudeSdkUpdater.ts): checks npm periodically
    * (default every 6 hours), smoke-tests candidates in an isolated staging directory before touching `main`, skips

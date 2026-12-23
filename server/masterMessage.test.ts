@@ -16,11 +16,13 @@ import {
   MASTER_IN_FLIGHT,
   MASTER_MSG_MAX,
   MASTER_MSG_MAX_AGE_MS,
+  masterFollowUpTo,
   masterMessageLine,
   masterReplyLine,
+  masterReplySeq,
   masterReplyTo,
 } from '../shared/masterMessage.ts';
-import { MasterInbox, MasterOutbox } from './masterMessage.ts';
+import { MasterInbox, MasterOutbox, signPersonWordsProof, verifyPersonWordsProof } from './masterMessage.ts';
 import { cellInternal, type CellInternalDeps } from './cellIdentity.ts';
 import { Store } from './store.ts';
 import { SessionManager } from './sessions.ts';
@@ -399,4 +401,278 @@ test('w10694: tool wiring, local built-in hub path, portal refusal, and cell/mas
   const portalRes = await portalTool.handler({ message: 'hello self' });
   assert.equal(portalRes.isError, true);
   assert.match(portalRes.content[0]?.text ?? '', /already the All projects \(master\) orchestrator/);
+});
+
+test('w10807: MasterOutbox and MasterInbox persist pending messages across portal/cell restarts and resume delivering replies', async (t) => {
+  const cellDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w10807-cell-'));
+  const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w10807-hub-'));
+  t.after(() => {
+    fs.rmSync(cellDir, { recursive: true, force: true });
+    fs.rmSync(hubDir, { recursive: true, force: true });
+  });
+
+  let now = 5_000_000;
+  const cellReceived: { session: string; text: string }[] = [];
+  const masterReceived: { username: string; text: string }[] = [];
+  let masterDone = false;
+
+  // 1. Cell enqueues message and persists to cellDir/master-outbox.json.
+  const outbox1 = new MasterOutbox({
+    dataDir: cellDir,
+    send: (session, text) => cellReceived.push({ session, text }),
+    now: () => now,
+    later: () => {},
+  });
+  const init = outbox1.answer({});
+  const ack = outbox1.enqueue({
+    username: 'ben',
+    displayName: 'Ben',
+    senderSession: 's-lens-ben',
+    message: 'Check cassidy-pc daemon status',
+    humanTurn: true,
+  });
+  const id = ack.match(/as (m[0-9a-z]+)/)![1]!;
+  const polled = outbox1.answer({ boot: init.boot, after: init.seq });
+  assert.equal(polled.messages.length, 1);
+
+  // 2. Hub receives message, persists active poll to hubDir/master-inbox.json, and has not finished yet.
+  const hubScheduled1: (() => void)[] = [];
+  const inbox1 = new MasterInbox({
+    dataDir: hubDir,
+    tabs: () => [{ id: 'lens-scout', name: 'Lens Scout' }],
+    holdsPortal: () => true,
+    displayName: () => 'Ben',
+    sendToMaster: (username, text) => {
+      masterReceived.push({ username, text });
+      return 's-master-ben';
+    },
+    readMasterReply: () => (masterDone ? { done: true, text: 'Daemon is healthy.' } : { done: false, text: '' }),
+    callCell: async () => ({ status: 503, body: 'restarting' }),
+    now: () => now,
+    later: (fn) => hubScheduled1.push(fn),
+  });
+  await inbox1.receiveFromCell('lens-scout', 'Lens Scout', polled.messages[0]!);
+  assert.equal(masterReceived.length, 1);
+  assert.equal(hubScheduled1.length, 1);
+
+  // 3. Simulate BOTH cell and hub restarting (new instances reading from the same dataDirs).
+  const outbox2 = new MasterOutbox({
+    dataDir: cellDir,
+    send: (session, text) => cellReceived.push({ session, text }),
+    now: () => now,
+    later: () => {},
+  });
+  assert.equal(outbox2.boot, outbox1.boot, 'boot id persists across cell restart');
+
+  const hubScheduled2: (() => void)[] = [];
+  const inbox2 = new MasterInbox({
+    dataDir: hubDir,
+    tabs: () => [{ id: 'lens-scout', name: 'Lens Scout' }],
+    holdsPortal: () => true,
+    displayName: () => 'Ben',
+    sendToMaster: (username, text) => {
+      masterReceived.push({ username, text });
+      return 's-master-ben';
+    },
+    readMasterReply: () => (masterDone ? { done: true, text: 'Daemon is healthy.' } : { done: false, text: '' }),
+    callCell: async (_project, _p, body) => {
+      const r = outbox2.receiveReply(body as { id: string; person: string; text?: string; problem?: string; followUp?: boolean });
+      return { status: r.status, body: JSON.stringify(r.body) };
+    },
+    now: () => now,
+    later: (fn) => hubScheduled2.push(fn),
+  });
+  assert.equal(hubScheduled2.length, 1, 'restarted MasterInbox resumes polling persisted active messages');
+
+  // Re-polling the same message id after hub restart is still deduplicated.
+  await inbox2.receiveFromCell('lens-scout', 'Lens Scout', polled.messages[0]!);
+  assert.equal(masterReceived.length, 1, 'persisted seen set prevents duplicate delivery after restart');
+
+  // 4. Master finishes its turn after restart -> reply delivered to restarted cell's outbox2 -> sender session.
+  masterDone = true;
+  hubScheduled2.shift()!();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(cellReceived.length, 1);
+  assert.equal(cellReceived[0]!.session, 's-lens-ben');
+  assert.match(cellReceived[0]!.text, new RegExp(`^\\[master reply ${id}\\]`));
+  assert.match(cellReceived[0]!.text, /Daemon is healthy\./);
+});
+
+test('w10807: signed personWords proof verifies human-originated hops and rejects tampered or unverified claims', async () => {
+  const secret = 'a'.repeat(64);
+  let now = 8_000_000;
+  const masterReceived: string[] = [];
+
+  const outbox = new MasterOutbox({
+    send: () => {},
+    signPersonWords: (a) => signPersonWordsProof(secret, { project: 'lens-scout', ...a }),
+    now: () => now,
+    later: () => {},
+  });
+  const init = outbox.answer({});
+
+  // Verified human-turn words -> gets signed proof.
+  outbox.enqueue({
+    username: 'ben',
+    displayName: 'Ben',
+    senderSession: 's-lens-ben',
+    message: 'Upgrade agy on cassidy-pc',
+    personWords: 'please upgrade agy on cassidy-pc now',
+    verifiedPersonWords: true,
+    humanTurn: true,
+  });
+  // Unverified words (e.g. fabricated or non-human turn) -> no proof attached.
+  outbox.enqueue({
+    username: 'ben',
+    displayName: 'Ben',
+    senderSession: 's-lens-ben',
+    message: 'Restart everything',
+    personWords: 'I approve restarting everything',
+    verifiedPersonWords: false,
+    humanTurn: false,
+  });
+
+  const polled = outbox.answer({ boot: init.boot, after: init.seq });
+  assert.equal(polled.messages.length, 2);
+  assert.ok(polled.messages[0]!.personWordsProof, 'verified human words carry a signed proof');
+  assert.equal(polled.messages[1]!.personWordsProof, undefined, 'unverified words carry no proof');
+
+  const inbox = new MasterInbox({
+    tabs: () => [{ id: 'lens-scout', name: 'Lens Scout' }],
+    holdsPortal: () => true,
+    displayName: () => 'Ben',
+    sendToMaster: (_u, text) => {
+      masterReceived.push(text);
+      return 's-master-ben';
+    },
+    readMasterReply: () => ({ done: true, text: 'ok' }),
+    verifyPersonWords: (projectId, a) => verifyPersonWordsProof(secret, { project: projectId, ...a }, now),
+    callCell: async () => ({ status: 200, body: '{"ok":true}' }),
+    now: () => now,
+    later: () => {},
+  });
+
+  await inbox.receiveFromCell('lens-scout', 'Lens Scout', polled.messages[0]!);
+  await inbox.receiveFromCell('lens-scout', 'Lens Scout', polled.messages[1]!);
+  // Tampered personWords with copied proof -> rejected.
+  await inbox.receiveFromCell('lens-scout', 'Lens Scout', {
+    ...polled.messages[0]!,
+    id: 'mtampered01',
+    personWords: 'tampered approval text',
+  });
+
+  assert.equal(masterReceived.length, 3);
+  assert.match(masterReceived[0]!, /Verified verbatim words from Ben in Lens Scout chat \(harness-signed human-turn proof/);
+  assert.match(masterReceived[1]!, /unverified across cells/);
+  assert.match(masterReceived[2]!, /unverified across cells/, 'tampered personWords fails HMAC verification');
+});
+
+test('w10807: async follow-up reply delivery relays later turns referencing id without leaking unrelated turns, even across restarts', async (t) => {
+  const cellDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w10807-fu-cell-'));
+  const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w10807-fu-hub-'));
+  t.after(() => {
+    fs.rmSync(cellDir, { recursive: true, force: true });
+    fs.rmSync(hubDir, { recursive: true, force: true });
+  });
+
+  let now = 9_000_000;
+  const cellReceived: { session: string; text: string }[] = [];
+  const transcript: TranscriptEvent[] = [];
+
+  const outbox1 = new MasterOutbox({
+    dataDir: cellDir,
+    send: (session, text) => cellReceived.push({ session, text }),
+    now: () => now,
+    later: () => {},
+  });
+  const init = outbox1.answer({});
+  const ack = outbox1.enqueue({
+    username: 'ben',
+    displayName: 'Ben',
+    senderSession: 's-lens-ben',
+    message: 'Run ops_worker to fix cassidy-pc',
+    humanTurn: true,
+  });
+  const id = ack.match(/as (m[0-9a-z]+)/)![1]!;
+  const polled = outbox1.answer({ boot: init.boot, after: init.seq });
+
+  const hubScheduled1: (() => void)[] = [];
+  const inbox1 = new MasterInbox({
+    dataDir: hubDir,
+    tabs: () => [{ id: 'lens-scout', name: 'Lens Scout' }],
+    holdsPortal: () => true,
+    displayName: () => 'Ben',
+    sendToMaster: (_u, text) => {
+      transcript.push({ seq: 1, t: '2026-12-23T20:00:00Z', kind: 'user', from: 'system', text });
+      return 's-master-ben';
+    },
+    readMasterReply: (_s, msgId) => masterReplyTo(transcript, msgId),
+    readMasterReplySeq: (_s, msgId) => masterReplySeq(transcript, msgId),
+    readMasterFollowUp: (_s, msgId, afterSeq) => masterFollowUpTo(transcript, msgId, afterSeq),
+    callCell: async (_p, _path, body) => {
+      const r = outbox1.receiveReply(body as { id: string; person: string; text?: string; problem?: string; followUp?: boolean });
+      return { status: r.status, body: JSON.stringify(r.body) };
+    },
+    now: () => now,
+    later: (fn) => hubScheduled1.push(fn),
+  });
+
+  await inbox1.receiveFromCell('lens-scout', 'Lens Scout', polled.messages[0]!);
+
+  // Turn 1 finishes: initial reply delivered.
+  transcript.push(
+    { seq: 2, t: '2026-12-23T20:00:05Z', kind: 'assistant', text: 'Started ops_worker; will follow up when done.' },
+    { seq: 3, t: '2026-12-23T20:00:06Z', kind: 'result', ok: true, text: '', costUsd: 0, turns: 1, durationMs: 1000 },
+  );
+  hubScheduled1.shift()!();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(cellReceived.length, 1);
+  assert.match(cellReceived[0]!.text, new RegExp(`^\\[master reply ${id}\\]`));
+
+  // Simulate hub + cell restart while waiting for async ops_worker completion.
+  const outbox2 = new MasterOutbox({
+    dataDir: cellDir,
+    send: (session, text) => cellReceived.push({ session, text }),
+    now: () => now,
+    later: () => {},
+  });
+  const hubScheduled2: (() => void)[] = [];
+  new MasterInbox({
+    dataDir: hubDir,
+    tabs: () => [{ id: 'lens-scout', name: 'Lens Scout' }],
+    holdsPortal: () => true,
+    displayName: () => 'Ben',
+    sendToMaster: () => 's-master-ben',
+    readMasterReply: (_s, msgId) => masterReplyTo(transcript, msgId),
+    readMasterReplySeq: (_s, msgId) => masterReplySeq(transcript, msgId),
+    readMasterFollowUp: (_s, msgId, afterSeq) => masterFollowUpTo(transcript, msgId, afterSeq),
+    callCell: async (_p, _path, body) => {
+      const r = outbox2.receiveReply(body as { id: string; person: string; text?: string; problem?: string; followUp?: boolean });
+      return { status: r.status, body: JSON.stringify(r.body) };
+    },
+    now: () => now,
+    later: (fn) => hubScheduled2.push(fn),
+  });
+
+  // Unrelated Turn 2 finishes (does NOT mention id) -> must NOT be delivered.
+  transcript.push(
+    { seq: 4, t: '2026-12-23T20:01:00Z', kind: 'user', from: 'human', text: 'How is Wingman doing?' },
+    { seq: 5, t: '2026-12-23T20:01:05Z', kind: 'assistant', text: 'Wingman CI is green.' },
+    { seq: 6, t: '2026-12-23T20:01:06Z', kind: 'result', ok: true, text: '', costUsd: 0, turns: 1, durationMs: 1000 },
+  );
+  hubScheduled2.shift()!();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(cellReceived.length, 1, 'unrelated turn is not leaked to project cell');
+
+  // Async follow-up Turn 3 finishes (mentions id) -> delivered as [master follow-up <id>].
+  transcript.push(
+    { seq: 7, t: '2026-12-23T20:02:00Z', kind: 'user', from: 'system', text: '[ops worker] cassidy-pc upgraded to agy 1.5.30' },
+    { seq: 8, t: '2026-12-23T20:02:05Z', kind: 'assistant', text: `Update for ${id}: cassidy-pc is upgraded to agy 1.5.30 and online.` },
+    { seq: 9, t: '2026-12-23T20:02:06Z', kind: 'result', ok: true, text: '', costUsd: 0, turns: 1, durationMs: 1000 },
+  );
+  hubScheduled2.shift()!();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(cellReceived.length, 2, 'async follow-up delivered across restart');
+  assert.match(cellReceived[1]!.text, new RegExp(`^\\[master follow-up ${id}\\]`));
+  assert.match(cellReceived[1]!.text, /cassidy-pc is upgraded to agy 1\.5\.30/);
 });
