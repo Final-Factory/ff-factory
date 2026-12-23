@@ -86,6 +86,8 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ffuTakeAdmissionMode: '"warn"',
   runnerTargetMode: '"on"',
   deadLeftoversMode: '"on"',
+  // w10356: nestedTargetModeDefault (server/installLeftovers.ts).
+  ffuNestedTargetMode: { darwin: '"on"', win32: '"warn"', linux: '"warn"' },
   machineStandard: '"heal"',
 };
 

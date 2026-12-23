@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { ADMISSION_REFUSED, DiskShort, FFU_FIRST_CLEANUP_RPC, NoFreeSlot, askFirstCleanup, ffuSlotMain, ffuSlotRpcHandler, readSlotState, realFfuSlotDeps, releaseSlot, retakeAfterAsk, slotCheckout, slotTarget, takeSlot, takeSlotWaiting, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import {
   ADMISSION_VAR,
-  FFU_COLD_BUILD_GB,
+  FFU_COLD_BUILD_GB, FFU_HANDOVER_GB,
   FFU_COLD_PENDING_MS,
   FFU_WARM_TARGET_MIN_GB,
   admissionFile,
@@ -120,7 +120,7 @@ function deps(root: string, session: string, r: Rig, o: { live?: string[]; max?:
 
 test('w8726: the estimate: a warm target on the own branch needs nothing, anything else what a cold build still lacks; the numbers are labelled', () => {
   assert.equal(admissionNeedGB({ targetGB: FFU_WARM_TARGET_MIN_GB, ownBranch: true }), 0, 'warm, own branch: never a need');
-  assert.equal(admissionNeedGB({ targetGB: 20, ownBranch: false }), 0, 'a full target of another branch rebuilds inside what it has');
+  assert.equal(admissionNeedGB({ targetGB: 20, ownBranch: false }), FFU_HANDOVER_GB, 'w10356: a full target of another branch still grows');
   assert.equal(admissionNeedGB({ targetGB: 0, ownBranch: true }), FFU_COLD_BUILD_GB, 'no target: a whole cold build, own branch or not');
   assert.equal(admissionNeedGB({ targetGB: 1, ownBranch: true }), FFU_COLD_BUILD_GB - 1, 'far under a warm size: cold');
   assert.equal(admissionNeedGB({ targetGB: 5, ownBranch: false }), FFU_COLD_BUILD_GB - 5);
@@ -133,14 +133,14 @@ test('w8726: the estimate: a warm target on the own branch needs nothing, anythi
   assert.equal(v.fits, false);
   assert.equal(v.needGB, 14);
   assert.equal(v.roomGB, 24 - 21 - 15);
-  assert.match(admissionLine('warn', 'cccc3333', v), /^ffu-slot w8726 admission \(warn\): would wait: needs 14\.0 GB, 24\.0 GB free \(slot3: target 0\.0 GB, its own branch; 21\.0 GB the other holders' cold builds still have to write \(slot1 9\.0, slot2 12\.0\); warning line 15\.0 GB; -12\.0 GB left for it; .*measured on m3, a guess elsewhere\) for cccc3333$/);
+  assert.match(admissionLine('warn', 'cccc3333', v), /^ffu-slot w8726 admission \(warn\): would wait: needs 14\.0 GB, 24\.0 GB free \(slot3: target 0\.0 GB, its own branch; 21\.0 GB the other holders' builds still have to write \(slot1 9\.0, slot2 12\.0\); warning line 15\.0 GB; -12\.0 GB left for it; .*measured on m3, a guess elsewhere\) for cccc3333$/);
   assert.match(admissionLine('on', 'cccc3333', v), /\(on\): waits: needs 14\.0 GB, 24\.0 GB free/);
   assert.match(admissionLine('on', 'cccc3333', v, true), /waits \(after the first clean-up step\)/);
   // The warning line is the default without one, and the same take fits on an empty machine.
   const ok = judgeAdmission({ slot: 'new', fresh: true, target: { gb: 0, whole: true }, ownBranch: false, freeGB: DISK_WARN_GB_DEFAULT + FFU_COLD_BUILD_GB, others: [] });
   assert.equal(ok.fits, true, 'exactly the cold build above the warning line fits');
   assert.equal(ok.warnGB, DISK_WARN_GB_DEFAULT);
-  assert.match(admissionLine('warn', 'x', ok), /: fits: needs 14\.0 GB, 29\.0 GB free \(a new slot, no target; no other cold build writing;/);
+  assert.match(admissionLine('warn', 'x', ok), /: fits: needs 14\.0 GB, 29\.0 GB free \(a new slot, no target; no other build writing;/);
   const warm = judgeAdmission({ slot: 'slot1', target: { gb: 9, whole: true }, ownBranch: true, freeGB: 2, others: [{ slot: 'slot2', gb: 14 }] });
   assert.equal(warm.fits, true, 'a warm slot on the own branch fits whatever the disk');
   assert.match(admissionLine('on', 'x', warm), /: warm, nothing to check: /);
@@ -265,10 +265,10 @@ test('w8726 on: a warm slot on the own branch is never refused, a slot held is n
   r.sizes.slot1 = 16;
   releaseSlot(a, {});
   releaseSlot(c, {});
-  r.free = 20;
+  r.free = 25; // holds the 8 GB a hand-over to another branch grows (w10356), not a cold build
   r.log.length = 0;
   assert.equal(takeSlot(b, { branch: 'other', remote }), 'slot1', "slot2 is on its branch but cold, and 14 GB do not fit: the full target's slot instead");
-  assert.match(r.log.at(-1) ?? '', /warm, nothing to check: needs 0\.0 GB, 20\.0 GB free \(slot1: target 16\.0 GB;/);
+  assert.match(r.log.at(-1) ?? '', /fits: needs 8\.0 GB, 25\.0 GB free \(slot1: target 16\.0 GB;/);
 });
 
 test("w8726 on: the other live holders' cold builds still writing are taken off free disk, for an hour from their take", (t) => {
@@ -281,12 +281,12 @@ test("w8726 on: the other live holders' cold builds still writing are taken off 
   assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
   r.now += 3 * 60_000;
   assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot2');
-  assert.match(r.log.at(-1) ?? '', /14\.0 GB the other holders' cold builds still have to write \(slot1 14\.0\)/);
+  assert.match(r.log.at(-1) ?? '', /14\.0 GB the other holders' builds still have to write \(slot1 14\.0\)/);
   // 50 GB free, slot1 has written 4 of its 14 and slot2 2 of its 14: 50 - 10 - 12 - 15 = 13 left, a third cold build needs 14.
   r.now += 3 * 60_000;
   r.sizes = { slot1: 4, slot2: 2 };
   r.free = 50;
-  assert.throws(() => takeSlot(c, { branch: 'feat', remote }), (e: unknown) => e instanceof DiskShort && /needs 14\.0 GB, 50\.0 GB free \(a new slot, no target; 22\.0 GB the other holders' cold builds still have to write \(slot1 10\.0, slot2 12\.0\); warning line 15\.0 GB; 13\.0 GB left for it/.test(e.message));
+  assert.throws(() => takeSlot(c, { branch: 'feat', remote }), (e: unknown) => e instanceof DiskShort && /needs 14\.0 GB, 50\.0 GB free \(a new slot, no target; 22\.0 GB the other holders' builds still have to write \(slot1 10\.0, slot2 12\.0\); warning line 15\.0 GB; 13\.0 GB left for it/.test(e.message));
   // A machine with a lower warning line (cleanup-facts.json warnFreeGB) has the room.
   r.warn = 10;
   r.now += 3 * 60_000;
@@ -299,7 +299,7 @@ test("w8726 on: the other live holders' cold builds still writing are taken off 
   r.free = 44; // 44 - 12 (slot2) - 15 = 17 with slot1's holder gone; 7 with it
   r.now += 3 * 60_000;
   assert.equal(takeSlot(gone, { branch: 'other', remote }), 'slot3', "aaaa1111 is gone: its build counts for nothing");
-  assert.match(r.log.at(-1) ?? '', /fits: needs 14\.0 GB, 44\.0 GB free \(slot3: target 0\.0 GB; 12\.0 GB the other holders' cold builds still have to write \(slot2 12\.0\);/);
+  assert.match(r.log.at(-1) ?? '', /fits: needs 14\.0 GB, 44\.0 GB free \(slot3: target 0\.0 GB; 12\.0 GB the other holders' builds still have to write \(slot2 12\.0\);/);
   releaseSlot(gone, {});
 });
 
@@ -315,7 +315,7 @@ test('w8726 warn: nothing is refused; every hand-over is one line, and the taker
   const a = deps(root, 'aaaa1111', r);
   assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1', 'a cold slot handed over at 20 GB free: warn refuses nothing');
   assert.equal(r.log.length, 1);
-  assert.match(r.log[0], /^ffu-slot w8726 admission \(warn\): would wait: needs 14\.0 GB, 20\.0 GB free \(slot1: target 0\.0 GB, its own branch; no other cold build writing; warning line 15\.0 GB; 5\.0 GB left for it; .*\) for aaaa1111$/);
+  assert.match(r.log[0], /^ffu-slot w8726 admission \(warn\): would wait: needs 14\.0 GB, 20\.0 GB free \(slot1: target 0\.0 GB, its own branch; no other build writing; warning line 15\.0 GB; 5\.0 GB left for it; .*\) for aaaa1111$/);
   assert.ok(a.said.some((l) => /w8726 admission \(warn\): would wait: needs 14\.0 GB, 20\.0 GB free .*; warn mode refuses nothing, the take goes on\n$/.test(l)), a.said.join(''));
   assert.equal(a.admission!.refused, undefined);
   // The real log is take-sweep.log, one stamped line.
@@ -354,11 +354,11 @@ test('w8726 on: a walk cut off by its time counts as a full target, and a measur
   const a = deps(root, 'aaaa1111', r, { live: ['aaaa1111', 'bbbb2222'] });
   assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
   releaseSlot(a, {});
-  r.free = 20;
+  r.free = 25;
   const b = deps(root, 'bbbb2222', r, { live: ['aaaa1111', 'bbbb2222'] });
   b.admission!.sizeOf = (dir) => (r.walks.push(path.basename(path.dirname(dir))), { gb: 0.4, whole: false });
-  assert.equal(takeSlot(b, { branch: 'other', remote }), 'slot1', 'a size that is not known is never a reason to wait');
-  assert.match(r.log.at(-1) ?? '', /needs 0\.0 GB, 20\.0 GB free \(slot1: target at least 14\.0 GB;/);
+  assert.equal(takeSlot(b, { branch: 'other', remote }), 'slot1', 'a size that is not known never asks for a cold build, only for what any hand-over to another branch grows (w10356)');
+  assert.match(r.log.at(-1) ?? '', /needs 8\.0 GB, 25\.0 GB free \(slot1: target at least 14\.0 GB;/);
   assert.equal(readSlotState(root).slots[0].sized?.whole, false);
   // The line's looks every 30 s do not walk the same target each time.
   releaseSlot(b, {});
@@ -610,7 +610,7 @@ test('w8726 (fourth review): the need a take was judged is kept for its own hold
   r.sizes = { slot1: 10 };
   r.now += 3 * 60_000;
   assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot1');
-  assert.deepEqual(readSlotState(root).slots[0].admitted, { gb: 0, at: new Date(r.now).toISOString(), holder: 'bbbb2222', targetGB: 10 });
+  assert.deepEqual(readSlotState(root).slots[0].admitted, { gb: 0, at: new Date(r.now).toISOString(), holder: 'bbbb2222', targetGB: 10, whole: true });
   // Fifth review: its take again on the branch (each command's eval) keeps the record.
   const rec = readSlotState(root).slots[0].admitted;
   r.now += 60_000;
@@ -625,7 +625,7 @@ test('w8726 (fourth review): the need a take was judged is kept for its own hold
   r.sizes = { slot1: 0 };
   r.now += 3 * 60_000;
   assert.equal(takeSlot(c, { branch: 'other', remote }), 'slot2');
-  assert.match(r.log.at(-1) ?? '', /other holders' cold builds still have to write \(slot1 14\.0\)/);
+  assert.match(r.log.at(-1) ?? '', /other holders' builds still have to write \(slot1 14\.0\)/);
   releaseSlot(c, {});
   // A look the disk refused writes nothing on any slot.
   r.free = 20;
@@ -701,7 +701,7 @@ test('w8948: a held slot whose checkout is gone is set up again, dated anew, and
   assert.equal(s.admitted, undefined);
   r.now += 60_000;
   assert.equal(takeSlot(b, { branch: 'other', remote }), 'slot2');
-  assert.match(r.log.at(-1) ?? '', /other holders' cold builds still have to write \(slot1 4\.0\)/, 'its build counts what a cold one still lacks');
+  assert.match(r.log.at(-1) ?? '', /other holders' builds still have to write \(slot1 4\.0\)/, 'its build counts what a cold one still lacks');
 });
 
 test('w8948: a slot a sweep freed is given back judged like a hand-over, its need recorded and its take dated anew', (t) => {
@@ -725,7 +725,7 @@ test('w8948: a slot a sweep freed is given back judged like a hand-over, its nee
   const s = readSlotState(root).slots[0];
   assert.equal(s.holder, 'aaaa1111');
   assert.equal(s.takenAt, new Date(r.now).toISOString());
-  assert.deepEqual(s.admitted, { gb: 0, at: new Date(r.now).toISOString(), holder: 'aaaa1111', targetGB: 10 });
+  assert.deepEqual(s.admitted, { gb: 0, at: new Date(r.now).toISOString(), holder: 'aaaa1111', targetGB: 10, whole: true });
   // Under "on" with the disk short, a slot given back whose target a clean-up emptied waits like any cold hand-over.
   st.slots[0] = { ...s, freedFrom: 'aaaa1111', freedAt: new Date(r.now).toISOString() };
   delete st.slots[0].holder;
@@ -735,4 +735,32 @@ test('w8948: a slot a sweep freed is given back judged like a hand-over, its nee
   r.now += 60 * 60_000;
   assert.throws(() => takeSlot(a, { branch: 'feat', remote }), DiskShort);
   assert.equal(readSlotState(root).slots[0].holder, undefined, 'refused: the slot stays freed');
+});
+
+test('w10356: a full target of another branch needs its hand-over growth: m5 at 19.5 GB free waits, and the need shrinks as the holder writes', (t) => {
+  // m5, 2026-12-23 07:55Z: logged "warm, nothing to check" at 19.5 GB free; the slot then grew to 18.1 GB.
+  const m5 = judgeAdmission({ slot: 'slot3', target: { gb: 14, whole: false }, ownBranch: false, freeGB: 19.5, others: [], warnGB: 15 });
+  assert.equal(m5.fits, false);
+  assert.match(admissionLine('on', 'x', m5), /waits: needs 8\.0 GB, 19\.5 GB free/);
+  // A machine at the 30 GB placement floor with no other build writing admits every take, a cold one included.
+  assert.equal(judgeAdmission({ slot: 'new', fresh: true, target: { gb: 0, whole: true }, ownBranch: false, freeGB: 30, others: [], warnGB: 15 }).fits, true);
+  // An admitted holder: the need less what its target grew since.
+  const p = (targetGB: number, fromGB?: number) => pendingGB({ targetGB, takenMsAgo: 60_000, live: true, needGB: 8, ...(fromGB === undefined ? {} : { fromGB }) });
+  assert.equal(p(16, 16), 8, 'nothing written yet');
+  assert.equal(p(19, 16), 5);
+  assert.equal(p(26, 16), 0);
+  assert.equal(p(15.8, 16), 8, 'never over the need');
+  assert.equal(p(16), 0, 'a walk cut off: as before, by the cold build');
+
+  const { root, remote } = world(t);
+  const r = rig({ free: 100 });
+  takeSlot(deps(root, 'aaaa1111', r, { live: ['aaaa1111'] }), { branch: 'feat', remote });
+  releaseSlot(deps(root, 'aaaa1111', r), { slot: 'slot1' });
+  r.sizes.slot1 = 20;
+  r.now += 10 * 60_000;
+  r.free = 20;
+  // Its own branch: never refused, however short the disk. Another branch: waits, and nothing of the slot is touched.
+  assert.throws(() => takeSlot(deps(root, 'bbbb2222', r, { live: ['bbbb2222'], max: 1 }), { branch: 'other', remote }), DiskShort);
+  assert.equal(readSlotState(root).slots[0]!.branch, 'feat');
+  assert.equal(takeSlot(deps(root, 'cccc3333', r, { live: ['cccc3333'], max: 1 }), { branch: 'feat', remote }), 'slot1');
 });
