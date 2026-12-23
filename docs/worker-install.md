@@ -1154,7 +1154,10 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    per start and logs `python: agents run the pinned python 3.13.17 in <dir> (w7004)` or `python: the agents' pinned python
    is not placed here yet (<why>); keeping the python on PATH`; when placed, its folder goes on every agent's PATH after the
    gh's (`slotEnv`) and the baseline's `agentPython` line reads it. A failure prints `WARNING: Agents' python:`, leaves what was
-   there and changes nothing else.
+   there and changes nothing else. It holds a
+   `python3.exe` too, `python.exe`'s own bytes (w10265): without one `python3` was the Microsoft Store's, whose
+   `sys.executable` is a path under the agent's own home that does not exist. A copy placed before that gets it in place at
+   the next update (`added python3.exe`), agents running it included, and its stamp check accepts those bytes only.
 8c. Windows: puts the pinned rustup 1.29.3 and Rust 1.94.0 (minimal profile, clippy and rustfmt) at `<root>\tools\rust` (w7004,
    `server/agentRust.ts`, pins in `server/rustPin.ts`), on every machine whether it has a rust slot or not. The publisher's
    `rustup-init.exe` is checked against its pinned SHA-256 and put at `bin\rustup.exe` in a stage of this run's own
