@@ -28,13 +28,16 @@ export function classifyBreakCause(opts: {
   culpritPrGateStale: boolean;
   /** A job log of the red run shows a compile error (ci_runs.compile_error). */
   compileError?: boolean;
+  /** A job log of the red run shows a machine/OOM kill with no real test/compile failure (ci_runs.machine_kill). */
+  machineKill?: boolean;
 }): MainBreakCause {
   // w10304: main that does not compile is two merges that do not fit together, whatever else the run or its verdict says:
   // a gate builds everything, so no choice of tests could have missed it.
   if (opts.compileError) return 'merge-clash';
   const v = (opts.verdict ?? '').toLowerCase();
-  // 0. Explicit infrastructure / machine-kill verdict (w10285: OOM kill, exit 137 with no failed test, runner lost)
+  // 0. Explicit infrastructure / machine-kill verdict or log evidence (w10285, w10546: OOM kill, exit 137 / SIGKILL with no failed test, runner lost)
   if (v === 'infrastructure' || v === 'machine failure') return 'infrastructure';
+  if (opts.machineKill && opts.failedTests.length === 0) return 'infrastructure';
   // 1. Flaky: culprit job couldn't reproduce it, or every failing test was labelled fp
   if (v === 'not reproduced') {
     const infraOnly = opts.failedTests.length === 0 && (opts.jobConclusions.includes('timed_out') || opts.failedSteps.some((s) => s.category === 'setup' || s.category === 'checkout' || s.category === 'cache'));
@@ -71,6 +74,7 @@ interface MainRunRow {
   completedAt: string | null;
   runnerS: number;
   compileError: string | null;
+  machineKill: string | null;
 }
 
 interface FailedTest {
@@ -201,7 +205,7 @@ export async function deriveMainBreaks(
   const lookbackIso = new Date(sinceMs - LOOKBACK_MS).toISOString();
   const lookaheadIso = new Date(untilMs + LOOKAHEAD_MS).toISOString();
   const runRows = await read(
-    `SELECT run_id, attempt, workflow, reason, sha, conclusion, created_at, completed_at, coalesce(runner_s, 0) AS runner_s, compile_error
+    `SELECT run_id, attempt, workflow, reason, sha, conclusion, created_at, completed_at, coalesce(runner_s, 0) AS runner_s, compile_error, machine_kill
        FROM ci_runs
       WHERE repo = ? AND reason IN ('main-batch', 'culprit') AND created_at >= ? AND created_at < ?
       ORDER BY created_at ASC, run_id ASC, attempt ASC`,
@@ -220,6 +224,7 @@ export async function deriveMainBreaks(
     completedAt: (r.completed_at as string | null) ?? null,
     runnerS: Number(r.runner_s ?? 0),
     compileError: (r.compile_error as string | null) || null,
+    machineKill: (r.machine_kill as string | null) || null,
   }));
   const inWindow = (r: MainRunRow) => r.createdAt >= sinceIso && r.createdAt < untilIso;
   const redMainRunnerS = runs.filter((r) => inWindow(r) && (r.reason === 'culprit' || isRed(r))).reduce((s, r) => s + r.runnerS, 0);
@@ -373,10 +378,16 @@ export async function deriveMainBreaks(
     for (const b of among) cost.set(b, cost.get(b)! + r.runnerS / among.length);
   }
 
-  /** The test red in the most batches speaks for the break; whole-binary deaths come last. */
+  /** The test red in the most batches speaks for the break; fp-labelled flakes and whole-binary deaths come last. */
   const failedTestsOf = (b: Break) =>
     [...b.episodes]
-      .sort((x, y) => Number(isBinary(x)) - Number(isBinary(y)) || y.reds.length - x.reds.length || (x.key < y.key ? -1 : 1))
+      .sort(
+        (x, y) =>
+          Number(x.last?.label === 'fp') - Number(y.last?.label === 'fp') ||
+          Number(isBinary(x)) - Number(isBinary(y)) ||
+          y.reds.length - x.reds.length ||
+          (x.key < y.key ? -1 : 1),
+      )
       .flatMap((e) => (e.last ? [e.last] : []));
   const breaks: MainBreakSummary[] = [];
   const spans: { startMs: number; endMs: number }[] = [];
@@ -393,6 +404,7 @@ export async function deriveMainBreaks(
     const steps = redRuns.flatMap(stepsOf);
     const jobs = redRuns.flatMap(jobsOf);
     const compileError = isCompile(b) ? (redRuns.map((r) => r.compileError).find(Boolean) ?? null) : null;
+    const machineKill = !compileError && failedTests.length === 0 && redRuns.some((r) => !!r.machineKill);
     const cause = isHiccup(b)
       ? 'infrastructure'
       : classifyBreakCause({
@@ -404,6 +416,7 @@ export async function deriveMainBreaks(
           culpritPrHadGreenGate: gate.green,
           culpritPrGateStale: gate.stale,
           compileError: !!compileError,
+          machineKill,
         });
 
     const detectedAt = first.completedAt ?? first.createdAt;

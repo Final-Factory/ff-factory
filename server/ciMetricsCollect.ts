@@ -4,6 +4,7 @@
 // Plain code, no model turns, off-loop writes through testHistoryWriter.ts, conditional ETag reads via ghGet,
 // and day-sliced backfill (avoiding GitHub's 1,000-result pagination cap on actions/runs).
 import { blamesOf, compileErrorIn } from './breakEvidence.ts';
+import { classifyMachineFailure, REAL_FAILURE } from './rerunGuard.ts';
 import type { Config } from './config.ts';
 import type { Identity } from './identity.ts';
 import type { RunOptions, RunResult } from './proc.ts';
@@ -696,8 +697,9 @@ export class CiMetricsCollector {
   }
 
   /**
-   * w10304: whether a red main batch failed to compile is only in its jobs' logs (ffu builds inside its test steps), so each
-   * is read once, one at a time. A log that cannot be read is tried again on later looks, then counted as saying nothing.
+   * w10304, w10546: whether a red main batch failed to compile or died to a machine/OOM kill is only in its jobs' logs
+   * (ffu builds inside its test steps, and OOM kills happen before/outside culprit verdicts), so each is read once, one at
+   * a time. A log that cannot be read is tried again on later looks, then counted as saying nothing.
    */
   private async readCompileErrors(repo: string, now: number, who: string | undefined) {
     const jobLog = this.gh.jobLog?.bind(this.gh);
@@ -709,10 +711,18 @@ export class CiMetricsCollector {
       if (this.closed || (b && b.remaining < GH_LOW_REMAINING)) return;
       const key = `${repo}#${run.runId}#${run.attempt}`;
       let error: string | null = null;
+      let machineKill: string | null = null;
+      let sawRealFailure = false;
       try {
         for (const id of run.jobs) {
-          error = compileErrorIn((await jobLog(repo, id)) ?? '');
+          const log = (await jobLog(repo, id)) ?? '';
+          if (!error) error = compileErrorIn(log);
           if (error) break;
+          if (REAL_FAILURE.test(log)) sawRealFailure = true;
+          if (!machineKill) {
+            const mf = classifyMachineFailure({ conclusion: 'failure' }, log);
+            if (mf) machineKill = `${mf.kind}: ${mf.reason}`;
+          }
         }
       } catch (e) {
         const tries = (this.logTries.get(key) ?? 0) + 1;
@@ -722,6 +732,7 @@ export class CiMetricsCollector {
       }
       this.logTries.delete(key);
       await h.noteCompileErrorApart(repo, run.runId, run.attempt, error ?? '');
+      await h.noteMachineKillApart(repo, run.runId, run.attempt, !error && !sawRealFailure && machineKill ? machineKill : '');
     }
   }
 

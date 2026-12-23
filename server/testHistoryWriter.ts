@@ -16,6 +16,7 @@ function work(m: WriterAsk): unknown {
   if (m.op === 'addCiRuns') return h.addCiRuns(m.runs);
   if (m.op === 'addCiPrs') return h.addCiPrs(m.prs);
   if (m.op === 'noteCompileError') return h.noteCompileError(m.repo, m.runId, m.attempt, m.error);
+  if (m.op === 'noteMachineKill') return h.noteMachineKill(m.repo, m.runId, m.attempt, m.reason);
   // A missing or empty file records nothing, as on the loop before (ingestArtifact's `if (!xml)`).
   const xml = fs.existsSync(m.xmlFile) ? fs.readFileSync(m.xmlFile, 'utf8') : '';
   if (!xml) return { added: false, tests: 0 };

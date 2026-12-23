@@ -36,8 +36,11 @@ green on every merge while the full batch stays red):
   first lines, or under a "Cause" heading; of two that clash, the last merged; `ci_prs.blames`); the one pull request new in
   the first red batch that a fix merged meanwhile blames; the culprit job's verdict on the first red commit; the pull request
   that commit merged. So a row can change once the fix merges. Write "since #N" or a `## Cause` naming it in a fix.
-- **A compile error on main is a clash with a newer merge.** The collector reads the failed jobs' logs of each red main run
-  of the last 14 days once (`ci_runs.compile_error`: null = not read yet, empty = none) and the row shows the error.
+- **A compile error on main is a clash with a newer merge; an OOM / SIGKILL machine kill with no failed test is infrastructure.**
+  The collector reads the failed jobs' logs of each red main run of the last 14 days once (`ci_runs.compile_error` and
+  `ci_runs.machine_kill`: null = not read yet, empty = none) and the row shows the error or classifies it as infrastructure.
+- **False-positive flakes do not hijack a mixed break.** When a red batch has both `fp`-labelled failures and non-`fp`
+  failures, `failedTestsOf` puts the real failures first so an `fp` flake does not replace the headline test or gate check.
 - A batch red for two breaks splits its runner-hours between them, and main's red hours count an overlap once. A break that
   began before the window (up to 3 days) is listed as "before the window" and not counted in the scoreboard's breaks.
 
