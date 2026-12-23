@@ -105,6 +105,8 @@ async function setup(t: { after: (fn: () => unknown) => void }, o: { root?: bool
     d.shutdown();
     server.close();
     await until('the daemon gone', () => !mm.isOnline('mx'), 5000).catch(() => undefined);
+    // Wait for any in-flight selfUpdate.tick() (e.g. async markReportedAsync) before removing tmp.
+    await d.selfUpdate.settled();
     store.flush();
     await store.saved();
     // maxRetries: on Windows the tree can still be written to just after the daemon ends (w6017 saw ENOTEMPTY in root/cache/uv).
