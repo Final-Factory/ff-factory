@@ -10,6 +10,7 @@
 // the game's needs only an agent slot, not a free game sandbox, an editor or RAM for Unity. needsOf says which a request is.
 import { desktopLacks, needsWindow, pairDrivesMenus, windowLacks, type DesktopSession } from './desktop.ts';
 import { steamAccountText, steamLacks, steamSignedIn, type SteamClient } from './steam.ts';
+import { FFU_WAITER_ACTIVE_MS } from './agentBudget.ts';
 import { FFU_MOVE_AFTER_MS, FFU_WAITER_GONE_MS } from './ffuSlots.ts';
 import { affirmedMention } from './mentions.ts';
 import { workBarText, type WorkBar, type WorkBars } from './workSettings.ts';
@@ -522,10 +523,18 @@ export function cargoShortOf(freeBytes: number | undefined, warnGB?: number): st
 /** Minimum free disk (GB) required to create a new ffu slot (matches machine/ffuSlots.ts FFU_NEW_SLOT_MIN_FREE_GB). */
 export const FFU_NEW_SLOT_MIN_FREE_GB = 40;
 
+/**
+ * w10073: whether a worker was asking for a slot the disk could not hold (w8726) when report `r` was made. w10337: only one seen
+ * within FFU_WAITER_ACTIVE_MS of the report, as the slot line itself counts them (machine/ffuSlots.ts waitersAhead): a waiter
+ * keeps its place 30 minutes after it last asked, and on 2026-12-23 such rows kept m3 from new FFU work with 4 slots and 47 GB free.
+ */
+const diskWaiterAsking = (r: FfuSlotsReport): boolean =>
+  !!r.waiters?.some((w) => w.disk && Date.parse(r.at) - (Date.parse(w.seen) || 0) < FFU_WAITER_ACTIVE_MS);
+
 export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number): string | undefined {
   if (!r) return undefined;
   // w10073: if a live waiter is already blocked on w8726 disk admission, new FFU workers placed here would wait on disk too.
-  if (r.waiters?.some((w) => w.disk)) return `a worker there is already waiting on FFU disk admission (w8726), so a new FFU worker there would wait too (w10073)`;
+  if (diskWaiterAsking(r)) return `a worker there is already waiting on FFU disk admission (w8726), so a new FFU worker there would wait too (w10073)`;
   const take = ffuSlotsToTake(r, freeBytes);
   if (take > placed) return undefined;
   if (!take) {
@@ -574,7 +583,7 @@ export function ffuPlacedSince(r: FfuSlotsReport | undefined, workers: readonly 
  * w7548: whether a computer's report shows an ffu build slot a new FFU worker can take now, or room to make one, that the
  * `placed` FFU workers started there since that report have not taken yet; false when unknown.
  */
-export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number): boolean => !!r && !r.waiters?.some((w) => w.disk) && ffuSlotsToTake(r, freeBytes) > placed;
+export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number): boolean => !!r && !diskWaiterAsking(r) && ffuSlotsToTake(r, freeBytes) > placed;
 
 /** w7581: a worker that has waited long for an ffu slot on `from`, and the computers that have one to take now (`to`). */
 export interface FfuMoveOffer {
