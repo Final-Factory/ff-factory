@@ -1715,8 +1715,9 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeft
 }
 
 type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
-/** An item inside a slot that is usually busy: the check before the size walk is too old by the rename, so it is asked again (w10356), as a slot's whole target is (w10337). */
+/** An item inside a slot or runner that may be busy: the check before the size walk is too old by the rename, so it is asked again (w10356, w10361), as a slot's whole target is (w10337). */
 const NESTED_RULE = 'ffu-slot-nested-target';
+const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-target', 'old-tool-copy']);
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
 
 /**
@@ -1750,7 +1751,8 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
   }
   const bytes = await sizeOf(it.path);
   const nested = it.rule === NESTED_RULE;
-  const busy = nested || it.ffuSlot ? await askAgain(it, busyNow) : undefined;
+  const recheck = RECHECK_RULES.has(it.rule) || !!it.ffuSlot;
+  const busy = recheck ? await askAgain(it, busyNow) : undefined;
   if (busy) {
     out.failed.push({ path: it.path, why: `kept: ${busy}` });
     return false;
@@ -1775,7 +1777,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
     out.failed.push({ path: it.path, why: `in use (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
     return false;
   }
-  const used = nested || it.ffuSlot ? await putBackIfUsed(it, doomed, busyNow) : undefined;
+  const used = recheck ? await putBackIfUsed(it, doomed, busyNow) : undefined;
   if (used) {
     if (nested) {
       await noteOurDelete(it.path, times);

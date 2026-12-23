@@ -651,6 +651,12 @@ eight of them, 12.7 GB, unwritten for 66 min to 7.4 h), `warn` (listed only; a m
 next daemon start). On a machine with `machineConfig: "enforce"` set it in the machine config file's `daemon` section as well
 ([machine-config.md](machine-config.md)): an update takes a key the file lacks out of daemon.json, and unset means `on`. The start line says which runs.
 
+**Dead FFU build output and replaced tools (w10361).** Three gaps missed ~10 GB on LothDesktop:
+- **Renamed-for-deletion targets (`target.gone-*`, `ffu-slot-gone-target`).** `setTargetAside` renames a released target to `<slot>/target.gone-<ms>` for deletion, so clean-up and `ff-leftovers` now judge it by processes using that `target.gone-*` folder itself (never processes using the live slot or `slot/target`) once settled for `lowCacheSettleMinutes` (15 min), with or without `CACHEDIR.TAG`.
+- **Old FFU runner `_work/_temp/*` entries (`ffu-runner-temp`, daemon.json `runnerTempMode`).** Individual entries inside `<root>/ffu-runners/<runner>/_work/_temp/` that predate the current job's start time (minus a 15 min margin, read from the listener `_diag` log) and that no process uses are pruned even while `Runner.Worker` runs a job (runner internal `_github_*` / `_runner_*` folders are skipped while busy, and an unreadable listener log skips `_temp`). Default: `warn` (warn-first rollout); `off` is the way back.
+- **Replaced tool copies (`old-tool-copy`, daemon.json `oldToolsMode`).** `<root>/tools/<tool>.old-<ts>` (with the live `<tool>` present) and `<root>/cache/uv-old-<ts>` at least 1 h old by the timestamp in their name once nothing runs from them. Default: `warn` (warn-first rollout); `off` is the way back.
+- **Windows dangling junctions in `removeTree`.** On Windows ReFS Dev Drives, `lstat` returns `ENOENT` on a dangling `\??\Global\...` junction while `readdir` still lists it, so `fs.rm` fails with `EPERM`/`ENOTEMPTY`. `removeTree` now clears links/junctions via `removeLink` without following them on retry, and `ff-leftovers remove` uses `removeTree` and names the failing child path on `EPERM`/`EACCES`.
+
 **The bound (w5503).** A released slot's target goes back to its last worker's last hour of builds within an hour of the
 release, and to nothing after `ffuSlotIdleDays`; any slot over the cap is swept down to that slot's 15 min of builds, and
 an unheld one goes whole if it still does not fit. A held slot over the cap after that is named in every pass's kept list.
