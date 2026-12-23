@@ -750,6 +750,10 @@ by hand). Each holder builds with its own `CARGO_HOME`, which is part of cargo's
 weight to the next one when the home changed (the line says whether it did: under the lease and for a sandbox's own reused home it stays the same, and then the 1 h window may take units the next holder could reuse); a per-slot cargo home (`ffuSlotLease` `on`) would leave fewer of them. Recovery: `off` and restart
 the daemon (the file reaches running agents); a unit swept by mistake is rebuilt by the next build. From the portal: `ops_worker machine_update` with `ffu_take_sweep: "off"` (w8623).
 
+**While a worker asks for a slot the disk cannot hold, placement sends no new FFU worker there (w10073).** It counts one only
+while it is asking (seen within 3 minutes of the slot report, w10337): one that stopped keeps its place in line for 30 minutes,
+but no longer holds the computer back. The take itself still judges the disk (below).
+
 **A take is admitted by the disk its cold build needs (w8726, part of w8623).** The 40 GB check above covers only a NEW slot,
 yet a take of an existing slot whose target is empty, or was emptied by the clean-up, starts the same cold build: on m3 on
 2026-12-06 two or three cold builds started together and took the disk under its 10 GB critical line (17:18Z) before any
