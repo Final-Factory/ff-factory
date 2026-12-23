@@ -23,6 +23,9 @@ import { Worker } from 'node:worker_threads';
 import type { TestFailure, TestPass } from './trunkHold.ts';
 import { DatabaseSync } from 'node:sqlite';
 import type { GateTuning } from './gateTuning.ts';
+import type { SpendStore } from './spend.ts';
+import { buildScoreboard, deriveMainBreaks, formatScoreboardText } from './ciMetrics.ts';
+import { MAIN_BREAK_CAUSE_LABEL } from '../shared/ciMetrics.ts';
 
 export const TEST_HISTORY_FILE = 'test-history.db';
 /** Per-test results are kept this long (a failing run's until its failures are labelled); the failures and their labels for good. */
@@ -415,6 +418,15 @@ CREATE TABLE IF NOT EXISTS ci_prs(
   PRIMARY KEY(repo, pr)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ci_prs_merged ON ci_prs(repo, merged_at);
 CREATE INDEX IF NOT EXISTS ci_prs_branch ON ci_prs(repo, branch);
+CREATE TABLE IF NOT EXISTS ci_markers(
+  id INTEGER PRIMARY KEY, repo TEXT NOT NULL, at TEXT NOT NULL, pr INTEGER, request TEXT,
+  label TEXT NOT NULL, by TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ci_markers_repo ON ci_markers(repo, at);
+CREATE TABLE IF NOT EXISTS ci_metric_history(
+  day TEXT NOT NULL, repo TEXT NOT NULL, metric_id TEXT NOT NULL, value REAL NOT NULL,
+  sample_n INTEGER NOT NULL DEFAULT 0, recorded TEXT NOT NULL,
+  PRIMARY KEY(day, repo, metric_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ci_metric_history_metric ON ci_metric_history(repo, metric_id, day);
 `;
 
 export type Row = Record<string, string | number | null>;
@@ -1101,6 +1113,8 @@ export class TestHistory {
     this.db.prepare('DELETE FROM ci_jobs WHERE EXISTS (SELECT 1 FROM ci_runs r WHERE r.repo = ci_jobs.repo AND r.run_id = ci_jobs.run_id AND r.attempt = ci_jobs.attempt AND r.created_at < ?)').run(jobsCutoff);
     this.db.prepare('DELETE FROM ci_runs WHERE created_at < ?').run(runsCutoff);
     this.db.prepare('DELETE FROM ci_prs WHERE coalesce(merged_at, closed_at, updated_at) < ?').run(runsCutoff);
+    this.db.prepare('DELETE FROM ci_markers WHERE at < ?').run(runsCutoff);
+    this.db.prepare('DELETE FROM ci_metric_history WHERE day < ?').run(runsCutoff.slice(0, 10));
     return Number(r.changes);
   }
 
@@ -1159,6 +1173,27 @@ export class TestHistory {
   /** The daily merge-gate tuning's own row (server/gateTuning.ts, w4928): one per day, the newest replacing that day's. */
   saveGateTuning(day: string, at: string, summary: string, json: string) {
     this.db.prepare('INSERT INTO gate_tuning(day, at, summary, json) VALUES(?,?,?,?) ON CONFLICT(day) DO UPDATE SET at = excluded.at, summary = excluded.summary, json = excluded.json').run(day, at, summary, json);
+  }
+
+  /** w10240: record a merged-change marker on the CI metrics trend for before/after checks. */
+  addCiMarker(m: { repo: string; at: string; pr?: number | null; request?: string | null; label: string; by: string }): number {
+    const r = this.db
+      .prepare('INSERT INTO ci_markers(repo, at, pr, request, label, by, created_at) VALUES(?,?,?,?,?,?,?)')
+      .run(m.repo, m.at, m.pr ?? null, m.request ?? null, m.label.slice(0, 200), m.by.slice(0, 80), new Date(this.now()).toISOString());
+    return Number(r.lastInsertRowid);
+  }
+
+  /** w10240: record daily snapshots of active CI metrics (retired metrics stop being written here while history stays readable). */
+  recordCiMetricHistory(day: string, repo: string, entries: readonly { metricId: string; value: number; sampleN: number }[]) {
+    if (!entries.length) return;
+    this.tx(() => {
+      const recorded = new Date(this.now()).toISOString();
+      const up = this.db.prepare(
+        `INSERT INTO ci_metric_history(day, repo, metric_id, value, sample_n, recorded) VALUES(?,?,?,?,?,?)
+         ON CONFLICT(day, repo, metric_id) DO UPDATE SET value = excluded.value, sample_n = excluded.sample_n, recorded = excluded.recorded`,
+      );
+      for (const e of entries) up.run(day, repo, e.metricId, e.value, e.sampleN, recorded);
+    });
   }
 }
 
@@ -1353,7 +1388,11 @@ export async function labelStreaks(h: TestHistory, prDiff: PrDiff): Promise<numb
 
 // ---------------------------------------------------------------- the queries
 
-export const QUERIES = ['summary', 'slowest', 'false_positives', 'detections', 'never_caught', 'failures', 'test', 'local_runs', 'gate_tuning', 'sql', 'set_label', 'relabel'] as const;
+export const QUERIES = [
+  'summary', 'slowest', 'false_positives', 'detections', 'never_caught', 'failures', 'test', 'local_runs', 'gate_tuning',
+  'ci_scoreboard', 'ci_breaks', 'ci_markers', 'ci_mark',
+  'sql', 'set_label', 'relabel',
+] as const;
 export type QueryName = (typeof QUERIES)[number];
 
 export interface QueryArgs {
@@ -1386,6 +1425,12 @@ export interface QueryArgs {
   dryRun?: boolean;
   /** relabel: undo this batch (its id as the log shows it) instead of running one. */
   batch?: string;
+  /** w10240 ci_scoreboard / ci_mark: compare before/after a date ("YYYY-MM-DD" or ISO) or mark a date on the trend. */
+  compareDate?: string;
+  /** w10240 ci_scoreboard / ci_mark: compare before/after a PR number or mark a PR on the trend. */
+  comparePr?: number;
+  /** w10240 ci_scoreboard: include retired metrics' retained history. */
+  includeRetired?: boolean;
 }
 
 const esc = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
@@ -1712,11 +1757,74 @@ export async function recentTestPasses(h: TestHistory, repo: string, test: strin
 }
 
 /** The answer of the test_history tool: a ready-made query or ad-hoc SQL, as text. */
-export async function queryTestHistory(h: TestHistory, a: QueryArgs, now = Date.now(), by?: string): Promise<string> {
+export async function queryTestHistory(h: TestHistory, a: QueryArgs, now = Date.now(), by?: string, spend?: Pick<SpendStore, 'request'>): Promise<string> {
   // A hand write waits for the writer thread's runs, so it never waits on their lock on the portal's loop.
   if (a.query === 'set_label' || a.query === 'relabel') {
     await h.idle();
     return a.query === 'set_label' ? setLabelByHand(h, a, by) : relabelByHand(h, a, now, by);
+  }
+  if (a.query === 'ci_mark') {
+    await h.idle();
+    const repo = repoNamed(a.repo) ?? FFU_REPO;
+    const label = a.reason?.trim();
+    if (!label) throw new Error('ci_mark needs reason: short description of the merged change');
+    let at = a.compareDate ? new Date(a.compareDate.length === 10 ? `${a.compareDate}T00:00:00Z` : a.compareDate).toISOString() : new Date(now).toISOString();
+    let req = a.request ?? null;
+    if (a.comparePr) {
+      const prRow = h.all('SELECT merged_at, created_at, request FROM ci_prs WHERE repo = ? AND pr = ?', repo, a.comparePr)[0];
+      if (prRow?.merged_at) at = String(prRow.merged_at);
+      else if (prRow?.created_at) at = String(prRow.created_at);
+      if (!req && prRow?.request) req = String(prRow.request);
+    }
+    const id = h.addCiMarker({ repo, at, pr: a.comparePr ?? null, request: req, label, by: by ?? 'auto' });
+    return `Marked change #${id} on ${repo} at ${at.slice(0, 16)}Z${a.comparePr ? ` (PR #${a.comparePr})` : ''}: ${label}`;
+  }
+  if (a.query === 'ci_scoreboard') {
+    const repo = repoNamed(a.repo) ?? FFU_REPO;
+    const sb = await buildScoreboard(h, {
+      repo,
+      nowMs: now,
+      trendDays: Math.min(30, Math.max(1, a.days ?? 14)),
+      compareDate: a.compareDate,
+      comparePr: a.comparePr,
+      compareDays: a.days ? Math.min(30, Math.max(1, a.days)) : 3,
+      includeRetired: !!a.includeRetired,
+      spend,
+    });
+    return formatScoreboardText(sb);
+  }
+  if (a.query === 'ci_breaks') {
+    const repo = repoNamed(a.repo) ?? FFU_REPO;
+    const days = Math.min(365, Math.max(1, Math.round(a.days ?? 7)));
+    const untilIso = new Date(now).toISOString();
+    const sinceIso = new Date(now - days * DAY).toISOString();
+    const { breaks } = await deriveMainBreaks(h, repo, sinceIso, untilIso);
+    const limit = Math.min(200, Math.max(1, Math.round(a.limit ?? 30)));
+    const rows: Row[] = breaks
+      .slice(-limit)
+      .reverse()
+      .map((b) => ({
+        started: b.startedAt.slice(0, 16),
+        cause: MAIN_BREAK_CAUSE_LABEL[b.cause],
+        pr: b.pr ? `#${b.pr}` : '',
+        test: b.test ?? '',
+        detect_m: b.breakToDetectMin,
+        fix_m: b.breakToFixMin,
+        red_h: b.redHours,
+        runner_h: b.runnerHours,
+        red_runs: b.redRuns,
+      }));
+    return `Main breaks for ${repo} (last ${days} days, ${breaks.length} distinct breaks):\n${table(rows, '(no main breaks in window)')}`;
+  }
+  if (a.query === 'ci_markers') {
+    const repo = repoNamed(a.repo) ?? FFU_REPO;
+    const limit = Math.min(200, Math.max(1, Math.round(a.limit ?? 30)));
+    const rows = await h.allApart(
+      'SELECT id, at, pr, request, label, by FROM ci_markers WHERE repo = ? ORDER BY at DESC LIMIT ?',
+      repo,
+      limit,
+    );
+    return `CI trend markers for ${repo}:\n${table(rows, '(no markers yet; use query "ci_mark" to mark a merged change)')}`;
   }
   if (a.query === 'sql') {
     if (!a.sql) throw new Error('query "sql" needs sql: one SELECT (tables: docs/test-history.md)');

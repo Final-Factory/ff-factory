@@ -1,0 +1,1 @@
+- **w10240**: Added the single-source CI metric registry (`shared/ciMetrics.ts`), derived metrics engine (`server/ciMetrics.ts`), trend markers (`ci_markers`), daily metric history (`ci_metric_history`), and `test_history` queries (`ci_scoreboard`, `ci_breaks`, `ci_markers`, `ci_mark`).
