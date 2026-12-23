@@ -571,6 +571,20 @@ w1832), the daemon:
   timed run to end before it starts (`foreignTimedHold`, w1860), and a run whose ticket is revoked under it ends its
   command (SIGTERM to the tree, a hard stop 20 s later; `taskkill /T /F` on Windows) and exits 75: its helper is a
   service owner that stops nothing itself, and until w1860 the build went on beside the timed run granted next.
+- **A run keeps its bench ticket when the helper that holds it dies** (w10523). On LothDesktop on 2026-12-23 a daemon update
+  ended six helpers at 12:33Z; their jobs ran on without tickets, and at 12:48:57Z an exclusive ticket was granted beside
+  slot4's batch Unity. The daemon now takes a worker's ticket with `bench_queue.py hold --keep` (the game repo's
+  Bench-Lock.md): the queue itself keeps a granted ticket while the process it follows runs (its pid and start time), so
+  no other ticket is granted in the gap, daemon or no daemon. `machine/benchProxy.ts` `restore` then starts a new helper on
+  the same ticket (`hold --resume`): when a helper of its own exits, at the daemon's start, once a minute, and when the run
+  asks for its state; one that keeps dying is retried after 5 s, doubling to 10 min. The grant time stays, so the time held
+  counts towards the shared group's 60 min. A revoked ticket is never held again (the run is told and stops), nor is one
+  let go or one whose job ended. `unity-slot run` says each loss and recovery in its own log. On Windows the update's stop
+  also leaves these helpers running (`HOLD_HELPER_RX`, `server/machineDeployWin.ts`), which covers jobs whose ticket was
+  taken before `--keep`, and waiting tickets. The daemon's own tickets still end with it: a running editor takes a new one
+  within a minute or so and is closed by a timed run's turn whether it has one or not (w1829), and a timed run's player ends with the daemon
+  that plays it (`TimedRunner.daemonStops`). Test: `server/w10523TicketAcrossRestart.test.ts` (`FF_TEST_BENCH_QUEUE=<a
+  bench_queue.py>` runs it on the real queue script).
 
 Never touched: the holder's own sandbox (its ticket's `FF_SANDBOX_ID`), any process under the ticket's owner (its
 script's peer editor or player), its session's players, an editor the pool does not own (a person's own project, the

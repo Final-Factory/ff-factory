@@ -98,6 +98,20 @@ test('windows: the stop spares the Unity editor and Hub (the user\'s), and holds
   assert.ok(s.indexOf('Enable-ScheduledTask') < s.indexOf('throw "the old daemon did not stop: pid(s)'), 'the task is on again before it throws');
 });
 
+/** The daemon's `bench_queue.py hold` for a worker (machine/benchProxy.ts take), and for a ticket of its own. */
+const HOLD = '"C:\\Python313\\python.exe" -s C:\\ff\\trusted\\bench\\bench_queue.py --lock D:\\work\\ffw\\daemon\\bench.lock hold --mode shared --what "unity: Test in editmode" --owner-pid 82000 --status C:\\ff\\bench-holds\\h0123456789abcdef --owner-kind service';
+const OWN_HOLD = HOLD.replace('C:\\ff\\bench-holds\\h0123456789abcdef', 'C:\\Temp\\bench-status-1');
+
+test('w10523: the stop knows a worker\'s bench ticket helper by its command line, and nothing else by it', () => {
+  const rx = new RegExp(win.HOLD_HELPER_RX, 'i'); // PowerShell's -match ignores case
+  assert.match(HOLD, rx);
+  assert.match(`${HOLD} --keep --resume t00003543`, rx);
+  assert.match(HOLD.replace('C:\\ff\\trusted\\bench\\bench_queue.py', '"C:\\Users\\A B\\bench_queue.py"').replace(/--status (\S+)/, '--status "$1"'), rx);
+  assert.doesNotMatch(OWN_HOLD, rx);
+  assert.doesNotMatch('git grep bench-holds bench_queue.py', rx);
+  assert.doesNotMatch(HOLD.replace(' hold ', ' status '), rx);
+});
+
 test('windows (real PowerShell): the stop walks to real children only; a process whose dead parent\'s id was reused is not one (w906)', { skip: !powershell && 'no PowerShell here' }, () => {
   // wininit.exe as on a GitHub runner: started at boot, its parent's id long free, then drawn by the daemon stand-in.
   // Start times in Unix seconds; the list goes to a variable first, as Windows PowerShell's ConvertFrom-Json pipes an
@@ -115,6 +129,10 @@ test('windows (real PowerShell): the stop walks to real children only; a process
     // review w7429: the mark elsewhere is no keeper. A git grep under the daemon goes with it; outside the daemon's tree,
     // -Agents takes neither a node with the mark in a later argument nor one whose mark is in other case
     { ProcessId: 786, ParentProcessId: 748, Name: 'git.exe', CommandLine: `git.exe grep ${KEEPER_MARK}`, At: 1791655213 },
+    // w10523: a worker's bench ticket helper and its console run on with the worker's job; the daemon's own (an editor's ticket) goes with it
+    { ProcessId: 796, ParentProcessId: 748, Name: 'python.exe', CommandLine: HOLD, At: 1791655213 },
+    { ProcessId: 798, ParentProcessId: 796, Name: 'conhost.exe', CommandLine: 'conhost.exe 0x4', At: 1791655213 },
+    { ProcessId: 800, ParentProcessId: 748, Name: 'python.exe', CommandLine: OWN_HOLD, At: 1791655213 },
     { ProcessId: 794, ParentProcessId: 600, Name: 'node.exe', CommandLine: `node.exe C:\\t\\x.js C:\\a\\node.exe -e "/*${KEEPER_MARK}*/x"`, At: 1791655213 }, // review w7430 minor 1
     { ProcessId: 790, ParentProcessId: 600, Name: 'node.exe', CommandLine: `node.exe -e "1" "/*${KEEPER_MARK}*/"`, At: 1791655213 },
     { ProcessId: 792, ParentProcessId: 600, Name: 'NODE.EXE', CommandLine: `C:\\x\\NODE.EXE -e "/*${KEEPER_MARK.toUpperCase()}*/"`, At: 1791655213 },
@@ -134,8 +152,8 @@ $all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; 
 (Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'} '${win.KEEPER_RX}') -join ','`;
     return execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(shifted) }, encoding: 'utf8' }).trim().split(',').filter(Boolean).map((id) => Number(id) - SHIFT).join(',');
   };
-  assert.equal(run(false), '748,760,786,764', 'the daemon, its shell and the shell\'s console, and a git grep that names the mark (review w7429); not the agent host, a long run\'s keeper (node or its Low copy) or its night (w6367), Unity, nor wininit and the runner below it');
-  assert.equal(run(true), '748,760,770,786,764', 'a stop with -Agents takes the host, but no keeper that names no long-runs folder of its own (780, 784; w8185) and no node whose mark is out of place or in other case (790, 792)');
+  assert.equal(run(false), '748,760,786,800,764', 'the daemon, its shell and the shell\'s console, and a git grep that names the mark (review w7429); not the agent host, a long run\'s keeper (node or its Low copy) or its night (w6367), Unity, nor wininit and the runner below it');
+  assert.equal(run(true), '748,760,770,786,796,800,764,798', 'a stop with -Agents takes the host, but no keeper that names no long-runs folder of its own (780, 784; w8185) and no node whose mark is out of place or in other case (790, 792)');
 });
 
 test('windows: the task runs at logon of this user, in their session, not elevated, at normal priority, forever', () => {

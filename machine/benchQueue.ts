@@ -245,6 +245,15 @@ export function supportsPlace(script: string): boolean {
   }
 }
 
+/** Whether a copy of the queue script keeps a granted ticket while its owner runs, and holds it again (`hold --keep`, `--resume`; w10523). */
+export function supportsKeep(script: string): boolean {
+  try {
+    return fs.readFileSync(script, 'utf8').includes('"--keep"');
+  } catch {
+    return false;
+  }
+}
+
 /**
  * w4624: the copy a ticket that keeps its place runs under: `script` when it takes --place, else another copy here of the
  * same rules version or newer that does (a sandbox whose branch merged master first), else undefined (the ticket then
@@ -396,11 +405,43 @@ export function benchTicketFor(o: Omit<BenchTicketOptions, 'script' | 'lock'> & 
 /** What a launch needs of a ticket: the helper's state, a wait for it, and a release. */
 export type TicketLike = Pick<BenchTicket, 'state' | 'wait' | 'release'>;
 
+/** w10523: a held ticket's helper that died while its job ran on: when that was seen, and when a new helper held the ticket again. */
+export interface HelperLoss {
+  at: string;
+  back?: string;
+}
+
+/** What a run says in its own log about its ticket (w10523), each thing once: its helper lost and back, or the ticket gone. */
+export function ticketNews(ticket: string | undefined): (s: TicketState, loss?: HelperLoss) => string[] {
+  let lost = '';
+  let back = '';
+  let gone = false;
+  const name = ticket ? `bench ticket ${ticket}` : 'its bench ticket';
+  return (s, loss) => {
+    const out: string[] = [];
+    if (loss && loss.at !== lost) {
+      lost = loss.at;
+      out.push(`the helper that held ${name} was gone at ${loss.at}; the ticket stays this run's while it runs (w10523)`);
+    }
+    if (loss?.back && loss.back !== back) {
+      back = loss.back;
+      out.push(`${name} has a new helper since ${loss.back}: the same ticket, and the time already held counts (w10523)`);
+    }
+    if (s.kind === 'failed' && !/^revoked/.test(s.line) && !gone) {
+      gone = true;
+      out.push(`${name} is lost and could not be kept: ${s.line}. The run goes on without it, so a timed run may start beside it (w10523)`);
+    } else if (s.kind === 'granted') gone = false;
+    return out;
+  };
+}
+
 /**
  * w5545: a ticket an agent's process takes through the daemon's calls (machine/benchProxy.ts): the daemon's helper holds
  * it under the caller's own session, in the queue no worker writes. state() is the last answer (read every `pollMs`).
  */
 export class RpcBenchTicket implements TicketLike {
+  /** w10523: the last time this ticket's helper died while the ticket was held (machine/benchProxy.ts HelperLoss). */
+  loss?: HelperLoss;
   private last: TicketState = { kind: 'waiting', line: 'taking a ticket' };
   private handle?: string;
   private timer?: ReturnType<typeof setInterval>;
@@ -422,7 +463,8 @@ export class RpcBenchTicket implements TicketLike {
     const poll = async () => {
       if (!this.handle || this.released) return;
       try {
-        const s = await rpcCall<{ kind: TicketState['kind']; line: string; ticket?: string }>('bench/state', { handle: this.handle }, this.o.env);
+        const s = await rpcCall<{ kind: TicketState['kind']; line: string; ticket?: string; loss?: HelperLoss }>('bench/state', { handle: this.handle }, this.o.env);
+        this.loss = s.loss;
         this.last = s.kind === 'granted' && s.ticket ? { kind: 'granted', ticket: s.ticket, line: s.line } : s.kind === 'failed' ? { kind: 'failed', line: s.line } : { kind: 'waiting', line: s.line };
       } catch (e) {
         // The daemon restarting: the helper holds on meanwhile; a handle it no longer knows is gone.
@@ -509,7 +551,13 @@ function turnOf(info: Record<string, unknown>, turn: { start?: unknown; ci_wait?
   };
 }
 
-/** The tickets in the queue whose helper process lives, in order (read only: the helpers' OS locks are the truth). */
+/** w10523: a granted ticket taken with `hold --keep` is live while its owner runs, its helper gone or not (bench_queue.py kept; the start time, against a reused pid, is checked there). */
+function keptForOwner(info: Record<string, unknown>, dir: string, alive: (pid: number) => boolean): boolean {
+  const owner = [info.owner_check_pid, info.owner_pid].find((p) => Number.isInteger(p)) as number | undefined;
+  return typeof info.keep === 'string' && !!info.owner_start && owner !== undefined && fs.existsSync(path.join(dir, 'granted')) && !fs.existsSync(`${info.keep}.release`) && alive(owner);
+}
+
+/** The tickets in the queue whose helper process lives or whose owner keeps them, in order (read only: the helpers' OS locks are the truth). */
 export function queueTickets(lock: string, alive: (pid: number) => boolean, boot = bootFor(alive)): QueueTicket[] {
   const dir = benchQueueDir(lock);
   let names: string[];
@@ -528,7 +576,8 @@ export function queueTickets(lock: string, alive: (pid: number) => boolean, boot
   const out: QueueTicket[] = [];
   for (const n of names) {
     const info = read(path.join(dir, n, 'info.json'));
-    if (!info || !Number.isInteger(info.pid) || !alive(info.pid)) continue;
+    if (!info || !Number.isInteger(info.pid)) continue;
+    if (!alive(info.pid) && !keptForOwner(info, path.join(dir, n), alive)) continue;
     // w7132: a ticket taken before this computer's last boot: its helper ended with the boot, the pid now is another's.
     if (lockDeadSinceBoot(Date.parse(String(info.created ?? '')), info.pid, boot, oursFor(alive))) continue;
     out.push({ ticket: n, mode: info.mode === 'shared' ? 'shared' : 'exclusive', what: String(info.what ?? ''), pid: info.pid, sandbox: info.sandbox || undefined, cwd: info.cwd || undefined, created: info.created, granted: read(path.join(dir, n, 'granted')), revoked: read(path.join(dir, n, 'revoked')), session: info.session || undefined, host: info.host || undefined, requests: Array.isArray(info.requests) ? info.requests.map(String) : undefined, maxMin: typeof info.max_min === 'number' ? info.max_min : undefined, turnMin: typeof info.turn_min === 'number' ? info.turn_min : undefined, limit: read(path.join(dir, n, 'limit.json')), keep: read(path.join(dir, n, 'keep.json')), parked: read(path.join(dir, n, 'parked')), ...turnOf(info, read(path.join(dir, n, 'turn.json'))), ownerPid: Number.isInteger(info.owner_check_pid) ? info.owner_check_pid : Number.isInteger(info.owner_pid) ? info.owner_pid : undefined });
