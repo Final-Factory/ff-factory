@@ -772,8 +772,8 @@ export interface OpsDeps {
   store: Pick<Store, 'append' | 'putSession'> & Partial<Pick<Store, 'readTranscript'>>;
   /** The options its process starts with (Agents.opsOptions: cwd, tools, MCP, env, the spawner). */
   options: (info: SessionInfo) => Options;
-  /** A message to a person's own orchestrator (the worker's turn ended). */
-  tellOrchestrator: (person: Requester, text: string) => void;
+  /** A message to a person's own orchestrator (the worker's turn ended). `callerSessionId` (w10800): originating session when known. */
+  tellOrchestrator: (person: Requester, text: string, callerSessionId?: string) => void;
   /**
    * Whether the orchestrator's current turn is its person's own (not the harness's). In a turn a relayed message joined
    * (w5507), only with `words` found in their own message in it.
@@ -813,7 +813,7 @@ export interface OpsDeps {
    * w10760: forward a daemon-link machine update (+ optional tools + daemon restart) to a project cell over the hub<->cell
    * signed internal channel (server/cellMachineUpdate.ts HubCellMachineUpdates.start).
    */
-  cellMachineUpdate?: (o: { project: string; machine: string; workId: string; person: Requester; flags: LinkUpdateFlags; tools: boolean; restartAfterTools: boolean }) => Promise<string>;
+  cellMachineUpdate?: (o: { project: string; machine: string; workId: string; person: Requester; flags: LinkUpdateFlags; tools: boolean; restartAfterTools: boolean; callerSessionId?: string }) => Promise<string>;
   /** Why its connected daemon does not take one (server/machines.ts linkProblem, w1918): then no ssh either; undefined otherwise. */
   linkProblem?: (machineId: string) => string | undefined;
   /** The portal's own full commit, which a machine update installs (w5516); default: this checkout's HEAD (server/version.ts). */
@@ -840,6 +840,8 @@ export interface OpsInFlight {
   workIds?: string[];
   retries?: number;
   result?: string;
+  /** w10800: originating orchestrator session id to deliver the result back to. */
+  callerSessionId?: string;
 }
 
 export interface OpsStartOptions {
@@ -860,6 +862,8 @@ interface OpsJob {
   workIds?: string[];
   /** w7289: a read-only diagnosis job opened without the person's own words (ops_worker send diagnose): it reads and changes nothing. */
   readOnly?: boolean;
+  /** w10800: originating orchestrator session id that opened or last followed up on this job. */
+  callerSessionId?: string;
 }
 
 /**
@@ -1084,6 +1088,8 @@ const RESTART_PROOF_AFTER =
 interface OpsDeploy {
   by: Requester;
   at: string;
+  /** w10800: originating orchestrator session id that requested the deploy/restart. */
+  callerSessionId?: string;
 }
 
 /**
@@ -1102,6 +1108,8 @@ interface DevDriveWatch {
   last?: GrowEvent;
   /** The update's own report went out: a grow (or failure) after it is a follow-up message. */
   reported?: boolean;
+  /** w10800: originating orchestrator session id that requested the machine update. */
+  callerSessionId?: string;
 }
 
 export class OpsWorker {
@@ -1185,17 +1193,19 @@ export class OpsWorker {
       this.inFlight = undefined;
       this.save();
       const workRule = () => (this.job?.workIds?.length ? opsWorkRule(this.job.workIds) : '');
-      const reports: { by: Requester; text: string }[] = [];
+      const reports: { by: Requester; text: string; callerSessionId?: string }[] = [];
       if (dep && this.now() - Date.parse(dep.at) <= OPS_LIMITS.deployReportMs) {
         reports.push({
           by: dep.by,
           text: `[deploy] The portal has started again (${new Date(this.now()).toISOString()}), after the deploy ${dep.by.displayName} asked for at ${dep.at}: most likely the update's own restart. Run \`fffctl status\` and report to ${dep.by.displayName}: the commit before (what fffctl update printed), the commit running now, whether the update was verified or rolled back (\`fffctl logs 200\` says), and the status lines. Do not update the machines' daemons: when the portal is verified FF Factory does that itself and reports it.${workRule()}`,
+          callerSessionId: dep.callerSessionId ?? this.job?.callerSessionId,
         });
       }
       if (res && this.now() - Date.parse(res.at) <= OPS_LIMITS.deployReportMs) {
         reports.push({
           by: res.by,
           text: `[restart] The portal has started again (${new Date(this.now()).toISOString()}), after the restart ${res.by.displayName} asked for at ${res.at}. ${RESTART_PROOF_AFTER} Report to ${res.by.displayName}: ${RESTART_REPORT}${workRule()}`,
+          callerSessionId: res.callerSessionId ?? this.job?.callerSessionId,
         });
       }
       if (!reports.length) return;
@@ -1209,6 +1219,7 @@ export class OpsWorker {
               text: r.text,
               kind: 'resume',
               ...(this.job?.workIds?.length ? { workIds: [...this.job.workIds] } : {}),
+              ...(r.callerSessionId ? { callerSessionId: r.callerSessionId } : {}),
             };
             this.save();
             this.d.sessions.send(OPS_ID, r.text, 'system', undefined, { requestedBy: r.by, ops: 'resume' });
@@ -1255,6 +1266,7 @@ export class OpsWorker {
       text,
       kind: 'orchestrator',
       ...(this.job?.workIds?.length ? { workIds: [...this.job.workIds] } : {}),
+      ...(this.job?.callerSessionId ? { callerSessionId: this.job.callerSessionId } : {}),
     };
   }
 
@@ -1308,11 +1320,12 @@ export class OpsWorker {
   private deliverPreservedResult(task: OpsInFlight, resultText: string) {
     const h = this.handle();
     const workIds = task.workIds ?? this.job?.workIds;
+    const callerSessionId = task.callerSessionId ?? this.job?.callerSessionId;
     this.inFlight = undefined;
     this.save();
     this.d.store.append(OPS_ID, { kind: 'system', text: `Portal restarted after this turn produced a result; delivering preserved result to ${task.by.displayName}'s orchestrator.` });
     console.log(`ops-worker: delivering preserved result from cut-off turn to ${task.by.userId}'s orchestrator`);
-    this.deliverTurnResult(h.info, task.by, resultText, workIds, ' (preserved across portal restart)');
+    this.deliverTurnResult(h.info, task.by, resultText, workIds, ' (preserved across portal restart)', callerSessionId);
   }
 
   /** Recover an ops-worker task cut off by a portal restart (w10644). */
@@ -1334,6 +1347,7 @@ export class OpsWorker {
         this.d.tellOrchestrator(
           task.by,
           `[ops worker] Portal restarted mid-turn${this.job ? ` (job: ${this.job.what})` : ''}, and automatic recovery already retried ${task.retries} time(s) without completing; stopping automatic retries. Read agent_transcript ${OPS_ID} and message it with ops_worker if you want to try again.`,
+          task.callerSessionId ?? this.job?.callerSessionId,
         );
       } catch (e) {
         console.warn('ops-worker: could not tell the orchestrator recovery stopped:', (e as Error).message);
@@ -1356,6 +1370,7 @@ export class OpsWorker {
         this.d.tellOrchestrator(
           task.by,
           `[ops worker] Portal restarted mid-turn${this.job ? ` (job: ${this.job.what})` : ''}, and the previous ops-worker process did not exit within the recovery wait window, so automatic recovery did not start a second process. Check ops_worker status and retry when clear.`,
+          task.callerSessionId ?? this.job?.callerSessionId,
         );
       } catch (e) {
         console.warn('ops-worker: could not tell the orchestrator recovery timed out:', (e as Error).message);
@@ -1411,8 +1426,8 @@ export class OpsWorker {
    */
   private readonly devDriveWatches = new Map<string, DevDriveWatch>();
 
-  private watchDevDrive(machine: string, workId: string, by: Requester) {
-    this.devDriveWatches.set(machine.toLowerCase(), { machine, workId, by, since: this.now() });
+  private watchDevDrive(machine: string, workId: string, by: Requester, callerSessionId?: string) {
+    this.devDriveWatches.set(machine.toLowerCase(), { machine, workId, by, since: this.now(), ...(callerSessionId ? { callerSessionId } : {}) });
     this.save();
   }
 
@@ -1435,7 +1450,7 @@ export class OpsWorker {
     if (this.now() - w.since > DEV_DRIVE_WATCH_MS) return void (this.devDriveWatches.delete(key), this.save());
     w.last = ev;
     if (w.reported && ev.kind !== 'deferred') {
-      this.d.tellOrchestrator(w.by, growFollowUp(w.machine, w.workId, ev));
+      this.d.tellOrchestrator(w.by, growFollowUp(w.machine, w.workId, ev), w.callerSessionId);
       if (ev.kind === 'grown') this.devDriveWatches.delete(key);
     }
     this.save();
@@ -1529,13 +1544,14 @@ export class OpsWorker {
       this.d.store.append(OPS_ID, { kind: 'system', text: `A new job from ${person.displayName}'s orchestrator: a fresh conversation.` });
     }
     if (opening) {
-      this.job = { by: person, at: new Date(this.now()).toISOString(), what: body.replace(/\s+/g, ' ').slice(0, 120), ...(ids.length ? { workIds: ids } : {}), ...(readOnly ? { readOnly: true } : {}) };
+      this.job = { by: person, at: new Date(this.now()).toISOString(), what: body.replace(/\s+/g, ' ').slice(0, 120), ...(ids.length ? { workIds: ids } : {}), ...(readOnly ? { readOnly: true } : {}), callerSessionId: caller.id };
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);
-    } else if (this.job && (ids.length || (theirTurn && this.job.readOnly))) {
+    } else if (this.job) {
       // A follow-up within the job adds requests to it; one in the person's own turn lifts a read-only job's limit (w7289).
       if (ids.length) this.job.workIds = [...new Set([...(this.job.workIds ?? []), ...ids])];
-      if (theirTurn) delete this.job.readOnly;
+      if (theirTurn && this.job.readOnly) delete this.job.readOnly;
+      this.job.callerSessionId = caller.id;
     }
     // w7289: a read-only job says so on every message the person's own words did not send.
     const header = !theirTurn && this.job?.readOnly ? `${opsDiagnoseHeader(person.displayName)}\n\n` : '';
@@ -1547,6 +1563,7 @@ export class OpsWorker {
       text: fullText,
       kind: 'orchestrator',
       ...(this.job?.workIds?.length ? { workIds: [...this.job.workIds] } : {}),
+      callerSessionId: caller.id,
     };
     this.save();
     console.log(`ops-worker: message from ${person.userId}'s orchestrator${opening ? ' (a new job)' : ''}${ids.length ? ` for ${ids.join(', ')}` : ''}: ${redactSecrets(body).replace(/\s+/g, ' ').slice(0, 300)}`);
@@ -1743,14 +1760,15 @@ export class OpsWorker {
       const tools = wantTools && this.d.linkTools;
       const restartAfterTools = o.installTools === true && this.d.linkRestart;
       // w9543: the daemon's grow events for this machine from now on go into the report, and a later grow to this person.
-      if (dev.devDriveMaxGB !== undefined || dev.devDrive || dev.moveToDevDrive) this.watchDevDrive(m.id, id, person);
+      if (dev.devDriveMaxGB !== undefined || dev.devDrive || dev.moveToDevDrive) this.watchDevDrive(m.id, id, person, caller.id);
+      const callerSessionId = caller.id;
       void viaLink.then(
         (r) => {
-          this.d.tellOrchestrator(person, linkUpdateMessage(m.id, id, r, this.devDriveWatches.get(m.id.toLowerCase())?.last));
+          this.d.tellOrchestrator(person, linkUpdateMessage(m.id, id, r, this.devDriveWatches.get(m.id.toLowerCase())?.last), callerSessionId);
           this.devDriveReported(m.id, r);
           if (!r.ok || !tools) return;
           const run = tools(m.id);
-          if (!run) return void this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, new Error('its daemon does not take a tools run over its link now')));
+          if (!run) return void this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, new Error('its daemon does not take a tools run over its link now')), callerSessionId);
           void run.then(
             async (t) => {
               let restartNote = '';
@@ -1765,12 +1783,12 @@ export class OpsWorker {
                   restartNote = `\nWARNING: post-tools daemon restart failed: ${(re as Error).message}`;
                 }
               }
-              this.d.tellOrchestrator(person, `${slotHomeToolsMessage(m.id, id, t)}${restartNote}`);
+              this.d.tellOrchestrator(person, `${slotHomeToolsMessage(m.id, id, t)}${restartNote}`, callerSessionId);
             },
-            (e) => this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, e as Error)),
+            (e) => this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, e as Error), callerSessionId),
           );
         },
-        (e) => this.d.tellOrchestrator(person, `[machine update for ${id}] ${m.id}'s update over its daemon's link did not run: ${(e as Error).message}. Nothing was changed unless the line says it was; ask again once that is fixed (a daemon offline is updated when it is back, by the next machine_update).`),
+        (e) => this.d.tellOrchestrator(person, `[machine update for ${id}] ${m.id}'s update over its daemon's link did not run: ${(e as Error).message}. Nothing was changed unless the line says it was; ask again once that is fixed (a daemon offline is updated when it is back, by the next machine_update).`, callerSessionId),
       );
       const toolsNote = tools
         ? o.installTools === true
@@ -1836,7 +1854,7 @@ export class OpsWorker {
     const flags = machineUpdateLinkFlags(o);
     const tools = o.installTools === true || slotHomeTools(o);
     const restartAfterTools = o.installTools === true;
-    return this.d.cellMachineUpdate({ project, machine, workId: id, person, flags, tools, restartAfterTools });
+    return this.d.cellMachineUpdate({ project, machine, workId: id, person, flags, tools, restartAfterTools, callerSessionId: caller.id });
   }
 
   /**
@@ -1860,14 +1878,14 @@ export class OpsWorker {
     }
     const grant = { by: person.userId, name: person.displayName, at: at.toISOString(), expires: new Date(at.getTime() + o.ms).toISOString() };
     fs.writeFileSync(path.join(path.dirname(this.d.file), o.file), `${JSON.stringify(grant)}\n`, { mode: 0o600 });
-    return { person, ids, at, grant, h };
+    return { person, ids, at, grant, h, callerSessionId: caller.id };
   }
 
   /** Such an action is a new job too: a fresh conversation and process, on this person's token (the restart that follows resumes it). */
   private openGrantedJob(g: ReturnType<OpsWorker['grantFor']>, what: string, label: string) {
     this.cancelRecovery();
     this.inFlight = undefined;
-    this.job = { by: g.person, at: g.at.toISOString(), what, ...(g.ids.length ? { workIds: g.ids } : {}) };
+    this.job = { by: g.person, at: g.at.toISOString(), what, ...(g.ids.length ? { workIds: g.ids } : {}), callerSessionId: g.callerSessionId };
     this.save();
     if (!isMidTurn(g.h.info)) {
       if (g.h.live) g.h.stop(true);
@@ -1885,7 +1903,7 @@ export class OpsWorker {
   deploy(caller: SessionInfo | undefined, note = '', workIds: readonly string[] = [], words?: string): string {
     const g = this.grantFor(caller, { noun: 'deploy', file: OPS_GRANT, ms: OPS_LIMITS.deployGrantMs }, workIds, words ?? note);
     const { person, ids, grant } = g;
-    this.deploying = { by: person, at: g.at.toISOString() };
+    this.deploying = { by: person, at: g.at.toISOString(), callerSessionId: g.callerSessionId };
     this.lastDeploy = this.deploying;
     this.openGrantedJob(g, 'deploy the portal (fffctl update)', 'a deploy');
     console.log(`ops-worker: ${person.userId} asked for a portal deploy in a turn of their own; grant until ${grant.expires}`);
@@ -1909,7 +1927,7 @@ Report to ${person.displayName}: the commit before, the commit after, whether it
   restart(caller: SessionInfo | undefined, note = '', workIds: readonly string[] = [], words?: string): string {
     const g = this.grantFor(caller, { noun: 'restart', file: OPS_RESTART_GRANT, ms: OPS_LIMITS.restartGrantMs }, workIds, words ?? note);
     const { person, ids, grant } = g;
-    this.restarting = { by: person, at: g.at.toISOString() };
+    this.restarting = { by: person, at: g.at.toISOString(), callerSessionId: g.callerSessionId };
     this.openGrantedJob(g, 'restart the portal (fffctl restart)', 'a restart');
     console.log(`ops-worker: ${person.userId} asked for a portal restart in a turn of their own; grant until ${grant.expires}`);
     const text = `[restart] ${person.displayName} asked, in a turn of their own, for a plain portal restart (fffctl restart): no new code, no build. It is a soft restart, like the deploy's: only the portal process restarts. The workers on the machines keep running and the new portal takes them back; none is stopped, restarted or asked to wrap up.${note.trim() ? ` Their words: ${note.trim()}` : ''}
@@ -1933,7 +1951,7 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
     const asked = [...new Set((workIds ?? []).map((x) => x.trim().toLowerCase()).filter(Boolean))];
     const stray = asked.find((x) => !mine.includes(x));
     if (stray) throw new Error(`work_ids: ${stray} is not a request of this job (${mine.length ? mine.join(', ') : 'it names none'})`);
-    return { person: job.by, workIds: asked.length ? asked : [...mine] };
+    return { person: job.by, workIds: asked.length ? asked : [...mine], ...(job.callerSessionId ? { callerSessionId: job.callerSessionId } : {}) };
   }
 
   /**
@@ -1953,7 +1971,7 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
     if (!jobOpen) {
       if (h.live) h.stop(true);
       delete h.info.sdkSessionId;
-      this.job = { by: person, at: new Date(this.now()).toISOString(), what: `a timer of ${person.displayName}'s job: ${text.split('\n')[0].slice(0, 100)}`, ...(open.length ? { workIds: open } : {}) };
+      this.job = { by: person, at: new Date(this.now()).toISOString(), what: `a timer of ${person.displayName}'s job: ${text.split('\n')[0].slice(0, 100)}`, ...(open.length ? { workIds: open } : {}), ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}) };
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);
       this.d.store.append(OPS_ID, { kind: 'system', text: `A timer of ${person.displayName}'s job fired: a fresh conversation.` });
@@ -1964,6 +1982,7 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
     h.info.lastRequestedBy = person;
     const gone = closed.length ? `\n\n(${closed.join(', ')}: closed or unknown in the ledger now. If this timer's job was for ${closed.length > 1 ? 'them' : 'it'}, cancel_timer it and say so.)` : '';
     const fullText = `${text}${open.length ? opsWorkRule(open) : ''}${gone}`;
+    const callerSessionId = authority.callerSessionId ?? this.job?.callerSessionId;
     this.inFlight = {
       id: randomUUID(),
       by: person,
@@ -1971,6 +1990,7 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
       text: fullText,
       kind: 'timer',
       ...(open.length ? { workIds: [...open] } : {}),
+      ...(callerSessionId ? { callerSessionId } : {}),
     };
     this.save();
     console.log(`ops-worker: a timer fired for ${person.userId}'s job${open.length ? ` (${open.join(', ')})` : ''}${jobOpen ? '' : ', a fresh conversation'}`);
@@ -2026,7 +2046,7 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
   }
 
   /** Deliver a completed or preserved turn's result to the requester's orchestrator (and update linked ledger requests). */
-  private deliverTurnResult(info: SessionInfo, who: Requester, text: string, workIds?: readonly string[], note = ''): boolean {
+  private deliverTurnResult(info: SessionInfo, who: Requester, text: string, workIds?: readonly string[], note = '', callerSessionId?: string): boolean {
     let ledger: string[] = [];
     if (workIds?.length && this.d.workTurnEnded) {
       try {
@@ -2036,7 +2056,7 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
       }
     }
     try {
-      this.d.tellOrchestrator(who, `[ops worker] finished a turn${note}${this.job ? ` (job: ${this.job.what})` : ''}:\n${redactSecrets(text || '(no text)').slice(0, 4000)}${ledger.length ? `\n\n[ledger] ${ledger.join('; ')}` : ''}`);
+      this.d.tellOrchestrator(who, `[ops worker] finished a turn${note}${this.job ? ` (job: ${this.job.what})` : ''}:\n${redactSecrets(text || '(no text)').slice(0, 4000)}${ledger.length ? `\n\n[ledger] ${ledger.join('; ')}` : ''}`, callerSessionId);
       return true;
     } catch (e) {
       console.warn('ops-worker: could not tell the orchestrator:', (e as Error).message);
@@ -2050,7 +2070,8 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
     const who = s.info.lastRequestedBy ?? this.job?.by;
     if (!who) return;
     const workIds = this.inFlight?.workIds ?? this.job?.workIds;
-    const delivered = this.deliverTurnResult(s.info, who, text || s.info.lastResult || '(no text)', workIds);
+    const callerSessionId = this.inFlight?.callerSessionId ?? this.job?.callerSessionId;
+    const delivered = this.deliverTurnResult(s.info, who, text || s.info.lastResult || '(no text)', workIds, '', callerSessionId);
     if (delivered && this.inFlight) {
       this.inFlight = undefined;
       this.save();

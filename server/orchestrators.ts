@@ -1178,6 +1178,21 @@ export class Orchestrators {
     return this.personalFor(r, w?.ledger === 'portal');
   }
 
+  /**
+   * w10800: resolve the orchestrator session for a hub callback (ops_worker, cell machine_update).
+   * Delivers directly to `callerSessionId` when it names an existing personal orchestrator of `person`,
+   * otherwise falls back to `personalFor(person, fallbackPortal)`.
+   */
+  callbackTargetFor(person: Requester, callerSessionId: string | undefined, fallbackPortal: boolean): SessionHandle {
+    if (callerSessionId) {
+      const h = this.sessions.sessions.get(callerSessionId);
+      if (h && this.isPersonal(h.info) && h.info.requestedBy && same(h.info.requestedBy.userId, person.userId)) {
+        return h;
+      }
+    }
+    return this.personalFor(person, fallbackPortal);
+  }
+
   /** w8945: a person's orchestrators that exist (their project's and their portal one), for closing their cards. */
   chatsOf(userId: string): SessionHandle[] {
     return [this.personalOf(userId), this.personalOf(userId, true)].filter((h): h is SessionHandle => !!h);
@@ -2597,10 +2612,12 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * Send each of these people's own orchestrators a harness message (made if missing; `existing`: only to one they have, w5921).
    * w8945: a message about a request in the portal's ledger (the request it names first, as every work notice does) goes
    * to their portal orchestrator, its new home, for who holds the portal grant.
+   * w10800: callers that already know whether the notice belongs to the portal ledger pass `portalOverride` explicitly
+   * instead of relying on regex-scanning the first 240 chars.
    */
-  toPeople(people: readonly Requester[], text: string, existing = false) {
+  toPeople(people: readonly Requester[], text: string, existing = false, portalOverride?: boolean) {
     const seen = new Set<string>();
-    const portal = this.inPortalLedger(/\bw\d+\b/.exec(text.slice(0, 240))?.[0]);
+    const portal = portalOverride ?? this.inPortalLedger(/\bw\d+\b/.exec(text.slice(0, 240))?.[0]);
     // w9224: shared no-wake rule for EVERY personal orchestrator (every person, every project, hub and cells).
     const route = classifyOrchestratorNotice(text);
     for (const r of people) {

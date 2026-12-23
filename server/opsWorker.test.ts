@@ -1697,8 +1697,8 @@ test('w1106: a timer is set within a job and keeps it; a fire reopens that job (
   assert.throws(() => ops.timerAuthority(), /a timer is set within a job/);
   ops.send(orch('lo', LOTH), 'poll LothDesktop for idle', false, ['w1070', 'w1106']);
   await settle();
-  assert.deepEqual(ops.timerAuthority(), { person: LOTH, workIds: ['w1070', 'w1106'] });
-  assert.deepEqual(ops.timerAuthority(['W1070']), { person: LOTH, workIds: ['w1070'] });
+  assert.deepEqual(ops.timerAuthority(), { person: LOTH, workIds: ['w1070', 'w1106'], callerSessionId: 'lo' });
+  assert.deepEqual(ops.timerAuthority(['W1070']), { person: LOTH, workIds: ['w1070'], callerSessionId: 'lo' });
   assert.throws(() => ops.timerAuthority(['w9']), /w9 is not a request of this job \(w1070, w1106\)/);
   // Within the job: a follow-up in the same conversation.
   const conversation = sessions.get(OPS_ID).info.sdkSessionId;
