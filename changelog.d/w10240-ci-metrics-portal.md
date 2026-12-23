@@ -1,0 +1,1 @@
+- **w10240**: Added the compact CI metrics portal tab (`CI` in `DispatcherPanel`, `web/src/components/CiMetrics.tsx`) and `/api/ci-metrics/{scoreboard,breaks,markers}` endpoints with daily trend charts, trend markers, and before/after comparisons by date or PR.

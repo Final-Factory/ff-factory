@@ -14,6 +14,7 @@ import { FFBOX_LAN_LABEL, ffboxConversationHref, isFfboxConversationId } from '.
 import { sessionRoute, useOnYou } from '../attention';
 import { attempt, focusWait, reloadTranscript, sessionsByIds, toast } from '../store';
 import { CostChip, RequestSpendBlock, SpendTab, useSpendSummary } from './Spend';
+import { CiMetricsTab } from './CiMetrics';
 import { contextGlance, dispatcherGlance, useWorkLive, fmtCost, fmtRelative, href, isBusy, isOpenWork, lsGet, lsSet, navigate, shownEl, useNow, workLabel, workTone, type Tone } from '../util';
 import { Markdown } from './Markdown';
 import { SessionView } from './SessionView';
@@ -29,7 +30,7 @@ import { ReportPage, ReportsTab, WorkReports } from './Reports';
 import { inLedger, scopeWork, type LedgerScope } from '../../../shared/ledgerScope';
 import { dispatcherIn, usePortalViews } from '../ledgerScope';
 
-type Tab = 'requests' | 'waiting' | 'intake' | 'reports' | 'spend' | 'conversation';
+type Tab = 'requests' | 'waiting' | 'intake' | 'reports' | 'spend' | 'ci' | 'conversation';
 
 const names = (w: WorkItem) => w.requesters.map((r) => r.displayName).join(', ');
 
@@ -119,7 +120,7 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
   const closed = work.filter((w) => !isOpenWork(w) && w.status !== 'stalled');
   // A report's page (w2541) is "rN", under the Reports tab.
   const reportId = tab && /^r\d+$/.test(tab) ? tab : undefined;
-  const picked: Tab = tab === 'conversation' ? 'conversation' : tab === 'waiting' ? 'waiting' : tab === 'intake' ? 'intake' : tab === 'reports' || reportId ? 'reports' : tab === 'spend' ? 'spend' : 'requests';
+  const picked: Tab = tab === 'conversation' ? 'conversation' : tab === 'waiting' ? 'waiting' : tab === 'intake' ? 'intake' : tab === 'reports' || reportId ? 'reports' : tab === 'spend' ? 'spend' : tab === 'ci' ? 'ci' : 'requests';
   // w8997: the All projects Dispatcher lists the portal's requests and the dispatcher's own conversation (its log); the
   // tabs of the whole page (everyone's waits, intake, reports, spend) stay on the project's.
   const current: Tab = portal && picked !== 'conversation' ? 'requests' : picked;
@@ -241,6 +242,9 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
             <button role="tab" aria-selected={current === 'spend'} className={`tab${current === 'spend' ? ' active' : ''}`} onClick={() => setTab('spend')}>
               Spend
             </button>
+            <button role="tab" aria-selected={current === 'ci'} className={`tab${current === 'ci' ? ' active' : ''}`} onClick={() => setTab('ci')} data-testid="tab-ci">
+              CI
+            </button>
           </>
         )}
         <button role="tab" aria-selected={current === 'conversation'} className={`tab${current === 'conversation' ? ' active' : ''}`} onClick={() => setTab('conversation')}>
@@ -254,6 +258,7 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
       {current === 'intake' && app.intake && <IntakeTab app={app} intake={app.intake} work={work} now={now} />}
       {current === 'reports' && (reportId ? <ReportPage key={reportId} app={app} id={reportId} now={now} /> : <ReportsTab app={app} now={now} />)}
       {current === 'spend' && <SpendTab />}
+      {current === 'ci' && <CiMetricsTab />}
       {current === 'conversation' &&
         (session ? (
           <SessionView key={session.id} session={session} embedded readOnly={<TalkToYourOrchestrator />} answeredBy={owner ? undefined : 'the owner'} />

@@ -43,7 +43,8 @@ import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
-import { TestHistory, localRunKey, localRunTags, parseLocalRecord, queryTestHistory, recentPrGateTestFailures, recentTestPasses, type QueryArgs } from './testHistory.ts';
+import { TestHistory, FFU_REPO, repoNamed, localRunKey, localRunTags, parseLocalRecord, queryTestHistory, recentPrGateTestFailures, recentTestPasses, type QueryArgs } from './testHistory.ts';
+import { buildScoreboard, deriveMainBreaks } from './ciMetrics.ts';
 import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
 import { CiMetricsCollector } from './ciMetricsCollect.ts';
 import { GateTuningJob } from './gateTuning.ts';
@@ -2786,6 +2787,45 @@ route('GET', '/api/spend/report', async (_r, _m, url) => {
   const top = Number(url.searchParams.get('top')) || 10;
   const dir = store.transcriptsDir;
   return { report: buildReport(spend, Date.now(), { days, top, agySignIn: agents.agySignIn, planQuota: agents.planQuota }), footprint: footprint(dir, Date.now(), gzipRatioCached(dir)), guard: dataGuardSettings(cfg), backfill: spend.backfill ?? null };
+});
+// w10240: CI metrics scoreboard, main breaks, and trend markers for the compact CI portal tab.
+route('GET', '/api/ci-metrics/scoreboard', async (_r, _m, url) => {
+  const repo = repoNamed(url.searchParams.get('repo') ?? undefined) ?? FFU_REPO;
+  const days = Number(url.searchParams.get('days')) || 14;
+  const compareDate = url.searchParams.get('compareDate') || undefined;
+  const comparePrRaw = Number(url.searchParams.get('comparePr'));
+  const comparePr = Number.isInteger(comparePrRaw) && comparePrRaw > 0 ? comparePrRaw : undefined;
+  const compareDays = Number(url.searchParams.get('compareDays')) || 3;
+  const includeRetired = url.searchParams.get('includeRetired') === '1';
+  return buildScoreboard(testHistory, { repo, trendDays: days, compareDate, comparePr, compareDays, includeRetired, spend });
+});
+route('GET', '/api/ci-metrics/breaks', async (_r, _m, url) => {
+  const repo = repoNamed(url.searchParams.get('repo') ?? undefined) ?? FFU_REPO;
+  const days = Math.min(90, Math.max(1, Number(url.searchParams.get('days')) || 7));
+  const untilIso = new Date().toISOString();
+  const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
+  const { breaks } = await deriveMainBreaks(testHistory, repo, sinceIso, untilIso);
+  return { repo, days, breaks };
+});
+route('POST', '/api/ci-metrics/markers', async (req) => {
+  const body = await readJson<{ repo?: string; at?: string; pr?: number; request?: string; label?: string }>(req, 16 * 1024);
+  const repo = repoNamed(body?.repo) ?? FFU_REPO;
+  const label = typeof body?.label === 'string' ? body.label.trim() : '';
+  if (!label) throw new HttpError(400, 'label is required');
+  await testHistory.idle();
+  let at = typeof body?.at === 'string' && body.at.trim()
+    ? new Date(body.at.trim().length === 10 ? `${body.at.trim()}T00:00:00Z` : body.at.trim()).toISOString()
+    : new Date().toISOString();
+  const pr = typeof body?.pr === 'number' && Number.isInteger(body.pr) && body.pr > 0 ? body.pr : null;
+  let request = typeof body?.request === 'string' && /^w\d+$/.test(body.request) ? body.request : null;
+  if (pr) {
+    const prRow = testHistory.all('SELECT merged_at, created_at, request FROM ci_prs WHERE repo = ? AND pr = ?', repo, pr)[0];
+    if (prRow?.merged_at) at = String(prRow.merged_at);
+    else if (prRow?.created_at) at = String(prRow.created_at);
+    if (!request && prRow?.request) request = String(prRow.request);
+  }
+  const id = testHistory.addCiMarker({ repo, at, pr, request, label, by: 'portal' });
+  return { id, repo, at, pr, request, label };
 });
 // The Refresh usage button (w8737): it also clears every token-out mark (w1745) first, so the meters and the pools show the
 // readings; a token Claude still refuses is marked again at its next refusal (docs/vault.md "When a token runs out").

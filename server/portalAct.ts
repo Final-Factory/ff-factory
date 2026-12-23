@@ -67,6 +67,7 @@ export const PORTAL_ACTIONS: readonly PortalActionRule[] = [
   { method: 'PATCH', pattern: '/api/vault/([a-z0-9._-]{1,40})', what: "Vault: change an entry's owner, share, roles, machines or disabled flag (never its secret)", cls: 'act' },
   { method: 'DELETE', pattern: '/api/vault/([a-z0-9._-]{1,40})', what: 'Vault: remove an entry', cls: 'own-turn' },
   { method: 'POST', pattern: '/api/machines/([a-z0-9-]{1,40})/revoke-credential', what: "Machines: revoke a machine's credential", cls: 'own-turn' },
+  { method: 'POST', pattern: '/api/ci-metrics/markers', what: 'CI metrics: add a change marker on the trend (body repo, title, date, prNumber, requestId, note)', cls: 'act' },
   { method: 'POST', pattern: '/api/usage/refresh', what: 'Usage: refresh the meters', cls: 'act' },
   { method: 'POST', pattern: '/api/sessions/([\\w-]+)/message', what: 'Chat: send a message', cls: 'refused', why: SPEAK },
   { method: 'POST', pattern: '/api/sessions/([\\w-]+)/react', what: 'Chat: react to a message', cls: 'refused', why: SPEAK },
