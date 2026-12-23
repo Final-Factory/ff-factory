@@ -114,7 +114,83 @@ export interface FolderRow {
 }
 
 /** planFolders' rows, with what deleting every DELETE row together frees (w5168) and the empty player slots it left out. */
-export type FolderPlan = FolderRow[] & { freed?: number; linked?: number; cloned?: number; emptySlots?: number };
+export type FolderPlan = FolderRow[] & {
+  freed?: number;
+  linked?: number;
+  cloned?: number;
+  emptySlots?: number;
+  /** The steps given up on, in words (w10362). */
+  stalled?: string[];
+  /** The candidates the time limit left no time to look at (w10362); never to be deleted on this listing. */
+  unjudged?: string[];
+};
+
+/**
+ * The time a listing may take (w10362). On LothDesktop, 2026-12-23, `ff-leftovers folders` looked hung for 19 minutes: with the
+ * CPUs at 100% and some 160 threads queued, starting any process took 2-9 s (whoami too), and the listing started about nine
+ * gits per repo, one after another, for 102 repos, and printed nothing before the last.
+ */
+export interface PlanClock {
+  /** A step that makes no progress for this long is given up. */
+  stepMs: number;
+  /** The wall-clock time (ms) at which every step is given up. */
+  endAt: number;
+}
+
+/** Runs steps under a PlanClock: one that stalls is named and left behind, never waited for. Without a clock it only runs them. */
+export class StepWatch {
+  readonly stalled: string[] = [];
+  private readonly clock: PlanClock | undefined;
+  private readonly onStall: ((what: string) => void) | undefined;
+  constructor(clock?: PlanClock, onStall?: (what: string) => void) {
+    this.clock = clock;
+    this.onStall = onStall;
+  }
+
+  timeUp(): boolean {
+    return !!this.clock && Date.now() >= this.clock.endAt;
+  }
+
+  /**
+   * `work` calls `beat(at)` as it moves on, which names the step and starts its limit again, and may ask `over()` whether it
+   * was given up, to start nothing more. `graceMs` lets a last step run past the end.
+   */
+  async run<T>(what: string, work: (beat: (at: string) => void, over: () => boolean) => Promise<T>, graceMs = 0): Promise<{ value: T } | { stalled: string }> {
+    const clock = this.clock;
+    if (!clock) return { value: await work(() => {}, () => false) };
+    let at = what;
+    let since = Date.now();
+    let over = false;
+    let timer: NodeJS.Timeout | undefined;
+    let beat: (next: string) => void = () => {};
+    const gaveUp = new Promise<{ stalled: string }>((resolve) => {
+      const arm = () => {
+        clearTimeout(timer);
+        const left = clock.endAt + graceMs - Date.now();
+        timer = setTimeout(() => {
+          over = true;
+          const secs = Math.round((Date.now() - since) / 1000);
+          const text = left <= clock.stepMs ? `${at}: still waiting after ${secs} s when the time limit ran out` : `${at}: no answer in ${secs} s`;
+          this.stalled.push(text);
+          this.onStall?.(text);
+          resolve({ stalled: text });
+        }, Math.max(0, Math.min(clock.stepMs, left)));
+      };
+      beat = (next) => {
+        if (over) return;
+        at = next;
+        since = Date.now();
+        arm();
+      };
+      arm();
+    });
+    try {
+      return await Promise.race([work((next) => beat(next), () => over).then((value) => ({ value })), gaveUp]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
 
 /** The daemon writes the facts every 30 s; older than this and it is not running or not writing. */
 export const FACTS_MAX_AGE_MS = 5 * 60_000;
@@ -996,9 +1072,21 @@ export async function finishedRows(dir: string, f: CleanupFacts, o: { now?: numb
   return rows;
 }
 
-/** Every folder a clean-up could take, judged. Sizes are measured for the deletable ones only unless `sizes` asks for all. */
-export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'all' | 'delete' | 'none'; localWork?: (dir: string) => Promise<string | undefined>; unpushedWork?: (dir: string) => Promise<string | undefined>; published?: Map<string, PublishedRecord[]>; ignoredEvidence?: (repo: string) => Promise<string[] | undefined>; slots?: SlotContext; platform?: NodeJS.Platform; privateBytes?: (paths: string[]) => Promise<(number | null)[] | undefined>; cacheCost?: boolean } = {}): Promise<FolderPlan> {
+/** How long measuring the sizes may run past a PlanClock's end (w10362). */
+const SIZES_GRACE_MS = 8_000;
+
+/**
+ * Every folder a clean-up could take, judged. Sizes are measured for the deletable ones only unless `sizes` asks for all.
+ * With a `clock` (w10362) no step is waited for past its limit: a folder whose check stalls is a KEEP row that says so, the
+ * ones never reached are `unjudged`. `jobs` folders are judged at once; `onRow` and `onStall` hear each as it happens.
+ */
+export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'all' | 'delete' | 'none'; localWork?: (dir: string) => Promise<string | undefined>; unpushedWork?: (dir: string) => Promise<string | undefined>; published?: Map<string, PublishedRecord[]>; ignoredEvidence?: (repo: string) => Promise<string[] | undefined>; slots?: SlotContext; platform?: NodeJS.Platform; privateBytes?: (paths: string[]) => Promise<(number | null)[] | undefined>; cacheCost?: boolean; clock?: PlanClock; jobs?: number; onRow?: (r: FolderRow) => void; onStall?: (what: string) => void } = {}): Promise<FolderPlan> {
   const now = o.now ?? Date.now();
+  const watch = new StepWatch(o.clock, o.onStall);
+  const stale = async (kind: string, project: string, scan: () => Promise<StaleEntry[]>): Promise<StaleEntry[]> => {
+    const r = await watch.run(`the scan of ${project}'s Library caches`, () => memoStale(kind, project, now, scan));
+    return 'value' in r ? r.value : [];
+  };
   const bad = factsProblem(f, now);
   if (bad) return [{ path: f.root ?? '(no install folder)', kind: 'other', verdict: 'keep', why: bad }];
   const paths: string[] = [];
@@ -1023,7 +1111,7 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
   for (const id of f.deadSlotCaches ?? []) if (/^[A-Za-z0-9_-]{1,64}$/.test(id)) paths.push(path.join(f.root!, 'cache', 'slots', id));
   for (const sb of f.sandboxes) {
     // w5240: a sandbox's stale Library cache entries, only while it is idle and closed.
-    if (judgeSandbox(sb.id, f).verdict === 'delete' && !projectOpen(sb.path)) for (const e of await memoStale('sandbox', sb.path, now, () => sandboxLibraryStale(sb.path))) paths.push(e.path);
+    if (judgeSandbox(sb.id, f).verdict === 'delete' && !projectOpen(sb.path)) for (const e of await stale('sandbox', sb.path, () => sandboxLibraryStale(sb.path))) paths.push(e.path);
     for (const top of ['Builds', '.nightly-builds']) for (const e of entries(path.join(sb.path, top))) paths.push(path.join(sb.path, top, e.name));
     // w9542: a local release lane's output (judgeSandboxCicdPath) and the sandbox's ParrelSync clones beside it (judgeParrelClonePath).
     for (const e of entries(path.join(sb.path, 'cicd', 'builds'))) paths.push(path.join(sb.path, 'cicd', 'builds', e.name));
@@ -1033,69 +1121,105 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
   }
   // w5280: the Library seed's stale entries, while no process names it (judgeSeedLibraryPath judges each again).
   const seed = seedLibrary(f);
-  const seedTrimmed = seed && f.seedTrim ? await memoStale('seed', seed, now, seedStale(seed)) : undefined;
-  if (seed && !f.seedTrim && o.slots?.procs && !o.slots.procs.some((c) => mentions(c, seed))) for (const e of await memoStale('seed', seed, now, seedStale(seed))) paths.push(e.path);
+  const seedTrimmed = seed && f.seedTrim ? await stale('seed', seed, seedStale(seed)) : undefined;
+  if (seed && !f.seedTrim && o.slots?.procs && !o.slots.procs.some((c) => mentions(c, seed))) for (const e of await stale('seed', seed, seedStale(seed))) paths.push(e.path);
   const rows: FolderPlan = [];
+  const add = (...rs: FolderRow[]) => {
+    for (const r of rs) {
+      rows.push(r);
+      o.onRow?.(r);
+    }
+  };
   // w8391: one row for them all, not one KEEP row per entry.
-  if (seed && seedTrimmed?.length) rows.push({ path: seed, kind: 'seed-library', verdict: 'keep', why: `${seedTrimmed.length} stale cache entries (${Math.round(seedTrimmed.reduce((n, e) => n + e.bytes, 0) / 1_048_576)} MB) not listed one by one: ${SEED_TRIM_WHY}` });
+  if (seed && seedTrimmed?.length) add({ path: seed, kind: 'seed-library', verdict: 'keep', why: `${seedTrimmed.length} stale cache entries (${Math.round(seedTrimmed.reduce((n, e) => n + e.bytes, 0) / 1_048_576)} MB) not listed one by one: ${SEED_TRIM_WHY}` });
   // w9542: one KEEP row for the per-agent slot caches, measured (apparent and APFS-private) only when asked: a walk of 3.3 M files.
   const slotCaches = path.join(f.root!, 'cache', 'slots');
   const slotRow: FolderRow | undefined = fs.existsSync(slotCaches) ? { path: slotCaches, kind: 'slot-cache', verdict: 'keep', why: SLOT_CACHES_WHY(entries(slotCaches).filter((e) => e.isDirectory()).length, !!o.cacheCost) } : undefined;
-  if (slotRow) rows.push(slotRow);
+  if (slotRow) add(slotRow);
   let emptySlots = 0;
-  for (const p of paths) {
-    const r = await judgeWithGit(p, f, now, o.slots, o);
+  /** `p`'s rows; none for an empty player slot. */
+  const judgeOne = async (p: string, beat: (at: string) => void, over: () => boolean): Promise<FolderRow[] | undefined> => {
+    // Each repo is a step of its own, and a folder given up starts no more gits.
+    const step = (check: (dir: string) => Promise<string | undefined>) => async (dir: string) => {
+      if (over()) return 'not checked';
+      beat(`the git checks of ${dir}`);
+      return check(dir);
+    };
+    const g = { localWork: step(o.localWork ?? ((d) => localWorkWhy(d, 60_000))), unpushedWork: step(o.unpushedWork ?? ((d) => unpushedWorkWhy(d, 60_000))) };
+    const got: FolderRow[] = [];
+    const r = await judgeWithGit(p, f, now, o.slots, g);
     // An emptied slot is no candidate (w5168): nothing to free, and its folder stays.
-    if (r.kind === 'player-slot' && r.why === EMPTY_SLOT_WHY) {
-      emptySlots++;
-      continue;
-    }
-    rows.push(r);
+    if (r.kind === 'player-slot' && r.why === EMPTY_SLOT_WHY) return undefined;
+    got.push(r);
     // w9542: a kept ParrelSync clone (its sandbox is in use) may still give up its idle Library.
     if (r.kind === 'parrel-clone' && r.verdict === 'keep' && fs.existsSync(path.join(p, 'Library'))) {
-      const lr = await judgeWithGit(path.join(p, 'Library'), f, now, o.slots, o);
-      if (lr.verdict === 'delete') rows.push(lr);
+      const lr = await judgeWithGit(path.join(p, 'Library'), f, now, o.slots, g);
+      if (lr.verdict === 'delete') got.push(lr);
     }
     // w5240: a kept slot target's incremental cache is judged on its own (a stopped holder's is DELETE).
     if (r.kind === 'ffu-slot-target' && r.verdict === 'keep' && path.basename(p) === 'target' && path.basename(path.dirname(p)) !== 'ffu') {
       const inc = path.join(p, 'debug', 'incremental');
       if (fs.existsSync(inc)) {
-        const ir = await judgeWithGit(inc, f, now, o.slots, o);
-        if (ir.verdict === 'delete') rows.push(ir);
+        const ir = await judgeWithGit(inc, f, now, o.slots, g);
+        if (ir.verdict === 'delete') got.push(ir);
       }
     }
     const sid = r.kind === 'session-temp' ? sessionOfDir(path.basename(p)) : undefined;
-    if (r.verdict === 'keep' && sid && finishedSession(sid, f)) rows.push(...(await finishedRows(p, f, { now, published: o.published, localWork: o.localWork, ignoredEvidence: o.ignoredEvidence })));
+    if (r.verdict === 'keep' && sid && finishedSession(sid, f)) got.push(...(await finishedRows(p, f, { now, published: o.published, localWork: g.localWork, ignoredEvidence: o.ignoredEvidence })));
+    return got;
+  };
+  if (o.clock) {
+    // The most rows for the time: what the ledger keeps needs no git, then the folders with the fewest repos.
+    const cost = new Map(paths.map((p) => [p, judgePath(p, f, now, o.slots).verdict === 'keep' ? -1 : reposAround(p, f.root!).length]));
+    paths.sort((a, b) => cost.get(a)! - cost.get(b)!);
   }
+  let next = 0;
+  const lane = async () => {
+    while (next < paths.length && !watch.timeUp()) {
+      const p = paths[next++]!;
+      const r = await watch.run(`judging ${p}`, (beat, over) => judgeOne(p, beat, over));
+      if ('stalled' in r) add({ path: p, kind: judgePath(p, f, now, o.slots).kind, verdict: 'keep', why: `not judged: ${r.stalled} (w10362). \`ff-leftovers check\` judges it alone` });
+      else if (r.value) add(...r.value);
+      else emptySlots++;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, o.jobs ?? 1) }, lane));
+  if (next < paths.length) rows.unjudged = paths.slice(next);
   const mode = o.sizes ?? 'delete';
   if (mode !== 'none') {
     // Measured together (w5168): each row's bytes are what deleting it alone frees, the plan's what deleting every DELETE row frees.
     // w8391: never the seed's summary row (its path is the whole seed Library, its entries the daemon's to trim).
     const measured = rows.filter((r) => (r === slotRow ? !!o.cacheCost : mode === 'all' || r.verdict === 'delete') && !(r.kind === 'seed-library' && r.verdict === 'keep' && norm(r.path) === norm(seedLibrary(f) ?? '')));
-    const { each, together } = await freeableBytes(measured.map((r) => r.path), { inTotal: measured.map((r) => r.verdict === 'delete') });
-    measured.forEach((r, i) => {
-      r.bytes = each[i]!.freed;
-      if (each[i]!.bytes > each[i]!.freed) r.linked = each[i]!.bytes - each[i]!.freed;
-    });
-    rows.freed = together.freed;
-    if (together.bytes > together.freed) rows.linked = together.bytes - together.freed;
-    // w5319: on macOS a row frees only the bytes APFS says no clone shares (apfsPrivateBytes): the seed shares its blocks with
-    // copies no worker reads, so a same-path check of sandbox Libraries (w5310) saw 10 of 365 entries. Where that count cannot
-    // be read, a seed entry a sandbox Library holds too (cloned from the seed with `cp -c`) still counts apart (w5310).
-    // Two DELETE rows that are clones of each other each read 0 here though deleting both frees one copy: a low count, never a promise.
-    if ((o.platform ?? process.platform) === 'darwin' && measured.length) {
-      const priv = await (o.privateBytes ?? apfsPrivateBytes)(measured.map((r) => r.path));
-      const seed = seedLibrary(f);
+    // A few seconds past the end: without them a listing that ran out of time would show no size at all.
+    const sized = await watch.run('measuring what the DELETE rows free', (beat) => freeableBytes(measured.map((r) => r.path), { inTotal: measured.map((r) => r.verdict === 'delete'), onRoot: (p) => beat(`measuring what deleting ${p} frees`) }), SIZES_GRACE_MS);
+    if ('value' in sized) {
+      const { each, together } = sized.value;
       measured.forEach((r, i) => {
-        const p = priv?.[i];
-        const shared = typeof p === 'number' ? Math.max(0, (r.bytes ?? 0) - p) : r.kind === 'seed-library' && seed ? Math.min(clonedInSandboxes(r.path, seed, f.sandboxes), r.bytes ?? 0) : 0;
-        if (!shared) return;
-        r.cloned = shared;
-        r.bytes = (r.bytes ?? 0) - shared;
-        if (r.verdict === 'delete') (rows.freed = Math.max(0, (rows.freed ?? 0) - shared)), (rows.cloned = (rows.cloned ?? 0) + shared);
+        r.bytes = each[i]!.freed;
+        if (each[i]!.bytes > each[i]!.freed) r.linked = each[i]!.bytes - each[i]!.freed;
       });
+      rows.freed = together.freed;
+      if (together.bytes > together.freed) rows.linked = together.bytes - together.freed;
+      // w5319: on macOS a row frees only the bytes APFS says no clone shares (apfsPrivateBytes): the seed shares its blocks with
+      // copies no worker reads, so a same-path check of sandbox Libraries (w5310) saw 10 of 365 entries. Where that count cannot
+      // be read, a seed entry a sandbox Library holds too (cloned from the seed with `cp -c`) still counts apart (w5310).
+      // Two DELETE rows that are clones of each other each read 0 here though deleting both frees one copy: a low count, never a promise.
+      if ((o.platform ?? process.platform) === 'darwin' && measured.length) {
+        const read = await watch.run("reading the DELETE rows' private APFS bytes", () => (o.privateBytes ?? apfsPrivateBytes)(measured.map((r) => r.path)), SIZES_GRACE_MS);
+        const priv = 'value' in read ? read.value : undefined;
+        const seed = seedLibrary(f);
+        measured.forEach((r, i) => {
+          const p = priv?.[i];
+          const shared = typeof p === 'number' ? Math.max(0, (r.bytes ?? 0) - p) : r.kind === 'seed-library' && seed ? Math.min(clonedInSandboxes(r.path, seed, f.sandboxes), r.bytes ?? 0) : 0;
+          if (!shared) return;
+          r.cloned = shared;
+          r.bytes = (r.bytes ?? 0) - shared;
+          if (r.verdict === 'delete') (rows.freed = Math.max(0, (rows.freed ?? 0) - shared)), (rows.cloned = (rows.cloned ?? 0) + shared);
+        });
+      }
     }
   }
+  if (watch.stalled.length) rows.stalled = watch.stalled;
   if (emptySlots) rows.emptySlots = emptySlots;
   rows.sort((a, b) => (a.verdict === b.verdict ? 0 : a.verdict === 'keep' ? -1 : 1) || a.path.localeCompare(b.path));
   return rows;
@@ -1141,7 +1265,7 @@ export function clonedInSandboxes(entry: string, seed: string, sandboxes: Cleanu
 const gb = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.round(n / 1e6)} MB`);
 
 /** The listing a clean-up worker reads: what to keep and why, what it may delete. */
-export function renderFolders(rows: FolderPlan, f: CleanupFacts | undefined, now = Date.now()): string {
+export function renderFolders(rows: FolderPlan, f: CleanupFacts | undefined, now = Date.now(), o: { keepPrinted?: boolean } = {}): string {
   const bad = factsProblem(f, now);
   if (bad) return `Nothing may be deleted on this machine's facts: ${bad}.\nReport that; do not guess which folders are free.\n`;
   // w5168: a size is what the delete frees; hard links to files kept elsewhere (a player slot's build) are shown apart.
@@ -1155,8 +1279,11 @@ export function renderFolders(rows: FolderPlan, f: CleanupFacts | undefined, now
   const empty = rows.emptySlots ? ` ${rows.emptySlots} empty player slot(s) not listed: nothing to free.` : '';
   return [
     `Folders under ${f!.root} judged against the ledger (facts ${Math.max(0, Math.round((now - Date.parse(f!.at)) / 1000))} s old): ${keep.length} to KEEP, ${del.length} deletable${measured ? ` (${gb(total)} freed by deleting them all${linked(rows.linked)}${cloned(rows.cloned)})` : ''}.${empty}`,
-    ...keep.map(line),
+    ...(o.keepPrinted ? [] : keep.map(line)),
     ...del.map(line),
+    ...(rows.stalled?.length ? [`STALLED: ${rows.stalled.length} step(s) were given up:`, ...rows.stalled.map((x) => `        ${x}`)] : []),
+    ...(rows.unjudged?.length ? [`NOT JUDGED: ${rows.unjudged.length} folder(s) the time limit left no time for; delete none of them on this listing:`, ...rows.unjudged.map((p) => `        ${p}`)] : []),
+    ...(rows.stalled?.length || rows.unjudged?.length ? ['This listing is INCOMPLETE. On a machine this busy every process start takes seconds: `ff-leftovers folders --seconds 1800` gives it longer, `ff-leftovers check <path>...` judges single folders.'] : []),
     'Delete only the DELETE rows, and only inside the install folder. A KEEP row belongs to a request that has not closed (open, stalled or paused), holds a git repo with work on no remote or evidence published nowhere else, or could not be attributed: report it, never remove it. A DELETE row inside a kept folder (a finished worker\'s bulk, w2223) goes alone; its folder stays. A player slot is judged by its lease files (w2796).',
     'Delete every DELETE row, player slots included, with `ff-leftovers remove <path>...` (w4394, w5168), never rm: it judges the path again just before it deletes, refuses a KEEP path, a link and anything outside the install folder, and logs each removal with what it freed. A player slot it empties and keeps (its folder and firewall rule stay, as `remove-slot <slot>` does). `ff-leftovers check <path>...` judges any other path before you delete it.',
     '',

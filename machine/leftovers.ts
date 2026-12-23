@@ -48,7 +48,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
-import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, planFolders, renderFolders, type CleanupFacts, type FolderRow, type SlotContext } from '../server/cleanupFolders.ts';
+import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, planFolders, renderFolders, StepWatch, type CleanupFacts, type FolderRow, type PlanClock, type SlotContext } from '../server/cleanupFolders.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { isAlive } from '../server/proc.ts';
 import { freeableBytes, norm, within, type Freeable } from '../server/cleanup.ts';
@@ -1848,7 +1848,7 @@ function logRemoval(log: string, now: number, p: string, bytes: number, why: str
   }
 }
 
-export async function foldersMain(cmd: 'folders' | 'check' | 'remove-slot' | 'remove', args: string[], e: NodeJS.ProcessEnv = process.env, now = Date.now(), out: (s: string) => void = (s) => void process.stdout.write(s), slots: () => Promise<SlotContext> = slotContext): Promise<number> {
+export async function foldersMain(cmd: 'folders' | 'check' | 'remove-slot' | 'remove', args: string[], e: NodeJS.ProcessEnv = process.env, now = Date.now(), out: (s: string) => void = (s) => void process.stdout.write(s), slots: () => Promise<SlotContext> = slotContext, startedAt = Date.now(), limits?: PlanClock): Promise<number> {
   const facts = readCleanupFacts(e.FF_CLEANUP_FACTS);
   // What this machine's workers published, beside the facts in the daemon's folder (w2223): a finished worker's evidence published there may go.
   const published = readPublished(e.FF_CLEANUP_FACTS ? publishedFile(path.dirname(e.FF_CLEANUP_FACTS)) : undefined);
@@ -1883,22 +1883,47 @@ export async function foldersMain(cmd: 'folders' | 'check' | 'remove-slot' | 're
     }
     return kept ? 1 : 0;
   }
+  if (factsProblem(facts, now)) {
+    out(renderFolders([], facts, now));
+    return 1;
+  }
   // w9542: --cache-cost also measures the per-agent slot caches' apparent and real (APFS-private) size: minutes on a big machine.
-  const rows = factsProblem(facts, now) ? [] : await planFolders(facts!, { now, published, slots: await slots(), cacheCost: args.includes('--cache-cost') });
-  out(renderFolders(rows, facts, now));
-  return factsProblem(facts, now) ? 1 : 0;
+  const cacheCost = args.includes('--cache-cost');
+  const given = args.includes('--seconds') ? Number(args[args.indexOf('--seconds') + 1]) : undefined;
+  if (given !== undefined && !(Number.isFinite(given) && given >= 0)) {
+    out('usage: ff-leftovers folders [--cache-cost] [--seconds <n>]   (0: no limit)\n');
+    return 2;
+  }
+  // w10362: every step is limited, and what is judged is printed at once: a busy machine starts a process in seconds, and this starts hundreds.
+  const seconds = given ?? (cacheCost ? 0 : FOLDERS_LIMIT_S);
+  const clock: PlanClock | undefined = limits ?? (seconds ? { endAt: startedAt + seconds * 1000, stepMs: Math.max(60, seconds / 10) * 1000 } : undefined);
+  const onStall = (what: string) => out(`STALLED ${what}\n`);
+  out(`Judging the folders under ${facts!.root}${seconds ? `, for at most ${seconds} s` : ''}. Each row is printed once judged; the DELETE rows come again at the end, with their sizes.\n`);
+  const watch = new StepWatch(clock, onStall);
+  const read = await watch.run("reading this machine's process list", () => slots());
+  // Unread within its limit counts as unreadable: whatever needs the list is kept.
+  const ctx = 'value' in read ? read.value : await slotContext({ procs: () => Promise.reject(new Error(read.stalled)) });
+  const rows = await planFolders(facts!, { now, published, slots: ctx, cacheCost, clock, jobs: FOLDERS_JOBS, onStall, onRow: (r) => out(`${r.verdict === 'keep' ? 'KEEP  ' : 'DELETE'}  ${r.path}\n        ${r.why}\n`) });
+  if (watch.stalled.length) rows.stalled = [...watch.stalled, ...(rows.stalled ?? [])];
+  out(`\n${renderFolders(rows, facts, now, { keepPrinted: true })}`);
+  return rows.stalled || rows.unjudged ? 3 : 0;
 }
+
+/** How long `folders` may take from its process's start, in seconds, unless --seconds says otherwise (w10362). */
+const FOLDERS_LIMIT_S = 90;
+/** How many folders `folders` judges at once (w10362): their gits mostly wait to be started. */
+const FOLDERS_JOBS = 4;
 
 /** `ff-leftovers [list|end]`: what this worker's session started that still runs, and ending it. */
 /** `t`: a test's hands (the readers, the signal sender, the waits, the platform); the real ones otherwise. */
 export async function leftoversMain(argv: string[], e: NodeJS.ProcessEnv = process.env, t: { read?: ProcReaders; signal?: (pid: number, sig: 'SIGTERM' | 'SIGKILL') => unknown; wait?: (ms: number) => Promise<void>; platform?: UnityPlatform } = {}): Promise<number> {
   const cmd = argv[0] ?? 'list';
-  if (cmd === 'folders' || cmd === 'check' || cmd === 'remove-slot' || cmd === 'remove') return foldersMain(cmd, argv.slice(1), e);
+  if (cmd === 'folders' || cmd === 'check' || cmd === 'remove-slot' || cmd === 'remove') return foldersMain(cmd, argv.slice(1), e, undefined, undefined, undefined, performance.timeOrigin);
   const session = e.FF_SESSION_ID;
   const platform: UnityPlatform = t.platform ?? (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin');
   if (session && cmd === 'launch' && argv.length > 1) return (await launchForPerson(argv.slice(1), session, e, platform)).code;
   if (!session || !['list', 'end'].includes(cmd)) {
-    process.stdout.write(`usage: ff-leftovers [list|end|launch <program> [args]...|folders [--cache-cost]|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders); --cache-cost also measures the per-agent slot caches' apparent and real (APFS clone) size, a few minutes (w9542)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
+    process.stdout.write(`usage: ff-leftovers [list|end|launch <program> [args]...|folders [--cache-cost] [--seconds <n>]|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders); --cache-cost also measures the per-agent slot caches' apparent and real (APFS clone) size, a few minutes (w9542). Rows are printed as they are judged; it stops after 90 s (--seconds <n>, 0 for no limit), names each step that stalled and each folder not judged, and exits 3 (w10362)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
     return session ? 2 : 1;
   }
   const { realDeps } = await import('./unity.ts');
