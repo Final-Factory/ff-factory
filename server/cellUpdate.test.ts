@@ -3,11 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { CellUpdater, checkCellUpdateBody, findMatchingInstance, parseTaskUpdaterArgs } from './cellUpdate.ts';
+import { CellUpdater, checkCellUpdateBody, findMatchingInstance, parseTaskUpdaterArgs, type CellInstanceList } from './cellUpdate.ts';
 import { CellIdentity, cellInternal } from './cellIdentity.ts';
 import { CellProxy } from './cellProxy.ts';
 import { tmpDir } from './testTmp.ts';
-import type { InstanceList } from '../scripts/instance/update-all.ts';
 
 test('w10801: checkCellUpdateBody validates sha and immediate flags', () => {
   assert.deepEqual(checkCellUpdateBody(undefined), { immediate: true });
@@ -34,12 +33,11 @@ test('w10801: findMatchingInstance matches by appDir, port, or project name', (t
   fs.mkdirSync(path.join(wingDir, 'app'), { recursive: true });
   fs.writeFileSync(path.join(lensDir, 'config.json'), JSON.stringify({ port: 8788 }));
   fs.writeFileSync(path.join(wingDir, 'config.json'), JSON.stringify({ port: 8789 }));
-  const list: InstanceList = {
+  const list: CellInstanceList = {
     version: 1,
-    leader: { url: 'https://lead.test' },
     instances: [
-      { name: 'lens-scout', dir: lensDir, portalTask: 'fflens-portal' },
-      { name: 'wingman', dir: wingDir, portalTask: 'ffwingman-portal' },
+      { name: 'lens-scout', dir: lensDir },
+      { name: 'wingman', dir: wingDir },
     ],
   };
   assert.equal(findMatchingInstance(list, { project: 'other', appDir: path.join(lensDir, 'app') }), 'lens-scout');

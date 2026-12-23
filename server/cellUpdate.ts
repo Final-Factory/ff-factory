@@ -1,7 +1,37 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { readList, resolve, type InstanceList } from '../scripts/instance/update-all.ts';
+
+/** Minimal subset of instances.json fields needed by the cell updater (kept self-contained so server/ never imports scripts/). */
+export interface CellInstanceEntry {
+  name: string;
+  dir: string;
+  app?: string;
+  config?: string;
+}
+
+export interface CellInstanceList {
+  version?: number;
+  nodeDir?: string;
+  self?: string;
+  instances: CellInstanceEntry[];
+}
+
+const stripBom = (s: string) => s.replace(/^\uFEFF/, '');
+
+function readInstanceList(file: string): CellInstanceList {
+  const parsed = JSON.parse(stripBom(fs.readFileSync(file, 'utf8'))) as CellInstanceList;
+  if (parsed?.version !== 1 || !Array.isArray(parsed.instances)) {
+    throw new Error(`${file}: expected version 1 instances list`);
+  }
+  return parsed;
+}
+
+function readInstancePort(inst: CellInstanceEntry): number {
+  const cfgPath = inst.config ?? path.join(inst.dir, 'config.json');
+  const cfg = JSON.parse(stripBom(fs.readFileSync(cfgPath, 'utf8'))) as { port?: number };
+  return cfg.port ?? 8787;
+}
 
 /**
  * w10801: On-demand project-cell updater trigger (`POST /internal/cell-update`).
@@ -72,7 +102,7 @@ const normPath = (p: string, win: boolean) => {
 
 /** Find the instance entry in `list` corresponding to this cell (by appDir, port, or project name). */
 export function findMatchingInstance(
-  list: InstanceList,
+  list: CellInstanceList,
   hint: { project: string; appDir: string; port?: number; platform?: NodeJS.Platform },
 ): string | undefined {
   const win = (hint.platform ?? process.platform) === 'win32';
@@ -84,7 +114,7 @@ export function findMatchingInstance(
   if (hint.port !== undefined) {
     for (const inst of list.instances) {
       try {
-        if (resolve(inst).port === hint.port) return inst.name;
+        if (readInstancePort(inst) === hint.port) return inst.name;
       } catch {
         /* config unreadable */
       }
@@ -130,9 +160,9 @@ function defaultDiscover(hint: { project: string; appDir: string; port?: number;
     return { status: 404, error: 'no ff-instances-update task or instances.json found on this host' };
   }
 
-  let list: InstanceList;
+  let list: CellInstanceList;
   try {
-    list = readList(listFile);
+    list = readInstanceList(listFile);
   } catch (e) {
     return { status: 500, error: `could not read ${listFile}: ${(e as Error).message}` };
   }
