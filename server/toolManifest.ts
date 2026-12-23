@@ -168,6 +168,7 @@ export const TOOL_MANIFEST = {
   portal_action: { group: 'admin', kinds: [P] },
   ask_project: { group: 'admin', kinds: [P] },
   route_to_project: { group: 'admin', kinds: [P] },
+  message_master: { group: 'admin', kinds: [P] },
   request_app_update: { group: 'admin', kinds: [D, R] },
   republish_public: { group: 'admin', kinds: [D, R] },
   // standing

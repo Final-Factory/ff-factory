@@ -1194,6 +1194,9 @@ export class Orchestrators {
     return this.personalFor(r, portal);
   }
 
+  /** w10694: called when a person writes directly in a personal orchestrator chat (resets message_master harness loop counter). */
+  onPersonWrote?: (sessionId: string) => void;
+
   /**
    * A person wrote to this chat themselves: its budgets start again (loops need a person's message to go on), they may
    * message others again and others may message them again (w571: the sender's own words count, not only the
@@ -1208,6 +1211,7 @@ export class Orchestrators {
     const owner = this.ownerOf(this.sessions.sessions.get(sessionId)?.info ?? { kind: 'worker' });
     const me = owner?.userId.toLowerCase();
     if (me) for (const m of [this.messaged, this.ownerLoop]) for (const k of [...m.keys()]) if (k.startsWith(`${me}:`) || k.endsWith(`:${me}`)) m.delete(k);
+    this.onPersonWrote?.(sessionId);
   }
 
   /**

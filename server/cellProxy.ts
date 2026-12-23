@@ -13,6 +13,7 @@ import type { Auth } from './auth.ts';
 import { HUB_USER, signHeaders, type Reach } from './cellIdentity.ts';
 import { clientAddress } from './clientAddress.ts';
 import { BADGE_MAX_AGE_MS, checkBadgeAnswer, checkNoticesAnswer, NOTICE_MAX_AGE_MS, relayedNotice } from './cellNotices.ts';
+import { checkMasterOutboxAnswer, type OutboxMasterMessage } from '../shared/masterMessage.ts';
 import type { Notice } from './notify.ts';
 import { checkMachineLink, type MachineLinkMode } from './machineLinkGate.ts';
 import { cellSecret, type CellTarget, type Projects } from './projects.ts';
@@ -198,6 +199,8 @@ export interface CellProxyDeps {
   now?: () => number;
   /** S2c: send a cell's notice to the phones of the people who hold a grant to project `id` (Notifier.relay). */
   relay?: (id: string, n: Notice, users: string[] | undefined) => void;
+  /** w10694: deliver a project-orchestrator message polled from cell `id` to the same person's master orchestrator. */
+  relayMaster?: (id: string, name: string, msg: OutboxMasterMessage) => Promise<void> | void;
   /**
    * w8926 (docs/vault.md §17): the Claude entries the hub lends the cell (server/claudeLending.ts lentFor), sent as PUT
    * /internal/claude with the people and settings; an empty list takes back what was lent. Absent: nothing is sent.
@@ -830,6 +833,10 @@ export class CellProxy {
 
   /** Per cell, where the hub stands in its notice log. */
   private readonly noticeAt = new Map<string, { boot: string; seq: number }>();
+  /** w10694: per cell, where the hub stands in its master-message outbox. */
+  private readonly masterOutboxAt = new Map<string, { boot: string; seq: number }>();
+  /** w10694: settable handler for polled master-outbox messages (wired once MasterInbox exists). */
+  onMasterMessage?: (id: string, name: string, msg: OutboxMasterMessage) => Promise<void> | void;
   /** Per cell, its people's "waiting on you" counts, and when the hub got them. */
   private readonly badges = new Map<string, { at: number; counts: Record<string, number> }>();
   /** w8984: when each cell last did not answer its badge poll at all (unreachable, or a 502 to 504 in front of it). */
@@ -851,7 +858,7 @@ export class CellProxy {
     }
   }
 
-  private async poll(kind: 'notices' | 'badge' | 'census', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
+  private async poll(kind: 'notices' | 'badge' | 'census' | 'master', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
     await Promise.all(
       this.d.projects.cells().map(async (cell) => {
         const key = `${cell.id} ${kind}`;
@@ -883,6 +890,34 @@ export class CellProxy {
       const now = this.now();
       for (const n of a.notices) if (now - n.at < NOTICE_MAX_AGE_MS) this.d.relay?.(cell.id, relayedNotice(cell.id, name, n.notice), n.users);
       this.noticeAt.set(cell.id, { boot: a.boot, seq: a.seq });
+      return undefined;
+    });
+  }
+
+  /**
+   * w10694: Ask every cell for outbound project-orchestrator -> master-orchestrator messages queued since the last poll,
+   * validate them, and pass each to `onMasterMessage` / `relayMaster`. Cells running an older release (404) are skipped
+   * quietly until they update.
+   */
+  pollMasterOutbox(): Promise<void> {
+    const handler = this.onMasterMessage ?? this.d.relayMaster;
+    if (!handler) return Promise.resolve();
+    return this.poll('master', async (cell) => {
+      const at = this.masterOutboxAt.get(cell.id);
+      const r = await this.call(cell, 'POST', '/internal/master-outbox', at ? { boot: at.boot, after: at.seq } : {}, true);
+      if (r.status === 404) return undefined;
+      if (r.status !== 200) return `POST /internal/master-outbox failed (${r.status || 'unreachable'})`;
+      const a = checkMasterOutboxAnswer(parsed(r.body));
+      if (typeof a === 'string') return `POST /internal/master-outbox: a bad answer: ${a}`;
+      const name = this.d.projects.list().find((p) => p.id === cell.id)?.name ?? cell.id;
+      this.masterOutboxAt.set(cell.id, { boot: a.boot, seq: a.seq });
+      for (const m of a.messages) {
+        try {
+          await handler(cell.id, name, m);
+        } catch (e) {
+          this.log(`w10694: master-outbox relay from ${cell.id} (${m.id}) failed: ${(e as Error).message}`);
+        }
+      }
       return undefined;
     });
   }

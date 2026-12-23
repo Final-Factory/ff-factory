@@ -387,6 +387,8 @@ run different releases for a while (§4.7).
 | `POST /internal/machine-credential` | issue or revoke a credential for a machine |
 | `POST /internal/notices` `{boot?, after?}` | the cell's notices since the hub last asked, for the hub to send (§4.9); polled every 5 s, not a stream |
 | `POST /internal/badge` | counts for the tab bar: what waits on each person (their "Waiting on you"), per login; no titles |
+| `POST /internal/master-outbox` `{boot?, after?}` | outbound `message_master` messages from a person's project orchestrator to their All projects (master) orchestrator (w10694); polled every 5 s |
+| `POST /internal/master-reply` `{id, person, text?, problem?}` | the All projects (master) orchestrator's reply (or error) back to the originating project orchestrator (w10694) |
 
 S2a builds the first two calls, with the channel version in an `x-ff-channel` header (now 1; 0 is also taken). The hub
 sends both at start, when a grant changes, and every ten minutes, and the people before it passes on a person's first

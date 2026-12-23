@@ -475,6 +475,16 @@ and WaitingPanel) instead of a separate top-bar `Chat | Dispatcher | Workers | C
   a message to target projects via `route_to_project` (`POST /internal/route` + `POST /internal/route-reply` on cells, or
   in-process delivery for a built-in hub project on legacy hubs), enforcing per-person grants (`projects.tabsFor`) and
   relaying each target project orchestrator's initial reply back as `[routed reply <id>]`.
+- **Project-to-master direct messaging (`message_master`, `shared/masterMessage.ts`, `server/masterMessage.ts`, w10694).**
+  A person's project-cell orchestrator (or built-in hub project orchestrator) can message that same person's All projects
+  (master) orchestrator directly instead of asking the user to copy-paste into the All projects chat. Following the
+  hub-initiated cell channel ([multi-project.md §4.5](multi-project.md#45-the-hub-cell-channel)), cells queue outbound
+  messages in `MasterOutbox` (`POST /internal/master-outbox`, polled by the hub every 5 s); `MasterInbox` at the hub
+  independently validates per-person project and portal grants, deduplication, in-flight caps (4), and hourly/harness
+  loop guards (3 harness turns without a human message; 12/hr), delivers the message as a system line tagged
+  `[from <project> orchestrator <id>]` (never `from: 'human'`, so all `personTurn` approval gates stay intact), polls for
+  the master orchestrator's turn to finish, and posts the outcome back via `POST /internal/master-reply` as
+  `[master reply <id>]`. Tests: `server/masterMessage.test.ts`.
 - Tests: `server/projectRoute.test.ts`, `server/ledgerScope.test.ts`, `e2e/unifiedMasterChat.spec.ts`,
   `e2e/allProjectsViews.spec.ts`, `e2e/portalViewsProbe.spec.ts`.
 - **Its notices lead to their answers too (w9956, ben).** The portal orchestrator's transcript (Transcript.tsx
