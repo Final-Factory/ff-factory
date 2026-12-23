@@ -2060,6 +2060,10 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
         }
         const st = readSlotLine(d.root);
         if (standing(st, false) !== undefined) return undefined;
+        // w10397: the usual refusal (every holder runs and uses its slot) reads no git, so no newer refs could change it: no
+        // fetch then (its remote check and fetch took 180 s of a 192 s look on LothDesktop, with the other looks behind it).
+        const plain = refusalWithoutGit(d, st);
+        if (plain) return plain;
         // w7548: a take that ends refused (every slot held) fetches at most every FETCH_FRESH_MS; one that gets a slot fetches
         // before it hands the checkout over (FetchFirst below).
         if (ensureRepo(d, remote, FETCH_FRESH_MS)) fetched = true;
@@ -2095,6 +2099,22 @@ function judgedRefusal(d: FfuSlotDeps, st: FfuSlotState): { why: string; key: st
   if (c.contended) limitContended(d, st, c, verdict);
   if (st.slots.some((s) => verdict.get(s)?.free !== false)) return undefined;
   return { why: allHeldText(d, st, verdict), key };
+}
+
+/** w10397: judgedRefusal when no slot's verdict needed git (a checkout's work, its edits), else undefined: the refs must be fresh then. */
+function refusalWithoutGit(d: FfuSlotDeps, st: FfuSlotState): { why: string; key: string } | undefined {
+  let needed = false;
+  const git: FfuSlotDeps['git'] = () => {
+    needed = true;
+    throw new Error('the slots cannot be judged without git');
+  };
+  try {
+    const r = judgedRefusal({ ...d, git }, st);
+    return needed ? undefined : r;
+  } catch (e) {
+    if (needed) return undefined;
+    throw e;
+  }
 }
 
 const allHeldText = (d: FfuSlotDeps, st: FfuSlotState, verdict: Map<FfuSlot, SlotVerdict>) => `all ${d.max} ffu slots are held (${st.slots.map((s) => `${s.id}: ${verdict.get(s)?.why}`).join('; ')}). ${NO_SLOT_ADVICE}`;

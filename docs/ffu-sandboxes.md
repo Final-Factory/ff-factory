@@ -13,7 +13,7 @@ Under the worker install folder (`FF_WORKER_ROOT`: `F:\ffw` on BEAST, `V:\ffw` o
 
 | Path | What |
 |---|---|
-| `ffu-sandboxes/repo` | one bare clone of ffu per machine, fetched under the looks' lock (`.look-lock`) by every `take` that gets a slot; a refused one fetches at most every 2 min (w7548) |
+| `ffu-sandboxes/repo` | one bare clone of ffu per machine, fetched under the looks' lock (`.look-lock`) by every `take` that gets a slot; a refused one only when judging a slot needs git, at most every 2 min (w7548, w10397) |
 | `ffu-sandboxes/slot<N>/ffu` | the worker's checkout: a clone of its own that borrows the shared clone's objects (`.git/objects/info/alternates`), so a worker's commit writes only its slot (w5616, lease stage 2). A slot made before was a worktree of the shared clone and becomes a clone in place at its next reset, its branch and files kept |
 | `ffu-sandboxes/slot<N>/target` | the slot's `CARGO_TARGET_DIR`, kept between workers. It sits outside the checkout, so a reset or a `git clean` never touches it |
 | `ffu-sandboxes/slot<N>/.cargo/config.toml` | `[build] target-dir` naming the slot's target (w4258), written on every `take`: cargo reads config from the folders above where it runs, so a build in the checkout lands in the slot's target even in a shell without `CARGO_TARGET_DIR` |
@@ -125,6 +125,9 @@ under a second lock, `.look-lock`, one take at a time; when every slot is held i
 take that can have a slot but whose refs are older than itself joins the line, lets `.lock` go, fetches under `.look-lock` and then
 takes; a fetch another take began after it asked counts as its own. No process waits for one of the two locks while it holds the
 other. Handing a slot over (checkout, reset, clean), releases and the daemon's sweep still run under `.lock`.
+A take that is refused because every holder runs and uses its slot starts no git at all: no verdict read the refs, so nothing is
+fetched (`refusalWithoutGit`). Before, such a look still checked the remote and fetched every 2 min: 180 s of a 192 s look on
+LothDesktop at 100% CPU (2026-12-23), with the other takes' looks behind it.
 
 **The line for a slot, and the lock** (w7548, lothsahn: waiters "served fairly", and "a cancelled wait must not leave the
 lock held"). On LothDesktop on 2026-12-01 evening nine workers (w7508, w7515, w7518, w7524, w7526, w7539, w7540, w7542,
