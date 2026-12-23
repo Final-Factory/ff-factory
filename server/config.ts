@@ -413,6 +413,12 @@ export interface Config {
    */
   lightSweepLeft?: 'off' | 'warn' | 'on';
   /**
+   * w10750 (server/ciQueue.ts, server/ciQueueWatch.ts): conflict-aware CI queue handling for held-back PRs:
+   * "on" (unset) enables both early conflict detection while waiting and file-overlap concurrency avoidance at admission;
+   * "early" enables early conflict detection only; "off" disables both (the recovery switch). Read live.
+   */
+  ciQueueConflicts?: 'off' | 'early' | 'on';
+  /**
    * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
    * everywhere, each computer's limit its agent cap for light work (totalAgentCapOf). `machines` gives a computer its own
    * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.

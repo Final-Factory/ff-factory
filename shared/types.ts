@@ -3636,6 +3636,14 @@ export interface CiQueueEntry {
   from?: string;
   /** Set when merging the trunk in conflicted: its worker was woken to resolve it; a new head of its own re-queues it. */
   conflict?: string;
+  /** w10750: last trunk tip SHA checked for early merge conflicts while waiting at this head. */
+  checkedTrunk?: string;
+  /** w10750: how many times this PR's worker was woken early for a conflict while waiting (capped by EARLY_CONFLICT_MAX_WAKES). */
+  earlyWakes?: number;
+  /** w10750: ISO timestamp of the last early conflict wake (rate-limited by EARLY_CONFLICT_COOLDOWN_MS). */
+  lastEarlyWakeAt?: string;
+  /** w10750: how many times this PR was passed over at admission due to file overlap with an in-flight PR (capped by CONFLICT_PASSOVER_MAX). */
+  passovers?: number;
 }
 
 /**
@@ -3660,8 +3668,10 @@ export interface CiQueueState {
   franticSince?: string;
   /** The last look that read the runners and runs (fail open: past QUEUE_STALE_MS a held-back wait wakes as before). */
   lookedAt?: string;
+  /** w10750: last trunk tip SHA observed by the queue, for early conflict re-checks after merges. */
+  lastTrunkTip?: string;
   /** Counts, for its record and the report. */
-  counts?: { deferred: number; admitted: number; merged: number; conflicts: number };
+  counts?: { deferred: number; admitted: number; merged: number; conflicts: number; earlyConflicts?: number; conflictPassovers?: number };
 }
 
 /** w9701 / w10234: a trunk break (build error or broken test), as read from gate logs or test history (server/trunkHold.ts). */

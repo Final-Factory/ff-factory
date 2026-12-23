@@ -15,7 +15,7 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { ADMIT_OLDEST_EVERY, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, heldBackText, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
+import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, ciQueueConflictsMode, heldBackText, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
 import { repoCi, type ActionsRun, type ActionsRunner } from './repoCi.ts';
 import { gatesOf } from '../shared/blockers.ts';
 import type { Runner } from './githubTokens.ts';
@@ -116,6 +116,14 @@ class FakeGitHub {
   behind = new Map<string, number>();
   conflict = new Set<number>();
   heads = new Map<number, string>();
+  /** w10750: trunk tip SHA for early conflict checks (undefined = fail open / no route). */
+  trunkSha?: string;
+  /** w10750: per-PR mergeability (true, false, or null while GitHub is computing). */
+  mergeable = new Map<number, boolean | null>();
+  /** w10750: per-PR changed file paths. */
+  prFiles = new Map<number, string[]>();
+  /** w10750: count of PR mergeability reads. */
+  mergeableReads: number[] = [];
   /** Called as GitHub has taken a cancel, before the queue hears back (the portal may stop right there). */
   onCancel?: () => void;
   /** GitHub refuses every cancel (HTTP 500). */
@@ -154,7 +162,22 @@ class FakeGitHub {
       this.runs.push({ id: 900 + n, event: 'pull_request', path: '.github/workflows/ci.yml', status: 'queued', head_sha: head, created_at: at(0), pull_requests: [] });
       return ok({ message: 'Updating pull request branch.' });
     }
-    if ((m = /pulls\/(\d+)$/.exec(url))) return ok({ head: this.heads.get(Number(m[1])) ?? '', state: 'open' });
+    if ((m = /pulls\/(\d+)\/files/.exec(url))) {
+      const files = this.prFiles.get(Number(m[1])) ?? [];
+      return ok(files.map((filename) => ({ filename })));
+    }
+    if ((m = /pulls\/(\d+)$/.exec(url))) {
+      const n = Number(m[1]);
+      const sha = this.heads.get(n) ?? '';
+      if (args.includes('--jq')) return ok({ head: sha, state: 'open' });
+      this.mergeableReads.push(n);
+      const mg = this.mergeable.has(n) ? this.mergeable.get(n)! : true;
+      return ok({ state: 'open', mergeable: mg, mergeable_state: mg === false ? 'dirty' : 'clean', head: { sha } });
+    }
+    if (/commits\/(main|master)$/.test(url)) {
+      if (!this.trunkSha) return { code: 1, stdout: '', stderr: 'HTTP 404' };
+      return ok({ sha: this.trunkSha });
+    }
     if ((m = /compare\/main\.\.\.(.+)$/.exec(url))) return ok({ behind_by: this.behind.get(m[1]) ?? 0 });
     if (/orgs\/Final-Factory\/actions\/runner-groups/.test(url)) {
       if (!this.restricted) return { code: 1, stdout: '', stderr: 'gh: Resource not accessible by personal access token (HTTP 403)' };
@@ -183,7 +206,7 @@ class FakeGitHub {
   }
 }
 
-async function setup(t: { after: (fn: () => void | Promise<void>) => void }, repo = repoCi(FFU)!, floor = 0) {
+async function setup(t: { after: (fn: () => void | Promise<void>) => void }, repo = repoCi(FFU)!, floor = 0, conflictsMode?: () => unknown) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w9702-'));
   const cfg = {
     dataDir: dir, sandboxRoot: dir, standingRoot: path.join(dir, '_agents'),
@@ -228,7 +251,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, rep
     if (r.status === 'completed') return { done: true, ...(r.conclusion === 'success' ? { green: true as const } : { failed: 'ci: failure' }), text: `CI on ${ref} finished: ${r.conclusion}`, head };
     return { done: false, text: `1 of 1 workflow runs on ${ref} still ${r.status}`, head };
   };
-  let queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners, floor });
+  let queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners, floor, ...(conflictsMode ? { conflictsMode } : {}) });
   let ticking = true;
   const watch = new BlockerWatch({
     store, orchestrators: o, now: () => now,
@@ -655,4 +678,147 @@ test('w10624: a refused cancel is tried again and dropped once its run starts; a
   await s.run(5, 5);
   assert.deepEqual(s.gh.reran, []);
   assert.deepEqual(queueState(s)?.entries, []);
+});
+
+test('w10750: ciQueueConflictsMode defaults to on and accepts off, early, on', () => {
+  assert.equal(ciQueueConflictsMode(undefined), 'on');
+  assert.equal(ciQueueConflictsMode('bogus'), 'on');
+  assert.equal(ciQueueConflictsMode('off'), 'off');
+  assert.equal(ciQueueConflictsMode('early'), 'early');
+  assert.equal(ciQueueConflictsMode('on'), 'on');
+});
+
+test('w10750 plan (B1): avoids admitting file-overlapping PRs concurrently within a tier, with anti-starvation and priority/frantic preserved', () => {
+  const inFlight = new Set(['crates/ffu-client/src/place.rs']);
+  const c1 = cand(`${FFU}#1`, 'normal', 0, { queued: false, files: ['crates/ffu-client/src/place.rs'] });
+  const c2 = cand(`${FFU}#2`, 'normal', 5, { queued: false, files: ['crates/ffu-ui/src/hud.rs'] });
+  const c3 = cand(`${FFU}#3`, 'low', -50, { queued: false, files: ['crates/ffu-sim/src/world.rs'] });
+  // Normal #1 overlaps in-flight place.rs; normal #2 (same tier) does not -> #2 admitted, #1 passed over.
+  let p = queuePlan({ cands: [c1, c2, c3], idle: 0, otherQueued: 0, pending: 0, jobs: 1, floor: 1, conflictAware: true, inFlightFiles: inFlight });
+  assert.deepEqual(p.admit.map((c) => c.ref), [`${FFU}#2`]);
+  assert.deepEqual(p.passedOver?.map((c) => c.ref), [`${FFU}#1`]);
+
+  // Anti-starvation: once #1 has reached CONFLICT_PASSOVER_MAX, it is admitted even though it overlaps.
+  const c1Starved = { ...c1, passovers: CONFLICT_PASSOVER_MAX };
+  p = queuePlan({ cands: [c1Starved, c2], idle: 0, otherQueued: 0, pending: 0, jobs: 1, floor: 1, conflictAware: true, inFlightFiles: inFlight });
+  assert.deepEqual(p.admit.map((c) => c.ref), [`${FFU}#1`]);
+  assert.equal(p.passedOver, undefined);
+
+  // Never crosses priority tiers: urgent #10 overlapping place.rs is NOT passed over for normal #2.
+  const u10 = cand(`${FFU}#10`, 'urgent', 10, { queued: false, files: ['crates/ffu-client/src/place.rs'] });
+  p = queuePlan({ cands: [u10, c2], idle: 0, otherQueued: 0, pending: 0, jobs: 1, floor: 1, conflictAware: true, inFlightFiles: inFlight });
+  assert.deepEqual(p.admit.map((c) => c.ref), [`${FFU}#10`]);
+  assert.equal(p.passedOver, undefined);
+
+  // Never leaves a runner idle: if all PRs in the tier overlap, the oldest is still admitted.
+  const c4 = cand(`${FFU}#4`, 'normal', 3, { queued: false, files: ['crates/ffu-client/src/place.rs'] });
+  p = queuePlan({ cands: [c1, c4], idle: 0, otherQueued: 0, pending: 0, jobs: 1, floor: 1, conflictAware: true, inFlightFiles: inFlight });
+  assert.deepEqual(p.admit.map((c) => c.ref), [`${FFU}#1`]);
+  assert.equal(p.passedOver, undefined);
+
+  // Two slots: picking #1 (place.rs) adds place.rs to active files, so slot 2 skips #4 (place.rs) and picks #2 (hud.rs).
+  p = queuePlan({ cands: [c1, c4, c2], idle: 1, otherQueued: 0, pending: 0, jobs: 1, floor: 2, conflictAware: true, inFlightFiles: new Set() });
+  assert.deepEqual(p.admit.map((c) => c.ref), [`${FFU}#1`, `${FFU}#2`]);
+  assert.deepEqual(p.passedOver?.map((c) => c.ref), [`${FFU}#4`]);
+});
+
+test('w10750 watch (a): early conflict detection wakes held PR while keeping queue place, retries mergeable=null, enforces cap & cooldown, and respects off switch', async (t) => {
+  let mode: 'off' | 'early' | 'on' = 'on';
+  const s = await setup(t, repoCi(FFU)!, 0, () => mode);
+  s.gh.pool(0, 1);
+  s.gh.trunkSha = 'main1111111111';
+  // w1 and w2 stay in queue (room=1 + 1 extra); w3 is held back.
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -30);
+  s.waiter('w3', 103, 'ccc3333', 'normal', -20);
+  s.gh.heads.set(103, 'ccc3333');
+  s.gh.gate(11, 'aaa1111');
+  s.gh.gate(12, 'bbb2222');
+  s.gh.gate(13, 'ccc3333');
+  // First look holds back #103, and checks mergeability: null (GitHub still computing) -> no wake, not marked checked.
+  s.gh.mergeable.set(103, null);
+  await s.run(1, 1);
+  assert.deepEqual(s.gh.cancelled, [13]);
+  assert.equal(s.wakes.length, 0);
+  assert.equal(queueState(s)?.entries[0]?.checkedTrunk, undefined);
+
+  // Next look: GitHub reports mergeable=false -> worker woken early while keeping its original queue age!
+  s.gh.mergeable.set(103, false);
+  await s.run(2, 2);
+  assert.equal(s.wakes.length, 1);
+  assert.match(s.wakes[0].note, /caught early, before admission/);
+  assert.equal(queueState(s)?.counts?.earlyConflicts, 1);
+  assert.equal(queueState(s)?.entries[0]?.earlyWakes, 1);
+  assert.equal(queueState(s)?.entries[0]?.since, at(-20 * MIN), 'keeps original queue place');
+
+  // Worker resolves & pushes new head, gets held back again; main moves 5 min later (within 30m cooldown) -> NOT woken early.
+  s.waiter('w3', 103, 'ccc4444', 'normal', 5);
+  s.gh.heads.set(103, 'ccc4444');
+  s.gh.gate(14, 'ccc4444');
+  s.gh.trunkSha = 'main2222222222';
+  s.gh.mergeable.set(103, false);
+  await s.run(6, 6);
+  assert.equal(s.wakes.length, 1, 'rate-limited by EARLY_CONFLICT_COOLDOWN_MS');
+
+  // Past cooldown (35 min later): 2nd early wake fires (hits EARLY_CONFLICT_MAX_WAKES = 2).
+  await s.run(6 + Math.ceil(EARLY_CONFLICT_COOLDOWN_MS / MIN) + 1, 6 + Math.ceil(EARLY_CONFLICT_COOLDOWN_MS / MIN) + 1);
+  assert.equal(s.wakes.length, 2);
+  assert.equal(queueState(s)?.counts?.earlyConflicts, 2);
+
+  // Worker pushes 3rd head; even after cooldown + trunk move, capped at EARLY_CONFLICT_MAX_WAKES (no 3rd early wake).
+  const t3 = 6 + Math.ceil(EARLY_CONFLICT_COOLDOWN_MS / MIN) + 5;
+  s.waiter('w3', 103, 'ccc5555', 'normal', t3);
+  s.gh.heads.set(103, 'ccc5555');
+  s.gh.gate(15, 'ccc5555');
+  s.gh.trunkSha = 'main3333333333';
+  s.gh.mergeable.set(103, false);
+  await s.run(t3 + 1, t3 + 1);
+  const t4 = t3 + Math.ceil(EARLY_CONFLICT_COOLDOWN_MS / MIN) + 5;
+  await s.run(t4, t4);
+  assert.equal(s.wakes.length, 2, `capped at EARLY_CONFLICT_MAX_WAKES=${EARLY_CONFLICT_MAX_WAKES}`);
+
+  // Instant-off switch: with mode='off', no mergeable reads happen even for a fresh held PR.
+  mode = 'off';
+  const readsBefore = s.gh.mergeableReads.length;
+  s.waiter('w4', 104, 'ddd4444', 'normal', t4 + 1);
+  s.gh.heads.set(104, 'ddd4444');
+  s.gh.gate(16, 'ddd4444');
+  s.gh.mergeable.set(104, false);
+  s.gh.trunkSha = 'main4444444444';
+  await s.run(t4 + 2, t4 + 2);
+  assert.equal(s.gh.mergeableReads.length, readsBefore, 'off switch disables early conflict reads at once');
+  assert.equal(s.wakes.length, 2);
+});
+
+test('w10750 watch (b): skips held PR overlapping an in-flight gate run and records passover; mode=early disables reordering', async (t) => {
+  let mode: 'off' | 'early' | 'on' = 'on';
+  const s = await setup(t, repoCi(FFU)!, 0, () => mode);
+  s.gh.pool(0, 1);
+  // #100 is already in_progress touching place.rs.
+  s.gh.gate(10, 'inprog0', 'in_progress', { pull_requests: [{ number: 100 }] });
+  s.gh.prFiles.set(100, ['crates/ffu-client/src/place.rs']);
+  // #101 (held, overlaps place.rs) and #102 (held, disjoint hud.rs), plus #99 queued in room.
+  s.waiter('w0', 99, 'qqq0000', 'urgent', -50);
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -30);
+  s.gh.prFiles.set(101, ['crates/ffu-client/src/place.rs']);
+  s.gh.prFiles.set(102, ['crates/ffu-ui/src/hud.rs']);
+  s.gh.gate(9, 'qqq0000');
+  s.gh.gate(11, 'aaa1111');
+  s.gh.gate(12, 'bbb2222');
+  await s.run(1, 1);
+  assert.deepEqual(s.gh.cancelled, [12]);
+  // Put #101 into held-back state as well, then remove #99 so room=1 admits 1 of {#101, #102}.
+  s.gh.runs.find((r) => r.id === 11)!.status = 'completed';
+  s.gh.runs.find((r) => r.id === 11)!.conclusion = 'cancelled';
+  const qst = queueState(s)!;
+  qst.entries.push({ ref: `${FFU}#101`, head: 'aaa1111', run: 11, since: at(-40 * MIN), why: 'queue' });
+  s.store.putSettings({ ciQueue: { 'final-factory/ffu': qst } });
+  s.gh.runs = s.gh.runs.filter((r) => r.id !== 9);
+  s.store.work.delete('w0');
+  await s.run(2, 2);
+  // #102 (disjoint) is admitted instead of #101 (overlaps in-flight #100), and #101 records passovers=1!
+  assert.deepEqual(s.gh.reran, [12]);
+  assert.equal(queueState(s)?.entries.find((e) => e.ref === `${FFU}#101`)?.passovers, 1);
+  assert.equal(queueState(s)?.counts?.conflictPassovers, 1);
 });

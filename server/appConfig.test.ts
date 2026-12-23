@@ -690,6 +690,19 @@ test('app config (w6993): lightSweepLeft is "off", "warn" or "on", owner-only, l
   assert.equal(cfg.lightSweepLeft, undefined);
 });
 
+test('app config (w10750): ciQueueConflicts is "off", "early" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciQueueConflicts'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciQueueConflicts'));
+  assert.throws(() => normalizeSetting('ciQueueConflicts', 'yes'), /"early"/);
+  setAppConfig(file, cfg, 'ciQueueConflicts', 'early');
+  assert.equal(cfg.ciQueueConflicts, 'early');
+  setAppConfig(file, cfg, 'ciQueueConflicts', 'off');
+  assert.equal(cfg.ciQueueConflicts, 'off');
+  setAppConfig(file, cfg, 'ciQueueConflicts', null);
+  assert.equal(cfg.ciQueueConflicts, undefined);
+});
+
 test('app config (w7100): checkoutPin is settable by an admin (not owner-only, so the way back needs no owner), validated; null puts back the built-in default', (t) => {
   const { file, cfg } = setup(t);
   assert.ok(SETTABLE_KEYS.includes('checkoutPin'));
