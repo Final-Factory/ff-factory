@@ -321,6 +321,12 @@ export interface CellInternalDeps {
   routeReply?: (body: unknown) => { status: number; body: unknown };
   /** w9232: POST /internal/person-asks, read-only open/recent ask_person cards and timers for a person in this cell. */
   personAsks?: (body: unknown) => { status: number; body: unknown };
+  /**
+   * w10694 (shared/masterMessage.ts): POST /internal/master-outbox, outbound messages from a person's project
+   * orchestrator here to their All projects (master) orchestrator at the hub; POST /internal/master-reply, its reply back.
+   */
+  masterOutbox?: (body: unknown) => unknown;
+  masterReply?: (body: unknown) => { status: number; body: unknown };
 }
 
 /**
@@ -383,6 +389,13 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   }
   if (pathname === '/internal/person-asks' && req.method === 'POST' && d.personAsks) {
     const r = d.personAsks(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/master-outbox' && req.method === 'POST' && d.masterOutbox) {
+    return d.send(res, 200, d.masterOutbox(await d.readJson(req)));
+  }
+  if (pathname === '/internal/master-reply' && req.method === 'POST' && d.masterReply) {
+    const r = d.masterReply(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {

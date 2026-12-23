@@ -165,9 +165,11 @@ import type { OnYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
 import { checkRouteBody, routeLine, routeReplyTo } from '../shared/projectRoute.ts';
+import { checkMasterReplyBody, masterReplyTo } from '../shared/masterMessage.ts';
 import { accessView } from '../shared/portalAccess.ts';
 import { ProjectAsks } from './projectAsk.ts';
 import { ProjectRoutes } from './projectRoute.ts';
+import { MasterInbox, MasterOutbox } from './masterMessage.ts';
 import { REFUSED_HEADER, type ToDaemon } from './machineProtocol.ts';
 import { checkCellLogins, importCellLogins, loginImportLine, type LoginImport } from './cellLogins.ts';
 import { MAX_DICTATION_SECONDS, MAX_TTS_CHARS, buildVoicePrompt, wavSeconds, type LiveStats, type SpeakRequest, type TranscribeRequest, type VocabularySource } from '../shared/voice.ts';
@@ -1234,6 +1236,22 @@ notifier.mayHear = (u) => !!auth.userInfo(u);
  */
 const noticeLog = cfg.cellMode ? new NoticeLog() : undefined;
 if (noticeLog) notifier.fired = (n, users) => noticeLog.add(n, users);
+/**
+ * w10694 (shared/masterMessage.ts): cell-side outbox for project-orchestrator -> master-orchestrator direct messaging.
+ * Polled by the hub every 5 s via POST /internal/master-outbox; replies return via POST /internal/master-reply.
+ */
+const masterOutbox = cfg.cellMode
+  ? new MasterOutbox({
+      send: (session, text) => {
+        try {
+          sessions.send(session, text, 'system');
+        } catch (e) {
+          console.warn(`w10694: could not hand a master reply to ${session}: ${(e as Error).message}`);
+        }
+      },
+      log: (line) => console.log(line),
+    })
+  : undefined;
 
 /** onYou's inputs for everyone here, kept a few seconds (server/forMePoll.ts): workLive reads every request. */
 const waiting = new WaitingRead(() => {
@@ -3907,6 +3925,13 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           const snap = agents.orchestrators.personAsksFor(me.userId);
           return { status: 200, body: { snapshot: snap ?? null } };
         },
+        // w10694 (shared/masterMessage.ts): project-orchestrator -> master-orchestrator outbox & reply delivery.
+        masterOutbox: (body) => masterOutbox?.answer(body) ?? { boot: 'none', seq: 0, messages: [] },
+        masterReply: (body) => {
+          const b = checkMasterReplyBody(body);
+          if (typeof b === 'string') return { status: 400, body: { error: b } };
+          return masterOutbox ? masterOutbox.receiveReply(b) : { status: 404, body: { error: 'master outbox not active' } };
+        },
         census: (body) => {
           const c = checkCensus(body);
           if (typeof c === 'string') return { status: 400, body: { error: c } };
@@ -4258,6 +4283,8 @@ if (cellProxy) {
   setTimeout(() => void cellProxy.pushAll(true), 2000).unref();
   // S2c (§4.9): each cell's notices reach the phones within a few seconds.
   setInterval(() => void cellProxy.pollNotices(), 5_000).unref();
+  // w10694: each cell's outbound project-to-master orchestrator messages reach the hub within a few seconds.
+  setInterval(() => void cellProxy.pollMasterOutbox(), 5_000).unref();
 }
 /** One log line per page socket opening and closing, and each person's drops for /api/health (w4723, server/pageSockets.ts). */
 const pageSockets = new PageSockets<WebSocket>();
@@ -5011,6 +5038,45 @@ if (cellProxy) {
     log: (line) => console.log(line),
   });
   agents.routeToProject = (a) => routes.route(a);
+  // w10694: project-orchestrator -> master-orchestrator direct messaging (hub side: cell poll + local built-in hub).
+  const masterInbox = new MasterInbox({
+    tabs: (u) => projects.tabsFor(auth, u),
+    holdsPortal: (u) => agents.orchestrators.holdsPortal(u),
+    displayName: (u) => auth.userInfo(u)?.displayName,
+    sendToMaster: (username, text) => {
+      const me = auth.userInfo(username);
+      if (!me) throw new Error('unknown user');
+      const master = agents.orchestrators.personalFor(me, true);
+      sessions.send(master.info.id, text, 'system');
+      return master.info.id;
+    },
+    readMasterReply: (masterSession, id) => masterReplyTo(store.readTranscript(masterSession, CHAT_TAIL), id),
+    callCell: async (project, p, body) => {
+      const cell = projects.cellOf(project);
+      return cell ? proxy.call(cell, 'POST', p, body, true) : { status: 0, body: 'no cell' };
+    },
+    sendLocal: (session, text) => {
+      try {
+        sessions.send(session, text, 'system');
+      } catch (e) {
+        console.warn(`w10694: could not hand a local master reply to ${session}: ${(e as Error).message}`);
+      }
+    },
+    log: (line) => console.log(line),
+  });
+  proxy.onMasterMessage = (cellId, projectName, msg) => masterInbox.receiveFromCell(cellId, projectName, msg);
+  agents.messageMaster = (a) =>
+    masterInbox.sendLocalToMaster({
+      projectId: HUB_PROJECT,
+      projectName: projectOf(cfg).name,
+      username: a.username,
+      displayName: a.displayName,
+      senderSession: a.senderSession,
+      message: a.message,
+      personWords: a.personWords,
+      humanTurn: a.humanTurn,
+    });
+  agents.orchestrators.onPersonWrote = (sid) => masterInbox.personWroteLocal(sid);
   // w9232: fetch open/recent ask_person cards and timers for a person from their remote project cells (best-effort).
   agents.orchestrators.remotePersonAsks = async (userId) => {
     const tabs = projects.tabsFor(auth, userId).filter((t) => t.id !== HUB_PROJECT);
@@ -5033,6 +5099,10 @@ if (cellProxy) {
     );
     return results.filter((x): x is NonNullable<typeof x> => !!x) as import('../shared/crossChatAsk.ts').CrossChatSnapshot[];
   };
+}
+if (masterOutbox) {
+  agents.messageMaster = (a) => masterOutbox.enqueue(a);
+  agents.orchestrators.onPersonWrote = (sid) => masterOutbox.personWrote(sid);
 }
 // w7474: ownerDeviceApproval set to "enforce" (set_app_config) ends the owner sessions enforce would not have let in.
 agents.ownerDeviceEnforced = () => auth.endUnapprovedOwnerSessions('set_app_config');
