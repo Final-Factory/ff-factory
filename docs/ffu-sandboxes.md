@@ -602,6 +602,8 @@ Otherwise:
   list of waiting workers not here yet, a link on the way to the folder.
   Once a target is renamed for its delete, all of that is asked a last time: a slot taken, or a program started, in that moment
   gets the folder back under its name (`putBackIfUsed`, server/cleanup.ts), with nothing in it deleted.
+  This holds for the floor step only: under the critical disk line, and by the 7-day idle rule, a released slot's target goes
+  whoever used it last.
 
 daemon.json `ffuFloorMode`: `on` (the default), `warn` (the last step only logs `ffu floor (w10337): … warn-only, would remove
 …`; the line, the asked passes and the 2 min re-check run), or `off` (neither). `warn` and `off` are the way back, at the next
