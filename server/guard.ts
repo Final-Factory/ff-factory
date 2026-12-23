@@ -13,7 +13,7 @@ import { headBranch, isUrgentBranch } from './releaseHandBack.ts';
 import fs from 'node:fs';
 import { checkMainCloneShell, flatten, normPath, pathSpellings, spellingsRegex, type MainCloneGrant } from './mainCloneGuard.ts';
 import { checkTiming } from './timingGuard.ts';
-import { checkWorkBarsLaunch } from './workBarsGuard.ts';
+import { checkWorkBarsLaunch, shellCommandOf } from './workBarsGuard.ts';
 import type { BenchRefusalMark } from '../machine/benchLock.ts';
 import type { WorkBars } from '../shared/workSettings.ts';
 import { checkGameRepoClone } from './cloneGuard.ts';
@@ -375,6 +375,13 @@ export function sandboxGuard(opts: {
       const cmd = String(args.command ?? '');
       const monitorReason = await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ownerOnly: opts.ownerOnlyRepos });
       if (monitorReason) return deny(monitorReason);
+    }
+    // w10789: every tool that runs a shell command meets the machine's work bars, whichever provider's it is (the Monitor
+    // tool, Codex's shell). Bash and PowerShell meet them below, after the other shell rules.
+    const otherShell = tool === 'Bash' || tool === 'PowerShell' ? undefined : shellCommandOf(tool, args);
+    if (otherShell && (opts.workBars || opts.benchRefusal)) {
+      const barred = checkWorkBarsLaunch(otherShell, { cwd: input.cwd || opts.sandboxPath, env: opts.env, workBars: opts.workBars, benchRefusal: opts.benchRefusal, ownHold: opts.timingHold });
+      if (barred) return deny(barred);
     }
     if (tool === 'Bash' || tool === 'PowerShell') {
       const cmd = String(args.command ?? '');

@@ -2428,6 +2428,10 @@ visible to you"). Each computer has three settings, each on or off:
   a CPU hog, other than to rule one out ("avoid load tests", "no stress tests") (`loadWorkOf`). Ordinary builds and tests
   still go there, and so do timed runs: a timed run times one game player, which is GPU work (noGpuWork), not a load test,
   so BEAST keeps its timed runs.
+  On the computer itself the worker's shell guard (`server/workBarsGuard.ts`, w9771, w10789) refuses a game or FFU client
+  launched uncapped or for frame timing (`--vsync off`, `--frame-cap off`, `--seconds N`), `cargo bench` and load tools,
+  for every provider's shell tool and through scripts, PowerShell variables and Start-Process. Tests:
+  `server/w10789StartProcessGuard.test.ts`.
 
 Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a
 deploy): LothLaptop has noLoadTests and noGpuWork on (its integrated GPU; it overheated under load, w8413), BEAST has
