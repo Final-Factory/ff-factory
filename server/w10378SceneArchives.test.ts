@@ -39,9 +39,9 @@ function world(t: { after: (fn: () => void) => void }) {
   };
   const guard: CleanupGuard = { home, keep: [sandboxes], inUse: [] };
   // Only the sandbox Library rules: the others look at this computer's real temp folders.
-  const plan = (sceneArchives?: 'off' | 'warn' | 'on', low = true) => {
+  const plan = (sceneArchives?: 'off' | 'warn' | 'on', low = true, cmds?: string[]) => {
     const rules = cleanupRules({ platform: 'linux', home, tmp: path.join(root, 'tmp'), cacheRoots: [sandboxes], ...(sceneArchives ? { sceneArchives } : {}) }, DEFAULT_CLEANUP).filter((r) => r.id.startsWith('sandbox-lib-'));
-    return planCleanup({ rules, guard, low, now });
+    return planCleanup({ rules, guard, low, now, ...(cmds ? { staleLock: { mode: 'warn' as const, cmds: async () => cmds, log: () => undefined } } : {}) });
   };
   const pass = async (mode?: 'off' | 'warn' | 'on') =>
     cleanupPass({ opts: { stale: false, dryRun: false }, guard, mode: 'on', regular: () => plan(mode), stale: async () => ({ items: [], listed: [] }), root });
@@ -161,4 +161,33 @@ test('w10378: the setting is warn unless the portal says otherwise', () => {
   assert.equal(staleOutputSettings({ sceneArchives: 'yes' }).sceneArchives, 'warn');
   assert.equal(staleOutputSettings({ sceneArchives: 'on' }).sceneArchives, 'on');
   assert.equal(staleOutputSettings({ sceneArchives: 'off' }).sceneArchives, 'off');
+});
+
+test('w10378: a lock a dead editor left keeps no archive; a live editor, a fresh Temp or unread processes do, in the plan and right before a removal', async (t) => {
+  const w = world(t);
+  const s = w.sandbox('slot1', { [HEX('a')]: 90, [HEX('b')]: 2 }, RECORD(HEX('b')));
+  const temp = path.join(s.project, 'Temp');
+  const lock = path.join(temp, 'UnityLockfile');
+  fs.mkdirSync(temp);
+  fs.writeFileSync(lock, '');
+  const quiet = (days: number) => [lock, temp].forEach((p) => w.age(p, days));
+  quiet(2);
+  const none = ['/bin/zsh -l', '/opt/unity/Editor/Unity -projectPath /srv/other'];
+  const live = [...none, `/opt/unity/Editor/Unity -batchmode -projectPath ${s.project}`];
+  const now = (cmds?: () => Promise<string[] | undefined>) => sceneArchiveBusyNow(async () => true, cmds);
+  assert.deepEqual(await w.plan('on'), [], 'without the processes the file alone counts');
+  assert.deepEqual(await w.plan('on', true, live), []);
+  const items = await w.plan('on', true, none);
+  assert.deepEqual(names(items), [HEX('a')]);
+  assert.deepEqual((await w.plan('warn', true, none)).map((i) => i.warnOnly), [true], 'warn still only lists it');
+  assert.match((await now()(items[0])) ?? '', /open/);
+  assert.match((await now(async () => live)(items[0])) ?? '', /open .*names the project/);
+  assert.match((await now(async () => undefined)(items[0])) ?? '', /could not be read/);
+  assert.match((await now(async () => Promise.reject(new Error('no ps')))(items[0])) ?? '', /could not be read/);
+  quiet(0.5);
+  assert.deepEqual(await w.plan('on', true, none), []);
+  assert.match((await now(async () => none)(items[0])) ?? '', /written/);
+  quiet(2);
+  const r = await runCleanup(items, w.guard, now(async () => none));
+  assert.deepEqual([names(r.removed), s.left()], [[HEX('a')], [HEX('b')]]);
 });

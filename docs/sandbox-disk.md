@@ -404,7 +404,24 @@ archive's age is no sign: its time is when that content was first cached, so the
 
 The six change in any repeat build: `boot.config` holds a new `build-guid`, and the main binary, `globalgamemanagers`,
 `resources.assets`, the scene's `.entities` file and the code signature differ too. The scene archive itself is identical in all
-four. m5 takes no timed work, so these builds say nothing about time; w10396 times the same legs on another computer.
+four. m5 takes no timed work, so these builds say nothing about time.
+
+**Time** (w10396, measured 2026-12-23 on lothdesktop, Windows player of the same commit, repeat builds one after the other under
+one exclusive bench ticket): removing the old archives did not make a repeat build slower.
+
+| Build | Archives before it | Total | Average load |
+|---|---|---|---|
+| base1 | 13 (1,611 MB) | 166.5 s | 46% |
+| trim | 1: 12 unnamed ones (1,486 MB) moved out | 129.1 s | 31% |
+| base2 | 1 | 126.2 s | 26% |
+| whole | 0: the whole folder moved out | 123.5 s | 23% |
+| base3 | 1 | 122.7 s | 21% |
+
+base1 ran first, under the highest load, and is the only leg with the old archives there, so its longer time is no proof that
+they slow a build. All five players have the same 524 files; the three that differ between base1 and trim (`boot.config`,
+`globalgamemanagers`, `resources.assets`) also differ between base2 and base3, where nothing changed. In "whole" the archive most
+likely came back out of `BuildCache`, which holds an identical copy (inferred). Not timed: a build of another commit that needs
+a removed archive again; only 3 of the 13 had a same-size file in `BuildCache`, and any other would be packed again.
 Not measured: a build after both the archives and `BuildCache` were gone (the source says it packs them again, as a cold build does).
 
 **The rule** is `sandbox-lib-scene-archives` (`docs/self-recovery.md`, "Backstop"), warn-first. Clearing the folder whole gains one
