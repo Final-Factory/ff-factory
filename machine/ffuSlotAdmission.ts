@@ -10,7 +10,8 @@
  * (pendingGB), less the machine's warning line. When it does not fit, under mode "on" the daemon's ffu first clean-up step
  * (the released slots' targets, w6044/w8603) is asked first, and if it still does not fit the take answers as "no free slot"
  * does (exit 4, with the GB numbers), so `ffu-slot take --wait` queues it. A warm slot on the worker's own branch is never
- * refused, and a slot the worker already holds is never checked. Mode "warn" (the default) refuses nothing: it writes one
+ * refused, and a slot the worker already holds is never checked. Mode "on" is the default (w10363, lothsahn: "make it wait on every computer").
+ * Mode "warn" refuses nothing: it writes one
  * line per hand-over in `ffu-sandboxes/take-sweep.log` ("would wait: needs N GB, M GB free"), and says the would-wait ones to
  * the taker. daemon.json `ffuTakeAdmissionMode`, `ops_worker machine_update ffu_take_admission`; docs/ffu-sandboxes.md.
  *
@@ -69,8 +70,8 @@ export const admissionModeText = (v: unknown): AdmissionMode => {
   const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
   return s === 'on' || s === 'off' ? s : 'warn';
 };
-/** daemon.json `ffuTakeAdmissionMode`: on, warn or off; anything else (unset included) is warn. */
-export const admissionModeOf = (cfg: { ffuTakeAdmissionMode?: unknown }): AdmissionMode => admissionModeText(cfg.ffuTakeAdmissionMode);
+/** daemon.json `ffuTakeAdmissionMode`: on, warn or off; unset is on (w10363), and a value it does not know is warn, which refuses nothing. */
+export const admissionModeOf = (cfg: { ffuTakeAdmissionMode?: unknown }): AdmissionMode => cfg.ffuTakeAdmissionMode === undefined ? 'on' : admissionModeText(cfg.ffuTakeAdmissionMode);
 /**
  * The file the daemon writes at start with the mode daemon.json gives. An agent's environment is fixed when its host starts
  * and hosts outlive a daemon restart, so every take reads this first (as ffu-take-sweep.json, w8544): a flip back to warn or

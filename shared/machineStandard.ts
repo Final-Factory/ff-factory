@@ -87,7 +87,8 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   deadSlotCacheMode: '"on"',
   // w10379: unset reads warn (machine/slotCaches.ts idleSlotCacheFloorMode).
   idleSlotCacheFloorMode: '"warn"',
-  ffuTakeAdmissionMode: '"warn"',
+  // w10363: unset reads on (machine/ffuSlotAdmission.ts admissionModeOf).
+  ffuTakeAdmissionMode: '"on"',
   runnerTargetMode: '"on"',
   deadLeftoversMode: '"on"',
   // w10356: unset reads on (runnerFirstSettings, server/installLeftovers.ts).
@@ -302,6 +303,8 @@ export const HEAL: Readonly<Record<string, Heal>> = {
   ffuFirstSweepMode: { to: 'on', from: [undefined, 'off', 'warn'] },
   deadSlotCacheMode: { to: 'on', from: [undefined, 'off', 'warn'] },
   runnerTargetMode: { to: 'on', from: [undefined, 'off', 'warn'] },
+  // w10363 (lothsahn, 2026-12-23: "Yes, make it wait on every computer, as the m3 already does."). The way back: --ffu-take-admission warn.
+  ffuTakeAdmissionMode: { to: 'on', from: [undefined, 'off', 'warn'] },
 };
 
 /**
@@ -357,6 +360,20 @@ export function keptOf(daemon: Record<string, unknown>): string[] {
   return Array.isArray(v) ? [...new Set(v.filter((k): k is string => typeof k === 'string' && (k in HEAL || k === 'machineConfig')))].sort() : [];
 }
 
+/** The healed switches whose update flag has another name than their daemon.json key. */
+const HEAL_FLAG_NAMES: Readonly<Record<string, string>> = {
+  ffuTakeSweepMode: 'ffuTakeSweep',
+  ffuFirstSweepMode: 'ffuFirstSweep',
+  deadSlotCacheMode: 'deadSlotCache',
+  runnerTargetMode: 'runnerTargetCap',
+  ffuTakeAdmissionMode: 'ffuTakeAdmission',
+};
+
+/** What this run's own flags set a healed switch to, or undefined when they leave it alone. */
+export function healFlag(flags: object, key: string): unknown {
+  return (flags as Record<string, unknown>)[HEAL_FLAG_NAMES[key] ?? key];
+}
+
 /**
  * The keep list after this run's own flags (w7780 review F1: a switch turned off by its own flag stays off). A flag that sets
  * a healed switch to anything but its standard keeps it there; a flag that sets the standard gives it back to the heal.
@@ -365,8 +382,9 @@ export function keptOf(daemon: Record<string, unknown>): string[] {
 export function healKeep(daemon: Record<string, unknown>, flags: Record<string, unknown>): string[] {
   const keep = new Set(keptOf(daemon));
   for (const [k, h] of Object.entries(HEAL)) {
-    if (flags[k] === undefined) continue;
-    if (flags[k] === h.to) keep.delete(k);
+    const given = healFlag(flags, k);
+    if (given === undefined) continue;
+    if (given === h.to) keep.delete(k);
     else keep.add(k);
   }
   if (flags.machineConfig === 'warn') keep.add('machineConfig');
