@@ -18,10 +18,30 @@ This single cheap query returns:
 - **Recent trend markers** and (when `includeRetired: true`) retained history of retired metrics.
 
 Companion queries on `test_history`:
-- `{ "query": "ci_breaks", "repo": "ffu", "days": 7 }` — distinct main-line break incidents classified into w10154's 4 classes (`gate did not run the test`, `clash with a newer merge`, `infrastructure`, `flaky`), with culprit PR, failing test/step, break->detect->fix time, red hours, and runner-hours.
+- `{ "query": "ci_breaks", "repo": "ffu", "days": 7 }` — distinct main-line break incidents classified into w10154's 4 classes (`gate did not run the test`, `clash with a newer merge`, `infrastructure`, `flaky`), with culprit PR, failing test/step, break->detect->fix time, red hours, and runner-hours ([how a break is counted](#how-a-main-break-is-counted-and-whose-it-is-w10304)).
 - `{ "query": "ci_mark", "repo": "ffu", "comparePr": 3006, "reason": "w10154 fast recheck gate" }` — marks a merged change on the trend so its before/after impact can be checked in one click on the portal page or via `ci_scoreboard`.
 - `{ "query": "ci_markers", "repo": "ffu" }` — lists saved trend markers.
 - `{ "query": "sql", "sql": "SELECT ..." }` — ad-hoc read-only SQL over `ci_runs`, `ci_jobs`, `ci_steps`, `ci_prs`, `ci_markers`, `ci_metric_history` alongside `runs`, `failures`, `tests`, and `main_verdicts`.
+
+## How a main break is counted and whose it is (w10304)
+
+`server/mainBreaks.ts` derives the breaks from the recorded main batches, each workflow on its own (ffu's hash check goes
+green on every merge while the full batch stays red):
+
+- **One break** is a test that goes red and stays red until a batch runs it green, however many batches that takes. It
+  belongs to the first red batch. A red batch without the test ends the break only if it ran as many test legs of that size
+  as the batch that failed; one cut short does not. Tests that go red in the same batch are one break unless a fix blames
+  different pull requests for them.
+- **Whose it is**, first that applies: the pull request a merged fix or revert of that test names as the cause (its title,
+  first lines, or under a "Cause" heading; of two that clash, the last merged; `ci_prs.blames`); the one pull request new in
+  the first red batch that a fix merged meanwhile blames; the culprit job's verdict on the first red commit; the pull request
+  that commit merged. So a row can change once the fix merges. Write "since #N" or a `## Cause` naming it in a fix.
+- **A compile error on main is a clash with a newer merge.** The collector reads the failed jobs' logs of each red main run
+  of the last 14 days once (`ci_runs.compile_error`: null = not read yet, empty = none) and the row shows the error.
+- A batch red for two breaks splits its runner-hours between them, and main's red hours count an overlap once. A break that
+  began before the window (up to 3 days) is listed as "before the window" and not counted in the scoreboard's breaks.
+
+The rules only change these reports: the gate's test choice, every threshold and the culprit job's reverts are as before.
 
 ## Where metrics are defined (add or retire in one place)
 

@@ -393,7 +393,7 @@ CREATE TABLE IF NOT EXISTS ci_runs(
   repo TEXT NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL, workflow TEXT NOT NULL, name TEXT,
   event TEXT NOT NULL, reason TEXT NOT NULL, branch TEXT, sha TEXT, pr INTEGER, request TEXT,
   status TEXT NOT NULL, conclusion TEXT, created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT,
-  queue_s INTEGER, run_s INTEGER, runner_s INTEGER, green_key TEXT, url TEXT, recorded TEXT NOT NULL,
+  queue_s INTEGER, run_s INTEGER, runner_s INTEGER, green_key TEXT, url TEXT, recorded TEXT NOT NULL, compile_error TEXT,
   PRIMARY KEY(repo, run_id, attempt)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs(repo, created_at);
 CREATE INDEX IF NOT EXISTS ci_runs_pr ON ci_runs(repo, pr);
@@ -414,7 +414,7 @@ CREATE INDEX IF NOT EXISTS ci_steps_run ON ci_steps(repo, run_id, attempt);
 CREATE INDEX IF NOT EXISTS ci_steps_cat ON ci_steps(repo, category);
 CREATE TABLE IF NOT EXISTS ci_prs(
   repo TEXT NOT NULL, pr INTEGER NOT NULL, title TEXT, branch TEXT, base TEXT, head_sha TEXT, merge_sha TEXT,
-  request TEXT, author TEXT, state TEXT NOT NULL, created_at TEXT NOT NULL, merged_at TEXT, closed_at TEXT, updated_at TEXT NOT NULL,
+  request TEXT, author TEXT, state TEXT NOT NULL, created_at TEXT NOT NULL, merged_at TEXT, closed_at TEXT, updated_at TEXT NOT NULL, blames TEXT,
   PRIMARY KEY(repo, pr)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ci_prs_merged ON ci_prs(repo, merged_at);
 CREATE INDEX IF NOT EXISTS ci_prs_branch ON ci_prs(repo, branch);
@@ -548,6 +548,8 @@ export interface CiPrRecord {
   mergedAt: string | null;
   closedAt: string | null;
   updatedAt: string;
+  /** What its text blames, as JSON (server/breakEvidence.ts PrBlames, w10304). */
+  blames?: string | null;
 }
 
 /** What the writer thread is asked (server/testHistoryWriter.ts): one run to record, or a prune, at the caller's time. */
@@ -557,7 +559,8 @@ export type WriterJob =
   | { op: 'prune'; keepDays: number }
   | { op: 'dedupeCiFiles' }
   | { op: 'addCiRuns'; runs: readonly CiRunRecord[] }
-  | { op: 'addCiPrs'; prs: readonly CiPrRecord[] };
+  | { op: 'addCiPrs'; prs: readonly CiPrRecord[] }
+  | { op: 'noteCompileError'; repo: string; runId: number; attempt: number; error: string };
 export type WriterAsk = { id: number; now: number } & WriterJob;
 export type WriterAnswer = { id: number; result?: unknown; error?: string };
 
@@ -585,6 +588,9 @@ export class TestHistory {
     if (!(this.db.prepare('PRAGMA table_info(runs)').all() as Row[]).some((c) => c.name === 'tagged')) this.db.exec('ALTER TABLE runs ADD COLUMN tagged TEXT');
     // w7904: a database made before tests.repo: every test in it is the game repo's.
     if (!(this.db.prepare('PRAGMA table_info(tests)').all() as Row[]).some((c) => c.name === 'repo')) this.db.exec('ALTER TABLE tests ADD COLUMN repo TEXT');
+    // w10304: a database made before a red main run's compile error and a fix's blamed pull requests were kept.
+    if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'compile_error')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN compile_error TEXT');
+    if (!(this.db.prepare('PRAGMA table_info(ci_prs)').all() as Row[]).some((c) => c.name === 'blames')) this.db.exec('ALTER TABLE ci_prs ADD COLUMN blames TEXT');
     this.db.prepare('UPDATE tests SET repo = ? WHERE repo IS NULL').run(GAME_REPO);
     this.db.exec('CREATE INDEX IF NOT EXISTS tests_repo ON tests(repo)');
     if (!this.meta('recorded_since')) this.setMeta('recorded_since', new Date(this.now()).toISOString());
@@ -688,6 +694,29 @@ export class TestHistory {
     return this.ask({ op: 'addCiPrs', prs });
   }
 
+  /** noteCompileError in the writer thread. */
+  noteCompileErrorApart(repo: string, runId: number, attempt: number, error: string): Promise<void> {
+    return this.ask({ op: 'noteCompileError', repo, runId, attempt, error });
+  }
+
+  /** w10304: keep what a red main run's logs say of a compile error; '' = read, none there (null = not read yet). */
+  noteCompileError(repo: string, runId: number, attempt: number, error: string) {
+    this.db.prepare('UPDATE ci_runs SET compile_error = ? WHERE repo = ? AND run_id = ? AND attempt = ?').run(error.slice(0, 200), repo, runId, attempt);
+  }
+
+  /** w10304: red main batches since `sinceIso` whose logs no one has read for a compile error, newest first, with their failed jobs. */
+  unreadRedMainRuns(repo: string, sinceIso: string, limit: number): { runId: number; attempt: number; jobs: number[] }[] {
+    const rows = this.db
+      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion = 'failure' AND compile_error IS NULL AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
+      .all(repo, sinceIso, limit) as Row[];
+    const jobs = this.db.prepare("SELECT job_id FROM ci_jobs WHERE repo = ? AND run_id = ? AND attempt = ? AND conclusion = 'failure' ORDER BY job_id");
+    return rows.map((r) => ({
+      runId: Number(r.run_id),
+      attempt: Number(r.attempt),
+      jobs: (jobs.all(repo, Number(r.run_id), Number(r.attempt)) as Row[]).map((j) => Number(j.job_id)),
+    }));
+  }
+
   /** w10240: whether a completed (repo, run_id, attempt) is already recorded in ci_runs. */
   hasCiRun(repo: string, runId: number, attempt: number): boolean {
     return !!this.db.prepare('SELECT 1 FROM ci_runs WHERE repo = ? AND run_id = ? AND attempt = ?').get(repo, runId, attempt);
@@ -773,17 +802,18 @@ export class TestHistory {
     if (!prs.length) return 0;
     return this.tx(() => {
       const up = this.db.prepare(
-        `INSERT INTO ci_prs(repo, pr, title, branch, base, head_sha, merge_sha, request, author, state, created_at, merged_at, closed_at, updated_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `INSERT INTO ci_prs(repo, pr, title, branch, base, head_sha, merge_sha, request, author, state, created_at, merged_at, closed_at, updated_at, blames)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(repo, pr) DO UPDATE SET
           title = excluded.title, branch = excluded.branch, base = excluded.base, head_sha = excluded.head_sha,
           merge_sha = coalesce(excluded.merge_sha, ci_prs.merge_sha), request = coalesce(excluded.request, ci_prs.request),
           author = excluded.author, state = excluded.state, merged_at = coalesce(excluded.merged_at, ci_prs.merged_at),
-          closed_at = coalesce(excluded.closed_at, ci_prs.closed_at), updated_at = excluded.updated_at`,
+          closed_at = coalesce(excluded.closed_at, ci_prs.closed_at), updated_at = excluded.updated_at,
+          blames = coalesce(excluded.blames, ci_prs.blames)`,
       );
       let n = 0;
       for (const p of prs) {
-        up.run(p.repo, p.pr, p.title, p.branch, p.base, p.headSha, p.mergeSha, p.request, p.author, p.state, p.createdAt, p.mergedAt, p.closedAt, p.updatedAt);
+        up.run(p.repo, p.pr, p.title, p.branch, p.base, p.headSha, p.mergeSha, p.request, p.author, p.state, p.createdAt, p.mergedAt, p.closedAt, p.updatedAt, p.blames ?? null);
         n++;
       }
       return n;
@@ -1822,7 +1852,7 @@ export async function queryTestHistory(
       .slice(-limit)
       .reverse()
       .map((b) => ({
-        started: b.startedAt.slice(0, 16),
+        started: `${b.startedAt.slice(0, 16)}${b.carriedIn ? ' (before the window)' : ''}`,
         cause: MAIN_BREAK_CAUSE_LABEL[b.cause],
         pr: b.pr ? `#${b.pr}` : '',
         test: b.test ?? '',

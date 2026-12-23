@@ -201,8 +201,11 @@ export interface MainBreakSummary {
   breakToDetectMin: number | null;
   breakToFixMin: number | null;
   redHours: number;
+  /** Its share of the red batches' and culprit runs' time: a batch red for two breaks is split between them. */
   runnerHours: number;
   redRuns: number;
+  /** It began before the window asked for (w10304): shown, but counted in the window it began in. */
+  carriedIn?: boolean;
 }
 
 export interface CostCauseRow {
