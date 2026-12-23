@@ -1413,7 +1413,8 @@ const hostHealth = new HostHealthMonitor({
       const libraries = cfg.hostGuard.cleanup.libraryDeleteDays > 0 ? { roots: [cleanupEnv.home], deleteDays: cfg.hostGuard.cleanup.libraryDeleteDays } : undefined;
       const settings = staleOutputSettings(cfg.hostGuard.cleanup.staleOutput);
       // A sandbox's Builds/ is the stale-output rules' (attributed, or listed): the old 7-day age rule only when they are off.
-      const env = settings.mode === 'off' ? cleanupEnv : { ...cleanupEnv, sandboxRoots: [] };
+      // Scene archives (w10378) are only listed here, never removed: the sandboxes are their own daemon's.
+      const env = { ...cleanupEnv, ...(settings.mode === 'off' ? {} : { sandboxRoots: [] }), sceneArchives: settings.sceneArchives === 'off' ? ('off' as const) : ('warn' as const) };
       const r = await cleanupPass({
         opts,
         guard,
