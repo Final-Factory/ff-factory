@@ -2000,6 +2000,8 @@ export function cutOffEntry(m: PassMarker, now: number): Record<string, unknown>
 const GB = 1024 ** 3;
 /** While below the soft threshold, a pass at most this often (a pass that cannot help should not hammer the disk). */
 export const LOW_PASS_MINUTES = 15;
+/** w10337: after a pass ends, a refusal starts no other for this long. */
+export const ROOM_PASS_GAP_MINUTES = 5;
 
 /**
  * The soft threshold a volume is judged by (w1918): the setting, but at most a quarter of the volume's size and never below the
@@ -2032,6 +2034,8 @@ export interface CleanupSettings {
   everyMinutes: number;
   /** Below this much free space on any watched volume: a pass every LOW_PASS_MINUTES, and the 'low' rules. */
   softFreeGB: number;
+  /** w10337: the configured line, when softFreeGB is raised above it: a shortfall is told to people only below this. */
+  noticeFreeGB?: number;
   /**
    * Below this much free space a pass is critical (its 'critical' rules count: a live Unity cache, the last resort), as a
    * 'critical' trigger is. Absent: only that trigger (the portal's host, hostHealth.ts criticalFreeGB).
@@ -2167,6 +2171,8 @@ export function beforeOrInFirstStep(name: string): boolean {
 /** When to run a pass, and what to say about it. Shared by the host guard and the machine daemons. */
 export class CleanupRunner {
   private lastPassAt = 0;
+  /** When the last pass ended (w10337, forRoom). */
+  private lastEndAt = -Infinity;
   /** The stale-output rules' last turn: their first comes a full interval after start, never right at a deploy. */
   private lastStaleAt: number;
   private noticeAt = 0;
@@ -2282,6 +2288,27 @@ export class CleanupRunner {
   /** A pass is running now (w6290: the busy ffu slots' re-check waits for it). */
   get inPass() {
     return this.running;
+  }
+
+  /**
+   * w10337: FFU work was refused here for disk space: a low-space pass now rather than at the next tick that finds one due. Beside
+   * a pass in flight only the first step may run (midPassLow's rules), a pass that ended minutes ago is not repeated, and a
+   * timed run holds this one as it holds a tick's. Answers what it did, for the log.
+   */
+  async forRoom(): Promise<'ran' | 'running' | 'recent' | 'held'> {
+    if (this.running) {
+      await this.midPassLow();
+      return 'running';
+    }
+    if (this.now() - this.lastEndAt < ROOM_PASS_GAP_MINUTES * 60_000) return 'recent';
+    if (this.d.hold?.()) {
+      const floor = this.d.holdFloorGB?.();
+      const v = await this.volumes();
+      if (!(floor !== undefined && v.free !== undefined && v.free < floor * GB)) return 'held';
+      if (this.running) return 'running';
+    }
+    await this.run('low-space');
+    return 'ran';
   }
 
   async tick(): Promise<CleanupSummary | undefined> {
@@ -2436,13 +2463,16 @@ export class CleanupRunner {
         summary.freeReadAt = new Date(this.now()).toISOString();
       };
       await reread();
-      if (!summary.belowSoft) this.noticeAt = 0;
+      // w10337: a line raised to keep room for FFU work starts passes, but only the configured one tells people of a shortfall.
+      const noticeGB = Math.min(s.softFreeGB, s.noticeFreeGB ?? s.softFreeGB);
+      const short = () => summary.belowSoft && (summary.freeBytes === undefined || summary.freeBytes < softFreeBytes(noticeGB, this.d.fitSoftToVolume ? vols.total : undefined));
+      if (!short()) this.noticeAt = 0;
       else if (!this.noticeAt || this.now() - this.noticeAt > NOTICE_REPEAT_HOURS * 3_600_000) {
         summary.consumers = await after1('consumers', () => this.d.consumers());
         await reread(); // the consumer scan can be slow too
-        if (summary.belowSoft) {
+        if (short()) {
           this.noticeAt = this.now();
-          notice = describeShortfall(summary);
+          notice = describeShortfall(noticeGB < s.softFreeGB ? { ...summary, softFreeGB: Math.round(softFreeBytes(noticeGB, this.d.fitSoftToVolume ? vols.total : undefined) / GB) } : summary);
         } else this.noticeAt = 0;
       }
       this.d.log({ ...summary, freeBeforeBytes: before, removedAll: r.removed, failedAll: r.failed.slice(0, 50), plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
@@ -2451,7 +2481,10 @@ export class CleanupRunner {
       this.d.done(summary, notice);
       return summary;
     } finally {
-      if (!opts.dryRun) this.d.marker?.clear();
+      if (!opts.dryRun) {
+        this.d.marker?.clear();
+        this.lastEndAt = this.now();
+      }
       this.running = false;
       this.runningLow = false;
       this.lowDecided = false;

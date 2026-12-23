@@ -72,7 +72,7 @@ import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKi
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
-import { barredWorkOf, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
+import { barredWorkOf, isCargoShortWhy, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
 import { workBarText, workBarsOf } from '../shared/workSettings.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
@@ -478,6 +478,8 @@ export interface OrchestratorsDeps {
    * Capacity block and the page read (server/placement.ts roomNow). Without it, `room` is the game room and nothing is held.
    */
   roomFacts?: () => RoomNow;
+  /** w10337: a computer with room could not take request `workId`, for `why`: one short of disk is asked for a clean-up (server/diskRefusals.ts). */
+  diskRefused?: (workId: string, machineId: string, why: string) => void;
   /** w6003: which computers fit a pre-w5297 pair run by their agents' measured integrity (server/placement.ts legacyFit). */
   legacyFit?: (w: { pair: Pick<WorkPair, 'legacyData' | 'legs'> }) => { fits: string[]; short: boolean; line: string };
   /** The computers that take no timed runs, and those that take timed work of kind `t`, best first (w1872, placement.ts timedFacts). */
@@ -12590,6 +12592,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const held = this.heldOn(w, w.pair, r.ids);
         return held.length ? { ...r, ids: r.ids.filter((id) => !held.some((h) => h.id === id)), unfit: [...r.unfit, ...held] } : r;
       };
+      // w10337: a computer passed over for its disk alone is asked for a clean-up at once.
+      for (const w of queued) for (const u of fit(w).unfit) this.d.diskRefused?.(w.id, u.id, u.why);
       const usable = queued.filter((w) => fit(w).ids.length);
       // Too soon after the last wake, or too many this hour: wait until one is allowed rather than dropping it. w1944: urgent
       // work that fits is not held by the hourly cap, only by the gap.

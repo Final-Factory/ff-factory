@@ -1,0 +1,204 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { cargoFloorGB, cargoShortOf, isCargoShortWhy } from '../shared/capacity.ts';
+import { CleanupRunner, type CleanupGuard, type CleanupItem } from './cleanup.ts';
+import { DiskRefusals } from './diskRefusals.ts';
+import { ffuRoomLineGB, ffuRoomSoftGB, releasedTargetsOldestFirst, runFfuFloor, underFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
+import { ffuFloorModeLine, installLeftoverSettings, newestTopWrite, runnerFirstSettings } from './installLeftovers.ts';
+import { cleanupPass } from './staleOutput.ts';
+import { plan, rel, target } from './ffuSlotsTestKit.ts';
+
+const GB = 1024 ** 3;
+
+test('w10337: a pass starts above the floor under which FFU work is refused, by the sandbox drive alone', () => {
+  assert.ok(ffuRoomLineGB(15) > cargoFloorGB(15), 'the line is above the floor');
+  assert.equal(ffuRoomLineGB(15), 45);
+  assert.equal(ffuRoomLineGB(40), 59, 'a higher warn line raises both');
+  const base = { configuredGB: 20, mode: 'on' as const, hasSlots: true, warnGB: 15 };
+  assert.equal(ffuRoomSoftGB({ ...base, sandboxFreeBytes: 28 * GB }), 45);
+  assert.equal(ffuRoomSoftGB({ ...base, mode: 'warn', sandboxFreeBytes: 28 * GB }), 45, 'warn holds back only the last step');
+  assert.equal(ffuRoomSoftGB({ ...base, mode: 'off', sandboxFreeBytes: 28 * GB }), 20);
+  assert.equal(ffuRoomSoftGB({ ...base, hasSlots: false, sandboxFreeBytes: 28 * GB }), 20);
+  assert.equal(ffuRoomSoftGB({ ...base, sandboxFreeBytes: 200 * GB }), 20, 'a full home drive does not clear the sandbox drive');
+  assert.equal(ffuRoomSoftGB({ ...base, sandboxFreeBytes: undefined }), 20);
+  assert.equal(ffuRoomSoftGB({ ...base, configuredGB: 60, sandboxFreeBytes: 28 * GB }), 60, 'never lowered');
+  assert.equal(underFfuFloor(29 * GB, 15), true);
+  assert.equal(underFfuFloor(30 * GB, 15), false);
+  assert.equal(underFfuFloor(undefined, 15), false);
+});
+
+const item = (p: string): CleanupItem => ({ path: p, rule: 'ffu-slot-target', why: 'released', base: '/w', ffuSlot: { id: p, mark: '' } });
+
+function floorStep(o: { mode?: 'warn' | 'on'; free: number; items: string[]; each: number; late?: boolean }) {
+  let free = o.free;
+  const said: string[] = [];
+  const gone: string[] = [];
+  const step: FfuFloorStep = {
+    mode: o.mode ?? 'on',
+    floorBytes: 30 * GB,
+    free: async () => free,
+    plan: async () => o.items.map(item),
+    size: async () => o.each,
+    report: (t) => said.push(t),
+  };
+  const remove = async (items: CleanupItem[]) => {
+    for (const i of items) gone.push(i.path);
+    if (!o.late) free += o.each * items.length;
+    return { removed: items.map((i) => ({ path: i.path, bytes: o.each, rule: i.rule, why: i.why })), failed: [], bytes: o.each * items.length };
+  };
+  return { step, remove, said, gone };
+}
+
+test('w10337: the last step takes released targets only until the floor is met', async () => {
+  const a = floorStep({ free: 18 * GB, items: ['slot1', 'slot2', 'slot3'], each: 8 * GB });
+  assert.equal((await runFfuFloor(a.step, a.remove))!.bytes, 16 * GB);
+  assert.deepEqual(a.gone, ['slot1', 'slot2'], 'slot3, the warmest, stays');
+
+  const late = floorStep({ free: 18 * GB, items: ['slot1', 'slot2', 'slot3'], each: 8 * GB, late: true });
+  await runFfuFloor(late.step, late.remove);
+  assert.deepEqual(late.gone, ['slot1', 'slot2'], 'a drive that shows the freed space late loses no more');
+
+  const roomy = floorStep({ free: 31 * GB, items: ['slot1'], each: 8 * GB });
+  assert.equal(await runFfuFloor(roomy.step, roomy.remove), undefined);
+  assert.deepEqual(roomy.gone, []);
+});
+
+test('w10337: in warn mode the last step removes nothing and says what would go', async () => {
+  const w = floorStep({ mode: 'warn', free: 18 * GB, items: ['slot1', 'slot2', 'slot3'], each: 8 * GB });
+  assert.equal(await runFfuFloor(w.step, w.remove), undefined);
+  assert.deepEqual(w.gone, []);
+  assert.match(w.said[0], /warn-only, would remove 2 released slot target\(s\), 16\.0 GB/);
+  assert.doesNotMatch(w.said[0], /slot3/);
+});
+
+/** A real pass over an install folder with a drive of 18 GB free, the first two steps absent. */
+async function passOver(root: string, mode: 'warn' | 'on', inUse: string[], busyNow?: (it: CleanupItem) => Promise<string | undefined>) {
+  const guard: CleanupGuard = { keep: [], inUse, home: path.join(root, 'home') };
+  return cleanupPass({
+    opts: { stale: false, dryRun: false },
+    guard,
+    mode: 'on',
+    regular: async () => [],
+    stale: async () => ({ items: [], listed: [] }),
+    root,
+    busyNow,
+    floor: {
+      mode,
+      floorBytes: 30 * GB,
+      free: async () => 18 * GB,
+      plan: async () => releasedTargetsOldestFirst((await plan(root, { low: true, critical: true, scope: 'ffu-slots', inUse })).items, newestTopWrite),
+      size: async () => GB,
+    },
+  });
+}
+
+test('w10337: a real pass takes released slots oldest first, and never a held or just written one', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  target(root, 'slot1', 2);
+  target(root, 'slot2', 9);
+  target(root, 'slot3', 30); // held by a worker that can resume
+  target(root, 'slot4', 0); // written a moment ago
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot3', holder: 'abc' }] }));
+  const inUse = [path.join(root, 'tmp', 'ffa-abc')];
+  const there = (s: string) => fs.existsSync(path.join(root, 'ffu-sandboxes', s, 'target'));
+
+  assert.equal((await passOver(root, 'warn', inUse)).removed.length, 0);
+  assert.ok(there('slot1') && there('slot2'), 'warn removes nothing');
+
+  const kept = await passOver(root, 'on', inUse, async (it) => (it.path.includes('slot2') ? 'taken since the plan' : undefined));
+  assert.deepEqual(kept.removed.map((r) => rel(root, r.path)), ['ffu-sandboxes/slot1/target']);
+  assert.ok(there('slot2'), 'the re-check right before the removal holds');
+
+  target(root, 'slot1', 2);
+  const run = await passOver(root, 'on', inUse);
+  assert.deepEqual(run.removed.map((r) => rel(root, r.path)), ['ffu-sandboxes/slot2/target', 'ffu-sandboxes/slot1/target']);
+  assert.ok(there('slot3') && there('slot4'));
+  assert.ok(fs.existsSync(path.join(root, 'ffu-sandboxes', 'slot2', 'ffu', 'Cargo.toml')), 'the checkout is never touched');
+});
+
+test('w10337: ffuFloorMode is warn unless daemon.json says otherwise, and off is the way back', () => {
+  assert.equal(runnerFirstSettings({}).ffuFloorMode, 'warn');
+  assert.equal(runnerFirstSettings({ ffuFloorMode: 'off' }).ffuFloorMode, 'off');
+  assert.equal(runnerFirstSettings({ ffuFloorMode: 'on' }).ffuFloorMode, 'on');
+  assert.equal(installLeftoverSettings({ ffuFloorMode: 'yes' }).ffuFloorMode, 'warn');
+  assert.match(ffuFloorModeLine({ ffuFloorMode: 'off' }), /: off \(daemon\.json ffuFloorMode\) \(w10337\)/);
+});
+
+function runner(o: { free: number; soft?: number; notice?: number; hold?: string }) {
+  let now = Date.parse('2026-12-23T08:00:00Z');
+  const passes: string[] = [];
+  const notices: (string | undefined)[] = [];
+  let hold = o.hold;
+  const r = new CleanupRunner({
+    settings: () => ({ everyMinutes: 60, softFreeGB: o.soft ?? 45, ...(o.notice ? { noticeFreeGB: o.notice } : {}) }),
+    diskPaths: () => ['/'],
+    statfs: async () => ({ free: o.free * GB, total: 900 * GB }),
+    pass: async (low) => (passes.push(low ? 'low' : 'not low'), { removed: [], failed: [], bytes: 0 }),
+    consumers: async () => [],
+    log: () => {},
+    done: (_s, notice) => void notices.push(notice),
+    hold: () => hold,
+    holdFloorGB: () => 20,
+    now: () => now,
+  });
+  return { r, passes, notices, later: (min: number) => (now += min * 60_000), release: () => (hold = undefined) };
+}
+
+test('w10337: a refusal starts a pass at once, not one after another, nor beside a timed run', async () => {
+  const a = runner({ free: 27 });
+  assert.equal(await a.r.forRoom(), 'ran');
+  assert.deepEqual(a.passes, ['low']);
+  a.later(2);
+  assert.equal(await a.r.forRoom(), 'recent');
+  a.later(4);
+  assert.equal(await a.r.forRoom(), 'ran', 'sooner than the 15 min between low passes');
+
+  const held = runner({ free: 27, hold: 'a timed run is in flight here' });
+  assert.equal(await held.r.forRoom(), 'held');
+  assert.deepEqual(held.passes, []);
+  held.release();
+  assert.equal(await held.r.forRoom(), 'ran');
+  assert.equal(await runner({ free: 12, hold: 'a timed run is in flight here' }).r.forRoom(), 'ran', 'under the hold floor it runs anyway');
+});
+
+test('w10337: the raised line tells nobody of a shortfall; the configured one still does', async () => {
+  const above = runner({ free: 35, notice: 20 });
+  await above.r.tick();
+  assert.deepEqual(above.passes, ['low']);
+  assert.deepEqual(above.notices, [undefined]);
+  const below = runner({ free: 15, notice: 20 });
+  await below.r.tick();
+  assert.match(below.notices[0] ?? '', /below the soft threshold of 20 GB/);
+});
+
+test('w10337: a disk refusal is said once an hour and asks its computer for a pass at most every 10 min', () => {
+  let now = 0;
+  const asked: string[] = [];
+  const lines: string[] = [];
+  let online = true;
+  const d = new DiskRefusals({ ask: (id) => (online ? (asked.push(id), true) : false), log: (l) => lines.push(l), now: () => now });
+  const why = `m5: ${cargoShortOf(17 * GB, 15)}`;
+  assert.ok(isCargoShortWhy(why));
+  d.note('w1', 'm5', 'm5: all 4 of its ffu build slots are held (up to 4), so a new FFU worker there waits for one (w7548)');
+  assert.deepEqual([asked, lines], [[], []], 'full slots are no disk refusal');
+  online = false;
+  d.note('w1', 'm5', why);
+  assert.equal(lines.length, 1);
+  online = true;
+  d.note('w1', 'M5', why);
+  d.note('w2', 'm5', why);
+  assert.deepEqual(asked, ['m5'], 'an ask that did not go out is made again');
+  assert.equal(lines.length, 2);
+  now += 11 * 60_000;
+  d.note('w1', 'm5', why);
+  assert.equal(asked.length, 2);
+  assert.equal(lines.length, 2);
+  now += 60 * 60_000;
+  d.note('w1', 'm5', why);
+  assert.equal(lines.length, 3);
+});
+

@@ -420,6 +420,8 @@ export type ToDaemon =
    * carrying the pass's summary; `dryRun`: plan only, nothing removed (older daemons ignore both and run a real pass).
    */
   | { type: 'cleanup_now'; id?: string; dryRun?: boolean }
+  /** w10337: FFU work was just refused there for disk space: a low-space pass now, unless one runs or ran minutes ago, or a timed run holds it. An older daemon ignores it. */
+  | { type: 'cleanup_room'; why: string }
   /** w8518: run `worker.ts prompt-rules --remove-gone` now (a worker's firewall_remove_gone), answered by a `remove_gone_result`. */
   | { type: 'remove_gone_now'; id: string }
   /**

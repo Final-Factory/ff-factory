@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { FfuFloorMode } from './ffuFloor.ts';
 import { dropNested, hasLocalWork, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
 import { expandShortNamesAsync, mentions, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
@@ -206,6 +207,12 @@ export interface InstallLeftoverSettings {
    */
   ffuSlotLowMode: 'trim' | 'whole';
   /**
+   * w10337 (server/ffuFloor.ts): keep the free space a new FFU worker needs. 'on': passes start above that floor, and a pass still
+   * under it at its end takes released slots' whole targets, the longest unwritten first, until it is met. 'warn': the same, but
+   * that last step only says what it would take. 'off': neither, as before w10337.
+   */
+  ffuFloorMode: FfuFloorMode;
+  /**
    * w9544 (building on w9542): dead-leftover rules for strictly unreusable leftovers that never touch warm caches:
    * stale ParrelSync clones (`<slot>_clone_<N>`), stray sibling cargo targets inside an ffu slot (`target-*` with
    * CACHEDIR.TAG), and old git-ignored `cicd/builds` in a sandbox.
@@ -259,6 +266,7 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   runnerLowMode: 'prune',
   runnerLowKeepHours: 1,
   ffuSlotLowMode: 'trim',
+  ffuFloorMode: 'warn',
   deadLeftoversMode: 'on',
   parrelSyncCloneDays: 7,
   strayTargetHours: 24,
@@ -273,13 +281,14 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; deadLeftoversMode?: unknown }): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown }): InstallLeftoverSettings {
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
     ...(cfg.runnerLowMode === undefined ? {} : { runnerLowMode: cfg.runnerLowMode }),
     ...(cfg.runnerTargetMode === undefined ? {} : { runnerTargetMode: cfg.runnerTargetMode }),
     ...(cfg.ffuSlotLowMode === undefined ? {} : { ffuSlotLowMode: cfg.ffuSlotLowMode }),
+    ...(cfg.ffuFloorMode === undefined ? {} : { ffuFloorMode: cfg.ffuFloorMode }),
     ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
   });
 }
@@ -308,6 +317,14 @@ export function ffuSlotLowModeLine(cfg: { ffuSlotLowMode?: unknown }): string {
   return `released ffu slot targets above the critical line: ${mode === 'trim' ? 'trimmed to the cap, the newest kept warm' : 'taken whole'}: ${mode}${said} (w8942)`;
 }
 
+/** The daemon's start line for ffuFloorMode (w10337), so a person sees a daemon.json switch took. */
+export function ffuFloorModeLine(cfg: { ffuFloorMode?: unknown }): string {
+  const v = cfg.ffuFloorMode;
+  const mode = runnerFirstSettings(cfg).ffuFloorMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuFloorMode)' : ` (daemon.json ffuFloorMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `the free space a new FFU worker needs, kept by the clean-up (released slot targets last): ${mode}${said} (w10337)`;
+}
+
 /** The daemon's start line for runnerTargetMode (w8741, rule ffu-runner-target of w6291), so a person sees a daemon.json switch took. */
 export function runnerTargetModeLine(cfg: { runnerTargetMode?: unknown }): string {
   const v = cfg.runnerTargetMode;
@@ -328,7 +345,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'ffuFloorMode' | 'deadLeftoversMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -358,6 +375,7 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     runnerLowMode: r.runnerLowMode === 'prune' || r.runnerLowMode === 'whole' ? r.runnerLowMode : d.runnerLowMode,
     runnerLowKeepHours: n('runnerLowKeepHours', 0, 24 * 365),
     ffuSlotLowMode: r.ffuSlotLowMode === 'trim' || r.ffuSlotLowMode === 'whole' ? r.ffuSlotLowMode : d.ffuSlotLowMode,
+    ffuFloorMode: r.ffuFloorMode === 'off' || r.ffuFloorMode === 'warn' || r.ffuFloorMode === 'on' ? r.ffuFloorMode : d.ffuFloorMode,
     deadLeftoversMode: r.deadLeftoversMode === 'off' || r.deadLeftoversMode === 'warn' || r.deadLeftoversMode === 'on' ? r.deadLeftoversMode : d.deadLeftoversMode,
     parrelSyncCloneDays: n('parrelSyncCloneDays', 1, 365),
     strayTargetHours: n('strayTargetHours', 1, 24 * 365),
@@ -1372,6 +1390,11 @@ export async function planInstallLeftovers(o: {
    * runner's cargo target's stale units instead.
    */
   critical?: boolean;
+  /**
+   * w10337: the pass is low only by the line raised for FFU room, and the drive is still above the floor: a held slot's stale
+   * units narrow only until it fits the cap, as a released one's do, and its warm units stay.
+   */
+  aboveFfuFloor?: boolean;
   /** A low pass says which check kept a temp folder's rebuildable caches once they reach this size (plan.held; default 256 MiB). */
   heldMinBytes?: number;
   /** Session folders of finished workers: stopped, every request they were on closed, held only by the reopen window (w2223). */
@@ -2019,7 +2042,7 @@ export async function planInstallLeftovers(o: {
           hours = h;
           const after = bytes - plan.bytes - Math.max(0, incIdle - plan.incrementalBytes) - leaf.bytes;
           // w8942: a released target on a low pass above the critical line narrows only until it fits the cap.
-          if ((!o.low || (trimMode && released)) && !(cap && after > cap)) break;
+          if ((!o.low || (trimMode && (released || o.aboveFfuFloor))) && !(cap && after > cap)) break;
         }
         const rawMembers = plan?.paths ?? [];
         const deduped = leaf.paths.length ? [...rawMembers.filter((p) => !leaf.paths.some((d) => within(p, d))), ...leaf.paths] : rawMembers;
