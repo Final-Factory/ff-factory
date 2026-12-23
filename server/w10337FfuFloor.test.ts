@@ -6,10 +6,11 @@ import path from 'node:path';
 import { cargoFloorGB, cargoShortOf, isCargoShortWhy } from '../shared/capacity.ts';
 import { CleanupRunner, type CleanupGuard, type CleanupItem } from './cleanup.ts';
 import { DiskRefusals } from './diskRefusals.ts';
-import { ffuRoomLineGB, ffuRoomSoftGB, releasedTargetsOldestFirst, runFfuFloor, underFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
+import { ffuFloorRetryMinutes, ffuRoomLineGB, ffuRoomSoftGB, releasedTargetsOldestFirst, runFfuFloor, underFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
 import { ffuFloorModeLine, installLeftoverSettings, newestTopWrite, runnerFirstSettings } from './installLeftovers.ts';
 import { cleanupPass } from './staleOutput.ts';
-import { plan, rel, target } from './ffuSlotsTestKit.ts';
+import { NOW, plan, rel, target } from './ffuSlotsTestKit.ts';
+import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
 
 const GB = 1024 ** 3;
 
@@ -202,3 +203,25 @@ test('w10337: a disk refusal is said once an hour and asks its computer for a pa
   assert.equal(lines.length, 3);
 });
 
+test('w10337: a low pass above the floor keeps a held slot\'s units of the last days; under it only what the last build used', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337h-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const tgt = path.join(root, 'ffu-sandboxes', 'slot1', 'target');
+  const unit = (name: string, hash: string, ageH: number): FakeUnit => ({ name, hash: hash.repeat(16), fp: BigInt(ageH + 100), workspace: true, ageH });
+  for (const u of [unit('ffu_sim', 'a', 1), unit('ffu_sim', 'b', 20), unit('ffu_sim', 'c', 60)]) writeCargoUnit(tgt, u, NOW);
+  fs.mkdirSync(path.join(root, 'ffu-sandboxes', 'slot1', 'ffu'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1', holder: 'live0001' }] }));
+  const swept = async (aboveFfuFloor: boolean) => {
+    const p = await plan(root, { low: true, aboveFfuFloor, inUse: [path.join(root, 'tmp', 'ffa-live0001')] });
+    const rlibs = p.items.flatMap((i) => i.members ?? []).map((m) => path.basename(m)).filter((m) => m.endsWith('.rlib'));
+    return rlibs.map((m) => m[m.indexOf('-') + 1]).sort();
+  };
+  assert.deepEqual(await swept(true), ['c'], 'raised line: the 48 h window, as any pass');
+  assert.deepEqual(await swept(false), ['b', 'c'], 'refused FFU work: down to the last build');
+});
+
+test('w10337: under the floor a busy slot is judged again within 2 min, never later than configured', () => {
+  assert.equal(ffuFloorRetryMinutes(false, 10), 10);
+  assert.equal(ffuFloorRetryMinutes(true, 10), 2);
+  assert.equal(ffuFloorRetryMinutes(true, 1), 1);
+});

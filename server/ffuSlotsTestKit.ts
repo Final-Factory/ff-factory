@@ -115,7 +115,7 @@ export function target(root: string, slot: string, ageH: number, incBytes = 10, 
   return t;
 }
 
-export async function plan(root: string, o: { low?: boolean; critical?: boolean; procs?: ProcLite[]; places?: ProcPlace[]; inUse?: string[]; settings?: Record<string, unknown>; scope?: 'cargo-cap' | 'ffu-slots' | 'ffu-slots-sweep' | 'ffu-busy-retry'; slots?: string[] } = {}) {
+export async function plan(root: string, o: { low?: boolean; critical?: boolean; aboveFfuFloor?: boolean; procs?: ProcLite[]; places?: ProcPlace[]; inUse?: string[]; settings?: Record<string, unknown>; scope?: 'cargo-cap' | 'ffu-slots' | 'ffu-slots-sweep' | 'ffu-busy-retry'; slots?: string[] } = {}) {
   const guard: CleanupGuard = { keep: [path.join(root, 'sandboxes')], inUse: o.inUse ?? [], home: path.join(root, 'home') };
   return planInstallLeftovers({
     root,
@@ -128,6 +128,7 @@ export async function plan(root: string, o: { low?: boolean; critical?: boolean;
     now: NOW,
     localWork: async () => false,
     low: o.low,
+    ...(o.aboveFfuFloor ? { aboveFfuFloor: true } : {}),
     ...(o.critical ? { critical: true } : {}),
     heldMinBytes: 0,
     alive: () => true,

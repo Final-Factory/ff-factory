@@ -88,3 +88,6 @@ export async function runFfuFloor(s: FfuFloorStep, remove: (items: CleanupItem[]
   else s.report?.(`${head}; removed ${done.removed.length} of ${items.length} released slot target(s), ${gb(done.bytes)}${short}${done.failed.length ? `; kept: ${done.failed.map((f) => `${f.path} (${f.why})`).join('; ')}` : ''}`);
   return s.mode === 'on' ? done : undefined;
 }
+
+/** How often a busy slot kept by a pass is judged again: sooner while the computer is refused FFU work for space. */
+export const ffuFloorRetryMinutes = (under: boolean, configured: number): number => (under ? Math.min(FFU_FLOOR_RETRY_MINUTES, configured) : configured);

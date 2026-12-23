@@ -947,7 +947,8 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
 - **A pass every 15 minutes while free space is below the soft threshold** (`softFreeGB`), which also runs
   the rules that empty whole caches. On the portal's dedicated VM the soft threshold defaults to its warn level,
   **20 GB** (`hostSoftFreeGB`, w1101; it was warn + 40 = 120 GB for BEAST's sandbox drive, when the portal ran there and
-  kept sandboxes); on the machines it is **80 GB**. The volumes
+  kept sandboxes); on the machines it is **80 GB**. On a computer with ffu slots
+  it is at least 45 GB of the sandbox drive, above the 30 GB FFU work needs (w10337, docs/ffu-sandboxes.md, "Room for FFU work"). The volumes
   measured are the disk's: the home folder's, (host) the data folder's and `hostDiskPaths`, (machine) the clone's
   and the sandboxes'; the fullest one counts. A RAM-backed filesystem (tmpfs, ramfs) never counts, and the temp
   folder is shown apart (`temp` in the summary: RAM, or a disk volume of its own) unless it is on that disk (w566:

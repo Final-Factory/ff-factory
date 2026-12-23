@@ -128,7 +128,7 @@ import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageR
 import { onInstallDrive } from '../server/rootFence.ts';
 import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
-import { FFU_FLOOR_RETRY_MINUTES, ffuRoomSoftGB, releasedTargetsOldestFirst, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
+import { ffuFloorRetryMinutes, ffuRoomSoftGB, releasedTargetsOldestFirst, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
@@ -2817,7 +2817,7 @@ export class Daemon {
       root: () => this.cfg.root,
       settings: () => {
         const so = staleOutputSettings(this.cleanupSettings.staleOutput);
-        return { mode: so.ffuBusyRetry, staleMode: so.mode, everyMinutes: this.cleanupSettings.everyMinutes || 60, retryMinutes: this.underFfuFloor() ? Math.min(FFU_FLOOR_RETRY_MINUTES, so.ffuBusyRetryMinutes) : so.ffuBusyRetryMinutes };
+        return { mode: so.ffuBusyRetry, staleMode: so.mode, everyMinutes: this.cleanupSettings.everyMinutes || 60, retryMinutes: ffuFloorRetryMinutes(this.underFfuFloor(), so.ffuBusyRetryMinutes) };
       },
       plan: async (slots) => {
         const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard: this.cleanupGuard(), procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-busy-retry', slots, ...(this.underFfuFloor() ? { low: true } : {}), ffuSized: this.ffuSized, settings: runnerFirstSettings(this.cfg) });
