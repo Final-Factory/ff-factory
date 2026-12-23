@@ -284,6 +284,8 @@ export class Store {
       this.workSeq = (w.seq ?? 0) + (restored ? 100 : 0);
     }
     this.backfillResultTimes();
+    const stale = this.declines.withdrawReopened(this.work);
+    if (stale) console.log(`declines: ${stale} withdrawn: the request each cancel closed was reopened since (w10341)`);
   }
 
   /**

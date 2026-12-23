@@ -126,7 +126,7 @@ import { REVIEW_DEFAULTS, type ReviewStore } from './review.ts';
 import { FETCH_REVIEW_MAX_FILES, reviewFilesForMachine } from './reviewFetch.ts';
 import { ReportError, audienceOf, type ReportStore } from './reports.ts';
 import { REPORT_FILTER, TEST_HISTORY_ARGS } from './launch.ts';
-import { REPORT_KINDS, questionFor, type ReportSummary } from '../shared/types.ts';
+import { REPORT_KINDS, questionFor, type HandUpItem, type ReportSummary } from '../shared/types.ts';
 import { INBOX_DIR, MAX_ATTACHMENTS, attachmentLine, fmtBytes, playerAttachmentOf, publishedAttachmentText } from '../shared/attachments.ts';
 import { MACHINE_ACCOUNT, SECRET_KEYS, coordinatorAgyEnv, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, pinnedDispatcherEntry, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
 import { isAgyEnv } from './agyQuery.ts';
@@ -384,7 +384,7 @@ export const WORKER_CLEANUP_TOOL = "Only on a disk clean-up request of this mach
  * repo's scripts/stills/ff1_stills.py, docs/FF1-Reference-Stills.md), so any free game sandbox on an unlocked screen fits.
  */
 export const FF1_STILLS_RULE = `FF1 reference stills (w7865: FF1 at High for an FFU port, a UI retake, a before/after, with fps): brief them to the game repo's \`scripts/stills/ff1_stills.py\` (docs/FF1-Reference-Stills.md): its library first (\`find\`), else one batch from a cached master player, with no Unity editor. Never pin one to a computer for its screen or its player cache: any FREE game sandbox on a computer whose screen is unlocked fits (a Windows player needs a game sandbox's firewall-allowed player slot, not a light agent folder, w6348), so start it where one is free now. Still requests waiting at the same time are one batch: start one worker on them all (merge the later ones into the first, or name every id and its "For wNNN:" line in one brief). Only offscreen prefab renders (\`FFUOracle.FF1ReferenceStills.RenderBatch\`) need the editor; batch those in one call too.`;
-const HAND_UP_TOOL = `Hand up follow-up requests (you cannot file directly): pass one item per request (title + full brief) for staged work, requested follow-ups, or new scope. Your requester's orchestrator files each (or asks its person first); your DONE closes once they are filed or dropped. To wait on one, end with "<id>: still open: blocked on the follow-up I handed up": once filed it blocks your request and resumes you on close (or at once if already closed); read_work shows their ids and states. Never write "someone needs to file" instead.`;
+const HAND_UP_TOOL = `Hand up follow-up requests (you cannot file directly): pass one item per request (title + full brief, its repo when it is not your request's, and attachments: the ids of the files it needs) for staged work, requested follow-ups, or new scope. Your requester's orchestrator files each (or asks its person first); your DONE closes once they are filed or dropped. To wait on one, end with "<id>: still open: blocked on the follow-up I handed up": once filed it blocks your request and resumes you on close (or at once if already closed); read_work shows their ids and states. Never write "someone needs to file" instead.`;
 const REQUEST_PAIR_TOOL = `Request a multi-machine check (host + clients started together once enough computers have room). Files one pair request and Blocks your request on its report: commit and push, then end with "wNNN: still open: blocked on <pair request>". Your sandbox frees while you wait; the host's "For wNNN:" report resumes you. Fields: what (one line); brief (branch/commit, scenario, pass criteria, output; for ffnightly.py PR runs pass --scenarios-from <commit>; Linux relay clients need a headless relay lab like lab.pair-m5-relay-linux.json); legs (default 1 for single-machine host+client MP scenarios — run locally on Windows/Linux if you already built the player — or 2 when cross_os, steam, timed, split, pair lab lab.pair-*, or pair_relay is named); cross_os (only when needed; Macs only host leg 1 and cannot run MP clients); timed (never on m5); steam (requires distinct signed-in Steam accounts; "none" opts out); pr/commit (defaults to your open PR; deduplicates open/finished runs on the same commit unless retry: true); avoid (machines that failed). One open pair run per request unless spent or retry: true. Never ask an orchestrator in prose for a pair run.`;
 
 export const TIMED_PLACE_TOOL = `Ask where a timed leg runs BEFORE taking an exclusive bench ticket. Timing classes by agent slots: small 1 agent slot, medium 2-3, large 4-6, xlarge 7+ (never a machine that takes no timed runs or no players). On a large or xlarge computer the harness refuses bench_queue.py timed, --timed, bench_lock --timing, unity-slot --bench exclusive and bench scripts until you asked; a small or medium one needs no ask. Answers "here" (holds 12 h) or "elsewhere": for Windows player A/B (via "timed_run"), build both players here under shared tickets and call timed_run on the named computer; for anything else timed (via "leg": editor snippet, Performance test, profiler, Mac player), FF Factory files a queued leg on small computers and Blocks your request on its report (commit, push, end turn). Fields: what (one line), brief (branches/commits, save, script, what to report), platform (windows|mac), machine (hardware-pinned machine, never lothlaptop), same_machine (only when one A/B side already ran here, with why), via (timed_run|leg), cancel (tr_... id + what reason), status (tr_... id to check queue wait).`;
@@ -1310,6 +1310,7 @@ export class Agents {
       path.join(cfg.dataDir, 'timers.json'),
     );
     this.orchestrators = new Orchestrators({
+      attachments: (ids) => this.attachmentsFor(ids),
       workLive: () => this.workLive(),
       holdMachine: (a, by, workId) => this.holdMachine(a, by, workId),
       holdReadback: (machine) => this.holdReadbackOf(machine),
@@ -1530,7 +1531,7 @@ export class Agents {
             cancel_wake: async () => this.cancelWakeTool(info.id),
             blocked_on: async (a) => this.declareBlocked(info.id, a),
             request_pair: async (a) => this.requestPair(info.id, a),
-            hand_up_requests: async (a) => this.orchestrators.handUp(info.id, a as { items: { title: string; brief: string }[]; request?: string }),
+            hand_up_requests: async (a) => this.orchestrators.handUp(info.id, a as { items: HandUpItem[]; request?: string }),
             machine_cleanup: async (a) => this.workerCleanup(info, m, a.dry_run === true),
             firewall_remove_gone: async () => this.workerRemoveGone(info, m),
             message_pair: async (a) => this.messagePair(info, a),
@@ -12080,7 +12081,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         'file_follow_ups',
-        `File the follow-ups a worker handed up on a request ([follow-ups to file], w2969) in one call, each with its title and brief as the worker wrote it and related to that request, through request_work and its limits, except the filings limit: they have a budget of their own, ${FOLLOW_UP_FILINGS_PER_MESSAGE} between two messages of your person in any turn (w9350), so a standing decision to file them files a whole backlog at once. Only when your person asked for that next step or has a standing decision to file them; otherwise ask them first (w5222). With drop true it files nothing and drops them instead (w6581): when your person already decided against them or they are outdated, with reason quoting your person’s words or naming that fact; the request then no longer waits on them, and their card goes.`,
+        `File the follow-ups a worker handed up on a request ([follow-ups to file], w2969) in one call, each with its title, brief, repo (default: that request’s) and attachments as the worker gave them and related to that request, through request_work and its limits, except the filings limit: they have a budget of their own, ${FOLLOW_UP_FILINGS_PER_MESSAGE} between two messages of your person in any turn (w9350), so a standing decision to file them files a whole backlog at once. Only when your person asked for that next step or has a standing decision to file them; otherwise ask them first (w5222). With drop true it files nothing and drops them instead (w6581): when your person already decided against them or they are outdated, with reason quoting your person’s words or naming that fact; the request then no longer waits on them, and their card goes.`,
         {
           request: z.string().min(2).max(16).describe('The request they were handed up on, e.g. "w5196".'),
           items: z.array(z.number().int().min(1)).max(100).optional().describe('Which, by their number in the message (default: all). A request can hold more than one hand-up’s worth (each takes 10, and they add up), so any subset goes in one call (w9430).'),
@@ -12092,7 +12093,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         'record_decline',
-        `Record that your person decided against an idea (w7316), said in chat or an ask_person answer ("don't file that"), so request_work holds a later filing of it with their words. Drops, cancels and declined intakes with a note record one by themselves. Its request may be closed. No arguments: lists them.`,
+        `Record that your person decided against an idea (w7316), said in chat or an ask_person answer ("don't file that"), so request_work holds a later filing of it with their words. Drops, declined intakes with a note, and a cancel with a note in a turn your person started record one by themselves; a cancel of your own (a refile, a merge) records none, and reopening a cancelled request in their turn withdraws its decline (w10341). Its request may be closed. No arguments: lists them.`,
         {
           what: z.string().max(300).optional().describe('The idea as a request title would say it: the match is on its words.'),
           request: z.string().max(16).optional().describe('The request it came from ("w6780"), open or closed.'),
