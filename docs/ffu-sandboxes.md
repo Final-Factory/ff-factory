@@ -605,7 +605,7 @@ Otherwise:
   remove stale output (`staleOutput.mode` "on").
 - Under the floor a slot kept because a build ran is judged again every 2 min (`ffuBusyRetryMinutes`, 5, otherwise).
 
-  A slot its worker gave back itself (`ffu-slot release`, which refuses while the checkout holds work) is nobody's: its target
+  A slot given back (by its worker's `ffu-slot release`, which refuses while the checkout holds work, or by the daemon for a take cut off or a start refused) is nobody's: its target
   goes though that worker still runs or waits on CI. One a sweep freed counts as that worker's until it neither runs nor can
   resume. (Until 2026-12-23 a release did not count, and two released slots on m3 kept 21 GB at 13 GB free.) What cannot be told keeps the target too: `slots.json` unreadable or silent about the slot, the portal's
   list of waiting workers not here yet, a link on the way to the folder.
@@ -636,8 +636,10 @@ build reads them, and of ffu's tests only `sim_switch` and `rolling_deploy`, han
 as an item of its own when all of these hold, checked in the plan, again right before the rename and once more after it, each
 time on a fresh process list:
 - no process names it (a relative or Git Bash path too), runs from it or works in it;
-- none of the three scripts, a test of the same name, or a `cargo test` that names `ffu-server` runs anywhere on the machine (one of the whole workspace does not count: most
-  busy slots run one, and the test that reads the folder is seen by its own name once it starts);
+- none of its own users runs anywhere on the machine. For `compat-base` that is `check_snapshot_compat.sh` alone. For `deploy-base`
+  and `sim-switch-b` it is `rolling_deploy.sh`, `sim_switch.sh`, a test of the same name (its compile too), or a `cargo test` that
+  names `ffu-server` (one of the whole workspace does not count: most busy slots run one, and the test that reads the folder is
+  seen by its own name once it starts);
 - no `bash.exe`, `sh.exe`, `cargo.exe` or `ffu*.exe` runs whose command line Windows will not show;
 - nothing in it was written for `ffuNestedSettleMinutes` (60);
 - the process list was read and is not empty;

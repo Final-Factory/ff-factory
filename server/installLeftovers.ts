@@ -673,8 +673,8 @@ export const ffuHolderUp = (holder: string | undefined, guard: CleanupGuard) =>
 
 /**
  * Whose build output a slot's target is, for the floor step (w10337): its holder, else the worker a sweep freed it from. A worker
- * that gave its slot back itself owns nothing there (`ffu-slot release` refuses while the checkout holds work, and the next taker
- * builds over it), so its open request does not keep the target. m3, 2026-12-23: two released slots kept 21 GB that way at 13 GB free.
+ * whose slot was given back (by its `ffu-slot release`, which refuses while the checkout holds work, or by the daemon for a take cut
+ * off or a start refused) owns nothing there: the next taker builds over it. So its open request does not keep the target. m3, 2026-12-23: two released slots kept 21 GB that way at 13 GB free.
  */
 const floorOwner = (slot: { holder?: string; freedFrom?: string } | undefined) => slot?.holder ?? slot?.freedFrom;
 
@@ -1011,18 +1011,27 @@ export async function runsFromDir(target: string, cwdRoot: string, procs: (ProcL
  * so a run elsewhere in the slot's target cannot miss them, and the next run of the script builds its own again.
  */
 export const NESTED_TARGETS = ['compat-base', 'deploy-base', 'sim-switch-b'] as const;
-/** The scripts, and the tests of the same names (`cargo test --test sim_switch`, `sim_switch-<hash>`), which may run without their script. */
-const NESTED_SCRIPT = /(check_snapshot_compat|rolling_deploy|sim_switch)/i;
-/** A path to one of the folders in a form runsFromDir does not match: relative, or Git Bash's `/d/...`. */
-const NESTED_NAME = new RegExp(`[\\\\/](${NESTED_TARGETS.join('|')})(?![\\w.-])`, 'i');
+/**
+ * Who uses which folder. `script`: the scripts, and the tests of the same names (`cargo test --test sim_switch`,
+ * `sim_switch-<hash>`), which may run without their script. `name`: a path to one of the folders in a form runsFromDir does not
+ * match: relative, or Git Bash's `/d/...`. The two server folders share their users; compat-base has only its own script, so a
+ * workspace test run, which compiles and runs sim_switch and rolling_deploy, does not keep it.
+ */
+const COMPAT_USERS = { script: /check_snapshot_compat/i, name: /[\\/]compat-base(?![\w.-])/i, crateTest: false };
+const SERVER_USERS = { script: /(rolling_deploy|sim_switch)/i, name: /[\\/](deploy-base|sim-switch-b)(?![\w.-])/i, crateTest: true };
+/** The users of the folder at `nested`, under its own name or a removal's; every folder's for a name not known here. */
+const nestedUsers = (nested: string) => {
+  const name = path.basename(withoutCleanSuffix(nested)).toLowerCase();
+  return name === 'compat-base' ? [COMPAT_USERS] : name === 'deploy-base' || name === 'sim-switch-b' ? [SERVER_USERS] : [COMPAT_USERS, SERVER_USERS];
+};
 /** The crate those tests are in, tested by hand: they take the folder's path from the environment, which no process list shows. */
 const NESTED_CRATE_TEST = /\bcargo(\.exe)?\b.*\b(t|test|nextest)\b.*\bffu-server\b/i;
 /** Windows gives only a program's name when it may not read its command line (machine/unity.ts parseWinProcs): what it runs is unknown. */
 const NESTED_UNREADABLE = /^(bash|sh|cargo|ffu[\w-]*)\.exe$/i;
 
 /**
- * Why a nested target must stay now, or undefined: a process that names it, runs from it or works in it; one of the scripts
- * running anywhere (between its base build and its use of it, no process names the folder); a write within the settle time; or a
+ * Why a nested target must stay now, or undefined: a process that names it, runs from it or works in it; one of its
+ * scripts running anywhere (between its base build and its use of it, no process names the folder); a write within the settle time; or a
  * process list or places that cannot be read.
  */
 export async function nestedTargetBusy(nested: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined, settleMs: number, now: number, lastWrite?: number): Promise<string | undefined> {
@@ -1030,9 +1039,10 @@ export async function nestedTargetBusy(nested: string, procs: (ProcLite & { expa
   if (procs && !procs.length) return 'the process list came back empty, so a build or a script that uses it cannot be ruled out';
   const runs = await runsFromDir(nested, nested, procs, places);
   if (runs) return runs;
-  const script = procs!.find((p) => NESTED_SCRIPT.test(p.cmd));
+  const users = nestedUsers(nested);
+  const script = procs!.find((p) => users.some((u) => u.script.test(p.cmd)));
   if (script) return `a script or test that uses it runs (pid ${script.pid}: ${script.cmd.slice(0, 120)})`;
-  const other = procs!.find((p) => NESTED_NAME.test(p.cmd) || NESTED_CRATE_TEST.test(p.cmd));
+  const other = procs!.find((p) => users.some((u) => u.name.test(p.cmd) || (u.crateTest && NESTED_CRATE_TEST.test(p.cmd))));
   if (other) return `a process names such a folder, or tests the crate that uses it (pid ${other.pid}: ${other.cmd.slice(0, 120)})`;
   const unread = procs!.find((p) => NESTED_UNREADABLE.test(p.cmd.trim()));
   if (unread) return `the command line of ${unread.cmd.trim()} (pid ${unread.pid}) could not be read, so a script that uses it cannot be ruled out`;
@@ -2178,6 +2188,8 @@ export async function planInstallLeftovers(o: {
         base: slot,
       });
     };
+    // w10356: the nested targets something uses, said below: a pass that left them in silence read as one that had none.
+    const nestedKept: { target: string; path: string; why: string }[] = [];
     // w10356: the unused nested targets of one slot's target, by path with their size and why.
     const nestedOf = async (target: string, id: string) => {
       const out = new Map<string, { bytes: number; why: string }>();
@@ -2187,7 +2199,11 @@ export async function planInstallLeftovers(o: {
       for (const name of [...NESTED_TARGETS, ...copies]) {
         const p = path.join(target, name);
         if (items.has(p) || (!isCargoTarget(p) && !copies.includes(name)) || neverDelete(p, o.guard) || (await linkOnPath(root, p, true))) continue;
-        if (await nestedTargetBusy(p, await expandedProcs(), await places(), s.ffuNestedSettleMinutes * 60_000, now)) continue;
+        const busy = await nestedTargetBusy(p, await expandedProcs(), await places(), s.ffuNestedSettleMinutes * 60_000, now);
+        if (busy) {
+          nestedKept.push({ target, path: p, why: `an ffu slot's nested cargo target ${name} kept: ${busy}` });
+          continue;
+        }
         const bytes = await sizeOf(p);
         out.set(p, { bytes, why: `ffu ${id}'s nested cargo target ${name} (${(bytes / GB).toFixed(1)} GB), the disk is low, no process uses it and nothing in it was written for ${agoText(now - (await newestTopWrite(p)))}; ffu's check script rebuilds it at its next run (w10356)` });
       }
@@ -2390,6 +2406,15 @@ export async function planInstallLeftovers(o: {
       const wholeTaken = items.has(target) && !items.get(target)!.members;
       if (incLeft > 0 && !wholeTaken && !trimmed && incIdle > 0) {
         trim(`no build has written it for ${settleMs / 60_000} min and ffu slots now build with incremental off, as ffu CI does (w5499)${kept ? ` (${kept})` : ''}`);
+      }
+    }
+    for (const k of nestedKept) {
+      // Beside its slot's own kept line it joins that line, so its size is not counted twice.
+      const slotLine = held.find((h) => h.path === k.target);
+      if (slotLine) slotLine.why += `; ${k.why}`;
+      else {
+        const bytes = await sizeOf(k.path);
+        if (bytes >= (o.heldMinBytes ?? 256 * 1024 ** 2)) held.push({ path: k.path, bytes, why: k.why });
       }
     }
     // w10356: each nested target as an item of its own, so it goes though the rest of a busy slot stays. Beside a sweep of the
