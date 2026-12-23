@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { DEAD_MS, MARKER, SLOT_CACHE_TOOLS, SlotCaches, idleSlotCacheFloor, idleSlotCacheFloorMode, mergeBack, slotCacheDir, slotCacheTools, type IdleSlotCacheFloorMode } from "./slotCaches.ts";
+import { DEAD_MS, MARKER, SLOT_CACHE_TOOLS, SlotCaches, idleSlotCacheFloor, idleSlotCacheFloorMode, mergeBack, sharesBlocks, hasBlockClone, slotCacheDir, slotCacheTools, type IdleSlotCacheFloorMode } from "./slotCaches.ts";
 
 /**
  * w10379: under the shared lock "on" the caches of idle light folders stayed for good (biscuit: 57 GB of full copies at 30 GB
@@ -23,7 +23,7 @@ function age(p: string, ms: number) {
   fs.utimesSync(p, when, when);
 }
 
-function keeper(t: TestContext, mode: IdleSlotCacheFloorMode | undefined, o: { free?: number; list?: Sb[]; inUse?: (id: string) => boolean; low?: string; tooFull?: (copies: boolean) => string | undefined; blockClone?: boolean; onRemove?: () => void } = {}) {
+function keeper(t: TestContext, mode: IdleSlotCacheFloorMode | undefined, o: { free?: number; list?: Sb[]; inUse?: (id: string) => boolean; gain?: number; realProbe?: boolean; low?: string; tooFull?: (copies: boolean) => string | undefined; blockClone?: boolean; onRemove?: () => void } = {}) {
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "w10379-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   put(path.join(root, "cache", "uv", "archive-v0", "seed1", "file"), "seed one");
@@ -41,7 +41,7 @@ function keeper(t: TestContext, mode: IdleSlotCacheFloorMode | undefined, o: { f
     // every clone holds 6 GB
     removeTree: async (d) => {
       fs.rmSync(d, { recursive: true, force: true });
-      state.free += 6 * GB;
+      state.free += (o.gain ?? 6) * GB;
       o.onRemove?.();
     },
     log: (l) => log.push(l),
@@ -49,7 +49,7 @@ function keeper(t: TestContext, mode: IdleSlotCacheFloorMode | undefined, o: { f
     keepIdleListed: "kept",
     inUse: o.inUse,
     lowDisk: () => state.low,
-    blockClone: () => o.blockClone ?? false,
+    ...(o.realProbe ? {} : { blockClone: () => o.blockClone ?? false }),
     idleFloorMode: mode,
     tooFull: o.tooFull,
     settleMs: 0,
@@ -191,6 +191,37 @@ test("w10379: a disk with block clones is left alone, on or warn: its caches sha
   }
 });
 
+test("w10379: Windows and macOS are never probed (libuv cannot clone there) and count as disks that share blocks", { skip: process.platform === "linux" }, async (t) => {
+  const p = keeper(t, "on", { free: 10, list: idle("agent1"), realProbe: true });
+  p.clone("agent1", 60);
+  assert.equal(await p.trim(), undefined);
+  assert.ok(p.there("agent1"));
+});
+
+test("w10379: what each system's disk counts as, and the probe leaves nothing behind", (t) => {
+  const d = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "w10379-"));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  assert.equal(sharesBlocks(d, "win32"), true);
+  assert.equal(sharesBlocks(d, "darwin"), true);
+  assert.equal(sharesBlocks(d, "linux"), hasBlockClone(d));
+  assert.deepEqual(fs.readdirSync(d), []);
+});
+
+test("w10379 on: two removals in a row that free next to nothing end the trimming for a day", async (t) => {
+  const p = keeper(t, "on", { free: 10, gain: 0.05, list: idle("agent1", "agent2", "agent3", "agent4") });
+  for (const [i, id] of ["agent1", "agent2", "agent3", "agent4"].entries()) p.clone(id, 60 - i);
+  assert.match((await p.trim()) ?? "", /removed 2 of 4 .*freed next to nothing, so no more go for 24 h/);
+  assert.equal(await p.trim(), undefined);
+  assert.deepEqual(["agent1", "agent2", "agent3", "agent4"].map(p.there), [false, false, true, true]);
+});
+
+test("w10379: only a start is let through on a short disk; a cache folder made for no worker waits", async (t) => {
+  const p = keeper(t, "on", { list: idle("agent1"), low: "the pool's disk is at warn" });
+  assert.match((await p.caches.ensure("agent1", 5_000)) ?? "", /not cloned, the disk is short of space/);
+  await p.caches.ensureStart("agent1", 5_000);
+  assert.ok(p.there("agent1"));
+});
+
 const uvRule = SLOT_CACHE_TOOLS.find((x) => x.dir === "uv")!.merge!;
 /** A slot's uv cache as uv leaves it on Windows: the wheel under a random id, and a pointer file that names it. */
 function wheel(uv: string, name: string, id: string) {
@@ -239,6 +270,42 @@ test("w10379: a pointer goes back only with the archive it names, and one that l
   put(path.join(uv, "wheels-v8", "pypi", "long", "1"), `archive-v0/eee5${" ".repeat(400)}`);
   await mergeBack(uv, seed, uvRule, copyTree, now);
   assert.ok(!fs.existsSync(path.join(seed, "archive-v0", "eee5")));
+});
+
+test("w10379: a download record goes back only when the seed has the archive its pointer names", async (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "w10379-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const seed = path.join(root, "cache", "uv");
+  const uv = path.join(root, "cache", "slots", "agent1", "uv");
+  wheel(seed, "opencv", "aaa1");
+  wheel(uv, "opencv", "bbb2");
+  wheel(uv, "numpy", "ccc3");
+  for (const n of ["opencv", "numpy"]) put(path.join(uv, "wheels-v8", "pypi", n, "1.0-py3-none-any.http"), "record");
+  await mergeBack(uv, seed, uvRule, copyTree, Date.now() + 3600_000);
+  const has = (n: string) => fs.existsSync(path.join(seed, "wheels-v8", "pypi", n, "1.0-py3-none-any.http"));
+  assert.deepEqual([has("opencv"), has("numpy")], [false, true]);
+});
+
+test("w10379: ticks that find the uv seed still being made ready ask once and queue nothing", async (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "w10379-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  put(path.join(root, "cache", "uv", "archive-v0", "seed1", "file"));
+  let asked = 0;
+  const log: string[] = [];
+  const caches = new SlotCaches({
+    root,
+    setting: "on",
+    sandboxes: async () => [{ id: "slot1", idle: true }],
+    copy: copyTree,
+    removeTree: async (d) => fs.rmSync(d, { recursive: true, force: true }),
+    log: (l) => log.push(l),
+    seedReady: () => (asked++, new Promise(() => {})),
+    seedReadyMs: 200,
+  });
+  await Promise.all([caches.tick(), caches.tick(), caches.tick()]);
+  assert.equal(asked, 1);
+  assert.ok(fs.existsSync(slotCacheDir(root, "slot1")), "cloned all the same");
+  assert.equal(log.filter((l) => /could not be made ready/.test(l)).length, 1);
 });
 
 test("w10379: the uv seed is made ready before the clones' lane is taken, then pruned inside it without waiting for it", async (t) => {

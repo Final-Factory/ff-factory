@@ -7003,7 +7003,8 @@ export class Daemon {
    */
   private async uvSeedReady(): Promise<boolean> {
     const dir = this.cfg.root ? workerUvCacheDir(this.cfg.root) : undefined;
-    if (!dir || !fs.existsSync(dir) || this.uvFresh?.dir === dir) return true;
+    // a missing one is made only on Windows, where a prune would make it anew inside the lane
+    if (!dir || this.uvFresh?.dir === dir || (process.platform !== 'win32' && !fs.existsSync(dir))) return true;
     const w = await this.uvRunAs(dir)('uv', []);
     if ('refuse' in w) return false;
     w.done?.();

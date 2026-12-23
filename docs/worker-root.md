@@ -1713,13 +1713,16 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       only a critical disk, or one with no room for a full copy, starts it on a cold cache.
     - `"warn"` (the default) logs what would go, in order, once per change (`warn-only, would remove idle light folders'
       caches`); `"on"` removes; `"off"` does neither. It never does more than `ffuFloorMode`.
-    - Disks with block clones are left alone, since a clone shares its blocks with the seed. Measured 2026-12-23: 42 caches,
+    - Disks with block clones are left alone, since a clone shares its blocks with the seed: Windows and macOS always (Node
+      cannot probe a clone there), Linux where a probe copy shows one (btrfs, xfs). Two removals in a row that free under
+      256 MB end the trimming for 24 h, which also covers a cache folder on another drive. Measured 2026-12-23: 42 caches,
       153.6 GB by size, freed 0.6 GB on m5 (APFS); 27 caches and the seeds, 174 GB by size, hold 17 GB on beast (ReFS).
   - *What goes back to the uv seed* (w10379): uv unpacks a wheel under a random id, so every slot has its own copy of the
     same wheel, and only the pointer in `wheels-v<N>` says which one counts. A merge takes an archive only with a pointer the
     seed lacks. Before, each slot's copy went back as well, unnamed, and into every clone made from that seed until the next
     prune: 158 of the 315 archives in beast's agent11 (6.6 of 7.8 GB) had no pointer, and biscuit's agent6 held the same
     wheels 3 to 5 times. On macOS and Linux the pointer is a symlink, which is never merged, so no archive goes back there.
+    uv's download record beside a pointer (`.http`, `.rev`) goes back only when the seed has the archive.
   - *The seed's prune and the clones' lane* (w10379): on Windows under `"on"` the daemon makes `cache/uv` anew once per
     process, inside the clones' lane. That is now asked for before the lane is taken (`seedReady`). Asked for from inside it,
     by the prune before a clone, the two waited on each other for 35 minutes and the seed was cloned unpruned (`could not be

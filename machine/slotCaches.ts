@@ -34,6 +34,7 @@
  *   macOS and Linux: outside the write set), when every sandbox has its clones. Otherwise it holds off, says why, and warns.
  * Way back: `shared_lock off` and the daemon's restart the update makes; the next workers get the shared seeds again.
  */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { sharedCacheDir } from "./sharedCaches.ts";
@@ -240,17 +241,36 @@ export function missingSlotCaches(
  * file that cannot be written counts as a disk with clones, so nothing is linked on a guess.
  */
 export function hasBlockClone(dir: string): boolean {
-  const a = path.join(dir, `.ff-clone-probe-${process.pid}-${Date.now()}`);
+  return probeBlockClone(dir) !== false;
+}
+
+/**
+ * w10379: whether clones at `dir` share their blocks with the seed, so that removing one frees next to nothing. Windows and
+ * macOS: yes, never probed (libuv answers ENOSYS there whatever the disk does, and the copy tool clones on ReFS and APFS;
+ * an NTFS pool is taken for one too, which only leaves its caches alone). Linux: the probe; a full disk, which cannot
+ * answer, counts as one without clones.
+ */
+export function sharesBlocks(dir: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "win32" || platform === "darwin" || probeBlockClone(dir) === true;
+}
+
+/** The probe itself; undefined when the disk is too full to tell. Its names are random and never followed: a worker may write in `dir`. */
+function probeBlockClone(dir: string): boolean | undefined {
+  const a = path.join(dir, `.ff-clone-probe-${randomUUID()}`);
   const b = `${a}.copy`;
+  const full = (e: unknown) => ["ENOSPC", "EDQUOT"].includes((e as NodeJS.ErrnoException).code ?? "");
   try {
     fs.writeFileSync(a, "x", { flag: "wx" });
-  } catch {
-    return true;
+  } catch (e) {
+    if (!full(e)) return true;
+    fs.rmSync(a, { force: true });
+    return undefined;
   }
   try {
-    fs.copyFileSync(a, b, fs.constants.COPYFILE_FICLONE_FORCE);
+    fs.copyFileSync(a, b, fs.constants.COPYFILE_FICLONE_FORCE | fs.constants.COPYFILE_EXCL);
     return true;
   } catch (e) {
+    if (full(e)) return undefined;
     const code = (e as NodeJS.ErrnoException).code;
     return !(code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EXDEV" || code === "EINVAL" || code === "ENOSYS");
   } finally {
@@ -425,6 +445,8 @@ export interface SlotCachesDeps {
    * seed is cloned without a prune. Missing: it always can.
    */
   seedReady?: () => Promise<boolean>;
+  /** w10379: how long the clones' lane waits for it (default SEED_READY_MS). */
+  seedReadyMs?: number;
   /**
    * w9062: why the disk is short of space now (the daemon's low-space signal), or undefined. While it says so no clone is
    * made or refreshed: a sandbox without one keeps the shared seeds under "warn" and starts its own empty under "on".
@@ -478,6 +500,12 @@ export function idleSlotCacheFloor(o: { asked: unknown; floorMode: "off" | "warn
 }
 /** w10379: between a trim and the next look at the free space. */
 export const TRIM_SETTLE_MS = 5_000;
+/** w10379: a removal that frees less than this gained next to nothing (a full copy holds 2 to 7 GB, measured on biscuit). */
+export const TRIM_GAIN_BYTES = 256 * 2 ** 20;
+/** w10379: how long no cache is trimmed after two such removals in a row. */
+export const TRIM_NO_GAIN_MS = 24 * 3600_000;
+/** w10379: how long the clones' lane waits for the uv seed before it clones it without a prune. */
+export const SEED_READY_MS = 10 * 60_000;
 
 /**
  * w8594 (lothsahn: "The recent cleanups--why did they not get cleaned up by the daemon automatically?"): daemon.json
@@ -835,12 +863,16 @@ export async function mergeBack(
       if (to) names.set(e.rel, to);
     }
   const named = new Set(names.values());
+  // the entries go first, whatever order the disk lists them in: a pointer whose entry did not arrive stays out
+  const isEntry = (e: { rel: string }) => !!rule.named?.entries.test(topOf(e.rel));
+  list.sort((a, b) => Number(isEntry(b)) - Number(isEntry(a)));
   for (const e of list) {
     const dst = path.join(seed, e.rel);
     if (fs.existsSync(dst)) continue;
-    if (e.dir && rule.named?.entries.test(topOf(e.rel)) && !named.has(e.rel)) continue;
-    // the entries go first (mergeEntries lists archive-v* before wheels-v*): a pointer whose entry did not arrive stays out
-    const to = names.get(e.rel);
+    if (e.dir && isEntry(e) && !named.has(e.rel)) continue;
+    // uv's record of a download (`<wheel>.http`, `.rev`) names the same entry as the pointer beside it, and goes with it
+    const beside = rule.named && !e.dir ? /^(.+)\.(?:http|rev)$/.exec(e.rel)?.[1] : undefined;
+    const to = names.get(e.rel) ?? (beside && pointerTarget(path.join(clone, beside), rule.named!.entries));
     if (to && !fs.existsSync(path.join(seed, to))) continue;
     const tmp = path.join(stage, `${process.pid}-${now}-${n}-${path.basename(dst)}`);
     try {
@@ -952,17 +984,30 @@ export class SlotCaches {
 
   /** w10379: seedReady's last answer; a throw, or no answer within `ms`, is no. */
   private seedOk = false;
-  private async askSeedReady(ms?: number): Promise<void> {
+  /** One question at a time: it may wait for both lanes, and every further one would queue behind it there. */
+  private seedAsked?: Promise<boolean>;
+  private async askSeedReady(ms: number): Promise<void> {
     if (!this.d.seedReady) {
       this.seedOk = true;
       return;
     }
-    const asked = this.d.seedReady();
-    this.seedOk = await (ms === undefined ? asked : within(asked, ms, "the uv seed")).catch(() => false);
+    const asked = (this.seedAsked ??= this.d.seedReady().catch(() => false).finally(() => (this.seedAsked = undefined)));
+    this.seedOk = await within(asked, ms, "the uv seed").catch(() => false);
   }
 
+  private laneAsking = false;
+  private seedSaid = false;
   private async clonesLane(): Promise<string | undefined> {
-    await this.askSeedReady();
+    // an earlier tick still waits for the seed, and goes on by itself
+    if (this.laneAsking) return undefined;
+    this.laneAsking = true;
+    try {
+      await this.askSeedReady(this.d.seedReadyMs ?? SEED_READY_MS);
+    } finally {
+      this.laneAsking = false;
+    }
+    if (!this.seedOk && !this.seedSaid) this.d.log("slot caches: the uv seed could not be made ready; it is cloned without a prune until it is (w10379)");
+    this.seedSaid = !this.seedOk;
     // an ensure, an exclusive step or a later tick took the lane while this waited
     if (this.busy) return this.stuckLine();
     this.take("the pool's sandboxes");
@@ -1208,9 +1253,13 @@ export class SlotCaches {
   async ensure(sandbox: string, waitMs = 5 * 60_000, start = false): Promise<string | undefined> {
     if (this.d.setting === "off" || !okSandboxId(sandbox)) return undefined;
     const until = this.now() + waitMs;
+    const dir = slotCacheDir(this.d.root, sandbox);
+    const due = () =>
+      missingSlotCaches(this.d.root, sandbox, undefined, undefined, this.d.setting === "on").length > 0 ||
+      (!start && this.now() - (readMarker(dir)?.made ?? 0) > (this.d.refreshMs ?? REFRESH_MS));
     this.waiters++;
     try {
-      await this.askSeedReady(waitMs);
+      if (due()) await this.askSeedReady(waitMs);
       while (this.busy) {
         if (this.now() > until) throw new Error(`a tick still ran after ${Math.round(waitMs / 1000)} s; ${sandbox} is cloned at a later tick`);
         await new Promise((r) => setTimeout(r, 250));
@@ -1220,15 +1269,11 @@ export class SlotCaches {
     }
     this.take(`ensure ${sandbox}`);
     try {
-      const dir = slotCacheDir(this.d.root, sandbox);
-      const due =
-        missingSlotCaches(this.d.root, sandbox, undefined, undefined, this.d.setting === "on").length > 0 ||
-        (!start && this.now() - (readMarker(dir)?.made ?? 0) > (this.d.refreshMs ?? REFRESH_MS));
       // review w8154 (c): never while its uv clone is being pruned (pass picks it up at a later tick)
-      if (!due || this.pruningUv(sandbox)) return undefined;
+      if (!due() || this.pruningUv(sandbox)) return undefined;
       const low = this.lowNow();
       // w10379: a short disk is no reason to start a worker on cold caches, which it fills again by download; a full one is
-      const full = low && this.trimMode() !== "off" ? this.tooFull(dir) : low;
+      const full = low && start && this.trimMode() !== "off" ? this.tooFull() : low;
       if (full) return `slot caches: ${sandbox}: not cloned, the disk is short of space (${full}) (w9062)`;
       const any = !start && this.seeds().some((t) => fs.existsSync(path.join(dir, t.dir)));
       return await this.attempt(sandbox, any, until);
@@ -1253,11 +1298,13 @@ export class SlotCaches {
     return this.d.idleFloorMode ?? "off";
   }
 
-  /** w10379: tooFull for clones made at `dir`; a throw counts as too full. */
-  private tooFull(dir: string): string | undefined {
+  /** w10379: tooFull for clones made now; a throw counts as too full. The disk is asked at `cache/slots`, never in a worker's own folder. */
+  private tooFull(): string | undefined {
     try {
-      fs.mkdirSync(dir, { recursive: true });
-      return this.d.tooFull?.(!(this.d.blockClone ?? hasBlockClone)(dir));
+      const slots = slotCachesRoot(this.d.root);
+      fs.mkdirSync(slots, { recursive: true });
+      if (!plainDirAt(slots, this.d.root, path.relative(this.d.root, slots))) return `${slots} is no plain folder`;
+      return this.d.tooFull?.(!(this.d.blockClone ?? sharesBlocks)(slots));
     } catch (e) {
       return (e as Error).message;
     }
@@ -1589,12 +1636,13 @@ export class SlotCaches {
    * pruneDead keeps under the shared lock "on", the longest untouched first, one at a time until the floor is met. Judged as
    * pruneDead judges them (idle, untouched DEAD_MS, no worker that runs, starts or has an open request: inUse), and again
    * right before each goes. The free space is read before and after each, so the line says what a cache really held: a block
-   * clone shares its blocks with the seed. "warn" logs each once per change and removes nothing. A disk with block clones is
+   * clone shares its blocks with the seed, and a pool on another drive gains nothing: two removals in a row that free under
+   * TRIM_GAIN_BYTES end the trimming for TRIM_NO_GAIN_MS. "warn" logs each once per change and removes nothing. A disk with block clones is
    * left alone: 42 caches of 153.6 GB freed 0.6 GB on m5 (APFS), and 27 of 174 GB hold 17 GB with their seeds on beast (ReFS).
    */
   async trimIdle(o: { floorBytes: number; free: () => Promise<number | undefined> }): Promise<string | undefined> {
     const mode = this.trimMode();
-    if (mode === "off" || this.pruning) return undefined;
+    if (mode === "off" || this.pruning || this.now() < this.trimHeldUntil) return undefined;
     this.pruning = true;
     try {
       const start = await o.free();
@@ -1602,7 +1650,7 @@ export class SlotCaches {
       const root = this.d.root;
       const slots = slotCachesRoot(root);
       if (!fs.existsSync(slots) || !plainDirAt(slots, root, path.relative(root, slots))) return undefined;
-      if ((this.d.blockClone ?? hasBlockClone)(slots)) return undefined;
+      if ((this.d.blockClone ?? sharesBlocks)(slots)) return undefined;
       const found = ((await this.readSandboxes()) ?? [])
         .filter((s) => s.idle && LIGHT_SANDBOX.test(s.id) && !this.busyWith(s.id))
         .map((s) => ({ id: s.id, dir: slotCacheDir(root, s.id) }))
@@ -1625,6 +1673,8 @@ export class SlotCaches {
       const removed: string[] = [];
       const failed: string[] = [];
       let free = start;
+      let small = 0;
+      let held = "";
       for (const f of found) {
         if (free >= o.floorBytes || this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS)) break;
         if ((this.goneRetryAt.get(f.id) ?? -Infinity) > this.now()) continue;
@@ -1636,10 +1686,16 @@ export class SlotCaches {
         if ("removed" in r) removed.push(`${f.id} (untouched ${hours(f.touched)}${now === undefined ? "" : `, free space ${now >= free ? "+" : "-"}${gb(Math.abs(now - free))}`})`);
         else failed.push(r.failed);
         if (now === undefined) break;
+        if ("removed" in r) small = now - free < TRIM_GAIN_BYTES ? small + 1 : 0;
         free = now;
+        if (small >= 2) {
+          this.trimHeldUntil = this.now() + TRIM_NO_GAIN_MS;
+          held = `. The last ${small} freed next to nothing, so no more go for ${TRIM_NO_GAIN_MS / 3600_000} h`;
+          break;
+        }
       }
       if (!removed.length && !failed.length) return undefined;
-      const l = `${head}; removed ${removed.length} of ${found.length} idle light folders' caches${removed.length ? `: ${removed.join(", ")}` : ""}${failed.length ? `; failed, tried again in ${RETRY_MS / 60_000} min: ${failed.join("; ")}` : ""}; now ${gb(free)} free. A worker that starts there gets fresh clones first (w10379)`;
+      const l = `${head}; removed ${removed.length} of ${found.length} idle light folders' caches${removed.length ? `: ${removed.join(", ")}` : ""}${failed.length ? `; failed, tried again in ${RETRY_MS / 60_000} min: ${failed.join("; ")}` : ""}; now ${gb(free)} free${held}. A worker that starts there gets fresh clones first (w10379)`;
       this.d.log(l);
       return l;
     } finally {
@@ -1648,6 +1704,8 @@ export class SlotCaches {
   }
   /** w10379: under "warn", the last change of each cache already named. */
   private trimWarned = new Map<string, number>();
+  /** w10379: no trim before this (two removals in a row freed next to nothing). */
+  private trimHeldUntil = -Infinity;
 
   /** One sandbox at most: the first that lacks a cache, else the first idle one due its refresh. */
   private async pass(): Promise<string | undefined> {
