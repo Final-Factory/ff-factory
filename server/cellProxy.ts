@@ -1009,6 +1009,37 @@ export class CellProxy {
     if (!b || this.now() - b.at > BADGE_MAX_AGE_MS) return undefined;
     return b.counts[user.toLowerCase()] ?? 0;
   }
+
+  /**
+   * w10801: Ask a cell to trigger an immediate `--only <cell>` update-all roll (POST /internal/cell-update).
+   * Cells running code older than w10801 answer 404 (logged quietly; their scheduled task still rolls them).
+   */
+  async triggerCellUpdate(cellId: string, opts: { sha?: string; immediate?: boolean } = {}): Promise<{ ok: boolean; status: number; body: string }> {
+    const cell = this.d.projects.cellOf(cellId);
+    if (!cell) return { ok: false, status: 404, body: 'no cell' };
+    const body = { ...(opts.sha ? { sha: opts.sha } : {}), immediate: opts.immediate ?? true };
+    const r = await this.call(cell, 'POST', '/internal/cell-update', body, true);
+    if (r.status >= 200 && r.status < 300) {
+      this.log(`cell ${cell.id}: triggered on-demand cell update${opts.sha ? ` for ${opts.sha.slice(0, 9)}` : ''}`);
+      return { ok: true, status: r.status, body: r.body };
+    }
+    if (r.status === 404) {
+      this.log(`cell ${cell.id}: POST /internal/cell-update answered 404 (cell runs code older than w10801; scheduled updater will roll it)`);
+      return { ok: false, status: 404, body: r.body };
+    }
+    this.log(`cell ${cell.id}: POST /internal/cell-update failed (${r.status || 'unreachable'}): ${r.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+    return { ok: false, status: r.status, body: r.body };
+  }
+
+  /** w10801: Trigger an immediate update on every configured project cell (called right after a hub deploy verifies). */
+  async triggerAllCellUpdates(opts: { sha?: string; immediate?: boolean } = {}): Promise<Array<{ id: string; ok: boolean; status: number; body: string }>> {
+    return Promise.all(
+      this.d.projects.cells().map(async (cell) => ({
+        id: cell.id,
+        ...(await this.triggerCellUpdate(cell.id, opts)),
+      })),
+    );
+  }
 }
 
 function parsed(text: string): unknown {
