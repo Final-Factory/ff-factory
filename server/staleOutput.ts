@@ -396,6 +396,8 @@ export async function cleanupPass(o: {
   own?: { plan(): Promise<OwnLeftoverPlan>; run(plan: OwnLeftoverPlan): Promise<CleanupRun> };
   /** w9564: dead slot caches (machine/slotCaches.ts), pruned right after ownRemove and before the long walks. */
   deadSlotCaches?: () => Promise<string | undefined>;
+  /** w10379: idle light folders' slot caches (machine/slotCaches.ts trimIdle), just before `floor` and under the same floor. */
+  idleCaches?: () => Promise<string | undefined>;
   /** w9564: skip `.ffclean-*` folders that failed with ENOTEMPTY while unchanged. */
   failedLeftovers?: FailedLeftoverCache;
   /** w10337: the last step that removes anything (server/ffuFloor.ts): released ffu slots' whole targets, only while the drive is still under the FFU floor. */
@@ -528,6 +530,7 @@ export async function cleanupPass(o: {
     if (plan.strays?.length && o.endStrays) await o.endStrays(plan.strays).catch(() => undefined);
     await removeNow('removeStale', plan.items);
   }
+  if (o.idleCaches && !dry && o.mode === 'on') await timed('idle slot caches', () => o.idleCaches!().catch(() => undefined));
   // w10337: after everything safer went. A warm target is taken only when nothing else made the room.
   const floor = o.floor;
   if (floor && !dry && o.mode === 'on') {

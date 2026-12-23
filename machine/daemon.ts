@@ -52,7 +52,7 @@ import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
 import { slotAnchor, slotDirsToMake, slotFenceLine, slotFenceMode, slotFenceSetting, slotLinkOnTheWay, slotScope, watchSlotFence, type SlotScope } from './slotFence.ts';
-import { DaemonWrites, SlotCaches, asDaemonWrite, deadSlotCacheMode, deadSlotCacheModeLine, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
+import { DaemonWrites, SlotCaches, asDaemonWrite, deadSlotCacheMode, deadSlotCacheModeLine, idleSlotCacheFloor, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersBroker, processStartTimes } from './playersBroker.ts';
@@ -656,6 +656,13 @@ export interface DaemonConfig {
    */
   deadSlotCacheMode?: 'off' | 'warn' | 'on';
   /**
+   * w10379: daemon.json `idleSlotCacheFloorMode`, every OS: whether a clean-up pass under the FFU floor takes the slot caches of
+   * idle light folders, the longest untouched first, until the floor is met (machine/slotCaches.ts trimIdle), and a worker that
+   * starts in such a folder gets its clones made first, on a short disk too. warn (the default) only logs which would go; off:
+   * neither. Never more than ffuFloorMode. Takes effect at the daemon's next start.
+   */
+  idleSlotCacheFloorMode?: 'off' | 'warn' | 'on';
+  /**
    * w9062: daemon.json `slotCacheLinks`, Linux only: "off" makes every slot cache clone a full copy again where the disk has
    * no block clone (ext4). Unset or anything else: the seeds' content-addressed entries (uv archive-v0, npm content-v2,
    * Playwright revisions) are hard-linked into each clone there, never under sharedLock "on" (machine/slotCaches.ts
@@ -1017,6 +1024,10 @@ const UV_FRESH_WAIT_MS = 35 * 60_000;
 const SLOT_REMOVE_TIMEOUT_MS = 30 * 60_000;
 /** w6393: how long a light folder's create waits for its cache clones before it answers: below the portal's 60 s for the create (server/machines.ts createLightFolder). */
 const LIGHT_CLONE_WAIT_MS = 45_000;
+/** w10379: how long a sandbox whose worker is starting counts as in use, whether or not the worker comes up. */
+const STARTING_MS = 5 * 60_000;
+/** w10379: what one light folder's clones take where they are full copies (biscuit's largest: 8.5 GB, 2026-12-23), rounded up. */
+const CLONE_COPY_GB = 10;
 /** How often the status reads the ffu slots again (w5912): a git status and a few stats per held slot, in a child process. */
 const FFU_REPORT_MS = 2 * 60_000;
 /** The link heartbeat (w4926): a ping every LINK_BEAT_MS; the portal is called silent after LINK_DEAD_MS with nothing from it. */
@@ -2784,6 +2795,8 @@ export class Daemon {
             ),
           // w6044: the released ffu slots' targets taken first, before the slow steps a restart cuts off.
           floor: this.ffuFloorStep(),
+          // w10379: before the released slots' targets, which cost a build: a slot cache is cloned again in seconds
+          idleCaches: this.slotCachesMemo ? () => this.slotCachesMemo!.trimIdle({ floorBytes: cargoFloorGB(this.currentPool()?.diskWarnGB) * 1024 ** 3, free: this.sandboxFree }) : undefined,
           first: this.ffuFirstStep(low, guard, '', !!opts.critical),
           // w8522: then the slots' stale units and over-cap trims by ffuFirstSweepMode, after the released targets went.
           firstSweep: this.ffuFirstSweep(low, guard, !!opts.critical),
@@ -6088,6 +6101,20 @@ export class Daemon {
     return all;
   }
 
+  /** w10379: the sandboxes (lowercased) a worker is starting in, and until when that counts if it never comes up. */
+  private startingIn = new Map<string, number>();
+  /** w10379: the clones a starting worker's light folder lacks (slotCaches.ts ensureStart), within the create op's time. */
+  private async startClones(sandbox: string): Promise<void> {
+    try {
+      const sc = this.slotCaches;
+      if (!sc || !isLightId(sandbox)) return;
+      const line = await within(this.sharedWrite(() => sc.ensureStart(sandbox, LIGHT_CLONE_WAIT_MS - 5_000), this.cacheSeeds()), LIGHT_CLONE_WAIT_MS, `the slot caches of ${sandbox}`);
+      if (line) log(`${line} (before its worker started, w10379)`);
+    } catch (e) {
+      log(`slot caches: ${sandbox}: ${(e as Error).message}; its worker starts without them (w10379)`);
+    }
+  }
+
   /** w10397: what prepareRun made or read for a session's next start, by session id. */
   private readonly preparedRuns = new Map<string, PreparedRun>();
 
@@ -6099,6 +6126,9 @@ export class Daemon {
   private async prepareRun(id: string, spec: LaunchSpec): Promise<void> {
     this.preparedRuns.delete(id);
     if (!spec.sandbox) return;
+    // w10379: first, so no trim takes the caches of a folder whose worker is on its way up (sandboxInUse), then the ones it lacks
+    this.startingIn.set(spec.sandbox.toLowerCase(), Date.now() + STARTING_MS);
+    await this.startClones(spec.sandbox);
     const root = this.cfg.root;
     const run: PreparedRun = { at: 0, dirs: new Set() };
     const step = async (what: string, f: () => Promise<void>) => {
@@ -6839,6 +6869,11 @@ export class Daemon {
   }
 
   private slotCachesMemo?: SlotCaches | null;
+  /** w10379: what the trim of idle light folders' caches does on this computer, and its start line. */
+  private idleCacheFloor() {
+    return idleSlotCacheFloor({ asked: this.cfg.idleSlotCacheFloorMode, floorMode: runnerFirstSettings(this.cfg).ffuFloorMode, deadMode: deadSlotCacheMode(this.cfg.deadSlotCacheMode), lockOn: this.sharedLock === 'on', hosted: this.hosted });
+  }
+
   /**
    * w5615: the clone keeper, with a worker root. w8088: under off too, where it only removes the folders of gone sandboxes
    * (SlotCaches.tick): a machine that had warn or on keeps its clones otherwise.
@@ -6846,6 +6881,8 @@ export class Daemon {
   private get slotCaches(): SlotCaches | undefined {
     if (this.slotCachesMemo === undefined) {
       const root = this.cfg.root;
+      const idleFloor = this.idleCacheFloor();
+      if (root) log(idleFloor.line);
       this.slotCachesMemo =
         root
           ? new SlotCaches({
@@ -6896,10 +6933,17 @@ export class Daemon {
               // w8623: a worker resumed in an idle light folder gets no ensure(); under sharedLock "on" it would run on missing clones
               ...(this.sharedLock === 'on' ? { keepIdleListed: 'sharedLock "on": a worker resumed in its folder would start with empty caches until the clones\' next pass' } : {}),
               inUse: (id) => this.sandboxInUse(id),
+              idleFloorMode: idleFloor.mode,
+              tooFull: (copies) => {
+                const d = this.pool?.diskState();
+                if (d?.level === 'critical') return `the pool's disk is at critical`;
+                const need = (this.currentPool()?.diskCriticalGB ?? DISK_CRITICAL_GB_DEFAULT) + CLONE_COPY_GB;
+                return copies && d?.freeBytes !== undefined && d.freeBytes < need * 1024 ** 3 ? `under ${need} GB free, and clones are full copies here` : undefined;
+              },
               // w9062: hard links where a Linux disk has no block clone; the uv seed pruned before it is cloned; no clone
               // while the disk is short of space (the clean-up's soft threshold, or the pool's disk at warn or worse)
               hardLinks: process.platform === 'linux' && this.cfg.slotCacheLinks !== 'off',
-              ...(this.uvPruner ? { pruneSeedUv: (ms: number) => this.uvPruner!.fresh(ms) } : {}),
+              ...(this.uvPruner ? { pruneSeedUv: (ms: number) => this.uvPruner!.fresh(ms), seedReady: () => this.uvSeedReady() } : {}),
               lowDisk: () => {
                 const level = this.pool?.diskState().level ?? 'ok';
                 if (level !== 'ok') return `the pool's disk is at ${level}`;
@@ -6981,6 +7025,21 @@ export class Daemon {
       }
       return uvWriterArgv(process.platform, { fence: this.workerFence, linuxLock: this.writeLock }, cmd, argv, dir);
     };
+  }
+
+  /**
+   * w10379: whether a prune of the workers' `cache/uv` needs the slot caches' lanes no more (SlotCaches.seedReady): the
+   * folder was made anew by this process, now if it was not yet. A refusal (the fence off, a link on the way) is logged by
+   * the prune itself, not here.
+   */
+  private async uvSeedReady(): Promise<boolean> {
+    const dir = this.cfg.root ? workerUvCacheDir(this.cfg.root) : undefined;
+    // a missing one is made only on Windows, where a prune would make it anew inside the lane
+    if (!dir || this.uvFresh?.dir === dir || (process.platform !== 'win32' && !fs.existsSync(dir))) return true;
+    const w = await this.uvRunAs(dir)('uv', []);
+    if ('refuse' in w) return false;
+    w.done?.();
+    return true;
   }
 
   private uvFresh?: { dir: string; id: string };
@@ -8447,6 +8506,7 @@ export class Daemon {
   private sandboxInUse(id: string): boolean {
     if (!this.welcomed || !this.owners) return true;
     const lower = id.toLowerCase();
+    if ((this.startingIn.get(lower) ?? 0) > Date.now()) return true;
     if (Object.values(this.owners).some((o) => o.sandbox?.toLowerCase() === lower)) return true;
     for (const [sid, e] of this.entries) {
       if (e.spec?.sandbox?.toLowerCase() === lower && (this.sessionLive(sid) || this.resumable.has(sid))) return true;
