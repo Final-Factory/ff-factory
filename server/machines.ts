@@ -1923,7 +1923,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightCap?: boolean; lightRetire?: boolean; childDaemons?: boolean; fullProfileChild?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightCap?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; cellSecrets?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -2038,6 +2038,11 @@ export class MachineManager {
   /** Whether a connected daemon runs its agents in agent hosts that outlive it (w605): its hello said so. */
   agentHostsOf(id: string): boolean {
     return this.isOnline(id) && !!this.hellos.get(id)?.agentHosts;
+  }
+
+  /** w10802: whether this machine's connected daemon declared itself a child daemon managed and rolled by its parent daemon. */
+  isChildManaged(id: string): boolean {
+    return !!this.hellos.get(id)?.childManaged;
   }
 
   /**
@@ -2669,6 +2674,22 @@ export class MachineManager {
     const cell = this.cfg.cellMode?.project;
     if (!cell || workerInstall) return undefined;
     return `this portal is the cell of the project "${cell}": it installs no daemon on ${id} itself, since its own would take the place of the hub's (the FFFactoryDaemon task). Give the project the computer from the hub: PUT /api/admin/projects/${cell}/machines/${id} there (w8913, docs/multi-project.md)`;
+  }
+
+  /**
+   * w10802: Explicit redeploy endpoint (`POST /api/machines/:id/redeploy`). Worker-root installs are never redeployed over ssh;
+   * refuse them with an actionable error instead of silently returning HTTP 200 from setRootSettings.
+   */
+  redeployMachine(id: string, force = false): Machine {
+    const key = id.trim().toLowerCase();
+    const prev = this.store.machines.get(key);
+    if (!prev) throw new Error(`no machine "${key}"`);
+    if (prev.root) {
+      throw new Error(
+        `${prev.id} is a worker root install (${prev.root}): it cannot be redeployed over ssh via /redeploy. Update it over its daemon's link (ops_worker machine_update or automatic rollout after a portal deploy), or run the worker installer's update on the machine itself.`,
+      );
+    }
+    return this.deployMachine({ id: key, force });
   }
 
   /**
@@ -3634,7 +3655,7 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightCap ? { lightCap: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightCap ? { lightCap: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one

@@ -134,6 +134,8 @@ export interface RolloutHost {
   linkProblem?(id: string): string | undefined;
   /** Its install has no portal ssh (w4674, server/machines.ts noSshProblem): nothing is run on it over ssh. */
   noSsh?(id: string): boolean;
+  /** w10802: child daemon managed and rolled by its parent daemon on the hub: skipped by cell MachineRollout. */
+  childManaged?(id: string): boolean;
   /** The installer's form over the daemon's link, to the deployed commit: its update job's report (server/machines.ts linkUpdate). */
   linkUpdate?(id: string, form: 'update' | 'tools', commit: string, timeoutMs?: number): Promise<LinkUpdateReport>;
   /** Send the report to a person's orchestrator, or (no person) the dispatcher. */
@@ -230,6 +232,8 @@ export interface RolloutDeps {
   tools?: () => boolean;
   /** w10137: canary machine id updated and smoke-checked first (default `'lothdesktop'`; empty/null disables canary gating). */
   canary?: () => string | null | undefined;
+  /** w10802: daemon-link-only mode (used in project cells / cellMode): never falls back to ssh for updates, tools, or rollbacks. */
+  linkOnly?: () => boolean;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   limits?: Partial<typeof ROLLOUT_LIMITS>;
@@ -430,9 +434,11 @@ export class MachineRollout {
         }
         if (m.local) {
           Object.assign(o, { status: 'skipped', note: "the portal's own host: the portal runs its daemon itself" });
+        } else if (this.d.host.childManaged?.(m.id)) {
+          Object.assign(o, { status: 'skipped', note: 'child daemon: updated by its parent daemon on the hub' });
         } else if (!m.root) {
           Object.assign(o, { status: 'skipped', note: 'not a worker root install: updated another way (the portal redeploys it itself once idle)' });
-        } else if (!this.viaLink(m.id) && (!SAFE_TARGET.test(m.target) || !SAFE_ROOT.test(m.root) || /\s/.test(m.root))) {
+        } else if (!this.viaLink(m.id) && !this.isLinkOnly() && (!SAFE_TARGET.test(m.target) || !SAFE_ROOT.test(m.root) || /\s/.test(m.root))) {
           Object.assign(o, { status: 'skipped', note: 'its ssh target or root folder has characters this will not pass to a shell' });
         } else if (!this.d.host.online(m.id)) {
           if (!o.note?.startsWith('offline')) o.note = 'offline';
@@ -442,9 +448,9 @@ export class MachineRollout {
           o.note = 'connected, but its daemon has not said hello yet';
           if (this.isCanary(m.id)) break;
           continue;
-        } else if (!this.viaLink(m.id) && this.d.host.linkProblem?.(m.id)) {
-          // A connected daemon is not sent to ssh (w1918): said why, and tried again at the next deploy.
-          Object.assign(o, { status: 'failed', note: this.d.host.linkProblem(m.id), at: new Date(this.now()).toISOString() });
+        } else if (!this.viaLink(m.id) && (this.d.host.linkProblem?.(m.id) || this.isLinkOnly() || this.d.host.noSsh?.(m.id))) {
+          // A connected daemon is not sent to ssh (w1918), and cell/noSsh rollouts never fall back to ssh (w10802).
+          Object.assign(o, { status: 'failed', note: this.d.host.linkProblem?.(m.id) ?? 'daemon-link updates only (no ssh)', at: new Date(this.now()).toISOString() });
           console.log(`machine rollout: ${m.id}: failed (${o.note})`);
           if (this.isCanary(m.id)) this.haltFromCanary(m.id, o.note ?? 'link problem');
         } else if (o.asleepUntil && this.needsUpdate(m.id, sha) && Date.parse(o.asleepUntil) > this.now()) {
@@ -588,6 +594,11 @@ export class MachineRollout {
   /** Its daemon updates over its own link (w1596): the rollout uses that, and ssh only for a daemon that does not. */
   private viaLink(id: string): boolean {
     return !!this.d.host.linkUpdate && !!this.d.host.link?.(id);
+  }
+
+  /** w10802: link-only rollout (cellMode): never runs ssh for updates, tools, or rollbacks. */
+  private isLinkOnly(): boolean {
+    return !!this.d.linkOnly?.();
   }
 
   /**
@@ -735,7 +746,7 @@ export class MachineRollout {
         } catch {
           o.rollback = 'failed';
         }
-      } else if (!host.noSsh?.(m.id)) {
+      } else if (!this.isLinkOnly() && !host.noSsh?.(m.id)) {
         try {
           const rb = await host.ssh(m.target, this.installCommand(m, sha, before), this.lim.installMs);
           rolledBack = rb.code === 0 || (await this.waitOnline(m.id));
@@ -813,7 +824,7 @@ export class MachineRollout {
       Object.assign(o, { status: 'failed', note: `${why}; the daemon is online (${host.daemon(m.id) ?? 'commit unknown'}) and keeps working` });
       return;
     }
-    if (before && SHA.test(before)) {
+    if (before && SHA.test(before) && !this.isLinkOnly() && !host.noSsh?.(m.id)) {
       try {
         const r = await host.ssh(m.target, this.installCommand(m, sha, before), this.lim.installMs);
         o.summary = [...(o.summary ?? []), ...installerSummary(`${r.stdout}\n${r.stderr}`).map((l) => `rollback: ${l}`)].slice(-18);
@@ -928,7 +939,7 @@ export class MachineRollout {
         // node's rule never reached lothdesktop or BEAST). The portal's ssh to an administrator's Windows account is
         // elevated (administrators_authorized_keys, w568), and the same tools run there makes the rules.
         const warned = t.warnings ?? [];
-        if (m.platform === 'win32' && SAFE_TARGET.test(m.target) && !this.d.host.noSsh?.(m.id) && t.status === 'ok' && warned.some((w) => w.includes('Windows Firewall'))) {
+        if (m.platform === 'win32' && SAFE_TARGET.test(m.target) && !this.isLinkOnly() && !this.d.host.noSsh?.(m.id) && t.status === 'ok' && warned.some((w) => w.includes('Windows Firewall'))) {
           console.log(`machine rollout: ${m.id}: a firewall rule is missing; the tools run again over ssh, elevated`);
           try {
             const s = await this.d.host.ssh(m.target, workerToolsRemote({ root: m.root!, platform: m.platform }, this.state.sha!), this.lim.toolsMs);
@@ -941,6 +952,8 @@ export class MachineRollout {
         }
       } else if (this.d.host.linkProblem?.(m.id)) {
         Object.assign(t, { status: 'failed', note: this.d.host.linkProblem(m.id) });
+      } else if (this.isLinkOnly() || this.d.host.noSsh?.(m.id)) {
+        Object.assign(t, { status: 'failed', note: 'daemon-link updates only (no ssh)' });
       } else {
         const r = await this.d.host.ssh(m.target, workerToolsRemote({ root: m.root!, platform: m.platform }, this.state.sha!), this.lim.toolsMs);
         Object.assign(t, toolsResult(r.code, `${r.stdout}\n${r.stderr}`));

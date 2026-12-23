@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { linkReportSummary } from './machineRollout.ts';
+import path from 'node:path';
+import { readJsonDurable, writeJsonDurable } from './durable.ts';
+import { ROLLOUT_LIMITS, linkReportSummary } from './machineRollout.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from './machineProtocol.ts';
 import { MACHINE_ID } from './machineTokens.ts';
 import type { Requester } from '../shared/types.ts';
@@ -16,11 +18,13 @@ import type { Requester } from '../shared/types.ts';
 
 /** Cap each report's log tail sent over /internal/machine-update-status so the JSON stays well under CellProxy's 64 KB limit. */
 export const CELL_UPDATE_LOG_MAX = 16 * 1024;
+export const CELL_MACHINE_UPDATES_FILE = 'cell-machine-updates.json';
 const MAX_JOBS = 50;
 const JOB_TTL_MS = 60 * 60_000;
 const DEFAULT_WAIT_ONLINE_MS = 45_000;
 const DEFAULT_POLL_MS = 5_000;
-const DEFAULT_MAX_WAIT_MS = 25 * 60_000;
+/** w10802: matches ROLLOUT_LIMITS.toolsLinkMs so hub polling does not time out during long tools runs. */
+export const DEFAULT_MAX_WAIT_MS = ROLLOUT_LIMITS.toolsLinkMs;
 const MAX_CONSECUTIVE_POLL_ERRORS = 12;
 
 /** Allowed LinkUpdateFlags keys accepted over /internal/machine-update (rejects arbitrary keys). */
@@ -104,6 +108,8 @@ export interface CellMachineUpdateSnapshot {
 
 export interface CellMachineUpdateDeps {
   project: string;
+  /** w10802: cell data directory for persisting job snapshots across cell restarts. */
+  dataDir?: string;
   machine(id: string): { id: string; root?: string; local?: boolean; platform?: string } | undefined;
   canLink(id: string): boolean;
   linkProblem?(id: string): string | undefined;
@@ -164,15 +170,47 @@ const defaultSleep = (ms: number) => new Promise<void>((resolve) => {
 export class CellMachineUpdates {
   private readonly d: CellMachineUpdateDeps;
   private readonly jobs = new Map<string, CellMachineUpdateSnapshot>();
+  private readonly file?: string;
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly waitOnlineMs: number;
 
   constructor(d: CellMachineUpdateDeps) {
     this.d = d;
+    this.file = d.dataDir ? path.join(d.dataDir, CELL_MACHINE_UPDATES_FILE) : undefined;
     this.now = d.now ?? Date.now;
     this.sleep = d.sleep ?? defaultSleep;
     this.waitOnlineMs = d.waitOnlineMs ?? DEFAULT_WAIT_ONLINE_MS;
+    this.load();
+  }
+
+  private load() {
+    if (!this.file) return;
+    const saved = readJsonDurable<CellMachineUpdateSnapshot[]>(this.file, { generations: 0 });
+    if (!Array.isArray(saved)) return;
+    let changed = false;
+    for (const j of saved) {
+      if (!j || typeof j.jobId !== 'string' || typeof j.machine !== 'string') continue;
+      if (!j.done) {
+        j.done = true;
+        j.status = 'failed';
+        j.finishedAt = new Date(this.now()).toISOString();
+        j.error = 'cell restarted while this update job was in flight; check the machine status to see whether the update landed';
+        changed = true;
+      }
+      this.jobs.set(j.jobId, j);
+    }
+    this.prune();
+    if (changed) this.save();
+  }
+
+  private save() {
+    if (!this.file) return;
+    try {
+      writeJsonDurable(this.file, [...this.jobs.values()], { generations: 0 });
+    } catch (e) {
+      this.d.log(`cell ${this.d.project}: could not save machine update jobs: ${(e as Error).message}`);
+    }
   }
 
   /** Handle POST /internal/machine-update. Validates synchronously and starts the async job. */
@@ -204,6 +242,7 @@ export class CellMachineUpdates {
       startedAt: new Date(this.now()).toISOString(),
     };
     this.jobs.set(jobId, job);
+    this.save();
     this.d.log(`cell ${this.d.project}: starting daemon-link update for ${m.id} (job ${jobId.slice(0, 8)}, tools=${tools}, restartAfterTools=${restartAfterTools})`);
     void this.run(job, flags);
     return { status: 200, body: { ok: true, jobId, machine: m.id, tools, restartAfterTools } };
@@ -224,10 +263,12 @@ export class CellMachineUpdates {
       if (error) job.error = error;
       job.done = true;
       job.finishedAt = new Date(this.now()).toISOString();
+      this.save();
     };
     try {
       const updateReport = await this.d.linkUpdate(job.machine, flags);
       job.update = trimReport(updateReport);
+      this.save();
       if (!updateReport.ok) {
         this.d.log(`cell ${this.d.project}: daemon-link update for ${job.machine} did not succeed (ok=false, deferred=${updateReport.deferred ?? 'none'})`);
         return finish('failed');
@@ -237,6 +278,7 @@ export class CellMachineUpdates {
         return finish('ok');
       }
       job.status = 'tools';
+      this.save();
       const ready = await this.waitFor(() => this.d.canLink(job.machine), this.waitOnlineMs);
       if (!ready) {
         this.d.log(`cell ${this.d.project}: ${job.machine} did not reconnect with link support before tools step`);
@@ -245,12 +287,14 @@ export class CellMachineUpdates {
       this.d.log(`cell ${this.d.project}: starting daemon-link tools step for ${job.machine} (job ${job.jobId.slice(0, 8)})`);
       const toolsReport = await this.d.linkTools(job.machine);
       job.toolsReport = trimReport(toolsReport);
+      this.save();
       if (!toolsReport.ok) {
         this.d.log(`cell ${this.d.project}: daemon-link tools step for ${job.machine} failed (exit ${toolsReport.exit})`);
         return finish('failed');
       }
       if (job.restartAfterTools) {
         job.status = 'restarting';
+        this.save();
         this.d.log(`cell ${this.d.project}: restarting ${job.machine}'s daemon after tools step so it picks up newly installed pinned binaries`);
         try {
           await this.d.linkRestart(job.machine);

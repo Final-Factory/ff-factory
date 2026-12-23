@@ -1454,13 +1454,16 @@ export class Agents {
       },
     });
     // After a verified portal deploy, every worker machine's daemon is updated by FF Factory itself (w887), and its agent tools (w1476).
+    // w10802: also enabled in cellMode (daemon link-only, noSsh-safe) for standalone cell machines, skipping child-managed daemons.
     this.rollout = new MachineRollout({
       dataDir: cfg.dataDir,
-      enabled: () => !dryRun() && !cfg.cellMode && cfg.machines?.autoUpdateAfterDeploy !== false,
+      enabled: () => !dryRun() && cfg.machines?.autoUpdateAfterDeploy !== false,
       // ...and publishes the latest agent tools on them (w1476).
       tools: () => cfg.machines?.publishAgentToolsAfterDeploy !== false,
-      // w10137: canary machine updated and smoke-checked first (default lothdesktop).
-      canary: () => cfg.machines?.rolloutCanary ?? 'lothdesktop',
+      // w10137: canary machine updated and smoke-checked first (default lothdesktop on hub; disabled by default in cellMode).
+      canary: () => cfg.machines?.rolloutCanary ?? (cfg.cellMode ? null : 'lothdesktop'),
+      // w10802: project cells never run ssh; standalone cell machines update over their daemon link only.
+      linkOnly: () => !!cfg.cellMode,
       host: {
         machines: () => machines.list().map((m) => ({ id: m.id, root: m.root, platform: m.platform, target: m.ssh ? `${m.ssh.user}@${m.ssh.host}` : m.host, local: m.local })),
         online: (id) => machines.isOnline(id),
@@ -1473,6 +1476,17 @@ export class Agents {
         link: (id) => machines.canLink(id),
         linkProblem: (id) => machines.sshProblem(id),
         noSsh: (id) => !!machines.noSshProblem(id),
+        childManaged: (id) => {
+          if (machines.isChildManaged(id)) return true;
+          if (!cfg.cellMode) return false;
+          // Fallback for child daemons connected before w10802 added hello.childManaged:
+          // child daemons live under ff-<project> and never offer selfUpdate.
+          const rec = store.machines.get(id);
+          if (!rec || machines.canLink(id)) return false;
+          const tag = `ff-${cfg.cellMode.project}`.toLowerCase();
+          const base = (p?: string) => (p ? p.replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.toLowerCase() : undefined);
+          return base(rec.root) === tag || base(rec.appDir ? path.dirname(rec.appDir) : undefined) === tag;
+        },
         linkUpdate: (id, form, commit, timeoutMs) => machines.linkUpdate(id, { form, commit, ...(timeoutMs ? { timeoutMs } : {}) }),
         tell: (person, text) => {
           const to = person ? this.orchestrators.personalFor(person, isPortalOnlyHub(cfg)).info.id : store.orchestratorId;
@@ -3286,12 +3300,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (owed) console.log(`auto-compact: ${owed} compaction(s) owed across the restart`);
     // w10644: if a portal restart cut off the ops worker mid-turn, OpsWorker.start() automatically recovers it
     // (delivering a preserved result if one was produced, else waiting for the old process to exit and retrying cleanly).
-    // w8913 (docs/multi-project.md §4.8): a project's cell runs neither; they are the host's.
+    // w8913 (docs/multi-project.md §4.8): a project's cell runs no ops worker (it is the host's);
+    // w10802: MachineRollout runs in cellMode too (daemon link-only, skipping child-managed daemons).
     const opsCut = cutOff.find((i) => i.id === OPS_ID);
     if (!this.cfg.cellMode) {
       this.ops.start(undefined, { cutOff: opsCut, skipRecovery: dryRun() });
-      this.rollout.start();
     }
+    this.rollout.start();
     this.standing.boot();
     this.orchestrators.boot();
     void this.refreshRecentCommits();
