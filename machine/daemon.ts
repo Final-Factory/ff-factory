@@ -138,7 +138,7 @@ import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
 import { FfuBusyRetry } from './ffuBusyRetry.ts';
 import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, staleOutputSettings, type StaleContext, type StalePlace } from '../server/staleOutput.ts';
 import { MACHINE_CLEANUP_DEFAULTS } from '../server/config.ts';
-import { editorFolderOf, mentions, ownRecheck, planOwnLeftovers, playerSlotRoots, runOwnLeftovers, type OwnLeftoverInputs } from '../server/ownLeftovers.ts';
+import { editorFolderOf, ownRecheck, planOwnLeftovers, playerSlotRoots, procNaming, runOwnLeftovers, type OwnLeftoverInputs } from '../server/ownLeftovers.ts';
 import { hubEditorDirs, hubListedEditors, linuxEditorFenceFor, listWinDialogs, lowEditorFenceIn, macEditorFenceFor, macEditorStatusDir, realDeps as realUnityDeps, type EditorFence, type LandlockEditorFence, type LowEditorFence, type SeatbeltEditorFence } from './unity.ts';
 import { listMacDialogs } from './macDialogs.ts';
 import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './unityReaper.ts';
@@ -3331,8 +3331,8 @@ export class Daemon {
     if (!seed) return;
     const procs = await this.procs().catch(() => undefined);
     if (!procs) return void log(`clean-up: the Library seed's stale cache entries wait: the running processes could not be read`);
-    const user = procs.find((pr) => mentions(pr.cmd, seed));
-    if (user) return void log(`clean-up: the Library seed's stale cache entries wait: a running process names ${seed} (${user.cmd.slice(0, 160)})`);
+    const user = await procNaming(procs.map((pr) => pr.cmd), seed);
+    if (user) return void log(`clean-up: the Library seed's stale cache entries wait: a running process names ${seed} (${user.slice(0, 160)})`);
     const project = path.dirname(seed);
     const deadline = Date.now() + TRIM_DEFAULTS.timeoutMs;
     if (dryRun) {
