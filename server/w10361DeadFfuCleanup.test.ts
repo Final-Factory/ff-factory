@@ -159,6 +159,42 @@ test('w10361: busy runner _work/_temp prunes old unused entries predating the cu
   assert.match((await runnerBusyNow(async () => procs, () => NOW, () => jobLog(jobStart), async () => [])({ rule: 'ffu-runner-temp', path: internalDir, runner })) ?? '', /runner internal/);
 });
 
+test('w10361: runnerBusyNow ignores rename-bumped ctimeMs on movedTo during putBackIfUsed while still catching fresh pre-rename ctimeMs', async (t) => {
+  const root = mk(t, 'w10361-putback-');
+  const runner = path.join(root, 'ffu-runners', 'ffu-test-1');
+  const tempDir = path.join(runner, '_work', '_temp');
+  const oldEntry = path.join(tempDir, 'target');
+  fs.mkdirSync(oldEntry, { recursive: true });
+  fs.writeFileSync(path.join(oldEntry, 'data.bin'), 'x');
+  const realNow = Date.now();
+  touchTree(oldEntry, realNow - 10 * DAY);
+
+  // Before rename: fresh ctimeMs (e.g. archive extracted right now with old preserved mtime) is kept.
+  const preCheck = await runnerBusyNow(async () => [], () => Date.now(), () => undefined, async () => [])({
+    rule: 'ffu-runner-temp',
+    path: oldEntry,
+    runner,
+  });
+  assert.match(preCheck ?? '', /since the plan: written/);
+
+  // Simulate an entry that was created 2 h ago (old ctimeMs before rename) and then renamed by runCleanup -> putBackIfUsed
+  // at real Date.now() (which bumps doomed's ctimeMs to Date.now() on Windows and POSIX).
+  let postRenameCalls = 0;
+  const busy = (it: Parameters<ReturnType<typeof runnerBusyNow>>[0]) => {
+    if (it.movedTo) postRenameCalls++;
+    return runnerBusyNow(async () => [], () => (it.movedTo ? Date.now() : realNow + 2 * HOUR), () => undefined, async () => [])(it);
+  };
+  const run = await runCleanup(
+    [{ path: oldEntry, rule: 'ffu-runner-temp', why: 'old entry', base: runner, runner }],
+    guardOf(root),
+    busy,
+  );
+  assert.equal(postRenameCalls, 1);
+  assert.equal(run.failed.length, 0, `unexpected failures: ${JSON.stringify(run.failed)}`);
+  assert.equal(run.removed.length, 1);
+  assert.equal(fs.existsSync(oldEntry), false);
+});
+
 test('w10361: freshly extracted archive in _work/_temp with old preserved mtime is spared by ctimeMs', async (t) => {
   const root = mk(t, 'w10361-ctime-');
   const now = Date.now();
