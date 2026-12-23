@@ -71,6 +71,35 @@ test('w10318: no scoreboard query reads a whole table, or a repository\'s every 
     }
   }));
 
+// Live, each answer waited for a turn of the portal's busy loop, and 400 reads in a row took 18 s with fast queries.
+test('w10318: a scoreboard asks for what it can at once, not one read after another', () =>
+  withFixture(async (h) => {
+    let reads = 0;
+    let turns = 0;
+    let waiting: (() => void)[] = [];
+    const read: ReadRows = (sql, ...args) =>
+      new Promise((resolve, reject) => {
+        reads++;
+        if (!waiting.length)
+          setImmediate(() => {
+            turns++;
+            const now = waiting;
+            waiting = [];
+            for (const answer of now) answer();
+          });
+        waiting.push(() => {
+          try {
+            resolve(h.all(sql, ...args));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      });
+    await buildScoreboard(h, { repo: FFU_REPO, comparePr: 300, nowMs: FIXTURE_NOW, spend, read });
+    assert.ok(reads > 200, `${reads} reads`);
+    assert.ok(turns <= 50, `${turns} turns for ${reads} reads`);
+  }, 0.3));
+
 test('w10318: a reader answers many reads, passes on an error, and refuses once it is closed', () =>
   withFixture(async (h) => {
     const reader = h.reader();
