@@ -388,6 +388,10 @@ export function timedRank(places: readonly Computer[], prefs: PlacementPrefs = {
  * brief), about 15% of 64 GB.
  */
 export const RAM_BUSY_PCT = 85;
+/** w10285: memory headroom (GB) game/build placement reserves beside running CI jobs (matches machine/unitySlots.ts). */
+export const GAME_CI_MEM_UNITY_GB = 10;
+export const GAME_CI_MEM_JOB_GB = 10;
+export const GAME_CI_MEM_RESERVE_GB = 4;
 
 /**
  * Room scores closer than this count as even: the next piece of work goes to the one with fewer live agents, then to
@@ -427,6 +431,13 @@ export function busyReasons(p: Computer): string[] {
   else if (p.midTurn >= totalCap) out.push(`${p.midTurn} agents mid-turn of ${totalCap}`);
   const pct = memPct(p);
   if (pct !== undefined && pct >= RAM_BUSY_PCT) out.push(`RAM ${pct}% used`);
+  else if (p.ciBusy && p.ciBusy > 0 && p.memTotalBytes && p.memUsedBytes !== undefined) {
+    const freeGB = (p.memTotalBytes - p.memUsedBytes) / 1024 ** 3;
+    const needGB = GAME_CI_MEM_UNITY_GB + p.ciBusy * GAME_CI_MEM_JOB_GB + GAME_CI_MEM_RESERVE_GB;
+    if (freeGB < needGB) {
+      out.push(`${freeGB.toFixed(1)} GB RAM free with ${p.ciBusy} CI job${p.ciBusy === 1 ? '' : 's'} running (game/build work needs ${needGB} GB)`);
+    }
+  }
   if (!p.freeSandboxes && p.sandboxes >= p.maxSandboxes) out.push(`no free sandbox (${p.sandboxes} of ${p.maxSandboxes} made, all in use)`);
   const editors = editorsFull(p);
   if (editors) out.push(editors);

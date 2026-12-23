@@ -232,14 +232,17 @@ export interface PrFacts {
   author: string;
 }
 
-/** One job of a run, from `GET /repos/{repo}/actions/runs/{id}/jobs` (w8162). */
+/** One job of a run, from `GET /repos/{repo}/actions/runs/{id}/jobs` (w8162, w10285). */
 export interface RunJob {
+  id?: number;
   name: string;
   status: string;
   conclusion: string | null;
   /** The runner it ran on; empty for a job that never started (cancelled before a runner took it). */
   runnerName: string;
   completedAt: string | null;
+  runAttempt?: number;
+  steps?: { name: string; status?: string; conclusion: string | null }[];
 }
 
 /** The jobs of a run, each checked; a bad entry is dropped. */
@@ -249,18 +252,31 @@ export function parseJobs(body: unknown): RunJob[] {
     const j = obj(raw);
     if (!j || typeof j.name !== 'string' || typeof j.status !== 'string') continue;
     const done = typeof j.completed_at === 'string' && Number.isFinite(Date.parse(j.completed_at)) ? new Date(Date.parse(j.completed_at)).toISOString() : null;
+    const steps = Array.isArray(j.steps)
+      ? (j.steps as unknown[])
+          .map(obj)
+          .filter((s): s is Record<string, unknown> => !!s && typeof s.name === 'string')
+          .map((s) => ({
+            name: s.name as string,
+            ...(typeof s.status === 'string' ? { status: s.status } : {}),
+            conclusion: typeof s.conclusion === 'string' ? s.conclusion : null,
+          }))
+      : undefined;
     out.push({
+      ...(typeof j.id === 'number' && Number.isInteger(j.id) && j.id > 0 ? { id: j.id } : {}),
       name: j.name,
       status: j.status,
       conclusion: typeof j.conclusion === 'string' ? j.conclusion : null,
       runnerName: typeof j.runner_name === 'string' ? j.runner_name : '',
       completedAt: done,
+      ...(typeof j.run_attempt === 'number' && Number.isInteger(j.run_attempt) && j.run_attempt > 0 ? { runAttempt: j.run_attempt } : {}),
+      ...(steps !== undefined ? { steps } : {}),
     });
   }
   return out;
 }
 
-/** The three reads the watch needs; injected in tests. */
+/** The reads (and w10285 single-job infra rerun) the watch needs; injected in tests. */
 export interface MasterBatchGh {
   /** The newest runs of the workflow on `branch` (default the reader's own, master), newest first. */
   runs(repo: string, workflow: string, branch?: string): Promise<BatchRun[]>;
@@ -269,6 +285,10 @@ export interface MasterBatchGh {
   pr(repo: string, number: number): Promise<PrFacts | undefined>;
   /** Every job of the run, finished or not (w8162: ffu's red-main notice on the first red leg). */
   jobs?(repo: string, runId: number): Promise<RunJob[]>;
+  /** w10285: one job's log by id, for machine-kill classification; `{ missing: true }` on 404/BlobNotFound. */
+  jobLogById?(repo: string, jobId: number): Promise<string | { missing: true }>;
+  /** w10285: trigger a single automatic re-run of one job killed by an infrastructure/OOM fault. */
+  rerunJob?(repo: string, jobId: number): Promise<void>;
 }
 
 /** The workflow's runs from `GET /repos/{repo}/actions/workflows/{workflow}/runs`, each checked; a bad entry is dropped. */
@@ -337,6 +357,24 @@ export function ghMasterBatch(runnerFor: (what: string) => Runner, o: { branch?:
       return { body: typeof p.body === 'string' ? p.body : '', title: typeof p.title === 'string' ? cleanLine(p.title, 200) : '', url: typeof p.url === 'string' ? p.url : '', author: cleanLine(String(obj(p.author)?.login ?? ''), 60) };
     },
     jobs: async (repo, runId) => parseJobs(JSON.parse(await call(`the jobs of run ${runId} of ${repo}`, [`repos/${repo}/actions/runs/${runId}/jobs?per_page=100`]))),
+    jobLogById: async (repo, jobId) => {
+      const what = `the log of job ${jobId} of ${repo}`;
+      const logs = `repos/${repo}/actions/jobs/${jobId}/logs`;
+      try {
+        try {
+          return await call(what, ['--allow-escape-sequences', logs], 120_000);
+        } catch (e) {
+          if (!/unknown flag/i.test((e as Error).message)) throw e;
+          return await call(what, [logs], 120_000);
+        }
+      } catch (e) {
+        if (/\b404\b|BlobNotFound|Not Found/i.test((e as Error).message)) return { missing: true };
+        throw e;
+      }
+    },
+    rerunJob: async (repo, jobId) => {
+      await call(`rerun job ${jobId} of ${repo}`, ['-X', 'POST', `repos/${repo}/actions/jobs/${jobId}/rerun`], 30_000);
+    },
   };
 }
 
