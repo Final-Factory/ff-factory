@@ -110,6 +110,34 @@ test('w7004 step 6: the agents\' python is put at tools\\python by the pinned uv
   assert.ok(pinnedAgentPythonReady(root).ok);
 });
 
+test('w10265: the copy has a python3.exe with python.exe\'s bytes, and one placed before gets it in place, its stamp still good', async (t) => {
+  const root = tmpDir('agent-python-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal((await ensureAgentPython(root, deps().d))?.status, 'installed');
+  const exe = path.join(agentPythonDir(root), 'python.exe');
+  const py3 = path.join(agentPythonDir(root), 'python3.exe');
+  assert.deepEqual(fs.readFileSync(py3), fs.readFileSync(exe));
+  const st = JSON.parse(fs.readFileSync(agentPythonStamp(root), 'utf8'));
+  assert.equal(st.files['python3.exe'], st.files['python.exe'], 'a new copy has it in its stamp');
+  // As every copy placed before w10265: no python3.exe, in the folder or the stamp.
+  fs.rmSync(py3);
+  delete st.files['python3.exe'];
+  fs.writeFileSync(agentPythonStamp(root), JSON.stringify(st));
+  assert.ok(pinnedAgentPythonReady(root).ok, 'agents keep the old copy until the update adds it');
+  const a = deps();
+  assert.deepEqual(await ensureAgentPython(root, a.d), { dir: agentPythonDir(root), status: 'current' });
+  assert.equal(a.uvCalls.length, 0, 'added in place, not placed again');
+  assert.deepEqual(fs.readFileSync(py3), fs.readFileSync(exe));
+  assert.match(a.lines.join('\n'), /added python3\.exe/);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['python', 'python.json'], 'no stage is left');
+  assert.ok(pinnedAgentPythonReady(root).ok);
+  const b = deps();
+  assert.equal((await ensureAgentPython(root, b.d))?.status, 'current');
+  assert.doesNotMatch(b.lines.join('\n'), /added/);
+  fs.writeFileSync(py3, 'tampered');
+  assert.match(pinnedAgentPythonReady(root).why, /python3\.exe/, 'other bytes under that name are refused');
+});
+
 test('w7004 step 6: a failed uv, a build that says another version, or no pinned uv leaves what was there and only warns', async (t) => {
   const root = tmpDir('agent-python-');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
