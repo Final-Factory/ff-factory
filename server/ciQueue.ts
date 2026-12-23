@@ -28,7 +28,7 @@
 // - A repo-wide hold (an owner's, a trunk-red hold, a mass merge; w7945, w9701) is this queue's paused state: while one
 //   holds, the queue cancels and admits nothing (the hold does its own cancels and paced give-backs), so no run is
 //   cancelled twice by two mechanisms; the runs re-pushed when it clears enter the queue like any other.
-import type { CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
+import type { CiQueueCancel, CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
 import { priorityIndex } from '../shared/types.ts';
 import type { ActionsRunner } from './repoCi.ts';
 
@@ -187,6 +187,19 @@ export function placeOf(s: CiQueueState | undefined, ref: string, head: string |
   const refs = order ?? s!.entries.map((x) => x.ref);
   const i = refs.findIndex((r) => r.toLowerCase() === e.ref.toLowerCase());
   return { place: i < 0 ? refs.length : i + 1, of: Math.max(refs.length, i + 1), entry: e };
+}
+
+/** How long a run the queue cancelled is remembered after its last hold back (w10624). */
+export const CANCEL_MEMORY_MS = 7 * 24 * 60 * 60_000;
+
+/** w10624: the queue's own cancel of `ref`'s run at `head`, not started again since; undefined: it cancelled none there. */
+export function cancelOf(s: CiQueueState | undefined, ref: string, head: string | undefined): CiQueueCancel | undefined {
+  return head ? s?.cancelled?.find((x) => x.ref.toLowerCase() === ref.toLowerCase() && sameSha(x.head, head)) : undefined;
+}
+
+/** The held-back entry a remembered cancel stands for. */
+export function entryOf(x: CiQueueCancel): CiQueueEntry {
+  return { ref: x.ref, head: x.head, run: x.run, since: x.since, why: 'queue' };
 }
 
 export function sameSha(a: string, b: string): boolean {

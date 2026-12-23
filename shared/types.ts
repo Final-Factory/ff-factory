@@ -3629,9 +3629,24 @@ export interface CiQueueEntry {
   conflict?: string;
 }
 
+/**
+ * w10624: a run FF Factory's CI queue cancelled and has not started again yet. It outlives its entry (which ends when its wait
+ * goes), so a wait set again on the same head reads as held back and gets its place back, never as a plain cancel.
+ */
+export interface CiQueueCancel {
+  ref: string;
+  head: string;
+  run: number;
+  since: string;
+  /** The last look that held it back (forgotten CANCEL_MEMORY_MS later). */
+  at: string;
+}
+
 /** w9702: a repo's CI queue state (AppSettings.ciQueue). */
 export interface CiQueueState {
   entries: CiQueueEntry[];
+  /** w10624: the runs it cancelled and has not started again, one a pull request. */
+  cancelled?: CiQueueCancel[];
   /** w10518: since when, without a break, a frantic run or a trunk fix has waited for a runner (ISO); absent when none does. */
   franticSince?: string;
   /** The last look that read the runners and runs (fail open: past QUEUE_STALE_MS a held-back wait wakes as before). */

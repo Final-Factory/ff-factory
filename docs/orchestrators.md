@@ -1946,6 +1946,12 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
   cannot stop the rest. Runs the queue does not order (FFBox, Ben's pushes, main's) can still pass a frantic one.
 - **Held back:** a run queued in GitHub past the room (and one place more) is cancelled while it is still queued, so no
   runner time is lost. Its worker's CI wait reads `held back in FF Factory's CI queue, place N of M` and does not wake.
+- **Across restarts (w10624):** each hold back and admission is in the saved state before GitHub is asked, so a portal
+  that stops in the middle of a look (any deploy) knows its own cancels when it starts again. The queue also remembers the
+  runs it cancelled (`cancelled` in its state) until they run again, 7 days at most: a wait set again on such a head gets
+  its place back instead of reading as "cancelled, not failed", and its merge on green stays. Only a cancelled run is
+  started again; one that finished meanwhile keeps its result. (On 2026-12-23 a deploy at 16:06:26Z came seconds after
+  ffu#3196 and #3200 were held back, the state was only saved at the look's end, and both waits were cleared.)
 - **Admitted** as runners free, in order, on today's trunk: if the branch already holds the trunk's tip its run is
   re-run; otherwise FF Factory merges the trunk in on GitHub (update-branch), the wait moves to the new head, and that
   push starts a fresh run. A conflict wakes the worker to resolve, `ff-pr push` and block again; it keeps its place by
