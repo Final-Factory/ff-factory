@@ -66,6 +66,8 @@ const BRANCH = 'main';
  * so a restart does not tell old reds again.
  */
 const RED_NOTICE_MS = 60 * 60_000;
+/** w10322: how long after a run ended a refused automatic rerun of its machine-killed job is tried again. */
+const RERUN_RETRY_MS = 10 * 60_000;
 const KEEP_NOTICED = 100;
 /** w8162 review: how long after a red ci.yml run on main starts culprit.yml is still read: the batch (up to ~5 h), the late plan (1 h), the bisect (6 h) and its queue. */
 const CULPRIT_DUE_MS = 14 * 3_600_000;
@@ -568,8 +570,12 @@ export class FfuPostMergeWatch {
         else realRed.push(j);
       }
       if (!realRed.length && infraKills.length) {
+        // w10322: GitHub refuses to rerun a job while its run still goes ("already running", HTTP 403), and a leg that goes red
+        // later may be a real one: look again at each change of the run, and settle it once the run has ended.
+        if (run.status !== 'completed') continue;
         const rerunJobs = (this.data.rerunJobs ??= []);
         const rerunIds: number[] = [];
+        let refused = false;
         for (const { job: j } of infraKills) {
           const attempt = j.runAttempt ?? run.attempt;
           if (j.id && attempt === 1 && !rerunJobs.includes(j.id) && this.gh.rerunJob) {
@@ -578,9 +584,15 @@ export class FfuPostMergeWatch {
               rerunJobs.push(j.id);
               rerunIds.push(j.id);
             } catch (e) {
+              refused = true;
               console.warn(`ffu post-merge: run ${run.id} job ${j.id}: automatic infra rerun failed: ${(e as Error).message}`);
             }
           }
+        }
+        // A refused rerun is tried again at the next look (the jobs are read again for it), then settled without one.
+        if (refused && !rerunIds.length && now - Date.parse(run.updatedAt) <= RERUN_RETRY_MS) {
+          this.jobsReadAt.delete(key);
+          continue;
         }
         const summary = infraKills.map(({ job: j, fault }) => `${cleanLine(j.name, 60)} (${fault.kind}: ${cleanLine(fault.reason, 120)})`).join('; ');
         try {

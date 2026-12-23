@@ -76,8 +76,9 @@ test('w10285: FfuPostMergeWatch suppresses red-main alarm, triggers one automati
     id: 51237712274,
     attempt: 1,
     sha: TIP,
-    status: 'in_progress',
-    conclusion: null,
+    // w10322: settled once the run has ended: GitHub refuses a job's rerun while its run still goes.
+    status: 'completed',
+    conclusion: 'failure',
     createdAt: '2026-12-23T03:27:06.000Z',
     updatedAt: '2026-12-23T03:46:38.000Z',
     url: 'https://github.com/Final-Factory/ffu/actions/runs/51237712274',
@@ -124,6 +125,88 @@ test('w10285: FfuPostMergeWatch suppresses red-main alarm, triggers one automati
   assert.match(alarms[0]!, /\[ffu main RED\].*check-oracle/);
   assert.deepEqual(reruns, [158266743251], 'real test failure must not be auto-rerun');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('w10322: a machine kill in a run still going is settled when the run ends: a later real red alarms, a refused rerun is tried again', async () => {
+  const setup = () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10322-'));
+    const alarms: string[] = [];
+    const verdicts: PostMergeVerdict[] = [];
+    const reruns: number[] = [];
+    const LOTH: Requester = { userId: 'lothsahn', displayName: 'Lothsahn' };
+    const run: BatchRun = {
+      id: 51258057318,
+      attempt: 1,
+      sha: TIP,
+      status: 'in_progress',
+      conclusion: null,
+      createdAt: '2026-12-23T03:27:06.000Z',
+      updatedAt: '2026-12-23T03:46:38.000Z',
+      url: 'https://github.com/Final-Factory/ffu/actions/runs/51258057318',
+    };
+    const st = { run, jobs: [CHECK_ORACLE_JOB], refuse: 0, now: NOW, tried: 0 };
+    const gh: MasterBatchGh = {
+      runs: async (_repo, wf) => (wf === 'ci.yml' ? [st.run] : []),
+      jobLog: async () => undefined,
+      pr: async () => undefined,
+      jobs: async () => st.jobs,
+      jobLogById: async (_repo, id) => (id === CHECK_ORACLE_JOB.id ? RUN_51237712274_OOM_LOG : '2026-12-23T03:50:00Z ##[error]The operation was canceled.'),
+      rerunJob: async (_repo, id) => {
+        st.tried++;
+        // GitHub's own answer on run 51258057318 at 06:50:51Z.
+        if (st.run.status !== 'completed' || st.refuse-- > 0) throw new Error('The workflow run containing this job is already running (HTTP 403)');
+        reruns.push(id);
+      },
+    };
+    const watch = new FfuPostMergeWatch({
+      cfg: { dataDir: dir, ffuPostMerge: { enabled: true } },
+      store: { work: new Map() } as never,
+      identity: { systemPayer: () => LOTH, requester: () => LOTH } as never,
+      orchestrators: { tellPostMergeRevert: () => undefined, toPeople: (_to: Requester[], text: string) => { alarms.push(text); } } as never,
+      gh,
+      now: () => st.now,
+      onVerdict: (_repo, v) => verdicts.push(v),
+    });
+    return { dir, st, watch, alarms, verdicts, reruns };
+  };
+  const end = (st: { run: BatchRun }) => { st.run = { ...st.run, status: 'completed', conclusion: 'failure', updatedAt: '2026-12-23T03:46:50.000Z' }; };
+
+  // The run still goes: no rerun GitHub would refuse, nothing settled. Then a second leg times out: main is red, and it is said.
+  const a = setup();
+  await a.watch.tick();
+  assert.equal(a.st.tried, 0);
+  assert.equal(a.verdicts.length + a.alarms.length, 0);
+  a.st.jobs = [CHECK_ORACLE_JOB, { ...CHECK_ORACLE_JOB, id: 158335703969, name: 'check-release', conclusion: 'cancelled' }];
+  a.st.run = { ...a.st.run, updatedAt: '2026-12-23T03:46:45.000Z' };
+  await a.watch.tick();
+  assert.equal(a.alarms.length, 1);
+  assert.match(a.alarms[0]!, /\[ffu main RED\].*failed check-release/);
+
+  // Only the machine kill: rerun once the run has ended, and a refusal then is tried again at the next look.
+  const b = setup();
+  await b.watch.tick();
+  end(b.st);
+  b.st.refuse = 1;
+  await b.watch.tick();
+  assert.deepEqual(b.reruns, []);
+  assert.equal(b.verdicts.length, 0);
+  await b.watch.tick();
+  assert.deepEqual(b.reruns, [CHECK_ORACLE_JOB.id]);
+  assert.equal(b.verdicts.length, 1);
+  await b.watch.tick();
+  assert.equal(b.st.tried, 2);
+
+  // Refused past the retry window: settled without a rerun, once.
+  const c = setup();
+  end(c.st);
+  c.st.refuse = 99;
+  c.st.now = Date.parse(c.st.run.updatedAt) + 11 * 60_000;
+  await c.watch.tick();
+  await c.watch.tick();
+  assert.equal(c.st.tried, 1);
+  assert.equal(c.verdicts.length, 1);
+  assert.equal(c.alarms.length + a.verdicts.length + b.alarms.length, 0);
+  for (const x of [a, b, c]) fs.rmSync(x.dir, { recursive: true, force: true });
 });
 
 test('w10285: biscuit memory admission holds Unity player builds during check-oracle (03:31Z-03:46Z numbers) and admits once clear', () => {
