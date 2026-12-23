@@ -187,7 +187,7 @@ import { warmSearchIndex } from './search.ts';
 import { configureAgentAccount } from './agentAccount.ts';
 import { dataGuardSettings, footprint, gzipRatioCached, runDataGuard } from './dataGuard.ts';
 import { cleanMediaTrouble, mediaTroubleLine } from '../shared/mediaTrouble.ts';
-import { LoopWatch } from './loopWatch.ts';
+import { LoopWatch, PageBeat } from './loopWatch.ts';
 import { CpuSampler, PAGE_DEFLATE, probePool, timeNextDeflate } from './connectTiming.ts';
 import { PageSockets, PAGE_MAX_PAYLOAD, fromThisMachine } from './pageSockets.ts';
 import { PageOpenQueue } from './pageOpenQueue.ts';
@@ -4444,8 +4444,8 @@ server.on('upgrade', (req, socket, head) => {
   const arrivedAt = Date.now();
   wss.handleUpgrade(req, socket, head, (ws) => {
     if (pageKey) socketSession.set(ws, pageKey);
-    alive.add(ws);
-    ws.on('pong', () => alive.add(ws));
+    pageBeat.heard(ws);
+    ws.on('pong', () => pageBeat.heard(ws));
     ws.on('close', (code, reason) => {
       clients.delete(ws);
       socketSession.delete(ws);
@@ -4542,18 +4542,19 @@ function sendStream(req: http.IncomingMessage, res: http.ServerResponse, f: Stre
 // connection): no close ever arrives, so neither side would notice. Every SOCKET_PING_MS the server
 // drops the sockets that did not answer the last protocol ping, and sends each page a 'ping' event it
 // can see (browsers hide protocol pings), so a page that hears nothing knows to reconnect and refetch.
-const alive = new WeakSet<WebSocket>();
+// w10772: a beat the event loop held up drops nobody (PageBeat): their answers are still unread.
+const pageBeat = new PageBeat<WebSocket>(SOCKET_PING_MS);
 setInterval(() => {
-  for (const c of clients.keys()) {
-    if (!alive.has(c) && (firstStateUntil.get(c) ?? 0) <= Date.now()) {
+  const late = pageBeat.beat(clients.keys(), {
+    ping: (c) => c.ping(),
+    spared: (c) => (firstStateUntil.get(c) ?? 0) > Date.now(),
+    drop: (c) => {
       clients.delete(c);
       pageSockets.serverClosing(c, 'ping-timeout');
       c.terminate();
-      continue;
-    }
-    alive.delete(c);
-    c.ping();
-  }
+    },
+  });
+  if (late && clients.size) console.warn('pages: the ping round came late (the event loop was blocked); no page is dropped on it (w10772)');
   broadcast({ type: 'ping' });
 }, SOCKET_PING_MS);
 

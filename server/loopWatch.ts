@@ -42,6 +42,46 @@ export function linkBeat(now: number, lastBeat: number, lastHeard: number, every
 }
 
 /**
+ * The heartbeat of the pages' sockets (w10772): each beat drops the ones that did not answer the last ping, and pings the rest.
+ * A beat that came late pings and judges nobody, as machines.ts does for its links (w1377): the pongs that came during the
+ * block are still unread. On 2026-12-23 five pages were dropped in one second after a 25.9 s freeze, and seven more after them.
+ * The slack is small: an answer has everyMs to arrive, and a late round only puts a dead socket's drop off by one beat.
+ */
+export class PageBeat<C extends object> {
+  private alive = new WeakSet<C>();
+  private everyMs: number;
+  private lastBeat: number;
+  private slackMs: number;
+  constructor(everyMs: number, lastBeat = Date.now(), slackMs = 1000) {
+    this.everyMs = everyMs;
+    this.lastBeat = lastBeat;
+    this.slackMs = slackMs;
+  }
+
+  /** A new socket, or one that answered. */
+  heard(c: C) {
+    this.alive.add(c);
+  }
+
+  /** `spared`: a silent socket not to judge yet (its first state is still on its way). Answers whether the beat came late. */
+  beat(sockets: Iterable<C>, on: { ping: (c: C) => void; drop: (c: C) => void; spared: (c: C) => boolean }, now = Date.now()): boolean {
+    const late = beatWasLate(now, this.lastBeat, this.everyMs, this.slackMs);
+    this.lastBeat = now;
+    for (const c of sockets) {
+      if (!late) {
+        if (!this.alive.has(c) && !on.spared(c)) {
+          on.drop(c);
+          continue;
+        }
+        this.alive.delete(c);
+      }
+      on.ping(c);
+    }
+    return late;
+  }
+}
+
+/**
  * What ran on the loop (w5973): the known long callers (the daemon's timers, its link messages) run inside `loopRun`, which
  * times their synchronous part. A stall line then names the labelled run that held the loop longest since the beat before,
  * or the last one that ran, so the next block is traced by measurement instead of by reading the code. Time spent after an
