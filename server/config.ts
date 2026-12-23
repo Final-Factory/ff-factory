@@ -431,6 +431,12 @@ export interface Config {
    */
   ciDeathSpiralAlert?: 'off' | 'on';
   /**
+   * w10758 (server/groupedRecheck.ts, server/blockerWatch.ts): grouped repeat check (K=2) for already-green PRs
+   * needing a pre-merge freshness recheck ("off" unset = disabled; "on" = enabled; setting "off" cancels in-flight
+   * pairs and falls back to solo checks at once). Read live.
+   */
+  ciGroupedRecheck?: 'off' | 'on';
+  /**
    * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
    * everywhere, each computer's limit its agent cap for light work (totalAgentCapOf). `machines` gives a computer its own
    * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.

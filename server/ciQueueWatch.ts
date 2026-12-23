@@ -78,6 +78,8 @@ export class CiQueueWatch {
   private prevInProgress = new Map<string, Map<string, string>>();
   /** w10758: PR refs whose in-progress gate run disappeared since the last look (just finished -> poll immediately). */
   private justFinished = new Set<string>();
+  /** w10758: last observed idle runner count per repo (lower-case), used by GroupedRecheck to avoid holding lone PRs when idle. */
+  private lastPoolIdle = new Map<string, number>();
   private d: CiQueueWatchDeps;
 
   constructor(d: CiQueueWatchDeps) {
@@ -164,6 +166,11 @@ export class CiQueueWatch {
     const out = new Set(this.justFinished);
     this.justFinished.clear();
     return out;
+  }
+
+  /** w10758: whether the repo's CI runner pool had an idle runner on the most recent look. */
+  hasIdleRunner(repo: string): boolean {
+    return (this.lastPoolIdle.get(repo.toLowerCase()) ?? 0) > 0;
   }
 
   /** ci_hold's listing: one block per queue repo. */
@@ -316,6 +323,7 @@ export class CiQueueWatch {
     const runners = (await (this.d.runners ?? orgRunners)(gh, org)).map((r) => (reserved.has(r.name.toLowerCase()) ? { ...r, reserved: true } : r));
     // 4. The room: idle pool runners, less the jobs queued for the pool that the queue does not order, less admissions pending.
     const pool = poolOf(runners, c.queue.labels);
+    this.lastPoolIdle.set(c.repo.toLowerCase(), pool.idle);
     const mine = new Set(cands.filter((x) => x.queued).map((x) => x.run));
     const otherQueued = await this.otherQueued(gh, c, runs.filter((r) => !mine.has(r.id)), runners);
     const pending = s.entries.filter((e) => e.admittedAt && !cands.some((x) => x.ref === e.ref && x.queued)).length * c.queue.jobs;
@@ -330,7 +338,10 @@ export class CiQueueWatch {
     }
     if (cands.some((x) => leads(x) && !x.held)) s.franticSince = prev?.franticSince ?? iso(now);
     const franticFor = s.franticSince ? now - Date.parse(s.franticSince) : 0;
-    const hasQueuedRecheck = cands.some((x) => x.recheck && x.queued && !x.held);
+    const hasQueuedGroupedRecheck = runs.some(
+      (r) => r.event === 'workflow_dispatch' && workflowOf(r) === c.gateWorkflow && r.status !== 'in_progress' && (r.head_branch ?? '').startsWith('ff-recheck/'),
+    );
+    const hasQueuedRecheck = cands.some((x) => x.recheck && x.queued && !x.held) || hasQueuedGroupedRecheck;
     if (scaleMode === 'on' && hasQueuedRecheck && !cands.some((x) => leads(x) && !x.held)) {
       s.recheckSince = prev?.recheckSince ?? iso(now);
     }

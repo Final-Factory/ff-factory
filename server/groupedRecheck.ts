@@ -1,0 +1,415 @@
+// w10758: grouped repeat check (K=2) for already-green PRs that need a pre-merge freshness recheck.
+//
+// Why (simulated in server/ciQueueSim.ts / w10758 c6: +9% merges/h, flat across 25..500 waiting PRs):
+// - Already-green PRs pass repeat checks ~95% of the time, so pairing K=2 stale green PRs into one temporary
+//   branch `ff-recheck/<prA>-<prB>-<nonce>` (`merge(merge(main, headA), headB)`) and running `ci.yml` once
+//   cuts repeat-check runner time nearly in half without risking the 48% pair-failure penalty of grouping fresh PRs.
+//
+// Safety invariants:
+// - Only PRs that ALREADY passed their own green PR gate and need a pre-merge freshness recheck enter the pool.
+// - Each PR still merges ONLY on a green gate that covers it under today's freshness rules (post-batch check verifies
+//   that no *other* overlapping src/ commit landed on main since the batch's baseMain; the partner PR's own merge
+//   commit is excluded because the green batch explicitly tested `baseMain + A + B`).
+// - If a pair fails (CI red, cancelled, timed out, or B conflicts with A), the temp branch is deleted and BOTH PRs
+//   fall back to their own solo pre-merge freshness recheck (never re-pairing at the same head).
+// - A single pending PR never stalls: it flushes to solo immediately if a runner is idle or after GROUP_RECHECK_WAIT_MS.
+// - Owner-only live config `ciGroupedRecheck` ('off' | 'on'; unset = 'off') turns it off at once: any pending or
+//   in-flight batch is cancelled/cleaned up and every PR immediately falls back to solo recheck.
+import type { Runner } from './githubTokens.ts';
+import { checkPostBatchFreshness } from './freshBeforeMerge.ts';
+import { cancelRun, createBranch, deleteBranch, dispatch, listRuns, mergeIntoBranch, repoCi, trunkTip, type ActionsRun, type RepoCi } from './repoCi.ts';
+
+/** Pair size for grouped repeat checks (K=2, simulated +9% merges/h in w10758 c6). */
+export const GROUP_RECHECK_SIZE = 2;
+/** Max time a single stale green PR waits for a partner while runners are busy before flushing to solo recheck. */
+export const GROUP_RECHECK_WAIT_MS = 3 * 60_000;
+/** Max time to wait for a dispatched grouped recheck workflow run to appear before failing open to solo. */
+export const GROUP_RECHECK_NO_RUN_MS = 10 * 60_000;
+/** Max wall time for a grouped recheck run before cancelling and falling back to solo. */
+export const GROUP_RECHECK_TIMEOUT_MS = 90 * 60_000;
+/** Prefix for temporary grouped-recheck branches on GitHub. */
+export const GROUP_RECHECK_BRANCH_PREFIX = 'ff-recheck/';
+
+export type CiGroupedRecheckMode = 'off' | 'on';
+
+/** w10758: live config ciGroupedRecheck as read. Unset is 'off' until switched on; 'off' disables at once. */
+export function ciGroupedRecheckMode(v: unknown): CiGroupedRecheckMode {
+  return v === 'on' ? 'on' : 'off';
+}
+
+export interface GroupedRecheckMember {
+  workId: string;
+  repo: string;
+  ref: string;
+  pr: number;
+  head: string;
+  person?: string;
+  files: readonly string[];
+  enqueuedAt: number;
+}
+
+export interface GroupedRecheckBatch {
+  id: string;
+  repo: string;
+  branch: string;
+  baseMain: string;
+  batchSha: string;
+  members: GroupedRecheckMember[];
+  createdAt: number;
+  state: 'running' | 'passed';
+  runId?: number;
+  /** Merge commit SHAs of members in this batch that have already merged into trunk. */
+  mergedPartnerShas: Set<string>;
+}
+
+export interface GroupedRecheckDeps {
+  gh: (repo: string, person?: string) => Runner;
+  mode?: () => unknown;
+  now?: () => number;
+  log?: (line: string) => void;
+  /** Whether the repo's CI runner pool currently has an idle runner (if so, never hold a lone pending PR). */
+  hasIdleRunner?: (repo: string) => boolean;
+  /** Whether `workId` is still blocked on CI for `ref` at `head` (if false, drop/cancel). */
+  isStillWaiting?: (workId: string, ref: string, head: string) => boolean;
+  /** Optional test overrides for GitHub operations. */
+  ops?: {
+    trunkTip?: (gh: Runner, c: RepoCi) => Promise<string>;
+    createBranch?: (gh: Runner, c: RepoCi, branch: string, sha: string) => Promise<void>;
+    mergeIntoBranch?: (gh: Runner, c: RepoCi, baseBranch: string, head: string, message: string) => Promise<{ ok: true; sha: string } | { ok: false; conflict: true }>;
+    deleteBranch?: (gh: Runner, c: RepoCi, branch: string) => Promise<boolean>;
+    dispatch?: (gh: Runner, c: RepoCi, workflow: string, ref: string) => Promise<void>;
+    listRuns?: (gh: Runner, c: RepoCi, workflow: string, q: { event?: string; branch?: string; per_page?: number }) => Promise<ActionsRun[]>;
+    cancelRun?: (gh: Runner, c: RepoCi, run: number) => Promise<boolean>;
+    postBatchFreshness?: (
+      gh: Runner,
+      c: RepoCi,
+      prFiles: readonly string[],
+      baseMain: string,
+      ignoreMergeShas: ReadonlySet<string>,
+    ) => Promise<{ action: 'merge'; why?: string } | { action: 'stale'; crates: string[]; full: boolean; why: string }>;
+  };
+}
+
+const memberKey = (ref: string, head: string) => `${ref.toLowerCase()}@${head.toLowerCase()}`;
+
+export class GroupedRecheck {
+  private pending: GroupedRecheckMember[] = [];
+  private batches = new Map<string, GroupedRecheckBatch>();
+  /** PRs at `ref@head` that must run solo (pair failed, conflicted, timed out, or timed out waiting for partner). */
+  private soloFallback = new Map<string, number>();
+  private seq = 0;
+  private d: GroupedRecheckDeps;
+
+  constructor(d: GroupedRecheckDeps) {
+    this.d = d;
+  }
+
+  private now() {
+    return this.d.now?.() ?? Date.now();
+  }
+
+  private log(line: string) {
+    (this.d.log ?? console.log)(`grouped recheck: ${line}`);
+  }
+
+  enabled(): boolean {
+    return ciGroupedRecheckMode(this.d.mode?.()) === 'on';
+  }
+
+  /** Current grouped-recheck status for `ref` at `head`. */
+  status(ref: string, head: string): 'none' | 'pending' | 'running' | 'ready' | 'solo' {
+    const key = memberKey(ref, head);
+    if (this.soloFallback.has(key)) return 'solo';
+    if (this.pending.some((m) => memberKey(m.ref, m.head) === key)) return 'pending';
+    for (const b of this.batches.values()) {
+      if (b.members.some((m) => memberKey(m.ref, m.head) === key)) {
+        return b.state === 'passed' ? 'ready' : 'running';
+      }
+    }
+    return 'none';
+  }
+
+  /** Enqueue an already-green PR that needs a pre-merge freshness recheck. */
+  enqueue(member: Omit<GroupedRecheckMember, 'enqueuedAt'>): boolean {
+    if (!this.enabled()) return false;
+    const st = this.status(member.ref, member.head);
+    if (st !== 'none') return st === 'pending' || st === 'running';
+    this.pending.push({ ...member, enqueuedAt: this.now() });
+    this.log(`queued ${member.ref} (${member.workId}) at ${member.head.slice(0, 10)} for grouped recheck (${this.pending.length} pending)`);
+    return true;
+  }
+
+  /**
+   * Called when `status(ref, head) === 'ready'`. Checks post-batch freshness against current trunk,
+   * excluding any partner PR from the same green batch that already merged.
+   */
+  async verifyReadyToMerge(
+    ref: string,
+    head: string,
+  ): Promise<{ action: 'merge'; why?: string } | { action: 'solo'; why: string }> {
+    const key = memberKey(ref, head);
+    const batch = this.findBatch(key);
+    if (!batch || batch.state !== 'passed') {
+      this.markSolo(ref, head);
+      return { action: 'solo', why: 'grouped recheck batch no longer present' };
+    }
+    const member = batch.members.find((m) => memberKey(m.ref, m.head) === key)!;
+    const c = repoCi(batch.repo);
+    if (!c) return { action: 'merge' };
+    const gh = this.d.gh(batch.repo, member.person);
+    const check = this.d.ops?.postBatchFreshness ?? checkPostBatchFreshness;
+    const res = await check(gh, c, member.files, batch.baseMain, batch.mergedPartnerShas);
+    if (res.action === 'merge') return res;
+    this.removeMemberFromBatch(batch, key);
+    this.markSolo(ref, head);
+    this.log(`${ref}: stale again after grouped recheck (${res.why}); falling back to solo check`);
+    return { action: 'solo', why: res.why };
+  }
+
+  /** Record that `ref` at `head` merged into trunk (with optional `mergeSha` so its batch partner excludes it). */
+  noteMerged(ref: string, head: string, mergeSha?: string): void {
+    const key = memberKey(ref, head);
+    this.soloFallback.delete(key);
+    this.pending = this.pending.filter((m) => memberKey(m.ref, m.head) !== key);
+    const batch = this.findBatch(key);
+    if (!batch) return;
+    if (mergeSha) batch.mergedPartnerShas.add(mergeSha.toLowerCase());
+    this.removeMemberFromBatch(batch, key);
+  }
+
+  /** Record that merging `ref` at `head` failed after a passed batch; remove from batch and mark solo fallback. */
+  noteFailedMerge(ref: string, head: string): void {
+    const key = memberKey(ref, head);
+    const batch = this.findBatch(key);
+    if (batch) this.removeMemberFromBatch(batch, key);
+    this.markSolo(ref, head);
+  }
+
+  /** Advance active batches and pair/flush pending PRs. Safe to call twice per BlockerWatch tick. */
+  async tick(): Promise<void> {
+    const now = this.now();
+    // Prune stale soloFallback entries older than 6 h so memory stays bounded.
+    for (const [k, at] of this.soloFallback) {
+      if (now - at > 6 * 3600_000) this.soloFallback.delete(k);
+    }
+
+    // 1. Advance active batches.
+    for (const batch of [...this.batches.values()]) {
+      await this.advanceBatch(batch, now);
+    }
+
+    // 2. Prune pending members whose wait ended.
+    if (this.d.isStillWaiting) {
+      this.pending = this.pending.filter((m) => this.d.isStillWaiting!(m.workId, m.ref, m.head));
+    }
+
+    // 3. If disabled via live config, flush every pending PR to solo immediately.
+    if (!this.enabled()) {
+      for (const m of this.pending) this.markSolo(m.ref, m.head);
+      this.pending = [];
+      return;
+    }
+
+    // 4. Pair pending PRs within the same repo (K = GROUP_RECHECK_SIZE = 2).
+    const byRepo = new Map<string, GroupedRecheckMember[]>();
+    for (const m of this.pending) {
+      const k = m.repo.toLowerCase();
+      const list = byRepo.get(k) ?? [];
+      list.push(m);
+      byRepo.set(k, list);
+    }
+    const stillPending: GroupedRecheckMember[] = [];
+    for (const list of byRepo.values()) {
+      let i = 0;
+      while (i + GROUP_RECHECK_SIZE <= list.length) {
+        const a = list[i];
+        const b = list[i + 1];
+        const outcome = await this.startPair(a, b, now);
+        if (outcome === 'started') {
+          i += 2;
+        } else if (outcome === 'a-conflict') {
+          // A conflicted with main -> A falls back to solo (wakes worker); keep B to pair with next PR if any.
+          this.markSolo(a.ref, a.head);
+          list.splice(i, 1);
+        } else {
+          // B conflicted with A/main or unexpected API error -> both fall back to their own solo checks.
+          this.markSolo(a.ref, a.head);
+          this.markSolo(b.ref, b.head);
+          i += 2;
+        }
+      }
+      // Handle lone remaining pending PR (if any).
+      while (i < list.length) {
+        const lone = list[i++];
+        const waited = now - lone.enqueuedAt;
+        const idle = this.d.hasIdleRunner?.(lone.repo) ?? false;
+        if (idle || waited >= GROUP_RECHECK_WAIT_MS) {
+          this.markSolo(lone.ref, lone.head);
+          this.log(`flushed lone ${lone.ref} to solo recheck (${idle ? 'idle runner available' : `waited ${Math.round(waited / 1000)}s`})`);
+        } else {
+          stillPending.push(lone);
+        }
+      }
+    }
+    this.pending = stillPending;
+  }
+
+  /** Expose active batches for inspection/tests. */
+  activeBatches(): readonly GroupedRecheckBatch[] {
+    return [...this.batches.values()];
+  }
+
+  private findBatch(key: string): GroupedRecheckBatch | undefined {
+    for (const b of this.batches.values()) {
+      if (b.members.some((m) => memberKey(m.ref, m.head) === key)) return b;
+    }
+    return undefined;
+  }
+
+  private removeMemberFromBatch(batch: GroupedRecheckBatch, key: string): void {
+    batch.members = batch.members.filter((m) => memberKey(m.ref, m.head) !== key);
+    if (!batch.members.length) this.batches.delete(batch.id);
+  }
+
+  private markSolo(ref: string, head: string): void {
+    this.soloFallback.set(memberKey(ref, head), this.now());
+  }
+
+  private async startPair(
+    a: GroupedRecheckMember,
+    b: GroupedRecheckMember,
+    now: number,
+  ): Promise<'started' | 'a-conflict' | 'both-solo'> {
+    const c = repoCi(a.repo);
+    if (!c) return 'both-solo';
+    const gh = this.d.gh(a.repo, a.person);
+    const getTip = this.d.ops?.trunkTip ?? trunkTip;
+    const mkBranch = this.d.ops?.createBranch ?? createBranch;
+    const merge = this.d.ops?.mergeIntoBranch ?? mergeIntoBranch;
+    const delBranch = this.d.ops?.deleteBranch ?? deleteBranch;
+    const runDispatch = this.d.ops?.dispatch ?? ((r, ci, wf, ref) => dispatch(r, ci, wf, ref));
+
+    const id = `gr-${++this.seq}-${now.toString(36)}`;
+    const branch = `${GROUP_RECHECK_BRANCH_PREFIX}${a.pr}-${b.pr}-${this.seq}`;
+    let created = false;
+    try {
+      const baseMain = await getTip(gh, c);
+      await mkBranch(gh, c, branch, baseMain);
+      created = true;
+      const mA = await merge(gh, c, branch, a.head, `ff-recheck: merge #${a.pr} (${a.head.slice(0, 10)})`);
+      if (!mA.ok) {
+        this.log(`pair #${a.pr}+#${b.pr}: #${a.pr} conflicts with ${c.trunk}; #${a.pr} -> solo, keeping #${b.pr}`);
+        await delBranch(gh, c, branch).catch(() => false);
+        return 'a-conflict';
+      }
+      const mB = await merge(gh, c, branch, b.head, `ff-recheck: merge #${b.pr} (${b.head.slice(0, 10)})`);
+      if (!mB.ok) {
+        this.log(`pair #${a.pr}+#${b.pr}: #${b.pr} conflicts on combined branch; both -> solo`);
+        await delBranch(gh, c, branch).catch(() => false);
+        return 'both-solo';
+      }
+      await runDispatch(gh, c, c.gateWorkflow, branch);
+      const batch: GroupedRecheckBatch = {
+        id,
+        repo: c.repo,
+        branch,
+        baseMain,
+        batchSha: mB.sha,
+        members: [a, b],
+        createdAt: now,
+        state: 'running',
+        mergedPartnerShas: new Set(),
+      };
+      this.batches.set(id, batch);
+      this.log(`started ${branch} for #${a.pr}+#${b.pr} on ${c.trunk}@${baseMain.slice(0, 10)} -> ${mB.sha.slice(0, 10)}`);
+      return 'started';
+    } catch (e) {
+      this.log(`pair #${a.pr}+#${b.pr}: setup failed (${(e as Error).message}); both -> solo`);
+      if (created) await delBranch(gh, c, branch).catch(() => false);
+      return 'both-solo';
+    }
+  }
+
+  private async advanceBatch(batch: GroupedRecheckBatch, now: number): Promise<void> {
+    const c = repoCi(batch.repo);
+    if (!c) {
+      this.failBatchToSolo(batch);
+      return;
+    }
+    const gh = this.d.gh(batch.repo, batch.members[0]?.person);
+    const delBranch = this.d.ops?.deleteBranch ?? deleteBranch;
+    const cancel = this.d.ops?.cancelRun ?? cancelRun;
+    const runsOf = this.d.ops?.listRuns ?? listRuns;
+
+    // If a passed batch has members whose wait ended externally, prune them.
+    if (batch.state === 'passed') {
+      if (this.d.isStillWaiting) {
+        batch.members = batch.members.filter((m) => this.d.isStillWaiting!(m.workId, m.ref, m.head));
+      }
+      if (!batch.members.length || !this.enabled()) {
+        if (!this.enabled()) {
+          for (const m of batch.members) this.markSolo(m.ref, m.head);
+        }
+        this.batches.delete(batch.id);
+      }
+      return;
+    }
+
+    // Running batch: if kill-switch turned off or any member is no longer waiting at its head, abort and fall back.
+    const anyGone = this.d.isStillWaiting
+      ? batch.members.some((m) => !this.d.isStillWaiting!(m.workId, m.ref, m.head))
+      : false;
+    if (!this.enabled() || anyGone) {
+      this.log(`aborting ${batch.branch} (${!this.enabled() ? 'ciGroupedRecheck=off' : 'member no longer waiting'})`);
+      if (batch.runId) await cancel(gh, c, batch.runId).catch(() => false);
+      await delBranch(gh, c, batch.branch).catch(() => false);
+      this.failBatchToSolo(batch);
+      return;
+    }
+
+    let runs: ActionsRun[];
+    try {
+      runs = await runsOf(gh, c, c.gateWorkflow, { event: 'workflow_dispatch', branch: batch.branch, per_page: 5 });
+    } catch (e) {
+      this.log(`${batch.branch}: could not read runs (${(e as Error).message}); retrying next tick`);
+      return;
+    }
+
+    const run = runs.find((r) => r.head_sha?.toLowerCase() === batch.batchSha.toLowerCase()) ?? runs[0];
+    if (!run) {
+      if (now - batch.createdAt >= GROUP_RECHECK_NO_RUN_MS) {
+        this.log(`${batch.branch}: no workflow run appeared within ${GROUP_RECHECK_NO_RUN_MS / 60_000} min; both -> solo`);
+        await delBranch(gh, c, batch.branch).catch(() => false);
+        this.failBatchToSolo(batch);
+      }
+      return;
+    }
+    batch.runId = run.id;
+
+    if (run.status !== 'completed') {
+      if (now - batch.createdAt >= GROUP_RECHECK_TIMEOUT_MS) {
+        this.log(`${batch.branch}: timed out after ${GROUP_RECHECK_TIMEOUT_MS / 60_000} min; cancelling and falling back to solo`);
+        await cancel(gh, c, run.id).catch(() => false);
+        await delBranch(gh, c, batch.branch).catch(() => false);
+        this.failBatchToSolo(batch);
+      }
+      return;
+    }
+
+    // Completed: always clean up the temporary branch.
+    await delBranch(gh, c, batch.branch).catch(() => false);
+
+    if (run.conclusion === 'success') {
+      batch.state = 'passed';
+      this.log(`${batch.branch}: PASSED (run ${run.id}); releasing ${batch.members.map((m) => `#${m.pr}`).join(' + ')} for merge`);
+    } else {
+      this.log(`${batch.branch}: ${run.conclusion ?? 'failed'} (run ${run.id}); falling back ${batch.members.map((m) => `#${m.pr}`).join(' + ')} to solo checks`);
+      this.failBatchToSolo(batch);
+    }
+  }
+
+  private failBatchToSolo(batch: GroupedRecheckBatch): void {
+    for (const m of batch.members) this.markSolo(m.ref, m.head);
+    this.batches.delete(batch.id);
+  }
+}
