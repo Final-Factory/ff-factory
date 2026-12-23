@@ -300,7 +300,8 @@ function quietSetup(t: Parameters<typeof setup>[0], idleSeconds: number) {
   const env = setup(t, { compactAtTokens: 50_000, compactHardAtTokens: 100_000, compactIdleSeconds: idleSeconds });
   const turnEnds: number[] = [];
   const compactedAt: number[] = [];
-  env.sessions.events.on('turnEnd', (_h: SessionHandle, _text: string, meta?: TurnEndMeta) => {
+  // w10436: ahead of AutoCompactor's own listener, so a process held up between the two never makes the quiet wait look short.
+  env.sessions.events.prependListener('turnEnd', (_h: SessionHandle, _text: string, meta?: TurnEndMeta) => {
     if (!meta?.compaction) turnEnds.push(Date.now());
   });
   const real = env.sessions.compact;
@@ -318,7 +319,7 @@ test('w1538: above the soft threshold, after the quiet wait with no message, it 
   await until(() => o.info.status === 'idle' && turnEnds.length === 1, 'the turn');
   await sleep(100);
   assert.equal(compactions.length, 0, 'not at the turn end: under 100,000 tokens it waits for quiet');
-  assert.match(auto.check(o.info.id), /^not yet: the context passed 50,000 tokens; it compacts after 0.4 s without a turn/);
+  assert.match(auto.check(o.info.id, turnEnds[0] + 100), /^not yet: the context passed 50,000 tokens; it compacts after 0.4 s without a turn/);
   await until(() => compacted(store, o.info.id).length === 1, 'the compaction after the quiet wait');
   assert.equal(compactions.length, 1);
   assert.equal(compactions[0].auto?.trigger, 'tokens');

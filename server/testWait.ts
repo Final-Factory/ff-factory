@@ -1,5 +1,5 @@
 // w10436: a test's wait for something its own process does. A deadline on the clock alone also counts the time the process
-// could not run: CI's disk held one file write of server/autoCompact.test.ts for about 4 s, and the first look after it threw
+// could not run: a CI runner stalled server/autoCompact.test.ts for about 4 s (most likely in a file write), and the first look after it threw
 // "timed out" before the event loop had run the timers that were due, the awaited compaction's among them.
 
 /** The most one look adds to the time waited, ms: a longer gap since the last look is a stall, not time the code had. */
