@@ -155,11 +155,9 @@ export async function deriveWindowSnapshot(
 
   // The joins below name their index and start from the window's runs (w10318): the database keeps no planner statistics, and
   // without them SQLite read every job of the repository again for each run in the window (2 s a window on 65,000 jobs).
-  // 4. Jobs by name & green cache hit rate
+  // 4. Jobs by name
   const jobAgg = await read(
-    `SELECT j.name, count(*) AS runs, sum(coalesce(j.run_s, 0)) AS run_s,
-            sum(CASE WHEN j.cache_hit = 1 THEN 1 ELSE 0 END) AS hits,
-            sum(CASE WHEN j.cache_hit = 0 THEN 1 ELSE 0 END) AS misses
+    `SELECT j.name, count(*) AS runs, sum(coalesce(j.run_s, 0)) AS run_s
        FROM ci_runs r CROSS JOIN ci_jobs j INDEXED BY ci_jobs_run ON j.repo = r.repo AND j.run_id = r.run_id AND j.attempt = r.attempt
       WHERE r.repo = ? AND r.created_at >= ? AND r.created_at < ? AND coalesce(j.run_s, 0) > 0
       GROUP BY j.name ORDER BY run_s DESC, j.name DESC LIMIT 15`,
@@ -172,8 +170,25 @@ export async function deriveWindowSnapshot(
     runs: Number(j.runs),
     runnerHours: round2(Number(j.run_s ?? 0) / 3600),
   }));
-  const greenHits = jobAgg.reduce((s, j) => s + Number(j.hits ?? 0), 0);
-  const greenMisses = jobAgg.reduce((s, j) => s + Number(j.misses ?? 0), 0);
+
+  // Green marks (w10400): of the finished runs whose change had already passed, how many found its mark. Any value in
+  // cache_hit means found: rows from before w10400 hold 0 for a mark restored by key prefix, which is how all of them are.
+  const markAgg = await read(
+    `SELECT sum(restored) AS hits, sum(CASE WHEN restored = 0 AND prior = 1 THEN 1 ELSE 0 END) AS misses FROM (
+       SELECT EXISTS (SELECT 1 FROM ci_jobs j INDEXED BY ci_jobs_run
+                       WHERE j.repo = r.repo AND j.run_id = r.run_id AND j.attempt = r.attempt AND j.cache_hit IS NOT NULL) AS restored,
+              EXISTS (SELECT 1 FROM ci_runs p INDEXED BY ci_runs_pr
+                       WHERE p.repo = r.repo AND p.pr = r.pr AND p.green_key = r.green_key AND p.conclusion = 'success'
+                         AND p.created_at < r.created_at) AS prior
+         FROM ci_runs r INDEXED BY ci_runs_created
+        WHERE r.repo = ? AND r.created_at >= ? AND r.created_at < ? AND r.green_key IS NOT NULL
+          AND r.conclusion IN ('success', 'failure'))`,
+    repo,
+    sinceIso,
+    untilIso,
+  );
+  const greenHits = Number(markAgg[0]?.hits ?? 0);
+  const greenMisses = Number(markAgg[0]?.misses ?? 0);
   const greenTotal = greenHits + greenMisses;
   const greenCacheHitPct = greenTotal > 0 ? round1((100 * greenHits) / greenTotal) : null;
 

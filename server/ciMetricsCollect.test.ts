@@ -79,7 +79,14 @@ test('extractGreenReuseInfo reads key and hit from step name without log downloa
     { name: 'Run python3 tools/ci-runners/green_reuse.py --hit "false" --key "aaaa1111aaaa1111"' },
   ]);
   assert.equal(miss.greenKey, 'aaaa1111aaaa1111');
-  assert.equal(miss.cacheHit, 0);
+  assert.equal(miss.cacheHit, 1, 'restored by key prefix: actions/cache says cache-hit false (w10400)');
+
+  const step = 'Run python3 tools/ci-runners/green_reuse.py --hit "" --key "aaaa1111aaaa1111"';
+  const mark = (said: string) => extractGreenReuseInfo([{ name: step }, { name: `green_reuse.py said ${said}` }]);
+  assert.deepEqual(mark('mode=quick mark=api'), { greenKey: 'aaaa1111aaaa1111', cacheHit: 1 });
+  assert.equal(mark('mode=reuse mark=cache').cacheHit, 1);
+  assert.equal(mark('mode=full mark=none').cacheHit, null);
+  assert.equal(mark('mode=${{ steps.reuse.outputs.mode }} mark=${{ steps.reuse.outputs.mark }}').cacheHit, null, 'a skipped step');
 });
 
 test('extractRequestFromText prefers Request:/Part of: tags over branch tokens', () => {
@@ -99,7 +106,7 @@ test('classifyRunReason distinguishes pr-gate, recheck, main-batch, culprit, rel
   assert.equal(classifyRunReason({ workflow: 'ci.yml', event: 'pull_request', branch: 'w10240-x', commitMessage: 'feat' }, [], true), 'recheck');
   assert.equal(
     classifyRunReason({ workflow: 'ci.yml', event: 'pull_request', branch: 'w10240-x', commitMessage: "Merge branch 'main' into w10240-x" }, [], false),
-    'recheck',
+    'pr-gate',
   );
 });
 
@@ -156,7 +163,7 @@ test('CiMetricsCollector collects live runs, detects recheck via prior green_key
             completedAt: '2026-12-22T17:15:00Z',
             steps: [
               { number: 1, name: 'Set up job', conclusion: 'success', startedAt: '2026-12-22T17:02:00Z', completedAt: '2026-12-22T17:02:05Z' },
-              { number: 11, name: 'Run python3 tools/ci-runners/green_reuse.py --hit "false" --key "0000111100001111"', conclusion: 'success', startedAt: '2026-12-22T17:02:05Z', completedAt: '2026-12-22T17:02:06Z' },
+              { number: 11, name: 'Run python3 tools/ci-runners/green_reuse.py --hit "" --key "0000111100001111"', conclusion: 'success', startedAt: '2026-12-22T17:02:05Z', completedAt: '2026-12-22T17:02:06Z' },
               { number: 19, name: 'the test build, clippy inside it', conclusion: 'success', startedAt: '2026-12-22T17:02:06Z', completedAt: '2026-12-22T17:10:06Z' },
               { number: 20, name: 'the fast suite of the selected crates', conclusion: 'success', startedAt: '2026-12-22T17:10:06Z', completedAt: '2026-12-22T17:14:06Z' },
             ],

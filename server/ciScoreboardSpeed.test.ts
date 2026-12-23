@@ -34,13 +34,13 @@ async function withFixture(run: (h: TestHistory) => Promise<void>, scale = 0.1) 
 
 /**
  * What the scoreboard of commit c8f3c5ed4, before w10318 touched its queries, says of the same fixture. A change that means
- * to move a figure sets these anew; one that means to make it faster must not.
+ * to move a figure sets these anew; one that means to make it faster must not. Set anew by w10400: the green marks' figures only.
  */
 const BEFORE = [
-  { repo: FFU_REPO, comparePr: undefined, sha: 'b371085d2888ad77' },
-  { repo: FFU_REPO, comparePr: 300, sha: 'ecfff8182c3287dc' },
-  { repo: GAME_REPO, comparePr: undefined, sha: '9fd2930833d52fb4' },
-  { repo: GAME_REPO, comparePr: 90, sha: 'bb2ffb7912edf377' },
+  { repo: FFU_REPO, comparePr: undefined, sha: 'fbd0ca585148ee1d' },
+  { repo: FFU_REPO, comparePr: 300, sha: '965436cfb01dd1f4' },
+  { repo: GAME_REPO, comparePr: undefined, sha: '403bac6519c7a8fd' },
+  { repo: GAME_REPO, comparePr: 90, sha: 'b556e2d1b8f7925c' },
 ];
 
 test('w10318: every figure of the scoreboard is what it was before its queries were made fast', () =>
