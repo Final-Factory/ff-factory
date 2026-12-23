@@ -1625,8 +1625,13 @@ const ledgerSweep = new LedgerSweep({
 // Blocked requests (w643, docs/orchestrators.md "Waiting, Queued, Blocked"): each starts by itself when its blocker clears.
 let nightlyAt: number | undefined;
 const githubStatus = new GithubStatus();
-// w9702 / w10750: the CI priority queue (server/ciQueue.ts), read and acted on with the portal's token; ci_hold lists it.
-const ciQueue = new CiQueueWatch({ ledger: agents.orchestrators, gh: (repo) => ghRunner(undefined, `w9702 CI queue on ${repo}`), conflictsMode: () => cfg.ciQueueConflicts });
+// w9702 / w10750 / w10758: the CI priority queue (server/ciQueue.ts), read and acted on with the portal's token; ci_hold lists it.
+const ciQueue = new CiQueueWatch({
+  ledger: agents.orchestrators,
+  gh: (repo) => ghRunner(undefined, `w9702 CI queue on ${repo}`),
+  conflictsMode: () => cfg.ciQueueConflicts,
+  scaleMode: () => cfg.ciQueueScale,
+});
 agents.orchestrators.ciQueueListing = () => ciQueue.listing();
 // w10234: persist the deploy timestamp of the broken-test trunk hold rule once so pre-deploy test failures are never counted.
 if (!store.settings.trunkTestWatchSince) store.putSettings({ trunkTestWatchSince: new Date().toISOString() });
@@ -1641,8 +1646,9 @@ const blockerWatch = new BlockerWatch({
     testPasses: (repo, test, since) => recentTestPasses(testHistory, repo, test, since),
     testBreakSince: store.settings.trunkTestWatchSince,
   }),
-  // w9702: the CI priority queue: PR gate runs past the free runners held back, admitted by priority on today's trunk.
+  // w9702 / w10758: the CI priority queue: PR gate runs past the free runners held back, admitted by priority on today's trunk.
   ciQueue,
+  scaleMode: () => cfg.ciQueueScale,
   portalSha: () => appVersion().sha,
   daemonSha: (id) => agents.daemonSha?.(id),
   // w2474: online once its daemon has said hello on this link, not when the socket opens: the hello lifts the waits of

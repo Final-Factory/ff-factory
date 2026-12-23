@@ -37,6 +37,7 @@ import { awayLabels, awayLabelsOf, awayNote, failedNote, isAwayLeg, mergeRunners
 import { mergeTimeProblem } from './mergeOwner.ts';
 import type { GithubStatusRead } from './githubStatus.ts';
 import { checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshCheckResult } from './freshBeforeMerge.ts';
+import { ciQueueScaleMode } from './ciQueue.ts';
 import { repoCi } from './repoCi.ts';
 
 const EVERY_MS = 60_000;
@@ -46,6 +47,10 @@ const EVERY_MS = 60_000;
  * on CI is resumed within about 4 minutes of its checks finishing (2 to read, 1 for the watch, 1 for its check-in).
  */
 const CI_EVERY_MS = 2 * 60_000;
+/** w10758: active (not held-back) CI gates are read at most this often when ciQueueScale is 'on' so green PRs merge immediately. */
+export const CI_ACTIVE_EVERY_MS = 30_000;
+/** w10758: held-back CI gates skip GitHub polling (O(1) API scaling), with a 15-min backstop read for external merges/closes. */
+export const HELD_BACKSTOP_MS = 15 * 60_000;
 /**
  * w7760: the longest gap between reads of a head with no run while GitHub reports an Actions or Webhooks incident: the reads
  * back off from CI_EVERY_MS, doubling each time, up to this (an outage is no time to spend the token's budget every 2 min).
@@ -142,10 +147,18 @@ export interface BlockerWatchDeps {
   /** w9701: holds PR CI while a repo's trunk does not build, and runs a mass merge's cancels and check (server/trunkWatch.ts). */
   trunkWatch?: { tick(): Promise<void> };
   /**
-   * w9702: FF Factory's CI priority queue (server/ciQueueWatch.ts): holds back PR gate runs past the free runners and admits
-   * them by priority; `hold` is the text a held-back wait reads instead of its cancel, or undefined (fail open).
+   * w9702 / w10758: FF Factory's CI priority queue (server/ciQueueWatch.ts): holds back PR gate runs past the free runners
+   * and admits them by priority; `hold` is the text a held-back wait reads instead of its cancel, or undefined (fail open).
+   * `isHeldBack` checks held-back state without GitHub API calls; `consumeJustFinished` returns refs whose gate just completed.
    */
-  ciQueue?: { tick(): Promise<void>; hold(ref: string, head: string | undefined, read: CiState | undefined): string | undefined };
+  ciQueue?: {
+    tick(): Promise<void>;
+    hold(ref: string, head: string | undefined, read: CiState | undefined): string | undefined;
+    isHeldBack?(ref: string, head: string | undefined): string | undefined;
+    consumeJustFinished?(): Set<string>;
+  };
+  /** w10758: live config ciQueueScale ('off' | 'poll-only' | 'on'; unset = 'on'). */
+  scaleMode?: () => unknown;
   /** w8934: why FF Factory may not merge this request's PR (an owner-only repo, and not every person of it an owner of Final Factory), else undefined. Absent: not checked. */
   ownerOnlyMerge?: (w: WorkItem, ref: string) => string | undefined;
   /**
@@ -459,6 +472,16 @@ export class BlockerWatch {
       await this.d.trunkWatch?.tick().catch((e: Error) => console.log(`trunk hold: ${e.message}`));
       // w9702: the CI queue holds back and admits PR gate runs, after the holds (a hold pauses it).
       await this.d.ciQueue?.tick().catch((e: Error) => console.log(`ci queue: ${e.message}`));
+      const scaleMode = ciQueueScaleMode(this.d.scaleMode?.());
+      // w10758: PRs whose in-progress gate run just disappeared from unfinishedRuns get their cache invalidated
+      // so BlockerWatch reads their completion and merges on green immediately on this tick.
+      const justFinished = scaleMode === 'on' ? (this.d.ciQueue?.consumeJustFinished?.() ?? new Set<string>()) : new Set<string>();
+      if (justFinished.size) {
+        for (const key of [...this.ciSeen.keys()]) {
+          const ref = key.split('@')[0].toLowerCase();
+          if (justFinished.has(ref)) this.ciSeen.delete(key);
+        }
+      }
       const pr = new Map<string, PrState | undefined>();
       // w7945: a repo-wide CI hold's PRs are read first; a hold whose PRs all merged clears, one still holding sets aside the
       // CI waits set in its repo since the last look, and the waits of a cleared hold are given back, staggered.
@@ -477,12 +500,26 @@ export class BlockerWatch {
       for (const w of blocked) {
         for (const g of gatesOf(w)) {
           if (!g.ref) continue;
+          // w10758: when a CI gate is held back by FF Factory's CI queue (cancelled while queued, not yet admitted),
+          // skip per-PR GitHub API polling (with a 15-min backstop read) so 100-500 waiting PRs never exhaust the
+          // 5000/hr GitHub REST limit. Active (non-held) PRs still poll every tick/30s for immediate merge on green.
+          if (g.kind === 'ci' && scaleMode !== 'off') {
+            const heldText = this.d.ciQueue?.isHeldBack?.(g.ref, g.head);
+            if (heldText) {
+              const key = ciKey(g.ref, g.head);
+              const lastRead = this.ciSeen.get(key)?.at ?? 0;
+              if (lastRead > 0 && this.now() - lastRead < HELD_BACKSTOP_MS) {
+                if (!ci.has(key)) ci.set(key, { done: false, text: heldText, ...(g.head ? { head: g.head } : {}) });
+                continue;
+              }
+            }
+          }
           // A pull request several requests wait on is read once, on the first one's person's token.
           // w907: its head and mergeability, for a ci gate and for a pr gate its worker set itself. Read first (w3758): the
           // CI read takes its state and head from it instead of asking GitHub again.
           if ((g.kind === 'ci' || (g.kind === 'pr' && g.by.startsWith('worker ') && !g.ciHold)) && !health.has(g.ref)) health.set(g.ref, await this.healthOf(g.ref, this.d.githubPerson?.(w)));
           // w3786: read per commit waited on, so a wait at a new head never takes the old head's reading.
-          if (g.kind === 'ci' && !ci.has(ciKey(g.ref, g.head))) ci.set(ciKey(g.ref, g.head), await this.ciOf(g.ref, this.d.githubPerson?.(w), health.get(g.ref), g.head));
+          if (g.kind === 'ci' && !ci.has(ciKey(g.ref, g.head))) ci.set(ciKey(g.ref, g.head), await this.ciOf(g.ref, this.d.githubPerson?.(w), health.get(g.ref), g.head, scaleMode === 'on'));
           else if (g.kind === 'pr' && !pr.has(g.ref)) pr.set(g.ref, await this.prOf(g.ref, this.d.githubPerson?.(w), gateSetAt.get(g.ref.toLowerCase())));
         }
       }
@@ -491,7 +528,7 @@ export class BlockerWatch {
       const heldReads = blocked.flatMap((w) => (w.ciHeld?.gates ?? []).filter((g) => g.kind === 'ci' && g.ref).map((g) => ({ w, g })));
       for (const { w, g } of heldReads) {
         if (!health.has(g.ref!)) health.set(g.ref!, await this.healthOf(g.ref!, this.d.githubPerson?.(w)));
-        if (!ci.has(ciKey(g.ref!, g.head))) ci.set(ciKey(g.ref!, g.head), await this.ciOf(g.ref!, this.d.githubPerson?.(w), health.get(g.ref!), g.head));
+        if (!ci.has(ciKey(g.ref!, g.head))) ci.set(ciKey(g.ref!, g.head), await this.ciOf(g.ref!, this.d.githubPerson?.(w), health.get(g.ref!), g.head, scaleMode === 'on'));
       }
       // w9702: a run FF Factory's CI queue held back (cancelled while queued) or just admitted reads as waiting, not done, so
       // its worker sleeps on; while the queue is not looking (FF Factory stopped, an error) the cancel reads as a cancel.
@@ -1264,12 +1301,13 @@ export class BlockerWatch {
    * A pull request's checks, read at most every CI_EVERY_MS. A read that fails is remembered (ciUnreadable) and logged, the
    * first time and every 30 minutes after (w829: it failed in silence for hours), and so is its recovery.
    */
-  private async ciOf(ref: string, person?: string, health?: PrHealth, head?: string): Promise<CiState | undefined> {
+  private async ciOf(ref: string, person?: string, health?: PrHealth, head?: string, fastActive = false): Promise<CiState | undefined> {
     const seen = this.ciSeen.get(ciKey(ref, head));
     const now = this.now();
     // w7760: a head with no run during a GitHub incident is read less and less often (2, 4, 8, then every 10 min).
     const quiet = seen?.state?.none && this.ghStatus?.open.length ? (seen.quiet ?? 0) : 0;
-    const every = Math.max(this.every(person), quiet ? Math.min(CI_EVERY_MS * 2 ** quiet, INCIDENT_READ_MAX_MS) : 0);
+    const baseEvery = fastActive && this.every(person) === CI_EVERY_MS ? CI_ACTIVE_EVERY_MS : this.every(person);
+    const every = Math.max(baseEvery, quiet ? Math.min(CI_EVERY_MS * 2 ** quiet, INCIDENT_READ_MAX_MS) : 0);
     if (seen && now - seen.at < every) return seen.state;
     let state: CiState | undefined;
     let why = 'no answer';
