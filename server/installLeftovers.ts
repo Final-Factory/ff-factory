@@ -876,18 +876,27 @@ export async function runsFromDir(target: string, cwdRoot: string, procs: (ProcL
  * so a run elsewhere in the slot's target cannot miss them, and the next run of the script builds its own again.
  */
 export const NESTED_TARGETS = ['compat-base', 'deploy-base', 'sim-switch-b'] as const;
-/** The scripts, and the tests of the same names (`cargo test --test sim_switch`, `sim_switch-<hash>`), which may run without their script. */
-const NESTED_SCRIPT = /(check_snapshot_compat|rolling_deploy|sim_switch)/i;
-/** A path to one of the folders in a form runsFromDir does not match: relative, or Git Bash's `/d/...`. */
-const NESTED_NAME = new RegExp(`[\\\\/](${NESTED_TARGETS.join('|')})(?![\\w.-])`, 'i');
+/**
+ * Who uses which folder. `script`: the scripts, and the tests of the same names (`cargo test --test sim_switch`,
+ * `sim_switch-<hash>`), which may run without their script. `name`: a path to one of the folders in a form runsFromDir does not
+ * match: relative, or Git Bash's `/d/...`. The two server folders share their users; compat-base has only its own script, so a
+ * workspace test run, which compiles and runs sim_switch and rolling_deploy, does not keep it.
+ */
+const COMPAT_USERS = { script: /check_snapshot_compat/i, name: /[\\/]compat-base(?![\w.-])/i, crateTest: false };
+const SERVER_USERS = { script: /(rolling_deploy|sim_switch)/i, name: /[\\/](deploy-base|sim-switch-b)(?![\w.-])/i, crateTest: true };
+/** The users of the folder at `nested`, under its own name or a removal's; every folder's for a name not known here. */
+const nestedUsers = (nested: string) => {
+  const name = path.basename(withoutCleanSuffix(nested)).toLowerCase();
+  return name === 'compat-base' ? [COMPAT_USERS] : name === 'deploy-base' || name === 'sim-switch-b' ? [SERVER_USERS] : [COMPAT_USERS, SERVER_USERS];
+};
 /** The crate those tests are in, tested by hand: they take the folder's path from the environment, which no process list shows. */
 const NESTED_CRATE_TEST = /\bcargo(\.exe)?\b.*\b(t|test|nextest)\b.*\bffu-server\b/i;
 /** Windows gives only a program's name when it may not read its command line (machine/unity.ts parseWinProcs): what it runs is unknown. */
 const NESTED_UNREADABLE = /^(bash|sh|cargo|ffu[\w-]*)\.exe$/i;
 
 /**
- * Why a nested target must stay now, or undefined: a process that names it, runs from it or works in it; one of the scripts
- * running anywhere (between its base build and its use of it, no process names the folder); a write within the settle time; or a
+ * Why a nested target must stay now, or undefined: a process that names it, runs from it or works in it; one of its
+ * scripts running anywhere (between its base build and its use of it, no process names the folder); a write within the settle time; or a
  * process list or places that cannot be read.
  */
 export async function nestedTargetBusy(nested: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined, settleMs: number, now: number, lastWrite?: number): Promise<string | undefined> {
@@ -895,9 +904,10 @@ export async function nestedTargetBusy(nested: string, procs: (ProcLite & { expa
   if (procs && !procs.length) return 'the process list came back empty, so a build or a script that uses it cannot be ruled out';
   const runs = await runsFromDir(nested, nested, procs, places);
   if (runs) return runs;
-  const script = procs!.find((p) => NESTED_SCRIPT.test(p.cmd));
+  const users = nestedUsers(nested);
+  const script = procs!.find((p) => users.some((u) => u.script.test(p.cmd)));
   if (script) return `a script or test that uses it runs (pid ${script.pid}: ${script.cmd.slice(0, 120)})`;
-  const other = procs!.find((p) => NESTED_NAME.test(p.cmd) || NESTED_CRATE_TEST.test(p.cmd));
+  const other = procs!.find((p) => users.some((u) => u.name.test(p.cmd) || (u.crateTest && NESTED_CRATE_TEST.test(p.cmd))));
   if (other) return `a process names such a folder, or tests the crate that uses it (pid ${other.pid}: ${other.cmd.slice(0, 120)})`;
   const unread = procs!.find((p) => NESTED_UNREADABLE.test(p.cmd.trim()));
   if (unread) return `the command line of ${unread.cmd.trim()} (pid ${unread.pid}) could not be read, so a script that uses it cannot be ruled out`;

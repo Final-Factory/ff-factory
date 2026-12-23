@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { INSTALL_LEFTOVER_DEFAULTS, NESTED_TARGETS, ffuNestedTargetModeLine, ffuSlotBusyNow, runnerFirstSettings, runnerTargetLinksNow } from './installLeftovers.ts';
+import { INSTALL_LEFTOVER_DEFAULTS, NESTED_TARGETS, ffuNestedTargetModeLine, ffuSlotBusyNow, nestedTargetBusy, runnerFirstSettings, runnerTargetLinksNow } from './installLeftovers.ts';
 import { runCleanup } from './cleanup.ts';
 import { NOW, TAG, plan, rel, target, unitTarget } from './ffuSlotsTestKit.ts';
 
@@ -63,7 +63,7 @@ test('w10356: a nested target stays while anything uses it: a process, its scrip
   await kept('a server runs from it', { procs: [...busy, { pid: 5, ppid: 1, name: 'ffu-server', cmd: path.join(n, 'release', 'ffu-server') }] });
   await kept('rustc writes into it', { procs: [...busy, { pid: 5, ppid: 1, name: 'rustc', cmd: `rustc --out-dir ${path.join(n, 'release', 'deps')}` }] });
   await kept('a process works in it', { procs: busy, places: [{ pid: 9, cwd: path.join(n, 'release') }] });
-  for (const s of ['check_snapshot_compat', 'rolling_deploy', 'sim_switch']) await kept(s, { procs: [...busy, { pid: 6, ppid: 1, name: 'bash', cmd: `bash tools/${s}.sh` }] });
+  for (const s of ['rolling_deploy', 'sim_switch']) await kept(s, { procs: [...busy, { pid: 6, ppid: 1, name: 'bash', cmd: `bash tools/${s}.sh` }] });
   // Its test run by hand, with no script around it: it takes the server's path from its environment.
   await kept('the test itself', { procs: [...busy, { pid: 6, ppid: 1, name: 'cargo', cmd: 'cargo test --test sim_switch' }] });
   await kept('the short form', { procs: [...busy, { pid: 6, ppid: 1, name: 'cargo', cmd: 'cargo t -p ffu-server' }] });
@@ -83,6 +83,36 @@ test('w10356: a nested target stays while anything uses it: a process, its scrip
   fs.lutimesSync(path.join(linked, 'out'), (NOW - 61 * MIN) / 1000, (NOW - 61 * MIN) / 1000);
   fs.utimesSync(linked, (NOW - 61 * MIN) / 1000, (NOW - 61 * MIN) / 1000);
   await kept('no cargo tag, an unknown name, or a link in it', { procs: busy });
+});
+
+test('w10356: each nested target waits only for its own users: a workspace test run keeps the server folders, not compat-base', async (t) => {
+  const root = setup(t);
+  const tg = target(root, 'slot1', 0);
+  for (const n of NESTED_TARGETS) nested(tg, n, 61);
+  const [compat, ...servers] = NESTED_TARGETS.map((n) => `ffu-sandboxes/slot1/target/${n}`);
+  const goes = async (cmd: string) => taken(root, await plan(root, { low: true, settings: ON, procs: [test_bin(tg), { pid: 6, ppid: 1, name: 'x', cmd }] }));
+  const other = path.join(root, 'ffu-sandboxes', 'slot2', 'target', 'debug', 'deps');
+  // What a workspace test run shows, in this slot or another, and the server scripts and tests by hand.
+  for (const cmd of [
+    'rustc --crate-name sim_switch --edition=2024 crates/ffu-server/tests/sim_switch.rs --test',
+    path.join(other, 'rolling_deploy-0123456789abcdef'),
+    path.join(tg, 'debug', 'deps', 'sim_switch-0123456789abcdef'),
+    'bash tools/sim_switch.sh',
+    'bash tools/rolling_deploy.sh',
+    'cargo test -p ffu-server',
+    'x --from target/deploy-base/release/ffu-server',
+    'x --from target/sim-switch-b/release/ffu-server',
+  ]) assert.deepEqual(await goes(cmd), [compat], cmd);
+  // compat-base's own users keep it, and only it.
+  for (const cmd of ['bash ./tools/check_snapshot_compat.sh HEAD~1', 'x --from target/compat-base/release/ffu-headless']) assert.deepEqual(await goes(cmd), servers, cmd);
+  // What cannot be read keeps all three.
+  for (const cmd of ['bash.exe', 'cargo.exe']) assert.deepEqual(await goes(cmd), [], cmd);
+  // The name a removal gives a folder is judged as the folder's own; an unknown name waits for every user.
+  const why = (name: string, cmd: string) => nestedTargetBusy(path.join(tg, name), [{ pid: 6, ppid: 1, cmd }], [], 60 * MIN, NOW, NOW - 61 * MIN);
+  assert.equal(await why('compat-base.ffclean-1798042540182', 'bash tools/sim_switch.sh'), undefined);
+  assert.match((await why('compat-base.ffclean-1798042540182', 'bash tools/check_snapshot_compat.sh'))!, /a script or test that uses it runs/);
+  assert.match((await why('deploy-base.ffclean-1798042540182', 'bash tools/sim_switch.sh'))!, /a script or test that uses it runs/);
+  for (const s of ['check_snapshot_compat', 'rolling_deploy']) assert.match((await why('another', `bash tools/${s}.sh`))!, /a script or test that uses it runs/);
 });
 
 test('w10356: a nested target a low pass leaves is said with the reason, once, beside its slot when that is kept too', async (t) => {
@@ -190,7 +220,7 @@ test('w10356: a script that starts between the last look and the rename gets the
   // As a member of a sweep of the whole target.
   const root2 = setup(t);
   const tg2 = unitTarget(root2, 'slot1');
-  const n2 = nested(tg2, 'compat-base', 24 * 60);
+  const n2 = nested(tg2, 'deploy-base', 24 * 60);
   const before2 = fs.statSync(tg2).mtimeMs;
   const p2 = await plan(root2, { low: true, procs: [LAUNCHD], settings: ON });
   const swept = await runCleanup(p2.items, guard(root2), ffuSlotBusyNow(root2, async () => [LAUNCHD], undefined, () => NOW, async () => [], async () => (fs.existsSync(n2) ? [LAUNCHD] : [LAUNCHD, SCRIPT])));

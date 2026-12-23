@@ -636,8 +636,10 @@ build reads them, and of ffu's tests only `sim_switch` and `rolling_deploy`, han
 as an item of its own when all of these hold, checked in the plan, again right before the rename and once more after it, each
 time on a fresh process list:
 - no process names it (a relative or Git Bash path too), runs from it or works in it;
-- none of the three scripts, a test of the same name, or a `cargo test` that names `ffu-server` runs anywhere on the machine (one of the whole workspace does not count: most
-  busy slots run one, and the test that reads the folder is seen by its own name once it starts);
+- none of its own users runs anywhere on the machine. For `compat-base` that is `check_snapshot_compat.sh` alone. For `deploy-base`
+  and `sim-switch-b` it is `rolling_deploy.sh`, `sim_switch.sh`, a test of the same name (its compile too), or a `cargo test` that
+  names `ffu-server` (one of the whole workspace does not count: most busy slots run one, and the test that reads the folder is
+  seen by its own name once it starts);
 - no `bash.exe`, `sh.exe`, `cargo.exe` or `ffu*.exe` runs whose command line Windows will not show;
 - nothing in it was written for `ffuNestedSettleMinutes` (60);
 - the process list was read and is not empty;
