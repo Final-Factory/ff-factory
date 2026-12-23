@@ -616,7 +616,10 @@ test('requests: a question goes to its filer, whose answer brings it back; closi
   await new Promise((r) => setTimeout(r, 1800));
   assert.equal(heard(dispatcher().info.id, '[work').length, before);
   assert.equal(store.work.get('w1')!.outcome, 'Found none');
-  assert.match((await call(chat(BEN).info, 'update_work', { id: 'w1', note: 'mine now' })).text, /is Lothsahn's request, not Ben's/);
+  // w10806: Ben (an owner) may note a member's open request, so a closed one fails on status rather than ownership; a member (Lothsahn) still cannot note Ben's request.
+  assert.match((await call(chat(BEN).info, 'update_work', { id: 'w1', note: 'mine now' })).text, /w1 is done; reopen it first/);
+  await call(chat(BEN).info, 'request_work', { title: 'Owner-only check', brief: 'Verify member cannot note owner request.' });
+  assert.match((await call(loth, 'update_work', { id: 'w2', note: 'mine now' })).text, /is Ben's request, not Lothsahn's/);
 });
 
 test('overlaps reach every computer: a worker in a machine sandbox is found by the branch it is on', async (t) => {
