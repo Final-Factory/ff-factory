@@ -48,6 +48,7 @@ import { buildScoreboard, deriveMainBreaks } from './ciMetrics.ts';
 import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
 import { CiMetricsCollector } from './ciMetricsCollect.ts';
 import { CiMetricsDailyJob } from './ciMetricsDaily.ts';
+import { ciFreshRecheckMaxOf } from './freshBeforeMerge.ts';
 import { GateTuningJob } from './gateTuning.ts';
 import { runWaitsMigration } from './waitsMigration.ts';
 import { moveOne, runPortalLedgerMigration } from './w8945PortalLedger.ts';
@@ -1665,6 +1666,7 @@ const blockerWatch = new BlockerWatch({
   // w9702 / w10758: the CI priority queue: PR gate runs past the free runners held back, admitted by priority on today's trunk.
   ciQueue,
   scaleMode: () => cfg.ciQueueScale,
+  freshRecheckMax: () => ciFreshRecheckMaxOf(cfg.ciFreshRecheckMax),
   groupedRecheck: new GroupedRecheck({
     gh: (repo, person) => ghRunner(person, `w10758 grouped recheck on ${repo}`),
     mode: () => cfg.ciGroupedRecheck,

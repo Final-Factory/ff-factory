@@ -1,7 +1,7 @@
 // w10154: tests of pre-merge freshness check (server/freshBeforeMerge.ts) and its BlockerWatch wiring.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkPreMergeFreshness, ffuSrcCratesOf, hasCrateOverlap, isFullFfuFile, MAX_FRESH_RECHECKS } from './freshBeforeMerge.ts';
+import { assessPreMergeFreshness, checkPreMergeFreshness, ciFreshRecheckMaxOf, ffuSrcCratesOf, hasCrateOverlap, isFullFfuFile, MAX_FRESH_RECHECKS } from './freshBeforeMerge.ts';
 import { repoCi } from './repoCi.ts';
 import { BlockerWatch } from './blockerWatch.ts';
 import { setup, mergeOnGreenArm, putRequests } from './orchestratorsTestKit.ts';
@@ -209,4 +209,94 @@ test('w10154: BlockerWatch defers stale merge-on-green PR via moveCiHead and cap
   await watch.tick();
   assert.equal(checks, MAX_FRESH_RECHECKS);
   assert.deepEqual(merges, [h3]);
+});
+
+test('w10758: ciFreshRecheckMaxOf defaults to 2, accepts 0..5, and BlockerWatch respects live changes', async (t) => {
+  assert.equal(ciFreshRecheckMaxOf(undefined), 2);
+  assert.equal(ciFreshRecheckMaxOf(null), 2);
+  assert.equal(ciFreshRecheckMaxOf(0), 0);
+  assert.equal(ciFreshRecheckMaxOf(1), 1);
+  assert.equal(ciFreshRecheckMaxOf(5), 5);
+  assert.equal(ciFreshRecheckMaxOf(-1), 2);
+  assert.equal(ciFreshRecheckMaxOf(6), 2);
+  assert.equal(ciFreshRecheckMaxOf(1.5), 2);
+  assert.equal(ciFreshRecheckMaxOf('1'), 2);
+
+  const { store, o } = setup(t);
+  mergeOnGreenArm(o, () => true);
+  const ref = 'Final-Factory/ffu#3168';
+  const h1 = '1111111111111111111111111111111111111111';
+  const h2 = '2222222222222222222222222222222222222222';
+  let clock = Date.parse('2026-12-23T19:00:00Z');
+  putRequests(store, [{
+    id: 'w9002',
+    title: 'ffu pr',
+    status: 'blocked',
+    blocked: {
+      kind: 'ci',
+      ref,
+      head: h1,
+      what: 'CI',
+      by: 's1',
+      at: new Date(clock).toISOString(),
+      mergeOnGreen: { head: h1, headRef: 'w10408', session: 's1', report: 'DONE: w9002\nLearned: nothing new' },
+    },
+  }]);
+
+  let limit = 1;
+  let checks = 0;
+  let currentHead = h1;
+  const merges: string[] = [];
+  const watch = new BlockerWatch({
+    store,
+    orchestrators: o,
+    now: () => clock,
+    freshRecheckMax: () => limit,
+    prHealth: async () => ({ state: 'open', head: currentHead, headRef: 'w10408', headRepo: 'Final-Factory/ffu' }),
+    ci: async (_r, _p, head) => ({ done: true, green: true, head, text: 'all green' }),
+    merge: async (_r, head) => {
+      merges.push(head);
+    },
+    freshCheck: async () => {
+      checks++;
+      currentHead = h2;
+      return { action: 'recheck', newHead: h2, crates: ['ffu-sim'], why: 'main moved in ffu-sim' };
+    },
+  });
+
+  // With limit = 1: tick 1 rechecks once (h1 -> h2); tick 2 merges at h2 immediately without a 2nd recheck.
+  await watch.tick();
+  assert.equal(checks, 1);
+  assert.equal(merges.length, 0);
+  clock += 3 * 60_000;
+  await watch.tick();
+  assert.equal(checks, 1);
+  assert.deepEqual(merges, [h2]);
+});
+
+test('w10758: assessPreMergeFreshness filters workflow runs by head_sha and reads per_page=100 commits', async () => {
+  const c = repoCi('Final-Factory/ffu')!;
+  const head = '917f5d3eb70bb4dbfdab6231c57134d5acd5ff90';
+  const seenUrls: string[] = [];
+  const gh: Runner = async (_cmd, args) => {
+    const joined = args.join(' ');
+    seenUrls.push(joined);
+    if (joined.includes('/actions/workflows/ci.yml/runs')) {
+      return { code: 0, stdout: JSON.stringify({ workflow_runs: [{ id: 51354172969, head_sha: head, created_at: '2026-12-23T14:18:51Z', conclusion: 'success' }] }), stderr: '' };
+    }
+    if (joined.includes('/commits?sha=main')) {
+      return { code: 0, stdout: JSON.stringify([{ sha: 'dbde001ad8', parents: [{ sha: '460adf14cf' }] }]), stderr: '' };
+    }
+    if (joined.includes('/compare/')) {
+      return { code: 0, stdout: JSON.stringify({ files: [{ filename: 'crates/ffu-sim/src/sector/arms.rs' }] }), stderr: '' };
+    }
+    if (args[0] === 'pr' && args[1] === 'view') {
+      return { code: 0, stdout: JSON.stringify({ files: [{ path: 'crates/ffu-sim/src/sector/raids.rs' }], labels: [], title: 'pr', headRefOid: head }), stderr: '' };
+    }
+    return { code: 1, stdout: '', stderr: `unexpected: ${joined}` };
+  };
+  const res = await assessPreMergeFreshness(gh, c, 3107, head);
+  assert.equal(res.action, 'stale');
+  assert.ok(seenUrls.some((u) => u.includes(`head_sha=${head}`)), 'listRuns should filter by head_sha for 40-char SHA');
+  assert.ok(seenUrls.some((u) => u.includes('per_page=100')), 'commits query should use per_page=100');
 });

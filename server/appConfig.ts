@@ -122,6 +122,8 @@ export const SETTABLE_KEYS = [
   'ciGroupedRecheck',
   // w10758: limit early conflict checks to the front N held-back PRs ("off" unset = uncapped; "on" = front 5; integer 1..50).
   'ciEarlyConflictFront',
+  // w10758: cap on automatic pre-merge freshness rechecks per (request, PR) (integer 0..5; unset = 2; null puts back 2).
+  'ciFreshRecheckMax',
   'lightFolderCap',
   // The privacy guards (w17, docs/privacy.md), the owner's only: true or false; null puts back the default (on for every
   // factory but Final Factory).
@@ -272,7 +274,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciDeathSpiralAlert', 'ciGroupedRecheck', 'ciEarlyConflictFront', 'lightFolderCap']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciDeathSpiralAlert', 'ciGroupedRecheck', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'lightFolderCap']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -753,6 +755,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === 'on' || value === 'off') return value;
       if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 50) return value;
       throw new Error('ciEarlyConflictFront is "off" (uncapped, default), "on" (front 5 held-back PRs), or an integer 1..50; null puts back "off" (w10758)');
+    }
+    case 'ciFreshRecheckMax': {
+      if (value === undefined || value === null) return undefined;
+      if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 5) return value;
+      throw new Error('ciFreshRecheckMax is an integer 0..5 (default 2; 0 disables automatic pre-merge freshness rechecks at once); null puts back 2 (w10758)');
     }
     case 'lightFolderCap': {
       if (value === undefined || value === null) return undefined;
@@ -1360,6 +1367,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'ciDeathSpiralAlert') cfg.ciDeathSpiralAlert = v as 'off' | 'on' | undefined;
   else if (key === 'ciGroupedRecheck') cfg.ciGroupedRecheck = v as 'off' | 'on' | undefined;
   else if (key === 'ciEarlyConflictFront') cfg.ciEarlyConflictFront = v as 'off' | 'on' | number | undefined;
+  else if (key === 'ciFreshRecheckMax') cfg.ciFreshRecheckMax = v as number | undefined;
   else if (key === 'privacyGuards') {
     if (v === undefined) delete cfg.privacyGuards;
     else cfg.privacyGuards = v as boolean;

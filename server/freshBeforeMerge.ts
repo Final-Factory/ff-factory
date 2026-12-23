@@ -14,8 +14,17 @@
 import type { Runner } from './githubTokens.ts';
 import { changedFiles, commitFiles, listRuns, prFacts, prHead, updateBranch, type RepoCi } from './repoCi.ts';
 
-/** Cap automatic pre-merge branch updates per (request, PR) so busy traffic can never livelock a merge. */
+/** Default cap on automatic pre-merge branch updates per (request, PR) so busy traffic can never livelock a merge. */
 export const MAX_FRESH_RECHECKS = 2;
+
+/** Upper bound for live config `ciFreshRecheckMax` (0 disables automatic freshness rechecks; default 2). */
+export const FRESH_RECHECK_MAX_LIMIT = 5;
+
+/** w10758: parse live config `ciFreshRecheckMax` (integer 0..5; unset/invalid -> default 2). */
+export function ciFreshRecheckMaxOf(v: unknown): number {
+  if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= FRESH_RECHECK_MAX_LIMIT) return v;
+  return MAX_FRESH_RECHECKS;
+}
 
 const FULL_FILES = new Set([
   'Cargo.toml',
@@ -132,18 +141,32 @@ export async function assessPreMergeFreshness(
 ): Promise<FreshAssessResult> {
   try {
     // 1. Find the green gate run for this exact head commit to know when GitHub built its merge with trunk.
-    const runs = await listRuns(gh, c, c.gateWorkflow, { event: 'pull_request', status: 'success', per_page: 20 });
+    // w10758: filter by head_sha when a full 40-char SHA is known so busy PR bursts (>20 green runs) cannot push this
+    // PR's green run off page 1 and cause a silent fail-open.
+    const runs = await listRuns(gh, c, c.gateWorkflow, {
+      event: 'pull_request',
+      status: 'success',
+      ...(head.length === 40 ? { head_sha: head } : {}),
+      per_page: 20,
+    });
     const green = runs.find(
       (r) => r.head_sha && (r.head_sha.toLowerCase().startsWith(head.toLowerCase()) || head.toLowerCase().startsWith(r.head_sha.toLowerCase())),
     );
-    if (!green?.created_at) return { action: 'merge', why: 'no green gate run timestamp read (fail open)' };
+    if (!green?.created_at) {
+      console.warn(`fresh before merge (assess): ${c.repo}#${pr} @ ${head.slice(0, 10)}: no green gate run timestamp read (fail open; ${runs.length} run(s) checked)`);
+      return { action: 'merge', why: 'no green gate run timestamp read (fail open)' };
+    }
 
     // 2. Check if trunk moved since the green gate run started.
+    // w10758: per_page=100 so non-first-parent commits from merged PR branches do not push the first-parent base off page 1.
     const commitsRes = await gh('gh', [
       'api',
-      `repos/${c.repo}/commits?sha=${encodeURIComponent(c.trunk)}&since=${encodeURIComponent(green.created_at)}&per_page=30`,
+      `repos/${c.repo}/commits?sha=${encodeURIComponent(c.trunk)}&since=${encodeURIComponent(green.created_at)}&per_page=100`,
     ]);
-    if (commitsRes.code !== 0) return { action: 'merge', why: 'trunk commits unreadable (fail open)' };
+    if (commitsRes.code !== 0) {
+      console.warn(`fresh before merge (assess): ${c.repo}#${pr} @ ${head.slice(0, 10)}: trunk commits unreadable (exit ${commitsRes.code}; fail open)`);
+      return { action: 'merge', why: 'trunk commits unreadable (fail open)' };
+    }
     const commits = JSON.parse(commitsRes.stdout) as GhCommitLite[];
     if (!commits.length) return { action: 'merge', why: `${c.trunk} has not moved since gate started` };
 

@@ -160,6 +160,8 @@ export interface BlockerWatchDeps {
   };
   /** w10758: live config ciQueueScale ('off' | 'poll-only' | 'on'; unset = 'on'). */
   scaleMode?: () => unknown;
+  /** w10758: live config ciFreshRecheckMax (integer 0..5; unset = MAX_FRESH_RECHECKS (2)). */
+  freshRecheckMax?: () => number;
   /** w10758: grouped repeat check (K=2) for already-green PRs needing pre-merge freshness rechecks. */
   groupedRecheck?: GroupedRecheck;
   /** w8934: why FF Factory may not merge this request's PR (an owner-only repo, and not every person of it an owner of Final Factory), else undefined. Absent: not checked. */
@@ -865,9 +867,10 @@ export class BlockerWatch {
     if (this.d.orchestrators.ciQueuePaused?.(m[1])) return false;
     // w10234: a PR fixing a red trunk (build, test, or automatic revert) must merge on its first green run without trunk-merge restarts.
     if (this.d.orchestrators.isTrunkFixWork?.(w, m[1], Number(m[2]), g.mergeOnGreen.headRef)) return false;
+    const maxRechecks = this.d.freshRecheckMax?.() ?? MAX_FRESH_RECHECKS;
     const key = `${w.id} ${g.ref}`;
     const n = Math.max(this.freshRechecks.get(key) ?? 0, g.mergeOnGreen.rechecks ?? 0);
-    if (n >= MAX_FRESH_RECHECKS) return false;
+    if (n >= maxRechecks) return false;
     // w10758: grouped repeat check (K=2) for already-green PRs when ciGroupedRecheck is 'on'.
     const gr = this.d.groupedRecheck;
     if (gr && !this.d.freshCheck && gr.enabled()) {
@@ -878,7 +881,7 @@ export class BlockerWatch {
         if (post.action === 'merge') return false;
         // Another overlapping commit landed while the batch ran: count the batch as 1 recheck and fall back to solo if under cap.
         this.freshRechecks.set(key, n + 1);
-        if (n + 1 >= MAX_FRESH_RECHECKS) return false;
+        if (n + 1 >= maxRechecks) return false;
       } else if (st === 'none') {
         const assessed = await assessPreMergeFreshness(
           ghRunner(this.d.githubPerson?.(w), `freshness assess of ${g.ref}`),
@@ -908,7 +911,7 @@ export class BlockerWatch {
     if (!this.d.orchestrators.moveCiHead) return false;
     this.freshRechecks.set(key, n + 1);
     this.d.orchestrators.moveCiHead(g.ref!, g.mergeOnGreen.head, res.newHead, { by: 'fresh-before-merge', recheck: true });
-    console.log(`blocker watch: ${w.id}: ${g.ref} stale before merge (${res.why}); merged trunk -> ${res.newHead.slice(0, 10)} for fast recheck (${n + 1}/${MAX_FRESH_RECHECKS})`);
+    console.log(`blocker watch: ${w.id}: ${g.ref} stale before merge (${res.why}); merged trunk -> ${res.newHead.slice(0, 10)} for fast recheck (${n + 1}/${maxRechecks})`);
     return true;
   }
 
