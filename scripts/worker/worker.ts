@@ -5697,7 +5697,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              if it has none)
             [--ffu-take-admission off|warn|on] (w8726, every OS: daemon.json ffuTakeAdmissionMode, ffu-slot take's admission by projected
              disk need; warn only logs "would wait", on makes a take wait (exit 4) when the disk cannot hold the slot's cold build, off
-             is the way back; takes effect at the daemon's next start; default: as daemon.json has it, warn if it has none)
+             is the way back; takes effect at the daemon's next start; default: as daemon.json has it, on if it has none)
             [--runner-target-cap off|warn|on] (w8741, every OS: daemon.json runnerTargetMode (w6291, an idle FFU CI runner's cargo
              target: stale units, then the 24 GB cap); warn only logs what would go, on deletes, off is the way back; takes effect at
              the daemon's next start; default: as daemon.json has it, off if it has none)
