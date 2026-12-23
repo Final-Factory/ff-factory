@@ -134,9 +134,9 @@ export async function stageAndSmokeSdk(
   const stageDir = path.join(stagingRoot, `${version.replace(/[^0-9A-Za-z.-]/g, '_')}-${Date.now()}`);
   const run = opts.run ?? runProc;
   const smoke = opts.smoke ?? runClaudeSmoke;
-  fs.mkdirSync(stageDir, { recursive: true });
+  await fs.promises.mkdir(stageDir, { recursive: true });
   try {
-    fs.writeFileSync(path.join(stageDir, 'package.json'), JSON.stringify({ name: 'fff-claude-sdk-staging', private: true }, null, 2));
+    await fs.promises.writeFile(path.join(stageDir, 'package.json'), JSON.stringify({ name: 'fff-claude-sdk-staging', private: true }, null, 2));
     const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
     const install = await run(
       npmCmd,
@@ -159,7 +159,7 @@ export async function stageAndSmokeSdk(
     });
   } finally {
     try {
-      fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 3 });
+      await fs.promises.rm(stageDir, { recursive: true, force: true, maxRetries: 3 });
     } catch {
       // best-effort cleanup
     }
