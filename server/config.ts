@@ -437,6 +437,11 @@ export interface Config {
    */
   ciGroupedRecheck?: 'off' | 'on';
   /**
+   * w10758 (server/ciQueueWatch.ts): limit early conflict checks to the front N held-back PRs ("off" unset = uncapped,
+   * preserving w10750's full sweep; "on" = front 5 PRs; integer 1..50 = that front window size). Read live.
+   */
+  ciEarlyConflictFront?: 'off' | 'on' | number;
+  /**
    * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
    * everywhere, each computer's limit its agent cap for light work (totalAgentCapOf). `machines` gives a computer its own
    * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.
