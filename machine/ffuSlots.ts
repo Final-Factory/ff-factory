@@ -342,7 +342,7 @@ export function ffuServerExes(root: string, max: number = FFU_SLOTS_DEFAULT_MAX)
 }
 
 const stateFile = (root: string) => path.join(slotsBase(root), 'slots.json');
-const repoDir = (root: string) => path.join(slotsBase(root), 'repo');
+export const repoDir = (root: string) => path.join(slotsBase(root), 'repo');
 /** w5616 (lease stage 2): the object folders a slot's own clone may borrow (checkoutPin's stores): the shared clone's alone. */
 export const slotStores = (root: string) => [path.join(repoDir(root), 'objects')];
 
@@ -624,6 +624,28 @@ export function slotWriteRefusal(cwd: string, session: string | undefined, what:
 
 /** w7548: the lock stayed held past LOCK_WAIT_MS; `take --wait` looks again within its own limit instead of giving up. */
 export class LockBusy extends Error {}
+
+/**
+ * w10397: the shared clone's fetch from GitHub failed or ran past NET_GIT_LIMIT_MS, so a checkout would be handed over without
+ * the branch's newest commits. A LockBusy: `take --wait` and the daemon's lease look again within the wait.
+ */
+export class OriginUnread extends LockBusy {}
+
+/**
+ * w10397: the longest one GitHub call (fetch, ls-remote, push) may take. They run under the slots' lock, where the limit was
+ * 20 min: on LothDesktop (2026-12-23) one take held the lock 10:41:34-10:54:33Z with 18 others behind it. A guess: a fetch of
+ * a few branches takes seconds, and minutes only where the computer or the network is stuck.
+ */
+export const NET_GIT_LIMIT_MS = 2 * 60_000;
+
+/** w10397: marks a fetch that failed (its mtime), so the takes behind it do not each wait for the same failure under the lock. */
+const fetchFailedFile = (root: string) => path.join(repoDir(root), 'ff-fetch-failed');
+
+/** Whether git arguments talk to origin (GitHub), not to another folder of this machine. */
+export function talksToOrigin(args: string[]): boolean {
+  const sub = args[splitGlobal(args).sub];
+  return sub === 'ls-remote' || sub === 'push' || (sub === 'fetch' && args.at(-1) === 'origin');
+}
 
 /** w7548: the process id the lock's owner file names (`<session> <time> pid=<n>`), if it names one. */
 function lockOwnerPid(lock: string): number | undefined {
@@ -1252,9 +1274,29 @@ function ensureRepo(d: FfuSlotDeps, remote: string, maxAgeMs = 0): boolean {
   if (d.git(['config', '--local', '--get', 'gc.pruneExpire'], repo).out.trim() !== 'never') must(d.git(['config', '--local', 'gc.pruneExpire', 'never'], repo), 'git config');
   const last = fs.statSync(path.join(repo, 'FETCH_HEAD'), { throwIfNoEntry: false })?.mtimeMs;
   const fresh = maxAgeMs > 0 && last !== undefined && d.now() - last >= 0 && d.now() - last < maxAgeMs;
+  let fetched = !fresh;
   if (!fresh) {
-    must(d.git(['fetch', '--prune', '--quiet', 'origin'], repo), 'git fetch');
-    d.git(['worktree', 'prune'], repo);
+    const failed = fetchFailedFile(d.root);
+    const failedAt = fs.statSync(failed, { throwIfNoEntry: false })?.mtimeMs;
+    // w10397: a look (maxAgeMs) goes on with the refs it has when GitHub does not answer: older origin refs only make a slot's
+    // work look less pushed, never more. A take that gets a slot needs the newest commits, so it stops here and looks again.
+    const failedAgo = failedAt === undefined ? Infinity : Math.max(0, d.now() - failedAt);
+    if (!maxAgeMs && failedAgo < WAIT_POLL_MS) throw new OriginUnread(`git fetch failed ${Math.round(failedAgo / 1000)} s ago, and is tried again on a later look`);
+    const skip = maxAgeMs > 0 && failedAgo < maxAgeMs;
+    if (skip) fetched = false;
+    else {
+      const f = d.git(['fetch', '--prune', '--quiet', 'origin'], repo);
+      if (f.code !== 0) {
+        fs.writeFileSync(failed, '');
+        const why = `git fetch failed: ${(f.err || f.out).trim().slice(0, 400)}`;
+        if (!maxAgeMs) throw new OriginUnread(why);
+        d.say(`ffu-slot: ${why}; going on with the branches fetched before\n`);
+        fetched = false;
+      } else {
+        fs.rmSync(failed, { force: true });
+        d.git(['worktree', 'prune'], repo);
+      }
+    }
   }
   dropConvertedRecords(repo);
   // w8459: slots check out what is committed (LF), as CI's runners do, so a workspace crate's sources hash as CI's do in the
@@ -1265,7 +1307,7 @@ function ensureRepo(d: FfuSlotDeps, remote: string, maxAgeMs = 0): boolean {
   // w6038: the slots' own git runs FF Factory's slot hooks. --local: gitSpawnSync's command-scope core.hooksPath would answer.
   const hooks = fwd(slotHooksDir(d));
   if (d.git(['config', '--local', '--get', 'core.hooksPath'], repo).out.trim() !== hooks) must(d.git(['config', '--local', 'core.hooksPath', hooks], repo), 'git config');
-  return !fresh;
+  return fetched;
 }
 
 /**
@@ -1953,6 +1995,13 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
       const id = takeLocked(d, o, st, fetchNow);
       return id;
     } catch (e) {
+      // w10397: the fetch failed after a slot was picked: the slot is not taken, the worker keeps its place in line, and the
+      // rescues made on the way stay recorded.
+      if (e instanceof OriginUnread) {
+        const kept = { ...readSlotLine(d.root), ...(st.rescues ? { rescues: st.rescues } : {}) };
+        if (heldSlots(kept, d.session).length < FFU_SLOTS_PER_WORKER) waitInLine(d, kept, o.branch);
+        writeSlotState(d.root, kept);
+      }
       // w7548: a worker refused a slot is put in line (or keeps its place), and the line is written with the told marks. One
       // refused at its own cap (FFU_SLOTS_PER_WORKER) waits for its own slots, not in line.
       if (e instanceof NoFreeSlot) {
@@ -2876,12 +2925,26 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
  * uploads LFS objects, should the rescue branch ever carry any. A core.hooksPath naming a regular file runs no hook
  * (safeGit.test.ts), and this file is FF Factory's code, which no worker writes. Caller entries come after safeGit's fixed
  * keys and win.
+ *
+ * w10397: and no automatic maintenance. Git for Windows cannot put it in the background (git's daemonize() is not built there),
+ * so a fetch that started one repacked the shared clone under the slots' lock; the daemon runs it (machine/ffuRepoUpkeep.ts).
+ * A call to GitHub never waits for a login and gives up on a stalled transfer.
  */
 export function slotGitEnv(args: string[], env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  if (args[splitGlobal(args).sub] === 'push') return env;
+  const add: [string, string][] = [];
+  if (args[splitGlobal(args).sub] !== 'push') add.push(['core.hooksPath', import.meta.filename], ['maintenance.auto', 'false']);
+  if (talksToOrigin(args)) add.push(['credential.interactive', 'never'], ['http.lowSpeedLimit', '1000'], ['http.lowSpeedTime', '30']);
   const n = Number(env.GIT_CONFIG_COUNT ?? 0) || 0;
-  return { ...env, GIT_CONFIG_COUNT: String(n + 1), [`GIT_CONFIG_KEY_${n}`]: 'core.hooksPath', [`GIT_CONFIG_VALUE_${n}`]: import.meta.filename };
+  const out: NodeJS.ProcessEnv = { ...env, ...(talksToOrigin(args) ? NO_PROMPT : {}), GIT_CONFIG_COUNT: String(n + add.length) };
+  add.forEach(([k, v], i) => {
+    out[`GIT_CONFIG_KEY_${n + i}`] = k;
+    out[`GIT_CONFIG_VALUE_${n + i}`] = v;
+  });
+  return out;
 }
+
+/** w10397: a GitHub call with no login that works fails at once: nobody answers a prompt here (as machine/moveRescue.ts). */
+const NO_PROMPT: NodeJS.ProcessEnv = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ASKPASS: '', SSH_ASKPASS: '' };
 
 /**
  * w8544: run machine/ffuSlotTakeSweep.ts on a slot just taken, as its own process with a time limit (a slow disk delays the
@@ -2997,7 +3060,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     now: () => Date.now(),
     refusalFreshMs: REFUSAL_FRESH_MS,
     git: (args, cwd, extra) => {
-      const r = gitSpawnSync(args, { cwd, env: slotGitEnv(args, extra ? { ...process.env, ...extra } : process.env), encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 20 * 60_000 });
+      const r = gitSpawnSync(args, { cwd, env: slotGitEnv(args, extra ? { ...process.env, ...extra } : process.env), encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: talksToOrigin(args) ? NET_GIT_LIMIT_MS : 20 * 60_000 });
       return { code: r.status ?? (r.error ? 127 : 1), out: r.stdout ?? '', err: r.stderr ?? (r.error ? r.error.message : '') };
     },
     freeGB: (dir) => {

@@ -4,3 +4,7 @@
   `ffu-slot take` now asks a restarted daemon again for what is left of its wait; the place is stamped while waiting for the lock;
   and while nothing changed, a waiter's look within 60 s repeats the last answer with no git run and, under the daemon's lease, no
   process. A lock held 30 s or more is logged with who held it. Docs: ffu-sandboxes.md.
+- **One slow GitHub fetch no longer stops every ffu slot request on a computer** (w10397, lothsahn). A take on LothDesktop held the
+  slots' lock for about 13 min on 2026-12-23 with 18 others behind it. The slots' GitHub calls now fail at once instead of waiting for
+  a login and stop after 2 min (was 20), a failed fetch is not repeated by every take in line, and git's own repacking of the shared
+  clone, which Git for Windows runs inside the fetch, is done once a day by the daemon outside the lock.
