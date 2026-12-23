@@ -2920,6 +2920,12 @@ LothDesktop and Beast, not just when BEAST is full").
   fallback to general placement, and w2046's resume moves (`resumeMove.ts`), get the tiers through `pickComputer`. Every
   start through `start_agent` logs `placement: <id> ... started on <computer>; placement named <computer> (<why>); every
   online computer's load now: ...`, and the why lists each computer's load.
+- **A swamped computer takes no new work** (w10397): CPU at 95% or more over the last minute with at least half its agent
+  cap mid-turn (`server/placement.ts` `swampedWhy`). Work then goes to another computer with room, or stays Queued until it
+  eases. CPU alone does not close a computer: one cargo build fills every core. Workers already there go on, and resume.
+- **An FFU worker counts against its computer's slots until it holds one** (w10397): from its start until 30 min later, or
+  while it is in line, not only until the next 2-minute slot report. When a daemon cannot list its slots, its last report
+  stands for up to 30 min (`shared/capacity.ts` `ffuPlacedSince`, `keptFfuReport`).
 - **FFU work goes where an ffu build slot is free** (w7548; on the evening of 2026-12-01 about 9 FFU workers on lothdesktop
   waited 30 to 60 minutes each on its 4 held slots while m5 had slot3 free). Each daemon reports its ffu slots
   (`MachineStats.ffuSlots`, `machine/ffuSlots.ts` `slotsReport`); a computer whose slots are all held (none `free`, and as
