@@ -556,8 +556,8 @@ export const ffuHolderUp = (holder: string | undefined, guard: CleanupGuard) =>
 
 /**
  * Whose build output a slot's target is, for the floor step (w10337): its holder, else the worker a sweep freed it from. A worker
- * that gave its slot back itself owns nothing there (`ffu-slot release` refuses while the checkout holds work, and the next taker
- * builds over it), so its open request does not keep the target. m3, 2026-12-23: two released slots kept 21 GB that way at 13 GB free.
+ * whose slot was given back (by its `ffu-slot release`, which refuses while the checkout holds work, or by the daemon for a take cut
+ * off or a start refused) owns nothing there: the next taker builds over it. So its open request does not keep the target. m3, 2026-12-23: two released slots kept 21 GB that way at 13 GB free.
  */
 const floorOwner = (slot: { holder?: string; freedFrom?: string } | undefined) => slot?.holder ?? slot?.freedFrom;
 
@@ -2043,6 +2043,8 @@ export async function planInstallLeftovers(o: {
         base: slot,
       });
     };
+    // w10356: the nested targets something uses, said below: a pass that left them in silence read as one that had none.
+    const nestedKept: { target: string; path: string; why: string }[] = [];
     // w10356: the unused nested targets of one slot's target, by path with their size and why.
     const nestedOf = async (target: string, id: string) => {
       const out = new Map<string, { bytes: number; why: string }>();
@@ -2052,7 +2054,11 @@ export async function planInstallLeftovers(o: {
       for (const name of [...NESTED_TARGETS, ...copies]) {
         const p = path.join(target, name);
         if (items.has(p) || (!isCargoTarget(p) && !copies.includes(name)) || neverDelete(p, o.guard) || (await linkOnPath(root, p, true))) continue;
-        if (await nestedTargetBusy(p, await expandedProcs(), await places(), s.ffuNestedSettleMinutes * 60_000, now)) continue;
+        const busy = await nestedTargetBusy(p, await expandedProcs(), await places(), s.ffuNestedSettleMinutes * 60_000, now);
+        if (busy) {
+          if (!firstOnly || firstSweep) nestedKept.push({ target, path: p, why: `an ffu slot's nested cargo target ${name} kept: ${busy}` });
+          continue;
+        }
         const bytes = await sizeOf(p);
         out.set(p, { bytes, why: `ffu ${id}'s nested cargo target ${name} (${(bytes / GB).toFixed(1)} GB), the disk is low, no process uses it and nothing in it was written for ${agoText(now - (await newestTopWrite(p)))}; ffu's check script rebuilds it at its next run (w10356)` });
       }
@@ -2235,6 +2241,15 @@ export async function planInstallLeftovers(o: {
       const wholeTaken = items.has(target) && !items.get(target)!.members;
       if (incLeft > 0 && !wholeTaken && !trimmed && incIdle > 0) {
         trim(`no build has written it for ${settleMs / 60_000} min and ffu slots now build with incremental off, as ffu CI does (w5499)${kept ? ` (${kept})` : ''}`);
+      }
+    }
+    for (const k of nestedKept) {
+      // Beside its slot's own kept line it joins that line, so its size is not counted twice.
+      const slotLine = held.find((h) => h.path === k.target);
+      if (slotLine) slotLine.why += `; ${k.why}`;
+      else {
+        const bytes = await sizeOf(k.path);
+        if (bytes >= (o.heldMinBytes ?? 256 * 1024 ** 2)) held.push({ path: k.path, bytes, why: k.why });
       }
     }
     // w10356: each nested target as an item of its own, so it goes though the rest of a busy slot stays. Beside a sweep of the

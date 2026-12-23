@@ -85,6 +85,21 @@ test('w10356: a nested target stays while anything uses it: a process, its scrip
   await kept('no cargo tag, an unknown name, or a link in it', { procs: busy });
 });
 
+test('w10356: a nested target a low pass leaves is said with the reason, once, beside its slot when that is kept too', async (t) => {
+  const root = setup(t);
+  const tg = target(root, 'slot1', 0);
+  const n = nested(tg, 'compat-base', 61);
+  const script = { pid: 6, ppid: 1, name: 'bash', cmd: 'bash tools/check_snapshot_compat.sh' };
+  const said = async (o: Parameters<typeof plan>[1]) => ((await plan(root, { low: true, settings: ON, ...o })).held ?? []).filter((h) => /nested cargo target compat-base kept/.test(h.why));
+  const beside = await said({ procs: [test_bin(tg), script] });
+  assert.deepEqual(beside.map((h) => h.path), [tg]);
+  assert.match(beside[0].why, /a script or test that uses it runs \(pid 6/);
+  // Its slot has no line of its own: it gets one.
+  assert.deepEqual((await said({ procs: [script] })).map((h) => h.path), [n]);
+  assert.deepEqual(await said({ procs: [test_bin(tg)] }), [], 'nothing uses it: it goes');
+  assert.deepEqual(await said({ low: false, procs: [test_bin(tg), script] }), [], 'a disk with room');
+});
+
 const LAUNCHD = { pid: 3, ppid: 1, name: 'launchd', cmd: '/sbin/launchd' };
 const guard = (root: string) => ({ repo: path.join(root, 'repo'), home: path.join(root, 'home'), inUse: [], sandboxRoots: [], protect: [], keep: [] });
 

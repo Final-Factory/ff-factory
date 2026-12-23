@@ -605,7 +605,7 @@ Otherwise:
   remove stale output (`staleOutput.mode` "on").
 - Under the floor a slot kept because a build ran is judged again every 2 min (`ffuBusyRetryMinutes`, 5, otherwise).
 
-  A slot its worker gave back itself (`ffu-slot release`, which refuses while the checkout holds work) is nobody's: its target
+  A slot given back (by its worker's `ffu-slot release`, which refuses while the checkout holds work, or by the daemon for a take cut off or a start refused) is nobody's: its target
   goes though that worker still runs or waits on CI. One a sweep freed counts as that worker's until it neither runs nor can
   resume. (Until 2026-12-23 a release did not count, and two released slots on m3 kept 21 GB at 13 GB free.) What cannot be told keeps the target too: `slots.json` unreadable or silent about the slot, the portal's
   list of waiting workers not here yet, a link on the way to the folder.
