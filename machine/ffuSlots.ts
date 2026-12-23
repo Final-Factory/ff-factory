@@ -1809,8 +1809,8 @@ function admissionSizer(d: FfuSlotDeps, a: NonNullable<FfuSlotDeps['admission']>
 
 /**
  * w8726: the need its current take was judged to have, when that judgement belongs to this take: written by the hand-over
- * to this holder (within a minute of its take), and the target not shrunk since by more than half a GB (a clean-up that
- * emptied it after the judgement makes the build cold again, so the cap no longer holds).
+ * to this holder (within a minute of its take). A target a clean-up shrank since by more than half a GB is judged again from
+ * its size now (w10356): what a cold build lacks, never less than the need it had, since the build may still write all of it.
  */
 function admittedNeed(s: FfuSlot, target: TargetSize): { needGB?: number; fromGB?: number } {
   const m = s.admitted;
@@ -1818,7 +1818,12 @@ function admittedNeed(s: FfuSlot, target: TargetSize): { needGB?: number; fromGB
   const at = Date.parse(m.at);
   const taken = Date.parse(s.takenAt ?? '');
   if (!(at >= taken - 60_000)) return {};
-  if (m.targetGB !== undefined && target.gb < m.targetGB - 0.5) return {};
+  if (m.targetGB !== undefined && target.gb < m.targetGB - 0.5) {
+    if (!target.whole) return {};
+    m.gb = Math.max(m.gb, Math.round((FFU_COLD_BUILD_GB - target.gb) * 10) / 10);
+    m.targetGB = target.gb;
+    m.whole = true;
+  }
   return { needGB: m.gb, ...(m.whole && target.whole ? { fromGB: m.targetGB } : {}) };
 }
 

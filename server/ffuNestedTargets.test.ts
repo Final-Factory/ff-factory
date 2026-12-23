@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { INSTALL_LEFTOVER_DEFAULTS, NESTED_TARGETS, ffuNestedTargetModeLine, ffuSlotBusyNow, runnerFirstSettings, runnerTargetLinksNow } from './installLeftovers.ts';
-import { NOW, TAG, plan, rel, target } from './ffuSlotsTestKit.ts';
+import { runCleanup } from './cleanup.ts';
+import { NOW, TAG, plan, rel, target, unitTarget } from './ffuSlotsTestKit.ts';
 
 /** w10356: ffu's check scripts keep whole cargo targets inside a slot's target; on a low pass an unused one goes though the slot is busy. */
 
@@ -39,9 +40,9 @@ test('w10356: a busy slot gives up its unused nested targets on a low pass, and 
   const p = await plan(root, { low: true, procs, settings: ON });
   assert.deepEqual(p.items.map((i) => rel(root, i.path)).sort(), NESTED_TARGETS.map((n) => `ffu-sandboxes/slot1/target/${n}`));
   assert.ok((p.held ?? []).some((h) => h.path === tg), 'the busy target itself is still kept, and said');
-  // The later passes that see a busy slot: the first step's second part and the busy re-check.
+  // The first step's second part sees a busy slot too. The busy re-check plans without `low` (machine/daemon.ts), so it takes none.
   assert.equal(taken(root, await plan(root, { low: true, procs, settings: ON, scope: 'ffu-slots-sweep' })).length, 3);
-  assert.equal(taken(root, await plan(root, { low: true, procs, settings: ON, scope: 'ffu-busy-retry', slots: ['slot1'] })).length, 3);
+  assert.equal(taken(root, await plan(root, { procs, settings: ON, scope: 'ffu-busy-retry', slots: ['slot1'] })).length, 0);
   // Not on a disk with room; not with the switch off; only listed with warn.
   assert.deepEqual(taken(root, await plan(root, { procs, settings: ON })), []);
   const off = await plan(root, { low: true, procs, settings: { ffuNestedTargetMode: 'off' } });
@@ -63,6 +64,8 @@ test('w10356: a nested target stays while anything uses it: a process, its scrip
   await kept('rustc writes into it', { procs: [...busy, { pid: 5, ppid: 1, name: 'rustc', cmd: `rustc --out-dir ${path.join(n, 'release', 'deps')}` }] });
   await kept('a process works in it', { procs: busy, places: [{ pid: 9, cwd: path.join(n, 'release') }] });
   for (const s of ['check_snapshot_compat', 'rolling_deploy', 'sim_switch']) await kept(s, { procs: [...busy, { pid: 6, ppid: 1, name: 'bash', cmd: `bash tools/${s}.sh` }] });
+  // Its test run by hand, with no script around it: it takes the server's path from its environment.
+  await kept('the test itself', { procs: [...busy, { pid: 6, ppid: 1, name: 'cargo', cmd: 'cargo test --test sim_switch' }] });
   await kept('the process list came back empty', { procs: [], places: [{ pid: 9, cwd: root }] });
   nested(tg, 'deploy-base', 59);
   await kept('written 59 min ago', { procs: busy });
@@ -72,14 +75,54 @@ test('w10356: a nested target stays while anything uses it: a process, its scrip
   await kept('no cargo tag, or an unknown name', { procs: busy });
 });
 
-test('w10356: beside a sweep of the same target the nested ones join it; a target taken whole has them', async (t) => {
+const LAUNCHD = { pid: 3, ppid: 1, name: 'launchd', cmd: '/sbin/launchd' };
+const guard = (root: string) => ({ repo: path.join(root, 'repo'), home: path.join(root, 'home'), inUse: [], sandboxRoots: [], protect: [], keep: [] });
+
+test('w10356: beside a sweep of the same target the nested ones join it, and each is asked about again right before it goes', async (t) => {
   const root = setup(t);
-  const tg = target(root, 'slot1', 24 * 3);
+  const tg = unitTarget(root, 'slot1');
   const n = nested(tg, 'compat-base', 24 * 60);
-  const p = await plan(root, { low: true, procs: [{ pid: 3, ppid: 1, cmd: '/sbin/launchd' }], settings: { ...ON, ffuSlotLowMode: 'trim' } });
-  const covers = p.items.some((i) => i.path === n || (i.path === tg && (!i.members || i.members.includes(n))));
-  assert.ok(covers, JSON.stringify(p.items));
-  for (const i of p.items) for (const m of i.members ?? []) assert.ok(m === n || !m.startsWith(n + path.sep), 'no member inside another');
+  const swept = async () => {
+    const p = await plan(root, { low: true, procs: [LAUNCHD], settings: ON });
+    const it = p.items.find((i) => i.path === tg);
+    assert.ok(it?.members && it.members.length > 1, JSON.stringify(p.items));
+    assert.deepEqual(it.recheck, [n]);
+    assert.ok(it.members.includes(n) && !it.members.some((m) => m.startsWith(n + path.sep)), 'whole, and no member inside another');
+    assert.deepEqual(taken(root, p), [], 'not an item of its own as well');
+    return it;
+  };
+  // Its script starts after the plan: the nested target stays, the rest of the sweep goes.
+  const it = await swept();
+  const units = it.members!.filter((m) => m !== n);
+  const kept = await runCleanup([it], guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD], undefined, () => NOW, async () => [], async () => [LAUNCHD, { pid: 6, ppid: 1, name: 'bash', cmd: 'bash tools/check_snapshot_compat.sh' }]));
+  assert.ok(fs.existsSync(path.join(n, 'release', 'ffu-server')));
+  assert.ok(units.every((m) => !fs.existsSync(m)));
+  assert.match(kept.failed[0]!.why, /kept: since the plan: a script or test that uses it runs/);
+  // No such process: it goes with the sweep.
+  const root2 = setup(t);
+  const tg2 = unitTarget(root2, 'slot1');
+  const n2 = nested(tg2, 'compat-base', 24 * 60);
+  const p2 = await plan(root2, { low: true, procs: [LAUNCHD], settings: ON });
+  const gone = await runCleanup(p2.items, guard(root2), ffuSlotBusyNow(root2, async () => [LAUNCHD], undefined, () => NOW, async () => []));
+  assert.deepEqual([gone.failed, fs.existsSync(n2)], [[], false]);
+});
+
+test('w10356: a script that starts while a nested target is measured keeps it; a removal does not read as a write to the slot', async (t) => {
+  const root = setup(t);
+  const tg = target(root, 'slot1', 3);
+  const n = nested(tg, 'deploy-base', 61);
+  const before = fs.statSync(tg).mtimeMs;
+  const item = { path: n, rule: 'ffu-slot-nested-target', why: 'x', base: path.dirname(tg) };
+  // The list read first is clean; the one right before the rename shows the script.
+  let reads = 0;
+  const late = async () => (reads++ ? [LAUNCHD, { pid: 6, ppid: 1, name: 'bash', cmd: 'bash tools/rolling_deploy.sh' }] : [LAUNCHD]);
+  const run = await runCleanup([item], guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD], undefined, () => NOW, async () => [], late));
+  assert.equal(reads, 2);
+  assert.ok(fs.existsSync(n));
+  assert.match(run.failed[0]!.why, /^kept: since the plan: a script/);
+  const gone = await runCleanup([item], guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD], undefined, () => NOW, async () => []));
+  assert.deepEqual([gone.removed.length, gone.failed, fs.existsSync(n)], [1, [], false]);
+  assert.ok(Math.abs(fs.statSync(tg).mtimeMs - before) < 5, "the slot's target keeps its own last write");
 });
 
 test('w10356: right before the removal it is checked again, by itself: a run elsewhere in the slot does not stop it, a use of it does', async (t) => {
@@ -89,7 +132,7 @@ test('w10356: right before the removal it is checked again, by itself: a run els
   const item = { path: n, rule: 'ffu-slot-nested-target', why: '', base: path.dirname(tg) };
   const check = (procs: { pid: number; ppid: number; name: string; cmd: string }[] | undefined) => ffuSlotBusyNow(root, async () => procs, undefined, () => NOW, async () => [])(item);
   assert.equal(await check([test_bin(tg)]), undefined);
-  assert.match((await check([{ pid: 5, ppid: 1, name: 'bash', cmd: 'bash tools/sim_switch.sh' }]))!, /since the plan: a script that uses it runs/);
+  assert.match((await check([{ pid: 5, ppid: 1, name: 'bash', cmd: 'bash tools/sim_switch.sh' }]))!, /since the plan: a script or test that uses it runs/);
   assert.match((await check(undefined))!, /since the plan/);
   fs.writeFileSync(path.join(n, 'release', 'new'), '');
   assert.match((await check([test_bin(tg)]))!, /within its settle time/);
@@ -105,6 +148,7 @@ test('w10356: the switch: on for macOS, warn elsewhere, daemon.json wins, and th
   assert.deepEqual([mode({}, 'darwin'), mode({}, 'win32'), mode({}, 'linux')], ['on', 'warn', 'warn']);
   assert.equal(mode({ ffuNestedTargetMode: 'off' }, 'darwin'), 'off');
   assert.equal(mode({ ffuNestedTargetMode: 'on' }, 'win32'), 'on');
+  assert.equal(mode({ ffuNestedTargetMode: 'of' }, 'darwin'), 'warn', 'a mistyped way back removes nothing');
   assert.equal(INSTALL_LEFTOVER_DEFAULTS.ffuNestedTargetMode, 'warn', 'a caller that says nothing removes nothing');
   assert.match(ffuNestedTargetModeLine({ ffuNestedTargetMode: 'off' }, 'darwin'), /: off \(daemon\.json ffuNestedTargetMode\)/);
   assert.match(ffuNestedTargetModeLine({}, 'darwin'), /: on \(the default\)/);

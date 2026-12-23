@@ -133,7 +133,7 @@ test('w8726: the estimate: a warm target on the own branch needs nothing, anythi
   assert.equal(v.fits, false);
   assert.equal(v.needGB, 14);
   assert.equal(v.roomGB, 24 - 21 - 15);
-  assert.match(admissionLine('warn', 'cccc3333', v), /^ffu-slot w8726 admission \(warn\): would wait: needs 14\.0 GB, 24\.0 GB free \(slot3: target 0\.0 GB, its own branch; 21\.0 GB the other holders' builds still have to write \(slot1 9\.0, slot2 12\.0\); warning line 15\.0 GB; -12\.0 GB left for it; .*measured on m3, a guess elsewhere\) for cccc3333$/);
+  assert.match(admissionLine('warn', 'cccc3333', v), /^ffu-slot w8726 admission \(warn\): would wait: needs 14\.0 GB, 24\.0 GB free \(slot3: target 0\.0 GB, its own branch; 21\.0 GB the other holders' builds still have to write \(slot1 9\.0, slot2 12\.0\); warning line 15\.0 GB; -12\.0 GB left for it; .*measured on m3 and, for the other branch, m5; a guess elsewhere\) for cccc3333$/);
   assert.match(admissionLine('on', 'cccc3333', v), /\(on\): waits: needs 14\.0 GB, 24\.0 GB free/);
   assert.match(admissionLine('on', 'cccc3333', v, true), /waits \(after the first clean-up step\)/);
   // The warning line is the default without one, and the same take fits on an empty machine.
@@ -763,4 +763,30 @@ test('w10356: a full target of another branch needs its hand-over growth: m5 at 
   assert.throws(() => takeSlot(deps(root, 'bbbb2222', r, { live: ['bbbb2222'], max: 1 }), { branch: 'other', remote }), DiskShort);
   assert.equal(readSlotState(root).slots[0]!.branch, 'feat');
   assert.equal(takeSlot(deps(root, 'cccc3333', r, { live: ['cccc3333'], max: 1 }), { branch: 'feat', remote }), 'slot1');
+});
+
+test('w10356: a sweep that shrinks an admitted holder\'s target does not drop its need: it counts on from the smaller size', (t) => {
+  const { root, remote } = world(t);
+  const r = rig({ free: 100 });
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
+  takeSlot(deps(root, 'aaaa1111', r, { live }), { branch: 'feat', remote });
+  releaseSlot(deps(root, 'aaaa1111', r), { slot: 'slot1' });
+  const c = deps(root, 'cccc3333', r, { live });
+  const pending = () => {
+    r.now += 3 * 60_000;
+    assert.equal(takeSlot(c, { branch: 'third', remote }), 'slot2');
+    const line = r.log.at(-1) ?? '';
+    releaseSlot(c, {});
+    return /other holders' builds still have to write \(slot1 ([\d.]+)\)/.exec(line)?.[1];
+  };
+  r.sizes = { slot1: 20 };
+  r.now += 3 * 60_000;
+  assert.equal(takeSlot(deps(root, 'bbbb2222', r, { live, max: 1 }), { branch: 'other', remote }), 'slot1');
+  assert.equal(pending(), '8.0');
+  r.sizes = { slot1: 16 };
+  assert.equal(pending(), '8.0', 'a sweep took 4 GB: the build still has its 8 GB to write');
+  r.sizes = { slot1: 19 };
+  assert.equal(pending(), '5.0', 'and what it writes from there counts');
+  r.sizes = { slot1: 2 };
+  assert.equal(pending(), '12.0', 'nearly emptied: what a cold build lacks');
 });

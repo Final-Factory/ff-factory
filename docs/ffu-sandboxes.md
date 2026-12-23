@@ -572,9 +572,9 @@ which mode runs.
 
 **Nested targets of a busy slot (w10356).** A slot with a build or a test running keeps its whole target (w6240), and on m5 on
 2026-12-23 all four slots were busy: a low pass at 12 GB free took nothing. ffu's check scripts (`tools/check_snapshot_compat.sh`,
-`rolling_deploy.sh`, `sim_switch.sh`) keep whole cargo targets inside the slot's, 0.4 to 1.8 GB each, which no test and no
-other build reads. A low pass takes one as an item of its own when all of these hold, checked in the plan and again right before
-the removal: no process names it, runs from it or works in it; none of the three scripts runs anywhere on the machine; nothing in
+`rolling_deploy.sh`, `sim_switch.sh`) keep whole cargo targets inside the slot's, 0.4 to 1.8 GB each. No other
+build reads them, and of ffu's tests only `sim_switch` and `rolling_deploy`, handed the server built there. A low pass takes one as an item of its own when all of these hold, checked in the plan and again right before
+the rename, on a fresh process list: no process names it, runs from it or works in it; none of the three scripts, nor a test of the same name, runs anywhere on the machine; nothing in
 it was written for `ffuNestedSettleMinutes` (60); the process list was read and is not empty; it carries cargo's `CACHEDIR.TAG`
 and holds no link. The next run of the script builds its own again. daemon.json `ffuNestedTargetMode`: `on` (the default on
 macOS, after a read-only run of the planner over m5's slots listed 4 idle ones, 5.8 GB, and kept the 2 in use), `warn` (the
@@ -666,8 +666,9 @@ yet a take of an existing slot whose target is empty, or was emptied by the clea
 clean-up pass could act. So before `takeLocked` hands a slot over (before any rescue or reset), `admit`
 (`machine/ffuSlots.ts`, numbers in `machine/ffuSlotAdmission.ts`) works out:
 - **what the hand-over is likely to write**: nothing for a target of 3.5 GB or more on the taker's own branch (a warm slot,
-  never refused); else a cold build less what the target holds, and on another branch at least **8 GB** (w10356): three full
-  targets on m5 grew 7.7, 9.5 and 9.6 GB after such a hand-over on 2026-12-23, which used to count as nothing. A cold build is **14 GB, measured on m3 on 2026-12-06**
+  never refused); else a cold build less what the target holds, and on another branch at least **8 GB** (w10356): three
+  targets on m5 (9.6 to 11.2 GB) grew 7.7, 9.5 and 9.6 GB after such a hand-over on 2026-12-23, counted until then as 2.8 to
+  4.4 GB, and a full one as nothing. A target a sweep shrinks after the take counts on from its smaller size, never for less. A cold build is **14 GB, measured on m3 on 2026-12-06**
   (11 to 14 GB into a fresh target; 20 to 24 GB over a long session), **a guess on every other machine**. The target is
   sized by a walk of at most 2 s that follows no link and counts a hard-linked file once; a walk cut off counts as a full
   target, so a slow disk never makes a take look like a cold build. A size is reused for 2 min while the target folder's mtime is unchanged

@@ -296,7 +296,7 @@ export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSw
     ...(cfg.runnerTargetMode === undefined ? {} : { runnerTargetMode: cfg.runnerTargetMode }),
     ...(cfg.ffuSlotLowMode === undefined ? {} : { ffuSlotLowMode: cfg.ffuSlotLowMode }),
     ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
-    ffuNestedTargetMode: ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : nestedTargetModeDefault(platform),
+    ffuNestedTargetMode: ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : cfg.ffuNestedTargetMode === undefined ? nestedTargetModeDefault(platform) : 'warn',
   });
 }
 
@@ -547,11 +547,14 @@ export function ffuSlotBusyNow(
   guard?: () => CleanupGuard,
   now: () => number = Date.now,
   places: () => Promise<ProcPlace[] | undefined> = () => procPlaces(),
+  freshProcs: () => Promise<ProcLite[] | undefined> = procs,
 ): (it: CleanupItem) => Promise<string | undefined> {
   return async (it) => {
-    // w10356: a nested target is judged by itself (its slot is usually busy), with the same checks as the plan's.
+    // w10356: a nested target is judged by itself (its slot is usually busy), with the same checks as the plan's, on a
+    // process list read now (`procs` may be some seconds old) and read last: a script that just started is found by its name in it.
     if (it.rule === 'ffu-slot-nested-target') {
-      const why = await nestedTargetBusy(it.path, await procs().catch(() => undefined), await places().catch(() => undefined), INSTALL_LEFTOVER_DEFAULTS.ffuNestedSettleMinutes * 60_000, now());
+      const where = await places().catch(() => undefined);
+      const why = await nestedTargetBusy(it.path, await freshProcs().catch(() => undefined), where, INSTALL_LEFTOVER_DEFAULTS.ffuNestedSettleMinutes * 60_000, now());
       return why ? `since the plan: ${why}` : undefined;
     }
     // w6240: every ffu slot target item (a sweep, a trim, a whole target, a stray ffu/target) is checked again right before its
@@ -798,11 +801,13 @@ export function runsFromDir(target: string, cwdRoot: string, procs: (ProcLite & 
 /**
  * The cargo targets ffu's own check scripts keep inside a slot's target (w10356): tools/check_snapshot_compat.sh builds the base
  * commit's ffu-headless into compat-base, tools/rolling_deploy.sh and tools/sim_switch.sh its ffu-server into deploy-base, and
- * sim_switch.sh a planted copy into sim-switch-b. Each held 1.7 to 1.8 GB on m5 (2026-12-23). No test and no other build reads
- * them, so a run elsewhere in the slot's target cannot miss them; the next run of the script builds its own again.
+ * sim_switch.sh a planted copy into sim-switch-b. Each held 1.7 to 1.8 GB on m5 (2026-12-23). No other build reads
+ * them, and of the tests only ffu's sim_switch and rolling_deploy, which take the server built there from the script that runs them;
+ * so a run elsewhere in the slot's target cannot miss them, and the next run of the script builds its own again.
  */
 export const NESTED_TARGETS = ['compat-base', 'deploy-base', 'sim-switch-b'] as const;
-const NESTED_SCRIPT = /(check_snapshot_compat|rolling_deploy|sim_switch)\.sh/i;
+/** The scripts, and the tests of the same names (`cargo test --test sim_switch`, `sim_switch-<hash>`), which may run without their script. */
+const NESTED_SCRIPT = /(check_snapshot_compat|rolling_deploy|sim_switch)/i;
 
 /**
  * Why a nested target must stay now, or undefined: a process that names it, runs from it or works in it; one of the scripts
@@ -815,7 +820,7 @@ export async function nestedTargetBusy(nested: string, procs: (ProcLite & { expa
   const runs = runsFromDir(nested, nested, procs, places);
   if (runs) return runs;
   const script = procs!.find((p) => NESTED_SCRIPT.test(p.cmd));
-  if (script) return `a script that uses it runs (pid ${script.pid}: ${script.cmd.slice(0, 120)})`;
+  if (script) return `a script or test that uses it runs (pid ${script.pid}: ${script.cmd.slice(0, 120)})`;
   const newest = await newestTopWrite(nested);
   if (!newest) return 'its last write could not be read';
   return newest > now - settleMs ? `written ${agoText(now - newest)} ago, within its settle time of ${settleMs / 60_000} min` : undefined;
@@ -2146,6 +2151,7 @@ export async function planInstallLeftovers(o: {
       if (it && !it.members) continue;
       if (it?.members) {
         it.members = [...it.members.filter((m) => ![...own.keys()].some((p) => within(m, p))), ...own.keys()];
+        it.recheck = [...own.keys()];
         it.why += `; and ${[...own.values()].map((n) => n.why).join('; and ')}`;
         continue;
       }
