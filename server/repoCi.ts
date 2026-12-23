@@ -173,6 +173,11 @@ export async function runJobs(gh: Runner, c: RepoCi, run: number): Promise<Actio
   return (await ghJson<{ jobs?: ActionsJob[] }>(gh, [`repos/${c.repo}/actions/runs/${run}/jobs?per_page=100`])).jobs ?? [];
 }
 
+/** w10270: one run as it is now. */
+export async function runOf(gh: Runner, c: RepoCi, run: number): Promise<ActionsRun> {
+  return ghJson<ActionsRun>(gh, [`repos/${c.repo}/actions/runs/${run}`]);
+}
+
 /** A job's whole log (plain text; gh refuses its escape sequences unless told they are fine). */
 export async function jobLog(gh: Runner, c: RepoCi, job: number): Promise<string> {
   const r = await gh('gh', ['api', '--allow-escape-sequences', `repos/${c.repo}/actions/jobs/${job}/logs`]);
@@ -272,6 +277,51 @@ export async function updateBranch(gh: Runner, c: RepoCi, pr: number, head: stri
 export async function prHead(gh: Runner, c: RepoCi, pr: number): Promise<{ head: string; state: string }> {
   const j = await ghJson<{ head?: string; state?: string }>(gh, [`repos/${c.repo}/pulls/${pr}`, '--jq', '{head: .head.sha, state: .state}']);
   return { head: j.head ?? '', state: j.state ?? '' };
+}
+
+/**
+ * w10270: whether a pull request is merged, and if not whether it can be. GitHub's `state` is only ever open or closed (a
+ * merged one reads "closed", `merged: true`), so nothing here compares it with "merged". Parsed whole, without --jq, so a
+ * test's fake answers what GitHub answers.
+ */
+export async function prMerge(gh: Runner, c: RepoCi, pr: number): Promise<{ open: boolean; merged: boolean; mergedAt?: string; sha?: string; draft: boolean; mergeable: boolean; head: string; branch: string }> {
+  const j = await ghJson<{ state?: string; merged?: boolean; merged_at?: string | null; merge_commit_sha?: string | null; draft?: boolean; mergeable?: boolean | null; head?: { sha?: string; ref?: string } }>(gh, [`repos/${c.repo}/pulls/${pr}`]);
+  return {
+    open: j.state === 'open',
+    merged: j.merged === true,
+    ...(j.merged_at ? { mergedAt: j.merged_at } : {}),
+    ...(j.merge_commit_sha ? { sha: j.merge_commit_sha } : {}),
+    draft: j.draft === true,
+    mergeable: j.mergeable === true,
+    head: j.head?.sha ?? '',
+    branch: j.head?.ref ?? '',
+  };
+}
+
+type Patched = { patch?: string }[];
+/** Whether a diff adds or removes a line with `word` in it. */
+const names = (files: Patched | undefined, word: string) =>
+  Array.isArray(files) && files.some((f) => (f.patch ?? '').split('\n').some((l) => /^[+-]/.test(l) && l.toLowerCase().includes(word.toLowerCase())));
+
+/** w10270: whether a pull request's own diff names `word` (a test's name). */
+export async function prNames(gh: Runner, c: RepoCi, pr: number, word: string): Promise<boolean> {
+  return names(await ghJson<Patched>(gh, [`repos/${c.repo}/pulls/${pr}/files?per_page=100`]), word);
+}
+
+/** w10270: whether a trunk commit's diff (a merge's: against the trunk before it) names `word`. */
+export async function commitNames(gh: Runner, c: RepoCi, sha: string, word: string): Promise<boolean> {
+  return names((await ghJson<{ files?: Patched }>(gh, [`repos/${c.repo}/commits/${sha}`])).files, word);
+}
+
+/** w10270: the commits that landed on the trunk itself since `since`, newest first (its first parents: never a merged branch's own). */
+export async function trunkCommits(gh: Runner, c: RepoCi, since: string): Promise<{ sha: string; date: string }[]> {
+  const p = new URLSearchParams({ sha: c.trunk, since, per_page: '100' });
+  const all = await ghJson<{ sha: string; parents?: { sha: string }[]; commit?: { committer?: { date?: string } } }[]>(gh, [`repos/${c.repo}/commits?${p}`]);
+  const out: { sha: string; date: string }[] = [];
+  if (!Array.isArray(all)) return out;
+  const bySha = new Map(all.map((x) => [x.sha, x]));
+  for (let x = all[0]; x; x = bySha.get(x.parents?.[0]?.sha ?? '')!) out.push({ sha: x.sha, date: x.commit?.committer?.date ?? '' });
+  return out;
 }
 
 /** w10234: when a workflow run was created on GitHub (ISO), for checking whether a PR run predates a merged fix on trunk. */

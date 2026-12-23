@@ -108,13 +108,14 @@ test('w10234 end-to-end: TrunkWatch detects broken test, auto-files one frantic 
   {
     let now = Date.parse('2026-12-22T17:49:00Z');
     const cancelled: number[] = [];
-    let pr3045State = 'open';
+    let merged = false;
     const gh = async (_cmd: string, args: string[]) => {
       const joined = args.join(' ');
       if (joined.includes('/actions/workflows/ci.yml/runs')) return { code: 0, stdout: JSON.stringify({ workflow_runs: [] }), stderr: '' };
       if (joined.includes('/actions/runs?status=')) {
         const runs = [
           { id: 901, path: '.github/workflows/ci.yml', event: 'pull_request', status: 'queued', head_branch: 'other-pr', head_sha: 'o1', created_at: '2026-12-22T17:48:00Z', pull_requests: [{ number: 3099 }] },
+          { id: 903, path: '.github/workflows/ci.yml', event: 'pull_request', status: 'queued', head_branch: 'newest-pr', head_sha: 'n1', created_at: '2026-12-22T17:48:45Z', pull_requests: [{ number: 3098 }] },
           { id: 902, path: '.github/workflows/ci.yml', event: 'pull_request', status: 'queued', head_branch: 'fix-nbz', head_sha: 'f1', created_at: '2026-12-22T17:48:30Z', pull_requests: [{ number: 3045 }] },
         ];
         return { code: 0, stdout: JSON.stringify({ workflow_runs: joined.includes('status=queued') ? runs : [] }), stderr: '' };
@@ -124,11 +125,11 @@ test('w10234 end-to-end: TrunkWatch detects broken test, auto-files one frantic 
         if (m) cancelled.push(Number(m[1]));
         return { code: 0, stdout: '{}', stderr: '' };
       }
-      if (joined.includes('pr view 3099')) return { code: 0, stdout: JSON.stringify({ files: [{ path: 'crates/ffu-sim/src/lib.rs' }], labels: [], title: 'unrelated' }), stderr: '' };
+      if (/pr view 309[89]/.test(joined)) return { code: 0, stdout: JSON.stringify({ files: [{ path: 'crates/ffu-sim/src/lib.rs' }], labels: [], title: 'unrelated' }), stderr: '' };
       if (joined.includes('pr view 3045')) return { code: 0, stdout: JSON.stringify({ files: [{ path: 'crates/ffu-client/src/route.rs' }], labels: [], title: 'fix no_battle_zones [fixes-trunk]' }), stderr: '' };
       if (joined.includes('/commits/main')) return { code: 0, stdout: JSON.stringify({ sha: 'main_tip_1' }), stderr: '' };
       if (joined.includes('/compare/')) return { code: 0, stdout: JSON.stringify({ files: [] }), stderr: '' };
-      if (joined.includes('/pulls/3045')) return { code: 0, stdout: JSON.stringify({ head: 'f1', state: pr3045State }), stderr: '' };
+      if (joined.includes('/pulls/3045')) return { code: 0, stdout: JSON.stringify({ head: { sha: 'f1', ref: 'fix-nbz' }, state: merged ? 'closed' : 'open', merged, merged_at: merged ? '2026-12-22T17:50:30Z' : null, merge_commit_sha: 'c634b351ca' }), stderr: '' };
       return { code: 0, stdout: '{}', stderr: '' };
     };
 
@@ -149,7 +150,7 @@ test('w10234 end-to-end: TrunkWatch detects broken test, auto-files one frantic 
 
     await watch.look(ffu);
 
-    // 1. Trunk-red hold created, one frantic fix auto-filed, unrelated PR #3099 cancelled, fix PR #3045 spared.
+    // 1. Trunk-red hold created, one frantic fix auto-filed, unrelated PR #3099 cancelled, fix PR #3045 spared, #3098 the probe (w10270).
     const holds = orch.allCiHolds().filter(({ h }) => h.kind === 'trunk-red' && !h.cleared);
     assert.equal(holds.length, 1);
     const fixId = holds[0].h.trunk?.fixRequest;
@@ -176,7 +177,6 @@ test('w10234 end-to-end: TrunkWatch detects broken test, auto-files one frantic 
     store.putWork(fixWork);
 
     let freshCalls = 0;
-    let merged = false;
     const bw = new BlockerWatch({
       store,
       orchestrators: orch,
@@ -187,7 +187,6 @@ test('w10234 end-to-end: TrunkWatch detects broken test, auto-files one frantic 
       },
       merge: async () => {
         merged = true;
-        pr3045State = 'merged';
       },
       ci: async () => ({ done: true, green: true, text: 'green', head: f1 }),
       prHealth: async () => ({ state: 'open', head: f1, headRef: 'fix-nbz', headRepo: 'Final-Factory/ffu' }),

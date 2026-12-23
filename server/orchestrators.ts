@@ -79,7 +79,7 @@ import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
 import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, holdWaitsFor, numOfRef, ownHoldNote, repoOfRef, holderOf, trunkOf, waitsForTrunk, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
 import { repoCi, type RepoCi } from './repoCi.ts';
-import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS } from './trunkHold.ts';
+import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS, testNameNeedles } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, chosenIn, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
@@ -116,23 +116,8 @@ import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOw
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
-import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, WorkFfbox, WorkFfboxDev, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
-
-/** w10234: extract method & module/class needles from Rust (`crate/mod::fn`) or NUnit (`Tests.Ns.Class.Method(...)`) test names. */
-function testNameNeedles(test: string | undefined): { shortName: string; modName: string } {
-  if (!test) return { shortName: '', modName: '' };
-  const clean = test.replace(/\(.*$/, '').trim();
-  if (clean.includes('::')) {
-    const shortName = clean.split('::').pop()?.toLowerCase() ?? '';
-    const modName = clean.split('/').pop()?.split('::')[0]?.toLowerCase() ?? '';
-    return { shortName, modName };
-  }
-  const parts = clean.split('.').filter(Boolean);
-  const shortName = parts.at(-1)?.toLowerCase() ?? '';
-  const modName = parts.length >= 2 ? parts.at(-2)!.toLowerCase() : '';
-  return { shortName, modName };
-}
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
 import { auditExclusions, exclusionMode, exclusionReason, markText, needsUnreasoned, warnLine, type ExclusionFacts, type ExclusionVerdict } from './exclusionAudit.ts';
@@ -6698,7 +6683,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** w10234: PR numbers linked specifically to this hold's own fixRequest/fixPr (watched for merge to clear this hold). */
-  holdFixPrs(h: CiHold): number[] {
+  holdFixPrs(h: Pick<CiHold, 'repo' | 'trunk'>): number[] {
     const out = new Set<number>();
     if (h.trunk?.fixPr) out.add(h.trunk.fixPr);
     if (h.trunk?.fixRequest) {
@@ -6716,7 +6701,52 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         }
       }
     }
+    // w10270: and of every request that names the test, closed in the last day too: the hold may have been tied to another
+    // one (ffu-trunk-4 was, and never saw its fix merge), and a request closes when its fix merges.
+    for (const w of this.requestsNaming(h.repo, h.trunk?.test)) for (const p of w.prs ?? []) if (p.repo.toLowerCase() === h.repo.toLowerCase()) out.add(p.number);
     return [...out];
+  }
+
+  /** w10270: the requests of a repo whose title or brief names a test, open or closed in the last day, open ones first. */
+  private requestsNaming(repo: string, test: string | undefined): WorkItem[] {
+    const { shortName } = testNameNeedles(test);
+    if (shortName.length < 6) return [];
+    const dayAgo = this.now().getTime() - 24 * 3600_000;
+    return [...this.store.work.values()]
+      .filter((w) => (!w.repo || w.repo.toLowerCase() === repo.toLowerCase()) && (!workClosed(w) || (Date.parse(w.updatedAt) || 0) > dayAgo) && `${w.title}\n${w.brief}`.toLowerCase().includes(shortName))
+      .sort((a, b) => Number(workClosed(a)) - Number(workClosed(b)));
+  }
+
+  /**
+   * w10270: a test that fails now and then on the trunk gets one fix request (an open one that names it, raised to high, or a
+   * new one) and no hold: other pull requests' gates mostly pass it. Undefined when a request that names it closed since its
+   * newest failure: that was the fix.
+   */
+  ensureFlakyFix(c: RepoCi, brk: TrunkBreak): { id: string; action: 'filed' | 'raised' | 'existing' } | undefined {
+    const [known] = this.requestsNaming(c.repo, brk.test).filter((w) => !workClosed(w) || (w.status === 'done' && (Date.parse(w.updatedAt) || 0) > (Date.parse(brk.latestFailAt ?? '') || 0)));
+    if (known && workClosed(known)) return undefined;
+    if (known) {
+      if (WORK_PRIORITIES.indexOf(known.priority) >= WORK_PRIORITIES.indexOf('high')) return { id: known.id, action: 'existing' };
+      const old = known.priority;
+      known.priority = 'high';
+      this.stamp(known, `raised to high from ${old} by FF Factory: ${brk.test} fails now and then in ${c.repo}'s PR gates`);
+      this.store.putWork(known);
+      return { id: known.id, action: 'raised' };
+    }
+    const w = this.fileTrunkFix(c, {
+      title: `${c.repo.split('/')[1]} ${c.trunk}: fix intermittent test ${brk.test}`,
+      brief: [
+        `Repo ${c.repo}, ${c.trunk} (auto-filed by FF Factory, w10270).`,
+        `\nThe test \`${brk.test}\` failed in ${brk.branches.length} unrelated PR gate runs (${brk.branches.slice(0, 6).join(', ')}; runs ${brk.runs.slice(-6).join(', ')}) and passed in others on the same ${c.trunk} in between: it fails now and then. PR gates are not held for it.`,
+        brk.error ? `\nError:\n${brk.error}` : '',
+        `\nDone when: the cause of the intermittent failure is fixed without weakening or skipping the test, CI is green, and the PR is merged.`,
+      ].filter(Boolean).join('\n'),
+      priority: 'high',
+      keys: [`test:${brk.test}`],
+      stamp: `auto-filed by FF Factory: ${brk.test} fails now and then`,
+      told: (id, title) => `[flaky test] Auto-filed ${id} "${title}": it fails now and then in ${c.repo}'s PR gates, which are not held for it.`,
+    });
+    return { id: w.id, action: 'filed' };
   }
 
   /** w10234: PR numbers linked to a trunk-red hold's fix request OR any open red-main fix in `h.repo` (never cancelled/held). */
@@ -6737,13 +6767,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (cur && !workClosed(cur)) return { id: cur.id, action: 'existing' };
     }
     const repoShort = c.repo.split('/')[1]?.toLowerCase() ?? c.repo.toLowerCase();
-    const { shortName: needleTest, modName: needleMod } = testNameNeedles(brk.test);
+    const { modName: needleMod } = testNameNeedles(brk.test);
     const needleFile = brk.file?.toLowerCase() ?? '';
     const open = [...this.store.work.values()].filter((w) => !workClosed(w) && (!w.repo || w.repo.toLowerCase() === c.repo.toLowerCase()));
-    const existing = open.find((w) => {
+    // w10270: a request that names the test itself, before any that shares only its module or file.
+    const existing = this.requestsNaming(c.repo, brk.test).find((w) => !workClosed(w)) ?? open.find((w) => {
       const hay = `${w.title}\n${w.brief}`.toLowerCase();
       if (!hay.includes(repoShort) && !hay.includes(c.repo.toLowerCase())) return false;
-      if (needleTest.length >= 6 && hay.includes(needleTest)) return true;
       if (needleMod.length >= 6 && hay.includes(needleMod) && hay.includes(c.trunk.toLowerCase())) return true;
       if (needleFile && hay.includes(needleFile) && (hay.includes('build') || hay.includes(c.trunk.toLowerCase()) || hay.includes('broken'))) return true;
       return false;
@@ -6758,8 +6788,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       }
       return { id: existing.id, action: 'existing' };
     }
-    const now = this.now();
-    const by = asRequester(this.d.identity.systemPayer());
     const label = brk.kind === 'test' ? brk.test ?? brk.key : brk.file || brk.key;
     const title = clip(`${c.repo.split('/')[1]} ${c.trunk}: fix broken ${brk.kind === 'test' ? `test ${label}` : `build in ${label}`} [${FIX_MARK}]`, 120);
     const brief = [
@@ -6773,13 +6801,29 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       `\nInclude \`[${FIX_MARK}]\` in the PR title (or the \`${FIX_MARK}\` label) so it bypasses the trunk hold and merges on its first green run without pre-merge freshness restarts.`,
       `\nDone when: root cause on ${c.trunk} is fixed without weakening or skipping the test, CI is green, and the PR is merged.`,
     ].filter(Boolean).join('\n');
-    const placed = resolveNeeds({ repo: c.repo, title, brief }, repoSlug(this.d.cfg.repo.url));
+    const w = this.fileTrunkFix(c, {
+      title,
+      brief,
+      priority: 'frantic',
+      keys: [...new Set([`trunk-break:${h.id}`, ...(brk.test ? [`test:${brk.test}`] : []), ...(brk.file ? [`file:${brk.file}`] : [])])],
+      stamp: `auto-filed frantic fix by FF Factory for trunk-red hold ${h.id}`,
+      told: (id, title) => `[trunk-red] Auto-filed frantic fix ${id} "${title}" for ${h.id} (${clip(h.why, 180)}). Start it immediately.`,
+    });
+    return { id: w.id, action: 'filed' };
+  }
+
+  /** Files a fix request of FF Factory's own (a broken trunk's, an intermittent test's), approved, and hands it to a dispatcher. */
+  private fileTrunkFix(c: RepoCi, f: { title: string; brief: string; priority: WorkPriority; keys: string[]; stamp: string; told: (id: string, title: string) => string }): WorkItem {
+    const now = this.now();
+    const by = asRequester(this.d.identity.systemPayer());
+    const title = clip(f.title, 120);
+    const placed = resolveNeeds({ repo: c.repo, title, brief: f.brief }, repoSlug(this.d.cfg.repo.url));
     const w: WorkItem = {
       id: `w${++this.store.workSeq}`,
       title,
-      brief: clip(brief, 8000),
-      priority: 'frantic',
-      keys: [...new Set([`trunk-break:${h.id}`, ...(brk.test ? [`test:${brk.test}`] : []), ...(brk.file ? [`file:${brk.file}`] : [])])],
+      brief: clip(f.brief, 8000),
+      priority: f.priority,
+      keys: f.keys,
       requestedBy: by,
       requesters: [by],
       humanAsked: false,
@@ -6794,10 +6838,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       repo: c.repo,
       needs: placed.needs,
     };
-    this.stamp(w, `auto-filed frantic fix by FF Factory for trunk-red hold ${h.id}`);
+    this.stamp(w, f.stamp);
     this.store.putWork(w);
-    this.dispatchOrGather(w, 'work_request', by, `[trunk-red] Auto-filed frantic fix ${w.id} "${w.title}" for ${h.id} (${clip(h.why, 180)}). Start it immediately.`);
-    return { id: w.id, action: 'filed' };
+    this.dispatchOrGather(w, 'work_request', by, f.told(w.id, w.title));
+    return w;
   }
 
   /** w9702: whether a live CI hold of any kind holds `repo` (the CI queue then admits and holds back nothing). */

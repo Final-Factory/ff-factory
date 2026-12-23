@@ -3636,6 +3636,10 @@ export interface TrunkBreak {
   since?: string;
   /** w10234: when the newest run seen failing on it was created (or finished), so fixes merged or passes after it clear the hold. */
   latestFailAt?: string;
+  /** w10270: when FF Factory last read a new failure on it (the hold lapses TRUNK_QUIET_MS after the later of this and its start). */
+  evidenceAt?: string;
+  /** w10270: the pull request run let through to see whether the trunk is still broken; `doneAt` when it was first seen finished. */
+  probe?: { run: number; pr?: number; at: string; doneAt?: string };
   /** The first error, normalised: "<file>:<line>:<col> <message>" or "test:<testName>". */
   key: string;
   /** The file it is in (forward slashes, repo-relative; may be empty for a test break whose log names no file). */
