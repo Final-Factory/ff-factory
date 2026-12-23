@@ -3260,6 +3260,16 @@ export interface WorkDelegation {
   approvedBy?: Requester;
 }
 
+/** One request a worker handed up, as it wrote it (hand_up_requests). */
+export interface HandUpItem {
+  title: string;
+  brief: string;
+  /** w10341: the repository it is in ("Final-Factory/ffu"); without one it is filed in its parent request's. */
+  repo?: string;
+  /** w10341: ids of the files it takes along (publish_attachment, or the parent request's own). */
+  attachments?: string[];
+}
+
 /** w2969: the follow-up requests a worker handed up to be filed (WorkItem.handedUp). */
 export interface WorkHandedUp {
   worker: string;
@@ -3267,7 +3277,7 @@ export interface WorkHandedUp {
   /** How many requests it hands up: the tool's items, or the number its report names ("the five build requests"), else 1. */
   count: number;
   /** The requests as the worker wrote them (hand_up_requests); empty when only its report said so. */
-  items: { title: string; brief: string }[];
+  items: HandUpItem[];
   /** The report's line that said it could not file them, when that is how it came. */
   line?: string;
   /** The people whose orchestrators were sent it. */

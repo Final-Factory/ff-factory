@@ -63,6 +63,9 @@ primary key: it then reads all the repository's jobs once per run. A query that 
 `SEARCH ci_jobs ... (repo=?)` is the slow form. `server/ciScoreboardSpeed.test.ts` refuses it, and any whole-table scan, and checks that the
 figures stay the same on the fixture of `server/ciScoreboardFixture.ts`. A change that means to move a figure updates the hashes there.
 
+Each read's answer also waits for a turn of the portal's busy main thread (about 0.1 s live), so ask for everything that does not depend on
+an earlier answer at once (`Promise.all`) and never loop over breaks or days with an `await` per read. The same test counts the turns.
+
 ## Portal page
 
 Open **Dispatcher -> CI** (`web/src/components/CiMetrics.tsx`) for the compact scoreboard, daily trend bar charts with marked changes, before/after comparator by `#PR` or `YYYY-MM-DD`, top cost causes, and recent main breaks.

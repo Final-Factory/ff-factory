@@ -116,7 +116,7 @@ import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOw
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
-import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
@@ -212,10 +212,10 @@ export const HAND_UP_TAG = '[follow-ups to file]';
 export const HAND_UP_ASK_RE = /follow[- ]?ups?|handed[- ]up|hand[- ]ups?|\bfile (?:them|these|those|it|the)\b|\bstages?\b/i;
 
 /** w2969: the `[follow-ups to file]` message: the briefs (or the report that names them) and how to file or drop them. */
-export function handUpText(w: Pick<WorkItem, 'id' | 'title' | 'notes'>, worker: string, person: string, h: { count: number; items: readonly { title: string; brief: string }[]; line?: string }, report: string): string {
+export function handUpText(w: Pick<WorkItem, 'id' | 'title' | 'notes'>, worker: string, person: string, h: { count: number; items: readonly HandUpItem[]; line?: string }, report: string): string {
   const note = w.notes?.at(-1);
   const body = h.items.length
-    ? h.items.map((i, n) => `${n + 1}. ${i.title}\n${clip(i.brief, 1500)}`).join('\n\n')
+    ? h.items.map((i, n) => `${n + 1}. ${i.title}${i.repo ? ` [repo ${i.repo}]` : ''}${i.attachments?.length ? ` [files ${i.attachments.join(', ')}]` : ''}\n${clip(i.brief, 1500)}`).join('\n\n')
     : `Its line: ${clip(h.line ?? '', 600)}${report ? `\n\nIts report:\n${clip(report, 3000)}` : ''}`;
   return (
     `${HAND_UP_TAG} ${w.id} "${clip(w.title, 120)}"\n` +
@@ -480,6 +480,8 @@ export interface OrchestratorsDeps {
   roomFacts?: () => RoomNow;
   /** w10337: a computer with room could not take request `workId`, for `why`: one short of disk is asked for a clean-up (server/diskRefusals.ts). */
   diskRefused?: (workId: string, machineId: string, why: string) => void;
+  /** w10341: the stored files of attachment ids; throws, naming the id, for one the store lacks. */
+  attachments?: (ids: string[]) => AttachmentRef[];
   /** w6003: which computers fit a pre-w5297 pair run by their agents' measured integrity (server/placement.ts legacyFit). */
   legacyFit?: (w: { pair: Pick<WorkPair, 'legacyData' | 'legs'> }) => { fits: string[]; short: boolean; line: string };
   /** The computers that take no timed runs, and those that take timed work of kind `t`, best first (w1872, placement.ts timedFacts). */
@@ -1994,9 +1996,17 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /** w2969: the worker tool hand_up_requests: follow-up requests a worker wrote that only an orchestrator can file. */
-  handUp(sessionId: string, a: { items: { title: string; brief: string }[]; request?: string }): string {
+  handUp(sessionId: string, a: { items: HandUpItem[]; request?: string }): string {
     const w = this.workerRequest(sessionId, a.request, 'hand_up_requests');
-    const items = a.items.map((i) => ({ title: clip(i.title.trim(), 160), brief: clip(i.brief.trim(), 4000) })).filter((i) => i.title && i.brief).slice(0, 10);
+    const items: HandUpItem[] = a.items
+      .map((i) => {
+        const repo = clip(i.repo?.trim() ?? '', 120);
+        // w10341: an id the store lacks is refused here, where the worker can still correct it, not when it is filed.
+        const files = i.attachments?.length ? (this.d.attachments?.(i.attachments) ?? []).map((f) => f.id) : [];
+        return { title: clip(i.title.trim(), 160), brief: clip(i.brief.trim(), 4000), ...(repo ? { repo } : {}), ...(files.length ? { attachments: files } : {}) };
+      })
+      .filter((i) => i.title && i.brief)
+      .slice(0, 10);
     if (!items.length) throw new Error('hand_up_requests needs at least one item with a title and a brief');
     const to = this.handUpTo(w, sessionId, { count: items.length, items }, '');
     return (
@@ -2007,7 +2017,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /** Records a hand-up on `w` and tells its requester's orchestrator; returns that person's name, or '' when nobody was told. */
-  private handUpTo(w: WorkItem, worker: string, h: { count: number; items: { title: string; brief: string }[]; line?: string }, report: string): string {
+  private handUpTo(w: WorkItem, worker: string, h: { count: number; items: HandUpItem[]; line?: string }, report: string): string {
     const known = this.d.identity.list();
     const to = [w.requestedBy, ...w.requesters].filter((r, i, all) => known.some((u) => u.userId.toLowerCase() === r.userId.toLowerCase()) && all.findIndex((x) => x.userId === r.userId) === i).slice(0, 1);
     const was = w.handedUp && handUpsPending(w) ? w.handedUp : undefined;
@@ -2098,6 +2108,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         brief: `Worker ${h.worker} on ${w.id} "${clip(w.title, 100)}" wrote ${h.count} follow-up request${h.count === 1 ? '' : 's'} it could not file, in its report: "${clip(h.line ?? '', 600)}". Read ${w.id}'s findings (read_work) for the briefs, and do each.`,
         related_ids: [w.id],
         follow_up_of: w.id,
+        ...(w.repo ? { repo: w.repo } : {}),
       };
       try {
         text = this.file(chat, input, { followUp: true });
@@ -2181,8 +2192,15 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       }
       try {
         this.lastFiled = undefined;
-        const said = this.file(chat, { title: i.title, brief: i.brief, related_ids: [w.id], follow_up_of: w.id, ...(priority ? { priority } : {}) }, { followUp: true });
-        out.push(`${n}. "${clip(i.title, 80)}": ${said}`);
+        // w10341: its repo, else its parent's: an FFU follow-up with neither was guessed to need a game sandbox (w10339).
+        const repo = i.repo ?? w.repo;
+        const files = this.handUpFiles(i);
+        const said = this.file(
+          chat,
+          { title: i.title, brief: i.brief, related_ids: [w.id], follow_up_of: w.id, ...(repo ? { repo } : {}), ...(files.refs.length ? { attachments: files.refs } : {}), ...(priority ? { priority } : {}) },
+          { followUp: true },
+        );
+        out.push(`${n}. "${clip(i.title, 80)}": ${said}${files.gone.length ? ` Without ${files.gone.join(', ')}: no longer stored (w10341).` : ''}`);
         // w9430: the request it became (new, or the open one it repeats), so a later call skips it whatever its title.
         const made = this.lastFiled as string | undefined;
         const now: WorkHandedUp = this.store.work.get(w.id)?.handedUp ?? h;
@@ -2198,6 +2216,20 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       }
     }
     return `${w.id}'s follow-ups, as its worker wrote them (w5222):\n${out.join('\n')}`;
+  }
+
+  /** w10341: a handed-up item's files, looked up when it is filed; one retention deleted since is left out and named, never a reason to refuse the item. */
+  private handUpFiles(i: HandUpItem): { refs: AttachmentRef[]; gone: string[] } {
+    const refs: AttachmentRef[] = [];
+    const gone: string[] = [];
+    for (const id of i.attachments ?? []) {
+      try {
+        refs.push(...(this.d.attachments?.([id]) ?? []));
+      } catch {
+        gone.push(id);
+      }
+    }
+    return { refs, gone };
   }
 
   /** w7316: keep a decline (server/declines.ts) and log it on its source request when that is still in the ledger. */
@@ -3881,7 +3913,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       w.stalled = undefined;
       // A wrong automatic close, reopened by hand (w340: w50 and w128 on 2026-10-04): it no longer says it was closed.
       // And what was read as "finished" before the reopen no longer counts (w731).
-      what.push(this.reopened(w));
+      what.push(this.reopened(w, this.turnOwnWords(chat, input.words).own ? owner : undefined));
     } else if (w.status === 'stalled' && !input.close) {
       w.status = 'new';
       w.stalled = undefined;
@@ -3945,9 +3977,15 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       settleByHand(w);
       w.status = input.close;
       if (note) w.outcome = clip(note, 300);
-      // w7316: a person's cancel with a reason is a decline of the work: a filing of the same title later is held with it.
-      if (input.close === 'cancelled' && note?.trim()) this.recordDecline({ what: w.title, from: w.id, words: note.trim(), by: owner.displayName, userId: owner.userId, at: this.now().toISOString(), via: 'cancel' });
       what.push(input.close === 'done' ? 'closed as done' : 'cancelled');
+      // w7316: a person's cancel with a reason is a decline of the work: a filing of the same title later is held with it.
+      // w10341: only theirs, in a turn they started or by their click. The orchestrator's own cancel (to file it again with
+      // its attachments, w10339) is no decision of theirs, and kept as one it held the refile and nine sibling requests.
+      if (input.close === 'cancelled' && note?.trim()) {
+        if ((chat.turnFrom ?? chat.lastFrom) === 'human' || this.reactionTurn(chat, { verb: 'close_cancelled', refs: [w.id] }, input.words).own)
+          this.recordDecline({ what: w.title, from: w.id, words: note.trim(), by: owner.displayName, userId: owner.userId, at: this.now().toISOString(), via: 'cancel', own: true });
+        else what.push(`not kept as ${owner.displayName}'s decline, since no message of theirs started this turn (w10341; if they did decide against it, record_decline with their words)`);
+      }
     }
     this.stamp(w, `${owner.displayName}${forOwner ? ` (an owner, on ${names(w.requesters)}'s request, in their own words: ${this.ownWords(chat, note)})` : ''}: ${what.join('; ')}${w.humanAsked ? '' : ' (not in a turn of theirs)'}`);
     this.store.putWork(w);
@@ -5009,14 +5047,23 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.toPeople([d.by], `[conditional decision] Dropped ${d.id} on ${w.id} "${clip(w.title, 80)}" (${actionName(d.action)} when ${conditionName(d.when)}): ${why}, so it was not carried out. It was ${theirs}. Tell ${d.by.displayName} in a line; it is theirs to decide again.`);
   }
 
-  /** A closed request is reopened (w731): its earlier DONEs and PR links no longer count (work.ts reopenWork). Returns the log's words. */
-  private reopened(w: WorkItem): string {
+  /**
+   * A closed request is reopened (w731): its earlier DONEs and PR links no longer count (work.ts reopenWork). Returns the
+   * log's words. w10341: the decline its cancel recorded goes too, so nothing about it is held any more; a decline that is
+   * known to be a person's own goes only when that person (`by`) reopens it in their own words, and is named otherwise.
+   */
+  private reopened(w: WorkItem, by?: Requester): string {
+    const { gone, kept } = this.store.declines.withdraw(w, by?.userId);
+    if (gone.length) console.log(`ledger: ${w.id} reopened: decline${gone.length > 1 ? 's' : ''} ${gone.map((d) => d.id).join(', ')} withdrawn (w10341)`);
+    const declines =
+      (gone.length ? `; its decline ${gone.map((d) => d.id).join(', ')} is withdrawn (w10341)` : '') +
+      (kept.length ? `; ${kept.map((d) => `${d.by}'s decline ${d.id}`).join(', ')} still holds a new filing of it, until their own words ask for it (w10341)` : '');
     const had = gatesOf(w).length;
     const dropped = reopenWork(w, this.now().toISOString());
     const prs = dropped.length ? `PR${dropped.length > 1 ? 's' : ''} ${dropped.map((n) => `#${n}`).join(', ')} and ` : '';
     const gates = gatesOf(w);
     const back = gates.length && !had ? `; blocked again on ${gatesName(gates, this.now().getTime())}, the gate${gates.length > 1 ? 's' : ''} its close dropped (w5316)${gates.some((g) => g.mergeOnGreen) ? ', merge on green' : ''}` : '';
-    return `reopened (its earlier ${prs}DONEs no longer count: it closes again only on a DONE or a PR opened and merged after this)${back}`;
+    return `reopened (its earlier ${prs}DONEs no longer count: it closes again only on a DONE or a PR opened and merged after this)${back}${declines}`;
   }
 
   /**
@@ -5282,7 +5329,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const verb = input.reopen ? 'reopened' : input.close === 'done' ? 'closed as done' : 'cancelled';
     // Like a person's own close or reopen, it is final: no automatic-close mark survives it (w370).
     if (input.reopen) {
-      this.reopened(w);
+      this.reopened(w, own ? by : undefined);
       w.status = reopenedStatus(w);
       w.stalled = undefined;
       if (own) this.takeOver(w, by, `${by.displayName} reopened it`);
@@ -10901,7 +10948,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.approval = { state: 'declined', by: asRequester(by), at: this.now().toISOString() };
     w.status = 'rejected';
     w.outcome = clip(note?.trim() || `declined by ${by.displayName}`, 300);
-    if (note?.trim()) this.recordDecline({ what: w.title, from: w.id, words: note.trim(), by: by.displayName, userId: by.userId, at: this.now().toISOString(), via: 'intake' });
+    if (note?.trim()) this.recordDecline({ what: w.title, from: w.id, words: note.trim(), by: by.displayName, userId: by.userId, at: this.now().toISOString(), via: 'intake', own: true });
     this.stamp(w, `declined by ${by.displayName}${note?.trim() ? `: ${note.trim()}` : ''}${w.triage?.class === 'needs-human' ? ` (triage at filing: ${clip(w.triage.reason, 160)})` : ''}`);
     this.takeOver(w, by, `${by.displayName} declined it`);
     this.store.putWork(w);

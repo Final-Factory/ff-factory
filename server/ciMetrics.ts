@@ -489,29 +489,31 @@ export async function deriveDailyTrend(
   trendDays = 14,
   read: ReadRows = (sql, ...args) => h.allApart(sql, ...args),
 ): Promise<CiDailyPoint[]> {
-  const points: CiDailyPoint[] = [];
+  const days: { sinceIso: string; untilIso: string }[] = [];
   const endDayMs = Date.UTC(new Date(nowMs).getUTCFullYear(), new Date(nowMs).getUTCMonth(), new Date(nowMs).getUTCDate()) + DAY_MS;
   for (let i = trendDays - 1; i >= 0; i--) {
     const startMs = endDayMs - (i + 1) * DAY_MS;
     const stopMs = Math.min(endDayMs - i * DAY_MS, nowMs);
     if (stopMs <= startMs) continue;
-    const sinceIso = new Date(startMs).toISOString();
-    const untilIso = new Date(stopMs).toISOString();
-    const { snapshot } = await deriveWindowSnapshot(h, { repo, sinceIso, untilIso, read });
-    points.push({
-      day: sinceIso.slice(0, 10),
-      mergedPrs: snapshot.mergedPrs,
-      breaks: snapshot.mainHealth.breaks,
-      breaksPerMergedPrPct: snapshot.mainHealth.breaksPerMergedPrPct,
-      mainRedHours: snapshot.mainHealth.mainRedHours,
-      runnerHours: snapshot.cost.totalRunnerHours,
-      runnerHoursPerMergedPr: snapshot.cost.runnerHoursPerMergedPr,
-      wastedRunnerHours: snapshot.cost.waste.totalRunnerHours,
-      prMergeMinP50: snapshot.speed.openedToMergedMin.p50,
-      prMergeMinP90: snapshot.speed.openedToMergedMin.p90,
-    });
+    days.push({ sinceIso: new Date(startMs).toISOString(), untilIso: new Date(stopMs).toISOString() });
   }
-  return points;
+  return Promise.all(
+    days.map(async ({ sinceIso, untilIso }) => {
+      const { snapshot } = await deriveWindowSnapshot(h, { repo, sinceIso, untilIso, read });
+      return {
+        day: sinceIso.slice(0, 10),
+        mergedPrs: snapshot.mergedPrs,
+        breaks: snapshot.mainHealth.breaks,
+        breaksPerMergedPrPct: snapshot.mainHealth.breaksPerMergedPrPct,
+        mainRedHours: snapshot.mainHealth.mainRedHours,
+        runnerHours: snapshot.cost.totalRunnerHours,
+        runnerHoursPerMergedPr: snapshot.cost.runnerHoursPerMergedPr,
+        wastedRunnerHours: snapshot.cost.waste.totalRunnerHours,
+        prMergeMinP50: snapshot.speed.openedToMergedMin.p50,
+        prMergeMinP90: snapshot.speed.openedToMergedMin.p90,
+      };
+    }),
+  );
 }
 
 /**

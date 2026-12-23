@@ -1226,7 +1226,7 @@ without one means it is off or failing, worth a person's look.
       file the five build requests myself, because none of my tools can create a request"; that turn followed a note, so
       no `[worker update]` went out, the line matched neither route above, and the ledger cleanup's "is it done?" closed
       w2194 on its DONE. Nothing was filed until 2026-11-03. Now a worker hands follow-ups up with `hand_up_requests`
-      (one item per request, title and brief), and a report that says it could not file them (`unfiledFollowUpsIn` in
+      (one item per request, title and brief, and its repo and attachments: w10341, below), and a report that says it could not file them (`unfiledFollowUpsIn` in
       `shared/workState.ts`: "I couldn't file the five build requests", "none of my tools can create a request") counts
       as a hand-up too. Only the worker's own first-person words count, outside quotation marks (w2977): w2969's own
       report described the mechanism ("a worker that can't file a follow-up request now hands it up") and quoted the
@@ -1247,6 +1247,13 @@ without one means it is off or failing, worth a person's look.
       call under the same rule as before (its person's words or a standing decision, else ask). The `[follow-ups to file]`
       message names it when the hand-up carries briefs (a report-only hand-up still says request_work) and says to answer
       a message from the person waiting in that turn first. With `drop` it drops them instead (w6581, below).
+    - **A handed-up item carries its files and its repository** (w10341, lothsahn). On 2026-12-23 w10328 handed up ten FFU
+      audits whose briefs named attachment ids; `file_follow_ups` passed on title and brief only, so w10339 was filed with no
+      files and, with no repo, guessed to need a game sandbox. An item of `hand_up_requests` now takes `attachments` (ids; one
+      the store lacks is refused at the hand-up) and `repo`, and `file_follow_ups` and the card's File pass both to
+      `request_work`. Without a `repo` the request is filed in its parent's (`WorkItem.repo`), a report-only hand-up too: a
+      follow-up in another repository must name it. A file retention deleted before the filing is left out and named.
+      Tests: `w10341DeclinesHandUps.test.ts`.
     - **Handed-up follow-ups never leave a merged request waiting for days** (w4352, lothsahn). On 2026-11-15 about 20
       requests, most of them Ben's, sat 5 h to 8 days with their PRs merged, waiting on an orchestrator: the one reminder
       came at 6 h, and a stalled request was never reminded at all (`followUpStep` skips it). Now the ledger cleanup's
@@ -1322,6 +1329,18 @@ without one means it is off or failing, worth a person's look.
       AGAINST EARLIER", with the override's words or "Ask its person before starting it"); a worker's `read_work` of a
       request shows "Decided against earlier" with every matching decline but its own cancel. Tests:
       `w7316Declines.test.ts`.
+    - **Only a person's own cancel is their decline** (w10341, lothsahn). On 2026-12-23 lothsahn's orchestrator cancelled
+      w10339 to file it again with its attachments; that was kept as lothsahn's decline, stayed after w10339 was reopened,
+      and held the refile and nine sibling audits. Now an `update_work` cancel records a decline only in a turn its person
+      started, or by their click on a message proposing it (`reactionTurn`); in any other turn the answer says none was kept
+      and names `record_decline`. Reopening a request withdraws the decline its cancel recorded (`DeclineStore.withdraw`, in
+      `Orchestrators.reopened`): one that is the person's own (`Decline.own`) goes only when they reopen it in their own
+      words, and otherwise stays, named in the request's log, so an orchestrator cannot lift a person's decline by reopening.
+      Declines of other ideas from that request (dropped follow-ups) stay. Two titles that are shares of one split (both say
+      audit, sweep or survey) and name different areas do not match (`otherArea`): areas are compared in the labels before
+      the colon, or in the one place that differs. A new label on a title that is no such share is still the same work, and
+      held. At load, cancels kept before this whose request was reopened later are dropped once. Tests:
+      `w10341DeclinesHandUps.test.ts`.
 - **If the blocker fails, it is flagged.** What it waited on stalled, or did not clear in its time: the request stalls
   (`stalled.kind` `blocked`) with the reason, for its people to close or reopen. What it waited on was declined or
   cancelled without delivering: a person must decide now, so it becomes a question to its requester (Waiting on input).
