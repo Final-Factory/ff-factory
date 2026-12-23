@@ -1633,6 +1633,7 @@ const ciQueue = new CiQueueWatch({
   gh: (repo) => ghRunner(undefined, `w9702 CI queue on ${repo}`),
   conflictsMode: () => cfg.ciQueueConflicts,
   scaleMode: () => cfg.ciQueueScale,
+  earlyConflictFront: () => cfg.ciEarlyConflictFront,
 });
 agents.orchestrators.ciQueueListing = () => ciQueue.listing();
 // w10234: persist the deploy timestamp of the broken-test trunk hold rule once so pre-deploy test failures are never counted.

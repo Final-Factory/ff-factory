@@ -64,6 +64,10 @@ export const EARLY_CONFLICT_COOLDOWN_MS = 30 * 60_000;
 export const EARLY_CONFLICT_MAX_WAKES = 2;
 /** w10750: max held-back PR mergeability checks per 1-min look (bounds GitHub API burst). */
 export const EARLY_CONFLICT_BUDGET_PER_LOOK = 8;
+/** w10758: default front-of-queue window size for early conflict checks when ciEarlyConflictFront is 'on' (c2: 4..6 PRs). */
+export const EARLY_CONFLICT_FRONT_DEFAULT = 5;
+/** w10758: maximum front-of-queue window size accepted by ciEarlyConflictFront. */
+export const EARLY_CONFLICT_FRONT_MAX = 50;
 /** w10750: max times a PR may be passed over at admission due to file overlap with an in-flight PR (anti-starvation). */
 export const CONFLICT_PASSOVER_MAX = 3;
 /** w10750: max uncached PR file-list reads per 1-min look. */
@@ -85,6 +89,18 @@ export type CiQueueScaleMode = 'off' | 'poll-only' | 'on';
 /** w10758: config ciQueueScale as read. Unset is 'on'; 'off' disables all w10758 behaviour at once. */
 export function ciQueueScaleMode(v: unknown): CiQueueScaleMode {
   return v === 'off' || v === 'poll-only' || v === 'on' ? v : 'on';
+}
+
+export type CiEarlyConflictFrontSetting = 'off' | 'on' | number;
+
+/**
+ * w10758: config ciEarlyConflictFront as a front-of-queue limit (0 = uncapped, preserving w10750's full sweep).
+ * Unset or 'off' -> 0 (uncapped); 'on' -> EARLY_CONFLICT_FRONT_DEFAULT (5); integer 1..EARLY_CONFLICT_FRONT_MAX -> that limit.
+ */
+export function ciEarlyConflictFrontLimit(v: unknown): number {
+  if (v === 'on') return EARLY_CONFLICT_FRONT_DEFAULT;
+  if (typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= EARLY_CONFLICT_FRONT_MAX) return v;
+  return 0;
 }
 
 /** One pull request the queue orders: a gate run queued in GitHub now, or one it held back. */
