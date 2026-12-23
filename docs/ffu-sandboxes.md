@@ -627,15 +627,15 @@ build reads them, and of ffu's tests only `sim_switch` and `rolling_deploy`, han
 as an item of its own when all of these hold, checked in the plan, again right before the rename and once more after it, each
 time on a fresh process list:
 - no process names it (a relative or Git Bash path too), runs from it or works in it;
-- none of the three scripts, a test of the same name, or a `cargo test` of `ffu-server` runs anywhere on the machine;
+- none of the three scripts, a test of the same name, or a `cargo test` that names `ffu-server` runs anywhere on the machine (one of the whole workspace does not count: most
+  busy slots run one, and the test that reads the folder is seen by its own name once it starts);
 - no `bash.exe`, `sh.exe`, `cargo.exe` or `ffu*.exe` runs whose command line Windows will not show;
 - nothing in it was written for `ffuNestedSettleMinutes` (60);
 - the process list was read and is not empty;
 - it carries cargo's `CACHEDIR.TAG` and holds no link.
 
 A use found after the rename gives the folder its name back, so a script that starts at the last moment keeps it. What is left
-is a script that starts, and reads the folder, in the instant between the look and the rename and needs it again before it is
-put back: that run fails and its next one rebuilds. The next run of a script always builds its own again.
+is a script that starts, and reads the folder, between the look and the put-back (a rename and one process listing, some seconds on Windows): that run fails and its next one rebuilds. The next run of a script always builds its own again.
 
 daemon.json `ffuNestedTargetMode`: `on` (the default since m5's first low pass in `warn`, 2026-12-23 12:16Z at 17.6 GB free, listed
 eight of them, 12.7 GB, unwritten for 66 min to 7.4 h), `warn` (listed only; a mistyped value too), `off` (the way back, at the

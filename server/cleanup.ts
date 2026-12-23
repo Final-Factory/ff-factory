@@ -1832,6 +1832,7 @@ async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow
   let bytes = 0;
   let skipped = 0;
   let first = '';
+  const keptNested: string[] = [];
   const times: FolderTimes = new Map();
   for (const m of it.members ?? []) {
     if (!within(m, it.path) || norm(m) === norm(it.path)) continue;
@@ -1858,12 +1859,14 @@ async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue; // gone meanwhile (w5284)
       skipped++;
+      if (it.recheck?.includes(m)) keptNested.push(path.basename(m));
       first ||= `${m}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`;
     }
   }
   await restoreFolderTimes(times);
   if (bytes) {
-    out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
+    // The plan's line names the nested targets it meant to take: say which ones stayed (w10356).
+    out.removed.push({ path: it.path, bytes, rule: it.rule, why: keptNested.length ? `${it.why}; kept after all: ${keptNested.join(', ')}` : it.why });
     out.bytes += bytes;
   }
   if (skipped) out.failed.push({ path: it.path, why: `${skipped} of ${it.members!.length} entries in use or not removable (first: ${first}); the next pass tries again` });

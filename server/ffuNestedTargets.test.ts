@@ -66,6 +66,7 @@ test('w10356: a nested target stays while anything uses it: a process, its scrip
   for (const s of ['check_snapshot_compat', 'rolling_deploy', 'sim_switch']) await kept(s, { procs: [...busy, { pid: 6, ppid: 1, name: 'bash', cmd: `bash tools/${s}.sh` }] });
   // Its test run by hand, with no script around it: it takes the server's path from its environment.
   await kept('the test itself', { procs: [...busy, { pid: 6, ppid: 1, name: 'cargo', cmd: 'cargo test --test sim_switch' }] });
+  await kept('the short form', { procs: [...busy, { pid: 6, ppid: 1, name: 'cargo', cmd: 'cargo t -p ffu-server' }] });
   await kept('its crate tested by hand', { procs: [...busy, { pid: 6, ppid: 1, name: 'cargo', cmd: 'cargo test -p ffu-server' }] });
   await kept('a relative path', { procs: [...busy, { pid: 6, ppid: 1, name: 'x', cmd: 'x --from target/deploy-base/release/ffu-server' }] });
   await kept('a Git Bash path', { procs: [...busy, { pid: 6, ppid: 1, name: 'x', cmd: '/d/ffw/ffu-sandboxes/slot1/target/deploy-base/release/ffu-server' }] });
@@ -77,7 +78,11 @@ test('w10356: a nested target stays while anything uses it: a process, its scrip
   // Not cargo's own output, and a name no script of ffu's makes.
   nested(tg, 'deploy-base', 61, 'mine');
   nested(tg, 'my-target', 600);
-  await kept('no cargo tag, or an unknown name', { procs: busy });
+  const linked = nested(tg, 'sim-switch-b', 61);
+  fs.symlinkSync(os.tmpdir(), path.join(linked, 'out'), 'junction');
+  fs.lutimesSync(path.join(linked, 'out'), (NOW - 61 * MIN) / 1000, (NOW - 61 * MIN) / 1000);
+  fs.utimesSync(linked, (NOW - 61 * MIN) / 1000, (NOW - 61 * MIN) / 1000);
+  await kept('no cargo tag, an unknown name, or a link in it', { procs: busy });
 });
 
 const LAUNCHD = { pid: 3, ppid: 1, name: 'launchd', cmd: '/sbin/launchd' };
@@ -103,6 +108,8 @@ test('w10356: beside a sweep of the same target the nested ones join it, and eac
   assert.ok(fs.existsSync(path.join(n, 'release', 'ffu-server')));
   assert.ok(units.every((m) => !fs.existsSync(m)));
   assert.match(kept.failed[0]!.why, /kept: since the plan: a script or test that uses it runs/);
+  assert.doesNotMatch(kept.failed[0]!.why, /put back/, 'seen before the rename');
+  assert.match(kept.removed[0]!.why ?? '', /kept after all: compat-base$/);
   // No such process: it goes with the sweep.
   const root2 = setup(t);
   const tg2 = unitTarget(root2, 'slot1');
@@ -125,6 +132,7 @@ test('w10356: a script that starts while a nested target is measured keeps it; a
   assert.equal(reads, 2);
   assert.ok(fs.existsSync(n));
   assert.match(run.failed[0]!.why, /^kept: since the plan: a script/);
+  assert.doesNotMatch(run.failed[0]!.why, /put back/, 'seen before the rename');
   const gone = await runCleanup([item], guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD], undefined, () => NOW, async () => []));
   assert.deepEqual([gone.removed.length, gone.failed, fs.existsSync(n)], [1, [], false]);
   assert.ok(Math.abs(fs.statSync(tg).mtimeMs - before) < 5, "the slot's target keeps its own last write");
@@ -168,11 +176,13 @@ test('w10356: a script that starts between the last look and the rename gets the
   const root2 = setup(t);
   const tg2 = unitTarget(root2, 'slot1');
   const n2 = nested(tg2, 'compat-base', 24 * 60);
+  const before2 = fs.statSync(tg2).mtimeMs;
   const p2 = await plan(root2, { low: true, procs: [LAUNCHD], settings: ON });
   const swept = await runCleanup(p2.items, guard(root2), ffuSlotBusyNow(root2, async () => [LAUNCHD], undefined, () => NOW, async () => [], async () => (fs.existsSync(n2) ? [LAUNCHD] : [LAUNCHD, SCRIPT])));
   assert.match(swept.failed[0]!.why, /put back after its rename/);
   assert.ok(fs.existsSync(path.join(n2, 'release', 'ffu-server')));
   assert.deepEqual(cleanCopies(tg2), []);
+  assert.ok(Math.abs(fs.statSync(tg2).mtimeMs - before2) < 5, 'nor in a sweep');
 });
 
 test('w10356: a renamed copy an interrupted removal left is taken by a later low pass, tag or not', async (t) => {
@@ -214,6 +224,12 @@ test('w10356: right before the removal it is checked again, by itself: a run els
   assert.match((await check(undefined))!, /since the plan/);
   fs.writeFileSync(path.join(n, 'release', 'new'), '');
   assert.match((await check([test_bin(tg)]))!, /within its settle time/);
+  // Half an hour old at the removal: still inside the hour.
+  for (const p of ['release/new', 'release', '.']) fs.utimesSync(path.join(n, p), (NOW - 30 * MIN) / 1000, (NOW - 30 * MIN) / 1000);
+  const run = await runCleanup([item], guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD], undefined, () => NOW, async () => []));
+  assert.match(run.failed[0]!.why, /within its settle time/);
+  assert.doesNotMatch(run.failed[0]!.why, /put back/);
+  assert.ok(fs.existsSync(path.join(n, 'release', 'new')));
   // A link inside it keeps it (the removal would follow a junction on Windows).
   const links = runnerTargetLinksNow(root);
   assert.equal(await links(item), undefined);

@@ -880,7 +880,7 @@ const NESTED_SCRIPT = /(check_snapshot_compat|rolling_deploy|sim_switch)/i;
 /** A path to one of the folders in a form runsFromDir does not match: relative, or Git Bash's `/d/...`. */
 const NESTED_NAME = new RegExp(`[\\\\/](${NESTED_TARGETS.join('|')})(?![\\w.-])`, 'i');
 /** The crate those tests are in, tested by hand: they take the folder's path from the environment, which no process list shows. */
-const NESTED_CRATE_TEST = /\bcargo(\.exe)?\b.*\b(test|nextest)\b.*\bffu-server\b/i;
+const NESTED_CRATE_TEST = /\bcargo(\.exe)?\b.*\b(t|test|nextest)\b.*\bffu-server\b/i;
 /** Windows gives only a program's name when it may not read its command line (machine/unity.ts parseWinProcs): what it runs is unknown. */
 const NESTED_UNREADABLE = /^(bash|sh|cargo|ffu[\w-]*)\.exe$/i;
 
