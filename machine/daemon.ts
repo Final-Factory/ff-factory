@@ -2666,6 +2666,7 @@ export class Daemon {
         }
         const guard = this.cleanupGuard();
         const root = this.sandboxRoot();
+        const floorMode = runnerFirstSettings(this.cfg).ffuFloorMode;
         const settings = staleOutputSettings(this.cleanupSettings.staleOutput);
         // A sandbox's Builds/ is the stale-output rules' (attributed, or listed): the old 7-day age rule only when they are off.
         // w1755: on Windows the plan reads only the install drive (and the Dev Drive's folders): no rule on C:, none in Never Games.
@@ -2685,7 +2686,7 @@ export class Daemon {
           guard,
           mode: settings.mode,
           failedLeftovers,
-          regular: () => planCleanup({ rules, guard, low, critical: opts.critical, libraries: { roots: onInstallDrive(HOME, this.cfg.root) ? [HOME] : [], deleteDays: DEFAULT_CLEANUP.libraryDeleteDays }, repoCache, failedLeftovers }),
+          regular: () => planCleanup({ rules, guard, low, critical: opts.critical, ...(floorMode === 'off' ? {} : { staleLock: { mode: floorMode, cmds: async () => (await this.procs()).map((p) => p.cmd), log } }), libraries: { roots: onInstallDrive(HOME, this.cfg.root) ? [HOME] : [], deleteDays: DEFAULT_CLEANUP.libraryDeleteDays }, repoCache, failedLeftovers }),
           // Plus the install folder's own leftovers (w899): build caches, the nightly lab, stopped sessions' temp, runaway task output.
           stale: async () => {
             const output = await planStaleOutput({ places: this.stalePlaces(), nightlyRoots: settings.nightlyRoots ?? defaultNightlyRoots(this.cfg.root), ctx: this.staleCtx, settings, guard });

@@ -1921,6 +1921,12 @@ caches whole of the one idle sandbox whose project was opened longest ago, costi
 w2752 a pass wiped whole caches after 48 h unused, over 6 GB, and in every idle sandbox while space was low. Every entry is
 renamed first, so one with an open file is skipped.
 
+**A lock a dead editor left** (w10337, `server/staleLock.ts`): `Temp/UnityLockfile` alone no longer keeps a project's stale
+cache entries. It counts as stale when the running processes could be read, no Unity process names the project, no editor runs
+without naming one, and `Temp` was not written for 24 h; any doubt keeps it held. Under `ffuFloorMode` `"warn"` (the default)
+the pass only logs `Unity lock looks stale`, under `"on"` it takes the stale entries, and `"off"` reads the file alone, as
+before. The last-resort rule that takes a project's caches whole still goes by the file.
+
 **Seeds.** A new sandbox's Library comes from the configured `librarySeed`, which keeps its caches (a warm start; lothdesktop's is
 0.7 + 2.5 GB). When the seed is missing the copy falls back to the main clone's or a sandbox's Library, and now leaves their
 `BuildCache` and `BurstCache` behind (`copyTree` `exclude`; robocopy `/XD`, elsewhere removed after the copy). D: on lothdesktop is NTFS,

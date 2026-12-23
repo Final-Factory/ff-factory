@@ -9,6 +9,7 @@ import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, staleCacheEntries } from './cacheTrim.ts';
 import { removeTree, renameAway } from './renameAway.ts';
+import { lockVerdict } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink } from './fsLink.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
@@ -1504,6 +1505,11 @@ export async function planCleanup(opts: {
   repoCache?: RepoVerdictCache;
   /** w9564: skip `.ffclean-*` folders that failed with ENOTEMPTY while unchanged. */
   failedLeftovers?: FailedLeftoverCache;
+  /**
+   * w10337: judge a Unity project's lock by the running processes' command lines too, for its stale cache entries (never for
+   * the last-resort rule that takes the caches whole). `on` acts on a stale lock, `warn` says so and leaves it as before.
+   */
+  staleLock?: { mode: 'warn' | 'on'; cmds: () => Promise<string[] | undefined>; log: (line: string) => void };
 }): Promise<CleanupItem[]> {
   const now = opts.now ?? Date.now();
   const items = new Map<string, CleanupItem>();
@@ -1523,7 +1529,15 @@ export async function planCleanup(opts: {
       continue;
     }
     // An editor or a batchmode build has the project open while Temp/UnityLockfile exists: its caches are not ours.
-    if (rule.unityIdle && fs.existsSync(path.join(path.dirname(rule.dir), 'Temp', 'UnityLockfile'))) continue;
+    if (rule.unityIdle && fs.existsSync(path.join(path.dirname(rule.dir), 'Temp', 'UnityLockfile'))) {
+      if (!opts.staleLock || !(rule.staleCacheEntries || rule.idleJitEntries)) continue;
+      const v = await lockVerdict(path.dirname(rule.dir), await opts.staleLock.cmds().catch(() => undefined), now);
+      if (v && !v.stale) continue;
+      if (v && opts.staleLock.mode === 'warn') {
+        opts.staleLock.log(`clean-up: ${path.dirname(rule.dir)}'s Unity lock looks stale (${v.why}); its stale caches stay under "warn" (w10337)`);
+        continue;
+      }
+    }
     if (rule.staleCacheEntries || rule.idleJitEntries) {
       // Not while a build or an editor wrote its caches in the last olderThanHours (one between two of its passes).
       if (await anyTouchedSince(LIBRARY_CACHES.map((c) => path.join(rule.dir, c)), now - rule.olderThanHours * 3_600_000)) continue;
