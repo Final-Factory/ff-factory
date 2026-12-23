@@ -4,7 +4,7 @@
 // held-back ones as runners free, on today's trunk. Never throws; a failed read does nothing this look (fail open).
 import type { CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
 import type { Runner } from './githubTokens.ts';
-import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_BUDGET_PER_LOOK, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, QUEUE_LOOK_MS, cancelOf, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, needsPool, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand } from './ciQueue.ts';
+import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_BUDGET_PER_LOOK, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, QUEUE_LOOK_MS, cancelOf, ciEarlyConflictFrontLimit, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, needsPool, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand } from './ciQueue.ts';
 import { REPO_CI, behindTrunk, cancelRun, orgRunners, prFilePaths, prHead, prMergeable, prOfRun, rerunRun, reservedRunners, runJobs, runOf, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
 import { isRevertBranch } from './trunkHold.ts';
 
@@ -52,6 +52,8 @@ export interface CiQueueWatchDeps {
   conflictsMode?: () => unknown;
   /** w10758: live config ciQueueScale ('off' | 'poll-only' | 'on'; unset = 'on'). */
   scaleMode?: () => unknown;
+  /** w10758: live config ciEarlyConflictFront ('off' | 'on' | 1..50; unset = 'off' uncapped). */
+  earlyConflictFront?: () => unknown;
 }
 
 /** Max cached PR file-path lists kept in memory (keyed by repo#pr@head). */
@@ -531,12 +533,16 @@ export class CiQueueWatch {
       .map((x) => ({ cand: x, entry: s.entries.find((e) => e.ref.toLowerCase() === x.ref.toLowerCase()) }))
       .filter((p): p is { cand: QueueCand; entry: CiQueueEntry } => !!p.entry && !p.entry.admittedAt && !p.entry.conflict);
     if (!held.length) return 0;
+    // w10758 (c2): when ciEarlyConflictFront is enabled, only check the front N held-back PRs so deep-queue PRs
+    // hours away from admission do not wake workers repeatedly for conflicts that will recur before admission.
+    const frontLimit = ciEarlyConflictFrontLimit(this.d.earlyConflictFront?.());
+    const candidates = frontLimit > 0 ? held.slice(0, frontLimit) : held;
     const tip = await trunkTip(gh, c).catch(() => undefined);
     if (!tip) return 0;
     s.lastTrunkTip = tip;
     let checked = 0;
     let caught = 0;
-    for (const { cand, entry } of held) {
+    for (const { cand, entry } of candidates) {
       if (checked >= EARLY_CONFLICT_BUDGET_PER_LOOK) break;
       if (entry.checkedTrunk && sameSha(entry.checkedTrunk, tip)) continue;
       if ((entry.earlyWakes ?? 0) >= EARLY_CONFLICT_MAX_WAKES) continue;

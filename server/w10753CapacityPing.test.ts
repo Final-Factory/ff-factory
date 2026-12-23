@@ -5,7 +5,7 @@ import { agentsRoom, pingOrder, putRequests, setup, sleep, T0 } from './orchestr
 
 type AdHook = {
   d: {
-    autoAssessAndRun?: (w: WorkItem, trigger: string) => Promise<'handled' | 'wake_model'>;
+    autoAssess?: (w: WorkItem, trigger: string) => 'handled' | 'wake_model' | (() => Promise<'handled' | 'wake_model'>);
   };
 };
 
@@ -24,7 +24,7 @@ test('w10753: live capacity ping drops a request that stops being queued during 
   process.on('unhandledRejection', onReject);
   t.after(() => process.off('unhandledRejection', onReject));
 
-  (o as unknown as AdHook).d.autoAssessAndRun = async (w) => {
+  (o as unknown as AdHook).d.autoAssess = (w) => async () => {
     await Promise.resolve();
     if (w.id === 'w1') return 'wake_model';
     // While w2 is being assessed, w1 is started (no legs) and w3 is closed.
@@ -63,7 +63,7 @@ test('w10753: live capacity ping skips sending when all fitting requests stop wa
   process.on('unhandledRejection', onReject);
   t.after(() => process.off('unhandledRejection', onReject));
 
-  (o as unknown as AdHook).d.autoAssessAndRun = async (w) => {
+  (o as unknown as AdHook).d.autoAssess = (w) => async () => {
     await Promise.resolve();
     store.work.get(w.id)!.status = 'blocked';
     return 'wake_model';
@@ -97,7 +97,7 @@ test('w10753: an unexpected error inside the live capacity-ping block is caught 
   console.warn = (...args: unknown[]) => warns.push(args.map(String).join(' '));
   t.after(() => { console.warn = origWarn; });
 
-  (o as unknown as AdHook).d.autoAssessAndRun = async () => 'wake_model';
+  (o as unknown as AdHook).d.autoAssess = () => 'wake_model';
   (o as unknown as { toDispatcher: (text: string) => void }).toDispatcher = () => {
     throw new Error('simulated ping send boom');
   };

@@ -73,12 +73,15 @@ export interface TimerRecord {
   person?: Requester;
   /** ...and the ledger requests that job serves, which each fire carries as its work_ids. */
   workIds?: string[];
+  /** w10800: the originating orchestrator session that started the job, so fires deliver back to it. */
+  callerSessionId?: string;
 }
 
 /** The job a timer acts for (the orchestration worker's, w1106): absent for an orchestrator's own timers. */
 export interface TimerAuthority {
   person: Requester;
   workIds: string[];
+  callerSessionId?: string;
 }
 
 /** What a timer's owner, a person's view or a tool sees of one. */
@@ -336,7 +339,7 @@ export class Timers {
       updatedAt: iso,
       fires: 0,
       enabled: true,
-      ...(authority ? { person: authority.person, workIds: [...authority.workIds] } : {}),
+      ...(authority ? { person: authority.person, workIds: [...authority.workIds], ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}) } : {}),
     };
     this.apply(t, input, now, true);
     this.timers.set(t.id, t);
@@ -377,15 +380,22 @@ export class Timers {
   rehome(from: string, to: string): number {
     if (!from || from === to) return 0;
     let n = 0;
+    let touchedCaller = false;
     for (const t of this.timers.values()) {
-      if (t.owner !== from) continue;
-      t.owner = to;
-      n++;
+      if (t.owner === from) {
+        t.owner = to;
+        n++;
+      } else if (t.callerSessionId === from) {
+        t.callerSessionId = to;
+        touchedCaller = true;
+      }
     }
     if (n) {
       if (this.deliveries[from]) this.deliveries[to] = [...(this.deliveries[to] ?? []), ...this.deliveries[from]];
       delete this.deliveries[from];
       this.changed(to);
+    } else if (touchedCaller) {
+      this.save();
     }
     return n;
   }
@@ -494,12 +504,16 @@ export class Timers {
     if (dryRun()) return;
     const pending = this.of(owner).filter((t) => t.pending);
     if (!pending.length || !this.host.exists(owner) || this.host.busy(owner)) return;
-    // One person's job per message (w1106): the first pending timer's person, and every pending one of that person's. The
-    // rest wait for the end of the turn this one starts (turnEnded). An orchestrator's own timers have no person: all go.
-    const whose = (t: TimerRecord) => t.person?.userId.toLowerCase() ?? '';
+    // One person's job per message (w1106): the first pending timer's person (and originating callerSessionId, w10800),
+    // and every pending one matching it. The rest wait for the end of the turn this one starts (turnEnded).
+    // An orchestrator's own timers have no person: all go.
+    const whose = (t: TimerRecord) => `${t.person?.userId.toLowerCase() ?? ''}\0${t.callerSessionId ?? ''}`;
     const due = pending.filter((t) => whose(t) === whose(pending[0]));
     const person = due[0].person;
-    const authority: TimerAuthority | undefined = person ? { person, workIds: [...new Set(due.flatMap((t) => t.workIds ?? []))] } : undefined;
+    const callerSessionId = due[0].callerSessionId;
+    const authority: TimerAuthority | undefined = person
+      ? { person, workIds: [...new Set(due.flatMap((t) => t.workIds ?? []))], ...(callerSessionId ? { callerSessionId } : {}) }
+      : undefined;
     const now = this.now();
     // Batching window (w9225): if another active timer of the same owner & person is due before this batch's hold
     // deadline, hold delivery until it fires so both go in one turn (schedules untouched; no work dropped).
