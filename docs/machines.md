@@ -2321,7 +2321,7 @@ takes such work".
     permission, queued message, background job, pair run, Live view or old agent host still closing there.
   - The daemon (hello `lightRetire`, delete with `retire`) refuses what the plain delete refuses, and all a new clone would
     lack (`onlyHere`): files outside every repository (attachment copies in `Inbox` aside: they are fetched again), ignored
-    files no build makes again (a `.env`, a note or a data file in `build/` or at the top of `target/`), submodules and clones inside a clone or build output, edits
+    files no build makes again (a `.env`, a note, a script or a data file in `build/` or at the top of `target/`), submodules and clones inside a clone or build output, edits
     under assume-unchanged or skip-worktree, an unfinished rebase or merge, linked worktrees, an origin that is no network
     remote, and commits the remotes do not have now, on any ref, tags among them (asked with `git ls-remote`; a remote-tracking ref alone
     is not believed). A git call that fails counts as work, and so does a process list that cannot be read. It also refuses within 15 min of a message sent to an agent
@@ -2333,7 +2333,9 @@ takes such work".
     the answer and no turn starts in a folder that is going. Refused: the folder is its own again. Deleted: it resumes in a
     new folder and its next message (`movedNote`) names the repositories, branches and commits the old one held. Its temp
     folder stays. No answer (a portal restart, a lost link): `settleRetired` reads the computer's own list, so the folder is
-    gone if it is not listed, and the worker's again if it is still there after 15 min.
+    gone if it is not listed, and the worker's again if it is still there after 15 min. A folder taken for gone that is
+    listed again (its drive was away) is its worker's again too. While the daemon cannot read its folders it lists them as
+    they last were and refuses every delete.
   - A new folder takes the first free id, and so that id's tool caches (`cache/slots/agentN`) if they are still there. The
     caches of a gone id go by the dead slot cache rule ([bounded-build-output.md](bounded-build-output.md)). On lothdesktop's
     ReFS drive those copies share blocks: deleting one freed 0 to 1.78 GB, mostly 0.1 to 0.4 GB, whatever size it lists

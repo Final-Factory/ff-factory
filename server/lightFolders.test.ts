@@ -18,6 +18,7 @@ import type { AddressInfo } from 'node:net';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { run } from './proc.ts';
+import { procPlaces } from './procPlaces.ts';
 import { Store } from './store.ts';
 import { SessionManager } from './sessions.ts';
 import { MachineManager } from './machines.ts';
@@ -774,6 +775,7 @@ const LOSSES: [string, RegExp, (c: ReturnType<typeof cloned>) => void][] = [
   ['a commit only a local tag holds', /1 commit\(s\) its remotes do not have now/, ({ repo, sh }) => (sh(repo, 'checkout', '-q', '--detach'), sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'tag', 'keep'), sh(repo, 'checkout', '-q', 'main'))],
   ['a pushed branch the remote dropped unmerged', /1 commit\(s\) its remotes do not have now/, ({ repo, bare, sh }) => (sh(repo, 'checkout', '-q', '-b', 'w2'), sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'push', '-q', 'origin', 'w2'), sh(bare, 'branch', '-D', 'w2'))],
   ['a commit only a backup ref holds', /1 commit\(s\) on no remote branch/, ({ repo, sh }) => (sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'update-ref', 'refs/backup/x', 'HEAD'), sh(repo, 'reset', '-q', '--hard', 'HEAD~1'))],
+  ['a commit only a ref named like the stash holds', /1 commit\(s\) on no remote branch/, ({ repo, sh }) => (sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'update-ref', 'refs/stash-old', 'HEAD'), sh(repo, 'reset', '-q', '--hard', 'HEAD~1'))],
   ['a git note', /1 commit\(s\) on no remote branch/, ({ repo, sh }) => void sh(repo, 'notes', 'add', '-m', 'x')],
   ['a benchmark at the top of target', /nothing builds again: target\/bench\.csv/, ({ write }) => (write('r/target/debug/x.json'), write('r/target/bench.csv'))],
   ['data in an ignored build folder', /nothing builds again: build\/out\/run\.jsonl/, ({ write }) => write('r/build/out/run.jsonl')],
@@ -874,10 +876,14 @@ test('w10659: a folder a program runs in is never deleted; unread, only a retire
 
 test('w10659: a real process whose working folder is in it keeps a light folder', { skip: process.platform === 'win32' }, async (t) => {
   const c = cloned(t);
-  const child = spawn('sleep', ['60'], { cwd: c.repo, stdio: 'ignore' });
+  const odd = path.join(c.dir, 'é');
+  fs.mkdirSync(odd);
+  const child = spawn('sleep', ['60'], { cwd: odd, stdio: 'ignore' });
   t.after(() => child.kill());
   await once(child, 'spawn');
   await assert.rejects(new LightFolders({ root: () => c.root, git: c.git }).remove('agent1', { retire: true }), new RegExp(`delete refused: 1 program\\(s\\) .*pid ${child.pid}`));
+  const seen = (await procPlaces())?.find((p) => p.pid === child.pid)?.cwd;
+  assert.deepEqual(processesIn(odd, [{ pid: 1, cwd: seen }]), [1], 'a name that is not ASCII');
 });
 
 test('w10659: where a program runs is compared as each OS names folders', () => {
@@ -904,4 +910,58 @@ test('w10659: a worker released before a folder was made holds nothing in it, wh
   assert.equal(leftLightFolder(s, false, NOW, sb), true);
   assert.equal(leftLightFolder(s, false, NOW), false);
   assert.equal(leftLightFolder(s, true, NOW, sb), false, 'live');
+});
+
+test('w10659: folders that cannot be read are listed as they last were, and a delete is refused; none made yet is none', async (t) => {
+  const c = cloned(t);
+  const lf = new LightFolders({ root: () => c.root, git: c.git, places: async () => [] });
+  const before = lf.list();
+  assert.equal(before.length, 1);
+  const away = `${c.root}-away`;
+  fs.renameSync(c.root, away);
+  try {
+    assert.deepEqual(lf.list(), before, 'the root is away');
+    await assert.rejects(lf.remove('agent1', { retire: true }), /^Error: delete refused: .* could not be read/);
+    await assert.rejects(lf.remove('agent1'), /^Error: delete refused: .* could not be read/);
+  } finally {
+    fs.renameSync(away, c.root);
+  }
+  assert.deepEqual(lf.list(), before);
+  assert.match(await lf.remove('agent2'), /nothing to delete/);
+  fs.rmSync(path.join(c.root, LIGHT_DIR), { recursive: true });
+  assert.deepEqual(lf.list(), []);
+});
+
+test('w10659: a second delete while the first runs is an error, so nobody takes the id for free', async (t) => {
+  const c = cloned(t);
+  let second: Promise<string> | undefined;
+  const lf: LightFolders = new LightFolders({ root: () => c.root, git: c.git, places: async () => [], onChange: () => void (second ??= lf.remove('agent1')).catch(() => undefined) });
+  await lf.remove('agent1');
+  await assert.rejects(second!, /being deleted already/);
+});
+
+test('w10659: a worker whose folder was taken for gone holds it when it is listed again, unless it is another worker\'s now', async () => {
+  const on = { lightCap: () => ({ mode: 'on' as const, cap: 9 }), dropLight: async (_m: string, id: string) => assert.fail(id) };
+  const gone = (min: number) => ({ placeReleased: { at: iso(NOW - min * MIN), sandbox: 'agent1', branch: '', why: 'x', retired: 'gone' as const } });
+  const old = () => light('agent1', { createdAt: iso(NOW - 600 * MIN) });
+  const back = waiting('a', 'agent1', 300, gone(60));
+  const k = kit([back], [old()], on);
+  k.p.tick();
+  assert.equal(back.placeReleased, undefined);
+  const resumed = waiting('b', 'agent1', 300, gone(60));
+  const r = kit([resumed], [old()], on);
+  assert.equal(r.p.answer(resumed), undefined, 'a message before the pass finds its own folder too');
+  assert.deepEqual(r.made, []);
+  const early = waiting('c', 'agent1', 300, gone(1));
+  kit([early], [old()], on).p.tick();
+  assert.equal(early.placeReleased?.retired, 'gone', 'a list from before the delete may still say so');
+  const taken = waiting('d', 'agent1', 300, gone(60));
+  kit([taken, waiting('e', 'agent1', 5)], [old()], on).p.tick();
+  assert.equal(taken.placeReleased?.retired, 'gone');
+});
+
+test('w10659: a list with only a folder being deleted in it says nothing about the others', () => {
+  const s = waiting('a', 'agent1', 300);
+  kit([s], [light('agent2', { createdAt: iso(NOW - 600 * MIN), status: 'deleting' })], { lightCap: () => ({ mode: 'on', cap: 9 }) }).p.tick();
+  assert.equal(s.placeReleased, undefined);
 });

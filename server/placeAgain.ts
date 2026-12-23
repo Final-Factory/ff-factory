@@ -1255,7 +1255,7 @@ export class PlaceAgain {
           // released from an earlier folder of this id (placeReleased; a worker placed in a folder has it cleared) left it:
           // its open work resumes in a new folder (toLight), so it holds this one only while it is live, running, asking, or
           // has a check-in or queued message ahead.
-          left = holders.filter((s) => !this.retireAsked(s, sb) && leftLightFolder(s, this.d.isLive(s.id), now, sb));
+          left = holders.filter((s) => !this.retireMarked(s, sb) && leftLightFolder(s, this.d.isLive(s.id), now, sb));
           const mode = lightSweepLeftMode(this.d.lightSweepLeft?.());
           if (mode === 'off' || left.length < holders.length) continue;
           if (mode === 'warn') {
@@ -1296,16 +1296,26 @@ export class PlaceAgain {
     }
   }
 
-  /** w10659: `s` was asked out of the folder `sb` itself, not an earlier one of its id, and no answer settled it yet. */
-  private retireAsked(s: SessionInfo, sb: MachineSandbox): boolean {
+  /**
+   * w10659: `s` was retired from the folder `sb` itself, not an earlier one of its id, so while `sb` is listed it holds it:
+   * no answer settled it yet ("asked"), or the folder was taken for gone and is not ("gone": its drive was away).
+   */
+  private retireMarked(s: SessionInfo, sb: MachineSandbox): boolean {
     const r = s.placeReleased;
-    return r?.retired === 'asked' && r.sandbox === sb.id && !madeAfter(sb, r.at);
+    return !!r?.retired && r.sandbox === sb.id && !madeAfter(sb, r.at);
+  }
+
+  /** w10659: the folder `s` was retired from is there after all, long enough after the ask that no older list says so, and nobody else's. */
+  private stillThere(s: SessionInfo, sb: MachineSandbox | undefined, now: number): boolean {
+    if (!sb || sb.status !== 'ready' || !this.retireMarked(s, sb) || now - Date.parse(s.placeReleased!.at) <= RETIRE_ANSWER_MS) return false;
+    for (const o of this.d.sessions()) if (o !== s && o.machineId === s.machineId && o.machineSandbox === sb.id && !o.placeReleased) return false;
+    return true;
   }
 
   /**
    * w10659: what a retire with no answer came to (the portal restarted, or the link broke), read from the folders each computer
    * lists: gone when its folder is not among them, its worker's again when it is still there after RETIRE_ANSWER_MS. Until then
-   * no turn starts there (answer): the daemon may be deleting it. A worker with open work whose folder is gone with nothing
+   * no turn starts there (answer): the daemon may be deleting it. One taken for gone that is listed again is its worker's again. A worker with open work whose folder is gone with nothing
    * recorded gets a new one too, where the limit is not off. A computer that lists no light folder at all may just not have read them, so only the asked
    * ones are settled there, and only after the wait.
    */
@@ -1315,12 +1325,14 @@ export class PlaceAgain {
     const on = new Map([...this.d.machines()].filter((m) => m.sandboxes && this.d.online(m.id)).map((m) => [m.id, m]));
     for (const s of this.d.sessions()) {
       const r = s.placeReleased;
-      if (r ? r.retired !== 'asked' : !isLightId(s.machineSandbox)) continue;
+      if (r ? !r.retired : !isLightId(s.machineSandbox)) continue;
       const m = s.machineId ? on.get(s.machineId) : undefined;
       if (!m || this.placing.has(s.id) || this.retiring.has(`${m.id}/${r?.sandbox}`)) continue;
       const sb = m.sandboxes!.find((x) => x.id === (r?.sandbox ?? s.machineSandbox));
-      const listed = m.sandboxes!.some(isLight);
-      if (r) {
+      const listed = m.sandboxes!.some((x) => isLight(x) && x.status === 'ready');
+      if (r?.retired === 'gone') {
+        if (this.stillThere(s, sb, now)) this.unretire(s);
+      } else if (r) {
         const late = now - Date.parse(r.at) > RETIRE_ANSWER_MS;
         if (!sb || madeAfter(sb, r.at)) {
           if (listed || late) this.retired(s, '');
@@ -1349,7 +1361,7 @@ export class PlaceAgain {
     const waiting = folders
       .filter((sb) => !sb.lingering?.length && !(now - Date.parse(sb.createdAt) < LIGHT_GRACE_MS) && now - (this.retireRefused.get(`${m.id}/${sb.id}`) ?? -Infinity) >= LIGHT_RETRY_MS)
       .map((sb) => ({ sb, here: sessionsIn(sb.id) }))
-      .filter(({ sb, here }) => here.some((s) => !s.placeReleased) && here.every((s) => !this.retireAsked(s, sb) && this.mayRetire(s, sb, now)))
+      .filter(({ sb, here }) => here.some((s) => !s.placeReleased) && here.every((s) => !this.retireMarked(s, sb) && this.mayRetire(s, sb, now)))
       .map((f) => {
         const out = f.here.filter((s) => !s.placeReleased);
         return { ...f, since: Math.max(...out.map((s) => Date.parse(s.lastActivityAt) || 0)), due: Math.min(...out.map((s) => (s.wakeAt ? Date.parse(s.wakeAt) || 0 : Infinity))) };
@@ -1420,7 +1432,7 @@ export class PlaceAgain {
   }
 
   private unretire(s: SessionInfo) {
-    if (s.placeReleased?.retired !== 'asked') return;
+    if (!s.placeReleased?.retired) return;
     delete s.placeReleased;
     this.d.save(s);
   }
@@ -1569,7 +1581,7 @@ export class PlaceAgain {
       const own = m.sandboxes?.find((x) => x.id === info.machineSandbox);
       // w6993: not a folder the light sweep is deleting (its work would go with it), and not a folder made after it left:
       // lightName reuses the first free id, so that one is another worker's, not the one it left.
-      if (r.retired !== 'gone' && isLight(own) && own!.status === 'ready' && !this.dropping.has(`${m.id}/${own!.id}`) && !madeAfter(own!, r.at)) {
+      if ((r.retired !== 'gone' || this.stillThere(info, own, this.now())) && isLight(own) && own!.status === 'ready' && !this.dropping.has(`${m.id}/${own!.id}`) && !madeAfter(own!, r.at)) {
         // Its own folder is still there: it resumes in it, as it left it.
         this.changes++;
         delete info.placeReleased;

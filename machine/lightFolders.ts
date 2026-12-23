@@ -113,7 +113,7 @@ export const isNetworkRemote = (url: string): boolean =>
 /** A remote's address with no user or token in it: it is sent to the portal and shown to a worker. */
 export const bareRemote = (url: string): string => url.replace(/^([a-z]+:\/\/).*@/i, '$1').replace(/[?#].*$/, '');
 
-/** Refs that are a remote's copy, or that another check reads (the stash). Every other ref counts as work: a backup, a note, a tag. */
+/** Refs that are a remote's copy, or that another check reads (the stash). A name with no / at its end is that one ref. Every other ref counts as work: a backup, a note, a tag. */
 const NOT_OWN = ['refs/remotes/', 'refs/prefetch/', 'refs/stash'];
 /** A clone brings tags whose commits are on no branch, so only the check that asks the remotes for every ref reads them. */
 const NOT_PUSHED = [...NOT_OWN, 'refs/tags/'];
@@ -122,7 +122,7 @@ const NOT_PUSHED = [...NOT_OWN, 'refs/tags/'];
 async function ownRefs(repo: string, git: GitRun, skip = NOT_OWN): Promise<string[] | undefined> {
   const r = await git(repo, ['for-each-ref', '--format=%(objectname) %(refname)']);
   if (r.code !== 0) return undefined;
-  return lines(r.stdout).map((l) => l.split(' ')).filter(([, ref]) => !skip.some((p) => ref?.startsWith(p))).map(([sha]) => sha!);
+  return lines(r.stdout).map((l) => l.split(' ')).filter(([, ref]) => !skip.some((p) => (p.endsWith('/') ? ref?.startsWith(p) : ref === p))).map(([sha]) => sha!);
 }
 
 /**
@@ -138,7 +138,7 @@ async function unpushedCommits(repo: string, git: GitRun): Promise<number> {
   if (head.code !== 0 && head.code !== 1) return -1;
   const own = await ownRefs(repo, git, NOT_PUSHED);
   if (!own) return -1;
-  const mine = [...NOT_PUSHED.map((p) => `--exclude=${p}*`), '--all', ...(head.code === 0 ? ['HEAD'] : [])];
+  const mine = [...NOT_PUSHED.map((p) => `--exclude=${p}${p.endsWith('/') ? '*' : ''}`), '--all', ...(head.code === 0 ? ['HEAD'] : [])];
   const count = async (onRemote: string[]) => {
     const r = await git(repo, ['log', ...mine, '--not', '--remotes', ...onRemote, '--oneline']);
     return r.code === 0 ? lines(r.stdout).length : -1;
@@ -199,7 +199,7 @@ const CACHE_TAG = 'CACHEDIR.TAG';
 /** Cargo's own clones of dependencies, never a worker's. */
 const TOOL_HOMES = new Set(['.cargo', '.rustup']);
 const handMade = (name: string): boolean => /^\.env|\.(md|patch|diff|pem|key)$/i.test(name);
-const dataFile = (name: string): boolean => handMade(name) || (!name.startsWith('.') && /\.(json|jsonl|csv|tsv|txt|log|zip|gz|7z|db|sqlite|sav|save)$/i.test(name));
+const dataFile = (name: string): boolean => handMade(name) || (!name.startsWith('.') && /\.(json|jsonl|csv|tsv|txt|log|zip|gz|7z|db|sqlite|sav|save|sh|ps1|py)$/i.test(name));
 /** What `prepareInbox` writes: an attachment's copy (fetched again by its id) and the folder's .gitignore. */
 const inboxCopy = (name: string): boolean => name === '.gitignore' || (name[16] === '-' && ATTACHMENT_ID.test(name.slice(0, 16)));
 
@@ -387,7 +387,7 @@ interface LightOptions {
 /** The processes that run from `dir` or have it, or a folder in it, as their working folder. */
 export function processesIn(dir: string, places: ProcPlace[], platform: NodeJS.Platform = process.platform): number[] {
   const p = platform === 'win32' ? path.win32 : path.posix;
-  const key = (s: string) => (platform === 'linux' ? p.normalize(s) : p.normalize(s).toLowerCase());
+  const key = (s: string) => (platform === 'linux' ? p.normalize(s) : p.normalize(s).normalize('NFC').toLowerCase());
   const roots = [dir];
   try {
     roots.push(fs.realpathSync(dir));
@@ -401,6 +401,10 @@ export function processesIn(dir: string, places: ProcPlace[], platform: NodeJS.P
 export class LightFolders {
   /** Folders being deleted, as last listed. Each keeps its id until the delete is over: a new folder never gets it before. */
   private readonly deleting = new Map<string, DaemonSandbox>();
+
+  /** The folders at the last good read, and when each id was last made here: NTFS gives a name made again within seconds its old creation time. */
+  private last: DaemonSandbox[] = [];
+  private readonly made = new Map<string, number>();
 
   private readonly o: LightOptions;
 
@@ -419,16 +423,31 @@ export class LightFolders {
     return d && isLightId(id) ? path.join(d, id) : undefined;
   }
 
-  /** Every light folder on disk, as the portal sees sandboxes (kind "light": no branch, no editor, never git status). */
+  /** What is in agent-work ([] when none was made yet), or undefined when it cannot be told: the sandbox root is away, or a read failed. */
+  private read(d: string): fs.Dirent[] | undefined {
+    try {
+      return fs.readdirSync(d, { withFileTypes: true });
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'ENOENT' && fs.existsSync(path.dirname(d)) ? [] : undefined;
+    }
+  }
+
+  /**
+   * Every light folder on disk, as the portal sees sandboxes (kind "light": no branch, no editor, never git status). Folders
+   * that cannot be read are listed as they last were: one missing from the list is gone to the portal, and its worker moves.
+   */
   list(): DaemonSandbox[] {
     const d = this.dir();
     if (!d) return [];
-    let names: fs.Dirent[] = [];
-    try {
-      names = fs.readdirSync(d, { withFileTypes: true });
-    } catch {
-      /* no light folder was made yet */
-    }
+    const names = this.read(d);
+    if (names) this.last = this.ready(d, names);
+    return this.last
+      .filter((s) => !this.deleting.has(s.id))
+      .concat([...this.deleting.values()])
+      .sort((a, b) => Number(a.id.slice(5)) - Number(b.id.slice(5)));
+  }
+
+  private ready(d: string, names: fs.Dirent[]): DaemonSandbox[] {
     return names
       .filter((n) => n.isDirectory() && isLightId(n.name) && !this.deleting.has(n.name))
       .map((n) => {
@@ -436,14 +455,12 @@ export class LightFolders {
         let createdAt = new Date(0).toISOString();
         try {
           const st = fs.statSync(p);
-          createdAt = (st.birthtimeMs > 0 ? st.birthtime : st.mtime).toISOString();
+          createdAt = new Date(Math.max(st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs, this.made.get(n.name) ?? 0)).toISOString();
         } catch {
           /* listed a moment ago */
         }
-        return { id: n.name, kind: 'light' as const, branch: '', base: '', path: p, createdAt, status: 'ready' as const, unity: { state: 'stopped' as const } } as DaemonSandbox;
-      })
-      .concat([...this.deleting.values()])
-      .sort((a, b) => Number(a.id.slice(5)) - Number(b.id.slice(5)));
+        return { id: n.name, kind: 'light' as const, branch: '', base: '', path: p, createdAt, status: 'ready' as const, unity: { state: 'stopped' as const } };
+      });
   }
 
   has(id: string): boolean {
@@ -457,6 +474,7 @@ export class LightFolders {
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is still being deleted; nothing was made`);
     const had = fs.existsSync(p);
     fs.mkdirSync(p, { recursive: true });
+    if (!had) this.made.set(id, Math.floor(fs.statSync(p).mtimeMs));
     this.o.onChange?.();
     return had ? `Light folder ${id} at ${p} is there already; kept as it is.` : `Made light folder ${id} at ${p}.`;
   }
@@ -466,14 +484,14 @@ export class LightFolders {
    * says what): `force` deletes anyway, for a person's word only. `retire` (w10659): its worker still has open work and will
    * clone again in another folder, so `onlyHere` refuses too, and the answer names what it held. `busy` is asked again after
    * the checks, which take seconds: an agent started meanwhile keeps the folder, and so does any other program that runs in it
-   * (a dev server, a build an agent left). Then the folder is renamed before anything in it
-   * is deleted: a daemon that ends half-way leaves a trash folder (`emptyTrash`), never half a folder a worker resumes in, and
+   * (a dev server, a build an agent left). Then the folder is renamed before anything in it is deleted: a daemon that ends half-way leaves a trash folder (`emptyTrash`), never half a folder a worker resumes in, and
    * Windows refuses the rename while a program has the folder open.
    */
   async remove(id: string, o: { force?: boolean; retire?: boolean; busy?: () => number } = {}): Promise<string> {
     const p = this.pathOf(id);
+    if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);
+    if (p && !this.read(path.dirname(p))) throw new Error(`delete refused: the folder light folder ${id} is in could not be read; nothing was deleted`);
     if (!p || !fs.existsSync(p)) return `no light folder ${id}; nothing to delete`;
-    if (this.deleting.has(id)) return `light folder ${id} is being deleted already`;
     const unsaved = o.force ? [] : await unsavedWork(p, this.o.git);
     if (unsaved.length) throw new Error(`delete refused: light folder ${id} holds work its remotes lack (${unsaved.join('; ')}); nothing was deleted`);
     const only = o.retire ? await onlyHere(p, this.o.git) : [];
@@ -483,7 +501,7 @@ export class LightFolders {
     if (!places && o.retire) throw new Error(`delete refused: the programs running in light folder ${id} could not be read; nothing was deleted`);
     const pids = processesIn(p, places ?? []);
     if (pids.length) throw new Error(`delete refused: ${pids.length} program(s) run in light folder ${id} now (pid ${pids.slice(0, 5).join(', ')}); nothing was deleted`);
-    if (this.deleting.has(id)) return `light folder ${id} is being deleted already`;
+    if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);
     const live = o.busy?.() ?? 0;
     if (live) throw new Error(`delete refused: ${live} agent(s) run in light folder ${id} now; nothing was deleted`);
     const as = this.list().find((s) => s.id === id);
