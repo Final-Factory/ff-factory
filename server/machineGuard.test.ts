@@ -622,7 +622,7 @@ test("w5906, w7656: the daemon's own ports: an idle agent with a timed run holds
     d.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
-  const inner = d as unknown as { startGuard(): void; entries: Map<string, unknown>; wakes: Map<string, number>; timed?: { active(): string[] } };
+  const inner = d as unknown as { startGuard(): void; entries: Map<string, unknown>; wakes: Map<string, number>; timed?: { active(): string[]; daemonStops(): void } };
   const host = (id: string) => {
     const s = { info: { id, kind: 'worker', status: 'idle' }, live: true, stops: 0, stop: () => (s.stops++, setTimeout(() => (s.live = false), 50)) };
     inner.entries.set(id, { s, spec: { sandbox: id } });
@@ -632,7 +632,7 @@ test("w5906, w7656: the daemon's own ports: an idle agent with a timed run holds
   const checkIn = host('slot4');
   host('slot5');
   inner.wakes = new Map([['slot4', Date.parse('2026-11-26T05:30:00Z')]]);
-  inner.timed = { active: () => ['slot5'] };
+  inner.timed = { active: () => ['slot5'], daemonStops: () => undefined };
   inner.startGuard();
   const ports = (d.guard as unknown as { ports: MachineGuardPorts }).ports;
   assert.equal(ports.idleHold!('slot2'), undefined);
