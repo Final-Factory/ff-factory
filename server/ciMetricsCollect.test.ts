@@ -85,6 +85,7 @@ test('extractGreenReuseInfo reads key and hit from step name without log downloa
   const mark = (said: string) => extractGreenReuseInfo([{ name: step }, { name: `green_reuse.py said ${said}` }]);
   assert.deepEqual(mark('mode=quick mark=api'), { greenKey: 'aaaa1111aaaa1111', cacheHit: 1 });
   assert.equal(mark('mode=reuse mark=cache').cacheHit, 1);
+  assert.equal(mark('mode=quick mark=grouped').cacheHit, 1, 'a grouped repeat check (w10798)');
   assert.equal(mark('mode=full mark=none').cacheHit, null);
   assert.equal(mark('mode=${{ steps.reuse.outputs.mode }} mark=${{ steps.reuse.outputs.mark }}').cacheHit, null, 'a skipped step');
 });
@@ -108,6 +109,17 @@ test('classifyRunReason distinguishes pr-gate, recheck, main-batch, culprit, rel
     classifyRunReason({ workflow: 'ci.yml', event: 'pull_request', branch: 'w10240-x', commitMessage: "Merge branch 'main' into w10240-x" }, [], false),
     'pr-gate',
   );
+});
+
+test('classifyRunReason counts a grouped ff-recheck/* dispatch as recheck, and only that (w10798)', () => {
+  const reason = (event: string, branch: string, hasPriorGreen = false) =>
+    classifyRunReason({ workflow: 'ci.yml', event, branch, commitMessage: null }, [], hasPriorGreen);
+  assert.equal(reason('workflow_dispatch', 'ff-recheck/3201-3202-1'), 'recheck');
+  assert.equal(reason('workflow_dispatch', 'w10240-x'), 'other');
+  assert.equal(reason('workflow_dispatch', 'x/ff-recheck/1-2-3'), 'other');
+  assert.equal(reason('workflow_dispatch', 'main'), 'main-batch');
+  assert.equal(reason('pull_request', 'ff-recheck/3201-3202-1'), 'pr-gate');
+  assert.equal(reason('pull_request', 'ff-recheck/3201-3202-1', true), 'recheck');
 });
 
 test('CiMetricsCollector collects live runs, detects recheck via prior green_key, backfills by day, and prunes old rows', async () => {
