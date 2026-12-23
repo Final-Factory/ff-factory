@@ -9,6 +9,7 @@ import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, staleCacheEntries } from './cacheTrim.ts';
 import { removeTree, renameAway } from './renameAway.ts';
+import { lockVerdict } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink } from './fsLink.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
@@ -142,7 +143,8 @@ export interface CleanupItem {
    * An ffu slot target taken in a pass's first step (w6044): the slot's holder and take time when it was planned, so a worker
    * that took the slot since, or a cargo build started in it, keeps it right before the rename (ffuSlotBusyNow).
    */
-  ffuSlot?: { id: string; mark: string };
+  /** `strict` (w10337): judged by the last step's stricter rules (InstallLeftoverInput.floor). */
+  ffuSlot?: { id: string; mark: string; strict?: true };
 }
 
 export interface CleanupRun {
@@ -1506,6 +1508,11 @@ export async function planCleanup(opts: {
   repoCache?: RepoVerdictCache;
   /** w9564: skip `.ffclean-*` folders that failed with ENOTEMPTY while unchanged. */
   failedLeftovers?: FailedLeftoverCache;
+  /**
+   * w10337: judge a Unity project's lock by the running processes' command lines too, for its stale cache entries (never for
+   * the last-resort rule that takes the caches whole). `on` acts on a stale lock, `warn` says so and leaves it as before.
+   */
+  staleLock?: { mode: 'warn' | 'on'; cmds: () => Promise<string[] | undefined>; log: (line: string) => void };
 }): Promise<CleanupItem[]> {
   const now = opts.now ?? Date.now();
   const items = new Map<string, CleanupItem>();
@@ -1525,7 +1532,15 @@ export async function planCleanup(opts: {
       continue;
     }
     // An editor or a batchmode build has the project open while Temp/UnityLockfile exists: its caches are not ours.
-    if (rule.unityIdle && fs.existsSync(path.join(path.dirname(rule.dir), 'Temp', 'UnityLockfile'))) continue;
+    if (rule.unityIdle && fs.existsSync(path.join(path.dirname(rule.dir), 'Temp', 'UnityLockfile'))) {
+      if (!opts.staleLock || !(rule.staleCacheEntries || rule.idleJitEntries)) continue;
+      const v = await lockVerdict(path.dirname(rule.dir), await opts.staleLock.cmds().catch(() => undefined), now);
+      if (v && !v.stale) continue;
+      if (v && opts.staleLock.mode === 'warn') {
+        opts.staleLock.log(`clean-up: ${path.dirname(rule.dir)}'s Unity lock looks stale (${v.why}); its stale caches stay under "warn" (w10337)`);
+        continue;
+      }
+    }
     if (rule.staleCacheEntries || rule.idleJitEntries) {
       // Not while a build or an editor wrote its caches in the last olderThanHours (one between two of its passes).
       if (await anyTouchedSince(LIBRARY_CACHES.map((c) => path.join(rule.dir, c)), now - rule.olderThanHours * 3_600_000)) continue;
@@ -1657,7 +1672,7 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeft
 }
 
 type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
-/** An item inside a slot that is usually busy: the check before the size walk is too old by the rename, so it is asked again (w10356). */
+/** An item inside a slot that is usually busy: the check before the size walk is too old by the rename, so it is asked again (w10356), as a slot's whole target is (w10337). */
 const NESTED_RULE = 'ffu-slot-nested-target';
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
 
@@ -1671,7 +1686,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
   }
   const bytes = await sizeOf(it.path);
   const nested = it.rule === NESTED_RULE;
-  const busy = nested ? await askAgain(it, busyNow) : undefined;
+  const busy = nested || it.ffuSlot ? await askAgain(it, busyNow) : undefined;
   if (busy) {
     out.failed.push({ path: it.path, why: `kept: ${busy}` });
     return false;
@@ -2020,6 +2035,8 @@ export function cutOffEntry(m: PassMarker, now: number): Record<string, unknown>
 const GB = 1024 ** 3;
 /** While below the soft threshold, a pass at most this often (a pass that cannot help should not hammer the disk). */
 export const LOW_PASS_MINUTES = 15;
+/** w10337: after a pass ends, a refusal starts no other for this long. */
+export const ROOM_PASS_GAP_MINUTES = 5;
 
 /**
  * The soft threshold a volume is judged by (w1918): the setting, but at most a quarter of the volume's size and never below the
@@ -2033,6 +2050,19 @@ export function softFreeBytes(softFreeGB: number, totalBytes: number | undefined
   const set = softFreeGB * GB;
   if (!totalBytes || totalBytes <= 0) return set;
   return Math.min(set, Math.max(CLEANUP_SOFT_GB_DEFAULT * GB, Math.floor(totalBytes / 4)));
+}
+/** w10337: a small drive's FFU line stays this far above the floor, however little a quarter of the drive is. */
+export const ROOM_LINE_MARGIN_GB = 5;
+/** w10337: between the soft threshold and the FFU line, a pass that freed less than this is repeated only this often. */
+export const ROOM_PASS_WORTH_BYTES = GB;
+export const ROOM_IDLE_PASS_MINUTES = 60;
+/** The free space under which a pass runs early and by the low rules: the soft threshold, or the FFU line above it (w10337). */
+export function passLineBytes(s: { softFreeGB: number; room?: { lineGB: number; floorGB: number } }, totalBytes: number | undefined): number {
+  const soft = softFreeBytes(s.softFreeGB, totalBytes);
+  if (!s.room) return soft;
+  const line = s.room.lineGB * GB;
+  const fit = totalBytes && totalBytes > 0 ? Math.min(line, Math.max((s.room.floorGB + ROOM_LINE_MARGIN_GB) * GB, Math.floor(totalBytes / 4))) : line;
+  return Math.max(soft, fit);
 }
 /**
  * The free space below which a timed run no longer defers a clean-up pass (w3700): the pool's disk_warn_gb, where the host
@@ -2052,6 +2082,11 @@ export interface CleanupSettings {
   everyMinutes: number;
   /** Below this much free space on any watched volume: a pass every LOW_PASS_MINUTES, and the 'low' rules. */
   softFreeGB: number;
+  /**
+   * w10337: a computer with ffu slots starts low passes under `lineGB` already, so placement never refuses FFU work (under
+   * `floorGB`) for what they hold. Only passes go by it: people, the disk meter and other steps are told of the soft threshold alone.
+   */
+  room?: { lineGB: number; floorGB: number };
   /**
    * Below this much free space a pass is critical (its 'critical' rules count: a live Unity cache, the last resort), as a
    * 'critical' trigger is. Absent: only that trigger (the portal's host, hostHealth.ts criticalFreeGB).
@@ -2187,6 +2222,8 @@ export function beforeOrInFirstStep(name: string): boolean {
 /** When to run a pass, and what to say about it. Shared by the host guard and the machine daemons. */
 export class CleanupRunner {
   private lastPassAt = 0;
+  /** When the last pass ended (w10337, forRoom). */
+  private lastEndAt = -Infinity;
   /** The stale-output rules' last turn: their first comes a full interval after start, never right at a deploy. */
   private lastStaleAt: number;
   private noticeAt = 0;
@@ -2294,6 +2331,9 @@ export class CleanupRunner {
     const since = (this.now() - this.lastPassAt) / 60_000;
     const soft = softFreeBytes(s.softFreeGB, totalBytes);
     if (freeBytes !== undefined && (freeBytes < soft || this.projectedLow(freeBytes, soft)) && since >= LOW_PASS_MINUTES) return 'low-space';
+    // w10337: under the FFU line alone, a pass that freed little is not repeated every 15 min while the floor itself holds.
+    const idle = this.last !== undefined && (this.last.freedBytes ?? 0) < ROOM_PASS_WORTH_BYTES && !(s.room && freeBytes !== undefined && freeBytes < s.room.floorGB * GB);
+    if (freeBytes !== undefined && freeBytes < passLineBytes(s, totalBytes) && since >= (idle ? ROOM_IDLE_PASS_MINUTES : LOW_PASS_MINUTES)) return 'low-space';
     if (s.everyMinutes > 0 && since >= s.everyMinutes) return 'hourly';
     return undefined;
   }
@@ -2302,6 +2342,27 @@ export class CleanupRunner {
   /** A pass is running now (w6290: the busy ffu slots' re-check waits for it). */
   get inPass() {
     return this.running;
+  }
+
+  /**
+   * w10337: FFU work was refused here for disk space: a low-space pass now rather than at the next tick that finds one due. Beside
+   * a pass in flight only the first step may run (midPassLow's rules), a pass that ended minutes ago is not repeated, and a
+   * timed run holds this one as it holds a tick's. Answers what it did, for the log.
+   */
+  async forRoom(): Promise<'ran' | 'running' | 'recent' | 'held'> {
+    if (this.running) {
+      await this.midPassLow();
+      return 'running';
+    }
+    if (this.now() - this.lastEndAt < ROOM_PASS_GAP_MINUTES * 60_000) return 'recent';
+    if (this.d.hold?.()) {
+      const floor = this.d.holdFloorGB?.();
+      const v = await this.volumes();
+      if (!(floor !== undefined && v.free !== undefined && v.free < floor * GB)) return 'held';
+      if (this.running) return 'running';
+    }
+    await this.run('low-space');
+    return 'ran';
   }
 
   async tick(): Promise<CleanupSummary | undefined> {
@@ -2349,7 +2410,7 @@ export class CleanupRunner {
       const before = first.free;
       const resume = !dryRun ? this.resumeFrom : undefined;
       if (!dryRun) this.resumeFrom = undefined;
-      const low = trigger === 'critical' || trigger === 'asked' || trigger === 'low-space' || !!resume?.low || (before !== undefined && before < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? first.total : undefined));
+      const low = trigger === 'critical' || trigger === 'asked' || trigger === 'low-space' || !!resume?.low || (before !== undefined && before < passLineBytes(s, this.d.fitSoftToVolume ? first.total : undefined));
       if (!dryRun) this.runningLow = low;
       // w8603: a low pass's own first step counts as the last first step: the first alone beside it comes LOW_PASS_MINUTES on.
       if (!dryRun && low) this.aloneAt = this.now();
@@ -2471,7 +2532,10 @@ export class CleanupRunner {
       this.d.done(summary, notice);
       return summary;
     } finally {
-      if (!opts.dryRun) this.d.marker?.clear();
+      if (!opts.dryRun) {
+        this.d.marker?.clear();
+        this.lastEndAt = this.now();
+      }
       this.running = false;
       this.runningLow = false;
       this.lowDecided = false;
@@ -2488,7 +2552,7 @@ export class CleanupRunner {
     if (this.now() - this.aloneAt < LOW_PASS_MINUTES * 60_000) return;
     const v = await this.volumes();
     const s = this.d.settings();
-    if (v.free === undefined || v.free >= softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? v.total : undefined)) return;
+    if (v.free === undefined || v.free >= passLineBytes(s, this.d.fitSoftToVolume ? v.total : undefined)) return;
     const floor = this.d.holdFloorGB?.();
     if (this.d.hold?.() && !(floor !== undefined && v.free < floor * GB)) return;
     // w8507: below the critical line the step alone is critical too, so it may still take a runner's whole job folder.

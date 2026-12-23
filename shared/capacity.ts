@@ -498,6 +498,9 @@ export function saysNoFfuBuild(...texts: (string | undefined)[]): boolean {
 /** The free space (GB) a drive needs before a new FFU worker is placed there: a cold build on top of the pool's warn line (w3396, w10073). */
 export const cargoFloorGB = (warnGB?: number): number => (warnGB !== undefined ? Math.max(CARGO_MIN_FREE_GB, warnGB + 14) : CARGO_MIN_FREE_GB);
 
+/** Whether a computer was ruled out by cargoShortOf, that is for disk space alone (w10337): unfitWhy puts the computer's id before it. */
+export const isCargoShortWhy = (why: string): boolean => /\bits sandbox drive has [\d.]+ GB free, under the \d+ GB a new FFU \(cargo\) worker needs\b/.test(why);
+
 /** The cargoShort reason for a drive with `freeBytes` free (w3396/w10073), or undefined when it has room. */
 export function cargoShortOf(freeBytes: number | undefined, warnGB?: number): string | undefined {
   if (freeBytes === undefined) return undefined;
