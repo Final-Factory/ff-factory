@@ -1224,9 +1224,7 @@ export class Agents {
         const h = sessions.sessions.get(id);
         return h ? this.keepIdle(h, true, !!h.info.machineId && machines.canSaveWork(h.info.machineId)) : 'gone';
       },
-      // w6428: within a page's read (pageRead) the queued ids once: each ask copied the whole send queue, once per released
-      // worker in claims and again in waiting (live 2026-11-27 18:04Z: place{free 62ms x39 claims 49ms x6}).
-      queued: (id) => (this.pageMemo ? (this.pageMemo.queued ??= new Set(sessions.queued().map((q) => q.id))).has(id) : sessions.queued().some((q) => q.id === id)),
+      queued: (id) => sessions.hasQueued(id),
       stopLive: (id, why) => {
         const h = sessions.sessions.get(id);
         if (!h) return;
@@ -1334,6 +1332,8 @@ export class Agents {
       spendHoldAsk: (workId) => this.spendHoldAskIfInForce(workId),
       autoDispatch: this.autoDispatch,
       autoAssessAndRun: (w, trigger) => this.assessAndRunAutoDispatch(w, trigger),
+      autoAssess: (w, trigger) => this.assessAutoDispatch(w, trigger),
+      autoAssessOnce: (fn) => this.assessOnce(fn),
       cfg,
       store,
       sessions,
@@ -1718,7 +1718,7 @@ export class Agents {
     // w8417: a night runs under its process (its daemon's stats, machine/longRunHold.ts); stopping the process ends it.
     const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
     if (night) return `${night} runs under its process (w8417)`;
-    if (this.sessions.queued().some((q) => q.id === i.id)) return 'a message to it is queued';
+    if (this.sessions.hasQueued(i.id)) return 'a message to it is queued';
     const git = i.machineId && i.machineSandbox ? this.store.machines.get(i.machineId)?.sandboxes?.find((x) => x.id === i.machineSandbox)?.git : undefined;
     if (git && git.dirty > 0 && !ignoreDirty) return `its sandbox has ${git.dirty} uncommitted change(s)`;
     return undefined;
@@ -6236,7 +6236,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w6782 (review w6777, N3): a message already waiting for it (a gate's resume held for room, say) wakes it; one sent now
     // would queue behind it and be delivered as a second turn. Tried again on a later pass while the lost check-in stands.
     // A parked one too (review w6783, nit 1): a wake sent behind it is parked with it, and both go when its pool clears.
-    if (this.sessions.queued().some((q) => q.id === info.id) || this.sessions.parked(info.id).length) return undefined;
+    if (this.sessions.hasQueued(info.id) || this.sessions.parked(info.id).length) return undefined;
     // Keyed by the worker, not the request (review w6775, B1): a worker on two open requests holds the same lost check-in on
     // each, and is woken once for both. In memory only: a portal restart while a send is held could send it once more.
     const key = `${info.id}@${l.due}`;
@@ -8703,7 +8703,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * w6428: within pageRead (a read that changes nothing), the send queue's ids and each worker's requests (workIdsOf, by
    * session id and title, at the ledger's workRev), read once: the page's placement asked both per released worker twice.
    */
-  private pageMemo?: { queued?: Set<string>; work: Map<string, { rev: number; title: string | undefined; ids: string[] }> };
+  private pageMemo?: { work: Map<string, { rev: number; title: string | undefined; ids: string[] }> };
 
   /** w6428: pageMemo's requests by worker, and the ledger's holdsIndex, kept across page builds at one Store.workRev. */
   private pageKept?: { rev: number; work: Map<string, { rev: number; title: string | undefined; ids: string[] }>; holds?: { rev: number } & ReturnType<typeof holdsIndex> };
@@ -13444,6 +13444,36 @@ ${w.repo ?? ''}
    * falls back to waking the dispatcher model on any refusal or error.
    */
   async assessAndRunAutoDispatch(w: WorkItem, trigger: AutoDispatchTrigger): Promise<'handled' | 'wake_model'> {
+    const res = this.assessAutoDispatch(w, trigger);
+    return typeof res === 'function' ? res() : res;
+  }
+
+  /**
+   * w10772: runs `fn`, synchronous code that assesses requests and changes nothing placement reads, with the computers, the
+   * claims, the room and the holds' facts worked out once for all of them. A start, a queue or any other change comes after it
+   * (assessAutoDispatch answers it as a function to call), and nothing is kept past `fn`: no other code runs while it is under
+   * way, so a result never outlives a worker's start or stop, or a change of a slot, a hold or a machine.
+   */
+  assessOnce<T>(fn: () => T): T {
+    if (this.assessPass) return fn();
+    this.assessPass = { why: new Map() };
+    try {
+      return this.machines.withLiveCounts(() => this.withPlacesOnce(() => this.placeAgain.withClaimsMemo(fn)));
+    } finally {
+      this.assessPass = undefined;
+    }
+  }
+  private assessPass?: HoldMemo;
+
+  /**
+   * The synchronous half of assessAndRunAutoDispatch: what to do with the request, changing nothing. 'handled' or 'wake_model'
+   * when there is nothing to do, else the start or the queueing as a function, called outside assessOnce.
+   */
+  assessAutoDispatch(w: WorkItem, trigger: AutoDispatchTrigger): 'handled' | 'wake_model' | (() => Promise<'handled' | 'wake_model'>) {
+    return this.assessOnce(() => this.assessAutoDispatchNow(w, trigger, this.assessPass!));
+  }
+
+  private assessAutoDispatchNow(w: WorkItem, trigger: AutoDispatchTrigger, memo: HoldMemo): 'handled' | 'wake_model' | (() => Promise<'handled' | 'wake_model'>) {
     const mode = autoDispatchMode(this.cfg.orchestrator.autoDispatch);
     if (mode === 'off') return 'wake_model';
     const fresh = this.store.work.get(w.id) ?? w;
@@ -13478,63 +13508,64 @@ ${w.repo ?? ''}
 
     const plan: AutoDispatchPlan = earlyDefer
       ? { decision: 'defer_to_model', reason: earlyDefer }
-      : this.machines.withLiveCounts(() =>
-          this.withPlacesOnce(() =>
-            this.placeAgain.withClaimsMemo(() => {
-              const facts = this.roomFacts();
-              const fitting = roomForWork(facts, fresh, pinIds);
-              for (const u of fitting.unfit) this.machines.diskRefused(fresh.id, u.id, u.why);
-              const workflows = changesWorkflows(`${fresh.title}\n${fresh.brief}\n${fresh.repo ?? ''}\n`);
-              const first: FirstKind | false = needsLive(fresh, prompt) ? 'live' : needsBuild(fresh, prompt) ? 'build' : timedKind(needsTimed(fresh, prompt));
-              const timed = timedKind(needsTimed(fresh, prompt));
+      : (() => {
+        const facts = (memo.facts ??= this.roomFacts());
+        const fitting = roomForWork(facts, fresh, pinIds);
+        for (const u of fitting.unfit) this.machines.diskRefused(fresh.id, u.id, u.why);
+        const workflows = changesWorkflows(`${fresh.title}\n${fresh.brief}\n${fresh.repo ?? ''}\n`);
+        const first: FirstKind | false = needsLive(fresh, prompt) ? 'live' : needsBuild(fresh, prompt) ? 'build' : timedKind(needsTimed(fresh, prompt));
+        const timed = timedKind(needsTimed(fresh, prompt));
 
-              const fittingMachines: { id: string; sandbox?: string }[] = [];
-              const unfitReasons: string[] = fitting.unfit.map((u) => `${u.id}: ${u.why}`);
-              if (fitting.short) unfitReasons.push(fitting.short);
+        const fittingMachines: { id: string; sandbox?: string }[] = [];
+        const unfitReasons: string[] = fitting.unfit.map((u) => `${u.id}: ${u.why}`);
+        if (fitting.short) unfitReasons.push(fitting.short);
 
-              for (const id of fitting.ids) {
-                if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt)) continue;
-                if (this.awayProblem(id, fresh)) continue;
-                if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
-                if (isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.diskCleanup && (() => { const dr = this.machines.diskRoom(id); return cargoShortOf(dr?.freeBytes, dr?.warnGB); })()) continue;
-                if (this.reservedProblem(id, fresh)) continue;
-                if (this.timedPinProblem(id, timed)) continue;
-                if (pinRefusal(fresh.id, pin, id)) continue;
-                if (this.timedOrderProblem(id, fresh, prompt)) continue;
-                if (this.legHoldProblem(id, fresh, kind === 'game' ? 'sandbox' : 'seat')) continue;
-                if (kind === 'game') {
-                  if (this.pairHoldProblem(id, fresh)) continue;
-                  if (this.timedHoldProblem(id, fresh, !!fresh.timedLeg || !!timed)) continue;
-                  const sb = pickFreeGameSandbox(gameSandboxes(this.store.machines.get(id)?.sandboxes), (x) => this.free(x, id));
-                  if (!sb) continue;
-                  fittingMachines.push({ id, sandbox: `${id}/${sb.id}` });
-                } else {
-                  if (!this.machines.offersLight(id)) continue;
-                  fittingMachines.push({ id });
-                }
-              }
+        for (const id of fitting.ids) {
+          if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt)) continue;
+          if (this.awayProblem(id, fresh)) continue;
+          if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
+          if (isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.diskCleanup && (() => { const dr = this.machines.diskRoom(id); return cargoShortOf(dr?.freeBytes, dr?.warnGB); })()) continue;
+          if (this.reservedProblem(id, fresh)) continue;
+          if (this.timedPinProblem(id, timed)) continue;
+          if (pinRefusal(fresh.id, pin, id)) continue;
+          if (this.timedOrderProblem(id, fresh, prompt)) continue;
+          if (this.legHoldProblem(id, fresh, kind === 'game' ? 'sandbox' : 'seat', memo)) continue;
+          if (kind === 'game') {
+            if (this.pairHoldProblem(id, fresh, memo)) continue;
+            if (this.timedHoldProblem(id, fresh, !!fresh.timedLeg || !!timed, memo)) continue;
+            const sb = pickFreeGameSandbox(gameSandboxes(this.store.machines.get(id)?.sandboxes), (x) => this.free(x, id));
+            if (!sb) continue;
+            fittingMachines.push({ id, sandbox: `${id}/${sb.id}` });
+          } else {
+            if (!this.machines.offersLight(id)) continue;
+            fittingMachines.push({ id });
+          }
+        }
 
-              const ctx: AutoDispatchAssessContext = {
-                ...earlyCtx,
-                fittingMachines,
-                pickBest: (ids) => {
-                  const allowed = new Set(ids.map((x) => placeId(x)));
-                  const places = (workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places()).filter((p) => allowed.has(placeId(p.id)));
-                  const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.pair), kind, workflows, first);
-                  return p ? { id: p.pick.id, why: p.why } : undefined;
-                },
-                unfitSummary: unfitReasons.slice(0, 4).join('; '),
-              };
-              return assessWork(fresh, trigger, ctx);
-            }),
-          ),
-        );
+        const ctx: AutoDispatchAssessContext = {
+          ...earlyCtx,
+          fittingMachines,
+          pickBest: (ids) => {
+            const allowed = new Set(ids.map((x) => placeId(x)));
+            const places = (workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places()).filter((p) => allowed.has(placeId(p.id)));
+            const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.pair), kind, workflows, first);
+            return p ? { id: p.pick.id, why: p.why } : undefined;
+          },
+          unfitSummary: unfitReasons.slice(0, 4).join('; '),
+        };
+        return assessWork(fresh, trigger, ctx);
+        })();
     this.autoDispatch.recordWorkPlan(fresh.id, trigger, plan, mode);
     if (mode !== 'live') return 'wake_model';
 
     if (plan.decision === 'defer_to_model') return 'wake_model';
     if (plan.decision === 'noop_stay_queued') return 'handled';
 
+    return () => this.runAutoDispatchPlan(fresh, plan, prompt);
+  }
+
+  /** Carries out what assessAutoDispatch planned: the start or the queueing. */
+  private async runAutoDispatchPlan(fresh: WorkItem, plan: Extract<AutoDispatchPlan, { decision: 'start' | 'queue' }>, prompt: string): Promise<'handled' | 'wake_model'> {
     if (plan.decision === 'start') {
       try {
         const res = await this.runStartAgent(
