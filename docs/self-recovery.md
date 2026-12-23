@@ -1877,7 +1877,7 @@ a miss); the manifest, `Hashes` and `AotSettings_*.hash` stay. `BuildCache`: who
 the Scriptable Build Pipeline's own prune unit (a single file removed failed a build, w1211): every folder the newest build wrote
 (within an hour of the newest write) stays, then the newest up to `buildCacheGB` 2 (one commit's build writes 0.4 GB), the rest
 goes. Never: `BurstCache/JIT` by the trim (no write-time sign of which entries the editor still uses; `ff-leftovers` alone judges it by access time, below), `PlayerDataCache`, `EntitySceneBundles`
-(w1576 dropped those whole after 24 h: no longer, a build trusts them whole and a cold one is the 534 s above), `Artifacts`,
+(w1576 dropped those whole after 24 h: no longer; its superseded archives have a rule of their own since w10378, under Backstop), `Artifacts`,
 `Bee`, `ScriptAssemblies`, `PackageCache`. A dry run on lothdesktop the same day: slot2 3.2 GB stale (0.9 GB of Burst player
 builds, 10 of 12, and 2.3 GB of BuildCache), slot4 0.09 GB, the other four nothing. Gives up after 10 min. **When**:
 `SandboxPool.trimReleased`
@@ -1915,6 +1915,13 @@ Windows, a noatime mount) it takes nothing. Before it only `ff-leftovers` reache
 Linux `.so` files through every pass (2026-12-12). `ff-leftovers` keeps a sandbox's cache entries only while the project is held
 open (cleanupFolders.ts `projectHolder`): a Unity editor, batchmode build or editor helper naming the sandbox, or a process
 working inside it. A command line that only names the path, such as a script run from the checkout or a `du`, does not keep them.
+**Scene archives of earlier builds**, `sandbox-lib-scene-archives` (w10378, cacheTrim.ts `supersededArchives`): only in a low
+pass, under the same conditions, the hash-named files in `Library/EntitySceneBundles/ContentArchives` that the sandbox's last
+player build does not name in its own `archive_dependencies.txt`. They go last in the pass, oldest first over all sandboxes, and
+each is checked again right before it goes: free space still short, no editor or build, still not named. No readable record, or
+one that names an archive that is not there: nothing goes. The portal's `machines.cleanup.staleOutput.sceneArchives` decides:
+`warn` (the default) measures them and logs them as planned (`portal_logs` cleanup), `on` removes them, `off` does not look.
+Why this is safe, with the builds that measured it: `docs/sandbox-disk.md`, "Scene archives".
 **Last resort**, `sandbox-lib-cache-last-resort`: only while free space is below the critical line (the pool's
 `disk_critical_gb`, `CleanupSettings.criticalFreeGB`, or a `critical` trigger; an asked or low-space pass is not enough), the two
 caches whole of the one idle sandbox whose project was opened longest ago, costing its next build the cold numbers above. Before

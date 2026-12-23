@@ -7,7 +7,7 @@ import type { CleanupPolicy } from './config.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from '../shared/types.ts';
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
-import { idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, staleCacheEntries } from './cacheTrim.ts';
+import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
 import { removeTree, renameAway } from './renameAway.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink } from './fsLink.ts';
@@ -50,6 +50,8 @@ export interface CleanupEnv {
   sandboxRoots?: string[];
   /** Folders of sandboxes whose Unity Library caches (BuildCache, BurstCache) are capped and aged out (w898). */
   cacheRoots?: string[];
+  /** What a low pass does with those sandboxes' superseded scene archives (staleOutput.ts sceneArchives, w10378); absent: warn. */
+  sceneArchives?: 'off' | 'warn' | 'on';
   /** The game's data roots a worker install gives its editors and players (FF_GAME_DATA_DIR, w5306): their playtest sessions age out. */
   gameDataRoots?: string[];
 }
@@ -102,6 +104,10 @@ export interface CleanupRule {
    * w9081), as one item for the JIT folder with the idle files as its members (one log line, with the bytes freed).
    */
   idleJitEntries?: boolean;
+  /** `dir` is a Unity project's Library: packed scene archives its last player build does not name go (cacheTrim.ts supersededArchives, w10378). */
+  supersededArchives?: boolean;
+  /** Warn-first: what the rule picks is measured and logged as planned, never removed. */
+  warnOnly?: boolean;
   /** Of all the folders `dir` expands to, only the one whose project was opened longest ago (staleUnityLibraries' measure). */
   idlestOnly?: boolean;
 }
@@ -141,6 +147,10 @@ export interface CleanupItem {
    * that took the slot since, or a cargo build started in it, keeps it right before the rename (ffuSlotBusyNow).
    */
   ffuSlot?: { id: string; mark: string };
+  /** Of a warn-first rule (w10378): said as planned, never removed. */
+  warnOnly?: boolean;
+  /** A superseded scene archive's write time: they go last, oldest first, whichever sandbox they are in. */
+  archiveAt?: number;
 }
 
 export interface CleanupRun {
@@ -349,6 +359,9 @@ export function cleanupRules(env: CleanupEnv, policy: CleanupPolicy): CleanupRul
     // w9081: the editor's Burst JIT libraries (BurstCache/JIT) nobody loaded for 14 days. Before this only `ff-leftovers` took
     // them; biscuit's slot1 kept 20.7 GB of 14-28-day-idle Linux .so files through every hourly and low pass (2026-12-12).
     rules.push({ ...common, id: 'sandbox-lib-jit-idle', idleJitEntries: true, what: "a sandbox's Burst JIT libraries nobody loaded for days" });
+    // w10378: scene archives of earlier player builds (120-165 MB each; biscuit's slot1 held 19.1 GB). Only while space is low.
+    const archives = env.sceneArchives ?? 'warn';
+    if (archives !== 'off') rules.push({ ...common, id: 'sandbox-lib-scene-archives', supersededArchives: true, when: 'low', ...(archives === 'warn' ? { warnOnly: true } : {}), what: "a sandbox's scene archive of an earlier player build" });
     rules.push({ ...common, id: 'sandbox-lib-cache-last-resort', names: [...LIBRARY_CACHES], when: 'critical', idlestOnly: true, what: "the Unity build caches of the sandbox opened longest ago (the disk is critically low; rebuilt on demand)" });
   }
   rules.push({ id: 'worker-archives', dir: j(env.home, 'ff-worker'), names: ['*.tar', '*.tgz', '*.tar.gz', '*.zip', '*.bundle'], olderThanHours: policy.buildsOlderThanDays * D, what: 'a build or bundle archive' });
@@ -1524,6 +1537,19 @@ export async function planCleanup(opts: {
     }
     // An editor or a batchmode build has the project open while Temp/UnityLockfile exists: its caches are not ours.
     if (rule.unityIdle && fs.existsSync(path.join(path.dirname(rule.dir), 'Temp', 'UnityLockfile'))) continue;
+    if (rule.supersededArchives) {
+      const archives = path.join(rule.dir, SCENE_ARCHIVES);
+      if (await anyTouchedSince([...LIBRARY_CACHES.map((c) => path.join(rule.dir, c)), archives], now - rule.olderThanHours * 3_600_000)) continue;
+      for (const e of await supersededArchives(path.dirname(rule.dir))) {
+        if (!items.has(e.path) && !neverDelete(e.path, guard)) items.set(e.path, { path: e.path, rule: rule.id, why: `${rule.what}: ${e.why}`, base: dir, archiveAt: e.at, ...(rule.warnOnly ? { warnOnly: true } : {}) });
+      }
+      // What a removal cut off by a restart left behind.
+      for (const n of await fs.promises.readdir(archives).catch(() => [] as string[])) {
+        const p = path.join(archives, n);
+        if (LEFTOVER.test(n) && !neverDelete(p, guard)) items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', base: dir });
+      }
+      continue;
+    }
     if (rule.staleCacheEntries || rule.idleJitEntries) {
       // Not while a build or an editor wrote its caches in the last olderThanHours (one between two of its passes).
       if (await anyTouchedSince(LIBRARY_CACHES.map((c) => path.join(rule.dir, c)), now - rule.olderThanHours * 3_600_000)) continue;
@@ -1589,7 +1615,21 @@ export async function planCleanup(opts: {
   }
   opts.repoCache?.save(now);
   opts.failedLeftovers?.save(now);
-  return [...items.values()];
+  const all = [...items.values()];
+  return [...all.filter((i) => i.archiveAt === undefined), ...all.filter((i) => i.archiveAt !== undefined).sort((a, b) => a.archiveAt! - b.archiveAt!)];
+}
+
+/**
+ * runCleanup's re-check for superseded scene archives (w10378), right before each one goes: kept once `short` says free space is
+ * back, or when an editor, a build or a new build record needs it since the plan. Unreadable free space keeps it.
+ */
+export function sceneArchiveBusyNow(short: () => Promise<boolean | undefined>): (it: CleanupItem) => Promise<string | undefined> {
+  return async (it) => {
+    if (it.archiveAt === undefined) return undefined;
+    const s = await short();
+    if (s !== true) return s === false ? 'free space is no longer short' : 'free space could not be read';
+    return archiveHeld(it.path);
+  };
 }
 
 /**
@@ -2573,7 +2613,7 @@ export function describeCleanup(s: CleanupSummary): string {
   if (s.cutOff) return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}, cut off by a restart): ${s.text ?? 'the pass was cut off before it ended (w5795).'} Removed before then: ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}.`;
   const free = s.freeBytes === undefined ? '' : `, ${gb(s.freeBytes)} free on disk${volumeOf(s)}${s.belowSoft ? ` (below the soft ${s.softFreeGB} GB)` : ''}`;
   const temp = s.temp?.length ? ` Temp, apart from the disk: ${s.temp.map((t) => `${t.path} ${t.freeBytes === undefined ? '?' : gb(t.freeBytes)} free of ${t.totalBytes === undefined ? '?' : gb(t.totalBytes)} (${t.ram ? 'RAM, tmpfs' : 'a disk volume of its own'})`).join(', ')}.` : '';
-  const planned = s.planned?.length ? ` ${s.dryRun ? 'Would remove' : 'Stale output in dry-run mode, would remove'} ${s.planned.length} item(s), ${gb(s.plannedBytes ?? 0)}.` : '';
+  const planned = s.planned?.length ? ` ${s.dryRun ? 'Would remove' : 'Warn-first or dry-run rules, would remove'} ${s.planned.length} item(s), ${gb(s.plannedBytes ?? 0)}.` : '';
   const listed = s.listed?.length ? ` ${s.listed.length} stale-looking item(s) it kept for a person: not attributable to a request, or outside the worker install folder.` : '';
   const held = s.held?.length ? ` Rebuildable caches it kept in worker folders: ${s.held.length} place(s), ${gb(s.held.reduce((n, h) => n + h.bytes, 0))}, each with the check that kept it.` : '';
   const alone = s.ffuFirstAlone ? `, the released ffu slots' first step alone beside a ${s.duringLow ? 'low pass' : 'pass that is not low'}` : '';
@@ -2608,7 +2648,7 @@ export function describeCleanupItems(s: CleanupSummary, removed: { path: string;
   const line = (x: { path: string; bytes: number; why?: string; rule?: string }) => `- ${x.path}  ${gb(x.bytes)}  (${x.why ?? x.rule})`;
   const parts = [describeCleanup(s)];
   if (!s.dryRun && removed.length) parts.push(`Removed (biggest first):`, ...removed.map(line));
-  if (s.planned?.length) parts.push(`${s.dryRun ? 'Would remove' : 'Would remove (dry-run mode)'} (biggest first):`, ...s.planned.map(line));
+  if (s.planned?.length) parts.push(`${s.dryRun ? 'Would remove' : 'Would remove (warn-first or dry-run rules)'} (biggest first):`, ...s.planned.map(line));
   if (s.listed?.length) parts.push('Kept, for a person (not attributable to a request, or outside the worker install folder; look at these):', ...s.listed.map((x) => `- ${x.path}  ${gb(x.bytes)}  (${x.why})`));
   if (s.held?.length) parts.push('Kept, rebuildable caches in worker folders (with the check that kept them, w1813):', ...s.held.map((x) => `- ${x.path}  ${gb(x.bytes)}  (${x.why})`));
   return parts.join('\n');

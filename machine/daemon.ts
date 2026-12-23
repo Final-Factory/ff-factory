@@ -128,7 +128,7 @@ import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageR
 import { onInstallDrive } from '../server/rootFence.ts';
 import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
-import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
+import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sceneArchiveBusyNow, sessionTempDir, sessionTempEnv, softFreeBytes, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
 import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuSlotBusyNow, ffuSlotLowModeLine, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
@@ -2664,7 +2664,7 @@ export class Daemon {
         // w5281: old runs in the shared determinism audit folder (<root>/cache/determinism-audit) age out.
         // w5306: playtest sessions in the worker's game data root (<root>/gamedata/PlaytestSessions) age out as in the old folder.
         // w5557: and in each sandbox's own (<root>/gamedata/sandboxes/<id>/PlaytestSessions).
-        const rules = rulesOnInstallDrive(cleanupRules({ ...env, mediumTemp: this.mediumFolders().tempRoot, sandboxRoots: root && settings.mode === 'off' ? [root] : [], cacheRoots: root ? [root] : [], gameDataRoots: this.cfg.root ? [workerGameDataDir(this.cfg.root), ...sandboxGameDataDirs(workerGameDataDir(this.cfg.root))] : [] }, DEFAULT_CLEANUP), roots, HOME);
+        const rules = rulesOnInstallDrive(cleanupRules({ ...env, mediumTemp: this.mediumFolders().tempRoot, sandboxRoots: root && settings.mode === 'off' ? [root] : [], cacheRoots: root ? [root] : [], sceneArchives: settings.sceneArchives === 'on' && settings.mode !== 'on' ? 'warn' : settings.sceneArchives, gameDataRoots: this.cfg.root ? [workerGameDataDir(this.cfg.root), ...sandboxGameDataDirs(workerGameDataDir(this.cfg.root))] : [] }, DEFAULT_CLEANUP), roots, HOME);
         // w5281: the shared uv cache (<root>/cache/uv) gets `uv cache prune`, daily (hourly while space is low), in the background.
         if (!opts.dryRun) void this.uvPruner?.maybe(low);
         if (!opts.dryRun) void this.mediumUvPruner?.maybe(low);
@@ -2818,7 +2818,12 @@ export class Daemon {
 
   /** Asked right before each removal (runnerBusyNow, ffuSlotBusyNow): a runner's job or a slot taken since the plan keeps it. */
   private cleanupBusyNow() {
-    return anyBusyNow(runnerBusyNow(() => this.procs()), runnerTargetLinksNow(this.cfg.root), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard()));
+    // w10378: superseded scene archives go one by one, only while the sandboxes' volume is still short.
+    const short = async () => {
+      const v = await volumeStat(this.sandboxRoot() ?? HOME).catch(() => undefined);
+      return v && v.free < softFreeBytes(this.cleanupSettings.softFreeGB, v.total);
+    };
+    return anyBusyNow(sceneArchiveBusyNow(short), runnerBusyNow(() => this.procs()), runnerTargetLinksNow(this.cfg.root), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard()));
   }
 
   /** The released ffu slots' first step (w6044), its plan at `low` and its log line; `mid` names a step run apart from a pass. */
