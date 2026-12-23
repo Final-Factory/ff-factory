@@ -147,6 +147,8 @@ import { JOIN_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller }
 import { bundleServedLine, updateBundleFor } from './machineLink.ts';
 import { issueMachineToken, MACHINE_ID } from './machineTokens.ts';
 import { machineCredential, type CellMachineDeps } from './cellMachines.ts';
+import { CellMachineUpdates, HubCellMachineUpdates } from './cellMachineUpdate.ts';
+import { ROLLOUT_LIMITS } from './machineRollout.ts';
 import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
 import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
 import { syntheticRequest } from './portalAct.ts';
@@ -828,6 +830,20 @@ if (!cfg.cellMode) {
 // parent daemons' beats) and sends every cell the census every 15 s; a cell keeps it, shows it, and counts none of it
 // against its own project's cap there (the parent daemon enforces the machine's total).
 const cellCensus = cfg.cellMode ? new CellCensusStore(cfg.cellMode.project, machines.occupancy) : undefined;
+// w10760: cell-side runner for daemon-link updates (+ optional tools + post-tools restart) triggered by the hub's ops_worker.
+const cellMachineUpdates = cfg.cellMode
+  ? new CellMachineUpdates({
+      project: cfg.cellMode.project,
+      machine: (id) => store.machines.get(id),
+      canLink: (id) => machines.canLink(id),
+      linkProblem: (id) => machines.sshProblem(id),
+      isOnline: (id) => machines.isOnline(id),
+      linkUpdate: (id, flags) => machines.linkUpdate(id, { flags }),
+      linkTools: (id) => machines.linkUpdate(id, { form: 'tools', timeoutMs: ROLLOUT_LIMITS.toolsLinkMs }),
+      linkRestart: (id) => machines.linkControl(id, 'restart'),
+      log: (line) => console.log(line),
+    })
+  : undefined;
 if (cellCensus) {
   machines.occupancyFromBeats = false;
   machines.countOthers = false;
@@ -3854,6 +3870,9 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         send,
         // w8913 S3: the credentials of the machines the hub assigns to this project (server/cellMachines.ts).
         machineCredential: (body) => machineCredential(cellMachineDeps(), cellIdentity!.project, body),
+        // w10760: daemon-link update (+ optional tools + post-tools daemon restart) triggered by the hub's ops_worker.
+        machineUpdate: (body) => cellMachineUpdates!.start(body),
+        machineUpdateStatus: (body) => cellMachineUpdates!.status(body),
         notices: (body) => noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] },
         badge: () => waitingCounts(auth.accounts().map((a) => a.userId)),
         // w8913 S5a: the logins this portal had before it became a cell, for the hub to bring in (§9.1 step 3).
@@ -5038,6 +5057,24 @@ if (cellProxy) {
     log: (line) => console.log(line),
   });
   agents.routeToProject = (a) => routes.route(a);
+  // w10760: hub-side forwarder for ops_worker machine_update targeting a project cell's worker-root machine.
+  const hubCellMachineUpdates = new HubCellMachineUpdates({
+    hasCell: (project) => !!projects.cellOf(project),
+    call: async (project, p, body) => {
+      const cell = projects.cellOf(project);
+      return cell ? proxy.call(cell, 'POST', p, body, true) : { status: 0, body: 'no cell' };
+    },
+    tell: (person, text) => {
+      const target = agents.orchestrators.personalFor(person, isPortalOnlyHub(cfg));
+      try {
+        sessions.send(target.info.id, text, 'system', undefined, { requestedBy: person });
+      } catch (e) {
+        console.warn(`w10760: could not deliver cell machine update report to ${target.info.id}: ${(e as Error).message}`);
+      }
+    },
+    log: (line) => console.log(line),
+  });
+  agents.cellMachineUpdate = (o) => hubCellMachineUpdates.start(o);
   // w10694: project-orchestrator -> master-orchestrator direct messaging (hub side: cell poll + local built-in hub).
   const masterInbox = new MasterInbox({
     tabs: (u) => projects.tabsFor(auth, u),
