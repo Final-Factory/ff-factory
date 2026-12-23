@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { FfuFloorMode } from './ffuFloor.ts';
 import { dropNested, hasLocalWork, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
-import { expandShortNamesAsync, mentions, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
+import { expandShortNamesAsync, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
 import { isLink } from './fsLink.ts';
 import { gitIgnores, strayCargoOutput } from './cleanupFolders.ts';
@@ -14,7 +14,7 @@ import { benchQueueDir } from '../machine/benchQueue.ts';
 import { benchLockDir, pidAlive } from '../machine/benchLock.ts';
 import { bootFor, lockDeadSinceBoot, oursFor } from '../machine/pids.ts';
 import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine/benchRunners.ts';
-import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
+import { FFU_SLOTS_DIR, readSlotState, readSlotStateStrict } from '../machine/ffuSlots.ts';
 import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
 
 /**
@@ -211,6 +211,7 @@ export interface InstallLeftoverSettings {
    * w10337 (server/ffuFloor.ts): keep the free space a new FFU worker needs. 'on': passes start above that floor, and a pass still
    * under it at its end takes released slots' whole targets, the longest unwritten first, until it is met. 'warn': the same, but
    * that last step only says what it would take. 'off': neither, as before w10337.
+   * A daemon runs 'on' unless daemon.json says otherwise (runnerFirstSettings); the default here, for a caller that says nothing, is 'warn'.
    */
   ffuFloorMode: FfuFloorMode;
   /**
@@ -300,7 +301,8 @@ export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSw
     ...(cfg.runnerLowMode === undefined ? {} : { runnerLowMode: cfg.runnerLowMode }),
     ...(cfg.runnerTargetMode === undefined ? {} : { runnerTargetMode: cfg.runnerTargetMode }),
     ...(cfg.ffuSlotLowMode === undefined ? {} : { ffuSlotLowMode: cfg.ffuSlotLowMode }),
-    ...(cfg.ffuFloorMode === undefined ? {} : { ffuFloorMode: cfg.ffuFloorMode }),
+    // w10337: a daemon enforces the floor step unless daemon.json says otherwise; a mistyped value only warns.
+    ffuFloorMode: cfg.ffuFloorMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.ffuFloorMode as string) ? cfg.ffuFloorMode : 'warn',
     ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
     // On unless daemon.json says otherwise (m5's warn pass of 2026-12-23 12:16Z listed eight, 12.7 GB, none written since); a mistyped value lists only.
     ffuNestedTargetMode: cfg.ffuNestedTargetMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : 'warn',
@@ -550,7 +552,25 @@ export const ffuSlotMark = (s: { holder?: string; takenAt?: string; usedAt?: str
 
 /** Whether an ffu slot's holder runs or can resume, by the guard's in-use and resumable session folders (ffa-<holder>). */
 export const ffuHolderUp = (holder: string | undefined, guard: CleanupGuard) =>
-  !!holder && [...guard.inUse, ...(guard.resumable ?? [])].some((k) => !!k && path.basename(k).toLowerCase() === `ffa-${holder}`.toLowerCase());
+  !!holder && (guard.waitersUnknown || [...guard.inUse, ...(guard.resumable ?? [])].some((k) => !!k && path.basename(k).toLowerCase() === `ffa-${holder}`.toLowerCase()));
+
+/**
+ * Whose build output a slot's target is, for the floor step (w10337): its holder, else the worker it was freed from or that
+ * released it. A worker that released its slot while its request is still open keeps its output.
+ */
+const floorOwner = (slot: { holder?: string; freedFrom?: string; lastHolder?: string } | undefined) => slot?.holder ?? slot?.freedFrom ?? slot?.lastHolder;
+
+/** The floor step's slot state (w10337): one that cannot be read names no slot, and a slot it does not name is kept. */
+function slotsOrNone(root: string): ReturnType<typeof readSlotState> {
+  try {
+    return readSlotStateStrict(root);
+  } catch {
+    return { slots: [] };
+  }
+}
+
+/** How long nothing may have written a target before the floor step takes it (w10337): the plan's settle time, asked again at the delete. */
+const FLOOR_SETTLE_MS = 15 * 60_000;
 
 /**
  * The re-check for runCleanup (w6044): for an ffu slot target planned in a pass's first step, right before the rename, slots.json
@@ -573,7 +593,7 @@ export function ffuSlotBusyNow(
       const where = await places().catch(() => undefined);
       const procsNow = await freshProcs().catch(() => undefined);
       // After the rename (movedTo) a program that runs from it shows the new name, and one that was given its path the old one.
-      const moved = it.movedTo ? runsFromDir(it.movedTo, it.movedTo, procsNow, where) : undefined;
+      const moved = it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, procsNow, where) : undefined;
       const why = moved ?? (await nestedTargetBusy(it.path, procsNow, where, INSTALL_LEFTOVER_DEFAULTS.ffuNestedSettleMinutes * 60_000, now(), newest));
       return why ? `since the plan: ${why}` : undefined;
     }
@@ -586,11 +606,14 @@ export function ffuSlotBusyNow(
         const slot = path.join(base, id);
         const stray = path.join(slot, 'ffu', 'target');
         const [t, cwdRoot] = it.rule === 'ffu-slot-stray-target' ? [it.path, it.path] : within(it.path, stray) ? [stray, stray] : [path.join(slot, 'target'), slot];
-        const pList = await procs().catch(() => undefined);
-        const why = runsFromDir(t, cwdRoot, pList, await places().catch(() => undefined));
+        // w10337: the floor step's items by a list read now, and after their rename (movedTo) under the new name too: a program
+        // that runs from the folder shows that one, one that was given its path the old one.
+        const where = await places().catch(() => undefined);
+        const pList = await (it.ffuSlot?.strict || it.movedTo ? freshProcs() : procs()).catch(() => undefined);
+        const why = (await runsFromDir(t, cwdRoot, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
         if (why) return `since the plan: ${why}`;
         if (it.rule === 'ffu-slot-stray-target') {
-          const runners = cargoTargetRunners(it.path, pList);
+          const runners = await cargoTargetRunners(it.path, pList);
           if (runners.length || (await cargoTargetBusy(it.path, slot, pList, Infinity, now(), runners))) return 'since the plan: a cargo build is running in the stray target';
         }
       }
@@ -600,37 +623,46 @@ export function ffuSlotBusyNow(
       const lock = path.join(cloneRoot, 'Temp', 'UnityLockfile');
       const lockSt = fs.statSync(lock, { throwIfNoEntry: false });
       if (lockSt && lockSt.mtimeMs > now() - 24 * HOUR) return 'since the plan: UnityLockfile is present and recent';
-      const why = runsFromDir(cloneRoot, cloneRoot, await procs().catch(() => undefined), await places().catch(() => undefined));
+      const why = await runsFromDir(cloneRoot, cloneRoot, await procs().catch(() => undefined), await places().catch(() => undefined));
       if (why) return `since the plan: ${why}`;
     }
     if (it.rule === 'sandbox-cicd-builds') {
-      const why = runsFromDir(it.path, it.path, await procs().catch(() => undefined), await places().catch(() => undefined));
+      const why = await runsFromDir(it.path, it.path, await procs().catch(() => undefined), await places().catch(() => undefined));
       if (why) return `since the plan: ${why}`;
     }
     if (!it.ffuSlot) return undefined;
     if (!root) return 'no install root to read the slot state again';
-    let slot: { holder?: string; freedFrom?: string; takenAt?: string; usedAt?: string } | undefined;
+    let slot: { holder?: string; freedFrom?: string; lastHolder?: string; takenAt?: string; usedAt?: string } | undefined;
     try {
-      slot = readSlotState(root).slots.find((x) => x.id === it.ffuSlot!.id);
+      slot = (it.ffuSlot.strict ? readSlotStateStrict : readSlotState)(root).slots.find((x) => x.id === it.ffuSlot!.id);
     } catch (e) {
       return `the slot state could not be read again (${(e as Error).message})`;
+    }
+    if (it.ffuSlot.strict) {
+      if (!slot) return `the slot state has no ${it.ffuSlot.id}`;
+      const link = await linkOnPath(root, it.movedTo ?? it.path, false);
+      if (link) return link;
+      const newest = await newestTopWrite(it.movedTo ?? it.path);
+      if (newest > now() - FLOOR_SETTLE_MS) return `written ${agoText(now() - newest)} ago, within the settle time`;
     }
     const mark = ffuSlotMark(slot);
     if (mark !== it.ffuSlot.mark) return `ffu ${it.ffuSlot.id} was taken since the plan (holder@takenAt@usedAt ${it.ffuSlot.mark} → ${mark})`;
     // A holder that was down at the plan and runs or can resume now (a fresh guard, not the pass's).
-    const holder = slot?.holder ?? (it.ffuSlot.strict ? slot?.freedFrom : undefined);
-    if (holder && guard) {
+    const holder = it.ffuSlot.strict ? floorOwner(slot) : slot?.holder;
+    if (it.ffuSlot.strict && !guard) return 'no sessions to judge its worker by';
+    if (guard && (holder || it.ffuSlot.strict)) {
       let g: CleanupGuard;
       try {
         g = guard();
       } catch (e) {
         return `the sessions could not be read again (${(e as Error).message})`;
       }
+      if (it.ffuSlot.strict && g.waitersUnknown) return 'the portal has not said yet which workers a request waits for';
       if (ffuHolderUp(holder, g)) return `ffu ${it.ffuSlot.id}'s holder ${holder} runs or can resume again`;
     }
     const list = await (it.ffuSlot.strict ? freshProcs() : procs());
     if (!list || (it.ffuSlot.strict && !list.length)) return 'the process list could not be read again';
-    const runners = cargoTargetRunners(it.path, list);
+    const runners = await cargoTargetRunners(it.path, list);
     if (runners.length) return `a program runs from it since the plan (pid ${runners[0].pid})`;
     const busy = await cargoTargetBusy(it.path, path.join(path.dirname(it.path), 'ffu'), list, Infinity, now(), runners);
     return busy ? `a build started in it since the plan: ${busy}` : undefined;
@@ -787,11 +819,16 @@ export async function cargoTargetBusy(target: string, session: string, procs: (P
  * its deps/ or a profile folder. A long test run kept LothDesktop's ffu slot targets whole for hours (29.8 and 29.3 GB,
  * 2026-11-15) though cargo was done with them; the stale-unit sweep runs beside them, sparing the units they run.
  */
-export function cargoTargetRunners(target: string, procs: (ProcLite & { expanded?: string })[] | undefined): ProcLite[] {
+export async function cargoTargetRunners(target: string, procs: (ProcLite & { expanded?: string })[] | undefined): Promise<ProcLite[]> {
   if (!procs?.length) return [];
-  const realTarget = real(target);
-  return procs.filter((p) => (p.expanded !== undefined ? mentionsKnown(p.expanded, target, realTarget) : mentions(p.cmd, target)) && !CARGO_PROC.test(p.cmd) && !/(^|[\\/\s"'])(cargo|rustc)[\w-]*(\.exe)?(["'\s]|$)/i.test(p.cmd));
+  const realTarget = await realAsync(target);
+  const lines = await expandedLines(procs);
+  return procs.filter((p, i) => mentionsKnown(lines[i]!, target, realTarget) && !CARGO_PROC.test(p.cmd) && !/(^|[\\/\s"'])(cargo|rustc)[\w-]*(\.exe)?(["'\s]|$)/i.test(p.cmd));
 }
+
+/** Each process's command line in long names, worked out off the event loop unless the caller has it already (w10397). */
+const expandedLines = (procs: (ProcLite & { expanded?: string })[]): Promise<string[]> =>
+  Promise.all(procs.map((p) => (p.expanded !== undefined ? p.expanded : expandShortNamesAsync(p.cmd))));
 
 /**
  * Why a cargo target must stay whole now because something runs from it, or undefined (w6240). Checked for an ffu slot's
@@ -801,20 +838,31 @@ export function cargoTargetRunners(target: string, procs: (ProcLite & { expanded
  * 2026-11-27: the sweep took 62 of 257 test executables from slot4's target while `python3 tools/run_tests_parallel.py`, its
  * working folder the slot's checkout, ran them. A process list or places that cannot be read keep it.
  */
-export function runsFromDir(target: string, cwdRoot: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined): string | undefined {
+export async function runsFromDir(target: string, cwdRoot: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined): Promise<string | undefined> {
   if (!procs) return 'the process list could not be read, so a program running from it cannot be ruled out';
-  const realTarget = real(target);
-  const realCwdRoot = real(cwdRoot);
-  const match = (p: ProcLite & { expanded?: string }, raw: string, resolved: string) => (p.expanded !== undefined ? mentionsKnown(p.expanded, raw, resolved) : mentions(p.cmd, raw));
-  const named = procs.find((p) => match(p, target, realTarget) || match(p, cwdRoot, realCwdRoot));
+  const [realTarget, realCwdRoot] = await Promise.all([realAsync(target), realAsync(cwdRoot)]);
+  const lines = await expandedLines(procs);
+  const named = procs.find((_, i) => mentionsKnown(lines[i]!, target, realTarget) || mentionsKnown(lines[i]!, cwdRoot, realCwdRoot));
   if (named) return `a running process names it (pid ${named.pid}: ${named.cmd.slice(0, 120)})`;
   if (!places) return "the processes' executables and working folders could not be read, so a program running from it cannot be ruled out";
   const targetRoots = [...new Set([target, realTarget])];
   const cwdRoots = [...new Set([cwdRoot, realCwdRoot])];
-  const inside = (p: string | undefined, roots: string[]) => !!p && roots.some((r) => within(p, r) || within(real(p), r));
-  const exe = places.find((x) => inside(x.exe, targetRoots));
+  // Each place resolved off the event loop, once: many processes run one program (w10397).
+  const reals = new Map<string, string>();
+  const firstInside = async (of: (x: ProcPlace) => string | undefined, roots: string[]): Promise<ProcPlace | undefined> => {
+    for (const x of places) {
+      const p = of(x);
+      if (!p) continue;
+      if (roots.some((r) => within(p, r))) return x;
+      let rp = reals.get(p);
+      if (rp === undefined) reals.set(p, (rp = await realAsync(p)));
+      if (roots.some((r) => within(rp!, r))) return x;
+    }
+    return undefined;
+  };
+  const exe = await firstInside((x) => x.exe, targetRoots);
   if (exe) return `a program runs from it (pid ${exe.pid}: ${exe.exe})`;
-  const cwd = places.find((x) => inside(x.cwd, cwdRoots));
+  const cwd = await firstInside((x) => x.cwd, cwdRoots);
   if (cwd) return `a process works in it (pid ${cwd.pid}, working folder ${cwd.cwd}${procs.find((p) => p.pid === cwd.pid) ? `: ${procs.find((p) => p.pid === cwd.pid)!.cmd.slice(0, 120)}` : ''})`;
   return undefined;
 }
@@ -844,7 +892,7 @@ const NESTED_UNREADABLE = /^(bash|sh|cargo|ffu[\w-]*)\.exe$/i;
 export async function nestedTargetBusy(nested: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined, settleMs: number, now: number, lastWrite?: number): Promise<string | undefined> {
   // No process at all is a list that could not be read, never an idle computer: the scripts are looked for in it by name.
   if (procs && !procs.length) return 'the process list came back empty, so a build or a script that uses it cannot be ruled out';
-  const runs = runsFromDir(nested, nested, procs, places);
+  const runs = await runsFromDir(nested, nested, procs, places);
   if (runs) return runs;
   const script = procs!.find((p) => NESTED_SCRIPT.test(p.cmd));
   if (script) return `a script or test that uses it runs (pid ${script.pid}: ${script.cmd.slice(0, 120)})`;
@@ -1914,7 +1962,7 @@ export async function planInstallLeftovers(o: {
     }
   };
 
-  const settleMs = (s.lowCacheSettleMinutes || 15) * 60_000;
+  const settleMs = o.floor ? FLOOR_SETTLE_MS : (s.lowCacheSettleMinutes || 15) * 60_000;
   const keptBig = async (p: string, why: string) => {
     if (!o.low || !fs.existsSync(p)) return;
     const bytes = await sizeOf(p, 300_000);
@@ -1950,7 +1998,7 @@ export async function planInstallLeftovers(o: {
     //   target only when no worker holds the slot and nothing runs from it;
     // - a low pass: debug/incremental of a held target, the whole target of one no running or resumable worker holds.
     const ffuBase = path.join(root, FFU_SLOTS_DIR);
-    const ffuState = fs.existsSync(ffuBase) ? readSlotState(root) : { slots: [] };
+    const ffuState = o.floor ? slotsOrNone(root) : fs.existsSync(ffuBase) ? readSlotState(root) : { slots: [] };
     const holderUp = (holder: string | undefined) => ffuHolderUp(holder, o.guard);
     // w8942: above the critical line a released target is trimmed, not taken whole; one still over the cap after its trims stays
     // whole only if it is the machine's most recently written slot target (read once, when first asked).
@@ -1979,9 +2027,9 @@ export async function planInstallLeftovers(o: {
       const stray = path.join(slot, 'ffu', 'target');
       if (items.has(stray) || !fs.existsSync(stray) || !(isCargoTarget(stray) || strayCargoOutput(slot))) return;
       const eps = await expandedProcs();
-      const runners = cargoTargetRunners(stray, eps);
+      const runners = await cargoTargetRunners(stray, eps);
       if (runners.length || (await cargoTargetBusy(stray, path.join(slot, 'ffu'), eps, Infinity, now, runners)) || neverDelete(stray, o.guard)) return;
-      if (runsFromDir(stray, stray, eps, await places())) return;
+      if (await runsFromDir(stray, stray, eps, await places())) return;
       const newest = await newestTopWrite(stray);
       const held = holderUp(ffuState.slots.find((x) => x.id === id)?.holder);
       const keepMs = held ? s.ffuSlotKeepHours * HOUR : settleMs;
@@ -2024,9 +2072,9 @@ export async function planInstallLeftovers(o: {
             const stray = path.join(slot, ch.name);
             if (items.has(stray) || !isStraySlotCargoTarget(stray)) continue;
             const eps = await expandedProcs();
-            const runners = cargoTargetRunners(stray, eps);
+            const runners = await cargoTargetRunners(stray, eps);
             if (runners.length || (await cargoTargetBusy(stray, slot, eps, Infinity, now, runners)) || neverDelete(stray, o.guard)) continue;
-            if (runsFromDir(stray, stray, eps, await places())) continue;
+            if (await runsFromDir(stray, stray, eps, await places())) continue;
             if (await linkOnPath(root, stray, true)) continue;
             const newest = await newestTopWrite(stray);
             const isHeld = holderUp(ffuState.slots.find((x) => x.id === e.name)?.holder);
@@ -2046,7 +2094,7 @@ export async function planInstallLeftovers(o: {
       else for (const [p, n] of own) listed.set(p, `warn-only (ffuNestedTargetMode warn, w10356): would take ${n.why}`);
       const gbs = (b: number) => `${(b / GB).toFixed(1)} GB`;
       const eps = await expandedProcs();
-      const runners = cargoTargetRunners(target, eps);
+      const runners = await cargoTargetRunners(target, eps);
       const cap = s.ffuSlotTargetCapGB * GB;
       // Kept whole: said on every pass once over the cap, not only on a low one (w4258: LothDesktop's 03:29 pass on 2026-11-15
       // kept all four slot targets, 71 GB, without a line saying why).
@@ -2067,7 +2115,7 @@ export async function planInstallLeftovers(o: {
       }
       // w6240: anything running from the slot keeps its whole target (no sweep, no trim): the test executables a run is about
       // to start are files no unit graph can see in use.
-      const runs = runsFromDir(target, slot, eps, await places());
+      const runs = await runsFromDir(target, slot, eps, await places());
       if (runs) {
         if (!firstOnly || firstSweep) await keptSlot(runs);
         continue;
@@ -2075,11 +2123,12 @@ export async function planInstallLeftovers(o: {
       // w8597 (seventh review): a slot freed while others waited and not yet taken counts as its old holder's: a trim there would
       // change the target times the slot rules read as its use, and its warm target waits for the next taker
       const rec = ffuState.slots.find((x) => x.id === e.name);
-      const holder = rec?.holder ?? (rec?.freedContended || o.floor ? rec?.freedFrom : undefined);
+      const holder = o.floor ? floorOwner(rec) : rec?.holder ?? (rec?.freedContended ? rec?.freedFrom : undefined);
       const holding = holderUp(holder) ? `held by running or resumable worker ${holder}` : undefined;
       const running = runners.length ? `${runners.length === 1 ? 'a program runs' : `${runners.length} programs run`} from it (pid ${runners[0].pid}: ${runners[0].cmd.slice(0, 120)})` : undefined;
       if (firstOnly && !firstSweep && (holding || running)) continue;
-      if (o.floor && !eps?.length) continue;
+      // w10337: what cannot be read or is not said yet is no proof that a slot is free.
+      if (o.floor && (!eps?.length || !rec || o.guard.waitersUnknown || (await linkOnPath(root, target, false)))) continue;
       const newest = await newestTopWrite(target);
       const recent = newest > now - settleMs ? `written ${agoText(now - newest)} ago, within the settle time` : undefined;
       const kept = holding ?? running ?? recent;
@@ -2427,7 +2476,7 @@ export async function planInstallLeftovers(o: {
         const p = path.join(cicdBuilds, e.name);
         if (items.has(p) || isLink(p) || neverDelete(p, relaxed(sb))) continue;
         if (!(cicdIgnored || (await gitIgnores(sb, p)))) continue;
-        if (!o.procs || runsFromDir(p, p, await expandedProcs(), await places())) continue;
+        if (!o.procs || await runsFromDir(p, p, await expandedProcs(), await places())) continue;
         if (await linkOnPath(root, p, e.isDirectory())) continue;
         const newest = await newestTopWrite(p);
         if (!newest || newest > now - s.cicdBuildDays * DAY) continue;
@@ -2464,7 +2513,7 @@ export async function planInstallLeftovers(o: {
         const no = neverDelete(lib, relaxed(parent));
         if (no) { keep(`the guard keeps it (${no})`); continue; }
         if (!o.procs) { keep('the running processes could not be read'); continue; }
-        const runs = runsFromDir(p, p, await expandedProcs(), await places());
+        const runs = await runsFromDir(p, p, await expandedProcs(), await places());
         if (runs) { keep(runs); continue; }
         const held = await procMentioning(p);
         if (held) { keep(`a running process names it (pid ${held.pid}: ${held.cmd.slice(0, 120)})`); continue; }
@@ -2580,7 +2629,7 @@ export async function planInstallLeftovers(o: {
       const slotDir = path.join(ffuSandboxesDir, sb.name);
       const slotCargo = path.join(slotDir, 'cargo');
       if (!fs.existsSync(slotCargo)) continue;
-      const busy = !!(o.procs && runsFromDir(slotDir, slotDir, o.procs, await places())) || (await newestTopWrite(slotCargo)) > now - settleMs;
+      const busy = !!(o.procs && await runsFromDir(slotDir, slotDir, await expandedProcs(), await places())) || (await newestTopWrite(slotCargo)) > now - settleMs;
       cargoHomes.push({ dir: slotCargo, capBytes: s.cargoHomeCapGB * GB, base: slotDir, busy });
     }
     const keepCutoff = now - s.cargoHomeKeepDays * DAY;

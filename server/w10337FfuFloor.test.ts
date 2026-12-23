@@ -6,7 +6,7 @@ import path from 'node:path';
 import { cargoFloorGB, cargoShortOf, isCargoShortWhy } from '../shared/capacity.ts';
 import { CleanupRunner, passLineBytes, runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
 import { DiskRefusals } from './diskRefusals.ts';
-import { ffuFloorRetryMinutes, ffuRoom, ffuRoomLineGB, releasedTargetsOldestFirst, runFfuFloor, underFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
+import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, ffuRoomLineGB, releasedTargetsOldestFirst, runFfuFloor, underFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
 import { ffuFloorModeLine, ffuSlotBusyNow, installLeftoverSettings, newestTopWrite, runnerFirstSettings, type ProcLite } from './installLeftovers.ts';
 import { cleanupPass } from './staleOutput.ts';
 import { NOW, plan, rel, target } from './ffuSlotsTestKit.ts';
@@ -82,9 +82,19 @@ test('w10337: in warn mode the last step removes nothing and says what would go'
 /** A process list that was read and names no slot. */
 const OTHER: ProcLite[] = [{ pid: 1, ppid: 0, cmd: '/sbin/init' }];
 
-/** A real pass over an install folder with a drive of 18 GB free, the first two steps absent. */
-async function passOver(root: string, mode: 'warn' | 'on', inUse: string[], busyNow?: (it: CleanupItem) => Promise<string | undefined>) {
-  const guard: CleanupGuard = { keep: [], inUse, home: path.join(root, 'home') };
+const slots = (root: string, list: Record<string, unknown>[]) => fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: list }));
+type Place = { pid: number; exe?: string; cwd?: string };
+
+/**
+ * A real pass over an install folder with a drive of 18 GB free, the first two steps absent: the daemon's own step from its
+ * daemon.json value (ffuFloorStepOf), and its own re-check unless `busyNow` stands in. `before` runs ahead of each re-check.
+ */
+async function passOver(root: string, mode: string | undefined, inUse: string[], busyNow?: (it: CleanupItem) => Promise<string | undefined>, o: { guard?: Partial<CleanupGuard>; before?: (it: CleanupItem) => void; planned?: () => void; procs?: () => ProcLite[]; places?: () => Place[] } = {}) {
+  const guard: CleanupGuard = { keep: [], inUse, home: path.join(root, 'home'), ...o.guard };
+  const procs = async () => (o.procs ? o.procs() : OTHER);
+  const places = async () => (o.places ? o.places() : []);
+  const check = busyNow ?? ffuSlotBusyNow(root, async () => OTHER, () => guard, Date.now, places, procs);
+  const step = ffuFloorStepOf({ cfg: { root, ffuFloorMode: mode }, floorBytes: 30 * GB, free: async () => 18 * GB, guard: () => guard, procs, places });
   return cleanupPass({
     opts: { stale: false, dryRun: false },
     guard,
@@ -92,14 +102,8 @@ async function passOver(root: string, mode: 'warn' | 'on', inUse: string[], busy
     regular: async () => [],
     stale: async () => ({ items: [], listed: [] }),
     root,
-    busyNow,
-    floor: {
-      mode,
-      floorBytes: 30 * GB,
-      free: async () => 18 * GB,
-      plan: async () => releasedTargetsOldestFirst((await plan(root, { low: true, critical: true, scope: 'ffu-slots', floor: true, procs: OTHER, inUse })).items, newestTopWrite),
-      size: async () => GB,
-    },
+    busyNow: async (it) => (o.before?.(it), check(it)),
+    ...(step ? { floor: { ...step, plan: async () => { const items = await step.plan(); o.planned?.(); return items; } } } : {}),
   });
 }
 
@@ -110,7 +114,7 @@ test('w10337: a real pass takes released slots oldest first, and never a held or
   target(root, 'slot2', 9);
   target(root, 'slot3', 30); // held by a worker that can resume
   target(root, 'slot4', 0); // written a moment ago
-  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot3', holder: 'abc' }] }));
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1' }, { id: 'slot2' }, { id: 'slot3', holder: 'abc' }, { id: 'slot4' }] }));
   const inUse = [path.join(root, 'tmp', 'ffa-abc')];
   const there = (s: string) => fs.existsSync(path.join(root, 'ffu-sandboxes', s, 'target'));
 
@@ -128,8 +132,10 @@ test('w10337: a real pass takes released slots oldest first, and never a held or
   assert.ok(fs.existsSync(path.join(root, 'ffu-sandboxes', 'slot2', 'ffu', 'Cargo.toml')), 'the checkout is never touched');
 });
 
-test('w10337: ffuFloorMode is warn unless daemon.json says otherwise, and off is the way back', () => {
-  assert.equal(runnerFirstSettings({}).ffuFloorMode, 'warn');
+test('w10337: ffuFloorMode is on unless daemon.json says otherwise, and off and warn are the way back', () => {
+  assert.equal(runnerFirstSettings({}).ffuFloorMode, 'on');
+  assert.equal(runnerFirstSettings({ ffuFloorMode: 'warn' }).ffuFloorMode, 'warn');
+  assert.equal(runnerFirstSettings({ ffuFloorMode: 'yes' }).ffuFloorMode, 'warn', 'a mistyped value never deletes');
   assert.equal(runnerFirstSettings({ ffuFloorMode: 'off' }).ffuFloorMode, 'off');
   assert.equal(runnerFirstSettings({ ffuFloorMode: 'on' }).ffuFloorMode, 'on');
   assert.equal(installLeftoverSettings({ ffuFloorMode: 'yes' }).ffuFloorMode, 'warn');
@@ -293,4 +299,118 @@ test('w10337: under the floor a busy slot is judged again within 2 min, never la
   assert.equal(ffuFloorRetryMinutes(false, 10), 10);
   assert.equal(ffuFloorRetryMinutes(true, 10), 2);
   assert.equal(ffuFloorRetryMinutes(true, 1), 1);
+});
+
+test('w10337: the switch, from daemon.json through to the disk: unset removes, warn, off and a mistyped value keep', async (t) => {
+  for (const [value, gone] of [[undefined, true], ['on', true], ['warn', false], ['yes', false], ['off', false]] as const) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337s-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+    const t1 = target(root, 'slot1', 5);
+    slots(root, [{ id: 'slot1' }]);
+    await passOver(root, value, []);
+    assert.equal(fs.existsSync(t1), !gone, String(value));
+  }
+});
+
+test('w10337: a slot taken, or a program started, at the moment of the rename gets its target back whole', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337m-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const t1 = target(root, 'slot1', 5);
+  const state = path.join(root, 'ffu-sandboxes', 'slots.json');
+  fs.writeFileSync(state, JSON.stringify({ slots: [{ id: 'slot1' }] }));
+  const files = () => (fs.readdirSync(t1, { recursive: true }) as string[]).sort();
+  const before = files();
+  let procs: ProcLite[] = OTHER;
+  let places: Place[] = [];
+  /** The real pass and re-check, with `act` run once the folder has its other name. */
+  const passWith = (act: (movedTo: string) => void) => passOver(root, 'on', [], undefined, { before: (it) => it.movedTo && act(it.movedTo), procs: () => procs, places: () => places });
+
+  const taken = await passWith(() => fs.writeFileSync(state, JSON.stringify({ slots: [{ id: 'slot1', holder: 'new00001', takenAt: 'now' }] })));
+  assert.match(taken.failed[0].why, /was taken since the plan.*put back/);
+  assert.deepEqual(files(), before);
+  fs.writeFileSync(state, JSON.stringify({ slots: [{ id: 'slot1' }] }));
+
+  const named = await passWith(() => (procs = [...OTHER, { pid: 7, ppid: 1, cmd: `${t1}/debug/deps/sim-1 --test` }]));
+  assert.match(named.failed[0].why, /pid 7.*put back/);
+  assert.deepEqual(files(), before);
+  procs = OTHER;
+
+  const moved = await passWith((m) => (places = [{ pid: 8, exe: path.join(m, 'debug', 'deps', 'sim-1') }]));
+  assert.match(moved.failed[0].why, /pid 8.*put back/, 'its executable shows the new name');
+  assert.deepEqual(files(), before);
+  places = [];
+
+  assert.equal((await passWith(() => {})).removed.length, 1);
+  assert.deepEqual(fs.readdirSync(path.dirname(t1)).filter((n) => n.startsWith('target')), [], 'nor a renamed copy left');
+});
+
+test('w10337: a target is kept while anything about its worker, its slot or its place is not known', async (t) => {
+  const world = (list: Record<string, unknown>[]) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337k-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+    const t1 = target(root, 'slot1', 5);
+    slots(root, list);
+    return { root, t1, waiting: { resumable: [path.join(root, 'tmp', 'ffa-wait0001')] } };
+  };
+  const state = (root: string) => path.join(root, 'ffu-sandboxes', 'slots.json');
+
+  const early = world([{ id: 'slot1', holder: 'wait0001' }]);
+  await passOver(early.root, 'on', [], undefined, { guard: { resumable: [path.join(early.root, 'tmp')], waitersUnknown: true } });
+  assert.ok(fs.existsSync(early.t1), 'before the portal says who waits');
+  const guard: CleanupGuard = { keep: [], inUse: [], home: path.join(early.root, 'home'), waitersUnknown: true };
+  const check = ffuSlotBusyNow(early.root, async () => OTHER, () => guard, Date.now, async () => [], async () => OTHER);
+  assert.match((await check({ path: early.t1, rule: 'ffu-slot-target', why: '', ffuSlot: { id: 'slot1', mark: 'wait0001@@', strict: true } })) ?? '', /has not said yet/);
+
+  const released = world([{ id: 'slot1', lastHolder: 'wait0001' }]);
+  await passOver(released.root, 'on', [], undefined, { guard: released.waiting });
+  assert.ok(fs.existsSync(released.t1), 'its worker released the slot, but its request is still open');
+  assert.equal((await passOver(released.root, 'on', [])).removed.length, 1, 'and goes once that worker is finished');
+
+  for (const text of ['{"slots":[{"id":"slot1","hol', '{}', undefined]) {
+    const cut = world([]);
+    if (text === undefined) fs.rmSync(state(cut.root));
+    else fs.writeFileSync(state(cut.root), text);
+    await passOver(cut.root, 'on', []);
+    assert.ok(fs.existsSync(cut.t1), `slot state ${text}`);
+    const later = world([{ id: 'slot1' }]);
+    const run = await passOver(later.root, 'on', [], undefined, { planned: () => (text === undefined ? fs.rmSync(state(later.root)) : fs.writeFileSync(state(later.root), text)) });
+    assert.match(run.failed[0].why, /slot state/, 'the same between the plan and the delete');
+    assert.ok(fs.existsSync(later.t1));
+  }
+  const unnamed = world([{ id: 'slot2' }]);
+  await passOver(unnamed.root, 'on', []);
+  assert.ok(fs.existsSync(unnamed.t1), 'a slot the state does not name');
+
+  const written = world([{ id: 'slot1' }]);
+  const run = await passOver(written.root, 'on', [], undefined, { planned: () => fs.writeFileSync(path.join(written.t1, 'debug', 'fresh.bin'), 'x') });
+  assert.match(run.failed[0].why, /within the settle time/);
+  assert.ok(fs.existsSync(written.t1));
+});
+
+test('w10337: a copy a program runs from is not deleted when its folder was made again', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337c-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const t1 = target(root, 'slot1', 5);
+  slots(root, [{ id: 'slot1' }]);
+  let copy = '';
+  const run = await passOver(root, 'on', [], undefined, {
+    before: (it) => {
+      if (!it.movedTo) return;
+      copy = it.movedTo;
+      fs.mkdirSync(t1);
+    },
+    places: () => (copy ? [{ pid: 8, exe: path.join(copy, 'debug', 'deps', 'sim-1') }] : []),
+  });
+  assert.match(run.failed[0].why, /renamed, not deleted/);
+  assert.ok(fs.existsSync(path.join(copy, 'debug', 'deps', 'x.rlib')));
+});
+
+test('w10337: a slot folder that is a link to somewhere else keeps what it points at', { skip: process.platform === 'win32' }, async (t) => {
+  const [root, outside] = ['a', 'b'].map(() => fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337l-')));
+  t.after(() => [root, outside].forEach((d) => fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 })));
+  const there = target(outside, 'slot1', 5);
+  fs.symlinkSync(path.join(outside, 'ffu-sandboxes'), path.join(root, 'ffu-sandboxes'));
+  slots(root, [{ id: 'slot1' }]);
+  assert.equal((await passOver(root, 'on', [])).removed.length, 0);
+  assert.ok(fs.existsSync(there));
 });

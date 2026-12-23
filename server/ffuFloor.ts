@@ -1,5 +1,7 @@
 import { FFU_NEW_SLOT_MIN_FREE_GB, cargoFloorGB } from '../shared/capacity.ts';
-import type { CleanupItem, CleanupRun } from './cleanup.ts';
+import { sizePlan, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
+import { newestTopWrite, planInstallLeftovers, runnerFirstSettings, type ProcLite } from './installLeftovers.ts';
+import type { ProcPlace } from './procPlaces.ts';
 
 /**
  * w10337 (lothsahn: "We should not have to constantly dispatch cleanup workers. It should be automatic"): a computer with ffu
@@ -53,6 +55,33 @@ export interface FfuFloorStep {
   plan(): Promise<CleanupItem[]>;
   size(it: CleanupItem): Promise<number>;
   report?(text: string): void;
+}
+
+/** The daemon's step (machine/daemon.ts), by its daemon.json: none when `ffuFloorMode` is off or it has no install folder. */
+export function ffuFloorStepOf(o: {
+  cfg: Parameters<typeof runnerFirstSettings>[0] & { root?: string };
+  floorBytes: number;
+  free: FfuFloorStep['free'];
+  guard(): CleanupGuard;
+  procs(): Promise<ProcLite[] | undefined>;
+  /** Tests name them; read from the system otherwise. */
+  places?: () => Promise<ProcPlace[] | undefined>;
+  report?: FfuFloorStep['report'];
+}): FfuFloorStep | undefined {
+  const { ffuFloorMode: mode, ...settings } = runnerFirstSettings(o.cfg);
+  const root = o.cfg.root;
+  if (mode === 'off' || !root) return undefined;
+  return {
+    mode,
+    floorBytes: o.floorBytes,
+    free: o.free,
+    plan: async () => {
+      const p = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard: o.guard(), procs: await o.procs(), self: [process.pid, process.ppid], ...(o.places ? { places: o.places } : {}), scope: 'ffu-slots', low: true, critical: true, floor: true, settings: { ...settings, ffuFloorMode: mode, runnerFirstMode: 'off' } });
+      return releasedTargetsOldestFirst(p.items, newestTopWrite);
+    },
+    size: async (it) => (await sizePlan([it])).reduce((n, x) => n + x.bytes, 0),
+    report: o.report,
+  };
 }
 
 /**

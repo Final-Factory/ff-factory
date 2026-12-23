@@ -58,6 +58,12 @@ export interface StaleOutputSettings {
    * warn: log what it would free, free nothing; off: nothing.
    */
   ffuSlotSweep: 'off' | 'warn' | 'on';
+  /**
+   * w10378: packed scene archives of earlier player builds (Library/EntitySceneBundles/ContentArchives) that a sandbox's last
+   * build does not name, in a low pass (cleanup.ts `sandbox-lib-scene-archives`). warn (the default, warn-first): measured and
+   * logged, none removed; on: removed, oldest first, until free space is no longer short; off: not looked at.
+   */
+  sceneArchives: 'off' | 'warn' | 'on';
   /** w9594: unattributed entries in `<sandbox>/Builds/` or `.nightly-builds/` untouched this many days (and holding no git repo) go. */
   unattributedBuildDays: number;
 }
@@ -74,6 +80,7 @@ export const STALE_OUTPUT_DEFAULTS: StaleOutputSettings = {
   ffuBusyRetry: 'on',
   ffuBusyRetryMinutes: 5,
   ffuSlotSweep: 'on',
+  sceneArchives: 'warn',
   unattributedBuildDays: 14,
 };
 
@@ -93,6 +100,7 @@ export function staleOutputSettings(raw: unknown): StaleOutputSettings {
     ffuBusyRetry: r.ffuBusyRetry === 'off' || r.ffuBusyRetry === 'warn' || r.ffuBusyRetry === 'on' ? r.ffuBusyRetry : STALE_OUTPUT_DEFAULTS.ffuBusyRetry,
     ffuBusyRetryMinutes: n('ffuBusyRetryMinutes', 1, 60),
     ffuSlotSweep: r.ffuSlotSweep === 'off' || r.ffuSlotSweep === 'warn' || r.ffuSlotSweep === 'on' ? r.ffuSlotSweep : STALE_OUTPUT_DEFAULTS.ffuSlotSweep,
+    sceneArchives: r.sceneArchives === 'off' || r.sceneArchives === 'warn' || r.sceneArchives === 'on' ? r.sceneArchives : STALE_OUTPUT_DEFAULTS.sceneArchives,
     unattributedBuildDays: n('unattributedBuildDays', 1, 365),
     ...(Array.isArray(r.nightlyRoots) ? { nightlyRoots: r.nightlyRoots.filter((x): x is string => typeof x === 'string' && x.trim() !== '') } : {}),
   };
@@ -502,7 +510,9 @@ export async function cleanupPass(o: {
   };
   const regularDone = stepDone('regular', 'remove', ['stale', 'stale (install leftovers)', 'cap', 'removeStale', 'listed']);
   const regular = regularDone ? [] : fence(await timed('regular', o.regular));
-  if (!regularDone) await removeNow('remove', regular);
+  // w10378: a warn-first rule's items are said, never removed.
+  const warned = regular.filter((i) => i.warnOnly);
+  if (!regularDone) await removeNow('remove', regular.filter((i) => !i.warnOnly));
   const staleStep = o.opts.stale && o.mode !== 'off' ? 'stale' : o.mode === 'on' && o.cap ? 'cap' : undefined;
   const staleDone = staleStep ? stepDone(staleStep, 'removeStale', ['listed']) : false;
   const planned: StalePlan = staleDone
@@ -550,7 +560,8 @@ export async function cleanupPass(o: {
     return { removed: [], failed: [], bytes: 0, planned: await timed('size', () => sizePlan([...regular, ...plan.items, ...own.items])), listed, ...kept };
   }
   const listed = await measureListed();
-  return { ...r, ...(o.mode === 'dry-run' && plan.items.length ? { planned: await sizePlan(plan.items) } : {}), listed, ...kept };
+  const said = [...warned, ...(o.mode === 'dry-run' ? plan.items : [])];
+  return { ...r, ...(said.length ? { planned: await sizePlan(said) } : {}), listed, ...kept };
 }
 
 const norm = (p: string) => path.resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();

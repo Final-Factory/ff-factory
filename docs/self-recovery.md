@@ -1897,7 +1897,7 @@ a miss); the manifest, `Hashes` and `AotSettings_*.hash` stay. `BuildCache`: who
 the Scriptable Build Pipeline's own prune unit (a single file removed failed a build, w1211): every folder the newest build wrote
 (within an hour of the newest write) stays, then the newest up to `buildCacheGB` 2 (one commit's build writes 0.4 GB), the rest
 goes. Never: `BurstCache/JIT` by the trim (no write-time sign of which entries the editor still uses; `ff-leftovers` alone judges it by access time, below), `PlayerDataCache`, `EntitySceneBundles`
-(w1576 dropped those whole after 24 h: no longer, a build trusts them whole and a cold one is the 534 s above), `Artifacts`,
+(w1576 dropped those whole after 24 h: no longer; its superseded archives have a rule of their own since w10378, under Backstop), `Artifacts`,
 `Bee`, `ScriptAssemblies`, `PackageCache`. A dry run on lothdesktop the same day: slot2 3.2 GB stale (0.9 GB of Burst player
 builds, 10 of 12, and 2.3 GB of BuildCache), slot4 0.09 GB, the other four nothing. Gives up after 10 min. **When**:
 `SandboxPool.trimReleased`
@@ -1935,6 +1935,14 @@ Windows, a noatime mount) it takes nothing. Before it only `ff-leftovers` reache
 Linux `.so` files through every pass (2026-12-12). `ff-leftovers` keeps a sandbox's cache entries only while the project is held
 open (cleanupFolders.ts `projectHolder`): a Unity editor, batchmode build or editor helper naming the sandbox, or a process
 working inside it. A command line that only names the path, such as a script run from the checkout or a `du`, does not keep them.
+**Scene archives of earlier builds**, `sandbox-lib-scene-archives` (w10378, cacheTrim.ts `supersededArchives`): only in a low
+pass, under the same conditions, the hash-named files in `Library/EntitySceneBundles/ContentArchives` that the sandbox's last
+player build does not name in its own `archive_dependencies.txt`. They go last in the pass, oldest first over all sandboxes, and
+each is checked again right before it goes: free space still short, no editor or build, still not named, no link on the way. No
+record, one cut short, or one that names an archive that is not there: nothing goes. Each is unlinked where it is, so an
+interrupted pass leaves it whole or gone. The portal's `machines.cleanup.staleOutput.sceneArchives` decides:
+`warn` (the default) measures them and logs them as planned (`portal_logs` cleanup), `on` removes them, `off` does not look.
+Why this is safe, with the builds that measured it: `docs/sandbox-disk.md`, "Scene archives".
 **Last resort**, `sandbox-lib-cache-last-resort`: only while free space is below the critical line (the pool's
 `disk_critical_gb`, `CleanupSettings.criticalFreeGB`, or a `critical` trigger; an asked or low-space pass is not enough), the two
 caches whole of the one idle sandbox whose project was opened longest ago, costing its next build the cold numbers above. Before
@@ -1943,9 +1951,9 @@ renamed first, so one with an open file is skipped.
 
 **A lock a dead editor left** (w10337, `server/staleLock.ts`): `Temp/UnityLockfile` alone no longer keeps a project's stale
 cache entries. It counts as stale when the running processes could be read, no Unity process names the project, no editor runs
-without naming one, and `Temp` was not written for 24 h; any doubt keeps it held. Under `ffuFloorMode` `"warn"` (the default)
-the pass only logs `Unity lock looks stale`, under `"on"` it takes the stale entries, and `"off"` reads the file alone, as
-before. The last-resort rule that takes a project's caches whole still goes by the file.
+without naming one, and `Temp` was not written for 24 h; any doubt keeps it held. For now
+the pass only logs `Unity lock looks stale` and keeps the entries, until those lines were read; `ffuFloorMode` `"off"` reads the
+file alone, as before. The last-resort rule that takes a project's caches whole still goes by the file.
 
 **Seeds.** A new sandbox's Library comes from the configured `librarySeed`, which keeps its caches (a warm start; lothdesktop's is
 0.7 + 2.5 GB). When the seed is missing the copy falls back to the main clone's or a sandbox's Library, and now leaves their

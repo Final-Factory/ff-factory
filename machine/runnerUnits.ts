@@ -199,7 +199,7 @@ export interface RunnerUnitsDeps {
   /** w7320: daemon.json ciHookRestart (machine/hookRestart.ts hookRestartMode), read at every look; no dep: "off". */
   hookRestartMode?(): HookRestartMode;
   /** w7320: the job-started hook a runner's .env names and when .env last changed (hookRestart.ts readHookEnv). */
-  hookEnv?(root: string): HookEnv | undefined;
+  hookEnv?(root: string): HookEnv | undefined | Promise<HookEnv | undefined>;
   /** w7320: when a process started, ms (hookRestart.ts linuxStartedAt); undefined when unreadable. */
   startedAt?(pid: number): number | undefined;
   /**
@@ -366,7 +366,7 @@ export class RunnerUnits {
   private async hookRestart(u: RunnerUnit, pid: number): Promise<boolean> {
     const mode = this.d.hookRestartMode?.() ?? 'off';
     if (mode === 'off') return false;
-    const env = this.d.hookEnv?.(u.root);
+    const env = await this.d.hookEnv?.(u.root);
     if (!env) return false;
     const said = (k: string, text: string) => {
       if (!this.said.has(k)) this.d.log(`runner units: ${u.unit} (${u.root}): ${text} (w7320)`);

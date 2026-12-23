@@ -154,7 +154,7 @@ test('w10356: a script that starts between the last look and the rename gets the
   const blind = await runCleanup([item], guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD], undefined, () => NOW, async () => [], async () => (fs.existsSync(n) ? [LAUNCHD] : undefined)));
   assert.match(blind.failed[0]!.why, /could not be read.*put back/);
   assert.ok(fs.existsSync(path.join(n, 'release', 'ffu-server')));
-  // The script made its own again meanwhile: that one stays, the renamed copy goes.
+  // The script made its own again meanwhile: both stay, as the renamed copy may be what it runs from.
   const remade = async () => {
     if (fs.existsSync(n)) return [LAUNCHD];
     fs.mkdirSync(n);
@@ -162,7 +162,8 @@ test('w10356: a script that starts between the last look and the rename gets the
     return [LAUNCHD, SCRIPT];
   };
   const again = await runCleanup([item], guard(root), ffuSlotBusyNow(root, async () => [LAUNCHD], undefined, () => NOW, async () => [], remade));
-  assert.deepEqual([again.failed, fs.readdirSync(n), cleanCopies(tg)], [[], ['mine'], []]);
+  assert.match(again.failed[0]!.why, /renamed, not deleted: .*its folder was made again/);
+  assert.deepEqual([again.removed, fs.readdirSync(n), cleanCopies(tg).length], [[], ['mine'], 1]);
   // As a member of a sweep of the whole target.
   const root2 = setup(t);
   const tg2 = unitTarget(root2, 'slot1');
