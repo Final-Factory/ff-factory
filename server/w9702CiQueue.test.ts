@@ -15,7 +15,7 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, RECHECK_ALONE_MS, ciQueueConflictsMode, ciQueueScaleMode, heldBackText, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
+import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_FRONT_DEFAULT, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, RECHECK_ALONE_MS, ciEarlyConflictFrontLimit, ciQueueConflictsMode, ciQueueScaleMode, heldBackText, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
 import { repoCi, type ActionsRun, type ActionsRunner } from './repoCi.ts';
 import { gatesOf } from '../shared/blockers.ts';
 import type { Runner } from './githubTokens.ts';
@@ -206,7 +206,7 @@ class FakeGitHub {
   }
 }
 
-async function setup(t: { after: (fn: () => void | Promise<void>) => void }, repo = repoCi(FFU)!, floor = 0, conflictsMode?: () => unknown) {
+async function setup(t: { after: (fn: () => void | Promise<void>) => void }, repo = repoCi(FFU)!, floor = 0, conflictsMode?: () => unknown, earlyConflictFront?: () => unknown) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w9702-'));
   const cfg = {
     dataDir: dir, sandboxRoot: dir, standingRoot: path.join(dir, '_agents'),
@@ -251,7 +251,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, rep
     if (r.status === 'completed') return { done: true, ...(r.conclusion === 'success' ? { green: true as const } : { failed: 'ci: failure' }), text: `CI on ${ref} finished: ${r.conclusion}`, head };
     return { done: false, text: `1 of 1 workflow runs on ${ref} still ${r.status}`, head };
   };
-  let queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners, floor, ...(conflictsMode ? { conflictsMode } : {}) });
+  let queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners, floor, ...(conflictsMode ? { conflictsMode } : {}), ...(earlyConflictFront ? { earlyConflictFront } : {}) });
   let ticking = true;
   const watch = new BlockerWatch({
     store, orchestrators: o, now: () => now,
@@ -884,4 +884,48 @@ test('w10758 watch: backfills admission conflict from next held-back PR in same 
   assert.deepEqual(s.wakes.map((x) => x.sid), ['s-w2'], 'conflicting #102 woke its worker');
   assert.deepEqual(s.gh.reran, [13], 'clean #103 was backfilled immediately in the same look');
   assert.equal(queueState(s)?.counts?.conflictBackfills, 1);
+});
+
+test('w10758: ciEarlyConflictFrontLimit defaults to 0 (uncapped) and accepts off, on (5), or 1..50', () => {
+  assert.equal(ciEarlyConflictFrontLimit(undefined), 0);
+  assert.equal(ciEarlyConflictFrontLimit('off'), 0);
+  assert.equal(ciEarlyConflictFrontLimit('on'), EARLY_CONFLICT_FRONT_DEFAULT);
+  assert.equal(ciEarlyConflictFrontLimit(4), 4);
+  assert.equal(ciEarlyConflictFrontLimit(6), 6);
+  assert.equal(ciEarlyConflictFrontLimit(0), 0);
+  assert.equal(ciEarlyConflictFrontLimit(51), 0);
+  assert.equal(ciEarlyConflictFrontLimit('bogus'), 0);
+});
+
+test('w10758 watch (c2): ciEarlyConflictFront limits early conflict checks to the front N held-back PRs and turns off at once', async (t) => {
+  let front: 'off' | 'on' | number = 2;
+  const s = await setup(t, repoCi(FFU)!, 0, () => 'on', () => front);
+  s.gh.pool(0, 1);
+  s.gh.trunkSha = 'main1111111111';
+  // w1, w2 stay queued (room=1 + 1 slack); w3, w4, w5, w6 are held back in age order.
+  s.waiter('w1', 101, 'aaa1111', 'normal', -60);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -50);
+  s.waiter('w3', 103, 'ccc3333', 'normal', -40);
+  s.waiter('w4', 104, 'ddd4444', 'normal', -30);
+  s.waiter('w5', 105, 'eee5555', 'normal', -20);
+  s.waiter('w6', 106, 'fff6666', 'normal', -10);
+  for (const [pr, h, runId] of [[101, 'aaa1111', 11], [102, 'bbb2222', 12], [103, 'ccc3333', 13], [104, 'ddd4444', 14], [105, 'eee5555', 15], [106, 'fff6666', 16]] as const) {
+    s.gh.heads.set(pr, h);
+    s.gh.gate(runId, h);
+  }
+  // #103 (front #1) is clean; #104 (front #2) conflicts; #105 (pos #3) & #106 (pos #4) also conflict but are past front=2!
+  s.gh.mergeable.set(103, true);
+  s.gh.mergeable.set(104, false);
+  s.gh.mergeable.set(105, false);
+  s.gh.mergeable.set(106, false);
+
+  await s.run(1, 1);
+  assert.deepEqual(s.gh.mergeableReads, [103, 104], 'only front 2 held-back PRs were checked');
+  assert.deepEqual(s.wakes.map((x) => x.sid), ['s-w4'], 'only front conflicting PR #104 woke; deep #105 and #106 were not woken');
+
+  // Turning ciEarlyConflictFront off immediately restores uncapped sweep on next look.
+  front = 'off';
+  await s.run(2, 2);
+  assert.ok(s.gh.mergeableReads.includes(105) && s.gh.mergeableReads.includes(106), 'uncapped when turned off');
+  assert.ok(s.wakes.some((x) => x.sid === 's-w5') && s.wakes.some((x) => x.sid === 's-w6'));
 });
