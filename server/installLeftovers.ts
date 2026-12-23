@@ -2066,7 +2066,7 @@ export async function planInstallLeftovers(o: {
         if (items.has(p) || (!isCargoTarget(p) && !copies.includes(name)) || neverDelete(p, o.guard) || (await linkOnPath(root, p, true))) continue;
         const busy = await nestedTargetBusy(p, await expandedProcs(), await places(), s.ffuNestedSettleMinutes * 60_000, now);
         if (busy) {
-          if (!firstOnly || firstSweep) nestedKept.push({ target, path: p, why: `an ffu slot's nested cargo target ${name} kept: ${busy}` });
+          nestedKept.push({ target, path: p, why: `an ffu slot's nested cargo target ${name} kept: ${busy}` });
           continue;
         }
         const bytes = await sizeOf(p);
