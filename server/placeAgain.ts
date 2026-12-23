@@ -1302,12 +1302,16 @@ export class PlaceAgain {
    */
   private retireMarked(s: SessionInfo, sb: MachineSandbox): boolean {
     const r = s.placeReleased;
-    return !!r?.retired && r.sandbox === sb.id && !madeAfter(sb, r.at);
+    return !!r?.retired && !r.deleted && r.sandbox === sb.id && !madeAfter(sb, r.at);
   }
 
   /** w10659: the folder `s` was retired from is there after all, long enough after the ask that no older list says so, and nobody else's. */
   private stillThere(s: SessionInfo, sb: MachineSandbox | undefined, now: number): boolean {
-    if (!sb || sb.status !== 'ready' || !this.retireMarked(s, sb) || now - Date.parse(s.placeReleased!.at) <= RETIRE_ANSWER_MS) return false;
+    return this.listedAgain(s, sb) && now - Date.parse(s.placeReleased!.at) > RETIRE_ANSWER_MS;
+  }
+
+  private listedAgain(s: SessionInfo, sb: MachineSandbox | undefined): boolean {
+    if (!sb || sb.status !== 'ready' || !this.retireMarked(s, sb)) return false;
     for (const o of this.d.sessions()) if (o !== s && o.machineId === s.machineId && o.machineSandbox === sb.id && !o.placeReleased) return false;
     return true;
   }
@@ -1391,7 +1395,7 @@ export class PlaceAgain {
         .retireLight(m.id, sb.id)
         .then((text) => {
           const held = text.includes(RETIRED_HELD) ? text.slice(text.indexOf(RETIRED_HELD) + RETIRED_HELD.length) : '';
-          for (const s of out) this.retired(s, held);
+          for (const s of out) this.retired(s, held, text.startsWith('Deleted light folder'));
           console.log(`place again: retired the light agent folder ${key}${held ? `, which held ${held}` : ''}`);
         })
         .catch((e) => {
@@ -1423,10 +1427,11 @@ export class PlaceAgain {
     return now - Date.parse(s.lastActivityAt) >= RELEASE_AFTER_MS;
   }
 
-  private retired(s: SessionInfo, held: string) {
+  private retired(s: SessionInfo, held: string, deleted = false) {
     if (!s.placeReleased?.retired) return;
     s.placeReleased.retired = 'gone';
     if (held) s.placeReleased.held = held;
+    if (deleted) s.placeReleased.deleted = true;
     this.d.save(s);
     this.d.note(s.id, `Its light agent folder ${s.machineId}/${s.placeReleased.sandbox} was deleted to free disk space while it waited (w10659): ${held ? `it held ${held}, all on its remotes` : 'its work is on its remotes'}. It resumes in a new one.`);
   }
@@ -1589,6 +1594,8 @@ export class PlaceAgain {
         this.d.save(info);
         return undefined;
       }
+      // Moved now, it would leave that folder to the sweep, whose delete does not look for files outside a repository.
+      if (r.retired === 'gone' && this.listedAgain(info, own)) return `waiting to see whether its light agent folder ${m.id}/${own!.id}, taken for gone and listed again, is still there (w10659)`;
       void this.toLight(info, m);
       return `being placed in a new light agent folder on ${m.id} (its work needs only an agent slot, w5924)`;
     }

@@ -472,6 +472,7 @@ export class LightFolders {
     const p = this.pathOf(id);
     if (!p) throw new Error(this.dir() ? `"${id}" is not a light folder id (agent1, agent2, ...)` : 'this machine has no sandbox_root, so no light folders');
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is still being deleted; nothing was made`);
+    if (this.last.length && !this.read(path.dirname(p))) throw new Error(`the light folders of this computer cannot be read now, so light folder ${id} was not made`);
     const had = fs.existsSync(p);
     fs.mkdirSync(p, { recursive: true });
     if (!had) this.made.set(id, Math.floor(fs.statSync(p).mtimeMs));

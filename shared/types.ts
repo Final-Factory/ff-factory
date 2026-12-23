@@ -465,9 +465,10 @@ export interface SessionInfo {
     /**
      * w10659 (PlaceAgain.lightRetire): its light folder is retired above the computer's limit while its work is still open.
      * "asked": its daemon was asked and may yet keep the folder, which is then its own again; "gone": it is never placed in
-     * that folder again. `held`: the clones that were in it, for its next message; `path`: where it was.
+     * that folder again. `deleted`: its daemon said so itself, so a folder of that id is another one. `held`: the clones that were in it, for its next message; `path`: where it was.
      */
     retired?: 'asked' | 'gone';
+    deleted?: true;
     held?: string;
     path?: string;
   };

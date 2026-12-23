@@ -923,6 +923,8 @@ test('w10659: folders that cannot be read are listed as they last were, and a de
     assert.deepEqual(lf.list(), before, 'the root is away');
     await assert.rejects(lf.remove('agent1', { retire: true }), /^Error: delete refused: .* could not be read/);
     await assert.rejects(lf.remove('agent1'), /^Error: delete refused: .* could not be read/);
+    assert.throws(() => lf.create('agent2'), /cannot be read now/);
+    assert.ok(!fs.existsSync(c.root));
   } finally {
     fs.renameSync(away, c.root);
   }
@@ -953,8 +955,18 @@ test('w10659: a worker whose folder was taken for gone holds it when it is liste
   assert.equal(r.p.answer(resumed), undefined, 'a message before the pass finds its own folder too');
   assert.deepEqual(r.made, []);
   const early = waiting('c', 'agent1', 300, gone(1));
-  kit([early], [old()], on).p.tick();
+  const e = kit([early], [old()], on);
+  e.p.tick();
+  assert.match(e.p.answer(early) ?? '', /waiting to see whether/);
+  assert.deepEqual(e.made, []);
   assert.equal(early.placeReleased?.retired, 'gone', 'a list from before the delete may still say so');
+  const sure = waiting('f', 'agent1', 300, gone(60));
+  sure.placeReleased!.deleted = true;
+  const dropped: string[] = [];
+  const f = kit([sure], [old()], { ...on, dropLight: async (_m, id) => dropped.push(id) });
+  f.p.tick();
+  assert.equal(sure.placeReleased?.retired, 'gone', 'its daemon deleted it: this one is another');
+  assert.deepEqual(dropped, ['agent1']);
   const taken = waiting('d', 'agent1', 300, gone(60));
   kit([taken, waiting('e', 'agent1', 5)], [old()], on).p.tick();
   assert.equal(taken.placeReleased?.retired, 'gone');
