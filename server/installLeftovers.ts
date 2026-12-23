@@ -607,10 +607,13 @@ export function runnerTempCutoff(
 /**
  * w10361: newest write or metadata change of a `_work/_temp/*` entry. Includes top-level `ctimeMs` (when not in the future
  * relative to `now`) so an archive extracted during the current job with preserved old mtimes is never pruned.
+ * Pass `includeCtime = false` after `renameAway` (when `it.movedTo` is set): the rename itself updates `ctimeMs` to `now`
+ * on both Windows and POSIX, whereas `mtimeMs` (`newestTopWrite`) still reflects writes inside the entry.
  */
-async function runnerTempActivity(p: string, now: number): Promise<number> {
+async function runnerTempActivity(p: string, now: number, includeCtime = true): Promise<number> {
   const newest = await newestTopWrite(p);
   if (!newest) return 0;
+  if (!includeCtime) return newest;
   const st = await fs.promises.lstat(p).catch(() => undefined);
   const ctime = st && st.ctimeMs <= now + 60_000 ? st.ctimeMs : 0;
   return Math.max(newest, ctime);
@@ -639,7 +642,7 @@ export function runnerBusyNow(
       const where = await places().catch(() => undefined);
       const runs = (await runsFromDir(it.path, it.path, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
       if (runs) return `since the plan: ${runs}`;
-      const newest = await runnerTempActivity(it.movedTo ?? it.path, t);
+      const newest = await runnerTempActivity(it.movedTo ?? it.path, t, !it.movedTo);
       if (!newest) return 'since the plan: its last write could not be read';
       if (newest > cut.cutoff) return `since the plan: written ${agoText(t - newest)} ago, no longer predating the current job or settle time`;
       return undefined;
