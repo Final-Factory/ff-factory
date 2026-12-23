@@ -46,7 +46,13 @@ export interface RepoCi {
    * only works out and logs what it would do, 'off' does nothing. `labels`: the runner labels the gate's jobs ask for (a
    * runner with all of them can take one); `jobs`: the jobs a gate run queues on them (FF1's PR run queues several).
    */
-  queue: { mode: 'on' | 'dry' | 'off'; labels: string[]; jobs: number };
+  queue: {
+    mode: 'on' | 'dry' | 'off';
+    labels: string[];
+    jobs: number;
+    /** w10518: runners kept from pull requests by a runner group, used until (or when) GitHub's own list cannot be read. */
+    reserved?: string[];
+  };
   /**
    * w10154: before merge-on-green merges a PR, check whether the trunk moved in overlapping src/ crates since the PR's
    * green gate run started; if so, update the branch and wait for the fast incremental recheck instead of merging stale.
@@ -71,7 +77,8 @@ export const REPO_CI: readonly RepoCi[] = [
     // check (Linux) and check (Windows): the whole workspace's test build with clippy-driver as its rustc wrapper (w7943).
     trunkBuild: { workflow: 'ci.yml', job: /^check \(/, step: /cargo test .*--no-run/ },
     // The gate job runs on `runs-on: ffu`: any runner labelled ffu, Linux or Windows (ci.yml's gate).
-    queue: { mode: 'on', labels: ['ffu'], jobs: 1 },
+    // ffu-beast-3 is main's alone (runner group ffu-main-reserved; ffu's docs/ci-runners.md).
+    queue: { mode: 'on', labels: ['ffu'], jobs: 1, reserved: ['ffu-beast-3'] },
     freshBeforeMerge: true,
   },
   {
@@ -232,6 +239,8 @@ export interface ActionsRunner {
   status?: string;
   busy?: boolean;
   labels: string[];
+  /** w10518: in a runner group only selected workflows at a fixed ref may use (main's ci.yml): no pull request's job runs on it. */
+  reserved?: boolean;
 }
 
 /** w9702: the organization's self-hosted runners (every page). */
@@ -241,6 +250,22 @@ export async function orgRunners(gh: Runner, org: string): Promise<ActionsRunner
     const j = await ghJson<{ total_count?: number; runners?: { name: string; status?: string; busy?: boolean; labels?: { name: string }[] }[] }>(gh, ['-X', 'GET', `orgs/${org}/actions/runners?per_page=100&page=${page}`]);
     for (const r of j.runners ?? []) out.push({ name: r.name, status: r.status, busy: r.busy, labels: (r.labels ?? []).map((l) => l.name) });
     if ((j.runners ?? []).length < 100) break;
+  }
+  return out;
+}
+
+/**
+ * w10518: the names of the runners in the organization's runner groups restricted to selected workflows. GitHub pins a
+ * selected workflow to a branch, tag or commit and a pull request's run has the ref refs/pull/<n>/merge, so such a runner
+ * (ffu-beast-3 in ffu-main-reserved) never takes a PR gate, though it carries the gate's labels and lists as online and
+ * idle. Throws when GitHub refuses the read (it needs the organization's self-hosted runners permission).
+ */
+export async function reservedRunners(gh: Runner, org: string): Promise<string[]> {
+  const j = await ghJson<{ runner_groups?: { id: number; restricted_to_workflows?: boolean }[] }>(gh, ['-X', 'GET', `orgs/${org}/actions/runner-groups?per_page=100`]);
+  const out: string[] = [];
+  for (const g of (j.runner_groups ?? []).filter((x) => x.restricted_to_workflows)) {
+    const r = await ghJson<{ runners?: { name: string }[] }>(gh, ['-X', 'GET', `orgs/${org}/actions/runner-groups/${g.id}/runners?per_page=100`]);
+    out.push(...(r.runners ?? []).map((x) => x.name));
   }
   return out;
 }

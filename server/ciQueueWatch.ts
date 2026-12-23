@@ -4,8 +4,8 @@
 // held-back ones as runners free, on today's trunk. Never throws; a failed read does nothing this look (fail open).
 import type { CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
 import type { Runner } from './githubTokens.ts';
-import { ADMIT_DROP_MS, ADMIT_GRACE_MS, QUEUE_LOOK_MS, needsPool, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand } from './ciQueue.ts';
-import { REPO_CI, behindTrunk, cancelRun, orgRunners, prHead, prOfRun, rerunRun, runJobs, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
+import { ADMIT_DROP_MS, ADMIT_GRACE_MS, QUEUE_LOOK_MS, leads, needsPool, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand } from './ciQueue.ts';
+import { REPO_CI, behindTrunk, cancelRun, orgRunners, prHead, prOfRun, rerunRun, reservedRunners, runJobs, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
 import { isRevertBranch } from './trunkHold.ts';
 
 /** One request's CI wait on a pull request of a queue repo, as the ledger has it. */
@@ -50,6 +50,9 @@ export interface CiQueueWatchDeps {
   floor?: number;
 }
 
+/** How often the org's runner groups are read for runners reserved from pull requests (they change by hand, rarely). */
+export const RESERVED_READ_MS = 30 * 60_000;
+
 const iso = (t: number) => new Date(t).toISOString();
 
 export class CiQueueWatch {
@@ -58,6 +61,8 @@ export class CiQueueWatch {
   private readonly startedAt: number;
   /** The newest order per repo, refs first to last, for a wait's place. */
   private orders = new Map<string, QueueCand[]>();
+  /** The runners reserved from pull requests per repo, and when they were read. */
+  private reserved = new Map<string, { at: number; names: string[] }>();
   private d: CiQueueWatchDeps;
 
   constructor(d: CiQueueWatchDeps) {
@@ -218,20 +223,30 @@ export class CiQueueWatch {
       if (!dry || prev?.lookedAt === undefined || now - Date.parse(prev.lookedAt) > 5 * 60_000) this.d.ledger.putCiQueue(c.repo, s);
       return;
     }
-    const runners = await (this.d.runners ?? orgRunners)(gh, c.repo.split('/')[0]);
+    const org = c.repo.split('/')[0];
+    const reserved = await this.reservedOf(gh, c, org);
+    const runners = (await (this.d.runners ?? orgRunners)(gh, org)).map((r) => (reserved.has(r.name.toLowerCase()) ? { ...r, reserved: true } : r));
     // 4. The room: idle pool runners, less the jobs queued for the pool that the queue does not order, less admissions pending.
     const pool = poolOf(runners, c.queue.labels);
     const mine = new Set(cands.filter((x) => x.queued).map((x) => x.run));
     const otherQueued = await this.otherQueued(gh, c, runs.filter((r) => !mine.has(r.id)), runners);
     const pending = s.entries.filter((e) => e.admittedAt && !cands.some((x) => x.ref === e.ref && x.queued)).length * c.queue.jobs;
     const paused = this.d.ledger.ciQueuePaused(c.repo);
-    const plan = queuePlan({ cands, idle: pool.idle, otherQueued, pending, jobs: c.queue.jobs, admittedSoFar: s.counts!.admitted, paused, floor: this.d.floor });
+    if (cands.some((x) => leads(x) && !x.held)) s.franticSince = prev?.franticSince ?? iso(now);
+    const franticFor = s.franticSince ? now - Date.parse(s.franticSince) : 0;
+    const plan = queuePlan({ cands, franticFor, idle: pool.idle, otherQueued, pending, jobs: c.queue.jobs, admittedSoFar: s.counts!.admitted, paused, floor: this.d.floor });
     this.orders.set(c.repo, plan.order);
     const tag = dry ? 'dry: would ' : '';
     // 5. Hold back.
     for (const x of plan.cancel) {
       this.log(`${tag}hold back ${x.ref} ${x.request} (${x.priority ?? 'normal'}), run ${x.run}: ${pool.idle} of ${pool.online} runners idle, ${otherQueued} other jobs queued`);
       if (dry) continue;
+      // It may have started since the runs were read: a running job is never cancelled (nor one whose state cannot be read).
+      const jobs = await runJobs(gh, c, x.run).catch(() => undefined);
+      if (!jobs || jobs.some((j) => j.status === 'in_progress')) {
+        this.log(`${x.ref}: not held back, run ${x.run} ${jobs ? 'has started' : 'could not be read'}`);
+        continue;
+      }
       if (!(await cancelRun(gh, c, x.run))) continue;
       const e: CiQueueEntry = { ref: x.ref, head: x.head, run: x.run, since: iso(x.since), why: 'queue' };
       s.entries = [...s.entries.filter((y) => y.ref.toLowerCase() !== x.ref.toLowerCase()), e];
@@ -270,6 +285,24 @@ export class CiQueueWatch {
     s.lookedAt = iso(now);
     if (!dry || plan.cancel.length || prev?.lookedAt === undefined || now - Date.parse(prev.lookedAt) > 5 * 60_000) this.d.ledger.putCiQueue(c.repo, s);
     if (plan.cancel.length || plan.admit.length) this.log(queueLine(c.repo, s, c.queue.mode));
+  }
+
+  /**
+   * w10518: the runners no pull request may use (lower-cased names), read from the org's runner groups every
+   * RESERVED_READ_MS; when GitHub refuses (some tokens get a 403 there), the last list read, else the repo's configured one.
+   */
+  private async reservedOf(gh: Runner, c: RepoCi, org: string): Promise<Set<string>> {
+    const now = this.now();
+    let r = this.reserved.get(c.repo);
+    if (!r || now - r.at >= RESERVED_READ_MS) {
+      const names = await reservedRunners(gh, org).catch((e: Error) => {
+        this.log(`${c.repo}: runner groups not read (${e.message.slice(0, 160)}); reserved runners: ${(r?.names ?? c.queue.reserved ?? []).join(', ') || 'none'}`);
+        return undefined;
+      });
+      r = { at: now, names: names ?? r?.names ?? c.queue.reserved ?? [] };
+      this.reserved.set(c.repo, r);
+    }
+    return new Set(r.names.map((n) => n.toLowerCase()));
   }
 
   /** Jobs queued for the gate's pool by runs the queue does not order (other PRs, the trunk, releases): their queued jobs read. */
