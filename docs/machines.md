@@ -3128,8 +3128,10 @@ LothDesktop and Beast, not just when BEAST is full").
   as `steam_client` when it changed (and after each hello); the portal keeps it on the machine record (`Machine.steam`)
   after `sanitizeSteamClient`, and `list_machines` says it ("Steam: Lothsahn (signed in)"). It reads only Steam's own keys
   and files, never scanning a drive: on Windows `reg query HKCU\Software\Valve\Steam /v SteamPath`, that folder's
-  `steam.exe`, `reg query HKCU\Software\Valve\Steam\ActiveProcess /v ActiveUser` (the signed-in account's 32-bit id; 0
-  when signed out) and `tasklist` for `steam.exe`; on Linux and macOS Steam's `registry.vdf` (the same keys) and `pgrep`.
+  `steam.exe`, `reg query HKCU\Software\Valve\Steam\ActiveProcess` (`ActiveUser`, the signed-in account's 32-bit id or 0
+  when signed out, and `pid`, the running client's PID) and `tasklist /FI "PID eq <pid>"` to verify that exact PID is a
+  live `steam.exe` (w10717: a stale `ActiveProcess` with a missing, dead, or reused PID reads as not running); on Linux
+  and macOS Steam's `registry.vdf` (the same keys, cross-checked against `ActiveProcess\pid` when present) and `pgrep`.
   The display name and offline-mode setting come from `<Steam>/config/loginusers.vdf`, the entry whose SteamID64 is
   76561197960265728 + the account id; its login name (`AccountName`) is never kept, logged or sent. *Measured on
   LothDesktop (2026-10-28):* SteamPath `c:/games/steam`, ActiveUser 7155839 (SteamID64 76561197967421567), steam.exe
