@@ -773,12 +773,13 @@ A slot the worker already holds is never judged. When it switches to another bra
 take is dated anew, so the others' sums count its build for an hour from the switch, and the record of the need its last
 hand-over was judged goes, since the switch was not judged (w8948). A slot a sweep freed and gives back is judged like any
 hand-over and dated anew. With several free slots, the first that fits is handed over. daemon.json `ffuTakeAdmissionMode` (every OS):
-- `warn` (the default): refuses nothing. Every judged hand-over writes one line to `ffu-sandboxes/take-sweep.log`
+- `warn`: refuses nothing. Every judged hand-over writes one line to `ffu-sandboxes/take-sweep.log`
   (`<iso> ffu-slot w8726 admission (warn): fits|would wait|warm, nothing to check: needs N GB, M GB free (...) for <session>`),
   and a would-wait one is said to the taker too. GB are printed with one decimal, rounded the verdict's way (a refusal shows
   free disk and the room rounded down and the need rounded up, a fit the other way round), so a line never reads "needs 14,
   14 left" beside "would wait" as m3's whole numbers did on 2026-12-07 when the room was 13.5 to 14 GB (w8782, w8948).
-- `on`: a take that does not fit first asks the daemon for the ffu first clean-up step (the released slots' targets,
+- `on` (the default on every computer since w10363, lothsahn 2026-12-23: "Yes, make it wait on every computer, as the m3
+  already does."; every install and update raises a machine to it): a take that does not fit first asks the daemon for the ffu first clean-up step (the released slots' targets,
   w6044/w8603; `CleanupRunner.firstForTake`, at most every 5 min, only with the stale-output step on, never beside a pass
   still in its own first step, nor during a timed run's hold above its floor, and only for a session that slots.json shows
   in line refused for disk), and looks again only when the step freed something. Still short, it answers as "no free
@@ -797,7 +798,9 @@ hand-over and dated anew. With several free slots, the first that fits is handed
 The daemon sets `FF_FFU_TAKE_ADMISSION` for its brokered takes and every agent, says the mode in its start line and writes
 `<root>/ffu-take-admission.json`, which every take reads first (as `ffu-take-sweep.json`). A take run by hand outside FF
 Factory checks nothing. Recovery: `off` and restart the daemon. From the portal: `ops_worker machine_update` with
-`ffu_take_admission: "on"` (or `"warn"`, `"off"`), which writes daemon.json for the daemon's next start.
+`ffu_take_admission: "warn"` (or `"off"`, `"on"`), which writes daemon.json for the daemon's next start; a lowering is kept in
+`machineStandardKeep`, so later updates leave it there until `"on"` is given again. What it cost on m3 (measured from its
+`take-sweep.log`, 2026-12-10 to 12-23): 37 waits with a recorded end, median 16 min, mean 32, longest 199.
 
 **Alone during a pass that is not low (w6044 stage 3).** A low-space tick, an asked pass or a critical one that meets a
 pass in flight that is not low (an hourly one) runs the first step alone, at low (`CleanupRunner`'s `firstAlone`,

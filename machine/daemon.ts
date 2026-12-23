@@ -641,8 +641,8 @@ export interface DaemonConfig {
   ffuTakeSweepMode?: 'off' | 'warn' | 'on';
   /**
    * w8726: daemon.json `ffuTakeAdmissionMode`, every OS: whether `ffu-slot take` waits when the disk cannot hold the cold
-   * build its hand-over will cause (machine/ffuSlotAdmission.ts). warn (the default): log "would wait: needs N GB, M GB free"
-   * in ffu-sandboxes/take-sweep.log and refuse nothing; on: ask the ffu first clean-up step, then answer exit 4 as "no free
+   * build its hand-over will cause (machine/ffuSlotAdmission.ts). warn: log "would wait: needs N GB, M GB free"
+   * in ffu-sandboxes/take-sweep.log and refuse nothing; on (the default, w10363): ask the ffu first clean-up step, then answer exit 4 as "no free
    * slot" does; off: nothing. Set for the daemon's own brokered takes and every agent it starts (FF_FFU_TAKE_ADMISSION).
    * Takes effect at the next start. `ops_worker machine_update ffu_take_admission` writes it.
    */

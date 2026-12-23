@@ -498,6 +498,7 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
 | workerSsh | refuse | unset, off | |
 | workerIntegrityLockGameData (Windows) | true | unset, false | |
 | ffuSlotLease (w8630) | on | unset, off (`start`, w5616 stage 3, is left as it is) | |
+| ffuTakeAdmissionMode (w10363) | on | unset, off, warn | |
 | machineConfig | enforce | anything but enforce (unless `--machine-config` is given) | |
 
 - The heal only raises a value from the list. A value it does not know is left alone and stays on the warning line.
