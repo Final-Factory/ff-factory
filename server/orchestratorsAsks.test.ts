@@ -1060,24 +1060,24 @@ test("w3606: an owner changes the other owner's priority in their own words; out
   await until('Ben is told', () => heard(ben.info.id, '[from another owner]').some((e) => e.text.startsWith('[from another owner] Lothsahn changed its priority normal → urgent, on your w1')));
 });
 
-test("w3606: a member's request, or a question waiting on a member, stays theirs even in an owner's own turn", async (t) => {
-  const { store, dispatcher, chat, call, says, loth } = await crossOwnerQuestion(t);
+test("w10806: an owner answers, reprioritizes, or moves a member's request in their own words, notifying the member's orchestrator; a member still cannot act on another person's request", async (t) => {
+  const { store, dispatcher, chat, call, says, loth, heard } = await crossOwnerQuestion(t);
   const cara = chat(CARA);
   cara.lastFrom = 'human';
   await call(cara.info, 'request_work', { title: "Cara's thing", brief: 'x' });
   await call(dispatcher().info, 'decide_work', { id: 'w2', action: 'ask', note: 'Which one?', questions: [{ question: 'Which?', options: [{ label: 'A', recommended: true }, { label: 'B' }] }] });
-  says('Answer it: A. And make it urgent, and give its question to me.');
-  assert.match((await call(loth.info, 'update_work', { id: 'w2', note: 'A' })).text, /^ERROR: w2 is Cara's request, not Lothsahn's: an owner adds notes only to another owner's request/);
-  assert.match((await call(loth.info, 'update_work', { id: 'w2', priority: 'urgent' })).text, /its priority stays its people's to change/);
-  assert.match((await call(loth.info, 'update_work', { id: 'w2', question_for: 'lothsahn' })).text, /^ERROR: w2 is Cara's request, not Lothsahn's: its question stays with whoever it waits on/);
-  assert.equal(store.work.get('w2')!.status, 'question');
-  // Ben's question handed to Cara stays Cara's.
-  const ben = chat(BEN);
-  ben.lastFrom = 'human';
-  assert.equal((await call(ben.info, 'update_work', { id: 'w1', question_for: 'cara' })).isError, false);
-  says('Answer w1: keep it.');
-  assert.match((await call(loth.info, 'update_work', { id: 'w1', note: 'keep it' })).text, /w1's question waits on Cara, not on an owner: it stays theirs/);
-  assert.deepEqual(store.work.get('w1')!.question!.for, [CARA]);
+  says('Make w2 urgent and answer it: A.');
+  const prio = await call(loth.info, 'update_work', { id: 'w2', priority: 'urgent' });
+  assert.equal(prio.isError, false, prio.text);
+  assert.equal(store.work.get('w2')!.priority, 'urgent');
+  const ans = await call(loth.info, 'update_work', { id: 'w2', note: 'A' });
+  assert.equal(ans.isError, false, ans.text);
+  assert.equal(store.work.get('w2')!.status, 'new');
+  assert.match(store.work.get('w2')!.log.join('\n'), /Lothsahn \(an owner, on Cara's request/);
+  await until('Cara is told', () => heard(cara.info.id, '[from another owner]').some((e) => e.text.includes('w2')));
+  // A member still cannot act on another person's request.
+  assert.match((await call(cara.info, 'update_work', { id: 'w1', note: 'keep it' })).text, /only an owner/);
+  assert.match((await call(cara.info, 'update_work', { id: 'w1', priority: 'urgent' })).text, /only an owner/);
 });
 
 test('w3615: w3533 as it happened: its blocker cancelled, the [needs you] question sent, a note outside Ben\'s turn, the dispatcher settles it as blocked on another request: Blocked, the question closed, Ben\'s card withdrawn and Ben told', async (t) => {

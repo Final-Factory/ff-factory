@@ -386,8 +386,9 @@ export function pinnedDispatcherEnv(cfg: Pick<Config, 'claudeAccounts'>, ctx: Va
 }
 
 /** What a machine run starts with (machineRunEnv): its environment, whether it drops the daemon's own credentials, and its account for people. */
-/** w8912: whether a role's sessions run on agy (config agentProvider, handed to the vault context as providerOf). */
+/** w8912: whether a role's sessions run on agy (config agentProvider, handed to the vault context as providerOf). ops stays on Claude (w10806). */
 export function runsOnAgy(role: string, ctx: VaultContext | undefined = vaultContext()): boolean {
+  if (role === 'ops') return false;
   return !!ctx?.providerOf && (PROVIDER_ROLES as readonly string[]).includes(role) && ctx.providerOf(role as ProviderRole) === 'agy';
 }
 
@@ -544,8 +545,8 @@ export function poolRunEnv(run: { role: 'orchestrator' | 'ops'; personId: string
   // w9516: when the caller (orchestratorEnv) already resolved the model list / fallback to Claude, stay on Claude so
   // applyAccountConfig and orchestratorEnv never disagree (and never start a coordinator on agy without FF_AGY_HOME).
   const agyPool = run.ownPool || !run.personId ? run.personId : (ctx.poolOf?.(run.personId) ?? run.personId);
-  if (!run.claudeOnly && runsOnAgyNow(run.dispatcher || run.ownPool ? 'dispatcher' : run.role, agyPool, ctx)) {
-    const a = agySessionEnv(run.personId, run.dispatcher || run.ownPool ? 'the dispatcher' : run.role === 'ops' ? 'the orchestration worker' : 'an orchestrator', ctx, true, undefined, agyPool);
+  if (run.role !== 'ops' && !run.claudeOnly && runsOnAgyNow(run.dispatcher || run.ownPool ? 'dispatcher' : run.role, agyPool, ctx)) {
+    const a = agySessionEnv(run.personId, run.dispatcher || run.ownPool ? 'the dispatcher' : 'an orchestrator', ctx, true, undefined, agyPool);
     return { env: { ...hostBaseEnv(), ...a.env }, account: a.account };
   }
   const what = run.ownPool ? 'the dispatcher (claudeAccounts.dispatcher names this pool)' : run.role === 'ops' ? 'the orchestration worker' : 'an orchestrator';
