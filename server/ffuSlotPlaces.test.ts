@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DAEMON_BACK_MS, LOCK_LONG_TAG, LOOK_LOCK, ffuSlotBrokered, ffuSlotMain, readSlotState, releaseSlot, sessionPriority, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { DAEMON_BACK_MS, LOCK_LONG_TAG, LOOK_LOCK, ffuSlotBrokered, ffuSlotMain, readSlotState, releaseSlot, sessionPriority, slotCheckout, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import { PLACES_DIR, REFUSAL_FRESH_MS, lookWithoutRun, readPlace } from '../machine/ffuSlotPlaces.ts';
 import { RpcDropped, RpcRefused, RpcUnavailable } from '../machine/daemonRpc.ts';
 
@@ -158,8 +158,10 @@ test("w10397: a take that finds every slot held judges them outside the slots' l
   const { root, remote } = world(t);
   takeSlot(at(root, 'aaaa1111', NOW, { live, owners, max: 2 }), { remote });
   takeSlot(at(root, 'cccc3333', NOW + 1000, { live, owners, max: 2 }), { remote });
+  // One holder stopped with work it did not push: judging its slot reads git.
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot2'), 'unsaved.rs'), '// work\n');
   const lock = path.join(base(root), '.lock');
-  const b = at(root, 'bbbb2222', NOW + 10 * MIN, { live, owners, max: 2 });
+  const b = at(root, 'bbbb2222', NOW + 2 * MIN, { live: live.filter((s) => s !== 'cccc3333'), owners, max: 2 });
   const under: string[] = [];
   let steps = 0;
   const git = b.git;
@@ -183,6 +185,34 @@ test("w10397: a take that finds every slot held judges them outside the slots' l
   a.sleep = () => assert.fail('the release waited');
   releaseSlot(a);
   assert.equal(readSlotState(root).slots.find((s) => s.id === 'slot1')?.holder, undefined);
+});
+
+test('w10397: a take refused because every holder runs starts no git, however old the refs; one whose slots need git to judge fetches first', (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW, { live, owners, max: 1 }), { remote });
+  const fetchHead = path.join(base(root), 'repo', 'FETCH_HEAD');
+  const hourAgo = (NOW - 60 * MIN) / 1000;
+  fs.utimesSync(fetchHead, hourAgo, hourAgo);
+  const counted = (d: FfuSlotDeps) => {
+    const calls: string[] = [];
+    const git = d.git;
+    d.git = (...x) => {
+      calls.push(x[0].join(' '));
+      return git(...x);
+    };
+    return calls;
+  };
+  const b = at(root, 'bbbb2222', NOW + 5 * MIN, { live, owners, max: 1 });
+  const calls = counted(b);
+  assert.throws(() => takeSlot(b, { remote }), /all 1 ffu slots are held \(slot1: held by aaaa1111, which runs/);
+  assert.deepEqual(calls, []);
+  // Its holder stopped: whether its work is pushed decides, so the refs are fetched before the slot is judged.
+  const c = at(root, 'bbbb2222', NOW + 6 * MIN, { live: live.filter((x) => x !== 'aaaa1111'), owners, max: 1 });
+  const more = counted(c);
+  assert.equal(takeSlot(c, { remote }), 'slot1');
+  const fetched = more.findIndex((x) => x.startsWith('fetch') && x.endsWith('origin'));
+  assert.ok(fetched >= 0);
+  assert.ok(!more.slice(0, fetched).some((x) => x.startsWith('status')), 'no slot judged on the old refs');
 });
 
 test("w10397: a take that can have a slot fetches outside the slots' lock, in line meanwhile, and gets the newest commits", (t) => {
