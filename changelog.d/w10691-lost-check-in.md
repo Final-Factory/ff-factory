@@ -8,3 +8,4 @@
 - **Two wrong states on the Work page** (w10691, lothsahn). A merged request with a step left, whose worker is stopped with
   no check-in or wait to bring it back, shows Stalled after ten minutes, not "Merged, follow-up pending". A worker's CI wait
   or CI hold on a pull request that several of its requests share shows on all of them, not only the one that recorded it.
+- When a worker waits on one of its requests (its CI, say), its other requests show that wait too instead of Stalled, and nobody is told that work behind them may wait forever.

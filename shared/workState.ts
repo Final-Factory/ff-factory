@@ -45,7 +45,7 @@ import { needsAwayText } from './availability.ts';
 import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Requester, type SessionInfo, type WorkItem } from './types.ts';
 import { agentState, comesBackByItself, holdsSandbox, hostFailureText } from './agentState.ts';
 import { isFetchingDetail } from './attachments.ts';
-import { gatesName, gatesOf, onRequest } from './blockers.ts';
+import { gatesName, gatesOf, onRequest, waitElsewhere } from './blockers.ts';
 import { admitsPriority, ffuSlotsPass, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
 import { lostLine, lostStands } from './lostCheckIn.ts';
@@ -1456,7 +1456,9 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   if (shared) return blockedLive(shared.gates, f.now, ` (recorded on ${shared.id}, the same worker's and pull request's)`);
 
   // The cleanup stalled it: its own reason, which says more than anything derived here (w418: kept as it is).
-  if (w.stalled) return { state: 'stalled', why: `${w.stalled.kind}: ${w.stalled.reason}` };
+  // w10691: not while its worker's wait on another of its requests is open (used below, after a wait on a person).
+  const elsewhere = waitElsewhere(w, f.items, (id) => !!f.session(id));
+  if (w.stalled && !elsewhere) return { state: 'stalled', why: `${w.stalled.kind}: ${w.stalled.reason}` };
 
   // w1841: what each of its workers last said about it, also one that went on to other work since (its last report on it in
   // the log). (c) A wait on a person stands whichever worker said it (w1782: item 3 waited on Ben's pick through ac694f80
@@ -1491,6 +1493,9 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // w2870: a wait on the orchestrator's step, said in its log, wins over "Merged, follow-up pending" (w2833 read so for 2.5 h).
   const orchLate = lines.find((x) => !weighed(x) && orchestratorAskIn(x.l.line) && stands(atOf(x), names(w.requesters), x.l.line));
   if (orchLate) return orchestratorLive(w, orchLate.s.id, orchLate.l.line);
+
+  // w10691: its worker waits on another of its requests, whose gate's end resumes it for this one too.
+  if (elsewhere) return blockedLive(gatesOf(elsewhere), f.now, ` (recorded on ${elsewhere.id}, which the same worker holds and which resumes it)`);
 
   // Merged, follow-up pending: its pull requests merged, none is open, and the request is still open.
   const prs = w.prs ?? [];
