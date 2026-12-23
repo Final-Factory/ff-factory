@@ -212,7 +212,7 @@ export const DEV_DRIVE_GROW_REFUSAL = /the Dev Drive is being grown to \d+ GB/;
  * lingeringRefusal): the worker's old agent host is still stopping, a child's parent grows the drive, its sandbox is still
  * being set up. The message waits in the queue; before, it left the worker in error and a check-in was gone.
  */
-export const PASSING_REFUSAL = /is still being stopped; (?:send again|the sandbox is free once)|parent hold\); send again|^sandbox \S+ is creating\b/;
+export const PASSING_REFUSAL = /is still being stopped; (?:send again|the sandbox is free once)|parent hold\); send again|^sandbox \S+ is (?:creating|cleanup)\b/;
 
 /** What the send queue takes of a kept message. */
 const messageOf = (m: Pick<UnreportedSend, 'uuid' | 'text' | 'from' | 'images' | 'requestedBy' | 'attachments'>) => ({ uuid: m.uuid, text: m.text, from: m.from, images: m.images, requestedBy: m.requestedBy, attachments: m.attachments });

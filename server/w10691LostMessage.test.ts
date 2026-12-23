@@ -180,10 +180,14 @@ test('w10691: a worker stopped on purpose gets nothing sent again', async (t) =>
   assert.deepEqual(w.users(), ['first']);
 });
 
-test('w10691: a start refused for something that passes keeps the check-in queued', async (t) => {
+for (const refused of [
+  'its previous agent host (pid 24748) is still being stopped; send again in a minute',
+  // 2026-12-23 15:49Z: a worker's check-in fired while its released sandbox was trimmed, and it stayed in error.
+  'sandbox slot3 is cleanup (trimming the Library caches (released))',
+]) test(`w10691: a start refused for something that passes keeps the check-in queued: ${refused}`, async (t) => {
   const w = await setup(t);
   await w.stopped();
-  losses.push({ refused: 'its previous agent host (pid 24748) is still being stopped; send again in a minute' });
+  losses.push({ refused });
   w.sessions.send(w.id, WAKE, 'system');
   await until('refused', () => losses.length === 0);
   await wait(100);
