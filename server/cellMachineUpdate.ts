@@ -383,7 +383,7 @@ export function formatCellMachineUpdateReport(project: string, workId: string, s
 export interface HubCellMachineUpdateDeps {
   hasCell(project: string): boolean;
   call(project: string, path: string, body: unknown): Promise<{ status: number; body: string }>;
-  tell(person: Requester, text: string): void;
+  tell(person: Requester, text: string, callerSessionId?: string): void;
   log(line: string): void;
   pollMs?: number;
   maxWaitMs?: number;
@@ -415,6 +415,7 @@ export class HubCellMachineUpdates {
     flags?: LinkUpdateFlags;
     tools: boolean;
     restartAfterTools: boolean;
+    callerSessionId?: string;
   }): Promise<string> {
     if (!this.d.hasCell(o.project)) {
       throw new Error(`project "${o.project}" has no configured cell on this hub`);
@@ -438,14 +439,14 @@ export class HubCellMachineUpdates {
     const jobId = parsed.jobId;
     const named = o.flags ? Object.entries(o.flags).map(([k, v]) => `${k} ${v}`).join(', ') : '';
     this.d.log(`ops-worker: ${o.person.userId} started daemon-link update of ${o.machine} in cell "${o.project}" for ${o.workId} (job ${jobId.slice(0, 8)}, tools=${o.tools}, restartAfterTools=${o.restartAfterTools})`);
-    void this.poll(o.project, o.machine, o.workId, o.person, jobId);
+    void this.poll(o.project, o.machine, o.workId, o.person, jobId, o.callerSessionId);
     const toolsNote = o.tools
       ? ` Once the update succeeds, the cell will run the agent tools step (form: 'tools')${o.restartAfterTools ? ' and restart the daemon so it picks up the newly installed pinned binaries' : ''}.`
       : '';
     return `Updating ${o.machine} in project "${o.project}" over its daemon's link (w10760; job ${jobId.slice(0, 8)}, no ssh, no worker job)${named ? ` with ${named}` : ' with no setting changed'}.${toolsNote} The hub will send its outcome to you as a [machine update] message when it ends. It does not close ${o.workId}: tell ${o.person.displayName} what it says, and close the request with update_work once it is done.`;
   }
 
-  private async poll(project: string, machine: string, workId: string, person: Requester, jobId: string): Promise<void> {
+  private async poll(project: string, machine: string, workId: string, person: Requester, jobId: string, callerSessionId?: string): Promise<void> {
     const deadline = this.now() + this.maxWaitMs;
     let consecutiveErrors = 0;
     while (this.now() < deadline) {
@@ -460,21 +461,21 @@ export class HubCellMachineUpdates {
           snap = undefined;
         }
         if (snap?.done) {
-          this.d.tell(person, formatCellMachineUpdateReport(project, workId, snap));
+          this.d.tell(person, formatCellMachineUpdateReport(project, workId, snap), callerSessionId);
           return;
         }
         continue;
       }
       if (r.status === 404) {
-        this.d.tell(person, `[machine update for ${workId}] ${machine} (project ${project}) update job ${jobId.slice(0, 8)} is no longer known to the cell (the cell may have restarted while the job ran). Check ${machine}'s status in project "${project}" to see whether the update landed.`);
+        this.d.tell(person, `[machine update for ${workId}] ${machine} (project ${project}) update job ${jobId.slice(0, 8)} is no longer known to the cell (the cell may have restarted while the job ran). Check ${machine}'s status in project "${project}" to see whether the update landed.`, callerSessionId);
         return;
       }
       consecutiveErrors++;
       if (consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
-        this.d.tell(person, `[machine update for ${workId}] lost contact with cell "${project}" while polling ${machine}'s update job ${jobId.slice(0, 8)} (last status ${r.status || 'unreachable'}). Check ${machine}'s status in project "${project}".`);
+        this.d.tell(person, `[machine update for ${workId}] lost contact with cell "${project}" while polling ${machine}'s update job ${jobId.slice(0, 8)} (last status ${r.status || 'unreachable'}). Check ${machine}'s status in project "${project}".`, callerSessionId);
         return;
       }
     }
-    this.d.tell(person, `[machine update for ${workId}] timed out waiting for ${machine}'s daemon-link update job ${jobId.slice(0, 8)} in project "${project}" after ${Math.round(this.maxWaitMs / 60_000)} min. Check ${machine}'s status in project "${project}".`);
+    this.d.tell(person, `[machine update for ${workId}] timed out waiting for ${machine}'s daemon-link update job ${jobId.slice(0, 8)} in project "${project}" after ${Math.round(this.maxWaitMs / 60_000)} min. Check ${machine}'s status in project "${project}".`, callerSessionId);
   }
 }

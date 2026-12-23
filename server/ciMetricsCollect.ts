@@ -12,6 +12,7 @@ import type { Store } from './store.ts';
 import { dryRun } from './dryRun.ts';
 import { budgetOf, GH_LOW_REMAINING, ghGet } from './ghBudget.ts';
 import { ghRunner } from './githubTokens.ts';
+import { GROUP_RECHECK_BRANCH_PREFIX } from './groupedRecheck.ts';
 import { requestsForPr } from './masterBatch.ts';
 import { testHistorySettings } from './testHistoryCi.ts';
 import {
@@ -111,7 +112,8 @@ export function stepCategoryOf(name: string): CiStepCategory {
 /** Extract green_reuse's change key, and whether an earlier green's mark was found, from ffu gate step names (zero log
  *  downloads). cacheHit is 1 when it was, else null (no earlier green, or not found). w10400: actions/cache's cache-hit
  *  is `true` only on an exact key and ffu restores by prefix, so `--hit "false"` means restored too. A mark the API
- *  recovered shows only in the `mark=` step name. */
+ *  recovered shows only in the `mark=` step name. `mark=grouped` (w10798): a grouped repeat check, whose pull requests
+ *  were all green before; it restores no mark, so the scoreboard's hit rate leaves those runs out. */
 export function extractGreenReuseInfo(steps: readonly { name: string }[]): { greenKey: string | null; cacheHit: 0 | 1 | null } {
   let greenKey: string | null = null;
   let cacheHit: 0 | 1 | null = null;
@@ -119,7 +121,7 @@ export function extractGreenReuseInfo(steps: readonly { name: string }[]): { gre
     if (!s.name.includes('green_reuse.py')) continue;
     const km = /--key\s+"?([0-9a-f]{12,64})"?/i.exec(s.name);
     if (km) greenKey = km[1]!.toLowerCase();
-    if (/--hit\s+"?(?:true|false)"?/i.test(s.name) || /\bmark=(?:cache|api)\b/.test(s.name)) cacheHit = 1;
+    if (/--hit\s+"?(?:true|false)"?/i.test(s.name) || /\bmark=(?:cache|api|grouped)\b/.test(s.name)) cacheHit = 1;
   }
   return { greenKey, cacheHit };
 }
@@ -197,6 +199,8 @@ export function classifyRunReason(
   if ((ev === 'push' || ev === 'workflow_dispatch') && (br === 'main' || br === 'master' || br === 'pre-1.0')) {
     if (wf === 'ci.yml' || wf === 'mainhash.yml') return 'main-batch';
   }
+  // w10798: FF Factory's grouped repeat check of already-green pull requests (server/groupedRecheck.ts); it has no single PR.
+  if (ev === 'workflow_dispatch' && br.startsWith(GROUP_RECHECK_BRANCH_PREFIX)) return 'recheck';
   if (ev === 'schedule') return 'schedule';
   if (ev === 'pull_request' || ev === 'pull_request_target') {
     const greenHit = jobs.some((j) => j.cacheHit === 1);

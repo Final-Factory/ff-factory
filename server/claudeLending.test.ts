@@ -293,3 +293,126 @@ test("w8912: an owner's Antigravity CLI sign-in is lent like a Claude token, and
   assert.deepEqual(cell.syncFromHub([renamed[0]], (p) => p === 'ben').removed, ['vault-ben-4']);
   assert.equal(cell.agyFor('ben'), undefined);
 });
+
+test('w10803: remote cell receives lent entries granted to assigned or enrolled worker machines, not cell.machine alone', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w10803-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const l = new ClaudeLending(dir);
+  const p = people('ben', {});
+  l.set('ben', 'lens-scout', true);
+  const pools: Record<string, LentClaude[]> = {
+    ben: [
+      lent('b1', 'vault-ben-all', A, { machines: ['*'] }),
+      lent('b2', 'vault-ben-host', B, { machines: ['beast'] }),
+      lent('b3', 'vault-ben-cassidy', C, { machines: ['cassidy-pc'] }),
+      lent('b4', 'vault-ben-m5', D, { machines: ['M5'] }),
+      lent('b5', 'vault-ben-other', E, { machines: ['unrelated-box'] }),
+    ],
+  };
+  const got = lentFor({ id: 'lens-scout', remote: true, machine: 'beast', machines: ['cassidy-pc', 'm5'] }, p, l, (o) => pools[o] ?? []) ?? [];
+  assert.deepEqual(got.map((e) => e.name), ['vault-ben-all', 'vault-ben-host', 'vault-ben-cassidy', 'vault-ben-m5']);
+});
+
+test('w10803: transient probe failure (status 0 / 5xx) uses bounded short backoff (15s -> 30s -> 60s) instead of 10m suppression and discovers cell machines on recovery', { timeout: 30_000 }, async (t) => {
+  const secrets = fs.mkdtempSync(path.join(os.tmpdir(), 'w10803-probe-'));
+  t.after(() => fs.rmSync(secrets, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(secrets, 'cells'));
+  fs.writeFileSync(path.join(secrets, 'cells', 'lens'), `${randomBytes(32).toString('hex')}\n`);
+
+  let mode: 'drop' | '503' | 'ok' = 'drop';
+  const received: string[] = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c: Buffer) => (body += c));
+    req.on('end', () => {
+      if (req.url !== '/internal/claude') return void res.end('{}');
+      received.push(body);
+      const parsed = JSON.parse(body) as { probe?: boolean };
+      if (parsed.probe) {
+        if (mode === 'drop') {
+          req.socket.destroy();
+          return;
+        }
+        if (mode === '503') {
+          res.statusCode = 503;
+          return void res.end('{"error":"vault temporarily locked"}');
+        }
+        res.statusCode = 200;
+        return void res.end(JSON.stringify({ probe: 'ok', machines: ['cassidy-pc'] }));
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ added: ['vault-ben-cassidy'], adopted: [], rotated: [], updated: [], removed: [], problems: [] }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const port = (server.address() as { port: number }).port;
+  const cells = [{ id: 'lens', protocol: 'http:' as const, host: '127.0.0.1', port, remote: true }];
+
+  let clockMs = 1_000_000;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w10803-lending-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lending = new ClaudeLending(dir);
+  const p = people('ben', {});
+  lending.set('ben', 'lens', true);
+  const entries = [lent('b1', 'vault-ben-cassidy', A, { machines: ['cassidy-pc'] })];
+
+  const proxy = new CellProxy({
+    auth: { accounts: () => [], roleIn: () => undefined } as unknown as Auth,
+    projects: { cells: () => cells, list: () => [] } as unknown as Projects,
+    secretsDir: secrets,
+    machineLinkMode: () => 'tailnet' as never,
+    publicUrl: () => undefined,
+    send: () => undefined,
+    log: () => undefined,
+    now: () => clockMs,
+    claude: (cell) => lentFor({ id: cell.id, remote: cell.remote, machine: 'beast', machines: proxy.enrolledMachinesOf(cell.id) }, p, lending, () => entries),
+  });
+
+  // 1st failure (status 0 / connection cut): 15s backoff, NOT 10m sent suppression.
+  await proxy.pushAll();
+  assert.equal(received.length, 1, 'initial probe sent');
+  assert.equal((proxy as unknown as { sent: Map<string, unknown> }).sent.has('lens /internal/claude'), false, 'transient probe failure does not write sent map');
+
+  // Within 15s backoff: skipped.
+  clockMs += 10_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 1, 'suppressed during 15s backoff');
+
+  // At 15s: retries (2nd failure, 503 -> 30s backoff).
+  mode = '503';
+  clockMs += 5_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 2, 'retried promptly at 15s');
+
+  // At +20s (< 30s): skipped.
+  clockMs += 20_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 2, 'suppressed during 30s backoff');
+
+  // At +30s: retries (3rd failure, 503 -> 60s backoff).
+  clockMs += 10_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 3, 'retried at 30s');
+
+  // At +59s (< 60s): skipped.
+  clockMs += 59_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 3, 'suppressed during 60s backoff');
+
+  // At +60s: retries (4th failure -> still capped at 60s, never 120s or 10m).
+  clockMs += 1_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 4, 'retried at 60s');
+
+  // At +60s again: cell recovers and reports enrolled worker machine cassidy-pc -> immediately receives lent entry!
+  mode = 'ok';
+  clockMs += 60_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 6, 'probe succeeded at bounded 60s cap and immediately pushed entries');
+  const pushed = JSON.parse(received[5]) as { entries: LentClaude[] };
+  assert.deepEqual(pushed.entries.map((e) => e.name), ['vault-ben-cassidy'], 'entry granted to discovered enrolled worker machine was delivered');
+});

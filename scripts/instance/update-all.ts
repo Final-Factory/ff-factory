@@ -91,7 +91,7 @@ export interface InstanceList {
 
 export interface State {
   leader?: { sha: string; since: string };
-  /** Commits that failed here, with the instance that failed them: not tried again. */
+  /** Commits that failed on a specific instance, keyed by `${instance}:${sha}` (w10801; legacy bare-sha keys are migrated on read). */
   failed: Record<string, { instance: string; at: string; error: string }>;
   /** The last roll of each instance. */
   last: Record<string, { at: string; from?: string; to: string; ok: boolean; note: string }>;
@@ -189,6 +189,70 @@ export class StepTimeout extends Error {
 }
 export const isTimeout = (e: unknown) => !!(e && typeof e === 'object' && (e as { timedOut?: unknown }).timedOut === true);
 
+/** w10801: On Windows, non-elevated checkouts/worktrees fail on repo symlinks (e.g. AGENTS.md) unless core.symlinks=false. */
+export const winGitFlags = (platform: NodeJS.Platform = process.platform): string[] =>
+  platform === 'win32' ? ['-c', 'core.symlinks=false'] : [];
+
+/** w10801: Preserve full git error output instead of truncating to the last 2 lines (cap only huge output, keeping both head and tail). */
+export function formatGitError(out: string, maxChars = 4000): string {
+  const joined = out
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join(' | ');
+  if (joined.length <= maxChars) return joined;
+  const half = Math.floor((maxChars - 5) / 2);
+  return `${joined.slice(0, half)} ... ${joined.slice(-half)}`;
+}
+
+/** w10801: Build git worktree add arguments (with -c core.symlinks=false on Windows). */
+export function worktreeAddArgs(staging: string, target: string, platform: NodeJS.Platform = process.platform): string[] {
+  return ['-c', 'advice.detachedHead=false', ...winGitFlags(platform), 'worktree', 'add', '--force', '--detach', staging, target];
+}
+
+/** w10801: Build git checkout arguments (with -c core.symlinks=false on Windows). */
+export function checkoutArgs(target: string, o: { force?: boolean; platform?: NodeJS.Platform } = {}): string[] {
+  return ['-c', 'advice.detachedHead=false', ...winGitFlags(o.platform), 'checkout', '--quiet', ...(o.force ? ['--force'] : []), '--detach', target];
+}
+
+/** w10801: Per-instance failure key in `state.failed`. */
+export const failedKey = (instance: string, sha: string) => `${instance}:${sha}`;
+
+/** w10801: Whether `sha` has already failed on `instance`. */
+export function isFailedFor(state: State, instance: string, sha: string): boolean {
+  return Boolean(state.failed[failedKey(instance, sha)] || state.failed[sha]?.instance === instance);
+}
+
+/** w10801: Distinct instance names that have failed `sha` (supports both scoped and legacy bare-sha keys). */
+export function failedInstancesFor(state: State, sha: string): string[] {
+  const names = new Set<string>();
+  for (const [k, v] of Object.entries(state.failed)) {
+    const idx = k.indexOf(':');
+    if (idx > 0) {
+      if (k.slice(idx + 1) === sha) names.add(k.slice(0, idx));
+    } else if (k === sha && v?.instance) {
+      names.add(v.instance);
+    }
+  }
+  return [...names];
+}
+
+/** w10801: Migrate legacy bare-sha `state.failed` entries to `${instance}:${sha}` backward-compatibly. */
+export function migrateFailed(raw: Record<string, { instance: string; at: string; error: string }> | undefined): Record<string, { instance: string; at: string; error: string }> {
+  const out: Record<string, { instance: string; at: string; error: string }> = {};
+  for (const [k, v] of Object.entries(raw ?? {})) {
+    if (!v || typeof v !== 'object') continue;
+    if (k.includes(':')) {
+      out[k] = v;
+    } else if (typeof v.instance === 'string' && v.instance) {
+      const scoped = failedKey(v.instance, k);
+      out[scoped] ??= v;
+    }
+  }
+  return out;
+}
+
 /**
  * w8913: how long a portal may stay silent, with its task(s) enabled and no roll of ours open, before this updater starts
  * its task (and again after each such wait). A portal starts in well under a minute; its task restarts it only after a
@@ -269,6 +333,7 @@ export function stableTarget(sha: string | undefined, state: State, now: number,
     state.leader = { sha, since: new Date(now).toISOString() };
     return stableMinutes <= 0 ? sha : undefined;
   }
+  if (stableMinutes <= 0) return state.leader.sha;
   return now - Date.parse(state.leader.since) >= stableMinutes * 60_000 ? state.leader.sha : undefined;
 }
 
@@ -281,10 +346,10 @@ export interface TickResult {
 
 /** One pass: pick the target, roll each instance that is not on it, one at a time. */
 /** listed: every name in the whole list when --only cut it down; a marker of one of those is left for a pass that includes it. */
-export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?: boolean; listed?: string[] } = {}): Promise<TickResult> {
+export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?: boolean; listed?: string[]; stopOnFail?: boolean; immediate?: boolean } = {}): Promise<TickResult> {
   const res: TickResult = { rolled: [], skipped: [] };
   const lead = await d.health(l.leader.url);
-  const short = stableTarget(lead, state, d.now(), l.leader.stableMinutes ?? DEFAULTS.stableMinutes);
+  const short = stableTarget(lead, state, d.now(), o.immediate ? 0 : (l.leader.stableMinutes ?? DEFAULTS.stableMinutes));
   const instances = l.instances.filter((i) => i.enabled !== false).map(resolve);
   // w6603: each listed instance's start-portal.sh, against the one new.ts writes now; logged when it changes, never fixed here.
   for (const i of l.instances) {
@@ -400,8 +465,19 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       res.skipped.push(i.name);
       continue;
     }
-    if (d.git(i.app, ['fetch', '--quiet', 'origin']).code !== 0) {
-      d.log(`${i.name}: git fetch failed in ${i.app}; not touched`);
+    let fetchRes: { code: number; out: string };
+    try {
+      fetchRes = d.git(i.app, ['fetch', '--quiet', 'origin']);
+    } catch (e) {
+      if (isTimeout(e)) {
+        d.log(`${i.name}: TIMEOUT: git fetch timed out in ${i.app} (${(e as Error).message}); skipping ${i.name} for this pass`);
+        res.skipped.push(i.name);
+        continue;
+      }
+      throw e;
+    }
+    if (fetchRes.code !== 0) {
+      d.log(`${i.name}: git fetch failed in ${i.app}${fetchRes.out.trim() ? `: ${formatGitError(fetchRes.out)}` : ''}; not touched`);
       res.skipped.push(i.name);
       continue;
     }
@@ -412,7 +488,12 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       continue;
     }
     res.target = full;
-    if (state.failed[full]) {
+    if (isFailedFor(state, i.name, full)) {
+      res.skipped.push(i.name);
+      continue;
+    }
+    const failedElsewhere = failedInstancesFor(state, full);
+    if (failedElsewhere.length >= 2) {
       res.skipped.push(i.name);
       continue;
     }
@@ -482,8 +563,15 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       continue;
     }
     if (!r.ok) {
+      const failedCells = failedInstancesFor(state, full);
+      if (r.prepareFailed && !o.stopOnFail && failedCells.length < 2) {
+        d.log(`${i.name}: ${full.slice(0, 9)} failed in prepare before touching its live folder (${r.note}); skipping ${i.name} only and continuing with remaining instances`);
+        res.skipped.push(i.name);
+        continue;
+      }
       res.failed = i.name;
-      d.log(`${i.name}: ${full.slice(0, 9)} failed (${r.note}); the batch stops here, the instances after it stay where they are`);
+      const why = failedCells.length >= 2 ? `verified bad commit across ${failedCells.length} cells (${failedCells.join(', ')})` : o.stopOnFail ? '--stop-on-fail' : 'live roll failed';
+      d.log(`${i.name}: ${full.slice(0, 9)} failed (${r.note}; ${why}); the batch stops here, the instances after it stay where they are`);
       return res;
     }
     res.rolled.push(i.name);
@@ -492,8 +580,9 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
 }
 
 /** off: task(s) still Disabled after a rollback whose portal answers: the marker is kept and an ALERT raised (w7265).
- *  timedOut: an npm step of the target ran over its limit (w9520): the instance waits retryMinutes, the batch goes on. */
-export type RollResult = { ok: boolean; note: string; down?: boolean; targetFailed?: boolean; off?: string[]; timedOut?: boolean };
+ *  timedOut: an npm/git step of the target ran over its limit (w9520, w10801): the instance waits retryMinutes, the batch goes on.
+ *  prepareFailed: failed in prepare() before touching the live folder (w10801): skips only this cell unless >=2 cells fail or --stop-on-fail. */
+export type RollResult = { ok: boolean; note: string; down?: boolean; targetFailed?: boolean; off?: string[]; timedOut?: boolean; prepareFailed?: boolean };
 
 /** w9520: a roll whose install timed out: said once in plain words, not marked failed, tried again after retryMinutes. */
 function defer(state: State, name: string, target: string, r: RollResult, l: InstanceList, d: Deps) {
@@ -533,7 +622,7 @@ function markerFor(name: string, m: RollMarker, state: State, d: Deps): Mark {
 function finishRoll(i: Resolved, prev: string, target: string, r: RollResult, state: State, d: Deps) {
   const at = new Date(d.now()).toISOString();
   state.last[i.name] = { at, from: prev, to: r.ok ? target : prev, ok: r.ok, note: r.note };
-  if (!r.ok && r.targetFailed !== false) state.failed[target] = { instance: i.name, at, error: r.note };
+  if (!r.ok && r.targetFailed !== false) state.failed[failedKey(i.name, target)] = { instance: i.name, at, error: r.note };
   if (r.down) alert(state, i.name, `${r.note}: it does not answer after the roll; a person must look`, d);
   else if (r.ok) clearAlert(state, i.name, `verified on ${target.slice(0, 9)}`, d);
   // Back up, but a task stays Disabled (the daemon's Enable refused): kept open, so the next pass's heal enables it.
@@ -635,7 +724,7 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
   const answers = await d.health(`http://127.0.0.1:${i.port}`);
   // Died in the rollback: the target had failed. Only the old commit answering closes it; anything else is put back.
   const cur = m.step === 'rollback' && answers && !sameCommit(answers, m.from.slice(0, 12)) ? undefined : answers;
-  if (cur && m.step === 'rollback' && !m.leadOnly) state.failed[m.to] ??= { instance: i.name, at: new Date(d.now()).toISOString(), error: 'it failed, and the updater died putting the old commit back' };
+  if (cur && m.step === 'rollback' && !m.leadOnly) state.failed[failedKey(i.name, m.to)] ??= { instance: i.name, at: new Date(d.now()).toISOString(), error: 'it failed, and the updater died putting the old commit back' };
   if (cur) {
     const onTarget = sameCommit(cur, m.to.slice(0, 12));
     if (onTarget && !fs.existsSync(path.join(i.dataDir, 'update.verified.json'))) {
@@ -679,8 +768,9 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
   // The target failed on this computer since, or the lead went back to the old commit: do not finish the roll, revert.
   // A roll that died in its rollback had found the target failing: its failure is written only once the rollback ends.
   const leadBack = !!lead && sameCommit(lead, m.from.slice(0, 12)) && !sameCommit(lead, m.to.slice(0, 12));
-  const forLeadOnly = leadBack && m.step !== 'rollback' && !state.failed[m.to] && m.attempts < HEAL_REVERT_AT;
-  const goBack = m.step === 'rollback' ? `it was putting ${m.from.slice(0, 9)} back when it died (${m.leadOnly ? 'the lead had gone back to it' : `${m.to.slice(0, 9)} had failed`})` : state.failed[m.to] ? `${m.to.slice(0, 9)} failed on this computer since` : leadBack ? `the lead is back on ${lead}` : '';
+  const targetFailedHere = isFailedFor(state, i.name, m.to) || failedInstancesFor(state, m.to).length >= 2;
+  const forLeadOnly = leadBack && m.step !== 'rollback' && !targetFailedHere && m.attempts < HEAL_REVERT_AT;
+  const goBack = m.step === 'rollback' ? `it was putting ${m.from.slice(0, 9)} back when it died (${m.leadOnly ? 'the lead had gone back to it' : `${m.to.slice(0, 9)} had failed`})` : targetFailedHere ? `${m.to.slice(0, 9)} failed on this computer since` : leadBack ? `the lead is back on ${lead}` : '';
   if (m.attempts >= HEAL_GIVE_UP_AT) {
     // The roll and every heal died: do not try again; bring the tasks back and tell a person.
     let start = '';
@@ -727,7 +817,7 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
       const timedOut = isTimeout(e);
       const note = `the install of ${target.slice(0, 9)} beside it ${timedOut ? 'timed out' : 'failed'}: ${(e as Error).message}`;
       d.log(`${i.name}: ${note}; its portal was not stopped and stays on ${prev.slice(0, 9)}`);
-      return { ok: false, note, ...(timedOut ? { targetFailed: false, timedOut: true } : {}) };
+      return { ok: false, note, ...(timedOut ? { targetFailed: false, timedOut: true } : { prepareFailed: true }) };
     }
     mark('drain');
     d.log(`${i.name}: rolling ${prev.slice(0, 9)} -> ${target.slice(0, 9)}; draining (at most ${drainMinutes} min)`);
@@ -757,7 +847,8 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
   let error = '';
   let timedOut = false;
   try {
-    if (d.git(i.app, ['-c', 'advice.detachedHead=false', 'checkout', '--quiet', ...(o.resume ? ['--force'] : []), '--detach', target]).code !== 0) throw new Error('git checkout failed');
+    const co = d.git(i.app, checkoutArgs(target, { force: o.resume }));
+    if (co.code !== 0) throw new Error(`git checkout failed${co.out.trim() ? `: ${formatGitError(co.out)}` : ''}`);
     await d.build(i.app);
   } catch (e) {
     error = (e as Error).message;
@@ -794,7 +885,8 @@ async function revert(i: Resolved, prev: string, target: string, error: string, 
   d.log(`${i.name}: ${error}; putting ${prev.slice(0, 9)} back`);
   let back = '';
   try {
-    if (d.git(i.app, ['-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--force', '--detach', prev]).code !== 0) throw new Error('git checkout of the previous commit failed');
+    const co = d.git(i.app, checkoutArgs(prev, { force: true }));
+    if (co.code !== 0) throw new Error(`git checkout of the previous commit failed${co.out.trim() ? `: ${formatGitError(co.out)}` : ''}`);
     await d.build(i.app);
   } catch (e) {
     back = (e as Error).message;
@@ -846,7 +938,7 @@ export function readState(file: string): State {
   try {
     const s = JSON.parse(stripBom(fs.readFileSync(file, 'utf8'))) as Partial<State>;
     return {
-      failed: s.failed ?? {},
+      failed: migrateFailed(s.failed),
       last: s.last ?? {},
       settings: s.settings ?? {},
       ...(s.leader ? { leader: s.leader } : {}),
@@ -885,8 +977,12 @@ function stripBom(s: string) {
 
 const isWin = process.platform === 'win32';
 
-function sh(cmd: string, args: string[], cwd?: string, env?: NodeJS.ProcessEnv, timeoutMs?: number) {
+export function sh(cmd: string, args: string[], cwd?: string, env?: NodeJS.ProcessEnv, timeoutMs?: number) {
   const r = spawnSync(cmd, args, { cwd, env, encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024, ...(timeoutMs ? { timeout: timeoutMs, killSignal: 'SIGKILL' as const } : {}) });
+  if (r.error && (r.error as NodeJS.ErrnoException).code === 'ETIMEDOUT') {
+    const out = formatGitError((r.stdout ?? '') + (r.stderr ?? ''));
+    throw new StepTimeout(`${cmd} ${args.slice(0, 4).join(' ')} timed out after ${timeoutMs ? span(timeoutMs) : 'limit'}${out ? `: ${out}` : ''}`);
+  }
   return { code: r.status ?? 1, out: (r.stdout ?? '') + (r.stderr ?? '') + (r.error ? `\n${r.error.message}` : '') };
 }
 
@@ -1120,9 +1216,9 @@ export function realDeps(l: InstanceList, logFile: string, stateFile?: string): 
         git(['worktree', 'prune']);
       };
       await clear(); // one an updater that died left behind
-      const r = git(['-c', 'advice.detachedHead=false', 'worktree', 'add', '--force', '--detach', staging, target]);
-      if (r.code !== 0) throw new Error(`git worktree add ${staging} failed: ${r.out.trim().split(/\r?\n/).slice(-2).join(' | ')}`);
       try {
+        const r = git(worktreeAddArgs(staging, target));
+        if (r.code !== 0) throw new Error(`git worktree add ${staging} failed: ${formatGitError(r.out)}`);
         await build(staging);
       } finally {
         await clear().catch((e: Error) => log(`${i.name}: removing ${staging}: ${e.message}`));
@@ -1244,16 +1340,24 @@ export function logExits(log: (line: string) => void, proc: NodeJS.Process = pro
 // the updater existed, or a roll-back) leaves the updater where it is, since moving back could take away the script the
 // next 5-minute pass runs and stop all updates on this computer for good.
 export function followSelf(selfDir: string, short: string, d: Deps, branch: string): boolean {
-  const head = d.git(selfDir, ['rev-parse', 'HEAD']).out.trim();
-  if (sameCommit(head, short)) return false;
-  if (d.git(selfDir, ['fetch', '--quiet', 'origin']).code !== 0) return false;
-  const full = d.git(selfDir, ['rev-parse', '--verify', '--quiet', `${short}^{commit}`]).out.trim();
-  if (!/^[0-9a-f]{40}$/.test(full) || d.git(selfDir, ['merge-base', '--is-ancestor', full, `origin/${branch}`]).code !== 0) return false;
-  if (d.git(selfDir, ['merge-base', '--is-ancestor', head, full]).code !== 0) return false;
-  if (d.git(selfDir, ['cat-file', '-e', `${full}:scripts/instance/update-all.ts`]).code !== 0) return false;
-  if (d.git(selfDir, ['-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--force', '--detach', full]).code !== 0) return false;
-  d.log(`updater: its own checkout moved ${head.slice(0, 9)} -> ${full.slice(0, 9)}; running again from it`);
-  return true;
+  try {
+    const head = d.git(selfDir, ['rev-parse', 'HEAD']).out.trim();
+    if (sameCommit(head, short)) return false;
+    if (d.git(selfDir, ['fetch', '--quiet', 'origin']).code !== 0) return false;
+    const full = d.git(selfDir, ['rev-parse', '--verify', '--quiet', `${short}^{commit}`]).out.trim();
+    if (!/^[0-9a-f]{40}$/.test(full) || d.git(selfDir, ['merge-base', '--is-ancestor', full, `origin/${branch}`]).code !== 0) return false;
+    if (d.git(selfDir, ['merge-base', '--is-ancestor', head, full]).code !== 0) return false;
+    if (d.git(selfDir, ['cat-file', '-e', `${full}:scripts/instance/update-all.ts`]).code !== 0) return false;
+    if (d.git(selfDir, checkoutArgs(full, { force: true })).code !== 0) return false;
+    d.log(`updater: its own checkout moved ${head.slice(0, 9)} -> ${full.slice(0, 9)}; running again from it`);
+    return true;
+  } catch (e) {
+    if (isTimeout(e)) {
+      d.log(`updater: followSelf timed out (${(e as Error).message}); continuing on current checkout`);
+      return false;
+    }
+    throw e;
+  }
 }
 
 async function main() {
@@ -1261,7 +1365,7 @@ async function main() {
   const opt = (k: string) => (args.includes(k) ? args[args.indexOf(k) + 1] : undefined);
   const listFile = opt('--list');
   if (!listFile) {
-    console.error('usage: node scripts/instance/update-all.ts --list <instances.json> [--only a,b] [--dry-run] [--no-self]');
+    console.error('usage: node scripts/instance/update-all.ts --list <instances.json> [--only a,b] [--dry-run] [--no-self] [--stop-on-fail] [--immediate]');
     process.exit(2);
   }
   const dir = path.dirname(path.resolve(listFile));
@@ -1297,9 +1401,11 @@ async function main() {
   try {
     const state = readState(stateFile);
     const selfDir = l.self ?? path.resolve(import.meta.dirname, '..', '..');
+    const immediate = args.includes('--immediate');
+    const stopOnFail = args.includes('--stop-on-fail');
     if (!args.includes('--no-self') && !args.includes('--dry-run')) {
       const lead = await d.health(l.leader.url);
-      const short = lead && stableTarget(lead, { ...state }, d.now(), l.leader.stableMinutes ?? DEFAULTS.stableMinutes);
+      const short = lead && stableTarget(lead, { ...state }, d.now(), immediate ? 0 : (l.leader.stableMinutes ?? DEFAULTS.stableMinutes));
       if (short && followSelf(selfDir, short, d, l.branch ?? DEFAULTS.branch)) {
         fs.rmSync(lock, { force: true });
         const r = spawnSync(process.execPath, [...process.execArgv, path.join(selfDir, 'scripts', 'instance', 'update-all.ts'), ...args, '--no-self'], { stdio: 'inherit' });
@@ -1310,7 +1416,7 @@ async function main() {
         return;
       }
     }
-    const r = await tick(l, state, d, { dryRun: args.includes('--dry-run'), listed: only ? listed : undefined });
+    const r = await tick(l, state, d, { dryRun: args.includes('--dry-run'), listed: only ? listed : undefined, stopOnFail, immediate });
     const result = `rolled ${r.rolled.join(', ') || 'none'}${r.failed ? `; failed ${r.failed}` : ''}${r.skipped.length ? `; skipped ${r.skipped.join(', ')}` : ''}${Object.keys(state.alerts ?? {}).length ? `; ALERT on ${Object.keys(state.alerts!).join(', ')}` : ''}`;
     state.lastPass = { at: new Date().toISOString(), result };
     writeJson(stateFile, state);

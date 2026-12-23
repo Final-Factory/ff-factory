@@ -2645,6 +2645,17 @@ and w1891 waited behind it there, and w1789 waited on LothDesktop behind shared 
   machine" in its constraints) was moved to m3 by the room move, which read only `queuedFor.needs`; w2448's worker on
   biscuit put "Must run on LothLaptop" in `same_machine` and heard "here". Tests: `w2521MachinePin.test.ts` and the w2521
   case in `orchestrators*.test.ts`.
+- **A pinned leg always gets its turn** (w10795, lothsahn). Three legs pinned to biscuit (26.5 GB of RAM, a CI job always
+  running) waited for up to 7 h on 2026-12-23: FF Factory started a pinned leg only on an idle computer, or by the ordinary
+  rule of 14 GB free plus 10 GB per CI job (w10285), and biscuit had 4.9 to 20.5 GB free all evening. Its places went to
+  later, lower work meanwhile, and the leg said nothing. Now `pinnedShort` (`server/timedLegPlace.ts`) asks only what the
+  leg's own seat uses. A **game** leg: a sandbox, an agent slot and `pinnedMemNeedGB` (14 GB, at most 60% of the
+  computer's RAM), with nothing kept for CI. That is safe because the daemon's Unity gate is unchanged
+  (`machine/unitySlots.ts`, 24 GB while a CI job runs) and the leg takes its exclusive bench ticket, which pauses the
+  runners, before it opens Unity. An **FFU** leg: an agent slot, disk and an ffu slot; `timed_place` files it as `needs: agent`
+  (`ffuTimedLeg`) and it starts in a light folder. While it waits, `pinnedLegHold` keeps the computer's next such place
+  from lower-ranked work (priority, then age). After 2 h (`PINNED_STUCK_MS`), and every 2 h after, the leg and its asker
+  carry the failing condition, measured beside needed. Tests: `w10795PinnedLeg.test.ts`.
 - **A result follows its request** (w2411; lothsahn: "File a fix so timed-run results follow the request to its new
   worker"). A run's messages go to the worker that filed it only while that worker still holds one of the run's requests;
   once FF Factory has moved the request off it, they go to the request's newest live worker (`server/timedDelivery.ts`

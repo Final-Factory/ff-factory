@@ -141,6 +141,7 @@ for (let i = 0; i < W; i++) {
     requesters: [{ userId: "lothsahn", displayName: "lothsahn" }],
     humanAsked: true,
     prs: [],
+    overlaps: [],
     log: Array.from({ length: 40 }, (_, k) => `10:${String(k).padStart(2, '0')} worker ${s.id}: ${text(i + k, 14)}`),
     findings: `${text(i, 120)}\n`.repeat(2),
     requestedBy: { userId: 'lothsahn', displayName: 'lothsahn' },
@@ -295,6 +296,82 @@ if (TICK_ROUNDS > 0) {
   await line('release pass (placeAgain.tick)', () => agents.placeAgain.tick());
   await line('blocker watch (BlockerWatch.tick)', () => watch.tick());
   for (const [at, n] of [...callers].sort((x, y) => y[1] - x[1])) console.log(`placesNow x${n}: ${at}`);
+  process.exit(0);
+}
+// w10772: the live capacity pass over every Queued request (Orchestrators.capacityMayHaveFreed): --adRounds K runs it K times
+// with --queuedWork requests, each start stubbed (it takes 20 ms and takes the request off the queue), and prints the longest
+// time the event loop was blocked and how often placement was worked out. --adAgent 1: agent-slot work instead of game work.
+const AD_ROUNDS = arg('adRounds', 0);
+const AD_STARTS = arg('adStarts', 10);
+if (AD_ROUNDS > 0) {
+  cfg.orchestrator.autoDispatch = 'live';
+  const queued = [...store.work.values()].filter((w) => w.status === 'queued');
+  for (const w of queued) w.queuedFor = { at: T } as WorkItem['queuedFor'];
+  if (arg('adAgent', 0) > 0) for (const w of queued) w.needs = 'agent';
+  const o = agents.orchestrators as unknown as { capacityMayHaveFreed(what: string): void; toDispatcher(text: string): void };
+  let pinged: () => void = () => {};
+  o.toDispatcher = () => pinged();
+  let starts = 0;
+  let lastStart = 0;
+  // Only the pass itself: the portal's own ticks and drains are other work, and the stand-in links have no socket for the heartbeat.
+  (machines as unknown as { heartbeat(): void }).heartbeat = () => {};
+  sm.drain = () => 0;
+  clearInterval(agents.placeAgainTick);
+  for (const x of (agents as unknown as { ticks: NodeJS.Timeout[] }).ticks) clearInterval(x);
+  (agents as unknown as { runStartAgent(a: { work_id: string }): Promise<string> }).runStartAgent = async (a) => {
+    // --adStarts N (default 10): the starts after the Nth are refused, so those requests are left to the dispatcher.
+    if (starts >= AD_STARTS) throw new Error('no room');
+    starts++;
+    await new Promise((r) => realTimeout(r, 20));
+    store.work.get(a.work_id)!.status = 'active';
+    (store as unknown as { workRev: number }).workRev++;
+    lastStart = performance.now();
+    return 'started';
+  };
+  const realTimeout = globalThis.setTimeout;
+  const log = console.log;
+  for (let r = 0; r < AD_ROUNDS; r++) {
+    for (const w of queued) w.status = 'queued';
+    starts = 0;
+    // The pass waits for a quiet spell first (CAPACITY.quietMs): its timer is taken here and run at once.
+    let fire: (() => void) | undefined;
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => (ms && ms >= 20_000 ? ((fire = fn), realTimeout(() => {}, 0)) : realTimeout(fn, ms))) as typeof setTimeout;
+    (o as unknown as { capacityWakes: number[] }).capacityWakes = [];
+    o.capacityMayHaveFreed('bench');
+    globalThis.setTimeout = realTimeout;
+    const marks = [costMark(agents.placeCost.free), costMark(agents.placeCost.places), costMark(agents.placeAgain.claimsCost)] as const;
+    const done = new Promise<void>((res) => (pinged = res));
+    console.log = () => {};
+    let worst = 0;
+    let blocks = 0;
+    let busyAt = performance.now();
+    let last = performance.now();
+    const t0 = last;
+    let on = true;
+    const beat = () => {
+      const now = performance.now();
+      worst = Math.max(worst, now - last);
+      if (now - last > 50) {
+        blocks++;
+        busyAt = now;
+      }
+      last = now;
+      if (on) setImmediate(beat);
+    };
+    setImmediate(beat);
+    fire?.();
+    const first = performance.now() - t0;
+    // No request left over sends no ping: the round ends once nothing started or blocked for 1.5 s (45 s at most).
+    let pingedAt = 0;
+    void done.then(() => (pingedAt = performance.now()));
+    while (!pingedAt && performance.now() - t0 < 45_000 && performance.now() - Math.max(busyAt, lastStart) < 1500) await new Promise((res) => realTimeout(res, 20));
+    const end = pingedAt || Math.max(busyAt, lastStart);
+    await new Promise((res) => setImmediate(res));
+    on = false;
+    console.log = log;
+    const place = `${costSince('places', agents.placeCost.places, marks[1])}${costSince('free', agents.placeCost.free, marks[0])}${costSince('claims', agents.placeAgain.claimsCost, marks[2])}`;
+    console.log(`capacity pass, run ${r + 1}: ${queued.length} queued, ${starts} started; longest block ${worst.toFixed(0)} ms (timer callback ${first.toFixed(0)} ms), ${blocks} over 50 ms, ${(end - t0).toFixed(0)} ms in all  place{${place}}`);
+  }
   process.exit(0);
 }
 // --placeRounds K: only the page placement, K times, for a CPU profile (node --cpu-prof) that is mostly placement.

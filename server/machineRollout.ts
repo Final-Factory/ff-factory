@@ -234,6 +234,8 @@ export interface RolloutDeps {
   canary?: () => string | null | undefined;
   /** w10802: daemon-link-only mode (used in project cells / cellMode): never falls back to ssh for updates, tools, or rollbacks. */
   linkOnly?: () => boolean;
+  /** w10801: called once when a fresh verified deploy marker is accepted, to trigger immediate project-cell updates. */
+  onVerified?: (sha: string) => void;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   limits?: Partial<typeof ROLLOUT_LIMITS>;
@@ -391,6 +393,7 @@ export class MachineRollout {
       this.state = { sha, previous: v?.previous || undefined, verifiedAt: new Date(at).toISOString(), ...(by ? { by } : {}), ...(tools ? { tools } : {}), machines: {} };
       this.saveNow();
       console.log(`machine rollout: portal ${sha.slice(0, 9)} verified${by ? ` (deploy asked for by ${by.userId})` : ''}; updating the machines' daemons${tools ? ' and agent tools' : ''}`);
+      this.d.onVerified?.(sha);
     }
     // Retired only after the state is saved: a crash in between takes the marker again.
     try {

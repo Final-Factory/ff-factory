@@ -1103,15 +1103,31 @@ export class TestHistory {
    * worker's runs in the same sandbox on the same branch. Answers the first later pass and how many later runs there were.
    */
   nextOnLine(f: PendingFailure): { pass?: NextPass; later: number } {
+    const q = this.nextOnLineQuery(f);
+    return this.nextOf(this.db.prepare(q.sql).all(...q.args) as Row[]);
+  }
+
+  /**
+   * nextOnLine by `read`: the labeller's, in a reader thread (w10772). Up to 500 of them ran on the portal's loop in one pass,
+   * and one pass held it 7.2 s on 2026-12-23 (6.5 s of it in this query).
+   */
+  async nextOnLineApart(f: PendingFailure, read: ReadRows): Promise<{ pass?: NextPass; later: number }> {
+    const q = this.nextOnLineQuery(f);
+    return this.nextOf(await read(q.sql, ...q.args));
+  }
+
+  private nextOnLineQuery(f: PendingFailure): { sql: string; args: (string | number | null)[] } {
     const local = f.source === 'local';
     const where = local ? "r.source = 'local' AND r.machine IS ? AND r.sandbox IS ? AND r.branch IS ?" : "r.source <> 'local' AND r.source <> 'master-batch' AND r.branch IS ?";
     const args = local ? [f.machine, f.sandbox, f.branch] : [f.branch];
-    const rows = this.db
-      .prepare(
-        `SELECT r.id AS runId, r.source, r.sha, r.base, r.finished, r.changes, x.outcome FROM results x JOIN runs r ON r.id = x.run_id
+    return {
+      sql: `SELECT r.id AS runId, r.source, r.sha, r.base, r.finished, r.changes, x.outcome FROM results x JOIN runs r ON r.id = x.run_id
          WHERE x.test_id = ? AND r.finished > ? AND ${where} AND x.outcome IN ('pass', 'fail') ORDER BY r.finished LIMIT 50`,
-      )
-      .all(f.testId, f.finished, ...args) as Row[];
+      args: [f.testId, f.finished, ...args],
+    };
+  }
+
+  private nextOf(rows: Row[]): { pass?: NextPass; later: number } {
     const pass = rows.find((r) => r.outcome === 'pass');
     return { later: rows.length, ...(pass ? { pass: { runId: Number(pass.runId), source: pass.source as Source, sha: pass.sha as string | null, base: pass.base as string | null, finished: String(pass.finished), changes: pass.changes as string | null } } : {}) };
   }
@@ -1303,7 +1319,20 @@ async function labelWhenIdle(h: TestHistory, ...a: Parameters<TestHistory['label
   return h.label(...a);
 }
 
+/** The labeller's reader thread lives through a pass's GitHub compares too, so its limit is longer than one query's. */
+const LABEL_READER_MS = 30 * 60_000;
+
 export async function labelFailures(h: TestHistory, prDiff: PrDiff, now = Date.now(), limit = 500): Promise<number> {
+  // w10772: every line read of the pass in one thread, started by the first failure that needs it.
+  let reader: ReturnType<TestHistory['reader']> | undefined;
+  try {
+    return await labelPending(h, prDiff, now, limit, (sql, ...args) => (reader ??= h.reader(LABEL_READER_MS)).read(sql, ...args));
+  } finally {
+    reader?.close();
+  }
+}
+
+async function labelPending(h: TestHistory, prDiff: PrDiff, now: number, limit: number, read: ReadRows): Promise<number> {
   let n = 0;
   const breathe = breather(h);
   for (const f of await h.pendingApart(limit)) {
@@ -1320,7 +1349,7 @@ export async function labelFailures(h: TestHistory, prDiff: PrDiff, now = Date.n
       if (ageDays(f.finished, now) > 1) n += +(await labelWhenIdle(h, f.id, 'unknown', 'master batch: named in none of its verdict lists', 'auto'));
       continue;
     }
-    const next = h.nextOnLine(f);
+    const next = await h.nextOnLineApart(f, read);
     if (!next.pass) {
       if (old) n += +(await labelWhenIdle(h, f.id, 'unknown', next.later ? `never passed again on its ${f.source === 'local' ? 'sandbox' : 'branch'} within ${DECIDE_WITHIN_DAYS} days` : `never ran again on its ${f.source === 'local' ? 'sandbox' : 'branch'} within ${DECIDE_WITHIN_DAYS} days`, 'auto'));
       continue;

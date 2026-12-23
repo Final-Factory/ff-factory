@@ -294,6 +294,8 @@ export interface CellInternalDeps {
   /** w10760: POST /internal/machine-update & /internal/machine-update-status, daemon-link update (+ optional tools + restart) for a cell's worker-root machine (server/cellMachineUpdate.ts). */
   machineUpdate?: (body: unknown) => { status: number; body: unknown };
   machineUpdateStatus?: (body: unknown) => { status: number; body: unknown };
+  /** w10801: POST /internal/cell-update, trigger an immediate --only <cell> update-all roll on this cell's host (server/cellUpdate.ts). */
+  cellUpdate?: (body: unknown) => { status: number; body: unknown };
   /** S2c: the answer to the hub's `{ boot, after }`, from the cell's notice log (server/cellNotices.ts NoticeLog.answer). */
   notices?: (body: unknown) => unknown;
   /** S2c: per login with a grant here, how many things wait on them (the tab bar's count; no titles). */
@@ -364,6 +366,10 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   }
   if (pathname === '/internal/machine-update-status' && req.method === 'POST' && d.machineUpdateStatus) {
     const r = d.machineUpdateStatus(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/cell-update' && req.method === 'POST' && d.cellUpdate) {
+    const r = d.cellUpdate(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
   // S2c: POST, not the plan's GET: the hub's call is signed over the path alone, so its position goes in the body.

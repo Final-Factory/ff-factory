@@ -42,6 +42,7 @@ export const PORTAL_ACTIONS: readonly PortalActionRule[] = [
   { method: 'POST', pattern: `/api/admin/people/${LOGIN}/link`, what: "Projects & People: \"Link\", a login's one-time set-password link (24 h; a new one ends the last)", cls: 'act' },
   { method: 'POST', pattern: '/api/admin/projects', what: 'Projects & People: add a project (body id, name; url and machine for a portal on another computer)', cls: 'act' },
   { method: 'POST', pattern: `/api/admin/projects/${PROJECT}/import-logins`, what: "Projects & People: bring in a remote project's logins", cls: 'act' },
+  { method: 'POST', pattern: `/api/admin/projects/${PROJECT}/update-cell`, what: 'Projects & People: trigger an immediate update of a project cell (optional body sha, immediate)', cls: 'act' },
   { method: 'PUT', pattern: `/api/admin/projects/${PROJECT}`, what: 'Projects & People: rename a project, archive it or bring it back (body name, archived)', cls: 'act' },
   { method: 'PUT', pattern: 'PROJECT_PATH', what: 'Projects & People: assign a machine to a project (path /api/admin/projects/<id>/machines/<machine>; body cap, reserve)', cls: 'act' },
   { method: 'DELETE', pattern: 'PROJECT_PATH', what: 'Projects & People: unassign a machine from a project', cls: 'own-turn' },

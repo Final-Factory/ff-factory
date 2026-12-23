@@ -78,6 +78,45 @@ test('green marks: a restored one is a hit whatever cache-hit said, a missed one
   }
 });
 
+test('a grouped repeat check of two pull requests counts as one gate, and as no green-mark hit (w10798)', async () => {
+  const { history, cleanup } = tmpHistory();
+  try {
+    const run = (runId: number, hour: number, over: Partial<CiRunRecord>, cacheHit: 0 | 1 | null): CiRunRecord => {
+      const at = `2026-12-21T${String(hour).padStart(2, '0')}:00:00Z`;
+      const times = { createdAt: at, startedAt: at, completedAt: at.replace(':00:00Z', ':10:00Z'), queueS: 0, runS: 600 };
+      return {
+        repo: FFU_REPO, runId, attempt: 1, workflow: 'ci.yml', name: 'ci', event: 'pull_request', reason: 'pr-gate', branch: 'b',
+        sha: String(runId), pr: null, request: null, status: 'completed', conclusion: 'success', ...times, runnerS: 600, greenKey: `k${runId}`, url: null,
+        jobs: [{ jobId: runId * 10, name: 'gate', status: 'completed', conclusion: 'success', runner: 'r', computer: 'c', ...times, cacheHit, steps: [] }],
+        ...over,
+      };
+    };
+    history.addCiPrs(
+      [31, 32].map((pr): CiPrRecord => ({
+        repo: FFU_REPO, pr, title: `pr ${pr}`, branch: `b${pr}`, base: 'main', headSha: `h${pr}`, mergeSha: `m${pr}`, request: null, author: 'a',
+        state: 'merged', createdAt: '2026-12-21T00:30:00Z', mergedAt: '2026-12-21T05:00:00Z', closedAt: '2026-12-21T05:00:00Z', updatedAt: '2026-12-21T05:00:00Z',
+      })),
+    );
+    history.addCiRuns([
+      run(1, 1, { pr: 31 }, null),
+      run(2, 2, { pr: 32 }, null),
+      run(3, 3, { event: 'workflow_dispatch', reason: 'recheck', branch: 'ff-recheck/31-32-1' }, 1),
+    ]);
+    const { snapshot } = await deriveWindowSnapshot(history, {
+      repo: FFU_REPO,
+      sinceIso: '2026-12-21T00:00:00Z',
+      untilIso: '2026-12-22T00:00:00Z',
+      read: async (sql, ...args) => history.all(sql, ...args),
+    });
+    assert.equal(snapshot.mergedPrs, 2);
+    assert.equal(snapshot.cost.byReason.recheck?.runs, 1);
+    assert.equal(snapshot.metrics.gates_per_merged_pr, 1.5, 'two first gates and one grouped run, over two merged pull requests');
+    assert.deepEqual(snapshot.cost.greenCache, { hits: 0, misses: 0, hitPct: null });
+  } finally {
+    cleanup();
+  }
+});
+
 test('percentile interpolates median and p90 accurately', () => {
   assert.equal(percentile([], 50), null);
   assert.equal(percentile([10], 50), 10);

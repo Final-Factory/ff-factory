@@ -108,7 +108,7 @@ import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
-import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, poolPeopleFrom, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
@@ -149,6 +149,7 @@ import { bundleServedLine, updateBundleFor } from './machineLink.ts';
 import { issueMachineToken, MACHINE_ID } from './machineTokens.ts';
 import { machineCredential, type CellMachineDeps } from './cellMachines.ts';
 import { CellMachineUpdates, HubCellMachineUpdates } from './cellMachineUpdate.ts';
+import { CellUpdater } from './cellUpdate.ts';
 import { ROLLOUT_LIMITS } from './machineRollout.ts';
 import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
 import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
@@ -187,7 +188,7 @@ import { warmSearchIndex } from './search.ts';
 import { configureAgentAccount } from './agentAccount.ts';
 import { dataGuardSettings, footprint, gzipRatioCached, runDataGuard } from './dataGuard.ts';
 import { cleanMediaTrouble, mediaTroubleLine } from '../shared/mediaTrouble.ts';
-import { LoopWatch } from './loopWatch.ts';
+import { LoopWatch, PageBeat } from './loopWatch.ts';
 import { CpuSampler, PAGE_DEFLATE, probePool, timeNextDeflate } from './connectTiming.ts';
 import { PageSockets, PAGE_MAX_PAYLOAD, fromThisMachine } from './pageSockets.ts';
 import { PageOpenQueue } from './pageOpenQueue.ts';
@@ -772,7 +773,7 @@ const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name, { finalFac
 /** w8926 (docs/vault.md §17): each owner's choice of the project cells their Claude entries are lent to. The hub's. */
 const claudeLending = new ClaudeLending(cfg.dataDir);
 /** w8913: the hub's proxy to its project cells (§4.2); answers nothing while projects.json lists no cell. A cell has none. */
-const cellProxy = cfg.cellMode
+const cellProxy: CellProxy | undefined = cfg.cellMode
   ? undefined
   : new CellProxy({
       auth,
@@ -784,8 +785,12 @@ const cellProxy = cfg.cellMode
       // S2c (§4.9): a cell's notice goes to the phones of the people who hold a grant to it, checked as it is sent. The
       // polls that call this start below, once the notifier exists.
       relay: (id, n, users) => notifier.relay(n, users, (u) => !!auth.roleIn(u, id)),
-      // w8926: what each cell is lent of its owners' Claude entries, by their choice (server/claudeLending.ts).
-      claude: (cell) => lentFor({ id: cell.id, remote: cell.remote, machine: projects.list().find((p) => p.id === cell.id)?.cell?.machine }, auth, claudeLending, (owner) => vault.lendable(owner)),
+      // w8926, w10803: what each cell is lent of its owners' Claude/Antigravity entries, by their choice (server/claudeLending.ts).
+      claude: (cell) => {
+        const proj = projects.list().find((p) => p.id === cell.id);
+        const cellMachines = [...new Set([...Object.keys(proj?.machines ?? {}), ...(cellProxy?.enrolledMachinesOf(cell.id) ?? [])])];
+        return lentFor({ id: cell.id, remote: cell.remote, machine: proj?.cell?.machine, machines: cellMachines }, auth, claudeLending, (owner) => vault.lendable(owner));
+      },
     });
 // w8913 S3: at each welcome, a parent daemon is told the projects its machine is assigned to (one unassigned meanwhile stops),
 // and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
@@ -843,6 +848,15 @@ const cellMachineUpdates = cfg.cellMode
       linkUpdate: (id, flags) => machines.linkUpdate(id, { flags }),
       linkTools: (id) => machines.linkUpdate(id, { form: 'tools', timeoutMs: ROLLOUT_LIMITS.toolsLinkMs }),
       linkRestart: (id) => machines.linkControl(id, 'restart'),
+      log: (line) => console.log(line),
+    })
+  : undefined;
+// w10801: cell-side handler for POST /internal/cell-update (on-demand immediate --only <cell> roll).
+const cellUpdater = cfg.cellMode
+  ? new CellUpdater({
+      project: cfg.cellMode.project,
+      appDir: path.resolve(import.meta.dirname, '..'),
+      port: cfg.port,
       log: (line) => console.log(line),
     })
   : undefined;
@@ -1680,7 +1694,7 @@ const blockerWatch = new BlockerWatch({
   placementChanged: () => agents.placementReadChanged(),
   legacyPairs: () => agents.recheckLegacyPairs(),
   // w2079: a worker whose work a resume's move is carrying away is not lost: the sweep leaves it be.
-  queued: (id) => sessions.queued().some((q) => q.id === id) || agents.isMoving(id),
+  queued: (id) => sessions.hasQueued(id) || agents.isMoving(id),
   // w2422: a worker whose own check-in is pending comes back by itself; its reported wait is not recorded for it.
   checkInPending: (id) => agents.waker.pending(id) !== undefined,
   benchResume: () => agents.resumeBenchWaits(),
@@ -1868,10 +1882,9 @@ if (!projectFeatureSkips('gate tuning')) gateTuning.start();
 
 let lastSystem: SystemStats | undefined;
 
-/** The people the Settings pool menu lists (w1717), from the vault's metadata: no token is opened for it. */
+/** The people the Settings pool menu lists (w1717, w10803), from the vault's metadata: no token is opened for it. */
 function poolPeople(): PoolPerson[] {
-  const owners = vault.list().filter((e) => e.kind === 'claude' && !e.disabled && e.owner).map((e) => e.owner!.toLowerCase());
-  return identity.list().map((u) => ({ userId: u.userId, displayName: u.displayName, hasPool: owners.includes(u.userId.toLowerCase()) }));
+  return poolPeopleFrom(vault.list(), identity.list());
 }
 
 /** When each session last changed, for a reconnecting page's state (w5907, server/pageState.ts). */
@@ -2373,6 +2386,26 @@ route('POST', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/import-logins', asy
   if (typeof r === 'string') throw new HttpError(502, `Not yet: ${r}. The hub tries again every minute.`);
   return { import: r };
 });
+route('POST', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/update-cell', async (req, [id]) => {
+  const by = adminOf(req);
+  if (!cellProxy) throw new HttpError(404, 'not found');
+  const p = projects.list().find((x) => x.id === id);
+  if (!p || p.builtIn) throw new HttpError(404, `no project "${id}"`);
+  if (!projects.cellOf(id)) throw new HttpError(409, `the project "${id}" has no reachable cell`);
+  const body = (await readJson(req)) as { sha?: unknown; immediate?: unknown };
+  const sha = typeof body?.sha === 'string' && body.sha.trim() ? body.sha.trim() : undefined;
+  const immediate = typeof body?.immediate === 'boolean' ? body.immediate : true;
+  console.log(`w10801: ${by} triggered on-demand cell update for "${id}" (immediate=${immediate}${sha ? `, sha=${sha.slice(0, 9)}` : ''})`);
+  const r = await cellProxy.triggerCellUpdate(id, { sha, immediate });
+  if (!r.ok) throw new HttpError(r.status === 404 ? 501 : 502, `cell update trigger failed (${r.status || 'unreachable'}): ${r.body}`);
+  let detail: unknown;
+  try {
+    detail = JSON.parse(r.body);
+  } catch {
+    detail = r.body;
+  }
+  return { ok: true, project: id, result: detail };
+});
 route('PUT', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})', async (req, [id]) => {
   const by = adminOf(req);
   if (!cellRequests) throw new HttpError(404, 'not found');
@@ -2758,7 +2791,8 @@ const lendingView = (me: string) =>
     .filter((p) => !p.builtIn && !p.archived && p.cell && auth.roleIn(me, p.id) === 'owner')
     .map((p) => {
       const cell = projects.cells().find((c) => c.id === p.id);
-      const lent = (cell ? lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine }, { accounts: () => [{ userId: me }], roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) : []) ?? [];
+      const cellMachines = [...new Set([...Object.keys(p.machines ?? {}), ...(cellProxy?.enrolledMachinesOf(p.id) ?? [])])];
+      const lent = (cell ? lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine, machines: cellMachines }, { accounts: () => [{ userId: me }], roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) : []) ?? [];
       const choice = claudeLending.choice(me, p.id);
       return { project: p.id, name: p.name, on: claudeLending.lends(auth, me, p.id), chosen: choice !== undefined, entries: lent.map((e) => e.name) };
     });
@@ -3913,6 +3947,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         // w10760: daemon-link update (+ optional tools + post-tools daemon restart) triggered by the hub's ops_worker.
         machineUpdate: (body) => cellMachineUpdates!.start(body),
         machineUpdateStatus: (body) => cellMachineUpdates!.status(body),
+        // w10801: on-demand immediate --only <cell> update triggered by the hub right after deploy verifies (or admin).
+        cellUpdate: (body) => cellUpdater!.trigger(body),
         notices: (body) => noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] },
         badge: () => waitingCounts(auth.accounts().map((a) => a.userId)),
         // w8913 S5a: the logins this portal had before it became a cell, for the hub to bring in (§9.1 step 3).
@@ -3921,7 +3957,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         claude: (body) => {
           const items = checkLentBody(body);
           // The hub asks first whether this cell takes lent entries; it sends a token only after a yes.
-          if (items === 'probe') return vault.status().key === 'loaded' ? { status: 200, body: { probe: 'ok' } } : { status: 503, body: { error: 'this project has no vault key loaded' } };
+          if (items === 'probe') return vault.status().key === 'loaded' ? { status: 200, body: { probe: 'ok', machines: [...new Set([...enrolledMachines(cfg.dataDir), ...store.machines.keys()])] } } : { status: 503, body: { error: 'this project has no vault key loaded' } };
           if (typeof items === 'string') return { status: 400, body: { error: items } };
           try {
             const r = vault.syncFromHub(items, (p) => auth.roleIn(p, cellIdentity!.project) === 'owner');
@@ -4452,8 +4488,8 @@ server.on('upgrade', (req, socket, head) => {
   const arrivedAt = Date.now();
   wss.handleUpgrade(req, socket, head, (ws) => {
     if (pageKey) socketSession.set(ws, pageKey);
-    alive.add(ws);
-    ws.on('pong', () => alive.add(ws));
+    pageBeat.heard(ws);
+    ws.on('pong', () => pageBeat.heard(ws));
     ws.on('close', (code, reason) => {
       clients.delete(ws);
       socketSession.delete(ws);
@@ -4550,18 +4586,19 @@ function sendStream(req: http.IncomingMessage, res: http.ServerResponse, f: Stre
 // connection): no close ever arrives, so neither side would notice. Every SOCKET_PING_MS the server
 // drops the sockets that did not answer the last protocol ping, and sends each page a 'ping' event it
 // can see (browsers hide protocol pings), so a page that hears nothing knows to reconnect and refetch.
-const alive = new WeakSet<WebSocket>();
+// w10772: a beat the event loop held up drops nobody (PageBeat): their answers are still unread.
+const pageBeat = new PageBeat<WebSocket>(SOCKET_PING_MS);
 setInterval(() => {
-  for (const c of clients.keys()) {
-    if (!alive.has(c) && (firstStateUntil.get(c) ?? 0) <= Date.now()) {
+  const late = pageBeat.beat(clients.keys(), {
+    ping: (c) => c.ping(),
+    spared: (c) => (firstStateUntil.get(c) ?? 0) > Date.now(),
+    drop: (c) => {
       clients.delete(c);
       pageSockets.serverClosing(c, 'ping-timeout');
       c.terminate();
-      continue;
-    }
-    alive.delete(c);
-    c.ping();
-  }
+    },
+  });
+  if (late && clients.size) console.warn('pages: the ping round came late (the event loop was blocked); no page is dropped on it (w10772)');
   broadcast({ type: 'ping' });
 }, SOCKET_PING_MS);
 
@@ -5104,8 +5141,9 @@ if (cellProxy) {
       const cell = projects.cellOf(project);
       return cell ? proxy.call(cell, 'POST', p, body, true) : { status: 0, body: 'no cell' };
     },
-    tell: (person, text) => {
-      const target = agents.orchestrators.personalFor(person, isPortalOnlyHub(cfg));
+    tell: (person, text, callerSessionId) => {
+      const fallbackPortal = auth.ownsPortal(person.userId) || isPortalOnlyHub(cfg);
+      const target = agents.orchestrators.callbackTargetFor(person, callerSessionId, fallbackPortal);
       try {
         sessions.send(target.info.id, text, 'system', undefined, { requestedBy: person });
       } catch (e) {
@@ -5115,6 +5153,10 @@ if (cellProxy) {
     log: (line) => console.log(line),
   });
   agents.cellMachineUpdate = (o) => hubCellMachineUpdates.start(o);
+  // w10801: trigger immediate on-demand cell updates as soon as a hub deploy verifies (eliminates stableMinutes + poll stalls).
+  agents.onPortalVerified = (sha) => {
+    void proxy.triggerAllCellUpdates({ sha, immediate: true });
+  };
   // w10694: project-orchestrator -> master-orchestrator direct messaging (hub side: cell poll + local built-in hub).
   const masterInbox = new MasterInbox({
     tabs: (u) => projects.tabsFor(auth, u),
@@ -5335,7 +5377,7 @@ agents.tokenStopped = (account) => {
 // w1375: a retired or used-up token is one the pool skips for every new job; a live worker process on it restarts on its person's usable account at its next message.
 // w1717: who owns the vault token a live process runs on, so a pool setting change moves an idle worker at its next message.
 agents.tokenOwner = (account) => vault.list().find((e) => e.kind === 'claude' && `token:${e.fingerprint}` === account)?.owner;
-agents.hasPool = (userId) => vault.hasClaudeFor(userId);
+agents.hasPool = (userId) => vault.hasClaudeFor(userId) || vault.hasAgyFor(userId);
 agents.tokenUnusable = (account) => {
   for (const list of gatePoolsRaw().values()) {
     for (const t of list) {
@@ -5717,7 +5759,7 @@ const autoDeploy = new AutoDeploy({
     }
     return out;
   },
-  tell: (person, text) => void sessions.send(agents.orchestrators.personalFor(person, isPortalOnlyHub(cfg)).info.id, text, 'system', undefined, { requestedBy: person }),
+  tell: (person, text) => void sessions.send(agents.orchestrators.personalFor(person, auth.ownsPortal(person.userId)).info.id, text, 'system', undefined, { requestedBy: person }),
   // w2140: a hold on failed CI reaches the requests blocked on a deploy, and the worker of the merge that broke it.
   held: (h) => void agents.orchestrators.deployHeld({ sha: h.sha, text: heldLine(h), prs: h.prs, repo: appSlug }),
 }).start();
