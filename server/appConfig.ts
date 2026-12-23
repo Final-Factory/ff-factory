@@ -118,6 +118,8 @@ export const SETTABLE_KEYS = [
   'ciQueueScale',
   // w10758: alert lothsahn's FF Factory chat when gates per merged PR rises while the PR backlog grows ("on" unset; "off" disables at once).
   'ciDeathSpiralAlert',
+  // w10758: grouped repeat check (K=2) for already-green PRs needing pre-merge freshness rechecks ("off" unset; "on" enables, "off" disables at once).
+  'ciGroupedRecheck',
   'lightFolderCap',
   // The privacy guards (w17, docs/privacy.md), the owner's only: true or false; null puts back the default (on for every
   // factory but Final Factory).
@@ -268,7 +270,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciDeathSpiralAlert', 'lightFolderCap']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciDeathSpiralAlert', 'ciGroupedRecheck', 'lightFolderCap']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -738,6 +740,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'off') return value;
       throw new Error('ciDeathSpiralAlert is "on" (alert lothsahn\'s chat when gates/merge rises while PR backlog grows) or "off" (disabled at once); null puts back "on" (w10758)');
+    }
+    case 'ciGroupedRecheck': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'off') return value;
+      throw new Error('ciGroupedRecheck is "on" (grouped K=2 repeat check for already-green PRs needing pre-merge freshness rechecks) or "off" (disabled at once; default); null puts back "off" (w10758)');
     }
     case 'lightFolderCap': {
       if (value === undefined || value === null) return undefined;
@@ -1343,6 +1350,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'ciQueueConflicts') cfg.ciQueueConflicts = v as 'off' | 'early' | 'on' | undefined;
   else if (key === 'ciQueueScale') cfg.ciQueueScale = v as 'off' | 'poll-only' | 'on' | undefined;
   else if (key === 'ciDeathSpiralAlert') cfg.ciDeathSpiralAlert = v as 'off' | 'on' | undefined;
+  else if (key === 'ciGroupedRecheck') cfg.ciGroupedRecheck = v as 'off' | 'on' | undefined;
   else if (key === 'privacyGuards') {
     if (v === undefined) delete cfg.privacyGuards;
     else cfg.privacyGuards = v as boolean;
