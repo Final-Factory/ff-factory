@@ -597,9 +597,14 @@ Otherwise:
   remove stale output (`staleOutput.mode` "on").
 - Under the floor a slot kept because a build ran is judged again every 2 min (`ffuBusyRetryMinutes`, 5, otherwise).
 
-daemon.json `ffuFloorMode`: `warn` (the default until its lines are read: the last step only logs `ffu floor (w10337): …
-warn-only, would remove …`; the line, the asked passes and the 2 min re-check run), `on`, or `off` (the way back for all of
-this, at the next daemon start). A timed run still holds a pass while more than 20 GB is free. It also rules a Unity lock a dead editor left (docs/self-recovery.md).
+  Once a target is renamed for its delete, all of that is asked a last time: a slot taken, or a program started, in that moment
+  gets the folder back under its name (`putBackIfUsed`, server/cleanup.ts), with nothing in it deleted.
+
+daemon.json `ffuFloorMode`: `on` (the default), `warn` (the last step only logs `ffu floor (w10337): … warn-only, would remove
+…`; the line, the asked passes and the 2 min re-check run), or `off` (neither). `warn` and `off` are the way back, at the next
+daemon start; a mistyped value warns. On a computer with `machineConfig: "enforce"` set it in the machine config file's `daemon`
+section too (docs/machine-config.md): an update drops a daemon.json key that file lacks. A timed run still holds a pass while
+more than 20 GB is free. What it took is in the daemon log (`ffu floor (w10337): … removed N of M`) and the pass's removals.
 
 **Trim, not whole (w8942).** On m3 every low pass took a released target whole (15.0 GB at 01:33Z, 12.8 GB at 02:53Z and
 9.7 GB at 08:49Z on 2026-12-07, daemon.log), so each next take built cold and wrote 12 to 22 GB within the hour, the disk

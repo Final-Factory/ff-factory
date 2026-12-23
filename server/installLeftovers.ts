@@ -210,6 +210,7 @@ export interface InstallLeftoverSettings {
    * w10337 (server/ffuFloor.ts): keep the free space a new FFU worker needs. 'on': passes start above that floor, and a pass still
    * under it at its end takes released slots' whole targets, the longest unwritten first, until it is met. 'warn': the same, but
    * that last step only says what it would take. 'off': neither, as before w10337.
+   * A daemon runs 'on' unless daemon.json says otherwise (runnerFirstSettings); the default here, for a caller that says nothing, is 'warn'.
    */
   ffuFloorMode: FfuFloorMode;
   /**
@@ -299,7 +300,8 @@ export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSw
     ...(cfg.runnerLowMode === undefined ? {} : { runnerLowMode: cfg.runnerLowMode }),
     ...(cfg.runnerTargetMode === undefined ? {} : { runnerTargetMode: cfg.runnerTargetMode }),
     ...(cfg.ffuSlotLowMode === undefined ? {} : { ffuSlotLowMode: cfg.ffuSlotLowMode }),
-    ...(cfg.ffuFloorMode === undefined ? {} : { ffuFloorMode: cfg.ffuFloorMode }),
+    // w10337: a daemon enforces the floor step unless daemon.json says otherwise; a mistyped value only warns.
+    ffuFloorMode: cfg.ffuFloorMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.ffuFloorMode as string) ? cfg.ffuFloorMode : 'warn',
     ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
     ffuNestedTargetMode: ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : 'warn',
   });
@@ -580,8 +582,11 @@ export function ffuSlotBusyNow(
         const slot = path.join(base, id);
         const stray = path.join(slot, 'ffu', 'target');
         const [t, cwdRoot] = it.rule === 'ffu-slot-stray-target' ? [it.path, it.path] : within(it.path, stray) ? [stray, stray] : [path.join(slot, 'target'), slot];
-        const pList = await procs().catch(() => undefined);
-        const why = await runsFromDir(t, cwdRoot, pList, await places().catch(() => undefined));
+        // w10337: the floor step's items by a list read now, and after their rename (movedTo) under the new name too: a program
+        // that runs from the folder shows that one, one that was given its path the old one.
+        const where = await places().catch(() => undefined);
+        const pList = await (it.ffuSlot?.strict || it.movedTo ? freshProcs() : procs()).catch(() => undefined);
+        const why = (await runsFromDir(t, cwdRoot, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
         if (why) return `since the plan: ${why}`;
         if (it.rule === 'ffu-slot-stray-target') {
           const runners = await cargoTargetRunners(it.path, pList);

@@ -141,6 +141,8 @@ export interface CleanupItem {
    * one item and one log line for thousands of files, each removed on its own, and one in use skipped alone.
    */
   members?: string[];
+  /** Set only for the look after a released ffu slot target's rename (w10337): the name it has until it is deleted or put back. */
+  movedTo?: string;
   /** Those of `members` that are asked about again, each by itself, right before their rename (w10356: a busy slot's nested targets). */
   recheck?: string[];
   /** An ffu-runner-work item: its runner's folder, so a job started since the plan is found again right before the rename (w5502). */
@@ -1715,6 +1717,25 @@ type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
 const NESTED_RULE = 'ffu-slot-nested-target';
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
 
+/**
+ * w10337: a released ffu slot's target is asked about once more after its rename, while the delete can still be called off: a
+ * worker that took the slot, or a program that started from it, after the last look gets the folder back under its name. Why it
+ * was kept, or undefined when the renamed copy may go, which it also may once a build has made the folder again.
+ */
+async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow): Promise<string | undefined> {
+  if (doomed === it.path) return undefined;
+  const busy = await askAgain({ ...it, movedTo: doomed }, busyNow);
+  if (!busy) return undefined;
+  if (await fs.promises.lstat(it.path).catch(() => undefined)) return undefined;
+  try {
+    await fs.promises.rename(doomed, it.path);
+    return `kept: ${busy} (put back after its rename)`;
+  } catch (e) {
+    // Never deleted here: made again in this moment, or refused. The renamed copy goes as a leftover on a later pass.
+    return `renamed, not deleted: ${busy}, and it could not be put back (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`;
+  }
+}
+
 async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow): Promise<boolean> {
   if (it.members) return removeMembers(it, out, busyNow);
   // A dead FUSE mount inside comes off first (EBUSY otherwise); a live one refuses the entry whole (w5276).
@@ -1748,6 +1769,11 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
     // Already gone (an item inside one removed earlier in the pass, or planned twice): neither failed nor freed (w5284).
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return true;
     out.failed.push({ path: it.path, why: `in use (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
+    return false;
+  }
+  const used = it.ffuSlot ? await putBackIfUsed(it, doomed, busyNow) : undefined;
+  if (used) {
+    out.failed.push({ path: it.path, why: used });
     return false;
   }
   try {

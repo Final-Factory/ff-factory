@@ -128,8 +128,10 @@ test('w10337: a real pass takes released slots oldest first, and never a held or
   assert.ok(fs.existsSync(path.join(root, 'ffu-sandboxes', 'slot2', 'ffu', 'Cargo.toml')), 'the checkout is never touched');
 });
 
-test('w10337: ffuFloorMode is warn unless daemon.json says otherwise, and off is the way back', () => {
-  assert.equal(runnerFirstSettings({}).ffuFloorMode, 'warn');
+test('w10337: ffuFloorMode is on unless daemon.json says otherwise, and off and warn are the way back', () => {
+  assert.equal(runnerFirstSettings({}).ffuFloorMode, 'on');
+  assert.equal(runnerFirstSettings({ ffuFloorMode: 'warn' }).ffuFloorMode, 'warn');
+  assert.equal(runnerFirstSettings({ ffuFloorMode: 'yes' }).ffuFloorMode, 'warn', 'a mistyped value never deletes');
   assert.equal(runnerFirstSettings({ ffuFloorMode: 'off' }).ffuFloorMode, 'off');
   assert.equal(runnerFirstSettings({ ffuFloorMode: 'on' }).ffuFloorMode, 'on');
   assert.equal(installLeftoverSettings({ ffuFloorMode: 'yes' }).ffuFloorMode, 'warn');
@@ -293,4 +295,49 @@ test('w10337: under the floor a busy slot is judged again within 2 min, never la
   assert.equal(ffuFloorRetryMinutes(false, 10), 10);
   assert.equal(ffuFloorRetryMinutes(true, 10), 2);
   assert.equal(ffuFloorRetryMinutes(true, 1), 1);
+});
+
+test('w10337: the switch, from daemon.json through to the disk: unset removes, warn, off and a mistyped value keep', async (t) => {
+  for (const [value, gone] of [[undefined, true], ['on', true], ['warn', false], ['yes', false], ['off', false]] as const) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337s-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+    const t1 = target(root, 'slot1', 5);
+    const mode = runnerFirstSettings({ ffuFloorMode: value }).ffuFloorMode;
+    if (mode !== 'off') await passOver(root, mode, []);
+    assert.equal(fs.existsSync(t1), !gone, String(value));
+  }
+});
+
+test('w10337: a slot taken, or a program started, at the moment of the rename gets its target back whole', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337m-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const t1 = target(root, 'slot1', 5);
+  const state = path.join(root, 'ffu-sandboxes', 'slots.json');
+  fs.writeFileSync(state, JSON.stringify({ slots: [{ id: 'slot1' }] }));
+  const files = () => (fs.readdirSync(t1, { recursive: true }) as string[]).sort();
+  const before = files();
+  const guard: CleanupGuard = { keep: [], inUse: [], home: path.join(root, 'home') };
+  let procs: ProcLite[] = OTHER;
+  let places: { pid: number; exe?: string; cwd?: string }[] = [];
+  const check = ffuSlotBusyNow(root, async () => OTHER, () => guard, () => NOW, async () => places, async () => procs);
+  /** The real re-check, with `act` run once the folder has its other name. */
+  const passWith = (act: (movedTo: string) => void) => passOver(root, 'on', [], async (it) => (it.movedTo && act(it.movedTo), check(it)));
+
+  const taken = await passWith(() => fs.writeFileSync(state, JSON.stringify({ slots: [{ id: 'slot1', holder: 'new00001', takenAt: 'now' }] })));
+  assert.match(taken.failed[0].why, /was taken since the plan.*put back/);
+  assert.deepEqual(files(), before);
+  fs.writeFileSync(state, JSON.stringify({ slots: [{ id: 'slot1' }] }));
+
+  const named = await passWith(() => (procs = [...OTHER, { pid: 7, ppid: 1, cmd: `${t1}/debug/deps/sim-1 --test` }]));
+  assert.match(named.failed[0].why, /pid 7.*put back/);
+  assert.deepEqual(files(), before);
+  procs = OTHER;
+
+  const moved = await passWith((m) => (places = [{ pid: 8, exe: path.join(m, 'debug', 'deps', 'sim-1') }]));
+  assert.match(moved.failed[0].why, /pid 8.*put back/, 'its executable shows the new name');
+  assert.deepEqual(files(), before);
+  places = [];
+
+  assert.equal((await passWith(() => {})).removed.length, 1);
+  assert.deepEqual(fs.readdirSync(path.dirname(t1)).filter((n) => n.startsWith('target')), [], 'nor a renamed copy left');
 });

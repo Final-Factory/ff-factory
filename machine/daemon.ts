@@ -553,8 +553,8 @@ export interface DaemonConfig {
   ffuSlotLowMode?: 'trim' | 'whole';
   /**
    * w10337: keep the free space a new FFU worker needs (server/ffuFloor.ts). "on": passes start above that floor, and one still
-   * under it at its end takes released ffu slots' whole targets, the longest unwritten first, until it is met; "warn" (the
-   * default when unset): that last step only says what it would take; "off": neither. Read once at the daemon's start.
+   * under it at its end takes released ffu slots' whole targets, the longest unwritten first, until it is met (the default
+   * when unset); "warn": that last step only says what it would take; "off": neither, and no stale Unity lock lines. Read once at the daemon's start.
    */
   ffuFloorMode?: 'off' | 'warn' | 'on';
   /**
@@ -2715,7 +2715,7 @@ export class Daemon {
           guard,
           mode: settings.mode,
           failedLeftovers,
-          regular: () => planCleanup({ rules, guard, low, critical: opts.critical, ...(floorMode === 'off' ? {} : { staleLock: { mode: floorMode, cmds: async () => (await this.procs()).map((p) => p.cmd), log } }), libraries: { roots: onInstallDrive(HOME, this.cfg.root) ? [HOME] : [], deleteDays: DEFAULT_CLEANUP.libraryDeleteDays }, repoCache, failedLeftovers }),
+          regular: () => planCleanup({ rules, guard, low, critical: opts.critical, ...(floorMode === 'off' ? {} : { staleLock: { mode: 'warn', cmds: async () => (await this.procs()).map((p) => p.cmd), log } }), libraries: { roots: onInstallDrive(HOME, this.cfg.root) ? [HOME] : [], deleteDays: DEFAULT_CLEANUP.libraryDeleteDays }, repoCache, failedLeftovers }),
           // Plus the install folder's own leftovers (w899): build caches, the nightly lab, stopped sessions' temp, runaway task output.
           stale: async () => {
             const output = await planStaleOutput({ places: this.stalePlaces(), nightlyRoots: settings.nightlyRoots ?? defaultNightlyRoots(this.cfg.root), ctx: this.staleCtx, settings, guard });
