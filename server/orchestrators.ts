@@ -11,7 +11,7 @@ import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
 import { LOOP_GUARD_RANGE, type Config } from './config.ts';
 import type { Store } from './store.ts';
-import { blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
+import { gateOwnerOf, blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
 import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, LOST_CONVERSATION, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
@@ -6129,15 +6129,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * not 0b5f813d that set the gate, and nobody merged the PR.
    */
   private gateOwner(w: WorkItem, gates: readonly WorkBlocker[]): { sid: string; gone?: string } | undefined {
-    const exists = (sid: string) => !!this.store.sessions.get(sid) && onRequest(w, sid);
-    const setters = [...new Set(gates.map(gateSetter).filter((x): x is string => !!x))];
-    const setter = setters.find(exists);
-    if (setter) return { sid: setter };
-    // w1126: a usage hold stopped a worker that has work in hand (w1116..w1124 waited two hours for someone to message them):
-    // its end resumes that worker as CI's and a deploy's do; with none, the dispatcher starts the request.
-    if (!setters.length && !gates.some((g) => g.kind === 'ci' || g.kind === 'deploy' || g.kind === 'usage')) return undefined;
-    const sid = newestFirst(w).find(exists);
-    return sid ? { sid, ...(setters.length ? { gone: setters[0] } : {}) } : undefined;
+    return gateOwnerOf(w, gates, (sid) => !!this.store.sessions.get(sid));
   }
 
   /**

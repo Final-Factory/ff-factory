@@ -2336,6 +2336,29 @@ export class SessionManager {
     return true;
   }
 
+  /** The gate resume the message last handed to `id`'s process was for (w10691: kept with it until its transcript shows it). */
+  resumeOfLast(id: string): QueuedSend['resumeOf'] {
+    return this.lastResumeOf.get(id);
+  }
+
+  /**
+   * w10691: a message its worker never got (its agent host ended before taking it) goes out again: ahead of any later message
+   * to the session, as soon as it may go. Answers false when it is queued already.
+   */
+  sendAgain(m: Omit<QueuedSend, 'at' | 'why' | 'on'>, why: string, now = Date.now()): boolean {
+    if (this.queue.some((x) => x.uuid === m.uuid)) return false;
+    const q: QueuedSend = { ...m, at: new Date(now).toISOString(), why, on: 'machine' };
+    for (const k of ['images', 'requestedBy', 'attachments', 'resumeOf'] as const) if (q[k] === undefined || (Array.isArray(q[k]) && !q[k].length)) delete q[k];
+    const at = this.queue.findIndex((x) => x.id === q.id);
+    if (at < 0) this.queue.push(q);
+    else this.queue.splice(at, 0, q);
+    this.saveQueue();
+    this.store.append(q.id, { kind: 'system', text: `A message did not reach it: ${why}. FF Factory sends it again (w10691; nothing to resend).` });
+    console.log(`sessions: sending a message to ${q.id} again: ${why} (w10691)`);
+    this.drainSoon();
+    return true;
+  }
+
   /** A resume that does not go (w1128): said in its transcript and the server log. */
   private notDelivered(id: string, why: string) {
     this.store.append(id, { kind: 'system', text: `A resume was not delivered: ${why}.` });

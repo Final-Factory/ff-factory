@@ -57,6 +57,7 @@ import { ffuSlotFreeOf, ffuSlotsFullOf, keptFfuReport } from '../shared/capacity
 import { pageStats } from './ffuSlotsView.ts';
 import type { StaleContext } from './staleOutput.ts';
 import { checkStringMap, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { SEND_AGAIN_MAX, UNREPORTED_MS, UnreportedSends, type UnreportedSend } from './unreportedSends.ts';
 import { DRY_RUN_WHY, dryRun, refuseInDryRun } from './dryRun.ts';
 import { writeKnownHosts, type MachineSsh } from './machineSsh.ts';
 import { beatWasLate } from './loopWatch.ts';
@@ -205,6 +206,16 @@ export const AGENT_CAP_REFUSAL = /agents running in this machine's sandboxes \(m
  * during the grow resumes its worker once the drive is back instead of ending it in error.
  */
 export const DEV_DRIVE_GROW_REFUSAL = /the Dev Drive is being grown to \d+ GB/;
+
+/**
+ * w10691: the daemon's other refusals that pass by themselves (machine/daemon.ts localStartRefusal, machine/hostWatch.ts
+ * lingeringRefusal): the worker's old agent host is still stopping, a child's parent grows the drive, its sandbox is still
+ * being set up. The message waits in the queue; before, it left the worker in error and a check-in was gone.
+ */
+export const PASSING_REFUSAL = /is still being stopped; (?:send again|the sandbox is free once)|parent hold\); send again|^sandbox \S+ is (?:creating|cleanup)\b/;
+
+/** What the send queue takes of a kept message. */
+const messageOf = (m: Pick<UnreportedSend, 'uuid' | 'text' | 'from' | 'images' | 'requestedBy' | 'attachments'>) => ({ uuid: m.uuid, text: m.text, from: m.from, images: m.images, requestedBy: m.requestedBy, attachments: m.attachments });
 
 /** How long a turn the portal sent counts as mid-turn before its daemon reports it (w3597, MachineManager.starting). */
 const START_COUNT_MS = 2 * 60_000;
@@ -643,6 +654,7 @@ export class MachineManager {
       m.sandboxes = m.sandboxes.map((sb) => ({ ...sb, purpose: sb.id }));
       store.putMachine(m);
     }
+    this.unreported = new UnreportedSends(cfg.dataDir ? path.join(cfg.dataDir, 'unreported-sends.json') : undefined);
     setInterval(() => this.heartbeat(), PING_MS).unref();
     // w5916: each linked daemon hears its machine's hold when it changes, and again every few minutes
     setInterval(() => this.syncRunnerHolds(), RUNNER_HOLD_CHECK_MS).unref();
@@ -1152,6 +1164,7 @@ export class MachineManager {
     // No process to report back (the daemon lost it, or the link is down): it is not running.
     if (!s.live && MID_TURN.has(s.info.status)) Object.assign(s.info, { status: 'stopped', pendingPermissions: [] });
     for (const c of this.cutOff.values()) c.sessions = c.sessions.filter((sid) => sid !== s.info.id);
+    this.unreported.dropAll(s.info.id);
     this.store.putSession(s.info);
   }
 
@@ -1218,6 +1231,11 @@ export class MachineManager {
     }
     const resumed: string[] = [];
     for (const sid of gone) {
+      // w10691: cut off before it took its message: that message says what to do, the general one would not.
+      if (this.redeliver(this.handle(sid)!, `the daemon on ${machineId} ${c.why} before its worker took it`, now)) {
+        resumed.push(sid);
+        continue;
+      }
       try {
         this.sessions.send(
           sid,
@@ -1279,6 +1297,102 @@ export class MachineManager {
       }
     }, HOST_DIED_RESUME_MS.value);
     timer.unref?.();
+  }
+
+  // ---------------------------------------------------------------- messages a worker never got (w10691)
+
+  /** What starts a turn, from its hand-over to a machine until the worker's transcript shows it: kept over a portal restart. */
+  private readonly unreported: UnreportedSends;
+  /** A message given up on after SEND_AGAIN_MAX more tries (wired by Agents: a check-in is said lost on its requests). */
+  sendLost?: (sessionId: string, text: string, sentAt: number, why: string) => void;
+
+  /**
+   * The messages handed to `s`'s machine that its transcript never showed go out again, its sandbox held meanwhile. On
+   * 2026-12-23 8de32fbb's check-in was lost so: its new agent host was ended before it took the message, and the only copy
+   * left was in the portal's memory. True when one was sent again.
+   */
+  private redeliver(s: RemoteSession, why: string, now = Date.now(), sends = this.unreported.of(s.info.id)): boolean {
+    const i = s.info;
+    if (!sends.length || i.stoppedOnPurpose) return false;
+    const shown = new Set(this.store.readTranscript(i.id).flatMap((e) => (e.kind === 'user' && e.uuid ? [e.uuid] : [])));
+    let any = false;
+    // The newest first: each goes ahead of what is queued, so the oldest ends up first.
+    for (const e of [...sends].reverse()) {
+      if (shown.has(e.uuid)) {
+        this.unreported.drop(e.uuid);
+        continue;
+      }
+      if (!this.unreported.again(e.uuid)) {
+        const text = `a message to its worker ${i.id} was lost ${SEND_AGAIN_MAX + 1} times (last: ${why}): not sent again (w10691); message it to continue`;
+        this.workerNote?.(i.id, text);
+        this.report?.(`[machines] ${text}.`);
+        this.sendLost?.(i.id, e.text, e.at, why);
+        continue;
+      }
+      const { at: _at, again: _again, queued: _queued, ...m } = e;
+      if (this.starting.get(i.id)?.uuid === e.uuid) this.starting.delete(i.id);
+      if (i.machineSandbox && !i.heldSince && !s.live) {
+        i.heldSince = new Date(now).toISOString();
+        this.store.putSession(i);
+      }
+      if (this.sessions.sendAgain(m, why, now)) this.workerNote?.(i.id, `a message to its worker ${i.id} did not reach it (${why}); FF Factory sends it again (w10691)`);
+      any = true;
+    }
+    return any;
+  }
+
+  /** Its host died with a message it never took: sent again, once a later report has had its time to say otherwise. */
+  private diedBeforeTaking(machineId: string, s: RemoteSession, now = Date.now()): boolean {
+    const i = s.info;
+    const dead = () => !s.liveFlag && i.status === 'stopped' && HOST_DIED.test(i.statusDetail ?? '');
+    if (!dead() || i.stoppedOnPurpose || !this.unreported.of(i.id).length) return false;
+    const why = `on ${machineId}: ${i.statusDetail}`;
+    if (i.machineSandbox && !i.heldSince) {
+      i.heldSince = new Date(now).toISOString();
+      this.store.putSession(i);
+    }
+    setTimeout(() => {
+      if (this.handle(i.id) !== s || !dead()) return;
+      this.redeliver(s, why, Date.now(), this.unreported.of(i.id).filter((e) => e.at <= now));
+    }, HOST_DIED_RESUME_MS.value).unref();
+    return true;
+  }
+
+  /**
+   * Each heartbeat: a message handed over UNREPORTED_MS ago whose worker is not at work and never showed it is lost (its
+   * host died unseen, the portal restarted in between, the link dropped with it): sent again.
+   */
+  private unreportedPass(now: number) {
+    this.unreported.prune(now);
+    const due = new Map<string, UnreportedSend[]>();
+    for (const e of this.unreported.of()) if (now - e.at >= UNREPORTED_MS) due.set(e.id, [...(due.get(e.id) ?? []), e]);
+    for (const [sid, sends] of due) {
+      const s = this.handle(sid);
+      if (!s) {
+        if (!this.store.sessions.has(sid)) this.unreported.dropAll(sid);
+        continue;
+      }
+      const machineId = s.info.machineId!;
+      const hello = this.helloLive.get(machineId);
+      if (!this.isOnline(machineId) || !hello || now - hello.at < 60_000) continue;
+      if (isMidTurn(s.info)) {
+        // At work (or its start still waits, for files or a build slot): only one nothing runs for that long is lost.
+        if (s.live) continue;
+        sends.splice(0, sends.length, ...sends.filter((e) => now - e.at >= 3 * UNREPORTED_MS));
+      }
+      this.redeliver(s, `nothing ran for it on ${machineId} in ${Math.round((now - (sends[0]?.at ?? now)) / 60_000)} min`, now, sends);
+    }
+  }
+
+  /** A worker's transcript shows message `uuid`: it has it. One handed over before it that never showed is lost. */
+  private messageShown(s: RemoteSession, uuid: string) {
+    const open = this.unreported.of(s.info.id);
+    const mine = open.find((e) => e.uuid === uuid);
+    if (!mine) return;
+    this.unreported.drop(uuid);
+    // One with files may still be fetching them: the heartbeat judges it.
+    const before = open.filter((e) => e.at < mine.at && !e.attachments?.length);
+    if (before.length) this.redeliver(s, 'a later message reached it first', Date.now(), before);
   }
 
   /** A machine's clean-up settings (config machines.cleanup; wired by index.ts). */
@@ -3043,6 +3157,8 @@ export class MachineManager {
     // w3597: it takes a slot from now, and its message is kept in case the daemon refuses it at an agent cap.
     if (!isMidTurn(s.info)) {
       this.starting.set(s.info.id, { at: Date.now(), text: said, from, uuid, images: withIds, ...(requestedBy ? { requestedBy } : {}), attachments });
+      const resumeOf = this.sessions.resumeOfLast(s.info.id);
+      this.unreported.sent({ id: s.info.id, at: Date.now(), text: said, from, uuid, images: withIds, ...(requestedBy ? { requestedBy } : {}), ...(attachments.length ? { attachments } : {}), ...(resumeOf ? { resumeOf } : {}) });
       this.liveCountsChanged();
     }
     if (moved || saved || lost) {
@@ -3504,6 +3620,7 @@ export class MachineManager {
         this.detach(id);
       } else link.ws.ping();
     }
+    this.unreportedPass(now);
     this.pushResumable();
   }
 
@@ -3657,13 +3774,15 @@ export class MachineManager {
         if (msg.live) s.seenLive = true;
         if (msg.live) delete s.info.heldSince;
         this.store.putSession(s.info);
-        if (wasLive && !msg.live && s instanceof RemoteSession) this.hostDied(id, s);
+        // w10691: whether or not it was live to the portal: a new host that dies as it starts never reported live.
+        if (!msg.live && !this.diedBeforeTaking(id, s) && wasLive) this.hostDied(id, s);
         return;
       }
       case 'event':
         if (this.handle(msg.sessionId)?.info.machineId === id) {
           this.hostStarted(this.handle(msg.sessionId)!);
           this.store.appendFull(msg.sessionId, msg.event);
+          if (msg.event.kind === 'user' && msg.event.uuid) this.messageShown(this.handle(msg.sessionId)!, msg.event.uuid);
         }
         return;
       case 'amend':
@@ -3690,18 +3809,23 @@ export class MachineManager {
         }
         // meta (w1469): a compaction's turn end says so, as an AgentSession's here does; an older daemon sends none.
         if (s && s.info.machineId === id && (msg.name === 'turnEnd' || msg.name === 'ended')) this.starting.delete(s.info.id);
+        // A turn ran for what it was handed, whether or not its engine names the message in its transcript (w10691).
+        if (s && s.info.machineId === id && msg.name === 'turnEnd') this.unreported.dropAll(s.info.id);
         if (s && s.info.machineId === id) this.sessions.events.emit(msg.name, s, msg.arg, ...(msg.meta ? [msg.meta] : []));
         return;
       }
       case 'failed': {
         const s = this.handle(msg.sessionId);
         if (!s || s.info.machineId !== id) return;
-        const sent = this.starting.get(msg.sessionId);
+        const open = this.unreported.of(msg.sessionId)[0];
+        const sent = this.starting.get(msg.sessionId) ?? (open && { ...open, images: open.images ?? [], attachments: open.attachments ?? [] });
         this.starting.delete(msg.sessionId);
+        // Back in the send queue below, or said to have failed: either way not lost (w10691).
+        this.unreported.dropAll(msg.sessionId);
         // w3597: refused at an agent cap (a slot the portal counted free was not): the message waits for a slot in the
         // send queue, Queued, instead of the worker ending in error with nothing to retry it.
         if (sent && AGENT_CAP_REFUSAL.test(msg.error)) {
-          const { at: _a, ...m } = sent;
+          const m = messageOf(sent);
           // Worded like the portal's own capacity holds ("N agents mid-turn …"), so a resume may move to a computer with
           // room (resumeMove.ts ROOM_WAIT, w2046) and the ledger reads it as a wait for a slot.
           const n = /already (\d+) agents/.exec(msg.error)?.[1] ?? '?';
@@ -3713,8 +3837,13 @@ export class MachineManager {
         // meanwhile): the message waits for the machine, Blocked on it, and is tried again every CAP_REFUSED_HOLD_MS. Not
         // worded as a room wait, so it does not move to another computer for a wait of a minute or two.
         if (sent && DEV_DRIVE_GROW_REFUSAL.test(msg.error)) {
-          const { at: _a, ...m } = sent;
+          const m = messageOf(sent);
           this.sessions.requeueRefused(msg.sessionId, m, `${id} is growing its Dev Drive (it refused the start: ${msg.error})`, Date.now(), 'machine');
+          return;
+        }
+        // w10691: refused for something that passes by itself (its old host still stopping, its sandbox being set up, the disk).
+        if (sent && PASSING_REFUSAL.test(msg.error)) {
+          this.sessions.requeueRefused(msg.sessionId, messageOf(sent), `${id} could not start it yet (${msg.error})`, Date.now(), 'machine');
           return;
         }
         // A refused start is not the agent doing something: its activity time stays (a refused resume made agents

@@ -882,6 +882,8 @@ export class HostedSession implements SessionHandle {
     this.startUntold = true;
     this.hang = undefined;
     this.staleSince = undefined;
+    this.checking = false;
+    this.goneLooking = false;
     this.pid = undefined;
     this.follow(0);
     const gen = ++this.launchGen;
@@ -1034,9 +1036,12 @@ export class HostedSession implements SessionHandle {
     const rec = readJson<HostRecord>(this.files.host);
     if (!pid || !rec) return;
     this.checking = true;
+    // w10691: this look can take many seconds on a busy machine, and its host may close and a new one start meanwhile.
+    // Its answer is about this host only: on 2026-12-23 it ended beast's new host 1.7 s after its start, message and all.
+    const gen = this.launchGen;
     void hostIdentity(this.procs, pid, rec.startedAt)
       .then((who) => {
-        if (!this.running || this.stoppingNow) return;
+        if (gen !== this.launchGen || !this.running || this.stoppingNow) return;
         if (who === 'gone' || who === 'other') {
           this.tail?.poll();
           if (who === 'gone') this.endGone();
@@ -1046,7 +1051,9 @@ export class HostedSession implements SessionHandle {
           this.ended(`its agent host gave no heartbeat for ${Math.round((Date.now() - this.staleSince!) / 60_000)} min while its process ran: stopped`);
         }
       })
-      .finally(() => (this.checking = false));
+      .finally(() => {
+        if (gen === this.launchGen) this.checking = false;
+      });
   }
 
   /**
@@ -1150,7 +1157,9 @@ export class HostedSession implements SessionHandle {
   private endGone() {
     if (this.goneLooking) return;
     this.goneLooking = true;
+    const gen = this.launchGen;
     void this.goneWhy('its agent host stopped unexpectedly').then((why) => {
+      if (gen !== this.launchGen) return; // a new host runs by now (w10691)
       this.goneLooking = false;
       if (this.running && !this.stoppingNow) this.ended(why);
     });

@@ -142,7 +142,7 @@ test('w6768: a merged request whose worker is gone with a due check-in is Stalle
   const now = Date.parse('2026-11-28T10:00:00Z');
   const merged = { prs: [{ repo: 'Final-Factory/ff-factory', number: 1500, state: 'merged' as const }] };
   const before = item(merged);
-  assert.equal(workLive(before, { items: [before], session: () => undefined, now })?.state, 'followup', 'the w6370 reading before the fix');
+  assert.match(workLive(before, { items: [before], session: () => undefined, now })!.why, /^merged, but its follow-up is not done and nothing runs it/, 'without the record: Stalled since w10691 ("Merged, follow-up pending" before)');
   const w = item({ ...merged, lostCheckIn: lostOf() });
   assert.deepEqual(workLive(w, { items: [w], session: () => undefined, now }), { state: 'stalled', why: 'its check-in at 09:45Z is due, and worker e41a69e8 is gone: nothing resumes it (w6768)' });
 });

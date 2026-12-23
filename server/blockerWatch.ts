@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
 import { run as runProc, type RunOptions, type RunResult } from './proc.ts';
-import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, type BlockerFacts, type BlockerVerdict, CI_NO_RUN_MS, CI_RERUN_WAIT_MS, CANCEL_RAN_MIN, ranLongNote, type PrHealth } from '../shared/blockers.ts';
+import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, waitElsewhere, type BlockerFacts, type BlockerVerdict, CI_NO_RUN_MS, CI_RERUN_WAIT_MS, CANCEL_RAN_MIN, ranLongNote, type PrHealth } from '../shared/blockers.ts';
 import { conditionalVerdict } from '../shared/conditional.ts';
 import { comesBackByItself } from '../shared/agentState.ts';
 import { ghRunner, isRateLimitText } from './githubTokens.ts';
@@ -394,6 +394,8 @@ export class BlockerWatch {
         if (!s || !STOPPED.has(s.status) || s.queuedSend || this.d.queued?.(s.id) || this.d.checkInPending?.(s.id) || comesBackByItself(s, now)) continue;
         // w8226: nor while a person is asked on it: their answer resumes its worker.
         if (this.personWakes(t, s)) continue;
+        // w10691: nor while its worker's wait on another of its requests is open: that one's end resumes the worker for both.
+        if (waitElsewhere(t, this.d.store.work.values(), (id) => !!this.d.store.sessions.get(id))) continue;
         const since = Date.parse(s.lastActivityAt) || 0;
         if (!since || now - since < DEAD_WAIT_MS) continue;
         // w8226: w8014 was flagged six times on one stop of w8013's worker (2026-12-04, 30 to 121 min): the in-memory key

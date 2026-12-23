@@ -750,3 +750,52 @@ test('w9482: a backlog larger than capacity: only requests with a live worker ar
   const q = item('w300', { status: 'queued', needs: 'agent', queuedFor: { at: ago(1) } });
   assert.deepEqual(workLive(q, { items: [q], session: () => undefined, agentRoom: ['lothdesktop'], now: NOW })?.roomOn, ['lothdesktop']);
 });
+
+test('w10691: merged with a step left and its only worker stopped is Stalled, unless something brings it back', () => {
+  const pr = { repo: 'Final-Factory/ffu', number: 3180, state: 'merged' as const, at: ago(4) };
+  const w = item('w10476', { sessionIds: ['a'], prs: [pr], log: ['14:10 PR #3180 merged; still open: the regression check'] });
+  const l = one(w, [session('a', { status: 'stopped', lastActivityAt: ago(3) })]);
+  assert.equal(l?.state, 'stalled', `${l?.why}`);
+  assert.match(l!.why, /nothing runs it: its worker a stopped, .*left: the regression check$/);
+  assert.equal(one(w, [session('a', { status: 'error', lastActivityAt: ago(3) })])?.state, 'stalled');
+  assert.equal(one(w, [])?.state, 'stalled', 'its worker is gone');
+  assert.equal(one(w, [session('a', { status: 'stopped', lastActivityAt: ago(0.1) })])?.state, 'followup', 'just stopped: its next message may be on its way');
+  assert.equal(one(w, [session('a')])?.state, 'followup', 'an idle worker is still there');
+  assert.notEqual(one(w, [session('a', { status: 'stopped', lastActivityAt: ago(3) })], [], { a: 'waits for a slot' })?.state, 'stalled', 'a message waits to be sent to it');
+  assert.equal(one(w, [session('a', { status: 'stopped', lastActivityAt: ago(3), wakeAt: ago(-0.2) })])?.state, 'sleeping', 'its check-in is pending');
+  assert.equal(one({ ...w, sessionIds: ['a', 'b'] }, [session('a', { status: 'stopped', lastActivityAt: ago(3) }), session('b')])?.state, 'followup');
+});
+
+test('w10691: a CI wait (or CI hold) one request records counts for its worker\'s other requests on the same pull request', () => {
+  const pr = { repo: 'Final-Factory/ffu', number: 3196, state: 'open' as const };
+  const gate = { kind: 'ci' as const, ref: 'Final-Factory/ffu#3196', what: 'CI on ffu#3196', at: ago(1), by: 'a' };
+  const other = item('w10547', { sessionIds: ['a'], prs: [pr], status: 'blocked', blocked: gate });
+  const w = item('w10385', { sessionIds: ['a'], prs: [pr] });
+  const a = session('a', { status: 'stopped' });
+  const l = one(w, [a], [other]);
+  assert.equal(l?.state, 'blocked', `${l?.why}`);
+  assert.match(l!.why, /^CI on ffu#3196 .*recorded on w10547/);
+  assert.equal(one(w, [a], [{ ...other, blocked: { ...gate, kind: 'pr', ciHold: 'w9.h1' } }])?.state, 'blocked', 'a CI hold');
+  assert.equal(one({ ...w, status: 'stalled', stalled: { at: ago(1), kind: 'cut-off', reason: 'x' } }, [a], [other])?.state, 'blocked', 'the cleanup marked it before');
+  assert.equal(one(w, [a, session('b')], [{ ...other, sessionIds: ['b'] }])?.state, 'stalled', "another worker's wait");
+  assert.equal(one(w, [a], [{ ...other, status: 'active', blocked: undefined }])?.state, 'stalled', 'the wait is over');
+});
+
+test('w10691: a worker\'s open wait on one of its requests shows on its others, never over a person\'s answer or a wait back on itself', () => {
+  const gate = { kind: 'ci' as const, ref: 'Final-Factory/ffu#3238', what: 'CI on ffu#3238', at: ago(1), by: 'worker a' };
+  const w10248 = item('w10248', { sessionIds: ['a'], status: 'blocked', blocked: gate });
+  const w = item('w9035', { sessionIds: ['a'] });
+  const a = session('a', { status: 'stopped' });
+  const l = one(w, [a], [w10248]);
+  assert.equal(l?.state, 'blocked', `${l?.why}`);
+  assert.match(l!.why, /^CI on ffu#3238 .*recorded on w10248/);
+  assert.equal(one({ ...w, status: 'stalled', stalled: { at: ago(1), kind: 'cut-off', reason: 'x' } }, [a], [w10248])?.state, 'blocked', 'the cleanup marked it before');
+  assert.equal(one(w, [a], [{ ...w10248, status: 'active', blocked: undefined }])?.state, 'stalled', 'the wait is over');
+  assert.equal(one(w, [a, session('b')], [{ ...w10248, sessionIds: ['a', 'b'], blocked: { ...gate, by: 'worker b' } }])?.state, 'stalled', 'its end wakes another worker');
+  const back = { kind: 'request' as const, ref: 'w9035', what: 'w9035 finishing', at: ago(1), by: 'worker a' };
+  assert.equal(one(w, [a], [{ ...w10248, blocked: back }])?.state, 'stalled', 'it waits on this very request');
+  const mid = item('w7', { status: 'blocked', blocked: back });
+  assert.equal(one(w, [a], [{ ...w10248, blocked: { ...back, ref: 'w7' } }, mid])?.state, 'stalled', 'through a third');
+  const asked = session('a', { status: 'stopped', lastResult: 'w9035: still open: waiting on Ben to pick the color' });
+  assert.equal(one(w, [asked], [w10248])?.state, 'waiting', 'a person must act on it');
+});
