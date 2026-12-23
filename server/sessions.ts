@@ -2183,6 +2183,21 @@ export class SessionManager {
     return this.queue.filter((q) => !q.parked);
   }
 
+  /**
+   * w10772: whether a message waits for a slot for session `id` (queued()), from one set of ids kept until the queue changes.
+   * Placement asks it once per released worker, for each computer: a copy of the whole queue per ask was the largest own
+   * time in most of the portal's placement freezes on 2026-12-23. Every change of the queue or of a message's parked goes
+   * through saveQueue; the queue itself and its length are compared too, so a change on its way there is seen.
+   */
+  hasQueued(id: string): boolean {
+    const m = this.queuedIds;
+    if (m && m.queue === this.queue && m.length === this.queue.length) return m.ids.has(id);
+    const ids = new Set(this.queued().map((q) => q.id));
+    this.queuedIds = { queue: this.queue, length: this.queue.length, ids };
+    return ids.has(id);
+  }
+  private queuedIds?: { queue: QueuedSend[]; length: number; ids: Set<string> };
+
   /** The messages parked on a worker's Claude pool (w2231), oldest first. */
   parked(id?: string): readonly QueuedSend[] {
     return this.queue.filter((q) => q.parked && (id === undefined || q.id === id));
@@ -2258,6 +2273,7 @@ export class SessionManager {
   onQueueChange?: () => void;
 
   private saveQueue() {
+    this.queuedIds = undefined;
     this.onQueueChange?.();
     // w3843: a drain writes the file once, at its end (each write is an fsync on the event loop).
     if (this.draining) this.queueDirty = true;

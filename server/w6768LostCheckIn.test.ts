@@ -642,9 +642,10 @@ test("w6782 (N2): a blocked request's dispatcher line does not name the in-place
 
 test('w6782 (N3): no in-place wake while a message already waits for the worker; it goes once the queue is clear', async (t) => {
   const { agents, request, sent } = await wakeSetup(t);
-  const x = (agents as unknown as { sessions: { queued: () => { id: string }[] } }).sessions;
+  const x = (agents as unknown as { sessions: { queued: () => { id: string }[]; hasQueued: (id: string) => boolean } }).sessions;
   let waiting = [{ id: 'dddd4444' }];
   x.queued = () => waiting;
+  x.hasQueued = (id) => waiting.some((q) => q.id === id);
   request({ id: 'w6500', sessionIds: ['dddd4444'] });
   agents.lostCheckIn('dddd4444', { at: Date.now() - MIN, note: 'x' }, 'could not be woken (at the agent limit)');
   const now = Date.now();
