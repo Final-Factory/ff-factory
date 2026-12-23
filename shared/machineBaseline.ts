@@ -58,6 +58,8 @@ export const FEATURE_KEYS = [
   'runnerTargetMode',
   'deadLeftoversMode',
   'ffuNestedTargetMode',
+  'runnerTempMode',
+  'oldToolsMode',
   'benchQuiet',
   'ciHookRefresh',
   'ciHookInstall',
