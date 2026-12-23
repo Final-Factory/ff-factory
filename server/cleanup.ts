@@ -1543,11 +1543,6 @@ export async function planCleanup(opts: {
       for (const e of await supersededArchives(path.dirname(rule.dir))) {
         if (!items.has(e.path) && !neverDelete(e.path, guard)) items.set(e.path, { path: e.path, rule: rule.id, why: `${rule.what}: ${e.why}`, base: dir, archiveAt: e.at, ...(rule.warnOnly ? { warnOnly: true } : {}) });
       }
-      // What a removal cut off by a restart left behind.
-      for (const n of await fs.promises.readdir(archives).catch(() => [] as string[])) {
-        const p = path.join(archives, n);
-        if (LEFTOVER.test(n) && !neverDelete(p, guard)) items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', base: dir });
-      }
       continue;
     }
     if (rule.staleCacheEntries || rule.idleJitEntries) {
@@ -1623,11 +1618,12 @@ export async function planCleanup(opts: {
  * runCleanup's re-check for superseded scene archives (w10378), right before each one goes: kept once `short` says free space is
  * back, or when an editor, a build or a new build record needs it since the plan. Unreadable free space keeps it.
  */
+const SPACE_BACK = 'free space is no longer short';
 export function sceneArchiveBusyNow(short: () => Promise<boolean | undefined>): (it: CleanupItem) => Promise<string | undefined> {
   return async (it) => {
     if (it.archiveAt === undefined) return undefined;
     const s = await short();
-    if (s !== true) return s === false ? 'free space is no longer short' : 'free space could not be read';
+    if (s !== true) return s === false ? SPACE_BACK : 'free space could not be read';
     return archiveHeld(it.path);
   };
 }
@@ -1649,6 +1645,7 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
     }
     // A job handed out since the plan (endStrays and the awaits before it take time) must not lose its checkout (w5502).
     const busy = busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined;
+    if (busy === SPACE_BACK) continue; // enough went: the rest stay by design, no failure
     if (busy) {
       out.failed.push({ path: it.path, why: `kept: ${busy}` });
       continue;
@@ -1705,6 +1702,13 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
   const bytes = await sizeOf(it.path);
   let doomed = it.path;
   try {
+    // A scene archive is one file: unlinked where it is, so it either goes whole or stays whole, never a renamed half (w10378).
+    if (it.archiveAt !== undefined) {
+      await fs.promises.unlink(it.path);
+      out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
+      out.bytes += bytes;
+      return true;
+    }
     // One `.ffclean-<n>` suffix at most: a leftover, or a name that already carries one, goes where it is (w5268).
     if (it.rule !== 'leftover') doomed = await renameAway(it.path);
   } catch (e) {

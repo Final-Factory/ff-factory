@@ -1918,8 +1918,9 @@ working inside it. A command line that only names the path, such as a script run
 **Scene archives of earlier builds**, `sandbox-lib-scene-archives` (w10378, cacheTrim.ts `supersededArchives`): only in a low
 pass, under the same conditions, the hash-named files in `Library/EntitySceneBundles/ContentArchives` that the sandbox's last
 player build does not name in its own `archive_dependencies.txt`. They go last in the pass, oldest first over all sandboxes, and
-each is checked again right before it goes: free space still short, no editor or build, still not named. No readable record, or
-one that names an archive that is not there: nothing goes. The portal's `machines.cleanup.staleOutput.sceneArchives` decides:
+each is checked again right before it goes: free space still short, no editor or build, still not named, no link on the way. No
+record, one cut short, or one that names an archive that is not there: nothing goes. Each is unlinked where it is, so an
+interrupted pass leaves it whole or gone. The portal's `machines.cleanup.staleOutput.sceneArchives` decides:
 `warn` (the default) measures them and logs them as planned (`portal_logs` cleanup), `on` removes them, `off` does not look.
 Why this is safe, with the builds that measured it: `docs/sandbox-disk.md`, "Scene archives".
 **Last resort**, `sandbox-lib-cache-last-resort`: only while free space is below the critical line (the pool's

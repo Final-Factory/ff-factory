@@ -13,7 +13,8 @@ import { cleanupPass, STALE_OUTPUT_DEFAULTS, staleOutputSettings } from './stale
  */
 const DAY = 86_400_000;
 const HEX = (c: string) => c.repeat(32);
-const RECORD = (...refs: string[]) => [HEX('0'), ...refs].map((r) => `Archive: ${r}\n  Dependencies: \n`).join('');
+/** The shape Entities writes: each archive with its file and that file's dependencies, the all-zero archive last. */
+const RECORD = (...refs: string[]) => [...refs.map((r) => `Archive: ${r}\n\tFile: ${r}\n\t\tObject: ${HEX('9')}:0\n\t\tDependency: ${HEX('0')}\n`), `Archive: ${HEX('0')}\n\tFile: ${HEX('0')}\n`].join('');
 
 function world(t: { after: (fn: () => void) => void }) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'w10378-')));
@@ -98,11 +99,11 @@ test('w10378: each archive is checked again right before it goes: space back, an
   assert.equal(items.length, 2);
   let looks = 0;
   const back = await runCleanup(items, w.guard, sceneArchiveBusyNow(async () => ++looks === 1));
-  assert.deepEqual([names(back.removed), s.left()], [[HEX('a')], [HEX('b'), HEX('c')]], 'the oldest went, then space was back');
+  assert.deepEqual([names(back.removed), back.failed, s.left()], [[HEX('a')], [], [HEX('b'), HEX('c')]], 'the oldest went, then space was back: no failure');
   const short = sceneArchiveBusyNow(async () => true);
   assert.match((await sceneArchiveBusyNow(async () => undefined)(items[1])) ?? '', /could not be read/);
   assert.equal(await short(items[1]), undefined);
-  fs.writeFileSync(s.at('archive_dependencies.txt'), RECORD(HEX('b')));
+  fs.writeFileSync(s.at('archive_dependencies.txt'), RECORD(HEX('b'), HEX('c')));
   assert.match((await short(items[1])) ?? '', /names it/);
   fs.mkdirSync(path.join(s.project, 'Temp'));
   fs.writeFileSync(path.join(s.project, 'Temp', 'UnityLockfile'), '');
@@ -110,12 +111,49 @@ test('w10378: each archive is checked again right before it goes: space back, an
   assert.equal(await short({ path: s.at(HEX('b')), rule: 'other', why: '' }), undefined, 'other rules are not its business');
 });
 
-test('w10378: what a removal cut off by a restart left behind goes in the next low pass', async (t) => {
+test('w10378: a record cut short, or missing one of the archives it names, is not trusted, in the plan and right before a removal', async (t) => {
   const w = world(t);
-  const s = w.sandbox('slot1', { [HEX('b')]: 2, [`${HEX('a')}.ffclean-1`]: 30 }, RECORD(HEX('b')));
-  assert.deepEqual((await w.plan('on')).map((i) => i.rule), ['leftover']);
-  await w.pass('on');
-  assert.deepEqual(s.left(), [HEX('b')]);
+  const whole = RECORD(HEX('b'), HEX('c'));
+  const cuts = [whole.slice(0, whole.indexOf(`Archive: ${HEX('c')}`)), whole.slice(0, whole.indexOf(`Archive: ${HEX('0')}`)), whole.trimEnd(), whole.replace(`\tFile: ${HEX('0')}\n`, '')];
+  cuts.forEach((r, i) => w.sandbox(`cut${i}`, { [HEX('a')]: 90, [HEX('b')]: 3, [HEX('c')]: 2 }, r));
+  w.sandbox('partial', { [HEX('a')]: 90, [HEX('b')]: 3 }, whole);
+  assert.deepEqual(await w.plan('on'), []);
+  const s = w.sandbox('slot1', { [HEX('a')]: 90, [HEX('b')]: 3, [HEX('c')]: 2 }, whole.replaceAll('\n', '\r\n'));
+  const items = await w.plan('on');
+  assert.deepEqual(names(items), [HEX('a')], 'a whole one with Windows line ends is');
+  fs.rmSync(s.at(HEX('c')));
+  assert.match((await sceneArchiveBusyNow(async () => true)(items[0])) ?? '', /not whole/);
+});
+
+test('w10378: a link on the way to the archives, in the plan or made after it, keeps the files it leads to', async (t) => {
+  const w = world(t);
+  const outside = w.sandbox('../outside', { [HEX('a')]: 90, [HEX('b')]: 2 }, RECORD(HEX('b')));
+  const link = (from: string, to: string) => (fs.mkdirSync(path.dirname(from), { recursive: true }), fs.symlinkSync(to, from, 'junction'));
+  const box = (n: string) => path.join(w.root, 'sandboxes', n);
+  link(path.join(box('lib'), 'Library'), outside.lib);
+  link(path.join(box('bundles'), 'Library', 'EntitySceneBundles'), path.dirname(outside.dir));
+  link(path.join(box('archives'), 'Library', 'EntitySceneBundles', 'ContentArchives'), outside.dir);
+  link(box('project'), outside.project);
+  assert.deepEqual(await w.plan('on'), []);
+  const s = w.sandbox('slot1', { [HEX('a')]: 90, [HEX('b')]: 2 }, RECORD(HEX('b')));
+  const items = await w.plan('on');
+  assert.deepEqual(names(items), [HEX('a')]);
+  fs.rmSync(s.lib, { recursive: true });
+  link(s.lib, outside.lib);
+  const r = await runCleanup(items, w.guard, sceneArchiveBusyNow(async () => true));
+  assert.deepEqual([r.removed, outside.left()], [[], [HEX('a'), HEX('b')]]);
+  assert.match(r.failed[0].why, /link/);
+});
+
+test('w10378: a removal the system refuses leaves the archive whole under its own name', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const w = world(t);
+  const s = w.sandbox('slot1', { [HEX('a')]: 90, [HEX('b')]: 2 }, RECORD(HEX('b')));
+  const items = await w.plan('on');
+  fs.chmodSync(s.dir, 0o555);
+  t.after(() => fs.existsSync(s.dir) && fs.chmodSync(s.dir, 0o755));
+  const r = await runCleanup(items, w.guard, sceneArchiveBusyNow(async () => true));
+  fs.chmodSync(s.dir, 0o755);
+  assert.deepEqual([r.removed.length, r.failed.length, s.left()], [0, 1, [HEX('a'), HEX('b')]]);
 });
 
 test('w10378: the setting is warn unless the portal says otherwise', () => {

@@ -304,7 +304,28 @@ export async function trimLibraryCaches(project: string, policy: TrimPolicy = TR
 export const SCENE_ARCHIVES = path.join('EntitySceneBundles', 'ContentArchives');
 const SCENE_ARCHIVE = /^[0-9a-f]{32}$/;
 
-/** The archives the last player build named in its own record, or undefined when the record is missing or names none. */
+const NO_ARCHIVE = '0'.repeat(32);
+
+/**
+ * The folder of a project's scene archives, or undefined when it is not there or a link or junction on the way (the project itself,
+ * Library, EntitySceneBundles, ContentArchives) leads elsewhere: its files are then another folder's, not this sandbox's.
+ */
+function sceneArchivesDir(project: string): string | undefined {
+  const dir = path.join(project, 'Library', SCENE_ARCHIVES);
+  const key = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  try {
+    const want = path.join(fs.realpathSync(path.dirname(project)), path.basename(project), 'Library', SCENE_ARCHIVES);
+    return key(fs.realpathSync(dir)) === key(want) ? dir : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The archives the last player build named in its own record, or undefined when the record cannot be trusted: missing, naming no
+ * archive or one that is not here, or cut short. Whole, it ends in a line break, lists the all-zero archive (Unity's built-in
+ * resources) and lists every file it names as a dependency (Entities' ContentCatalogBuildUtility.Print).
+ */
 function referencedArchives(dir: string): Set<string> | undefined {
   let text: string;
   try {
@@ -312,23 +333,27 @@ function referencedArchives(dir: string): Set<string> | undefined {
   } catch {
     return undefined;
   }
-  const refs = new Set([...text.matchAll(/^Archive: ([0-9a-f]{32})\s*$/gm)].map((m) => m[1]).filter((h) => !/^0+$/.test(h)));
-  return refs.size ? refs : undefined;
+  const ids = (kind: string) => new Set([...text.matchAll(new RegExp(`^\\s*${kind}: ([0-9a-f]{32})\\s*$`, 'gm'))].map((m) => m[1]));
+  const refs = ids('Archive');
+  const files = ids('File');
+  if (!text.endsWith('\n') || !refs.delete(NO_ARCHIVE) || !refs.size) return undefined;
+  if (![...ids('Dependency')].every((d) => files.has(d))) return undefined;
+  return [...refs].every((r) => fs.existsSync(path.join(dir, r))) ? refs : undefined;
 }
 
 /**
  * The packed scene archives of earlier player builds (w10378), oldest first. The folder is an output folder: every build that
  * changes the scenes writes one more archive named by its content hash (120-165 MB) and nothing removes the old ones (biscuit's
  * slot1: 19.1 GB). A build rewrites `archive_dependencies.txt` with the archives its player loads; an archive not named there
- * is in no current player. Its write time says nothing: a build that reuses an old archive leaves its time as it was. Without a
- * readable record that names an archive present here, nothing is stale; nor is any file but a hash-named one.
+ * is not in that player, and a player of another target holds its own copy. Its write time says nothing: a build that reuses an
+ * old archive leaves its time as it was. Without a record to trust (referencedArchives), or behind a link, nothing is stale; nor
+ * is any file but a hash-named one. The way back: a build that needs a removed one again copies it out of BuildCache, or packs it.
  */
 export async function supersededArchives(project: string): Promise<(StaleEntry & { at: number })[]> {
-  const dir = path.join(project, 'Library', SCENE_ARCHIVES);
-  const refs = referencedArchives(dir);
+  const dir = sceneArchivesDir(project);
+  const refs = dir && referencedArchives(dir);
   if (!refs) return [];
   const names = (await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => [] as fs.Dirent[])).filter((e) => e.isFile() && SCENE_ARCHIVE.test(e.name)).map((e) => e.name);
-  if (![...refs].every((r) => names.includes(r))) return [];
   const out: (StaleEntry & { at: number })[] = [];
   for (const n of names) {
     if (refs.has(n)) continue;
@@ -344,9 +369,11 @@ export async function supersededArchives(project: string): Promise<(StaleEntry &
  * a build may have named the archive again, since the plan.
  */
 export function archiveHeld(archive: string): string | undefined {
-  const dir = path.dirname(archive);
-  if (projectOpen(path.resolve(dir, '..', '..', '..'))) return 'an editor or build has the project open (Temp/UnityLockfile)';
+  const project = path.resolve(path.dirname(archive), '..', '..', '..');
+  if (projectOpen(project)) return 'an editor or build has the project open (Temp/UnityLockfile)';
+  const dir = sceneArchivesDir(project);
+  if (!dir) return 'its folder is gone, or a link leads elsewhere';
   const refs = referencedArchives(dir);
-  if (!refs) return "the last build's record of its archives is gone";
+  if (!refs) return "the last build's record of its archives is gone or not whole";
   return refs.has(path.basename(archive)) ? 'the last player build names it' : undefined;
 }
