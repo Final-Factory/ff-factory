@@ -160,7 +160,7 @@ import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { barredWorkOf, buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isCargoRepo, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { barredWorkOf, buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isCargoRepo, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
@@ -9474,10 +9474,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const st = this.machines.statsOf(m.id);
       const used = st ? (st.memUsedBytes ?? st.memTotalBytes - st.memFreeBytes) : m.local ? mem.total - mem.free : undefined;
       const total = st ? st.memTotalBytes : m.local ? mem.total : undefined;
-      // w7548: its workers on open FFU requests started since its last ffu slot report and holding none in it.
-      // Only those started since the report are looked up, by the requests-by-worker index (w7753: workOfIndexed).
+      // w7548: its workers on open FFU requests that hold no slot in its last ffu slot report and will take one (w10397:
+      // started up to FFU_PLACED_GRACE_MS before it, or in line). Only those started since then are looked up, by the requests-by-worker index (w7753: workOfIndexed).
       const ffuAt = st?.ffuSlots ? Date.parse(st.ffuSlots.at) : NaN;
-      const ffuPlaced = st?.ffuSlots ? ffuPlacedSince(st.ffuSlots, mine.filter((x) => Date.parse(x.info.createdAt) > ffuAt && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : 0;
+      const ffuPlaced = st?.ffuSlots ? ffuPlacedSince(st.ffuSlots, mine.filter((x) => Date.parse(x.info.createdAt) > ffuAt - FFU_PLACED_GRACE_MS && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : 0;
       out.push({
         id: m.id,
         // w2358: not before its daemon's first report since this portal started (one every 15 s): until then a person playing
@@ -12207,6 +12207,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           report: z.union([z.enum(REPORT_KINDS), z.literal(false)]).optional().describe('w2541, with any action: false takes a report mark back. w5223: mark none (yours files a worker note, no DONE gate).'),
           timed: z.boolean().optional().describe('w3720: false: times nothing (a determinism pair); true: measures timing. Beats its words.'),
           window: z.boolean().optional().describe('true: draws a window (never on a locked screen); false: headless'),
+          ffu_build: z.boolean().optional().describe('w10337: false: builds no FFU checkout (no ffu slot, no 30 GB disk floor)'),
           pin: z.string().max(60).optional().describe('The one computer it can run on; why in note; "none" lifts'),
           seat: z.enum(['game', 'agent']).optional().describe('w6931: game (editor, player) or agent (light folder)'),
           blockers: z.array(BLOCKER_SHAPE).max(6).optional().describe(`block: SEVERAL things it waits on (a request waiting for w727's PR and w752's fix has two). It starts only when ALL have cleared. Replaces what it waited on. Same shape as blocker.`),
@@ -12231,12 +12232,12 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           }
           // w4634: without an action only the flags change; the action's own fields need one.
           if (!a.action) {
-            const flags = a.seat !== undefined || a.timed !== undefined || a.window !== undefined || a.pin !== undefined || a.report !== undefined || a.pair_legs !== undefined || a.pair_menus !== undefined || a.pair_steam !== undefined || a.pair_split !== undefined || !!a.pair_allow?.length;
+            const flags = a.seat !== undefined || a.timed !== undefined || a.window !== undefined || a.ffu_build !== undefined || a.pin !== undefined || a.report !== undefined || a.pair_legs !== undefined || a.pair_menus !== undefined || a.pair_steam !== undefined || a.pair_split !== undefined || !!a.pair_allow?.length;
             const actionOnly = (['into', 'session_ids', 'needs', 'drop_leg', 'blocker', 'blockers', 'add_blocker', 'override_gate', 'for', 'no_previews'] as const).filter((k) => a[k] !== undefined);
             if (questions !== undefined) actionOnly.push('questions' as never);
             if (title !== undefined) actionOnly.push('title' as never);
             if (actionOnly.length) throw new Error(`decide_work: ${actionOnly.join(', ')} belong${actionOnly.length === 1 ? 's' : ''} to an action; give the action (${DECISIONS.join(', ')}).`);
-            if (!flags) throw new Error(`decide_work needs an action (${DECISIONS.join(', ')}), or, to change only a flag, that flag alone (seat, timed, window, pin, report, pair_legs, pair_menus, pair_steam, pair_split, pair_allow) with no action (w4634).`);
+            if (!flags) throw new Error(`decide_work needs an action (${DECISIONS.join(', ')}), or, to change only a flag, that flag alone (seat, timed, window, ffu_build, pin, report, pair_legs, pair_menus, pair_steam, pair_split, pair_allow) with no action (w4634).`);
           }
           // Workers given a request are titled for it (w575): link names the job. (A merge moves no worker: only a request
           // nobody works on yet can be merged.)

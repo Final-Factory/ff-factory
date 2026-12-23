@@ -460,10 +460,19 @@ export function isCargoRepo(repo: string | undefined): boolean {
  * non-FFU repos, game-sandbox (Unity) requests, and portal/ffbox/ff-agents/skill requests that merely mention FFU.
  */
 export function isFfuCargoWork(
-  w: Partial<Pick<WorkItem, 'repo' | 'needs' | 'title' | 'brief'>> | undefined,
+  w: Partial<Pick<WorkItem, 'repo' | 'needs' | 'title' | 'brief' | 'ffuBuildMark'>> | undefined,
   text = '',
 ): boolean {
   if (!w) return false;
+  // w10337: work that builds no FFU checkout takes neither an ffu slot nor the disk a cold cargo build needs.
+  if (w.ffuBuildMark) return w.ffuBuildMark.build;
+  // Notes are not read: a worker's "waiting on CI, uses no ffu slot" is about that hour, and its next turn builds again.
+  if (saysNoFfuBuild(w.title, w.brief, text)) return false;
+  return readsAsFfuWork(w, text);
+}
+
+/** FFU work by its repo and words alone (w10337): what a computer barred from build work goes by (buildWorkOf), whatever is said of its checkout. */
+function readsAsFfuWork(w: Partial<Pick<WorkItem, 'repo' | 'needs' | 'title' | 'brief'>>, text = ''): boolean {
   if (isCargoRepo(w.repo)) return true;
   if (w.repo?.trim()) return false;
   if (w.needs === 'game') return false;
@@ -474,13 +483,28 @@ export function isFfuCargoWork(
   return body.some((t) => /\bfinal-factory\/ffu\b|\bcrates\/ffu-|\bffu-slot\b/i.test(t));
 }
 
+/**
+ * w10337: whether words say outright that the work needs no FFU build slot or checkout ("this needs no ffu build slot and no ffu
+ * checkout": said of w10329, a 268 KB standalone Vulkan program that waited hours for 30 GB). Only a statement about what
+ * the work needs, uses or builds counts: "no ffu build slot free" is the state of a computer, and reads as nothing.
+ */
+export function saysNoFfuBuild(...texts: (string | undefined)[]): boolean {
+  const thing = String.raw`ffu(?:[ -](?:rust|cargo))?[ -](?:build[ -]slot|slot|checkout|build(?![ -]slot))s?\b(?!\s+(?:is |are )?(?:free|available|yet|now)\b)`;
+  const no = new RegExp(String.raw`\b(?:needs?|requires?|uses?|takes?|builds?)\s+no\s+${thing}`, 'i');
+  const not = new RegExp(String.raw`\b(?:does|do|will)(?:n['’]t|\s+not)\s+(?:need|require|use|take|build)\s+(?:an?\s+|any\s+|the\s+)?${thing}`, 'i');
+  return texts.some((t) => !!t && (no.test(t) || not.test(t)));
+}
+
+/** The free space (GB) a drive needs before a new FFU worker is placed there: a cold build on top of the pool's warn line (w3396, w10073). */
+export const cargoFloorGB = (warnGB?: number): number => (warnGB !== undefined ? Math.max(CARGO_MIN_FREE_GB, warnGB + 14) : CARGO_MIN_FREE_GB);
+
 /** The cargoShort reason for a drive with `freeBytes` free (w3396/w10073), or undefined when it has room. */
 export function cargoShortOf(freeBytes: number | undefined, warnGB?: number): string | undefined {
   if (freeBytes === undefined) return undefined;
   // w10073: count FFU cold-build disk admission (warnGB + 14 GB cold build) so machines whose ffu-slot take would refuse on disk admission stay Queued.
-  const minGB = warnGB !== undefined ? Math.max(CARGO_MIN_FREE_GB, warnGB + 14) : CARGO_MIN_FREE_GB;
+  const minGB = cargoFloorGB(warnGB);
   if (freeBytes >= minGB * 1024 ** 3) return undefined;
-  return `its sandbox drive has ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under the ${minGB} GB a new FFU (cargo) worker needs (w3396)`;
+  return `its sandbox drive has ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under the ${minGB} GB a new FFU (cargo) worker needs (w3396; work that builds no FFU checkout: decide_work ffu_build false)`;
 }
 
 /**
@@ -507,7 +531,7 @@ export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0, freeBy
     }
     return `all ${r.slots.length} of its ffu build slots are held (up to ${r.max}), so a new FFU worker there waits for one (w7548)`;
   }
-  return `its ${take} ffu build slot${take === 1 ? '' : 's'} to take ${take === 1 ? 'goes' : 'go'} to the ${placed} FFU worker${placed === 1 ? '' : 's'} placed there since its last slot report at ${r.at.slice(11, 16)} UTC, so a new FFU worker there waits for one (w7548)`;
+  return `its ${take} ffu build slot${take === 1 ? '' : 's'} to take ${take === 1 ? 'goes' : 'go'} to the ${placed} FFU worker${placed === 1 ? '' : 's'} there that hold none yet (slot report of ${r.at.slice(11, 16)} UTC), so a new FFU worker there waits for one (w7548)`;
 }
 
 /** w7548/w10073: the ffu build slots a computer's report shows a new FFU worker can take now: free ones, and those it may still make (when free disk >= FFU_NEW_SLOT_MIN_FREE_GB). */
@@ -517,14 +541,30 @@ export const ffuSlotsToTake = (r: FfuSlotsReport, freeBytes?: number): number =>
 };
 
 /**
- * w7548: of the FFU `workers` placed on a computer (its sandbox workers on open FFU requests), how many started after its
- * slot report `r` and hold no slot in it: each will take one of its slots to take that the report still shows (P2-2).
+ * w10397: how long before a slot report a worker may have started and still count as about to take a slot. Measured on
+ * lothdesktop, 2026-12-23 09:24 to 10:04Z: its new FFU workers first asked for one 2 to 26 minutes after they started.
+ */
+export const FFU_PLACED_GRACE_MS = 30 * 60_000;
+
+/** w10397: how old a slot report may be and still stand in for one the daemon could not make (Machines, the stats message). */
+export const FFU_REPORT_KEEP_MS = 30 * 60_000;
+
+/** w10397: the report to keep when a daemon's stats bring none (its listing failed, or it just restarted): the last, unless too old. */
+export const keptFfuReport = (now: FfuSlotsReport | undefined, last: FfuSlotsReport | undefined, at: number): FfuSlotsReport | undefined =>
+  now ?? (last && at - Date.parse(last.at) < FFU_REPORT_KEEP_MS ? last : undefined);
+
+/**
+ * w7548: of the FFU `workers` placed on a computer (its sandbox workers on open FFU requests), how many will take one of the
+ * slots its report `r` still shows (P2-2): those that hold no slot in it and started after it, or less than
+ * FFU_PLACED_GRACE_MS before it (w10397: counting only those after it forgot each one at the next report, 2 minutes later,
+ * so 17 workers were sent to lothdesktop's 4 slots in 20 minutes), and those in line for one in it.
  */
 export function ffuPlacedSince(r: FfuSlotsReport | undefined, workers: readonly { id: string; createdAt: string }[]): number {
   if (!r) return 0;
-  const at = Date.parse(r.at);
+  const from = Date.parse(r.at) - FFU_PLACED_GRACE_MS;
   const holders = new Set(r.slots.map((s) => s.holder).filter(Boolean));
-  return workers.filter((w) => Date.parse(w.createdAt) > at && !holders.has(w.id)).length;
+  const coming = new Set([...workers.filter((w) => Date.parse(w.createdAt) > from).map((w) => w.id), ...(r.waiters ?? []).map((w) => w.session)]);
+  return [...coming].filter((id) => !holders.has(id)).length;
 }
 
 /**
@@ -610,10 +650,10 @@ export function legacyUnfitWhy(pair: Pick<WorkPair, 'legacyData'>, id: string, f
  * gets; undefined for read-only agent work (an agent slot, not FFU, no player, no timing, no window), which still goes there.
  * `text`: the start's prompt, read with the request's words.
  */
-export function buildWorkOf(w: (Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'> & Partial<Pick<WorkItem, 'timedBrief' | 'timedMark' | 'timedLeg' | 'repo' | 'windowMark' | 'liveView' | 'build'>> & { pair?: unknown }) | undefined, text = ''): string | undefined {
+export function buildWorkOf(w: (Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'> & Partial<Pick<WorkItem, 'timedBrief' | 'timedMark' | 'timedLeg' | 'repo' | 'ffuBuildMark' | 'windowMark' | 'liveView' | 'build'>> & { pair?: unknown }) | undefined, text = ''): string | undefined {
   if (!w) return 'game-repo work (a game sandbox and its Unity editor)';
   if (needsOf(w) === 'game') return 'game-repo work (a game sandbox and its Unity editor)';
-  if (isFfuCargoWork(w, text)) return 'FFU work (an ffu build slot, cargo builds and tests)';
+  if (w.ffuBuildMark?.build || readsAsFfuWork(w, text)) return 'FFU work (an ffu build slot, cargo builds and tests)';
   if (w.pair) return 'a pair run (game players on two computers)';
   if (w.timedLeg || needsTimed(w as Parameters<typeof needsTimed>[0], text)) return 'timed work (a benchmark, a perf A/B or a probe)';
   if (needsLive(w, text)) return 'Live view work (an editor with a window)';
@@ -782,7 +822,7 @@ export function barredWorkOf(bars: WorkBars | undefined, w: Parameters<typeof bu
  * [WRONG: biscuit, m5 have room]" while the m5, a Mac that takes no timed runs, could never run them, and the capacity ping
  * listed them as fitting its room. Unknown facts fit: a computer whose platform nobody reported is not ruled out.
  */
-export function unfitWhy(w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'> & Partial<Pick<WorkItem, 'timedBrief' | 'timedLeg' | 'repo' | 'windowMark'>> & { pair?: WorkPair }, id: string, fit: Readonly<Record<string, RoomFit>> | undefined, named?: readonly string[]): string | undefined {
+export function unfitWhy(w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'> & Partial<Pick<WorkItem, 'timedBrief' | 'timedLeg' | 'repo' | 'ffuBuildMark' | 'windowMark'>> & { pair?: WorkPair }, id: string, fit: Readonly<Record<string, RoomFit>> | undefined, named?: readonly string[]): string | undefined {
   // w2041: a retry of a pair run never goes back to a computer an earlier leg failed on.
   if (w.pair?.avoid?.includes(id)) return `${id} is where an earlier leg of this pair run failed (${w.pair.retryOf ?? 'its first run'}): a retry goes on other computers (w2041)`;
   const f = fit?.[id];

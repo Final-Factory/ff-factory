@@ -38,7 +38,7 @@ import { runnerCensus } from './benchRunners.ts';
 import type { ProcEnv } from './leftovers.ts';
 import type { QuietResult, QuietSignal } from './quietSignal.ts';
 import type { Proc } from './unity.ts';
-import { MAX_THROTTLE_PROCS, type ProcessThrottleEvent, type ProcessThrottleProc } from '../shared/processThrottle.ts';
+import { throttleProcs, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
 
 export type BenchQuietMode = 'off' | 'warn' | 'enforce';
 
@@ -573,16 +573,21 @@ export class BenchQuiet {
 
   private emitBySession(list: QuietPaused[], action: 'suspended' | 'resumed', ticket: string | undefined, why: string) {
     if (!this.d.onEvent || !list.length) return;
-    const bySession = new Map<string, ProcessThrottleProc[]>();
-    for (const q of list) {
-      if (!q.session) continue;
-      const arr = bySession.get(q.session) ?? [];
-      if (arr.length < MAX_THROTTLE_PROCS) arr.push({ pid: q.pid, image: q.image });
-      bySession.set(q.session, arr);
-    }
-    const at = new Date(this.now()).toISOString();
-    for (const [session, procs] of bySession) {
-      this.d.onEvent({ at, source: 'bench_quiet', action, session, procs, ...(ticket ? { ticket } : {}), why });
+    const bySession = new Map<string, QuietPaused[]>();
+    for (const q of list) if (q.session) bySession.set(q.session, [...(bySession.get(q.session) ?? []), q]);
+    const now = this.now();
+    for (const [session, qs] of bySession) {
+      this.d.onEvent({
+        at: new Date(now).toISOString(),
+        source: 'bench_quiet',
+        action,
+        session,
+        ...throttleProcs(qs.map((q) => ({ pid: q.pid, image: q.image }))),
+        // w10355: how long they stood still, so a soak's worker can take it out of its numbers
+        ...(action === 'resumed' ? { ms: Math.max(0, now - Math.min(...qs.map((q) => q.at))) } : {}),
+        ...(ticket ? { ticket } : {}),
+        why,
+      });
     }
   }
 

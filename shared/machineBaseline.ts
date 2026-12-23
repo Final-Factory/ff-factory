@@ -56,6 +56,7 @@ export const FEATURE_KEYS = [
   'ffuTakeAdmissionMode',
   'runnerTargetMode',
   'deadLeftoversMode',
+  'ffuNestedTargetMode',
   'benchQuiet',
   'ciHookRefresh',
   'ciHookInstall',

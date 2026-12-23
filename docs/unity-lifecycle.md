@@ -552,7 +552,9 @@ w1832), the daemon:
   resumes them when the turn ends, and any process paused 15 minutes even while the turn goes on (lothsahn's go,
   2026-12-04: "Yes, pause them, but resume any process that has been paused for 15 minutes even if the…"); a process
   the cap resumed is not paused again in that turn. It logs "bench quiet: <ticket>: paused N build tool process(es)"
-  and "resumed N process(es) (the turn ended | paused 15 min, the cap)". What it paused is in
+  and "resumed N process(es) (the turn ended | paused 15 min, the cap)". Other agents' FFU servers and bots stop too: a
+  soak beside several tickets loses the sum of their turns (w10167's lost 15 minutes to four), and each resume notice
+  tells its worker how long, to leave out of its numbers (w10355). What it paused is in
   `<root>/daemon/bench.queue/quiet.json`, so a daemon restarted mid-turn resumes it. Nothing stays paused for good
   (w8095's review): each process is checked to be the one listed right before it is signalled (`machine/quietSignal.ts`:
   its image and start time, through the same handle on Windows), all in one call; an entry is written before its

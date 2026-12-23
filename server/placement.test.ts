@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_BUILD, DEFAULT_LIVE, EVEN_MARGIN, SPILL_AT_PCT, loadOf, loadText, spillOf, buildLine, RAM_BUSY_PCT, busyReasons, capacityLines, editorsFull, hasAgentRoom, hasRoom, liveLine, pickComputer, pickTimed, placementHint, preferLine, roomNow, roomOf, type Computer, type PlacementPrefs } from './placement.ts';
+import { DEFAULT_BUILD, DEFAULT_LIVE, EVEN_MARGIN, SPILL_AT_PCT, loadOf, loadText, spillOf, buildLine, RAM_BUSY_PCT, agentBusyReasons, busyReasons, capacityLines, editorsFull, hasAgentRoom, hasRoom, liveLine, pickComputer, pickTimed, placementHint, preferLine, roomNow, roomOf, type Computer, type PlacementPrefs } from './placement.ts';
 
 /**
  * Where new work goes (w416): spread by room between the computers with sandboxes ("Game work should be spread between
@@ -82,6 +82,20 @@ test('w416: BEAST full (the 05:22 numbers): busy, LothDesktop is next, and the c
   assert.match(lines[2], /^- lothdesktop: ROOM \d+%: load 20% \(CPU unknown over the last minute; w2054\); 2 live agents of 5 \(1 mid-turn\); 2 of 5 sandboxes free \(2 more can be made\); RAM 47% used; editors 1 of 2; agent slot: free \(1 of 5 mid-turn\)$/);
   assert.equal(lines[3], 'Next new game-repo work: lothdesktop (the only one with room; beast is busy).');
   assert.match(placementHint('beast', [BEAST, LOTH]) ?? '', /^ Note: beast is busy \(RAM 86% used; no free sandbox .*\); the next new game-repo work goes to lothdesktop/);
+});
+
+test('w10397: a computer at full CPU with half its agents mid-turn takes no new work; full CPU alone still does', () => {
+  const c: Computer = { ...LOTH, maxAgents: 20, cpuPct: 100, midTurn: 10, live: 10 };
+  const why = /^CPU 100% over the last minute with 10 of 20 agents mid-turn/;
+  assert.match(busyReasons(c).join(), why);
+  assert.match(agentBusyReasons(c).join(), why);
+  for (const kind of ['game', 'agent'] as const) {
+    assert.equal(pickComputer([c], undefined, { prefer: ['lothdesktop'] }, kind), undefined, 'it queues');
+    assert.equal(pickComputer([{ ...c, midTurn: 9 }], undefined, { prefer: ['lothdesktop'] }, kind)?.pick.id, 'lothdesktop', 'few agents: one build fills the CPU');
+    assert.equal(pickComputer([{ ...c, cpuPct: 94 }], undefined, { prefer: ['lothdesktop'] }, kind)?.pick.id, 'lothdesktop');
+  }
+  assert.deepEqual(busyReasons({ ...c, cpuPct: undefined }), [], 'no CPU report: not known');
+  assert.deepEqual(busyReasons({ ...c, midTurn: 20 }), ['20 agents mid-turn of 20'], 'its cap says it alone');
 });
 
 test('w416: each reason alone makes a computer busy: its agent limit, RAM at the line, no sandbox to use or make', () => {
