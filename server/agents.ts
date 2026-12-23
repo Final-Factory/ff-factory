@@ -874,6 +874,8 @@ export class Agents {
   messageMaster?: (a: { username: string; displayName: string; senderSession: string; message: string; personWords?: string; humanTurn: boolean }) => string | Promise<string>;
   /** w10760: daemon-link update (+ optional tools + daemon restart) for a worker-root machine in a project cell (hub only). */
   cellMachineUpdate?: (o: { project: string; machine: string; workId: string; person: Requester; flags: import('./machineProtocol.ts').LinkUpdateFlags; tools: boolean; restartAfterTools: boolean }) => Promise<string>;
+  /** w10801: called right after the hub's own deploy verifies (update.verified.json), to trigger immediate project-cell updates. */
+  onPortalVerified?: (sha: string) => void;
   /** More lines for system_status (the outside watchdog; wired by index.ts). */
   extraStatusLines?: () => string[];
   /**
@@ -1461,6 +1463,8 @@ export class Agents {
       tools: () => cfg.machines?.publishAgentToolsAfterDeploy !== false,
       // w10137: canary machine updated and smoke-checked first (default lothdesktop).
       canary: () => cfg.machines?.rolloutCanary ?? 'lothdesktop',
+      // w10801: notify hub to trigger immediate on-demand project-cell updates as soon as a hub deploy verifies.
+      onVerified: (sha) => this.onPortalVerified?.(sha),
       host: {
         machines: () => machines.list().map((m) => ({ id: m.id, root: m.root, platform: m.platform, target: m.ssh ? `${m.ssh.user}@${m.ssh.host}` : m.host, local: m.local })),
         online: (id) => machines.isOnline(id),

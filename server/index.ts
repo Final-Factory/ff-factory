@@ -149,6 +149,7 @@ import { bundleServedLine, updateBundleFor } from './machineLink.ts';
 import { issueMachineToken, MACHINE_ID } from './machineTokens.ts';
 import { machineCredential, type CellMachineDeps } from './cellMachines.ts';
 import { CellMachineUpdates, HubCellMachineUpdates } from './cellMachineUpdate.ts';
+import { CellUpdater } from './cellUpdate.ts';
 import { ROLLOUT_LIMITS } from './machineRollout.ts';
 import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
 import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
@@ -842,6 +843,15 @@ const cellMachineUpdates = cfg.cellMode
       linkUpdate: (id, flags) => machines.linkUpdate(id, { flags }),
       linkTools: (id) => machines.linkUpdate(id, { form: 'tools', timeoutMs: ROLLOUT_LIMITS.toolsLinkMs }),
       linkRestart: (id) => machines.linkControl(id, 'restart'),
+      log: (line) => console.log(line),
+    })
+  : undefined;
+// w10801: cell-side handler for POST /internal/cell-update (on-demand immediate --only <cell> roll).
+const cellUpdater = cfg.cellMode
+  ? new CellUpdater({
+      project: cfg.cellMode.project,
+      appDir: path.resolve(import.meta.dirname, '..'),
+      port: cfg.port,
       log: (line) => console.log(line),
     })
   : undefined;
@@ -2370,6 +2380,26 @@ route('POST', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/import-logins', asy
   const r = await importCellLoginsOf(id);
   if (typeof r === 'string') throw new HttpError(502, `Not yet: ${r}. The hub tries again every minute.`);
   return { import: r };
+});
+route('POST', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/update-cell', async (req, [id]) => {
+  const by = adminOf(req);
+  if (!cellProxy) throw new HttpError(404, 'not found');
+  const p = projects.list().find((x) => x.id === id);
+  if (!p || p.builtIn) throw new HttpError(404, `no project "${id}"`);
+  if (!projects.cellOf(id)) throw new HttpError(409, `the project "${id}" has no reachable cell`);
+  const body = (await readJson(req)) as { sha?: unknown; immediate?: unknown };
+  const sha = typeof body?.sha === 'string' && body.sha.trim() ? body.sha.trim() : undefined;
+  const immediate = typeof body?.immediate === 'boolean' ? body.immediate : true;
+  console.log(`w10801: ${by} triggered on-demand cell update for "${id}" (immediate=${immediate}${sha ? `, sha=${sha.slice(0, 9)}` : ''})`);
+  const r = await cellProxy.triggerCellUpdate(id, { sha, immediate });
+  if (!r.ok) throw new HttpError(r.status === 404 ? 501 : 502, `cell update trigger failed (${r.status || 'unreachable'}): ${r.body}`);
+  let detail: unknown;
+  try {
+    detail = JSON.parse(r.body);
+  } catch {
+    detail = r.body;
+  }
+  return { ok: true, project: id, result: detail };
 });
 route('PUT', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})', async (req, [id]) => {
   const by = adminOf(req);
@@ -3904,6 +3934,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         // w10760: daemon-link update (+ optional tools + post-tools daemon restart) triggered by the hub's ops_worker.
         machineUpdate: (body) => cellMachineUpdates!.start(body),
         machineUpdateStatus: (body) => cellMachineUpdates!.status(body),
+        // w10801: on-demand immediate --only <cell> update triggered by the hub right after deploy verifies (or admin).
+        cellUpdate: (body) => cellUpdater!.trigger(body),
         notices: (body) => noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] },
         badge: () => waitingCounts(auth.accounts().map((a) => a.userId)),
         // w8913 S5a: the logins this portal had before it became a cell, for the hub to bring in (§9.1 step 3).
@@ -5106,6 +5138,10 @@ if (cellProxy) {
     log: (line) => console.log(line),
   });
   agents.cellMachineUpdate = (o) => hubCellMachineUpdates.start(o);
+  // w10801: trigger immediate on-demand cell updates as soon as a hub deploy verifies (eliminates stableMinutes + poll stalls).
+  agents.onPortalVerified = (sha) => {
+    void proxy.triggerAllCellUpdates({ sha, immediate: true });
+  };
   // w10694: project-orchestrator -> master-orchestrator direct messaging (hub side: cell poll + local built-in hub).
   const masterInbox = new MasterInbox({
     tabs: (u) => projects.tabsFor(auth, u),
