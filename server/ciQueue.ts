@@ -58,6 +58,23 @@ export const ADMIT_DROP_MS = 20 * 60_000;
 export const QUEUE_STALE_MS = 10 * 60_000;
 /** How often a repo's queue looks (the blocker watch looks every minute). */
 export const QUEUE_LOOK_MS = 60_000;
+/** w10750: minimum time between early conflict wakes for the same held-back PR (settled by 3-day replay). */
+export const EARLY_CONFLICT_COOLDOWN_MS = 30 * 60_000;
+/** w10750: maximum early conflict wakes per held-back PR while waiting before falling back to admission-time check. */
+export const EARLY_CONFLICT_MAX_WAKES = 2;
+/** w10750: max held-back PR mergeability checks per 1-min look (bounds GitHub API burst). */
+export const EARLY_CONFLICT_BUDGET_PER_LOOK = 8;
+/** w10750: max times a PR may be passed over at admission due to file overlap with an in-flight PR (anti-starvation). */
+export const CONFLICT_PASSOVER_MAX = 3;
+/** w10750: max uncached PR file-list reads per 1-min look. */
+export const FILE_FETCH_BUDGET_PER_LOOK = 12;
+
+export type CiQueueConflictsMode = 'off' | 'early' | 'on';
+
+/** w10750: config ciQueueConflicts as read. Unset is 'on'; 'off' disables all w10750 behaviour at once. */
+export function ciQueueConflictsMode(v: unknown): CiQueueConflictsMode {
+  return v === 'off' || v === 'early' || v === 'on' ? v : 'on';
+}
 
 /** One pull request the queue orders: a gate run queued in GitHub now, or one it held back. */
 export interface QueueCand {
@@ -79,6 +96,10 @@ export interface QueueCand {
   recheck?: boolean;
   /** A repo-wide hold holds it: neither admitted nor cancelled by the queue. */
   held?: boolean;
+  /** w10750: repo-relative files changed by this PR (used for file-overlap concurrency avoidance). */
+  files?: readonly string[];
+  /** w10750: times this PR was passed over at admission due to file overlap (capped at CONFLICT_PASSOVER_MAX). */
+  passovers?: number;
 }
 
 /**
@@ -142,6 +163,58 @@ export interface QueuePlan {
   cancel: QueueCand[];
   /** Held-back runs to start now. */
   admit: QueueCand[];
+  /** w10750: held-back candidates passed over this look because their files overlap an in-flight/admitted PR. */
+  passedOver?: QueueCand[];
+}
+
+const filesOverlap = (files: readonly string[] | undefined, active: ReadonlySet<string>): boolean =>
+  !!files?.length && files.some((f) => active.has(f));
+
+/**
+ * w10750: select `count` held-back candidates to admit from `order`, avoiding admitting a PR whose changed files
+ * overlap `activeFiles` (in-flight / queued / already-chosen PRs) when another held-back PR in the SAME priority tier
+ * does not overlap. Frantic/trunk-fix PRs, rechecks, and PRs already passed over CONFLICT_PASSOVER_MAX times are never
+ * passed over; if all candidates in the tier overlap, the top one is still admitted so no runner sits idle.
+ */
+function pickConflictAwareAdmits(
+  order: readonly QueueCand[],
+  places: number,
+  inFlightFiles: ReadonlySet<string>,
+): { admit: QueueCand[]; passedOver: QueueCand[] } {
+  const top = order.slice(0, places);
+  const need = top.filter((c) => !c.queued && !c.admitted).length;
+  if (!need) return { admit: [], passedOver: [] };
+  const active = new Set<string>(inFlightFiles);
+  for (const c of top) {
+    if ((c.queued || c.admitted) && c.files) for (const f of c.files) active.add(f);
+  }
+  const pool = order.filter((c) => !c.queued && !c.admitted);
+  const chosen = new Set<QueueCand>();
+  const admit: QueueCand[] = [];
+  const passedOverSet = new Set<QueueCand>();
+  for (let i = 0; i < need; i++) {
+    const remaining = pool.filter((c) => !chosen.has(c));
+    if (!remaining.length) break;
+    const head = remaining[0];
+    let pick = head;
+    if (
+      !leads(head) &&
+      !head.recheck &&
+      (head.passovers ?? 0) < CONFLICT_PASSOVER_MAX &&
+      filesOverlap(head.files, active)
+    ) {
+      const headPrio = prio(head);
+      const alt = remaining.find((c) => c !== head && !leads(c) && prio(c) === headPrio && !filesOverlap(c.files, active));
+      if (alt) {
+        pick = alt;
+        passedOverSet.add(head);
+      }
+    }
+    chosen.add(pick);
+    admit.push(pick);
+    if (pick.files) for (const f of pick.files) active.add(f);
+  }
+  return { admit, passedOver: [...passedOverSet] };
 }
 
 /**
@@ -155,7 +228,7 @@ export interface QueuePlan {
  * runners left once every queued job, and each of those, has one. `franticFor`: how long that has lasted; past
  * FRANTIC_ALONE_MS the oldest of the others has one place. Admitted and recheck runs are never cancelled, and use up that room.
  */
-export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQueued: number; pending: number; jobs: number; admittedSoFar?: number; paused?: boolean; floor?: number; franticFor?: number }): QueuePlan {
+export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQueued: number; pending: number; jobs: number; admittedSoFar?: number; paused?: boolean; floor?: number; franticFor?: number; conflictAware?: boolean; inFlightFiles?: ReadonlySet<string> }): QueuePlan {
   const order = queueOrder(o.cands, o.admittedSoFar ?? 0);
   const room = Math.max(0, Math.floor((o.idle + QUEUE_BUFFER - o.otherQueued - o.pending) / Math.max(1, o.jobs)));
   if (o.paused) return { room, order, cancel: [], admit: [] };
@@ -175,8 +248,12 @@ export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQ
     const back = [...lead.slice(hasQueuedTrunkFix ? places : places + 1), ...waiting.slice(left)];
     return { room, order, admit: start.filter((c) => !c.queued && !c.admitted), cancel: back.filter((c) => c.queued && !kept(c) && !c.trunkFix) };
   }
-  const admit = order.slice(0, places).filter((c) => !c.queued && !c.admitted);
   const cancel = order.slice(hasQueuedTrunkFix ? places : places + 1).filter((c) => c.queued && !c.admitted && !c.trunkFix && !c.recheck);
+  if (o.conflictAware) {
+    const { admit, passedOver } = pickConflictAwareAdmits(order, places, o.inFlightFiles ?? new Set());
+    return { room, order, cancel, admit, ...(passedOver.length ? { passedOver } : {}) };
+  }
+  const admit = order.slice(0, places).filter((c) => !c.queued && !c.admitted);
   return { room, order, cancel, admit };
 }
 
@@ -227,7 +304,8 @@ export function heldBackText(ref: string, p: { place: number; of: number; entry:
 export function queueLine(repo: string, s: CiQueueState | undefined, mode: string, order?: readonly { ref: string; priority?: string; since: number; request: string }[]): string {
   const n = s?.entries.length ?? 0;
   const c = s?.counts;
-  const head = `CI queue on ${repo} (${mode}): ${n} held back${c ? `; so far ${c.deferred} held back, ${c.admitted} admitted (${c.merged} with the trunk merged in), ${c.conflicts} conflicts` : ''}${s?.lookedAt ? `; looked ${s.lookedAt.slice(11, 19)}Z` : ''}`;
+  const early = c?.earlyConflicts ? `, ${c.earlyConflicts} caught early` : '';
+  const head = `CI queue on ${repo} (${mode}): ${n} held back${c ? `; so far ${c.deferred} held back, ${c.admitted} admitted (${c.merged} with the trunk merged in), ${c.conflicts} conflicts${early}` : ''}${s?.lookedAt ? `; looked ${s.lookedAt.slice(11, 19)}Z` : ''}`;
   if (!order?.length) return head;
   return `${head}\n${order.map((x, i) => `  ${i + 1}. ${x.ref} ${x.request} (${x.priority ?? 'normal'}, waiting since ${new Date(x.since).toISOString().slice(11, 16)}Z)`).join('\n')}`;
 }

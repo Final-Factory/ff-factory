@@ -412,6 +412,12 @@ export interface Config {
    */
   lightSweepLeft?: 'off' | 'warn' | 'on';
   /**
+   * w10750 (server/ciQueue.ts, server/ciQueueWatch.ts): conflict-aware CI queue handling for held-back PRs:
+   * "on" (unset) enables both early conflict detection while waiting and file-overlap concurrency avoidance at admission;
+   * "early" enables early conflict detection only; "off" disables both (the recovery switch). Read live.
+   */
+  ciQueueConflicts?: 'off' | 'early' | 'on';
+  /**
    * w5985 (server/agentCensus.ts, placementCountOf): "on" makes placement count a machine's agents as capFull does (turns
    * sent and not yet reported included, standing agents too) and take the larger of that and its daemon's census while
    * the census is under 45 s old; "off" (unset) counts reported mid-turn sandbox sessions, as before (the recovery switch).

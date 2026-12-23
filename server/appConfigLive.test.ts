@@ -57,6 +57,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   junctionRmFence: 'warn',
   lostCheckIns: 'warn',
   lightSweepLeft: 'off',
+  ciQueueConflicts: 'off',
   privacyGuards: false,
   'claudeAccounts.dispatcher': 'pool:ben',
   'machines.githubFromVault': true,

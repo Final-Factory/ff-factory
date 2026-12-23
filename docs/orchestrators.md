@@ -1956,6 +1956,17 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
   re-run; otherwise FF Factory merges the trunk in on GitHub (update-branch), the wait moves to the new head, and that
   push starts a fresh run. A conflict wakes the worker to resolve, `ff-pr push` and block again; it keeps its place by
   age. `ff-pr push` merges commits the remote branch has and the clone lacks before pushing.
+- **Early conflict detection and file-overlap concurrency avoidance (w10750):**
+  - *Early conflict detection:* after the trunk moves, the queue checks up to 8 held-back PRs per look via GitHub's PR
+    mergeability (retrying on the next look when GitHub answers `null` while computing). A PR that conflicts with the
+    trunk wakes its worker immediately while keeping its queue place by age, capped at 2 early wakes per PR with a
+    30-minute cooldown so one PR is not woken on every merge.
+  - *File-overlap concurrency avoidance:* within the same priority tier, admission skips a held-back PR whose changed
+    files overlap an already in-flight or admitted PR if another held-back PR in that tier does not overlap, up to 3
+    pass-overs (`CONFLICT_PASSOVER_MAX`) so no PR starves. Frantic runs and trunk fixes are never passed over, and if
+    every PR in the tier overlaps, the oldest is still admitted so no runner sits idle.
+  - *Instant-off switch:* config key `ciQueueConflicts` (owner-only, read live): `"on"` (default) enables both,
+    `"early"` enables early conflict detection only, `"off"` disables both immediately without restart.
 - **Never held back:** PRs no request waits on (Ben's own pushes, FFBox, Dependabot, a worker that has not blocked on CI
   yet), the trunk's own runs, releases, tags, schedules and dispatches. Their queued jobs are counted against the room.
 - **Holds:** a CI hold of any kind in a repo (an owner's, trunk-red, mass merge) pauses the queue there: it holds back

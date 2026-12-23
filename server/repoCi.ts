@@ -305,6 +305,26 @@ export async function prHead(gh: Runner, c: RepoCi, pr: number): Promise<{ head:
 }
 
 /**
+ * w10750: a pull request's mergeability against its base branch, as GitHub reports it (null while GitHub is still
+ * computing it lazily after a base move). Parsed without --jq so test fakes return plain PR JSON.
+ */
+export async function prMergeable(gh: Runner, c: RepoCi, pr: number): Promise<{ open: boolean; mergeable: boolean | null; mergeableState?: string; head: string }> {
+  const j = await ghJson<{ state?: string; mergeable?: boolean | null; mergeable_state?: string; head?: { sha?: string } }>(gh, [`repos/${c.repo}/pulls/${pr}`]);
+  return {
+    open: j.state === 'open',
+    mergeable: typeof j.mergeable === 'boolean' ? j.mergeable : null,
+    ...(j.mergeable_state ? { mergeableState: j.mergeable_state } : {}),
+    head: j.head?.sha ?? '',
+  };
+}
+
+/** w10750: the repo-relative paths of files changed by a pull request (first 100). */
+export async function prFilePaths(gh: Runner, c: RepoCi, pr: number): Promise<string[]> {
+  const j = await ghJson<{ filename?: string }[]>(gh, [`repos/${c.repo}/pulls/${pr}/files?per_page=100`]);
+  return Array.isArray(j) ? j.map((f) => f.filename ?? '').filter(Boolean) : [];
+}
+
+/**
  * w10270: whether a pull request is merged, and if not whether it can be. GitHub's `state` is only ever open or closed (a
  * merged one reads "closed", `merged: true`), so nothing here compares it with "merged". Parsed whole, without --jq, so a
  * test's fake answers what GitHub answers.
