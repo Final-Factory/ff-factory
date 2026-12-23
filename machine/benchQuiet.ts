@@ -45,6 +45,8 @@ export type BenchQuietMode = 'off' | 'warn' | 'enforce';
 /** lothsahn (w7737): a process paused this long is resumed even while the turn goes on. */
 export const PAUSE_CAP_MS = 15 * 60_000;
 
+const TURN_ENDED = 'the turn ended';
+
 /** The build tools an exclusive turn holds back, by image name (no extension, lower case). */
 export const BUILD_TOOL_RE =
   /^(cargo|cargo-clippy|cargo-fmt|rustc|clippy-driver|rustdoc|rustfmt|link|lld|ld|ld\.lld|ld64\.lld|rust-lld|lld-link|cc|cargo-nextest|build-script-[\w-]+|ffu[\w-]*)$/;
@@ -118,6 +120,11 @@ export interface QuietHolder {
   ticket: string;
   session?: string;
   ownerPid?: number;
+  /** w10817: pause only these images (ciMemory.ts); unset, every build tool. */
+  only?: RegExp;
+  /** Why it pauses, and why it stops, for the log and the paused session's note; unset, a timed run's. */
+  why?: string;
+  over?: string;
 }
 
 export interface QuietPick {
@@ -132,7 +139,7 @@ export interface QuietPick {
  */
 export function quietCandidates(procs: Proc[], h: QuietHolder): Proc[] {
   const jobs = runnerCensus(procs).workers.map((w) => w.pid);
-  return procs.filter((p) => isBuildTool(p) && !descendsFrom(p.pid, h.ownerPid, procs) && !jobs.some((w) => descendsFrom(p.pid, w, procs)));
+  return procs.filter((p) => isBuildTool(p) && (!h.only || h.only.test(imageOf(p))) && !descendsFrom(p.pid, h.ownerPid, procs) && !jobs.some((w) => descendsFrom(p.pid, w, procs)));
 }
 
 export function quietPicks(procs: Proc[], envs: Map<number, ProcEnv>, h: QuietHolder): QuietPick[] {
@@ -416,6 +423,7 @@ export class BenchQuiet {
   /** What this turn paused (by key) and the ticket it paused them for. */
   private paused = new Map<string, QuietPaused>();
   private pausedTicket = '';
+  private pausedOver = TURN_ENDED;
   /** When this ticket first paused each process (by key): one paused PAUSE_CAP_MS since is never paused again in it. */
   private first = new Map<string, number>();
   /** When "could not resume" was last said for each entry (w8112 finding E). */
@@ -708,7 +716,7 @@ export class BenchQuiet {
     const enforce = this.d.mode === 'enforce' && !!this.d.signal;
     const h = this.d.mode === 'off' ? undefined : this.d.holder();
     if (!enforce || !h || this.pausedTicket !== h.ticket) {
-      await this.resume([...this.paused.keys()], !enforce ? `benchQuiet is "${this.d.mode}" now` : h ? 'another ticket holds the machine' : 'the turn ended');
+      await this.resume([...this.paused.keys()], !enforce ? `benchQuiet is "${this.d.mode}" now` : h ? 'another ticket holds the machine' : this.pausedOver);
       return;
     }
     const t = this.now();
@@ -726,7 +734,7 @@ export class BenchQuiet {
       const enforce = this.d.mode === 'enforce' && !!this.d.signal;
       const h = this.d.mode === 'off' ? undefined : this.d.holder();
       if (this.paused.size && (!enforce || !h || this.pausedTicket !== h.ticket)) {
-        const why = !enforce ? `benchQuiet is "${this.d.mode}" now` : h ? 'another ticket holds the machine' : 'the turn ended';
+        const why = !enforce ? `benchQuiet is "${this.d.mode}" now` : h ? 'another ticket holds the machine' : this.pausedOver;
         await this.resume([...this.paused.keys()], why);
       }
       if (!h) {
@@ -743,6 +751,7 @@ export class BenchQuiet {
       if (enforce && this.paused.size && this.pausedTicket !== h.ticket) return;
       if (enforce && this.pausedTicket !== h.ticket) {
         this.pausedTicket = h.ticket;
+        this.pausedOver = h.over ?? TURN_ENDED;
         this.first.clear();
       }
       const procs = await this.d.procs();
@@ -842,9 +851,9 @@ export class BenchQuiet {
       this.save();
       if (done.length) {
         this.d.log(
-          `bench quiet: ${h.ticket}: paused ${done.length} build tool process(es) of other sessions to the turn's end or ${PAUSE_CAP_MS / 60_000} min (w7737): ${listOf(done)}`,
+          `bench quiet: ${h.ticket}: paused ${done.length} build tool process(es) of other sessions ${h.why ? `while ${h.why}, up to` : "to the turn's end or"} ${PAUSE_CAP_MS / 60_000} min (w7737): ${listOf(done)}`,
         );
-        this.emitBySession(done, 'suspended', h.ticket, `timed run, up to ${PAUSE_CAP_MS / 60_000} min`);
+        this.emitBySession(done, 'suspended', h.ticket, `${h.why ?? 'timed run'}, up to ${PAUSE_CAP_MS / 60_000} min`);
       }
     } catch (e) {
       this.d.log(`bench quiet: ${this.d.holder()?.ticket ?? '-'}: ${(e as Error).message}`);
