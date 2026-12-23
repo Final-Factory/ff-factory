@@ -7,6 +7,7 @@ import type { Config } from './config.ts';
 import type { Store } from './store.ts';
 import type { CompactionTrigger, DeliveredAttachment, EffortLevel, ImageInput, ImageRef, OrchestratorRole, PendingPermission, PermissionMode, Requester, SessionInfo, SessionKind } from '../shared/types.ts';
 import { attachmentBlock } from '../shared/attachments.ts';
+import { formatDisplayDigest, MAX_DISPLAY_DIGEST } from '../shared/displayOnly.ts';
 import { JOINED_MARK, RELAYED_MARK } from '../shared/conditional.ts';
 import { emit } from './store.ts';
 import { accountKeyOf } from './usage.ts';
@@ -26,6 +27,7 @@ import { capNotesHook } from './workerCapNotes.ts';
 import { ffuSlotBuildHook } from './ffuSlotBuildHook.ts';
 import { tmpWriteHook } from './tmpWriteFence.ts';
 import { agyQuery, isAgyEnv } from './agyQuery.ts';
+import { AGY_CAP_MOVE_WHY } from './agyCap.ts';
 
 /** A session is mid-turn: working, starting or waiting for a permission answer. Only these count toward the agent limits (w384). */
 export const MID_TURN: ReadonlySet<SessionInfo['status']> = new Set(['running', 'starting', 'waiting_permission']);
@@ -153,6 +155,16 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
       this.waiter = undefined;
       w({ value: msg, done: false });
     } else this.items.push(msg);
+  }
+
+  /**
+   * w9025: a text message ahead of every message still waiting here (the process has not read them). A query that reads one
+   * message per turn (agy, server/agyQuery.ts) answers it next, before the burst already in its input.
+   */
+  pushFirst(text: string, uuid: string) {
+    const msg: SDKUserMessage = { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid: uuid as SDKUserMessage['uuid'] };
+    if (this.waiter) this.pushMessage(msg);
+    else this.items.unshift(msg);
   }
 
   /** w5563: puts `note` ahead of the first message waiting (a text block first when it carries images); none waiting: false. */
@@ -388,6 +400,26 @@ export const SEAL_REFUSED_NOTE = (why: string) =>
   `[FF Factory] This conversation's transcript was changed outside its own process since its last turn (${why}), so it was not resumed: this is a fresh conversation, and you remember nothing of the earlier one. Pick the work up from the request's ledger (read_work), your branch's commits and any notes you left; do not trust what the earlier transcript says now (w5563, docs/transcript-seal.md).`;
 
 /**
+ * w9304: what Claude Code says when the conversation a resume names is not in its store (`--resume <id>` with no
+ * <id>.jsonl in its project folder): "Claude Code returned an error result: No conversation found with session ID: <id>".
+ */
+export const LOST_CONVERSATION = /No conversation found with session ID:?\s*([0-9a-z-]+)/i;
+
+/** w9304: a lost conversation is started again at most once an hour per session (its loop guard). */
+export const LOST_HEAL_EVERY_MS = 60 * 60_000;
+
+/**
+ * w9304: the mark a process whose resume of `id` found no conversation leaves (SessionInfo.conversationLost). It heals
+ * (the portal starts it again in a fresh conversation, server/conversationHeal.ts) unless the session healed one less than
+ * LOST_HEAL_EVERY_MS before, or this same id already: a config that loses every conversation (a wrong store folder) stops
+ * there with the error, for a person, instead of starting fresh conversations forever.
+ */
+export function lostConversationMark(prev: SessionInfo['conversationLost'], id: string, now = Date.now()): NonNullable<SessionInfo['conversationLost']> {
+  const recent = !!prev && (prev.id === id || now - Date.parse(prev.at) < LOST_HEAL_EVERY_MS);
+  return { id, at: new Date(now).toISOString(), heal: !recent };
+}
+
+/**
  * How long (ms) a session whose process ended by itself keeps its restart marks (turnOpenSince, backgroundTasks).
  * Agent processes can end a moment before the server does (a console close or a process-tree stop reaches
  * them first); if the server is still up after this, the process ended on its own and there is nothing to resume.
@@ -436,6 +468,8 @@ export interface SessionHandle {
    * Returns what to tell the person; throws why it cannot. Only sessions in this process have it.
    */
   compact?(instructions?: string, by?: Requester, auto?: AutoCompaction): string;
+  /** w9038: stop the turn at a tool boundary to compact (SessionHandle.stopToCompact); sessions in this process only. */
+  stopToCompact?(why: string, then: (starter: { from: 'human' | 'orchestrator' | 'system'; text: string; requestedBy?: Requester }) => void): boolean;
   setMode(mode: PermissionMode): Promise<void>;
   /** `onPurpose` false: the server is stopping, not a person or the orchestrator; the restart marks stay. */
   stop(onPurpose?: boolean): void;
@@ -739,6 +773,8 @@ export class AgentSession implements SessionHandle {
   /** w8996: what a failed agy process of this session does (AgyFailed); this process runs on agy (agyRun). */
   private readonly agyFailed?: AgyFailed;
   private agyRun = false;
+  /** w9304: the conversation this process was started to resume (undefined: a fresh one). */
+  private resumedFrom?: string;
 
   constructor(info: SessionInfo, store: SessionSink, makeOptions: OptionsFactory, events: EventEmitter, pickModel?: TurnModelPick, agyFailed?: AgyFailed) {
     this.info = info;
@@ -869,7 +905,16 @@ export class AgentSession implements SessionHandle {
       else this.meter.addUser(text.length + 200 + refs.length * IMAGE_CHARS);
       // The files come after the text, as a block the agent reads as data (shared/attachments.ts).
       const files = attachmentBlock(attachments, this.info.kind === 'orchestrator' ? 'orchestrator' : 'worker');
-      this.input!.push(promptText(this.info.kind, files ? (text ? `${text}\n\n${files}` : files) : text, from, requestedBy), uuid, images);
+      // w9224: drain any batched display-only notices shown in chat since this personal orchestrator's last real turn.
+      let digest = '';
+      if (this.info.kind === 'orchestrator' && this.info.orchestratorRole === 'personal' && (this.info.displayDigest?.length || this.info.displayDigestOmitted)) {
+        digest = formatDisplayDigest(this.info.displayDigest ?? [], this.info.displayDigestOmitted ?? 0);
+        this.info.displayDigest = undefined;
+        this.info.displayDigestOmitted = undefined;
+      }
+      const promptParts = [text, digest, files].filter(Boolean);
+      const modelInput = promptText(this.info.kind, promptParts.join('\n\n'), from, requestedBy);
+      this.input!.push(modelInput, uuid, images);
     }
     const opens = !this.info.turnOpenSince;
     // A message after a compaction: the turn that ends next is this message's, not the compaction's (w535).
@@ -910,7 +955,9 @@ export class AgentSession implements SessionHandle {
     this.compactUuids.add(uuid);
     // An automatic one (w535) leaves one line, when it is done; a person's says at once that it started.
     if (!auto) this.store.append(this.info.id, { kind: 'system', text: `Compacting this conversation${by ? ` (asked by ${by.displayName})` : ''}${focus ? `, with the focus: ${focus}` : ''}. Messages that arrive meanwhile are answered after it.` });
-    this.input!.push(`/compact${focus ? ` ${focus}` : ''}`, uuid);
+    // w9025: ahead of the messages its process has not read yet. agy reads one message per turn and says idle after each, so a
+    // burst sent mid-turn ran turn after turn ahead of a /compact pushed behind it (204dd77f: 284,524 tokens at the hard limit).
+    this.input!.pushFirst(`/compact${focus ? ` ${focus}` : ''}`, uuid);
     this.update({ status: 'running', statusDetail: COMPACTING });
     return 'Compacting the conversation; the chat says when it is done.';
   }
@@ -1007,6 +1054,7 @@ export class AgentSession implements SessionHandle {
     // from Claude Code's transcript when it was not (w1556). From here on the transcript's new lines say what the stream does not.
     const sid = this.info.sdkSessionId;
     const cwd = typeof options.cwd === 'string' ? options.cwd : process.cwd();
+    this.resumedFrom = sid;
     this.agyRun = isAgyEnv(options.env as Record<string, string | undefined>);
     if (this.agyRun) {
       // w8912: on agy (server/agyQuery.ts) there is no Claude Code transcript to tail or seal: agy keeps its own conversation,
@@ -1044,6 +1092,7 @@ export class AgentSession implements SessionHandle {
   private async consume(q: Query, abort: AbortController) {
     let crashed: string | undefined;
     let fellBack: string | undefined;
+    let lost: SessionInfo['conversationLost'];
     try {
       for await (const m of q) {
         // After stop() this query is no longer the session's: a buffered state event must not mark a stopped session idle.
@@ -1057,7 +1106,12 @@ export class AgentSession implements SessionHandle {
       // Its own controller (w638): the next process's, already started, would make this stop read as an error.
       const aborted = abort.signal.aborted;
       if (!aborted) this.store.append(this.info.id, { kind: 'error', text: msg });
-      if (this.q === q) this.update({ status: aborted ? 'stopped' : 'error', statusDetail: aborted ? undefined : clip(msg, 300) });
+      // w9304: the conversation it resumed is not in its runtime's store (moved to another runtime, a lost transcript). The id
+      // can never resume again: it goes, and the mark tells the portal to start it fresh with a hand-off (conversationHeal.ts).
+      const lostId = !aborted && this.q === q ? LOST_CONVERSATION.exec(msg)?.[1] : undefined;
+      lost = lostId && lostId === this.resumedFrom ? lostConversationMark(this.info.conversationLost, lostId) : undefined;
+      if (this.q === q) this.update({ status: aborted ? 'stopped' : 'error', statusDetail: aborted ? undefined : clip(msg, 300), ...(lost ? { sdkSessionId: undefined, conversationLost: lost } : {}) });
+      if (lost) this.store.append(this.info.id, { kind: 'system', text: lost.heal ? `Its conversation ${lost.id} could not be resumed (it is not in its runtime's store): FF Factory starts it again in a new conversation, with a hand-off from this transcript and the message it had not answered (w9304).` : `Its conversation ${lost.id} could not be resumed (it is not in its runtime's store), and one was lost less than an hour before: not started again by itself (w9304's loop guard). Its next message starts a new conversation.` });
       if (!aborted) crashed = msg;
       // w8996: a coordinator on agy that failed answers on Claude for now, the turn it failed in included, and the chat says so
       if (!aborted && this.agyRun) fellBack = this.agyFailed?.(this.info, msg);
@@ -1068,7 +1122,9 @@ export class AgentSession implements SessionHandle {
         // w5563: the transcript is sealed once the process has exited (final), or as it is when it has not after 30 s.
         void this.sealAtExit(this.sealGen);
         // w4067: the messages it took behind the turn it crashed in were never read; they go again in a new process.
-        const unread = crashed === undefined ? [] : this.unreadBehindCrash(!!fellBack);
+        // w9304: after a lost conversation nothing goes again from here (a new process would resume nothing): the portal
+        // sends its unanswered messages again behind a hand-off, or (the loop guard) the failure waits for a person.
+        const unread = crashed === undefined ? [] : lost ? (this.unreadBehindCrash(true), []) : this.unreadBehindCrash(!!fellBack);
         // what came after its last call (tool results it had read) is in the conversation the next process resumes
         this.saveMeter();
         this.q = undefined;
@@ -1253,6 +1309,9 @@ export class AgentSession implements SessionHandle {
             this.store.append(id, { kind: 'tool_result', toolUseId: b.tool_use_id, isError: !!b.is_error, text: clip(textOf(b.content), MAX_TOOL_RESULT), ...(images.length ? { images } : {}) });
           }
         }
+        // w9038: a coordinator on agy has no compaction of its own inside a turn; at each tool boundary the AutoCompactor
+        // may stop the turn at the hard limit and compact (SessionHandle.stopToCompact).
+        if (!m.parent_tool_use_id && this.agyRun && this.info.kind === 'orchestrator' && this.info.turnOpenSince && !this.compacting && content.some((b) => b.type === 'tool_result')) this.events.emit('toolBoundary', this);
         return;
       }
       case 'rate_limit_event':
@@ -1264,7 +1323,8 @@ export class AgentSession implements SessionHandle {
         // A process's first result: did the CLI continue from its saved total, or begin again from zero (w859, w1161)?
         let restarted = false;
         if (this.firstResult) {
-          const first = firstResultBase(this.info.costUsd, this.info.sdkCostUsd, total, this.carriedFirst(m, total));
+          // w9202: agy's running total is its own (always $0 today); Claude's must not be measured against it
+          const first = this.agyRun ? firstResultBase(this.info.costUsd, this.info.agySdkCostUsd ?? 0, total) : firstResultBase(this.info.costUsd, this.info.sdkCostUsd, total, this.carriedFirst(m, total));
           this.costBase = first.base;
           restarted = first.restarted;
         }
@@ -1275,7 +1335,7 @@ export class AgentSession implements SessionHandle {
           for (const u of answered) this.compactUuids.delete(u);
           if (m.subtype !== 'success' || m.is_error) this.compactFailed(m.subtype === 'success' ? m.result || 'an error result' : m.subtype);
           // Its cost is in the SDK's cumulative totals, so the next turn's result carries it (w859): no line of its own.
-          this.update({ costUsd: this.costBase + total, sdkCostUsd: total });
+          this.update({ costUsd: this.costBase + total, ...this.sdkTotal(total) });
           if (!this.stateEvents) {
             this.update({ status: this.pending.size ? 'waiting_permission' : 'idle', turnOpenSince: undefined });
             this.emitTurnEnd(this.lastTurnText);
@@ -1312,7 +1372,7 @@ export class AgentSession implements SessionHandle {
         });
         this.lastTurnText = text;
         const spent = this.costBase + total;
-        this.update({ turns: this.info.turns + 1, costUsd: spent, sdkCostUsd: total, lastResult: reportClip(text), lastResultAt: new Date().toISOString(), lastTurnCostUsd: Math.max(0, spent - this.costAtTurnOpen) });
+        this.update({ turns: this.info.turns + 1, costUsd: spent, ...this.sdkTotal(total), lastResult: reportClip(text), lastResultAt: new Date().toISOString(), lastTurnCostUsd: Math.max(0, spent - this.costAtTurnOpen) });
         this.events.emit('result', this, m.subtype);
         if (!this.stateEvents) {
           // Older CLI without state events: best effort from the result itself.
@@ -1372,9 +1432,37 @@ export class AgentSession implements SessionHandle {
   }
 
   /**
+   * w9038: stop this turn at a tool boundary to compact (the AutoCompactor, at the hard limit on agy, which compacts only
+   * between turns). Like a person's stop, but no stop on purpose: `then` runs once the turn is closed (it starts the
+   * compaction and queues the turn's continuation behind it), before the harness messages held for the turn go, and is
+   * handed the message that started the turn. False, and nothing done, when no turn is open or it compacts already.
+   */
+  stopToCompact(why: string, then: (starter: { from: 'human' | 'orchestrator' | 'system'; text: string; requestedBy?: Requester }) => void): boolean {
+    if (!this.q || !this.info.turnOpenSince || this.compacting) return false;
+    const first = this.turnStarter ? this.outstanding.get(this.turnStarter.uuid) : undefined;
+    this.denyAllPending('stopped to compact');
+    this.q.interrupt().catch((e) => console.warn(`sessions: the compaction stop of ${this.info.id} failed: ${(e as Error).message}`));
+    this.clearOutstanding();
+    this.store.append(this.info.id, { kind: 'system', text: `FF Factory stopped this turn ${why} to compact the conversation; it goes on after the compaction (w9038).` });
+    this.update({ status: 'idle', turnOpenSince: undefined });
+    try {
+      then({ from: first?.from ?? 'system', text: first?.text ?? '', ...(first?.requestedBy ? { requestedBy: first.requestedBy } : {}) });
+    } finally {
+      this.store.flushSoon?.();
+      this.flushHeld();
+    }
+    return true;
+  }
+
+  /**
    * What this turn cost, from Claude Code's own numbers (w859): the SDK's cumulative per-model totals at its end (the portal
    * takes the difference against the last it saw), the main loop's own usage for this turn, and the context meter's reading.
    */
+  /** w9202: the running total a result reported, kept for the engine that reported it (a session switches between Claude and agy). */
+  private sdkTotal(total: number): Pick<SessionInfo, 'sdkCostUsd' | 'agySdkCostUsd'> {
+    return this.agyRun ? { agySdkCostUsd: total } : { sdkCostUsd: total };
+  }
+
   private turnUsage(m: Extract<SDKMessage, { type: 'result' }>, drain = true): TurnUsage {
     const cum: Cumulative = {};
     for (const [model, u] of Object.entries(m.modelUsage ?? {})) {
@@ -1382,10 +1470,16 @@ export class AgentSession implements SessionHandle {
       cum[model] = { in: u.inputTokens ?? 0, out: u.outputTokens ?? 0, cr: u.cacheReadInputTokens ?? 0, cw: u.cacheCreationInputTokens ?? 0, usd: u.costUSD ?? 0 };
     }
     const u = m.usage as { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null } | undefined;
+    const raw = m as unknown as { _agyUsageSource?: 'measured' | 'estimated'; _agyCalls?: number; _agyCtxEnd?: number };
+    const acct = this.info.ranAs ?? (this.info.account ? `account ${this.info.account}` : undefined);
     return {
       ...(Object.keys(cum).length ? { cum } : {}),
       ...(u ? { main: { in: u.input_tokens ?? 0, out: u.output_tokens ?? 0, cr: u.cache_read_input_tokens ?? 0, cw: u.cache_creation_input_tokens ?? 0 } } : {}),
       ...(drain ? { meter: this.drainMeter() } : {}),
+      ...(raw._agyUsageSource ? { agySource: raw._agyUsageSource } : {}),
+      ...(typeof raw._agyCalls === 'number' ? { agyCalls: raw._agyCalls } : {}),
+      ...(typeof raw._agyCtxEnd === 'number' ? { agyCtxEnd: raw._agyCtxEnd } : {}),
+      ...(acct ? { account: acct } : {}),
       // w2653: what this process ran the turn on, for the per-session record (server/spend.ts).
       run: { ...((this.liveModel ?? this.info.model) ? { model: this.liveModel ?? this.info.model } : {}), ...(this.liveEffort ? { effort: this.liveEffort } : {}) },
     };
@@ -2069,7 +2163,7 @@ export class SessionManager {
     // w8934: never while background tasks run (a restart would end them); the message waits until they end.
     if (!isMidTurn(s.info) && !s.info.backgroundTasks && (since === undefined || Date.now() - since > MOVE_RESTOP_MS)) {
       this.moving.set(s.info.id, Date.now());
-      this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? 'on another Claude account' : model ? 'on another model, its conversation kept' : "on its machine's FF Factory code"}: ${why}.` });
+      this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? 'on another Claude account' : model ? `on another model, ${model.includes(AGY_CAP_MOVE_WHY) ? 'in a new conversation opened with a hand-off' : 'its conversation kept'}` : "on its machine's FF Factory code"}: ${why}.` });
       s.stop(false);
     }
     return why;
@@ -2088,6 +2182,21 @@ export class SessionManager {
     // Parked messages (w2231) wait on a usage gate, not for a slot: they claim no sandbox and show no Queued line.
     return this.queue.filter((q) => !q.parked);
   }
+
+  /**
+   * w10772: whether a message waits for a slot for session `id` (queued()), from one set of ids kept until the queue changes.
+   * Placement asks it once per released worker, for each computer: a copy of the whole queue per ask was the largest own
+   * time in most of the portal's placement freezes on 2026-12-23. Every change of the queue or of a message's parked goes
+   * through saveQueue; the queue itself and its length are compared too, so a change on its way there is seen.
+   */
+  hasQueued(id: string): boolean {
+    const m = this.queuedIds;
+    if (m && m.queue === this.queue && m.length === this.queue.length) return m.ids.has(id);
+    const ids = new Set(this.queued().map((q) => q.id));
+    this.queuedIds = { queue: this.queue, length: this.queue.length, ids };
+    return ids.has(id);
+  }
+  private queuedIds?: { queue: QueuedSend[]; length: number; ids: Set<string> };
 
   /** The messages parked on a worker's Claude pool (w2231), oldest first. */
   parked(id?: string): readonly QueuedSend[] {
@@ -2164,6 +2273,7 @@ export class SessionManager {
   onQueueChange?: () => void;
 
   private saveQueue() {
+    this.queuedIds = undefined;
     this.onQueueChange?.();
     // w3843: a drain writes the file once, at its end (each write is an fsync on the event loop).
     if (this.draining) this.queueDirty = true;
@@ -2239,6 +2349,29 @@ export class SessionManager {
     this.saveQueue();
     this.store.append(q.id, { kind: 'system', text: `Its message waits for it again: ${why} (w5976).` });
     console.log(`sessions: put a message back for ${q.id}: ${why} (w5976)`);
+    return true;
+  }
+
+  /** The gate resume the message last handed to `id`'s process was for (w10691: kept with it until its transcript shows it). */
+  resumeOfLast(id: string): QueuedSend['resumeOf'] {
+    return this.lastResumeOf.get(id);
+  }
+
+  /**
+   * w10691: a message its worker never got (its agent host ended before taking it) goes out again: ahead of any later message
+   * to the session, as soon as it may go. Answers false when it is queued already.
+   */
+  sendAgain(m: Omit<QueuedSend, 'at' | 'why' | 'on'>, why: string, now = Date.now()): boolean {
+    if (this.queue.some((x) => x.uuid === m.uuid)) return false;
+    const q: QueuedSend = { ...m, at: new Date(now).toISOString(), why, on: 'machine' };
+    for (const k of ['images', 'requestedBy', 'attachments', 'resumeOf'] as const) if (q[k] === undefined || (Array.isArray(q[k]) && !q[k].length)) delete q[k];
+    const at = this.queue.findIndex((x) => x.id === q.id);
+    if (at < 0) this.queue.push(q);
+    else this.queue.splice(at, 0, q);
+    this.saveQueue();
+    this.store.append(q.id, { kind: 'system', text: `A message did not reach it: ${why}. FF Factory sends it again (w10691; nothing to resend).` });
+    console.log(`sessions: sending a message to ${q.id} again: ${why} (w10691)`);
+    this.drainSoon();
     return true;
   }
 
@@ -2618,5 +2751,34 @@ export class SessionManager {
   /** A system line in a session's transcript (w1749: what the automatic compaction's retries did). */
   note(id: string, text: string) {
     if (this.sessions.has(id)) this.store.append(id, { kind: 'system', text });
+  }
+
+  /**
+   * w9224: deliver a display-only harness notice to a personal orchestrator without waking it: append it straight to
+   * the person's chat feed as a plain system line and batch its compact summary into `displayDigest` for the next real
+   * turn. Returns false for non-personal sessions so callers can fall back to send().
+   */
+  deliverDisplayOnly(id: string, displayLine: string, digestLine: string, now = new Date()): boolean {
+    const s = this.sessions.get(id);
+    if (!s || s.info.kind !== 'orchestrator' || s.info.orchestratorRole !== 'personal') return false;
+    this.store.append(id, { kind: 'system', text: displayLine });
+    const hhmm = now.toISOString().slice(11, 16) + 'Z';
+    const list = [...(s.info.displayDigest ?? [])];
+    const last = list.at(-1);
+    const repeat = last ? /^\d{2}:\d{2}Z ([\s\S]*?)(?: \(×(\d+)\))?$/.exec(last) : null;
+    if (repeat && repeat[1] === digestLine) {
+      const count = (Number(repeat[2]) || 1) + 1;
+      list[list.length - 1] = `${hhmm} ${digestLine} (×${count})`;
+    } else {
+      list.push(`${hhmm} ${digestLine}`);
+      if (list.length > MAX_DISPLAY_DIGEST) {
+        const drop = list.length - MAX_DISPLAY_DIGEST;
+        list.splice(0, drop);
+        s.info.displayDigestOmitted = (s.info.displayDigestOmitted ?? 0) + drop;
+      }
+    }
+    s.info.displayDigest = list;
+    this.store.putSession(s.info);
+    return true;
   }
 }

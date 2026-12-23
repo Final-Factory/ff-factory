@@ -156,6 +156,14 @@ throws, naming the link update and a local worker in that machine's sandboxes, a
 (`opsGuard`, `noSshTargetProblem`) refuses an ssh, scp or sftp to it, in a command or a scratch script it runs, with the
 same reason, and the rollout's elevated firewall rerun (w1742) skips it.
 
+**A Dev Drive grow is confirmed from the machine (w9543).** An update that names `dev_drive_max_gb`, `dev_drive` or
+`move_to_dev_drive` carries a `Dev Drive report:` block in that message: the VHDX, the maximum and the volume's total and free
+GB before and after, and the outcome (made, already that size, asked of the daemon, refused, waiting on the administrator
+prompt for the grow task, failed), with `~ devDriveMaxGB: <before> -> <after>` under Settings. A grow left to the daemon shows
+the daemon's word (grown with the measured size, deferred with what holds it, failed), and once it grows the orchestrator gets
+a follow-up `[machine update for wNNN] <machine>'s Dev Drive: grown, after its update (read on the machine): ...`. A tray-paused
+machine takes the update and grows; the pause gates neither ([worker-install.md](worker-install.md#growing-the-drive-w1918)).
+
 **The gate** (`OpsWorker.machineInstall`, `server/opsWorker.ts`; tested in `server/opsWorker.test.ts`):
 
 - Only Lothsahn's or Ben's own orchestrator (as for every action here).
@@ -193,6 +201,13 @@ and it answers in the same call (adopted, already, refused or failed, and why). 
 exists already (adopted before, or installed by hand) answers `already`, refused, and nothing is touched. It can take up to 25 min on a first
 install. Windows PCs with a profile in `machine/runnerAdopt.ts` only. What it does and refuses:
 [machines.md](machines.md), "Adopting a registered ffu runner".
+
+### How many CI runners run on a machine (w9551)
+
+Not an operation: the `ci_runners` tool (dispatcher and person agents) sets how many of a machine's installed, registered
+runners of each kind (`game`, `ffu`, `ffu-gpu`, `ffu-world`, `other`) run, live, with no PR or deploy; a scale-down drains
+(a job ends first), a scale-up resumes or starts, and nothing is registered or deleted on GitHub. [machines.md](machines.md),
+"Scaling CI runners".
 
 ## Git and GitHub jobs (w1869)
 

@@ -43,6 +43,16 @@ export interface AskMedia {
 }
 
 /**
+ * Structured still/clip input (w9238): workers and orchestrators fill in the path, what to look at, and which side is
+ * which instead of hand-writing Markdown prose. checkAsk compiles each into `![caption](<path>)`.
+ */
+export interface AskStillInput {
+  path: string;
+  look_at: string;
+  sides?: string;
+}
+
+/**
  * A question's or an option's words and its media apart (w1419: Ben saw "![Option A at 1280](</srv/…>)" as text in the
  * card, never the still): each `![alt](url)` leaves the words (the space it took closes up) and is kept whole.
  */
@@ -115,23 +125,60 @@ export const mediaCount = (s: string) => [...s.matchAll(MD_IMAGE)].length;
 const tooMuchMedia = (where: string, n: number) =>
   `${where}: ${n} stills or clips, and a card shows at most ${MAX_MEDIA} per question and ${MAX_MEDIA} per option (the rest would not show). Keep the ones that decide it; put the others in the option they belong to.`;
 
+/** Compile structured `stills` into Markdown embeds, or return a validation problem (w9238). */
+function compileStills(raw: unknown, where: string): { md: string; count: number } | { problem: string } {
+  if (raw === undefined) return { md: '', count: 0 };
+  if (!Array.isArray(raw)) return { problem: `${where} stills: must be an array of { path, look_at, sides? }` };
+  if (raw.length > MAX_MEDIA) return { problem: tooMuchMedia(where, raw.length) };
+  const parts: string[] = [];
+  for (const [i, item] of raw.entries()) {
+    const s = (item ?? {}) as { path?: unknown; look_at?: unknown; sides?: unknown };
+    const p = typeof s.path === 'string' ? s.path.trim() : '';
+    const lookAt = typeof s.look_at === 'string' ? s.look_at.replace(/\s+/g, ' ').trim() : '';
+    const sides = typeof s.sides === 'string' ? s.sides.replace(/\s+/g, ' ').trim() : '';
+    if (!p) return { problem: `${where} still ${i + 1}: missing path (use the /srv/fff/review/... path from publish_review)` };
+    if (!lookAt) return { problem: `${where} still ${i + 1}: missing look_at (say what to compare or look at in this still)` };
+    const caption = (sides ? `${sides} — ${lookAt}` : lookAt).replace(/[\[\]\n]/g, ' ').trim();
+    parts.push(`![${caption}](<${p}>)`);
+  }
+  return { md: parts.join(' '), count: parts.length };
+}
+
+/** Assemble an option's description from structured `changes` and `cost` fields when given (w9238). */
+function assembleOptionDescription(raw: { description?: unknown; changes?: unknown; cost?: unknown }): string {
+  const written = typeof raw?.description === 'string' ? raw.description.trim() : '';
+  const changes = typeof raw?.changes === 'string' ? raw.changes.replace(/\s+/g, ' ').trim() : '';
+  const cost = typeof raw?.cost === 'string' ? raw.cost.replace(/\s+/g, ' ').trim() : '';
+  if (!changes && !cost) return written;
+  const trimDot = (s: string) => s.replace(/[.]+$/, '');
+  const base = changes || written;
+  if (base && cost) return `${trimDot(base)} — ${trimDot(cost)}.`;
+  return base || `${trimDot(cost)}.`;
+}
+
 export function checkAsk(input: unknown): { ask: Ask; warnings: string[] } | { problem: string } {
-  const o = (input ?? {}) as { question?: unknown; options?: unknown; about?: unknown };
-  const question = typeof o.question === 'string' ? o.question.trim() : '';
+  const o = (input ?? {}) as { question?: unknown; options?: unknown; about?: unknown; what_changed?: unknown; stills?: unknown };
+  const qStills = compileStills(o.stills, 'question');
+  if ('problem' in qStills) return qStills;
+  const rawQuestion = typeof o.question === 'string' ? o.question.trim() : '';
+  const question = qStills.md ? `${rawQuestion}${rawQuestion ? ' ' : ''}${qStills.md}` : rawQuestion;
   if (!splitMedia(question).text) return { problem: 'question: the question, in a sentence' };
   if (splitMedia(question).text.length > QUESTION_CHARS) return { problem: `question: at most ${QUESTION_CHARS} characters of words (put the detail in your message above it)` };
   if (mediaCount(question) > MAX_MEDIA) return { problem: tooMuchMedia('question', mediaCount(question)) };
   if (!Array.isArray(o.options) || o.options.length < MIN_OPTIONS || o.options.length > MAX_OPTIONS) return { problem: `options: ${MIN_OPTIONS} to ${MAX_OPTIONS} (the page adds "${CHAT_MORE_LABEL}" itself)` };
   const options: AskOption[] = [];
   const warnings: string[] = [];
-  for (const [i, raw] of (o.options as { label?: unknown; description?: unknown; recommended?: unknown }[]).entries()) {
+  for (const [i, raw] of (o.options as { label?: unknown; description?: unknown; changes?: unknown; cost?: unknown; stills?: unknown; recommended?: unknown }[]).entries()) {
     const full = oneLine(raw?.label, LABEL_INPUT_CHARS);
     if (!full) return { problem: 'every option needs a label' };
     const label = shortenLabel(full);
     if (label !== full) warnings.push(`label ${i + 1} was ${full.length} chars, shortened to ${label.length}; the full text is in its description`);
     if (label.toLowerCase() === CHAT_MORE_LABEL.toLowerCase()) return { problem: `"${CHAT_MORE_LABEL}" is added by the page; leave it out` };
     if (options.some((x) => x.label.toLowerCase() === label.toLowerCase())) return { problem: `two options are both "${label}"` };
-    const written = typeof raw?.description === 'string' ? raw.description : '';
+    const optStills = compileStills(raw?.stills, `option ${i + 1} ("${label}")`);
+    if ('problem' in optStills) return optStills;
+    const assembled = assembleOptionDescription(raw);
+    const written = optStills.md ? `${assembled}${assembled ? ' ' : ''}${optStills.md}` : assembled;
     if (mediaCount(written) > MAX_MEDIA) return { problem: tooMuchMedia(`option ${i + 1} ("${label}")`, mediaCount(written)) };
     // The full label rides in front of the words the option had, and the room grows by its length so those are not cut for it.
     const description = label === full ? (written ? withMedia(written, DESCRIPTION_CHARS) : '') : withMedia(`${full}${splitMedia(written).text ? ' - ' : ''}${written}`, DESCRIPTION_CHARS + full.length + 3);
@@ -140,7 +187,7 @@ export function checkAsk(input: unknown): { ask: Ask; warnings: string[] } | { p
   const picks = options.filter((x) => x.recommended);
   if (picks.length > 1) return { problem: 'mark ONE option recommended: the one you most prefer' };
   if (picks.length === 1) options.unshift(...options.splice(options.indexOf(picks[0]), 1));
-  const about = oneLine(o.about, ABOUT_CHARS);
+  const about = oneLine(o.about || o.what_changed, ABOUT_CHARS);
   return { ask: { question, ...(about ? { about } : {}), options }, warnings };
 }
 

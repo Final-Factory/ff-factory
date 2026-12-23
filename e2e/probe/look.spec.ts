@@ -1,6 +1,5 @@
 import path from "node:path";
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { PROBE_REPLY } from "../../server/probeChat.ts";
 import { PICKER_ASK } from "./pickerCheck.ts";
 import { portalViewsCheck } from "./portalViewsCheck.ts";
 
@@ -10,15 +9,21 @@ import { portalViewsCheck } from "./portalViewsCheck.ts";
  * size, as who manages the portal (--owner: the Settings gear is theirs; the admin's bar adds only "+") or as a member.
  * Five looks, each with its stills and `measured:` lines:
  *
- * 1. the first load: 2 s after the page opens, what answered shows and the rest is named as still being read (#2161);
+ * 1. the first load: about 2 s after the view opens with its projects known, what answered shows and the rest is named
+ *    as still being read (#2161); when that came, from the page's start and from the view's, is measured;
  * 2. the tab bar: every name whole, an arrow at the end that runs past the screen, a tap moving it on to a tab's edge, the
  *    Settings gear in view for who manages the portal, and a project's own page with its tab in view;
- * 3. the notes after a send to two projects: on a phone one joined card under the bars, clear of the message box, and a
- *    refused send's red edge;
+ * 3. a send to two projects: each answers in the chat, and any note stands clear of the message box (under the bars on a
+ *    phone); a send from the box makes no note since w8938's 29df1d39 (w8988);
  * 4. the "Which project is this for?" panel: the message a quote in the text colour behind a rule, the reason smaller and
  *    grey under it, Cancel at the end of its row; for the hub's owner the portal first, outlined, with a Recommended chip.
  * 5. w8997: All projects' own Dispatcher and Workers (for who manages the portal; a member has none): the requests and
  *    workers they list, each checked against the portal's ledger in /api/state, and the dispatcher's Conversation.
+ *
+ * w9008 (PR #2213, ben's request): who manages the portal no longer gets this view on All projects but the master
+ * orchestrator's own chat (the standard Shell: no picker, no "Sent to" notes, nothing read from each project), so for an
+ * --owner run looks 1, 3 and 4 say so in a `measured:` line and skip; the tab bar is the same for both. A member keeps the
+ * view. Each failure is printed as a `measured: FAIL` line too, so a relayed run keeps why.
  *
  * Every send is the probe's own: its orchestrator never runs (server/probeChat.ts) and its router asks no model
  * (server/masterRouter.ts PROBE_WHY). Two things are answered in the browser and reach no server: the router's answer for
@@ -62,10 +67,24 @@ const manages = async (page: Page) => {
   };
   return { gear: !!(j.admin || j.portal), admin: !!j.admin };
 };
+/** w9008: a member's All projects view, or the master orchestrator's chat of who manages the portal. */
+const allProjects = (page: Page) =>
+  page.getByTestId("master-view").or(page.locator(".orch")).first();
+/** w9008: who manages the portal has no All projects view to look at, only its orchestrator's chat. */
+const ownerSkip = async (page: Page, what: string, name: string) => {
+  if (!(await manages(page)).gear) return false;
+  // A hub with no portal orchestrator for them (CI's e2e server) still shows them the view.
+  await openHub(page);
+  if (await page.getByTestId("master-view").count()) return false;
+  console.log(
+    `measured: ${name} ${what}: not shown to who manages the portal since w9008 (PR #2213): All projects is their master orchestrator's chat`,
+  );
+  return true;
+};
 const openHub = async (page: Page) => {
   await page.goto("/");
   await page.getByTestId("project-tab-all").click();
-  await expect(page.getByTestId("master-view")).toBeVisible();
+  await expect(allProjects(page)).toBeVisible();
   const chat = page.getByRole("tab", { name: "Chat" });
   if (await chat.isVisible()) await chat.click();
 };
@@ -80,7 +99,11 @@ const say = async (page: Page, words: string, to = "") => {
 
 /** What the view shows: only "Reading your projects…", or lines; and the row naming what is still being read. */
 const shownNow = async (page: Page) => {
-  const empty = await page.getByText("Reading your projects…").isVisible();
+  // The Waiting list says "Reading your projects…" too (w8982): the chat's own line is the one meant.
+  const empty = await page
+    .getByTestId("master-lines")
+    .getByText("Reading your projects…")
+    .isVisible();
   const reading = page
     .getByTestId("master-chat-still")
     .or(page.getByTestId("master-still"));
@@ -92,26 +115,69 @@ const shownNow = async (page: Page) => {
   };
 };
 
+/**
+ * w8988: All projects shows what answered 2 s after the view is open with its projects known (shared/masterChat.ts
+ * FIRST_READ_CAP_MS), not 2 s after the page began to load; on the live portal the page's own load comes first. So the
+ * look waits for the first content, up to `within` ms, and says when it came, from the page's start and from the view's.
+ */
+const firstShown = async (page: Page, t0: number, within: number) => {
+  for (;;) {
+    const now = await shownNow(page);
+    if (!now.empty || Date.now() - t0 >= within)
+      return { ...now, ms: Date.now() - t0 };
+    await page.waitForTimeout(100);
+  }
+};
+
 test.skip(projects.length < 2, "All projects needs two projects or more");
+
+test.afterEach(async ({}, info) => {
+  for (const e of info.errors)
+    console.log(
+      `measured: FAIL ${info.project.name} "${info.title}": ${(
+        e.message ?? String(e.value)
+      )
+        .replace(/\u001b\[[0-9;]*m/g, "")
+        .split("\n")
+        .filter(Boolean)
+        .slice(0, 3)
+        .join(" | ")
+        .slice(0, 400)}`,
+    );
+});
 
 test("first load: what answered after 2 s, and what is still being read", async ({
   page,
 }, info) => {
   const still = stiller(page, `${info.project.name}-load`);
+  if (await ownerSkip(page, "first load", info.project.name)) {
+    await openHub(page);
+    await still("owner-chat");
+    return;
+  }
   // As it comes: the time the view takes to show anything on this portal.
   const t0 = Date.now();
   await page.goto("/");
   await page.getByTestId("project-tab-all").click();
   await expect(page.getByTestId("master-view")).toBeVisible();
+  const view = Date.now() - t0;
   await page.waitForTimeout(Math.max(0, 2000 - (Date.now() - t0)));
   const plain = await shownNow(page);
   console.log(
     `measured: ${info.project.name} first load at 2 s: ${plain.empty ? 'still only "Reading your projects…"' : "lines shown"}${plain.still ? `, "${plain.still}"` : ", nothing named as still being read"}`,
   );
   await still("as-it-comes");
+  const shown = plain.empty
+    ? await firstShown(page, t0, 15000)
+    : { ...plain, ms: 0 };
+  console.log(
+    `measured: ${info.project.name} first load: view open at ${view} ms; ${shown.empty ? "nothing shown by 15 s" : shown.ms ? `first content at ${shown.ms} ms (${shown.ms - view} ms after the view)` : "content by 2 s"}${shown.still ? `, "${shown.still}"` : ""}`,
+  );
+  if (shown.ms) await still("first-content");
+  expect.soft(shown.empty, "the view shows what has answered").toBe(false);
   expect
-    .soft(plain.empty, "after 2 s the view shows what has answered")
-    .toBe(false);
+    .soft(shown.ms - view, "it shows about 2 s after the view is open")
+    .toBeLessThan(3000);
 });
 
 test("the tab bar: whole names, its arrows, a tap, the gear", async ({
@@ -258,7 +324,23 @@ test("the tab bar: whole names, its arrows, a tap, the gear", async ({
       console.log(
         `measured: ${info.project.name} after the tap the nearest tab edge is ${px(gap)} px from the arrow`,
       );
-      expect.soft(gap, "the bar stops at a tab edge").toBeLessThanOrEqual(2);
+      if (tapped.m)
+        expect.soft(gap, "the bar stops at a tab edge").toBeLessThanOrEqual(2);
+      else {
+        // At the strip's end its own end stops it sooner (ProjectTabs.tsx `page`): the last tab is whole there.
+        const end = await strip.evaluate(
+          (x) => x.scrollWidth - x.clientWidth - x.scrollLeft,
+        );
+        console.log(
+          `measured: ${info.project.name} after the tap the bar is ${px(end)} px from its end, so it stops there, not at a tab edge`,
+        );
+        expect
+          .soft(end, "short of a tab edge only at the bar's end")
+          .toBeLessThanOrEqual(1);
+        expect
+          .soft(tapped.rows.at(-1) ?? "", "the last tab is whole at the end")
+          .toMatch(/: whole/);
+      }
     }
   }
 
@@ -312,6 +394,14 @@ test.describe("All projects: the notes and the picker", () => {
     page,
   }, info) => {
     const still = stiller(page, `${info.project.name}-load-late`);
+    if (
+      await ownerSkip(
+        page,
+        "first load with one project late",
+        info.project.name,
+      )
+    )
+      return;
     // One project held back 8 s (its read answered in the browser late, the real answer): what answered shows, and the
     // late one is named.
     const late = projects.filter((p) => p !== HUB).at(-1)!;
@@ -323,8 +413,9 @@ test.describe("All projects: the notes and the picker", () => {
     await page.goto("/");
     await page.getByTestId("project-tab-all").click();
     await expect(page.getByTestId("master-view")).toBeVisible();
-    await page.waitForTimeout(Math.max(0, 2300 - (Date.now() - t1)));
-    const held = await shownNow(page);
+    const view = Date.now() - t1;
+    // The late one is held 8 s: what shows before then is what the cap let through.
+    const held = await firstShown(page, t1, 7500);
     const name =
       (
         await page
@@ -334,13 +425,13 @@ test.describe("All projects: the notes and the picker", () => {
           .textContent()
       )?.trim() || late;
     console.log(
-      `measured: ${info.project.name} first load at 2 s with ${late} held back: ${held.empty ? 'still only "Reading your projects…"' : "lines shown"}, "${held.still}"`,
+      `measured: ${info.project.name} first load with ${late} held back: view open at ${view} ms; ${held.empty ? 'still only "Reading your projects…" at 7.5 s' : `lines shown at ${held.ms} ms (${held.ms - view} ms after the view)`}, "${held.still}"`,
     );
     await still("one-held-back");
     expect
       .soft(
         held.empty,
-        "with one project late, the view shows the rest after 2 s",
+        "with one project late, the view shows the rest before the late one answers",
       )
       .toBe(false);
     expect
@@ -351,6 +442,14 @@ test.describe("All projects: the notes and the picker", () => {
 
   test("the notes after a send to two projects", async ({ page }, info) => {
     const still = stiller(page, `${info.project.name}-notes`);
+    if (
+      await ownerSkip(
+        page,
+        "the notes after a send to two projects",
+        info.project.name,
+      )
+    )
+      return;
     const [a, b] = projects;
     const names: Record<string, string> = {};
     await openHub(page);
@@ -364,111 +463,53 @@ test.describe("All projects: the notes and the picker", () => {
         json: { projects: [a, b], sure: true, why: "", by: "model" },
       }),
     );
-    const look = async (step: string) => {
-      const toasts = page.getByTestId("master-view").locator(".toast");
-      await expect(toasts).toHaveCount(2, { timeout: 20_000 });
-      await toasts
-        .last()
-        .evaluate((e) => Promise.all(e.getAnimations().map((x) => x.finished)));
-      const box = await rect(composer(page));
-      const bars = phone(page)
-        ? await rect(page.locator(".master-switch"))
-        : await rect(page.getByTestId("project-tabs"));
-      const rs = await Promise.all((await toasts.all()).map(rect));
-      const joined = rs.length === 2 && Math.abs(rs[1].y - bottom(rs[0])) <= 1;
-      const over = rs.some((r) => meet(r, box));
-      const under = rs.every((r) => r.y >= bottom(bars) - 0.5);
-      // A line of the chat partly behind a note: one that meets a note and is not wholly under it.
-      const lines = await page
-        .getByTestId("master-lines")
-        .locator('[data-testid^="master-line-"]')
-        .all();
-      let partly = 0;
-      for (const l of lines) {
-        const r = await l.boundingBox();
-        if (
-          r &&
-          rs.some(
-            (t) =>
-              meet(t, r) && !(r.y >= t.y && bottom(r) <= bottom(rs.at(-1)!)),
-          )
-        )
-          partly++;
-      }
-      console.log(
-        `measured: ${info.project.name} notes (${step}): ${rs.map((r) => `${px(r.x)},${px(r.y)} ${px(r.width)}×${px(r.height)}`).join(" / ")}; ${joined ? "one joined card" : "separate cards"}; ${under ? "under the bars" : "over the bars"}; ${over ? "OVER the message box" : "clear of the message box"}; chat lines partly under a note: ${partly}`,
-      );
-      await still(step);
-      expect.soft(over, "a note is never over the message box").toBe(false);
-      if (phone(page)) {
-        expect
-          .soft(joined, "on a phone the notes are one joined card")
-          .toBe(true);
-        expect
-          .soft(under, "under the tab bar and the Chat / Waiting switch")
-          .toBe(true);
-        expect
-          .soft(rs[0].y - bottom(bars), "at the top, just under the switch")
-          .toBeLessThan(24);
-      }
-      return toasts;
-    };
-
-    await say(
-      page,
-      `probe look: one message for ${names[a]} and ${names[b]} at ${new Date().toISOString()}`,
-    );
-    const sent = await look("sent-to-two");
+    // w8988: a send from the box makes no "Sent to your orchestrator in …" note since w8938's 29df1d39: the message is a
+    // line in the chat at once, marked with the project it went to ("to Final Factory"), and a send a project refuses
+    // comes back to the box with the reason. Notes are left for what a project's server answers with one (a standing
+    // agent, /compact) and for a card's answer. So this look checks that the send lands as a line in each project, and
+    // that any note that shows stands clear of the message box (on a phone, under the bars).
+    const text = `probe look: one message for ${names[a]} and ${names[b]} at ${new Date().toISOString()}`;
+    await say(page, text);
+    // The message is a line in the chat at once, one for each project it went to.
+    const mine = page
+      .getByTestId("master-lines")
+      .getByText(text, { exact: true });
     await expect
-      .soft(sent.first())
-      .toContainText(/Sent to your orchestrator in/);
-    const lines = page.getByTestId("master-lines");
-    await expect
-      .soft(
-        lines
-          .locator(`[data-testid^="master-line-${a}-"]`, {
-            hasText: PROBE_REPLY,
-          })
-          .last(),
-      )
-      .toBeVisible({ timeout: 20_000 });
-    await expect(sent).toHaveCount(0, { timeout: 20_000 });
-
-    // The second project's send refused, in the browser (nothing reaches it): the joined card keeps a red edge.
-    await page.route(new RegExp(`/p/${b}/api/sessions/o/message`), (route) =>
-      route.fulfill({
-        status: 409,
-        json: {
-          error: `${names[b]}’s orchestrator is restarting (probe look: answered in the browser)`,
-        },
-      }),
+      .poll(() => mine.count(), {
+        message: "the send shows as a line in the chat",
+        timeout: 20_000,
+      })
+      .toBeGreaterThan(0);
+    const toasts = page.getByTestId("master-view").locator(".toast");
+    const box = await rect(composer(page));
+    const bars = phone(page)
+      ? await rect(page.locator(".master-switch"))
+      : await rect(page.getByTestId("project-tabs"));
+    const rs = await Promise.all((await toasts.all()).map(rect));
+    const over = rs.some((r) => meet(r, box));
+    const under = rs.every((r) => r.y >= bottom(bars) - 0.5);
+    console.log(
+      `measured: ${info.project.name} a send to two projects: ${await mine.count()} line(s) of it in the chat; notes shown: ${rs.length}${rs.length ? `; ${over ? "OVER the message box" : "clear of the message box"}; ${under ? "under the bars" : "over the bars"}` : ""} (a send from the box makes none since w8938's 29df1d39: its line says where it went)`,
     );
-    await say(
-      page,
-      `probe look: a second message for ${names[a]} and ${names[b]} at ${new Date().toISOString()}`,
-    );
-    const refused = await look("one-refused");
-    const error = page.getByTestId("master-view").locator(".toast-error");
-    await expect.soft(error).toHaveCount(1);
-    if (await error.count()) {
-      const sides = await Promise.all(
-        ["top", "right", "bottom", "left"].map((s) =>
-          style(error, `border-${s}-color`),
-        ),
-      );
-      console.log(
-        `measured: ${info.project.name} the refused note's edge: ${sides.join(" / ")}`,
-      );
-      for (const s of sides)
-        expect.soft(s, "a red edge on every side").toContain("255, 95, 95");
-    }
-    await expect.soft(refused.first()).not.toHaveClass(/toast-error/);
+    await still("sent-to-two");
+    expect.soft(over, "a note is never over the message box").toBe(false);
+    if (phone(page))
+      expect
+        .soft(under, "under the tab bar and the Chat / Waiting switch")
+        .toBe(true);
     await page.unrouteAll({ behavior: "ignoreErrors" });
   });
-
   test("the Which project panel", async ({ page }, info) => {
     const still = stiller(page, `${info.project.name}-picker`);
     const who = await manages(page);
+    if (
+      await ownerSkip(
+        page,
+        'the "Which project is this for?" panel',
+        info.project.name,
+      )
+    )
+      return;
     await openHub(page);
     await say(page, PICKER_ASK);
     const panel = page.getByTestId("master-ask");

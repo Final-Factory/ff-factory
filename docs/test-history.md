@@ -276,6 +276,7 @@ loop the old way. In the writer thread the loop was held at most 29 ms.
 - `meta(k, v)`: `recorded_since`, `ci_oldest`, `coverage_sha`, and the gate tuning's `gate_tuning_baseline` and
   `gate_tuning_handled`.
 - `gate_tuning(day, at, summary, json)`: the daily merge-gate tuning's result, one row a day ([gate-tuning.md](gate-tuning.md)).
+- `ci_runs`, `ci_jobs`, `ci_steps`, `ci_prs`, `ci_markers`, `ci_metric_history` (w10240): automated CI run/job/step/PR telemetry, trend markers, and daily active-metric snapshots for `Final-Factory/ffu` and `Final-Factory/FinalFactory` ([ci-metrics.md](ci-metrics.md)). `ci_runs.compile_error` is a red main run's compile error from its logs and `ci_prs.blames` the pull requests a fix names as the cause (JSON), both for `ci_breaks` (w10304). Retention: steps 60 d, jobs 180 d, runs/PRs/markers/history 365 d.
 
 ## Querying
 
@@ -295,6 +296,9 @@ only; `set_label` is its one write.
 | `{query: "local_runs", request: "w4922"}` | one request's local runs, with how each was tagged and any incomplete verdict; `untagged: true` for the runs with no request |
 | `{query: "set_label", failureId: 123, label: "fp", reason: "passed on a re-run at the same commit"}` | a hand label (below) |
 | `{query: "gate_tuning"}` | the daily merge-gate tuning's newest summary: tests the gate missed and what was filed to pull them in, and the always-run checks proposed to move out, with runs, span, time and the crown-jewel flag ([gate-tuning.md](gate-tuning.md)) |
+| `{query: "ci_scoreboard", repo: "ffu"}` | CI metrics scoreboard (w10240): today (24 h) vs previous 7 d, change, top causes by runner-hours, PR speed split, optional `compareDate`/`comparePr` before/after, and trend markers ([ci-metrics.md](ci-metrics.md); registry in `shared/ciMetrics.ts`) |
+| `{query: "ci_breaks", repo: "ffu", days: 7}` | distinct main-line break incidents classified into w10154's 4 classes with culprit PR, failing test/step, red hours, and runner-hours |
+| `{query: "ci_mark", repo: "ffu", comparePr: 3006, reason: "..."}` | mark a merged change on the CI trend for before/after comparison (`ci_markers` lists them) |
 | `{query: "sql", sql: "SELECT ..."}` | one read-only SELECT (or WITH), at most 200 rows, stopped after 10 s |
 
 `sources` limits any query to some sources (`["pr-gate", "master-batch"]`), and `days` sets the window (30).

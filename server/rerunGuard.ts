@@ -42,6 +42,10 @@ import { simpleCommands } from './waitGuard.ts';
  * 8191 MB" and "##[warning]swap is 100 % full". A kill (bash's "<pid> Killed", exit code 137, or cargo's "signal: 9, SIGKILL")
  * inside a step that failed counts as out of memory only beside that evidence in the same job's log (oomKill): swap under 1 %
  * free, or available memory under 5 % of RAM. A kill without it stays a real failure: a SIGKILL can also be a test's own doing.
+ *
+ * w9894 (lothsahn): a Unity editor that timed out waiting for its license on a loaded runner host exits 198 before any test.
+ * A step that failed so (exit 198, "No valid Unity Editor license found", no test result: unityLicenseFault) is rerun once,
+ * at attempt 1, like w3836's resource fault.
  */
 
 export interface RerunStep {
@@ -98,8 +102,9 @@ const ROUTE =
   'lost communication with the server", or a step that ended with exit code 143 and "The runner has received a shutdown signal" ' +
   'and no failed test, or (with no step that failed) a step that never finished, a missing log (404), or its ' +
   'runner\'s machine disconnecting from the portal within a minute of the job\'s end; or, once (attempt 1), a step that failed because the runner ran out of memory, disk, ' +
-  'page file or commit quota (os error 1453, 1455, 112, 28, or Rust\'s "memory allocation of N bytes failed" abort, exit 0xC0000409, with any failed test inside the binary that aborted), or a process SIGKILLed ("Killed", exit code 137) while the ' +
-  'job\'s runner-health step shows swap full or available memory under 5 % of RAM.';
+  'page file or commit quota (os error 1453, 1455, 112, 28, or Rust\'s "memory allocation of N bytes failed" abort, exit 0xC0000409, with any failed test inside the binary that aborted; a rustc E0786 whose own note says the page file refused its mmap, with an E0463 after it; a linker\'s "LLVM ERROR: out of memory"), or a process SIGKILLed ("Killed", exit code 137) while the ' +
+  'job\'s runner-health step shows swap full or available memory under 5 % of RAM; or, once (attempt 1), a Unity editor that exited 198 with ' +
+  '"No valid Unity Editor license found" and no test result.';
 const LOST = /self-hosted runner lost communication with the server/i;
 
 /**
@@ -117,13 +122,47 @@ const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
 /** w3836: the out-of-resource line of a job's log, when that and no real failure is why it failed. Exported for tests. */
 export function resourceFault(log: string): string | undefined {
   const lines = log.replace(ANSI, '').split(/\r?\n/);
-  if (lines.some((l) => RUSTC_ERROR.test(l))) return undefined;
+  if (!rustcErrorsAreMemory(lines)) return undefined;
   if (segments(lines).some((seg) => seg.some((l) => REAL_FAILURE.test(l)) && !seg.some((l) => ALLOC_FAULT.test(l)))) return undefined;
   return lines.find((l) => RESOURCE_FAULT.test(l))?.replace(/^\S+Z\s+/, '').trim().slice(0, 240);
 }
 
 /** w6409: a rustc error code refuses wherever it is; a failed test only outside a binary that itself ran out of memory. */
-const RUSTC_ERROR = /error\[E\d{4}\]/;
+const RUSTC_ERROR = /error\[E(\d{4})\]/;
+/**
+ * w9942: rustc could not map a dependency's metadata because the page file or commit quota ran out. ffu run 50483266482
+ * (PR #2824, ffu-beast-2, 2026-12-19): every rustc error was `error[E0786]: found invalid metadata files for crate ...`
+ * with the note "failed to mmap file '...rlib': The paging file is too small for this operation to complete. (os error
+ * 1455)", then a knock-on `error[E0463]: can't find crate`, and rust-lld's "LLVM ERROR: out of memory" (RESOURCE_FAULT).
+ */
+const MMAP_FAULT = /\(os error (?:1453|1455)\)|paging file is too small/i;
+const TIMESTAMP = /^\S+Z\s/;
+const STEP_RUN = /##\[group\]Run /;
+/**
+ * w9942: every rustc error in the log is out of memory: an E0786 whose own lines (up to the next blank line or the next
+ * error or warning) carry MMAP_FAULT, or an E0463 after such an E0786 in the same step (the same cargo run). Any other
+ * rustc error code, or an E0786 without the note, refuses as before.
+ */
+function rustcErrorsAreMemory(lines: string[]): boolean {
+  let memoryE0786 = false;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i]!;
+    if (STEP_RUN.test(l)) memoryE0786 = false;
+    const code = RUSTC_ERROR.exec(l)?.[1];
+    if (code === undefined) continue;
+    if (code === '0463' && memoryE0786) continue;
+    if (code !== '0786') return false;
+    let mmap = false;
+    for (let j = i + 1; j < lines.length; j++) {
+      const body = lines[j]!.replace(TIMESTAMP, '');
+      if (!body.trim() || /^(?:error|warning)\b/.test(body)) break;
+      if (MMAP_FAULT.test(body)) mmap = true;
+    }
+    if (!mmap) return false;
+    memoryE0786 = true;
+  }
+  return true;
+}
 /**
  * w6409: a test binary that ran out of commit memory: Rust's allocation abort ("memory allocation of N bytes failed", exit
  * 0xC0000409 = 3221226505 on Windows) or the page file refusing it (os error 1455). ffu run 46000116814 (PR #1251, BEAST,
@@ -142,13 +181,17 @@ function segments(lines: string[]): string[][] {
   return out;
 }
 
-/** w6140: a SIGKILLed process: bash's job report ("<script>: line 51: 344007 Killed"), exit 137, or cargo's signal 9, or Python subprocess's negative return code (ffu's run_tests_parallel.py: "(exit -9)", w6229; only -9). */
-const KILLED = /\bline \d+:\s+\d+ Killed\b|##\[error\]Process completed with exit code 137\.|signal: 9, SIGKILL|\(exit -9\)/;
+/** w6140, w10546: a SIGKILLed process: bash's job report ("<script>: line 51: 344007 Killed"), exit 137, cargo's signal 9, or Python subprocess's negative return code (run_tests_parallel.py: "(exit -9)", w6229; warp_tests.py: "(exit -9, SIGKILL: ...)", w10546; only -9). */
+const KILLED = /\bline \d+:\s+\d+ Killed\b|##\[error\]Process completed with exit code 137\.|signal: 9, SIGKILL|\(exit -9(?:,|\))/;
 const STEP_START = /##\[group\]Run /;
 const STEP_FAILED = /##\[error\]Process completed with exit code \d+\./;
 /** w6140: ffu's tools/ci-runners/runner_health.sh line, and its warning when swap is over 90 % full. */
 const HEALTH = /runner health \(([^)]*)\): available (\d+) MB of (\d+) MB, swap free (\d+) MB of (\d+) MB/;
 const SWAP_FULL = /##\[warning\]swap is 100 % full/;
+/** w10285: ffu's run_tests_parallel.py / build_gate.py swap line (e.g. "swap 0.0 of 8.0 GB free" right before an OOM kill that frees swap before runner_health.sh runs). */
+const GATE_SWAP = /\bswap (\d+(?:\.\d+)?) of (\d+(?:\.\d+)?) GB free\b/i;
+/** w10285, w10546: a step or warp_tests process killed by SIGKILL (exit code 137 or `(exit -9, SIGKILL...`) with no real failure anywhere in the log (does not match `exit -9: timed out:`). */
+const EXIT_137 = /##\[error\]Process completed with exit code 137\.|\(exit -9,\s*SIGKILL\b/;
 /**
  * w6140: available memory under this share of RAM at the health step counts as memory pressure. The step runs after the
  * kill freed the killed process's memory (biscuit-2 read 5611 of 27186 MB then, 21 %), so a low reading there means the
@@ -156,10 +199,13 @@ const SWAP_FULL = /##\[warning\]swap is 100 % full/;
  * 1.3 GB on a 27 GB runner: below a normal job's footprint, so a healthy runner does not read under it.
  */
 export const AVAILABLE_FLOOR = 0.05;
+/** w10285: swap free under 5 % of swap total in build_gate/run_tests_parallel (e.g. 0.0–0.2 of 8.0 GB free) counts as swap exhaustion. */
+export const SWAP_GATE_FLOOR = 0.05;
 
 /**
- * w6140: the kill line and the memory evidence when a step that failed had a process SIGKILLed and the job's runner-health
- * step shows memory pressure, with no real failure in the log; undefined otherwise. Exported for tests.
+ * w6140, w10285: the kill line and the memory evidence when a step that failed had a process SIGKILLed and the job's
+ * runner-health or build_gate/run_tests_parallel lines show memory/swap pressure, with no real failure in the log;
+ * undefined otherwise. Exported for tests.
  */
 export function oomKill(log: string): string | undefined {
   const lines = log.replace(ANSI, '').split(/\r?\n/);
@@ -181,12 +227,109 @@ export function oomKill(log: string): string | undefined {
       const [avail, total, swapFree, swap] = [h[2], h[3], h[4], h[5]].map(Number);
       if (swap > 0 && swapFree * 100 < swap) pressure = `swap free ${swapFree} MB of ${swap} MB`;
       else if (total > 0 && avail < total * AVAILABLE_FLOOR) pressure = `available ${avail} MB of ${total} MB`;
-    } else if (SWAP_FULL.test(l)) pressure ??= 'swap is 100 % full';
+    } else if (SWAP_FULL.test(l)) {
+      pressure ??= 'swap is 100 % full';
+    } else {
+      const g = GATE_SWAP.exec(l);
+      if (g) {
+        const [swapFree, swap] = [Number(g[1]), Number(g[2])];
+        if (swap > 0 && swapFree / swap < SWAP_GATE_FLOOR) pressure = `swap ${g[1]} of ${g[2]} GB free`;
+      }
+    }
     if (pressure) break;
   }
   if (!pressure) return undefined;
   const clean = (l: string) => l.replace(/^\S+Z\s+/, '').replace(/\s+/g, ' ').trim();
   return `${clean(lines[k]).slice(0, 160)}; runner health: ${pressure}`;
+}
+
+/**
+ * w10285: a step killed by SIGKILL (`Process completed with exit code 137.`) with no real failure anywhere in the log.
+ * Used as a fallback after oomKill when the kill freed swap before runner_health.sh ran and no gate line logged swap.
+ */
+export function exit137NoFailure(log: string): string | undefined {
+  const lines = log.replace(ANSI, '').split(/\r?\n/);
+  if (lines.some((l) => REAL_FAILURE.test(l))) return undefined;
+  const line = lines.find((l) => EXIT_137.test(l));
+  if (!line) return undefined;
+  return line.replace(/^\S+Z\s+/, '').replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
+/** w10285: the job shape classifyMachineFailure needs (satisfied by both RerunJob and masterBatch.ts RunJob). */
+export interface MachineFailureJob {
+  conclusion?: string | null;
+  steps?: readonly { name?: string; status?: string; conclusion: string | null }[];
+}
+
+export interface MachineFailure {
+  kind: 'oom' | 'resource' | 'runner-stopped' | 'runner-lost' | 'unity-license' | 'exit-137';
+  reason: string;
+  /** True when the runner itself died (may rerun on any attempt); false for a one-time attempt-1 resource/OOM fault. */
+  runnerDied: boolean;
+}
+
+/**
+ * w10285: the single shared machine-kill / infrastructure-failure classifier used by BOTH the rerun guard (checkFlakyRerun)
+ * and FFU's main-red detection (server/ffuPostMerge.ts). Mirrors Final-Factory/ffu tools/ci-runners/machine_kill.py.
+ * Returns undefined when the failure is (or may be) a real code/test failure.
+ */
+export function classifyMachineFailure(
+  job: MachineFailureJob,
+  log?: string | { missing?: boolean } | null,
+  annotations?: readonly string[],
+): MachineFailure | undefined {
+  if (typeof log === 'string') {
+    if (runnerStopped(log)) return { kind: 'runner-stopped', reason: 'runner stopped (exit 143 / shutdown signal)', runnerDied: true };
+    if (LOST.test(log)) return { kind: 'runner-lost', reason: 'self-hosted runner lost communication with the server', runnerDied: true };
+    const oom = oomKill(log);
+    if (oom) return { kind: 'oom', reason: oom, runnerDied: false };
+    const res = resourceFault(log);
+    if (res) return { kind: 'resource', reason: res, runnerDied: false };
+    const lic = unityLicenseFault(log);
+    if (lic) return { kind: 'unity-license', reason: lic, runnerDied: false };
+    const e137 = exit137NoFailure(log);
+    if (e137) return { kind: 'exit-137', reason: e137, runnerDied: false };
+  }
+  const hasFailedStep = (job.steps ?? []).some((s) => s.conclusion === 'failure');
+  if (!hasFailedStep) {
+    if (job.steps && job.steps.length === 0) return { kind: 'runner-lost', reason: 'runner died (zero steps)', runnerDied: true };
+    if (job.conclusion === 'failure' && job.steps?.some((s) => (s.status !== undefined && s.status !== 'completed') || s.conclusion === null || s.conclusion === undefined)) {
+      return { kind: 'runner-lost', reason: 'runner died (step never finished)', runnerDied: true };
+    }
+    if (annotations?.some((n) => LOST.test(n))) return { kind: 'runner-lost', reason: 'self-hosted runner lost communication with the server', runnerDied: true };
+    if (job.conclusion === 'failure' && log && typeof log === 'object' && log.missing) {
+      return { kind: 'runner-lost', reason: 'runner died (job log missing / 404)', runnerDied: true };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * w9894 (lothsahn): the Unity editor that never got its license. FinalFactory run 50454387840's "Test in editmode" (job
+ * 155679572825, ffghr-loth2400-3, attempt 1, PR #4820) loaded the project for 335 s on a host at load1 84-198 on 40 CPUs,
+ * then logged "[Licensing::Client] Error: Timed-out after 30.00s, waiting for EntitlementDetailsResponse" and "No valid Unity
+ * Editor license found. Please activate your license." and exited 198, Unity's license failure, before its first test. A step
+ * that failed with exit 198 beside that line and no test result (the runner's summary or exit line, the results step's totals,
+ * a failed test case) or real failure anywhere in the log is the runner host's, not the change's.
+ */
+// eslint-disable-next-line no-control-regex
+const SCRIPT_ECHO = /^\x1b\[36;1m/;
+const UNITY_NO_LICENSE = /No valid Unity Editor license found/;
+const EXIT_198 = /##\[error\]Process completed with exit code 198\./;
+const UNITY_TEST_RESULT = /^\[MergeGateTestRunner\] (?:\w+: \d+ passed|exiting with)|^Total: \d+ \| Passed: \d+|^\s*FAIL: |result="Failed"/;
+
+/** w9894: the license line of a job whose editor exited 198 for want of a license before any test result. Exported for tests. */
+export function unityLicenseFault(log: string): string | undefined {
+  // A step's own script is echoed into the log in cyan (ESC[36;1m), and FinalFactory's prints `result="Failed"` and
+  // "FAIL:" as code: those lines are the workflow, not its output (run 50454387840's attempt 1 was refused on them).
+  const lines = log
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^\S+Z /, ''))
+    .filter((l) => !SCRIPT_ECHO.test(l))
+    .map((l) => l.replace(ANSI, ''));
+  if (!lines.some((l) => EXIT_198.test(l))) return undefined;
+  if (lines.some((l) => REAL_FAILURE.test(l) || UNITY_TEST_RESULT.test(l))) return undefined;
+  return lines.find((l) => UNITY_NO_LICENSE.test(l))?.trim().slice(0, 240);
 }
 
 const EXIT_143 = /##\[error\]Process completed with exit code 143\./;
@@ -387,13 +530,14 @@ export async function checkFlakyRerun(cmd: string, ctx: { cwd?: string; env?: Re
       const of = `"${j.name}" (job ${j.id})${t.job ? '' : ` of run ${t.run}`}${where}`;
       // w3836: once, a runner that ran out of a resource; a second attempt means the fault is the job's, or the machine's.
       const log = await read.log(t.repo, j.id, ctx.cwd, ctx.env);
-      // w5271: the runner's service was stopped under the step (exit 143 and its stop annotation): the runner died.
-      if (typeof log === 'string' && runnerStopped(log)) continue;
-      // w6140: a SIGKILL beside the runner's memory pressure is the Linux OOM killer: the same one-time rerun.
-      const fault = typeof log === 'string' ? (resourceFault(log) ?? oomKill(log)) : undefined;
-      if (fault && j.run_attempt === 1) continue;
-      if (fault)
-        return `Refused (w3836): ${of} failed in its step "${step.name}" on a runner out of resources ("${fault}"), but it is attempt ${j.run_attempt ?? 'unknown'}: an out-of-resource fault is rerun once, at attempt 1. A second one is the machine's to fix (its page file, disk or runner count) or the job's. Ben's rule: ${RULE} ${ROUTE}`;
+      // w5271, w6140, w3836, w9894, w10285: shared machine-failure classifier
+      const mf = typeof log === 'string' ? classifyMachineFailure(j, log) : undefined;
+      if (mf?.runnerDied) continue;
+      if (mf && j.run_attempt === 1) continue;
+      if (mf?.kind === 'unity-license')
+        return `Refused (w9894): ${of} failed in its step "${step.name}" because the Unity editor got no license ("${mf.reason}", exit 198), but it is attempt ${j.run_attempt ?? 'unknown'}: a license failure is rerun once, at attempt 1. A second one is the runner host's to fix (its load, or the workflow's license wait). Ben's rule: ${RULE} ${ROUTE}`;
+      if (mf)
+        return `Refused (w3836): ${of} failed in its step "${step.name}" on a runner out of resources ("${mf.reason}"), but it is attempt ${j.run_attempt ?? 'unknown'}: an out-of-resource fault is rerun once, at attempt 1. A second one is the machine's to fix (its page file, disk or runner count) or the job's. Ben's rule: ${RULE} ${ROUTE}`;
       if (typeof log !== 'string')
         return `Refused (w3784): ${of} failed in its step "${step.name}", and its log could not be read (${log.error}) to show its runner ran out of resources. Ben's rule: ${RULE} ${ROUTE}`;
       return `Refused (w3784): ${of} failed in its step "${step.name}": that is a real failure, not a runner that died. Ben's rule: ${RULE} ${ROUTE}`;

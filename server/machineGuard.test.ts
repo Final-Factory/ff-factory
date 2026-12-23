@@ -446,7 +446,7 @@ test('w3721: the runner restart script starts the scheduled task naming the runn
   assert.match(s, /^\$root = 'V:\\ffw\\ffu-runners\\ffu-lothdesktop-1'$/m);
   assert.ok(s.includes(String.raw`$re = [regex]::Escape($root) + '(?![\w.-])'`), 'ffu-lothdesktop-1 must not match ffu-lothdesktop-10');
   assert.match(s, /Start-ScheduledTask -InputObject \$t/);
-  assert.match(s, /Start-Process -FilePath \(Join-Path \$root 'run\.cmd'\)/);
+  assert.match(s, /Start-Process -FilePath 'conhost\.exe' -ArgumentList \('--headless cmd\.exe \/c "' \+ \(Join-Path \$root 'run\.cmd'\) \+ '"'\)/);
   assert.throws(() => runnerRestartScript("V:/x'; Write-Host hi"), /not a runner folder/);
   assert.throws(() => runnerRestartScript('/home/x/runner'), /not a runner folder/);
   assert.throws(() => runnerRestartScript('V:/x\u2019; Write-Host hi'), /not a runner folder/);
@@ -536,12 +536,14 @@ function idleGrowWorld(sessions: Partial<SessionInfo>[], o: { holds?: Record<str
 test('w5906: an idle agent between turns with no check-in does not hold a pending grow: its host is stopped and the grow runs in that one look', async () => {
   // lothdesktop, 2026-11-26 04:58:37Z: 2c75765f (w5475) ended its turn in slot2 with no check-in; its host (pid 4744) idled
   // and the grow waited until the ops worker stopped it by hand at 05:00:14Z. Before that, w5814's own worker 74e5a46e.
-  const { w, g, stopped, grows, logged } = idleGrowWorld([{ id: '2c75765f-aaaa', kind: 'worker', status: 'idle', sandboxId: 'slot2' }]);
+  const { w, g, stopped, grows, logged, said } = idleGrowWorld([{ id: '2c75765f-aaaa', kind: 'worker', status: 'idle', sandboxId: 'slot2' }]);
   await g.tick();
   assert.deepEqual(stopped, ['2c75765f-aaaa'], 'stopped through the daemon\'s stop op');
   assert.equal(grows(), 1, 'and grown within the same guard tick');
   assert.ok(logged.some((l) => /stopping 1 idle agent\(s\) \(2c75765f in slot2\) for the Dev Drive grow/.test(l)), logged.join('\n'));
   assert.ok(w.reports.includes('Dev Drive: grown'));
+  // w9543: the grown report carries the size read on the machine after the grow, and the VHDX, for the update's report.
+  assert.ok(said.some((l) => /^grew V: from 320 to 360 GB; measured now: F: 900\.0 GB total, 600\.0 GB free; VHDX D:\/ffw\/devdrive\.vhdx$/.test(l)), said.join('\n'));
 });
 
 test('w5906: an agent mid-turn, waiting on a permission, mid-tool or with a timed run holds the grow, and no idle agent is stopped meanwhile', async () => {
@@ -620,7 +622,7 @@ test("w5906, w7656: the daemon's own ports: an idle agent with a timed run holds
     d.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
-  const inner = d as unknown as { startGuard(): void; entries: Map<string, unknown>; wakes: Map<string, number>; timed?: { active(): string[] } };
+  const inner = d as unknown as { startGuard(): void; entries: Map<string, unknown>; wakes: Map<string, number>; timed?: { active(): string[]; daemonStops(): void } };
   const host = (id: string) => {
     const s = { info: { id, kind: 'worker', status: 'idle' }, live: true, stops: 0, stop: () => (s.stops++, setTimeout(() => (s.live = false), 50)) };
     inner.entries.set(id, { s, spec: { sandbox: id } });
@@ -630,7 +632,7 @@ test("w5906, w7656: the daemon's own ports: an idle agent with a timed run holds
   const checkIn = host('slot4');
   host('slot5');
   inner.wakes = new Map([['slot4', Date.parse('2026-11-26T05:30:00Z')]]);
-  inner.timed = { active: () => ['slot5'] };
+  inner.timed = { active: () => ['slot5'], daemonStops: () => undefined };
   inner.startGuard();
   const ports = (d.guard as unknown as { ports: MachineGuardPorts }).ports;
   assert.equal(ports.idleHold!('slot2'), undefined);

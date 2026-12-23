@@ -1,0 +1,1 @@
+- Count free FFU build slots and disk admission (`warnGB + 14 GB`, active `w8726` disk-admission waiters) as capacity before placing FFU work, and wake queued FFU work as soon as a slot frees (w10073).

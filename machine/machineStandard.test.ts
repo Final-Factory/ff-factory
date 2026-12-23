@@ -104,6 +104,7 @@ test('the heal raises only weaker stages, leaves the rest, and lets this run\'s 
   assert.equal(h.daemon.runnerPlace, 'move');
   assert.equal(h.daemon.ffuSlotLease, 'on', 'lothsahn approved it on 2026-12-06 (w8630)');
   assert.equal(healToStandard('linux', { ffuSlotLease: 'off' }, { heal: true, worktrees: 0 }).daemon.ffuSlotLease, 'on', 'every OS, from off too');
+  assert.equal(healToStandard('win32', { ffuSlotLease: 'start' }, { heal: true, worktrees: 0 }).daemon.ffuSlotLease, 'start', 'w5616 stage 3: the heal never lowers start (on plus the take at worker start) to on');
   assert.deepEqual(healKeep({}, { ffuSlotLease: 'off' }), ['ffuSlotLease'], '--ffu-slot-lease off keeps it off against the heal (the way back)');
   assert.equal(healToStandard('darwin', withKeep({ ffuSlotLease: 'off' }, ['ffuSlotLease']), { heal: true, worktrees: 0 }).daemon.ffuSlotLease, 'off');
   // w8814: the shared compile caches are a prototype on LothDesktop: off by default, in no heal, so only an explicit flag turns it on.
@@ -181,4 +182,21 @@ test('w7745: the heal raises slot repos to all in the file\'s portal section on 
     assert.deepEqual(r.raised, []);
   }
   assert.equal(healPortalToStandard('darwin', {}, { heal: false }).raised.length, 0, 'machineStandard warn changes nothing');
+});
+
+test('w10363: every install and update raises the disk check of ffu-slot take to on, and a flag that lowers it lasts', () => {
+  assert.equal(FLAG_DEFAULTS.ffuTakeAdmissionMode, '"on"');
+  for (const os of ['win32', 'darwin', 'linux'] as const) {
+    for (const daemon of [{}, { ffuTakeAdmissionMode: 'warn' }, { ffuTakeAdmissionMode: 'off' }]) {
+      assert.equal(healToStandard(os, daemon, { heal: true, worktrees: 0 }).daemon.ffuTakeAdmissionMode, 'on', `${os} ${JSON.stringify(daemon)}`);
+    }
+  }
+  // These switches' flags are not named as their daemon.json keys.
+  const flags = { ffuTakeAdmissionMode: 'ffuTakeAdmission', ffuTakeSweepMode: 'ffuTakeSweep', ffuFirstSweepMode: 'ffuFirstSweep', deadSlotCacheMode: 'deadSlotCache', runnerTargetMode: 'runnerTargetCap' };
+  for (const [key, flag] of Object.entries(flags)) {
+    assert.deepEqual(healKeep({}, { [flag]: 'warn' }), [key], `${flag} warn is kept`);
+    const lowered = withKeep({ [key]: 'warn' }, [key]);
+    assert.equal(healToStandard('linux', lowered, { heal: true, worktrees: 0 }).daemon[key], 'warn', `a later update leaves ${key}`);
+    assert.deepEqual(healKeep(lowered, { [flag]: 'on' }), [], `${flag} on gives it back to the heal`);
+  }
 });

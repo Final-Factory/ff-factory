@@ -1,0 +1,1 @@
+- **w10240**: Added automated CI run, job, step, and PR collection (`ci_runs`, `ci_jobs`, `ci_steps`, `ci_prs` in `test-history.db` via `server/ciMetricsCollect.ts`) covering both `Final-Factory/ffu` and `Final-Factory/FinalFactory` with off-loop SQLite writes, conditional ETag polling, day-sliced backfill, and bounded retention.

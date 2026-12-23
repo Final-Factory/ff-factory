@@ -1,6 +1,8 @@
 import { at, atOrHub, BASE, hub, isHubPath, onBaseChange, socketUrl } from './base';
 import { SOCKET_PING_MS } from '../../shared/types';
-import { SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict } from '../../shared/socketPolicy';
+import type { ModelListView, ModelTiers } from '../../shared/types';
+import type { AnyModelList, CatalogModel } from '../../shared/modelPriority';
+import { SOCKET_CLOSE_RESTART, SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict, socketWakeAction } from '../../shared/socketPolicy';
 import type {
   Report,
   ReportHit,
@@ -39,8 +41,10 @@ import type {
   WorkPriority,
   UserRole,
 } from '../../shared/types';
+import type { ForMe } from '../../shared/forMe';
 import type { TranscribeRequest, TranscribeResult, VoiceStatus } from '../../shared/voice';
 import type { SpendReportReply, SpendRequestReply, SpendSummaryReply } from '../../shared/spend';
+import type { CiScoreboardReply, MainBreakSummary } from '../../shared/ciMetrics';
 
 export class UnauthorizedError extends Error {
   constructor() {
@@ -270,6 +274,20 @@ export const api = {
   report: (id: string, rev?: number) => request<Report>('GET', at(`/api/reports/${encodeURIComponent(id)}${rev ? `?rev=${rev}` : ''}`)),
   spendRequest: (id: string) => request<SpendRequestReply>('GET', at(`/api/spend/request/${encodeURIComponent(id)}`)),
   spendReport: (days = 7, top = 10) => request<SpendReportReply>('GET', at(`/api/spend/report?days=${days}&top=${top}`)),
+  ciScoreboard: (o: { repo?: string; days?: number; compareDate?: string; comparePr?: number; compareDays?: number; includeRetired?: boolean } = {}) => {
+    const q = new URLSearchParams();
+    if (o.repo) q.set('repo', o.repo);
+    if (o.days) q.set('days', String(o.days));
+    if (o.compareDate) q.set('compareDate', o.compareDate);
+    if (o.comparePr) q.set('comparePr', String(o.comparePr));
+    if (o.compareDays) q.set('compareDays', String(o.compareDays));
+    if (o.includeRetired) q.set('includeRetired', '1');
+    return request<CiScoreboardReply>('GET', at(`/api/ci-metrics/scoreboard?${q.toString()}`));
+  },
+  ciBreaks: (repo = 'ffu', days = 7) =>
+    request<{ repo: string; days: number; breaks: MainBreakSummary[] }>('GET', at(`/api/ci-metrics/breaks?repo=${encodeURIComponent(repo)}&days=${days}`)),
+  ciAddMarker: (body: { repo: string; at?: string; pr?: number; request?: string; label: string }) =>
+    request<{ id: number; repo: string; at: string; pr: number | null; request: string | null; label: string }>('POST', at('/api/ci-metrics/markers'), body),
   // FFBox, as its connector reported it (docs/ffbox-integration.md): newest first.
   providerConversations: (limit = 100) => request<ProviderConversation[]>('GET', at(`/api/providers/ffbox/conversations?limit=${limit}`)),
   providerIntake: (limit = 200) => request<ProviderIntakeEvent[]>('GET', at(`/api/providers/ffbox/intake?limit=${limit}`)),
@@ -325,6 +343,10 @@ export const api = {
   setPool: (from: string) => request<AppSettings>('POST', at('/api/settings'), { pool: from }),
   /** The signed-in person's default Claude model and Antigravity model (w8628): "auto" or a choice of server/modelPrefs.ts. */
   setDefaultModel: (b: { model?: string; geminiModel?: string }) => request<AppSettings>('POST', at('/api/settings'), b),
+  /** w9100: the model catalog and the signed-in person's model lists, with what each picks now (shared/modelPriority.ts). */
+  getModels: () => request<{ catalog: CatalogModel[]; lists: Partial<Record<AnyModelList, ModelListView>> }>('GET', at('/api/models')),
+  /** w9100: set one model list: its tiers, or null for Auto. The dispatcher's is an owner's. */
+  setModelList: (kind: AnyModelList, tiers: ModelTiers | null) => request<AppSettings>('POST', at('/api/settings'), { modelList: { kind, tiers } }),
   search: (q: { q: string; sandbox?: string; machine?: string; agent?: string; since?: string; until?: string }) =>
     request<{ hits: SearchHit[]; scanned: number; ms: number }>('GET', at(`/api/search?${new URLSearchParams(Object.entries(q).filter(([, v]) => v) as [string, string][])}`)),
   eventsFrom: (sessionId: string, seq: number) => request<TranscriptEvent[]>('GET', at(`/api/sessions/${enc(sessionId)}/events?from=${seq}`)),
@@ -342,8 +364,8 @@ export const api = {
     request<unknown>('POST', at(`/api/sessions/${enc(sessionId)}/mode`), { mode }),
   startSession: (req: StartSessionRequest) => request<SessionInfo>('POST', at('/api/sessions'), req),
   deleteSession: (sessionId: string) => request<unknown>('DELETE', at(`/api/sessions/${enc(sessionId)}`)),
-  /** A fresh conversation: your own orchestrator's, or the dispatcher's (the owner only). */
-  resetOrchestrator: (which: 'mine' | 'dispatcher' = 'mine') => request<{ id: string }>('POST', at('/api/orchestrator/reset'), { which }),
+  /** A fresh conversation: your own orchestrator's (the default), your portal orchestrator's, or the dispatcher's (owner only). */
+  resetOrchestrator: (which: 'mine' | 'dispatcher' | 'portal' = 'mine') => request<{ id: string }>('POST', at('/api/orchestrator/reset'), { which }),
   // An orchestrator's timers (docs/orchestrators.md "Timers"): your own orchestrator's, and the dispatcher's for owners.
   timers: (sessionId: string) => request<TimersAnswer>('GET', at(`/api/timers/${encodeURIComponent(sessionId)}`)),
   timerAction: (sessionId: string, timerId: string, action: 'pause' | 'resume' | 'cancel') =>
@@ -413,6 +435,8 @@ export const api = {
   voiceInstall: () => request<VoiceStatus>('POST', hub('/api/voice/install')),
   /** `audio`: base64 of a 16 kHz mono 16-bit WAV. */
   voiceTranscribe: (audio: string, opts: Omit<TranscribeRequest, 'audio'> = {}) => request<TranscribeResult>('POST', hub('/api/voice/transcribe'), { audio, ...opts }),
+  /** w9956: the portal's own entry of GET /api/for-me (at the hub, for its owners): its cards and lately answered prompts. */
+  forMePortal: (after: number) => request<ForMe>('GET', at(`/api/for-me?ledger=portal&after=${after}`)),
   decideDelegation: (id: string, approve: boolean, note?: string) =>
     request<DelegationRequest>('POST', at(`/api/delegations/${enc(id)}/${approve ? 'approve' : 'reject'}`), { note }),
   /** "Start now" (w527): approves a pending one, and asks the dispatcher to start its ledger request ahead of the queue. */
@@ -596,11 +620,18 @@ export function connectSocket(h: SocketHandlers): () => void {
       const wasOpen = opened;
       why = wasOpen ? 'closed' : 'error';
       lastCode = e.code;
-      if (wasOpen) lostAt = Date.now();
-      else {
+      if (wasOpen) {
+        lostAt = Date.now();
+        // w9264: planned portal restart (1012): reconnect on the fast schedule immediately.
+        if (e.code === SOCKET_CLOSE_RESTART) {
+          attempt = 0;
+          slow = 0;
+        }
+      } else {
         tries++;
-        // Refused at once (a portal down or restarting), not hung by a slow one: the slow waits start again (w7668).
-        slow = socketSlowAfterFailure(slow, Date.now() - startedAt);
+        // Refused at once (a portal down or restarting), or 1012 Service Restart: the slow waits start again (w7668, w9264).
+        slow = socketSlowAfterFailure(slow, Date.now() - startedAt, e.code);
+        if (e.code === SOCKET_CLOSE_RESTART) attempt = 0;
       }
       h.onStatus('closed');
       if (!wasOpen) {
@@ -688,15 +719,22 @@ export function connectSocket(h: SocketHandlers): () => void {
   // Reconnect promptly when a phone wakes up / the tab comes back: no socket, a silent one, or an attempt that hung.
   const wake = (e: Event) => {
     if (document.visibilityState !== 'visible' || stopped) return;
-    if (!ws) {
+    const state = !ws ? 'none' : ws.readyState === WebSocket.OPEN ? 'open' : ws.readyState === WebSocket.CONNECTING ? 'connecting' : 'none';
+    const action = socketWakeAction(state, e.type, verdict());
+    if (action === 'keep') return;
+    // w9264: waking a tab or regaining network never inherits a stale 40-60 s timeout or 15-45 s slow backoff.
+    slow = 0;
+    attempt = 0;
+    if (action === 'open') {
       if (e.type === 'online') why = 'online';
-      attempt = 0;
       open();
-      return;
+    } else if (action === 'abandon-stale') {
+      abandon(e.type === 'online' ? 'stale' : 'visible', true);
+    } else if (action === 'abandon-timeout') {
+      abandon('timeout', true);
+      // abandon('timeout') increments slow for background timeouts; keep fresh 10 s timeout for the wake attempt.
+      slow = 0;
     }
-    const v = verdict();
-    if (v === 'stale') abandon(e.type === 'online' ? 'stale' : 'visible', true);
-    else if (v === 'timeout') abandon('timeout', true);
   };
   document.addEventListener('visibilitychange', wake);
   window.addEventListener('online', wake);

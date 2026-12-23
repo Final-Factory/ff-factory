@@ -40,19 +40,20 @@ test('w1868: every card of today’s real cases renders the six parts', () => {
     const words = s.asks.length ? s.asks.map((a) => splitMedia(a.question).text).join(' ') : s.question;
     assert.ok(words.length > 10, `${id}: the question`);
     assert.doesNotMatch(words, /…$/, `${id}: the question is whole`);
-    // 4. The answers with one recommended, or the one step for an input.
+    // 4. The answers with one recommended, or (w9022) a free-text question the answer box takes, with no step that says so.
     const picks = s.asks.length > 0 && s.asks.every((a) => a.options.length >= 2);
-    assert.ok(picks || !!s.step, `${id}: answers or a step`);
+    assert.doesNotMatch(s.step ?? '', /Type your answer below/, `${id}: no typing step`);
     if (picks) assert.ok(s.asks.every((a) => a.options.filter((o) => o.recommended).length <= 1), `${id}: one recommended at most`);
     // 5. Media: a visual question carries its stills and clips, or is flagged.
     // A question about a look (not "still open", nor "what it saves per frame": w1820).
     const visual = /\bclips?\b|\bstills\b|\bthe still\b|\bframe look\b|\blooks? right\b/i.test(words);
     if (visual) assert.ok(mediaCount(s.asks, s.previews) > 0 || s.noMedia, `${id}: media shown, or flagged`);
-    // 6. What happens after the answer.
-    assert.ok(s.after.length > 20, `${id}: what follows`);
+    // 6. What happens after the answer, when it says more than "your answer is sent" (w9022).
+    if (s.after) assert.ok(s.after.length > 20, `${id}: what follows`);
+    assert.doesNotMatch(s.after ?? '', /^Your answer goes to your orchestrator/, `${id}: no generic after`);
     // And the text list_work and the [needs you] message carry, every part on its line.
     const text = summaryText(s, NOW);
-    for (const part of ['What it is:', 'Who acts:', 'Question', 'After the answer:']) assert.ok(text.includes(part), `${id}: ${part} in the text`);
+    for (const part of ['What it is:', 'Who acts:', 'Question', ...(s.after ? ['After the answer:'] : [])]) assert.ok(text.includes(part), `${id}: ${part} in the text`);
   }
 });
 
@@ -80,7 +81,7 @@ test('w1868: the cases lothsahn named read as he asked', () => {
   assert.deepEqual(w1821.asks.map((a) => a.question), [STRIP_ASK.question]);
   // w7369: the worker's line only repeats the title, so the request's own first sentence says what it is.
   assert.match(w1821.what, /^PR #2255 lets game windows stack on top of each other again\./);
-  assert.match(w1821.after, /bring you their clips/);
+  assert.match(w1821.after ?? '', /bring you their clips/);
 });
 
 test('w1868: intake cards say what the item is, and what Approve and Decline do', () => {
@@ -94,7 +95,7 @@ test('w1868: intake cards say what the item is, and what Approve and Decline do'
     // What Approve sets in motion for this request (w3602): a nightly's worker starts; an FFBox branch is reviewed and merged.
     assert.match(s.asks[0].options[0].description, id === 'w1842' ? /^A worker reviews FFBox’s fix “circular placement log once” against the code, opens a pull request and merges it on green/ : /a worker starts at the next free sandbox/);
     assert.match(s.asks[0].options[1].description, /closes as declined/);
-    assert.match(s.after, /^Approve: .* Decline: /);
+    assert.equal(s.after, undefined, 'w9022: each answer box says what it does; no line repeats it');
   }
   assert.match(intakeWhat(cases.find((x) => x.w.id === 'w1853')!.w)!, /^The nightly game tests of 2026-10-23: 6 scenarios failed on master \(commit ff44324f2\), already shipped in 1\.0\.0\.10\.$/);
   assert.match(intakeWhat(cases.find((x) => x.w.id === 'w1842')!.w)!, /^FFBox's diagnosis of a player's report \(version 1\.0\.0\.9, OSXPlayer\), root cause found, with a fix branch nobody has reviewed/);
@@ -256,4 +257,92 @@ test('w1868: the live cards after the deploy: a reporter’s wait shown whole, a
   assert.equal(b.question, 'Waiting on Ben to finish testing Build 111 on pre-release and set it live on default (then I post the patch notes)');
   assert.equal(b.noMedia, undefined, '"still open" is not a still');
   assert.equal(briefSentence('Ben said, verbatim: ship it now.'), undefined);
+});
+
+test('w10066: "What it is" never uses a brief role or instruction preamble ("You are an Opus verifier…")', () => {
+  const opusBrief = [
+    'You are an Opus verifier for the nightly merge review. Repo Final-Factory/FinalFactory, base origin/master. Work on branch `regress/2026-12-19-settings-fps-sky`.',
+    '',
+    '## What changed (merged 2026-12-19, in no release yet)',
+    '1. **#4821 (w9858) "Frame cap slider\'s top stop is Unlimited"**: DisplaySettingsController.cs.',
+    '',
+    '## Suspected regressions',
+    'A. **Every default player now runs uncapped (#4821).**',
+  ].join('\n');
+  assert.equal(briefSentence(opusBrief), undefined);
+  // A preamble followed by a plain summary sentence keeps the summary and skips the preamble.
+  assert.equal(
+    briefSentence('You are an Opus verifier for the nightly merge review. Repo Final-Factory/FinalFactory, base origin/master. Work on branch `regress/foo`.\n\nVerify that Unlimited frame cap keeps the menu and background wait caps under it.'),
+    'Verify that Unlimited frame cap keeps the menu and background wait caps under it.',
+  );
+  // Individual instruction preambles are skipped, while real sentences starting with similar words stay.
+  assert.equal(briefSentence('Repo Final-Factory/ff-factory, base origin/main. Branch: fix/cards. Machine: biscuit.'), undefined);
+  assert.equal(briefSentence('Machine exclusions logged no false warnings for an hour.'), 'Machine exclusions logged no false warnings for an hour.');
+
+  const cases = waitingCases(NOW);
+  const base = cases.find((x) => x.w.id === 'w1797')!;
+  const w9936 = {
+    ...base.w,
+    id: 'w9936',
+    source: undefined,
+    title: 'Regression check: frame cap Unlimited default, skybox setting removal, bug-report pointer (#4821, #4840, #4837)',
+    brief: opusBrief,
+    needsYou: { ...base.w.needsYou!, question: 'Keep Unlimited as the default frame cap on laptops?', previews: [], asks: undefined, about: undefined, after: undefined },
+  } as WorkItem;
+  const regular = waitSummary(waitingItemOf(w9936, base.live), facts(cases));
+  assert.doesNotMatch(regular.what, /You are an Opus verifier|Repo Final-Factory|Work on branch/i);
+  assert.match(regular.what, /Regression check: frame cap Unlimited default/);
+  assert.match(summaryText(regular, NOW), /What it is: The request “Regression check: frame cap Unlimited default/);
+});
+
+test('w10066: follow-up hand-up cards describe the follow-up itself, not the parent brief\'s preamble or first line', () => {
+  const cases = waitingCases(NOW);
+  const base = cases.find((x) => x.w.id === 'w1797')!;
+  const opusBrief = 'You are an Opus verifier for the nightly merge review. Repo Final-Factory/FinalFactory, base origin/master. Work on branch `regress/2026-12-19-settings-fps-sky`.\n\n## What changed\n1. #4821 frame cap.';
+  const w9936HandUp = {
+    ...base.w,
+    id: 'w9936',
+    source: undefined,
+    title: 'Regression check: frame cap Unlimited default, skybox setting removal, bug-report pointer (#4821, #4840, #4837)',
+    brief: opusBrief,
+    needsYou: undefined,
+    handedUp: {
+      worker: 'bae8e0f0',
+      at: new Date(NOW - 13 * 3600_000).toISOString(),
+      count: 1,
+      items: [
+        {
+          title: 'Time the Unlimited frame-cap fix in a built game on LothLaptop',
+          brief: 'Measure frame rate and GPU power on LothLaptop after #4868 merges so we know the wait cap holds on a 240 Hz screen.',
+        },
+      ],
+      to: ['ben'],
+      filed: [],
+      card: new Date(NOW - 3600_000).toISOString(),
+    },
+  } as WorkItem;
+  const live = { state: 'waiting' as const, why: 'its follow-ups are still not filed', handUpCard: true };
+  const s = waitSummary(waitingItemOf(w9936HandUp, live), facts(cases));
+  assert.equal(s.asks[0]!.question, 'File this follow-up as a new request?');
+  assert.doesNotMatch(s.what, /You are an Opus verifier/i);
+  assert.match(s.what, /Time the Unlimited frame-cap fix in a built game on LothLaptop/);
+  assert.match(s.what, /Measure frame rate and GPU power on LothLaptop/);
+
+  // Multiple follow-ups from a preamble-only parent brief also avoid the preamble and name the parent check and follow-ups.
+  const multi = {
+    ...w9936HandUp,
+    handedUp: {
+      ...w9936HandUp.handedUp!,
+      count: 2,
+      items: [
+        { title: 'Time the Unlimited frame-cap fix on LothLaptop', brief: 'Measure frame rate and GPU power on LothLaptop.' },
+        { title: 'Check Accessibility tab on 1280x800 after upgrade', brief: 'Verify no row overlaps at Steam Deck resolution.' },
+      ],
+    },
+  } as WorkItem;
+  const sm = waitSummary(waitingItemOf(multi, live), facts(cases));
+  assert.equal(sm.asks[0]!.question, 'File these 2 follow-ups as new requests?');
+  assert.doesNotMatch(sm.what, /You are an Opus verifier/i);
+  assert.match(sm.what, /Regression check: frame cap Unlimited default/);
+  assert.match(sm.what, /Time the Unlimited frame-cap fix on LothLaptop/);
 });

@@ -25,6 +25,8 @@ function clone(root: string, id: string, own = `${id}-wheel`) {
   const dir = slotCacheDir(root, id);
   put(path.join(dir, MARKER), JSON.stringify({ v: 1, made: 1, tools: ["uv", "cargo"] }));
   put(path.join(dir, "uv", "archive-v0", own, "file"), own);
+  // w10379: the pointer uv writes beside it; an archive none names stays out of the seed
+  put(path.join(dir, "uv", "wheels-v1", "pypi", own, "1.0-py3-none-any"), `archive-v0/${own}`);
   put(path.join(dir, "cargo", "registry", "src", "crate", "lib.rs"), "fn x() {}");
   return dir;
 }
@@ -89,7 +91,7 @@ test("a gone sandbox's folder untouched for a day goes, after its new entries go
     "what it downloaded is in the seed now, for the next clone",
   );
   assert.equal(fs.existsSync(path.join(p.root, "cache", "cargo", "registry")), false, "cargo is never merged back (w5616)");
-  assert.match(line!, /removed the folders of 1 sandbox the pool no longer lists, each untouched for 24 h: agent7 \(1 new entry merged back first\) \(w8088\)/);
+  assert.match(line!, /removed the folders of 1 sandbox the pool no longer lists, each untouched for 24 h: agent7 \(2 new entries merged back first\) \(w8088\)/);
   assert.deepEqual(fs.readdirSync(slotCachesRoot(p.root)).sort(), ["slot1"], "no .ff-gone- leftover");
 });
 
@@ -194,7 +196,7 @@ test("a remove that fails is tried again an hour later and holds up no other fol
   const b = clone(p.root, "agent2");
   put(path.join(slotCachesRoot(p.root), `${GONE_PREFIX}agent0-5`, "uv", "f"));
   const line = await p.caches.tick();
-  assert.match(line!, /: agent2 \(1 new entry merged back first\); failed, tried again in 60 min: agent1 \(in use\)/);
+  assert.match(line!, /: agent2 \(2 new entries merged back first\); failed, tried again in 60 min: agent1 \(in use\)/);
   assert.equal(fs.existsSync(b), false);
   assert.equal(fs.existsSync(a), false, "renamed away before the remove");
   const left = fs.readdirSync(slotCachesRoot(p.root)).filter((n) => n.startsWith(GONE_PREFIX));
@@ -264,7 +266,7 @@ test("under off only gone sandboxes' folders go: nothing is cloned, a listed one
   const gone = clone(p.root, "agent2");
   age(listed, 30 * GONE_MS);
   age(gone, 30 * GONE_MS);
-  assert.match((await off.tick())!, /: agent2 \(1 new entry merged back first\) \(w8088\)/);
+  assert.match((await off.tick())!, /: agent2 \(2 new entries merged back first\) \(w8088\)/);
   assert.ok(fs.existsSync(listed));
   assert.equal(fs.existsSync(gone), false);
 });

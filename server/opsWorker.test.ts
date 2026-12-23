@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { FFFCTL_FORMS, OPS_FFFCTL, OPS_GRANT, OPS_RESTART_GRANT, OPS_GITHUB_ROUTE, OPS_ID, OPS_LIMITS, OPS_PATHS, OpsWorker, SHARED_LOCK_DELAY_NOTE, checkOpsShell, inScratch, opsBrief, opsAllowedOrchestrator, opsGuard, opsHeader, opsSpawner, pollProblem, sdkVersion, installerUrl, workerToolsRemote, workerUpdateFlags, workerUpdateRemote, machineUpdateSshFlags }from './opsWorker.ts';
+import { FFFCTL_FORMS, OPS_FFFCTL, OPS_GRANT, OPS_RESTART_GRANT, OPS_GITHUB_ROUTE, OPS_ID, OPS_LIMITS, OPS_PATHS, OpsWorker, SHARED_LOCK_DELAY_NOTE, checkOpsShell, defaultOpsProcessAlive, inScratch, opsBrief, opsAllowedOrchestrator, opsGuard, opsHeader, opsSpawner, pollProblem, sdkVersion, installerUrl, workerToolsRemote, workerUpdateFlags, workerUpdateRemote, machineUpdateSshFlags } from './opsWorker.ts';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { isMidTurn, OPS_SEND_REFUSED, SessionManager, setQueryForTesting } from './sessions.ts';
 import { Store } from './store.ts';
@@ -52,6 +52,8 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     'timeout 30 ssh m3 hostname',
     'fffctl status',
     'fffctl logs 300',
+    'fffctl logs migrate-h4',
+    'fffctl logs migrate-h4 100',
     // w743: the critical units, read only (fff-ops-priv takes only these two forms)
     'fffctl units',
     'fffctl units --check',
@@ -1076,6 +1078,12 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, 'warn'), ['-WorkerCaps warn']);
   assert.deepEqual(workerUpdateFlags('darwin', {}, {}, undefined, 'enforce'), ['--worker-caps enforce']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined), [], 'unset: no flag, the install keeps its mode');
+  // w5768: the cap on parallel rustc and linker jobs (`rust_build_jobs`): 1 to 256, or 0 to clear; 0 is a flag too, unset is none.
+  assert.deepEqual(machineUpdateSshFlags('darwin', { rustBuildJobs: 12 }), ['--rust-build-jobs 12']);
+  assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'unset: no flag, the install keeps its cap');
+  assert.deepEqual(machineUpdateSshFlags('win32', { rustBuildJobs: 12 }), ['-RustBuildJobs 12']);
+  assert.deepEqual(machineUpdateSshFlags('linux', { rustBuildJobs: 0 }), ['--rust-build-jobs 0']);
+  for (const bad of [-1, 257, 1.5, NaN]) assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', rustBuildJobs: bad }), /rust_build_jobs: a whole number from 1 to 256, or 0 to clear/, String(bad));
   // w5702: the transcript lock's switch: on or off and nothing else, Linux only (beast is Windows, biscuit is Linux here).
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', transcriptLock: 'maybe' as never }), /transcript_lock: on or off/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', transcriptLock: '' as never }), /transcript_lock: on or off/);
@@ -1400,6 +1408,14 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   const beforeCaps = asked.length;
   assert.throws(() => ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', workerCaps: 'on' as never }), /worker_caps: off, warn or enforce/);
   assert.equal(asked.length, beforeCaps, 'a refused value asks nothing');
+  // w5768: the rust build jobs cap alone is a valid update too, 0 (clear) carried as named; a value off the range never goes.
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', rustBuildJobs: 12 });
+  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { rustBuildJobs: 12 } });
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', rustBuildJobs: 0 });
+  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { rustBuildJobs: 0 } });
+  const beforeJobs = asked.length;
+  assert.throws(() => ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', rustBuildJobs: 257 }), /rust_build_jobs: a whole number from 1 to 256, or 0 to clear/);
+  assert.equal(asked.length, beforeJobs, 'a refused value asks nothing');
   assert.equal(recorded.length, 0, 'the caps switch is no limit: the record is left alone');
   // w6378: the live-run guard alone is a valid update over the link on every OS; a value off the list never goes.
   for (const [id, m] of [['coosego', 'off'], ['penguin', 'warn']] as const) {
@@ -1442,13 +1458,13 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.equal(asked.length, beforeSch, 'a refused value asks nothing');
   ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', slotClaudeHome: 'warn' });
   assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { slotClaudeHome: 'warn' } }, 'a Windows PC too');
-  // w5616: the ffu slot lease setting alone is a valid update over the link on every OS (off or on and nothing else), and the ssh route carries it too.
-  for (const m of ['off', 'on'] as const) {
+  // w5616: the ffu slot lease setting alone is a valid update over the link on every OS (off, on or start and nothing else), and the ssh route carries it too.
+  for (const m of ['off', 'on', 'start'] as const) {
     ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuSlotLease: m });
     assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { ffuSlotLease: m } });
   }
   const beforeFsl = asked.length;
-  for (const bad of ['yes', 'warn', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuSlotLease: bad as never }), /ffu_slot_lease: off or on/);
+  for (const bad of ['yes', 'warn', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuSlotLease: bad as never }), /ffu_slot_lease: off, on or start/);
   assert.equal(asked.length, beforeFsl, 'a refused value asks nothing');
   ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', ffuSlotLease: 'on' });
   assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { ffuSlotLease: 'on' } }, 'a Windows PC too');
@@ -1456,16 +1472,17 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.deepEqual(machineUpdateSshFlags('darwin', { ffuSlotLease: 'off' }), ['--ffu-slot-lease off']);
   assert.deepEqual(machineUpdateSshFlags('linux', { ffuSlotLease: 'on' }), ['--ffu-slot-lease on'], 'every OS');
   assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'unset: no flag, the install keeps what daemon.json has');
-  // w8814: the shared compile caches switch, the same way: off or on alone is a valid update over the link, and the ssh route carries it.
-  for (const m of ['off', 'on'] as const) {
+  // w8814/w9593: the shared compile caches switch, the same way: off, cargo or on alone is a valid update over the link, and the ssh route carries it.
+  for (const m of ['off', 'cargo', 'on'] as const) {
     ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuCacheShare: m });
     assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { ffuCacheShare: m } });
   }
   const beforeFcs = asked.length;
-  for (const bad of ['yes', 'warn', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuCacheShare: bad as never }), /ffu_cache_share: off or on/);
+  for (const bad of ['yes', 'warn', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuCacheShare: bad as never }), /ffu_cache_share: off, cargo or on/);
   assert.equal(asked.length, beforeFcs, 'a refused value asks nothing');
-  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', ffuCacheShare: 'on' });
-  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { ffuCacheShare: 'on' } }, 'a Windows PC too');
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', ffuCacheShare: 'cargo' });
+  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { ffuCacheShare: 'cargo' } }, 'a Windows PC too');
+  assert.deepEqual(machineUpdateSshFlags('win32', { ffuCacheShare: 'cargo' }), ['-FfuCacheShare cargo']);
   assert.deepEqual(machineUpdateSshFlags('win32', { ffuCacheShare: 'on' }), ['-FfuCacheShare on']);
   assert.deepEqual(machineUpdateSshFlags('darwin', { ffuCacheShare: 'off' }), ['--ffu-cache-share off']);
   assert.deepEqual(machineUpdateSshFlags('linux', { ffuCacheShare: 'on' }), ['--ffu-cache-share on'], 'every OS');
@@ -1680,8 +1697,8 @@ test('w1106: a timer is set within a job and keeps it; a fire reopens that job (
   assert.throws(() => ops.timerAuthority(), /a timer is set within a job/);
   ops.send(orch('lo', LOTH), 'poll LothDesktop for idle', false, ['w1070', 'w1106']);
   await settle();
-  assert.deepEqual(ops.timerAuthority(), { person: LOTH, workIds: ['w1070', 'w1106'] });
-  assert.deepEqual(ops.timerAuthority(['W1070']), { person: LOTH, workIds: ['w1070'] });
+  assert.deepEqual(ops.timerAuthority(), { person: LOTH, workIds: ['w1070', 'w1106'], callerSessionId: 'lo' });
+  assert.deepEqual(ops.timerAuthority(['W1070']), { person: LOTH, workIds: ['w1070'], callerSessionId: 'lo' });
   assert.throws(() => ops.timerAuthority(['w9']), /w9 is not a request of this job \(w1070, w1106\)/);
   // Within the job: a follow-up in the same conversation.
   const conversation = sessions.get(OPS_ID).info.sdkSessionId;
@@ -1740,4 +1757,390 @@ test("sdkVersion finds the SDK from the portal's own folder, whatever the proces
   } finally {
     process.chdir(was);
   }
+});
+
+test('w9543: a Dev Drive grow left to the daemon by a link update: the report carries its outcome, and a later grow goes to the requester as a follow-up, across a portal restart', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-devdrive-');
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  const told: string[] = [];
+  const log = [
+    'Before: daemon 1111111',
+    String.raw`Dev Drive report: VHDX C:\ffw\devdrive.vhdx (V:), 280 GB asked`,
+    'Dev Drive report: before: maximum 200 GB; V: 200.0 GB total, 31.2 GB free',
+    'Dev Drive report: after: maximum 200 GB; V: 200.0 GB total, 31.2 GB free',
+    'Dev Drive report: outcome: asked of the daemon: devdrive.json asks for 280 GB',
+    'After: daemon c5a93e0 (was 1111111).',
+    'Settings changed (daemon.json; everything else carried):',
+    '  ~ devDriveMaxGB: 200 -> 280 (devdrive.json: the daemon grows the drive to it)',
+    ...Array.from({ length: 16 }, (_, i) => `- task FFFactoryItem${i}`),
+  ].join('\n');
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const make = () =>
+    new OpsWorker({
+      sessions,
+      store,
+      options: () => ({}),
+      tellOrchestrator: (_p, text) => void told.push(text),
+      personTurn: () => false,
+      file: path.join(dir, 'ops-worker.json'),
+      workProblem: () => undefined,
+      machine: (id) => (id === 'coosego' ? { id, root: 'D:\\ffw', platform: 'win32', target: 'not an ssh target' } : undefined),
+      ownRequestProblem: () => undefined,
+      linkUpdate: async () => (await gate, { id: 'j', form: 'update', commit: 'c'.repeat(40), ok: true, exit: 0, before: '1111111', after: 'c5a93e0', log, at: '' }),
+      setRecordLimits: () => undefined,
+    });
+  let ops = make();
+  const ben = orch('be', BEN);
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', devDriveMaxGB: 280 });
+  // The daemon says the grow waits on an agent before the update's report is in: the report shows it.
+  ops.devDriveHostReport('CooSeGo', 'Dev Drive: grow pending', 'the Dev Drive grows from 200 to 280 GB once no agent that would lose work and no editor is in a sandbox; 1 agent(s) (agent1: running) there now');
+  assert.equal(told.length, 0, 'a deferral before the report is kept for it, not sent alone');
+  release();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(told.length, 1);
+  assert.match(told[0], /~ devDriveMaxGB: 200 -> 280/);
+  assert.match(told[0], /Dev Drive report: VHDX C:\\ffw\\devdrive\.vhdx \(V:\), 280 GB asked/);
+  assert.match(told[0], /Dev Drive report: outcome: deferred: .*agent1: running.*follow-up with the measured new size/);
+  // A portal restart (a deploy) in between: the watch is saved and read back.
+  ops.close();
+  ops = make();
+  ops.devDriveHostReport('coosego', 'Dev Drive: CI runners started again', 'x');
+  ops.devDriveHostReport('coosego', 'Dev Drive: grow pending', 'still waiting on agent1');
+  assert.equal(told.length, 1, 'another deferral or an unrelated report sends nothing');
+  ops.devDriveHostReport('coosego', 'Dev Drive: grown', 'grew V: from 200 to 280 GB; measured now: V: 280.0 GB total, 111.2 GB free; VHDX C:\\ffw\\devdrive.vhdx');
+  assert.equal(told.length, 2);
+  assert.match(told[1], /^\[machine update for w847\] coosego's Dev Drive: grown, after its update \(read on the machine\): grew V: from 200 to 280 GB; measured now: V: 280\.0 GB total, 111\.2 GB free/);
+  ops.devDriveHostReport('coosego', 'Dev Drive: grown', 'again');
+  assert.equal(told.length, 2, 'the watch ends with the grow');
+  ops.close();
+  ops = make();
+  ops.devDriveHostReport('coosego', 'Dev Drive: grown', 'again');
+  assert.equal(told.length, 2, 'and stays ended after a restart');
+  ops.close();
+});
+
+test('w10644: portal restart after ops-worker produced a result preserves and delivers it once without retrying', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-w10644-res-');
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  const file = path.join(dir, 'ops-worker.json');
+  const told: { who: string; text: string }[] = [];
+  const ledgerCalls: { text: string; workIds: readonly string[] }[] = [];
+  const ops = new OpsWorker({
+    sessions,
+    store,
+    options: () => ({}),
+    tellOrchestrator: (p, text) => void told.push({ who: p.userId, text }),
+    personTurn: () => true,
+    file,
+    workProblem: () => undefined,
+    workTurnEnded: (_info, text, job) => {
+      ledgerCalls.push({ text, workIds: job.workIds });
+      return ['w10644 closed'];
+    },
+  });
+  const ben = orch('be', BEN);
+  // Seed a job + in-flight turn that produced a result just before the portal restarted (before turnEnd delivered it).
+  const h = ops.handle();
+  const sentAt = new Date(Date.now() - 2_000).toISOString();
+  const resultAt = new Date(Date.now() - 1_000).toISOString();
+  h.info.requestedBy = BEN;
+  h.info.lastRequestedBy = BEN;
+  h.info.lastResult = 'Checked m5: daemon healthy.\nDONE: w10644';
+  h.info.lastResultAt = resultAt;
+  store.putSession(h.info);
+  store.flush();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      job: { by: BEN, at: sentAt, what: 'check m5 health', workIds: ['w10644'] },
+      inFlight: {
+        id: 'turn-1',
+        by: BEN,
+        sentAt,
+        text: 'check m5 health',
+        kind: 'orchestrator',
+        workIds: ['w10644'],
+      },
+    }),
+  );
+  ops.close();
+
+  // Simulated portal restart: new Store + SessionManager + OpsWorker.
+  const store2 = new Store(dir);
+  const sessions2 = new SessionManager({} as Config, store2);
+  let spawned = 0;
+  sessions2.restore((info) => (info.kind === 'ops' ? () => ({}) : undefined));
+  const origSend = sessions2.send.bind(sessions2);
+  sessions2.send = ((...args: Parameters<typeof origSend>) => {
+    spawned++;
+    return origSend(...args);
+  }) as typeof sessions2.send;
+  const after = new OpsWorker({
+    sessions: sessions2,
+    store: store2,
+    options: () => ({}),
+    tellOrchestrator: (p, text) => void told.push({ who: p.userId, text }),
+    personTurn: () => false,
+    file,
+    workTurnEnded: (_info, text, job) => {
+      ledgerCalls.push({ text, workIds: job.workIds });
+      return ['w10644 closed'];
+    },
+    isOldProcessAlive: () => false,
+  });
+  after.start(0, { pollMs: 10 });
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.equal(spawned, 0, 'preserved result must not spawn a retry process');
+  assert.equal(told.length, 1, 'preserved result delivered once to requester orchestrator');
+  assert.equal(told[0].who, 'ben');
+  assert.match(told[0].text, /preserved across portal restart/);
+  assert.match(told[0].text, /Checked m5: daemon healthy/);
+  assert.match(told[0].text, /\[ledger\] w10644 closed/);
+  assert.equal(ledgerCalls.length, 1);
+  assert.deepEqual(ledgerCalls[0].workIds, ['w10644']);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inFlight, undefined, 'inFlight cleared after delivery');
+  after.close();
+
+  // A second restart must be a complete no-op (idempotent).
+  const store3 = new Store(dir);
+  const sessions3 = new SessionManager({} as Config, store3);
+  sessions3.restore((info) => (info.kind === 'ops' ? () => ({}) : undefined));
+  const again = new OpsWorker({
+    sessions: sessions3,
+    store: store3,
+    options: () => ({}),
+    tellOrchestrator: (p, text) => void told.push({ who: p.userId, text }),
+    personTurn: () => false,
+    file,
+    isOldProcessAlive: () => false,
+  });
+  again.start(0, { pollMs: 10 });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(told.length, 1, 'second restart does not re-deliver preserved result');
+  again.close();
+});
+
+test('w10644: portal restart mid-task waits for old ops-worker process to exit, then retries cleanly and delivers result without double-running', async () => {
+  setQueryForTesting(query);
+  const sd = await fakeSystemd({ exitMs: 100, unitLagMs: 50 });
+  const dir = tmpDir('ffsb-ops-w10644-retry-');
+  const file = path.join(dir, 'ops-worker.json');
+  const store1 = new Store(dir);
+  const sessions1 = new SessionManager({} as Config, store1);
+  const told: { who: string; text: string }[] = [];
+  const opts = () => ({ cwd: dir, settingSources: [], env: { ...process.env }, spawnClaudeCodeProcess: opsSpawner(sd.path, '1', undefined, { waitMs: 5_000, retryMs: 50 }) });
+  const ops1 = new OpsWorker({
+    sessions: sessions1,
+    store: store1,
+    options: opts,
+    tellOrchestrator: (p, text) => void told.push({ who: p.userId, text }),
+    personTurn: () => true,
+    file,
+  });
+  const ben = orch('be', BEN);
+  const until = async (what: string, ok: () => boolean, ms = 8_000) => {
+    for (const end = Date.now() + ms; !ok(); await new Promise((r) => setTimeout(r, 20))) {
+      if (Date.now() > end) assert.fail(`${what}: not within ${ms} ms\n${sd.log.join('\n')}`);
+    }
+  };
+
+  // Start a slow task so ops-worker is mid-turn when the portal restarts.
+  ops1.send(ben, 'slow check m5');
+  await until('slow task running', () => sd.log.some((l) => l.endsWith('runs: slow check m5')) && isMidTurn(sessions1.get(OPS_ID).info));
+  const savedBefore = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.ok(savedBefore.inFlight?.id, 'inFlight persisted while mid-turn');
+  assert.equal(told.length, 0);
+
+  // Simulate portal restart: old process is still alive initially, then exits after 3 polls.
+  const oldHandle = sessions1.get(OPS_ID);
+  store1.flush();
+  ops1.close();
+  // Swap task text to a fast command so the retried turn completes cleanly on fakeSystemd.
+  savedBefore.inFlight.text = 'verify m5 after restart';
+  fs.writeFileSync(file, JSON.stringify(savedBefore));
+
+  let polls = 0;
+  let oldAlive = true;
+  const store2 = new Store(dir);
+  const sessions2 = new SessionManager({} as Config, store2);
+  const cutOff = sessions2.restore((info) => (info.kind === 'ops' ? opts : undefined));
+  assert.ok(cutOff.some((i) => i.id === OPS_ID), 'restore detected ops-worker cut off mid-turn');
+  const ops2 = new OpsWorker({
+    sessions: sessions2,
+    store: store2,
+    options: opts,
+    tellOrchestrator: (p, text) => void told.push({ who: p.userId, text }),
+    personTurn: () => false,
+    file,
+    isOldProcessAlive: () => {
+      polls++;
+      return oldAlive;
+    },
+  });
+  ops2.start(0, { cutOff: cutOff.find((i) => i.id === OPS_ID), pollMs: 30, maxWaitMs: 5_000 });
+
+  // While oldAlive is true, recovery must wait and NEVER start a second process.
+  await until('polled at least twice while old process alive', () => polls >= 2);
+  assert.match(ops2.status(), /recovering after portal restart, waiting for previous process to exit/);
+  assert.equal(sessions2.get(OPS_ID).live, false, 'must not spawn while old process is alive');
+  assert.equal(sd.most(), 1, 'never two concurrent processes');
+
+  // Now the old process exits.
+  oldHandle.stop(false);
+  await until('old process exited in fakeSystemd', () => sd.log.some((l) => l === '1 exited'));
+  oldAlive = false;
+
+  // Recovery retries cleanly and delivers the result to Ben's orchestrator.
+  await until('retried task delivered to Ben', () => told.some((t) => t.who === 'ben' && t.text.includes('ran: verify m5 after restart')));
+  assert.equal(sd.most(), 1, 'still never two concurrent processes');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inFlight, undefined, 'inFlight cleared after retried turn completed');
+  const userMsgs = store2.readTranscript(OPS_ID, 50).flatMap((e) => (e.kind === 'user' ? [e.text] : []));
+  assert.ok(userMsgs.some((t) => t.includes('[portal restart recovery]') && t.includes('verify m5 after restart')));
+
+  ops2.close();
+  sessions2.get(OPS_ID).stop(true);
+  await sd.close();
+});
+
+test('w10644: repeated restarts are idempotent, do not nest recovery prefixes, and stop after maxRetries', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 500 }) as never);
+  const dir = tmpDir('ffsb-ops-w10644-loop-');
+  const file = path.join(dir, 'ops-worker.json');
+  const store1 = new Store(dir);
+  const sessions1 = new SessionManager({} as Config, store1);
+  const told: string[] = [];
+  const ops1 = new OpsWorker({
+    sessions: sessions1,
+    store: store1,
+    options: () => ({}),
+    tellOrchestrator: (_p, text) => void told.push(text),
+    personTurn: () => true,
+    file,
+  });
+  const h1 = ops1.handle();
+  h1.info.requestedBy = BEN;
+  h1.info.lastRequestedBy = BEN;
+  store1.putSession(h1.info);
+  store1.flush();
+  const sentAt = new Date(Date.now() - 1_000).toISOString();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      job: { by: BEN, at: sentAt, what: 'restart-prone task' },
+      inFlight: { id: 'loop-1', by: BEN, sentAt, text: 'run unstable check', kind: 'orchestrator', retries: 0 },
+    }),
+  );
+  ops1.close();
+
+  // Restart 1: retries = 1 (cut off again before completing).
+  const store2 = new Store(dir);
+  const sessions2 = new SessionManager({} as Config, store2);
+  sessions2.restore((info) => (info.kind === 'ops' ? () => ({}) : undefined));
+  const ops2 = new OpsWorker({
+    sessions: sessions2,
+    store: store2,
+    options: () => ({}),
+    tellOrchestrator: (_p, text) => void told.push(text),
+    personTurn: () => false,
+    file,
+    isOldProcessAlive: () => false,
+  });
+  ops2.start(0, { pollMs: 10, maxRetries: 2 });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inFlight?.retries, 1);
+  sessions2.get(OPS_ID).stop(false);
+  ops2.close();
+
+  // Restart 2: retries = 2 (cut off again before completing); prefix must not nest.
+  const store3 = new Store(dir);
+  const sessions3 = new SessionManager({} as Config, store3);
+  sessions3.restore((info) => (info.kind === 'ops' ? () => ({}) : undefined));
+  const ops3 = new OpsWorker({
+    sessions: sessions3,
+    store: store3,
+    options: () => ({}),
+    tellOrchestrator: (_p, text) => void told.push(text),
+    personTurn: () => false,
+    file,
+    isOldProcessAlive: () => false,
+  });
+  ops3.start(0, { pollMs: 10, maxRetries: 2 });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inFlight?.retries, 2);
+  const retryPrompts = store3.readTranscript(OPS_ID, 50).flatMap((e) => (e.kind === 'user' && e.text.includes('[portal restart recovery]') ? [e.text] : []));
+  assert.equal(retryPrompts.length, 2);
+  assert.equal(retryPrompts[1].split('[portal restart recovery]').length - 1, 1, 'recovery prefix must not nest');
+  sessions3.get(OPS_ID).stop(false);
+  ops3.close();
+
+  // Restart 3: hits maxRetries (2), stops retrying, clears inFlight, and notifies orchestrator.
+  const store4 = new Store(dir);
+  const sessions4 = new SessionManager({} as Config, store4);
+  sessions4.restore((info) => (info.kind === 'ops' ? () => ({}) : undefined));
+  const ops4 = new OpsWorker({
+    sessions: sessions4,
+    store: store4,
+    options: () => ({}),
+    tellOrchestrator: (_p, text) => void told.push(text),
+    personTurn: () => false,
+    file,
+    isOldProcessAlive: () => false,
+  });
+  ops4.start(0, { pollMs: 10, maxRetries: 2 });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inFlight, undefined, 'inFlight cleared after hitting maxRetries');
+  assert.ok(told.some((t) => t.includes('already retried 2 time(s) without completing; stopping automatic retries')));
+  ops4.close();
+});
+
+test('w10644: legacy restart without inFlight in ops-worker.json synthesizes recovery from cutOff and transcript', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-w10644-legacy-');
+  const file = path.join(dir, 'ops-worker.json');
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  const h = sessions.create({ id: OPS_ID, kind: 'ops', title: 'Orchestration worker', permissionMode: 'bypassPermissions', options: () => ({}), requestedBy: BEN });
+  h.info.status = 'running';
+  h.info.turnOpenSince = new Date(Date.now() - 2_000).toISOString();
+  h.info.lastRequestedBy = BEN;
+  store.putSession(h.info);
+  store.append(OPS_ID, { kind: 'user', text: 'check biscuit logs', from: 'orchestrator' });
+  store.flush();
+  fs.writeFileSync(file, JSON.stringify({ job: { by: BEN, at: h.info.turnOpenSince, what: 'check biscuit logs' } }));
+
+  const store2 = new Store(dir);
+  const sessions2 = new SessionManager({} as Config, store2);
+  const cutOff = sessions2.restore((info) => (info.kind === 'ops' ? () => ({}) : undefined));
+  const told: string[] = [];
+  const ops = new OpsWorker({
+    sessions: sessions2,
+    store: store2,
+    options: () => ({}),
+    tellOrchestrator: (_p, text) => void told.push(text),
+    personTurn: () => false,
+    file,
+    isOldProcessAlive: () => false,
+  });
+  ops.start(0, { cutOff: cutOff.find((i) => i.id === OPS_ID), pollMs: 10 });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(told.length, 1, 'legacy cut-off task retried and delivered');
+  assert.ok(store2.readTranscript(OPS_ID, 50).some((e) => e.kind === 'user' && e.text.includes('check biscuit logs') && e.text.includes('[portal restart recovery]')));
+  ops.close();
+});
+
+test('w10644: defaultOpsProcessAlive checks systemd fff-ops@*.service on linux+systemd and returns false elsewhere', async () => {
+  assert.equal(await defaultOpsProcessAlive(undefined, 'darwin', 'systemd'), false);
+  assert.equal(await defaultOpsProcessAlive(undefined, 'linux', undefined), false);
+  const fakeExec = (stdout: string) =>
+    ((_cmd: string, _args: readonly string[], _opts: object, cb: (err: Error | null, out: string) => void) => {
+      cb(null, stdout);
+    }) as never;
+  assert.equal(await defaultOpsProcessAlive(fakeExec('fff-ops@12-34.service loaded active running FF Factory orchestration worker\n'), 'linux', 'systemd'), true);
+  assert.equal(await defaultOpsProcessAlive(fakeExec(''), 'linux', 'systemd'), false);
 });

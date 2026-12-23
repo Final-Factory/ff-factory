@@ -1,14 +1,14 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { answerMessage, answersText, cardQuestions, legacySteps, plainQuestion } from '../../../shared/questionCard';
-import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
+import { APPROVE_LABEL, DECLINE_LABEL, followUpsOf, handUpAsk, whatOf } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
 import { LINE_MAX, type ForMeCard, type ForMeLine } from '../../../shared/forMe';
 import type { ImageRef } from '../../../shared/types';
-import { andList, atWork, linePhase, masterPlaceholder, masterStarters, noneAnswers, noticeLink, stillReading, stillWaiting, unreadNote, unreadSentence, waitingNone, type NoticeLink, type PendingSend } from '../../../shared/masterChat';
+import { andList, atWork, linePhase, masterPlaceholder, masterStarters, noneAnswers, noticeLink, stillReading, stillWaiting, unreadNote, unreadSentence, waitingNone, type PendingSend } from '../../../shared/masterChat';
 import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
 import { labelParts, needsYouForPerson, parseNotice, type Notice } from '../../../shared/notices';
 import { projectApi } from '../base';
-import { aimSend, answerAsk, beginSend, decideIntake, decidePermission, dropSend, readAll, readWholeLine, routeMessage, sendTo, setAddingProject, setMasterOpen, setProjects, startPolling, useAddingProject, useMaster, type MasterProject } from '../master';
+import { aimSend, answerAsk, approveDelegation, beginSend, decideIntake, decidePermission, dropSend, readAll, readWholeLine, routeMessage, sendTo, setAddingProject, setMasterOpen, setProjects, startPolling, useAddingProject, useMaster, type MasterProject } from '../master';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { refreshTabs, startReply, switchProject, toast, toastError, useStore } from '../store';
@@ -17,14 +17,16 @@ import { fmtClock, fmtDay, href } from '../util';
 import { AnsweredQuotes } from './AnsweredQuotes';
 import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
 import { ImageStrip, MentionedImages } from './Images';
+import { AttachmentBase } from './Attachments';
+import { IdLinkScopeContext, type IdLinkScope } from './IdLink';
 import { LocalImages, Markdown } from './Markdown';
 import { glance, useActionsHost } from './MessageActions';
-import { QuestionCard } from './QuestionCard';
+import { FollowUps, QuestionCard } from './QuestionCard';
 import { ForYouTag, JumpPill, NOTICE_ICON, markFoot } from './Transcript';
 import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
 import { NothingWaits } from './NothingWaits';
-import { AllProjectsViews } from './AllProjectsViews';
+import { linkWords, NoticeAnswer, NoticeDone, wordsLink, type NoticeAnswerer } from './NoticeAnswer';
 import { portalHash } from '../../../shared/ledgerScope';
 
 /**
@@ -53,27 +55,33 @@ export function MasterView() {
   const still = reading ? '' : stillReading(projects);
   const unread = useMemo(() => unreadNote(projects), [projects]);
   // w8979: a notice's "Answer" brings its card into view and marks it for a moment; on a phone the Waiting pane first.
-  const [marked, setMarked] = useState<{ card: string; n: number } | undefined>();
+  const [marked, setMarked] = useState<{ card: string; n: number; fromHidden: boolean } | undefined>();
   const toCard = useCallback((pid: string, key: string) => {
+    const waiting = document.querySelector<HTMLElement>('.master-waiting');
+    const fromHidden = !!waiting && getComputedStyle(waiting).display === 'none';
     setPane('waiting');
-    setMarked((m) => ({ card: `${pid}:${key}`, n: (m?.n ?? 0) + 1 }));
+    setMarked((m) => ({ card: `${pid}:${key}`, n: (m?.n ?? 0) + 1, fromHidden }));
   }, []);
   useEffect(() => {
     if (!marked) return;
-    const el = document.querySelector<HTMLElement>(`.master-waiting [data-card="${CSS.escape(marked.card)}"]`);
-    if (el) {
-      const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
-      el.scrollIntoView({ block: 'center', behavior: still ? 'auto' : 'smooth' });
-      // Keyboard and screen reader on the card too, without a second scroll.
+    // On a phone `.master-waiting` just switched from `display: none` to `display: flex`: wait a frame so WebKit has
+    // laid out the scroll container, focus before scrolling so `focus()` cannot cancel a smooth scroll, and jump
+    // directly (`auto`) when revealing a hidden pane instead of starting a smooth scroll that WebKit can drop.
+    const raf = requestAnimationFrame(() => {
+      const el = document.querySelector<HTMLElement>(`.master-waiting [data-card="${CSS.escape(marked.card)}"]`);
+      if (!el) return;
       el.focus({ preventScroll: true });
-    }
+      const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      el.scrollIntoView({ block: 'center', behavior: still || marked.fromHidden ? 'auto' : 'smooth' });
+    });
     const t = setTimeout(() => setMarked(undefined), MARK_MS);
-    return () => clearTimeout(t);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(t);
+    };
   }, [marked]);
   return (
-    <div className={`master${portal ? ' with-views' : ''}`} data-testid="master-view">
-      {/* w8997: FF Factory's own Dispatcher and Workers, for who holds the portal (AllProjectsViews). */}
-      {portal && <AllProjectsViews current="chat" />}
+    <div className="master" data-testid="master-view">
       <div className="master-switch" role="tablist" aria-label="Chat or Waiting">
         <button type="button" role="tab" aria-selected={pane === 'chat'} className={pane === 'chat' ? 'on' : ''} onClick={() => setPane('chat')}>
           Chat
@@ -186,7 +194,7 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
       const worker = n.kind === 'worker-permission' && n.sessionId ? `${p.id}:${n.sessionId}` : '';
       const since = worker ? asked.get(worker) : undefined;
       if (worker) asked.set(worker, l.at);
-      const link = noticeLink(n, p.loaded ? p.cards : undefined, l.at, since);
+      const link = noticeLink(n, p.loaded ? p.cards : undefined, l.at, since, p);
       if (link) out.set(`${p.id}:${l.seq}`, linkWords(link));
     }
     return out;
@@ -345,7 +353,15 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
       toast(`Not sent: ${(e as Error).message}`, 'error');
     }
   };
-  const reply = useCallback((l: ForMeLine, pid: string, pname: string) => startReply(CHAT_ID, { seq: l.seq, from: `${pname}'s orchestrator`, excerpt: glance(splitForYou(l.text).text), key: pid }), []);
+  // w9011: another person's message is answered the same way, through the line's project; its quote names them.
+  const reply = useCallback(
+    (l: ForMeLine, pid: string, pname: string, who?: { from: string; excerpt: string }) =>
+      startReply(CHAT_ID, { seq: l.seq, from: who?.from ?? `${pname}'s orchestrator`, excerpt: who?.excerpt ?? glance(splitForYou(l.text).text), key: pid }),
+    [],
+  );
+  // w9011: each project's ids link in its own lines (IdLinkScope); kept while its name and place stay, so the lines' memo holds.
+  const scopeKey = projects.map((p) => [p.id, p.name, p.path, p.ledger ?? ''].join('\t')).join('\n');
+  const scopes = useMemo(() => new Map(projects.map((p) => [p.id, requestScope(p)])), [scopeKey]);
 
   // A reply goes to its message's project: the chip says so, and is not a choice until the reply is cancelled. With one
   // project there is nothing to pick, and the box names it: no chip.
@@ -472,7 +488,11 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
                       <span>{fmtDay(l.at, now)}</span>
                     </div>
                   )}
-                  <MasterLine l={l} pid={p.id} pname={p.name} base={p.base} sid={p.orchestrator?.id ?? ''} head={head} onReply={reply} link={links.get(k)} onAnswer={onAnswer} />
+                  <AttachmentBase.Provider value={p.base}>
+                    <IdLinkScopeContext.Provider value={scopes.get(p.id)}>
+                      <MasterLine l={l} pid={p.id} pname={p.name} base={p.base} sid={p.orchestrator?.id ?? ''} head={head} onReply={reply} link={links.get(k)} onAnswer={onAnswer} />
+                    </IdLinkScopeContext.Provider>
+                  </AttachmentBase.Provider>
                 </Fragment>
               );
             })}
@@ -663,7 +683,9 @@ function useWhole(base: string, l: ForMeLine) {
   return { text: whole ?? l.text, note };
 }
 
-const MasterLine = memo(function MasterLine({ l: sent, pid, pname, base, sid, head, onReply, link, onAnswer }: { l: ForMeLine; pid: string; pname: string; base: string; sid: string; head: boolean; onReply: (l: ForMeLine, pid: string, pname: string) => void; link?: string; onAnswer: (pid: string, key: string) => void }) {
+type OnReply = (l: ForMeLine, pid: string, pname: string, who?: { from: string; excerpt: string }) => void;
+
+const MasterLine = memo(function MasterLine({ l: sent, pid, pname, base, sid, head, onReply, link, onAnswer }: { l: ForMeLine; pid: string; pname: string; base: string; sid: string; head: boolean; onReply: OnReply; link?: string; onAnswer: (pid: string, key: string) => void }) {
   const cut = useWhole(base, sent);
   const l = cut.text === sent.text ? sent : { ...sent, text: cut.text };
   const host = useActionsHost(l.from === 'orchestrator');
@@ -708,7 +730,7 @@ const MasterLine = memo(function MasterLine({ l: sent, pid, pname, base, sid, he
   if (l.from === 'notice') {
     return (
       <>
-        <MasterNotice text={l.text} pid={pid} pname={pname} testId={testId} where={where} src={pics.src} link={link} onAnswer={onAnswer}>
+        <MasterNotice text={l.text} pid={pid} pname={pname} testId={testId} where={where} src={pics.src} link={link} onAnswer={onAnswer} onReply={(who) => onReply(l, pid, pname, who)}>
           {time}
         </MasterNotice>
         {cut.note}
@@ -793,6 +815,7 @@ function MasterNotice({
   src,
   link,
   onAnswer,
+  onReply,
   children,
 }: {
   text: string;
@@ -803,12 +826,19 @@ function MasterNotice({
   src: (path: string) => string;
   link?: string;
   onAnswer: (pid: string, key: string) => void;
+  /** w9011: answer another person's message, through this project's orchestrator. */
+  onReply: (who: { from: string; excerpt: string }) => void;
   children: ReactNode;
 }) {
   const n = useMemo(() => parseNotice(text), [text]);
   const w = useMemo(() => noticeWords(n), [n]);
   const person = n.kind === 'person-message' && !!n.fromName && !!n.body;
   const card = useMemo(() => (link ? wordsLink(link) : undefined), [link]);
+  // w8913: through its project's own routes (master.ts), never another project's; its toast names the project.
+  const answerer = useMemo<NoticeAnswerer>(
+    () => ({ where: pname, decide: (sid, rid, allow) => decidePermission(pid, sid, rid, allow), approve: (d) => approveDelegation(pid, d), go: (key) => onAnswer(pid, key) }),
+    [pid, pname, onAnswer],
+  );
   return (
     <div className="master-notice-row">
     <details className={`master-notice${w.body ? '' : ' master-notice-plain'}`} data-testid={testId} data-line={where} data-notice={n.kind} open={person || undefined}>
@@ -853,12 +883,24 @@ function MasterNotice({
       )}
     </details>
     {/* w8979: what it stood for is settled: said under it, and nothing offered. */}
-    {card?.state === 'done' && (
-      <div className="master-notice-done" data-testid={`${testId}-done`}>
-        <Icon name="check" size={12} /> No longer waiting on you
+    {card?.state === 'done' && <NoticeDone link={card} testId={testId} />}
+    {card?.state === 'waiting' && <NoticeAnswer link={card} answerer={answerer} testId={`${testId}-answer`} />}
+    {/* w9011: another person's message takes a Reply, as a project's lines do; it goes to this project's orchestrator,
+        which relays it to them (message_person). Shown, not on hover: the row's own tap opens and shuts it. */}
+    {person && (
+      <div className="master-notice-act">
+        <button
+          type="button"
+          className="btn btn-sm btn-outline master-notice-reply"
+          onClick={() => onReply({ from: n.fromName!, excerpt: glance(n.body!) })}
+          title={`Your answer goes to ${n.fromName} through your orchestrator in ${pname}`}
+          aria-label={`Reply to ${n.fromName} in ${pname}`}
+          data-testid={`${testId}-reply`}
+        >
+          <Icon name="reply" size={13} /> Reply
+        </button>
       </div>
     )}
-    {card?.state === 'waiting' && <NoticeAnswer pid={pid} pname={pname} link={card} onAnswer={onAnswer} testId={`${testId}-answer`} />}
     </div>
   );
 }
@@ -871,53 +913,8 @@ function noticeOf(l: ForMeLine): Notice {
   return n;
 }
 
-/** A notice's link as plain words for MasterLine's memo, and back. */
-const linkWords = (k: NoticeLink) => (k.state === 'done' ? 'done' : ['waiting', k.key, k.permission?.sessionId ?? '', k.permission?.requestId ?? ''].join('\t'));
-function wordsLink(s: string): NoticeLink {
-  if (s === 'done') return { state: 'done' };
-  const [, key, sessionId, requestId] = s.split('\t');
-  return { state: 'waiting', key, ...(sessionId && requestId ? { permission: { sessionId, requestId } } : {}) };
-}
-
-/**
- * What a notice that still waits offers (w8979), under its row: a permission's Allow and Deny, through its project's own
- * route (master.ts decidePermission), or "Answer", which brings its card in Waiting on you into view. A fresh critic found
- * both rows with nothing to press and no way to their answer.
- */
-function NoticeAnswer({ pid, pname, link, onAnswer, testId }: { pid: string; pname: string; link: Extract<NoticeLink, { state: 'waiting' }>; onAnswer: (pid: string, key: string) => void; testId: string }) {
-  const [busy, setBusy] = useState(false);
-  const perm = link.permission;
-  if (perm) {
-    const decide = async (allow: boolean) => {
-      setBusy(true);
-      try {
-        await decidePermission(pid, perm.sessionId, perm.requestId, allow);
-        // Stays pressed: the next read of the project shows the row answered.
-        toast(allow ? `Allowed in ${pname}.` : `Denied in ${pname}.`);
-      } catch (e) {
-        setBusy(false);
-        toast(`${pname}: ${(e as Error).message}`, 'error');
-      }
-    };
-    return (
-      <div className="master-notice-act" role="group" aria-label="Answer the permission" data-testid={testId}>
-        <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void decide(true)} data-testid={`${testId}-allow`}>
-          <Icon name="check" size={13} /> Allow
-        </button>
-        <button type="button" className="btn btn-sm btn-outline" disabled={busy} onClick={() => void decide(false)} data-testid={`${testId}-deny`}>
-          <Icon name="x" size={13} /> Deny
-        </button>
-      </div>
-    );
-  }
-  return (
-    <div className="master-notice-act" data-testid={testId}>
-      <button type="button" className="btn btn-sm btn-outline" onClick={() => onAnswer(pid, link.key)} title="Show its card in Waiting on you" data-testid={`${testId}-go`}>
-        Answer <Icon name="chevron" size={12} />
-      </button>
-    </div>
-  );
-}
+// The notice's answer and its done line (NoticeAnswer, NoticeDone, doneWords) are NoticeAnswer.tsx's since w9956: the
+// portal owners' All projects chat shows them too.
 
 // Each label says what its answer does, so neither carries a second line (w8938): "Approve it: the dispatcher picks it
 // up and work starts" over "The dispatcher picks it up and work starts." said everything twice (a fresh critic).
@@ -929,10 +926,23 @@ const APPROVE_ASK: Ask = {
   ],
 };
 
-function open(p: MasterProject, hash?: string) {
+function open(p: Pick<MasterProject, 'path' | 'ledger'>, hash?: string) {
   setMasterOpen(false);
   // w8997: FF Factory's own entry has no project page of its own: its place is the All projects view's Dispatcher.
   switchProject(p.path, false, hash ?? (p.ledger === 'portal' ? portalHash({ view: 'dispatcher' }) : undefined));
+}
+
+/**
+ * Where a project's request opens (w8983): its own project's Dispatcher, with no load. w8997: FF Factory's own request
+ * opens in the All projects view's Dispatcher (the hub's page at its portal route). w9011: the chat's ids link the same way.
+ */
+function requestScope(p: Pick<MasterProject, 'name' | 'path' | 'ledger'>): IdLinkScope {
+  return {
+    request: (id) => {
+      const to = href({ view: 'dispatcher', tab: id, ...(p.ledger === 'portal' ? { portal: true as const } : {}) });
+      return { href: `${p.path}${to}`, title: p.ledger === 'portal' ? `Open ${id} in All projects' Dispatcher` : `Open ${id} in ${p.name}`, open: () => open(p, to) };
+    },
+  };
 }
 
 /**
@@ -940,20 +950,19 @@ function open(p: MasterProject, hash?: string) {
  * stood beside the project's name with nothing to say what it was.
  */
 function RequestLink({ p, id, extra }: { p: MasterProject; id: string; extra?: string }) {
-  // w8997: FF Factory's own request opens in the All projects view's Dispatcher (the hub's page at its portal route).
-  const to = href({ view: 'dispatcher', tab: id, ...(p.ledger === 'portal' ? { portal: true as const } : {}) });
+  const r = requestScope(p).request(id);
   return (
     <span className="small dim master-req">
       Request{' '}
       <a
         className="mono qc-id"
-        href={`${p.path}${to}`}
-        title={p.ledger === 'portal' ? `Open ${id} in All projects' Dispatcher` : `Open ${id} in ${p.name}`}
+        href={r.href}
+        title={r.title}
         data-testid={`master-req-${id}`}
         onClick={(e) => {
           if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
           e.preventDefault();
-          open(p, to);
+          r.open();
         }}
       >
         {id}
@@ -979,8 +988,25 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
     toast(`${p.name}: ${(e as Error).message}`, 'error');
     return false;
   };
-  if (c.kind === 'permission' || c.kind === 'delegation' || (c.kind === 'wait' && c.handUp)) {
-    const what = c.kind === 'permission' ? 'A worker waits for your OK on a tool.' : c.kind === 'delegation' ? 'A delegation waits for your answer.' : `${c.w.id} (${c.w.title}): follow-ups wait to be filed or dropped.`;
+  if (c.kind === 'wait' && c.handUp) {
+    // w9022: what is decided and the follow-ups themselves, whole; it is filed or dropped in its own project.
+    return (
+      <div className={`master-card${cls}`} data-testid={testId} {...at}>
+        <div className="master-line-head">
+          {tag}
+          <RequestLink p={p} id={c.w.id} />
+        </div>
+        <span className="qc-title">{c.w.title}</span>
+        <p className="qc-q" data-testid="qc-question">
+          {handUpAsk(c.w).question}
+        </p>
+        <FollowUps items={followUpsOf(c.w)} />
+        {opener}
+      </div>
+    );
+  }
+  if (c.kind === 'permission' || c.kind === 'delegation') {
+    const what = c.kind === 'permission' ? 'A worker waits for your OK on a tool.' : 'A delegation waits for your answer.';
     return (
       <div className={`master-card${cls}`} data-testid={testId} {...at}>
         <div className="master-line-head">{tag}</div>
@@ -1096,6 +1122,7 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
             }
           : {})}
         extra={answerable ? undefined : opener}
+        summary={{ what: whatOf(w), meta: null }}
         details={<p className="small">{w.brief}</p>}
       />
     </div>

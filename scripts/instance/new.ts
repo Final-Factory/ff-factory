@@ -29,7 +29,7 @@ import { parseArgs } from 'node:util';
 import { loadConfig } from '../../server/config.ts';
 import { MACHINE_ID } from '../../server/machineTokens.ts';
 import { newKeyText } from '../../server/vault.ts';
-import { INSTANCE_NAME, type Instance, type InstanceList, listProblem, readList, realDeps, resolve } from './update-all.ts';
+import { INSTANCE_NAME, type Instance, type InstanceList, formatGitError, listProblem, readList, realDeps, resolve, winGitFlags } from './update-all.ts';
 
 export interface NewOptions {
   name: string;
@@ -548,15 +548,15 @@ async function main() {
     if (dry) return say(`would run: ${cmd} ${args.join(' ')}`);
     say(`${what}...`);
     const r = sh(cmd, args, cwd);
-    if (r.code !== 0) throw new Error(`${what} failed: ${r.out.split('\n').slice(-3).join(' | ')}`);
+    if (r.code !== 0) throw new Error(`${what} failed: ${formatGitError(r.out)}`);
   };
-  run('clone ff-factory', 'git', ['clone', '--quiet', '-c', 'core.autocrlf=false', origin.out, app]);
-  run(`check out ${head.out.slice(0, 9)}`, 'git', ['-C', app, '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', head.out]);
+  run('clone ff-factory', 'git', ['clone', '--quiet', '-c', 'core.autocrlf=false', ...winGitFlags(), origin.out, app]);
+  run(`check out ${head.out.slice(0, 9)}`, 'git', ['-C', app, '-c', 'advice.detachedHead=false', ...winGitFlags(), 'checkout', '--quiet', '--detach', head.out]);
   const nodeDir = path.dirname(process.execPath);
   if (dry) say(`would build ${app} (npm ci, the web's npm ci and build: update-all's build)`);
   else {
     say('npm ci and the web build...');
-    realDeps({ version: 1, leader: { url: '' }, instances: [], nodeDir }, path.join(o.dir, 'instance-new.log')).build(app);
+    await realDeps({ version: 1, leader: { url: '' }, instances: [], nodeDir }, path.join(o.dir, 'instance-new.log')).build(app);
   }
   // The orchestrators read the project from here; a clone that fails (no GitHub login here) is a next step, not a stop.
   let baseNote = '';

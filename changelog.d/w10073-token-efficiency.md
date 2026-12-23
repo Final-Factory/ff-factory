@@ -1,0 +1,1 @@
+- Stop report-wait notices from queueing onto a running worker (avoiding ~30 post-DONE turns like `w10136`/`2d7d4d24`) and batch multiple report waiters per `(request, worker)` into a single turn in `retellReportWaits`; stop `autoDispatch` from deferring already-queued `capacity_freed` items on non-blocking keyword overlaps (w10073).

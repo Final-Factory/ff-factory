@@ -32,6 +32,9 @@
  *   "[FF Factory] PAUSE:"  the notice a worker on a paused machine gets (w1532, server/machinePause.ts): it commits what is
  *                  in its folder, pushes its branch and ends with "<id>: handed back: branch <branch> pushed; …" for each
  *                  request the notice names, as a real worker does
+ *   "#steps <n> [+<tokens>]"  (at a line's start) one long turn of n tool calls (a Read each), every call adding that many tokens (default
+ *                  10,000) to the context its usage reports, as a coordinator's long turn on agy does (w9038); an
+ *                  interrupt stops it after the call in flight, else it says "Did <n> steps."
  *   "#tool <name> <json>"  (one per line) calls that tool of the session's in-process MCP server (an orchestrator's
  *                  belt) with those arguments, and says what it answered: "Called <name>: <answer>". Only in a
  *                  person's own message (the "[from <name>]" line), so a notice quoting the tag never sets it off.
@@ -347,6 +350,23 @@ export function fakeQuery(fake: FakeOptions = {}) {
           }
           yield text(`Waited ${secs} s.`);
           yield result(uuid, true, `Waited ${secs} s.`);
+        } else if (/^#steps\s+\d+/im.test(words)) {
+          const [, n, per] = /^#steps\s+(\d+)(?:\s+\+(\d+))?/im.exec(words)!;
+          let did = 0;
+          while (did < Number(n) && !interrupted) {
+            context += Number(per ?? 10_000);
+            const toolId = `tool-${++msgId}`;
+            yield { ...toolUse(toolId, 'Read', { file_path: `/fake/${did}` }), message: { id: `m${msgId}`, role: 'assistant', model: answering, content: [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: `/fake/${did}` } }], usage: usage() } } as never;
+            await sleep(step);
+            yield toolResult(toolId, `step ${++did}`);
+            await sleep(step);
+          }
+          if (interrupted) {
+            interrupted = false;
+            continue;
+          }
+          yield text(`Did ${did} steps.`);
+          yield result(uuid, true, `Did ${did} steps.`);
         } else if (/#fail\b/i.test(words)) {
           yield text('Something went wrong.');
           yield result(uuid, false, 'failed');

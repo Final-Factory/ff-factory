@@ -6,13 +6,15 @@
 // `pr_evidence.py --repo <repo> --pr <n>` first (for the game repo and ffu, EVIDENCE_GATED) and refuse on anything but exit 0: a FAIL, a usage error, a gh failure, or
 // no python or no script to run. The script decides which pull requests it covers: one with no game code or assets
 // changed prints "PASS: no game code or assets changed" and exits 0, so docs, tools and tests still merge.
-import { mediumPluginClaudeEnv } from '../server/claudeHome.ts';
+import { mediumPluginClaudeEnv, WORKER_VAR } from '../server/claudeHome.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { gitOffThread } from '../server/safeGit.ts';
 import { daemonOwnPythonPath } from '../server/daemonPythonPin.ts';
+import { rpcAvailable, rpcCall, type RpcHandler } from './daemonRpc.ts';
+import { isMainModule } from './isMain.ts';
 
 type PlatformPath = typeof path.posix;
 
@@ -109,6 +111,115 @@ export function updateLocalPlugin(env: NodeJS.ProcessEnv = process.env, platform
     if (r.status !== 0) return `claude ${args.join(' ')}: ${(r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).replace(/\s+/g, ' ').trim().slice(0, 300)}`;
   }
   return undefined;
+}
+
+/**
+ * w9186: daemon RPC op that refreshes `<root>/tools-medium/final-factory-agents` outside the worker fence when `ff-pr`
+ * hits a stale `pr_evidence.py` between portal deploys.
+ */
+export const EVIDENCE_REFRESH_OP = 'evidence/refresh';
+
+/** Coalesce/rate-limit back-to-back refreshes on the daemon so a burst of workers does not hammer GitHub. */
+export const EVIDENCE_REFRESH_COOLDOWN_MS = 30_000;
+
+/**
+ * w9186: whether `env` belongs to a sandbox worker whose `CLAUDE_CONFIG_DIR` points at the shared `<root>/claude` (or is
+ * unset, falling back to `~/.claude`), both of which are closed to fenced workers under `slot_fence on`. Running
+ * `claude plugin marketplace update` there fails with Permission denied on `claude/plugins/marketplaces/final-factory-agents..clone`.
+ */
+export function isSharedWorkerClaudeDir(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!env.FF_SANDBOX_ID) return false;
+  if (!env.CLAUDE_CONFIG_DIR) return true;
+  const workerDir = env[WORKER_VAR] || (env.FF_WORKER_ROOT ? path.join(env.FF_WORKER_ROOT, 'claude') : undefined);
+  return !!workerDir && path.resolve(env.CLAUDE_CONFIG_DIR) === path.resolve(workerDir);
+}
+
+export type RpcEvidenceRefreshResult = 'ok' | 'unsupported' | { error: string };
+
+/**
+ * w9186: ask the daemon (outside the fence) to refresh `<root>/tools-medium/final-factory-agents` synchronously from
+ * `ff-pr` (whose CLI is synchronous). Uses `--rpc-refresh` on this module so the HTTP call runs with the caller's token.
+ */
+export function rpcRefreshEvidenceSync(env: NodeJS.ProcessEnv = process.env, spawn = spawnSync): RpcEvidenceRefreshResult {
+  const nodeArgs = process.execArgv.filter((a) => /strip-types|transform-types/.test(a));
+  const r = spawn(process.execPath, [...nodeArgs, import.meta.filename, '--rpc-refresh'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 130_000,
+    env,
+  });
+  if (r.status === 0 && r.stdout.trim() === 'ok') return 'ok';
+  if (r.status === 4) return 'unsupported';
+  const msg = (r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).replace(/\s+/g, ' ').trim().slice(0, 300);
+  return { error: msg };
+}
+
+/**
+ * w9186: refresh `pr_evidence.py` when `ff-pr` sees `STALE_EVIDENCE`. Inside a worker with daemon RPC, routes the refresh
+ * outside the fence through `evidence/refresh` (updating `<root>/tools-medium/final-factory-agents`, which `findPrEvidence`
+ * reads and every fenced worker can read). Never runs `claude plugin marketplace update` against a closed shared
+ * `<root>/claude/plugins` folder (w9171's refusal on biscuit). Outside FF Factory (no daemon RPC, or a non-shared home on
+ * an older daemon), falls back to `updateLocalPlugin`.
+ */
+export function updateEvidencePlugin(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  claude?: string,
+  deps: {
+    rpcRefresh?: (env: NodeJS.ProcessEnv) => RpcEvidenceRefreshResult;
+    localUpdate?: (env: NodeJS.ProcessEnv, platform: NodeJS.Platform, claude?: string) => string | undefined;
+  } = {},
+): string | undefined {
+  const local = deps.localUpdate ?? ((e, p, c) => updateLocalPlugin(e, p, c));
+  if (rpcAvailable(env)) {
+    const r = (deps.rpcRefresh ?? rpcRefreshEvidenceSync)(env);
+    if (r === 'ok') return undefined;
+    if (r !== 'unsupported') return `daemon ${EVIDENCE_REFRESH_OP}: ${r.error}`;
+    if (isSharedWorkerClaudeDir(env)) {
+      return `shared plugins folder (${env.CLAUDE_CONFIG_DIR || '~/.claude'}) is read-only under the fence and the daemon does not yet support ${EVIDENCE_REFRESH_OP}; wait for the next tools publish`;
+    }
+    return local(env, platform, claude);
+  }
+  if (isSharedWorkerClaudeDir(env)) {
+    return `shared plugins folder (${env.CLAUDE_CONFIG_DIR || '~/.claude'}) is read-only under the fence; skipping in-fence plugin refresh`;
+  }
+  return local(env, platform, claude);
+}
+
+/**
+ * w9186: daemon-side RPC handler for `evidence/refresh`. Runs outside every worker fence, refreshes
+ * `<root>/tools-medium/final-factory-agents` (which `findPrEvidence` already reads), coalesces concurrent callers onto
+ * one fetch, and skips redundant fetches within `EVIDENCE_REFRESH_COOLDOWN_MS`.
+ */
+export function evidenceRefreshRpcHandler(o: {
+  root: string;
+  refresh?: (co: string) => Promise<string | undefined>;
+  now?: () => number;
+  log?: (l: string) => void;
+}): RpcHandler {
+  const co = path.join(path.resolve(o.root), 'tools-medium', 'final-factory-agents');
+  const now = o.now ?? Date.now;
+  const doRefresh = o.refresh ?? ((dir: string) => refreshTrustedCheckout(dir, {}, { force: true }));
+  let inFlight: Promise<string | undefined> | undefined;
+  let lastOk = -Infinity;
+  return async (caller) => {
+    if (now() - lastOk < EVIDENCE_REFRESH_COOLDOWN_MS) return { ok: true, cached: true, script: checkoutScript(co) };
+    if (!inFlight) {
+      inFlight = Promise.resolve()
+        .then(() => doRefresh(co))
+        .finally(() => {
+          inFlight = undefined;
+        });
+    }
+    const err = await inFlight;
+    if (err) {
+      o.log?.(`evidence refresh: ${co} for ${caller.session} failed: ${err}`);
+      return { ok: false, error: err };
+    }
+    lastOk = now();
+    o.log?.(`evidence refresh: updated ${co} for ${caller.session}`);
+    return { ok: true, script: checkoutScript(co) };
+  };
 }
 
 export const findLocalPrEvidence = (env: NodeJS.ProcessEnv = process.env) => findPrEvidence({ env, home: os.homedir() });
@@ -556,4 +667,22 @@ export function repointPythonShims(bins: Iterable<string>, dir: string, log: (li
       log(`python: the python shim in ${bin} is not pointed at the pinned python (${(e as Error).message}); the next start writes it`);
     }
   }
+}
+
+if (isMainModule(import.meta.filename) && process.argv.includes('--rpc-refresh')) {
+  rpcCall<{ ok?: boolean; error?: string }>(EVIDENCE_REFRESH_OP, {}, process.env, 120_000).then(
+    (r) => {
+      if (r?.ok) {
+        process.stdout.write('ok\n');
+        process.exit(0);
+      }
+      process.stderr.write(`${r?.error ?? 'daemon returned not ok'}\n`);
+      process.exit(1);
+    },
+    (e: Error) => {
+      const code = (e as { status?: number }).status === 404 ? 4 : 1;
+      process.stderr.write(`${e.message}\n`);
+      process.exit(code);
+    },
+  );
 }

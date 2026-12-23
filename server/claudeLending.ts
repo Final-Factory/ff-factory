@@ -36,11 +36,13 @@ export interface LendingPeople {
   roleIn(user: string | undefined, project: string): 'owner' | 'member' | undefined;
 }
 
-/** One cell as lending sees it: its project id and, for a remote cell, the machine it runs on (cell.machine). */
+/** One cell as lending sees it: its project id and, for a remote cell, the machine it runs on (`cell.machine`) plus any worker machines assigned/enrolled to it. */
 export interface LendingCell {
   id: string;
   remote: boolean;
   machine?: string;
+  /** w10803: worker machines assigned or enrolled to this project cell. */
+  machines?: readonly string[];
 }
 
 export class ClaudeLending {
@@ -83,19 +85,22 @@ export class ClaudeLending {
 }
 
 /**
- * What `cell` gets: the enabled Claude entries of each owner of its project who lends to it, and only those whose
- * machines grant covers where the cell keeps them. A cell on the hub's own VM (local) holds them where the hub does; a
- * remote cell keeps them on its machine, so an entry granted only to other machines never goes there. Undefined when an
- * owner's entries cannot be read now (the hub's vault key): the hub then sends nothing, so the cell keeps what it has.
+ * What `cell` gets: the enabled Claude/Antigravity entries of each owner of its project who lends to it, and only those
+ * whose machines grant covers `*`, `cell.machine`, or any worker machine assigned/enrolled to that project cell (w10803).
+ * A cell on the hub's own VM (local) holds them where the hub does. Undefined when an owner's entries cannot be read now
+ * (the hub's vault key): the hub then sends nothing, so the cell keeps what it has.
  */
 export function lentFor(cell: LendingCell, people: LendingPeople, lending: ClaudeLending, lendable: (owner: string) => LentClaude[] | undefined): LentClaude[] | undefined {
+  const allowed = new Set<string>();
+  if (cell.machine) allowed.add(cell.machine.toLowerCase());
+  for (const m of cell.machines ?? []) if (m) allowed.add(m.toLowerCase());
   const out: LentClaude[] = [];
   for (const a of people.accounts()) {
     if (!lending.lends(people, a.userId, cell.id)) continue;
     const theirs = lendable(a.userId);
     if (!theirs) return undefined;
     for (const e of theirs) {
-      const fits = !cell.remote || e.machines.includes('*') || (!!cell.machine && e.machines.includes(cell.machine.toLowerCase()));
+      const fits = !cell.remote || e.machines.includes('*') || e.machines.some((m) => allowed.has(m.toLowerCase()));
       if (fits) out.push(e);
     }
   }

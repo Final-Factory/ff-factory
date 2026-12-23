@@ -50,6 +50,13 @@ export interface TimedRunnerDeps {
   portalUrl: string;
   token: string;
   send: (m: TimedRunReport) => void;
+  /**
+   * w9066: a run's end and its logs' outcome, which must reach the portal: queued while the link is down and sent after the
+   * next hello (machine/daemon.ts out), where `send` drops them. Default: send.
+   */
+  sendKept?: (m: TimedRunReport) => void;
+  /** w9066: how long one try waits for the portal to open the logs' upload (default 10 minutes; tests shorten it). */
+  resultsWaitMs?: number;
   log: (line: string) => void;
   /** Why no leg may start now (a person plays here), or undefined. */
   personBusy: () => string | undefined;
@@ -620,6 +627,9 @@ export async function writeTarGz(files: { name: string; file: string }[], dest: 
 
 // ------------------------------------------------------------------ the runner
 
+/** w9066: how many times a run's end asks the portal for its logs' upload before it gives up. */
+export const RESULT_TRIES = 3;
+
 export class TimedRunner {
   private readonly queue: TimedRunOrder[] = [];
   private current?: string;
@@ -629,6 +639,7 @@ export class TimedRunner {
   private stop?: { id: string; why: string };
   private readonly wakers = new Set<() => void>();
   private child?: ChildProcess;
+  private halted = false;
   /** w5564: this machine's player fence, probed at the first leg. */
   private fenceMemo?: PlayerFence;
   private ownFence(): PlayerFence {
@@ -672,6 +683,16 @@ export class TimedRunner {
     void killTree(this.child);
     for (const w of [...this.wakers]) w();
     return true;
+  }
+
+  /**
+   * w10523: the daemon stops. A leg's exclusive ticket and its run end with the daemon (the next daemon starts the run anew),
+   * so its player does too: on macOS and Linux it played on, and the queue could grant another ticket beside it. The run
+   * says nothing more: its end would read as a failed run.
+   */
+  daemonStops() {
+    this.halted = true;
+    void killTree(this.child);
   }
 
   private checkStop(id: string) {
@@ -747,7 +768,7 @@ export class TimedRunner {
       if (packed) {
         this.d.log(`timed run ${o.id}: its logs are in ${part!.runDir}`);
         void this.sendLogs(o.id, { ...done, result: packed.result }, packed.tar);
-      } else this.d.send(done);
+      } else (this.d.sendKept ?? this.d.send)(done);
     } finally {
       this.current = undefined;
       if (this.stop?.id === o.id) this.stop = undefined;
@@ -935,25 +956,40 @@ export class TimedRunner {
     return { summary, tar, result: { name: `timed-${o.id}.tar.gz`, size, sha256: await sha256Of(tar) } };
   }
 
-  /** Send the run's end with its packed logs, then the logs themselves once the portal opens their upload. */
+  /**
+   * Send the run's end with its packed logs, then the logs themselves once the portal opens their upload. w9066: tried
+   * RESULT_TRIES times. tr_71f0a0562c's end (handed over 11:41Z on 2026-12-12) came while the portal restarted (about
+   * 12:04Z): the one `timed_run_done` was dropped on a closed link, nothing asked again, and the run failed with "the portal
+   * opened no upload for the results in 10 minutes" though its legs had played. Now its end and its outcome are kept for
+   * the next hello (sendKept), and a try with no upload, or whose upload broke off (a 502 from a restarting portal), sends
+   * the end again: the portal opens a fresh upload for a run it still waits on (server/timedRuns.ts onReport).
+   */
   private async sendLogs(id: string, done: Extract<TimedRunReport, { type: 'timed_run_done' }>, tar: string) {
     const size = done.result!.size;
-    const ready = new Promise<{ uploadId: string; chunkBytes?: number }>((resolve, reject) => {
-      this.uploads.set(id, resolve);
-      setTimeout(() => reject(new Error('the portal opened no upload for the results in 10 minutes')), 600_000).unref();
-    });
-    this.d.send(done);
-    this.status(id, 'uploading', `sending the logs (${(size / 1024 ** 2).toFixed(0)} MB)`);
-    try {
-      const u = await ready;
-      const url = `${this.d.portalUrl.replace(/\/+$/, '')}/machine/attachments/uploads/${encodeURIComponent(u.uploadId)}`;
-      const body = await sendChunks(url, this.d.token, tar, size, u.chunkBytes, {}, (b) => !!b.attachment);
-      this.d.send({ type: 'timed_run_result', id, attachmentId: String((body.attachment as { id: string }).id) });
-    } catch (e) {
-      this.d.send({ type: 'timed_run_result', id, error: (e as Error).message });
-    } finally {
-      this.uploads.delete(id);
+    const kept = this.d.sendKept ?? this.d.send;
+    const waitMs = this.d.resultsWaitMs ?? 600_000;
+    let last: Error | undefined;
+    for (let attempt = 1; attempt <= RESULT_TRIES; attempt++) {
+      const ready = new Promise<{ uploadId: string; chunkBytes?: number }>((resolve, reject) => {
+        this.uploads.set(id, resolve);
+        setTimeout(() => reject(new Error(`the portal opened no upload for the results in ${Math.round(waitMs / 60_000)} minutes`)), waitMs).unref();
+      });
+      kept(done);
+      this.status(id, 'uploading', `sending the logs (${(size / 1024 ** 2).toFixed(0)} MB)${attempt > 1 ? `, try ${attempt} of ${RESULT_TRIES}` : ''}`);
+      try {
+        const u = await ready;
+        const url = `${this.d.portalUrl.replace(/\/+$/, '')}/machine/attachments/uploads/${encodeURIComponent(u.uploadId)}`;
+        const body = await sendChunks(url, this.d.token, tar, size, u.chunkBytes, {}, (b) => !!b.attachment);
+        kept({ type: 'timed_run_result', id, attachmentId: String((body.attachment as { id: string }).id) });
+        return;
+      } catch (e) {
+        last = e as Error;
+        this.d.log(`timed run ${id}: its logs did not go (try ${attempt} of ${RESULT_TRIES}): ${last.message}`);
+      } finally {
+        this.uploads.delete(id);
+      }
     }
+    kept({ type: 'timed_run_result', id, error: `${last?.message ?? 'its logs did not go'} (${RESULT_TRIES} tries)` });
   }
 
   /** Wait while a person plays here (w1894), saying so every 20 looks. A worker computer's run holds no ticket meanwhile (w2218). */
@@ -1137,7 +1173,7 @@ export class TimedRunner {
     const csv = [`"time","cpuPct","memPct"`];
     let running = true;
     const sampler = (async () => {
-      while (running) {
+      while (running && !this.halted) {
         const c = await cpuLoad(this.d.pollMs ? 10 : 2000);
         csv.push(`"${new Date().toISOString()}",${c.toFixed(1)},${mem()}`);
       }
@@ -1145,7 +1181,9 @@ export class TimedRunner {
     const child = (this.d.spawnPlayer ?? ((e, a, cwd) => spawn(e, a, { cwd, env, stdio: 'ignore', windowsHide: false })))(launch.cmd, launch.args, path.dirname(exe));
     this.child = child;
     const bound = legTimeoutS(o.settings) * 1000;
+    if (this.halted) void killTree(child);
     const code = await legExit(child, bound);
+    if (this.halted) await new Promise<never>(() => undefined);
     this.child = undefined;
     running = false;
     await sampler;

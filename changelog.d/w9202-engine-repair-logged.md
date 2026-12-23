@@ -1,0 +1,1 @@
+- The spend repair for Claude turns billed after an agy turn (w9202) now takes out what the turn log says each turn was billed, capped at what each request holds. Its first run had left the dispatcher uncorrected because the replay asked more of the no-request bucket than it held.

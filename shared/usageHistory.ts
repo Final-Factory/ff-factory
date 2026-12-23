@@ -1,0 +1,344 @@
+/**
+ * 10-minute machine usage-stats history (w9691): shared schema, sanitization, and compact log-line formatter.
+ *
+ * Stored both locally on each machine (`<appDir>/logs/usage-history.jsonl`, readable by Low-integrity sandbox workers)
+ * and in the portal's data folder (`<dataDir>/usage-history/<machine>/usage-history.jsonl`) so orchestrators and
+ * workers can correlate machine load with GitHub Actions job timestamps.
+ */
+
+export const USAGE_HISTORY_FILE = 'usage-history.jsonl';
+export const USAGE_HISTORY_EVERY_MS = 10 * 60_000;
+export const USAGE_HISTORY_KEEP_DAYS = 14;
+/** 4 MB active file + up to 4 MB `.1` backup keeps ~14 days of 10-min samples (~2,016 rows) within a few MB per machine. */
+export const USAGE_HISTORY_MAX_BYTES = 4 * 1024 * 1024;
+export const USAGE_HISTORY_CMD_MAX = 120;
+export const USAGE_HISTORY_TOP_N = 5;
+
+export interface UsageDisk {
+  drive: string;
+  totalBytes?: number;
+  freeBytes?: number;
+  readBps?: number;
+  writeBps?: number;
+  busyPct?: number;
+}
+
+export interface UsageThermal {
+  zone: string;
+  tempC?: number;
+  passivePct?: number;
+  throttle?: number;
+  speedLimitPct?: number;
+}
+
+export interface UsageProc {
+  pid: number;
+  name: string;
+  cpuPct: number;
+  rssMiB: number;
+  cmd: string;
+}
+
+export interface UsageRunner {
+  name: string;
+  pid: number;
+  parked?: boolean;
+  jobId?: string;
+  jobName?: string;
+}
+
+export interface UsageGpu {
+  name: string;
+  utilPct: number;
+  memUsedMiB: number;
+  memTotalMiB: number;
+  unified?: boolean;
+}
+
+export interface UsageAgents {
+  active: number;
+  midTurn: number;
+  sessions?: string[];
+}
+
+export interface UsageUnity {
+  used: number;
+  limit: number;
+  interactive: number;
+  batch: number;
+  starting: number;
+  outside: number;
+  players: number;
+}
+
+export interface UsageSample {
+  at: string;
+  cpuPct: number;
+  loadAvg?: [number, number, number];
+  memTotalBytes: number;
+  memUsedBytes: number;
+  memFreeBytes: number;
+  memPressure?: 'normal' | 'warn' | 'critical';
+  commitUsedBytes?: number;
+  commitLimitBytes?: number;
+  gpu?: UsageGpu;
+  disks?: UsageDisk[];
+  thermal?: UsageThermal[];
+  topCpu?: UsageProc[];
+  topRam?: UsageProc[];
+  runners?: UsageRunner[];
+  agents?: UsageAgents;
+  unity?: UsageUnity;
+  /** Visible Windows Terminal windows (`CASCADIA_HOSTING_WINDOW_CLASS`, w9686). */
+  visibleTerminals?: number;
+  /** Visible classic Windows console windows (`ConsoleWindowClass`). */
+  visibleConsoles?: number;
+}
+
+const cleanStr = (v: unknown, max: number): string | undefined => {
+  if (typeof v !== 'string') return undefined;
+  const s = v.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim();
+  return s ? s.slice(0, max) : undefined;
+};
+
+const fin = (v: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): number | undefined => {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+  if (v < min || v > max) return undefined;
+  return v;
+};
+
+const int = (v: unknown, min = 0, max = 1_000_000_000): number | undefined => {
+  const n = fin(v, min, max);
+  return n !== undefined ? Math.round(n) : undefined;
+};
+
+const round1 = (n: number) => Math.round(n * 10) / 10;
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+function sanitizeDisk(raw: unknown): UsageDisk | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  const drive = cleanStr(o.drive, 64);
+  if (!drive) return undefined;
+  const totalBytes = fin(o.totalBytes, 0);
+  const freeBytes = fin(o.freeBytes, 0);
+  const readBps = fin(o.readBps, 0);
+  const writeBps = fin(o.writeBps, 0);
+  const busyPct = fin(o.busyPct, 0, 1000);
+  return {
+    drive,
+    ...(totalBytes !== undefined ? { totalBytes: Math.round(totalBytes) } : {}),
+    ...(freeBytes !== undefined ? { freeBytes: Math.round(freeBytes) } : {}),
+    ...(readBps !== undefined ? { readBps: Math.round(readBps) } : {}),
+    ...(writeBps !== undefined ? { writeBps: Math.round(writeBps) } : {}),
+    ...(busyPct !== undefined ? { busyPct: Math.min(100, round1(busyPct)) } : {}),
+  };
+}
+
+function sanitizeThermal(raw: unknown): UsageThermal | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  const zone = cleanStr(o.zone, 48);
+  if (!zone) return undefined;
+  const tempC = fin(o.tempC, -50, 200);
+  const passivePct = fin(o.passivePct, 0, 100);
+  const throttle = fin(o.throttle, 0);
+  const speedLimitPct = fin(o.speedLimitPct, 0, 100);
+  if (tempC === undefined && passivePct === undefined && throttle === undefined && speedLimitPct === undefined) return undefined;
+  return {
+    zone,
+    ...(tempC !== undefined ? { tempC: round1(tempC) } : {}),
+    ...(passivePct !== undefined ? { passivePct: round1(passivePct) } : {}),
+    ...(throttle !== undefined ? { throttle: Math.round(throttle) } : {}),
+    ...(speedLimitPct !== undefined ? { speedLimitPct: Math.round(speedLimitPct) } : {}),
+  };
+}
+
+function sanitizeProc(raw: unknown): UsageProc | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  const pid = int(o.pid, 0, 10_000_000);
+  const name = cleanStr(o.name, 48);
+  const cpuPct = fin(o.cpuPct, 0, 100_000);
+  const rssMiB = fin(o.rssMiB, 0, 10_000_000);
+  if (pid === undefined || !name || cpuPct === undefined || rssMiB === undefined) return undefined;
+  const cmd = cleanStr(o.cmd, USAGE_HISTORY_CMD_MAX) ?? name;
+  return { pid, name, cpuPct: round1(cpuPct), rssMiB: Math.round(rssMiB), cmd };
+}
+
+function sanitizeRunner(raw: unknown): UsageRunner | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  const name = cleanStr(o.name, 64);
+  const pid = int(o.pid, 1, 10_000_000);
+  if (!name || pid === undefined) return undefined;
+  const jobId = cleanStr(o.jobId, 64);
+  const jobName = cleanStr(o.jobName, 80);
+  return {
+    name,
+    pid,
+    ...(o.parked ? { parked: true } : {}),
+    ...(jobId ? { jobId } : {}),
+    ...(jobName ? { jobName } : {}),
+  };
+}
+
+/** Validate and bound a usage sample from a daemon or JSONL file; returns undefined on malformed input. */
+export function sanitizeUsageSample(raw: unknown): UsageSample | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.at !== 'string' || Number.isNaN(Date.parse(o.at))) return undefined;
+  const cpuPct = fin(o.cpuPct, 0, 100);
+  const memTotalBytes = fin(o.memTotalBytes, 0);
+  const memUsedBytes = fin(o.memUsedBytes, 0);
+  const memFreeBytes = fin(o.memFreeBytes, 0);
+  if (cpuPct === undefined || memTotalBytes === undefined || memUsedBytes === undefined || memFreeBytes === undefined) return undefined;
+
+  let loadAvg: [number, number, number] | undefined;
+  if (Array.isArray(o.loadAvg) && o.loadAvg.length === 3 && o.loadAvg.every((x) => typeof x === 'number' && Number.isFinite(x) && x >= 0 && x < 10_000)) {
+    loadAvg = [round2(o.loadAvg[0]), round2(o.loadAvg[1]), round2(o.loadAvg[2])];
+  }
+
+  const memPressure = o.memPressure === 'normal' || o.memPressure === 'warn' || o.memPressure === 'critical' ? o.memPressure : undefined;
+  const commitUsedBytes = fin(o.commitUsedBytes, 0);
+  const commitLimitBytes = fin(o.commitLimitBytes, 0);
+
+  let gpu: UsageGpu | undefined;
+  if (o.gpu && typeof o.gpu === 'object') {
+    const g = o.gpu as Record<string, unknown>;
+    const name = cleanStr(g.name, 64);
+    const utilPct = fin(g.utilPct, 0, 100);
+    const memUsedMiB = fin(g.memUsedMiB, 0, 10_000_000);
+    const memTotalMiB = fin(g.memTotalMiB, 0, 10_000_000);
+    if (name && utilPct !== undefined && memUsedMiB !== undefined && memTotalMiB !== undefined) {
+      gpu = { name, utilPct: Math.round(utilPct), memUsedMiB: Math.round(memUsedMiB), memTotalMiB: Math.round(memTotalMiB), ...(g.unified ? { unified: true } : {}) };
+    }
+  }
+
+  const disks = Array.isArray(o.disks) ? o.disks.map(sanitizeDisk).filter((x): x is UsageDisk => !!x).slice(0, 16) : undefined;
+  const thermal = Array.isArray(o.thermal) ? o.thermal.map(sanitizeThermal).filter((x): x is UsageThermal => !!x).slice(0, 12) : undefined;
+  const topCpu = Array.isArray(o.topCpu) ? o.topCpu.map(sanitizeProc).filter((x): x is UsageProc => !!x).slice(0, USAGE_HISTORY_TOP_N) : undefined;
+  const topRam = Array.isArray(o.topRam) ? o.topRam.map(sanitizeProc).filter((x): x is UsageProc => !!x).slice(0, USAGE_HISTORY_TOP_N) : undefined;
+  const runners = Array.isArray(o.runners) ? o.runners.map(sanitizeRunner).filter((x): x is UsageRunner => !!x).slice(0, 16) : undefined;
+
+  let agents: UsageAgents | undefined;
+  if (o.agents && typeof o.agents === 'object') {
+    const a = o.agents as Record<string, unknown>;
+    const active = int(a.active, 0, 10_000);
+    const midTurn = int(a.midTurn, 0, 10_000);
+    if (active !== undefined && midTurn !== undefined) {
+      const sessions = Array.isArray(a.sessions) ? a.sessions.map((s) => cleanStr(s, 48)).filter((x): x is string => !!x).slice(0, 24) : undefined;
+      agents = { active, midTurn, ...(sessions?.length ? { sessions } : {}) };
+    }
+  }
+
+  let unity: UsageUnity | undefined;
+  if (o.unity && typeof o.unity === 'object') {
+    const u = o.unity as Record<string, unknown>;
+    const used = int(u.used, 0, 1000);
+    const limit = int(u.limit, 0, 1000);
+    if (used !== undefined && limit !== undefined) {
+      unity = {
+        used,
+        limit,
+        interactive: int(u.interactive, 0, 1000) ?? 0,
+        batch: int(u.batch, 0, 1000) ?? 0,
+        starting: int(u.starting, 0, 1000) ?? 0,
+        outside: int(u.outside, 0, 1000) ?? 0,
+        players: int(u.players, 0, 1000) ?? 0,
+      };
+    }
+  }
+
+  const visibleTerminals = int(o.visibleTerminals, 0, 10_000);
+  const visibleConsoles = int(o.visibleConsoles, 0, 10_000);
+
+  return {
+    at: new Date(Date.parse(o.at)).toISOString(),
+    cpuPct: Math.round(cpuPct),
+    ...(loadAvg ? { loadAvg } : {}),
+    memTotalBytes: Math.round(memTotalBytes),
+    memUsedBytes: Math.round(memUsedBytes),
+    memFreeBytes: Math.round(memFreeBytes),
+    ...(memPressure ? { memPressure } : {}),
+    ...(commitUsedBytes !== undefined && commitLimitBytes !== undefined ? { commitUsedBytes: Math.round(commitUsedBytes), commitLimitBytes: Math.round(commitLimitBytes) } : {}),
+    ...(gpu ? { gpu } : {}),
+    ...(disks?.length ? { disks } : {}),
+    ...(thermal?.length ? { thermal } : {}),
+    ...(topCpu?.length ? { topCpu } : {}),
+    ...(topRam?.length ? { topRam } : {}),
+    ...(runners?.length ? { runners } : {}),
+    ...(agents ? { agents } : {}),
+    ...(unity ? { unity } : {}),
+    ...(visibleTerminals !== undefined ? { visibleTerminals } : {}),
+    ...(visibleConsoles !== undefined ? { visibleConsoles } : {}),
+  };
+}
+
+const fmtGiB = (b: number) => `${(b / 2 ** 30).toFixed(1)}G`;
+const fmtMiBs = (bps: number) => `${(bps / 2 ** 20).toFixed(1)}M/s`;
+
+/** Format one usage sample as a compact, readable single line for portal_logs and system_status. */
+export function formatUsageSampleLine(machine: string, s: UsageSample): string {
+  const parts: string[] = [
+    `CPU ${s.cpuPct}%${s.loadAvg ? ` (load ${s.loadAvg.join('/')})` : ''}`,
+    `RAM ${fmtGiB(s.memUsedBytes)}/${fmtGiB(s.memTotalBytes)} (${fmtGiB(s.memFreeBytes)} free${s.memPressure ? `, ${s.memPressure}` : ''})`,
+  ];
+  if (s.commitUsedBytes !== undefined && s.commitLimitBytes !== undefined) {
+    parts.push(`commit ${fmtGiB(s.commitUsedBytes)}/${fmtGiB(s.commitLimitBytes)}`);
+  }
+  if (s.gpu) {
+    parts.push(
+      s.gpu.unified
+        ? `GPU ${s.gpu.utilPct}% ${(s.gpu.memUsedMiB / 1024).toFixed(1)}G`
+        : `GPU ${s.gpu.utilPct}% ${s.gpu.memUsedMiB}/${s.gpu.memTotalMiB}MiB`,
+    );
+  }
+  if (s.disks?.length) {
+    const ds = s.disks.map((d) => {
+      const free = d.freeBytes !== undefined ? `${Math.round(d.freeBytes / 2 ** 30)}G free` : '';
+      const io =
+        d.readBps !== undefined || d.writeBps !== undefined || d.busyPct !== undefined
+          ? `${d.busyPct !== undefined ? `${Math.round(d.busyPct)}% ` : ''}r=${fmtMiBs(d.readBps ?? 0)} w=${fmtMiBs(d.writeBps ?? 0)}`
+          : '';
+      return `${d.drive}[${[free, io].filter(Boolean).join(', ')}]`;
+    });
+    parts.push(`disk ${ds.join(' ')}`);
+  }
+  if (s.thermal?.length) {
+    const th = s.thermal.map((t) => {
+      const bits: string[] = [];
+      if (t.tempC !== undefined) bits.push(`${t.tempC}C`);
+      if (t.passivePct !== undefined) bits.push(`passive=${t.passivePct}%`);
+      if (t.throttle !== undefined && t.throttle > 0) bits.push(`thr=${t.throttle}`);
+      if (t.speedLimitPct !== undefined && t.speedLimitPct < 100) bits.push(`limit=${t.speedLimitPct}%`);
+      return `${t.zone}:${bits.join(',') || 'ok'}`;
+    });
+    parts.push(`therm ${th.join(' ')}`);
+  }
+  if (s.visibleTerminals !== undefined || s.visibleConsoles !== undefined) {
+    parts.push(`terms wt=${s.visibleTerminals ?? 0}${s.visibleConsoles ? ` con=${s.visibleConsoles}` : ''}`);
+  }
+  if (s.agents) {
+    parts.push(`agents ${s.agents.midTurn}/${s.agents.active}`);
+  }
+  if (s.unity && (s.unity.used > 0 || s.unity.outside > 0 || s.unity.players > 0)) {
+    parts.push(`unity ${s.unity.used}/${s.unity.limit}${s.unity.players ? `+${s.unity.players}p` : ''}`);
+  }
+  if (s.runners?.length) {
+    const rs = s.runners.map((r) => {
+      const id = r.jobId ? `#${r.jobId}` : '';
+      const name = r.jobName ? `(${r.jobName})` : '';
+      const p = r.parked ? '[parked]' : '';
+      return `${r.name}${id}${name}${p}`;
+    });
+    parts.push(`ci ${rs.join(', ')}`);
+  }
+  if (s.topCpu?.length) {
+    parts.push(`topCpu[${s.topCpu.slice(0, 3).map((p) => `${p.name}(${p.pid}) ${p.cpuPct}%`).join(', ')}]`);
+  }
+  if (s.topRam?.length) {
+    parts.push(`topRam[${s.topRam.slice(0, 3).map((p) => `${p.name}(${p.pid}) ${p.rssMiB}M`).join(', ')}]`);
+  }
+  return `${s.at.replace(/\.\d{3}Z$/, 'Z')} ${machine}: ${parts.join('; ')}`;
+}

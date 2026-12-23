@@ -77,8 +77,13 @@ function rowWords(app: AppState, it: Card): { question: string; chips: string[];
     }
     case 'wait': {
       const { w, ask } = it.item;
-      // w6925: a question's own card of several shows its own question.
-      const one = it.part ? (w.needsYou?.asks?.length ? w.needsYou.asks : w.question?.asks)?.[it.part.index] : undefined;
+      // w6925 + w9238: always show the actual structured question when one exists (both multi-card parts and single-question cards),
+      // never a summary `what` or worker status line in its place.
+      const asks = w.needsYou && !w.needsYou.answered && w.needsYou.asks?.length ? w.needsYou.asks : w.question?.asks;
+      const openIdx = it.part
+        ? it.part.index
+        : asks?.findIndex((_, i) => !(w.needsYou?.answeredAsks ?? []).includes(i));
+      const one = openIdx !== undefined && openIdx >= 0 ? asks?.[openIdx] : undefined;
       const q = one ? splitMedia(one.question).text : w.needsYou && !w.needsYou.answered ? w.needsYou.question : w.question?.text ?? w.flag?.text ?? it.item.text;
       const chips = [ask === 'approve' ? 'Approve or decline' : '', it.part ? `Question ${it.part.index + 1} of ${it.part.of}` : '', it.holds ? 'A worker waits on this' : ''].filter(Boolean);
       return { question: ask === 'approve' ? `${w.title}` : q, chips, about: `${w.id} · ${clip(w.title, 60)}` };
@@ -161,11 +166,23 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
   }, [answered, cards, now]);
   const scroll = useKeepScroll(page ? 'waiting-page' : 'waiting-panel');
   const root = useRef<HTMLDivElement | null>(null);
-  // A row clicked elsewhere (the sidebar's Needs you) brings its card into view.
+  // A row clicked elsewhere (the sidebar's Needs you, a notice's Answer) brings its card into view, and marks it: a card
+  // already open and in view showed nothing for the press (w9956, a fresh critic).
+  const asks = useStore((s) => s.waitOpenN);
   useEffect(() => {
     if (!wanted) return;
-    root.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(wanted)}"]`)?.scrollIntoView({ block: 'nearest' });
-  }, [wanted]);
+    const el = root.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(wanted)}"]`);
+    if (!el) return;
+    // On the phone's page, at the top: "nearest" left it half under the fold (a critic).
+    el.scrollIntoView({ block: page ? 'start' : 'nearest' });
+    // The ring on the card itself, so it follows the card's rounded corners (a critic: square on a round card).
+    const card = (el.firstElementChild as HTMLElement | null) ?? el;
+    card.classList.remove('flash');
+    void card.offsetWidth;
+    card.classList.add('flash');
+    const t = setTimeout(() => card.classList.remove('flash'), 1600);
+    return () => clearTimeout(t);
+  }, [wanted, asks, page]);
   const byId = new Map(app.sessions.map((s) => [s.id, s]));
   const total = list.items.length;
   return (

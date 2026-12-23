@@ -1,14 +1,15 @@
+import { execFileOffThread } from './spawnThread.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { gitExecFile, gitSpawn } from './safeGit.ts';
+import { gitExecFile } from './safeGit.ts';
 import type { CleanupPolicy } from './config.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from '../shared/types.ts';
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
-import { LIBRARY_CACHES, staleCacheEntries } from './cacheTrim.ts';
-import { renameAway } from './renameAway.ts';
+import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
+import { removeTree, renameAway } from './renameAway.ts';
+import { lockVerdict } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink } from './fsLink.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
@@ -50,6 +51,8 @@ export interface CleanupEnv {
   sandboxRoots?: string[];
   /** Folders of sandboxes whose Unity Library caches (BuildCache, BurstCache) are capped and aged out (w898). */
   cacheRoots?: string[];
+  /** What a low pass does with those sandboxes' superseded scene archives (staleOutput.ts sceneArchives, w10378); absent: warn. */
+  sceneArchives?: 'off' | 'warn' | 'on';
   /** The game's data roots a worker install gives its editors and players (FF_GAME_DATA_DIR, w5306): their playtest sessions age out. */
   gameDataRoots?: string[];
 }
@@ -97,6 +100,15 @@ export interface CleanupRule {
   overBytesTogether?: boolean;
   /** `dir` is a Unity project's Library: what of its caches nothing current uses goes, entry by entry (cacheTrim.ts staleCacheEntries). */
   staleCacheEntries?: boolean;
+  /**
+   * `dir` is a Unity project's Library: its Burst JIT libraries nobody loaded for JIT_IDLE_DAYS go (cacheTrim.ts idleJitEntries,
+   * w9081), as one item for the JIT folder with the idle files as its members (one log line, with the bytes freed).
+   */
+  idleJitEntries?: boolean;
+  /** `dir` is a Unity project's Library: packed scene archives its last player build does not name go (cacheTrim.ts supersededArchives, w10378). */
+  supersededArchives?: boolean;
+  /** Warn-first: what the rule picks is measured and logged as planned, never removed. */
+  warnOnly?: boolean;
   /** Of all the folders `dir` expands to, only the one whose project was opened longest ago (staleUnityLibraries' measure). */
   idlestOnly?: boolean;
 }
@@ -111,6 +123,8 @@ export interface CleanupGuard {
    * since the worker comes back to them (a wait for CI, a person, a pause).
    */
   resumable?: string[];
+  /** The portal has not yet said which stopped workers a request waits for (w10337): any slot's holder counts as one of them. */
+  waitersUnknown?: boolean;
 }
 
 export interface CleanupItem {
@@ -129,13 +143,22 @@ export interface CleanupItem {
    * one item and one log line for thousands of files, each removed on its own, and one in use skipped alone.
    */
   members?: string[];
+  /** Set only for the look after the rename of a released ffu slot's target (w10337) or a nested one (w10356): the name it has until it is deleted or put back. */
+  movedTo?: string;
+  /** Those of `members` that are asked about again, each by itself, right before their rename (w10356: a busy slot's nested targets). */
+  recheck?: string[];
   /** An ffu-runner-work item: its runner's folder, so a job started since the plan is found again right before the rename (w5502). */
   runner?: string;
   /**
    * An ffu slot target taken in a pass's first step (w6044): the slot's holder and take time when it was planned, so a worker
    * that took the slot since, or a cargo build started in it, keeps it right before the rename (ffuSlotBusyNow).
    */
-  ffuSlot?: { id: string; mark: string };
+  /** `strict` (w10337): judged by the last step's stricter rules (InstallLeftoverInput.floor). */
+  ffuSlot?: { id: string; mark: string; strict?: true };
+  /** Of a warn-first rule (w10378): said as planned, never removed. */
+  warnOnly?: boolean;
+  /** A superseded scene archive's write time: they go last, oldest first, whichever sandbox they are in. */
+  archiveAt?: number;
 }
 
 export interface CleanupRun {
@@ -341,6 +364,12 @@ export function cleanupRules(env: CleanupEnv, policy: CleanupPolicy): CleanupRul
   for (const r of env.cacheRoots ?? []) {
     const common = { dir: j(r, '*', 'Library'), insideKept: true, unityIdle: true, olderThanHours: H };
     rules.push({ ...common, id: 'sandbox-lib-cache-stale', staleCacheEntries: true, what: "a sandbox's Unity cache entry nothing current uses" });
+    // w9081: the editor's Burst JIT libraries (BurstCache/JIT) nobody loaded for 14 days. Before this only `ff-leftovers` took
+    // them; biscuit's slot1 kept 20.7 GB of 14-28-day-idle Linux .so files through every hourly and low pass (2026-12-12).
+    rules.push({ ...common, id: 'sandbox-lib-jit-idle', idleJitEntries: true, what: "a sandbox's Burst JIT libraries nobody loaded for days" });
+    // w10378: scene archives of earlier player builds (120-165 MB each; biscuit's slot1 held 19.1 GB). Only while space is low.
+    const archives = env.sceneArchives ?? 'warn';
+    if (archives !== 'off') rules.push({ ...common, id: 'sandbox-lib-scene-archives', supersededArchives: true, when: 'low', ...(archives === 'warn' ? { warnOnly: true } : {}), what: "a sandbox's scene archive of an earlier player build" });
     rules.push({ ...common, id: 'sandbox-lib-cache-last-resort', names: [...LIBRARY_CACHES], when: 'critical', idlestOnly: true, what: "the Unity build caches of the sandbox opened longest ago (the disk is critically low; rebuilt on demand)" });
   }
   rules.push({ id: 'worker-archives', dir: j(env.home, 'ff-worker'), names: ['*.tar', '*.tgz', '*.tar.gz', '*.zip', '*.bundle'], olderThanHours: policy.buildsOlderThanDays * D, what: 'a build or bundle archive' });
@@ -443,29 +472,86 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): 
  * that cannot read the clone counts as no work either (a dozen red/green checkout copies on LothDesktop were kept forever
  * as "its git state could not be read"); only a count git gives keeps it.
  */
+/**
+ * w9544: synthetic unit-test git fixture repos left inside a closed worker's `ffa-<session>` temp folder (e.g. `w2255-XXXXXX`,
+ * `w6998-XXXXXX/clone`, `ff-w3764-XXXXXX/src`, `ff-finished-XXXXXX`, `ffsb-link-XXXXXX`). When a test run is killed before
+ * `process.on('exit')`, these 0-MB fixture repos sit in `tmp/ffa-*` forever because `unpushedWorkWhy` sees their 1 local commit
+ * on no remote — and on Windows running `git.exe` on hundreds of them stretches every clean-up pass past deploy restarts.
+ * Returns true ONLY when:
+ * 1) `dir` is strictly inside an `ffa-<session>` temp folder;
+ * 2) `.git/config` exists as a regular file and every `[remote "..."]` URL (if any) stays inside that same `ffa-<session>` folder
+ *    (so any real clone of GitHub or a repo outside `ffa-*` is NEVER matched); AND
+ * 3) `.git/config` explicitly sets `email = test@example.com` (test fixture marker), OR a path segment between `ffa-<session>`
+ *    and `dir` matches a known unit-test `mkdtempSync` prefix (`w2255-`, `w6998-`, `ff-w3764-`, `ff-finished-`, `ffsb-link-`,
+ *    `ffsb-gpu-hang-`, `fff-repo-heal-`, `ffw-seed-`, `ff-w8726-`, `ff-w6038-`, `ff-w5616-`, `prepush-sc-`) with its 6-char suffix.
+ */
+const TEST_FIXTURE_DIR = /^(?:w2255|w6998|ff-w3764|ff-finished|ffsb-link|ffsb-gpu-hang|fff-repo-heal|ffw-seed|ff-w8726|ff-w6038|ff-w5616|prepush-sc)-[A-Za-z0-9]{6}$/;
+
+export function isTestFixtureRepo(dir: string): boolean {
+  const n = norm(dir);
+  const m = /(.*\/ffa-[\w-]{1,40})\/(.+)$/.exec(n);
+  if (!m) return false;
+  const sessionRoot = m[1]!;
+  const relSegments = m[2]!.split('/');
+  const cfgPath = path.join(dir, '.git', 'config');
+  let cfg: string;
+  try {
+    if (!fs.statSync(cfgPath).isFile()) return false;
+    cfg = fs.readFileSync(cfgPath, 'utf8');
+  } catch {
+    return false;
+  }
+  // Check every remote URL: if ANY remote points outside this ffa-<session> folder (e.g. github.com or another repo), NOT a fixture.
+  let inRemote = false;
+  for (const raw of cfg.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('[')) {
+      inRemote = /^\[remote\s+"[^"]+"\]/i.test(line);
+      continue;
+    }
+    if (inRemote) {
+      const um = /^url\s*=\s*(.+)$/i.exec(line);
+      if (um) {
+        const rawUrl = um[1]!.trim();
+        // Any network scheme (https://, http://, ssh://, git://, etc.) or SCP syntax (git@host:...) is NEVER a local fixture.
+        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawUrl) && !/^file:\/\//i.test(rawUrl)) return false;
+        if (/^[^\\/]+@[^\\/]+:/i.test(rawUrl)) return false;
+        const localPath = /^file:\/\//i.test(rawUrl) ? rawUrl.replace(/^file:\/\//i, '') : path.resolve(dir, rawUrl);
+        if (!norm(localPath).startsWith(sessionRoot + '/')) return false;
+      }
+    }
+  }
+  if (/^\s*email\s*=\s*test@example\.com\s*$/im.test(cfg)) return true;
+  return relSegments.some((seg) => TEST_FIXTURE_DIR.test(seg));
+}
+
 export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): Promise<string | undefined> {
+  if (depth === 0 && isTestFixtureRepo(dir)) return undefined;
   const git = (...a: string[]) =>
     new Promise<string>((resolve, reject) =>
       gitExecFile(['--no-optional-locks', '-C', dir, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
     );
   const n = (k: number, one: string, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
   const work: string[] = [];
-  try {
-    let ahead = Number(await git('rev-list', '--count', 'HEAD', '--not', '--remotes'));
-    if (ahead > 0) ahead = await aheadOfRemotesNow(dir, ahead, git, timeoutMs);
-    if (ahead > 0) work.push(n(ahead, 'commit', 'commits') + ' on no remote');
-  } catch {
-    // no HEAD, or not readable: nothing git can show
-  }
+  let stashWhy: string | undefined;
   try {
     const [gitDir, common] = (await git('rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).split('\n');
     if (gitDir === common) {
       const stashes = await git('stash', 'list');
-      if (stashes) work.push(n(stashes.split('\n').length, 'stash', 'stashes'));
+      if (stashes) stashWhy = n(stashes.split('\n').length, 'stash', 'stashes');
     }
   } catch {
     // as above
   }
+  try {
+    let ahead = Number(await git('rev-list', '--count', 'HEAD', '--not', '--remotes'));
+    if (ahead > 0) ahead = await aheadOfRemotesNow(dir, ahead, git, timeoutMs);
+    if (ahead > 0 && !stashWhy && (await unpushedBranchesMergedOrThrowaway(dir, git, timeoutMs))) ahead = 0;
+    if (ahead > 0) work.push(n(ahead, 'commit', 'commits') + ' on no remote');
+  } catch {
+    // no HEAD, or not readable: nothing git can show
+  }
+  if (stashWhy) work.push(stashWhy);
   try {
     work.push(...(await submoduleWorkWhy(dir, unpushedWorkWhy, timeoutMs, depth, true)));
   } catch {
@@ -638,20 +724,224 @@ async function realChanges(dir: string, lines: string[], timeoutMs: number): Pro
   }
 }
 
-/** Runs git in `dir` with `input` on stdin (rev lists too long for a command line). */
+/** Runs git in `dir` with `input` on stdin (rev lists too long for a command line), off the event loop (w9564). */
 function gitWithInput(dir: string, args: string[], input: string, timeoutMs: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const p = gitSpawn(['--no-optional-locks', '-C', dir, ...args], { windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
-    const timer = setTimeout(() => p.kill(), timeoutMs);
-    let out = '';
-    let err = '';
-    p.stdout.on('data', (d) => (out += d));
-    p.stderr.on('data', (d) => (err += d));
-    p.on('error', (e) => (clearTimeout(timer), reject(e)));
-    p.on('close', (code) => (clearTimeout(timer), code === 0 ? resolve(out.trim()) : reject(new Error(err.trim() || `git ${args[0]} exited ${code}`))));
-    p.stdin.on('error', () => {});
-    p.stdin.end(input);
-  });
+  return new Promise((resolve, reject) =>
+    gitExecFile(
+      ['--no-optional-locks', '-C', dir, ...args],
+      { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, input },
+      (e, out, err) => (e ? reject(new Error(err.trim() || e.message || `git ${args[0]} failed`)) : resolve(String(out).trim())),
+    ),
+  );
+}
+
+/** w9564: how long a cached "has work" verdict for an unchanged repo stands before re-checking remotes. */
+export const REPO_VERDICT_TTL_MS = 6 * 3_600_000;
+/** w9564: how long a `.ffclean-*` leftover that failed with ENOTEMPTY is skipped while unchanged. */
+export const FAILED_LEFTOVER_TTL_MS = 24 * 3_600_000;
+
+/**
+ * w9564: a fast filesystem stamp for a git repo (HEAD + ref target + key .git and dir mtimes), with zero git spawns.
+ * Returns undefined if `dir` does not look like a git repo/worktree.
+ */
+export async function repoStamp(dir: string): Promise<string | undefined> {
+  const dotGit = path.join(dir, '.git');
+  const dotSt = await fs.promises.lstat(dotGit).catch(() => undefined);
+  if (!dotSt) return undefined;
+  let gitDir = dotGit;
+  if (dotSt.isFile()) {
+    const raw = await fs.promises.readFile(dotGit, 'utf8').catch(() => '');
+    const m = /^gitdir:\s*(.+?)\s*$/m.exec(raw);
+    if (!m) return undefined;
+    gitDir = path.resolve(dir, m[1]!);
+  } else if (!dotSt.isDirectory()) return undefined;
+  const headPath = path.join(gitDir, 'HEAD');
+  const head = (await fs.promises.readFile(headPath, 'utf8').catch(() => '')).trim();
+  if (!head) return undefined;
+  let refPath = '';
+  let refVal = '';
+  if (head.startsWith('ref:')) {
+    const rel = head.slice(4).trim();
+    refPath = path.join(gitDir, rel);
+    refVal = (await fs.promises.readFile(refPath, 'utf8').catch(() => '')).trim();
+  }
+  const mtime = async (p: string) => {
+    if (!p) return '0';
+    const st = await fs.promises.lstat(p).catch(() => undefined);
+    return st ? String(Math.trunc(st.mtimeMs)) : '0';
+  };
+  const mtimes = await Promise.all([
+    mtime(dir),
+    mtime(gitDir),
+    mtime(headPath),
+    mtime(refPath),
+    mtime(path.join(gitDir, 'packed-refs')),
+    mtime(path.join(gitDir, 'index')),
+    mtime(path.join(gitDir, 'refs', 'stash')),
+    mtime(path.join(gitDir, 'logs', 'refs', 'stash')),
+    mtime(path.join(gitDir, 'modules')),
+  ]);
+  return `${head}|${refVal}|${mtimes.join(',')}`;
+}
+
+/**
+ * w9564: remembers "has work" verdicts for unchanged repos across clean-up passes so ~150 static tmp repos are not
+ * re-checked with git on every pass. Only non-undefined (kept) verdicts are cached, so a repo that gains work is never
+ * deleted by a stale entry, and a TTL ensures commits pushed remotely are still noticed.
+ */
+export class RepoVerdictCache {
+  private entries = new Map<string, { stamp: string; why: string; at: number }>();
+  private loaded = false;
+  private dirty = false;
+  private dirtyCount = 0;
+  private readonly file?: string;
+  private readonly ttlMs: number;
+
+  constructor(file?: string, ttlMs = REPO_VERDICT_TTL_MS) {
+    this.file = file;
+    this.ttlMs = ttlMs;
+  }
+
+  private load(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    if (!this.file) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { stamp?: unknown; why?: unknown; at?: unknown }>;
+      if (!raw || typeof raw !== 'object') return;
+      for (const [k, v] of Object.entries(raw)) {
+        if (v && typeof v.stamp === 'string' && typeof v.why === 'string' && typeof v.at === 'number') {
+          this.entries.set(k, { stamp: v.stamp, why: v.why, at: v.at });
+        }
+      }
+    } catch {
+      // missing or unreadable: start fresh
+    }
+  }
+
+  async check(kind: 'local' | 'unpushed', dir: string, compute: () => Promise<string | undefined>, now = Date.now()): Promise<string | undefined> {
+    this.load();
+    const rawStamp = await repoStamp(dir);
+    // w9684: v2 stamp invalidates pre-w9684 cached KEEP verdicts so squash-merged/throwaway clones re-check on update.
+    const stamp = rawStamp ? `v2:${rawStamp}` : undefined;
+    const key = `${kind}:${norm(dir)}`;
+    if (stamp) {
+      const hit = this.entries.get(key);
+      if (hit && hit.stamp === stamp && now >= hit.at && now - hit.at < this.ttlMs) return hit.why;
+    }
+    const why = await compute();
+    if (why !== undefined && stamp) {
+      this.entries.set(key, { stamp, why, at: now });
+      this.dirty = true;
+      this.dirtyCount++;
+    } else if (this.entries.delete(key)) {
+      this.dirty = true;
+      this.dirtyCount++;
+    }
+    if (this.dirtyCount >= 50) this.save(now);
+    return why;
+  }
+
+  save(now = Date.now()): void {
+    if (!this.file || !this.dirty) return;
+    for (const [k, v] of this.entries) if (now - v.at >= this.ttlMs) this.entries.delete(k);
+    try {
+      fs.mkdirSync(path.dirname(this.file), { recursive: true });
+      const tmp = `${this.file}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.entries)));
+      fs.renameSync(tmp, this.file);
+      this.dirty = false;
+      this.dirtyCount = 0;
+    } catch {
+      // never fail a pass on cache write
+    }
+  }
+
+  get size(): number {
+    this.load();
+    return this.entries.size;
+  }
+}
+
+/**
+ * w9564: skips `.ffclean-*` leftover folders that failed removal with ENOTEMPTY while their mtime is unchanged (up to
+ * FAILED_LEFTOVER_TTL_MS), so a pass does not burn minutes retrying hundreds of stuck leftovers every hour.
+ */
+export class FailedLeftoverCache {
+  private entries = new Map<string, { mtimeMs: number; at: number }>();
+  private loaded = false;
+  private dirty = false;
+  private dirtyCount = 0;
+  private readonly file?: string;
+  private readonly ttlMs: number;
+
+  constructor(file?: string, ttlMs = FAILED_LEFTOVER_TTL_MS) {
+    this.file = file;
+    this.ttlMs = ttlMs;
+  }
+
+  private load(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    if (!this.file) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { mtimeMs?: unknown; at?: unknown }>;
+      if (!raw || typeof raw !== 'object') return;
+      for (const [k, v] of Object.entries(raw)) {
+        if (v && typeof v.mtimeMs === 'number' && typeof v.at === 'number') this.entries.set(k, { mtimeMs: v.mtimeMs, at: v.at });
+      }
+    } catch {
+      // missing or unreadable: start fresh
+    }
+  }
+
+  async shouldSkip(p: string, now = Date.now()): Promise<boolean> {
+    this.load();
+    const key = norm(p);
+    const hit = this.entries.get(key);
+    if (!hit) return false;
+    if (now < hit.at || now - hit.at >= this.ttlMs) {
+      this.entries.delete(key);
+      this.dirty = true;
+      return false;
+    }
+    const st = await fs.promises.lstat(p).catch(() => undefined);
+    if (!st) {
+      this.entries.delete(key);
+      this.dirty = true;
+      return false;
+    }
+    return Math.trunc(st.mtimeMs) === hit.mtimeMs;
+  }
+
+  async noteFailure(p: string, code: string | undefined, now = Date.now()): Promise<void> {
+    if (code !== 'ENOTEMPTY') return;
+    this.load();
+    const st = await fs.promises.lstat(p).catch(() => undefined);
+    if (!st) return;
+    this.entries.set(norm(p), { mtimeMs: Math.trunc(st.mtimeMs), at: now });
+    this.dirty = true;
+  }
+
+  save(now = Date.now()): void {
+    if (!this.file || !this.dirty) return;
+    for (const [k, v] of this.entries) if (now - v.at >= this.ttlMs) this.entries.delete(k);
+    try {
+      fs.mkdirSync(path.dirname(this.file), { recursive: true });
+      const tmp = `${this.file}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.entries)));
+      fs.renameSync(tmp, this.file);
+      this.dirty = false;
+      this.dirtyCount = 0;
+    } catch {
+      // never fail a pass on cache write
+    }
+  }
+
+  get size(): number {
+    this.load();
+    return this.entries.size;
+  }
 }
 
 /** A remote URL as a local folder, or undefined for a network URL (https, ssh, git@host:path). */
@@ -736,7 +1026,8 @@ export type GithubContains = (slug: string, sha: string, timeoutMs: number) => P
 
 const gh = (args: string[], timeoutMs: number) =>
   new Promise<string>((resolve, reject) =>
-    execFile('gh', args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' } }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
+    // w10397: started off the loop: this start held LothDesktop's daemon 31.1 s (2026-12-23 07:05Z)
+    execFileOffThread('gh', args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' } }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
   );
 
 const defaultBranches = new Map<string, string>();
@@ -765,6 +1056,148 @@ let githubContains: GithubContains = ghContains;
 /** Tests swap GitHub's answer; undefined puts gh back. */
 export function setGithubContains(f: GithubContains | undefined): void {
   githubContains = f ?? ghContains;
+}
+
+/**
+ * w9684: recognised throwaway proof branch names (e.g. `w7343-proof-m3-165740`, `proof-m3-165736`,
+ * `proof/w7343-m3`, `throwaway/smoke-test`, `w7343-throwaway-proof`). Kept narrow so real feature branches
+ * like `w1234-proof-of-concept` or `fix-proof-ui` are never matched.
+ */
+const THROWAWAY_PROOF_BRANCH = /^(?:(?:w\d+-)?proof-[a-z0-9-]+-\d{6,}|(?:proof|throwaway)\/.+|(?:w\d+-)?throwaway-proof(?:-[a-z0-9-]+)?)$/i;
+
+export function isThrowawayProofBranch(branch: string): boolean {
+  return THROWAWAY_PROOF_BRANCH.test(branch.trim());
+}
+
+const PROTECTED_PR_BRANCH = /^(?:main|master|develop|release)$/i;
+
+/**
+ * w9684: whether GitHub's `slug` has a merged pull request whose head branch is `branch`: true, false, or undefined
+ * when unknown (gh missing or logged out, API error, timeout). Refuses default/protected branch names so unpushed
+ * commits on main/master are never excused by branch name.
+ */
+export type GithubMergedPr = (slug: string, branch: string, timeoutMs: number) => Promise<boolean | undefined>;
+
+const mergedPrBranches = new Set<string>();
+
+const ghMergedPr: GithubMergedPr = async (slug, branch, timeoutMs) => {
+  if (!branch || PROTECTED_PR_BRANCH.test(branch) || branch === defaultBranches.get(slug)) return false;
+  const key = `${slug} ${branch}`;
+  if (mergedPrBranches.has(key)) return true;
+  try {
+    const out = await gh(['pr', 'list', '--repo', slug, '--state', 'merged', '--head', branch, '--limit', '5', '--json', 'number,headRefName'], timeoutMs);
+    const list = JSON.parse(out) as unknown;
+    if (!Array.isArray(list)) return undefined;
+    const yes = list.some((pr) => pr && typeof pr === 'object' && (pr as { headRefName?: unknown }).headRefName === branch);
+    if (yes) mergedPrBranches.add(key);
+    return yes;
+  } catch {
+    return undefined;
+  }
+};
+
+let githubMergedPr: GithubMergedPr = ghMergedPr;
+/** Tests swap GitHub's merged-PR answer; undefined puts gh back. */
+export function setGithubMergedPr(f: GithubMergedPr | undefined): void {
+  githubMergedPr = f ?? ghMergedPr;
+}
+
+/**
+ * w9684: whether commit `sha` exists in GitHub repo `slug` (e.g. a pre-squash commit from a merged PR or a grafted
+ * shallow clone whose tip is on GitHub): true, false, or undefined when unknown (gh missing or logged out, API error,
+ * timeout).
+ */
+export type GithubCommitExists = (slug: string, sha: string, timeoutMs: number) => Promise<boolean | undefined>;
+
+const existingCommits = new Set<string>();
+
+const ghCommitExists: GithubCommitExists = async (slug, sha, timeoutMs) => {
+  if (!/^[0-9a-f]{40,64}$/i.test(sha)) return false;
+  const key = `${slug} ${sha.toLowerCase()}`;
+  if (existingCommits.has(key)) return true;
+  try {
+    const out = await gh(['api', `repos/${slug}/commits/${sha}`, '--jq', '.sha'], timeoutMs);
+    const yes = out.trim().toLowerCase() === sha.toLowerCase();
+    if (yes) existingCommits.add(key);
+    return yes;
+  } catch {
+    return undefined;
+  }
+};
+
+let githubCommitExists: GithubCommitExists = ghCommitExists;
+/** Tests swap GitHub's commit-exists answer; undefined puts gh back. */
+export function setGithubCommitExists(f: GithubCommitExists | undefined): void {
+  githubCommitExists = f ?? ghCommitExists;
+}
+
+/**
+ * w9684: for a closed-request clone with no stash and no uncommitted changes, returns true when EVERY local branch
+ * with unpushed commits (and detached HEAD, if detached) is verified safe to delete:
+ *   (a) has a merged PR on GitHub for that branch name (`gh pr list --state merged --head <branch>`),
+ *   (b) has its tip SHA reachable on GitHub (the commit exists in the repo, or a remote contains it), or
+ *   (c) is a recognised throwaway proof branch.
+ * Conservative: dirty working tree, any git/gh error, unknown branch, or non-verifiable tip returns false (KEEP).
+ * Works cleanly on grafted shallow clones because each branch tip is checked by name/SHA without requiring ancestry.
+ */
+async function unpushedBranchesMergedOrThrowaway(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<boolean> {
+  try {
+    const status = await git('status', '--porcelain');
+    if (status) {
+      const changes = await realChanges(dir, status.split(/\r?\n/).filter(Boolean), Math.max(timeoutMs, 60_000));
+      if (changes > 0) return false;
+    }
+    const urls = [
+      ...new Set(
+        (await git('config', '--get-regexp', '^remote\\..*\\.url$').catch(() => ''))
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^\S+\s+/, '').trim())
+          .filter(Boolean),
+      ),
+    ];
+    const slugs = [...new Set(urls.map(githubSlug).filter((s): s is string => Boolean(s)))];
+
+    const tipVerified = async (branch: string | undefined, sha: string): Promise<boolean> => {
+      if (branch && isThrowawayProofBranch(branch)) return true;
+      for (const slug of slugs) {
+        if (branch && !PROTECTED_PR_BRANCH.test(branch) && (await githubMergedPr(slug, branch, timeoutMs)) === true) return true;
+        if ((await githubCommitExists(slug, sha, timeoutMs)) === true) return true;
+      }
+      for (const url of urls) {
+        if (await remoteContains(url, dir, sha, timeoutMs)) return true;
+      }
+      return false;
+    };
+
+    const branchLines = (await git('for-each-ref', '--format=%(refname:short) %(objectname)', 'refs/heads'))
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    let checkedAny = false;
+    for (const line of branchLines) {
+      const sp = line.lastIndexOf(' ');
+      if (sp <= 0) return false;
+      const branch = line.slice(0, sp);
+      const sha = line.slice(sp + 1);
+      const count = Number(await git('rev-list', '--count', `refs/heads/${branch}`, '--not', '--remotes'));
+      if (!Number.isFinite(count)) return false;
+      if (count === 0) continue;
+      checkedAny = true;
+      if (!(await tipVerified(branch, sha))) return false;
+    }
+
+    const symHead = await git('symbolic-ref', '-q', 'HEAD').catch(() => '');
+    if (!symHead) {
+      const headSha = await git('rev-parse', 'HEAD');
+      checkedAny = true;
+      if (!(await tipVerified(undefined, headSha))) return false;
+    }
+
+    return checkedAny;
+  } catch {
+    return false;
+  }
 }
 
 /** Whether the remote at `url` holds `sha` now: a ref of a local remote contains it, or a GitHub remote's default branch does. */
@@ -895,7 +1328,7 @@ export interface Freeable {
  * is inside what is deleted; links are matched by device and inode (bigint: NTFS file ids pass 2^53), which Node reads on
  * Windows, macOS and Linux. A file whose inode is unknown (0) and has more than one link counts as not freed.
  */
-export async function freeableBytes(roots: string[], o: { inTotal?: boolean[]; budget?: number } = {}): Promise<{ each: Freeable[]; together: Freeable }> {
+export async function freeableBytes(roots: string[], o: { inTotal?: boolean[]; budget?: number; onRoot?: (root: string) => void } = {}): Promise<{ each: Freeable[]; together: Freeable }> {
   const budget = o.budget ?? 2_000_000;
   const links = new Map<string, { size: number; nlink: number; per: number[] }>();
   const each: Freeable[] = roots.map(() => ({ bytes: 0, freed: 0 }));
@@ -904,6 +1337,7 @@ export async function freeableBytes(roots: string[], o: { inTotal?: boolean[]; b
   const nested = roots.map((r, i) => !counted[i] || roots.some((x, j) => j !== i && counted[j] && within(r, x) && (norm(r) !== norm(x) || j < i)));
   const together: Freeable = { bytes: 0, freed: 0 };
   for (let i = 0; i < roots.length; i++) {
+    o.onRoot?.(roots[i]!);
     const stack = [roots[i]!];
     let seen = 0;
     while (stack.length && seen++ < budget) {
@@ -1089,6 +1523,15 @@ export async function planCleanup(opts: {
   now?: number;
   /** Unity projects under `roots` whose Library goes once the project was not opened for `deleteDays`. */
   libraries?: { roots: string[]; deleteDays: number };
+  /** w9564: remember kept repo verdicts across passes while HEAD and mtime are unchanged. */
+  repoCache?: RepoVerdictCache;
+  /** w9564: skip `.ffclean-*` folders that failed with ENOTEMPTY while unchanged. */
+  failedLeftovers?: FailedLeftoverCache;
+  /**
+   * w10337: judge a Unity project's lock by the running processes' command lines too, for its stale cache entries (never for
+   * the last-resort rule that takes the caches whole). `on` acts on a stale lock, `warn` says so and leaves it as before.
+   */
+  staleLock?: { mode: 'warn' | 'on'; cmds: () => Promise<string[] | undefined>; log: (line: string) => void };
 }): Promise<CleanupItem[]> {
   const now = opts.now ?? Date.now();
   const items = new Map<string, CleanupItem>();
@@ -1108,12 +1551,39 @@ export async function planCleanup(opts: {
       continue;
     }
     // An editor or a batchmode build has the project open while Temp/UnityLockfile exists: its caches are not ours.
-    if (rule.unityIdle && fs.existsSync(path.join(path.dirname(rule.dir), 'Temp', 'UnityLockfile'))) continue;
-    if (rule.staleCacheEntries) {
+    if (rule.unityIdle && fs.existsSync(path.join(path.dirname(rule.dir), 'Temp', 'UnityLockfile'))) {
+      if (!opts.staleLock || !(rule.staleCacheEntries || rule.idleJitEntries)) continue;
+      const v = await lockVerdict(path.dirname(rule.dir), await opts.staleLock.cmds().catch(() => undefined), now);
+      if (v && !v.stale) continue;
+      if (v && opts.staleLock.mode === 'warn') {
+        opts.staleLock.log(`clean-up: ${path.dirname(rule.dir)}'s Unity lock looks stale (${v.why}); its stale caches stay under "warn" (w10337)`);
+        continue;
+      }
+    }
+    if (rule.supersededArchives) {
+      const archives = path.join(rule.dir, SCENE_ARCHIVES);
+      if (await anyTouchedSince([...LIBRARY_CACHES.map((c) => path.join(rule.dir, c)), archives], now - rule.olderThanHours * 3_600_000)) continue;
+      for (const e of await supersededArchives(path.dirname(rule.dir))) {
+        if (!items.has(e.path) && !neverDelete(e.path, guard)) items.set(e.path, { path: e.path, rule: rule.id, why: `${rule.what}: ${e.why}`, base: dir, archiveAt: e.at, ...(rule.warnOnly ? { warnOnly: true } : {}) });
+      }
+      continue;
+    }
+    if (rule.staleCacheEntries || rule.idleJitEntries) {
       // Not while a build or an editor wrote its caches in the last olderThanHours (one between two of its passes).
       if (await anyTouchedSince(LIBRARY_CACHES.map((c) => path.join(rule.dir, c)), now - rule.olderThanHours * 3_600_000)) continue;
-      for (const e of (await staleCacheEntries(path.dirname(rule.dir))).stale) {
-        if (!items.has(e.path) && !neverDelete(e.path, guard)) items.set(e.path, { path: e.path, rule: rule.id, why: `${rule.what}: ${e.why}`, base: dir });
+      if (rule.staleCacheEntries) {
+        for (const e of (await staleCacheEntries(path.dirname(rule.dir))).stale) {
+          if (!items.has(e.path) && !neverDelete(e.path, guard)) items.set(e.path, { path: e.path, rule: rule.id, why: `${rule.what}: ${e.why}`, base: dir });
+        }
+      }
+      if (rule.idleJitEntries) {
+        const jit = path.join(rule.dir, 'BurstCache', 'JIT');
+        const idle = (await idleJitEntries(path.dirname(rule.dir), JIT_IDLE_DAYS, now)).filter((e) => !items.has(e.path) && !neverDelete(e.path, guard));
+        if (idle.length && !items.has(jit)) {
+          const libs = new Set(idle.map((e) => path.basename(e.path).split('.')[0].toLowerCase())).size;
+          const bytes = idle.reduce((n, e) => n + e.bytes, 0);
+          items.set(jit, { path: jit, rule: rule.id, why: `${rule.what}: ${libs} Burst JIT librar${libs === 1 ? 'y' : 'ies'} with their debug files (${idle.length} entries, ${(bytes / 1024 ** 3).toFixed(2)} GB) nobody loaded for ${JIT_IDLE_DAYS} days (w5280, w9081); Burst compiles one again on its next load`, base: dir, members: idle.map((e) => e.path) });
+        }
       }
       continue;
     }
@@ -1131,7 +1601,9 @@ export async function planCleanup(opts: {
       const p = path.join(rule.dir, n);
       if (items.has(p)) continue;
       if (LEFTOVER.test(n)) {
-        if (!neverDelete(p, guard)) items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', ...(rule.insideKept ? { base: dir } : {}) });
+        if (!neverDelete(p, guard) && !(await opts.failedLeftovers?.shouldSkip(p, now))) {
+          items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', ...(rule.insideKept ? { base: dir } : {}) });
+        }
         continue;
       }
       if (match && !match.some((r) => r.test(n))) continue;
@@ -1145,7 +1617,10 @@ export async function planCleanup(opts: {
       if (repos.length && rule.repos !== 'any') {
         if (rule.repos !== 'pushed') continue;
         let dirty = false;
-        for (const r of repos) if ((dirty = await hasLocalWork(r))) break;
+        for (const r of repos) {
+          const why = opts.repoCache ? await opts.repoCache.check('local', r, () => localWorkWhy(r), now) : await localWorkWhy(r);
+          if ((dirty = why !== undefined)) break;
+        }
         if (dirty) continue;
       }
       const hours = rule.olderThanHours;
@@ -1156,7 +1631,24 @@ export async function planCleanup(opts: {
   for (const lib of opts.libraries ? await staleUnityLibraries(opts.libraries.roots, opts.libraries.deleteDays, now) : []) {
     if (!neverDelete(lib.path, opts.guard)) items.set(lib.path, { path: lib.path, rule: 'stale-library', why: `Unity Library of a project not opened for ${lib.days} days (Unity rebuilds it on open)` });
   }
-  return [...items.values()];
+  opts.repoCache?.save(now);
+  opts.failedLeftovers?.save(now);
+  const all = [...items.values()];
+  return [...all.filter((i) => i.archiveAt === undefined), ...all.filter((i) => i.archiveAt !== undefined).sort((a, b) => a.archiveAt! - b.archiveAt!)];
+}
+
+/**
+ * runCleanup's re-check for superseded scene archives (w10378), right before each one goes: kept once `short` says free space is
+ * back, or when an editor, a build or a new build record needs it since the plan. Unreadable free space keeps it.
+ */
+const SPACE_BACK = 'free space is no longer short';
+export function sceneArchiveBusyNow(short: () => Promise<boolean | undefined>): (it: CleanupItem) => Promise<string | undefined> {
+  return async (it) => {
+    if (it.archiveAt === undefined) return undefined;
+    const s = await short();
+    if (s !== true) return s === false ? SPACE_BACK : 'free space could not be read';
+    return archiveHeld(it.path);
+  };
 }
 
 /**
@@ -1165,7 +1657,7 @@ export async function planCleanup(opts: {
  * skipped whole instead of half deleted. A removal that fails after the rename leaves `<name>.ffclean-<n>`,
  * which the next pass removes.
  */
-export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busyNow?: (it: CleanupItem) => Promise<string | undefined>): Promise<CleanupRun> {
+export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busyNow?: (it: CleanupItem) => Promise<string | undefined>, failedLeftovers?: FailedLeftoverCache): Promise<CleanupRun> {
   const out: CleanupRun = { removed: [], failed: [], bytes: 0 };
   for (const it of items) {
     const g = it.base ? relaxFor(it.base, guard) : guard;
@@ -1176,12 +1668,14 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
     }
     // A job handed out since the plan (endStrays and the awaits before it take time) must not lose its checkout (w5502).
     const busy = busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined;
+    if (busy === SPACE_BACK) continue; // enough went: the rest stay by design, no failure
     if (busy) {
       out.failed.push({ path: it.path, why: `kept: ${busy}` });
       continue;
     }
-    await removeRenamed(it, out);
+    await removeRenamed(it, out, failedLeftovers, busyNow);
   }
+  failedLeftovers?.save();
   return out;
 }
 
@@ -1200,7 +1694,7 @@ const atOrInside = (p: string, dir: string) => p === dir || p.startsWith(dir.end
  * flight waits for that one and counts nothing (neither removed nor failed); a removal of a folder that holds one in flight waits
  * for it first. The check and the claim are one synchronous step, so a third removal at the same moment sees the first.
  */
-export async function removeRenamed(it: CleanupItem, out: CleanupRun): Promise<boolean> {
+export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow): Promise<boolean> {
   const key = removalKey(it.path);
   for (const [k, p] of removing) {
     if (!atOrInside(key, k)) continue;
@@ -1210,7 +1704,7 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun): Promise<b
   const below = [...removing].filter(([k]) => atOrInside(k, key)).map(([, p]) => p);
   const run = (async () => {
     await Promise.allSettled(below);
-    return removeRenamedNow(it, out);
+    return removeRenamedNow(it, out, failedLeftovers, busyNow);
   })();
   removing.set(key, run);
   try {
@@ -1220,8 +1714,35 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun): Promise<b
   }
 }
 
-async function removeRenamedNow(it: CleanupItem, out: CleanupRun): Promise<boolean> {
-  if (it.members) return removeMembers(it, out);
+type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
+/** An item inside a slot or runner that may be busy: the check before the size walk is too old by the rename, so it is asked again (w10356, w10361), as a slot's whole target is (w10337). */
+const NESTED_RULE = 'ffu-slot-nested-target';
+const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-target', 'old-tool-copy']);
+const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
+
+/**
+ * w10337, w10356: a released ffu slot's target, or a busy slot's nested one, is asked about once more after its rename, while the
+ * delete can still be called off: a worker that took the slot, or a program that started from the folder, after the last look gets
+ * it back under its name. One that starts later finds no folder and builds its own. Why it was kept, or undefined when the renamed
+ * copy may go.
+ */
+async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow): Promise<string | undefined> {
+  if (doomed === it.path) return undefined;
+  const busy = await askAgain({ ...it, movedTo: doomed }, busyNow);
+  if (!busy) return undefined;
+  // Made again in this moment: the copy may still be what the program runs from, so it stays for a later pass to judge.
+  if (await fs.promises.lstat(it.path).catch(() => undefined)) return `renamed, not deleted: ${busy}, and its folder was made again`;
+  try {
+    await fs.promises.rename(doomed, it.path);
+    return `kept: ${busy} (put back after its rename)`;
+  } catch (e) {
+    // Never deleted here: made again in this moment, or refused. The renamed copy goes as a leftover on a later pass.
+    return `renamed, not deleted: ${busy}, and it could not be put back (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`;
+  }
+}
+
+async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow): Promise<boolean> {
+  if (it.members) return removeMembers(it, out, busyNow);
   // A dead FUSE mount inside comes off first (EBUSY otherwise); a live one refuses the entry whole (w5276).
   const mounts = await clearDeadMounts(it.path);
   if (mounts.live) {
@@ -1229,8 +1750,25 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun): Promise<boole
     return false;
   }
   const bytes = await sizeOf(it.path);
+  const nested = it.rule === NESTED_RULE;
+  const recheck = RECHECK_RULES.has(it.rule) || !!it.ffuSlot;
+  const busy = recheck ? await askAgain(it, busyNow) : undefined;
+  if (busy) {
+    out.failed.push({ path: it.path, why: `kept: ${busy}` });
+    return false;
+  }
+  // Its removal must not read as a build's write to the slot's target (w8623).
+  const times: FolderTimes = new Map();
+  if (nested) await rememberFolderTime(it.path, times);
   let doomed = it.path;
   try {
+    // A scene archive is one file: unlinked where it is, so it either goes whole or stays whole, never a renamed half (w10378).
+    if (it.archiveAt !== undefined) {
+      await fs.promises.unlink(it.path);
+      out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
+      out.bytes += bytes;
+      return true;
+    }
     // One `.ffclean-<n>` suffix at most: a leftover, or a name that already carries one, goes where it is (w5268).
     if (it.rule !== 'leftover') doomed = await renameAway(it.path);
   } catch (e) {
@@ -1239,13 +1777,28 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun): Promise<boole
     out.failed.push({ path: it.path, why: `in use (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
     return false;
   }
+  const used = recheck ? await putBackIfUsed(it, doomed, busyNow) : undefined;
+  if (used) {
+    if (nested) {
+      await noteOurDelete(it.path, times);
+      await restoreFolderTimes(times);
+    }
+    out.failed.push({ path: it.path, why: used });
+    return false;
+  }
   try {
-    await fs.promises.rm(doomed, { recursive: true, force: true, maxRetries: 2 });
+    await removeTree(doomed);
+    if (nested) await noteOurDelete(it.path, times);
+    await restoreFolderTimes(times);
     out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
     out.bytes += bytes;
     return true;
   } catch (e) {
-    out.failed.push({ path: it.path, why: `partly removed (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}); the rest next pass` });
+    const code = (e as NodeJS.ErrnoException).code;
+    if (failedLeftovers && (it.rule === 'leftover' || LEFTOVER.test(path.basename(doomed)))) {
+      await failedLeftovers.noteFailure(doomed, code);
+    }
+    out.failed.push({ path: it.path, why: `partly removed (${code ?? (e as Error).message}); the rest next pass` });
     return false;
   }
 }
@@ -1277,10 +1830,11 @@ async function restoreFolderTimes(times: FolderTimes): Promise<void> {
 }
 
 /** removeRenamed for an item with members: each member inside `it.path` goes on its own; one entry for the lot. */
-async function removeMembers(it: CleanupItem, out: CleanupRun): Promise<boolean> {
+async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow): Promise<boolean> {
   let bytes = 0;
   let skipped = 0;
   let first = '';
+  const keptNested: string[] = [];
   const times: FolderTimes = new Map();
   for (const m of it.members ?? []) {
     if (!within(m, it.path) || norm(m) === norm(it.path)) continue;
@@ -1292,20 +1846,29 @@ async function removeMembers(it: CleanupItem, out: CleanupRun): Promise<boolean>
       if (st.isDirectory()) {
         const live = (await clearDeadMounts(m)).live;
         if (live) throw new Error(`a live mount inside (${live})`);
+        const busy = it.recheck?.includes(m) ? await askAgain({ path: m, rule: NESTED_RULE, why: it.why }, busyNow) : undefined;
+        if (busy) throw new Error(`kept: ${busy}`);
         const doomed = await renameAway(m);
-        await fs.promises.rm(doomed, { recursive: true, force: true, maxRetries: 2 });
+        const used = it.recheck?.includes(m) ? await putBackIfUsed({ path: m, rule: NESTED_RULE, why: it.why }, doomed, busyNow) : undefined;
+        if (used) {
+          await noteOurDelete(m, times);
+          throw new Error(used);
+        }
+        await removeTree(doomed);
       } else await fs.promises.unlink(m);
       bytes += size;
       await noteOurDelete(m, times);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue; // gone meanwhile (w5284)
       skipped++;
+      if (it.recheck?.includes(m)) keptNested.push(path.basename(m));
       first ||= `${m}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`;
     }
   }
   await restoreFolderTimes(times);
   if (bytes) {
-    out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
+    // The plan's line names the nested targets it meant to take: say which ones stayed (w10356).
+    out.removed.push({ path: it.path, bytes, rule: it.rule, why: keptNested.length ? `${it.why}; kept after all: ${keptNested.join(', ')}` : it.why });
     out.bytes += bytes;
   }
   if (skipped) out.failed.push({ path: it.path, why: `${skipped} of ${it.members!.length} entries in use or not removable (first: ${first}); the next pass tries again` });
@@ -1451,6 +2014,9 @@ export function passMarkerFile(dir: string): NonNullable<CleanupRunnerDeps['mark
           ...(typeof m.step === 'string' && Number.isFinite(stepAt) ? { step: m.step, stepAt } : {}),
           ...(done && Object.keys(done).length ? { done } : {}),
           ...(soFar ? { soFar } : {}),
+          ...(m.stale === true ? { stale: true } : {}),
+          ...(m.low === true ? { low: true } : {}),
+          ...(m.critical === true ? { critical: true } : {}),
         };
       } catch {
         return undefined;
@@ -1468,6 +2034,9 @@ export function passMarkerFile(dir: string): NonNullable<CleanupRunnerDeps['mark
             ...(m.step && m.stepAt !== undefined ? { step: m.step, stepAt: new Date(m.stepAt).toISOString() } : {}),
             ...(m.done ? { done: m.done } : {}),
             ...(m.soFar ? { soFar: m.soFar } : {}),
+            ...(m.stale ? { stale: true } : {}),
+            ...(m.low ? { low: true } : {}),
+            ...(m.critical ? { critical: true } : {}),
           }),
         );
       } catch {
@@ -1494,6 +2063,19 @@ export interface PassMarker {
   /** The steps done so far, in ms. */
   done?: Record<string, number>;
   /** What the pass had removed by then (w5795: each step's plan goes as soon as it is planned). */
+  soFar?: PassSoFar;
+  /** w9569: pass flags preserved so a resumed pass after a restart finishes the same low/stale/critical scope. */
+  stale?: boolean;
+  low?: boolean;
+  critical?: boolean;
+}
+
+/** w9569: a cut-off pass marker newer than this is resumed on the next pass after a daemon restart. */
+export const RESUME_MAX_AGE_MS = 2 * 60 * 60_000;
+
+/** What a resumed pass carries forward from a cut-off marker (w9569). */
+export interface PassResume {
+  done: Record<string, number>;
   soFar?: PassSoFar;
 }
 
@@ -1543,6 +2125,8 @@ export function cutOffEntry(m: PassMarker, now: number): Record<string, unknown>
 const GB = 1024 ** 3;
 /** While below the soft threshold, a pass at most this often (a pass that cannot help should not hammer the disk). */
 export const LOW_PASS_MINUTES = 15;
+/** w10337: after a pass ends, a refusal starts no other for this long. */
+export const ROOM_PASS_GAP_MINUTES = 5;
 
 /**
  * The soft threshold a volume is judged by (w1918): the setting, but at most a quarter of the volume's size and never below the
@@ -1556,6 +2140,19 @@ export function softFreeBytes(softFreeGB: number, totalBytes: number | undefined
   const set = softFreeGB * GB;
   if (!totalBytes || totalBytes <= 0) return set;
   return Math.min(set, Math.max(CLEANUP_SOFT_GB_DEFAULT * GB, Math.floor(totalBytes / 4)));
+}
+/** w10337: a small drive's FFU line stays this far above the floor, however little a quarter of the drive is. */
+export const ROOM_LINE_MARGIN_GB = 5;
+/** w10337: between the soft threshold and the FFU line, a pass that freed less than this is repeated only this often. */
+export const ROOM_PASS_WORTH_BYTES = GB;
+export const ROOM_IDLE_PASS_MINUTES = 60;
+/** The free space under which a pass runs early and by the low rules: the soft threshold, or the FFU line above it (w10337). */
+export function passLineBytes(s: { softFreeGB: number; room?: { lineGB: number; floorGB: number } }, totalBytes: number | undefined): number {
+  const soft = softFreeBytes(s.softFreeGB, totalBytes);
+  if (!s.room) return soft;
+  const line = s.room.lineGB * GB;
+  const fit = totalBytes && totalBytes > 0 ? Math.min(line, Math.max((s.room.floorGB + ROOM_LINE_MARGIN_GB) * GB, Math.floor(totalBytes / 4))) : line;
+  return Math.max(soft, fit);
 }
 /**
  * The free space below which a timed run no longer defers a clean-up pass (w3700): the pool's disk_warn_gb, where the host
@@ -1576,6 +2173,11 @@ export interface CleanupSettings {
   /** Below this much free space on any watched volume: a pass every LOW_PASS_MINUTES, and the 'low' rules. */
   softFreeGB: number;
   /**
+   * w10337: a computer with ffu slots starts low passes under `lineGB` already, so placement never refuses FFU work (under
+   * `floorGB`) for what they hold. Only passes go by it: people, the disk meter and other steps are told of the soft threshold alone.
+   */
+  room?: { lineGB: number; floorGB: number };
+  /**
    * Below this much free space a pass is critical (its 'critical' rules count: a live Unity cache, the last resort), as a
    * 'critical' trigger is. Absent: only that trigger (the portal's host, hostHealth.ts criticalFreeGB).
    */
@@ -1595,6 +2197,8 @@ export interface PassOptions {
    * so a pass a restart cuts off says which step held it.
    */
   step?(name: string, done: Record<string, number>, soFar?: PassSoFar): void;
+  /** w9569: steps already completed before a restart cut off the previous pass, so the resumed pass skips them. */
+  resume?: PassResume;
 }
 
 /**
@@ -1708,6 +2312,8 @@ export function beforeOrInFirstStep(name: string): boolean {
 /** When to run a pass, and what to say about it. Shared by the host guard and the machine daemons. */
 export class CleanupRunner {
   private lastPassAt = 0;
+  /** When the last pass ended (w10337, forRoom). */
+  private lastEndAt = -Infinity;
   /** The stale-output rules' last turn: their first comes a full interval after start, never right at a deploy. */
   private lastStaleAt: number;
   private noticeAt = 0;
@@ -1730,6 +2336,10 @@ export class CleanupRunner {
   private pastFirst = false;
   /** What deferred the last due pass, while it still does (said once). */
   private heldBy?: string;
+  /** w9544: recent free-space samples (last 60 min) to trigger a low-space pass early when a disk fills fast. */
+  private freeSamples: { at: number; freeBytes: number }[] = [];
+  /** w9569: progress from a recent pass cut off by a daemon restart, consumed on the next non-dry pass. */
+  private resumeFrom?: PassMarker;
   last?: CleanupSummary;
 
   private readonly d: CleanupRunnerDeps;
@@ -1744,6 +2354,10 @@ export class CleanupRunner {
     if (cut) {
       deps.cutOff?.(describeCutOff(cut, this.now()), cut);
       deps.marker?.clear();
+      const age = this.now() - cut.startedAt;
+      if (age >= 0 && age <= RESUME_MAX_AGE_MS && (cut.stale || (cut.done && Object.keys(cut.done).length > 0))) {
+        this.resumeFrom = cut;
+      }
     }
   }
 
@@ -1752,15 +2366,15 @@ export class CleanupRunner {
   }
 
   /** The disk's free space (its fullest volume, RAM never), and the temp volumes apart from it. */
-  private async volumes(): Promise<{ free?: number; total?: number; temp: NonNullable<CleanupSummary['temp']> }> {
-    const disk: VolumeStat[] = [];
+  private async volumes(): Promise<{ free?: number; total?: number; path?: string; temp: NonNullable<CleanupSummary['temp']> }> {
+    const disk: (VolumeStat & { path: string })[] = [];
     const temp: NonNullable<CleanupSummary['temp']> = [];
     const read = (p: string) => this.d.statfs(p).catch(() => undefined);
     for (const p of [...new Set(this.d.diskPaths())]) {
       const s = await read(p);
       if (!s) continue;
       if (isRamVolume(s)) temp.push({ path: p, freeBytes: s.free, totalBytes: s.total, ram: true });
-      else disk.push(s);
+      else disk.push({ ...s, path: p });
     }
     for (const p of [...new Set(this.d.tempPaths?.() ?? [])]) {
       const s = await read(p);
@@ -1771,14 +2385,45 @@ export class CleanupRunner {
       if (!temp.some((t) => t.path === p)) temp.push({ path: p, freeBytes: s.free, totalBytes: s.total, ram });
     }
     const fullest = disk.length ? disk.reduce((a, b) => (b.free < a.free ? b : a)) : undefined;
-    return { free: fullest?.free, total: fullest?.total, temp };
+    return { free: fullest?.free, total: fullest?.total, ...(fullest ? { path: fullest.path } : {}), temp };
   }
 
 
-  /** Whether a pass is due now: `everyMinutes` since the last one, or LOW_PASS_MINUTES while below the soft threshold. */
+  /** Record a free-space sample and trim samples older than 60 min (w9544). */
+  private recordFree(freeBytes: number | undefined) {
+    if (freeBytes === undefined) return;
+    const now = this.now();
+    this.freeSamples.push({ at: now, freeBytes });
+    const cut = now - 60 * 60_000;
+    while (this.freeSamples.length > 1 && this.freeSamples[0]!.at < cut) this.freeSamples.shift();
+  }
+
+  /**
+   * w9544: true when recent free-space samples (at least 5 min apart, >= 2 GB drop) project that the disk will breach
+   * `softBytes` within the next 60 minutes at the current fill rate.
+   */
+  projectedLow(freeBytes: number | undefined, softBytes: number): boolean {
+    if (freeBytes === undefined || freeBytes < softBytes || this.freeSamples.length < 2) return false;
+    const prev = this.freeSamples[this.freeSamples.length - 2]!;
+    if (freeBytes >= prev.freeBytes) return false; // flat or rising: burst ended
+    const now = this.now();
+    const oldest = this.freeSamples[0]!;
+    const dtMin = (now - oldest.at) / 60_000;
+    if (dtMin < 5) return false;
+    const drop = oldest.freeBytes - freeBytes;
+    if (drop < 2 * GB) return false;
+    const ratePerMin = drop / dtMin;
+    return freeBytes - ratePerMin * 60 < softBytes;
+  }
+
+  /** Whether a pass is due now: `everyMinutes` since the last one, or LOW_PASS_MINUTES while below the soft threshold or filling fast toward it (w9544). */
   due(freeBytes: number | undefined, s = this.d.settings(), totalBytes?: number): 'hourly' | 'low-space' | undefined {
     const since = (this.now() - this.lastPassAt) / 60_000;
-    if (freeBytes !== undefined && freeBytes < softFreeBytes(s.softFreeGB, totalBytes) && since >= LOW_PASS_MINUTES) return 'low-space';
+    const soft = softFreeBytes(s.softFreeGB, totalBytes);
+    if (freeBytes !== undefined && (freeBytes < soft || this.projectedLow(freeBytes, soft)) && since >= LOW_PASS_MINUTES) return 'low-space';
+    // w10337: under the FFU line alone, a pass that freed little is not repeated every 15 min while the floor itself holds.
+    const idle = this.last !== undefined && (this.last.freedBytes ?? 0) < ROOM_PASS_WORTH_BYTES && !(s.room && freeBytes !== undefined && freeBytes < s.room.floorGB * GB);
+    if (freeBytes !== undefined && freeBytes < passLineBytes(s, totalBytes) && since >= (idle ? ROOM_IDLE_PASS_MINUTES : LOW_PASS_MINUTES)) return 'low-space';
     if (s.everyMinutes > 0 && since >= s.everyMinutes) return 'hourly';
     return undefined;
   }
@@ -1789,12 +2434,34 @@ export class CleanupRunner {
     return this.running;
   }
 
+  /**
+   * w10337: FFU work was refused here for disk space: a low-space pass now rather than at the next tick that finds one due. Beside
+   * a pass in flight only the first step may run (midPassLow's rules), a pass that ended minutes ago is not repeated, and a
+   * timed run holds this one as it holds a tick's. Answers what it did, for the log.
+   */
+  async forRoom(): Promise<'ran' | 'running' | 'recent' | 'held'> {
+    if (this.running) {
+      await this.midPassLow();
+      return 'running';
+    }
+    if (this.now() - this.lastEndAt < ROOM_PASS_GAP_MINUTES * 60_000) return 'recent';
+    if (this.d.hold?.()) {
+      const floor = this.d.holdFloorGB?.();
+      const v = await this.volumes();
+      if (!(floor !== undefined && v.free !== undefined && v.free < floor * GB)) return 'held';
+      if (this.running) return 'running';
+    }
+    await this.run('low-space');
+    return 'ran';
+  }
+
   async tick(): Promise<CleanupSummary | undefined> {
     if (this.running) {
       await this.midPassLow();
       return undefined;
     }
     const v = await this.volumes();
+    this.recordFree(v.free);
     const trigger = this.due(v.free, undefined, this.d.fitSoftToVolume ? v.total : undefined);
     if (!trigger) return undefined;
     const hold = this.d.hold?.();
@@ -1831,13 +2498,15 @@ export class CleanupRunner {
       const dryRun = !!opts.dryRun;
       const first = await this.volumes();
       const before = first.free;
-      const low = trigger === 'critical' || trigger === 'asked' || (before !== undefined && before < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? first.total : undefined));
+      const resume = !dryRun ? this.resumeFrom : undefined;
+      if (!dryRun) this.resumeFrom = undefined;
+      const low = trigger === 'critical' || trigger === 'asked' || trigger === 'low-space' || !!resume?.low || (before !== undefined && before < passLineBytes(s, this.d.fitSoftToVolume ? first.total : undefined));
       if (!dryRun) this.runningLow = low;
       // w8603: a low pass's own first step counts as the last first step: the first alone beside it comes LOW_PASS_MINUTES on.
       if (!dryRun && low) this.aloneAt = this.now();
       this.lowDecided = true;
       const st = s.staleOutput;
-      const withStale = !!st && st.mode !== 'off' && (dryRun || low || staleDue(this.now(), this.lastStaleAt, st.everyHours, this.d.localHour?.(this.now())));
+      const withStale = !!st && st.mode !== 'off' && (dryRun || low || !!resume?.stale || staleDue(this.now(), this.lastStaleAt, st.everyHours, this.d.localHour?.(this.now())));
       if (!dryRun) {
         this.lastPassAt = this.now();
         if (withStale) {
@@ -1845,7 +2514,7 @@ export class CleanupRunner {
           this.d.staleAt?.save(this.lastStaleAt);
         }
       }
-      const critical = trigger === 'critical' || (before !== undefined && s.criticalFreeGB !== undefined && before < s.criticalFreeGB * GB);
+      const critical = trigger === 'critical' || !!resume?.critical || (before !== undefined && s.criticalFreeGB !== undefined && before < s.criticalFreeGB * GB);
       const t0 = this.now();
       const startedAt = this.now();
       if (!dryRun) {
@@ -1854,16 +2523,28 @@ export class CleanupRunner {
       }
       // Each step said in the marker, with the steps done (w5795): a pass cut off mid-plan then names the step that held it.
       // w8603: and whether the pass is past its first step, for the first step alone (firstAlone), marker or not.
+      // w9569: also persist stale/low/critical flags so a restart mid-pass resumes with the same scope.
       const step =
         dryRun || (!this.d.marker && !this.d.firstAlone)
         ? undefined
         : (name: string, done: Record<string, number>, soFar?: PassSoFar) => {
             if (!beforeOrInFirstStep(name)) this.pastFirst = true;
-            this.d.marker?.save({ startedAt, trigger, step: name, stepAt: this.now(), done, ...(soFar?.removed ? { soFar } : {}) });
+            this.d.marker?.save({
+              startedAt,
+              trigger,
+              step: name,
+              stepAt: this.now(),
+              done,
+              ...(soFar?.removed ? { soFar } : {}),
+              ...(withStale ? { stale: true } : {}),
+              ...(low ? { low: true } : {}),
+              ...(critical ? { critical: true } : {}),
+            });
           };
+      const passResume: PassResume | undefined = resume ? { done: resume.done ?? {}, ...(resume.soFar ? { soFar: resume.soFar } : {}) } : undefined;
       // No report-only quick plan first any more (w5795): on LothDesktop it took 21 min of a low pass before anything was
       // removed, and no pass that ran it ever finished to report it. Each step of the pass removes its own plan at once.
-      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step } : {}) });
+      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step } : {}), ...(passResume ? { resume: passResume } : {}) });
       const passMs = this.now() - t0;
       const vols = await this.volumes();
       let after = vols.free;
@@ -1876,6 +2557,7 @@ export class CleanupRunner {
         freedBytes: r.bytes,
         failed: r.failed.length,
         freeBytes: after,
+        ...(vols.path ? { freePath: vols.path } : {}),
         softFreeGB: Math.round(soft / GB),
         ...(this.d.root?.() ? { root: this.d.root() } : {}),
         belowSoft,
@@ -1920,6 +2602,7 @@ export class CleanupRunner {
         const again = await this.volumes();
         if (again.free === undefined) return;
         summary.freeBytes = again.free;
+        if (again.path) summary.freePath = again.path;
         summary.belowSoft = again.free < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? again.total : undefined);
         summary.freeReadAt = new Date(this.now()).toISOString();
       };
@@ -1935,10 +2618,14 @@ export class CleanupRunner {
       }
       this.d.log({ ...summary, freeBeforeBytes: before, removedAll: r.removed, failedAll: r.failed.slice(0, 50), plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
       this.last = summary;
+      this.freeSamples = summary.freeBytes !== undefined ? [{ at: this.now(), freeBytes: summary.freeBytes }] : [];
       this.d.done(summary, notice);
       return summary;
     } finally {
-      if (!opts.dryRun) this.d.marker?.clear();
+      if (!opts.dryRun) {
+        this.d.marker?.clear();
+        this.lastEndAt = this.now();
+      }
       this.running = false;
       this.runningLow = false;
       this.lowDecided = false;
@@ -1955,7 +2642,7 @@ export class CleanupRunner {
     if (this.now() - this.aloneAt < LOW_PASS_MINUTES * 60_000) return;
     const v = await this.volumes();
     const s = this.d.settings();
-    if (v.free === undefined || v.free >= softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? v.total : undefined)) return;
+    if (v.free === undefined || v.free >= passLineBytes(s, this.d.fitSoftToVolume ? v.total : undefined)) return;
     const floor = this.d.holdFloorGB?.();
     if (this.d.hold?.() && !(floor !== undefined && v.free < floor * GB)) return;
     // w8507: below the critical line the step alone is critical too, so it may still take a runner's whole job folder.
@@ -2015,6 +2702,11 @@ export class CleanupRunner {
 }
 
 const gb = (b: number) => `${(b / GB).toFixed(1)} GB`;
+/**
+ * w9602: which volume "free on disk" is. It is the fullest of the watched paths (home, repo, sandbox root), so on a Windows
+ * machine with its install folder on F: it is often C: (the home folder): BEAST's "179.1 GB free" was read as F: for w9594.
+ */
+const volumeOf = (s: CleanupSummary) => (s.freePath ? ` (the volume of ${s.freePath}, the fullest one watched)` : '');
 
 /** The notice text: what the pass freed, how far below the soft threshold it still is, and what holds the space. */
 export function describeShortfall(s: CleanupSummary): string {
@@ -2034,7 +2726,15 @@ export function describeShortfall(s: CleanupSummary): string {
     : installDrive(root)
       ? ` Clean-up work on this computer deletes only inside its worker install folder ${root} (w896), and on Windows it reads, measures and deletes only on the install drive ${root.slice(0, 2).toUpperCase()}, never on C: (lothsahn, 2026-10-22, w1755: "Fix the instructions for Windows boxes to only look at v:"): nothing on C: is measured or named here, and a worker never looks there; it reports what it freed in the folder and what is still short.`
       : ` Clean-up work on this computer deletes only inside its worker install folder ${root} (w896). What is outside it (the home folder, AppData, system temp, caches, the game's data folder) a worker only measures and reports, with sizes, and it lists any setting or script that makes FF Factory write there so it can be moved inside the folder; it deletes nothing outside, whatever the sizes below suggest.`;
-  return `Clean-up freed ${gb(s.freedBytes ?? 0)} (${s.removed} item(s)) but only ${free} is free on disk${readAt}, below the soft threshold of ${s.softFreeGB} GB. What is left is not on the clean-up's lists: file clean-up work for a worker on that computer to remove FF Factory's own leftovers among it and report what it freed; never ask its owner to free space (w626).${overran}${rule}${biggest}${staleLine(s)}`;
+  // w10337: a released build slot kept only for its settle time is no warm cache: clean-up takes it within minutes.
+  const warm = (s.held ?? []).filter((h) => !h.why.includes('kept: written or released '));
+  const heldBytes = warm.reduce((n, h) => n + h.bytes, 0);
+  const listedBytes = (s.listed ?? []).reduce((n, l) => n + l.bytes, 0);
+  const warmOnly = heldBytes >= 20 * GB && listedBytes < 10 * GB && (s.freedBytes ?? 0) < GB && !(s.planned?.length);
+  const action = warmOnly
+    ? ` What is left is dominated by ${gb(heldBytes)} of warm in-use caches (${warm.length} place(s)) that must NOT be trimmed (cold rebuilds cost CPU; lothsahn, w9544). A hand clean-up worker working under the same rules cannot free warm caches: do NOT file a routine hand clean-up worker unless disk_usage shows dead leftovers outside the daemon's rules; instead report the warm-vs-dead breakdown and ask the machine's owner about adding disk space or lowering concurrent slots.`
+    : ` What is left is not on the clean-up's lists: file clean-up work for a worker on that computer to remove FF Factory's own leftovers among it and report what it freed; never ask its owner to free space (w626).`;
+  return `Clean-up freed ${gb(s.freedBytes ?? 0)} (${s.removed} item(s)) but only ${free} is free on disk${volumeOf(s)}${readAt}, below the soft threshold of ${s.softFreeGB} GB.${action}${overran}${rule}${biggest}${staleLine(s)}`;
 }
 
 /** The stale Unity Libraries, as a sentence (empty without any). */
@@ -2047,9 +2747,9 @@ function staleLine(s: CleanupSummary): string {
 export function describeCleanup(s: CleanupSummary): string {
   // w8603: a cut-off pass and a first step run alone say so, or the portal's clean-up log shows them as finished passes.
   if (s.cutOff) return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}, cut off by a restart): ${s.text ?? 'the pass was cut off before it ended (w5795).'} Removed before then: ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}.`;
-  const free = s.freeBytes === undefined ? '' : `, ${gb(s.freeBytes)} free on disk${s.belowSoft ? ` (below the soft ${s.softFreeGB} GB)` : ''}`;
+  const free = s.freeBytes === undefined ? '' : `, ${gb(s.freeBytes)} free on disk${volumeOf(s)}${s.belowSoft ? ` (below the soft ${s.softFreeGB} GB)` : ''}`;
   const temp = s.temp?.length ? ` Temp, apart from the disk: ${s.temp.map((t) => `${t.path} ${t.freeBytes === undefined ? '?' : gb(t.freeBytes)} free of ${t.totalBytes === undefined ? '?' : gb(t.totalBytes)} (${t.ram ? 'RAM, tmpfs' : 'a disk volume of its own'})`).join(', ')}.` : '';
-  const planned = s.planned?.length ? ` ${s.dryRun ? 'Would remove' : 'Stale output in dry-run mode, would remove'} ${s.planned.length} item(s), ${gb(s.plannedBytes ?? 0)}.` : '';
+  const planned = s.planned?.length ? ` ${s.dryRun ? 'Would remove' : 'Warn-first or dry-run rules, would remove'} ${s.planned.length} item(s), ${gb(s.plannedBytes ?? 0)}.` : '';
   const listed = s.listed?.length ? ` ${s.listed.length} stale-looking item(s) it kept for a person: not attributable to a request, or outside the worker install folder.` : '';
   const held = s.held?.length ? ` Rebuildable caches it kept in worker folders: ${s.held.length} place(s), ${gb(s.held.reduce((n, h) => n + h.bytes, 0))}, each with the check that kept it.` : '';
   const alone = s.ffuFirstAlone ? `, the released ffu slots' first step alone beside a ${s.duringLow ? 'low pass' : 'pass that is not low'}` : '';
@@ -2084,7 +2784,7 @@ export function describeCleanupItems(s: CleanupSummary, removed: { path: string;
   const line = (x: { path: string; bytes: number; why?: string; rule?: string }) => `- ${x.path}  ${gb(x.bytes)}  (${x.why ?? x.rule})`;
   const parts = [describeCleanup(s)];
   if (!s.dryRun && removed.length) parts.push(`Removed (biggest first):`, ...removed.map(line));
-  if (s.planned?.length) parts.push(`${s.dryRun ? 'Would remove' : 'Would remove (dry-run mode)'} (biggest first):`, ...s.planned.map(line));
+  if (s.planned?.length) parts.push(`${s.dryRun ? 'Would remove' : 'Would remove (warn-first or dry-run rules)'} (biggest first):`, ...s.planned.map(line));
   if (s.listed?.length) parts.push('Kept, for a person (not attributable to a request, or outside the worker install folder; look at these):', ...s.listed.map((x) => `- ${x.path}  ${gb(x.bytes)}  (${x.why})`));
   if (s.held?.length) parts.push('Kept, rebuildable caches in worker folders (with the check that kept them, w1813):', ...s.held.map((x) => `- ${x.path}  ${gb(x.bytes)}  (${x.why})`));
   return parts.join('\n');

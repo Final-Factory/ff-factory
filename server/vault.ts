@@ -4,7 +4,9 @@ import path from 'node:path';
 import { checkObject, readJsonDurable } from './durable.ts';
 import { withFileLock, writeJsonOwned } from './machineTokens.ts';
 import type { PlanUsage, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultStatus, WorkItem } from '../shared/types.ts';
-import { POOL_DEFAULTS, pickOrder, pickPool, reserveOf, usable, type PoolLimits, type PoolToken, type PoolView } from './tokenPool.ts';
+import { isCargoRepo } from '../shared/capacity.ts';
+import { repoSlugOf } from '../shared/portalWork.ts';
+import { POOL_DEFAULTS, pickPool, rankPoolTokens, reserveOf, usable, type PoolLimits, type PoolToken, type PoolView } from './tokenPool.ts';
 
 /**
  * The token vault (docs/vault.md, w512): the secrets worker runs need, kept by the portal, encrypted value by value with a
@@ -38,14 +40,35 @@ interface VaultEntry extends VaultEntryMeta {
   keyId: string;
 }
 
+/**
+ * w9741: a deletion record kept in vault.json when a local entry is removed (DELETE /api/vault/<name> or fffctl vault remove).
+ * `fffctl vault export --deleted` lists these (metadata only, never values) so the FFBox host's vault-pull / vault-sync
+ * removes its matching host copy instead of resurrecting the deleted entry. Cleared when the name is added again.
+ */
+export interface VaultTombstone {
+  at: string;
+  fingerprint: string;
+  kind: VaultKind;
+  owner?: string;
+}
+
 interface VaultFile {
   version: 1;
   entries: VaultEntry[];
+  deleted?: Record<string, VaultTombstone>;
+}
+
+/** w10138: persisted per-session Claude account picks (vault-picks.json), kept outside vault.json so picks never rewrite secrets. */
+interface VaultPicksFile {
+  version: 1;
+  picks: Record<string, string>;
 }
 
 /** The systemd credential the portal's unit loads (deploy/vm/guest/units/fff-portal.service, LoadCredential). */
 export const VAULT_CREDENTIAL = 'fff-vault-key';
 export const VAULT_FILE = 'vault.json';
+export const VAULT_PICKS_FILE = 'vault-picks.json';
+const MAX_LAST_PICKS = 5000;
 
 const NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 const MACHINE = /^[a-z0-9][a-z0-9-]*$/;
@@ -78,6 +101,27 @@ export function agyBundleProblem(value: string): string | undefined {
     if (typeof data !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return bad;
   }
   return undefined;
+}
+/**
+ * w9028 (lothsahn: "let's change the storage so all subscriptions are stored in the same way"): the kinds that are a
+ * person's plan subscriptions. Both live in vault.json as ordinary entries, sealed with the one key, owned by a person and
+ * listed in that person's pool (Vault.subscriptions); there is no second store for either.
+ */
+export const SUBSCRIPTION_KINDS = ['claude', 'antigravity'] as const;
+export type SubscriptionKind = (typeof SUBSCRIPTION_KINDS)[number];
+
+/**
+ * w9028: config orchestrator.agySignIn as claudeAccounts writes a pin: "vault:<entry name>", "pool:<login>", or a bare entry
+ * name (w8996's form, the same as "vault:<name>"). Undefined when it is none of them.
+ */
+export function parseAgyPin(pin: string): { name?: string; pool?: string } | undefined {
+  const v = pin.trim();
+  if (v.startsWith('pool:')) {
+    const pool = v.slice(5);
+    return /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/.test(pool) ? { pool } : undefined;
+  }
+  const name = v.startsWith('vault:') ? v.slice(6) : v;
+  return NAME.test(name) ? { name } : undefined;
 }
 const GITHUB = /^(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})$/;
 const ENV_NAME = /^[A-Z][A-Z0-9_]{1,63}$/;
@@ -206,7 +250,51 @@ export function tokenPersonForWork(cfg: { vault?: { unattributed?: Partial<Recor
 
 type UnattributedCfg = { vault?: { unattributed?: Partial<Record<UnattributedKind, string>> } };
 
-/** The person whose Claude pool and GitHub token every turn on `w` runs on (w1076): tokenPersonForWork, else its requester. */
+/** The GitHub "owner/name" repository (lowercase) a request targets (w9511): `w.repo`, else the game repo URL. */
+export function workRepoSlug(cfg: { repo?: { url?: string } }, w: Pick<WorkItem, 'repo'> | undefined): string | undefined {
+  if (w?.repo?.trim()) return isCargoRepo(w.repo) ? 'final-factory/ffu' : repoSlugOf(w.repo);
+  return repoSlugOf(cfg.repo?.url);
+}
+
+const basePersonForWork = (cfg: UnattributedCfg, w: Pick<WorkItem, 'source' | 'delegation' | 'unattributed' | 'unattributedAs' | 'requestedBy'>): string => {
+  const kind = unattributedKind(w);
+  return (kind ? unattributedPerson(cfg, kind) : undefined) ?? w.requestedBy.userId;
+};
+
+/**
+ * Whose GitHub token and commit identity a worker or portal gh call for `w` gets (w9511, w10192):
+ * - Person-created requests (`!unattributedKind(w)`): GitHub attribution stays with the request creator (`w.requestedBy.userId`)
+ *   even when another owner answers or takes over Claude/AI billing (`runsFor`, w3606), unless `canReach` reports the creator's
+ *   token cannot reach `w`'s repo and `runsFor.userId`'s can.
+ * - Unattributed requests (intake/FFBox/nightly nobody asked for by name): `runsFor.githubUserId` when a take-over kept the
+ *   previous reachable GitHub token because the acting person's lacked `w`'s repo, else `tokenPersonForWork` — unless
+ *   `canReach` reports `runsFor.userId` cannot reach `w`'s repo and the request's base person can.
+ */
+export function githubPersonForWork(
+  cfg: UnattributedCfg & { repo?: { url?: string } },
+  w: Pick<WorkItem, 'source' | 'delegation' | 'unattributed' | 'unattributedAs' | 'runsFor' | 'repo' | 'requestedBy'> | undefined,
+  canReach: ((person: string, repo: string) => boolean) | undefined = context?.githubCanReach,
+): string | undefined {
+  if (!w) return undefined;
+  if (w.runsFor?.githubUserId) return w.runsFor.githubUserId;
+  if (w.runsFor && !unattributedKind(w)) {
+    const creator = w.requestedBy.userId;
+    if (!isSamePerson(creator, w.runsFor.userId)) {
+      const repo = workRepoSlug(cfg, w);
+      if (repo && canReach && !canReach(creator, repo) && canReach(w.runsFor.userId, repo)) return w.runsFor.userId;
+      return creator;
+    }
+  }
+  const person = tokenPersonForWork(cfg, w);
+  if (!w.runsFor || !canReach) return person;
+  const repo = workRepoSlug(cfg, w);
+  if (!repo || canReach(w.runsFor.userId, repo)) return person;
+  const base = basePersonForWork(cfg, w);
+  if (!isSamePerson(base, w.runsFor.userId) && canReach(base, repo)) return base;
+  return person;
+}
+
+/** The person whose Claude pool every turn on `w` runs on (w1076): tokenPersonForWork, else its requester. */
 export const personForWork = (cfg: UnattributedCfg, w: Pick<WorkItem, 'source' | 'delegation' | 'unattributed' | 'unattributedAs' | 'runsFor' | 'requestedBy'>): string =>
   tokenPersonForWork(cfg, w) ?? w.requestedBy.userId;
 
@@ -227,6 +315,26 @@ export function sessionPerson(cfg: UnattributedCfg, held: readonly WorkItem[], s
 }
 
 /**
+ * Whose GitHub token a worker session's next process starts on (w9511): mirrors `sessionPerson`, using each request's
+ * `githubPersonForWork` so a worker never gets a GitHub token that cannot reach its request's repository.
+ */
+export function sessionGithubPerson(
+  cfg: UnattributedCfg & { repo?: { url?: string } },
+  held: readonly WorkItem[],
+  served: readonly WorkItem[],
+  ranFor?: string,
+  canReach?: (person: string, repo: string) => boolean,
+): string | undefined {
+  if (!held.length) return undefined;
+  const ghOf = (w: WorkItem) => githubPersonForWork(cfg, w, canReach) ?? w.requestedBy.userId;
+  const people = [...new Set(held.map((w) => ghOf(w).toLowerCase()))];
+  if (people.length <= 1) return ghOf(held[0]);
+  if (ranFor && people.includes(ranFor.toLowerCase())) return ranFor;
+  const acted = served.filter((w) => !!w.runsFor).sort((a, b) => b.runsFor!.at.localeCompare(a.runsFor!.at))[0];
+  return acted ? ghOf(acted) : (served[0] ? ghOf(served[0]) : ghOf(held[0]));
+}
+
+/**
  * Whose Claude pool a person's work runs on (w1717, AppSettings.pool, set in the portal's Settings or with set_pool): the
  * person their setting names, else their own ("self"). lothsahn, 2026-10-21: "Make the pool that we use a setting in the
  * settings menu, and it defaults to "self". Any operator can change that setting", "all operators are the same". Keys
@@ -238,9 +346,9 @@ export function poolOwnerOf(pools: Readonly<Record<string, string>> | undefined,
 }
 
 /**
- * The pool settings with `person`'s set to `from` (w1717): a person's own pool (or null, or "self") removes their key, so
+ * The pool settings with `person`'s set to `from` (w1717, w10803): a person's own pool (or null, or "self") removes their key, so
  * "self" is the absence of a setting and everything behaves as before. `people` are the logins (user ids); `hasPool` says
- * whether one has a Claude pool (Vault.hasClaudeFor). Throws, nothing changed, on an unknown login or a pool that is not one.
+ * whether one has a Claude or Google (Antigravity) pool (`hasClaudeFor(u) || hasAgyFor(u)`). Throws, nothing changed, on an unknown login or a pool that is not one.
  */
 export function withPool(pools: Readonly<Record<string, string>> | undefined, person: string, from: string | null | undefined, people: readonly string[], hasPool: (userId: string) => boolean): Record<string, string> {
   const login = (id: string) => people.find((u) => u.toLowerCase() === id.trim().toLowerCase());
@@ -251,9 +359,25 @@ export function withPool(pools: Readonly<Record<string, string>> | undefined, pe
   if (!raw || raw.toLowerCase() === 'self' || raw.toLowerCase() === who.toLowerCase()) return out;
   const to = login(raw);
   if (!to) throw new Error(`${raw} is not a login here (${people.join(', ')}); "self" is ${who}'s own pool`);
-  if (!hasPool(to)) throw new Error(`${to} has no Claude pool: no enabled Claude token of theirs in the vault that its key opens, so ${who}'s work would not start`);
+  if (!hasPool(to)) throw new Error(`${to} has no Claude or Google pool: no enabled Claude token or Antigravity sign-in of theirs in the vault that its key opens, so ${who}'s work would not start`);
   out[who] = to;
   return out;
+}
+
+/**
+ * The people the Settings pool menu lists (w1717, w10803), from vault entry metadata: includes owners of enabled Claude
+ * tokens and Antigravity (Google) sign-ins (`SUBSCRIPTION_KINDS`), without opening any token.
+ */
+export function poolPeopleFrom(
+  entries: readonly Pick<VaultEntryMeta, 'kind' | 'disabled' | 'owner'>[],
+  people: readonly { userId: string; displayName: string }[],
+): { userId: string; displayName: string; hasPool: boolean }[] {
+  const owners = new Set(
+    entries
+      .filter((e) => (SUBSCRIPTION_KINDS as readonly string[]).includes(e.kind) && !e.disabled && e.owner)
+      .map((e) => e.owner!.toLowerCase()),
+  );
+  return people.map((u) => ({ userId: u.userId, displayName: u.displayName, hasPool: owners.has(u.userId.toLowerCase()) }));
 }
 
 /** Whether two people are one (user ids compare without case). */
@@ -424,6 +548,12 @@ export interface VaultRun {
    * another person's pool). Only the Claude token follows it; the GitHub token and the other secrets stay `userId`'s.
    */
   claudeOwner?: string;
+  /**
+   * Whose GitHub token the run gets, when it differs from `userId` (w9511: another owner took over the request for
+   * Claude/AI billing, but their GitHub token cannot reach the request's repository, so the previous reachable GitHub
+   * token stays). Only `kind === 'github'` follows it.
+   */
+  githubOwner?: string;
   sessionId?: string;
 }
 
@@ -444,6 +574,7 @@ export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
     if (run.role !== 'ops' && !e.machines.includes('*') && !e.machines.some((m) => same(m, run.machineId))) return false;
   }
   if (e.kind === 'claude') return same(e.owner, run.claudeOwner ?? run.userId);
+  if (e.kind === 'github') return e.share === 'anyone' || same(e.owner, run.githubOwner ?? run.userId);
   return e.share === 'anyone' || same(e.owner, run.userId);
 }
 
@@ -482,6 +613,8 @@ export interface AddInput {
   appOwners?: string[];
   installations?: number[];
   uninstallOthers?: boolean;
+  /** Whether the entry starts disabled (w9741: `fffctl vault put --disable` when restoring a disabled entry). */
+  disabled?: boolean;
 }
 
 export type UpdateInput = Partial<Pick<VaultEntryMeta, 'owner' | 'share' | 'roles' | 'machines' | 'disabled' | 'email' | 'appId' | 'appOwners' | 'installations' | 'uninstallOthers'>>;
@@ -519,6 +652,8 @@ export interface RunSecrets {
 export interface VaultOptions {
   /** data/vault.json */
   file: string;
+  /** w10138: path to vault-picks.json (session id -> entry id); defaults to vault-picks.json beside `file`. */
+  picksFile?: string;
   /** Where the key is, asked at each use (a key loaded or replaced later applies without a restart). */
   key: () => KeySource;
   /** Every value the vault holds, whenever they change: redaction learns them (server/secrets.ts registerSecretValues). */
@@ -530,6 +665,18 @@ export interface VaultOptions {
 
 const HUB_ID = /^[A-Za-z0-9_-]{1,40}$/;
 
+/** Shape-check of vault-picks.json (w10138): version 1 and a string-to-string map of session id to vault entry id. */
+function checkVaultPicks(v: unknown): string | undefined {
+  const c = checkObject(v);
+  if (c) return c;
+  const f = v as Partial<VaultPicksFile>;
+  if (f.version !== 1) return 'not a version 1 vault picks file';
+  const pc = checkObject(f.picks);
+  if (pc) return 'vault picks map is malformed';
+  for (const val of Object.values(f.picks as Record<string, unknown>)) if (typeof val !== 'string') return 'a vault pick entry is malformed';
+  return undefined;
+}
+
 /** Shape-check of a vault file: entries with the fields the code reads. */
 function checkVault(v: unknown): string | undefined {
   const c = checkObject(v);
@@ -538,6 +685,14 @@ function checkVault(v: unknown): string | undefined {
   if (f.version !== 1 || !Array.isArray(f.entries)) return 'not a version 1 vault';
   for (const e of f.entries) if (!e || typeof e.id !== 'string' || typeof e.name !== 'string' || !VAULT_KINDS.includes(e.kind) || !e.sealed || typeof e.keyId !== 'string') return 'an entry is malformed';
   for (const e of f.entries) if (e.fromHub !== undefined && (!e.fromHub || typeof e.fromHub.id !== 'string')) return 'an entry from the hub is malformed';
+  if (f.deleted !== undefined) {
+    const dc = checkObject(f.deleted);
+    if (dc) return 'deleted tombstones are malformed';
+    for (const [k, t] of Object.entries(f.deleted)) {
+      if (!NAME.test(k) || !t || typeof t !== 'object' || typeof t.at !== 'string' || typeof t.fingerprint !== 'string' || !VAULT_KINDS.includes(t.kind)) return 'a deletion tombstone is malformed';
+      if (t.owner !== undefined && typeof t.owner !== 'string') return 'a deletion tombstone is malformed';
+    }
+  }
   return undefined;
 }
 
@@ -574,20 +729,39 @@ export interface HubSync {
 
 export class Vault {
   private readonly o: VaultOptions;
+  private readonly picksFile: string;
   private data: VaultFile = { version: 1, entries: [] };
   private mtime = -1;
-  /** session id → the Claude entry it ran on last (pickClaude's sticky). */
+  /** session id → the Claude entry it ran on last (pickClaude's sticky), persisted to vault-picks.json (w10138). */
   private readonly lastPick = new Map<string, string>();
   /** token fingerprint → session id → when it was picked: a process not yet in the live counts (PENDING_MS). */
   private readonly recent = new Map<string, Map<string, number>>();
 
   constructor(o: VaultOptions) {
     this.o = o;
+    this.picksFile = o.picksFile ?? path.join(path.dirname(o.file), VAULT_PICKS_FILE);
     this.reload();
+    this.loadPicks();
   }
 
   private now() {
     return (this.o.now?.() ?? new Date()).toISOString();
+  }
+
+  /** w10138: load persisted per-session Claude account picks from vault-picks.json on startup. */
+  private loadPicks() {
+    const f = readJsonDurable<VaultPicksFile>(this.picksFile, { check: checkVaultPicks, generations: 1, mode: 0o600 });
+    if (!f?.picks) return;
+    const entries = Object.entries(f.picks).slice(-MAX_LAST_PICKS);
+    for (const [sid, id] of entries) {
+      if (this.byId(id)) this.lastPick.set(sid, id);
+    }
+  }
+
+  /** w10138: atomically persist per-session Claude account picks to vault-picks.json. */
+  private savePicks() {
+    const payload: VaultPicksFile = { version: 1, picks: Object.fromEntries(this.lastPick) };
+    writeJsonOwned(this.picksFile, payload, this.o.chownLike, 1);
   }
 
   /** Read the file again if it changed on disk (fffctl edits it while the portal runs). */
@@ -601,6 +775,16 @@ export class Vault {
     if (m === this.mtime) return;
     this.mtime = m;
     this.data = (m ? readJsonDurable<VaultFile>(this.o.file, { check: checkVault, generations: 0, mode: 0o600 }) : undefined) ?? { version: 1, entries: [] };
+    if (this.lastPick.size) {
+      let pruned = false;
+      for (const [s, id] of this.lastPick) {
+        if (!this.byId(id)) {
+          this.lastPick.delete(s);
+          pruned = true;
+        }
+      }
+      if (pruned) this.savePicks();
+    }
     this.publishValues();
   }
 
@@ -627,6 +811,14 @@ export class Vault {
   list(): VaultEntryMeta[] {
     this.reload();
     return this.data.entries.map((e) => this.meta(e));
+  }
+
+  /** w9741: deletion tombstones recorded when local entries were removed, keyed by entry name. */
+  deleted(): Record<string, VaultTombstone> {
+    this.reload();
+    const out: Record<string, VaultTombstone> = {};
+    for (const [k, t] of Object.entries(this.data.deleted ?? {})) out[k] = { ...t };
+    return out;
   }
 
   private meta(e: VaultEntry): VaultEntryMeta {
@@ -700,8 +892,12 @@ export class Vault {
       const dup = this.data.entries.find((e) => e.fingerprint === fp);
       if (dup) throw new Error(`that value is already in the vault as ${dup.name}`);
       const at = this.now();
-      const meta: VaultEntryMeta = { id: randomBytes(4).toString('hex'), name: i.name, kind: i.kind, ...(i.env ? { env: i.env } : {}), ...(i.owner ? { owner: i.owner } : {}), ...(grant.email ? { email: grant.email } : {}), share, roles: grant.roles, machines: grant.machines, ...app, fingerprint: fp, last4: lastFourOf(i.kind, i.value), createdAt: at, updatedAt: at };
+      const meta: VaultEntryMeta = { id: randomBytes(4).toString('hex'), name: i.name, kind: i.kind, ...(i.env ? { env: i.env } : {}), ...(i.owner ? { owner: i.owner } : {}), ...(grant.email ? { email: grant.email } : {}), share, roles: grant.roles, machines: grant.machines, ...app, ...(i.disabled ? { disabled: true } : {}), fingerprint: fp, last4: lastFourOf(i.kind, i.value), createdAt: at, updatedAt: at };
       this.data.entries.push({ ...meta, sealed: seal(key!, meta, i.value), keyId: keyIdOf(key!) });
+      if (this.data.deleted?.[i.name]) {
+        delete this.data.deleted[i.name];
+        if (!Object.keys(this.data.deleted).length) delete this.data.deleted;
+      }
       return meta;
     }, true);
   }
@@ -751,6 +947,10 @@ export class Vault {
       const e = this.find(from);
       if (from !== to && this.data.entries.some((x) => x.name === to)) throw new Error(`a vault entry named ${to} exists`);
       Object.assign(e, { name: to, updatedAt: this.now() });
+      if (this.data.deleted?.[to]) {
+        delete this.data.deleted[to];
+        if (!Object.keys(this.data.deleted).length) delete this.data.deleted;
+      }
       return this.meta(e);
     }, false);
   }
@@ -759,7 +959,18 @@ export class Vault {
     return this.change(() => {
       const e = this.find(name);
       this.data.entries = this.data.entries.filter((x) => x.id !== e.id);
-      for (const [s, id] of this.lastPick) if (id === e.id) this.lastPick.delete(s);
+      let pickChanged = false;
+      for (const [s, id] of this.lastPick) {
+        if (id === e.id) {
+          this.lastPick.delete(s);
+          pickChanged = true;
+        }
+      }
+      if (pickChanged) this.savePicks();
+      if (!e.fromHub) {
+        this.data.deleted ??= {};
+        this.data.deleted[e.name] = { at: this.now(), fingerprint: e.fingerprint, kind: e.kind, ...(e.owner ? { owner: e.owner } : {}) };
+      }
       return this.meta(e);
     }, false);
   }
@@ -905,8 +1116,9 @@ export class Vault {
       fps.add(fp);
       take.push(i);
     }
+    const canRename = (e: VaultEntry, i: LentClaude) => e.name !== i.name && !this.data.entries.some((x) => x.name === i.name && x.id !== e.id);
     const unchanged = (e: VaultEntry, i: LentClaude) =>
-      e.kind === (i.kind ?? 'claude') && e.fingerprint === fingerprintOf(i.value) && same(e.owner, i.owner) && (e.email ?? '') === (i.email ?? '') && e.share === i.share && e.roles.join() === i.roles.join() && e.machines.join() === i.machines.map((m) => m.toLowerCase()).join() && !e.disabled;
+      !canRename(e, i) && e.kind === (i.kind ?? 'claude') && e.fingerprint === fingerprintOf(i.value) && same(e.owner, i.owner) && (e.email ?? '') === (i.email ?? '') && e.share === i.share && e.roles.join() === i.roles.join() && e.machines.join() === i.machines.map((m) => m.toLowerCase()).join() && !e.disabled;
     // Nothing to write when every entry is as the hub has it (the hub sends again every ten minutes).
     this.reload();
     const now = this.data.entries.filter((e) => e.fromHub);
@@ -926,18 +1138,26 @@ export class Vault {
         Object.assign(e, { fingerprint: fingerprintOf(i.value), last4: lastFourOf(i.kind ?? 'claude', i.value), rotatedAt: at, sealed: seal(key!, e, i.value), keyId: keyIdOf(key!) });
       };
       const wanted = new Set(take.map((i) => i.id));
+      let pickChanged = false;
       for (const e of [...this.data.entries]) {
         if (!e.fromHub || wanted.has(e.fromHub.id)) continue;
         this.data.entries = this.data.entries.filter((x) => x.id !== e.id);
-        for (const [s, id] of this.lastPick) if (id === e.id) this.lastPick.delete(s);
+        for (const [s, id] of this.lastPick) {
+          if (id === e.id) {
+            this.lastPick.delete(s);
+            pickChanged = true;
+          }
+        }
         out.removed.push(e.name);
       }
+      if (pickChanged) this.savePicks();
       for (const i of take) {
         const fp = fingerprintOf(i.value);
         const clash = (e: VaultEntry) => this.data.entries.find((x) => x.fingerprint === fp && x.id !== e.id);
         let e = this.data.entries.find((x) => x.fromHub?.id === i.id);
         if (e) {
           if (unchanged(e, i)) continue;
+          if (canRename(e, i)) e.name = i.name;
           if (e.fingerprint !== fp) {
             const dup = clash(e);
             if (dup) {
@@ -999,6 +1219,16 @@ export class Vault {
     return this.data.entries.some((e) => e.kind === 'claude' && !e.disabled && same(e.owner, person) && !!this.open(key, e));
   }
 
+  /**
+   * Whether `person` has an Antigravity (Google) pool: an enabled Antigravity sign-in they own that the key opens (w10803).
+   */
+  hasAgyFor(person: string): boolean {
+    this.reload();
+    const { key } = this.key();
+    if (!key) return false;
+    return this.data.entries.some((e) => e.kind === 'antigravity' && !e.disabled && same(e.owner, person) && !!this.open(key, e));
+  }
+
   /** Every enabled Antigravity CLI sign-in the key opens, with its bundle: the daily check's list (server/agyAccounts.ts, w8013). */
   agySignIns(): { entry: VaultEntryMeta; token: string }[] {
     this.reload();
@@ -1022,6 +1252,38 @@ export class Vault {
   /** w8996: the enabled Antigravity sign-in of that entry name (config orchestrator.agySignIn), with its value, or undefined. */
   agyByName(name: string): { entry: VaultEntryMeta; token: string } | undefined {
     return this.agySignIns().find((x) => x.entry.name === name);
+  }
+
+  /**
+   * w9028: the Antigravity sign-in config orchestrator.agySignIn names, read the way claudeAccounts reads a Claude pin:
+   * "vault:<entry name>" (that one entry), "pool:<login>" (the oldest sign-in in that person's own pool: one they own, never
+   * a shared one of someone else's), or a bare entry name (w8996's form, read as "vault:<name>" so the live "agy-ben" keeps
+   * working with no config change). Undefined when it names none the key opens.
+   */
+  agyForPin(pin: string): { entry: VaultEntryMeta; token: string } | undefined {
+    const p = parseAgyPin(pin);
+    if (!p) return undefined;
+    if (p.pool) return this.agySignIns().find((x) => same(x.entry.owner, p.pool));
+    return this.agyByName(p.name!);
+  }
+
+  /**
+   * w9028: every person's subscriptions, Claude tokens and Antigravity sign-ins alike: the enabled entries of a subscription
+   * kind they own, keyed by owner (lower case), each kind oldest first. One store (vault.json), one shape (VaultEntry), one
+   * owner field: what `fffctl vault list` and system_status show as a person's pool. Entries with no owner are left out (no
+   * pool holds them). Values are never read here.
+   */
+  subscriptions(): Map<string, VaultEntryMeta[]> {
+    this.reload();
+    const out = new Map<string, VaultEntryMeta[]>();
+    for (const e of this.data.entries) {
+      if (!(SUBSCRIPTION_KINDS as readonly string[]).includes(e.kind) || e.disabled || !e.owner) continue;
+      const list = out.get(e.owner.toLowerCase()) ?? [];
+      list.push(this.meta(e));
+      out.set(e.owner.toLowerCase(), list);
+    }
+    for (const list of out.values()) list.sort((a, b) => SUBSCRIPTION_KINDS.indexOf(a.kind as SubscriptionKind) - SUBSCRIPTION_KINDS.indexOf(b.kind as SubscriptionKind));
+    return out;
   }
 
   /** Every enabled Gemini entry the key opens, with its value: the daily check's list (server/geminiAccounts.ts, w8013). */
@@ -1116,15 +1378,24 @@ export class Vault {
       // `priority`: the token a new worker would get now (w979), at most one per pool; none when nothing may serve a worker.
       const pick = pickPool(list.map((x) => x.t), { orchestrator: false, limits, now });
       const first = pick.token?.id;
-      // Listed as the picker reads it (w1659): the tokens a worker may take first, each part by the soonest weekly reset (w2722),
+      // Listed as the picker reads it (w1659, hybrid w9194): the tokens a worker may take first, each part ranked by
+      // rankPoolTokens (weekly-only by soonest reset, 5-hour by weighted score, mixed by best 5-hour vs soonest weekly-only),
       // with the states it read (the near-reset caps need the whole pool, w1539).
-      const takes = (x: { t: PoolToken }) => (usable(pick.views.get(x.t.id)!) ? 0 : 1);
-      out.set(person, [...list].sort((a, b) => takes(a) - takes(b) || pickOrder(a.t, b.t)).map(({ e, t }) => ({ entry: this.meta(e), view: pick.views.get(t.id)!, live: t.others, priority: t.id === first })));
+      const byId = new Map(list.map((x) => [x.t.id, x] as const));
+      const okTokens = rankPoolTokens(list.filter((x) => usable(pick.views.get(x.t.id)!)).map((x) => x.t), limits, now);
+      const restTokens = rankPoolTokens(list.filter((x) => !usable(pick.views.get(x.t.id)!)).map((x) => x.t), limits, now);
+      out.set(
+        person,
+        [...okTokens, ...restTokens].map((t) => {
+          const e = byId.get(t.id)!.e;
+          return { entry: this.meta(e), view: pick.views.get(t.id)!, live: t.others, priority: t.id === first };
+        }),
+      );
     }
     return out;
   }
 
-  /** The fingerprint of the Claude entry a session ran on last (this portal run), for attributing its stopped session. */
+  /** The fingerprint of the Claude entry a session ran on last (persisted across restarts, w10138), for attributing its stopped session. */
   lastPickOf(sessionId: string): string | undefined {
     const id = this.lastPick.get(sessionId);
     return id ? this.byId(id)?.fingerprint : undefined;
@@ -1148,7 +1419,7 @@ export class Vault {
       return out;
     }
     // One value per variable: the run's person's own entry first, then by name (two entries giving GH_TOKEN never race).
-    const order = (e: VaultEntryMeta) => `${same(e.owner, run.userId) ? 0 : 1}${e.name}`;
+    const order = (e: VaultEntryMeta) => `${same(e.owner, e.kind === 'github' ? (run.githubOwner ?? run.userId) : run.userId) ? 0 : 1}${e.name}`;
     for (const e of [...granted].sort((a, b) => order(a).localeCompare(order(b)))) {
       if (e.kind === 'claude') continue;
       const name = e.kind === 'github' ? 'GH_TOKEN' : e.env;
@@ -1179,10 +1450,16 @@ export class Vault {
         const v = this.open(key, e);
         if (v) {
           if (run.sessionId) {
+            const prev = this.lastPick.get(run.sessionId);
             this.lastPick.delete(run.sessionId);
             this.lastPick.set(run.sessionId, e.id);
             // Oldest first: a portal that runs for months keeps the last few thousand sessions' picks only.
-            if (this.lastPick.size > 5000) this.lastPick.delete(this.lastPick.keys().next().value!);
+            let evicted = false;
+            if (this.lastPick.size > MAX_LAST_PICKS) {
+              this.lastPick.delete(this.lastPick.keys().next().value!);
+              evicted = true;
+            }
+            if (prev !== e.id || evicted) this.savePicks();
             const r = this.recent.get(e.fingerprint) ?? new Map<string, number>();
             r.set(run.sessionId, now);
             this.recent.set(e.fingerprint, r);
@@ -1192,6 +1469,10 @@ export class Vault {
         }
         tried.add(pick.token.id);
         out.problems.push(`vault entry ${pick.token.name} does not open with this key (rotate it)`);
+      }
+      if (!out.claude && run.sessionId && sticky && tried.has(sticky)) {
+        this.lastPick.delete(run.sessionId);
+        this.savePicks();
       }
     }
     return out;
@@ -1230,10 +1511,16 @@ export interface VaultContext {
   agyPath?: () => string | undefined;
   /** w8912: the Gemini model a person picked for agy (Settings, modelPrefs.ts geminiModelIdOf); undefined: agy's default. */
   agyModelFor?: (person: string | undefined) => string | undefined;
+  /** w9491: why the portal's weekly Gemini cap keeps it off this Antigravity sign-in now, and until when (server/agyCap.ts); undefined: free. */
+  agyHeld?: (signInName: string) => { why: string; until?: string } | undefined;
   /** A run that wanted a vault Claude token and fell back, or an entry that would not open: for the log and system_status. */
   onProblem?: (line: string) => void;
   /** Whether a GitHub token may be handed out (not refused by GitHub, not expired: server/githubTokens.ts, w868). */
   githubUsable?: (fingerprint: string) => boolean;
+  /** Whether `person`'s usable vault GitHub token can reach `repo` ("owner/name", w9511). */
+  githubCanReach?: (person: string, repo: string) => boolean;
+  /** `person`'s GitHub noreply commit identity (`{ name: login, email: "<id>+<login>@users.noreply.github.com" }`, w10192). */
+  githubIdentity?: (person: string | undefined) => { name: string; email: string } | undefined;
   /** A GitHub entry was given to a run: its last use on the vault page. */
   onGithubUse?: (entry: VaultEntryMeta, what: string) => void;
   /**

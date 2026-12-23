@@ -9,8 +9,9 @@
 // link and pastes the code on the vault page, the portal seals the files agy wrote as one `antigravity` vault entry
 // (vault.ts agyBundleProblem) and deletes the HOME. Neither the code nor the files pass through a chat, a log or config.json.
 //
-// No run is given an entry yet (vault.ts `eligible`). AgyAccounts checks each once a day with `agy usage` (the plan's quota
-// as agy prints it) in a fresh private HOME holding the entry's files, and once at sign-in with a one-word prompt; when agy
+// A run on agy gets its person's entry (server/secrets.ts, vault.ts agyFor). AgyAccounts checks each as often as the Claude
+// accounts are polled (w9097: config usagePollMinutes, default 15; it was once a day) with `agy usage` (the plan's quota as agy
+// prints it, no model call) in a fresh private HOME holding the entry's files, and once at sign-in with a one-word prompt; when agy
 // refreshed the sign-in during a check, the vault takes the new files. Every agy process gets a minimal environment of its own
 // (never the portal's), and everything it prints is masked before it is kept.
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
@@ -24,9 +25,10 @@ import {
   type VaultEntryMeta,
 } from "./vault.ts";
 import { PINNED_AGY } from "./uvGhPin.ts";
-import type { AgyAccountHealth, AgySignInView } from "../shared/types.ts";
+import type { AgyAccountHealth, AgyPlan, AgyQuotaGroup, AgySignInView, UsageMeter } from "../shared/types.ts";
 
-export const AGY_CHECK_EVERY_MS = 24 * 60 * 60_000;
+/** How often each sign-in's quota is read when the portal gives no interval (AgyDeps.checkEveryMs). */
+export const AGY_CHECK_EVERY_MS = 15 * 60_000;
 export const AGY_SIGNIN_TTL_MS = 15 * 60_000;
 const LINK_WAIT_MS = 60_000;
 const CODE_WAIT_MS = 90_000;
@@ -57,6 +59,15 @@ export interface AgyDeps {
   pinned?: typeof PINNED_AGY;
   now?: () => number;
   log?: (line: string) => void;
+  /**
+   * w9097: what open pages show of the sign-ins may have changed (a check finished, a sign-in came or went), as UsageTracker's
+   * `changed` for the Claude accounts: the portal pushes the new list over /ws. Called after the change, never inside it.
+   */
+  changed?: () => void;
+  /** w9097: how often each sign-in is checked, read afresh: the Claude accounts' poll interval (UsageTracker.interval). */
+  checkEveryMs?: () => number;
+  /** w9226: called whenever `agy usage` returns a Gemini quota reading, so QuotaCalibration can record the time series. */
+  onQuota?: (sample: { at: string; name: string; fingerprint: string; weeklyPct?: number; weeklyResetsAt?: string; fiveHourPct?: number; fiveHourResetsAt?: string }) => void;
   fetch?: (url: string) => Promise<{
     ok: boolean;
     status: number;
@@ -330,7 +341,7 @@ export class AgyRunner {
 
   private exec(cmd: string, args: string[], cwd: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      const p = nodeSpawn(cmd, args, { cwd, stdio: "ignore" });
+      const p = nodeSpawn(cmd, args, { cwd, stdio: "ignore", windowsHide: true });
       p.on("error", reject);
       p.on("exit", (c) =>
         c === 0 ? resolve() : reject(new Error(`${cmd} exited ${c}`)),
@@ -348,7 +359,7 @@ export class AgyRunner {
   /** agy in a pseudo-terminal (it shows its sign-in only on one; measured: piped, it asks for a -p prompt). */
   pty(agy: string, args: string[], home: string): ChildProcess {
     const sp =
-      this.d.spawn ?? ((c, a, o) => nodeSpawn(c, a, { ...o, stdio: "pipe" }));
+      this.d.spawn ?? ((c, a, o) => nodeSpawn(c, a, { ...o, stdio: "pipe", windowsHide: true }));
     // w8912: Windows has no pty module, and needs none: `agy acp --login` with plain pipes prints the sign-in link and
     // "Then paste the authorization code ... and press Enter:", reads the code from stdin and exits once signed in, and it
     // waits for the code without a limit (measured on LothDesktop, agy 1.5.23: still waiting at 100 s; `agy -p` gives up
@@ -373,7 +384,7 @@ export class AgyRunner {
     const sp =
       this.d.spawn ??
       ((c, a, o) =>
-        nodeSpawn(c, a, { ...o, stdio: ["ignore", "pipe", "pipe"] }));
+        nodeSpawn(c, a, { ...o, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }));
     const t0 = Date.now();
     return new Promise((resolve) => {
       const p = sp(agy, args, { cwd: home, env: agyEnv(home, this.d.platform ?? process.platform) });
@@ -428,12 +439,70 @@ export function readPrintJson(out: string): { model?: string; reply?: string } {
   return { ...(model ? { model } : {}), ...(reply ? { reply } : {}) };
 }
 
+const WINDOW =
+  /^(.*?)\s*\b(weekly|five[\s-]*hours?|5[\s-]*h(?:ours?)?)\b(?:\s*limit)?\b(.*)$/i;
+const PCT = /(\d{1,3}(?:\.\d+)?)\s*%/;
+const ISO = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/;
+
+/**
+ * w9018: `agy usage`'s quota lines as meters. agy 1.5.23 prints one line per group and window (measured on the hub, the
+ * daily check of agy-ben, 2026-12-11): "Gemini Models Weekly Limit Remaining 83% 2026-12-17T05:36:48Z", "Gemini Models Five
+ * Hour Limit Remaining 90% 2026-12-11T23:13:26Z", "Claude and GPT models Weekly Limit Remaining 100%". The share is what
+ * remains unless the line says "used"; the meter holds the share used, as the Claude meters do. Table rules and column bars
+ * are ignored; a line without a window and a percent is not a meter, so a format agy changes reads as no quota, not a wrong one.
+ */
+/**
+ * w9202: a sign-in for spend_report's Gemini lines: its name and its last quota reading ("agy-ben: Gemini weekly 100% used,
+ * resets 2026-12-17 05:36 UTC, checked 2026-12-14 18:00 UTC"). No email, no token.
+ */
+export function agySignInLine(h: Pick<AgyAccountHealth, "name" | "checkedAt" | "quota">): string {
+  const when = (iso?: string) => (iso ? ` (resets ${iso.slice(0, 16).replace("T", " ")} UTC)` : "");
+  const meters = (h.quota ?? []).flatMap((g) => [
+    ...(g.weekly ? [`${g.group} weekly ${Math.round(g.weekly.percent)}% used${when(g.weekly.resetsAt)}`] : []),
+    ...(g.fiveHour ? [`${g.group} 5-hour ${Math.round(g.fiveHour.percent)}% used${when(g.fiveHour.resetsAt)}`] : []),
+  ]);
+  const checked = h.checkedAt ? `, checked ${new Date(h.checkedAt).toISOString().slice(0, 16).replace("T", " ")} UTC` : "";
+  return meters.length ? `${h.name}: ${meters.join("; ")}${checked}` : `${h.name}${h.checkedAt ? `: no quota read${checked}` : ": not checked yet"}`;
+}
+
+export function parseAgyUsage(lines: string[]): AgyQuotaGroup[] {
+  const groups = new Map<string, AgyQuotaGroup>();
+  for (const raw of lines) {
+    const line = raw.replace(/[│┃|║]/g, " ").replace(/\s+/g, " ").trim();
+    const w = WINDOW.exec(line);
+    const pct = PCT.exec(line);
+    if (!w || !pct) continue;
+    const name = w[1].replace(/[\s:,-]+$/, "").trim() || "Plan";
+    const weekly = /^weekly$/i.test(w[2]);
+    const n = Math.max(0, Math.min(100, Number(pct[1])));
+    const used = /\bused\b/i.test(line) && !/\bremaining\b|\bleft\b/i.test(line);
+    const reset = ISO.exec(line)?.[0];
+    const at = reset ? Date.parse(reset) : NaN;
+    const meter: UsageMeter = {
+      label: `${name} ${weekly ? "weekly" : "5-hour"}`,
+      percent: used ? n : 100 - n,
+      ...(Number.isFinite(at) ? { resetsAt: new Date(at).toISOString() } : {}),
+    };
+    const key = name.toLowerCase();
+    const g = groups.get(key) ?? { group: name };
+    if (weekly) g.weekly ??= meter;
+    else g.fiveHour ??= meter;
+    groups.set(key, g);
+  }
+  return [...groups.values()];
+}
+
 /** The daily check of every Antigravity CLI sign-in in the vault. */
 export class AgyAccounts {
   private readonly health = new Map<string, AgyAccountHealth>();
   private readonly seen = new Map<string, string>();
+  /** w9018: every fingerprint each sign-in had in this process: a session keeps the one it started on after a refresh rotates it. */
+  private readonly prints = new Map<string, Set<string>>();
   private timer?: ReturnType<typeof setInterval>;
-  private busy = false;
+  /** The pass running now, and what was asked while it ran (w9097: a Refresh usage mid-pass is a pass of its own after it). */
+  private pass?: Promise<void>;
+  private queued?: { force: boolean; prompt: boolean };
+  private notifyDue = false;
   readonly runner: AgyRunner;
   readonly d: AgyDeps;
 
@@ -448,7 +517,8 @@ export class AgyAccounts {
 
   start() {
     void this.tick();
-    this.timer = setInterval(() => void this.tick(), 10 * 60_000);
+    // Each minute: a sign-in whose last check is older than checkEveryMs is checked; the rest are left alone.
+    this.timer = setInterval(() => void this.tick(), 60_000);
     this.timer.unref?.();
     return this;
   }
@@ -468,9 +538,31 @@ export class AgyAccounts {
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  /**
+   * w9202 / w9226: the sign-in a spend account key names (`account agy:<fingerprint>`, `Antigravity sign-in <name> (...)`,
+   * or a bare sign-in name), by its vault entry's fingerprint now or before a refresh, or by entry name. Nothing that names
+   * the Google account.
+   */
+  signInOf(account: string): AgyAccountHealth | undefined {
+    const all = this.list();
+    const named = /^Antigravity sign-in ([a-z0-9._-]+)/i.exec(account)?.[1];
+    if (named) return all.find((h) => h.name.toLowerCase() === named.toLowerCase());
+    const fp = account.replace(/^account /, "").replace(/^agy:/, "");
+    if (fp && fp !== account) {
+      return all.find((h) => h.fingerprint === fp || this.prints.get(h.name)?.has(fp));
+    }
+    return all.find((h) => h.name.toLowerCase() === account.toLowerCase());
+  }
+
   private base(e: VaultEntryMeta): AgyAccountHealth {
+    const key = e.id || e.name;
+    const seen = this.prints.get(key) ?? this.prints.get(e.name) ?? new Set<string>();
+    seen.add(e.fingerprint);
+    this.prints.set(key, seen);
+    this.prints.set(e.name, seen);
     return {
       name: e.name,
+      fingerprint: e.fingerprint,
       checkedAt: 0,
       ok: false,
       ...(e.owner ? { owner: e.owner } : {}),
@@ -478,35 +570,69 @@ export class AgyAccounts {
     };
   }
 
-  /** Check each sign-in not checked within AGY_CHECK_EVERY_MS (a new one at once, with the prompt); `force` checks all now. */
-  async tick(force = false, prompt = false): Promise<void> {
-    if (this.busy) return;
-    this.busy = true;
+  /** Tell the portal once, after the current step, that what pages show may have changed (w9097). */
+  private notify() {
+    if (this.notifyDue || !this.d.changed) return;
+    this.notifyDue = true;
+    setImmediate(() => {
+      this.notifyDue = false;
+      try {
+        this.d.changed?.();
+      } catch (e) {
+        this.d.log?.(`antigravity: pushing the sign-ins to open pages failed: ${String((e as Error)?.message ?? e)}`);
+      }
+    });
+  }
+
+  /**
+   * Check each sign-in not checked within checkEveryMs (a new one at once, with the prompt); `force` checks all now.
+   * One pass at a time: a call during a pass is run again after it (w9097: before, a Refresh usage that came while the
+   * daily pass ran did nothing), and the promise is the end of the pass that covers the call.
+   */
+  tick(force = false, prompt = false): Promise<void> {
+    this.queued = { force: force || !!this.queued?.force, prompt: prompt || !!this.queued?.prompt };
+    this.pass ??= this.passes();
+    return this.pass;
+  }
+
+  private async passes(): Promise<void> {
+    await null;
     try {
-      const all = this.d.vault()?.agySignIns() ?? [];
-      const live = new Set(all.map((x) => x.entry.name));
-      for (const n of [...this.health.keys()])
-        if (!live.has(n)) this.health.delete(n);
-      for (const { entry, token } of all) {
-        const h = this.health.get(entry.name);
-        const fresh = this.seen.get(entry.name) === undefined;
-        if (
-          !force &&
-          h?.checkedAt &&
-          this.now() - h.checkedAt < AGY_CHECK_EVERY_MS
-        )
-          continue;
-        const was = h?.ok;
-        const got = await this.check(entry, token, prompt || fresh);
-        this.health.set(entry.name, got);
-        this.seen.set(entry.name, entry.fingerprint);
-        if (was !== got.ok)
-          this.d.log?.(
-            `antigravity: ${entry.name} ${got.ok ? `signed in${got.model ? ` (${got.model} answered)` : ""}` : `failed: ${got.error}`}`,
-          );
+      while (this.queued) {
+        const q = this.queued;
+        this.queued = undefined;
+        await this.checkAll(q.force, q.prompt);
       }
     } finally {
-      this.busy = false;
+      this.pass = undefined;
+      this.notify();
+    }
+  }
+
+  private async checkAll(force: boolean, prompt: boolean): Promise<void> {
+    const all = this.d.vault()?.agySignIns() ?? [];
+    const live = new Set(all.map((x) => x.entry.name));
+    for (const n of [...this.health.keys()])
+      if (!live.has(n)) this.health.delete(n);
+    this.notify();
+    for (const { entry, token } of all) {
+      const h = this.health.get(entry.name);
+      const fresh = this.seen.get(entry.name) === undefined;
+      if (
+        !force &&
+        h?.checkedAt &&
+        this.now() - h.checkedAt < (this.d.checkEveryMs?.() ?? AGY_CHECK_EVERY_MS)
+      )
+        continue;
+      const was = h?.ok;
+      const got = await this.check(entry, token, prompt || fresh);
+      this.health.set(entry.name, got);
+      this.seen.set(entry.name, entry.fingerprint);
+      this.notify();
+      if (was !== got.ok)
+        this.d.log?.(
+          `antigravity: ${entry.name} ${got.ok ? `signed in${got.model ? ` (${got.model} answered)` : ""}` : `failed: ${got.error}`}`,
+        );
     }
   }
 
@@ -531,6 +657,20 @@ export class AgyAccounts {
         .map((l) => l.trim())
         .filter(Boolean);
       h.usage = lines.slice(0, 20);
+      const quota = parseAgyUsage(h.usage);
+      if (quota.length) {
+        h.quota = quota;
+        const gem = quota.find((g) => /gemini/i.test(g.group)) ?? quota[0];
+        if (gem && (gem.weekly || gem.fiveHour)) {
+          this.d.onQuota?.({
+            at: new Date(h.checkedAt).toISOString(),
+            name: entry.name,
+            fingerprint: entry.fingerprint,
+            ...(gem.weekly ? { weeklyPct: gem.weekly.percent, ...(gem.weekly.resetsAt ? { weeklyResetsAt: gem.weekly.resetsAt } : {}) } : {}),
+            ...(gem.fiveHour ? { fiveHourPct: gem.fiveHour.percent, ...(gem.fiveHour.resetsAt ? { fiveHourResetsAt: gem.fiveHour.resetsAt } : {}) } : {}),
+          });
+        }
+      }
       if (u.code !== 0 || /sign in|not logged|not signed/i.test(u.out)) {
         h.error = `agy usage: ${lines.slice(-2).join(" ").slice(0, 200) || `exit ${u.code}`}`;
         return h;
@@ -585,15 +725,39 @@ export class AgyAccounts {
     }
   }
 
+  /**
+   * w9018: each sign-in for the usage sheet: its last check's quota and the portal's agents on it, by the account key their
+   * process started on (`agy:<fingerprint>`, server/usage.ts accountKeyOf). Nothing that names the Google account or opens it.
+   */
+  plans(
+    sessions: { id: string; source: string; live: boolean }[],
+  ): AgyPlan[] {
+    return this.list().map((h) => {
+      const fps = this.prints.get(h.name) ?? new Set<string>();
+      const on = sessions.filter(
+        (s) => s.source.startsWith("agy:") && fps.has(s.source.slice(4)),
+      );
+      return {
+        name: h.name,
+        ...(h.owner ? { owner: h.owner } : {}),
+        checkedAt: h.checkedAt,
+        ok: h.ok,
+        ...(h.error ? { error: h.error } : {}),
+        ...(h.quota ? { quota: h.quota } : {}),
+        sessionIds: on.map((s) => s.id),
+        live: on.filter((s) => s.live).length,
+      };
+    });
+  }
+
   statusLines(): string[] {
     return this.list().map((h) => {
       const who = `${h.name}${h.owner ? ` (${h.owner}${h.email ? `, ${h.email}` : ""})` : ""}`;
-      const unused = "no run uses it yet (held for an Antigravity CLI runtime)";
       if (!h.checkedAt)
-        return `Antigravity CLI sign-in (w8013): ${who}: not checked yet; ${unused}`;
+        return `Antigravity CLI sign-in (w8013): ${who}: not checked yet`;
       const at = new Date(h.checkedAt).toISOString();
       if (!h.ok)
-        return `WARNING: Antigravity CLI sign-in (w8013): ${who}: the check at ${at} failed: ${h.error}; ${unused}`;
+        return `WARNING: Antigravity CLI sign-in (w8013): ${who}: the check at ${at} failed: ${h.error}`;
       const usage = h.usage?.length
         ? `agy usage: ${h.usage.slice(0, 6).join(" | ")}`
         : "agy usage printed nothing";
@@ -601,7 +765,7 @@ export class AgyAccounts {
         h.model || h.reply
           ? `; ${h.model ?? "the default model"} answered "${h.reply ?? ""}" in ${((h.latencyMs ?? 0) / 1000).toFixed(1)} s`
           : "";
-      return `Antigravity CLI sign-in (w8013): ${who}: checked at ${at}${asked}; ${usage}${h.refreshed ? "; refreshed" : ""}; ${unused}`;
+      return `Antigravity CLI sign-in (w8013): ${who}: checked at ${at}${asked}; ${usage}${h.refreshed ? "; refreshed" : ""}`;
     });
   }
 }

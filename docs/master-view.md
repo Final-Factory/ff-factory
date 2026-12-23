@@ -287,6 +287,19 @@ it.
   longer waiting on you" (`…-done`) and offers nothing; a project not read yet draws neither. Every card carries
   `data-card="<pid>:<key>"`. An opened question's "What it is", "After the answer", "Pull requests", "Look at" and "The
   end of its last report" stand as small labels over their text (`labelParts`, shared/notices.ts).
+- **Approve a delegation, and say how a permission was answered (w9012, ben).** A delegation notice whose card waits
+  offers **Approve** (`…-answer-approve`) beside **Answer**: it posts to that project's own
+  `<base>/api/delegations/<id>/approve` (master.ts `approveDelegation`), so that project checks the person's own cookie
+  and records them as the approver, as the Approve on the standing agent's page does; rejecting with a reason stays on
+  the card. Once answered the row says how: "Allowed", "Denied", "Approved", "Rejected", with "by <name>" when someone
+  else answered, or "Approved automatically" (`…-done`, `data-answer="allow|deny|approve|reject"`). Each project's
+  `/api/for-me` sends `answered`, the worker permission prompts answered lately that were the person's to see (their own
+  workers', or answered by them), kept in the server's memory only (`PermissionAnswers`, server/forMePoll.ts: the last 200,
+  for 3 days), and `decided`, the delegations decided in the last 3 days, from the delegations themselves
+  (`decidedDelegations`); `noticeLink` matches one to a notice the way it matches a card. A permission answered before a
+  restart, or anything older, says "No longer waiting on you". **Answer**
+  has no chevron: beside an opened notice's fold mark, two alike chevrons said "open here" and "go there" the same way.
+  The portal owners' All projects chat (OrchestratorView since w9008) offers the same since w9956 (§14).
 - **Nothing in it (w8938).** The words are in shared/masterChat.ts, so `node --test` reads them. The chat with no line
   is the project chat's own first screen (`.orch-empty`): a heading, one line on how a message finds its project, and
   `masterStarters`, three first messages. A starter's chip keeps the short words and its message names every project
@@ -435,3 +448,79 @@ work, `ledger: 'portal'`, w8945); the Final Factory tab's Dispatcher and Workers
   projects as before, and `#/portal/...` is a missing page for them. A login without the portal still sees the hub's
   Dispatcher unscoped, as before.
 - Tests: `server/ledgerScope.test.ts` (routes, scoping both ways), `e2e/allProjectsViews.spec.ts` (desktop and phone).
+
+## 14. Unified master orchestrator (w9008)
+
+Ben (w9008): every message sent in the master ("All projects") chat should go directly into the master orchestrator chat
+itself—no pre-send auto-routing bypass—the master chat feed should not mix in messages from other projects' chats, and
+the master view should reuse the standard orchestrator layout (Sidebar with Computers/Overview/Dispatcher, OrchestratorView,
+and WaitingPanel) instead of a separate top-bar `Chat | Dispatcher | Workers | Computers` layout (`AllProjectsViews`).
+
+- **Standard orchestrator Shell for portal owners.** For any login holding the portal grant (`tabsPortal`), clicking
+  **All projects** opens the hub's standard `Shell` (`#/` on a portal-only hub, `#/portal` on a legacy hub), rendering the
+  same `Sidebar` (Orchestrator, Dispatcher, Overview, Computers, AttentionList, Standing agents), `OrchestratorView`
+  connected directly to `app.portalOrchestratorId`, and `WaitingPanel` (`>=1280px` side panel, or `#/portal/waiting` /
+  `#/waiting` on narrow/phone). `AllProjectsViews`, `PortalWorkersBoard`, and `PortalComputersBoard` are removed;
+  `OverviewBoard` and `DispatcherPanel` handle both `'portal'` and `'project'` scopes. Non-portal multi-project members
+  (who have no portal orchestrator on the hub) keep `MasterView`.
+- **Other people's rows: one per person (w9026).** A portal owner has two personal orchestrators (project and
+  `portal: true`). `chatOwner` (`web/src/chatRows.ts`) names only the project one, and the Sidebar's other-people rows
+  come from `otherChats`: deduplicated by `userId`, and never the viewer's own sessions, so in All projects the viewer's
+  project orchestrator does not show as a second row (`server/sidebarChats.test.ts`).
+- **Isolated master chat feed.** `OrchestratorView` displays only the master orchestrator's own transcript; messages from
+  other projects' chats are never merged into it.
+- **Orchestrator-driven routing (`route_to_project`, `shared/projectRoute.ts`, `server/projectRoute.ts`).** Every message
+  sent in All projects lands directly in the master orchestrator with zero pre-send `POST /api/master/route` calls. The
+  master orchestrator decides whether to handle portal-wide work itself (`request_work`) and/or route one or more parts of
+  a message to target projects via `route_to_project` (`POST /internal/route` + `POST /internal/route-reply` on cells, or
+  in-process delivery for a built-in hub project on legacy hubs), enforcing per-person grants (`projects.tabsFor`) and
+  relaying each target project orchestrator's initial reply back as `[routed reply <id>]`.
+- **Project-to-master direct messaging (`message_master`, `shared/masterMessage.ts`, `server/masterMessage.ts`, w10694).**
+  A person's project-cell orchestrator (or built-in hub project orchestrator) can message that same person's All projects
+  (master) orchestrator directly instead of asking the user to copy-paste into the All projects chat. Following the
+  hub-initiated cell channel ([multi-project.md §4.5](multi-project.md#45-the-hub-cell-channel)), cells queue outbound
+  messages in `MasterOutbox` (`POST /internal/master-outbox`, polled by the hub every 5 s); `MasterInbox` at the hub
+  independently validates per-person project and portal grants, deduplication, in-flight caps (4), and hourly/harness
+  loop guards (3 harness turns without a human message; 12/hr), delivers the message as a system line tagged
+  `[from <project> orchestrator <id>]` (never `from: 'human'`, so all `personTurn` approval gates stay intact), polls for
+  the master orchestrator's turn to finish, and posts the outcome back via `POST /internal/master-reply` as
+  `[master reply <id>]`. Tests: `server/masterMessage.test.ts`.
+- Tests: `server/projectRoute.test.ts`, `server/ledgerScope.test.ts`, `e2e/unifiedMasterChat.spec.ts`,
+  `e2e/allProjectsViews.spec.ts`, `e2e/portalViewsProbe.spec.ts`.
+- **Its notices lead to their answers too (w9956, ben).** The portal orchestrator's transcript (Transcript.tsx
+  `NoticeRow`) offers what MasterView's notices do (§10, w8979, w9012), from the same pieces in
+  web/src/components/NoticeAnswer.tsx: `noticeLink` matches each notice to a card of the page's own Waiting on you list
+  (`cardsOf(useOnYou().list.items)`) or to `answered`/`decided` of `GET /api/for-me?ledger=portal` (read again when a
+  permission or delegation leaves the list), a permission's notice knowing the same worker's notice before it. A
+  permission gets Allow and Deny (`notice-<seq>-answer-allow`, `-deny`; `POST /api/sessions/<id>/permission`), a
+  delegation Approve (`-approve`; `POST /api/delegations/<id>/approve`) beside Answer (`-go`), and an answered one
+  `notice-<seq>-done` with `data-answer`, in the same words (`doneWords`). Only OrchestratorView with `session.portal`
+  sets the `NoticeSourceProvider`; elsewhere a notice offers nothing, as before. Answer opens Waiting on you at its card
+  (`openOnYou`); the panel scrolls it into view (to the top on the phone's page) and rings it for 1.5 s (`.flash` on the
+  card), on every press (`waitOpenN`), so a press for a card already open still shows where it is (a critic).
+  e2e/portalNoticeActions.spec.ts.
+
+## 15. Reply to a person, links in a line, and the project chat's question (w9011)
+
+Ben (w9011): the All projects chat (`MasterView`, the chat of a member with no portal grant, §14) should offer Reply on
+another person's message, link the request ids and pull requests its lines name as the project chat does, and the
+project chat's own question notice should read as All projects words it.
+
+- **Reply on a person's message.** A relayed person-message notice (`[person message] …`) shows a **Reply** button under
+  its quote (`master-line-<pid>-<seq>-reply`, named "Reply to <who> in <project>"). It is a button under the notice, not a
+  hover action, because a tap on the notice's summary opens and shuts it, and a phone has no hover. Reply starts the same
+  reply as a project line's (`startReply`): the box shows "Replying to <who>" and the To pill is set to that project and
+  locked while the reply stands. The person's own words stay plain text, as in the project chat.
+- **Links in a line.** Each line is drawn inside its own project's link scope (`IdLinkScopeContext`,
+  web/src/components/IdLink.tsx): a `wNNN` opens that project's Dispatcher at the request (`<base>/#/dispatcher/<id>`,
+  without a page load when the person stays in the portal, as `RequestLink` did), and a pull request named with its repo
+  ("Final-Factory/ff-factory#2117") opens on GitHub in a new tab. A bare "#2117" stays text in All projects: the page
+  does not hold each project's ledger, so it cannot tell which repo's PR it is. In the project chat it links when that
+  project's ledger knows exactly one PR of that number (`resolveIdToken`, shared/idLinks.ts). Machine names and session
+  ids are not linked in All projects, since their pages belong to the project.
+- **The project chat's question.** A needs-you notice in the project chat (`NoticeRow`, web/src/components/Transcript.tsx)
+  opens to `labelParts(needsYouForPerson(body))`, the same words All projects shows (§10, w8979): the person's parts under
+  small labels, without the lines written for the orchestrator (how to ask it, the card's buttons, what not to do).
+- Tests: `server/idLinks.test.ts`, and in `e2e/master.spec.ts` "another person's message takes a Reply, and ids in a
+  line link into its own project" and "the project chat's question notice opens to the person's part of it only, as in
+  All projects" (desktop-chromium and mobile-safari).

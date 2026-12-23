@@ -287,6 +287,65 @@ longest string Node makes, so correctHistory and rebuildCoordination cannot read
 messages that began it, however long it ran (`attribute`). That is exact for the usual turn of a few calls; a coordinator turn that ran away would
 bill all of it to whichever request started it. A per-turn budget stops such a turn (w2007; docs/orchestrators.md, "A per-turn budget").
 
+### A session that switches engines (w9202)
+
+The dispatcher (and an orchestrator on Gemini, w8996) runs some turns on Claude and some on agy. Each engine's process reports a running
+total of its own: Claude's `modelUsage` and `total_cost_usd`, agy's model with no tokens and $0. Until w9202 each result replaced the
+session's running totals (`SessionSpend.cum`) and its last CLI total (`SessionInfo.sdkCostUsd`), so an agy turn dropped Claude's and the
+next Claude turn read as rising from zero: it was billed Claude's whole running total. The dispatcher's transcript on 2026-12-14 shows Claude
+turns ending at $2,582-$2,584 between agy turns at $0.00 (measured, `agent_transcript f8862ae9`). spend_report then billed the dispatcher
+$38,680 in 7 days, about $2,570 on each request a Claude-after-agy turn named (lothsahn's reading). Now `delta` keeps the last totals of every
+engine a result holds no model of (`keepOtherEngines`, by model family: `engineOfModel`), so each engine's turn is the rise of its own, and the
+session keeps agy's CLI total apart (`agySdkCostUsd`), so `firstResultBase` measures a Claude process against Claude's.
+
+`correctEngineSwitch` puts the record right once per session (`engineV`): it replays the transcript (in pieces) by the old rule and the
+new, and every turn the two read differently is taken out as recorded and put back as the new rule reads it, on the requests and weights the
+turn log recorded for it (else the attribution rule) and the same day, off the session's largest Claude account. The turn log gets a line
+marked `fix: "w9202"` with the difference, which the export adds to the turn's sums (it counts no turn). Coordinators are always read (an agy
+turn bills $0 and may leave no model in the record); other sessions only when their models or runs name two engines. A copy of the record is
+kept first (`spend.json.pre-w9202`). The journal line is `spend repair (w9202): N session(s) billed on two engines looked at, $X of Claude
+running totals counted again after agy turns taken out of M turn(s), as the turn log billed them`.
+
+Its first version (`engineV` 1, deployed 2026-12-14) took out what the replay of the old rule read, and its guard left the dispatcher as
+recorded: the replay asked $7,735.08 of the dispatcher's no-request bucket, which held $6,259.91 (journal, 19:32 UTC). Version 2 (`engineV` 2)
+takes out what the turn log says each such turn was billed, net of the `fix` lines already logged for it, so a turn the first version put
+right nets to its own rise and is not corrected twice; a turn the log does not hold is left alone. A request that holds less than its share
+gives what it holds (never below zero) and the session still gives the whole; the journal line names each such cap after `capped:`. A session
+the first version read is read again only when it ran agy turns (its `gem`, below). A copy of the record is kept first (`spend.json.pre-w9202b`).
+
+### Gemini (agy) use (w9202)
+
+agy (the Antigravity CLI, Gemini) reports no token counts. Over ACP (`agy acp`, server/agyQuery.ts) a turn ends with
+`usage_update`, which carries the context in use, its size and an optional cost; agy leaves the cost at $0 (sourced: the ACP
+schema at agentclientprotocol.com; the per-turn `usage` field of a prompt's answer is still an RFD, "end-turn token usage", not
+sent by agy 1.5.x; measured: every agy turn in the dispatcher's transcript on 2026-12-14 reads "$0.00", and its model reads 0
+tokens). So the spend record counts **proxies** for each agy turn, never tokens and never dollars (`GemUse` in shared/spend.ts):
+
+- `turns`: agy turns (a turn naming several requests is split evenly, as dollars are);
+- `ms`: the turns' wall time (the result's `durationMs`);
+- `ctx`: the context each turn ended with (ACP `usage_update.used`), summed over turns: a floor on what agy read, since every
+  model call of a turn reads at least the context.
+
+They are kept by UTC day and by the account the turn ran on (`account agy:<fingerprint>`, the sign-in) on the session (`gem`) and
+on each request (`gem`). An agy turn is one whose running totals name only Gemini models (`isGeminiTurn`). spend_report shows
+them apart from the dollars: the window's total, by sign-in (named with the sign-in's last `agy usage` quota reading, from
+server/agyAccounts.ts: "agy-ben: Gemini weekly 100% used (resets …)"), and the top requests by turn time; `spend_report request`
+and `session` show their own. The agy turns from before w9202 are read once from the transcripts of the sessions that may hold
+them (coordinators, and sessions that ran a Gemini model; `backfillGemini`, `gemV`), on the requests the turn log recorded, up to
+the first turn counted live (`gemFrom`); their sign-in is the session's one `agy:` account, else "agy (sign-in not recorded)".
+
+agy does keep its own per-call token counts in its home (`~/.gemini/antigravity-cli/conversations/<id>.db`, table
+`gen_metadata`, per third-party write-ups: codeburn's and agent-walker's agy docs), but no running agy home could be read to
+verify that format when this was written (a worker's agy home is a temporary folder removed at its end), so it is not read.
+
+### Gemini (agy) per-call usage, quota calibration, and unified reporting (w9226)
+
+`agyQuery` (`server/agyQuery.ts`) now reads exact per-call Gemini token counts from `agy`'s own conversation SQLite database (`<home>/.gemini/antigravity-cli/conversations/<sessionId>.db`, table `gen_metadata`, protobuf fields `1.4.2` uncached input, `1.4.5` cache read, `1.4.3` total output = `1.4.9` thinking + `1.4.10` response, `1.19` model id; verified live on `agy` 1.5.23). When the DB is absent or unreadable, it falls back to summing ACP `usage_update.used` across every model step in the turn and estimating output tokens from written text, thinking, and tool-call input characters (`OUTPUT_TOKENS_PER_CHAR`), labelled `estimated`.
+
+Every `agy` turn records its sign-in (`Antigravity sign-in <name>` or `account agy:<fingerprint>`, resolved by `AgyAccounts.signInOf`). `QuotaCalibrationStore` (`server/quotaCalibration.ts`, persisted to `data/quota-history.json` for 14 days) records every `agy usage` check and Claude `UsageTracker` poll, fits usage units per 1% of weekly and 5-hour quota across busy stretches (`Δpct >= 1%` in the same reset window), and computes MAE/MAPE calibration error (falling back to current-window calibration when `< 1` stretch exists). Standalone Claude SDK calls (`MasterRouter` and `BugThreadWatch`'s `sdkJudge`) are recorded via `SpendStore.recordSystem`.
+
+`spend_report` and the Spend dashboard (`web/src/components/Spend.tsx`) present one unified view across all models and plans: by model, by plan/account (live quota `measured`, window `% of plan` `calibrated` with error), by role (`worker`, `dispatcher`, `personal`, `ops`, `standing`), by person, by project (`Final Factory`, `FFU`, `FF Factory`), and by request, with every figure labelled `measured`, `calibrated`, or `estimated`. `backfillGemini` v2 (`gemV = 2`) re-reads transcripts to count multi-call worker steps, estimate per-call context & output tokens, and resolve previously unrecorded sign-ins.
+
 ### Audit findings (w1209, 2026-10-13; measured = from the portal's `spend_report` on 3c98743 or its journal, estimated = said so)
 
 | # | Finding | $ | Where | Fixed |
@@ -439,18 +498,19 @@ plain "Answer concisely." control (n=10, claude-opus-5-5); "Skill itself does no
 tokens"; outside A/Bs -8.5% of output (JetBrains, 86 tasks) and -8% on top of a CLAUDE.md that already asks for terse replies. We do
 not vendor it: its rule file is about 4.7k characters, read again on every call, for a cut a few lines of our own make.
 
-### Terse prose between tool calls, a pilot
+### Terse prose between tool calls, a pilot (ended)
 
-`server/terseProse.ts` appends a short rule (`TERSE_PROSE_RULE`, under 600 characters) to the system prompt of a share of worker
-sessions: nothing between routine tool calls, one short line when something must be said, ids and errors exact; reports, PR
-descriptions, commits, DONE and still-open lines and anything a person reads stay plain English. Its heading, `## Between tool calls
-(pilot)`, marks a pilot session in a transcript (the `prompt_snapshot` record). The share is `worker.terseProsePilotPercent`
-(default 50, set_app_config; 0 off), by a hash of the session id drawn apart from the compaction pilot's, so the two can be read apart.
-It reaches a session when its process next starts. To check it: pilot against control on sessions started after the deploy, tokens
-per call, history growth per call, output and thinking tokens, and whether the requests finished and how their reports read:
-`python scripts/history-compare.py --since <deploy time> --reports 10` on each worker machine. Before the pilot (beast, 62 worker
-sessions of 2026-10-15..18, measured): 322k context a call, growth 1,510 tokens a call, output 587 a call (thinking 209), text between
-tool calls 30 characters a call (22% of calls write any), reports 1,877 characters.
+From 2026-10-18 to 2026-12-12 a rule of under 600 characters (`## Between tool calls (pilot)`: nothing between routine tool
+calls, one short line when something must be said) went into half of worker sessions' system prompts, chosen by a hash of the
+session id (`terse:` + id; `worker.terseProsePilotPercent`, default 50). Before the pilot (beast, 62 worker sessions of
+2026-10-15..18, measured): 322k context a call, growth 1,510 tokens a call, output 587 a call (thinking 209), text between tool
+calls 30 characters a call (22% of calls write any), reports 1,877 characters.
+
+The result (w8978, measured from spend_export's turns view, 2026-11-26..12-09, 2,683 worker sessions and 13,010 turns, split by
+that hash): the terse arm cost $1.60 a turn (bootstrap 95% range 1.50-1.70), the control arm $1.49 (1.38-1.61); output 20.9k
+against 19.9k tokens a turn; median session $2.86 against $2.68. No saving shows. lothsahn, 2026-12-12: "For w8978 Q6, end the
+terse-prose pilot and delete the rule". The rule, its setting and `server/terseProse.ts` are gone; `terse:` marks in older
+transcripts and `scripts/history-compare.py` stay for reading those.
 
 ## Workers compact (w1469)
 

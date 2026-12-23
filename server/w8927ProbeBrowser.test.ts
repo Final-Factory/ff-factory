@@ -8,7 +8,7 @@ import { setQueryForTesting } from './sessions.ts';
 import { Auth } from './auth.ts';
 import { BEN, PEOPLE, setup } from './orchestratorsTestKit.ts';
 import { PROBE_ANSWERED, PROBE_OPTIONS, PROBE_QUESTION, PROBE_REPLY, goneProbeChats, isProbeLogin } from './probeChat.ts';
-import { PROBE_STILLS_DIR, serveProbeStills } from './probeStills.ts';
+import { MAX_STILLS, PROBE_STILLS_DIR, pickStills, serveProbeStills, stillsWaitSeconds } from './probeStills.ts';
 import { LIVE_DIR, liveScript, reportChecks, runLive, storageState } from './liveBrowser.ts';
 import { ASK_TOOL } from '../shared/ask.ts';
 import type { Requester, SessionInfo, TranscriptEvent } from '../shared/types.ts';
@@ -224,4 +224,18 @@ test('a browser run that writes no report, or runs over its limit, fails with th
   const slow = await run('slow', fake(null), 50);
   assert.match(slow.checks.at(-1)!.got, /stopped at the limit/);
   assert.equal(fs.existsSync(path.join(base, 'slow', 'tmp')), false);
+});
+
+// w8988: the live look probe took about twenty stills at each size; the first 20 by name were all the desktop's, and a busy
+// portal took longer than 30 s to keep twenty, so the run came back with no stills at all.
+test('a run with more stills than the portal keeps hands over some of every size, and waits as long as their count needs', () => {
+  const names = [...Array(30)].flatMap((_, i) => [`desktop-${String(i).padStart(2, '0')}.png`, `phone-${String(i).padStart(2, '0')}.png`]);
+  const kept = pickStills(names);
+  assert.equal(kept.length, MAX_STILLS);
+  assert.equal(kept.filter((n) => n.startsWith('phone-')).length, MAX_STILLS / 2);
+  assert.ok(kept.includes('desktop-00.png') && kept.includes('phone-00.png'));
+  assert.deepEqual(pickStills(['phone-a.png', 'desktop-b.png']), ['desktop-b.png', 'phone-a.png']);
+  assert.deepEqual(pickStills(['a-1.png', 'a-2.png', 'a-3.png', 'b-1.png'], 3), ['a-1.png', 'a-2.png', 'b-1.png']);
+  assert.equal(stillsWaitSeconds(30, 0), 30);
+  assert.ok(stillsWaitSeconds(30, 20) >= 60);
 });

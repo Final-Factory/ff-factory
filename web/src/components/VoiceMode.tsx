@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SessionInfo } from '../../../shared/types';
 import { api } from '../api';
-import { toast } from '../store';
+import { flushPendingClear, toast } from '../store';
 import { VoiceModeController, type VoiceModeView } from '../voice/voiceMode';
 import { Icon } from './ui';
 
@@ -17,6 +17,7 @@ export function useVoiceMode(session: SessionInfo | undefined) {
       sessionId,
       send: async (text) => {
         // Voice mode's every message is speech (w8923): the orchestrator reads it with the voice line.
+        await flushPendingClear(sessionId);
         const r = await api.sendMessage(sessionId, text, undefined, undefined, undefined, undefined, true);
         if (r?.note) toast(r.note);
         return true;

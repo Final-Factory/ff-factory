@@ -93,6 +93,8 @@ function kindOf(pathname: string): 'internal' | 'machine' | 'person' {
   if (
     pathname === '/machine' ||
     pathname.startsWith('/machine/') ||
+    pathname === '/join' ||
+    pathname.startsWith('/join/') ||
     pathname === '/provider' ||
     pathname === '/api/intake/nightly' ||
     pathname === '/api/intake/ffbox'
@@ -289,6 +291,11 @@ export interface CellInternalDeps {
   log?: (line: string) => void;
   /** w8913 S3: POST /internal/machine-credential, issue or revoke a machine's credential (server/cellMachines.ts). */
   machineCredential?: (body: unknown) => { status: number; body: unknown };
+  /** w10760: POST /internal/machine-update & /internal/machine-update-status, daemon-link update (+ optional tools + restart) for a cell's worker-root machine (server/cellMachineUpdate.ts). */
+  machineUpdate?: (body: unknown) => { status: number; body: unknown };
+  machineUpdateStatus?: (body: unknown) => { status: number; body: unknown };
+  /** w10801: POST /internal/cell-update, trigger an immediate --only <cell> update-all roll on this cell's host (server/cellUpdate.ts). */
+  cellUpdate?: (body: unknown) => { status: number; body: unknown };
   /** S2c: the answer to the hub's `{ boot, after }`, from the cell's notice log (server/cellNotices.ts NoticeLog.answer). */
   notices?: (body: unknown) => unknown;
   /** S2c: per login with a grant here, how many things wait on them (the tab bar's count; no titles). */
@@ -311,6 +318,20 @@ export interface CellInternalDeps {
    */
   ask?: (body: unknown) => { status: number; body: unknown };
   askAnswer?: (body: unknown) => { status: number; body: unknown };
+  /**
+   * w9008 (shared/projectRoute.ts): POST /internal/route, a routed part of a person's message from their master
+   * orchestrator at the hub for the same person's own orchestrator here; POST /internal/route-reply, its reply so far.
+   */
+  route?: (body: unknown) => { status: number; body: unknown };
+  routeReply?: (body: unknown) => { status: number; body: unknown };
+  /** w9232: POST /internal/person-asks, read-only open/recent ask_person cards and timers for a person in this cell. */
+  personAsks?: (body: unknown) => { status: number; body: unknown };
+  /**
+   * w10694 (shared/masterMessage.ts): POST /internal/master-outbox, outbound messages from a person's project
+   * orchestrator here to their All projects (master) orchestrator at the hub; POST /internal/master-reply, its reply back.
+   */
+  masterOutbox?: (body: unknown) => unknown;
+  masterReply?: (body: unknown) => { status: number; body: unknown };
 }
 
 /**
@@ -339,6 +360,18 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
     const r = d.machineCredential(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
+  if (pathname === '/internal/machine-update' && req.method === 'POST' && d.machineUpdate) {
+    const r = d.machineUpdate(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/machine-update-status' && req.method === 'POST' && d.machineUpdateStatus) {
+    const r = d.machineUpdateStatus(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/cell-update' && req.method === 'POST' && d.cellUpdate) {
+    const r = d.cellUpdate(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
   // S2c: POST, not the plan's GET: the hub's call is signed over the path alone, so its position goes in the body.
   if (pathname === '/internal/notices' && req.method === 'POST' && d.notices) return d.send(res, 200, d.notices(await d.readJson(req)));
   if (pathname === '/internal/census' && req.method === 'PUT' && d.census) {
@@ -361,6 +394,25 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   }
   if (pathname === '/internal/ask-answer' && req.method === 'POST' && d.askAnswer) {
     const r = d.askAnswer(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/route' && req.method === 'POST' && d.route) {
+    const r = d.route(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/route-reply' && req.method === 'POST' && d.routeReply) {
+    const r = d.routeReply(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/person-asks' && req.method === 'POST' && d.personAsks) {
+    const r = d.personAsks(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/master-outbox' && req.method === 'POST' && d.masterOutbox) {
+    return d.send(res, 200, d.masterOutbox(await d.readJson(req)));
+  }
+  if (pathname === '/internal/master-reply' && req.method === 'POST' && d.masterReply) {
+    const r = d.masterReply(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {

@@ -6,6 +6,7 @@
 // (WorkSource.digest), so the Intake card, the Waiting on input card, read_work and list_work all read the same words. The
 // words are FFBox's or the player's: shown as plain text, labelled as theirs, never acted on. No imports from the page or the
 // server: `node --test` loads it.
+import { GAME_NAMES } from './reportGames.ts';
 import type { ProviderConversationView, WorkDigest, WorkItem, WorkSource } from './types.ts';
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
@@ -223,6 +224,7 @@ export function approveAction(w: Pick<WorkItem, 'source'>): string {
   if (s.kind === 'ffbox-diagnosis') {
     return `A worker checks FFBox’s diagnosis against the code${s.rootCause === 'not_found' ? ', looks for the cause FFBox did not find' : ''}, writes a fix, opens a pull request and merges it on green: ${cost}.`;
   }
+  if (s.kind === 'ffbox-report') return `A worker diagnoses the ${GAME_NAMES[s.game ?? 'ff']} report from its files, writes a fix, opens a pull request and merges it on green: ${cost}.`;
   if (s.kind === 'ffbox-request') return `A worker checks Max’s diagnosis against the code and does what it calls for: a fix through a pull request merged on green, or a question back to you: ${cost}.`;
   if (s.kind === 'discord-bug') return `A worker reproduces the player’s report, finds the cause, fixes it, opens a pull request and merges it on green: ${cost}.`;
   return `The dispatcher gets it and a worker starts at the next free sandbox: ${cost}.`;
@@ -235,7 +237,7 @@ export function declineAction(w: Pick<WorkItem, 'source'>): string {
   // A declined request's player reports go to FFBox as obsolete (server/intake.ts pushReportObsoletes, w853).
   const obsolete = s?.reports?.length ? ' FFBox marks the player’s report obsolete and posts nothing.' : '';
   if (s?.kind === 'ffbox-branch' || (s?.kind === 'ffbox-diagnosis' && s.branch)) return `It closes as declined: nobody reviews FFBox’s branch and it is never merged.${obsolete} ${end}`;
-  if (s?.kind === 'ffbox-diagnosis') return `It closes as declined: nobody works on the player’s report.${obsolete} ${end}`;
+  if (s?.kind === 'ffbox-diagnosis' || s?.kind === 'ffbox-report') return `It closes as declined: nobody works on the player’s report.${obsolete} ${end}`;
   if (s?.kind === 'discord-bug' || s?.kind === 'ffbox-request') return `It closes as declined: nobody works on the player’s report and FF Factory posts nothing in their thread. ${end}`;
   return `It closes as declined and the dispatcher never hears of it. ${end}`;
 }
@@ -260,6 +262,7 @@ export function approveQuestion(w: Pick<WorkItem, 'source'>): string {
   // The question names what the player hit when the digest says it ("a freeze (hang) on LinuxPlayer"), else the branch in words.
   const hit = s?.digest?.hit?.split(',')[0];
   if (s?.kind === 'ffbox-branch' || (s?.kind === 'ffbox-diagnosis' && s.branch)) return hit ? `Should a worker review FFBox’s fix for ${hit} and merge it?` : `Should a worker review FFBox’s fix ${fixFor(s)} and merge it?`;
+  if (s?.kind === 'ffbox-report') return `Should a worker find and fix the cause of this ${GAME_NAMES[s.game ?? 'ff']} report?`;
   if (s?.kind === 'ffbox-diagnosis') return 'Should a worker take on FFBox’s diagnosis of this player’s report and fix it?';
   if (s?.kind?.startsWith('ffbox')) return 'Should a worker review FFBox’s work on this and take it on?';
   return `Should FF Factory work on this ${s?.kind === 'discord-bug' ? 'player’s bug report' : 'request'}?`;

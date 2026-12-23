@@ -1,6 +1,7 @@
 // The WebSocket protocol between the portal (server/machines.ts) and a machine daemon
 // (machine/daemon.ts). JSON messages, one per frame. Types only, plus the version constant.
 import type { RunnerHoldReport } from '../shared/runnerHold.ts';
+import type { CiRunnerPlan, CiRunnersReport } from '../shared/ciRunnerCounts.ts';
 import type { DiskUsageAnswer as DiskUsageAnswerWire } from '../shared/diskUsage.ts';
 import type { MachineConfigReport } from '../shared/machineConfig.ts';
 import type { AgentCensus } from './agentCensus.ts';
@@ -20,6 +21,9 @@ import type { DesktopSession } from '../shared/desktop.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import type { TimedRunOrder, TimedRunReport } from '../shared/timedRun.ts';
 import type { BenchHourRow } from '../shared/benchHours.ts';
+import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
+import type { UsageSample } from '../shared/usageHistory.ts';
+import type { WorkBars } from '../shared/workSettings.ts';
 import type { AttachmentRef, BenchLock, FfuSlotsReport, BenchPriority, BenchQueueReport, NoTimedRuns, TimedAskMark, BenchState, BenchWarning, CompactionTrigger, CleanupSummary, HostHealth, HostStats, ImageFile, ImageInput, Machine, MachinePause, LiveStageStep, MachineSandbox, PermissionMode, PersonPlayReport, PlayerCacheReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, TranscriptEvent, UnitySlotsReport, WorkerFenceReport } from '../shared/types.ts';
 
 /**
@@ -82,6 +86,11 @@ export interface ProjectOccupancy {
  * `steam_start_result`, which an older portal never asks for.
  * Also (w7650, no bump): `runnerAdopt` in the hello and `ffu_runner_adopt`, sent only to a daemon that offered it,
  * answered by `ffu_runner_adopt_result`, which an older portal never asks for.
+ * Also (w10137, no bump): `claudeSmoke` in the hello and `claude_smoke`, sent only to a daemon that offered it,
+ * answered by `claude_smoke_result`, which an older portal never asks for and drops.
+ * Also (w10073, no bump): `ffuQueued?: number[]` on `welcome` and `resumable` (portal to daemon, optional): priority
+ * ranks of portal-queued FFU requests that can run on the machine, for contended ffu-slot freeing. An older daemon
+ * ignores it; an older portal omits it.
  */
 export const PROTOCOL_VERSION = 9;
 
@@ -202,6 +211,8 @@ export interface LinkUpdateFlags {
   longRuns?: 'off' | 'warn' | 'on';
   /** w7013: daemon.json `runnerEnvHeal` (machine/runnerHeal.ts), off, warn or enforce, any OS; unset: carried. A daemon that predates it ignores it. */
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
+  /** w9597: daemon.json `runnerListenerHeal` (machine/runnerListenerHeal.ts), off, warn or enforce, any OS; unset: carried. A daemon that predates it ignores it. */
+  runnerListenerHeal?: 'off' | 'warn' | 'enforce';
   /** w7344: daemon.json `workerSsh` (server/workerSsh.ts), off or refuse, any OS; unset: carried. A daemon that predates it ignores it. */
   workerSsh?: 'off' | 'refuse';
   /** w7019, w7745: daemon.json `runnerPlace` (machine/runnerPlace.ts), warn, move or off, any OS; unset: carried. A daemon that predates it ignores it. */
@@ -230,17 +241,19 @@ export interface LinkUpdateFlags {
   machineStandard?: 'warn' | 'heal';
   /** w5616: daemon.json `slotClaudeHome`, off (the default), warn or on: each sandbox slot's own Claude Code home, every OS; warn makes the homes and fills them, moving no agent; on starts each sandbox agent in its slot's home once it is ready; unset: carried. A daemon that predates it ignores it. */
   slotClaudeHome?: 'off' | 'warn' | 'on';
-  /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start; unset: carried. */
-  ffuSlotLease?: 'off' | 'on';
-  /** w8814: daemon.json `ffuCacheShare`, every OS. on: ffu slots on this machine share one cargo home (`<root>/cache/ffu-shared/cargo`) and one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is deleted. Off or unset: as before. A prototype on LothDesktop only. Takes effect at the daemon's next start; unset: carried. */
-  ffuCacheShare?: 'off' | 'on';
+  /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start; unset: carried. */
+  ffuSlotLease?: 'off' | 'on' | 'start';
+  /** w8814/w9593: daemon.json `ffuCacheShare`, every OS. cargo (w9593): ffu slots share one cargo home (`<root>/cache/ffu-shared/cargo`) while keeping each slot's target warm on release and the existing sccache store. on (w8814): shared cargo home plus one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is deleted. Off or unset: as before. Takes effect at the daemon's next start; unset: carried. */
+  ffuCacheShare?: 'off' | 'cargo' | 'on';
+  /** w5768: daemon.json `rustBuildJobs`, every OS: a whole number from 1 to 256 caps the parallel rustc and linker jobs of every worker the daemon starts (CARGO_BUILD_JOBS, FF_RUST_BUILD_JOBS); 0 clears it; unset: carried. A daemon that predates it ignores it. */
+  rustBuildJobs?: number;
   /** w8623: daemon.json `ffuTakeSweepMode` (w8544, ffu-slot take's stale-unit sweep), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start; unset: carried. */
   ffuTakeSweep?: 'off' | 'warn' | 'on';
   /** w8623: daemon.json `ffuFirstSweepMode` (w8522, the cleanup first step's stale-unit sweep of the ffu slots), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start; unset: carried. */
   ffuFirstSweep?: 'off' | 'warn' | 'on';
   /** w8623: daemon.json `deadSlotCacheMode` (w8594, the slot caches' removal of a dead slot cache), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start; unset: carried. */
   deadSlotCache?: 'off' | 'warn' | 'on';
-  /** w8726: daemon.json `ffuTakeAdmissionMode` (ffu-slot take's admission by projected disk need, every OS): off, warn or on; the default is warn, which only logs "would wait"; on makes a take wait (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start; unset: carried. */
+  /** w8726: daemon.json `ffuTakeAdmissionMode` (ffu-slot take's admission by projected disk need, every OS): off, warn or on; the default is on (w10363); warn only logs "would wait"; on makes a take wait (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start; unset: carried. */
   ffuTakeAdmission?: 'off' | 'warn' | 'on';
   /** w8741: daemon.json `runnerTargetMode` (w6291, rule ffu-runner-target: an idle FFU CI runner's cargo target, its stale units then the 24 GB cap), every OS: off (the daemon's default), warn (lists what on would take, ffu-runner-sweep-warn.json counts misses) or on, which deletes. w8825: a low pass's prune (w8507) of a runner target that has no CACHEDIR.TAG goes by it too: warn lists, on prunes its stale units. Takes effect at the daemon's next start; unset: carried. */
   runnerTargetCap?: 'off' | 'warn' | 'on';
@@ -261,6 +274,12 @@ export interface LinkUpdateReport {
   exit: number;
   /** The new daemon was not seen healthy, so the job put the code that ran before back: did it come back? */
   rollback?: 'ok' | 'failed';
+  /**
+   * w9199: the machine slept (a laptop on battery), so the job neither failed nor put anything back: before it began (nothing
+   * changed), or during the wait for a new daemon that had started (the new code stays). The portal sends the update again later.
+   * Absent from an older daemon's report.
+   */
+  deferred?: 'asleep';
   note?: string;
   /** The end of the job's log: since w5394 only this job's own section; an older daemon's holds earlier jobs' too. */
   log: string;
@@ -308,7 +327,7 @@ export type ToDaemon =
    * `maxSessions` (its name kept so an older daemon still reads it, w536): the machine's agent cap, which the daemon
    * applies to agents outside sandboxes (standing agents) with its sandboxes' mid-turn agents counted in.
    */
-  | { type: 'welcome'; machineId: string; maxSessions: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner> }
+  | { type: 'welcome'; machineId: string; maxSessions: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; ffuQueued?: number[] }
   /**
    * The sessions here whose temp folder must survive while they are stopped: a request they are on still waits for them
    * (server/resumable.ts, w1097). Sent in the welcome and again whenever the set changes; the daemon's sweep and clean-up
@@ -319,12 +338,12 @@ export type ToDaemon =
    * status (server/resumable.ts ownersOf). The daemon writes it, with its own facts, to the file `ff-leftovers folders`
    * reads, so a clean-up worker's deletes are checked against the ledger. An older daemon ignores it.
    */
-  | { type: 'resumable'; sessionIds: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner> }
+  | { type: 'resumable'; sessionIds: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; ffuQueued?: number[] }
   /**
    * Start the session's process if needed (from `spec`) and send it a message. `attachments` (protocol 7): files the
    * daemon fetches into `<spec.cwd>/Inbox/` first; the message then names where each is, or why it is not.
    */
-  | { type: 'send'; info: SessionInfo; lastSeq: number; spec: LaunchSpec; text: string; from: 'human' | 'orchestrator' | 'system'; uuid: string; images?: ImageInput[]; requestedBy?: Requester; attachments?: AttachmentRef[] }
+  | { type: 'send'; info: SessionInfo; lastSeq: number; spec: LaunchSpec; text: string; from: 'human' | 'orchestrator' | 'system'; uuid: string; images?: ImageInput[]; requestedBy?: Requester; attachments?: AttachmentRef[]; /** w9491: start a NEW conversation (the daemon drops the resume id it kept): a move to the other engine. */ fresh?: true }
   /** Read an image file (under the daemon's roots) or list the recent ones: the Screenshots gallery and inline images. */
   /** sessionId: whose image, so its own temp folder counts too (older daemons ignore it). */
   | { type: 'fs'; id: string; op: 'read'; path: string; sessionId?: string }
@@ -352,7 +371,7 @@ export type ToDaemon =
    * comes in `sandboxes` snapshots), delete (returns when it is gone), log (the tail of its editor log).
    */
   | { type: 'sandbox'; id: string; op: 'create'; sandbox: string; branch: string; base: string; seedLibrary: boolean; startUnity: boolean }
-  | { type: 'sandbox'; id: string; op: 'delete'; sandbox: string; deleteBranch?: boolean; force?: boolean }
+  | { type: 'sandbox'; id: string; op: 'delete'; sandbox: string; deleteBranch?: boolean; force?: boolean; /** w10659: a light folder whose worker still has open work (hello.lightRetire). */ retire?: boolean }
   | { type: 'sandbox'; id: string; op: 'log'; sandbox: string; lines: number }
   /**
    * Protocol 6: take a worktree that already exists into the pool as it is (the host migration): nothing on disk is
@@ -361,6 +380,8 @@ export type ToDaemon =
   | { type: 'sandbox'; id: string; op: 'adopt'; sandbox: string; path: string; branch: string; base: string; createdAt: string; logPath?: string }
   /** Protocol 6: forget a sandbox without touching its folder, branch or editor (the migration back). */
   | { type: 'sandbox'; id: string; op: 'release'; sandbox: string }
+  /** w9596: rename a game sandbox in place (same-volume move, updates worktree/sandboxes.json/sidecars); sent only to daemons offering `renameSandbox`. */
+  | { type: 'sandbox'; id: string; op: 'rename'; sandbox: string; to: string }
   /** Report git status now (after an agent turn), not at the next minute. */
   | { type: 'status_now' }
   | { type: 'mode'; sessionId: string; mode: PermissionMode }
@@ -377,6 +398,8 @@ export type ToDaemon =
    * connect, when it changes and every few minutes (the daemon lets a hold the portal stopped repeating lapse after 12 h).
    */
   | { type: 'runner_hold'; why: string | null }
+  /** w9551: the ci_runners setting's plan for this machine's CI runners (shared/ciRunnerCounts.ts planRunners). */
+  | { type: 'ci_runner_plan'; plan: CiRunnerPlan }
   /**
    * w7722, warn only: the portal's ssh key as this machine should authorize it, for the daemon's hourly audit
    * (machine/portalSshAudit.ts): the key's base64 (public), the portal's tailnet addresses, the mode (only warn: nothing
@@ -391,12 +414,14 @@ export type ToDaemon =
    * Each worker's request priority on this machine (w1628), for its bench queue: the daemon writes it to
    * <root>/daemon/bench.queue/priorities.json (w5545), which the game repo's scripts/bench/bench_queue.py reads at every decision.
    */
-  | { type: 'bench_priorities'; sessions: Record<string, BenchPriority>; singleWorker?: boolean; noTimedRuns?: NoTimedRuns; timedAsk?: TimedAskMark; personPlay?: { enabled: boolean; graceMinutes: number; who?: string } }
+  | { type: 'bench_priorities'; sessions: Record<string, BenchPriority>; singleWorker?: boolean; noTimedRuns?: NoTimedRuns; timedAsk?: TimedAskMark; personPlay?: { enabled: boolean; graceMinutes: number; who?: string }; workBars?: WorkBars }
   /**
    * A clean-up pass now (the orchestrator asked); answered by a `cleanup` report. With `id`, also by a `cleanup_result`
    * carrying the pass's summary; `dryRun`: plan only, nothing removed (older daemons ignore both and run a real pass).
    */
   | { type: 'cleanup_now'; id?: string; dryRun?: boolean }
+  /** w10337: FFU work was just refused there for disk space: a low-space pass now, unless one runs or ran minutes ago, or a timed run holds it. An older daemon ignores it. */
+  | { type: 'cleanup_room'; why: string }
   /** w8518: run `worker.ts prompt-rules --remove-gone` now (a worker's firewall_remove_gone), answered by a `remove_gone_result`. */
   | { type: 'remove_gone_now'; id: string }
   /**
@@ -405,6 +430,12 @@ export type ToDaemon =
    * daemon ignores it (the portal times out).
    */
   | { type: 'disk_usage_now'; id: string; refresh?: boolean }
+  /**
+   * w10137: run a minimal 1-turn Claude Code smoke session on this daemon's active `claude` binary (`server/claudeSmoke.ts`)
+   * to verify the CLI starts and reports its resolved model id; sent only to a daemon whose hello offered `claudeSmoke`,
+   * answered by `claude_smoke_result`.
+   */
+  | { type: 'claude_smoke'; id: string; model?: string; token?: string; timeoutMs?: number }
   /** w4922: the portal kept (ok) or refused for good a `test_history` file; either way the daemon deletes it. */
   | { type: 'test_history_ack'; sandbox: string; file: string; ok: boolean; error?: string }
   /**
@@ -589,6 +620,8 @@ export type FromDaemon =
       steamStart?: boolean;
       /** w7650: it adopts a registered ffu runner on a person's ask (ffu_runner_adopt); a Windows machine with a profile. */
       runnerAdopt?: boolean;
+      /** w10137: it runs a Claude Code smoke session on request (`claude_smoke`), answered by `claude_smoke_result`. An older portal ignores it. */
+      claudeSmoke?: boolean;
       /**
        * The live views it runs now (w1509): a portal that restarted takes them back, and one whose views are missing here
        * (this daemon restarted) starts them again. An older daemon sends none; an older portal ignores it.
@@ -611,6 +644,12 @@ export type FromDaemon =
       labFixtures?: boolean;
       /** It makes, reports and deletes light agent folders (w5924, machine/lightFolders.ts; ids agent1, agent2, ...). An older portal ignores it, and the portal places agent-only work in a light folder only where it is set. */
       lightFolders?: boolean;
+      /** w9596: it supports renaming a game sandbox in place (`sandbox` op `rename`). An older portal ignores it. */
+      renameSandbox?: boolean;
+      /** w9530: it enforces the higher total agent cap for light agent folders (totalAgentCap) and excludes active local queue waiters (ffu-slot, bench, Unity slot) from its mid-turn count. */
+      lightCap?: boolean;
+      /** w10659: its light folder delete takes `retire`. An older daemon would ignore the word and check less, so the portal retires folders only where it is set. */
+      lightRetire?: boolean;
       /** w8913 S3: it starts and supervises child daemons for the projects this machine is assigned to (`project_assign`). An older portal ignores it. */
       childDaemons?: boolean;
       /** w8946: it supports a full-profile child daemon taking over game sandboxes & Unity in place (`profile: 'full'`). */
@@ -642,6 +681,8 @@ export type FromDaemon =
   | { type: 'host_health'; health: Pick<HostHealth, 'checkedAt' | 'sandboxRoot' | 'level' | 'detail' | 'blocked'> }
   /** w5916: what a person's hold does to its CI runners (draining, stopped), at welcome and when it changes; null: no hold. */
   | { type: 'runner_hold'; report: RunnerHoldReport | null }
+  /** w9551: each CI runner installed on the machine and its live state (machine/ciRunnerScale.ts). */
+  | { type: 'ci_runners'; report: CiRunnersReport }
   /** Its worker write fence's state, at welcome and when it changes (w5555): a failed one holds its sandbox workers. */
   | { type: 'worker_fence'; fence: WorkerFenceReport }
   /**
@@ -672,7 +713,8 @@ export type FromDaemon =
   /** A send the daemon could not carry out (limit, bad spec). `host_start` (w691): no agent host could be started for it. */
   | { type: 'failed'; sessionId: string; error: string; reason?: 'host_start' }
   /** An MCP tool call to be answered by the portal. */
-  | { type: 'rpc'; id: string; sessionId: string; method: CatalogTool; args: Record<string, unknown>; rescue?: string }
+  // w9813: or one of the GitHub throttle's calls (server/ghThrottleHub.ts GH_RPC_METHODS), which no MCP tool has.
+  | { type: 'rpc'; id: string; sessionId: string; method: CatalogTool | 'gh_permit' | 'gh_done' | 'gh_runs' | 'gh_jobs'; args: Record<string, unknown>; rescue?: string }
   | { type: 'status'; git?: Machine['git'] }
   /** An image a session produced (a tool result), stored by the portal under this id before the event naming it. */
   | { type: 'image'; sessionId: string; id: string; mediaType: string; data: string }
@@ -711,12 +753,20 @@ export type FromDaemon =
   | { type: 'cleanup'; summary: CleanupSummary; notice?: string }
   /** A clean-up pass in full, as the daemon logged it (w459): kept on the portal too, where people can see it. */
   | { type: 'cleanup_log'; entry: Record<string, unknown> }
+  /** w9269: ci first lowered/raised or bench quiet suspended/resumed an agent session's processes (portal_logs process_throttle). */
+  | { type: 'process_throttle'; event: ProcessThrottleEvent }
+  /** w9691: 10-minute machine usage sample (also written locally to <appDir>/logs/usage-history.jsonl). */
+  | { type: 'usage_sample'; sample: UsageSample }
+  /** w9691: recent local usage samples sent on welcome so portal restarts leave no gaps (portal deduplicates by `at`). */
+  | { type: 'usage_history_sync'; samples: UsageSample[] }
   /** The answer to a `cleanup_now` with an id (w459). */
   | { type: 'cleanup_result'; id: string; ok: boolean; summary?: CleanupSummary; error?: string }
   /** w8518: the answer to a `remove_gone_now`: the run's whole output (both lists, every removed: and kept line). */
   | { type: 'remove_gone_result'; id: string; ok: boolean; output: string; error?: string }
   /** The answer to a `disk_usage_now` (w8091): the last breakdown kept, and the scan running now. */
   | { type: 'disk_usage_result'; id: string; ok: boolean; answer?: DiskUsageAnswerWire; error?: string }
+  /** w10137: the answer to a `claude_smoke` health check. An older portal drops it. */
+  | { type: 'claude_smoke_result'; id: string; ok: boolean; cliVersion?: string; sdkVersion?: string; modelId?: string; error?: string; durationMs?: number }
   /** A timed run's progress, its end (the table, the legs, the logs' size and hash) and the logs' attachment (w1946). */
   | TimedRunReport
   /** The answer to a `lab_fixture` (w3939): the fixtures it holds that match, or why not. An older portal drops it. */

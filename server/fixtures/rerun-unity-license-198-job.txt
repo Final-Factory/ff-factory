@@ -1,0 +1,170 @@
+2026-12-19T07:00:02.4150511Z 	Untracked: 238356.123ms
+2026-12-19T07:00:02.4150945Z 
+2026-12-19T07:00:02.4151289Z Application.AssetDatabase Initial Refresh End
+2026-12-19T07:00:02.4152183Z Scanning for USB devices : 6.873ms
+2026-12-19T07:00:02.4152965Z Initializing Unity extensions:
+2026-12-19T07:00:02.4154679Z [HostLoad] {"t":1797663569.5,"cpus":40,"busy":80.7,"load1":96.63,"running":37,"psi":21.49,"iopsi":31.19,"blocked":26,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:02.4157280Z [HostLoad] {"t":1797663579.5,"cpus":40,"busy":75.1,"load1":92.03,"running":6,"psi":11.95,"iopsi":51.43,"blocked":37,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:02.4159890Z [HostLoad] {"t":1797663589.5,"cpus":40,"busy":93.8,"load1":90.41,"running":41,"psi":7.36,"iopsi":59.31,"blocked":38,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:02.4162520Z [HostLoad] {"t":1797663599.5,"cpus":40,"busy":98.6,"load1":89.62,"running":41,"psi":9.41,"iopsi":61.65,"blocked":42,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:02.5266874Z UpdateMenuTitleForLanguage: 10
+2026-12-19T07:00:02.5307116Z [MODES] ModeService[none].Initialize
+2026-12-19T07:00:02.5345941Z [MODES] ModeService[none].LoadModes
+2026-12-19T07:00:02.6153838Z [MODES] Loading mode Default (0) for mode-current-id-finalfactory
+2026-12-19T07:00:03.5245937Z Unloading 316 Unused Serialized files (Serialized files now loaded: 0)
+2026-12-19T07:00:58.9177862Z Unloading 17651 unused Assets / (26.8 MB). Loaded Objects now: 18664.
+2026-12-19T07:00:58.9179648Z Memory consumption went from 0.57 GB to 0.55 GB.
+2026-12-19T07:00:58.9180702Z Total: 270.681084 ms (FindLiveObjects: 11.883336 ms CreateObjectMapping: 6.452576 ms MarkObjects: 151.283417 ms  DeleteObjects: 101.058416 ms)
+2026-12-19T07:00:58.9182170Z 
+2026-12-19T07:00:58.9428899Z [MergeGateTestRunner] running 539 test classes by exact name: Tests.Blueprints.CircuitModule2BlueprintTests Tests.BugReporting.DesyncReportSampledCensusTest Tests.Build.PackageManagerStartupPopupGuardTest Tests.Circuits.CircuitModule2Tests Tests.Circuits.CircuitModuleTierApplierTests Tests.Circuits.CircuitSameStationTests Tests.Combat.CombatMoverProviderCatalogTest Tests.Combat.ProjectileSweepVisionCoverageTest Tests.Config.NoDotsDebugInPlayersTest Tests.Construction.MarkedForRemovalStopsTests Tests.Core.BurstManagedStringGuardTest Tests.Core.CombatMoverSystemOrderTest Tests.Core.HeartbeatCountCensusTest Tests.Core.InstancedDrawHeadlessGuardTest Tests.Core.ItemSeedKeyTest Tests.Core.NightlyShaderCachePurgeGuardTest Tests.Core.NoCodeTurnsBurstPrefOffGuardTest Tests.Core.NoGetComponentNullCoalesceGuardTest Tests.Core.PerformanceTestCensusTest Tests.Core.ScriptsScanGuardTest Tests.Haulers.StationParentTargetCensusTest Tests.Knn.KnnVisionPairingGuardTest Tests.Localization.GameFilesDamageTableRowsTest Tests.Localization.HelpButtonTooltipTest Tests.Localization.InventoryWindowTitlesTranslatedTest Tests.Localization.PowerLinkTableRowsTest Tests.Localization.SaveModsTableRowsTest Tests.Localization.SingularityLanceDescriptionTableRowsTest Tests.Localization.TurkishCultureGuardTest Tests.Localization.UntranslatedChromeTableRowsTest Tests.Localization.ZeroCostStabilityTextTest Tests.Logging.DebugAliasConventionTest Tests.Logging.HotPathLogCensusTest Tests.Map.FFGridWriteHygieneTest Tests.Mining.AsteroidOutOfOreReachGuardTest Tests.MobileStations.KeyPresses Tests.MobileStations.LandingGhostRotateKeyTest Tests.Multiplayer.AgentDrivenMarkerFingerprintTest Tests.Multiplayer.BurstPrefGuardTest Tests.Multiplayer.ClientRequestSenderGuardTest Tests.Multiplayer.FixInventoryMultiplayerGuardTest Tests.Multiplayer.PerFrameSystemCensusTest Tests.Multiplayer.Settings.SpawnerChestPowerDefaultTests Tests.Multiplayer.Settings.UiSettingWritesGoThroughOpsGuardTest Tests.Multiplayer.TransportPatchGuardTest Tests.Multiplayer.Unbuild.BoxToolModeStateTests Tests.PlayerControl.RideCopyCutDeconstructTest Tests.PlayerControl.RideTargetPickTest Tests.PlayerInput.AltTabMovementTests Tests.PlayerInput.ChordMoveInputTests Tests.PlayerInput.ClearSlotRebindTests Tests.PlayerInput.FleetTransferKeysTests Tests.PlayerInput.GameEscapeOnlyThroughInputHelperGuardTest Tests.PlayerInput.LeftOnlyModifierGuardTest Tests.PlayerInput.PanelKeyPressEdgeTests Tests.PlayerInput.RotateKeyModifierOntoHeldRTests Tests.PlayerInput.RotateKeySequencesAndRebindsTests Tests.PlayerInput.StationModeKeysOrderAndOldBindingsTests Tests.PlayerInput.StationModeKeysTests Tests.Playtest.ScreenGrabGuardTest Tests.PortalMover.PortalPlaceRotateKeyTest Tests.Presentation.CleanCaptureConsoleGuardTest Tests.Presentation.RestoreQueueModReaderTest Tests.Serialization.ConfigDriftCensusTest Tests.Serialization.EmptySaveBufferGuardTest Tests.Serialization.EmptySaveBufferJoinCensusTest Tests.Serialization.OutOfChunkBufferJoinCensusTest Tests.Serialization.QuitAutosaveTest Tests.Serialization.SaveComponentWidthGuardTest Tests.Serialization.SaveLayoutSnapshotTest Tests.Serialization.SaveLoadGuardTest Tests.Serialization.SaveOutOfSyncGuardTest Tests.Serialization.SaveThumbnailTest Tests.Serialization.UpgradeStepWidthGuardTest Tests.SteamInput.DeckPromptFallbackTests Tests.SteamInput.KeyboardBehaviourRegressionTests Tests.SteamInput.OptionalModifierCompositeBefore2246 Tests.SteamInput.OptionalModifierParityTest Tests.SteamInput.SteamInputLayoutTests Tests.Transforms.ChunkCacheGuardTest Tests.Transforms.FixedGroupLocalToWorldReaderGuardTest Tests.UI.AbilityActionResyncTest Tests.UI.AbilityHotbarChordTest Tests.UI.ActiveCounter Tests.UI.ActiveItemDisplayPlaceholderTest Tests.UI.ActiveItemIconHeightTest Tests.UI.ActiveItemIconScaleTest Tests.UI.AdaptiveSyncIndicatorTest Tests.UI.AdaptiveVSyncTest Tests.UI.AddsOnAwake Tests.UI.AfterburnerHotbarChargesTest Tests.UI.AfterburnerMapGateTest Tests.UI.AgentControlChipStepsAsideTest Tests.UI.AgentKitPathTextTest Tests.UI.AlertStructureLabelsHaulerTest Tests.UI.AlertStructureLabelsNoWorldTest Tests.UI.AltIconFollowsArtTest Tests.UI.AltViewPressShowsTest Tests.UI.AltViewProductionIconTest Tests.UI.AltViewTapPathsTest Tests.UI.AncientPortalRenameTest Tests.UI.AntiAliasingSettingsTest Tests.UI.BackgroundFpsCapTest Tests.UI.BargeLiftLookupHost Tests.UI.BargeRenderLiftTest Tests.UI.BlueprintGhostActiveItemIconTest Tests.UI.BlueprintInformationPanelLayoutTest Tests.UI.BlueprintPanelBackgroundTest Tests.UI.BlueprintPanelNamePrefillTest Tests.UI.BlueprintPanelResizeMathTest Tests.UI.BlueprintPanelResizeTest Tests.UI.BlueprintPlacementClickLifetimeTest Tests.UI.BottomHudFlowTest Tests.UI.BracketsProbe Tests.UI.BugReportChordAltGrTest Tests.UI.BugReportChordAltViewTest Tests.UI.BugReportChordTest Tests.UI.BugReportDiscordLimitsTest Tests.UI.BugReportHotkeyTest Tests.UI.BugReportPreviewTest Tests.UI.BugReportRateLimitCountTest Tests.UI.BugReportSendLifetimeTest Tests.UI.BugReportTabOrderTest Tests.UI.BugReporterCentredTest Tests.UI.CargoHoldAltViewIconTest Tests.UI.CargoHoldTextFitTest Tests.UI.ChangeGateTest Tests.UI.CircuitMemoryScreenTest Tests.UI.CircuitModule2ScreenTest Tests.UI.ClassicDeckLayoutTest Tests.UI.ClassicDeckScenario Tests.UI.ClickSelectionReleaseTest Tests.UI.ClickThroughFromUiTest Tests.UI.ClientHotbarRecoveryStateTest Tests.UI.ClientHotbarStoreTest Tests.UI.ClientSaveRefusalTest Tests.UI.ColorPickerPlacementTest Tests.UI.CombatTabRowKeysTest Tests.UI.CommandCoreAboveStripTest Tests.UI.CommandCoreForwardSwitchTest Tests.UI.CommandCoreGhostJoinsStationTest Tests.UI.CommandCoreObjectivesTests Tests.UI.CommunityCreditsTest Tests.UI.ConditionPickerAllTabTest Tests.UI.ConnectionFailedFitTest Tests.UI.ConnectorExcludedIconTest Tests.UI.ConnectorFilterPanelRefreshTest Tests.UI.ConsoleKeyTextFieldTest Tests.UI.CopySelectedStationTest Tests.UI.CopyStateModeSwitchTest Tests.UI.CountingStore Tests.UI.CraftButtonDragToHandTest Tests.UI.CraftHintCrawlingBorderTest Tests.UI.CraftPanelClickRoutingTest Tests.UI.CraftQueueColumnsTests Tests.UI.CraftSpeedLabelTest Tests.UI.CraftingPanelReopenTest Tests.UI.CraftingQueueButtonCapTest Tests.UI.CraftingQueueShipBatchTest Tests.UI.CursorHotspotTest Tests.UI.CursorSessionEndResetTest Tests.UI.DeathMarkerMapDisplayTest Tests.UI.DeckAbilityRowScaleTests Tests.UI.DeckTourCanvasOrderTests Tests.UI.DeckTourChecksTests Tests.UI.DeckTourPrefsTests Tests.UI.DeckTourShapeFieldsTests Tests.UI.DeckUiScaleRangeTest Tests.UI.DeconstructStationButtonTest Tests.UI.DeconstructStationConfirmTest Tests.UI.DefaultHotbarTest Tests.UI.DefaultPanelClusterTests Tests.UI.DemoLockedTechTest Tests.UI.DestinationTargetsTest Tests.UI.DictionaryStore Tests.UI.DifficultyPresetTest Tests.UI.DisplayLaunchApplyTests Tests.UI.DisplaySettingsRegressionTest Tests.UI.DriveMobileStationCleanupTest Tests.UI.DropdownMenuSortingTest Tests.UI.DropdownMenuTreeTest Tests.UI.EarlyAccessNoticeTest Tests.UI.EdgeProbe Tests.UI.EmptyStore Tests.UI.EnemyHoverPickTests Tests.UI.EnterStructurePromptLayerTest Tests.UI.EntityPanelListTest Tests.UI.EscapeLadderMarkerEditTest Tests.UI.EscapeLadderParityTest Tests.UI.EscapeMapRoutingTest Tests.UI.ExclusiveFullscreenRefusedTest Tests.UI.FactoryInfoWindowDragTest Tests.UI.FakeCrafter Tests.UI.FakePart Tests.UI.FarStationHintSpotTest Tests.UI.FarStationSelectionTest Tests.UI.FilterComponentPanelPrefabTest Tests.UI.FilterOptionsLabelsFitTest Tests.UI.FilterPanelAwakeAllNoneRowTest Tests.UI.FilterPickerItemsTest Tests.UI.FilterSearchTextOverflowTest Tests.UI.FilterWindowRangeRowTest Tests.UI.FirstLaunchWindowTest Tests.UI.FlashingPanelStencilTest Tests.UI.FleetContentsPanelRebuildTest Tests.UI.FleetWindowCentredTest Tests.UI.FormatEnergyTest Tests.UI.FramePacerTest Tests.UI.FuelBurnReadoutTest Tests.UI.GatlingDamagePerSecondTest Tests.UI.GlyphBindings Tests.UI.GpuCrashRecoveryTest Tests.UI.GraphicCanvasRendererGuardTest Tests.UI.GraphicsSettingsUpgradeRegressionTest Tests.UI.GraphyHotkeyTest Tests.UI.HeaderButtonsTest Tests.UI.HeaderDragClampTest Tests.UI.HeaderHitAreaTest Tests.UI.HeaderRestoreTest Tests.UI.HeaderShowcaseCanvasTest Tests.UI.HeaderTitleFollowsLocaleTest Tests.UI.HeldBlueprintHintBackingTest Tests.UI.HeldBlueprintHintOutlineTest Tests.UI.HeldBlueprintHintPlacementTest Tests.UI.HiddenWindowVSyncTest Tests.UI.HotControlsBannerPointerTest Tests.UI.HotbarBackingTest Tests.UI.HotbarRadial.HotbarRadialEquipTests Tests.UI.HotbarRadial.HotbarRadialKeybindTests Tests.UI.HotbarRadial.HotbarRadialViewBuildTests Tests.UI.HotbarRadial.HotbarRadialViewLayoutTests Tests.UI.HotbarRadial.HotbarStyleSettingTests Tests.UI.HotbarRadial.RadialSelectorTests Tests.UI.HotbarRadial.RadialSessionTests Tests.UI.HoverCardChargeRowTest Tests.UI.HoverCardFitTests Tests.UI.HoverCardLabelRowTest Tests.UI.HoverCardRowIconsTest Tests.UI.HoverCardSatisfactionRowTest Tests.UI.HoverCardStabilityRowTest Tests.UI.HoverCardUnderAWindowTest Tests.UI.HoverContentsPagingTests Tests.UI.HoverHeatStatsWritesOnceTest Tests.UI.HoverPanelLocaleSwitchTest Tests.UI.HoverPanelZoneNameTest Tests.UI.HoverPlaceableStatsCombatCardTest Tests.UI.HoverPlaceableStatsDirectionTest Tests.UI.HoverPowerLabelFitTest Tests.UI.HoverSelectionReadersWaitTest Tests.UI.HudCardsKeepApartTest Tests.UI.HudCornerLayoutTest Tests.UI.HudCornerSpacingTests Tests.UI.HudLayoutDrawnAllocationTest Tests.UI.HudUnderWindowsTest Tests.UI.InGameExitGameTest Tests.UI.InfoPanelObjectivesTests Tests.UI.InfrastructureTabRowKeysTest Tests.UI.InserterAltViewIconTest Tests.UI.InserterBotWindowLayoutTest Tests.UI.InserterRangePanelTest Tests.UI.IntegerInputFieldUnlimitedTest Tests.UI.InventoryActionLifetimeTest Tests.UI.InventoryAutoSortCheckboxTest Tests.UI.InventoryFullFeedbackPolicyTest Tests.UI.InventoryGridFitTest Tests.UI.InventoryGridHintClipTest Tests.UI.InventoryQuickTrashTests Tests.UI.InventoryRailTests Tests.UI.ItemCountPlateShortCountTest Tests.UI.ItemPickerHiddenCountTest Tests.UI.ItemTooltipNotesTest Tests.UI.JoinProgressTest Tests.UI.JoinSpinnerCanvasTest Tests.UI.KeepOnScreenCentreTests Tests.UI.KeyBindingButtonWidthTest Tests.UI.KeybindDefaultsTest Tests.UI.KeybindModifierTest Tests.UI.KeyboardShortcutLifetimeTest Tests.UI.Keys Tests.UI.KillTallyPanelTest Tests.UI.LandingBlockedHideStationsNoteTest Tests.UI.LanguageFontsDrawEveryLabelTest Tests.UI.LayoutQueueTest Tests.UI.LayoutRebuilderPoolResetTest Tests.UI.LeakModeRestoringInputTestFixture Tests.UI.LinkEndpointsTest Tests.UI.LinkSettingsBuilderFollowRowTest Tests.UI.LinuxPointerMappingTest Tests.UI.ListScrollingTests Tests.UI.ListedObjectives Tests.UI.LoadProgressCanvasOrderTest Tests.UI.LoadProgressMessageFitTest Tests.UI.LoadRebindsCraftPanelsTest Tests.UI.LoadScreenHeaderTest Tests.UI.LoadingBayTitleFitTest Tests.UI.LobbyJoinGateTest Tests.UI.LocalPlayerReadyGateTest Tests.UI.LongLanguagePanelsTests Tests.UI.LookupHost Tests.UI.LootPanelTakeAllLayoutTest Tests.UI.LowOreWarningSwitchTest Tests.UI.MainMenuBugReportCaptureTest Tests.UI.MainMenuEscapeBackTest Tests.UI.MainMenuLinksFitTest Tests.UI.MainMenuLogoFitTest Tests.UI.MapCloseKeepsToolCursorTest Tests.UI.MapControlsHintCentreTest Tests.UI.MapControlsPanelSceneTest Tests.UI.MapDragBoxTest Tests.UI.MapRefusalBannerTest Tests.UI.MapSearchDropsSelectionTest Tests.UI.MapViewActionsTest Tests.UI.MassDriverGhostStatusTest Tests.UI.MassDriverLinkLabelsFitTest Tests.UI.MassDriverRangeTooltipTest Tests.UI.MassDriverStatusEquivalenceTest Tests.UI.MassDriverWindowLayoutTest Tests.UI.MemoryStore Tests.UI.MenuFpsCapTest Tests.UI.MinimapFollowsWhileMapOpenTest Tests.UI.MinimapRaycaster Tests.UI.MobileStationListsClipTest Tests.UI.MousePanelWarningTooltipTest Tests.UI.MouseRaycastDeselectReconnectTest Tests.UI.MouseRaycastHoverSelectionStateTest Tests.UI.MultiplayerPlayerCountReadoutTest Tests.UI.NameLengthLimitTest Tests.UI.NestedWheelScrollTest Tests.UI.NewGameOptionLabelsFitTest Tests.UI.NewGameStartZoomTest Tests.UI.NewGameTutorialToggleTest Tests.UI.NoRecipeTileTest Tests.UI.NotificationClearOnWorldChangeTest Tests.UI.ObjectivesLayerTest Tests.UI.ObjectivesOverTechnologyTest Tests.UI.OkServer Tests.UI.OneAtATimeNotificationTest Tests.UI.OraclePanelTextFitTest Tests.UI.OracleRevealNoteFitTest Tests.UI.OracleRowLookTest Tests.UI.OracleShopListFitTest Tests.UI.OwnNameAndOutlineSettingsTest Tests.UI.PackedScenario Tests.UI.PanelEnabledRegistryGuardTest Tests.UI.PanelHeadersTest Tests.UI.PanelKeysOpenOnPressTest Tests.UI.PanelLayOutWholeTest Tests.UI.PanelLayoutTest Tests.UI.PanelOpenAnimationTest Tests.UI.PanelOpenProbeTest Tests.UI.PanelPlacementRulesTests Tests.UI.PanelRolesTest Tests.UI.PanelSoundTest Tests.UI.PanelSubjectTest Tests.UI.PanelsHiddenHintTest Tests.UI.PickerKeepWholeOnScreenTest Tests.UI.PlayerCameraPointerTest Tests.UI.PlayerControllerResetupTest Tests.UI.PlayerNameTagAnchorTest Tests.UI.PlayerOutlinePoseTest Tests.UI.PlayerOutlineTests Tests.UI.PlayerPlacedWindowTests Tests.UI.PlayerUpgradeToolLifetimeTest Tests.UI.PlayerWindowsHoverTests Tests.UI.PowerLinkStatusTest Tests.UI.PowerLinkTargetGoneTest Tests.UI.PrivateSwitchLayoutTest Tests.UI.ProbeAbilityAction Tests.UI.ProbeHitFeedbackRulesTest Tests.UI.ProductionPanelLabelsFitTest Tests.UI.ProductionPlanner.PlannerBeltRateTest Tests.UI.ProductionPlanner.PlannerCountsTest Tests.UI.ProductionPlanner.PlannerGraphLayoutTest Tests.UI.ProductionPlanner.ProductionPlanModelTest Tests.UI.ProductionPlanner.ProductionPlanSolverTest Tests.UI.QPickUnderCursorNowTest Tests.UI.QuickButtonsDeselectTest Tests.UI.QuickButtonsHotkeyTooltipTests Tests.UI.QuickCraftButtonPoolTest Tests.UI.QuickCraftClickSurvivesSmallDragTest Tests.UI.QuickCraftFitTest Tests.UI.QuickCraftLingerTest Tests.UI.RaisedLabelsFitTest Tests.UI.RangeSliderThrottleTest Tests.UI.RecipeItemMissingCountContrastTest Tests.UI.RecipeItemTextFitsEveryFontTest Tests.UI.RecipeOutputCountTest Tests.UI.RecipePickerBottomInsetTest Tests.UI.RecipePickerScrollHoldsTest Tests.UI.RecipeTooltipCountsFromCrafterTest Tests.UI.RecordingDragHandler Tests.UI.RedAlertFrameRebuildTest Tests.UI.RelativeGridTileDestinationTileTest Tests.UI.RenameButtonLabelCentredTest Tests.UI.RequesterCargoHoldDefaultAmountTest Tests.UI.ResearchButtonHiddenUnderHubTest Tests.UI.ResearchCueTest Tests.UI.ResearchLeftPanelTest Tests.UI.ResearchPanelInputLogicTests Tests.UI.ResearchQueueDropZoneTests Tests.UI.ResearchTypeProgressRowTests Tests.UI.ResetUiLayoutTest Tests.UI.RightModifierChordTest Tests.UI.Row Tests.UI.SaveBlueprintCoverTest Tests.UI.SaveBlueprintSpotTest Tests.UI.SaveDetailsSeedTest Tests.UI.SaveListMetaReadTest Tests.UI.SaveListToolbarPathsTest Tests.UI.SaveLoadPanelLeftInsetTest Tests.UI.SaveNewBlueprintLandRefreshTest Tests.UI.SaveTrashButtonMarginTest Tests.UI.SceneLabelsFitInEveryLanguageTest Tests.UI.ScratchPanel Tests.UI.ScrollPixelPerfectSuspenderTest Tests.UI.ScrollingTextMapScaleTest Tests.UI.SelectRecipeTightHeaderTest Tests.UI.SelectResearchHintSceneTest Tests.UI.SelectedHoldEmptiedIconTest Tests.UI.SelectedTabContrastTest Tests.UI.SelectionClosesInventoryTest Tests.UI.SelectionColumnLayoutTests Tests.UI.SelectionColumnPanelsTests Tests.UI.SelectionMarkerFollowsDrawnPoseTest Tests.UI.SelectionMarkerLookTest Tests.UI.SelectionSummaryPlacementTest Tests.UI.SetDestinationHotkeyTests Tests.UI.SettingsRowLabelOverflowTest Tests.UI.SettingsScope Tests.UI.ShipOverIconTests Tests.UI.ShipYardRowsTests Tests.UI.ShrinkingPart Tests.UI.SignalDampenerTooltipTest Tests.UI.SmallScreenLayoutTest Tests.UI.SpawnerChestAltViewIconTest Tests.UI.StabilityTooltipSignTest Tests.UI.StackSizeTooltipTest Tests.UI.StalledVSyncTest Tests.UI.StartupDisplayResolutionTest Tests.UI.StartupVSyncHoldTest Tests.UI.StateActionSetupScopeTest Tests.UI.StationAlertsMuteSwitchTest Tests.UI.StationButtonsCompactTest Tests.UI.StationButtonsHiddenDuringCommandTest Tests.UI.StationCommandStateAfterburnerTest Tests.UI.StationControlsColumnTest Tests.UI.StationDrawnPoseCollectHandleTest Tests.UI.StationFootprintOutlineTest Tests.UI.StationGridBonusLineWidthTest Tests.UI.StationGridButtonSceneTest Tests.UI.StationGridInfoOpensTest Tests.UI.StationGridSummaryTest Tests.UI.StationGridTableTest Tests.UI.StationGroupPanelTest Tests.UI.StationHoverDrawnPoseTest Tests.UI.StationHoverOutlineSystemTest Tests.UI.StationInfoBoxSpotTest Tests.UI.StationInfoCardTest Tests.UI.StationReachTest Tests.UI.StationRoutePreviewCoreTest Tests.UI.StationShieldReadoutTest Tests.UI.StationShieldRenderSystemTest Tests.UI.StationStripSizesTest Tests.UI.StationUnitMembershipTest Tests.UI.StationWholeSelectionTest Tests.UI.StopPinTest Tests.UI.StopSelectionOrderTest Tests.UI.StorageFlowSamplerTest Tests.UI.StorageTrendTest Tests.UI.StructureRangeTooltipTest Tests.UI.Structured.DockedInfoTests Tests.UI.Structured.DockedSlotSizeTest Tests.UI.Structured.DockedSwitchWidthTest Tests.UI.Structured.HubFitTests Tests.UI.Structured.HubTabsTakeTheLanguageFontTest Tests.UI.Structured.InfoListSidePaddingTest Tests.UI.Structured.InfoTabGivesBackItsPlaceTest Tests.UI.Structured.RelayButtonTests Tests.UI.Structured.StructuredDockInventoryRuleTests Tests.UI.Structured.StructuredDockTests Tests.UI.Structured.StructuredHubTests Tests.UI.Structured.StructuredLayoutTests Tests.UI.Structured.StructuredTabLookTests Tests.UI.Structured.StructuredTabStripTests Tests.UI.Structured.TechnologyColumnLayoutTest Tests.UI.Structured.TechnologyExcessResearchLabelTest Tests.UI.Structured.Vector2Comparer Tests.UI.SwapStructureActionLifetimeTest Tests.UI.TechActionButtonsTests Tests.UI.TechButtonRaycastTest Tests.UI.TechCategoryFilterTest Tests.UI.TechProgressBadgeLayoutTests Tests.UI.TechProgressPanelTests Tests.UI.TechTreeConnectorsDrawTest Tests.UI.TechTreeScrollExtentsTest Tests.UI.TechTreeSubtreeOrderTest Tests.UI.TechTreeTileCostRefreshTest Tests.UI.TechUnlockedItemRowTest Tests.UI.TechUnlockedNotificationEscapeTest Tests.UI.TechUnlockedNotificationReplaceTest Tests.UI.TechnologyButtonDemoLockTest Tests.UI.TechnologyListOrderTest Tests.UI.TechnologySelectionPanelReconnectTest Tests.UI.TechnologyWindowKeptTest Tests.UI.TestEntityPanel Tests.UI.TextLegibilityCensus Tests.UI.TextLegibilityTest Tests.UI.ThrottledSendTest Tests.UI.Ticker Tests.UI.TitleLaunchPromptsTest Tests.UI.ToastTextFitTest Tests.UI.TooltipPanelRecoveryTest Tests.UI.TooltipPlacementTests Tests.UI.TooltipStatLabelColourTest Tests.UI.TooltipUnitLocaleTest Tests.UI.TooltipWarningGrowTest Tests.UI.TooltipWarningLocaleSwitchTest Tests.UI.TransitionGhostsTest Tests.UI.TurretCombatStatsTest Tests.UI.UpdateBlueprintSwitchLabelTest Tests.UI.UpgradeToolSwapListsTest Tests.UI.VSyncCapSliderTest Tests.UI.VariableRefreshVSyncTest Tests.UI.Vector2Tolerance Tests.UI.VersionLabelTextTest Tests.UI.VramGraphicsQualityTierTest Tests.UI.WarningIconAlarmChimeTest Tests.UI.WarningIconFreshTroubleChimeTest Tests.UI.WarningToastStyleTest Tests.UI.WaypointCopyCancelTests Tests.UI.WaypointMarkerSystemTest Tests.UI.WaypointMenuTests Tests.UI.WeaponTooltipCooldownTest Tests.UI.WindowBottomPaddingAndRefusalRedTest Tests.UI.WindowFitTests Tests.UI.WindowHiderTest Tests.UI.WindowResizeSmoothnessTest Tests.UI.WorldZoomOverHudTest Tests.VideoMemory.EditorOnlyArtReferencesGuardTest
+2026-12-19T07:00:58.9668086Z [MergeGateTestRunner] leaving out category Performance: performance tests are local-only (w1687)
+2026-12-19T07:00:58.9669640Z [Project] Loading completed in 334.920 seconds
+2026-12-19T07:00:58.9670565Z 	Project init time: 				333.001 seconds
+2026-12-19T07:00:58.9671408Z 		Template init time: 		0.000 seconds
+2026-12-19T07:00:58.9672252Z 		Package Manager init time: 		1.303 seconds
+2026-12-19T07:00:58.9673157Z 		Asset Database init time: 		1.055 seconds
+2026-12-19T07:00:58.9674221Z 		Global illumination init time: 	0.072 seconds
+2026-12-19T07:00:58.9686821Z 		Assemblies load time: 			9.745 seconds
+2026-12-19T07:00:58.9687708Z 		Unity extensions init time: 	0.062 seconds
+2026-12-19T07:00:58.9688675Z 		Asset Database refresh time: 	286.312 seconds
+2026-12-19T07:00:58.9689564Z 	Scene opening time: 			1.477 seconds
+2026-12-19T07:00:58.9694926Z ##utp:{"type":"ProjectInfo","version":2,"phase":"Immediate","time":1797663604009,"processId":1041,"projectLoad":334.919847029,"projectInit":333.000816998,"templateInit":0.0,"packageManagerInit":1.303387829,"assetDatabaseInit":1.054529663,"globalIlluminationInit":0.07162953,"assembliesLoad":9.744844194,"unityExtensionsInit":0.061950855,"assetDatabaseRefresh":286.311985309,"sceneOpening":1.47654677}
+2026-12-19T07:00:58.9700764Z ##utp:{"type":"EditorInfo","version":2,"phase":"Immediate","time":1797663604009,"processId":1041,"editorVersion":"6000.3.19f1 (7689f4515d75)","branch":"6000.3/staging","buildType":"Release","platform":"Linux"}
+2026-12-19T07:00:58.9704179Z [HostLoad] {"t":1797663609.6,"cpus":40,"busy":98.1,"load1":87.66,"running":41,"psi":13.38,"iopsi":45.66,"blocked":31,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:58.9707653Z [HostLoad] {"t":1797663619.6,"cpus":40,"busy":92.7,"load1":87.25,"running":56,"psi":7.46,"iopsi":48.32,"blocked":46,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:58.9710376Z [HostLoad] {"t":1797663629.6,"cpus":40,"busy":87.8,"load1":86.29,"running":33,"psi":4.79,"iopsi":54.19,"blocked":49,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:58.9712664Z [Licensing::Client] Error: Timed-out after 30.00s, waiting for EntitlementDetailsResponse
+2026-12-19T07:00:58.9714449Z No valid Unity Editor license found. Please activate your license.
+2026-12-19T07:00:58.9716482Z [HostLoad] {"t":1797663639.6,"cpus":40,"busy":82.4,"load1":89.37,"running":33,"psi":3.33,"iopsi":58.08,"blocked":50,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:58.9719233Z [HostLoad] {"t":1797663649.6,"cpus":40,"busy":70.6,"load1":88.61,"running":32,"psi":6.64,"iopsi":61.34,"blocked":50,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:58.9721386Z [Licensing::Client] Error: Unexpected message Id: 11, expected: 12
+2026-12-19T07:00:58.9722940Z Curl error 7: Failed to connect to config.uca.cloud.unity3d.com port 443 after 0 ms: Error
+2026-12-19T07:00:58.9725504Z [Licensing::Client] Successfully resolved entitlement details
+2026-12-19T07:00:59.3537226Z Unloading 8 Unused Serialized files (Serialized files now loaded: 0)
+2026-12-19T07:00:59.8586030Z [HostLoad] {"t":1797663659.6,"cpus":40,"busy":75.4,"load1":87.96,"running":142,"psi":5.24,"iopsi":60.85,"blocked":1,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:01:00.0158064Z The command could not be loaded, possibly because:
+2026-12-19T07:01:00.0160755Z   * You intended to execute a .NET application:
+2026-12-19T07:01:00.0162064Z       The application 'build-server' does not exist.
+2026-12-19T07:01:00.0163090Z   * You intended to execute a .NET SDK command:
+2026-12-19T07:01:00.0164100Z       No .NET SDKs were found.
+2026-12-19T07:01:00.0164576Z 
+2026-12-19T07:01:00.0164853Z Download a .NET SDK:
+2026-12-19T07:01:00.0165539Z https://aka.ms/dotnet-download
+2026-12-19T07:01:00.0220406Z 
+2026-12-19T07:01:00.0220744Z Learn about SDK resolution:
+2026-12-19T07:01:00.4896003Z https://aka.ms/dotnet/sdk-not-found
+2026-12-19T07:01:00.4899370Z Start importing Assets/Art/Models/ConnectorItems/CircuitModule2ConnectorItemCircuitModuleMaterialGlow.mat using Guid(b273eb3619c40fc48940c9eacc3e0eda) (NativeFormatImporter) -> (artifact id: '612bff15cd5f86789b284b710d1ba0ff') in 0.003031235 seconds
+2026-12-19T07:01:00.5837672Z Refreshing native plugins compatible for Editor in 10.58 ms, found 5 plugins.
+2026-12-19T07:01:00.5839133Z Preloading 0 native plugins for Editor in 0.00 ms.
+2026-12-19T07:01:00.5841141Z Asset Pipeline Refresh (id=b15df3a3e0f84825c99ebac4293352de): Total: 0.661 seconds - Initiated by StopAssetImportingV2(NoUpdateAssetOptions)
+2026-12-19T07:01:00.5843138Z 	Summary:
+2026-12-19T07:01:00.5844185Z 		Imports: total=1 (actual=1, local cache=0, cache server=0)
+2026-12-19T07:01:00.5845340Z 		Asset DB Process Time: managed=0 ms, native=591 ms
+2026-12-19T07:01:00.5846440Z 		Asset DB Callback time: managed=15 ms, native=54 ms
+2026-12-19T07:01:00.5847817Z 		Scripting: domain reloads=0, domain reload time=0 ms, compile time=0 ms, other=0 ms
+2026-12-19T07:01:00.5850215Z 		Project Asset Count: scripts=4075, non-scripts=14442
+2026-12-19T07:01:00.5851397Z 		Asset File Changes: new=0, changed=1, moved=0, deleted=0
+2026-12-19T07:01:00.5852389Z 		Scan Filter Count: 5
+2026-12-19T07:01:00.5853173Z 	InvokeCustomDependenciesCallbacks: 0.006ms
+2026-12-19T07:01:00.5854226Z 	InvokePackagesCallback: 0.001ms
+2026-12-19T07:01:00.5855087Z 	ApplyChangesToAssetFolders: 1.571ms
+2026-12-19T07:01:00.5855902Z 	Scan: 28.706ms
+2026-12-19T07:01:00.5856563Z 	OnSourceAssetsModified: 0.136ms
+2026-12-19T07:01:00.5857482Z 	CategorizeAssetsWithTransientArtifact: 0.021ms
+2026-12-19T07:01:00.5858638Z 	ProcessAssetsWithTransientArtifactChanges: 2.081ms
+2026-12-19T07:01:00.5859648Z 	CategorizeAssets: 385.740ms
+2026-12-19T07:01:00.5860611Z 	ImportOutOfDateAssets: 21.430ms (2.034ms without children)
+2026-12-19T07:01:00.5862651Z 		ImportManagerImport: 7.031ms (3.361ms without children)
+2026-12-19T07:01:00.5863768Z 			ImportInProcess: 3.639ms
+2026-12-19T07:01:00.5864556Z 			UpdateCategorizedAssets: 0.030ms
+2026-12-19T07:01:00.5865425Z 		ReloadNativeAssets: 0.272ms
+2026-12-19T07:01:00.5866225Z 		UnloadImportedAssets: 0.321ms
+2026-12-19T07:01:00.5867025Z 		ReloadImportedAssets: 0.001ms
+2026-12-19T07:01:00.5868039Z 		EnsureUptoDateAssetsAreRegisteredWithGuidPM: 6.464ms
+2026-12-19T07:01:00.5868990Z 		InitializingProgressBar: 0.015ms
+2026-12-19T07:01:00.5870037Z 		PostProcessAllAssetNotificationsAddChangedAssets: 0.002ms
+2026-12-19T07:01:00.5871872Z 		OnDemandSchedulerStart: 5.292ms
+2026-12-19T07:01:00.5872673Z 	PostProcessAllAssets: 56.740ms
+2026-12-19T07:01:00.5873395Z 	Hotreload: 12.654ms
+2026-12-19T07:01:00.5874288Z 	GatherAllCurrentPrimaryArtifactRevisions: 7.890ms
+2026-12-19T07:01:00.5875319Z 	UnloadStreamsBegin: 0.063ms
+2026-12-19T07:01:00.5876103Z 	PersistCurrentRevisions: 4.040ms
+2026-12-19T07:01:00.5876938Z 	UnloadStreamsEnd: 0.078ms
+2026-12-19T07:01:00.5877635Z 	Untracked: 140.157ms
+2026-12-19T07:01:00.5878038Z 
+2026-12-19T07:01:00.6868965Z Unloading 113 unused Assets / (0.5 MB). Loaded Objects now: 18689.
+2026-12-19T07:01:00.6870147Z Memory consumption went from 493.1 MB to 492.6 MB.
+2026-12-19T07:01:00.6871203Z Total: 101.203733 ms (FindLiveObjects: 1.777999 ms CreateObjectMapping: 2.030524 ms MarkObjects: 96.526091 ms  DeleteObjects: 0.866977 ms)
+2026-12-19T07:01:00.6872055Z 
+2026-12-19T07:01:02.5776780Z [Physics::Module] Cleanup current backend.
+2026-12-19T07:01:02.5809330Z [Physics::Module] Id: 0xf2b8ea05
+2026-12-19T07:01:02.5812742Z Input System module state changed to: ShutdownInProgress.
+2026-12-19T07:01:02.5814772Z Input System polling thread exited.
+2026-12-19T07:01:02.5816155Z Input System module state changed to: Shutdown.
+2026-12-19T07:01:02.5818253Z [Licensing::IpcConnector] LicenseClient-root-notifications channel disconnected successfully.
+2026-12-19T07:01:02.5820653Z [Licensing::IpcConnector] LicenseClient-root channel disconnected successfully.
+2026-12-19T07:01:02.6434884Z AcceleratorClientConnectionCallback - disconnected - :0
+2026-12-19T07:01:02.7442360Z [40m[32minfo[39m[22m[49m: Microsoft.Hosting.Lifetime[0]
+2026-12-19T07:01:02.7445695Z       Application is shutting down...
+2026-12-19T07:01:02.7681915Z [40m[32minfo[39m[22m[49m: Unity.ILPP.Runner.PostProcessingAssemblyLoadContext[0]
+2026-12-19T07:01:02.7684932Z       ALC ILPP context 1 is unloading
+2026-12-19T07:01:05.9940413Z Cleanup mono
+2026-12-19T07:01:09.1623188Z debugger-agent: Unable to listen on 40
+2026-12-19T07:01:09.1873108Z 
+2026-12-19T07:01:09.1873889Z SDL leaked 2 allocations
+2026-12-19T07:01:09.8650952Z [HostLoad] {"t":1797663669.9,"cpus":40,"busy":85.5,"load1":84.6,"running":25,"psi":10.3,"iopsi":24.5,"blocked":2,"editors":0,"batch":0,"workers":0,"bee":0}
+2026-12-19T07:01:10.0032813Z ##[notice]Editor cost: 4m56.054s 0m57.436s CPU (user, system); load 84.60 129.67 148.61 after, on 40 CPUs
+2026-12-19T07:01:10.0041766Z ##[error]Process completed with exit code 198.
+2026-12-19T07:01:10.2240233Z ##[group]Run echo ""
+2026-12-19T07:01:10.2240768Z [36;1mecho ""[0m
+2026-12-19T07:01:10.2241160Z [36;1mecho "========================================"[0m
+2026-12-19T07:01:10.2241689Z [36;1mecho "         TEST RESULTS SUMMARY"[0m
+2026-12-19T07:01:10.2242797Z [36;1mecho "========================================"[0m
+2026-12-19T07:01:10.2243898Z [36;1mfor RESULTS_FILE in "editmode-artifacts/editmode-results.xml" \[0m
+2026-12-19T07:01:10.2244800Z [36;1m                    "editmode-artifacts/playmode-results.xml"; do[0m
+2026-12-19T07:01:10.2245826Z [36;1mcase "$RESULTS_FILE" in *playmode-results.xml) [ -f "$RESULTS_FILE" ] || continue; echo "Smoke PlayMode test:" ;; esac[0m
+2026-12-19T07:01:10.2246741Z [36;1mif [ ! -f "$RESULTS_FILE" ]; then[0m
+2026-12-19T07:01:10.2247848Z [36;1m  echo "No results file found at $RESULTS_FILE"[0m
+2026-12-19T07:01:10.2248348Z [36;1melse[0m
+2026-12-19T07:01:10.2248891Z [36;1m  TOTAL=$(grep -oP 'total="\K[^"]+' "$RESULTS_FILE" | head -1)[0m
+2026-12-19T07:01:10.2249631Z [36;1m  PASSED=$(grep -oP 'passed="\K[^"]+' "$RESULTS_FILE" | head -1)[0m
+2026-12-19T07:01:10.2250360Z [36;1m  FAILED=$(grep -oP 'failed="\K[^"]+' "$RESULTS_FILE" | head -1)[0m
+2026-12-19T07:01:10.2251061Z [36;1m  echo "Total: $TOTAL | Passed: $PASSED | Failed: $FAILED"[0m
+2026-12-19T07:01:10.2251615Z [36;1m  echo ""[0m
+2026-12-19T07:01:10.2251969Z [36;1m  if [ "$FAILED" != "0" ]; then[0m
+2026-12-19T07:01:10.2252424Z [36;1m    echo "FAILED TESTS:"[0m
+2026-12-19T07:01:10.2252898Z [36;1m    echo "----------------------------------------"[0m
+2026-12-19T07:01:10.2253717Z [36;1m    # Extract failed test-case elements and print name + failure message[0m
+2026-12-19T07:01:10.2254404Z [36;1m    python3 -c "[0m
+2026-12-19T07:01:10.2254838Z [36;1mimport xml.etree.ElementTree as ET[0m
+2026-12-19T07:01:10.2255332Z [36;1mtree = ET.parse('$RESULTS_FILE')[0m
+2026-12-19T07:01:10.2255784Z [36;1mroot = tree.getroot()[0m
+2026-12-19T07:01:10.2256216Z [36;1mfor tc in root.iter('test-case'):[0m
+2026-12-19T07:01:10.2256700Z [36;1m    if tc.get('result') == 'Failed':[0m
+2026-12-19T07:01:10.2257194Z [36;1m        name = tc.get('fullname')[0m
+2026-12-19T07:01:10.2257692Z [36;1m        msg_el = tc.find('.//failure/message')[0m
+2026-12-19T07:01:10.2258430Z [36;1m        msg = msg_el.text.strip() if msg_el is not None and msg_el.text else 'No message'[0m
+2026-12-19T07:01:10.2259143Z [36;1m        print(f'  FAIL: {name}')[0m
+2026-12-19T07:01:10.2259591Z [36;1m        print(f'        {msg}')[0m
+2026-12-19T07:01:10.2260022Z [36;1m        print()[0m
+2026-12-19T07:01:10.2260401Z [36;1m" 2>/dev/null || {[0m
+2026-12-19T07:01:10.2260877Z [36;1m      # Fallback if python3 is not available: use grep[0m
+2026-12-19T07:01:10.2261817Z [36;1m      grep -B1 'result="Failed"' "$RESULTS_FILE" | grep 'test-case' | sed 's/.*fullname="\([^"]*\)".*/  FAIL: \1/'[0m
+2026-12-19T07:01:10.2262633Z [36;1m    }[0m
+2026-12-19T07:01:10.2263031Z [36;1m    echo "----------------------------------------"[0m
+2026-12-19T07:01:10.2263529Z [36;1m  else[0m
+2026-12-19T07:01:10.2264502Z [36;1m    echo "All tests passed!"[0m
+2026-12-19T07:01:10.2265221Z [36;1m  fi[0m
+2026-12-19T07:01:10.2265760Z [36;1mfi[0m
+2026-12-19T07:01:10.2266295Z [36;1mdone[0m
+2026-12-19T07:01:10.2266920Z [36;1mecho "========================================"[0m
+2026-12-19T07:01:10.2283349Z shell: /usr/bin/bash -e {0}
+2026-12-19T07:01:10.2284008Z env:
+2026-12-19T07:01:10.2284370Z   UNITY_VERSION: 6000.3.19f1
+2026-12-19T07:01:10.2284781Z ##[endgroup]
+2026-12-19T07:01:10.2334405Z 
+2026-12-19T07:01:10.2334658Z ========================================
+2026-12-19T07:01:10.2335161Z          TEST RESULTS SUMMARY
+2026-12-19T07:01:10.2335562Z ========================================
+2026-12-19T07:01:10.2336555Z No results file found at editmode-artifacts/editmode-results.xml
+2026-12-19T07:01:10.2337169Z ========================================

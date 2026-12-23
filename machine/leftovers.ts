@@ -48,9 +48,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
-import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, planFolders, renderFolders, type CleanupFacts, type FolderRow, type SlotContext } from '../server/cleanupFolders.ts';
+import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, planFolders, renderFolders, StepWatch, type CleanupFacts, type FolderRow, type PlanClock, type SlotContext } from '../server/cleanupFolders.ts';
+import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { isAlive } from '../server/proc.ts';
 import { freeableBytes, norm, within, type Freeable } from '../server/cleanup.ts';
+import { apfsPrivateBytes } from '../server/apfsPrivate.ts';
 import { runnerWorkRoute } from '../server/installLeftovers.ts';
 import { publishedFile, readPublished } from '../server/published.ts';
 import { parsePsJson } from '../server/watchdog.ts';
@@ -61,8 +63,9 @@ import { mountsIn, unmountOwnFuse, type Mount } from '../server/deadMounts.ts';
 import { gamePlayers, isUnityBinary, slotsDir, splitArgs, unityProcesses } from './unitySlots.ts';
 import { inspectProcs, type ProcFacts } from './unityReaper.ts';
 import { askDaemon, orDaemon, procsMailbox, type ProcsAsk, type ProcsWho } from './procsBroker.ts';
-import { readShellGroups, shellGroupsDir, withShellGroups, type ShellGroup } from './shellGroups.ts';
+import { ShellGroupTracker, readShellGroups, shellGroupsDir, withShellGroups, type KnownSessionHost, type ShellGroup } from './shellGroups.ts';
 import { isLink } from '../server/fsLink.ts';
+import { removeLinksInTree } from '../server/renameAway.ts';
 import { isMainModule } from './isMain.ts';
 
 const MIN = 60_000;
@@ -178,6 +181,13 @@ export interface LeftoverDeps {
   inspect(pids: number[]): Promise<ProcFacts[]>;
   /** w5401: macOS worker shells' records (machine/shellGroups.ts), for processes whose environment shows no session. */
   shellGroups?(): ShellGroup[];
+  /**
+   * w9136: live known agent hosts on this daemon, for verifying that a shell-group record's leader descends
+   * from its session's own agent host before it is trusted.
+   */
+  shellHosts?(): KnownSessionHost[];
+  /** w9136: shared tracker of verified shell-group leaders (defaults to a per-reaper tracker when `shellHosts` is set). */
+  shellGroupTracker?: ShellGroupTracker;
   /** The session's agent process runs here (the daemon's entry, or its agent host still up). */
   sessionLive(id: string): boolean;
   /** A session this machine runs or ran (the daemon's entries, the portal's list in its welcome). */
@@ -560,9 +570,11 @@ export class LeftoverReaper {
   /** w4589: the CPU time of each worker's own job at the last look (by pid and command line), and the busy ones of the last look. */
   private jobCpu = new Map<string, { cpuMs: number; at: number; busyAt?: number; perMin?: number }>();
   private busyJobs: BusyJob[] = [];
+  private readonly groupTracker: ShellGroupTracker;
 
   constructor(d: LeftoverDeps) {
     this.d = d;
+    this.groupTracker = d.shellGroupTracker ?? new ShellGroupTracker();
   }
 
   async tick(): Promise<void> {
@@ -727,11 +739,13 @@ export class LeftoverReaper {
       if (!INIT.test(c) && !WORKER_CLI.test(c) && prot.some((re) => re.test(c))) spare(p.pid);
     }
     // w5401: on a Mac an Apple program's environment reads empty; the worker shells' records name its session.
+    // w9136: verify each record's leader against the full process list (including spared agent hosts) before accepting it.
     const env = await withShellGroups(
       procs.filter((p) => p.pid > 0 && !spared.has(p.pid)),
       await d.envOf(procs.map((p) => p.pid).filter((pid) => pid > 0 && !spared.has(pid))),
       d.shellGroups?.() ?? [],
       (pids) => d.inspect(pids),
+      d.shellHosts ? { verify: { tracker: this.groupTracker, hosts: d.shellHosts(), allProcs: procs, now: d.now() } } : undefined,
     );
     // w4047: a program a worker started for a person (`ff-leftovers launch`) is the person's, and so is what it runs, whatever
     // its path or arguments name (an installer in the worker's temp folder): said once in the log, never ended.
@@ -1200,11 +1214,22 @@ export interface ProcsScope {
  * under them that carries no other session, and the parents of those (the agent's host; launchd for an orphan) without
  * their environment, unless one carries another session.
  */
-export async function sessionScope(who: ProcsWho, readers: ProcReaders, groups: (session: string) => ShellGroup[] = () => []): Promise<ProcsScope> {
+export async function sessionScope(
+  who: ProcsWho,
+  readers: ProcReaders,
+  groups: (session: string) => ShellGroup[] = () => [],
+  verify?: () => { tracker: ShellGroupTracker; hosts: KnownSessionHost[] },
+): Promise<ProcsScope> {
   const all = await readers.procs();
   const byPid = new Map(all.map((p) => [p.pid, p]));
   if (!byPid.has(who.pid)) throw new Error(`process ${who.pid} is not running: the daemon answers a worker only about its own processes`);
-  const env = await withShellGroups(all, await readers.envs(all.map((p) => p.pid)), groups(who.session), (pids) => readers.inspect(pids));
+  const env = await withShellGroups(
+    all,
+    await readers.envs(all.map((p) => p.pid)),
+    groups(who.session),
+    (pids) => readers.inspect(pids),
+    verify ? { verify: { ...verify(), allProcs: all } } : undefined,
+  );
   let claimed: string | undefined;
   const seen = new Set<number>();
   for (let x = byPid.get(who.pid); x && !seen.has(x.pid) && !claimed; x = byPid.get(x.ppid)) {
@@ -1247,10 +1272,14 @@ export function censusLine(cmd: string, root: string | undefined): boolean {
  * limited to the asking worker's own processes (w5558, sessionScope); the census for the clean-up's KEEP checks.
  * `root`: the install folder the census lines must name; `groups`: a session's shell records (machine/shellGroups.ts).
  */
-export function answerProcsAsk(platform: UnityPlatform, readers: ProcReaders = localReaders(platform), o: { root?: string; groups?: (session: string) => ShellGroup[] } = {}) {
+export function answerProcsAsk(
+  platform: UnityPlatform,
+  readers: ProcReaders = localReaders(platform),
+  o: { root?: string; groups?: (session: string) => ShellGroup[]; verify?: () => { tracker: ShellGroupTracker; hosts: KnownSessionHost[] } } = {},
+) {
   return async (a: ProcsAsk): Promise<unknown> => {
     if (!a.who) throw new Error('the ask names no session: the daemon answers a worker only about its own processes');
-    const scope = await sessionScope(a.who, readers, o.groups);
+    const scope = await sessionScope(a.who, readers, o.groups, o.verify);
     // Without the install folder the census would miss what uses it, and the clean-up would take that for idle: no answer.
     if (a.op === 'census' && !o.root) throw new Error('the daemon knows no install folder to take a census of');
     if (a.op === 'census') return scope.all.filter((p) => censusLine(p.cmd, o.root)).map((p) => ({ pid: p.pid, ppid: p.ppid, cmd: p.cmd, ...(p.pgid !== undefined ? { pgid: p.pgid } : {}) }));
@@ -1427,6 +1456,20 @@ export function readCleanupFacts(file: string | undefined): CleanupFacts | undef
 /** One path for `check`: by the ledger, and inside a finished worker's kept folder by its rebuildable bulk (w2223). */
 async function checkPath(p: string, facts: CleanupFacts, now: number, published: ReturnType<typeof readPublished>, slots?: SlotContext): Promise<Pick<FolderRow, 'verdict' | 'why'>> {
   const r = await judgeWithGit(p, facts, now, slots);
+  if (r.kind === 'slot-cache' && process.platform === 'darwin' && fs.existsSync(p)) {
+    try {
+      const [priv, sz] = await Promise.all([apfsPrivateBytes([p]), freeableBytes([p])]);
+      const pBytes = priv?.[0];
+      const logical = sz.together.bytes;
+      if (typeof pBytes === 'number' && logical > 0) {
+        const shared = Math.max(0, logical - pBytes);
+        const fmt = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`);
+        return { verdict: r.verdict, why: `${r.why} [measured APFS: ${fmt(pBytes)} private, ${fmt(shared)} shared with clones, ${fmt(logical)} logical]` };
+      }
+    } catch {
+      // best-effort annotation only
+    }
+  }
   if (r.verdict === 'delete' || r.kind !== 'session-temp' || !facts.tempRoot) return r;
   const name = norm(p).slice(norm(facts.tempRoot).length + 1).split('/')[0]!;
   const dir = path.join(facts.tempRoot, name);
@@ -1469,14 +1512,18 @@ export function slotProcList(procs: Proc[], self: number, callers: number[] = []
 }
 
 /** The player slots' context for `folders`, `check` and `remove-slot` (w2796): this host, live pids and the running processes' command lines. */
-export async function slotContext(o: { procs?: () => Promise<Proc[]>; self?: number; callers?: number[]; session?: string } = {}): Promise<SlotContext> {
+export async function slotContext(o: { procs?: () => Promise<Proc[]>; places?: () => Promise<ProcPlace[] | undefined>; self?: number; callers?: number[]; session?: string } = {}): Promise<SlotContext> {
   const platform: UnityPlatform = process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin';
   const list = o.procs ?? workerCensus(platform, procsMailbox(slotsDir(), process.env.FF_SANDBOX_ID));
   const all = await list().catch(() => undefined);
   const procList = all && slotProcList(all, o.self ?? process.pid, o.callers ?? callerPids(process.env.FF_LEFTOVERS_CALLERS));
   const procs = procList?.map((p) => p.cmd);
   const self = o.session ?? process.env.FF_SESSION_ID;
-  return { host: os.hostname().toLowerCase(), alive: isAlive, procs, ...(procList ? { procList } : {}), ...(self ? { self } : {}), ...(all ? { hosts: hostSessionsIn(all.map((p) => p.cmd)) } : {}) };
+  // w9081: where the processes work, read once when a sandbox's Library entry asks (projectHolder), the caller's own left out.
+  let placesRead: Promise<ProcPlace[] | undefined> | undefined;
+  const pids = procList && new Set(procList.map((p) => p.pid));
+  const places = () => (placesRead ??= (o.places ?? procPlaces)().then((p) => (p && pids ? p.filter((x) => pids.has(x.pid)) : p)));
+  return { host: os.hostname().toLowerCase(), alive: isAlive, procs, ...(procList ? { procList, places } : {}), ...(self ? { self } : {}), ...(all ? { hosts: hostSessionsIn(all.map((p) => p.cmd)) } : {}) };
 }
 
 /** An agent's host command line, with its session (hostSessionsIn, censusLine). */
@@ -1638,6 +1685,35 @@ export function removeFenceProblem(p: string, root: string, o: { home: string; d
   return undefined;
 }
 
+/**
+ * w9768: why this process cannot delete `p` itself, or undefined. A sandbox worker's write fence (Seatbelt, w5333) refuses
+ * writes to other workers' folders and to a sibling ParrelSync clone, which `folders` judges DELETE all the same: on m5 a
+ * worker's `remove` of sandboxes/slot2_clone_0/Library (25.3 GB) and seven dead tmp/ffa-* folders failed EPERM on each
+ * (w3133, 2026-12-18). access(W_OK) does not ask the fence, so a real write answers: a probe folder made and removed in
+ * the folder to delete (its entries are unlinked from it), or in its parent for a file. The probe changes nothing a verdict
+ * reads when it is refused, and the folder goes next when it is not.
+ */
+export function fenceRefusesRemove(p: string): string | undefined {
+  let dir = p;
+  try {
+    if (!fs.lstatSync(p).isDirectory()) dir = path.dirname(p);
+  } catch {
+    return undefined;
+  }
+  try {
+    fs.rmdirSync(fs.mkdtempSync(path.join(dir, '.ff-leftovers-probe-')));
+    return undefined;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'EPERM' || code === 'EACCES' ? code : undefined;
+  }
+}
+
+/** w9768: the KEEP line for a DELETE row this worker's fence cannot write: the daemon's pass takes it, not this worker. */
+export function fenceRefusedWhy(code: string): string {
+  return `this worker cannot write here (${code}: the worker write fence, or a folder made read-only), so nothing was touched; the FF Factory daemon runs outside the fence and its own clean-up pass removes such a leftover by the same rules (hourly; on a disk clean-up request of this machine, mcp__machine__machine_cleanup runs that pass now) (w9768)`;
+}
+
 export async function removeFolders(
   args: string[],
   facts: CleanupFacts | undefined,
@@ -1703,11 +1779,26 @@ export async function removeFolders(
       no(a, `${fenceAgain ?? again.why} (seen on the second look, just before the delete)`);
       continue;
     }
+    const denied = fenceRefusesRemove(p);
+    if (denied) {
+      no(a, fenceRefusedWhy(denied));
+      continue;
+    }
     const freeBefore = apfs ? await volume(path.dirname(p)) : undefined;
     try {
-      fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 });
+      try {
+        fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 });
+      } catch (firstErr) {
+        const firstCode = (firstErr as NodeJS.ErrnoException).code;
+        if ((o.platform ?? process.platform) === 'win32' && (firstCode === 'EPERM' || firstCode === 'EACCES' || firstCode === 'ENOTEMPTY') && (await removeLinksInTree(p)) > 0) {
+          fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 });
+        } else {
+          throw firstErr;
+        }
+      }
     } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
+      const err = e as NodeJS.ErrnoException;
+      const code = err.code;
       // w5499: an FFU runner's folders carry Windows' Medium integrity label with no-write-up (icacls on BEAST's ffu-runners:
       // "Mandatory Label\Medium Mandatory Level:(OI)(CI)(NW)"), so a fenced worker at Low integrity gets EPERM on every file
       // in them, whether a job runs or not. The daemon runs at Medium: its rule ffu-runner-work takes the same folder on its
@@ -1718,7 +1809,11 @@ export async function removeFolders(
         no(a, `a fenced worker cannot delete an FFU runner's folders (${code}: they carry a Medium integrity label a Low integrity process cannot write); ${runnerWorkRoute()}`);
         continue;
       }
-      no(a, `the delete failed part-way (${code ?? (e as Error).message})${fs.existsSync(p) ? '; what is left stays: run it again, or report it' : ''}`);
+      const at = err.path && norm(err.path) !== norm(p) ? ` at ${err.path}` : '';
+      const winFence = (o.platform ?? process.platform) === 'win32' && (code === 'EPERM' || code === 'EACCES')
+        ? '; a file or subfolder inside may carry a Medium integrity label or open handle that a fenced worker cannot remove (the daemon runs outside the fence and removes it on its next clean-up pass, or mcp__machine__machine_cleanup on a disk clean-up request) (w10361)'
+        : '';
+      no(a, `the delete failed part-way (${code ?? (e as Error).message}${at})${winFence}${fs.existsSync(p) ? '; what is left stays: run it again, or report it' : ''}`);
       continue;
     }
     const freeAfter = freeBefore === undefined ? undefined : await volume(path.dirname(p));
@@ -1768,7 +1863,7 @@ function logRemoval(log: string, now: number, p: string, bytes: number, why: str
   }
 }
 
-export async function foldersMain(cmd: 'folders' | 'check' | 'remove-slot' | 'remove', args: string[], e: NodeJS.ProcessEnv = process.env, now = Date.now(), out: (s: string) => void = (s) => void process.stdout.write(s), slots: () => Promise<SlotContext> = slotContext): Promise<number> {
+export async function foldersMain(cmd: 'folders' | 'check' | 'remove-slot' | 'remove', args: string[], e: NodeJS.ProcessEnv = process.env, now = Date.now(), out: (s: string) => void = (s) => void process.stdout.write(s), slots: () => Promise<SlotContext> = slotContext, startedAt = Date.now(), limits?: PlanClock): Promise<number> {
   const facts = readCleanupFacts(e.FF_CLEANUP_FACTS);
   // What this machine's workers published, beside the facts in the daemon's folder (w2223): a finished worker's evidence published there may go.
   const published = readPublished(e.FF_CLEANUP_FACTS ? publishedFile(path.dirname(e.FF_CLEANUP_FACTS)) : undefined);
@@ -1803,21 +1898,47 @@ export async function foldersMain(cmd: 'folders' | 'check' | 'remove-slot' | 're
     }
     return kept ? 1 : 0;
   }
-  const rows = factsProblem(facts, now) ? [] : await planFolders(facts!, { now, published, slots: await slots() });
-  out(renderFolders(rows, facts, now));
-  return factsProblem(facts, now) ? 1 : 0;
+  if (factsProblem(facts, now)) {
+    out(renderFolders([], facts, now));
+    return 1;
+  }
+  // w9542: --cache-cost also measures the per-agent slot caches' apparent and real (APFS-private) size: minutes on a big machine.
+  const cacheCost = args.includes('--cache-cost');
+  const given = args.includes('--seconds') ? Number(args[args.indexOf('--seconds') + 1]) : undefined;
+  if (given !== undefined && !(Number.isFinite(given) && given >= 0)) {
+    out('usage: ff-leftovers folders [--cache-cost] [--seconds <n>]   (0: no limit)\n');
+    return 2;
+  }
+  // w10362: every step is limited, and what is judged is printed at once: a busy machine starts a process in seconds, and this starts hundreds.
+  const seconds = given ?? (cacheCost ? 0 : FOLDERS_LIMIT_S);
+  const clock: PlanClock | undefined = limits ?? (seconds ? { endAt: startedAt + seconds * 1000, stepMs: Math.max(60, seconds / 10) * 1000 } : undefined);
+  const onStall = (what: string) => out(`STALLED ${what}\n`);
+  out(`Judging the folders under ${facts!.root}${seconds ? `, for at most ${seconds} s` : ''}. Each row is printed once judged; the DELETE rows come again at the end, with their sizes.\n`);
+  const watch = new StepWatch(clock, onStall);
+  const read = await watch.run("reading this machine's process list", () => slots());
+  // Unread within its limit counts as unreadable: whatever needs the list is kept.
+  const ctx = 'value' in read ? read.value : await slotContext({ procs: () => Promise.reject(new Error(read.stalled)) });
+  const rows = await planFolders(facts!, { now, published, slots: ctx, cacheCost, clock, jobs: FOLDERS_JOBS, onStall, onRow: (r) => out(`${r.verdict === 'keep' ? 'KEEP  ' : 'DELETE'}  ${r.path}\n        ${r.why}\n`) });
+  if (watch.stalled.length) rows.stalled = [...watch.stalled, ...(rows.stalled ?? [])];
+  out(`\n${renderFolders(rows, facts, now, { keepPrinted: true })}`);
+  return rows.stalled || rows.unjudged ? 3 : 0;
 }
+
+/** How long `folders` may take from its process's start, in seconds, unless --seconds says otherwise (w10362). */
+const FOLDERS_LIMIT_S = 90;
+/** How many folders `folders` judges at once (w10362): their gits mostly wait to be started. */
+const FOLDERS_JOBS = 4;
 
 /** `ff-leftovers [list|end]`: what this worker's session started that still runs, and ending it. */
 /** `t`: a test's hands (the readers, the signal sender, the waits, the platform); the real ones otherwise. */
 export async function leftoversMain(argv: string[], e: NodeJS.ProcessEnv = process.env, t: { read?: ProcReaders; signal?: (pid: number, sig: 'SIGTERM' | 'SIGKILL') => unknown; wait?: (ms: number) => Promise<void>; platform?: UnityPlatform } = {}): Promise<number> {
   const cmd = argv[0] ?? 'list';
-  if (cmd === 'folders' || cmd === 'check' || cmd === 'remove-slot' || cmd === 'remove') return foldersMain(cmd, argv.slice(1), e);
+  if (cmd === 'folders' || cmd === 'check' || cmd === 'remove-slot' || cmd === 'remove') return foldersMain(cmd, argv.slice(1), e, undefined, undefined, undefined, performance.timeOrigin);
   const session = e.FF_SESSION_ID;
   const platform: UnityPlatform = t.platform ?? (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin');
   if (session && cmd === 'launch' && argv.length > 1) return (await launchForPerson(argv.slice(1), session, e, platform)).code;
   if (!session || !['list', 'end'].includes(cmd)) {
-    process.stdout.write(`usage: ff-leftovers [list|end|launch <program> [args]...|folders|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
+    process.stdout.write(`usage: ff-leftovers [list|end|launch <program> [args]...|folders [--cache-cost] [--seconds <n>]|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders); --cache-cost also measures the per-agent slot caches' apparent and real (APFS clone) size, a few minutes (w9542). Rows are printed as they are judged; it stops after 90 s (--seconds <n>, 0 for no limit), names each step that stalled and each folder not judged, and exits 3 (w10362)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
     return session ? 2 : 1;
   }
   const { realDeps } = await import('./unity.ts');

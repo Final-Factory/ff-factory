@@ -32,6 +32,7 @@ import { codeState, daemonLogWatch, putOldCodeBack, restartDaemon, script, shell
 import { UpdateLockRefused, takeUpdateLock, updateLockModeOf } from './updateLock.ts';
 import * as win from '../../server/machineDeployWin.ts';
 import { jobSection, settingsOfLog } from '../../server/updateLog.ts';
+import { SLEEP_DEFER_MS, asleepBeforeStart, awakeClock, powerState } from './sleepAware.ts';
 import { readJson, scrub, updateFiles, writeJson, type UpdateJob } from '../../machine/selfUpdate.ts';
 import { sameCommit, withStandardPaths, type UpdateFlags, type WhoAmI } from './worker.ts';
 
@@ -43,8 +44,13 @@ export const PUT_BACK = { waitMs: 3 * 60_000, restartAfterMs: 60_000, pollMs: 3_
 
 export interface JobDeps {
   say: (line: string) => void;
-  /** The installer's update and tools forms (worker.ts), and the unload. */
-  update: (job: UpdateJob) => Promise<boolean>;
+  /**
+   * The installer's update and tools forms (worker.ts), and the unload. w9199: an update whose wait saw the machine sleep
+   * ends `{ deferred }` with its note: the new code stays, and nothing is put back.
+   */
+  update: (job: UpdateJob) => Promise<boolean | { deferred: string }>;
+  /** w9199: why the update should not start now (asleep on battery: sleepAware.ts asleepBeforeStart); default never. */
+  asleep?: () => string | undefined;
   tools: (job: UpdateJob) => Promise<number>;
   uninstall: (job: UpdateJob) => Promise<void>;
   /** The commit in a daemon code folder (its machine/VERSION): 'app' or 'app.old'. */
@@ -112,10 +118,18 @@ export async function toolsWithLimit(job: UpdateJob, d: Pick<JobDeps, 'tools' | 
 type Outcome = Omit<LinkUpdateReport, 'id' | 'form' | 'commit' | 'log' | 'at'>;
 
 /** Wait for the portal to see the daemon online, not outdated, on `commit`; restart it once if it takes long. */
-async function seenOn(commit: string | undefined, d: JobDeps, restartOnce: boolean): Promise<boolean> {
-  const sleep = d.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
-  const now = d.now ?? Date.now;
-  const start = now();
+async function seenOn(commit: string | undefined, d: JobDeps, restartOnce: boolean, asleep?: { slept: number }): Promise<boolean> {
+  const sleep: (ms: number) => Promise<void> = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  // w9199: awake time only; a wait that saw sleep ends at SLEEP_DEFER_MS of wall time.
+  const clock = awakeClock(d.now ?? Date.now, { timer: !d.now });
+  try {
+    return await seenAwake(commit, d, restartOnce, clock, sleep, asleep);
+  } finally {
+    clock.stop();
+  }
+}
+
+async function seenAwake(commit: string | undefined, d: JobDeps, restartOnce: boolean, clock: ReturnType<typeof awakeClock>, sleep: (ms: number) => Promise<void>, asleep?: { slept: number }): Promise<boolean> {
   let restarted = !restartOnce;
   let said = false;
   for (;;) {
@@ -126,7 +140,12 @@ async function seenOn(commit: string | undefined, d: JobDeps, restartOnce: boole
       d.say(`The portal refuses this daemon: ${v.refused}.`);
       return false;
     }
-    const waited = now() - start;
+    const waited = clock.awake();
+    if (clock.slept() > 0 && clock.wall() >= SLEEP_DEFER_MS) {
+      d.say(`The machine slept ${Math.round(clock.slept() / 1000)} s of this wait and ${Math.round(clock.wall() / 60_000)} min have gone by: it ends here (w9199).`);
+      if (asleep) asleep.slept = clock.slept();
+      return false;
+    }
     // w7646: a daemon that writes its log is starting (on LothDesktop, 2026-12-02, its slot homes held it 30 min): waited
     // for, never restarted, up to PUT_BACK.busyMs.
     const busy = d.busy?.() ?? false;
@@ -219,17 +238,30 @@ export async function runJob(job: UpdateJob, d: JobDeps, resumed = false): Promi
   }
   if (!resumed) {
     job.before = d.version('app');
+    const asleep = d.asleep?.();
+    if (asleep) {
+      d.say(`DEFERRED: ${asleep}.`);
+      return { ok: false, exit: 0, before: job.before, after: job.before, deferred: 'asleep', note: asleep };
+    }
     d.save(job);
-    let ok = false;
+    let ok: boolean | { deferred: string } = false;
     try {
       ok = await d.update(job);
     } catch (e) {
       d.say(`FAILED: ${(e as Error).message}`);
     }
-    if (ok) return { ok: true, exit: 0, before: job.before, after: d.version('app') };
+    if (ok === true) return { ok: true, exit: 0, before: job.before, after: d.version('app') };
+    // w9199: the machine slept through the wait and the new daemon started: no rollback; the portal looks again later.
+    if (typeof ok === 'object') return { ok: false, exit: 0, before: job.before, after: d.version('app'), deferred: 'asleep', note: ok.deferred };
   } else {
     d.say(`This job was cut off (a reboot?): checking that the portal sees the daemon on ${job.commit?.slice(0, 12)}.`);
-    if (await seenOn(job.commit, d, true)) return { ok: true, exit: 0, before: job.before, after: d.version('app'), note: 'finished after the job was cut off' };
+    const asleep = { slept: 0 };
+    if (await seenOn(job.commit, d, true, asleep)) return { ok: true, exit: 0, before: job.before, after: d.version('app'), note: 'finished after the job was cut off' };
+    if (asleep.slept > 0 && sameCommit(d.version('app'), job.commit)) {
+      const note = `machine asleep on battery, update deferred: the job was cut off, and the machine then slept ${Math.round(asleep.slept / 1000)} s of the wait for its daemon; the new code stays, nothing was put back, and the portal looks again later (w9199)`;
+      d.say(`DEFERRED: ${note}.`);
+      return { ok: false, exit: 0, before: job.before, after: d.version('app'), deferred: 'asleep', note };
+    }
   }
   // w8913: a cell refuses the daemon whatever code it runs (light-tree on BEAST, 2026-12-09: the code before was put back,
   // and waited for 40 min more in vain): the code stays, and the note says what to change.
@@ -300,6 +332,7 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.hostRestage === 'warn' || f.hostRestage === 'on' ? { hostRestage: f.hostRestage } : {}),
     ...(f.longRuns === 'off' || f.longRuns === 'warn' || f.longRuns === 'on' ? { longRuns: f.longRuns } : {}),
     ...(f.runnerEnvHeal === 'off' || f.runnerEnvHeal === 'warn' || f.runnerEnvHeal === 'enforce' ? { runnerEnvHeal: f.runnerEnvHeal } : {}),
+    ...(f.runnerListenerHeal === 'off' || f.runnerListenerHeal === 'warn' || f.runnerListenerHeal === 'enforce' ? { runnerListenerHeal: f.runnerListenerHeal } : {}),
     ...(f.workerSsh === 'off' || f.workerSsh === 'refuse' ? { workerSsh: f.workerSsh } : {}),
     ...(f.runnerPlace === 'warn' || f.runnerPlace === 'move' || f.runnerPlace === 'off' ? { runnerPlace: f.runnerPlace } : {}),
     // on and off only, off being the setting false (daemon.json's key is a boolean): anything else from the wire is dropped.
@@ -314,8 +347,10 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.editorGitPackages === 'off' || f.editorGitPackages === 'warn' || f.editorGitPackages === 'on' ? { editorGitPackages: f.editorGitPackages } : {}),
     ...(f.slotFence === 'off' || f.slotFence === 'warn' || f.slotFence === 'on' ? { slotFence: f.slotFence } : {}),
     ...(f.slotClaudeHome === 'off' || f.slotClaudeHome === 'warn' || f.slotClaudeHome === 'on' ? { slotClaudeHome: f.slotClaudeHome } : {}),
-    ...(f.ffuSlotLease === 'off' || f.ffuSlotLease === 'on' ? { ffuSlotLease: f.ffuSlotLease } : {}),
-    ...(f.ffuCacheShare === 'off' || f.ffuCacheShare === 'on' ? { ffuCacheShare: f.ffuCacheShare } : {}),
+    ...(f.ffuSlotLease === 'off' || f.ffuSlotLease === 'on' || f.ffuSlotLease === 'start' ? { ffuSlotLease: f.ffuSlotLease } : {}),
+    ...(f.ffuCacheShare === 'off' || f.ffuCacheShare === 'cargo' || f.ffuCacheShare === 'on' ? { ffuCacheShare: f.ffuCacheShare } : {}),
+    // w5768: a whole number 0..256 only (0 clears the key): anything else from the wire is dropped, not guessed at.
+    ...(typeof f.rustBuildJobs === 'number' && Number.isInteger(f.rustBuildJobs) && f.rustBuildJobs >= 0 && f.rustBuildJobs <= 256 ? { rustBuildJobs: f.rustBuildJobs } : {}),
     ...(f.ffuTakeSweep === 'off' || f.ffuTakeSweep === 'warn' || f.ffuTakeSweep === 'on' ? { ffuTakeSweep: f.ffuTakeSweep } : {}),
     ...(f.ffuFirstSweep === 'off' || f.ffuFirstSweep === 'warn' || f.ffuFirstSweep === 'on' ? { ffuFirstSweep: f.ffuFirstSweep } : {}),
     ...(f.deadSlotCache === 'off' || f.deadSlotCache === 'warn' || f.deadSlotCache === 'on' ? { deadSlotCache: f.deadSlotCache } : {}),
@@ -343,8 +378,11 @@ function realDeps(job: UpdateJob, say: (l: string) => void): JobDeps {
     hasCode: (which) => codeState(job.appDir, which).good,
     async update(j) {
       const w = await import('./worker.ts');
-      return w.update(j.root, updateFlagsOf(updateFiles(j.appDir).src, j.flags ?? {}));
+      let deferred: string | undefined;
+      const ok = await w.update(j.root, { ...updateFlagsOf(updateFiles(j.appDir).src, j.flags ?? {}), onDeferred: (note) => (deferred = note) });
+      return deferred ? { deferred } : ok;
     },
+    asleep: () => asleepBeforeStart(powerState(platform), Date.now()),
     async tools(j) {
       const w = await import('./worker.ts');
       return w.tools(j.root);

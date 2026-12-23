@@ -22,6 +22,7 @@ import {
   collectBundle,
   maskSecrets,
   probeAnswers,
+  parseAgyUsage,
   readPrintJson,
   restoreBundle,
   signInLink,
@@ -61,7 +62,7 @@ usage)
     opts.usageFails
       ? 'echo "Error: Please sign in to view account usage."; exit 1'
       : `test -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" || { echo "Error: Please sign in"; exit 1; }
-  echo "Signed in as ben@example.com (Google AI Pro)"; echo "Gemini 4 Neon: 3% used, resets in 4h 2m"`
+  echo "Signed in as ben@example.com (Google AI Pro)"; echo "Gemini Models Weekly Limit Remaining 83% 2026-12-17T05:36:48Z"; echo "Gemini Models Five Hour Limit Remaining 97% 2026-12-11T23:13:26Z"; echo "Claude and GPT models Weekly Limit Remaining 100%"`
   }
   ${opts.refresh ? `printf '{"access_token":"%s","refresh_token":"%s","n":2}' "${TOKEN}b" "${REFRESH}" > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"` : ""}
   exit 0;;
@@ -257,9 +258,27 @@ test("agy: a sign-in on the vault page gives the link, takes the code, seals the
   );
   assert.match(
     accounts.statusLines()[0],
-    /agy-ben \(ben, ben@example\.com\): checked at .*gemini-4-neon answered "ok".*3% used.*no run uses it yet/,
+    /agy-ben \(ben, ben@example\.com\): checked at .*gemini-4-neon answered "ok".*Gemini Models Five Hour Limit Remaining 97%/,
   );
+  const fp = v.list()[0].fingerprint;
+  const [plan] = accounts.plans([
+    { id: "s-live", source: `agy:${fp}`, live: true },
+    { id: "s-old", source: `agy:${fp}`, live: false },
+    { id: "s-claude", source: `token:${fp}`, live: true },
+    { id: "s-other", source: "agy:000000000000", live: true },
+  ]);
+  assert.deepEqual(
+    { name: plan.name, owner: plan.owner, ok: plan.ok, sessionIds: plan.sessionIds, live: plan.live },
+    { name: "agy-ben", owner: "ben", ok: true, sessionIds: ["s-live", "s-old"], live: 1 },
+    "w9018: the agents on a sign-in are the sessions whose process started on its bundle",
+  );
+  assert.deepEqual(plan.quota?.map((g) => [g.group, g.fiveHour?.percent, g.weekly?.percent]), [
+    ["Gemini Models", 3, 17],
+    ["Claude and GPT models", undefined, 0],
+  ]);
+  assert.equal("email" in plan, false, "w9018: the usage sheet never gets the Google account's email");
   for (const text of [
+    JSON.stringify(accounts.plans([])),
     JSON.stringify(accounts.list()),
     JSON.stringify(s.view()),
     logs.join("\n"),
@@ -498,4 +517,76 @@ test("w8912: two callers at once share one agy download (Wingman: the second ren
   assert.deepEqual(fs.readdirSync(path.join(dataDir, "tools")), ["agy-9.9.8"]);
   assert.equal(await runner.agy(), a, "later calls find it on disk");
   assert.equal(fetches, 1);
+});
+
+test("w9018: agy usage's quota lines read as meters of the share used; lines without a window and a percent are no meter", () => {
+  // as agy 1.5.23 printed them for agy-ben (the hub's daily check, 2026-12-11)
+  assert.deepEqual(
+    parseAgyUsage([
+      "Signed in as ben@example.com (Google AI Pro)",
+      "Gemini Models Weekly Limit Remaining 83% 2026-12-17T05:36:48Z",
+      "Gemini Models Five Hour Limit Remaining 90% 2026-12-11T23:13:26Z",
+      "Claude and GPT models Weekly Limit Remaining 100%",
+      "Claude and GPT models Five Hour Limit Remaining 100%",
+    ]),
+    [
+      {
+        group: "Gemini Models",
+        weekly: { label: "Gemini Models weekly", percent: 17, resetsAt: "2026-12-17T05:36:48.000Z" },
+        fiveHour: { label: "Gemini Models 5-hour", percent: 10, resetsAt: "2026-12-11T23:13:26.000Z" },
+      },
+      {
+        group: "Claude and GPT models",
+        weekly: { label: "Claude and GPT models weekly", percent: 0 },
+        fiveHour: { label: "Claude and GPT models 5-hour", percent: 0 },
+      },
+    ],
+  );
+  // a table with column bars, and a "used" share, read the same way
+  assert.deepEqual(parseAgyUsage(["│ Gemini Models │ 5h limit │ 42.5% used │ 2026-12-11T23:13:26+00:00 │"]), [
+    { group: "Gemini Models", fiveHour: { label: "Gemini Models 5-hour", percent: 42.5, resetsAt: "2026-12-11T23:13:26.000Z" } },
+  ]);
+  assert.deepEqual(parseAgyUsage(["Error: Please sign in to view account usage.", "Gemini 4 Neon: 3% used, resets in 4h 2m", "Weekly"]), []);
+});
+
+test("w9097: each check, a sign-in going and a Refresh mid-pass tell the portal (changed), and a forced tick during a pass runs after it", { skip: process.platform === "win32" && "fakeAgy is a sh script" }, async (t) => {
+  const { dir, v } = setup(t);
+  const bundle = JSON.stringify({ v: 1, files: { ".gemini/antigravity-cli/antigravity-oauth-token": Buffer.from('{"n":1}').toString("base64") } });
+  v.add({ name: "agy-ben", kind: "antigravity", value: bundle, owner: "ben", share: "owner" });
+  const { agy } = fakeAgy(dir);
+  let now = Date.parse("2026-12-05T00:00:00Z");
+  let pushes = 0;
+  const deps = { dataDir: path.join(dir, "data"), vault: () => v, agyPath: agy, now: () => now, changed: () => pushes++ };
+  fs.mkdirSync(deps.dataDir);
+  const a = new AgyAccounts(deps);
+  const plan = () => a.plans([])[0];
+  assert.equal(plan().checkedAt, 0, "listed before its first check: not checked yet");
+  await a.tick();
+  await new Promise((r) => setImmediate(r));
+  assert.ok(pushes >= 1, "the startup check's end is pushed");
+  assert.equal(plan().ok, true);
+  assert.equal(plan().quota?.[0]?.weekly?.percent, 17);
+  const first = plan().checkedAt;
+
+  // Refresh usage while the daily pass runs: the forced pass runs after it, and both callers wait for it.
+  // Refresh usage while a pass is checking: one more pass after it, and the caller waits for that one.
+  const check = a.check.bind(a);
+  let checks = 0;
+  let second: Promise<void> | undefined;
+  a.check = (...args) => {
+    checks++;
+    second ??= a.tick(true);
+    return check(...args);
+  };
+  const running = a.tick(true);
+  await running;
+  assert.equal(second, running, "one promise: the pass that covers both calls");
+  assert.equal(checks, 2, "the Refresh asked mid-check ran a check of its own after it");
+  assert.ok(plan().checkedAt >= first);
+  pushes = 0;
+  v.remove("agy-ben");
+  await a.tick();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(a.plans([]).length, 0);
+  assert.equal(pushes, 1, "a sign-in that went is pushed once (the notices of one step are one)");
 });

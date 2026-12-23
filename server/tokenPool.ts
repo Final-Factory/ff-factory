@@ -3,9 +3,10 @@
 // Pure functions, no I/O: server/vault.ts feeds them the entries, the meters and the live counts; server/secrets.ts
 // decides who may be held. The rules (lothsahn, 2026-10-08/09):
 //   - a person's runs use that person's own tokens only (their pool): no shared Claude token, no one else's;
-//   - among the tokens the caps below allow, the one whose weekly window resets soonest first (pickOrder, w2722; lothsahn:
-//     "Now that there is no session limit for most of the subscriptions, we just want to use the one that will reset
-//     soonest"); no 5-hour factor; a token with no weekly reset time last; ties: fewer live runs, then the name;
+//   - among the tokens the caps below allow, the highest weighted quota score first (scoreOf / pickOrder, w971, w1659,
+//     restored w9194): weekly % left per effective hour to the weekly reset (less the 24 h soft offset, resetOffsetHours),
+//     multiplied by 5-hour room ((100 - 5-hour %) / 100; a plan with no 5-hour limit counts 0% used = full room, w2709);
+//     unscored tokens last; ties: soonest weekly reset, then 5-hour reset, fewer live runs, then the name;
 //   - a pool token that is also the dispatcher's credential (or the host token), while it is inside that credential's reserve
 //     (reserveOf), goes to nothing but a person's own orchestrator, and to it only when no other token has room (w971);
 //   - 5-hour meter at or above `sessionHold` (80): no new process on it until that window resets;
@@ -39,6 +40,8 @@
 // to draw on.
 
 import { noSessionLimit, type PlanUsage, type UsageMeter } from '../shared/types.ts';
+import { DEFAULT_RESET_OFFSET_HOURS, MIN_HOURS_TO_RESET, effectiveHours, quotaScorePerDay, rankQuotaCandidates } from '../shared/modelPriority.ts';
+export { MIN_HOURS_TO_RESET, effectiveHours };
 
 /** The system-wide limits, percent (config vault.pool.*). */
 export interface PoolLimits {
@@ -60,14 +63,17 @@ export interface PoolLimits {
   nearResetHours: number;
   /** The near-reset rule applies only while at least this many OTHER tokens of the pool can take a new process (w1539). */
   nearResetFloor: number;
+  /** The score's soft offset, hours (w1659, restored w9194, effectiveHours): about this many hours are taken off time to the weekly reset. 0 turns it off. */
+  resetOffsetHours: number;
 }
 
 /**
  * nearResetHours 12 and nearResetFloor 1 (w1539): in the replay of the pools' measured meters (2026-10-12..19, PR of w1539)
  * they kept burst readiness at or above the w971 score alone; floor 0 left more hours with one token ready, floor 2 lost most of
- * the gain.
+ * the gain. resetOffsetHours 24 (w1659, restored w9194, lothsahn, 2026-10-21: "Let's make the new setting 24 hours, not 12"):
+ * uses room before a reset sooner without a hard switch.
  */
-export const POOL_DEFAULTS: Readonly<PoolLimits> = { sessionHold: 80, onePerWeekly: 95, retireWeekly: 99, reservePerDay: 5, reserveSession: 20, dispatcherStop: 95, nearResetHours: 12, nearResetFloor: 1 };
+export const POOL_DEFAULTS: Readonly<PoolLimits> = { sessionHold: 80, onePerWeekly: 95, retireWeekly: 99, reservePerDay: 5, reserveSession: 20, dispatcherStop: 95, nearResetHours: 12, nearResetFloor: 1, resetOffsetHours: DEFAULT_RESET_OFFSET_HOURS };
 
 /** Config vault.pool: the same, with the unit in the name. Anything unset is the default. */
 export interface PoolConfig {
@@ -79,6 +85,7 @@ export interface PoolConfig {
   dispatcherStopPercent?: number;
   nearResetHours?: number;
   nearResetFloorTokens?: number;
+  resetOffsetHours?: number;
   /** Per-token weekly caps, percent, by vault entry name (w2785): `{ "vault-ben-3": 90 }`. */
   weeklyCapPercent?: Record<string, number>;
 }
@@ -101,13 +108,10 @@ export function weeklyCapsProblem(v: unknown): string | undefined {
 /** A token's own weekly cap (w2785), or undefined: none set. */
 export const capOf = (name: string, limits: PoolLimits): number | undefined => limits.weeklyCaps?.[name];
 
-export const POOL_CONFIG_KEYS = ['sessionHoldPercent', 'onePerWeeklyPercent', 'retireWeeklyPercent', 'reservePerDayPercent', 'reserveSessionPercent', 'dispatcherStopPercent', 'nearResetHours', 'nearResetFloorTokens'] as const;
+export const POOL_CONFIG_KEYS = ['sessionHoldPercent', 'onePerWeeklyPercent', 'retireWeeklyPercent', 'reservePerDayPercent', 'reserveSessionPercent', 'dispatcherStopPercent', 'nearResetHours', 'nearResetFloorTokens', 'resetOffsetHours'] as const;
 export type PoolConfigKey = (typeof POOL_CONFIG_KEYS)[number];
 
-/** Settings that no longer do anything, still accepted in a config.json so it loads: the score's soft offset (w1659), gone with the score (w2722). */
-const RETIRED_POOL_KEYS: readonly string[] = ['resetOffsetHours'];
-
-/** Each setting's range: the percents 0 to 100, the near-reset window in hours (a week at most), the floor a whole number of tokens. */
+/** Each setting's range: the percents 0 to 100, the near-reset window and the score's offset in hours (a week at most), the floor a whole number of tokens. */
 const RANGE: Record<PoolConfigKey, { hi: number; int?: boolean; what: string }> = {
   sessionHoldPercent: { hi: 100, what: 'a percent from 0 to 100' },
   onePerWeeklyPercent: { hi: 100, what: 'a percent from 0 to 100' },
@@ -117,6 +121,7 @@ const RANGE: Record<PoolConfigKey, { hi: number; int?: boolean; what: string }> 
   dispatcherStopPercent: { hi: 100, what: 'a percent from 0 to 100' },
   nearResetHours: { hi: 168, what: 'a number of hours from 0 (off) to 168' },
   nearResetFloorTokens: { hi: 10, int: true, what: 'a whole number of tokens from 0 to 10' },
+  resetOffsetHours: { hi: 168, what: 'a number of hours from 0 (off) to 168' },
 };
 
 /** Why `v` is not a value of vault.pool.<k>, or undefined. */
@@ -140,6 +145,7 @@ export function poolLimits(cfg: { vault?: { pool?: PoolConfig } } | undefined): 
     dispatcherStop: pct(p?.dispatcherStopPercent, POOL_DEFAULTS.dispatcherStop),
     nearResetHours: val('nearResetHours', p?.nearResetHours, POOL_DEFAULTS.nearResetHours),
     nearResetFloor: val('nearResetFloorTokens', p?.nearResetFloorTokens, POOL_DEFAULTS.nearResetFloor),
+    resetOffsetHours: val('resetOffsetHours', p?.resetOffsetHours, POOL_DEFAULTS.resetOffsetHours),
   };
   // A hand-edited config.json that breaks the order is read as the retire limit for both (checkPoolConfig refuses it at load).
   if (out.onePerWeekly > out.retireWeekly) out.onePerWeekly = out.retireWeekly;
@@ -154,7 +160,7 @@ export function checkPoolConfig(p: unknown): string | undefined {
   if (p === undefined) return undefined;
   if (!p || typeof p !== 'object' || Array.isArray(p)) return `config vault.pool is an object: ${POOL_CONFIG_KEYS.join(', ')}`;
   const o = p as Record<string, unknown>;
-  for (const k of Object.keys(o)) if (!(POOL_CONFIG_KEYS as readonly string[]).includes(k) && k !== WEEKLY_CAP_KEY && !RETIRED_POOL_KEYS.includes(k)) return `config vault.pool.${k} is not a setting (${[...POOL_CONFIG_KEYS, WEEKLY_CAP_KEY].join(', ')})`;
+  for (const k of Object.keys(o)) if (!(POOL_CONFIG_KEYS as readonly string[]).includes(k) && k !== WEEKLY_CAP_KEY) return `config vault.pool.${k} is not a setting (${[...POOL_CONFIG_KEYS, WEEKLY_CAP_KEY].join(', ')})`;
   if (o[WEEKLY_CAP_KEY] !== undefined) {
     const why = weeklyCapsProblem(o[WEEKLY_CAP_KEY]);
     if (why) return why;
@@ -199,6 +205,8 @@ export interface PoolView {
   weekly: number;
   /** False when there are no numbers (the 50% default). */
   known: boolean;
+  /** True when the plan has no 5-hour window (weekly present, 5-hour absent; Ultra since 2026-10-30, w2709). */
+  noSessionLimit?: boolean;
   sessionResetsAt?: string;
   weeklyResetsAt?: string;
   /** When the state ends by itself (the window that holds it resets), ISO. */
@@ -259,7 +267,7 @@ const pc = (n: number) => (n < 100 && Math.round(n) >= 100 ? n.toFixed(1) : Stri
  */
 export function judge(t: PoolToken, limits: PoolLimits, now: number = Date.now(), nearReset = false): PoolView {
   const m = metersOf(t.usage);
-  const base = { session: m.session, weekly: m.weekly, known: m.known, sessionResetsAt: m.sessionResetsAt, weeklyResetsAt: m.weeklyResetsAt };
+  const base = { session: m.session, weekly: m.weekly, known: m.known, noSessionLimit: m.noSessionLimit, sessionResetsAt: m.sessionResetsAt, weeklyResetsAt: m.weeklyResetsAt };
   // A reading this portal did not just take (the latest poll failed, or none has answered since it started) says so (w1041).
   const read = (x: UsageMeter | undefined, n: number) => (x ? `${pc(n)}%` : 'unknown (counted as 50%)');
   const cap = capOf(t.name, limits);
@@ -342,26 +350,62 @@ export function bySoonestReset(a: PoolToken, b: PoolToken): number {
   return a.name.localeCompare(b.name);
 }
 
-/** A token's weekly reset for the order: its time, or Infinity without a reading or a weekly reset time. */
-function weeklyResetOf(t: PoolToken): number {
+/**
+ * The token's score (w971, w1659, restored w9194): weekly headroom per effective hour until the weekly window resets,
+ * (100 - weekly) / effectiveHours(hoursLeft, offset), scaled by the room left in the 5-hour window, (100 - 5-hour) / 100,
+ * in %/day. A plan with no 5-hour window (noSessionLimit, w2709) has m.session = 0 so it keeps full 5-hour room (never the
+ * old 50% placeholder of r36). `undefined` without a known reading or weekly reset time, ranking after every scored token.
+ */
+export function scoreOf(t: PoolToken, now: number, offset = 0, caps?: Readonly<Record<string, number>>): { perDay?: number } {
   const m = metersOf(t.usage);
-  return m.known ? ms(m.weeklyResetsAt) : Infinity;
+  if (!m.known) return {};
+  const perDay = quotaScorePerDay({ weeklyPercent: m.weekly, weeklyResetsAt: m.weeklyResetsAt, sessionPercent: m.session, now, offsetHours: offset, capPercent: caps?.[t.name] });
+  return perDay !== undefined ? { perDay } : {};
 }
 
 /**
- * The pick order (w2722, lothsahn, 2026-10-31: "Now that there is no session limit for most of the subscriptions, we just want
- * to use the one that will reset soonest"): the soonest weekly reset first, so the room a reset would take is used first. No
- * 5-hour factor: most plans have no 5-hour window (w2709), and on one that has it the 5-hour hold (a cap, judge) already keeps
- * a busy window out. A token with no weekly reset time (no numbers yet) after every one with; ties: the fewer live runs
- * (spread the load), then the name. It orders only the tokens the caps allow (pickPool filters by `usable` first). It replaced
- * the headroom-per-hour score (w971) and its soft offset (w1659).
+ * The pool's order (w971, w1659, restored w9194): highest score first (scoreOf: weekly headroom per effective hour to reset
+ * × 5-hour room); a token with no score after every scored one. Equal scores (within 1e-9): soonest weekly reset, then
+ * 5-hour reset, fewer live runs (spread the load), then the name.
  */
-export function pickOrder(a: PoolToken, b: PoolToken): number {
-  const x = weeklyResetOf(a);
-  const y = weeklyResetOf(b);
-  if (x !== y) return x < y ? -1 : 1;
-  return a.others - b.others || a.name.localeCompare(b.name);
+export const byScore = (now: number, offset = 0) => (a: PoolToken, b: PoolToken): number => {
+  const x = scoreOf(a, now, offset).perDay;
+  const y = scoreOf(b, now, offset).perDay;
+  if (x !== y) {
+    if (x === undefined) return 1;
+    if (y === undefined) return -1;
+    if (Math.abs(x - y) > 1e-9 * Math.max(1, Math.abs(x), Math.abs(y))) return y - x;
+  }
+  return bySoonestReset({ ...a, name: '' }, { ...b, name: '' }) || a.others - b.others || a.name.localeCompare(b.name);
+};
+
+/**
+ * Hybrid pool ranking (w9194, lothsahn 2026-12-14):
+ * - Weekly-only tokens (no 5-hour window, `noSessionLimit`): ordered strictly by soonest weekly reset.
+ * - Tokens with a 5-hour window: ordered by highest weighted quota score (w971/w1659).
+ * - Mixed: repeatedly compare the highest-scoring 5-hour token against the soonest-expiring weekly-only token on the same
+ *   %/day headroom-per-effective-hour scale (the weekly-only token gets full 1.0x 5-hour room).
+ * - Unscored tokens (no reading or no weekly reset) come last.
+ */
+export function rankPoolTokens(tokens: readonly PoolToken[], limits: PoolLimits, now: number): PoolToken[] {
+  const items = tokens.map((token) => {
+    const m = metersOf(token.usage);
+    const score = m.known
+      ? quotaScorePerDay({ weeklyPercent: m.weekly, weeklyResetsAt: m.weeklyResetsAt, sessionPercent: m.session, now, offsetHours: limits.resetOffsetHours, capPercent: capOf(token.name, limits) })
+      : undefined;
+    return { token, score, resetsAtMs: ms(m.weeklyResetsAt), hasSessionLimit: !m.noSessionLimit };
+  });
+  return rankQuotaCandidates(
+    items,
+    (a, b) => bySoonestReset({ ...a.token, name: '' }, { ...b.token, name: '' }) || a.token.others - b.token.others || a.token.name.localeCompare(b.token.name),
+  ).map((x) => x.token);
 }
+
+/**
+ * The pick order comparator for tokens with a 5-hour limit (w1659, restored w9194): byScore with the pool's soft offset.
+ * For pools that may include weekly-only tokens, use `rankPoolTokens(tokens, limits, now)`.
+ */
+export const pickOrder = (limits: PoolLimits, now: number): ((a: PoolToken, b: PoolToken) => number) => byScore(now, limits.resetOffsetHours);
 
 /** Hours to a token's weekly reset (never below 0), or undefined without a reading or a reset time. */
 function hoursToReset(t: PoolToken, now: number): number | undefined {
@@ -413,7 +457,7 @@ export interface PoolPick {
  * either. `sticky`: the id the session ran on last, kept while it still passes. `now`: the clock the caps read (default
  * the current time). No tokens at all is the caller's business (the transition: today's account), not a hold.
  *
- * The order is pickOrder's: the soonest weekly reset first (w2722). A token inside the dispatcher's reserve (state `reserved`) is
+ * The order is pickOrder's: the highest weighted quota score (scoreOf, w971, w1659, restored w9194). A token inside the dispatcher's reserve (state `reserved`) is
  * handed to nothing while another token has room; when none has, the person's orchestrator takes it (it uses the pool
  * up), a worker waits (held), so the dispatcher keeps its buffer. The ops worker, when no token has room, takes the
  * person's token past its caps with the most room, and the dispatcher's reserved token only when it is the last one not used
@@ -424,20 +468,21 @@ export function pickPool(tokens: readonly PoolToken[], o: { orchestrator: boolea
   const views = judgePool(tokens, o.limits, now);
   const state = (t: PoolToken) => views.get(t.id)!.state;
   const ok = (t: PoolToken) => usable(views.get(t.id)!);
-  const order = pickOrder;
   const kept = o.sticky ? tokens.find((t) => t.id === o.sticky && ok(t)) : undefined;
-  const best = kept ?? [...tokens].filter(ok).sort(order)[0];
+  const best = kept ?? rankPoolTokens(tokens.filter(ok), o.limits, now)[0];
   if (best) return { token: best, how: 'normal', views };
   if (o.orchestrator) {
     // Nothing else has room: the reserve's token is used like any other that passes its caps (today's behaviour for the orchestrator).
     // Its own live-run count does not bind it, so judge it again as if it were not reserved.
     const free = (t: PoolToken) => state(t) === 'reserved' && usable(judge({ ...t, reserve: undefined }, o.limits, now));
     const keptReserved = o.sticky ? tokens.find((t) => t.id === o.sticky && free(t)) : undefined;
-    const reserved = keptReserved ?? [...tokens].filter(free).sort(order)[0];
+    const reserved = keptReserved ?? rankPoolTokens(tokens.filter(free), o.limits, now)[0];
     if (reserved) return { token: reserved, how: 'in-reserve', views };
     // A token at its own weekly cap (w2785) is its person's: the orchestrator does not use it up.
     const capped = tokens.filter((t) => !views.get(t.id)!.capped && (['held', 'one-at-a-time', 'retired'].includes(state(t)) || (state(t) === 'reserved' && !free(t))));
-    const keptCapped = o.sticky ? capped.find((t) => t.id === o.sticky) : undefined;
+    // w10138: do not stick to a retired token when a non-retired over-cap token exists (matches orchestratorOut).
+    const nonRetired = capped.some((t) => state(t) !== 'retired');
+    const keptCapped = o.sticky ? capped.find((t) => t.id === o.sticky && (!nonRetired || state(t) !== 'retired')) : undefined;
     const use = keptCapped ?? [...capped].sort((a, b) => room(b) - room(a) || bySoonestReset(a, b))[0];
     if (use) return { token: use, how: 'over-cap', views };
   }

@@ -98,6 +98,20 @@ test('windows: the stop spares the Unity editor and Hub (the user\'s), and holds
   assert.ok(s.indexOf('Enable-ScheduledTask') < s.indexOf('throw "the old daemon did not stop: pid(s)'), 'the task is on again before it throws');
 });
 
+/** The daemon's `bench_queue.py hold` for a worker (machine/benchProxy.ts take), and for a ticket of its own. */
+const HOLD = '"C:\\Python313\\python.exe" -s C:\\ff\\trusted\\bench\\bench_queue.py --lock D:\\work\\ffw\\daemon\\bench.lock hold --mode shared --what "unity: Test in editmode" --owner-pid 82000 --status C:\\ff\\bench-holds\\h0123456789abcdef --owner-kind service';
+const OWN_HOLD = HOLD.replace('C:\\ff\\bench-holds\\h0123456789abcdef', 'C:\\Temp\\bench-status-1');
+
+test('w10523: the stop knows a worker\'s bench ticket helper by its command line, and nothing else by it', () => {
+  const rx = new RegExp(win.HOLD_HELPER_RX, 'i'); // PowerShell's -match ignores case
+  assert.match(HOLD, rx);
+  assert.match(`${HOLD} --keep --resume t00003543`, rx);
+  assert.match(HOLD.replace('C:\\ff\\trusted\\bench\\bench_queue.py', '"C:\\Users\\A B\\bench_queue.py"').replace(/--status (\S+)/, '--status "$1"'), rx);
+  assert.doesNotMatch(OWN_HOLD, rx);
+  assert.doesNotMatch('git grep bench-holds bench_queue.py', rx);
+  assert.doesNotMatch(HOLD.replace(' hold ', ' status '), rx);
+});
+
 test('windows (real PowerShell): the stop walks to real children only; a process whose dead parent\'s id was reused is not one (w906)', { skip: !powershell && 'no PowerShell here' }, () => {
   // wininit.exe as on a GitHub runner: started at boot, its parent's id long free, then drawn by the daemon stand-in.
   // Start times in Unix seconds; the list goes to a variable first, as Windows PowerShell's ConvertFrom-Json pipes an
@@ -115,6 +129,10 @@ test('windows (real PowerShell): the stop walks to real children only; a process
     // review w7429: the mark elsewhere is no keeper. A git grep under the daemon goes with it; outside the daemon's tree,
     // -Agents takes neither a node with the mark in a later argument nor one whose mark is in other case
     { ProcessId: 786, ParentProcessId: 748, Name: 'git.exe', CommandLine: `git.exe grep ${KEEPER_MARK}`, At: 1791655213 },
+    // w10523: a worker's bench ticket helper and its console run on with the worker's job; the daemon's own (an editor's ticket) goes with it
+    { ProcessId: 796, ParentProcessId: 748, Name: 'python.exe', CommandLine: HOLD, At: 1791655213 },
+    { ProcessId: 798, ParentProcessId: 796, Name: 'conhost.exe', CommandLine: 'conhost.exe 0x4', At: 1791655213 },
+    { ProcessId: 800, ParentProcessId: 748, Name: 'python.exe', CommandLine: OWN_HOLD, At: 1791655213 },
     { ProcessId: 794, ParentProcessId: 600, Name: 'node.exe', CommandLine: `node.exe C:\\t\\x.js C:\\a\\node.exe -e "/*${KEEPER_MARK}*/x"`, At: 1791655213 }, // review w7430 minor 1
     { ProcessId: 790, ParentProcessId: 600, Name: 'node.exe', CommandLine: `node.exe -e "1" "/*${KEEPER_MARK}*/"`, At: 1791655213 },
     { ProcessId: 792, ParentProcessId: 600, Name: 'NODE.EXE', CommandLine: `C:\\x\\NODE.EXE -e "/*${KEEPER_MARK.toUpperCase()}*/"`, At: 1791655213 },
@@ -134,8 +152,8 @@ $all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; 
 (Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'} '${win.KEEPER_RX}') -join ','`;
     return execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(shifted) }, encoding: 'utf8' }).trim().split(',').filter(Boolean).map((id) => Number(id) - SHIFT).join(',');
   };
-  assert.equal(run(false), '748,760,786,764', 'the daemon, its shell and the shell\'s console, and a git grep that names the mark (review w7429); not the agent host, a long run\'s keeper (node or its Low copy) or its night (w6367), Unity, nor wininit and the runner below it');
-  assert.equal(run(true), '748,760,770,786,764', 'a stop with -Agents takes the host, but no keeper that names no long-runs folder of its own (780, 784; w8185) and no node whose mark is out of place or in other case (790, 792)');
+  assert.equal(run(false), '748,760,786,800,764', 'the daemon, its shell and the shell\'s console, and a git grep that names the mark (review w7429); not the agent host, a long run\'s keeper (node or its Low copy) or its night (w6367), Unity, nor wininit and the runner below it');
+  assert.equal(run(true), '748,760,770,786,796,800,764,798', 'a stop with -Agents takes the host, but no keeper that names no long-runs folder of its own (780, 784; w8185) and no node whose mark is out of place or in other case (790, 792)');
 });
 
 test('windows: the task runs at logon of this user, in their session, not elevated, at normal priority, forever', () => {
@@ -177,7 +195,7 @@ test('windows: the supervisor finds its own folder, passes the config, restarts 
   assert.match(s, /\$F = \$PSScriptRoot/, 'not $env:USERPROFILE: the folder it was written to');
   assert.match(s, /'--disable-warning=ExperimentalWarning' \+ ' "' \+ \$daemon \+ '" "' \+ \(Join-Path \$F 'daemon\.json'\)/);
   assert.doesNotMatch(s, /strip-types/);
-  assert.match(s, /-WindowStyle Hidden -PassThru -RedirectStandardOutput/);
+  assert.match(s, /-NoNewWindow -PassThru -RedirectStandardOutput/);
   assert.match(s, /\$delay = \[Math\]::Min\(\$delay \* 2, 300\)/);
   // w2038: each run's log is kept under its own stamp (never one .prev that the next restart overwrites).
   assert.doesNotMatch(s, /\.prev/);
@@ -1215,14 +1233,16 @@ $k = (Get-FFKillSet $mine @('C:\\nothing\\daemon.ts') @() $false '${win.KEEPER_R
 test('windows (real PowerShell): Stop-FFDaemon itself ends an unlisted keeper under enforce, warns when the long-runs folder cannot be listed or is missing, and a moved folder keeps its night once the deploy carries the records (w7724, review w7769)', { skip: !powershell && 'no PowerShell here' }, () => {
   const now = Math.floor(Date.now() / 1000);
   const keeper = `C:\\low\\node.exe -e "/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}{RUNS}*/x" bash.exe`;
+  // Odd pids: Windows hands out only multiples of 4, and Get-FFKillSet skips its own $PID, so a fake 748 was skipped
+  // whenever the real PowerShell got pid 748 (ff-factory run 49916284345: "ended=" empty).
   const procs = [
-    { ProcessId: 748, ParentProcessId: 600, Name: 'node.exe', CommandLine: '{DAEMON}', At: now - 7200 },
+    { ProcessId: 749, ParentProcessId: 600, Name: 'node.exe', CommandLine: '{DAEMON}', At: now - 7200 },
     // the night's keeper: lr-20261202T081341-96fa03 names it
-    { ProcessId: 780, ParentProcessId: 748, Name: 'node.exe', CommandLine: keeper, At: now - 3600 },
+    { ProcessId: 781, ParentProcessId: 749, Name: 'node.exe', CommandLine: keeper, At: now - 3600 },
     // a keeper no record names
-    { ProcessId: 784, ParentProcessId: 748, Name: 'node.exe', CommandLine: keeper, At: now - 3600 },
+    { ProcessId: 785, ParentProcessId: 749, Name: 'node.exe', CommandLine: keeper, At: now - 3600 },
   ];
-  const record = JSON.stringify({ id: 'lr-20261202T081341-96fa03', pid: 780, startedAt: new Date((now - 3599) * 1000).toISOString() });
+  const record = JSON.stringify({ id: 'lr-20261202T081341-96fa03', pid: 781, startedAt: new Date((now - 3599) * 1000).toISOString() });
   const withRecord = (d: string) => {
     fs.mkdirSync(path.join(d, 'long-runs'), { recursive: true });
     fs.writeFileSync(path.join(d, 'long-runs', 'lr-20261202T081341-96fa03.json'), record);
@@ -1256,23 +1276,23 @@ $null = Stop-FFDaemon${o.agents ? ' -Agents' : ''}
   };
   const ended = (out: string) => /ended=(.*)$/.exec(out)?.[1];
 
-  // enforce (no rule set): the unlisted 784 ends with the daemon, the night's 780 is spared
+  // enforce (no rule set): the unlisted 785 ends with the daemon, the night's 781 is spared
   const live = withRecord(tmpDir('keeper-stop-'));
   let out = stop(live);
-  assert.equal(ended(out), '748,784', out);
-  assert.match(out, /long runs \(enforce, w7724\): keeper pid\(s\) 784 ended with the daemon/);
-  // the way back: FF_KEEPER_RULE=warn spares both and names 784
+  assert.equal(ended(out), '749,785', out);
+  assert.match(out, /long runs \(enforce, w7724\): keeper pid\(s\) 785 ended with the daemon/);
+  // the way back: FF_KEEPER_RULE=warn spares both and names 785
   out = stop(live, { env: { FF_KEEPER_RULE: 'warn' } });
-  assert.equal(ended(out), '748', out);
-  assert.match(out, /long runs \(warn, w7687\): keeper pid\(s\) 784 spared/);
+  assert.equal(ended(out), '749', out);
+  assert.match(out, /long runs \(warn, w7687\): keeper pid\(s\) 785 spared/);
   // -Agents ends every keeper, as before
-  assert.equal(ended(stop(live, { agents: true })), '748,780,784');
+  assert.equal(ended(stop(live, { agents: true })), '749,781,785');
 
   // the long-runs folder there but not listable: warn, nothing but the daemon ends, and it says why
   out = stop(live, { pre: "function Get-ChildItem { throw 'Access to the path is denied.' }" });
-  assert.equal(ended(out), '748', `an unreadable long-runs folder ends no keeper: ${out}`);
+  assert.equal(ended(out), '749', `an unreadable long-runs folder ends no keeper: ${out}`);
   assert.match(out, /long-runs folder could not be listed, so no keeper is ended/);
-  assert.match(out, /long runs \(warn, w7687\): keeper pid\(s\) 780, 784 spared/);
+  assert.match(out, /long runs \(warn, w7687\): keeper pid\(s\) 781, 785 spared/);
 
   // review w7769: the deploy moved the daemon's folder during the night, and the records stayed in the old one. The keepers
   // name the old folder, so the new folder's stop spares them as not its own (review w7775) ...
@@ -1280,27 +1300,27 @@ $null = Stop-FFDaemon${o.agents ? ' -Agents' : ''}
   const oldRuns = path.join(old, 'long-runs');
   const moved = tmpDir('keeper-new-');
   out = stop(moved, { runs: oldRuns });
-  assert.equal(ended(out), '748', `keepers of the old folder are not the new folder's to end: ${out}`);
-  assert.match(out, /long runs \(w7724\): keeper pid\(s\) 780, 784 spared: no live record of this daemon names them/);
+  assert.equal(ended(out), '749', `keepers of the old folder are not the new folder's to end: ${out}`);
+  assert.match(out, /long runs \(w7724\): keeper pid\(s\) 781, 785 spared: no live record of this daemon names them/);
   // ... and a keeper naming this folder, with no long-runs folder there at all, falls back to warn
   out = stop(moved);
-  assert.equal(ended(out), '748', `a daemon folder with no long-runs folder ends no keeper: ${out}`);
-  assert.match(out, /780, 784 spared, though no live long-runs record names them \(no long-runs folder in the daemon folders/);
+  assert.equal(ended(out), '749', `a daemon folder with no long-runs folder ends no keeper: ${out}`);
+  assert.match(out, /781, 785 spared, though no live long-runs record names them \(no long-runs folder in the daemon folders/);
   // The install's own stop has the old folder among $FFDirs (head()), so the old folder's keepers are its own: it spares
   // the night and ends the unlisted one; then its carry (Move-FFKeeperRuns $F $FFDirs) moves the record across ...
   out = stop(moved, { runs: oldRuns, pre: `$FFDirs = @($F, ${win.psq(old)})` });
-  assert.equal(ended(out), '748,784', out);
+  assert.equal(ended(out), '749,785', out);
   out = stop(moved, { runs: oldRuns, pre: `Move-FFKeeperRuns $F @($F, ${win.psq(old)})` });
   assert.match(out, /carried lr-20261202T081341-96fa03\.json from/);
   assert.ok(fs.existsSync(path.join(moved, 'long-runs', 'lr-20261202T081341-96fa03.json')), 'the record is in the new folder');
   assert.ok(!fs.existsSync(path.join(old, 'long-runs', 'lr-20261202T081341-96fa03.json')), 'and no longer in the old one');
-  // ... so the next stop, from the new folder alone, finds the night's record (780 listed, not named) and spares 784 as the
+  // ... so the next stop, from the new folder alone, finds the night's record (781 listed, not named) and spares 785 as the
   // old folder's, never ending a night for want of a record
-  assert.equal(ended(out), '748', out);
-  assert.match(out, /keeper pid\(s\) 784 spared: no live record of this daemon names them/);
+  assert.equal(ended(out), '749', out);
+  assert.match(out, /keeper pid\(s\) 785 spared: no live record of this daemon names them/);
   // a keeper started from the new folder after the move is its own: unlisted, it ends
   out = stop(moved);
-  assert.equal(ended(out), '748,784', out);
+  assert.equal(ended(out), '749,785', out);
   // a record of the same name already in the new folder is kept
   fs.writeFileSync(path.join(old, 'long-runs', 'lr-20261202T081341-96fa03.json'), '{ "other": true }');
   out = stop(moved, { pre: `Move-FFKeeperRuns $F @($F, ${win.psq(old)})` });
@@ -1308,27 +1328,27 @@ $null = Stop-FFDaemon${o.agents ? ' -Agents' : ''}
   assert.equal(fs.readFileSync(path.join(moved, 'long-runs', 'lr-20261202T081341-96fa03.json'), 'utf8'), record);
 
   // review w7775 finding 1: a second FF Factory install on this PC (docs/worker-install.md, w14). Install A runs the night
-  // (its record names 780) and an unlisted keeper 784, both naming A's long-runs folder. B, which has had long runs of its
+  // (its record names 781) and an unlisted keeper 785, both naming A's long-runs folder. B, which has had long runs of its
   // own (an empty long-runs folder), is stopped: it ends neither, under enforce, and says why.
   const a = withRecord(tmpDir('keeper-a-'));
   const b = tmpDir('keeper-b-');
   fs.mkdirSync(path.join(b, 'long-runs'));
   out = stop(b, { runs: path.join(a, 'long-runs') });
-  assert.equal(ended(out), '748', `B's stop ends none of A's keepers: ${out}`);
+  assert.equal(ended(out), '749', `B's stop ends none of A's keepers: ${out}`);
   assert.doesNotMatch(out, /enforce, w7724/);
-  assert.match(out, /keeper pid\(s\) 780, 784 spared: no live record of this daemon names them, and they name no long-runs folder of this daemon/);
+  assert.match(out, /keeper pid\(s\) 781, 785 spared: no live record of this daemon names them, and they name no long-runs folder of this daemon/);
   // A's own stop still enforces on A's unlisted keeper, the folder named in another case and with a trailing slash
-  assert.equal(ended(stop(a, { runs: path.join(a.toUpperCase(), 'long-runs') + '\\' })), '748,784');
+  assert.equal(ended(stop(a, { runs: path.join(a.toUpperCase(), 'long-runs') + '\\' })), '749,785');
   // a keeper started before w7724 names no folder: spared under enforce, and named
   const bare = procs.map((p) => ({ ...p, CommandLine: p.CommandLine.replace(`/*${KEEPER_RUNS_TAG}{RUNS}*/`, '') }));
   out = stop(a, { procs: bare });
-  assert.equal(ended(out), '748', out);
-  assert.match(out, /keeper pid\(s\) 784 spared: no live record of this daemon names them/);
+  assert.equal(ended(out), '749', out);
+  assert.match(out, /keeper pid\(s\) 785 spared: no live record of this daemon names them/);
   // w8185: with -Agents (a stop, an uninstall, a migrate) B still ends none of A's keepers, nor A one that names no folder;
   // A's own -Agents stop ends both of its own
-  assert.equal(ended(stop(b, { runs: path.join(a, 'long-runs'), agents: true })), '748');
-  assert.equal(ended(stop(a, { procs: bare, agents: true })), '748');
-  assert.equal(ended(stop(a, { agents: true })), '748,780,784');
+  assert.equal(ended(stop(b, { runs: path.join(a, 'long-runs'), agents: true })), '749');
+  assert.equal(ended(stop(a, { procs: bare, agents: true })), '749');
+  assert.equal(ended(stop(a, { agents: true })), '749,781,785');
 });
 
 test('windows: the install carries the long runs\' records into its folder after the stop; a migrate\'s stop ends every keeper (-Agents), so it has no night to carry (w7724, review w7769)', () => {

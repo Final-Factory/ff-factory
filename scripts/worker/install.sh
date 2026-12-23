@@ -44,9 +44,10 @@
 # --read-log off|warn (w6599, w7024) sets daemon.json readLog: warn (the default) logs what workers open outside the work folder (Windows: ETW; macOS: the root helper the installer's administrator step adds), blocking nothing; off connects to nothing, the way back;
 # --editor-git-packages off|warn|on (w6412) sets how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts): warn (the default) only names the missing packages, on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, off looks at nothing (the way back); takes effect at the editor's next start;
 # --slot-claude-home off|warn|on (w5616) sets daemon.json slotClaudeHome, every OS (docs/worker-fence.md "Per-slot Claude Code home"): warn makes each sandbox slot's own Claude Code home under <root>/claude/ff-slots, which the tools publish fills with the plugins, and moves no agent, on starts each sandbox agent in its slot's home once that is ready, off (the default) keeps every agent in the shared home; takes effect at the daemon's next start;
-# --ffu-slot-lease off|on (w5616: lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only) sets daemon.json ffuSlotLease, every OS: on has ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset, the worker's ffu-slot writes them itself, as before; takes effect at the daemon's next start;
-# --ffu-cache-share off|on (w8814: a prototype on LothDesktop only) sets daemon.json ffuCacheShare, every OS: on has the ffu slots on this machine share one cargo home (<root>/cache/ffu-shared/cargo) and one sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS), and deletes a released slot's target folder; off or unset, each slot keeps its own, as before; takes effect at the daemon's next start;
-# --ffu-take-sweep off|warn|on (w8623) sets daemon.json ffuTakeSweepMode (w8544: ffu-slot take's stale-unit sweep), --ffu-first-sweep off|warn|on daemon.json ffuFirstSweepMode (w8522: the cleanup first step's sweep of the ffu slots) and --dead-slot-cache off|warn|on daemon.json deadSlotCacheMode (w8594: a dead slot cache), every OS: warn (the daemon's default) only logs what would go, on deletes, off is the way back; takes effect at the daemon's next start; --ffu-take-admission off|warn|on (w8726) sets daemon.json ffuTakeAdmissionMode (ffu-slot take's admission by projected disk need, every OS): warn (the default) only logs "would wait", on makes a take wait (exit 4) when the disk cannot hold the slot's cold build, off is the way back; takes effect at the daemon's next start;
+# --ffu-slot-lease off|on|start (w5616: lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only) sets daemon.json ffuSlotLease, every OS: on has ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset, the worker's ffu-slot writes them itself, as before; takes effect at the daemon's next start;
+# --ffu-cache-share off|cargo|on (w8814/w9593) sets daemon.json ffuCacheShare, every OS: cargo shares one cargo home (<root>/cache/ffu-shared/cargo) while keeping each slot's target warm on release and the existing sccache store; on also shares one sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS) and deletes a released slot's target folder; off or unset, each slot keeps its own, as before; takes effect at the daemon's next start;
+# --rust-build-jobs N (w5768, docs/worker-caps.md) sets daemon.json rustBuildJobs, every OS: a whole number from 1 to 256 caps the parallel rustc and linker jobs of every worker the daemon starts (CARGO_BUILD_JOBS, FF_RUST_BUILD_JOBS), 0 clears it (the default: unset, cargo's own default); takes effect for each worker started after the update;
+# --ffu-take-sweep off|warn|on (w8623) sets daemon.json ffuTakeSweepMode (w8544: ffu-slot take's stale-unit sweep), --ffu-first-sweep off|warn|on daemon.json ffuFirstSweepMode (w8522: the cleanup first step's sweep of the ffu slots) and --dead-slot-cache off|warn|on daemon.json deadSlotCacheMode (w8594: a dead slot cache), every OS: warn (the daemon's default) only logs what would go, on deletes, off is the way back; takes effect at the daemon's next start; --ffu-take-admission off|warn|on (w8726) sets daemon.json ffuTakeAdmissionMode (ffu-slot take's admission by projected disk need, every OS): on (the default, w10363) makes a take wait (exit 4) when the disk cannot hold the slot's cold build, warn only logs "would wait", off is the way back; takes effect at the daemon's next start;
 # --runner-target-cap off|warn|on (w8741) sets daemon.json runnerTargetMode (w6291: an idle FFU CI runner's cargo target, stale units then the 24 GB cap), every OS: off (the daemon's default) leaves it, warn only logs what would go, on deletes; takes effect at the daemon's next start;
 # --helper-heal off|warn|on (w6913) sets daemon.json helperHeal: the helper baseline report (here the slot config and the portal's key where an sshd runs, which every update writes again, so no prompt; off silences it);
 # --read-log off|warn (w6599, w7025) sets daemon.json readLog: warn (the default) logs what workers open outside the work folder and refuses nothing, off is the way back; on Linux an install or update run at a terminal also adds the read log's root unit (ffw-readlog.service) in one sudo prompt, and one without a terminal never runs sudo;
@@ -103,6 +104,7 @@ while [ $# -gt 0 ]; do
     --host-restage) case "${2:-}" in warn|on) HRESTAGE=$2 ;; *) echo "--host-restage is warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --long-runs) case "${2:-}" in off|warn|on) LRUNS=$2 ;; *) echo "--long-runs is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --runner-env-heal) case "${2:-}" in off|warn|enforce) RENVHEAL=$2 ;; *) echo "--runner-env-heal is off, warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --runner-listener-heal) case "${2:-}" in off|warn|enforce) RLISTHEAL=$2 ;; *) echo "--runner-listener-heal is off, warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --worker-isolation) case "${2:-}" in off|configs|home|path|configs+path|home+path) WISO=$2 ;; *) echo "--worker-isolation is off, configs, home, path, configs+path or home+path, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --worker-ssh) case "${2:-}" in off|refuse) WSSH=$2 ;; *) echo "--worker-ssh is off or refuse, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --live-run-guard) case "${2:-}" in off|warn) LRGUARD=$2 ;; *) echo "--live-run-guard is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -117,9 +119,10 @@ while [ $# -gt 0 ]; do
     --machine-config-file) [ -n "${2:-}" ] || { echo "--machine-config-file needs a path" >&2; exit 2; }; MCFILE=$2; shift 2 ;;
     --slot-fence) case "${2:-}" in off|warn|on) SLOTFENCE=$2 ;; *) echo "--slot-fence is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --slot-claude-home) case "${2:-}" in off|warn|on) SLOTHOME=$2 ;; *) echo "--slot-claude-home is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
-    --ffu-slot-lease) case "${2:-}" in off|on) FFULEASE=$2 ;; *) echo "--ffu-slot-lease is off or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
-    --ffu-cache-share) case "${2:-}" in off|on) FFUCACHESHARE=$2 ;; *) echo "--ffu-cache-share is off or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --ffu-slot-lease) case "${2:-}" in off|on|start) FFULEASE=$2 ;; *) echo "--ffu-slot-lease is off, on or start, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --ffu-cache-share) case "${2:-}" in off|cargo|on) FFUCACHESHARE=$2 ;; *) echo "--ffu-cache-share is off, cargo or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --read-log) case "${2:-}" in off|warn) READLOG=$2 ;; *) echo "--read-log is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --rust-build-jobs) case "${2:-}" in ''|*[!0-9]*|????*) echo "--rust-build-jobs is a whole number from 1 to 256, or 0 to clear, not \"${2:-}\"" >&2; exit 2 ;; *) RUSTJOBS=$2 ;; esac; shift 2 ;;
     --ffu-take-sweep) case "${2:-}" in off|warn|on) FFUTAKESWEEP=$2 ;; *) echo "--ffu-take-sweep is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --ffu-first-sweep) case "${2:-}" in off|warn|on) FFUFIRSTSWEEP=$2 ;; *) echo "--ffu-first-sweep is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --dead-slot-cache) case "${2:-}" in off|warn|on) DEADSLOTCACHE=$2 ;; *) echo "--dead-slot-cache is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -339,6 +342,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${HRESTAGE:-}" ] || UARGS+=(--host-restage "$HRESTAGE")
   [ -z "${LRUNS:-}" ] || UARGS+=(--long-runs "$LRUNS")
   [ -z "${RENVHEAL:-}" ] || UARGS+=(--runner-env-heal "$RENVHEAL")
+  [ -z "${RLISTHEAL:-}" ] || UARGS+=(--runner-listener-heal "$RLISTHEAL")
   [ -z "${WSSH:-}" ] || UARGS+=(--worker-ssh "$WSSH")
   [ -z "${LRGUARD:-}" ] || UARGS+=(--live-run-guard "$LRGUARD")
   [ -z "${WISO:-}" ] || UARGS+=(--worker-isolation "$WISO")
@@ -348,6 +352,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${SLOTHOME:-}" ] || UARGS+=(--slot-claude-home "$SLOTHOME")
   [ -z "${FFULEASE:-}" ] || UARGS+=(--ffu-slot-lease "$FFULEASE")
   [ -z "${FFUCACHESHARE:-}" ] || UARGS+=(--ffu-cache-share "$FFUCACHESHARE")
+  [ -z "${RUSTJOBS:-}" ] || UARGS+=(--rust-build-jobs "$RUSTJOBS")
   [ -z "${FFUTAKESWEEP:-}" ] || UARGS+=(--ffu-take-sweep "$FFUTAKESWEEP")
   [ -z "${FFUFIRSTSWEEP:-}" ] || UARGS+=(--ffu-first-sweep "$FFUFIRSTSWEEP")
   [ -z "${DEADSLOTCACHE:-}" ] || UARGS+=(--dead-slot-cache "$DEADSLOTCACHE")

@@ -4,10 +4,11 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { HOST_ROLES, roleNames, type Config, type HostRole } from './config.ts';
-import { noSessionLimit, type AccountUsage, type PlanUsage, type SessionInfo, type SessionKind, type UsageMeter } from '../shared/types.ts';
+import { noSessionLimit, type AccountUsage, type AgyPlan, type PlanUsage, type SessionInfo, type SessionKind, type UsageMeter } from '../shared/types.ts';
 import { checkObject, readJsonDurable, SnapshotFile, writeJsonDurable } from './durable.ts';
 import { dryRun } from './dryRun.ts';
 import { tokenPipeOptions } from './tokenPipe.ts';
+import { agyPlanView } from '../shared/agyPlanView.ts';
 
 /**
  * The user's Claude plan usage: the weekly limit, the 5-hour session limit and any per-model weekly limit,
@@ -132,6 +133,26 @@ export function accountLines(accounts: AccountUsage[], sessions: Map<string, Acc
       const live = a.sessionIds.map((id) => sessions.get(id)).filter((s): s is AccountSession => !!s && s.status !== 'stopped' && s.status !== 'error');
       const who = live.length ? live.map(agentName).join(', ') : 'no agent right now';
       return `- ${a.label} [${[...a.where, `agents on it: ${who}`].join('; ')}]: ${usageSummary(a.usage, now)}`;
+    }),
+  ];
+}
+
+/**
+ * w9097: the same lines for the Antigravity CLI sign-ins (AppState.antigravity), after the Claude accounts': the orchestrator
+ * sees both engines' quota and who runs on each. Nothing when there are none.
+ */
+export function agyPlanLines(plans: AgyPlan[], sessions: Map<string, AccountSession>, now: Date): string[] {
+  if (!plans.length) return [];
+  return [
+    `Antigravity sign-ins in use (${plans.length}):`,
+    ...plans.map((p) => {
+      const v = agyPlanView(p);
+      const live = p.sessionIds.map((id) => sessions.get(id)).filter((s): s is AccountSession => !!s && s.status !== 'stopped' && s.status !== 'error');
+      const who = live.length ? live.map(agentName).join(', ') : 'no agent right now';
+      const asOf = p.checkedAt ? `, as of ${new Date(p.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
+      const meters = v.groups.flatMap((g) => g.meters.filter((m) => m.pct !== undefined).map((m) => `${g.name} ${m.label} ${m.value} used${m.resetsAt ? `, ${describeReset(m.resetsAt, now)}` : ''}`));
+      const usage = meters.length ? `Antigravity plan usage${asOf}: ${meters.join('; ')}` : `Antigravity plan ${v.unknown ?? 'usage unknown'}${asOf}`;
+      return `- ${p.name}${p.owner ? ` (${p.owner}'s)` : ''} [agents on it: ${who}]: ${usage}${v.error ? `; last check failed: ${v.error}` : ''}`;
     }),
   ];
 }
@@ -1175,11 +1196,17 @@ export class UsageTracker {
     if (this.spendSnap.pending) this.spendSnap.flushSync();
   }
 
+  /** w9226: called whenever a Claude account/token poll returns an available PlanUsage, for QuotaCalibrationStore. */
+  onQuota?: (key: string, label: string | undefined, u: PlanUsage) => void;
+
   /** A machine daemon reported its Mac's own login (protocol 4). */
   report(machineId: string, account: AccountIdentity, usage: PlanUsage) {
     const key = machineLogin(machineId);
     const prev = this.entries.get(key);
-    if (usage.available) this.freshKeys.add(key);
+    if (usage.available) {
+      this.freshKeys.add(key);
+      this.onQuota?.(key, account.email ?? machineId, usage);
+    }
     // As for this host: a failed fetch keeps the last good numbers (stale by their asOf) and who it was.
     const failed = !usage.available && /^could not fetch/.test(usage.why ?? '');
     const kept = failed && prev?.usage?.available ? { ...prev.usage, error: usage.why?.slice(0, 200) } : usage;
@@ -1295,6 +1322,7 @@ export class UsageTracker {
       return;
     }
     if (!u.available) u.spendWeekUsd = weekSpend(this.ledger, localDay());
+    else this.onQuota?.(key, label, u);
     this.entries.set(key, { kind: 'token', label, usage: u, direct: true });
     this.log(`usage: ${label} (${key}, asked with that token itself, via ${via}): ${u.available ? 'ok' : 'failed'}, ${brief(u)}`);
   }

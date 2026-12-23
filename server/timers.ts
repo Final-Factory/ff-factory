@@ -26,11 +26,12 @@ import type { Requester } from '../shared/types.ts';
 import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
 
-/** When a timer fires. `every` and `daily` recur; `once` ends after its fire. */
+/** When a timer fires. `every`, `daily` and `monthly` recur; `once` ends after its fire. */
 export type TimerSchedule =
   | { kind: 'once'; at: string }
   | { kind: 'every'; minutes: number }
-  | { kind: 'daily'; time: string; tz?: string };
+  | { kind: 'daily'; time: string; tz?: string }
+  | { kind: 'monthly'; day: number; time: string; tz?: string };
 
 export interface TimerRecord {
   id: string;
@@ -62,7 +63,7 @@ export interface TimerRecord {
   nextFireAt?: string;
   enabled: boolean;
   /** A fire waiting to be delivered: how many fires it stands for, and how many of them came while FF Factory was down. */
-  pending?: { count: number; missed: number; since: string; held?: boolean };
+  pending?: { count: number; missed: number; since: string; held?: boolean; batchUntil?: string };
   /** Fires skipped because the orchestrator was mid-turn (skipIfBusy). */
   skipped?: number;
   /** Ended (it will not fire again): when and why. */
@@ -72,16 +73,26 @@ export interface TimerRecord {
   person?: Requester;
   /** ...and the ledger requests that job serves, which each fire carries as its work_ids. */
   workIds?: string[];
+  /** w10800: the originating orchestrator session that started the job, so fires deliver back to it. */
+  callerSessionId?: string;
 }
 
 /** The job a timer acts for (the orchestration worker's, w1106): absent for an orchestrator's own timers. */
 export interface TimerAuthority {
   person: Requester;
   workIds: string[];
+  callerSessionId?: string;
 }
 
 /** What a timer's owner, a person's view or a tool sees of one. */
-export type TimerView = Omit<TimerRecord, 'pending'> & { pending?: number; state: 'active' | 'paused' | 'ended'; scheduleText: string };
+export type TimerView = Omit<TimerRecord, 'pending'> & { pending?: number; batchUntil?: string; state: 'active' | 'paused' | 'ended'; scheduleText: string };
+
+/** Two active timers of the same owner that share a cadence, fire close together, or cover a similar topic (w9225). */
+export interface TimerOverlap {
+  a: Pick<TimerView, 'id' | 'title'>;
+  b: Pick<TimerView, 'id' | 'title'>;
+  reasons: string[];
+}
 
 /** What the timers need from the sessions. */
 export interface TimerHost {
@@ -111,6 +122,8 @@ export const TIMER_LIMITS = {
   maxEveryMinutes: 7 * 24 * 60,
   maxJitterMinutes: 60,
   deliveriesPerDay: 96,
+  /** Timers of the same orchestrator due within this window batch into one turn (w9225). */
+  batchWindowMinutes: 45,
   title: 120,
   note: 4000,
   /** Ended timers kept per owner, newest first, for the list's history. */
@@ -144,6 +157,25 @@ export function nextDaily(time: string, tz: string, after: number): number {
   throw new Error('daily: no next time found');
 }
 
+/** The next time after `after` that the clock in `tz` reads `time` (HH:MM) on `day` of the month (days 29–31 clamp to the month's last day). */
+export function nextMonthly(day: number, time: string, tz: string, after: number): number {
+  if (!Number.isInteger(day) || day < 1 || day > 31) throw new Error(`monthly.day: a whole number from 1 to 31; got ${JSON.stringify(day)}`);
+  const m = HHMM.exec(time);
+  if (!m) throw new Error(`monthly.time: a time of day as HH:MM (24-hour), e.g. "09:30"; got ${JSON.stringify(time)}`);
+  const local = new Date(after + tzOffset(after, tz));
+  const y0 = local.getUTCFullYear();
+  const m0 = local.getUTCMonth();
+  for (let offset = 0; offset < 3; offset++) {
+    const lastDay = new Date(Date.UTC(y0, m0 + offset + 1, 0)).getUTCDate();
+    const clamped = Math.min(day, lastDay);
+    const guess = Date.UTC(y0, m0 + offset, clamped, Number(m[1]), Number(m[2]));
+    let at = guess - tzOffset(guess, tz);
+    at = guess - tzOffset(at, tz);
+    if (at > after) return at;
+  }
+  throw new Error('monthly: no next time found');
+}
+
 export function validTimeZone(tz: string): boolean {
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: tz });
@@ -153,18 +185,113 @@ export function validTimeZone(tz: string): boolean {
   }
 }
 
-/** The schedule in a few words: "once at …", "every 60 min", "daily at 09:30 (Europe/Berlin)". */
+/** The schedule in a few words: "once at …", "every 60 min", "daily at 09:30 (Europe/Berlin)", "monthly on day 1 at 09:00 (America/New_York)". */
 export function scheduleText(s: TimerSchedule): string {
   if (s.kind === 'once') return `once at ${s.at}`;
   if (s.kind === 'every') return s.minutes % 60 === 0 ? `every ${s.minutes / 60} h` : `every ${s.minutes} min`;
+  if (s.kind === 'monthly') return `monthly on day ${s.day} at ${s.time}${s.tz ? ` (${s.tz})` : ' (server time)'}`;
   return `daily at ${s.time}${s.tz ? ` (${s.tz})` : ' (server time)'}`;
+}
+
+/** Common boilerplate words ignored when comparing timer titles/notes for topic overlap (w9225). */
+const OVERLAP_STOPWORDS = new Set([
+  'about', 'after', 'also', 'always', 'been', 'before', 'check', 'could', 'daily', 'done', 'each', 'every',
+  'file', 'find', 'fire', 'fires', 'from', 'have', 'hour', 'hours', 'into', 'just', 'keep', 'last', 'list',
+  'mins', 'minutes', 'monthly', 'more', 'next', 'none', 'note', 'nothing', 'once', 'only', 'open', 'report',
+  'review', 'same', 'say', 'send', 'should', 'silent', 'standing', 'stay', 'still', 'tell', 'than', 'that',
+  'their', 'them', 'then', 'there', 'these', 'they', 'this', 'time', 'timer', 'timers', 'until', 'watch',
+  'weekly', 'what', 'when', 'where', 'which', 'while', 'with', 'work', 'would', 'your',
+]);
+
+function topicWords(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of text.toLowerCase().matchAll(/[a-z0-9]{4,}/g)) {
+    const w = m[0];
+    if (!OVERLAP_STOPWORDS.has(w) && !/^\d+$/.test(w)) out.add(w);
+  }
+  return out;
+}
+
+function dailyMinutesOfDay(hhmm: string): number | undefined {
+  const m = HHMM.exec(hhmm);
+  return m ? Number(m[1]) * 60 + Number(m[2]) : undefined;
+}
+
+function pairOverlapReasons(a: TimerView, b: TimerView, batchWindowMs: number): string[] {
+  const reasons: string[] = [];
+  if (a.schedule && b.schedule) {
+    if (a.schedule.kind === 'every' && b.schedule.kind === 'every' && a.schedule.minutes === b.schedule.minutes) {
+      reasons.push(`same cadence (${scheduleText(a.schedule)})`);
+    } else if (a.schedule.kind === 'daily' && b.schedule.kind === 'daily' && (a.schedule.tz ?? '') === (b.schedule.tz ?? '')) {
+      const ma = dailyMinutesOfDay(a.schedule.time);
+      const mb = dailyMinutesOfDay(b.schedule.time);
+      if (ma !== undefined && mb !== undefined) {
+        const raw = Math.abs(ma - mb);
+        const diff = Math.min(raw, 24 * 60 - raw);
+        if (diff <= 60) reasons.push(diff === 0 ? `same daily time (${a.schedule.time})` : `daily times ${diff} min apart`);
+      }
+    }
+  }
+  if (a.nextFireAt && b.nextFireAt) {
+    const ta = Date.parse(a.nextFireAt);
+    const tb = Date.parse(b.nextFireAt);
+    if (!Number.isNaN(ta) && !Number.isNaN(tb)) {
+      const diffMs = Math.abs(ta - tb);
+      if (diffMs <= batchWindowMs) {
+        const diffMin = Math.round(diffMs / 60_000);
+        reasons.push(diffMin === 0 ? 'next fires at the same time (will batch)' : `next fires ${diffMin} min apart (will batch)`);
+      }
+    }
+  }
+  const titleA = topicWords(a.title ?? '');
+  const titleB = topicWords(b.title ?? '');
+  const sharedTitle = [...titleA].filter((w) => titleB.has(w));
+  if (sharedTitle.length >= 2) {
+    reasons.push(`similar topic (${sharedTitle.slice(0, 4).join(', ')})`);
+  } else {
+    const fullA = topicWords(`${a.title ?? ''} ${(a.note ?? '').slice(0, 200)}`);
+    const fullB = topicWords(`${b.title ?? ''} ${(b.note ?? '').slice(0, 200)}`);
+    const sharedFull = [...fullA].filter((w) => fullB.has(w));
+    if (sharedFull.length >= 2) reasons.push(`similar topic (${sharedFull.slice(0, 4).join(', ')})`);
+  }
+  return reasons;
+}
+
+/** Active timer pairs of the same owner/person that duplicate or overlap (w9225). */
+export function findTimerOverlaps(timers: readonly TimerView[], batchWindowMs = TIMER_LIMITS.batchWindowMinutes * 60_000): TimerOverlap[] {
+  const active = timers.filter((t) => t.state === 'active');
+  const out: TimerOverlap[] = [];
+  for (let i = 0; i < active.length; i++) {
+    for (let j = i + 1; j < active.length; j++) {
+      const a = active[i];
+      const b = active[j];
+      if ((a.person?.userId.toLowerCase() ?? '') !== (b.person?.userId.toLowerCase() ?? '')) continue;
+      const reasons = pairOverlapReasons(a, b, batchWindowMs);
+      if (reasons.length) out.push({ a: { id: a.id, title: a.title }, b: { id: b.id, title: b.title }, reasons });
+    }
+  }
+  return out;
+}
+
+/** Active timers of the same owner/person that overlap `target` (w9225, for set_timer). */
+export function findOverlapsFor(target: TimerView, all: readonly TimerView[], batchWindowMs = TIMER_LIMITS.batchWindowMinutes * 60_000): TimerOverlap[] {
+  if (target.state !== 'active') return [];
+  const person = target.person?.userId.toLowerCase() ?? '';
+  const out: TimerOverlap[] = [];
+  for (const other of all) {
+    if (other.id === target.id || other.state !== 'active') continue;
+    if ((other.person?.userId.toLowerCase() ?? '') !== person) continue;
+    const reasons = pairOverlapReasons(target, other, batchWindowMs);
+    if (reasons.length) out.push({ a: { id: target.id, title: target.title }, b: { id: other.id, title: other.title }, reasons });
+  }
+  return out;
 }
 
 export interface TimerInput {
   title: string;
   note: string;
-  /** Exactly one of at / every_minutes / daily. */
-  schedule: { at?: string; every_minutes?: number; daily?: string; tz?: string };
+  /** Exactly one of at / every_minutes / daily / monthly. */
+  schedule: { at?: string; every_minutes?: number; daily?: string; monthly?: { day: number; time: string }; tz?: string };
   jitter_minutes?: number;
   until?: string;
   max_fires?: number;
@@ -181,6 +308,8 @@ export class Timers {
   now: () => number = Date.now;
   /** Jitter's randomness (tests replace it). */
   random: () => number = Math.random;
+  /** Batching window for close-firing timers of the same orchestrator (w9225). */
+  batchWindowMs: number = TIMER_LIMITS.batchWindowMinutes * 60_000;
   /** Called whenever a timer changes (the UI's refresh). */
   onChange?: (owner: string) => void;
 
@@ -210,7 +339,7 @@ export class Timers {
       updatedAt: iso,
       fires: 0,
       enabled: true,
-      ...(authority ? { person: authority.person, workIds: [...authority.workIds] } : {}),
+      ...(authority ? { person: authority.person, workIds: [...authority.workIds], ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}) } : {}),
     };
     this.apply(t, input, now, true);
     this.timers.set(t.id, t);
@@ -232,6 +361,7 @@ export class Timers {
     }
     t.updatedAt = new Date(now).toISOString();
     this.changed(owner);
+    if (this.of(owner).some((x) => x.pending)) this.flush(owner);
     return t;
   }
 
@@ -239,6 +369,7 @@ export class Timers {
     const t = this.mine(owner, id);
     if (!t.endedAt) this.end(t, 'cancelled');
     this.changed(owner);
+    if (this.of(owner).some((x) => x.pending)) this.flush(owner);
     return t;
   }
 
@@ -249,15 +380,22 @@ export class Timers {
   rehome(from: string, to: string): number {
     if (!from || from === to) return 0;
     let n = 0;
+    let touchedCaller = false;
     for (const t of this.timers.values()) {
-      if (t.owner !== from) continue;
-      t.owner = to;
-      n++;
+      if (t.owner === from) {
+        t.owner = to;
+        n++;
+      } else if (t.callerSessionId === from) {
+        t.callerSessionId = to;
+        touchedCaller = true;
+      }
     }
     if (n) {
       if (this.deliveries[from]) this.deliveries[to] = [...(this.deliveries[to] ?? []), ...this.deliveries[from]];
       delete this.deliveries[from];
       this.changed(to);
+    } else if (touchedCaller) {
+      this.save();
     }
     return n;
   }
@@ -272,7 +410,12 @@ export class Timers {
 
   view(t: TimerRecord): TimerView {
     const { pending, ...rest } = t;
-    return { ...rest, ...(pending ? { pending: pending.count } : {}), state: t.endedAt ? 'ended' : t.enabled ? 'active' : 'paused', scheduleText: scheduleText(t.schedule) };
+    return {
+      ...rest,
+      ...(pending ? { pending: pending.count, ...(pending.batchUntil ? { batchUntil: pending.batchUntil } : {}) } : {}),
+      state: t.endedAt ? 'ended' : t.enabled ? 'active' : 'paused',
+      scheduleText: scheduleText(t.schedule),
+    };
   }
 
   /** How many timer messages `owner` got in the last 24 hours. */
@@ -321,7 +464,7 @@ export class Timers {
     // A fire more than MISSED_AFTER_MS late came due while FF Factory was down: it and every scheduled time it covers
     // were missed, and this one fire stands for all of them (the startup catch-up).
     const due = Date.parse(t.nextDueAt ?? t.nextFireAt!);
-    const period = t.schedule.kind === 'every' ? t.schedule.minutes * 60_000 : t.schedule.kind === 'daily' ? DAY_MS : 0;
+    const period = t.schedule.kind === 'every' ? t.schedule.minutes * 60_000 : t.schedule.kind === 'daily' ? DAY_MS : t.schedule.kind === 'monthly' ? 30 * DAY_MS : 0;
     const late = now - due;
     const missed = late > MISSED_AFTER_MS ? (period > 0 ? Math.floor(late / period) + 1 : 1) : 0;
     t.fires += 1;
@@ -341,18 +484,58 @@ export class Timers {
     this.changed(t.owner);
   }
 
+  /**
+   * Maximum time a pending timer may wait to batch with a soon-due sibling of the same orchestrator (w9225).
+   * One-shot timers, sub-hourly polls, startup catch-ups and budget-held fires never wait (0 ms); recurring timers of
+   * 60 min or more wait at most `batchWindowMs` (45 min) and at most 25% of their own period, without altering schedules.
+   */
+  private maxHoldMs(t: TimerRecord): number {
+    if (this.batchWindowMs <= 0) return 0;
+    if (t.pending?.missed || t.pending?.held) return 0;
+    const s = t.schedule;
+    if (s.kind === 'once') return 0;
+    const periodMs = s.kind === 'every' ? s.minutes * 60_000 : s.kind === 'daily' ? DAY_MS : 30 * DAY_MS;
+    if (periodMs < 60 * 60_000) return 0;
+    return Math.min(this.batchWindowMs, Math.floor(periodMs * 0.25));
+  }
+
   /** Deliver every pending fire of `owner` in one message, when it is not mid-turn and the budget allows. */
   private flush(owner: string) {
     if (dryRun()) return;
     const pending = this.of(owner).filter((t) => t.pending);
     if (!pending.length || !this.host.exists(owner) || this.host.busy(owner)) return;
-    // One person's job per message (w1106): the first pending timer's person, and every pending one of that person's. The
-    // rest wait for the end of the turn this one starts (turnEnded). An orchestrator's own timers have no person: all go.
-    const whose = (t: TimerRecord) => t.person?.userId.toLowerCase() ?? '';
+    // One person's job per message (w1106): the first pending timer's person (and originating callerSessionId, w10800),
+    // and every pending one matching it. The rest wait for the end of the turn this one starts (turnEnded).
+    // An orchestrator's own timers have no person: all go.
+    const whose = (t: TimerRecord) => `${t.person?.userId.toLowerCase() ?? ''}\0${t.callerSessionId ?? ''}`;
     const due = pending.filter((t) => whose(t) === whose(pending[0]));
     const person = due[0].person;
-    const authority: TimerAuthority | undefined = person ? { person, workIds: [...new Set(due.flatMap((t) => t.workIds ?? []))] } : undefined;
+    const callerSessionId = due[0].callerSessionId;
+    const authority: TimerAuthority | undefined = person
+      ? { person, workIds: [...new Set(due.flatMap((t) => t.workIds ?? []))], ...(callerSessionId ? { callerSessionId } : {}) }
+      : undefined;
     const now = this.now();
+    // Batching window (w9225): if another active timer of the same owner & person is due before this batch's hold
+    // deadline, hold delivery until it fires so both go in one turn (schedules untouched; no work dropped).
+    const deadline = Math.min(...due.map((t) => Date.parse(t.pending!.since) + this.maxHoldMs(t)));
+    if (deadline > now) {
+      const targetWho = whose(due[0]);
+      let earliestSib = Infinity;
+      for (const sib of this.of(owner)) {
+        if (sib.endedAt || !sib.enabled || sib.pending || !sib.nextFireAt) continue;
+        if (whose(sib) !== targetWho) continue;
+        const at = Date.parse(sib.nextFireAt);
+        if (at > now && at <= deadline && at < earliestSib) earliestSib = at;
+      }
+      if (earliestSib < Infinity) {
+        const untilIso = new Date(earliestSib).toISOString();
+        if (due.some((t) => t.pending!.batchUntil !== untilIso)) {
+          for (const t of due) t.pending!.batchUntil = untilIso;
+          this.changed(owner);
+        }
+        return;
+      }
+    }
     const since = now - DAY_MS;
     const sent = (this.deliveries[owner] ?? []).filter((x) => x > since);
     if (sent.length >= TIMER_LIMITS.deliveriesPerDay) {
@@ -375,6 +558,7 @@ export class Timers {
     const held = due.some((t) => t.pending!.held);
     const text = [
       ...lines,
+      ...(due.length > 1 ? [`(${due.length} timers batched into this turn — handle each one above.)`] : []),
       ...(held ? [`(These waited for the timer budget: at most ${TIMER_LIMITS.deliveriesPerDay} timer messages a day. Slow or cancel a timer if this keeps happening.)`] : []),
       authority
         ? `You set ${due.length > 1 ? 'these timers' : 'this timer'} in ${authority.person.displayName}'s job${authority.workIds.length ? ` for ${authority.workIds.join(', ')}` : ''}: it carries that job's authority (what ${authority.person.displayName} already asked for or approved there), nothing more. Anything new that needs their own words still needs them to write.`
@@ -435,8 +619,8 @@ export class Timers {
   }
 
   private parseSchedule(s: TimerInput['schedule'], now: number): TimerSchedule {
-    const given = [s.at !== undefined, s.every_minutes !== undefined, s.daily !== undefined].filter(Boolean).length;
-    if (given !== 1) throw new Error('schedule: exactly one of at (an ISO time), every_minutes, or daily ("HH:MM")');
+    const given = [s.at !== undefined, s.every_minutes !== undefined, s.daily !== undefined, s.monthly !== undefined].filter(Boolean).length;
+    if (given !== 1) throw new Error('schedule: exactly one of at (an ISO time), every_minutes (5 to 10080), daily ("HH:MM"), or monthly ({ day: 1..31, time: "HH:MM" })');
     if (s.at !== undefined) {
       const at = Date.parse(s.at);
       if (Number.isNaN(at) || !/(Z|[+-]\d{2}:?\d{2})$/.test(s.at)) throw new Error('schedule.at: an ISO time with a zone, e.g. 2026-10-04T15:00:00Z');
@@ -448,6 +632,14 @@ export class Timers {
       const m = Number(s.every_minutes);
       if (!Number.isInteger(m) || m < TIMER_LIMITS.minEveryMinutes || m > TIMER_LIMITS.maxEveryMinutes) throw new Error(`schedule.every_minutes: a whole number from ${TIMER_LIMITS.minEveryMinutes} to ${TIMER_LIMITS.maxEveryMinutes}`);
       return { kind: 'every', minutes: m };
+    }
+    if (s.monthly !== undefined) {
+      const day = Number(s.monthly.day);
+      if (!Number.isInteger(day) || day < 1 || day > 31) throw new Error('schedule.monthly.day: a whole number from 1 to 31');
+      const time = String(s.monthly.time ?? '');
+      if (!HHMM.test(time)) throw new Error('schedule.monthly.time: a time of day as HH:MM (24-hour), e.g. "09:30"');
+      if (s.tz !== undefined && !validTimeZone(s.tz)) throw new Error(`schedule.tz: an IANA time zone, e.g. "America/New_York"; got ${JSON.stringify(s.tz)}`);
+      return { kind: 'monthly', day, time, ...(s.tz ? { tz: s.tz } : {}) };
     }
     const time = String(s.daily);
     if (!HHMM.test(time)) throw new Error(`schedule.daily: a time of day as HH:MM (24-hour), e.g. "09:30"`);
@@ -464,7 +656,8 @@ export class Timers {
       const step = s.minutes * 60_000;
       const last = !fresh && t.nextDueAt ? Date.parse(t.nextDueAt) : now;
       due = fresh ? now + step : last + step * Math.max(1, Math.floor((now - last) / step) + 1);
-    } else due = nextDaily(s.time, s.tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone, now);
+    } else if (s.kind === 'monthly') due = nextMonthly(s.day, s.time, s.tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone, now);
+    else due = nextDaily(s.time, s.tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone, now);
     if (t.until && due > Date.parse(t.until)) {
       t.nextDueAt = undefined;
       t.nextFireAt = undefined;

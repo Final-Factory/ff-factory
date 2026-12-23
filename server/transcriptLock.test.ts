@@ -199,17 +199,19 @@ test('live w5718: a claude locked before the switch keeps writing its own transc
   fs.writeFileSync(file, '1\n');
   // Each waits for a line on stdin, after the move, then appends to its transcript by path as Claude Code does.
   const start = (args: string[]) => {
-    const child = spawn('python3', [FF_LANDLOCK, ...args, '--', 'bash', '-c', `read; if echo 2 >> ${file} 2>/dev/null; then echo ok; else echo refused; fi`], { cwd: root });
+    const child = spawn('python3', [FF_LANDLOCK, ...args, '--', 'bash', '-c', `echo ready; read; if echo 2 >> ${file} 2>/dev/null; then echo ok; else echo refused; fi`], { cwd: root });
     let out = '';
     child!.stdout!.on('data', (c: Buffer) => (out += c.toString()));
-    return { child: child!, out: () => out.trim() };
+    return { child: child!, out: () => out.replace(/^ready\s*/, '').trim(), ready: () => out.includes('ready') };
   };
   const held = start(off);
   const old = start(older);
-  await new Promise((r) => setTimeout(r, 300));
+  // The fixed 300 ms wait raced a slow python start-up (CI): wait until both children have locked themselves down and are reading.
+  for (let i = 0; i < 300 && !(held.ready() && old.ready()); i++) await new Promise((r) => setTimeout(r, 100));
   assert.match(linkTranscripts(root, claude) ?? '', /moved the transcripts in/);
   for (const c of [held, old]) c.child.stdin!.end('go\n');
-  await Promise.all([once(held.child, 'exit'), once(old.child, 'exit')]);
+  // 'close', not 'exit': stdout is read to its end by then.
+  await Promise.all([once(held.child, 'close'), once(old.child, 'close')]);
   assert.equal(held.out(), 'ok');
   assert.equal(old.out(), 'refused', 'the case the daemon holds the move back for (hostsWithoutTranscripts)');
   assert.equal(fs.readFileSync(file, 'utf8'), '1\n2\n');

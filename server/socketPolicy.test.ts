@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SOCKET_CONNECT_TIMEOUT_MAX_MS, SOCKET_CONNECT_TIMEOUT_MS, SOCKET_MAX_BACKOFF_MS, SOCKET_SLOW_BACKOFF_MS, SOCKET_REFUSED_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict } from '../shared/socketPolicy.ts';
+import { SOCKET_CLOSE_RESTART, SOCKET_CONNECT_TIMEOUT_MAX_MS, SOCKET_CONNECT_TIMEOUT_MS, SOCKET_MAX_BACKOFF_MS, SOCKET_SLOW_BACKOFF_MS, SOCKET_REFUSED_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict, socketWakeAction } from '../shared/socketPolicy.ts';
 
 // The rules behind web/src/api.ts connectSocket (w5318): when the page's live socket gives up on an attempt.
 
@@ -103,4 +103,30 @@ test('w7668 review note 1: after a portal restart a page that had timed out look
   assert.ok(socketRetryAfterSpareClosedMs(30_000, 0.999) < 625);
   assert.equal(socketRetryAfterSpareClosedMs(200, 0.5), 200);
   assert.equal(socketRetryAfterSpareClosedMs(-5, 0.5), 0);
+});
+
+test('w9264: planned deploy restart (1012) and tab wake/online reset stale slow backoff so reconnect stays fast', () => {
+  // After 5 timeouts (e.g. while sleeping/backgrounded), connect timeout is 60 s and backoff is 15-45 s.
+  assert.equal(socketConnectTimeoutMs(5, 0.5), SOCKET_CONNECT_TIMEOUT_MAX_MS);
+  assert.ok(socketBackoffMs(10, 0, 5) >= 15_000);
+  // Planned portal restart (RFC 6455 1012 Service Restart) resets slow even when the close arrives late (> SOCKET_REFUSED_MS).
+  const slowAfterRestart = socketSlowAfterFailure(5, SOCKET_REFUSED_MS + 5_000, SOCKET_CLOSE_RESTART);
+  assert.equal(slowAfterRestart, 0);
+  assert.equal(socketConnectTimeoutMs(slowAfterRestart, 0.5), SOCKET_CONNECT_TIMEOUT_MS);
+  assert.ok(socketBackoffMs(0, 0.999, slowAfterRestart) <= SOCKET_MAX_BACKOFF_MS * 1.25);
+  // Non-restart late failures still keep the slow count to avoid hammering a stalled portal.
+  assert.equal(socketSlowAfterFailure(5, SOCKET_REFUSED_MS + 5_000, 1006), 5);
+  // Waking a tab or regaining network:
+  // - no socket -> open immediately
+  assert.equal(socketWakeAction('none', 'visibilitychange', 'keep'), 'open');
+  assert.equal(socketWakeAction('none', 'online', 'keep'), 'open');
+  // - open silent socket -> abandon-stale
+  assert.equal(socketWakeAction('open', 'visibilitychange', 'stale'), 'abandon-stale');
+  assert.equal(socketWakeAction('open', 'visibilitychange', 'keep'), 'keep');
+  // - connecting socket that timed out -> abandon-timeout
+  assert.equal(socketWakeAction('connecting', 'visibilitychange', 'timeout'), 'abandon-timeout');
+  // - connecting socket when `online` fires -> replace immediately instead of waiting out a dead pre-offline TCP attempt
+  assert.equal(socketWakeAction('connecting', 'online', 'keep'), 'abandon-timeout');
+  // - connecting socket still within timeout on plain visibilitychange -> keep
+  assert.equal(socketWakeAction('connecting', 'visibilitychange', 'keep'), 'keep');
 });

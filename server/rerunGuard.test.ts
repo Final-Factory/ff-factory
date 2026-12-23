@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { checkFlakyRerun, newerRun, oomKill, portalDropReader, rerunTargets, readJobLog, resourceFault, runnerStopped, type RerunJob, type RerunReader, type RerunTarget } from './rerunGuard.ts';
+import { checkFlakyRerun, newerRun, oomKill, portalDropReader, rerunTargets, readJobLog, resourceFault, runnerStopped, unityLicenseFault, type RerunJob, type RerunReader, type RerunTarget } from './rerunGuard.ts';
 import { sandboxGuard } from './guard.ts';
 
 // w3784: both fixtures are the `test (ffu-windows)` job of ffu PR #510's CI run 42538461342, read with
@@ -348,6 +348,34 @@ test('w6409: the rerun of that job passes at attempt 1 and is refused at attempt
   assert.match(second!, /Refused \(w3836\).*attempt 2/);
 });
 
+// w9942 (lothsahn): ffu run 50483266482's 'gate' (job 155769764119, ffu-beast-2, attempt 1, PR #2824), lines 537-736 of
+// `gh api repos/Final-Factory/ffu/actions/jobs/155769764119/logs` (2026-12-19): five rustc E0786 whose notes say the page
+// file refused to mmap an rlib (os error 1455), a knock-on E0463, and rust-lld's "LLVM ERROR: out of memory".
+const MMAP_LOG = text('rerun-page-file-mmap-job.txt');
+const GATE: RerunJob = { id: 155769764119, name: 'gate', conclusion: 'failure', run_attempt: 1, steps: [{ name: 'Set up job', conclusion: 'success' }, { name: 'Run pr=', conclusion: 'failure' }] };
+
+test('w9942: rustc E0786 from a page-file mmap failure, its knock-on E0463 and a linker out of memory are a resource fault', async () => {
+  assert.equal((MMAP_LOG.match(/error\[E0786\]/g) ?? []).length, 5);
+  assert.match(MMAP_LOG, /error\[E0463\]: can't find crate/);
+  assert.match(resourceFault(MMAP_LOG)!, /LLVM ERROR: out of memory/);
+  // The linker's out of memory alone counts too.
+  assert.match(resourceFault('error: linking with `rust-lld.exe` failed: exit code: 0xc000001d\n  = note: LLVM ERROR: out of memory\n')!, /LLVM ERROR: out of memory/);
+  const cmd = 'gh run rerun 50483266482 --failed -R Final-Factory/ffu';
+  assert.equal(await checkFlakyRerun(cmd, { reader: reader([GATE], undefined, { [GATE.id]: MMAP_LOG }).r }), undefined);
+  const second = await checkFlakyRerun(cmd, { reader: reader([{ ...GATE, run_attempt: 2 }], undefined, { [GATE.id]: MMAP_LOG }).r });
+  assert.match(second!, /Refused \(w3836\).*attempt 2/);
+});
+
+test('w9942: any other rustc error beside the page-file E0786 keeps the rerun refused', async () => {
+  const e0308 = MMAP_LOG.replace(/^(.*?)error\[E0463\]/m, '$1error[E0308]: mismatched types\n$1  --> crates\\ffu-sim\\src\\lib.rs:3:5\n$1\n$1error[E0463]');
+  assert.match(e0308, /error\[E0308\]/);
+  assert.equal(resourceFault(e0308), undefined);
+  assert.ok(await checkFlakyRerun('gh run rerun 50483266482 --failed -R Final-Factory/ffu', { reader: reader([GATE], undefined, { [GATE.id]: e0308 }).r }));
+  // An E0786 without the page-file note, or an E0463 with no such E0786 before it, refuses.
+  assert.equal(resourceFault(MMAP_LOG.replace(/\(os error 1455\)/g, '').replace(/paging file is too small/g, 'bad file')), undefined);
+  assert.equal(resourceFault(`error[E0463]: can't find crate for \`x\`\n\n${MMAP_LOG}`), undefined);
+});
+
 // w7298: ffu PR #1650's run 47212471198 (head ef00d8eb2) was rerun after 47242988306 (head 7f8992d4f) had started on the same
 // branch; the rerun cancelled the newer run through ffu's `ci-<ref>` concurrency group.
 test('a rerun of a run superseded by a newer head commit is refused', async () => {
@@ -362,4 +390,41 @@ test('a rerun of a run superseded by a newer head commit is refused', async () =
   assert.equal(await checkFlakyRerun('gh run rerun 47242988306 -R Final-Factory/ffu', { reader: r }), undefined);
   r.newer = () => ({ error: 'HTTP 502' });
   assert.equal(await checkFlakyRerun('gh run rerun 47242988306 -R Final-Factory/ffu', { reader: r }), undefined, 'an unreadable history lets the rerun through');
+});
+
+// w9894 (lothsahn): FinalFactory run 50454387840's "Test in editmode" (job 155679572825, ffghr-loth2400-3, attempt 1, PR #4820)
+// exited 198 with "No valid Unity Editor license found" after a 30 s EntitlementDetailsResponse timeout on a host at load1
+// 84-198, before any test. The refused case is run 50444457082's "Test in editmode" (job 155648330229, ffghr-loth2400-1):
+// one real failed test, exit 2. Both logs are `gh api repos/Final-Factory/FinalFactory/actions/jobs/<id>/logs` (2026-12-19),
+// trimmed to the editor's last lines, the step's exit and the results summary.
+const LICENSE_LOG = text('rerun-unity-license-198-job.txt');
+const TEST_FAILED_LOG = text('rerun-unity-test-failed-job.txt');
+const EDITMODE: RerunJob = { id: 155679572825, name: 'Test in editmode', conclusion: 'failure', run_attempt: 1, steps: [{ name: 'Set up job', conclusion: 'success' }, { name: 'Activate Unity and run tests', conclusion: 'failure' }] };
+const EDITMODE_RED: RerunJob = { ...EDITMODE, id: 155648330229 };
+
+test('w9894: the fixture logs read as a Unity license failure and as a real failed test', () => {
+  assert.equal(unityLicenseFault(LICENSE_LOG), 'No valid Unity Editor license found. Please activate your license.');
+  assert.equal(unityLicenseFault(TEST_FAILED_LOG), undefined);
+  assert.equal(resourceFault(LICENSE_LOG), undefined);
+  // The license line alone is not enough: exit 198 is required, and any test result keeps it refused.
+  assert.equal(unityLicenseFault(LICENSE_LOG.replace(/exit code 198\./, 'exit code 2.')), undefined);
+  assert.equal(unityLicenseFault(`${LICENSE_LOG}\n2026-12-19T07:01:00.0000000Z [MergeGateTestRunner] editmode: 3 passed, 1 failed, 0 skipped in 9.0 s`), undefined);
+  assert.equal(unityLicenseFault(`${LICENSE_LOG}\n2026-12-19T07:01:11.0000000Z Total: 4 | Passed: 3 | Failed: 1`), undefined);
+  assert.equal(unityLicenseFault(`${LICENSE_LOG}\n2026-12-19T07:01:11.0000000Z   FAIL: Tests.X.Y`), undefined);
+  assert.equal(unityLicenseFault(LICENSE_LOG.replace(/No valid Unity Editor license found/g, 'Something else')), undefined);
+});
+
+test('w9894: a Unity license failure at attempt 1 may be rerun once; a real failed test or attempt 2 stays refused', async () => {
+  const cmd = 'gh run rerun 50454387840 --failed -R Final-Factory/FinalFactory';
+  assert.equal(await checkFlakyRerun(cmd, { reader: reader([EDITMODE], undefined, { [EDITMODE.id]: LICENSE_LOG }).r }), undefined);
+  assert.equal(await checkFlakyRerun('gh run rerun --job 155679572825 -R Final-Factory/FinalFactory', { reader: reader([EDITMODE], undefined, { [EDITMODE.id]: LICENSE_LOG }).r }), undefined);
+
+  const second = await checkFlakyRerun(cmd, { reader: reader([{ ...EDITMODE, run_attempt: 2 }], undefined, { [EDITMODE.id]: LICENSE_LOG }).r });
+  assert.match(second!, /Refused \(w9894\).*No valid Unity Editor license found.*attempt 2: a license failure is rerun once, at attempt 1/);
+  assert.match(second!, /a flaky test gets its cause fixed/);
+
+  const red = await checkFlakyRerun('gh run rerun 50444457082 --failed -R Final-Factory/FinalFactory', { reader: reader([EDITMODE_RED], undefined, { [EDITMODE_RED.id]: TEST_FAILED_LOG }).r });
+  assert.match(red!, /Refused \(w3784\): "Test in editmode" \(job 155648330229\) of run 50444457082 in Final-Factory\/FinalFactory failed in its step "Activate Unity and run tests": that is a real failure/);
+  // A license failure in one job does not carry a real failure in another job of the same run.
+  assert.ok(await checkFlakyRerun(cmd, { reader: reader([EDITMODE, EDITMODE_RED], undefined, { [EDITMODE.id]: LICENSE_LOG, [EDITMODE_RED.id]: TEST_FAILED_LOG }).r }));
 });

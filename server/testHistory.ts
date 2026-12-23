@@ -20,14 +20,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { testsOfFailure, type TestFailure, type TestPass } from './trunkHold.ts';
 import { DatabaseSync } from 'node:sqlite';
 import type { GateTuning } from './gateTuning.ts';
+import type { SpendStore } from './spend.ts';
+import { buildScoreboard, deriveMainBreaks, formatScoreboardText } from './ciMetrics.ts';
+import { MAIN_BREAK_CAUSE_LABEL } from '../shared/ciMetrics.ts';
 
 export const TEST_HISTORY_FILE = 'test-history.db';
 /** Per-test results are kept this long (a failing run's until its failures are labelled); the failures and their labels for good. */
 export const KEEP_RESULTS_DAYS = 60;
 /** The per-test, per-day rollup: what the queries count; a year of it. */
 export const KEEP_DAYS_DAYS = 365;
+/** w10240: CI step rows are kept this long (~1.5 MB/day across both repos); jobs 180 d, runs & PRs 365 d. */
+export const KEEP_CI_STEPS_DAYS = 60;
+export const KEEP_CI_JOBS_DAYS = 180;
+export const KEEP_CI_RUNS_DAYS = 365;
 /** A failure that nothing has decided after this long is labelled unknown. */
 export const DECIDE_WITHIN_DAYS = 7;
 const DAY = 86_400_000;
@@ -356,6 +364,7 @@ CREATE TABLE IF NOT EXISTS runs(
   skipped INTEGER NOT NULL, total_ms INTEGER NOT NULL, verdict TEXT, changes TEXT, url TEXT, recorded TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS runs_line ON runs(source, branch, finished);
 CREATE INDEX IF NOT EXISTS runs_finished ON runs(finished);
+CREATE INDEX IF NOT EXISTS runs_ci_run ON runs(ci_run);
 CREATE TABLE IF NOT EXISTS results(
   run_id INTEGER NOT NULL, test_id INTEGER NOT NULL, outcome TEXT NOT NULL, ms INTEGER NOT NULL,
   PRIMARY KEY(run_id, test_id)) WITHOUT ROWID;
@@ -381,6 +390,44 @@ CREATE TABLE IF NOT EXISTS relabel_log(
 CREATE TABLE IF NOT EXISTS main_verdicts(
   repo TEXT NOT NULL, sha TEXT NOT NULL, verdict TEXT NOT NULL, culprit TEXT, pr INTEGER, why TEXT, at TEXT NOT NULL, PRIMARY KEY(repo, sha)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS gate_tuning(day TEXT PRIMARY KEY, at TEXT NOT NULL, summary TEXT NOT NULL, json TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ci_runs(
+  repo TEXT NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL, workflow TEXT NOT NULL, name TEXT,
+  event TEXT NOT NULL, reason TEXT NOT NULL, branch TEXT, sha TEXT, pr INTEGER, request TEXT,
+  status TEXT NOT NULL, conclusion TEXT, created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT,
+  queue_s INTEGER, run_s INTEGER, runner_s INTEGER, green_key TEXT, url TEXT, recorded TEXT NOT NULL, compile_error TEXT, machine_kill TEXT,
+  PRIMARY KEY(repo, run_id, attempt)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs(repo, created_at);
+CREATE INDEX IF NOT EXISTS ci_runs_pr ON ci_runs(repo, pr);
+CREATE INDEX IF NOT EXISTS ci_runs_reason ON ci_runs(repo, reason, created_at);
+CREATE TABLE IF NOT EXISTS ci_jobs(
+  repo TEXT NOT NULL, job_id INTEGER NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL,
+  name TEXT NOT NULL, status TEXT NOT NULL, conclusion TEXT, runner TEXT, computer TEXT,
+  created_at TEXT, started_at TEXT, completed_at TEXT, queue_s INTEGER, run_s INTEGER, cache_hit INTEGER,
+  PRIMARY KEY(repo, job_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ci_jobs_run ON ci_jobs(repo, run_id, attempt);
+CREATE INDEX IF NOT EXISTS ci_jobs_started ON ci_jobs(repo, started_at);
+CREATE TABLE IF NOT EXISTS ci_steps(
+  repo TEXT NOT NULL, job_id INTEGER NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL,
+  step_num INTEGER NOT NULL, name TEXT NOT NULL, category TEXT NOT NULL, conclusion TEXT,
+  started_at TEXT, completed_at TEXT, run_s INTEGER,
+  PRIMARY KEY(repo, job_id, step_num)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ci_steps_run ON ci_steps(repo, run_id, attempt);
+CREATE INDEX IF NOT EXISTS ci_steps_cat ON ci_steps(repo, category);
+CREATE TABLE IF NOT EXISTS ci_prs(
+  repo TEXT NOT NULL, pr INTEGER NOT NULL, title TEXT, branch TEXT, base TEXT, head_sha TEXT, merge_sha TEXT,
+  request TEXT, author TEXT, state TEXT NOT NULL, created_at TEXT NOT NULL, merged_at TEXT, closed_at TEXT, updated_at TEXT NOT NULL, blames TEXT,
+  PRIMARY KEY(repo, pr)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ci_prs_merged ON ci_prs(repo, merged_at);
+CREATE INDEX IF NOT EXISTS ci_prs_branch ON ci_prs(repo, branch);
+CREATE TABLE IF NOT EXISTS ci_markers(
+  id INTEGER PRIMARY KEY, repo TEXT NOT NULL, at TEXT NOT NULL, pr INTEGER, request TEXT,
+  label TEXT NOT NULL, by TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ci_markers_repo ON ci_markers(repo, at);
+CREATE TABLE IF NOT EXISTS ci_metric_history(
+  day TEXT NOT NULL, repo TEXT NOT NULL, metric_id TEXT NOT NULL, value REAL NOT NULL,
+  sample_n INTEGER NOT NULL DEFAULT 0, recorded TEXT NOT NULL,
+  PRIMARY KEY(day, repo, metric_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ci_metric_history_metric ON ci_metric_history(repo, metric_id, day);
 `;
 
 export type Row = Record<string, string | number | null>;
@@ -429,12 +476,93 @@ export interface NextPass {
   changes: string | null;
 }
 
+/** w10240: normalized reason a CI run executed. */
+export type CiRunReason = 'pr-gate' | 'recheck' | 'main-batch' | 'culprit' | 'schedule' | 'release' | 'other';
+export const CI_RUN_REASONS = ['pr-gate', 'recheck', 'main-batch', 'culprit', 'schedule', 'release', 'other'] as const satisfies readonly CiRunReason[];
+
+/** w10240: normalized step category for cross-repo cost and speed rollups. */
+export type CiStepCategory = 'setup' | 'checkout' | 'cache' | 'compile' | 'test' | 'inherited' | 'upload' | 'cleanup' | 'other';
+
+export interface CiStepRecord {
+  stepNum: number;
+  name: string;
+  category: CiStepCategory;
+  conclusion: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  runS: number | null;
+}
+
+export interface CiJobRecord {
+  jobId: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  runner: string | null;
+  computer: string | null;
+  createdAt: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  queueS: number | null;
+  runS: number | null;
+  cacheHit: number | null;
+  steps: CiStepRecord[];
+}
+
+export interface CiRunRecord {
+  repo: string;
+  runId: number;
+  attempt: number;
+  workflow: string;
+  name: string | null;
+  event: string;
+  reason: CiRunReason;
+  branch: string | null;
+  sha: string | null;
+  pr: number | null;
+  request: string | null;
+  status: string;
+  conclusion: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  queueS: number | null;
+  runS: number | null;
+  runnerS: number | null;
+  greenKey: string | null;
+  url: string | null;
+  jobs: CiJobRecord[];
+}
+
+export interface CiPrRecord {
+  repo: string;
+  pr: number;
+  title: string | null;
+  branch: string | null;
+  base: string | null;
+  headSha: string | null;
+  mergeSha: string | null;
+  request: string | null;
+  author: string | null;
+  state: string;
+  createdAt: string;
+  mergedAt: string | null;
+  closedAt: string | null;
+  updatedAt: string;
+  /** What its text blames, as JSON (server/breakEvidence.ts PrBlames, w10304). */
+  blames?: string | null;
+}
+
 /** What the writer thread is asked (server/testHistoryWriter.ts): one run to record, or a prune, at the caller's time. */
 export type WriterJob =
   | { op: 'addRun'; run: RunInfo; tests: readonly TestCase[] }
   | { op: 'addNunit'; run: RunInfo; xmlFile: string }
   | { op: 'prune'; keepDays: number }
-  | { op: 'dedupeCiFiles' };
+  | { op: 'dedupeCiFiles' }
+  | { op: 'addCiRuns'; runs: readonly CiRunRecord[] }
+  | { op: 'addCiPrs'; prs: readonly CiPrRecord[] }
+  | { op: 'noteCompileError'; repo: string; runId: number; attempt: number; error: string }
+  | { op: 'noteMachineKill'; repo: string; runId: number; attempt: number; reason: string };
 export type WriterAsk = { id: number; now: number } & WriterJob;
 export type WriterAnswer = { id: number; result?: unknown; error?: string };
 
@@ -462,6 +590,11 @@ export class TestHistory {
     if (!(this.db.prepare('PRAGMA table_info(runs)').all() as Row[]).some((c) => c.name === 'tagged')) this.db.exec('ALTER TABLE runs ADD COLUMN tagged TEXT');
     // w7904: a database made before tests.repo: every test in it is the game repo's.
     if (!(this.db.prepare('PRAGMA table_info(tests)').all() as Row[]).some((c) => c.name === 'repo')) this.db.exec('ALTER TABLE tests ADD COLUMN repo TEXT');
+    // w10304: a database made before a red main run's compile error and a fix's blamed pull requests were kept.
+    if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'compile_error')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN compile_error TEXT');
+    // w10546: a database made before a red main run's machine/OOM kill was kept.
+    if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'machine_kill')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN machine_kill TEXT');
+    if (!(this.db.prepare('PRAGMA table_info(ci_prs)').all() as Row[]).some((c) => c.name === 'blames')) this.db.exec('ALTER TABLE ci_prs ADD COLUMN blames TEXT');
     this.db.prepare('UPDATE tests SET repo = ? WHERE repo IS NULL').run(GAME_REPO);
     this.db.exec('CREATE INDEX IF NOT EXISTS tests_repo ON tests(repo)');
     if (!this.meta('recorded_since')) this.setMeta('recorded_since', new Date(this.now()).toISOString());
@@ -553,6 +686,152 @@ export class TestHistory {
   /** prune in the writer thread (a day of old results is hundreds of thousands of rows). */
   pruneApart(keepDays = KEEP_RESULTS_DAYS): Promise<number> {
     return this.ask({ op: 'prune', keepDays });
+  }
+
+  /** w10240: batch-insert CI runs, jobs and steps in the writer thread so the portal loop never blocks. */
+  addCiRunsApart(runs: readonly CiRunRecord[]): Promise<{ runs: number; jobs: number; steps: number }> {
+    return this.ask({ op: 'addCiRuns', runs });
+  }
+
+  /** w10240: batch-upsert PR metadata in the writer thread. */
+  addCiPrsApart(prs: readonly CiPrRecord[]): Promise<number> {
+    return this.ask({ op: 'addCiPrs', prs });
+  }
+
+  /** noteCompileError in the writer thread. */
+  noteCompileErrorApart(repo: string, runId: number, attempt: number, error: string): Promise<void> {
+    return this.ask({ op: 'noteCompileError', repo, runId, attempt, error });
+  }
+
+  /** w10304: keep what a red main run's logs say of a compile error; '' = read, none there (null = not read yet). */
+  noteCompileError(repo: string, runId: number, attempt: number, error: string) {
+    this.db.prepare('UPDATE ci_runs SET compile_error = ? WHERE repo = ? AND run_id = ? AND attempt = ?').run(error.slice(0, 200), repo, runId, attempt);
+  }
+
+  /** noteMachineKill in the writer thread. */
+  noteMachineKillApart(repo: string, runId: number, attempt: number, reason: string): Promise<void> {
+    return this.ask({ op: 'noteMachineKill', repo, runId, attempt, reason });
+  }
+
+  /** w10546: keep what a red main run's logs say of a machine/OOM kill; '' = read, none there (null = not read yet). */
+  noteMachineKill(repo: string, runId: number, attempt: number, reason: string) {
+    this.db.prepare('UPDATE ci_runs SET machine_kill = ? WHERE repo = ? AND run_id = ? AND attempt = ?').run(reason.slice(0, 200), repo, runId, attempt);
+  }
+
+  /** w10304, w10546: red main batches since `sinceIso` whose logs no one has read for a compile error or machine kill, newest first, with their failed jobs. */
+  unreadRedMainRuns(repo: string, sinceIso: string, limit: number): { runId: number; attempt: number; jobs: number[] }[] {
+    const rows = this.db
+      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion = 'failure' AND (compile_error IS NULL OR machine_kill IS NULL) AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
+      .all(repo, sinceIso, limit) as Row[];
+    const jobs = this.db.prepare("SELECT job_id FROM ci_jobs WHERE repo = ? AND run_id = ? AND attempt = ? AND conclusion = 'failure' ORDER BY job_id");
+    return rows.map((r) => ({
+      runId: Number(r.run_id),
+      attempt: Number(r.attempt),
+      jobs: (jobs.all(repo, Number(r.run_id), Number(r.attempt)) as Row[]).map((j) => Number(j.job_id)),
+    }));
+  }
+
+  /** w10240: whether a completed (repo, run_id, attempt) is already recorded in ci_runs. */
+  hasCiRun(repo: string, runId: number, attempt: number): boolean {
+    return !!this.db.prepare('SELECT 1 FROM ci_runs WHERE repo = ? AND run_id = ? AND attempt = ?').get(repo, runId, attempt);
+  }
+
+  /** w10240: whether an earlier completed success run on this PR recorded the same green_key (identifies recheck runs). */
+  hasPriorGreenKey(repo: string, pr: number, greenKey: string, beforeIso: string): boolean {
+    return !!this.db
+      .prepare("SELECT 1 FROM ci_runs WHERE repo = ? AND pr = ? AND green_key = ? AND conclusion = 'success' AND created_at < ? LIMIT 1")
+      .get(repo, pr, greenKey, beforeIso);
+  }
+
+  /** w10240: look up PR metadata by head_sha or branch when GitHub omits pull_requests on a workflow_run. */
+  findCiPr(repo: string, sha: string | null, branch: string | null): { pr: number; request: string | null } | undefined {
+    if (sha) {
+      const r = this.db.prepare('SELECT pr, request FROM ci_prs WHERE repo = ? AND head_sha = ? ORDER BY updated_at DESC LIMIT 1').get(repo, sha) as Row | undefined;
+      if (r) return { pr: Number(r.pr), request: (r.request as string | null) ?? null };
+    }
+    if (branch) {
+      const r = this.db.prepare('SELECT pr, request FROM ci_prs WHERE repo = ? AND branch = ? ORDER BY updated_at DESC LIMIT 1').get(repo, branch) as Row | undefined;
+      if (r) return { pr: Number(r.pr), request: (r.request as string | null) ?? null };
+    }
+    return undefined;
+  }
+
+  /** w10240: record a batch of CI runs, jobs, and steps in one transaction. */
+  addCiRuns(runs: readonly CiRunRecord[]): { runs: number; jobs: number; steps: number } {
+    if (!runs.length) return { runs: 0, jobs: 0, steps: 0 };
+    return this.tx(() => {
+      const recorded = new Date(this.now()).toISOString();
+      const upRun = this.db.prepare(
+        `INSERT INTO ci_runs(repo, run_id, attempt, workflow, name, event, reason, branch, sha, pr, request, status, conclusion,
+          created_at, started_at, completed_at, queue_s, run_s, runner_s, green_key, url, recorded)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(repo, run_id, attempt) DO UPDATE SET
+          reason = excluded.reason, pr = coalesce(excluded.pr, ci_runs.pr), request = coalesce(excluded.request, ci_runs.request),
+          status = excluded.status, conclusion = excluded.conclusion, started_at = excluded.started_at, completed_at = excluded.completed_at,
+          queue_s = excluded.queue_s, run_s = excluded.run_s, runner_s = excluded.runner_s, green_key = coalesce(excluded.green_key, ci_runs.green_key),
+          url = coalesce(excluded.url, ci_runs.url), recorded = excluded.recorded`,
+      );
+      const upJob = this.db.prepare(
+        `INSERT INTO ci_jobs(repo, job_id, run_id, attempt, name, status, conclusion, runner, computer, created_at, started_at, completed_at, queue_s, run_s, cache_hit)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(repo, job_id) DO UPDATE SET
+          status = excluded.status, conclusion = excluded.conclusion, runner = excluded.runner, computer = excluded.computer,
+          started_at = excluded.started_at, completed_at = excluded.completed_at, queue_s = excluded.queue_s, run_s = excluded.run_s,
+          cache_hit = coalesce(excluded.cache_hit, ci_jobs.cache_hit)`,
+      );
+      const upStep = this.db.prepare(
+        `INSERT INTO ci_steps(repo, job_id, run_id, attempt, step_num, name, category, conclusion, started_at, completed_at, run_s)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(repo, job_id, step_num) DO UPDATE SET
+          name = excluded.name, category = excluded.category, conclusion = excluded.conclusion,
+          started_at = excluded.started_at, completed_at = excluded.completed_at, run_s = excluded.run_s`,
+      );
+      let nRuns = 0;
+      let nJobs = 0;
+      let nSteps = 0;
+      for (const r of runs) {
+        upRun.run(
+          r.repo, r.runId, r.attempt, r.workflow, r.name, r.event, r.reason, r.branch, r.sha, r.pr, r.request,
+          r.status, r.conclusion, r.createdAt, r.startedAt, r.completedAt, r.queueS, r.runS, r.runnerS, r.greenKey, r.url, recorded,
+        );
+        nRuns++;
+        for (const j of r.jobs) {
+          upJob.run(
+            r.repo, j.jobId, r.runId, r.attempt, j.name, j.status, j.conclusion, j.runner, j.computer,
+            j.createdAt, j.startedAt, j.completedAt, j.queueS, j.runS, j.cacheHit,
+          );
+          nJobs++;
+          for (const s of j.steps) {
+            upStep.run(r.repo, j.jobId, r.runId, r.attempt, s.stepNum, s.name, s.category, s.conclusion, s.startedAt, s.completedAt, s.runS);
+            nSteps++;
+          }
+        }
+      }
+      return { runs: nRuns, jobs: nJobs, steps: nSteps };
+    });
+  }
+
+  /** w10240: batch-upsert PR metadata in one transaction. */
+  addCiPrs(prs: readonly CiPrRecord[]): number {
+    if (!prs.length) return 0;
+    return this.tx(() => {
+      const up = this.db.prepare(
+        `INSERT INTO ci_prs(repo, pr, title, branch, base, head_sha, merge_sha, request, author, state, created_at, merged_at, closed_at, updated_at, blames)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(repo, pr) DO UPDATE SET
+          title = excluded.title, branch = excluded.branch, base = excluded.base, head_sha = excluded.head_sha,
+          merge_sha = coalesce(excluded.merge_sha, ci_prs.merge_sha), request = coalesce(excluded.request, ci_prs.request),
+          author = excluded.author, state = excluded.state, merged_at = coalesce(excluded.merged_at, ci_prs.merged_at),
+          closed_at = coalesce(excluded.closed_at, ci_prs.closed_at), updated_at = excluded.updated_at,
+          blames = coalesce(excluded.blames, ci_prs.blames)`,
+      );
+      let n = 0;
+      for (const p of prs) {
+        up.run(p.repo, p.pr, p.title, p.branch, p.base, p.headSha, p.mergeSha, p.request, p.author, p.state, p.createdAt, p.mergedAt, p.closedAt, p.updatedAt, p.blames ?? null);
+        n++;
+      }
+      return n;
+    });
   }
 
   meta(k: string): string | undefined {
@@ -824,15 +1103,31 @@ export class TestHistory {
    * worker's runs in the same sandbox on the same branch. Answers the first later pass and how many later runs there were.
    */
   nextOnLine(f: PendingFailure): { pass?: NextPass; later: number } {
+    const q = this.nextOnLineQuery(f);
+    return this.nextOf(this.db.prepare(q.sql).all(...q.args) as Row[]);
+  }
+
+  /**
+   * nextOnLine by `read`: the labeller's, in a reader thread (w10772). Up to 500 of them ran on the portal's loop in one pass,
+   * and one pass held it 7.2 s on 2026-12-23 (6.5 s of it in this query).
+   */
+  async nextOnLineApart(f: PendingFailure, read: ReadRows): Promise<{ pass?: NextPass; later: number }> {
+    const q = this.nextOnLineQuery(f);
+    return this.nextOf(await read(q.sql, ...q.args));
+  }
+
+  private nextOnLineQuery(f: PendingFailure): { sql: string; args: (string | number | null)[] } {
     const local = f.source === 'local';
     const where = local ? "r.source = 'local' AND r.machine IS ? AND r.sandbox IS ? AND r.branch IS ?" : "r.source <> 'local' AND r.source <> 'master-batch' AND r.branch IS ?";
     const args = local ? [f.machine, f.sandbox, f.branch] : [f.branch];
-    const rows = this.db
-      .prepare(
-        `SELECT r.id AS runId, r.source, r.sha, r.base, r.finished, r.changes, x.outcome FROM results x JOIN runs r ON r.id = x.run_id
+    return {
+      sql: `SELECT r.id AS runId, r.source, r.sha, r.base, r.finished, r.changes, x.outcome FROM results x JOIN runs r ON r.id = x.run_id
          WHERE x.test_id = ? AND r.finished > ? AND ${where} AND x.outcome IN ('pass', 'fail') ORDER BY r.finished LIMIT 50`,
-      )
-      .all(f.testId, f.finished, ...args) as Row[];
+      args: [f.testId, f.finished, ...args],
+    };
+  }
+
+  private nextOf(rows: Row[]): { pass?: NextPass; later: number } {
     const pass = rows.find((r) => r.outcome === 'pass');
     return { later: rows.length, ...(pass ? { pass: { runId: Number(pass.runId), source: pass.source as Source, sha: pass.sha as string | null, base: pass.base as string | null, finished: String(pass.finished), changes: pass.changes as string | null } } : {}) };
   }
@@ -870,6 +1165,16 @@ export class TestHistory {
     this.db.prepare('DELETE FROM test_days WHERE day < ?').run(new Date(this.now() - KEEP_DAYS_DAYS * DAY).toISOString().slice(0, 10));
     // A start whose record never came within a week (its file was lost): a running file is sent within STALE_MS of its end.
     this.db.prepare('DELETE FROM run_starts WHERE at < ?').run(new Date(this.now() - 7 * DAY).toISOString());
+    // w10240: keep CI steps bounded to 60 d, jobs to 180 d, runs and PRs to 365 d.
+    const stepsCutoff = new Date(this.now() - KEEP_CI_STEPS_DAYS * DAY).toISOString();
+    const jobsCutoff = new Date(this.now() - KEEP_CI_JOBS_DAYS * DAY).toISOString();
+    const runsCutoff = new Date(this.now() - KEEP_CI_RUNS_DAYS * DAY).toISOString();
+    this.db.prepare('DELETE FROM ci_steps WHERE EXISTS (SELECT 1 FROM ci_runs r WHERE r.repo = ci_steps.repo AND r.run_id = ci_steps.run_id AND r.attempt = ci_steps.attempt AND r.created_at < ?)').run(stepsCutoff);
+    this.db.prepare('DELETE FROM ci_jobs WHERE EXISTS (SELECT 1 FROM ci_runs r WHERE r.repo = ci_jobs.repo AND r.run_id = ci_jobs.run_id AND r.attempt = ci_jobs.attempt AND r.created_at < ?)').run(jobsCutoff);
+    this.db.prepare('DELETE FROM ci_runs WHERE created_at < ?').run(runsCutoff);
+    this.db.prepare('DELETE FROM ci_prs WHERE coalesce(merged_at, closed_at, updated_at) < ?').run(runsCutoff);
+    this.db.prepare('DELETE FROM ci_markers WHERE at < ?').run(runsCutoff);
+    this.db.prepare('DELETE FROM ci_metric_history WHERE day < ?').run(runsCutoff.slice(0, 10));
     return Number(r.changes);
   }
 
@@ -925,9 +1230,35 @@ export class TestHistory {
     return allApart(this.file, sql, args);
   }
 
+  /** One thread and connection for many reads, in turn, where a thread for each (allApart) would cost more than the reads. */
+  reader(timeoutMs = APART_TIMEOUT_MS): { read: ReadRows; close: () => void } {
+    return rowReader(this.file, timeoutMs);
+  }
+
   /** The daily merge-gate tuning's own row (server/gateTuning.ts, w4928): one per day, the newest replacing that day's. */
   saveGateTuning(day: string, at: string, summary: string, json: string) {
     this.db.prepare('INSERT INTO gate_tuning(day, at, summary, json) VALUES(?,?,?,?) ON CONFLICT(day) DO UPDATE SET at = excluded.at, summary = excluded.summary, json = excluded.json').run(day, at, summary, json);
+  }
+
+  /** w10240: record a merged-change marker on the CI metrics trend for before/after checks. */
+  addCiMarker(m: { repo: string; at: string; pr?: number | null; request?: string | null; label: string; by: string }): number {
+    const r = this.db
+      .prepare('INSERT INTO ci_markers(repo, at, pr, request, label, by, created_at) VALUES(?,?,?,?,?,?,?)')
+      .run(m.repo, m.at, m.pr ?? null, m.request ?? null, m.label.slice(0, 200), m.by.slice(0, 80), new Date(this.now()).toISOString());
+    return Number(r.lastInsertRowid);
+  }
+
+  /** w10240: record daily snapshots of active CI metrics (retired metrics stop being written here while history stays readable). */
+  recordCiMetricHistory(day: string, repo: string, entries: readonly { metricId: string; value: number; sampleN: number }[]) {
+    if (!entries.length) return;
+    this.tx(() => {
+      const recorded = new Date(this.now()).toISOString();
+      const up = this.db.prepare(
+        `INSERT INTO ci_metric_history(day, repo, metric_id, value, sample_n, recorded) VALUES(?,?,?,?,?,?)
+         ON CONFLICT(day, repo, metric_id) DO UPDATE SET value = excluded.value, sample_n = excluded.sample_n, recorded = excluded.recorded`,
+      );
+      for (const e of entries) up.run(day, repo, e.metricId, e.value, e.sampleN, recorded);
+    });
   }
 }
 
@@ -988,7 +1319,20 @@ async function labelWhenIdle(h: TestHistory, ...a: Parameters<TestHistory['label
   return h.label(...a);
 }
 
+/** The labeller's reader thread lives through a pass's GitHub compares too, so its limit is longer than one query's. */
+const LABEL_READER_MS = 30 * 60_000;
+
 export async function labelFailures(h: TestHistory, prDiff: PrDiff, now = Date.now(), limit = 500): Promise<number> {
+  // w10772: every line read of the pass in one thread, started by the first failure that needs it.
+  let reader: ReturnType<TestHistory['reader']> | undefined;
+  try {
+    return await labelPending(h, prDiff, now, limit, (sql, ...args) => (reader ??= h.reader(LABEL_READER_MS)).read(sql, ...args));
+  } finally {
+    reader?.close();
+  }
+}
+
+async function labelPending(h: TestHistory, prDiff: PrDiff, now: number, limit: number, read: ReadRows): Promise<number> {
   let n = 0;
   const breathe = breather(h);
   for (const f of await h.pendingApart(limit)) {
@@ -1005,7 +1349,7 @@ export async function labelFailures(h: TestHistory, prDiff: PrDiff, now = Date.n
       if (ageDays(f.finished, now) > 1) n += +(await labelWhenIdle(h, f.id, 'unknown', 'master batch: named in none of its verdict lists', 'auto'));
       continue;
     }
-    const next = h.nextOnLine(f);
+    const next = await h.nextOnLineApart(f, read);
     if (!next.pass) {
       if (old) n += +(await labelWhenIdle(h, f.id, 'unknown', next.later ? `never passed again on its ${f.source === 'local' ? 'sandbox' : 'branch'} within ${DECIDE_WITHIN_DAYS} days` : `never ran again on its ${f.source === 'local' ? 'sandbox' : 'branch'} within ${DECIDE_WITHIN_DAYS} days`, 'auto'));
       continue;
@@ -1122,7 +1466,11 @@ export async function labelStreaks(h: TestHistory, prDiff: PrDiff): Promise<numb
 
 // ---------------------------------------------------------------- the queries
 
-export const QUERIES = ['summary', 'slowest', 'false_positives', 'detections', 'never_caught', 'failures', 'test', 'local_runs', 'gate_tuning', 'sql', 'set_label', 'relabel'] as const;
+export const QUERIES = [
+  'summary', 'slowest', 'false_positives', 'detections', 'never_caught', 'failures', 'test', 'local_runs', 'gate_tuning',
+  'ci_scoreboard', 'ci_breaks', 'ci_markers', 'ci_mark',
+  'sql', 'set_label', 'relabel',
+] as const;
 export type QueryName = (typeof QUERIES)[number];
 
 export interface QueryArgs {
@@ -1155,6 +1503,12 @@ export interface QueryArgs {
   dryRun?: boolean;
   /** relabel: undo this batch (its id as the log shows it) instead of running one. */
   batch?: string;
+  /** w10240 ci_scoreboard / ci_mark: compare before/after a date ("YYYY-MM-DD" or ISO) or mark a date on the trend. */
+  compareDate?: string;
+  /** w10240 ci_scoreboard / ci_mark: compare before/after a PR number or mark a PR on the trend. */
+  comparePr?: number;
+  /** w10240 ci_scoreboard: include retired metrics' retained history. */
+  includeRetired?: boolean;
 }
 
 const esc = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
@@ -1400,12 +1754,221 @@ export function allApart(file: string, sql: string, args: readonly (string | num
   });
 }
 
+const READER_WORKER = `
+const { parentPort, workerData } = require('node:worker_threads');
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(workerData.file, { readOnly: true });
+db.exec('PRAGMA busy_timeout = 5000');
+parentPort.on('message', ({ id, sql, args }) => {
+  try {
+    parentPort.postMessage({ id, rows: db.prepare(sql).all(...args) });
+  } catch (e) {
+    parentPort.postMessage({ id, error: String(e && e.message || e) });
+  }
+});`;
+
+/** Like allApart, with one thread and connection for every read until `close`. `timeoutMs` is the limit for all of them together. */
+export function rowReader(file: string, timeoutMs = APART_TIMEOUT_MS): { read: ReadRows; close: () => void } {
+  const w = new Worker(READER_WORKER, { eval: true, workerData: { file } });
+  const asked = new Map<number, { resolve: (rows: Row[]) => void; reject: (e: Error) => void }>();
+  let nextId = 1;
+  let ended: Error | undefined;
+  const end = (why: Error) => {
+    if (ended) return;
+    ended = why;
+    clearTimeout(timer);
+    void w.terminate();
+    for (const a of asked.values()) a.reject(why);
+    asked.clear();
+  };
+  const timer = setTimeout(() => end(new Error(`queries stopped after ${timeoutMs / 1000} s`)), timeoutMs);
+  w.on('message', (m: { id: number; rows?: Row[]; error?: string }) => {
+    const a = asked.get(m.id);
+    asked.delete(m.id);
+    if (m.error) a?.reject(new Error(`sql: ${m.error}`));
+    else a?.resolve(m.rows ?? []);
+  });
+  w.on('error', (e) => end(e instanceof Error ? e : new Error(String(e))));
+  w.on('exit', (code) => end(new Error(`the reader thread stopped (exit ${code})`)));
+  return {
+    read: (sql, ...args) =>
+      new Promise((resolve, reject) => {
+        if (ended) return reject(ended);
+        const id = nextId++;
+        asked.set(id, { resolve, reject });
+        w.postMessage({ id, sql, args });
+      }),
+    close: () => end(new Error('the reader is closed')),
+  };
+}
+
+/** w10234: extract a repo-relative source file path (crates/... or Assets/...) from a test failure message. */
+export function extractRepoFileFromFailure(message: string | null | undefined): string | undefined {
+  if (!message) return undefined;
+  const m = /(?:^|[\s"'(/\\])((?:crates\/[A-Za-z0-9_-]+\/(?:src|tests)\/[^\s:)"']+?\.rs|Assets\/[^\s:)"']+?\.cs))(?:[:\s)"']|$)/.exec(message.replace(/\\/g, '/'));
+  return m?.[1];
+}
+
+/**
+ * w10234: recent PR gate test failures in `repo` since `sinceIso` (ISO), read off-loop via allApart.
+ * Includes failures from runs that passed via inherited.py on ffu so TrunkWatch sees broken-main tests immediately.
+ * The newest 500, oldest first; a killed test program's failure is given under each test it was running (testsOfFailure).
+ */
+export async function recentPrGateTestFailures(h: TestHistory, repo: string, sinceIso: string): Promise<TestFailure[]> {
+  const rows = await allApart(
+    h.file,
+    `SELECT r.id AS run_id, r.ci_run, r.pr, r.branch, r.sha, r.base, r.started, r.finished, t.name AS test_name, f.message
+       FROM failures f
+       JOIN runs r ON f.run_id = r.id
+       JOIN tests t ON f.test_id = t.id
+      WHERE r.repo = ? AND r.source = 'pr-gate' AND r.finished >= ? AND COALESCE(r.branch, '') != ''
+      ORDER BY r.finished DESC
+      LIMIT 500`,
+    [repo, sinceIso],
+  );
+  return rows.reverse().flatMap((row) => {
+    const msg = String(row.message ?? '');
+    const file = extractRepoFileFromFailure(msg);
+    const pr = typeof row.pr === 'number' && row.pr > 0 ? row.pr : undefined;
+    const base = typeof row.base === 'string' && row.base ? row.base : undefined;
+    const head = typeof row.sha === 'string' && row.sha ? row.sha : undefined;
+    const started = typeof row.started === 'string' && row.started ? row.started : undefined;
+    return testsOfFailure(String(row.test_name ?? ''), msg).map((test) => ({
+      run: Number(row.ci_run || row.run_id),
+      branch: String(row.branch ?? ''),
+      ...(pr ? { pr } : {}),
+      at: String(row.finished ?? sinceIso),
+      ...(started ? { started } : {}),
+      test,
+      ...(file ? { file } : {}),
+      error: msg.slice(0, 300),
+      ...(base ? { base } : {}),
+      ...(head ? { head } : {}),
+    }));
+  });
+}
+
+/**
+ * w10234: recent passing runs of `test` in `repo` since `sinceIso` (master-batch and pr-gate), read off-loop via allApart.
+ * Used by TrunkWatch to avoid false holds when main already passes the test and to clear holds once main passes it.
+ */
+export async function recentTestPasses(h: TestHistory, repo: string, test: string, sinceIso: string): Promise<TestPass[]> {
+  const rows = await allApart(
+    h.file,
+    `SELECT r.id AS run_id, r.source, r.ci_run, r.pr, r.branch, r.sha, r.base, r.started, r.finished, t.name AS test_name
+       FROM results res
+       JOIN runs r ON res.run_id = r.id
+       JOIN tests t ON res.test_id = t.id
+      WHERE r.repo = ? AND t.name = ? AND res.outcome = 'pass' AND r.source IN ('master-batch', 'pr-gate') AND r.finished >= ?
+      ORDER BY r.finished DESC
+      LIMIT 50`,
+    [repo, test, sinceIso],
+  );
+  return rows.map((row) => {
+    const pr = typeof row.pr === 'number' && row.pr > 0 ? row.pr : undefined;
+    const base = typeof row.base === 'string' && row.base ? row.base : undefined;
+    const head = typeof row.sha === 'string' && row.sha ? row.sha : undefined;
+    const started = typeof row.started === 'string' && row.started ? row.started : undefined;
+    return {
+      run: Number(row.ci_run || row.run_id),
+      source: row.source === 'master-batch' ? 'master-batch' : 'pr-gate',
+      branch: String(row.branch ?? ''),
+      ...(pr ? { pr } : {}),
+      at: String(row.finished ?? sinceIso),
+      ...(started ? { started } : {}),
+      test: String(row.test_name ?? test),
+      ...(base ? { base } : {}),
+      ...(head ? { head } : {}),
+    };
+  });
+}
+
 /** The answer of the test_history tool: a ready-made query or ad-hoc SQL, as text. */
-export async function queryTestHistory(h: TestHistory, a: QueryArgs, now = Date.now(), by?: string): Promise<string> {
+export async function queryTestHistory(
+  h: TestHistory,
+  a: QueryArgs,
+  now = Date.now(),
+  by?: string,
+  spend?: Pick<SpendStore, 'request'>,
+  refreshPr?: (repo: string, pr: number) => Promise<CiPrRecord | undefined>,
+): Promise<string> {
   // A hand write waits for the writer thread's runs, so it never waits on their lock on the portal's loop.
   if (a.query === 'set_label' || a.query === 'relabel') {
     await h.idle();
     return a.query === 'set_label' ? setLabelByHand(h, a, by) : relabelByHand(h, a, now, by);
+  }
+  if (a.query === 'ci_mark') {
+    await h.idle();
+    const repo = repoNamed(a.repo) ?? FFU_REPO;
+    const label = a.reason?.trim();
+    if (!label) throw new Error('ci_mark needs reason: short description of the merged change');
+    let at = a.compareDate ? new Date(a.compareDate.length === 10 ? `${a.compareDate}T00:00:00Z` : a.compareDate).toISOString() : new Date(now).toISOString();
+    let req = a.request ?? null;
+    if (a.comparePr) {
+      const prRow = h.all('SELECT merged_at, request FROM ci_prs WHERE repo = ? AND pr = ?', repo, a.comparePr)[0];
+      let mergedAt = prRow?.merged_at ? String(prRow.merged_at) : null;
+      let prReq = prRow?.request ? String(prRow.request) : null;
+      if (!mergedAt && refreshPr) {
+        const live = await refreshPr(repo, a.comparePr);
+        if (live) {
+          mergedAt = live.mergedAt;
+          prReq = prReq ?? live.request;
+        }
+      }
+      if (mergedAt) at = mergedAt;
+      else if (!a.compareDate) throw new Error(`PR #${a.comparePr} is not merged yet (pass compareDate to mark a specific time)`);
+      if (!req && prReq) req = prReq;
+    }
+    const id = h.addCiMarker({ repo, at, pr: a.comparePr ?? null, request: req, label, by: by ?? 'auto' });
+    return `Marked change #${id} on ${repo} at ${at.slice(0, 16)}Z${a.comparePr ? ` (PR #${a.comparePr})` : ''}: ${label}`;
+  }
+  if (a.query === 'ci_scoreboard') {
+    const repo = repoNamed(a.repo) ?? FFU_REPO;
+    const sb = await buildScoreboard(h, {
+      repo,
+      nowMs: now,
+      trendDays: Math.min(30, Math.max(1, a.days ?? 14)),
+      compareDate: a.compareDate,
+      comparePr: a.comparePr,
+      compareDays: a.days ? Math.min(30, Math.max(1, a.days)) : 3,
+      includeRetired: !!a.includeRetired,
+      spend,
+      refreshPr,
+    });
+    return formatScoreboardText(sb);
+  }
+  if (a.query === 'ci_breaks') {
+    const repo = repoNamed(a.repo) ?? FFU_REPO;
+    const days = Math.min(365, Math.max(1, Math.round(a.days ?? 7)));
+    const untilIso = new Date(now).toISOString();
+    const sinceIso = new Date(now - days * DAY).toISOString();
+    const { breaks } = await deriveMainBreaks(h, repo, sinceIso, untilIso);
+    const limit = Math.min(200, Math.max(1, Math.round(a.limit ?? 30)));
+    const rows: Row[] = breaks
+      .slice(-limit)
+      .reverse()
+      .map((b) => ({
+        started: `${b.startedAt.slice(0, 16)}${b.carriedIn ? ' (before the window)' : ''}`,
+        cause: MAIN_BREAK_CAUSE_LABEL[b.cause],
+        pr: b.pr ? `#${b.pr}` : '',
+        test: b.test ?? '',
+        detect_m: b.breakToDetectMin,
+        fix_m: b.breakToFixMin,
+        red_h: b.redHours,
+        runner_h: b.runnerHours,
+        red_runs: b.redRuns,
+      }));
+    return `Main breaks for ${repo} (last ${days} days, ${breaks.length} distinct breaks):\n${table(rows, '(no main breaks in window)')}`;
+  }
+  if (a.query === 'ci_markers') {
+    const repo = repoNamed(a.repo) ?? FFU_REPO;
+    const limit = Math.min(200, Math.max(1, Math.round(a.limit ?? 30)));
+    const rows = await h.allApart(
+      'SELECT id, at, pr, request, label, by FROM ci_markers WHERE repo = ? ORDER BY at DESC LIMIT ?',
+      repo,
+      limit,
+    );
+    return `CI trend markers for ${repo}:\n${table(rows, '(no markers yet; use query "ci_mark" to mark a merged change)')}`;
   }
   if (a.query === 'sql') {
     if (!a.sql) throw new Error('query "sql" needs sql: one SELECT (tables: docs/test-history.md)');

@@ -58,3 +58,17 @@ export function addMark(marks: HealMark[] | undefined, key: string, now: number)
 
 /** The heal's "warn" line's tail: what turns it on. */
 export const HEAL_WARN_TAIL = 'w7013, warn: daemon.json runnerEnvHeal "enforce" heals it';
+
+/**
+ * The daemon's start-up line for daemon.json runnerListenerHeal (w9597), every OS, so a person sees the switch took
+ * without reading daemon.json; a value that is not off, warn or enforce is named (it counts as warn). Log only: the
+ * listener heal itself still reads daemon.json at every look.
+ */
+export function runnerListenerHealLine(configured: unknown): string {
+  const mode = runnerHealMode(configured);
+  const odd = configured !== undefined && configured !== mode ? ` (daemon.json runnerListenerHeal ${JSON.stringify(configured)} is not off, warn or enforce)` : configured === undefined ? ' (the default: daemon.json has no runnerListenerHeal)' : '';
+  return `runner listener heal: ${mode}${odd} (w9597)`;
+}
+
+/** The listener heal's "warn" line's tail: what turns it on. */
+export const LISTENER_HEAL_WARN_TAIL = 'w9597, warn: daemon.json runnerListenerHeal "enforce" heals it';

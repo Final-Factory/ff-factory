@@ -4,7 +4,7 @@ import { api, ApiError, UnauthorizedError } from '../api';
 import { holdReload } from '../freshness';
 import { takeFocus } from '../keep';
 import type { ImageInput } from '../../../shared/types';
-import { attempt, clearReply, focusEvent, showLatest, startReply, toast, useStore, type ReplyTarget } from '../store';
+import { attempt, clearReply, flushPendingClear, focusEvent, showLatest, startReply, toast, useStore, type ReplyTarget } from '../store';
 import { ATTACH_DEFAULTS, attachProblem, clearPending, restorePending, startUpload, usePendingFiles, type PendingFile } from '../upload';
 import { PendingFileChips } from './PendingFiles';
 import { enterAction } from '../../../shared/keys';
@@ -358,6 +358,8 @@ ${cur}` : t));
     void (async () => {
       try {
         const plain = sentImages.map(({ mediaType, data }) => ({ mediaType, data }));
+        // w9430: a bubble clear still in its undo window reaches the server before this message does.
+        if (session) await flushPendingClear(session.id);
         const res = session
           ? await api.sendMessage(session.id, t, plain, sentFiles.map((f) => f.ref!.id), sentReply?.seq, id, voiced)
           : await target!.send({ text: t, images: plain, reply: sentReply, clientId: id, voiced });

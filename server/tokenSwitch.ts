@@ -160,8 +160,13 @@ export interface PoolTokenView {
 export function orchestratorOut(pools: Iterable<readonly [string, readonly PoolTokenView[]]>, account: string, pool: string): string | undefined {
   const all = [...pools];
   const hit = all.flatMap(([, list]) => list).find((t) => t.key === account);
-  if (!hit || (hit.state !== 'retired' && hit.state !== 'exhausted')) return undefined;
   const mine = all.find(([who]) => who.trim().toLowerCase() === pool.trim().toLowerCase())?.[1] ?? [];
+  if (!hit) {
+    // w10138: token removed or disabled from the vault; move if the pool has a working token.
+    if (!account.startsWith('token:')) return undefined;
+    return mine.some((t) => t.key !== account && t.state !== 'exhausted' && !t.capped) ? 'a vault token that was removed or disabled' : undefined;
+  }
+  if (hit.state !== 'retired' && hit.state !== 'exhausted') return undefined;
   // Off a capped token (w2785) any token not used up and not capped is better, as off a used-up one.
   const leaving = hit.state === 'exhausted' || !!hit.capped;
   const better = (t: PoolTokenView) => t.key !== account && t.state !== 'exhausted' && !t.capped && (leaving || t.state !== 'retired');

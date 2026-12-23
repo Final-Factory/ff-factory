@@ -202,6 +202,11 @@ prepare() {
     log "building ${sha:0:12}: $(namei -l "$BROWSERS"/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell 2>&1 | tr '\n' ';')"
     die "release ${sha:0:12}: fff cannot launch the probe's headless Chromium: ${why:0:400}"
   fi
+  # w10137: verify the release's bundled Claude Code CLI binary runs cleanly as fff before marking the release ready.
+  if ! why=$(claude_check "$dir" 2>&1); then
+    rm -f "$dir.ready"
+    die "release ${sha:0:12}: bundled Claude Code CLI check failed: ${why:0:400}"
+  fi
   # Who built it, root's like .ready: deps_from reuses only node_modules the build account built (w5523).
   printf '%s\n' "$BUILD_AS" >"$dir.builder.new"
   chmod 0644 "$dir.builder.new"
@@ -217,6 +222,15 @@ browser_check() {
   as_fff_in "$1" timeout 90 env PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" node -e '
     require("playwright-core").chromium.launch().then((b) => b.close())
       .catch((e) => { console.error(String(e && e.message).split("\n")[0]); process.exit(1); });'
+}
+
+# claude_check DIR: release DIR's Agent SDK Linux Claude Code binary starts and reports a semver version as fff (w10137).
+claude_check() {
+  local bin ver
+  bin=$(find "$1/node_modules/@anthropic-ai" -maxdepth 2 -type f -name claude 2>/dev/null | head -n 1 || true)
+  [ -n "$bin" ] || { echo "no Linux claude binary under node_modules/@anthropic-ai"; return 1; }
+  ver=$(as_fff_in "$1" timeout 30 env DISABLE_AUTOUPDATER=1 "$bin" --version 2>&1) || { echo "$ver"; return 1; }
+  printf '%s' "$ver" | grep -Eq '[0-9]+\.[0-9]+\.[0-9]+' || { echo "unexpected --version output: $ver"; return 1; }
 }
 
 # Keep current, previous, the prepared one and RELEASES_KEEP_EXTRA more (newest first).

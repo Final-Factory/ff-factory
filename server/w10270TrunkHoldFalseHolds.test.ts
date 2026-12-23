@@ -1,0 +1,364 @@
+// w10270: trunk holds for a broken test, replayed from 2026-12-22/23 with the runs' own times (the test history's rows and
+// GitHub's created_at), look by look every two minutes, through the real TestHistory and a fake GitHub that answers in REST's
+// own shapes. ffu-trunk-3 and ffu-trunk-4 must not hold (or clear within 5 minutes of the fix); the real no_battle_zones
+// break that day must hold. Then the rules one by one, the same for ffu and FinalFactory.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { passEvidence, pickProbe, testNameNeedles, testsOfFailure, trunkHoldClears, TRUNK_QUIET_MS, type TestPass } from './trunkHold.ts';
+import { TrunkWatch } from './trunkWatch.ts';
+import { REPO_CI, type ActionsRun, type RepoCi } from './repoCi.ts';
+import { recentPrGateTestFailures, recentTestPasses, TestHistory } from './testHistory.ts';
+import { setup } from './orchestratorsTestKit.ts';
+import type { CiHold, WorkItem } from '../shared/types.ts';
+
+const ffu = REPO_CI.find((c) => c.repo === 'Final-Factory/ffu')!;
+const ff1 = REPO_CI.find((c) => c.repo === 'Final-Factory/FinalFactory')!;
+const MIN = 60_000;
+const ms = (iso: string) => Date.parse(iso);
+const iso = (t: number) => new Date(t).toISOString();
+
+const NBZ = 'ffu-ui/no_battle_zones::no_player_facing_crate_names_or_reads_a_battle_zone';
+const NBZ_MSG = '/opt/actions-runner/_work/ffu/ffu/crates/ffu-client/src/route.rs:624: .zones()';
+const STANDBY = 'shard::tests::the_standby_of_a_loose_shard_takes_over_the_places_it_took';
+const STANDBY_MSG = `timed out: ${STANDBY} after 240s`;
+
+/** One recorded gate run: when GitHub created it, when it finished, and what the test did in it. */
+interface Rec { run: number; pr?: number; branch: string; created: string; finished: string; ok: boolean; source?: 'pr-gate' | 'master-batch'; name?: string; message?: string; sha?: string }
+/** A pull request as GitHub has it. */
+interface Pr { branch: string; head: string; files?: string[]; patch?: string; merged?: string; sha?: string; title?: string; mergeable?: boolean; draft?: boolean; gate?: 'success' | 'failure' }
+
+/** A repo's day: its test history filled in as runs finish, GitHub as it stood at `now`, and the trunk watch looking at it. */
+function day(t: { after: (fn: () => void | Promise<void>) => void }, c: RepoCi, o: { start: string; test: string; recs: Rec[]; prs?: Record<number, Pr>; blind?: boolean }) {
+  const { store, o: orch } = setup(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w10270-'));
+  const th = new TestHistory({ dataDir: dir });
+  t.after(() => (th.close(), fs.rmSync(dir, { recursive: true, force: true })));
+  let now = ms(o.start);
+  (orch as unknown as { now: () => Date }).now = () => new Date(now);
+  const prs = o.prs ?? {};
+  const recs = [...o.recs];
+  const live: ActionsRun[] = [];
+  const cancelled: number[] = [];
+  const log: string[] = [];
+  const added = new Set<number>();
+  const landed = () => Object.values(prs).filter((p) => p.merged && ms(p.merged) <= now).sort((a, b) => ms(b.merged!) - ms(a.merged!));
+  const files = (p?: Pr) => [{ filename: 'x', patch: p?.patch ?? '' }];
+  const runOfRec = (r: Rec): ActionsRun => ({ id: r.run, path: `.github/workflows/${c.gateWorkflow}`, event: r.source === 'master-batch' ? 'workflow_dispatch' : 'pull_request', status: ms(r.finished) <= now ? 'completed' : 'in_progress', conclusion: ms(r.finished) <= now ? (r.ok ? 'success' : 'failure') : null, head_branch: r.branch, head_sha: r.sha ?? `head${r.run}`, created_at: r.created, pull_requests: r.pr ? [{ number: r.pr }] : [] }) as ActionsRun;
+  const runs = () => [...recs.filter((r) => ms(r.created) <= now).map(runOfRec), ...live];
+  const gh = async (_cmd: string, args: string[]) => {
+    const ok = (v: unknown) => ({ code: 0, stdout: JSON.stringify(v), stderr: '' });
+    const no = { code: 1, stdout: '', stderr: `HTTP 404 ${args.join(' ')}` };
+    const url = args.find((a) => a.startsWith('repos/')) ?? '';
+    let m: RegExpExecArray | null;
+    if (args[0] === 'pr') {
+      const p = prs[Number(args[2])];
+      return ok({ files: (p?.files ?? ['README.md']).map((f) => ({ path: f })), labels: [], title: p?.title ?? 'unrelated', headRefOid: p?.head ?? 'h', headRefName: p?.branch ?? 'b' });
+    }
+    if ((m = /\/actions\/runs\/(\d+)\/cancel$/.exec(url))) {
+      cancelled.push(Number(m[1]));
+      return ok({});
+    }
+    if ((m = /\/actions\/runs\/(\d+)\/jobs/.exec(url))) return ok({ jobs: [] });
+    if ((m = /\/actions\/runs\/(\d+)$/.exec(url))) {
+      const r = runs().find((x) => x.id === Number(m![1]));
+      return r ? ok(r) : no;
+    }
+    if (/\/actions\/runs\?status=/.test(url)) return ok({ workflow_runs: runs().filter((r) => url.includes(`status=${r.status}`)) });
+    if ((m = /\/actions\/workflows\/([^/]+)\/runs\?(.*)$/.exec(url))) {
+      const q = new URLSearchParams(m[2]);
+      if (m[1] !== c.gateWorkflow || q.get('status') === 'failure') return ok({ workflow_runs: [] });
+      const gates = Object.values(prs).filter((p) => p.gate).map((p, i) => ({ id: 9_000 + i, head_branch: p.branch, head_sha: p.head, status: 'completed', conclusion: p.gate, event: 'pull_request', created_at: o.start }));
+      return ok({ workflow_runs: gates.filter((r) => r.head_branch === q.get('branch')) });
+    }
+    if ((m = /\/pulls\/(\d+)\/files/.exec(url))) return ok(files(prs[Number(m[1])]));
+    if ((m = /\/pulls\/(\d+)$/.exec(url))) {
+      const p = prs[Number(m[1])];
+      if (!p) return no;
+      const merged = !!p.merged && ms(p.merged) <= now;
+      // As GitHub answers: a merged pull request's state is "closed", never "merged".
+      return ok({ state: merged ? 'closed' : 'open', merged, merged_at: merged ? p.merged : null, merge_commit_sha: p.sha ?? null, draft: p.draft ?? false, mergeable: merged ? null : (p.mergeable ?? true), head: { sha: p.head, ref: p.branch } });
+    }
+    if (/\/commits\?.*path=/.test(url)) {
+      const file = new URLSearchParams(url.split('?')[1]).get('path')!;
+      const p = landed().find((x) => x.files?.includes(file));
+      return ok(p ? { sha: p.sha, date: p.merged } : null);
+    }
+    if (/\/commits\?/.test(url)) return ok([...landed().map((p, i, a) => ({ sha: p.sha, parents: [{ sha: a[i + 1]?.sha ?? 'root' }], commit: { committer: { date: p.merged } } })), { sha: 'root', parents: [], commit: { committer: { date: '2026-12-22T00:00:00Z' } } }]);
+    if (url.endsWith(`/commits/${c.trunk}`)) return ok({ sha: landed()[0]?.sha ?? 'root000000' });
+    if ((m = /\/commits\/(\w+)$/.exec(url))) return ok({ files: files(Object.values(prs).find((p) => p.sha === m![1])) });
+    if (/\/compare\//.test(url)) return ok({ status: 'diverged', behind_by: 1, files: [] });
+    return no;
+  };
+  // The history is read again only once a run was added (each read starts a worker thread): the whole of it, cut to `since` here.
+  const kept = new Map<string, Promise<readonly { at: string }[]>>();
+  const read = async <T extends { at: string }>(what: string, since: string, from: () => Promise<T[]>): Promise<T[]> => {
+    const key = `${what} ${added.size}`;
+    if (!kept.has(key)) kept.set(key, from());
+    return ((await kept.get(key)!) as T[]).filter((x) => ms(x.at) >= ms(since));
+  };
+  const ever = '2026-12-01T00:00:00Z';
+  const watch = new TrunkWatch({
+    ledger: orch,
+    gh: () => gh as never,
+    now: () => now,
+    repos: [c],
+    log: (l) => log.push(l),
+    testFailures: (repo, since) => read('fails', since, () => recentPrGateTestFailures(th, repo, ever)),
+    // blind: nothing is known of the passes, so only the other rules can keep or clear a hold.
+    testPasses: (repo, name, since) => (o.blind ? [] : read(name, since, () => recentTestPasses(th, repo, name, ever))),
+  });
+  const holds = () => orch.allCiHolds().map(({ h }) => h).filter((h) => h.kind === 'trunk-red');
+  const holding = () => holds().filter((h) => !h.cleared);
+  /** Looks every two minutes until `end`. */
+  const until = async (end: string) => {
+    for (; now <= ms(end); now += 2 * MIN) {
+      for (const r of recs) {
+        if (added.has(r.run) || ms(r.finished) > now) continue;
+        added.add(r.run);
+        th.addRun(
+          { source: r.source ?? 'pr-gate', key: `gh:${r.run}:a`, repo: c.repo, ciRun: r.run, ...(r.pr ? { pr: r.pr } : {}), branch: r.branch, sha: r.sha ?? `head${r.run}`, started: r.created, finished: r.finished },
+          [{ name: r.ok ? o.test : (r.name ?? o.test), outcome: r.ok ? 'pass' : 'fail', ms: 500, ...(r.ok ? {} : { message: r.message ?? 'broken' }) }],
+        );
+      }
+      await watch.look(c);
+    }
+  };
+  const request = (id: string, more: Partial<WorkItem>) => store.putWork({ id, title: id, brief: '', repo: c.repo, priority: 'normal', keys: [], requestedBy: { userId: 'lothsahn', displayName: 'Lothsahn' }, requesters: [], humanAsked: true, status: 'active', createdAt: iso(now), updatedAt: iso(now), sessionIds: [], overlaps: [], asks: 0, log: [], ...more } as WorkItem);
+  return { store, orch, holds, holding, until, recs, live, cancelled, log, request, now: () => now };
+}
+
+// The recorded runs of no_battle_zones on 2026-12-22 that decide it, by GitHub's created_at and the history's finish.
+const NBZ_RECS: Rec[] = [
+  { run: 51111643264, pr: 3020, branch: 'w10186-minimap-fps', created: '2026-12-22T16:36:42Z', finished: '2026-12-22T17:22:35Z', ok: true },
+  { run: 51116588429, pr: 3018, branch: 'w10142-inserter-station-parent', created: '2026-12-22T16:58:55Z', finished: '2026-12-22T17:09:36Z', ok: true },
+  { run: 51119573174, pr: 3018, branch: 'w10142-inserter-station-parent', created: '2026-12-22T17:12:02Z', finished: '2026-12-22T17:32:21Z', ok: false },
+  { run: 51121805475, pr: 3031, branch: 'feat/w10160-defense-platforms', created: '2026-12-22T17:22:01Z', finished: '2026-12-22T17:46:08Z', ok: false },
+  { run: 51116838144, pr: 3011, branch: 'w10170-supply-call-tech', created: '2026-12-22T17:00:04Z', finished: '2026-12-22T17:47:53Z', ok: false },
+  { run: 51128871194, branch: 'main', created: '2026-12-22T17:54:18Z', finished: '2026-12-22T19:36:52Z', ok: false, source: 'master-batch' },
+  { run: 51150198731, pr: 3045, branch: 'w10226-landing-zones-rename', created: '2026-12-22T19:32:56Z', finished: '2026-12-22T19:41:51Z', ok: true },
+  { run: 51152468778, branch: 'w10226-landing-zones-rename', created: '2026-12-22T19:43:43Z', finished: '2026-12-22T20:29:27Z', ok: true },
+  { run: 51158207386, pr: 3043, branch: 'w10224-ship-park-queue-races', created: '2026-12-22T20:10:47Z', finished: '2026-12-22T20:37:23Z', ok: false },
+  { run: 51159827646, pr: 3054, branch: 'w10210-broken-pipe', created: '2026-12-22T20:18:22Z', finished: '2026-12-22T20:49:06Z', ok: false },
+  { run: 51158686879, pr: 3032, branch: 'feat/w10174-community-credits-links', created: '2026-12-22T20:13:01Z', finished: '2026-12-22T21:00:31Z', ok: false },
+  { run: 51163734198, pr: 3051, branch: 'w10211-guardian-beam-building', created: '2026-12-22T20:36:53Z', finished: '2026-12-22T21:04:52Z', ok: true },
+  { run: 51163897937, pr: 3057, branch: 'w10236-ru-research-requires-overflow', created: '2026-12-22T20:37:41Z', finished: '2026-12-22T21:10:13Z', ok: true },
+  { run: 51166604484, pr: 3050, branch: 'fix/w10227-win-hot-reload', created: '2026-12-22T20:50:46Z', finished: '2026-12-22T21:12:26Z', ok: true },
+].map((r) => ({ ...r, message: NBZ_MSG }) as Rec);
+const FIX_3045: Pr = { branch: 'w10226-landing-zones-rename', head: 'f3045', files: ['crates/ffu-client/src/route.rs'], merged: '2026-12-22T20:30:17Z', sha: 'c634b351ca' };
+
+// ffu-trunk-4's: three hangs over an hour and a half, and passes on the same main between them.
+const HANG = { name: 'ffu-server/ffu_server::(binary)', message: STANDBY_MSG, ok: false };
+const STANDBY_RECS: Rec[] = [
+  { run: 51198983987, pr: 3063, branch: 'w10212-cells-building-los', created: '2026-12-22T23:34:41Z', finished: '2026-12-22T23:56:30Z', ...HANG },
+  { run: 51203203401, pr: 3014, branch: 'w10189-client-autosave', created: '2026-12-22T23:58:48Z', finished: '2026-12-23T00:22:43Z', ...HANG },
+  { run: 51206647715, pr: 3030, branch: 'w10116-defense-turret-inspectors', created: '2026-12-23T00:18:02Z', finished: '2026-12-23T00:51:54Z', ok: true },
+  { run: 51210695747, pr: 3073, branch: 'w10246-guardian-target-drop', created: '2026-12-23T00:41:10Z', finished: '2026-12-23T00:53:44Z', ok: true },
+  { run: 51209813118, branch: 'feat/w10168-achievements', created: '2026-12-23T00:36:04Z', finished: '2026-12-23T00:54:41Z', ok: true },
+  { run: 51212890158, pr: 3030, branch: 'w10116-defense-turret-inspectors', created: '2026-12-23T00:53:54Z', finished: '2026-12-23T01:08:56Z', ok: true },
+  { run: 51212918339, pr: 3068, branch: 'fix/w10232-fleet-death-explosions', created: '2026-12-23T00:54:04Z', finished: '2026-12-23T01:15:49Z', ok: true },
+  { run: 51214011126, pr: 3080, branch: 'w10250-camp-verify', created: '2026-12-23T01:00:41Z', finished: '2026-12-23T01:20:23Z', ok: true },
+  { run: 51213710635, pr: 3067, branch: 'w10243-cancelled-waste', created: '2026-12-23T00:58:54Z', finished: '2026-12-23T01:23:37Z', ok: true },
+  { run: 51215577647, pr: 3078, branch: 'w10251-console-scroll', created: '2026-12-23T01:09:58Z', finished: '2026-12-23T01:34:08Z', ...HANG },
+  { run: 51217055917, pr: 3084, branch: 'lothsahn/w10260-standby-hang', created: '2026-12-23T01:18:32Z', finished: '2026-12-23T01:35:09Z', ok: true },
+  { run: 51215712961, branch: 'w10116-defense-turret-inspectors', created: '2026-12-23T01:10:43Z', finished: '2026-12-23T01:35:27Z', ok: true },
+];
+const STANDBY_TEST = `ffu-server/ffu_server::${STANDBY}`;
+const FIX_3084: Pr = { branch: 'lothsahn/w10260-standby-hang', head: '5c1bccac70', patch: '+| w10260 | the_standby_of_a_loose_shard_takes_over_the_places_it_took no longer hangs |', merged: '2026-12-23T01:38:17Z', sha: '1a01059692' };
+
+test('w10270 replay: the real no_battle_zones break of 2026-12-22 holds until #3045 merges, and ffu-trunk-3 does not hold after it', async (t) => {
+  const d = day(t, ffu, { start: '2026-12-22T17:30:00Z', test: NBZ, recs: NBZ_RECS, prs: { 3045: FIX_3045 } });
+  await d.until('2026-12-22T17:46:30Z');
+  assert.equal(d.holds().length, 0, 'two branches are not enough');
+  await d.until('2026-12-22T17:50:00Z');
+  assert.equal(d.holding().length, 1, 'three branches failed on it and none passed since: it holds');
+  assert.equal(d.holding()[0].trunk?.test, NBZ);
+  // Meanwhile the recorded gates went on failing on it, one at a time: only the ones that decide it are listed above, so the
+  // probe that would have kept it fresh is played here.
+  for (const [i, m] of [18, 38, 58, 78, 98, 118, 138].entries()) d.recs.push({ run: 700 + i, pr: 4000 + i, branch: `probe${i}`, created: iso(ms('2026-12-22T17:52:00Z') + (m - 18) * MIN), finished: iso(ms('2026-12-22T17:52:00Z') + m * MIN), ok: false, message: NBZ_MSG });
+  await d.until('2026-12-22T20:30:00Z');
+  assert.equal(d.holding().length, 1, 'still holding, and the fix passing on its own branch did not clear it');
+  assert.equal(d.holds().length, 1, 'one hold all along');
+  await d.until('2026-12-22T20:35:17Z');
+  assert.equal(d.holding().length, 0, 'cleared within 5 minutes of the fix');
+  assert.ok(ms(d.holds()[0].cleared!.at) - ms(FIX_3045.merged!) <= 5 * MIN);
+  // 21:00:31Z: the third branch that failed on the old main finishes. ffu-trunk-3 held here at 21:28Z.
+  await d.until('2026-12-22T21:40:00Z');
+  assert.equal(d.holds().length, 1, 'ffu-trunk-3 is not set');
+});
+
+test('w10270 replay: ffu-trunk-3 on its own (the portal restarted, no earlier hold) does not hold', async (t) => {
+  const d = day(t, ffu, { start: '2026-12-22T21:00:00Z', test: NBZ, recs: NBZ_RECS.filter((r) => r.created > '2026-12-22T20:00'), prs: { 3045: FIX_3045 } });
+  await d.until('2026-12-22T21:40:00Z');
+  assert.equal(d.holds().length, 0);
+});
+
+test('w10270 replay: ffu-trunk-4, a test that hangs now and then, gets a fix request and never a hold', async (t) => {
+  const d = day(t, ffu, { start: '2026-12-22T23:40:00Z', test: STANDBY_TEST, recs: STANDBY_RECS, prs: { 3084: FIX_3084 } });
+  await d.until('2026-12-23T01:17:00Z');
+  d.request('w9695', { title: 'ffu-server crash safety', brief: 'ffu-server/ffu_server: other work on this crate' });
+  d.request('w10260', { title: `Fix the hang in ${STANDBY}`, prs: [{ repo: ffu.repo, number: 3084, url: '', state: 'open' }] as never });
+  await d.until('2026-12-23T02:15:00Z');
+  assert.equal(d.holds().length, 0);
+  assert.deepEqual(d.cancelled, []);
+  assert.equal(d.store.work.get('w10260')!.priority, 'high', 'the request that names the test is raised');
+  assert.equal(d.store.work.get('w9695')!.priority, 'normal', 'one that only names the crate is not');
+  assert.equal([...d.store.work.values()].length, 2, 'and none is filed beside it');
+});
+
+test('w10270 replay: had ffu-trunk-4 held anyway, it clears within 5 minutes of #3084 merging, linked to no request', async (t) => {
+  const d = day(t, ffu, { start: '2026-12-22T23:40:00Z', test: STANDBY_TEST, recs: STANDBY_RECS, prs: { 3084: FIX_3084 }, blind: true });
+  await d.until('2026-12-23T01:37:00Z');
+  assert.equal(d.holding().length, 1);
+  assert.equal(d.holding()[0].trunk?.test, STANDBY_TEST, 'keyed by the test that hung, not (binary)');
+  await d.until('2026-12-23T01:43:17Z');
+  assert.equal(d.holding().length, 0);
+  assert.match(d.holds()[0].cleared!.why, /merged into main \(1a01059692\)/);
+  await d.until('2026-12-23T02:15:00Z');
+  assert.equal(d.holds().length, 1, 'and it does not come back');
+});
+
+test('w10270 testsOfFailure: a killed program counts under the tests that were running, any other name is itself', () => {
+  const b = 'ffu-server/ffu_server::(binary)';
+  assert.deepEqual(testsOfFailure(b, STANDBY_MSG), [STANDBY_TEST]);
+  assert.deepEqual(testsOfFailure('ffu-lint/tools::(binary)', 'timed out: tools::build_gate after 242s (limit 240s), tools::check_row_docs after 242s'), ['ffu-lint/tools::build_gate', 'ffu-lint/tools::check_row_docs']);
+  assert.deepEqual(testsOfFailure('ffu-x/y::(binary)', 'crashed (in flight: a::one, b::two)'), ['ffu-x/y::a::one', 'ffu-x/y::b::two']);
+  assert.deepEqual(testsOfFailure('ffu-x/y::(binary)', 'crashed (in flight: a::one, b::tw'), ['ffu-x/y::a::one'], 'a name the clipping cut is left out');
+  assert.deepEqual(testsOfFailure(b, 'killed by signal 9'), [], 'names no test: no evidence of one');
+  assert.deepEqual(testsOfFailure('FF.Tests.BeltTests.Moves(1)', 'timed out: x after 3s'), ['FF.Tests.BeltTests.Moves(1)']);
+  assert.equal(testNameNeedles(STANDBY_TEST).modName, '');
+});
+
+test('w10270 passEvidence: ordered by creation, one branch or a fix never enough, the trunk at its tip always', () => {
+  const p = (run: number, branch: string, more: Partial<TestPass> = {}): TestPass => ({ run, branch, source: 'pr-gate', at: '2026-12-23T03:00:00Z', test: 'x', ...more });
+  const runCreated = new Map([[1, '2026-12-23T01:00:00Z'], [2, '2026-12-23T02:00:00Z'], [3, '2026-12-23T02:30:00Z']]);
+  const o = { trunk: 'main', tip: 'abcdef1234', runCreated };
+  assert.equal(passEvidence([p(3, 'a')], o), undefined);
+  assert.equal(passEvidence([p(3, 'a'), p(2, 'a')], o), undefined);
+  assert.equal(passEvidence([p(3, 'a'), p(2, 'b')], o)?.afterMs, ms('2026-12-23T02:00:00Z'));
+  assert.equal(passEvidence([p(3, 'a'), p(2, 'b')], { ...o, isFix: (x) => x.branch === 'a' }), undefined);
+  assert.equal(passEvidence([p(3, 'a'), p(99, 'b')], o), undefined, 'a run whose creation is unknown proves nothing');
+  assert.equal(passEvidence([p(1, 'main', { source: 'master-batch', head: 'abcdef1234' })], o)?.afterMs, Infinity);
+  assert.equal(passEvidence([p(1, 'main', { source: 'master-batch', head: '9999999999' })], o)?.afterMs, ms('2026-12-23T01:00:00Z'));
+});
+
+for (const [c, name, message] of [
+  [ffu, 'ffu-sim/ffu_sim::belts::tests::a_belt_moves_its_items', 'left != right'],
+  [ff1, 'FinalFactory.Tests.BeltTests.MovesItsItemsForward(3)', 'Expected: 1 But was: 2'],
+] as const) {
+  const T = ms('2026-12-20T10:00:00Z');
+  const rec = (run: number, created: number, finished: number, ok: boolean, more: Partial<Rec> = {}): Rec => ({ run, pr: 5000 + run, branch: `b${run}`, created: iso(T + created * MIN), finished: iso(T + finished * MIN), ok, message, ...more });
+  const three = [rec(1, 0, 20, false), rec(2, 2, 22, false), rec(3, 4, 24, false)];
+  const at = (m: number) => iso(T + m * MIN);
+  const word = testNameNeedles(name).shortName;
+  const prRun = (id: number, m: number, status = 'queued'): ActionsRun => ({ id, path: `.github/workflows/${c.gateWorkflow}`, event: 'pull_request', status, head_branch: `q${id}`, head_sha: `s${id}`, created_at: at(m), pull_requests: [{ number: id }] }) as ActionsRun;
+  const on = c.repo.split('/')[1];
+
+  test(`w10270 ${on}: a broken test holds; one run goes through as a probe, its failure makes room for the next, its pass clears`, async (t) => {
+    const d = day(t, c, { start: at(20), test: name, recs: three });
+    d.live.push(prRun(801, 10), prRun(802, 12), prRun(803, 11, 'in_progress'));
+    await d.until(at(25));
+    const [h] = d.holding();
+    assert.equal(h.trunk?.test, name);
+    assert.equal(h.trunk?.probe?.run, 803, 'the one already running');
+    assert.deepEqual([...new Set(d.cancelled)].sort(), [801, 802]);
+    d.live.length = 0;
+    d.recs.push(rec(803, 11, 30, false, { branch: 'q803' }));
+    d.live.push(prRun(804, 28));
+    await d.until(at(33));
+    assert.equal(d.holding().length, 1, 'the probe failed on it: still broken');
+    assert.equal(d.holding()[0].trunk?.probe?.run, 804, 'the next goes through');
+    d.live.length = 0;
+    d.recs.push(rec(804, 28, 40, true, { branch: 'q804', pr: 804 }));
+    await d.until(at(41));
+    assert.equal(d.holding().length, 0);
+    assert.match(d.holds()[0].cleared!.why, new RegExp(`probe run 804 of #804.*passes the test on ${c.trunk}`));
+    await d.until(at(80));
+    assert.equal(d.holds().length, 1, 'the old failures do not hold again');
+  });
+
+  test(`w10270 ${on}: a probe that turns out to be the fix does not clear a hold on a trunk still broken`, async (t) => {
+    const d = day(t, c, { start: at(20), test: name, recs: three, prs: { 805: { branch: 'q805', head: 'head805', patch: `+  ${word}` , gate: 'failure' } } });
+    d.live.push(prRun(805, 10));
+    await d.until(at(25));
+    assert.equal(d.holding()[0].trunk?.probe?.run, 805);
+    d.live.length = 0;
+    d.recs.push(rec(805, 10, 30, true, { branch: 'q805', pr: 805 }));
+    await d.until(at(33));
+    assert.equal(d.holding().length, 1);
+    assert.equal(d.holding()[0].trunk?.probe, undefined, 'its place is free again');
+  });
+
+  test(`w10270 ${on}: with no new failure a hold lapses after ${TRUNK_QUIET_MS / MIN} minutes`, async (t) => {
+    const d = day(t, c, { start: at(20), test: name, recs: three });
+    await d.until(at(25));
+    const set = ms(d.holding()[0].at);
+    await d.until(iso(set + TRUNK_QUIET_MS - 1));
+    assert.equal(d.holding().length, 1);
+    await d.until(iso(set + TRUNK_QUIET_MS + 2 * MIN));
+    assert.match(d.holds()[0].cleared?.why ?? '', /lapsed: no run has failed on it for 4\d min/);
+    await d.until(at(140));
+    assert.equal(d.holds().length, 1);
+  });
+
+  test(`w10270 ${on}: a merged fix clears a hold by its request, or by its diff alone`, async (t) => {
+    for (const linked of [true, false]) {
+      const d = day(t, c, { start: at(20), test: name, recs: three, prs: { 806: { branch: 'fix', head: 'h806', ...(linked ? {} : { patch: `-  fn ${word}` }), merged: at(30), sha: 'feed806000' } } });
+      if (linked) d.request('w1', { title: `Fix ${name}`, prs: [{ repo: c.repo, number: 806, url: '', state: 'open' }] as never });
+      await d.until(at(29));
+      assert.equal(d.holding().length, 1);
+      if (linked) assert.equal(d.holding()[0].trunk?.fixRequest, 'w1');
+      await d.until(at(35));
+      assert.equal(d.holding().length, 0);
+      assert.match(d.holds()[0].cleared!.why, linked ? /#806 merged into/ : /merged into \w+ \(feed806000\)/);
+    }
+  });
+
+  test(`w10270 ${on}: no hold while a green fix can merge; a red, draft or conflicting one does not stop it`, async (t) => {
+    for (const [over, holds] of [[{}, 0], [{ gate: 'failure' }, 1], [{ draft: true }, 1], [{ mergeable: false }, 1]] as const) {
+      const d = day(t, c, { start: at(20), test: name, recs: [...three, rec(807, 6, 23, true, { branch: 'fix', pr: 807, sha: 'h807' })], prs: { 807: { branch: 'fix', head: 'h807', patch: `+  ${word}`, gate: 'success', ...over } as Pr } });
+      await d.until(at(33));
+      assert.equal(d.holds().length, holds, JSON.stringify(over));
+      if (!holds) assert.equal(d.log.filter((l) => /its fix #807 is green and can merge/.test(l)).length, 1, 'said once');
+    }
+  });
+
+  test(`w10270 ${on}: a test that fails now and then files one high fix request and holds nothing`, async (t) => {
+    const recs = [rec(1, 0, 20, false), rec(2, 10, 30, false), rec(11, 12, 31, true), rec(12, 14, 32, true), rec(3, 16, 36, false)];
+    const d = day(t, c, { start: at(20), test: name, recs });
+    d.live.push(prRun(808, 20));
+    await d.until(at(60));
+    assert.equal(d.holds().length, 0);
+    assert.deepEqual(d.cancelled, []);
+    const filed = [...d.store.work.values()];
+    assert.equal(filed.length, 1);
+    assert.equal(filed[0].priority, 'high');
+    assert.equal(filed[0].repo, c.repo);
+    assert.ok(filed[0].title.includes('intermittent'));
+    // Broken for good afterwards: three branches fail it with no pass since.
+    for (const i of [21, 22, 23]) d.recs.push(rec(i, 40 + i, 60 + i, false));
+    await d.until(at(86));
+    assert.equal(d.holding().length, 1, 'a real break of the same test still holds');
+  });
+
+  test(`w10270 ${on}: a mass merge is left alone: no trunk hold beside it, no probe, every PR run cancelled`, async (t) => {
+    const d = day(t, c, { start: at(26), test: name, recs: three });
+    const mass: CiHold = { id: 'mass-1', repo: c.repo, prs: [], by: 'lothsahn', why: 'batch', at: at(19), kind: 'mass-merge', phase: 'merging' };
+    d.orch.putRepoCiHold(mass);
+    d.live.push(prRun(809, 20), prRun(810, 21));
+    await d.until(at(34));
+    assert.equal(d.holds().length, 0);
+    assert.deepEqual([...new Set(d.cancelled)].sort(), [809, 810]);
+  });
+}
+
+test('w10270 pickProbe and the clearing of a build break by its probe', () => {
+  const b = { key: 'k', file: 'f', error: 'e', bases: [], runs: [], branches: [], since: '2026-12-20T10:00:00Z', latestFailAt: '2026-12-20T10:10:00Z' };
+  const r = (id: number, created_at: string, status = 'queued') => ({ id, created_at, status }) as ActionsRun;
+  assert.equal(pickProbe(b, [r(1, '2026-12-20T10:05:00Z', 'in_progress')]), undefined, 'older than the newest failure: says nothing new');
+  assert.equal(pickProbe(b, [r(2, '2026-12-20T10:12:00Z'), r(3, '2026-12-20T10:15:00Z')])?.id, 3);
+  const h = { id: 'x', repo: ffu.repo, prs: [], by: 'FF Factory', why: '', at: '2026-12-20T10:11:00Z', kind: 'trunk-red', trunk: b } as CiHold;
+  assert.match(trunkHoldClears(h, { now: ms('2026-12-20T10:30:00Z'), probePassed: { run: 3 } })!, /probe run 3, .*builds on main/);
+});

@@ -1,0 +1,1 @@
+- Decision cards (`ask_person`, `waiting_on_person`, `decide_work ask`): enforce plain, short wording (max 180-char question, max 200-char answer consequence) and refuse file names, code identifiers, internal jargon, and bare IDs without plain meaning while keeping the `about` context line (w9137).

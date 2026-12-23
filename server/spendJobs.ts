@@ -7,8 +7,8 @@
  * turn is remembered (SpendStore.backfillNone), and every session is followed by a pause, so the loop answers within about a second.
  */
 import type { Store } from './store.ts';
-import type { SpendStore } from './spend.ts';
-import { isCoordinatorRole } from '../shared/spend.ts';
+import { engineReplayDue, mayHoldGemini, type SpendStore } from './spend.ts';
+import { isCoordinatorRole, type SessionSpend } from '../shared/spend.ts';
 
 /** The largest transcript a start-up job reads (on disk; a compressed one by a quarter of it). Bigger ones are a coordinator's, streamed by correctCarried or left as recorded. */
 export const SPEND_JOB_MAX_BYTES = 128 * 1024 * 1024;
@@ -57,7 +57,8 @@ export async function backfillSpend(store: Store, spend: SpendStore, out: Log = 
 /**
  * Two repairs of the record, once per session, in the background (docs/spend.md "Coordination", "Corrections to history"): the turns the
  * old rules got wrong are recorded again by the current ones (w1209), then a coordinator's coordination gets its days from its own
- * transcript (w1160), then the carried running totals come out (w2007, streamed). A copy of the record is kept first.
+ * transcript (w1160), then the carried running totals come out (w2007, streamed), then the Claude running totals counted again after
+ * an agy turn (w9202, streamed). A copy of the record is kept first.
  */
 export async function repairSpend(store: Store, spend: SpendStore, out: Log = consoleLog, maxBytes = SPEND_JOB_MAX_BYTES): Promise<void> {
   spend.backupOnce('pre-w1209');
@@ -118,6 +119,54 @@ export async function repairSpend(store: Store, spend: SpendStore, out: Log = co
     }
     await pause();
   }
+  // w9202: Claude turns after an agy turn billed Claude's whole running total; only a session billed on both engines is read
+  let engineLooked = 0;
+  let engineTurns = 0;
+  let engineUsd = 0;
+  const engineSkipped: string[] = [];
+  const engineCapped: string[] = [];
+  // version 2 (engineV 2) takes out what the turn log billed; a session version 1 read is read again only when it ran agy turns
+  const engineDue = (x: SessionSpend) => x.engineV !== 2 && engineReplayDue(x, x.engineV === 1);
+  if ([...spend.sessions.values()].some(engineDue)) spend.backupOnce('pre-w9202b');
+  for (const s of [...spend.sessions.values()].filter((x) => x.engineV !== 2)) {
+    try {
+      const keep = (line: string) => line.includes('"kind":"result"') || line.includes('"kind":"user"');
+      const due = engineDue(s);
+      const read = due && store.hasTranscript(s.id);
+      const r = await spend.correctEngineSwitch(s.id, read ? store.scanTranscript(s.id, keep) : undefined, store.sessions.get(s.id));
+      if (due) engineLooked++;
+      engineTurns += r.turns;
+      engineUsd += r.removedUsd;
+      if (r.skipped && r.skipped !== 'no transcript') engineSkipped.push(`${s.id.slice(0, 8)}: ${r.skipped}`);
+      if (r.capped) engineCapped.push(`${s.id.slice(0, 8)}: ${r.capped}`);
+    } catch (e) {
+      out.warn(`spend repair (engine switch): ${s.id}: ${(e as Error).message}`);
+    }
+    await pause();
+  }
+  // w9202 / w9226: the agy turns that ran before live per-call tracking (`gemV` 3), from the transcript read in pieces
+  let gemLooked = 0;
+  let gemTurns = 0;
+  for (const s of [...spend.sessions.values()].filter((x) => x.gemV !== 3)) {
+    try {
+      const keep = (line: string) =>
+        line.includes('"kind":"result"') ||
+        line.includes('"kind":"user"') ||
+        line.includes('"kind":"assistant"') ||
+        line.includes('"kind":"thinking"') ||
+        line.includes('"kind":"tool_use"') ||
+        line.includes('"kind":"tool_result"');
+      const read = (mayHoldGemini(s) || !!s.gem) && store.hasTranscript(s.id);
+      const r = await spend.backfillGemini(s.id, read ? store.scanTranscript(s.id, keep) : undefined, store.sessions.get(s.id));
+      if (read) gemLooked++;
+      gemTurns += r.turns;
+    } catch (e) {
+      out.warn(`spend repair (agy turns): ${s.id}: ${(e as Error).message}`);
+    }
+    await pause();
+  }
+  if (gemLooked) out.log(`spend repair (w9226, agy v3): ${gemLooked} session(s) that may have run on Gemini read, ${gemTurns} agy turn(s) rebuilt with per-call counts and resolved sign-ins`);
+  if (engineLooked) out.log(`spend repair (w9202): ${engineLooked} session(s) billed on two engines looked at, $${engineUsd.toFixed(2)} of Claude running totals counted again after agy turns taken out of ${engineTurns} turn(s), as the turn log billed them${engineCapped.length ? `; capped: ${engineCapped.join('; ')}` : ''}${engineSkipped.length ? `; left as recorded: ${engineSkipped.join('; ')}` : ''}`);
   if (carriedLooked) out.log(`spend repair (w2007): ${carriedLooked} session(s) looked at, $${carriedUsd.toFixed(2)} of carried running totals taken out of ${carriedTurns} turn(s)`);
   if (looked || tooBig) out.log(`spend repair: ${looked} session(s) looked at, ${fixed} corrected ($${removed.toFixed(2)} taken out of restart turns, $${moved.toFixed(2)} moved off requests a notice only cited), $${given.toFixed(2)} of coordination given its days${skipped.length ? `; left as recorded: ${skipped.slice(0, 8).join('; ')}${skipped.length > 8 ? `; and ${skipped.length - 8} more` : ''}` : ''}`);
   spend.syncWork();

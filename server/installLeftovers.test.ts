@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { cleanupPass, type StaleContext } from './staleOutput.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { cargoTargetBusy, descendants, installLeftoverSettings, mergePlans, newestWrite, planInstallLeftovers, tarOfPlayer, type ProcLite } from './installLeftovers.ts';
-import { runCleanup, touchedWhy } from './cleanup.ts';
+import { RepoVerdictCache, runCleanup, touchedWhy } from './cleanup.ts';
 
 /**
  * w899: what the daemon's clean-up now takes of the leftovers w876 removed by hand on LothDesktop on 2026-10-10, laid out
@@ -862,4 +862,51 @@ test('w1813: a low pass says which check kept a worker folder\'s rebuildable cac
   // Taken: nothing is said to be kept.
   ageAll(tmp, 2);
   assert.deepEqual(await held({}), []);
+});
+
+test('w9564: cargo-cap saves repoCache and pre-expanded procs guard closedSession', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w9564-cap-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const tmp = path.join(root, 'tmp');
+  const sClosed = path.join(tmp, 'ffa-closed1');
+  const sBusy = path.join(tmp, 'ffa-busy1');
+  const repo = path.join(sClosed, 'my-clone');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(sBusy, { recursive: true });
+  fs.writeFileSync(path.join(sBusy, 'log.txt'), 'hi');
+  // w10397: no detached `git maintenance` after the commit: its maintenance.lock came and went under ageAll's walk (ENOENT in CI)
+  const git = (args: string[]) => execFileSync('git', ['-C', repo, '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', ...args], { stdio: 'ignore' });
+  git(['init']);
+  git(['config', 'user.email', 'dev@finalfactory.com']);
+  git(['config', 'user.name', 'Dev']);
+  git(['remote', 'add', 'origin', 'https://example.invalid/repo.git']);
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'work');
+  git(['add', 'a.txt']);
+  git(['commit', '-m', 'local commit']);
+  ageAll(tmp, 2);
+
+  const cacheFile = path.join(root, 'repo-verdict-cache.json');
+  const repoCache = new RepoVerdictCache(cacheFile);
+  const guard: CleanupGuard = { keep: [], inUse: [], resumable: [], home: path.join(root, 'home') };
+  const procs: ProcLite[] = [{ pid: 99, ppid: 1, cmd: `node ${path.join(sBusy, 'runner.js')}` }];
+
+  const p = await planInstallLeftovers({
+    root,
+    sandboxes: [],
+    tempRoots: [tmp],
+    guard,
+    procs,
+    scope: 'cargo-cap',
+    skipFfuSlots: true,
+    closed: [sClosed, sBusy],
+    repoCache,
+    settings,
+    now: NOW,
+  });
+
+  assert.ok(!p.items.some((i) => i.path === sBusy), 'busy closed session must be kept');
+  assert.ok(p.listed.some((l) => l.path === repo), 'dirty repo in closed session must be listed');
+  assert.ok(fs.existsSync(cacheFile), 'cargo-cap must save repoCache to disk');
+  const saved = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as Record<string, unknown>;
+  assert.ok(Object.keys(saved).some((k) => k.startsWith('unpushed:')), 'saved cache should contain unpushed verdict');
 });

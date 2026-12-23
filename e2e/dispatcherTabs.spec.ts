@@ -4,7 +4,7 @@ import { appState, expect, go, isMobile, settle, signIn, test, uniq, useTool } f
 
 /**
  * The Dispatcher pane's tab row and title (w6907), and what its tabs show when they hold nothing (w8938). The row
- * (Requests, Waiting on input, Intake, Reports, Spend, Conversation) shows all six beside the chat on a 1440 px desktop: a
+ * (Requests, Waiting on input, Intake, Reports, Spend, CI, Conversation) shows all seven beside the chat on a 1440 px desktop: a
  * row that narrow sets its tabs closer and reads "Waiting on input" as "Waiting" (w8938: before, the last tab was cut
  * there). Where the row is still wider than its pane (a phone) it scrolls, fades at the edge that has more and shows an
  * arrow there, so no tab is cut off unseen, and the selected tab stands clear of the fades. The pane's title is drawn
@@ -29,7 +29,7 @@ async function stills(page: Page, name: string) {
   if (head) await page.screenshot({ path: `${folder}/${project}-${name}-header.png`, clip: { x: 0, y: Math.max(0, head.y - 8), width: page.viewportSize()!.width, height: head.height + 16 } });
 }
 
-test('the Dispatcher tab row shows all six tabs beside the chat and shows that it scrolls where it must, and its title matches the other pane titles (w6907, w8938)', async ({ authed: page }) => {
+test('the Dispatcher tab row shows all seven tabs beside the chat and shows that it scrolls where it must, and its title matches the other pane titles (w6907, w8938, w10240)', async ({ authed: page }) => {
   if (process.env.DISPATCHER_STILLS) {
     // The stills show a portal in use: ten open requests put a two-digit count on the first tab, as on the live portal
     // whose row w6216's critic saw cut off at 1440 px.
@@ -83,7 +83,7 @@ test('the Dispatcher tab row shows all six tabs beside the chat and shows that i
           .filter((t) => t.getBoundingClientRect().left < row.left - 1 || t.getBoundingClientRect().right > row.right + 1)
           .map((t) => t.textContent);
       });
-    await expect(tabs.getByRole('tab')).toHaveCount(6);
+    await expect(tabs.getByRole('tab')).toHaveCount(7);
     await expect.poll(cut).toEqual([]);
     await expect(more).toHaveCount(0);
     await expect(earlier).toHaveCount(0);
@@ -194,6 +194,11 @@ test('the Spend tab says so in one line where a section has nothing to show, and
       top: rows ? [{ id: 'w1', title: 'A request that spent', kind: 'fix', usd: 1.5, tokens: tok, coordination: { usd: 0, tokens: tok, by: [] }, estimatedUsd: 0, sessions: 1, closed: false, cats: [] }] : [],
       kinds: rows ? [{ kind: 'fix', usd: 1.5, requests: 1, avg: 1.5, coordination: 0 }] : [],
       where: [],
+      byRole: [],
+      plans: [],
+      byPerson: [],
+      byProject: [],
+      gemini: undefined,
     });
     await route.fulfill({ response: res, json: reply });
   });

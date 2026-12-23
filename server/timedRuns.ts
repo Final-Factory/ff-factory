@@ -77,7 +77,16 @@ export interface TimedRunRecord {
   bumping?: { by: string; at: string };
   /** w4620: the logs of its dropped try are still coming back; their result message is not this run's end. */
   bumpLogs?: string;
+  /** w9066: while it is uploading, the bytes its pieces' uploads hold and since when they last grew (tick: UPLOAD_STALL_MS). */
+  uploadSeen?: { bytes: number; at: string };
 }
+
+/**
+ * w9066: an uploading run whose pieces add no byte for this long has lost its sender (its abort never came: the portal was
+ * unreachable, or the sending computer went down). tr_8f9cfc171f sat "uploading" for hours on 2026-12-12 after beast's
+ * uploads failed with HTTP 502, as the backstop before this was the run's whole bound plus an hour.
+ */
+export const UPLOAD_STALL_MS = 30 * 60_000;
 
 /**
  * w2411: where a message about a run went. Void: to the worker that filed it (the old contract). `to`: that worker, the
@@ -786,7 +795,7 @@ export class TimedRuns {
       rec
         ? `The logs are in your Inbox as timed-${r.id}.tar.gz (attachment ${rec.id}; fetch_attachment gets it again): tar -xzf it into $TMPDIR, then python scripts/bench/probe_table.py "$TMPDIR/${r.id}"/*/round* (probe_ab_win.sh's layout; ab_stop.py reads it too). contention.txt has each leg's start load; run.json the machine and settings. Numbers are from ${r.machine} alone: compare them only with ${r.machine}'s own.`
         : 'No logs came back.',
-      `It ran under ${r.machine}'s exclusive bench ticket${r.rounds ? ` (${r.rounds} rounds, order flipped on even rounds)` : ''}. If you set a wake_me check-in for it, cancel_wake it now.`,
+      `It ran under ${r.machine}'s exclusive bench ticket${r.rounds ? ` (${r.rounds} rounds, order flipped on even rounds)` : ''}. If you set a wake_me check-in for this run alone, cancel_wake it now; keep one that waits on another run still going.`,
       `Every number in it comes from ${r.machine}: compare them only with each other or with other runs on ${r.machine}, never with another computer's (w2048, lothsahn: "Timings can't be compared across machines at all"); your report names ${r.machine}.${r.movedFrom?.length ? ` It moved here from ${r.movedFrom.join('; ')}, so every build, the baseline included, was played again here.` : ''}`,
     ].join('\n');
   }
@@ -902,6 +911,13 @@ export class TimedRuns {
     this.reprioritize();
     for (const r of this.runs.values()) {
       if (r.state === 'done' || r.state === 'failed') continue;
+      if (r.state === 'uploading' && this.uploadStalled(r, now)) {
+        r.error = `its pieces stopped arriving from ${r.from} (nothing for ${UPLOAD_STALL_MS / 60_000} min; its sending failed or its computer went away): call timed_run again to redo it`;
+        this.d.log?.(`timed run ${r.id}: ${r.error}`);
+        delete r.uploads;
+        void this.finish(r, 'failed');
+        continue;
+      }
       const s: TimedSettings | undefined = r.order?.settings;
       const bound = (s ? runBoundMinutes(s, r.order!.variants.length) : 60) + (r.state === 'uploading' ? 60 : 120);
       if (now - Date.parse(r.updatedAt) > bound * 60_000) {
@@ -932,6 +948,24 @@ export class TimedRuns {
       for (const [sha] of old) delete this.pieces[sha];
       this.save();
     }
+  }
+
+  /** w9066: whether uploading run `r`'s pieces have added no byte for UPLOAD_STALL_MS (a finished piece counts whole). */
+  private uploadStalled(r: TimedRunRecord, now: number): boolean {
+    let bytes = 0;
+    for (const [uploadId, sha] of Object.entries(r.uploads ?? {})) {
+      try {
+        bytes += this.d.store.status(uploadId).received;
+      } catch {
+        const have = this.pieces[sha];
+        if (have) bytes += this.d.store.get(have.id)?.size ?? 0;
+      }
+    }
+    if (!r.uploadSeen || bytes !== r.uploadSeen.bytes) {
+      r.uploadSeen = { bytes, at: new Date(now).toISOString() };
+      return false;
+    }
+    return now - Date.parse(r.uploadSeen.at) > UPLOAD_STALL_MS;
   }
 
   /** Whose a run is, in a few words: its requests, else its worker. */

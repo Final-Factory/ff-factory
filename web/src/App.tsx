@@ -20,11 +20,12 @@ import { ProviderPanel } from './components/ProviderPanel';
 import { MaxPanel } from './components/MaxPanel';
 import { MachineSandboxPanel } from './components/MachineSandboxPanel';
 import { LiveView } from './components/LiveView';
-import { OverviewBoard, PortalComputersBoard, PortalWorkersBoard } from './components/Fleet';
-import { usePortalViews } from './ledgerScope';
+import { OverviewBoard } from './components/Fleet';
+import { scopeOf, usePortalViews } from './ledgerScope';
 import { Toasts } from './components/Toasts';
 import { SearchView } from './components/SearchView';
 import { reloadNow, useNewVersion } from './freshness';
+import { altPortalLink } from './altUrl';
 import { BASE } from './base';
 import { getState, PageBaseContext, setDrawer, toast, toastError, useMountedPages, useProject, useStore, wantSession } from './store';
 import { sessionRoute } from './attention';
@@ -91,12 +92,7 @@ function Page() {
   if (auth === 'elsewhere') return <NoAccess />;
   if (auth === 'down' && !app) return <ProjectDown />;
   if (auth === 'unknown' || !app) {
-    return (
-      <div className="splash">
-        <span className="spinner" /> Connecting…
-        <Toasts />
-      </div>
-    );
+    return <ConnectingSplash />;
   }
   return (
     <OnYouProvider app={app}>
@@ -136,19 +132,27 @@ function Shell({ app }: { app: AppState }) {
   const orch = app.sessions.find((s) => s.id === app.orchestratorId);
   const portalViews = usePortalViews();
   const portalOnly = useStore((s) => s.tabsCurrent === 'portal' && BASE === '');
-  const content = renderRoute(route, app, wide, portalViews, () => setNewMachine(true), portalOnly);
+  const inPortal = portalOnly || (portalViews && scopeOf(route) === 'portal');
+  const portalOrch = app.portalOrchestratorId ? app.sessions.find((s) => s.id === app.portalOrchestratorId) : undefined;
+  const activeOrch = inPortal ? (portalOrch ?? orch) : orch;
+  const content = renderRoute(route, app, wide, portalViews, () => setNewMachine(true), portalOnly, inPortal, activeOrch);
 
   return (
-    <div className={`shell${drawer ? ' drawer-open' : ''}${portalOnly ? ' shell-portal-only' : ''}`}>
+    <div className={`shell${drawer ? ' drawer-open' : ''}`}>
       <BrowserTitle brand={brand} />
-      {!portalOnly && (
-        <>
-          <div className="sidebar-wrap">
-            <Sidebar app={app} route={route} onNewSandbox={() => setNewSandbox(true)} onNewStanding={() => setNewStanding(true)} onNewMachine={() => setNewMachine(true)} onNavigate={() => setDrawer(false)} />
-          </div>
-          <div className="scrim" onClick={() => setDrawer(false)} />
-        </>
-      )}
+      <div className="sidebar-wrap">
+        <Sidebar
+          app={app}
+          route={route}
+          portalScope={inPortal}
+          portalOnly={portalOnly}
+          onNewSandbox={() => setNewSandbox(true)}
+          onNewStanding={() => setNewStanding(true)}
+          onNewMachine={() => setNewMachine(true)}
+          onNavigate={() => setDrawer(false)}
+        />
+      </div>
+      <div className="scrim" onClick={() => setDrawer(false)} />
 
       <div className="main-col">
         {/* Global notices sit above the page in the layout flow: they push it down, never cover its header. */}
@@ -156,7 +160,7 @@ function Shell({ app }: { app: AppState }) {
           <ConnectionBanner />
           <HostBanner host={app.host} app={app} />
         </div>
-        <main className={`main main-${content.layout}`}>{content.node ?? <OrchestratorView session={orch} />}</main>
+        <main className={`main main-${content.layout}`}>{content.node ?? <OrchestratorView session={activeOrch} />}</main>
       </div>
 
       {newSandbox && <NewSandboxModal app={app} onClose={() => setNewSandbox(false)} />}
@@ -182,14 +186,20 @@ async function recheckGithub() {
   }
 }
 
-function Bar({ kind, text, children, onDismiss, busy, action }: { kind: 'warn' | 'error'; text: string; children: ReactNode; onDismiss?: () => void; busy?: boolean; action?: { label: string; onClick: () => void } }) {
+function Bar({ kind, text, children, onDismiss, busy, action, link }: { kind: 'warn' | 'error'; text: string; children: ReactNode; onDismiss?: () => void; busy?: boolean; action?: { label: string; onClick: () => void }; link?: { label: string; href: string; title?: string } }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className={`gbar gbar-${kind}${open ? ' open' : ''}`} role="status">
+    <div className={`gbar gbar-${kind}${open ? ' open' : ''}${link ? ' gbar-has-link' : ''}`} role="status">
       {busy && <span className="spinner spinner-sm" />}
       <button type="button" className="gbar-text" title={text} aria-expanded={open} onClick={() => setOpen(!open)}>
         {children}
       </button>
+      {link && (
+        <a href={link.href} target="_blank" rel="noopener noreferrer" className="btn btn-sm gbar-link" title={link.title ?? link.href} data-testid="connection-alt-link">
+          <span>{link.label}</span>
+          <Icon name="external" size={12} />
+        </a>
+      )}
       {action && (
         <button type="button" className="btn btn-sm gbar-x" onClick={action.onClick}>
           {action.label}
@@ -204,31 +214,66 @@ function Bar({ kind, text, children, onDismiss, busy, action }: { kind: 'warn' |
   );
 }
 
+/**
+ * Splash screen before the first state lands (including an offline reload when IndexedDB has no saved copy, w9248):
+ * after a moment, offer the alternate portal address (LAN or Tailscale) if this browser remembers one from login.
+ */
+function ConnectingSplash() {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setSlow(true), 2500);
+    return () => clearTimeout(t);
+  }, []);
+  const alt = slow ? altPortalLink() : undefined;
+  return (
+    <div className="splash">
+      <div className="splash-box">
+        <div className="splash-status">
+          <span className="spinner" /> Connecting…
+        </div>
+        {alt && (
+          <div className="splash-alt" role="status">
+            <p className="splash-alt-hint">Can’t reach this address right now.</p>
+            <a href={alt.url} target="_blank" rel="noopener noreferrer" className="btn btn-primary splash-alt-btn" title={`Open ${alt.url} in a new tab`} data-testid="connection-alt-link">
+              <span>{alt.label}</span>
+              <Icon name="external" size={14} />
+            </a>
+          </div>
+        )}
+      </div>
+      <Toasts />
+    </div>
+  );
+}
+
 /** The live connection dropped: say so (after a moment, so a quick reconnect does not flash). */
 function ConnectionBanner() {
-  const ws = useStore((s) => s.ws);
+  const open = useStore((s) => s.ws === 'open');
   const shell = useStore((s) => s.shell);
+  const appConfig = useStore((s) => s.app?.config);
   const [show, setShow] = useState(false);
   useEffect(() => {
-    if (ws === 'open') {
+    if (open) {
       setShow(false);
       return;
     }
     const t = setTimeout(() => setShow(true), 2500);
     return () => clearTimeout(t);
-  }, [ws]);
+  }, [open]);
   if (!show) return null;
+  const alt = altPortalLink(appConfig);
+  const link = alt ? { label: alt.label, href: alt.url, title: `Open ${alt.url} in a new tab` } : undefined;
   // w6763: a fresh load drawn from the page's saved copy says how old what it shows is until the live state lands.
   if (shell !== null) {
     const at = new Date(shell).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     return (
-      <Bar kind="warn" busy text={`Showing the copy saved at ${at}. Connecting…`}>
+      <Bar kind="warn" busy text={`Showing the copy saved at ${at}. Connecting…${alt ? ` (${alt.url})` : ''}`} link={link}>
         <b>Showing the copy saved at {at}.</b> Connecting…
       </Bar>
     );
   }
   return (
-    <Bar kind="warn" busy text="Connection lost. Reconnecting…">
+    <Bar kind="warn" busy text={`Connection lost. Reconnecting…${alt ? ` (${alt.url})` : ''}`} link={link}>
       <b>Connection lost.</b> Reconnecting…
     </Bar>
   );
@@ -396,23 +441,51 @@ function fmtSince(iso: string): string {
   return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
 }
 
-function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: boolean, onNewMachine: () => void, portalOnly: boolean): { node: ReactNode; layout: string; title: string } {
+function renderRoute(
+  route: Route,
+  app: AppState,
+  wide: boolean,
+  portalViews: boolean,
+  onNewMachine: () => void,
+  portalOnly: boolean,
+  inPortal: boolean,
+  activeOrch: AppState['sessions'][number] | undefined,
+): { node: ReactNode; layout: string; title: string } {
   // An old #/sandbox/<id> link (the portal's own sandboxes, gone in w510): the same name on this host's own daemon.
   if (route.view === 'sandbox') route = { view: 'msandbox', machineId: app.machines.find((m) => m.local)?.id ?? '', sandboxId: route.sandboxId, sessionId: route.sessionId };
-  const orch = app.sessions.find((s) => s.id === app.orchestratorId);
+  const orch = activeOrch ?? app.sessions.find((s) => s.id === app.orchestratorId);
+  const homeRoute: Route = inPortal && !portalOnly ? { view: 'portal-home' } : { view: 'home' };
+  if (route.view === 'portal-home') {
+    if (!portalViews) return { node: <Missing what="page" />, layout: 'single', title: 'Not found' };
+    return home(app, wide, orch);
+  }
   if (route.view === 'chat') {
     // Someone else's own orchestrator, read only; your own is the home page.
     const s = app.sessions.find((x) => x.kind === 'orchestrator' && x.orchestratorRole === 'personal' && !x.portal && x.requestedBy?.userId.toLowerCase() === route.userId.toLowerCase());
     if (!s) return { node: <Missing what="conversation" />, layout: 'single', title: 'Not found' };
-    if (s.id === app.orchestratorId) return home(app, wide);
+    if (s.id === app.orchestratorId) return home(app, wide, orch);
     return { layout: 'single', title: s.title, node: <OrchestratorView key={s.id} session={s} readOnly /> };
   }
-  // w8997 / w8946: the All projects view's Dispatcher, Workers and Computers (shared/ledgerScope.ts), on the hub's page of a portal owner.
-  if ((route.view === 'dispatcher' && (route.portal || portalOnly)) || route.view === 'workers' || route.view === 'computers') {
+  // w8997 / w9008: All projects' Dispatcher, Workers and Computers reuse the standard orchestrator layout (no separate top bar).
+  if ((route.view === 'dispatcher' && (route.portal || portalOnly)) || route.view === 'workers' || route.view === 'computers' || (route.view === 'overview' && (route.portal || portalOnly))) {
     if (!portalViews) return { node: <Missing what="page" />, layout: 'single', title: 'Not found' };
-    if (route.view === 'workers') return { layout: 'single', title: 'Ryding Factory workers', node: <PortalWorkersBoard app={app} /> };
-    if (route.view === 'computers') return { layout: 'single', title: 'Computers', node: <PortalComputersBoard app={app} onNewMachine={onNewMachine} /> };
-    return { layout: 'single', title: 'Ryding Factory dispatcher', node: <DispatcherPanel app={app} tab={route.tab} scope="portal" /> };
+    if (route.view === 'workers') return { layout: 'single', title: 'Overview', node: <OverviewBoard app={app} scope="portal" initialMode="workers" onNewMachine={onNewMachine} /> };
+    if (route.view === 'computers') return { layout: 'single', title: 'Overview', node: <OverviewBoard app={app} scope="portal" initialMode="machines" onNewMachine={onNewMachine} /> };
+    if (route.view === 'overview') return { layout: 'single', title: 'Overview', node: <OverviewBoard app={app} scope="portal" onNewMachine={onNewMachine} /> };
+    const panel = <DispatcherPanel app={app} tab={route.tab} scope="portal" onClose={() => navigate(homeRoute)} />;
+    if (wide) {
+      return {
+        layout: 'split',
+        title: 'Dispatcher',
+        node: (
+          <>
+            <OrchestratorView session={orch} compact />
+            {panel}
+          </>
+        ),
+      };
+    }
+    return { layout: 'single', title: 'Dispatcher', node: panel };
   }
   if (route.view === 'dispatcher') {
     const panel = <DispatcherPanel app={app} tab={route.tab} onClose={() => navigate({ view: 'home' })} />;
@@ -431,8 +504,9 @@ function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: bo
     return { layout: 'single', title: 'Dispatcher', node: panel };
   }
   if (route.view === 'waiting') {
+    if (route.portal && !portalViews) return { node: <Missing what="page" />, layout: 'single', title: 'Not found' };
     // From 1280 px the list is the home page's panel; below, its own page (the header's button and the phone's bell open it).
-    if (wide) return home(app, wide);
+    if (wide) return home(app, wide, orch);
     return { layout: 'single', title: 'Waiting on you', node: <WaitingPanel app={app} page /> };
   }
   if (route.view === 'search') {
@@ -542,8 +616,8 @@ function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: bo
   if (route.view === 'session') {
     const s = app.sessions.find((x) => x.id === route.sessionId);
     if (!s) return { node: <MissingSession id={route.sessionId} />, layout: 'single', title: 'Session' };
-    if (s.id === app.orchestratorId) return home(app, wide);
-    if (s.kind === 'orchestrator') return renderRoute(sessionRoute(s, app), app, wide, portalViews, onNewMachine, portalOnly);
+    if (s.id === app.orchestratorId || s.id === app.portalOrchestratorId) return home(app, wide, s);
+    if (s.kind === 'orchestrator') return renderRoute(sessionRoute(s, app), app, wide, portalViews, onNewMachine, portalOnly, inPortal, activeOrch);
     return {
       layout: 'single',
       title: s.title,
@@ -567,8 +641,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: bo
       ),
     };
   }
-  if (portalOnly && portalViews) return { layout: 'single', title: 'Ryding Factory dispatcher', node: <DispatcherPanel app={app} scope="portal" /> };
-  return home(app, wide);
+  return home(app, wide, orch);
 }
 
 /**
@@ -576,9 +649,9 @@ function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: bo
  * no click. Below that the chat alone: its header's "N waiting on you" button (or the phone's bell) opens the list's page.
  * The chat is the same element as on the other split pages, so it stays mounted when another page takes the panel.
  */
-function home(app: AppState, wide: boolean): { node: ReactNode; layout: string; title: string } {
-  if (!wide) return { node: null, layout: 'single', title: 'Orchestrator' };
-  const orch = app.sessions.find((s) => s.id === app.orchestratorId);
+function home(app: AppState, wide: boolean, orchOverride?: AppState['sessions'][number]): { node: ReactNode; layout: string; title: string } {
+  const orch = orchOverride ?? app.sessions.find((s) => s.id === app.orchestratorId);
+  if (!wide) return { node: <OrchestratorView session={orch} />, layout: 'single', title: 'Orchestrator' };
   return {
     layout: 'split',
     title: 'Orchestrator',

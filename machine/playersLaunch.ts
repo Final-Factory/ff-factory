@@ -28,11 +28,13 @@ const BASICS = ['HOME', 'PATH', 'USER', 'USERPROFILE', 'SystemRoot', 'SYSTEMROOT
  * slotCacheEnv), replaces the daemon's machine-wide one. Without it the player wrote its determinism reports to
  * `<root>/cache/determinism-audit` while the sandbox's audit scripts read `<root>/cache/slots/<sandbox>/determinism-audit`,
  * and every run_*_audit.sh exited 3 with "missing report(s)" (w8288, LothDesktop slot3).
+ *
+ * FF_MUTE is '1' (w9328: agent runs play no sound) unless the caller asked `mute: false` (w9351: its own FF_MUTE=0), then '0'.
  */
 export function brokerPlayerEnv(base: NodeJS.ProcessEnv, l: BrokerLaunch, reads: boolean | undefined, platform: NodeJS.Platform = process.platform, auditDir?: string): Record<string, string> {
   const pick = (names: string[]) => Object.fromEntries(names.filter((n) => typeof base[n] === 'string').map((n) => [n, base[n] as string]));
   const home = playerHomeEnv(base, reads, platform);
-  return fencedEditorEnv(base, pick(BASICS), pick(PLAYER_DISPLAY_ENV), systemTempEnv(base), sandboxGameDataEnv(base, l.sandbox), auditDir ? { FF_DETERMINISM_AUDIT_DIR: auditDir } : undefined, home, playerTempEnv(base, platform), { FF_SESSION_ID: l.session, FF_SANDBOX_ID: l.sandbox, FF_PLAYER_BROKER: '1' }).env;
+  return fencedEditorEnv(base, pick(BASICS), pick(PLAYER_DISPLAY_ENV), systemTempEnv(base), sandboxGameDataEnv(base, l.sandbox), auditDir ? { FF_DETERMINISM_AUDIT_DIR: auditDir } : undefined, home, playerTempEnv(base, platform), { FF_SESSION_ID: l.session, FF_SANDBOX_ID: l.sandbox, FF_PLAYER_BROKER: '1', FF_MUTE: l.mute === false ? '0' : '1' }).env;
 }
 
 export interface BrokerLauncherDeps {
@@ -41,7 +43,8 @@ export interface BrokerLauncherDeps {
   /** The player fence (Linux, macOS), probed once by the caller. */
   playerFence: () => PlayerFence;
   /** Windows: the Low-labelled node copy, or undefined when none can be made. */
-  lowNode?: () => string | undefined;
+  /** w9796: may answer later (the daemon makes the copy off its event loop). */
+  lowNode?: () => string | undefined | Promise<string | undefined>;
   base?: NodeJS.ProcessEnv;
   /** w8295: the sandbox's own determinism audit folder (daemon.ts lockEnvFor), or undefined to keep the daemon's. */
   sandboxAuditDir?: (sandbox: string) => string | undefined;
@@ -69,7 +72,7 @@ export function brokerLauncher(d: BrokerLauncherDeps): (l: BrokerLaunch) => Prom
     preparePlayerHome(playerHomeEnv(base, exeReadsGameDataDir(l.exe), platform));
     preparePlayerTemp(playerTempEnv(base, platform));
     if (platform === 'win32') {
-      const node = d.lowNode?.();
+      const node = await d.lowNode?.();
       if (!node) return { refused: "no Low node copy to start it with; a worker's build is never started at the daemon's Medium integrity" };
       if (d.start) return { pid: await d.start(node, ['-e', FENCED_LAUNCH_SCRIPT, l.exe, l.cwd, JSON.stringify(l.args)], l.cwd, env) };
       const r = await run(node, ['-e', FENCED_LAUNCH_SCRIPT, l.exe, l.cwd, JSON.stringify(l.args)], { timeoutMs: 60_000, env });

@@ -376,10 +376,10 @@ test('w4930: end to end on the real ledger: a done request is reopened with the 
 // ---------------------------------------------------------------- w7754: a named culprit's revert is a pull request
 
 class FakeReverts {
-  asked: { repo: string; pr: number; body: string; by: string }[] = [];
+  asked: { repo: string; pr: number; body: string; by: string; tip?: string }[] = [];
   answer: RevertOpened = { ok: true, number: 1601, url: `https://github.com/${REPO}/pull/1601`, repeat: false };
-  async open(a: { repo: string; pr: number; title?: string; body: string; by: string }): Promise<RevertOpened> {
-    this.asked.push({ repo: a.repo, pr: a.pr, body: a.body, by: a.by });
+  async open(a: { repo: string; pr: number; title?: string; body: string; by: string; tip?: string }): Promise<RevertOpened> {
+    this.asked.push({ repo: a.repo, pr: a.pr, body: a.body, by: a.by, tip: a.tip });
     return this.answer;
   }
   attached: string[] = [];
@@ -434,6 +434,33 @@ test('w7754: a named culprit FF Factory cannot revert goes to the ops people; a 
   gh.logs.set(63, named());
   await make(reverts).tick();
   assert.equal(people.length, 3);
+  assert.deepEqual(told, []);
+});
+
+test('w9204: a culprit named again on a tip from before its merged revert tells nobody; a real repeat break tells the ops people', async (t) => {
+  const { work, told, people, gh, make } = setup(t);
+  work.set('w900', item('w900', { prs: [{ repo: REPO, number: 921, state: 'merged', via: 'line' }] }));
+  const named = () => logOf(verdict({ verdict: 'named', revert: null }));
+  // Stale (ffu culprit runs 49267016920 and 49316025676): the bisected tip is from before the revert merged.
+  gh.list = [run(70)];
+  gh.logs.set(70, named());
+  const reverts = new FakeReverts();
+  reverts.answer = { ok: true, number: 1601, url: '', repeat: true, stale: { merge: 'b'.repeat(40) } };
+  const did = await make(reverts).tick();
+  assert.equal(reverts.asked[0].tip, TIP, 'the verdict\'s tip is passed on');
+  assert.deepEqual([people.length, told.length], [0, 0], did.join('; '));
+  assert.match(did.join('; '), /run 70: PR #921 named again on tip \w{10}, from before its revert PR #1601 merged; already handled, nobody told/);
+  // GitHub unreadable: the run is read again at the next look, nobody told yet.
+  gh.list.push(run(71));
+  gh.logs.set(71, named());
+  reverts.answer = { ok: false, why: 'could not read its revert PR #1601: HTTP 502', later: true };
+  await make(reverts).tick();
+  assert.equal(people.length, 0);
+  // A real repeat break (the revert is in the tip): the ops people hear, as before w9204.
+  reverts.answer = { ok: false, why: "FF Factory already opened (or tried to open) a revert of PR #921 once; a second culprit verdict on it is a person's to read: its revert, PR #1601 (bbbbbbbbbb), is in the bisected tip aaaaaaaaaa, so PR #921 landed again and broke main again" };
+  await make(reverts).tick();
+  assert.equal(people.length, 1, people.map((p) => p.text).join('\n'));
+  assert.match(people[0].text, /A person must look: .*run 71 .*is in the bisected tip/);
   assert.deepEqual(told, []);
 });
 

@@ -1,0 +1,92 @@
+// Evidence about a main-line break read from text (w10304): which pull request a merged fix or revert blames, which tests it
+// names, and the compile error in a failed job's log. Pure functions; server/ciMetricsCollect.ts stores what they find and
+// server/mainBreaks.ts reads it.
+
+/** What a pull request's own words say it repairs, kept as JSON in ci_prs.blames. */
+export interface PrBlames {
+  /** Pull requests it names as the cause, in the order named. */
+  prs: number[];
+  /** Test-like names (snake_case) anywhere in it. */
+  tests: string[];
+  /** Its first lines say it repairs a build that does not compile. */
+  compile: boolean;
+}
+
+/** A cause is stated up front (title, first lines) or under a cause heading; a "since #N" deep in the text is an aside. */
+const LEAD_CHARS = 450;
+const REF = String.raw`(?:[\w.-]+\/)?(?:[\w.-]+ ?)?#(\d{1,6})\b`;
+const CUE_RE = new RegExp(
+  String.raw`\b(?:since|after|reverts?|caused by|broken (?:by|in|since)|broke (?:in|with)|introduced (?:by|in)|regress(?:ed|ion) (?:by|in|from|since)|from merging)[\s*\`"(]*(?:PR |pull request )?${REF}`,
+  'gi',
+);
+/** The text under "### Cause" or "## Root Cause", up to the next heading. */
+const SECTION_RE = /^#{1,6} *(?:root )?cause[^\n]*\n([\s\S]*?)(?=\n#{1,6} |$(?![\s\S]))/gim;
+/** In such a section: the pull request named first thing, and each that a list item begins with (two that clash). */
+const SECTION_FIRST_RE = new RegExp(String.raw`^[^#]{0,80}?${REF}`);
+const SECTION_ITEM_RE = /^\s*(?:[-*]|\d+\.) (?:\*\*)?(?:PR |pull request )?#(\d{1,6})\b/gim;
+const TEST_NAME_RE = /\b[a-z][a-z0-9]*(?:_[a-z0-9]+){2,}\b/g;
+const COMPILE_RE = /\b(?:compil(?:e|es|ed|ing|ation)|E0\d{3}|CS\d{4})\b/i;
+const REVERT_BRANCH_RE = /^revert-(\d{1,6})-/;
+
+export function blamesOf(title: string | null, body: string | null, branch: string | null): PrBlames {
+  const text = `${title ?? ''}\n${body ?? ''}`.replaceAll('\r', '');
+  const prs: number[] = [];
+  const add = (n: string | undefined) => {
+    const v = Number(n);
+    if (v > 0 && !prs.includes(v)) prs.push(v);
+  };
+  add(REVERT_BRANCH_RE.exec(branch ?? '')?.[1]);
+  for (const m of text.slice(0, LEAD_CHARS).matchAll(CUE_RE)) add(m[1]);
+  for (const [, section] of text.matchAll(SECTION_RE)) {
+    add(SECTION_FIRST_RE.exec(section!)?.[1]);
+    for (const m of section!.matchAll(SECTION_ITEM_RE)) add(m[1]);
+  }
+  const tests = [...new Set([...text.matchAll(TEST_NAME_RE)].map((m) => m[0]).filter((t) => t.length >= 12))];
+  return { prs: prs.slice(0, 8), tests: tests.slice(0, 40), compile: COMPILE_RE.test(text.slice(0, LEAD_CHARS)) };
+}
+
+/** ci_prs.blames back from its JSON; empty for null or anything unreadable. */
+export function readBlames(json: unknown): PrBlames {
+  if (typeof json === 'string' && json) {
+    try {
+      const v = JSON.parse(json) as Partial<PrBlames>;
+      return { prs: (v.prs ?? []).map(Number).filter((n) => n > 0), tests: (v.tests ?? []).map(String), compile: !!v.compile };
+    } catch {
+      /* unreadable: no evidence */
+    }
+  }
+  return { prs: [], tests: [], compile: false };
+}
+
+/** GitHub's timestamp in front of a log line, and terminal colours anywhere in it. */
+// eslint-disable-next-line no-control-regex
+const LOG_NOISE_RE = /^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z |\x1b\[[0-9;]*m/g;
+/** A rustc run that ended for the machine's reasons, not the code's. */
+const MACHINE_RE = /linking with|No space left|os error|out of memory|memory allocation|signal: \d/i;
+
+/**
+ * The compile error that failed a job, or null: rustc's "could not compile X due to N previous errors" (a compiler killed by
+ * the machine says no "due to"), or Unity's failed script compilation. Answers the first error's line.
+ */
+export function compileErrorIn(log: string): string | null {
+  const rust = log.includes('could not compile');
+  const unity = /Scripts have compiler errors|compilationhadfailure: True/i.test(log);
+  if (!rust && !unity) return null;
+  let first: string | null = null;
+  for (const raw of log.split('\n')) {
+    if (!raw.includes('error')) continue;
+    const line = raw.replace(LOG_NOISE_RE, '').trim();
+    if (unity) {
+      const cs = /error CS\d{4}: .*/.exec(line);
+      if (cs) return cs[0].slice(0, 200);
+    }
+    if (!rust) continue;
+    if (/^error: could not compile .* due to (?:\d+|one) previous error/.test(line)) {
+      if (first && !MACHINE_RE.test(first)) return first.slice(0, 200);
+      first = null;
+    } else if (!first && /^error(?:\[E\d{4}\])?: /.test(line)) {
+      first = line;
+    }
+  }
+  return null;
+}

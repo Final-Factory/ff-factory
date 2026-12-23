@@ -39,7 +39,12 @@ export function isTrivialReply(text: string): boolean {
  * them (each a decision or news that is theirs; server/work.ts dispatchNotice), a non-owner's note on their work, and the
  * restart notice that picks a person's cut-off turn up again (server/agents.ts).
  */
-const ALWAYS_SHOWS = /^\[(?:heartbeat|from another (?:owner|person))\]|^\[app restarted\] .* while you were working on |^\[dispatch\] w\d+ .*": (?:stalled:|may wait forever:|handed to you\b)/;
+export const ALWAYS_SHOWS = /^\[(?:heartbeat|from another (?:owner|person))\]|^\[app restarted\] .* while you were working on |^\[dispatch\] w\d+ .*": (?:stalled:|may wait forever:|handed to you\b)/;
+
+/** Whether a harness notice always shows in quiet chat (and therefore must always wake its orchestrator, w9224). */
+export function alwaysShowsNotice(text: string): boolean {
+  return ALWAYS_SHOWS.test(text);
+}
 
 /** Whether a harness or person line in the transcript makes its turn one the person must see. */
 function userShows(e: Extract<TranscriptEvent, { kind: 'user' }>): boolean {

@@ -6,7 +6,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { ProviderManager } from './providers.ts';
 import { AttachmentStore } from './attachments.ts';
-import { describeReports, fetchFfboxReport, ffboxReportsArgs } from './ffboxReports.ts';
+import { describeReports, fetchFfboxReport, ffboxReportsArgs, reportsView } from './ffboxReports.ts';
 import { FROM_CONNECTOR_TYPES, PROVIDER_QUERIES, REPORT_LIMITS, mintProviderToken, tokenSha256 } from './providerProtocol.ts';
 import { CATALOG } from './launch.ts';
 import { MockConnector } from '../e2e/mockConnector.ts';
@@ -87,7 +87,8 @@ test('reports: the args are checked here first; ids that are paths are refused',
   // w5678: game ffu reads FFU's reports; ff or nothing sends no game, so an FFBox without the arg still answers.
   assert.deepEqual(ffboxReportsArgs({ game: 'ffu' }), { args: { limit: 20, offset: 0, game: 'ffu' } });
   assert.deepEqual(ffboxReportsArgs({ game: 'ff' }), { args: { limit: 20, offset: 0 } });
-  assert.match((ffboxReportsArgs({ game: 'ff2' }) as { error: string }).error, /game: ff .* or ffu/);
+  assert.deepEqual(ffboxReportsArgs({ game: 'unknown' }), { args: { limit: 20, offset: 0, game: 'unknown' } });
+  assert.match((ffboxReportsArgs({ game: 'ff2' }) as { error: string }).error, /game: ff .*, ffu .* or unknown/);
 });
 
 test('reports: listed live from FFBox, each report with its facts and files, headed as untrusted players\' data', async (t) => {
@@ -194,7 +195,7 @@ test('report: game ffu asks FFBox for an FFU report; ff asks as before (w5678)',
   await fetchFfboxReport(pm, store, { id: RID, game: 'ffu' });
   await fetchFfboxReport(pm, store, { id: RID, file: 'ffu.log', game: 'ff' });
   assert.deepEqual(asked, [{ id: RID, game: 'ffu' }, { id: RID, file: 'ffu.log' }]);
-  await assert.rejects(fetchFfboxReport(pm, store, { id: RID, game: 'ff1' }), /game: ff .* or ffu/);
+  await assert.rejects(fetchFfboxReport(pm, store, { id: RID, game: 'ff1' }), /game: ff .*, ffu .* or unknown/);
   assert.equal(asked.length, 2, 'a bad game asks nothing');
 });
 
@@ -270,4 +271,17 @@ test('w853: a report whose request was declined reads OBSOLETE, and a fixed one 
   });
   assert.match(text, /- 20261008T213823Z-crash-fcd5598639: crash, diagnosed in FFBox conversation 752, OBSOLETE: declined in w720/);
   assert.match(text, /- 20261005T035612Z-crash-6102d405dc: crash, FIXED by w414$/m);
+});
+
+test('reports: with no game named, each game has its own section, and a named one is the only one asked for (w10217)', async () => {
+  const asked: unknown[] = [];
+  const ask = async (args: Record<string, number | string>) => {
+    asked.push(args.game);
+    return { what: 'reports', live: true, ok: true, data: { reports: args.game === 'unknown' ? [{ id: '20261003T120000Z-crash-00000000a1', kind: 'crash', game_problem: 'no game named' }] : [], offset: 0 } };
+  };
+  const both = await reportsView(ask, { kind: 'crash' });
+  assert.match(both, /0 FF1 report\(s\)[\s\S]*0 FFU report\(s\)/);
+  assert.match(await reportsView(ask, { game: 'unknown' }), /1 UNKNOWN GAME report\(s\)[\s\S]*NO KNOWN GAME: no game named/);
+  assert.deepEqual(asked, [undefined, 'ffu', 'unknown']);
+  assert.match(await reportsView(ask, { game: 'ff2' }), /got "ff2"/);
 });

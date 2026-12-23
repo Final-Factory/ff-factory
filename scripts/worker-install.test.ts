@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { readToken, rootEnv, withRootDefaults } from '../machine/daemon.ts';
 import { workerToolCacheEnv } from '../machine/sharedCaches.ts';
@@ -18,7 +19,7 @@ import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, fromOf, tailnetNameOf, withAuthorizedKey, withStrictKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
 import { healKeep } from '../shared/machineStandard.ts';
-import { healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyFfuCacheShare, ffuCacheShareFlag, applySweepModes, sweepModeFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { applyRustBuildJobs, rustBuildJobsFlag, healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyFfuCacheShare, ffuCacheShareFlag, applySweepModes, sweepModeFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -815,6 +816,34 @@ test('w5554: --worker-caps takes off, warn or enforce and refuses anything else,
   assert.equal(fs.existsSync(none), false);
 });
 
+test('w5768: worker update --rust-build-jobs writes n to daemon.json as rustBuildJobs, 0 deletes it; unset carries it', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-rustjobs-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { rustBuildJobs?: number }) => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, 'linux'), l, 'beast', undefined);
+  assert.equal('rustBuildJobs' in written(BEAST_CONFIG, {}), false, 'no key unless asked: the default is unset');
+  assert.equal(written(BEAST_CONFIG, { rustBuildJobs: 12 }).rustBuildJobs, 12);
+  const had = { ...BEAST_CONFIG, rustBuildJobs: 12 };
+  assert.equal(written(had, {}).rustBuildJobs, 12, 'unset carries it');
+  assert.equal(written(had, { rustBuildJobs: 8 }).rustBuildJobs, 8, 'the number replaces it');
+  assert.equal('rustBuildJobs' in written(had, { rustBuildJobs: 0 }), false, '0 deletes the key');
+  assert.deepEqual(written(had, { rustBuildJobs: 0 }).protectedPaths, BEAST_CONFIG.protectedPaths, 'the other settings are carried');
+  const cfg = { a: 1 };
+  assert.equal(applyRustBuildJobs(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyRustBuildJobs({ a: 1, rustBuildJobs: 4 }, 0), { a: 1 });
+  assert.deepEqual(applyRustBuildJobs({ a: 1 }, 0), { a: 1 }, '0 on a config without the key changes nothing');
+});
+
+test('w5768: --rust-build-jobs takes 0 to 256 and refuses anything else, before the update touches anything', async () => {
+  assert.deepEqual(parseArgs(['update', '--root', '/r', '--rust-build-jobs', '12']).opts, { root: '/r', 'rust-build-jobs': '12' });
+  assert.equal(rustBuildJobsFlag(undefined), undefined);
+  for (const [v, n] of [['1', 1], ['12', 12], ['256', 256], ['0', 0]] as const) assert.equal(rustBuildJobsFlag(v), n);
+  for (const bad of ['', '257', '-1', '1.5', 'twelve', '1e1', ' 12', '1000']) assert.throws(() => rustBuildJobsFlag(bad), /--rust-build-jobs is a whole number from 1 to 256, or 0 to clear/, bad);
+  const none = path.join(os.tmpdir(), `ffw-rustjobs-none-${process.pid}`);
+  await assert.rejects(main(['update', '--root', none, '--rust-build-jobs', '999']), /--rust-build-jobs is a whole number from 1 to 256, or 0 to clear, not "999"/);
+  await assert.rejects(main(['update', '--root', none, '--rust-build-jobs']), /--rust-build-jobs is a whole number from 1 to 256/);
+  assert.equal(fs.existsSync(none), false);
+});
+
 test('w5702: worker update --transcript-lock writes on or off to daemon.json as transcriptLock on Linux; unset carries it', () => {
   const root = path.join(os.tmpdir(), `ffw-update-tlock-${process.pid}`);
   const l = layoutOf(root);
@@ -1230,6 +1259,27 @@ test('worker install: play-only stays on the record, so an update clones nothing
   assert.equal(manifestFor(undefined, o, 'beast', 'F:\\ffw', '2026-10-24T00:00:00Z', 'win32').playOnly, undefined);
 });
 
+test('worker install: an update keeps the elevated Dev Drive Defender record (w9852)', () => {
+  const o = { portalUrl: 'https://p', service: 's', maxSandboxes: 1, repoUrl: 'https://github.com/x/y.git' };
+  const rec = { letter: 'F', paths: ['F:\\ffw'], devDrive: true, trusted: true, performanceMode: true, excluded: true, defenderAvailable: true, checkedAt: '2026-12-18T22:57:00Z' };
+  const prev = { ...manifestFor(undefined, o, 'beast', 'F:\\ffw', '2026-10-24T00:00:00Z', 'win32'), devDriveDefender: rec };
+  assert.deepEqual(manifestFor(prev, o, 'beast', 'F:\\ffw', '2026-12-19T04:40:00Z', 'win32').devDriveDefender, rec, 'kept by an update');
+  assert.equal(manifestFor(undefined, o, 'beast', 'F:\\ffw', '2026-10-24T00:00:00Z', 'win32').devDriveDefender, undefined);
+});
+
+test('worker install: an update carries every root.json key it does not decide, and still drops the ones it does (w9963)', () => {
+  const o = { portalUrl: 'https://p', service: 's', maxSandboxes: 2, repoUrl: 'https://github.com/x/y.git' };
+  const base = manifestFor(undefined, { ...o, firewallSuffix: '-t' }, 'lothdesktop', 'V:\\ffw', '2026-10-24T00:00:00Z', 'win32');
+  const prev = { ...base, portalKeyPending: { at: 'x', error: 'y' }, laterRecord: { kept: true } } as typeof base & { laterRecord: unknown };
+  const next = manifestFor(prev, o, 'lothdesktop', 'V:\\ffw', '2026-12-19T13:02:00Z', 'win32') as typeof prev;
+  assert.deepEqual(next.laterRecord, { kept: true }, 'a key the installer does not know survives the rewrite');
+  assert.equal(next.firewallSuffix, undefined, 'an owned key the update leaves out is still dropped');
+  assert.deepEqual(next.portalKeyPending, { at: 'x', error: 'y' });
+  assert.equal(next.slots, 2);
+  assert.equal(next.updatedAt, '2026-12-19T13:02:00Z');
+  assert.equal(next.installId, base.installId);
+});
+
 test('worker install: a portal whose project is no Unity game installs with no Unity editor, and its updates keep that (w57)', () => {
   // Lens Scout's join codes give maxUnity 0; without --no-unity the preflight still asks for at least one editor.
   assert.match(preflightProblems(GOOD, { ...OPTS, maxUnity: 0 }).join('\n'), /--max-unity must be a whole number from 1 to 8 \(got 0\)/);
@@ -1511,9 +1561,9 @@ test('w5616: worker update --slot-claude-home writes slotClaudeHome to daemon.js
 test('w5616: worker update --ffu-slot-lease writes ffuSlotLease to daemon.json on every OS; unset carries it; anything but off or on is refused', () => {
   const root = path.join(os.tmpdir(), `ffw-update-fsl-${process.pid}`);
   const l = layoutOf(root);
-  const written = (config: Record<string, unknown>, f: { ffuSlotLease?: 'off' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  const written = (config: Record<string, unknown>, f: { ffuSlotLease?: 'off' | 'on' | 'start' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
   assert.equal('ffuSlotLease' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: off)');
-  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'on'] as const) assert.equal(written(BEAST_CONFIG, { ffuSlotLease: m }, p).ffuSlotLease, m, `${p} ${m}`);
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'on', 'start'] as const) assert.equal(written(BEAST_CONFIG, { ffuSlotLease: m }, p).ffuSlotLease, m, `${p} ${m}`);
   const had = { ...BEAST_CONFIG, ffuSlotLease: 'on' };
   assert.equal(written(had, {}).ffuSlotLease, 'on', 'unset carries it');
   assert.equal(written(had, { ffuSlotLease: 'off' }).ffuSlotLease, 'off', 'the way back replaces it');
@@ -1521,25 +1571,39 @@ test('w5616: worker update --ffu-slot-lease writes ffuSlotLease to daemon.json o
   assert.equal(applyFfuSlotLease(cfg, undefined), cfg, 'unset: the very config');
   assert.deepEqual(applyFfuSlotLease(cfg, 'on'), { a: 1, ffuSlotLease: 'on' });
   assert.equal(ffuSlotLeaseFlag(undefined), undefined);
-  for (const m of ['off', 'on']) assert.equal(ffuSlotLeaseFlag(m), m);
-  for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuSlotLeaseFlag(bad), /--ffu-slot-lease is off or on/);
+  for (const m of ['off', 'on', 'start']) assert.equal(ffuSlotLeaseFlag(m), m);
+  for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuSlotLeaseFlag(bad), /--ffu-slot-lease is off, on or start/);
 });
 
-test('w8814: worker update --ffu-cache-share writes ffuCacheShare to daemon.json on every OS; unset carries it; anything but off or on is refused', () => {
+test('review w9084 L5: install.sh and install.ps1 take the same --ffu-slot-lease values as worker update', () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const sh = fs.readFileSync(path.join(dir, 'worker', 'install.sh'), 'utf8');
+  const ps = fs.readFileSync(path.join(dir, 'worker', 'install.ps1'), 'utf8');
+  const shSet = /--ffu-slot-lease\) case "\$\{2:-\}" in ([a-z|]+)\)/.exec(sh)?.[1]?.split('|');
+  const psSet = /\[ValidateSet\(([^)]*)\)\]\[string\]\$FfuSlotLease/.exec(ps)?.[1]?.split(',').map((v) => v.trim().replace(/'/g, ''));
+  for (const [name, set] of [['install.sh', shSet], ['install.ps1', psSet]] as const) {
+    assert.ok(set, `${name}: the --ffu-slot-lease check is found`);
+    assert.deepEqual([...set].sort(), ['off', 'on', 'start'], name);
+    for (const m of set) assert.equal(ffuSlotLeaseFlag(m), m, `${name} ${m}: worker update takes it too`);
+  }
+});
+
+test('w8814/w9593: worker update --ffu-cache-share writes ffuCacheShare to daemon.json on every OS; unset carries it; anything but off, cargo or on is refused', () => {
   const root = path.join(os.tmpdir(), `ffw-update-fcs-${process.pid}`);
   const l = layoutOf(root);
-  const written = (config: Record<string, unknown>, f: { ffuCacheShare?: 'off' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  const written = (config: Record<string, unknown>, f: { ffuCacheShare?: 'off' | 'cargo' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
   assert.equal('ffuCacheShare' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: off)');
-  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'on'] as const) assert.equal(written(BEAST_CONFIG, { ffuCacheShare: m }, p).ffuCacheShare, m, `${p} ${m}`);
-  const had = { ...BEAST_CONFIG, ffuCacheShare: 'on' };
-  assert.equal(written(had, {}).ffuCacheShare, 'on', 'unset carries it');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'cargo', 'on'] as const) assert.equal(written(BEAST_CONFIG, { ffuCacheShare: m }, p).ffuCacheShare, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, ffuCacheShare: 'cargo' };
+  assert.equal(written(had, {}).ffuCacheShare, 'cargo', 'unset carries it');
   assert.equal(written(had, { ffuCacheShare: 'off' }).ffuCacheShare, 'off', 'the way back replaces it');
   const cfg = { a: 1 };
   assert.equal(applyFfuCacheShare(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyFfuCacheShare(cfg, 'cargo'), { a: 1, ffuCacheShare: 'cargo' });
   assert.deepEqual(applyFfuCacheShare(cfg, 'on'), { a: 1, ffuCacheShare: 'on' });
   assert.equal(ffuCacheShareFlag(undefined), undefined);
-  for (const m of ['off', 'on']) assert.equal(ffuCacheShareFlag(m), m);
-  for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuCacheShareFlag(bad), /--ffu-cache-share is off or on/);
+  for (const m of ['off', 'cargo', 'on']) assert.equal(ffuCacheShareFlag(m), m);
+  for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuCacheShareFlag(bad), /--ffu-cache-share is off, cargo or on/);
 });
 
 test('w8623: worker update --ffu-take-sweep, --ffu-first-sweep, --dead-slot-cache and --ffu-take-admission write their daemon.json Mode key on every OS; unset carries it; anything but off, warn or on is refused', () => {

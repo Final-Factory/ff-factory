@@ -172,6 +172,19 @@ test('w2218: a run cancelled mid-leg ends its player and gives its ticket back',
   assert.deepEqual(fs.readdirSync(path.join(r.d, 'saves')), []);
 });
 
+test('w10523: a daemon that stops ends its leg\'s player, whose exclusive ticket ends with it, and reports no end: the next daemon starts the run anew', async (t) => {
+  const played: ChildProcess[] = [];
+  const r = await rig(t, { rounds: 2, player: () => (played.push(node('setTimeout(() => {}, 120000)')), played[played.length - 1]) });
+  const o = await r.order('tr_00000000c2');
+  r.runner.enqueue(o);
+  await r.until('the leg started', () => !!played[0]?.pid);
+  r.runner.daemonStops();
+  await r.until('the player ended', () => played[0].exitCode !== null || played[0].signalCode !== null);
+  await new Promise((f) => setTimeout(f, 200));
+  assert.equal(played.length, 1, 'no other leg starts');
+  assert.equal(r.reports.some((x) => x.type === 'timed_run_done'), false);
+});
+
 test('w2218: a person who starts playing mid-turn ends the turn: the ticket goes back while they play, the run goes on after', async (t) => {
   let plays = false;
   let legs = 0;

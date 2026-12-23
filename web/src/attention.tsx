@@ -2,11 +2,15 @@
 // by OnYouProvider in the shell. The orchestrator page's right panel and its "Waiting on you" page show it, the Dispatcher's
 // Waiting on input tab shows it as its "Waiting on you" section, the sidebar's Needs you block lists its first rows, and the
 // phone's bell, the header's "N waiting on you" button and the browser title count it.
-import { createContext, useContext, useMemo, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, type ReactNode } from 'react';
 import type { AppState, SessionInfo } from '../../shared/types';
 import { onYou, type OnYou, type OnYouItem, type WaitingItem } from '../../shared/waiting';
+import { splitMedia } from '../../shared/ask';
+import { cardQuestions } from '../../shared/questionCard';
 import { summarizeToolInput, toolDisplayName } from './components/toolSummary';
-import { openWait } from './store';
+import { isPortalHash } from '../../shared/ledgerScope';
+import { openWait, PageBaseContext, setTabWaiting } from './store';
+import { BASE } from './base';
 import { isOpenWork, navigate, useNow, useWorkLive, type Route } from './util';
 
 export interface AttentionItem {
@@ -26,8 +30,9 @@ export interface AttentionItem {
  * Where a session's conversation is shown: your own orchestrator on the home page, someone else's on theirs, the
  * dispatcher on its page (docs/orchestrators.md).
  */
-export function sessionRoute(s: SessionInfo, app: Pick<AppState, 'orchestratorId'>): Route {
+export function sessionRoute(s: SessionInfo, app: Pick<AppState, 'orchestratorId' | 'portalOrchestratorId'>): Route {
   if (s.id === app.orchestratorId) return { view: 'home' };
+  if (s.id === app.portalOrchestratorId) return { view: 'portal-home' };
   if (s.kind === 'orchestrator' && s.orchestratorRole === 'personal' && !s.portal && s.requestedBy) return { view: 'chat', userId: s.requestedBy.userId };
   if (s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher') return { view: 'dispatcher', tab: 'conversation' };
   if (s.standingId) return { view: 'agent', agentId: s.standingId, tab: 'conversation' };
@@ -42,7 +47,16 @@ export const WIDE_QUERY = '(min-width: 1280px)';
 /** Open the Waiting on you list at this item: the home page's panel when the window is wide, else the list's own page. */
 export function openOnYou(key: string | null) {
   openWait(key);
-  navigate(window.matchMedia(WIDE_QUERY).matches ? { view: 'home' } : { view: 'waiting' });
+  const portal = isPortalHash(location.hash);
+  navigate(
+    window.matchMedia(WIDE_QUERY).matches
+      ? portal
+        ? { view: 'portal-home' }
+        : { view: 'home' }
+      : portal
+        ? { view: 'waiting', portal: true }
+        : { view: 'waiting' },
+  );
 }
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -61,6 +75,8 @@ export function promptFrom(s: SessionInfo | undefined, app: AppState): string {
 function waitLine(i: WaitingItem): string {
   const w = i.w;
   if (i.ask === 'approve') return `Approve or decline ${w.id}`;
+  const cq = cardQuestions(w);
+  if (cq.asks.length) return `Answer ${w.id}: ${clip(splitMedia(cq.asks[0].question).text, 90)}`;
   if (w.question) return `Answer ${w.id}: ${clip(w.question.text, 90)}`;
   if (w.flag) return `Answer ${w.id}: ${clip(w.flag.text, 90)}`;
   if (w.needsYou && !w.needsYou.answered) return `Answer ${w.id}: ${clip(w.needsYou.question, 90)}`;
@@ -129,6 +145,11 @@ function Computed({ app, children }: { app: AppState; children: ReactNode }) {
     });
     return { list, rows: attentionRows(app, list) };
   }, [app, open, work, live]);
+  // w9032: the tab bar's badge for this page's project follows this list as the live state moves (a hidden page's effects
+  // are ended, so only the shown page sets it).
+  const base = useContext(PageBaseContext);
+  const n = value.list.items.length;
+  useEffect(() => setTabWaiting(base ?? BASE, n), [base, n]);
   return <OnYouContext.Provider value={value}>{children}</OnYouContext.Provider>;
 }
 

@@ -473,6 +473,13 @@ export class ReadLog {
   private lines = 0;
   private unflagged = 0;
   private bytes = 0;
+  /** Whether `bytes` is the day file's size yet: it is read on the write chain, after a new day (w9764). */
+  private bytesKnown = false;
+  /**
+   * w9764: the lines are written in order on this chain with fs.promises, never on the event loop: on BEAST's F: Dev Drive one
+   * synchronous append held the daemon's event loop 108.6 s (daemon.log stall profile, 2026-12-18).
+   */
+  private writes: Promise<void> = Promise.resolve();
   /** By `<pid>:<startedAt>`, as the helper names a read's host. */
   private readonly sessions = new Map<string, { session: string; sandbox?: string; seen: number }>();
   private readonly now: () => Date;
@@ -860,11 +867,8 @@ export class ReadLog {
       this.flagged.clear();
       this.lines = 0;
       this.unflagged = 0;
-      try {
-        this.bytes = fs.statSync(this.file(t)).size;
-      } catch {
-        this.bytes = 0;
-      }
+      this.bytes = 0;
+      this.bytesKnown = false;
     }
   }
 
@@ -899,14 +903,34 @@ export class ReadLog {
   }
 
   private append(t: Date, entry: string): void {
-    if (this.bytes >= READ_LOG_MAX_BYTES) return;
-    try {
-      fs.mkdirSync(path.dirname(this.file(t)), { recursive: true });
-      fs.appendFileSync(this.file(t), `${entry}\n`);
-      this.bytes += entry.length + 1;
-    } catch {
-      // a full disk or a locked file: the line is lost, the daemon goes on
-    }
+    const file = this.file(t);
+    this.writes = this.writes.then(async () => {
+      if (!this.bytesKnown) {
+        this.bytesKnown = true;
+        try {
+          this.bytes = (await fs.promises.stat(file)).size;
+        } catch {
+          this.bytes = 0;
+        }
+      }
+      if (this.bytes >= READ_LOG_MAX_BYTES) return;
+      try {
+        // the logs folder only, never the app folder above it: a line still on the chain after the folder was removed
+        // (a test's clean-up) must not make it again
+        await fs.promises.mkdir(path.dirname(file)).catch((e: NodeJS.ErrnoException) => {
+          if (e.code !== 'EEXIST') throw e;
+        });
+        await fs.promises.appendFile(file, `${entry}\n`);
+        this.bytes += entry.length + 1;
+      } catch {
+        // a full disk or a locked file: the line is lost, the daemon goes on
+      }
+    });
+  }
+
+  /** The lines appended so far, written (tests; w9764). */
+  flushed(): Promise<void> {
+    return this.writes;
   }
 
   /** w7351: the reads past the helper's minute cap, counted by folder, go to the file (not to daemon.log: the stat line says how many). */

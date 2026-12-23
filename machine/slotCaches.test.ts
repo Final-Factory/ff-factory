@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
+import { isDeadWatchName } from "../server/fsLink.ts";
 import {
   MARKER,
   QUIET_MS,
@@ -61,6 +62,8 @@ const put = (file: string, text = "x") => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, text);
 };
+/** w10379: the pointer uv writes for an unpacked wheel; an archive none names is garbage and never goes back to the seed. */
+const pointer = (uv: string, id: string) => put(path.join(uv, "wheels-v1", "pypi", id, "1.0-py3-none-any"), `archive-v0/${id}`);
 const copyTree = async (src: string, dst: string) =>
   fs.cpSync(src, dst, { recursive: true });
 const removeTree = async (dir: string) =>
@@ -535,6 +538,7 @@ test("w8448: a held clone still gives its new entries to the seed, and what an e
   await p.caches.tick();
   const dir = slotCacheDir(p.root, "slot1");
   put(path.join(dir, "uv", "archive-v0", "shared", "f"), "from slot1");
+  pointer(path.join(dir, "uv"), "shared");
   put(path.join(dir, ".ff-new-uv", "x"));
   put(path.join(dir, ".ff-old-uv", "x"));
   p.clock.t += REFRESH_MS + QUIET_MS + 1_000;
@@ -650,6 +654,7 @@ test("refresh: the new archive and pointer go back to the seed first; an existin
   await p.caches.tick();
   const clone = path.join(slotCacheDir(p.root, "slot1"), "uv");
   put(path.join(clone, "archive-v0", "newhash", "wheel.bin"), "new wheel");
+  pointer(clone, "newhash");
   put(path.join(clone, "wheels-v1", "new.json"), '{"new":1}');
   put(path.join(clone, "archive-v0", "seed1", "file"), "the slot changed it"); // the seed has seed1: kept as it is
   put(path.join(clone, "wheels-v1", "seedptr.json"), '{"changed":1}');
@@ -658,7 +663,7 @@ test("refresh: the new archive and pointer go back to the seed first; an existin
   p.clock.t += REFRESH_MS + QUIET_MS + 1_000; // the real mtimes are long past the quiet time
   const line = (await p.caches.tick())!;
   assert.match(line, /slot1: made again from the shared seed/);
-  assert.match(line, /2 new entries merged back first/);
+  assert.match(line, /3 new entries merged back first/);
   const seed = seedDir(p.root, "uv");
   assert.equal(
     fs.readFileSync(
@@ -718,6 +723,7 @@ test("refresh: what a slot downloaded reaches the next slot made from the seed",
     path.join(slotCacheDir(p.root, "slot1"), "uv", "archive-v0", "shared", "f"),
     "from slot1",
   );
+  pointer(path.join(slotCacheDir(p.root, "slot1"), "uv"), "shared");
   p.clock.t += REFRESH_MS + QUIET_MS + 1_000;
   await p.caches.tick();
   p.sandboxes.push({ id: "slot2", idle: true });
@@ -747,9 +753,13 @@ test("refresh: an entry touched within the quiet time is left in the clone, one 
   put(path.join(clone, "archive-v0", "settled", "f"), "done");
   const long = new Date(Date.now() - 3600_000);
   fs.utimesSync(path.join(clone, "archive-v0", "settled"), long, long);
+  for (const id of ["fresh", "settled"]) {
+    pointer(clone, id);
+    fs.utimesSync(path.join(clone, "wheels-v1", "pypi", id, "1.0-py3-none-any"), long, long);
+  }
   p.clock.t = Date.now();
   const line = (await p.caches.tick())!;
-  assert.match(line, /1 new entry merged back first/);
+  assert.match(line, /2 new entries merged back first/);
   const seed = seedDir(p.root, "uv", "archive-v0");
   assert.ok(fs.existsSync(path.join(seed, "settled", "f")));
   assert.ok(!fs.existsSync(path.join(seed, "fresh")));
@@ -1520,6 +1530,7 @@ test("ensure (w6393): a cold cache a worker filled before any clone is merged ba
   const p = pool(t, []);
   const dir = slotCacheDir(p.root, "agent5");
   put(path.join(dir, "uv", "archive-v0", "cold1", "file"), "cold");
+  pointer(path.join(dir, "uv"), "cold1");
   p.clock.t += 10 * 60_000; // past the quiet time, so the worker's entry goes back to the seed
   const line = await p.caches.ensure("agent5");
   assert.match(line!, /agent5: made again from the shared seed/);
@@ -1758,4 +1769,68 @@ test("review w8278 1, 2: eachUvClone lets a waiting ensure in between clones, an
   await ensured;
   assert.equal(arounds, 3);
   assert.ok(order.indexOf("ensure") < order.indexOf("agent3"), `ensure got the lane before the sweep ended: ${order.join(", ")}`);
+});
+
+test("w9694: isDeadWatchName matches Windows \\\\?\\ deleted-directory sentinel only", () => {
+  assert.equal(isDeadWatchName("\\\\?\\F:\\ffw\\tools\\gh"), true);
+  assert.equal(isDeadWatchName("gh"), false);
+  assert.equal(isDeadWatchName("sub\\file.txt"), false);
+  assert.equal(isDeadWatchName(""), false);
+  assert.equal(isDeadWatchName(null), false);
+  assert.equal(isDeadWatchName(undefined), false);
+});
+
+test("w9694: watchShared closes a watched subdir when it is renamed and deleted without spinning or logging \\\\?\\ paths", async (t) => {
+  const folder = path.join(tmp(t), "tools");
+  const sub = path.join(folder, "gh");
+  const old = path.join(folder, "gh.old-1");
+  fs.mkdirSync(sub, { recursive: true });
+  await wait(300);
+  const lines: string[] = [];
+  let ownsCalls = 0;
+  const stop = watchShared([folder], (l) => lines.push(l), {
+    daemonOwns: () => {
+      ownsCalls++;
+      return false;
+    },
+  });
+  t.after(stop);
+  fs.renameSync(sub, old);
+  fs.rmSync(old, { recursive: true, force: true });
+  await wait(400);
+  assert.equal(
+    lines.some((l) => l.includes("\\?\\")),
+    false,
+    `must not log dead-watcher \\\\?\\ paths: ${lines.join("\n")}`,
+  );
+  // Before w9694 on Windows ReFS, deleting a watched subdir spun ~130k events/s forever.
+  assert.ok(ownsCalls < 200, `expected watcher to stop cleanly, saw ${ownsCalls} daemonOwns calls`);
+});
+
+test("w9694: sharedEventHandler skips daemonOwns after hourly dedup hit and skips second call on active write", () => {
+  let clock = 10_000;
+  const lines: string[] = [];
+  let ownsCalls = 0;
+  let active = false;
+  const on = sharedEventHandler((l) => lines.push(l), {
+    now: () => clock,
+    daemonOwns: (_f, _t, changed) => {
+      ownsCalls++;
+      return active && changed === undefined;
+    },
+  });
+  const top = path.resolve("/ffw/tools");
+  // First event for a missing file: calls daemonOwns(written, t) then daemonOwns(written, t, null), then logs.
+  on(top, top, "foo.txt");
+  assert.equal(lines.length, 1);
+  const afterFirst = ownsCalls;
+  // Repeated events for the same key within the hour must return before lstatSync + daemonOwns.
+  for (let i = 0; i < 100; i++) on(top, top, "foo.txt");
+  assert.equal(ownsCalls, afterFirst, "already-logged key should not call daemonOwns again");
+  // Active daemon write: returns on the first (pre-lstat) daemonOwns check.
+  active = true;
+  const beforeActive = ownsCalls;
+  on(top, top, "bar.txt");
+  assert.equal(ownsCalls, beforeActive + 1, "active daemon write should return before lstatSync");
+  assert.equal(lines.length, 1);
 });

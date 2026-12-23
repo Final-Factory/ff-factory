@@ -42,10 +42,13 @@ test('runnerEnvTempDir: _tmp inside ffw, runner-tmp/<folder> outside, Windows pa
 });
 
 test('wantedEnv and hasEnv: Windows gets TEMP, TMP and TMPDIR, and its names match in any case', () => {
-  assert.deepEqual(wantedEnv('X', 'darwin'), [['TMPDIR', 'X'], ['DOTNET_EnableDiagnostics', '0']]);
+  assert.deepEqual(wantedEnv('X', 'darwin'), [['TMPDIR', 'X'], ['DOTNET_EnableDiagnostics', '0'], ['GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT', '300']]);
   const w = wantedEnv('V:\\t', 'win32');
-  assert.deepEqual(w.map(([k]) => k), ['TEMP', 'TMP', 'TMPDIR', 'DOTNET_EnableDiagnostics']);
-  assert.ok(hasEnv(new Map([['temp', 'V:\\t'], ['Tmp', 'V:\\t'], ['TMPDIR', 'V:\\t'], ['DOTNET_ENABLEDIAGNOSTICS', '0']]), w, 'win32'));
+  assert.deepEqual(w.map(([k]) => k), ['TEMP', 'TMP', 'TMPDIR', 'DOTNET_EnableDiagnostics', 'GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT']);
+  assert.ok(hasEnv(new Map([['temp', 'V:\\t'], ['Tmp', 'V:\\t'], ['TMPDIR', 'V:\\t'], ['DOTNET_ENABLEDIAGNOSTICS', '0'], ['github_actions_runner_channel_timeout', '300']]), w, 'win32'));
+  // w9116: a .env without the channel timeout is rewritten (and its idle listener restarted once), so a worker slow to
+  // start is not killed at 30 s and its job lost at its 10-minute lock
+  assert.ok(!hasEnv(new Map([['TEMP', 'V:\\t'], ['TMP', 'V:\\t'], ['TMPDIR', 'V:\\t'], ['DOTNET_EnableDiagnostics', '0']]), w, 'win32'));
   assert.ok(!hasEnv(new Map([['tmpdir', 'X'], ['DOTNET_EnableDiagnostics', '0']]), wantedEnv('X', 'darwin'), 'darwin'));
   assert.ok(!hasEnv(new Map([['TEMP', 'V:\\t']]), w, 'win32'));
 });
@@ -53,7 +56,7 @@ test('wantedEnv and hasEnv: Windows gets TEMP, TMP and TMPDIR, and its names mat
 test('withEnv: rewrites a wanted key in place, drops its repeats, adds the missing ones, keeps CRLF and the rest', () => {
   const before = 'CARGO_HOME=V:\\ffw\\cargo\r\nTEMP=C:\\Users\\x\\AppData\\Local\\Temp\r\nPATH=a;b\r\ntemp=old\r\n';
   const after = withEnv(before, wantedEnv('V:\\r\\_tmp', 'win32'), 'win32');
-  assert.equal(after, 'CARGO_HOME=V:\\ffw\\cargo\r\nTEMP=V:\\r\\_tmp\r\nPATH=a;b\r\nTMP=V:\\r\\_tmp\r\nTMPDIR=V:\\r\\_tmp\r\nDOTNET_EnableDiagnostics=0\r\n');
+  assert.equal(after, 'CARGO_HOME=V:\\ffw\\cargo\r\nTEMP=V:\\r\\_tmp\r\nPATH=a;b\r\nTMP=V:\\r\\_tmp\r\nTMPDIR=V:\\r\\_tmp\r\nDOTNET_EnableDiagnostics=0\r\nGITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=300\r\n');
   assert.ok(hasEnv(envFileValues(after), wantedEnv('V:\\r\\_tmp', 'win32'), 'win32'));
   // idempotent
   assert.equal(withEnv(after, wantedEnv('V:\\r\\_tmp', 'win32'), 'win32'), after);
@@ -181,6 +184,8 @@ test('runnerEnvOps on macOS: plutil writes the keys, adding EnvironmentVariables
       ['plutil', '-insert', 'EnvironmentVariables', '-xml', '<dict/>', plist],
       ['plutil', '-replace', 'EnvironmentVariables.TMPDIR', '-string', '/t', plist],
       ['plutil', '-replace', 'EnvironmentVariables.DOTNET_EnableDiagnostics', '-string', '0', plist],
+      ['plutil', '-replace', 'EnvironmentVariables.GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT', '-string', '300', plist],
+      ['plutil', '-replace', 'KeepAlive', '-bool', 'true', plist],
     ]);
     assert.ok(fs.existsSync(path.join(ffw, 'tmp-daemon', 'runner-env', 'actions.runner.x.plist.orig')));
     calls.length = 0;
@@ -486,8 +491,11 @@ test('runnerHealMode: only "off" and "enforce" are taken as given; unset or anyt
 
 test('seenText and macOS seen: the m5 lens-scout job loaded with ben-factory TMPDIR while its plist has ffw (w7012)', async () => {
   const want = wantedEnv('/Users/benryding/ffw/runner-tmp/lens-scout', 'darwin');
-  const loaded = ['gui/501/actions.runner.bryding-lens-scout.m5-lens-scout = {', '\tenvironment = {', '\t\tTMPDIR => /Users/benryding/ben-factory/worker/runner-tmp/lens-scout', '\t\tDOTNET_EnableDiagnostics => 0', '\t}', '}'].join('\n');
+  const loaded = ['gui/501/actions.runner.bryding-lens-scout.m5-lens-scout = {', '\tenvironment = {', '\t\tTMPDIR => /Users/benryding/ben-factory/worker/runner-tmp/lens-scout', '\t\tDOTNET_EnableDiagnostics => 0', '\t\tGITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT => 300', '\t}', '}'].join('\n');
   assert.equal(seenText(launchctlEnv(loaded)!, want, 'darwin'), 'TMPDIR=/Users/benryding/ben-factory/worker/runner-tmp/lens-scout');
+  // w9116: a job loaded before the channel timeout was written names it unset
+  const before = loaded.replace('\t\tGITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT => 300\n', '');
+  assert.equal(seenText(launchctlEnv(before)!, want, 'darwin'), 'TMPDIR=/Users/benryding/ben-factory/worker/runner-tmp/lens-scout, GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=(unset)');
   assert.equal(seenText(new Map([['tmpdir', '/x']]), [['TMPDIR', '/x']], 'win32'), '', 'Windows names in any case');
   assert.equal(seenText(new Map(), [['DOTNET_EnableDiagnostics', '0']], 'darwin'), 'DOTNET_EnableDiagnostics=(unset)');
   const ops = runnerEnvOps({ platform: 'darwin', workerRoot: '/Users/benryding/ffw', home: '/Users/benryding', uid: 501, exec: async () => loaded });
@@ -523,7 +531,7 @@ test('RunnerEnv (w7013): enforce restarts the idle listener once per value seen,
   h.setState({ restarting: [], done: { 'ffu-x-1': TMP } });
   await h.env.tick();
   assert.deepEqual(h.did, ['restart 7']);
-  assert.match(h.lines.join('\n'), /runner units: ffu-x-1 \(V:\\ffw\\ffu-runners\\ffu-x-1\): idle listener pid 7 has TMPDIR=\/other, not what this daemon wrote \(TEMP=.*DOTNET_EnableDiagnostics=0\): restarted once for it \(w7013\)/);
+  assert.match(h.lines.join('\n'), /runner units: ffu-x-1 \(V:\\ffw\\ffu-runners\\ffu-x-1\): idle listener pid 7 has TMPDIR=\/other, not what this daemon wrote \(TEMP=.*DOTNET_EnableDiagnostics=0, GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=300\): restarted once for it \(w7013\)/);
   h.back(8);
   for (let i = 0; i < 6; i++) {
     h.advance(COOLDOWN_MS);
@@ -592,7 +600,7 @@ test('RunnerEnv (w7013, w7045): the m5 case end to end on macOS: enforce restart
   const h = healed(o);
   await h.env.tick();
   assert.deepEqual(h.did, ['restart 7'], h.lines.join('\n'));
-  assert.match(h.lines.join('\n'), /runner units: ffu-x-1 \(\/Users\/benryding\/lens-scout-runner\): idle listener pid 7 has TMPDIR=\/Users\/benryding\/ben-factory\/worker\/runner-tmp\/lens-scout, not what this daemon wrote \(TMPDIR=.*, DOTNET_EnableDiagnostics=0\): restarted once for it \(w7013\)/);
+  assert.match(h.lines.join('\n'), /runner units: ffu-x-1 \(\/Users\/benryding\/lens-scout-runner\): idle listener pid 7 has TMPDIR=\/Users\/benryding\/ben-factory\/worker\/runner-tmp\/lens-scout, not what this daemon wrote \(TMPDIR=.*, DOTNET_EnableDiagnostics=0, GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=300\): restarted once for it \(w7013\)/);
   h.back(8);
   for (let i = 0; i < 4; i++) {
     h.advance(COOLDOWN_MS);

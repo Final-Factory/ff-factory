@@ -4,7 +4,6 @@ import type { HookInput } from '@anthropic-ai/claude-agent-sdk';
 import { READ_CHAIN_LENGTH, READ_CHAIN_NUDGE, isReadSearchBash, isReadSearchCall, readChainHook } from './readChainHook.ts';
 import { READ_CHAIN_DEFAULT_PERCENT, READ_CHAIN_MARK, inReadChainPilot, readChainPercent, withReadChainMark } from './readChain.ts';
 import { inEarlyCompactPilot, inPilot } from './autoCompact.ts';
-import { inTerseProsePilot } from './terseProse.ts';
 import { normalizeSetting } from './appConfig.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import type { Config } from './config.ts';
@@ -116,13 +115,13 @@ test('readChainPercent: 100 by default (rolled out, w2014); config sets it; 0 is
   assert.throws(() => normalizeSetting('worker.readChainPilotPercent', 101), /whole number from 0 to 100/);
 });
 
-test('the arm: a stable half of session ids, drawn apart from the compaction and terse-prose pilots', () => {
+test('the arm: a stable half of session ids, drawn apart from the compaction pilots', () => {
   const half = ids.filter((id) => inReadChainPilot(id, worker(50)));
   assert.ok(half.length > 900 && half.length < 1100, `${half.length} of 2000 at 50%`);
   assert.deepEqual(ids.filter((id) => inReadChainPilot(id, worker(50))), half, 'the same session always answers the same');
   assert.equal(ids.filter((id) => inReadChainPilot(id, worker(0))).length, 0);
   // Overlap with each other pilot as chance says (a quarter of the sessions), so each one's effect reads apart.
-  for (const [name, other] of [['early', (id: string) => inEarlyCompactPilot(id, { worker: { earlyCompactPilotPercent: 50 } } as Config)], ['terse', (id: string) => inTerseProsePilot(id, {})], ['compact', (id: string) => inPilot(id, 50)]] as const) {
+  for (const [name, other] of [['early', (id: string) => inEarlyCompactPilot(id, { worker: { earlyCompactPilotPercent: 50 } } as Config)], ['compact', (id: string) => inPilot(id, 50)]] as const) {
     const both = half.filter(other).length;
     assert.ok(both > 400 && both < 600, `${both} sessions in both the read-chain and the ${name} pilot`);
   }

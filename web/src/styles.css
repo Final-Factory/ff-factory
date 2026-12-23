@@ -2645,6 +2645,16 @@ button.react-chip:hover {
   overflow-wrap: anywhere;
 }
 
+/* w9956: a notice's answer, or how it was answered, in the portal owners' All projects chat: under the notice's words
+   (its row's padding and 14px icon set them in). */
+.notice > .master-notice-act,
+.notice > .master-notice-done {
+  margin-left: calc(14px + var(--s-2));
+}
+.notice > .master-notice-act {
+  margin-bottom: var(--s-1);
+}
+
 /* A run of tool calls and thinking, folded into one line. */
 .activity {
   font-size: var(--fs-md);
@@ -3604,6 +3614,13 @@ button.react-chip:hover {
   text-decoration: none;
 }
 
+.md a.attach-chip {
+  color: var(--text);
+  text-decoration: none;
+  vertical-align: middle;
+  margin: 2px 2px;
+}
+
 .attach-chip:hover {
   border-color: var(--accent);
 }
@@ -3921,9 +3938,9 @@ button.react-chip:hover {
   border-bottom: none;
 }
 
-/* A narrow row (w8938: the Dispatcher's is about 556 px beside the chat on a 1440 px desktop, where its six tabs ran 34 px
+/* A narrow row (w8938: the Dispatcher's is about 556 px beside the chat on a 1440 px desktop, where its tabs ran
    over and the last was cut) sets its tabs closer and drops a label's tail (`.tab-tail`: "Waiting<span> on input</span>"),
-   so all of them show there. By the row's own width, not the window's: a wide row (the pane by itself, a 1920 px desktop)
+   so all seven show there (w10240 adds CI). By the row's own width, not the window's: a wide row (the pane by itself, a 1920 px desktop)
    is drawn as before. */
 @container tab-row (max-width: 719px) {
   .tab-row > .tabs {
@@ -3931,8 +3948,8 @@ button.react-chip:hover {
   }
 
   .tab-row .tab {
-    padding-left: var(--s-2);
-    padding-right: var(--s-2);
+    padding-left: 6px;
+    padding-right: 6px;
   }
 
   /* Out of sight, not out of the page: a screen reader still reads the tab's whole name. */
@@ -4367,6 +4384,66 @@ button.react-chip:hover {
 
 .gbar-x {
   flex: none;
+}
+
+/* w9248: clear, easy-to-hit button in the connecting/reconnecting banner to open the LAN (or Tailscale) address in a new tab. */
+.gbar-link {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 11px;
+  border: 1px solid rgba(255, 176, 32, 0.58);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 176, 32, 0.18);
+  color: #ffd782;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.gbar-link:hover,
+.gbar-link:focus-visible {
+  background: rgba(255, 176, 32, 0.3);
+  border-color: rgba(255, 194, 77, 0.9);
+  color: #fff3d1;
+  text-decoration: none;
+}
+
+@media (max-width: 640px) {
+  .gbar.gbar-has-link {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 6px var(--s-3);
+  }
+
+  .gbar.gbar-has-link .gbar-text {
+    flex: 1 1 calc(100% - 28px);
+    padding: 2px 0;
+  }
+
+  .gbar.gbar-has-link .gbar-link {
+    min-height: 34px;
+    padding: 5px 12px;
+    width: 100%;
+    justify-content: center;
+  }
+
+  .main-col:has(.gbar) .orch-empty {
+    margin-top: var(--s-2);
+  }
+
+  .main-col:has(.gbar) .orch-empty h1 {
+    margin-top: var(--s-2);
+  }
+
+  .main-col:has(.gbar) .orch-empty p {
+    margin-bottom: var(--s-3);
+  }
 }
 
 .panel-empty {
@@ -5426,6 +5503,47 @@ button.react-chip:hover {
   place-items: center;
   padding: var(--s-4);
   background: var(--bg);
+}
+
+.splash-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s-3);
+  text-align: center;
+  max-width: 360px;
+}
+
+.splash-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  font-size: var(--fs-md);
+  color: var(--text);
+}
+
+.splash-alt {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s-2);
+  padding: var(--s-3) var(--s-4);
+  border: 1px solid rgba(255, 176, 32, 0.45);
+  border-radius: var(--radius-md);
+  background: #2a2110;
+}
+
+.splash-alt-hint {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+}
+
+.splash-alt-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
 }
 
 .splash {
@@ -8375,7 +8493,71 @@ a.wc-pr:hover {
   overflow-wrap: anywhere;
 }
 
-/* w1868: what it is, then who acts and since when; under the answers since w2856 (the question leads the card). */
+/* w9022: the request it is about (its number and whole title), the card's first line, small above the question. */
+.qc-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.qc-req {
+  min-width: 0;
+  font-size: var(--fs-base);
+  overflow-wrap: anywhere;
+}
+
+.qc-req .qc-title {
+  font-size: var(--fs-base);
+  color: var(--text);
+}
+
+.qc-req .qc-id {
+  margin-right: 6px;
+  color: var(--text-3);
+}
+
+.qc-head .qc-holds {
+  margin-right: 0;
+}
+
+/* w9022: a hand-up's follow-ups, each whole: its title, what it does, its brief one click away. */
+.qc-followups {
+  display: grid;
+  gap: var(--s-2);
+  margin: 0;
+  padding-left: 1.4em;
+}
+
+.qc-followup {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.qc-followup-title {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.qc-followup-gist {
+  color: var(--text-2);
+}
+
+.qc-followup-brief > summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.qc-followup-brief > p {
+  margin-top: 2px;
+  color: var(--text-2);
+  white-space: pre-wrap;
+}
+
+/* w1868: who acts and since when, under the answers. */
 .qc-context {
   display: grid;
   gap: 2px;
@@ -8385,8 +8567,8 @@ a.wc-pr:hover {
 }
 
 .qc-what {
-  font-size: var(--fs-sm);
-  font-weight: 500;
+  font-size: var(--fs-base);
+  line-height: 1.45;
   color: var(--text-2);
   overflow-wrap: anywhere;
 }
@@ -8477,6 +8659,18 @@ a.wc-pr:hover {
   line-height: 1.4;
   color: var(--text);
   overflow-wrap: anywhere;
+}
+
+/* w9022: a long question's reasons read as text, its ask in bold after them. */
+.qc-q-split .qc-q-lead {
+  font-size: var(--fs-base);
+  font-weight: 400;
+  color: var(--text-2);
+}
+
+.qc-q-split .qc-q-ask {
+  display: block;
+  margin-top: 6px;
 }
 
 .qc-q-legacy {
@@ -9336,6 +9530,23 @@ a.wc-pr:hover {
   background: linear-gradient(to right, transparent, var(--bg-2) 14px);
 }
 
+/* w8988: where the strip's end leaves only a sliver of a tab beside the "Earlier projects" arrow (narrower than two
+   letters; ProjectTabs.tsx measures it), the arrow's background runs on over it: no fade, so no stray stroke or lit edge
+   shows, just the bar and then the next whole name. A tap on the covered part is the arrow's. */
+.project-tabs[data-cover] .project-tabs-earlier {
+  background: var(--bg-2);
+}
+
+.project-tabs[data-cover] .project-tabs-earlier::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 100%;
+  width: var(--project-tabs-cover);
+  background: var(--bg-2);
+}
+
 .project-tab {
   display: inline-flex;
   align-items: center;
@@ -10009,8 +10220,10 @@ a.wc-pr:hover {
 }
 
 /* w8979: the labels of an opened question ("What it is", "After the answer", "Pull requests"), on lines of their own
-   (shared/notices.ts labelParts) and drawn as labels: run into their text they read as part of it (a fresh critic). */
-.master-notice-body .md h6 {
+   (shared/notices.ts labelParts) and drawn as labels: run into their text they read as part of it (a fresh critic).
+   w9011: the project chat's question notice (.notice-body) the same. */
+.master-notice-body .md h6,
+.notice-body .md h6 {
   margin: var(--s-3) 0 2px;
   font-size: var(--fs-xs);
   font-weight: 600;
@@ -10019,11 +10232,13 @@ a.wc-pr:hover {
   color: var(--text-3);
 }
 
-.master-notice-body .md h6:first-child {
+.master-notice-body .md h6:first-child,
+.notice-body .md h6:first-child {
   margin-top: 0;
 }
 
-.master-notice-body .md h6 + * {
+.master-notice-body .md h6 + *,
+.notice-body .md h6 + * {
   margin-top: 0;
 }
 
@@ -10034,6 +10249,23 @@ a.wc-pr:hover {
   flex-wrap: wrap;
   gap: var(--s-2);
   margin: var(--s-1) 0 0 calc(24px + var(--s-2));
+}
+
+/* w9956: as tall as the Waiting on you panel's own buttons for the same prompt (a critic: two heights on one screen). */
+.master-notice-act .btn {
+  min-height: 34px;
+}
+
+/* w9956: on a touch screen a notice's buttons are finger-sized, as the Waiting page's own for the same prompt (a critic). */
+@media (pointer: coarse) {
+  .master-notice-act {
+    gap: var(--s-3);
+  }
+
+  .master-notice-act .btn {
+    min-height: 44px;
+    padding-inline: var(--s-4);
+  }
 }
 
 .master-notice-done {
@@ -10674,6 +10906,83 @@ a.wc-pr:hover {
 /* w8984: what a default model choice means, on its own line under the select. */
 .model-pick-note {
   flex-basis: 100%;
+}
+
+/* w9100: the model lists (ModelLists.tsx): one card per list, a Primary and a Fallback tier of rows. */
+.model-lists {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2, 8px);
+}
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--s-2, 8px);
+  border: 1px solid var(--border, #3334);
+  border-radius: 6px;
+}
+.model-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2, 8px);
+}
+.model-tier {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+/* w9133: hover/focus tooltip trigger on the Primary and Fallback tier labels. */
+.model-tier-label {
+  align-self: flex-start;
+  cursor: help;
+  border-bottom: 1px dotted currentColor;
+  border-radius: 2px;
+}
+.model-tier-label:focus-visible {
+  outline: 2px solid var(--accent, #58a6ff);
+  outline-offset: 2px;
+}
+.tier-tip {
+  position: fixed;
+  z-index: 70;
+  box-sizing: border-box;
+  max-width: min(320px, calc(100vw - 24px));
+  padding: var(--s-2, 8px) var(--s-3, 12px);
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+  background: var(--panel-2);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  font-weight: 400;
+  pointer-events: none;
+}
+.model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-1, 4px);
+  min-height: 28px;
+}
+.model-row-now .model-row-name {
+  font-weight: 600;
+}
+.model-row-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.model-row-tools {
+  display: flex;
+  flex-shrink: 0;
+  gap: 2px;
 }
 
 /* w8997: the All projects view's Chat, Dispatcher and Workers (AllProjectsViews), the same row at the top of each. */

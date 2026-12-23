@@ -11,6 +11,8 @@ import {
   agentTrees,
   cpuBetween,
   isGamePlayer,
+  isLiveFfu,
+  LIVE_WINDOW_MS,
   loweredFile,
   priorityName,
   readLowered,
@@ -24,6 +26,7 @@ import {
   sameRoot,
   ENV_RETRY_TICKS,
 } from '../machine/ciFirstWin.ts';
+import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 
 /**
  * w6110: on 2026-11-26 12:54-14:53 UTC a worker's planted CPU hogs (64 to 96 busy loops, w6066) ran at Normal priority beside
@@ -67,6 +70,7 @@ function rig(o: RigOpts = {}) {
   const started = new Map<number, number>(procs.map((p) => [p.pid, 100 + p.pid])); // parents start before children
   const cpuMs = new Map<number, number>();
   const lines: string[] = [];
+  const events: ProcessThrottleEvent[] = [];
   const asked: number[][] = [];
   let now = 1_000_000;
   let busy = 0;
@@ -128,6 +132,7 @@ function rig(o: RigOpts = {}) {
         },
     now: () => now,
     log: (l) => void lines.push(l),
+    onEvent: (e) => void events.push(e),
   };
   for (const [pid, p] of o.prio ?? []) prio.set(pid, p);
   const out = {
@@ -143,6 +148,8 @@ function rig(o: RigOpts = {}) {
     prio,
     started,
     lines,
+    events,
+    cpuMs,
     asked,
     burn: (pid: number, ms: number) => {
       cpuMs.set(pid, (cpuMs.get(pid) ?? 0) + ms);
@@ -157,10 +164,10 @@ function rig(o: RigOpts = {}) {
   return out;
 }
 
-test('lothdesktop is the one Windows CI-first machine, Idle (its runners run their jobs at BelowNormal)', () => {
+test('lothdesktop is the one Windows CI-first machine, BelowNormal (w9269: runners run at Normal via runnerPriority)', () => {
   assert.equal(WIN_CI_FIRST.lothdesktop, LOTHDESKTOP_CI_FIRST);
   assert.deepEqual(Object.keys(WIN_CI_FIRST), ['lothdesktop']);
-  assert.equal(LOTHDESKTOP_CI_FIRST.priority, P.PRIORITY_LOW);
+  assert.equal(LOTHDESKTOP_CI_FIRST.priority, P.PRIORITY_BELOW_NORMAL);
   assert.equal(priorityName(P.PRIORITY_LOW), 'Idle');
   assert.equal(priorityName(P.PRIORITY_NORMAL), 'Normal');
   assert.equal(priorityName(P.PRIORITY_BELOW_NORMAL), 'BelowNormal');
@@ -364,7 +371,7 @@ test("enforce: beside a job only an agent's tools go to BelowNormal, recorded wi
   assert.deepEqual(r.set, [[22, P.PRIORITY_BELOW_NORMAL]]);
   for (const pid of [10, 11, 12, 20, 21, 24, 30]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `pid ${pid}`);
   assert.equal(r.prio.get(31), P.PRIORITY_ABOVE_NORMAL);
-  assert.deepEqual(r.record(), { '22@122': { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20 } });
+  assert.deepEqual(r.record(), { '22@122': { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20, session: 'aaaa1111', image: 'python.exe' } });
   assert.match(r.lines.join('\n'), /lowered 1 of the agents' tools' process\(es\) to BelowNormal beside the CI job\(s\), so the jobs go first \(w6110\): 22 python\.exe/);
   assert.match(r.lines.join('\n'), /1 of their tools' process\(es\) lowered to BelowNormal so far/);
   // the next tick finds it BelowNormal already: nothing set again
@@ -714,7 +721,7 @@ test('tick: one asked for while a tick runs runs once more after it (a turn that
 
 test("Idle: a tool at BelowNormal is lowered to Idle and raised back to BelowNormal; a Unity batch run below a tool is not raised", async () => {
   const procs = [...BASE, { pid: 25, ppid: 22, cmd: '"C:\\U\\Unity.exe" -batchmode -projectPath x' }];
-  const r = rig({ procs, mode: 'enforce', settings: LOTHDESKTOP_CI_FIRST, prio: [[22, P.PRIORITY_BELOW_NORMAL]] });
+  const r = rig({ procs, mode: 'enforce', settings: { ...LOTHDESKTOP_CI_FIRST, priority: P.PRIORITY_LOW }, prio: [[22, P.PRIORITY_BELOW_NORMAL]] });
   r.started.set(25, 1_010_000);
   r.prio.set(25, P.PRIORITY_LOW); // the bench turn's lowerBuild put it at Idle
   await r.cf.tick();
@@ -783,8 +790,8 @@ test('w6217: enforce: the orphaned tools go to the priority with the rest, recor
   assert.equal(res?.lowered, 3, '22, 41 and 42');
   for (const pid of [22, 41, 42]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `${pid}`);
   for (const pid of [40, 50, 51, 60, 70, 80]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `${pid} keeps its own`);
-  assert.deepEqual(r.record()['41@141'], { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20 });
-  assert.deepEqual(r.record()['42@142'], { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20 });
+  assert.deepEqual(r.record()['41@141'], { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20, session: 'aaaa1111', image: 'cargo.exe' });
+  assert.deepEqual(r.record()['42@142'], { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20, session: 'aaaa1111', image: 'rustc.exe' });
   assert.match(r.lines.find((l) => /found by their session's environment/.test(l))!, /lowered with the rest: 41 cargo\.exe \(aaaa1111\) lowered, 42 rustc\.exe \(aaaa1111\) lowered$/);
   assert.match(r.lines.find((l) => /ci first: lowered 3/.test(l))!, /: 22 python\.exe, 41 cargo\.exe, 42 rustc\.exe/);
   // the job ends: everything lowered goes back, the orphans too
@@ -1042,4 +1049,122 @@ test('w6596: no game player, no line and no count', async () => {
   const res = await r.cf.tick();
   assert.equal(res?.players, 0);
   assert.equal(r.lines.filter((l) => /game player/.test(l)).length, 0);
+});
+
+// w10355: FFU processes that keep real time are kept as game players are, up to liveCores
+test('w10355: isLiveFfu: servers, bots, windows and connected clients; no offline render, headless run or test binary', () => {
+  const is = (cmd: string, name?: string) => isLiveFfu({ pid: 1, ppid: 0, cmd, ...(name ? { name } : {}) });
+  for (const cmd of [
+    String.raw`"V:\ffw\ffu 1\release\ffu-server.exe" --world w`,
+    'ffu-server-fi.exe --world w',
+    'ffu-server',
+    'V:/t/ffu-bots.exe --count 40',
+    'ffu.exe --server --world w',
+    'ffu.exe --connect 127.0.0.1:7000 --window',
+    'ffu.exe',
+    'ffu.exe --connect 127.0.0.1:7000 --clip out.mp4',
+    'ffu.exe --gateway=127.0.0.1:7000 --still a.png',
+  ])
+    assert.equal(is(cmd), true, cmd);
+  for (const cmd of [
+    'ffu.exe --still a.png',
+    'ffu.exe --world --offscreen',
+    'ffu.exe --clip a.mp4',
+    'ffu.exe --headless --ticks 5',
+    'ffu.exe --audio x',
+    'ffu-headless.exe run',
+    String.raw`V:\t\release\deps\ffu_server-0123456789abcdef.exe`,
+    'cargo.exe build --bin ffu-server',
+    'bash.exe -c "ffu-server.exe --world w"',
+  ])
+    assert.equal(is(cmd), false, cmd);
+  assert.equal(is('', 'ffu.exe'), false, 'its mode cannot be read');
+  assert.equal(is('', 'ffu-server.exe'), true);
+  assert.equal(isLiveFfu(undefined), false);
+});
+
+const FFU_TREE: WinProc[] = [
+  ...BASE,
+  { pid: 24, ppid: 22, cmd: 'ffu-server.exe --world w' },
+  { pid: 25, ppid: 22, cmd: 'ffu-bots.exe --count 40' },
+  { pid: 26, ppid: 22, cmd: 'ffu.exe --connect 127.0.0.1:7000' },
+  { pid: 27, ppid: 22, cmd: 'ffu.exe --still a.png' },
+  { pid: 28, ppid: 24, cmd: 'ffu-server.exe --ffu-crash-monitor 24' },
+  { pid: 40, ppid: 22, cmd: String.raw`V:\t\debug\deps\world-0123456789abcdef.exe` },
+  { pid: 41, ppid: 40, cmd: 'ffu-server.exe --world t' },
+];
+const FFU_PIDS = [24, 25, 26, 27, 28, 40, 41];
+const at = (p: number) => FFU_PIDS.map((pid) => [pid, p] as [number, number]);
+
+test("w10355: enforce: an agent's live FFU server, bots and window keep Normal; its render and a cargo test's server are lowered", async () => {
+  const r = rig({ procs: FFU_TREE, prio: at(P.PRIORITY_NORMAL), mode: 'enforce' });
+  await r.cf.tick();
+  for (const pid of [24, 25, 26, 28]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `${pid}`);
+  for (const pid of [22, 27, 40, 41]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `${pid}`);
+});
+
+test("w10355: enforce: live FFU processes that inherited a lowered shell's class go up to Normal and their worker is told", async () => {
+  const r = rig({ procs: FFU_TREE, prio: at(P.PRIORITY_BELOW_NORMAL), mode: 'enforce' });
+  await r.cf.tick();
+  for (const pid of [24, 25, 26]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `${pid}`);
+  for (const pid of [27, 41]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `${pid}`);
+  const e = r.events.find((x) => x.action === 'raised')!;
+  assert.equal(e.session, 'aaaa1111');
+  assert.equal(e.priority, 'Normal');
+  assert.ok(e.procs.some((p) => p.pid === 24) && e.procs.some((p) => p.pid === 26));
+});
+
+test('w10355: enforce: over liveCores the heaviest go below the jobs, servers last, until no job runs; the worker is told why', async () => {
+  const r = rig({ procs: FFU_TREE, prio: at(P.PRIORITY_NORMAL), mode: 'enforce' });
+  const spend = (ms: number, cores: Record<number, number>) => {
+    r.advance(ms);
+    for (const [pid, c] of Object.entries(cores)) r.cpuMs.set(Number(pid), (r.cpuMs.get(Number(pid)) ?? 0) + c * ms);
+  };
+  await r.cf.tick();
+  spend(LIVE_WINDOW_MS / 2, { 25: 15 });
+  await r.cf.tick();
+  assert.equal(r.prio.get(25), P.PRIORITY_NORMAL, 'a burst shorter than the window lowers nothing');
+  spend(LIVE_WINDOW_MS * 2, { 24: 5, 25: 4, 26: 0.5 });
+  await r.cf.tick();
+  assert.equal(r.prio.get(25), P.PRIORITY_BELOW_NORMAL, 'the bots, though the server used more');
+  assert.equal(r.prio.get(24), P.PRIORITY_NORMAL);
+  assert.equal(r.prio.get(26), P.PRIORITY_NORMAL, 'the rest fits');
+  const e = r.events.find((x) => x.action === 'lowered' && x.procs.some((p) => p.pid === 25))!;
+  assert.match(e.why!, /live FFU processes used over 6 cores together/);
+  assert.deepEqual(e.procs.map((p) => p.pid), [25], 'apart from the build tools');
+  spend(LIVE_WINDOW_MS * 2, { 24: 1 });
+  await r.cf.tick();
+  assert.equal(r.prio.get(25), P.PRIORITY_BELOW_NORMAL, 'not up and down while the job runs');
+  r.setProcs(FFU_TREE.filter((p) => ![10, 11, 12].includes(p.pid)));
+  r.advance(60_000);
+  await r.cf.tick();
+  assert.equal(r.prio.get(25), P.PRIORITY_NORMAL, 'back when no job runs');
+});
+
+test('w10355: enforce: a server alone over liveCores goes too, so the jobs keep their share', async () => {
+  const r = rig({ procs: FFU_TREE, prio: at(P.PRIORITY_NORMAL), mode: 'enforce' });
+  await r.cf.tick();
+  r.advance(60_000);
+  r.cpuMs.set(24, 9 * 60_000);
+  await r.cf.tick();
+  assert.equal(r.prio.get(24), P.PRIORITY_BELOW_NORMAL);
+});
+
+test('w10355: sawNewLive asks for one tick per new live FFU process, once it is old enough to act on, beside a job only', async () => {
+  const r = rig({ mode: 'enforce' });
+  r.setProcs(FFU_TREE);
+  assert.equal(await r.cf.sawNewLive(), false, 'no job seen yet');
+  r.setProcs(BASE);
+  await r.cf.tick();
+  assert.equal(await r.cf.sawNewLive(), false);
+  r.setProcs(FFU_TREE.filter((p) => ![24, 25, 26, 28].includes(p.pid)));
+  await r.cf.sawNewLive();
+  r.advance(10_000);
+  assert.equal(await r.cf.sawNewLive(), false, "a cargo test's server asks for none");
+  r.setProcs(FFU_TREE);
+  assert.equal(await r.cf.sawNewLive(), false, 'too young for the tick');
+  r.advance(10_000);
+  assert.equal(await r.cf.sawNewLive(), true);
+  r.advance(10_000);
+  assert.equal(await r.cf.sawNewLive(), false, 'asked for once');
 });

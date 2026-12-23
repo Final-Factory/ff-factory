@@ -168,13 +168,27 @@ export interface HoldSession {
   renew?: () => Promise<unknown>;
 }
 
+/** Minimal child-process shape `holdLock` needs, so unit tests can drive its timers deterministically without spawning a real process. */
+export interface HoldChild {
+  stdout: { on(event: 'data', cb: (chunk: Buffer | string) => void): unknown };
+  stderr: { on(event: 'data', cb: (chunk: Buffer | string) => void): unknown };
+  stdin: { on(event: 'error', cb: () => void): unknown; write(data: string): unknown; end(data?: string): unknown };
+  on(event: 'close', cb: (code: number | null) => void): unknown;
+  on(event: 'error', cb: (err: Error) => void): unknown;
+  kill(): unknown;
+}
+
 /**
  * Start the holder session and wait for its answer. Every line before it goes to `say` (the lock's waits); an answer that
  * never comes (no node, a session that fails) goes on without the lock, as warn does, and says why. Never throws.
  */
-export function holdLock(s: HoldSession, say: (line: string) => void, o: { answerMs?: number; answerCapMs?: number; exitWaitMs?: number; renewMs?: number } = {}): Promise<RemoteLock> {
+export function holdLock(
+  s: HoldSession,
+  say: (line: string) => void,
+  o: { answerMs?: number; answerCapMs?: number; exitWaitMs?: number; renewMs?: number; spawn?: (cmd: string, args: string[], opts: { windowsHide: boolean }) => HoldChild } = {},
+): Promise<RemoteLock> {
   return new Promise((resolve) => {
-    const child = spawn(s.cmd, s.args, { windowsHide: true });
+    const child: HoldChild = (o.spawn ?? spawn)(s.cmd, s.args, { windowsHide: true });
     let buf = '';
     let err = '';
     let answered = false;

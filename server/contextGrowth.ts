@@ -15,6 +15,7 @@
 // shown as its own row, never spread over the others.
 import { CHARS_PER_TOKEN } from '../shared/spend.ts';
 import { attachmentChars } from './cliTranscript.ts';
+import type { TranscriptEvent } from '../shared/types.ts';
 
 type D = Record<string, any>;
 
@@ -305,7 +306,7 @@ function startGroups(c: Cycle): [string, number][] {
  * The report's lines for one coordinator: each cycle, then the sources and turn kinds over every cycle that grew. `label`
  * starts every line, so a grep for a person's name picks their orchestrator.
  */
-export function contextReport(label: string, cycles: Cycle[], maxCycles = 8): string[] {
+export function contextReport(label: string, cycles: Cycle[], maxCycles = 8, perTurn = false): string[] {
   const out: string[] = [];
   const shown = cycles.slice(-maxCycles);
   if (!shown.length) return [`${label}: no model call in the part of the transcript read`];
@@ -341,7 +342,8 @@ export function contextReport(label: string, cycles: Cycle[], maxCycles = 8): st
     }
   }
   const ownOut = shown.reduce((a, c) => a + c.ownOut, 0);
-  const rows: [string, number, string][] = [['own output (text, thinking, tool inputs; exact)', ownOut, '']];
+  // w9068: from the portal's own transcript (portalCycles) the output is estimated by characters, not read from each call
+  const rows: [string, number, string][] = [[`own output (text, thinking, tool inputs; ${perTurn ? 'estimated' : 'exact'})`, ownOut, '']];
   for (const [s, e] of src) {
     rows.push([s, tk(e.chars), `${e.items} item(s), ${n(tk(e.chars / e.items))} each, largest ${n(tk(e.max))}${e.repeat ? `, ${pct(e.repeat, e.chars)} repeated paragraphs` : ''}`]);
   }
@@ -373,4 +375,69 @@ export function contextReport(label: string, cycles: Cycle[], maxCycles = 8): st
     out.push(`${label}: complete cycles: ${n(ft / full.length)} turn(s) between compactions, start ${n(fs / full.length)} tokens, peak ${n(fp / full.length)} (means, measured)`);
   }
   return out.map((l) => l.slice(0, 1000));
+}
+
+/** A compaction's line in the portal's transcript (server/sessions.ts compactedLine), with its trigger and the sizes it names. */
+function portalCompaction(text: string): { trigger: string; pre?: number; post?: number } | undefined {
+  const num = (s?: string) => (s ? Number(s.replace(/,/g, '')) : undefined);
+  const self = /^Claude Code compacted this conversation by itself: the context was ([\d,]+)/.exec(text);
+  if (self) return { trigger: 'auto', pre: num(self[1]) };
+  const m = /^Compacted: (?:the context (?:went from|was) )?([\d,]+)(?: tokens)?(?: (?:→|to) ([\d,]+))?/.exec(text);
+  if (!m) return undefined;
+  return { trigger: /\(automatically\b/.test(text) ? 'auto' : 'manual', pre: num(m[1]), post: num(m[2]) };
+}
+
+/**
+ * w9068: the cycles of a conversation from the portal's own transcript (Store.readTranscript), for a coordinator with no
+ * Claude Code transcript: an agy-backed one (server/agyQuery.ts) writes none. The events are put in the shape contextCycles
+ * reads, so both kinds count alike, with two differences: the context is measured once a turn, from the meter's last call
+ * of the turn (the result's usage.meter.ctxEnd), not once a call; and the coordinator's own output (its text, thinking and
+ * tool inputs) is estimated by characters, as the portal keeps no output tokens per call.
+ */
+export function portalCycles(events: readonly TranscriptEvent[]): Cycle[] {
+  const lines: string[] = [];
+  const put = (d: D) => lines.push(JSON.stringify(d));
+  let lastCall: string | undefined;
+  let outChars = 0;
+  for (const e of events) {
+    const timestamp = e.t;
+    switch (e.kind) {
+      case 'user':
+        put({ type: 'user', timestamp, message: { role: 'user', content: e.text } });
+        break;
+      case 'assistant':
+      case 'thinking':
+        outChars += e.text.length;
+        break;
+      case 'tool_use':
+        if (e.parentToolUseId) break; // a subagent's call: not in the coordinator's context
+        outChars += JSON.stringify(e.input ?? {}).length;
+        put({ type: 'assistant', timestamp, message: { content: [{ type: 'tool_use', id: e.toolUseId, name: e.name, input: e.input }] } });
+        break;
+      case 'tool_result':
+        put({ type: 'user', timestamp, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: e.toolUseId, content: e.text }] } });
+        break;
+      case 'system': {
+        const c = portalCompaction(e.text);
+        if (c) {
+          put({ type: 'system', subtype: 'compact_boundary', timestamp, compactMetadata: { trigger: c.trigger, preTokens: c.pre, postTokens: c.post } });
+          lastCall = undefined;
+          outChars = 0;
+        }
+        break;
+      }
+      case 'result': {
+        const ctx = e.usage?.meter?.ctxEnd;
+        if (!ctx) break; // no call measured (a turn that failed before its first call, or a portal before the meter)
+        const out = Math.round(outChars / CHARS_PER_TOKEN);
+        // the turn's output rides the last call before this one (contextCycles adds a call's output at the next one's growth)
+        if (lastCall && out) put({ type: 'assistant', timestamp, message: { id: lastCall, content: [], usage: { input_tokens: 0, output_tokens: out } } });
+        lastCall = `r${e.seq}`;
+        outChars = 0;
+        put({ type: 'assistant', timestamp, message: { id: lastCall, content: [], usage: { input_tokens: 0, cache_read_input_tokens: ctx, cache_creation_input_tokens: 0, output_tokens: 0 } } });
+        break;
+      }
+    }
+  }
+  return contextCycles(lines.join('\n'));
 }

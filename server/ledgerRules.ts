@@ -209,7 +209,7 @@ const harnessOnly = (w: Partial<Pick<WorkItem, 'prs'>>) => !!w.prs?.length && w.
  * its build is live and its notes are posted; a request that asks for a check after the merge (a 2-peer run) or plans
  * several PRs is not done by one; nor is one whose worker's last report says more is coming or waits on someone.
  */
-export function afterMergeReason(w: Pick<WorkItem, 'title' | 'brief' | 'constraints' | 'question' | 'flag' | 'legs'> & Partial<Pick<WorkItem, 'prs'>>, reports: readonly string[]): string | undefined {
+export function afterMergeReason(w: Pick<WorkItem, 'title' | 'brief' | 'constraints' | 'question' | 'flag' | 'legs'> & Partial<Pick<WorkItem, 'id' | 'prs'>>, reports: readonly string[]): string | undefined {
   if (w.question) return 'it waits on a question';
   // w1863: w1789 merged two PRs while its m5 timing leg waited; the leg is work left, not a report's words.
   if (w.legs?.length) return `its leg${w.legs.length > 1 ? 's' : ''} for ${w.legs.map((l) => l.needs.join(' or ')).join(' and ')} ${w.legs.length > 1 ? 'are' : 'is'} queued and not started`;
@@ -218,7 +218,18 @@ export function afterMergeReason(w: Pick<WorkItem, 'title' | 'brief' | 'constrai
   if (isRelease(w)) return 'a release ends when the build is live and the patch notes are posted';
   if (PEER_CHECK.test(brief)) return 'its brief asks for a step after the merge (a check, an audit, a verification)';
   if (PLAN.test(brief)) return 'its brief plans more than one PR';
-  const last = reports.map((r) => r.slice(-700)).find((r) => MORE_COMING.test(r));
+  // w10222: a report that explicitly says DONE for this request (in either order, without a still-open line for it)
+  // is not saying "more is coming" even when its body mentions a follow-up or remaining items elsewhere.
+  const wid = w.id?.toLowerCase();
+  const last = reports
+    .filter((r) => {
+      const dones = doneIdsIn(r);
+      const open = stillOpenIn(r);
+      if (wid) return !(dones.includes(wid) && !open.has(wid));
+      return !(dones.length > 0 && open.size === 0);
+    })
+    .map((r) => r.slice(-700))
+    .find((r) => MORE_COMING.test(r));
   if (last) return `its worker's last report says more is coming: "${last.trim().slice(-160).replace(/\s+/g, ' ')}"`;
   return undefined;
 }
@@ -540,17 +551,55 @@ export function heldOpenReason(w: Pick<WorkItem, 'id' | 'status' | 'blocked' | '
 
 // ---------------------------------------------------------------- DONE: wNNN (w419)
 
+function stripCodeFences(text: string): string {
+  return (text ?? '').replace(/^([ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1\2[ \t]*$/gm, '');
+}
+
+const DONE_NEGATED = /\b(?:not\s+(?:yet\s+)?done|isn'?t\s+done|aren'?t\s+done|wasn'?t\s+done|weren'?t\s+done|not\s+yet\b)/i;
+
 /**
- * The requests a worker's report says are finished: lines that are only `DONE: w342` (markdown around it allowed), one
- * request per line, several lines allowed. The id may be followed by a parenthesised title, a dash or colon, or bold text
- * (w2614: `DONE: w2555 (make it obvious …) **TL;DR:** …` is one), or by a full stop or semicolon and then prose (w4968:
- * cf9dfb2f's `DONE: w4964. ffu PR #924 merged as ad75b93d, …` was read as no DONE at all, and w4964 sat Stalled for 1.5 h).
- * A mention inside a sentence ("reply DONE: w342") or prose straight after the id ("DONE: w342 and more text") is not one.
+ * The requests a worker's report says are finished: lines that are `DONE: w342` or `w342: DONE` (w10222; markdown around
+ * it allowed), one request per line, several lines allowed. The id (or DONE in the reversed order) may be followed by a
+ * parenthesised title, a dash or colon, or bold text (w2614: `DONE: w2555 (make it obvious …) **TL;DR:** …` is one), or
+ * by a full stop or semicolon and then prose (w4968: cf9dfb2f's `DONE: w4964. ffu PR #924 merged as ad75b93d, …` was read
+ * as no DONE at all, and w4964 sat Stalled for 1.5 h). A mention inside a sentence ("reply DONE: w342"), quoted text, a
+ * fenced code block, a negated sentence ("not DONE"), or prose straight after ("DONE: w342 and more text") is not one.
  */
 export function doneIdsIn(text: string): string[] {
+  const clean = stripCodeFences(text);
   const out = new Set<string>();
-  for (const m of (text ?? '').matchAll(/^[\s*_>`-]*DONE:?\s+(w\d+)(?!\w)(?:[\s.`*_]*$|[`*_]*\s*(?:[(—–:]|-\s|\*\*|__|[.;]\s).*$)/gim)) out.add(m[1].toLowerCase());
+  for (const m of clean.matchAll(/^[\s*_>`-]*DONE:?[*_`]*\s+[*_`]*(w\d+)(?!\w)(?:[\s.`*_]*$|[`*_]*\s*(?:[(—–:]|-\s|\*\*|__|[.;]\s).*$)/gim)) {
+    if (!DONE_NEGATED.test(m[0])) out.add(m[1].toLowerCase());
+  }
+  for (const m of clean.matchAll(/^[\s*_>`-]*(w\d+)[*_`]*\s*[:—–-]\s*[*_`]*DONE(?!\w)(?:[\s.`*_]*$|[`*_]*\s*(?:[(—–:]|-\s|\*\*|__|[.;]\s).*$)/gim)) {
+    if (!DONE_NEGATED.test(m[0])) out.add(m[1].toLowerCase());
+  }
   return [...out];
+}
+
+const DONE_TRAILER = /^[\s*_>`-]*(?:Learned|Ships in|pre-1\.0|FFU)[*_`]*:/i;
+
+/**
+ * w10222: a trailing line that looks like a DONE attempt (`DONE`, `DONE: 10169`, `w10169 DONE`, `DONE: w10169 and w10170`)
+ * that `doneIdsIn` could not accept, so `doneMarkers` sends the worker a rejection reason instead of passing in silence.
+ * Ignores quoted text, fenced code blocks, negated/questioned lines ("not DONE", "DONE?"), `LEG DONE:`, and normal prose.
+ */
+export function malformedDoneLine(text: string): string | undefined {
+  const lines = stripCodeFences(text)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  while (lines.length && DONE_TRAILER.test(lines[lines.length - 1])) lines.pop();
+  const last = lines.at(-1);
+  if (!last) return undefined;
+  if (doneIdsIn(last).length || legDoneIdsIn(last).length || stillOpenIn(last).size || pausedIn(last).size) return undefined;
+  if (/^[\s*_>`-]*["'“‘]/.test(last)) return undefined;
+  if (/\b(?:not|no|never|isn'?t|aren'?t|wasn'?t|weren'?t)\b[^.\n]{0,20}\bdone\b|\bdone\b[^.\n]{0,10}\bnot\b|\bdone\s*\?/i.test(last)) return undefined;
+  const looksDone =
+    /^[\s*_>`-]*DONE(?:\s*[:—–-]\s*.*|\s+w?\d+.*)?[\s.`*_]*$/.test(last) ||
+    /^[\s*_>`-]*w\d+[*_`]*\s*(?:[:—–-]\s*)?[*_`]*done\b/i.test(last) ||
+    /^[\s*_>`-]*done:?[*_`]*\s+[*_`]*w\d+\b/i.test(last);
+  return looksDone ? last.replace(/^[\s*_>`-]+/, '').trim() : undefined;
 }
 
 /**
@@ -731,7 +780,7 @@ export function doneProblem(w: Pick<WorkItem, 'title' | 'brief' | 'constraints' 
 
 /**
  * The `Learned:` line of a DONE report (w741), its text after the colon: the file or PR where the worker wrote down
- * what the request taught it, or "nothing new". A line of its own, markdown around it allowed, or (w4968) a sentence of
+ * what the request taught it, `problem: <what got in the way, where>` (w8978), or "nothing new". A line of its own, markdown around it allowed, or (w4968) a sentence of
  * its own inside a line, after a full stop or semicolon, with a capital L: cf9dfb2f's `DONE: w4964. … pre-1.0: no.
  * Learned: nothing new; …`.
  */
@@ -742,14 +791,15 @@ export function learnedIn(text: string): string | undefined {
 
 /**
  * Why a live DONE needs its `Learned:` line first (w741; Ben, 2026-10-09: "If you learn something after struggling or
- * figure out new ways to do things better, update the harness"): none at all, or "nothing new" on a request a person
+ * figure out new ways to do things better, update the harness"): none at all, or "nothing new" or "problem:" (w8978:
+ * a task may report what got in the way instead of a harness edit, lothsahn for Ben, 2026-12-22) on a request a person
  * reopened (a reopen is a correction: its DONE names the check that would have caught the miss, or why there is none).
  * Asked only of a DONE as it is said (doneMarkers), never of one stored before this rule, so those still close.
  */
 export function learnedProblem(w: Pick<WorkItem, 'reopenedAt'>, report: string): string | undefined {
   const learned = learnedIn(report);
-  if (!learned) return 'say what it taught you: add a line `Learned: <the file or PR where you wrote it down>` or `Learned: nothing new` (the ff-agents evidence-gate skill, lessons/lessons-belong-in-the-harness-repo.md)';
-  if (w.reopenedAt && /^[*_`"]*nothing new\b/i.test(learned)) return 'a person reopened it: the `Learned:` line names the check that would have caught the miss (a file or PR), or says `no check possible: <why>`';
+  if (!learned) return 'say what it taught you: add a line `Learned: <the file or PR where you wrote it down>`, `Learned: problem: <what got in the way, where>` or `Learned: nothing new` (the ff-agents evidence-gate skill, lessons/lessons-belong-in-the-harness-repo.md)';
+  if (w.reopenedAt && /^[*_`"]*(nothing new\b|problem:)/i.test(learned)) return 'a person reopened it: the `Learned:` line names the check that would have caught the miss (a file or PR), or says `no check possible: <why>`';
   return undefined;
 }
 

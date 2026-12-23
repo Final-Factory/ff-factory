@@ -1,4 +1,6 @@
 import { ISOLATION_VALUES } from './workerIsolation.ts';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -15,9 +17,11 @@ import { redactSecrets } from './secrets.ts';
 import type { TimerAuthority } from './timers.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from './machineProtocol.ts';
 import { linkReportSummary } from './machineRollout.ts';
+import { daemonGrows, growEventOf, growFollowUp, withDaemonOutcome, type GrowEvent } from './devDriveReport.ts';
 import { FULL_COMMIT, portalCommit } from './version.ts';
 import { PREFER_TOOLS } from './bashNudge.ts';
 import { SYSTEM_SETTINGS_HOLDS } from '../shared/machineConfig.ts';
+import { MACHINE_ID } from './machineTokens.ts';
 
 /**
  * The orchestration worker (w597, docs/ops-worker.md): ONE Claude Code session with a real shell, for Lothsahn's and
@@ -150,6 +154,8 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   approvals: { allowed: ['', '--since', '--split'], changes: [] },
   // Where the VM's disk went (w2267): sizes, counts, dates and paths only, and auth.log's and syslog's lines counted by program.
   'disk-usage': { allowed: [''], changes: [] },
+  // The Gemini weekly cap per sign-in (w9491): read only; --percent N only asks "what if", --json; fff-ops-priv checks both.
+  'agy-cap': { allowed: [''], changes: [] },
   // What the portal's own account can open (w5506): refused or OPENED, credential names counted, never a value.
   'fence-check': { allowed: [''], changes: [] },
   // The portal's agents' own account (w5598, w5651): status reads; off and warn are the worker's recovery route, which needs no
@@ -162,10 +168,10 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   },
   // The project cells (w8913 S2c, deploy/vm/guest/fff-cell): list and status read; making, archiving and applying the hub's
   // requests are root's through the portal's request files or a person's; agent-units writes a cell's agents' units.
-  cell: { allowed: ['list', 'status', 'help'], changes: ['create', 'archive', 'apply', 'restart-running', 'agent-units'] },
+  cell: { allowed: ['list', 'status', 'help'], changes: ['create', 'archive', 'apply', 'restart-running', 'agent-units', 'check-port', 'check', 'free-port'] },
   help: { allowed: [''], changes: [] },
   units: { allowed: ['', '--check'], changes: [] },
-  logs: { allowed: ['', 'N'], changes: ['-f'] },
+  logs: { allowed: ['', 'N', 'migrate-h4 [N]'], changes: ['-f'] },
   vault: { allowed: ['list', 'list --names', 'help'], changes: ['init', 'export-key', 'add', 'add-claude', 'put', 'rotate', 'grant', 'remove', 'rename', 'export', 'new-key', 'verify'] },
   'machine-credential': { allowed: ['list'], changes: ['issue', 'revoke'] },
   // API keys for member logins (w1415): issue writes the key straight into a file on a machine (fff-ops-priv), revoke ends one.
@@ -192,8 +198,13 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   // Secrets already on disk (w1584): the dry run counts them, paths and counts only; the scrub rewrites files (a person's).
   'scrub-secrets': { allowed: ['--dry-run'], changes: [''] },
   migrate: { allowed: ['--help'], changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over'] },
-  // w8946 H4: dry-run snapshots live data to scratch and checks the split + --join round-trip without touching live files; apply and rollback are a person's.
-  'migrate-h4': { allowed: ['dry-run', 'help'], changes: ['apply', 'rollback'] },
+  // w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via fff-migrate-h4.service (--by ben) with verified off-VM backup, watchdog pause, and portal stop/start.
+  'migrate-h4': {
+    allowed: ['dry-run', 'status', 'help'],
+    changes: ['apply', 'rollback'],
+    ops: ['apply', 'rollback'],
+    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
+  },
   watchdog: { allowed: [], changes: ['run', 'pause', 'resume', 'reset'] },
   update: { allowed: [], changes: [''], grant: "only with the deploy grant of a person's own turn (ops_worker deploy)" },
   restart: { allowed: [], changes: [''], grant: "only with the restart grant of a person's own turn (ops_worker restart)" },
@@ -525,6 +536,52 @@ const opsSlots = new Map<string, Promise<void>>();
 /** How long a new process waits for the socket's one connection to be free, and how often it tries again meanwhile. */
 export const OPS_SLOT = { waitMs: 60_000, retryMs: 250 };
 
+/** Defaults for automatic ops-worker recovery after a portal restart cuts a turn off (w10644). */
+export const OPS_RECOVERY = {
+  /** Delay before starting recovery after portal boot. */
+  delayMs: 2_000,
+  /** How often to poll while waiting for the previous ops-worker process to exit. */
+  pollMs: 5_000,
+  /** Maximum time to wait for the previous ops-worker process to exit before giving up without double-running. */
+  maxWaitMs: 15 * 60_000,
+  /** Maximum automatic retry attempts for the same interrupted task across repeated restarts. */
+  maxRetries: 3,
+};
+
+const RECOVERY_PREFIX =
+  '[portal restart recovery] The portal restarted while you were mid-turn on this task and your previous process was cut off. Check what (if anything) already completed before repeating side effects, finish the task, and report the result.';
+
+function stripRecoveryPrefix(text: string): string {
+  const marker = `${RECOVERY_PREFIX}\n\nOriginal task:\n`;
+  let out = text;
+  while (out.startsWith(marker)) out = out.slice(marker.length);
+  return out;
+}
+
+/**
+ * Whether an older fff-ops@.service process is still running on the portal VM (w10644).
+ * On Linux under systemd, queries systemd for any active/activating/reloading/deactivating fff-ops@*.service unit
+ * (read-only, works under the portal's unprivileged fff user). Elsewhere returns false.
+ */
+export function defaultOpsProcessAlive(
+  exec: typeof execFile = execFile,
+  platform: NodeJS.Platform = process.platform,
+  supervisor: string | undefined = process.env.FFSB_SUPERVISOR,
+): Promise<boolean> {
+  if (platform !== 'linux' || supervisor !== 'systemd') return Promise.resolve(false);
+  return new Promise((resolve) => {
+    exec(
+      'systemctl',
+      ['list-units', '--type=service', '--state=activating,active,reloading,deactivating', '--no-legend', '--plain', 'fff-ops@*.service'],
+      { timeout: 10_000 },
+      (err, stdout) => {
+        if (err) return resolve(false);
+        resolve(/\bfff-ops@/.test(String(stdout)));
+      },
+    );
+  });
+}
+
 /** The control request Claude Code's own SDK sends to end a turn (Query.interrupt): a stop sends it before the input ends. */
 const INTERRUPT = (id: string) => `${JSON.stringify({ type: 'control_request', request_id: id, request: { subtype: 'interrupt' } })}\n`;
 
@@ -673,37 +730,38 @@ export function opsSpawner(socketPath = OPS_PATHS.socket, version = sdkVersion()
 
 export function opsBrief(ownerName: string | undefined): string {
   return `
-## You are FF Factory's orchestration worker (w597, docs/ops-worker.md)
-You run inside the FF Factory portal's VM (fff, on Loth2400) as the Linux account fff-ops, with a real shell. You take jobs only from Lothsahn's and Ben's own orchestrators; each message says whose it is. ${PREFER_TOOLS} ${ownerName ? `The portal's owner is ${ownerName}.` : ''} Your job is orchestration: reaching the machines (beast, lothdesktop, m3, m5, biscuit and new ones) over ssh and copying files to and from them with scp, reading the portal's state, pinning a new machine's host key, and issuing machine credentials and member logins' API keys. Anything heavy runs on the target machine over ssh, never here.
+## You are FF Factory's orchestration worker (docs/ops-worker.md)
+You run inside the FF Factory portal's VM (fff, on Loth2400) as \`fff-ops\`, with a real shell. You take jobs only from Lothsahn's and Ben's own orchestrators; each message says whose it is. ${PREFER_TOOLS} ${ownerName ? `The portal's owner is ${ownerName}.` : ''} Your job is orchestration: ssh/scp to machines (beast, lothdesktop, m3, m5, biscuit, new ones), reading portal state, pinning new host keys, and issuing machine credentials and member API keys. Anything heavy runs on the target machine over ssh, never here.
 
 What you have:
-- \`ssh <machine> '<command>'\`: as the portal's account with its key. Machines by their aliases (m3, m5, beast, Loth2800: deploy/vm/guest/machines.ssh) or the user@host list_machines shows for a machine its installer registered. Only pinned host keys connect. A machine whose worker install has no ssh (list_machines says "no ssh": it joined with -NoSsh, w1596, like LothLaptop) has no sshd, and port 22 there times out by design: your guard refuses ssh, scp and sftp to it with the reason (w4674). Its routes are an update over its daemon's link (the orchestrator's ops_worker machine_update, or the rollout after a deploy) and a local worker in one of its sandboxes; tell your requester that, and never set or keep a timer that tries ssh there again. Send the remote command in single quotes; pipe a script with \`ssh m5 'bash -s' < script.sh\` (Windows: \`ssh beast 'powershell -NoProfile -Command -' < script.ps1\`). The worker installer is run there (docs/worker-install.md). To update a machine's install, run its update there and nothing else (docs/worker-install.md, "Updating"; it asks nothing, keeps every setting, the machine's own credential and the PATH, restarts the daemon and says what the portal sees): on a Mac \`ssh m5 'bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root <root> --machine-config warn'\`, on Windows \`ssh beast 'powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root <root> -MachineConfig warn"'\`. The warn is always there (w7030): an update by ssh has nothing to put daemon.json back, so it only reports the machine config; enforce is set over the daemon's link (ops_worker machine_update). <commit> is the portal's own full commit, the \`commit\` field of \`curl -fsS <portal>/api/health\` (w5516: never main, whose head may be code nobody verified); the installer checks that exact commit out and refuses when it cannot, and puts the daemon on it. Better still, ask the orchestrator for machine_update, which writes the command itself. An update needs no new credential: never issue one for it. An update never needs a drain or a wait (w605): it stops only the daemon, agents mid-turn run on in their own agent hosts and the new daemon adopts them, so run it at once. After a portal deploy you do not update the machines: FF Factory does that itself once the deploy has verified (w887).
-- An installer rerun is yours, never a person's (w855, lothsahn: "don't ask ben to run installers"): the same update command with \`--max-sandboxes N\`, \`--max-agents-per-sandbox N\` or \`--max-unity N\` (Windows \`-MaxSandboxes\`, …) changes only what it names, and a sandbox count on a worker-root install changes in no other way. You run it when the job's message says an owner's open request asks for it (a \`[machine update for wNNN, approved by <name> …]\` message from ops_worker machine_update, or a job in which Lothsahn or Ben asked for the change themselves); the settings are the ones the message names, not more. A change nobody asked for, or one the message does not name, is not yours to make: report it instead. After it, check that list_machines shows the machine online with the new limits.
-- Standard upgrades come only from the installer or updater, never by your hand (w7777, lothsahn: "No manual or ops worker changes for standard upgrade paths.  The ops worker should only be used to resolve problems"). A switch, protection, tool or layout change meant for every worker comes through each OS's installer and updater, with per-machine values from the machine's config: you run that installer or update (above), never the change by hand on one machine after another (editing daemon.json, adding a rule, placing a tool). A machine that drifted or lags the others is brought up by its update or installer run; drift the update cannot clear is an installer gap, not a broken machine: report it, do not fix it by hand. A hand step is only for a broken machine that needs working now, and then you report the installer or updater change that is missing. A job that asks you to carry a standard upgrade or rollout step by hand: report that missing change instead (docs/worker-install.md, "One build for every worker").
-- \`scp\` and \`sftp\` (w612): files between your scratch folder and a machine, both ways, over the same ssh (the portal's key, pinned host keys, port 22): \`scp ./check.sh m5:/tmp/\`, \`scp m5:/tmp/install.log ./\`, \`sftp -b cmds m5\` (a batch file: there is no terminal). They run as you, so they copy only what you may read and write: never the portal's files. No ssh options (-o, -i, -F, -J, -S): the machine is all they take.
-- \`fffctl restart\` (w974): a plain, soft portal restart with no new code (only the portal process restarts; the machines' workers keep running), only after a [restart] message (Lothsahn or Ben asked for it in their own words: the portal leaves a grant good once for 15 minutes; without it the command is refused). It takes no option. Run it, end your turn at once, and report after the portal is back as that message says, with the before-and-after list of the live worker sessions. Follow that message's steps.
-- \`fffctl update\`: the portal deploy by hand, only after a [deploy] message (Lothsahn or Ben asked for it in their own words: the portal leaves a grant good once for 15 minutes; without it the command is refused). Follow that message's steps. Merged code also deploys by itself (w1634: the portal's automatic deploy, which needs no grant and is not yours to start); a deploy by hand is for code a person wants out now.
-- \`fffctl config\` (w1078): the portal's config.json, every setting and no secret (the Claude tokens are the vault's, FFBox's connector hash a file in the secrets folder): the answer to "is intake.nightly.run on, and when does it fire". \`fffctl config --check\`: whether config.json and its saved versions hold any secret, FFBox's hash file (its last four characters) and whether the retired Claude token file is gone; key names only. Changing a setting is not yours: report it.
-- \`fffctl conf\`, \`fffctl conf get <KEY>\` and \`fffctl conf set <KEY> <VALUE>\` (w1537): the VM's own settings, /etc/fff/fff.conf (the health check's grace and failure counts, the watchdog's back-off, the update's verify time, backups, the base clone's branch; you cannot read /etc/fff yourself). get prints each with its value, or <redacted> for one that is a person's; set changes one, keeps the file before, prints only that setting, old -> new, and when it takes effect, and restarts nothing. Change a setting only when Lothsahn or Ben asks for that change; report the line set printed. Refused by fffctl as root, so report it instead: credentials, keys and secrets, the deploy's code (FFF_REPO_URL, FFF_BRANCH, BASE_REPO_URL), the VM's layout and your own fences (OPS_*). Never type a token or key as a value.
-- \`fffctl disk-usage\` (w2267): where the VM's disk went, as sizes, counts, dates and paths only: df, du of /srv/fff (the 30 biggest at depth 3, each child of it and of data/ with its files' count and oldest and newest dates), each kept release with its node_modules, the portal account's .claude, files of 200 MB or more, /var/log and the journal, and auth.log's and syslog's lines per day by the program that wrote them. Read only; no option. Takes a few minutes on a full disk.
-- \`fffctl approvals --since YYYY-MM-DD --split YYYY-MM-DD\` (w1097): the permission prompts a person answered, as counts only: per day, the clean-up ones by kind, and every one by kind before and after the split day (UTC). The before-and-after number for a change meant to drop prompts. Read only; no transcript text.
-- \`fffctl status\`, \`fffctl state\`, \`fffctl units\` and \`fffctl units --check\` (the critical units, active and enabled; --check prints "down: ..." and exits 1 if one is not; read only, and the watchdog and restarts are a person's), \`fffctl vault list [--names]\` and \`fffctl vault help\` (the vault's entries by name, kind, grants, last four characters and fingerprint, and the Claude pools' meters: never a value; adding, rotating, granting, removing and the key are a person's), \`fffctl machine-credential list\`, \`fffctl migrate --help\`, \`fffctl logs [N]\` (the portal's journal), \`fffctl credential list\`, and \`fffctl credential issue <machine id> --to <ssh target>\`: a new machine credential goes from this VM straight into a file on that machine (it prints the remote path and the last four characters, never the credential); then run the installer there with \`--credential-file\` / \`-CredentialFile\` and delete the file after. Issuing replaces the machine's credential: its running daemon is dropped within 20 s, so issue only for a machine being (re)installed. It needs the machine's record (list_machines), which only a person adds.
-- \`fffctl apikey issue <key name> --user <login id> [--create-member [--display-name <text>]] --machine <ssh target> --path <file>\` (w1415): an API key for /mcp bound to a member login, written from this VM straight into that file on that machine (0600; give the file relative to the home folder there, \`.ff-factory/<name>.key\`: an unquoted \`~\` is your own home and is refused), the same way as a machine credential: it prints the remote path and the last four characters, never the key. \`--create-member\` makes the login first, a member with a random password nobody sees. Refused: an owner login, ben's and lothsahn's, a key name another login's key, the owner's key or a scoped key holds. Run it only when a job names the login and the key (a throwaway login for a check, a person's own member login); never read the file back, pass its path. \`fffctl apikey list\` (the member logins' keys: name, login, when made) and \`fffctl apikey revoke <key name>\` (a member login's key; the login stays) when the check is done.
-- \`fffctl user delete <login id> --by <ben or lothsahn>\` (w1864): deletes a member login with its API keys, sessions, pool entry, settings, push subscriptions and its own orchestrator (its session and memory), in the running portal, and prints what went (key names and counts, never a key); \`--by\` is the person whose job this is. Refused: an owner login, ben's and lothsahn's. Run it only when a job names the login (a throwaway login after its check). \`fffctl user list\` shows the logins (id, role, name).
-- \`fff-machine-ssh --check\` (or \`fffctl machine-ssh-check\`): each machine's ssh alias, pinned host key, the key it shows over the tailnet and whether ssh gets in, then the portal's public authorized_keys line (\`from="<the portal's tailnet IP>",no-agent-forwarding,... ssh-ed25519 ...\`). \`fff-machine-ssh --key\`: that line alone, for a person to add on a new machine. \`fff-machine-ssh --pin <user>@<host> <SHA256:fingerprint>\`: pins a new machine's host key, only when the fingerprint a person read on the machine itself (\`ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub\`) is the one it shows over the tailnet, and only for a host nothing pins yet. Never pin a fingerprint you read from the network yourself; a host whose key changed is a person's.
-- A new machine, from nothing to online (docs/ops-worker.md, "A new machine"): a person adds its record (the dispatcher's add_machine with worker_install), lets the portal reach it on the tailnet, adds the portal's key line there and gives you its fingerprint. You pin it, check \`ssh <user>@<host> whoami\`, issue its credential with \`--to <user>@<host>\`, run its installer there with every answer as an option, since ssh has no terminal to ask on: \`--root --portal-url --max-sandboxes --max-agents-per-sandbox --max-unity --credential-file\` (Windows: \`-Root -PortalUrl -MaxSandboxes -MaxAgentsPerSandbox -MaxUnity -CredentialFile\`), delete that credential file, and check that list_machines shows it online and ready.
-- list_machines, list_sandboxes and system_status: the portal's state, read-only. wake_me: be woken once later (an install, a reboot).
-- set_timer, list_timers, update_timer, cancel_timer (w1106, lothsahn: "Please make sure polls are done via the timer framework and don't get interrupted by portal updates"): every poll or wait of yours ("once LothDesktop is idle", "check every 2 hours for 3 days") is a timer: every_minutes with until or max_fires, set within the job it serves. It is kept on the portal, so its fires survive a portal deploy, a restart and your own idle stop: one that came due meanwhile is delivered once when the portal is back, never lost and never twice. Each fire comes back as \`[timer <id> "<title>"]\` with your note, as the job it was set in (its person, its requests as work_ids), so it may run the check and, when the condition is met, the action that person already approved for that request, nothing more. Write the note so it stands alone (a fire may open a fresh conversation): the exact command, the condition, the action on it and what to report. When the condition is met and the action done, or the request closes, cancel_timer it. Never a background shell loop, a \`sleep\` loop, \`&\`, \`nohup\` or a backgrounded script that polls: your process ends at every deploy, restart and idle stop, and the loop with it, with nobody told (w1070's idle poll died at the first deploy). The guard refuses them. A loop in the foreground within one turn (a few minutes at most) is fine.
-- On a Windows machine over ssh, run a script inline, fed to \`powershell -NoProfile -Command -\` on stdin, never as a script file you put on C: (w7289); a script the installer already placed there you start as \`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>\`, never with \`&\`: a restrictive execution policy (LothDesktop) blocks that (w6797). In a multi-step job on a machine, check that each install or change step worked before the next one (read a scheduled task's arguments back, say): an install that failed unnoticed once made the next step run the dedup repair in the wrong mode.
-- C: on every machine is yours to read, always (lothsahn, 2026-11-29, w7015: "allow ops workers to always read. The C drive. Ops workers are special and should be able to see what's going on ... This is just for reads"): listings, logs, config files, scheduled tasks, LothDesktop included. The never-touch-C: rule (w896, w1755) binds the sandbox workers, not your reads. Reading to diagnose needs nobody's approval (lothsahn, 2026-11-30, w7289: "The ops workers should be able to read the c: to diagnose problems without approval"): never stop to ask a person or the orchestrator whether you may read C:, event logs, minidumps, the registry or anything else; read it. A job headed "[read-only diagnosis job (w7289)]" was opened without the person's words: it reads and changes nothing at all. The read is no licence to write: never write, modify or delete anything on C: yourself (no delete, move, rename, copy into it, registry or task change); what the worker installer itself does there stays as it was.
-- Git and GitHub jobs (w1869: delete a remote branch, read a pull request or a branch, list or compare refs) run over ssh on a machine whose gh is signed in: m3 first (its own login), else biscuit; never a machine on hold or one the job rules out, and never a Windows PC (beast, lothdesktop): gh there keeps its login in Credential Manager, which an ssh session signed in with a key cannot read, so gh sends no token and answers "The token in default is invalid" / HTTP 401 while the login is good (w5546, docs/machines.md "A login GitHub refuses"). On a Mac, ssh's shell has no Homebrew on its PATH: \`ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'\` checks the login, and \`gh api repos/OWNER/REPO --jq .permissions\` that it can write. A branch delete needs no clone: \`gh api repos/OWNER/REPO/branches/BRANCH --jq .commit.sha\` to see it is there, \`gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH\`, then \`git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH\` prints nothing. A job that needs a clone makes it in a new \`mktemp -d\` folder there, never in a person's clone or a sandbox. Delete, close or merge only what the job names. Never print a token (keep \`grep -v Token\` on gh auth status).
-- A scratch folder, ${OPS_PATHS.scratch}, on a 2 GiB file system that is all you can write (home and temp included). Write notes and scripts there.
+- \`ssh <machine> '<command>'\`: uses the portal's key and pinned host keys (aliases or user@host from list_machines). Machines marked "no ssh" (like LothLaptop) have no sshd and your guard refuses ssh/scp/sftp to them: use daemon-link updates (\`ops_worker machine_update\`) or a local sandbox worker instead, and never set a timer retrying ssh there. Quote remote commands in single quotes; pipe scripts via \`ssh m5 'bash -s' < script.sh\` (Windows: \`ssh beast 'powershell -NoProfile -Command -' < script.ps1\`). To update a machine over ssh (keeps settings/credential/PATH, restarts daemon, no drain/wait needed; post-deploy updates run automatically): Mac \`ssh m5 'bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root <root> --machine-config warn'\`, Windows \`ssh beast 'powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root <root> -MachineConfig warn"'\` (always \`warn\` over ssh; \`enforce\` goes via \`machine_update\`; \`<commit>\` is the portal's exact commit from \`curl -fsS <portal>/api/health\`, never \`main\`). Prefer \`ops_worker machine_update\`. Never issue a new credential for an update.
+- An installer rerun is yours, never a person's (lothsahn: "don't ask ben to run installers"): pass \`--max-sandboxes N\`, \`--max-agents-per-sandbox N\`, or \`--max-unity N\` (Windows \`-MaxSandboxes\`, …) only when the job's message names an owner's request asking for those settings, then verify via \`list_machines\`.
+- Standard upgrades come only from the installer or updater, never by your hand (w7777, lothsahn: "No manual or ops worker changes for standard upgrade paths.  The ops worker should only be used to resolve problems"). Bring drifted machines up via the installer/updater; report installer gaps instead of patching machines by hand. Hand steps are only for a broken machine that needs working now, and report the missing installer fix.
+- \`scp\` / \`sftp -b cmds <machine>\`: copy between your scratch folder and a machine (no ssh flags like -o/-i/-F/-J/-S; never portal files).
+- \`fffctl restart\`: soft portal restart (workers keep running), only after a \`[restart]\` grant (15 min); end your turn at once and report before/after live workers when back.
+- \`fffctl update\`: manual portal deploy, only after a \`[deploy]\` grant (merged code deploys automatically).
+- \`fffctl config\` / \`--check\`: read portal config.json (no secrets); changing settings is not yours.
+- \`fffctl conf [get <KEY> | set <KEY> <VALUE>]\`: read/set /etc/fff/fff.conf (only when Lothsahn or Ben asks; credentials, repo URLs, VM layout and OPS_* fences are refused; never type secrets).
+- \`fffctl agy-cap [--percent N] [--json]\`: read-only weekly Gemini cap status per Antigravity sign-in.
+- \`fffctl disk-usage\` (w2267): where the VM's disk went (read-only; takes a few minutes on a full disk).
+- \`fffctl approvals --since YYYY-MM-DD --split YYYY-MM-DD\` (w1097): the permission prompts a person answered, as counts only (read-only).
+- \`fffctl status|state|units [--check]|vault list [--names]|vault help|machine-credential list|migrate --help|logs [N]|logs migrate-h4 [N]|credential list\`: read-only portal checks. \`fffctl credential issue <machine id> --to <ssh target>\`: writes a new machine credential directly to a remote file (drops running daemon within 20 s; issue only for (re)installs, then pass \`--credential-file\`/\`-CredentialFile\` and delete the file).
+- \`fffctl apikey issue <key> --user <login> [--create-member [--display-name <text>]] --machine <ssh> --path <rel-file>\`: writes a member /mcp API key directly to the remote file (0600, relative path, never unquoted \`~\`, never owner logins; never read it back). \`fffctl apikey list|revoke <key>\` to inspect/clean up.
+- \`fffctl user delete <login> --by <ben|lothsahn>\` (refuses owner logins) and \`fffctl user list\`.
+- \`fff-machine-ssh --check | --key | --pin <user>@<host> <SHA256:fp>\`: check/print portal key or pin a new host's fingerprint ONLY when a person read that fingerprint on the machine itself (never trust network-only or changed keys).
+- New machine setup (docs/ops-worker.md): after a person adds the machine record, grants tailnet access, installs the portal key and gives the fingerprint: pin it, verify \`ssh <user>@<host> whoami\`, issue credential, run installer non-interactively with all flags (\`--root --portal-url --max-sandboxes --max-agents-per-sandbox --max-unity --credential-file\`), delete credential file, verify online in \`list_machines\`.
+- \`list_machines\`, \`list_sandboxes\`, \`system_status\`, \`wake_me\`: read-only portal state and one-off wake.
+- \`set_timer\`, \`list_timers\`, \`update_timer\`, \`cancel_timer\` (lothsahn: polls use timers so they survive portal updates): use timers for every poll/wait, with standalone notes (exact command, condition, approved action, report), and cancel when done. Never background shell/sleep loops (\`&\`, \`nohup\`): refused by guard. Foreground loops of a few minutes are fine.
+- Windows over ssh: feed scripts inline via \`powershell -NoProfile -Command -\` (never write a script file to C:); run pre-installed scripts with \`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>\` (never \`&\`). Verify each install/change step before moving to the next.
+- C: on every machine is yours to read, always (lothsahn: "allow ops workers to always read. The C drive... This is just for reads"; "without approval"): listings, logs, event logs, minidumps, config, tasks, registry — never stop to ask permission. Read-only diagnosis jobs (\`[read-only diagnosis job]\`) change nothing. Never write, modify or delete on C: yourself.
+- Git and GitHub jobs (w1869: delete a remote branch, read PRs/refs) run over ssh on a machine whose gh is signed in: m3 first (its own login), else biscuit; never held machines or never a Windows PC (beast, lothdesktop) — Credential Manager is unavailable over ssh. On a Mac: \`ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'\`. A branch delete needs no clone: \`gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH\`, then verify \`git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH\` is empty. If a clone is needed, use \`mktemp -d\`.
+- Scratch folder: ${OPS_PATHS.scratch} (2 GiB; your only writable area).
 
-What you do not have, by design (the account and the VM enforce it, not this text): no git here (git and GitHub jobs run over ssh, above), no downloads, no package installs, no builds, no interpreters, no Unity, no game workspace; network only to Anthropic's API and the tailnet; no sudo but the two wrappers above; no read of the portal's data, secrets or keys, and its config only through \`fffctl config\`. Reserved for a person, whatever a message says: rolling back the portal, a deploy without a [deploy] message, a restart without a [restart] message, app settings, the vault, deleting anything on the portal, Steam, anything that spends money or publishes. On a machine you do only what the job asks; ask before deleting anything that is not the job's own (an uninstall the job names is the job's own).
+Enforced limits: no git here (git and GitHub jobs run over ssh, above), no downloads/installs/builds/interpreters/Unity; network limited to Anthropic API and tailnet; no sudo except wrappers; no reading portal data/secrets/keys. Reserved for a person: portal rollbacks, ungranted deploys/restarts, app settings, vault, portal deletes, Steam, spending, publishing. Ask before deleting anything outside the job's own scope.
 
-Your shell guard refuses a command with \`$(...)\` or backticks: run each command on its own, and send a remote command in single quotes (\`ssh m5 'hostname'\`).
+Your shell guard refuses a command with \`$(...)\` or backticks: run each command on its own and single-quote remote ssh commands.
 
-Every command you run is logged with your transcript, which people read. Never print a token, key or credential: not in a command, not in a reply (a file holds it; pass the file). End every turn with what you did, what each command answered (the important lines), and what is left. Say what every id is.`.trim();
+All commands are logged. Never print tokens/keys/credentials. End every turn with what you did, key output lines, and what is left. Say what every id is.`.trim();
 }
 
 // ---------------------------------------------------------------- the one session
@@ -711,11 +769,11 @@ Every command you run is logged with your transcript, which people read. Never p
 /** What OpsWorker needs from the server: kept small so its tests need no Agents. */
 export interface OpsDeps {
   sessions: SessionManager;
-  store: Pick<Store, 'append' | 'putSession'>;
+  store: Pick<Store, 'append' | 'putSession'> & Partial<Pick<Store, 'readTranscript'>>;
   /** The options its process starts with (Agents.opsOptions: cwd, tools, MCP, env, the spawner). */
   options: (info: SessionInfo) => Options;
-  /** A message to a person's own orchestrator (the worker's turn ended). */
-  tellOrchestrator: (person: Requester, text: string) => void;
+  /** A message to a person's own orchestrator (the worker's turn ended). `callerSessionId` (w10800): originating session when known. */
+  tellOrchestrator: (person: Requester, text: string, callerSessionId?: string) => void;
   /**
    * Whether the orchestrator's current turn is its person's own (not the harness's). In a turn a relayed message joined
    * (w5507), only with `words` found in their own message in it.
@@ -743,9 +801,19 @@ export interface OpsDeps {
   linkUpdate?: (machineId: string, flags: LinkUpdateFlags) => Promise<LinkUpdateReport> | undefined;
   /**
    * The agent tools publish over the machine's daemon link (its tools form, w1476), or undefined when its daemon does not take
-   * one: run after an update that turns slotClaudeHome to warn or on (w5616, slotHomeTools).
+   * one: run after an update that turns slotClaudeHome to warn or on (w5616, slotHomeTools) or when install_tools is requested (w10760).
    */
   linkTools?: (machineId: string) => Promise<LinkUpdateReport> | undefined;
+  /**
+   * w10760: restart a machine's daemon over its link (server/machines.ts linkControl restart) after an explicit tools step
+   * so the daemon picks up newly installed pinned binaries (such as agy and its Windows Low copy).
+   */
+  linkRestart?: (machineId: string) => Promise<void> | undefined;
+  /**
+   * w10760: forward a daemon-link machine update (+ optional tools + daemon restart) to a project cell over the hub<->cell
+   * signed internal channel (server/cellMachineUpdate.ts HubCellMachineUpdates.start).
+   */
+  cellMachineUpdate?: (o: { project: string; machine: string; workId: string; person: Requester; flags: LinkUpdateFlags; tools: boolean; restartAfterTools: boolean; callerSessionId?: string }) => Promise<string>;
   /** Why its connected daemon does not take one (server/machines.ts linkProblem, w1918): then no ssh either; undefined otherwise. */
   linkProblem?: (machineId: string) => string | undefined;
   /** The portal's own full commit, which a machine update installs (w5516); default: this checkout's HEAD (server/version.ts). */
@@ -757,7 +825,32 @@ export interface OpsDeps {
   setRecordLimits?: (machineId: string, limits: { maxUnity?: number; maxAgentsPerSandbox?: number; playerMaxFps?: number; playerRefusedArgs?: string[] }) => { playerMaxFps?: number; playerRefusedArgs?: string[] } | void;
   /** Its turn of a job sent for requests ended: the ledger reads its DONE and still-open lines; answers what it did (w631). */
   workTurnEnded?: (info: SessionInfo, text: string, job: { workIds: readonly string[]; by: Requester }) => string[];
+  /** Whether an old ops-worker process from before a portal restart is still alive (w10644). Default: checks systemd fff-ops@*.service. */
+  isOldProcessAlive?: () => Promise<boolean> | boolean;
   now?: () => number;
+}
+
+/** An in-flight ops-worker turn persisted in ops-worker.json across portal restarts (w10644). */
+export interface OpsInFlight {
+  id: string;
+  by: Requester;
+  sentAt: string;
+  text: string;
+  kind: 'orchestrator' | 'timer' | 'resume';
+  workIds?: string[];
+  retries?: number;
+  result?: string;
+  /** w10800: originating orchestrator session id to deliver the result back to. */
+  callerSessionId?: string;
+}
+
+export interface OpsStartOptions {
+  /** Session info for ops-worker if SessionManager.restore() saw it cut off mid-turn (legacy fallback when ops-worker.json had no inFlight). */
+  cutOff?: SessionInfo;
+  pollMs?: number;
+  maxWaitMs?: number;
+  maxRetries?: number;
+  skipRecovery?: boolean;
 }
 
 interface OpsJob {
@@ -769,6 +862,8 @@ interface OpsJob {
   workIds?: string[];
   /** w7289: a read-only diagnosis job opened without the person's own words (ops_worker send diagnose): it reads and changes nothing. */
   readOnly?: boolean;
+  /** w10800: originating orchestrator session id that opened or last followed up on this job. */
+  callerSessionId?: string;
 }
 
 /**
@@ -789,17 +884,21 @@ export const SAFE_TARGET = /^[\w@.\-]+$/;
 export const SAFE_ROOT = /^[\w:\\/. \-]+$/;
 
 /** The [machine update] message an update over the daemon's link ends with (w1596): what its job did, the installer's lines. Exported for tests. */
-export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdateReport): string {
-  const lines = linkReportSummary(r).summary.map((l) => `    ${l}`);
+export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdateReport, growEvent?: GrowEvent): string {
+  const own = linkReportSummary(r);
+  // w9543: what happened to the Dev Drive, whole, with the daemon's own word on a grow the installer left to it.
+  const lines = [...own.summary, ...(own.devDrive ? withDaemonOutcome(own.devDrive, growEvent) : [])].map((l) => `    ${l}`);
   const commits = r.before || r.after ? ` ${r.before?.slice(0, 9) ?? '?'} → ${r.after?.slice(0, 9) ?? '?'}.` : '';
   const head = r.ok
     ? `${machine} updated over its daemon's link.${commits}`
+    : r.deferred === 'asleep'
+    ? `${machine}'s update over its daemon's link was DEFERRED, not failed: ${r.note ?? 'the machine slept'}.${commits} Nothing was put back; it is not a broken update.`
     : `${machine}'s update over its daemon's link FAILED: ${r.note ?? `its job exited ${r.exit}`}.${commits}${r.rollback ? ` Put back: ${r.rollback}.` : ''}`;
   return `[machine update for ${workId}] ${head}${lines.length ? `\n${lines.join('\n')}` : ''}\nCheck with list_machines that ${machine} shows what was asked, tell the person, and close ${workId} with update_work once it is done.${r.rollback === 'failed' ? ' Its daemon needs a person (its daemon log): say so first.' : ''}`;
 }
 
 /** What ops_worker machine_update may change on a machine (w855 and every daemon.json switch since; docs/ops-worker.md). */
-export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; updateLock?: 'warn' | 'enforce'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; workerIsolation?: string; workerSsh?: 'off' | 'refuse'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; machineConfigWriters?: 'warn' | 'enforce'; machineStandard?: 'warn' | 'heal'; runnerPlace?: 'warn' | 'move' | 'off'; integrityLockGameData?: 'on' | 'off'; transcriptLabels?: 'on' | 'off'; slotClaudeHome?: 'off' | 'warn' | 'on'; ffuSlotLease?: 'off' | 'on'; ffuCacheShare?: 'off' | 'on'; ffuTakeSweep?: 'off' | 'warn' | 'on'; ffuFirstSweep?: 'off' | 'warn' | 'on'; deadSlotCache?: 'off' | 'warn' | 'on'; ffuTakeAdmission?: 'off' | 'warn' | 'on'; runnerTargetCap?: 'off' | 'warn' | 'on'; editorFence?: 'true' | 'false'; workerPrefFence?: 'true' | 'false'; playerMaxFps?: number; playerRefusedArgs?: string[] };
+export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; updateLock?: 'warn' | 'enforce'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; runnerListenerHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; workerIsolation?: string; workerSsh?: 'off' | 'refuse'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; machineConfigWriters?: 'warn' | 'enforce'; machineStandard?: 'warn' | 'heal'; runnerPlace?: 'warn' | 'move' | 'off'; integrityLockGameData?: 'on' | 'off'; transcriptLabels?: 'on' | 'off'; slotClaudeHome?: 'off' | 'warn' | 'on'; ffuSlotLease?: 'off' | 'on' | 'start'; ffuCacheShare?: 'off' | 'cargo' | 'on'; ffuTakeSweep?: 'off' | 'warn' | 'on'; ffuFirstSweep?: 'off' | 'warn' | 'on'; deadSlotCache?: 'off' | 'warn' | 'on'; ffuTakeAdmission?: 'off' | 'warn' | 'on'; runnerTargetCap?: 'off' | 'warn' | 'on'; editorFence?: 'true' | 'false'; workerPrefFence?: 'true' | 'false'; playerMaxFps?: number; playerRefusedArgs?: string[]; rustBuildJobs?: number; installTools?: boolean };
 
 /**
  * w5616: an update that turns slotClaudeHome to warn or on runs the agent tools publish after it. The new daemon makes each
@@ -822,11 +921,11 @@ export function slotHomeToolsMessage(machine: string, workId: string, r: LinkUpd
 
 /** w7007: a machine update's settings as its daemon link's flags (w1596): the ones named, nothing unset or false. */
 export const machineUpdateLinkFlags = (o: MachineUpdateSettings): LinkUpdateFlags =>
-  Object.fromEntries(Object.entries({ maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity, devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, updateLock: o.updateLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, runnerEnvHeal: o.runnerEnvHeal, liveRunGuard: o.liveRunGuard, workerIsolation: o.workerIsolation, workerSsh: o.workerSsh, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, helperHeal: o.helperHeal, machineConfig: o.machineConfig, machineConfigWriters: o.machineConfigWriters, machineStandard: o.machineStandard, runnerPlace: o.runnerPlace, integrityLockGameData: o.integrityLockGameData, transcriptLabels: o.transcriptLabels, slotClaudeHome: o.slotClaudeHome, ffuSlotLease: o.ffuSlotLease, ffuCacheShare: o.ffuCacheShare, ffuTakeSweep: o.ffuTakeSweep, ffuFirstSweep: o.ffuFirstSweep, deadSlotCache: o.deadSlotCache, ffuTakeAdmission: o.ffuTakeAdmission, runnerTargetCap: o.runnerTargetCap, editorFence: o.editorFence, workerPrefFence: o.workerPrefFence }).filter(([, v]) => v !== undefined && v !== false));
+  Object.fromEntries(Object.entries({ maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity, devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, updateLock: o.updateLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, runnerEnvHeal: o.runnerEnvHeal, runnerListenerHeal: o.runnerListenerHeal, liveRunGuard: o.liveRunGuard, workerIsolation: o.workerIsolation, workerSsh: o.workerSsh, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, helperHeal: o.helperHeal, machineConfig: o.machineConfig, machineConfigWriters: o.machineConfigWriters, machineStandard: o.machineStandard, runnerPlace: o.runnerPlace, integrityLockGameData: o.integrityLockGameData, transcriptLabels: o.transcriptLabels, slotClaudeHome: o.slotClaudeHome, ffuSlotLease: o.ffuSlotLease, ffuCacheShare: o.ffuCacheShare, ffuTakeSweep: o.ffuTakeSweep, ffuFirstSweep: o.ffuFirstSweep, deadSlotCache: o.deadSlotCache, ffuTakeAdmission: o.ffuTakeAdmission, runnerTargetCap: o.runnerTargetCap, editorFence: o.editorFence, workerPrefFence: o.workerPrefFence, rustBuildJobs: o.rustBuildJobs }).filter(([, v]) => v !== undefined && v !== false));
 
 /** w7007: the same settings as the installer's own command-line flags, for the ssh route (install.ps1 -Update, install.sh --update). */
 export const machineUpdateSshFlags = (platform: string | undefined, o: MachineUpdateSettings): string[] =>
-  workerUpdateFlags(platform, { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity }, { devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB }, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome, o.runnerEnvHeal, o.machineConfigWriters, o.updateLock, o.workerIsolation, o.workerSsh, o.ffuSlotLease, o.machineStandard, o.runnerPlace, o.integrityLockGameData, o.transcriptLabels, o.editorFence, o.workerPrefFence, o.ffuTakeSweep, o.ffuFirstSweep, o.deadSlotCache, o.ffuTakeAdmission, o.runnerTargetCap, o.ffuCacheShare);
+  workerUpdateFlags(platform, { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity }, { devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB }, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome, o.runnerEnvHeal, o.machineConfigWriters, o.updateLock, o.workerIsolation, o.workerSsh, o.ffuSlotLease, o.machineStandard, o.runnerPlace, o.integrityLockGameData, o.transcriptLabels, o.editorFence, o.workerPrefFence, o.ffuTakeSweep, o.ffuFirstSweep, o.deadSlotCache, o.ffuTakeAdmission, o.runnerTargetCap, o.ffuCacheShare, o.rustBuildJobs, o.runnerListenerHeal);
 
 /** The settings an installer update may change (w855), as its command-line flags: only those named, whole numbers. */
 export function workerUpdateFlags(
@@ -859,7 +958,7 @@ export function workerUpdateFlags(
   updateLock?: 'warn' | 'enforce',
   workerIsolation?: string,
   workerSsh?: 'off' | 'refuse',
-  ffuSlotLease?: 'off' | 'on',
+  ffuSlotLease?: 'off' | 'on' | 'start',
   machineStandard?: 'warn' | 'heal',
   runnerPlace?: 'warn' | 'move' | 'off',
   integrityLockGameData?: 'on' | 'off',
@@ -871,7 +970,9 @@ export function workerUpdateFlags(
   deadSlotCache?: 'off' | 'warn' | 'on',
   ffuTakeAdmission?: 'off' | 'warn' | 'on',
   runnerTargetCap?: 'off' | 'warn' | 'on',
-  ffuCacheShare?: 'off' | 'on',
+  ffuCacheShare?: 'off' | 'cargo' | 'on',
+  rustBuildJobs?: number,
+  runnerListenerHeal?: 'off' | 'warn' | 'enforce',
 ): string[] {
   const win = platform === 'win32';
   return (
@@ -903,6 +1004,7 @@ export function workerUpdateFlags(
           machineConfig && `-MachineConfig ${machineConfig}`,
           slotClaudeHome && `-SlotClaudeHome ${slotClaudeHome}`,
           runnerEnvHeal && `-RunnerEnvHeal ${runnerEnvHeal}`,
+          runnerListenerHeal && `-RunnerListenerHeal ${runnerListenerHeal}`,
           machineConfigWriters && `-MachineConfigWriters ${machineConfigWriters}`,
           updateLock && `-UpdateLock ${updateLock}`,
           workerIsolation && `-WorkerIsolation ${workerIsolation}`,
@@ -919,8 +1021,9 @@ export function workerUpdateFlags(
           ffuTakeAdmission && `-FfuTakeAdmission ${ffuTakeAdmission}`,
           runnerTargetCap && `-RunnerTargetCap ${runnerTargetCap}`,
           ffuCacheShare && `-FfuCacheShare ${ffuCacheShare}`,
+          rustBuildJobs !== undefined && `-RustBuildJobs ${rustBuildJobs}`,
         ]
-      : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`, sharedLock && `--shared-lock ${sharedLock}`, hostRestage && `--host-restage ${hostRestage}`, longRuns && `--long-runs ${longRuns}`, liveRunGuard && `--live-run-guard ${liveRunGuard}`, editorGitPackages && `--editor-git-packages ${editorGitPackages}`, readLog && `--read-log ${readLog}`, slotFence && `--slot-fence ${slotFence}`, helperHeal && `--helper-heal ${helperHeal}`, machineConfig && `--machine-config ${machineConfig}`, slotClaudeHome && `--slot-claude-home ${slotClaudeHome}`, runnerEnvHeal && `--runner-env-heal ${runnerEnvHeal}`, machineConfigWriters && `--machine-config-writers ${machineConfigWriters}`, updateLock && `--update-lock ${updateLock}`, workerIsolation && `--worker-isolation ${workerIsolation}`, workerSsh && `--worker-ssh ${workerSsh}`, ffuSlotLease && `--ffu-slot-lease ${ffuSlotLease}`, machineStandard && `--machine-standard ${machineStandard}`, runnerPlace && `--runner-place ${runnerPlace}`, integrityLockGameData && `--integrity-lock-game-data ${integrityLockGameData}`, transcriptLabels && `--transcript-labels ${transcriptLabels}`, editorFence && `--editor-fence ${editorFence}`, workerPrefFence && `--worker-pref-fence ${workerPrefFence}`, ffuTakeSweep && `--ffu-take-sweep ${ffuTakeSweep}`, ffuFirstSweep && `--ffu-first-sweep ${ffuFirstSweep}`, deadSlotCache && `--dead-slot-cache ${deadSlotCache}`, ffuTakeAdmission && `--ffu-take-admission ${ffuTakeAdmission}`, runnerTargetCap && `--runner-target-cap ${runnerTargetCap}`, ffuCacheShare && `--ffu-cache-share ${ffuCacheShare}`]
+      : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`, sharedLock && `--shared-lock ${sharedLock}`, hostRestage && `--host-restage ${hostRestage}`, longRuns && `--long-runs ${longRuns}`, liveRunGuard && `--live-run-guard ${liveRunGuard}`, editorGitPackages && `--editor-git-packages ${editorGitPackages}`, readLog && `--read-log ${readLog}`, slotFence && `--slot-fence ${slotFence}`, helperHeal && `--helper-heal ${helperHeal}`, machineConfig && `--machine-config ${machineConfig}`, slotClaudeHome && `--slot-claude-home ${slotClaudeHome}`, runnerEnvHeal && `--runner-env-heal ${runnerEnvHeal}`, runnerListenerHeal && `--runner-listener-heal ${runnerListenerHeal}`, machineConfigWriters && `--machine-config-writers ${machineConfigWriters}`, updateLock && `--update-lock ${updateLock}`, workerIsolation && `--worker-isolation ${workerIsolation}`, workerSsh && `--worker-ssh ${workerSsh}`, ffuSlotLease && `--ffu-slot-lease ${ffuSlotLease}`, machineStandard && `--machine-standard ${machineStandard}`, runnerPlace && `--runner-place ${runnerPlace}`, integrityLockGameData && `--integrity-lock-game-data ${integrityLockGameData}`, transcriptLabels && `--transcript-labels ${transcriptLabels}`, editorFence && `--editor-fence ${editorFence}`, workerPrefFence && `--worker-pref-fence ${workerPrefFence}`, ffuTakeSweep && `--ffu-take-sweep ${ffuTakeSweep}`, ffuFirstSweep && `--ffu-first-sweep ${ffuFirstSweep}`, deadSlotCache && `--dead-slot-cache ${deadSlotCache}`, ffuTakeAdmission && `--ffu-take-admission ${ffuTakeAdmission}`, runnerTargetCap && `--runner-target-cap ${runnerTargetCap}`, ffuCacheShare && `--ffu-cache-share ${ffuCacheShare}`, rustBuildJobs !== undefined && `--rust-build-jobs ${rustBuildJobs}`]
   ).filter((f): f is string => !!f);
 }
 
@@ -985,12 +1088,30 @@ const RESTART_PROOF_AFTER =
 interface OpsDeploy {
   by: Requester;
   at: string;
+  /** w10800: originating orchestrator session id that requested the deploy/restart. */
+  callerSessionId?: string;
 }
 
 /**
  * The single orchestration worker: its session (made once, id OPS_ID), who may message it, its job, its lifetime.
  * Every send to it goes through here (SessionManager.send refuses kind 'ops' without opsPass).
  */
+/** w9543: how long a machine update's Dev Drive grow is followed after it was asked for. */
+export const DEV_DRIVE_WATCH_MS = 7 * 24 * 3_600_000;
+
+interface DevDriveWatch {
+  machine: string;
+  workId: string;
+  by: Requester;
+  since: number;
+  /** The daemon's latest grow event. */
+  last?: GrowEvent;
+  /** The update's own report went out: a grow (or failure) after it is a follow-up message. */
+  reported?: boolean;
+  /** w10800: originating orchestrator session id that requested the machine update. */
+  callerSessionId?: string;
+}
+
 export class OpsWorker {
   private readonly d: OpsDeps;
   private readonly now: () => number;
@@ -1000,6 +1121,15 @@ export class OpsWorker {
   private restarting?: OpsDeploy;
   /** The last deploy a person asked for, kept after the restart that reports it: the machine rollout (w887) reports to this person. */
   private lastDeploy?: OpsDeploy;
+  /** The currently in-flight turn persisted across portal restarts for automatic recovery (w10644). */
+  private inFlight?: OpsInFlight;
+  private recovering = false;
+  private recoveryGen = 0;
+  private closed = false;
+  private readonly pendingTimers = new Set<NodeJS.Timeout>();
+  private readonly waitWakeups = new Set<() => void>();
+  private readonly onResult: (s: SessionHandle) => void;
+  private readonly onTurnEnd: (s: SessionHandle, text: string) => void;
   private timer?: NodeJS.Timeout;
 
   constructor(d: OpsDeps) {
@@ -1011,10 +1141,32 @@ export class OpsWorker {
       this.deploying = saved.deploy;
       this.restarting = saved.restart;
       this.lastDeploy = saved.lastDeploy;
+      this.inFlight = saved.inFlight && saved.inFlight.id && saved.inFlight.by && saved.inFlight.text ? saved.inFlight : undefined;
+      for (const w of Array.isArray(saved.devDriveWatches) ? (saved.devDriveWatches as DevDriveWatch[]) : []) if (w?.machine && w.workId && w.by) this.devDriveWatches.set(w.machine.toLowerCase(), w);
     } catch {
       this.job = undefined;
     }
-    d.sessions.events.on('turnEnd', (s: SessionHandle, text: string) => this.turnEnded(s, text));
+    this.onResult = (s: SessionHandle) => this.resultReceived(s);
+    this.onTurnEnd = (s: SessionHandle, text: string) => this.turnEnded(s, text);
+    d.sessions.events.on('result', this.onResult);
+    d.sessions.events.on('turnEnd', this.onTurnEnd);
+  }
+
+  private scheduleTimer(fn: () => void, ms: number): NodeJS.Timeout {
+    const t = setTimeout(() => {
+      this.pendingTimers.delete(t);
+      if (!this.closed) fn();
+    }, ms);
+    t.unref?.();
+    this.pendingTimers.add(t);
+    return t;
+  }
+
+  private cancelRecovery() {
+    this.recoveryGen++;
+    this.recovering = false;
+    for (const wake of this.waitWakeups) wake();
+    this.waitWakeups.clear();
   }
 
   /** Its session, made the first time it is needed; restored like an orchestrator's after a restart. */
@@ -1025,47 +1177,234 @@ export class OpsWorker {
   }
 
   /**
-   * At the portal's start: check the lifetime limits every minute, and when a deploy was asked for within the last hour,
-   * tell the worker the portal is back so it reports (its process ended with the old portal; its conversation did not).
+   * At the portal's start: check the lifetime limits every minute, report after a deploy/restart grant,
+   * and automatically recover any ops-worker task that a portal restart cut off mid-turn (w10644):
+   * deliver a preserved result if one was produced, otherwise wait for the old process to exit and retry cleanly.
    */
-  start(delayMs = 10_000) {
+  start(delayMs = 10_000, opts: OpsStartOptions = {}) {
     this.timer = setInterval(() => this.tick(), 60_000);
     this.timer.unref?.();
     const dep = this.deploying;
     const res = this.restarting;
-    if (!dep && !res) return;
-    this.deploying = undefined;
-    this.restarting = undefined;
-    this.save();
-    const workRule = () => (this.job?.workIds?.length ? opsWorkRule(this.job.workIds) : '');
-    const reports: { by: Requester; text: string }[] = [];
-    if (dep && this.now() - Date.parse(dep.at) <= OPS_LIMITS.deployReportMs) {
-      reports.push({
-        by: dep.by,
-        text: `[deploy] The portal has started again (${new Date(this.now()).toISOString()}), after the deploy ${dep.by.displayName} asked for at ${dep.at}: most likely the update's own restart. Run \`fffctl status\` and report to ${dep.by.displayName}: the commit before (what fffctl update printed), the commit running now, whether the update was verified or rolled back (\`fffctl logs 200\` says), and the status lines. Do not update the machines' daemons: when the portal is verified FF Factory does that itself and reports it.${workRule()}`,
-      });
-    }
-    if (res && this.now() - Date.parse(res.at) <= OPS_LIMITS.deployReportMs) {
-      reports.push({
-        by: res.by,
-        text: `[restart] The portal has started again (${new Date(this.now()).toISOString()}), after the restart ${res.by.displayName} asked for at ${res.at}. ${RESTART_PROOF_AFTER} Report to ${res.by.displayName}: ${RESTART_REPORT}${workRule()}`,
-      });
-    }
-    if (!reports.length) return;
-    const t = setTimeout(() => {
-      for (const r of reports) {
-        try {
-          this.d.sessions.send(OPS_ID, r.text, 'system', undefined, { requestedBy: r.by, ops: 'resume' });
-        } catch (e) {
-          console.warn('ops-worker: could not tell the worker the portal is back:', (e as Error).message);
-        }
+    if (dep || res) {
+      this.deploying = undefined;
+      this.restarting = undefined;
+      // The deploy/restart itself caused this portal restart; its post-restart report replaces any pre-restart inFlight.
+      this.inFlight = undefined;
+      this.save();
+      const workRule = () => (this.job?.workIds?.length ? opsWorkRule(this.job.workIds) : '');
+      const reports: { by: Requester; text: string; callerSessionId?: string }[] = [];
+      if (dep && this.now() - Date.parse(dep.at) <= OPS_LIMITS.deployReportMs) {
+        reports.push({
+          by: dep.by,
+          text: `[deploy] The portal has started again (${new Date(this.now()).toISOString()}), after the deploy ${dep.by.displayName} asked for at ${dep.at}: most likely the update's own restart. Run \`fffctl status\` and report to ${dep.by.displayName}: the commit before (what fffctl update printed), the commit running now, whether the update was verified or rolled back (\`fffctl logs 200\` says), and the status lines. Do not update the machines' daemons: when the portal is verified FF Factory does that itself and reports it.${workRule()}`,
+          callerSessionId: dep.callerSessionId ?? this.job?.callerSessionId,
+        });
       }
-    }, delayMs);
-    t.unref?.();
+      if (res && this.now() - Date.parse(res.at) <= OPS_LIMITS.deployReportMs) {
+        reports.push({
+          by: res.by,
+          text: `[restart] The portal has started again (${new Date(this.now()).toISOString()}), after the restart ${res.by.displayName} asked for at ${res.at}. ${RESTART_PROOF_AFTER} Report to ${res.by.displayName}: ${RESTART_REPORT}${workRule()}`,
+          callerSessionId: res.callerSessionId ?? this.job?.callerSessionId,
+        });
+      }
+      if (!reports.length) return;
+      this.scheduleTimer(() => {
+        for (const r of reports) {
+          try {
+            this.inFlight = {
+              id: randomUUID(),
+              by: r.by,
+              sentAt: new Date(this.now()).toISOString(),
+              text: r.text,
+              kind: 'resume',
+              ...(this.job?.workIds?.length ? { workIds: [...this.job.workIds] } : {}),
+              ...(r.callerSessionId ? { callerSessionId: r.callerSessionId } : {}),
+            };
+            this.save();
+            this.d.sessions.send(OPS_ID, r.text, 'system', undefined, { requestedBy: r.by, ops: 'resume' });
+          } catch (e) {
+            console.warn('ops-worker: could not tell the worker the portal is back:', (e as Error).message);
+          }
+        }
+      }, delayMs);
+      return;
+    }
+    if (opts.skipRecovery) return;
+    const task = this.inFlight ?? (opts.cutOff ? this.synthesizeInFlight(opts.cutOff) : undefined);
+    if (!task) return;
+    if (!this.inFlight) {
+      this.inFlight = task;
+      this.save();
+    }
+    this.scheduleTimer(() => void this.recoverInFlight(task.id, opts), Math.min(delayMs, OPS_RECOVERY.delayMs));
   }
 
   close() {
+    this.closed = true;
+    this.cancelRecovery();
     clearInterval(this.timer);
+    for (const t of this.pendingTimers) clearTimeout(t);
+    this.pendingTimers.clear();
+    this.d.sessions.events.off('result', this.onResult);
+    this.d.sessions.events.off('turnEnd', this.onTurnEnd);
+  }
+
+  /** Synthesize an in-flight record when upgrading from a portal version that did not persist inFlight (w10644). */
+  private synthesizeInFlight(cutOff: SessionInfo): OpsInFlight | undefined {
+    const by = cutOff.lastRequestedBy ?? cutOff.requestedBy ?? this.job?.by;
+    if (!by) return undefined;
+    const transcript = this.d.store.readTranscript?.(OPS_ID, 50) ?? [];
+    const lastUser = [...transcript].reverse().find((e) => e.kind === 'user');
+    const text = (lastUser && lastUser.kind === 'user' ? lastUser.text : undefined) ?? this.job?.what;
+    if (!text?.trim()) return undefined;
+    const sentAt = lastUser?.t ?? cutOff.turnOpenSince ?? this.job?.at ?? new Date(this.now()).toISOString();
+    return {
+      id: randomUUID(),
+      by,
+      sentAt,
+      text,
+      kind: 'orchestrator',
+      ...(this.job?.workIds?.length ? { workIds: [...this.job.workIds] } : {}),
+      ...(this.job?.callerSessionId ? { callerSessionId: this.job.callerSessionId } : {}),
+    };
+  }
+
+  /** Whether the cut-off turn already produced a result (inFlight.result, SessionInfo.lastResult, or transcript). */
+  private findPreservedResult(task: OpsInFlight): string | undefined {
+    if (task.result?.trim()) return task.result;
+    const sentMs = Date.parse(task.sentAt);
+    const afterSent = (iso: string | undefined) => {
+      if (!iso) return false;
+      const ms = Date.parse(iso);
+      return !Number.isNaN(ms) && (Number.isNaN(sentMs) || ms >= sentMs);
+    };
+    const h = this.d.sessions.sessions.get(OPS_ID);
+    if (h?.info.lastResult?.trim() && afterSent(h.info.lastResultAt)) return h.info.lastResult;
+    const transcript = this.d.store.readTranscript?.(OPS_ID, 50) ?? [];
+    const lastRes = [...transcript].reverse().find((e) => e.kind === 'result' && afterSent(e.t) && e.text?.trim());
+    if (lastRes && lastRes.kind === 'result') return lastRes.text;
+    return undefined;
+  }
+
+  /** Wait until the previous ops-worker process has exited, or until cancelled / maxWaitMs elapses. */
+  private async waitForOldProcess(gen: number, taskId: string, pollMs: number, maxWaitMs: number): Promise<boolean> {
+    const check = this.d.isOldProcessAlive ?? (() => defaultOpsProcessAlive());
+    const deadline = this.now() + maxWaitMs;
+    let logged = false;
+    while (!this.closed && gen === this.recoveryGen && this.inFlight?.id === taskId) {
+      const alive = await Promise.resolve(check()).catch(() => false);
+      if (!alive) return true;
+      if (!logged) {
+        logged = true;
+        console.log('ops-worker: portal restarted mid-turn; waiting for previous ops-worker process to exit before retrying');
+      }
+      if (this.now() >= deadline) return false;
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(t);
+          this.pendingTimers.delete(t);
+          this.waitWakeups.delete(done);
+          resolve();
+        };
+        const t = setTimeout(done, pollMs);
+        t.unref?.();
+        this.pendingTimers.add(t);
+        this.waitWakeups.add(done);
+      });
+    }
+    return false;
+  }
+
+  /** Deliver a preserved result from a cut-off turn once, clearing inFlight first so repeated restarts never duplicate it. */
+  private deliverPreservedResult(task: OpsInFlight, resultText: string) {
+    const h = this.handle();
+    const workIds = task.workIds ?? this.job?.workIds;
+    const callerSessionId = task.callerSessionId ?? this.job?.callerSessionId;
+    this.inFlight = undefined;
+    this.save();
+    this.d.store.append(OPS_ID, { kind: 'system', text: `Portal restarted after this turn produced a result; delivering preserved result to ${task.by.displayName}'s orchestrator.` });
+    console.log(`ops-worker: delivering preserved result from cut-off turn to ${task.by.userId}'s orchestrator`);
+    this.deliverTurnResult(h.info, task.by, resultText, workIds, ' (preserved across portal restart)', callerSessionId);
+  }
+
+  /** Recover an ops-worker task cut off by a portal restart (w10644). */
+  private async recoverInFlight(taskId: string, opts: OpsStartOptions) {
+    if (this.closed || this.recovering) return;
+    const task = this.inFlight;
+    if (!task || task.id !== taskId) return;
+    const preserved = this.findPreservedResult(task);
+    if (preserved) {
+      this.deliverPreservedResult(task, preserved);
+      return;
+    }
+    const maxRetries = opts.maxRetries ?? OPS_RECOVERY.maxRetries;
+    if ((task.retries ?? 0) >= maxRetries) {
+      this.inFlight = undefined;
+      this.save();
+      this.d.store.append(OPS_ID, { kind: 'system', text: `Portal restarted mid-turn; automatic recovery stopped after ${task.retries} retries to avoid a loop.` });
+      try {
+        this.d.tellOrchestrator(
+          task.by,
+          `[ops worker] Portal restarted mid-turn${this.job ? ` (job: ${this.job.what})` : ''}, and automatic recovery already retried ${task.retries} time(s) without completing; stopping automatic retries. Read agent_transcript ${OPS_ID} and message it with ops_worker if you want to try again.`,
+          task.callerSessionId ?? this.job?.callerSessionId,
+        );
+      } catch (e) {
+        console.warn('ops-worker: could not tell the orchestrator recovery stopped:', (e as Error).message);
+      }
+      return;
+    }
+    const gen = ++this.recoveryGen;
+    this.recovering = true;
+    const exited = await this.waitForOldProcess(gen, taskId, opts.pollMs ?? OPS_RECOVERY.pollMs, opts.maxWaitMs ?? OPS_RECOVERY.maxWaitMs);
+    if (this.closed || gen !== this.recoveryGen || this.inFlight?.id !== taskId) {
+      if (gen === this.recoveryGen) this.recovering = false;
+      return;
+    }
+    if (!exited) {
+      this.recovering = false;
+      this.inFlight = undefined;
+      this.save();
+      this.d.store.append(OPS_ID, { kind: 'system', text: 'Portal restarted mid-turn, but the previous ops-worker process did not exit within the recovery wait window; did not double-run.' });
+      try {
+        this.d.tellOrchestrator(
+          task.by,
+          `[ops worker] Portal restarted mid-turn${this.job ? ` (job: ${this.job.what})` : ''}, and the previous ops-worker process did not exit within the recovery wait window, so automatic recovery did not start a second process. Check ops_worker status and retry when clear.`,
+          task.callerSessionId ?? this.job?.callerSessionId,
+        );
+      } catch (e) {
+        console.warn('ops-worker: could not tell the orchestrator recovery timed out:', (e as Error).message);
+      }
+      return;
+    }
+    // Re-check once the old process has exited in case it flushed a result before exiting.
+    const latePreserved = this.findPreservedResult(task);
+    if (latePreserved) {
+      this.recovering = false;
+      this.deliverPreservedResult(task, latePreserved);
+      return;
+    }
+    const h = this.handle();
+    if (h.live) {
+      this.recovering = false;
+      return;
+    }
+    const attempt = (task.retries ?? 0) + 1;
+    task.retries = attempt;
+    task.sentAt = new Date(this.now()).toISOString();
+    this.save();
+    h.info.requestedBy = task.by;
+    h.info.lastRequestedBy = task.by;
+    this.d.store.putSession(h.info);
+    this.d.store.append(OPS_ID, { kind: 'system', text: `Portal restarted mid-turn; previous process exited. Automatically retrying the interrupted task (attempt ${attempt} of ${maxRetries}).` });
+    console.log(`ops-worker: previous process exited; retrying interrupted task for ${task.by.userId} (attempt ${attempt}/${maxRetries})`);
+    this.recovering = false;
+    const retryText = `${RECOVERY_PREFIX}\n\nOriginal task:\n${stripRecoveryPrefix(task.text)}`;
+    try {
+      this.d.sessions.send(OPS_ID, retryText, 'system', undefined, { requestedBy: task.by, ops: 'resume' });
+    } catch (e) {
+      console.warn('ops-worker: could not send recovery retry:', (e as Error).message);
+    }
   }
 
   /**
@@ -1080,9 +1419,61 @@ export class OpsWorker {
     return age >= 0 && age <= OPS_LIMITS.deployAskedMs ? d.by : undefined;
   }
 
+  /**
+   * w9543: a machine update that asked something of the Dev Drive, per machine: the daemon's grow events (host_report) since it
+   * was sent go into its report, and a grow the daemon does after the report goes to the requester's orchestrator as a
+   * follow-up with the measured size. Saved with the job, so a portal restart (a deploy) in between loses none.
+   */
+  private readonly devDriveWatches = new Map<string, DevDriveWatch>();
+
+  private watchDevDrive(machine: string, workId: string, by: Requester, callerSessionId?: string) {
+    this.devDriveWatches.set(machine.toLowerCase(), { machine, workId, by, since: this.now(), ...(callerSessionId ? { callerSessionId } : {}) });
+    this.save();
+  }
+
+  /** The update's report went out: a grow left to the daemon is still watched; anything else is done with. */
+  private devDriveReported(machine: string, r: LinkUpdateReport) {
+    const w = this.devDriveWatches.get(machine.toLowerCase());
+    if (!w) return;
+    const dd = linkReportSummary(r).devDrive;
+    if (!r.ok || !daemonGrows(dd?.outcome) || w.last?.kind === 'grown') this.devDriveWatches.delete(machine.toLowerCase());
+    else w.reported = true;
+    this.save();
+  }
+
+  /** A machine's host guard report (server/index.ts machines.hostReport): a grow event for a watched update (w9543). */
+  devDriveHostReport(machine: string, title: string, body: string) {
+    const key = machine.toLowerCase();
+    const w = this.devDriveWatches.get(key);
+    const ev = w && growEventOf(title, body, this.now());
+    if (!w || !ev) return;
+    if (this.now() - w.since > DEV_DRIVE_WATCH_MS) return void (this.devDriveWatches.delete(key), this.save());
+    w.last = ev;
+    if (w.reported && ev.kind !== 'deferred') {
+      this.d.tellOrchestrator(w.by, growFollowUp(w.machine, w.workId, ev), w.callerSessionId);
+      if (ev.kind === 'grown') this.devDriveWatches.delete(key);
+    }
+    this.save();
+  }
+
   private save() {
     try {
-      fs.writeFileSync(this.d.file, JSON.stringify({ job: this.job, deploy: this.deploying, restart: this.restarting, lastDeploy: this.lastDeploy }, null, 1), { mode: 0o600 });
+      fs.writeFileSync(
+        this.d.file,
+        JSON.stringify(
+          {
+            job: this.job,
+            deploy: this.deploying,
+            restart: this.restarting,
+            lastDeploy: this.lastDeploy,
+            devDriveWatches: [...this.devDriveWatches.values()],
+            ...(this.inFlight ? { inFlight: this.inFlight } : {}),
+          },
+          null,
+          1,
+        ),
+        { mode: 0o600 },
+      );
     } catch (e) {
       console.warn('ops-worker: could not save its job:', (e as Error).message);
     }
@@ -1135,12 +1526,13 @@ export class OpsWorker {
     const opening = fresh || diagnose || !jobOpen || (theirTurn && !followUp);
     const readOnly = diagnose && !theirTurn;
     if (opening && !theirTurn && !diagnose) throw new Error(`a new job for the orchestration worker needs a turn ${person.displayName} started with a message of their own, or their own words: ${need()}`);
-    if (opening && !fresh && jobOpen && isMidTurn(h.info)) {
+    if (opening && !fresh && jobOpen && (isMidTurn(h.info) || this.recovering)) {
       throw new Error(`the orchestration worker is busy with your open job (${this.job!.what}), and a new job starts a fresh conversation, which would cut that turn off. Wait for its [ops worker] report, send follow_up: true to add to that job, ops_worker interrupt to end its turn, or fresh: true to cut it off and start over`);
     }
-    if (this.job && this.job.by.userId.toLowerCase() !== person.userId.toLowerCase() && isMidTurn(h.info)) {
+    if (this.job && this.job.by.userId.toLowerCase() !== person.userId.toLowerCase() && (isMidTurn(h.info) || this.recovering)) {
       throw new Error(`the orchestration worker is busy with ${this.job.by.displayName}'s job (${this.job.what}); wait for its turn to end, or ask them`);
     }
+    this.cancelRecovery();
     // Every new job starts a fresh conversation and a fresh process (w738): nothing, no context and no token, carries over from
     // one job to the next, and a job from the other person's orchestrator runs on that person's own pool token. A follow-up
     // within the job keeps both.
@@ -1152,20 +1544,30 @@ export class OpsWorker {
       this.d.store.append(OPS_ID, { kind: 'system', text: `A new job from ${person.displayName}'s orchestrator: a fresh conversation.` });
     }
     if (opening) {
-      this.job = { by: person, at: new Date(this.now()).toISOString(), what: body.replace(/\s+/g, ' ').slice(0, 120), ...(ids.length ? { workIds: ids } : {}), ...(readOnly ? { readOnly: true } : {}) };
-      this.save();
+      this.job = { by: person, at: new Date(this.now()).toISOString(), what: body.replace(/\s+/g, ' ').slice(0, 120), ...(ids.length ? { workIds: ids } : {}), ...(readOnly ? { readOnly: true } : {}), callerSessionId: caller.id };
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);
-    } else if (this.job && (ids.length || (theirTurn && this.job.readOnly))) {
+    } else if (this.job) {
       // A follow-up within the job adds requests to it; one in the person's own turn lifts a read-only job's limit (w7289).
       if (ids.length) this.job.workIds = [...new Set([...(this.job.workIds ?? []), ...ids])];
-      if (theirTurn) delete this.job.readOnly;
-      this.save();
+      if (theirTurn && this.job.readOnly) delete this.job.readOnly;
+      this.job.callerSessionId = caller.id;
     }
     // w7289: a read-only job says so on every message the person's own words did not send.
     const header = !theirTurn && this.job?.readOnly ? `${opsDiagnoseHeader(person.displayName)}\n\n` : '';
+    const fullText = `${header}${body}${ids.length ? opsWorkRule(ids) : ''}`;
+    this.inFlight = {
+      id: randomUUID(),
+      by: person,
+      sentAt: new Date(this.now()).toISOString(),
+      text: fullText,
+      kind: 'orchestrator',
+      ...(this.job?.workIds?.length ? { workIds: [...this.job.workIds] } : {}),
+      callerSessionId: caller.id,
+    };
+    this.save();
     console.log(`ops-worker: message from ${person.userId}'s orchestrator${opening ? ' (a new job)' : ''}${ids.length ? ` for ${ids.join(', ')}` : ''}: ${redactSecrets(body).replace(/\s+/g, ' ').slice(0, 300)}`);
-    this.d.sessions.send(OPS_ID, `${header}${body}${ids.length ? opsWorkRule(ids) : ''}`, 'orchestrator', undefined, { requestedBy: person, ops: 'orchestrator' });
+    this.d.sessions.send(OPS_ID, fullText, 'orchestrator', undefined, { requestedBy: person, ops: 'orchestrator' });
     return `Sent to the orchestration worker (${OPS_ID})${opening ? ` as a new job of ${person.displayName}'s, in a fresh conversation (it remembers nothing of earlier jobs, so the text must stand alone; to continue this job later, send with follow_up: true)` : ' as a follow-up in your open job'}. Its turn's end comes back to you as an [ops worker] message; its transcript is on the dashboard (Orchestration worker) and in agent_transcript ${OPS_ID}.`;
   }
 
@@ -1236,6 +1638,8 @@ export class OpsWorker {
     if (o.workerFence !== undefined && o.workerFence !== 'on' && o.workerFence !== 'off') throw new Error('worker_fence: on or off');
     // w5554: the worker caps' mode, the recovery switch of docs/worker-caps.md (daemon.json `workerCaps`), on every platform.
     if (o.workerCaps !== undefined && !['off', 'warn', 'enforce'].includes(o.workerCaps)) throw new Error('worker_caps: off, warn or enforce');
+    // w5768: the cap on parallel rustc and linker jobs (daemon.json `rustBuildJobs`, docs/worker-caps.md), every OS; 0 clears it (unset: cargo's own default).
+    if (o.rustBuildJobs !== undefined && (!Number.isInteger(o.rustBuildJobs) || o.rustBuildJobs < 0 || o.rustBuildJobs > 256)) throw new Error('rust_build_jobs: a whole number from 1 to 256, or 0 to clear');
     // w5702: the transcript lock's switch (daemon.json `transcriptLock`), Linux only: the macOS fence already seals transcripts.
     if (o.transcriptLock !== undefined && o.transcriptLock !== 'on' && o.transcriptLock !== 'off') throw new Error('transcript_lock: on or off');
     if (o.transcriptLock !== undefined && m.platform !== 'linux') throw new Error(`transcript_lock: Linux only (the macOS fence already does this; docs/transcript-seal.md), and ${m.id} is not a Linux PC`);
@@ -1267,6 +1671,8 @@ export class OpsWorker {
     if (o.longRuns !== undefined && o.longRuns !== 'off' && o.longRuns !== 'warn' && o.longRuns !== 'on') throw new Error('long_runs: off, warn or on');
     // w7013: the runner environment heal (machine/runnerHeal.ts; daemon.json `runnerEnvHeal`), every OS.
     if (o.runnerEnvHeal !== undefined && o.runnerEnvHeal !== 'off' && o.runnerEnvHeal !== 'warn' && o.runnerEnvHeal !== 'enforce') throw new Error('runner_env_heal: off, warn or enforce');
+    // w9597: dead/stalled runner listener self-heal (machine/runnerListenerHeal.ts; daemon.json `runnerListenerHeal`), every OS.
+    if (o.runnerListenerHeal !== undefined && o.runnerListenerHeal !== 'off' && o.runnerListenerHeal !== 'warn' && o.runnerListenerHeal !== 'enforce') throw new Error('runner_listener_heal: off, warn or enforce');
     // w7343: worker isolation (daemon.json `workerIsolation`), every OS: one of ISOLATION_VALUES.
     if (o.workerIsolation !== undefined && !(ISOLATION_VALUES as readonly string[]).includes(o.workerIsolation)) throw new Error('worker_isolation: off, configs, home, path, configs+path or home+path');
     // w7344: the worker ssh switch (server/workerSsh.ts; daemon.json `workerSsh`), every OS.
@@ -1282,9 +1688,9 @@ export class OpsWorker {
     // w5616: each sandbox slot's own Claude Code home (daemon.json `slotClaudeHome`), every OS (lothsahn: workers look as similar as possible).
     if (o.slotClaudeHome !== undefined && o.slotClaudeHome !== 'off' && o.slotClaudeHome !== 'warn' && o.slotClaudeHome !== 'on') throw new Error('slot_claude_home: off, warn or on');
     // w5616: the daemon-held ffu slot lease (daemon.json `ffuSlotLease`), every OS.
-    if (o.ffuSlotLease !== undefined && o.ffuSlotLease !== 'off' && o.ffuSlotLease !== 'on') throw new Error('ffu_slot_lease: off or on');
-    // w8814: daemon.json `ffuCacheShare` (the slots' shared cargo home and sccache store), every OS; off by default, a prototype on LothDesktop only.
-    if (o.ffuCacheShare !== undefined && o.ffuCacheShare !== 'off' && o.ffuCacheShare !== 'on') throw new Error('ffu_cache_share: off or on');
+    if (o.ffuSlotLease !== undefined && o.ffuSlotLease !== 'off' && o.ffuSlotLease !== 'on' && o.ffuSlotLease !== 'start') throw new Error('ffu_slot_lease: off, on or start');
+    // w8814/w9593: daemon.json `ffuCacheShare` (cargo: shared cargo home only; on: shared cargo home + sccache store + drop target on release), every OS; off by default.
+    if (o.ffuCacheShare !== undefined && o.ffuCacheShare !== 'off' && o.ffuCacheShare !== 'cargo' && o.ffuCacheShare !== 'on') throw new Error('ffu_cache_share: off, cargo or on');
     // w8623: the delete rules' switches (daemon.json `ffuTakeSweepMode` w8544, `ffuFirstSweepMode` w8522, `deadSlotCacheMode` w8594, `ffuTakeAdmissionMode` w8726), every OS: the way back and the per-machine switch for their enforce rollout.
     if (o.ffuTakeSweep !== undefined && o.ffuTakeSweep !== 'off' && o.ffuTakeSweep !== 'warn' && o.ffuTakeSweep !== 'on') throw new Error('ffu_take_sweep: off, warn or on');
     if (o.ffuFirstSweep !== undefined && o.ffuFirstSweep !== 'off' && o.ffuFirstSweep !== 'warn' && o.ffuFirstSweep !== 'on') throw new Error('ffu_first_sweep: off, warn or on');
@@ -1349,22 +1755,46 @@ export class OpsWorker {
     if (viaLink) {
       const named = Object.entries(flags).map(([k, v]) => `${k} ${v}`).join(', ');
       console.log(`ops-worker: ${person.userId} asked for a machine update of ${m.id} for ${id}; over its daemon's link${named ? ` (${named})` : ''}`);
-      // w5616: the tools run after an update that turns slotClaudeHome to warn or on, once the new daemon made the homes.
-      const tools = slotHomeTools(o) && this.d.linkTools;
+      // w5616 / w10760: run the tools step after an update that turns slotClaudeHome to warn/on or explicitly requests install_tools.
+      const wantTools = slotHomeTools(o) || o.installTools === true;
+      const tools = wantTools && this.d.linkTools;
+      const restartAfterTools = o.installTools === true && this.d.linkRestart;
+      // w9543: the daemon's grow events for this machine from now on go into the report, and a later grow to this person.
+      if (dev.devDriveMaxGB !== undefined || dev.devDrive || dev.moveToDevDrive) this.watchDevDrive(m.id, id, person, caller.id);
+      const callerSessionId = caller.id;
       void viaLink.then(
         (r) => {
-          this.d.tellOrchestrator(person, linkUpdateMessage(m.id, id, r));
+          this.d.tellOrchestrator(person, linkUpdateMessage(m.id, id, r, this.devDriveWatches.get(m.id.toLowerCase())?.last), callerSessionId);
+          this.devDriveReported(m.id, r);
           if (!r.ok || !tools) return;
           const run = tools(m.id);
-          if (!run) return void this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, new Error('its daemon does not take a tools run over its link now')));
+          if (!run) return void this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, new Error('its daemon does not take a tools run over its link now')), callerSessionId);
           void run.then(
-            (t) => this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, t)),
-            (e) => this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, e as Error)),
+            async (t) => {
+              let restartNote = '';
+              if (t.ok && restartAfterTools) {
+                try {
+                  const rr = restartAfterTools(m.id);
+                  if (rr) {
+                    await rr;
+                    restartNote = '\nPost-tools daemon restart sent so the daemon picks up the newly installed pinned binaries (w10760).';
+                  }
+                } catch (re) {
+                  restartNote = `\nWARNING: post-tools daemon restart failed: ${(re as Error).message}`;
+                }
+              }
+              this.d.tellOrchestrator(person, `${slotHomeToolsMessage(m.id, id, t)}${restartNote}`, callerSessionId);
+            },
+            (e) => this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, e as Error), callerSessionId),
           );
         },
-        (e) => this.d.tellOrchestrator(person, `[machine update for ${id}] ${m.id}'s update over its daemon's link did not run: ${(e as Error).message}. Nothing was changed unless the line says it was; ask again once that is fixed (a daemon offline is updated when it is back, by the next machine_update).`),
+        (e) => this.d.tellOrchestrator(person, `[machine update for ${id}] ${m.id}'s update over its daemon's link did not run: ${(e as Error).message}. Nothing was changed unless the line says it was; ask again once that is fixed (a daemon offline is updated when it is back, by the next machine_update).`, callerSessionId),
       );
-      const toolsNote = tools ? ` Once it is through, the portal runs ${m.id}'s agent tools publish over the link too (w5616: slot_claude_home ${o.slotClaudeHome} makes each slot's home at the daemon's start, and the publish fills it with its plugins), and sends its outcome as a second [machine update] message (2 to 15 minutes; a failure there is a WARNING, the update stands).` : '';
+      const toolsNote = tools
+        ? o.installTools === true
+          ? ` Once it is through, the portal runs ${m.id}'s agent tools step over the link too (w10760: installs pinned tools such as agy and restarts the daemon so it picks up the new binaries), and sends its outcome as a second [machine update] message.`
+          : ` Once it is through, the portal runs ${m.id}'s agent tools publish over the link too (w5616: slot_claude_home ${o.slotClaudeHome} makes each slot's home at the daemon's start, and the publish fills it with its plugins), and sends its outcome as a second [machine update] message (2 to 15 minutes; a failure there is a WARNING, the update stands).`
+        : '';
       return `Updating ${m.id}'s worker install over its daemon's own link (w1596; no ssh, no worker job)${named ? ` with ${named}` : ' with no setting changed'}. The portal sends its update job's report to you as a [machine update] message when it ends (a few minutes; the new daemon takes the agents back, and a daemon that does not come back is put back by the job itself).${toolsNote} It does not close ${id}: tell ${person.displayName} what it says, and close the request with update_work once it is done.${lockNote}${recorded}`;
     }
     // A connected daemon is never sent to ssh (w1918: LothLaptop joined without it; port 22 timed out and nothing said why).
@@ -1381,11 +1811,50 @@ export class OpsWorker {
     const commit = (this.d.portalCommit ?? portalCommit)();
     if (!commit) throw new Error('machine: the portal does not know its own full commit (git rev-parse HEAD in its release), so there is no verified commit to install; nothing was run');
     const command = `ssh ${m.target} '${workerUpdateRemote({ root: m.root, platform: m.platform }, commit, extra)}'`;
-    // w5616: by ssh the same tools run follows, once the new daemon is online (it made the slot homes at its start).
-    const toolsStep = slotHomeTools(o) ? `\n\nOnce list_machines shows ${m.id} online on the new daemon, run this once too (w5616: slot_claude_home ${o.slotClaudeHome}; the agent tools publish fills each slot's Claude Code home the daemon made with its plugins; it restarts nothing). If it fails, report it as a WARNING with its last lines: the update stands.\n\nssh ${m.target} '${workerToolsRemote({ root: m.root, platform: m.platform }, commit)}'` : '';
+    // w5616 / w10760: by ssh the same tools run follows, once the new daemon is online.
+    const toolsStep = (slotHomeTools(o) || o.installTools === true) ? `\n\nOnce list_machines shows ${m.id} online on the new daemon, run this once too (${o.installTools === true ? 'w10760: install_tools installs pinned tools such as agy; restart the daemon afterwards if new binaries were placed' : `w5616: slot_claude_home ${o.slotClaudeHome}; the agent tools publish fills each slot's Claude Code home the daemon made with its plugins; it restarts nothing`}). If it fails, report it as a WARNING with its last lines: the update stands.\n\nssh ${m.target} '${workerToolsRemote({ root: m.root, platform: m.platform }, commit)}'` : '';
     const what = extra ? `with these settings changed: ${extra}` : 'with no setting changed';
     const text = `[machine update for ${id}, approved by ${person.displayName} through that request] Update ${m.id}'s worker install ${what}. Run exactly this, once, and nothing else on the machine (docs/worker-install.md, "Updating"; it asks nothing, keeps every other setting, the machine's own credential and the PATH, restarts the daemon; never issue a credential for it):\n\n${command}\n\nThen check with list_machines that ${m.id} is online again${extra ? ' and shows the new limits' : ''}, and report what the update printed (the \`~ key: before -> after\` lines) and what the portal sees.${toolsStep}${dev.moveToDevDrive ? ` This one moves the sandboxes onto a Dev Drive (docs/worker-install.md, "The Dev Drive"): it refuses, naming them, while an agent is in a sandbox or a Unity editor runs from one, and then nothing has changed: report which and stop. When it can go ahead it takes an hour or more (it saves each sandbox's work on its branch first, moves the Library seed, and re-creates each sandbox): run it in the background and read its output until it ends, never twice at once, and never interrupt it; if it stops half way, run the same command again (it picks up where it stopped). Report the free space on the root's drive before and after (\`Get-PSDrive <letter>\` on the machine) and the sandboxes it moved.` : dev.devDrive ? ' This one also makes the Dev Drive (docs/worker-install.md, "The Dev Drive") but moves no sandbox; report the letter it chose and the size it printed.' : ''}`;
     return `${this.send(caller, text, false, [id], true)}${lockNote}${recorded}`;
+  }
+
+  /**
+   * w10760: daemon-link machine update (+ optional tools + post-tools daemon restart) for a worker-root machine in a project
+   * cell, forwarded from the hub's ops_worker over the signed hub<->cell internal channel. Same approval gates as machineInstall:
+   * Lothsahn's or Ben's own orchestrator on the hub, for one of that person's own open requests.
+   */
+  async cellMachineInstall(
+    caller: SessionInfo | undefined,
+    o: { project: string; machine: string; workId: string } & MachineUpdateSettings,
+  ): Promise<string> {
+    const person = opsAllowedOrchestrator(caller);
+    if (!person || !caller) throw new Error(OPS_REFUSED);
+    const id = o.workId.trim().toLowerCase();
+    if (!/^w\d+$/.test(id)) throw new Error(`work_id: a request id like "w847", not "${o.workId}"`);
+    const own = this.d.ownRequestProblem ? this.d.ownRequestProblem(id, person.userId) : 'this portal does not link ops jobs to requests';
+    if (own) throw new Error(`work_id: ${own} (a machine update runs for an open request of ${person.displayName}'s own, which is their approval of it)`);
+    const project = o.project.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]{1,31}$/.test(project)) throw new Error(`project: a project cell id like "lens-scout", not "${o.project}"`);
+    const machine = o.machine.trim().toLowerCase();
+    if (!MACHINE_ID.test(machine)) throw new Error(`machine: not a valid machine id "${o.machine}"`);
+    if (o.playerMaxFps !== undefined || o.playerRefusedArgs !== undefined) {
+      throw new Error('player_max_fps and player_refused_args are portal record settings and cannot be sent over /internal/machine-update');
+    }
+    const nums = { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity };
+    for (const [k, v] of Object.entries(nums)) {
+      if (v !== undefined && (!Number.isInteger(v) || v < 1 || v > 16)) throw new Error(`${k}: a whole number from 1 to 16`);
+    }
+    if (o.devDriveMaxGB !== undefined && (!Number.isInteger(o.devDriveMaxGB) || o.devDriveMaxGB < 50 || o.devDriveMaxGB > 65536)) {
+      throw new Error('dev_drive_max_gb: a whole number of GB from 50 to 65536');
+    }
+    if (o.rustBuildJobs !== undefined && (!Number.isInteger(o.rustBuildJobs) || o.rustBuildJobs < 0 || o.rustBuildJobs > 256)) {
+      throw new Error('rust_build_jobs: a whole number from 1 to 256, or 0 to clear');
+    }
+    if (!this.d.cellMachineUpdate) throw new Error('this portal has no project cells configured for cell machine updates');
+    const flags = machineUpdateLinkFlags(o);
+    const tools = o.installTools === true || slotHomeTools(o);
+    const restartAfterTools = o.installTools === true;
+    return this.d.cellMachineUpdate({ project, machine, workId: id, person, flags, tools, restartAfterTools, callerSessionId: caller.id });
   }
 
   /**
@@ -1404,17 +1873,19 @@ export class OpsWorker {
     const at = new Date(this.now());
     const h = this.handle();
     // A deploy or a restart is a new job too (w1133), so it never lands in a turn the worker is still in, anyone's.
-    if (this.job && isMidTurn(h.info)) {
+    if (this.job && (isMidTurn(h.info) || this.recovering)) {
       throw new Error(`the orchestration worker is busy with ${this.job.by.userId.toLowerCase() === person.userId.toLowerCase() ? 'your' : `${this.job.by.displayName}'s`} job (${this.job.what}); wait for its turn to end (an [ops worker] report), or ops_worker interrupt it, then ask again`);
     }
     const grant = { by: person.userId, name: person.displayName, at: at.toISOString(), expires: new Date(at.getTime() + o.ms).toISOString() };
     fs.writeFileSync(path.join(path.dirname(this.d.file), o.file), `${JSON.stringify(grant)}\n`, { mode: 0o600 });
-    return { person, ids, at, grant, h };
+    return { person, ids, at, grant, h, callerSessionId: caller.id };
   }
 
   /** Such an action is a new job too: a fresh conversation and process, on this person's token (the restart that follows resumes it). */
   private openGrantedJob(g: ReturnType<OpsWorker['grantFor']>, what: string, label: string) {
-    this.job = { by: g.person, at: g.at.toISOString(), what, ...(g.ids.length ? { workIds: g.ids } : {}) };
+    this.cancelRecovery();
+    this.inFlight = undefined;
+    this.job = { by: g.person, at: g.at.toISOString(), what, ...(g.ids.length ? { workIds: g.ids } : {}), callerSessionId: g.callerSessionId };
     this.save();
     if (!isMidTurn(g.h.info)) {
       if (g.h.live) g.h.stop(true);
@@ -1432,7 +1903,7 @@ export class OpsWorker {
   deploy(caller: SessionInfo | undefined, note = '', workIds: readonly string[] = [], words?: string): string {
     const g = this.grantFor(caller, { noun: 'deploy', file: OPS_GRANT, ms: OPS_LIMITS.deployGrantMs }, workIds, words ?? note);
     const { person, ids, grant } = g;
-    this.deploying = { by: person, at: g.at.toISOString() };
+    this.deploying = { by: person, at: g.at.toISOString(), callerSessionId: g.callerSessionId };
     this.lastDeploy = this.deploying;
     this.openGrantedJob(g, 'deploy the portal (fffctl update)', 'a deploy');
     console.log(`ops-worker: ${person.userId} asked for a portal deploy in a turn of their own; grant until ${grant.expires}`);
@@ -1456,7 +1927,7 @@ Report to ${person.displayName}: the commit before, the commit after, whether it
   restart(caller: SessionInfo | undefined, note = '', workIds: readonly string[] = [], words?: string): string {
     const g = this.grantFor(caller, { noun: 'restart', file: OPS_RESTART_GRANT, ms: OPS_LIMITS.restartGrantMs }, workIds, words ?? note);
     const { person, ids, grant } = g;
-    this.restarting = { by: person, at: g.at.toISOString() };
+    this.restarting = { by: person, at: g.at.toISOString(), callerSessionId: g.callerSessionId };
     this.openGrantedJob(g, 'restart the portal (fffctl restart)', 'a restart');
     console.log(`ops-worker: ${person.userId} asked for a portal restart in a turn of their own; grant until ${grant.expires}`);
     const text = `[restart] ${person.displayName} asked, in a turn of their own, for a plain portal restart (fffctl restart): no new code, no build. It is a soft restart, like the deploy's: only the portal process restarts. The workers on the machines keep running and the new portal takes them back; none is stopped, restarted or asked to wrap up.${note.trim() ? ` Their words: ${note.trim()}` : ''}
@@ -1480,7 +1951,7 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
     const asked = [...new Set((workIds ?? []).map((x) => x.trim().toLowerCase()).filter(Boolean))];
     const stray = asked.find((x) => !mine.includes(x));
     if (stray) throw new Error(`work_ids: ${stray} is not a request of this job (${mine.length ? mine.join(', ') : 'it names none'})`);
-    return { person: job.by, workIds: asked.length ? asked : [...mine] };
+    return { person: job.by, workIds: asked.length ? asked : [...mine], ...(job.callerSessionId ? { callerSessionId: job.callerSessionId } : {}) };
   }
 
   /**
@@ -1493,14 +1964,14 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
     const person = authority?.person;
     if (!person || !OPS_PEOPLE.includes(person.userId.toLowerCase())) throw new Error('a timer of the orchestration worker fires only for Lothsahn\'s or Ben\'s job');
     const h = this.handle();
-    if (isMidTurn(h.info)) throw new Error('the orchestration worker is mid-turn');
+    if (isMidTurn(h.info) || this.recovering) throw new Error('the orchestration worker is mid-turn');
     const open = authority.workIds.filter((id) => this.d.workProblem && !this.d.workProblem([id]));
     const closed = authority.workIds.filter((id) => !open.includes(id));
     const jobOpen = !!this.job && this.job.by.userId.toLowerCase() === person.userId.toLowerCase() && this.now() - Date.parse(this.job.at) < OPS_LIMITS.jobMs;
     if (!jobOpen) {
       if (h.live) h.stop(true);
       delete h.info.sdkSessionId;
-      this.job = { by: person, at: new Date(this.now()).toISOString(), what: `a timer of ${person.displayName}'s job: ${text.split('\n')[0].slice(0, 100)}`, ...(open.length ? { workIds: open } : {}) };
+      this.job = { by: person, at: new Date(this.now()).toISOString(), what: `a timer of ${person.displayName}'s job: ${text.split('\n')[0].slice(0, 100)}`, ...(open.length ? { workIds: open } : {}), ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}) };
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);
       this.d.store.append(OPS_ID, { kind: 'system', text: `A timer of ${person.displayName}'s job fired: a fresh conversation.` });
@@ -1509,18 +1980,39 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
     }
     // Its turn's end goes to this person's orchestrator (turnEnded), even after another person's job.
     h.info.lastRequestedBy = person;
-    this.save();
     const gone = closed.length ? `\n\n(${closed.join(', ')}: closed or unknown in the ledger now. If this timer's job was for ${closed.length > 1 ? 'them' : 'it'}, cancel_timer it and say so.)` : '';
+    const fullText = `${text}${open.length ? opsWorkRule(open) : ''}${gone}`;
+    const callerSessionId = authority.callerSessionId ?? this.job?.callerSessionId;
+    this.inFlight = {
+      id: randomUUID(),
+      by: person,
+      sentAt: new Date(this.now()).toISOString(),
+      text: fullText,
+      kind: 'timer',
+      ...(open.length ? { workIds: [...open] } : {}),
+      ...(callerSessionId ? { callerSessionId } : {}),
+    };
+    this.save();
     console.log(`ops-worker: a timer fired for ${person.userId}'s job${open.length ? ` (${open.join(', ')})` : ''}${jobOpen ? '' : ', a fresh conversation'}`);
-    this.d.sessions.send(OPS_ID, `${text}${open.length ? opsWorkRule(open) : ''}${gone}`, 'system', undefined, { requestedBy: person, ops: 'timer' });
+    this.d.sessions.send(OPS_ID, fullText, 'system', undefined, { requestedBy: person, ops: 'timer' });
   }
 
   /** Stop or interrupt it: Lothsahn's or Ben's own orchestrator, any turn (a stop is always safe). */
   async control(caller: SessionInfo | undefined, action: 'stop' | 'interrupt'): Promise<string> {
     const person = opsAllowedOrchestrator(caller);
     if (!person) throw new Error(OPS_REFUSED);
+    const wasRecovering = this.recovering || !!this.inFlight;
+    this.cancelRecovery();
+    if (this.inFlight) {
+      this.inFlight = undefined;
+      this.save();
+    }
     const h = this.d.sessions.sessions.get(OPS_ID);
-    if (!h || !h.live) return 'The orchestration worker has no process running.';
+    if (!h || !h.live) {
+      return wasRecovering
+        ? 'Cancelled pending post-restart recovery of the orchestration worker; no process is running.'
+        : 'The orchestration worker has no process running.';
+    }
     if (action === 'interrupt') {
       await h.interrupt();
       return 'Interrupted its turn; its process and conversation stay.';
@@ -1534,7 +2026,8 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
   status(): string {
     const h = this.d.sessions.sessions.get(OPS_ID);
     const i = h?.info;
-    const state = !i ? 'never started' : `${i.status}${h?.live ? '' : ' (no process)'}, last active ${i.lastActivityAt}, ${i.turns} turn(s), $${i.costUsd.toFixed(2)} so far`;
+    const rec = this.recovering ? ' (recovering after portal restart, waiting for previous process to exit)' : '';
+    const state = !i ? `never started${rec}` : `${i.status}${h?.live ? '' : ' (no process)'}${rec}, last active ${i.lastActivityAt}, ${i.turns} turn(s), $${i.costUsd.toFixed(2)} so far`;
     const job = this.job ? `job of ${this.job.by.displayName} since ${this.job.at}: ${this.job.what}` : 'no job yet';
     return `Orchestration worker ${OPS_ID} (portal VM, account fff-ops; not game capacity): ${state}; ${job}. Model ${OPS_LIMITS.model} (or the Default model of the job's person, w8628), effort ${OPS_LIMITS.effort}, $${OPS_LIMITS.budgetUsd} a process, stopped after ${OPS_LIMITS.idleStopMs / 60_000} min idle, a turn interrupted after ${OPS_LIMITS.turnMaxMs / 3_600_000} h. Only Lothsahn's and Ben's own orchestrators message it (ops_worker).`;
   }
@@ -1544,24 +2037,44 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
     return ['', '## Orchestration worker (the portal VM; not game capacity, not counted in any limit)', `- ${this.status()}`];
   }
 
-  /** Its turn ended: the person whose orchestrator sent the last message hears it, as a worker's would. */
-  private turnEnded(s: SessionHandle, text: string) {
-    if (s.info.kind !== 'ops') return;
-    const who = s.info.lastRequestedBy ?? this.job?.by;
-    if (!who) return;
-    // A job sent for ledger requests (w631): its DONE and still-open lines for them, and what the ledger did with them.
+  /** Record a result as soon as it arrives so a portal restart before turnEnd still preserves it (w10644). */
+  private resultReceived(s: SessionHandle) {
+    if (s.info.kind !== 'ops' || !this.inFlight) return;
+    if (!s.info.lastResult?.trim()) return;
+    this.inFlight.result = s.info.lastResult;
+    this.save();
+  }
+
+  /** Deliver a completed or preserved turn's result to the requester's orchestrator (and update linked ledger requests). */
+  private deliverTurnResult(info: SessionInfo, who: Requester, text: string, workIds?: readonly string[], note = '', callerSessionId?: string): boolean {
     let ledger: string[] = [];
-    if (this.job?.workIds?.length && this.d.workTurnEnded) {
+    if (workIds?.length && this.d.workTurnEnded) {
       try {
-        ledger = this.d.workTurnEnded(s.info, text, { workIds: this.job.workIds, by: this.job.by });
+        ledger = this.d.workTurnEnded(info, text, { workIds, by: this.job?.by ?? who });
       } catch (e) {
         console.warn('ops-worker: the ledger could not read its report:', (e as Error).message);
       }
     }
     try {
-      this.d.tellOrchestrator(who, `[ops worker] finished a turn${this.job ? ` (job: ${this.job.what})` : ''}:\n${redactSecrets(text || s.info.lastResult || '(no text)').slice(0, 4000)}${ledger.length ? `\n\n[ledger] ${ledger.join('; ')}` : ''}`);
+      this.d.tellOrchestrator(who, `[ops worker] finished a turn${note}${this.job ? ` (job: ${this.job.what})` : ''}:\n${redactSecrets(text || '(no text)').slice(0, 4000)}${ledger.length ? `\n\n[ledger] ${ledger.join('; ')}` : ''}`, callerSessionId);
+      return true;
     } catch (e) {
       console.warn('ops-worker: could not tell the orchestrator:', (e as Error).message);
+      return false;
+    }
+  }
+
+  /** Its turn ended: the person whose orchestrator sent the last message hears it, as a worker's would. */
+  private turnEnded(s: SessionHandle, text: string) {
+    if (s.info.kind !== 'ops') return;
+    const who = s.info.lastRequestedBy ?? this.job?.by;
+    if (!who) return;
+    const workIds = this.inFlight?.workIds ?? this.job?.workIds;
+    const callerSessionId = this.inFlight?.callerSessionId ?? this.job?.callerSessionId;
+    const delivered = this.deliverTurnResult(s.info, who, text || s.info.lastResult || '(no text)', workIds, '', callerSessionId);
+    if (delivered && this.inFlight) {
+      this.inFlight = undefined;
+      this.save();
     }
   }
 

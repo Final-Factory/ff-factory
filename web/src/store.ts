@@ -3,9 +3,11 @@ import type { AppState, ServerEvent, SessionInfo, TranscriptEvent } from '../../
 import { api, connectSocket, setNoAccessHandler, setProjectDownHandler, setUnauthorizedHandler, UnauthorizedError, type Me, type ProjectTab, type WsStatus } from './api';
 import { noteServedBuild } from './freshness';
 import { initNotifications, onNotice } from './notify';
+import { forgetPortalUrls, rememberPortalUrls, warmOfflineShell } from './altUrl';
 import { noteMachineStats, PageBaseContext, setKeptHash } from './util';
 import { SOCKET_FAILURE_CHECK_MS, SOCKET_STATE_REFRESH_MS } from '../../shared/socketPolicy';
 import { sessionsHave } from '../../shared/pageSessions';
+import { tabsWithWaiting } from '../../shared/waiting';
 import { afterLogin } from '../../shared/afterLogin';
 import { setMasterOpen } from './master';
 import { isPortalHash } from '../../shared/ledgerScope';
@@ -83,6 +85,8 @@ export interface StoreState {
   answered: Record<string, AnsweredCard>;
   /** w6825: the Waiting on you list's open card (an OnYouItem key); null opens the first one not yet answered. */
   waitOpen: string | null;
+  /** w9956: how many times a card was asked for, so asking again for the open one still brings it into view and flashes it. */
+  waitOpenN: number;
 }
 
 export interface AnsweredCard {
@@ -137,6 +141,7 @@ let state: StoreState = {
   sessionLookups: {},
   answered: {},
   waitOpen: null,
+  waitOpenN: 0,
 };
 
 const listeners = new Set<() => void>();
@@ -303,6 +308,9 @@ function applyEvent(ev: ServerEvent) {
       return;
     case 'accounts':
       set((s) => (s.app ? { app: { ...s.app, accounts: ev.accounts } } : {}));
+      return;
+    case 'antigravity':
+      set((s) => (s.app ? { app: { ...s.app, antigravity: ev.antigravity } } : {}));
       return;
     case 'machine_stats':
       set((s) => {
@@ -535,6 +543,7 @@ setUnauthorizedHandler(() => {
   forgetPageCache(true);
   // w8938: the login is gone, and so is its tab bar: whoever signs in next is asked for theirs.
   forgetTabs();
+  forgetPortalUrls();
   set({ auth: 'needed', shell: null, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined });
 });
 
@@ -593,6 +602,18 @@ function refreshTabsLater() {
   window.addEventListener('focus', () => refreshTabs());
 }
 
+/**
+ * w9032 (lothsahn: "The tab just went to zero", a minute after its cards closed): the shown project's own count, from the
+ * list its page works out from the live state (attention.tsx, shared/waiting.ts onYou, the same list /api/projects counts),
+ * so its tab badge moves with the cards, not at the next minute's poll. `base` is the page's PageBaseContext ('' for the hub).
+ */
+export function setTabWaiting(base: string, waiting: number) {
+  set((s) => {
+    const tabs = tabsWithWaiting(s.tabs, base, waiting);
+    return tabs ? { tabs } : {};
+  });
+}
+
 export function refreshTabs() {
   refreshTabsLater();
   const my = tabsEpoch;
@@ -632,8 +653,6 @@ export function refreshTabs() {
             set({ auth: 'ok', app: null, shell: null });
             return;
           }
-        } else if (!isPortalHash(h) && (!h || h === '#' || h === '#/')) {
-          setMasterOpen(true);
         }
       }
     },
@@ -733,10 +752,12 @@ function gotState(next: AppState) {
   stateAt = Date.now();
   // w8938: the bar with the page's first paint, from this browser's copy, until the hub's answer lands.
   set({ app: got.app, auth: 'ok', shell: null, ...savedTabs(got.app.me?.userId) });
+  rememberPortalUrls(got.app.config);
   if (got.missing.length) void fetchSessions(got.missing, false);
   if (!notificationsStarted) {
     notificationsStarted = true;
     void initNotifications();
+    void warmOfflineShell();
   }
   savePageSoon();
 }
@@ -917,7 +938,14 @@ export function switchProject(path: string, replace = false, hash?: string) {
     // The page's own project: only the route moves (a card's request link in the All projects view, w8983). w8997: from
     // the All projects view's Dispatcher or Workers, the project's tab goes back to its own page, where it was left.
     const to = hash ?? (isPortalHash(location.hash) ? (lastRoute.get(path) ?? '#/') : undefined);
-    if (to !== undefined) location.hash = to;
+    if (to !== undefined) {
+      if (to === '') {
+        history.pushState(null, '', path);
+        dispatchEvent(new HashChangeEvent('hashchange'));
+      } else {
+        location.hash = to;
+      }
+    }
     return;
   }
   const url = path + (hash ?? lastRoute.get(path) ?? '');
@@ -1168,6 +1196,7 @@ export async function logout() {
   } finally {
     forgetPageCache(true);
     forgetTabs();
+    forgetPortalUrls();
     set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }
@@ -1215,7 +1244,7 @@ export function noteAnswered(cardId: string, question: string, text: string) {
 
 /** w6825: open this item's card in the Waiting on you list (null: the first one not answered). */
 export function openWait(key: string | null) {
-  set({ waitOpen: key });
+  set((s) => ({ waitOpen: key, waitOpenN: s.waitOpenN + 1 }));
 }
 
 /** Open the details of this sandbox or machine when its page shows (null: done). */
@@ -1241,6 +1270,27 @@ export function hidePersonMessages(sessionId: string, ids: string[], hidden: boo
     const now = hidden ? [...new Set([...was, ...ids])] : was.filter((id) => !ids.includes(id));
     return { clearing: { ...s.clearing, [sessionId]: now } };
   });
+}
+
+/**
+ * w9430: a clear still in its undo window, per chat, as the bubble's function that sends it now. The person's next message
+ * sends it first (flushPendingClear), so the server lists no [for you] message they just cleared beside that message, and
+ * the orchestrator is never told to close one that is already gone.
+ */
+const pendingClears = new Map<string, () => Promise<unknown>>();
+
+/** The bubble has a clear waiting in its undo window (or none any more: undefined). */
+export function setPendingClear(sessionId: string, flush: (() => Promise<unknown>) | undefined) {
+  if (flush) pendingClears.set(sessionId, flush);
+  else pendingClears.delete(sessionId);
+}
+
+/** Sends a clear waiting in its undo window now, before a message of the person's: resolves once the server has it. */
+export async function flushPendingClear(sessionId: string): Promise<void> {
+  const flush = pendingClears.get(sessionId);
+  if (!flush) return;
+  pendingClears.delete(sessionId);
+  await flush().catch(() => undefined);
 }
 
 export function clearReply(sessionId: string) {

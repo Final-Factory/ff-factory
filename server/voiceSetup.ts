@@ -65,6 +65,27 @@ export function voicePaths(v: Pick<VoiceConfig, 'toolsDir'>): VoicePaths {
   };
 }
 
+/**
+ * w9769: Hugging Face's own folder (its hub cache, the xet chunk cache, a token) inside toolsDir. Unset, huggingface_hub
+ * uses $XDG_CACHE_HOME/huggingface, else ~/.cache/huggingface: the person's profile, outside the worker install folder (7.1 GB
+ * of models there on m5). The setup's model download and the running workers (PyWorker) both get it.
+ */
+export const hfHome = (v: Pick<VoiceConfig, 'toolsDir'>) => path.join(v.toolsDir, 'hf-home');
+
+/** The setup's environment: uv's cache, uv's Python and Hugging Face's folder all inside toolsDir, nothing in the user profile. */
+export function voiceSetupEnv(v: Pick<VoiceConfig, 'toolsDir'>, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...base,
+    UV_CACHE_DIR: path.join(v.toolsDir, 'uv-cache'),
+    UV_PYTHON_INSTALL_DIR: path.join(v.toolsDir, 'python'),
+    UV_PYTHON_PREFERENCE: 'only-managed',
+    UV_NO_PROGRESS: '1',
+    HF_HOME: hfHome(v),
+    HF_HUB_DISABLE_TELEMETRY: '1',
+    HF_HUB_DISABLE_PROGRESS_BARS: '1',
+  };
+}
+
 /** Where a Whisper model's files live once downloaded ("large-v3-turbo" -> <models>/large-v3-turbo). */
 export function modelDir(v: Pick<VoiceConfig, 'toolsDir' | 'model'>) {
   return path.join(voicePaths(v).models, v.model.replace(/[^\w.-]+/g, '_'));
@@ -215,16 +236,7 @@ export async function setupVoice(v: VoiceConfig, log: (s: string) => void = cons
   try {
     log(`voice setup: ${why ?? 'forced'}`);
     const uv = await findUv(v, log);
-    // Keep uv's cache and its Python inside toolsDir: nothing lands in the user profile.
-    const env = {
-      ...process.env,
-      UV_CACHE_DIR: path.join(v.toolsDir, 'uv-cache'),
-      UV_PYTHON_INSTALL_DIR: path.join(v.toolsDir, 'python'),
-      UV_PYTHON_PREFERENCE: 'only-managed',
-      UV_NO_PROGRESS: '1',
-      HF_HUB_DISABLE_TELEMETRY: '1',
-      HF_HUB_DISABLE_PROGRESS_BARS: '1',
-    };
+    const env = voiceSetupEnv(v);
     const long = { env, timeoutMs: 60 * 60_000 };
 
     if (force || setupNeeded(v, 'stt')) {

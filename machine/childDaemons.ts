@@ -104,7 +104,7 @@ export function readChildFence(appDir: string): ChildFence | undefined {
 }
 
 /** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's. */
-const COPIED = ['workerFence', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
+const COPIED = ['ffuTakeAdmissionMode', 'workerFence', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
 
 /** The machine-wide managers a parent runs for the whole machine (runners, CI hooks, bench quiet): off in a child. */
 const MACHINE_WIDE_OFF = {
@@ -117,13 +117,16 @@ const MACHINE_WIDE_OFF = {
   ciHookRestart: 'off',
   licenseClientHeal: 'off',
   runnerEnvHeal: 'off',
+  runnerListenerHeal: 'off',
   benchQuiet: 'off',
   runnerFirstMode: 'off',
+  runnerTargetMode: 'off',
   ffuFirstSweepMode: 'off',
   helperHeal: 'off',
   liveRunGuard: 'off',
   ffuTakeSweepMode: 'off',
   deadSlotCacheMode: 'off',
+  idleSlotCacheFloorMode: 'off',
 } as const;
 
 /**

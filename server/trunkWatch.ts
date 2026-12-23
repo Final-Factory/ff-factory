@@ -1,0 +1,558 @@
+// w9701: the GitHub half of a trunk-red hold and a mass merge (the pure half, and why, is server/trunkHold.ts). Each look of
+// the blocker watch, at most once every TRUNK_LOOK_MS a repo, for every repo of REPO_CI (Final-Factory/ffu and FF1):
+//   1. reads the pull request gate runs that failed in the last two hours, and the build error of each one's log (once a run);
+//   2. with no trunk-red hold on the repo, holds PR CI when two branches failed on the same error (detectBreak); with one,
+//      adds new failures on its break to it and clears it once the trunk changed the broken file or went green;
+//   3. under any hold of the repo (trunk-red, or an operator's mass merge), cancels the pull request gate runs that have not
+//      finished but a fix's, the hold's own pull requests and its batch request's, counting them on the hold; while a mass
+//      merge merges, also the trunk's own runs it would start, then dispatches one trunk check once it has merged, again
+//      for each new trunk commit while that check fails, and clears it once one passes.
+// It never merges, closes or blocks a pull request, never cancels a tag's or a release branch's run, and never re-runs one.
+// Holding the requests whose CI waits there, and waking them paced when a hold clears, is Orchestrators' (ciHoldCatch,
+// ciHoldsPass), as for an owner's hold (w7945).
+import type { Runner } from './githubTokens.ts';
+import type { CiHold, TrunkBreak } from '../shared/types.ts';
+import { REPO_CI, builtIn, cancelRun, changedFiles, commitContains, dispatch, commitNames, jobLog, latestFileCommit, listRuns, NOT_DONE, prFacts, prMerge, prNames, prOfRun, runCreatedAt, runJobs, runOf, trunkCommits, trunkTip, unfinishedRuns, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
+import { addToBreak, cancelPlan, detectBreak, detectTestBreak, firstBuildError, isFix, passEvidence, pickProbe, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
+
+/** How often a repo is read (the blocker watch looks every minute; CI is read every two). */
+export const TRUNK_LOOK_MS = 2 * 60_000;
+/** Logs read in one look of one repo, at most (a log is a few hundred kB): the rest wait for the next look. */
+const LOGS_A_LOOK = 8;
+
+/** What the trunk watch needs of the ledger (Orchestrators). */
+export interface TrunkHoldsLedger {
+  /** Every CI hold, cleared ones too, each with whether the request it is kept on is open (true for the portal's own). */
+  allCiHolds(): { h: CiHold; holderOpen: boolean }[];
+  /** Keep a portal hold (trunk-red), new or changed. */
+  putRepoCiHold(h: CiHold): void;
+  /** Persist a change to a hold kept on a request (a mass merge's phase, its counts). */
+  saveCiHold(h: CiHold): void;
+  /** Clear a hold (either kind), with why: its held requests are then woken, paced (ciHoldsPass). */
+  clearCiHold(h: CiHold, why: string): void;
+  /** The pull requests (numbers in its repo) whose runs a hold lets through: its own, and its request's own CI waits'. */
+  ciHoldThrough(h: CiHold): number[];
+  /** w10234: file or raise one frantic fix request for a newly detected trunk-red hold (returns its id and action). */
+  ensureTrunkFix?: (h: CiHold, c: RepoCi) => { id: string; action: 'filed' | 'raised' | 'existing' } | undefined;
+  /** w10234: PR numbers currently linked to any open red-main fix in h.repo (never cancelled or held). */
+  trunkFixPrs?: (h: CiHold) => number[];
+  /** w10234: PR numbers linked to this hold's own fixRequest/fixPr, or to a request naming its test (w10270): their merge clears it. */
+  holdFixPrs?: (h: Pick<CiHold, 'repo' | 'trunk'>) => number[];
+  /** w10270: raise or file one fix request for a test that fails now and then (no hold is set for it). */
+  ensureFlakyFix?: (c: RepoCi, brk: TrunkBreak) => { id: string; action: 'filed' | 'raised' | 'existing' } | undefined;
+}
+
+export interface TrunkWatchDeps {
+  ledger: TrunkHoldsLedger;
+  /** The gh runner for a repo's reads and cancels (the portal's token for it). */
+  gh: (repo: string) => Runner;
+  now?: () => number;
+  repos?: readonly RepoCi[];
+  log?: (line: string) => void;
+  /** w10234: recent PR gate test failures from test_history (catches inherited-from-main failures too). */
+  testFailures?: (repo: string, sinceIso: string) => Promise<TestFailure[]> | TestFailure[];
+  /** w10234: recent passing runs of a test from test_history (master-batch + pr-gate), to reject stale breaks and clear holds. */
+  testPasses?: (repo: string, test: string, sinceIso: string) => Promise<TestPass[]> | TestPass[];
+  /** w10234: ISO floor (when the rule was deployed) — test failures from before this time are never counted. */
+  testBreakSince?: string;
+}
+
+export class TrunkWatch {
+  private lastLook = new Map<string, number>();
+  /** run id → its first build error, or null: not a build break (read once a run). */
+  private read = new Map<number, BuildFailure | null>();
+  /** `${repo}#${pr}@${head}` → whether that pull request is the trunk's fix (it changes the broken file or is marked). */
+  private fixes = new Map<string, boolean>();
+  /** w10234: run id → GitHub Actions created_at ISO (cached so each run is fetched at most once). */
+  private runCreated = new Map<number, string>();
+  /** w10270: whether a trunk commit's or a pull request head's diff names a test, by `<commit or pr@head> <test>` (read once). */
+  private named = new Map<string, boolean>();
+  /** w10270: what was last said of a test no hold was set for (said once, not every look). */
+  private said = new Map<string, string>();
+  private busy = false;
+
+  private d: TrunkWatchDeps;
+
+  constructor(d: TrunkWatchDeps) {
+    this.d = d;
+  }
+
+  private now() {
+    return this.d.now?.() ?? Date.now();
+  }
+
+  private log(line: string) {
+    (this.d.log ?? console.log)(`trunk hold: ${line}`);
+  }
+
+  /** One look of every repo that is due. Never throws: a repo whose reads fail is looked at again next time. */
+  async tick(): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      for (const c of this.d.repos ?? REPO_CI) {
+        const now = this.now();
+        if (now - (this.lastLook.get(c.repo) ?? 0) < TRUNK_LOOK_MS) continue;
+        this.lastLook.set(c.repo, now);
+        try {
+          await this.look(c);
+        } catch (e) {
+          this.log(`${c.repo}: ${(e as Error).message}`);
+        }
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private holds(c: RepoCi) {
+    return this.d.ledger.allCiHolds().filter(({ h }) => h.repo.toLowerCase() === c.repo.toLowerCase());
+  }
+
+  /** One repo's look (public for tests). */
+  async look(c: RepoCi): Promise<void> {
+    const gh = this.d.gh(c.repo);
+    const now = this.now();
+    const all = await this.failures(gh, c, now);
+    // Only failures after the last trunk-red hold cleared: an older one's base is the trunk before its fix, and would clear the new hold at once.
+    const last = this.holds(c).filter(({ h }) => h.kind === 'trunk-red' && h.cleared).map(({ h }) => h.cleared!.at).sort().pop();
+    const fails = last ? all.filter((f) => (Date.parse(f.at) || 0) > (Date.parse(last) || 0)) : all;
+    const deployFloorMs = Date.parse(this.d.testBreakSince ?? '') || 0;
+    const testFloorMs = Math.max(now - TRUNK_DETECT_WINDOW_MS, Date.parse(last ?? '') || 0, deployFloorMs);
+    const testSince = new Date(testFloorMs).toISOString();
+    const allTestFails = this.d.testFailures ? await Promise.resolve(this.d.testFailures(c.repo, testSince)).catch(() => [] as TestFailure[]) : [];
+    const minTestAtMs = Math.max(Date.parse(last ?? '') || 0, deployFloorMs);
+    const testFails = minTestAtMs ? allTestFails.filter((f) => (Date.parse(f.at) || 0) > minTestAtMs) : allTestFails;
+    // 2. A trunk-red hold: detected, grown, cleared.
+    const mass = this.holds(c).find(({ h }) => h.kind === 'mass-merge' && !h.cleared);
+    let red = this.holds(c).find(({ h }) => h.kind === 'trunk-red' && !h.cleared)?.h;
+    if (red?.trunk) {
+      let grew = false;
+      if (red.trunk.kind === 'test') {
+        for (const f of testFails) {
+          const isNew = `test:${f.test}` === red.trunk.key && !red.trunk.runs.includes(f.run);
+          const created = isNew ? ((await this.createdAtOf(gh, c, f.run)) ?? f.started ?? f.at) : '';
+          // A run from before the break's first failure says nothing new about it.
+          if (isNew && (Date.parse(created) || 0) < (Date.parse(red.trunk.since ?? '') || 0)) continue;
+          if (isNew && (Date.parse(created) || 0) > (Date.parse(red.trunk.latestFailAt ?? '') || 0)) red.trunk.latestFailAt = new Date(created).toISOString();
+          if (addToBreak(red.trunk, { key: `test:${f.test}`, run: f.run, branch: f.branch, ...(f.base ? { base: f.base } : {}), ...(f.head ? { head: f.head } : {}) })) grew = true;
+        }
+      } else {
+        for (const f of fails) {
+          if (f.trunk || !addToBreak(red.trunk, f)) continue;
+          grew = true;
+          if ((Date.parse(f.at) || 0) > (Date.parse(red.trunk.latestFailAt ?? '') || 0)) red.trunk.latestFailAt = f.at;
+        }
+      }
+      if (grew) red.trunk.evidenceAt = new Date(now).toISOString();
+      if (!red.trunk.fixRequest && this.d.ledger.ensureTrunkFix) {
+        const fix = this.d.ledger.ensureTrunkFix(red, c);
+        if (fix) {
+          red.trunk.fixRequest = fix.id;
+          grew = true;
+          this.log(`${red.id}: ${fix.action} frantic fix ${fix.id}`);
+        }
+      }
+      if (grew) this.d.ledger.putRepoCiHold(red);
+      const why = trunkHoldClears(red, await this.trunkFacts(gh, c, red, testFails, now));
+      if (why) {
+        this.d.ledger.clearCiHold(red, why);
+        this.log(`cleared ${red.id}: ${why}`);
+        red = undefined;
+      }
+    } else if (!mass) {
+      // A mass merge holds every PR run already, and its merges break and fix the trunk on the way: no trunk-red hold beside it.
+      const newestTrunk = c.trunkGate ? await this.newestTrunkRun(gh, c) : undefined;
+      let brk = detectBreak(fails, { now, ...(last ? { since: last } : {}), ...(newestTrunk ? { newestTrunk } : {}) });
+      if (!brk) {
+        // One test turned down (fixed, or failing now and then) must not hide another that is broken: the next is looked at.
+        let left = testFails;
+        for (let i = 0; !brk && i < 5; i++) {
+          const cand = detectTestBreak(left, { now, ...(minTestAtMs ? { since: new Date(minTestAtMs).toISOString() } : {}) });
+          if (!cand) break;
+          brk = await this.verifyTestBreak(gh, c, cand, left, minTestAtMs, now);
+          left = left.filter((f) => f.test !== cand.test);
+        }
+      }
+      if (brk) {
+        const seq = Math.max(0, ...this.holds(c).filter(({ h }) => h.kind === 'trunk-red').map(({ h }) => Number(/-(\d+)$/.exec(h.id)?.[1] ?? 0))) + 1;
+        red = { id: `${c.repo.split('/')[1].toLowerCase()}-trunk-${seq}`, repo: c.repo, prs: [], by: 'FF Factory', why: trunkWhy(brk, c.trunk), at: new Date(now).toISOString(), kind: 'trunk-red', trunk: brk };
+        const fix = this.d.ledger.ensureTrunkFix?.(red, c);
+        if (fix) {
+          red.trunk!.fixRequest = fix.id;
+          this.log(`${red.id}: ${fix.action} frantic fix ${fix.id}`);
+        }
+        this.d.ledger.putRepoCiHold(red);
+        this.log(trunkHoldLine(red));
+      }
+    }
+    // 3. Mass merge: its trunk check, and its clearing.
+    if (mass) await this.massMerge(gh, c, mass.h, mass.holderOpen, now);
+    // Cancels under every hold still holding.
+    const live = this.holds(c).filter(({ h }) => !h.cleared && (h.kind === 'trunk-red' || h.kind === 'mass-merge')).map(({ h }) => h);
+    if (live.length) await this.cancel(gh, c, live);
+  }
+
+  /** The gate build failures of the last TRUNK_DETECT_WINDOW_MS (each run's log read once), and FF1's trunk runs'. */
+  private async failures(gh: Runner, c: RepoCi, now: number): Promise<BuildFailure[]> {
+    const since = new Date(now - TRUNK_DETECT_WINDOW_MS).toISOString().slice(0, 19) + 'Z';
+    const runs = (await listRuns(gh, c, c.gateWorkflow, { status: 'failure', created: `>=${since}` })).filter((r) => r.event === 'pull_request' || (c.trunkGate && r.head_branch === c.trunk && r.event === 'push'));
+    let logs = 0;
+    for (const r of runs.sort((a, b) => (Date.parse(a.created_at ?? '') || 0) - (Date.parse(b.created_at ?? '') || 0))) {
+      if (this.read.has(r.id)) continue;
+      if (logs >= LOGS_A_LOOK) break;
+      const job = (await runJobs(gh, c, r.id)).find((j) => c.gateJob.test(j.name ?? '') && j.conclusion === 'failure');
+      const step = job?.steps?.find((s) => s.conclusion === 'failure');
+      if (!job || !step || !c.buildStep.test(step.name ?? '')) {
+        this.read.set(r.id, null);
+        continue;
+      }
+      logs++;
+      const e = firstBuildError(await jobLog(gh, c, job.id), c.lang);
+      const pr = prOfRun(r);
+      this.read.set(r.id, e ? { ...e, run: r.id, branch: r.head_branch ?? String(r.id), at: r.created_at ?? new Date(now).toISOString(), ...(pr ? { pr } : {}), ...(r.event === 'push' ? { trunk: true } : {}), ...(r.head_sha ? { head: r.head_sha } : {}) } : null);
+    }
+    // Forget runs past the window (the map would grow for ever).
+    for (const [id, f] of this.read) if (f && now - (Date.parse(f.at) || 0) > 2 * TRUNK_DETECT_WINDOW_MS) this.read.delete(id);
+    if (this.read.size > 5000) this.read = new Map([...this.read].slice(-2000));
+    return runs.map((r) => this.read.get(r.id)).filter((f): f is BuildFailure => !!f);
+  }
+
+  /** FF1: the newest finished trunk run of the gate workflow, and whether it failed. */
+  private async newestTrunkRun(gh: Runner, c: RepoCi): Promise<{ run: number; failed: boolean } | undefined> {
+    const r = (await listRuns(gh, c, c.gateWorkflow, { branch: c.trunk, event: 'push', status: 'completed', per_page: 5 }))[0];
+    return r ? { run: r.id, failed: r.conclusion === 'failure' } : undefined;
+  }
+
+  /** The trunk's runs of `workflows` that finished after `since`, newest first (a pull request's never). */
+  private async trunkRuns(gh: Runner, c: RepoCi, workflows: readonly string[], since: string): Promise<ActionsRun[]> {
+    const out: ActionsRun[] = [];
+    for (const wf of workflows) out.push(...(await listRuns(gh, c, wf, { branch: c.trunk, status: 'completed', created: `>=${since.slice(0, 19)}Z`, per_page: 20 })).filter((r) => r.event !== 'pull_request'));
+    return out.sort((a, b) => (Date.parse(b.created_at ?? '') || 0) - (Date.parse(a.created_at ?? '') || 0));
+  }
+
+  /** w10234: cached GitHub Actions created_at ISO for `run` (returns undefined if unreadable). */
+  private async createdAtOf(gh: Runner, c: RepoCi, run: number): Promise<string | undefined> {
+    if (run <= 0) return undefined;
+    if (this.runCreated.has(run)) return this.runCreated.get(run);
+    const iso = await runCreatedAt(gh, c, run).catch(() => undefined);
+    if (iso) {
+      this.runCreated.set(run, iso);
+      if (this.runCreated.size > 2000) this.runCreated = new Map([...this.runCreated].slice(-1000));
+    }
+    return iso;
+  }
+
+  /** Say a line about a test once, until something else is said of it. */
+  private sayOnce(key: string, line: string) {
+    if (this.said.get(key) === line) return;
+    this.said.set(key, line);
+    if (this.said.size > 500) this.said = new Map([...this.said].slice(-200));
+    this.log(line);
+  }
+
+  /** w10270: whether a diff names a test, read once a commit or a pull request's head (a failed read is tried again). */
+  private async diffNames(at: string, word: string, read: () => Promise<boolean>): Promise<boolean | undefined> {
+    const key = `${at} ${word}`;
+    if (!this.named.has(key)) {
+      const got = await read().catch(() => undefined);
+      if (got === undefined) return undefined;
+      this.named.set(key, got);
+      if (this.named.size > 2000) this.named = new Map([...this.named].slice(-1000));
+    }
+    return this.named.get(key);
+  }
+
+  /**
+   * w10270: the newest fix of a break that is on the trunk since it began: a merged pull request linked to it
+   * (holdFixPrs), or, for a test, a trunk commit whose diff names the test. By when it landed, so a request's older merged
+   * pull requests never read as this break's fix.
+   */
+  private async landedFix(gh: Runner, c: RepoCi, brk: TrunkBreak, fixPrs: readonly number[]): Promise<{ ms: number; sha?: string; pr?: number } | undefined> {
+    const since = Date.parse(brk.since ?? '') || 0;
+    let best: { ms: number; sha?: string; pr?: number } | undefined;
+    for (const pr of fixPrs.slice(-10)) {
+      const m = await prMerge(gh, c, pr).catch(() => undefined);
+      const ms = Date.parse(m?.mergedAt ?? '') || 0;
+      if (m?.merged && ms > since && ms > (best?.ms ?? 0)) best = { ms, pr, ...(m.sha ? { sha: m.sha } : {}) };
+    }
+    const word = testNameNeedles(brk.test).shortName;
+    if (word.length < 6 || !since) return best;
+    for (const k of (await trunkCommits(gh, c, new Date(since).toISOString()).catch(() => [])).slice(0, 40)) {
+      const ms = Date.parse(k.date) || 0;
+      if (ms <= Math.max(since, best?.ms ?? 0)) break;
+      if (await this.diffNames(k.sha, word, () => commitNames(gh, c, k.sha, word))) return { ms, sha: k.sha };
+    }
+    return best;
+  }
+
+  /**
+   * w10270: a test's recorded passes, each with its run's creation read, and which are of pull requests that fix the break
+   * (by its branch too: a run recorded as its pull request merges names no number).
+   */
+  private async passesOf(gh: Runner, c: RepoCi, brk: TrunkBreak, since: string, fixPrs: readonly number[]): Promise<{ passes: TestPass[]; fixers: Set<number>; ofFix: (p: TestPass) => boolean }> {
+    if (!this.d.testPasses || !brk.test) return { passes: [], fixers: new Set(), ofFix: () => false };
+    const passes = (await Promise.resolve(this.d.testPasses(c.repo, brk.test, since)).catch(() => [] as TestPass[])).slice(0, 30);
+    for (const p of passes) await this.createdAtOf(gh, c, p.run);
+    const fixers = new Set<number>(fixPrs);
+    const word = testNameNeedles(brk.test).shortName;
+    for (const p of new Map(passes.filter((x) => x.pr && x.source === 'pr-gate').map((x) => [x.pr!, x])).values()) {
+      const at = `${c.repo}#${p.pr}@${p.head ?? ''}`;
+      const fixes = await this.diffNames(at, `${word} ${brk.file}`, async () => (word.length >= 6 && (await prNames(gh, c, p.pr!, word))) || isFix(brk, await prFacts(gh, c, p.pr!)));
+      if (fixes) fixers.add(p.pr!);
+    }
+    const branches = new Set(passes.filter((p) => p.pr && fixers.has(p.pr)).map((p) => p.branch));
+    return { passes, fixers, ofFix: (p) => (!!p.pr && fixers.has(p.pr)) || branches.has(p.branch) };
+  }
+
+  /** w10270: an open pull request that passed the test since it broke, whose gate is green and which can merge now. */
+  private async greenFix(gh: Runner, c: RepoCi, brk: TrunkBreak, passes: readonly TestPass[], fixers: ReadonlySet<number>): Promise<number | undefined> {
+    const since = Date.parse(brk.since ?? '') || 0;
+    for (const pr of new Set(passes.filter((p) => p.pr && fixers.has(p.pr) && (Date.parse(this.runCreated.get(p.run) ?? '') || 0) >= since).map((p) => p.pr!))) {
+      const m = await prMerge(gh, c, pr).catch(() => undefined);
+      if (!m?.open || m.draft || !m.mergeable) continue;
+      const run = (await listRuns(gh, c, c.gateWorkflow, { branch: m.branch, event: 'pull_request', per_page: 10 }).catch(() => [])).find((r) => r.head_sha === m.head);
+      if (run?.conclusion === 'success') return pr;
+    }
+    return undefined;
+  }
+
+  /**
+   * w10234, w10270: whether a test that TRUNK_TEST_BRANCHES branches failed is broken on the trunk now. Undefined, so no
+   * hold, when fewer branches than that fail it once these are left out:
+   * 1. runs created before `minTestAtMs` (the rule's deploy, or the last hold's clearing);
+   * 2. runs of a trunk without its fix (the broken file's newest commit, or landedFix);
+   * 3. failures the trunk's passes outweigh (passEvidence). Passes between the failures mean it fails now and then: it gets
+   *    a fix request instead of a hold.
+   * And when a green, mergeable fix is open already: merging it is all that is left to do.
+   */
+  private async verifyTestBreak(gh: Runner, c: RepoCi, cand: TrunkBreak, allTestFails: readonly TestFailure[], minTestAtMs: number, now: number): Promise<TrunkBreak | undefined> {
+    const test = cand.test!;
+    const tip = await trunkTip(gh, c).catch(() => undefined);
+    const latest = cand.file ? await latestFileCommit(gh, c, cand.file).catch(() => undefined) : undefined;
+    const createdMs = new Map<number, number>();
+    const mine = allTestFails.filter((f) => f.test === test);
+    for (const f of mine) createdMs.set(f.run, Date.parse((await this.createdAtOf(gh, c, f.run)) ?? f.started ?? f.at) || 0);
+    const ms = (f: TestFailure) => createdMs.get(f.run) ?? 0;
+    const detect = (fs: readonly TestFailure[]) => {
+      const b = detectTestBreak(fs, { now, ...(minTestAtMs ? { since: new Date(minTestAtMs).toISOString() } : {}) });
+      if (!b) return undefined;
+      const times = fs.map(ms).filter((t) => t > 0);
+      if (times.length) Object.assign(b, { since: new Date(Math.min(...times)).toISOString(), latestFailAt: new Date(Math.max(...times)).toISOString() });
+      return b;
+    };
+    let current: TestFailure[] = [];
+    for (const f of mine) {
+      if (minTestAtMs && ms(f) <= minTestAtMs) continue;
+      if (latest && f.base && !(await commitContains(gh, c, latest.sha, f.base).catch(() => true))) continue;
+      if (latest && !f.base && ms(f) < (Date.parse(latest.date) || 0)) continue;
+      current.push(f);
+    }
+    let brk = detect(current);
+    const fixPrs = brk ? (this.d.ledger.holdFixPrs?.({ repo: c.repo, trunk: brk }) ?? []) : [];
+    const fix = brk ? await this.landedFix(gh, c, brk, fixPrs) : undefined;
+    if (fix) {
+      current = current.filter((f) => ms(f) > fix.ms);
+      brk = detect(current);
+    }
+    if (!brk) {
+      this.sayOnce(`${c.repo} ${test}`, `${c.repo}: ignoring stale test break on ${test}: fewer than ${TRUNK_TEST_BRANCHES} branches fail it on today's ${c.trunk}${fix ? `, fixed there by ${fix.pr ? `#${fix.pr}` : fix.sha?.slice(0, 10)}` : ''}`);
+      return undefined;
+    }
+    const passSince = new Date(Math.min(Date.parse(brk.since ?? '') || now, now - TRUNK_DETECT_WINDOW_MS)).toISOString();
+    const { passes, fixers, ofFix } = await this.passesOf(gh, c, brk, passSince, fixPrs);
+    const good = passEvidence(passes, { trunk: c.trunk, tip, runCreated: this.runCreated, isFix: ofFix });
+    const after = good ? detect(current.filter((f) => ms(f) > good.afterMs)) : brk;
+    if (!after) {
+      // Passed between its failures: it fails now and then. Only passed after them all: it was fixed.
+      const times = current.map(ms);
+      const between = passes.some((p) => {
+        const at = Date.parse(this.runCreated.get(p.run) ?? '') || 0;
+        return !ofFix(p) && at > Math.min(...times) && at < Math.max(...times);
+      });
+      const req = between ? this.d.ledger.ensureFlakyFix?.(c, brk) : undefined;
+      this.sayOnce(`${c.repo} ${test}`, `${c.repo}: ignoring ${test}: already passes on ${c.trunk} (${good!.branches ? `${good!.branches} PR gates` : `${good!.source} run ${good!.run}`})${between ? `; it fails now and then${req ? `, fix request ${req.id} (${req.action})` : ''}` : ''}`);
+      return undefined;
+    }
+    const green = await this.greenFix(gh, c, after, passes, fixers);
+    if (green) {
+      this.sayOnce(`${c.repo} ${test}`, `${c.repo}: no hold for ${test}: its fix #${green} is green and can merge`);
+      return undefined;
+    }
+    if (after.bases.length === 0 && tip) after.bases = [tip];
+    return after;
+  }
+
+  /**
+   * w10270: what became of the hold's probe run: true when it passed the test (or built, for a build break). A probe that
+   * failed on the break is already among its failures; it, and one that says nothing within ten minutes of finishing
+   * (cancelled, or the test not in its selection), makes room for the next. So does a pass on a pull request that fixes the
+   * break (`ofFix`): it says the fix works, not that the trunk is good.
+   */
+  private async probePassed(gh: Runner, c: RepoCi, h: CiHold, passes: readonly TestPass[], ofFix: (p: TestPass) => boolean, now: number): Promise<boolean> {
+    const b = h.trunk!;
+    const probe = b.probe;
+    if (!probe) return false;
+    const passed = b.kind === 'test' ? passes.find((p) => p.run === probe.run) : undefined;
+    if (passed && !ofFix(passed)) return true;
+    let over = !!passed || b.runs.includes(probe.run);
+    if (!over) {
+      const r = await runOf(gh, c, probe.run).catch(() => undefined);
+      if (r?.status !== 'completed') return false;
+      if (b.kind !== 'test') {
+        if (r.conclusion === 'success') return true;
+        const step = (await runJobs(gh, c, probe.run).catch(() => [])).find((j) => c.gateJob.test(j.name ?? ''))?.steps?.find((s) => c.buildStep.test(s.name ?? ''));
+        if (step?.conclusion === 'success') return true;
+      }
+      if (!probe.doneAt) probe.doneAt = new Date(now).toISOString();
+      over = now - (Date.parse(probe.doneAt) || 0) >= 10 * 60_000;
+    }
+    if (over) delete b.probe;
+    this.d.ledger.putRepoCiHold(h);
+    return false;
+  }
+
+  private async trunkFacts(gh: Runner, c: RepoCi, h: CiHold, testFails: readonly TestFailure[], now: number) {
+    const tip = await trunkTip(gh, c);
+    const base = h.trunk?.bases[h.trunk.bases.length - 1];
+    const changedSinceBase = base && base !== tip ? await changedFiles(gh, c, base, tip) : [];
+    // A fix that landed after the newest failing run was created (a run that failed later shows it did not fix it).
+    const failAfterMs = Date.parse(h.trunk?.latestFailAt ?? h.trunk?.since ?? h.at) || 0;
+    const fixPrs = [...new Set([...(h.trunk?.fixPr ? [h.trunk.fixPr] : []), ...(this.d.ledger.holdFixPrs?.(h) ?? [])])];
+    const landed = h.trunk ? await this.landedFix(gh, c, h.trunk, fixPrs) : undefined;
+    const fixLanded = landed && landed.ms > failAfterMs ? { ...(landed.pr ? { pr: landed.pr } : {}), ...(landed.sha ? { sha: landed.sha } : {}) } : undefined;
+    // w10234: for test-break holds, also clear if trunk's tip passes the test or changed the broken file after the failing runs
+    // (covers fixes that merged before the hold was set as well as after).
+    let testPassedOnTrunk: PassEvidence | undefined;
+    let passes: TestPass[] = [];
+    let ofFix: (p: TestPass) => boolean = () => false;
+    let fileFixedOnTrunk: { file: string; sha: string; date: string } | undefined;
+    if (h.trunk?.kind === 'test' && h.trunk.test) {
+      if (h.trunk.file) {
+        const latest = await latestFileCommit(gh, c, h.trunk.file).catch(() => undefined);
+        if (latest && (Date.parse(latest.date) || 0) > failAfterMs) {
+          fileFixedOnTrunk = { file: h.trunk.file, sha: latest.sha, date: latest.date };
+        }
+      }
+      const got = await this.passesOf(gh, c, h.trunk, h.trunk.since ?? h.at, fixPrs);
+      passes = got.passes;
+      ofFix = got.ofFix;
+      const good = passEvidence(passes, { trunk: c.trunk, tip, runCreated: this.runCreated, isFix: got.ofFix });
+      // Passes from before the break say nothing of it. Later ones clear it unless enough branches failed the test after them.
+      if (good && good.afterMs > (Date.parse(h.trunk.since ?? h.at) || 0)) {
+        const newer = new Set<string>();
+        for (const f of testFails) if (f.test === h.trunk.test && (Date.parse((await this.createdAtOf(gh, c, f.run)) ?? f.started ?? f.at) || 0) > good.afterMs) newer.add(f.branch);
+        if (newer.size < TRUNK_TEST_BRANCHES) testPassedOnTrunk = good;
+      }
+    }
+    const probe = h.trunk?.probe;
+    const probePassed = await this.probePassed(gh, c, h, passes, ofFix, now);
+    return {
+      now,
+      tip,
+      changedSinceBase,
+      trunkRuns: await this.trunkRuns(gh, c, c.trunkGreen, h.at),
+      built: h.trunk?.kind === 'test' ? undefined : await this.built(gh, c, h.at),
+      ...(fixLanded ? { fixMerged: fixLanded } : {}),
+      ...(probe && probePassed ? { probePassed: { run: probe.run, ...(probe.pr ? { pr: probe.pr } : {}) } } : {}),
+      ...(testPassedOnTrunk ? { testPassedOnTrunk } : {}),
+      ...(fileFixedOnTrunk ? { fileFixedOnTrunk } : {}),
+    };
+  }
+
+  /**
+   * The newest trunk run of trunkBuild's workflow since `since` that built and linted the trunk (its newest 3 read), finished
+   * or not: ffu's batch builds in about 15 minutes and then tests for an hour, and the hold need not wait for its tests.
+   */
+  private async built(gh: Runner, c: RepoCi, since: string): Promise<ActionsRun | undefined> {
+    const runs = (await listRuns(gh, c, c.trunkBuild.workflow, { branch: c.trunk, created: `>=${since.slice(0, 19)}Z`, per_page: 10 }))
+      .filter((r) => r.event !== 'pull_request')
+      .sort((a, b) => (Date.parse(b.created_at ?? '') || 0) - (Date.parse(a.created_at ?? '') || 0));
+    for (const r of runs.slice(0, 3)) {
+      if (r.conclusion === 'cancelled' || r.conclusion === 'skipped') continue;
+      if (builtIn(c, await runJobs(gh, c, r.id))) return r;
+    }
+    return undefined;
+  }
+
+  private async massMerge(gh: Runner, c: RepoCi, h: CiHold, holderOpen: boolean, now: number) {
+    if (h.phase !== 'checking') {
+      const why = trunkHoldClears(h, { now }, holderOpen);
+      if (why) this.d.ledger.clearCiHold(h, why);
+      return;
+    }
+    const checks = await this.trunkRuns(gh, c, [c.trunkCheck.workflow], h.mergedAt ?? h.at);
+    const why = trunkHoldClears(h, { now, trunkRuns: checks, built: await this.built(gh, c, h.mergedAt ?? h.at) }, holderOpen);
+    if (why) {
+      this.d.ledger.clearCiHold(h, why);
+      this.log(`cleared ${h.id}: ${why}`);
+      return;
+    }
+    // One trunk check a trunk commit: the first once merged, then another each time clean-up lands a new commit on a red one.
+    const running = (await listRuns(gh, c, c.trunkCheck.workflow, { branch: c.trunk, per_page: 10 })).some((r) => r.event !== 'pull_request' && NOT_DONE.includes(r.status ?? '') && (Date.parse(r.created_at ?? '') || 0) >= (Date.parse(h.mergedAt ?? '') || 0));
+    if (running) return;
+    const tip = await trunkTip(gh, c);
+    if (h.checkSha === tip) return;
+    await dispatch(gh, c, c.trunkCheck.workflow, c.trunk, c.trunkCheck.fields);
+    h.checkSha = tip;
+    h.checkAt = new Date(now).toISOString();
+    this.d.ledger.saveCiHold(h);
+    this.log(`${h.id}: dispatched ${c.trunkCheck.workflow} on ${c.trunk} at ${tip.slice(0, 10)}`);
+  }
+
+  private async through(gh: Runner, c: RepoCi, h: CiHold, r: ActionsRun, own: ReadonlySet<number>): Promise<boolean> {
+    const n = prOfRun(r);
+    if (n === undefined) return false;
+    if (own.has(n)) return true;
+    if (h.kind !== 'trunk-red' || !h.trunk) return false;
+    const key = `${c.repo}#${n}@${r.head_sha ?? ''}`;
+    if (!this.fixes.has(key)) {
+      // Unreadable: let it run (a fix held by a failed read would keep the trunk broken).
+      const fix = await prFacts(gh, c, n).then((p) => isFix(h.trunk!, p), () => true);
+      this.fixes.set(key, fix);
+      if (this.fixes.size > 2000) this.fixes = new Map([...this.fixes].slice(-1000));
+    }
+    return this.fixes.get(key)!;
+  }
+
+  private async cancel(gh: Runner, c: RepoCi, holds: CiHold[]) {
+    const runs = await unfinishedRuns(gh, c);
+    const done = new Set<number>();
+    for (const h of holds) {
+      const own = new Set([...h.prs, ...this.d.ledger.ciHoldThrough(h), ...(this.d.ledger.trunkFixPrs?.(h) ?? [])]);
+      const pass = new Set<number>();
+      for (const r of runs) if (r.event === 'pull_request' && workflowOf(r) === c.gateWorkflow && (await this.through(gh, c, h, r, own))) pass.add(r.id);
+      const plan = cancelPlan(h, c, runs, () => false);
+      // w10270: a trunk-red hold lets one other run through, to see whether the trunk is still broken. Never beside a mass merge.
+      if (h.kind === 'trunk-red' && h.trunk && holds.length === 1) {
+        if (!h.trunk.probe) {
+          const p = pickProbe(h.trunk, plan.pr.filter((r) => !pass.has(r.id)));
+          if (p) {
+            const n = prOfRun(p);
+            h.trunk.probe = { run: p.id, ...(n ? { pr: n } : {}), at: new Date(this.now()).toISOString() };
+            this.d.ledger.putRepoCiHold(h);
+            this.log(`${h.id}: run ${p.id}${n ? ` of #${n}` : ''} goes through as a probe`);
+          }
+        }
+        if (h.trunk.probe) pass.add(h.trunk.probe.run);
+      }
+      let pr = 0;
+      let trunk = 0;
+      for (const r of plan.pr) {
+        if (pass.has(r.id) || done.has(r.id)) continue;
+        done.add(r.id);
+        if (await cancelRun(gh, c, r.id)) pr++;
+      }
+      for (const r of plan.trunk) {
+        if (done.has(r.id)) continue;
+        done.add(r.id);
+        if (await cancelRun(gh, c, r.id)) trunk++;
+      }
+      if (!pr && !trunk) continue;
+      h.cancelled = { pr: (h.cancelled?.pr ?? 0) + pr, trunk: (h.cancelled?.trunk ?? 0) + trunk };
+      if (h.kind === 'trunk-red') this.d.ledger.putRepoCiHold(h);
+      else this.d.ledger.saveCiHold(h);
+      this.log(`${h.id}: cancelled ${pr} PR run${pr === 1 ? '' : 's'}${trunk ? ` and ${trunk} ${c.trunk} run${trunk === 1 ? '' : 's'}` : ''}`);
+    }
+  }
+}

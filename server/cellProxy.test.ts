@@ -330,8 +330,8 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
   /** What reached the stub for a client: everything but the hub's own calls, signed as "hub" (they come on their own clock). */
   const proxied = () => seen.filter((s) => s.verdict !== 'ok hub');
 
-  // The real cell "gizmo": a portal in cell mode. It holds no people until the hub sends them.
-  const cell = await startPortal(t, cellBase, { cellMode: { project: 'gizmo', hubPeer: 'loopback', secretFile: path.join(secrets, 'gizmo') } });
+  // The real cell "gizmo": a portal in cell mode (trustProxy: false as to-cell.ts sets it, §4.6). It holds no people until the hub sends them.
+  const cell = await startPortal(t, cellBase, { trustProxy: false, cellMode: { project: 'gizmo', hubPeer: 'loopback', secretFile: path.join(secrets, 'gizmo') } });
   // The line comes just after the "on http://" one startPortal waits for, and may arrive in a later chunk of the child's
   // stdout (once on the Windows runner, run 48520748743, w8971): wait for the whole line before reading it.
   for (const end = Date.now() + 10_000; !/cell mode \(gizmo\): off: .*\n/.test(cell.log()) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
@@ -339,11 +339,14 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
   for (const name of ['Max', 'FFBox provider', 'outside watch', 'lab fixtures', 'path health', 'unit watchdog', 'intake', 'bug threads', 'host health', 'ops worker', 'machine rollout', 'AutoDeploy', 'batch reverts', 'master batch watch', 'ffu post-merge watch', 'CI test history', 'gate tuning', 'voice auto-install', 'logins, passwords, API keys and device approval']) {
     assert.ok(off.split('; ').includes(name), `§4.8: ${name} is off in a cell (${off})`);
   }
-  for (const line of ['Max: ', 'intake: started', 'ops worker started']) assert.ok(!cell.log().includes(line), `no "${line}" in a cell's log`);
+  for (const line of ['Max: ', 'intake: started', 'ops worker started', 'trustProxy is false and machineLinkTailnet is enforce']) assert.ok(!cell.log().includes(line), `no "${line}" in a cell's log`);
   const c = `http://127.0.0.1:${cell.port}`;
   const toCell = (method: string, p: string, user: string, body?: unknown, over: Record<string, string> = {}) =>
     fetch(`${c}${p}`, { method, headers: { ...signHeaders(cellKey, 'gizmo', user, 'tailnet', method, p), ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...over }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   assert.equal((await fetch(`${c}/api/health`)).status, 200, 'the local health check needs no signature');
+  // §4.6: a remote cell accepts only hub-signed requests (except /api/health); join routes go through the hub (/p/<id>/join/*).
+  assert.equal((await fetch(`${c}/join/unix.sh`)).status, 401, 'unsigned GET /join/unix.sh directly on a cell is refused');
+  assert.equal((await fetch(`${c}/machine/join`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 401, 'unsigned POST /machine/join is still refused');
   assert.equal((await fetch(`${c}/api/me`)).status, 401, 'unsigned');
   assert.equal((await fetch(`${c}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'scott', password: PW }) })).status, 401, 'no one signs in at a cell');
   // /internal: the hub only, signed as "hub"; its people come from there.
@@ -397,6 +400,13 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
   }));
   assert.deepEqual(noGrant, Array(4).fill('404 {"error":"no such project"}'));
   assert.equal(proxied().length, 0, 'nothing refused reached the cell');
+
+  // w9516: hub proxies /p/<id>/join/* over the tailnet to the cell (refused over Funnel, 502 for unknown project).
+  const proxiedJoin = await get(undefined, '/p/gizmo/join/unix.sh');
+  assert.equal(proxiedJoin.status, 200, 'hub proxies tailnet GET /p/<id>/join/unix.sh to the cell');
+  assert.match(await proxiedJoin.text(), /PORTAL_URL=/);
+  assert.equal((await get(undefined, '/p/gizmo/join/unix.sh', { 'tailscale-funnel-request': '?1' })).status, 403, 'hub refuses Funnel GET /p/<id>/join/unix.sh');
+  assert.equal((await get(undefined, '/p/nope/join/unix.sh')).status, 502, 'unknown project join does not leak project existence');
 
   // A good request: signed for Scott, the client's identity headers gone, the rest kept.
   const forged = { 'x-forwarded-for': '1.2.3.4', forwarded: 'for=1.2.3.4', 'x-real-ip': '1.2.3.4', 'x-ff-user': 'ben', 'x-ff-sig': 'f'.repeat(64), 'tailscale-user-login': 'ben@example', authorization: 'Bearer nope', 'x-custom': 'kept' };

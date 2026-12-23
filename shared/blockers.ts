@@ -690,6 +690,58 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
   }
 }
 
+/**
+ * The worker of `w` that these gates' end resumes (w1094, Orchestrators.gateOwner): the worker that set one, when it still
+ * exists; else, for a CI, deploy or usage gate or one a worker set, its newest that exists, with `gone` naming the setter it
+ * stands in for. Undefined: the dispatcher starts the request.
+ */
+export function gateOwnerOf(w: WorkItem, gates: readonly WorkBlocker[], has: (sid: string) => boolean): { sid: string; gone?: string } | undefined {
+  const exists = (sid: string) => has(sid) && onRequest(w, sid);
+  const setters = [...new Set(gates.map(gateSetter).filter((x): x is string => !!x))];
+  const setter = setters.find(exists);
+  if (setter) return { sid: setter };
+  // w1126: a usage hold stopped a worker that has work in hand (w1116..w1124 waited two hours for someone to message them):
+  // its end resumes that worker as CI's and a deploy's do; with none, the dispatcher starts the request.
+  if (!setters.length && !gates.some((g) => g.kind === 'ci' || g.kind === 'deploy' || g.kind === 'usage')) return undefined;
+  const sid = newestFirst(w).find(exists);
+  return sid ? { sid, ...(setters.length ? { gone: setters[0] } : {}) } : undefined;
+}
+
+/**
+ * w10691: another request whose recorded wait brings back a worker that also holds `w`: its gates clear and resume that worker,
+ * for all it holds (ee8bc742 waited on w10248's CI on 2026-12-23 while w9035 and w9673, its others, read Stalled and eleven
+ * requests behind them were said to wait forever). Read from there, never copied, so the worker is woken once. Not a wait that
+ * leads back to `w` itself: that one never clears.
+ */
+export function waitElsewhere(w: WorkItem, work: Iterable<WorkItem>, has: (sid: string) => boolean): WorkItem | undefined {
+  const all = [...work];
+  const mine = w.sessionIds.filter((sid) => has(sid) && onRequest(w, sid) && !w.done?.[sid]);
+  if (!mine.length) return undefined;
+  let byId: Map<string, WorkItem> | undefined;
+  const leadsBack = (from: WorkItem) => {
+    byId ??= new Map(all.map((x) => [x.id.toLowerCase(), x]));
+    const seen = new Set<string>();
+    const next = [from];
+    for (let x = next.pop(); x; x = next.pop()) {
+      if (x.status !== 'blocked') continue;
+      for (const g of gatesOf(x)) {
+        const to = gateWaitsOn(g);
+        const t = to ? followMerged(to, (id) => byId!.get(id.toLowerCase())) : undefined;
+        if (!t || seen.has(t.id)) continue;
+        if (t.id === w.id) return true;
+        seen.add(t.id);
+        next.push(t);
+      }
+    }
+    return false;
+  };
+  return all.find((x) => {
+    if (x.id === w.id || x.status !== 'blocked' || !x.blocked) return false;
+    const owner = gateOwnerOf(x, gatesOf(x), has);
+    return !!owner && mine.includes(owner.sid) && !leadsBack(x);
+  });
+}
+
 /** A pull request as a ci or pr blocker names it: "owner/repo#123". */
 export const CI_REF = /^([\w.-]+\/[\w.-]+)#(\d+)$/;
 

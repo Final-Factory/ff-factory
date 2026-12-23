@@ -217,7 +217,7 @@ test('w4739: the w3031 replay: a design request closing with no open questions h
   const info = store.sessions.get(id)!;
   await firstTurn(info);
   const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
-  assert.match(machines.hooks!.specFor(info, store.machines.get('pc')!).append, /ask them all together on one card \(one `waiting_on_person` call with every one in `questions`\)/);
+  assert.match(machines.hooks!.specFor(info, store.machines.get('pc')!).append, /ask all open questions together on one `waiting_on_person` card/);
   // Revisions 1 to 3 left questions open; the link keeps them.
   await h.file_report!({ title: 'Multi-selecting mobile stations to move them: options and recommendation', kind: 'design', body: '## Open questions\n1. **Q4:** control groups in v1?\n2. **Q5:** cap the selection?\n' });
   assert.deepEqual(store.work.get('w1')!.reports![0].openQuestions, ['Q4: control groups in v1?', 'Q5: cap the selection?']);
@@ -1142,7 +1142,7 @@ test('w3615: every decide_work action but ask settles a pending question, and so
   for (const id of ['w1', 'w2', 'w3', 'w4', 'w5', 'w7']) assert.equal(store.work.get(id)!.question, undefined, `${id}'s question is closed`);
   assert.equal(store.work.get('w7')!.status, 'active');
   // A new ask keeps a question open, and its card.
-  const again = await decide('w6', { action: 'ask', note: 'And what should it wait for?', questions: [{ question: 'What should w6 wait for now?', options: [{ label: 'Wait for w9 to finish first', recommended: true }, { label: 'Start it now without waiting' }] }] });
+  const again = await decide('w6', { action: 'ask', note: 'And what should it wait for?', questions: [{ question: 'What should w6 (the pending task) wait for now?', options: [{ label: 'Wait for w9 to finish first', recommended: true }, { label: 'Start it now without waiting' }] }] });
   assert.equal(again.isError, false, again.text);
   assert.ok(store.work.get('w6')!.question);
   assert.deepEqual((chat(BEN).info.openAsks ?? []).map((a) => a.request), ['w6']);
@@ -1834,4 +1834,55 @@ test('w6925: the dispatcher\'s two questions are a card each: the first answer k
   assert.notEqual(done.status, 'question');
   assert.equal(done.question, undefined);
   assert.ok(done.needsYou?.answered);
+});
+
+test('w9430: file_follow_ups never files a handed-up item twice: one with a title longer than a stored title, filed in an earlier call, is "Already filed"', async (t) => {
+  const { store, chat, call } = setup(t);
+  const loth = chat(LOTH).info;
+  const parent = /Filed (w\d+)/.exec((await call(loth, 'request_work', { title: 'FFU vs FF1 parity pass, logistics', brief: 'Compare FFU logistics with FF1.' })).text)![1];
+  // w9311's item 12: a title past the 120 characters a request's title is stored with.
+  const long = 'FFU: logistics power gates differ: unpowered requester still supplied, holds need >0 not 50%, towers >0 not 10% (w9311 finding, logistics pass)';
+  assert.ok(long.length > 120);
+  const items = [
+    { title: 'FFU: drone hop limit differs from FF1', brief: 'Drones in FFU hop further than FF1 allows.' },
+    { title: long, brief: 'Fix all three gates to FF1 thresholds.' },
+    { title: 'FFU: cargo hold filter ignored by bots', brief: 'Bots ignore a hold filter in FFU.' },
+  ];
+  const w = store.work.get(parent)!;
+  store.putWork({ ...w, handedUp: { worker: 'abc12345', at: new Date().toISOString(), count: items.length, items, to: ['lothsahn'], filed: [] } });
+  const first = await call(loth, 'file_follow_ups', { request: parent, items: [2] });
+  assert.equal(first.isError, false, first.text);
+  const filedAs = /2\. "[^"]*": .*?Filed (w\d+)/.exec(first.text)?.[1];
+  assert.ok(filedAs, first.text);
+  assert.deepEqual(store.work.get(parent)!.handedUp!.filedItems, [{ n: 2, id: filedAs }]);
+  const before = store.work.size;
+  // All of them, no items: item 2 is not filed again; the other two are.
+  const all = await call(loth, 'file_follow_ups', { request: parent });
+  assert.equal(all.isError, false, all.text);
+  assert.match(all.text, new RegExp(`2\. "[^"]*": Already filed as ${filedAs}`));
+  assert.equal(store.work.size, before + 2, all.text);
+  assert.equal([...store.work.values()].filter((x) => x.title.startsWith('FFU: logistics power gates differ')).length, 1, 'one request for item 2');
+  // request_work with that long title again finds the stored, clipped one too.
+  const again = await call(loth, 'request_work', { title: long, brief: 'Fix all three gates.' });
+  assert.match(again.text, new RegExp(`Already filed as ${filedAs}`));
+});
+
+test('w9197: close_question on a [for you] message already closed by the person’s direct reply says "already closed by their reply" (w9430: not an error)', async (t) => {
+  const { store, o, chat, call } = setup(t);
+  store.onEvent = (sid, e) => o.observeAsk(sid, e);
+  const loth = chat(LOTH);
+  const fy = store.append(loth.info.id, { kind: 'assistant', text: '[for you] Should I file the monthly check?' }).seq;
+  assert.deepEqual((o.personalOf('lothsahn')!.info.forYou ?? []).map((m) => m.seq), [fy]);
+  // Lothsahn replies directly to that [for you] message, which closes it by itself.
+  store.append(loth.info.id, { kind: 'user', from: 'human', text: o.replyWords(loth.info.id, 'Yes, do it.', fy), requestedBy: LOTH });
+  assert.equal(o.personalOf('lothsahn')!.info.forYou, undefined, 'the reply closed the [for you]');
+  const r = await call(loth.info, 'close_question', { seq: fy, why: 'lothsahn replied' });
+  // w9430: nothing is left to close, so that is the answer, not an error.
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /already closed by their reply/);
+  // A seq that was never a [for you] message keeps the plain refusal.
+  const plain = store.append(loth.info.id, { kind: 'assistant', text: 'w12 started.' }).seq;
+  const r2 = await call(loth.info, 'close_question', { seq: plain, why: 'x' });
+  assert.equal(r2.isError, true);
+  assert.match(r2.text, /is not an open question or \[for you\] message of yours/);
 });

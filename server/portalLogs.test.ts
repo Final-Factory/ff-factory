@@ -143,7 +143,7 @@ test('w920: only the listed sources are read: another name, a path or a link is 
     if (machine === '') continue;
     await assert.rejects(readPortalLogs(d, { source: 'cleanup', machine }), /machine: /, machine);
   }
-  await assert.rejects(readPortalLogs(d, { source: 'portal', machine: 'm5' }), /only the cleanup and bench_hours sources take one/);
+  await assert.rejects(readPortalLogs(d, { source: 'portal', machine: 'm5' }), /only the cleanup, bench_hours, process_throttle and usage_history sources take one/);
   // A link in the data folder is not followed, to a file in or outside it.
   if (links) {
     await assert.rejects(readPortalLogs(d, { source: 'cleanup', machine: 'm5' }), /a link: refused/);
@@ -215,6 +215,25 @@ test('w1420: the journal of tailscaled is a source of its own (Funnel, control r
   ]);
   assert.ok(!out.includes('a1b2c3d4e5f6'), 'a login link reached the answer');
   assert.ok(LOG_SOURCES.tailscaled, 'tailscaled is listed');
+});
+
+test('w9538: migrate_h4 reads fff-migrate-h4.service journal with secrets redacted', async (t) => {
+  const secret = 'ghp_' + 'a'.repeat(36);
+  const lines = [
+    '2026-12-17T07:36:23+0000 fff fff-migrate-h4[101]: off-VM backup failed (tar=1 tee=0 ssh=0)',
+    `2026-12-17T07:21:35+0000 fff fff-migrate-h4[101]: leaked ${secret}`,
+  ];
+  let asked: Parameters<JournalReader>[0] | undefined;
+  const d = deps(tmpData(t), async (q) => {
+    asked = q;
+    return { lines };
+  });
+  const out = await readPortalLogs(d, { source: 'migrate_h4' });
+  assert.deepEqual(asked?.units, ['fff-migrate-h4.service']);
+  assert.match(out, /migrate_h4 \(fff-migrate-h4\.service\)/);
+  assert.match(out, /off-VM backup failed/);
+  assert.ok(!out.includes(secret), 'secret leaked into migrate_h4 journal output');
+  assert.ok(LOG_SOURCES.migrate_h4, 'migrate_h4 is listed');
 });
 
 test('w920: a page stops at its size cap, a window that holds more says so, and a journal that cannot be read says why', async (t) => {

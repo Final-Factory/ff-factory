@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import type { PlayerFence } from '../machine/playerFence.ts';
 import { REGULAR_READ_CAP } from './fsLink.ts';
 import { CacheBreaker, BREAKER_CONNECT_MS, BREAKER_EVERY_MS, BREAKER_FAILS, BREAKER_TOTAL_MS, healthAnswers, listening, realBreakerDeps } from '../machine/compileCacheBreaker.ts';
-import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, cargoHomeRemap, cargoHomeRemapVar, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv, slotBasedirs } from '../machine/compileCache.ts';
+import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, cargoHomeRemap, cargoHomeRemapVar, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, COMPILE_CACHE_DEFAULT_GB, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv, slotBasedirs } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
 import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
@@ -18,7 +18,8 @@ import { RUNNER_CACHE_FILE, RUNNER_CACHE_NAMES, RunnerCacheFiles, insideRoot, ru
 import { SHARED_SEED_DIRS, WORKER_CACHE_CHILDREN, sharedLockRel } from '../machine/sharedLockPaths.ts';
 import { DAEMON_CHOICE_KEYS } from '../shared/machineConfig.ts';
 import { FEATURE_KEYS, NON_FEATURE_KEYS } from '../shared/machineBaseline.ts';
-import { sccacheLayout } from './agentSccache.ts';
+import { pinnedSccacheReady, sccacheLayout } from './agentSccache.ts';
+import { pinnedSccacheReadyOffLoop, stopSccacheThreadForTests } from './sccacheReadyClient.ts';
 import { tmpDir } from './testTmp.ts';
 import { reservePort } from './testPorts.ts';
 
@@ -134,6 +135,7 @@ test('take (Windows, a port per slot): the local level alone, READ_WRITE at the 
     'export SCCACHE_CACHE_SIZE=10G',
     'export SCCACHE_LOCAL_RW_MODE=READ_WRITE',
     "export SCCACHE_BASEDIRS='/w/ffu-sandboxes/slot3/ffu;/w/cache/cargo'",
+    'export SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH',
     'export SCCACHE_SERVER_PORT=4703',
     'export SCCACHE_IDLE_TIMEOUT=600',
     'export SCCACHE_ALLOW_INCREMENTAL=1',
@@ -238,7 +240,7 @@ const CONF_LINE = (tmp: string | undefined) => `export SCCACHE_CONF='${CONF_PATH
 test('take: a server that answers puts the WebDAV level in the slot\'s conf file (READ_ONLY too, writes failing quietly, the endpoint and key prefix of ci-actions\' rust-cache.sh) and exports SCCACHE_CONF, not the WebDAV variables', () => {
   const { out, probed, started, tmp } = lines({ env: { ...ENV, url: 'http://192.168.1.5:8791' } });
   assert.deepEqual(probed, ['http://192.168.1.5:8791'], 'one probe');
-  assert.deepEqual(out.slice(10).filter((l) => !l.startsWith('export CARGO_')), [
+  assert.deepEqual(out.slice(11).filter((l) => !l.startsWith('export CARGO_')), [
     CONF_LINE(tmp),
     'export SCCACHE_SKIP_CACHE_CHECK=true',
     'export SCCACHE_CACHE_READ_TIMEOUT_SECS=2',
@@ -299,7 +301,7 @@ test('take: a server that does not answer leaves the local level alone and says 
   let tries = 0;
   const { out, said, started, tmp } = lines({ env: { ...ENV, url: 'http://10.0.0.9:8791' }, probe: () => (tries++, false) });
   assert.equal(tries, 1);
-  assert.equal(out.length, 14, 'the local level\'s twelve, the cargo home remap (w8324) and SCCACHE_CONF');
+  assert.equal(out.length, 15, 'the local level\'s thirteen, the cargo home remap (w8324) and SCCACHE_CONF');
   assert.ok(out.includes(CONF_LINE(tmp)));
   assert.ok(!out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
   assert.equal(fs.readFileSync(path.join(tmp!, SLOT_CONF_FILE), 'utf8'), LOCAL_ONLY_CONF, 'the file says local only, so a server that a build\'s client starts later has no remote level either');
@@ -324,7 +326,7 @@ test('take: a slot with no port (an agent the daemon did not start) runs without
   assert.deepEqual(a.started, []);
   assert.match(a.said[0]!, /WARNING: slot3 has no compile cache server port/);
   assert.deepEqual(lines({ env: { sccache: ENV.sccache, dir: ENV.dir } }).out, [UNSET], 'no ports at all');
-  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 13, 'slot03 is slot 3');
+  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 14, 'slot03 is slot 3');
 });
 
 test('slotCacheEnv reads FF_SCCACHE_SLOT_PORTS: whole `n:port` pairs, anything else left out', () => {
@@ -352,7 +354,7 @@ test('take: a missing or unreadable cache folder, or a missing program, adds not
   assert.deepEqual(lines({ slot: 'other' }).out, [UNSET]);
   const dir = tmpDir('w7864-');
   assert.deepEqual(lines({ env: { ...ENV, dir: path.join(dir, 'missing') }, dirOk: undefined, sccacheOk: () => true }).out, [UNSET], 'the real folder check');
-  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 13);
+  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 14);
 });
 
 test('take on Windows: the base dirs are joined with ; and every path is written with forward slashes', () => {
@@ -360,7 +362,8 @@ test('take on Windows: the base dirs are joined with ; and every path is written
   assert.equal(out[0], "export RUSTC_WRAPPER='D:/ffw/tools/sccache-0.20.1/sccache.exe'");
   assert.equal(out[1], "export SCCACHE_DIR='D:/ffw/cache/sccache'");
   assert.equal(out[4], "export SCCACHE_BASEDIRS='D:/ffw/ffu-sandboxes/slot2/ffu;D:/ffw/cache/cargo'");
-  assert.equal(out[5], 'export SCCACHE_SERVER_PORT=4702');
+  assert.equal(out[5], 'export SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH');
+  assert.equal(out[6], 'export SCCACHE_SERVER_PORT=4702');
 });
 
 /**
@@ -611,7 +614,7 @@ test('take with a remote level: a server that is not this slot\'s with it is sto
   assert.equal(starts.length, 2, 'once with the remote level, once without');
   assert.equal(starts[0]!.SCCACHE_CONF, starts[1]!.SCCACHE_CONF, 'the same file');
   assert.deepEqual(calls, ['stop port 4703', 'stop port 4703'], 'the server on the slot port is stopped before each try');
-  assert.equal(a.out.length, 14, 'the printed lines are the local level\'s, the cargo home remap (w8324) and the conf file\'s');
+  assert.equal(a.out.length, 15, 'the printed lines are the local level\'s, the cargo home remap (w8324) and the conf file\'s');
   assert.ok(!a.out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
   assert.equal(fs.readFileSync(path.join(a.tmp!, SLOT_CONF_FILE), 'utf8'), LOCAL_ONLY_CONF, 'what stays on disk is what the working server has: no remote level');
   assert.match(a.said.join(''), /compile cache server http:\/\/192\.168\.1\.5:8791 could not be used by this slot's sccache: this build uses the local compile cache only/);
@@ -627,7 +630,7 @@ test('take with a remote level: a server that is not this slot\'s with it is sto
   calls.length = 0;
   const c = lines({ env: web, stop, start: (_e, env) => !confRemote(env) });
   assert.deepEqual(calls, []);
-  assert.equal(c.out.length, 14);
+  assert.equal(c.out.length, 15);
   // no remote level, no second try
   starts.length = 0;
   lines({ stop, start: (_e, env) => (starts.push(env), false) });
@@ -949,15 +952,17 @@ test('the config key is a per-machine choice, in the machine config and out of t
   assert.equal(cfg.compileCache?.gb, 5);
 });
 
-test('the daemon reads daemon.json live, once a minute, and says a bad value once', () => {
+test('the daemon reads daemon.json live, once a minute, and says a bad value once', async () => {
   const root = tmpDir('w7864-daemon-');
   const file = path.join(root, 'daemon.json');
   fs.writeFileSync(file, JSON.stringify({ compileCache: { gb: 3 } }));
   const logs: string[] = [];
   let now = 1_000_000;
   const cfg = { root, configFile: file } as DaemonConfig;
-  // no sccache placed under this root: nothing to change
+  // no sccache placed under this root: nothing to change. The check runs on its own thread (w9764): nothing until it answers
   const src = compileCacheEnvSource(cfg, true, (l) => logs.push(l), () => now);
+  assert.deepEqual(src(), []);
+  await src.settled();
   assert.deepEqual(src(), []);
   assert.match(logs.join('\n'), /compile cache: no sccache: none there/);
   assert.deepEqual(compileCacheEnvSource(cfg, false, () => {}, () => now)(), [], 'a test daemon changes nothing');
@@ -965,14 +970,85 @@ test('the daemon reads daemon.json live, once a minute, and says a bad value onc
   // off clears whatever is placed, and a bad url is named
   fs.writeFileSync(file, JSON.stringify({ compileCache: { off: true } }));
   assert.deepEqual(src(), [], 'kept for a minute');
+  await src.settled();
+  assert.deepEqual(src(), [], 'still kept: nothing was asked within the minute');
   now += 61_000;
+  src();
+  await src.settled();
   assert.deepEqual(src(), COMPILE_CACHE_ENV.map((k) => [k, '']));
   fs.writeFileSync(file, JSON.stringify({ compileCache: { off: true, url: 'x y' } }));
   now += 61_000;
   src();
+  await src.settled();
   now += 61_000;
   src();
+  await src.settled();
   assert.equal(logs.filter((l) => /url "x y"/.test(l)).length, 1, 'said once');
+});
+
+test('w9764: the sccache check never holds the caller: the last pairs at once, one ask at a time, at most one a minute from its answer', async () => {
+  const root = tmpDir('w9764-src-');
+  const cfg = { root } as DaemonConfig;
+  let now = 1_000_000;
+  const asks: Array<(r: { ok: boolean; why: string }) => void> = [];
+  const ready = (r: string) => {
+    assert.equal(r, root);
+    return new Promise<{ ok: boolean; why: string }>((res) => asks.push(res));
+  };
+  const logs: string[] = [];
+  const src = compileCacheEnvSource(cfg, true, (l) => logs.push(l), () => now, ready);
+  assert.deepEqual(src(), [], 'no answer yet: no pairs, and the call returns');
+  assert.equal(asks.length, 1);
+  // the drive is slow (BEAST's F:, 95 s): every call meanwhile returns at once and asks nothing more
+  for (let i = 0; i < 5; i++) {
+    now += 30_000;
+    assert.deepEqual(src(), []);
+  }
+  assert.equal(asks.length, 1, 'one ask in flight, however long it takes');
+  asks[0]({ ok: true, why: 'stamped' });
+  await src.settled();
+  const l = sccacheLayout(root, process.platform);
+  assert.deepEqual(src(), [['FF_SCCACHE', l.exe], ['FF_COMPILE_CACHE_DIR', l.cache], ['FF_COMPILE_CACHE_GB', String(COMPILE_CACHE_DEFAULT_GB)], ['FF_COMPILE_CACHE_URL', '']], 'the answer is used at once');
+  assert.equal(asks.length, 1, 'the minute counts from the answer, not from the ask');
+  now += 59_000;
+  src();
+  assert.equal(asks.length, 1);
+  now += 1_000;
+  const before = src();
+  assert.equal(asks.length, 2, 'asked again a minute after the answer');
+  assert.equal(before.length, 4, 'the last pairs are given while it is asked');
+  asks[1]({ ok: false, why: 'none there' });
+  await src.settled();
+  assert.deepEqual(src(), [], 'a copy gone: no pairs');
+  assert.match(logs.join('\n'), /no sccache: none there/);
+});
+
+test('w9764: a sccache check that fails is a no, said once, and never throws into the caller', async () => {
+  const logs: string[] = [];
+  let now = 0;
+  const src = compileCacheEnvSource({ root: tmpDir('w9764-fail-') } as DaemonConfig, true, (l) => logs.push(l), () => now, () => Promise.reject(new Error('EIO')));
+  assert.deepEqual(src(), []);
+  await src.settled();
+  now += 61_000;
+  src();
+  await src.settled();
+  assert.deepEqual(src(), []);
+  assert.equal(logs.filter((l) => /its check failed \(EIO\)/.test(l)).length, 1, logs.join('\n'));
+});
+
+test('w9764: pinnedSccacheReady off the event loop answers as it does on it, and a thread that died is started again', async () => {
+  const root = tmpDir('w9764-thread-');
+  assert.deepEqual(await pinnedSccacheReadyOffLoop(root), pinnedSccacheReady(root));
+  assert.deepEqual(await pinnedSccacheReadyOffLoop(root, 'win32', 'mips'), pinnedSccacheReady(root, 'win32', 'mips'));
+  // the event loop runs while the thread checks: a timer set after the ask fires before its answer is awaited
+  let ticked = false;
+  const asked = pinnedSccacheReadyOffLoop(root);
+  setImmediate(() => (ticked = true));
+  await asked;
+  await new Promise((r) => setImmediate(r));
+  assert.ok(ticked);
+  await stopSccacheThreadForTests();
+  assert.deepEqual(await pinnedSccacheReadyOffLoop(root), { ok: false, why: 'none there' }, 'a new thread after the old one stopped');
 });
 
 const PAIRS: [string, string][] = [['FF_SCCACHE', '/home/b/ffw/tools/sccache-0.20.1/sccache'], ['FF_COMPILE_CACHE_DIR', '/home/b/ffw/cache/sccache'], ['FF_COMPILE_CACHE_GB', '10'], ['FF_COMPILE_CACHE_URL', '']];

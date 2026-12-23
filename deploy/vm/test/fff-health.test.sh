@@ -35,7 +35,7 @@ case "$1 $2" in
   *) echo "fake systemctl: $*" >&2; exit 1 ;;
 esac
 EOF
-printf '#!/bin/sh\nexit "${FAKE_CURL_RC:-0}"\n' >"$tmp/bin/curl"
+printf '#!/bin/sh\nif [ -n "${FAKE_CURL_OUT:-}" ]; then printf "%%s\\n" "$FAKE_CURL_OUT"; fi\nexit "${FAKE_CURL_RC:-0}"\n' >"$tmp/bin/curl"
 chmod +x "$tmp/bin/systemctl" "$tmp/bin/curl" "$tmp/lib/fff-watchdog" "$tmp/lib/fff-update"
 echo $$ >"$tmp/cg/fake.slice/cgroup.procs"
 echo 734003200 >"$tmp/cg/fake.slice/memory.current"
@@ -114,3 +114,13 @@ touch "$tmp/run/portal.hold"
 for i in 1 2 3 4 5; do check $((START + i * 30)); done
 [ "$(restarted)" = 0 ] && [ ! -s "$tmp/log" ] || fail "while held: $(cat "$tmp/log")"
 ok "nothing checked inside the start grace or while the portal is held"
+
+# ---------------------------------------------------------------- w9264: slow connect warning (never restarts)
+fresh
+FAKE_CURL_RC=0 FAKE_CURL_OUT='{"ok":true,"pageSockets":{"open":1,"dropsLastHour":0,"dropsSinceStart":0,"connect":{"windowMin":60,"count":3,"medianMs":900,"p95Ms":33297,"worstMs":33297,"overBudget":1,"budgetMs":3000,"lastMs":33297,"lastAt":1}}}' check $START
+[ "$(restarted)" = 0 ] || fail "slow connect must warn only, never restart"
+grep -q 'slow page connects in the last hour (overBudget=1/3' "$tmp/log" || fail "missing slow connect warning: $(cat "$tmp/log")"
+# Rate-limited: a second check within 10 min does not log a duplicate warning.
+FAKE_CURL_RC=0 FAKE_CURL_OUT='{"ok":true,"pageSockets":{"open":1,"dropsLastHour":0,"dropsSinceStart":0,"connect":{"windowMin":60,"count":3,"medianMs":900,"p95Ms":33297,"worstMs":33297,"overBudget":1,"budgetMs":3000,"lastMs":33297,"lastAt":1}}}' check $((START + 60))
+[ "$(grep -c 'slow page connects in the last hour' "$tmp/log")" = 1 ] || fail "slow connect warning was not rate-limited: $(cat "$tmp/log")"
+ok "slow page connects warn once per 10 min without restarting"

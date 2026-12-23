@@ -107,11 +107,11 @@ const hashesOf = (paths: string[]) => [...new Set(paths.map((p) => /-([0-9a-f]{1
 const WARN = { runnerTargetMode: 'warn' as const };
 const H = { serde: '0000000000000001', glam: '0000000000000002', simNow: '0000000000000003', simOld: '0000000000000004' };
 
-test('w6291: the default is off: nothing is planned or listed for a runner target', async (t) => {
+test('w6291: the default is on (w9594); off plans and lists nothing for a runner target', async (t) => {
   const root = install(t);
   world(root);
-  assert.equal(INSTALL_LEFTOVER_DEFAULTS.runnerTargetMode, 'off');
-  const p = await plan(root);
+  assert.equal(INSTALL_LEFTOVER_DEFAULTS.runnerTargetMode, 'on');
+  const p = await plan(root, { settings: { runnerTargetMode: 'off' } });
   assert.deepEqual(p.items.map((i) => i.rule), []);
   assert.deepEqual(warnLines(root, p), []);
 });
@@ -367,10 +367,10 @@ test('w6291: a unit key drops the lib prefix and the extension; a superseded obj
 
 test('w6291: the settings parse: only off, warn and on are modes; hours and cap are held to their ranges', () => {
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  assert.deepEqual([d.runnerTargetMode, d.runnerTargetKeepHours, d.runnerTargetCapGB], ['off', 48, 24]);
-  assert.equal(installLeftoverSettings({}).runnerTargetMode, 'off');
-  assert.equal(installLeftoverSettings(undefined).runnerTargetMode, 'off');
-  for (const bad of ['enforce', 'ON', '', 1, true, null, {}]) assert.equal(installLeftoverSettings({ runnerTargetMode: bad }).runnerTargetMode, 'off', String(bad));
+  assert.deepEqual([d.runnerTargetMode, d.runnerTargetKeepHours, d.runnerTargetCapGB], ['on', 48, 24]);
+  assert.equal(installLeftoverSettings({}).runnerTargetMode, 'on');
+  assert.equal(installLeftoverSettings(undefined).runnerTargetMode, 'on');
+  for (const bad of ['enforce', 'ON', '', 1, true, null, {}]) assert.equal(installLeftoverSettings({ runnerTargetMode: bad }).runnerTargetMode, 'on', String(bad));
   for (const ok of ['off', 'warn', 'on'] as const) assert.equal(installLeftoverSettings({ runnerTargetMode: ok }).runnerTargetMode, ok);
   assert.equal(installLeftoverSettings({ runnerTargetKeepHours: 0 }).runnerTargetKeepHours, 0);
   assert.equal(installLeftoverSettings({ runnerTargetKeepHours: 24 * 365 }).runnerTargetKeepHours, 24 * 365);
@@ -484,8 +484,8 @@ test('w8623 (review of #2045): a link inside the item that stays inside it passe
   }
 });
 
-test('w8741: daemon.json runnerTargetMode reaches the plan through runnerFirstSettings: warn lists, on plans, off (the way back) and unset do nothing', async (t) => {
-  for (const [cfg, items, lines] of [[{}, 0, 0], [{ runnerTargetMode: 'off' }, 0, 0], [{ runnerTargetMode: 'warn' }, 0, 1], [{ runnerTargetMode: 'on' }, 1, 0], [{ runnerTargetMode: 'enforce' }, 0, 0]] as const) {
+test('w8741: daemon.json runnerTargetMode reaches the plan through runnerFirstSettings: warn lists, on and unset (w9594) plan, off (the way back) does nothing', async (t) => {
+  for (const [cfg, items, lines] of [[{}, 1, 0], [{ runnerTargetMode: 'off' }, 0, 0], [{ runnerTargetMode: 'warn' }, 0, 1], [{ runnerTargetMode: 'on' }, 1, 0], [{ runnerTargetMode: 'enforce' }, 1, 0]] as const) {
     const root = install(t);
     world(root);
     const p = await plan(root, { settings: runnerFirstSettings(cfg) });
@@ -496,10 +496,10 @@ test('w8741: daemon.json runnerTargetMode reaches the plan through runnerFirstSe
 });
 
 test('w8741: the daemon start line says runnerTargetMode and where it came from', () => {
-  assert.equal(runnerTargetModeLine({}), "idle FFU runners' cargo targets between jobs (stale units, then the runner cap): off (the default) (w6291, w8741); a low pass's prune of a target without CACHEDIR.TAG goes by it too (w8825)");
+  assert.equal(runnerTargetModeLine({}), "idle FFU runners' cargo targets between jobs (stale units, then the runner cap): on (the default) (w6291, w8741); a low pass's prune of a target without CACHEDIR.TAG goes by it too (w8825)");
   assert.match(runnerTargetModeLine({ runnerTargetMode: 'warn' }), /: warn \(daemon\.json runnerTargetMode\) \(w6291, w8741\); a low pass/);
   assert.match(runnerTargetModeLine({ runnerTargetMode: 'on' }), /: on \(daemon\.json runnerTargetMode\)/);
-  assert.match(runnerTargetModeLine({ runnerTargetMode: 'yes' }), /: off \(daemon\.json runnerTargetMode "yes" is not "on", "warn" or "off"\)/);
+  assert.match(runnerTargetModeLine({ runnerTargetMode: 'yes' }), /: on \(daemon\.json runnerTargetMode "yes" is not "on", "warn" or "off"\)/);
 });
 
 test('w8741: a runner target without CACHEDIR.TAG (keep_target.sh made target/ after a cargo clean) counts by cargo\'s .rustc_info.json between jobs', async (t) => {
@@ -527,7 +527,7 @@ test('w8825: the low prune (w8507) takes a runner target known only by .rustc_in
   fs.rmSync(path.join(w.target, 'CACHEDIR.TAG'));
   fs.writeFileSync(path.join(w.target, '.rustc_info.json'), '{"rustc_fingerprint":1,"outputs":{}}');
   const unset = await plan(root, { low: true });
-  assert.equal(targetItems(unset).length, 0, 'unset (off): skipped, as before w8825');
+  assert.equal(targetItems(unset).length, 1, 'unset (on, w9594): takes its stale units');
   assert.deepEqual(lowWarn(unset), []);
   const off = await plan(root, { low: true, settings: { runnerTargetMode: 'off' } });
   assert.equal(targetItems(off).length, 0, 'off is the way back');

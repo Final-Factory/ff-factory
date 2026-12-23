@@ -34,7 +34,7 @@ LothDesktop):
 |---|---|---|
 | Windows Low integrity | writes outside the root, registry under HKCU\Software, scheduled tasks, shutdown (measured on BEAST); writes to `daemon`, `secrets`, `ffu-runners`, `tools\node`, `tools` itself (w5717; its other folders stay Low) | reads of anything, including `secrets\`; writes to every other sandbox, instance portals, `claude\` and players inside the root; signalling or injecting into other Low workers' processes; the network; code that runs above the fence (the instances updater task, a Medium editor, the daemon's `git status`); the sccache servers on loopback (sccache 0.20.1's server runs any compiler path a client names, with the server's rights; Low integrity has no port rule; a fencing machine gives no Medium agent the cache, w8066, but the CI runners keep their cache file and their servers are reachable from Low, an accepted risk (lothsahn, w8219), docs/ffu-sandboxes.md "The loopback route"); the local compile cache `cache/sccache`, whose trust level is the machine's user: a pull request job's code runs as the same user, unfenced, and can plant entries a slot's build then uses (w8290: every build writes it, a slot's server READ_WRITE where its fence lets it and READ_ONLY where `sharedLock` on locks the folder; where a worker can write the folder, a link it plants there can have a runner's unfenced sccache overwrite a file outside the fence, review w8290, a follow-up) (a Low worker cannot write it only with `sharedLock` in effect `on`, not off, warn or an `on` held to warn; `tools\sccache-0.20.1` is Medium under every setting) |
 | macOS Seatbelt | file writes outside the root; signals to processes outside the fence (`SIGNAL_RULES`, w5562); other conversations' transcripts in the root's Claude home (w5563, docs/transcript-seal.md); with the read fence `on`: reads of `~/.ssh`, browsers, `~/.config/gh` and the Keychain, Keychain services and preference writes (w5553, w5560, "Owner secrets" below); preference writes also with `workerPrefFence` (w5659) | with the read fence off: those reads; preference writes through cfprefsd unless `workerPrefFence`; other sandboxes inside the root; the network but for the sccache servers outside the fence (sccache 0.20.1's server runs any compiler path a client names, with the server's rights; w8066 refuses their ports 4226 and 4300-4999 but 4369 on every host, not only loopback, so `example.com:4433` is refused too, and other holders' slot sockets, whose folder `<root>/sccache-sock` workers cannot write, link from or connect into but for their own `<tag>` folder; docs/ffu-sandboxes.md "The loopback route, closed"); the local compile cache `cache/sccache`, whose trust level is the machine's user: a pull request job's code runs as the same user, unfenced, and can plant entries a slot's build then uses (w8290: every build writes it, a slot's server READ_WRITE where its fence lets it and READ_ONLY where `sharedLock` on locks the folder; where a worker can write the folder, a link it plants there can have a runner's unfenced sccache overwrite a file outside the fence, review w8290, a follow-up), and so can a fenced worker while `sharedLock` is not in effect `on`; with `sharedLock` off (the default), `warn`, or an `on` held to warn, writes to `tools/sccache-0.20.1` and its stamp, so a fenced worker can replace the program the runners run outside any fence (w8105 is fixing the daemon side, docs/ffu-sandboxes.md "Known limit: the program"). The daemon's player fence (w5564, below) limits writes, not reads or the network |
-| Linux Landlock | file writes outside the root; with `transcriptLock` on, other conversations' transcripts (w5702, docs/transcript-seal.md) | reads; signals on a kernel before Landlock ABI 6 (from 6 a command signals only its own domain, w5562); other sandboxes inside the root; the network; the systemd user bus (`systemd-run --user`, guess); the sccache servers outside the fence (sccache 0.20.1's server runs any compiler path a client names, with the server's rights; w8066 refuses ports 4226 and 4300-4999 but 4369 at Landlock ABI 4+, on every host and by TCP Fast Open too, and abstract sockets made outside an agent's domain at ABI 6+; docs/ffu-sandboxes.md "The loopback route, closed"); the local compile cache `cache/sccache`, whose trust level is the machine's user: a pull request job's code runs as the same user, unfenced, and can plant entries a slot's build then uses (w8290: every build writes it, a slot's server READ_WRITE where its fence lets it and READ_ONLY where `sharedLock` on locks the folder; where a worker can write the folder, a link it plants there can have a runner's unfenced sccache overwrite a file outside the fence, review w8290, a follow-up), and so can a fenced worker while `sharedLock` is not in effect `on`; with `sharedLock` off (the default), `warn`, or an `on` held to warn, writes to `tools/sccache-0.20.1` and its stamp, so a fenced worker can replace the program the runners run outside any fence (w8105 is fixing the daemon side, docs/ffu-sandboxes.md "Known limit: the program"). The daemon's player fence (w5564, below) limits writes and signals (Landlock ABI 6 or later), not reads or the network |
+| Linux Landlock | file writes outside the root; with `transcriptLock` on, other conversations' transcripts (w5702, docs/transcript-seal.md) | reads; signals on a kernel before Landlock ABI 6 (from 6 a command signals only its own domain, w5562); other sandboxes inside the root; the network; the systemd user bus (`systemd-run --user`, guess); the sccache servers outside the fence (sccache 0.20.1's server runs any compiler path a client names, with the server's rights; w8066 refuses ports 4226 and 4300-4999 but 4369 at Landlock ABI 4+, on every host, and by TCP Fast Open too on kernels with `landlock: Fix TCP Fast Open connection bypass` — Ubuntu `7.0.0-41.41+`, w9588; unpatched ABI 4+ kernels such as `7.0.0-38-generic` let `MSG_FASTOPEN` bypass `LANDLOCK_ACCESS_NET_CONNECT_TCP` — and abstract sockets made outside an agent's domain at ABI 6+; docs/ffu-sandboxes.md "The loopback route, closed"); the local compile cache `cache/sccache`, whose trust level is the machine's user: a pull request job's code runs as the same user, unfenced, and can plant entries a slot's build then uses (w8290: every build writes it, a slot's server READ_WRITE where its fence lets it and READ_ONLY where `sharedLock` on locks the folder; where a worker can write the folder, a link it plants there can have a runner's unfenced sccache overwrite a file outside the fence, review w8290, a follow-up), and so can a fenced worker while `sharedLock` is not in effect `on`; with `sharedLock` off (the default), `warn`, or an `on` held to warn, writes to `tools/sccache-0.20.1` and its stamp, so a fenced worker can replace the program the runners run outside any fence (w8105 is fixing the daemon side, docs/ffu-sandboxes.md "Known limit: the program"). The daemon's player fence (w5564, below) limits writes and signals (Landlock ABI 6 or later), not reads or the network |
 | Any OS | | a worker is not walled off from other workers' sandboxes inside the root (w5451 items 7 and 8) |
 
 **Resource caps** are not a fence, but they bound what one worker can use: memory, processes and temp disk per worker
@@ -1352,8 +1352,8 @@ machine, then enforce in a later change once the warn logs are clean).
 
 - `off`: unset, and the recovery. Nothing runs.
 - `warn` (this change): nothing is refused, and the daemon watches. See below.
-- `on`: the enforcing fence, a later change of w5616. Until it lands the daemon runs `on` as `warn` and its start line
-  says so.
+- `on`: the enforcing fence (below, "The enforcing fence"). Each sandbox agent writes only its own slot's folders in
+  the closed root folders, and the watch keeps logging.
 
 **The way back** is `machine_update slot_fence off`. The update restarts the daemon, and the next start runs no watch
 and no fence. It needs nobody at the machine. Before `on` ships, that route is tried on a machine that has `on`.
@@ -1387,14 +1387,19 @@ and no fence. It needs nobody at the machine. Before `on` ships, that route is t
 
 On Linux, TMPDIR stays in the session's own temp folder and `/dev` stays writable.
 
-**What `warn` logs** (`watchSlotFence`). The daemon watches every root folder the per-slot fence would close to every
-sandbox worker that workers may write today. That is `slotFenceWatched`:
+**What `warn` logs** (`watchSlotFence`). The daemon watches only the folders the enforcing per-slot fence (`on`) actually
+closes to sandbox workers (`slotFenceWatched`, w9186):
 
-- It takes every `openChildren` folder.
-- It skips the sandboxes folder, the folders locked already (the daemon's, secrets, transcripts, `repo` under the store
-  lock), and, with `shared_lock` warn or on, the shared lock's folders (stage 2 watches those itself).
-- Inside a folder it skips a first-level entry that belongs to one slot or session (`slotOwnedTop`): `tmp/ffa-*`,
-  `tmp/editor-*`, `cache/slots`, `gamedata/sandboxes`, `claude/projects`.
+- It takes `SLOT_CLOSED_CHILDREN` (`claude`, `gamedata`, `nightly-history`, `test-history`, `tmp`) less `sandboxes` and any
+  folder already locked (the daemon's, secrets, transcripts, `repo` under the store lock, or the shared lock's folders).
+- On macOS it also watches `slotShut` (`unity-slots/{procs,shell-groups,zsh}` and `ffu-sandboxes/build-gate`), which Seatbelt
+  denies and gives back per slot. On Linux Landlock leaves those open whole, so they are not watched.
+- Folders that stay open to every worker under `on` (`cache/sccache` and the other non-slot children of `cache`, `home`
+  outside `workers`/`editors`, `player-cache`, `gamedata-home`, and on Linux `unity-slots` and `ffu-sandboxes`) are not
+  watched, so a `slot fence (warn): ... is refused` line never names a folder where writes actually succeed.
+- Inside a watched folder it skips a first-level entry that belongs to one slot or session (`slotOwnedTop`): `tmp/ffa-*`,
+  `tmp/editor-*`, `gamedata/sandboxes`, `claude/projects`, `claude/ff-slots`, `test-history/<slot>`, and on macOS
+  `unity-slots/{procs,shell-groups}/<slot>` and `ffu-sandboxes/build-gate/claims`.
 - A changed folder below a watched one gives one line an hour: `slot fence (warn): <file> changed; ...`. At a watched
   folder's top each changed name gives one line an hour, at most 20 names an hour per folder; past that, one line says
   the rest are not logged until the hour is over (w6851's review).
@@ -1621,6 +1626,152 @@ rewritten to the path form (`pathDisplay`). Measured on biscuit:
 - A socket made inside the same domain still connects (`machine/slotFence.test.ts`).
 - A run under the option reaches X only through its path socket, so its DISPLAY must be in path form,
   `unix:/tmp/.X11-unix/X0`. libxcb does not fall back from the abstract name.
+
+### The enforcing fence (`on`, w5616)
+
+`on` gives each sandbox agent its own write set inside the root, on top of the worker fence. It is built per launch,
+because the worker fence (`workerFence`) and the write lock (`writeLock`) are worked out once per daemon run.
+`slotScopeFor` in `machine/daemon.ts` reads `slotScope` in `machine/slotFence.ts` and makes the slot's own folders first
+(`slotDirsToMake`, `ensureOwnDir`: a link planted there is replaced, not followed). It makes none behind a link or a file
+on the way to it (`slotLinkOnTheWay`; review w9113 B2: a recursive mkdir follows a link in a parent), and logs it once.
+It also makes the ffu build gate's lock files and the slot's claims folder once per sandbox (`ensureBuildGateFiles`;
+review w9115 N-a: the fence closes `build-gate` and leaves the locks read-only, so the daemon, not a worker, makes them).
+
+`on` enforces only when `slot_claude_home` and `path_fence` are both `on` too (review w9115 R1, N-b). Without per-slot
+homes every slot starts in the one shared Claude home, whose settings, hooks and plugins run in every peer; without the
+path fence the slot shims sit in the shared `unity-slots/bin`. Either way one slot could still run code in its peers, so
+the daemon logs once ("slot fence: on, but not enforcing: ...") and launches each agent as under `warn`. Its rules are
+then:
+
+- **Closed** (`SLOT_CLOSED_CHILDREN`): `claude`, `gamedata`, `nightly-history`, `sandboxes`, `test-history` and `tmp`.
+  These are no longer open whole. The slot writes only its own entries in them.
+- **Open child by child** (`SLOT_PARTLY_CHILDREN`): `cache` and `home`. Everything in them stays open except the
+  folders where each slot has its own: `cache/slots`, `home/workers` and `home/editors`.
+- **Its own:**
+  - every `slotWriteSet` entry;
+  - its Claude home `claude/ff-slots/<slot>`;
+  - the shared `claude/projects`, where its transcripts go. Under the transcript lock it gets only its own
+    conversation (`ownTranscriptRules`, `writeLockSpawner`).
+- **Closed whole, its own subfolder kept** (`slotShut`; review w9113 B1): the Unity slots mailbox's `procs`,
+  `shell-groups` and `zsh` (on macOS every sandbox agent's zsh sources `zsh/.zshenv`, so a slot that wrote it, or a
+  peer's `procs` or `shell-groups` entry, ran code in a peer's fence), and `ffu-sandboxes/build-gate`. The slot's own
+  `procs/<slot>`, `shell-groups/<slot>` and `build-gate/claims/<slot>` are in its write set.
+- **Anchored** (`slotAnchor`; review w9113 B2, N7): each grant is given at a real path: the deepest configured folder
+  holding it (the sandboxes, temp, game data or Unity slots folder, else its root child) as it resolves, then the rest as
+  written. A link a slot plants at its own folder, or at a shared parent on the way to it, leads the grant nowhere. A grant
+  with no anchor (its base is missing) is not given, logged once (`slotDropped`).
+- **macOS** (`slotRules`, `TASK_RULES` in `server/workerFence.ts`):
+  - the closed children leave the open list;
+  - a deny of the per-slot folders in `cache` and `home` and the closed-whole ones, then an allow of the slot's own at
+    their anchored paths (later rules win);
+  - `mach-priv-task-port` and `mach-task-name` only toward processes inside the same fence.
+
+  Signals were fenced already (`SIGNAL_RULES`). `ps` is setuid and was refused under the fence before this change. The
+  procs broker reads processes for workers.
+- **Linux** (`writeLockArgs` `slot` in `machine/writeLock.ts`):
+  - the closed children join the except list;
+  - `cache` and `home` become `--rw-children ... --except`, merged with the shared lock's excepts;
+  - the own folders are `--rw-at PATH REAL` grants: `ff-landlock.py` opens PATH without following a link at it, and
+    grants it only when it is at REAL (`/proc/self/fd`), else says so on stderr and leaves it out;
+  - `unity-slots` stays a whole `--rw` grant: `procs`, `shell-groups` and `zsh` are used only on macOS;
+  - a grant the lock drops (under `cache` or `home`, which it does not narrow further) is logged once (review w9113 N3).
+
+  Signals and abstract sockets were fenced already (`--scope-signal`, `--scope-abstract-unix`).
+- **A launch outside its slot's Claude home.** If CLAUDE_CONFIG_DIR is not the slot's home (its home not filled yet,
+  in the minutes after `slot_claude_home` is first turned on, w7646), the launch gets nothing more: `claude` stays closed
+  to it but `claude/projects`, and the daemon logs one line saying so (`slotForHome`, `slotClaudeArgs`). Review w9115 R1:
+  the earlier grant (`claude` but `ff-slots`, w9113 B3) left the shared home writable, and its settings and hooks run in
+  every peer that starts there; a slot could also force that grant by putting a link at its own home. Such an agent cannot
+  write its own config (a guess: it may fail to start); the way back is `slot_fence off`.
+- **The mailbox folders are the daemon's own.** `installShellGroups` (`zsh`, `shell-groups`) and the procs broker
+  (`procs`) make them with `ensureOwnDir`, and write each zsh file to a new name renamed in, so a link a slot planted
+  there before `on` is replaced, not written through (review w9115 R2). At each daemon start `zsh` keeps only its five
+  files, each written new and renamed in even when its text is equal (review w9118 R2′): a `.zshenv.zwc`, which zsh loads
+  in place of `.zshenv` when it is newer, is removed, and so is a hard link at `.zshenv` to a file in a slot's own folder.
+- **Shell-group records are verified against known hosts (w9136).** Because each slot writes its own
+  `shell-groups/<sandbox>/<session>.tsv`, the daemon (`LeftoverReaper` and `procsBroker`, via `ShellGroupTracker` in
+  `machine/shellGroups.ts`) never trusts a record's fields on their own:
+  - A record is accepted only when its leader strictly descends (by parent pid) from that session's known live agent host
+    (with consistent leader, host, and intermediate parent start times). The daemon records verified leaders the first
+    time they are seen alive so later looks still claim the group after the host exits (orphanhood) or the leader exits
+    leaving orphans; unverified leaders (a person's Terminal/apps, a peer's shell tree, or a dead leader never seen under
+    the host) are ignored, and recorded end times are clamped to `start + MAX_LIFE_MS`.
+  - A record in `shell-groups/<sandbox>/<session>.tsv` must come from a regular file (symlinks skipped), must name that
+    exact `<sandbox>`, and the daemon reads only sessions it knows run (or already verified a leader) in that sandbox.
+  - Under `slot_fence` `on`, the daemon stops reading the shared top folder `shell-groups/` (`skipTop: true`) and reads
+    only the per-sandbox subfolders.
+- **`on` with nothing under it.** With the write lock (Linux) or the worker fence (macOS) off, `on` enforces nothing;
+  the daemon logs that once (review w9113 N5).
+- **Temp root.** The sessions' temp folders are found under `agentTempRoot(tempDir)`, the system temp when `tempDir` is
+  unset, as the daemon makes them (review w9113 N6).
+- **A temp or sandboxes folder in another root child.** If daemon.json puts one there, that child stays open whole,
+  and the daemon logs it once (`wide`).
+
+**Still shared under `on`** (later routes):
+
+- On Linux `unity-slots` stays open whole; on macOS only its shared `procs`, `shell-groups` and `zsh` are closed.
+- `tools`, the shared tool installs, stays as the worker fence and the write lock leave it, the same for every slot
+  (review w9113 N1); so does `repo`, below.
+- `ffu-sandboxes` stays open whole on Linux, and on macOS every `ffu-sandboxes/slotN` (and `repo`, `slots.json`, etc.)
+  stays open too — only `ffu-sandboxes/build-gate` is closed on macOS (w9139 measured `ffu-sandboxes/slot2` writable from
+  a fenced worker on biscuit; review w9115 N-c had named only `build-gate`). **Decision (w9186):** a worker **should**
+  eventually be limited to the ffu slot(s) it holds (because today any fenced worker, even an FF1 worker holding no ffu
+  slot, can write into a peer's active `ffu-sandboxes/slotN/ffu` checkout or `target/`, including build scripts and
+  `.cargo/config.toml`), **but it is not enforced yet** because closing `ffu-sandboxes` is not cheap or safe today:
+  Seatbelt and Landlock write rules are fixed at process spawn, `ffuSlotLease` is still `"on"` (not `"start"`) on every
+  machine, and workers take ffu slots mid-turn (every FFU worker under `"on"`, FF1 workers checking FFU, second-branch
+  takes, and workers starting when all slots were busy). Closing `ffu-sandboxes` without pre-leasing (`ffuSlotLease:
+  "start"`) plus a restage/re-spawn route for mid-turn takes would break those builds with `Permission denied`. Once
+  `ffuSlotLease: "start"` rolls out and mid-turn takes have a restage route, `ffu-sandboxes` can join `SLOT_CLOSED_CHILDREN`
+  warn-first with `slotWriteSet`'s existing `ffuSlots` grant.
+- **Stale `pr_evidence.py` refresh outside the fence (w9186):** when `ff-pr` sees `STALE_EVIDENCE` between portal deploys,
+  it asks the daemon's `evidence/refresh` RPC (`machine/evidenceGate.ts`) to refresh `<root>/tools-medium/final-factory-agents`
+  outside the fence instead of running `claude plugin marketplace update` inside the fenced worker (which hit
+  `Permission denied` on the closed shared `<root>/claude/plugins/marketplaces/final-factory-agents..clone` in w9171 on
+  biscuit). If the daemon does not yet support `evidence/refresh`, `ff-pr` skips in-fence updates against a closed shared
+  Claude home rather than hitting a refusal.
+- `repo` stays open unless the store lock holds it.
+- These stay open: `players`, `player-cache`, `gamedata-home`, the `cache` children other than `slots`, and the `home`
+  entries other than `workers` and `editors`.
+- `~/.unity-mcp` and `<root>/home/.unity-mcp` stay open: the editors' status folder, residual P3.
+- On Linux, a `home` child made after an agent starts is not writable to it, because `--rw-children` lists the
+  children at start.
+- Sandbox editors (w5540) are not yet in a per-slot set. They keep the editor fence.
+- On Linux `ffu-sandboxes/build-gate` stays open with the rest of `ffu-sandboxes`, so a slot can write a peer's claims
+  there (review w9115 N-c); only macOS closes it.
+
+**Measured on m5 (macOS), w9138 (2026-12-14), by a fenced worker in m5/slot1 with `on`** (five facts for the enforce-leg checks):
+
+1. **Slot Claude homes are `<root>/claude/ff-slots/<slot>`, not `claude/slots/<slot>`.** The w9138 brief named
+   `claude/slots`; that folder does not exist on m5. Daemon log line: `slot Claude homes (on): each slot's own Claude Code
+   home in /Users/benryding/ffw/claude/ff-slots`. A leg brief names `claude/ff-slots/<slot>`.
+2. **A fenced worker on macOS cannot read Seatbelt denials.** `/usr/bin/log show` answers `log: Cannot run while
+   sandboxed` (plain `log` in zsh is a shell built-in, not the tool). A fence check's `log show --predicate 'sender ==
+   "Sandbox"'` grep goes to the ops worker over ssh.
+3. **Process listing is cut down inside the fence.** `/bin/ps` is refused (`operation not permitted: ps`), and `pgrep` and
+   `lsof` show only the session's own processes. A signal probe finds peer pids from `daemon.log` and the socket table.
+4. **One `slot fence (warn): .../claude/plugins/known_marketplaces.json changed` line per daemon update over the link is
+   expected noise.** It is the tools update job refreshing the marketplace: the daemon's own write, not a worker's. Seen
+   at 22:12Z, 23:10Z, 01:12Z, 18:11Z, 19:11Z, 20:01Z and 20:21Z.
+5. **`claude -p` from a fenced worker's shell on macOS answered `Not logged in · Please run /login`.** The login is in the
+   Keychain, and the read fence refuses `security` (exit 152). **The cause is not measured yet:** it may be the read fence
+   (the Keychain is unreachable from the child) or the token not being passed to child shells. No probe has told them
+   apart; do not state either as the cause.
+
+**Rollout.**
+
+1. `warn` comes first, on each machine.
+2. `slot_claude_home on` and `path_fence on` come before `on` (without them `on` logs and enforces nothing).
+3. `on` comes on a machine only with lothsahn's go.
+4. Before `on` reaches a machine, the way back is tried on one that has it, with nobody there:
+   `machine_update slot_fence off`, then the restart that update makes.
+5. A machine that already has `on` in daemon.json starts enforcing at the first daemon restart after this change.
+
+**Done when, per OS:**
+
+- a slot's write into a peer slot is refused;
+- its signal to a peer or to the daemon is refused;
+- a normal worker day (git, uv, node, claude, a Unity batch compile) runs with no denial.
 
 ## Per-slot Claude Code home (w5616, every OS)
 

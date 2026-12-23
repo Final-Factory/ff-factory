@@ -16,6 +16,8 @@ test('w6290: busySlotsOf names only slot targets kept for something running in o
     busy('slot2', 'a running process names it (pid 5: "V:/ffw/ffu-sandboxes/slot2/target/debug/deps/ffu_ui-0c.exe" --test-threads 6)'),
     busy('slot3', 'over the 16 GB cap after its stale units, written 3 min ago, within the settle time'),
     { path: tgt('slot4'), bytes: 17e9, why: "an ffu slot's cargo target kept: refused: protected" },
+    // w10356: a nested target's reason joined behind the slot's own is not the slot's.
+    { path: tgt('slot6'), bytes: 17e9, why: "an ffu slot's cargo target kept: refused: protected; an ffu slot's nested cargo target compat-base kept: a running process uses it" },
     { path: path.join(ROOT, 'tmp', 'ffa-1', 'ffu-target'), bytes: 9e9, why: '1 rebuildable cache(s) kept: a running process uses it' },
     { path: path.join(ROOT, 'ffu-sandboxes', 'slot5', 'ffu', 'target'), bytes: 9e9, why: "an ffu slot's cargo target kept: a running process uses it" },
   ];

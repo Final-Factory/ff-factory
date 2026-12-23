@@ -42,6 +42,7 @@ import { ghRunner } from './githubTokens.ts';
 import { cleanLine } from './intakeRules.ts';
 import { requestIdsIn } from './ledgerRules.ts';
 import { JOB_SKIPPED, ghMasterBatch, requestsForPr, type BatchRun, type MasterBatchGh, type RunJob } from './masterBatch.ts';
+import { classifyMachineFailure, type MachineFailure } from './rerunGuard.ts';
 import { OPS_PEOPLE } from './opsWorker.ts';
 import type { BatchReverts } from './batchRevert.ts';
 import type { Requester, WorkItem } from '../shared/types.ts';
@@ -65,6 +66,8 @@ const BRANCH = 'main';
  * so a restart does not tell old reds again.
  */
 const RED_NOTICE_MS = 60 * 60_000;
+/** w10322: how long after a run ended a refused automatic rerun of its machine-killed job is tried again. */
+const RERUN_RETRY_MS = 10 * 60_000;
 const KEEP_NOTICED = 100;
 /** w8162 review: how long after a red ci.yml run on main starts culprit.yml is still read: the batch (up to ~5 h), the late plan (1 h), the bisect (6 h) and its queue. */
 const CULPRIT_DUE_MS = 14 * 3_600_000;
@@ -110,8 +113,8 @@ export function ffuPostMergeSettings(cfg: Pick<Config, 'ffuPostMerge'>): FfuPost
 
 // ---------------------------------------------------------------- the verdict line
 
-/** The verdicts postmerge_culprit.py prints (its finish() calls), and culprit_queue.py's `superseded` (w8718). */
-export const VERDICTS = ['named', 'reverted', 'not reverted', 'no culprit', 'not reproduced', 'already reverted', 'would revert', 'superseded'] as const;
+/** The verdicts postmerge_culprit.py prints (its finish() calls), culprit_queue.py's `superseded` (w8718), and w10285's `infrastructure` machine-kill verdict. */
+export const VERDICTS = ['named', 'reverted', 'not reverted', 'no culprit', 'not reproduced', 'already reverted', 'would revert', 'superseded', 'infrastructure'] as const;
 export type PostMergeVerdictKind = (typeof VERDICTS)[number];
 
 export interface PostMergeVerdict {
@@ -183,6 +186,8 @@ interface Persisted {
   seen: string[];
   /** w8162: run attempts of ci.yml whose red leg the ops people were told ("<id>#<attempt>"), newest last. */
   noticed?: string[];
+  /** w10285: job ids automatically re-run once after a machine/OOM kill, newest last. */
+  rerunJobs?: number[];
   /** w8162 (w8176's review): culprit.yml is listed each look until this time (ms), set by a red ci.yml run on main. */
   culpritDueUntil?: number;
 }
@@ -235,8 +240,9 @@ export class FfuPostMergeWatch {
       raw = undefined;
     }
     const strings = (a: unknown) => (Array.isArray(a) ? a.filter((x): x is string => typeof x === 'string') : []);
+    const nums = (a: unknown) => (Array.isArray(a) ? a.filter((x): x is number => typeof x === 'number' && Number.isInteger(x) && x > 0) : []);
     const due = raw?.culpritDueUntil;
-    this.data = { v: 1, seen: strings(raw?.seen), noticed: strings(raw?.noticed), ...(typeof due === 'number' && Number.isFinite(due) ? { culpritDueUntil: due } : {}) };
+    this.data = { v: 1, seen: strings(raw?.seen), noticed: strings(raw?.noticed), rerunJobs: nums(raw?.rerunJobs), ...(typeof due === 'number' && Number.isFinite(due) ? { culpritDueUntil: due } : {}) };
   }
 
   private now() {
@@ -263,6 +269,7 @@ export class FfuPostMergeWatch {
   private save() {
     this.data.seen = this.data.seen.slice(-KEEP_SEEN);
     this.data.noticed = (this.data.noticed ?? []).slice(-KEEP_NOTICED);
+    this.data.rerunJobs = (this.data.rerunJobs ?? []).slice(-KEEP_SEEN);
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       writeJsonDurable(this.file, this.data);
@@ -390,6 +397,7 @@ export class FfuPostMergeWatch {
       case 'not reproduced':
       case 'already reverted':
       case 'would revert':
+      case 'infrastructure':
         console.log(`ffu post-merge: run ${run.id}: ${v.verdict}: ${v.why}${where}`);
         did.push(`run ${run.id}: ${v.verdict}, nobody told`);
         return true;
@@ -432,9 +440,20 @@ export class FfuPostMergeWatch {
       '',
       `FF Factory opened this revert and merges it by itself once its checks pass (w7754; ff-factory docs/intake.md, "Reverting a batch culprit"). The culprit's request lands the fix again on a new pull request. Do not merge another revert of #${v.pr} beside it.`,
     ].join('\n');
-    const r = await this.d.reverts.open({ repo: s.repo, pr: v.pr, body, by: `ffu's post-merge run ${run.id}` });
+    const r = await this.d.reverts.open({ repo: s.repo, pr: v.pr, body, by: `ffu's post-merge run ${run.id}`, tip: v.tip });
+    // w9204: GitHub could not be read to tell a stale verdict from a new break: read again at the next look.
+    if (!r.ok && r.later) {
+      console.warn(`ffu post-merge: run ${run.id}: PR #${v.pr} named again; read again next look: ${r.why}`);
+      return false;
+    }
     if (!r.ok) {
       this.toOps(run, `its post-merge checks were red and the ${CULPRIT_JOB} job named PR #${v.pr} (${culprit}), but FF Factory did not open its revert: ${r.why}. Main may still be red: a person reverts it.`, did);
+      return true;
+    }
+    if (r.ok && r.stale) {
+      // w9204: the bisect ran on a tip from before the revert merged; that revert already handled this break.
+      console.log(`ffu post-merge: run ${run.id}: PR #${v.pr} named again on tip ${short(v.tip)}, which is from before its revert PR #${r.number} merged (${short(r.stale.merge)}): already handled, nobody told.${run.url ? ` Run: ${run.url}` : ''}`);
+      did.push(`run ${run.id}: PR #${v.pr} named again on tip ${short(v.tip)}, from before its revert PR #${r.number} merged; already handled, nobody told`);
       return true;
     }
     if (r.repeat) {
@@ -534,9 +553,72 @@ export class FfuPostMergeWatch {
       }
       const red = jobs.filter(isRedJob).sort((a, b) => Date.parse(a.completedAt ?? '') - Date.parse(b.completedAt ?? ''));
       if (!red.length) continue;
-      const first = red[0];
+      // w10285: classify each red leg with the shared rerun-guard machine-kill list before alarming or bisecting.
+      const realRed: RunJob[] = [];
+      const infraKills: { job: RunJob; fault: MachineFailure }[] = [];
+      for (const j of red) {
+        let log: string | { missing: true } | undefined;
+        if (j.id && this.gh.jobLogById) {
+          try {
+            log = await this.gh.jobLogById(s.repo, j.id);
+          } catch (e) {
+            this.readFailed(`jobLog ${j.id}`, `the log of job ${j.id} of run ${run.id}`, e);
+          }
+        }
+        const fault = classifyMachineFailure(j, log);
+        if (fault) infraKills.push({ job: j, fault });
+        else realRed.push(j);
+      }
+      if (!realRed.length && infraKills.length) {
+        // w10322: GitHub refuses to rerun a job while its run still goes ("already running", HTTP 403), and a leg that goes red
+        // later may be a real one: look again at each change of the run, and settle it once the run has ended.
+        if (run.status !== 'completed') continue;
+        const rerunJobs = (this.data.rerunJobs ??= []);
+        const rerunIds: number[] = [];
+        let refused = false;
+        for (const { job: j } of infraKills) {
+          const attempt = j.runAttempt ?? run.attempt;
+          if (j.id && attempt === 1 && !rerunJobs.includes(j.id) && this.gh.rerunJob) {
+            try {
+              await this.gh.rerunJob(s.repo, j.id);
+              rerunJobs.push(j.id);
+              rerunIds.push(j.id);
+            } catch (e) {
+              refused = true;
+              console.warn(`ffu post-merge: run ${run.id} job ${j.id}: automatic infra rerun failed: ${(e as Error).message}`);
+            }
+          }
+        }
+        // A refused rerun is tried again at the next look (the jobs are read again for it), then settled without one.
+        if (refused && !rerunIds.length && now - Date.parse(run.updatedAt) <= RERUN_RETRY_MS) {
+          this.jobsReadAt.delete(key);
+          continue;
+        }
+        const summary = infraKills.map(({ job: j, fault }) => `${cleanLine(j.name, 60)} (${fault.kind}: ${cleanLine(fault.reason, 120)})`).join('; ');
+        try {
+          this.d.onVerdict?.(s.repo, {
+            verdict: 'infrastructure',
+            said: 'infrastructure',
+            tip: run.sha,
+            branch: BRANCH,
+            culprit: null,
+            pr: null,
+            revert: null,
+            why: cleanLine(`machine kill on ${summary}`, 400),
+            supersededBy: null,
+          });
+        } catch (e) {
+          console.warn(`ffu post-merge: could not record infra failure for run ${run.id}: ${(e as Error).message}`);
+        }
+        console.log(`ffu post-merge: run ${run.id} (${short(run.sha)}): infrastructure failure (${summary}); no red-main alarm, no bisect${rerunIds.length ? `, reran job ${rerunIds.join(', ')}` : ''}`);
+        noticed.push(key);
+        did.push(`run ${run.id}: infrastructure failure (${infraKills.map((x) => cleanLine(x.job.name, 60)).join(', ')}), no red alarm${rerunIds.length ? `, reran job ${rerunIds.join(', ')}` : ''}`);
+        this.save();
+        continue;
+      }
+      const first = realRed[0]!;
       const at = first.completedAt ? ` at ${first.completedAt.slice(11, 16)}Z` : '';
-      const legs = red.map((j) => cleanLine(j.name, 60)).join(', ');
+      const legs = realRed.map((j) => cleanLine(j.name, 60)).join(', ');
       const people = OPS_PEOPLE.map((id) => this.d.identity.requester(id)).filter((r): r is Requester => !!r);
       const to = people.length ? people : [this.d.identity.systemPayer()];
       const text =

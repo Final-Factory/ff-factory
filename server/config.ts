@@ -1,4 +1,5 @@
 import type { MoveRescueConfig } from './moveRescue.ts';
+import type { LightFolderCapConfig } from './lightCap.ts';
 import type { CheckoutPinConfig } from './checkoutPin.ts';
 import type { PortalSshConfig } from './machineSsh.ts';
 import type { AttachmentConfig } from './attachments.ts';
@@ -127,6 +128,12 @@ export interface IntakeConfig {
      * maxPerDay a day; past that it waits for a reviewer. Default on, 10 a day, inside dailyCap and workLimits.intake.
      */
     crash?: { enabled?: boolean; maxPerDay?: number };
+    /**
+     * Player reports FFBox hands over undiagnosed (lothsahn, 2026-12-22, w10217; docs/intake.md, "Reports handed over by
+     * FFBox"): every one is approved at once and urgent; a repeat joins its open request. At most maxPerDay new requests
+     * a day for each game on its own: FFBox keeps and lists what the cap holds back and offers it again. Default on, 10.
+     */
+    reports?: { enabled?: boolean; maxPerDay?: number };
   };
   /**
    * The bug threads' owners (w1783, docs/intake.md "Every bug thread has an owner"), on by default and read-only on Discord:
@@ -406,6 +413,41 @@ export interface Config {
    */
   lightSweepLeft?: 'off' | 'warn' | 'on';
   /**
+   * w10750 (server/ciQueue.ts, server/ciQueueWatch.ts): conflict-aware CI queue handling for held-back PRs:
+   * "on" (unset) enables both early conflict detection while waiting and file-overlap concurrency avoidance at admission;
+   * "early" enables early conflict detection only; "off" disables both (the recovery switch). Read live.
+   */
+  ciQueueConflicts?: 'off' | 'early' | 'on';
+  /**
+   * w10758 (server/ciQueue.ts, server/ciQueueWatch.ts, server/blockerWatch.ts): anti-death-spiral backlog scaling:
+   * "on" (unset) skips polling held-back PRs in BlockerWatch (O(1) API), merges active PRs immediately on green,
+   * prioritizes queued rechecks over fresh normal PRs, and backfills admission conflicts;
+   * "poll-only" skips held-back polling only; "off" disables all w10758 behaviour at once. Read live.
+   */
+  ciQueueScale?: 'off' | 'poll-only' | 'on';
+  /**
+   * w10758 (server/ciMetricsDaily.ts): alert lothsahn's FF Factory chat when gates per merged PR rises while the FFU
+   * PR backlog grows ("on" unset = enabled; "off" = disabled at once). Read live.
+   */
+  ciDeathSpiralAlert?: 'off' | 'on';
+  /**
+   * w10758 (server/groupedRecheck.ts, server/blockerWatch.ts): grouped repeat check (K=2) for already-green PRs
+   * needing a pre-merge freshness recheck ("off" unset = disabled; "on" = enabled; setting "off" cancels in-flight
+   * pairs and falls back to solo checks at once). Read live.
+   */
+  ciGroupedRecheck?: 'off' | 'on';
+  /**
+   * w10758 (server/ciQueueWatch.ts): limit early conflict checks to the front N held-back PRs ("off" unset = uncapped,
+   * preserving w10750's full sweep; "on" = front 5 PRs; integer 1..50 = that front window size). Read live.
+   */
+  ciEarlyConflictFront?: 'off' | 'on' | number;
+  /**
+   * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
+   * everywhere, each computer's limit its agent cap for light work (totalAgentCapOf). `machines` gives a computer its own
+   * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.
+   */
+  lightFolderCap?: LightFolderCapConfig;
+  /**
    * w5985 (server/agentCensus.ts, placementCountOf): "on" makes placement count a machine's agents as capFull does (turns
    * sent and not yet reported included, standing agents too) and take the larger of that and its daemon's census while
    * the census is under 45 s old; "off" (unset) counts reported mid-turn sandbox sessions, as before (the recovery switch).
@@ -439,6 +481,11 @@ export interface Config {
    */
   publicUrl?: string;
   /**
+   * Optional LAN-only HTTPS address for the portal (w9237 / w9248), e.g. "https://192.168.51.10:18790".
+   * Offered by the offline/reconnecting banner when the Tailscale/public address cannot connect.
+   */
+  lanUrl?: string;
+  /**
    * The name of the person who runs this portal. Agents' prompts call them "the user"; with a name set,
    * each prompt adds one line saying who that is (ownerLine), so agents can address them by name.
    */
@@ -454,6 +501,13 @@ export interface Config {
    * login and people's own tokens, and each machine daemon's login. Default 15. The usage endpoint rate-limits.
    */
   usagePollMinutes: number;
+  /**
+   * w9491 (ben: "make sure that this portal cannot use more than 80% of my weekly google usage so i have 20% for my personal
+   * use"): the share of each Antigravity sign-in's weekly Gemini quota the portal may use (weeklyPercent, default 80; 100 or
+   * more: off), the age after which an unread meter counts as over it (staleMinutes, default 60), and the sign-ins it applies
+   * to (signIns, vault entry names; absent: every one). server/agyCap.ts; docs/agy-runtime.md "The weekly cap".
+   */
+  agyCap?: import('./agyCap.ts').AgyCapConfig;
   /**
    * Filing caps of the work ledger's automated sources (docs/orchestrators.md): requests an hour and a day per
    * requester, default 10 and 40 each. People filing through their own orchestrator are never capped.
@@ -508,6 +562,12 @@ export interface Config {
    * and branch (main): default this checkout's origin and main.
    */
   autoDeploy?: { enabled?: boolean; quietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number; repo?: string; branch?: string };
+  /**
+   * Automatic `@anthropic-ai/claude-agent-sdk` updater (w10137, server/claudeSdkUpdater.ts): checks npm periodically
+   * (default every 6 hours), smoke-tests candidates in an isolated staging directory before touching `main`, skips
+   * known-bad versions, and files an update request when a newer version passes smoke. On unless `enabled` is false.
+   */
+  claudeSdkAutoUpdate?: { enabled?: boolean; checkHours?: number };
   /**
    * Repos whose history is public, and the identity agents commit to them with. The guard refuses a push
    * to one of `repos` (default: this app's own origin) when a commit in it has an author or committer
@@ -583,6 +643,11 @@ export interface Config {
      * worker root machine (server/agentTools.ts, w1476). On unless this is false.
      */
     publishAgentToolsAfterDeploy?: boolean;
+    /**
+     * Canary machine updated and Claude smoke-checked first in every rollout (w10137, default `'lothdesktop'`). If the
+     * canary fails its update or smoke check, it is rolled back automatically and the rest of the rollout halts.
+     */
+    rolloutCanary?: string;
   };
   /**
    * Which vault token THIS host's agents run on, per role (docs/accounts.md): the orchestrators on their person's pool
@@ -629,8 +694,8 @@ export interface Config {
      * set_app_config: sessionHoldPercent (80), onePerWeeklyPercent (95), retireWeeklyPercent (99), reservePerDayPercent
      * (5: the dispatcher's token keeps this per day left until its weekly reset), reserveSessionPercent (20) and
      * dispatcherStopPercent (95: either meter of the dispatcher's token at or above it stops its workers, w1109),
-     * nearResetHours (12: the near-reset caps' window before a token's weekly reset, 0 off, w1539), nearResetFloorTokens (1).
-     * resetOffsetHours (w1659) is retired with the score (w2722): accepted, does nothing.
+     * nearResetHours (12: the near-reset caps' window before a token's weekly reset, 0 off, w1539), nearResetFloorTokens (1),
+     * and resetOffsetHours (24: the weighted score's soft offset off the hours to a weekly reset, 0 off, w1659, restored w9194).
      * weeklyCapPercent (w2785): a token's own weekly cap by vault entry name ({ "vault-ben-3": 90 }), docs/vault.md section 4.
      */
     pool?: PoolConfig;
@@ -829,6 +894,12 @@ export interface Config {
     /** Tests only (e2e/server.ts): how long after a turn's end the automatic compaction checks, ms (default 2,000, SETTLE_MS). */
     compactSettleMs?: number;
     /**
+     * Deterministic dispatcher (w9223, server/autoDispatch.ts): "off", "shadow" (compute and log agreements/disagreements
+     * alongside the dispatcher model) or "live" (execute routine mechanical dispatch decisions in server code and
+     * suppress purely informational no-op notices from waking the model). Default "live".
+     */
+    autoDispatch?: 'off' | 'shadow' | 'live';
+    /**
      * The loop guards (w571, server/orchestrators.ts loopGuards, docs/orchestrators.md "Loops, limits and safety"), each
      * a whole number from 1 to 100 that a person's own message starts again. Filings (request_work, update_work) a
      * person's orchestrator makes between two of their messages, default 3.
@@ -864,7 +935,11 @@ export interface Config {
      * answers on `model` for an hour, and its chat says so (docs/agy-runtime.md "Coordinators on Neon").
      */
     gemini?: string | null;
-    /** w8996: the vault's Antigravity sign-in (its entry name, e.g. "agy-ben") every coordinator on `gemini` runs on; absent: the system payer's own. */
+    /**
+     * w8996: the vault's Antigravity sign-in every coordinator on `gemini` runs on; absent: the system payer's own. w9028: written
+     * as claudeAccounts writes a Claude pin, "vault:<entry name>" or "pool:<login>" (the sign-in in that person's pool); a bare
+     * entry name ("agy-ben", the live value) is still read as "vault:<name>".
+     */
     agySignIn?: string | null;
   };
   worker: {
@@ -892,12 +967,6 @@ export interface Config {
     earlyCompactPilotPercent?: number;
     earlyCompactAtTokens?: number;
     earlyCompactMidTurnTokens?: number;
-    /**
-     * The share of worker sessions (by a hash of their id, apart from the compaction pilot's) that write terse prose between
-     * tool calls, 0-100 (w1480's pilot, server/terseProse.ts, docs/spend.md "Terse prose between tool calls"): default 50.
-     * It reaches a session when its process next starts.
-     */
-    terseProsePilotPercent?: number;
     /**
      * The share of worker sessions (by a hash of their id, apart from the other pilots') whose agent host adds the read-chain
      * nudge after five reads or searches in a row, 0-100 (w2014's pilot, server/readChain.ts, docs/spend.md "Read chains handed
@@ -1608,9 +1677,10 @@ export function publicIdentityOf(cfg: Pick<Config, 'publicGitIdentity'>): { repo
 }
 
 /** One brief line on committing to public repos ("" when there is none to name). */
-export function publicIdentityLine(cfg: Pick<Config, 'publicGitIdentity'>): string {
+export function publicIdentityLine(cfg: Pick<Config, 'publicGitIdentity'>, identity?: { name: string; email: string }): string {
   const pub = publicIdentityOf(cfg);
   if (!pub.repos.length) return '';
-  const who = pub.name && pub.email ? `\`${pub.name} <${pub.email}>\`` : 'your GitHub noreply address (\`<id>+<login>@users.noreply.github.com\`)';
+  const id = identity?.name && identity.email ? identity : pub.name && pub.email ? { name: pub.name, email: pub.email } : undefined;
+  const who = id ? `\`${id.name} <${id.email}>\`` : 'your GitHub noreply address (`<id>+<login>@users.noreply.github.com`)';
   return `Commits you push to ${pub.repos.map((r) => `\`${r}\``).join(', ')}, or to any other public GitHub repo, are public: commit there as ${who} (your git already commits as it in every clone, fresh clones in your temp folder included). The harness refuses pushes to public repos whose commits carry any other email.\n`;
 }

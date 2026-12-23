@@ -120,16 +120,47 @@ export function pinnedClaudePathDir(
   return dir;
 }
 
-/** A Linux whose C library is musl, not glibc: Node's own report names no glibc runtime there (the SDK's test too). */
-export function isMusl(): boolean {
-  if (process.platform !== 'linux') return false;
+let cachedMusl: boolean | undefined;
+
+/**
+ * A Linux whose C library is musl, not glibc (cached once per process).
+ * Reads `/proc/self/maps` with a `/lib/ld-musl-*.so.1` fallback instead of `process.report.getReport()`,
+ * which enumerates network handles and runs reverse DNS synchronously on the event loop (w10281).
+ */
+export function isMusl(opts?: {
+  platform?: NodeJS.Platform;
+  readFile?: (p: string, enc: BufferEncoding) => string;
+  readdir?: (p: string) => string[];
+}): boolean {
+  const platform = opts?.platform ?? process.platform;
+  if (platform !== 'linux') return false;
+  const custom = opts?.platform !== undefined || opts?.readFile !== undefined || opts?.readdir !== undefined;
+  if (!custom && cachedMusl !== undefined) return cachedMusl;
+  const readFile = opts?.readFile ?? ((p: string, enc: BufferEncoding) => fs.readFileSync(p, enc));
+  const readdir = opts?.readdir ?? ((p: string) => fs.readdirSync(p));
+  let musl = false;
+  let decided = false;
   try {
-    // No report at all: not musl, as the SDK's picker answers (w7164).
-    const r = process.report?.getReport?.() as { header?: { glibcVersionRuntime?: string } } | undefined;
-    return r ? !r.header?.glibcVersionRuntime : false;
+    const maps = readFile('/proc/self/maps', 'utf8');
+    if (/(?:^|\/)(?:ld-musl-|libc\.musl-)/m.test(maps)) {
+      musl = true;
+      decided = true;
+    } else if (/(?:^|\/)(?:ld-linux-|libc\.so(?:\.\d+)?\b|libc-\d)/m.test(maps)) {
+      musl = false;
+      decided = true;
+    }
   } catch {
-    return false;
+    // fall through to /lib loader check
   }
+  if (!decided) {
+    try {
+      musl = readdir('/lib').some((name) => /^ld-musl-.*\.so\.1$/.test(name));
+    } catch {
+      musl = false;
+    }
+  }
+  if (!custom) cachedMusl = musl;
+  return musl;
 }
 
 /** The baseline's python when the daemon has no trusted one and only a Microsoft Store alias was found (w6899). */

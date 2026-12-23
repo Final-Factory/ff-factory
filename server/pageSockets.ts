@@ -11,8 +11,25 @@ import { clientAddress, directAddress, isLoopback } from './clientAddress.ts';
 /** The most a page may send in one message (w5527: ws's default is 100 MiB). The page sends only its ready line on /ws (w6336); ws closes the socket with 1009 above this, and the page reconnects with its backoff. */
 export const PAGE_MAX_PAYLOAD = 1024 * 1024;
 
-export type ClosedBy = 'page' | 'ping-timeout' | 'network';
+export type ClosedBy = 'page' | 'ping-timeout' | 'restart' | 'network';
 export type Via = 'funnel' | 'tailnet' | 'local' | 'other';
+
+/** w9264: live connect-time budget (open + first state + parse + render) recorded in /api/health and warned when exceeded. */
+export const CONNECT_BUDGET_MS = 3_000;
+const CONNECT_WINDOW_MS = 3_600_000;
+const CONNECT_MAX_SAMPLES = 200;
+
+export interface ConnectHealth {
+  windowMin: number;
+  count: number;
+  medianMs: number;
+  p95Ms: number;
+  worstMs: number;
+  overBudget: number;
+  budgetMs: number;
+  lastMs: number;
+  lastAt: number;
+}
 
 /** Why the page opened this socket; anything else it sends is logged as 'other'. Kept in step with web/src/api.ts. */
 export const RECONNECT_REASONS = ['first', 'stale', 'visible', 'online', 'closed', 'error', 'timeout'] as const;
@@ -194,6 +211,8 @@ export class PageSockets<S extends object> {
   private open = new Map<S, Open>();
   /** Each person's drops: their times in the last hour, and the count since the portal started. */
   private drops = new Map<string, { recent: number[]; total: number }>();
+  /** w9264: recent page connect totals (ms) within CONNECT_WINDOW_MS for /api/health live probe. */
+  private connects: { at: number; ms: number }[] = [];
 
   private log: (line: string) => void;
   private now: () => number;
@@ -249,10 +268,26 @@ export class PageSockets<S extends object> {
     const total = r.open + r.state + r.parse + r.render;
     const server = o.state ? `, server build ${Math.round(o.state.ms)}ms ${Math.round(o.state.bytes / 1024)}KB` : '';
     this.log(`page socket ready: ${o.user} via ${o.via}, ${total}ms: open ${r.open}ms, first state ${r.state}ms, parse ${r.parse}ms, render ${r.render}ms${server}${r.load !== undefined ? `; ${r.load}ms since the page began loading` : ''}${r.script !== undefined ? `, script at ${r.script}ms` : ''}${r.shell !== undefined ? `, saved copy on screen at ${r.shell}ms` : ''}${clocksOf(o.handoff, r)}${o.handoff && o.handoff.sentMs !== undefined && o.handoff.sentMs < 1000 ? handoffOf(o.handoff) : ''}`);
+    this.recordConnect(total);
+    if (total > CONNECT_BUDGET_MS) {
+      this.log(`page socket slow connect: ${o.user} via ${o.via}, ${total}ms (budget ${CONNECT_BUDGET_MS}ms; open ${r.open}ms, first state ${r.state}ms, parse ${r.parse}ms, render ${r.render}ms${server})`);
+    }
+  }
+
+  private recordConnect(ms: number) {
+    const now = this.now();
+    this.connects.push({ at: now, ms });
+    this.pruneConnects(now);
+    if (this.connects.length > CONNECT_MAX_SAMPLES) this.connects.splice(0, this.connects.length - CONNECT_MAX_SAMPLES);
+  }
+
+  private pruneConnects(now: number) {
+    const since = now - CONNECT_WINDOW_MS;
+    while (this.connects.length && this.connects[0].at < since) this.connects.shift();
   }
 
   /** The server is about to end this socket itself (call before terminate/close), so its close line says so. */
-  serverClosing(ws: S, by: 'ping-timeout') {
+  serverClosing(ws: S, by: 'ping-timeout' | 'restart') {
     const o = this.open.get(ws);
     if (o) o.serverClose = by;
   }
@@ -287,8 +322,8 @@ export class PageSockets<S extends object> {
     return d.recent.length ? `; ${user}'s drops: ${d.recent.length} in the last hour, ${d.total} since start` : '';
   }
 
-  /** For /api/health: open sockets and drops in the last hour, by person only when `byUser` (a request from this machine). */
-  health(byUser: boolean): { open: number; dropsLastHour: number; dropsSinceStart: number; byUser?: Record<string, { lastHour: number; sinceStart: number }> } {
+  /** For /api/health: open sockets, drops in the last hour, and recent connect-time summary (w9264). */
+  health(byUser: boolean): { open: number; dropsLastHour: number; dropsSinceStart: number; connect?: ConnectHealth; byUser?: Record<string, { lastHour: number; sinceStart: number }> } {
     let lastHour = 0;
     let total = 0;
     const per: Record<string, { lastHour: number; sinceStart: number }> = {};
@@ -298,6 +333,36 @@ export class PageSockets<S extends object> {
       total += d.total;
       per[user] = { lastHour: d.recent.length, sinceStart: d.total };
     }
-    return { open: this.open.size, dropsLastHour: lastHour, dropsSinceStart: total, ...(byUser && this.drops.size ? { byUser: per } : {}) };
+    const connect = this.connectHealth();
+    return {
+      open: this.open.size,
+      dropsLastHour: lastHour,
+      dropsSinceStart: total,
+      ...(connect ? { connect } : {}),
+      ...(byUser && this.drops.size ? { byUser: per } : {}),
+    };
+  }
+
+  private connectHealth(): ConnectHealth | undefined {
+    this.pruneConnects(this.now());
+    if (!this.connects.length) return undefined;
+    const sorted = this.connects.map((c) => c.ms).sort((a, b) => a - b);
+    const n = sorted.length;
+    const medianMs = Math.round(n % 2 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2);
+    const p95Ms = Math.round(sorted[Math.min(n - 1, Math.floor((n - 1) * 0.95))]);
+    const worstMs = Math.round(sorted[n - 1]);
+    const overBudget = sorted.filter((ms) => ms > CONNECT_BUDGET_MS).length;
+    const last = this.connects[this.connects.length - 1];
+    return {
+      windowMin: Math.round(CONNECT_WINDOW_MS / 60_000),
+      count: n,
+      medianMs,
+      p95Ms,
+      worstMs,
+      overBudget,
+      budgetMs: CONNECT_BUDGET_MS,
+      lastMs: Math.round(last.ms),
+      lastAt: last.at,
+    };
   }
 }

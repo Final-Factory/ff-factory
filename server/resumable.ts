@@ -1,5 +1,6 @@
 import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
-import { WORK_OPEN, type HeldCheckIn, type WorkItem, type WorkPriority } from '../shared/types.ts';
+import { isFfuCargoWork } from '../shared/capacity.ts';
+import { priorityRank, WORK_OPEN, type HeldCheckIn, type WorkItem, type WorkPriority } from '../shared/types.ts';
 
 /** A request that still waits for its workers: open, or stalled (the ledger's follow-ups resume it). Never a closed one (w3656). */
 const stillWaits = (w: WorkItem) => w.status !== 'merged' && (WORK_OPEN.includes(w.status) || w.status === 'stalled');
@@ -60,6 +61,8 @@ export interface ResumableIndex {
   gated: Map<WorkItem, Set<string>>;
   /** The check-ins that blocks hold on requests that still wait (WorkItem.heldCheckIns, w3120), a gate's resume left out, in ledger order. */
   held: HeldCheckIn[];
+  /** w10073: open Queued FFU requests (priority rank + optional machine filter), collected in the same single ledger pass. */
+  ffuQueued: { rank: number; needs?: string[] }[];
 }
 
 export function resumableIndex(work: Iterable<WorkItem>): ResumableIndex {
@@ -68,6 +71,7 @@ export function resumableIndex(work: Iterable<WorkItem>): ResumableIndex {
   const waited = new Set<string>();
   const gated = new Map<WorkItem, Set<string>>();
   const held: HeldCheckIn[] = [];
+  const ffuQueued: { rank: number; needs?: string[] }[] = [];
   const wait = (sid: string) => waited.add(sid);
   for (const w of all) {
     if (!stillWaits(w)) continue;
@@ -75,6 +79,9 @@ export function resumableIndex(work: Iterable<WorkItem>): ResumableIndex {
     if (own.length) gated.set(w, new Set(own));
     eachWorker(w, own, wait);
     if (w.heldCheckIns) for (const h of w.heldCheckIns) if (!h.resume) held.push(h);
+    if (w.status === 'queued' && !w.pair && isFfuCargoWork(w)) {
+      ffuQueued.push({ rank: priorityRank(w.priority ?? 'normal'), ...(w.queuedFor?.needs?.length ? { needs: w.queuedFor.needs.map((n) => n.toLowerCase()) } : {}) });
+    }
   }
   const bySession = new Map<string, WorkItem[]>();
   // A request names a worker twice when it is on it and set its gate: every mention of one request comes before the next
@@ -86,7 +93,7 @@ export function resumableIndex(work: Iterable<WorkItem>): ResumableIndex {
     else if (list[list.length - 1] !== w) list.push(w);
   };
   for (const w of all) eachWorker(w, w.blocked ? gated.get(w) : undefined, on);
-  return { waited, bySession, gated, held };
+  return { waited, bySession, gated, held, ffuQueued };
 }
 
 /**

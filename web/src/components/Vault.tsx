@@ -129,6 +129,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
   const [rotating, setRotating] = useState(false);
   const [value, setValue] = useState('');
   const [editing, setEditing] = useState(false);
+  const [share, setShare] = useState<VaultShare>(e.share);
   const [machines, setMachines] = useState(e.machines.join(', '));
   const [roles, setRoles] = useState(e.roles.join(', '));
   const [email, setEmail] = useState(e.email ?? '');
@@ -136,6 +137,9 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
   const [appOwners, setAppOwners] = useState((e.appOwners ?? []).join(', '));
   const [uninstallOthers, setUninstallOthers] = useState(!!e.uninstallOthers);
   const [sure, setSure] = useState(false);
+  useEffect(() => {
+    setShare(e.share);
+  }, [e.share]);
   const owner = people.find((p) => p.userId.toLowerCase() === e.owner?.toLowerCase())?.displayName ?? e.owner;
   return (
     <li className={`vault-row${e.disabled ? ' dim' : ''}`} data-testid={`vault-${e.name}`}>
@@ -170,7 +174,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
       )}
       {e.kind === 'github' && <GithubHealth h={github} name={e.name} />}
       {e.kind === 'gemini' && <GeminiHealth h={gemini} />}
-      {e.kind === 'antigravity' && <AgyHealth h={agy} />}
+      {e.kind === 'antigravity' && <AgyHealth h={agy} onChange={onChange} />}
       {e.kind === 'github-app' && <GithubAppLine h={app} e={e} />}
       {rotating && (
         <div className="field-row">
@@ -191,6 +195,10 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
       )}
       {editing && (
         <div className="field-row">
+          <select className="input" aria-label="share" value={share} onChange={(x) => setShare(x.target.value as VaultShare)}>
+            <option value="owner" disabled={!e.owner}>the owner&apos;s own work only</option>
+            <option value="anyone">any run (portal pool)</option>
+          </select>
           <input className="input" aria-label="computers" placeholder="computers: m3, m5 or *" value={machines} onChange={(x) => setMachines(x.target.value)} />
           <input className="input" aria-label="roles" placeholder="roles: workers, standing" value={roles} onChange={(x) => setRoles(x.target.value)} />
           {(e.kind === 'claude' || e.kind === 'gemini') && <input className="input" type="email" aria-label="account email" placeholder={e.kind === 'gemini' ? 'Google account email (optional)' : 'Claude account email (optional)'} value={email} onChange={(x) => setEmail(x.target.value)} />}
@@ -205,7 +213,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
             className="btn btn-primary"
             onClick={async () => {
               const app = e.kind === 'github-app' ? { appId: appId.trim(), appOwners: list(appOwners), uninstallOthers } : {};
-              await onChange(api.vaultUpdate(e.name, { machines: list(machines), roles: list(roles) as VaultRole[], ...(e.kind === 'claude' || e.kind === 'gemini' ? { email: email.trim() } : {}), ...app }), `changed ${e.name}`);
+              if (!(await onChange(api.vaultUpdate(e.name, { share, machines: list(machines), roles: list(roles) as VaultRole[], ...(e.kind === 'claude' || e.kind === 'gemini' ? { email: email.trim() } : {}), ...app }), `changed ${e.name}`))) return;
               setEditing(false);
             }}
           >
@@ -536,7 +544,7 @@ function AgySignInPanel({
       <p className="small dim">
         Signs a Google account in to Google&apos;s Antigravity CLI on the
         portal, so it runs on that account&apos;s Google AI plan the way Claude
-        Code runs on a Claude subscription. No run uses it yet.
+        Code runs on a Claude subscription.
       </p>
       {!live ? (
         <div className="field-row">
@@ -653,12 +661,12 @@ function AgySignInPanel({
 }
 
 /** An Antigravity CLI sign-in's last check (w8013): what `agy usage` shows, and the model that answered at sign-in. */
-function AgyHealth({ h }: { h?: AgyAccountHealth }) {
+function AgyHealth({ h, onChange }: { h?: AgyAccountHealth; onChange: Act }) {
   const api = useVaultApi();
   if (!h?.checkedAt)
     return (
       <div className="small dim">
-        Antigravity CLI: not checked yet. No run uses it yet.
+        Antigravity CLI: not checked yet.
       </div>
     );
   if (!h.ok)
@@ -674,20 +682,13 @@ function AgyHealth({ h }: { h?: AgyAccountHealth }) {
       {h.model || h.reply
         ? `; ${h.model ?? "the default model"} answered "${h.reply ?? ""}"`
         : ""}
-      . No run uses it yet.
+      .
       {h.usage?.length ? (
         <pre className="mono small">{h.usage.join("\n")}</pre>
       ) : null}
       <button
         className="btn btn-ghost btn-sm"
-        onClick={async () => {
-          try {
-            await api.agyRecheck();
-            toast("Checked again; reload the page to see it");
-          } catch (e) {
-            toastError(e);
-          }
-        }}
+        onClick={() => void onChange(api.agyRecheck(), "checked again")}
       >
         Check now
       </button>

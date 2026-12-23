@@ -690,6 +690,76 @@ test('app config (w6993): lightSweepLeft is "off", "warn" or "on", owner-only, l
   assert.equal(cfg.lightSweepLeft, undefined);
 });
 
+test('app config (w10750): ciQueueConflicts is "off", "early" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciQueueConflicts'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciQueueConflicts'));
+  assert.throws(() => normalizeSetting('ciQueueConflicts', 'yes'), /"early"/);
+  setAppConfig(file, cfg, 'ciQueueConflicts', 'early');
+  assert.equal(cfg.ciQueueConflicts, 'early');
+  setAppConfig(file, cfg, 'ciQueueConflicts', 'off');
+  assert.equal(cfg.ciQueueConflicts, 'off');
+  setAppConfig(file, cfg, 'ciQueueConflicts', null);
+  assert.equal(cfg.ciQueueConflicts, undefined);
+});
+
+test('app config (w10758): ciQueueScale is "off", "poll-only" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciQueueScale'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciQueueScale'));
+  assert.throws(() => normalizeSetting('ciQueueScale', 'yes'), /"poll-only"/);
+  setAppConfig(file, cfg, 'ciQueueScale', 'poll-only');
+  assert.equal(cfg.ciQueueScale, 'poll-only');
+  setAppConfig(file, cfg, 'ciQueueScale', 'off');
+  assert.equal(cfg.ciQueueScale, 'off');
+  setAppConfig(file, cfg, 'ciQueueScale', null);
+  assert.equal(cfg.ciQueueScale, undefined);
+});
+
+test('app config (w10758): ciDeathSpiralAlert is "off" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciDeathSpiralAlert'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciDeathSpiralAlert'));
+  assert.throws(() => normalizeSetting('ciDeathSpiralAlert', 'yes'), /"off"/);
+  setAppConfig(file, cfg, 'ciDeathSpiralAlert', 'off');
+  assert.equal(cfg.ciDeathSpiralAlert, 'off');
+  setAppConfig(file, cfg, 'ciDeathSpiralAlert', 'on');
+  assert.equal(cfg.ciDeathSpiralAlert, 'on');
+  setAppConfig(file, cfg, 'ciDeathSpiralAlert', null);
+  assert.equal(cfg.ciDeathSpiralAlert, undefined);
+});
+
+test('app config (w10758): ciGroupedRecheck is "off" or "on", owner-only, live; null puts back the default ("off")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciGroupedRecheck'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciGroupedRecheck'));
+  assert.throws(() => normalizeSetting('ciGroupedRecheck', 'yes'), /"off"/);
+  setAppConfig(file, cfg, 'ciGroupedRecheck', 'on');
+  assert.equal(cfg.ciGroupedRecheck, 'on');
+  setAppConfig(file, cfg, 'ciGroupedRecheck', 'off');
+  assert.equal(cfg.ciGroupedRecheck, 'off');
+  setAppConfig(file, cfg, 'ciGroupedRecheck', null);
+  assert.equal(cfg.ciGroupedRecheck, undefined);
+});
+
+test('app config (w10758): ciEarlyConflictFront is "off", "on" or integer 1..50, owner-only, live; null puts back default ("off")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciEarlyConflictFront'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciEarlyConflictFront'));
+  assert.throws(() => normalizeSetting('ciEarlyConflictFront', 'yes'), /"off"/);
+  assert.throws(() => normalizeSetting('ciEarlyConflictFront', 0), /1\.\.50/);
+  assert.throws(() => normalizeSetting('ciEarlyConflictFront', 51), /1\.\.50/);
+  assert.throws(() => normalizeSetting('ciEarlyConflictFront', 4.5), /1\.\.50/);
+  setAppConfig(file, cfg, 'ciEarlyConflictFront', 'on');
+  assert.equal(cfg.ciEarlyConflictFront, 'on');
+  setAppConfig(file, cfg, 'ciEarlyConflictFront', 5);
+  assert.equal(cfg.ciEarlyConflictFront, 5);
+  setAppConfig(file, cfg, 'ciEarlyConflictFront', 'off');
+  assert.equal(cfg.ciEarlyConflictFront, 'off');
+  setAppConfig(file, cfg, 'ciEarlyConflictFront', null);
+  assert.equal(cfg.ciEarlyConflictFront, undefined);
+});
+
 test('app config (w7100): checkoutPin is settable by an admin (not owner-only, so the way back needs no owner), validated; null puts back the built-in default', (t) => {
   const { file, cfg } = setup(t);
   assert.ok(SETTABLE_KEYS.includes('checkoutPin'));

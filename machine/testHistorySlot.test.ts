@@ -32,6 +32,9 @@ test("the sandbox editor's env carries FF_TEST_HISTORY_DIR, and a fenced Windows
   assert.equal(env.FF_TEST_HISTORY_DIR, path.join(root, 'test-history', 'slot2'));
   assert.equal('FF_TEST_HISTORY_DIR' in sandboxEditorEnv({}, 'slot2', undefined, false, 'linux'), false, 'no root: none');
   assert.ok(FENCED_EDITOR_ENV_ALLOW.has('FF_TEST_HISTORY_DIR'));
+  // w9328: a sandbox editor plays no sound, fenced or not
+  assert.equal(env.FF_MUTE, '1');
+  assert.ok(FENCED_EDITOR_ENV_ALLOW.has('FF_MUTE'));
 });
 
 test('editorLaunchEnv makes the sandbox spool folder at each start, replaces a planted link, and drops the variable when it cannot', (t) => {

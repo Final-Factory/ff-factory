@@ -219,6 +219,7 @@ Never send the description, log lines, file names from inside the zip, or the se
 | `cursor` | as for conversations; the report id works, since ids sort by receive time |
 | `reportId` | `^\d{8}T\d{6}Z-(crash\|desync\|hang)-[0-9a-f]{6,32}$` |
 | `kind` | `crash`, `desync` or `hang` (a frozen game's watchdog report; handled like a crash, w1780) |
+| `game` | optional: `ff`, `ffu` or `unknown` (no game, or facts that contradict each other); absent is `ff` |
 | `receivedAt` | ISO 8601 with a zone |
 | `gameVersion`, `platform` | `^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`, as `ffintake` checked them |
 | `bytes` | the report's size |
@@ -537,9 +538,11 @@ FF Factory → connector, only when the hello's `accepts` lists `report_fixed`:
 
 A player's crash, desync or hang report a finished ledger request claims (its `report:<id>` key: its subjects, a report its
 title names, an intake diagnosis that joined it, or a `Report: <id>` line in its merged PR), sent once the fix is merged
-and a release carries it. `reportId` is the report id (`^\d{8}T\d{6}Z-(crash|desync|hang)-[0-9a-f]{6,32}$`), `workId` the
-request, `pr` the PR that merged the fix (a whole number, when known), `version` the first release carrying it,
-`mergedIn` `<target>@<sha>`. Sent again on every link (once per link for the same facts), with no receipt: FFBox
+and a release carries it (for FF1) or as soon as the fix merges in `Final-Factory/ffu` `main` (for FFU, w10228). `reportId`
+is the report id (`^\d{8}T\d{6}Z-(crash|desync|hang)-[0-9a-f]{6,32}$`), `workId` the request, `pr` the PR that merged the
+fix (a whole number, when known), `version` the first FF1 release carrying it (`^[A-Za-z0-9._+-]{1,40}$`) or
+`merged in ffu main at <commit>` (`<commit>` 7–40 lowercase hex chars) for FFU whose versions do not order builds,
+`mergedIn` `<target>@<sha>` (`main@<sha>` for FFU). Sent again on every link (once per link for the same facts), with no receipt: FFBox
 applies it idempotently. FFBox writes it to `<status-dir>/dev/reports-fixed/<report id>.json`; ffwatch records it
 (table `report_fix`), sets the verdict of the report's diagnosis conversations (`intake:<id>`) to `FIXED` and shows
 `fixed {work, pr, version}` in the `reports` query. It posts NOTHING, on Discord or anywhere (an intake conversation has
@@ -659,6 +662,27 @@ present, the FFBox review item for that PR or branch (it attaches there rather t
 signature or version is at most a "maybe", noted on what it files; the findings' wording never counts. `done` means a
 fix released in a version newer than the report's `gameVersion`; merged but unreleased answers `in_flight`; a fix the
 forked game already had is not this bug, and a new request is filed.
+
+## Reports handed over (HTTP, w10217)
+
+Players' reports FFBox hands over undiagnosed, on the same endpoint, key and 32 KB cap. `source: "report"` selects this body
+(`server/reportRules.ts` `HandoffSchema`, strict). What becomes of each: docs/intake.md, "Reports handed over by FFBox".
+
+| field | required | rule |
+|---|---|---|
+| `v` | yes | `1` |
+| `source` | yes | `report` |
+| `ref` | yes | `report-<the lead report id>`, idempotent, except after `capped` and `test` |
+| `game` | yes | `ff` (Final Factory) or `ffu` (Final Factory Universe), as FFBox's receiver decided it. A report of no known game is never sent |
+| `test` | no | `true` for a planted report: matched and answered, nothing filed or joined |
+| `link` | no | `https://…` on FFBox's page (300) |
+| `report` | yes | strict: `kind` (`crash`, `hang`, `desync`), `lead` and `reportIds` (1-20 of that kind, the lead first), `count` (every report of this cause on FFBox), `gameVersion`, `platform` (`^[A-Za-z0-9._+-]{1,60}$`), `receivedAt` (ISO); optional `commit` (7-40 hex) and `commitAt`. A crash or hang may add `fault` (300, one line of code names); a desync `group`, `session` (12-64 hex, a **hash** of the session), `divergedSurfaces`, `heartbeat`, `role`, `paired` |
+
+Never in it: a player's words, the sender or its hash, a machine id, log lines.
+
+**The answer** is `200` with `filed` (`workId`, always approved), `in_flight` (`workId`), `done` (`workId`, `version` or
+null), `skipped` (`why`), `capped` (`why`: offer it again later), `test` (`would`: `filed`, `in_flight`, `done`, `skipped` or
+`capped`; `workId` when there is one; `why`) or `off`. On `off`, a 4xx, or no answer, FFBox diagnoses the report itself.
 
 ## Limits and close codes
 
@@ -788,6 +812,8 @@ FF Factory can ask FFBox a fixed set of read-only questions on the open link. No
 | `thread_file` | `thread` and `sha256` (both required; the hash is one `thread_files` listed for that thread) | one stored file: `thread`, `file`, `transfer` (`name`, `bytes` at most 128 MB, `sha256`, `chunk_bytes`) and `untrusted`, or `refused` (a fixed sentence: over the size, the stored copy missing or not its hash) with no `transfer`. The bytes follow as `report_chunk`s and one `report_end` ([below](#a-reports-bytes-report_chunk-and-report_end-ffbox-w320)), staged and streamed exactly as for `report`; one stream at a time across both queries. Errors `not_found` (no such file in that thread), `busy` (as `report`). FF Factory waits 15 s for the answer and 60 s between frames |
 | `bug_threads` | `since` (epoch seconds; 0: the last 7 days), `offset`, `limit` 1-200 (100) | the `bug_report` channels' threads opened or written in since `since` (w1783), from `ffwatch`'s database, newest first: per thread `id`, `conversation`, `channel` (watch alias), `channel_id`, `title` redacted, `link`, `opener`, `opener_bot`, `messages`, `last_message` (newest Discord message id); `operators` (`{snowflake: name}`, FFBox's operators block), `total`, `next_offset` past a 44 KB page, `untrusted`. Never a DM, a chat channel or a local conversation. Never kept as "last known". FF Factory waits 15 s |
 | `open_thread_posts` | `channel` (one alias; empty: every `bug_report` and `suggestion` watch entry), `thread` (one thread's id), `offset`, `limit` 1-50 (20) | every unarchived thread of those channels (w4776), from Discord's active-threads list, newest first: `channels` (per alias `channel`, `kind`, `channel_id`, `open` or `error`), `total`, `offset`, `threads` (per thread `id`, `channel`, redacted `title`, `created`, `messages`, `link`, `tags` by name, `conversation` {`id`, `state`, `verdict`, `github_pr`} or null, and `post`: the opening post's `author`, `bot`, `created`, `edited`, redacted `text` (2000 characters; 4000 with `thread`), `attachments` by name, `embeds`, `from` when it is the box's stored copy; or `post_pending` / `post_missing`), `next_offset` past a 44 KB page, `posts_pending`; with `thread`, `{thread}` or `not_found`. Read-only on Discord (GETs only), cached on FFBox (posts 6 h, the list 1 min). Never kept as "last known". FF Factory waits 15 s |
+| `archived_threads` | `channel` (`bug_reports`, the default, or `dev_bug_reports`), `before` (an ISO time with a zone; empty: the newest), `limit` 1-100 (50) | one page of that channel's closed threads from Discord (w10374), most recently archived first: `channel`, `threads` (per thread `id`, `channel`, redacted `title`, `created`, `archived_at`, `messages`, `link`, `tags` by name, `archived`, `conversation` as above when FFBox has one), `has_more`, `next_before` (the next page's `before`), `untrusted`; 44 KB a page. Errors `bad_args`, `not_found` (channel not watched), `not_ready` (Discord failed). Read-only on Discord (GETs only). Never kept. FF Factory waits 15 s |
+| `archived_thread_messages` | `thread` (required), `after` or `before` (a message id, not both; neither: from the opening post), `limit` 1-100 (50) | one thread of those two channels, open or closed, from Discord (w10374): `thread` (as above), `messages` oldest first (`id`, `role` `opener`, `player`, `operator` or `bot`, `bot`, `at`, redacted `text` with embed text, 4000 characters, `attachments` by name; no author names), `has_more`, `next_after` or `next_before`, `untrusted`; 44 KB a page. Errors as `archived_threads`; `not_found` for a thread of any other channel. Never kept. FF Factory waits 15 s |
 | `thread_messages` | `thread` (required), `after` (a message id; empty: from the opening post), `limit` 1-100 (50) | one `bug_report` thread's stored messages after `after`, oldest first (w1783): `id`, `author_id`, `author` redacted, `bot`, `operator` (the operators block's name, on Discord's author id), `at`, `text` (the author's own words, redacted, at most 1500 characters); `thread`, `more`, `untrusted`. An operator's reply the engage gate declined is here. Errors `not_found` (as `thread_files`), `bad_args`. Never kept. FF Factory waits 15 s |
 | `symbols` | `version` (a release, e.g. `1.0.0.0`), `app` (`main`, `demo`), `platform` (`WindowsPlayer`, `OSXPlayer`, `LinuxPlayer`), `commit` (7-40 hex: the builds made from it), `name` (a substring of a file or module name, any case), `limit` 1-500 (default 200), `offset`; all optional | FFBox w1542, read from the versioned symbol store (`ffsymbols.py`, `release.symbols_root`). With no `version` and no `name`: `versions`, newest first, each with `builds` (`app`, `platform`, `modules`, `sources` as `branch@commit`). Otherwise `files` (each: `version`, `app`, `platform`, `module`, `id`, `name`, `bytes`, `kind` `pdb`, `sym` or `binary`), `total`, `part_bytes`. Both with `offset`, `next_offset` when there is more (a page stops at 40 KB) and `about`; `note` when the box has no store. Only `.pdb`, `.sym`, `.dll` and `.exe` of plain directories are listed. FF Factory waits 15 s |
 | `symbol_file` | `version`, `app`, `platform`, `module`, `id`, `name` (all required, as `symbols` lists them) and `offset` (default 0) | one part of one file: `file` (its six words, `bytes`, `kind`, `sha256` of the whole file), `part` (`offset`, `bytes`, `last`), `transfer` (`name`, `bytes` at most 64 MiB, `sha256` of the part, `chunk_bytes`), `about`; or `refused` (a fixed sentence: a word off its pattern, a name off the allowlist, a symlink on the way, a path outside the store, an offset past the end, over 4 GiB) with no `transfer`. The bytes follow as for `report`; one stream at a time across every transfer query. FF Factory asks part after part and appends them into one attachment. Errors `busy`, `not_found` (no store) |

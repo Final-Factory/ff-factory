@@ -5,7 +5,7 @@ import type { ForYouMark, PersonMessageMark, SessionInfo } from '../../../shared
 import { api } from '../api';
 import { holdReload } from '../freshness';
 import { useKeptState } from '../keep';
-import { attempt, focusEvent, hidePersonMessages, startReply, useStore } from '../store';
+import { attempt, focusEvent, hidePersonMessages, setPendingClear, startReply, useStore } from '../store';
 import { fmtClock, fmtRelative, navigate, useNow } from '../util';
 import { onScreenKeyboard } from '../viewport';
 import { useTextareaDictation } from '../voice/useTextareaDictation';
@@ -111,14 +111,15 @@ export const PeopleMessages = memo(function PeopleMessages({ session }: { sessio
   // Cleared here, in the undo window or sent: hidden in the bubble and the sidebar's count alike. A sent one stays hidden
   // until the server's update drops it (no flash back); a refused clear shows it again.
   const hidden = useStore((s) => s.clearing[session.id]);
-  const send = (ids: string[]) => void attempt(api.readPersonMessages(session.id, ids)).then((ok) => ok === undefined && hidePersonMessages(session.id, ids, false));
+  const send = (ids: string[]) => attempt(api.readPersonMessages(session.id, ids)).then((ok) => ok === undefined && hidePersonMessages(session.id, ids, false));
   // Leaving the chat with a clear pending carries it out: the person asked for it.
   useEffect(
     () => () => {
       const u = undoRef.current;
       if (!u) return;
       clearTimeout(u.timer);
-      send(u.ids);
+      setPendingClear(session.id, undefined);
+      void send(u.ids);
     },
     [session.id],
   );
@@ -130,15 +131,23 @@ export const PeopleMessages = memo(function PeopleMessages({ session }: { sessio
     const both = [...(prev?.ids ?? []), ...ids];
     const timer = setTimeout(() => {
       setUndo(null);
-      send(both);
+      setPendingClear(session.id, undefined);
+      void send(both);
     }, UNDO_MS);
     setUndo({ ids: both, timer });
+    // w9430: a message the person sends inside the undo window sends this clear first (Composer, flushPendingClear).
+    setPendingClear(session.id, () => {
+      clearTimeout(timer);
+      setUndo(null);
+      return send(both);
+    });
     hidePersonMessages(session.id, ids, true);
   };
   const takeBack = () => {
     if (!undo) return;
     clearTimeout(undo.timer);
     setUndo(null);
+    setPendingClear(session.id, undefined);
     hidePersonMessages(session.id, undo.ids, false);
     undoneAt.current = Date.now();
     setCalm(true);

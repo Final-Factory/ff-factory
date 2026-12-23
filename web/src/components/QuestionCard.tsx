@@ -1,3 +1,4 @@
+import { questionParts, type FollowUp } from '../../../shared/waitSummary';
 import { at, projectApi } from '../base';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { splitMedia, type Ask } from '../../../shared/ask';
@@ -49,12 +50,12 @@ export function Previews({ media, session, base }: { media: CardMedia[]; session
         </figure>
       ))}
       {stills.map(({ m, it }, i) => (
-        // w6825: the file's name under the still, as under a clip, so a still that is still loading is not a blank frame.
+        // w6825 + w9238: show the still's caption (what to look at and which side is which), falling back to its filename.
         <figure key={m.url} className="qc-still-fig">
           <button type="button" className="qc-thumb" data-testid="qc-still" title={`${it.name}: open full size`} aria-label={`Open ${it.name} full size`} onClick={() => openLightbox(stills.map((x) => x.it), i)}>
             <img ref={watchStill('card')} src={it.src} alt={it.name} loading="eager" onError={(e) => (reportStill(e.currentTarget, 'card', 'error'), lost(m.url))} />
           </button>
-          <figcaption className="small dim qc-cap">{m.url.split(/[\\/]/).pop()}</figcaption>
+          <figcaption className="small dim qc-cap">{it.name}</figcaption>
         </figure>
       ))}
     </div>
@@ -63,8 +64,12 @@ export function Previews({ media, session, base }: { media: CardMedia[]; session
 
 /** The six parts a waiting card says besides its question and answers (w1868, shared/waitSummary.ts). */
 export interface CardSummary {
+  /** w9022: the request it is about (its number, a link, and its title whole), the card's first line. Absent: the title. */
+  head?: ReactNode;
   /** 1. What it is, in one plain line. */
   what: string;
+  /** w9022: a hand-up's follow-ups, each listed whole with what it does (its full brief one click away). */
+  followUps?: FollowUp[];
   /** 2. Who must act and how long it has waited. */
   meta: ReactNode;
   /** 4. For an input with no answers to pick: the one step. */
@@ -173,6 +178,14 @@ export function QuestionCard(p: QuestionCardProps) {
     const el = freeBox.current;
     if (!el) return;
     const fit = () => {
+      // w9493: in a hidden pane (the All projects Waiting pane on a phone is `display: none` until shown) every size
+      // reads 0, and fitting then pinned the box at 0 px: shown, all the boxes grew back a frame later and WebKit
+      // dropped the scroll to the card a notice's Answer had just started. Unlaid out, the box keeps its own height
+      // (its rows) and is fitted once it has a width (the observer below).
+      if (!el.clientWidth) {
+        el.style.height = '';
+        return;
+      }
       el.style.height = 'auto';
       el.style.height = `${Math.min(el.scrollHeight + el.offsetHeight - el.clientHeight, 160)}px`;
     };
@@ -400,19 +413,29 @@ export function QuestionCard(p: QuestionCardProps) {
       A worker waits on this
     </span>
   );
-  // w2856 (lothsahn: "have it have the question at the top so it's easy to answer"): the question first, whatever the wait;
+  // w2856 (lothsahn: "have it have the question at the top so it's easy to answer"): the question is the card's big line;
   // one with no words of its own leads with its one step, else with what it is.
   const top = q || sum?.step || sum?.what || p.title;
   const stepOnTop = !q && !!sum?.step;
-  // w8983 (ben): one order on every card, in the All projects view and a project's own Waiting: the question, its pictures, the
-  // answers, your own answer, then what it is about and Details. What it is about stood between the question and its
-  // answers here (w7369) and under them there, so the action sat lower on one than on the other.
-  const whatBelow = sum && top !== sum.what ? sum.what : undefined;
+  // w9022 (lothsahn: "I don't understand enough context to answer"): one small line above it names the request (its number
+  // and whole title) and one says what it is in plain words, so the question is read knowing what it decides. w8983's one
+  // order holds: every card, here and in the All projects view, is head, what, question, answers, then who acts and Details.
+  const what = sum && sum.what !== top && sum.what !== p.title ? sum.what : undefined;
   return (
     <article className={`qc${p.mine ? ' mine' : ''}${p.holds ? ' qc-holding' : ''}`} data-testid={p.testId}>
       {progress}
+      <header className="qc-head" data-testid="qc-head">
+        {sum?.head ?? <span className="qc-title">{p.title}</span>}
+        {holdsChip}
+      </header>
+      {what && (
+        <p className="qc-what" data-testid="qc-what">
+          {what}
+        </p>
+      )}
       {p.lead}
       <QuestionText q={top} legacy={!ask && !stepOnTop && !!q} />
+      {!!sum?.followUps?.length && <FollowUps items={sum.followUps} />}
       {sum?.stale && (
         <p className="small dim qc-stale" data-testid="qc-stale">
           <span className="tone-amber">May be out of date:</span> {sum.stale}
@@ -460,36 +483,55 @@ export function QuestionCard(p: QuestionCardProps) {
           <span className="dim">After you answer:</span> {sum.after}
         </p>
       )}
-      {/* What it is, who acts and since when (w1868), below the answers since w2856: context, not the ask. */}
-      <footer className="qc-context" data-testid="qc-context">
-        {whatBelow && (
-          <span className="qc-what" data-testid="qc-what">
-            {whatBelow}
-          </span>
-        )}
-        {sum ? (
+      {/* Who acts and since when (w1868), under the answers: the request and what it is lead the card (w9022). */}
+      {sum?.meta && (
+        <footer className="qc-context" data-testid="qc-context">
           <span className="small dim qc-meta" data-testid="qc-meta">
-            {holdsChip}
             {sum.meta}
           </span>
-        ) : (
-          <>
-            <span className="qc-title">{p.title}</span>
-            {/* w8983: the amber edge says why on a card with no summary too (the All projects view's). */}
-            {holdsChip && <span className="small dim qc-meta">{holdsChip}</span>}
-          </>
-        )}
-      </footer>
+        </footer>
+      )}
       {details}
     </article>
   );
 }
 
+/**
+ * w9022: a hand-up's follow-ups, numbered, each its whole title and the sentence that says what it does; the rest of its
+ * brief opens under it (no title cut at 70 characters, no "and more").
+ */
+export function FollowUps({ items }: { items: FollowUp[] }) {
+  return (
+    <ol className="qc-followups" data-testid="qc-followups">
+      {items.map((f, i) => (
+        <li key={i} className="qc-followup" data-testid="qc-followup">
+          <span className="qc-followup-title">{f.title}</span>
+          {f.gist && <span className="small qc-followup-gist">{f.gist}</span>}
+          {f.brief && (
+            <details className="qc-followup-brief">
+              <summary className="small dim">Its whole brief</summary>
+              <p className="small">{f.brief}</p>
+            </details>
+          )}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 /** The question's words; a free-text one from before w1597 (no answers given) a size smaller. */
 function QuestionText({ q, legacy }: { q: string; legacy: boolean }) {
+  // w9022: a long question's reasons in plain text, its ask in bold under them (critic: eight lines of bold read as a wall).
+  // A free-text question (no answers to pick) too: its ask set off from the report before it (critic: it read as a status).
+  const { lead, ask } = questionParts(q);
   return (
-    <p className={`qc-q${legacy ? ' qc-q-legacy' : ''}`} data-testid="qc-question">
-      {q}
+    <p className={`qc-q${legacy && !lead ? ' qc-q-legacy' : ''}${lead ? ' qc-q-split' : ''}`} data-testid="qc-question">
+      {lead && (
+        <>
+          <span className="qc-q-lead">{lead}</span>{' '}
+        </>
+      )}
+      {lead ? <span className="qc-q-ask">{ask}</span> : ask}
     </p>
   );
 }

@@ -3,9 +3,9 @@
 // CHAT_TAIL lines of the person's orchestrator's transcript (megabytes, with its tool results) and sorted the whole ledger
 // for the router's titles, to answer "nothing new".
 // Apart from server/index.ts so `node --test` loads it: the route itself is covered by e2e/master.spec.ts only.
-import { CHAT_TAIL, cardsOf, chatLines, recentTitles, wholeLine, type ForMe, type ForMeLine } from '../shared/forMe.ts';
+import { ANSWERS_KEPT, ANSWER_KEEP_MS, CHAT_TAIL, cardsOf, chatLines, recentTitles, wholeLine, type ForMe, type ForMeAnswer, type ForMeDecided, type ForMeLine } from '../shared/forMe.ts';
 import { onYou, type OnYou, type OnYouInput } from '../shared/waiting.ts';
-import type { UserInfo } from '../shared/types.ts';
+import type { DelegationRequest, UserInfo } from '../shared/types.ts';
 import type { Store } from './store.ts';
 
 /** The person who asks: what auth.userInfo answers. */
@@ -99,6 +99,61 @@ export class WaitingRead {
   }
 }
 
+/**
+ * w9012: the workers' permission prompts people answered lately in this process, so the All projects chat can say under a
+ * notice whether it was allowed or denied, and by whom. The worker's transcript keeps the answer for good (`decidedBy`);
+ * this is a few hundred small records, read on every /api/for-me without a transcript read.
+ */
+export class PermissionAnswers {
+  private readonly kept: { sessionId: string; requestId: string; at: string; allow: boolean; by: { userId: string; displayName: string }; audience: string[]; t: number }[] = [];
+  private readonly now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
+
+  /** `audience`: the user ids the worker's notices go to; the one who answered sees it too. */
+  record(a: { sessionId: string; requestId: string; at: string; allow: boolean; by: { userId: string; displayName: string }; audience: readonly string[] }) {
+    const audience = [...new Set([...a.audience, a.by.userId].map((u) => u.toLowerCase()))];
+    this.kept.push({ sessionId: a.sessionId, requestId: a.requestId, at: a.at, allow: a.allow, by: a.by, audience, t: this.now() });
+    this.prune();
+  }
+
+  /** What `userId` may read, oldest first: only their own workers' prompts and the ones they answered. */
+  of(userId: string): ForMeAnswer[] {
+    this.prune();
+    const me = userId.toLowerCase();
+    return this.kept
+      .filter((a) => a.audience.includes(me))
+      .map((a) => ({ sessionId: a.sessionId, requestId: a.requestId, at: a.at, allow: a.allow, ...(a.by.userId.toLowerCase() === me ? {} : { by: a.by.displayName }) }));
+  }
+
+  private prune() {
+    const old = this.now() - ANSWER_KEEP_MS;
+    while (this.kept.length && (this.kept.length > ANSWERS_KEPT || this.kept[0].t < old)) this.kept.shift();
+  }
+}
+
+/**
+ * w9012: the delegation requests decided in the last ANSWER_KEEP_MS, the newest ANSWERS_KEPT, oldest first. Delegations
+ * are on every person's page (state.delegations), so nobody's is hidden; `by` is left out for the one who approved it.
+ */
+export function decidedDelegations(all: Iterable<DelegationRequest>, userId: string, now: number = Date.now()): ForMeDecided[] {
+  const old = now - ANSWER_KEEP_MS;
+  const me = userId.toLowerCase();
+  const kept: { t: number; d: DelegationRequest }[] = [];
+  for (const d of all) {
+    if (d.status !== 'approved' && d.status !== 'rejected') continue;
+    const t = d.decidedAt ? Date.parse(d.decidedAt) : NaN;
+    if (t >= old) kept.push({ t, d });
+  }
+  kept.sort((a, b) => a.t - b.t);
+  return kept.slice(-ANSWERS_KEPT).map(({ d }) => {
+    const by = d.approvedBy && d.approvedBy.userId.toLowerCase() !== me ? d.approvedBy.displayName : undefined;
+    return { delegationId: d.id, approved: d.status === 'approved', ...(d.autoApproved ? { auto: true } : {}), ...(by ? { by } : {}) };
+  });
+}
+
 /** Where one project's answer comes from. */
 export interface ForMeSources {
   /** This project's id (the hub's for Final Factory). */
@@ -112,6 +167,10 @@ export interface ForMeSources {
    * the hub's project's. Each holds only its own ledger's requests.
    */
   portal?: boolean;
+  /** w9012: the permission answers `userId` may read here (PermissionAnswers.of). */
+  answered?(userId: string): ForMeAnswer[];
+  /** w9012: the delegation requests decided lately (decidedDelegations). */
+  decided?(userId: string): ForMeDecided[];
 }
 
 /** What GET /api/for-me answers `me`: their chat lines after seq `after`, what waits on them, and their newest requests' titles. */
@@ -127,5 +186,19 @@ export function forMe(d: ForMeSources, me: ForMeViewer, after: number): ForMe {
     cards: cardsOf(onYouFrom(inputs, me, mine?.id).items),
     // The open requests the cards are made from, WAITING_KEEP_MS old at most: not the whole ledger sorted once more per poll.
     recent: recentTitles(inputs.work, me.userId),
+    ...answersOf(d, me.userId),
+    ...decidedOf(d, me.userId),
   };
+}
+
+/** `decided`, only when there is one. */
+function decidedOf(d: ForMeSources, userId: string): { decided?: ForMeDecided[] } {
+  const a = d.decided?.(userId) ?? [];
+  return a.length ? { decided: a } : {};
+}
+
+/** `answered`, only when there is one: an answer without it reads the same as before w9012. */
+function answersOf(d: ForMeSources, userId: string): { answered?: ForMeAnswer[] } {
+  const a = d.answered?.(userId) ?? [];
+  return a.length ? { answered: a } : {};
 }

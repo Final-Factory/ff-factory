@@ -97,11 +97,12 @@ test('w6077: a thread that ends takes its running programs with it (no orphan le
   useSpawnThread(true, () => {});
   try {
     const pidFile = `${process.env.TMPDIR ?? process.env.TEMP ?? '.'}/w6077-orphan-${process.pid}.txt`;
-    const slow = run(node, ['-e', `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 20000)`], { timeoutMs: 30_000 });
+    const pidTmp = `${pidFile}.tmp`;
+    const slow = run(node, ['-e', `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(pidTmp)}, String(process.pid)); fs.renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)}); setTimeout(() => {}, 20000)`], { timeoutMs: 30_000 });
     for (let i = 0; i < 100 && !fs.existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
     const pid = Number(fs.readFileSync(pidFile, 'utf8'));
     fs.rmSync(pidFile, { force: true });
-    assert.ok(alive(pid), 'the program runs');
+    assert.ok(pid > 0 && alive(pid), 'the program runs');
     await endSpawnThreadForTest();
     assert.equal((await slow).code, -1);
     for (let i = 0; i < 40 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50));

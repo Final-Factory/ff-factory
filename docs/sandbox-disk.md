@@ -381,3 +381,31 @@ them, so the clone's `.git` does not shrink by pruning while slot repos exist.
 
 Not done: 1b, by lothsahn's decision (FF Factory sharing identical files with its own code, A2). Option 5 was not
 part of this phase.
+
+## Scene archives (w10378, 2026-12-23)
+
+**The old files in `Library/EntitySceneBundles/ContentArchives` can go one by one; the newest build's own record says which.**
+Every player build whose scenes changed writes one more archive there (120-165 MB, named by its content hash), and nothing
+removed the old ones: 19.1 GB in biscuit's slot1 and 6.4 GB in its slot2 (w10360), 4.6 GB in m5's slot3.
+
+**Which are needed (Entities 1.4.7, Scriptable Build Pipeline 2.6.1, from their source).** The folder is an output folder. A build
+copies an archive there out of `Library/BuildCache` when it is missing or its time differs, and packs it again when the cache
+lacks it. It rewrites `archive_dependencies.txt` with the archives its player loads and copies only those into the player. An
+archive's age is no sign: its time is when that content was first cached, so the one in use can be the oldest.
+
+**Measured** on m5's slot3, master `87a09b0e`, Mac player through `scripts/nightly/build_player.sh`, no editor open:
+
+| Build | Archives before it | Result |
+|---|---|---|
+| first | 34 old ones; it adds 1 | 535 files |
+| trim | 34 unnamed archives (4,560 MB) moved aside, 1 left | 535 files; same 6 differ from the first as in the control; starts and loads `TimTesting-0.50.0.92` |
+| whole | the whole folder moved aside | 535 files, same 6; the one archive was back, the old ones were not |
+| control | the 34 put back | 535 files, same 6 differ from the first |
+
+The six change in any repeat build: `boot.config` holds a new `build-guid`, and the main binary, `globalgamemanagers`,
+`resources.assets`, the scene's `.entities` file and the code signature differ too. The scene archive itself is identical in all
+four. m5 takes no timed work, so these builds say nothing about time; w10396 times the same legs on another computer.
+Not measured: a build after both the archives and `BuildCache` were gone (the source says it packs them again, as a cold build does).
+
+**The rule** is `sandbox-lib-scene-archives` (`docs/self-recovery.md`, "Backstop"), warn-first. Clearing the folder whole gains one
+archive more than the rule and stays withdrawn (w2752, above).

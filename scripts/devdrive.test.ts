@@ -737,3 +737,59 @@ test('w2748: an update asking for the maximum the drive already has takes back a
   assert.equal(cancelledGrow(lothdesktop, 310), undefined, 'a larger ask is a new want, written by wantDevDriveGrow');
   assert.equal(cancelledGrow({ letter: 'V', maxGB: 300 }, 300), undefined, 'no want: the file is left as it is');
 });
+
+// ---------------------------------------------------------------- live kernel dumps (w9489)
+
+/** A devdrive-lib.ps1 function's JSON answer to a PowerShell expression. */
+function lib(expr: string): any {
+  const script = `. '${path.join(HERE, 'privileged', 'devdrive-lib.ps1')}'
+ConvertTo-Json -Compress -Depth 4 -InputObject $(${expr})`;
+  const out = execFileSync(PWSH, ['-NoProfile', '-Command', script], { encoding: 'utf8', env: { ...process.env, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' } }).trim();
+  return out ? JSON.parse(out) : null;
+}
+const asList = (x: any) => (x == null ? [] : Array.isArray(x) ? x : [x]);
+
+test('live dumps (w9489): Windows keeps 3 full live dumps, one per component a day, in a folder beside the VHDX; a second run changes nothing', { skip: needPwsh }, () => {
+  const fresh = asList(lib(`Get-LiveDumpPlan @{} 'D:\\work\\ffw' 'C:'`));
+  assert.deepEqual(fresh.map((c: any) => [c.name, c.want]), [
+    ['FullLiveReportsMax', 3], ['SystemThrottleThreshold', 0], ['ComponentThrottleThreshold', 24], ['LiveKernelReportsPath', '\\??\\D:\\work\\ffw\\livedumps'],
+  ]);
+  assert.match(fresh[3].key, /CrashControl\\LiveKernelReports$/);
+  assert.match(fresh[0].key, /CrashControl\\FullLiveKernelReports$/);
+  // LothDesktop before (measured 2026-12-16: only LastFullLiveReport set), then after.
+  const done = asList(lib(`Get-LiveDumpPlan @{ FullLiveReportsMax = 3; SystemThrottleThreshold = 0; ComponentThrottleThreshold = 24; LiveKernelReportsPath = '\\??\\D:\\work\\ffw\\livedumps' } 'D:\\work\\ffw\\' 'C:'`));
+  assert.deepEqual(done, []);
+  // A root on the system drive keeps Windows' own folder: dumps are never moved onto C: by us.
+  assert.deepEqual(asList(lib(`Get-LiveDumpPlan @{} 'C:\\ffw' 'C:'`)).map((c: any) => c.name), ['FullLiveReportsMax', 'SystemThrottleThreshold', 'ComponentThrottleThreshold']);
+});
+
+test('live dumps (w9489): the prune keeps the newest dump per component, drops the rest and anything past 30 days, and never one still being written', { skip: needPwsh }, () => {
+  const now = '2026-12-20T12:00:00Z';
+  const f = (p: string, c: string, at: string) => `[pscustomobject]@{ path = '${p}'; component = '${c}'; at = [datetime]::Parse('${at}').ToUniversalTime() }`;
+  const files = [
+    f('w1', 'WATCHDOG', '2026-12-20T11:00:00Z'), f('w2', 'WATCHDOG', '2026-12-19T11:00:00Z'), f('w3', 'WATCHDOG', '2026-12-18T11:00:00Z'),
+    f('r1', 'ResourceTimeout', '2026-12-16T01:05:00Z'),
+    f('old', 'NDIS', '2026-10-01T00:00:00Z'),
+    f('fresh', 'NDIS', '2026-12-20T11:55:00Z'), f('fresh2', 'NDIS', '2026-12-20T11:50:00Z'),
+  ].join(',');
+  const gone = asList(lib(`Select-LiveDumpPrune @(${files}) ([datetime]::Parse('${now}').ToUniversalTime())`)).sort();
+  assert.deepEqual(gone, ['old', 'w2', 'w3']);
+  assert.deepEqual(asList(lib(`Select-LiveDumpPrune @() ([datetime]::UtcNow)`)), []);
+});
+
+test('live dumps (w9489): the prune does nothing without our folder, and never cleans the system drive', { skip: needPwsh }, () => {
+  assert.match(lib(`Invoke-LiveDumpPrune ''`), /nothing to prune/);
+  const dir = tmp('livedumps');
+  const comp = path.join(dir, 'WATCHDOG');
+  fs.mkdirSync(comp, { recursive: true });
+  const old = Date.now() / 1000 - 3 * 86400;
+  for (const [n, age] of [['a.dmp', 0], ['b.dmp', 1], ['c.txt', 2]] as const) {
+    const p = path.join(comp, n);
+    fs.writeFileSync(p, 'x');
+    fs.utimesSync(p, old - age * 3600, old - age * 3600);
+  }
+  const said = lib(`$env:SystemDrive = 'Q:'; Invoke-LiveDumpPrune '${dir}'`);
+  assert.match(said, /2 found, kept 1, deleted 1/);
+  assert.deepEqual(fs.readdirSync(comp).sort(), ['a.dmp', 'c.txt']);
+  assert.match(lib(`$env:SystemDrive = '${dir.slice(0, 2)}'; Invoke-LiveDumpPrune '${dir.slice(0, 2)}\\Windows\\LiveKernelReports'`), /system drive, not ours to clean/);
+});

@@ -288,7 +288,7 @@ test('noticeLink (w8979): a notice leads to the card it stands for, and says whe
   assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's1' }, cards, '2026-12-10T04:01:00Z'), { state: 'done' });
   // Another worker's notice, and a worker with no prompt left.
   assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's2' }, cards, '2026-12-10T04:10:01Z'), { state: 'done' });
-  assert.deepEqual(noticeLink({ kind: 'delegation-request', requestId: 'dl1' }, cards, '2026-12-10T04:00:00Z'), { state: 'waiting', key: 'd:dl1' });
+  assert.deepEqual(noticeLink({ kind: 'delegation-request', requestId: 'dl1' }, cards, '2026-12-10T04:00:00Z'), { state: 'waiting', key: 'd:dl1', delegation: 'dl1' });
   assert.deepEqual(noticeLink({ kind: 'delegation-request', requestId: 'dl9' }, cards, '2026-12-10T04:00:00Z'), { state: 'done' });
   // Another person's message has no card.
   assert.equal(noticeLink({ kind: 'person-message' }, cards, '2026-12-10T04:00:00Z'), undefined);
@@ -317,4 +317,34 @@ test('the first-read cap: after it, what answered shows, and the rest is "still 
   assert.equal(linePhase('2026-12-10T08:00:00.000Z', true, cap), 1);
   assert.equal(linePhase('2026-12-10T10:00:03.000Z', false, cap), 2);
   assert.equal(linePhase('2026-12-10T10:00:03.000Z', true, cap), 2);
+});
+
+test('noticeLink (w9012): an answered permission says how it was answered and by whom, matched the way its card is', () => {
+  const answered = [
+    { sessionId: 's1', requestId: 'r1', at: '2026-12-10T04:00:30Z', allow: false, by: 'Sam' },
+    { sessionId: 's1', requestId: 'r2', at: '2026-12-10T04:10:00Z', allow: true },
+  ];
+  // The newer notice is the second prompt's (allowed by the person); the older one the first's (denied by Sam).
+  assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's1' }, [], '2026-12-10T04:10:01Z', '2026-12-10T04:01:00Z', { answered }), { state: 'done', answer: 'allow' });
+  assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's1' }, [], '2026-12-10T04:01:00Z', undefined, { answered }), { state: 'done', answer: 'deny', by: 'Sam' });
+  // A prompt still waiting is still offered, whatever was answered before it.
+  const cards: ForMeCard[] = [{ kind: 'permission', key: 'p:r3', at: '2026-12-10T04:20:00Z', holds: true, sessionId: 's1', requestId: 'r3' }];
+  assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's1' }, cards, '2026-12-10T04:20:01Z', '2026-12-10T04:10:01Z', { answered }), { state: 'waiting', key: 'p:r3', permission: { sessionId: 's1', requestId: 'r3' } });
+  // Another worker's answer, or none remembered (a restart): it says only that it no longer waits.
+  assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's2' }, [], '2026-12-10T04:10:01Z', undefined, { answered }), { state: 'done' });
+
+  // A delegation decided lately says how, and by whom; one decided long ago or elsewhere says only that it no longer waits.
+  const decided = [
+    { delegationId: 'dl1', approved: true },
+    { delegationId: 'dl2', approved: true, by: 'Sam' },
+    { delegationId: 'dl3', approved: true, auto: true as const },
+    { delegationId: 'dl4', approved: false },
+  ];
+  const deleg = (id: string) => noticeLink({ kind: 'delegation-request', requestId: id }, [], '2026-12-10T04:00:00Z', undefined, { decided });
+  assert.deepEqual(deleg('dl1'), { state: 'done', answer: 'approve' });
+  assert.deepEqual(deleg('dl2'), { state: 'done', answer: 'approve', by: 'Sam' });
+  assert.deepEqual(deleg('dl3'), { state: 'done', answer: 'approve', auto: true });
+  assert.deepEqual(deleg('dl4'), { state: 'done', answer: 'reject' });
+  assert.deepEqual(deleg('dl5'), { state: 'done' });
+  assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's1' }, [], '2026-12-10T04:10:01Z', '2026-12-10T04:01:00Z'), { state: 'done' });
 });

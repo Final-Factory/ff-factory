@@ -142,7 +142,7 @@ test('w6768: a merged request whose worker is gone with a due check-in is Stalle
   const now = Date.parse('2026-11-28T10:00:00Z');
   const merged = { prs: [{ repo: 'Final-Factory/ff-factory', number: 1500, state: 'merged' as const }] };
   const before = item(merged);
-  assert.equal(workLive(before, { items: [before], session: () => undefined, now })?.state, 'followup', 'the w6370 reading before the fix');
+  assert.match(workLive(before, { items: [before], session: () => undefined, now })!.why, /^merged, but its follow-up is not done and nothing runs it/, 'without the record: Stalled since w10691 ("Merged, follow-up pending" before)');
   const w = item({ ...merged, lostCheckIn: lostOf() });
   assert.deepEqual(workLive(w, { items: [w], session: () => undefined, now }), { state: 'stalled', why: 'its check-in at 09:45Z is due, and worker e41a69e8 is gone: nothing resumes it (w6768)' });
 });
@@ -642,9 +642,10 @@ test("w6782 (N2): a blocked request's dispatcher line does not name the in-place
 
 test('w6782 (N3): no in-place wake while a message already waits for the worker; it goes once the queue is clear', async (t) => {
   const { agents, request, sent } = await wakeSetup(t);
-  const x = (agents as unknown as { sessions: { queued: () => { id: string }[] } }).sessions;
+  const x = (agents as unknown as { sessions: { queued: () => { id: string }[]; hasQueued: (id: string) => boolean } }).sessions;
   let waiting = [{ id: 'dddd4444' }];
   x.queued = () => waiting;
+  x.hasQueued = (id) => waiting.some((q) => q.id === id);
   request({ id: 'w6500', sessionIds: ['dddd4444'] });
   agents.lostCheckIn('dddd4444', { at: Date.now() - MIN, note: 'x' }, 'could not be woken (at the agent limit)');
   const now = Date.now();

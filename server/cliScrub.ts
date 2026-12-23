@@ -8,6 +8,7 @@
 // learnt that was not known, it looks back through every file for it once. It reports file paths and counts, never a value.
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeadWatchName } from './fsLink.ts';
 import { secretBytesMatcher, secretValuesSince, secretValuesVersion } from './secrets.ts';
 
 /** Files the CLI writes that hold text: transcripts, tool results, notes. Images and PDFs are left alone. */
@@ -224,6 +225,11 @@ export class CliScrubber {
     if (this.watcher) return;
     try {
       this.watcher = fs.watch(this.o.root, { recursive: true, persistent: false }, (_e, name) => {
+        if (isDeadWatchName(name)) {
+          this.watcher?.close();
+          this.watcher = undefined;
+          return;
+        }
         if (!name) return;
         const f = path.join(this.o.root, String(name));
         if (!TEXT.test(f)) return;

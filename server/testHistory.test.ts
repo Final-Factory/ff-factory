@@ -98,6 +98,29 @@ test('a re-run at the same commit that passes makes a gate failure fp; a later h
   assert.deepEqual(asked, ['aaa..bbb']);
 });
 
+test('w10772: the labeller reads what ran next in a reader thread, never on the loop', async () => {
+  const h = history();
+  const base = { repo: 'o/r', branch: 'feature', pr: 7 };
+  h.addRun({ ...base, source: 'pr-gate', key: 'a1', sha: 'aaa', finished: iso(0) }, [tc('A.T.flaky', 'fail'), tc('A.T.gone', 'fail')]);
+  h.addRun({ ...base, source: 'pr-gate', key: 'a2', sha: 'aaa', finished: iso(10) }, [tc('A.T.flaky', 'pass')]);
+  const inline = new Map(h.pending().map((f) => [f.id, h.nextOnLine(f)]));
+  h.nextOnLine = () => assert.fail('read on the loop');
+  let readers = 0;
+  let closed = 0;
+  const reader = h.reader.bind(h);
+  h.reader = (ms) => {
+    const r = reader(ms);
+    readers++;
+    return { read: r.read, close: () => (closed++, r.close()) };
+  };
+  const r = h.reader();
+  for (const f of h.pending()) assert.deepEqual(await h.nextOnLineApart(f, r.read), inline.get(f.id));
+  r.close();
+  assert.equal(await labelFailures(h, async () => [], T0 + 3600_000), 1);
+  assert.equal(labelOf(h, 'A.T.flaky')[0]!.label, 'fp');
+  assert.deepEqual([readers, closed], [2, 2], 'one thread for the pass, and it is closed');
+});
+
 test('a failure that never passes again waits, then is unknown after the window; a person\'s label is never overwritten', async () => {
   const h = history(T0 + 3600_000);
   h.addRun({ source: 'pr-gate', key: 'x', repo: 'o/r', branch: 'b', sha: 's', finished: iso(0) }, [tc('A.T.one', 'fail'), tc('A.T.two', 'fail')]);

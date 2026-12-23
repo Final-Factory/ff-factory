@@ -95,10 +95,11 @@ test('outside writes: a batch Unity run without -logFile gets one in the worker\
  * the write into it if it can (rootEnv, sharedCaches.ts), else add it to docs/worker-root.md 2.6 and raise the count here.
  */
 const KNOWN: Record<string, [number, string]> = {
+  'server/ghFanOut.ts': [2, 'w9813: reads HOME/USERPROFILE only to resolve a ~/ script path the fan-out guard reads; writes nothing'],
   'server/agyQuery.ts': [5, "w8912: an agy session's sign-in copy goes in the run's own TMPDIR/TEMP (inside the root for workers); the system temp only for a run with neither; removed on close. HOME/USERPROFILE: reads the Claude plugin marketplaces' .agents/plugins.json when CLAUDE_CONFIG_DIR is unset (marketplacePluginLists), writes nothing there"],
   'machine/benchQueue.ts': [1, 'exception: the bench helper\'s status file with no root given, warned in the log (w5834: <root>/tmp/bench-status otherwise)'],
   'machine/burstPref.ts': [1, 'exception: Unity\'s Burst EditorPref (registry, plist, ~/.local/share/unity3d)'],
-  'machine/daemon.ts': [13, 'the no-root defaults; the runner start look reads the Windows Startup folder under APPDATA (w7115) and rewrites the own Startup .cmd of each ffu runner there as a pointer at the standard start file, the original kept in the root (w7181, the go lothsahn gave on w7115: on C: only the own Startup file of each runner); the runner placement look lists the macOS LaunchAgents in the home folder (w7019, reads only); the macOS CI runners LaunchAgent plists get TMPDIR inside the root (w5999, the runner service own configuration, said in its PR); the Unity slots mailbox (w469); Git Bash /tmp kept from clean-up; the write lock grants Unity its ~/.config/unity3d (w5333, writes nothing itself); the gh self-test names APPDATA in its warning (w5430, reads); the owner secrets a run may not read (w5553, ownerReadDenied: reads, writes nothing; and the owner targets of the read-fence probe, w5747, reads only; the owner-secret label plan named in the read-fence probe line on LothDesktop, w5749, reads only; and on LothDesktop in on mode the owner gh folder and ~/.ssh get their No-Read-Up label, w5749, lothsahn go for C:)'],
+  'machine/daemon.ts': [14, 'the no-root defaults; the slot fence on Linux rebuilds the write lock per launch for the daemon home, the same grants as the memoized lock (w5616, lockRules with a slot, writes nothing itself); the runner start look reads the Windows Startup folder under APPDATA (w7115) and rewrites the own Startup .cmd of each ffu runner there as a pointer at the standard start file, the original kept in the root (w7181, the go lothsahn gave on w7115: on C: only the own Startup file of each runner); the runner placement look lists the macOS LaunchAgents in the home folder (w7019, reads only); the macOS CI runners LaunchAgent plists get TMPDIR inside the root (w5999, the runner service own configuration, said in its PR); the Unity slots mailbox (w469); Git Bash /tmp kept from clean-up; the write lock grants Unity its ~/.config/unity3d (w5333, writes nothing itself); the gh self-test names APPDATA in its warning (w5430, reads); the owner secrets a run may not read (w5553, ownerReadDenied: reads, writes nothing; and the owner targets of the read-fence probe, w5747, reads only; the owner-secret label plan named in the read-fence probe line on LothDesktop, w5749, reads only; and on LothDesktop in on mode the owner gh folder and ~/.ssh get their No-Read-Up label, w5749, lothsahn go for C:)'],
   'machine/daemonTemp.ts': [13, 'w6000: moves the daemon\'s own temp into <root>/tmp-daemon; reads os.tmpdir() only to keep it in FF_SYSTEM_TMPDIR (server/w6000SystemTemp.test.ts census)'],
   'machine/lfsUnlink.ts': [1, "w8365 (w8387 point 2): the LFS unlink sweep's scratch copy: os.tmpdir() is the daemon own <root>/tmp-daemon (machine/daemonTemp.ts), inside the root and closed to workers, removed after each sweep"],
   'server/saveWork.ts': [1, 'the save pathspec file (w7089): os.tmpdir() is the daemon own <root>/tmp-daemon (machine/daemonTemp.ts), inside the root, removed after the add'],
@@ -147,6 +148,7 @@ const KNOWN: Record<string, [number, string]> = {
   'server/staleOutput.ts': [1, "reads only (w8623): the home folder names the guarded macOS media folders the listed step's size walk never opens"],
   'server/testHistoryCi.ts': [1, 'the portal\'s own scratch'],
   'server/testMachine.ts': [2, 'the portal\'s test machine'],
+  'server/ffuSlotsTestKit.ts': [1, 'the ffu-slot tests fixture folders in the test run temp (w8972)'],
   'server/orchestratorsTestKit.ts': [1, 'the orchestrator tests\' data folder (w5826)'],
   'server/testPorts.ts': [1, 'the portal\'s test ports'],
   'server/testTmp.ts': [1, 'a test\'s own folder, removed when it is done (w6476)'],
@@ -169,4 +171,46 @@ test('outside writes: no new place in the daemon names the home folder, AppData 
   }
   const news = Object.entries(found).filter(([f, n]) => n > (KNOWN[f]?.[0] ?? 0));
   assert.deepEqual(news, [], 'new uses of the home folder, AppData or the system temp: does each write outside the root? (see KNOWN above)');
+});
+
+// w9769 (lothsahn: move FF Factory's remaining writes outside the install folder into it): Hugging Face's folder. Unset,
+// huggingface_hub writes $XDG_CACHE_HOME/huggingface, else ~/.cache/huggingface (7.1 GB on m5); the voice setup and its
+// workers name it inside the voice tools.
+test('w9769: the voice setup keeps uv, its Python and Hugging Face inside the voice tools folder', async () => {
+  const { hfHome, voiceSetupEnv } = await import('./voiceSetup.ts');
+  const tools = path.join(ROOT, 'daemon', 'tools', 'whisper');
+  const env = voiceSetupEnv({ toolsDir: tools }, { HOME: '/home/someone' });
+  for (const k of ['UV_CACHE_DIR', 'UV_PYTHON_INSTALL_DIR', 'HF_HOME'] as const) assert.ok(env[k]?.startsWith(tools + path.sep), `${k}=${env[k]} is outside ${tools}`);
+  assert.equal(env.HF_HOME, hfHome({ toolsDir: tools }));
+  const repo = path.resolve(import.meta.dirname, '..');
+  for (const f of ['server/voice.ts', 'machine/voice.ts']) {
+    const src = fs.readFileSync(path.join(repo, f), 'utf8');
+    const commands = src.match(/return \{ python: [^\n]*\};/g) ?? [];
+    assert.ok(commands.length > 0, `${f}: no PyWorker command found`);
+    for (const c of commands) assert.match(c, /hfHome: hfHome\(this\.v\)/, `${f}: a PyWorker command without its HF_HOME: ${c}`);
+  }
+});
+
+// w9769: ~/.codex (6.5 GB on m5) and ~/.cache/codex-runtimes are not FF Factory's: nothing here starts Codex or names its
+// folder (docs/worker-root.md 2.7). A daemon that starts Codex must give it a CODEX_HOME inside the root first.
+test('w9769: no FF Factory code starts Codex or names its home folder', () => {
+  const repo = path.resolve(import.meta.dirname, '..');
+  const CODEX = /CODEX_HOME|codex-runtimes|\.codex\/|\bspawn(?:Sync)?\(\s*['"`]codex['"`]|\bexecFile(?:Sync)?\(\s*['"`]codex['"`]/;
+  const hits: string[] = [];
+  for (const dir of ['machine', 'server', 'shared', 'scripts']) {
+    for (const f of fs.readdirSync(path.join(repo, dir), { recursive: true }) as string[]) {
+      if (!/\.(ts|sh|ps1|py)$/.test(f) || /\.test\.ts$/.test(f) || f.split(/[\\/]/).includes('node_modules')) continue;
+      if (CODEX.test(fs.readFileSync(path.join(repo, dir, f), 'utf8'))) hits.push(`${dir}/${f}`);
+    }
+  }
+  assert.deepEqual(hits, [], 'Codex started or its folder named: give it a CODEX_HOME inside the root, and update docs/worker-root.md 2.7');
+});
+
+// w9769: each place outside the root that FF Factory or its scripts write, or that w9767 measured and found not FF Factory's,
+// has its row in docs/worker-root.md 2.7, so a later audit starts from it.
+test('w9769: the outside-writes inventory names each audited place', () => {
+  const doc = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'docs', 'worker-root.md'), 'utf8');
+  const s27 = doc.slice(doc.indexOf('### 2.7'), doc.indexOf('### 2.8'));
+  for (const place of ['~/.cache/huggingface', '~/.codex', 'codex-runtimes', '~/.config/finalfactory/unity-slots.json', '~/.config/finalfactory/player-slots.json', '~/.config/ffdiscord', '~/ff-pipeline', '~/.claude/projects', '~/.claude.json', '~/.cache/uv', '~/.cache/gh'])
+    assert.ok(s27.includes(place), `docs/worker-root.md 2.7 has no row naming ${place}`);
 });
