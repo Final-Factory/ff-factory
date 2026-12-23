@@ -398,19 +398,21 @@ test('w10361: runCleanup puts ffu-slot-gone-target back if a process starts usin
 
 // ---------------------------------------------------------------- Settings & start lines
 
-test('w10361: runnerTempMode and oldToolsMode default to warn, honor daemon.json, and mistyped values fall back to warn', () => {
+test('w10361: runnerTempMode and oldToolsMode default to on in daemon settings, honor daemon.json, and mistyped values fall back to warn', () => {
   assert.equal(INSTALL_LEFTOVER_DEFAULTS.runnerTempMode, 'warn');
   assert.equal(INSTALL_LEFTOVER_DEFAULTS.oldToolsMode, 'warn');
-  assert.equal(runnerFirstSettings({}).runnerTempMode, 'warn');
-  assert.equal(runnerFirstSettings({}).oldToolsMode, 'warn');
+  assert.equal(runnerFirstSettings({}).runnerTempMode, 'on');
+  assert.equal(runnerFirstSettings({}).oldToolsMode, 'on');
   assert.equal(runnerFirstSettings({ runnerTempMode: 'off' }).runnerTempMode, 'off');
+  assert.equal(runnerFirstSettings({ runnerTempMode: 'warn' }).runnerTempMode, 'warn');
   assert.equal(runnerFirstSettings({ runnerTempMode: 'on' }).runnerTempMode, 'on');
   assert.equal(runnerFirstSettings({ runnerTempMode: 'bogus' }).runnerTempMode, 'warn');
   assert.equal(runnerFirstSettings({ oldToolsMode: 'off' }).oldToolsMode, 'off');
+  assert.equal(runnerFirstSettings({ oldToolsMode: 'warn' }).oldToolsMode, 'warn');
   assert.equal(runnerFirstSettings({ oldToolsMode: 'on' }).oldToolsMode, 'on');
   assert.equal(runnerFirstSettings({ oldToolsMode: 'bogus' }).oldToolsMode, 'warn');
-  assert.match(runnerTempModeLine({}), /warn \(the default\) \(w10361\)/);
+  assert.match(runnerTempModeLine({}), /on \(the default\) \(w10361\)/);
   assert.match(runnerTempModeLine({ runnerTempMode: 'off' }), /off \(daemon\.json runnerTempMode\) \(w10361\)/);
-  assert.match(oldToolsModeLine({}), /warn \(the default\) \(w10361\)/);
+  assert.match(oldToolsModeLine({}), /on \(the default\) \(w10361\)/);
   assert.match(oldToolsModeLine({ oldToolsMode: 'off' }), /off \(daemon\.json oldToolsMode\) \(w10361\)/);
 });
