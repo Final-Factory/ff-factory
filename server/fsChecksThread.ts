@@ -4,8 +4,12 @@
 // 2026-12-22 and 2026-12-23), during which it answered nothing. The checks themselves are unchanged: only where they run is.
 import { parentPort } from 'node:worker_threads';
 import { readHookEnv, readRunnerEnv } from '../machine/hookRestart.ts';
+import { ensureOwnDir } from '../machine/ownDir.ts';
+import { DAEMON_LOCK_WAIT_MS, portRegistry } from '../machine/compileCachePorts.ts';
+import { slotPortsText } from '../machine/compileCache.ts';
 import { writeInPlace } from '../machine/readFence.ts';
 import { isLink, ownFolderUnder, readRegularText } from './fsLink.ts';
+import { makeSessionGit } from './sessionGit.ts';
 
 const CHECKS = {
   areLinks: (paths: string[]) => paths.map((p) => isLink(p)),
@@ -14,6 +18,9 @@ const CHECKS = {
   readRunnerEnv: (file: string) => readRunnerEnv(file),
   readHookEnv: (root: string) => readHookEnv(root),
   writeInPlace: (file: string, data: string) => writeInPlace(file, data),
+  ensureOwnDir: (dir: string) => ensureOwnDir(dir),
+  makeSessionGit: (root: string, git: string, session: string) => makeSessionGit(root, git, session),
+  slotPorts: (file: string, root: string, ids: number[]) => slotPortsText(root, ids, portRegistry(file, { lockWaitMs: DAEMON_LOCK_WAIT_MS })),
 };
 
 export type Checks = typeof CHECKS;

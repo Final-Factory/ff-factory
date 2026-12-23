@@ -1023,6 +1023,16 @@ function wakesOf(w: Record<string, string>): Map<string, number> {
   return new Map(Object.entries(w).map(([id, at]) => [id, Date.parse(at)] as [string, number]).filter(([, t]) => Number.isFinite(t)));
 }
 
+/** w10397: a start prepared longer ago than this is checked again by runSpec: its folders may have changed since. */
+const PREPARED_RUN_MS = 60_000;
+interface PreparedRun {
+  at: number;
+  ports?: string;
+  git?: { from: string; made: ReturnType<typeof makeSessionGit> };
+  dirs: Set<string>;
+}
+const slotIds = () => Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => i + 1);
+
 /** An agent's statuses in the middle of a turn. */
 const MID_TURN_STATUSES = new Set(['running', 'starting', 'waiting_permission']);
 /** How long the daemon waits for an interrupted turn to stop before it answers that it has not (w3673); tests shorten it. */
@@ -1996,6 +2006,7 @@ export class Daemon {
     this.compileEnv = compileEnv;
     this.compileCargoEnv = compileCacheCargoEnvSource(cfg, real);
     const portsFile = real ? portRegistryFile(cfg.root) : undefined;
+    this.portsFile = portsFile;
     if (portsFile) this.compilePorts = portRegistry(portsFile, { lockWaitMs: DAEMON_LOCK_WAIT_MS });
     else if (real && process.env.FF_SCCACHE_PORTS_FILE) log(`compile cache: FF_SCCACHE_PORTS_FILE=${process.env.FF_SCCACHE_PORTS_FILE} is not inside the worker root: refused, so no compile cache port is given (w7864)`);
     const compilePorts = this.compilePorts;
@@ -3191,16 +3202,21 @@ export class Daemon {
    * cygpath of about 70-100 ms, measured by the w8269 review), and the line logged says which /tmp it would have had.
    */
   private readonly sessionGitSaid = new Set<string>();
-  private sessionGit(root: string, git: string, id: string): string {
+  /** The machine's port registry (compilePorts' file); undefined when it keeps none. */
+  private portsFile?: string;
+  private sessionGit(root: string, git: string, id: string, ready?: PreparedRun['git']): string {
     const mode = this.cfg.sessionGitBash ?? 'on';
     if (mode === 'off' || process.platform !== 'win32') return git;
     // review 4 on #1980: the shared-lock watch counts git-session among the locked tool folders; mark this write as the daemon's own
-    const end = this.sharedWrites.begin([sessionGitParent(root)]);
-    let made: ReturnType<typeof makeSessionGit>;
-    try {
-      made = makeSessionGit(root, git, id);
-    } finally {
-      end();
+    // w10397: a start's own was made off the loop just before (prepareRun), from this same shared Git.
+    let made = ready?.from === git ? ready.made : undefined;
+    if (!made) {
+      const end = this.sharedWrites.begin([sessionGitParent(root)]);
+      try {
+        made = makeSessionGit(root, git, id);
+      } finally {
+        end();
+      }
     }
     if (!made.dir) {
       log(`WARNING session git (w8269, ${mode}): could not make ${id}'s own Git (${made.error}); it runs the shared ${git}, whose /tmp is shared`);
@@ -5140,7 +5156,7 @@ export class Daemon {
    * through the class for tests. w5557: and a sandbox agent's own game data root (sandboxGameDataEnv), the one its editor
    * has, so the players and batch runs it starts keep their saves in that sandbox's folder.
    */
-  slotEnv(spec: Pick<LaunchSpec, 'sandbox' | 'cwd'>, env0: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  slotEnv(spec: Pick<LaunchSpec, 'sandbox' | 'cwd'>, env0: NodeJS.ProcessEnv = process.env, readyPorts?: string): Record<string, string> {
     const env: Record<string, string> = { FF_UNITY_SLOTS: this.slotMailbox, ...sandboxGameDataEnv(env0, spec.sandbox) };
     if (spec.sandbox) env.FF_UNITY_HOLDER = `sandbox:${spec.sandbox}`;
     // w5650: the shell's bridge (the game repo's scripts/unity-bridge.py, which reads UNITY_MCP_STATUS_DIR, else
@@ -5191,7 +5207,7 @@ export class Daemon {
     // and on Windows the slots' server ports, one per slot and instance, from the machine-wide registry: a sandboxed worker cannot
     // read it. w8066: elsewhere a slot server listens on its holder's own UNIX socket (compileCache.ts slotServerAddr), no port.
     if (this.cfg.root && process.platform === 'win32' && cc.some(([k]) => k === 'FF_SCCACHE')) {
-      const ports = slotPortsText(this.cfg.root, Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => i + 1), this.compilePorts);
+      const ports = readyPorts ?? slotPortsText(this.cfg.root, slotIds(), this.compilePorts);
       if (ports) env.FF_SCCACHE_SLOT_PORTS = ports;
     }
     // w7004: on Mac and Linux, the installer's pinned node's bin (pinnedNodeDecision), so `node` and `npm` are 24.22.1 there too.
@@ -5967,13 +5983,54 @@ export class Daemon {
     return all;
   }
 
+  /** w10397: what prepareRun made or read for a session's next start, by session id. */
+  private readonly preparedRuns = new Map<string, PreparedRun>();
+
+  /**
+   * w10397: the slow file work of a sandbox agent's start, on the file-check thread (server/fsChecks.ts): its slots' ports, its
+   * own Git and its own folders. On Windows each asks where a path really is, about 19 times a start, which held LothDesktop's
+   * event loop for 42.4 s (2026-12-23 07:15:23Z). Whatever is not prepared here, runSpec does itself, as before.
+   */
+  private async prepareRun(id: string, spec: LaunchSpec): Promise<void> {
+    this.preparedRuns.delete(id);
+    if (!spec.sandbox) return;
+    const root = this.cfg.root;
+    const run: PreparedRun = { at: 0, dirs: new Set() };
+    const step = async (what: string, f: () => Promise<void>) => {
+      try {
+        await f();
+      } catch (e) {
+        log(`agent ${id}: its ${what} not prepared off the loop (${(e as Error).message}); done as it starts (w10397)`);
+      }
+    };
+    const file = this.portsFile;
+    if (root && file && process.platform === 'win32') await step('slot ports were', async () => void (run.ports = await offLoop('slotPorts', file, root, slotIds())));
+    const git = this.low?.git;
+    if (root && git && process.platform === 'win32' && (this.cfg.sessionGitBash ?? 'on') !== 'off') {
+      const end = this.sharedWrites.begin([sessionGitParent(root)]);
+      await step('own Git was', async () => void (run.git = { from: git, made: await offLoop('makeSessionGit', root, git, id) })).finally(end);
+    }
+    const dirs = [...(this.shellGroupsOn ? [shellGroupsSlotDir(this.slotMailbox, spec.sandbox)] : []), ...Object.values(testHistoryEnv(root, spec.sandbox))];
+    // A folder that cannot be made is runSpec's to try again and to decide on.
+    for (const d of dirs) await offLoop('ensureOwnDir', d).then(() => run.dirs.add(d), () => undefined);
+    run.at = Date.now();
+    this.preparedRuns.set(id, run);
+  }
+
   /**
    * The spec as this machine runs it: its Unity MCP server, its own claude, and in the environment the session's temp
    * folder (TMP, TEMP and TMPDIR, removed once the session is gone), FF_MAX_EVENTS (where the ffdiscord CLI reports what
    * the agent did as Max: this machine's file, tailed above; never a sandbox agent's, w5552: its fence refuses the file,
    * and it posts as Max with post_as_max) and the Unity slots commands.
    */
-  private runSpec(info: Pick<SessionInfo, 'id'>, spec: LaunchSpec): LaunchSpec {
+  private runSpec(info: Pick<SessionInfo, 'id'>, spec: LaunchSpec, look = false): LaunchSpec {
+    // One start uses what was prepared for it, once: a later one is checked again.
+    const ready = look ? undefined : this.preparedRuns.get(info.id);
+    if (ready) this.preparedRuns.delete(info.id);
+    const prep = ready && Date.now() - ready.at < PREPARED_RUN_MS ? ready : undefined;
+    const ownDir1 = (dir: string) => {
+      if (!look && !prep?.dirs.has(dir)) ensureOwnDir(dir);
+    };
     // w5555: a sandbox agent never gets a spec without its fence while the fence is wanted but not on (setting up or
     // failed). The send gate waits or refuses first; this also covers a hosted session restarted by its own host.
     if (spec.sandbox && !this.fence.allowsSandboxRun()) {
@@ -5981,7 +6038,7 @@ export class Daemon {
       throw new Error('refuse' in g ? g.refuse : `the worker fence on ${this.cfg.id} is still being set up; try again shortly (w5555)`);
     }
     const maxFile = spec.sandbox ? undefined : this.maxEventsFile;
-    const slot = this.slotEnv(spec);
+    const slot = this.slotEnv(spec, process.env, look ? '' : prep?.ports);
     // GitHub Apps (w1519): the gh shim's folder goes before the unity-slot one, on the same PATH key.
     const pathKey = Object.keys(slot).find((k) => k.toUpperCase() === 'PATH') ?? Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
     // w5547: the run's own tokens file, with only the apps its spec (the portal) named; never the machine's tokens.json.
@@ -6033,7 +6090,7 @@ export class Daemon {
     // load config: open ~/.config/gh/config.yml: operation not permitted"), so a token-holding fenced run on macOS or Linux
     // gets an empty gh folder of its own in the root. Windows already moves gh's APPDATA into the root (lowEnv).
     const { ghOwn } = ow;
-    const lowGit = low?.git && this.cfg.root ? this.sessionGit(this.cfg.root, low.git, info.id) : low?.git;
+    const lowGit = low?.git && this.cfg.root ? look ? low.git : this.sessionGit(this.cfg.root, low.git, info.id, prep?.git) : low?.git;
     const lowVars = low && this.cfg.root ? { ...lowEnv(this.cfg.root, lowGit, pathKey, lowPath, ghDir), ...(low.unity ? { FF_UNITY_EDITOR_ROOT: low.unity } : {}) } : {};
     const claudeExecutable = low ? this.checkedLowClaude(low) : (spec.claudeExecutable ?? this.agentClaude());
     const agyExecutable = low && isAgyEnv(spec.env) ? this.checkedLowAgy(low) : undefined;
@@ -6042,7 +6099,7 @@ export class Daemon {
     if (spec.sandbox && this.shellGroupsOn) {
       try {
         // ensureOwnDir: a link a worker planted there (it can write the top folder) is replaced by a real folder (review P3 on #1807).
-        ensureOwnDir(shellGroupsSlotDir(this.slotMailbox, spec.sandbox));
+        ownDir1(shellGroupsSlotDir(this.slotMailbox, spec.sandbox));
       } catch {
         /* the top folder still takes the shell's lines */
       }
@@ -6051,7 +6108,7 @@ export class Daemon {
     const history = spec.sandbox ? testHistoryEnv(this.cfg.root, spec.sandbox) : {};
     for (const [name, dir] of Object.entries(history)) {
       try {
-        ensureOwnDir(dir);
+        ownDir1(dir);
       } catch {
         delete history[name]; // not made: the recorder keeps to the shared folder
       }
@@ -8091,7 +8148,8 @@ export class Daemon {
       out: (m) => this.out(m),
       events: this.events,
       handlers: () => this.handlers(info.id),
-      spec: () => this.runSpec(info, holder.e!.spec!),
+      spec: (look) => this.runSpec(info, holder.e!.spec!, look),
+      prepare: () => this.prepareRun(info.id, holder.e!.spec!),
       // w6287: an adopted host's agent keeps the sharedLock environment it started on; restaged between turns when on.
       lockEnv: () => this.lockEnvFor(holder.e?.spec?.sandbox),
       restageMode: () => restageModeOf(this.cfg.hostRestage),
