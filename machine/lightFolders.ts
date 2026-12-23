@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { removeTree, run } from '../server/proc.ts';
+import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { RETIRED_HELD } from '../server/lightCap.ts';
 import { ATTACHMENT_ID, INBOX_DIR } from '../shared/attachments.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
@@ -112,8 +113,20 @@ export const isNetworkRemote = (url: string): boolean =>
 /** A remote's address with no user or token in it: it is sent to the portal and shown to a worker. */
 export const bareRemote = (url: string): string => url.replace(/^([a-z]+:\/\/).*@/i, '$1').replace(/[?#].*$/, '');
 
+/** Refs that are a remote's copy, or that another check reads (the stash). Every other ref counts as work: a backup, a note, a tag. */
+const NOT_OWN = ['refs/remotes/', 'refs/prefetch/', 'refs/stash'];
+/** A clone brings tags whose commits are on no branch, so only the check that asks the remotes for every ref reads them. */
+const NOT_PUSHED = [...NOT_OWN, 'refs/tags/'];
+
+/** What `repo`'s own refs point at, those under `skip` left out, or undefined when they could not be read. */
+async function ownRefs(repo: string, git: GitRun, skip = NOT_OWN): Promise<string[] | undefined> {
+  const r = await git(repo, ['for-each-ref', '--format=%(objectname) %(refname)']);
+  if (r.code !== 0) return undefined;
+  return lines(r.stdout).map((l) => l.split(' ')).filter(([, ref]) => !skip.some((p) => ref?.startsWith(p))).map(([sha]) => sha!);
+}
+
 /**
- * How many of `repo`'s commits its remotes lack (-1: could not be read), on a branch or a detached HEAD. When its
+ * How many of `repo`'s commits its remotes lack (-1: could not be read), on any ref of its own but a tag, or a detached HEAD. When its
  * remote-tracking refs say some are missing, the remotes are asked before that is believed (w10659: five folders of
  * lothdesktop were kept on 2026-12-23 for commits "on no remote branch"): a tip the remote lists itself is there with all its
  * commits, and GitHub keeps listing a pull request's (`refs/pull/N/head`) after the merge deleted its branch. Only an exact
@@ -123,7 +136,9 @@ async function unpushedCommits(repo: string, git: GitRun): Promise<number> {
   const head = await git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD']);
   // Exit 1 is a HEAD with no commit yet; any other failure (a timeout) says nothing.
   if (head.code !== 0 && head.code !== 1) return -1;
-  const mine = ['--branches', ...(head.code === 0 ? ['HEAD'] : [])];
+  const own = await ownRefs(repo, git, NOT_PUSHED);
+  if (!own) return -1;
+  const mine = [...NOT_PUSHED.map((p) => `--exclude=${p}*`), '--all', ...(head.code === 0 ? ['HEAD'] : [])];
   const count = async (onRemote: string[]) => {
     const r = await git(repo, ['log', ...mine, '--not', '--remotes', ...onRemote, '--oneline']);
     return r.code === 0 ? lines(r.stdout).length : -1;
@@ -139,9 +154,7 @@ async function unpushedCommits(repo: string, git: GitRun): Promise<number> {
     const refs = await git(repo, ['ls-remote', name]);
     if (refs.code === 0) for (const l of lines(refs.stdout)) listed.add(l.split(/\s/)[0]!);
   }
-  const tips = await git(repo, ['for-each-ref', '--format=%(objectname)', 'refs/heads']);
-  if (tips.code !== 0) return first;
-  return count([...new Set([...lines(tips.stdout), head.stdout.trim()])].filter((sha) => /^[0-9a-f]{40,64}$/.test(sha) && listed.has(sha)));
+  return count([...new Set([...own, head.stdout.trim()])].filter((sha) => /^[0-9a-f]{40,64}$/.test(sha) && listed.has(sha)));
 }
 
 /**
@@ -173,13 +186,20 @@ export async function unsavedWork(dir: string, git: GitRun = realGit): Promise<s
   return found;
 }
 
-/** Folders a build, an install or the system makes again whatever is in them: a retired folder may lose them. */
-const REBUILT = new Set(['node_modules', 'target', '.cargo', '.rustup', 'Library', '.venv', 'venv', '__pycache__', '.pytest_cache', '.cache', '.vite', '.turbo', 'test-results', 'playwright-report', '.DS_Store', 'Thumbs.db', 'desktop.ini']);
-/** Names that mean build output only where git ignores the whole folder; a note or a secret in one still keeps it. */
-const OUTPUT = new Set(['dist', 'build', 'obj', 'Temp', 'coverage']);
+/** Names an install or the system makes again wherever they are: a retired folder may lose them. */
+const REBUILT = new Set(['node_modules', '.cargo', '.rustup', '.venv', 'venv', '__pycache__', '.pytest_cache', '.DS_Store', 'Thumbs.db', 'desktop.ini']);
+/** Build caches where git ignores them. What a worker saved goes at their top (target/bench.csv): a data file there keeps the folder. */
+const CACHES = new Set(['target', 'Library', '.cache', '.vite', '.turbo', 'test-results', 'playwright-report']);
+/** Build output where git ignores the whole folder; a note, a secret or a data file in one still keeps it. */
+const OUTPUT = new Set(['dist', 'build', 'Temp']);
+/** Output whose own files are data files, so only a note or a secret in one keeps it. */
+const DATA_OUTPUT = new Set(['obj', 'coverage']);
+/** What cargo and other tools put in a cache of theirs (https://bford.info/cachedir/), so a cache outside a repository is known. */
+const CACHE_TAG = 'CACHEDIR.TAG';
 /** Cargo's own clones of dependencies, never a worker's. */
 const TOOL_HOMES = new Set(['.cargo', '.rustup']);
 const handMade = (name: string): boolean => /^\.env|\.(md|patch|diff|pem|key)$/i.test(name);
+const dataFile = (name: string): boolean => handMade(name) || (!name.startsWith('.') && /\.(json|jsonl|csv|tsv|txt|log|zip|gz|7z|db|sqlite|sav|save)$/i.test(name));
 /** What `prepareInbox` writes: an attachment's copy (fetched again by its id) and the folder's .gitignore. */
 const inboxCopy = (name: string): boolean => name === '.gitignore' || (name[16] === '-' && ATTACHMENT_ID.test(name.slice(0, 16)));
 
@@ -213,7 +233,7 @@ export async function looseFiles(dir: string, repos: string[], max = 5): Promise
       if (f.loose.length >= max || f.hidden.length >= max) return;
       const p = path.join(d, n.name);
       if (n.name === '.git' || TOOL_HOMES.has(n.name)) continue;
-      const known = covered || isRepo || REBUILT.has(n.name) || (d === path.join(dir, INBOX_DIR) && inboxCopy(n.name));
+      const known = covered || isRepo || has(CACHE_TAG) || REBUILT.has(n.name) || (d === path.join(dir, INBOX_DIR) && inboxCopy(n.name));
       if (n.isDirectory()) await walk(p, known);
       else if (!known) add(f.loose, p);
     }
@@ -228,13 +248,26 @@ async function ignoredKept(repo: string, status: string): Promise<string[]> {
   for (const f of status.split('\0').filter((l) => l.startsWith('!! ')).map((l) => l.slice(3))) {
     const parts = f.split('/').filter(Boolean);
     if (parts.some((n) => REBUILT.has(n)) || /\.(tsbuildinfo|pyc)$/.test(f)) continue;
-    if (!f.endsWith('/') || !parts.some((n) => OUTPUT.has(n))) {
+    const cache = parts.findIndex((n) => CACHES.has(n));
+    if (cache >= 0) {
+      if (!f.endsWith('/')) {
+        if (cache === parts.length - 2 && dataFile(parts.at(-1)!)) kept.push(f);
+      } else if (cache === parts.length - 1) {
+        const top = await fs.promises.readdir(path.join(repo, f), { withFileTypes: true }).catch(() => undefined);
+        if (!top) kept.push(`${f} (unreadable)`);
+        else kept.push(...top.filter((n) => !n.isDirectory() && dataFile(n.name)).map((n) => `${f}${n.name}`));
+      }
+      continue;
+    }
+    const output = parts.some((n) => OUTPUT.has(n));
+    if (!f.endsWith('/') || !(output || parts.some((n) => DATA_OUTPUT.has(n)))) {
       kept.push(f);
       continue;
     }
+    const made = output ? dataFile : handMade;
     const inside = await fs.promises.readdir(path.join(repo, f), { recursive: true }).catch(() => undefined);
     if (!inside) kept.push(`${f} (unreadable)`);
-    else kept.push(...inside.filter((n) => handMade(path.basename(n)) && !n.split(/[\\/]/).some((x) => REBUILT.has(x))).map((n) => `${f}${n}`));
+    else kept.push(...inside.filter((n) => made(path.basename(n)) && !n.split(/[\\/]/).some((x) => REBUILT.has(x))).map((n) => `${f}${n}`));
   }
   return kept;
 }
@@ -248,15 +281,15 @@ const SHAS_AT_ONCE = 300;
 /**
  * Why `repo`'s commits are not all on its network remotes as those are NOW, or undefined when they are. A remote-tracking ref
  * is not believed by itself (a branch deleted unmerged leaves one behind): a commit counts as pushed when a tip that a remote
- * lists now holds it, or the remote's default branch as last fetched. Local tags count as work, as branches do.
+ * lists now holds it, or the remote's default branch as last fetched. Every ref of its own counts as work, as branches do.
  */
 async function notOnRemotesNow(repo: string, git: GitRun): Promise<string | undefined> {
   const unread = 'its commits could not be compared with its remotes';
   const head = await git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD']);
   const remotes = await git(repo, ['remote']);
-  const local = await git(repo, ['for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags']);
+  const local = await ownRefs(repo, git);
   const tracked = await git(repo, ['for-each-ref', '--format=%(objectname)', 'refs/remotes']);
-  if ((head.code !== 0 && head.code !== 1) || remotes.code !== 0 || local.code !== 0 || tracked.code !== 0) return unread;
+  if ((head.code !== 0 && head.code !== 1) || remotes.code !== 0 || !local || tracked.code !== 0) return unread;
   const listed = new Set<string>();
   const pushed = new Set<string>();
   for (const name of lines(remotes.stdout)) {
@@ -274,10 +307,10 @@ async function notOnRemotesNow(repo: string, git: GitRun): Promise<string | unde
       if (at.code === 0) pushed.add(at.stdout.trim());
     }
   }
-  const mine = [...new Set([...lines(local.stdout), ...(head.code === 0 ? [head.stdout.trim()] : [])])].filter((sha) => !listed.has(sha));
+  const mine = [...new Set([...local, ...(head.code === 0 ? [head.stdout.trim()] : [])])].filter((sha) => !listed.has(sha));
   if (!mine.length) return undefined;
-  if (mine.length > SHAS_AT_ONCE) return `${mine.length} branches and tags its remotes do not list`;
-  for (const sha of [...lines(local.stdout), ...lines(tracked.stdout)]) if (listed.has(sha) && pushed.size < SHAS_AT_ONCE) pushed.add(sha);
+  if (mine.length > SHAS_AT_ONCE) return `${mine.length} branches, tags and other refs its remotes do not list`;
+  for (const sha of [...local, ...lines(tracked.stdout)]) if (listed.has(sha) && pushed.size < SHAS_AT_ONCE) pushed.add(sha);
   const r = await git(repo, ['rev-list', '--count', ...mine, ...(pushed.size ? ['--not', ...pushed] : [])]);
   if (r.code !== 0 || !/^\d+$/.test(r.stdout.trim())) return unread;
   const n = Number(r.stdout.trim());
@@ -343,12 +376,35 @@ export async function reposHeld(dir: string, git: GitRun = realGit): Promise<str
 /** What `remove` renames a folder to before it deletes anything in it. */
 const TRASH = /^\.trash-agent\d{1,3}-\d+$/;
 
+interface LightOptions {
+  root: () => string | undefined;
+  git?: GitRun;
+  /** Every process's executable and working folder (procPlaces); undefined when they could not be read. */
+  places?: () => Promise<ProcPlace[] | undefined>;
+  onChange?: () => void;
+}
+
+/** The processes that run from `dir` or have it, or a folder in it, as their working folder. */
+export function processesIn(dir: string, places: ProcPlace[], platform: NodeJS.Platform = process.platform): number[] {
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  const key = (s: string) => (platform === 'linux' ? p.normalize(s) : p.normalize(s).toLowerCase());
+  const roots = [dir];
+  try {
+    roots.push(fs.realpathSync(dir));
+  } catch {
+    /* a folder that is gone has no other name */
+  }
+  const inside = (at: string | undefined) => !!at && roots.some((r) => key(at) === key(r) || key(at).startsWith(key(r) + p.sep));
+  return places.filter((x) => inside(x.cwd) || inside(x.exe)).map((x) => x.pid);
+}
+
 export class LightFolders {
-  private readonly deleting = new Set<string>();
+  /** Folders being deleted, as last listed. Each keeps its id until the delete is over: a new folder never gets it before. */
+  private readonly deleting = new Map<string, DaemonSandbox>();
 
-  private readonly o: { root: () => string | undefined; git?: GitRun; onChange?: () => void };
+  private readonly o: LightOptions;
 
-  constructor(o: { root: () => string | undefined; git?: GitRun; onChange?: () => void }) {
+  constructor(o: LightOptions) {
     this.o = o;
   }
 
@@ -367,14 +423,14 @@ export class LightFolders {
   list(): DaemonSandbox[] {
     const d = this.dir();
     if (!d) return [];
-    let names: fs.Dirent[];
+    let names: fs.Dirent[] = [];
     try {
       names = fs.readdirSync(d, { withFileTypes: true });
     } catch {
-      return [];
+      /* no light folder was made yet */
     }
     return names
-      .filter((n) => n.isDirectory() && isLightId(n.name))
+      .filter((n) => n.isDirectory() && isLightId(n.name) && !this.deleting.has(n.name))
       .map((n) => {
         const p = path.join(d, n.name);
         let createdAt = new Date(0).toISOString();
@@ -384,9 +440,9 @@ export class LightFolders {
         } catch {
           /* listed a moment ago */
         }
-        const deleting = this.deleting.has(n.name);
-        return { id: n.name, kind: 'light' as const, branch: '', base: '', path: p, createdAt, status: deleting ? ('deleting' as const) : ('ready' as const), unity: { state: 'stopped' as const } };
+        return { id: n.name, kind: 'light' as const, branch: '', base: '', path: p, createdAt, status: 'ready' as const, unity: { state: 'stopped' as const } } as DaemonSandbox;
       })
+      .concat([...this.deleting.values()])
       .sort((a, b) => Number(a.id.slice(5)) - Number(b.id.slice(5)));
   }
 
@@ -398,6 +454,7 @@ export class LightFolders {
   create(id: string): string {
     const p = this.pathOf(id);
     if (!p) throw new Error(this.dir() ? `"${id}" is not a light folder id (agent1, agent2, ...)` : 'this machine has no sandbox_root, so no light folders');
+    if (this.deleting.has(id)) throw new Error(`light folder ${id} is still being deleted; nothing was made`);
     const had = fs.existsSync(p);
     fs.mkdirSync(p, { recursive: true });
     this.o.onChange?.();
@@ -408,7 +465,8 @@ export class LightFolders {
    * Delete a light folder, unless a repository in it holds work its remote lacks (then nothing is deleted and the refusal
    * says what): `force` deletes anyway, for a person's word only. `retire` (w10659): its worker still has open work and will
    * clone again in another folder, so `onlyHere` refuses too, and the answer names what it held. `busy` is asked again after
-   * the checks, which take seconds: an agent started meanwhile keeps the folder. Then the folder is renamed before anything in it
+   * the checks, which take seconds: an agent started meanwhile keeps the folder, and so does any other program that runs in it
+   * (a dev server, a build an agent left). Then the folder is renamed before anything in it
    * is deleted: a daemon that ends half-way leaves a trash folder (`emptyTrash`), never half a folder a worker resumes in, and
    * Windows refuses the rename while a program has the folder open.
    */
@@ -421,10 +479,16 @@ export class LightFolders {
     const only = o.retire ? await onlyHere(p, this.o.git) : [];
     if (only.length) throw new Error(`delete refused: light folder ${id} holds what a new clone would lack (${only.join('; ')}); nothing was deleted`);
     const held = o.retire ? await reposHeld(p, this.o.git) : [];
+    const places = o.force ? [] : await (this.o.places ?? procPlaces)().catch(() => undefined);
+    if (!places && o.retire) throw new Error(`delete refused: the programs running in light folder ${id} could not be read; nothing was deleted`);
+    const pids = processesIn(p, places ?? []);
+    if (pids.length) throw new Error(`delete refused: ${pids.length} program(s) run in light folder ${id} now (pid ${pids.slice(0, 5).join(', ')}); nothing was deleted`);
     if (this.deleting.has(id)) return `light folder ${id} is being deleted already`;
     const live = o.busy?.() ?? 0;
     if (live) throw new Error(`delete refused: ${live} agent(s) run in light folder ${id} now; nothing was deleted`);
-    this.deleting.add(id);
+    const as = this.list().find((s) => s.id === id);
+    if (!as) return `no light folder ${id}; nothing to delete`;
+    this.deleting.set(id, { ...as, status: 'deleting' });
     this.o.onChange?.();
     try {
       const trash = path.join(path.dirname(p), `.trash-${id}-${Date.now()}`);

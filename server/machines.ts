@@ -4365,7 +4365,7 @@ export class MachineManager {
     const sb = this.requireSandbox(m.id, id);
     if (sb.kind !== 'light') throw new Error(`${m.id}/${id} is a game sandbox, not a light folder: delete_sandbox deletes game sandboxes`);
     const text = await this.sandboxCall(m.id, { op: 'delete', sandbox: sb.id, force, ...(retire ? { retire: true } : {}) }, 10 * 60_000);
-    m.sandboxes = (m.sandboxes ?? []).filter((s) => s.id !== sb.id);
+    m.sandboxes = (m.sandboxes ?? []).filter((s) => s.id !== sb.id || s.createdAt !== sb.createdAt);
     this.store.putMachine(m);
     return text;
   }

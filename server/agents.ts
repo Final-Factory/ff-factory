@@ -13710,5 +13710,5 @@ export function quietChatRule(n: string): string {
 /** w10659: what the next worker of a request is told of a light folder retired while its worker waited. */
 export function retiredText(r: NonNullable<SessionInfo['placeReleased']>): string {
   if (r.retired === 'asked') return `its light agent folder ${r.sandbox} was being checked for a clean-up while it waited: it is deleted only when all its work is on its remotes, else it is still there`;
-  return r.held ? `its light agent folder ${r.sandbox} was deleted to free disk space while it waited; it held, all of it on its remotes: ${r.held}` : `its light agent folder ${r.sandbox} was deleted to free disk space while it waited`;
+  return r.held ? `its light agent folder ${r.sandbox} is gone (${r.why}); it held, all of it on its remotes: ${r.held}` : `its light agent folder ${r.sandbox} is gone (${r.why})`;
 }

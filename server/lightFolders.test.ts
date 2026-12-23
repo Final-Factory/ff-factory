@@ -8,14 +8,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RETIRED_HELD, lightCapConfigError, lightCapOf, type LightCapMode } from './lightCap.ts';
-import { LIGHT_DIR, LightFolders, bareRemote, isLightId, isNetworkRemote, lightName, looseFiles, onlyHere, reposIn, scanRepos, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
+import { LIGHT_DIR, LightFolders, bareRemote, isLightId, isNetworkRemote, lightName, looseFiles, onlyHere, processesIn, reposIn, scanRepos, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { capacityLines, hasRoomFor, type Computer } from './placement.ts';
-import { LIGHT_GRACE_MS, PlaceAgain, movedNote } from './placeAgain.ts';
+import { LIGHT_GRACE_MS, PlaceAgain, leftLightFolder, movedNote } from './placeAgain.ts';
 import type { Machine, MachineSandbox, SessionInfo } from '../shared/types.ts';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { run } from './proc.ts';
 import { Store } from './store.ts';
 import { SessionManager } from './sessions.ts';
@@ -551,7 +552,7 @@ test('w10659: above the limit the longest waiting worker\'s folder is retired; i
   await settle();
   assert.equal(b.placeReleased, undefined);
   const note = movedNote({ id: 'pc' }, b.movedFrom!, { id: b.machineSandbox!, path: '/sb/agent-work/new' });
-  assert.match(note, /pc\/agent2 .* was deleted to free disk space/);
+  assert.match(note, /pc\/agent2 .* is gone: pc had 3 light agent folders/);
   assert.match(note, /https:\/\/github\.com\/o\/ffu, branch w1-x at abc/);
   assert.equal(a.placeReleased, undefined);
   assert.equal(c.placeReleased, undefined);
@@ -687,27 +688,32 @@ test('w10659: with real git: a tip only the remote lists (a merged pull request)
 test('w10659: a folder that went while nobody answered is never resumed in; one just asked about, or on a computer that lists none, waits', async () => {
   const asked = (min: number) => ({ placeReleased: { at: iso(NOW - min * MIN), sandbox: 'agent1', branch: '', why: 'x', retired: 'asked' as const } });
   const other = light('agent2', { createdAt: iso(NOW - 600 * MIN) });
-  const off = { lightCap: () => ({ mode: 'off' as const, cap: 1 }) };
+  const on = { lightCap: () => ({ mode: 'on' as const, cap: 9 }) };
   const gone = waiting('a', 'agent1', 300, asked(1));
-  kit([gone], [other], off).p.tick();
+  kit([gone], [other], on).p.tick();
   assert.equal(gone.placeReleased?.retired, 'gone');
   const reused = waiting('b', 'agent1', 300, asked(5));
-  kit([reused], [light('agent1', { createdAt: iso(NOW - MIN) })], off).p.tick();
+  kit([reused], [light('agent1', { createdAt: iso(NOW - MIN) })], on).p.tick();
   assert.equal(reused.placeReleased?.retired, 'gone', 'the id is another worker\'s folder now');
   const unread = waiting('c', 'agent1', 300, asked(1));
-  kit([unread], [], off).p.tick();
+  kit([unread], [], on).p.tick();
   assert.equal(unread.placeReleased?.retired, 'asked');
   // Nothing recorded at all: the save was lost, or a person deleted the folder.
   const lost = waiting('d', 'agent1', 300);
-  const k = kit([lost], [other], off);
+  const k = kit([lost], [other], on);
   k.p.tick();
   assert.equal(lost.placeReleased?.retired, 'gone');
   assert.match(k.p.answer(lost) ?? '', /new light agent folder/);
   await settle();
   assert.match(movedNote({ id: 'pc' }, lost.movedFrom!, { id: 'agent3', path: '/n' }), /was not recorded: clone what you need/);
   for (const [s, sbs] of [[waiting('e', 'agent1', 300), []], [waiting('f', 'agent1', 5), [other]], [waiting('g', 'agent1', 300, { status: 'idle' }), [other]]] as const) {
-    kit([s], [...sbs], off).p.tick();
+    kit([s], [...sbs], on).p.tick();
     assert.equal(s.placeReleased, undefined, s.id);
+  }
+  for (const lightCap of [() => undefined, () => ({ mode: 'off' as const, cap: 9 })]) {
+    const s = waiting('h', 'agent1', 300);
+    kit([s], [other], { lightCap }).p.tick();
+    assert.equal(s.placeReleased, undefined, 'limit off, or a daemon that cannot retire: nothing changes');
   }
 });
 
@@ -739,7 +745,7 @@ function cloned(t: { after: (f: () => void) => void }) {
   fs.mkdirSync(dir, { recursive: true });
   execFileSync('git', ['clone', '-q', bare, repo], { stdio: 'ignore' });
   sh(repo, 'checkout', '-q', '-b', 'main');
-  fs.writeFileSync(path.join(repo, '.gitignore'), 'build/\nnode_modules/\nscratch/\n');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'build/\nnode_modules/\nscratch/\ntarget/\ncoverage/\n');
   fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n');
   sh(repo, 'add', '.');
   sh(repo, 'commit', '-q', '-m', 'one');
@@ -767,6 +773,12 @@ const LOSSES: [string, RegExp, (c: ReturnType<typeof cloned>) => void][] = [
   ['a rebase that stopped', /unfinished git operation \(rebase-merge/, ({ repo }) => fs.mkdirSync(path.join(repo, '.git', 'rebase-merge'))],
   ['a commit only a local tag holds', /1 commit\(s\) its remotes do not have now/, ({ repo, sh }) => (sh(repo, 'checkout', '-q', '--detach'), sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'tag', 'keep'), sh(repo, 'checkout', '-q', 'main'))],
   ['a pushed branch the remote dropped unmerged', /1 commit\(s\) its remotes do not have now/, ({ repo, bare, sh }) => (sh(repo, 'checkout', '-q', '-b', 'w2'), sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'push', '-q', 'origin', 'w2'), sh(bare, 'branch', '-D', 'w2'))],
+  ['a commit only a backup ref holds', /1 commit\(s\) on no remote branch/, ({ repo, sh }) => (sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'update-ref', 'refs/backup/x', 'HEAD'), sh(repo, 'reset', '-q', '--hard', 'HEAD~1'))],
+  ['a git note', /1 commit\(s\) on no remote branch/, ({ repo, sh }) => void sh(repo, 'notes', 'add', '-m', 'x')],
+  ['a benchmark at the top of target', /nothing builds again: target\/bench\.csv/, ({ write }) => (write('r/target/debug/x.json'), write('r/target/bench.csv'))],
+  ['data in an ignored build folder', /nothing builds again: build\/out\/run\.jsonl/, ({ write }) => write('r/build/out/run.jsonl')],
+  ['findings in a Library outside a repository', /outside any repository: Library/, ({ write }) => write('Library/findings.md')],
+  ['data in a .cache outside a repository', /outside any repository: \.cache/, ({ write }) => write('.cache/data.csv')],
 ];
 for (const [what, why, make] of LOSSES) {
   test(`w10659: with real git: a folder with ${what} is not retired, and is whole after`, async (t) => {
@@ -782,6 +794,11 @@ for (const [what, why, make] of LOSSES) {
 test('w10659: with real git: build output, a merged branch behind main and a sparse checkout do not keep a folder', async (t) => {
   const c = cloned(t);
   c.write('r/build/x.o');
+  c.write('r/target/.rustc_info.json');
+  c.write('r/target/debug/x.json');
+  c.write('r/coverage/lcov.json');
+  c.write('target-ffu/CACHEDIR.TAG');
+  c.write('target-ffu/debug/x.json');
   c.write('r/node_modules/p/README.md');
   c.write('Inbox/.gitignore', '*');
   c.sh(c.repo, 'branch', 'old');
@@ -816,4 +833,75 @@ test('w10659: a delete cut short leaves no folder under its name, and the next d
   assert.deepEqual(lf.list().map((s) => s.id), ['agent2']);
   assert.deepEqual(await lf.emptyTrash(), [path.join(at, '.trash-agent1-123')]);
   assert.deepEqual(fs.readdirSync(at), ['agent2']);
+});
+
+test('w10659: a folder being deleted keeps its id: it is listed as deleting, and no new folder gets it before it is gone', async (t) => {
+  const c = cloned(t);
+  let during: unknown;
+  let second = '';
+  const lf: LightFolders = new LightFolders({
+    root: () => c.root,
+    git: c.git,
+    places: async () => [],
+    onChange: () => {
+      if (during) return;
+      during = lf.list().map((s) => [s.id, s.status]);
+      try {
+        lf.create('agent1');
+      } catch (e) {
+        second = (e as Error).message;
+      }
+    },
+  });
+  await lf.remove('agent1', { retire: true });
+  assert.deepEqual(during, [['agent1', 'deleting']]);
+  assert.match(second, /still being deleted/);
+  assert.deepEqual(lf.list(), []);
+  assert.match(lf.create('agent1'), /^Made/);
+});
+
+test('w10659: a folder a program runs in is never deleted; unread, only a retire refuses', async (t) => {
+  const c = cloned(t);
+  const at = (places: () => Promise<{ pid: number; cwd?: string; exe?: string }[] | undefined>) => new LightFolders({ root: () => c.root, git: c.git, places });
+  for (const p of [{ pid: 7, cwd: c.repo }, { pid: 7, cwd: c.dir }, { pid: 7, exe: path.join(c.dir, 'bin', 'x') }]) {
+    await assert.rejects(at(async () => [p]).remove('agent1', { retire: true }), /^Error: delete refused: 1 program\(s\) run in light folder agent1 now \(pid 7\)/);
+    await assert.rejects(at(async () => [p]).remove('agent1'), /delete refused: 1 program/);
+  }
+  await assert.rejects(at(async () => undefined).remove('agent1', { retire: true }), /delete refused: the programs running/);
+  assert.ok(fs.existsSync(c.repo));
+  assert.match(await at(async () => [{ pid: 8, cwd: `${c.dir}0` }, { pid: 9 }]).remove('agent1', { retire: true }), /^Deleted/, 'agent10 is another folder');
+});
+
+test('w10659: a real process whose working folder is in it keeps a light folder', { skip: process.platform === 'win32' }, async (t) => {
+  const c = cloned(t);
+  const child = spawn('sleep', ['60'], { cwd: c.repo, stdio: 'ignore' });
+  t.after(() => child.kill());
+  await once(child, 'spawn');
+  await assert.rejects(new LightFolders({ root: () => c.root, git: c.git }).remove('agent1', { retire: true }), new RegExp(`delete refused: 1 program\\(s\\) .*pid ${child.pid}`));
+});
+
+test('w10659: where a program runs is compared as each OS names folders', () => {
+  const at = (cwd: string) => [{ pid: 1, cwd }];
+  assert.deepEqual(processesIn('D:\\w\\agent1', at('d:/W/Agent1/r'), 'win32'), [1]);
+  assert.deepEqual(processesIn('/w/agent1', at('/W/Agent1/r'), 'darwin'), [1]);
+  assert.deepEqual(processesIn('/w/agent1', at('/W/Agent1/r'), 'linux'), []);
+  assert.deepEqual(processesIn('/w/agent1', at('/w/agent12'), 'linux'), []);
+});
+
+test('w10659: a worker with no check-in goes first, then the one whose check-in is farthest off', () => {
+  const sent: string[] = [];
+  const wake = (min: number) => ({ wakeAt: iso(NOW + min * MIN) });
+  const all = [waiting('a', 'agent1', 900, wake(5)), waiting('b', 'agent2', 800, wake(500)), waiting('c', 'agent3', 300), waiting('d', 'agent4', 400)];
+  const k = kit(all, all.map((s) => light(s.machineSandbox!, { sessionIds: [s.id] })), { lightCap: () => ({ mode: 'on', cap: 1 }), dropLight: async (_m, id) => assert.fail(id), retireLight: async (_m, id) => (sent.push(id), `Deleted light folder ${id}`) });
+  k.p.tick();
+  assert.deepEqual(sent, ['agent4', 'agent3']);
+});
+
+test('w10659: a worker released before a folder was made holds nothing in it, whatever it has ahead', () => {
+  const sb = light('agent1', { createdAt: iso(NOW - 60 * MIN) });
+  const before = { placeReleased: { at: iso(NOW - 120 * MIN), sandbox: 'agent1', branch: '', why: 'x' }, wakeAt: iso(NOW + MIN) };
+  const s = waiting('a', 'agent1', 300, before);
+  assert.equal(leftLightFolder(s, false, NOW, sb), true);
+  assert.equal(leftLightFolder(s, false, NOW), false);
+  assert.equal(leftLightFolder(s, true, NOW, sb), false, 'live');
 });
