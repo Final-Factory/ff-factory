@@ -1998,6 +1998,16 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
     every PR in the tier overlaps, the oldest is still admitted so no runner sits idle.
   - *Instant-off switch:* config key `ciQueueConflicts` (owner-only, read live): `"on"` (default) enables both,
     `"early"` enables early conflict detection only, `"off"` disables both immediately without restart.
+- **Once-green first (w10758):**
+  - *Order:* a held-back PR whose own content passed its gate before, with only GitHub's merges of the trunk since, goes ahead
+    of first gates of its priority (it passes about 9 times in 10 and in less time). Every 4th place stays the oldest's. The
+    queue reads this from GitHub (`onceGreen` in `server/repoCi.ts`), so a wait that was cleared and set again keeps it.
+    It changes the order only: the run on today's trunk is still made.
+  - *A place for those held back:* while frantic runs, trunk fixes or queued rechecks have the places, one clock runs over all
+    of them (`aloneSince`). After 45 min with a frantic run or trunk fix waiting, 30 min with rechecks alone, one held-back PR
+    is admitted at a time; queued rechecks no longer use that place up. (On 2026-12-24 nothing held back was admitted from
+    11:03Z to past 13:00Z: each clock started again when the other took over, and any queued recheck used the place up.)
+  - *Instant-off switch:* config key `ciOnceGreenFirst` (owner-only, read live): `"on"` (default) or `"off"`, the rules before.
 - **Never held back:** PRs no request waits on (Ben's own pushes, FFBox, Dependabot, a worker that has not blocked on CI
   yet), the trunk's own runs, releases, tags, schedules and dispatches. Their queued jobs are counted against the room.
 - **Holds:** a CI hold of any kind in a repo (an owner's, trunk-red, mass merge) pauses the queue there: it holds back

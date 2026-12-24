@@ -727,6 +727,17 @@ test('app config (w10758): ciQueueScale is "off", "poll-only" or "on", owner-onl
   assert.equal(cfg.ciQueueScale, undefined);
 });
 
+test('app config (w10758): ciOnceGreenFirst is "off" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciOnceGreenFirst'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciOnceGreenFirst'));
+  assert.throws(() => normalizeSetting('ciOnceGreenFirst', 'yes'), /"off"/);
+  setAppConfig(file, cfg, 'ciOnceGreenFirst', 'off');
+  assert.equal(cfg.ciOnceGreenFirst, 'off');
+  setAppConfig(file, cfg, 'ciOnceGreenFirst', null);
+  assert.equal(cfg.ciOnceGreenFirst, undefined);
+});
+
 test('app config (w10758): ciDeathSpiralAlert is "off" or "on", owner-only, live; null puts back the default ("on")', (t) => {
   const { file, cfg } = setup(t);
   assert.ok(SETTABLE_KEYS.includes('ciDeathSpiralAlert'));

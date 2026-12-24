@@ -101,6 +101,14 @@ export function ciQueueScaleMode(v: unknown): CiQueueScaleMode {
   return v === 'off' || v === 'poll-only' || v === 'on' ? v : 'on';
 }
 
+/** w10758: config ciOnceGreenFirst as read. Unset is on; 'off' puts back the order and the starvation limits it replaced. */
+export function ciOnceGreenFirstOn(v: unknown): boolean {
+  return v !== 'off';
+}
+
+/** w10758: held-back pull requests per look whose earlier gates are read (two or three GitHub reads each, kept on the entry). */
+export const ONCE_GREEN_READS_PER_LOOK = 10;
+
 /**
  * w10758: config ciEarlyConflictFront as a front-of-queue limit (0 = uncapped, preserving w10750's full sweep).
  * Unset or 'off' -> 0 (uncapped); 'on' -> EARLY_CONFLICT_FRONT_DEFAULT (5); integer 1..EARLY_CONFLICT_FRONT_MAX -> that limit.
@@ -129,6 +137,8 @@ export interface QueueCand {
   trunkFix?: boolean;
   /** w10234: in-flight pre-merge freshness recheck: never cancelled/re-queued by the queue. */
   recheck?: boolean;
+  /** w10758: its own content passed its gate before (repoCi.ts onceGreen): ahead of first gates of its priority. */
+  onceGreen?: boolean;
   /** A repo-wide hold holds it: neither admitted nor cancelled by the queue. */
   held?: boolean;
   /** w10856: GitHub failed to start it a moment ago (CiQueueEntry.retryAt): it keeps its place, and the places go to the others. */
@@ -165,14 +175,17 @@ const prio = (c: QueueCand) => {
   const i = priorityIndex(c.priority);
   return i < 0 ? priorityIndex('normal') : i;
 };
-const byPriority = (a: QueueCand, b: QueueCand) => prio(b) - prio(a) || a.since - b.since || a.ref.localeCompare(b.ref);
+const byPriority = (a: QueueCand, b: QueueCand) => prio(b) - prio(a) || byOnceGreen(a, b);
 const byAge = (a: QueueCand, b: QueueCand) => a.since - b.since || a.ref.localeCompare(b.ref);
+const byOnceGreen = (a: QueueCand, b: QueueCand) => Number(!!b.onceGreen) - Number(!!a.onceGreen) || byAge(a, b);
+/** Whether the place after `n` admissions is the one in ADMIT_OLDEST_EVERY kept for the oldest. */
+const oldestTurn = (n: number) => n % ADMIT_OLDEST_EVERY === ADMIT_OLDEST_EVERY - 1;
 
 /** w10518: a run nothing lower may race for a runner: a frantic one, or a fix of a broken trunk. */
 export const leads = (c: QueueCand) => !!c.trunkFix || c.priority === 'frantic';
 
 /**
- * The queue's order: trunk-fix PRs first, then admitted/recheck runs, then by priority and age, with every
+ * The queue's order: trunk-fix PRs first, then admitted/recheck runs, then by priority, once-green and age, with every
  * ADMIT_OLDEST_EVERY-th place (counted on from `admittedSoFar`, the repo's admissions ever) given to the oldest waiter
  * left. Held ones are left out.
  */
@@ -184,8 +197,7 @@ export function queueOrder(cands: readonly QueueCand[], admittedSoFar = 0): Queu
   const left = new Set(rest);
   for (let k = 0; left.size; k++) {
     const pool = [...left];
-    const oldestTurn = (admittedSoFar + k) % ADMIT_OLDEST_EVERY === ADMIT_OLDEST_EVERY - 1;
-    const pick = pool.sort(oldestTurn ? byAge : byPriority)[0];
+    const pick = pool.sort(oldestTurn(admittedSoFar + k) ? byAge : byPriority)[0];
     out.push(pick);
     left.delete(pick);
   }
@@ -264,8 +276,14 @@ function pickConflictAwareAdmits(
  * w10518: while a frantic run or a trunk fix waits (`leads`), those alone have the places; the others get only the idle
  * runners left once every queued job, and each of those, has one. `franticFor`: how long that has lasted; past
  * FRANTIC_ALONE_MS the oldest of the others has one place. Admitted and recheck runs are never cancelled, and use up that room.
+ *
+ * w10758: `aloneFor` (set while ciOnceGreenFirst is on) replaces `franticFor` and `recheckFor`: how long the two together have
+ * kept the others out. Past the limit one of the others has one place (beside a frantic run: a once-green one, then the
+ * oldest, with every ADMIT_OLDEST_EVERY-th place the oldest's), and only another admitted run waiting for its runner uses it
+ * up. (Before, any queued recheck used it up, and each clock started again when the other took over: on 2026-12-24 nothing
+ * held back was admitted from 11:03Z to past 13:00Z.)
  */
-export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQueued: number; pending: number; jobs: number; admittedSoFar?: number; paused?: boolean; floor?: number; franticFor?: number; recheckExclusive?: boolean; recheckFor?: number; conflictAware?: boolean; inFlightFiles?: ReadonlySet<string> }): QueuePlan {
+export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQueued: number; pending: number; jobs: number; admittedSoFar?: number; paused?: boolean; floor?: number; franticFor?: number; recheckExclusive?: boolean; recheckFor?: number; aloneFor?: number; conflictAware?: boolean; inFlightFiles?: ReadonlySet<string> }): QueuePlan {
   const full = queueOrder(o.cands, o.admittedSoFar ?? 0);
   if (full.some((c) => c.backoff)) return { ...queuePlan({ ...o, cands: o.cands.filter((c) => !c.backoff) }), order: full };
   const order = full;
@@ -275,14 +293,19 @@ export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQ
   const hasQueuedTrunkFix = order.some((c) => c.trunkFix && c.queued);
   const places = hasQueuedTrunkFix ? Math.max(room, protectedCount) : Math.max(room, o.floor ?? QUEUE_FLOOR, protectedCount);
   const lead = order.filter(leads);
+  const placeTaken = order.some((c) => c.admitted && !c.recheck && !leads(c));
+  /** The places of those held out: the spare runners, or the one place past `limit`. */
+  const placesLeft = (spare: number, limit: number): number => Math.max(0, spare, o.aloneFor! >= limit && !placeTaken ? 1 : 0);
   if (lead.length) {
     const kept = (c: QueueCand) => !!(c.admitted || c.recheck);
     const others = order.filter((c) => !leads(c));
     const overdue = (o.franticFor ?? 0) >= FRANTIC_ALONE_MS;
     const spare = Math.floor((o.idle - o.otherQueued - o.pending) / Math.max(1, o.jobs)) - lead.length;
-    const left = Math.max(0, Math.max(spare, overdue ? 1 : 0) - others.filter(kept).length);
+    const left = o.aloneFor === undefined
+      ? Math.max(0, Math.max(spare, overdue ? 1 : 0) - others.filter(kept).length)
+      : placesLeft(spare - others.filter(kept).length, FRANTIC_ALONE_MS);
     const waiting = others.filter((c) => !kept(c));
-    if (overdue) waiting.sort(byAge);
+    if (o.aloneFor === undefined ? overdue : o.aloneFor >= FRANTIC_ALONE_MS) waiting.sort(o.aloneFor === undefined || oldestTurn(o.admittedSoFar ?? 0) ? byAge : byOnceGreen);
     const start = [...lead.slice(0, places), ...others.filter(kept), ...waiting.slice(0, left)];
     const back = [...lead.slice(hasQueuedTrunkFix ? places : places + 1), ...waiting.slice(left)];
     return { room, order, admit: start.filter((c) => !c.queued && !c.admitted), cancel: back.filter((c) => c.queued && !kept(c) && !c.trunkFix) };
@@ -296,7 +319,7 @@ export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQ
     const others = order.filter((c) => !kept(c));
     const overdue = (o.recheckFor ?? 0) >= RECHECK_ALONE_MS;
     const spare = Math.floor((o.idle - o.otherQueued - o.pending) / Math.max(1, o.jobs)) - order.filter(kept).length;
-    const left = Math.max(0, Math.max(spare, overdue ? 1 : 0));
+    const left = o.aloneFor === undefined ? Math.max(0, Math.max(spare, overdue ? 1 : 0)) : placesLeft(spare, RECHECK_ALONE_MS);
     const start = [...order.filter(kept), ...others.slice(0, left)];
     const back = others.slice(left);
     return { room, order, admit: start.filter((c) => !c.queued && !c.admitted), cancel: back.filter((c) => c.queued && !kept(c) && !c.trunkFix) };
