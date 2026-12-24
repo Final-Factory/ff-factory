@@ -1550,8 +1550,8 @@ export function holdsIndex(items: readonly WorkItem[]): { of: Map<string, WorkIt
   return { of, byId };
 }
 
-/** Every open (or stalled) request's live state, by id. */
-export function workLiveAll(items: readonly WorkItem[], f: Omit<WorkLiveFacts, 'items'>): Map<string, WorkLive> {
+/** Every open (or stalled) request's live state, by id; or only those of `of` (w10866), each as in the whole answer. */
+export function workLiveAll(items: readonly WorkItem[], f: Omit<WorkLiveFacts, 'items'>, of: readonly WorkItem[] = items): Map<string, WorkLive> {
   const facts: WorkLiveFacts = { ...f, items };
   facts.shares = roomShares(items, facts);
   const cache = new Map<string, Holds>();
@@ -1563,7 +1563,7 @@ export function workLiveAll(items: readonly WorkItem[], f: Omit<WorkLiveFacts, '
     return h;
   };
   const out = new Map<string, WorkLive>();
-  for (const w of items) {
+  for (const w of of) {
     const l = workLive(w, facts, holds);
     if (l) out.set(w.id, l);
   }
