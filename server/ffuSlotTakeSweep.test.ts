@@ -149,6 +149,38 @@ test('w8544 review: a partial process view (Windows below Medium, Linux in a Lan
   assert.match(linuxPartialWhy([{ pid: 0, code: 'NOPROC' }]) ?? '', /no \/proc/);
 });
 
+/** What the daemon, outside any fence, was refused on biscuit (2026-12-24): the login session's own five, plus two it could read. */
+const SESSION = [
+  { pid: 6772, code: 'EACCES', ppid: 1, argv: ['/usr/lib/systemd/systemd', '--user', '--deserialize=19'] },
+  { pid: 6795, code: 'EACCES', ppid: 6772, argv: ['(sd-pam)'] },
+  { pid: 7253, code: 'EACCES', ppid: 6772, argv: ['/usr/bin/ssh-agent', '-D'] },
+  { pid: 9750, code: 'EACCES', ppid: 7251, argv: ['/usr/bin/ssh-agent', '-D', '-a', '/run/user/1000/gcr/.ssh'] },
+  { pid: 9752, code: 'EACCES', ppid: 6772, argv: ['/usr/bin/gpg-agent', '--supervised'] },
+  { pid: 7251 },
+  { pid: 50000 },
+];
+
+test('w11118: the login session\'s own processes, which refuse everyone, do not stop the sweep; it deletes', async (t) => {
+  assert.equal(linuxPartialWhy(SESSION), undefined);
+  const w = slotWorld(t);
+  const r = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, ...idle, partialView: () => linuxPartialWhy(SESSION) });
+  assert.equal(r.deleted, true, r.line);
+  assert.ok(!w.has('2222222222222222'), 'the stale unit went');
+});
+
+test('w11118: any other process that refuses the read still keeps the slot, and the line names it', () => {
+  const refused = (argv: string[] | undefined, ppid = 6772) => linuxPartialWhy([...SESSION, { pid: 777, code: 'EACCES', ppid, ...(argv ? { argv } : {}) }]);
+  assert.match(refused(['cargo', 'test']) ?? '', /^1 of this user's processes refuse .*\(pid 777 cargo\)/);
+  assert.match(refused(undefined) ?? '', /^1 of .*\(pid 777\)/, 'one nobody could identify');
+  assert.match(refused(['/usr/bin/bash']) ?? '', /777 bash/);
+  // a program that only has the name: from a folder a worker writes, or no path at all
+  for (const p of ['/home/x/ffw/ffu-sandboxes/slot1/target/debug/ssh-agent', 'ssh-agent', '/usr/local/bin/gpg-agent', '/usr/bin/../../home/x/ssh-agent']) assert.ok(refused([p]), p);
+  assert.ok(refused(['(sd-pam)'], 50000), 'sd-pam is the service manager\'s own child');
+  assert.ok(refused(['/usr/lib/systemd/systemd', '--user'], 50000), 'a second systemd, not started by init');
+  // inside a fence nearly everything refuses, so the view stays partial
+  assert.match(linuxPartialWhy([1, 2, 3, 4].map((n) => ({ pid: 100 + n, code: 'EACCES', ppid: 1, argv: ['/usr/bin/node'] }))) ?? '', /^4 of .*pid 101 node, pid 102 node, pid 103 node, \.\.\./);
+});
+
 test('w8544 review: the line names the last holder and whether the cargo home changed', async (t) => {
   const w = slotWorld(t);
   const r = await takeSweep({ root: w.root, slot: 'slot1', mode: 'warn', now: NOW, ...idle, from: { holder: 'aaaa1111', homeChanged: true } });

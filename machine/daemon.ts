@@ -2853,6 +2853,7 @@ export class Daemon {
         const passOpts: typeof opts = opts.step ? { ...opts, step: (n, d, s) => ((lastDone = d), (lastSoFar = s), opts.step!(n, d, s)) } : opts;
         const resumedDone = opts.resume?.done;
         const skipPrelude = !!resumedDone && Object.keys(resumedDone).length > 0;
+        const before: CleanupRun['removed'] = [];
         if (!skipPrelude) {
           passOpts.step?.('stray temp', {});
           await this.sweepStrayTemp(opts.dryRun);
@@ -2860,9 +2861,9 @@ export class Daemon {
           await this.sweepUnusedSeed(low, opts.dryRun);
           await this.trimSeedLibrary(opts.dryRun);
           passOpts.step?.('stopped workers\' clones', {});
-          await this.sweepPausedClones(low, opts.dryRun);
+          before.push(...(await this.sweepPausedClones(low, opts.dryRun)));
           passOpts.step?.('closed workers\' unpushed clones', {});
-          await this.sweepClosedClones(low, opts.dryRun);
+          before.push(...(await this.sweepClosedClones(low, opts.dryRun)));
           if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
         }
         const guard = this.cleanupGuard();
@@ -2886,6 +2887,7 @@ export class Daemon {
           opts: passOpts,
           guard,
           mode: settings.mode,
+          before,
           failedLeftovers,
           regular: () => planCleanup({ rules, guard, low, critical: opts.critical, ...(floorMode === 'off' ? {} : { staleLock: { mode: 'warn', cmds: async () => (await this.procs()).map((p) => p.cmd), log } }), libraries: { roots: onInstallDrive(HOME, this.cfg.root) ? [HOME] : [], deleteDays: DEFAULT_CLEANUP.libraryDeleteDays }, repoCache, failedLeftovers, log }),
           // Plus the install folder's own leftovers (w899): build caches, the nightly lab, stopped sessions' temp, runaway task output.
@@ -3647,14 +3649,14 @@ export class Daemon {
   private readonly closedCloneSeen: CloneMemo = new Map();
 
   /** w10337: a closed worker's clone kept for unpushed work goes once that work is on rescue branches (machine/closedCloneRescue.ts has the rule). */
-  private async sweepClosedClones(low: boolean, dryRun?: boolean): Promise<void> {
+  private async sweepClosedClones(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
     const root = this.cfg.root;
     const mode = closedCloneMode(this.cfg.closedCloneRescueMode);
-    if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
+    if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
     const token = async () => (await this.machineGhRead()).GH_TOKEN;
     const until = Date.now() + 5 * 60_000;
-    await sweepClosedClones({
+    const done = await sweepClosedClones({
       root,
       tempRoots: this.agentTempRoots(),
       closed: this.closedSessionDirs(),
@@ -3710,7 +3712,8 @@ export class Daemon {
       act: mode === 'on' && !dryRun,
       seen: this.closedCloneSeen,
       until,
-    }).catch((e) => log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`));
+    }).catch((e) => (log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`), []));
+    return mode === 'on' && !dryRun ? done.map((x) => ({ path: x.dir, bytes: x.bytes, rule: 'closed-clone', why: "a closed worker's clone, its work saved on a rescue branch" })) : [];
   }
 
   /** Verdicts on stopped workers' clones, so a pass every few minutes neither judges nor logs again (machine/pausedClones.ts). */
@@ -3722,19 +3725,19 @@ export class Daemon {
   }
 
   /** w10337: the unchanged checked-out files of a stopped worker's clone go, its git folder stays (machine/pausedClones.ts has the rule). */
-  private async sweepPausedClones(low: boolean, dryRun?: boolean): Promise<void> {
+  private async sweepPausedClones(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
     const root = this.cfg.root;
     const mode = pausedClonesMode(this.cfg.pausedClonesMode);
     // A daemon restart in the middle of a worker's start leaves its clones without their files: whatever the mode, they come back.
     if (!dryRun) for (const id of [...this.entries.values()].filter((e) => e.s.live).map((e) => e.s.info.id)) for (const t of this.sessionTemps(id)) await this.restoreClonesOf(id, t).catch(() => 0);
-    if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
+    if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
     const ids = new Map([...this.resumable].flatMap((id) => this.sessionTemps(id).map((t) => [t, id] as const)));
     const still = (dir: string) => {
       const id = ids.get(dir);
       // One due back within the half hour would only get them back again.
       return !!id && this.welcomed && this.resumable.has(id) && !this.sessionLive(id) && (this.wakes.get(id) ?? Infinity) > Date.now() + 30 * 60_000;
     };
-    await sweepPausedClones({
+    const done = await sweepPausedClones({
       root,
       tempRoots: this.agentTempRoots(),
       paused: [...ids.keys()].filter(still),
@@ -3746,7 +3749,8 @@ export class Daemon {
       remove: mode === 'on' && !dryRun,
       seen: this.pausedCloneSeen,
       until: Date.now() + 5 * 60_000,
-    }).catch((e) => log(`clean-up: stopped workers' clones could not be judged: ${(e as Error).message}`));
+    }).catch((e) => (log(`clean-up: stopped workers' clones could not be judged: ${(e as Error).message}`), []));
+    return mode === 'on' && !dryRun ? done.map((x) => ({ path: x.dir, bytes: x.bytes, rule: 'paused-clone-files', why: "the unchanged files of a stopped worker's clone" })) : [];
   }
 
   /** The delete of a seed set aside, which goes on after its pass: 14 to 90 GB must not hold the pass, nor a sandbox's copy. */

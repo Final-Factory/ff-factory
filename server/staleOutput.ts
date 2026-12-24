@@ -376,6 +376,8 @@ export async function cleanupPass(o: {
   mode: StaleOutputSettings['mode'];
   regular: () => Promise<CleanupItem[]>;
   stale: () => Promise<StalePlan>;
+  /** w11118: what the caller's own steps removed before this (the clones of closed and stopped workers), counted in the pass's totals. */
+  before?: CleanupRun['removed'];
   /**
    * The one stale rule that runs on every pass: the cargo target cap (w3471; w3426 meant it for any pass, but it rode the daily stale
    * plan, so an idle target over the cap stayed up to a day). Run when the stale plan is not due and the mode is on.
@@ -441,6 +443,7 @@ export async function cleanupPass(o: {
     r.failed.push(...x.failed);
     r.bytes += x.bytes;
   };
+  if (o.before?.length && !o.opts.dryRun) add({ removed: o.before, failed: [], bytes: o.before.reduce((n, x) => n + x.bytes, 0) });
   const timed = async <T>(name: string, f: () => Promise<T>): Promise<T> => {
     const t = Date.now();
     o.opts.step?.(name, { ...phasesMs }, { removed: prevRemoved + r.removed.length, bytes: prevBytes + r.bytes });
