@@ -24,7 +24,8 @@
 // - Runs FF Factory does not wait on (Ben's own pushes, FFBox, Dependabot, a worker that has not blocked on CI yet), the
 //   trunk's own runs, releases, tags, schedules and dispatches are never held back; their queued jobs are counted.
 // - Fail open: nothing is held back unless FF Factory is up to do it. A push always creates its run, and a held-back wait
-//   whose queue has not looked for QUEUE_STALE_MS wakes its worker as a plain cancel did before.
+//   whose queue's looks have all failed for QUEUE_STALE_MS wakes its worker as a plain cancel did before. A slow look is
+//   not a failed one (w10845): the age of the last look says nothing, for one tick may take longer than any limit on it.
 // - A repo-wide hold (an owner's, a trunk-red hold, a mass merge; w7945, w9701) is this queue's paused state: while one
 //   holds, the queue cancels and admits nothing (the hold does its own cancels and paced give-backs), so no run is
 //   cancelled twice by two mechanisms; the runs re-pushed when it clears enter the queue like any other.
@@ -54,8 +55,12 @@ export const FRANTIC_ALONE_MS = 45 * 60_000;
 export const ADMIT_GRACE_MS = 5 * 60_000;
 /** An admitted entry whose new run never came (a docs-only change runs nothing) is dropped after this. */
 export const ADMIT_DROP_MS = 20 * 60_000;
-/** Fail open: a queue that has not looked this long holds no wait back; its cancels read as plain cancels again. */
-export const QUEUE_STALE_MS = 10 * 60_000;
+/**
+ * Fail open: a queue whose looks failed this long, with none good between, holds no wait back; its cancels read as plain
+ * cancels again. An hour (w10845; it was 10 min), as long as GitHub's rate limit takes to refill: waking every held-back
+ * pull request's worker over a shorter outage costs more than the outage.
+ */
+export const QUEUE_STALE_MS = 60 * 60_000;
 /** How often a repo's queue looks (the blocker watch looks every minute). */
 export const QUEUE_LOOK_MS = 60_000;
 /** w10750: minimum time between early conflict wakes for the same held-back PR (settled by 3-day replay). */
@@ -326,10 +331,38 @@ export function sameSha(a: string, b: string): boolean {
   return !!x && !!y && (x.startsWith(y) || y.startsWith(x));
 }
 
-/** Whether the queue is live for a fail-open check: it looked within QUEUE_STALE_MS, or the portal started that recently. */
-export function queueAlive(s: CiQueueState | undefined, now: number, startedAt: number): boolean {
-  const looked = Date.parse(s?.lookedAt ?? '') || 0;
-  return now - looked < QUEUE_STALE_MS || now - startedAt < QUEUE_STALE_MS;
+/** A repo's looks that failed in a row, with no good one since: when the first and the last of them began (ms). */
+export interface QueueFailing {
+  since: number;
+  last: number;
+}
+
+/**
+ * Whether the queue still answers for what it held back; false (fail open) once its looks failed for QUEUE_STALE_MS.
+ * w10845: this was the age of the last look by the clock. On 2026-12-24, after a restart, one tick looked at 02:27:18Z and
+ * then read about 100 CI waits from GitHub until 02:37:55Z: its own good look was past the 10 minutes by the time the same
+ * tick judged the waits, so all of the queue's cancels read as plain ones and some 60 workers were woken.
+ */
+export function queueAlive(f: QueueFailing | undefined): boolean {
+  return !f || f.last - f.since < QUEUE_STALE_MS;
+}
+
+/** How a held-back wait's text starts, after its pull request (w10845: also how the ledger's last read of a wait is known as one). */
+const HELD_BACK = "held back in FF Factory's CI queue, place ";
+
+/**
+ * w10845: since when a CI wait was held back, by the ledger's last read of it (heldBackText), or undefined when that read
+ * was anything else. The text has the time only; its day is the last one that puts it at or before the wait was set.
+ */
+export function heldSinceOf(text: string | undefined, setAt: string): string | undefined {
+  if (!text?.includes(HELD_BACK)) return undefined;
+  const set = Date.parse(setAt);
+  if (!set) return undefined;
+  const m = /, since (\d\d):(\d\d)Z\)/.exec(text);
+  if (!m) return new Date(set).toISOString();
+  const t = new Date(set);
+  t.setUTCHours(Number(m[1]), Number(m[2]), 0, 0);
+  return new Date(t.getTime() > set ? t.getTime() - 24 * 60 * 60_000 : t.getTime()).toISOString();
 }
 
 /** The text a held-back CI wait reads instead of its cancel. */
@@ -338,7 +371,7 @@ export function heldBackText(ref: string, p: { place: number; of: number; entry:
   if (e.conflict) return `${ref}: held back in FF Factory's CI queue; merging the trunk in conflicted (${e.conflict}): resolve, ff-pr push, and block on CI again`;
   if (e.admittedAt) return `${ref}: admitted from FF Factory's CI queue at ${e.admittedAt.slice(11, 16)}Z (${e.how === 'merged' ? 'the trunk merged in, a fresh run starting' : 'its run re-run'})`;
   const by = e.why === 'queue' ? 'no free runner' : `held by ${e.why}`;
-  return `${ref}: held back in FF Factory's CI queue, place ${p.place} of ${p.of} (${by}, since ${e.since.slice(11, 16)}Z); it starts on today's trunk when admitted: do not re-run it`;
+  return `${ref}: ${HELD_BACK}${p.place} of ${p.of} (${by}, since ${e.since.slice(11, 16)}Z); it starts on today's trunk when admitted: do not re-run it`;
 }
 
 /** One line per repo for ci_hold's listing and the log. */
