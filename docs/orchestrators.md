@@ -789,7 +789,9 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      reason; `roomForWork` (`server/placement.ts`) applies it for the WRONG flag, the capacity ping and `decide_work queue`,
      and `workLive` for list_work and the page. Such a request reads "queued for capacity: no computer that could take it has
      room; m5 has room but cannot take it: m5 is a Mac, which refuses the multiplayer client its MP scenario starts (w665)",
-     the ping lists it under "Queued with no room for them now" with that reason, and `decide_work queue` takes it.
+     the ping lists it under "Queued with no room for them now" with that reason, and `decide_work queue` takes it. With a
+     long queue the ping stays short (w10887; the dispatcher's averaged 14,730 tokens, 40% of what filled its context,
+     measured 2026-12-24): the first 20 fitting requests in full, the rest as ids in the same order, each reason once.
    - **FFU work queues while a drive is low** (w3396, asked by Ben: "Refuse or queue a new cargo worker while its drive
      has under about 30 GB free"). A request whose `repo` is Final-Factory/ffu (`isCargoRepo`) builds Rust, and one clean
      debug test build wrote 14.1 GB of target on BEAST before ffu PR #381 (5.5 GB after; measured, 2026-11-07). Each
@@ -3612,7 +3614,10 @@ compacts every orchestrator of this portal, the dispatcher included, by itself (
   first, and the check runs again after that turn. One that arrives while it compacts (it took 54 s at 525k tokens)
   waits in the send queue and is answered after it. It waits 3 turns after any compaction, and the token trigger waits
   until the context has grown by half the threshold past what the last one left, so a conversation a summary cannot
-  bring under the threshold is not compacted over and over.
+  bring under the threshold is not compacted over and over. While the quiet wait above is in force and the hard threshold
+  is not reached, it waits for the whole threshold of growth (w10887, `growthNeeded`): with 80,000 and 45,000 left, due at
+  125,000, not 85,000. At the hard threshold the token trigger does not wait the 3 turns (one long turn can fill the
+  context again), only for the half threshold of growth.
 - **It always finishes** (w1749, lothsahn: "Can you make sure compaction works even if I close the browser or the
   session is closed?"). It runs on the portal, from the session's own events; no browser takes part, so closing every
   tab changes nothing. A due compaction is saved on the session (`SessionInfo.compactOwed`) until one finishes:
@@ -3638,11 +3643,18 @@ compacts every orchestrator of this portal, the dispatcher included, by itself (
   compaction failed: the session was stopped."), the orchestrator came back stopped, and a stopped orchestrator was never
   started just to compact, so the next attempt waited for a later turn (05:59:09, with the context grown from 84,680 to
   92,409 tokens). That one was 79 s in when the nightly restart stopped the portal at 06:00:28.
-- **What it keeps.** Claude Code's `/compact` with a focus: for a person's orchestrator, every open request with its id,
-  state, worker, sandbox or machine, PRs and what it waits on; unanswered questions both ways; decisions, approvals and
-  holds with who gave them; timers and check-ins; promised reports; every id with what it is (`PERSONAL_FOCUS`). The
-  dispatcher's (`DISPATCHER_FOCUS`) also keeps queued requests, priorities, deploy checks and capacity facts. Its memory
-  folder is not touched, and `list_work` still has the ledger.
+- **What it keeps.** Claude Code's `/compact` with a focus that asks for a summary written new, to a size
+  (`SUMMARY_MAX_CHARS`: 18,000 characters for a person's orchestrator, 23,000 for the dispatcher, about 8,000 and 10,000
+  tokens), of only what is still open or in force and would be lost otherwise. For a person's orchestrator
+  (`PERSONAL_FOCUS`): unanswered questions both ways; decisions, approvals, holds and standing instructions in force, in
+  the person's own words, with who and when; promises; findings not told yet; timers and check-ins; one line per open
+  request it still acts on. The dispatcher's (`DISPATCHER_FOCUS`): the same decisions and holds, every hold or limit on a
+  machine, the prepared briefs of requests not started (what the ledger lacks), placements and deploy checks in flight,
+  promises, timers and capacity facts; other open requests as ids. Both leave out handled messages and what the brief,
+  CLAUDE.md, memory or `list_work` already holds (`LEAN_SUMMARY`). Its memory folder is not touched.
+  Why (w10887, measured 2026-12-24): with no size asked for, each summary carried the one before it forward. A person's
+  orchestrator had summaries of 58,772 to 81,377 characters, 47% of the latest a list of messages long handled; the
+  dispatcher's grew from 19,850 to 60,604 in five hours.
 - **What you see.** One line when it is done, "Compacted: 525,115 → 57,292 tokens (automatically: the context passed
   200,000 tokens), in 54 s"; nothing when it starts, and no push notification (`TurnEndMeta.compaction`; a person's
   `/compact` still notifies). A failure is an error line. The orchestrator's header shows **Context 182k**, and its
