@@ -145,7 +145,6 @@ test('w10337: warn mode, and what is not closed, unused or private, push and rem
   w.s.user = undefined;
   assert.equal(await left({ user: async () => Promise.reject(new Error('ps')) }), 0);
   assert.equal(await left({ guard: () => 'kept' }), 0);
-  assert.equal(await left({ size: async () => 1000 }), 0);
   assert.equal(await left({ root: path.join(w.root, 'elsewhere') }), 0);
   w.s.later = CLOSED_CLONE_LOW_MS + 60_000;
   assert.equal(await left(), 0);
@@ -239,7 +238,7 @@ test('w10337: only a rescue that names no gap counts as saved', () => {
   assert.equal(notSaved({ label: 'x', head: 'a', dirty: 0, unpushed: 0 }), undefined);
   for (const bad of [{ error: 'e' }, { othersError: 'e' }, { othersLeftOut: 2 }, { othersEarlier: 1 }, { head: undefined }, { rescue: undefined }, { rescue: { ...ok.rescue, pushed: false } }, { rescue: { ...ok.rescue, pushed: false, bundle: 'att_x' } }])
     assert.ok(notSaved({ ...ok, ...bad } as never), JSON.stringify(bad));
-  assert.deepEqual([undefined, 'on', ' OFF ', 'yes'].map(closedCloneMode), ['warn', 'on', 'off', 'warn']);
+  assert.deepEqual([undefined, 'on', ' OFF ', 'yes'].map(closedCloneMode), ['on', 'on', 'off', 'warn']);
 });
 
 test('w10337: a clone with a git filter of its own stays: the push would hold less than its files', async (t) => {

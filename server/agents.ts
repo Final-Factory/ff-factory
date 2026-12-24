@@ -10513,7 +10513,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ),
         tool(
           'unity',
-          "Start, stop, restart or inspect the Unity editor of a machine's sandbox (\"<machine>/<name>\", or machine plus sandbox; a machine's main clone takes no agents, w536). action: start | stop | restart | status | log. Restart a hung, crashed or misbehaving editor without asking: stop asks it to quit and kills it (and what it started) after a grace period; force: true kills at once, for a frozen editor. A start short of memory is queued. Each machine's watch answers safe dialogs; restart clears the rest. clear_batch (any sandbox of the machine) ends its orphaned or hung -batchmode builds holding Unity slots (owner gone, or no progress for 30 min after an hour) and removes their stale Temp/UnityLockfile.",
+          "Start, stop, restart or inspect the Unity editor of a machine's sandbox (\"<machine>/<name>\", or machine plus sandbox; a machine's main clone takes no agents, w536). action: start | stop | restart | status | log. Restart a hung, crashed or misbehaving editor without asking: stop asks it to quit and kills it (and what it started) after a grace period; force: true kills at once, for a frozen editor. A start short of memory queues. Each machine's watch answers safe dialogs; restart clears the rest. clear_batch (any sandbox of the machine) ends its orphaned or hung -batchmode builds holding Unity slots (owner gone, or no progress for 30 min after an hour) and removes their stale Temp/UnityLockfile.",
           {
             sandbox: z.string().optional().describe(SANDBOX_ID),
             machine: z.string().optional().describe('A machine id (list_machines): the machine of a bare sandbox name.'),
