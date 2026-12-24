@@ -355,3 +355,91 @@ test('w9009: local Whisper preserves draft and live words on empty final pass, f
   await expect(bar).toBeHidden({ timeout: 15_000 });
   await expect.poll(() => boxText(box)).toBe(`Draft2: final after nospeech ${tag}`);
 });
+
+test('w9009: clicking Done while transcribing and dismissing/Esc/Send during Transcribing never loses words', async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit', 'needs real Web Audio for the recorder (the WebKit run fakes AudioContext)');
+  const { panel, tag } = await voicePage(page, browserName, { engine: 'whisper', dictationAutoStop: false });
+
+  // Hold the final pass so the UI stays in "Transcribing…" until the test releases it.
+  let releaseFinal: (() => void) | undefined;
+  const release = () => {
+    const fn = releaseFinal;
+    releaseFinal = undefined;
+    fn?.();
+  };
+  let finalText = `final ok ${tag}`;
+  const holdFinal = true;
+  await page.route(/\/api\/voice(\/warm)?$/, (r) => r.fulfill({ json: { state: 'ready', model: 'large-v3-turbo', device: 'cuda', tts: { state: 'idle', voice: 'af_heart' } } }));
+  await page.route(/\/api\/voice\/transcribe$/, async (r) => {
+    const body = r.request().postDataJSON() as { audio: string; partial?: boolean };
+    const seconds = (Buffer.from(body.audio, 'base64').length - 44) / 32_000;
+    if (body.partial) {
+      await r.fulfill({ json: { text: `live words ${tag}`, model: 'large-v3-turbo', device: 'cuda', audioSeconds: seconds, seconds: 0.1, totalSeconds: 0.2, engine: 'remote', machine: 'beast' } });
+      return;
+    }
+    if (holdFinal) {
+      await new Promise<void>((res) => {
+        releaseFinal = res;
+      });
+    }
+    await r.fulfill({ json: { text: finalText, model: 'large-v3-turbo', device: 'cuda', audioSeconds: seconds, seconds: 0.1, totalSeconds: 0.2, engine: 'remote', machine: 'beast' } });
+  });
+
+  const box = panel.locator(BOX);
+  const bar = panel.locator('.dictation-bar');
+  await box.click();
+  await box.pressSequentially('Prefix:');
+
+  // 1. Click Done, then click "Keep text" while Transcribing… is in flight -> keeps draft + live words!
+  await panel.getByRole('button', { name: 'Dictate' }).click();
+  await expect.poll(() => boxText(box), { timeout: 3_000 }).toBe(`Prefix: live words ${tag}`);
+  await bar.getByRole('button', { name: 'Done' }).click();
+  await expect(bar.locator('.dictation-time')).toHaveText('Transcribing…');
+  await bar.getByRole('button', { name: 'Keep text' }).click();
+  await expect(bar).toBeHidden();
+  await expect.poll(() => boxText(box)).toBe(`Prefix: live words ${tag}`);
+  // Releasing the superseded final pass afterwards must not overwrite or duplicate anything.
+  release();
+  await page.waitForTimeout(100);
+  await expect.poll(() => boxText(box)).toBe(`Prefix: live words ${tag}`);
+
+  // 2. Click Done, then press Escape while Transcribing… -> keeps draft + live words (never wipes)!
+  await box.click();
+  await box.fill('EscDraft:');
+  await panel.getByRole('button', { name: 'Dictate' }).click();
+  await expect.poll(() => boxText(box), { timeout: 3_000 }).toBe(`EscDraft: live words ${tag}`);
+  await bar.getByRole('button', { name: 'Done' }).click();
+  await expect(bar.locator('.dictation-time')).toHaveText('Transcribing…');
+  await page.keyboard.press('Escape');
+  await expect(bar).toBeHidden();
+  await expect.poll(() => boxText(box)).toBe(`EscDraft: live words ${tag}`);
+  release();
+
+  // 3. Click Done, then click X while Transcribing… -> keeps draft + live words!
+  await box.click();
+  await box.fill('XDraft:');
+  await panel.getByRole('button', { name: 'Dictate' }).click();
+  await expect.poll(() => boxText(box), { timeout: 3_000 }).toBe(`XDraft: live words ${tag}`);
+  await bar.getByRole('button', { name: 'Done' }).click();
+  await expect(bar.locator('.dictation-time')).toHaveText('Transcribing…');
+  await bar.getByRole('button', { name: 'Keep live text' }).click();
+  await expect(bar).toBeHidden();
+  await expect.poll(() => boxText(box)).toBe(`XDraft: live words ${tag}`);
+  release();
+
+  // 4. Send while Transcribing… -> sends the live text, dismisses bar, and late final pass does not re-insert it.
+  await box.click();
+  await box.fill('');
+  finalText = `late final ${tag}`;
+  await panel.getByRole('button', { name: 'Dictate' }).click();
+  await expect.poll(() => boxText(box), { timeout: 3_000 }).toBe(`live words ${tag}`);
+  await bar.getByRole('button', { name: 'Done' }).click();
+  await expect(bar.locator('.dictation-time')).toHaveText('Transcribing…');
+  await panel.getByRole('button', { name: 'Send' }).click();
+  await expect(bar).toBeHidden();
+  await expect.poll(() => boxText(box)).toBe('');
+  release();
+  await page.waitForTimeout(100);
+  await expect.poll(() => boxText(box)).toBe('');
+  await expect(panel.locator('.msg-user', { hasText: `live words ${tag}` })).toBeVisible();
+});

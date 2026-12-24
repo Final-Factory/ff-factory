@@ -274,6 +274,15 @@ export function isEmptyTranscript(t: string): boolean {
 }
 
 /**
+ * Pick the text to commit when dictation finishes: use the final pass when non-empty, otherwise fall back
+ * to the latest non-empty live/interim transcript so spoken words are never discarded (w9009).
+ */
+export function resolveDictationText(finalText: string, liveText: string): string {
+  if (!isEmptyTranscript(finalText)) return finalText.trim();
+  return isEmptyTranscript(liveText) ? '' : liveText.trim();
+}
+
+/**
  * Put a transcript into composer text at the selection, replacing it, with a space on either side
  * where needed. Returns the new text and where the caret goes (just after the insert).
  */

@@ -1,5 +1,5 @@
 // The mic button's brain: engine choice, recording, push-to-talk, transcription, errors.
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   MAX_DICTATION_SECONDS,
@@ -8,6 +8,7 @@ import {
   encodeWav,
   isEmptyTranscript,
   micErrorMessage,
+  resolveDictationText,
   type VoiceEngine,
   type VoiceEnginePref,
   type LiveStats,
@@ -15,6 +16,7 @@ import {
 } from '../../../shared/voice';
 import { LIVE, joinLive, liveStats, nextLivePass } from '../../../shared/liveTranscript';
 import { api } from '../api';
+import { holdReload } from '../freshness';
 import { EndpointDetector } from '../../../shared/vad';
 import { toast } from '../store';
 import { lsGet, lsSet } from '../util';
@@ -152,6 +154,8 @@ export interface Dictation {
   error?: string;
   /** A failed transcription kept its clip: retry() sends it again. */
   canRetry: boolean;
+  /** True once live/interim words have been placed in the box during this dictation (w9009). */
+  hasLiveText: boolean;
   active: boolean;
   stop(): void;
   cancel(): void;
@@ -188,6 +192,8 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
   const [interim, setInterim] = useState('');
   const [error, setError] = useState<string>();
   const [canRetry, setCanRetry] = useState(false);
+  const [hasLiveText, setHasLiveText] = useState(false);
+  const holdId = `dictation:${useId()}`;
   const vs = useVoiceStatus();
 
   const onTextRef = useRef(onText);
@@ -218,6 +224,7 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
     const t = text.trim();
     if (!t || isEmptyTranscript(t)) return;
     lastLiveText.current = t;
+    setHasLiveText(true);
     liveRef.current?.show(t);
   }, []);
 
@@ -230,6 +237,7 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
     // so neither the pre-existing draft nor the spoken text can be lost (w9009).
     if (!retry && lastLiveText.current) {
       lastLiveText.current = '';
+      setHasLiveText(false);
       liveRef.current?.end(true);
     }
     setError(msg);
@@ -240,8 +248,9 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
   const deliver = useCallback((text: string) => {
     const liveText = lastLiveText.current;
     lastLiveText.current = '';
-    const final = isEmptyTranscript(text) ? liveText : text.trim();
-    if (isEmptyTranscript(final)) {
+    setHasLiveText(false);
+    const final = resolveDictationText(text, liveText);
+    if (!final) {
       liveRef.current?.end(false);
       toast('Nothing heard');
       return;
@@ -324,6 +333,7 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
     const run: { rtts: number[]; firstTextMs?: number } = { rtts: [] };
     liveRun.current = run;
     const alive = () => rec.current === r && gen.current === g;
+    const isTranscribing = () => gen.current === g && phaseRef.current === 'transcribing';
     const closed: string[] = [];
     let windowStart = 0;
     let gap: number = LIVE.minGapMs;
@@ -347,7 +357,10 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
       }
       failures = 0;
       const ms = performance.now() - t0;
-      if (!alive()) return;
+      // If stop() was clicked while this partial pass was in flight, still show its words while the final pass runs
+      // so the box updates immediately and lastLiveText has them as a fallback if the final pass fails or is dismissed (w9009).
+      const stillAlive = alive();
+      if (!stillAlive && !isTranscribing()) return;
       run.rtts.push(ms);
       gap = res.engine === 'local' ? Math.max(LIVE.minGapMs, ms) : LIVE.minGapMs;
       if (pass.closes) {
@@ -356,12 +369,19 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
       }
       // A closing pass holds only the words before the cut: the box keeps its longer text until the next pass, or it would
       // shrink back for a moment (seen with real speech).
-      if (pass.closes && shown) continue;
+      if (pass.closes && shown) {
+        if (!stillAlive) return;
+        continue;
+      }
       const text = joinLive(pass.closes ? closed : [...closed, res.text]);
-      if (!text) continue;
+      if (!text) {
+        if (!stillAlive) return;
+        continue;
+      }
       shown = true;
       run.firstTextMs ??= Date.now() - startedAt.current;
       showLive(text);
+      if (!stillAlive) return;
     }
   }, [showLive]);
 
@@ -371,6 +391,7 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
     gen.current++;
     // A failed dictation's live text stays in the box: it is the user's text now.
     lastLiveText.current = '';
+    setHasLiveText(false);
     liveRef.current?.end(true);
     liveRun.current = undefined;
     setError(undefined);
@@ -471,6 +492,7 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
   const cancel = useCallback(() => {
     gen.current++;
     lastLiveText.current = '';
+    setHasLiveText(false);
     liveRef.current?.end(false);
     rec.current?.release();
     rec.current = undefined;
@@ -513,7 +535,7 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
   const onKeyDown = useCallback(
     (e: ReactKeyboardEvent) => {
       const p = phaseRef.current;
-      if (e.key === 'Escape' && p === 'error') {
+      if (e.key === 'Escape' && (p === 'error' || p === 'transcribing')) {
         dismiss();
         return true;
       }
@@ -552,15 +574,22 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
     return () => clearInterval(t);
   }, [phase, stop]);
 
+  // Keep a portal deploy from reloading the page mid-dictation or mid-transcription (w9009).
+  useEffect(() => {
+    const busy = phase === 'starting' || phase === 'recording' || phase === 'transcribing';
+    holdReload(holdId, busy);
+    return () => holdReload(holdId, false);
+  }, [holdId, phase]);
+
   // While dictating, Esc anywhere cancels it (and only it: a modal around the box stays open).
-  // On an error bar, Esc dismisses it while keeping any live words already in the box (w9009).
+  // While transcribing or on an error bar, Esc stops waiting while keeping any live words already in the box (w9009).
   useEffect(() => {
     if (phase === 'idle') return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       e.stopPropagation();
       e.preventDefault();
-      if (phaseRef.current === 'error') dismiss();
+      if (phaseRef.current === 'error' || phaseRef.current === 'transcribing') dismiss();
       else cancel();
     };
     window.addEventListener('keydown', onKey, true);
@@ -585,6 +614,7 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
     interim,
     error,
     canRetry,
+    hasLiveText,
     active: phase !== 'idle',
     stop,
     cancel,

@@ -65,10 +65,11 @@ export function DictationBar({ d }: { d: Dictation }) {
     );
   }
   const recording = d.phase === 'recording';
+  const transcribing = d.phase === 'transcribing';
   return (
     <div className="dictation-bar" aria-live="polite">
       <span className={`rec-dot${recording ? ' live' : ''}`} />
-      <span className="mono dictation-time">{d.phase === 'transcribing' ? 'Transcribing…' : d.phase === 'starting' ? 'Opening mic…' : fmtElapsed(d.elapsedMs)}</span>
+      <span className="mono dictation-time">{transcribing ? 'Transcribing…' : d.phase === 'starting' ? 'Opening mic…' : fmtElapsed(d.elapsedMs)}</span>
       {d.engine === 'whisper' ? (
         <span className="level-meter" aria-hidden>
           <span style={{ transform: `scaleX(${recording ? Math.max(0.03, d.level) : 0})` }} />
@@ -85,7 +86,18 @@ export function DictationBar({ d }: { d: Dictation }) {
           <Icon name="stop" size={12} /> Done
         </button>
       )}
-      <button type="button" className="btn btn-ghost btn-icon btn-xs" onClick={d.cancel} title="Discard (Esc)" aria-label="Discard dictation">
+      {transcribing && d.hasLiveText && (
+        <button type="button" className="btn btn-xs btn-outline" onClick={d.dismiss} title="Stop waiting and keep the text shown">
+          Keep text
+        </button>
+      )}
+      <button
+        type="button"
+        className="btn btn-ghost btn-icon btn-xs"
+        onClick={transcribing ? d.dismiss : d.cancel}
+        title={transcribing ? (d.hasLiveText ? 'Stop waiting and keep text (Esc)' : 'Cancel transcription (Esc)') : 'Discard (Esc)'}
+        aria-label={transcribing ? (d.hasLiveText ? 'Keep live text' : 'Cancel transcription') : 'Discard dictation'}
+      >
         <Icon name="x" size={12} />
       </button>
     </div>
