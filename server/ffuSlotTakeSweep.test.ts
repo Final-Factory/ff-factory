@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { TAKE_SWEEP_LOG, takeSweep, takeSweepMode, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile, linuxPartialWhy, pgrepLsofProcs } from '../machine/ffuSlotTakeSweep.ts';
+import { withParents } from '../machine/procView.ts';
 import { FFU_SLOT_RPC_OWNED, liveTakeSweepMode, runTakeSweep } from '../machine/ffuSlots.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
 
@@ -153,9 +154,9 @@ test('w8544 review: a partial process view (Windows below Medium, Linux in a Lan
 const SESSION = [
   { pid: 6772, code: 'EACCES', ppid: 1, argv: ['/usr/lib/systemd/systemd', '--user', '--deserialize=19'] },
   { pid: 6795, code: 'EACCES', ppid: 6772, argv: ['(sd-pam)'] },
-  { pid: 7253, code: 'EACCES', ppid: 6772, argv: ['/usr/bin/ssh-agent', '-D'] },
-  { pid: 9750, code: 'EACCES', ppid: 7251, argv: ['/usr/bin/ssh-agent', '-D', '-a', '/run/user/1000/gcr/.ssh'] },
-  { pid: 9752, code: 'EACCES', ppid: 6772, argv: ['/usr/bin/gpg-agent', '--supervised'] },
+  { pid: 7253, code: 'EACCES', ppid: 6772, argv: ['/usr/bin/ssh-agent', '-D'], name: 'ssh-agent' },
+  { pid: 9750, code: 'EACCES', ppid: 7251, argv: ['/usr/bin/ssh-agent', '-D', '-a', '/run/user/1000/gcr/.ssh'], name: 'ssh-agent' },
+  { pid: 9752, code: 'EACCES', ppid: 6772, argv: ['/usr/bin/gpg-agent', '--supervised'], name: 'gpg-agent' },
   { pid: 7251 },
   { pid: 50000 },
 ];
@@ -174,7 +175,15 @@ test('w11118: any other process that refuses the read still keeps the slot, and 
   assert.match(refused(undefined) ?? '', /^1 of .*\(pid 777\)/, 'one nobody could identify');
   assert.match(refused(['/usr/bin/bash']) ?? '', /777 bash/);
   // a program that only has the name: from a folder a worker writes, or no path at all
-  for (const p of ['/home/x/ffw/ffu-sandboxes/slot1/target/debug/ssh-agent', 'ssh-agent', '/usr/local/bin/gpg-agent', '/usr/bin/../../home/x/ssh-agent']) assert.ok(refused([p]), p);
+  for (const p of ['/home/x/ffw/ffu-sandboxes/slot1/target/debug/ssh-agent', '/usr/local/bin/gpg-agent', '/usr/bin/../../home/x/ssh-agent']) assert.ok(refused([p]), p);
+  const agent = (argv0: string, name?: string) => linuxPartialWhy([{ pid: 777, code: 'EACCES', ppid: 1, argv: [argv0], ...(name ? { name } : {}) }]);
+  assert.equal(agent('ssh-agent', 'ssh-agent'), undefined, 'eval $(ssh-agent)');
+  assert.ok(agent('ssh-agent', 'cargo') && agent('/usr/bin/ssh-agent') && agent('/usr/bin/gpg-agent', 'ssh-agent'), 'the kernel names it otherwise');
+  assert.match(refused(['sshd-session: x@pts/0']) ?? '', /pid 777 sshd-session\)/);
+  // systemd before 254 lets its working folder be read, so only its helper refuses
+  const old = () => [{ pid: 900 }, { pid: 901, code: 'EACCES', ppid: 900, argv: ['(sd-pam)'] }];
+  assert.equal(linuxPartialWhy(withParents(old(), (pid) => (pid === 900 ? { ppid: 1, argv: ['/lib/systemd/systemd', '--user'] } : {}))), undefined);
+  assert.ok(linuxPartialWhy(withParents(old(), () => ({ ppid: 1, argv: ['/usr/bin/bash'] }))));
   assert.ok(refused(['(sd-pam)'], 50000), 'sd-pam is the service manager\'s own child');
   assert.ok(refused(['/usr/lib/systemd/systemd', '--user'], 50000), 'a second systemd, not started by init');
   // inside a fence nearly everything refuses, so the view stays partial

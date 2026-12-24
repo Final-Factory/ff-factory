@@ -49,6 +49,8 @@ export interface OwnLink {
   ppid?: number;
   /** Its command line's words (/proc/<pid>/cmdline, which any process may read). */
   argv?: string[];
+  /** The file it was started from, as the kernel names it (Name in /proc/<pid>/status, 15 characters). */
+  name?: string;
 }
 
 /** Each of this user's processes and whether its working folder could be read. */
@@ -70,15 +72,26 @@ function linuxOwnLinks(): OwnLink[] {
       out.push({ pid: Number(n), code: (e as NodeJS.ErrnoException).code, ...whatItIs(n) });
     }
   }
-  return out;
+  return withParents(out, (pid) => whatItIs(String(pid)));
 }
 
-function whatItIs(pid: string): Pick<OwnLink, 'ppid' | 'argv'> {
+/** An (sd-pam) is known by its parent, and that one's working folder can be readable (systemd before 254): say what it is too. */
+export function withParents(links: OwnLink[], what: (pid: number) => Partial<OwnLink>): OwnLink[] {
+  for (const l of links) {
+    const up = l.code && l.argv?.[0] === '(sd-pam)' ? links.find((x) => x.pid === l.ppid) : undefined;
+    if (up && !up.argv) Object.assign(up, what(up.pid));
+  }
+  return links;
+}
+
+function whatItIs(pid: string): Pick<OwnLink, 'ppid' | 'argv' | 'name'> {
   try {
     const argv = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
     while (argv.length && !argv[argv.length - 1]) argv.pop();
-    const ppid = Number(/^PPid:\s*(\d+)/m.exec(fs.readFileSync(`/proc/${pid}/status`, 'utf8'))?.[1]);
-    return { argv, ...(Number.isInteger(ppid) ? { ppid } : {}) };
+    const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+    const ppid = Number(/^PPid:\s*(\d+)/m.exec(status)?.[1]);
+    const name = /^Name:\t(.*)$/m.exec(status)?.[1];
+    return { argv, ...(name ? { name } : {}), ...(Number.isInteger(ppid) ? { ppid } : {}) };
   } catch {
     return {}; // it stays a process nobody could identify, which keeps the slot
   }
@@ -92,6 +105,7 @@ const SYSTEM_BIN = ['/usr/bin/', '/bin/', '/usr/lib/', '/lib/'];
  * the user's service manager holds a capability other processes lack, and its (sd-pam) helper, ssh-agent and gpg-agent switch
  * off being looked at because they hold keys. Any Linux computer with a desktop has them. On biscuit those five kept every
  * sweep from deleting: 288 takes in a row planned and removed nothing, though the daemon ran them outside the fence.
+ * An agent counts by its system path, or by its bare name (`eval $(ssh-agent)`), and the kernel's name for it must agree.
  * They are read in another way, by what they are: none of them builds, or runs or reads anything in a cargo target. Only
  * these: any other process that refuses the read still means the view is partial, a shell that ssh-agent started included
  * (it is a process of its own).
@@ -101,7 +115,7 @@ export function sessionOwnProcess(l: OwnLink, links: readonly OwnLink[]): boolea
   const systemd = (x: OwnLink | undefined) => x?.ppid === 1 && /^(\/usr)?\/lib\/systemd\/systemd$/.test(x.argv?.[0] ?? '') && !!x.argv?.includes('--user');
   if (systemd(l)) return true;
   if (program === '(sd-pam)') return systemd(links.find((x) => x.pid === l.ppid));
-  return SYSTEM_BIN.some((d) => program === `${d}ssh-agent` || program === `${d}gpg-agent`);
+  return ['ssh-agent', 'gpg-agent'].some((n) => l.name === n && ['', ...SYSTEM_BIN].some((d) => program === d + n));
 }
 
 /** A Landlock domain shows as EACCES or EPERM on a same-user process's cwd; one that ended meanwhile (ENOENT) says nothing. */
@@ -109,7 +123,7 @@ export function linuxPartialWhy(links: OwnLink[]): string | undefined {
   if (links.some((l) => l.code === 'NOPROC')) return 'no /proc to read: the process list is partial (w8544)';
   const refused = links.filter((l) => (l.code === 'EACCES' || l.code === 'EPERM') && !sessionOwnProcess(l, links));
   if (!refused.length) return undefined;
-  const named = refused.slice(0, 3).map((l) => `pid ${l.pid}${l.argv?.[0] ? ` ${path.basename(l.argv[0]).slice(0, 40)}` : ''}`).join(', ');
+  const named = refused.slice(0, 3).map((l) => `pid ${l.pid}${l.argv?.[0] ? ` ${path.basename(l.argv[0].split(/[\s:]/)[0]!).slice(0, 40)}` : ''}`).join(', ');
   return `${refused.length} of this user's processes refuse a read of their working folder (${named}${refused.length > 3 ? ', ...' : ''}): the process list is partial (w8544)`;
 }
 

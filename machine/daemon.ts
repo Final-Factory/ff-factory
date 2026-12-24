@@ -2854,15 +2854,17 @@ export class Daemon {
         const resumedDone = opts.resume?.done;
         const skipPrelude = !!resumedDone && Object.keys(resumedDone).length > 0;
         const before: CleanupRun['removed'] = [];
+        const was = opts.resume?.soFar;
+        const soFar = () => ({ removed: (was?.removed ?? 0) + before.length, bytes: (was?.bytes ?? 0) + before.reduce((n, x) => n + x.bytes, 0) });
         if (!skipPrelude) {
-          passOpts.step?.('stray temp', {});
+          passOpts.step?.('stray temp', {}, soFar());
           await this.sweepStrayTemp(opts.dryRun);
-          passOpts.step?.('library seed', {});
+          passOpts.step?.('library seed', {}, soFar());
           await this.sweepUnusedSeed(low, opts.dryRun);
           await this.trimSeedLibrary(opts.dryRun);
-          passOpts.step?.('stopped workers\' clones', {});
+          passOpts.step?.('stopped workers\' clones', {}, soFar());
           before.push(...(await this.sweepPausedClones(low, opts.dryRun)));
-          passOpts.step?.('closed workers\' unpushed clones', {});
+          passOpts.step?.('closed workers\' unpushed clones', {}, soFar());
           before.push(...(await this.sweepClosedClones(low, opts.dryRun)));
           if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
         }
