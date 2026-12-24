@@ -5,9 +5,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { MIN_SECRET_LENGTH, addSecretEnv, addSecretValues, redactSecrets, redactValue, registerSecretValues, secretBytesMatcher, secretValueStats, secretValuesSince, secretValuesVersion, skippedSecrets } from './secrets.ts';
 import { CliScrubber, inPlaceMask, scrubInPlace } from './cliScrub.ts';
+import { ScrubThread } from './scrubInPlaceClient.ts';
 
 const fake = (n = 20) => randomBytes(n).toString('base64url').slice(0, n);
 const b64 = (v: string) => Buffer.from(v).toString('base64').replace(/=+$/, '');
@@ -257,3 +259,71 @@ for (const how of ['made again at the same size', 'cut shorter in place'] as con
     assert.ok(!fs.readFileSync(f, 'utf8').includes(v), 'the file is scanned from its start');
   });
 }
+
+test('w10825: the scan on its thread masks as the one on the loop does, and answers a file it cannot open with its code', async (t) => {
+  t.after(reset);
+  reset();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-scrubthread-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const v = fake(31);
+  addSecretValues([v]);
+  const text = `${'x'.repeat(1024 * 1024 - 7)}${v} and ${v}\n`; // one across a chunk's edge
+  const [a, b] = ['a.jsonl', 'b.jsonl'].map((n) => path.join(root, n));
+  fs.writeFileSync(a, text);
+  fs.writeFileSync(b, text);
+  const said: string[] = [];
+  const thread = new ScrubThread((why) => said.push(why));
+  const m = secretBytesMatcher()!;
+  assert.equal((await thread.scrub(a, m, 0)).count, 2);
+  assert.equal((await scrubInPlace(b, m)).count, 2);
+  assert.ok(fs.readFileSync(a).equals(fs.readFileSync(b)));
+  await assert.rejects(thread.scrub(path.join(root, 'gone.jsonl'), m, 0), { code: 'ENOENT' });
+  thread.end();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(said, [], 'an ended thread is no failure');
+});
+
+test('w10825: a thread that dies, or never starts, leaves no file unscanned', async (t) => {
+  t.after(reset);
+  reset();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-scrubthread-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const v = fake(32);
+  addSecretValues([v]);
+  const m = secretBytesMatcher()!;
+  // One that cannot load, and one that dies holding a file.
+  const dies = path.join(root, 'dies.mjs');
+  fs.writeFileSync(dies, "import { parentPort } from 'node:worker_threads'; parentPort.on('message', () => process.exit(3));");
+  for (const url of [pathToFileURL(path.join(root, 'none.mjs')), pathToFileURL(dies)]) {
+    const f = path.join(root, 'a.jsonl');
+    const said: string[] = [];
+    const thread = new ScrubThread((why) => said.push(why), url);
+    for (let i = 0; i < 2; i++) {
+      fs.writeFileSync(f, `x ${v}\n`);
+      assert.equal((await thread.scrub(f, m, 0)).count, 1);
+      assert.ok(!fs.readFileSync(f, 'utf8').includes(v));
+    }
+    assert.equal(said.length, 1, 'told once');
+    thread.end();
+  }
+});
+
+test('w10825: the portal\'s scrubber (thread: true) back-scans for a value learnt, and logs no value', async (t) => {
+  t.after(reset);
+  reset();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-cliroot-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const v = fake(33);
+  const old = path.join(root, 'a.jsonl');
+  fs.writeFileSync(old, `${v}\n`);
+  const lines: string[] = [];
+  const s = new CliScrubber({ root, log: (l) => lines.push(l), sweepMs: 3_600_000, thread: true }).start();
+  t.after(() => s.stop());
+  await s.sweep();
+  addSecretValues([v]);
+  await s.sweep();
+  assert.equal(fs.readFileSync(old, 'utf8'), `${inPlaceMask(v.length)}\n`);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /masked 1 secret value\(s\) in place \(back-scan\)/);
+  assert.ok(!lines[0].includes(v));
+});
