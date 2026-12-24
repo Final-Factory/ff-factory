@@ -3747,7 +3747,7 @@ export class MachineManager {
           if (this.links.get(id) !== link) return;
           this.resumeCutOff(id, live);
           // w1135: messages queued while it was offline are placed and delivered now, not at the next half-minute pass.
-          this.sessions.drain();
+          this.sessions.drainSliced();
           // w1944: its sandboxes are room again (after a portal restart every daemon says hello): queued work hears of it.
           this.onOnline?.(id);
         }, RESUME_DELAY_MS.value).unref();

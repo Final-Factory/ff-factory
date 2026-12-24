@@ -31,7 +31,7 @@ export const BENCH_LOCK_STALE_MS = 40 * 60_000;
 export { pidAlive };
 
 /** The bench lock under the worker root while a run holds it, or undefined (free, stale, or no worker root). */
-export function readBenchLock(root: string | undefined, now: number = Date.now(), alive: (pid: number) => boolean = pidAlive): BenchLock | undefined {
+export function readBenchLock(root: string | undefined, now: number = Date.now(), alive: (pid: number) => boolean = pidAlive, tickets?: QueueTicket[]): BenchLock | undefined {
   if (!root) return undefined;
   const dir = benchLockDir(root);
   let st: fs.Stats;
@@ -49,7 +49,7 @@ export function readBenchLock(root: string | undefined, now: number = Date.now()
   }
   const ticket = /\[(t\d{8})\]/.exec(owner)?.[1];
   if (ticket) {
-    const t = queueTickets(dir, alive).find((x) => x.ticket === ticket);
+    const t = (tickets ?? queueTickets(dir, alive)).find((x) => x.ticket === ticket);
     if (!t?.granted || t.revoked) return undefined; // its holder is gone or revoked: the next waiter clears the dir
     return { owner, since: new Date(t.granted.ts * 1000).toISOString() };
   }
@@ -62,9 +62,9 @@ export function readBenchLock(root: string | undefined, now: number = Date.now()
  * running or waiting, or undefined when there are none (or no worker root). A waiting one counts as much as a running one:
  * a build started now would run before it, or beside the run it is part of.
  */
-export function readBenchQueue(root: string | undefined, alive: (pid: number) => boolean = pidAlive): BenchQueueReport | undefined {
+export function readBenchQueue(root: string | undefined, alive: (pid: number) => boolean = pidAlive, tickets?: QueueTicket[]): BenchQueueReport | undefined {
   if (!root) return undefined;
-  const timed = queueTickets(benchLockDir(root), alive).filter((t) => t.mode === 'exclusive' && !t.revoked);
+  const timed = (tickets ?? queueTickets(benchLockDir(root), alive)).filter((t) => t.mode === 'exclusive' && !t.revoked);
   return timed.length ? { timed: timed.length, ...(timed[0].what ? { first: timed[0].what.slice(0, 120) } : {}) } : undefined;
 }
 

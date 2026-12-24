@@ -430,10 +430,25 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
   });
   const lowFenced = () => platform === 'win32' && isLowFence(fence?.());
   // One process listing serves every sandbox's watch in a look (a CIM query costs seconds on Windows).
+  // w10826: coalesce concurrent callers while a listing is in flight, stamp expiry on resolve (not start), and never cache rejections.
   const base = realDeps(platform, log);
-  let cached: { at: number; p: Promise<Proc[]> } | undefined;
+  let cached: { at: number; p: Promise<Proc[]>; settled: boolean } | undefined;
   const procs = () => {
-    if (!cached || Date.now() - cached.at > 5000) cached = { at: Date.now(), p: base.procs() };
+    if (!cached || (cached.settled && Date.now() - cached.at > 5000)) {
+      const entry = { at: Date.now(), settled: false, p: undefined as unknown as Promise<Proc[]> };
+      entry.p = base.procs().then(
+        (res) => {
+          entry.at = Date.now();
+          entry.settled = true;
+          return res;
+        },
+        (err) => {
+          if (cached === entry) cached = undefined;
+          throw err;
+        },
+      );
+      cached = entry;
+    }
     return cached.p;
   };
   const shared: UnityDeps = { ...base, procs };

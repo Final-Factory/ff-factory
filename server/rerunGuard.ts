@@ -39,7 +39,7 @@ import { simpleCommands } from './waitGuard.ts';
  * w6140 (ben): the Linux OOM killer's SIGKILL leaves a fifth shape, an out-of-memory fault like w3836's but with no message.
  * ffu run 45857906682's "check" (job 140043729184, ffu-biscuit-2, attempt 1) failed in its lavapipe step with
  * "./tools/run_built_tests.sh: line 51: 344007 Killed", and the same job's runner-health step then printed "swap free 5 MB of
- * 8191 MB" and "##[warning]swap is 100 % full". A kill (bash's "<pid> Killed", exit code 137, or cargo's "signal: 9, SIGKILL")
+ * 8191 MB" and "##[warning]swap is 100 % full". A kill (bash's "<pid> Killed", exit code 137, cargo's "signal: 9, SIGKILL", or sccache's "terminated by signal 9")
  * inside a step that failed counts as out of memory only beside that evidence in the same job's log (oomKill): swap under 1 %
  * free, or available memory under 5 % of RAM. A kill without it stays a real failure: a SIGKILL can also be a test's own doing.
  *
@@ -181,8 +181,8 @@ function segments(lines: string[]): string[][] {
   return out;
 }
 
-/** w6140, w10546: a SIGKILLed process: bash's job report ("<script>: line 51: 344007 Killed"), exit 137, cargo's signal 9, or Python subprocess's negative return code (run_tests_parallel.py: "(exit -9)", w6229; warp_tests.py: "(exit -9, SIGKILL: ...)", w10546; only -9). */
-const KILLED = /\bline \d+:\s+\d+ Killed\b|##\[error\]Process completed with exit code 137\.|signal: 9, SIGKILL|\(exit -9(?:,|\))/;
+/** w6140, w10546: a SIGKILLed process: bash's job report ("<script>: line 51: 344007 Killed"), exit 137, cargo's signal 9, or Python subprocess's negative return code (run_tests_parallel.py: "(exit -9)", w6229; warp_tests.py: "(exit -9, SIGKILL: ...)", w10546; only -9), or sccache's report of a compiler it wrapped ("sccache: Compile terminated by signal 9", w10816; cargo's own error then names no signal). */
+const KILLED = /\bline \d+:\s+\d+ Killed\b|##\[error\]Process completed with exit code 137\.|signal: 9, SIGKILL|\(exit -9(?:,|\))|sccache: Compile terminated by signal 9\b/;
 const STEP_START = /##\[group\]Run /;
 const STEP_FAILED = /##\[error\]Process completed with exit code \d+\./;
 /** w6140: ffu's tools/ci-runners/runner_health.sh line, and its warning when swap is over 90 % full. */

@@ -42,13 +42,12 @@ function setup(t: { after: (fn: () => void) => void }) {
   return { dir, data, keyFile, make };
 }
 
-/** A vault with ben's two tokens, lothsahn's one, and a Claude entry nobody owns. */
+/** A vault with ben's two owner-only tokens and lothsahn's one owner-only token. */
 function poolVault(make: ReturnType<typeof setup>['make']) {
   const v = make();
   v.add({ name: 'ben-a', kind: 'claude', value: B1, owner: 'ben', share: 'owner' });
   v.add({ name: 'ben-b', kind: 'claude', value: B2, owner: 'ben', share: 'owner' });
   v.add({ name: 'loth-a', kind: 'claude', value: L1, owner: 'lothsahn', share: 'owner' });
-  v.add({ name: 'nobody', kind: 'claude', value: SHARED, share: 'anyone' });
   return v;
 }
 
@@ -63,7 +62,7 @@ function world(meters: Record<string, PlanUsage | undefined>, live: Record<strin
 const fp = (v: string) => fingerprintOf(v);
 const run = (userId: string | undefined, role: 'workers' | 'standing' | 'ops' | 'orchestrator' = 'workers', sessionId?: string) => ({ machineId: role === 'ops' || role === 'orchestrator' ? 'portal' : 'm3', role, userId, ...(sessionId ? { sessionId } : {}) });
 
-test("pool: a person's runs use that person's own tokens only: no shared token, no one else's", (t) => {
+test("pool: owner-only tokens stay private; share: 'anyone' tokens serve the unified portal pool (w10804)", (t) => {
   const { make } = setup(t);
   const v = poolVault(make);
   const w = world({});
@@ -74,15 +73,21 @@ test("pool: a person's runs use that person's own tokens only: no shared token, 
     const loth = v.forRun(run('lothsahn', role), { claude: true, ...w });
     assert.equal(loth.claude?.token, L1);
   }
-  // A person with no token of their own gets nothing from the vault, whatever else it holds: today's account (the caller's).
+  // With only share: 'owner' tokens, a person with no token of their own gets nothing from the vault.
   const nobody = v.forRun(run('sam'), { claude: true, ...w });
   assert.equal(nobody.claude, undefined);
   assert.equal(nobody.claudeHold, undefined);
   assert.equal(nobody.poolSize ?? 0, 0);
   const unasked = v.forRun(run(undefined), { claude: true, ...w });
-  assert.equal(unasked.claude, undefined, 'a run with no person has no pool');
-  // The tokens that nobody owns are listed for the meters but never picked.
+  assert.equal(unasked.claude, undefined, 'a run with no person has no pool when no shared token exists');
+  // w10804: adding a share: 'anyone' Claude token makes it eligible for sam (zero personal vault entries) too.
+  v.add({ name: 'shared-pool', kind: 'claude', value: SHARED, share: 'anyone' });
   assert.equal(v.claudeTokens().length, 4);
+  const samShared = v.forRun(run('sam'), { claude: true, ...w });
+  assert.equal(samShared.claude?.token, SHARED, 'invited member gets shared portal pool token with zero settings.pool setup');
+  assert.equal(samShared.poolSize, 1);
+  // Own token still wins over unscored shared token for lothsahn.
+  assert.equal(v.forRun(run('lothsahn'), { claude: true, ...w }).claude?.token, L1);
 });
 
 test('pool: the token whose weekly window resets soonest is used first (w2722); a held or retired one is skipped', (t) => {

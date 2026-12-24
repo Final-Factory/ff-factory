@@ -22,6 +22,7 @@ import {
   type QuietPaused,
   type QuietState,
 } from './benchQuiet.ts';
+import { CI_MEMORY, CiMemory } from './ciMemory.ts';
 import { releaseQuiet } from './quietRelease.ts';
 import { readEnvs } from './leftovers.ts';
 import { quietSignal, unixQuietSignal, type QuietResult, type QuietTarget } from './quietSignal.ts';
@@ -1379,4 +1380,59 @@ test('quietRelease reads quiet.json again while another program holds it, then r
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
     }
   }
+});
+
+test("a CI job short of memory pauses other sessions' compiles and nothing else, and they go on once it has memory (w10817)", async () => {
+  let t = Date.parse('2026-12-23T23:32:31Z');
+  let jobs: number | undefined = 1;
+  let availGB: number | undefined = 9;
+  let timed: QuietHolder | undefined;
+  const ci = new CiMemory({ settings: CI_MEMORY.biscuit, ciJobs: () => jobs, availGB: () => availGB, now: () => t });
+  const m = fakeEnforce(
+    () => timed ?? ci.holder(),
+    () => PROCS,
+    () => t,
+  );
+  const tick = async (gb: number | undefined, n: number | undefined = 1) => {
+    availGB = gb;
+    jobs = n;
+    t += 5_000;
+    await m.q.tick();
+    return m.anySuspended();
+  };
+  assert.equal(await tick(9), false, 'enough memory');
+  assert.equal(await tick(3.5, 0), false, 'no CI job');
+  jobs = undefined;
+  await m.q.tick();
+  assert.equal(m.anySuspended(), false, 'CI jobs not known');
+
+  assert.equal(await tick(3.5), true);
+  for (const p of PROCS.filter((x) => m.suspended(x.pid))) {
+    assert.match(imageOf(p), /^(cargo|rustc|cc|link|clippy-driver)$/);
+    assert.ok(!ENVS.get(p.pid)?.ci && !ENVS.get(p.pid)?.person);
+  }
+  assert.ok(m.suspended(202) && m.suspended(203) && !m.suspended(502));
+  assert.match(m.lines.at(-1)!, /ci-memory-23:32:\d\dZ: paused \d+ build tool process\(es\) of other sessions while a CI job is short of memory, up to 15 min/);
+  const ticket = ci.holder()!.ticket;
+  assert.equal(await tick(11), true, 'between the marks it stays');
+  assert.equal(ci.holder()!.ticket, ticket);
+  assert.equal(await tick(12), false);
+  assert.match(m.lines.at(-1)!, /\(the CI job ended or has memory again, w7737\)/);
+
+  assert.equal(await tick(3.5), true);
+  t += PAUSE_CAP_MS;
+  assert.equal(await tick(3.5), false, 'the 15-minute cap holds here too');
+  assert.equal(await tick(3.5, 0), false);
+  assert.equal(await tick(3.5), true);
+  timed = H;
+  await tick(3.5);
+  assert.ok(m.suspended(202));
+  timed = undefined;
+  assert.equal(await tick(20), false);
+  assert.match(m.lines.at(-1)!, /\(the turn ended, w7737\)/);
+});
+
+test('a machine with no entry never pauses for CI memory (w10817)', () => {
+  const ci = new CiMemory({ settings: CI_MEMORY.m3, ciJobs: () => 1, availGB: () => 0.5, now: () => 0 });
+  assert.equal(ci.holder(), undefined);
 });

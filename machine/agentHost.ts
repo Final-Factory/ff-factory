@@ -53,6 +53,9 @@ export const BEAT_MS = 3000;
 export const BEAT_STALE_MS = 30_000;
 /** How often each side reads the other's file. */
 const POLL_MS = 100;
+/** w10826: daemon-side poll interval for idle hosts (not mid-turn, no recent output/commands); snaps back to POLL_MS immediately on activity. */
+const IDLE_POLL_MS = 500;
+const IDLE_AFTER_MS = 2000;
 /** w6595: how long the daemon keeps a host's out.jsonl open between polls (it opens it again after that). */
 const TAIL_KEEP_OPEN_MS = 2000;
 /** A host given no message to deliver this long after it started closes (a daemon died between start and send). */
@@ -396,9 +399,9 @@ const readJson = <T>(file: string): T | undefined => {
  * stale one is still the host (and not a reused pid) takes its start time (hostWatch.ts hostIdentity).
  */
 export type HostLook = 'starting' | 'alive' | 'stale' | 'gone';
-export function hostLook(dir: string, now = Date.now()): HostLook {
+export function hostLook(dir: string, now = Date.now(), cachedRec?: HostRecord): HostLook {
   const f = hostFiles(dir);
-  const rec = readJson<HostRecord>(f.host);
+  const rec = cachedRec ?? readJson<HostRecord>(f.host);
   if (!rec) return 'starting';
   if (!pidAlive(rec.pid)) return 'gone';
   try {
@@ -518,7 +521,10 @@ export class HostedSession implements SessionHandle {
   private n = 0;
   private sends: Extract<HostCommand, { op: 'send' }>[] = [];
   private tail?: LineTail;
-  private polls = 0;
+  private lastHostLookAt = 0;
+  private hostRec?: HostRecord;
+  private pollIntervalMs = POLL_MS;
+  private lastActivityAt = Date.now();
   private launchedAt = 0;
   /** w6784: this start is not yet told to the streak counter (it is once the host is alive, or failed). */
   private startUntold = false;
@@ -935,6 +941,7 @@ export class HostedSession implements SessionHandle {
 
   /** w6695: a command for the host, appended to in.jsonl off the loop, after every one before it. */
   private command(c: DistributiveOmit<HostCommand, 'n'>): HostCommand {
+    this.noteActivity();
     const cmd = { ...c, n: ++this.n } as HostCommand;
     this.cmdQueue.push(JSON.stringify(cmd) + '\n');
     this.writeCommands();
@@ -943,6 +950,7 @@ export class HostedSession implements SessionHandle {
 
   /** The first command of a new host, appended now (start() launches the host right after; nothing is queued then). */
   private commandNow(c: DistributiveOmit<HostCommand, 'n'>): HostCommand {
+    this.noteActivity();
     const cmd = { ...c, n: ++this.n } as HostCommand;
     fs.appendFileSync(this.files.in, JSON.stringify(cmd) + '\n');
     return cmd;
@@ -978,12 +986,28 @@ export class HostedSession implements SessionHandle {
     return this.commandsWritten();
   }
 
+  private noteActivity() {
+    this.lastActivityAt = Date.now();
+    if (this.timer && this.pollIntervalMs !== POLL_MS) this.setPollInterval(POLL_MS);
+  }
+
+  private setPollInterval(ms: number) {
+    if (this.pollIntervalMs === ms && this.timer) return;
+    clearInterval(this.timer);
+    this.pollIntervalMs = ms;
+    this.timer = setInterval(() => this.poll(true), ms);
+    this.timer.unref?.();
+  }
+
   private follow(offset: number) {
     clearInterval(this.timer);
+    this.timer = undefined;
     this.tail?.close();
+    this.hostRec = undefined;
+    this.lastHostLookAt = Date.now();
+    this.lastActivityAt = Date.now();
     this.tail = new LineTail(this.files.out, (line) => this.onLine(line), offset, TAIL_KEEP_OPEN_MS);
-    this.timer = setInterval(() => this.poll(true), POLL_MS);
-    this.timer.unref?.();
+    this.setPollInterval(POLL_MS);
   }
 
   /** `timer` (w6695): the poll timer's, whose tail may open its file off the loop; adopt's reads at once. */
@@ -991,10 +1015,18 @@ export class HostedSession implements SessionHandle {
     if (!this.tail) return;
     this.tail.poll(timer);
     this.saveOffset();
+    const now = Date.now();
+    if (timer) {
+      const idle = this.running && this.liveNow && !isMidTurn(this.info) && !this.commandsPending && now - this.lastActivityAt >= IDLE_AFTER_MS;
+      const want = idle ? IDLE_POLL_MS : POLL_MS;
+      if (this.pollIntervalMs !== want) this.setPollInterval(want);
+    }
     // A host that died without closing (a crash, the machine's power): what it recorded is forwarded above. Looked at
     // every 2 s. One that has not written host.json yet is still starting, for up to START_MS.
-    if (++this.polls % 20 !== 0 || !this.running) return;
-    switch (hostLook(this.files.dir)) {
+    if (!this.running || now - this.lastHostLookAt < 2000) return;
+    this.lastHostLookAt = now;
+    if (!this.hostRec) this.hostRec = readJson<HostRecord>(this.files.host);
+    switch (hostLook(this.files.dir, now, this.hostRec)) {
       case 'alive':
         this.tellStart(true);
         if (this.staleSince !== undefined) this.deps.log(`agent host ${this.info.id}: its heartbeat is back after ${Math.round((Date.now() - this.staleSince) / 1000)} s`);
@@ -1220,6 +1252,7 @@ export class HostedSession implements SessionHandle {
   }
 
   private onLine(line: string) {
+    this.noteActivity();
     let m: HostMessage;
     try {
       m = JSON.parse(line) as HostMessage;
@@ -1659,9 +1692,11 @@ export async function runHost(dir: string, start: HostStart): Promise<void> {
   const state = () => {
     if (!s) return;
     const m: HostMessage = { op: 'state', info: s.info, live: s.live, lastFrom: s.lastFrom, turnFrom: s.turnFrom };
-    out(m);
+    // w10826: redact & serialize once for both out.jsonl and state.json.
+    const json = JSON.stringify(redactValue(m));
+    fs.appendFileSync(f.out, json + '\n');
     try {
-      fs.writeFileSync(`${f.state}.tmp`, JSON.stringify(redactValue(m)));
+      fs.writeFileSync(`${f.state}.tmp`, json);
       fs.renameSync(`${f.state}.tmp`, f.state);
     } catch {
       // state.json is only the adopting daemon's start; out.jsonl has every record
@@ -1712,6 +1747,7 @@ export async function runHost(dir: string, start: HostStart): Promise<void> {
       out({ op: 'closed', consumed });
       clearInterval(beatTimer);
       clearInterval(pollTimer);
+      tail.close();
       // The caps log their peaks as they stop (a few seconds at most); then the host goes.
       void Promise.race([stopCaps?.().catch(() => undefined), new Promise((r) => setTimeout(r, 3000))]).finally(() => setTimeout(() => process.exit(0), 200));
     }, CLOSE_GRACE_MS);
@@ -1805,14 +1841,20 @@ export async function runHost(dir: string, start: HostStart): Promise<void> {
         return;
     }
   };
-  const tail = new LineTail(f.in, (line) => {
-    try {
-      apply(JSON.parse(line) as HostCommand);
-    } catch (e) {
-      console.log(new Date().toISOString(), `bad command: ${(e as Error).message}`);
-    }
-  });
-  const pollTimer = setInterval(() => tail.poll(), POLL_MS);
+  // w10826: keep in.jsonl handle open across polls (off-loop reopen) just like the daemon side, avoiding 10 Hz openSync/close per host.
+  const tail = new LineTail(
+    f.in,
+    (line) => {
+      try {
+        apply(JSON.parse(line) as HostCommand);
+      } catch (e) {
+        console.log(new Date().toISOString(), `bad command: ${(e as Error).message}`);
+      }
+    },
+    0,
+    TAIL_KEEP_OPEN_MS,
+  );
+  const pollTimer = setInterval(() => tail.poll(true), POLL_MS);
   tail.poll();
   // Started and never given a message (its daemon died in between): nothing to keep running.
   setTimeout(() => {

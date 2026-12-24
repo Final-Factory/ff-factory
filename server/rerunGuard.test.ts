@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { checkFlakyRerun, newerRun, oomKill, portalDropReader, rerunTargets, readJobLog, resourceFault, runnerStopped, unityLicenseFault, type RerunJob, type RerunReader, type RerunTarget } from './rerunGuard.ts';
+import { checkFlakyRerun, classifyMachineFailure, newerRun, oomKill, portalDropReader, rerunTargets, readJobLog, resourceFault, runnerStopped, unityLicenseFault, type RerunJob, type RerunReader, type RerunTarget } from './rerunGuard.ts';
 import { sandboxGuard } from './guard.ts';
 
 // w3784: both fixtures are the `test (ffu-windows)` job of ffu PR #510's CI run 42538461342, read with
@@ -304,6 +304,40 @@ test('w6140: a SIGKILLed step beside a full swap is out of memory, rerun once at
   const lowAvail = healthy.replace('available 5611 MB of 27186 MB', 'available 900 MB of 27186 MB');
   assert.match(oomKill(lowAvail)!, /runner health: available 900 MB of 27186 MB$/);
   assert.equal(oomKill(healthy.replace('available 5611 MB', 'available 1400 MB')), undefined);
+});
+
+// w10816: ffu batch 51442904468 at 9374cbff7, "check (Linux)" (job 158967164152, ffu-biscuit): the kernel's out-of-memory killer
+// ended the clippy-driver that sccache wrapped, so cargo's error names no signal and the step exits 101. Lines verbatim from the
+// job's log, cargo's long command line under "Caused by:" left out.
+const SCCACHE_KILL_LOG = [
+  '2026-12-23T23:23:08.6217275Z 23:23:08Z build gate: slot 1 of 2 after 0 s; CARGO_BUILD_JOBS=16; 15.4 of 26.5 GB available, swap 1.7 of 8.0 GB free',
+  '2026-12-23T23:34:17.1462398Z error: could not compile `ffu-sim` (lib test)',
+  '2026-12-23T23:34:17.1463312Z ',
+  '2026-12-23T23:34:17.1513212Z Caused by:',
+  '2026-12-23T23:34:17.3754079Z warning: build failed, waiting for other jobs to finish...',
+  '2026-12-23T23:34:17.3810392Z sccache: Compile terminated by signal 9',
+  '2026-12-23T23:35:24.8163675Z 23:35:24Z build gate: released slot 1 after 736 s, exit 101; 3.7 of 26.5 GB available, swap 0.1 of 8.0 GB free',
+  '2026-12-23T23:35:24.9272799Z ##[error]Process completed with exit code 101.',
+  '2026-12-23T23:35:43.1761838Z runner health (ffu-biscuit): available 4806 MB of 27186 MB, swap free 4 MB of 8191 MB, /tmp (tmpfs) 55 MB used',
+  '2026-12-23T23:35:43.1767760Z ##[warning]swap is 100 % full: under memory pressure the kernel can then only drop file pages, the runner\'s own among them, and a starting worker can miss its job hand-off.',
+].join('\n');
+
+test('w10816: a compile SIGKILLed under sccache beside full swap is out of memory; a real failure, healthy memory or another signal is not', () => {
+  const job = { conclusion: 'failure', steps: [{ name: 'cargo test --no-run', status: 'completed', conclusion: 'failure' }] };
+  assert.deepEqual(classifyMachineFailure(job, SCCACHE_KILL_LOG), {
+    kind: 'oom', reason: 'sccache: Compile terminated by signal 9; runner health: swap 0.1 of 8.0 GB free', runnerDied: false,
+  });
+
+  const kill = '2026-12-23T23:34:17.3810392Z sccache: Compile terminated by signal 9';
+  for (const real of ['error[E0308]: mismatched types', 'test result: FAILED. 43 passed; 1 failed']) {
+    const log = SCCACHE_KILL_LOG.replace(kill, `2026-12-23T23:34:16.0000000Z ${real}\n${kill}`);
+    assert.ok(log.includes(real));
+    assert.equal(classifyMachineFailure(job, log), undefined, real);
+  }
+
+  const healthy = SCCACHE_KILL_LOG.replace('swap 0.1 of 8.0', 'swap 7.1 of 8.0').replace('swap free 4 MB', 'swap free 7900 MB').replace(/^.*swap is 100 %.*$/m, '');
+  assert.equal(classifyMachineFailure(job, healthy), undefined);
+  assert.equal(classifyMachineFailure(job, SCCACHE_KILL_LOG.replace('signal 9', 'signal 11')), undefined);
 });
 
 // w6229: ffu run 45902685264's "check" (job 140191984567): tools/run_tests_parallel.py printed Python's negative return code for a

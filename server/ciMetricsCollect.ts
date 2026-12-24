@@ -3,7 +3,7 @@
 // Final-Factory/FinalFactory into the existing test-history.db (tables ci_runs, ci_jobs, ci_steps, ci_prs).
 // Plain code, no model turns, off-loop writes through testHistoryWriter.ts, conditional ETag reads via ghGet,
 // and day-sliced backfill (avoiding GitHub's 1,000-result pagination cap on actions/runs).
-import { blamesOf, compileErrorIn } from './breakEvidence.ts';
+import { blamesOf, compileErrorIn, joinReruns, rerunVerdictsIn, type RerunVerdicts } from './breakEvidence.ts';
 import { classifyMachineFailure, REAL_FAILURE } from './rerunGuard.ts';
 import type { Config } from './config.ts';
 import type { Identity } from './identity.ts';
@@ -48,6 +48,8 @@ const HARD_LOW_REMAINING = 150;
 const COMPILE_READS_PER_LOOK = 6;
 const COMPILE_READ_DAYS = 14;
 const COMPILE_READ_TRIES = 3;
+/** ffu's jobs that run tests through its rerunning runner: `test (Windows)`, `check (Linux)`, `check-oracle`. */
+const FFU_TEST_JOB_RE = /^(?:test|check)(?: \(|-oracle)/;
 
 /** Choose how many backfill runs to fetch per repo in one look based on remaining GitHub REST budget. */
 export function backfillBudgetFor(remaining: number | undefined): number {
@@ -701,7 +703,8 @@ export class CiMetricsCollector {
   }
 
   /**
-   * w10304, w10546: whether a red main batch failed to compile or died to a machine/OOM kill is only in its jobs' logs
+   * w10304, w10546, w10822: whether a red main batch failed to compile, died to a machine/OOM kill, or failed a test that then
+   * passed alone is only in its jobs' logs
    * (ffu builds inside its test steps, and OOM kills happen before/outside culprit verdicts), so each is read once, one at
    * a time. A log that cannot be read is tried again on later looks, then counted as saying nothing.
    */
@@ -717,17 +720,22 @@ export class CiMetricsCollector {
       let error: string | null = null;
       let machineKill: string | null = null;
       let sawRealFailure = false;
+      const reruns: RerunVerdicts[] = [];
       try {
         for (const id of run.jobs) {
           const log = (await jobLog(repo, id)) ?? '';
           if (!error) error = compileErrorIn(log);
           if (error) break;
+          reruns.push(rerunVerdictsIn(log));
           if (REAL_FAILURE.test(log)) sawRealFailure = true;
           if (!machineKill) {
             const mf = classifyMachineFailure({ conclusion: 'failure' }, log);
             if (mf) machineKill = `${mf.kind}: ${mf.reason}`;
           }
         }
+        // w10822: on main a test that passes alone does not fail its job, so its verdict is in a green job's log.
+        const green = repo === FFU_REPO && !error ? run.greenJobs.filter((j) => FFU_TEST_JOB_RE.test(j.name)) : [];
+        for (const j of green) reruns.push(rerunVerdictsIn((await jobLog(repo, j.id)) ?? ''));
       } catch (e) {
         const tries = (this.logTries.get(key) ?? 0) + 1;
         this.logTries.set(key, tries);
@@ -737,6 +745,8 @@ export class CiMetricsCollector {
       this.logTries.delete(key);
       await h.noteCompileErrorApart(repo, run.runId, run.attempt, error ?? '');
       await h.noteMachineKillApart(repo, run.runId, run.attempt, !error && !sawRealFailure && machineKill ? machineKill : '');
+      const joined = joinReruns(reruns);
+      await h.noteRerunsApart(repo, run.runId, run.attempt, joined.failed.length || Object.keys(joined.passed).length ? JSON.stringify(joined) : '');
     }
   }
 

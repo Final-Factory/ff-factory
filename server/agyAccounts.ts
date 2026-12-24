@@ -25,7 +25,7 @@ import {
   type VaultEntryMeta,
 } from "./vault.ts";
 import { PINNED_AGY } from "./uvGhPin.ts";
-import type { AgyAccountHealth, AgyPlan, AgyQuotaGroup, AgySignInView, UsageMeter } from "../shared/types.ts";
+import type { AgyAccountHealth, AgyPlan, AgyQuotaGroup, AgySignInView, UsageMeter, VaultShare } from "../shared/types.ts";
 
 /** How often each sign-in's quota is read when the portal gives no interval (AgyDeps.checkEveryMs). */
 export const AGY_CHECK_EVERY_MS = 15 * 60_000;
@@ -842,8 +842,8 @@ export class AgySignIn {
     this.cur = undefined;
   }
 
-  /** Start agy's sign-in and wait for its Google link (up to a minute). */
-  async start(name: string, owner: string | undefined): Promise<AgySignInView> {
+  /** Start agy's sign-in and wait for its Google link (up to a minute). Defaults to `share: 'anyone'` (portal pool, w10804). */
+  async start(name: string, owner: string | undefined, share: VaultShare = "anyone"): Promise<AgySignInView> {
     const v = this.view();
     if (
       v &&
@@ -870,6 +870,7 @@ export class AgySignIn {
       id: crypto.randomBytes(6).toString("hex"),
       name,
       ...(owner ? { owner } : {}),
+      share,
       state: "starting",
       startedAt: this.now(),
     };
@@ -985,7 +986,7 @@ export class AgySignIn {
         kind: "antigravity",
         value: bundle!,
         ...(c.view.owner ? { owner: c.view.owner } : {}),
-        share: "owner",
+        share: c.view.share ?? "anyone",
       });
     } catch (e) {
       this.end(

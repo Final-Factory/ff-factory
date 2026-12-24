@@ -49,10 +49,6 @@ export type TakeSweepMode = 'off' | 'warn' | 'on';
 export const TAKE_SWEEP_KEEP_HOURS = 1;
 /** lowCacheSettleMinutes' default: nothing written within this long goes. */
 export const TAKE_SWEEP_SETTLE_MS = 15 * 60_000;
-/** The whole sweep's limit, plan and delete; the take goes on without it past this. */
-export const TAKE_SWEEP_TIMEOUT_MS = 120_000;
-/** In warn (the default everywhere): a take runs inside an agent's 2 min tool call, so a measurement may not hold it long. */
-export const TAKE_SWEEP_WARN_TIMEOUT_MS = 45_000;
 export const TAKE_SWEEP_LOG = TAKE_SWEEP_LOG_FILE;
 const GB = 1024 ** 3;
 

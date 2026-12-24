@@ -606,22 +606,6 @@ export function jobArgs(appDir: string, nodeArgs: string[]): string[] {
   return [...nodeArgs, path.join(f.src, 'scripts', 'worker', 'linkJob.ts'), '--job', f.job];
 }
 
-/** A result the job left that the portal has not been sent, or undefined. */
-export function pendingReport(appDir: string): LinkUpdateReport | undefined {
-  const f = updateFiles(appDir);
-  const job = readJson<UpdateJob>(f.job);
-  const r = readJson<LinkUpdateReport>(f.result);
-  if (!job || job.reported || !r || r.id !== job.id) return undefined;
-  return r;
-}
-
-/** The result went to the portal: the job is kept (the next update replaces it), marked so it is not sent again. */
-export function markReported(appDir: string, id: string) {
-  const f = updateFiles(appDir);
-  const job = readJson<UpdateJob>(f.job);
-  if (job?.id === id) writeJson(f.job, { ...job, reported: true });
-}
-
 export interface SelfUpdaterDeps {
   root?: string;
   appDir: string;

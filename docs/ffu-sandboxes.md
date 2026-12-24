@@ -889,6 +889,30 @@ the slot (cargo reads `.cargo/config.toml` from the working folder up, not from 
 named `$repo/target/<dir>` itself (before ffu PR #1154 the three scripts above did). LothDesktop, 2026-11-25: 828 MB to
 1.9 GB in three held slots, two untouched for 9 days. Tests: `ffuSlots.test.ts`, `ffuSlotCheck.test.ts` (w5796).
 
+## Seven crates unoptimised (w10332)
+
+A slot builds `ffu-server`, `ffu-client`, `ffu-headless`, `ffu-agent`, `ffu-bots`, `ffu-gateway` and `ffu-mcp` at opt-level 0
+in dev and test builds, as ffu's pull request gate does (ffu `docs/ci-runners.md`, "The gate's opt-levels"). The slot's
+`.cargo/config.toml` says so (`SLOT_OPT0_CRATES` in `machine/ffuSlots.ts`; keep the list equal to `FFU_CARGO_CONFIG` in ffu's
+`ci.yml`). The simulation crates stay at 3, every other crate at `Cargo.toml`'s level, and release builds are untouched.
+
+Measured on biscuit, 2026-12-24, ffu 51326b56e, 6 build jobs, exclusive bench tickets, two alternating rounds (w10612): a
+one-line edit, then the edited package's test build.
+
+| Edit | Build before | Build with the seven at 0 | Server's tests, before / after |
+|---|---|---|---|
+| client | 43.7 to 46.3 s | 23.3 to 26.9 s | not run |
+| server | 34.3 s (one clean run) | 14.8 to 17.5 s | 66.2 to 68.0 / 66.7 to 66.9 s |
+| sim | 106.1 to 106.2 s | 89.8 to 90.2 s | 66.9 to 67.5 / 66.6 to 66.8 s |
+
+The client's tests were not timed there. In ffu's gate on loth2400 its test binaries took 53 s in all with the seven at 0 (one
+run), against 40 to 88 s in seven of nine ordinary gates (the other two: 289 and 448 s).
+
+- The price: these seven no longer hit the compile cache entries main's builds write, so the first build after a switch to new
+  main code compiles them. Every other crate hits as before: sccache hashes `CARGO_*` variables, not cargo's config files.
+- A dev-built `ffu` or `ffu-server` runs its own code unoptimised: time a release build.
+- For one command at `Cargo.toml`'s level: `cargo test --config profile.dev.package.ffu-client.opt-level=1 ...`.
+
 ## Incremental off (w5499)
 
 Since w5499 a slot builds with cargo's incremental compilation off, as ffu CI does (`ci.yml`, `CARGO_INCREMENTAL: 0`): the

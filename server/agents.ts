@@ -1085,7 +1085,7 @@ export class Agents {
       if (p.paused) this.pauses.onPause(id);
       else {
         this.pauses.onUnpause(id);
-        void sessions.drain();
+        sessions.drainSliced();
         // w2277: the timed pass looks at once, so work waiting on a big computer moves to the unpaused small one.
         this.blockerWatch?.kick();
         this.orchestrators?.capacityMayHaveFreed(`${id} unpaused from its tray app`);
@@ -1134,7 +1134,7 @@ export class Agents {
         }
       },
       notify: (text) => this.orchestrators?.toDispatcher(text),
-      kick: () => void sessions.drain(),
+      kick: () => sessions.drainSliced(),
       markBuild: (w, sessionId, machineId) => {
         if (w.build || needsOf(w) === 'agent') return;
         this.orchestrators?.ledgerEdit(w.id, `its worker ${sessionId} declared a build on ${machineId}: it builds a player, so it is placed on ${buildOf(this.placement()).join(' > ')} first (w1606)`, (x) => {
@@ -1255,7 +1255,7 @@ export class Agents {
       save: (info) => store.putSession(info),
       saveMachine: (m) => store.putMachine(m),
       note: (id, text) => void store.append(id, { kind: 'system', text }),
-      drain: () => void sessions.drain(),
+      drain: () => sessions.drainSliced(),
       report: (text) => machines.report?.(text),
       freed: (what) => this.orchestrators.capacityMayHaveFreed(what),
       canSave: (m) => machines.canSaveWork(m),
@@ -1690,7 +1690,11 @@ export class Agents {
     // A worker of an open request failing (a sandbox that never came up, a crash) is news for the dispatcher.
     bus.on('event', (e) => e.type === 'session' && this.orchestrators.workerStatus(e.session));
     // w9304: a worker whose resume found its conversation gone starts again in a fresh one, with a hand-off.
-    bus.on('event', (e) => e.type === 'session' && this.healLostConversation(e.session));
+    bus.on('event', (e) => {
+      if (e.type !== 'session') return;
+      this.healLostConversation(e.session);
+      this.noteWorkerRuntimeError(e.session);
+    });
     sessions.events.on('ended', (s: SessionHandle) => this.onAgentEnded(s));
     sessions.events.on('permission', (s: SessionHandle, p: { toolName: string; input: unknown }) => this.onWorkerPermission(s, p));
     // w3686: a worker's temp folder is over its threshold: one line in each open request it serves (the worker was told by its own hook).
@@ -4639,11 +4643,35 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     });
   }
 
+  /** w10804: consecutive non-quota runtime errors per worker session & engine, for fallback after 1 retry. */
+  private readonly workerRuntimeErrors = new Map<string, { engine: ModelEngine; count: number; detail: string; lastStatus: SessionInfo['status']; at: number }>();
+
+  /** w10804: record or clear consecutive non-quota runtime errors for a worker session. */
+  noteWorkerRuntimeError(info: SessionInfo): void {
+    if (info.kind !== 'worker' || !info.machineId) return;
+    if (info.status === 'idle') {
+      this.workerRuntimeErrors.delete(info.id);
+      return;
+    }
+    if (info.status === 'running' || info.status === 'starting') {
+      const prev = this.workerRuntimeErrors.get(info.id);
+      if (prev) prev.lastStatus = info.status;
+      return;
+    }
+    if (info.status !== 'error' || !info.statusDetail || info.conversationLost?.heal) return;
+    const engine = engineOf(info.model ?? autoWorkerModel(this.cfg));
+    const prev = this.workerRuntimeErrors.get(info.id);
+    if (prev && prev.engine === engine && prev.lastStatus === 'error' && prev.detail === info.statusDetail) return;
+    const count = prev && prev.engine === engine ? prev.count + 1 : 1;
+    this.workerRuntimeErrors.set(info.id, { engine, count, detail: info.statusDetail, lastStatus: 'error', at: Date.now() });
+  }
+
   /** A worker's process was started on another model (machines.hooks.modelMoved): logged like a token switch (w1745), when it had a conversation to keep. */
   private modelMoved(info: SessionInfo, from: string | undefined, why: string): void {
     const to = info.model ?? '';
     this.modelTried.set(info.id, to);
     this.dueMemo = undefined;
+    if (from && engineOf(from) !== engineOf(to)) this.workerRuntimeErrors.delete(info.id);
     if (!info.sdkSessionId) return; // its first process: a start, not a switch
     const requests = this.orchestrators.requestsInHand(info.id).map((w) => w.id);
     // w9491: from Gemini to Claude there is no conversation to keep (machines.ts sends a hand-off instead).
@@ -4669,7 +4697,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     this.poolsPassMemo = ctx && typeof ctx.vault.pools === 'function'
       ? ctx.vault.pools({ usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, now: ctx.now, reservedFor: ctx.reservedFor })
       : undefined;
-    this.agyForPassMemo = new Map();
+    this.claudePoolForPassMemo = new Map();
+    this.agyPickPassMemo = new Map();
     try {
       for (const i of this.store.sessions.values()) {
         if (i.kind !== 'worker' || !i.machineId || i.modelPinned || i.status === 'error') continue;
@@ -4685,21 +4714,42 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       }
     } finally {
       this.poolsPassMemo = undefined;
-      this.agyForPassMemo = undefined;
+      this.claudePoolForPassMemo = undefined;
+      this.agyPickPassMemo = undefined;
     }
     this.dueMemo = { at: Date.now(), list: out };
     return out;
   }
   private dueMemo: { at: number; list: ModelMoveDue[] } | undefined;
   private poolsPassMemo: ReturnType<NonNullable<ReturnType<typeof vaultContext>>['vault']['pools']> | undefined;
-  private agyForPassMemo: Map<string, { entry: { name: string } } | undefined> | undefined;
+  private claudePoolForPassMemo: Map<string, ReturnType<NonNullable<ReturnType<typeof vaultContext>>['vault']['claudePoolFor']>> | undefined;
+  private agyPickPassMemo: Map<string, { entry?: { name: string }; held?: { why: string; next?: string } } | undefined> | undefined;
 
-  private cachedAgyFor(ctx: NonNullable<ReturnType<typeof vaultContext>>, pool: string | undefined): { entry: { name: string } } | undefined {
-    if (!this.agyForPassMemo) return ctx.vault.agyFor?.(pool);
-    const key = (pool ?? '').toLowerCase();
-    if (this.agyForPassMemo.has(key)) return this.agyForPassMemo.get(key);
-    const got = ctx.vault.agyFor?.(pool);
-    this.agyForPassMemo.set(key, got);
+  private cachedPickAgy(
+    ctx: NonNullable<ReturnType<typeof vaultContext>>,
+    person: string | undefined,
+    poolPref: string | undefined,
+    ownPoolOnly = false,
+  ): { entry?: { name: string }; held?: { why: string; next?: string } } | undefined {
+    const key = `${(person ?? '').toLowerCase()}|${(poolPref ?? '').toLowerCase()}|${ownPoolOnly ? '1' : '0'}`;
+    if (this.agyPickPassMemo?.has(key)) return this.agyPickPassMemo.get(key);
+    let got: { entry?: { name: string }; held?: { why: string; next?: string } } | undefined;
+    if (typeof ctx.vault.pickAgy === 'function') {
+      const live = ctx.liveOnNow?.() ?? ctx.liveOn;
+      got = ctx.vault.pickAgy(person, {
+        poolPref,
+        ownPoolOnly,
+        agyInfo: ctx.agyInfo,
+        agyHeld: ctx.agyHeld,
+        ...(live ? { liveOn: (fp: string) => live(fp) } : {}),
+        offsetHours: ctx.limits?.()?.resetOffsetHours,
+        now: ctx.now?.(),
+      });
+    } else {
+      const legacy = ctx.vault.agyFor?.(poolPref ?? person);
+      got = legacy ? { entry: legacy.entry } : undefined;
+    }
+    this.agyPickPassMemo?.set(key, got);
     return got;
   }
 
@@ -4758,6 +4808,23 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // cleanup revival, a dispatch, a check-in) restarts it on its person's usable account, or queues it on the pool as a new job.
     const unusable = i.account && !isMidTurn(i) ? this.tokenUnusable?.(i.account) : undefined;
     if (unusable) return `its process runs on ${unusable}, which the Claude token pool skips for every new job, so it restarts on its person's usable account before this turn (w1375)`;
+    // w10804: live idle agy worker whose current Google sign-in is now capped/unhealthy rotates to another free Google sign-in.
+    if (i.account?.startsWith('agy:') && !isMidTurn(i)) {
+      const ctx = vaultContext();
+      const fp = i.account.slice(4);
+      const cur = ctx?.vault.agySignIns?.().find((x) => x.entry.fingerprint === fp);
+      if (cur && ctx) {
+        const curHeld = ctx.agyHeld?.(cur.entry.name) || ctx.agyInfo?.(cur.entry.name)?.unhealthy;
+        if (curHeld) {
+          const wantPerson = this.tokenUserOf(i.id) ?? i.ranFor ?? i.requestedBy?.userId;
+          const poolPref = wantPerson ? (ctx.poolOf?.(wantPerson) ?? wantPerson) : undefined;
+          const next = this.cachedPickAgy(ctx, wantPerson, poolPref);
+          if (next?.entry && next.entry.name !== cur.entry.name) {
+            return `its Google sign-in ${cur.entry.name} is unavailable (${curHeld.why}), so it rotates to ${next.entry.name} before this turn (w10804)`;
+          }
+        }
+      }
+    }
     if (!i.ranFor) return undefined;
     const want = this.tokenUserOf(i.id) ?? i.requestedBy?.userId;
     if (!want) return undefined;
@@ -4912,7 +4979,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const people = this.identity.list().map((u) => u.userId);
     person = people.find((u) => isSamePerson(u, person)) ?? person;
     const before = this.poolOf(person);
-    const pools = withPool(this.store.settings.pool, person, from, people, (u) => this.hasPool?.(u) ?? false);
+    const ctx = vaultContext();
+    const hasEntry = (name: string) =>
+      !!ctx?.vault.list().some((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && e.name.toLowerCase() === name.toLowerCase() && (e.share === 'anyone' || isSamePerson(e.owner, person)));
+    const pools = withPool(this.store.settings.pool, person, from, people, (u) => this.hasPool?.(u) ?? false, ctx ? hasEntry : undefined);
     this.store.putSettings({ pool: pools });
     const after = this.poolOf(person);
     if (!isSamePerson(before, after)) {
@@ -4956,18 +5026,40 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const ctx = vaultContext();
     if (!ctx || typeof ctx.vault.pools !== 'function') return {}; // no vault (tests, a dry run): nothing to judge, so Claude is not skipped
     if (!person) return { out: 'no pool' };
-    const pool = (ownPool ? person : (ctx.poolOf?.(person) ?? person)).toLowerCase();
-    const pools = this.poolsPassMemo ?? ctx.vault.pools({ usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, now: ctx.now, reservedFor: ctx.reservedFor });
-    const list = pools.get(pool) ?? [];
-    if (!list.length) return { out: `${pool}'s pool has no Claude token` };
+    const poolPref = ownPool ? person : (ctx.poolOf?.(person) ?? person);
+    const poolKey = `${person.toLowerCase()}|${poolPref.toLowerCase()}|${ownPool ? '1' : '0'}`;
+    let list: { entry: { name: string }; view: import('./tokenPool.ts').PoolView }[];
+    if (typeof ctx.vault.claudePoolFor === 'function') {
+      const cached = this.claudePoolForPassMemo?.get(poolKey);
+      if (cached) {
+        list = cached;
+      } else {
+        const computed = ctx.vault.claudePoolFor(person, {
+          poolPref,
+          ownPoolOnly: ownPool,
+          usageOf: ctx.usageOf,
+          liveOn: ctx.liveOnNow?.() ?? ctx.liveOn,
+          limits: ctx.limits,
+          now: ctx.now,
+          reservedFor: ctx.reservedFor,
+        });
+        this.claudePoolForPassMemo?.set(poolKey, computed);
+        list = computed;
+      }
+    } else {
+      const pools = this.poolsPassMemo ?? ctx.vault.pools({ usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, now: ctx.now, reservedFor: ctx.reservedFor });
+      list = pools.get(poolPref.toLowerCase()) ?? [];
+    }
+    const poolLabel = poolPref.toLowerCase() === 'pool' || poolPref.toLowerCase() === 'own-first' ? 'portal' : poolPref.toLowerCase();
+    if (!list.length) return { out: `${poolLabel}'s pool has no Claude token` };
     const avail = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
     if (!avail.length) {
       const allRefused = list.every((t) => t.view.refused);
-      return { out: allRefused ? `${pool}'s Claude pool is refused` : `${pool}'s Claude pool is used up` };
+      return { out: allRefused ? `${poolLabel}'s Claude pool is refused` : `${poolLabel}'s Claude pool is used up` };
     }
     const runnable = avail.filter((t) => poolViewUsable(t.view));
     if (opts.worker && !runnable.length) {
-      return { out: `${pool}'s Claude pool is held (${avail[0].view.why})` };
+      return { out: `${poolLabel}'s Claude pool is held (${avail[0].view.why})` };
     }
     const best = (runnable.length ? runnable : avail)[0];
     const nowMs = ctx.now?.() ?? Date.now();
@@ -5013,9 +5105,19 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           engine: 'claude',
           label: 'Claude',
           workerOut: (person, opts) => {
-            // Live idle Claude workers keep their warm prompt cache under a 5-hour hold; accountMove/tokenStop stops
-            // them if their token is retired/exhausted/refused, after which they resume as !live.
-            if (opts.live || !person) return undefined;
+            // w10804: persistent non-quota runtime errors on Claude fall back after 1 retry.
+            if (!opts.live && opts.info?.status === 'error' && opts.info.statusDetail) {
+              if (/rate.?limit|usage.?limit|overloaded|\b429\b|quota|exhausted/i.test(opts.info.statusDetail)) {
+                return { why: `Claude turn failed on quota/limit: ${clip(opts.info.statusDetail.replace(/\s+/g, ' '), 120)}` };
+              }
+              const errRec = this.workerRuntimeErrors.get(opts.info.id);
+              if (errRec && errRec.engine === 'claude' && errRec.count >= 2) {
+                return { why: `Claude failed persistently after retry (${clip(opts.info.statusDetail.replace(/\s+/g, ' '), 120)})` };
+              }
+            }
+            if (!person) return undefined;
+            // w10804: allow idle Claude workers on 5-hour holds (and retired/exhausted/refused pools) to shift to
+            // Gemini when Gemini has headroom (pickFallbackModel only moves when another provider has room).
             const st = this.claudePool(person, !!opts.ownPool, { worker: true });
             return st.out ? { why: st.out } : undefined;
           },
@@ -5040,19 +5142,33 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
             }
             if (held) return { why: `${AGY_CAP_MOVE_WHY} (${clip(held, 160)})`, cap: true };
             if (opts.info) {
-              // Existing worker on agy: move off only when its sign-in's quota is used up or its last turn errored on
-              // quota/limit (never merely because no vault/sign-in is mounted in this context, preserving w9304/w9491).
+              // Existing worker on agy: move off when all eligible Google sign-ins are out/capped/unhealthy,
+              // or on quota/rate-limit error, or (w10804) on persistent non-quota runtime errors after 1 retry.
               const ctx = vaultContext();
               if (ctx) {
-                const pool = person ? (opts.ownPool ? person : (ctx.poolOf?.(person) ?? person)) : undefined;
-                const got = this.cachedAgyFor(ctx, pool);
-                if (got) {
-                  const q = this.agyQuota?.(got.entry.name, ctx.limits?.()?.resetOffsetHours);
-                  if (q?.out) return { why: `Gemini is unavailable (${clip(`${got.entry.name}: ${q.out}`, 160)})` };
+                const poolPref = person ? (opts.ownPool ? person : (ctx.poolOf?.(person) ?? person)) : undefined;
+                const picked = this.cachedPickAgy(ctx, person, poolPref, !!opts.ownPool);
+                if (picked) {
+                  if (!picked.entry) {
+                    return { why: `Gemini is unavailable (${clip(picked.held?.why ?? 'no Google sign-in available', 160)})` };
+                  }
+                  const q = this.agyQuota?.(picked.entry.name, ctx.limits?.()?.resetOffsetHours);
+                  if (q?.out) {
+                    // Check if another candidate in the pool is usable before declaring agy out (for tests mocking agyQuota).
+                    const others = ctx.vault.agyCandidatesFor?.(person, { poolPref, ownPoolOnly: !!opts.ownPool }) ?? [];
+                    const alt = others.find((c) => c.entry.name !== picked.entry!.name && !this.agyQuota?.(c.entry.name, ctx.limits?.()?.resetOffsetHours)?.out);
+                    if (!alt) return { why: `Gemini is unavailable (${clip(`${picked.entry.name}: ${q.out}`, 160)})` };
+                  }
                 }
               }
-              if (!opts.live && opts.info.status === 'error' && /resource_exhausted|quota|rate.?limit|usage.?limit|\b429\b|exhausted/i.test(opts.info.statusDetail ?? '')) {
-                return { why: `Gemini is unavailable (Gemini turn failed on quota/limit: ${clip((opts.info.statusDetail ?? '').replace(/\s+/g, ' '), 120)})` };
+              if (!opts.live && opts.info.status === 'error' && opts.info.statusDetail) {
+                if (/resource_exhausted|quota|rate.?limit|usage.?limit|\b429\b|exhausted/i.test(opts.info.statusDetail)) {
+                  return { why: `Gemini is unavailable (Gemini turn failed on quota/limit: ${clip(opts.info.statusDetail.replace(/\s+/g, ' '), 120)})` };
+                }
+                const errRec = this.workerRuntimeErrors.get(opts.info.id);
+                if (errRec && errRec.engine === 'agy' && errRec.count >= 2) {
+                  return { why: `Gemini is unavailable (Antigravity CLI failed persistently after retry: ${clip(opts.info.statusDetail.replace(/\s+/g, ' '), 120)})` };
+                }
               }
               return undefined;
             }
@@ -5124,24 +5240,51 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     const ctx = vaultContext();
     if (!ctx) return { out: 'no vault' };
-    let got: { entry: { name: string } } | undefined;
-    let whose: string;
     const pin = o.coordinator ? this.cfg.orchestrator.agySignIn : undefined;
-    if (pin) {
-      // config orchestrator.agySignIn: the one sign-in every coordinator runs on (w8996)
-      got = ctx.vault.agyForPin?.(pin);
+    if (pin && !pin.trim().startsWith('pool:')) {
+      // config orchestrator.agySignIn: a specific pinned sign-in for every coordinator (w8996)
+      const got = ctx.vault.agyForPin?.(pin);
+      if (!got) return { out: `no Antigravity sign-in in config orchestrator.agySignIn (${pin})` };
+      const q = this.agyQuota?.(got.entry.name, ctx.limits?.()?.resetOffsetHours) ?? {};
+      return q.out ? { out: `${got.entry.name}: ${q.out}` } : q;
+    }
+    let person: string | undefined;
+    let poolPref: string | undefined;
+    let ownPoolOnly = false;
+    let whose: string;
+    if (pin && pin.trim().startsWith('pool:')) {
+      person = pin.trim().slice(5);
+      poolPref = person;
+      ownPoolOnly = true;
       whose = `config orchestrator.agySignIn (${pin})`;
     } else if (o.dispatcher) {
-      got = this.cachedAgyFor(ctx, this.identity.systemPayer().userId);
+      person = this.identity.systemPayer().userId;
+      poolPref = person;
       whose = "the system payer's pool";
     } else {
-      const pool = o.person ? (o.ownPool ? o.person : (ctx.poolOf?.(o.person) ?? o.person)) : undefined;
-      got = this.cachedAgyFor(ctx, pool);
-      whose = `${pool ?? 'nobody'}'s pool`;
+      person = o.person;
+      poolPref = o.person ? (o.ownPool ? o.person : (ctx.poolOf?.(o.person) ?? o.person)) : undefined;
+      ownPoolOnly = !!o.ownPool;
+      whose = `${poolPref ?? 'nobody'}'s pool`;
     }
-    if (!got) return { out: `no Antigravity sign-in in ${whose}` };
-    const q = this.agyQuota?.(got.entry.name, ctx.limits?.()?.resetOffsetHours) ?? {};
-    return q.out ? { out: `${got.entry.name}: ${q.out}` } : q;
+    const picked = this.cachedPickAgy(ctx, person, poolPref, ownPoolOnly);
+    if (!picked) return { out: `no Antigravity sign-in in ${whose}` };
+    if (!picked.entry) {
+      return { out: picked.held?.why ?? `no Antigravity sign-in available in ${whose}`, ...(picked.held?.next ? { resetsAt: picked.held.next } : {}) };
+    }
+    const offsetHours = ctx.limits?.()?.resetOffsetHours;
+    const q = this.agyQuota?.(picked.entry.name, offsetHours) ?? {};
+    if (q.out) {
+      // Fallback check across other eligible candidates if agyQuota was mocked without ctx.agyInfo
+      const others = ctx.vault.agyCandidatesFor?.(person, { poolPref, ownPoolOnly }) ?? [];
+      for (const c of others) {
+        if (c.entry.name === picked.entry.name) continue;
+        const cq = this.agyQuota?.(c.entry.name, offsetHours) ?? {};
+        if (!cq.out) return cq;
+      }
+      return { out: `${picked.entry.name}: ${q.out}` };
+    }
+    return q;
   }
 
   /** w9100: a list's tiers as kept, and whether it is Auto. */
