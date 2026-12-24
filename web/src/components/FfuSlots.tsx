@@ -6,7 +6,7 @@ import { Chip, Icon } from './ui';
 import { DetailsSection } from './PanelChrome';
 
 const GB = 1024 ** 3;
-const TONE: Record<ReturnType<typeof slotState>, Tone> = { free: 'green', held: 'blue', stale: 'amber' };
+const TONE: Record<ReturnType<typeof slotState>, Tone> = { free: 'green', held: 'blue', stale: 'amber', retiring: 'grey' };
 const HOLDER: Record<NonNullable<FfuSlotView['holderIs']>, string> = { live: 'runs', stopped: 'stopped', gone: 'gone', unknown: 'not known' };
 
 /**
@@ -27,7 +27,7 @@ export function FfuSlotsSection({ app, report, now }: { app: AppState; report: F
               <div className="ffu-slot-head">
                 <Icon name="tools" size={13} />
                 <span className="mono">{s.id}</span>
-                <Chip tone={TONE[st]} title={st === 'stale' ? 'Held, but another worker may take it now: its holder finished, stopped or left it unused past its limit (w5885)' : undefined}>
+                <Chip tone={TONE[st]} title={st === 'stale' ? 'Held, but another worker may take it now: its holder finished, stopped or left it unused past its limit (w5885)' : st === 'retiring' ? "Released, and above this computer's count: its daemon saves what is unsaved and removes it (w10899)" : undefined}>
                   {st}
                 </Chip>
                 {s.targetBytes !== undefined && (

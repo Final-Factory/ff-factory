@@ -828,6 +828,8 @@ export interface FfuSlotView {
   contended?: boolean;
   /** w8597: freed on the shorter limits and still unused: the daemon's sweep marks it checked, so a Low worker's take may reset it. */
   recheck?: boolean;
+  /** w10899: above the computer's count (shared/ffuSlotCount.ts): free to nobody, and removed once nobody holds it. */
+  over?: boolean;
   /** Why it is or is not free, as `ffu-slot list` says it. Left out of the page state (server/ffuSlotsView.ts pageStats). */
   why?: string;
   /** Its target's size as the daemon's last clean-up pass measured it (bytes), and when (ISO); absent: not measured yet. */
@@ -838,8 +840,10 @@ export interface FfuSlotView {
 export interface FfuSlotsReport {
   /** When the daemon judged them (ISO). */
   at: string;
-  /** The slots a machine may make (FF_FFU_SLOTS_MAX). */
+  /** The slots a machine may have: its count (w10899, shared/ffuSlotCount.ts), as the portal reads it the lower of the count set and the daemon's. */
   max: number;
+  /** w10899: the daemon's own count, on the portal only, when it is not `max`. */
+  reportedMax?: number;
   slots: FfuSlotView[];
   /** w10337: the GB the holders' builds taken in the last hour still have to write; absent: none, a daemon from before it, or takes that do not wait for the disk. */
   pendingGB?: number;
@@ -1482,6 +1486,8 @@ export interface Machine {
    * GPU work, BEAST no load tests); an entry with on: false turns a default off.
    */
   workSettings?: import('./workSettings.ts').WorkSettingsRecord;
+  /** w10899: how many ffu build slots it may have, as machine_settings ffuBuildSlots set it, with who, why and when. No entry: the default, 4. */
+  ffuSlotCount?: import('./ffuSlotCount.ts').FfuSlotCountEntry;
   /**
    * w9551: how many CI runners of each kind it runs, as ci_runners set them, with who, why and when. A kind with no entry
    * takes its default (shared/ciRunnerCounts.ts CI_RUNNER_COUNT_DEFAULTS), else all its runners.

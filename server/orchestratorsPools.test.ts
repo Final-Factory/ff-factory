@@ -1465,6 +1465,28 @@ test('w1944 as it happened: an MP scenario fix is not WRONG beside a free Mac, s
   assert.equal((await call(dispatcher().info, 'decide_work', { id: 'w2', action: 'queue', note: 'later' })).isError, true);
 });
 
+test('w10887: a long queue\'s capacity ping writes 20 fitting requests in full and the rest as ids, and each reason for no room once', async (t) => {
+  const { store, agents, o, dispatcher, heard } = setup(t);
+  const at = (n: number) => new Date(Date.parse(T0) + n * 1000).toISOString();
+  for (let n = 1; n <= 25; n++) store.putWork(queuedItem(`w${n}`, `Blueprint paste keeps filter ${n}`, 'normal', at(n)));
+  for (let n = 31; n <= 33; n++) store.putWork(queuedItem(`w${n}`, `Nightly: fix MP-tutorial-e2e-loth ${n}`, 'normal', at(n)));
+  const f: RoomNow = { game: ['m5'], agent: ['m5'], held: [], fit: { m5: { platform: 'darwin' } } };
+  agents.roomNow = () => f.game;
+  agents.roomFacts = () => f;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  o.capacityMayHaveFreed('sandbox m5/slot3 released');
+  t.mock.timers.tick(30_000);
+  // A long queue's pass gives the event loop back between its slices (w10772), so the ping comes some immediates later.
+  const pings = () => heard(dispatcher().info.id, '[ledger] Capacity may have freed').map((e) => e.text);
+  for (let n = 0; n < 5000 && !pings().length; n++) await new Promise((r) => setImmediate(r));
+  t.mock.timers.reset();
+  const ping = pings()[0] ?? '';
+  assert.deepEqual(pingOrder(ping), Array.from({ length: 20 }, (_, i) => `w${i + 1}`), 'the first 20, in order, in full');
+  assert.match(ping, /; and 5 more that fit, in the same order \(list_work id has each\): w21, w22, w23, w24, w25\. Queued with no room/);
+  assert.match(ping, /Queued with no room for them now: w31, w32, w33 \(m5 is a Mac, which refuses the multiplayer client its MP scenario starts \(w665\)\)\. Start what fits now/);
+  assert.equal(ping.split('m5 is a Mac').length - 1, 1, 'the reason once');
+});
+
 test('w1944: the capacity ping names the room a queued request cannot use, lets urgent work that fits past the hourly cap, and is never held past two minutes by a stream of events', async (t) => {
   const { store, agents, o, dispatcher, heard } = setup(t);
   store.putWork(queuedItem('w1', 'Nightly: fix MP-tutorial-e2e-loth', 'urgent'));

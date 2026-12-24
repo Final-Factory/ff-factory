@@ -360,6 +360,13 @@ daemon.json `"env"`.
   `linkRefused`), saying it is locked out, not offline. The token only names the machine; the request stays refused.
   Without this a refused machine would look like any offline one, whose alert says to ask nobody.
 
+  **A second daemon with a replaced credential is named** (w8913): a machine's new credential (a re-issue, a deploy, the
+  hub assigning it to a project) replaces its old one, whose hash stays in `machine-tokens.json` as `was:<id>`. It opens
+  nothing. A refused dial that presents it is logged as `... it presents <id>'s replaced credential`, and when such dials go
+  on for 15 minutes while the machine is connected, the orchestrator and the host's devices are told, once a day
+  (`replacedDialAlert`, `server/machines.ts` `replacedDial`): an older install nobody stopped. Only the last replaced
+  credential is known, and a revoke forgets it.
+
   **Recovery, with no person anywhere** (both owners away), first route first; each brings every refused daemon back on
   its next redial (a daemon redials forever after a refusal, at most about 37.5 s apart: 30 s with up to 25% jitter,
   `reconnectDelayMs`, `machine/daemon.ts`), and the portal VM runs the orchestrators, so none needs a daemon:
@@ -2480,6 +2487,8 @@ state like a drain, so it survives portal restarts), wins over the default (an `
 it (a worker there resumes elsewhere only when its own work is barred, as below). `machine_settings` with only a machine
 reads them back, and `list_machines` shows a `work settings` line for every computer: each setting on or off, and who set
 it, when and why, or `(default: ...)`.
+The same tool sets how many ffu build slots a computer has: setting `ffuBuildSlots`, value 1 to 4 or `default` (4), kept as
+`Machine.ffuSlotCount` (w10899; [ffu-sandboxes.md](ffu-sandboxes.md), "How many slots a computer has is a live setting").
 
 Where they apply (`barredWorkOf` checks noBuildWork, then noGpuWork, then noLoadTests; `kindBarOf` for a kind of work):
 game room (`busyReasons`: noBuildWork or noGpuWork), `unfitWhy` (the capacity lines and room fit), timed placement and the
