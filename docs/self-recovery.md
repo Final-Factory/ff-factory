@@ -1224,16 +1224,15 @@ newest 2 (below): a resumed worker needs at most its newest builds. And once suc
 the newest builds included (w1719, below), and while the disk is below its soft threshold after 15 minutes, a whole Library apart (w1813):
 the folder and the work in it stay, a resumed worker rebuilds the rest.
 
-**A stopped worker's pushed clone goes too (w10337).** On m3, 2026-12-24, seven stopped workers whose requests were open each held a full
-FFU checkout (about 6.7 GB in all, w10893) that GitHub has whole. Each clean-up pass now judges the git clones in such folders
-(`machine/pausedClones.ts`, every OS). A clone of 50 MB or more goes once nothing of it was used for 6 hours (1 hour while the disk
-is low), no process names the worker's folder, no check-in is due within 30 minutes, and GitHub, asked right then, has all of it:
-no change, untracked file, stash, unpushed commit or tag, no ignored file but build output, no operation under way, and no other
-clone or worktree that lives off it. Whatever cannot be read keeps it. In its place stay `FF-CLONE-REMOVED.md` (its remote,
-branch and commit) and `ff-restore-clone.sh`: `bash <clone>/ff-restore-clone.sh` fetches it back into the same folder with the
-same branches, so a resumed worker finds the way back where the clone was. Everything else in the folder stays. daemon.json
-`pausedClonesMode`: `warn` (the default) logs `clean-up: would remove a stopped worker's clone …` with its size, `on` removes,
-`off` does neither.
+**The files of a stopped worker's clone go too (w10337).** On m3, 2026-12-24, seven stopped workers whose requests were open each held
+a full FFU checkout (about 6.7 GB in all, w10893). Each clean-up pass now looks at the git clones in such folders
+(`machine/pausedClones.ts`, every OS) and takes out the checked-out files, about 60% of an FFU clone; the git folder stays whole, with
+every commit, branch, stash and setting. Git does it (`git sparse-checkout set`), and takes only tracked files that equal its
+index: an edited, untracked or ignored file stays. A clone is left alone unless nothing of it was used for 6 hours (1 hour while the
+disk is low), no process names the worker's folder or runs in it, no check-in is due within 30 minutes, 50 MB or more would go, and
+it has no uncommitted change, operation under way, worktree or submodule. `FF-CLONE-FILES-REMOVED.md` in the clone names the way
+back, which needs no network: `git sparse-checkout disable`. daemon.json `pausedClonesMode`: `warn` (the default) logs
+`clean-up: would remove the checked-out files of a stopped worker's clone …` with their size, `on` removes them, `off` does neither.
 
 **A finished worker's bulk goes too (w2223).** On 2026-10-26 LothDesktop's V: clean-up (w2219) freed 0 GB of a 60 GB
 target: the four biggest folders, about 55 GB, belonged to finished work (w1909's before/after test folders, a w2135 pair
