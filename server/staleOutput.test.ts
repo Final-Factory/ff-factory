@@ -352,3 +352,15 @@ test('w1099: the nightly roots are the lab and, beside it, a sandbox night\'s ni
   assert.deepEqual(defaultNightlyRoots(r, { FF_NIGHTLY_ROOT: path.join(r, 'lab') }), [path.join(r, 'lab'), path.join(r, 'nightly-history')]);
   assert.deepEqual(defaultNightlyRoots(undefined, {}), [], 'no worker root: none (the old places outside it are gone)');
 });
+
+test('w11118: what the steps before the pass removed counts in its totals, in the marker too, and not in a dry run', async () => {
+  const before = [{ path: '/w/tmp/ffa-1/clone', bytes: 7e9, rule: 'closed-clone', why: 'a closed worker\'s clone' }];
+  const soFar: unknown[] = [];
+  const pass = (dryRun: boolean) =>
+    cleanupPass({ opts: { stale: false, dryRun, step: (_n, _d, s) => void soFar.push(s) }, guard: { keep: [], inUse: [], home: os.tmpdir() }, mode: 'on', before, regular: async () => [], stale: async () => ({ items: [], listed: [] }) });
+  const r = await pass(false);
+  assert.equal(r.bytes, 7e9);
+  assert.deepEqual(r.removed, before);
+  assert.deepEqual(soFar[0], { removed: 1, bytes: 7e9 });
+  assert.equal((await pass(true)).bytes, 0);
+});

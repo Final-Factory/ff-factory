@@ -123,6 +123,7 @@ test('the whole start of one cell is ended while it loads; another cell and the 
   const log: string[] = [];
   const n = await endStart(one, [one, two], real(log));
   assert.ok(n >= 2, log.join('\n'));
+  await until('the portal to finish exiting', () => !alive(one.pid('portal.pid')));
   assert.ok(!alive(one.pid('portal.pid')));
   await until('the shell to be gone', () => shell.exitCode !== null || shell.signalCode !== null);
   fs.writeFileSync(path.join(one.app, 'server', 'places.ts'), OLD);
@@ -146,6 +147,7 @@ test('a portal whose shell is gone is found by its folder', { skip }, async () =
   await until('the shell to be gone', () => shell.exitCode !== null || shell.signalCode !== null);
   assert.ok(alive(c.pid('portal.pid')));
   assert.ok(await endStart(c, [c], real()) >= 1);
+  await until('the portal to finish exiting', () => !alive(c.pid('portal.pid'))); // Windows drops it from the list a moment earlier
   assert.ok(!alive(c.pid('portal.pid')));
 });
 
