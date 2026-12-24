@@ -31,6 +31,8 @@ on:
       - 'scripts/instance/new.ts'
       - 'scripts/instance/priority.ts'
       - 'scripts/instance-updater-priority.test.ts'
+      - 'scripts/instance-staged.test.ts'
+      - 'scripts/instance/staged.ts'
       - 'scripts/instance/update-all.ts'
       - 'scripts/instance/register-updater.ps1'
       - 'scripts/join.test.ts'

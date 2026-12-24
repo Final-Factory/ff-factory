@@ -17,11 +17,12 @@
 //        layout before w14): npm ci replaces node_modules under it;
 //      - first, while it still runs (w9520): installs and builds the target in a staging worktree beside its app
 //        folder, under the same time limits. An install that fails or hangs there never stops the portal;
-//      - checks the target out, runs npm ci and the web build, writes data/update.result.json (the portal's restart summary
+//      - checks the target out, renames the staged install into place and the old one aside (w10862, staged.ts; npm ci and
+//        the web build only when that cannot be done), writes data/update.result.json (the portal's restart summary
 //        tells its dispatcher how the update went), starts the task(s) and waits for /api/health to report the target;
 //      - verified: writes data/update.verified.json, so that portal updates its own machines' daemons over their links,
 //        exactly as FFF's does after a verified deploy (server/machineRollout.ts);
-//      - not verified: puts the previous commit back (checkout, npm ci, build, start), records the commit as failed for this
+//      - not verified: puts the previous commit back (checkout, the set-aside install, start), records the commit as failed for this
 //        computer and stops the batch, so the instances after it stay on code that works. A failed commit is not tried
 //        again; the next one the lead verifies is.
 //      - every npm step runs under a time limit and a no-progress check (w9520: on BEAST on 2026-12-17 Lens Scout sat 34
@@ -43,6 +44,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { raiseOwnPriority } from './priority.ts';
+import { asideDir, putTree, sealTree, STAMP, stagingDir, stampOf, TREE, treeCommit } from './staged.ts';
 
 export interface Instance {
   /** A short name (used in the log and the state). */
@@ -131,6 +133,8 @@ export interface RollMarker {
   /** How many runs have worked on this roll: 1 the roll itself, each heal adds one. */
   attempts: number;
   pid: number;
+  /** When the step was saved (w10862): the updater was alive then. */
+  stepAt?: string;
   /** A heal went back only because the lead did: the target did not fail here, so closing it marks nothing failed. */
   leadOnly?: boolean;
 }
@@ -149,8 +153,15 @@ export interface Deps {
    *  failed, a StepTimeout when one ran over its limit or made no progress (its process tree is ended first). */
   build(app: string): Promise<void> | void;
   /** w9520: the same install and build of `target` in a staging worktree beside the instance's app, while its portal
-   *  still runs; the staging folder is removed again. Throws as build does. */
+   *  still runs. The folder is kept for the roll (w10862), and removed again when this throws, as build does. */
   prepare(i: Resolved, target: string): Promise<void>;
+  /** w10862: rename a folder (fs.renameSync); staged.ts retries it. */
+  rename(from: string, to: string): void;
+  /** w10862: delete the instance's staging and set-aside folders, and nothing else. */
+  clear(i: Resolved): Promise<void>;
+  /** When this computer last started (ms), and the commit the updater itself runs, for the log. */
+  bootAt?(): number;
+  updater?: string;
   /** Stop the portal (its drain is done) and, with daemonInApp, its daemon. */
   stop(i: Resolved): Promise<void>;
   /** Start the portal's task, and the daemon's with daemonInApp. */
@@ -402,6 +413,7 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       continue;
     }
     const r = await heal(i, m, state, l, d, lead);
+    await sweep(i, state, d);
     if (r && !r.ok && r.timedOut) {
       defer(state, name, m.to, r, l, d);
       res.skipped.push(name);
@@ -423,6 +435,7 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
         d.log(`${i.name}: its portal answers again (down since ${state.down[i.name].since})`);
         delete state.down[i.name];
       }
+      if (!o.dryRun) await sweep(i, state, d); // what an updater that died after its roll left behind
       continue;
     }
     down.add(i.name);
@@ -558,6 +571,7 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       r = (await heal(i, marker, state, l, d, lead)) ?? { ok: false, note: `the roll threw: ${(e as Error)?.message ?? String(e)}; the heal found its portal answering` };
       if (!r.ok && !state.last[i.name]?.note.includes(r.note)) state.last[i.name] = { at: new Date(d.now()).toISOString(), from: prev, to: prev, ok: false, note: r.note };
     }
+    await sweep(i, state, d);
     if (!r.ok && r.timedOut) {
       defer(state, i.name, full, r, l, d);
       res.skipped.push(i.name);
@@ -594,6 +608,24 @@ function defer(state: State, name: string, target: string, r: RollResult, l: Ins
   d.log(`${name}: TIMEOUT: the roll to ${target.slice(0, 9)} timed out (${r.note}). A hung install says nothing about the commit, so it is not marked failed; ${name} tries it again after ${until}. Going on with the next instance`);
 }
 
+/**
+ * Removes the staging and set-aside folders once no roll needs them (w10862): the roll is closed, verified or not. Kept
+ * while the app folder holds folders of more than one commit, or the portal is down and its install is not its
+ * checkout's: a person may need them.
+ */
+async function sweep(i: Resolved, state: State, d: Deps) {
+  if (state.rolling?.[i.name] || ![stagingDir(i), asideDir(i)].some((x) => fs.existsSync(x))) return;
+  const tree = treeCommit(i.app);
+  if (tree === 'mixed' || (!(await d.health(`http://127.0.0.1:${i.port}`)) && tree !== d.git(i.app, ['rev-parse', 'HEAD']).out.trim())) return;
+  const began = d.now();
+  try {
+    await d.clear(i);
+    d.log(`${i.name}: removed its staging and set-aside folders (${span(d.now() - began)})`);
+  } catch (e) {
+    d.log(`${i.name}: removing its staging and set-aside folders failed (${(e as Error).message}); the next pass tries again`);
+  }
+}
+
 /** Moves the marker to each step on disk (w7265); undefined: the roll is over. */
 type Mark = (step: RollMarker['step'] | undefined) => void;
 
@@ -609,6 +641,7 @@ function markerFor(name: string, m: RollMarker, state: State, d: Deps): Mark {
     if (step && step === m.step && state.rolling?.[name] === m) return; // on disk already
     if (step) {
       m.step = step;
+      m.stepAt = new Date(d.now()).toISOString();
       (state.rolling ??= {})[name] = m;
       rollingNow = name;
     } else {
@@ -685,6 +718,29 @@ function clearAlert(state: State, name: string, why: string, d: Deps) {
   delete state.alerts[name];
 }
 
+/** How long Windows may take to write an install's files to disk by itself. */
+export const SETTLE_MS = 2 * 60_000;
+
+/**
+ * w10862: after a power loss or a crash of the computer, an install finished shortly before it may have its folders and
+ * stamps on disk and not all its files' contents. The marker's last save is the latest moment known to be before the
+ * crash; an install of the target stamped less than SETTLE_MS before that loses its stamp, so the heal runs npm ci
+ * instead. So does one of the previous commit made during the rollback (the stamp of its old install is from before it).
+ */
+function distrustFresh(i: Resolved, m: RollMarker, d: Deps) {
+  if (!d.bootAt || d.bootAt() <= Date.parse(m.at)) return;
+  const saved = Date.parse(m.stepAt ?? m.at);
+  for (const root of [i.app, stagingDir(i), path.join(asideDir(i), m.to)]) {
+    const fresh = TREE.map((t) => path.join(root, t.dir)).filter((x) => {
+      const s = stampOf(x);
+      const at = Date.parse(s?.at ?? '');
+      return s?.commit === m.to ? !(at <= saved - SETTLE_MS) : s?.commit === m.from && m.step === 'rollback' && !(at < saved);
+    });
+    for (const x of fresh) fs.rmSync(path.join(x, STAMP), { force: true });
+    if (fresh.length) d.log(`${i.name}: the computer restarted soon after the install in ${root} was finished: its files may not all be on disk, so it is not used`);
+  }
+}
+
 /**
  * A roll an earlier run left unfinished (w7265): its process died (a power loss or crash, a kill, an exception) between
  * the drain and the end, so its task(s) may be disabled and its checkout and node_modules half changed. Never leaves the
@@ -724,7 +780,11 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
   };
   const answers = await d.health(`http://127.0.0.1:${i.port}`);
   // Died in the rollback: the target had failed. Only the old commit answering closes it; anything else is put back.
-  const cur = m.step === 'rollback' && answers && !sameCommit(answers, m.from.slice(0, 12)) ? undefined : answers;
+  // w10862: nor does one started by hand on a mix: from the update step on, the install must be the answering commit's.
+  const tree = treeCommit(i.app);
+  const mixed = !!answers && ['update', 'start', 'rollback'].includes(m.step) && tree !== 'none' && !sameCommit(answers, tree);
+  if (mixed) d.log(`${i.name}: it answers on ${answers}, but its installed folders are ${tree === 'mixed' ? 'of more than one commit' : `of ${tree.slice(0, 9)}`}; healing it anyway`);
+  const cur = mixed || (m.step === 'rollback' && answers && !sameCommit(answers, m.from.slice(0, 12))) ? undefined : answers;
   if (cur && m.step === 'rollback' && !m.leadOnly) state.failed[failedKey(i.name, m.to)] ??= { instance: i.name, at: new Date(d.now()).toISOString(), error: 'it failed, and the updater died putting the old commit back' };
   if (cur) {
     const onTarget = sameCommit(cur, m.to.slice(0, 12));
@@ -763,6 +823,7 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
     d.save(state);
     return undefined;
   }
+  distrustFresh(i, m, d);
   m.attempts += 1;
   // On disk before any work: a heal that dies in the step it starts in still counts (markerFor skips an unchanged step).
   d.save(state);
@@ -809,11 +870,16 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
   if (o.resume) d.log(`${i.name}: finishing the roll ${prev.slice(0, 9)} -> ${target.slice(0, 9)} (no drain: it is down)`);
   else {
     // w9520: install and build the target beside the running portal first, so a slow or hung install costs no downtime
-    // and a commit whose install fails is never stopped for. It also fills npm's cache for the real install after the stop.
+    // and a commit whose install fails is never stopped for. After the stop that install is renamed into place (w10862).
     mark('prepare');
-    d.log(`${i.name}: installing and building ${target.slice(0, 9)} beside it first, while its portal still runs`);
+    d.log(`${i.name}: installing and building ${target.slice(0, 9)} beside it first, while its portal still runs${d.updater ? ` (the updater runs ${d.updater.slice(0, 9)})` : ''}`);
     try {
       await d.prepare(i, target);
+      // w10862: stamped while nothing has changed yet, so every folder is known by its commit before the first rename.
+      const staged = sealTree(stagingDir(i), target, d.now(), { movable: true });
+      if (staged) d.log(`${i.name}: the staged install cannot be renamed into place (${staged}); npm ci runs after the stop`);
+      const old = sealTree(i.app, prev, d.now());
+      if (old) d.log(`${i.name}: its present install cannot be kept for a rollback (${old}); a rollback runs npm ci`);
     } catch (e) {
       const timedOut = isTimeout(e);
       const note = `the install of ${target.slice(0, 9)} beside it ${timedOut ? 'timed out' : 'failed'}: ${(e as Error).message}`;
@@ -850,7 +916,7 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
   try {
     const co = d.git(i.app, checkoutArgs(target, { force: o.resume }));
     if (co.code !== 0) throw new Error(`git checkout failed${co.out.trim() ? `: ${formatGitError(co.out)}` : ''}`);
-    await d.build(i.app);
+    d.log(`${i.name}: the install of ${target.slice(0, 9)}: ${await putTree(i, target, d)}`);
   } catch (e) {
     error = (e as Error).message;
     timedOut = isTimeout(e);
@@ -879,7 +945,7 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
   return timedOut ? { ...r, targetFailed: false, timedOut: true } : r;
 }
 
-/** Puts the previous commit back (checkout, npm ci, build), enables and starts the task(s) and checks its health. */
+/** Puts the previous commit back (checkout, its set-aside install or npm ci), enables and starts the task(s) and checks its health. */
 async function revert(i: Resolved, prev: string, target: string, error: string, l: InstanceList, d: Deps, mark: Mark): Promise<RollResult> {
   const healthMs = (l.healthMinutes ?? DEFAULTS.healthMinutes) * 60_000;
   mark('rollback');
@@ -888,7 +954,7 @@ async function revert(i: Resolved, prev: string, target: string, error: string, 
   try {
     const co = d.git(i.app, checkoutArgs(prev, { force: true }));
     if (co.code !== 0) throw new Error(`git checkout of the previous commit failed${co.out.trim() ? `: ${formatGitError(co.out)}` : ''}`);
-    await d.build(i.app);
+    d.log(`${i.name}: the install of ${prev.slice(0, 9)}: ${await putTree(i, prev, d)}`);
   } catch (e) {
     back = (e as Error).message;
   }
@@ -1113,9 +1179,6 @@ export function runWatched(cmd: string, args: string[], o: WatchOptions): Promis
   });
 }
 
-/** w9520: the staging worktree beside an instance's app folder, where the target is installed before the stop. */
-export const stagingDir = (i: Resolved) => `${i.app.replace(/[\\/]+$/, '')}-staging`;
-
 function ps(script: string) {
   return sh('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
 }
@@ -1182,7 +1245,7 @@ export function realDeps(l: InstanceList, logFile: string, stateFile?: string): 
     fs.appendFileSync(logFile, s + '\n');
   };
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-  // --prefer-offline: the staging install filled npm's cache, so the install after the stop takes it from there.
+  // --prefer-offline: the staging install filled npm's cache, so an install after the stop (the fallback) takes it from there.
   // --loglevel=http: a line per download, which the no-progress check counts as progress.
   const ci = ['ci', '--no-audit', '--no-fund', '--prefer-offline', '--loglevel=http'];
   const build = async (app: string) => {
@@ -1196,6 +1259,11 @@ export function realDeps(l: InstanceList, logFile: string, stateFile?: string): 
       log(`  ${what} in ${app}: ${span(r.ms)}`);
     }
   };
+  const gitIn = (cwd: string, args: string[]) => sh('git', args, cwd, { ...env, GIT_TERMINAL_PROMPT: '0' }, GIT_TIMEOUT_MS);
+  const clear = async (i: Resolved) => {
+    for (const x of [stagingDir(i), asideDir(i)]) await fs.promises.rm(x, { recursive: true, force: true, maxRetries: 10, retryDelay: 1000 });
+    gitIn(i.app, ['worktree', 'prune']);
+  };
   return {
     now: () => Date.now(),
     async health(url) {
@@ -1207,24 +1275,23 @@ export function realDeps(l: InstanceList, logFile: string, stateFile?: string): 
         return undefined;
       }
     },
-    git: (cwd, args) => sh('git', args, cwd, { ...env, GIT_TERMINAL_PROMPT: '0' }, GIT_TIMEOUT_MS),
+    git: gitIn,
     build,
     async prepare(i, target) {
       const staging = stagingDir(i);
-      const git = (args: string[]) => sh('git', args, i.app, { ...env, GIT_TERMINAL_PROMPT: '0' }, GIT_TIMEOUT_MS);
-      const clear = async () => {
-        await fs.promises.rm(staging, { recursive: true, force: true, maxRetries: 10, retryDelay: 1000 });
-        git(['worktree', 'prune']);
-      };
-      await clear(); // one an updater that died left behind
+      await clear(i); // what an updater that died left behind
       try {
-        const r = git(worktreeAddArgs(staging, target));
+        const r = gitIn(i.app, worktreeAddArgs(staging, target));
         if (r.code !== 0) throw new Error(`git worktree add ${staging} failed: ${formatGitError(r.out)}`);
         await build(staging);
-      } finally {
-        await clear().catch((e: Error) => log(`${i.name}: removing ${staging}: ${e.message}`));
+      } catch (e) {
+        await clear(i).catch((e2: Error) => log(`${i.name}: removing ${staging}: ${e2.message}`));
+        throw e;
       }
     },
+    rename: (from, to) => fs.renameSync(from, to),
+    clear,
+    bootAt: () => Date.now() - os.uptime() * 1000,
     async stop(i) {
       const tasks = [i.portalTask, ...(i.daemonInApp && i.daemonTask ? [i.daemonTask] : [])];
       for (const t of tasks) task(t, 'Disable');
@@ -1420,6 +1487,7 @@ async function main() {
         return;
       }
     }
+    d.updater = d.git(path.resolve(import.meta.dirname, '..', '..'), ['rev-parse', 'HEAD']).out.trim();
     const r = await tick(l, state, d, { dryRun: args.includes('--dry-run'), listed: only ? listed : undefined, stopOnFail, immediate });
     const result = `rolled ${r.rolled.join(', ') || 'none'}${r.failed ? `; failed ${r.failed}` : ''}${r.skipped.length ? `; skipped ${r.skipped.join(', ')}` : ''}${Object.keys(state.alerts ?? {}).length ? `; ALERT on ${Object.keys(state.alerts!).join(', ')}` : ''}`;
     state.lastPass = { at: new Date().toISOString(), result };
