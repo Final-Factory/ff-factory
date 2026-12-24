@@ -83,7 +83,7 @@ import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
 import { SandboxPool, hasLibrary, librarySource, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
-import { judgeUnusedSeed, removeUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
+import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
 import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } from './switchHolds.ts';
 import { longRunHolds, type LongRunHold } from './longRunHold.ts';
@@ -3510,6 +3510,25 @@ export class Daemon {
     if (r.removed.length) for (const k of r.kept) log(`clean-up: kept ${k.path}: ${k.why}`);
   }
 
+  /** The delete of a seed set aside, which goes on after its pass: 14 to 90 GB must not hold the pass, nor a sandbox's copy. */
+  private seedRemoving?: Promise<void>;
+  private removeSeedRests(root: string, rests: string[], done: string): void {
+    if (this.seedRemoving || !rests.length) return;
+    const free = async () => ((await volumeStat(root))?.free ?? 0) / 1e9;
+    const run = async () => {
+      for (const p of rests) {
+        try {
+          const before = await free();
+          await asDaemonWrite(this.sharedWrites, root, [path.dirname(p)], () => removeTree(p));
+          log(`clean-up: ${done} (${p}); free space ${before.toFixed(1)} -> ${(await free()).toFixed(1)} GB (w10337)`);
+        } catch (e) {
+          log(`clean-up: ${p}, a Library seed set aside, could not be removed whole, and the next pass goes on: ${(e as Error).message} (w10337)`);
+        }
+      }
+    };
+    this.seedRemoving = run().finally(() => (this.seedRemoving = undefined));
+  }
+
   /** What the last pass said of the unused seed, so a pass every few minutes logs it once. */
   private unusedSeedSaid = '';
 
@@ -3517,39 +3536,46 @@ export class Daemon {
   private async sweepUnusedSeed(dryRun?: boolean): Promise<void> {
     const root = this.cfg.root;
     const mode = unusedSeedMode(this.cfg.unusedSeedMode);
-    if (!root || mode === 'off') return;
+    if (!root) return;
+    const appDir = appDirOfConfig(this.cfg);
     const seed = path.join(root, 'seed', 'Library');
     const say = (line: string, more = '') => {
       if (line !== this.unusedSeedSaid) log(`clean-up: ${line}${more} (w10337)`);
       this.unusedSeedSaid = line;
     };
-    const freeGB = async () => (((await volumeStat(root))?.free ?? 0) / 1e9).toFixed(1);
     try {
-      if (mode === 'on' && !dryRun) for (const p of unusedSeedRests(root)) await asDaemonWrite(this.sharedWrites, root, [p], () => removeTree(p));
-      if (!fs.existsSync(seed)) return;
+      const rests = fs.existsSync(path.dirname(seed)) ? unusedSeedRests(root) : [];
+      if (mode === 'on' && !dryRun) this.removeSeedRests(root, rests, 'finished removing an unused Library seed');
+      if (mode === 'off' || !fs.existsSync(seed)) {
+        // A seed put there later starts its own day.
+        clearUnusedSeedMark(appDir);
+        return rests.length && mode !== 'on' ? say(`an unused Library seed set aside stays while the rule is ${mode}: ${rests.join(', ')}`) : undefined;
+      }
       const source = () => librarySource(this.cfg.repoPath, this.pool.list().map((r) => ({ path: r.path, status: r.status, editorUp: this.pool.editorUp(r.id) })), hasLibrary, this.poolSettings?.librarySeed);
       const d: UnusedSeedDeps = {
         root,
-        appDir: appDirOfConfig(this.cfg),
+        appDir,
         pool: () => this.poolSettings,
         source,
         user: async (dir) => procNaming((await this.procs()).map((pr) => pr.cmd), dir),
+        ...(this.freshProcs ? { freshUser: async (dir: string) => procNaming((await this.freshProcs!()).map((pr) => pr.cmd), dir) } : {}),
         begin: () => this.pool.beginSeedTrim(),
         end: () => this.pool.endSeedTrim(),
         write: (paths, f) => asDaemonWrite(this.sharedWrites, root, paths, f),
       };
       const v = await judgeUnusedSeed(d);
       if ('keep' in v) return v.inUse ? undefined : say(`the Library seed ${seed} is unused but stays: ${v.keep}`);
-      const what = `the Library seed ${seed}: the pool names no seed there since ${new Date(v.since).toISOString()}, and new sandboxes are seeded from ${source()}`;
+      const what = `the Library seed ${seed}: the pool names no seed there since ${new Date(v.since).toISOString()}`;
+      const instead = `; new sandboxes are seeded from ${source()}${this.cfg.sandboxes?.librarySeed ? `, though daemon.json names ${this.cfg.sandboxes.librarySeed}` : ''}`;
       if (mode !== 'on' || dryRun) {
         if (this.unusedSeedSaid === `would remove ${what}`) return;
         const { together } = await freeableBytes([seed]);
-        return say(`would remove ${what}`, `; ${(together.freed / 1e9).toFixed(1)} GB on paper (block clones free less)`);
+        return say(`would remove ${what}`, `${instead}; ${(together.freed / 1e9).toFixed(1)} GB on paper (block clones free less)`);
       }
-      const before = await freeGB();
-      const why = await removeUnusedSeed(d);
-      if (why) return say(`the Library seed ${seed} is unused but stays: ${why}`);
-      say(`removed ${what}`, `; free space ${before} -> ${await freeGB()} GB`);
+      const r = await setAsideUnusedSeed(d);
+      if ('keep' in r) return say(`the Library seed ${seed} is unused but stays: ${r.keep}`);
+      say(`removing ${what}`, instead);
+      this.removeSeedRests(root, [r.doomed], 'removed an unused Library seed');
     } catch (e) {
       say(`the unused Library seed ${seed} could not be removed: ${(e as Error).message}`);
     }

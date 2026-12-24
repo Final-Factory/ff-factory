@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { hasLibrary, librarySource } from '../machine/sandboxes.ts';
-import { UNUSED_SEED_FILE, UNUSED_SEED_MS, judgeUnusedSeed, removeUnusedSeed, unusedSeedMode, unusedSeedRests, type UnusedSeedDeps } from '../machine/unusedSeed.ts';
+import { removeTree } from '../server/renameAway.ts';
+import { UNUSED_SEED_FILE, UNUSED_SEED_MS, judgeUnusedSeed, seedIdentity, setAsideUnusedSeed, unusedSeedMode, unusedSeedRests, type UnusedSeedDeps } from '../machine/unusedSeed.ts';
 
 function world(t: { after: (fn: () => void) => void }) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w10337-')));
@@ -16,12 +17,13 @@ function world(t: { after: (fn: () => void) => void }) {
   put(path.join(seed, 'BuildCache', 'aa', 'x.info'));
   const repo = path.join(root, 'repo');
   put(path.join(repo, 'Library', 'ArtifactDB'));
+  put(path.join(repo, 'Library', 'SourceAssetDB'));
   const appDir = path.join(root, 'daemon');
   fs.mkdirSync(appDir);
   const old = (Date.now() - 10 * UNUSED_SEED_MS) / 1000;
   fs.utimesSync(path.join(seed, 'ArtifactDB'), old, old);
   const mark = path.join(appDir, UNUSED_SEED_FILE);
-  const unusedFor = (ms: number) => fs.writeFileSync(mark, JSON.stringify({ seed, since: Date.now() - ms }));
+  const unusedFor = (ms: number) => fs.writeFileSync(mark, JSON.stringify({ seed, id: seedIdentity(seed), since: Date.now() - ms }));
   const s = { pool: {} as ReturnType<UnusedSeedDeps['pool']>, procs: undefined as string | undefined, busy: false, claimed: 0, ended: 0, wrote: [] as string[] };
   const d: UnusedSeedDeps = {
     root,
@@ -35,6 +37,11 @@ function world(t: { after: (fn: () => void) => void }) {
   };
   return { root, seed, repo, mark, unusedFor, s, d, put };
 }
+/** The rule's two steps as the daemon takes them: why it stayed, or undefined once it is gone. */
+const removeUnusedSeed = async (d: UnusedSeedDeps) => {
+  const r = await setAsideUnusedSeed(d);
+  return 'keep' in r ? r.keep : void (await removeTree(r.doomed));
+};
 const kept = async (d: UnusedSeedDeps) => {
   const v = await judgeUnusedSeed(d);
   return 'keep' in v ? v.keep : undefined;
@@ -52,7 +59,7 @@ test('w10337: a seed the pool does not name goes after a day unused, and only th
   assert.deepEqual(fs.readdirSync(path.join(w.root, 'seed')), [], 'the seed is gone, its parent stays');
   assert.ok(fs.existsSync(path.join(w.repo, 'Library', 'ArtifactDB')));
   assert.equal(fs.existsSync(w.mark), false);
-  assert.deepEqual([w.s.claimed, w.s.ended, w.s.wrote], [1, 1, [w.seed]]);
+  assert.deepEqual([w.s.claimed, w.s.ended, w.s.wrote], [1, 1, [path.dirname(w.seed)]]);
 });
 
 test('w10337: a seed with a use stays, and its day starts over', async (t) => {
@@ -75,10 +82,46 @@ test('w10337: a seed with a use stays, and its day starts over', async (t) => {
     });
 });
 
+test('w10337: a seed put there anew starts its own day, even with old times', async (t) => {
+  const w = world(t);
+  w.unusedFor(5 * UNUSED_SEED_MS);
+  assert.equal(await kept(w.d), undefined);
+  const copy = path.join(w.root, 'copy');
+  fs.cpSync(w.seed, copy, { recursive: true, preserveTimestamps: true });
+  fs.renameSync(w.seed, path.join(w.root, 'old'));
+  fs.renameSync(copy, w.seed);
+  assert.match((await kept(w.d))!, /unused only since/);
+});
+
+test('w10337: a named seed that is not there, and a source never imported, keep it', async (t) => {
+  const w = world(t);
+  w.unusedFor(5 * UNUSED_SEED_MS);
+  w.s.pool = { librarySeed: path.join(w.root, 'old-root', 'Library') };
+  assert.match((await kept(w.d))!, /not there/);
+  assert.equal(fs.existsSync(w.mark), false);
+  w.s.pool = {};
+  w.unusedFor(5 * UNUSED_SEED_MS);
+  assert.equal(await kept(w.d), undefined);
+  fs.rmSync(path.join(w.repo, 'Library', 'SourceAssetDB'));
+  assert.match((await kept(w.d))!, /never imported/);
+});
+
+test('w10337: the setting that comes during the last look at the processes keeps it', async (t) => {
+  const w = world(t);
+  w.unusedFor(5 * UNUSED_SEED_MS);
+  const asked: string[] = [];
+  const freshUser = async (dir: string) => (asked.push(dir), (w.s.pool = { librarySeed: w.seed }), undefined);
+  assert.match((await removeUnusedSeed({ ...w.d, freshUser }))!, /pool seeds/);
+  assert.deepEqual(asked, [path.dirname(w.seed)], 'and a copy into its parent is seen');
+  assert.ok(fs.existsSync(w.seed));
+  assert.equal(w.s.ended, 1);
+});
+
 test('w10337: a pool naming another seed that is there does not keep this one', async (t) => {
   const w = world(t);
   const other = path.join(w.root, 'elsewhere', 'Library');
   w.put(path.join(other, 'ArtifactDB'));
+  w.put(path.join(other, 'SourceAssetDB'));
   w.s.pool = { librarySeed: other };
   w.unusedFor(2 * UNUSED_SEED_MS);
   assert.equal(await kept(w.d), undefined);
