@@ -126,19 +126,27 @@ export async function cloneState(dir: string): Promise<string> {
 
 const stashes = (dir: string) => cloneGit(dir, ['stash', 'list', '--format=%H']);
 
-/** Folders and files a build, an editor or a system makes again. Any other ignored file may be somebody's only copy. */
-const REBUILT_DIR = /^(?:target|node_modules|dist|build|builds|library|temp|tmp|obj|logs|usersettings|coverage|__pycache__|\.(?:venv|cache|vs|idea|gradle|turbo|vite|next|parcel-cache|pytest_cache|mypy_cache|ruff_cache))$/i;
-const REBUILT_FILE = /^(?:\.ds_store|thumbs\.db|desktop\.ini)$|\.(?:pyc|log|tsbuildinfo|csproj|sln|slnx|pdb|dwo)$/i;
+/** Folders a build or a tool makes again, when git ignores the whole of one, and such files. Any other ignored file may be somebody's only copy. */
+const REBUILT_DIR = /^(?:target|node_modules|dist|build|builds|Library|obj|__pycache__|\.(?:venv|vs|gradle|turbo|vite|next|parcel-cache|pytest_cache|mypy_cache|ruff_cache))$/;
+const REBUILT_FILE = /^(?:\.ds_store|thumbs\.db|desktop\.ini)$|\.(?:pyc|tsbuildinfo|dwo)$/i;
 
 /** The ignored files that no rebuild brings back: they are not pushed (one may be a secret), so they keep the clone. */
 async function ignoredWhy(dir: string): Promise<string | undefined> {
-  const found = (await cloneGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], 5 * 60_000)).split('\0').filter((f) => {
-    if (!f || f === CLONE_NOTE) return false;
-    const parts = f.split('/').filter(Boolean);
-    const file = f.endsWith('/') ? undefined : parts.pop();
-    return !parts.some((p) => REBUILT_DIR.test(p)) && !(file && REBUILT_FILE.test(file));
-  });
+  // A folder is named whole ("target/") only when git tracks nothing in it; a file inside a tracked build/ is named itself.
+  // An untracked folder that is not ignored but holds only ignored files is named before what it holds: what it holds decides.
+  const found = (await cloneGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], 5 * 60_000))
+    .split('\0')
+    .filter((f, i, all) => !(f.endsWith('/') && all[i + 1]?.startsWith(f)))
+    .filter((f) => f && f !== CLONE_NOTE && !(f.endsWith('/') ? REBUILT_DIR : REBUILT_FILE).test(path.posix.basename(f)));
   return found.length ? `it holds ignored files, which are not pushed (${found.slice(0, 3).join(', ')}${found.length > 3 ? `, ${found.length - 3} more` : ''})` : undefined;
+}
+
+/** Writes a mark in the clone's git folder anew: never through a link somebody put there. */
+function writeMark(dir: string, name: string): string {
+  const p = path.join(dir, '.git', name);
+  fs.rmSync(p, { force: true });
+  fs.writeFileSync(p, '', { flag: 'wx' });
+  return p;
 }
 
 const hasLfs = (dir: string) => cloneGit(dir, ['lfs', 'version'], 15_000).then(() => true, () => false);
@@ -218,7 +226,8 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         // Without such work the closed worker's own rule takes it (installLeftovers.ts closedSession).
         const work = await unpushedWorkWhy(dir, 60_000);
         const bytes = work ? await d.size(dir) : 0;
-        if (!work || bytes < (d.minBytes ?? MIN_BYTES)) {
+        // One whose rescue was begun is finished whatever its size.
+        if (!work || (bytes < (d.minBytes ?? MIN_BYTES) && !fs.existsSync(path.join(dir, '.git', RESCUE_BEGUN)))) {
           say(dir, '');
           continue;
         }
@@ -279,7 +288,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
           stays('it was used meanwhile');
           continue;
         }
-        fs.writeFileSync(path.join(dir, '.git', RESCUE_BEGUN), '');
+        writeMark(dir, RESCUE_BEGUN);
         used = lastUsed(dir);
         const state = await cloneState(dir);
         const held = (await stashes(dir)).split('\n').filter(Boolean);
@@ -290,15 +299,15 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
           continue;
         }
         // The push took a while: whatever was written since is not in it.
-        const same = lastUsed(dir) === used && (await cloneState(dir)) === state;
+        const ignored = await ignoredWhy(dir);
+        const same = !ignored && lastUsed(dir) === used && (await cloneState(dir)) === state;
         const user = await d.user(session);
         const why = user ? `a running process names its folder (${user.slice(0, 160)})` : !trulyWithin(dir, d.root) ? 'a link is on its way now' : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
         if (why) {
           stays(why);
           continue;
         }
-        const mark = path.join(dir, '.git', SAVED_MARK);
-        fs.writeFileSync(mark, '');
+        const mark = writeMark(dir, SAVED_MARK);
         let refused = '';
         const doomed = await renameAway(dir).catch((e) => ((refused = ` (${reason(e)})`), dir));
         if (doomed === dir) {

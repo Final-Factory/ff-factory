@@ -91,6 +91,12 @@ const keepRef = (clone: string, ref: string) => {
   const tree = git(clone, 'rev-parse', 'HEAD^{tree}');
   git(clone, 'update-ref', ref, git(clone, 'commit-tree', '-m', 'kept', tree));
 };
+const trackedBuild = (clone: string) => {
+  put(path.join(clone, 'build', 'make.sh'));
+  git(clone, 'add', 'build');
+  git(clone, 'commit', '-qm', 'build', '--', 'build');
+  ignored(clone, 'build/secrets.env');
+};
 const ignored = (clone: string, ...files: string[]) => {
   fs.appendFileSync(path.join(clone, '.git', 'info', 'exclude'), '\nsecrets.env\nout/\ntarget/\n*.log\n');
   for (const f of files) put(path.join(clone, f));
@@ -163,7 +169,11 @@ test('w10337: a clone stays when the push fails, or when it or its worker came b
     ['a deep clone that borrows from it', (w) => git(w.root, 'clone', '-q', '--shared', w.clone, path.join(w.root, 'tmp', 'ffa-9', 'a', 'b', 'c', 'd', 'e')), /lives off it/],
     ['a commit only a ref of its own holds', (w) => keepRef(w.clone, 'refs/keep/mine'), /only a note or a ref of its own/],
     ['a note', (w) => git(w.clone, 'notes', 'add', '-m', 'n', 'HEAD'), /only a note or a ref of its own/],
-    ['an ignored file no build makes', (w) => ignored(w.clone, 'secrets.env', 'out/result.json', 'target/x.o', 'run.log'), /ignored files, which are not pushed \((?:secrets\.env, out\/|out\/, secrets\.env)\)/],
+    ['an ignored file no build makes', (w) => ignored(w.clone, 'secrets.env', 'out/result.json', 'target/x.o'), /ignored files, which are not pushed \((?:secrets\.env, out\/|out\/, secrets\.env)\)/],
+    ['an ignored file in a tracked build folder', (w) => trackedBuild(w.clone), /not pushed \(build\/secrets\.env\)/],
+    ['an ignored file beside build output in an untracked folder', (w) => ignored(w.clone, 'crates/a/target/y.o', 'crates/a/bench.log'), /not pushed \(crates\/a\/bench\.log\)/],
+    ['an ignored log', (w) => ignored(w.clone, 'bench.log'), /not pushed \(bench\.log\)/],
+    ['an ignored file written during the push', (w) => (w.s.during = () => ignored(w.clone, 'src/deep/secrets.env')), /used while its work was saved/],
     ['the stash could not be read', (w) => (w.s.fails = (x) => x.includes('for-each-ref') && x.includes('refs/stash')), /could not be read/],
     ['the older stashes could not be read', (w) => (w.s.fails = (x) => x.includes('log') && x.includes('refs/stash')), /older stashes were not read/],
     ['a file git looks away from', (w) => git(w.clone, 'update-index', '--assume-unchanged', 'b.txt'), /look away/],
@@ -234,7 +244,7 @@ test('w10337: only a rescue that names no gap counts as saved', () => {
 
 test('w10337: build output that git ignores does not keep a clone', async (t) => {
   const w = world(t);
-  ignored(w.clone, 'target/debug/x.o', 'run.log');
+  ignored(w.clone, 'target/debug/x.o', 'crates/a/target/y.o');
   assert.equal((await sweepClosedClones(w.d)).length, 1, w.log.join('\n'));
 });
 
@@ -250,4 +260,17 @@ test('w10337: a clone kept after its push still counts as work, and a later pass
   w.s.during = () => {};
   assert.equal((await sweepClosedClones(w.d)).length, 1, w.log.join('\n'));
   assert.ok(w.branches().some((b) => git(w.remote, 'ls-tree', '--name-only', b).includes('late.txt')));
+});
+
+test('w10337: a mark is never written through a link', { skip: process.platform === 'win32' }, async (t) => {
+  const w = world(t);
+  const outside = path.join(w.root, 'outside');
+  put(outside, 'keep me');
+  for (const name of ['ff-rescue-begun', SAVED_MARK]) {
+    fs.symlinkSync(outside, path.join(w.clone, '.git', name));
+    await sweepClosedClones(w.d);
+    assert.match(w.log.join('\n'), /is a link/);
+    fs.rmSync(path.join(w.clone, '.git', name));
+  }
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'keep me');
 });
