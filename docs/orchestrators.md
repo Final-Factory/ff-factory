@@ -2273,6 +2273,11 @@ calls started in between; then totals, medians, p90 and worst. The window is rea
 coordinator transcript costs a few reads; a compressed transcript is scanned. The orchestrators' own `agent_transcript`
 keeps its old shape (their always-loaded tool budget, `coordinatorContext.test.ts`). Tested in `server/turnTiming.test.ts`.
 
+**A compaction's summary** (w10887). A worker's `agent_transcript` with `summary: 1` reads the latest summary an
+orchestrator's compaction left, 2 the one before, from Claude Code's own transcript on the portal host: each section with
+its size, then the text in pages of 40,000 characters (`offset`). It is how a summary is checked against the chat it
+replaced. The access rule and the masking are the tool's own (`server/compactionSummary.ts`).
+
 **Where a request's wall time went** (w4531). A worker whose open request carries the ledger-read grant (transcripts
 are every worker's since w4528, so no second grant) may call `work_timing` (group `ledger`): it measures the last finished (`done`) requests, newest
 first by their last DONE (`last`, default 50, at most 300; `until` for an earlier window to compare with), in two parts

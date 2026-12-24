@@ -282,6 +282,17 @@ What w6806 changed after three days of warn-only lines (2026-11-28 to 12-01):
   (the dial hold), a slow start (the start hold), a computer just woken (the ssh window). BEAST's case on 11-28, the one
   it is for, passes all of them. So the default became `enforce` (w6806's enforce PR, with lothsahn's go).
 
+**Where the portal starts its programs (w10867, `server/spawnThread.ts`).** On Linux starting a program is a `fork()`, which
+copies the page tables of the whole process and stalls its main thread, from whichever of its threads it is made: with a
+3.7 GB process, about 134 ms of the main thread per start from the main thread, 112 ms from a worker thread and 0 from a
+helper process (measured on a CI runner, Linux 7.0, 2 rounds). So the Linux portal starts gh, git and the guard's own
+programs from two small helper processes (its children, `node ... -e`), and a project cell, Windows and macOS from a worker
+thread, as the daemon does. The journal's `programs start from ... (w10867)` line at start says which. A helper that dies
+answers its programs code -1 and ends them, and the next program starts a new one; after 3 deaths in a minute programs start
+on the main thread, with a `spawn thread:` line. `FF_SPAWN_THREAD=off` in the portal's environment does that at once
+(`thread` and `process` pick the other two). A program's environment, its tokens included, goes to the helper over a private
+channel, never on its command line or in its own environment; the helper's output is dropped.
+
 **The probe guard (w6784, `server/probeGuard.ts`).** Every program run with a timeout through `execFileOffThread`
 (`server/spawnThread.ts`, so `run()` too) or `runOffThread` (`server/hostProbe.ts`) is a probe of a kind: its `probe` name,
 else its program, arguments and folder. One whose answer has not come 3 minutes after its timeout (execFile answers only once
@@ -1431,6 +1442,14 @@ A pause stops work, never maintenance (w6873): the rollout after a deploy, ops_w
 settings and the drift check reach a paused, online computer, which stays paused; "Offline and paused computers take no
 work" below lists what it does and does not block.
 
+While paused the daemon itself sits near idle (w9235). Each recurring timer in `machine/daemon.ts` has a policy in
+`machine/pauseTimers.ts`, and a test fails for one that has none: `keep` (portal link, tray, self-update, supervisor
+health, the stats with free disk space, the gate that holds the CI runners), `skip-when-paused` (background maintenance)
+or `skip-when-paused-quiet` (what agents and editors need until the last of them has ended). The disk stays watched:
+free space is read every minute and reported to the portal, and below the soft threshold a low-space clean-up pass runs,
+repeated at most hourly while free space holds (after 15 minutes if another 1 GB went). The hourly clean-up, the disk
+breakdown and the slot cache refresh wait for the unpause.
+
 - **The tray app** (`machine/tray/FFFactoryTray.cs`, `machine/tray.ts`). The daemon builds it with the C# compiler .NET
   Framework 4 puts on every Windows 10 and 11 PC (`Framework64\v4.0.30319\csc.exe`: C# 5, no SDK, no binary in the
   repository) into `<app_dir>/tray`, outside the `app` folder an update swaps, and builds it again whenever its sources
@@ -1525,7 +1544,7 @@ work" below lists what it does and does not block.
   The portal looks every 5 s (`PAUSE_TICK_MS`), so its steps slip by at most 5 s; everything is gone by about 95 s. On
   LothLaptop's live check (2026-10-28, lothsahn: "I paused it and it took a while to close"), before the 60 s editor step
   and with the 90 s sweep's steps one after another, the worker was gone at 69 s but the player and crash handler waited
-  behind the editor's 30 s close (117 s) and the editor at 123 s. A daemon restarted while paused applies the deadline from its start. Nothing of the compile cache runs on an idle machine, so neither an unpause nor a daemon restart starts a server (w8242): the next `ffu-slot take` (or the slot's build) starts the slot's, and the next CI job its own, on the cache folder the pause left as it was. A pause does not hold the CI runners: they still take jobs while paused (one gets its server and keeps it until its own stop step). Processes FF Factory did not
+  behind the editor's 30 s close (117 s) and the editor at 123 s. A daemon restarted while paused applies the deadline from its start. Nothing of the compile cache runs on an idle machine, so neither an unpause nor a daemon restart starts a server (w8242): the next `ffu-slot take` (or the slot's build) starts the slot's, and the next CI job its own, on the cache folder the pause left as it was. **A pause stops the CI runners from taking jobs (w9235):** a runner's job finishes (it gets its server and keeps it until its own stop step), then its listener is suspended, an idle one at once, and an unpause resumes them, but for those the `ci_runners` setting scaled down. It is the same drain as a hold's (w5916, below; operations runners are left alone, and a listener suspended 7 days reconnects for 10 minutes), decided by the daemon from its own `pause.json`, so it works with the portal unreachable and survives a daemon restart. The machine page and `list_machines` say "runners stopped by the pause". Until 2026-12-24 a pause left them running: LothLaptop, paused at 04:53:40Z, took three more jobs. Processes FF Factory did not
   start are never touched: the reaper ends only processes carrying a worker's `FF_SESSION_ID`, a player slot lease or a
   worker's temp folder, and spares a person's own game and an interactive editor (w1894); the editors closed are the
   sandboxes' own, never the main clone's. Tests: `server/machinePause.test.ts` (the notice, a nonresponsive worker
@@ -3046,6 +3065,13 @@ LothDesktop and Beast, not just when BEAST is full").
     (w3305: NtSuspendProcess on Windows, SIGSTOP elsewhere; a fresh listing after the suspend resumes one that took a job in
     that instant). A listener running a job finishes it and is suspended after. An operations runner (`ff-ops-runner`) is never
     held, so deploys still land. Nothing on GitHub changes: no runner is deregistered, and no configuration or token is touched.
+    - **A runner with jobs queued is caught at its job's end (w9235).** GitHub hands such a runner its next job 1-2 s after the
+      last (measured 2026-12-24 on LothLaptop, BEAST and biscuit), so the look every 5 s, which also wants 10 s of idle, never
+      found it between two. While a runner that is to stop (hold, pause, or `ci_runners` scale-down) runs a job, the daemon
+      follows its listener's log every 50 ms (`machine/runnerDrain.ts`, `DRAIN_LOOK_MS`) and suspends the listener when it says
+      the job completed. If the log then shows the next job was taken after all, the listener is resumed at once, that job
+      runs to its end, and it is caught there. No running job is ever stopped. Windows keeps one PowerShell ready for this
+      while a drain waits on a job, and only then. Tests: `machine/w9235RunnerDrain.test.ts`.
     - **Shown beside the hold.** `list_machines` has a `CI runners (w5916): ...` line, `list_sandboxes` adds `; CI ...` to the
       machine's header, and the machine page has a CI chip: "runners draining (1 busy: ffu-lothdesktop-2; 2 stopped)", then
       "runners stopped by hold (actions-runner, ffu-lothdesktop-1, ffu-lothdesktop-2)". From the daemon's `runner_hold` report.
