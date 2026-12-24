@@ -10,7 +10,7 @@ import type { Identity } from './identity.ts';
 import type { RunOptions, RunResult } from './proc.ts';
 import type { Store } from './store.ts';
 import { dryRun } from './dryRun.ts';
-import { budgetOf, GH_LOW_REMAINING, ghGet } from './ghBudget.ts';
+import { budgetOf, EtagCache, GH_LOW_REMAINING, ghGet } from './ghBudget.ts';
 import { ghRunner } from './githubTokens.ts';
 import { GROUP_RECHECK_BRANCH_PREFIX } from './groupedRecheck.ts';
 import { requestsForPr } from './masterBatch.ts';
@@ -40,6 +40,15 @@ const BACKFILL_JOBS_LOW = 20;
 const BACKFILL_FAST_REMAINING = 2000;
 const BACKFILL_MEDIUM_REMAINING = 1000;
 const JOB_FETCH_CONCURRENCY = 4;
+/**
+ * w10272: a run that completes, or is run again, after 100 newer ones is on no first page. Each look therefore also reads
+ * slices of the past by creation time: the last two days about every 20 minutes, everything older in the backfill window
+ * about every 10 hours. A slice is far below GitHub's 1,000 results per search.
+ */
+const SWEEP_SLICE_MS = 6 * 3_600_000;
+const SWEEP_RECENT_SLICES = 8;
+const SWEEP_RECENT_PER_LOOK = 2;
+const SWEEP_OLD_PER_LOOK = 1;
 const BACKFILL_MAX_DAYS = 90;
 const BACKFILL_DEFAULT_DAYS = 30;
 const PR_BACKFILL_PAGES_PER_LOOK = 2;
@@ -292,8 +301,13 @@ export function buildCiRunRecord(
 // ---------------------------------------------------------------- GitHub REST adapter
 
 export interface CiMetricsGh {
-  /** Completed workflow runs for a repo, newest first; optional `created` filter (e.g. "2026-12-20") and head `branch`. */
-  runs(repo: string, opts: { page: number; created?: string; branch?: string }): Promise<RawGhRun[]>;
+  /**
+   * Completed workflow runs for a repo, newest first, each at its latest attempt; optional `created` filter ("2026-12-20", or a
+   * "from..to" range) and head `branch`. `uncached`: the answer is too rarely asked for to keep.
+   */
+  runs(repo: string, opts: { page: number; created?: string; branch?: string; uncached?: boolean }): Promise<RawGhRun[]>;
+  /** One earlier attempt of a run that was run again. */
+  attempt?(repo: string, runId: number, attempt: number): Promise<RawGhRun | undefined>;
   /** All jobs (and steps) for one run attempt. */
   jobs(repo: string, runId: number, attempt: number): Promise<RawGhJob[]>;
   /** Pull requests sorted by updated_at desc. */
@@ -407,16 +421,20 @@ export function parseGhPrs(repo: string, body: unknown): CiPrRecord[] {
 }
 
 export function ghCiMetrics(runnerFor: (what: string) => Runner, who?: () => string | undefined): CiMetricsGh {
-  const get = async (what: string, p: string, timeoutMs = 30_000): Promise<unknown> => {
+  const get = async (what: string, p: string, timeoutMs = 30_000, cache?: EtagCache): Promise<unknown> => {
     const opts: RunOptions = { timeoutMs, env: { ...process.env, GH_PROMPT_DISABLED: '1' } };
-    const r = await ghGet(runnerFor(what), p, opts, who?.());
+    const r = await ghGet(runnerFor(what), p, opts, who?.(), cache);
     if (r.code !== 0) throw new Error(`gh api ${p}: ${said(r)}`);
     return JSON.parse(r.stdout) as unknown;
   };
   return {
-    runs: async (repo, { page, created, branch }) => {
+    runs: async (repo, { page, created, branch, uncached }) => {
       const q = `repos/${repo}/actions/runs?status=completed&per_page=100&page=${page}${created ? `&created=${encodeURIComponent(created)}` : ''}${branch ? `&branch=${encodeURIComponent(branch)}` : ''}`;
-      return parseGhRuns(await get(`CI runs of ${repo}`, q));
+      return parseGhRuns(await get(`CI runs of ${repo}`, q, undefined, uncached ? new EtagCache() : undefined));
+    },
+    attempt: async (repo, runId, attempt) => {
+      const q = `repos/${repo}/actions/runs/${runId}/attempts/${attempt}`;
+      return parseGhRuns({ workflow_runs: [await get(`CI runs of ${repo}`, q)] })[0];
     },
     jobs: async (repo, runId, attempt) => {
       const all: RawGhJob[] = [];
@@ -620,14 +638,23 @@ export class CiMetricsCollector {
     // 2. Live completed runs (page 1, ETag-cached). The trunk's own page first: GitHub lists by creation time, so on a busy day a
     // main batch of two hours is past the newest 100 runs of the repository before it completes (w10822).
     const pending: RawGhRun[] = [];
+    const isNew = (id: number, attempt: number) => !h.hasCiRun(repo, id, attempt) && !pending.some((p) => p.id === id && p.runAttempt === attempt);
+    /** Progress marks, saved only once the runs they pass are written: a restart in between lost those runs for good (w10272). */
+    const marks = new Map<string, string>();
     const trunkRuns = await this.gh.runs(repo, { page: 1, branch: repo === FFU_REPO ? 'main' : 'master' });
     const liveRuns = await this.gh.runs(repo, { page: 1 });
     for (const r of [...trunkRuns, ...liveRuns]) {
       if (r.status !== 'completed') continue;
-      if (h.hasCiRun(repo, r.id, r.runAttempt)) continue;
-      if (pending.some((p) => p.id === r.id && p.runAttempt === r.runAttempt)) continue;
+      if (!isNew(r.id, r.runAttempt)) continue;
       pending.push(r);
       if (pending.length >= LIVE_JOBS_PER_LOOK) break;
+    }
+    if (allowBackfill) {
+      const slices = Math.ceil((backfillDays * DAY_MS) / SWEEP_SLICE_MS);
+      const recent = Math.min(SWEEP_RECENT_SLICES, slices);
+      await this.sweep(repo, now, 'recent', { from: 0, to: recent - 1, count: SWEEP_RECENT_PER_LOOK }, pending, isNew, marks);
+      if (h.meta(`ci_metrics_backfill_done:${repo}`) && slices > recent)
+        await this.sweep(repo, now, 'old', { from: slices, to: recent, count: SWEEP_OLD_PER_LOOK }, pending, isNew, marks);
     }
 
     // 3. Day-sliced backfill (avoids GitHub's 1,000-result pagination cap on actions/runs)
@@ -649,8 +676,7 @@ export class CiMetricsCollector {
           sawAny = true;
           for (const r of list) {
             if (r.status !== 'completed') continue;
-            if (h.hasCiRun(repo, r.id, r.runAttempt)) continue;
-            if (pending.some((p) => p.id === r.id && p.runAttempt === r.runAttempt)) continue;
+            if (!isNew(r.id, r.runAttempt)) continue;
             if (backfillBudget <= 0) {
               dayComplete = false;
               break;
@@ -663,11 +689,10 @@ export class CiMetricsCollector {
         if (!dayComplete) break;
         emptyStreak = sawAny ? 0 : emptyStreak + 1;
         day = dayMinus(day, 1);
-        await h.idle();
-        h.setMeta(`ci_metrics_backfill_day:${repo}`, day);
-        h.setMeta(`ci_metrics_backfill_empty:${repo}`, String(emptyStreak));
+        marks.set(`ci_metrics_backfill_day:${repo}`, day);
+        marks.set(`ci_metrics_backfill_empty:${repo}`, String(emptyStreak));
         if (day < minDay || emptyStreak >= 3) {
-          h.setMeta(`ci_metrics_backfill_done:${repo}`, new Date(now).toISOString());
+          marks.set(`ci_metrics_backfill_done:${repo}`, new Date(now).toISOString());
           break;
         }
       }
@@ -701,8 +726,65 @@ export class CiMetricsCollector {
     }
 
     const written = built.length ? await h.addCiRunsApart(built) : { runs: 0, jobs: 0, steps: 0 };
+    if (built.length === pending.length && marks.size) {
+      await h.idle();
+      for (const [k, v] of marks) h.setMeta(k, v);
+    }
     await this.readCompileErrors(repo, now, who);
     return { ...written, prs: prsRecorded };
+  }
+
+  /**
+   * w10272: read the next slices of the past into `pending`: every completed run not recorded yet, and the earlier attempts of
+   * one that was run again (GitHub lists only a run's latest). `from` and `to` count slices back from now; the
+   * place reached is kept across restarts, and a slice with more than one look may fetch is read again by the next.
+   */
+  private async sweep(
+    repo: string,
+    now: number,
+    name: 'recent' | 'old',
+    range: { from: number; to: number; count: number },
+    pending: RawGhRun[],
+    isNew: (id: number, attempt: number) => boolean,
+    marks: Map<string, string>,
+  ) {
+    const key = `ci_metrics_sweep_${name}:${repo}`;
+    const step = range.from < range.to ? 1 : -1;
+    const lo = Math.min(range.from, range.to);
+    const hi = Math.max(range.from, range.to);
+    const saved = this.d.history.meta(key);
+    let at = saved === undefined || saved === '' ? range.from : Number(saved);
+    for (let n = 0; n < range.count; n++) {
+      if (!(at >= lo && at <= hi)) at = range.from;
+      const start = (Math.floor(now / SWEEP_SLICE_MS) - at) * SWEEP_SLICE_MS;
+      const iso = (t: number) => `${new Date(t).toISOString().slice(0, 19)}Z`;
+      const created = `${iso(start)}..${iso(start + SWEEP_SLICE_MS - 1000)}`;
+      for (let page = 1; page <= 10; page++) {
+        const list = await this.gh.runs(repo, { page, created, uncached: name === 'old' });
+        for (const r of list) {
+          if (r.status !== 'completed') continue;
+          for (let attempt = 1; attempt <= r.runAttempt; attempt++) {
+            if (!isNew(r.id, attempt)) continue;
+            if (pending.length >= LIVE_JOBS_PER_LOOK) return;
+            const run = attempt === r.runAttempt ? r : await this.earlierAttempt(repo, r.id, attempt);
+            if (run?.status === 'completed') pending.push(run);
+          }
+        }
+        if (list.length < 100) break;
+      }
+      at += step;
+      marks.set(key, String(at));
+    }
+  }
+
+  /** An attempt GitHub will not give is left to the next pass, so that it cannot hold up the other runs. */
+  private async earlierAttempt(repo: string, runId: number, attempt: number): Promise<RawGhRun | undefined> {
+    try {
+      return await this.gh.attempt?.(repo, runId, attempt);
+    } catch (e) {
+      this.d.log?.(`ci metrics: could not read attempt ${attempt} of run ${runId}: ${(e as Error).message}`);
+      return undefined;
+    }
   }
 
   /**
