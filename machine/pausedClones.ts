@@ -93,10 +93,10 @@ export async function lookWhy(dir: string): Promise<string | undefined> {
   return hidden ? `git was told to look away from a file, or one is unmerged (${hidden})` : undefined;
 }
 
-/** A file as this daemon's git would check it out now, byte for byte (latin1). */
+/** A file as this daemon's git would check it out now. The git fence decodes as UTF-8, so the file is read the same way. */
 const checkedOut = (dir: string, file: string) =>
   new Promise<string>((resolve, reject) =>
-    gitExecFile(['--no-optional-locks', '-C', dir, 'cat-file', '--filters', `:${file}`], { encoding: 'latin1', timeout: 60_000, windowsHide: true, maxBuffer: 256 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out)))),
+    gitExecFile(['--no-optional-locks', '-C', dir, 'cat-file', '--filters', `:${file}`], { encoding: 'utf8', timeout: 60_000, windowsHide: true, maxBuffer: 256 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out)))),
   );
 
 /**
@@ -120,7 +120,7 @@ export async function otherBackWhy(dir: string): Promise<string | undefined> {
     const [kind, file] = [l.slice(0, l.indexOf('\t')), l.slice(l.indexOf('\t') + 1)];
     if (file && !/^i\/(?:-text|none|\s)/.test(kind) && !skip.has(file) && !kinds.has(kind)) kinds.set(kind, file);
   }
-  for (const file of kinds.values()) if ((await checkedOut(dir, file)) !== fs.readFileSync(path.join(dir, file), 'latin1')) return `git here would write its files another way, line endings perhaps (${file})`;
+  for (const file of kinds.values()) if ((await checkedOut(dir, file)) !== fs.readFileSync(path.join(dir, file), 'utf8')) return `git here would write its files another way, line endings perhaps (${file})`;
   return undefined;
 }
 

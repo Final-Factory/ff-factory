@@ -210,6 +210,8 @@ const lfsPointer = (oid: string, size: number) => `version https://git-lfs.githu
 
 test('w10337: a clone whose files would not come back as they are keeps them', async (t) => {
   const eol = world(t);
+  fs.writeFileSync(path.join(eol.clone, 'a.txt'), Buffer.from([0x61, 0xff, 0xfe, 0x0a]));
+  git(eol.clone, 'commit', '-qam', 'not UTF-8');
   assert.equal(await otherBackWhy(eol.clone), undefined);
   // The worker's git wrote LF; the one that would put the files back writes CRLF.
   git(eol.clone, 'config', 'core.autocrlf', 'true');
