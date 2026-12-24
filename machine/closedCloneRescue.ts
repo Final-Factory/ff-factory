@@ -225,7 +225,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         const work = await unpushedWorkWhy(dir, 60_000, 0, session);
         // Nothing is known of what it holds: neither this rescue nor the rule touches it, and the next pass asks again.
         if (work && (work.includes(GIT_NOT_RUN) || work.includes(GIT_REFUSED))) {
-          say(dir, `a closed worker's clone ${dir} stays for this pass: ${work}`);
+          say(dir, `a closed worker's clone ${dir} stays for this pass, and is asked again on the next: ${work}`);
           seen.get(dir)!.used = -1;
           continue;
         }

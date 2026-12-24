@@ -681,7 +681,8 @@ export function failGitForTests(f?: (args: string[]) => Error | undefined): void
 const callGit: typeof gitExecFile = (args, opts, cb) => {
   const e = gitFault?.(args);
   if (e) setImmediate(() => cb(e, '', String((e as { stderr?: unknown }).stderr ?? '')));
-  else gitExecFile(args, opts, cb);
+  // In English whatever the machine speaks: what git refuses is told by its words (heldBack).
+  else gitExecFile(args, { ...opts, env: { ...(opts.env ?? process.env), LANGUAGE: 'en' } }, cb);
 };
 
 const RETRY_MS = 100;
@@ -796,17 +797,41 @@ const NOT_ALLOWED = /permission denied|access is denied|operation not permitted|
 /**
  * w11039: whether a repository git refused a question about still holds commits, so that the refusal is no "nothing there": one
  * broken ref, a folder of another account, a config the fence refuses. `git` answers for `dir`, or for a git folder `gitDir`.
- * One whose HEAD, branches and tags name no commit that is there is the unreadable leftover that goes (w3656).
+ * One without objects, or whose HEAD, branches, tags and last reflog entry name no commit that is there, is the unreadable
+ * leftover that goes (w3656); so is one whose HEAD is lost or zeroed.
  */
 async function heldBack(dir: string, git: (...a: string[]) => Promise<string>, refused: unknown, timeoutMs: number, gitDir?: string): Promise<boolean> {
+  if (await noObjects(gitDir ?? dir)) return false;
   if (NOT_ALLOWED.test(String((refused as { stderr?: unknown }).stderr ?? ''))) return true;
   try {
     const refs = (await git('for-each-ref', '--format=%(refname) %(objectname)')).split(/\r?\n/).filter((l) => l && !l.startsWith('refs/remotes/'));
     const head = await git('rev-parse', '--verify', '--quiet', 'HEAD').catch(() => '');
-    const names = [...new Set([...refs.map((l) => l.split(' ')[1]!), head].filter(Boolean))];
+    const names = [...new Set([...refs.map((l) => l.split(' ')[1]!), head, lastHead(gitDir ?? gitFolder(dir))].filter(Boolean))];
     return !!names.length && / (?:commit|tag)$/m.test(await objectTypes(dir, timeoutMs, gitDir)(`${names.join('\n')}\n`));
   } catch (e) {
-    return gitWasStopped(e) || NOT_ALLOWED.test(String((e as { stderr?: unknown }).stderr ?? ''));
+    return gitWasStopped(e) || NOT_ALLOWED.test(String((e as { stderr?: unknown }).stderr ?? '')) || looksWhole(gitDir ?? gitFolder(dir));
+  }
+}
+
+const gitFolder = (dir: string) => (isBareRepo(dir) ? dir : path.join(dir, '.git'));
+
+/** The commit HEAD was last moved to, by its reflog: the only name left of a commit whose branch file a crash emptied. */
+function lastHead(gitDir: string): string {
+  try {
+    return /^[0-9a-f]+ ([0-9a-f]{40,64}) .*$/.exec(fs.readFileSync(path.join(gitDir, 'logs', 'HEAD'), 'utf8').trimEnd().split('\n').at(-1)!)?.[1] ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/** Whether a folder git calls "not a git repository" has a proper HEAD and refs, or ones we may not read: then git was kept from it. */
+function looksWhole(gitDir: string): boolean {
+  try {
+    const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+    fs.readdirSync(path.join(gitDir, 'refs'));
+    return /^(?:ref: refs\/|[0-9a-f]{40,64}$)/.test(head);
+  } catch (e) {
+    return !['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '');
   }
 }
 
@@ -860,7 +885,11 @@ async function noObjects(repo: string): Promise<boolean> {
     if (st.isFile()) return st.size === 0;
     if (!st.isDirectory()) return false;
     const objects = path.join(dotGit, 'objects');
-    if (!fs.existsSync(objects)) return true;
+    try {
+      await fs.promises.stat(objects);
+    } catch (e) {
+      return ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? ''); // one we may not look into is not none
+    }
     const todo = [objects];
     while (todo.length) {
       const d = todo.pop()!;
@@ -946,7 +975,7 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
     } catch (e) {
       if (gitWasStopped(e)) work.push(`${what}: ${stoppedWhy(e)}`);
       else if (!untracked) work.push(`${what}: its git state could not be read (${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 120)})`);
-      else if (gd ? await heldBack(dir, askGit(['--git-dir', gd], timeoutMs), e, timeoutMs, gd) : NOT_ALLOWED.test(String((e as { stderr?: unknown }).stderr ?? ''))) work.push(`${what}: ${GIT_REFUSED}`);
+      else if (gd ? await heldBack(dir, askGit(['--git-dir', gd], timeoutMs), e, timeoutMs, gd) : NOT_ALLOWED.test(String((e as { stderr?: unknown }).stderr ?? '')) && !(await noObjects(dir))) work.push(`${what}: ${GIT_REFUSED}`);
     }
   };
   const used: string[] = [];
@@ -1338,27 +1367,52 @@ export class FailedLeftoverCache {
 
 /** A remote URL as a local folder, or undefined for a network URL (https, ssh, git@host:path). */
 export function localRemotePath(url: string, base: string): string | undefined {
-  // This computer by its own name is a folder too (w11022). `file://server/share` is one only on Windows.
-  const own = /^(?:file|ssh|git\+ssh):\/\/(?:[^@/]*@)?(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?=\/)/i;
-  if (/^file:\/\//i.test(url) || own.test(url)) {
-    let p = own.test(url) ? url.replace(own, '') : url.replace(/^file:\/\//i, '');
+  // This computer by its own name is a folder too (w11022), but a server may also listen there, for which the path means another
+  // place: only a path that is there counts. `file://server/share` is a folder only on Windows.
+  const own = /^(?:(file|ssh|git\+ssh):\/\/(?:[^@/]*@)?(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?=\/)|(?:[^@/:]*@)?(?:localhost|127\.0\.0\.1|\[::1\]):(?=\/|[a-z]:))/i.exec(url);
+  if (/^file:\/\//i.test(url) || own) {
+    let p = own ? url.slice(own[0].length) : url.replace(/^file:\/\//i, '');
     try {
       p = decodeURIComponent(p);
     } catch {
       // a bare % in it: taken as written
     }
-    if (/^\/[a-z]:[\\/]/i.test(p)) return asGitFinds(p.slice(1));
-    if (!p.startsWith('/') && process.platform === 'win32') return asGitFinds(`\\\\${p.replace(/\//g, '\\')}`);
-    return asGitFinds(p.startsWith('/') ? p : `/${p}`);
+    if (/^\/?[a-z]:[\\/]/i.test(p)) p = p.replace(/^\//, '');
+    else if (!p.startsWith('/')) p = process.platform === 'win32' ? `\\\\${p.replace(/\//g, '\\')}` : `/${p}`;
+    p = asGitFinds(p);
+    return !own || own[1]?.toLowerCase() === 'file' || fs.existsSync(p) ? p : undefined;
   }
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) return undefined;
   if (!/^[a-z]:[\\/]/i.test(url) && /^[^/\\]+:/.test(url)) return undefined; // scp-like git@host:path
   return asGitFinds(path.resolve(base, url));
 }
 
-/** The folder git opens for a path: `b` finds `b.git`. */
+/** The folder git opens for a path: `b` finds `b.git`, also beside a plain folder `b`. */
 function asGitFinds(p: string): string {
-  return !fs.existsSync(p) && fs.existsSync(`${p}.git`) ? `${p}.git` : p;
+  return !isRepoAt(p) && fs.existsSync(`${p}.git`) && !isFile(p) ? `${p}.git` : p;
+}
+
+function isFile(p: string): boolean {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** w11022: whether a local remote is there to hold anything: a bundle, or a repository with a HEAD and objects that can be read. */
+function holdsObjects(p: string): boolean {
+  if (isFile(p)) return true;
+  if (!isRepoAt(p)) return false;
+  try {
+    const git = isBareRepo(p) ? p : path.join(p, '.git');
+    if (isFile(git)) return true; // a worktree: its repository is asked through it
+    if (!fs.readFileSync(path.join(git, 'HEAD'), 'utf8').trim()) return false;
+    const objects = path.join(git, 'objects');
+    return fs.existsSync(path.join(objects, 'info', 'alternates')) || fs.readdirSync(objects).some((n) => n !== 'info' && fs.readdirSync(path.join(objects, n)).length > 0);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1412,7 +1466,7 @@ async function remoteRows(base: string, git: (...a: string[]) => Promise<string>
   return [...by].map(([name, r]) => ({
     name,
     configured: r.url,
-    all: [...new Set([...r.url, ...r.pushurl].flatMap((u) => [u, rewrite(u, false), rewrite(u, true)]).map(whole))],
+    all: [...new Set([...r.url, ...r.pushurl].flatMap((u) => (rewrite(u, true) === u ? [rewrite(u, false)] : [rewrite(u, false), rewrite(u, true)])).map(whole))],
     plain:
       !/[*?[\\]/.test(name) &&
       !names.some((n) => n !== name && n.startsWith(`${name}/`)) &&
@@ -1429,7 +1483,7 @@ const isIn = (p: string, top: string): boolean => {
 /**
  * w11022: what counts as proof for the repository at `dir` when `gone` is removed. A remote that is a folder in `gone` goes with
  * it: a clone and a bare copy of it in one temp folder vouched for each other, and both went with the only copy of a commit. So
- * does a folder that is no longer there, and one outside `gone` that leads back into it, since each would be taken on the other's word. Such a remote proves only what
+ * does a folder that is no longer a repository with objects, and one outside `gone` that leads back into it, since each would be taken on the other's word. Such a remote proves only what
  * its own remotes hold: a clone of a clone of GitHub still goes once GitHub has its commits.
  */
 async function remoteProof(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number, gone: string): Promise<RemoteProof> {
@@ -1455,7 +1509,7 @@ async function remoteProof(dir: string, git: (...a: string[]) => Promise<string>
   };
   const goes = async (r: RemoteRow): Promise<string[]> => {
     const back: string[] = [];
-    for (const u of r.all) if (path.isAbsolute(u) && (!fs.existsSync(u) || (await leadsBack(u)))) back.push(u);
+    for (const u of r.all) if (path.isAbsolute(u) && (!holdsObjects(u) || (await leadsBack(u)))) back.push(u);
     return back;
   };
   const own = await remoteRows(dir, git);

@@ -187,6 +187,8 @@ test('w11039: a repository with commits that git refuses one question about stay
   const ways: [string, (d: string) => void][] = [
     ['an empty tracking ref', (d) => fs.writeFileSync(path.join(d, '.git', 'refs', 'remotes', 'origin', 'main'), '')],
     ['a branch that names a missing object', (d) => fs.writeFileSync(path.join(d, '.git', 'refs', 'heads', 'gone'), `${'1'.repeat(40)}\n`)],
+    ['a HEAD git may not read', (d) => { fs.rmSync(path.join(d, '.git', 'HEAD')); fs.mkdirSync(path.join(d, '.git', 'HEAD')); }],
+    ['a branch file a crash zeroed', (d) => { fs.writeFileSync(path.join(d, '.git', 'refs', 'heads', 'main'), '\0'.repeat(41)); fs.rmSync(path.join(d, '.git', 'refs', 'remotes'), { recursive: true }); }],
     ['a broken config line', (d) => fs.appendFileSync(path.join(d, '.git', 'config'), '[core\n')],
   ];
   for (const [name, set] of ways) {
@@ -198,12 +200,13 @@ test('w11039: a repository with commits that git refuses one question about stay
   failGitForTests((a) => (a.includes('rev-list') || a.includes('for-each-ref') ? Object.assign(new Error('x'), { code: 128, stderr: "fatal: detected dubious ownership in repository" }) : undefined));
   assert.equal(await unpushedWorkWhy(d).finally(() => failGitForTests()), GIT_REFUSED);
   // Ended from outside on Windows: exit code 1 and not a word.
-  failGitForTests(() => Object.assign(new Error('x'), { code: 1, stderr: '', noAnswer: true }));
+  failGitForTests(() => Object.assign(new Error('x'), { code: 1, stderr: '' }));
   assert.ok((await unpushedWorkWhy(d).finally(() => failGitForTests()))?.includes(GIT_NOT_RUN));
   // An empty repository has nothing to lose, though git cannot count from its HEAD.
   const empty = path.join(root, 'empty');
   fs.mkdirSync(empty);
   git(empty, 'init', '-q');
+  fs.appendFileSync(path.join(empty, '.git', 'config'), '[core\n');
   assert.equal(await unpushedWorkWhy(empty), undefined);
 });
 

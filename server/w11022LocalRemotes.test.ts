@@ -205,7 +205,7 @@ test('w11022: a remote that is this computer by its own name, in the folder or g
   const [a, b] = pair(s);
   const why = () => unpushedWorkWhy(a, undefined, 0, s);
   const slashed = b.replace(/\\/g, '/').replace(/^(?!\/)/, '/');
-  for (const url of [`file://localhost${slashed}`, `ssh://me@localhost:22${slashed}`, slashed.replace(/^\/(?=[a-z]:)/i, '').replace(/\.git$/, '')]) {
+  for (const url of [`file://localhost${slashed}`, `me@localhost:${slashed}`, `ssh://me@localhost:22${slashed}`, slashed.replace(/^\/(?=[a-z]:)/i, '').replace(/\.git$/, '')]) {
     git(a, 'remote', 'set-url', 'origin', url);
     assert.match((await why()) ?? '', /2 commits on no remote/, url);
   }
@@ -215,9 +215,19 @@ test('w11022: a remote that is this computer by its own name, in the folder or g
   git(a, 'push', '-q', odd, 'main');
   git(a, 'remote', 'set-url', 'origin', `file://${odd.replace(/\\/g, '/').replace(/^(?!\/)/, '/')}`);
   assert.equal(await why(), undefined);
-  // The folder it was pushed to is removed: what it is known to have had is nowhere now.
-  fs.rmSync(odd, { recursive: true, force: true });
-  assert.match((await why()) ?? '', /2 commits on no remote/);
+  // A path that a rule turns into GitHub is judged as GitHub.
+  git(a, 'remote', 'add', 'gh', '/nowhere/r.git');
+  git(a, 'config', 'url.https://github.com/Final-Factory/.insteadOf', '/nowhere/');
+  assert.equal(await why(), undefined);
+  // The folder it was pushed to is emptied, then removed: what it is known to have had is nowhere now.
+  for (const left of ['objects', '.']) {
+    fs.rmSync(path.join(odd, left), { recursive: true, force: true });
+    if (left !== '.') fs.mkdirSync(path.join(odd, left));
+    assert.match((await why()) ?? '', /2 commits on no remote/, `without ${left}`);
+  }
+  // A server on this computer may mean another place by the same path.
+  git(a, 'remote', 'set-url', 'origin', 'ssh://git@localhost:2222/no-such/r.git');
+  assert.equal(await why(), undefined);
 });
 
 test('w11022: the sweep of a session\'s own folder sees clones at any depth, bare ones, and such pairs', async (t) => {
