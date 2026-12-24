@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFileOffThread } from './spawnThread.ts';
 import { runOffThread } from './hostProbe.ts';
 
 /**
@@ -63,14 +63,13 @@ export function publicReposOf(owners: string[], now = Date.now()): string[] {
     if (hit?.refreshing || (hit && now - hit.at < HOUR)) continue;
     const entry = { repos: hit?.repos ?? [], at: hit?.at ?? 0, refreshing: true };
     owned.set(o, entry);
-    const child = execFile('gh', ['repo', 'list', o, '--visibility', 'public', '--limit', '500', '--json', 'nameWithOwner', '--jq', '.[].nameWithOwner'], { timeout: 30_000, windowsHide: true }, (err, stdout) => {
+    execFileOffThread('gh', ['repo', 'list', o, '--visibility', 'public', '--limit', '500', '--json', 'nameWithOwner', '--jq', '.[].nameWithOwner'], { timeout: 30_000, windowsHide: true }, (err, stdout) => {
       entry.refreshing = false;
       if (err) return; // try again on the next launch
       entry.repos = stdout.split('\n').map((l) => l.trim()).filter(Boolean);
       entry.at = Date.now();
       for (const r of entry.repos) visibility.set(`github.com/${r}`.toLowerCase(), { isPublic: true, at: entry.at });
     });
-    child.unref?.();
   }
   return [...new Set(out)];
 }

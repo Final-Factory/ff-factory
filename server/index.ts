@@ -213,6 +213,7 @@ import type { MachineStats, OtherProjectCount } from '../shared/types.ts';
 import { pageNamedSessions, pageSession, pageSessions, PageSessionsCache, SESSION_REVS_FILE, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
 import { dropKeptParts, hashOf } from '../shared/pageParts.ts';
 import { holdsOwnCopy } from '../shared/pageCache.ts';
+import { portalSpawnMode, useSpawnThread } from './spawnThread.ts';
 import { StallProfiler } from './stallProfile.ts';
 import { drainOf, drainHold } from './machineDrain.ts';
 
@@ -314,6 +315,11 @@ if (host.elevated) {
 const lastAlive = readAlive(cfg.dataDir);
 writeAlive(cfg.dataDir);
 setInterval(() => writeAlive(cfg.dataDir), 30_000);
+// w10867: gh, git and the rest start from a helper process (a thread off Linux), not from this one: a fork of a process this big
+// held the loop about 6 s of a busy minute. FF_SPAWN_THREAD=off in the portal's environment starts them here again, as before.
+const spawnFrom = portalSpawnMode(process.env, process.platform, !!cfg.cellMode);
+useSpawnThread(spawnFrom, (line) => console.warn(line));
+console.log(`programs start from ${spawnFrom === 'process' ? 'a helper process' : spawnFrom ? 'a thread' : 'the main thread'} (w10867)`);
 // A blocked event loop says so in the log, and /api/health carries the last minute's worst lag (w1377).
 const loopWatch = new LoopWatch().start();
 // A stall names the functions that held the loop, from V8's sampling profiler in this process (w2026, server/stallProfile.ts).

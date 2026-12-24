@@ -282,6 +282,17 @@ What w6806 changed after three days of warn-only lines (2026-11-28 to 12-01):
   (the dial hold), a slow start (the start hold), a computer just woken (the ssh window). BEAST's case on 11-28, the one
   it is for, passes all of them. So the default became `enforce` (w6806's enforce PR, with lothsahn's go).
 
+**Where the portal starts its programs (w10867, `server/spawnThread.ts`).** On Linux starting a program is a `fork()`, which
+copies the page tables of the whole process and stalls its main thread, from whichever of its threads it is made: with a
+3.7 GB process, about 134 ms of the main thread per start from the main thread, 112 ms from a worker thread and 0 from a
+helper process (measured on a CI runner, Linux 7.0, 2 rounds). So the Linux portal starts gh, git and the guard's own
+programs from two small helper processes (its children, `node ... -e`), and a project cell, Windows and macOS from a worker
+thread, as the daemon does. The journal's `programs start from ... (w10867)` line at start says which. A helper that dies
+answers its programs code -1 and ends them, and the next program starts a new one; after 3 deaths in a minute programs start
+on the main thread, with a `spawn thread:` line. `FF_SPAWN_THREAD=off` in the portal's environment does that at once
+(`thread` and `process` pick the other two). A program's environment, its tokens included, goes to the helper over a private
+channel, never on its command line or in its own environment; the helper's output is dropped.
+
 **The probe guard (w6784, `server/probeGuard.ts`).** Every program run with a timeout through `execFileOffThread`
 (`server/spawnThread.ts`, so `run()` too) or `runOffThread` (`server/hostProbe.ts`) is a probe of a kind: its `probe` name,
 else its program, arguments and folder. One whose answer has not come 3 minutes after its timeout (execFile answers only once
