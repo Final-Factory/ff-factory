@@ -63,7 +63,7 @@ import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorG
 import { handOffText, healMessages, unansweredMessages } from './conversationHeal.ts';
 import { DEFAULT_RESET_OFFSET_HOURS, LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_ENGINES, MODEL_LIST_KINDS, quotaScorePerDay, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelEngine, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
 import { usable as poolViewUsable } from './tokenPool.ts';
-import { PoolHeldError, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
+import { PoolHeldError, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { ghRpc } from './ghThrottleHub.ts';
@@ -840,6 +840,8 @@ export function benchTopPriority(open: readonly WorkItem[], served: ReadonlySet<
   return (now.length ? now : open).reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority);
 }
 
+/** What a process runs on once its vault entry is gone (w10805, `tokenGone`). */
+const GONE_ACCOUNT = 'an account that was removed, disabled or is no longer lent to this project';
 
 /** w8934: why an owner's worker a member now drives restarts without the right to change FF Factory's own repository. */
 const OWNER_ONLY_MOVE = 'its process may change FF Factory\'s own repository and a member of Final Factory now drives it, so it restarts without that before this turn (w8934)';
@@ -942,6 +944,11 @@ export class Agents {
   tokenOwner?: (account: string) => string | undefined;
   /** w10805: whether a vault token may serve a person under their pool setting (Vault.claudeServes): a shared account serves every member. */
   tokenServes?: (account: string, person: string) => boolean;
+  /**
+   * w10805: whether `account` ("token:" or "agy:" and a fingerprint) is an entry this vault no longer hands out: removed,
+   * disabled, or taken back by the hub when its owner stopped lending it here. Wired by index.ts (Vault.gone).
+   */
+  tokenGone?: (account: string) => boolean;
   /** Whether a person has a Claude pool (Vault.hasClaudeFor), checked before the pool setting names them (w1717); wired by index.ts. */
   hasPool?: (userId: string) => boolean;
   /**
@@ -4990,6 +4997,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (unusable) return `its process runs on ${unusable}, which the Claude token pool skips for every new job, so it restarts on its person's usable account before this turn (w1375)`;
     // w10804: live idle agy worker whose current Google sign-in is now capped/unhealthy rotates to another free Google sign-in.
     if (i.account?.startsWith('agy:') && !isMidTurn(i)) {
+      if (this.tokenGone?.(i.account)) return `its process runs on ${GONE_ACCOUNT}, so it restarts on one its person may use before this turn (w10805)`;
       const ctx = vaultContext();
       const fp = i.account.slice(4);
       const cur = ctx?.vault.agySignIns?.().find((x) => x.entry.fingerprint === fp);
@@ -5054,6 +5062,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     const person = owner?.userId ?? (dispatcherOwnAccount(this.cfg) ? undefined : this.identity.systemPayer().userId);
     if (!person) return undefined;
+    // w10805: also when no other account has room: it then waits, as a new start would, and never goes on with a withdrawn one.
+    if (owner && this.tokenGone?.(i.account)) return `its process runs on ${GONE_ACCOUNT}, so it restarts on one it may use before this message (w10805)`;
     const pool = this.poolOf(person);
     // w1745: its token is out (used up, refused by Claude, or retired) and the pool its work runs on has a token that is not:
     // it restarts there before this message.
@@ -5135,6 +5145,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private personPoolMove(s: SessionHandle): string | undefined {
     const person = this.orchestrators.ownerOf(s.info)?.userId;
     if (!person || !s.info.account) return undefined;
+    if (this.tokenGone?.(s.info.account)) return `its process runs on ${GONE_ACCOUNT} (w10805)`;
     const pool = this.poolOf(person);
     const on = this.tokenOwner?.(s.info.account);
     if (!on || isSamePerson(on, pool) || this.tokenServes?.(s.info.account, person)) return undefined;
@@ -5164,7 +5175,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const before = this.poolOf(person);
     const ctx = vaultContext();
     const hasEntry = (name: string) =>
-      !!ctx?.vault.list().some((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && e.name.toLowerCase() === name.toLowerCase() && (e.share === 'anyone' || isSamePerson(e.owner, person)));
+      !!ctx?.vault.list().some((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && e.name.toLowerCase() === name.toLowerCase() && servesPerson(e, person));
     const pools = withPool(this.store.settings.pool, person, from, people, (u) => this.hasPool?.(u) ?? false, ctx ? hasEntry : undefined);
     this.store.putSettings({ pool: pools });
     const after = this.poolOf(person);

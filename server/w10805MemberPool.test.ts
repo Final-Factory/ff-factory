@@ -8,7 +8,7 @@ import { SessionManager, setQueryForTesting } from './sessions.ts';
 import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
-import { Vault, newKeyText, setVaultContext } from './vault.ts';
+import { Vault, eligible, newKeyText, setVaultContext } from './vault.ts';
 import { ClaudeLending, lentFor, type LendingPeople } from './claudeLending.ts';
 import { checkUserPrefsBody, mergeHubPrefs } from './accountBroker.ts';
 import { orchestratorOut } from './tokenSwitch.ts';
@@ -21,7 +21,7 @@ import { fakeQuery } from '../e2e/fakeAgent.ts';
 setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
 
 const tok = (c: string) => `sk-ant-oat01-${c.repeat(44)}`;
-const [SHARED, SHARED_2, PRIVATE, LOTH] = ['s', 't', 'p', 'l'].map(tok);
+const [SHARED, PRIVATE, LOTH] = ['s', 'p', 'l'].map(tok);
 const INVITEE: Requester = { userId: 'invitee', displayName: 'Invitee' };
 const PEOPLE: UserInfo[] = [
   { userId: 'ben', displayName: 'Ben', role: 'owner' },
@@ -75,6 +75,7 @@ function world(t: { after: (fn: () => Promise<void>) => void }) {
   const view = (x: { entry: { name: string; last4: string; fingerprint: string }; view: { state: string; why: string } }) => ({ key: `token:${x.entry.fingerprint}`, label: `${x.entry.name} …${x.entry.last4}`, state: x.view.state, why: x.view.why });
   agents.tokenOwner = (account) => cell.list().find((e) => `token:${e.fingerprint}` === account)?.owner;
   agents.tokenServes = (account, person) => cell.claudeServes(account, person, agents.poolOf(person));
+  agents.tokenGone = (account) => cell.gone(account);
   agents.orchestratorTokenOut = (account, pool, person) => orchestratorOut([[pool, cell.claudePoolFor(person, { poolPref: pool, usageOf }).map(view)]], account, pool);
 
   // Ben is an owner of this project; Lothsahn is not in it.
@@ -106,16 +107,15 @@ function world(t: { after: (fn: () => Promise<void>) => void }) {
     sessions.send(id, text, 'human');
     await until(`an answer to "${text}"`, () => answers(id) > before && sessions.get(id)?.info.status === 'idle');
   };
-  return { hub, cell, store, sessions, agents, used, hubPush, say };
+  return { hub, cell, store, sessions, agents, used, lending, hubPush, say };
 }
 
 test('w10805: a freshly invited member with no token and no pool setting sends a first message, stays on the shared account, and no hub push undoes it', async (t) => {
   const w = world(t);
   w.hub.add({ name: 'ben-shared', kind: 'claude', owner: 'ben', value: SHARED, share: 'anyone' });
-  w.hub.add({ name: 'ben-private', kind: 'claude', owner: 'ben', value: PRIVATE, share: 'owner' });
   w.hub.add({ name: 'loth-private', kind: 'claude', owner: 'lothsahn', value: LOTH, share: 'owner' });
   w.hubPush();
-  assert.deepEqual(w.cell.list().map((e) => e.name).sort(), ['ben-private', 'ben-shared'], "Lothsahn's own account stays out of a project they are not in");
+  assert.deepEqual(w.cell.list().map((e) => e.name).sort(), ['ben-shared'], "Lothsahn's own account stays out of a project they are not in");
   assert.equal(w.store.settings.pool, undefined, 'nobody set a pool');
 
   const o = w.agents.orchestrators.personalFor(INVITEE);
@@ -132,31 +132,67 @@ test('w10805: a freshly invited member with no token and no pool setting sends a
   assert.doesNotMatch(texts(), /w1717|w5921|restarts/, 'its process was never moved');
 });
 
-test("w10805: a member's orchestrator on a used-up shared account moves to another shared one, never to a private one", async (t) => {
+test("w10805: a member's orchestrator on a used-up account moves to another lent one, and stays put when there is none", async (t) => {
   const w = world(t);
   w.hub.add({ name: 'ben-shared', kind: 'claude', owner: 'ben', value: SHARED, share: 'anyone' });
-  w.hub.add({ name: 'ben-private', kind: 'claude', owner: 'ben', value: PRIVATE, share: 'owner' });
+  w.hub.add({ name: 'loth-private', kind: 'claude', owner: 'lothsahn', value: LOTH, share: 'owner' });
   w.hubPush();
   const o = w.agents.orchestrators.personalFor(INVITEE);
   await w.say(o.info.id, 'first');
   const move = () => (w.agents as unknown as { orchestratorPoolMove(s: unknown): string | undefined }).orchestratorPoolMove(o);
   w.used.add(tokenKey(SHARED));
-  assert.equal(move(), undefined, 'only a private account has room: nowhere to move');
-  w.hub.add({ name: 'ben-shared-2', kind: 'claude', owner: 'ben', value: SHARED_2, share: 'anyone' });
+  assert.equal(move(), undefined, 'the only account with room is not in this project: nowhere to move');
+  w.hub.add({ name: 'ben-private', kind: 'claude', owner: 'ben', value: PRIVATE, share: 'owner' });
   w.hubPush();
   assert.match(move() ?? '', /ben-shared .*w1745/);
   await w.say(o.info.id, 'second');
-  assert.equal(o.info.account, tokenKey(SHARED_2));
+  assert.equal(o.info.account, tokenKey(PRIVATE));
 });
 
-test('w10805: with only private accounts a member is refused, told how to share one, and works as soon as its owner does', async (t) => {
+test("w10805: an owner's own account lent to the project serves a member with no token and no pool setting, until the lending is switched off", async (t) => {
   const w = world(t);
-  const e = w.hub.add({ name: 'ben-1', kind: 'claude', owner: 'ben', value: PRIVATE, share: 'owner' });
+  w.hub.add({ name: 'ben-1', kind: 'claude', owner: 'ben', value: PRIVATE, share: 'owner' });
   w.hubPush();
+  assert.equal(w.cell.list()[0].share, 'owner', 'the push does not change its sharing');
+  const o = w.agents.orchestrators.personalFor(INVITEE);
+  await w.say(o.info.id, 'first');
+  for (const round of ['second', 'third']) {
+    assert.deepEqual(w.agents.applyAccountConfig('test'), [], 'the 30 s check leaves it running');
+    w.hubPush();
+    await w.say(o.info.id, round);
+    assert.equal(o.info.account, tokenKey(PRIVATE));
+  }
+  const text = w.store.readTranscript(o.info.id).map((e) => ('text' in e ? String(e.text) : '')).join('\n');
+  assert.doesNotMatch(text, /w1717|w5921|restarts/, 'its process was never moved');
+  assert.equal(w.store.settings.pool, undefined, 'nobody set a pool');
+
+  w.lending.set('ben', 'lens', false);
+  w.hubPush();
+  assert.deepEqual(w.cell.list(), []);
   assert.equal(w.cell.claudeServes(tokenKey(PRIVATE), 'invitee'), false);
-  assert.equal(w.cell.claudeServes(tokenKey(PRIVATE), 'invitee', 'ben'), true, 'an explicit pool setting still reaches it');
-  assert.throws(() => w.agents.orchestratorEnv(INVITEE), /invitee has no Claude token in the vault.*any run \(portal pool\)/);
-  w.hub.update(e.name, { share: 'anyone' });
-  w.hubPush();
-  assert.equal(w.agents.orchestratorEnv(INVITEE).CLAUDE_CODE_OAUTH_TOKEN, PRIVATE);
+  assert.throws(() => w.agents.orchestratorEnv(INVITEE), /invitee has no Claude token in the vault.*sign-ins in the projects/);
+  assert.deepEqual(w.agents.applyAccountConfig('test'), [o.info.id], 'the 30 s check stops its running process');
+  const before = w.store.readTranscript(o.info.id).filter((e) => e.kind === 'result').length;
+  try {
+    w.sessions.send(o.info.id, 'fourth', 'human');
+  } catch {
+    // a refusal may also be thrown at the sender
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(w.store.readTranscript(o.info.id).filter((e) => e.kind === 'result').length, before, 'its running orchestrator answers no further message either');
+});
+
+test("w10805: on the hub an owner's own account still serves nobody else, and in a cell a pasted one does not either", (t) => {
+  const w = world(t);
+  w.hub.add({ name: 'ben-1', kind: 'claude', owner: 'ben', value: PRIVATE, share: 'owner' });
+  const lent = { ...w.hub.list()[0], fromHub: { id: 'abcd1234' } };
+  const run = (userId?: string, more = {}) => ({ role: 'workers' as const, machineId: 'm', userId, ...more });
+  assert.equal(w.hub.claudeServes(tokenKey(PRIVATE), 'lothsahn'), false);
+  assert.equal(w.hub.claudeServes(tokenKey(PRIVATE), 'lothsahn', 'vault:ben-1'), false, 'nor by pinning it');
+  assert.equal(w.hub.claudeServes(tokenKey(PRIVATE), 'ben'), true);
+  w.cell.add({ name: 'ben-pasted', kind: 'claude', owner: 'ben', value: SHARED, share: 'owner' });
+  assert.equal(w.cell.claudeServes(tokenKey(SHARED), 'invitee'), false);
+  assert.equal(eligible(lent, run('invitee')), true);
+  assert.equal(eligible(lent, run('invitee', { ownPoolOnly: true })), false, 'an own-pool-only run keeps to its own accounts');
+  assert.equal(eligible(lent, run(undefined)), false, 'work of nobody is no member');
 });

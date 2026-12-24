@@ -185,7 +185,7 @@ user id) and who may use it: `share: owner` or `share: anyone` (everyone's work)
 the portal is `anyone` unless its adder says otherwise (w10804); any other kind, and one added with `fffctl`, is `owner`.
 An `owner` entry serves work its owner asked for; a `claude` or `github` one also serves the work of a person whose pool
 setting names that owner (w1717, section 4: lothsahn's work runs on ben's pool this way), so naming a pool is not a second
-permission its owner gives. A pool setting of `vault:<name>` reaches an `owner` entry only for its own owner. One exception
+permission its owner gives. In a project's cell, an entry the hub lent there serves every member (w10805, section 17). A pool setting of `vault:<name>` reaches an `owner` entry only for its own owner. One exception
 is the portal's own setting: `orchestrator.agySignIn` (section 16) puts every coordinator on the one Google sign-in it names.
 
 **Who changes an entry's sharing (w10948).** Only the entry's owner or the admin changes its owner, `share`, roles or machines,
@@ -446,10 +446,11 @@ my default pool for another operator (ben) and then all my billing goes there, o
   (`mergeHubPrefs`, `server/accountBroker.ts`), so a cell's own setting outlives resends, restarts and updates until the hub's
   value for that person next changes. On the first push the hub's value wins where it has one. Each overwritten value is in
   the cell's log (`w10805: preferences from the hub: cassidy's pool: ben -> scott`).
-- **No setting, no account of their own (w10805).** A member invited to a project works from every account shared with
-  anyone, with no `set_pool` step, in each project the account is lent to. The checks that restart a session on another pool
+- **No setting, no account of their own (w10805).** A member invited to a project works from every account lent
+  to that project, `owner` ones included, and every one shared with anyone, with no `set_pool` step (`servesPerson`). The checks that restart a session on another pool
   ask whether its account may serve the person (`Vault.claudeServes`, the rule that picks a run's account), not whether they
-  own it. With every account `owner`, such a member is refused until an owner shares one or a pool setting names its owner.
+  own it. With no account lent there or shared, such a member is refused, as on the hub, where an `owner` account serves its
+  owner and whoever's pool setting names them.
 - **What it moves: all of the person's Claude billing.** Their orchestrator and the ops worker's jobs for them
   (`poolRunEnv`, `server/secrets.ts`), and the dispatcher when it is pinned to no token of its own and runs on the system payer's
   pool (it follows the payer's setting; a dispatcher pinned with `claudeAccounts.dispatcher` stays on its pinned token). And every
@@ -2204,7 +2205,14 @@ how it was read: pools (`Vault.pools`, system_status, `fffctl vault list`) liste
 | Entry | Goes to | Serves there |
 |---|---|---|
 | `share: anyone` | every project | everyone in it |
-| `share: owner` | only projects where its owner holds a role (owner or member) | its owner, and whoever's pool setting names them |
+| `share: owner` | only projects where its owner holds a role (owner or member) | everyone in it (on the hub: its owner, and whoever's pool setting names them) |
+
+**Lending is what lets a project's members use an account** (ben, 2026-12-23: anyone invited to a project "can use the
+pool"). `share` still decides which projects an entry reaches, and who may use it on the hub. In the cell, an entry with
+`fromHub` serves any member (`servesPerson`, `server/vault.ts`), and only for work in that project. Switching the lending off
+removes the entry from the cell with the next push, so its members stop there: a new session is refused, and a
+person's orchestrator or worker already running on it (`Vault.gone`) is stopped between turns; a turn under way finishes. So an owner who joins another project lends
+their `owner` entries to its members by default: they switch that project off to keep them out.
 
 Three things take an entry out: its **owner's own switch** for that project (any project, one they hold no role in included), the
 **admin's limit** on the project (`ProjectRecord.pool`: `off`, or an `allowlist` of entry names), and, for a cell on another
@@ -2218,9 +2226,8 @@ Google sign-in for agy) are lent with their Claude entries, by the same switch: 
 means `claude`, so an older hub's push reads as before), the cell checks the bundle as `agyBundleProblem` does (up to
 `AGY_BUNDLE_MAX`, where a Claude token keeps its 4096 limit) and keeps it as an `antigravity` entry with `fromHub`, and the
 cell's agy runs (`Vault.agyFor`, config `agentProvider`) take it like one signed in there. So Ben signs in to Google once, on
-the hub, and the project cells (Wingman) run on it. Like a Claude entry it keeps the hub's `share`: an `owner`
-sign-in serves only its owner's sessions (`agyFor` takes the session's person, not their Claude pool setting), so another
-member's agy runs there need their own sign-in or one shared with anyone. A cell on code older than w8912 refuses a push
+the hub, and the project cells (Wingman) run on it. Like a Claude entry it serves every member of the
+project it is lent to (w10805); before, an `owner` sign-in served only its owner's sessions there. A cell on code older than w8912 refuses a push
 carrying one (a bundle is over its 4096 limit) and keeps what it had until it updates.
 
 **What goes where** (`server/claudeLending.ts`, `Vault.lendable`, `Vault.syncFromHub`):
@@ -2271,9 +2278,9 @@ wants one name removes the pasted copy. A copy switched off in the cell is never
 never touched. When the owner stops lending (or removes the entry on the
 hub), an adopted entry goes with the rest: the owner took it back.
 
-**Checking a cell runs on a lent sign-in** (w8926, measured on Wingman, 2026-12-10). A throwaway member login does not test
-it: lent entries keep the hub's `share`, and an `owner` one runs only its owner's work, or that of someone billed to the
-owner's pool. Read the cell's own files on its machine instead, read-only and with no values:
+**Checking a cell runs on a lent sign-in** (w8926, measured on Wingman, 2026-12-10). Since w10805 a
+member login with no account and no pool setting tests it: its first message runs on a lent entry. To check without one,
+read the cell's own files on its machine, read-only and with no values:
 each orchestrator in its `data/state.json` names its `account` as `token:<12 hex>`, which is the `fingerprint` of the
 `data/vault.json` entry it ran on, and an entry from the hub carries `fromHub`. Then check that the `lastResultAt` of the
 owner's personal orchestrator and the dispatcher is after the cell's `w8926: the hub's Claude entries: added …` line, and that

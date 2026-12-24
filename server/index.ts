@@ -114,7 +114,7 @@ import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser, type PoolView } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
-import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, servesPerson, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
@@ -2248,10 +2248,10 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
     },
     settings: store.settings,
     poolPeople: people,
-    // w10804: subscription accounts eligible for `me` to pin in Settings (own + shared portal pool, metadata only).
+    // w10804: subscription accounts eligible for `me` to pin in Settings (own, shared or lent here; metadata only).
     poolAccounts: vault
       .list()
-      .filter((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && (e.share === 'anyone' || (e.owner && e.owner.toLowerCase() === me.userId.toLowerCase())))
+      .filter((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && servesPerson(e, me.userId))
       .map((e) => ({ name: e.name, kind: e.kind as 'claude' | 'antigravity', ...(e.owner ? { owner: e.owner } : {}), share: e.share })),
     live,
     // w4238: an owner's page offers the buttons of another owner's waiting question; a member's page never needs the list.
@@ -5870,6 +5870,7 @@ agents.tokenStopped = (account) => {
 // w1717: who owns the vault token a live process runs on, so a pool setting change moves an idle worker at its next message.
 agents.tokenOwner = (account) => vault.list().find((e) => e.kind === 'claude' && `token:${e.fingerprint}` === account)?.owner;
 agents.tokenServes = (account, person) => vault.claudeServes(account, person, agents.poolOf(person));
+agents.tokenGone = (account) => vault.gone(account);
 agents.hasPool = (userId) => vault.hasClaudeFor(userId) || vault.hasAgyFor(userId);
 agents.tokenUnusable = (account) => {
   for (const list of gatePoolsRaw().values()) {
@@ -5879,7 +5880,7 @@ agents.tokenUnusable = (account) => {
     }
   }
   // w10138: a vault token removed or disabled since this worker started is no longer usable; move off it before the next turn.
-  if (account.startsWith('token:') && !vault.list().some((e) => e.kind === 'claude' && !e.disabled && `token:${e.fingerprint}` === account)) {
+  if (account.startsWith('token:') && vault.gone(account)) {
     return 'a vault token that was removed or disabled';
   }
   return undefined;
