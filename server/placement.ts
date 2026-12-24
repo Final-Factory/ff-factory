@@ -935,11 +935,11 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
   const roomy = places.filter((p) => hasRoomFor(p, kind) && !hold.has(p.id));
   // w10901: game work opens an editor, so a computer whose memory does not hold one now comes only after those that do.
   const holds = kind === 'game' ? roomy.filter((p) => !avoid.has(p.id) && !editorMemShort(p)) : [];
-  const open = holds.length ? holds : roomy;
+  const open = holds.length ? roomy.filter((p) => avoid.has(p.id) || holds.includes(p)) : roomy;
   if (!open.length) return undefined;
   const busy = places.filter((p) => !hasRoomFor(p, kind)).map((p) => `${p.id} is busy`);
   busy.push(...places.filter((p) => hasRoomFor(p, kind) && hold.has(p.id)).map((p) => `${p.id} is held (${hold.get(p.id)})`));
-  busy.push(...roomy.filter((p) => !open.includes(p)).map((p) => (avoid.has(p.id) ? `${p.id} is avoided (${avoid.get(p.id)})` : `${p.id} has no memory for an editor now (${editorMemShort(p)}; w10901)`)));
+  busy.push(...roomy.filter((p) => !open.includes(p)).map((p) => `${p.id} has no memory for an editor now (${editorMemShort(p)}; w10901)`));
   const tail = busy.length ? `; ${busy.join(', ')}` : '';
   const prefer = (prefs.prefer ?? []).map(placeId);
   const usable = open.filter((p) => !avoid.has(p.id));
