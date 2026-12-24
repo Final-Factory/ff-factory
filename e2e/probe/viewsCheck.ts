@@ -20,7 +20,12 @@ export function watchErrors(page: Page): string[] {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(`uncaught: ${e.message}`));
   page.on('console', (m) => {
-    if (m.type() === 'error') errors.push(`console: ${m.text()} (${m.location().url})`);
+    const { url } = m.location();
+    // Not faults of the release: Safari's notice of a viewport key it does not know, and a chat's picture that is gone (a 404 the
+    // page answers with its own "removed" note).
+    if (/^Viewport argument key "interactive-widget" not recognized/.test(m.text())) return;
+    if (/\b404\b/.test(m.text()) && URL.canParse(url) && new URL(url).pathname.startsWith('/api/attachments/')) return;
+    if (m.type() === 'error') errors.push(`console: ${m.text()} (${url})`);
   });
   page.on('requestfailed', (r) => {
     if (['script', 'stylesheet'].includes(r.resourceType())) errors.push(`not loaded: ${r.url()} ${r.failure()?.errorText ?? ''}`);

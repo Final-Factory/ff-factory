@@ -1350,7 +1350,8 @@ cell until that repo has a home the VM reaches.
     All projects, Portal settings to its sheet with `--owner`) and `speed-chat` (All projects chat: Send to the message on
     screen, and to the probe's answer). A project that is down is named, not timed. Helpers: e2e/probe/speedMeasure.ts.
   `views` (w10824): the hub's own ledger (Dispatcher), machines (Overview), chat and Settings, each opened 10 times and timed the
-    same way, and every browser error on the way (uncaught, console, a script or style that did not load): one fails it. CI runs
+    same way, and every browser error on the way (uncaught, console, a script or style that did not load): one fails it,
+    except a chat attachment's 404 and Safari's notice of an unknown viewport key. CI runs
     the same check against its own portal (e2e/viewsProbe.spec.ts; e2e/probe/viewsCheck.ts).
   `look` (w8988, the live re-probe after w8938's fixes), run as a member or with `--owner` (who manages the portal: the
     Settings gear): the All projects view 2 s after it opens, as it comes and with one project's read held back 8 s in
