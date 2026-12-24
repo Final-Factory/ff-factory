@@ -51,6 +51,7 @@ import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRoot
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
 import { cancelOf } from './ciQueue.ts';
+import { isTrunkMergeOf, repoCi, type RepoCi } from './repoCi.ts';
 import { lastArmedWait } from './ciRequeue.ts';
 import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts';
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
@@ -2940,11 +2941,31 @@ export class Agents {
     if (isMidTurn(s)) throw new Error(`its worker ${sid} is running now`);
     const wait = lastArmedWait(this.store.readTranscript(sid), id);
     if ('why' in wait) throw new Error(wait.why);
-    if (!cancelOf(this.orchestrators.getCiQueue(wait.ref.split('#')[0]), wait.ref, wait.head)) throw new Error(`the CI queue holds no cancelled run of ${wait.ref} at ${wait.head.slice(0, 12)}: its run started since, or its cancel is over 7 days old`);
-    const said = await this.declareBlocked(sid, { request: id, prs: [`ci:${wait.ref}`], head: wait.head, merge_on_green: wait.report, what: wait.what });
-    this.orchestrators.noteWork(this.store.work.get(id) ?? w, `${by} put its worker ${sid}'s CI wait on ${wait.ref} back, as the worker set it at ${wait.at.slice(0, 16)}Z (w10890): its place in the CI queue is kept, and its worker is not resumed`);
-    return /merge on green \(w2045\)/.test(said) ? `${wait.ref} at ${wait.head.slice(0, 12)} is back in the CI queue, merge on green` : `${wait.ref} is back in the CI queue, but NOT merge on green: ${clip(said, 300)}`;
+    const head = await this.requeueHead(wait.ref, wait.head);
+    const said = await this.declareBlocked(sid, { request: id, prs: [`ci:${wait.ref}`], head, merge_on_green: wait.report, what: wait.what });
+    // Its place is by when its worker set it; the 6 h a run gets start now.
+    const now = this.store.work.get(id) ?? w;
+    if (now.blocked?.kind === 'ci') now.blocked = { ...now.blocked, at: wait.at, heldUntil: new Date().toISOString() };
+    this.orchestrators.noteWork(now, `${by} put its worker ${sid}'s CI wait on ${wait.ref} back, as the worker set it at ${wait.at.slice(0, 16)}Z (w10890): its place in the CI queue is kept, and its worker is not resumed`);
+    const at = `${wait.ref} at ${head.slice(0, 12)}`;
+    return /merge on green \(w2045\)/.test(said) ? `${at} is back in the CI queue, merge on green` : `${at} is back in the CI queue, but NOT merge on green: ${clip(said, 300)}`;
   }
+
+  /**
+   * The head a requeued wait goes back to: the worker's own while the queue holds its cancelled run, or GitHub's merge of the
+   * trunk on it that the queue made when it admitted it (ffu#3138: cleared five minutes after its admission, green since).
+   */
+  private async requeueHead(ref: string, head: string): Promise<string> {
+    const [repo, n] = ref.split('#');
+    if (cancelOf(this.orchestrators.getCiQueue(repo), ref, head)) return head;
+    const c = repoCi(repo);
+    const now = (await this.readPrHealth(ref))?.head?.toLowerCase();
+    if (c && now && !now.startsWith(head) && (await this.isTrunkMerge(c, now, head, Number(n)))) return now;
+    throw new Error(`the CI queue holds no cancelled run of ${ref} at ${head.slice(0, 12)}, and its head is not the queue's merge of the trunk on it: it was pushed to, its run started since, or its cancel is over 7 days old`);
+  }
+
+  /** Whether `now` is GitHub's own merge of the trunk on `head` (a field, so a test needs no GitHub). */
+  isTrunkMerge: (c: RepoCi, now: string, head: string, pr: number) => Promise<boolean> = (c, now, head, pr) => isTrunkMergeOf(ghRunner(undefined, `the head of ${c.repo}#${pr}`), c, now, head);
 
   /** Why a ci: wait on `ref` should not be set: its pull request conflicts, or its head is not the pushed `head`; or a warning. */
   private async ciWaitProblem(ref: string, head: string, arming = false): Promise<{ refuse?: string; warn?: string; head?: string; pr?: PrHealth } | undefined> {

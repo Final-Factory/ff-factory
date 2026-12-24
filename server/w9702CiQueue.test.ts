@@ -1343,7 +1343,8 @@ async function clearedW3(t: Parameters<typeof setup>[0], input: Record<string, u
   s.store.putWork({ ...w, status: 'active', blocked: undefined } as WorkItem);
   await s.run(3, 4);
   assert.equal(queueState(s)?.entries.length, 0);
-  const a = s.agents as unknown as { prHealth: () => Promise<unknown>; mergeEvidenceProblem: () => Promise<undefined>; requeueCiWaits: (chat: unknown, ids: string[]) => Promise<string> };
+  const a = s.agents as unknown as { prHealth: () => Promise<unknown>; mergeEvidenceProblem: () => Promise<undefined>; requeueCiWaits: (chat: unknown, ids: string[]) => Promise<string>; isTrunkMerge: (c: unknown, now: string, head: string) => Promise<boolean> };
+  a.isTrunkMerge = async (_c, now, head) => now === 'merged103' && head === 'ccc3333';
   a.prHealth = async () => ({ state: 'open', head: 'ccc3333', headRef: 'w3-branch', headRepo: 'Final-Factory/ffu', ...world.health });
   a.mergeEvidenceProblem = async () => undefined;
   (s.o as unknown as { d: { mergeOnGreenPilot: () => boolean } }).d.mergeOnGreenPilot = () => true;
@@ -1364,6 +1365,20 @@ test('w10890: ci_hold requeue sets a cleared wait again at its old place, merge 
   free(s);
   await s.run(7, 7);
   assert.deepEqual(s.gh.reran, [13]);
+});
+
+test('w10890: ci_hold requeue takes a wait cleared just after its admission at the head the queue merged the trunk into', async (t) => {
+  const s = await clearedW3(t);
+  const q = queueState(s)!;
+  s.store.putSettings({ ciQueue: { 'final-factory/ffu': { ...q, cancelled: [] } } });
+  world.health = { head: 'pushed9' };
+  assert.match(await s.requeue('w3'), /left out: .*its head is not the queue's merge/);
+  assert.equal(s.s('w3').status, 'active');
+  world.health = { head: 'merged103' };
+  assert.match(await s.requeue('w3'), /ffu#103 at merged103 is back in the CI queue, merge on green/);
+  const b = s.s('w3').blocked!;
+  assert.equal(b.mergeOnGreen?.head, 'merged103');
+  assert.ok(b.heldUntil && b.at < b.heldUntil, 'its old place, and 6 h from now');
 });
 
 test('w10890: ci_hold requeue leaves out a worker that went on, a wait not merged on green, a conflict and a run the queue did not cancel', async (t) => {
