@@ -289,6 +289,51 @@ test('CiMetricsCollector collects live runs, detects recheck via prior green_key
   }
 });
 
+test('a main batch that completes after the newest 100 runs moved past it is still recorded, once (w10822)', async () => {
+  const { history, cleanup } = tmpHistory(() => Date.parse('2026-12-24T02:00:00Z'));
+  try {
+    const run = (id: number, branch: string): RawGhRun => ({
+      id,
+      runAttempt: 1,
+      workflow: 'ci.yml',
+      name: 'ci',
+      event: 'workflow_dispatch',
+      branch,
+      sha: `sha${id}`,
+      pr: null,
+      status: 'completed',
+      conclusion: 'failure',
+      createdAt: '2026-12-23T21:31:46Z',
+      startedAt: '2026-12-23T21:31:46Z',
+      updatedAt: '2026-12-23T23:38:56Z',
+      commitMessage: null,
+      url: null,
+    });
+    const collector = new CiMetricsCollector({
+      cfg: { dataDir: '', testHistory: { enabled: true, repo: GAME_REPO, ffuRepo: FFU_REPO } },
+      history,
+      gh: {
+        runs: async (repo, { page, created, branch }) => {
+          if (repo !== FFU_REPO || page > 1 || created) return [];
+          return branch === 'main' ? [run(2, 'main'), run(1, 'main')] : [run(3, 'w1-x'), run(2, 'main')];
+        },
+        jobs: async () => [],
+        prs: async () => [],
+      },
+      now: () => Date.parse('2026-12-24T02:00:00Z'),
+      backfillDays: 2,
+    });
+    assert.equal((await collector.look())?.runs, 3);
+    assert.deepEqual(
+      history.all("SELECT run_id FROM ci_runs WHERE reason = 'main-batch' ORDER BY run_id").map((r) => r.run_id),
+      [1, 2],
+    );
+    assert.equal((await collector.look())?.runs, 0);
+  } finally {
+    cleanup();
+  }
+});
+
 test('buildCiRunRecord computes runner_s from started jobs only', () => {
   const rec = buildCiRunRecord(
     GAME_REPO,
