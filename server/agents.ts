@@ -1555,6 +1555,7 @@ export class Agents {
         outdated: (id) => machines.outdated(id),
         agents: (id) => [...sessions.sessions.values()].filter((x) => x.info.machineId === id && x.live).map((x) => ({ id: x.info.id, title: x.info.title })),
         liveAtHello: (id, since) => machines.liveAtHello(id, since),
+        stoppedByPortal: (id, since) => (sessions.sessions.get(id)?.stoppedAt ?? 0) >= since,
         ssh: (target, remote, timeoutMs) => run('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', target, remote], { timeoutMs }),
         link: (id) => machines.canLink(id),
         linkProblem: (id) => machines.sshProblem(id),

@@ -68,6 +68,8 @@ function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: bo
   /** The updates over the daemons' links (w1596). */
   const linkCalls: { id: string; form: string; commit: string; timeoutMs?: number }[] = [];
   let helloAt = 0;
+  /** w11146: the agents the portal itself stopped, and when. */
+  const stops = new Map<string, number>();
   let adopted: Set<string> | undefined;
   const find = (id: string) => machines.find((m) => m.id === id)!;
   const host: RolloutHost = {
@@ -78,6 +80,7 @@ function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: bo
     outdated: () => undefined,
     agents: (id) => find(id).agents,
     liveAtHello: (_id, since) => (helloAt >= since ? adopted : undefined),
+    stoppedByPortal: (id, since) => (stops.get(id) ?? 0) >= since,
     ssh: async (target, remote) => {
       const m = machines.find((x) => x.target === target)!;
       if (isTools(remote)) {
@@ -132,7 +135,7 @@ function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: bo
   const verify = (sha = NEW, at = clock) => fs.writeFileSync(path.join(dir, VERIFIED_FILE), JSON.stringify({ sha, previous: OLD, at: new Date(at).toISOString() }));
   /** An earlier rollout, of `sha`, that every machine passed: the portal's own record of what each ran last (w11146). */
   const passed = (sha = OLD) => fs.writeFileSync(path.join(dir, ROLLOUT_FILE), JSON.stringify({ sha, reported: true, machines: Object.fromEntries(machines.map((m) => [m.id, { status: 'ok', smoke: { ok: true }, told: true }])) }));
-  return { dir, host, passed, calls, toolCalls, told, linkCalls, make, verify, advance: (ms: number) => void (clock += ms), setHello: (ids: string[]) => ((adopted = new Set(ids)), (helloAt = clock + 1)), find };
+  return { dir, host, stops, passed, calls, toolCalls, told, linkCalls, make, verify, advance: (ms: number) => void (clock += ms), setHello: (ids: string[]) => ((adopted = new Set(ids)), (helloAt = clock + 1)), find };
 }
 
 test('a verified deploy updates every online machine with the installer, naming no setting, and reports once to whoever asked', async () => {
@@ -351,9 +354,49 @@ test('the machine was not cut off mid-turn work: agents adopted across the updat
   await w.make().tick();
   const t = w.told[0].text;
   assert.match(t, /beast: updated\..*AGENTS THAT ENDED \(1 of 3\): a3 "w3: lost with the daemon"/);
-  assert.match(t, /m5: updated\..*Agents: 1 of 1 adopted by the new daemon, none ended\./);
+  assert.match(t, /m5: updated\..*Agents: 1 of 1 adopted by the new daemon, none ended by the update\./);
   // Nothing was drained or waited for: both ran at once, with agents alive.
   assert.equal(w.calls.length, 2);
+});
+
+test('w11146: an agent the portal itself stopped during the update is not one the update ended; one stopped before it is', async () => {
+  const agents = ['a1', 'a2', 'a3'].map((id) => ({ id, title: `${id} title` }));
+  const run = (adopt: string[]) => () => ({ code: 0, out: 'Before: x', after: { online: true, daemon: NEW.slice(0, 7) }, adopt });
+  // All gone were the portal's own stops.
+  const all = world([mac('m5', { agents, run: run(['a1']) })]);
+  all.stops.set('a2', Date.parse('2026-10-10T18:00:01Z')).set('a3', Date.parse('2026-10-10T18:00:01Z'));
+  all.verify();
+  await all.make().tick();
+  assert.match(all.told[0].text, /Agents: 1 of 3 adopted by the new daemon, 2 stopped by FF Factory itself meanwhile \(idle, or their work was over\), none ended by the update\./);
+  assert.doesNotMatch(all.told[0].text, /AGENTS THAT ENDED/);
+  // One was, one was lost although the portal had once stopped it earlier.
+  const one = world([mac('m5', { agents, run: run(['a1']) })]);
+  one.stops.set('a2', Date.parse('2026-10-10T18:00:01Z')).set('a3', Date.parse('2026-10-10T17:59:59Z'));
+  one.verify();
+  await one.make().tick();
+  assert.match(one.told[0].text, /AGENTS THAT ENDED \(1 of 3\): a3 "a3 title";.*Apart from these, 1 stopped by FF Factory itself meanwhile/);
+});
+
+test("w11146: a machine that was put back is reported on the commit it runs, not on the undone update's too (BEAST 2026-12-24 22:03Z)", async () => {
+  const log = (c: string) => `Before: daemon x\nAfter: daemon ${c.slice(0, 9)}\nThe portal sees beast online running ${c.slice(0, 9)}. not outdated`;
+  const smoke = () => ({ ok: false, error: 'smoke session timed out', durationMs: 1 });
+  const link = mac('beast', { linkRun: (_f, commit) => ({ report: { log: `FF Factory update job j:\n${log(commit)}` }, after: { online: true, daemon: commit.slice(0, 9) } }), smoke });
+  const ssh = mac('beast', { run: (remote) => { const c = remote.includes(OLD) ? OLD : NEW; return { code: 0, out: log(c), after: { online: true, daemon: c.slice(0, 9) } }; }, smoke });
+  for (const m of [link, ssh]) {
+    const w = world([m], { tools: false });
+    w.passed();
+    w.verify();
+    const r = w.make();
+    await r.tick();
+    const o = r.state.machines.beast;
+    assert.equal(o.rollback, 'ok');
+    assert.equal(o.after, OLD.slice(0, 9));
+    const sums = o.summary!.join('\n');
+    assert.match(sums, /Before: daemon x/);
+    assert.match(sums, new RegExp(`rollback: After: daemon ${OLD.slice(0, 9)}`));
+    assert.match(sums, new RegExp(`rollback: The portal sees beast online running ${OLD.slice(0, 9)}`));
+    assert.doesNotMatch(w.told[0].text, new RegExp(`(After: daemon|running) ${NEW.slice(0, 9)}`));
+  }
 });
 
 test("an update whose daemon says no hello afterwards says the adoption is unchecked, and does not claim they ended", async () => {

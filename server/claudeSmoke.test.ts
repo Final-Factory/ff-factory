@@ -337,7 +337,7 @@ test('w11146: a session that does not answer in time is tried once more with mor
   // BEAST 2026-12-24 22:03Z: started, named its model, no answer in time.
   for (const hang of ['throws', 'ends'] as const) {
     const slow = await go([{ msgs: [init], hang }, { msgs: [init, done] }]);
-    assert.equal(slow.res.ok, true, slow.res.error);
+    assert.equal(slow.res.ok, true, slow.res.error ?? '');
     assert.equal(slow.res.modelId, 'claude-sonnet-5-6');
     assert.equal(slow.n, 2);
     const dead = await go([{ msgs: [init], hang }]);

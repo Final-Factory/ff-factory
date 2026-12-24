@@ -544,6 +544,8 @@ export class RemoteSession implements SessionHandle {
   liveFlag = false;
   /** Its daemon reported its process live on the current link (hello or a session report); reset when the link drops. */
   seenLive = false;
+  /** w11146: when the portal last stopped its process on purpose (epoch ms): an update meanwhile did not end it. */
+  stoppedAt = 0;
   private readonly link: MachineManager;
 
   constructor(info: SessionInfo, link: MachineManager) {
@@ -610,6 +612,8 @@ export class RemoteSession implements SessionHandle {
   }
 
   stop(onPurpose = true) {
+    // Not one its connected daemon had already lost: that one ended before this stop.
+    if (onPurpose && (this.liveFlag || !this.link.isOnline(this.info.machineId!))) this.stoppedAt = Date.now();
     if (onPurpose) this.link.stoppedOnPurpose(this);
     // A worker stopped on purpose (stop_agent, the UI) keeps its sandbox only until the release pass saves and releases
     // it (w656): new work never starts on its branch or its files, and it is placed again when it resumes.

@@ -635,6 +635,10 @@ and not put back while it was healthy, on the new code. Since w11146:
   `main` is unchanged. The bundle is made in a scratch repository that borrows the portal's objects, so the portal's checkout
   never moves. It puts back code only: a rollback with agent tools or settings is refused.
 - **A check the portal's restart cut short is made again** (`checkDue`): the machine counts as updated once it passes.
+- **The report says what runs now.** After a rollback the entry no longer keeps the update's own "After:" and "The portal sees"
+  lines; it has the rollback's, as "rollback: After: …" (`putBackSummary`). BEAST's entry of 2026-12-24 22:03Z had named both
+  commits. An agent the portal itself stopped during the update (idle too long, its request closed) is counted as "stopped by
+  FF Factory itself meanwhile", not under "AGENTS THAT ENDED": that day all 9 agents named there were such stops.
 - **A rollback that did not run says why**: "Rollback: failed (<reason>)" in the report and the portal's log.
 - **The second look.** A machine whose check and rollback both failed is checked again 5 minutes later, then after 10 and 20
   more (`ROLLOUT_LIMITS.recheckMs`, `rechecks`), while it is online and no timed run holds it. Nothing is installed or
