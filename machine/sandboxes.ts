@@ -89,6 +89,8 @@ interface Rec {
   benchClosed?: MachineSandboxBenchClosed;
   /** What its next worker message hears about that close, once the editor starts again (w1829). */
   benchNote?: string;
+  /** w10901: its editor's start waits for the machine's memory since then, holding no slot; kept so a daemon restart keeps its place. */
+  memWait?: { since: string };
   /** remakeGone is making it again: kept so a daemon restart that cuts the remake off (an update) makes it again (w1918). */
   remaking?: boolean;
 }
@@ -193,9 +195,12 @@ export interface PoolOptions {
   /**
    * Whether an editor of this sandbox may start now, by the machine's Unity slots (w469, machine/unitySlots.ts: every
    * Unity process on the machine counts, and waiting launches go first): undefined yes, else why not. Unset: only the
-   * pool's own editors count against max_unity, as before.
+   * pool's own editors count against max_unity, as before. `taken` is called on a yes, before anything else is decided.
+   * w10901: `{ wait }` when only memory is short: the start is queued (Rec.memWait) and the slots call editorTurn at its turn.
    */
-  editorSlot?(id: string): Promise<string | undefined>;
+  editorSlot?(id: string, taken: () => void): Promise<string | { wait: string } | undefined>;
+  /** w10901: why the editor of a sandbox that has its slot does not fit in the machine's memory now (editorMemShort), or undefined. */
+  editorMemory?(id: string): Promise<string | undefined>;
   /** Every Unity editor of the machine, counted now, for `unity status`. */
   slotsStatus?(): Promise<string>;
   /**
@@ -1646,7 +1651,14 @@ export class SandboxPool {
     const current = this.editorFor(r);
     if (current.unity.editors(await this.d.procs()).length) return [...out, `Already running (${await current.unity.status()}).`].join(' ');
     if (this.queuedBoots.has(id)) return [...out, `Already queued in the bench queue (w1615): ${this.unityState.get(id)?.detail ?? 'waiting'}.`].join(' ');
-    if (!hadEditor) await this.takeSlot(id);
+    if (r.memWait) return [...out, `Already queued (w10901): it waits for memory on this machine since ${r.memWait.since.slice(11, 16)} UTC and starts by itself.`].join(' ');
+    if (!hadEditor) {
+      const wait = await this.takeSlot(id);
+      if (wait) {
+        this.queueForMemory(r, wait, this.d.now());
+        return [...out, `Queued (w10901): this machine's memory does not hold an editor beside what runs here now (${wait}). The editor starts by itself once it fits, in the usual order (priority, then oldest); \`unity status\` shows its place, \`unity stop\` cancels it. Do what needs no editor meanwhile, then wake_me in 10 minutes and look.`].join(' ');
+      }
+    }
     try {
       return await this.startWithSlot(r, out);
     } finally {
@@ -1683,26 +1695,83 @@ export class SandboxPool {
   }
 
   /** w4775: checkSlot under slotLock, the slot then held (editorUp) until the start marks 'starting' or ends. */
-  private async takeSlot(id: string): Promise<void> {
+  private async takeSlot(id: string): Promise<string | undefined> {
     const run = this.slotLock.then(async () => {
-      await this.checkSlot(id);
-      this.slotTaken.add(id);
+      const wait = await this.checkSlot(id);
+      if (!wait) this.slotTaken.add(id);
+      return wait;
     });
-    this.slotLock = run.catch(() => undefined);
-    await run;
+    this.slotLock = run.then(() => undefined, () => undefined);
+    return run;
   }
 
-  /** Whether the machine's Unity slots let this sandbox's editor start now; throws why not. */
-  private async checkSlot(id: string) {
+  /** w10901: a start that waits for memory: no slot, no 'starting'; the slots' queue starts it (editorTurn). */
+  private queueForMemory(r: Rec, why: string, since: number) {
+    this.unityState.set(r.id, { state: 'stopped', detail: `queued for memory: ${why}`, ...(r.logPath ? { logPath: r.logPath } : {}) });
+    this.changed(r, { memWait: { since: new Date(since).toISOString() } });
+    this.o.log?.(`sandbox ${r.id}: editor start queued for memory (w10901): ${why}`);
+  }
+
+  /** Since when a sandbox's editor start waits for memory (w10901), or undefined. */
+  memWaitSince(id: string): number | undefined {
+    const w = this.recs.get(id)?.memWait;
+    return w ? Date.parse(w.since) : undefined;
+  }
+
+  /** Whether its start is queued in the bench queue: it has a slot and no Unity yet. */
+  bootQueued(id: string): boolean {
+    return this.queuedBoots.has(id);
+  }
+
+  /**
+   * w10901: the memory holds this sandbox's editor now (UnitySlots.onEditorTurn): the slot is taken before anything is
+   * awaited, then the gates are checked again. A gate that closes for a while (a person's game, low disk) keeps its place.
+   */
+  editorTurn(id: string): void {
+    const r = this.recs.get(id);
+    const w = r?.memWait;
+    if (!r || !w || this.editorUp(id)) return;
+    this.slotTaken.add(id);
+    void (async () => {
+      try {
+        const gate = r.status !== 'ready' ? `the sandbox is ${r.status}` : (this.o.startGate?.() ?? (this.disk.level !== 'ok' ? `disk space is ${this.disk.level}` : undefined));
+        if (gate) {
+          const detail = `queued for memory: it fits now, but ${gate}`;
+          if (this.unityState.get(id)?.detail !== detail) {
+            this.unityState.set(id, { ...(this.unityState.get(id) ?? {}), state: 'stopped', detail });
+            this.o.log?.(`sandbox ${id}: ${detail}`);
+          }
+          return;
+        }
+        const running = this.editorFor(r).unity.editors(await this.d.procs()).length > 0;
+        if (r.memWait !== w) return; // stopped, restarted or released meanwhile
+        this.changed(r, { memWait: undefined });
+        if (running) return;
+        const said = await this.startWithSlot(r, []);
+        this.o.onEvent({ text: `sandbox ${id}: its editor start, queued for memory since ${w.since.slice(11, 16)} UTC, has its turn (w10901). ${said}`, sandbox: id, unity: true });
+      } catch (e) {
+        this.unityState.set(id, { state: 'stopped', detail: `queued start not made: ${(e as Error).message}` });
+        this.o.onEvent({ text: `sandbox ${id}: its editor start, queued for memory, was not made at its turn: ${(e as Error).message}. Start it again.`, sandbox: id, unity: true });
+      } finally {
+        this.slotTaken.delete(id);
+        this.changed();
+      }
+    })();
+  }
+
+  /** Whether the machine's Unity slots let this sandbox's editor start now; throws why not, and answers why it waits for memory. */
+  private async checkSlot(id: string): Promise<string | undefined> {
     const s = this.need();
     if (this.o.editorSlot) {
-      const why = await this.o.editorSlot(id);
+      const why = await this.o.editorSlot(id, () => this.slotTaken.add(id));
+      if (typeof why === 'object') return why.wait;
       if (why) throw new Error(why);
     } else {
       // A start queued in the bench queue holds its slot while it waits (w1962), as the daemon's count does.
       const up = [...this.recs.keys()].filter((x) => x !== id && this.editorUp(x));
       if (up.length >= s.maxUnity) throw new Error(`already ${up.length} sandbox editors running or starting on this machine (${up.join(', ')}; max_unity ${s.maxUnity}); stop one first`);
     }
+    return undefined;
   }
 
   /** Let go of a sandbox's queued start or boot ticket; true when a start was queued. */
@@ -1712,12 +1781,16 @@ export class SandboxPool {
     q?.release();
     this.bootTickets.get(id)?.ticket.release();
     this.bootTickets.delete(id);
-    return !!q;
+    const r = this.recs.get(id);
+    const waited = !!r?.memWait;
+    if (waited) this.changed(r!, { memWait: undefined });
+    return !!q || waited;
   }
 
   /** A start queued in the bench queue (w1615): made at its turn, after the gates are checked again (none is waited for). */
   private queueBoot(r: Rec, t: BenchTicket, line: string) {
     const id = r.id;
+    const since = this.d.now();
     this.queuedBoots.set(id, t);
     this.unityState.set(id, { state: 'starting', detail: `queued in the bench queue: ${line}`, startedAt: this.d.now() });
     this.changed();
@@ -1745,6 +1818,14 @@ export class SandboxPool {
         // queued start is 'starting', which the machine's count (the places' editorUp) counts as an editor. Checking again
         // counted it twice ("needs 1, 0 free (3 of 3 in use) ... 3 granted not started yet"), so every turn it reached on a
         // full LothDesktop was refused, its ticket let go, and the start asked again at the back of the queue: hours.
+        // w10901: but the memory is: a CI job or a build may have come while it waited. Short: it waits on for memory.
+        const short = await this.o.editorMemory?.(id);
+        if (this.recs.get(id) !== rec || this.unityState.get(id)?.state !== 'starting') return void this.endBoot(id); // stopped or released meanwhile
+        if (short) {
+          this.endBoot(id);
+          this.queueForMemory(rec, short, since);
+          return;
+        }
         const said = await this.launch(rec);
         this.o.onEvent({ text: `sandbox ${id}: its queued editor start ran at its turn in the bench queue. ${said.join(' ')}`, sandbox: id, unity: true });
       } catch (e) {
@@ -2026,7 +2107,8 @@ export class SandboxPool {
           }
         }
       }
-      if (!pid && this.queuedBoots.has(r.id)) continue; // its state says where it is in the queue
+      if (!pid && (this.queuedBoots.has(r.id) || (r.memWait && prev.detail))) continue; // its state says where it is in the queue
+      if (pid && r.memWait) this.changed(r, { memWait: undefined }); // started another way
       // w1746: an editor closed idle that runs again (started by hand, or adopted) is no longer closed.
       if (pid && r.idleClosed && !this.idleClosedPids.get(r.id)?.includes(pid)) this.clearIdleClosed(r);
       // w1829: likewise an editor a timed run's turn closed (a later turn closes it again if it is still on).
