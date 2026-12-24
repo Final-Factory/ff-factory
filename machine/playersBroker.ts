@@ -452,6 +452,24 @@ export function playersBroker(d: PlayersBrokerDeps): {
       .map(real);
     return open.some((x) => inside(s, x)) || cacheEntryPlayer(s);
   };
+  /**
+   * w11176: a slot filled from a cached player is a use of that player, so its last-used is written as player_cache.py's touch
+   * writes it; without it the build a slot runs looked as old as its last cache hit, to the clean-up's rule and to the cache's
+   * own eviction. Nothing outside a ready entry is written, a link at the entry or the file is never followed, and a failure
+   * only leaves the older time.
+   */
+  const touchCacheEntry = (src: string): void => {
+    try {
+      const s = real(src);
+      if (!cacheEntryPlayer(s)) return;
+      const cache = real(d.playerCache!);
+      const entry = path.join(cache, path.relative(cache, s).split(/[\\/]/)[0]!);
+      if (isLinkAt(entry)) return;
+      writeFileSafe(path.join(entry, "last-used"), `${new Date(now()).toISOString()}\n`);
+    } catch (e) {
+      d.log(`players broker: the last use of the cached player ${src} was not written: ${(e as Error).message} (w11176)`);
+    }
+  };
   /** w6286: `s` is inside the player/ folder of a ready player-cache entry (as playerCache.ts readPlayerCache reports them). */
   const cacheEntryPlayer = (s: string): boolean => {
     if (!d.playerCache || !fs.existsSync(d.playerCache)) return false;
@@ -532,6 +550,7 @@ export function playersBroker(d: PlayersBrokerDeps): {
         ) {
           m.used = now();
           writeJson(path.join(slot.dir, "slot.json"), m);
+          touchCacheEntry(src);
           return {
             slot: slot.name,
             slotDir: slot.dir,
@@ -611,6 +630,7 @@ export function playersBroker(d: PlayersBrokerDeps): {
         marker.state = "ready";
         plainSlot(slot, false);
         writeJson(path.join(slot.dir, "slot.json"), marker);
+        touchCacheEntry(src);
         d.log(
           `players broker: ${c.session} installed ${src} into ${slot.name} in ${((now() - t0) / 1000).toFixed(1)} s (w5615)`,
         );

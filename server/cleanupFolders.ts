@@ -8,6 +8,7 @@ import type { SessionOwner } from './resumable.ts';
 import { finishedBulkIn, GONE_SLOT_TARGET, INSTALL_LEFTOVER_DEFAULTS, isCargoTarget, isGoneSlotTarget, newestTopWrite, newestWrite, OLD_CACHE_COPY, OLD_TOOL_COPY, OLD_TOOL_MIN_AGE_MS, RUNNER_KEPT, RUNNER_TEMP_IDLE_AGE_MS, RUNNER_TEMP_INTERNAL, runnerJobWhy, runnerTempCutoff, runnerWorkRoute, type ProcLite } from './installLeftovers.ts';
 import { idleJitEntries, LIBRARY_CACHES, projectOpen, staleCacheEntries, type StaleEntry } from './cacheTrim.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
+import { judgePlayerCache } from './playerCacheRule.ts';
 import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
 import type { PublishedRecord } from './published.ts';
 import { expandShortNamesAsync, leaseLive, mentions, mentionsKnown, OWN_LEFTOVER_DEFAULTS, real, realAsync, type SlotLease } from './ownLeftovers.ts';
@@ -93,6 +94,8 @@ export interface CleanupFacts {
   deadSlotCaches?: string[];
   /** w8594: the dead-cache rule's mode, with deadSlotCaches. */
   deadSlotCacheMode?: 'warn' | 'on';
+  /** w11176: what the daemon's pass does with a cached player playerCacheRule.ts lets go; a row is DELETE only under 'on'. */
+  playerCacheMode?: 'off' | 'warn' | 'on';
   /**
    * w10073: priority ranks of open Queued FFU requests in the ledger that can run on this machine.
    * Since PR #2387 holds excess FFU work Queued on the portal instead of starting workers on full machines,
@@ -460,8 +463,14 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
   const newest = await newestTopWrite(target);
   if (newest > now - settle * 60_000) return row('keep', `${what}: written ${agoMin(now - newest)} ago, within the ${settle} min settle time (a build may be running)`);
   const held = holder ? `held by worker ${holder}, which neither runs nor has a request not closed` : 'released (ffu-slot list)';
+  // w11176: the slot's own target is a warm cache, and the daemon alone decides when it goes whole (installLeftovers.ts
+  // ffuSlotTargets: idle ffuSlotIdleDays, over the cap, or a low disk by ffuSlotLowMode, w10337). Until w11176 this said DELETE
+  // after the settle time, for targets every hourly pass kept. debug/incremental and a stray ffu/target the pass takes at once.
+  const idleDays = INSTALL_LEFTOVER_DEFAULTS.ffuSlotIdleDays;
+  if (!stray && !rebuildable && (!idleDays || newest > now - idleDays * 24 * 3_600_000))
+    return row('keep', `${what}, a slot ${held}: a warm cache for the next build, last written ${agoMin(now - newest)} ago. The daemon's own passes narrow it (stale units, the size cap) and take it whole once idle for ${idleDays} days or when the disk is short (rule ffu-slot-target, w10337); never a worker's delete before that`);
   const inside = norm(p) === norm(target) ? '' : `inside ${what}: `;
-  return row('delete', `${inside}${what}, a slot ${held}, no running process names the slot and nothing in it was written for ${settle} min; the next build in the slot rebuilds it (rule ffu-slot-target)`);
+  return row('delete', `${inside}${what}, a slot ${held}, no running process names the slot and nothing in it was written for ${agoMin(now - newest)}; the next build in the slot rebuilds it (rule ffu-slot-target)`);
 }
 
 /**
@@ -817,55 +826,11 @@ export async function judgeRunnerWorkPath(p: string, f: CleanupFacts, now: numbe
 }
 
 /**
- * How many of the newest ready players the cache keeps whatever else says (w5235): two. A before/after leg (a fix against the
- * commit before it, the players lane's A/B) needs two commits' players at once, and the newest build is usually the head a
- * requester just built for its --dry run, which its pair legs then use (machine/playerCache.ts, w4601). A player an open
- * request built or used, a pinned or leased one and one used in the last hour are kept by their own rules, so N covers only
- * what nothing names. player_cache.py's own cap is 8 entries or 24 GB (FF_PLAYER_CACHE_MAX_ENTRIES).
- */
-export const PLAYER_CACHE_KEEP_NEWEST = 2;
-/** A cached player used within this many minutes stays, as player_cache.py's FF_PLAYER_CACHE_RECENT_MIN default. */
-export const PLAYER_CACHE_RECENT_MIN = 60;
-/** A cache entry with no ready manifest (a build running or failed) stays this long after its last write. */
-export const PLAYER_CACHE_BUILD_HOURS = 6;
-
-const fileMtime = (p: string) => {
-  try {
-    return fs.statSync(p).mtimeMs;
-  } catch {
-    return 0;
-  }
-};
-
-/** A ready entry's build time: its manifest's "finished", else the manifest's mtime; undefined when not ready. */
-function readyAt(entry: string): number | undefined {
-  const m = readJson(path.join(entry, 'build-manifest.json')) as { status?: unknown; finished?: unknown } | undefined;
-  if (m?.status !== 'ok' || !fs.existsSync(path.join(entry, 'player'))) return undefined;
-  const at = typeof m.finished === 'string' ? Date.parse(m.finished) : NaN;
-  return Number.isFinite(at) ? at : fileMtime(path.join(entry, 'build-manifest.json'));
-}
-
-/** The sessions cache.log names for `key` (its built-ok and hit lines carry ff_session_id), newest last. */
-export function cacheLogSessions(log: string, key: string): string[] {
-  const out: string[] = [];
-  for (const line of log.split('\n')) {
-    const parts = line.trim().split(/\s+/);
-    if (parts[2] !== key || parts[1] === 'evicted') continue;
-    const sid = /(?:^|\s)ff_session_id=([\w-]+)/.exec(line)?.[1];
-    if (sid && !out.includes(sid)) out.push(sid);
-  }
-  return out;
-}
-
-/**
  * A cached player (<root>/player-cache/<40 hex>-<os>[-burstN], the game repo's scripts/nightly/player_cache.py), or undefined
  * for a path outside the cache. Before w5235 every entry was "not a place with an owner in the ledger": biscuit's 11 GB of
  * eight Linux players (w5233) could only go through player_cache.py's own eviction, which runs after a build and stops at its
- * 8-entry cap. An entry is kept while anything uses it, as player_cache.py's in_use keeps it from eviction, and more:
- * a running process naming it or its commit (a build holding its lock names the entry), a live pin (<entry>.pins/<pid>), a
- * last-used under an hour old, no ready manifest within a build's time, a player slot filled from it that a lease, a fill
- * or a running process holds, a worker that built or used it (cache.log) whose request is not closed, and the newest
- * PLAYER_CACHE_KEEP_NEWEST ready builds. The rest goes; the next run that needs that commit builds it again (3 to 23 min).
+ * 8-entry cap. w11176: the verdict is playerCacheRule.ts's, the same one the daemon's hourly pass takes (installLeftovers.ts,
+ * player-cache-old), with the same waits; DELETE only where that pass takes it too (daemon.json playerCacheMode "on").
  */
 export async function judgePlayerCachePath(p: string, f: CleanupFacts, now: number, ctx?: SlotContext): Promise<FolderRow | undefined> {
   if (factsProblem(f, now) || !f.root) return undefined;
@@ -876,55 +841,28 @@ export async function judgePlayerCachePath(p: string, f: CleanupFacts, now: numb
   const key = path.basename(path.join(base, rel[0]!));
   if (!PLAYER_CACHE_ENTRY.test(key)) return row('keep', "the player cache's own files (cache.log, an entry's .lock or .pins): only a cached player's folder is a candidate");
   if (rel.length > 1) return row('keep', `inside cached player ${key}: remove the entry itself (${path.join(base, key)}), never part of a player`);
-  const entry = path.join(base, key);
   const what = `cached player ${key}`;
-  if (!ctx?.procs) return row('keep', `${what}: the running processes could not be read to see that nothing builds or plays it`);
-  const sha = key.slice(0, 40);
-  const user = ctx.procs.find((c) => mentions(c, entry) || c.toLowerCase().includes(sha));
-  if (user) return row('keep', `${what}: a running process names it or its commit (${user.slice(0, 160)})`);
-  const pins = (() => {
-    try {
-      return fs.readdirSync(`${entry}.pins`).map(Number).filter((n) => Number.isInteger(n) && n > 0);
-    } catch {
-      return [];
-    }
-  })().filter((pid) => ctx.alive(pid));
-  if (pins.length) return row('keep', `${what}: pinned by live pid ${pins.join(', ')} (player_cache.py pin)`);
-  const used = Math.max(fileMtime(path.join(entry, 'last-used')), readyAt(entry) ?? 0);
-  if (now - used < PLAYER_CACHE_RECENT_MIN * 60_000) return row('keep', `${what}: used ${agoMin(now - used)} ago, within ${PLAYER_CACHE_RECENT_MIN} min (player_cache.py's FF_PLAYER_CACHE_RECENT_MIN)`);
-  if (readyAt(entry) === undefined) {
-    const wrote = await newestTopWrite(entry);
-    if (now - wrote < PLAYER_CACHE_BUILD_HOURS * 3_600_000) return row('keep', `${what}: not ready (no build-manifest.json with "status": "ok") and written ${agoMin(now - wrote)} ago: a build may still run`);
-  }
-  for (const e of entries(path.join(f.root, 'players'))) {
-    if (!e.isDirectory() || !isSlotDir(e.name)) continue;
-    const slot = path.join(f.root, 'players', e.name);
-    const source = (readJson(path.join(slot, 'slot.json')) as { source?: unknown } | undefined)?.source;
-    if (typeof source !== 'string' || !within(source, entry)) continue;
-    const s = judgePlayerSlot(slot, ctx, now);
-    if (s.verdict === 'keep' && s.why !== EMPTY_SLOT_WHY) return row('keep', `${what}: player slot ${e.name} was filled from it and is in use (${s.why})`);
-  }
-  let log = '';
-  try {
-    log = fs.readFileSync(path.join(base, 'cache.log'), 'utf8');
-  } catch {
-    /* no log: no worker named */
-  }
-  const up = new Set([...f.live, ...f.resumable, ...Object.keys(f.owners ?? {}), ...(ctx.hosts ?? []), ...(ctx.self ? [ctx.self] : [])].map((s) => s.toLowerCase()));
-  const owner = cacheLogSessions(log, key).find((s) => up.has(s.toLowerCase()));
-  if (owner) {
-    const reqs = f.owners?.[owner]?.requests.map((r) => r.id).join(', ');
-    return row('keep', `${what}: worker ${owner}${reqs ? ` (${reqs})` : ''} built or used it (cache.log) and runs or has a request not closed`);
-  }
-  const newest = entries(base)
-    .filter((e) => e.isDirectory() && PLAYER_CACHE_ENTRY.test(e.name))
-    .map((e) => ({ name: e.name, at: readyAt(path.join(base, e.name)) }))
-    .filter((e): e is { name: string; at: number } => e.at !== undefined)
-    .sort((a, b) => b.at - a.at || a.name.localeCompare(b.name))
-    .slice(0, PLAYER_CACHE_KEEP_NEWEST)
-    .map((e) => e.name);
-  if (newest.includes(key)) return row('keep', `${what}: one of the ${PLAYER_CACHE_KEEP_NEWEST} newest ready builds (PLAYER_CACHE_KEEP_NEWEST: a before/after leg needs two commits' players)`);
-  return row('delete', `${what}: no running process, pin, slot in use or worker with a request not closed uses it, last used ${agoMin(now - used)} ago, and not one of the ${PLAYER_CACHE_KEEP_NEWEST} newest builds; the next run that needs this commit builds it again (3 to 23 min). An idle player slot filled from it keeps its hard-linked files until that slot is emptied too`);
+  const procs = ctx?.procs;
+  if (!procs) return row('keep', `${what}: the running processes could not be read to see that nothing builds or plays it`);
+  const [v] = await judgePlayerCache(
+    {
+      root: f.root,
+      now,
+      low: !!f.low,
+      naming: async (at, text) => procs.find((c) => (text ? c.toLowerCase().includes(text) : mentions(c, at))),
+      alive: ctx.alive,
+      sessions: [...f.live, ...f.resumable, ...Object.keys(f.owners ?? {}), ...(ctx.hosts ?? []), ...(ctx.self ? [ctx.self] : [])],
+      slotUse: (slot) => {
+        const s = judgePlayerSlot(slot, ctx, now);
+        return s.verdict === 'keep' && s.why !== EMPTY_SLOT_WHY ? s.why : undefined;
+      },
+    },
+    key,
+  );
+  if (!v) return row('keep', `${what}: not a folder of its own (a link, or gone)`);
+  if (v.verdict === 'keep') return row('keep', `${what}: ${v.why}`);
+  if (f.playerCacheMode !== 'on') return row('keep', `${what}: ${v.why}. The daemon's hourly pass only lists such a player so far (daemon.json playerCacheMode "${f.playerCacheMode ?? 'not said'}", w11176), so it stays`);
+  return row('delete', `${what}: ${v.why}. An idle player slot filled from it keeps its hard-linked files until that slot is emptied too`);
 }
 
 /** w8594: as slotCaches.ts DEAD_MS: the dead-cache rule's idle time, checked again here at the verdict. */
@@ -1287,7 +1225,7 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
   if (seed && seedTrimmed?.length) add({ path: seed, kind: 'seed-library', verdict: 'keep', why: `${seedTrimmed.length} stale cache entries (${Math.round(seedTrimmed.reduce((n, e) => n + e.bytes, 0) / 1_048_576)} MB) not listed one by one: ${SEED_TRIM_WHY}` });
   // w9542: one KEEP row for the per-agent slot caches, measured (apparent and APFS-private) only when asked: a walk of 3.3 M files.
   const slotCaches = path.join(f.root!, 'cache', 'slots');
-  const slotRow: FolderRow | undefined = fs.existsSync(slotCaches) ? { path: slotCaches, kind: 'slot-cache', verdict: 'keep', why: SLOT_CACHES_WHY(entries(slotCaches).filter((e) => e.isDirectory()).length, !!o.cacheCost) } : undefined;
+  const slotRow: FolderRow | undefined = fs.existsSync(slotCaches) ? { path: slotCaches, kind: 'slot-cache', verdict: 'keep', why: SLOT_CACHES_WHY(entries(slotCaches).filter((e) => e.isDirectory()).length, !!o.cacheCost, o.platform) } : undefined;
   if (slotRow) add(slotRow);
   let emptySlots = 0;
   /** `p`'s rows; none for an empty player slot. */
@@ -1385,8 +1323,14 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
  * count (apfsPrivateBytes): one cache's real cost is tens of MB, not 2.8 GB. The walk took 77 s plus 174 s, so it runs only
  * under `ff-leftovers folders --cache-cost`. Never a worker's delete either way: the daemon removes dead ones (w8594).
  */
-const SLOT_CACHES_WHY = (n: number, measured: boolean) =>
-  `${n} per-agent slot caches, clones of the shared seeds the daemon makes (machine/slotCaches.ts): du counts each in full, but on APFS they share their blocks with the seeds and each other, so the real cost is what is shown as freed, not the shared part${measured ? '' : ' (run `ff-leftovers folders --cache-cost` to measure both: a few minutes)'}. The daemon removes dead ones itself (w8594); never a worker's delete (w9542)`;
+export const SLOT_CACHES_WHY = (n: number, measured: boolean, platform: NodeJS.Platform = process.platform) =>
+  `${n} per-agent slot caches the daemon makes from the shared seeds (machine/slotCaches.ts): ${SLOT_CACHES_SHARE(platform)}${measured ? '' : ' (run `ff-leftovers folders --cache-cost` to measure: a few minutes)'}. The daemon removes dead ones itself (w8594); never a worker's delete (w9542)`;
+
+/** w11176: how the caches share space with the seeds, as this platform's copy does it (biscuit, ext4, was told of APFS blocks). */
+const SLOT_CACHES_SHARE = (platform: NodeJS.Platform): string =>
+  platform === 'darwin'
+    ? 'du counts each in full, but on APFS they share their blocks with the seeds and each other, so the real cost is what is shown as freed, not the shared part'
+    : `files hard-linked to a seed share its space${platform === 'win32' ? ', and so do block clones on a Dev Drive (ReFS)' : ', and so do block clones where the file system has them (Btrfs, XFS; not ext4)'}; the rest are full copies, so the real cost lies between what is shown as freed and the full size`;
 
 /**
  * The bytes of seed entry `entry` whose file a sandbox Library holds at the same place with the same size (w5310). Sandbox

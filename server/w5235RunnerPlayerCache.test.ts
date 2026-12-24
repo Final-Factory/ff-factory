@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { cacheLogSessions, judgeWithGit, planFolders, PLAYER_CACHE_KEEP_NEWEST, type CleanupFacts, type SlotContext } from './cleanupFolders.ts';
+import { judgeWithGit, planFolders, type CleanupFacts, type SlotContext } from './cleanupFolders.ts';
+import { cacheLogSessions, PLAYER_CACHE_RULE } from './playerCacheRule.ts';
 import type { ProcLite } from './installLeftovers.ts';
 import { removeFenceProblem, removeFolders } from '../machine/leftovers.ts';
 
@@ -33,6 +34,8 @@ function world(t: { after: (fn: () => void) => void }) {
     contextAt: new Date().toISOString(),
     // w8691: a runner's job folder is a DELETE row only below the critical line; ctx() below reads 1 GB free.
     criticalFreeGB: 10,
+    // w11176: a cached player is a DELETE row only where the daemon's own pass takes it by the shared rule.
+    playerCacheMode: 'on',
   };
   return { root, facts };
 }
@@ -140,14 +143,15 @@ function player(root: string, key: string, ageH: number, usedH = ageH) {
 }
 const sha = (c: string) => c.repeat(40);
 
-test(`w5235 player cache: the ${PLAYER_CACHE_KEEP_NEWEST} newest ready builds stay; an old one nothing uses is DELETE`, async (t) => {
+test(`w5235 player cache: the ${PLAYER_CACHE_RULE.keepLastUsed} players used last stay; an old one nothing uses is DELETE`, async (t) => {
   const { root, facts } = world(t);
   const a = player(root, `${sha('a')}-linux`, 1.5);
   const b = player(root, `${sha('b')}-linux`, 3);
+  player(root, `${sha('d')}-linux`, 4);
   const c = player(root, `${sha('c')}-linux`, 30);
   put(root, 'player-cache/cache.log', 1, '');
   const j = (p: string) => judgeWithGit(p, facts, NOW, ctx());
-  assert.match((await j(a)).why, /one of the 2 newest ready builds/);
+  assert.match((await j(a)).why, /one of the 3 players used last/);
   assert.equal((await j(b)).verdict, 'keep');
   const old = await j(c);
   assert.equal(old.verdict, 'delete');
@@ -163,6 +167,7 @@ test('w5235 player cache: a pin, a recent use, a running build, a slot in use or
   const { root, facts } = world(t);
   player(root, `${sha('a')}-linux`, 1.5);
   player(root, `${sha('b')}-linux`, 2);
+  player(root, `${sha('0')}-linux`, 2);
   const old = (c: string, usedH = 30) => player(root, `${sha(c)}-linux`, 30, usedH);
   const j = (p: string, c: SlotContext = ctx()) => judgeWithGit(p, facts, NOW, c);
 
@@ -189,7 +194,7 @@ test('w5235 player cache: a pin, a recent use, a running build, a slot in use or
 
   const owned = old('8');
   put(root, 'player-cache/cache.log', 1, `2026-11-22T22:58:52Z built-ok ${sha('8')}-linux ff_sandbox_id=slot1 ff_session_id=b2b2b2b2 478 s\n2026-11-22T22:58:52Z evicted ${sha('7')}-linux ff_sandbox_id=slot1 ff_session_id=a1a1a1a1 1.3 GB\n`);
-  assert.match((await j(owned)).why, /worker b2b2b2b2 \(w900\) built or used it \(cache\.log\)/);
+  assert.match((await j(owned)).why, /worker b2b2b2b2 built or used it \(cache\.log\)/);
   const evicted = old('7');
   assert.equal((await j(evicted)).verdict, 'delete', 'an evicted line names no user');
 });

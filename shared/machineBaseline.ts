@@ -65,6 +65,7 @@ export const FEATURE_KEYS = [
   'ffuNestedTargetMode',
   'runnerTempMode',
   'oldToolsMode',
+  'playerCacheMode',
   'benchQuiet',
   'ciHookRefresh',
   'ciHookInstall',

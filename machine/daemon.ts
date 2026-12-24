@@ -142,7 +142,7 @@ import { cargoFloorGB } from '../shared/capacity.ts';
 import { CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
-import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, playerCacheModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { Borrowers } from '../server/borrowers.ts';
@@ -157,7 +157,8 @@ import { hubEditorDirs, hubListedEditors, linuxEditorFenceFor, listWinDialogs, l
 import { useWinProcs } from './winProcs.ts';
 import { listMacDialogs } from './macDialogs.ts';
 import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './unityReaper.ts';
-import { seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
+import { factsProblem, seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
+import { daemonPlayerCacheAsk, playerCacheBusyNow } from '../server/playerCacheRule.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, sameRoot as sameWorkerRoot, type LeftoverDeps, type ProcEnv } from './leftovers.ts';
 import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
@@ -602,6 +603,8 @@ export interface DaemonConfig {
   runnerTempMode?: 'off' | 'warn' | 'on';
   /** w10361: replaced tool copies (`tools/*.old-*`, `cache/uv-old-*`) once idle (oldToolsMode). */
   oldToolsMode?: 'off' | 'warn' | 'on';
+  /** w11176: the cached players' rule that ff-leftovers shares (server/playerCacheRule.ts, playerCacheMode). */
+  playerCacheMode?: 'off' | 'warn' | 'on';
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -1977,6 +1980,7 @@ export class Daemon {
     log(ffuNestedTargetModeLine(cfg)); // w10356
     log(runnerTempModeLine(cfg)); // w10361
     log(oldToolsModeLine(cfg)); // w10361
+    log(playerCacheModeLine(cfg)); // w11176
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
@@ -2933,6 +2937,7 @@ export class Daemon {
                 published: readPublished(publishedFile(appDirOfConfig(this.cfg))),
                 // The timed runner's folders stay while one of its runs is in flight (w3502).
                 timedBusy: () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
+                sessions: () => this.openSessions(),
                 ffuSized: this.ffuSized,
                 repoCache,
                 // w6291: the warn period of the FFU runners' cargo-target sweep counts its misses here, in the daemon's own folder.
@@ -3111,13 +3116,27 @@ export class Daemon {
 
   /** Asked right before each removal (runnerBusyNow, ffuSlotBusyNow): a runner's job or a slot taken since the plan keeps it. */
   private cleanupBusyNow() {
+    // Only what the shared rule planned: under off and warn the older rule (w9594) has the same rule name and its own waits.
+    const shared = runnerFirstSettings(this.cfg).playerCacheMode === 'on';
+    const playerCache = playerCacheBusyNow(async () =>
+      daemonPlayerCacheAsk({
+        root: this.cfg.root,
+        now: Date.now(),
+        // The plan judged the wait by its own pass's low; here only what came since matters, so the short wait is asked.
+        low: true,
+        cmds: await cmds().catch(() => undefined),
+        sessions: this.openSessions(),
+        host: os.hostname().toLowerCase(),
+        alive: pidAlive,
+      }),
+    );
     // w10378: superseded scene archives go one by one, only while the sandboxes' volume is still short.
     const short = async () => {
       const v = await volumeStat(this.sandboxRoot() ?? HOME).catch(() => undefined);
       return v && v.free < passLineBytes({ softFreeGB: this.cleanupSettings.softFreeGB, ...this.ffuRoom() }, v.total);
     };
     const cmds = async () => (await (this.freshProcs ?? this.procs)()).map((p) => p.cmd);
-    return anyBusyNow(sceneArchiveBusyNow(short, cmds, () => workerSceneArchives(staleOutputSettings(this.cleanupSettings.staleOutput)) === 'on'), runnerBusyNow(() => (this.freshProcs ?? this.procs)().catch(() => undefined), Date.now, undefined, () => procPlaces()), runnerTargetLinksNow(this.cfg.root), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
+    return anyBusyNow(...(shared ? [playerCache] : []), sceneArchiveBusyNow(short, cmds, () => workerSceneArchives(staleOutputSettings(this.cleanupSettings.staleOutput)) === 'on'), runnerBusyNow(() => (this.freshProcs ?? this.procs)().catch(() => undefined), Date.now, undefined, () => procPlaces()), runnerTargetLinksNow(this.cfg.root), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
   }
 
   /** The free space of the sandbox drive, by the same volume the portal's placement judges (the pool's disk check). */
@@ -3934,6 +3953,12 @@ export class Daemon {
     }
   }
 
+  /** w11176: the sessions that run or have a request not closed, as cleanupFacts says them; undefined while the portal has not. */
+  private openSessions(): string[] | undefined {
+    const f = this.cleanupFacts();
+    return factsProblem(f) ? undefined : [...f.live, ...f.resumable, ...Object.keys(f.owners ?? {})];
+  }
+
   /** What a clean-up worker may delete is judged by the ledger's facts, not by a list in its brief (server/cleanupFolders.ts, w1379). */
   private cleanupFacts(): CleanupFacts {
     const c = this.cfg;
@@ -3963,6 +3988,8 @@ export class Daemon {
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
       // w8391: its stale entries are the daemon's to trim (trimSeedLibrary), never a worker's DELETE row.
       seedTrim: true,
+      // w11176: a cached player is a DELETE row only where this daemon's own pass takes it too.
+      playerCacheMode: runnerFirstSettings(c).playerCacheMode,
       // w8594: the dead slot caches (slotCaches.ts pruneDead), KEEP rows in ff-leftovers that say so; the daemon removes them under on
       ...(this.cfg.root && deadSlotCacheMode(this.cfg.deadSlotCacheMode) !== 'off' && this.slotCachesMemo
         ? { deadSlotCaches: this.slotCachesMemo.deadCaches(), deadSlotCacheMode: deadSlotCacheMode(this.cfg.deadSlotCacheMode) as 'warn' | 'on' }

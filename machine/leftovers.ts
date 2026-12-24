@@ -54,6 +54,7 @@ import { isAlive } from '../server/proc.ts';
 import { freeableBytes, norm, within, type Freeable } from '../server/cleanup.ts';
 import { apfsPrivateBytes } from '../server/apfsPrivate.ts';
 import { runnerWorkRoute } from '../server/installLeftovers.ts';
+import { OWN_LEFTOVER_DEFAULTS } from '../server/ownLeftovers.ts';
 import { publishedFile, readPublished } from '../server/published.ts';
 import { parsePsJson } from '../server/watchdog.ts';
 import { driveLabel, inNeverGames, installDrive, onInstallDrive } from '../server/rootFence.ts';
@@ -1794,7 +1795,38 @@ export function slotPathOf(a: string, root: string | undefined): string {
   return path.resolve(a.trim());
 }
 
-export async function removeSlots(args: string[], facts: CleanupFacts | undefined, now: number, out: (s: string) => void, slots: () => Promise<SlotContext>, o: { home?: string; log?: string } = {}): Promise<number> {
+/**
+ * w11176: why a player slot's player/ could not be moved aside. "A running player may hold its files" was said for every EPERM;
+ * measured on LothDesktop (2026-12-24): `players/` carries Windows' Medium integrity label with no-write-up and an agent runs at
+ * Low integrity (whoami /groups S-1-16-4096), so Windows refuses it with nothing running, while the daemon (Medium) may. So: a
+ * program that runs from or works in the slot is named; else a slot this process cannot write says so (`fence`, the code of
+ * fenceRefusesRemove); else only the code is said.
+ */
+export function slotMoveWhy(code: string, slotDir: string, o: { fence?: string; places?: readonly ProcPlace[] }): string {
+  const roots = [slotDir, realOf(slotDir)];
+  const holder = o.places?.find((x) => [x.exe, x.cwd].some((q) => !!q && roots.some((r) => within(q, r))));
+  if (holder) return `its player/ could not be moved aside (${code}): process ${holder.pid} ${holder.exe && roots.some((r) => within(holder.exe!, r)) ? `runs from it (${holder.exe})` : `works in it (${holder.cwd})`}`;
+  if (o.fence) return slotFenceWhy(o.fence);
+  return `its player/ could not be moved aside (${code}): no running program was found that uses the slot; the FF Factory daemon's own pass tries it again by the same rules (rule player-slot)`;
+}
+
+/** w11176: fenceRefusedWhy for a player slot, with the reason as measured and the wait of the daemon's rule. */
+export function slotFenceWhy(code: string, platform: NodeJS.Platform = process.platform): string {
+  const why = platform === 'win32'
+    ? 'Windows lets an agent, which runs at Low integrity, neither rename nor delete a folder labelled Medium, as the player slots are'
+    : "this agent's write fence, or the folder's own rights, refuse it";
+  return `this process cannot write in the slot (${code}: ${why}), so nothing was touched; no program needs to be holding it. The FF Factory daemon can, and its own pass empties the slot once nothing in it changed for ${OWN_LEFTOVER_DEFAULTS.slotUntouchedHours} h, sooner when the disk is low (rule player-slot, w11176)`;
+}
+
+const realOf = (p: string): string => {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return p;
+  }
+};
+
+export async function removeSlots(args: string[], facts: CleanupFacts | undefined, now: number, out: (s: string) => void, slots: () => Promise<SlotContext>, o: { home?: string; log?: string; fence?: (p: string) => string | undefined } = {}): Promise<number> {
   if (!args.length) {
     out('usage: ff-leftovers remove-slot <player slot folder>...\n');
     return 2;
@@ -1835,12 +1867,18 @@ export async function removeSlots(args: string[], facts: CleanupFacts | undefine
     const player = path.join(p, 'player');
     const trash = path.join(p, `trash-${Math.floor(now / 1000)}-${process.pid}`);
     let moved = false;
+    // w11176: asked before anything moves, as `remove` asks for every other folder (w9768).
+    const fence = (o.fence ?? fenceRefusesRemove)(p);
+    if (fence) {
+      no(a, slotMoveWhy(fence, p, { fence, places: await (await slots()).places?.().catch(() => undefined) }));
+      continue;
+    }
     if (fs.existsSync(player)) {
       try {
         fs.renameSync(player, trash);
         moved = true;
       } catch (e) {
-        no(a, `its player/ could not be moved aside (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}): a running player may hold its files`);
+        no(a, slotMoveWhy((e as NodeJS.ErrnoException).code ?? (e as Error).message, p, { places: await (await slots()).places?.().catch(() => undefined) }));
         continue;
       }
     }
