@@ -196,7 +196,7 @@ hang above. The one main break in the window blamed on a merge (ffu#3107, a clas
 
 ### Where a repeat run's build time goes (w11143)
 
-Source: the job logs of the repeat runs created 2026-12-23T13:50Z to 12-24T18:18Z that finished their build. Build is cargo's own
+Source: the job logs of the repeat runs created 2026-12-23T14:56Z to 12-24T21:17Z that finished their build. Build is cargo's own
 "Finished" time, median seconds (longest). "Cold" means 30 or more outside crates compiled, the sign of an empty or useless `target/`.
 Single-PR repeats only; the 28 grouped ones are left out.
 
