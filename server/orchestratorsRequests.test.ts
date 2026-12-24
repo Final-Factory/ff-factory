@@ -522,6 +522,13 @@ test('w4589: a worker whose own background job is at work is not stopped as idle
   assert.equal(lab.live, true);
   assert.equal(lab.info.releaseDue, undefined, 'its sandbox is not released');
   assert.match(agents.keepIdle(lab, true, true) ?? '', /its own background job is still at work on pc \(1 process\(es\), 41 s of CPU a minute: python3, FinalFactory\)/);
+  // w10897: a message sent and not yet reported by its daemon: a stop now would lose it.
+  report([]);
+  const starting = (machines as unknown as { starting: Map<string, unknown> }).starting;
+  starting.set(lab.info.id, { at: Date.now(), text: 'x', from: 'system', uuid: 'u', images: [], attachments: [] });
+  assert.equal(agents.keepIdle(lab, true, true), 'a message to it was just sent');
+  assert.deepEqual(agents.reapIdle(now), []);
+  starting.delete(lab.info.id);
   // Another worker's job, or a report from a daemon gone quiet, keeps nothing.
   report([{ session: 'someone-else', pids: [1], cpuSec: 60, what: 'python3' }]);
   assert.equal(agents.keepIdle(lab, true, true), undefined);

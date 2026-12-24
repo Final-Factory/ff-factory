@@ -2398,6 +2398,19 @@ takes such work".
   - `lightFolderCap` (set_app_config, owner-only, read live): `{ "default": "off"|"warn"|"on", "machines": { "<id>":
     "off"|"warn"|"on"|<limit> } }`. Unset is on everywhere. `"warn"` journals what would go; `{"default":"off"}` is the way
     back, nobody at the machine. A value the portal does not know reads as `"warn"`.
+  - **Workers that wait with their process running, or with a message queued (w10897).** A folder over the limit, or numbered
+    above it, was kept while its worker's idle process ran (60 min, and as long as a check-in was pending) or while a message
+    to it waited for an agent place, so biscuit had 27 folders for a limit of 5 (2026-12-24). `lightFolderCap.early`
+    (`"off"|"warn"|"on"`, the same on every computer; unset is `"warn"`, which only journals "would stop ...") frees them:
+    a process idle for 30 min with no check-in within 45 min, job, permission, pair run or Live view is stopped, and the next
+    pass retires its folder; a folder whose message has waited 30 min goes with the message still queued. The
+    highest number first, two at once, only as many as are over, never a worker that lost a folder in the last 4 h, and the
+    daemon's own checks for unsaved work stay as they are; what they refuse keeps its worker's process for 4 h. The way back is
+    `"early": "off"`.
+  - A worker whose folder went gets its next one only once an agent place is free there (`PlaceAgainDeps.agentsFull`,
+    w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
+    switch this. An idle process is also kept while a message just sent to it has no report from its daemon (`keepIdle`):
+    a stop then lost the message.
 - **Workers that left a folder id (w6993).** A folder id is reused (the first free one), and the store keeps every worker
   it ever had under that id: lothdesktop/agent2's sweep line on 2026-11-29 named 19. A worker released from an earlier
   folder of the id (`placeReleased`; a worker placed in a folder has it cleared) left it. Its reopened work resumes in a

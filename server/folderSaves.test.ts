@@ -604,7 +604,7 @@ test('w10896: with real git: everything found is named or counted: loose files p
   const items = (await c.refused()).state!.items;
   const all = items.join('\n');
   assert.match(items[0]!, /stash/);
-  assert.match(all, /z\/deep\/inner: .*25 commit/);
+  assert.match(all, /z[\\/]deep[\\/]inner: .*25 commit/);
   assert.match(all, /^40 more files, not listed here$/m);
   assert.match(all, /^5 more commits, not listed here$/m);
 });
@@ -684,7 +684,7 @@ test('w10896: with real git: a file beside tracked ones in node_modules counts, 
   c.write('r/sub/node_modules/x/y.js');
   c.write('r/node_modules/own/new.js', 'mine');
   const items = (await c.refused()).state!.items.join('\n');
-  assert.match(items, /own\/new\.js/);
+  assert.match(items, /own[\\/]new\.js/);
   assert.doesNotMatch(items, /y\.js/);
   fs.rmSync(path.join(c.repo, 'node_modules/own/new.js'));
   c.sh(c.repo, 'config', 'merge.ours.driver', 'true');
