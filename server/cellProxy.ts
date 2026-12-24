@@ -227,6 +227,9 @@ const RESEND_MS = 10 * 60_000;
 /** Bounded backoff for transient `{ probe: true }` failures (status 0 / 5xx): 15 s -> 30 s -> 60 s (w10803). */
 const CLAUDE_PROBE_BACKOFF_MIN_MS = 15_000;
 const CLAUDE_PROBE_BACKOFF_MAX_MS = 60_000;
+/** w11189: how often, and how long, the hub reads a hub-release cell's commit after a deploy. fff-cell restarts them one at a time, each with a 2 min health wait. */
+const RELEASE_CHECK_MS = 15_000;
+const RELEASE_WAIT_MS = 10 * 60_000;
 
 export class CellProxy {
   private readonly d: CellProxyDeps;
@@ -1070,6 +1073,8 @@ export class CellProxy {
   async triggerCellUpdate(cellId: string, opts: { sha?: string; immediate?: boolean } = {}): Promise<{ ok: boolean; status: number; body: string; oldCell?: boolean }> {
     const cell = this.d.projects.cellOf(cellId);
     if (!cell) return { ok: false, status: 404, body: 'no cell' };
+    // It has no updater to start (w11189): asked, it can only answer "updater not found".
+    if (cell.hubRelease) return { ok: false, status: 409, body: `${cell.id} runs the hub's own release: each verified deploy restarts it onto the new one` };
     const body = { ...(opts.sha ? { sha: opts.sha } : {}), immediate: opts.immediate ?? true };
     const r = await this.call(cell, 'POST', '/internal/cell-update', body, true);
     if (r.status >= 200 && r.status < 300) {
@@ -1085,13 +1090,46 @@ export class CellProxy {
     return { ok: false, status: r.status, body: r.body };
   }
 
-  /** w10801: Trigger an immediate update on every configured project cell (called right after a hub deploy verifies). */
+  /** w10801: Trigger an immediate update on every project cell with its own updater (called right after a hub deploy verifies). */
   async triggerAllCellUpdates(opts: { sha?: string; immediate?: boolean } = {}): Promise<Array<{ id: string; ok: boolean; status: number; body: string }>> {
     return Promise.all(
-      this.d.projects.cells().map(async (cell) => ({
-        id: cell.id,
-        ...(await this.triggerCellUpdate(cell.id, opts)),
-      })),
+      this.d.projects
+        .cells()
+        .filter((cell) => !cell.hubRelease)
+        .map(async (cell) => ({
+          id: cell.id,
+          ...(await this.triggerCellUpdate(cell.id, opts)),
+        })),
+    );
+  }
+
+  /**
+   * w11189: after a verified deploy, read (never ask for) that each hub-release cell came back on the hub's commit, and log
+   * one line per cell: on it, or still not on it when the wait ends, with what it last answered.
+   */
+  async confirmHubReleaseCells(sha: string, opts: { everyMs?: number; waitMs?: number } = {}): Promise<Array<{ id: string; ok: boolean }>> {
+    const until = Date.now() + (opts.waitMs ?? RELEASE_WAIT_MS);
+    const want = sha.toLowerCase();
+    return Promise.all(
+      this.d.projects
+        .cells()
+        .filter((cell) => cell.hubRelease)
+        .map(async (cell) => {
+          for (;;) {
+            const r = await this.call(cell, 'GET', '/api/health', {}, true);
+            const commit = r.status === 200 ? (parsed(r.body) as { commit?: unknown } | undefined)?.commit : undefined;
+            if (typeof commit === 'string' && commit.startsWith(want)) {
+              this.log(`cell ${cell.id}: runs the hub's release, now on ${commit.slice(0, 9)} like the hub`);
+              return { id: cell.id, ok: true };
+            }
+            if (Date.now() >= until) {
+              const last = typeof commit === 'string' ? `it is on ${commit.slice(0, 9)}` : r.status === 200 ? 'it names no commit' : `it does not answer (${r.status || r.body.slice(0, 200)})`;
+              this.log(`cell ${cell.id}: runs the hub's release but did not come to ${want.slice(0, 9)} after the deploy: ${last} (fffctl cell status ${cell.id})`);
+              return { id: cell.id, ok: false };
+            }
+            await new Promise<void>((resolve) => void setTimeout(resolve, opts.everyMs ?? RELEASE_CHECK_MS).unref());
+          }
+        }),
     );
   }
 }

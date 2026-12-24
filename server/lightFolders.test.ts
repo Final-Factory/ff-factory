@@ -816,15 +816,21 @@ test('w7787: a worker the light sweep released (no branch) whose work is over re
 // ---------------------------------------------------------------- the limit per computer (w10659)
 
 test('w10659: the limit is the computer\'s agent cap, on everywhere; a computer can have its own limit or mode, and an unknown value deletes nothing', () => {
-  assert.deepEqual(lightCapOf(undefined, 'lothdesktop', 20), { mode: 'on', cap: 20, early: 'warn' });
-  assert.deepEqual(lightCapOf({ machines: { LothDesktop: 12 } }, 'lothdesktop', 20), { mode: 'on', cap: 12, early: 'warn' });
-  assert.deepEqual(lightCapOf({ machines: { lothdesktop: 'off' } }, 'lothdesktop', 20), { mode: 'off', cap: 20, early: 'warn' });
+  assert.deepEqual(lightCapOf(undefined, 'lothdesktop', 20), { mode: 'on', cap: 20, early: 'on' });
+  assert.deepEqual(lightCapOf({ machines: { LothDesktop: 12 } }, 'lothdesktop', 20), { mode: 'on', cap: 12, early: 'on' });
+  assert.deepEqual(lightCapOf({ machines: { lothdesktop: 'off' } }, 'lothdesktop', 20), { mode: 'off', cap: 20, early: 'on' });
   assert.deepEqual(lightCapOf({ default: 'warn', machines: { m5: 'on' } }, 'beast', 8), { mode: 'warn', cap: 8, early: 'warn' });
   assert.deepEqual(lightCapOf(undefined, 'pc', 1), { mode: 'on', cap: 4, early: 'warn' }, 'a derived limit has a floor');
   assert.deepEqual(lightCapOf({ machines: { pc: 2 } }, 'pc', 1), { mode: 'on', cap: 2, early: 'warn' }, 'an explicit one does not');
   for (const bad of ['on', { default: 'yes' }, { machines: { beast: 0 } }]) assert.equal(lightCapOf(bad, 'beast', 8).mode, 'warn');
   assert.deepEqual(lightCapOf({ early: 'on', machines: { pc: 9 } }, 'pc', 20), { mode: 'on', cap: 9, early: 'on' });
   assert.equal(lightCapOf({ early: 'yes' }, 'pc', 20).early, 'warn');
+  const first = { early: { default: 'warn', PC: 'on' } };
+  assert.equal(lightCapConfigError(first), undefined);
+  assert.match(String(lightCapConfigError({ early: { pc: 'yes' } })), /lightFolderCap.early/);
+  assert.match(String(lightCapConfigError({ early: ['on'] })), /lightFolderCap.early/);
+  assert.deepEqual([lightCapOf(first, 'pc', 20).early, lightCapOf(first, 'lothdesktop', 20).early], ['on', 'warn'], 'one computer goes first');
+  assert.deepEqual([lightCapOf({ early: 'off' }, 'lothdesktop', 20).early, lightCapOf({ early: { m3: 'on' } }, 'LothDesktop', 20).early], ['off', 'on'], 'a setting wins over the default, which holds for a computer it does not name');
   assert.equal(lightCapConfigError({ early: 'off' }), undefined);
   assert.match(lightCapConfigError({ early: true }) ?? '', /early must be/);
   assert.equal(lightCapConfigError({ default: 'on', machines: { lothdesktop: 20, m5: 'off' } }), undefined);
@@ -1326,6 +1332,63 @@ test('w10659: a list with only a folder being deleted in it says nothing about t
   const s = waiting('a', 'agent1', 300);
   kit([s], [light('agent2', { createdAt: iso(NOW - 600 * MIN), status: 'deleting' })], { lightCap: () => ({ mode: 'on', cap: 9 }) }).p.tick();
   assert.equal(s.placeReleased, undefined);
+});
+
+test('w11147: commits that only the remote\'s newest trunk holds are told from commits alone; the files of its history are never fetched', async (t) => {
+  const c = cloned(t);
+  const other = path.join(c.root, '..', `${path.basename(c.root)}-other`);
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  c.sh(c.bare, 'config', 'uploadpack.allowFilter', 'true');
+  c.sh(c.bare, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+  const commit = (dir: string, file: string) => {
+    fs.writeFileSync(path.join(dir, file), file);
+    c.sh(dir, 'add', '.');
+    c.sh(dir, 'commit', '-q', '-m', file);
+  };
+  // A commit made here, merged on the remote from elsewhere: this clone does not know the trunk has it.
+  commit(c.repo, 'mine.txt');
+  execFileSync('git', ['clone', '-q', c.repo, other]);
+  commit(other, 'big.bin');
+  c.sh(other, 'push', '-q', c.bare, 'HEAD:main');
+  const fetches: { args: string[]; timedOut?: boolean }[] = [];
+  let slow = false;
+  const git: GitRun = async (cwd, a, env) => {
+    // In a clone without all its objects this would download, past the wait after a slow fetch.
+    if (a[0] === 'cat-file' && a[2]?.endsWith('^{commit}')) assert.equal(env?.GIT_NO_LAZY_FETCH, '1', a.join(' '));
+    if (a.includes('fetch')) {
+      fetches.push({ args: a });
+      if (slow) return { code: -1, stdout: '', stderr: '', timedOut: true };
+    }
+    const r = await run('git', ['-C', cwd, ...a], { env: { ...process.env, ...env } });
+    // cloned()'s remote is a folder; the check wants a network address.
+    return a[0] === 'remote' && a[1] === 'get-url' ? { ...r, stdout: 'https://github.com/o/r\n' } : r;
+  };
+  const over = () => ({ files: [], commits: [], commitCount: 0, made: [] });
+  const config = fs.readFileSync(path.join(c.repo, '.git', 'config'), 'utf8');
+  assert.deepEqual(await onlyHere(c.dir, git, over()), []);
+  assert.equal(fetches.length, 1);
+  assert.ok(fetches[0]!.args.includes('--filter=tree:0'));
+  assert.equal(fs.readFileSync(path.join(c.repo, '.git', 'config'), 'utf8'), config, 'the clone stays a full one');
+  assert.throws(() => execFileSync('git', ['-C', c.repo, 'cat-file', '-e', c.sh(c.bare, 'rev-parse', 'main').trim()], { stdio: 'ignore' }), 'nothing of it is left in the clone');
+  // A commit in no trunk: the files are needed to compare with, and the clone gets them only as a whole pack.
+  commit(c.repo, 'more.txt');
+  const objects = path.join(c.repo, '.git', 'objects');
+  const left = () => [...fs.readdirSync(objects).filter((n) => n.startsWith('tmp_ff-fetch-')), ...fs.readdirSync(path.join(objects, 'pack')).filter((n) => /^tmp_|\.keep$/.test(n))];
+  assert.match((await onlyHere(c.dir, git, over())).join(), /1 commit\(s\) its remotes do not have now/);
+  assert.equal(c.sh(c.repo, 'cat-file', '-t', `${c.sh(c.bare, 'rev-parse', 'main')}:big.bin`), 'blob');
+  assert.deepEqual(left(), []);
+  commit(other, 'big2.bin');
+  c.sh(other, 'push', '-q', c.bare, 'HEAD:main');
+  // A remote too slow for that is not asked again at once.
+  slow = true;
+  fetches.length = 0;
+  for (let i = 0; i < 3; i++) {
+    const o: { unchecked?: true } & ReturnType<typeof over> = over();
+    assert.match((await onlyHere(c.dir, git, o)).join(), /commit\(s\) its remotes do not have now/);
+    assert.equal(o.unchecked, true);
+  }
+  assert.equal(fetches.length, 1);
+  assert.deepEqual(left(), []);
 });
 
 test('w11172: only a downloading git gets the limits, ahead of what its caller sets', () => {

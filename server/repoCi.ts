@@ -347,17 +347,38 @@ export async function onceGreen(gh: Runner, c: RepoCi, head: string): Promise<bo
 }
 
 /**
- * w10750: a pull request's mergeability against its base branch, as GitHub reports it (null while GitHub is still
- * computing it lazily after a base move). Parsed without --jq so test fakes return plain PR JSON.
+ * w10750: whether each pull request merges cleanly into its base (null while GitHub computes it; asking starts that), its
+ * state and its head, 50 to a GraphQL call. One read each (8 a minute) never got past the front of a queue of 150.
  */
-export async function prMergeable(gh: Runner, c: RepoCi, pr: number): Promise<{ open: boolean; mergeable: boolean | null; mergeableState?: string; head: string }> {
-  const j = await ghJson<{ state?: string; mergeable?: boolean | null; mergeable_state?: string; head?: { sha?: string } }>(gh, [`repos/${c.repo}/pulls/${pr}`]);
-  return {
-    open: j.state === 'open',
-    mergeable: typeof j.mergeable === 'boolean' ? j.mergeable : null,
-    ...(j.mergeable_state ? { mergeableState: j.mergeable_state } : {}),
-    head: j.head?.sha ?? '',
-  };
+export async function prsMergeable(gh: Runner, c: RepoCi, prs: readonly number[]): Promise<Map<number, { open: boolean; mergeable: boolean | null; head: string }>> {
+  const out = new Map<number, { open: boolean; mergeable: boolean | null; head: string }>();
+  const [owner, name] = c.repo.split('/');
+  const chunks: number[][] = [];
+  for (let i = 0; i < prs.length; i += 50) chunks.push(prs.slice(i, i + 50));
+  const answers = await Promise.allSettled(
+    chunks.map((ns) =>
+      ghJson<{ data?: { repository?: Record<string, { state?: string; mergeable?: string; headRefOid?: string } | null> } }>(gh, [
+        'graphql',
+        '-f',
+        `query=query($o:String!,$n:String!){repository(owner:$o,name:$n){${ns.map((n) => `p${n}:pullRequest(number:${n}){state mergeable headRefOid}`).join(' ')}}}`,
+        '-f',
+        `o=${owner}`,
+        '-f',
+        `n=${name}`,
+      ]),
+    ),
+  );
+  // One part refused leaves its pull requests for the next look; every part refused is an error.
+  const refused = answers.filter((a) => a.status === 'rejected');
+  if (refused.length && refused.length === answers.length) throw refused[0].reason;
+  for (const a of answers) {
+    if (a.status === 'rejected') continue;
+    for (const [k, v] of Object.entries(a.value.data?.repository ?? {})) {
+      if (!v) continue;
+      out.set(Number(k.slice(1)), { open: v.state === 'OPEN', mergeable: v.mergeable === 'CONFLICTING' ? false : v.mergeable === 'MERGEABLE' ? true : null, head: v.headRefOid ?? '' });
+    }
+  }
+  return out;
 }
 
 /** w10750: the repo-relative paths of files changed by a pull request (first 100). */

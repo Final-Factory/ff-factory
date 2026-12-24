@@ -123,3 +123,26 @@ export function raiseOwnPriority(log: (line: string) => void, d: RaiseDeps = rea
     failed((e as Error).message);
   }
 }
+
+/** What new.ts registers a cell's task with: Normal CPU, I/O and memory priority. */
+export const TASK_PRIORITY = 4;
+
+/**
+ * w11104: PowerShell that brings a cell's task from a below-Normal priority (7 to 10; 7 is the default) to what new cells get,
+ * and prints one line when it did. 4 to 6 are Normal and 0 to 3 are above it, so those are left alone. Only the priority of
+ * the registered definition is changed. It throws when the priority does not read back.
+ */
+export function raiseTaskPs(name: string): string {
+  const n = `'${name.replace(/'/g, "''")}'`;
+  return [
+    "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'",
+    `$k = Get-ScheduledTask -TaskName ${n}`,
+    '$was = $k.Settings.Priority',
+    'if ($was -lt 7) { exit 0 }',
+    `$k.Settings.Priority = ${TASK_PRIORITY}`,
+    '$k | Set-ScheduledTask | Out-Null',
+    `$now = (Get-ScheduledTask -TaskName ${n}).Settings.Priority`,
+    `if ($now -ne ${TASK_PRIORITY}) { throw ('its priority still reads ' + $now) }`,
+    "[Console]::Out.WriteLine('priority ' + $was + ' to ' + $now)",
+  ].join('; ');
+}

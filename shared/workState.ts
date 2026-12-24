@@ -113,6 +113,17 @@ const withMachines = (l: WorkLive, workers: readonly Pick<SessionInfo, 'machineI
   return machines.length ? { ...l, machines } : l;
 };
 
+/** The facts that say which computers have room (WorkLiveFacts.readRoom). */
+const ROOM_FACTS = ['room', 'agentRoom', 'heldRoom', 'reservedRoom', 'roomFit', 'roomSince', 'roomSlots'] as const;
+
+/** w11141: `facts` with its room facts and shares read from readRoom when first asked for, once for the whole pass. */
+function roomWhenAsked(facts: WorkLiveFacts, readRoom: NonNullable<WorkLiveFacts['readRoom']>, items: readonly WorkItem[]): void {
+  let read: ReturnType<typeof readRoom> | undefined;
+  for (const k of ROOM_FACTS) Object.defineProperty(facts, k, { get: () => (read ??= readRoom())[k] });
+  let shares: { of: WorkLiveFacts['shares'] } | undefined;
+  Object.defineProperty(facts, 'shares', { get: () => (shares ??= { of: roomShares(items, facts) }).of });
+}
+
 export interface WorkLiveFacts {
   session: (id: string) => SessionInfo | undefined;
   /**
@@ -135,6 +146,11 @@ export interface WorkLiveFacts {
    * session's own copy (SessionInfo.queuedSend, queuedOn), which the page has too.
    */
   queuedSend?: (sessionId: string) => string | undefined;
+  /**
+   * w11141: `room` to `roomSlots` below, worked out (once) only when a request's line first reads one of them. On the portal
+   * they take every computer's placement, and only a request that waits for a computer reads them.
+   */
+  readRoom?: () => Pick<WorkLiveFacts, (typeof ROOM_FACTS)[number]>;
   /** The computers with room for one more game worker now (server/placement.ts roomNow); undefined when unknown. */
   room?: readonly string[];
   /** The computers with an agent slot for work that needs no editor and no game sandbox (w1098); undefined when unknown. */
@@ -1588,7 +1604,8 @@ export function ledgerLookup(items: readonly WorkItem[], of: ReadonlyMap<string,
 /** Every open (or stalled) request's live state, by id; or only those of `of` (w10866), each as in the whole answer. */
 export function workLiveAll(items: readonly WorkItem[], f: Omit<WorkLiveFacts, 'items'>, of: readonly WorkItem[] = items): Map<string, WorkLive> {
   const facts: WorkLiveFacts = { ...f, items };
-  facts.shares = roomShares(items, facts);
+  if (f.readRoom) roomWhenAsked(facts, f.readRoom, items);
+  else facts.shares = roomShares(items, facts);
   const cache = new Map<string, Holds>();
   // w3843: each worker's requests read once, not every request for every worker (1-5 s portal blocks under workLive, 2026-11-09).
   const index = holdsIndex(items);

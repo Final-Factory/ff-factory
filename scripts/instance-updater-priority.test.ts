@@ -12,7 +12,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { tmpDir } from '../server/testTmp.ts';
 import { PORTAL_PRIORITY_PS } from './instance/new.ts';
-import { NORMAL, type RaiseDeps, priorityTypePs, raiseOwnPriority, setPriorityArgs } from './instance/priority.ts';
+import { NORMAL, type RaiseDeps, priorityTypePs, raiseOwnPriority, raiseTaskPs, setPriorityArgs } from './instance/priority.ts';
 
 const app = path.resolve(import.meta.dirname, '..');
 const isWin = process.platform === 'win32';
@@ -222,5 +222,47 @@ process.exitCode = spawnSync(process.execPath, process.argv.slice(2), { stdio: '
     assert.ok(JSON.parse(fs.readFileSync(path.join(dir, 'update-all.json'), 'utf8')).lastPass, f.out);
   } finally {
     server.close();
+  }
+});
+
+test("windows: a cell's task below Normal goes to priority 4 with nothing else changed; one at Normal or above is left alone", windows, () => {
+  const run = (script: string) => {
+    const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    return r.stdout.trim();
+  };
+  const name = `ff-w11104-test-${process.pid}`;
+  const xml = () => run(`Export-ScheduledTask -TaskName '${name}'`);
+  const priority = /<Priority>(\d+)<\/Priority>/;
+  // The settings and the principal of new.ts's taskScript, Disabled as the updater has it, with nothing that ever starts it.
+  const register = (n: number) =>
+    run(
+      [
+        "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'",
+        `$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -Priority ${n} -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew`,
+        "$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit 0' -WorkingDirectory 'C:\\'",
+        '$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited',
+        '$t = New-ScheduledTaskTrigger -Once -At (Get-Date).AddYears(5)',
+        `Register-ScheduledTask -TaskName '${name}' -Action $a -Trigger $t -Settings $s -Principal $p -Description 'w11104 test' -Force | Out-Null`,
+        `Disable-ScheduledTask -TaskName '${name}' | Out-Null`,
+      ].join('; '),
+    );
+  try {
+    register(7);
+    const before = xml();
+    assert.equal(run(raiseTaskPs(name)), 'priority 7 to 4');
+    const after = xml();
+    assert.equal(priority.exec(after)?.[1], '4', after);
+    const rest = (s: string) => s.replace(/\s*<Priority>\d+<\/Priority>/, '');
+    assert.equal(rest(after), rest(before));
+    assert.match(after, /<Enabled>false<\/Enabled>/);
+    assert.equal(run(raiseTaskPs(name)), '', 'a second raise has nothing to do');
+    for (const n of [6, 2]) {
+      register(n);
+      assert.equal(run(raiseTaskPs(name)), '');
+      assert.equal(priority.exec(xml())?.[1], String(n));
+    }
+  } finally {
+    spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Unregister-ScheduledTask -TaskName '${name}' -Confirm:$false`], { windowsHide: true });
   }
 });

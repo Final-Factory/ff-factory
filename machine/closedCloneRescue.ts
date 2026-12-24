@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, norm, unpushedWorkWhy } from '../server/cleanup.ts';
@@ -16,6 +17,10 @@ import { startCheck } from '../server/startChecks.ts';
  * build output), to `rescue/move/closed-<session>-...` branches on the clone's own private GitHub repository, by the rescue a moved
  * worker gets (moveRescue.ts rescueCheckout), and removes the clone only once the push landed whole. A public repository's clone
  * stays: a push there cannot be taken back. Every OS.
+ *
+ * w11177: a clone whose push GitHub refuses for good (rescueRefusal.ts) stays, is said once, and is not pushed again until what it
+ * holds changes: REFUSED_MARK in its git folder keeps that over a daemon's restart. No file is left out here to get the rest
+ * through: the clone goes after the push, and the file with it.
  */
 export type ClosedCloneMode = 'off' | 'warn' | 'on';
 export const CLOSED_CLONE_DEFAULT: ClosedCloneMode = 'on';
@@ -104,10 +109,10 @@ async function ignoredWhy(dir: string): Promise<string | undefined> {
 }
 
 /** Writes a mark in the clone's git folder anew: never through a link somebody put there. */
-function writeMark(dir: string, name: string): string {
+function writeMark(dir: string, name: string, text = ''): string {
   const p = path.join(dir, '.git', name);
   fs.rmSync(p, { force: true });
-  fs.writeFileSync(p, '', { flag: 'wx' });
+  fs.writeFileSync(p, text, { flag: 'wx' });
   return p;
 }
 
@@ -128,6 +133,15 @@ async function wouldMiss(dir: string, lfs: (dir: string) => Promise<boolean>): P
 
 /** Left in a clone's git folder once its work is pushed, right before its delete: a delete cut short is finished by a later pass. */
 export const SAVED_MARK = 'ff-work-saved';
+/** w11177: in a clone's git folder once GitHub refused its work for good: the hash of the cloneState it refused. */
+export const REFUSED_MARK = 'ff-rescue-refused';
+const stateHash = (state: string) => createHash('sha256').update(state).digest('hex');
+/** Whether GitHub refused for good exactly what the clone holds now. */
+async function refusedBefore(dir: string): Promise<boolean> {
+  const p = path.join(dir, '.git', REFUSED_MARK);
+  if (!fs.lstatSync(p, { throwIfNoEntry: false })?.isFile()) return false;
+  return fs.readFileSync(p, 'utf8') === stateHash(await cloneState(dir));
+}
 
 export interface ClosedClonesDeps {
   root: string;
@@ -152,6 +166,8 @@ export interface ClosedClonesDeps {
   log: (line: string) => void;
   /** Save and remove; false only says what would go. */
   act: boolean;
+  /** w11177: a refusal for good is remembered (the staleOutput setting rescueRefusals); false: pushed again as any other failure. */
+  settle?: boolean;
   /** The look for clones that borrow from another, shared with the delete rules (w11049). */
   borrowers?: Borrowers;
   seen?: CloneMemo;
@@ -192,6 +208,11 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         if (work && (work.includes(GIT_NOT_RUN) || work.includes(GIT_REFUSED))) {
           say(dir, `a closed worker's clone ${dir} stays for this pass, and is asked again on the next: ${work}`);
           seen.get(dir)!.used = -1;
+          continue;
+        }
+        if (work && d.act && d.settle !== false && (await refusedBefore(dir))) {
+          // Said when it was refused: remembered without a line, here and after each restart.
+          seen.set(dir, { used, at: now(), said: seen.get(dir)?.said ?? '' });
           continue;
         }
         const bytes = work ? await d.size(dir) : 0;
@@ -252,7 +273,9 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         const r = await d.rescue(dir, session);
         const unsaved = notSaved(r) ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved');
         if (unsaved) {
-          stays(`its work could not be saved: ${unsaved}`);
+          const forGood = d.settle !== false && !!r.rescue?.refused && (await cloneState(dir)) === state;
+          if (forGood) writeMark(dir, REFUSED_MARK, stateHash(state));
+          stays(`its work could not be saved: ${unsaved}${forGood ? '; GitHub refuses it for good, so it is not pushed again until what it holds changes' : ''}`);
           continue;
         }
         // The push took a while: whatever was written since is not in it.

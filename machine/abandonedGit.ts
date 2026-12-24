@@ -1,0 +1,256 @@
+/**
+ * Git programs this daemon started and nothing waits on any more (w11147, server/gitTree.ts): the helpers of a git that ran out
+ * of time, or that a daemon restart or a crash cut off. On BEAST six such helpers held 23.5 GB for up to three hours.
+ *
+ * What proves one abandoned, all of it, at two looks at least GRACE_MS apart and once more right before it is ended:
+ * - it is a git that only reads from a remote (READS; never a push, gc, maintenance or fsmonitor, some of which outlive their
+ *   starter on purpose);
+ * - this daemon started it: its own environment holds FF_DAEMON_GIT with this daemon's install folder, which run() sets on the
+ *   git it starts and nothing else has, and it holds no worker's session (a worker's git is machine/leftovers.ts's, once that
+ *   worker is gone: its shell may still wait for one whose parent ended);
+ * - its starter is gone: no process has its parent's pid, or the one that has it started later than it did (a pid used
+ *   again); a parent that is itself such a git counts as gone with it. The daemon reads only the output of the git it started
+ *   itself, whose parent it is, so nothing waits on one without it.
+ * Anything that could not be read (command line, start time, environment, the parent's start time) keeps the process.
+ * The end checks the start time on the open handle on Windows, so a pid used again is never hit; elsewhere it reads the
+ * command line again right before the signal.
+ */
+import os from 'node:os';
+import { run } from '../server/proc.ts';
+import { LIST_ARGS, type AbandonedGitMode } from '../server/gitTree.ts';
+import { leftFiles, removeLeft } from './gitLeftFiles.ts';
+import type { Proc, UnityPlatform } from './unity.ts';
+import { sameRoot, type ProcEnv } from './leftovers.ts';
+import type { ProcFacts } from './unityReaper.ts';
+import { splitArgs } from './unitySlots.ts';
+
+/** A guess with a margin: the longest a helper of an ended git was seen to take to exit by itself is a few seconds. */
+export const GRACE_MS = 10 * 60_000;
+export const LOOK_EVERY_MS = 5 * 60_000;
+/** Said this often even when there are none, so "none" can be told from "not looking". */
+export const SUMMARY_EVERY_MS = 6 * 60 * 60_000;
+
+const READS = new Set(['fetch', 'fetch-pack', 'remote-http', 'remote-https', 'index-pack', 'unpack-objects', 'ls-remote', 'rev-list']);
+/** Git's own options that take the next argument as their value. */
+const TAKES_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env', '--attr-source']);
+
+/** The git subcommand a process runs when it is one of READS, else undefined. */
+export function readingGit(p: Pick<Proc, 'cmd' | 'name'>): string | undefined {
+  const args = splitArgs(p.cmd);
+  const base = (args[0] ?? '').split(/[\\/]/).pop()!.replace(/\.exe$/i, '').toLowerCase();
+  const name = p.name?.replace(/\.exe$/i, '').toLowerCase();
+  if (name && name !== base) return undefined;
+  if (base.startsWith('git-')) return READS.has(base.slice(4)) ? base.slice(4) : undefined;
+  if (base !== 'git') return undefined;
+  let i = 1;
+  while (i < args.length && args[i]!.startsWith('-')) i += TAKES_VALUE.has(args[i]!) ? 2 : 1;
+  const sub = args[i];
+  return sub && READS.has(sub) ? sub : undefined;
+}
+
+/** How often the clones are looked through for what a cut-off fetch left in them (machine/gitLeftFiles.ts). */
+export const FILES_EVERY_MS = 6 * 60 * 60_000;
+
+/** The daemon's own manager as a user service (server/machineDeployLinux.ts). */
+const USER_SYSTEMD = /^(\/usr)?\/lib\/systemd\/systemd\s(.*\s)?--user(\s|$)/;
+
+export interface AbandonedGit {
+  pid: number;
+  startedAt: number;
+  sub: string;
+  cmd: string;
+}
+
+/** The abandoned git programs among `procs`. `unread`: pids whose environment could not be read. */
+export function pickAbandoned(procs: Proc[], facts: Map<number, ProcFacts>, env: Map<number, ProcEnv>, unread: Set<number>, o: { root: string; platform: UnityPlatform; self: number }): AbandonedGit[] {
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const own = (p: Proc): boolean => {
+    const e = env.get(p.pid);
+    return p.pid !== o.self && !unread.has(p.pid) && !!e?.git && !e.session && !e.person && !e.ci && sameRoot(e.git, o.root, o.platform) && !!readingGit(p) && typeof facts.get(p.pid)?.startedAt === 'number';
+  };
+  const starterGone = (p: Proc, seen: Set<number>): boolean => {
+    if (seen.has(p.pid)) return false;
+    seen.add(p.pid);
+    const parent = byPid.get(p.ppid);
+    if (p.ppid === o.self) return false;
+    // Off Windows an orphan is handed to init, or on Linux to its user's systemd, which starts no marked git itself. One handed to another process reads as having a starter, and stays.
+    if (!parent || (o.platform !== 'win32' && (p.ppid === 1 || USER_SYSTEMD.test(parent.cmd)))) return true;
+    const born = facts.get(parent.pid)?.startedAt;
+    if (typeof born !== 'number') return false;
+    // ps counts whole seconds, so only Windows' times can tell a parent's pid used again.
+    if (o.platform === 'win32' && born > facts.get(p.pid)!.startedAt!) return true;
+    return own(parent) && starterGone(parent, seen);
+  };
+  return procs.filter((p) => own(p) && starterGone(p, new Set())).map((p) => ({ pid: p.pid, startedAt: facts.get(p.pid)!.startedAt!, sub: readingGit(p)!, cmd: p.cmd }));
+}
+
+export interface AbandonedGitDeps {
+  platform: UnityPlatform;
+  root: string;
+  self: number;
+  mode(): AbandonedGitMode;
+  procs(): Promise<Proc[]>;
+  /** Why this process cannot see every process (machine/procView.ts): a parent it cannot see would read as gone. `read`: false when it could not be told now. */
+  partial(): Promise<{ why?: string; read: boolean }>;
+  inspect(pids: number[]): Promise<ProcFacts[]>;
+  envs(pids: number[], unread: Set<number>): Promise<Map<number, ProcEnv>>;
+  /** Memory of each, in words. */
+  memory(pids: number[]): Promise<Map<number, string>>;
+  /** Ends each that is still the process that started then; what became of each. */
+  end(gits: AbandonedGit[]): Promise<Map<number, string>>;
+  /** The clones whose left-over files are this daemon's to look for. */
+  clones(): Promise<string[]>;
+  now(): number;
+  log(line: string): void;
+}
+
+/** A command line for the log: no user or token of an address, and not longer than a line reads. */
+const shown = (cmd: string): string => cmd.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s"']*@/gi, '$1').replace(/(authorization|extraheader)[=:\s].*/gi, '$1=...').slice(0, 200);
+
+export class AbandonedGitFinder {
+  private readonly d: AbandonedGitDeps;
+  private readonly first = new Map<string, number>();
+  /** What was last logged of each. */
+  private readonly said = new Map<string, string>();
+  /** Those that ended. One that did not is tried again at the next look, and logged again only when the answer changes. */
+  private readonly ended = new Set<string>();
+  private busy = false;
+  /** Asked until it is told, then kept: a process's integrity does not change while it runs. */
+  private view?: { why?: string; read: boolean };
+  private looks = 0;
+  private found = 0;
+  private summaryAt?: number;
+  private filesAt?: number;
+
+  constructor(d: AbandonedGitDeps) {
+    this.d = d;
+  }
+
+  private async pick(): Promise<AbandonedGit[]> {
+    const { platform, root, self } = this.d;
+    const procs = await this.d.procs();
+    const gits = procs.filter((p) => readingGit(p));
+    if (!gits.length) return [];
+    const unread = new Set<number>();
+    const env = await this.d.envs(gits.map((p) => p.pid), unread);
+    const facts = new Map((await this.d.inspect([...new Set(gits.flatMap((p) => [p.pid, p.ppid]))].filter((p) => p > 0))).map((f) => [f.pid, f]));
+    return pickAbandoned(procs, facts, env, unread, { root, platform, self });
+  }
+
+  /** One look. A failed listing ends nothing and says so. */
+  async tick(): Promise<void> {
+    const mode = this.d.mode();
+    if (mode === 'off' || this.busy) return;
+    this.busy = true;
+    try {
+      if (!this.view?.read) {
+        const was = this.view?.why;
+        this.view = await this.d.partial();
+        if (this.view.why && this.view.why !== was) this.d.log(`abandoned git: not looked for: ${this.view.why}${this.view.read ? '' : '; asked again at each look'} (w11147)`);
+      }
+      if (this.view.why) return;
+      const now = this.d.now();
+      const all = await this.pick();
+      this.looks++;
+      const key = (g: AbandonedGit): string => this.keyOf(g);
+      const here = new Set(all.map(key));
+      for (const k of this.first.keys()) if (!here.has(k)) this.first.delete(k);
+      for (const known of [this.said, this.ended]) for (const k of known.keys()) if (!here.has(k)) known.delete(k);
+      for (const g of all) if (!this.first.has(key(g))) this.first.set(key(g), now);
+      const due = all.filter((g) => now - this.first.get(key(g))! >= GRACE_MS && !(mode === 'end' ? this.ended : this.said).has(key(g)));
+      if (due.length) await this.act(due, mode, now);
+      if (this.filesAt === undefined || now - this.filesAt >= FILES_EVERY_MS) await this.files(mode, now);
+      this.summaryAt ??= now;
+      if (now - this.summaryAt >= SUMMARY_EVERY_MS) {
+        this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line (${mode}, w11147)`);
+        this.looks = this.found = 0;
+        this.summaryAt = now;
+      }
+    } catch (e) {
+      this.d.log(`abandoned git: could not look, so nothing was ended: ${(e as Error).message.slice(0, 200)} (w11147)`);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /** What cut-off fetches left in the clones. Not while any git reads from a remote: the look is tried again at the next tick. */
+  private async files(mode: AbandonedGitMode, now: number): Promise<void> {
+    const procs = await this.d.procs();
+    if (!procs.length || procs.some((p) => readingGit(p) || (/^git/i.test(p.name ?? '') && (!p.cmd || p.cmd === p.name)))) return;
+    this.filesAt = now;
+    const pids = new Set(procs.map((p) => p.pid));
+    const o = { now, host: os.hostname(), alive: (pid: number) => pids.has(pid) };
+    for (const clone of await this.d.clones()) {
+      try {
+        const left = await leftFiles(clone, o);
+        const did = left.length && mode === 'end' ? await removeLeft(clone, left, o) : undefined;
+        for (const f of left) this.d.log(`abandoned git: ${did ? did.get(f.path) : 'would be deleted'}: ${f.path}, ${Math.round(f.bytes / 1024 ** 2)} MB, untouched since ${new Date(f.at).toISOString()} (w11147)`);
+      } catch (e) {
+        this.d.log(`abandoned git: could not look through ${clone}: ${(e as Error).message.slice(0, 200)} (w11147)`);
+      }
+    }
+  }
+
+  /** ps rounds a start to a second, one way or the other: off Windows a process is told by its pid and command line. */
+  private keyOf(g: AbandonedGit): string {
+    return this.d.platform === 'win32' ? `${g.pid}:${g.startedAt}` : `${g.pid}:${g.cmd}`;
+  }
+
+  private async act(due: AbandonedGit[], mode: AbandonedGitMode, now: number): Promise<void> {
+    const mb = await this.d.memory(due.map((g) => g.pid)).catch(() => new Map<number, string>());
+    let did: Map<number, string> | undefined;
+    if (mode === 'end') {
+      // Once more, right before: what is no longer proved abandoned stays.
+      const still = new Set((await this.pick()).map((g) => this.keyOf(g)));
+      const sure = due.filter((g) => still.has(this.keyOf(g)));
+      did = sure.length ? await this.d.end(sure) : new Map();
+    }
+    for (const g of due) {
+      const k = this.keyOf(g);
+      const size = mb.get(g.pid) ?? 'memory not read';
+      const what = did ? (did.get(g.pid) ?? 'kept: not proved abandoned at the last look') : 'would be ended';
+      if (/^(ended|gone already)$/.test(what)) this.ended.add(k);
+      const was = this.said.get(k);
+      if (was === undefined) this.found++;
+      this.said.set(k, what);
+      if (was === what) continue;
+      this.d.log(`abandoned git: ${what}: ${g.sub} pid ${g.pid}, started ${new Date(g.startedAt).toISOString()} (${Math.round((now - g.startedAt) / 60_000)} min ago), ${size}: ${shown(g.cmd)} (w11147)`);
+    }
+  }
+}
+
+/** The real computer's hands for memory and ending. A git reading a large pack holds most of it mapped: in RAM, but not private. */
+export async function memoryOf(platform: UnityPlatform, pids: number[]): Promise<Map<number, string>> {
+  const ids = pids.map((p) => Math.trunc(p));
+  const r =
+    platform === 'win32'
+      ? await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Get-Process -Id ${ids.join(',')} -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $([long]($_.WorkingSet64 / 1KB)) $([long]($_.PrivateMemorySize64 / 1KB))" }`], { timeoutMs: 60_000 })
+      : await run('ps', ['-o', 'pid=,rss=', '-p', ids.join(',')], { timeoutMs: 15_000 });
+  const mb = (kb: string): number => Math.round(Number(kb) / 1024);
+  return new Map([...r.stdout.matchAll(/^\s*(\d+)\s+(\d+)(?:\s+(\d+))?\s*$/gm)].map((m) => [Number(m[1]), `${mb(m[2]!)} MB in RAM${m[3] ? ` (${mb(m[3])} MB private)` : ''}`]));
+}
+
+export async function endGits(platform: UnityPlatform, gits: AbandonedGit[]): Promise<Map<number, string>> {
+  const out = new Map<number, string>();
+  if (platform === 'win32') {
+    const r = await run('powershell.exe', LIST_ARGS, { timeoutMs: 60_000, env: { ...process.env, FF_END_LIST: gits.map((g) => `${Math.trunc(g.pid)}:${Math.trunc(g.startedAt)}`).join(',') } });
+    for (const m of r.stdout.matchAll(/^(\d+) (.+?)\r?$/gm)) out.set(Number(m[1]), m[2]!);
+    for (const g of gits) if (!out.has(g.pid)) out.set(g.pid, `not ended (${r.code}): ${r.stderr.trim().slice(0, 100)}`);
+    return out;
+  }
+  const words = (s: string): string => s.replace(/\s+/g, ' ').trim();
+  for (const g of gits) {
+    const now = await run('ps', ['-ww', '-o', 'command=', '-p', String(Math.trunc(g.pid))], { timeoutMs: 15_000 });
+    if (words(now.stdout) !== words(g.cmd)) {
+      out.set(g.pid, words(now.stdout) ? 'kept: another process has its pid now' : 'gone already, or not readable');
+      continue;
+    }
+    try {
+      process.kill(g.pid, 'SIGTERM');
+      out.set(g.pid, 'asked to end');
+    } catch (e) {
+      out.set(g.pid, (e as NodeJS.ErrnoException).code === 'ESRCH' ? 'gone already' : `not ended: ${(e as Error).message}`);
+    }
+  }
+  return out;
+}

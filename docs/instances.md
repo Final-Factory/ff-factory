@@ -79,7 +79,10 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
      another commit gets `healthMinutes`. The numbers rest on BEAST on 2026-12-24: Light Tree, healthy, answered between
      5 min 58 s and 6 min 29 s after its task's start, and Lens Scout after about 3; 20 is three times the longest. While it
      waits, the updater raises the start's processes that are below Normal to Normal CPU, I/O and memory priority (Windows).
-     The task and the start script are not changed.
+     The start script is not changed.
+   - **The task's priority (w11104, Windows):** once the portal is stopped, a portal task registered below Normal (7 to 10; 7
+     is Windows' default) is set to the 4 new cells get, and the log says so. Nothing else in the task changes, a task at
+     0 to 6 is left alone, and a refused change is logged while the update goes on. It holds from that start on.
    - **Verified:** `data/update.verified.json`, the same marker fff-update leaves on the VM: that portal's machine rollout
      updates its own machines' daemons over their links (self_update; docs/worker-install.md), one machine at a time.
    - **Not verified,** or the build failed: the previous commit goes back (checkout, the set-aside install renamed back, start, verify), the
@@ -120,8 +123,10 @@ State and log: `update-all.json` and `update-all.log` beside the list; a lock fi
 
 ## The lead's update call (w10801, w10938)
 
-Right after a verified deploy the lead calls `POST /internal/cell-update` on every cell, and the cell starts
-`update-all.ts --only <itself> --immediate` instead of waiting for the next scheduled pass (`server/cellUpdate.ts`).
+Right after a verified deploy the lead calls `POST /internal/cell-update` on every cell with its own updater (one placed by a
+`url` in projects.json), and the cell starts `update-all.ts --only <itself> --immediate` instead of waiting for the next
+scheduled pass (`server/cellUpdate.ts`). A cell placed by a `port` runs the hub's own release and gets no such call (w11189;
+[multi-project.md](multi-project.md) 4.7, "Deploys").
 
 - **Finding the updater:** the cell looks in each folder above its own for `instances/instances.json`, then `instances.json`,
   and takes the first list with an instance whose app folder is its own, however deep the cell sits. Only when there is none

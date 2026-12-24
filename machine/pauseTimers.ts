@@ -75,6 +75,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
 
   // ---- Skip once paused and drained (0 live agents and 0 running sandbox editors) ----
   'pool.tick': 'skip-when-paused-quiet',
+  'ticketLook.refresh': 'skip-when-paused-quiet',
   slotTick: 'skip-when-paused-quiet',
   'benchTurn.tick': 'skip-when-paused-quiet',
   'benchRunners.tick': 'skip-when-paused-quiet',
@@ -85,6 +86,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'reaper.tick': 'skip-when-paused-quiet',
   'procsBroker.tick': 'skip-when-paused-quiet',
   'leftovers.tick': 'skip-when-paused-quiet',
+  'abandonedGit.tick': 'skip-when-paused-quiet',
   'hostWatch.tick': 'skip-when-paused-quiet',
   refreshMcpScopes: 'skip-when-paused-quiet',
   syncHostEditors: 'skip-when-paused-quiet',

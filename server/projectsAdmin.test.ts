@@ -17,7 +17,7 @@ test('add: a new project gets a local cell on the lowest free port; a used, rese
   const projects = new Projects(dir, () => 'Final Factory');
   const p = projects.add({ id: 'legal', name: '  Legal\u0007 ', by: 'ben', now: new Date('2026-12-08T00:00:00Z') });
   assert.deepEqual(p, { id: 'legal', name: 'Legal', cell: { dir: `${CELL_ROOT}/legal`, port: CELL_PORTS.first + 1 }, createdBy: 'ben', createdAt: '2026-12-08T00:00:00.000Z' });
-  assert.deepEqual(projects.cellOf('legal'), { id: 'legal', protocol: 'http:', host: '127.0.0.1', port: CELL_PORTS.first + 1, remote: false });
+  assert.deepEqual(projects.cellOf('legal'), { id: 'legal', protocol: 'http:', host: '127.0.0.1', port: CELL_PORTS.first + 1, remote: false, hubRelease: true });
   const raw = JSON.parse(fs.readFileSync(path.join(dir, 'projects.json'), 'utf8'));
   assert.deepEqual(raw.projects.map((r: { id: string }) => r.id), ['old', 'odd', 'legal'], 'a record the reader leaves out is kept');
   assert.throws(() => projects.add({ id: 'legal', name: 'Again', by: 'ben' }), /exists already/);
