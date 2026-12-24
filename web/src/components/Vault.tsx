@@ -305,7 +305,8 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
   const [kind, setKind] = useState<VaultKind>('claude');
   const [env, setEnv] = useState('');
   const [owner, setOwner] = useState('');
-  const [share, setShare] = useState<VaultShare>('owner');
+  const [share, setShare] = useState<VaultShare>('anyone');
+  const [shareTouched, setShareTouched] = useState(false);
   const [roles, setRoles] = useState('workers, standing');
   const [machines, setMachines] = useState('*');
   const [email, setEmail] = useState('');
@@ -323,7 +324,16 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
     <div className="vault-add">
       <div className="field-row">
         <input className="input" aria-label="name" placeholder="name, e.g. ben-max" value={name} onChange={(x) => setName(x.target.value)} />
-        <select className="input" aria-label="kind" value={kind} onChange={(x) => setKind(x.target.value as VaultKind)}>
+        <select
+          className="input"
+          aria-label="kind"
+          value={kind}
+          onChange={(x) => {
+            const next = x.target.value as VaultKind;
+            setKind(next);
+            if (!shareTouched) setShare(next === 'claude' || next === 'antigravity' ? 'anyone' : 'owner');
+          }}
+        >
           {view.kinds.filter((k) => k !== 'antigravity').map((k) => (
             <option key={k} value={k}>
               {k === 'claude' ? 'Claude token (setup-token)' : k === 'github' ? 'GitHub token' : k === 'github-app' ? 'GitHub App (private key)' : k === 'gemini' ? 'Gemini API key (Google account)' : 'another secret (env)'}
@@ -341,9 +351,17 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
             </option>
           ))}
         </select>
-        <select className="input" aria-label="share" value={share} onChange={(x) => setShare(x.target.value as VaultShare)}>
-          <option value="owner">the owner's own work only</option>
-          <option value="anyone">any run</option>
+        <select
+          className="input"
+          aria-label="share"
+          value={share}
+          onChange={(x) => {
+            setShare(x.target.value as VaultShare);
+            setShareTouched(true);
+          }}
+        >
+          <option value="anyone">any run (portal pool)</option>
+          <option value="owner">the owner&apos;s own work only (personal)</option>
         </select>
       </div>
       <div className="field-row">
@@ -509,6 +527,7 @@ function AgySignInPanel({
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("agy-");
   const [owner, setOwner] = useState("");
+  const [share, setShare] = useState<VaultShare>("anyone");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [cur, setCur] = useState<AgySignInView | undefined>(view.agySignIn);
@@ -568,12 +587,21 @@ function AgySignInPanel({
               </option>
             ))}
           </select>
+          <select
+            className="input"
+            aria-label="share"
+            value={share}
+            onChange={(x) => setShare(x.target.value as VaultShare)}
+          >
+            <option value="anyone">any run (portal pool)</option>
+            <option value="owner">the owner&apos;s own work only (personal)</option>
+          </select>
           <button
             className="btn btn-sm"
-            disabled={busy || !name.trim() || !owner}
+            disabled={busy || !name.trim() || (share === "owner" && !owner)}
             onClick={() =>
               run(async () => {
-                const r = await api.agySignInStart(name.trim(), owner);
+                const r = await api.agySignInStart(name.trim(), owner || undefined, share);
                 setCur(r.signIn);
                 if (r.signIn.state === "failed")
                   toastError(

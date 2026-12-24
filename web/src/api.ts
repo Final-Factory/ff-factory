@@ -35,6 +35,7 @@ import type {
   TranscriptEvent,
   VaultEntryMeta,
   VaultLending,
+  VaultShare,
   VaultView,
   AgySignInView,
   AgyAccountHealth,
@@ -770,7 +771,7 @@ export function vaultApi(where: 'hub' | 'page') {
     // The token vault (docs/vault.md): the owner's only. A value goes in and never comes back; answers carry metadata only.
     vault: () => request<VaultView>('GET', atOrHub(where, '/api/vault')),
     // w8013: sign a Google account in to the Antigravity CLI on the portal (server/agyAccounts.ts).
-    agySignInStart: (name: string, owner?: string) => request<{ signIn: AgySignInView }>('POST', atOrHub(where, '/api/vault-agy/start'), { name, owner }),
+    agySignInStart: (name: string, owner?: string, share?: VaultShare) => request<{ signIn: AgySignInView }>('POST', atOrHub(where, '/api/vault-agy/start'), { name, owner, ...(share ? { share } : {}) }),
     agySignInCode: (id: string, code: string) => request<{ signIn: AgySignInView; health?: AgyAccountHealth; vault: VaultView }>('POST', atOrHub(where, `/api/vault-agy/${id}/code`), { code }),
     agySignInCancel: () => request<VaultView>('POST', atOrHub(where, '/api/vault-agy/cancel'), {}),
     agyRecheck: () => request<VaultView>('POST', atOrHub(where, '/api/vault-agy/check'), {}),

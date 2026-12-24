@@ -237,10 +237,15 @@ test('w9590: stopped Claude worker resumes on Antigravity/Gemini with hand-off w
   const oldSdk = s.info.sdkSessionId;
   assert.ok(oldSdk);
 
-  // Live idle Claude worker under a 5-hour hold (85%) is NOT restarted unnecessarily.
+  // w10804: live idle Claude worker under a 5-hour hold (85%) shifts to Gemini when Gemini has headroom,
+  // and stays put when Gemini is also held/capped.
   env.setClaude(meter(85, 40), meter(85, 40));
   const modelMove = (agents as unknown as { modelMove(s: unknown): string | undefined }).modelMove({ info: s.info, live: true });
-  assert.equal(modelMove, undefined, 'live idle Claude worker keeps its warm conversation under 5-hour hold');
+  assert.match(modelMove ?? '', /restarts on gemini-4-neon/, 'live idle Claude worker shifts to Gemini under 5-hour hold when Gemini has headroom (w10804)');
+  env.setAgy({ weeklyPct: 85, capPct: 80 });
+  const modelMoveBothHeld = (agents as unknown as { modelMove(s: unknown): string | undefined }).modelMove({ info: s.info, live: true });
+  assert.equal(modelMoveBothHeld, undefined, 'live idle Claude worker stays put when Gemini is also held/capped');
+  env.setAgy({ weeklyPct: 48, capPct: 80 });
 
   // Now the worker stops (e.g. idle timeout or pause), and Ben's Claude pool is retired + refused.
   s.stop();
@@ -397,7 +402,7 @@ test('w9590: orchestrators and pinned dispatcher fall back to agy when Claude po
   assert.equal(dispBack.FF_AGY_BUNDLE, undefined);
 });
 
-test('w9590: modelMovesDue snapshots vault.pools and vault.agyFor once per pass across many workers', async (t) => {
+test('w9590: modelMovesDue snapshots vault.pools and vault.pickAgy once per pass across many workers', async (t) => {
   const env = await setup(t, { withMachine: false });
   const { agents, store, vault } = env;
 
@@ -419,20 +424,20 @@ test('w9590: modelMovesDue snapshots vault.pools and vault.agyFor once per pass 
   }
 
   let poolsCalls = 0;
-  let agyForCalls = 0;
+  let pickAgyCalls = 0;
   const origPools = vault.pools.bind(vault);
-  const origAgyFor = vault.agyFor.bind(vault);
+  const origPickAgy = vault.pickAgy.bind(vault);
   vault.pools = ((...args: Parameters<typeof vault.pools>) => {
     poolsCalls++;
     return origPools(...args);
   }) as typeof vault.pools;
-  vault.agyFor = ((...args: Parameters<typeof vault.agyFor>) => {
-    agyForCalls++;
-    return origAgyFor(...args);
-  }) as typeof vault.agyFor;
+  vault.pickAgy = ((...args: Parameters<typeof vault.pickAgy>) => {
+    pickAgyCalls++;
+    return origPickAgy(...args);
+  }) as typeof vault.pickAgy;
 
   const due = agents.modelMovesDue();
   assert.equal(due.length, 20, 'all 20 held workers plan fallback to gemini-4-neon');
   assert.equal(poolsCalls, 1, 'vault.pools must be evaluated once per modelMovesDue pass, not once per worker');
-  assert.equal(agyForCalls, 1, 'vault.agyFor must be evaluated once per pool per modelMovesDue pass');
+  assert.equal(pickAgyCalls, 1, 'vault.pickAgy must be evaluated once per pool per modelMovesDue pass');
 });

@@ -90,3 +90,62 @@ export function compileErrorIn(log: string): string | null {
   }
   return null;
 }
+
+/** How a red main run's tests did when its runner ran each failed one once more, alone (ffu's run_tests_parallel.py, w8151). */
+export interface RerunVerdicts {
+  /** Test name -> on how many jobs' legs it failed and then passed alone. */
+  passed: Record<string, number>;
+  /** Tests that failed again alone on any leg. */
+  failed: string[];
+}
+
+const RERUN_ALONE_RE = /run_tests_parallel: rerun alone: (.+): (passed|FAILED) \(/;
+const FLAKY_ITEM_RE = /\bFFU-FLAKY (\{.*\})/;
+
+/**
+ * The runner's verdicts in one job log: its "rerun alone" lines and the FFU-FLAKY items it prints for the same reruns. A test it
+ * could not run again, or a binary with too many failures to rerun, has no line of these forms and so no verdict.
+ */
+export function rerunVerdictsIn(log: string): RerunVerdicts {
+  const lines: Record<string, number> = {};
+  const items: Record<string, number> = {};
+  const failed = new Set<string>();
+  if (!log.includes('rerun alone: ') && !log.includes('FFU-FLAKY ')) return { passed: {}, failed: [] };
+  const add = (to: Record<string, number>, test: string, passed: boolean) => {
+    if (passed) to[test] = (to[test] ?? 0) + 1;
+    else failed.add(test);
+  };
+  for (const raw of log.split('\n')) {
+    const line = RERUN_ALONE_RE.exec(raw);
+    if (line) add(lines, line[1]!, line[2] === 'passed');
+    const json = FLAKY_ITEM_RE.exec(raw)?.[1];
+    if (!json) continue;
+    try {
+      const item = JSON.parse(json) as { test?: unknown; verdict?: unknown };
+      if (typeof item.test === 'string' && typeof item.verdict === 'string') add(items, item.test, item.verdict !== 'broken');
+    } catch {
+      /* a cut line says nothing */
+    }
+  }
+  const passed: Record<string, number> = {};
+  for (const test of new Set([...Object.keys(lines), ...Object.keys(items)])) passed[test] = Math.max(lines[test] ?? 0, items[test] ?? 0);
+  return { passed, failed: [...failed] };
+}
+
+/** The verdicts of a run's jobs together. */
+export function joinReruns(all: readonly RerunVerdicts[]): RerunVerdicts {
+  const passed: Record<string, number> = {};
+  for (const v of all) for (const [test, n] of Object.entries(v.passed)) passed[test] = (passed[test] ?? 0) + n;
+  return { passed, failed: [...new Set(all.flatMap((v) => v.failed))] };
+}
+
+/** ci_runs.reruns as noted, or null when the run's logs have not been read or named no rerun. */
+export function readReruns(json: unknown): RerunVerdicts | null {
+  if (typeof json !== 'string' || !json) return null;
+  try {
+    const v = JSON.parse(json) as RerunVerdicts;
+    return v && typeof v.passed === 'object' && Array.isArray(v.failed) ? v : null;
+  } catch {
+    return null;
+  }
+}

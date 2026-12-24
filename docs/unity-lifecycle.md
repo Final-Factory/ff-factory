@@ -565,6 +565,12 @@ w1832), the daemon:
   daemon.json `benchQuiet` "warn" only logs what it would pause (stage 1, #1862), "off" turns it off. Why: during
   w7664's turn on LothDesktop other sessions' cargo, clippy, a build.sh and a release ffu-server ran beside the timing
   (w7719); BEAST's log-only day (2026-12-03) would have paused up to 67 processes of 10 sessions in one turn.
+- **pauses workers' compiles for a CI job short of memory (w10817)**: not a turn, but the same pause. On a machine in
+  `machine/ciMemory.ts`'s `CI_MEMORY` (biscuit), while a CI job runs, no timed ticket is granted and less than 8 GB is
+  available, other sessions' cargo, rustc, clippy-driver, rustdoc and linkers are paused until 12 GB is available, the
+  job ends or 15 minutes pass. Live servers and tests keep running. The log and the worker's note name the ticket
+  `ci-memory-<time>` and say "a CI job is short of memory". On 2026-12-23 the kernel killed `check (Linux)`'s compile
+  there beside three workers' builds. ffu's build gate slows the CI build itself under 6 GB.
 - **holds the rest as before**: `unity start` queues (a shared ticket), builds, batch compiles and the editor's compiles,
   imports and tests wait for their shared turn, and the guard refuses new players and screen grabs (w1750).
   `unity-slot run` with no ticket of its own (`FF_BENCH_TICKETS=off`; one that cannot be taken stops the run) waits for another worker's
