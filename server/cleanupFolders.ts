@@ -279,6 +279,8 @@ export interface SlotContext {
    * asked for (tests); a reader answering undefined: could not be read, and the entry is kept.
    */
   places?: () => Promise<readonly ProcPlace[] | undefined>;
+  /** w11174: where every process runs but the asker's own chain, for `runningIn`: a fenced Mac lists only the commands that name the install folder in `procList`, and `places` is cut to those. */
+  allPlaces?: () => Promise<readonly ProcPlace[] | undefined>;
   /** The platform a runner job folder's row is written for (w5929: on Windows it says how the daemon takes it); tests give their own. */
   platform?: NodeJS.Platform;
   /** A runner's newest listener _diag log tail (machine/benchRunners.ts readListenerLog); tests give their own. */
@@ -1154,8 +1156,9 @@ export async function runningIn(p: string, ctx: SlotContext | undefined): Promis
   const say = (pid: number | undefined, cmd: string | undefined, how: string) => `a program runs in it now (${pid === undefined ? '' : `pid ${pid}, `}${how}${cmd ? `: ${cmd.slice(0, 160)}` : ''})`;
   const named = procs.find((x) => mentionsKnown(x.full, p, realP));
   if (named) return say(named.pid, named.cmd, 'its command line names it');
-  if (!ctx.places) return undefined;
-  const places = await ctx.places().catch(() => undefined);
+  const read = ctx.allPlaces ?? ctx.places;
+  if (!read) return undefined;
+  const places = await read().catch(() => undefined);
   if (!places) return "the running programs' folders could not be read to see that none runs in it";
   const inside = (x: string | undefined) => !!x && (within(x, p) || within(x, realP));
   const at = places.find((x) => inside(x.exe) || inside(x.cwd));
@@ -1211,7 +1214,10 @@ export async function finishedRows(dir: string, f: CleanupFacts, o: { now?: numb
     const why = last === 'too-big' ? 'too many entries to judge its last write' : found.unreadable ? `a folder in it cannot be read (${found.path})` : `written ${Math.round((now - last) / 60_000)} min ago (${found.path})`;
     return [...rows, { path: dir, kind: 'session-bulk', verdict: 'keep', why: `its rebuildable bulk (${bulk.take.length} item(s)) waits for ${wait} with no write: ${why}` }];
   }
-  for (const t of bulk.take) rows.push(await unlessRunning({ path: t.path, kind: 'session-bulk', verdict: 'delete', why: `${t.what}, in finished worker ${path.basename(dir).replace(/^ffa-/i, '')}'s folder (its requests closed; the reopen hold keeps the folder, not what a reopen rebuilds) with no write for ${wait}` }, o.slots));
+  // The folder's programs once for all its items: a test run in one part of it may read another (w11174).
+  const runs = await runningIn(dir, o.slots);
+  if (runs) return [...rows, { path: dir, kind: 'session-bulk', verdict: 'keep', why: `its rebuildable bulk (${bulk.take.length} item(s)) stays: ${runs}` }];
+  for (const t of bulk.take) rows.push({ path: t.path, kind: 'session-bulk', verdict: 'delete', why: `${t.what}, in finished worker ${path.basename(dir).replace(/^ffa-/i, '')}'s folder (its requests closed; the reopen hold keeps the folder, not what a reopen rebuilds) with no write for ${wait}` });
   return rows;
 }
 

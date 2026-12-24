@@ -60,7 +60,7 @@ import { driveLabel, inNeverGames, installDrive, onInstallDrive } from '../serve
 import type { BusyJob } from '../shared/types.ts';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { mountsIn, unmountOwnFuse, type Mount } from '../server/deadMounts.ts';
-import { above, treesOf, withoutDaemonNode, type CiMarks, type NodeOrphanMode } from './nodeOrphans.ts';
+import { above, CI_RUNNER_CMD, DAEMON_CMD, treesOf, withoutDaemonNode, type CiMarks, type NodeOrphanMode } from './nodeOrphans.ts';
 import { gamePlayers, isUnityBinary, slotsDir, splitArgs, unityProcesses } from './unitySlots.ts';
 import { inspectProcs, type ProcFacts } from './unityReaper.ts';
 import { askDaemon, orDaemon, procsMailbox, type ProcsAsk, type ProcsWho } from './procsBroker.ts';
@@ -565,6 +565,10 @@ export class LeftoverReaper {
   private readonly forPersonSeen = new Set<string>();
   /** w11174: what was already said of a process judged by machine/nodeOrphans.ts (pid, command line and what was said). */
   private readonly nodeOrphanSaid = new Set<string>();
+  /** w11174: nodePass's own clocks, apart from the look's: when each session was seen stopped, each process's looks and CPU time, and what SIGKILL did not end. */
+  private readonly nodeStopped = new Map<string, number>();
+  private nodeLooks = new Map<string, { n: number; cpuMs?: number; at: number; busyAt?: number }>();
+  private readonly nodeStuck = new Map<string, number>();
   private busy?: Promise<Ended[]>;
   private lastLook = 0;
   private players: PlayerLine[] = [];
@@ -744,19 +748,16 @@ export class LeftoverReaper {
     // its tree spared everything, and the deployed reaper on biscuit ended nothing. The daemon's own tree is spared by
     // the protected-path rule below (its command line names its folder).
     for (const pid of self) spared.add(pid);
-    const orphanMode = d.nodeOrphans?.() ?? 'off';
-    const byNode: number[] = [];
+    const byNode: Proc[] = [];
     for (const p of procs) {
       const c = d.platform === 'win32' ? posix(p.cmd).toLowerCase() : p.cmd;
       if (INIT.test(c) || WORKER_CLI.test(c) || !prot.some((re) => re.test(c))) continue;
-      // w11174: named only by the daemon's node it runs, which workers run too: judged below, by session and ancestry.
-      if (orphanMode !== 'off' && !prot.some((re) => re.test(withoutDaemonNode(c, protKeys)))) byNode.push(p.pid);
-      else spare(p.pid);
+      // w11174: named only by the daemon's node it runs, which workers run too: spared here as well, and judged by nodePass.
+      if (prot.some((re) => re.test(withoutDaemonNode(c, protKeys)))) spare(p.pid);
+      else byNode.push(p);
     }
-    // Started by the daemon itself: its own, whatever it runs. (A live agent host's tree is spared by its command line above.)
-    const daemonPid = d.self()[0];
-    for (const pid of byNode) if (!spared.has(pid) && above(pid, procs, (c) => INIT.test(c)).includes(daemonPid!)) spare(pid);
-    const judged = new Set([...treesOf(byNode, procs)].filter((pid) => !spared.has(pid)));
+    const hard = new Set(spared);
+    for (const p of byNode) spare(p.pid);
     // w5401: on a Mac an Apple program's environment reads empty; the worker shells' records name its session.
     // w9136: verify each record's leader against the full process list (including spared agent hosts) before accepting it.
     const env = await withShellGroups(
@@ -790,11 +791,7 @@ export class LeftoverReaper {
     }
     const leases = d.leases();
     const now = d.now();
-    for (const pid of judged) if (spared.has(pid)) judged.delete(pid);
-    // While they are only logged, nothing else a look works out (busy jobs, players, a person's games) may see them.
-    const logOnly = orphanMode !== 'end' && judged.size > 0;
-    const seenEnv = logOnly ? new Map([...env].filter(([pid]) => !judged.has(pid))) : env;
-    const { jobs, atWork } = await this.jobsOf(procs, seenEnv, self, topBatch, now);
+    const { jobs, atWork } = await this.jobsOf(procs, env, self, topBatch, now);
     this.busyJobs = jobs;
     const personOn = !!d.personPlay?.();
     const cands: Candidate[] = [];
@@ -816,10 +813,7 @@ export class LeftoverReaper {
         // w8946: on a shared root, only processes matching our daemon scope (or untagged legacy ones) are ours.
         const scopeOk = !e.scope || !d.scope || e.scope === d.scope;
         const ours = sameRoot(e.root, d.root, d.platform) && scopeOk && (e.machine ? e.machine.toLowerCase() === d.machineId.toLowerCase() : d.sessionKnown(e.session));
-        if (!ours) {
-          if (byNode.includes(p.pid) && judged.has(p.pid)) this.sayNodeOrphan(p, 'kept', `another daemon's worker ${e.session} started it`);
-          continue;
-        }
+        if (!ours) continue;
         c = { p, kind, session: e.session, sandbox: e.sandbox, via: 'env', slot };
       } else {
         const lease = slot ? leases.find((l) => l.slot === slot && Number(l.pid) === p.pid && String(l.host ?? '').toLowerCase() === d.host.toLowerCase()) : undefined;
@@ -834,10 +828,6 @@ export class LeftoverReaper {
         // as an orphan whether or not a person's game is looked for (w1196: kept while its starter runs).
         else if (kind === 'player' && slot) c = { p, kind, slot, sandbox: leaseSandbox(lease?.sandbox) ?? slotSandbox(slot) };
         if (c?.session && d.sparedSessions?.().has(c.session)) c = undefined;
-      }
-      if (judged.has(p.pid) && (!c?.session || c.via !== 'env' || c.session === d.ownSession?.() || d.sparedSessions?.().has(c.session))) {
-        if (byNode.includes(p.pid)) this.sayNodeOrphan(p, 'kept', `no session of this daemon's workers in its environment, or it cannot be read`);
-        continue;
       }
       if (c) cands.push(c);
     }
@@ -872,7 +862,6 @@ export class LeftoverReaper {
     const ready = d.ready();
     const liveSb = d.liveSandboxes();
     const toEnd = new Map<string, { c: Candidate; why: string }[]>();
-    const nodeOrphans: { c: Candidate; why: string }[] = [];
     // A process ends only once two looks have seen it, so one odd listing never ends anything.
     const players: PlayerLine[] = [];
     let others = 0;
@@ -895,7 +884,7 @@ export class LeftoverReaper {
         if (starter) v = { end: false, why: `it names the temp folder of ${c.session}, but its starter ${starter} still runs` };
         // A wait loop from before its session's current agent host (w3673): it waited for an agent that is gone (a host
         // ended or replaced, the session resumed under the same id), so nothing reads it; a build or a run is no wait loop.
-        const since = !v.end && !judged.has(c.p.pid) && born !== undefined ? d.hostSince?.(c.session) : undefined;
+        const since = !v.end && born !== undefined ? d.hostSince?.(c.session) : undefined;
         if (since !== undefined && born! < since - 5_000 && waitLoop(c.p, procs, d.platform)) v = { end: true, why: `a wait loop started ${clock(born!)}, before its worker's current agent host (${clock(since)}): the agent it waited for is gone (w3673)` };
       } else {
         // A remote run's lease (lab.py acquires a peer's slot over ssh, the player has none of its own here). A local lease
@@ -913,35 +902,18 @@ export class LeftoverReaper {
       if (v.end && c.kind === 'server' && (look.cpuMs === undefined || cpu === undefined || cpu - look.cpuMs >= LEFTOVER.SERVER_IDLE_CPU_MS)) v = { end: false, why: `${v.why}; a shared build server still at work, ended once idle` };
       look.cpuMs = cpu;
       const paused = d.pauseEnds?.();
-      if (paused && !judged.has(c.p.pid)) v = { end: true, why: `${paused} (w2443): ${v.why}` };
+      if (paused) v = { end: true, why: `${paused} (w2443): ${v.why}` };
       else if (!ready && v.end) v = { end: false, why: `${v.why}; waiting for the portal's welcome before ending anything` };
       look.n++;
-      if (logOnly && judged.has(c.p.pid)) {
-        if (v.end && look.n >= LEFTOVER.LOOKS && born !== undefined) nodeOrphans.push({ c, why: v.why });
-        continue;
-      }
       if (c.kind === 'player') players.push({ pid: c.p.pid, ...(c.slot ? { slot: c.slot } : {}), ...(c.session ? { session: c.session } : {}), ...(c.sandbox ? { sandbox: c.sandbox } : {}), ...(age !== undefined ? { ageMin: Math.round(age / MIN) } : {}), owner, ...(v.until !== undefined ? { endsInMin: Math.max(0, Math.ceil((v.until - now) / MIN)) } : {}) });
       else if (owner === 'stopped') others++;
       if (!v.end || look.n < LEFTOVER.LOOKS || born === undefined) continue;
       const stuckAt = this.stuck.get(id);
       if (stuckAt !== undefined && now - stuckAt < LEFTOVER.STUCK_RETRY_MS) continue;
-      if (judged.has(c.p.pid)) {
-        nodeOrphans.push({ c, why: v.why });
-        continue;
-      }
       const group = c.session ?? `orphan:${c.p.pid}`;
       if (!toEnd.has(group)) toEnd.set(group, []);
       toEnd.get(group)!.push({ c, why: v.why });
     }
-    for (const x of await this.nodeOrphansToEnd(nodeOrphans, procs)) {
-      if (orphanMode !== 'end') {
-        this.sayNodeOrphan(x.c.p, 'would end', `left by worker ${x.c.session}${x.c.sandbox ? ` (sandbox ${x.c.sandbox})` : ''}: ${x.why}`);
-        continue;
-      }
-      if (!toEnd.has(x.c.session!)) toEnd.set(x.c.session!, []);
-      toEnd.get(x.c.session!)!.push(x);
-    }
-    for (const id of [...this.nodeOrphanSaid]) if (!procs.some((p) => id.startsWith(`${p.pid}|${p.cmd}|`))) this.nodeOrphanSaid.delete(id);
     for (const id of [...this.looks.keys()]) if (!seen.has(id)) this.looks.delete(id);
     for (const id of [...this.stuck.keys()]) if (!seen.has(id)) this.stuck.delete(id);
     for (const id of [...this.forPersonSeen]) if (!procs.some((p) => `${p.pid}|${p.cmd}` === id)) this.forPersonSeen.delete(id);
@@ -949,47 +921,145 @@ export class LeftoverReaper {
     this.players = players;
     this.others = others;
     if (!personOn) this.personLooks.clear();
-    this.persons = personOn ? await this.personsOf(procs, logOnly ? cands.filter((c) => !judged.has(c.p.pid)) : cands, seenEnv, self, roots, leases) : [];
+    this.persons = personOn ? await this.personsOf(procs, cands, env, self, roots, leases) : [];
     this.lastAt = now;
     const out: Ended[] = [];
     for (const [group, items] of toEnd) out.push(await this.end(group, items, procs));
+    // After everything above, with clocks of its own, so what it judges changes nothing the look itself decides.
+    const mode = d.nodeOrphans?.() ?? 'off';
+    if (mode !== 'off') out.push(...(await this.nodePass(mode, byNode, hard, topBatch).catch((e) => (d.log(`leftovers: node orphans: look failed: ${(e as Error).message}`), []))));
     return out;
   }
 
-  /** w11174: one log line for each process and thing said of it, however many looks see it. */
-  private sayNodeOrphan(p: Proc, what: 'kept' | 'would end', why: string): void {
-    const id = `${p.pid}|${p.cmd}|${what}|${why.replace(/\d+ min ago/, '')}`;
-    if (this.nodeOrphanSaid.has(id)) return;
-    this.nodeOrphanSaid.add(id);
-    const mode = this.d.nodeOrphans?.();
-    this.d.log(`leftovers: daemon's node (FF_NODE_ORPHANS=${mode}): ${what} pid ${p.pid} (parent ${p.ppid}): ${why}. Command line: ${p.cmd.slice(0, 300)} (w11174)`);
-  }
-
   /**
-   * w11174: of the stopped workers' processes spared until now for the daemon's node they run, the ones nothing speaks for:
-   * no CI marker in the environment of the process, what is above it or what is below it, every one of those environments
-   * readable, and, read again just before, the same process, still with a stopped session.
+   * w11174: judge what the look spared only for the daemon's node it runs, and what runs below it (machine/nodeOrphans.ts has
+   * the rule). `hard`: what the look spares for any other reason. Mode log says what mode end would end.
    */
-  private async nodeOrphansToEnd(items: { c: Candidate; why: string }[], procs: Proc[]): Promise<{ c: Candidate; why: string }[]> {
-    if (!items.length) return [];
+  private async nodePass(mode: NodeOrphanMode, byNode: Proc[], hard: Set<number>, topBatch: Set<number>): Promise<Ended[]> {
     const d = this.d;
+    const procs = await d.procs();
+    const now = d.now();
+    const byPid = new Map(procs.map((p) => [p.pid, p]));
     const isInit = (c: string) => INIT.test(c);
-    const wide = new Set(items.flatMap(({ c }) => [c.p.pid, ...above(c.p.pid, procs, isInit)]));
-    const facts = new Map((await d.inspect([...wide]).catch(() => [] as ProcFacts[])).map((f) => [f.pid, f]));
-    const kin = new Map(items.map(({ c }) => [c.p.pid, new Set([...above(c.p.pid, procs, isInit, facts), ...treesOf([c.p.pid], procs)])]));
+    const daemonPid = d.self()[0]!;
+    const say = (p: Proc, tag: string, why: string) => this.sayNodeOrphan(mode, p, tag, why);
+    const roots = new Set(byNode.filter((p) => byPid.get(p.pid)?.cmd === p.cmd).map((p) => p.pid));
+    const judged = [...treesOf(roots, procs)].filter((pid) => byPid.has(pid) && !hard.has(pid) && !above(pid, procs, isInit).includes(daemonPid));
+    const env = judged.length ? await d.envOf(judged) : new Map<number, ProcEnv>();
+    // Stricter than the look's own test: a process that does not say which root and daemon scope it is of is not ours.
+    const foreign = (e: ProcEnv): string | undefined => {
+      if (!e.session) return 'no worker session';
+      if (e.session === d.ownSession?.()) return `the daemon's own session ${e.session}`;
+      if (d.sparedSessions?.().has(e.session)) return `session ${e.session}, which is spared`;
+      const ours = (!d.root || !!e.root) && sameRoot(e.root, d.root, d.platform) && (!d.scope || e.scope === d.scope) && (e.machine ? e.machine.toLowerCase() === d.machineId.toLowerCase() : d.sessionKnown(e.session));
+      return ours ? undefined : `session ${e.session} of another daemon`;
+    };
+    const stopped: Candidate[] = [];
+    const sessions = new Set<string>();
+    for (const pid of judged) {
+      const p = byPid.get(pid)!;
+      const e = env.get(pid);
+      const not = e ? foreign(e) : 'no worker session, or it cannot be read';
+      if (not || !e?.session) {
+        // What runs below a judged process is only said when it is a candidate itself.
+        if (roots.has(pid)) say(p, 'foreign', `its environment names ${not}`);
+        continue;
+      }
+      sessions.add(e.session);
+      if (d.sessionLive(e.session)) continue;
+      const kind = kindOf(p, d.platform, topBatch);
+      if (kind === 'server' || kind === 'editor' || kind === 'unity-worker') continue;
+      stopped.push({ p, kind, session: e.session, sandbox: e.sandbox, via: 'env' });
+    }
+    for (const s of sessions) {
+      if (d.sessionLive(s)) this.nodeStopped.delete(s);
+      else if (!this.nodeStopped.has(s)) this.nodeStopped.set(s, now);
+    }
+    for (const s of [...this.nodeStopped.keys()]) if (!sessions.has(s)) this.nodeStopped.delete(s);
+
+    // What is above and below each one: any of it can keep it.
+    const wide = new Set(stopped.flatMap((c) => [...above(c.p.pid, procs, isInit), ...treesOf([c.p.pid], procs)]));
+    const facts = new Map((wide.size ? await d.inspect([...wide]) : []).map((f) => [f.pid, f]));
+    const looks = new Map<string, { n: number; cpuMs?: number; at: number; busyAt?: number }>();
+    for (const pid of wide) {
+      const id = `${pid}|${byPid.get(pid)?.cmd}`;
+      const was = this.nodeLooks.get(id);
+      const cpuMs = facts.get(pid)?.cpuMs;
+      const read = was?.cpuMs !== undefined && cpuMs !== undefined && now > was.at;
+      const busy = read && ((cpuMs - was.cpuMs!) * MIN) / (now - was.at) >= LEFTOVER.BUSY_CPU_MS;
+      looks.set(id, { n: (was?.n ?? 0) + 1, cpuMs, at: now, busyAt: busy ? now : was?.busyAt });
+    }
+    this.nodeLooks = looks;
+    const lookOf = (pid: number) => looks.get(`${pid}|${byPid.get(pid)?.cmd}`);
+    const gone = (id: string) => !procs.some((p) => id.startsWith(`${p.pid}|${p.cmd}`));
+    for (const id of [...this.nodeOrphanSaid]) if (gone(id)) this.nodeOrphanSaid.delete(id);
+    for (const id of [...this.nodeStuck.keys()]) if (gone(id)) this.nodeStuck.delete(id);
+
+    const due: { c: Candidate; why: string }[] = [];
+    for (const c of stopped) {
+      const s = c.session!;
+      const v = sessionVerdict({ live: false, resumable: d.resumable(s), moved: d.movedRequests?.(s), wakeAt: d.wakeAt(s), holdsTicket: d.holdsTicket?.(s), stoppedSince: this.nodeStopped.get(s) ?? now, now });
+      if (!v.end || !d.ready() || (lookOf(c.p.pid)?.n ?? 0) < LEFTOVER.LOOKS || facts.get(c.p.pid)?.startedAt === undefined) continue;
+      const stuckAt = this.nodeStuck.get(`${c.p.pid}|${c.p.cmd}`);
+      if (stuckAt === undefined || now - stuckAt >= LEFTOVER.STUCK_RETRY_MS) due.push({ c, why: v.why });
+    }
+    if (!due.length) return [];
+
+    const ups = new Map(due.map(({ c }) => [c.p.pid, above(c.p.pid, procs, isInit, facts)]));
+    const kin = new Map(due.map(({ c }) => [c.p.pid, new Set([...ups.get(c.p.pid)!, ...treesOf([c.p.pid], procs)])]));
     const all = [...new Set([...kin.values()].flatMap((k) => [...k]))];
     const none: CiMarks = { ci: new Set(), unread: new Set(all) };
     const marks = d.ciMarks ? await d.ciMarks(all).catch(() => none) : none;
-    const again = new Map((await d.procs().catch(() => [] as Proc[])).map((p) => [p.pid, p]));
-    return items.filter(({ c }) => {
-      const k = [...kin.get(c.p.pid)!];
-      const ci = k.find((pid) => marks.ci.has(pid));
-      const unread = k.find((pid) => marks.unread.has(pid));
-      if (ci !== undefined) this.sayNodeOrphan(c.p, 'kept', `pid ${ci}, itself or above or below it, is a CI runner's or job's`);
-      else if (unread !== undefined) this.sayNodeOrphan(c.p, 'kept', `the environment of pid ${unread}, itself or above or below it, cannot be read`);
-      const now = again.get(c.p.pid);
-      return ci === undefined && unread === undefined && now?.cmd === c.p.cmd && now.ppid === c.p.ppid && !d.sessionLive(c.session!);
-    });
+    const kinEnv = await d.envOf(all);
+    /** Why process `pid` keeps what is above or below it: a tag for the log's once-only rule, and the words. */
+    const keeps = (pid: number, isAbove: boolean): [string, string] | undefined => {
+      const cmd = posix(byPid.get(pid)?.cmd ?? '');
+      const e = kinEnv.get(pid);
+      if (hard.has(pid)) return ['spared', 'is spared by the look itself'];
+      if (marks.ci.has(pid) || CI_RUNNER_CMD.test(cmd)) return ['ci', `is a CI runner's or job's`];
+      if (DAEMON_CMD.test(cmd)) return ['daemon', 'is a daemon or an agent host'];
+      if (marks.unread.has(pid)) return ['unread', 'has an environment that cannot be read'];
+      if (e?.person) return ['person', 'was started for a person'];
+      if (e?.run && d.timedRunLive?.(e.run)) return ['run', `serves the live timed run ${e.run}`];
+      if (e?.session) {
+        const not = foreign(e);
+        if (not) return ['foreign', `is of ${not}`];
+        if (d.sessionLive(e.session)) return ['live', `is of the running worker ${e.session}`];
+      } else if (isAbove) return ['parent', 'started it and is of no worker'];
+      const l = lookOf(pid);
+      if (!l || l.cpuMs === undefined || l.n < LEFTOVER.LOOKS) return ['new', 'was not yet measured'];
+      if (l.busyAt !== undefined && now - l.busyAt < LEFTOVER.BUSY_HOLD_MS) return ['busy', 'is still at work'];
+      return undefined;
+    };
+    const toEnd = new Map<string, { c: Candidate; why: string }[]>();
+    for (const x of due) {
+      const { p, session, sandbox } = x.c;
+      let kept: [string, string] | undefined;
+      let by = 0;
+      for (const pid of kin.get(p.pid)!) if ((kept = keeps(pid, ups.get(p.pid)!.includes(pid)))) { by = pid; break; }
+      if (kept) say(p, kept[0], `${by === p.pid ? 'it' : `pid ${by} (${ups.get(p.pid)!.includes(by) ? 'above' : 'below'} it)`} ${kept[1]}`);
+      else if (mode !== 'end') say(p, 'end', `left by worker ${session}${sandbox ? ` (sandbox ${sandbox})` : ''}: ${x.why}`);
+      else toEnd.set(session!, [...(toEnd.get(session!) ?? []), x]);
+    }
+    const out: Ended[] = [];
+    for (const [session, items] of toEnd) {
+      // The listing again just before: a pid may have gone to another program, and a worker may have come back.
+      const fresh = await d.procs();
+      const still = items.filter(({ c }) => fresh.some((p) => p.pid === c.p.pid && p.cmd === c.p.cmd && p.ppid === c.p.ppid));
+      if (!still.length || d.sessionLive(session)) continue;
+      const e = await this.end(session, still, fresh);
+      for (const pid of e.stuck ?? []) this.nodeStuck.set(`${pid}|${byPid.get(pid)?.cmd}`, d.now());
+      out.push(e);
+    }
+    return out;
+  }
+
+  /** Once per process and reason (`tag`; "end": it would end), however often a look finds it. */
+  private sayNodeOrphan(mode: NodeOrphanMode, p: Proc, tag: string, why: string): void {
+    const id = `${p.pid}|${p.cmd}|${tag}`;
+    if (this.nodeOrphanSaid.has(id)) return;
+    this.nodeOrphanSaid.add(id);
+    this.d.log(`leftovers: daemon's node (FF_NODE_ORPHANS=${mode}): ${tag === 'end' ? 'would end' : 'kept'} pid ${p.pid} (parent ${p.ppid}): ${why}. Command line: ${p.cmd.slice(0, 300)} (w11174)`);
   }
 
   /** End one session's leftovers (or one orphan): SIGTERM, then SIGKILL what still runs; log and tell the portal. */
@@ -1200,10 +1270,10 @@ export async function readEnvs(platform: UnityPlatform, pids: number[], opts: { 
   }
   const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', winEnvScript(pids, !!opts.ci, !!opts.unread)], { timeoutMs: 120_000 });
   if (r.code !== 0) throw new Error(`reading process environments failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`);
-  for (const x of parsePsJson<{ pid: number; session?: string; sandbox?: string; machine?: string; root?: string; person?: string; run?: string; mcp?: string; ci?: boolean; unread?: boolean }>(r.stdout, 'the Windows process environments')) {
+  for (const x of parsePsJson<{ pid: number; session?: string; sandbox?: string; machine?: string; root?: string; scope?: string; person?: string; run?: string; mcp?: string; ci?: boolean; unread?: boolean }>(r.stdout, 'the Windows process environments')) {
     if (x.unread) opts.unread?.add(Number(x.pid));
     else if (opts.ci && x.ci) out.set(Number(x.pid), { ...(x.session ? { session: x.session } : {}), ...(x.root ? { root: x.root } : {}), ci: true });
-    else if (x.session || x.person) out.set(Number(x.pid), { ...(x.session ? { session: x.session } : {}), ...(x.sandbox ? { sandbox: x.sandbox } : {}), ...(x.machine ? { machine: x.machine } : {}), ...(x.root ? { root: x.root } : {}), ...(x.person ? { person: x.person } : {}), ...(x.run ? { run: x.run } : {}), ...(x.mcp ? { mcp: x.mcp } : {}) });
+    else if (x.session || x.person) out.set(Number(x.pid), { ...(x.session ? { session: x.session } : {}), ...(x.sandbox ? { sandbox: x.sandbox } : {}), ...(x.machine ? { machine: x.machine } : {}), ...(x.root ? { root: x.root } : {}), ...(x.scope ? { scope: x.scope } : {}), ...(x.person ? { person: x.person } : {}), ...(x.run ? { run: x.run } : {}), ...(x.mcp ? { mcp: x.mcp } : {}) });
   }
   return out;
 }
@@ -1620,8 +1690,11 @@ export async function slotContext(o: { procs?: () => Promise<Proc[]>; places?: (
   // w9081: where the processes work, read once when a sandbox's Library entry asks (projectHolder), the caller's own left out.
   let placesRead: Promise<ProcPlace[] | undefined> | undefined;
   const pids = procList && new Set(procList.map((p) => p.pid));
-  const places = () => (placesRead ??= (o.places ?? procPlaces)().then((p) => (p && pids ? p.filter((x) => pids.has(x.pid)) : p)));
-  return { host: os.hostname().toLowerCase(), alive: isAlive, procs, ...(procList ? { procList, places } : {}), ...(self ? { self } : {}), ...(all ? { hosts: hostSessionsIn(all.map((p) => p.cmd)) } : {}) };
+  const readPlaces = () => (placesRead ??= (o.places ?? procPlaces)());
+  const places = () => readPlaces().then((p) => (p && pids ? p.filter((x) => pids.has(x.pid)) : p));
+  const own = new Set([o.self ?? process.pid, ...(o.self === undefined ? [process.ppid] : []), ...(o.callers ?? callerPids(process.env.FF_LEFTOVERS_CALLERS)), ...(all ?? []).filter((p) => !pids?.has(p.pid)).map((p) => p.pid)]);
+  const allPlaces = () => readPlaces().then((p) => p?.filter((x) => !own.has(x.pid)));
+  return { host: os.hostname().toLowerCase(), alive: isAlive, procs, ...(procList ? { procList, places, allPlaces } : {}), ...(self ? { self } : {}), ...(all ? { hosts: hostSessionsIn(all.map((p) => p.cmd)) } : {}) };
 }
 
 /** An agent's host command line, with its session (hostSessionsIn, censusLine). */

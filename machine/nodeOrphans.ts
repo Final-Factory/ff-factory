@@ -8,10 +8,13 @@
  *
  * The rule, the same on Windows, macOS and Linux: the node binary says nothing about whose a process is. What else the
  * command line names (the daemon's code, an agent host, claude) still spares it and its tree. A process spared for the
- * binary alone is judged by its session and its ancestry, and is kept unless every one of these is known:
- *  - its own environment names a session of this daemon's workers, and that session is stopped (sessionVerdict's graces);
- *  - neither the daemon nor a spared process (an agent host) is above it;
- *  - neither it, nor what is above or below it, is a CI runner's, and all of their environments could be read.
+ * binary alone is judged by its session and its ancestry, in a pass of its own after the sweep (leftovers.ts nodePass), and
+ * is kept unless every one of these is known:
+ *  - its own environment names a session of this daemon's workers (same install root, machine and daemon scope), and that
+ *    session is stopped (sessionVerdict's graces);
+ *  - the daemon is not above it, and what is above it is of stopped workers of this daemon too;
+ *  - nothing above or below it is spared by the sweep, a CI runner's, a daemon or agent host, a person's, a live worker's or
+ *    timed run's, at work, or unreadable.
  */
 import fs from 'node:fs';
 import { run } from '../server/proc.ts';
@@ -43,6 +46,11 @@ export function withoutDaemonNode(cmd: string, keys: string[]): string {
   }
   return out;
 }
+
+/** A CI runner by its command line (forward slashes): GitHub's own programs and services, and the folders runners live in. */
+export const CI_RUNNER_CMD = /Runner\.(Listener|Worker|Service)|RunnerService\.js|run-helper|runsvc|actions-runner|ffu-runners/i;
+/** A daemon or an agent host, whichever folder it runs from (another daemon on this computer, a worker's test copy). */
+export const DAEMON_CMD = /\/machine\/(daemon|agentHost)\.ts(?=$|[\s"'])/i;
 
 /** The pids of `roots` and everything below them. */
 export function treesOf(roots: Iterable<number>, procs: Proc[]): Set<number> {
@@ -84,15 +92,17 @@ export interface CiMarks {
 
 const CI = /^(GITHUB_ACTIONS|RUNNER_TRACKING_ID)=./;
 
-/** `ps -x -E -ww -o pid=,command=` as CI marks; a wanted pid with no line, or a line with no environment, is unread. */
+/** `ps -x -E -ww -o pid=,command=` as CI marks; a line with no environment is unread; a pid with no line, or a
+ * defunct one, is gone and neither. An environment is read when it shows both HOME and PATH: a command line may hold one. */
 export function macCiMarks(stdout: string, pids: number[]): CiMarks {
   const ci = new Set<number>();
-  const unread = new Set(pids);
+  const unread = new Set<number>();
+  const want = new Set(pids);
   for (const line of stdout.split('\n')) {
     const pid = Number(/^\s*(\d+)\s/.exec(line)?.[1]);
-    if (!unread.has(pid)) continue;
+    if (!want.has(pid) || /<defunct>|^\s*\d+\s+\([^)]*\)\s*$/.test(line)) continue;
     if (/\s(GITHUB_ACTIONS|RUNNER_TRACKING_ID)=\S/.test(line)) ci.add(pid);
-    if (/\s(HOME|PATH)=/.test(line)) unread.delete(pid);
+    if (!/\sHOME=/.test(line) || !/\sPATH=/.test(line)) unread.add(pid);
   }
   return { ci, unread };
 }
@@ -113,10 +123,13 @@ export async function readCiMarks(platform: UnityPlatform, pids: number[], winEn
   for (const pid of pids) {
     try {
       const vars = fs.readFileSync(`/proc/${pid}/environ`, 'latin1').split('\0').filter(Boolean);
-      if (!vars.length) unread.add(pid);
+      if (!vars.length) {
+        if (!/^State:\s*[ZX]/m.test(fs.readFileSync(`/proc/${pid}/status`, 'latin1'))) unread.add(pid);
+      }
       else if (vars.some((v) => CI.test(v))) ci.add(pid);
-    } catch {
-      unread.add(pid);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ESRCH') unread.add(pid);
     }
   }
   return { ci, unread };

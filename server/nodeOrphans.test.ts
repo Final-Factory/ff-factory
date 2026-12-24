@@ -5,10 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { LeftoverReaper, slotProcList, type LeftoverDeps, type ProcEnv } from '../machine/leftovers.ts';
+import { LeftoverReaper, localReaders, readEnvs, realInspect, slotContext, slotProcList, type LeftoverDeps, type ProcEnv } from '../machine/leftovers.ts';
 import { above, macCiMarks, nodeOrphanMode, readCiMarks, withoutDaemonNode, type NodeOrphanMode } from '../machine/nodeOrphans.ts';
 import type { Proc, UnityPlatform } from '../machine/unity.ts';
-import { runningIn, type SlotContext } from './cleanupFolders.ts';
+import { finishedRows, runningIn, type CleanupFacts, type SlotContext } from './cleanupFolders.ts';
 
 const MIN = 60_000;
 interface P extends Proc {
@@ -17,6 +17,8 @@ interface P extends Proc {
   /** Its environment cannot be read. */
   unread?: boolean;
   born?: number;
+  /** CPU ms it uses each minute. */
+  busy?: number;
 }
 interface Layout {
   platform: UnityPlatform;
@@ -41,14 +43,14 @@ const orphans = (l: Layout, session = '8d8cbd98'): P[] => {
 };
 const daemon = (l: Layout): P => ({ pid: 100, ppid: l.init.pid, cmd: `${l.node} ${at(l, 'daemon', 'app', 'machine', 'daemon.ts')} ${at(l, 'daemon', 'daemon.json')}`, name: 'node.exe' });
 
-function machine(l: Layout, extra: P[], o: { mode?: NodeOrphanMode; live?: string[]; resumable?: string[]; own?: string; ready?: boolean; pause?: string; ciFails?: boolean } = {}) {
+function machine(l: Layout, extra: P[], o: { mode?: NodeOrphanMode; live?: string[]; resumable?: string[]; own?: string; ready?: boolean; pause?: string; ciFails?: boolean; scope?: string; root?: string; timedRun?: string } = {}) {
   const st = { procs: [l.init, daemon(l), ...extra], now: 1_000 * 60 * MIN, live: new Set(o.live ?? []), signals: [] as string[], logs: [] as string[], events: [] as string[] };
   const deps: LeftoverDeps = {
     platform: l.platform,
     machineId: 'biscuit',
     procs: async () => st.procs.map(({ pid, ppid, cmd, name }) => ({ pid, ppid, cmd, ...(name ? { name } : {}) })),
     envOf: async (pids) => new Map(st.procs.filter((p) => pids.includes(p.pid) && p.env && !p.unread).map((p) => [p.pid, p.env!])),
-    inspect: async (pids) => st.procs.filter((p) => pids.includes(p.pid)).map((p) => ({ pid: p.pid, startedAt: p.born ?? 1, cpuMs: 0 })),
+    inspect: async (pids) => st.procs.filter((p) => pids.includes(p.pid)).map((p) => ({ pid: p.pid, startedAt: p.born ?? 1, cpuMs: ((p.busy ?? 0) * st.now) / MIN })),
     sessionLive: (id) => st.live.has(id),
     sessionKnown: () => true,
     resumable: (id) => (o.resumable ?? []).includes(id),
@@ -80,6 +82,9 @@ function machine(l: Layout, extra: P[], o: { mode?: NodeOrphanMode; live?: strin
       return { ci: new Set(of.filter((p) => p.ci).map((p) => p.pid)), unread: new Set(of.filter((p) => p.unread).map((p) => p.pid)) };
     },
     ownSession: () => o.own,
+    ...(o.scope ? { scope: o.scope } : {}),
+    ...(o.root ? { root: o.root } : {}),
+    timedRunLive: (id) => id === o.timedRun,
   };
   const reaper = new LeftoverReaper(deps);
   return {
@@ -111,7 +116,7 @@ for (const l of [LINUX, MAC, WIN]) {
     assert.deepEqual(m.st.events, []);
     const said = m.st.logs.filter((x) => x.includes('would end'));
     assert.equal(said.length, 2, m.st.logs.join('\n'));
-    assert.match(said[0]!, /FF_NODE_ORPHANS=log\): would end pid 3745131 .*left by worker 8d8cbd98 \(sandbox agent6\).*hang\.test\.ts/);
+    assert.match(said.find((x) => x.includes('pid 3745131 '))!, /FF_NODE_ORPHANS=log\): would end pid 3745131 .*left by worker 8d8cbd98 \(sandbox agent6\).*hang\.test\.ts/);
     const r = m.reaper.report();
     assert.deepEqual([r.players, r.others, r.persons, r.busyJobs], [[], 0, [], []], 'a log-only look reports nothing new');
     for (const mode of ['off', undefined] as const) {
@@ -122,7 +127,7 @@ for (const l of [LINUX, MAC, WIN]) {
   });
 
   test(`w11174 ${l.platform}: a live worker's node test run, the daemon, an agent host and a CI runner's node are all spared`, async () => {
-    const top = l.init.pid;
+    const top = l.platform === 'win32' ? 777_777 : l.init.pid;
     const m = machine(
       l,
       [
@@ -145,11 +150,11 @@ for (const l of [LINUX, MAC, WIN]) {
     );
     await m.looks(30);
     assert.deepEqual(m.st.signals, []);
-    assert.match(m.st.logs.join('\n'), /kept pid 230 .*pid 231, itself or above or below it, is a CI runner's/);
+    assert.match(m.st.logs.join('\n'), /kept pid 230 .*pid 231 \(below it\) is a CI runner's/);
   });
 
   test(`w11174 ${l.platform}: what cannot be read or attributed is kept, and said once`, async () => {
-    const top = l.init.pid;
+    const top = l.platform === 'win32' ? 777_777 : l.init.pid;
     const m = machine(
       l,
       [
@@ -199,21 +204,141 @@ test('w11174: a parent born after its child is a reused pid, not above it', () =
   assert.deepEqual(above(10, procs, () => false, new Map([[10, { pid: 10, startedAt: 5_000 }], [20, { pid: 20, startedAt: 90_000 }]])), []);
 });
 
-test('w11174: a Mac\'s ps lines as CI marks; no line or no environment is unread', () => {
-  const r = macCiMarks('  10 node a HOME=/Users/u GITHUB_ACTIONS=true\n  11 node b PATH=/bin\n  12 node c\n', [10, 11, 12, 13]);
-  assert.deepEqual([[...r.ci], [...r.unread]], [[10], [12, 13]]);
+test('w11174: a Mac\'s ps lines as CI marks; no environment is unread, a gone or defunct one is neither', () => {
+  const r = macCiMarks('  10 node a HOME=/Users/u PATH=/bin GITHUB_ACTIONS=true\n  11 node b PATH=/bin\n  12 node c\n  14 (node)\n  15 <defunct>\n', [10, 11, 12, 13, 14, 15]);
+  assert.deepEqual([[...r.ci], [...r.unread]], [[10], [11, 12]]);
 });
 
-test('w11174: a real process\'s CI marker is read, and a gone one is unread', { skip: process.platform !== 'linux' }, async () => {
+test('w11174: a real process\'s CI marker is read, and a gone one is neither', { skip: process.platform !== 'linux' }, async () => {
   const start = (e: NodeJS.ProcessEnv) => spawn(process.execPath, ['-e', 'console.log(1); setTimeout(() => 0, 20000)'], { env: { PATH: process.env.PATH, ...e }, stdio: ['ignore', 'pipe', 'ignore'] });
   const kids = [start({ RUNNER_TRACKING_ID: 'github_1' }), start({})];
   try {
     await Promise.all(kids.map((k) => new Promise((r) => k.stdout!.once('data', r))));
     const [ci, plain] = kids.map((k) => k.pid!);
     const r = await readCiMarks('linux', [ci!, plain!, 2 ** 22 + 5], async () => new Map());
-    assert.deepEqual([[...r.ci], [...r.unread]], [[ci], [2 ** 22 + 5]]);
+    assert.deepEqual([[...r.ci], [...r.unread]], [[ci], []]);
   } finally {
     for (const k of kids) k.kill();
+  }
+});
+
+/** A finished worker's lone test run, and what else is on the machine: it must be kept in mode end. */
+const lone = (l: Layout, o: Partial<P> = {}): P => ({ pid: 500, ppid: l.init.pid, cmd: `${l.node} --test q.test.ts`, name: 'node.exe', env: env('gone1'), ...o });
+const NODE = LINUX.node;
+const keptCases: [string, P[], Parameters<typeof machine>[2]?][] = [
+  ['a live worker above it', [{ pid: 400, ppid: 9212, cmd: 'bash run.sh', env: env('live1') }, lone(LINUX, { ppid: 400 })]],
+  ['a live worker below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'python3 x', env: env('live1') }]],
+  ['a living parent of no worker', [{ pid: 400, ppid: 9212, cmd: 'tmux' }, lone(LINUX, { ppid: 400 })]],
+  ['a daemon started below it with a worker of its own', [lone(LINUX), { pid: 501, ppid: 500, cmd: `node /tmp/clone/machine/daemon.ts /tmp/x.json`, env: env('gone1') }]],
+  ['an idle CI runner below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: '/home/u/r1/bin/Runner.Listener run', env: env('gone1') }]],
+  ['an idle CI runner by its folder', [lone(LINUX), { pid: 501, ppid: 500, cmd: '/home/u/ffw/ffu-runners/r1/run.sh', env: env('gone1') }]],
+  ['a program for a person below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'app', env: { ...env('gone1'), person: 'gone1' } }]],
+  ['a live timed run below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'python3 bench', env: { ...env('gone1'), run: 'tr_1' } }], { timedRun: 'tr_1' }],
+  ['a program that names the main clone below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'git -C /home/u/ffw/repo log', env: env('gone1') }]],
+  ['another scope', [lone(LINUX, { env: { ...env('gone1'), root: '/home/u/ffw', scope: 'ffu' } })], { scope: 'hub', root: '/home/u/ffw' }],
+  ['no scope in its environment', [lone(LINUX, { env: { ...env('gone1'), root: '/home/u/ffw' } })], { scope: 'hub', root: '/home/u/ffw' }],
+  ['no root in its environment', [lone(LINUX, { env: { ...env('gone1'), scope: 'hub' } })], { scope: 'hub', root: '/home/u/ffw' }],
+  ['its own work', [lone(LINUX, { busy: 5_000 })]],
+  ['work below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'cc1', busy: 5_000 }]],
+];
+test('w11174: kept in mode end by any one of its kin, its scope or its work', async () => {
+  for (const [what, procs, o] of keptCases) {
+    const m = machine(LINUX, procs, { mode: 'end', live: ['live1'], ...o });
+    await m.looks(40);
+    assert.deepEqual(m.st.signals.filter((x) => x.endsWith(' 500')), [], what);
+    assert.equal(m.st.logs.filter((x) => x.includes('kept pid 500 ')).length, 1, `${what}\n${m.st.logs.join('\n')}`);
+  }
+  // The same process with nothing to keep it, its scope and root said, and a helper of no session below it, is ended.
+  const m = machine(LINUX, [lone(LINUX, { env: { ...env('gone1'), root: '/home/u/ffw', scope: 'hub' } }), { pid: 501, ppid: 500, cmd: 'helper' }], { mode: 'end', scope: 'hub', root: '/home/u/ffw' });
+  await m.looks(6);
+  assert.deepEqual(m.st.signals, ['SIGTERM 500']);
+});
+
+test('w11174: a worker that comes back starts its clock again, and a pid that went to another program is not ended', async () => {
+  const m = machine(LINUX, orphans(LINUX), { mode: 'end' });
+  await m.looks(2);
+  m.st.live.add('8d8cbd98');
+  await m.looks(3);
+  m.st.live.delete('8d8cbd98');
+  await m.looks(2);
+  assert.deepEqual(m.st.signals, []);
+  for (const p of m.st.procs) if (p.pid === 3745231) p.cmd = `${NODE} other.ts`;
+  await m.looks(1);
+  assert.ok(!(m.st.signals as string[]).includes('SIGTERM 3745231'), 'a new command line starts its looks again');
+});
+
+test('w11174: the look itself decides the same in every mode', async () => {
+  // A small seeded generator: the same tables each run.
+  let seed = 11174;
+  const rnd = (n: number) => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 12) % n;
+  let ended = 0;
+  let judged = 0;
+  for (let i = 0; i < 300; i++) {
+    const l = [LINUX, MAC, WIN][i % 3]!;
+    const table: P[] = [];
+    for (let k = 0; k < 9; k++) {
+      const s = ['gone1', 'gone2', 'live1'][rnd(3)]!;
+      const cmd = [`${l.node} --test t${k}.ts`, `node t${k}.ts`, `python3 t${k}.py`, `bash -c "until false; do sleep 5; done"`, `${l.node} ${at(l, 'daemon', 'app', 'machine', 'agentHost.ts')} h${k}`][rnd(5)]!;
+      table.push({ pid: 600 + k, ppid: k && rnd(2) ? 600 + rnd(k) : l.init.pid, cmd, name: 'node.exe', ...(rnd(5) ? { env: env(s) } : {}), busy: rnd(4) ? 0 : 5_000 });
+    }
+    const play = async (mode: NodeOrphanMode | undefined) => {
+      const m = machine(l, table.map((p) => ({ ...p })), { mode, live: ['live1'], resumable: ['gone2'] });
+      const reports: unknown[] = [];
+      for (let n = 0; n < 16; n++) {
+        await m.looks(1);
+        reports.push(m.reaper.report());
+      }
+      judged += m.st.logs.filter((x) => x.includes('would end')).length;
+      return { signals: m.st.signals, events: m.st.events, reports, logs: m.st.logs.filter((x) => !x.includes('FF_NODE_ORPHANS')) };
+    };
+    const base = await play(undefined);
+    ended += base.signals.length;
+    assert.deepEqual(await play('log'), base, `table ${i}`);
+  }
+  assert.ok(ended > 100 && judged > 50, `the tables exercise both: ${ended} signals, ${judged} would end`);
+});
+
+test('w11174: real processes: a planted orphan and its child are ended, one with a CI marker and one of a live worker stay', { skip: process.platform === 'win32' }, async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'w11174-real-')));
+  const node = path.join(root, 'daemon', 'node-v24.0.0', 'bin', 'node');
+  fs.mkdirSync(path.dirname(node), { recursive: true });
+  fs.symlinkSync(process.execPath, node);
+  const plant = (session: string, e: NodeJS.ProcessEnv = {}) =>
+    spawn(node, ['-e', "const c = require('child_process').spawn(process.argv0, ['-e', 'setTimeout(() => 0, 60000)'], { stdio: 'ignore' }); console.log(c.pid); setTimeout(() => 0, 60000)"], {
+      argv0: node,
+      env: { HOME: root, PATH: process.env.PATH, FF_SESSION_ID: session, FF_MACHINE_ID: 'biscuit', FF_WORKER_ROOT: root, FF_DAEMON_SCOPE: 'hub', ...e },
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  const kids = [plant('gone1'), plant('gone1', { GITHUB_ACTIONS: 'true' }), plant('live1')];
+  const all: number[] = [];
+  try {
+    for (const k of kids) all.push(k.pid!, Number(String(await new Promise((r) => k.stdout!.once('data', r)))));
+    const m = machine({ ...LINUX, platform: process.platform as UnityPlatform, root }, [], { mode: 'end', live: ['live1'], scope: 'hub', root });
+    const pf = process.platform as UnityPlatform;
+    const list = async () => (await localReaders(pf).procs()).filter((p) => all.includes(p.pid) && !/<defunct>/.test(p.cmd));
+    const ended: string[] = [];
+    Object.assign((m.reaper as unknown as { d: LeftoverDeps }).d, {
+      procs: list,
+      envOf: (pids: number[]) => readEnvs(pf, pids),
+      inspect: (pids: number[]) => realInspect(pf)(pids),
+      ciMarks: (pids: number[]) => readCiMarks(pf, pids, async () => new Map()),
+      kill: (pid: number, sig: NodeJS.Signals) => {
+        ended.push(`${sig} ${pid}`);
+        process.kill(pid, sig);
+      },
+      sleep: () => new Promise((r) => setTimeout(r, 300)),
+    } satisfies Partial<LeftoverDeps>);
+    await m.looks(6);
+    assert.deepEqual(ended, [`SIGTERM ${all[1]}`, `SIGTERM ${all[0]}`], m.st.logs.join('\n'));
+  } finally {
+    for (const pid of all) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // ended already
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -237,8 +362,32 @@ test('w11174: a folder a program runs in is kept, with the pid and the program',
   }
 });
 
+test('w11174: a program whose command names nothing is still found by its working folder, the asker\'s own chain never', async () => {
+  const read = async () => [{ pid: 20, cwd: '/x/agent6' }, { pid: 30, cwd: '/x/agent6/sub' }];
+  const ctx = (places: typeof read) => slotContext({ procs: async () => [{ pid: 12, ppid: 20, cmd: 'node leftovers.ts' }], places, self: 12, callers: [20] });
+  assert.match((await runningIn('/x/agent6', await ctx(read)))!, /pid 30, working folder/);
+  assert.equal(await runningIn('/x/agent6', await ctx(async () => [{ pid: 20, cwd: '/x/agent6' }])), undefined);
+});
+
 test('w11174: a check\'s own pipeline is not a program in the folder', () => {
   const sh = 'bash -c ff-leftovers check /x/agent6 | head';
   const procs = [{ pid: 10, ppid: 1, cmd: sh }, { pid: 14, ppid: 11, cmd: sh }, { pid: 11, ppid: 10, cmd: sh }, { pid: 12, ppid: 10, cmd: 'node leftovers.ts check /x/agent6' }, { pid: 13, ppid: 10, cmd: 'node /x/agent6/a.ts' }];
   assert.deepEqual(slotProcList(procs, 12).map((p) => p.pid), [13]);
+});
+
+test('w11174: a finished worker\'s bulk is kept whole while a program runs anywhere in its folder', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffa-gone1'));
+  try {
+    for (const d of ['a', 'b']) {
+      fs.mkdirSync(path.join(dir, d, 'node_modules', 'x'), { recursive: true });
+      fs.writeFileSync(path.join(dir, d, 'package.json'), '{}');
+    }
+    const rows = (cmd: string) => finishedRows(dir, { low: false } as CleanupFacts, { now: Date.now() + 48 * 60 * MIN, slots: { host: 'h', alive: () => true, procs: [cmd], procList: [{ pid: 7, ppid: 1, cmd }] } });
+    assert.deepEqual((await rows('node elsewhere')).map((r) => r.verdict), ['delete', 'delete']);
+    const kept = await rows(`node ${path.join(dir, 'a', 'x.ts')}`);
+    assert.deepEqual(kept.map((r) => [r.path, r.verdict]), [[dir, 'keep']]);
+    assert.match(kept[0]!.why, /a program runs in it now \(pid 7/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
