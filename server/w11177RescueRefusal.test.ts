@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { GIT_ENV, NOW, at, git, github, own, world } from './ffuSlotsTestKit.ts';
-import { RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, ffuSlotMain, readSlotState, slotCheckout, slotsReport, sweepSlots, takeSlot } from '../machine/ffuSlots.ts';
+import { RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, ffuSlotMain, readSlotState, rescueWork, slotCheckout, slotsReport, sweepSlots, takeSlot } from '../machine/ffuSlots.ts';
 import { FfuSlotAutoSweep } from '../machine/ffuSlotAutoSweep.ts';
 import { isBuildOutput, liveRescueRefusals, permanentRefusal, writeRescueRefusals } from '../machine/rescueRefusal.ts';
 import { staleOutputSettings } from './staleOutput.ts';
@@ -217,6 +217,55 @@ test('w11177: when git cannot say which files are too large, a size refusal is n
   takeSlot(d, { branch: 'feat', remote: w.remote });
   assert.ok(!w.rescue().refused && !w.rescue().pushed, JSON.stringify(w.rescue()));
   assert.match(w.sweep(RESCUE_RETRY_MS), /rescue left out/);
+});
+
+test('w11177: a last look git could not finish, and a computer too slow twice, are tried again', (t) => {
+  const w = left(t, { 'bin/ffu.exe': BIG, 'wip.rs': '1' });
+  const d = Object.assign(at(w.root, 'bbbb2222', NOW + 60_000, { live: ['bbbb2222'], owners: { bbbb2222: own('active') } }), { fileLimit: LIMIT });
+  github(d, w.gh);
+  const real = d.git;
+  let looks = 0;
+  d.git = (args, cwd, env) => (args.includes('--filter-print-omitted') && ++looks === 2 ? { code: 128, out: '', err: 'fatal: out of memory' } : real(args, cwd, env));
+  takeSlot(d, { branch: 'feat', remote: w.remote });
+  assert.equal(looks, 2);
+  assert.ok(!w.rescue().refused && !w.rescue().pushed, JSON.stringify(w.rescue()));
+  const slow = (n: number) => sweepSlots(Object.assign(github(w.daemon(n * RESCUE_RETRY_MS), w.gh), { trimMs: -1 }));
+  slow(1);
+  slow(2);
+  assert.ok(!w.rescue().refused && w.rescue().slowTrims === 2, JSON.stringify(w.rescue()));
+  slow(3);
+  assert.equal(w.rescue().refused, true, 'the third is final');
+  assert.equal(w.gh.pushes.length, 0);
+});
+
+test('w11177: a private address in a commit before the large file is not sent either', (t) => {
+  const w = left(t, { 'bin/ffu.exe': BIG }, (wt) => {
+    put(wt, 'first.rs', '1');
+    commit(wt, 'first', 'someone@private.example');
+  });
+  w.take();
+  const r = w.rescue();
+  assert.ok(r.pushed, JSON.stringify(r));
+  assert.doesNotMatch(git(['log', '-2', '--format=%ae %ce', r.pushedAs!], w.remote), /private/);
+});
+
+test('w11177: work saved again after its branch left origin is not called pushed when that push fails, and its worker is told again', (t) => {
+  const w = left(t, { 'wip.rs': '1' });
+  w.take();
+  const r = w.rescue();
+  assert.ok(r.pushed);
+  const state = readSlotState(w.root);
+  Object.assign(state.rescues![0]!, { told: true });
+  // the worker went on from its rescue, whose branch was since deleted on origin, and lost the slot again
+  const slot = Object.assign(state.slots.find((s) => s.id === 'slot1')!, { holder: 'aaaa1111' });
+  git(['update-ref', '-d', `refs/heads/${r.branch}`], w.remote);
+  git(['fetch', '-q', '--prune', 'origin'], w.repo);
+  git(['fetch', '-q', w.repo, `refs/heads/${r.branch}`], w.wt);
+  git(['reset', '-q', '--hard', r.sha], w.wt);
+  w.gh.down = 'fatal: Could not resolve host: github.com';
+  const again = rescueWork(github(w.daemon(5000), w.gh), slot, state.rescues);
+  assert.equal(again, state.rescues![0], 'the same rescue');
+  assert.ok(!again.pushed && !again.refused && !again.told && again.at > r.at, JSON.stringify(again));
 });
 
 test('w11177: two large versions of one file are each named with their own hash; a name git cannot spell is refused for good', (t) => {

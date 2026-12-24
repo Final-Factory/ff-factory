@@ -3490,7 +3490,7 @@ export class Daemon {
     });
     if (notes.length) report.notes = [...notes, ...(report.notes ?? [])];
     const earlier = (state.rescues ?? []).filter((r) => r.holder === msg.session || r.holder === msg.session.slice(0, 8));
-    if (earlier.length) report.slotRescues = earlier.map((r) => ({ branch: r.pushedAs ?? r.branch, pushed: r.pushed, slot: r.slot, ...(r.leftOut?.length ? { leftOut: `${leftOutText(r.leftOut)}, on branch ${r.branch} in its shared ffu clone` } : {}) }));
+    if (earlier.length) report.slotRescues = earlier.map((r) => ({ branch: r.pushedAs ?? r.branch, pushed: r.pushed, slot: r.slot, ...(r.refused ? { refused: true } : {}), ...(r.leftOut?.length ? { leftOut: `${leftOutText(r.leftOut)}, on branch ${r.branch} in its shared ffu clone` } : {}) }));
     log(`move rescue (w6998): ${msg.session} (${msg.request}), ${msg.save ? 'saved' : 'read only'}: ${report.checkouts.map((c) => `${c.label} ${c.dirty}/${c.unpushed}${c.rescue ? ` -> ${c.rescue.ref}${c.rescue.pushed ? ' pushed' : ''}` : ''}`).join(', ') || 'no checkouts'}; temp ${report.temp ? `${report.temp.files} file(s)${report.temp.attachment ? ` -> ${report.temp.attachment}` : ''}` : 'none'}`);
     return report;
   }

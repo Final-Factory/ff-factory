@@ -213,6 +213,8 @@ export interface FfuRescue {
   pushError?: string;
   /** w11177: GitHub refuses these commits for good (pushError says why): kept on the local `branch`, not tried again. */
   refused?: true;
+  /** w11177: how many tries to make it again without its large files ran out of time; the last of TRIM_TRIES is final. */
+  slowTrims?: number;
   /** w11177: the files GitHub cannot take (over GITHUB_FILE_LIMIT), left out of `pushedAs`; each stays on the local `branch`. */
   leftOut?: LeftOutFile[];
   /** w11177: the daemon's sweep has logged `refused` or `leftOut`: it is said once. */
@@ -289,6 +291,8 @@ export interface FfuSlotDeps {
   identity?: { name: string; email: string };
   /** w11177: the largest file a rescue push sends, in bytes; absent: GITHUB_FILE_LIMIT. */
   fileLimit?: number;
+  /** w11177: the longest one try makes a rescue again without its large files; absent: TRIM_MAX_MS. */
+  trimMs?: number;
   now: () => number;
   /** w10397: a take under the slots' lock leaves here the slots whose CRLF look (lfCheckout) is owed once the lock is free. */
   lfLater?: Set<string>;
@@ -1324,6 +1328,11 @@ export function rescueWork(d: FfuSlotDeps, s: FfuSlot, earlier: readonly FfuResc
     } else must(d.git(back, repo), 'git branch');
   }
   const known = earlier.find((x) => x.branch === branch && x.sha === sha);
+  if (known && s.holder) {
+    // Its holder held it again and lost it again: told again, and listed from now.
+    delete known.told;
+    known.at = new Date(d.now()).toISOString();
+  }
   if (known && endedShort(known) && (known.pushed || liveRescueRefusals(d.root) === 'on')) {
     d.say(`ffu-slot: ${holder}'s work in ${s.id} (${sha.slice(0, 8)}) was already saved on branch ${branch}\n`);
     return known;
@@ -1393,6 +1402,9 @@ export function pushRescue(d: FfuSlotDeps, r: FfuRescue): boolean {
   r.triedAt = new Date(d.now()).toISOString();
   delete r.refused;
   delete r.reported;
+  // A rescue saved again may have been on origin once: what this push does decides.
+  r.pushed = false;
+  delete r.pushedAs;
   const fail = (why: string, forGood = permanentRefusal(why)) => {
     r.pushError = why.trim().replace(/\s+/g, ' ').slice(0, 300) || 'git push failed';
     if (settle && forGood) r.refused = true;
@@ -1413,6 +1425,8 @@ export function pushRescue(d: FfuSlotDeps, r: FfuRescue): boolean {
   const done = (as?: string) => {
     r.pushed = true;
     if (as) r.pushedAs = as;
+    if (as !== trimmed) delete r.leftOut;
+    delete r.slowTrims;
     delete r.pushError;
     return true;
   };
@@ -1469,6 +1483,8 @@ export function pushRescue(d: FfuSlotDeps, r: FfuRescue): boolean {
 const TRIM_MAX_COMMITS = 50;
 /** And the longest it works at it, under the slots' lock (25 commits of ffu's tree took 206 s on a loaded BEAST, measured). */
 const TRIM_MAX_MS = 8 * 60_000;
+/** A try that runs out of that may have met a busy computer: this many do before it is final. */
+const TRIM_TRIES = 3;
 /** A rescue that no later try can make again without its large files. */
 class CannotTrim extends Error {}
 interface Trimmed {
@@ -1481,8 +1497,8 @@ interface Trimmed {
  * there is none (one git call, as a rule). GitHub refuses a push for a file in any commit it carries, also one a later commit
  * deletes, so every commit from the first with such a file is made again: same message, dates and other files, on the parents
  * made again. Made before, by a try GitHub did not answer: that one (`trimmed`). 'unknown': git could not tell whether there is
- * such a file. An author address that is no GitHub noreply address becomes the rescuer's, so GH007 cannot refuse the copy. The
- * branch and its commits are only read.
+ * such a file. An author or committer address that is no GitHub noreply address becomes the rescuer's, in a commit before the
+ * first such file too, so GH007 cannot refuse the copy. The branch and its commits are only read.
  */
 function trimRescue(d: FfuSlotDeps, r: FfuRescue, trimmed: string): Trimmed | 'unknown' | undefined {
   const repo = repoDir(d.root);
@@ -1502,14 +1518,19 @@ function trimRescue(d: FfuSlotDeps, r: FfuRescue, trimmed: string): Trimmed | 'u
   if (commits.length > TRIM_MAX_COMMITS) throw new CannotTrim(`it has ${commits.length} commits origin lacks, more than ${TRIM_MAX_COMMITS}`);
   const leftOut = new Map<string, LeftOutFile>();
   const again = new Map<string, string>();
+  const priv = new Set(must(d.git(['log', '--format=%H %ae %ce', tip, '--not', '--remotes=origin'], repo), 'git log').split('\n').map((l) => l.trim().split(' ')).filter(([, a, c]) => !isNoreply(a) || !isNoreply(c)).map(([sha]) => sha!));
   // One name, under the slots' lock: what a killed run left there goes with the next.
   const scratch = path.join(repo, 'ff-rescue-scratch');
   fs.rmSync(scratch, { recursive: true, force: true });
   fs.mkdirSync(scratch);
-  const until = Date.now() + TRIM_MAX_MS;
+  const until = Date.now() + (d.trimMs ?? TRIM_MAX_MS);
   try {
     for (const [sha, ...parents] of commits as [string, ...string[]][]) {
-      if (Date.now() > until) throw new CannotTrim(`it took over ${TRIM_MAX_MS / 60_000} min`);
+      if (Date.now() > until) {
+        r.slowTrims = (r.slowTrims ?? 0) + 1;
+        const why = `it took over ${TRIM_MAX_MS / 60_000} min (try ${r.slowTrims} of ${TRIM_TRIES})`;
+        throw r.slowTrims >= TRIM_TRIES ? new CannotTrim(why) : new Error(why);
+      }
       stillHoldsLock(d.root);
       const drop: LeftOutFile[] = [];
       for (const e of must(d.git(['ls-tree', '-r', '-z', '--full-tree', sha], repo), 'git ls-tree').split('\0')) {
@@ -1521,7 +1542,7 @@ function trimRescue(d: FfuSlotDeps, r: FfuRescue, trimmed: string): Trimmed | 'u
         if (!leftOut.has(key)) leftOut.set(key, { path: file, bytes: Number(must(d.git(['cat-file', '-s', hash], repo), 'git cat-file').trim()), hash, ...(isBuildOutput(file, mode) ? { build: true as const } : {}) });
         drop.push(leftOut.get(key)!);
       }
-      if (!drop.length && !parents.some((p) => again.has(p))) continue;
+      if (!drop.length && !priv.has(sha) && !parents.some((p) => again.has(p))) continue;
       let tree = `${sha}^{tree}`;
       if (drop.length) {
         const env = { GIT_INDEX_FILE: path.join(scratch, 'index'), GIT_LITERAL_PATHSPECS: '1' };
@@ -1533,7 +1554,7 @@ function trimRescue(d: FfuSlotDeps, r: FfuRescue, trimmed: string): Trimmed | 'u
       const [name = '', email = '', made = '', committed = '', ...body] = must(d.git(['log', '-1', '--format=%an%n%ae%n%aI%n%cI%n%B', sha], repo), 'git log').split('\n');
       const bot = d.identity && isNoreply(d.identity.email) ? d.identity : RESCUE_GIT_IDENTITY;
       const by = isNoreply(email) && name ? { name, email } : bot;
-      const note = `(made again from ${sha}: GitHub takes no file over ${limit} bytes${drop.length ? `; left out: ${leftOutText(drop)}` : ', and an earlier commit held one'}${by === bot && name ? `; author: ${name}` : ''}, w11177)`;
+      const note = `(made again from ${sha}: GitHub takes no file over ${limit} bytes${drop.length ? `; left out: ${leftOutText(drop)}` : ', and another commit held one'}${by === bot && name ? `; author: ${name}` : ''}, w11177)`;
       const env = { GIT_AUTHOR_NAME: by.name, GIT_AUTHOR_EMAIL: by.email, GIT_AUTHOR_DATE: made, GIT_COMMITTER_NAME: bot.name, GIT_COMMITTER_EMAIL: bot.email, GIT_COMMITTER_DATE: committed };
       again.set(sha, must(d.git(['commit-tree', tree, ...parents.flatMap((p) => ['-p', again.get(p) ?? p]), '-m', `${body.join('\n').trim().slice(0, 8000)}\n\n${note}`], repo, env), 'git commit-tree').trim());
     }
@@ -1542,7 +1563,9 @@ function trimRescue(d: FfuSlotDeps, r: FfuRescue, trimmed: string): Trimmed | 'u
   }
   const sha = again.get(commits.at(-1)![0]!);
   // A path git and this program spell differently would still be there.
-  if (!sha || over(sha)?.size !== 0) throw new CannotTrim('a file over the limit is still in it');
+  const still = sha && over(sha);
+  if (sha && !still) throw new Error('git could not say whether a file over the limit is still in it');
+  if (!sha || !still || still.size) throw new CannotTrim('a file over the limit is still in it');
   return { sha, leftOut: [...leftOut.values()] };
 }
 

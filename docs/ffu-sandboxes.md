@@ -481,7 +481,7 @@ original branch stays in the shared clone, so the left-out file is still there: 
 <branch>:<path> > <file>`. `slots.json` and `ffu-slot list` record each left-out file by path, size and git hash (`git hash-object <file>`). One that is not
 known to be build output (`isBuildOutput`: in a cargo `target/` folder, or an `ffu*` program or its symbols) is named as such and its
 rescue stays listed past the fortnight. Any other refusal for good (a `GH0xx` rule, a pack over the limit, a history of more than
-50 commits or 8 minutes to make again, an oversized file whose name is not UTF-8) keeps the branch local and is not pushed again. Either way the daemon's log says it once. A push that failed
+50 commits, one that three tries could not make again in 8 minutes each, an oversized file whose name is not UTF-8) keeps the branch local and is not pushed again. Either way the daemon's log says it once. A push that failed
 because the network or GitHub was down is tried again as before. The portal's `machines.cleanup.staleOutput.rescueRefusals`
 set to `off` puts back the old behaviour (every pass pushes it whole again); the daemon hands it to `ffu-slot` in
 `<worker root>/ffu-rescue-refusals.json`.
