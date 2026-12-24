@@ -273,8 +273,14 @@ export const Transcript = memo(function Transcript({
   const running = session.status === 'running' || session.status === 'starting';
   const last = items.at(-1);
   const liveGroup = running && !streaming && last?.type === 'activity' ? last.key : undefined;
-  // When the turn in flight started: the newest message in.
-  const turnStart = useMemo(() => [...(events ?? [])].reverse().find((e) => e.kind === 'user')?.t, [events]);
+  // When the turn in flight started: the newest message in (reverse scan without copying all 8,000 events).
+  const turnStart = useMemo(() => {
+    if (!events) return undefined;
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (events[i].kind === 'user') return events[i].t;
+    }
+    return undefined;
+  }, [events]);
 
   // ---- scrolling: stick to the bottom, remember the place per chat, offer a way back down ----
   const scroller = useRef<HTMLDivElement>(null);
@@ -383,6 +389,7 @@ export const Transcript = memo(function Transcript({
       const row = Array.from(el.firstElementChild?.children ?? []).find((c) => c.getAttribute('data-seq') === String(a.answer));
       if (row) {
         broughtUp.add(key);
+        if (broughtUp.size > 200) broughtUp.delete(broughtUp.values().next().value!);
         const box = el.getBoundingClientRect().top - el.scrollTop;
         const rowTop = row.getBoundingClientRect().top - box;
         let top = rowTop - ANSWER_MARGIN;
@@ -422,6 +429,9 @@ export const Transcript = memo(function Transcript({
     setJump('none');
   };
 
+  const holdRaf = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(holdRaf.current), []);
+
   // The remembered place, once its row is drawn; if the chat loaded without it (older than what was fetched), the pixel offset.
   const restore = () => {
     const el = scroller.current;
@@ -434,12 +444,13 @@ export const Transcript = memo(function Transcript({
       track(el);
       // Content above can change without the chat's size changing (a row grows as another shrinks), and the browser's own
       // scroll anchoring stands down after a script moved the view: so look at every frame, until the reader takes over.
+      cancelAnimationFrame(holdRaf.current);
       const frame = () => {
         if (hold.current !== h || performance.now() > h.until) return;
         alignTo(el, p);
-        requestAnimationFrame(frame);
+        holdRaf.current = requestAnimationFrame(frame);
       };
-      requestAnimationFrame(frame);
+      holdRaf.current = requestAnimationFrame(frame);
       if (p.latest !== undefined && latestSeq.current > p.latest) setJump('new');
     } else if (loadedNow.current) {
       pending.current = null;

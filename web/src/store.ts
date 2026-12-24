@@ -190,13 +190,121 @@ export function flushEvents() {
   const events = queue.splice(0);
   batching = true;
   try {
-    for (const ev of events) applyEvent(ev);
+    applyBatch(events);
   } finally {
     batching = false;
   }
   if (dirty) {
     dirty = false;
     listeners.forEach((l) => l());
+  }
+}
+
+/**
+ * Coalesce a frame's burst of server events so rapid session/delta/transcript/machine_stats/work updates
+ * allocate each array or map at most once per frame instead of once per event.
+ */
+function applyBatch(events: ServerEvent[]) {
+  if (events.length === 1) {
+    applyEvent(events[0]);
+    return;
+  }
+  let i = 0;
+  while (i < events.length) {
+    const ev = events[i];
+    if (ev.type === 'delta') {
+      const deltas = new Map<string, string>();
+      while (i < events.length && events[i].type === 'delta') {
+        const d = events[i] as Extract<ServerEvent, { type: 'delta' }>;
+        if (openSessions.has(d.sessionId)) deltas.set(d.sessionId, (deltas.get(d.sessionId) ?? '') + d.text);
+        i++;
+      }
+      if (deltas.size) {
+        set((s) => {
+          const streaming = { ...s.streaming };
+          for (const [id, text] of deltas) streaming[id] = (streaming[id] ?? '') + text;
+          return { streaming };
+        });
+      }
+      continue;
+    }
+    if (ev.type === 'transcript') {
+      const bySession = new Map<string, TranscriptEvent[]>();
+      const clearStream = new Set<string>();
+      while (i < events.length && events[i].type === 'transcript') {
+        const t = events[i] as Extract<ServerEvent, { type: 'transcript' }>;
+        if (openSessions.has(t.sessionId) || state.loaded[t.sessionId]) {
+          let list = bySession.get(t.sessionId);
+          if (!list) {
+            list = [];
+            bySession.set(t.sessionId, list);
+          }
+          list.push(t.event);
+          if (t.event.kind === 'assistant' || t.event.kind === 'result') clearStream.add(t.sessionId);
+        }
+        i++;
+      }
+      if (bySession.size) {
+        set((s) => {
+          const transcripts = { ...s.transcripts };
+          for (const [id, batch] of bySession) transcripts[id] = mergeEvents(s.transcripts[id], batch);
+          let streaming = s.streaming;
+          for (const id of clearStream) streaming = omit(streaming, id);
+          return streaming === s.streaming ? { transcripts } : { transcripts, streaming };
+        });
+      }
+      continue;
+    }
+    if (ev.type === 'session') {
+      const updates = new Map<string, SessionInfo>();
+      while (i < events.length && events[i].type === 'session') {
+        const sEv = events[i] as Extract<ServerEvent, { type: 'session' }>;
+        updates.set(sEv.session.id, sEv.session);
+        i++;
+      }
+      set((s) => {
+        if (!s.app) return {};
+        const sessions = upsertManyById(s.app.sessions, updates);
+        let streaming = s.streaming;
+        for (const sess of updates.values()) {
+          if (TERMINAL.includes(sess.status)) streaming = omit(streaming, sess.id);
+        }
+        const patch: Partial<StoreState> = { app: { ...s.app, sessions } };
+        if (streaming !== s.streaming) patch.streaming = streaming;
+        return patch;
+      });
+      continue;
+    }
+    if (ev.type === 'machine_stats') {
+      const updates = new Map<string, Extract<ServerEvent, { type: 'machine_stats' }>['stats']>();
+      while (i < events.length && events[i].type === 'machine_stats') {
+        const mEv = events[i] as Extract<ServerEvent, { type: 'machine_stats' }>;
+        updates.set(mEv.id, mEv.stats);
+        i++;
+      }
+      set((s) => {
+        if (!s.app) return {};
+        const machineStats = { ...s.app.machineStats };
+        for (const [id, stats] of updates) {
+          if (stats) machineStats[id] = stats;
+          else delete machineStats[id];
+        }
+        return { app: { ...s.app, machineStats } };
+      });
+      continue;
+    }
+    if (ev.type === 'work') {
+      const updates = new Map<string, Extract<ServerEvent, { type: 'work' }>['item']>();
+      while (i < events.length && events[i].type === 'work') {
+        const wEv = events[i] as Extract<ServerEvent, { type: 'work' }>;
+        updates.set(wEv.item.id, wEv.item);
+        i++;
+      }
+      set((s) => (s.app ? { app: { ...s.app, work: upsertManyById(s.app.work ?? [], updates) } } : {}));
+      continue;
+    }
+    applyEvent(ev);
+    i++;
   }
 }
 
@@ -220,6 +328,9 @@ export function useStore<T>(selector: (s: StoreState) => T): T {
 }
 
 const indexes = new WeakMap<SessionInfo[], Map<string, SessionInfo>>();
+const positions = new WeakMap<SessionInfo[], Map<string, number>>();
+const opsCache = new WeakMap<SessionInfo[], SessionInfo | null>();
+const personalOrchCache = new WeakMap<SessionInfo[], SessionInfo[]>();
 
 /** Sessions by id, built once per sessions list (a portal holds thousands: never look them up with find). */
 export function sessionIndex(sessions: SessionInfo[]): Map<string, SessionInfo> {
@@ -229,6 +340,39 @@ export function sessionIndex(sessions: SessionInfo[]): Map<string, SessionInfo> 
     indexes.set(sessions, m);
   }
   return m;
+}
+
+function sessionPos(sessions: SessionInfo[]): Map<string, number> {
+  let m = positions.get(sessions);
+  if (!m) {
+    m = new Map();
+    for (let i = 0; i < sessions.length; i++) m.set(sessions[i].id, i);
+    positions.set(sessions, m);
+  }
+  return m;
+}
+
+/** The one orchestration worker (kind === 'ops'), cached per sessions list. */
+export function opsSession(sessions: SessionInfo[]): SessionInfo | undefined {
+  let hit = opsCache.get(sessions);
+  if (hit === undefined) {
+    hit = sessions.find((s) => s.kind === 'ops') ?? null;
+    opsCache.set(sessions, hit);
+  }
+  return hit ?? undefined;
+}
+
+/** Personal project orchestrators, cached per sessions list so Sidebar and chat routes never scan 7,000 sessions. */
+export function personalOrchestrators(sessions: SessionInfo[]): SessionInfo[] {
+  let list = personalOrchCache.get(sessions);
+  if (!list) {
+    list = [];
+    for (const s of sessions) {
+      if (s.kind === 'orchestrator' && s.orchestratorRole === 'personal' && !s.portal) list.push(s);
+    }
+    personalOrchCache.set(sessions, list);
+  }
+  return list;
 }
 
 /** The sessions with these ids, in that order, skipping any that are gone. */
@@ -249,6 +393,31 @@ function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
   if (i === -1) return [...list, item];
   const next = list.slice();
   next[i] = item;
+  return next;
+}
+
+function upsertSessionById(list: SessionInfo[], item: SessionInfo): SessionInfo[] {
+  const idx = sessionPos(list).get(item.id);
+  if (idx === undefined) return [...list, item];
+  const next = list.slice();
+  next[idx] = item;
+  return next;
+}
+
+function upsertManyById<T extends { id: string }>(list: T[], updates: Map<string, T>): T[] {
+  if (!updates.size) return list;
+  const next = list.slice();
+  const pos = new Map<string, number>();
+  for (let i = 0; i < next.length; i++) pos.set(next[i].id, i);
+  for (const [id, item] of updates) {
+    const idx = pos.get(id);
+    if (idx === undefined) {
+      pos.set(id, next.length);
+      next.push(item);
+    } else {
+      next[idx] = item;
+    }
+  }
   return next;
 }
 
@@ -364,7 +533,7 @@ function applyEvent(ev: ServerEvent) {
     case 'session':
       set((s) => {
         if (!s.app) return {};
-        const patch: Partial<StoreState> = { app: { ...s.app, sessions: upsertById(s.app.sessions, ev.session) } };
+        const patch: Partial<StoreState> = { app: { ...s.app, sessions: upsertSessionById(s.app.sessions, ev.session) } };
         if (TERMINAL.includes(ev.session.status)) patch.streaming = omit(s.streaming, ev.session.id);
         return patch;
       });
@@ -822,9 +991,10 @@ async function fetchSessions(ids: string[], extra: boolean) {
       if (extra) for (const id of found) fetchedSessions.add(id);
       set((s) => {
         if (!s.app) return {};
-        let sessions = s.app.sessions;
+        const byId = sessionIndex(s.app.sessions);
         // A live event may have brought a newer copy meanwhile: that one stays.
-        for (const x of got) if (!sessions.some((y) => y.id === x.id)) sessions = [...sessions, x];
+        const added = got.filter((x) => !byId.has(x.id));
+        const sessions = added.length ? [...s.app.sessions, ...added] : s.app.sessions;
         const sessionLookups = { ...s.sessionLookups };
         for (const id of chunk) {
           if (found.has(id)) delete sessionLookups[id];
@@ -841,7 +1011,8 @@ async function fetchSessions(ids: string[], extra: boolean) {
 
 /** Older sessions a place lists ("+N older", w5907): fetched once, then shown with the rest. */
 export function loadSessions(ids: string[]) {
-  const want = ids.filter((id) => !state.sessionLookups[id] && !state.app?.sessions.some((s) => s.id === id));
+  const byId = state.app ? sessionIndex(state.app.sessions) : undefined;
+  const want = ids.filter((id) => !state.sessionLookups[id] && !byId?.has(id));
   if (!want.length) return;
   set((s) => ({ sessionLookups: { ...s.sessionLookups, ...Object.fromEntries(want.map((id) => [id, 'loading' as const])) } }));
   void fetchSessions(want, true);
@@ -852,7 +1023,7 @@ export function loadSessions(ids: string[]) {
  * fetch it. Call from an effect; sessionLookups says `loading` meanwhile and `none` when the server has no such session.
  */
 export function wantSession(id: string | undefined) {
-  if (!id || !state.app || state.app.sessions.some((s) => s.id === id) || state.sessionLookups[id]) return;
+  if (!id || !state.app || sessionIndex(state.app.sessions).has(id) || state.sessionLookups[id]) return;
   set((s) => ({ sessionLookups: { ...s.sessionLookups, [id]: 'loading' } }));
   void fetchSessions([id], true);
 }

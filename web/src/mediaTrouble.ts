@@ -7,6 +7,7 @@ import { BLANK_AFTER_MS, type MediaTrouble } from '../../shared/mediaTrouble';
  * one journal line each, so a blank card can be explained without the person's login or a screenshot.
  */
 const reported = new Set<string>();
+const MAX_REPORTED = 500;
 // The default buffer (250) fills on a busy page, and a full one would read as "never requested".
 try {
   performance.setResourceTimingBufferSize(5000);
@@ -16,8 +17,10 @@ try {
 
 export function reportStill(img: HTMLImageElement, surface: string, kind: MediaTrouble['kind']) {
   const src = img.getAttribute('src') ?? '';
-  if (!src || src.startsWith('data:') || reported.has(`${kind} ${src}`)) return;
-  reported.add(`${kind} ${src}`);
+  const key = `${kind} ${src}`;
+  if (!src || src.startsWith('data:') || reported.has(key)) return;
+  reported.add(key);
+  if (reported.size > MAX_REPORTED) reported.delete(reported.values().next().value!);
   const entries = performance.getEntriesByName(new URL(src, location.href).href, 'resource') as PerformanceResourceTiming[];
   const last = entries[entries.length - 1] as (PerformanceResourceTiming & { responseStatus?: number }) | undefined;
   const body: MediaTrouble = {
@@ -69,29 +72,21 @@ const watcher = () =>
     }
   }));
 
-const refs = new Map<string, (img: HTMLImageElement | null) => void>();
-const watched = new Set<HTMLImageElement>();
+const refs = new Map<string, (img: HTMLImageElement | null) => (() => void) | void>();
 
 /** A ref for a still: watched while it is on the page (one function per surface, so a re-render does not restart it). */
-export function watchStill(surface: string): (img: HTMLImageElement | null) => void {
+export function watchStill(surface: string): (img: HTMLImageElement | null) => (() => void) | void {
   let ref = refs.get(surface);
   if (!ref) {
     ref = (img) => {
-      if (typeof IntersectionObserver === 'undefined') return;
-      if (img) {
-        surfaces.set(img, surface);
-        watched.add(img);
-        watcher().observe(img);
-        return;
-      }
-      // React passes null when an element goes: stop watching the ones that left the page.
-      for (const x of watched) {
-        if (x.isConnected) continue;
-        watched.delete(x);
-        clearTimeout(timers.get(x));
-        clearTimeout(nudges.get(x));
-        observer?.unobserve(x);
-      }
+      if (!img || typeof IntersectionObserver === 'undefined') return;
+      surfaces.set(img, surface);
+      watcher().observe(img);
+      return () => {
+        clearTimeout(timers.get(img));
+        clearTimeout(nudges.get(img));
+        observer?.unobserve(img);
+      };
     };
     refs.set(surface, ref);
   }

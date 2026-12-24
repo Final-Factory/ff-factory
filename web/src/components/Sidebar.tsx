@@ -1,7 +1,7 @@
-import { useState, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useCallback, useMemo, useState, type ReactNode } from 'react';
 import type { AppState, SessionInfo } from '../../../shared/types';
 import type { FleetComputer } from '../../../shared/fleet';
-import { sessionIndex, useStore } from '../store';
+import { opsSession, personalOrchestrators, sessionIndex, useStore } from '../store';
 import { PAGE_PATH, PROJECT } from '../base';
 import { useAttention, type AttentionItem } from '../attention';
 import {
@@ -25,7 +25,6 @@ import {
 import { Dot, Icon, type IconName } from './ui';
 import { pushMode, usePush } from '../notify';
 import { bubbleItems, unreadHere, type BubbleItem } from './PeopleMessages';
-import { SettingsModal } from './Settings';
 import { SystemFooter } from './SystemMeters';
 import { ExternalStrip } from './External';
 import { FleetGroups, fleetFor, type FleetSelection } from './Fleet';
@@ -33,7 +32,9 @@ import { brandOf, pageProject, productOf } from '../brand';
 import { scopeWork } from '../../../shared/ledgerScope';
 import { usePortalViews } from '../ledgerScope';
 
-export function Sidebar({
+const SettingsModal = lazy(() => import('./Settings').then((m) => ({ default: m.SettingsModal })));
+
+export const Sidebar = memo(function Sidebar({
   app,
   route,
   portalScope,
@@ -66,30 +67,41 @@ export function Sidebar({
   const unread = unreadHere(bubbleItems(orch), clearing);
   // The other people's own orchestrators (read only here), and the dispatcher with its open requests (docs/orchestrators.md).
   // w9026: one row per person, never the viewer's own project orchestrator (All projects) nor anyone's portal one.
-  const others = otherChats(app.sessions, [orchId, app.orchestratorId], app.me?.userId);
+  const personals = personalOrchestrators(app.sessions);
+  const others = useMemo(() => otherChats(personals, [orchId, app.orchestratorId], app.me?.userId), [personals, orchId, app.orchestratorId, app.me?.userId]);
   const dispatcher = app.dispatcherId ? sessionsById.get(app.dispatcherId) : undefined;
   // The one orchestration worker in the portal VM (w597, docs/ops-worker.md): its own row, never game capacity.
-  const ops = app.sessions.find((s) => s.kind === 'ops');
+  const ops = opsSession(app.sessions);
   // The same live states the Dispatcher page counts (w1089): one workLiveAll map, so the row and the page always agree.
   const live = useWorkLive(app, app.work ?? [], now);
   // w8997 / w9008: scope the Dispatcher row to the portal ledger in All projects, and the project ledger in a project tab.
   const portalViews = usePortalViews();
-  const scopedWork = portalScope ? scopeWork(app.work, 'portal') : portalViews ? scopeWork(app.work, 'project') : (app.work ?? []);
-  const ledger = dispatcherGlance(dispatcher, scopedWork.filter(isOpenWork), live, app.me?.userId);
+  const scopedOpen = useMemo(() => {
+    const scoped = portalScope ? scopeWork(app.work, 'portal') : portalViews ? scopeWork(app.work, 'project') : (app.work ?? []);
+    return scoped.filter(isOpenWork);
+  }, [app.work, portalScope, portalViews]);
+  const ledger = dispatcherGlance(dispatcher, scopedOpen, live, app.me?.userId);
   // Something waits on this person at the dispatcher (w1228): its row opens the page that clears it.
   const waitsOnMe = attention.some((i) => i.kind === 'wait');
-  const selection = selectionOf(route, sessionsById);
+  const rawSel = selectionOf(route, sessionsById);
+  const selection = useMemo<FleetSelection>(() => (rawSel.sandbox || rawSel.sessionId ? rawSel : EMPTY_SEL), [rawSel.sandbox, rawSel.sessionId]);
   const fleet = fleetFor(app);
-  // w8913: a cell's page reads as its project (its tab's name, once the tab bar has it).
-  useStore((s) => s.tabs);
   // w8984: this page's project by its tab's name, when the login has more than one.
   const tabName = useStore((s) => ((s.tabs?.length ?? 0) > 1 ? s.tabs?.find((t) => t.path === PAGE_PATH)?.name : undefined));
+  const pendingByAgent = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const d of app.delegations) if (d.status === 'pending') m.set(d.agentId, (m.get(d.agentId) ?? 0) + 1);
+    return m;
+  }, [app.delegations]);
   const project = pageProject(app.config?.project);
 
-  const go = (r: Route) => {
-    navigate(r);
-    onNavigate();
-  };
+  const go = useCallback(
+    (r: Route) => {
+      navigate(r);
+      onNavigate();
+    },
+    [onNavigate],
+  );
 
   return (
     <aside className="sidebar">
@@ -247,11 +259,7 @@ export function Sidebar({
             <PlaceRow
               key={a.id}
               title={a.name}
-              glance={standingGlance(
-                a,
-                app.delegations.filter((d) => d.agentId === a.id && d.status === 'pending').length,
-                now,
-              )}
+              glance={standingGlance(a, pendingByAgent.get(a.id) ?? 0, now)}
               active={route.view === 'agent' && route.agentId === a.id}
               hint={`${a.model} · today ${fmtCost(a.spend.usd)} of $${a.budget.perDayUsd.toFixed(0)}`}
               onClick={() => go({ view: 'agent', agentId: a.id })}
@@ -267,20 +275,22 @@ export function Sidebar({
           {versionLabel(app.app)}
         </div>
       )}
-      {settings && <SettingsModal app={app.app} onClose={() => setSettings(false)} />}
+      <Suspense fallback={null}>{settings && <SettingsModal app={app.app} onClose={() => setSettings(false)} />}</Suspense>
     </aside>
   );
-}
+});
+
+const EMPTY_SEL: FleetSelection = {};
 
 /** What the sidebar marks as open: a sandbox (host "alpha" or machine "m5/sb1"), an agent in one. */
 function selectionOf(route: Route, sessions: Map<string, SessionInfo>): FleetSelection {
   if (route.view === 'sandbox') return { sandbox: route.sandboxId, sessionId: route.sessionId };
   if (route.view === 'msandbox') return { sandbox: `${route.machineId}/${route.sandboxId}`, sessionId: route.sessionId };
-  if (route.view !== 'session') return {};
+  if (route.view !== 'session') return EMPTY_SEL;
   const s = sessions.get(route.sessionId);
   if (s?.sandboxId) return { sandbox: s.sandboxId, sessionId: s.id };
   if (s?.machineId && s.machineSandbox) return { sandbox: `${s.machineId}/${s.machineSandbox}`, sessionId: s.id };
-  return {};
+  return EMPTY_SEL;
 }
 
 /** The Overview row's line: how many agents are live and busy across every computer. */

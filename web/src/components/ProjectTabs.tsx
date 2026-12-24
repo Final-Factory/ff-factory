@@ -1,17 +1,18 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { Activity, lazy, Suspense, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import type { ProjectTab } from '../api';
 import { BASE, PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
-import { NewProjectForm } from './Projects';
 import { DeviceRequests } from './DeviceRequests';
+import { NewProjectForm } from './Projects';
 import { NewVersionBanner } from '../App';
 import { Lightbox } from './Images';
 import { MasterView } from './MasterView';
 import { setAddingProject, setMasterOpen, setPortalSettingsOpen, useAddingProject, useMasterOpen, usePortalSettingsOpen } from '../master';
-import { PortalSettingsModal } from './Settings';
 import { Icon } from './ui';
 import { useRoute } from '../util';
 import { scopeOf } from '../ledgerScope';
+
+const PortalSettingsModal = lazy(() => import('./Settings').then((m) => ({ default: m.PortalSettingsModal })));
 
 /**
  * w8913 (docs/multi-project.md §8, S2b): one tab per project this login can open, along the top of the page, the current
@@ -64,6 +65,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   // After an arrow's press the tab that slides under the still pointer is not lit as if picked (as TabRow): the strip
   // stays quiet till the pointer moves.
   const [quiet, setQuiet] = useState<{ x: number; y: number } | null>(null);
+  const tabsKey = (tabs ?? []).map((t) => `${t.id}:${t.down ? 1 : 0}:${t.waiting ?? 0}`).join('|');
   useEffect(() => {
     const el = nav.current;
     if (!el) return;
@@ -91,7 +93,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
       el.removeEventListener('scroll', measure);
       ro?.disconnect();
     };
-  }, [bar, tabs, admin, portal]);
+  }, [bar, tabsKey, admin, portal]);
   // A page that way, to a tab's edge: the first tab cut at the far end lands whole beside the arrow at the near one (and
   // the last cut at the start, beside the far one), so no name rests half under an arrow or the gear. The strip's own
   // start and end stop it sooner.
@@ -210,7 +212,9 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
           </span>
         </nav>
       )}
-      {bar && portal && settingsOpen && <PortalSettingsModal onClose={() => setPortalSettingsOpen(false)} />}
+      <Suspense fallback={null}>
+        {bar && portal && settingsOpen && <PortalSettingsModal onClose={() => setPortalSettingsOpen(false)} />}
+      </Suspense>
       {bar && adding === 'bar' && (
         <div className="project-add-pop" role="dialog" aria-label="Add a project">
           <h3>New project</h3>
@@ -231,10 +235,10 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
       </div>
       <div className="tabs-body">
         {master && <MasterView />}
-        {/* The project's own page stays as it was under the view, so going back to it is instant. */}
-        <div className="tabs-project" style={master ? { display: 'none' } : undefined}>
-          {children}
-        </div>
+        {/* The project's own page stays mounted under the view, paused via Activity so going back to it is instant without burning timers/renders underneath. */}
+        <Activity mode={master ? 'hidden' : 'visible'}>
+          <div className="tabs-project">{children}</div>
+        </Activity>
       </div>
       {/* One full-size viewer for whichever is up, a project's page or the All projects view (w8938): inside the project's
           page it was hidden with that page, so a still clicked in All projects opened nothing. */}

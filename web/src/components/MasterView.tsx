@@ -1128,4 +1128,3 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
     </div>
   );
 }
-

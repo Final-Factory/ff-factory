@@ -292,8 +292,8 @@ export function buildCiRunRecord(
 // ---------------------------------------------------------------- GitHub REST adapter
 
 export interface CiMetricsGh {
-  /** Completed workflow runs for a repo, newest first; optional `created` filter (e.g. "2026-12-20"). */
-  runs(repo: string, opts: { page: number; created?: string }): Promise<RawGhRun[]>;
+  /** Completed workflow runs for a repo, newest first; optional `created` filter (e.g. "2026-12-20") and head `branch`. */
+  runs(repo: string, opts: { page: number; created?: string; branch?: string }): Promise<RawGhRun[]>;
   /** All jobs (and steps) for one run attempt. */
   jobs(repo: string, runId: number, attempt: number): Promise<RawGhJob[]>;
   /** Pull requests sorted by updated_at desc. */
@@ -414,8 +414,8 @@ export function ghCiMetrics(runnerFor: (what: string) => Runner, who?: () => str
     return JSON.parse(r.stdout) as unknown;
   };
   return {
-    runs: async (repo, { page, created }) => {
-      const q = `repos/${repo}/actions/runs?status=completed&per_page=100&page=${page}${created ? `&created=${encodeURIComponent(created)}` : ''}`;
+    runs: async (repo, { page, created, branch }) => {
+      const q = `repos/${repo}/actions/runs?status=completed&per_page=100&page=${page}${created ? `&created=${encodeURIComponent(created)}` : ''}${branch ? `&branch=${encodeURIComponent(branch)}` : ''}`;
       return parseGhRuns(await get(`CI runs of ${repo}`, q));
     },
     jobs: async (repo, runId, attempt) => {
@@ -617,12 +617,15 @@ export class CiMetricsCollector {
       }
     }
 
-    // 2. Live completed runs (page 1, ETag-cached)
+    // 2. Live completed runs (page 1, ETag-cached). The trunk's own page first: GitHub lists by creation time, so on a busy day a
+    // main batch of two hours is past the newest 100 runs of the repository before it completes (w10822).
     const pending: RawGhRun[] = [];
+    const trunkRuns = await this.gh.runs(repo, { page: 1, branch: repo === FFU_REPO ? 'main' : 'master' });
     const liveRuns = await this.gh.runs(repo, { page: 1 });
-    for (const r of liveRuns) {
+    for (const r of [...trunkRuns, ...liveRuns]) {
       if (r.status !== 'completed') continue;
       if (h.hasCiRun(repo, r.id, r.runAttempt)) continue;
+      if (pending.some((p) => p.id === r.id && p.runAttempt === r.runAttempt)) continue;
       pending.push(r);
       if (pending.length >= LIVE_JOBS_PER_LOOK) break;
     }
