@@ -387,6 +387,8 @@ export interface RoomFit {
   ffuSlotsFull?: string;
   /** w7548 (ffuSlotFreeOf): its daemon reports an ffu build slot to take, or room to make one. */
   ffuSlotFree?: boolean;
+  /** w10898: its memory alone keeps new agents off it ("RAM 96% used"); such a computer is in no list of room. */
+  memShort?: string;
   /** w4601: the ready players its shared player cache holds (machine/playerCache.ts); a pair leg prefers the computer with its commit's. */
   playerCache?: PlayerCacheReport;
   /** w5965: its worker fence's state (Machine.fence); absent: not reported. A pair run of a pre-w5297 player goes only where it is off. */
@@ -679,6 +681,26 @@ export function ffuSlotsPass(w: Partial<Pick<WorkItem, 'repo' | 'needs' | 'title
   const open = ids.filter((id) => fit?.[id]?.ffuSlotFree);
   const openNote = open.length ? `; ${open.join(', ')} ${open.length === 1 ? 'has' : 'have'} room and an ffu slot to take` : '';
   return { ids: ids.filter((id) => !fit?.[id]?.ffuSlotsFull), passed: full.map((id) => ({ id, why: `${id}: ${fit![id]!.ffuSlotsFull}${openNote}` })) };
+}
+
+/** Whether ffuSlotsFullOf's reason is the disk's, not that every build slot is held. */
+export const isFfuDiskWhy = (why: string): boolean => /\bGB\b|disk admission/.test(why);
+
+/**
+ * w10898: what FFU work `w` lacks, in a few plain words, or '': " (it needs a free build slot on biscuit or m3, or disk space
+ * on beast)". By computer, of `needs` when it names some; `held`: computers a person or a run holds, whose own line says why.
+ */
+export function ffuMissingText(w: Partial<Pick<WorkItem, 'repo' | 'needs' | 'title' | 'brief'>>, fit: Readonly<Record<string, RoomFit>> | undefined, needs?: readonly string[], held: readonly string[] = []): string {
+  if (!fit || !isFfuCargoWork(w)) return '';
+  const on = { 'a free build slot': [] as string[], 'disk space': [] as string[], memory: [] as string[] };
+  for (const [id, f] of Object.entries(fit)) {
+    if (f.noBuildWork || held.includes(id) || (needs?.length && !needs.includes(id.toLowerCase()))) continue;
+    if (f.memShort) on.memory.push(id);
+    else if (f.cargoShort || (f.ffuSlotsFull && isFfuDiskWhy(f.ffuSlotsFull))) on['disk space'].push(id);
+    else if (f.ffuSlotsFull) on['a free build slot'].push(id);
+  }
+  const parts = Object.entries(on).flatMap(([what, ids]) => (ids.length ? [`${what} on ${ids.sort().join(' or ')}`] : []));
+  return parts.length ? ` (it needs ${parts.join(', or ')})` : '';
 }
 
 /**

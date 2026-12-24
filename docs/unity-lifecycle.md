@@ -595,7 +595,7 @@ w1832), the daemon:
   one such build at a time; its paused processes are resumed at 15 minutes in any case. Builds already running when a CI
   job starts go on. A cargo that has started no compiler yet is not held (it may hold the package lock CI's cargo needs),
   and live servers and tests keep running. The worker's note says "waits for memory beside a CI job (10.5 GB free, it
-  starts when 12.0 GB is there, 1 build ahead of it)"; the log names the ticket `ci-memory-<time>`. Why: on 2026-12-23 the
+  starts when 14.0 GB is there, 1 build ahead of it)", counting what running builds and those ahead still take; the log names the ticket `ci-memory-<time>`. Why: on 2026-12-23 the
   kernel killed `check (Linux)`'s compile there beside three workers' builds. Pausing and resuming all builds together
   (w10817) stopped that, but on 2026-12-24 the paused compiles themselves held 6.4 to 10 GB, so memory stayed under 12 GB,
   builds stood still about two thirds of the time, and CI's own tests waited 300 s each for memory. ffu's build gate slows

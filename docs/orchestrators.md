@@ -843,6 +843,9 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      room all goes ahead of it reads "biscuit has room, but it goes first to w1917, ahead in the queue (urgent first, then
      the oldest): it starts when more frees", is not flagged, and may be queued (its note says the same). list_work, the
      page, the flag and the queue gate read the one function.
+     An FFU request with no computer to start on says first what is missing, by computer (w10898, `ffuMissingText`):
+     "queued for capacity (it needs a free build slot on biscuit or m3, or disk space on beast)", memory likewise when that
+     alone keeps new agents off a computer.
 
    **"Has room" is one test.** `roomNow` (`server/placement.ts`) returns the room for each kind of work and the held
    computers, built from the same `hasRoom` / `busyReasons` that print BUSY or ROOM in the Capacity block of
