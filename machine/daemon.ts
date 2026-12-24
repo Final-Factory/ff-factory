@@ -66,7 +66,7 @@ import { pinnedSccacheReadyOffLoop, type SccacheReady } from '../server/sccacheR
 import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFenceMode, readyShimDir, shimDirFor, shimQuarantineDir, unlinkShimBinLink, watchShimBin, retryShimWrite, type ShimModeGuard } from './pathFence.ts';
 import { isSlotRepo } from './slotRepo.ts';
 import { moveSandboxSidecars } from './sandboxRename.ts';
-import { HANG_WATCH, HOST_PROTOCOL, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
+import { HANG_WATCH, HOST_PROTOCOL, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPidOf, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
 import { capsModeOf, jobHelper, keepCapsLines } from './workerCaps.ts';
 import { rustBuildJobsEnv } from './rustBuildJobs.ts';
 import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
@@ -84,6 +84,7 @@ import { isLightId, LightFolders } from './lightFolders.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, sweepClosedClones } from './closedCloneRescue.ts';
+import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
@@ -2964,6 +2965,7 @@ export class Daemon {
       stale: async (stop) => (await staleUnityLibraries(onInstallDrive(HOME, this.cfg.root) ? [HOME] : [], DEFAULT_CLEANUP.libraryReportDays, Date.now(), 3, stop)).filter((l) => !neverDelete(l.path, this.cleanupGuard())),
       log: (e) => {
         appendCleanupLog(appDirOfConfig(cfg), e);
+        this.closedKeptLog.note('failed', this.failedClosed(e), "a closed worker's folder, not removed:");
         // The portal keeps every pass too (w459): what went, why, and what was listed, where people can see it.
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
@@ -2988,7 +2990,11 @@ export class Daemon {
   }
 
   /** w6290: the slots a pass kept over the cap because something ran from them are re-checked until the next pass. */
-  private noteFfuBusy<T extends { held?: { path: string; bytes: number; why: string }[] }>(plan: T): T {
+  private noteFfuBusy<T extends { held?: { path: string; bytes: number; why: string }[]; closedKept?: Kept[] }>(plan: T): T {
+    if (plan.closedKept) {
+      this.closedKeptLog.note('plan', plan.closedKept, "a closed worker's folder");
+      this.closedKeptLog.note('not closed', this.notClosedDirs(), 'the old worker folder');
+    }
     try {
       this.ffuRetry?.note(plan);
     } catch {
@@ -3563,6 +3569,46 @@ export class Daemon {
         .filter((id): id is string => !!id && this.sessionClosed(id))
         .map((id) => sessionTempDir(t, id));
     });
+  }
+
+  private readonly closedKeptLog = new ClosedKeptLog((line) => log(line));
+
+  /** w10985: worker folders untouched for days that closedSessionDirs leaves out though no open request owns them, with why. */
+  private notClosedDirs(): Kept[] {
+    if (!this.welcomed || !this.owners) return [];
+    const owners = this.owners;
+    return this.agentTempRoots().flatMap((t) => {
+      let names: string[];
+      try {
+        names = fs.readdirSync(t);
+      } catch {
+        return [];
+      }
+      return names.flatMap((n) => {
+        const id = /^ffa-([\w-]+)$/i.exec(n)?.[1];
+        if (!id) return [];
+        const dir = path.join(t, n);
+        try {
+          if (Date.now() - fs.statSync(dir).mtimeMs < NOT_CLOSED_AFTER_MS) return [];
+        } catch {
+          return [];
+        }
+        const host = path.join(this.hostsRoot, id);
+        const why = notClosedWhy({
+          used: !!owners[id] || !!this.entries.get(id)?.s.live,
+          resumable: this.resumable.has(id),
+          ...(this.hosted && fs.existsSync(host) ? { host: { look: hostLook(host), pid: hostPidOf(host) } } : {}),
+        });
+        return why ? [{ path: dir, why }] : [];
+      });
+    });
+  }
+
+  /** w10985: what a pass planned to remove in closed workers' folders and could not. */
+  private failedClosed(e: object): Kept[] {
+    const failed = (e as { failedAll?: Kept[] }).failedAll ?? [];
+    const closed = failed.length ? this.closedSessionDirs() : [];
+    return failed.filter((f) => closed.some((c) => pathIn(f.path, c)));
   }
 
   /** Worker `id` is stopped, not resumable, and on no request that has not closed (w3656); false before the portal's welcome. */
