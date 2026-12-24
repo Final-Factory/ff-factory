@@ -1,6 +1,7 @@
 import { PORTAL_REPO } from '../shared/portalWork.ts';
 import { AutoDispatchTracker, assessWork, autoDispatchMode, autoDispatchPrompt, earlyDeferReason, type AutoDispatchAssessContext, type AutoDispatchEarlyContext, type AutoDispatchPlan, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { agentOthersLine } from './machineCensus.ts';
+import { capacityOf } from './computerCapacity.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { baselineDrift, driftLine, pinnedToolsLine, portalSettings } from '../shared/machineBaseline.ts';
 import { standardGaps, standardLine } from '../shared/machineStandard.ts';
@@ -116,7 +117,7 @@ import { junctionRmSignalLine } from './junctionRmWarn.ts';
 import { WORKER_READ_RULES_TOOL, workerRuleText } from './workerRules.ts';
 import { activityLine, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
-import { EVEN_MARGIN, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
+import { EVEN_MARGIN, holdOf, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
 import { drainOf, newDrain, drainHold, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
@@ -209,7 +210,7 @@ import { describeTrigger } from './schedule.ts';
 import { describeGit } from './gitStatus.ts';
 import { branchNow, handBackBranch, isReleaseBranch, nextReleaseSwitch } from './releaseHandBack.ts';
 import { displayName } from '../shared/labels.ts';
-import type { ModelListView, StandingAgentInput, StandingTrigger } from '../shared/types.ts';
+import type { ComputerCapacity, ModelListView, StandingAgentInput, StandingTrigger } from '../shared/types.ts';
 import { collectResume, orchestratorWasBusy, readUpdateResult, restartSummary, resumeMessage, systemdSupervised, versionLine, waitingOnWakeLine, writeUpdateWanted, type AppNow, type RestartRequest, type ResumeFile, type ResumeOutcome } from './restart.ts';
 import { appVersion, formatVersion } from './version.ts';
 import { ffuSlotLines, type FfuHolder } from './ffuSlotsView.ts';
@@ -1334,6 +1335,7 @@ export class Agents {
     // lothsahn's game on LothDesktop ended.
     machines.onPlayEnded = (id) => this.orchestrators.capacityMayHaveFreed(`a person's game on ${id} ended (its play hold lifted)`);
     // w10073: when an ffu build slot frees on a previously full machine, wake queued FFU work immediately.
+    machines.capacityFor = (id) => this.pageCapacity(id);
     // w10898: said only while start_agent would put FFU work there (its disk, its slots less the workers on their way to one),
     // read now and again when the ping goes out.
     machines.onFfuSlotFreed = (id) => {
@@ -9969,7 +9971,16 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return timedCost(this.placeCost.places, () => this.placesWork());
   }
 
-  private placesWork(): Computer[] {
+  /** w10894: machine `id`'s agents and FFU slots for the page, from the row placement decides on. Undefined without a pool. */
+  pageCapacity(id: string): ComputerCapacity | undefined {
+    // The same once-per-pass memos places() uses: every machine's heartbeat comes here.
+    const p = this.withPlacesOnce(() => this.placeAgain.withClaimsMemo(() => this.placesWork(id)[0]));
+    const prefs = this.placement();
+    return p && capacityOf(p, holdOf({ ...prefs, minPriority: undefined }).get(id));
+  }
+
+  /** `only`: that machine's row alone. */
+  private placesWork(only?: string): Computer[] {
     const out: Computer[] = [];
     // w10825: in large production stores (~15k sessions), only non-dormant + open-work sessions can be live, mid-turn, or
     // recently placed on an open FFU request; small stores (tests) scan all handles directly.
@@ -9998,6 +10009,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const placed = new Map<string, SessionHandle[]>();
     for (const s of all) if (s.info.machineId && s.info.machineSandbox) (placed.get(s.info.machineId) ?? placed.set(s.info.machineId, []).get(s.info.machineId)!).push(s);
     for (const m of this.machines.list()) {
+      if (only !== undefined && m.id !== only) continue;
       const pool = poolSettingsOf(m);
       if (!pool) continue;
       const legsHere = legs.filter((w) => w.legs!.some((l) => l.needs.includes(m.id.toLowerCase()))).map((w) => ({ id: w.id, since: w.legs!.find((l) => l.needs.includes(m.id.toLowerCase()))!.at }));

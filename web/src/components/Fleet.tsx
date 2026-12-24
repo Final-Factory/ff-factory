@@ -6,7 +6,7 @@ import type { AppState, HostHealth, Provider, SessionInfo, UserInfo } from '../.
 import { benchGlance } from '../../../shared/benchGlance';
 import { BenchStopButtons } from './BenchStop';
 import { cpuPct, disksHint, memPct, metricsLine, metricsStale, rootDisk } from '../../../shared/providerMetrics';
-import { capacityHint, capacityLine, fleetOf, placesLine, slotCall, type FleetComputer, type FleetSandbox, type PersonWait, type PlaceAgents, type SlotCall } from '../../../shared/fleet';
+import { agentLimitHint, agentsLine, capacityHint, capacityLine, ffuLine, fleetOf, placesLine, slotCall, type FleetComputer, type FleetSandbox, type PersonWait, type PlaceAgents, type SlotCall } from '../../../shared/fleet';
 import { liveReady } from '../../../shared/liveReady';
 import { useAttention } from '../attention';
 import { sessionIndex } from '../store';
@@ -170,12 +170,6 @@ function Head({ c, health, now, fold, bench = true }: { c: FleetComputer; health
           {/* An offline computer without numbers says "offline · seen 3h ago" on the line under it: not twice (w8985). */}
           {[osName(c.platform), c.host ? 'host' : state === 'online' || (state === 'offline' && !c.stats) ? '' : state, daemonState].filter(Boolean).join(' · ')}
         </span>
-        {c.live > 0 && (
-          <span className="fl-agents-sum" data-testid="fl-agents-sum">
-            {c.live} {c.live === 1 ? 'agent' : 'agents'}
-            {c.busy ? `, ${c.busy} busy` : ''}
-          </span>
-        )}
         {c.attention > 0 && (
           <span className="badge badge-amber" title="Waiting on you">
             {c.attention}
@@ -184,6 +178,7 @@ function Head({ c, health, now, fold, bench = true }: { c: FleetComputer; health
         {fold && <Icon name="chevron" size={12} />}
       </span>
       <Meters c={c} health={health} now={now} />
+      <SlotLines c={c} />
       <span className="fl-cap" data-testid="fl-capacity" title={capacityHint(c)}>
         {capacityLine(c)}
       </span>
@@ -440,12 +435,9 @@ function Places({ c, viewer, now, sel, variant, go, onNewSandbox, rows }: { c: F
           ))}
         </div>
       )}
-      {/* w5924: light agent folders, apart from the game sandboxes: one per agent-only worker, no editor. */}
+      {/* w5924: the agents outside a game sandbox, each in a folder of its own: counted in the agents line like any other (w10894). */}
       {(c.lights?.length ?? 0) > 0 && (
         <div className="fl-lights" data-testid="fl-lights">
-          <div className="fl-free-line dim small" title="Agent-only work (another repo, FFU, a review) runs in a light folder of its own: no game checkout, no editor, counted against the agent cap only (w5924)">
-            Light agent folders
-          </div>
           {c.lights.map((sb) => (
             <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={callOf(sb)} now={now} sel={sel} variant={variant} go={go} light page={rows} />
           ))}
@@ -527,6 +519,9 @@ function sameFleetComputer(a: FleetComputer, b: FleetComputer): boolean {
     a.machine !== b.machine ||
     a.daemon !== b.daemon ||
     a.bench !== b.bench ||
+    agentsLine(a) !== agentsLine(b) ||
+    ffuLine(a) !== ffuLine(b) ||
+    a.ffu?.holders.join() !== b.ffu?.holders.join() ||
     a.live !== b.live ||
     a.busy !== b.busy ||
     a.editors !== b.editors ||
@@ -617,6 +612,7 @@ function ComputerFacts({ c, health, now }: { c: FleetComputer; health?: HostHeal
       <span className="machine-facts-text">{facts.join(' · ')}</span>
       {/* Offline, the header already says since when: the meters' "offline · seen 11h ago" would say it again. */}
       {s && <Meters c={c} health={health} now={now} />}
+      <SlotLines c={c} />
     </div>
   );
 }
@@ -842,5 +838,25 @@ export function OverviewBoard({ app, scope = 'project', initialMode, onNewMachin
         </div>
       )}
     </section>
+  );
+}
+
+/** w10894 (lothsahn): a computer's agents used and available, and its FFU build slots with their holders on hover. */
+export function SlotLines({ c }: { c: FleetComputer }) {
+  const agents = agentsLine(c);
+  const ffu = ffuLine(c);
+  return (
+    <>
+      {agents && (
+        <span className="fl-cap" data-testid="fl-agents" title={agentLimitHint(c)}>
+          {agents}
+        </span>
+      )}
+      {ffu && (
+        <span className="fl-cap" data-testid="fl-ffu" title={[ffu, ...c.ffu!.holders].join('\n')}>
+          {ffu}
+        </span>
+      )}
+    </>
   );
 }

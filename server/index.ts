@@ -210,7 +210,6 @@ import { CpuSampler, PAGE_DEFLATE, probePool, timeNextDeflate } from './connectT
 import { PageSockets, PAGE_MAX_PAYLOAD, fromThisMachine } from './pageSockets.ts';
 import { PageOpenQueue } from './pageOpenQueue.ts';
 import { costMark, costSince } from './placeCost.ts';
-import { pageAllStats } from './ffuSlotsView.ts';
 import { CellCensusStore, censusFor, checkCensus, labelOthers, type HubMachineFacts } from './machineCensus.ts';
 import { noLoadTestsOf as censusNoLoadTests } from '../shared/workSettings.ts';
 import type { MachineStats, OtherProjectCount } from '../shared/types.ts';
@@ -2172,7 +2171,7 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
   lap('summaries');
   const accounts = accountsNow();
   lap('accounts');
-  const machineStats = Object.fromEntries(Object.entries(pageAllStats(machines.allStats())).map(([id, s]) => [id, statsForUser(id, s, me.userId)]));
+  const machineStats = Object.fromEntries(Object.entries(machines.allPageStats()).map(([id, s]) => [id, statsForUser(id, s, me.userId)]));
   lap('machineStats');
   const reportList = reports.all();
   lap('reports');

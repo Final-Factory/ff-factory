@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { agentsLine } from '../../../shared/fleet';
 import { benchGlance } from '../../../shared/benchGlance';
 import { playGlance } from '../../../shared/personPlay';
 import { runnerHoldText } from '../../../shared/runnerHold';
@@ -7,7 +8,7 @@ import { api, type JoinAnswer } from '../api';
 import { attempt, sessionsByIds, toast, upsertMachine } from '../store';
 import { displayName, fmtRelative, isUnused, machineGlance, machineLabel, machineTone, navigate, useNow } from '../util';
 import { BenchStopButtons } from './BenchStop';
-import { ComputerPlaces } from './Fleet';
+import { ComputerPlaces, fleetFor } from './Fleet';
 import { NewSandboxModal } from './Modals';
 import { FfuSlotsSection } from './FfuSlots';
 import { GitFacts } from './Git';
@@ -18,12 +19,6 @@ import { PAUSED_STATE } from '../../../shared/availability.ts';
 import { selfRebootChip, selfRebootEligibility } from '../../../shared/selfReboot.ts';
 
 const midTurn = (status: string) => status === 'running' || status === 'starting' || status === 'waiting_permission';
-
-/**
- * A machine's agent limit, as server/machines.ts agentCap has it (w10894): every agent mid-turn there takes one slot; 2
- * standing agents on a machine without sandboxes.
- */
-const agentCap = (m: Machine) => (m.sandboxRoot ? (m.agentLimit ?? (m.maxSandboxes ?? 3) * (m.maxAgentsPerSandbox ?? 2)) : 2);
 
 /**
  * One of the user's Macs or Windows PCs (docs/machines.md): its daemon's state, its clone and its sandboxes. Its
@@ -39,8 +34,6 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
   const [confirmRestart, setConfirmRestart] = useState(false);
   // A redeploy or daemon restart stops every agent there, its sandboxes' too.
   const live = here.filter((s) => s.kind !== 'standing' && midTurn(s.status)).length;
-  // What its agent cap counts: sandbox and standing agents mid-turn.
-  const running = here.filter((s) => midTurn(s.status)).length;
   const g = m.git;
 
   const redeploy = async () => {
@@ -60,6 +53,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
   const purpose = isUnused(m.purpose) ? undefined : displayName(m);
   // An offline computer's page says since when: "Offline" alone over an empty page was a dead end (a fresh critic).
   const seen = m.online ? undefined : m.lastSeen ? `last seen ${fmtRelative(m.lastSeen, now)}` : 'never connected';
+  const computer = fleetFor(app).find((c) => (c.machine ?? c.daemon)?.id === m.id);
   const [details, setDetails] = useDetailsOpen('machine');
   // A person playing Final Factory there (w1894), as its daemon's last stats said.
   const play = m.online ? app.machineStats?.[m.id]?.personPlay : undefined;
@@ -170,7 +164,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
           <div className="unity-bar">
             <Chip tone={machineTone(m)}>{machineLabel(m)}</Chip>
             <span className="dim small ellipsis">
-              {m.online ? `${running}/${agentCap(m)} agents running` : seen}
+              {m.online ? ((computer && agentsLine(computer)) ?? `${live + here.filter((s) => s.kind === 'standing' && midTurn(s.status)).length} agents running`) : seen}
               {m.statusDetail && m.status === 'ready' ? ` · ${m.statusDetail}` : ''}
             </span>
           </div>

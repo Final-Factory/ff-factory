@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { FFU_SLOT_WAIT_GRACE_MS, ffuSlotMain, readFfuSlotsReport, readSlotState, realFfuSlotDeps, slotCheckout, slotsReport, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
-import { ffuSlotLines, pageAllStats, pageStats } from './ffuSlotsView.ts';
+import { ffuSlotLines, pageStats } from './ffuSlotsView.ts';
 import { installLeftoverSettings, planInstallLeftovers } from './installLeftovers.ts';
 import type { FfuSlotsReport, MachineStats } from '../shared/types.ts';
 
@@ -165,7 +165,6 @@ test('w5912: the page gets the ffu slots without their why sentence; the portal 
   assert.ok(page.ffuSlots!.slots.every((s) => !('why' in s)));
   assert.equal(page.ffuSlots!.slots[1].stale, true);
   assert.ok(REPORT.slots.every((s) => s.why), 'the stored report is not changed');
-  const all = pageAllStats({ a: stats, b: { at: stats.at } as unknown as MachineStats });
-  assert.equal(all.b.ffuSlots, undefined);
-  assert.ok(JSON.stringify(all).length < JSON.stringify({ a: stats }).length);
+  assert.equal(pageStats({ at: stats.at } as unknown as MachineStats).ffuSlots, undefined);
+  assert.ok(JSON.stringify(page).length < JSON.stringify(stats).length);
 });

@@ -155,7 +155,7 @@ function fleetBase(s: AppState): AppState {
       machine('m3', { platform: 'darwin', online: false, lastSeen: min(180) }),
     ],
     machineStats: {
-      lothdesktop: stats(22, 41, 64, { name: 'NVIDIA GeForce RTX 4080', memTotalMiB: 16376, memUsedMiB: 6100, utilPct: 18 }),
+      lothdesktop: { ...stats(22, 41, 64, { name: 'NVIDIA GeForce RTX 4080', memTotalMiB: 16376, memUsedMiB: 6100, utilPct: 18 }), capacity: { agents: { used: 1, limit: 10 } } },
       m5: stats(64, 34, 64, { name: 'Apple M5 Max', memTotalMiB: 65536, memUsedMiB: 9216, utilPct: 71, unified: true }),
     },
   };
@@ -257,7 +257,7 @@ test('fleet: the sidebar groups every computer, with its sandboxes and their age
   const beast = sidebar.getByTestId('fl-group-host');
   await expect(beast.locator('.fl-name')).toHaveText('BEAST');
   await expect(beast.getByTestId('fl-capacity')).toHaveText('1 of 5 sandboxes taken · 1 of 4 editors');
-  await expect(beast.getByTestId('fl-agents-sum')).toHaveText('1 agent, 1 busy');
+  await expect(beast.getByTestId('fl-agents')).toHaveText('Agents: not counted yet, limit 6');
   await expect(beast.getByTestId('meter-CPU')).toHaveText('CPU 38%');
   await expect(beast.getByTestId('meter-GPU')).toHaveText('GPU 45%');
   await expect(beast.getByTestId('meter-Disk')).toHaveText('Disk 1.1T');
@@ -279,7 +279,7 @@ test('fleet: the sidebar groups every computer, with its sandboxes and their age
   await expect(loth.locator('.fl-title')).toContainText('LothDesktop');
   await expect(loth.locator('.fl-title')).toContainText('Windows');
   await expect(loth.getByTestId('fl-capacity')).toHaveText('1 of 3 sandboxes taken · 1 of 2 editors');
-  await expect(loth.getByTestId('fl-agents-sum')).toHaveText('2 agents, 1 busy');
+  await expect(loth.getByTestId('fl-agents')).toHaveText('Agents: 1 used, 9 available of 10');
   const sb1 = loth.getByTestId('fl-sandbox-lothdesktop/sb1');
   // Its label is its name (w575); what it is doing is its live agents' titles, the Working one first.
   await expect(sb1.locator('.row-title')).toHaveText('sb1');
@@ -294,7 +294,7 @@ test('fleet: the sidebar groups every computer, with its sandboxes and their age
 
   // The M5 has no sandbox pool, so no workers; the M3 is offline.
   await expect(sidebar.getByTestId('fl-group-m5').getByTestId('fl-capacity')).toHaveText('no sandboxes');
-  await expect(sidebar.getByTestId('fl-group-m5').getByTestId('fl-agents-sum')).toHaveCount(0);
+  await expect(sidebar.getByTestId('fl-group-m5').getByTestId('fl-agents')).toHaveCount(0);
   await expect(sidebar.getByTestId('fl-group-m3').locator('.fl-meters')).toHaveText('offline · seen 3h ago');
   if (!isMobile(page)) await proof(page, 'sidebar');
 });
@@ -337,7 +337,7 @@ test('fleet: the Overview board shows every computer as a card with its live age
   await expect(board.locator('.board-card')).toHaveCount(4);
   const loth = board.getByTestId('board-lothdesktop');
   await expect(loth.getByTestId('fl-capacity')).toHaveText('1 of 3 sandboxes taken · 1 of 2 editors');
-  await expect(loth.getByTestId('fl-agents-sum')).toHaveText('2 agents, 1 busy');
+  await expect(loth.getByTestId('fl-agents')).toHaveText('Agents: 1 used, 9 available of 10');
   // Free sandboxes are one line of chips on the board; the requester shows on each agent.
   await expect(loth.getByTestId('fl-free-line')).toHaveText(/FREE\s*sb2/);
   await expect(loth.getByTestId('fl-agent').filter({ hasText: 'Review the nightly report' })).toContainText('Lothsahn');
@@ -487,7 +487,7 @@ test("fleet: BEAST's own daemon holds its sandboxes: they stay under BEAST, and 
   await expect(beast.getByTestId('fl-os')).toHaveText('Windows · host');
   // Its limits are the daemon's pool now (max_sandboxes 5, max_unity 4).
   await expect(beast.getByTestId('fl-capacity')).toHaveText('1 of 5 sandboxes taken · 1 of 4 editors');
-  await expect(beast.getByTestId('fl-agents-sum')).toHaveText('1 agent, 1 busy');
+  await expect(beast.getByTestId('fl-agents')).toHaveText('Agents: not counted yet, limit 6');
   const play = beast.getByTestId('fl-sandbox-beast/agent-a');
   await expect(play.getByTestId('fl-agent')).toContainText(/Honest co-op: BEAST client\s*busy\s*1m/);
   await expect(beast.getByTestId('fl-sandbox-beast/agent-b').locator('.fl-free')).toHaveText('FREE');
@@ -792,7 +792,7 @@ test('fleet: each machine says its bench lock mode, Exclusive, Shared or Free, w
   );
   expect(cut, 'bench lines cut short or past the card on the board').toEqual([]);
   // The lock line never widens a card's head: the agent count beside the name stays where it is without it (critic).
-  const countAt = () => board.locator('.board-card [data-testid="fl-agents-sum"]').evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().right)));
+  const countAt = () => board.locator('.board-card [data-testid="fl-agents"]').evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().right)));
   const withLine = await countAt();
   await page.addStyleTag({ content: '.fl-bench { display: none !important; }' });
   expect(withLine, 'the agent counts stay put beside a long bench line').toEqual(await countAt());
