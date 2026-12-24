@@ -761,6 +761,11 @@ other holders, and the take's sum left them out. A holder whose take is newer th
 counts as building in that sum. Placement counts them too: the slot report's
 `pendingGB` (sent where admission is `on`) and 14 GB for each FFU worker placed there that holds no slot yet come off the free
 space before the 30 GB floor is checked, so further FFU work goes to another computer or stays Queued.
+Only a worker about to build counts as holding no slot yet: one started in the last 30 minutes and still in its turn that has not
+given its slot back (`released` in the slot report), or one that asked for a slot within 3 minutes of the report. The daemon asks
+for each ffu worker it starts, so before this one resumed only to read its CI, and refused, held 14 GB for 30 minutes after it
+finished (m3, 2026-12-24 06:47Z). The portal's log says `disk hold (w10337): <computer>: <why>` with the workers counted, every
+10 minutes while such a hold lasts: count these.
 
 **A take is admitted by the disk its cold build needs (w8726, part of w8623).** The 40 GB check above covers only a NEW slot,
 yet a take of an existing slot whose target is empty, or was emptied by the clean-up, starts the same cold build: on m3 on

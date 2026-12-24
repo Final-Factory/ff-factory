@@ -148,6 +148,13 @@ test('w7753: a worker started since the ffu slot report, on an open FFU request,
   const pc = agents.places().find((c) => c.id === 'pc');
   assert.ok(pc, 'the machine is placed');
   assert.equal(pc.ffuPlaced, 1, 'f1 (FFU, started since the report) counts; g1 (another repo) does not');
+  // w10337: its turn ended (it waits for its CI or a person): it is not about to build.
+  const f1 = handles.get('f1')!;
+  const wasRunning = f1.info;
+  f1.info = { ...wasRunning, status: 'idle' };
+  assert.equal(agents.places().find((c) => c.id === 'pc')?.ffuPlaced, undefined, 'its turn ended: it no longer counts');
+  f1.info = { ...wasRunning, status: 'starting' };
+  assert.equal(agents.places().find((c) => c.id === 'pc')?.ffuPlaced, 1, 'starting: it counts');
   store.putWork({ ...store.work.get('w1')!, status: 'done' } as WorkItem);
   assert.equal(agents.places().find((c) => c.id === 'pc')?.ffuPlaced, undefined, 'its request closed: it no longer counts');
 });
