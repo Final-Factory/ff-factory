@@ -12,6 +12,7 @@ import { splitFolderState } from '../shared/folderState.ts';
 import { LIGHT_DIR, LightFolders, bareRemote, isLightId, isNetworkRemote, lightName, looseFiles, onlyHere, processesIn, reposIn, scanRepos, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { capacityLines, hasRoomFor, type Computer } from './placement.ts';
+import { pinnedOps } from './fsLink.ts';
 import { LIGHT_GRACE_MS, PlaceAgain, type PlaceAgainDeps, leftLightFolder, movedNote } from './placeAgain.ts';
 import { ROOM_WAIT } from './resumeMove.ts';
 import type { Machine, MachineSandbox, SessionInfo } from '../shared/types.ts';
@@ -90,18 +91,16 @@ test('w5924: a light folder whose clone holds unpushed commits, uncommitted file
     fs.mkdirSync(path.join(a3, 'a', 'b', 'c', 'files'), { recursive: true });
     fs.writeFileSync(path.join(a3, 'a', 'b', 'c', 'files', 'f.txt'), 'x');
     fs.mkdirSync(path.join(a3, 'x', 'y', 'z', 'w', 'v', 'repo', '.git'), { recursive: true });
-    const far = 'abcdefghijklmn'.split('');
-    fs.mkdirSync(path.join(a3, 'y', ...far, 'repo', '.git'), { recursive: true });
     fs.mkdirSync(path.join(a3, 'node_modules', 'pkg', 'lib'), { recursive: true });
     // w6031 (the w6046 review): a clone directly inside a cache (build/ffr) is found; deeper in a cache is not walked.
     const inCache = path.join(a3, 'target', 'ffr');
     fs.mkdirSync(path.join(inCache, '.git'), { recursive: true });
     fs.mkdirSync(path.join(a3, 'target', 'debug', 'deps', 'x', '.git'), { recursive: true });
-    const scan = scanRepos(a3, 3);
+    const scan = scanRepos(a3);
     assert.deepEqual([...scan.repos].sort(), [build, deep, inCache].sort(), 'the clone 4 levels down, the one named build and target/ffr');
-    assert.deepEqual(scan.unsure, [path.join(a3, 'x', 'y', 'z', 'w'), path.join(a3, 'y', 'a', 'b', 'c')], 'past the depth with folders inside: unsure; a folder of files only is not');
+    assert.deepEqual(scan.unsure, [path.join(a3, 'x', 'y', 'z', 'w')], 'past the depth with folders inside: unsure; a folder of files only is not');
     const none: GitRun = async () => ({ code: 0, stdout: '', stderr: '' });
-    assert.deepEqual(await unsavedWork(a3, none), [`${path.join('y', ...far.slice(0, 12))}: could not be searched to the end for clones (too deep or unreadable)`]);
+    assert.deepEqual(await unsavedWork(a3, none), [`${path.join('x', 'y', 'z', 'w')}: could not be searched to the end for clones (too deep or unreadable)`]);
     await assert.rejects(new LightFolders({ root: () => root, git: none }).remove('agent3'), /delete refused: light folder agent3/, 'unsure: never deleted');
     assert.ok(fs.existsSync(deep));
     assert.deepEqual(scanRepos(path.join(root, 'gone')), { repos: [], unsure: [] }, 'a folder that is gone holds nothing');
@@ -1135,6 +1134,28 @@ test('w10897: a waiting worker\'s loose files are copied to its temp folder befo
   assert.ok(!fs.existsSync(c.dir));
 });
 
+test('w10897: a pinned copy takes only the file that was looked at, never over another or into a link', async (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-pinned-copy-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const from = path.join(root, 'a.txt');
+  fs.writeFileSync(from, 'one');
+  const st = fs.lstatSync(from);
+  const copy = (to: string, over: { size?: number; from?: string } = {}) => pinnedOps(root, path.join(root, to), { make: true }, [{ op: 'copy', name: 'a.txt', from, size: st.size, mtimeMs: st.mtimeMs, ...over }]);
+  await copy('good');
+  assert.equal(fs.readFileSync(path.join(root, 'good', 'a.txt'), 'utf8'), 'one');
+  assert.equal(Math.round(fs.statSync(path.join(root, 'good', 'a.txt')).mtimeMs), Math.round(st.mtimeMs));
+  await assert.rejects(copy('grown', { size: 2 }), /changed while it was copied/);
+  await assert.rejects(copy('folder', { from: root }));
+  fs.mkdirSync(path.join(root, 'full'));
+  fs.writeFileSync(path.join(root, 'full', 'a.txt'), 'mine');
+  await assert.rejects(copy('full'), /is there already/);
+  assert.equal(fs.readFileSync(path.join(root, 'full', 'a.txt'), 'utf8'), 'mine');
+  fs.mkdirSync(path.join(root, 'else'));
+  fs.symlinkSync(path.join(root, 'else'), path.join(root, 'link'), 'junction');
+  await assert.rejects(copy('link/in'), /is a link or a junction/);
+  assert.deepEqual(['full', 'grown', 'else'].map((d) => fs.readdirSync(path.join(root, d))), [['a.txt'], [], []]);
+});
+
 test('w10897: a link among loose files, too many bytes, or a temp folder that is a link keeps the folder', async (t) => {
   const c = plainFolder(t);
   const { lf } = c;
@@ -1144,8 +1165,24 @@ test('w10897: a link among loose files, too many bytes, or a temp folder that is
   c.write('notes.md');
   const retire = () => lf.remove('agent1', { retire: true, loose: { to, warn: false } });
   const unlink = (p: string) => (process.platform === 'win32' ? fs.rmdirSync(p) : fs.unlinkSync(p));
+  // Another program swaps a folder of the copy for a link before the copy is taken back.
+  c.write('look/x.png');
+  fs.mkdirSync(path.join(other, 'in'));
+  fs.writeFileSync(path.join(other, 'in', 'x.png'), 'theirs');
+  let asked = 0;
+  const swap = () => {
+    if (!asked++) return 0;
+    fs.renameSync(path.join(to, 'from-agent1', 'look'), path.join(c.root, 'aside'));
+    fs.symlinkSync(path.join(other, 'in'), path.join(to, 'from-agent1', 'look'), 'junction');
+    return 1;
+  };
+  await assert.rejects(lf.remove('agent1', { retire: true, loose: { to, warn: false }, busy: swap }), /1 agent\(s\) run/);
+  assert.equal(fs.readFileSync(path.join(other, 'in', 'x.png'), 'utf8'), 'theirs', 'nothing behind the link was removed');
+  fs.rmSync(to, { recursive: true, force: true });
+  fs.rmSync(path.join(other, 'in'), { recursive: true });
+  fs.rmSync(path.join(c.dir, 'look'), { recursive: true });
   fs.symlinkSync(other, to, 'junction');
-  await assert.rejects(retire(), /not copied: .*no plain folder/);
+  await assert.rejects(retire(), /not copied: .*is a link or a junction/);
   assert.deepEqual(fs.readdirSync(other), []);
   unlink(to);
   fs.symlinkSync(other, path.join(c.dir, 'link'), 'junction');

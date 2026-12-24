@@ -4,7 +4,7 @@ import type { Borrowers } from '../server/borrowers.ts';
 import { removeTree, run } from '../server/proc.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { RETIRED_HELD } from '../server/lightCap.ts';
-import { copyLoose, LOOSE_FILES_MAX, looseState, type LooseCopy } from './looseCopy.ts';
+import { copyLoose, dropCopy, LOOSE_FILES_MAX, looseState, type LooseCopy } from './looseCopy.ts';
 import { ATTACHMENT_ID, INBOX_DIR } from '../shared/attachments.ts';
 import { UNCHECKED, withFolderState } from '../shared/folderState.ts';
 import { folderMark, unsavedItems } from './folderState.ts';
@@ -49,7 +49,7 @@ export interface RepoScan {
 }
 
 /** Deeper than any folder a worker makes; 3 kept beast/agent16 for eight readable files five levels down (w10897). */
-const SCAN_DEPTH = 12;
+const SCAN_DEPTH = 3;
 
 /**
  * Scans `dir` for git repositories, `depth` levels down. A folder it does not walk into is still checked for a `.git` of its
@@ -169,11 +169,11 @@ async function unpushedCommits(repo: string, git: GitRun): Promise<number> {
  * remote branch has, a stash. A repository git cannot read counts as holding work (a delete then refuses). `over`: as for
  * `onlyHere`, which then looks at the commits.
  */
-export async function unsavedWork(dir: string, git: GitRun = realGit, over?: Unsaved): Promise<string[]> {
+export async function unsavedWork(dir: string, git: GitRun = realGit, over?: Unsaved, walked = !!over): Promise<string[]> {
   const found: string[] = [];
   const scan = scanRepos(dir);
-  // `over` goes with onlyHere, whose walk has no depth and finds the clones and unreadable folders itself.
-  if (!over) for (const d of scan.unsure) found.push(`${path.relative(dir, d) || '.'}: could not be searched to the end for clones (too deep or unreadable)`);
+  // `walked` goes with onlyHere, whose walk has no depth and finds the clones and unreadable folders itself.
+  if (!walked) for (const d of scan.unsure) found.push(`${path.relative(dir, d) || '.'}: could not be searched to the end for clones (too deep or unreadable)`);
   for (const repo of scan.repos) {
     const rel = path.relative(dir, repo) || '.';
     const status = await git(repo, ['status', '--porcelain', '--untracked-files=normal', '-z']);
@@ -694,7 +694,7 @@ export class LightFolders {
     const mark = over || (o.saved && !o.retire) ? await folderMark(p, git) : undefined;
     const cleared = !!o.saved && mark === o.saved;
     if (over && !cleared) await this.refuseUnsaved(id, p, git, mark);
-    const unsaved = o.force || (over && o.over !== 'warn') || cleared ? [] : await unsavedWork(p, this.o.git);
+    const unsaved = o.force || (over && o.over !== 'warn') || cleared ? [] : await unsavedWork(p, this.o.git, undefined, !!o.retire);
     if (unsaved.length) throw new Error(`delete refused: light folder ${id} holds work its remotes lack (${unsaved.join('; ')}); nothing was deleted`);
     const lack = (what: string[]) => new Error(`delete refused: light folder ${id} holds what a new clone would lack (${what.join('; ')}); nothing was deleted`);
     const loose: string[] = [];
@@ -703,7 +703,7 @@ export class LightFolders {
     const state = looseState(p, loose);
     if (typeof state === 'string') throw lack([outside(loose, ` (not copied: ${state})`)]);
     if (loose.length && o.loose?.warn) throw lack([outside(loose, ` (would copy ${loose.length} file(s), ${(state.bytes / 1e6).toFixed(1)} MB, to ${o.loose.to}: lightFolderCap loose "warn", w10897)`)]);
-    const held = o.retire ? await reposHeld(p, this.o.git) : [];
+    let held = o.retire ? await reposHeld(p, this.o.git) : [];
     // Even one with all its work pushed lends its objects to clones elsewhere (w11049).
     const lent = o.force ? undefined : await this.o.borrowers?.of(p);
     if (lent) throw new Error(`delete refused: light folder ${id}: ${lent.why}; nothing was deleted`);
@@ -725,9 +725,14 @@ export class LightFolders {
           throw lack([outside(loose, ` (not copied: ${e.message})`)]);
         });
         // What changed or came while they were copied is in the folder only. Asked before the move: a folder moved aside that could not be moved back would be deleted as trash.
-        const again = await looseFiles(p, scanRepos(p).repos, LOOSE_FILES_MAX + 1);
-        const after = again.unread || again.hidden.length ? '' : looseState(p, again.loose);
+        const files: string[] = [];
+        const since = [...(await unsavedWork(p, this.o.git, undefined, true)), ...(await onlyHere(p, this.o.git, undefined, files))];
+        if (since.length) throw lack(since);
+        const after = looseState(p, files);
         if (typeof after === 'string' || after.mark !== state.mark) throw lack([outside(loose, ' (they changed while they were copied)')]);
+        held = await reposHeld(p, this.o.git);
+        const runs = await (this.o.places ?? procPlaces)().catch(() => undefined);
+        if (!runs || processesIn(p, runs).length) throw new Error(`delete refused: a program runs in light folder ${id} now, or that could not be read; nothing was deleted`);
         const now = o.busy?.() ?? 0;
         if (now) throw new Error(`delete refused: ${now} agent(s) run in light folder ${id} now; nothing was deleted`);
       }
@@ -744,7 +749,7 @@ export class LightFolders {
       return `Deleted light folder ${id} (${p}).${left}${held.length ? `${RETIRED_HELD}${held.join('; ')}` : ''}`;
     } finally {
       // Refused after the copy: the folder still has the files.
-      if (copy) await removeTree(copy.dir).catch(() => undefined);
+      if (copy) await dropCopy(copy);
       this.deleting.delete(id);
       this.o.onChange?.();
     }

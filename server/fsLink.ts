@@ -256,7 +256,10 @@ export type OwnFolder = { real: string; dev: bigint; ino: bigint };
  * does not narrow it: fchmod on macOS and Linux; Windows has no modes), `keepMode` takes it from a regular file already at the
  * name instead (looked at in the pinned folder, so never a link's target), and `exec` makes it executable wherever readable.
  */
-export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boolean; mode?: number; keepMode?: boolean; exec?: boolean } | { op: 'remove'; name: string };
+export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boolean; mode?: number; keepMode?: boolean; exec?: boolean } | { op: 'remove'; name: string } | PinnedCopy | { op: 'rmdir'; name: string };
+
+/** Copies the plain file `from` (`size` bytes, not changed since `mtimeMs`) to a new file `name`, flushed to disk; `from` is refused when it is anything else (w10897). `rmdir` removes an empty folder, or a link itself. */
+export type PinnedCopy = { op: 'copy'; name: string; from: string; size: number; mtimeMs: number };
 
 /**
  * The child pinnedOps runs (plain JavaScript for `node -e`). It moves its own working folder onto the root, then down one level
@@ -308,6 +311,30 @@ const unlink = (n) => { try { fs.unlinkSync(n); } catch (e) { if (e.code !== 'EN
 for (const o of a.ops) {
   if (o.name.includes('/') || o.name.includes('\\') || o.name === '.' || o.name === '..') no(o.name + ' is not a plain name');
   if (o.op === 'remove') { unlink(o.name); continue; }
+  if (o.op === 'rmdir') { try { fs.rmdirSync(o.name); } catch (e) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'EPERM', 'ENOTDIR'].includes(e.code)) throw e; } continue; }
+  if (o.op === 'copy') {
+    // O_NONBLOCK: a FIFO put at the name is opened at once and refused below
+    const src = fs.openSync(o.from, win ? 'r' : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const tmp = '.' + crypto.randomBytes(12).toString('hex') + '.tmp';
+    let made = false;
+    try {
+      const st = fs.fstatSync(src);
+      if (!st.isFile() || st.size !== o.size || st.mtimeMs !== o.mtimeMs || fold(fs.realpathSync.native(o.from)) !== fold(o.from)) no(o.from + ' changed while it was copied');
+      const fd = fs.openSync(tmp, 'wx', 0o600 | (st.mode & 0o777));
+      made = true;
+      try {
+        const b = Buffer.alloc(1 << 20);
+        let at = 0;
+        for (let n; (n = fs.readSync(src, b, 0, b.length, null)) > 0; at += n) for (let w = 0; w < n; ) w += fs.writeSync(fd, b, w, n - w);
+        if (at !== o.size) throw new Error(o.from + ' was not copied whole');
+        fs.futimesSync(fd, st.atime, st.mtime);
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      if (fs.lstatSync(o.name, { throwIfNoEntry: false })) throw new Error(o.name + ' is there already');
+      fs.renameSync(tmp, o.name);
+    } catch (e) { if (made) { try { fs.unlinkSync(tmp); } catch {} } throw e; } finally { fs.closeSync(src); }
+    continue;
+  }
   let mode = o.mode;
   if (mode !== undefined && o.keepMode) { const st = fs.lstatSync(o.name, { throwIfNoEntry: false }); if (st && st.isFile()) mode = st.mode & 0o7777; }
   if (mode !== undefined && o.exec) mode |= 0o100 | ((mode & 0o044) >> 2);
@@ -334,15 +361,15 @@ for (const o of a.ops) {
  * makes is made inside the level checked above it, never through a link swapped in there. A child of its own, not the
  * daemon's working folder: the daemon starts programs from another thread, which would start them in the worker's folder.
  * A rejection carries why; `code` ENOENT when a level is missing and `make` was not asked. Asynchronous: the loop is never held
- * (10 s at most).
+ * (10 s at most, or `timeoutMs`).
  */
-export function pinnedOps(root: string, folder: string, opts: { make?: boolean }, ops: PinnedOp[]): Promise<void> {
+export function pinnedOps(root: string, folder: string, opts: { make?: boolean; timeoutMs?: number }, ops: PinnedOp[]): Promise<void> {
   const rel = path.relative(path.resolve(root), path.resolve(folder));
   if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`)) return Promise.reject(new Error(`${folder} is not inside ${root}`));
   const parts = rel === '' ? [] : rel.split(path.sep);
   const arg = JSON.stringify({ root: path.resolve(root), parts, make: opts.make === true, ops });
   return new Promise((resolve, reject) => {
-    const child = execFile(process.execPath, ['-e', PINNED_CHILD], { cwd: path.resolve(root), timeout: 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16 }, (err, _out, stderr) => {
+    const child = execFile(process.execPath, ['-e', PINNED_CHILD], { cwd: path.resolve(root), timeout: opts.timeoutMs ?? 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16 }, (err, _out, stderr) => {
       if (!err) return resolve();
       const why = String(stderr).trim().split('\n').slice(-1)[0] || err.message;
       reject(Object.assign(new Error(`${folder}: ${why}`), (err as { code?: unknown }).code === 3 ? { code: 'ENOENT' } : {}));

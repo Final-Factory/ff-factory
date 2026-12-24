@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { removeTree } from '../server/proc.ts';
+import { pinnedOps, type PinnedCopy, type PinnedOp } from '../server/fsLink.ts';
 
 /**
  * Files a waiting worker left in its light agent folder outside every repository (w10897): notes, stills, small scripts. They
@@ -19,6 +19,9 @@ export interface LooseState {
 
 export interface LooseCopy {
   dir: string;
+  /** The folder the temp folders are in. */
+  root: string;
+  files: string[];
 }
 
 /** Whether `p` is itself, no link to elsewhere. By its real path: on Windows lstat calls a junction a plain folder. */
@@ -46,29 +49,46 @@ export function looseState(dir: string, files: string[]): LooseState | string {
   return { files, bytes, mark: marks.join('\n') };
 }
 
-/** Copy the files into a new folder `name` in the temp folder `temp` (made when it is gone). Throws, and leaves no copy, when one cannot be copied whole. */
+/**
+ * Copy the files into a new folder `name` in the temp folder `temp` (made when it is gone). Throws, and leaves no copy, when one
+ * cannot be copied whole. The worker's programs can write in `temp`, so a link swapped in there while the copy runs must not lead
+ * the daemon's writes elsewhere: every folder is made and written by pinnedOps, which holds the folder it checked.
+ */
 export async function copyLoose(dir: string, state: LooseState, temp: string, name: string): Promise<LooseCopy> {
-  if (!fs.existsSync(temp)) fs.mkdirSync(temp);
-  // Its worker could write there: a link must not lead the daemon's copy elsewhere.
-  if (!fs.lstatSync(temp).isDirectory() || !isPlain(temp)) throw new Error(`${temp} is no plain folder`);
-  let to = path.join(temp, name);
   // A folder of this number went before: its files stay. A dangling link counts as there.
-  if (fs.lstatSync(to, { throwIfNoEntry: false })) to = `${to}-${Date.now()}`;
-  fs.mkdirSync(to);
+  if (fs.lstatSync(path.join(temp, name), { throwIfNoEntry: false })) name = `${name}-${Date.now()}`;
+  const to = path.join(temp, name);
+  const real = fs.realpathSync.native(dir);
+  const at = new Map<string, PinnedCopy[]>();
+  for (const f of state.files) {
+    const st = fs.lstatSync(path.join(dir, f));
+    const ops = at.get(path.dirname(f)) ?? [];
+    ops.push({ op: 'copy', name: path.basename(f), from: path.join(real, f), size: st.size, mtimeMs: st.mtimeMs });
+    at.set(path.dirname(f), ops);
+  }
+  const copy = { dir: to, root: path.dirname(temp), files: state.files };
   try {
-    for (const f of state.files) {
-      const from = path.join(dir, f);
-      const at = path.join(to, f);
-      const st = await fs.promises.lstat(from);
-      if (!st.isFile()) throw new Error(`${f} is a link or no plain file`);
-      await fs.promises.mkdir(path.dirname(at), { recursive: true });
-      await fs.promises.copyFile(from, at, fs.constants.COPYFILE_EXCL);
-      await fs.promises.utimes(at, st.atime, st.mtime);
-      if ((await fs.promises.lstat(at)).size !== st.size) throw new Error(`${f} was not copied whole`);
-    }
-    return { dir: to };
+    for (const [d, ops] of at) await pinnedOps(copy.root, path.join(to, d), { make: true, timeoutMs: 120_000 }, ops);
+    return copy;
   } catch (e) {
-    await removeTree(to).catch(() => undefined);
+    await dropCopy(copy);
     throw e;
   }
+}
+
+/** Remove a copy that is not needed: its files by name and the folders they leave empty, never through a link put there. */
+export async function dropCopy(copy: LooseCopy): Promise<void> {
+  const folders = new Map<string, PinnedOp[]>();
+  const opsOf = (d: string) => folders.get(d) ?? folders.set(d, []).get(d)!;
+  for (const f of copy.files) {
+    opsOf(path.dirname(f)).push({ op: 'remove', name: path.basename(f) });
+    for (let d = path.dirname(f); d !== '.'; d = path.dirname(d)) opsOf(path.dirname(d));
+  }
+  const depth = (d: string) => (d === '.' ? 0 : d.split(path.sep).length);
+  // The deepest first: each is empty, and removed from the one above it, once its own files went.
+  for (const d of [...folders.keys()].sort((a, b) => depth(b) - depth(a))) {
+    await pinnedOps(copy.root, path.join(copy.dir, d), {}, folders.get(d)!).catch(() => undefined);
+    if (d !== '.') opsOf(path.dirname(d)).push({ op: 'rmdir', name: path.basename(d) });
+  }
+  await pinnedOps(copy.root, path.dirname(copy.dir), {}, [{ op: 'rmdir', name: path.basename(copy.dir) }]).catch(() => undefined);
 }
