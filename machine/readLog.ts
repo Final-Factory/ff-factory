@@ -31,12 +31,13 @@
  * (its uid, no no_new_privs, its own unit's cgroup). The daemon speaks the same lines there. There is no own child: an
  * unprivileged daemon cannot mark a file system, so without the unit the read log is off and says so, hourly.
  */
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
+import { startPiped, type PipedChild } from '../server/pipedChild.ts';
 import { csHelper } from './csHelper.ts';
 import { sessionTokensDir } from './ghApp.ts';
 import { LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, MAIN_DAEMON_SERVICE, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, readLogInstance, type ReadLogInstance } from './readLogNames.ts';
@@ -386,7 +387,7 @@ export interface ReadLogDeps {
   /** The helper's exe; csHelper by default. */
   helper?: () => string | undefined;
   /** Starts the helper; node's spawn by default. */
-  start?: (exe: string, args: string[]) => ChildProcess;
+  start?: (exe: string, args: string[]) => PipedChild;
   /** Tests only: FFREADLOG_TRACE for the helper (its decisions, and opens by unfollowed pids of paths containing this). The
    *  daemon never sets it, and the helper is started without the variable whatever the daemon's own environment holds. */
   trace?: string;
@@ -678,7 +679,7 @@ export class ReadLog {
     if (this.trying) return;
     this.trying = true;
     const name = this.d.session ?? READ_LOG_SESSION;
-    let child: ChildProcess;
+    let child: PipedChild;
     try {
       child = this.spawnHelper(exe, ['--client', name]);
     } catch (e) {
@@ -732,8 +733,8 @@ export class ReadLog {
     });
   }
 
-  private spawnHelper(exe: string, args: string[]): ChildProcess {
-    return (this.d.start ?? ((e, a) => spawn(e, a, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env: helperEnv(process.env, this.d.trace) })))(exe, args);
+  private spawnHelper(exe: string, args: string[]): PipedChild {
+    return (this.d.start ?? ((e, a) => startPiped(e, a, helperEnv(process.env, this.d.trace))))(exe, args);
   }
 
   /** The daemon's own child: what an elevated daemon (UAC off) can run, and an unelevated one is refused (w6989). */

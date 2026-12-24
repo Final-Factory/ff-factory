@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { startSlotHomes } from '../server/claudeHome.ts';
 import { probeBaseline } from './baseline.ts';
+import { sweepClosedClones } from './closedCloneRescue.ts';
+import { sweepPausedClones } from './pausedClones.ts';
 import { playersBroker } from './playersBroker.ts';
 import { SlotLeavings, type LeavingsOptions } from './slotLeavings.ts';
 
@@ -97,4 +100,29 @@ test('w11127: the hello\'s tool probes check the pinned tools without a realpath
   assert.equal(value.tools.gh, '1.2.3');
   assert.ok(ran.includes('git'));
   assert.deepEqual(asked, []);
+});
+
+test('w11127: the sweeps of stopped and closed workers\' clones make no realpath on the event loop', async (t) => {
+  const root = tmp(t);
+  const session = path.join(root, 'tmp', 'ffa-1234abcd');
+  const clone = path.join(session, 'ffu');
+  const borrower = path.join(session, 'borrower');
+  fs.mkdirSync(clone, { recursive: true });
+  const git = (dir: string, ...a: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=dev', '-c', 'user.email=1+dev@users.noreply.github.com', '-c', 'commit.gpgsign=false', ...a], { stdio: 'pipe' });
+  git(clone, 'init', '-q');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'a\n');
+  git(clone, 'add', '.');
+  git(clone, 'commit', '-qm', 'only here');
+  const lines: string[] = [];
+  const base = { root, tempRoots: [path.join(root, 'tmp')], low: false, still: () => true, user: async () => undefined, size: async (d: string) => (d.endsWith('.git') ? 1 : 1e9), log: (l: string) => void lines.push(l), now: () => Date.now() + 30 * 24 * 60 * 60_000 };
+
+  const paused = await realpathsOnLoop(t, () => sweepPausedClones({ ...base, paused: [session], remove: false }));
+  assert.deepEqual(paused.value.map((d) => d.dir), [clone], lines.join('\n'));
+  assert.deepEqual(paused.asked, []);
+
+  git(session, 'clone', '-q', '--shared', clone, borrower);
+  git(borrower, 'remote', 'set-url', 'origin', 'https://github.com/o/r.git');
+  const closed = await realpathsOnLoop(t, () => sweepClosedClones({ ...base, closed: [session], act: false, guard: () => undefined, isPrivate: async () => true, rescue: async () => assert.fail('nothing is saved') }));
+  assert.ok(lines.some((l) => l.includes(`another clone lives off it (${borrower})`)), lines.join('\n'));
+  assert.deepEqual(closed.asked, []);
 });

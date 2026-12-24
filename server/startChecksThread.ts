@@ -1,5 +1,7 @@
 // The thread of startChecks.ts (w11127): the daemon's start-up steps that ask where a path really is, as they are.
 import { probeTools } from '../machine/baseline.ts';
+import { dependents } from '../machine/closedCloneRescue.ts';
+import { sameFolder, trulyWithin, workerFolders } from '../machine/pausedClones.ts';
 import { holdsLeases, playerSlots } from '../machine/playersBroker.ts';
 import { pinnedRust } from '../machine/sharedCaches.ts';
 import { asideStands, leavingLook, leavingNames } from '../machine/slotLeavings.ts';
@@ -15,6 +17,10 @@ const CHECKS = {
   leavingLook,
   asideStands,
   probeTools,
+  dependents,
+  sameFolder,
+  trulyWithin,
+  workerFolders,
   pinnedRust: (root: string | undefined, appDir: string) => {
     let why = 'not found';
     const found = pinnedRust(root, appDir, process.platform, { why: (w) => (why = w) });
