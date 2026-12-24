@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { SessionInfo } from '../shared/types.ts';
+import type { AppState, SessionInfo, WorkItem } from '../shared/types.ts';
+import { dropKeptParts, partsHave } from '../shared/pageParts.ts';
 import { mergeSessions, sessionsHave } from '../shared/pageSessions.ts';
-import { keepsOnPage, PAGE_OMITTED_SESSION_FIELDS, PAGE_RESULT_KEEP_MS, PAGE_SANDBOX_RECENT, PAGE_SESSION_KEEP_MS, pageNamedSessions, pageSession, pageSessions, PageSessionsCache, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
+import { keepsOnPage, PAGE_OMITTED_SESSION_FIELDS, PAGE_OMITTED_WORK_FIELDS, PAGE_RESULT_KEEP_MS, PAGE_SANDBOX_RECENT, PAGE_SESSION_KEEP_MS, pageNamedSessions, pageSession, pageSessions, PageSessionsCache, pageWork, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
 import { PageSockets } from './pageSockets.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -70,6 +71,33 @@ test('w5861: no code the page runs reads a session field the page state leaves o
   assert.deepEqual(read, [], `page code reads ${read.join(', ')}: take it off PAGE_OMITTED_SESSION_FIELDS (server/pageState.ts)`);
   // And lastResult, which it does read (shared/workState.ts), is never on that list.
   assert.equal((PAGE_OMITTED_SESSION_FIELDS as readonly string[]).includes('lastResult'), false);
+});
+
+test('w10772: no code the page runs reads a request field the page is not sent', () => {
+  // Words in comments, and in the dictation word list of shared/voice.ts, are no reads.
+  const text = pageSources()
+    .map((f) => fs.readFileSync(f, 'utf8'))
+    .join('\n')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|\s)\/\/.*$/gm, '')
+    .replace('subagent, handoff, Tailscale', '');
+  const read = PAGE_OMITTED_WORK_FIELDS.filter((k) => new RegExp(`\\b${k}\\b`).test(text));
+  assert.deepEqual(read, [], `page code reads ${read.join(', ')}: take it off PAGE_OMITTED_WORK_FIELDS (server/pageState.ts)`);
+  // The stripping above leaves the reads there are.
+  for (const k of ['brief', 'log', 'needsYou', 'handedUp']) assert.match(text, new RegExp(`\\.${k}\\b`), k);
+});
+
+test('w10772: a request goes to the page without those fields, and hashes the same from the state and from a live event', () => {
+  const full = { id: 'w1', title: 't', updatedAt: '2026-11-25T12:00:00Z', humanAsked: true, brief: 'b', log: [{ at: 'x', text: 'l' }], findings: [{ text: 'long report' }], gateResumes: ['x'] } as unknown as WorkItem;
+  const p = pageWork(full);
+  for (const k of PAGE_OMITTED_WORK_FIELDS) assert.equal(k in p, false, k);
+  assert.deepEqual(p, { id: 'w1', title: 't', updatedAt: '2026-11-25T12:00:00Z', brief: 'b', log: [{ at: 'x', text: 'l' }] });
+  // The ledger's own copy is untouched.
+  assert.equal(full.findings?.length, 1);
+  // A page holding the live event's copy reconnects: the server, hashing the state's copy, sends it nothing again.
+  const held = { work: [JSON.parse(JSON.stringify(pageWork(full)))] } as unknown as AppState;
+  const again = dropKeptParts({ work: [pageWork(full)] } as unknown as AppState, partsHave(held) ?? null);
+  assert.deepEqual(again.work ?? [], []);
 });
 
 test('w5861: stateSizes names the biggest parts and session fields', () => {
