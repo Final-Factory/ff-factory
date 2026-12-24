@@ -38,9 +38,13 @@ export async function memOfPids(platform: NodeJS.Platform, pids: number[]): Prom
     }
     return mem;
   }
-  const win = platform === 'win32';
-  const [cmd, args] = win ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsQuery(pids)]] : ['ps', ['-o', 'pid=,rss=', '-p', pids.join(',')]];
-  // `ps` exits 1 when one of the pids is gone and still prints the others
-  const out = await new Promise<string>((done) => execFile(cmd as string, args as string[], { timeout: 20_000, windowsHide: true }, (_e, stdout) => done(String(stdout ?? ''))));
-  return win ? parseByteLines(out) : parsePsMem(out);
+  const opts = { timeout: 20_000, windowsHide: true };
+  return new Promise((done) => {
+    if (platform === 'win32') {
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsQuery(pids)], opts, (_e, out) => done(parseByteLines(String(out ?? ''))));
+    } else {
+      // `ps` exits 1 when one of the pids is gone and still prints the others
+      execFile('ps', ['-o', 'pid=,rss=', '-p', pids.join(',')], opts, (_e, out) => done(parsePsMem(String(out ?? ''))));
+    }
+  });
 }
