@@ -1169,14 +1169,14 @@ export class UnitySlots {
     let a = assess(make(claimed ?? undefined));
     if (this.closed) return a;
     if (a.grant.length && claimed && a.limit !== undefined) {
-      m.claim(a.unityClaimGB);
+      await m.claim(a.unityClaimGB);
       await new Promise((r) => setTimeout(r, this.d.settleMs ?? CLAIM_SETTLE_MS));
-      const c = m.others();
+      const c = await m.others();
       const before = claimed.others;
       a = assess(make({ ...claimed, ciClaimGB: c.ciGB, buildsGB: claimed.buildsGB + c.workersGB - before.workersGB, others: c }));
       if (this.closed) return a;
     }
-    m.claim(a.unityClaimGB);
+    await m.claim(a.unityClaimGB);
     return a;
   }
 

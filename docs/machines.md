@@ -80,6 +80,9 @@ A sandbox agent's start does the same for its slots' ports, its own Git and its 
 before): `HostedSession` keeps the message, and any stop or interrupt, until they are done, and `runSpec` uses each answer
 once, within a minute. What could not be prepared is done by `runSpec` itself.
 
+The looks made every few seconds have a thread of their own (w10397, `server/fsChecks.ts` `quickLook`): the bench queue's
+tickets, read every 2 s for every timer that asks (`machine/ticketLook.ts`), and the Unity memory claims (`machine/memClaims.ts`).
+
 The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
 the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each

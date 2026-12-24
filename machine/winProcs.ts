@@ -10,7 +10,7 @@ import { csHelperAsync } from './csHelper.ts';
 import { cscOffThread } from './cscOffThread.ts';
 
 export type WinProcsAsk = 'procs' | 'commit';
-type Ran = Pick<RunResult, 'code' | 'stdout' | 'stderr'>;
+type Ran = Pick<RunResult, 'code' | 'stdout' | 'stderr' | 'timedOut'>;
 
 export interface WinProcsDeps {
   /** The helper's exe, built if it is not there yet; undefined when it cannot be built. */
@@ -20,7 +20,13 @@ export interface WinProcsDeps {
   now?: () => number;
 }
 
-const TIMEOUT_MS = 15_000;
+/**
+ * w10397: on LothDesktop (2026-12-24, 1.9 GB of memory free and its disk at 100%) the listing passed 15 s 58 times in 90
+ * minutes, and each time the far heavier PowerShell and WMI query was started on the same swamped computer.
+ */
+const TIMEOUT_MS: Record<WinProcsAsk, number> = { procs: 40_000, commit: 15_000 };
+/** An answer slower than this is told, at most once per OFF_MS: it shows whether the longer limit is used. */
+const SLOW_MS = 15_000;
 const MAX_FAILS = 3;
 const OFF_MS = 10 * 60_000;
 
@@ -30,6 +36,7 @@ export class WinProcsHelper {
   private building = false;
   private fails = 0;
   private offUntil = 0;
+  private slow = { count: 0, longest: 0, toldAt: -Infinity };
 
   constructor(d: WinProcsDeps) {
     this.d = d;
@@ -46,13 +53,15 @@ export class WinProcsHelper {
     }
     let why: string;
     try {
-      const r = await runIt(this.exe, [what], TIMEOUT_MS);
+      const t0 = now();
+      const r = await runIt(this.exe, [what], TIMEOUT_MS[what]);
       const value = r.code === 0 ? parse(r.stdout) : undefined;
       if (value !== undefined) {
         this.fails = 0;
+        this.tellSlow(now() - t0, now());
         return value;
       }
-      why = r.code === 0 ? 'its answer was not usable' : `exit ${r.code}: ${r.stderr.trim().slice(0, 200)}`;
+      why = r.timedOut ? `no answer in ${TIMEOUT_MS[what] / 1000} s` : r.code === 0 ? 'its answer was not usable' : `exit ${r.code}: ${r.stderr.trim().slice(0, 200)}`;
     } catch (e) {
       why = (e as Error).message;
     }
@@ -64,6 +73,15 @@ export class WinProcsHelper {
     }
     this.d.log(`process helper: ${what} failed (${why}); asking WMI instead${off ? ` for ${OFF_MS / 60_000} minutes` : ''}`);
     return undefined;
+  }
+
+  private tellSlow(ms: number, now: number): void {
+    if (ms < SLOW_MS) return;
+    this.slow.count++;
+    this.slow.longest = Math.max(this.slow.longest, ms);
+    if (now - this.slow.toldAt < OFF_MS) return;
+    this.d.log(`process helper: ${this.slow.count} answer(s) took over ${SLOW_MS / 1000} s since the last such line, the longest ${(this.slow.longest / 1000).toFixed(1)} s (w10397)`);
+    this.slow = { count: 0, longest: 0, toldAt: now };
   }
 
   /** Built beside the daemon's work, not waited for (csc may take minutes on a busy computer); a failed build is tried again after OFF_MS. */

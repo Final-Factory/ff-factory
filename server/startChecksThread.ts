@@ -1,5 +1,6 @@
 // The thread of startChecks.ts (w11127): the daemon's start-up steps that ask where a path really is, as they are.
 import { probeTools } from '../machine/baseline.ts';
+import { insideRoot, readText } from '../machine/hookRefresh.ts';
 import { sameFolder, trulyWithin, workerFolders } from '../machine/pausedClones.ts';
 import { listRealFolder, renameInRealFolder } from '../machine/lfsUnlink.ts';
 import { linkBetween, lowFileWork } from '../machine/lowIntegrity.ts';
@@ -9,6 +10,7 @@ import { asideStands, leavingLook, leavingNames } from '../machine/slotLeavings.
 import { pinnedAgentPython } from './agentPython.ts';
 import { serveChecks } from './checkLane.ts';
 import { prepareSlotHome, slotHomeReady } from './claudeHome.ts';
+import { isLink } from './fsLink.ts';
 
 const TOOLS = { uv: pinnedUv, gh: pinnedGh, agy: pinnedAgy, shellcheck: pinnedShellcheck, gitleaks: pinnedGitleaks, python: pinnedAgentPython, rust: pinnedRust };
 
@@ -35,6 +37,9 @@ const CHECKS = {
   listRealFolder,
   renameInRealFolder,
   linkBetween: (p: string, top: string) => linkBetween(p, top),
+  isLink: (p: string) => isLink(p),
+  insideRoot: (dir: string, root: string | undefined) => insideRoot(dir, root),
+  readText: (file: string) => readText(file),
   lowFileWork: (s: Parameters<typeof lowFileWork>[0]) => lowFileWork(s),
 };
 

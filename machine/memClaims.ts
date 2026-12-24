@@ -128,6 +128,11 @@ export interface UnityMemoryDeps {
   /** Resident memory by pid, GB. */
   memOf(pids: number[]): Promise<Map<number, number>>;
   log?(line: string): void;
+  /** Where the folder is written and read: here when absent, the daemon's on a thread (w10397: one mkdir held it 6.8 s). */
+  files?: {
+    write(root: string, pid: number, leftGB: number, now: number): Promise<boolean>;
+    read(root: string, now: number, own: number): Promise<Claims>;
+  };
 }
 
 /** What the slots add to the need of a Unity start, GB. */
@@ -175,30 +180,32 @@ export class UnityMemory {
       if (t.unity) unityGB += left;
       else buildsGB += left;
     }
-    const c = this.others();
+    const c = await this.others();
     return { ciClaimGB: c.ciGB, buildsGB: buildsGB + c.workersGB, unityGB, others: c };
   }
 
   /** What others claim now: read again after this daemon wrote its own, so of two starts at one moment one sees the other. */
-  others(): Claims {
-    return readClaims(this.d.root, { now: this.d.now(), alive: (pid) => this.d.alive(pid), own: this.d.pid });
+  async others(): Promise<Claims> {
+    const off = await this.d.files?.read(this.d.root, this.d.now(), this.d.pid).catch(() => undefined);
+    return off ?? readClaims(this.d.root, { now: this.d.now(), alive: (pid) => this.d.alive(pid), own: this.d.pid });
   }
 
   /** Claim `gb` for the Unity here (0 removes it). */
-  claim(gb: number): void {
+  async claim(gb: number): Promise<void> {
     this.last = { gb, at: this.d.now() };
-    this.write();
+    await this.write();
   }
 
   /** Keep the claim fresh between looks. */
-  refresh(): void {
+  async refresh(): Promise<void> {
     if (!this.last?.gb) return;
     if (this.d.now() - this.last.at > CLAIM_KEEP_MS) this.last.gb = 0;
-    this.write();
+    await this.write();
   }
 
-  private write(): void {
-    const ok = writeClaim(this.d.root, this.d.pid, this.last!.gb, this.d.now());
+  private async write(): Promise<void> {
+    const args = [this.d.root, this.d.pid, this.last!.gb, this.d.now()] as const;
+    const ok = this.d.files ? await this.d.files.write(...args).catch(() => false) : writeClaim(...args);
     if (!ok && !this.warned) this.d.log?.('unity memory: the claim could not be written; tried again at the next look');
     this.warned = !ok;
   }

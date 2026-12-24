@@ -3,10 +3,13 @@
 // (two realpaths), and on LothDesktop one such ask held the daemon's event loop for up to 61.5 s (daemon.log stall profiles,
 // 2026-12-22 and 2026-12-23), during which it answered nothing. The checks themselves are unchanged: only where they run is.
 import { readHookEnv, readRunnerEnv } from '../machine/hookRestart.ts';
+import { queueTickets } from '../machine/benchQueue.ts';
+import { readClaims, writeClaim } from '../machine/memClaims.ts';
 import { ensureOwnDir } from '../machine/ownDir.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry } from '../machine/compileCachePorts.ts';
 import { removeDaemonState, writeDaemonState } from '../machine/daemonState.ts';
 import { slotPortsText } from '../machine/compileCache.ts';
+import { pidAlive } from '../machine/pids.ts';
 import { writeInPlace } from '../machine/readFence.ts';
 import { serveChecks } from './checkLane.ts';
 import { isLink, ownFolderUnder, readRegularText } from './fsLink.ts';
@@ -25,6 +28,10 @@ const CHECKS = {
   ensureOwnDir: (dir: string) => ensureOwnDir(dir),
   makeSessionGit: (root: string, git: string, session: string) => makeSessionGit(root, git, session),
   slotPorts: (file: string, root: string, ids: number[]) => slotPortsText(root, ids, portRegistry(file, { lockWaitMs: DAEMON_LOCK_WAIT_MS })),
+  // `boot` is the daemon's own (bootFor): this thread never learned the boot anchor
+  queueTickets: (lock: string, boot: number | undefined) => queueTickets(lock, pidAlive, boot),
+  writeClaim: (root: string, pid: number, leftGB: number, now: number) => writeClaim(root, pid, leftGB, now),
+  readClaims: (root: string, now: number, own: number) => readClaims(root, { now, own, alive: pidAlive }),
 };
 
 export type Checks = typeof CHECKS;
