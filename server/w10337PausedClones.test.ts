@@ -23,6 +23,8 @@ function world(t: { after: (fn: () => void) => void }) {
   const clone = path.join(session, "ffu-read it's");
   fs.mkdirSync(clone, { recursive: true });
   git(clone, 'init', '-q', '-b', 'main');
+  // Git for Windows sets autocrlf in its system config, which the code under test reads and `env` above does not.
+  git(clone, 'config', 'core.autocrlf', 'false');
   put(path.join(clone, 'a.txt'), 'one\n');
   put(path.join(clone, 'src', 'deep', 'b.txt'), 'two\n');
   put(path.join(clone, '.gitignore'), 'target\n*.key\n');

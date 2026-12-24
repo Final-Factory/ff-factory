@@ -122,3 +122,4 @@ machine/daemonMeter.test.ts | machine/daemonMeter.ts, machine/usageHistory.ts | 
 machine/procListings.test.ts | machine/procListings.ts, machine/unity.ts, server/system.ts | the process listing and the commit charge read for real: Win32_Process with four properties in Windows PowerShell 5.1, and typeperf against WMI (w10912)
 machine/w9235RunnerDrain.test.ts | machine/runnerDrain.ts, machine/loadRunners.ts | a real process suspended between two jobs by the kept Windows PowerShell 5.1 helper (NtSuspendProcess), and resumed (w9235)
 server/w11008RareClones.test.ts | server/cleanup.ts | real repositories read by Git for Windows: a worktree's record by its Windows path, bare repositories, and paths git and node spell differently (w11008)
+server/w10337PausedClones.test.ts | machine/pausedClones.ts, machine/moveRescue.ts | a stopped worker's clone emptied and restored by Git for Windows, whose system config turns line endings (w11008)

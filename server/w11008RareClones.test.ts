@@ -53,6 +53,7 @@ test('w11008: a commit only a worktree\'s detached HEAD names keeps its reposito
   git(main, REAL, 'worktree', 'add', '-q', '--detach', wt);
   for (const why of both) assert.equal(await why(outer), undefined, 'a detached HEAD the remote has');
   git(wt, REAL, 'commit', '-q', '--allow-empty', '-m', 'work');
+  fs.rmSync(path.join(wt, '.git')); // hidden on Windows, where a hidden file cannot be overwritten
   fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(s, 'moved', '.git', 'worktrees', 'wt')}\n`);
   for (const why of both) assert.match((await why(outer)) ?? '', /clone target\/main: 1 commit of worktree wt on no remote/);
   fs.rmSync(wt, { recursive: true });
