@@ -296,7 +296,7 @@ test('w14: the updater follows the lead forward only, and only to a commit that 
     [BARE, false],
   ] as const) {
     const w = fresh();
-    assert.equal(followSelf('/updater', lead.slice(0, 7), w.d, 'main'), moves, `lead on ${lead[0]}`);
+    assert.equal(followSelf('/updater', lead.slice(0, 7), w.d, 'main') === 'moved', moves, `lead on ${lead[0]}`);
     assert.equal(w.head(), moves ? lead : MINE);
   }
 });

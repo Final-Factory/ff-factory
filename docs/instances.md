@@ -19,9 +19,17 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
 1. **Target:** the commit the lead portal's `/api/health` reports (`leader.url`, Final Factory's), once it has reported it for
    `leader.stableMinutes` (5) and it is on `origin/main`. The VM's portal reports a new commit only after `fff-update` has
    verified it, and a rollback there shows the old commit again, so a deploy that fails on the VM never reaches an instance.
+   Asked and decided once per pass (w10872): the updater and the instances follow the same answer, and the run from the
+   moved checkout gets it with `--lead`. A lead that does not answer is asked 4 times, 15 seconds apart; then the pass logs
+   why (no answer within 10 s, connection refused, an HTTP status) and updates nothing.
 2. **The updater first:** its own checkout moves to the target and it runs again from there. Forward only: a lead still on
    an older commit (one from before the updater existed, or a rollback) leaves the updater where it is, so a pass never takes
-   away the script the next pass runs.
+   away the script the next pass runs. A self-update that does not happen is never silent (w10872): the log says
+   `updater: its own checkout was not moved to <commit>: <why>`.
+   - **It may work next time** (a git command failed or timed out): no instance is updated in that pass. After 6 such
+     passes in a row, whatever the target, the instances are updated by the old updater and `the updater: ALERT: ...` is
+     raised, until its own update works again (`self` in the state counts them).
+   - **It will not** (a lead older than the updater, a commit not on `origin/main`): said once, and the instances go on.
 3. **Then one instance at a time,** in the list's order (put the one you lean on most last), each whose `/api/health` reports
    another commit. Forward only here too: an instance someone updated ahead of the lead by hand (its commit is not in the
    lead's history) is left on its newer commit, said once in the log, and followed again once the lead passes it. Control

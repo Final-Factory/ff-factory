@@ -118,6 +118,9 @@ export interface State {
   down?: Record<string, { since: string; last: string; starts: number }>;
   /** Instances whose roll to `to` timed out (w9520): not marked failed, tried again once `until` has passed. */
   deferred?: Record<string, { to: string; until: string; why: string }>;
+  /** The updater's own update did not happen (w10872): `fails` passes in a row for a reason that may pass by itself, or
+   *  `said`, the lasting reason already logged. Removed once its checkout is on the target. */
+  self?: { fails: number; said?: string };
 }
 
 /** A roll under way (w7265): enough for the next pass to finish or revert it after this process dies. */
@@ -148,6 +151,8 @@ export interface Deps {
   now(): number;
   /** /api/health's sha (short), or undefined when it does not answer. */
   health(url: string): Promise<string | undefined>;
+  /** Why the last health() gave no commit (w10872), for the log. */
+  healthWhy?(): string;
   git(cwd: string, args: string[]): { code: number; out: string };
   /** npm ci, the web's npm ci and its build, in `app`, each under the list's time limits. Throws with the step that
    *  failed, a StepTimeout when one ran over its limit or made no progress (its process tree is ended first). */
@@ -356,12 +361,48 @@ export interface TickResult {
   skipped: string[];
 }
 
+/** How often a pass asks the lead for its commit before it gives up, and the wait between two tries (w10872). */
+export const LEAD_TRIES = 4;
+export const LEAD_WAIT_MS = 15_000;
+
+/** What a pass follows: the lead's answer, and the commit to move to (undefined: none yet). */
+export interface Target {
+  lead?: string;
+  short?: string;
+}
+
+/**
+ * w10872: the one time a pass asks the lead and decides its target; the updater's own checkout and the instances both
+ * follow this result. Two separate checks let the first time out (or fall just short of stableMinutes) and the second
+ * pass, so instances were rolled by an updater that had not updated itself.
+ */
+export async function leadTarget(l: InstanceList, state: State, d: Deps, immediate = false): Promise<Target> {
+  const why = () => d.healthWhy?.() || 'no answer';
+  let first = '';
+  for (let k = 1; k <= LEAD_TRIES; k++) {
+    if (k > 1) await d.sleep(LEAD_WAIT_MS);
+    const lead = await d.health(l.leader.url);
+    if (!lead) {
+      first ||= why();
+      continue;
+    }
+    if (k > 1) d.log(`the lead portal ${l.leader.url} answered on try ${k} of ${LEAD_TRIES} (the first: ${first})`);
+    const before = state.leader?.sha;
+    const minutes = immediate ? 0 : (l.leader.stableMinutes ?? DEFAULTS.stableMinutes);
+    const short = stableTarget(lead, state, d.now(), minutes);
+    if (!short && !sameCommit(before, lead)) d.log(`the lead portal is on ${lead.slice(0, 9)}, first seen now: the updater and the instances follow it once it has held for ${minutes} min`);
+    return { lead, short };
+  }
+  d.log(`the lead portal ${l.leader.url} does not answer (${LEAD_TRIES} tries, the last: ${why()}); nothing to follow, so neither the updater nor an instance is updated in this pass`);
+  return {};
+}
+
 /** One pass: pick the target, roll each instance that is not on it, one at a time. */
+/** target: what this pass already decided (leadTarget); hold: why no instance may be rolled in it (updaterFirst). */
 /** listed: every name in the whole list when --only cut it down; a marker of one of those is left for a pass that includes it. */
-export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?: boolean; listed?: string[]; stopOnFail?: boolean; immediate?: boolean } = {}): Promise<TickResult> {
+export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?: boolean; listed?: string[]; stopOnFail?: boolean; immediate?: boolean; target?: Target; hold?: string } = {}): Promise<TickResult> {
   const res: TickResult = { rolled: [], skipped: [] };
-  const lead = await d.health(l.leader.url);
-  const short = stableTarget(lead, state, d.now(), o.immediate ? 0 : (l.leader.stableMinutes ?? DEFAULTS.stableMinutes));
+  const { lead, short } = o.target ?? (await leadTarget(l, state, d, o.immediate));
   const instances = l.instances.filter((i) => i.enabled !== false).map(resolve);
   // w6603: each listed instance's start-portal.sh, against the one new.ts writes now; logged when it changes, never fixed here.
   for (const i of l.instances) {
@@ -441,11 +482,8 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
     down.add(i.name);
     portalDown(i, state, d, o.dryRun);
   }
-  if (!lead) {
-    d.log(`the lead portal ${l.leader.url} does not answer; nothing to follow`);
-    return res;
-  }
-  if (!short) return res;
+  // No answer (leadTarget logged it), a commit still too new, or an updater that must update itself first (w10872).
+  if (!lead || !short || o.hold) return res;
   const branch = l.branch ?? DEFAULTS.branch;
   for (const i of instances) {
     const open = state.rolling?.[i.name];
@@ -1017,6 +1055,7 @@ export function readState(file: string): State {
       ...(s.lastPass ? { lastPass: s.lastPass } : {}),
       ...(s.down && Object.keys(s.down).length ? { down: s.down } : {}),
       ...(s.deferred && Object.keys(s.deferred).length ? { deferred: s.deferred } : {}),
+      ...(s.self ? { self: { fails: Number(s.self.fails) || 0, ...(s.self.said ? { said: s.self.said } : {}) } } : {}),
     };
   } catch {
     return { failed: {}, last: {}, settings: {} };
@@ -1264,14 +1303,21 @@ export function realDeps(l: InstanceList, logFile: string, stateFile?: string): 
     for (const x of [stagingDir(i), asideDir(i)]) await fs.promises.rm(x, { recursive: true, force: true, maxRetries: 10, retryDelay: 1000 });
     gitIn(i.app, ['worktree', 'prune']);
   };
+  let healthWhy = '';
   return {
     now: () => Date.now(),
+    healthWhy: () => healthWhy,
     async health(url) {
+      healthWhy = '';
       try {
         const r = await fetch(`${url.replace(/\/+$/, '')}/api/health`, { signal: AbortSignal.timeout(10_000) });
         const j = (await r.json()) as { sha?: string };
-        return typeof j.sha === 'string' && SHA.test(j.sha) ? j.sha : undefined;
-      } catch {
+        if (typeof j.sha === 'string' && SHA.test(j.sha)) return j.sha;
+        healthWhy = `HTTP ${r.status} with no commit in it`;
+        return undefined;
+      } catch (e) {
+        const x = e as Error & { cause?: { code?: string; message?: string } };
+        healthWhy = x.name === 'TimeoutError' ? 'no answer within 10 s' : `${x.message}${x.cause ? ` (${x.cause.code ?? x.cause.message})` : ''}`;
         return undefined;
       }
     },
@@ -1404,28 +1450,84 @@ export function logExits(log: (line: string) => void, proc: NodeJS.Process = pro
 }
 
 /** The updater's own checkout follows the target first, then runs again from it (--no-self). */
+// Never throws and never fails without a reason (w10872): updaterFirst logs it.
 // The updater follows the lead forward only: a lead still on a commit older than the updater's own (one from before
 // the updater existed, or a roll-back) leaves the updater where it is, since moving back could take away the script the
 // next 5-minute pass runs and stop all updates on this computer for good.
-export function followSelf(selfDir: string, short: string, d: Deps, branch: string): boolean {
+export type SelfUpdate = 'moved' | 'current' | { why: string; /** It may work in the next pass. */ transient: boolean };
+
+export function followSelf(selfDir: string, short: string, d: Deps, branch: string): SelfUpdate {
+  const failed = (what: string, r: { code: number; out: string }): SelfUpdate => ({
+    why: `${what} failed (exit ${r.code})${r.out.trim() ? `: ${formatGitError(r.out, 600)}` : ''}`,
+    transient: true,
+  });
+  /** Is x in y's history? Any exit but 0 and 1 is git failing, not an answer. */
+  const contains = (y: string, x: string): boolean | SelfUpdate => {
+    const r = d.git(selfDir, ['merge-base', '--is-ancestor', x, y]);
+    return r.code === 0 ? true : r.code === 1 ? false : failed('git merge-base', r);
+  };
   try {
-    const head = d.git(selfDir, ['rev-parse', 'HEAD']).out.trim();
-    if (sameCommit(head, short)) return false;
-    if (d.git(selfDir, ['fetch', '--quiet', 'origin']).code !== 0) return false;
+    const at = d.git(selfDir, ['rev-parse', 'HEAD']);
+    const head = at.out.trim();
+    if (at.code !== 0) return failed('git rev-parse HEAD', at);
+    if (sameCommit(head, short)) return 'current';
+    const fetched = d.git(selfDir, ['fetch', '--quiet', 'origin']);
+    if (fetched.code !== 0) return failed('git fetch', fetched);
     const full = d.git(selfDir, ['rev-parse', '--verify', '--quiet', `${short}^{commit}`]).out.trim();
-    if (!/^[0-9a-f]{40}$/.test(full) || d.git(selfDir, ['merge-base', '--is-ancestor', full, `origin/${branch}`]).code !== 0) return false;
-    if (d.git(selfDir, ['merge-base', '--is-ancestor', head, full]).code !== 0) return false;
-    if (d.git(selfDir, ['cat-file', '-e', `${full}:scripts/instance/update-all.ts`]).code !== 0) return false;
-    if (d.git(selfDir, checkoutArgs(full, { force: true })).code !== 0) return false;
+    if (!/^[0-9a-f]{40}$/.test(full)) return { why: `the lead's commit ${short} is not in its origin`, transient: false };
+    const onBranch = contains(`origin/${branch}`, full);
+    if (typeof onBranch !== 'boolean') return onBranch;
+    if (!onBranch) return { why: `the lead's commit ${short} is not on origin/${branch}`, transient: false };
+    const forward = contains(full, head);
+    if (typeof forward !== 'boolean') return forward;
+    if (!forward) return { why: `the lead's commit ${short} is older than the updater's own ${head.slice(0, 9)}, or on another line; the updater only moves forward`, transient: false };
+    if (d.git(selfDir, ['cat-file', '-e', `${full}:scripts/instance/update-all.ts`]).code !== 0) return { why: `the lead's commit ${short} has no scripts/instance/update-all.ts`, transient: false };
+    const co = d.git(selfDir, checkoutArgs(full, { force: true }));
+    if (co.code !== 0) return failed('git checkout', co);
     d.log(`updater: its own checkout moved ${head.slice(0, 9)} -> ${full.slice(0, 9)}; running again from it`);
-    return true;
+    return 'moved';
   } catch (e) {
-    if (isTimeout(e)) {
-      d.log(`updater: followSelf timed out (${(e as Error).message}); continuing on current checkout`);
-      return false;
-    }
-    throw e;
+    return { why: (e as Error).message, transient: true };
   }
+}
+
+/** The key of the updater's own ALERT: with its space, no instance can have this name (INSTANCE_NAME). */
+export const SELF_ALERT = 'the updater';
+/** After this many passes in a row whose self-update failed, the instances are rolled all the same, with an ALERT. */
+export const SELF_TRIES = 6;
+
+/**
+ * w10872: the updater's own checkout moves to the pass's target before any instance does. Never silent: a self-update
+ * that did not happen is logged with its reason. One that may work next time (a git command failed or timed out) holds
+ * the instances back in this pass, up to SELF_TRIES passes in a row; then an ALERT is raised and they are rolled on the
+ * old updater until it works again. The count is not reset by a new target: with a deploy every half hour it would
+ * never reach the limit. A lasting reason (a lead older than the updater) holds nothing and is said once.
+ */
+export function updaterFirst(selfDir: string, t: Target, l: InstanceList, state: State, d: Deps): { moved: boolean; hold?: string } {
+  if (!t.short) return { moved: false };
+  const r = followSelf(selfDir, t.short, d, l.branch ?? DEFAULTS.branch);
+  if (r === 'moved' || r === 'current') {
+    delete state.self;
+    clearAlert(state, SELF_ALERT, r === 'moved' ? `its own checkout moved to ${t.short.slice(0, 9)}` : `it is on ${t.short.slice(0, 9)}`, d);
+    return { moved: r === 'moved' };
+  }
+  const line = `updater: its own checkout was not moved to ${t.short.slice(0, 9)}: ${r.why}`;
+  if (!r.transient) {
+    if (state.self?.said !== r.why) d.log(`${line}; it goes on with the code it has`);
+    state.self = { fails: 0, said: r.why };
+    clearAlert(state, SELF_ALERT, 'its git works again', d);
+    return { moved: false };
+  }
+  const fails = (state.self?.fails ?? 0) + 1;
+  state.self = { fails };
+  if (fails < SELF_TRIES) {
+    d.log(`${line}; no instance is updated in this pass (try ${fails} of ${SELF_TRIES})`);
+    return { moved: false, hold: r.why };
+  }
+  d.log(`${line}; pass ${fails} in a row, so the instances are updated by the code it has`);
+  // Without the reason, which can differ in every pass: the ALERT is said once, the line above names each reason.
+  alert(state, SELF_ALERT, `its own update failed in ${SELF_TRIES} passes in a row or more: instances are updated by its old code; update-all.log says why, a person must look`, d);
+  return { moved: false };
 }
 
 async function main() {
@@ -1474,12 +1576,17 @@ async function main() {
     const selfDir = l.self ?? path.resolve(import.meta.dirname, '..', '..');
     const immediate = args.includes('--immediate');
     const stopOnFail = args.includes('--stop-on-fail');
+    // w10872: asked once per pass. The run from the moved checkout is the same pass and gets the answer with --lead.
+    const given = opt('--lead');
+    const target = given ? { lead: given, short: stableTarget(given, state, d.now(), 0) } : await leadTarget(l, state, d, immediate);
+    let hold: string | undefined;
     if (!args.includes('--no-self') && !args.includes('--dry-run')) {
-      const lead = await d.health(l.leader.url);
-      const short = lead && stableTarget(lead, { ...state }, d.now(), immediate ? 0 : (l.leader.stableMinutes ?? DEFAULTS.stableMinutes));
-      if (short && followSelf(selfDir, short, d, l.branch ?? DEFAULTS.branch)) {
+      const u = updaterFirst(selfDir, target, l, state, d);
+      hold = u.hold;
+      if (u.moved) {
+        d.save(state); // the run from the new checkout reads it
         fs.rmSync(lock, { force: true });
-        const r = spawnSync(process.execPath, [...process.execArgv, path.join(selfDir, 'scripts', 'instance', 'update-all.ts'), ...args, '--no-self'], { stdio: 'inherit' });
+        const r = spawnSync(process.execPath, [...process.execArgv, path.join(selfDir, 'scripts', 'instance', 'update-all.ts'), ...args, '--no-self', '--lead', target.short!], { stdio: 'inherit' });
         // The pass from the new checkout logs its own end; this says how it ended when it could not (w7265).
         if (r.error || r.signal || r.status !== 0) d.log(`updater: the pass from the new checkout ended ${r.error ? `with an error: ${r.error.message}` : r.signal ? `by ${r.signal}` : `with code ${r.status}`}`);
         process.exitCode = r.status ?? 1;
@@ -1488,8 +1595,8 @@ async function main() {
       }
     }
     d.updater = d.git(path.resolve(import.meta.dirname, '..', '..'), ['rev-parse', 'HEAD']).out.trim();
-    const r = await tick(l, state, d, { dryRun: args.includes('--dry-run'), listed: only ? listed : undefined, stopOnFail, immediate });
-    const result = `rolled ${r.rolled.join(', ') || 'none'}${r.failed ? `; failed ${r.failed}` : ''}${r.skipped.length ? `; skipped ${r.skipped.join(', ')}` : ''}${Object.keys(state.alerts ?? {}).length ? `; ALERT on ${Object.keys(state.alerts!).join(', ')}` : ''}`;
+    const r = await tick(l, state, d, { dryRun: args.includes('--dry-run'), listed: only ? listed : undefined, stopOnFail, immediate, target, hold });
+    const result = `rolled ${r.rolled.join(', ') || 'none'}${r.failed ? `; failed ${r.failed}` : ''}${r.skipped.length ? `; skipped ${r.skipped.join(', ')}` : ''}${hold ? `; no instance updated, the updater could not update itself: ${hold}` : ''}${Object.keys(state.alerts ?? {}).length ? `; ALERT on ${Object.keys(state.alerts!).join(', ')}` : ''}`;
     state.lastPass = { at: new Date().toISOString(), result };
     writeJson(stateFile, state);
     if (r.rolled.length || r.failed) d.log(`pass done: ${result}`);
