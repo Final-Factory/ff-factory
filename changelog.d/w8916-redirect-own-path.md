@@ -1,0 +1,1 @@
+- **A redirect built from the request's path stays on the portal** (w8916, security audit). The redirect from a Final Factory address under `/p/final-factory/` to its plain address now always answers a path on this origin (`server/ownPath.ts`, with a test).
