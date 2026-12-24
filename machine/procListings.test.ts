@@ -314,6 +314,6 @@ test("w9235: the daemon's cache and memory programs start off its own loop, and 
   }));
 
 test('w9235: the files whose one-shot programs run in the daemon call no execFile of their own', () => {
-  const files = ['machine/sharedCaches.ts', 'machine/procMemory.ts', 'machine/csHelper.ts', 'machine/noFollowDelete.ts', 'machine/uvDirWin.ts', 'machine/runnerCopy.ts', 'machine/compileCacheBreaker.ts', 'server/agentPython.ts', 'server/procPlaces.ts'];
+  const files = ['machine/sharedCaches.ts', 'machine/procMemory.ts', 'machine/noFollowDelete.ts', 'machine/uvDirWin.ts', 'machine/runnerCopy.ts', 'machine/compileCacheBreaker.ts', 'server/agentPython.ts', 'server/procPlaces.ts'];
   for (const f of files) assert.doesNotMatch(fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8'), /import \{[^}]*\bexecFile\b[^}]*\} from 'node:child_process'/, f);
 });

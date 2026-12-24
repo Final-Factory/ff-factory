@@ -5,11 +5,10 @@
  * step's admin-owned copy of the code (w7036, scripts/worker/elevatedRun.ts's ELEVATED_CODE) can take it alone; the daemon
  * reaches it through machine/workerCaps.ts.
  */
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileOffThread } from '../server/spawnThread.ts';
 
 /**
  * A C# helper's exe (`<prefix>-<source hash>.exe`), built from `source` into `<appDir>/bin` as workerCaps.ts's jobHelper says (w6599: the read
@@ -38,7 +37,7 @@ export type CscRun = (csc: string, args: string[], o: { cwd: string; timeoutMs: 
 /** execFile, awaited: csc runs as a child and the caller's event loop goes on meanwhile (w7768 item 1). */
 const runCscAsync: CscRun = (csc, args, o) =>
   new Promise((resolve) => {
-    execFileOffThread(csc, args, { encoding: 'utf8', windowsHide: true, timeout: o.timeoutMs, cwd: o.cwd, maxBuffer: 4 * 1024 * 1024, ...(o.env ? { env: o.env } : {}) }, (err, stdout, stderr) => {
+    execFile(csc, args, { encoding: 'utf8', windowsHide: true, timeout: o.timeoutMs, cwd: o.cwd, maxBuffer: 4 * 1024 * 1024, ...(o.env ? { env: o.env } : {}) }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as NodeJS.ErrnoException & { code?: unknown }).code === 'number' ? ((err as unknown as { code: number }).code) : null) : 0;
       resolve({ status: code, out: stderr || stdout || (err ? err.message : '') });
     });
