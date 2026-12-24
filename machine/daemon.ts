@@ -84,7 +84,7 @@ import { isLightId, LightFolders } from './lightFolders.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, sweepClosedClones } from './closedCloneRescue.ts';
-import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, type Kept } from './closedKeptLog.ts';
+import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
@@ -2942,6 +2942,7 @@ export class Daemon {
           // w9564: dead slot caches pruned right after ownRemove and before the long regular/stale walks (when deadSlotCacheMode is "on").
           deadSlotCaches: this.slotCachesMemo ? () => this.slotCachesMemo!.runGoneNow() : undefined,
           busyNow: this.cleanupBusyNow(),
+          notRemoved: (items) => this.noteNotRemoved(items),
           // w6314: removals inside the shared-lock folders (a player slot nobody holds, a cache seed) are the daemon's writes.
           // w6316 finding 3: only the batch's locked items are marked, each its own path.
           removing: (items, f) => asDaemonWrite(this.sharedWrites, this.cfg.root, items.map((i) => i.path), f),
@@ -2965,7 +2966,6 @@ export class Daemon {
       stale: async (stop) => (await staleUnityLibraries(onInstallDrive(HOME, this.cfg.root) ? [HOME] : [], DEFAULT_CLEANUP.libraryReportDays, Date.now(), 3, stop)).filter((l) => !neverDelete(l.path, this.cleanupGuard())),
       log: (e) => {
         appendCleanupLog(appDirOfConfig(cfg), e);
-        this.closedKeptLog.note('failed', this.failedClosed(e), "a closed worker's folder, not removed:");
         // The portal keeps every pass too (w459): what went, why, and what was listed, where people can see it.
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
@@ -2992,7 +2992,7 @@ export class Daemon {
   /** w6290: the slots a pass kept over the cap because something ran from them are re-checked until the next pass. */
   private noteFfuBusy<T extends { held?: { path: string; bytes: number; why: string }[]; closedKept?: Kept[] }>(plan: T): T {
     if (plan.closedKept) {
-      this.closedKeptLog.note('plan', plan.closedKept, "a closed worker's folder");
+      this.closedKeptLog.note('plan', perWorkerFolder(plan.closedKept, this.agentTempRoots()), "a closed worker's folder");
       this.closedKeptLog.note('not closed', this.notClosedDirs(), 'the old worker folder');
     }
     try {
@@ -3586,7 +3586,7 @@ export class Daemon {
       }
       return names.flatMap((n) => {
         const id = /^ffa-([\w-]+)$/i.exec(n)?.[1];
-        if (!id) return [];
+        if (!id || this.sessionClosed(id)) return [];
         const dir = path.join(t, n);
         try {
           if (Date.now() - fs.statSync(dir).mtimeMs < NOT_CLOSED_AFTER_MS) return [];
@@ -3604,11 +3604,15 @@ export class Daemon {
     });
   }
 
-  /** w10985: what a pass planned to remove in closed workers' folders and could not. */
-  private failedClosed(e: object): Kept[] {
-    const failed = (e as { failedAll?: Kept[] }).failedAll ?? [];
-    const closed = failed.length ? this.closedSessionDirs() : [];
-    return failed.filter((f) => closed.some((c) => pathIn(f.path, c)));
+  /** w10985: a line for each closed worker's folder a removal step could not take, told by the step itself (cleanupPass notRemoved). */
+  private noteNotRemoved(items: Kept[]): void {
+    const temps = this.agentTempRoots();
+    // The id from the path: the folder may carry its removal's own name by now (ffa-x.ffclean-<ms>), which no listing knows.
+    const closed = items.filter((i) => {
+      const w = workerFolderOf(i.path, temps);
+      return !!w && this.sessionClosed(w.id);
+    });
+    this.closedKeptLog.note('failed', perWorkerFolder(closed, temps), "a closed worker's folder, not removed:", false);
   }
 
   /** Worker `id` is stopped, not resumable, and on no request that has not closed (w3656); false before the portal's welcome. */

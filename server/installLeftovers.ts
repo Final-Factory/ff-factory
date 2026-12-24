@@ -1811,7 +1811,13 @@ export async function planInstallLeftovers(o: {
   /** w10985: every folder of a closed worker this plan keeps, with why (InstallPlan.closedKept). */
   const closedKept = new Map<string, string>();
   const noteClosedKept = () => {
-    const kept = [...closedKept].filter(([p]) => ![...items.keys()].some((i) => within(p, i)));
+    // Each path's parents looked up, not every item compared: thousands of both held the event loop for 2 s (review).
+    const going = new Set([...items.keys()].map((i) => norm(i)));
+    const goes = (p: string) => {
+      for (let at = norm(p); at; at = at.slice(0, Math.max(0, at.lastIndexOf('/')))) if (going.has(at)) return true;
+      return false;
+    };
+    const kept = [...closedKept].filter(([p]) => !goes(p));
     plan.closedKept = kept.map(([p, why]) => ({ path: p, why }));
   };
 

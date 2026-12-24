@@ -5,9 +5,11 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { listedFirst } from './cleanup.ts';
+import { Daemon } from '../machine/daemon.ts';
+import { listedFirst, runCleanup } from './cleanup.ts';
 import { planInstallLeftovers } from './installLeftovers.ts';
-import { ClosedKeptLog, KEPT_LINES, notClosedWhy } from '../machine/closedKeptLog.ts';
+import { ClosedKeptLog, KEPT_LINES, notClosedWhy, perWorkerFolder } from '../machine/closedKeptLog.ts';
+import { cleanupPass } from './staleOutput.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 
 const git = (cwd: string, email: string, ...a: string[]) =>
@@ -104,6 +106,10 @@ test('w10985: the log says each reason once, again when it changes, and never dr
   log.note('plan', [], 'a folder');
   say('changed recently');
   assert.equal(lines.length, 3, 'gone, and back');
+  say('process 41 names it');
+  say('changed recently');
+  say('process 41 names it');
+  assert.equal(lines.length, 4, 'two reasons taking turns are said once each');
   lines.length = 0;
   const many = Array.from({ length: KEPT_LINES + 5 }, (_, i) => ({ path: `/m${i}`, why: 'x' }));
   log.note('plan', many, 'a folder');
@@ -119,4 +125,85 @@ test('w10985: an old folder whose worker is not judged closed says what holds it
   assert.match(notClosedWhy({ used: false, resumable: true })!, /may come back/);
   assert.equal(notClosedWhy({ used: false, resumable: false, host: { look: 'gone', pid: 41 } }), undefined, 'judged closed');
   assert.equal(notClosedWhy({ used: false, resumable: false }), undefined);
+});
+
+test('w10985: one line for each worker, and one that just finished never takes the line of a stuck one', () => {
+  const tmp = path.resolve('/x/ffa-outer/tmp');
+  const at = (...p: string[]) => path.join(tmp, ...p);
+  const recent = Array.from({ length: 60 }, (_, i) => ({ path: at('ffa-new', `${i}.txt`), why: 'changed recently' }));
+  const stuck = Array.from({ length: 5 }, (_, i) => ({ path: at('ffa-old.ffclean-12', 'a', `${i}`), why: 'unpushed' }));
+  const got = perWorkerFolder([...recent, ...stuck], [tmp]);
+  assert.deepEqual(got.map((g) => g.path), [at('ffa-old'), at('ffa-new')]);
+  assert.match(got[0]!.why, /^a[\\/]0: unpushed; a[\\/]1: unpushed; a[\\/]2: unpushed; and 2 more in it$/);
+  assert.equal(got[1]!.why, 'something in it changed recently');
+});
+
+/** The daemon's own methods on a planted install, without its constructor: nothing of this computer is started or read. */
+function bareDaemon(root: string) {
+  const lines: string[] = [];
+  const d = Object.create(Daemon.prototype) as Record<string, unknown>;
+  const fields = { welcomed: true, owners: {}, resumable: new Set(), entries: new Map(), hosted: true, cfg: { root, tempDir: path.join(root, 'tmp'), appDir: path.join(root, 'daemon') }, closedKeptLog: new ClosedKeptLog((l) => lines.push(l)), mediumFolders: () => ({ lines: [] }) };
+  for (const [k, value] of Object.entries(fields)) Object.defineProperty(d, k, { value, writable: true });
+  return { lines, d: d as unknown as { noteNotRemoved(i: { path: string; why: string }[]): void; noteFfuBusy(p: object): object; resumable: Set<string> } };
+}
+
+test('w10985: a closed worker\'s whole folder that could not be deleted is logged by its pass, after any number of others', async (t) => {
+  const w = world(t);
+  const { lines, d } = bareDaemon(w.root);
+  const tmp = path.join(w.root, 'tmp');
+  const others = Array.from({ length: 60 }, (_, i) => path.join(tmp, `other${i}.ffclean-1`));
+  for (const o of others) fs.mkdirSync(o);
+  fs.rmSync(w.clone, { recursive: true, force: true });
+  fs.writeFileSync(path.join(w.session, 'a.txt'), 'a');
+  const rm = fs.promises.rm;
+  t.after(() => void (fs.promises.rm = rm));
+  fs.promises.rm = async () => {
+    throw Object.assign(new Error('planted'), { code: 'EPERM' });
+  };
+  const guard = { keep: [tmp], inUse: [], home: path.join(w.root, 'no-home') };
+  const items = [...others, w.session].map((p) => ({ path: p, rule: 'x', why: 'x', base: tmp }));
+  const pass = () => cleanupPass({ opts: { stale: false, dryRun: false }, guard, mode: 'on', regular: async () => items as never, stale: async () => ({ items: [], listed: [] }), notRemoved: (i) => d.noteNotRemoved(i) });
+  await pass();
+  assert.equal(lines.length, 1, lines.join('\n'));
+  assert.ok(lines[0]!.includes(`not removed: ${w.session} stays: `), lines[0]);
+  assert.match(lines[0]!, /EPERM/);
+  // The next pass meets it under the name its removal gave it: the same folder and reason, not said again.
+  const left = fs.readdirSync(tmp).filter((n) => /^ffa-.*ffclean/.test(n)).map((n) => path.join(tmp, n));
+  assert.equal(left.length, 1);
+  const again = await runCleanup([{ path: left[0]!, rule: 'x', why: 'x', base: tmp }] as never, guard);
+  assert.equal(again.failed.length, 1);
+  d.noteNotRemoved(again.failed);
+  assert.equal(lines.length, 1, lines.join('\n'));
+});
+
+test('w10985: a folder dropped because a low-disk rule judges something in it is logged', async (t) => {
+  const w = world(t);
+  const said: { path: string }[] = [];
+  await cleanupPass({
+    opts: { stale: false, dryRun: false },
+    guard: { keep: [], inUse: [], home: path.join(w.root, 'no-home') },
+    mode: 'on',
+    regular: async () => [{ path: w.session, rule: 'x', why: 'x', base: path.dirname(w.session) }] as never,
+    stale: async () => ({ items: [], listed: [] }),
+    own: { plan: async () => ({ items: [], listed: [{ path: w.clone, why: 'uncommitted' }] }) as never, run: async () => ({ removed: [], failed: [], bytes: 0 }) },
+    notRemoved: (i) => said.push(...i),
+  });
+  assert.deepEqual(said.map((s) => s.path), [w.session]);
+  assert.ok(fs.existsSync(w.clone));
+});
+
+test('w10985: the daemon says why an old folder is not judged, and says nothing of one that is judged closed', (t) => {
+  const w = world(t);
+  const { lines, d } = bareDaemon(w.root);
+  const old = Date.now() / 1000 - 10 * 86_400;
+  // A host folder with nothing in it for ten days: the worker is judged closed, so "not judged closed" would be false.
+  const host = path.join(w.root, 'daemon', 'hosts', path.basename(w.session).slice(4));
+  fs.mkdirSync(host, { recursive: true });
+  for (const p of [host, w.session]) fs.utimesSync(p, old, old);
+  d.noteFfuBusy({ closedKept: [] });
+  assert.deepEqual(lines, []);
+  d.resumable.add(path.basename(w.session).slice(4));
+  d.noteFfuBusy({ closedKept: [] });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /not judged closed/);
 });
