@@ -517,9 +517,9 @@ function remoteInside(dir: string, url: string, top: string): boolean {
 
 /**
  * Who our tests commit as: names at domains no mail goes to (t@t, the reserved example.com and .invalid), and two of their own at
- * GitHub's. A worker's own commits carry a person's real noreply address.
+ * GitHub's (`prepush-sc-` commits as CI). A worker's own commits carry a person's real noreply address.
  */
-const TEST_WHO = /^(?:[^<>]*<[^<>@\s]+@(?:t|e|(?:[\w-]+\.)*example\.(?:com|org|net)|(?:[\w-]+\.)*(?:invalid|example|test))>|t <t@users\.noreply\.github\.com>|E2E <e2e@users\.noreply\.github\.com>)$/i;
+const TEST_WHO = /^(?:[^<>]*<[^<>@\s]+@(?:t|e|(?:[\w-]+\.)*example\.(?:com|org|net)|(?:[\w-]+\.)*(?:invalid|example|test))>|t <t@users\.noreply\.github\.com>|CI <1\+ci@users\.noreply\.github\.com>|E2E <e2e@users\.noreply\.github\.com>)$/i;
 /** More commits than this are no fixture's. */
 const TEST_COMMITS = 2000;
 
@@ -527,17 +527,22 @@ const TEST_COMMITS = 2000;
  * w10985: a throwaway repository a test left in a worker's `ffa-<session>` folder, whatever its folder is called: it has a remote,
  * every remote is a path inside that same folder, and every commit it holds, stashes and reflogs included, was written and
  * committed by a test's identity. One real commit, or one remote elsewhere, and it is a real clone. Throws when git cannot say.
+ * One that isTestFixtureRepo knows by its config or its name needs no remote, but the same commits (w10991): a prototype with
+ * `user.email = test@example.com` in its config held a worker's real commits, which nothing else had.
  */
 async function isTestsOwnClone(dir: string, git: (...a: string[]) => Promise<string>): Promise<boolean> {
   const top = inSession(dir)?.[1];
   if (!top) return false;
   const lines = (s: string) => s.split(/\r?\n/).filter(Boolean);
-  const urls = lines(await git('remote', '-v')).map((l) => l.slice(l.indexOf('\t') + 1).replace(/ \((?:fetch|push)\)(?: \[.*\])?$/, ''));
-  if (!urls.length || !urls.every((u) => remoteInside(dir, u, top))) return false;
+  if (!isTestFixtureRepo(dir)) {
+    const urls = lines(await git('remote', '-v')).map((l) => l.slice(l.indexOf('\t') + 1).replace(/ \((?:fetch|push)\)(?: \[.*\])?$/, ''));
+    if (!urls.length || !urls.every((u) => remoteInside(dir, u, top))) return false;
+  }
   const who = lines(await git('log', '--all', '--reflog', `--max-count=${TEST_COMMITS + 1}`, '--no-show-signature', '--format=%an <%ae>%n%cn <%ce>'));
   return who.length > 0 && who.length <= 2 * TEST_COMMITS && who.every((w) => TEST_WHO.test(w));
 }
 
+/** Whether a repo's config or folder name is a test fixture's (above). Its commits say whether it is one: isTestsOwnClone. */
 export function isTestFixtureRepo(dir: string): boolean {
   const m = inSession(dir);
   if (!m) return false;
@@ -577,11 +582,26 @@ export function isTestFixtureRepo(dir: string): boolean {
 export const RESCUE_BEGUN = 'ff-rescue-begun';
 
 export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): Promise<string | undefined> {
-  if (depth === 0 && isTestFixtureRepo(dir)) return undefined;
   const git = (...a: string[]) =>
     new Promise<string>((resolve, reject) =>
       gitExecFile(['--no-optional-locks', '-C', dir, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
     );
+  // One git call says it of a known fixture, not the eight below: hundreds of them held up a pass on Windows (w9544).
+  const fixture = isTestFixtureRepo(dir) && (await isTestsOwnClone(dir, git).catch(() => false));
+  const work = fixture ? [] : await ownUnpushedWork(dir, git, timeoutMs);
+  // What a submodule or a clone inside it holds is judged by itself, below.
+  if (work.length && (await isTestsOwnClone(dir, git).catch(() => false))) work.length = 0;
+  try {
+    work.push(...(await submoduleWorkWhy(dir, unpushedWorkWhy, timeoutMs, depth, true)));
+  } catch {
+    // as above
+  }
+  if (!work.length && fs.existsSync(path.join(dir, '.git', RESCUE_BEGUN))) work.push('a rescue of its work that did not finish');
+  return work.length ? work.join(', ') : undefined;
+}
+
+/** The commits on no remote and the stashes of a clone itself, not of the ones inside it. */
+async function ownUnpushedWork(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<string[]> {
   const n = (k: number, one: string, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
   const work: string[] = [];
   let stashWhy: string | undefined;
@@ -613,15 +633,47 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
       // as above
     }
   }
-  // What a submodule or a clone inside it holds is judged by itself, below.
-  if (work.length && (await isTestsOwnClone(dir, git).catch(() => false))) work.length = 0;
-  try {
-    work.push(...(await submoduleWorkWhy(dir, unpushedWorkWhy, timeoutMs, depth, true)));
-  } catch {
-    // as above
+  return work;
+}
+
+/** How many entries clonesInside reads in one clone: a Unity Library or a cargo target is some 100,000. */
+const INNER_ENTRIES = 1_000_000;
+
+/**
+ * w10991: the clones and bare repositories in the folders of `dir` that git does not track, at any depth, in ignored folders
+ * (`target/`, `Library/`, `node_modules/`) too: a real clone in one was deleted with a clone that was pushed whole. A clone found
+ * is not searched further: it is judged by itself. Links are not followed. `unread`: why the search did not see all, which
+ * keeps the clone. Without `untracked` only the ignored folders are searched, since the others are uncommitted changes already.
+ */
+export async function clonesInside(dir: string, run: (loc: string[], ...a: string[]) => Promise<string>, untracked: boolean, entries = INNER_ENTRIES): Promise<{ repos: { repo: string; bare: boolean }[]; unread?: string }> {
+  const repos: { repo: string; bare: boolean }[] = [];
+  const limit = entries;
+  let unread: string | undefined;
+  // Where git cannot list them, the whole clone is searched.
+  const listed = await run(['-C', dir], 'ls-files', '-o', ...(untracked ? [] : ['-i', '--exclude-standard']), '--directory', '-z').catch(() => undefined);
+  const todo = listed === undefined ? [dir] : listed.split('\0').filter((f) => f.endsWith('/')).map((f) => path.join(dir, f));
+  while (todo.length) {
+    const d = todo.pop()!;
+    let names: fs.Dirent[];
+    try {
+      names = await fs.promises.readdir(d, { withFileTypes: true });
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code ?? 'unreadable';
+      if (code !== 'ENOENT') unread ??= `${path.relative(dir, d).replace(/\\/g, '/')}: ${code}`;
+      continue;
+    }
+    const has = (n: string) => names.some((e) => e.name === n);
+    if (d !== dir) {
+      const bare = !has('.git');
+      if (!bare || ['HEAD', 'objects', 'refs'].every(has)) {
+        repos.push({ repo: d, bare });
+        continue;
+      }
+    }
+    if ((entries -= names.length) < 0) return { repos, unread: `it holds more than ${limit.toLocaleString('en-US')} files and folders` };
+    for (const e of names) if (e.isDirectory() && e.name !== '.git') todo.push(path.join(d, e.name));
   }
-  if (!work.length && fs.existsSync(path.join(dir, '.git', RESCUE_BEGUN))) work.push('a rescue of its work that did not finish');
-  return work.length ? work.join(', ') : undefined;
+  return { repos, unread };
 }
 
 /** How deep submoduleWorkWhy follows submodules of submodules. */
@@ -637,8 +689,9 @@ const SUBMODULE_DEPTH = 4;
  * - each git folder under the common git folder's `modules`, this checkout's own git folder's, and (from a main clone) each
  *   linked worktree's, that no populated gitlink uses (a deinit'ed submodule keeps its commits and stashes there, with no
  *   working tree), for commits on no remote and stashes;
- * - with `untracked` (unpushedWorkWhy, which counts no uncommitted change), each untracked folder holding a clone, up to
- *   REPOS_IN_DEPTH levels down (localWorkWhy counts such a folder as an uncommitted change already).
+ * - each clone or bare repository in a folder git ignores (w10991), and with `untracked` (unpushedWorkWhy, which counts no
+ *   uncommitted change) in any untracked folder (localWorkWhy counts such a folder as an uncommitted change already). A search
+ *   that could not finish counts as work for both.
  * Found without `git submodule`, which the fence refuses. A part that cannot be read counts as work for localWorkWhy and as
  * none for unpushedWorkWhy (`untracked`), as each counts its own clone; it never hides what the other parts found. For
  * localWorkWhy that takes in (w6691) a git folder whose HEAD git cannot count, a folder under `modules` that cannot be listed
@@ -650,6 +703,8 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
       gitExecFile(['--no-optional-locks', ...loc, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out)))),
     );
   if (depth >= SUBMODULE_DEPTH) {
+    const inner = await clonesInside(dir, run, untracked);
+    if (inner.repos.length || inner.unread) return [`clones more than ${SUBMODULE_DEPTH} levels down were not checked`];
     if (untracked) return [];
     // Not followed further: what a submodule this deep holds is unknown, which counts as work (w6691).
     const links = await run(['-C', dir], 'ls-files', '-s', '-z').catch(() => '160000 ');
@@ -741,16 +796,15 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
       if (n.length) work.push(`${name}: ${n.join(', ')}`);
     });
   }
-  if (untracked)
-    await part('its untracked clones', async () => {
-      for (const u of (await run(['-C', dir], 'ls-files', '-o', '--directory', '--exclude-standard', '-z')).split('\0')) {
-        if (!u.endsWith('/')) continue;
-        for (const repo of await reposIn(path.join(dir, u))) {
-          const why = await which(repo, timeoutMs, depth + 1);
-          if (why) work.push(`clone ${path.relative(dir, repo).replace(/\\/g, '/')}: ${why}`);
-        }
-      }
-    });
+  await part('the clones inside it', async () => {
+    const inner = await clonesInside(dir, run, untracked);
+    for (const { repo, bare } of inner.repos) {
+      // A bare repository has no files to be uncommitted.
+      const why = await (bare ? unpushedWorkWhy : which)(repo, timeoutMs, depth + 1);
+      if (why) work.push(`clone ${path.relative(dir, repo).replace(/\\/g, '/')}: ${why}`);
+    }
+    if (inner.unread) work.push(`not every folder in it could be searched for clones (${inner.unread})`);
+  });
   return work;
 }
 
