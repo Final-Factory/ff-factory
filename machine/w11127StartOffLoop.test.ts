@@ -1,14 +1,23 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { startSlotHomes } from '../server/claudeHome.ts';
+import { startSlotHomes, sweepSlotStagesAsync } from '../server/claudeHome.ts';
+import { pinnedOps } from '../server/fsLink.ts';
+import { copyTree } from '../server/proc.ts';
+import { useSpawnThread } from '../server/spawnThread.ts';
 import { LineTail } from './agentHost.ts';
 import { probeBaseline } from './baseline.ts';
 import { sweepClosedClones } from './closedCloneRescue.ts';
+import { useDaemonGh } from './evidenceGate.ts';
+import { listRealFolder, renameInRealFolder, unlinkLfsObjects } from './lfsUnlink.ts';
 import { labelLow, LowCopies, type ExecSync } from './lowIntegrity.ts';
+import { realGhRun } from './ownerSecrets.ts';
+import { probeMaxEvents } from './maxEventsFence.ts';
 import { sweepPausedClones } from './pausedClones.ts';
 import { playersBroker } from './playersBroker.ts';
 import { pinnedToolLookup } from './sharedCaches.ts';
@@ -249,4 +258,88 @@ test("w11127: the poll timer's tail asks its file's size off the event loop", as
   assert.deepEqual(lines, ['one', 'two']);
   assert.equal(after, 1, 'only a read is followed by a save of the offset');
   assert.deepEqual(calls, []);
+});
+
+test("w11127: the owner's gh login is asked for off the event loop, with its answer, exit code and input kept", async (t) => {
+  useDaemonGh(process.execPath);
+  useSpawnThread(true, () => {});
+  const spy = t.mock.method(childProcess, 'spawn');
+  syncBuiltinESMExports();
+  t.after(() => {
+    useDaemonGh(undefined);
+    useSpawnThread(false);
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const echo = "process.stdin.on('data', (d) => process.stdout.write(d)).on('end', () => { process.stderr.write('said'); process.exitCode = 3; })";
+  assert.deepEqual(await realGhRun(['-e', echo], { input: 'typed' }), { code: 3, stdout: 'typed', stderr: 'said' });
+  assert.deepEqual(await realGhRun(['-e', "process.stdin.resume().on('end', () => console.log('done'))"]), { code: 0, stdout: 'done\n', stderr: '' });
+  useDaemonGh(path.join(tmp(t), 'no-gh.exe'));
+  const none = await realGhRun(['auth', 'status']);
+  assert.equal(none.code, null);
+  assert.match(none.stderr, /ENOENT/);
+  assert.equal(spy.mock.callCount(), 0);
+});
+
+test("w11127: a sandbox's LFS objects are walked and replaced without a folder check on the event loop", async (t) => {
+  const root = tmp(t);
+  const slot = path.join(root, 'slot1');
+  const oid = crypto.createHash('sha256').update('asset').digest('hex');
+  const at = (base: string) => path.join(base, oid.slice(0, 2), oid.slice(2, 4), oid);
+  const mine = at(path.join(slot, '.git', 'lfs', 'objects'));
+  const store = at(path.join(root, 'store'));
+  for (const f of [mine, store]) fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(store, 'asset');
+  fs.linkSync(store, mine);
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(outside);
+  fs.symlinkSync(outside, path.join(slot, '.git', 'lfs', 'objects', 'ff'), 'junction');
+  const spies = (['lstatSync', 'readdirSync', 'renameSync'] as const).map((n) => t.mock.method(fs, n));
+  const res = await unlinkLfsObjects(slot, undefined, tmp(t));
+  const calls = spies.flatMap((s) => s.mock.calls.map((c) => String((c.arguments as unknown[])[0]))).filter((p) => p.startsWith(slot));
+  for (const s of spies) s.mock.restore();
+  assert.equal(res.replaced, 1, res.skipped.join('\n'));
+  assert.equal(fs.statSync(store).nlink, 1);
+  assert.deepEqual(calls, []);
+});
+
+test('w11127: the LFS folder listing and rename refuse a folder that is a link', (t) => {
+  const root = tmp(t);
+  const real = path.join(root, 'real');
+  fs.mkdirSync(real);
+  fs.writeFileSync(path.join(real, 'f'), 'kept');
+  const base = path.join(root, 'base');
+  fs.mkdirSync(base);
+  fs.symlinkSync(real, path.join(base, 'in'), 'junction');
+  fs.writeFileSync(path.join(base, 'tmp'), 'new');
+  assert.equal(listRealFolder(base, path.join(base, 'in')), 'linked');
+  assert.equal(renameInRealFolder(base, path.join(base, 'tmp'), path.join(base, 'in', 'f')), false);
+  assert.equal(fs.readFileSync(path.join(real, 'f'), 'utf8'), 'kept');
+  assert.deepEqual(listRealFolder(root, real), [{ name: 'f', dir: false, file: true }]);
+});
+
+test('w11127: the programs of a daemon start are started off the event loop', async (t) => {
+  const root = tmp(t);
+  const src = path.join(root, 'src');
+  fs.mkdirSync(src);
+  fs.writeFileSync(path.join(src, 'f'), 'copied');
+  const workers = path.join(root, 'claude');
+  fs.mkdirSync(path.join(workers, 'ff-slots'), { recursive: true });
+  useSpawnThread(true, () => {});
+  const names = ['spawn', 'spawnSync', 'execFile', 'execFileSync'] as const;
+  const spies = names.map((n) => t.mock.method(childProcess, n));
+  syncBuiltinESMExports();
+  t.after(() => {
+    useSpawnThread(false);
+    for (const s of spies) s.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const probe = await probeMaxEvents('a test fence', [process.execPath, '-e', "console.log('REFUSED')"], 'f');
+  assert.equal(probe.refused, true, probe.line);
+  await copyTree(src, path.join(root, 'dst'));
+  assert.equal(fs.readFileSync(path.join(root, 'dst', 'f'), 'utf8'), 'copied');
+  await pinnedOps(root, path.join(root, 'made'), { make: true }, []);
+  assert.ok(fs.existsSync(path.join(root, 'made')));
+  assert.deepEqual(await sweepSlotStagesAsync(workers, ['slot1']), []);
+  assert.deepEqual(spies.map((s, i) => `${names[i]} ${s.mock.callCount()}`), names.map((n) => `${n} 0`));
 });

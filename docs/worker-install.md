@@ -615,6 +615,31 @@ with no ssh at all), and `scripts/worker/test/link-e2e.ts` on CI's real Windows 
 real installer, supervisor, daemon and job, an update, one whose daemon exits at start and is put back by its job, a
 restart and an unload.
 
+### The check after an update, its rollback and the second look (w11146)
+
+After a verified deploy's update the rollout (`server/machineRollout.ts`) has the machine's daemon run the pinned Claude Code
+CLI once (`server/claudeSmoke.ts`: `claude --version`, then a one-turn session). On 2026-12-24 BEAST was recorded as failed
+and not put back while it was healthy, on the new code. Since w11146:
+
+- **A slow first run is no failure.** `claude --version` gets 30 s, then one more try of 60 s (`CLAUDE_VERSION_TRIES_MS`; it
+  was one try of 15 s). Only a time-out is tried again: a program that is missing, corrupt or exits non-zero fails at once. The
+  error says which it was: "timed out after 30 s, then after 60 s" with what the program said, or its own error and exit code.
+- **A rollback names one commit only**, over the link and over ssh. The portal keeps, per machine, the last verified commit on
+  which that machine passed its Claude check (`verified` in the rollout's own state file, `verifiedOf`), written when the next
+  rollout starts and never from what a daemon says it ran. A machine that failed, was offline or skipped, was found already on
+  the commit, or whose check was skipped keeps its older record, or has none and then no rollback. Over the link
+  `UpdateBundles.prepareRollback` refuses any commit that is not exactly that record, in full, and an earlier commit of the
+  portal's own code; every other request still gets HEAD or nothing. The daemon's own check that the commit is on GitHub's
+  `main` is unchanged. The bundle is made in a scratch repository that borrows the portal's objects, so the portal's checkout
+  never moves. It puts back code only: a rollback with agent tools or settings is refused.
+- **A check the portal's restart cut short is made again** (`checkDue`): the machine counts as updated once it passes.
+- **A rollback that did not run says why**: "Rollback: failed (<reason>)" in the report and the portal's log.
+- **The second look.** A machine whose check and rollback both failed is checked again 5 minutes later, then after 10 and 20
+  more (`ROLLOUT_LIMITS.recheckMs`, `rechecks`), while it is online and no timed run holds it. Nothing is installed or
+  restarted. A pass records it as updated, naming the first failure; the canary's pass also lifts the halt it caused, so the
+  machines that halt skipped are updated. After the third failing look it stays failed. No look is made once the portal runs
+  newer code, and a machine whose rollback goes through after a look that passed is recorded as failed and put back.
+
 ### The tailnet (w1592)
 
 Since w1596 a PC that joins with a code needs nothing here: the portal updates it over its daemon's link. The block below is
@@ -1170,7 +1195,12 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    of the computer's: `toolchain install 1.94.0 --profile minimal -c clippy -c rustfmt --no-self-update`, then `default 1.94.0`.
    The stage's `cargo`, `rustup\downloads` and `rustup\tmp` are removed, its `rustc.exe --version` and `cargo.exe --version` must
    say 1.94.0, and it is swapped in with a stamp (`tools\rust.json`) as uv and gh are: Medium (`rust` is in `MEDIUM_TOOLS`),
-   kept when its whole-tree stamp and labels check, replaced otherwise. **On the agents' PATH (w7183)**: once its stamp checks (on Mac
+   kept when its whole-tree stamp and labels check, replaced otherwise. An access entry without icacls' `(I)` mark is no fault
+   when `tools` hands the same entry to everything in it, or when it only allows reading (w11165: `tools` on BEAST had lost
+   Windows' auto-inherit flag, so every update replaced healthy copies). A program that does not answer `--version` in 30 s is
+   asked again with 180 s, and the `WARNING` names the time limit or the exit code. A held stage is waited out before the
+   installed copy is touched, a failed swap puts that copy back, and a toolchain with a running program is left for the next
+   update. **On the agents' PATH (w7183)**: once its stamp checks (on Mac
    and Linux, once its `rustc` and `cargo` are files), the daemon puts its toolchain `bin` first on every agent's PATH, after the
    pinned python, and names it in `FF_PINNED_RUST_BIN`, so `cargo`, `rustc`, `cargo clippy` and `cargo fmt` are 1.94.0 itself,
    with no rustup proxy. `RUSTUP_HOME` is not set (nothing writes the Medium copy), except under worker isolation's home

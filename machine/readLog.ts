@@ -31,13 +31,13 @@
  * (its uid, no no_new_privs, its own unit's cgroup). The daemon speaks the same lines there. There is no own child: an
  * unprivileged daemon cannot mark a file system, so without the unit the read log is off and says so, hourly.
  */
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
 import { startPiped, type PipedChild } from '../server/pipedChild.ts';
+import { execFileOffThread } from '../server/spawnThread.ts';
 import { csHelper } from './csHelper.ts';
 import { sessionTokensDir } from './ghApp.ts';
 import { LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, MAIN_DAEMON_SERVICE, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, readLogInstance, type ReadLogInstance } from './readLogNames.ts';
@@ -523,7 +523,7 @@ export class ReadLog {
       this.prune();
       const exe = (this.d.helper ?? (() => csHelper(this.d.appDir, path.join(import.meta.dirname, 'winReadLog.cs'), 'ffreadlog', 'read log: the helper', this.d.log)))();
       if (this.d.mode === 'off' || !this.d.root) {
-        if (exe) spawnSync(exe, [this.ownSession(), 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
+        if (exe) execFileOffThread(exe, [this.ownSession(), 'stop'], { windowsHide: true, timeout: 30_000 }, () => {});
         return;
       }
       // the elevated helper first (w6599): only it may enable the kernel providers for an unelevated daemon

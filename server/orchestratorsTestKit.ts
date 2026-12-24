@@ -442,8 +442,8 @@ export function queuedItem(id: string, title: string, priority: WorkItem['priori
 }
 
 /** Two Windows computers, pc (alpha) and beast (slot1), both with room (w1945). */
-export async function twoComputers(t: Parameters<typeof setupOnMachine>[0]) {
-  const env = await setupOnMachine(t);
+export async function twoComputers(t: Parameters<typeof setupOnMachine>[0], opts: Parameters<typeof setupOnMachine>[1] = {}) {
+  const env = await setupOnMachine(t, opts);
   const beast = await startTestMachine(env.machines, { id: 'beast', sandboxes: ['slot1'] });
   env.closers.push(() => beast.stop());
   for (const id of ['pc', 'beast']) env.store.putMachine({ ...env.store.machines.get(id)!, platform: 'win32' });

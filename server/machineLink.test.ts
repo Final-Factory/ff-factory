@@ -1284,3 +1284,55 @@ test('w10940: an older daemon sends only the old text: its SIGTERM is read as a 
   assert.ok(updateRefused('beast', { error: 'anything', reason: 'scan-timeout' }) instanceof UpdateScanTimedOut, 'the reason decides, not the text');
   assert.equal(updateRefused('beast', {}).message, 'beast refused it: no reason given');
 });
+
+test("w11146: a rollback over the link sends the computer's one recorded previous commit, and any other commit is refused", async (t) => {
+  const { s, offered, daemon, f } = await thinSetup(t);
+  const one = s.repo.commit;
+  const settle = async () => {
+    await s.d.selfUpdate.tick();
+    await until('the ended job removed', () => readJson<UpdateJob>(f.job)?.removed === true);
+  };
+  const two = portalRepo(s.repo.root, 'two').commit;
+  const three = portalRepo(s.repo.root, 'three').commit;
+  assert.equal((await s.mm.linkUpdate('mx')).ok, true);
+  await settle();
+  daemon.runs = three;
+  const portalFiles = git(s.repo.root, 'status', '--porcelain');
+
+  const n = offered.length;
+  // No record at all: refused, whatever is asked.
+  await assert.rejects(s.mm.linkUpdate('mx', { commit: two, rollback: true }), /no record of an earlier verified commit/);
+  s.mm.previousVerified = (id) => (id === 'mx' ? two : id === 'other' ? one : undefined);
+  // An older commit on the same branch (another computer's record), a short id, an unknown commit, the current one.
+  for (const bad of [one, two.slice(0, 12), '0'.repeat(40), three, undefined]) await assert.rejects(s.mm.linkUpdate('mx', { commit: bad, rollback: true }), /is not the commit recorded for mx/, String(bad));
+  // The recorded commit without asking for a rollback, and a rollback of the tools or with settings.
+  await assert.rejects(s.mm.linkUpdate('mx', { commit: two }), /the portal's checkout is at/);
+  await assert.rejects(s.mm.linkUpdate('mx', { commit: two, rollback: true, form: 'tools' }), /only the code/);
+  await assert.rejects(s.mm.linkUpdate('mx', { commit: two, rollback: true, flags: { maxUnity: 9 } }), /only the code/);
+  assert.equal(offered.length, n, 'nothing was offered for any of them');
+
+  const r = await s.mm.linkUpdate('mx', { commit: two, rollback: true });
+  assert.equal(r.ok, true);
+  assert.equal(r.commit, two);
+  assert.equal(git(f.src, 'rev-parse', 'HEAD'), two, "the computer's checkout went back");
+  assert.deepEqual(offered.at(-1)!.from, [one], 'without what its checkout holds');
+  assert.equal(git(s.repo.root, 'rev-parse', 'HEAD'), three, "the portal's checkout did not move");
+  assert.equal(git(s.repo.root, 'status', '--porcelain'), portalFiles);
+  await settle();
+
+  // A checkout that lacks its history gets the full one.
+  fs.rmSync(f.src, { recursive: true, force: true });
+  assert.equal((await s.mm.linkUpdate('mx', { commit: two, rollback: true })).ok, true);
+  assert.equal(offered.at(-1)!.from, undefined);
+  assert.equal(git(f.src, 'rev-parse', 'HEAD'), two);
+  await settle();
+
+  // A record that is not behind the portal's own commit (a branch that was never deployed) is refused too.
+  git(s.repo.root, 'checkout', '-q', '-b', 'side', one);
+  const side = portalRepo(s.repo.root, 'side').commit;
+  git(s.repo.root, 'checkout', '-q', 'main');
+  s.mm.previousVerified = () => side;
+  await assert.rejects(s.mm.linkUpdate('mx', { commit: side, rollback: true }), /not an earlier commit of the portal's own code/);
+  // The bundles left: the rollback's stay beside the current commit's, and no scratch repository is left behind.
+  assert.deepEqual(fs.readdirSync(path.join(s.tmp, 'data', 'update-bundles')).filter((x) => !x.endsWith('.bundle')), []);
+});

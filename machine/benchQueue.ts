@@ -8,7 +8,7 @@
 // helper (`bench_queue.py hold`) run as a child: it takes the ticket for this process (its owner pid), writes its
 // state to a status file, and lets go when the file `<status>.release` appears or this process dies. Every failure
 // to run it (no python, a checkout from before w1615) fails open: the launch goes ahead without a ticket, said in the log.
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,6 +19,7 @@ import { trustedGh, trustedPython } from './evidenceGate.ts';
 import { ghAppPaths, readGhAppTokens } from './ghApp.ts';
 import { appTokenFor } from '../shared/githubAppRoute.ts';
 import { run as runAsync } from '../server/proc.ts';
+import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 
 export type BenchMode = 'shared' | 'exclusive';
 
@@ -281,7 +282,7 @@ export type TicketState =
 /** One ticket held for this process by a `bench_queue.py hold` child. */
 export class BenchTicket {
   readonly status: string;
-  private child?: ChildProcess;
+  private child?: PipedChild;
   private exited?: string;
   private released = false;
   private readonly o: BenchTicketOptions;
@@ -316,7 +317,7 @@ export class BenchTicket {
       // w5545: a helper this process starts holds the ticket itself (the daemon's own, or a worker's without the RPC): with
       // the daemon's token it would ask the daemon again (the game repo's bench_queue.py proxies whenever both are set).
       const { FF_DAEMON_RPC: _r, FF_DAEMON_TOKEN: _t, ...env } = this.o.env ?? process.env;
-      this.child = spawn(this.o.python ?? pythonExe(this.o.env), [...(this.o.pythonArgs ?? []), ...args], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, env, ...(this.o.cwd ? { cwd: this.o.cwd } : {}) });
+      this.child = startProgram(this.o.python ?? pythonExe(this.o.env), [...(this.o.pythonArgs ?? []), ...args], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, env, ...(this.o.cwd ? { cwd: this.o.cwd } : {}) });
     } catch (e) {
       this.exited = (e as Error).message;
       return this;
