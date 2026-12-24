@@ -708,7 +708,7 @@ test('w3117: on a request with two workers, a note goes to the worker it names, 
   const ben = chat(BEN).info;
   await call(ben, 'request_work', { title: 'FFU fan-out', brief: 'Strips and engine trails in parallel.' });
   const start = async (sandbox: string, title: string) => {
-    const r = await call(dispatcher().info, 'start_agent', { sandbox, prompt: 'Do it', title, work_id: 'w1', extra_agent: true, override_duplicate: 'a parallel row' });
+    const r = await call(dispatcher().info, 'start_agent', { sandbox, prompt: 'Do it', title, work_id: 'w1', extra_agent: true, another_worker: 'a parallel row' });
     assert.equal(r.isError, false, r.text);
     const id = /Started agent (\w+)/.exec(r.text)![1];
     await until(`${title}'s first turn`, () => store.sessions.get(id)!.status === 'idle');
@@ -2034,7 +2034,7 @@ test('w9197: answers_question routes cleanly to the waiting worker on a 2-worker
   const loth = chat(LOTH).info;
   await call(loth, 'request_work', { title: 'Multi-worker wait', brief: 'Two workers, multi-question wait.' });
   const start = async (sandbox: string, title: string) => {
-    const r = await call(dispatcher().info, 'start_agent', { sandbox, prompt: 'Do it', title, work_id: 'w1', extra_agent: true, override_duplicate: 'parallel' });
+    const r = await call(dispatcher().info, 'start_agent', { sandbox, prompt: 'Do it', title, work_id: 'w1', extra_agent: true, another_worker: 'parallel' });
     assert.equal(r.isError, false, r.text);
     const id = /Started agent (\w+)/.exec(r.text)![1];
     await until(`${title}'s first turn`, () => store.sessions.get(id)!.status === 'idle');

@@ -10,6 +10,10 @@ you just cant interact with it". Everyone signed in reads every session, transcr
 only their own orchestrator and the workers of the requests they are on: a message, a rename, a delete, a stop or an
 answer to anyone else's answers 403. This is on in every factory, Final Factory included, and no setting turns it off.
 
+Computers are an owner's (w8916): adding one (over ssh or with a join code), redeploying or removing it, and starting,
+stopping or restarting its daemon or changing its read fence answer a member 403. So do removing, stopping, pausing and
+resuming a standing agent that is not the member's own.
+
 `config.privacyGuards` turns the worker guard below on or off. Unset, it is on for every factory but Final Factory, whose
 owners decide (`privacyGuardsOn`, server/config.ts).
 

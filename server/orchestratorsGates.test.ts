@@ -636,7 +636,7 @@ test('w5845: replay of ffu#1097: the row and the planner both wait on its CI; wh
   putRequests(store, [{ id: 'w1' }, { id: 'w2' }, { id: 'w3' }, { id: 'w4' }]);
   const ref = 'Final-Factory/ffu#1097';
   const row = await startedFor(env, 'w2');
-  const planner = await startedFor(env, 'w1', { override_duplicate: 'another request' });
+  const planner = await startedFor(env, 'w1', { another_worker: 'another request' });
   await row.h.blocked_on!({ prs: [`ci:${ref}`], what: `CI on ${ref}` });
   await planner.h.blocked_on!({ prs: [`ci:${ref}`], what: `CI on ${ref}` });
   let clock = Date.now();
@@ -700,7 +700,7 @@ test('w6446: replay of ff-factory #1368: its author and its independent review b
   putRequests(store, [{ id: 'w1', title: 'w2: independent review of ff-factory PR #1368 (Low copies, warn only)', relatedIds: ['w2'] }, { id: 'w2', title: 'Low-copy hardening leftovers' }]);
   const ref = 'Final-Factory/ff-factory#1368';
   const author = await startedFor(env, 'w2');
-  const review = await startedFor(env, 'w1', { override_duplicate: 'another request' });
+  const review = await startedFor(env, 'w1', { another_worker: 'another request' });
   await author.h.blocked_on!({ prs: [`ci:${ref}`], what: `CI on ${ref}` });
   await review.h.blocked_on!({ prs: [`ci:${ref}`], what: `CI on ${ref}` });
   let clock = Date.now();
@@ -727,7 +727,7 @@ test('w6446: a request the PR owner waits on (its report) is not set to wait for
   putRequests(store, [{ id: 'w1', title: 'Measure the spawn thread on BEAST' }, { id: 'w2', title: 'Spawn thread' }]);
   const ref = 'Final-Factory/ff-factory#1366';
   const owner = await startedFor(env, 'w2');
-  const other = await startedFor(env, 'w1', { override_duplicate: 'another request' });
+  const other = await startedFor(env, 'w1', { another_worker: 'another request' });
   await other.h.blocked_on!({ prs: [`ci:${ref}`], what: `CI on ${ref}` });
   await owner.h.blocked_on!({ prs: [`ci:${ref}`], reports: ['w1'], what: `CI on ${ref} and w1's timing` });
   let clock = Date.now();
@@ -1736,7 +1736,7 @@ test("w3152: w2895 as it happened: a start with a gate override keeps the gates 
   const bGate = gate(2, `worker ${b.id}`);
   const personGate = gate(3, 'Ben');
   gatesIn(aGate, bGate, personGate, gate(4, 'dispatcher'));
-  const sans = { sandbox: 'pc/alpha', prompt: 'Fix it', title: 'w1: fix', work_id: 'w1', extra_agent: true, override_duplicate: 'another row of the same request' };
+  const sans = { sandbox: 'pc/alpha', prompt: 'Fix it', title: 'w1: fix', work_id: 'w1', extra_agent: true, another_worker: 'another row of the same request' };
 
   // Without an override the start is refused, as before.
   const refused = await call(dispatcher().info, 'start_agent', sans);

@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { execFileOffThread } from './spawnThread.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FIXED_GIT_CONFIG, HOOKS, SUBMODULE_GIT_CONFIG, submoduleRecursion, submoduleRefusal, aliasRefusal, gitlinkListArgs, gitlinkIn, gitlinkCovered, gitFence, wholeIndexCall, fenceArgs, firstWinsArgs, firstWinsRefusal, gitExecFile, gitExecFileSync, gitFenceSync, gitOffThread, gitSpawn, gitSpawnSync, isGit, REFUSED_EXIT, SCAN_TIMEOUT_MS, lazyFetchOff, needsScan, parseScan, refusal, scanCut, scannedOverrides, splitGlobal, withConfigFirst } from './safeGit.ts';
+import { execScanCut, SCAN_TIMED_OUT, FIXED_GIT_CONFIG, HOOKS, SUBMODULE_GIT_CONFIG, submoduleRecursion, submoduleRefusal, aliasRefusal, gitlinkListArgs, gitlinkIn, gitlinkCovered, gitFence, wholeIndexCall, fenceArgs, firstWinsArgs, firstWinsRefusal, gitExecFile, gitExecFileSync, gitFenceSync, gitOffThread, gitSpawn, gitSpawnSync, isGit, REFUSED_EXIT, SCAN_TIMEOUT_MS, lazyFetchOff, needsScan, parseScan, refusal, scanCut, scannedOverrides, splitGlobal, withConfigFirst } from './safeGit.ts';
 import { readGitStatus } from './gitStatus.ts';
 import { run } from './proc.ts';
 
@@ -1320,4 +1321,19 @@ test('w6998, the fifth review of PR #1673, N-1: a fenced call in a checkout with
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
+});
+
+test('w10940: a scan cut by its time limit and one cut by its output limit are told apart, by the real errors of both runners', async () => {
+  const run = (via: typeof execFile | typeof execFileOffThread, js: string, o: { timeout?: number; maxBuffer?: number }) =>
+    new Promise<string | undefined>((done) => (via as typeof execFileOffThread)(process.execPath, ['-e', js], { encoding: 'utf8', windowsHide: true, ...o }, (e, out) => done(execScanCut(e, String(out ?? '')))));
+  const hang = 'setInterval(() => {}, 1000)';
+  const flood = "setInterval(() => process.stdout.write('x'.repeat(100000)), 5)";
+  for (const via of [execFile, execFileOffThread]) {
+    assert.equal(await run(via, hang, { timeout: 500 }), SCAN_TIMED_OUT);
+    assert.equal(await run(via, flood, { timeout: 60_000, maxBuffer: 1000 }), 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+    assert.equal(await run(via, '', {}), undefined);
+  }
+  // Ended by someone else, not by this scan's limit; and one ended here never counts by the exit code it then gave.
+  assert.equal(execScanCut({ code: null, signal: 'SIGTERM', killed: false, message: 'x' }, ''), 'ended by SIGTERM');
+  assert.equal(execScanCut({ code: 1, signal: null, killed: true, message: 'x' }, ''), SCAN_TIMED_OUT);
 });
