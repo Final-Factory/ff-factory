@@ -305,7 +305,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w10898 (no bump): `ci_memory` (portal to daemon, new) and `ciMemory?` on `stats` (daemon to portal): the memory marks for builds
 // beside a CI job. An older daemon drops the message, keeps its built-in marks and reports none, which the read-back says; an
 // older portal never sends it and ignores the report: the daemon keeps the marks its file holds, or its default.
-const DECIDED = { protocol: 9, fingerprint: '9851a0259caba60e' };
+// w10896 (no bump): `over?` and `saved?` on the `sandbox` delete op (portal to daemon), both optional. An older daemon ignores
+// both: it deletes or refuses by its check as before, and its refusal carries no mark, so the portal files nothing for it. An older
+// portal sends neither.
+const DECIDED = { protocol: 9, fingerprint: '04444a1b28a6eb68' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

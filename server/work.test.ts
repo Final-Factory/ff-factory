@@ -190,6 +190,10 @@ test('ledger order and pruning: questions first, then by priority and age; every
   assert.deepEqual(pruneIds([...closed, item('open')], 3, T0 + 6 * 86_400_000), [], 'all closed within 7 days: none dropped');
   const old = Array.from({ length: 4 }, (_, i) => item(`o${i}`, { status: 'done', updatedAt: new Date(T0 - (10 + i) * 86_400_000).toISOString() }));
   assert.deepEqual(pruneIds([...closed, ...old], 3, T0 + 86_400_000).sort(), ['o0', 'o1', 'o2', 'o3'], 'the 5 recent ones kept, the 4 older than 7 days dropped');
+  const ref = { machine: 'pc', folder: 'agent1', mark: 'm', session: 's1' };
+  const folder = [{ ...old[0]!, folderSave: ref }, { ...old[1]!, foldersTold: [ref] }, { ...old[2]!, foldersAsked: [ref] }, old[3]!] as WorkItem[];
+  assert.deepEqual(pruneIds([...closed, ...folder], 3, T0 + 60 * 86_400_000).sort(), ['c0', 'c1', 'o3'], 'w10896: about a folder: 90 days');
+  assert.ok(pruneIds([...closed, ...folder], 3, T0 + 91 * 86_400_000).includes('o0'));
 });
 
 test('lines: the dispatcher reads the request and the overlap check; people see the decision as a notice', () => {

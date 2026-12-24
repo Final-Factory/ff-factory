@@ -453,6 +453,12 @@ export interface Config {
    */
   lightFolderCap?: LightFolderCapConfig;
   /**
+   * w10896 (server/folderSaves.ts): "on" (unset) files a request to save or drop what a finished worker's light folder holds
+   * unsaved. "warn" keeps such folders and only reports what it would file; "off" is the way back: no request, and files outside
+   * a repository do not keep a folder. Read live.
+   */
+  folderSaves?: 'off' | 'warn' | 'on';
+  /**
    * w5985 (server/agentCensus.ts, placementCountOf): "on" makes placement count a machine's agents as capFull does (turns
    * sent and not yet reported included, standing agents too) and take the larger of that and its daemon's census while
    * the census is under 45 s old; "off" (unset) counts reported mid-turn sandbox sessions, as before (the recovery switch).
