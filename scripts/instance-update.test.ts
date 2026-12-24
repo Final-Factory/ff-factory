@@ -68,6 +68,10 @@ function world(names: string[], o: { headOf?: Record<string, string>; failBuild?
       assert.ok(up[i.name], 'the staging install runs while the portal still answers');
       if (o.hang?.(i.name, 'prepare', target)) throw new StepTimeout(`npm ci in ${i.app}-staging ran over its limit of 20 min, after 20 min; ended pid 1 and its children`);
     },
+    rename: (from, to) => fs.renameSync(from, to),
+    async clear(i) {
+      calls.push(`${i.name}: clear`);
+    },
     async stop(i) {
       calls.push(`${i.name}: stop`);
       // After a drain, only once the plain request is there; a heal of a portal that is down stops it with no request (w7265).

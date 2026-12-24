@@ -30,20 +30,31 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
    in the log, and rolled once the task is registered again from a normal shell.
    - **Install beside it first (w9520):** while the portal still runs, the target is checked out in a staging worktree
      beside its app folder (`<app>-staging`) and gets `npm ci`, the web's `npm ci` and build there, under the time limits
-     below; the folder is removed again. An install that fails there marks the commit failed and stops the batch as a
+     below. The folder is kept for the update step, and removed once the roll ends. An install that fails there marks the commit failed and stops the batch as a
      failed build does, but the portal is never stopped; one that times out there is a timeout (below). It also fills
-     npm's cache, so the install after the stop (`--prefer-offline`) is quick.
+     npm's cache, so an `npm ci` after the stop (`--prefer-offline`, only the fallback below) is quicker.
    - **Drain:** `data/restart.request` with drain `auto`, as fff-update writes it on the VM: busy workers are asked to wrap up
      and the portal's own coordinators are waited for, for at most `drainMinutes` (30); after that it goes ahead and the
      sessions still busy are resumed after the restart (`resume.json`). Then a plain `restart.request`: stop now.
    - **Stop:** its task (and, with `daemonInApp`, its daemon's task) is disabled for the roll, since the tasks restart a
      failed task within a minute and a portal that came back during `npm ci` would run half-installed code; the portal exits
      by itself, and a daemon that runs from the portal's app folder is ended by its `daemon.json` path.
-   - **Update:** `git checkout --detach <target>`, `npm ci`, the web's `npm ci` and build, `data/update.result.json`.
+   - **Update:** `git checkout --detach <target>`, the staged install renamed into place (below), `data/update.result.json`.
+   - **The staged install goes in by rename (w10862, `scripts/instance/staged.ts`):** `node_modules`, `web/node_modules` and
+     `web/dist` are renamed from `<app>-staging` into the app folder, and the old ones out to `<app>-aside/<commit>/`, so no
+     `npm ci` runs while the portal is stopped. Before the drain each of these folders, in staging and in the app, gets a
+     stamp (`.ff-tree.json`: the commit it was built for), which moves with it. A rename Windows refuses (EPERM, EACCES,
+     EBUSY: something has a file open) is retried each second for 30 seconds. When it still fails, on any other error, or
+     when a folder with the right stamp is missing, the log says `FALLBACK` and why, and `npm ci` and the web build run
+     with the portal stopped, as before w10862. An install is moved only if no link or `.bin` file in it names its own
+     absolute path (none does today; `scripts/instance-staged.test.ts` reads every file of a real install, on Windows too).
+     Disk: about one install more than before for the length of a roll (720 MB on Linux, measured 2026-12-24). Both
+     folders are removed once the roll has ended, verified or rolled back, and any left over on a later pass; they stay
+     only while the app holds folders of more than one commit, or its portal is down and its install is not its checkout's.
    - **Start and verify:** tasks enabled and started; `/api/health` must report the target within `healthMinutes` (6).
    - **Verified:** `data/update.verified.json`, the same marker fff-update leaves on the VM: that portal's machine rollout
      updates its own machines' daemons over their links (self_update; docs/worker-install.md), one machine at a time.
-   - **Not verified,** or the build failed: the previous commit goes back (checkout, npm ci, build, start, verify), the
+   - **Not verified,** or the build failed: the previous commit goes back (checkout, the set-aside install renamed back, start, verify), the
      commit is recorded as failed on this computer and the batch stops, so the instances after it keep code that works. A
      failed commit is not tried again; the next one the lead verifies is. The tasks are enabled and started whatever the
      rollback finds; a rollback that does not answer either raises an ALERT (below).
@@ -101,6 +112,11 @@ not answer; not touched" and left it so. Now:
   ALERT on every pass (warn only), so a daemon task whose Enable was refused is never left silent. A pass that died in the task check
   changed nothing: its heal only starts the tasks. A heal that fails stops the batch, like a failed roll. `--only` leaves
   the markers of the instances it leaves out for a pass that includes them.
+- **Which install is where (w10862):** a heal reads the stamps and finishes the same renames from where they stopped, forward
+  or back, so it ends with all three folders of one commit; a folder npm was still writing has no stamp and is not used.
+  From the update step on, a portal that answers while its folders are of another commit or of two is healed too. After a
+  restart of the computer, an install finished less than 2 minutes before the marker was last saved is not used (its files
+  may not all have reached the disk) and `npm ci` runs instead.
 - **Lock:** `update-all.lock` holds the pid of the pass that runs. A lock written before the last boot, older than 7 h
   (the task's limit is 6 h), or whose pid is gone is stale: the pass takes it over and says so; the lock is always created exclusively, so two passes cannot both create it (one can still delete a lock the other
   has just taken over, between its stale check and its delete: a narrow race, left since one task starts the passes). Windows reuses pids, so
