@@ -130,7 +130,7 @@ import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQ
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
-import { PLACES_SLICE, runSliced, runWhole } from './slices.ts';
+import { LET_GO, PLACES_SLICE, runSliced, runWhole, type Steps } from './slices.ts';
 import { auditExclusions, exclusionMode, exclusionReason, markText, needsUnreasoned, warnLine, type ExclusionFacts, type ExclusionVerdict } from './exclusionAudit.ts';
 import { waitingItems } from '../shared/waiting.ts';
 import type { WorkLive } from '../shared/workState.ts';
@@ -2177,14 +2177,14 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * (or, with no briefs, one request_work that points at the report), so every request_work limit holds: the filing budget,
    * a repeat of an open request, a gated call. A follow-up filed already returns as the repeat it is, never twice.
    */
-  fileHandUps(id: string, by: Requester): { text: string; left: number } {
+  async fileHandUps(id: string, by: Requester): Promise<{ text: string; left: number }> {
     const { w, h } = this.handUpCardFor(id, by);
     this.stamp(w, `${by.displayName} chose File on the card for its ${handUpsPending(w)} handed-up follow-ups (w5577)`);
     this.store.putWork(w);
     const chat = this.chatAbout(by, w);
     let text: string;
     if (h.items.length) {
-      text = this.fileFollowUps(chat, { request: w.id });
+      text = await this.fileFollowUps(chat, { request: w.id });
     } else {
       // A hand-up read from a report has no briefs, only its line: one request that points at the report.
       const input = {
@@ -2247,7 +2247,12 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   /** w9430: the request fileNow last filed or found filed already (read right after a file() call by fileFollowUps). */
   private lastFiled?: string;
 
-  fileFollowUps(chat: SessionHandle, input: { request?: unknown; items?: unknown; priority?: unknown; drop?: unknown; reason?: unknown }): string {
+  /** w10983: one item per turn of the event loop: ten filed in one held it for 2.1 s (15:28:19Z on 2026-12-24, 0.2 s each). */
+  fileFollowUps(chat: SessionHandle, input: { request?: unknown; items?: unknown; priority?: unknown; drop?: unknown; reason?: unknown }): Promise<string> {
+    return runSliced(this.followUpSteps(chat, input), 0);
+  }
+
+  private *followUpSteps(chat: SessionHandle, input: { request?: unknown; items?: unknown; priority?: unknown; drop?: unknown; reason?: unknown }): Steps<string> {
     const owner = this.ownerOf(chat.info);
     if (!owner) throw new Error('only a person’s own orchestrator files work requests');
     const id = String(input.request ?? '').trim().toLowerCase();
@@ -2262,13 +2267,22 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (bad.length) throw new Error(`${w.id} handed up items 1 to ${h.items.length}; there is no ${bad.join(', ')}`);
     const priority = typeof input.priority === 'string' ? (input.priority as WorkPriority) : undefined;
     const out: string[] = [];
+    let filed = false;
     for (const n of [...new Set(asked)]) {
       const i = h.items[n - 1];
-      if (h.dropped || h.droppedItems?.some((d) => d.n === n)) {
+      if (filed) yield LET_GO;
+      filed = false;
+      // w10983: read again after each yield: the person may drop some meanwhile, or their card's File run beside this.
+      const cur: WorkHandedUp = this.store.work.get(w.id)?.handedUp ?? h;
+      if (cur.items[n - 1]?.title !== i.title) {
+        out.push(`${n}. "${clip(i.title, 80)}": not filed: ${w.id}'s follow-ups changed meanwhile; call again.`);
+        continue;
+      }
+      if (cur.dropped || cur.droppedItems?.some((d) => d.n === n)) {
         out.push(`${n}. "${clip(i.title, 80)}": dropped already, not filed (w6581)`);
         continue;
       }
-      const had = h.filedItems?.find((f) => f.n === n);
+      const had = cur.filedItems?.find((f) => f.n === n);
       if (had) {
         const x = this.store.work.get(had.id);
         out.push(`${n}. "${clip(i.title, 80)}": Already filed as ${had.id}${x ? ` (${x.status})` : ''} by an earlier file_follow_ups; not filed again (w9430).`);
@@ -2276,6 +2290,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       }
       try {
         this.lastFiled = undefined;
+        filed = true;
         // w10341: its repo, else its parent's: an FFU follow-up with neither was guessed to need a game sandbox (w10339).
         const repo = i.repo ?? w.repo;
         const files = this.handUpFiles(i);

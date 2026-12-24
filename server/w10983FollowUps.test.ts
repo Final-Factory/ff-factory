@@ -45,3 +45,27 @@ test('w10983: a branch is a key only where it first appears as a word of its own
   assert.deepEqual(textKeys('on Sandbox/Foo-1, fix+belt-2 and docs/up; audio in main', branches), ['branch:sandbox/foo-1', 'branch:fix+belt-2', 'branch:docs/up']);
   assert.deepEqual(textKeys('sandbox/foo-10 before sandbox/foo-1', branches), [], 'its first place is inside another name');
 });
+
+test('w10983: follow-ups are filed one per turn of the event loop, and what is dropped or filed meanwhile is not filed', async (t) => {
+  const { o, store, chat, call } = setup(t);
+  const loth = chat(LOTH);
+  loth.lastFrom = 'human';
+  const parent = /Filed (w\d+)/.exec((await call(loth.info, 'request_work', { title: 'Conveyor parity pass', brief: 'Do it.' })).text)![1];
+  const titles = ['Inserter arm stalls', 'Smelter smoke missing', 'Radar sweep flickers', 'Turret ammo count wrong'];
+  const w = store.work.get(parent)!;
+  w.handedUp = { worker: 'x1', at: new Date().toISOString(), count: 4, items: titles.map((title) => ({ title, brief: 'Found it.' })), to: ['lothsahn'], filed: [] };
+  store.putWork(w);
+  o.personWrote(loth.info.id);
+  const made = () => [...store.work.values()].filter((x) => titles.includes(x.title)).map((x) => x.title);
+
+  const first = o.fileFollowUps(loth, { request: parent });
+  assert.deepEqual(made(), titles.slice(0, 1), 'the first is filed before the loop is let go');
+  // While it is let go: the person's card files too, and one is dropped.
+  const beside = o.fileFollowUps(loth, { request: parent });
+  assert.deepEqual(made(), titles.slice(0, 2));
+  await o.fileFollowUps(loth, { request: parent, drop: true, items: [4], reason: 'Not wanted: the count is right.' });
+  const said = `${await first}\n${await beside}`;
+  assert.deepEqual(made(), titles.slice(0, 3), 'each once, and the dropped one not at all');
+  assert.equal(said.match(/: Filed w\d+/g)?.length, 3, said);
+  assert.equal(said.match(/dropped already, not filed/g)?.length, 2, said);
+});

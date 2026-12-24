@@ -1404,10 +1404,10 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
   assert.notEqual(w().status, 'done');
 
   // Only the person it was handed up to clicks it.
-  assert.throws(() => o.fileHandUps(id, { userId: 'maya', displayName: 'Maya' }), /handed up to Ben, who files or drops them/);
+  await assert.rejects(() => o.fileHandUps(id, { userId: 'maya', displayName: 'Maya' }), /handed up to Ben, who files or drops them/);
 
   // File: both follow-ups filed once, as Ben's requests related to the source; the request closes on its kept DONE.
-  const r = o.fileHandUps(id, BEN);
+  const r = await o.fileHandUps(id, BEN);
   assert.equal(r.left, 0, r.text);
   const made = [...store.work.values()].filter((x) => !before.has(x.id));
   assert.deepEqual(made.map((x) => x.title).sort(), ['Compose the boss music loop', 'Record the boss music roar set']);
@@ -1418,7 +1418,7 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
   assert.equal(handUpsPending(w()), 0);
   assert.equal(handUpLive(w(), clock.now().getTime()), undefined, 'the card is gone');
   await until('the request closes on its kept DONE', () => w().status === 'done', 60_000);
-  assert.throws(() => o.fileHandUps(id, BEN), /no handed-up follow-ups waiting/, 'File again files nothing');
+  await assert.rejects(() => o.fileHandUps(id, BEN), /no handed-up follow-ups waiting/, 'File again files nothing');
   assert.equal([...store.work.values()].filter((x) => !before.has(x.id)).length, 2, 'filed once');
 
   // Drop: a second request's card, dropped with a reason: nothing filed, nothing pending, it closes.
