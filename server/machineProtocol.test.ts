@@ -311,9 +311,12 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w10896 (no bump): `over?` and `saved?` on the `sandbox` delete op (portal to daemon), both optional. An older daemon ignores
 // both: it deletes or refuses by its check as before, and its refusal carries no mark, so the portal files nothing for it. An older
 // portal sends neither.
+// w10894 (no bump): `lightCap` left `hello`. A daemon that omits it is one an older portal takes no queue waiter off the count of,
+// which is what this daemon counts too; this portal reads it from no daemon, and an older daemon that still leaves its waiters
+// uncounted is only laxer than its portal, which holds the limit.
 // w10940 (no bump): `reason?: 'scan-timeout'` on `self_update_ack` (daemon to portal, optional). An older portal ignores it and
 // treats the refusal as before; an older daemon omits it, and the portal reads its old text (machineLink.ts updateRefused).
-const DECIDED = { protocol: 9, fingerprint: 'aea2e9ee071d5178' };
+const DECIDED = { protocol: 9, fingerprint: 'e0ec79960a037e52' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

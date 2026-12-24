@@ -50,8 +50,9 @@ function portal(dir: string, machines: Machine[], over: Partial<Config> = {}) {
   mm.report = () => {};
   const inner = mm as unknown as { links: Map<string, unknown>; hellos: Map<string, unknown> };
   for (const m of machines) {
-    inner.links.set(m.id, { ws: { send: () => {} } });
-    inner.hellos.set(m.id, { protocol: 6, lightFolders: true, lightCap: true });
+    // close: the portal drops a link it hears nothing on, which a slow run of this file lasts long enough for.
+    inner.links.set(m.id, { ws: { send: () => {}, close: () => {}, terminate: () => {} } });
+    inner.hellos.set(m.id, { protocol: 6, lightFolders: true });
   }
   const add = (id: string, place: Place, o: Partial<SessionInfo> = {}, live = true) => {
     const now = new Date().toISOString();

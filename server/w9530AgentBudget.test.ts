@@ -13,7 +13,7 @@ import type { Machine, SessionInfo } from '../shared/types.ts';
 
 const GB = 1024 ** 3;
 
-test('w9530: queueWaitingSessions excludes active ffu-slot, bench, and Unity slot waiters without excluding holders or stale waiters', () => {
+test('w9530: queueWaitingSessions names active ffu-slot, bench, and Unity slot waiters, no holders or stale waiters', () => {
   const now = Date.parse('2026-12-17T06:10:00Z');
   const activeSeen = new Date(now - 30_000).toISOString();
   const staleSeen = new Date(now - FFU_WAITER_ACTIVE_MS - 1_000).toISOString();
@@ -136,7 +136,7 @@ test('w9530, w10894: game and light work share one limit, and RAM pauses agent-o
   assert.match(agentBusyReasons(critRam).join('; '), /RAM 95% used/);
 });
 
-test('w9530: MachineManager excludes active ffu-slot waiters from the count its agent limit holds', () => {
+test('w10894: an agent waiting for an ffu slot keeps its agent slot, so the computer is never over its limit when the wait ends', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w9530-mm-'));
   try {
     const store = new Store(dir);
@@ -169,10 +169,9 @@ test('w9530: MachineManager excludes active ffu-slot waiters from the count its 
 
     // Simulate online daemon with lightFolders + lightCap.
     (mm as unknown as { links: Map<string, unknown> }).links.set('beast', {});
-    (mm as unknown as { hellos: Map<string, unknown> }).hellos.set('beast', { protocol: 5, lightFolders: true, lightCap: true });
+    (mm as unknown as { hellos: Map<string, unknown> }).hellos.set('beast', { protocol: 5, lightFolders: true });
 
     assert.equal(agentCap(m), 9);
-    assert.equal(mm.offersLightCap('beast'), true);
 
     const addSession = (id: string, sb: string, status: SessionInfo['status'] = 'running') => {
       const info: SessionInfo = {
@@ -197,7 +196,7 @@ test('w9530: MachineManager excludes active ffu-slot waiters from the count its 
     assert.equal(mm.midTurnTotal('beast'), 6);
     assert.equal(mm.capFull(m), undefined);
 
-    // Mark 3 of the light agents as active ffu-slot waiters: active mid-turn drops from 6 to 3!
+    // Mark 3 of the light agents as active ffu-slot waiters: the count stays 6.
     const nowIso = new Date().toISOString();
     (mm as unknown as { stats: Map<string, unknown> }).stats.set('beast', {
       ffuSlots: {
@@ -211,10 +210,11 @@ test('w9530: MachineManager excludes active ffu-slot waiters from the count its 
         ],
       },
     });
-    assert.equal(mm.midTurnTotal('beast'), 3, '3 active ffu-slot waiters excluded from midTurnTotal');
+    assert.equal(mm.queueWaiting('beast').size, 3, 'said beside the count');
+    assert.equal(mm.midTurnTotal('beast'), 6);
 
-    // 6 in game sandboxes beside them: 3 + 6 = 9 of 9, whatever folder the next one runs in.
-    for (let i = 1; i <= 6; i++) addSession(`game-${i}`, `slot${i}`);
+    // 3 in game sandboxes beside them: 9 of 9, whatever folder the next one runs in.
+    for (let i = 1; i <= 3; i++) addSession(`game-${i}`, `slot${i}`);
     assert.equal(mm.midTurnTotal('beast'), 9);
     assert.match(mm.capFull(m) ?? '', /9 agents mid-turn.*agent cap 9/);
   } finally {

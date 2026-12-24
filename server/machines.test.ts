@@ -1896,6 +1896,101 @@ test('w3597: a resume its daemon refuses at the agent cap is Queued for a slot, 
   await until('its turn ran', () => store.readTranscript(worker.info.id).some((e) => e.kind === 'assistant'), STALL_MS);
 });
 
+/** Agents that count how many of them are mid-turn at once: `peak` is the most a computer ever ran. */
+class CountedAgent extends FakeAgent {
+  static on = new Set<CountedAgent>();
+  static peak = 0;
+  override send(...a: Parameters<FakeAgent['send']>) {
+    const r = super.send(...a);
+    CountedAgent.on.add(this);
+    CountedAgent.peak = Math.max(CountedAgent.peak, CountedAgent.on.size);
+    return r;
+  }
+  override stop(onPurpose = true) {
+    CountedAgent.on.delete(this);
+    super.stop(onPurpose);
+  }
+}
+
+for (const holds of ['both', 'the portal alone', 'the daemon alone'] as const)
+  test(`w10894: starts and resumes sent at the same moment never take a computer over its agent limit (${holds} holding it)`, async (t) => {
+    const { store, sessions, mm, daemon, cleanup } = await setup();
+    t.after(cleanup);
+    CountedAgent.on.clear();
+    const d = daemon(undefined, CountedAgent) as unknown as { agentLimit: number };
+    await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, 60_000);
+    const m = store.machines.get('mx')!;
+    // A place for each, so that only the computer's limit can hold one back.
+    m.sandboxes = Array.from({ length: 24 }, (_, i) => ({ ...m.sandboxes![0], id: `sb${i}`, sessionIds: [] }));
+    const all = m.sandboxes.map((sb) => mm.createSession('mx', { kind: 'worker', sandbox: sb.id, title: sb.id, permissionMode: 'default' }));
+    // The limits of lothlaptop, m3, biscuit, m5, beast and lothdesktop on 2026-12-24. From the second on, most are resumes.
+    const reported = () => all.filter((s) => s.info.status === 'running' && s.live).length;
+    for (const limit of [2, 3, 5, 6, 12, 20]) {
+      CountedAgent.peak = 0;
+      m.agentLimit = holds === 'the daemon alone' ? 1000 : limit;
+      d.agentLimit = holds === 'the portal alone' ? 1000 : limit;
+      const burst = all.slice(0, limit + 4);
+      for (const s of burst) sessions.send(s.info.id, `long work under ${limit}`, 'system');
+      await until(`${limit} run`, () => CountedAgent.on.size === limit && reported() === limit && sessions.queued().length === 4, 60_000);
+      assert.equal(CountedAgent.peak, limit);
+      if (holds !== 'the daemon alone') {
+        // One slot frees: one of the waiting goes, not all four.
+        const first = burst.find((s) => s.info.status === 'running' && s.live)!;
+        first.stop();
+        await until('the next one runs', () => first.info.status === 'stopped' && CountedAgent.on.size === limit && reported() === limit && sessions.queued().length === 3, 60_000);
+        assert.equal(CountedAgent.peak, limit);
+      }
+      for (const q of sessions.queued()) sessions.dropQueued(q.id, 'the next limit');
+      for (const s of burst) if (s.live) s.stop();
+      await until('all stopped', () => CountedAgent.on.size === 0 && all.every((s) => !s.live) && mm.midTurnTotal('mx') === 0, 60_000);
+    }
+  });
+
+test('w10894: a worker holding a bench ticket waits at the agent limit too, and is the first to go when a slot frees', async (t) => {
+  const { store, sessions, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, 60_000);
+  const m = store.machines.get('mx')!;
+  m.sandboxes = ['a', 'b', 'c'].map((id) => ({ ...m.sandboxes![0], id, sessionIds: [] }));
+  const [busy, other, holder] = m.sandboxes.map((sb) => mm.createSession('mx', { kind: 'worker', sandbox: sb.id, title: sb.id, permissionMode: 'default' }));
+  m.agentLimit = 1;
+  sessions.benchHolder = (s) => s.info.id === holder.info.id;
+  sessions.send(busy.info.id, 'long build', 'system');
+  await until('mid-turn', () => busy.info.status === 'running' && busy.live, 60_000);
+  sessions.send(other.info.id, 'long other', 'system');
+  sessions.send(holder.info.id, 'long finish', 'system');
+  assert.deepEqual(sessions.queued().map((q) => q.id), [other.info.id, holder.info.id]);
+  busy.stop();
+  await until('the holder runs', () => holder.info.status === 'running', 60_000);
+  assert.deepEqual(sessions.queued().map((q) => q.id), [other.info.id]);
+});
+
+test('w10894: a message that wakes a live, idle agent waits when the computer itself counts its limit reached', async (t) => {
+  const { store, sessions, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  const d = daemon() as unknown as { agentLimit: number };
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, 60_000);
+  const m = store.machines.get('mx')!;
+  m.sandboxes = ['a', 'b'].map((id) => ({ ...m.sandboxes![0], id, sessionIds: [] }));
+  const [one, two] = m.sandboxes.map((sb) => mm.createSession('mx', { kind: 'worker', sandbox: sb.id, title: sb.id, permissionMode: 'default' }));
+  for (const s of [one, two]) sessions.send(s.info.id, 'hello', 'system');
+  await until('both idle, their processes up', () => [one, two].every((s) => s.live && s.info.status === 'idle' && s.info.turns === 1), 60_000);
+  // The portal would let both go, as it does while it has not yet heard who runs there.
+  m.agentLimit = 1000;
+  d.agentLimit = 1;
+  sessions.send(one.info.id, 'long one', 'system');
+  await until('one runs', () => one.info.status === 'running', 60_000);
+  sessions.send(two.info.id, 'long two', 'system');
+  await until('two waits', () => sessions.queued().length === 1, 60_000);
+  assert.deepEqual(sessions.queued().map((q) => [q.id, q.text]), [[two.info.id, 'long two']]);
+  assert.equal(two.info.status, 'idle', 'not in error: its message waits');
+  // The agent whose turn runs takes a further message: it holds its slot already.
+  sessions.send(one.info.id, 'long more', 'system');
+  await until('it got it', () => store.readTranscript(one.info.id).some((e) => e.kind === 'user' && e.text === 'long more'), 60_000);
+  assert.equal(sessions.queued().length, 1);
+});
+
 // w3663 (lothsahn): "a newer same_machine 'run it here' timed-run verdict gets overwritten by an older 'run it elsewhere'
 // one". The daemon's copy of a session is the one sent with its turn's message; on BEAST, 2026-11-07, worker 66b1c43c's
 // "here" (asked mid-turn) went back to "elsewhere (timed_run on lothdesktop)" on its next report, and its exclusive tickets
