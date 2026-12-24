@@ -1523,3 +1523,21 @@ test('w11104: no file is swapped while the failed start cannot be ended; the nex
   assert.equal(w.head.demo, A);
   assert.equal(s.rolling, undefined);
 });
+
+test("w11104: a roll raises the cell's task after the stop and before the start, and a refused raise does not stop it", async () => {
+  for (const refused of [false, true]) {
+    const w = world(['lens']);
+    w.d.raiseTask = (i) => {
+      assert.ok(w.off.has(i.portalTask), 'only while its task is Disabled');
+      w.calls.push(`${i.name}: raise task`);
+      if (refused) throw new Error('Access is denied.');
+      return 'priority 7 to 4';
+    };
+    const st = stableState(w.root);
+    await tick(w.list, st, w.d);
+    const did = w.calls.filter((c) => /: (stop|raise task|start)$/.test(c));
+    assert.deepEqual(did, ['lens: stop', 'lens: raise task', 'lens: start'], w.log.join('\n'));
+    assert.equal(w.head.lens, B);
+    assert.ok(w.log.some((x) => (refused ? /fflens-portal could not be raised: Access is denied\.; the update goes on/ : /fflens-portal: priority 7 to 4, as new cells have/).test(x)), w.log.join('\n'));
+  }
+});

@@ -74,7 +74,10 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
      another commit gets `healthMinutes`. The numbers rest on BEAST on 2026-12-24: Light Tree, healthy, answered between
      5 min 58 s and 6 min 29 s after its task's start, and Lens Scout after about 3; 20 is three times the longest. While it
      waits, the updater raises the start's processes that are below Normal to Normal CPU, I/O and memory priority (Windows).
-     The task and the start script are not changed.
+     The start script is not changed.
+   - **The task's priority (w11104, Windows):** once the portal is stopped, a portal task registered below Normal (7 to 10; 7
+     is Windows' default) is set to the 4 new cells get, and the log says so. Nothing else in the task changes, a task at
+     0 to 6 is left alone, and a refused change is logged while the update goes on. It holds from that start on.
    - **Verified:** `data/update.verified.json`, the same marker fff-update leaves on the VM: that portal's machine rollout
      updates its own machines' daemons over their links (self_update; docs/worker-install.md), one machine at a time.
    - **Not verified,** or the build failed: the previous commit goes back (checkout, the set-aside install renamed back, start, verify), the
