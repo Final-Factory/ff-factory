@@ -21,7 +21,7 @@
  * class is skipped until it comes back, re-checked every pass.
  */
 import { atLeast, type WorkPriority } from '../shared/types.ts';
-import { agentBusyReasons, avoidOf, busyReasons, classOf, effectiveAgentCap, GAME_CI_MEM_RESERVE_GB, GAME_CI_MEM_UNITY_GB, classRank, classText, holdOf, placeId, SIZE_CLASSES, type Computer, type PlacementPrefs, type SizeClass } from './placement.ts';
+import { agentBusyReasons, avoidOf, busyReasons, classOf, GAME_CI_MEM_RESERVE_GB, GAME_CI_MEM_UNITY_GB, classRank, classText, holdOf, placeId, SIZE_CLASSES, type Computer, type PlacementPrefs, type SizeClass } from './placement.ts';
 
 /**
  * Explicit machine exclusions in a timed leg's brief or constraints (w9287: e.g. "Do NOT run on BEAST or LothLaptop").
@@ -310,8 +310,8 @@ export function pinnedLegHold(c: Computer, legs: readonly PinnedLeg[], takes: { 
   let what: string | undefined;
   if (takes.sandbox && games && c.freeSandboxes <= games) what = `next free sandbox (${c.freeSandboxes} free)`;
   else if (takes.ffu && ffus && c.ffuSlotsFree !== undefined && c.ffuSlotsFree <= ffus) what = `next free ffu build slot (${c.ffuSlotsFree} free)`;
-  else if (takes.game && games && c.maxAgents - (c.gameMidTurn ?? c.midTurn) <= games) what = 'next game agent slot';
-  else if (Math.min(effectiveAgentCap(c) - c.midTurn, c.agentSeats ?? Infinity) <= held.length) what = 'next agent slot';
+  else if (takes.game && games && c.maxAgents - c.midTurn <= games) what = 'next agent slot';
+  else if (Math.min(c.maxAgents - c.midTurn, c.agentSeats ?? Infinity) <= held.length) what = 'next agent slot';
   else if (takes.game && games && c.ciBusy && free !== undefined && free < memFor) what = `free RAM (${free.toFixed(1)} GB, ${memFor.toFixed(1)} GB needed for both)`;
   if (!what) return undefined;
   return `${c.id}'s ${what} is held for timed leg ${first.id} "${first.title.slice(0, 80)}" (${first.priority}, Queued since ${first.since.slice(11, 16)} UTC), which can run on no other computer${held.length > 1 ? ` (and ${held.length - 1} more pinned there)` : ''}: strict priority, then oldest first (w4620, w10795)`;

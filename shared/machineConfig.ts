@@ -114,7 +114,13 @@ export const DERIVED_DAEMON_KEYS: readonly string[] = [
 export const SECRET_DAEMON_KEYS: readonly string[] = ['token'];
 
 /** The pool's sizing, in the portal record (what the daemon runs by, w2474) and in daemon.json's `sandboxes`. */
-export const PORTAL_SIZING_KEYS = ['maxSandboxes', 'maxAgentsPerSandbox', 'maxUnity', 'maxSandboxAgents', 'diskWarnGB', 'diskCriticalGB'] as const;
+export const PORTAL_SIZING_KEYS = ['agentLimit', 'maxSandboxes', 'maxAgentsPerSandbox', 'maxUnity', 'diskWarnGB', 'diskCriticalGB'] as const;
+
+/**
+ * Portal keys no longer used, which a file written before may still hold (w10894: maxSandboxAgents, now agentLimit). The
+ * file is read as before and keeps them, so a daemon or portal rolled back still finds its value; nothing else reads them.
+ */
+export const RETIRED_PORTAL_KEYS: readonly string[] = ['maxSandboxAgents'];
 
 /**
  * The config's portal section: the portal's record of the machine (sizing and pool extras, add_machine and
@@ -150,7 +156,7 @@ export const PORTAL_KEY_HOMES: Readonly<Record<(typeof PORTAL_CONFIG_KEYS)[numbe
   maxSandboxes: 'record',
   maxAgentsPerSandbox: 'record',
   maxUnity: 'record',
-  maxSandboxAgents: 'record',
+  agentLimit: 'record',
   diskWarnGB: 'record',
   diskCriticalGB: 'record',
   librarySeed: 'record',
@@ -197,6 +203,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   drain: 'state',
   workSettings: 'state',
   ciRunnerCounts: 'state',
+  limitSettings: 'state',
   ciRunners: 'state',
   daemonExtras: 'daemon',
   guard: 'state',
@@ -220,7 +227,8 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   diskCriticalGB: 'config',
   sandboxes: 'state',
   local: 'install',
-  maxSandboxAgents: 'config',
+  agentLimit: 'config',
+  maxSandboxAgents: 'state', // retired (w10894), kept for a rolled-back portal
   protectedPaths: 'config',
   librarySeed: 'config',
   librarySeedCopy: 'config',
@@ -320,7 +328,7 @@ export function parseMachineConfig(text: string): { config: MachineConfig } | { 
   if (secret) return { error: `it holds a secret-looking key, ${secret}: secrets stay in the secrets folder and the vault`, refused: true };
   if (j.version !== MACHINE_CONFIG_VERSION) return { error: `version ${typeof j.version === 'number' ? j.version : `of type ${typeof j.version}`}, not ${MACHINE_CONFIG_VERSION}` };
   if (typeof j.id !== 'string' || !j.id) return { error: 'no id' };
-  const known: Record<string, readonly string[]> = { daemon: CONFIG_DAEMON_KEYS, portal: PORTAL_CONFIG_KEYS, holds: HOLD_KEYS };
+  const known: Record<string, readonly string[]> = { daemon: CONFIG_DAEMON_KEYS, portal: [...PORTAL_CONFIG_KEYS, ...RETIRED_PORTAL_KEYS], holds: HOLD_KEYS };
   for (const k of Object.keys(j)) if (!['version', 'id', ...Object.keys(known)].includes(k)) return { error: `unknown key ${k}` };
   for (const [s, keys] of Object.entries(known)) {
     if (j[s] !== undefined && !isObject(j[s])) return { error: `${s} is not an object` };
@@ -509,8 +517,10 @@ export function daemonConfigDrift(c: MachineConfig, daemon: Record<string, unkno
   const pool = isObject(daemon.sandboxes) ? daemon.sandboxes : undefined;
   if (pool) {
     for (const k of PORTAL_SIZING_KEYS) {
-      // daemon.json names the agent total maxAgents (the pool's settings); the record names it maxSandboxAgents.
-      const have = pool[k === 'maxSandboxAgents' ? 'maxAgents' : k];
+      // The agent limit is not daemon.json's: the daemon runs by the one in the portal's welcome (w10894), and an old
+      // daemon.json still holds a maxAgents that meant half of it.
+      if (k === 'agentLimit') continue;
+      const have = pool[k];
       if (have === undefined || c.portal[k] === undefined) continue;
       if (flagValue(have) !== flagValue(c.portal[k])) out.push(`sandboxes.${k}: config ${flagValue(c.portal[k])}, daemon.json ${flagValue(have)}`);
     }
@@ -649,7 +659,7 @@ export const SANDBOX_LIMIT_BOUNDS = {
   maxUnity: [0, 8],
   diskWarnGB: [1, 10_000],
   diskCriticalGB: [1, 10_000],
-  maxSandboxAgents: [1, 16],
+  agentLimit: [1, 64],
 } as const satisfies Record<string, readonly [number, number]>;
 
 /** w7026: the bounds of a machine's playerMaxFps, in frames per second (add_machine, machine_update, machine.json's portal section). */
@@ -772,7 +782,7 @@ export function portalValueProblem(k: string, v: unknown): string | undefined {
       case 'maxUnity':
       case 'diskWarnGB':
       case 'diskCriticalGB':
-      case 'maxSandboxAgents':
+      case 'agentLimit':
         return isInt(v, SANDBOX_LIMIT_BOUNDS[k][0], SANDBOX_LIMIT_BOUNDS[k][1]);
       case 'librarySeedGB':
         return isNum(v, 0, 10_000);

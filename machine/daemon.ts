@@ -81,8 +81,8 @@ import { TRIM_DEFAULTS, staleCacheEntries, trimLibraryCaches, type TrimPolicy } 
 import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
-import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
-import { SandboxPool, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
+import { limitOfWelcome, queueWaitingSessions } from '../shared/agentBudget.ts';
+import { SandboxPool, agentLimitRefusal, realPoolDeps, type PoolDeps } from './sandboxes.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
 import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } from './switchHolds.ts';
 import { longRunHolds, type LongRunHold } from './longRunHold.ts';
@@ -1117,6 +1117,8 @@ export class Daemon {
   private caffeinate?: ChildProcess;
   /** The machine's agent cap (the portal's welcome.maxSessions, w536): its sandboxes' and standing agents mid-turn together. */
   private maxSessions = 3;
+  /** w10894: its agent limit as the portal means it (welcome.agentLimit); undefined from an older portal. */
+  private agentLimit?: number;
   private readonly timers: NodeJS.Timeout[] = [];
   private readonly makeSession: SessionFactory;
   /** Agents run in agent hosts (cfg.agentHosts; tests that give a session factory run them in this process). */
@@ -8617,9 +8619,9 @@ export class Daemon {
   /** Latest local queue state (w9530) used by countedIn() to exclude active queue waiters from the mid-turn cap. */
   private lastQueueStats?: { ffuSlots?: FfuSlotsReport; unity?: ReturnType<UnitySlots['report']>; bench?: ReturnType<typeof readBenchState> };
 
-  /** Effective total agent cap on this machine, including w9530 light-folder headroom when a sandbox pool is configured. */
-  private effectiveTotalCap(base = this.maxSessions): number {
-    return totalAgentCap(base, !!this.currentPool());
+  /** This machine's one agent limit (w10894), or the total an older portal means by the base it sends. */
+  private effectiveTotalCap(): number {
+    return limitOfWelcome({ agentLimit: this.agentLimit, maxSessions: this.maxSessions }, !!this.currentPool());
   }
 
   /** The agents runningIn counts, by id, place and state (w5972, w9530): a refusal names them, and the stats carry them (the census). */
@@ -8710,10 +8712,7 @@ export class Daemon {
     if (!spec.sandbox) {
       // No agent works in the main clone (w536); a standing agent works in its own folder, under the machine's cap.
       if (path.resolve(spec.cwd).toLowerCase() === path.resolve(this.cfg.repoPath).toLowerCase()) return "this machine runs workers in sandboxes only: start it in one of this machine's sandboxes";
-      const counted = this.census().midTurn;
-      const all = counted.length;
-      const cap = this.effectiveTotalCap();
-      return all >= cap ? `already ${all} agents mid-turn on this machine, in its sandboxes and standing agents together (its agent cap ${cap}); counted: ${describeCounted(counted)}` : undefined;
+      return agentLimitRefusal(this.census().midTurn, this.effectiveTotalCap());
     }
     const sb = this.pool.list().find((s) => s.id === spec.sandbox) ?? (isLightId(spec.sandbox) ? this.light.list().find((s) => s.id === spec.sandbox) : undefined);
     if (!sb) return `no sandbox "${spec.sandbox}" on this machine`;
@@ -8722,17 +8721,7 @@ export class Daemon {
     const max = this.poolSettings?.maxAgentsPerSandbox ?? this.cfg.sandboxes?.maxAgentsPerSandbox ?? 2;
     const inThis = this.countedIn(sb.id);
     if (inThis.length >= max) return `already ${max} agents mid-turn in sandbox ${sb.id} (max_agents_per_sandbox); counted: ${describeCounted(inThis)}`;
-    const inSandboxes = this.countedIn('*');
-    const pool = this.currentPool();
-    const baseMax = pool?.maxAgents;
-    const totalMax = baseMax !== undefined ? totalAgentCap(baseMax, true) : undefined;
-    const totalWhy = totalAgentsRefusal(inSandboxes.length, totalMax !== undefined ? { maxAgents: totalMax } : pool, inSandboxes);
-    if (totalWhy) return totalWhy;
-    if (!isLightId(sb.id) && baseMax !== undefined && totalMax !== undefined && totalMax > baseMax) {
-      const inGame = inSandboxes.filter((a) => !a.sandbox || !isLightId(a.sandbox));
-      return totalAgentsRefusal(inGame.length, { maxAgents: baseMax }, inGame);
-    }
-    return undefined;
+    return agentLimitRefusal(this.census().midTurn, this.effectiveTotalCap());
   }
 
   /** The pool settings the portal last sent (welcome). */
@@ -9015,6 +9004,7 @@ export class Daemon {
       case 'welcome': {
         // The machine's agent cap (w536; a portal before it sent the old main-clone max_agents here).
         this.maxSessions = msg.maxSessions;
+        this.agentLimit = msg.agentLimit;
         if (msg.resumable) this.resumable = new Set(msg.resumable);
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
         if (msg.owners) {

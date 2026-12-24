@@ -735,7 +735,7 @@ test('w536: every worker runs in a sandbox: start_agent with a machine alone is 
   const machine = (id: string, extra: Record<string, unknown>) =>
     store.putMachine({ id, host: id, purpose: 'unused', status: 'ready', online: true, repoPath: `/w/${id}`, home: '/h', portalUrl: 'http://x', sessionIds: [], createdAt: T0, ...extra } as never);
   const sb = (id: string) => ({ id, branch: `sandbox/${id}`, base: 'origin/develop', path: `D:\\work\\ffsb\\${id}`, purpose: 'unused', status: 'ready', createdAt: T0, unity: { state: 'stopped' }, sessionIds: [] });
-  machine('lothdesktop', { platform: 'win32', sandboxRoot: 'D:\\work\\ffsb', maxSandboxes: 3, maxSandboxAgents: 6, sandboxes: [sb('sb1'), sb('sb2')] });
+  machine('lothdesktop', { platform: 'win32', sandboxRoot: 'D:\\work\\ffsb', maxSandboxes: 3, agentLimit: 6, sandboxes: [sb('sb1'), sb('sb2')] });
   // No sandbox_root: no workers at all (it gets one through the worker installer, w513).
   machine('m3', { platform: 'darwin' });
   // A small pool: its agent cap is every sandbox full, 1 x 2.

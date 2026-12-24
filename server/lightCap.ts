@@ -20,7 +20,7 @@ const isMode = (v: unknown): v is LightCapMode => v === 'off' || v === 'warn' ||
 const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 999;
 
 /**
- * What applies on `machine`. The limit is `agents`, the agents that may be mid-turn there at once (totalAgentCapOf: 20 for
+ * What applies on `machine`. The limit is `agents`, the agents that may be mid-turn there at once (agentCap: 20 for
  * lothdesktop), so every agent that can run has a folder and only waiting ones lose theirs, but never under LIGHT_CAP_FLOOR. A value the portal does not know
  * (a hand-edited config) reads as "warn", the side that deletes nothing.
  */
