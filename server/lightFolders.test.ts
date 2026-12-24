@@ -403,11 +403,18 @@ test('w5924: through a real daemon: its hello offers light folders; the portal m
   const again = await mm.createLightFolder('pc', 'w9003');
   assert.equal(again.id, 'agent1');
   assert.equal(old.placeReleased?.retired, 'gone');
-  assert.ok(Date.parse(again.createdAt) >= Date.parse(old.placeReleased!.at) - 1000);
+  assert.ok(Date.parse(again.createdAt) > Date.parse(old.placeReleased!.at), 'it left before the new folder was made');
   store.sessions.delete('old');
   // One made at the same time gets the number after the taken ones, not one more another computer is using.
   const [c, d] = await Promise.all([mm.createLightFolder('pc', 'w9004'), mm.createLightFolder('pc', 'w9005')]);
   assert.deepEqual([c.id, d.id].sort(), ['agent3', 'agent4']);
+  // A folder on disk that was not listed is its worker's still: another number is taken, and the worker keeps it.
+  fs.mkdirSync(path.join(r.sbRoot, LIGHT_DIR, 'agent5'));
+  const kept = worker('kept', { machineSandbox: 'agent5' });
+  store.sessions.set('kept', kept);
+  assert.equal((await mm.createLightFolder('pc', 'w9006')).id, 'agent6');
+  assert.equal(kept.placeReleased, undefined);
+  store.sessions.delete('kept');
 });
 
 /** Retires at `cap` on "pc" of the given folders, each `agentN` with one worker `wN`; answers the ids asked for, pass by pass. */
@@ -509,6 +516,10 @@ test('w10895: stopping an idle worker does not start its 30 minutes again', asyn
   const r = numbered([[9, { lastActivityAt: iso(NOW), releaseDue: { at: iso(NOW), why: 'stopped while idle: idle for 61 min', workedAt: iso(NOW - 61 * MIN) } }]], 4);
   await r.pass();
   assert.deepEqual(r.asked, ['agent9']);
+  // The stop never reached its process, which worked on: that is its last work.
+  const on = numbered([[9, { lastActivityAt: iso(NOW - 5 * MIN), releaseDue: { at: iso(NOW - 40 * MIN), why: 'stopped while idle: idle for 61 min', workedAt: iso(NOW - 101 * MIN) } }]], 4);
+  await on.pass();
+  assert.deepEqual(on.asked, []);
 });
 
 test('w6993: lightSweepLeft: a worker that left an earlier folder of the same id holds it only under "off" and "warn" (which journals it once); "on" and unset (w7077) delete it', async () => {

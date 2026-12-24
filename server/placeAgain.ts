@@ -100,7 +100,14 @@ export interface LightKept {
 const keptOf = (r: LightRefusal): LightKept => ({ why: `${r.why} (asked ${new Date(r.at).toISOString()})`, ...(/holds (work its remotes lack|what a new clone would lack)/.test(r.why) ? { unsaved: true as const } : {}) });
 
 /** When a stopped worker last worked: the line written when it is stopped while idle moves lastActivityAt (w890, w10895). */
-const workedAt = (s: SessionInfo): number => Date.parse(s.releaseDue?.workedAt ?? s.lastActivityAt) || 0;
+const workedAt = (s: Pick<SessionInfo, 'releaseDue' | 'lastActivityAt'>): number => {
+  const last = Date.parse(s.lastActivityAt) || 0;
+  const due = s.releaseDue;
+  // Activity well after the stop is work (the stop never reached its process), not the stop's own lines.
+  return due?.workedAt && last <= Date.parse(due.at) + STOP_LINES_MS ? Date.parse(due.workedAt) || last : last;
+};
+/** How long after a stop its own lines (stopped, exited) may still move `lastActivityAt`. */
+const STOP_LINES_MS = 2 * 60_000;
 
 /** w10895: a worker that lost its light folder this recently loses the next one last, and never for its number alone. */
 const LIGHT_AGAIN_MS = 4 * 60 * 60_000;
@@ -236,7 +243,7 @@ export function keptWhy(s: SessionInfo, sb: MachineSandbox, f: PlaceFacts): stri
   if (!g && !f.canSave) return 'its git state is not known yet';
   // The stop that made its release due writes a line of its own (it moves lastActivityAt): the work is what counts (w890,
   // measured live on 2026-10-10: stop 19:29:40Z, release 19:31:40Z, waiting for the daemon's next 2-minute git read).
-  if (g && Date.parse(g.at ?? '') < Date.parse(s.releaseDue?.workedAt ?? s.lastActivityAt)) return 'its git state has not been read since the worker last worked';
+  if (g && Date.parse(g.at ?? '') < workedAt(s)) return 'its git state has not been read since the worker last worked';
   const over = f.over?.(s);
   // w2358: a pair leg leaves its sandbox on the commit it ran (biscuit/slot2, d54d715f, w2281 done: "the sandbox is on
   // detached HEAD", held from 2026-10-26 11:08Z on). With nothing uncommitted and its work over, nothing of it is there:
