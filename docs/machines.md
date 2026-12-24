@@ -1820,7 +1820,7 @@ change applies on the next reconnect; omitted on a redeploy: kept):
 |---|---|---|
 | `sandbox_root` | Absolute folder for the sandboxes, e.g. `D:\work\ffsb`; unset: no sandboxes. Moving it is refused while sandboxes exist. | none |
 | `max_sandboxes` | Sandboxes that may exist at once | 3 |
-| `max_agents_per_sandbox` | Agents that may share one game sandbox, mid-turn at once. Not how many run on the computer: that is its agent limit. A value that would change nothing (no game sandboxes there, or raised past the agent limit) is refused with the setting that would | 2 |
+| `max_agents_per_sandbox` | Agents that may share one game sandbox, mid-turn at once. Not how many run on the computer: that is its agent limit. A value that would change nothing (no game sandboxes there, or the agent limit already holds fewer) is refused with the setting that would | 2 |
 | `agent_limit` | The machine's agent limit at its first set-up; afterwards `machine_settings` changes it ([Agent limit](#agent-limit-w10894)) | `max_sandboxes` × `max_agents_per_sandbox` |
 | `max_unity` | Unity editors that may run at once on the machine: every top-level Unity process there counts, sandbox editors, the main clone's or its owner's own, `-batchmode` builds and test runs, peer-run editors, editors scripts start (w469, [unity-lifecycle.md](unity-lifecycle.md#unity-slots-every-editor-counts)); launches other than `unity start` wait in a queue for their slot (`unity-slot run`) | 2 |
 | `disk_warn_gb` | Below this many GB free on the sandbox volume: no new sandboxes, no new sandbox editors, and on a machine whose daemon runs the host guard (a Dev Drive install: lothdesktop's V:, BEAST) no new agent processes either (w1581) | 15 |

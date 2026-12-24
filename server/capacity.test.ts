@@ -16,6 +16,7 @@ test("w1089: the words the dispatcher used for w1084 to w1088 are a capacity wai
     'waits for an editor',
     'RAM at 91%, launches wait until it drops',
     'the agent cap is reached',
+    'the agent limit is reached',
     'waiting for capacity',
     'when a sandbox becomes free',
     'a free agent slot',

@@ -5737,7 +5737,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const set = m.agentLimit ?? defaultAgentLimit(m);
     const place = this.places().find((p) => p.id === m.id);
     const used = place?.maxAgents ?? agentCap(m);
-    const running = place?.midTurn ?? this.machines.midTurnTotal(m.id);
+    const running = this.machines.runningOn(m.id);
     const from = e && e.count === m.agentLimit ? `set by ${e.by} at ${e.at.slice(0, 16).replace('T', ' ')}Z: ${e.why}` : 'not set with machine_settings';
     const differs = used === set ? '' : `; NOT IN EFFECT: placement uses ${used}${m.playOnly?.trim() ? ', a play-only computer runs no agents' : ''}`;
     const over = running > used ? `: over it, so nothing new starts until fewer than ${used} run; nobody is stopped` : '';
@@ -5747,11 +5747,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   /** w10894: machine `id`'s folder limit read back beside its agent limit: the folders kept on disk, which stop no start. */
   folderLimitLine(id: string): string {
     const m = this.machines.require(placeId(id));
-    if (!this.machines.offersLight(m.id)) return 'folder limit: none, it makes no light agent folders';
+    const folders = lightFolders(m.sandboxes).length;
+    if (!this.machines.offersLight(m.id) && this.machines.isOnline(m.id) && !folders) return 'folder limit: none, it makes no light agent folders';
     const c = lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m));
-    const own = typeof this.cfg.lightFolderCap?.machines?.[m.id] === 'number';
+    const own = Object.entries(this.cfg.lightFolderCap?.machines ?? {}).some(([k, v]) => placeId(k) === m.id && typeof v === 'number');
     const mode = c.mode === 'on' && this.machines.offersLightRetire(m.id) ? '' : c.mode === 'on' ? '; NOT IN EFFECT: its daemon is offline or too old to delete them' : `; NOT IN EFFECT: lightFolderCap is ${c.mode} here`;
-    return `folder limit (light agent folders kept on disk; it stops no start): ${c.cap}, ${own ? 'set with set_app_config lightFolderCap' : `follows the agent limit, never under ${LIGHT_CAP_FLOOR}`}, ${lightFolders(m.sandboxes).length} there now${mode}`;
+    return `folder limit (light agent folders kept on disk; it stops no start): ${c.cap}, ${own ? 'set with set_app_config lightFolderCap' : `follows the agent limit, never under ${LIGHT_CAP_FLOOR}`}, ${folders} there now${mode}`;
   }
 
   /** machine_settings agentLimit: a whole number or default. Answers the change and the live read-back. */
@@ -5767,7 +5768,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const uses = place?.maxAgents ?? now;
     const set = m.agentLimit ?? defaultAgentLimit(m);
     const change = uses !== set ? `agent limit set to ${set}, but it has NO EFFECT: placement uses ${uses}` : now === was ? `agent limit ${now} already, nothing changed` : `${was} -> ${now} agents`;
-    return `${id}: ${change}, ${place?.midTurn ?? this.machines.midTurnTotal(id)} running. It holds from the next start or resume on; running agents go on.\n${this.agentLimitLine(id)}`;
+    return `${id}: ${change}, ${this.machines.runningOn(id)} running. It holds from the next start or resume on; running agents go on.\n${this.agentLimitLine(id)}`;
   }
 
   /** w9551: machine `id`'s CI runner counts and its runners' live state, read back live (server/ciRunners.ts). */
@@ -10071,6 +10072,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         // w8913 S4: the other projects' agents there count against its cap too (their parent daemon refuses a start past it).
         // w10894: those waiting in a local queue (ffu-slot, bench, Unity slot) count too; queueWaiting says how many.
         midTurn: (counted?.midTurn ?? activeMine.length) + others,
+        running: this.machines.runningOn(m.id),
         maxAgents: agentCap(m),
         ...(waitingCount > 0 ? { queueWaiting: waitingCount } : {}),
         sandboxes: sbs.length,
@@ -10393,10 +10395,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return this.withPlacesOnce(() => this.placeAgain.withClaimsMemo(() => this.describeAllSandboxesNow(detail)));
   }
 
-  /** "4 of 5 agents" (w10894): the agents running on `m` against its agent limit, as placement counts both. */
+  /** "4 of 5 agents" (w10894): the agents running on `m` against its agent limit, as its starts are held to it (capFull). */
   private agentsOf(m: Machine): string {
     const place = this.places().find((p) => p.id === m.id);
-    return `${place?.midTurn ?? this.machines.midTurnTotal(m.id)} of ${place?.maxAgents ?? agentCap(m)} agents`;
+    return `${this.machines.runningOn(m.id)} of ${place?.maxAgents ?? agentCap(m)} agents`;
   }
 
   private describeAllSandboxesNow(detail: boolean): string {
@@ -10888,7 +10890,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             runner: z.string().optional().describe('action ffu_runner_adopt (w7650, docs/ops-worker.md): the registered ffu runner\'s name ("ffu-lothlaptop-1"), ffu-[a-z0-9-]+. The daemon finds it in <root>/sandboxes/**/ffu-runners/<name>, copies its registration to <root>/ffu-runners/<name>, runs ffu\'s installer at a pinned commit (no token, no config.cmd), writes the machine\'s fixed .env list and starts its task. Nothing else of yours reaches the machine. Takes machine and exactly one work_ids entry, your person\'s own open request.'),
             diagnose: z.boolean().optional().describe("action send (w7289): a read-only diagnosis job: the ops worker reads whatever it needs on any machine, C: on Windows included (listings, logs, event logs, minidumps, config, the registry), and changes nothing. It opens in any turn of yours, a check-in, a [dispatch], a relayed report or a timer included, with no person's words and no card: reading needs nobody's approval (lothsahn, 2026-11-30). The harness heads the job with the read-only rule. Not with follow_up."),
             max_sandboxes: z.number().int().min(1).max(16).optional().describe('action machine_update: set the machine\'s sandbox count (a worker-root install gets it only from its installer). Omitted: kept.'),
-            max_agents_per_sandbox: z.number().int().min(1).max(16).optional().describe('action machine_update: agents that may share one game sandbox, not its agent limit (machine_settings agentLimit). Omitted: kept.'),
+            max_agents_per_sandbox: z.number().int().min(1).max(16).optional().describe('action machine_update: agents that may share one game sandbox, not its agent limit (machine_settings agentLimit). Refused with project. Omitted: kept.'),
             max_unity: z.number().int().min(1).max(16).optional().describe('action machine_update: set its Unity editor limit. Omitted: kept.'),
             dev_drive: z.boolean().optional().describe('action machine_update, a Windows PC (w900): make its Dev Drive (a VHDX in the install folder, mounted at the first free letter from V: down) if it has none. An update makes none on its own. The sandboxes stay where they are.'),
             move_to_dev_drive: z.boolean().optional().describe('action machine_update, a Windows PC (w900): also re-create its sandboxes and the Library seed on the Dev Drive (work saved on each branch first). Refused by the installer, naming them, while an agent is in a sandbox or a Unity editor runs from one.'),

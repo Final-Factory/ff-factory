@@ -34,6 +34,8 @@ export interface Computer {
   live: number;
   /** Of those, mid-turn (what its agent limit counts, w384), those waiting in a local queue included (w10894). */
   midTurn: number;
+  /** The agents that count against its agent limit as its starts are held to it (Machines.runningOn, w10894): shown, not placed by. */
+  running?: number;
   /** Its agent limit (server/machines.ts agentCap, w10894): every agent takes one slot. Also sets sizeClass and timedRank. */
   maxAgents: number;
   /** w9530: mid-turn agents currently waiting in a local resource queue (ffu-slot, bench, Unity slot), counted in midTurn. */
@@ -1008,7 +1010,7 @@ const loadPart = (p: Computer) => {
   const cap = p.maxAgents;
   const waiting = p.queueWaiting ? `, ${p.queueWaiting} waiting in queue` : '';
   const ciNote = p.ciBusy ? `; ${p.ciBusy} CI job${p.ciBusy === 1 ? '' : 's'} running` : '';
-  return `load ${loadOf(p)}% (CPU ${p.cpuPct !== undefined ? `${p.cpuPct}%` : 'unknown'} over the last minute; w2054); ${p.midTurn} of ${cap} agents (${p.live} live${waiting})${ciNote}; ${p.freeSandboxes} of ${p.maxSandboxes} sandboxes free${p.sandboxes < p.maxSandboxes ? ` (${p.maxSandboxes - p.sandboxes} more can be made)` : ''}${ram}${p.maxEditors ? `; editors ${p.editors ?? 0} of ${p.maxEditors}${p.editorsDetail ? `: ${p.editorsDetail}` : ''}` : ''}${p.voiceVramMiB ? `; Whisper holds ~${(p.voiceVramMiB / 1024).toFixed(1)} GB VRAM (unloaded for the editors when VRAM runs short)` : ''}${p.resumesWaiting ? `; ${p.resumesWaiting} released worker(s) wait to resume there and take the next sandbox that frees` : ''}${p.benchLock ? `; ${benchText(p.benchLock)}` : ''}${p.noTimedRuns ? '; no timed runs (w1861)' : ''}${p.untimed ? `; ${p.untimed} (w1923)` : ''}${p.legs?.length ? `; ${legsText(p.legs)}` : ''}`;
+  return `load ${loadOf(p)}% (CPU ${p.cpuPct !== undefined ? `${p.cpuPct}%` : 'unknown'} over the last minute; w2054); ${p.running ?? p.midTurn} of ${cap} agents (${p.live} live${waiting})${ciNote}; ${p.freeSandboxes} of ${p.maxSandboxes} sandboxes free${p.sandboxes < p.maxSandboxes ? ` (${p.maxSandboxes - p.sandboxes} more can be made)` : ''}${ram}${p.maxEditors ? `; editors ${p.editors ?? 0} of ${p.maxEditors}${p.editorsDetail ? `: ${p.editorsDetail}` : ''}` : ''}${p.voiceVramMiB ? `; Whisper holds ~${(p.voiceVramMiB / 1024).toFixed(1)} GB VRAM (unloaded for the editors when VRAM runs short)` : ''}${p.resumesWaiting ? `; ${p.resumesWaiting} released worker(s) wait to resume there and take the next sandbox that frees` : ''}${p.benchLock ? `; ${benchText(p.benchLock)}` : ''}${p.noTimedRuns ? '; no timed runs (w1861)' : ''}${p.untimed ? `; ${p.untimed} (w1923)` : ''}${p.legs?.length ? `; ${legsText(p.legs)}` : ''}`;
 };
 
 /** "the ledger holds legs for it: w1789 (since 06:45Z), w1785 (since 06:46Z)" (w1863). */

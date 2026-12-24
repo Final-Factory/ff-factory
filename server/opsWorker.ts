@@ -1853,7 +1853,9 @@ export class OpsWorker {
     if (o.playerMaxFps !== undefined || o.playerRefusedArgs !== undefined) {
       throw new Error('player_max_fps and player_refused_args are portal record settings and cannot be sent over /internal/machine-update');
     }
-    const nums = { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity };
+    // w10894: over this route it is only an installer flag, which no daemon runs by (docs/worker-install.md, w2474).
+    if (o.maxAgentsPerSandbox !== undefined) throw new Error("max_agents_per_sandbox changes nothing on a project cell's computer from here: how many agents run on it is its agent limit, machine_settings agentLimit in that project's own chat");
+    const nums = { maxSandboxes: o.maxSandboxes, maxUnity: o.maxUnity };
     for (const [k, v] of Object.entries(nums)) {
       if (v !== undefined && (!Number.isInteger(v) || v < 1 || v > 16)) throw new Error(`${k}: a whole number from 1 to 16`);
     }

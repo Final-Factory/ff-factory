@@ -202,12 +202,36 @@ test('w10894: a settings answer is what placement does: the change, no change, o
   assert.match(up.text, /would change nothing on pc: at most 2 agents run on it at once.*machine_settings agentLimit/);
   assert.equal(pc().maxAgentsPerSandbox, seats);
   assert.equal(placed(), 2);
-  assert.match(sandboxSeatsRefusal({ ...pc(), sandboxRoot: undefined }, 6) ?? '', /it has no game sandboxes.*machine_settings agentLimit/);
-  assert.equal(sandboxSeatsRefusal({ ...pc(), agentLimit: 8, maxAgentsPerSandbox: 2 }, 3), undefined);
-  assert.equal(sandboxSeatsRefusal({ ...pc(), agentLimit: 1, maxAgentsPerSandbox: 3 }, 2), undefined, 'lowering is never refused');
+  const seat = (over: Partial<Machine>, change: Parameters<typeof sandboxSeatsRefusal>[1]) => sandboxSeatsRefusal({ ...pc(), agentLimit: 2, maxAgentsPerSandbox: 2, ...over }, change);
+  assert.match(seat({ sandboxRoot: undefined }, { maxAgentsPerSandbox: 6 }) ?? '', /it has no game sandboxes.*machine_settings agentLimit/);
+  assert.match(seat({}, { maxAgentsPerSandbox: 6 }) ?? '', /at most 2 agents run/);
+  assert.equal(seat({ agentLimit: 8 }, { maxAgentsPerSandbox: 3 }), undefined);
+  assert.equal(seat({ agentLimit: 3 }, { maxAgentsPerSandbox: 4 }), undefined, 'a third may share');
+  assert.equal(seat({ agentLimit: 5, maxAgentsPerSandbox: 3 }, { maxAgentsPerSandbox: 2 }), undefined, 'lowering, as on biscuit');
+  // Judged on what the same call leaves.
+  assert.equal(seat({}, { maxAgentsPerSandbox: 4, agentLimit: 8 }), undefined);
+  assert.equal(seat({ playOnly: 'timing', agentLimit: 4 }, { maxAgentsPerSandbox: 3, playOnly: '' }), undefined);
+  assert.equal(seat({ sandboxRoot: undefined, agentLimit: undefined }, { maxAgentsPerSandbox: 8, sandboxRoot: 'F:/sb' }), undefined);
+  // An offline computer's folders are still there: "none" is only for one that makes none.
+  const mm = (env.agents as unknown as { machines: MachineManager }).machines;
+  const real = { on: mm.isOnline, light: mm.offersLight };
+  mm.offersLight = () => false;
+  mm.isOnline = () => true;
+  assert.match(env.agents.folderLimitLine('pc'), /^folder limit: none/);
+  mm.isOnline = () => false;
+  assert.doesNotMatch(env.agents.folderLimitLine('pc'), /^folder limit: none/);
+  mm.isOnline = real.on;
+  mm.offersLight = real.light;
   // The status lines say N of M agents, with the limit placement uses.
   for (const tool of ['list_sandboxes', 'list_machines']) assert.doesNotMatch((await env.call(disp, tool, {})).text, /agents each|live agents of/);
   assert.match((await env.call(disp, 'list_sandboxes', {})).text, /pc .*0 of 2 agents/);
+  // N is every agent its starts are held by, a standing one included.
+  const total = mm.midTurnTotal;
+  mm.midTurnTotal = (id) => (id === 'pc' ? 2 : 0);
+  assert.match((await env.call(disp, 'list_sandboxes', {})).text, /pc .*2 of 2 agents/);
+  assert.match(env.agents.agentLimitLine('pc'), /placement uses 2, 2 running/);
+  assert.equal(env.agents.places().find((p) => p.id === 'pc')!.running, 2);
+  mm.midTurnTotal = total;
 });
 
 test('w10894: a computer starts at the cap its game work had, and a cell takes its hub\'s cap as it stands', () => {

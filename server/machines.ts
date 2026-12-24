@@ -371,14 +371,17 @@ export function migrateAgentLimit(m: Machine, cell: boolean): string | undefined
 }
 
 /**
- * w10894: why a changed max_agents_per_sandbox would decide nothing on `m`, naming the setting that would, or undefined. It
- * is only how many agents may share one game sandbox: raising it was once taken for raising the computer's agent limit.
+ * w10894: why a changed max_agents_per_sandbox would decide nothing on `prev`, naming the setting that would, or undefined.
+ * It is only how many agents may share one game sandbox: raising it was once taken for raising the computer's agent limit.
+ * Judged on the record as the same call leaves it (its agent_limit, play_only and sandbox_root count).
  */
-export function sandboxSeatsRefusal(m: Pick<Machine, 'id' | 'sandboxRoot'> & SandboxLimits & PoolExtras, seats: number | undefined): string | undefined {
-  if (seats === undefined || seats === m.maxAgentsPerSandbox) return undefined;
+export function sandboxSeatsRefusal(prev: Pick<Machine, 'id' | 'sandboxRoot'> & SandboxLimits & PoolExtras, change: { sandboxRoot?: string } & SandboxLimits & PoolExtras): string | undefined {
+  const seats = change.maxAgentsPerSandbox;
+  if (seats === undefined || seats === prev.maxAgentsPerSandbox) return undefined;
+  const m = { ...prev, agentLimit: change.agentLimit ?? prev.agentLimit, playOnly: change.playOnly ?? prev.playOnly, sandboxRoot: change.sandboxRoot === undefined ? prev.sandboxRoot : change.sandboxRoot || undefined };
   const pool = poolSettingsOf(m);
   const cap = agentCap(m);
-  const why = !pool ? 'it has no game sandboxes' : seats > cap && seats > pool.maxAgentsPerSandbox ? `at most ${cap} agent${cap === 1 ? '' : 's'} run on it at once` : undefined;
+  const why = !pool ? 'it has no game sandboxes' : m.agentLimit !== undefined && Math.min(seats, cap) === Math.min(pool.maxAgentsPerSandbox, cap) ? `at most ${cap} agent${cap === 1 ? '' : 's'} run on it at once` : undefined;
   return why && `max_agents_per_sandbox ${seats} would change nothing on ${m.id}: ${why}. It is only how many agents may share one game sandbox. How many run on the computer is its agent limit, ${cap} now: machine_settings agentLimit`;
 }
 
@@ -2636,10 +2639,15 @@ export class MachineManager {
     return pass.of.get(id) ?? NO_LIVE;
   }
 
+  /** The agents that count against `m`'s agent limit now, other projects' included: what capFull compares (w10894). */
+  runningOn(id: string): number {
+    return this.midTurnTotal(id) + this.othersCounted(id);
+  }
+
   /** Why `m` is at its agent limit (agentCap), or undefined. A new start and a resume both ask it, whatever folder it runs in. */
   capFull(m: Machine): string | undefined {
     const others = this.othersCounted(m.id);
-    const all = this.midTurnTotal(m.id) + others;
+    const all = this.runningOn(m.id);
     const cap = agentCap(m);
     return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${cap})` : undefined;
   }
@@ -2880,10 +2888,10 @@ export class MachineManager {
     const portalUrl = (opts.portalUrl ?? prev?.portalUrl ?? this.cfg.publicUrl ?? '').replace(/\/+$/, '');
     if (!/^https?:\/\/[^/\s]+$/.test(portalUrl)) throw new Error('portal_url is required: the address the machine reaches this portal at, e.g. https://<host>.<tailnet>.ts.net (or set publicUrl in config.json)');
     if (prev && !opts.force && this.liveCount(id) > 0) throw new Error(`${id} has agents running; a redeploy restarts its daemon and stops them. Stop them first or pass force.`);
+    const seats = prev && sandboxSeatsRefusal(prev, opts);
+    if (seats) throw new Error(seats);
     if (prev && this.liveCount(id) > 0) this.expectDrop(id, 'was redeployed (add_machine with force)');
     const dirs = dirOptions(opts, prev);
-    const seats = prev ? sandboxSeatsRefusal({ ...prev, ...dirs, agentLimit: opts.agentLimit ?? prev.agentLimit }, opts.maxAgentsPerSandbox) : undefined;
-    if (seats) throw new Error(seats);
     const limits = limitOptions(opts, prev);
     if (prev?.sandboxRoot && dirs.sandboxRoot !== prev.sandboxRoot && prev.sandboxes?.length) {
       throw new Error(`${id} has ${prev.sandboxes.length} sandbox(es) in ${prev.sandboxRoot}; delete them before moving sandbox_root`);
@@ -2945,7 +2953,7 @@ export class MachineManager {
       (k) => opts[k] !== undefined && opts[k] !== (m as unknown as Record<string, unknown>)[k],
     );
     if (fixed.length) throw new Error(`${m.id} is a worker root install (${m.root}): its ${fixed.join(', ')} come from its installer; run it again there with the new value (docs/worker-install.md, "Updating")`);
-    const seats = sandboxSeatsRefusal(m, opts.maxAgentsPerSandbox);
+    const seats = sandboxSeatsRefusal(m, opts);
     if (seats) throw new Error(seats);
     const limits = limitOptions(opts, m);
     Object.assign(m, limits, {
