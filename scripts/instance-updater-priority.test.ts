@@ -114,7 +114,7 @@ const readArgs = (pid?: number) =>
       `$k=Add-Type -PassThru -Name K -Namespace T -MemberDefinition '[DllImport("kernel32")]public static extern uint GetPriorityClass(IntPtr h);[DllImport("kernel32")]public static extern bool GetProcessInformation(IntPtr h,int c,out int v,int l);[DllImport("ntdll")]public static extern int NtQueryInformationProcess(IntPtr h,int c,out int v,int l,IntPtr r);'`,
       `$h=(Get-Process -Id ${pid ?? '$PID'}).Handle;$i=0;$m=0`,
       '[void]$k::NtQueryInformationProcess($h,33,[ref]$i,4,[IntPtr]::Zero);[void]$k::GetProcessInformation($h,0,[ref]$m,4)',
-      `[Console]::Out.WriteLine('class 0x{0:X}, I/O {1}, memory {2}' -f $k::GetPriorityClass($h),$i,$m)`,
+      `[Console]::Out.WriteLine(('class 0x{0:X}, I/O {1}, memory {2}' -f $k::GetPriorityClass($h),$i,$m))`,
     ].join('\n'),
   );
 
