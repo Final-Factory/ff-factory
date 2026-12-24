@@ -59,10 +59,6 @@ export function useProbeGuard(m?: ProbeGuardMode | string, log?: (line: string) 
   return mode;
 }
 
-export function probeGuardMode(): ProbeGuardMode {
-  return mode;
-}
-
 interface Running {
   label: string;
   startedAt: number;

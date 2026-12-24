@@ -186,7 +186,7 @@ export interface PlatformProbeData {
   visibleConsoles?: number;
 }
 
-/** Parse WIN_USAGE_SCRIPT stdout into disks, thermal, terminal window counts, and top CPU/RAM processes. */
+/** Parse winUsageScript() stdout into disks, thermal, terminal window counts, and top CPU/RAM processes. */
 export function parseWinUsageOut(out: string, redact: (s: string) => string = redactLogText): PlatformProbeData {
   const diskMap = new Map<string, UsageDisk>();
   const thermal: UsageThermal[] = [];

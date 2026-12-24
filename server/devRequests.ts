@@ -119,7 +119,6 @@ export interface DevDeps {
 }
 
 const KEEP = 500;
-const KEEP_REPLIES = 200;
 const KEEP_FINALS = 2000;
 const KEEP_UPDATES = 500;
 /** A done request is followed this long for its release version. */

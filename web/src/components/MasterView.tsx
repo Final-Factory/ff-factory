@@ -1128,6 +1128,3 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
     </div>
   );
 }
-
-/** Read every project again now (after a tab switch back to the view). */
-

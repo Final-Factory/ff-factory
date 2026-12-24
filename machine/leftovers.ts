@@ -1492,11 +1492,11 @@ async function checkPath(p: string, facts: CleanupFacts, now: number, published:
  * check <slot>) and the shells that ran it, while `folders`, whose command line names no slot, said DELETE. The chain is
  * this pid's parents by ppid, and the MSYS parents the shim found (FF_LEFTOVERS_CALLERS), whose Windows ppid can be lost.
  */
-export function slotProcs(procs: Proc[], self: number, callers: number[] = []): string[] {
-  return slotProcList(procs, self, callers).map((p) => p.cmd);
-}
-
-/** slotProcs with the pids kept (w5235): an FFU runner's job is found by its Runner.Worker's pid and parent. */
+/**
+ * Processes other than the check itself and its ancestor shells (w5235): an FFU runner's job is found by its
+ * Runner.Worker's pid and parent. The chain is this pid's parents by ppid, and the MSYS parents the shim found
+ * (FF_LEFTOVERS_CALLERS), whose Windows ppid can be lost.
+ */
 export function slotProcList(procs: Proc[], self: number, callers: number[] = []): Proc[] {
   const by = new Map(procs.map((p) => [p.pid, p]));
   const skip = new Set<number>(callers);

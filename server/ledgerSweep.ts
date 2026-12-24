@@ -37,7 +37,6 @@ import {
   postDeployStep,
   cleanupSettings,
   followUpDecision,
-  cutOffOf,
   doneCriteriaOf,
   errorLinesOf,
   isRelease,

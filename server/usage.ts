@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { HOST_ROLES, roleNames, type Config, type HostRole } from './config.ts';
-import { noSessionLimit, type AccountUsage, type AgyPlan, type PlanUsage, type SessionInfo, type SessionKind, type UsageMeter } from '../shared/types.ts';
+import { type AccountUsage, type AgyPlan, type PlanUsage, type SessionInfo, type UsageMeter } from '../shared/types.ts';
 import { checkObject, readJsonDurable, SnapshotFile, writeJsonDurable } from './durable.ts';
 import { dryRun } from './dryRun.ts';
 import { tokenPipeOptions } from './tokenPipe.ts';
@@ -606,9 +606,6 @@ export async function fetchTokenLimits(token: string, fetchImpl: typeof fetch = 
   if (!five_hour && !seven_day) throw new UsageFetchError(`the API's reply had no rate-limit headers for this token (HTTP ${res.status})`);
   return { rate_limits_available: true, rate_limits: { five_hour, seven_day } };
 }
-
-/** The stored login cannot be used: fall back to spend without starting the CLI. */
-class LoginProblem extends Error {}
 
 /** "Weekly 41%, Session (5 h) 33%" for the poll log. */
 const brief = (u: PlanUsage) =>

@@ -5,7 +5,7 @@ import type { SessionInfo, TranscriptEvent, WorkErrorHandled, WorkItem, WorkPr }
 import type { Config } from './config.ts';
 import { handUpsPending, requestWaitOf } from '../shared/workState.ts';
 import { discordThreadsIn, mergedText } from './mergedIntake.ts';
-import { afterReopen, doneOf, requestDonesOf } from './work.ts';
+import { afterReopen, requestDonesOf } from './work.ts';
 import { onRequest } from '../shared/blockers.ts';
 
 export interface CleanupSettings {

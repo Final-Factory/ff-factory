@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { readJsonDurable, writeJsonDurable } from './durable.ts';
 import { prsInMessages, sameCommit, type BatchPr } from './autoDeploy.ts';

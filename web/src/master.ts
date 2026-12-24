@@ -183,7 +183,6 @@ function readOne(id: string, fresh = false): Promise<void> {
 
 export const readAll = () => Promise.all(state.projects.map((p) => readOne(p.id)));
 
-
 // ---- the pace of the reads while the view is open.
 //
 // Each project is read on its own timer, so one that answers slowly (or not at all, for 20 s) holds up nobody else:

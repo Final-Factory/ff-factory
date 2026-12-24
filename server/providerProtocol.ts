@@ -190,10 +190,6 @@ export const CapacitySchema = z.object({
 export const ConversationMessageSchema = z.object({ type: z.literal('conversation'), cursor, conversation: ProviderConversationSchema });
 export const IntakeMessageSchema = z.object({ type: z.literal('intake'), cursor, event: ProviderIntakeSchema });
 
-
-export type ProviderHello = z.infer<typeof HelloSchema>;
-export type ProviderCapacityMessage = z.infer<typeof CapacitySchema>;
-
 // ---------------------------------------------------------------- portal → connector
 
 export type ToConnector =
@@ -240,7 +236,6 @@ export type ToConnector =
  */
 export const PROVIDER_QUERIES = ['config', 'board_log', 'status', 'conversation', 'logs', 'reports', 'report', 'thread_files', 'thread_file', 'bug_threads', 'thread_messages', 'post_message', 'close_thread', 'open_threads', 'open_thread_posts', 'archived_threads', 'archived_thread_messages', 'set_config', 'run_file', 'symbols', 'symbol_file', 'diagnosis_files', 'diagnosis_file', 'history'] as const;
 export const QUERY_NAME = /^[a-z_]{1,32}$/;
-export type ProviderQuery = (typeof PROVIDER_QUERIES)[number];
 
 export const QUERY_LIMITS = {
   /** How long the portal waits for a query_result before it falls back to the last answer it kept. */
@@ -879,7 +874,6 @@ export const UpdaterSchema = z.object({
     warnings: z.array(z.string().max(1000)).max(20).default([]),
   }),
 });
-export type UpdaterMessage = z.infer<typeof UpdaterSchema>;
 
 /**
  * connector → portal: FFBox's outside watch on this portal (w5892, scripts/outside_watch.py in ffbox), sent when it
@@ -904,7 +898,6 @@ export const OutsideWatchStatusSchema = z.object({
     last_alert: z.object({ at: iso, title: z.string().max(200), ok: z.boolean() }).optional(),
   }),
 });
-export type OutsideWatchStatusMessage = z.infer<typeof OutsideWatchStatusSchema>;
 
 export const FromConnectorSchema = z.discriminatedUnion('type', [
   HelloSchema,

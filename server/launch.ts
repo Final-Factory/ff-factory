@@ -6,7 +6,6 @@ import { POST_TARGETS } from '../shared/ffboxPost.ts';
 import { z } from 'zod';
 import { WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import os from 'node:os';
-import path from 'node:path';
 import { sandboxGuard } from './guard.ts';
 import { factoryInstalls, type PrivacyContext } from './privacyGuard.ts';
 import { portalDropReader } from './rerunGuard.ts';

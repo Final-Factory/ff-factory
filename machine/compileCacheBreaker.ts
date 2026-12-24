@@ -1,6 +1,5 @@
 import http from 'node:http';
 import net from 'node:net';
-import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { pinnedOps } from '../server/fsLink.ts';
 import { addrPairs, COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE, type SlotServerAddr } from './compileCache.ts';

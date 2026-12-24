@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import type { SessionManager } from './sessions.ts';
 import type { Store } from './store.ts';
 import type { Sandbox, SessionInfo } from '../shared/types.ts';
