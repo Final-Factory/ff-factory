@@ -432,7 +432,11 @@ test('w5615: a worker asking through its sandbox mailbox is answered there, a ba
     }
     // From the file's own time, not the test's start: a CI runner whose clock stepped forward in between kept the file.
     now = fs.statSync(path.join(mine, 'ans-bad.json')).mtimeMs + STALE_MS + 1_000;
-    await broker.tick();
+    // tick() does nothing while the timer's last one still runs (its reads are async): tick until one has swept.
+    for (let i = 0; i < 200 && fs.readdirSync(mine).length; i++) {
+      await broker.tick();
+      await new Promise((r) => setTimeout(r, 10));
+    }
     assert.deepEqual(fs.readdirSync(mine), [], 'the answer nobody took goes after a while, in the subfolder too');
   } finally {
     fs.rmSync(slots, { recursive: true, force: true });
