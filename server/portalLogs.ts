@@ -236,6 +236,33 @@ function readInData(d: PortalLogsDeps, file: string, maxBytes: number): { text: 
   }
 }
 
+/** w10825: async tail-read of a file inside dataDir (same security checks as readInData, without blocking the event loop). */
+async function readInDataAsync(d: PortalLogsDeps, file: string, maxBytes: number): Promise<{ text: string; truncated: boolean } | undefined> {
+  let root: string;
+  let realFile: string;
+  try {
+    root = await fs.promises.realpath(d.dataDir);
+    if ((await fs.promises.lstat(file)).isSymbolicLink()) throw new Error('a link');
+    realFile = await fs.promises.realpath(file);
+  } catch (e) {
+    if ((e as Error).message === 'a link') throw new Error('that file is a link: refused');
+    return undefined;
+  }
+  const rel = path.relative(root, realFile);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('that file is outside the portal data folder: refused');
+  const h = await fs.promises.open(realFile, 'r');
+  try {
+    const size = (await h.stat()).size;
+    if (size === 0) return { text: '', truncated: false };
+    const start = Math.max(0, size - maxBytes);
+    const buf = Buffer.alloc(size - start);
+    await h.read(buf, 0, buf.length, start);
+    return { text: buf.toString('utf8'), truncated: start > 0 };
+  } finally {
+    await h.close();
+  }
+}
+
 /** One clean-up pass as lines: its summary, then each item removed, planned or kept, each starting with the pass's time. */
 function passLines(e: CleanupSummary & { removedAll?: { path: string; bytes: number; rule: string; why?: string }[]; heldAll?: { path: string; bytes: number; why: string }[] }): string[] {
   const gb = (b: number) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : `${(b / 1024 ** 2).toFixed(0)} MB`);
@@ -495,7 +522,11 @@ function readProcessThrottle(d: PortalLogsDeps, p: Parsed): Raw {
   };
 }
 
-function readUsageHistorySource(d: PortalLogsDeps, p: Parsed): Raw {
+/**
+ * w10825: async usage_history reader that reads files off the main thread and yields every 25 ms while parsing/formatting
+ * so 14 days of samples across all machines never freezes the portal event loop (previously up to 2.3 s).
+ */
+async function readUsageHistorySource(d: PortalLogsDeps, p: Parsed): Promise<Raw> {
   const root = path.join(d.dataDir, 'usage-history');
   let targets: { id: string; dir: string }[] = [];
   let labelId = 'every machine';
@@ -508,8 +539,8 @@ function readUsageHistorySource(d: PortalLogsDeps, p: Parsed): Raw {
     targets = [{ id: m.id, dir: path.join(root, m.id) }];
   } else {
     try {
-      targets = fs
-        .readdirSync(root)
+      const names = await fs.promises.readdir(root);
+      targets = names
         .filter((n) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(n))
         .sort()
         .map((id) => ({ id, dir: path.join(root, id) }));
@@ -519,16 +550,24 @@ function readUsageHistorySource(d: PortalLogsDeps, p: Parsed): Raw {
   }
   const rows: { at: number; machine: string; s: UsageSample }[] = [];
   let found = false;
+  let sliceStart = performance.now();
+  const maybeYield = async () => {
+    if (performance.now() - sliceStart >= 25) {
+      await new Promise<void>((r) => setImmediate(r));
+      sliceStart = performance.now();
+    }
+  };
   for (const t of targets) {
     const files = [path.join(t.dir, USAGE_HISTORY_FILE), path.join(t.dir, `${USAGE_HISTORY_FILE}.1`)];
     const byAt = new Map<string, UsageSample>();
     for (const f of files) {
-      const r = readInData(d, f, FILE_READ_MAX);
+      const r = await readInDataAsync(d, f, FILE_READ_MAX);
       if (!r) continue;
       found = true;
       const lines = r.text.split('\n').filter(Boolean);
       if (r.truncated) lines.shift();
       for (const row of lines) {
+        await maybeYield();
         let parsed: unknown;
         try {
           parsed = JSON.parse(row);
@@ -541,6 +580,7 @@ function readUsageHistorySource(d: PortalLogsDeps, p: Parsed): Raw {
       }
     }
     for (const s of byAt.values()) {
+      await maybeYield();
       const at = Date.parse(s.at);
       if (Number.isNaN(at)) continue;
       if ((p.sinceMs !== undefined && at < p.sinceMs) || (p.untilMs !== undefined && at > p.untilMs)) continue;
@@ -548,8 +588,13 @@ function readUsageHistorySource(d: PortalLogsDeps, p: Parsed): Raw {
     }
   }
   rows.sort((a, b) => b.at - a.at || a.machine.localeCompare(b.machine));
+  const formatted: string[] = [];
+  for (const r of rows) {
+    await maybeYield();
+    formatted.push(formatUsageSampleLine(r.machine, r.s));
+  }
   return {
-    lines: rows.map((r) => formatUsageSampleLine(r.machine, r.s)),
+    lines: formatted,
     order: 'newest first',
     label: `10-minute usage history of ${labelId}`,
     ...(found ? {} : { note: `no usage_history log for ${labelId} yet (daemons record one sample every 10 minutes, skipped while a bench/timing lock holds)` }),
@@ -581,7 +626,7 @@ ${await journalHealth(d)}`;
             : p.def.kind === 'process_throttle'
               ? readProcessThrottle(d, p)
               : p.def.kind === 'usage_history'
-                ? readUsageHistorySource(d, p)
+                ? await readUsageHistorySource(d, p)
                 : p.def.kind === 'path_health'
                   ? readPathHealth(d, p)
                   : readDoc(d, p as never);

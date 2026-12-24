@@ -17,7 +17,7 @@
 //   server/dataGuard.ts, prunes them): everything the page and the report show comes from spend.json.
 import fs from 'node:fs';
 import path from 'node:path';
-import { SnapshotFile, readJsonDurable, checkObject, stringifyObjectSliced } from './durable.ts';
+import { SnapshotFile, REFRESH_EVERY, STRINGIFY_SLICE_MS, readJsonDurable, checkObject } from './durable.ts';
 import { SESSION_REQUESTS_TOP } from './toolOutput.ts';
 import type { SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { WORK_OPEN } from '../shared/types.ts';
@@ -456,6 +456,10 @@ export class SpendStore {
   readonly turnDir: string;
   /** w9226: incremental per-month byte-offset cache for readCalibrationTurns so buildReport never re-parses the full turn log. */
   private readonly calCache = new Map<string, { offset: number; turns: CalibrationTurn[] }>();
+  /** w10825: per-entry serialized UTF-8 Buffer caches for spend.json background writes (invalidated per-id on live turns, cleared on bulk changes). */
+  private readonly reqBufCache = new Map<string, Buffer>();
+  private readonly sessBufCache = new Map<string, Buffer>();
+  private saves = 0;
 
   constructor(dataDir: string, ctx: SpendContext) {
     this.ctx = ctx;
@@ -463,7 +467,7 @@ export class SpendStore {
     this.turnDir = path.join(dataDir, TURN_LOG_DIR);
     const file = path.join(dataDir, 'spend.json');
     this.path = file;
-    this.file = new SnapshotFile(file, () => JSON.stringify(this.persisted()), SAVE, () => this.persistedSliced());
+    this.file = new SnapshotFile(file, () => JSON.stringify(this.persisted()), SAVE, () => this.persistedSlicedPieces());
     const f = readJsonDurable<SpendFile>(file, { check: checkObject });
     for (const r of Object.values(f?.requests ?? {})) this.requests.set(r.id, r);
     for (const s of Object.values(f?.sessions ?? {})) this.sessions.set(s.id, s);
@@ -489,15 +493,64 @@ export class SpendStore {
     return { ...(this.backfill ? { backfill: this.backfill } : {}), ...(this.backfillNone.size ? { backfillNone: [...this.backfillNone] } : {}) };
   }
 
-  /** JSON.stringify(this.persisted()), byte for byte, a request or session at a time (w3855): the background write's text. */
-  private async persistedSliced(): Promise<string> {
-    const requests = await stringifyObjectSliced([...this.requests], persistRequest);
-    const sessions = await stringifyObjectSliced([...this.sessions], persistSession);
+  /** JSON.stringify(this.persisted()), byte for byte, a request or session at a time (w3855). */
+  private async persistedSliced(sliceMs = STRINGIFY_SLICE_MS): Promise<string> {
+    const pieces = await this.persistedSlicedPieces(sliceMs);
+    return Buffer.concat(pieces.map((p) => (typeof p === 'string' ? Buffer.from(p, 'utf8') : p))).toString('utf8');
+  }
+
+  /**
+   * JSON.stringify(this.persisted()) as streamed UTF-8 pieces, a request or session at a time (w3855), reusing cached
+   * UTF-8 Buffers for unchanged entries (w10825) so background spend.json writes skip persistRequest/persistSession and
+   * JSON.stringify/utf8Write on ~25k historical records.
+   */
+  private async persistedSlicedPieces(sliceMs = STRINGIFY_SLICE_MS): Promise<(string | Buffer)[]> {
+    const indexKey = (k: string) => /^(0|[1-9]\d*)$/.test(k) && Number(k) < 4294967295;
+    const BUF_COMMA = Buffer.from(',', 'utf8');
+    const out: (string | Buffer)[] = ['{"version":1,"requests":{'];
+    let start = performance.now();
+    const turn = this.saves++ % REFRESH_EVERY;
+    const emitMap = async <T>(map: Map<string, T>, cache: Map<string, Buffer>, persist: (v: T) => unknown) => {
+      const entries = [...map];
+      const idx = entries.filter(([k]) => indexKey(k));
+      const ordered = idx.length ? [...idx.sort((a, b) => Number(a[0]) - Number(b[0])), ...entries.filter(([k]) => !indexKey(k))] : entries;
+      let first = true;
+      let i = 0;
+      for (const [k, v] of ordered) {
+        // As Store.workPieces: only the live record's text is cached, and a share of them is written afresh each save.
+        const live = map.get(k) === v;
+        let buf = live && i++ % REFRESH_EVERY !== turn ? cache.get(k) : undefined;
+        if (!buf) {
+          const j = JSON.stringify(persist(v));
+          if (j === undefined) continue;
+          buf = Buffer.from(`${JSON.stringify(k)}:${j}`, 'utf8');
+          if (live) cache.set(k, buf);
+        }
+        if (!first) out.push(BUF_COMMA);
+        first = false;
+        out.push(buf);
+        if (performance.now() - start >= sliceMs) {
+          await new Promise((r) => setImmediate(r));
+          start = performance.now();
+        }
+      }
+    };
+    await emitMap(this.requests, this.reqBufCache, persistRequest);
+    out.push('},"sessions":{');
+    await emitMap(this.sessions, this.sessBufCache, persistSession);
     const tail = JSON.stringify(this.persistedTail()).slice(1, -1);
-    return `{"version":1,"requests":${requests},"sessions":${sessions}${tail ? `,${tail}` : ''}}`;
+    out.push(tail ? `},${tail}}` : '}}');
+    return out;
   }
 
   changed() {
+    this.reqBufCache.clear();
+    this.sessBufCache.clear();
+    this.file.changed();
+  }
+  private changedOnly(reqIds: Iterable<string>, sessIds: Iterable<string>) {
+    for (const id of reqIds) this.reqBufCache.delete(id);
+    for (const id of sessIds) this.sessBufCache.delete(id);
     this.file.changed();
   }
   flush() {
@@ -714,7 +767,10 @@ export class SpendStore {
       ...(account && account !== UNRECORDED_ACCOUNT ? { acct: account } : {}),
       ...(gemUse ? { gem: gemUse } : {}),
     });
-    this.changed();
+    this.changedOnly(
+      allocs.map((a) => a.id),
+      [s.id],
+    );
   }
 
   /**

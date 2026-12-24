@@ -400,7 +400,8 @@ export class BlockerWatch {
     if (!flag) return [];
     const now = this.now();
     const out: [string, string][] = [];
-    for (const w of [...this.d.store.work.values()]) {
+    const openWork = this.d.store.openWork ?? this.d.store.work;
+    for (const w of [...openWork.values()]) {
       if (w.status !== 'blocked') continue;
       for (const g of gatesOf(w)) {
         const t = g.kind === 'request' && g.ref ? this.d.store.work.get(g.ref.toLowerCase()) : undefined;
@@ -413,7 +414,7 @@ export class BlockerWatch {
         // w8226: nor while a person is asked on it: their answer resumes its worker.
         if (this.personWakes(t, s)) continue;
         // w10691: nor while its worker's wait on another of its requests is open: that one's end resumes the worker for both.
-        if (waitElsewhere(t, this.d.store.work.values(), (id) => !!this.d.store.sessions.get(id))) continue;
+        if (waitElsewhere(t, openWork.values(), (id) => !!this.d.store.sessions.get(id), (id) => this.d.store.work.get(id.toLowerCase()))) continue;
         const since = Date.parse(s.lastActivityAt) || 0;
         if (!since || now - since < DEAD_WAIT_MS) continue;
         // w8226: w8014 was flagged six times on one stop of w8013's worker (2026-12-04, 30 to 121 min): the in-memory key
@@ -438,7 +439,8 @@ export class BlockerWatch {
    */
   private personWakes(t: WorkItem, s: SessionInfo): boolean {
     if (s.waitingOn || (t.needsYou && !t.needsYou.answered) || t.question || t.flag) return true;
-    for (const o of this.d.store.sessions.values()) if (o.openAsks?.some((a) => a.request?.toLowerCase() === t.id)) return true;
+    const askSessions = this.d.store.openAskSessions ?? this.d.store.sessions;
+    for (const o of askSessions.values()) if (o.openAsks?.some((a) => a.request?.toLowerCase() === t.id)) return true;
     const people = [t.requestedBy, ...t.requesters].flatMap((r) => (r ? [r.displayName, r.userId] : []));
     return !!personWaitIn(s.lastResult, t.id, people);
   }
@@ -493,10 +495,11 @@ export class BlockerWatch {
       // w7945: a repo-wide CI hold's PRs are read first; a hold whose PRs all merged clears, one still holding sets aside the
       // CI waits set in its repo since the last look, and the waits of a cleared hold are given back, staggered.
       // A pr gate on one of them set after its last read reads it again (w7730), as below.
-      const prGateAt = (ref: string) => Math.max(0, ...[...this.d.store.work.values()].filter((x) => x.status === 'blocked').flatMap((x) => gatesOf(x)).filter((g) => g.kind === 'pr' && g.ref?.toLowerCase() === ref.toLowerCase()).map((g) => Date.parse(g.at) || 0));
+      const openWork = this.d.store.openWork ?? this.d.store.work;
+      const prGateAt = (ref: string) => Math.max(0, ...[...openWork.values()].filter((x) => x.status === 'blocked').flatMap((x) => gatesOf(x)).filter((g) => g.kind === 'pr' && g.ref?.toLowerCase() === ref.toLowerCase()).map((g) => Date.parse(g.at) || 0));
       for (const { ref, w } of this.d.orchestrators.ciHoldPrs?.() ?? []) if (!pr.has(ref)) pr.set(ref, await this.prOf(ref, this.d.githubPerson?.(w), prGateAt(ref)));
       for (const [id, why] of this.d.orchestrators.ciHoldsPass?.((ref) => pr.get(ref)) ?? []) did.set(id, why);
-      const blocked = [...this.d.store.work.values()].filter((w) => w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup');
+      const blocked = [...openWork.values()].filter((w) => w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup');
       const ci = new Map<string, CiState | undefined>();
       const health = new Map<string, PrHealth | undefined>();
       // w7730: a pr gate set after the last read of its pull request reads it again now, so a PR that merged before the

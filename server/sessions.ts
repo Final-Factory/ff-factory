@@ -2192,12 +2192,17 @@ export class SessionManager {
    * time in most of the portal's placement freezes on 2026-12-23. Every change of the queue or of a message's parked goes
    * through saveQueue; the queue itself and its length are compared too, so a change on its way there is seen.
    */
-  hasQueued(id: string): boolean {
+  /** w10825: cached Set of session ids with a non-parked queued message (same cache as hasQueued). */
+  queuedSessionIds(): ReadonlySet<string> {
     const m = this.queuedIds;
-    if (m && m.queue === this.queue && m.length === this.queue.length) return m.ids.has(id);
+    if (m && m.queue === this.queue && m.length === this.queue.length) return m.ids;
     const ids = new Set(this.queued().map((q) => q.id));
     this.queuedIds = { queue: this.queue, length: this.queue.length, ids };
-    return ids.has(id);
+    return ids;
+  }
+
+  hasQueued(id: string): boolean {
+    return this.queuedSessionIds().has(id);
   }
   private queuedIds?: { queue: QueuedSend[]; length: number; ids: Set<string> };
 

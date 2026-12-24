@@ -199,7 +199,7 @@ import { CellCensusStore, censusFor, checkCensus, labelOthers, type HubMachineFa
 import { noLoadTestsOf as censusNoLoadTests } from '../shared/workSettings.ts';
 import type { MachineStats, OtherProjectCount } from '../shared/types.ts';
 import { pageNamedSessions, pageSession, pageSessions, PageSessionsCache, SESSION_REVS_FILE, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
-import { dropKeptParts } from '../shared/pageParts.ts';
+import { dropKeptParts, hashOf } from '../shared/pageParts.ts';
 import { holdsOwnCopy } from '../shared/pageCache.ts';
 import { StallProfiler } from './stallProfile.ts';
 import { drainOf, drainHold } from './machineDrain.ts';
@@ -1911,7 +1911,12 @@ const sessionRevs = new SessionRevs(undefined, { ready: false });
 // w6382: kept across restarts with a content key per session, so a page that reconnects after one keeps the sessions
 // it holds unchanged. Saved in the background once loaded, and at every stop (stopServer) so the last revs a page saw
 // are in it.
-const sessionRevsFile = new SnapshotFile(path.join(cfg.dataDir, SESSION_REVS_FILE), () => JSON.stringify(sessionRevs.saved(store.sessions)), { delayMs: 5_000, intervalMs: 30_000, generations: 0, label: 'session revs' });
+const sessionRevsFile = new SnapshotFile(
+  path.join(cfg.dataDir, SESSION_REVS_FILE),
+  () => JSON.stringify(sessionRevs.saved(store.sessions)),
+  { delayMs: 5_000, intervalMs: 30_000, generations: 0, label: 'session revs' },
+  () => sessionRevs.savedAsync(store.sessions),
+);
 /** What each page connect's pageSessions worked out, kept while a session is unchanged (w6382). */
 const pageSessionsCache = new PageSessionsCache();
 // w6456: a page copy that gains or loses its report is a new rev, so a reconnect after any gap gets it again.
@@ -1921,6 +1926,13 @@ pageSessionsCache.onCopy = (id, withResult) => {
 bus.on('event', (e: ServerEvent) => {
   sessionRevs.note(e);
   pageSessionsCache.note(e);
+  if (e.type === 'session' && e.session) {
+    sessionSourcesMap?.set(e.session.id, { id: e.session.id, source: sourceOf(e.session), live: e.session.status !== 'stopped' && e.session.status !== 'error' });
+    sessionSourcesArr = undefined;
+  } else if (e.type === 'session_removed' && e.id) {
+    sessionSourcesMap?.delete(e.id);
+    sessionSourcesArr = undefined;
+  }
   if (sessionRevs.isReady && (e.type === 'session' || e.type === 'session_removed')) sessionRevsFile.changed();
 });
 {
@@ -4583,7 +4595,7 @@ server.on('upgrade', (req, socket, head) => {
           const whole = appState(user, own ? q.get('have') : null, phases);
           const place = `${costSince('places', agents.placeCost.places, marks[1])}${costSince('free', agents.placeCost.free, marks[0])}${costSince('claims', agents.placeAgain.claimsCost, marks[2])}`.trim();
           const tKeep = performance.now();
-          const state = dropKeptParts(whole, own ? q.get('parts') : null);
+          const state = dropKeptParts(whole, own ? q.get('parts') : null, cachedWorkHash);
           const t1 = performance.now();
           phases.push(['kept', t1 - tKeep]);
           // w6382: a slow build is named function by function in the journal at the profile window's end (stallProfile.ts noteSpan).
@@ -5058,8 +5070,28 @@ function pushAntigravity() {
   antigravitySent = key;
   broadcast({ type: 'antigravity', antigravity });
 }
+/** w10825: per-work-item hash cache for page reconnects (dropKeptParts), invalidated whenever Store.workItemRevs or updatedAt moves. */
+const workHashCache = new Map<string, { rev: number; updatedAt: string | undefined; hash: string }>();
+function cachedWorkHash(w: WorkItem): string {
+  const rev = store.workItemRevs.get(w.id) ?? 0;
+  const had = workHashCache.get(w.id);
+  if (had && had.rev === rev && had.updatedAt === w.updatedAt) return had.hash;
+  const hash = hashOf(w);
+  if (workHashCache.size > 20_000) workHashCache.clear();
+  workHashCache.set(w.id, { rev, updatedAt: w.updatedAt, hash });
+  return hash;
+}
+
+/** w10825: incrementally maintained sessionSources list (updated on session / session_removed events) so page connects and pushes skip scanning ~15k sessions. */
+let sessionSourcesMap: Map<string, { id: string; source: string; live: boolean }> | undefined;
+let sessionSourcesArr: { id: string; source: string; live: boolean }[] | undefined;
 function sessionSources() {
-  return [...store.sessions.values()].map((s) => ({ id: s.id, source: sourceOf(s), live: s.status !== 'stopped' && s.status !== 'error' }));
+  if (!sessionSourcesMap) {
+    sessionSourcesMap = new Map();
+    for (const s of store.sessions.values()) sessionSourcesMap.set(s.id, { id: s.id, source: sourceOf(s), live: s.status !== 'stopped' && s.status !== 'error' });
+  }
+  if (!sessionSourcesArr) sessionSourcesArr = [...sessionSourcesMap.values()];
+  return sessionSourcesArr;
 }
 function accountsNow() {
   // Every machine's runs are on vault tokens (w1078): no Mac login, no host token.

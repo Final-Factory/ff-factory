@@ -713,20 +713,20 @@ export function gateOwnerOf(w: WorkItem, gates: readonly WorkBlocker[], has: (si
  * requests behind them were said to wait forever). Read from there, never copied, so the worker is woken once. Not a wait that
  * leads back to `w` itself: that one never clears.
  */
-export function waitElsewhere(w: WorkItem, work: Iterable<WorkItem>, has: (sid: string) => boolean): WorkItem | undefined {
+export function waitElsewhere(w: WorkItem, work: Iterable<WorkItem>, has: (sid: string) => boolean, lookup?: (id: string) => WorkItem | undefined): WorkItem | undefined {
   const all = [...work];
   const mine = w.sessionIds.filter((sid) => has(sid) && onRequest(w, sid) && !w.done?.[sid]);
   if (!mine.length) return undefined;
   let byId: Map<string, WorkItem> | undefined;
+  const getById = lookup ?? ((id: string) => (byId ??= new Map(all.map((x) => [x.id.toLowerCase(), x]))).get(id.toLowerCase()));
   const leadsBack = (from: WorkItem) => {
-    byId ??= new Map(all.map((x) => [x.id.toLowerCase(), x]));
     const seen = new Set<string>();
     const next = [from];
     for (let x = next.pop(); x; x = next.pop()) {
       if (x.status !== 'blocked') continue;
       for (const g of gatesOf(x)) {
         const to = gateWaitsOn(g);
-        const t = to ? followMerged(to, (id) => byId!.get(id.toLowerCase())) : undefined;
+        const t = to ? followMerged(to, getById) : undefined;
         if (!t || seen.has(t.id)) continue;
         if (t.id === w.id) return true;
         seen.add(t.id);

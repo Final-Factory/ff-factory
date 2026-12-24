@@ -1,6 +1,6 @@
 import { redactInPlace, redactValue } from './secrets.ts';
 import { declineStore, type DeclineStore } from './declines.ts';
-import { SnapshotFile, dataRecoveries, stringifyPrettyPieces, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
+import { SnapshotFile, REFRESH_EVERY, STRINGIFY_SLICE_MS, dataRecoveries, prettyLeaf, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import zlib from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
 import type { AppSettings, DelegationRequest, Machine, Sandbox, ServerEvent, SessionInfo, StandingAgent, TranscriptEvent, WorkItem } from '../shared/types.ts';
-import { LEGACY_FRANTIC } from '../shared/types.ts';
+import { LEGACY_FRANTIC, WORK_OPEN } from '../shared/types.ts';
 import { meterStates, type MeterStates } from './meterStates.ts';
 import { sealStore, type SealStore } from './transcriptSeal.ts';
 import { removedUpload } from './mediaRetention.ts';
@@ -173,6 +173,65 @@ function completeLines(buf: Buffer): number {
   return n;
 }
 
+const WORK_OPEN_SET = new Set<string>(WORK_OPEN);
+const WORK_CLOSED_CACHEABLE = new Set<string>(['done', 'cancelled', 'merged']);
+
+/**
+ * w10825: a Map subclass that keeps Store's secondary indexes and serialization caches in sync even when tests or callers
+ * call `.set`/`.delete`/`.clear` directly instead of `putWork`/`putSession`.
+ */
+class IndexedMap<K, V> extends Map<K, V> {
+  private readonly onSet: (k: K, v: V, prev: V | undefined) => void;
+  private readonly onDelete: (k: K, prev: V) => void;
+  private readonly onClear: () => void;
+  constructor(onSet: (k: K, v: V, prev: V | undefined) => void, onDelete: (k: K, prev: V) => void, onClear: () => void) {
+    super();
+    this.onSet = onSet;
+    this.onDelete = onDelete;
+    this.onClear = onClear;
+  }
+  override set(k: K, v: V): this {
+    const prev = this.get(k);
+    super.set(k, v);
+    this.onSet(k, v, prev);
+    return this;
+  }
+  override delete(k: K): boolean {
+    const prev = this.get(k);
+    const ok = super.delete(k);
+    if (ok && prev !== undefined) this.onDelete(k, prev);
+    return ok;
+  }
+  override clear(): void {
+    super.clear();
+    this.onClear();
+  }
+}
+
+/**
+ * w10825: whether a stopped worker session is permanently dormant for placement (cannot occupy a sandbox, is not mid-turn,
+ * has already released its sandbox, has no pending permissions/check-in/hold/releaseDue/queuedSend, and is past startup).
+ * Live sessions or sessions with queued messages are unioned in by callers.
+ */
+export function isDormantSession(s: SessionInfo): boolean {
+  return (
+    s.kind === 'worker' &&
+    (s.status === 'stopped' || s.status === 'error') &&
+    !!s.placeReleased &&
+    !s.pendingPermissions?.length &&
+    !s.queuedSend &&
+    !s.wakeAt &&
+    !s.heldSince &&
+    !s.releaseDue &&
+    (s.turns > 0 || !!s.sdkSessionId)
+  );
+}
+
+const BUF_OPEN_ARR_ITEM = Buffer.from('[\n    ', 'utf8');
+const BUF_NEXT_ARR_ITEM = Buffer.from(',\n    ', 'utf8');
+const BUF_CLOSE_ARR = Buffer.from('\n  ]', 'utf8');
+const BUF_EMPTY_ARR = Buffer.from('[]', 'utf8');
+
 /**
  * The durable record: sandboxes and session metadata in one JSON file (rewritten whole), transcripts as one
  * append-only JSONL per session. No database, so no native modules to build on the Windows host. The JSON files are
@@ -182,7 +241,13 @@ function completeLines(buf: Buffer): number {
 export class Store {
   /** Sandboxes the portal held itself before w510 (Persisted.sandboxes): kept as they were, never used. */
   readonly leftoverSandboxes: Sandbox[] = [];
-  readonly sessions = new Map<string, SessionInfo>();
+  /** w10825: non-dormant sessions (all orchestrators/standing/ops plus workers that may occupy/resume/hold a sandbox). */
+  readonly activeSessions = new Map<string, SessionInfo>();
+  /** w10825: sessions with openAsks (for BlockerWatch.personWakes without scanning all historical sessions). */
+  readonly openAskSessions = new Map<string, SessionInfo>();
+  /** w10825: cached UTF-8 pretty JSON per stopped/error session for state.json background writes. */
+  private readonly sessionBufCache = new Map<string, Buffer>();
+  readonly sessions: Map<string, SessionInfo>;
   readonly standing = new Map<string, StandingAgent>();
   readonly delegations = new Map<string, DelegationRequest>();
   readonly machines = new Map<string, Machine>();
@@ -191,8 +256,18 @@ export class Store {
    * personal orchestrator's replies (server/reviewMedia.ts inlineReviewMedia). The model's own conversation is unchanged.
    */
   assistantText?: (sessionId: string, text: string) => string;
+  /** w10825: open and stalled (non-closed) work items, kept in sync with `work` so placement/blockerWatch avoid scanning closed history. */
+  readonly openWork = new Map<string, WorkItem>();
+  /** w10825: per-item revision counter bumped on every work.set, for page-connect hash caching. */
+  readonly workItemRevs = new Map<string, number>();
+  /** w10825: target workId -> Set of workIds merged into it, for O(1) Orchestrators.devLinksOf. */
+  private readonly mergedByTarget = new Map<string, Set<string>>();
+  /** w10825: cached UTF-8 pretty JSON per closed work item for work.json background writes. */
+  private readonly workBufCache = new Map<string, Buffer>();
+  private workSaves = 0;
+  private stateSaves = 0;
   /** The work ledger (docs/orchestrators.md), kept in its own file, data/work.json. */
-  readonly work = new Map<string, WorkItem>();
+  readonly work: Map<string, WorkItem>;
   /** Counts putWork and dropWork: an index of the requests built at one count holds until the next (w6336). */
   workRev = 0;
   /** The number of the last work item ("w12" is 12). */
@@ -222,6 +297,59 @@ export class Store {
   private readonly tailChecked = new Set<string>();
 
   constructor(dataDir: string) {
+    this.sessions = new IndexedMap<string, SessionInfo>(
+      (id, s) => {
+        this.sessionBufCache.delete(id);
+        if (isDormantSession(s)) this.activeSessions.delete(id);
+        else this.activeSessions.set(id, s);
+        if (s.openAsks?.length) this.openAskSessions.set(id, s);
+        else this.openAskSessions.delete(id);
+      },
+      (id) => {
+        this.sessionBufCache.delete(id);
+        this.activeSessions.delete(id);
+        this.openAskSessions.delete(id);
+      },
+      () => {
+        this.sessionBufCache.clear();
+        this.activeSessions.clear();
+        this.openAskSessions.clear();
+      },
+    );
+    this.work = new IndexedMap<string, WorkItem>(
+      (id, w, prev) => {
+        this.workBufCache.delete(id);
+        this.workItemRevs.set(id, (this.workItemRevs.get(id) ?? 0) + 1);
+        if (WORK_OPEN_SET.has(w.status) || w.status === 'stalled') this.openWork.set(id, w);
+        else this.openWork.delete(id);
+        if (prev?.mergedInto && prev.mergedInto !== w.mergedInto) {
+          const oldSet = this.mergedByTarget.get(prev.mergedInto);
+          oldSet?.delete(id);
+          if (oldSet?.size === 0) this.mergedByTarget.delete(prev.mergedInto);
+        }
+        if (w.mergedInto && w.mergedInto !== id) {
+          let set = this.mergedByTarget.get(w.mergedInto);
+          if (!set) this.mergedByTarget.set(w.mergedInto, (set = new Set()));
+          set.add(id);
+        }
+      },
+      (id, prev) => {
+        this.workBufCache.delete(id);
+        this.workItemRevs.delete(id);
+        this.openWork.delete(id);
+        if (prev.mergedInto) {
+          const oldSet = this.mergedByTarget.get(prev.mergedInto);
+          oldSet?.delete(id);
+          if (oldSet?.size === 0) this.mergedByTarget.delete(prev.mergedInto);
+        }
+      },
+      () => {
+        this.workBufCache.clear();
+        this.workItemRevs.clear();
+        this.openWork.clear();
+        this.mergedByTarget.clear();
+      },
+    );
     const file = path.join(dataDir, 'state.json');
     const workFile = path.join(dataDir, 'work.json');
     this.transcriptDir = path.join(dataDir, 'transcripts');
@@ -231,10 +359,10 @@ export class Store {
     this.declines = declineStore(path.join(dataDir, 'declines.json'));
     fs.mkdirSync(this.transcriptDir, { recursive: true });
     // w6381: the background writes serialize in slices (stringifyPrettyPieces, the same text in pieces): one go held the portal 0.5-1.7 s.
-    // The lists are taken at the start; each record is written whole as it is when its turn comes. flushSync stays one go.
+    // w10825: reuse cached UTF-8 Buffers for unchanged closed work items & stopped sessions (byte-for-byte identical JSON).
     const workSnapshot = () => ({ seq: this.workSeq, items: [...this.work.values()] });
-    this.stateFile = new SnapshotFile(file, () => JSON.stringify(this.persisted(), null, 2), { ...STATE_SAVE, label: 'state' }, () => stringifyPrettyPieces(this.persisted()));
-    this.workFile = new SnapshotFile(workFile, () => JSON.stringify(workSnapshot(), null, 2), { ...WORK_SAVE, label: 'work ledger' }, () => stringifyPrettyPieces(workSnapshot()));
+    this.stateFile = new SnapshotFile(file, () => JSON.stringify(this.persisted(), null, 2), { ...STATE_SAVE, label: 'state' }, () => this.statePieces());
+    this.workFile = new SnapshotFile(workFile, () => JSON.stringify(workSnapshot(), null, 2), { ...WORK_SAVE, label: 'work ledger' }, () => this.workPieces());
     const p = readJsonDurable<Persisted>(file, { check: checkState });
     if (p) {
       this.leftoverSandboxes.push(...p.sandboxes);
@@ -304,6 +432,7 @@ export class Store {
         const t = this.readTranscript(id, 2000).findLast((e) => e.kind === 'result')?.t;
         if (!t) continue;
         s.lastResultAt = t;
+        this.sessionBufCache.delete(id);
         n++;
       } catch (e) {
         console.warn(`store: no result time for ${id}: ${(e as Error).message}`);
@@ -1042,8 +1171,14 @@ export class Store {
       w += redactInPlace(v);
       await pause();
     }
-    if (n) this.save();
-    if (w) this.saveWork();
+    if (n) {
+      this.sessionBufCache.clear();
+      this.save();
+    }
+    if (w) {
+      this.workBufCache.clear();
+      this.saveWork();
+    }
     return n + w;
   }
 
@@ -1061,6 +1196,111 @@ export class Store {
   /** Resolves once no background save is running or due (tests). */
   async saved() {
     await Promise.all([this.stateFile.idle(), this.workFile.idle()]);
+  }
+
+  /** w10825: work items whose `mergedInto === targetId`, in O(1) via mergedByTarget. */
+  mergedInto(targetId: string): WorkItem[] {
+    const ids = this.mergedByTarget.get(targetId);
+    if (!ids?.size) return [];
+    const out: WorkItem[] = [];
+    for (const id of ids) {
+      const w = this.work.get(id);
+      if (w && w.mergedInto === targetId) out.push(w);
+    }
+    return out;
+  }
+
+  /**
+   * w10825: byte-for-byte identical to `stringifyPrettyPieces({ seq: this.workSeq, items: [...this.work.values()] })`,
+   * reusing cached UTF-8 Buffers for unchanged closed work items (done/cancelled/merged) so background work.json saves
+   * avoid re-running JSON.stringify, indent regex, string concat, and utf8Write over ~10k historical items.
+   */
+  async workPieces(sliceMs = STRINGIFY_SLICE_MS): Promise<(string | Buffer)[]> {
+    const items = [...this.work.values()];
+    const turn = this.workSaves++ % REFRESH_EVERY;
+    const out: (string | Buffer)[] = [`{\n  "seq": ${JSON.stringify(this.workSeq)},\n  "items": `];
+    if (!items.length) {
+      out.push(BUF_EMPTY_ARR, '\n}');
+      return out;
+    }
+    let start = performance.now();
+    for (let i = 0; i < items.length; i++) {
+      if (performance.now() - start >= sliceMs) {
+        await new Promise((r) => setImmediate(r));
+        start = performance.now();
+      }
+      const w = items[i]!;
+      out.push(i === 0 ? BUF_OPEN_ARR_ITEM : BUF_NEXT_ARR_ITEM);
+      if (WORK_CLOSED_CACHEABLE.has(w.status)) {
+        // The loop yields: a record replaced or removed meanwhile is written as it was, and never cached under its id.
+        const live = this.work.get(w.id) === w;
+        let buf = live && i % REFRESH_EVERY !== turn ? this.workBufCache.get(w.id) : undefined;
+        if (!buf) {
+          buf = Buffer.from(prettyLeaf(w, '    ') ?? 'null', 'utf8');
+          if (live) this.workBufCache.set(w.id, buf);
+        }
+        out.push(buf);
+      } else {
+        out.push(prettyLeaf(w, '    ') ?? 'null');
+      }
+    }
+    out.push(BUF_CLOSE_ARR, '\n}');
+    return out;
+  }
+
+  /**
+   * w10825: byte-for-byte identical to `stringifyPrettyPieces(this.persisted())`, reusing cached UTF-8 Buffers for
+   * unchanged stopped/error sessions so background state.json saves avoid re-serializing ~14k historical sessions.
+   */
+  async statePieces(sliceMs = STRINGIFY_SLICE_MS): Promise<(string | Buffer)[]> {
+    const snap = this.persisted();
+    const turn = this.stateSaves++ % REFRESH_EVERY;
+    const out: (string | Buffer)[] = [];
+    let start = performance.now();
+    let n = 0;
+    const keys = Object.keys(snap) as (keyof Persisted)[];
+    for (const k of keys) {
+      const v = snap[k];
+      if (v === undefined) continue;
+      if (k === 'sessions') {
+        out.push(`${n++ ? ',' : '{'}\n  "sessions": `);
+        const list = snap.sessions;
+        if (!list.length) {
+          out.push(BUF_EMPTY_ARR);
+        } else {
+          for (let i = 0; i < list.length; i++) {
+            if (performance.now() - start >= sliceMs) {
+              await new Promise((r) => setImmediate(r));
+              start = performance.now();
+            }
+            const s = list[i]!;
+            out.push(i === 0 ? BUF_OPEN_ARR_ITEM : BUF_NEXT_ARR_ITEM);
+            if (s.status === 'stopped' || s.status === 'error') {
+              const live = this.sessions.get(s.id) === s;
+              let buf = live && i % REFRESH_EVERY !== turn ? this.sessionBufCache.get(s.id) : undefined;
+              if (!buf) {
+                buf = Buffer.from(prettyLeaf(s, '    ') ?? 'null', 'utf8');
+                if (live) this.sessionBufCache.set(s.id, buf);
+              }
+              out.push(buf);
+            } else {
+              out.push(prettyLeaf(s, '    ') ?? 'null');
+            }
+          }
+          out.push(BUF_CLOSE_ARR);
+        }
+        continue;
+      }
+      if (performance.now() - start >= sliceMs) {
+        await new Promise((r) => setImmediate(r));
+        start = performance.now();
+      }
+      const j = prettyLeaf(v, '  ');
+      if (j === undefined) continue;
+      out.push(`${n++ ? ',' : '{'}\n  ${JSON.stringify(k)}: `, j);
+    }
+    out.push(n ? '\n}' : '{}');
+    return out;
   }
 
   private persisted(): Persisted {
