@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { GAP_WATCH_MS, SlotGrowthStop, compilingCargos, programOf, slotGrowthStopLine, slotGrowthStopMode, type Proc, type SlotGrowthStopDeps } from './slotGrowthStop.ts';
+import { spawn } from 'node:child_process';
+import { endPid } from './pauseSccache.ts';
+import { GAP_WATCH_MS, LOOK_EVERY_MS, SlotGrowthStop, compilingCargos, programOf, slotGrowthStopLine, slotGrowthStopMode, type Proc, type SlotGrowthStopDeps } from './slotGrowthStop.ts';
 
 const GB = 1024 ** 3;
 const SLOTS = path.resolve('/ffw/ffu-sandboxes');
@@ -17,7 +19,7 @@ const build = (id: string, n: number): Proc[] => [
 const server: Proc = { pid: 7, ppid: 1, cmd: '/tools/sccache' };
 
 test('w10337: the cargo compiling into a slot is found through sccache, and the shell and the sccache server are not', () => {
-  assert.deepEqual([...compilingCargos([server, ...build('slot1', 100), ...build('slot2', 200)], SLOTS)], [['slot1', [100]], ['slot2', [200]]]);
+  assert.deepEqual([...compilingCargos([server, ...build('slot1', 100), ...build('slot2', 200)], SLOTS)], [['slot1', [{ pid: 100, compilers: [101] }]], ['slot2', [{ pid: 200, compilers: [201] }]]]);
 });
 
 test('w10337: a cargo that only runs tests, a build elsewhere and another install are left alone', () => {
@@ -33,7 +35,13 @@ test('w10337: programs by name on every system, quoted paths and spaces included
   assert.equal(programOf('/usr/bin/python3 run.py cargo'), 'python3');
   assert.equal(compilingCargos([{ pid: 1, ppid: 2, cmd: 'bash' }, { pid: 2, ppid: 1, cmd: `rustc --out-dir ${target('slot1')}/debug` }], SLOTS).size, 0);
   const quoted: Proc[] = [{ pid: 3, ppid: 1, cmd: 'cargo build' }, { pid: 4, ppid: 3, cmd: `rustc --out-dir "${target('slot1')}/debug/deps"` }];
-  assert.deepEqual([...compilingCargos(quoted, SLOTS)], [['slot1', [3]]]);
+  assert.deepEqual([...compilingCargos(quoted, SLOTS)], [['slot1', [{ pid: 3, compilers: [4] }]]]);
+  // A test binary that runs rustc itself: the cargo above it runs tests.
+  const test: Proc[] = [{ pid: 3, ppid: 1, cmd: 'cargo test' }, { pid: 4, ppid: 3, cmd: `${target('slot1')}/debug/deps/ui-1` }, { pid: 5, ppid: 4, cmd: `rustc --out-dir ${target('slot1')}/debug/deps` }];
+  assert.equal(compilingCargos(test, SLOTS).size, 0);
+  // clippy: cargo, its wrapper with the same command line, the driver.
+  const clippy: Proc[] = [{ pid: 3, ppid: 1, cmd: 'cargo clippy' }, { pid: 4, ppid: 3, cmd: `sccache clippy-driver --out-dir ${target('slot1')}/debug/deps` }, { pid: 5, ppid: 4, cmd: `clippy-driver --out-dir ${target('slot1')}/debug/deps` }];
+  assert.deepEqual([...compilingCargos(clippy, SLOTS).get('slot1')!.map((c) => c.pid)], [3]);
 });
 
 function rig(over: Partial<SlotGrowthStopDeps> = {}) {
@@ -47,6 +55,10 @@ function rig(over: Partial<SlotGrowthStopDeps> = {}) {
     capBytes: () => 16 * GB,
     procs: async () => w.procs,
     targetBytes: async (t) => w.sizes[path.basename(path.dirname(t))]! * GB,
+    workers: async (pids) => new Set(pids),
+    born: async (pids) => new Map(pids.map((p) => [p, p * 10_000])), // a child is younger than its parent
+    holdFloorBytes: () => undefined,
+    sweepWaits: () => false,
     end: async (pid) => (w.ended.push(pid), (w.procs = w.procs.filter((p) => p.pid !== pid && p.ppid !== pid)), true),
     sweep: async (ids) => void w.swept.push(ids),
     log: (l) => void w.log.push(l),
@@ -63,7 +75,9 @@ test('w10337: under the critical line the largest build over the cap ends, one a
   assert.deepEqual(w.ended, [100]);
   w.now += 15_000;
   assert.equal(await s.tick(), undefined, 'the free space must show what the first one did');
-  w.now += 45_000;
+  w.now += 30_000;
+  assert.equal(await s.tick(), undefined, 'the next minute');
+  w.now += 30_000;
   assert.equal(await s.tick(), 'slot2');
   w.now += 60_000;
   assert.equal(await s.tick(), undefined, 'slot3 is within the cap');
@@ -77,6 +91,21 @@ test('w10337: warn says what it would end and ends nothing; off looks at nothing
   assert.equal(await s.tick(), 'slot1');
   assert.deepEqual(w.ended, []);
   assert.match(w.log[0]!, /^slot growth \(w10337, warn-only\): would end 1 cargo/);
+  assert.deepEqual(w.swept, [], 'warn starts no sweep either');
+  // Said once per build, however long the drive stays short; again after it had room, and for another build.
+  for (let i = 0; i < 6; i++) (w.now += 30_000), await s.tick();
+  assert.deepEqual([w.log.length, w.entries.length], [1, 1]);
+  w.procs = [...build('slot1', 500)];
+  w.now += 60_000;
+  await s.tick();
+  assert.equal(w.log.length, 2);
+  w.free = 40;
+  w.now += 30_000;
+  await s.tick();
+  w.free = 5;
+  w.now += 60_000;
+  await s.tick();
+  assert.equal(w.log.length, 3);
   const off = rig({ mode: () => 'off', free: () => assert.fail('read in off') as never });
   assert.equal(await off.s.tick(), undefined);
 });
@@ -113,6 +142,57 @@ test('w10337: under the floor a slot over the cap is tried every 30 s, also once
   assert.equal(w.swept.length, 4);
 });
 
+test("w10337: a person's cargo, one younger than its compiler and one whose start time cannot be read are not ended; the next slot over the cap is", async () => {
+  const old = async (pids: number[]) => new Map(pids.map((p) => [p, p === 100 ? 9_000_000 : 10_000]));
+  for (const over of [{ workers: async (p: number[]) => new Set(p.filter((x) => x !== 100)) }, { born: old }, { born: async (p: number[]) => new Map(p.filter((x) => x !== 100).map((x) => [x, 1])) }]) {
+    const { w, s } = rig(over);
+    assert.equal(await s.tick(), 'slot2');
+    assert.deepEqual(w.ended, [200]);
+  }
+});
+
+test('w10337: the start time is asked again right before each signal', async () => {
+  let start = 1_000_000;
+  const asked: boolean[] = [];
+  const { s } = rig({ born: async (pids) => new Map(pids.map((p) => [p, start])), end: async (_pid, same) => (asked.push(await same()), (start += 60_000), asked.push(await same()), false) });
+  await s.tick();
+  assert.deepEqual(asked, [true, false]);
+});
+
+test('w10337: a timed run is left alone above its hold line; a pass or a floor step that is due keeps its turn', async () => {
+  const held = rig({ holdFloorBytes: () => 4 * GB });
+  assert.equal(await held.s.tick(), undefined);
+  assert.deepEqual([held.w.ended, held.w.swept], [[], []]);
+  let waits = true;
+  const { w, s } = rig({ sweepWaits: () => waits });
+  w.free = 20;
+  await s.tick();
+  assert.deepEqual(w.swept, []);
+  waits = false;
+  w.now += LOOK_EVERY_MS;
+  await s.tick();
+  assert.equal(w.swept.length, 1);
+});
+
+test('w10337: looks are 30 s apart with nothing found too, a target is measured once a look, and a slow sweep rests longer', async () => {
+  let looks = 0;
+  const { w, s } = rig({ procs: async () => (looks++, []) });
+  for (let i = 0; i < 4; i++) await s.tick(), (w.now += 15_000);
+  assert.equal(looks, 2);
+  let walks = 0;
+  const slow = rig({ targetBytes: async () => (walks++, 20 * GB), sweep: async (ids) => (slow.w.swept.push(ids), void (slow.w.now += 20_000)) });
+  slow.w.free = 20;
+  slow.w.procs = build('slot1', 100);
+  await slow.s.tick();
+  assert.equal(walks, 1);
+  slow.w.now += 60_000;
+  await slow.s.tick();
+  assert.equal(slow.w.swept.length, 1, 'took 20 s: rests 100 s');
+  slow.w.now += 30_000;
+  await slow.s.tick();
+  assert.equal(slow.w.swept.length, 2);
+});
+
 test('w10337: two ticks never overlap', async () => {
   let go!: () => void;
   const wait = new Promise<void>((r) => (go = r));
@@ -129,4 +209,17 @@ test('w10337: warn unless daemon.json says on or off, and the start line says wh
   assert.match(slotGrowthStopLine(undefined), /: warn \(the default\)/);
   assert.match(slotGrowthStopLine('on'), /: on \(daemon\.json/);
   assert.match(slotGrowthStopLine('yes'), /: warn \(daemon\.json slotGrowthStopMode "yes" is not/);
+});
+
+test('w10337: endPid sends no signal to a pid that is another program by now', async () => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const gone = new Promise((r) => child.once('exit', r));
+  try {
+    assert.equal(await endPid(child.pid!, undefined, async () => false), false);
+    assert.equal(child.exitCode ?? child.signalCode, null);
+    assert.equal(await endPid(child.pid!, undefined, async () => true), true);
+  } finally {
+    child.kill('SIGKILL');
+    await gone;
+  }
 });

@@ -62,6 +62,8 @@ export class FfuBusyRetry {
   /** slot id -> watched until (ms). */
   private watch = new Map<string, number>();
   private ticking = false;
+  /** What the last re-check kept when it removed nothing. */
+  private lastKept = '';
   private d: FfuBusyRetryDeps;
   constructor(d: FfuBusyRetryDeps) {
     this.d = d;
@@ -151,6 +153,11 @@ export class FfuBusyRetry {
       const run = await this.d.remove(items);
       // Removed and no longer kept: done. Still kept (written within the settle time, say): watched until the next pass.
       for (const id of acted) if (!stillBusy.has(id)) this.watch.delete(id);
+      // Tried every 30 s (tryNow), the same entries kept again say nothing new.
+      const kept = run.removed.length ? '' : run.failed.map((f) => f.path).sort().join('\n');
+      const again = kept !== '' && kept === this.lastKept;
+      this.lastKept = kept;
+      if (again) return { slots, planned: items.length, removed: 0 };
       this.d.log(`clean-up: ffu busy re-check (w6290): ${run.removed.length} removed (${(run.bytes / 1024 ** 3).toFixed(1)} GB) in ${[...acted].join(', ')}${run.failed.length ? `, ${run.failed.length} kept: ${run.failed.slice(0, 4).map((f) => `${f.path} (${f.why.slice(0, 160)})`).join('; ')}` : ''}`);
       if (run.removed.length || run.failed.length) this.d.record({ at, trigger: 'ffu-busy-retry', ffuBusyRetry: 'on', removed: run.removed.length, freedBytes: run.bytes, removedAll: run.removed, failed: run.failed.length, failedAll: run.failed });
       return { slots, planned: items.length, removed: run.removed.length };

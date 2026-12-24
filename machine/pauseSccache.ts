@@ -135,8 +135,11 @@ export function sccacheProcs<P extends { pid: number; cmd: string }>(procs: read
   });
 }
 
-/** Ends `pid`: asked (SIGTERM; on Windows the same TerminateProcess), then forced after 2 s. Whether it is gone. */
-export async function endPid(pid: number, wait: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<boolean> {
+/**
+ * Ends `pid`: asked (SIGTERM; on Windows the same TerminateProcess), then forced after 2 s. Whether it is gone.
+ * `same` is asked right before each signal: false (another program has the pid by now) sends none.
+ */
+export async function endPid(pid: number, wait: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)), same: () => Promise<boolean> = async () => true): Promise<boolean> {
   const alive = () => {
     try {
       process.kill(pid, 0);
@@ -145,13 +148,14 @@ export async function endPid(pid: number, wait: (ms: number) => Promise<void> = 
       return (e as NodeJS.ErrnoException).code === 'EPERM';
     }
   };
+  if (!(await same())) return !alive();
   try {
     process.kill(pid, 'SIGTERM');
   } catch {
     return !alive();
   }
   for (let n = 0; n < 20 && alive(); n++) await wait(100);
-  if (!alive()) return true;
+  if (!alive() || !(await same())) return true;
   try {
     process.kill(pid, 'SIGKILL');
   } catch {

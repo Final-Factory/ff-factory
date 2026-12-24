@@ -153,7 +153,7 @@ import { listMacDialogs } from './macDialogs.ts';
 import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './unityReaper.ts';
 import { seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
-import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
+import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, sameRoot as sameWorkerRoot, type LeftoverDeps, type ProcEnv } from './leftovers.ts';
 import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
 import { McpEditorList } from './mcpEditorList.ts';
 import { takeListings } from './procListings.ts';
@@ -3031,6 +3031,11 @@ export class Daemon {
     });
   }
 
+  /** As for a pass (hold, holdFloorGB above): a timed run is left alone until space gets really short. */
+  private timedHoldBytes(): number | undefined {
+    return this.timed?.busy() ? cleanupHoldFloorGB(this.currentPool()?.diskWarnGB) * 1024 ** 3 : undefined;
+  }
+
   /** w10337: a build that fills the drive from one ffu slot is ended, and the slot swept at its first gap (machine/slotGrowthStop.ts). */
   private makeSlotGrowthStop(): SlotGrowthStop | undefined {
     if (!this.cfg.root) return undefined;
@@ -3043,7 +3048,16 @@ export class Daemon {
       capBytes: () => runnerFirstSettings(this.cfg).ffuSlotTargetCapGB * 1024 ** 3,
       procs: () => (this.freshProcs ?? this.procs)().catch(() => undefined),
       targetBytes: (target) => sizeOf(target, 1_000_000),
-      end: (pid) => endPid(pid),
+      workers: async (pids) => {
+        const platform = process.platform as 'win32' | 'darwin' | 'linux';
+        const env = await readEnvs(platform, pids).catch(() => new Map<number, ProcEnv>());
+        const mine = (e: ProcEnv | undefined) => !!e?.session && !e.person && !e.run && sameWorkerRoot(e.root, this.cfg.root, platform);
+        return new Set(pids.filter((p) => mine(env.get(p))));
+      },
+      born: async (pids) => new Map((await realInspect(process.platform as 'win32' | 'darwin' | 'linux')(pids).catch(() => [])).flatMap((f) => (f.startedAt === undefined ? [] : [[f.pid, f.startedAt] as const]))),
+      end: (pid, same) => endPid(pid, undefined, same),
+      holdFloorBytes: () => this.timedHoldBytes(),
+      sweepWaits: () => this.cleaner.inPass || !!this.ffuRetry?.busy || !!this.ffuFloorRetry?.turn,
       sweep: async (slots) => this.ffuRetry?.tryNow(slots),
       log,
       record: (e) => {
@@ -3061,8 +3075,7 @@ export class Daemon {
       step: () => this.ffuFloorStep(false),
       staleMode: () => staleOutputSettings(this.cleanupSettings.staleOutput).mode,
       waits: () => this.cleaner.inPass || !!this.ffuRetry?.busy,
-      // As for a pass (hold, holdFloorGB above): a timed run is left alone until space gets really short.
-      holdFloorBytes: () => (this.timed?.busy() ? cleanupHoldFloorGB(this.currentPool()?.diskWarnGB) * 1024 ** 3 : undefined),
+      holdFloorBytes: () => this.timedHoldBytes(),
       fence: (items) => fenceToRoot(items, roots).inside,
       remove: (items) => runCleanup(items, this.cleanupGuard(), this.cleanupBusyNow()),
       record: (e) => {

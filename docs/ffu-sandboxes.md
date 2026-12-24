@@ -695,16 +695,23 @@ Otherwise:
 - **One build cannot fill the drive** (`machine/slotGrowthStop.ts`, daemon.json `slotGrowthStopMode`). On m3 on 2026-12-24 one
   command of a worker built, tested and built again for ten minutes: slot1's target went from 15.6 to 34.6 GB and the drive from
   45 to 3 GB free. No sweep may touch a target while something runs in it, and the take had been admitted with 14 GB reserved.
-  Two steps, looked at every 15 s:
-  - Under the floor, a slot over `ffuSlotTargetCapGB` that was compiling in the last 15 min is given to the busy re-check every
-    30 s, not every 2 min: the gap between two commands of a worker lasts 1 to 28 s (measured on m3's slot1). Same rule, same checks.
-  - Under the critical line (`diskCriticalGB`, 10), the cargo that compiles into the largest target over the cap is ended, one a
-    minute. Nothing is deleted, its finished units stay, and the worker reads why in the `[disk critical]` notice. A slot within
-    the cap, a cargo that only runs tests, a CI runner's build and a build outside the slots are never ended.
+  Two steps, looked at every 30 s:
+  - Under the critical line (`diskCriticalGB`, 10), the cargo that compiles into the largest target over `ffuSlotTargetCapGB` is
+    ended, one slot a minute. Nothing is deleted and its finished units stay. Only a worker's cargo is: its environment
+    names a worker's session of this install folder, it is no younger than the compiler it runs, and its start time is read
+    again right before each signal. A person's cargo, one that only runs tests, a slot within the cap, a CI runner's build and a
+    build outside the slots are never ended.
+  - In `on` only, under the floor: a slot over the cap that was compiling in the last 15 min is given to the busy re-check every
+    30 s, not every 2 min: the gap between two commands of a worker lasts 1 to 28 s (measured on m3's slot1). Same rule, same
+    checks; a pass and the floor step go first, and a slow try rests five times what it took.
 
-  `warn` (the default) only logs `slot growth (w10337, warn-only): would end ...`; `on` ends; `off` looks at nothing. Read at the
-  daemon's start; each act is a clean-up log entry with the trigger `slot-growth-stop`. Not covered: several slots that each stay
-  within the cap can still fill a small drive between them.
+  `warn` (the default) only logs `slot growth (w10337, warn-only): would end ...`, once per build; `off` looks at nothing, and so
+  does a child daemon. A timed run is left alone as by a pass. Read at the daemon's start; each act is a clean-up log entry with
+  the trigger `slot-growth-stop`. Way back: `warn` or `off`. Not covered: several slots that each stay within the cap can still
+  fill a small drive between them, and a slot over the cap grows freely above the critical line.
+
+  A sweep of a target's stale units (any of them) asks again every second or so whether something runs in the slot
+  (`MEMBERS_RECHECK_MS`, server/cleanup.ts): a big one takes many seconds, and a build that starts meanwhile keeps the rest.
 
   A slot given back (by its worker's `ffu-slot release`, which refuses while the checkout holds work, or by the daemon for a take cut off or a start refused) is nobody's: its target
   goes though that worker still runs or waits on CI. One a sweep freed counts as that worker's until it neither runs nor can

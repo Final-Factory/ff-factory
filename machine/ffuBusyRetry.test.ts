@@ -26,7 +26,7 @@ test('w6290: busySlotsOf names only slot targets kept for something running in o
   assert.deepEqual(busySlotsOf(undefined, ROOT), []);
 });
 
-function rig(o: { mode?: FfuBusyRetryMode; staleMode?: 'on' | 'dry-run' | 'off'; plans: StalePlan[]; inPass?: boolean }) {
+function rig(o: { mode?: FfuBusyRetryMode; staleMode?: 'on' | 'dry-run' | 'off'; plans: StalePlan[]; inPass?: boolean; keeps?: boolean }) {
   let now = 1_000_000_000_000;
   const planned: string[][] = [];
   const removed: CleanupItem[][] = [];
@@ -42,6 +42,7 @@ function rig(o: { mode?: FfuBusyRetryMode; staleMode?: 'on' | 'dry-run' | 'off';
     },
     remove: async (items): Promise<CleanupRun> => {
       removed.push(items);
+      if (o.keeps) return { removed: [], failed: items.map((i) => ({ path: i.path, why: 'kept: pid 7 runs in it' })), bytes: 0 };
       return { removed: items.map((i) => ({ path: i.path, bytes: 1e9, rule: i.rule, why: i.why })), failed: [], bytes: items.length * 1e9 };
     },
     size: async (items) => items.map((i) => ({ path: i.path, bytes: 2e9, rule: i.rule, why: i.why })),
@@ -163,4 +164,10 @@ test('w10337: tryNow re-checks a slot no pass has noted, at once, and off and wa
     assert.equal(await y.r.tryNow(['slot1']), undefined);
     assert.deepEqual([y.planned, y.r.watched()], [[], []]);
   }
+});
+
+test('w10337: entries kept again and again are said once', async () => {
+  const x = rig({ mode: 'on', keeps: true, plans: [1, 2, 3].map(() => ({ items: [inc('slot1')], listed: [], held: [busy('slot1')] })) });
+  for (let i = 0; i < 3; i++) await x.r.tryNow(['slot1']);
+  assert.deepEqual([x.removed.length, x.lines.length, x.records.length], [3, 1, 1]);
 });

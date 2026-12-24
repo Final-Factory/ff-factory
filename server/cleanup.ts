@@ -2245,15 +2245,31 @@ async function restoreFolderTimes(times: FolderTimes): Promise<void> {
   }
 }
 
+/**
+ * w10337: a target's stale units are tens of thousands of entries and take many seconds to delete (measured: 40,000, 14 s), and a
+ * worker may start a build in between. So the item is asked about again this long after the last answer, or RECHECK_REST times
+ * what that answer took (a process list can take seconds on Windows): once in use, the rest stays.
+ */
+export const MEMBERS_RECHECK_MS = 1_000;
+const RECHECK_REST = 5;
+
 /** removeRenamed for an item with members: each member inside `it.path` goes on its own; one entry for the lot. */
-async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow): Promise<boolean> {
+export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow, recheckMs = MEMBERS_RECHECK_MS): Promise<boolean> {
   let bytes = 0;
   let skipped = 0;
   let first = '';
   const keptNested: string[] = [];
   const times: FolderTimes = new Map();
+  let nextAsk = Date.now() + recheckMs;
+  let stopped: string | undefined;
   for (const m of it.members ?? []) {
     if (!within(m, it.path) || norm(m) === norm(it.path)) continue;
+    if (busyNow && Date.now() >= nextAsk) {
+      const from = Date.now();
+      stopped = await askAgain(it, busyNow);
+      if (stopped) break;
+      nextAsk = Date.now() + Math.max(recheckMs, RECHECK_REST * (Date.now() - from));
+    }
     const st = await fs.promises.lstat(m).catch(() => undefined);
     if (!st) continue;
     await rememberFolderTime(m, times);
@@ -2287,6 +2303,8 @@ async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow
     out.removed.push({ path: it.path, bytes, rule: it.rule, why: keptNested.length ? `${it.why}; kept after all: ${keptNested.join(', ')}` : it.why });
     out.bytes += bytes;
   }
+  // Enough went, or the rule was turned off: the rest stays by design, no failure (runCleanup).
+  if (stopped && stopped !== SPACE_BACK && stopped !== TURNED_OFF) out.failed.push({ path: it.path, why: `kept the rest: ${stopped}` });
   if (skipped) out.failed.push({ path: it.path, why: `${skipped} of ${it.members!.length} entries in use or not removable (first: ${first}); the next pass tries again` });
   return bytes > 0;
 }
