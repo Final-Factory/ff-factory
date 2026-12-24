@@ -11,7 +11,7 @@ import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { judgePlayerCache } from './playerCacheRule.ts';
 import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
 import type { PublishedRecord } from './published.ts';
-import { expandShortNamesAsync, leaseLive, mentions, mentionsKnown, OWN_LEFTOVER_DEFAULTS, real, realAsync, type SlotLease } from './ownLeftovers.ts';
+import { AGENT_SLOT, expandShortNamesAsync, leaseLive, mentions, mentionsKnown, OWN_LEFTOVER_DEFAULTS, real, realAsync, type SlotLease } from './ownLeftovers.ts';
 import { apfsPrivateBytes } from './apfsPrivate.ts';
 import type { ProcPlace } from './procPlaces.ts';
 
@@ -96,6 +96,8 @@ export interface CleanupFacts {
   deadSlotCacheMode?: 'warn' | 'on';
   /** w11176: what the daemon's pass does with a cached player playerCacheRule.ts lets go; a row is DELETE only under 'on'. */
   playerCacheMode?: 'off' | 'warn' | 'on';
+  /** w11175: what the daemon's pass does with the small leavings (smallLeavings.ts), a light folder's player slots among them. */
+  smallLeavingsMode?: 'off' | 'warn' | 'on';
   /**
    * w10073: priority ranks of open Queued FFU requests in the ledger that can run on this machine.
    * Since PR #2387 holds excess FFU work Queued on the portal instead of starting workers on full machines,
@@ -383,7 +385,8 @@ export function slotEmpty(slot: string): boolean {
   });
 }
 
-const isSlotDir = (name: string) => /^slot[\w-]*$/i.test(name);
+/** A player slot's folder; a light folder's (`agent3-0`) once the daemon's pass takes those too (w11175). */
+const isSlotDir = (name: string, f: CleanupFacts) => /^slot[\w-]*$/i.test(name) || (f.smallLeavingsMode === 'on' && AGENT_SLOT.test(name));
 
 const agoMin = (ms: number) => `${Math.max(0, Math.round(ms / 60_000))} min`;
 
@@ -949,7 +952,7 @@ export function judgePath(p: string, f: CleanupFacts, now = Date.now(), slots?: 
   }
   const rel = norm(p).slice(norm(root).length + 1).split('/');
   if (rel[0] === 'scratch' && rel.length >= 2) return row('scratch', judgeNamed(rel[1]!, f, now));
-  if (rel[0] === 'players' && rel.length >= 2 && isSlotDir(rel[1]!)) return row('player-slot', judgePlayerSlot(path.join(root, 'players', rel[1]!), slots, now));
+  if (rel[0] === 'players' && rel.length >= 2 && isSlotDir(rel[1]!, f)) return row('player-slot', judgePlayerSlot(path.join(root, 'players', rel[1]!), slots, now));
   if (rel[0] === 'timing') return row('other', { verdict: 'keep', why: judgeTiming(f) });
   // w8594: a dead slot cache the daemon's rule named (deadSlotCaches); every other slot cache stays below.
   if (rel[0] === 'cache' && rel[1] === 'slots' && rel.length === 3) {
@@ -1188,7 +1191,7 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
   const paths: string[] = [];
   for (const t of tempRootsOf(f)) for (const e of entries(t)) if (e.isDirectory() && sessionOfDir(e.name)) paths.push(path.join(t, e.name));
   for (const e of entries(path.join(f.root!, 'scratch'))) paths.push(path.join(f.root!, 'scratch', e.name));
-  for (const e of entries(path.join(f.root!, 'players'))) if (e.isDirectory() && isSlotDir(e.name)) paths.push(path.join(f.root!, 'players', e.name));
+  for (const e of entries(path.join(f.root!, 'players'))) if (e.isDirectory() && isSlotDir(e.name, f)) paths.push(path.join(f.root!, 'players', e.name));
   const ffu = path.join(f.root!, FFU_SLOTS_DIR);
   for (const e of entries(ffu)) {
     if (!e.isDirectory() || !/^slot\d+$/.test(e.name)) continue;

@@ -147,7 +147,7 @@ import { CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdic
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { type RescueRefusals, leftOutText, writeRescueRefusals } from './rescueRefusal.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
-import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, playerCacheModeLine, playerCacheModeSaid, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, playerCacheModeLine, playerCacheModeSaid, planInstallLeftovers, smallLeavingsModeLine, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { Borrowers } from '../server/borrowers.ts';
@@ -164,6 +164,7 @@ import { listMacDialogs } from './macDialogs.ts';
 import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './unityReaper.ts';
 import { factsProblem, seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
 import { daemonPlayerCacheAsk, playerCacheBusyNow } from '../server/playerCacheRule.ts';
+import { smallLeavingBusyNow } from '../server/smallLeavings.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, sameRoot as sameWorkerRoot, type LeftoverDeps, type ProcEnv } from './leftovers.ts';
 import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
@@ -611,6 +612,8 @@ export interface DaemonConfig {
   oldToolsMode?: 'off' | 'warn' | 'on';
   /** w11176: the cached players' rule that ff-leftovers shares (server/playerCacheRule.ts, playerCacheMode). */
   playerCacheMode?: 'off' | 'warn' | 'on';
+  /** w11175: the small leavings of gone sandboxes, tools and runs (server/smallLeavings.ts). */
+  smallLeavingsMode?: 'off' | 'warn' | 'on';
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -2021,6 +2024,7 @@ export class Daemon {
     log(runnerTempModeLine(cfg)); // w10361
     log(oldToolsModeLine(cfg)); // w10361
     log(playerCacheModeLine(cfg)); // w11176
+    log(smallLeavingsModeLine(cfg)); // w11175
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
@@ -2980,6 +2984,7 @@ export class Daemon {
                 // The timed runner's folders stay while one of its runs is in flight (w3502).
                 timedBusy: () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
                 sessions: () => this.openSessions(),
+                slotIds: () => this.slotIds(),
                 ffuSized: this.ffuSized,
                 repoCache,
                 // w6291: the warn period of the FFU runners' cargo-target sweep counts its misses here, in the daemon's own folder.
@@ -3173,13 +3178,23 @@ export class Daemon {
         alive: pidAlive,
       }),
     );
+    const small = smallLeavingBusyNow(async () => ({
+      root: this.cfg.root!,
+      now: Date.now(),
+      slots: this.slotIds(),
+      open: this.staleCtx ? new Set(this.staleCtx.open) : undefined,
+      sessions: this.openSessions(),
+      procs: await (this.freshProcs ?? this.procs)().catch(() => undefined),
+      places: () => procPlaces(),
+      timedBusy: () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
+    }));
     // w10378: superseded scene archives go one by one, only while the sandboxes' volume is still short.
     const short = async () => {
       const v = await volumeStat(this.sandboxRoot() ?? HOME).catch(() => undefined);
       return v && v.free < passLineBytes({ softFreeGB: this.cleanupSettings.softFreeGB, ...this.ffuRoom() }, v.total);
     };
     const cmds = async () => (await (this.freshProcs ?? this.procs)()).map((p) => p.cmd);
-    return anyBusyNow(...(shared ? [playerCache] : []), sceneArchiveBusyNow(short, cmds, () => workerSceneArchives(staleOutputSettings(this.cleanupSettings.staleOutput)) === 'on'), runnerBusyNow(() => (this.freshProcs ?? this.procs)().catch(() => undefined), Date.now, undefined, () => procPlaces()), runnerTargetLinksNow(this.cfg.root, { playerCache: shared }), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
+    return anyBusyNow(...(shared ? [playerCache] : []), ...(this.cfg.root ? [small] : []), sceneArchiveBusyNow(short, cmds, () => workerSceneArchives(staleOutputSettings(this.cleanupSettings.staleOutput)) === 'on'), runnerBusyNow(() => (this.freshProcs ?? this.procs)().catch(() => undefined), Date.now, undefined, () => procPlaces()), runnerTargetLinksNow(this.cfg.root, { playerCache: shared }), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
   }
 
   /** The free space of the sandbox drive, by the same volume the portal's placement judges (the pool's disk check). */
@@ -3383,6 +3398,7 @@ export class Daemon {
         editorDirs: [...(this.cfg.unityEditorRoot ? [this.cfg.unityEditorRoot] : []), ...(homeOk ? hubEditorDirs(up, process.env, HOME, read) : []), ...listed].filter(onDrive),
         procs: procs?.map((p) => p.cmd),
         low,
+        agentSlots: runnerFirstSettings(this.cfg).smallLeavingsMode,
         slotsOnly,
       };
     };
@@ -3390,7 +3406,7 @@ export class Daemon {
       plan: async () => planOwnLeftovers(await inputs()),
       run: async (plan: Awaited<ReturnType<typeof planOwnLeftovers>>) => {
         const i = await inputs();
-        return runOwnLeftovers(plan, ownRecheck({ guard: i.guard, busy: i.busy, host: i.host, alive: i.alive, low, procs: async () => (await this.procs()).map((p) => p.cmd) }), undefined, this.borrowers);
+        return runOwnLeftovers(plan, ownRecheck({ guard: i.guard, busy: i.busy, host: i.host, alive: i.alive, low, agentSlots: i.agentSlots, procs: async () => (await this.procs()).map((p) => p.cmd) }), undefined, this.borrowers);
       },
     };
   }
@@ -4003,6 +4019,21 @@ export class Daemon {
     return factsProblem(f) ? undefined : [...f.live, ...f.resumable, ...Object.keys(f.owners ?? {})];
   }
 
+  /**
+   * w11175: every sandbox and light folder here, and those a session that runs, starts or may resume is in; undefined while that
+   * is not known (no welcome, no facts, an agent whose folder is not known).
+   */
+  private slotIds(): string[] | undefined {
+    const open = this.openSessions();
+    const pool = this.pool.list();
+    if (!this.welcomed || !open || !pool.length || this.hostOfUnknownFolder()) return undefined;
+    const waiting = new Set(open);
+    const ids = [...pool.map((s) => s.id), ...this.light.list().map((l) => l.id), ...this.lingeringHosts().map((l) => l.sandbox)];
+    for (const [id, until] of this.startingIn) if (until > Date.now()) ids.push(id);
+    for (const [sid, e] of this.entries) if (waiting.has(sid) || this.sessionLive(sid)) ids.push(e.spec?.sandbox);
+    return ids.filter((x): x is string => !!x);
+  }
+
   /** What a clean-up worker may delete is judged by the ledger's facts, not by a list in its brief (server/cleanupFolders.ts, w1379). */
   private cleanupFacts(): CleanupFacts {
     const c = this.cfg;
@@ -4033,6 +4064,7 @@ export class Daemon {
       // w8391: its stale entries are the daemon's to trim (trimSeedLibrary), never a worker's DELETE row.
       seedTrim: true,
       // w11176: a cached player is a DELETE row only where this daemon's own pass takes it too: the stale step, so its mode counts.
+      smallLeavingsMode: playerCacheModeSaid(runnerFirstSettings(c).smallLeavingsMode, staleOutputSettings(this.cleanupSettings.staleOutput).mode),
       playerCacheMode: playerCacheModeSaid(runnerFirstSettings(c).playerCacheMode, staleOutputSettings(this.cleanupSettings.staleOutput).mode),
       // w8594: the dead slot caches (slotCaches.ts pruneDead), KEEP rows in ff-leftovers that say so; the daemon removes them under on
       ...(this.cfg.root && deadSlotCacheMode(this.cfg.deadSlotCacheMode) !== 'off' && this.slotCachesMemo
@@ -9236,8 +9268,33 @@ export class Daemon {
     return this.hosted && hostFolders(this.hostsRoot).some((h) => !this.entries.get(h.sessionId)?.spec && this.sessionLive(h.sessionId));
   }
 
+  private lowCopiesSaid = '';
+  /** w11175: the old Low copies of tools/low that were in use when the last copy was made: listed under warn, gone under on. */
+  private async retryLowCopies() {
+    const mode = runnerFirstSettings(this.cfg).smallLeavingsMode;
+    const old = mode === 'off' ? [] : (this.lowCopies?.oldCopies() ?? []);
+    if (!old.length) return;
+    if (mode === 'warn') {
+      const said = old.join(', ');
+      if (said !== this.lowCopiesSaid) log(`tools/low: warn-only (smallLeavingsMode warn, w11175): would try to remove ${said}`);
+      this.lowCopiesSaid = said;
+      return;
+    }
+    const end = this.sharedWrites.begin([lowToolsDir(this.cfg.root!)]);
+    let removed: string[];
+    try {
+      removed = await this.lowCopies!.retryOld();
+    } finally {
+      end?.();
+    }
+    if (!removed.length) return;
+    log(`tools/low: removed the old copies ${removed.join(', ')} (w11175)`);
+    this.out({ type: 'cleanup_log', entry: { at: new Date().toISOString(), trigger: 'low-copies', removed, kept: [] } });
+  }
+
   /** What deleted light folders left on disk goes (w10895); what stays is told to the portal, and logged once when it changes. */
   private async sweepLeavings() {
+    await this.retryLowCopies().catch((e: Error) => log(`tools/low: the old copies could not be tried again: ${e.message} (w11175)`));
     if (!this.leavings || !this.welcomed) return;
     const trash = await this.light.emptyTrash();
     const pass = await this.leavings.sweep(this.lightLimit);

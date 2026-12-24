@@ -66,6 +66,7 @@ export const FEATURE_KEYS = [
   'runnerTempMode',
   'oldToolsMode',
   'playerCacheMode',
+  'smallLeavingsMode',
   'benchQuiet',
   'ciHookRefresh',
   'ciHookInstall',

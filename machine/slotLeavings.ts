@@ -94,15 +94,32 @@ const wordsIn = (dir: string, at: string[]): string | undefined => {
 const claudeWords = (dir: string): string | undefined =>
   isPlainDir(dir) ? wordsIn(dir, fs.readdirSync(dir).filter((n) => CLAUDE_WORDS.test(n))) : undefined;
 
-function homeHeld(dir: string): string | undefined {
-  const own = fs.readdirSync(dir).filter((n) => !HOME_MADE.has(n));
+/** What Windows and macOS write into a folder they show: nobody's work. */
+const SHELL_FILE = /^(?:desktop\.ini|\.DS_Store|Thumbs\.db)$/i;
+/** Whether an entry of a home holds nothing of a worker's: a shell folder (Desktop, Documents) with no file in it. */
+function emptyShellFolder(p: string): boolean {
+  if (!isPlainDir(p)) return false;
+  for (const f of filesIn(p)) if (!SHELL_FILE.test(path.basename(f))) return false;
+  return !hasLink(p);
+}
+const hasLink = (dir: string): boolean =>
+  fs.readdirSync(dir, { withFileTypes: true }).some((e) => {
+    const p = path.join(dir, e.name);
+    return e.isSymbolicLink() || isLink(p) || (e.isDirectory() && hasLink(p));
+  });
+
+/** Why a gone sandbox's home may not go (w11175, server/smallLeavings.ts): the rule of a light folder's. Throws when it cannot be read. */
+export const homeHeld = (d: { home: string } | { claude: string }): string | undefined => ('home' in d ? workerHomeHeld(d.home) : claudeWords(d.claude));
+
+function workerHomeHeld(dir: string): string | undefined {
+  const own = fs.readdirSync(dir).filter((n) => !HOME_MADE.has(n) && !emptyShellFolder(path.join(dir, n)));
   if (own.length) return `a worker put ${own.slice(0, 5).join(', ')} there, which may exist only there`;
   return claudeWords(path.join(dir, '.claude')) ?? wordsIn(dir, HOME_WORDS);
 }
 
 /** Why a folder may not go, by what kind of place it is in. */
 const KEEP = {
-  home: homeHeld,
+  home: workerHomeHeld,
   claude: claudeWords,
   tests: (d: string) => (firstFile(d) ? 'its test runs are not all sent to the portal yet' : undefined),
   gameData: (d: string) => (firstFile(d) ? 'it holds game data (saves, logs)' : undefined),

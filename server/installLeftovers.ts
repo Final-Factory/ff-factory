@@ -18,6 +18,7 @@ import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine
 import { FFU_SLOTS_DIR, readSlotState, readSlotStateStrict } from '../machine/ffuSlots.ts';
 import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
 import { daemonPlayerCacheAsk, judgePlayerCache, PLAYER_CACHE_RULE_NAME } from './playerCacheRule.ts';
+import { SMALL_LEAVING_RULE, smallLeavings } from './smallLeavings.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { redactTokenShapes } from '../shared/secretShapes.ts';
 
@@ -268,6 +269,8 @@ export interface InstallLeftoverSettings {
    * and the pass lists what the shared rule would take. 'off': those two alone (daemon.json `playerCacheMode`).
    */
   playerCacheMode: 'off' | 'warn' | 'on';
+  /** w11175: the small leavings (smallLeavings.ts). 'warn' (the default): listed, nothing goes; 'on': they go; 'off': not looked at (daemon.json `smallLeavingsMode`). */
+  smallLeavingsMode: 'off' | 'warn' | 'on';
 }
 
 export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
@@ -313,13 +316,14 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   playerCacheKeep: 8,
   playerCacheUntouchedHours: 24,
   playerCacheMode: 'warn',
+  smallLeavingsMode: 'warn',
 };
 
 /**
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown; runnerTempMode?: unknown; oldToolsMode?: unknown; playerCacheMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown; runnerTempMode?: unknown; oldToolsMode?: unknown; playerCacheMode?: unknown; smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
@@ -336,6 +340,8 @@ export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSw
     oldToolsMode: cfg.oldToolsMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.oldToolsMode as string) ? cfg.oldToolsMode : 'warn',
     // w11176: warns until the warn passes were read and reviewed; a mistyped value warns too.
     playerCacheMode: ['off', 'on'].includes(cfg.playerCacheMode as string) ? cfg.playerCacheMode : 'warn',
+    // w11175: the same.
+    smallLeavingsMode: ['off', 'on'].includes(cfg.smallLeavingsMode as string) ? cfg.smallLeavingsMode : 'warn',
   });
 }
 
@@ -356,6 +362,14 @@ export function playerCacheModeLine(cfg: { playerCacheMode?: unknown }, platform
   const mode = runnerFirstSettings(cfg, platform).playerCacheMode;
   const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json playerCacheMode)' : ` (daemon.json playerCacheMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
   return `cached players by the rule ff-leftovers shares: ${mode}${said} (w11176)`;
+}
+
+/** The daemon's start line for smallLeavingsMode (w11175), so a person sees a daemon.json switch took. */
+export function smallLeavingsModeLine(cfg: { smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+  const v = cfg.smallLeavingsMode;
+  const mode = runnerFirstSettings(cfg, platform).smallLeavingsMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json smallLeavingsMode)' : ` (daemon.json smallLeavingsMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `small leavings of gone sandboxes, tools and runs: ${mode}${said} (w11175)`;
 }
 
 /** The daemon's start line for oldToolsMode (w10361), so a person sees a daemon.json switch took. */
@@ -426,7 +440,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode' | 'ffuNestedTargetMode' | 'ffuFloorMode' | 'runnerTempMode' | 'oldToolsMode' | 'playerCacheMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode' | 'ffuNestedTargetMode' | 'ffuFloorMode' | 'runnerTempMode' | 'oldToolsMode' | 'playerCacheMode' | 'smallLeavingsMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -470,6 +484,7 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     playerCacheKeep: n('playerCacheKeep', 0, 100),
     playerCacheUntouchedHours: n('playerCacheUntouchedHours', 1, 24 * 30),
     playerCacheMode: r.playerCacheMode === 'off' || r.playerCacheMode === 'warn' || r.playerCacheMode === 'on' ? r.playerCacheMode : d.playerCacheMode,
+    smallLeavingsMode: r.smallLeavingsMode === 'off' || r.smallLeavingsMode === 'warn' || r.smallLeavingsMode === 'on' ? r.smallLeavingsMode : d.smallLeavingsMode,
   };
 }
 
@@ -1771,6 +1786,8 @@ export async function planInstallLeftovers(o: {
   runnerLog?: (runner: string) => string | undefined;
   /** w11176: the sessions that run or have a request not closed, undefined when the portal has not said (then no cached player goes by the shared rule). */
   sessions?: () => readonly string[] | undefined;
+  /** w11175: every sandbox and light folder here, and those a session not finished names; undefined: not known (then nothing of a gone one is named). */
+  slotIds?: () => readonly string[] | undefined;
   /** Each ffu slot's target size this pass measured (w5912): the daemon caches it for its status, so a report never runs a du. */
   ffuSized?: (slot: string, bytes: number) => void;
   /**
@@ -3048,6 +3065,21 @@ export async function planInstallLeftovers(o: {
         });
         total -= c.bytes;
       }
+    }
+  }
+
+  // ---- w11175: the small leavings no other rule judges (smallLeavings.ts)
+  if (s.smallLeavingsMode !== 'off') {
+    const ask = { root, now, slots: o.slotIds?.(), open: ctx && open, sessions: o.sessions?.(), procs: o.procs, places, timedBusy: o.timedBusy };
+    for (const l of await smallLeavings(ask)) {
+      if (items.has(l.path)) continue;
+      // A link has nothing of its own to judge; what it leads to is not looked at.
+      const no = l.link ? neverDelete(l.path, relaxed(l.base)) : undefined;
+      const b = l.held ? { why: l.held, list: true } : l.link ? (no ? { why: no, list: false } : undefined) : await blocked(l.path, l.base, l.untouchedMs);
+      if (b) {
+        if (b.list) listed.set(l.path, `${l.why}, kept: ${b.why} (w11175)`);
+      } else if (s.smallLeavingsMode === 'warn') listed.set(l.path, `warn-only (smallLeavingsMode warn, w11175): would take ${l.why}`);
+      else items.set(l.path, { path: l.path, rule: SMALL_LEAVING_RULE, why: `${l.why} (w11175)`, base: l.base, ...(l.link ? { link: true as const } : {}) });
     }
   }
 

@@ -13,7 +13,7 @@ import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen
 import { removeTree, renameAway } from './renameAway.ts';
 import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
-import { isLink } from './fsLink.ts';
+import { isLink, removeLink } from './fsLink.ts';
 import { AFTER_BORROWERS, borrowersFirst, type Borrowers } from './borrowers.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
 import { daemonTempDir, systemTempDir, systemTempEnv } from '../machine/daemonTemp.ts';
@@ -143,6 +143,8 @@ export interface CleanupItem {
    * resumable entries for that folder cover the folder itself and what holds it, not this item inside it.
    */
   inSession?: string;
+  /** w11175: `path` is a link, and only the link goes (fsLink.ts removeLink); one that is a folder by then stays. */
+  link?: true;
   /**
    * Remove these entries inside `path` instead of `path` itself (w4258: a cargo target's stale units, server/cargoGraphSweep.ts):
    * one item and one log line for thousands of files, each removed on its own, and one in use skipped alone.
@@ -2503,7 +2505,7 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeft
 type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
 /** An item inside a slot or runner that may be busy: the check before the size walk is too old by the rename, so it is asked again (w10356, w10361), as a slot's whole target is (w10337). */
 const NESTED_RULE = 'ffu-slot-nested-target';
-const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-target', 'old-tool-copy', 'player-cache-old']);
+const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-target', 'old-tool-copy', 'player-cache-old', 'small-leaving']);
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
 
 /**
@@ -2548,6 +2550,15 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
   if (nested) await rememberFolderTime(it.path, times);
   let doomed = it.path;
   try {
+    if (it.link) {
+      if (!isLink(it.path)) {
+        out.failed.push({ path: it.path, why: 'kept: it is no link any more' });
+        return false;
+      }
+      removeLink(it.path);
+      out.removed.push({ path: it.path, bytes: 0, rule: it.rule, why: it.why });
+      return true;
+    }
     // A scene archive is one file: unlinked where it is, so it either goes whole or stays whole, never a renamed half (w10378).
     if (it.archiveAt !== undefined) {
       await fs.promises.unlink(it.path);

@@ -1,0 +1,226 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { isLink } from './fsLink.ts';
+import { newestTopWrite, OLD_TOOL_COPY, runsFromDir, type ProcLite } from './installLeftovers.ts';
+import type { ProcPlace } from './procPlaces.ts';
+import { withoutCleanSuffix } from './renameAway.ts';
+import { requestIdsIn } from './staleOutput.ts';
+import { homeHeld } from '../machine/slotLeavings.ts';
+import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
+
+/**
+ * w11175: the small leavings under the worker root that no other rule judged: folders named after a sandbox that no longer
+ * exists, temp folders of such a sandbox or of a closed request, replaced plugins of a gone slot, tool copies whose delete
+ * never finished, a cached player's lock without the player, empty sccache socket folders and old timed runs. One list for
+ * every computer: a place a computer does not have is skipped, and a difference is daemon.json `smallLeavingsMode`.
+ *
+ * What cannot be read is kept: no list of sandboxes, processes or requests means nothing that needs it is named.
+ * Player slots `players/agentN-P` stay with the slots' own rule (ownLeftovers.ts planPlayerSlots), the old Low copies of
+ * tools/low with theirs (machine/lowIntegrity.ts retryOld); both follow the same mode.
+ */
+export const SMALL_LEAVING_RULE = 'small-leaving';
+
+export const SMALL_LEAVINGS = {
+  /** What a gone sandbox left, a lock, an empty folder: untouched this long. */
+  goneHours: 24,
+  /** A temp folder named after a request that is not open. */
+  requestDays: 3,
+  /** An interrupted removal is taken up again this long after its rename. */
+  leftoverMinutes: 60,
+  /** A timed run's folder and archive: its results went to the portal when it ended (machine/timedRunner.ts). */
+  timedRunDays: 7,
+} as const;
+
+const HOUR = 3_600_000;
+/** A sandbox's name. A light folder (agentN) keeps its homes for the next worker of its number: slotLeavings.ts judges those. */
+const SANDBOX = /^(?:slot|sb)\d{1,3}$/i;
+const PLACE = /^(?:slot|sb|agent)\d{1,3}$/i;
+/** What the daemon rewrites in every Claude home it finds, a gone sandbox's too: no sign that anyone uses it. */
+const REFRESHED = new Set(['settings.json', 'plugins', 'projects']);
+
+export interface SmallLeavingsAsk {
+  root: string;
+  now: number;
+  /** Every sandbox and light folder that exists here, or that a session not finished names; undefined: not known. */
+  slots?: readonly string[];
+  /** The open requests' ids; undefined: not known. */
+  open?: ReadonlySet<string>;
+  /** The sessions that run or have a request not closed (full ids); undefined: not known. */
+  sessions?: readonly string[];
+  procs?: ProcLite[];
+  places: () => Promise<readonly ProcPlace[] | undefined>;
+  /** Why the timed runner's folders are in use; undefined: they are not. */
+  timedBusy?: () => string | undefined;
+}
+
+export interface SmallLeaving {
+  path: string;
+  /** The folder it is an entry of. */
+  base: string;
+  why: string;
+  /** Everything inside must be untouched this long; unset: its age was judged here. */
+  untouchedMs?: number;
+  /** A link: taken away as a link, never followed. */
+  link?: true;
+  /** It holds what may exist nowhere else: kept, and told. */
+  held?: string;
+}
+
+const lstat = (p: string): fs.Stats | undefined => {
+  try {
+    return fs.lstatSync(p);
+  } catch {
+    return undefined;
+  }
+};
+
+/** The entries of `dir`; none when it is a link, missing or unreadable. */
+function names(dir: string): string[] {
+  try {
+    return isLink(dir) ? [] : fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+/** The newest write in a Claude home, without what the daemon refreshes in every one. */
+async function claudeHomeUsed(dir: string): Promise<number> {
+  let newest = 0;
+  for (const n of fs.readdirSync(dir)) if (!REFRESHED.has(n)) newest = Math.max(newest, await newestTopWrite(path.join(dir, n)));
+  return newest;
+}
+
+/** The leavings here now, by their own rules; `only`: that path alone (the look right before its removal). */
+export async function smallLeavings(o: SmallLeavingsAsk, only?: string): Promise<SmallLeaving[]> {
+  const R = SMALL_LEAVINGS;
+  const out: SmallLeaving[] = [];
+  const gone = R.goneHours * HOUR;
+  const at = (...a: string[]) => path.join(o.root, ...a);
+  const add = (l: SmallLeaving) => {
+    if (only === undefined || path.resolve(l.path) === path.resolve(only)) out.push(l);
+  };
+  const oldEntry = (p: string, ms: number) => {
+    const st = lstat(p);
+    return !!st && st.mtimeMs < o.now - ms;
+  };
+  // An empty list is an unread one: a sandboxes.json that cannot be read starts the pool empty.
+  const slots = o.slots?.length ? new Set(o.slots.map((s) => s.toLowerCase())) : undefined;
+  const isGone = (id: string) => !!slots && !slots.has(id.toLowerCase()) && !fs.existsSync(at('sandboxes', id)) && !fs.existsSync(at('sandboxes', 'agent-work', id));
+
+  // ---- the homes of a sandbox that no longer exists
+  for (const [parent, what] of [[at('claude', 'ff-slots'), 'Claude home'], [at('home', 'workers'), 'worker home'], [at('home', 'editors'), "editor's home"]] as const) {
+    for (const id of names(parent)) {
+      if (!SANDBOX.test(id) || !isGone(id)) continue;
+      const p = path.join(parent, id);
+      const why = `the ${what} of sandbox ${id}, which no longer exists`;
+      if (isLink(p)) {
+        if (oldEntry(p, gone)) add({ path: p, base: parent, why: `${why} (a link: only the link goes)`, link: true });
+        continue;
+      }
+      if (!lstat(p)?.isDirectory()) continue;
+      try {
+        const claude = what === 'Claude home';
+        const held = homeHeld(claude ? { claude: p } : { home: p });
+        if (claude && (await claudeHomeUsed(p)) > o.now - gone) continue;
+        add({ path: p, base: parent, why, ...(held ? { held } : {}), ...(claude ? {} : { untouchedMs: gone }) });
+      } catch {
+        // not all of it could be read: kept
+      }
+    }
+  }
+
+  // ---- temp folders named after a sandbox or a request (a session's, ffa-*, has its own rules)
+  for (const n of names(at('tmp'))) {
+    const p = at('tmp', n);
+    if (/^ffa-/i.test(n) || isLink(p) || !lstat(p)?.isDirectory()) continue;
+    const id = n.replace(/^editor-/i, '');
+    if (PLACE.test(id)) {
+      if (isGone(id)) add({ path: p, base: at('tmp'), why: `the temp folder of ${id}, which no longer exists`, untouchedMs: gone });
+      continue;
+    }
+    const ids = /^w\d{2,6}(?:-|$)/i.test(n) ? requestIdsIn(n) : [];
+    if (ids.length && o.open && !ids.some((x) => o.open!.has(x))) add({ path: p, base: at('tmp'), why: `a temp folder of ${ids.join(', ')}, not open`, untouchedMs: R.requestDays * 24 * HOUR });
+  }
+
+  // ---- the kept backup of a gone slot's former plugins (claudeHome.ts sweeps these only when the daemon starts)
+  const staged = at('tools-medium', 'slot-plugins');
+  for (const n of names(staged)) {
+    const id = /^(.+)\.replaced$/i.exec(n)?.[1];
+    if (!id || !PLACE.test(id) || !isGone(id) || fs.existsSync(path.join(staged, `${id}.lock`))) continue;
+    const p = path.join(staged, n);
+    if (!isLink(p) && oldEntry(p, gone)) add({ path: p, base: staged, why: `the former plugins of ${id}, which no longer exists` });
+  }
+
+  // ---- a replaced tool copy whose removal was cut short (its rename is done; w10361's rule reads whole names only)
+  for (const n of names(at('tools'))) {
+    const was = withoutCleanSuffix(n);
+    if (was === n || !OLD_TOOL_COPY.test(was)) continue;
+    const p = at('tools', n);
+    if (isLink(p) || Math.abs(o.now - Number(/(\d+)$/.exec(n)?.[1])) < R.leftoverMinutes * 60_000) continue;
+    add({ path: p, base: at('tools'), why: `the replaced tool copy ${was}, left over from an interrupted removal` });
+  }
+
+  // ---- the lock of a cached player that is not there
+  const cache = at('player-cache');
+  const cached = names(cache);
+  for (const n of cached) {
+    const key = n.endsWith('.lock') ? n.slice(0, -'.lock'.length) : '';
+    if (!PLAYER_CACHE_ENTRY.test(key) || !o.procs) continue;
+    // A build or a fetch works in a hidden folder that holds the key, and a player being removed keeps it in its new name.
+    if (cached.some((x) => x !== n && x !== `${key}.pins` && x.includes(key))) continue;
+    if (names(path.join(cache, `${key}.pins`)).length || o.procs.some((p) => p.cmd.includes(key.slice(0, 40)))) continue;
+    const p = path.join(cache, n);
+    if (lstat(p)?.isFile() && oldEntry(p, gone)) add({ path: p, base: cache, why: `the lock of cached player ${key}, which is not there` });
+  }
+
+  // ---- empty sccache socket folders of sessions that ended (machine/compileCachePorts.ts slotServerTag; macOS)
+  const socks = at('sccache-sock');
+  const tags = o.sessions && new Set(o.sessions.map((s) => createHash('sha256').update(s).digest('hex').slice(0, 12)));
+  for (const n of tags ? names(socks) : []) {
+    const p = path.join(socks, n);
+    if (!/^[0-9a-f]{12}$/.test(n) || tags!.has(n) || isLink(p) || !lstat(p)?.isDirectory() || !oldEntry(p, gone)) continue;
+    try {
+      if (!fs.readdirSync(p).length) add({ path: p, base: socks, why: 'an empty sccache socket folder of a session that ended' });
+    } catch {
+      // unread: kept
+    }
+  }
+
+  // ---- old timed runs: the runner trims to its newest 10 only when it runs the next one
+  const runs = at('timing', 'runs');
+  if (o.timedBusy && !o.timedBusy()) {
+    for (const n of names(runs)) {
+      if (!/^tr_[0-9a-z]+(?:\.tar\.gz)?$/i.test(n)) continue;
+      const p = path.join(runs, n);
+      if (!isLink(p)) add({ path: p, base: runs, why: `a timed run's ${n.endsWith('.gz') ? 'archive' : 'folder'}, older than ${R.timedRunDays} days`, untouchedMs: R.timedRunDays * 24 * HOUR });
+    }
+  }
+
+  if (!out.length) return out;
+  // Last, as the only look that resolves every process's paths.
+  const places = await o.places();
+  const free: SmallLeaving[] = [];
+  for (const l of out) if (l.link || !(await runsFromDir(l.path, l.path, o.procs, places))) free.push(l);
+  return free;
+}
+
+/**
+ * The look right before a leaving goes, and once more after its rename (cleanup.ts RECHECK_RULES): a sandbox made again under the
+ * name, or a program started in it, since the plan. Its whole age was read by the plan; here the newest write near its top.
+ */
+export function smallLeavingBusyNow(ask: () => Promise<SmallLeavingsAsk>): (it: { path: string; rule: string; movedTo?: string }) => Promise<string | undefined> {
+  return async (it) => {
+    if (it.rule !== SMALL_LEAVING_RULE) return undefined;
+    const o = await ask();
+    if (it.movedTo) {
+      const places = await o.places();
+      return (await runsFromDir(it.path, it.path, o.procs, places)) ?? (await runsFromDir(it.movedTo, it.movedTo, o.procs, places));
+    }
+    const [l] = await smallLeavings(o, it.path);
+    if (!l) return 'it is in use again, or no leaving any more';
+    if (l.held) return l.held;
+    if (l.untouchedMs !== undefined && (await newestTopWrite(it.path)) > o.now - l.untouchedMs) return 'it was written since the plan';
+    return undefined;
+  };
+}
