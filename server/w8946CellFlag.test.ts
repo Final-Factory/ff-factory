@@ -148,7 +148,7 @@ describe('w8946 PR 3: final-factory cell enablement behind flag', () => {
     assert.deepEqual(machines.childDaemonCapabilities('m3'), { childDaemons: false, fullProfileChild: false });
     assert.equal(machines.childDaemonCapabilities('m5'), undefined);
 
-    const desc = (id: string) => (agents as unknown as { describeMachine: (m: Machine) => string }).describeMachine(store.machines.get(id)!);
+    const desc = (id: string) => (agents as unknown as { describeMachine: (m: Machine, detail: boolean) => string }).describeMachine(store.machines.get(id)!, true);
     assert.match(desc('beast'), /child daemons: childDaemons, fullProfileChild/);
     assert.match(desc('biscuit'), /child daemons: childDaemons \(no fullProfileChild\)/);
     assert.match(desc('m3'), /child daemons: none/);
