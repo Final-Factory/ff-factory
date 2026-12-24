@@ -32,6 +32,8 @@ export function classifyBreakCause(opts: {
   compileError?: boolean;
   /** A job log of the red run shows a machine/OOM kill with no real test/compile failure (ci_runs.machine_kill). */
   machineKill?: boolean;
+  /** The red run's own runner ran a failing test again alone and it failed again (ci_runs.reruns). */
+  failedAlone?: boolean;
 }): MainBreakCause {
   // w10304: main that does not compile is two merges that do not fit together, whatever else the run or its verdict says:
   // a gate builds everything, so no choice of tests could have missed it.
@@ -41,7 +43,8 @@ export function classifyBreakCause(opts: {
   if (v === 'infrastructure' || v === 'machine failure') return 'infrastructure';
   if (opts.machineKill && opts.failedTests.length === 0) return 'infrastructure';
   // 1. Flaky: culprit job couldn't reproduce it, or every failing test was labelled fp
-  if (v === 'not reproduced') {
+  // A test that failed again alone where it was red is no flake because it passes on the culprit job's runner (w11155).
+  if (v === 'not reproduced' && !opts.failedAlone) {
     const infraOnly = opts.failedTests.length === 0 && (opts.jobConclusions.includes('timed_out') || opts.failedSteps.some((s) => s.category === 'setup' || s.category === 'checkout' || s.category === 'cache'));
     return infraOnly ? 'infrastructure' : 'flaky';
   }
@@ -52,6 +55,9 @@ export function classifyBreakCause(opts: {
   const hasTestFail = opts.failedTests.length > 0 || opts.failedSteps.some((s) => s.category === 'test');
   if (!hasTestFail && !hasCompileFail) return 'infrastructure';
   if (opts.failedTests.length === 0 && !hasCompileFail && opts.jobConclusions.some((c) => c === 'timed_out' || c === 'cancelled')) return 'infrastructure';
+
+  // A failed build step with no test to name is main not compiling, as compileError is: no gate's choice of tests missed it (w11155).
+  if (hasCompileFail && opts.failedTests.length === 0 && !opts.jobConclusions.includes('timed_out')) return 'merge-clash';
 
   // 3. Merge clash: culprit PR had a green gate against an older base and broke compile or a test that WAS in its gate
   if (opts.culpritPrHadGreenGate && (hasCompileFail || opts.culpritPrGateRanTest === true || opts.culpritPrGateStale)) {
@@ -123,6 +129,8 @@ const COMPILE = '\0compile';
 const OTHER = '\0other';
 
 const isRed = (r: MainRunRow) => r.conclusion === 'failure' || r.conclusion === 'timed_out';
+/** The OS a leg ran on: ffu names its legs `<job>-<OS>` (`gate-linux-Linux`). Null: the leg does not say. */
+const osOf = (mode: unknown) => /-(Windows|Linux|macOS)$/.exec(String(mode ?? ''))?.[1] ?? null;
 const isBinary = (e: Episode) => e.key.endsWith('::(binary)');
 /** `ffu-client/ui_drive::j_toggles` -> `j_toggles`, the form a pull request writes. */
 const shortName = (name: string) => name.split('::').at(-1)!;
@@ -255,7 +263,7 @@ export async function deriveMainBreaks(
     return (run: MainRunRow) => (byId.get(run.runId) ?? []).filter((r) => r.attempt === null || Number(r.attempt) === run.attempt);
   };
   const failsOf = await perRun(
-    `SELECT r.ci_run AS run_id, r.attempt, r.tests, t.name, f.label, f.reason
+    `SELECT r.ci_run AS run_id, r.attempt, r.tests, r.mode, t.name, f.label, f.labelled_by, f.reason
        FROM failures f JOIN runs r ON r.id = f.run_id JOIN tests t ON t.id = f.test_id
       WHERE coalesce(r.repo, ?) = ? AND r.ci_run IN (${ids}) ORDER BY r.id, t.name`,
     repo,
@@ -269,13 +277,21 @@ export async function deriveMainBreaks(
     repo,
   );
   const legsOf = (r: MainRunRow) => legRowsOf(r).map((l) => Number(l.tests));
+  /**
+   * The label of a failure of `r`. The automatic `fp` only repeats the culprit job's "not reproduced" (testHistory.ts, ffuMainLabel),
+   * so it says nothing against a test the run's own runner saw fail again alone (w11155). A label a person or worker set stands.
+   */
+  const labelOf = (r: MainRunRow, f: Row) => {
+    const label = (f.label as string | null) ?? null;
+    return label === 'fp' && f.labelled_by === 'auto' && r.reruns?.failed.includes(String(f.name)) ? null : label;
+  };
   const signsOf = (r: MainRunRow): RedSigns => {
     const tests = new Map<string, FailedTest>();
     for (const f of failsOf(r)) {
       const name = String(f.name);
       const was = tests.get(name);
       // One leg's false positive does not excuse the same test's failure on another.
-      const label = was && was.label !== 'fp' ? was.label : ((f.label as string | null) ?? null);
+      const label = was && was.label !== 'fp' ? was.label : labelOf(r, f);
       tests.set(name, { name, label, reason: String(f.reason ?? '') || (was?.reason ?? ''), legTests: Math.max(was?.legTests ?? 0, Number(f.tests)), legsFailed: (was?.legsFailed ?? 0) + 1 });
     }
     const compile = !!r.compileError || (tests.size === 0 && stepsOf(r).some((s) => s.category === 'compile'));
@@ -295,7 +311,7 @@ export async function deriveMainBreaks(
   }
   const mergedAt = new Map<number, string>();
   const prByMergeSha = new Map<string, number>();
-  const fixes: { mergedAt: string; blames: PrBlames }[] = [];
+  const fixes: { pr: number; mergedAt: string; blames: PrBlames }[] = [];
   for (const p of await read(
     'SELECT pr, merge_sha, merged_at, blames FROM ci_prs WHERE repo = ? AND merged_at >= ? AND merged_at < ? ORDER BY merged_at',
     repo,
@@ -306,7 +322,7 @@ export async function deriveMainBreaks(
     mergedAt.set(Number(p.pr), at);
     if (p.merge_sha) prByMergeSha.set(String(p.merge_sha), Number(p.pr));
     const blames = readBlames(p.blames);
-    if (blames.prs.length) fixes.push({ mergedAt: at, blames });
+    if (blames.prs.length) fixes.push({ pr: Number(p.pr), mergedAt: at, blames });
   }
   const mergedBefore = (e: Episode, pr: number) => (mergedAt.get(pr) ?? '~') <= e.reds[0]!.createdAt;
   /** New in the first red batch: merged by then, and after the batch before it began. */
@@ -456,6 +472,24 @@ export async function deriveMainBreaks(
           (x.key < y.key ? -1 : 1),
       )
       .flatMap((e) => (e.last ? [e.last] : []));
+  /** Where the test was red on main while the break lasted, false positives aside if it was red otherwise too; a null in it: on a leg that names no OS. */
+  const redOsesOf = (b: Break, test: string) => {
+    const reds = b.episodes.filter((e) => e.key === test).flatMap((e) => e.reds.flatMap((r) => failsOf(r).filter((f) => f.name === test).map((f) => ({ os: osOf(f.mode), fp: labelOf(r, f) === 'fp' }))));
+    const real = reds.filter((f) => !f.fp);
+    return new Set((real.length ? real : reds).map((f) => f.os));
+  };
+  /** One of the break's tests, not a flaky one, failed again alone in a red run of it. */
+  const failedAlone = (b: Break) => b.episodes.some((e) => !flakyEpisodes.has(e) && e.reds.some((r) => r.reruns?.failed.includes(e.key)));
+  /**
+   * The merge that repaired main: a fix that blames the culprit, merged by the green batch. Without one, main was still broken when
+   * the test's last red batch began;
+   * the green batch starts too late to tell, an hour or more after the merge.
+   */
+  const repairOf = (b: Break, test: string): { pr: number | null; at: string } => {
+    const fix = fixes.find((f) => b.pr !== null && f.blames.prs.includes(b.pr) && f.mergedAt > firstOf(b).createdAt && f.mergedAt <= (fixedOf(b)?.createdAt ?? untilIso));
+    const reds = b.episodes.filter((e) => e.key === test).flatMap((e) => e.reds);
+    return { pr: fix?.pr ?? null, at: fix?.mergedAt ?? reds.reduce((m, r) => (r.createdAt > m ? r.createdAt : m), firstOf(b).createdAt) };
+  };
   const breaks: MainBreakSummary[] = [];
   const spans: { startMs: number; endMs: number }[] = [];
   // Asked for all breaks at once: one after another, each answer waited for its own turn of the portal's busy loop (w10318).
@@ -464,7 +498,10 @@ export async function deriveMainBreaks(
       const flaky = isAllFlaky(b);
       const otherReason = flaky && redForAnotherReason(b);
       const failedTests = otherReason ? [] : failedTestsOf(b);
-      return { b, failedTests, flaky: flaky && !otherReason, otherReason, gate: await gateOf(read, repo, b.pr, lasted(b).first.createdAt, failedTests[0]?.name ?? null) };
+      const test = failedTests[0]?.name ?? null;
+      // The merge at the head of the batch is nobody's culprit, so its gate says nothing about the break (w11155).
+      const gate = await gateOf(read, repo, b.headOnly ? null : b.pr, lasted(b).first.createdAt, test === null ? null : { name: test, redOn: redOsesOf(b, test), until: fixedOf(b)?.createdAt ?? untilIso, repair: repairOf(b, test) });
+      return { b, failedTests, flaky: flaky && !otherReason, otherReason, gate };
     }),
   );
   for (const { b, failedTests, flaky, otherReason, gate } of causes) {
@@ -490,6 +527,7 @@ export async function deriveMainBreaks(
           culpritPrGateStale: gate.stale,
           compileError: !!compileError,
           machineKill,
+          failedAlone: failedAlone(b),
         });
 
     const detectedAt = first.completedAt ?? first.createdAt;
@@ -532,13 +570,16 @@ export async function deriveMainBreaks(
   return { breaks, redIntervals, redMainRunnerHours };
 }
 
-/** The culprit's own merge gate: whether it was green, stale by the merge, and ran the test (null: not known). */
+/**
+ * The culprit's own merge gate: whether it was green, stale by the merge, and ran the test (null: not known). A gate that ran it
+ * only on an OS main is not red on did not run it (w11155), unless the test has failed on that OS too since the merge.
+ */
 async function gateOf(
   read: ReadRows,
   repo: string,
   pr: number | null,
   beforeIso: string,
-  test: string | null,
+  test: { name: string; redOn: ReadonlySet<string | null>; until: string; repair: { pr: number | null; at: string } } | null,
 ): Promise<{ green: boolean; stale: boolean; ranTest: boolean | null }> {
   const none = { green: false, stale: false, ranTest: null };
   if (pr === null) return none;
@@ -562,8 +603,31 @@ async function gateOf(
   let ranTest: boolean | null = null;
   const ciRun = Number(gate.run_id);
   if (test && Number((await one('SELECT count(*) AS n FROM runs WHERE ci_run = ? AND tests > 0', ciRun))?.n ?? 0) > 0) {
-    const n = (await one('SELECT count(*) AS n FROM results x JOIN runs r ON r.id = x.run_id JOIN tests t ON t.id = x.test_id WHERE r.ci_run = ? AND t.name = ?', ciRun, test))?.n;
-    ranTest = Number(n ?? 0) > 0;
+    const legs = await read('SELECT r.mode FROM results x JOIN runs r ON r.id = x.run_id JOIN tests t ON t.id = x.test_id WHERE r.ci_run = ? AND t.name = ? AND x.outcome <> \'skip\'', ciRun, test.name);
+    const ranOn = new Set(legs.map((l) => osOf(l.mode)));
+    ranTest = legs.length > 0;
+    if (ranTest && test.redOn.size > 0 && ![...ranOn, ...test.redOn].includes(null) && ![...ranOn].some((o) => test.redOn.has(o))) {
+      // A pull request's gate gets an automatic `fp` when the test passes later with no game code changed. So does every innocent one
+      // that was red only until main was fixed: no flake, unless it passed on that branch while main was still broken. The fix's own
+      // branch passes before it merges and proves nothing.
+      const since = await read(
+        `SELECT r.mode FROM tests t JOIN failures f ON f.test_id = t.id JOIN runs r ON r.id = f.run_id
+          WHERE t.name = ? AND coalesce(r.repo, ?) = ? AND coalesce(r.started, r.finished) >= ? AND coalesce(r.started, r.finished) < ?
+            AND (coalesce(f.label, '') <> 'fp' OR (f.labelled_by = 'auto' AND r.source = 'pr-gate' AND NOT EXISTS (
+              SELECT 1 FROM results x JOIN runs p ON p.id = x.run_id
+               WHERE x.test_id = t.id AND x.outcome = 'pass' AND p.branch = r.branch AND p.source = 'pr-gate' AND p.finished > r.finished AND p.finished < ?
+                 AND p.branch IS NOT (SELECT branch FROM ci_prs WHERE repo = ? AND pr = ?))))`,
+        test.name,
+        repo,
+        repo,
+        typeof mergedAt === 'string' ? mergedAt : beforeIso,
+        test.until,
+        test.repair.at,
+        repo,
+        test.repair.pr,
+      );
+      ranTest = since.some((f) => ranOn.has(osOf(f.mode)));
+    }
   }
   return { green: true, stale, ranTest };
 }

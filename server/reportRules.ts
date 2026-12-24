@@ -38,6 +38,8 @@ export const HandoffSchema = z
         /** The commit the build was made from, and when it was made: FFU's versions do not order its builds. */
         commit: z.string().regex(/^[0-9a-f]{7,40}$/).optional(),
         commitAt: isoTime.optional(),
+        /** When an FFU crash or hang happened, by the player's clock: sent when its own text says its build's commit is unknown (w11159). */
+        crashedAt: isoTime.optional(),
         /** Where a crash or hang stopped (a fault address in a module, or the game's own top frames): the same fault, the same request. */
         fault: z.string().min(1).max(300).regex(/^[A-Za-z0-9_ .,:;+@#$()&*=!/<>{}'\-[\]|]*$/, 'one line of code names').optional(),
         group: z.string().regex(/^[0-9a-f]{6,64}$/).optional(),
@@ -59,6 +61,7 @@ export const HandoffSchema = z
     if (r.reportIds.some((id) => !id.includes(`-${r.kind}-`))) bad(['report', 'reportIds'], `every report id is a ${r.kind} report`);
     if (r.count < r.reportIds.length) bad(['report', 'count'], 'at least the reports named');
     if (r.kind !== 'desync') for (const k of ['group', 'session', 'divergedSurfaces', 'heartbeat', 'role', 'paired'] as const) if (r[k] !== undefined) bad(['report', k], `a desync field on a ${r.kind} report`);
+    if (r.crashedAt !== undefined && (h.game !== 'ffu' || r.kind === 'desync')) bad(['report', 'crashedAt'], 'only on an FFU crash or hang');
     if (r.kind === 'desync' && r.fault !== undefined) bad(['report', 'fault'], 'a crash field on a desync report');
   });
 
@@ -95,15 +98,20 @@ export function handoffMatch(w: Pick<WorkItem, 'keys' | 'source'>, h: Handoff): 
 
 /**
  * Whether a finished request's merged fix can be for this report. Final Factory: by the release that carries it. FFU's
- * versions do not order its builds, so by time: a fix merged after the build's commit (or, without one, after the report
- * arrived) was not in that build; one merged before the commit was, so the cause is back (a regression).
+ * versions do not order its builds, so by time: a fix merged after the build's commit (or, without one, after the crash
+ * or the report's arrival) was not in that build; one merged before the commit was, so the cause is back (a regression).
+ * A crash before the fix is sent days later by a newer build (w11159). A crash after it proves nothing: `unknown`. A crash
+ * time later than the arrival is a wrong clock and counts for nothing.
  */
 export function handoffFixCovers(h: Handoff, fix: { version?: string | null; fixAt?: string }): 'covers' | 'unreleased' | 'older' | 'unknown' {
   if (h.game === 'ff') return fixCovers(fix.version, h.report.gameVersion);
   const at = Date.parse(fix.fixAt ?? '');
   if (Number.isNaN(at)) return 'unknown';
-  if (at > Date.parse(h.report.commitAt ?? h.report.receivedAt)) return 'covers';
-  return h.report.commitAt ? 'older' : 'unknown';
+  const { commitAt, crashedAt, receivedAt } = h.report;
+  if (commitAt) return at > Date.parse(commitAt) ? 'covers' : 'older';
+  const received = Date.parse(receivedAt);
+  const crashed = Date.parse(crashedAt ?? receivedAt);
+  return at > (crashed <= received ? crashed : received) ? 'covers' : 'unknown';
 }
 
 /** Why this game may not have one more request filed from its reports today, or undefined: each game has its own count, so one's burst never uses up the other's. */
@@ -158,6 +166,7 @@ export function handoffBrief(h: Handoff): string {
     `version ${r.gameVersion} on ${r.platform}`,
     `received ${r.receivedAt}`,
     ...(r.commit ? [`built from commit ${r.commit}${r.commitAt ? ` of ${r.commitAt}` : ''}`] : []),
+    ...(r.crashedAt ? [`${r.kind === 'hang' ? 'hung' : 'crashed'} ${r.crashedAt} by the player's clock, in a build whose commit is unknown`] : []),
     ...(r.fault ? [`stopped at ${r.fault}`] : []),
     ...(r.divergedSurfaces ? [`surfaces ${r.divergedSurfaces}`] : []),
     ...(r.heartbeat !== undefined ? [`heartbeat ${r.heartbeat}`] : []),

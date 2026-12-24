@@ -10,17 +10,21 @@
  * daemon says the answer in its log: refused is the fence working; written is a hole, said loudly. It never throws and
  * never changes whether agents are fenced.
  */
-import { spawnSync } from 'node:child_process';
+import { execFileOffThread } from '../server/spawnThread.ts';
 
 /** Opens `$1` for append and writes nothing; prints WROTE or REFUSED. */
 export const MAX_EVENTS_PROBE = 'if printf "" >> "$1" 2>/dev/null; then echo WROTE; else echo REFUSED; fi';
 
-export type ProbeOut = (cmd: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv) => { status: number | null; stdout?: string; stderr?: string; error?: Error };
+export type ProbeOut = (cmd: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv) => MaxProbeRan | Promise<MaxProbeRan>;
+type MaxProbeRan = { status: number | null; stdout?: string; stderr?: string; error?: Error };
 
-const realRun: ProbeOut = (cmd, args, timeoutMs, env) => {
-  const r = spawnSync(cmd, args, { timeout: timeoutMs, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, ...(env ? { env } : {}) });
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr, error: r.error };
-};
+const realRun: ProbeOut = (cmd, args, timeoutMs, env) =>
+  new Promise((resolve) =>
+    execFileOffThread(cmd, args, { timeout: timeoutMs, windowsHide: true, ...(env ? { env } : {}) }, (err, stdout, stderr) => {
+      const status = !err ? 0 : typeof err.code === 'number' ? err.code : null;
+      resolve({ status, stdout, stderr, ...(err && status === null ? { error: err } : {}) });
+    }),
+  );
 
 export interface MaxProbeResult {
   /** true: the fence refused the write; false: the worker could write it; undefined: the check could not run. */
@@ -33,10 +37,10 @@ export interface MaxProbeResult {
  * Runs `argv` (a fence's launcher around a shell, with MAX_EVENTS_PROBE and the file as its arguments; maxProbeArgv)
  * and says whether that fence refuses a worker's write to `file`.
  */
-export function probeMaxEvents(fence: string, argv: string[], file: string, o: { run?: ProbeOut; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}): MaxProbeResult {
+export async function probeMaxEvents(fence: string, argv: string[], file: string, o: { run?: ProbeOut; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}): Promise<MaxProbeResult> {
   try {
     const [cmd, ...args] = argv;
-    const r = (o.run ?? realRun)(cmd, args, o.timeoutMs ?? 30_000, o.env);
+    const r = await (o.run ?? realRun)(cmd, args, o.timeoutMs ?? 30_000, o.env);
     const out = (r.stdout ?? '').trim().split(/\r?\n/).pop()?.trim();
     if (out === 'REFUSED') return { refused: true, line: `max events: ${fence} refuses a fenced worker's write to ${file} (checked)` };
     if (out === 'WROTE') return { refused: false, line: `max events: WARNING: a worker inside ${fence} could write ${file}; a hijacked worker could forge Max events and drop an intake thread (docs/max.md, w5552)` };

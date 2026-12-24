@@ -51,6 +51,8 @@ export class UpdateBundles {
   private offers = new Map<string, { sha256: string; until: number }>();
   /** machine id -> the SHA-256 of the offered bundle it asked for since (w2005): a machine that never did changed nothing. */
   private asked = new Map<string, string>();
+  /** The file name starts of the rollback bundles made (w11146): a later bundle's clean-up leaves them. */
+  private readonly rollbacks = new Set<string>();
 
   constructor(o: { dataDir: string; root: string }) {
     this.dir = path.join(o.dataDir, 'update-bundles');
@@ -62,15 +64,45 @@ export class UpdateBundles {
     const head = await portalCommit(this.root);
     if (!head) throw new Error(`the portal's code at ${this.root} is not a git checkout, so it has no bundle to send`);
     if (commit && !head.startsWith(commit.toLowerCase())) throw new Error(`the portal's checkout is at ${head.slice(0, 12)}, not ${commit.slice(0, 12)}`);
-    // A shallow clone's bundle lacks the parents it names, and a machine's git refuses it ("did not send all necessary objects").
+    await this.refuseShallow();
+    return this.full(head);
+  }
+
+  /** A shallow clone's bundle lacks the parents it names, and a machine's git refuses it ("did not send all necessary objects"). */
+  private async refuseShallow() {
     if ((await git(this.root, ['rev-parse', '--is-shallow-repository']).catch(() => '')).trim() === 'true') throw new Error(`the portal's checkout at ${this.root} is a shallow clone, whose bundle no machine can fetch`);
-    let p = this.made.get(head);
+  }
+
+  /** The commit the portal's checkout is at. */
+  head(): Promise<string | undefined> {
+    return portalCommit(this.root);
+  }
+
+  private full(commit: string): Promise<UpdateBundle> {
+    let p = this.made.get(commit);
     if (!p) {
-      p = this.make(head);
-      this.made.set(head, p);
-      p.catch(() => this.made.delete(head));
+      p = this.make(commit);
+      this.made.set(commit, p);
+      p.catch(() => this.made.delete(commit));
     }
     return p;
+  }
+
+  /**
+   * w11146: the bundle a machine goes back with after a failed check, beside prepare's the only other commit a machine may be
+   * given. `recorded` is that machine's one previous verified commit in the portal's own record (machineRollout.ts
+   * verifiedOf), never what its daemon says it ran. The commit asked for must be exactly it, in full, and an earlier commit of
+   * the code the portal runs; anything else is refused. The daemon still checks the commit is on GitHub's main.
+   */
+  async prepareRollback(machineId: string, commit: string | undefined, recorded: string | undefined): Promise<UpdateBundle> {
+    if (!recorded || !/^[0-9a-f]{40}$/.test(recorded)) throw new Error(`the portal has no record of an earlier verified commit for ${machineId}, so there is none to go back to`);
+    const head = await portalCommit(this.root);
+    if (!head) throw new Error(`the portal's code at ${this.root} is not a git checkout, so it has no bundle to send`);
+    if (commit !== recorded) throw new Error(`${commit?.slice(0, 12) ?? 'no commit'} is not the commit recorded for ${machineId} (${recorded.slice(0, 12)}): refused`);
+    if (recorded === head || !(await git(this.root, ['merge-base', '--is-ancestor', recorded, head]).then(() => true, () => false))) throw new Error(`${recorded.slice(0, 12)}, recorded for ${machineId}, is not an earlier commit of the portal's own code (${head.slice(0, 12)}): refused`);
+    await this.refuseShallow();
+    this.rollbacks.add(`${recorded.slice(0, 16)}.`);
+    return this.full(recorded);
   }
 
   /**
@@ -79,18 +111,20 @@ export class UpdateBundles {
    * (the tools publish after its update). beast took 35-50 KB/s from the portal on 2026-11-25 and never finished the 29 MB full
    * bundle in the daemon's 480 s; from its 0a239f1c to a1701f9 the incremental one is 790 KB. Undefined when there is none to
    * make (an unknown or ambiguous commit, one not behind this one, a first commit): the full bundle goes then. A daemon whose
-   * checkout lacks the base refuses it (THIN_REFUSED) and machines.ts linkUpdate sends the full one.
+   * checkout lacks the base refuses it (THIN_REFUSED) and machines.ts linkUpdate sends the full one. A daemon that runs a later
+   * commit (a rollback, w11146) holds this one's history too: from the parents then as well.
    */
   async thin(full: UpdateBundle, from: string | undefined): Promise<UpdateBundle | undefined> {
     if (!from || !/^[0-9a-f]{7,40}$/i.test(from)) return undefined;
     const base = (await git(this.root, ['rev-parse', '--verify', '--quiet', `${from}^{commit}`]).catch(() => '')).trim();
     if (!/^[0-9a-f]{40}$/.test(base)) return undefined;
     let not: string[];
-    if (base === full.commit) {
+    const ancestor = (a: string, b: string) => git(this.root, ['merge-base', '--is-ancestor', a, b]).then(() => true, () => false);
+    if (base === full.commit || (await ancestor(full.commit, base))) {
       not = (await git(this.root, ['rev-parse', `${full.commit}^@`]).catch(() => '')).split(/\s+/).filter((x) => /^[0-9a-f]{40}$/.test(x));
       if (!not.length) return undefined;
     } else {
-      if (!(await git(this.root, ['merge-base', '--is-ancestor', base, full.commit]).then(() => true, () => false))) return undefined;
+      if (!(await ancestor(base, full.commit))) return undefined;
       not = [base];
     }
     const key = `${full.commit}^${not.join(',')}`;
@@ -103,6 +137,37 @@ export class UpdateBundles {
     return p.catch(() => undefined);
   }
 
+  /**
+   * Run `fn` in a scratch repository whose HEAD is `commit` (w11146): a bundle's HEAD is its repository's, and the portal's own
+   * checkout, the code it runs, never moves. It borrows the portal's objects (alternates) and holds none itself.
+   */
+  private async withHeadAt(commit: string, fn: (cwd: string) => Promise<unknown>): Promise<void> {
+    const common = path.resolve(this.root, (await git(this.root, ['rev-parse', '--git-common-dir'])).trim());
+    // One left by a portal that stopped in the middle; making a bundle takes minutes at most.
+    for (const n of fs.readdirSync(this.dir).filter((x) => x.startsWith('rollback-'))) {
+      const old = path.join(this.dir, n);
+      try {
+        if (Date.now() - fs.statSync(old).mtimeMs > 60 * 60_000) fs.rmSync(old, { recursive: true, force: true });
+      } catch {
+        // Held by another program: a leftover never stops a rollback.
+      }
+    }
+    const dir = fs.mkdtempSync(path.join(this.dir, 'rollback-'));
+    try {
+      await git(dir, ['init', '--quiet', '--bare']);
+      fs.mkdirSync(path.join(dir, 'objects', 'info'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'objects', 'info', 'alternates'), `${path.join(common, 'objects').replaceAll('\\', '/')}\n`);
+      fs.writeFileSync(path.join(dir, 'HEAD'), `${commit}\n`);
+      await fn(dir);
+    } finally {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // The bundle is made all the same; the next one removes it.
+      }
+    }
+  }
+
   private async make(commit: string, not: string[] = []): Promise<UpdateBundle> {
     fs.mkdirSync(this.dir, { recursive: true });
     const head = `${commit.slice(0, 16)}.`;
@@ -110,8 +175,10 @@ export class UpdateBundles {
     if (!fs.existsSync(file)) {
       const tmp = `${file}.${process.pid}.tmp`;
       // Its HEAD as the bundle's HEAD: the machine fetches HEAD and checks the commit (machine/selfUpdate.ts checkoutFromBundle).
-      // The portal's HEAD is `commit` (prepare checked it), and an incremental one leaves out what `not` reaches.
-      await git(this.root, ['bundle', 'create', '--quiet', tmp, 'HEAD', ...not.map((c) => `^${c}`)]);
+      // An incremental one leaves out what `not` reaches.
+      const bundle = (cwd: string) => git(cwd, ['bundle', 'create', '--quiet', tmp, 'HEAD', ...not.map((c) => `^${c}`)]);
+      if (this.rollbacks.has(head) && (await portalCommit(this.root)) !== commit) await this.withHeadAt(commit, bundle);
+      else await bundle(this.root);
       fs.renameSync(tmp, file);
     }
     const sha256 = await new Promise<string>((resolve, reject) => {
@@ -119,8 +186,8 @@ export class UpdateBundles {
       fs.createReadStream(file).on('data', (d) => h.update(d)).on('error', reject).on('end', () => resolve(h.digest('hex')));
     });
     // This commit's bundles stay (its full one and each machine's incremental one, which a rollout may still hand out), and
-    // the newest one before it.
-    const old = fs.readdirSync(this.dir).filter((n) => n.endsWith('.bundle') && !n.startsWith(head)).map((n) => path.join(this.dir, n)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    // the newest one before it; a rollback's too (w11146), and making one deletes nothing: the rollout's others may be in use.
+    const old = this.rollbacks.has(head) ? [] : fs.readdirSync(this.dir).filter((n) => n.endsWith('.bundle') && !n.startsWith(head) && ![...this.rollbacks].some((r) => n.startsWith(r))).map((n) => path.join(this.dir, n)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
     for (const f of old.slice(1)) {
       try {
         fs.rmSync(f, { force: true });

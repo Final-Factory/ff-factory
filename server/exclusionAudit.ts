@@ -145,7 +145,7 @@ export function exclusionReason(machine: string, w: Subject, facts: ExclusionFac
   if (!c) return { kind: 'capability', reason: `${id} is no computer this portal has` };
   if (!c.online) return { kind: 'machine-hold', reason: `${id} is offline${c.offlineSince ? ` since ${hhmm(c.offlineSince)}` : ''}` };
   // w8420, w8509: a computer's work settings (noBuildWork, noGpuWork, noLoadTests) keep the work they name off it.
-  const bar = barredWorkOf(c, { title: '', brief: '', ...w } as Parameters<typeof barredWorkOf>[1]);
+  const bar = barredWorkOf(c, { title: '', brief: '', ...w } as Parameters<typeof barredWorkOf>[1], '', id);
   if (bar) return { kind: 'capability', reason: workBarText(id, bar) };
   // w9287: a timed leg or timed work never goes on a computer that takes no timed runs (m5, w1861) or no load tests (BEAST, w8509).
   const isTimed = Boolean(w.timedLeg || w.pair?.timed || w.timedMark?.timed);

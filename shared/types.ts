@@ -876,14 +876,17 @@ export interface FfuSlotsReport {
   slots: FfuSlotView[];
   /** w10337: the GB the holders' builds taken in the last hour still have to write; absent: none, a daemon from before it, or takes that do not wait for the disk. */
   pendingGB?: number;
+  /** w10337: the GB one build here was measured to add to a slot, only when that is more than a cold build's 14 (machine/ffuSlotAdmission.ts measuredBuildGB). */
+  buildGB?: number;
   /** w10337: the sessions that gave their slot back in the last 30 minutes and took none since: they are not about to build. */
   released?: string[];
   /**
    * w6803: work a sweep saved on a rescue branch that is not on origin yet (machine/ffuSlots.ts pushRescue): kept in the
    * shared clone, and tried again by a later sweep when `due` (RESCUE_RETRY_MS after the last try). `error` is why the last
-   * push failed.
+   * push failed. w11177: `refused`: GitHub refuses it for good, so it is due only until the daemon's sweep has logged that; so is a
+   * pushed one that left out a file GitHub cannot take.
    */
-  unpushedRescues?: { branch: string; holder: string; slot: string; at: string; due: boolean; error?: string }[];
+  unpushedRescues?: { branch: string; holder: string; slot: string; at: string; due: boolean; refused?: true; error?: string }[];
   /**
    * w7581: the workers in line for a slot there (machine/ffuSlots.ts FfuSlotState.waiters, those still in line), oldest first:
    * `since` is when each first asked, `seen` when it last did. The portal offers one that has waited long a move to a computer
@@ -2970,6 +2973,15 @@ export interface WorkItem {
    * (server/mainCloneGuard.ts).
    */
   mainCloneAccess?: { machine: string; by: string; at: string };
+  /**
+   * w11163: an owner's own yes that lets this request (`request`, its id) past `machine`'s noLoadTests setting when it is
+   * placed, until it closes (docs/machines.md "An owner's yes for one load test"). `words`: what the owner wrote, at
+   * `saidAt`, checked against their own messages; `at`: when it was recorded. Set only by an owner's orchestrator
+   * (update_work load_test_yes). Placement only: a worker's command guard never reads it.
+   */
+  loadTestYes?: { request: string; machine: string; by: string; userId: string; at: string; saidAt: string; words: string };
+  /** When its last load-test yes ended (the request closed, or it was taken back): words from before it count no more. */
+  loadTestYesEndedAt?: string;
   /**
    * w3328: its work is freeing disk space on `machine` (a clean-up request): its workers there start past the machine's low-disk
    * gate, down to DISK_CLEANUP_FLOOR_GB free (machine/daemon.ts startRefusal, docs/self-recovery.md "A clean-up request starts

@@ -719,6 +719,7 @@ test('w8924: authRefused knows auth and entitlement refusals, never a rate or us
     'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}',
     'API Error: 403 {"type":"error","error":{"type":"permission_error","message":"Your organization has been disabled."}}',
     'Your subscription has been cancelled.',
+    'Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}',
   ])
     assert.ok(authRefused(line), line);
   for (const line of [
@@ -727,6 +728,7 @@ test('w8924: authRefused knows auth and entitlement refusals, never a rate or us
     'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}',
     'Claude usage limit reached. Your limit will reset at 5pm.',
     'Done. PR #12 merged.',
+    'Failed to authenticate. API Error: 403 Attention Required! | Cloudflare',
     `The worker's first turn was: "${ORG_DISABLED}". I filed w8924.`,
     `${ORG_DISABLED}\n${'more of a long report '.repeat(30)}`,
   ])

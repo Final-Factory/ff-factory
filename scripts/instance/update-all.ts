@@ -44,7 +44,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { raiseOwnPriority } from './priority.ts';
+import { raiseOwnPriority, raiseTaskPs } from './priority.ts';
 import { endProcs, endStart, listProcs, lookOf, raiseStart, type StartLook, startOf } from './startTree.ts';
 import { asideDir, putTree, sealTree, STAMP, stagingDir, stampOf, TREE, treeCommit } from './staged.ts';
 
@@ -174,6 +174,9 @@ export interface Deps {
   /** Stop the portal (its drain is done) and, with daemonInApp, its daemon. Returns only once none of the cell's start is
    *  left, the task's shell and a portal that does not listen yet included (w11104, startTree.ts); throws otherwise. */
   stop(i: Resolved): Promise<void>;
+  /** w11104: bring the stopped portal's task to the priority new cells get, when it is below Normal. What it changed, or
+   *  undefined when there was nothing to change. Throws when it could not; the roll goes on. */
+  raiseTask?(i: Resolved): string | undefined;
   /** Start the portal's task, and the daemon's with daemonInApp. */
   start(i: Resolved): void;
   /** w11104: the processes of the cell's start now, to tell a slow start from a dead one. Undefined: they cannot be read. */
@@ -977,6 +980,13 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
     const start = await startAgain(i, prev, l, d, offAt);
     return { ok: false, note: start ? `${note}; starting it again failed: ${start}` : note, down: !!start, targetFailed: false, stopFailed: true };
   }
+  // Only here, with the portal stopped and its task Disabled: nothing of it runs while its task changes (w11104).
+  try {
+    const line = d.raiseTask?.(i);
+    if (line) d.log(`${i.name}: its task ${i.portalTask}: ${line}, as new cells have`);
+  } catch (e) {
+    d.log(`${i.name}: the priority of its task ${i.portalTask} could not be raised: ${(e as Error).message}; the update goes on`);
+  }
   mark('update');
   let error = '';
   let timedOut = false;
@@ -1533,6 +1543,12 @@ export function realDeps(l: InstanceList, logFile: string, stateFile?: string): 
       for (let t = 0; t < 30 && left.some(alive); t++) await sleep(1000);
       const still = portPid(i.port);
       if (still) throw new Error(`pid ${still} still listens on :${i.port}`);
+    },
+    raiseTask(i) {
+      if (!isWin) return undefined;
+      const r = ps(raiseTaskPs(i.portalTask));
+      if (r.code !== 0) throw new Error(r.out.trim().split(/\r?\n/)[0] || `exit ${r.code}`);
+      return r.out.trim() || undefined;
     },
     start(i) {
       const tasks = [i.portalTask, ...(i.daemonInApp && i.daemonTask ? [i.daemonTask] : [])];

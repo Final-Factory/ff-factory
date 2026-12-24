@@ -779,6 +779,9 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      `default` (LothLaptop: noLoadTests and noGpuWork; BEAST: noLoadTests). It persists across portal restarts, is logged with
      who and why, steers only new work and never ends a running worker; `list_machines` shows all three for every computer,
      and `machine_settings` with only `machine` reads them back ([machines.md](machines.md), "A computer's work settings").
+     An owner who wants one load test on a computer with noLoadTests on does not need the setting changed: ask them on a card
+     ("May w123 run its load test on beast?"), then their orchestrator records their own words with `update_work`
+     `load_test_yes` and `words` (w11163; machines.md, "An owner's yes for one load test"). The dispatcher cannot record one.
    - **A reserved computer is named too** (w1643, config `placement.minPriority`, [machines.md](machines.md), "Placing
      work"). A computer reserved for high or urgent work is room only for a request whose priority now reaches its level:
      a normal request queued while only it has room is correctly Queued, its reason reads "beast has room but takes urgent
@@ -1996,9 +1999,9 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
   push starts a fresh run. A conflict wakes the worker to resolve, `ff-pr push` and block again; it keeps its place by
   age. `ff-pr push` merges commits the remote branch has and the clone lacks before pushing.
 - **Early conflict detection and file-overlap concurrency avoidance (w10750):**
-  - *Early conflict detection:* after the trunk moves, the queue checks up to 8 held-back PRs per look via GitHub's PR
+  - *Early conflict detection:* after the trunk moves, each look reads every held-back PR not yet judged on the new tip via GitHub's PR
     mergeability (retrying on the next look when GitHub answers `null` while computing). A PR that conflicts with the
-    trunk wakes its worker immediately while keeping its queue place by age, capped at 2 early wakes per PR with a
+    trunk wakes its worker immediately while keeping its queue place by age, at most 8 workers a look, capped at 2 early wakes per PR with a
     30-minute cooldown so one PR is not woken on every merge.
   - *File-overlap concurrency avoidance:* within the same priority tier, admission skips a held-back PR whose changed
     files overlap an already in-flight or admitted PR if another held-back PR in that tier does not overlap, up to 3
@@ -2648,8 +2651,12 @@ stalled. Ben's requests are included. In this order, the first that fits applies
    nightly comparison) ran up to about 2.5 hours each in w342, so a request still quiet after 6 is asked at most about 10
    hours after its merge, and one whose worker is still busy on its step is not.
 5. **Superseded.** A request nothing has touched for 24 hours whose work a finished request covers (a newer finished
-   release, or a finished request that overlaps it strongly) is stalled with "probably superseded by w…".
-6. **Stalled.** A new, queued or active request with no running worker and no activity for 24 hours (its last update, and
+   release, or a finished request that overlaps it strongly) is stalled with "probably superseded by w…". Naming a request
+   is not doing its work (w11219: w10681 and w10786, fixes two audits had found, were stalled as superseded by those
+   audits): a shared request id does not count (`sameWorkKeys`), a request never counts as superseded by the one that handed
+   it up or that it names and was filed after (`cameOutOf`), and one that only investigates supersedes no fix
+   (`investigationOnly`).
+6. **Stalled.** A queued request waits for capacity and is never stalled for being quiet (w11219). A new or active request with no running worker and no activity for 24 hours (its last update, and
    its workers' last activity) is stalled with the reason: no worker ever started, its last worker's own status line
    ("its worker said: "w12: still open: the portal deploy"", w631), or its last worker ended and its report is not clear.
 

@@ -80,17 +80,26 @@ A sandbox agent's start does the same for its slots' ports, its own Git and its 
 before): `HostedSession` keeps the message, and any stop or interrupt, until they are done, and `runSpec` uses each answer
 once, within a minute. What could not be prepared is done by `runSpec` itself.
 
+The looks made every few seconds have a thread of their own (w10397, `server/fsChecks.ts` `quickLook`): the bench queue's
+tickets, read every 2 s for every timer that asks (`machine/ticketLook.ts`), and the Unity memory claims (`machine/memClaims.ts`).
+
 The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
 the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
-step runs whole on the thread, in one of four lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
-background, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), and `fence` for the Low labelling's link
+step runs whole on the thread, in one of five lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
+background, `lfs` for a sandbox's LFS objects, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), and `fence` for the Low labelling's link
 checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). A link
 check that could not be made fails the labelling, as a failed `icacls` does. The sweeps of stopped and closed workers' clones
 ask there too, and the poll of an agent's output asks its file's size without waiting. The read-log helper, a program that keeps running, is started and ended on a
 thread of its own (`server/pipedChild.ts`). A hello waits 25 s at most for the tool probes; they follow it when they are done. An ask that takes 2 s or more
 is a `file checks:` line in daemon.log with its number of file calls and its longest one. New start-up or timer code that
 calls `realpath` goes through one of them.
+
+**Limits of a git download (w11172).** Every fetch, clone and pull that `run()` or `ffu-slot` starts gets the limits of
+`server/gitLimits.ts`: two threads and at most 1 GiB of pack files mapped per git program
+on the receiving side. git's own defaults are up to half the cores
+and no limit in practice: three helpers with those held 19 to 25 GB on BEAST on 2026-12-24, and a CI run there ran out of time. A
+git a worker runs itself is not limited, nor are the daemon's fetches of its own small source (`machine/selfUpdate.ts`).
 
 **A daemon stuck mid-exit (w6784).** A Windows process ended by TerminateProcess can stay in the kernel half-exited, with no
 user code running and its handle never signalled: on 2026-11-28 BEAST's daemon was frozen 181 s at 07:41:20Z, the freeze
@@ -322,6 +331,18 @@ at once. New starts of a kind stop once its first probe lingers (its timeout plu
 started before that can still hang, so a stall can still leave more than 3 of a kind (about 4 to 6 of a 60 s probe on a
 60 s timer), but fewer than warn's 9 Win32_Process PowerShells there. To go back to warn on one computer, set `FF_PROBE_GUARD=warn` in its
 daemon.json `"env"`.
+
+**Abandoned git (w11147).** On Windows a git that runs out of time leaves its helpers (`git remote-https`, `fetch-pack`, `index-pack`)
+running with nobody waiting: on 2026-12-24 six held 23.5 GB on BEAST. `FF_ABANDONED_GIT` (in the daemon's environment, daemon.json `env`) says
+what a daemon does with the ones its own git left: `log` (the default) writes `abandoned git: ... would be ended` to its log, `end` ends them,
+`off` does neither. They are looked for every 5 minutes, and must be seen so for 10 (`machine/abandonedGit.ts`, whose
+header lists what proves one abandoned; whatever cannot be read is kept). A line every 6 hours says how many were found, none included. A worker's
+own git is the leftover reaper's, and a person's carries no mark, so it is kept. A light folder's delete check fetches from a remote only when the folder has
+commits nothing fetched before accounts for: first the remote's commits alone (no files), then the files only when that does not
+answer, each into a folder of its own in the clone's objects (`tmp_ff-fetch-*`), so a fetch cut off leaves nothing among the clone's packs. After one that
+ran out of time it does not try again for 6 hours, or until the daemon restarts (`machine/lightFolders.ts`). A daemon that cannot see every process (low integrity) looks for
+nothing and says so. Every 6 hours, by the same setting, the clones in light folders are looked through for what cut-off fetches left: `tmp_pack_*`,
+a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`; in the main clone of a linked worktree only git's own prune clears them); `log` says `would be deleted`.
 
 - **Auth.** A 256-bit token per machine; the portal keeps only its SHA-256 (state.json) and compares
   in constant time. `/machine` is on the public Funnel URL, so a bad token is logged and throttled.
@@ -760,6 +781,23 @@ it running, mid-turn or idle. The next daemon takes it back.
   - **Wait loops die with their agent** (w3673): the leftovers reaper ends a live worker's `until`/`while ... sleep` shell
     (`waitLoop`: its children only sleep, grep, tail and the like) that started before its current agent host
     (`host.json` `startedAt`): the claude it reported to is gone. Builds and the current agent's loops are kept.
+  - **A stopped worker's programs on the daemon's own node** (w11174, `machine/nodeOrphans.ts`): workers run
+    `<daemon folder>/node-v<version>`'s node, and the leftovers reaper spares whatever names the daemon's folder, so a
+    worker's orphaned `node --test` was spared for its binary. That sweep
+    still spares it; a pass of its own after it (`nodePass`, own clocks, so it changes nothing the sweep decides) judges
+    what is spared only for that node (or the npm, npx and corepack beside it), and what runs below it, by session and
+    ancestry. A stopped worker's leftover is one whose own environment names that worker's session, this install root,
+    machine and daemon scope, with no daemon above it. It is kept while anything above or below it is spared by the sweep,
+    a CI runner's (`GITHUB_ACTIONS`, `RUNNER_TRACKING_ID`, or a runner's program or folder), a daemon or agent host, a
+    person's, a running worker's, a live timed run's, still at work (2 s of CPU a minute, held 5 minutes) or unreadable,
+    or while a living parent is of no worker. A child seen for the first time counts as work for 5 minutes, and a failed
+    environment read judges nothing. Just before ending, a fresh listing must show the same tree, or it waits for the
+    next look. The log says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
+    on every OS: `log` (the default: `leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
+    `end`, or `off`. The mode is logged when the daemon starts.
+  - **`ff-leftovers folders` and `check` keep a folder a program runs in** (w11174, `runningIn`), with the pid and the
+    program: one whose command line names the folder, or whose program or working folder is in it (Windows gives no
+    working folder).
   - **Ending a host** ends its whole process tree (`taskkill /T /F`; on a Mac or Linux its process group and every
     descendant), waits until it is gone, and only then removes its folder, retrying `EPERM`/`EBUSY` with back-off (node's own
     `rmSync` retries miss Windows' access-denied before Node 24.21). A host that closed by itself gets 10 s to exit first. A
@@ -2401,12 +2439,12 @@ takes such work".
   - **Workers that wait with their process running, or with a message queued (w10897).** A folder over the limit, or numbered
     above it, was kept while its worker's idle process ran (60 min, and as long as a check-in was pending) or while a message
     to it waited for an agent place, so biscuit had 27 folders for a limit of 5 (2026-12-24). `lightFolderCap.early`
-    (`"off"|"warn"|"on"`, the same on every computer; unset is `"warn"`, which only journals "would stop ...") frees them:
+    (`"off"|"warn"|"on"`; unset is `"on"` on lothdesktop, the first one, and on the rest `"warn"`, which only journals "would stop ...") frees them:
     a process idle for 30 min with no check-in within 45 min, job, permission, pair run or Live view is stopped, and the next
     pass retires its folder; a folder whose message has waited 30 min goes with the message still queued. The
     highest number first, two at once, only as many as are over, never a worker that lost a folder in the last 4 h, and the
     daemon's own checks for unsaved work stay as they are; what they refuse keeps its worker's process for 4 h. The way back is
-    `"early": "off"`.
+    `"early": "off"`, or per computer `"early": { "default": "warn", "<id>": "on" }`.
   - A worker whose folder went gets its next one only once an agent place is free there (`PlaceAgainDeps.agentsFull`,
     w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
     switch this. An idle process is also kept while a message just sent to it has no report from its daemon (`keepIdle`):
@@ -2463,7 +2501,10 @@ takes such work".
     from the first author date to the last commit date), and only workers that could have been in the folder then count, so one that left before does not make it "several people".
     A file, a stash or a commit older than its clone does not say who made it: then every worker of the folder counts.
     The request says how many workers it left out and counts as untrusted, since one may have committed what an earlier one left.
-  - *Held computers.* On one that is held, paused, drained or offline the sweep neither deletes nor retires a light folder.
+  - *Held computers.* A hold, a pause or a drain stops work from being placed on a computer, not its daemon's updates and clean-up (lothsahn,
+    2026-12-24, w10897: "You can do daemon updates and cleanup on m5. You should just not schedule work"), so the sweep deletes and retires light
+    folders there as elsewhere. Unsaved work stays, and the worker that would see to it is sent once the hold is lifted. An offline one is not swept,
+    and on a paused one the daemon's own hourly pass still deletes only when the disk is low.
   - *A person decides* where no worker is known, the workers in it worked for several people or one not known, the folder is one a folder request's own worker
     left, or its request closed without clearing it. The folder stays and the dispatcher hears it
     once, also over restarts (`foldersAsked`), with the first three unsaved files or commits.
@@ -2546,6 +2587,7 @@ visible to you"). Each computer has three settings, each on or off:
   (`--connect <addr> --clip out.mp4 --seconds <n>`) are no load test. A script it cannot read is refused only when the
   command gives it a client or flags only the client has, and so is a command too long to check (split it). Tests: `server/w10789StartProcessGuard.test.ts`,
   `server/w11053ScriptCallForms.test.ts`.
+  An owner's own yes can let one request past this setting on one computer: "An owner's yes for one load test" below.
 
 Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a
 deploy): LothLaptop has noLoadTests and noGpuWork on (its integrated GPU; it overheated under load, w8413), BEAST has
@@ -2565,6 +2607,26 @@ setting `ciMemoryGB`, value `<pause below>/<go on at>` in GB available, such as 
 off elsewhere). The first is at least 6 and the gap at least 2. It is kept as `Machine.ciMemory` and sent to the daemon as
 `ci_memory` when it changes and at every connect. The daemon uses it from its next look, keeps it in
 `<worker root>/ci-memory.json` for a restart, and reports the marks it uses in its stats, which the read-back shows.
+
+**An owner's yes for one load test** (w11163). Where a computer has noLoadTests on, an owner can still let one request's
+load test be placed there. They say so in their own words in their orchestrator's chat, by answering a card or by writing a
+message that names the request, the computer and the load test. Their orchestrator then calls **`update_work`** with
+`id`, `load_test_yes: "<computer>"` and `words` (their words, verbatim), and nothing else in that call. The portal looks
+the words up in the messages that owner sent (`server/loadTestYes.ts`) and refuses them when they are not there. It also
+refuses words older than 72 hours, words about another request or computer, and a yes that a later message of theirs speaks
+against. The whole message must be a yes and nothing more: only a few sentence shapes pass (`BARE_YES` and
+`WHOLE_YES`), so a condition, a refusal or another subject in it refuses it. A bare "yes" counts only when what they answered holds one question and that one asks
+to let the load test run there ("May w123 (what it is) run its load test on beast?"). A card's question, a quoted message, a note, a brief, a report, the dispatcher and
+a worker never count, nor does a message that came through a person's own agent (`[via ...]`): an agent may have written it.
+A dictated message counts. The computer must be connected to the portal by that name and have noLoadTests on.
+- It covers that request on that computer only, for every placement, message and resume, until the request closes. It ends
+  then, or when their orchestrator takes it back with `load_test_yes: false`; a no of theirs after it is recorded does not end
+  it by itself. A reopened request needs a new yes, in words written after the reopening.
+- It is kept on the request (`Work.loadTestYes`: who, when, their words) and shown by `read_work` and `list_work`. Recording
+  it and every use of it are logged on the request, a use as `let onto <computer> (noLoadTests on) by <owner>'s own yes of ...`.
+- It lifts noLoadTests for placement only. noBuildWork and noGpuWork still hold, the setting stays on for all other work, and
+  the shell guard on the computer still refuses to launch a load test, for this request's worker too.
+- A refused placement says how a yes is recorded (`LOAD_TEST_YES_HOW`). Tests: `server/w11163LoadTestYes.test.ts`.
 
 Where they apply (`barredWorkOf` checks noBuildWork, then noGpuWork, then noLoadTests; `kindBarOf` for a kind of work):
 game room (`busyReasons`: noBuildWork or noGpuWork), `unfitWhy` (the capacity lines and room fit), timed placement and the

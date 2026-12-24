@@ -85,7 +85,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/steamStart.ts|exe': 'the Steam client exe from its install record (an absolute path to steam.exe that exists), never git (w6727)',
   'server/supervisorWinRig.ts|powershell!': 'the test rig\'s PowerShell (pwsh or powershell.exe, from server/testPowershell.ts) running run-daemon.ps1 for the supervisor tests, never git (w7031 moved it out of supervisorWin.test.ts)',
   'machine/lowIntegrity.ts|cmd': 'icacls (LowCopies execSync, w5838)',
-  'machine/ownerSecrets.ts|trustedGh(': 'gh auth status, token and login for the owner gh login move (realGhRun, w5749)',
+  'machine/ownerSecrets.ts|gh': 'gh auth status, token and login for the owner gh login move (realGhRun, w5749)',
   'server/claudeHome.ts|process.execPath': 'node running server/slotHomeChild.ts in the slot home, its writes bound to that folder (inSlotHome, w7392; inSlotHomeAsync and the stage sweep in the background, w7646)',
   'machine/timedRunner.ts|process.execPath': 'a node watchdog',
   'machine/timedRunner.ts|e': 'the game player',
@@ -126,6 +126,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/ffuSlots.ts|rustc.cmd': 'rustc, building the native slot hook (ensureNativeSlotHooks, w6062)',
   'server/publicGit.ts|cmd': 'gh and curl',
   'server/voice.ts|c.python': 'python',
+  'server/pipedChild.ts|exe': 'whatever startProgram and startPiped are given: the lint checks each caller as a spawner (w11127)',
   'server/machineDeployWin.ts|cmd': 'powershell or ssh',
   'scripts/worker/ownerWalk.ts|cmd': "Windows PowerShell (machineDeployWin's scriptCommand(LOCAL)) for the installer's owner walk (w8156)",
   'server/deadMounts.ts|cmd': 'umount',
@@ -182,11 +183,12 @@ export function gitSpawnProblems(files: { rel: string; text: string }[]): string
     const reads = readers.size + [...code.matchAll(/\)\.refused\b|\{[^}=]*\brefused\b(?!\?|\s*:\s*(?:string|undefined)\b)[^}=]*\}\s*=/g)].length;
     if (calls > reads) problems.push(`${rel}: ${calls} gitFence call(s) but ${reads} reader(s) of refused, so a call the fence refuses still runs (read .refused, or use gitFenceEnv, which throws the refusal)`);
     const { names, spaces } = childProcessNames(text);
-    // execFileOffThread starts what it is given (server/spawnThread.ts, w6077): each caller is checked as if it were execFile.
-    for (const m of text.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"][^'"]*spawnThread(?:\.ts)?['"]/g)) {
+    // execFileOffThread and pipedChild.ts's startProgram and startPiped start what they are given (w6077, w11127): each caller
+    // is checked as if it were execFile.
+    for (const m of text.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"][^'"]*(?:spawnThread|pipedChild)(?:\.ts)?['"]/g)) {
       for (const part of m[1].split(',')) {
         const [name, alias] = part.trim().split(/\s+as\s+/);
-        if (name === 'execFileOffThread') names.add((alias ?? name).trim());
+        if (['execFileOffThread', 'startProgram', 'startPiped'].includes(name)) names.add((alias ?? name).trim());
       }
     }
     if (!names.size && !spaces.length) continue;
@@ -232,8 +234,9 @@ test('w5541: the lint catches a raw git spawn, an aliased one and a new generic 
     { rel: 'machine/e.ts', text: "import { spawn } from 'node:child_process';\nimport { run } from './proc.ts';\nspawn('node', []);\nrun('git', []);\nd.spawn('git', []);\n" },
     { rel: 'scripts/f.ts', text: "await must('copy', 'bash', ['-c', `git -C \"$1\" archive HEAD | tar -x`, 'x', src]);\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: (await gitFence([])).env });\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: await gitFenceEnv([], 'copy') });\n" },
     { rel: 'machine/g.ts', text: "import { execFileOffThread as eft } from '../server/spawnThread.ts';\neft('git', [], {}, cb);\neft(bin, [], {}, cb);\neft('powershell.exe', [], {}, cb);\n" },
+    { rel: 'machine/h.ts', text: "import { startProgram } from '../server/pipedChild.ts';\nstartProgram('git', [], o);\n" },
   ]);
-  assert.equal(p.length, 9, p.join('\n'));
+  assert.equal(p.length, 10, p.join('\n'));
   assert.match(p[0], /^machine\/a\.ts:2: execFile\('git'/);
   assert.match(p[1], /^machine\/b\.ts:2: ss\('git'/);
   assert.match(p[2], /^machine\/c\.ts:2: cp\.spawn\('git\.exe'/);
@@ -243,6 +246,7 @@ test('w5541: the lint catches a raw git spawn, an aliased one and a new generic 
   assert.match(p[6], /^scripts\/f\.ts: 1 gitFence call\(s\) but 0 reader\(s\) of refused/);
   assert.match(p[7], /^machine\/g\.ts:2: eft\('git'/);
   assert.match(p[8], /^machine\/g\.ts:3: eft\(bin, \.\.\.\) runs a program a variable names/);
+  assert.match(p[9], /^machine\/h\.ts:2: startProgram\('git'/);
 });
 
 test('w6848: the lint catches every way of dropping gitFence\'s refusal, and passes a call that reads it', () => {

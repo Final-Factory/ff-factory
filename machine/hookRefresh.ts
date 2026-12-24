@@ -132,7 +132,10 @@ export interface HookRefreshDeps {
   /** w6898: whether `owns` is enforced (w6861); while it is warn-only every runner answers as owned, so nothing is written. */
   ownershipEnforced(): boolean;
   /** A file's text, undefined when it does not exist; throws on any other failure. */
-  read(file: string): string | undefined;
+  read(file: string): string | undefined | Promise<string | undefined>;
+  /** isLink and insideRoot when absent. The daemon's ask on a thread (w10397): one realpath here held its event loop 16.4 s. */
+  isLink?(dir: string): boolean | Promise<boolean>;
+  insideRoot?(dir: string, root: string | undefined): boolean | Promise<boolean>;
   /** Replace a file's text whole (write beside it, rename over it), keeping it executable when exec. The daemon's is
    * pinnedHookWrite (w8299): the folder it checks is the folder it writes. */
   write(file: string, text: string, exec: boolean): void | Promise<void>;
@@ -161,6 +164,10 @@ export class HookRefresh {
 
   constructor(d: HookRefreshDeps) {
     this.d = d;
+  }
+
+  private async inside(dir: string): Promise<boolean> {
+    return (this.d.insideRoot ?? insideRoot)(dir, this.d.root);
   }
 
   private sayOnce(key: string, why: string, line: string) {
@@ -209,13 +216,13 @@ export class HookRefresh {
       let inside: boolean;
       // w8254: a bench-hook that is a link or a junction is never read or written through, wherever it leads (a job can
       // write the runner's folder; insideRoot alone kept only the writes inside the worker root)
-      if (isLink(dir)) {
+      if (await (this.d.isLink ?? isLink)(dir)) {
         this.sayOnce(`${root} read`, 'linked', `ci hook refresh: runner ${root}'s ${HOOK_DIR} is a link or a junction: left alone, nothing read or written through it (w8254)`);
         continue;
       }
       try {
-        installed = this.d.read(path.join(dir, HOOK_FILES[0].name)) !== undefined;
-        named = envFileValues(this.d.read(path.join(root, '.env'))).get(HOOK_VAR);
+        installed = (await this.d.read(path.join(dir, HOOK_FILES[0].name))) !== undefined;
+        named = envFileValues(await this.d.read(path.join(root, '.env'))).get(HOOK_VAR);
       } catch (e) {
         this.sayOnce(`${root} read`, (e as Error).message, `ci hook refresh: runner ${root}'s hook could not be read: ${(e as Error).message} (w6847)`);
         continue;
@@ -232,7 +239,7 @@ export class HookRefresh {
           this.sayOnce(`${root} install`, `other ${named}`, `ci hook install: runner ${root}'s .env already names a job-started hook (${named}) but ${HOOK_DIR}/${HOOK_FILES[0].name} is missing: left alone (w7315)`);
         continue;
       }
-      inside = insideRoot(dir, this.d.root);
+      inside = await this.inside(dir);
       for (const f of HOOK_FILES) {
         const file = path.join(dir, f.name);
         const key = `${root} ${f.name}`;
@@ -240,7 +247,7 @@ export class HookRefresh {
         if (s === undefined) continue;
         const want = wantText(f.name, s.text);
         try {
-          const have = this.d.read(file);
+          const have = await this.d.read(file);
           if (have === want) {
             this.said.delete(key);
             continue;
@@ -290,13 +297,13 @@ export class HookRefresh {
       return undefined;
     };
     try {
-      if (this.d.read(p.join(r, '.runner')) === undefined) return no('no .runner (not a configured runner)');
-      if (!insideRoot(root, this.d.root)) return no(`it is outside this install's worker root ${this.d.root ?? '(none)'}: left to the installer or an ops job`);
+      if ((await this.d.read(p.join(r, '.runner'))) === undefined) return no('no .runner (not a configured runner)');
+      if (!(await this.inside(root))) return no(`it is outside this install's worker root ${this.d.root ?? '(none)'}: left to the installer or an ops job`);
       if (HOOK_FILES.some((f) => src[f.name] === undefined)) return no("the game repo's hook files are not all on origin/master");
       // an existing bench-hook that resolves out of the root (a link) is not written through, as the refresh does not
-      if ((this.d.exists ?? fs.existsSync)(dir) && !insideRoot(dir, this.d.root)) return no(`its ${HOOK_DIR} folder resolves outside this install's worker root ${this.d.root ?? '(none)'}`);
+      if ((this.d.exists ?? fs.existsSync)(dir) && !(await this.inside(dir))) return no(`its ${HOOK_DIR} folder resolves outside this install's worker root ${this.d.root ?? '(none)'}`);
       if (!this.d.ownershipEnforced()) return no('runner ownership is warn-only here (daemon.json runnerOwnership, w6853): left until it is enforced');
-      const envText = this.d.read(envFile);
+      const envText = await this.d.read(envFile);
       const workerRoot = win ? this.d.root!.replace(/\//g, '\\') : this.d.root!;
       const files: [string, string, boolean][] = HOOK_FILES.map((f) => [p.join(dir, f.name), wantText(f.name, src[f.name].text), f.name.endsWith('.sh')]);
       files.push([p.join(dir, 'worker-root'), `${workerRoot}\n`, false]);
@@ -317,7 +324,7 @@ export class HookRefresh {
         this.sayOnce(key, 'warn', `ci hook install: would install runner ${root}'s ci-park hook: ${what} (w7315, warn-only: daemon.json ciHookInstall)`);
         return envFile;
       }
-      if (isLink(dir)) return no(`its ${HOOK_DIR} is a link or a junction (w8254)`);
+      if (await (this.d.isLink ?? isLink)(dir)) return no(`its ${HOOK_DIR} is a link or a junction (w8254)`);
       if (this.d.mkdir) await this.d.mkdir(dir);
       else fs.mkdirSync(dir, { recursive: true });
       // the hook files first (bench_queue.py, which the refresh reads as "there", last of them), .env last of all: the

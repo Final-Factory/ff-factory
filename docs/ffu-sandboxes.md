@@ -472,7 +472,20 @@ auto sweep failed: rescue push of ...`), and is tried again by every sweep `RESC
 origin: the slot report's `unpushedRescues` makes the daemon run a sweep for it even when no slot is stale. A push GitHub
 refuses for an email (GH007) on a rescue commit of FF Factory's own (subject `ffu-slot rescue:`) makes that one commit again
 as the noreply identity, same tree and parent, on `<branch>-noreply`, and pushes that; the original branch stays local and
-anyone's own commits are never rewritten. An unpushed rescue stays listed past the fortnight. `slots.json` lists each
+anyone's own commits are never rewritten. An unpushed rescue stays listed past the fortnight.
+
+**A push GitHub refuses for good is settled once (w11177, `machine/rescueRefusal.ts`).** On BEAST two rescues held a 324 MB
+`bin/ffu-w8772.exe`; GitHub takes no file over 100 MB, and every sweep pushed them again. Now a rescue refused for a file's size
+is made again without the files over the limit, in its whole unpushed history, on `<branch>-trimmed`, and that is pushed. The
+original branch stays in the shared clone, so the left-out file is still there: `git -C <worker root>/ffu-sandboxes/repo show
+<branch>:<path> > <file>`. `slots.json` and `ffu-slot list` record each left-out file by path, size and git hash (`git hash-object <file>`). One that is not
+known to be build output (`isBuildOutput`: in a cargo `target/` folder, or an `ffu*` program or its symbols) is named as such and its
+rescue stays listed past the fortnight. Any other refusal for good (a `GH0xx` rule, a pack over the limit, a history of more than
+50 commits, one that three tries could not make again in 8 minutes each, an oversized file whose name is not UTF-8) keeps the branch local and is not pushed again. Either way the daemon's log says it once. A push that failed
+because the network or GitHub was down is tried again as before. The portal's `machines.cleanup.staleOutput.rescueRefusals`
+set to `off` puts back the old behaviour (every pass pushes it whole again); the daemon hands it to `ffu-slot` in
+`<worker root>/ffu-rescue-refusals.json`.
+ `slots.json` lists each
 rescue for a fortnight (`ffu-slot list`), and the
 holder is told once, on its next `take`: `your slot slot1 went to another worker ...; your work there is on branch ...`.
 A worker that may lose its slot runs `eval "$(ffu-slot take --branch <b>)"` again at the start of each command rather
@@ -692,6 +705,19 @@ Otherwise:
   the trigger `ffu-floor-retry`. (On m3 on 2026-12-23 two released slots settled between the passes of 18:07Z and 18:17Z, and a
   worker had to remove their 20 GB by hand at 15 GB free.)
 
+- **Each computer reserves what its own builds add** (`machine/ffuSlotAdmission.ts` `measuredBuildGB`). On m3 on 2026-12-24 one
+  normal pull request added about 18 GB to a slot let in for 10, and the drive fell from 31.7 to 14 GB free in 12 minutes. On
+  biscuit a hand-over adds 0.2 to 9.2 GB. `ffu-slot release` now writes what the hand-over's builds added to the slot's target
+  (`growth` in `slots.json`: the last 12 within 14 days, those of 1 GB or more; a cold slot's builds and a size walk cut off are not written). From four on,
+  their upper quartile, at most 24 GB, is what a take needs when that is more than the 14 GB (new or cold slot) or 10 GB (other
+  branch) rule; a warm slot of the taker's own branch still needs nothing. The most recent odd session alone never sets it.
+  With no other build writing, a take that fits the 14 or 10 GB rule asks the clean-up for the measured room once and then goes ahead, and the next one is told of the
+  whole measured figure: else a computer that cannot be cleaned up that far would refuse FFU work until the figure is a
+  fortnight old. Over 14 GB the slot report carries it (`buildGB`): the clean-up's floor goes by it (at 18 GB with the 15 GB
+  warning line 33 GB, not 30), and so does placement while a build started there still writes or a worker is on its way.
+  A holder that goes without a release writes nothing. Way back: `ffuTakeAdmissionMode` `warn` or
+  `off` (no take waits, no floor rises).
+
 - **One build cannot fill the drive** (`machine/slotGrowthStop.ts`, daemon.json `slotGrowthStopMode`). On m3 on 2026-12-24 one
   command of a worker built, tested and built again for ten minutes: slot1's target went from 15.6 to 34.6 GB and the drive from
   45 to 3 GB free. No sweep may touch a target while something runs in it, and the take had been admitted with 14 GB reserved.
@@ -856,8 +882,8 @@ within 6 seconds were each given an empty slot at 39.1 GB free with "no other bu
 8 GB. The daemon takes a worker's slot before the worker starts, so the running list in cleanup-facts.json did not name the
 other holders, and the take's sum left them out. A holder whose take is newer than that list, or under 2 minutes older, now
 counts as building in that sum. Placement counts them too: the slot report's
-`pendingGB` (sent where admission is `on`) and 14 GB for each FFU worker placed there that holds no slot yet come off the free
-space before the 30 GB floor is checked, so further FFU work goes to another computer or stays Queued.
+`pendingGB` (sent where admission is `on`) and 14 GB (or the computer's measured figure) for each FFU worker placed there that holds no slot yet come off the free
+space before the floor (30 GB, or more by that figure) is checked, so further FFU work goes to another computer or stays Queued.
 Only a worker about to build counts as holding no slot yet: one started in the last 30 minutes and still in its turn that has not
 given its slot back (`released` in the slot report), or one that asked for a slot within 3 minutes of the report. The daemon asks
 for each ffu worker it starts, so before this one resumed only to read its CI, and refused, held 14 GB for 30 minutes after it

@@ -94,6 +94,8 @@ export interface MoveRescueCheckout {
     /** The eighth review, M-1: with a bundle, the LFS objects its commits need, as a .tar.gz of .git/lfs/objects. */
     lfs?: { files: number; bytes: number; attachment?: string; error?: string };
     error?: string;
+    /** w11177: GitHub refuses these commits for good (machine/rescueRefusal.ts permanentRefusal): the same push is never taken. */
+    refused?: true;
   };
   error?: string;
 }
@@ -124,7 +126,8 @@ export interface MoveRescueReport {
   /** What the rescue did not read, and why ("sandbox slot1 was not read: worker 1234abcd holds it now"; the w7016 review, H1). */
   notes?: string[];
   /** Branches an earlier slot take saved this session's work on (w5885), with whether they are on origin. */
-  slotRescues?: { branch: string; pushed: boolean; slot: string }[];
+  /** w11177: `leftOut`, the files GitHub cannot take, and where they are; `refused`, that no later push is tried. */
+  slotRescues?: { branch: string; pushed: boolean; slot: string; leftOut?: string; refused?: boolean }[];
 }
 
 const mb = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
@@ -168,7 +171,7 @@ export function rescueText(r: MoveRescueReport, machine: string): string {
       else parts.push(`${on} had nothing of its own to save${left}`);
     }
   }
-  for (const s of r.slotRescues ?? []) parts.push(`an earlier take of ${machine} ffu ${s.slot} saved this worker's work as branch ${s.branch}${s.pushed ? ' (on origin)' : ` (on ${machine} only, not pushed yet)`}`);
+  for (const s of r.slotRescues ?? []) parts.push(`an earlier take of ${machine} ffu ${s.slot} saved this worker's work as branch ${s.branch}${s.pushed ? ' (on origin)' : ` (on ${machine} only, ${s.refused ? 'GitHub refused it for good: publish what you need of it' : 'not pushed yet'})`}${s.leftOut ? `; too large for GitHub, on ${machine} only: ${s.leftOut}` : ''}`);
   const t = r.temp;
   if (t?.files) {
     const list = `${t.sample.length ? `: ${t.sample.join(', ')}${t.files > t.sample.length ? ', …' : ''}` : ''}${t.stopped ? ' (the folder is too big to list whole: look in it for more)' : ''}`;

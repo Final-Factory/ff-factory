@@ -9,6 +9,7 @@ import { WORK_OPEN, type WorkItem } from '../shared/types.ts';
 import { cleanBlock, cleanLine, sourceTag, UNTRUSTED_HEADER } from './intakeRules.ts';
 import { digestText } from '../shared/intakeDigest.ts';
 import { ledgerOrder, liveLine, names } from './work.ts';
+import { loadTestYesText } from '../shared/capacity.ts';
 import { gatesName, gatesOf, onRequest } from '../shared/blockers.ts';
 import { HANDOFF_REPORT_CHARS } from './handoffReport.ts';
 import { FINDINGS_CHARS, findingsLines } from './findings.ts';
@@ -96,11 +97,15 @@ export function readScope(items: readonly WorkItem[], sessionId: string): ReadSc
 
 const byNumber = (a: string, b: string) => Number(a.slice(1)) - Number(b.slice(1));
 
+/** w11141: the requests' live states, or how to ask for those of just the requests an answer shows. */
+export type LiveOf = ReadonlyMap<string, WorkLive> | ((of: readonly WorkItem[]) => ReadonlyMap<string, WorkLive>);
+
 /**
  * read_work for worker session `sessionId`: one request in full (`id`), the worker's own and named requests, or, with a
  * grant, the open and stalled ones (`all`), filtered and paged. Throws the refusal for anything outside its scope.
  */
-export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadWorkArgs, live: ReadonlyMap<string, WorkLive>, cost: (id: string) => string = () => '', published: (w: WorkItem) => string = () => '', declined: (w: WorkItem) => string[] = () => []): string {
+export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadWorkArgs, live: LiveOf, cost: (id: string) => string = () => '', published: (w: WorkItem) => string = () => '', declined: (w: WorkItem) => string[] = () => []): string {
+  const liveOf = typeof live === 'function' ? live : () => live;
   const scope = readScope(items, sessionId);
   const byId = new Map(items.map((w) => [w.id.toLowerCase(), w]));
   if (a.id !== undefined) {
@@ -114,7 +119,7 @@ export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadW
     const files = published(w);
     // w3105: a hand-off's newest report whole (a timed leg's run table), next, so no clip of a long entry cuts it.
     const report = w.handoff ? `\n\n${lastReport(w)}` : '';
-    return clipAnswer(`${HEADER}${files ? `\n\n${files}` : ''}${report}\n\n${full(w, live.get(w.id), cost(w.id), declined(w), (x) => byId.get(x))}`);
+    return clipAnswer(`${HEADER}${files ? `\n\n${files}` : ''}${report}\n\n${full(w, liveOf([w]).get(w.id), cost(w.id), declined(w), (x) => byId.get(x))}`);
   }
   const statuses = statusFilter(a.status ?? (a.all ? 'open_and_stalled' : 'any'));
   const states = a.state === undefined ? undefined : new Set(Array.isArray(a.state) ? a.state : [a.state]);
@@ -129,11 +134,11 @@ export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadW
     const ids = new Set([...scope.own, ...scope.named, ...scope.awaits].map((x) => x.toLowerCase()));
     pool = items.filter((w) => ids.has(w.id.toLowerCase()));
   }
-  const matching = pool
+  const listed = pool
     .filter((w) => !statuses || statuses(w))
-    .filter((w) => !states || states.has(live.get(w.id)?.state as WorkLiveState))
-    .filter((w) => !person || w.requesters.some((r) => r.userId.toLowerCase() === person || r.displayName.toLowerCase() === person))
-    .sort(ledgerOrder);
+    .filter((w) => !person || w.requesters.some((r) => r.userId.toLowerCase() === person || r.displayName.toLowerCase() === person));
+  const inState = states && liveOf(listed);
+  const matching = listed.filter((w) => !inState || states.has(inState.get(w.id)?.state as WorkLiveState)).sort(ledgerOrder);
   const offset = Math.max(0, Math.floor(Number(a.offset ?? 0)) || 0);
   const limit = Math.min(READ_LIST_MAX, Math.max(1, Math.floor(Number(a.limit ?? READ_LIST_DEFAULT)) || READ_LIST_DEFAULT));
   const head = [
@@ -145,8 +150,10 @@ export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadW
   if (!matching.length) return `${head}\n\nNo requests match.`;
   const blocks: string[] = [];
   let size = head.length;
-  for (const w of matching.slice(offset, offset + limit)) {
-    const b = brief(w, live.get(w.id), cost(w.id), (x) => byId.get(x));
+  const page = matching.slice(offset, offset + limit);
+  const pageLive = inState ?? liveOf(page);
+  for (const w of page) {
+    const b = brief(w, pageLive.get(w.id), cost(w.id), (x) => byId.get(x));
     if (blocks.length && size + b.length + 2 > READ_MAX_CHARS - 200) break;
     blocks.push(b);
     size += b.length + 2;
@@ -229,6 +236,7 @@ function facts(w: WorkItem, work: Lookup = () => undefined): string[] {
     w.report ? (w.report.asked === false ? `Marked ${w.report.kind} by ${w.report.by} with no person asking: no report for people; findings go in the final message.` : `Its result is a ${w.report.kind} report (marked by ${w.report.by}): file it with file_report.`) : '',
     w.reports?.length ? `Reports: ${w.reports.map((r) => `${r.id} "${r.title}"`).join(', ')} (read_report).` : '',
     w.mainCloneAccess ? `Grants its workers on ${cleanLine(w.mainCloneAccess.machine, 60)} work in that machine's main clone (set by ${w.mainCloneAccess.by} ${w.mainCloneAccess.at.slice(0, 16).replace('T', ' ')}).` : '',
+    w.loadTestYes ? cleanLine(`Its load test may be placed on ${w.loadTestYes.machine} until it closes: ${loadTestYesText(w.loadTestYes)}. Placement only: the worker's command guard still refuses load-test launches.`, 600) : '',
     w.status === 'blocked' && w.blocked ? `Blocked on ${cleanLine(gatesName(gatesOf(w)), 200)}: ${cleanLine(gatesOf(w).map((g) => g.what).join('; '), 300)} (set by ${w.blocked.by} ${w.blocked.at.slice(0, 16).replace('T', ' ')}; it starts by itself when ${w.alsoBlocked?.length ? 'all of them clear' : 'that clears'}).` : '',
   ].filter(Boolean);
 }

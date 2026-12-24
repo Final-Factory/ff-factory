@@ -549,8 +549,6 @@ export interface PlaceAgainDeps {
    * agent-only worker resumes in its own light folder there, or moves into a new one from a game sandbox. Unset: seatFor.
    */
   light?: (machineId: string) => boolean;
-  /** Why nothing may start on the computer (a hold, a pause, a drain): the sweep deletes and retires no light folder there meanwhile (w10896). */
-  held?: (machineId: string) => string | undefined;
   makeLight?: (machineId: string, why: string) => Promise<MachineSandbox>;
   /** w5924: delete an empty light folder (MachineManager.deleteLightFolder); its daemon refuses one that holds unpushed work. */
   dropLight?: (machineId: string, id: string) => Promise<unknown>;
@@ -1411,7 +1409,7 @@ export class PlaceAgain {
     const savingOf = this.d.lightSaving?.();
     for (const m of this.d.machines()) {
       if (!this.d.online(m.id) || !this.d.light?.(m.id)) continue;
-      const held = !!this.d.held?.(m.id);
+      // w10897: also on a held, paused or drained computer: a hold stops work from being placed there, not its clean-up.
       for (const sb of m.sandboxes ?? []) {
         if (!isLight(sb) || sb.status !== 'ready') continue;
         const key = `${m.id}/${sb.id}`;
@@ -1445,8 +1443,6 @@ export class PlaceAgain {
           s.placeReleased = { at: new Date(now).toISOString(), sandbox: sb.id, branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' };
           this.d.save(s);
         }
-        // Marked above all the same: a hold can outlast its closed requests' week in the ledger, and a worker with none left counts as busy.
-        if (held) continue;
         if (cleared) this.clearedTried.set(key, cleared);
         this.dropping.add(key);
         did.push(`deleting the light agent folder ${key}: ${here.length ? `its worker${here.length > 1 ? 's' : ''} ${here.map((s) => s.id).join(', ')} stopped with ${here.length > 1 ? 'their' : 'its'} work over` : 'no worker is in it'}${left.length ? `, or left it earlier with work open elsewhere (${left.map((s) => s.id).join(', ')}; lightSweepLeft "on", w6993)` : ''} (w5924)`);
@@ -1474,7 +1470,7 @@ export class PlaceAgain {
           });
         this.pending.add(p);
       }
-      if (!held) this.lightRetire(m, (id) => sessionsIn(m.id, id), did);
+      this.lightRetire(m, (id) => sessionsIn(m.id, id), did);
     }
   }
 
@@ -1825,7 +1821,9 @@ export class PlaceAgain {
     // resumeMove ROOM_WAIT, not a seat wait), so the room move takes it to another computer. Other workers resume there.
     const live = !info.machineId || this.d.isLive(info.id);
     const anyBar = !live && Object.keys(workBarsOf(info.machineId)).length > 0;
-    const bar = anyBar ? (this.agentOnly(info) ? this.d.barredWork?.(info) : kindBarOf(info.machineId, 'game', 'game work')) : undefined;
+    // Asked for a game worker too: it logs the use of an owner's yes to a load test (w11163).
+    const work = anyBar ? this.d.barredWork?.(info) : undefined;
+    const bar = anyBar && !this.agentOnly(info) ? kindBarOf(info.machineId, 'game', 'game work') : work;
     if (bar) return `no sandbox on ${info.machineId} for ${bar.what}: it ${settingSays(bar.key)} (${bar.key}: ${bar.why}); it resumes on another computer once one has room`;
     if (!info.placeReleased) this.lightDue(info);
     const r = info.placeReleased;

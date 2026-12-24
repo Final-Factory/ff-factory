@@ -36,11 +36,12 @@ async function withFixture(run: (h: TestHistory) => Promise<void>, scale = 0.1) 
  * What the scoreboard of commit c8f3c5ed4, before w10318 touched its queries, says of the same fixture. A change that means
  * to move a figure sets these anew; one that means to make it faster must not. Set anew by w10400 (the green marks' figures
  * only) and w10758 (added gates_per_merged_pr and backlogThroughput),
- * and by w10822 (added the breaks a merge caused; no other figure moved).
+ * and by w10822 (added the breaks a merge caused; no other figure moved), and ffu's by w11155 (a break with no established
+ * culprit is no longer a clash because of the head merge's gate: one break went from clash to gate-missed, nothing else moved).
  */
 const BEFORE = [
-  { repo: FFU_REPO, comparePr: undefined, sha: 'c98401ea769916a0' },
-  { repo: FFU_REPO, comparePr: 300, sha: '59f629630f16c124' },
+  { repo: FFU_REPO, comparePr: undefined, sha: 'a2e54aa5c75f7e6c' },
+  { repo: FFU_REPO, comparePr: 300, sha: 'f92df580f0267653' },
   { repo: GAME_REPO, comparePr: undefined, sha: '9db1728a625b6718' },
   { repo: GAME_REPO, comparePr: 90, sha: 'e097198fb172ef65' },
 ];
@@ -66,9 +67,31 @@ test('w10318: every figure of the scoreboard is what it was before its queries w
     }
   }, 0.3));
 
+/** One break of ffu's main an hour before the end whose culprit is named: only such a pull request's gate is looked up (w11155). */
+function breakWithCulprit(h: TestHistory) {
+  const [pr, sha, name] = [900_001, 'c'.repeat(40), 'ffu-sim/planted::broken_by_the_culprit'];
+  const ago = (min: number) => new Date(FIXTURE_NOW - min * 60_000).toISOString();
+  h.addCiPrs([{ repo: FFU_REPO, pr, title: 'the culprit', branch: 'c', base: 'main', headSha: null, mergeSha: sha, request: null, author: 'x', state: 'merged', createdAt: ago(200), mergedAt: ago(61), closedAt: ago(61), updatedAt: ago(61) }]);
+  for (const [runId, reason, conclusion, from, to] of [[1, 'pr-gate', 'success', 120, 90], [2, 'main-batch', 'failure', 60, 30]] as const) {
+    const gate = reason === 'pr-gate';
+    h.addCiRuns([
+      {
+        repo: FFU_REPO, runId, attempt: 1, workflow: 'ci.yml', name: null, event: 'push', reason, branch: gate ? 'c' : 'main', sha, pr: gate ? pr : null, request: null, status: 'completed', conclusion,
+        createdAt: ago(from), startedAt: ago(from), completedAt: ago(to), queueS: 0, runS: 60, runnerS: 60, greenKey: null, url: null, jobs: [],
+      },
+    ]);
+    // On two systems, so that the gate's own system's later failures are looked up too.
+    h.addRun({ source: gate ? 'pr-gate' : 'master-batch', key: `planted${runId}`, repo: FFU_REPO, ciRun: runId, attempt: 1, sha, mode: gate ? 'gate-Linux' : 'test-Windows', started: ago(from), finished: ago(to) }, [
+      { name, outcome: gate ? 'pass' : 'fail', ms: 1 },
+    ]);
+  }
+  h.noteMainVerdict(FFU_REPO, { tip: sha, verdict: 'named', pr });
+}
+
 // By plan, not by the clock: CI runs no timing tests (w1173), and a plan is the same on every machine.
 test('w10318: no scoreboard query reads a whole table, or a repository\'s every job or step', () =>
   withFixture(async (h) => {
+    breakWithCulprit(h);
     const plans = new Map<string, string[]>();
     const read: ReadRows = async (sql, ...args) => {
       plans.set(sql, h.all(`EXPLAIN QUERY PLAN ${sql}`, ...args).map((r) => String(r.detail)));
@@ -76,6 +99,7 @@ test('w10318: no scoreboard query reads a whole table, or a repository\'s every 
     };
     for (const { repo, comparePr } of BEFORE) await buildScoreboard(h, { repo, comparePr, nowMs: FIXTURE_NOW, spend, read });
     assert.ok([...plans.keys()].some((s) => s.includes('FROM results')), 'the culprit\'s gate was looked up');
+    assert.ok([...plans.keys()].some((s) => s.includes('FROM tests t JOIN failures')), 'and later failures on its system');
     for (const [sql, plan] of plans) {
       for (const step of plan) {
         assert.doesNotMatch(step, /^SCAN /, sql);

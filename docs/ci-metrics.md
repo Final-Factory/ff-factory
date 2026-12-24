@@ -50,6 +50,21 @@ green on every merge while the full batch stays red):
   red in one batch and another main batch within 14 days failed it and still went green (which takes a pass alone).
 - **A passed-alone test never fails its job**, so when nothing else accounts for the red batch the row shows what did: a
   machine kill, or the step that failed.
+- **Gate missed or clash** (w11155). A clash with a newer merge needs main not compiling (a compile error, or a build step
+  that failed, not timed out, with no failed test), or an established culprit whose own green gate ran the test (or was stale
+  and recorded no tests). An established culprit with a green gate is one too when a build step failed beside the tests. With
+  no culprit any other row reads `gate did not run the test`: a default, not a finding; the gate of the merge at the head of
+  the batch is not looked at. A culprit's gate that ran the test only on another OS than main is red on did not run it, unless
+  the test failed on the gate's OS too between the merge and the fix (then the code clashes, not the OS). The OS is the end of
+  the leg's `runs.mode` (`gate-linux-Linux`); a leg that names none changes nothing. Skipped tests do not count, nor do
+  failures labelled `fp`, except the automatic label of a pull request's gate that passed the test again only after the fix
+  merged (red because of main, no flake; with no known fix, after the last red batch began). It can be wrong both ways: a
+  clash behind a Linux-only gate reads as missed when main is red on Windows alone and no Linux run repeats it before the fix,
+  and another pull request that broke the test on the gate's OS meanwhile makes it a clash.
+- **"Not reproduced" does not make a test flaky that failed again alone** (w11155): neither the verdict nor the `fp` label the
+  labeller sets from it counts for a run whose own rerun failed (an `fp` a person or worker set does). The culprit job runs on
+  another runner, so a test that fails for what one job's machine lacks passes there. `limited_checks` (2026-12-24) needed a
+  `python3` that pull request gates put on PATH and main's `test` job did not.
 - **Two counts, side by side** (w10822): `breaks_per_merged_pr_pct` counts every red cause, as before;
   `merge_breaks_per_merged_pr_pct` leaves out flaky tests and infrastructure. The second is lower because of how it counts, not
   because main got better: compare each only with itself.
@@ -178,6 +193,32 @@ before, sorted the same way, are all true repeats):
 
 **Did quick mode let anything through?** None found. Of its 6 failures 4 were a test or a compile error in a crate it still builds, 2 the
 hang above. The one main break in the window blamed on a merge (ffu#3107, a clash with a newer merge) had a full gate last.
+
+### Where a repeat run's build time goes (w11143)
+
+Source: the job logs of the repeat runs created 2026-12-23T14:56Z to 12-24T21:17Z that finished their build. Build is cargo's own
+"Finished" time, median seconds (longest). "Cold" means 30 or more outside crates compiled, the sign of an empty or useless `target/`.
+Single-PR repeats only; the 28 grouped ones are left out.
+
+| Computer | Before ffu#3166 (12-24T15:10Z): runs | Build | Cold | After: runs | Build | Cold |
+|---|---|---|---|---|---|---|
+| FFBox (loth2400) | 52 | 396 (816) | 0 | 5 | 870 (941) | 5 |
+| LothLaptop | 29 | 353 (539) | 1 | 9 | 503 (549) | 1 |
+| BEAST | 18 | 764 (1201) | 1 | 5 | 934 (999) | 1 |
+| biscuit | 13 | 237 (364) | 0 | 0 | | |
+
+- **Warm runs are slow because main moves `ffu-sim`.** 109 of 114 warm single-PR repeats compiled it again, and nearly every crate
+  waits for it. Main had 138 versions of the three `ffu-sim*` crates in 358 merges (12-22T10:00Z to 12-24T22:10Z).
+- **FFBox was cold after ffu#3166.** That change altered the linker flags, and FFBox refused to save the rebuilt check-oracle cache at
+  17:03Z, so its gates kept restoring one that no longer matched. The likely cause (inferred: the refusals fit the identity check's
+  120 s limit) is that the check did not look at runs GitHub lists as `pending`. ffbox#117, merged 12-24T22:06Z, makes it look.
+- **Building fewer crates would not shorten the chain.** 94 of the 109 test `ffu-client`, the end of the chain. Repeats that built 3
+  crates took a median 334 s on FFBox and 308 s on LothLaptop, against 438 s and 448 s for 17 crates (few runs, different PRs). The
+  crates left out would still need a type check, or a clash like run 51416084454's gets through.
+- **Reusing main's own `ffu-sim` build would not move the median.** In 73 of the 133 warm repeats that compiled `ffu-sim` (grouped ones
+  included) the PR had not changed it. Main's commit is known for 54: no finished batch of main had built that version, and at most 19
+  had a batch that began 20 minutes or more before. FFBox's `ffcompilecache` cannot supply it today either: it lets only a `push` to main
+  write, and main's batch has been a `workflow_dispatch` since w8666.
 
 ## Collection, retention, and daily regression check
 
