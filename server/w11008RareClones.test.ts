@@ -5,9 +5,11 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { localWorkWhy, planCleanup, reposUnder, unpushedWorkWhy, type CleanupGuard } from '../server/cleanup.ts';
+import { hasRealCommits, localWorkWhy, planCleanup, reposUnder, unpushedWorkWhy, type CleanupGuard } from '../server/cleanup.ts';
 import { INSTALL_LEFTOVER_DEFAULTS, finishedBulkIn, planInstallLeftovers } from '../server/installLeftovers.ts';
 import { gitKeeps } from '../server/cleanupFolders.ts';
+import { planStaleOutput, STALE_OUTPUT_DEFAULTS } from '../server/staleOutput.ts';
+import { runOwnLeftovers } from '../server/ownLeftovers.ts';
 
 const REAL = 'Dev <1+dev@users.noreply.github.com>';
 const TEST = 'test <test@example.com>';
@@ -209,4 +211,143 @@ test('w11008: a finished worker\'s caches and test output go only without such a
   assert.deepEqual(take.map((x) => x.path), [free]);
   assert.match(keep.find((k) => k.path === held)?.why ?? '', /holds a git repo/);
   assert.match(keep.find((k) => k.path === path.join(s, 'out', 'only.git'))?.why ?? '', /1 commit on no remote/);
+});
+
+/** Remove the one object `sha` of the repository with git folder `g`, as a damaged disk does. */
+const lose = (g: string, sha: string) => fs.rmSync(path.join(g, 'objects', sha.slice(0, 2), sha.slice(2)), { force: true });
+
+test('w11008: a worktree\'s commit git cannot follow keeps the clone and hides no branch\'s work', async (t) => {
+  const s = session(t);
+  const main = pushed(s, path.join(s, 'main'), 'main');
+  const wt = path.join(s, 'wt');
+  git(main, REAL, 'worktree', 'add', '-q', '--detach', wt);
+  git(wt, REAL, 'commit', '-q', '--allow-empty', '-m', 'a');
+  const parent = git(wt, REAL, 'rev-parse', 'HEAD');
+  git(wt, REAL, 'commit', '-q', '--allow-empty', '-m', 'b');
+  lose(path.join(main, '.git'), parent);
+  assert.match((await unpushedWorkWhy(main)) ?? '', /^the commits of worktree wt could not be read$/);
+  git(main, REAL, 'checkout', '-q', '-b', 'side');
+  git(main, REAL, 'commit', '-q', '--allow-empty', '-m', 'side');
+  git(main, REAL, 'checkout', '-q', 'main');
+  assert.match((await unpushedWorkWhy(main)) ?? '', /1 commit of branch side on no remote/);
+});
+
+test('w11008: a worktree HEAD a crash left empty, one in a reftable repository and a real one beside a test\'s commits all keep', async (t) => {
+  const s = session(t);
+  const main = pushed(s, path.join(s, 'main'), 'main');
+  git(main, REAL, 'worktree', 'add', '-q', '--detach', path.join(s, 'wt'));
+  assert.equal(await unpushedWorkWhy(main), undefined);
+  for (const broken of ['', '\0'.repeat(41)]) {
+    fs.writeFileSync(path.join(main, '.git', 'worktrees', 'wt', 'HEAD'), broken);
+    for (const why of both) assert.match((await why(main)) ?? '', /the commit of its worktree wt could not be read/);
+  }
+
+  const table = path.join(s, 'table');
+  let reftable = true;
+  try {
+    git(s, REAL, 'clone', '-q', '--ref-format=reftable', path.join(s, 'main.git'), table);
+  } catch {
+    reftable = false; // git before 2.45
+  }
+  if (reftable) {
+    git(table, REAL, 'worktree', 'add', '-q', '--detach', path.join(s, 'twt'));
+    assert.equal(await unpushedWorkWhy(table), undefined);
+    git(path.join(s, 'twt'), REAL, 'commit', '-q', '--allow-empty', '-m', 'work');
+    fs.rmSync(path.join(s, 'twt'), { recursive: true });
+    for (const why of both) assert.match((await why(table)) ?? '', /1 commit of worktree twt on no remote/);
+  }
+
+  const fixture = repo(path.join(s, 'w2255-AbC123'), TEST);
+  git(fixture, TEST, 'worktree', 'add', '-q', '--detach', path.join(s, 'fwt'));
+  git(path.join(s, 'fwt'), REAL, 'commit', '-q', '--allow-empty', '-m', 'work');
+  fs.rmSync(path.join(fixture, '.git', 'worktrees', 'fwt', 'gitdir'));
+  fs.rmSync(path.join(s, 'fwt'), { recursive: true });
+  assert.match((await unpushedWorkWhy(fixture)) ?? '', /on no remote/);
+  assert.equal(await hasRealCommits(fixture), true);
+});
+
+test('w11008: a submodule\'s git folder is judged with its worktrees, its HEAD without a commit or not', async (t) => {
+  const s = session(t);
+  const outer = pushed(s, path.join(s, 'outer'), 'outer');
+  const sub = path.join(outer, '.git', 'modules', 'sub');
+  const src = repo(path.join(s, 'src'));
+  git(s, REAL, 'clone', '-q', '--bare', src, sub);
+  git(sub, REAL, 'fetch', '-q', src, '+refs/heads/*:refs/remotes/origin/*');
+  assert.equal(await unpushedWorkWhy(outer), undefined);
+  git(sub, REAL, 'worktree', 'add', '-q', '--detach', path.join(s, 'swt'));
+  git(path.join(s, 'swt'), REAL, 'commit', '-q', '--allow-empty', '-m', 'work');
+  fs.writeFileSync(path.join(sub, 'HEAD'), 'ref: refs/heads/unborn\n');
+  assert.match((await unpushedWorkWhy(outer)) ?? '', /submodule git folder \.git\/modules\/sub: 1 commit of worktree swt on no remote/);
+});
+
+test('w11008: a bare repository keeps for any ref, a damaged history and a lost HEAD', async (t) => {
+  const s = session(t);
+  const src = pushed(s, path.join(s, 'src'), 'src');
+  const bare = path.join(s, 'copy.git');
+  git(s, REAL, 'clone', '-q', '--bare', path.join(s, 'src.git'), bare);
+  git(src, REAL, 'commit', '-q', '--allow-empty', '-m', 'one');
+  const parent = git(src, REAL, 'rev-parse', 'HEAD');
+  git(src, REAL, 'commit', '-q', '--allow-empty', '-m', 'two');
+  git(src, REAL, 'push', '-q', bare, 'HEAD:refs/wip/x');
+  for (const why of both) assert.match((await why(bare)) ?? '', /2 commits of refs\/wip\/x on no remote/);
+  fs.renameSync(path.join(bare, 'HEAD'), path.join(bare, 'lost'));
+  assert.deepEqual((await reposUnder(s)).repos.filter((r) => r.repo === bare), [{ repo: bare, bare: true }]);
+  for (const why of both) assert.equal(await why(bare), 'its git state could not be read');
+  fs.renameSync(path.join(bare, 'lost'), path.join(bare, 'HEAD'));
+  lose(bare, parent);
+  for (const why of both) assert.equal(await why(bare), 'its git state could not be read');
+
+  const scratch = path.join(s, 'scratch.git');
+  git(s, REAL, 'clone', '-q', '--bare', path.join(s, 'src.git'), scratch);
+  git(scratch, REAL, 'update-ref', '-d', 'refs/heads/main');
+  fs.writeFileSync(path.join(scratch, 'packed-refs'), `${'1'.repeat(40)} refs/remotes/origin/main\n`);
+  assert.equal(await unpushedWorkWhy(scratch), undefined, 'only a remote ref is broken');
+  git(scratch, REAL, 'update-ref', 'refs/heads/main', git(src, REAL, 'rev-parse', 'HEAD~2'));
+  assert.equal(await unpushedWorkWhy(scratch), 'its git state could not be read', 'what the remote has is unknown');
+});
+
+test('w11008: a cache with a repository in it keeps the folder around the cache too', async (t) => {
+  const s = session(t);
+  const web = path.join(s, 'web');
+  repo(path.join(web, 'node_modules', 'proto'));
+  fs.writeFileSync(path.join(web, 'package.json'), '{}');
+  fs.mkdirSync(path.join(web, 'out'));
+  fs.writeFileSync(path.join(web, 'out', 'run.txt.tmp'), 'x');
+  const { take, keep } = await finishedBulkIn(s);
+  assert.deepEqual(take.map((x) => x.path), [path.join(web, 'out')]);
+  assert.deepEqual(keep.map((x) => x.path), [path.join(web, 'node_modules')]);
+});
+
+test('w11008: a stale output folder with a repository deep in it or without a working tree is listed, not taken', async (t) => {
+  const s = session(t);
+  const sb = path.join(s, 'sb1');
+  repo(path.join(sb, 'Builds', 'w123-x', 'a', 'b', 'proto'));
+  git(s, REAL, 'clone', '-q', '--bare', path.join(sb, 'Builds', 'w123-x', 'a', 'b', 'proto'), path.join(sb, 'Builds', 'w124-y', 'only.git'));
+  fs.mkdirSync(path.join(sb, 'Builds', 'w125-z'));
+  const now = Date.now() + 90 * 24 * 3_600_000;
+  const plan = await planStaleOutput({
+    places: [{ kind: 'sandbox', path: sb } as never],
+    nightlyRoots: [],
+    ctx: { at: new Date(now).toISOString(), open: [], closed: ['w123', 'w124', 'w125'] } as never,
+    settings: STALE_OUTPUT_DEFAULTS,
+    guard: { keep: [], inUse: [], home: os.homedir() } as unknown as CleanupGuard,
+    now,
+  });
+  assert.deepEqual(plan.items.map((x) => path.basename(x.path)), ['w125-z']);
+  assert.deepEqual(plan.listed.map((x) => path.basename(x.path)).sort(), ['w123-x', 'w124-y']);
+});
+
+test('w11008: the record of a lost worktree with work is not pruned', async (t) => {
+  const s = session(t);
+  const main = pushed(s, path.join(s, 'main'), 'main');
+  const add = (n: string) => git(main, REAL, 'worktree', 'add', '-q', '--detach', path.join(s, n));
+  const records = () => fs.readdirSync(path.join(main, '.git', 'worktrees'));
+  add('wt');
+  git(path.join(s, 'wt'), REAL, 'commit', '-q', '--allow-empty', '-m', 'work');
+  fs.rmSync(path.join(s, 'wt'), { recursive: true });
+  await runOwnLeftovers({ items: [], prune: [main] } as never, async () => undefined);
+  assert.deepEqual(records(), ['wt']);
+  git(main, REAL, 'push', '-q', 'origin', `${fs.readFileSync(path.join(main, '.git', 'worktrees', 'wt', 'HEAD'), 'utf8').trim()}:refs/heads/saved`);
+  await runOwnLeftovers({ items: [], prune: [main] } as never, async () => undefined);
+  assert.ok(!fs.existsSync(path.join(main, '.git', 'worktrees', 'wt')));
 });

@@ -307,7 +307,8 @@ test('w6630: localWorkWhy and unpushedWorkWhy name the work a submodule holds', 
   const deepWhy = (await localWorkWhy(deep))!;
   assert.match(deepWhy, /submodule git folders could not be read: \.git\/modules\/x\/1\/2\/3\/4\/5\/6\/7\/8 \(more than 8 folders down\)/);
   assert.match(deepWhy, /submodule git folder \.git\/modules\/unborn: its git state could not be read/);
-  assert.equal(await unpushedWorkWhy(deep), undefined);
+  // w11008: the folders nobody looked at count for both; the unborn repository holds nothing to lose.
+  assert.match((await unpushedWorkWhy(deep))!, /^submodule git folders could not be read: .*\(more than 8 folders down\)$/);
   assert.equal(await localWorkWhy(clean, 15_000, 4), 'its submodules more than 4 levels down were not checked');
   // w11008: a level nobody looked at is kept by both checks.
   assert.equal(await unpushedWorkWhy(clean, 15_000, 4), 'its submodules more than 4 levels down were not checked');

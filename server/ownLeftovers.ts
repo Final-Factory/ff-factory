@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { gitExecFile } from './safeGit.ts';
 import { guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
-import { hasLocalWork, neverDelete, norm, removeRenamed, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
+import { hasLocalWork, neverDelete, norm, removeRenamed, touchedSince, within, worktreeWork, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
 
 /**
  * FF Factory's own leftovers (w626, docs/self-recovery.md "FF Factory's own leftovers"): what its agents, scripts and
@@ -575,7 +575,11 @@ export async function runOwnLeftovers(plan: OwnLeftoverPlan & { prune?: string[]
     }
     if ((await removeRenamed(it, out)) && it.clone) prune.add(it.clone);
   }
-  for (const c of prune) await git(c, ['worktree', 'prune']).catch(() => undefined);
+  for (const c of prune) {
+    // The record of a lost worktree can be all that names its commits: git drops them some time after the prune (w11008).
+    if (await worktreeWork(c, (...a) => git(c, a), 15_000).catch(() => undefined)) continue;
+    await git(c, ['worktree', 'prune']).catch(() => undefined);
+  }
   return out;
 }
 

@@ -1329,6 +1329,13 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
   const unpublished = (f: string) => EVIDENCE.test(f) && !isPublished(published, f);
   let evidence = 0;
   const isRepo = isRepoAt;
+  const cacheRepos = new Map<string, Promise<string | undefined>>();
+  /** repoInCache, asked once for each cache. */
+  const inCache = (p: string) => {
+    const key = norm(p);
+    if (!cacheRepos.has(key)) cacheRepos.set(key, repoInCache(p, (d) => unpushedWorkWhy(d, 60_000)));
+    return cacheRepos.get(key)!;
+  };
   /** Why `dir` cannot go whole, or undefined: a repo, a Unity project or unpublished evidence in it, or too many entries. */
   const holds = async (dir: string): Promise<string | undefined> => {
     const stack = [dir];
@@ -1340,7 +1347,11 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
       for (const e of await children(d)) {
         if (++seen > BULK_SCAN_BUDGET) return 'too-big';
         const p = path.join(d, e.name);
-        if (cacheAt.has(norm(p)) || e.isSymbolicLink()) continue;
+        if (e.isSymbolicLink()) continue;
+        if (cacheAt.has(norm(p))) {
+          if (await inCache(p)) return 'repo'; // it would go with the folder around the cache (review of w11008)
+          continue;
+        }
         if (e.isFile() && unpublished(p)) return 'evidence';
         if (e.isDirectory() && !(await frameFolder(p))) stack.push(p);
       }
@@ -1379,7 +1390,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
         continue;
       }
       if ((await children(p)).filter((c) => LIBRARY_MARK.test(c.name)).length >= 2) {
-        const inside = await repoInCache(p, (d) => unpushedWorkWhy(d, 60_000));
+        const inside = await inCache(p);
         if (inside) {
           keep.push({ path: p, why: `a copy of a Unity project's Library caches kept: ${inside}` });
           continue;
@@ -1406,7 +1417,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
     if (around?.taken) continue;
     if (around && !(await gitIgnores(around.repo, c.path))) continue;
     if (repos.some((r) => within(r.repo, c.path))) continue;
-    const inside = await repoInCache(c.path, (d) => unpushedWorkWhy(d, 60_000));
+    const inside = await inCache(c.path);
     if (inside) {
       keep.push({ path: c.path, why: `${c.what} kept: ${inside}` });
       continue;
@@ -1877,6 +1888,7 @@ export async function planInstallLeftovers(o: {
       if (neverDelete(b, sessionRelaxed(session, relaxed(t)))) continue;
       if (await procMentioning(b)) continue;
       if (await touchedSince(b, now - s.buildUntouchedHours * HOUR)) continue;
+      if (await repoInCache(b, unpushedWork)) continue;
       items.set(b, { path: b, rule: 'session-old-build', why: `a player build beyond its session's newest ${s.keepBuilds}, untouched for ${s.buildUntouchedHours} h (rebuildable)`, base: t, inSession: session });
     }
   };

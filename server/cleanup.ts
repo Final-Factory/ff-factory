@@ -460,8 +460,10 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): 
     if (gitDir === common) {
       const stashes = await git('stash', 'list');
       if (stashes) work.push(n(stashes.split('\n').length, 'stash', 'stashes'));
-      const other = await otherRefWork(dir, git, timeoutMs);
-      if (other) work.push(other);
+      for (const look of [otherRefWork, worktreeWork]) {
+        const other = await look(dir, git, timeoutMs);
+        if (other) work.push(other);
+      }
     }
     work.push(...(await submoduleWorkWhy(dir, localWorkWhy, timeoutMs, depth, false)));
     return work.length ? work.join(', ') : undefined;
@@ -532,9 +534,14 @@ const TEST_COMMITS = 2000;
 const SNAPSHOT_DIR = /(?:^|[\\/])claude[^\\/]*[\\/]bash-edit-diff[\\/][^\\/]+$/i;
 const SNAPSHOT_WHO = /^bash-edit-diff <bash-edit-diff@localhost>$/;
 
-/** Whether a repository has commits and each one git knows (all refs, stashes and reflogs, author and committer) is by a test's identity, or by `by`. */
-async function byTestsOnly(git: (...a: string[]) => Promise<string>, by = TEST_WHO): Promise<boolean> {
-  const who = (await git('log', '--all', '--reflog', `--max-count=${TEST_COMMITS + 1}`, '--no-show-signature', '--format=%an <%ae>%n%cn <%ce>')).split(/\r?\n/).filter(Boolean);
+/**
+ * Whether a repository has commits and each one git knows (all refs, stashes and reflogs, author and committer) is by a test's
+ * identity, or by `by`. The commits of its worktrees are named: git's `--all` passes over a worktree whose `gitdir` is lost (w11008).
+ */
+async function byTestsOnly(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number, by = TEST_WHO): Promise<boolean> {
+  const trees = await worktreeHeads(await git('rev-parse', '--path-format=absolute', '--git-common-dir'), objectTypes(dir, timeoutMs));
+  if (trees.unread) return false;
+  const who = (await git('log', '--all', '--reflog', ...trees.heads.map((h) => h.sha), `--max-count=${TEST_COMMITS + 1}`, '--no-show-signature', '--format=%an <%ae>%n%cn <%ce>')).split(/\r?\n/).filter(Boolean);
   return who.length > 0 && who.length <= 2 * TEST_COMMITS && who.every((w) => by.test(w));
 }
 
@@ -547,7 +554,11 @@ export const hasRealCommits = (dir: string, timeoutMs = 15_000): Promise<boolean
     new Promise<string>((resolve, reject) =>
       gitExecFile(['--no-optional-locks', '-C', dir, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
     );
-  return git('log', '--all', '--reflog', '--max-count=1', '--format=%H').then(async (one) => !!one && !(await byTestsOnly(git)), gitWasStopped);
+  return git('rev-parse', '--path-format=absolute', '--git-common-dir').then(async (common) => {
+    const trees = await worktreeHeads(common, objectTypes(dir, timeoutMs));
+    if (!trees.unread && !trees.heads.length && !(await git('log', '--all', '--reflog', '--max-count=1', '--format=%H'))) return false;
+    return !(await byTestsOnly(dir, git, timeoutMs));
+  }).catch(gitWasStopped);
 };
 
 /**
@@ -557,8 +568,8 @@ export const hasRealCommits = (dir: string, timeoutMs = 15_000): Promise<boolean
  * One that isTestFixtureRepo knows by its config or its name needs no remote, but the same commits (w10991): a prototype with
  * `user.email = test@example.com` in its config held a worker's real commits, which nothing else had.
  */
-async function isTestsOwnClone(dir: string, git: (...a: string[]) => Promise<string>): Promise<boolean> {
-  if (SNAPSHOT_DIR.test(dir) && isBareRepo(dir)) return byTestsOnly(git, SNAPSHOT_WHO);
+async function isTestsOwnClone(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<boolean> {
+  if (SNAPSHOT_DIR.test(dir) && isBareRepo(dir)) return byTestsOnly(dir, git, timeoutMs, SNAPSHOT_WHO);
   const top = inSession(dir)?.[1];
   if (!top) return false;
   const lines = (s: string) => s.split(/\r?\n/).filter(Boolean);
@@ -567,7 +578,7 @@ async function isTestsOwnClone(dir: string, git: (...a: string[]) => Promise<str
     const urls = lines(await git('remote', '-v')).map((l) => l.slice(l.indexOf('\t') + 1).replace(/ \((?:fetch|push)\)(?: \[.*\])?$/, ''));
     if ((!urls.length && !bare) || !urls.every((u) => remoteInside(dir, u, top))) return false;
   }
-  return byTestsOnly(git);
+  return byTestsOnly(dir, git, timeoutMs);
 }
 
 /** Whether a repo's config or folder name is a test fixture's (above). Its commits say whether it is one: isTestsOwnClone. */
@@ -615,12 +626,19 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
       gitExecFile(['--no-optional-locks', '-C', dir, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
     );
   // w11008: a bare repository git cannot read may be the only copy of a worker's commits. A clone's own case is w3656's, above.
-  if (isBareRepo(dir) && !noObjects(dir) && !samePath(await git('rev-parse', '--path-format=absolute', '--git-dir').catch(() => ''), realAsFar(dir))) return 'its git state could not be read';
+  if (isBareRepo(dir) && !(await noObjects(dir))) {
+    // It has no HEAD of a work tree to fall back on: a history git cannot walk says nothing about what is in it.
+    // A broken remote ref alone (a rescue's scratch copy whose clone is gone) is no work: nothing of its own names a commit.
+    const own = await git('rev-list', '--count', '--exclude=refs/remotes/*', '--all')
+      .then((k) => (Number(k) ? git('rev-list', '--count', '--all') : k))
+      .then(() => git('rev-parse', '--path-format=absolute', '--git-dir'), () => '');
+    if (!own || !samePath(realAsFar(own), realAsFar(dir))) return 'its git state could not be read';
+  }
   // One git call says it of a known fixture, not the eight below: hundreds of them held up a pass on Windows (w9544).
-  const fixture = isTestFixtureRepo(dir) && (await isTestsOwnClone(dir, git).catch(() => false));
+  const fixture = isTestFixtureRepo(dir) && (await isTestsOwnClone(dir, git, timeoutMs).catch(() => false));
   const work = fixture ? [] : await ownUnpushedWork(dir, git, timeoutMs);
   // What a submodule or a clone inside it holds is judged by itself, below.
-  if (work.length && (await isTestsOwnClone(dir, git).catch(() => false))) work.length = 0;
+  if (work.length && (await isTestsOwnClone(dir, git, timeoutMs).catch(() => false))) work.length = 0;
   try {
     work.push(...(await submoduleWorkWhy(dir, unpushedWorkWhy, timeoutMs, depth, true)));
   } catch {
@@ -667,9 +685,10 @@ export async function ownUnpushedWork(dir: string, git: (...a: string[]) => Prom
     late(e); // else no HEAD, or not readable: nothing git can show
   }
   if (stashWhy) work.push(stashWhy);
-  if (ownRefs) {
+  // One by one: a worktree's commit git cannot follow must not hide a branch's work (review of w11008).
+  for (const look of ownRefs ? [otherRefWork, worktreeWork] : []) {
     try {
-      const other = await otherRefWork(dir, git, timeoutMs);
+      const other = await look(dir, git, timeoutMs);
       if (other) work.push(other);
     } catch (e) {
       late(e);
@@ -707,7 +726,7 @@ export async function clonesInside(dir: string, skip: string[] = [], entries = I
     if (d !== dir) {
       const bare = !has('.git');
       if (!bare && skip.some((s) => samePath(s, d))) continue;
-      if (!bare || ['HEAD', 'objects', 'refs'].every(has)) {
+      if (!bare || looksBare(has)) {
         repos.push({ repo: d, bare });
         continue;
       }
@@ -720,16 +739,24 @@ export async function clonesInside(dir: string, skip: string[] = [], entries = I
 
 const samePath = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
 
-/** Whether `repo` holds no object, so no commit: an empty `.git` file, or a repository a test on Windows left half deleted. */
-function noObjects(repo: string): boolean {
+/** Whether `repo` holds no object, so no commit: an empty `.git` file, or a repository a test on Windows left half deleted. Stops at the first object. */
+async function noObjects(repo: string): Promise<boolean> {
   try {
     const dotGit = isBareRepo(repo) ? repo : path.join(repo, '.git');
-    const st = fs.lstatSync(dotGit);
+    const st = await fs.promises.lstat(dotGit);
     if (st.isFile()) return st.size === 0;
     if (!st.isDirectory()) return false;
     const objects = path.join(dotGit, 'objects');
     if (!fs.existsSync(objects)) return true;
-    return !fs.readdirSync(objects, { withFileTypes: true, recursive: true }).some((e) => !e.isDirectory());
+    const todo = [objects];
+    while (todo.length) {
+      const d = todo.pop()!;
+      for await (const e of await fs.promises.opendir(d)) {
+        if (!e.isDirectory()) return false;
+        todo.push(path.join(d, e.name));
+      }
+    }
+    return true;
   } catch {
     return false;
   }
@@ -782,8 +809,8 @@ const SUBMODULE_DEPTH = 4;
  *   limit and a search that could not finish count as work for both.
  * Found without `git submodule`, which the fence refuses. A part that cannot be read counts as work for localWorkWhy and as
  * none for unpushedWorkWhy (`untracked`), as each counts its own clone; it never hides what the other parts found. For
- * localWorkWhy that takes in (w6691) a git folder whose HEAD git cannot count and a folder under `modules` that cannot be listed
- * or lies more than 8 folders down. Submodules more than SUBMODULE_DEPTH levels down count for both (w11008).
+ * localWorkWhy that takes in (w6691) a git folder whose HEAD git cannot count. A folder under `modules` that cannot be listed or lies
+ * more than 8 folders down, and submodules more than SUBMODULE_DEPTH levels down, count for both (w11008).
  */
 async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: number, depth: number) => Promise<string | undefined>, timeoutMs: number, depth: number, untracked: boolean): Promise<string[]> {
   const run = (loc: string[], ...a: string[]) =>
@@ -819,7 +846,7 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
   });
   /** Why a repository inside this one cannot be judged: git passes over a broken `.git` and answers for the clone around it. */
   const unreadInside = async (repo: string): Promise<string | undefined> => {
-    if (untracked && noObjects(repo)) return undefined;
+    if (untracked && (await noObjects(repo))) return undefined;
     const own = await run(['-C', repo], 'rev-parse', '--path-format=absolute', '--git-dir').then((o) => o.trim(), () => '');
     return !own || same(own, gitDir) ? 'its git state could not be read' : undefined;
   };
@@ -877,19 +904,24 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
     for (const w of wts) roots.add(path.join(common, 'worktrees', w, 'modules'));
   }
   for (const r of roots) findGitDirs(r, 0);
-  if (unread.length && !untracked) work.push(`submodule git folders could not be read: ${unread.join(', ')}`);
+  if (unread.length) work.push(`submodule git folders could not be read: ${unread.join(', ')}`);
   for (const gd of gitDirs) {
     const name = `submodule git folder ${path.relative(dir, gd).replace(/\\/g, '/')}`;
     await part(name, async () => {
       const n: string[] = [];
-      const trees = await worktreeHeads(gd, (shas) => gitWithInput(gd, ['--git-dir', gd, 'cat-file', '--batch-check=%(objectname) %(objecttype)'], shas, timeoutMs));
-      if (trees.unread) n.push(trees.unread);
-      const ahead = Number((await run(['--git-dir', gd], 'rev-list', '--count', 'HEAD', '--branches', ...trees.heads.map((h) => h.sha), '--not', '--remotes').catch((e) => {
-        // A git folder whose HEAD has no commit yet fails here; unpushedWorkWhy counts that as none, localWorkWhy as unknown.
-        if (untracked && !gitWasStopped(e)) return '0';
+      const count = async (...revs: string[]) => Number((await run(['--git-dir', gd], 'rev-list', '--count', ...revs, '--not', '--remotes')).trim());
+      const ahead = await count('HEAD', '--branches').catch((e) => {
+        // A git folder whose HEAD has no commit yet fails here; unpushedWorkWhy counts its branches, localWorkWhy calls it unknown.
+        if (untracked && !gitWasStopped(e)) return count('--branches').catch(() => 0);
         throw e;
-      })).trim());
+      });
       if (ahead > 0) n.push(`${ahead} ${ahead === 1 ? 'commit' : 'commits'} on no remote`);
+      const trees = await worktreeHeads(gd, objectTypes(dir, timeoutMs, gd));
+      if (trees.unread) n.push(trees.unread);
+      for (const t of trees.heads) {
+        const k = await count(t.sha).catch(() => undefined);
+        if (k !== 0) n.push(k === undefined ? `the commits of worktree ${t.name} could not be read` : `${k} commit${k === 1 ? '' : 's'} of worktree ${t.name} on no remote`);
+      }
       // `stash list` would look for the submodule's working tree (core.worktree), which a deinit'ed one lacks; log does not.
       const stash = (await run(['--git-dir', gd], 'for-each-ref', '--format=%(refname)', 'refs/stash')).trim();
       const stashes = stash ? (await run(['--git-dir', gd], 'log', '-g', '--format=%H', 'refs/stash')).trim().split('\n').length : 0;
@@ -969,7 +1001,7 @@ export const FAILED_LEFTOVER_TTL_MS = 24 * 3_600_000;
  * Returns undefined if `dir` does not look like a git repo/worktree.
  */
 export async function repoStamp(dir: string): Promise<string | undefined> {
-  const dotGit = path.join(dir, '.git');
+  const dotGit = isBareRepo(dir) ? dir : path.join(dir, '.git');
   const dotSt = await fs.promises.lstat(dotGit).catch(() => undefined);
   if (!dotSt) return undefined;
   let gitDir = dotGit;
@@ -1215,11 +1247,11 @@ async function remoteTipsNow(dir: string, git: (...a: string[]) => Promise<strin
  * w11008: the commits the detached HEADs of a repository's linked worktrees name (`worktrees/<name>/HEAD`). Often no ref has them,
  * and they are in this repository: they go with it, whether the worktree is still there, was moved or is gone. A HEAD on a branch
  * is counted as that branch. One whose commit the repository no longer has names nothing to save. `unread`: a HEAD that could not
- * be read. `types` answers `git cat-file --batch-check` for object names, one per line.
+ * be read, or that a crash left empty. `types` answers `git cat-file --batch-check` (objectTypes).
  */
 async function worktreeHeads(common: string, types: (shas: string) => Promise<string>): Promise<{ heads: { name: string; sha: string }[]; unread?: string }> {
   const none = (e: unknown) => ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '');
-  const found: { name: string; sha: string }[] = [];
+  const found: { name: string; ask: string; must: boolean }[] = [];
   let names: string[];
   try {
     names = await fs.promises.readdir(path.join(common, 'worktrees'));
@@ -1227,54 +1259,85 @@ async function worktreeHeads(common: string, types: (shas: string) => Promise<st
     return { heads: [], ...(none(e) ? {} : { unread: 'its worktrees could not be listed' }) };
   }
   for (const name of names) {
+    const unread = { heads: [], unread: `the commit of its worktree ${name} could not be read` };
     try {
-      const sha = (await fs.promises.readFile(path.join(common, 'worktrees', name, 'HEAD'), 'utf8')).trim();
-      if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) found.push({ name, sha });
+      const head = (await fs.promises.readFile(path.join(common, 'worktrees', name, 'HEAD'), 'utf8')).trim();
+      if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)) found.push({ name, ask: head, must: false });
+      else if (!/^ref: *\S/.test(head) || name.includes('\n')) return unread;
+      // A repository with reftables names no commit in the file: git is asked for it.
+      else if (head.endsWith('refs/heads/.invalid')) found.push({ name, ask: `worktrees/${name}/HEAD`, must: true });
     } catch (e) {
-      if (!none(e)) return { heads: [], unread: `the commit of its worktree ${name} could not be read` };
+      if (!none(e)) return unread;
     }
   }
   if (!found.length) return { heads: [] };
-  const listed = await types(`${found.map((f) => f.sha).join('\n')}\n`).catch(() => undefined);
-  if (listed === undefined) return { heads: [], unread: 'the commits of its worktrees could not be looked up' };
-  const have = new Set(listed.split('\n').filter((l) => l.trim().endsWith(' commit')).map((l) => l.split(' ')[0]));
-  return { heads: found.filter((f) => have.has(f.sha)) };
+  const listed = (await types(`${found.map((f) => f.ask).join('\n')}\n`).catch(() => '')).split('\n');
+  if (listed.length !== found.length) return { heads: [], unread: 'the commits of its worktrees could not be looked up' };
+  const heads: { name: string; sha: string }[] = [];
+  for (const [i, f] of found.entries()) {
+    const sha = /^([0-9a-f]{40,64}) commit$/.exec(listed[i]!.trim())?.[1];
+    if (sha) heads.push({ name: f.name, sha });
+    else if (f.must) return { heads: [], unread: `the commit of its worktree ${f.name} could not be read` };
+  }
+  return { heads };
+}
+
+/** For worktreeHeads: what git says each object name or revision is, a line each, in the repository at `dir` (or with git folder `gitDir`). */
+const objectTypes = (dir: string, timeoutMs: number, gitDir?: string) => (names: string): Promise<string> =>
+  gitWithInput(dir, [...(gitDir ? ['--git-dir', gitDir] : []), 'cat-file', '--batch-check=%(objectname) %(objecttype)'], names, timeoutMs);
+
+/**
+ * w11008: what the detached HEADs of a repository's worktrees hold that neither HEAD nor any remote does, in words, or undefined.
+ * A commit whose history git cannot walk counts as work.
+ */
+export async function worktreeWork(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<string | undefined> {
+  const trees = await worktreeHeads((await git('rev-parse', '--path-format=absolute', '--git-common-dir')).trim(), objectTypes(dir, timeoutMs));
+  if (trees.unread) return trees.unread;
+  if (!trees.heads.length) return undefined;
+  const head = (await git('rev-parse', '--verify', '--quiet', 'HEAD^{commit}').catch(() => '')).trim();
+  const pushed = ['--not', '--remotes', ...(head ? ['HEAD'] : [])];
+  let remotes: Awaited<ReturnType<typeof remoteTipsNow>> | undefined;
+  for (const { name, sha } of trees.heads) {
+    try {
+      if (!Number(await git('rev-list', '--count', sha, ...pushed))) continue;
+      remotes ??= await remoteTipsNow(dir, git, timeoutMs);
+      const k = Number(await gitWithInput(dir, ['rev-list', '--count', sha, ...pushed, '--stdin'], `${remotes.have.map((h) => `^${h}`).join('\n')}\n`, timeoutMs));
+      if (!k || (await tipVerified(dir, remotes.urls, undefined, sha, timeoutMs))) continue;
+      return `${k} commit${k === 1 ? '' : 's'} of worktree ${name} on no remote`;
+    } catch {
+      return `the commits of worktree ${name} could not be read`;
+    }
+  }
+  return undefined;
 }
 
 /**
  * w10337: what a clone's other branches and its tags hold that neither HEAD nor any remote does, in words ("2 commits of
  * branch side on no remote"), or undefined. Only HEAD was counted, so a clone whose HEAD was pushed went with the commits of
  * a branch its worker had switched away from. A branch whose pull request merged, or whose tip GitHub has, holds none
- * (tipVerified, as for HEAD). The detached HEADs of its worktrees count the same (w11008). Stops at the first ref that holds work: one is enough to keep the clone. Once a first count
+ * (tipVerified, as for HEAD). In a bare repository every other ref but its stash counts too (w11008). Stops at the first ref that holds work: one is enough to keep the clone. Once a first count
  * found such commits, a git error counts as work. For a clone with refs of its own, not a linked worktree.
  */
 async function otherRefWork(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<string | undefined> {
   const NL = '\n';
   const head = (await git('rev-parse', '--verify', '--quiet', 'HEAD^{commit}').catch(() => '')).trim();
   const notHead = head ? [`^${head}`] : [];
-  const trees = await worktreeHeads(await git('rev-parse', '--path-format=absolute', '--git-common-dir'), (shas) => gitWithInput(dir, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], shas, timeoutMs));
-  if (trees.unread) return trees.unread;
-  const detached = trees.heads.map((h) => h.sha);
-  if (!Number(await git('rev-list', '--count', '--branches', '--tags', ...detached, '--not', '--remotes', ...(head ? ['HEAD'] : [])))) return undefined;
+  const refsOf = isBareRepo(dir) ? ['--exclude=refs/stash', '--exclude=refs/remotes/*', '--all'] : ['--branches', '--tags'];
+  if (!Number(await git('rev-list', '--count', ...refsOf, '--not', '--remotes', ...(head ? ['HEAD'] : [])))) return undefined;
   try {
     const { urls, have } = await remoteTipsNow(dir, git, timeoutMs);
     const known = [...notHead, ...have.map((s) => `^${s}`)].join(NL) + NL;
-    const lacking = new Set((await gitWithInput(dir, ['rev-list', '--branches', '--tags', ...detached, '--not', '--remotes', '--stdin'], known, timeoutMs)).split(NL).filter(Boolean));
+    const lacking = new Set((await gitWithInput(dir, ['rev-list', ...refsOf, '--not', '--remotes', '--stdin'], known, timeoutMs)).split(NL).filter(Boolean));
     if (!lacking.size) return undefined;
-    const refs = (await git('for-each-ref', '--format=%(refname) %(objectname) %(*objectname)', 'refs/heads', 'refs/tags')).split(/\r?\n/).filter(Boolean);
+    const refs = (await git('for-each-ref', '--format=%(refname) %(objectname) %(*objectname)', ...(isBareRepo(dir) ? [] : ['refs/heads', 'refs/tags']))).split(/\r?\n/).filter(Boolean);
     for (const line of refs) {
       const [ref, own, peeled] = line.trim().split(' ') as [string, string, string?];
       const sha = peeled || own;
-      if (!lacking.has(sha)) continue;
+      if (ref === 'refs/stash' || !lacking.has(sha)) continue;
       const branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : undefined;
       if (await tipVerified(dir, urls, branch, sha, timeoutMs)) continue;
       const k = Number(await gitWithInput(dir, ['rev-list', '--count', sha, '--not', '--remotes', '--stdin'], known, timeoutMs));
-      return `${k} commit${k === 1 ? '' : 's'} of ${branch ? `branch ${branch}` : `tag ${ref.slice('refs/tags/'.length)}`} on no remote`;
-    }
-    for (const { name, sha } of trees.heads) {
-      if (!lacking.has(sha) || (await tipVerified(dir, urls, undefined, sha, timeoutMs))) continue;
-      const k = Number(await gitWithInput(dir, ['rev-list', '--count', sha, '--not', '--remotes', '--stdin'], known, timeoutMs));
-      return `${k} commit${k === 1 ? '' : 's'} of worktree ${name} on no remote`;
+      return `${k} commit${k === 1 ? '' : 's'} of ${branch ? `branch ${branch}` : ref.startsWith('refs/tags/') ? `tag ${ref.slice('refs/tags/'.length)}` : ref} on no remote`;
     }
     return undefined;
   } catch {
@@ -1510,8 +1573,11 @@ async function remoteContains(url: string, dir: string, sha: string, timeoutMs: 
   return slug ? (await githubContains(slug, sha, timeoutMs)) === true : false;
 }
 
+/** A bare repository by its entries. One that lost its `HEAD` still has its `config`; one a test on Windows left half deleted has neither. */
+const looksBare = (has: (name: string) => boolean): boolean => has('objects') && has('refs') && (has('HEAD') || has('config'));
+
 /** Whether `dir` is a repository without a working tree: what `git init --bare` and `git clone --bare` make. */
-export const isBareRepo = (dir: string): boolean => !fs.existsSync(path.join(dir, '.git')) && ['HEAD', 'objects', 'refs'].every((n) => fs.existsSync(path.join(dir, n)));
+export const isBareRepo = (dir: string): boolean => !fs.existsSync(path.join(dir, '.git')) && looksBare((n) => fs.existsSync(path.join(dir, n)));
 
 /** Whether `dir` is a clone, a worktree (its .git is a file) or a bare repository. */
 export const isRepoAt = (dir: string): boolean => fs.existsSync(path.join(dir, '.git')) || isBareRepo(dir);
@@ -1825,6 +1891,8 @@ export async function planCleanup(opts: {
   repoCache?: RepoVerdictCache;
   /** w9564: skip `.ffclean-*` folders that failed with ENOTEMPTY while unchanged. */
   failedLeftovers?: FailedLeftoverCache;
+  /** Told of a folder that stays because the search of it did not finish (w11008). */
+  log?: (line: string) => void;
   /**
    * w10337: judge a Unity project's lock by the running processes' command lines too, for its stale cache entries (never for
    * the last-resort rule that takes the caches whole). `on` acts on a stale lock, `warn` says so and leaves it as before.
@@ -1914,7 +1982,10 @@ export async function planCleanup(opts: {
       if (await touchedSince(p, cutoff)) continue;
       if (rule.repos !== 'any') {
         const { repos, unread } = await reposUnder(p);
-        if (unread) continue;
+        if (unread) {
+          opts.log?.(`clean-up: kept ${p}: not every folder in it could be searched for git repos (${unread})`);
+          continue;
+        }
         // A tool's download cache holds bare repositories (uv's git-v0/db): those are judged by what they hold.
         if (rule.repos !== 'pushed' && repos.some((r) => !r.bare)) continue;
         let dirty = false;
