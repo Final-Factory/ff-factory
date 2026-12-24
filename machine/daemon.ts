@@ -180,7 +180,7 @@ import { CLAIM_REFRESH_MS, UnityMemory } from './memClaims.ts';
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { CI_MEMORY, CiMemory } from './ciMemory.ts';
+import { CiMemory, liveCiMemory, writeCiMemory } from './ciMemory.ts';
 import { memOfPids } from './procMemory.ts';
 import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietState } from './benchQuiet.ts';
 import { quietSignal } from './quietSignal.ts';
@@ -246,6 +246,7 @@ import { FIRST_LOOK_MS as NO_CI_FIRST_MS, NoCiRunners, lookEveryMs as noCiLookEv
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { ffuSlotCountIn } from '../shared/ffuSlotCount.ts';
+import { ciMemoryMarks } from '../shared/ciMemorySetting.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
 import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
@@ -2023,7 +2024,7 @@ export class Daemon {
     // go; daemon.json benchQuiet "warn" switches back to the log only)
     // w10817, w10898: with no timed run, the builds that have no memory beside a CI job wait the same way (ciMemory.ts)
     const ciMemory = new CiMemory({
-      settings: machineReal ? CI_MEMORY[cfg.id.toLowerCase()] : undefined,
+      settings: () => (machineReal ? ciMemoryMarks(this.ciMemoryNow()) : undefined),
       ciJobs: () => this.runningCiJobs(),
       availGB: () => this.memSnapshot()?.availGB,
       now: () => Date.now(),
@@ -5472,7 +5473,7 @@ export class Daemon {
       // w9530: keep the latest local queue state so countedIn() and census() exclude active queue waiters.
       this.lastQueueStats = { ffuSlots, unity, bench };
       // w8417: its live agents a night runs under (machine/longRunHold.ts): the portal moves none of them between turns.
-      this.send({ type: 'stats', stats, ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), longRuns: this.longRunHolds(), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
+      this.send({ type: 'stats', stats, ciMemory: this.ciMemoryNow(), ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), longRuns: this.longRunHolds(), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
     } catch (e) {
       log('stats:', (e as Error).message);
     }
@@ -5513,6 +5514,25 @@ export class Daemon {
       log(`ffu slots: the retired slots' folders were not deleted: ${(e as Error).message} (w10899)`);
     } finally {
       this.droppingRetired = false;
+    }
+  }
+
+  private ciMemoryMarks?: string;
+  /** w10898: the memory marks for builds beside a CI job in force here (machine_settings ciMemoryGB), "8/12" or "off". */
+  private ciMemoryNow(): string {
+    return (this.ciMemoryMarks ??= liveCiMemory(this.cfg.root, this.cfg.id));
+  }
+  /** w10898: the portal's marks for this computer: in force from the next look, and kept for a restart. */
+  private keepCiMemory(sent: unknown): void {
+    if (ciMemoryMarks(sent) === undefined) return;
+    const was = this.ciMemoryNow();
+    this.ciMemoryMarks = sent as string;
+    if (was === sent) return;
+    log(`ci memory: this computer's marks are ${sent} now (were ${was}; machine_settings ciMemoryGB, w10898)`);
+    try {
+      if (this.cfg.root) writeCiMemory(this.cfg.root, sent as string);
+    } catch (e) {
+      log(`ci memory: could not keep the marks for a restart: ${(e as Error).message} (w10898)`);
     }
   }
 
@@ -9182,6 +9202,9 @@ export class Daemon {
       }
       case 'ffu_slot_count':
         this.keepFfuSlotCount(msg.count);
+        return;
+      case 'ci_memory':
+        this.keepCiMemory(msg.marks);
         return;
       case 'usage_config':
         this.usageMs = (msg.config.everyMinutes > 0 ? msg.config.everyMinutes : USAGE_DEFAULT_MINUTES) * 60_000;

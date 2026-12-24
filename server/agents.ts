@@ -94,10 +94,11 @@ import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts'
 import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
 import { ciRunnersText } from './ciRunners.ts';
 import { FFU_SLOT_SETTING, FFU_SLOTS_DEFAULT_MAX, FFU_SLOTS_MOST, ffuSlotCountArg, ffuSlotCountLine, ffuSlotCountOf } from '../shared/ffuSlotCount.ts';
+import { CI_MEMORY_SETTING, ciMemoryArg, ciMemoryLine, ciMemoryOf } from '../shared/ciMemorySetting.ts';
 import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
 import { lightCapOf } from './lightCap.ts';
 /** What machine_settings changes: the on/off work settings, and the agent limit, a number (w10894). */
-const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING] as const;
+const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING, CI_MEMORY_SETTING] as const;
 type MachineSettingKey = (typeof MACHINE_SETTINGS)[number];
 import { MAIN_CLONE_NO_AGENTS, agentCap, defaultAgentLimit, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
@@ -117,7 +118,7 @@ import { activityLine, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
 import { EVEN_MARGIN, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
-import { drainOf, newDrain, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
+import { drainOf, newDrain, drainHold, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
 import { PAUSED_STATE } from '../shared/availability.ts';
 import { movedAwayMode, movedAwayVerdict, type HeirFacts, type MovedAwayFacts } from './movedAwayEnforce.ts';
@@ -1189,12 +1190,17 @@ export class Agents {
     reap.unref?.();
     this.ticks.push(reap);
     // w640: a sandbox is not held for a worker whose check-in is far off; it is placed again when it resumes.
+    const held = (id: string) => {
+      if (!machines.isOnline(id)) return `${id} is offline`;
+      const drain = drainOf(store.machines.get(id));
+      return holdReason(id, this.placement(false)) ?? (drain && `${id} is ${drainHold(drain)}`);
+    };
     this.folderSaves = new FolderSaves({
       work: () => store.work.values(),
       sessions: () => store.sessions.values(),
       mode: () => this.cfg.folderSaves,
       now: () => Date.now(),
-      held: (id) => (machines.isOnline(id) ? holdReason(id, this.placement(false)) : `${id} is offline`),
+      held,
       person: (w) => personForWork(this.cfg, w),
       file: (r) => this.orchestrators.fileFolderSave(r),
       tell: (w, sid, text) => this.orchestrators.tellFolderWorker(w, sid, text),
@@ -1242,6 +1248,7 @@ export class Agents {
         return (m && poolSettingsOf(m)?.maxAgentsPerSandbox) || 2;
       },
       light: (id) => machines.offersLight(id),
+      held,
       makeLight: (id, why) => machines.createLightFolder(id, why),
       dropLight: (id, sb) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb)),
       lightSaving: () => this.folderSaves.standings(),
@@ -5786,11 +5793,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   machineSettings(arg: { machine: string; setting?: MachineSettingKey; value?: number | string; why?: string }, by: string): string {
     const mm = this.machines;
     const m = mm.require(placeId(arg.machine));
-    if (arg.setting === undefined && arg.value === undefined) return [this.agentLimitLine(m.id), this.ffuSlotCountLine(m.id), this.workSettingsLine(m.id)].join('\n');
-    if (!arg.setting || arg.value === undefined || arg.value === '') throw new Error(`machine_settings: a change takes setting and value (on, off or default; agentLimit: a whole number from 1 to 64 or default; ${FFU_SLOT_SETTING}: 1 to ${FFU_SLOTS_MOST} or default); with neither it reads them back`);
+    if (arg.setting === undefined && arg.value === undefined) return [this.agentLimitLine(m.id), this.ffuSlotCountLine(m.id), this.ciMemoryLine(m.id), this.workSettingsLine(m.id)].join('\n');
+    if (!arg.setting || arg.value === undefined || arg.value === '') throw new Error(`machine_settings: a change takes setting and value (on, off or default; agentLimit: a whole number from 1 to 64 or default; ${FFU_SLOT_SETTING}: 1 to ${FFU_SLOTS_MOST} or default; ${CI_MEMORY_SETTING}: such as 8/12, off or default); with neither it reads them back`);
     if (!arg.why?.trim()) throw new Error('machine_settings: a change needs why: the reason, and whose words asked for it if a person did');
     if (arg.setting === 'agentLimit') return this.setAgentLimit(m.id, arg.value, arg.why.trim(), by);
     if (arg.setting === FFU_SLOT_SETTING) return this.setFfuSlotCount(m.id, ffuSlotCountArg(arg.value), arg.why.trim(), by);
+    if (arg.setting === CI_MEMORY_SETTING) return this.setCiMemory(m.id, ciMemoryArg(arg.value), arg.why.trim(), by);
     const value = String(arg.value).trim().toLowerCase();
     if (value !== 'on' && value !== 'off' && value !== 'default') throw new Error(`machine_settings: ${arg.setting} takes on, off or default, not "${arg.value}"; a number goes with agentLimit or ${FFU_SLOT_SETTING} only`);
     const a = { setting: arg.setting, value, why: arg.why };
@@ -5830,6 +5838,25 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           ? 'The slots come back by themselves as builds ask for them.'
           : 'Nothing changes there.';
     return `${id}: ${FFU_SLOT_SETTING} is ${now} now (was ${was}). ${next}\n${this.ffuSlotCountLine(id)}`;
+  }
+
+  /** w10898: set or clear the memory marks for builds beside a CI job on machine `id` (machine_settings, setting ciMemoryGB); its daemon uses them from its next look. */
+  private setCiMemory(id: string, marks: string, why: string, by: string): string {
+    const mm = this.machines;
+    const was = ciMemoryOf(mm.require(id));
+    const at = (this.orchestrators?.now() ?? new Date()).toISOString();
+    mm.update(id, { ciMemory: marks === 'default' ? undefined : { marks, why, by, at } });
+    const now = ciMemoryOf(mm.require(id));
+    mm.ciMemoryChanged(id);
+    console.log(`[machines] ${id} ${CI_MEMORY_SETTING} ${marks === 'default' ? 'back to its default' : marks} by ${by}: ${why} (was ${was}, now ${now}; w10898)`);
+    return `${id}: ${CI_MEMORY_SETTING} is ${now} now (was ${was}). ${mm.isOnline(id) ? 'Its daemon uses it from its next look; the read-back shows it with its next stats.' : 'Its daemon is offline: it is applied when it links again.'}\n${this.ciMemoryLine(id)}`;
+  }
+
+  /** w10898: machine `id`'s memory marks read back live: the ones set, and the ones its daemon uses. */
+  ciMemoryLine(id: string): string {
+    const m = this.machines.require(placeId(id));
+    const online = this.machines.isOnline(m.id);
+    return ciMemoryLine({ id: m.id, online, ciMemory: m.ciMemory }, online ? this.machines.statsOf(m.id)?.ciMemory : undefined);
   }
 
   /** w10899: machine `id`'s ffu build slot count read back live: the count set, the count it really uses, and why they differ. */
@@ -11181,14 +11208,15 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ),
         tool(
           'system_status',
-          "Live load of portal and machines (CPU, RAM, disk, GPU/pressure), Capacity block, and Claude account plan usage/routing (claudeAccounts, useHostClaudeEnv, host-login warnings). Pass machine, from, to (ISO with zone) and/or limit for 10-min usage history (14d: CPU/RAM/disk IO/GPU/thermal/load/top procs/CI runners/agents/Unity/Windows terminals) instead.",
+          "Load of portal and machines, capacity, and Claude account plan usage/routing (claudeAccounts, useHostClaudeEnv, host-login warnings). Long: give part when one is enough (capacity to place work). Pass machine, from, to (ISO with zone) and/or limit for 10-min usage history (14d: CPU/RAM/disk IO/GPU/thermal/load/top procs/CI runners/agents/Unity/Windows terminals) instead.",
           {
             machine: z.string().max(41).optional(),
             from: z.string().max(40).optional(),
             to: z.string().max(40).optional(),
             limit: z.number().int().min(1).max(2000).optional(),
+            part: z.enum(['capacity', 'load', 'accounts']).optional(),
           },
-          wrap(async ({ machine, from, to, limit }) => {
+          wrap(async ({ machine, from, to, limit, part }) => {
             if (machine !== undefined || from !== undefined || to !== undefined) {
               return this.portalLogsFor({
                 source: 'usage_history',
@@ -11198,19 +11226,24 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
                 ...(limit !== undefined ? { limit } : {}),
               });
             }
-            const s = await systemStats(this.cfg);
+            // w10887: the whole is about 17,000 tokens; part prints one of its three.
+            const wants = (p: NonNullable<typeof part>) => part === undefined || part === p;
+            const s = wants('load') ? await systemStats(this.cfg) : undefined;
             return [
               `FF Factory ${formatVersion(appVersion())}`,
-              `${statsLine(s.hostname, s)} (this host)`,
-              ...(this.machineStatusLines?.() ?? []),
-              ...capacityLines(this.places(), this.lastPlaced, this.placement()),
-              crashHoldsLine(liveCrashHoldList(this.store.work.values())),
-              ...this.unsetHoldAsks(),
-              ...[this.timedRuns?.capacityLine()].filter((l): l is string => !!l),
-              ...(this.usageLines?.() ?? []),
-              ...hostHealthLines(this.hostHealth?.status, this.cfg.hostGuard),
-              ...(this.extraStatusLines?.() ?? []),
-              ...[this.standing.noMachineLine()].filter((l): l is string => !!l),
+              ...(s ? [`${statsLine(s.hostname, s)} (this host)`, ...(this.machineStatusLines?.() ?? [])] : []),
+              ...(wants('capacity')
+                ? [
+                    ...capacityLines(this.places(), this.lastPlaced, this.placement()),
+                    crashHoldsLine(liveCrashHoldList(this.store.work.values())),
+                    ...this.unsetHoldAsks(),
+                    ...[this.timedRuns?.capacityLine()].filter((l): l is string => !!l),
+                  ]
+                : []),
+              ...(wants('accounts') ? (this.usageLines?.() ?? []) : []),
+              ...(wants('load') ? [...hostHealthLines(this.hostHealth?.status, this.cfg.hostGuard), ...(this.extraStatusLines?.() ?? [])] : []),
+              ...(wants('capacity') ? [this.standing.noMachineLine()].filter((l): l is string => !!l) : []),
+              ...(part ? [`(only ${part}; without part: capacity, load and accounts together)`] : []),
             ].join('\n');
           }),
         ),
@@ -11455,21 +11488,23 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       `  repo ${m.repoPath || '?'}; ${m.info ? `${m.info.os}, node ${m.info.node}, claude ${m.info.claude ?? '?'}` : 'no daemon report yet'}; ${ghMachineLine(m.gh)}${githubFromVault(this.cfg, m.id) ? ' (runs for a person with a vault GitHub token use theirs instead: machines.githubFromVault)' : ''}; Steam: ${steamLabel(m.steam)}; screen: ${desktopLabel(m.desktop)}; ${pool ? 'workers in its sandboxes' : 'no workers (no sandbox_root)'}; up to ${agentCap(m)} agents in all, standing agents included; Claude account of its agents: ${MACHINE_ACCOUNT}`,
       // w8913 S4: the other projects' agents there, counts only (docs/multi-project.md §6).
       ...(this.othersLine(m.id) ? [this.othersLine(m.id)!] : []),
+      // w10887: the setup lines below are most of a machine's text and place no work: detail prints them, else their names.
+      ...(detail ? [] : this.setupNote(m)),
       // w6603: where it differs from the other machines of its OS (warn only).
-      ...(this.baselineLine(m) ? [`  baseline (w6603, warn only): off its ${platformNoun(m.platform)} baseline: ${this.baselineLine(m)}`] : []),
+      ...(detail && this.baselineLine(m) ? [`  baseline (w6603, warn only): off its ${platformNoun(m.platform)} baseline: ${this.baselineLine(m)}`] : []),
       // w7745: where it is off its OS's standard (docs/machine-config.md "The standard (w7745)"), warn only.
-      ...(this.standardText(m) ? [`  standard (w7745, warn only): off the ${platformNoun(m.platform)} standard: ${this.standardText(m)}`] : []),
+      ...(detail && this.standardText(m) ? [`  standard (w7745, warn only): off the ${platformNoun(m.platform)} standard: ${this.standardText(m)}`] : []),
       // w8275: the Windows-prompt firewall rules, its own line (a list, never drift; review of #2016).
-      ...(promptRulesLine(m.platform, m.info?.baseline?.flags) ? [`  ${promptRulesLine(m.platform, m.info?.baseline?.flags)}`] : []),
+      ...(detail && promptRulesLine(m.platform, m.info?.baseline?.flags) ? [`  ${promptRulesLine(m.platform, m.info?.baseline?.flags)}`] : []),
       // w9743: Windows Dev Drive Defender performance mode / exclusion status, always shown on Windows when reported.
-      ...(devDriveDefenderLine(m.platform, m.info?.baseline?.flags) ? [`  ${devDriveDefenderLine(m.platform, m.info?.baseline?.flags)}`] : []),
+      ...(detail && devDriveDefenderLine(m.platform, m.info?.baseline?.flags) ? [`  ${devDriveDefenderLine(m.platform, m.info?.baseline?.flags)}`] : []),
       ...(this.runnerHoldLine(m) ? [`  CI runners (w5916): ${this.runnerHoldLine(m)}`] : []),
       ...(detail ? [`  folders: ${describeDirs(m)}${m.protectedPaths?.length ? `; protected: ${m.protectedPaths.join(', ')}` : ''}`] : []),
       // The portal hosts its daemon follows (w5576): online machines only.
-      ...(this.machines.isOnline(m.id) ? [`  ${describePortalPin(this.machines.portalPinOf(m.id))}`] : []),
+      ...(detail && this.machines.isOnline(m.id) ? [`  ${describePortalPin(this.machines.portalPinOf(m.id))}`] : []),
       // w8946: child daemon hello capability flags (childDaemons / fullProfileChild) for online machines.
       ...(() => {
-        const caps = this.machines.childDaemonCapabilities?.(m.id);
+        const caps = detail ? this.machines.childDaemonCapabilities?.(m.id) : undefined;
         if (!caps) return [];
         const label = caps.childDaemons
           ? (caps.fullProfileChild ? 'childDaemons, fullProfileChild' : 'childDaemons (no fullProfileChild)')
@@ -11488,6 +11523,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       `  ${this.workSettingsLine(m.id)}`,
       // w10899: its ffu build slot count, set and in use.
       `  ${this.ffuSlotCountLine(m.id)}`,
+      // w10898: its memory marks for builds beside a CI job, set and in use.
+      `  ${this.ciMemoryLine(m.id)}`,
       // w9551: its CI runner counts by kind, and each runner's live state.
       `  ${this.ciRunnersLine(m.id).replace(/\n/g, '\n  ')}`,
       // w5895: its hold, read back live, and a hold its person asked for that nobody set yet.
@@ -11498,6 +11535,17 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ...(detail ? [`  last clean-up: ${m.lastCleanup ? describeCleanup(m.lastCleanup) : 'none reported yet'}`] : []),
       this.agentsPart(standing).replace(/^ {2}agents/, '  standing agents'),
     ].join('\n');
+  }
+
+  /** The setup warnings a machine has, by name only, for list_machines without detail (w10887); empty when it has none. */
+  private setupNote(m: Machine): string[] {
+    const pin = this.machines.isOnline(m.id) ? this.machines.portalPinOf(m.id) : undefined;
+    const off = [
+      this.baselineLine(m) ? `off its ${platformNoun(m.platform)} baseline` : undefined,
+      this.standardText(m) ? `off the ${platformNoun(m.platform)} standard` : undefined,
+      pin?.warnings?.length ? 'portal pin warnings' : undefined,
+    ].filter(Boolean);
+    return off.length ? [`  setup (warn only): ${off.join(', ')}; machine: "${m.id}" says how`] : [];
   }
 
   /** Where a machine differs from the other machines of its OS (w6603): tools, daemon feature keys and the portal's own settings. */
@@ -11532,9 +11580,19 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return [
       tool(
         'list_machines',
-        "List the machines (the user's Macs and Windows PCs) agents can run on: platform, online state, label, repo and its branch/uncommitted files, sandboxes, agent cap and standing agents; detail adds folders and the last clean-up. Workers run in their sandboxes only (list_sandboxes).",
-        { detail: z.boolean().optional().describe('Also each machine\'s folders (and protected paths) and its last clean-up (default: left out).') },
-        wrap(async ({ detail }) => [mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n') || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...this.ops.groupLines()].join('\n')),
+        "The machines agents run on: online state, sandboxes, slots, limits, holds, CI runners, standing agents. machine prints one whole; detail every one (long).",
+        {
+          machine: z.string().max(41).optional(),
+          detail: z.boolean().optional().describe('Also setup, folders, protected paths, last clean-up.'),
+        },
+        wrap(async ({ machine, detail }) => {
+          if (machine !== undefined) {
+            const one = mm.list().find((m) => m.id === placeId(machine));
+            if (!one) throw new Error(`no machine "${machine}"; there are: ${mm.list().map((m) => m.id).join(', ') || 'none'}`);
+            return this.describeMachine(one, true);
+          }
+          return [mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n') || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...this.ops.groupLines()].join('\n');
+        }),
       ),
       tool(
         'ffbox_activity',
@@ -11810,11 +11868,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         'machine_settings',
-        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. A fourth setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. With only machine it reads all of them back, the agent limit and the slot count each beside the number really used.`,
+        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. A fourth setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. ${CI_MEMORY_SETTING} (w10898), holds workers' builds back while a CI job runs there: "8/12" pauses them below 8 GB available and lets one go on when its share of the 4 GB between the marks fits; off never holds them. Default 8/12 on biscuit, off elsewhere; it takes effect at once. With only machine it reads all of them back, the agent limit, the slot count and the marks each beside what the computer really uses.`,
         {
           machine: z.string(),
           setting: z.enum(MACHINE_SETTINGS).optional().describe('Which setting to change; absent: read them back.'),
-          value: z.union([z.number(), z.string()]).optional().describe(`on or off sets a work setting (an off entry turns a default off); ${FFU_SLOT_SETTING} takes a number from 1 to ${FFU_SLOTS_MOST}, agentLimit one from 1 to 64; default puts the default back (agentLimit: max_sandboxes x max_agents_per_sandbox).`),
+          value: z.union([z.number(), z.string()]).optional().describe(`on or off sets a work setting (an off entry turns a default off); ${FFU_SLOT_SETTING} takes a number from 1 to ${FFU_SLOTS_MOST}, agentLimit one from 1 to 64, ${CI_MEMORY_SETTING} "<pause below>/<go on at>" in GB, or off; default puts the default back (agentLimit: max_sandboxes x max_agents_per_sandbox).`),
           why: z.string().optional().describe("Every change: why, with the person's words quoted when a person asked."),
         },
         wrap(async ({ machine, setting, value, why }) => this.machineSettings({ machine, setting, value, why }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`)),
@@ -12327,7 +12385,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           id: z.string().optional().describe('A request id, e.g. "w12".'),
           status: z.enum(['open', 'all', 'needs_human', 'new', 'question', 'queued', 'blocked', 'active', 'stalled', 'merged', 'done', 'rejected', 'cancelled']).optional().describe('Default open. needs_human: the intake requests nobody works until a reviewer approves or answers them. stalled: requests the ledger cleanup found nothing working on, for their person to close or reopen.'),
           mine: z.boolean().optional().describe("Only your person's requests (a personal orchestrator)."),
-          full_log: z.boolean().optional().describe(`With id: every log entry instead of the last ${LIST_WORK_LOG_TAIL}.`),
+          full_log: z.boolean().optional().describe(`With id: every log entry instead of the last ${LIST_WORK_LOG_TAIL} and every worker report whole.`),
           spend: z.boolean().optional().describe("With id: also the request's full cost block (models, sessions, where the money went); the cost-so-far line is always there."),
           source: z.enum(['people', 'intake', 'discord', 'ffbox', 'nightly']).optional().describe("people: filed by people's orchestrators; intake: from Discord, FFBox and the nightly e2e lab; discord, ffbox or nightly: one of them (nightly: the lab's regressions and each night's scheduled run)."),
           state: z
@@ -13135,7 +13193,7 @@ ${fp}`;
         w.attachments?.length ? attachmentsNote(w.attachments) : '',
         overlaps.length ? `Possible overlaps: ${overlaps.map(overlapLine).join('; ')}.` : 'No overlap with open or recent work.',
         w.humanAsked ? `Asked for by ${w.requestedBy.displayName} in their own turn.` : `Filed outside a turn of ${w.requestedBy.displayName}'s.`,
-        ...findingsLines(w),
+        ...findingsLines(w, '  ', !a.full_log),
         this.spend && a.spend ? `Spend: ${renderRequest(this.spend, w.id, (sid) => this.sessionLink(sid), this.retainDays())}` : '',
         ...logLines(w.log, !!a.full_log),
       ]
