@@ -537,6 +537,7 @@ test('w4589: a worker whose own background job is at work is not stopped as idle
   assert.deepEqual(agents.reapIdle(now), [lab.info.id]);
   await until('lab stopped', () => !lab.live);
   assert.match((lab.info as SessionInfo).releaseDue?.why ?? '', /stopped while idle: idle for 61 min/);
+  assert.equal((lab.info as SessionInfo).releaseDue?.workedAt, new Date(now - 61 * 60_000).toISOString(), 'its last work, not its stop (w10895)');
 });
 
 

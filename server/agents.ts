@@ -2107,9 +2107,10 @@ export class Agents {
     for (const s of [...this.sessions.sessions.values()]) {
       const why = this.reapWhy(s, now);
       if (!why || this.keepIdle(s)) continue;
+      const workedAt = s.info.lastActivityAt;
       this.store.append(s.info.id, { kind: 'system', text: `Stopped by FF Factory while idle: ${why}. Its history is kept: a message resumes it.` });
       // Its sandbox stays its until the release pass releases it, its worktree clean, and places it again (w656).
-      if (s.info.machineSandbox) s.info.releaseDue = { at: new Date(now).toISOString(), why: `stopped while idle: ${why}` };
+      if (s.info.machineSandbox) s.info.releaseDue = { at: new Date(now).toISOString(), why: `stopped while idle: ${why}`, workedAt };
       s.stop(true);
       out.push(s.info.id);
       console.log(`agents: stopped idle worker ${s.info.id} (${why})`);
@@ -9634,7 +9635,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   }
 
   private describeLightFolder(m: Machine, sb: MachineSandbox) {
-    return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}`, this.agentsPart(sb.sessionIds, true)].join('\n');
+    const kept = this.placeAgain.lightKept(m.id, sb);
+    return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}${kept ? `; not deleted: ${kept.why}` : ''}`, this.agentsPart(sb.sessionIds, true)].join('\n');
   }
 
   /**
