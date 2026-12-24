@@ -66,9 +66,11 @@ export function trulyWithin(dir: string, root: string): boolean {
 
 /** When the clone was last used: its git folder's own files and its first level. Reading a clone's state writes none of them. */
 export function lastUsed(dir: string): number {
-  const at = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false })?.mtimeMs ?? 0;
   const g = path.join(dir, '.git');
-  return Math.max(at(dir), ...['index', 'HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'config', path.join('logs', 'HEAD')].map((f) => at(path.join(g, f))), ...fs.readdirSync(dir).map((n) => at(path.join(dir, n))));
+  // A worktree's `.git` is a file: nothing is under it to look at, and the judge says so in its own words.
+  const inGit = !!fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory();
+  const at = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  return Math.max(at(dir), ...(inGit ? ['index', 'HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'config', path.join('logs', 'HEAD')] : []).map((f) => at(path.join(g, f))), ...fs.readdirSync(dir).map((n) => at(path.join(dir, n))));
 }
 
 /** A link in the git folder, or in its `info`, where this rule and closedCloneRescue.ts write: what it leads to is not theirs. */

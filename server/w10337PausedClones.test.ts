@@ -362,3 +362,12 @@ test('w10337: every lock a killed git left goes before the restore', async (t) =
   assert.equal(await restoreClones(w.session, async () => undefined, () => {}), 1);
   assert.ok(has(w.clone, 'a.txt') && !has(w.clone, CLONE_NOTE) && !has(w.clone, '.git', 'config.worktree.lock'));
 });
+
+test('w10337: a worktree in a stopped worker\'s folder is named as one, not as an error', async (t) => {
+  const w = world(t);
+  git(w.clone, 'worktree', 'add', '-q', path.join(w.session, 'wt'), '-b', 'x');
+  w.d.size = async (p) => (p.endsWith('.git') ? 1 : 3e9);
+  assert.deepEqual(await sweepPausedClones(w.d), []);
+  assert.ok(has(w.session, 'wt', 'a.txt') && w.log.some((l) => /[\\/]wt \(.*it is a worktree of another clone/.test(l)), w.log.join('\n'));
+  assert.ok(!w.log.some((l) => /ENOTDIR|could not be judged/.test(l)), w.log.join('\n'));
+});
