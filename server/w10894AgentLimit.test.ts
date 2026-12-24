@@ -51,7 +51,7 @@ function portal(dir: string, machines: Machine[], over: Partial<Config> = {}) {
   const inner = mm as unknown as { links: Map<string, unknown>; hellos: Map<string, unknown> };
   for (const m of machines) {
     inner.links.set(m.id, { ws: { send: () => {} } });
-    inner.hellos.set(m.id, { protocol: 6, lightFolders: true, lightCap: true });
+    inner.hellos.set(m.id, { protocol: 6, lightFolders: true });
   }
   const add = (id: string, place: Place, o: Partial<SessionInfo> = {}, live = true) => {
     const now = new Date().toISOString();

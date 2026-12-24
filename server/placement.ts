@@ -31,11 +31,11 @@ export interface Computer {
   agentIntegrityWhy?: string;
   /** Agent processes up in its sandboxes; an idle one holds its memory too. */
   live: number;
-  /** Of those, mid-turn (what its agent limit counts since w384; w9530 excludes active local queue waiters). */
+  /** Of those, mid-turn (what its agent limit counts, w384), those waiting in a local queue included (w10894). */
   midTurn: number;
   /** Its agent limit (server/machines.ts agentCap, w10894): every agent takes one slot. Also sets sizeClass and timedRank. */
   maxAgents: number;
-  /** w9530: mid-turn agents currently waiting in a local resource queue (ffu-slot, bench, Unity slot), excluded from midTurn. */
+  /** w9530: mid-turn agents currently waiting in a local resource queue (ffu-slot, bench, Unity slot), counted in midTurn. */
   queueWaiting?: number;
   sandboxes: number;
   maxSandboxes: number;

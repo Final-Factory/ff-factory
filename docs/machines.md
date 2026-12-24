@@ -469,12 +469,13 @@ daemon.json `"env"`.
   mid-turn only, and a message that finds them full waits in the portal's queue instead of being refused; the daemon's
   own start check counts the same way, and idle finished workers are stopped by the portal's reaper
   ([orchestrators.md](orchestrators.md#agent-limits-and-idle-workers), w384).
-- **RAM and queue waits in the agent limit** (w9530, w10894, `shared/agentBudget.ts`). Workers waiting idle in local resource
-  queues (`ffu-slot`, `bench`, Unity slots) held mid-turn slots. On a machine whose daemon advertises `lightCap` in its hello:
+- **RAM and queue waits in the agent limit** (w9530, w10894, `shared/agentBudget.ts`).
   - With `RAM_BUSY_PCT` (85%) of the RAM used, new agent-only starts pause at half the agent limit (`ramPauseAt`, never under
     2), and at `AGENT_RAM_CRITICAL_PCT` (95%) all of them stop.
-  - Active local queue waiters (`queueWaitingSessions`: `ffu-slot` waiters seen within 3 minutes and not holding a slot,
-    `bench` waiters not running, and `unity` slot waiters) are excluded from the mid-turn count on both portal and daemon.
+  - An agent waiting its turn in a local queue (`queueWaitingSessions`: `ffu-slot`, `bench`, a Unity slot) keeps its agent
+    slot, on portal and daemon; the capacity lines only name how many wait. From w9530 to w10894 its slot was lent out, and
+    a computer ran more than its limit once the wait ended (lothlaptop, 3 agents of 2, 2026-12-24 10:08Z).
+  - A resume waits for a slot as a new start does, one of a worker holding a bench ticket too; that one is first in line.
   - `loadOf` (w2054) divides active `midTurn` by the agent limit.
 - **Count census** (w5972, warn only). The two counts can disagree. On 2026-11-26 placement counted beast at "2 of 6"
   while its daemon counted six agent hosts it had adopted at start, some of them stale copies of moved requests. The
@@ -2002,9 +2003,9 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
   hold the lock"). On LothDesktop that day w3536's worker left a probe script holding the exclusive ticket for about an hour
   while placement.hold queued its messages. Now, from the bench state each daemon reports (`server/benchHolders.ts`):
   - A worker whose own work holds a granted ticket (not a harness ticket: an editor's, or a `timed run` leg's) is let
-    through every hold but a pause (`Agents.machineHold`: placement.hold, a build's or a person's play hold), past its
-    machine's agent cap (`SessionManager.fullFor`) and its pool's usage limit (`Agents.poolWait`): its messages, bench
-    warnings and wake reach it, so it can finish and let go. A pause still ends its processes and with them the ticket.
+    through every hold but a pause (`Agents.machineHold`: placement.hold, a build's or a person's play hold) and past its
+    pool's usage limit (`Agents.poolWait`): its messages, bench warnings and wake reach it, so it can finish and let go. At its
+    machine's agent limit they wait, first in line for the next free slot (`SessionManager.holdersFirst`, w10894). A pause still ends its processes and with them the ticket.
   - `BenchHolderWatch` (every 30 s) messages a holder whose worker has no turn and no background task running (or no
     process) for 2 minutes; still so 10 minutes after that, and idle for the last 2, its ticket is revoked: the portal
     sends `bench_revoke`, the daemon writes the ticket's `revoked` file (bench_queue.py's own revoke: the script is asked

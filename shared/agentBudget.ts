@@ -2,8 +2,8 @@ import type { MachineStats } from './types.ts';
 
 /**
  * What a computer's agent limit counts (w10894): every agent mid-turn there takes one slot, in a game sandbox, in a light
- * agent folder or standing. Not counted: a session that only waits its turn in a local queue (w9530: ffu-slot, bench, a
- * Unity slot). Unity editors, game sandboxes, FFU build slots, CI runners and the CPU, RAM and disk rules have limits of
+ * agent folder or standing. One that waits its turn in a local queue (ffu-slot, bench, a Unity slot) keeps its slot: w9530
+ * lent it out, and once the wait ended the computer ran more than its limit (lothlaptop, 3 of 2, 2026-12-24). Unity editors, game sandboxes, FFU build slots, CI runners and the CPU, RAM and disk rules have limits of
  * their own, so an editor-heavy load is held by those, not by a second agent limit.
  *
  * Shared between the portal (server/machines.ts, server/agents.ts, server/placement.ts) and the daemon (machine/daemon.ts).
@@ -36,7 +36,7 @@ export const limitOfWelcome = (w: { agentLimit?: number; maxSessions: number }, 
  * - `bench` queue waiters (not holding a running bench ticket),
  * - `unity` slot waiters.
  *
- * Excluded from the active mid-turn agent cap so waiting workers do not starve other work.
+ * Shown beside the count ("6 mid-turn, 3 waiting in queue"); they count against the agent limit like any other (w10894).
  */
 export function queueWaitingSessions(
   stats: Pick<MachineStats, 'ffuSlots' | 'bench' | 'unity'> | undefined,

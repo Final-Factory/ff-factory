@@ -2023,7 +2023,7 @@ export class SessionManager {
    * gate's resume, or any later message, unparks it). Set by Agents.
    */
   poolWait?: (s: SessionHandle) => string | undefined;
-  /** w3715: whether this worker's own work holds a bench ticket now (Agents.benchHeld): it waits for no free running slot. */
+  /** w3715: whether this worker's own work holds a bench ticket now (Agents.benchHeld): a drain takes its messages first. */
   benchHolder?: (s: SessionHandle) => boolean;
   /**
    * Why a message to this orchestrator must wait for its automatic compaction (w1749: one runs, or a retry is owed), or
@@ -2174,8 +2174,6 @@ export class SessionManager {
   /** Why a message to this session must wait for a free running slot, or undefined (it may go now). */
   private fullFor(s: SessionHandle): string | undefined {
     if (s.info.kind === 'orchestrator' || s.info.kind === 'ops' || isMidTurn(s.info)) return undefined;
-    // w3715: a bench holder finishes and lets its ticket go rather than wait for a slot behind workers its ticket holds back
-    if (this.benchHolder?.(s)) return undefined;
     return s.info.machineId ? this.placeFull?.(s) : undefined;
   }
 
@@ -2458,6 +2456,20 @@ export class SessionManager {
     return p.sent;
   }
 
+  /**
+   * The queue in the order a drain takes it: a bench ticket's holder first (w3715: it finishes and lets its ticket go, not
+   * behind workers its ticket holds back). It waits for a free slot like any other: no start goes over a limit (w10894).
+   */
+  private holdersFirst() {
+    const holds = new Map<string, boolean>();
+    for (const q of this.queue) {
+      if (holds.has(q.id)) continue;
+      const s = this.sessions.get(q.id);
+      holds.set(q.id, !!s && !!this.benchHolder?.(s));
+    }
+    return [...this.queue.filter((q) => holds.get(q.id)), ...this.queue.filter((q) => !holds.get(q.id))];
+  }
+
   /** One round over the queue; it yields where a stretch ends (drainRun), and counts what went in drainPass.sent. */
   private *drainOnce(now: number): Generator<void, void> {
     // w3843: what changes placement (a send, a drop, a fresh start) runs without the drain's memo of places and claims.
@@ -2488,7 +2500,7 @@ export class SessionManager {
     // it, and the next message for an online machine built claims and places again (lothdesktop's 5.0 s block at 15:44Z on
     // 2026-11-27, its daemon away). The same deliver runs: the same holds, lastError and give-ups.
     const offline = new Set<string>();
-    for (const q of [...this.queue]) {
+    for (const q of this.holdersFirst()) {
       if (held.has(q.id)) continue;
       const t = performance.now();
       if (emptied) since = 0;

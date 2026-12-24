@@ -5,9 +5,10 @@
 // left a background probe holding the exclusive lock for over an hour while placement.hold queued its messages and wake.
 //
 // Three parts, all from the bench state each daemon reports with its stats (machine/benchState.ts, BenchState.running):
-// - `workerTickets` names the tickets a worker's own work holds; Agents.machineHold, SessionManager.fullFor and
-//   Agents.poolWait let that worker's messages and wakes through (a pause still holds it: the pause ends its processes,
-//   machine/pauseStop.ts, and with them the ticket).
+// - `workerTickets` names the tickets a worker's own work holds; Agents.machineHold and Agents.poolWait let that worker's
+//   messages and wakes through. At the computer's agent limit they wait like any other's, first in line for the next free
+//   slot (SessionManager.holdersFirst, w10894). A pause still holds it: the pause ends its processes (machine/pauseStop.ts),
+//   and with them the ticket.
 // - BenchHolderWatch nudges a holder that has no turn and no background task running (its ticket is held by work nothing
 //   controls: a nohup'd or detached script, a leg left behind), and revokes the ticket if it stays so after the nudge
 //   (the daemon's bench_revoke, machine/benchRevoke.ts: bench_queue.py's own revoke, then the helper's tree after a grace).

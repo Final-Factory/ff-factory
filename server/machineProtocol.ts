@@ -649,8 +649,6 @@ export type FromDaemon =
       lightFolders?: boolean;
       /** w9596: it supports renaming a game sandbox in place (`sandbox` op `rename`). An older portal ignores it. */
       renameSandbox?: boolean;
-      /** w9530: it excludes active local queue waiters (ffu-slot, bench, Unity slot) from its mid-turn count. */
-      lightCap?: boolean;
       /** w10659: its light folder delete takes `retire`. An older daemon would ignore the word and check less, so the portal retires folders only where it is set. */
       lightRetire?: boolean;
       /** w8913 S3: it starts and supervises child daemons for the projects this machine is assigned to (`project_assign`). An older portal ignores it. */
