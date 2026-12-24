@@ -14,6 +14,7 @@ function work(m: WriterAsk): unknown {
   if (m.op === 'prune') return h.prune(m.keepDays);
   if (m.op === 'dedupeCiFiles') return h.dedupeCiFiles();
   if (m.op === 'addCiRuns') return h.addCiRuns(m.runs);
+  if (m.op === 'relabelRechecks') return h.relabelRechecks(m.repo, m.after, m.limit);
   if (m.op === 'addCiPrs') return h.addCiPrs(m.prs);
   if (m.op === 'noteCompileError') return h.noteCompileError(m.repo, m.runId, m.attempt, m.error);
   if (m.op === 'noteMachineKill') return h.noteMachineKill(m.repo, m.runId, m.attempt, m.reason);

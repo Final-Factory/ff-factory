@@ -23,6 +23,8 @@ import {
   type CiRunRecord,
   type CiStepCategory,
   type CiStepRecord,
+  type RecheckRelabel,
+  type RunCursor,
   type TestHistory,
 } from './testHistory.ts';
 
@@ -49,6 +51,8 @@ const SWEEP_SLICE_MS = 6 * 3_600_000;
 const SWEEP_RECENT_SLICES = 8;
 const SWEEP_RECENT_PER_LOOK = 2;
 const SWEEP_OLD_PER_LOOK = 1;
+/** w10868: rows per write of the one-time relabel. */
+const RELABEL_BATCH = 50;
 const BACKFILL_MAX_DAYS = 90;
 const BACKFILL_DEFAULT_DAYS = 30;
 const PR_BACKFILL_PAGES_PER_LOOK = 2;
@@ -578,6 +582,7 @@ export class CiMetricsCollector {
         this.backfillTimer = setTimeout(() => void this.look(), BACKFILL_FAST_EVERY_MS);
         this.backfillTimer.unref?.();
       }
+      if (s.ffuRepo) await this.relabelRechecksOnce(s.ffuRepo);
       this.lastError = '';
       return totals;
     } catch (e) {
@@ -588,6 +593,29 @@ export class CiMetricsCollector {
     } finally {
       this.busy = false;
     }
+  }
+
+  /** w10868, once per database: the rechecks stored under the rule from before w10400, relabelled a small batch at a time so other writes go in between. */
+  private async relabelRechecksOnce(repo: string) {
+    const h = this.d.history;
+    const done = `ci_rechecks_relabelled:${repo}`;
+    if (h.meta(done)) return;
+    const perDay: Record<string, number> = {};
+    const undecided: string[] = [];
+    let after: RunCursor | null = { runId: 0, attempt: 0 };
+    while (after && !this.closed) {
+      const r: RecheckRelabel = await h.relabelRechecksApart(repo, after, RELABEL_BATCH);
+      for (const [day, n] of Object.entries(r.changed)) perDay[day] = (perDay[day] ?? 0) + n;
+      undecided.push(...r.undecided.map((u) => `${u.runId}#${u.attempt} (${u.why})`));
+      after = r.next;
+    }
+    if (after) return;
+    await h.idle();
+    h.setMeta(done, new Date((this.d.now ?? Date.now)()).toISOString());
+    const days = Object.entries(perDay).sort(([a], [b]) => a.localeCompare(b));
+    const total = days.reduce((n, [, k]) => n + k, 0);
+    this.d.log?.(`ci metrics: relabelled ${total} recheck runs of ${repo} as pr-gate (w10868)${total ? `: ${days.map(([d, n]) => `${d} ${n}`).join(', ')}` : ''}`);
+    if (undecided.length) this.d.log?.(`ci metrics: ${undecided.length} recheck runs of ${repo} left as they are (w10868): ${undecided.join(', ')}`);
   }
 
   private async collectRepo(

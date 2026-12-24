@@ -94,8 +94,10 @@ Open **Dispatcher -> CI** (`web/src/components/CiMetrics.tsx`) for the compact s
 
 **What the fields mean.** `ci_runs.reason = 'recheck'`: this change (the same `green_key`) had already passed on this pull
 request. It does not say the gate took its quick mode. Until w10400 it also held every run whose head commit was
-"Merge branch 'main'", so `recheck` falls and `pr-gate` rises on the day w10400 deployed; stored rows keep their old label, so
-compare across that day by `green_key`, as below. `ci_jobs.cache_hit` is not null when the earlier green's mark was found.
+"Merge branch 'main'". w10868 relabelled those rows `pr-gate` once, by the present rule, from the stored jobs, steps and keys
+(`relabelRechecks`), so `reason` compares across that day; figures by reason read before it differ. Each changed row's old reason
+is in `ci_reason_changes` (`repo, run_id, attempt, old_reason, new_reason, why, at`); the rows left undecided are in the portal's
+log. No value in `ci_metric_history` moved: every daily metric counts `pr-gate` and `recheck` together. `ci_jobs.cache_hit` is not null when the earlier green's mark was found.
 Rows from before w10400 hold 0 for that, because actions/cache answers `cache-hit: false` for a restore by key prefix, the only
 kind ffu does: the scoreboard's 0 % was wrong. A mark the API recovered shows only in runs with the `mark=` step (ffu's w10400
 pull request), so in older ones it counts as a miss.
@@ -138,5 +140,5 @@ no build, 14 need 1 to 3 crates, 21 need 4 to 11, 20 need 12 to 20 and 6 need al
 ## Collection, retention, and daily regression check
 
 - **Collector (`server/ciMetricsCollect.ts`):** runs every 5 min with conditional ETag requests (`ghGet`), backs off below `GH_LOW_REMAINING` (500), reads the newest 100 completed runs of the trunk apart from the newest 100 of the repository (a main batch of two hours is past the latter before it completes), uses day-sliced backfill (`created=YYYY-MM-DD`) to avoid GitHub's 1,000-result pagination cap, reads slices of six hours of the past again on every look for the runs those pages never show (w10272: a run that completed, or was run again, after 100 newer ones; the last two days about every 20 min, the rest of the backfill window about every 10 h, with the earlier attempts of a run that was run again), and writes off-loop through `server/testHistoryWriter.ts`.
-- **Bounded storage (`TestHistory.prune`):** `ci_steps` 60 days, `ci_jobs` 180 days, `ci_runs` / `ci_prs` / `ci_markers` / `ci_metric_history` 365 days.
+- **Bounded storage (`TestHistory.prune`):** `ci_steps` 60 days, `ci_jobs` 180 days, `ci_runs` / `ci_reason_changes` / `ci_prs` / `ci_markers` / `ci_metric_history` 365 days.
 - **Daily check (`server/ciMetricsDaily.ts`):** runs once a day (default 09:00 UTC), snapshots active metrics into `ci_metric_history`, and compares the last 24 h against the previous 7 days. Silent on normal days; files at most 1 de-duplicated fix request per repo per day (capped at 2/day total) with measured evidence when a metric clearly worsens or a single break cause exceeds threshold. Never auto-changes gates, runners, or tests.
