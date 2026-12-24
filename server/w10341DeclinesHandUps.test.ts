@@ -282,7 +282,7 @@ test("w10341: the hand-up card's File carries them too, and a report-only hand-u
     store.putWork(w);
   };
   card();
-  o.fileHandUps(id, LOTH);
+  await o.fileHandUps(id, LOTH);
   const c = child('Fix the circuit wire bugs');
   assert.deepEqual([c.repo, c.needs, c.attachments?.map((x) => x.id)], ['Final-Factory/ffu', 'agent', [a.id]]);
 
@@ -290,7 +290,7 @@ test("w10341: the hand-up card's File carries them too, and a report-only hand-u
   w.handedUp = { worker: 'wk1', at: new Date().toISOString(), count: 2, items: [], line: "I couldn't file the two requests myself.", to: ['lothsahn'], filed: [] };
   store.putWork(w);
   card();
-  o.fileHandUps(id, LOTH);
+  await o.fileHandUps(id, LOTH);
   const p = [...store.work.values()].find((x) => x.title.startsWith(`Follow-ups of ${id}`))!;
   assert.deepEqual([p.repo, p.needs], ['Final-Factory/ffu', 'agent']);
 });

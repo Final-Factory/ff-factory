@@ -2821,7 +2821,7 @@ route('POST', '/api/work/(w[0-9]+)/priority', async (req, [id]) => {
 // every request_work limit included) or drops them. Nothing files a hand-up by itself.
 route('POST', '/api/work/(w[0-9]+)/handups/file', async (req, [id]) => {
   try {
-    return { id, ...agents.orchestrators.fileHandUps(id, requesterOf(req)) };
+    return { id, ...(await agents.orchestrators.fileHandUps(id, requesterOf(req))) };
   } catch (e) {
     throw new HttpError(400, (e as Error).message);
   }
