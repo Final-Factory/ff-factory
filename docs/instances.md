@@ -66,6 +66,13 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
    the winpid retry ff-factory #1508 added (w6542) in place of the one-shot raise that could raise a bash.exe instead of the
    portal. It never changes the script; a later stage rewrites it.
 
+**Priority (w10847, Windows):** each pass first raises its own process to Normal CPU, I/O priority 2 and memory priority 5, and
+the git and npm it starts inherit that; `update-all.log` has one line per pass with the values before and after
+(`updater priority (w10847): pid N from class 0x4000, I/O 1, memory 2 to class 0x20, I/O 2, memory 5`), or why the raise failed,
+which never stops the pass. A task registered without a priority starts at BelowNormal, 1 and 2, and at those values, on BEAST
+under CI load, a test wrote 0-13 small files a second against 342-1079 at Normal (2026-12-24). `register-updater.ps1` registers
+with `-Priority 4` (Normal in all three); a task registered before that needs no change, since the pass raises itself.
+
 State and log: `update-all.json` and `update-all.log` beside the list; a lock file there keeps two passes from overlapping.
 
 ## A roll that dies in the middle (w7265)

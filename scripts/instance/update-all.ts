@@ -42,6 +42,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { raiseOwnPriority } from './priority.ts';
 
 export interface Instance {
   /** A short name (used in the log and the state). */
@@ -1399,6 +1400,9 @@ async function main() {
   }
   const d = realDeps(l, logFile, stateFile);
   try {
+    // Before any git or npm, which inherit it (w10847). The pass that runs again from the moved checkout comes through here
+    // too: the one that started it may be an older updater that raised nothing.
+    raiseOwnPriority(d.log);
     const state = readState(stateFile);
     const selfDir = l.self ?? path.resolve(import.meta.dirname, '..', '..');
     const immediate = args.includes('--immediate');
