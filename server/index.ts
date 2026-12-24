@@ -1479,7 +1479,7 @@ const waiting = new WaitingRead(() => {
     delegations: [...store.delegations.values()],
     work: all.filter(isOpen),
     allWork: all,
-    live: agents.workLive(),
+    live: agents.workLiveForWaits(),
     reviewers: agents.orchestrators.reviewers().map((r) => r.userId.toLowerCase()),
   };
 });
