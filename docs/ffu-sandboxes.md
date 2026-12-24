@@ -292,6 +292,12 @@ and no new slot can be made (the cap, or under 40 GB free, `FFU_NEW_SLOT_MIN_FRE
 - a stopped holder (including a resumable one on a check-in), or one whose requests all wait, after
   `FFU_SLOT_CONTENDED_WAIT_MS` (10 min).
 
+**A timed run counts as use** (w10898). Running a finished build writes nothing in the slot, so on 2026-12-24 biscuit's slot3
+was freed as "unused for 44 min" in the three minutes between two timed pairs its worker ran from that slot's builds. A slot
+whose holder has an exclusive bench ticket, running or in line, is in use like one a process names. And the daemon's slot
+report (every 2 min) notes in `ffu-sandboxes/runs.json` when it last saw a held slot in use, so these limits count from the
+end of the last run, not from the last build. A gone holder's slot is not noted: a process it left would keep it for good.
+
 A take with room makes a new slot instead (review of w8597: a take freed an idle holder's slot with room for a new one).
 The second review of w8597 added four rules:
 - **No more than the line needs:** a sweep frees on these limits only as many slots as the workers asking can take.

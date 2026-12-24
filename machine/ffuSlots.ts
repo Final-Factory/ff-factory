@@ -49,6 +49,9 @@ import type { CleanupFacts } from '../server/cleanupFolders.ts';
 import { MEDIUM_AGENT_VAR } from './mediumFolders.ts';
 import { cmdlinePartialView } from './procView.ts';
 import { readQuietFile } from './benchQuiet.ts';
+import { benchLockDir } from './benchLock.ts';
+import { queueTickets } from './benchQueue.ts';
+import { pidAlive } from './pids.ts';
 import { WORK_OPEN, priorityRank, type FfuSlotsReport, type FfuSlotView } from '../shared/types.ts';
 import { FFU_MOVE_AFTER_MS } from '../shared/ffuSlots.ts';
 import { FFU_PLACED_GRACE_MS } from '../shared/capacity.ts';
@@ -313,6 +316,8 @@ export interface FfuSlotDeps {
   procs?: () => string[] | undefined;
   /** w10898: whether the daemon holds this session's build paused (quiet.json): a paused cargo may name no slot. Throws when it cannot be read; absent (tests): none. */
   pausedBuild?: (session: string) => boolean;
+  /** w10898: what this session's running or queued exclusive bench ticket times here, or undefined when it has none. Absent (tests): none. */
+  timedTicket?: (session: string) => string | undefined;
   /**
    * w8597 (review: w8544 measured Win32_Process below Medium lists no Medium process): why this process sees only part of the
    * machine's processes, or undefined when it sees them all (machine/procView.ts). On a partial view the shorter limits free
@@ -958,6 +963,8 @@ export function editedAt(d: FfuSlotDeps, id: string): number {
  */
 export function slotLastUsed(d: FfuSlotDeps, s: FfuSlot): number {
   let t = Math.max(Date.parse(s.usedAt ?? '') || 0, Date.parse(s.takenAt ?? '') || 0);
+  const ran = s.holder ? readRuns(d.root)[s.id] : undefined;
+  if (ran?.holder === s.holder) t = Math.max(t, Math.min(Date.parse(ran?.at ?? '') || 0, d.now()));
   const m = (p: string) => {
     const st = fs.statSync(p, { throwIfNoEntry: false });
     if (st && st.mtimeMs > t) t = st.mtimeMs;
@@ -972,6 +979,43 @@ export function slotLastUsed(d: FfuSlotDeps, s: FfuSlot): number {
   // w8597: build/ (build scripts' output) and incremental/ too, which a build adds to without touching deps/ at first
   for (const prof of ['debug', 'release', 'bench']) for (const sub of ['', '.fingerprint', 'deps', 'build', 'incremental']) m(path.join(tgt, prof, sub));
   return t;
+}
+
+/**
+ * w10898: when the daemon last saw each held slot run something, or its holder with a timed ticket. A run of a finished build
+ * writes nothing in the slot, so by its files alone a slot whose worker times one leg after another looks unused since the
+ * build, and is freed in the minutes between two legs (biscuit, 2026-12-24 14:06Z).
+ */
+const runsFile = (root: string) => path.join(slotsBase(root), 'runs.json');
+type SlotRuns = Record<string, { holder: string; at: string } | undefined>;
+function readRuns(root: string): SlotRuns {
+  try {
+    const v = JSON.parse(fs.readFileSync(runsFile(root), 'utf8')) as unknown;
+    return v && typeof v === 'object' ? (v as SlotRuns) : {};
+  } catch {
+    return {}; // none yet, or unreadable: the slot's files alone say it
+  }
+}
+
+/** The daemon's look every slot report (2 min). Not for a holder that is gone: a process it left would keep the slot for good. */
+function noteRuns(d: FfuSlotDeps, st: FfuSlotState, c: SlotJudging): void {
+  if (d.session) return;
+  const runs = readRuns(d.root);
+  let news = false;
+  for (const s of st.slots) {
+    if (!s.holder || !(d.facts?.live.includes(s.holder) || d.facts?.resumable?.includes(s.holder))) continue;
+    if (d.now() - slotLastUsed(d, s) < FFU_SLOT_CONTENDED_WAIT_MS) continue; // written to lately: no process list for it
+    const use = slotInUse(d, s, c.procs?.());
+    if (!use || use === 'unknown') continue;
+    runs[s.id] = { holder: s.holder, at: new Date(d.now()).toISOString() };
+    news = true;
+  }
+  if (!news) return;
+  try {
+    writeFresh(runsFile(d.root), `${JSON.stringify(runs)}\n`, true);
+  } catch (e) {
+    d.say(`ffu-slot: runs.json not written: ${(e as Error).message}\n`);
+  }
 }
 
 /** w8597: the forms a command line names a slot folder in: `V:/ffw/...` (and `V:\...`, mentions folds it) and Git Bash's `/v/ffw/...`. */
@@ -991,9 +1035,13 @@ export function namesPath(cmd: string, p: string): boolean {
 /**
  * w8597: why slot `s` is in use by a running process (a build writing into its target, a test binary running from it, a shell
  * whose command works in its checkout), 'unknown' when the process list cannot be read, or undefined when nothing names it.
- * A slot in use is never freed: freeing it would reset a checkout and target under a running build.
+ * A slot in use is never freed: freeing it would reset a checkout and target under a running build. w10898: nor is one whose
+ * holder (or, freed since, whose last one) has an exclusive bench ticket running or in line: its legs run the slot's builds.
  */
 export function slotInUse(d: FfuSlotDeps, s: FfuSlot, procs: string[] | undefined): string | undefined {
+  const who = s.holder ?? s.freedFrom;
+  const timed = who ? d.timedTicket?.(who) : undefined;
+  if (timed) return `its worker has a timed run going or in line (${timed.slice(0, 100)})`;
   if (!procs) return 'unknown';
   const dir = path.join(slotsBase(d.root), s.id);
   const user = procs.find((c) => namesPath(c, dir));
@@ -1151,6 +1199,7 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
   const fresh = !!f?.at && d.now() - Date.parse(f.at) <= FACTS_FRESH_MS;
   const st0 = readSlotLine(d.root);
   const c = contention(d, st0, false);
+  noteRuns(d, st0, c);
   const verdict = new Map(st0.slots.map((s) => [s, slotFree(d, s, c)] as const));
   limitContended(d, st0, c, verdict);
   const slots = st0.slots.map((s): FfuSlotView => {
@@ -3480,6 +3529,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
     procs: () => listCommandLinesSync(),
     pausedBuild: (session) => !!readQuietFile(root)?.paused.some((p) => p.session === session),
+    timedTicket: (session) => queueTickets(benchLockDir(root), pidAlive).find((t) => t.mode === 'exclusive' && !t.revoked && t.session === session)?.what,
     partialView: () => cmdlinePartialView(),
   };
 }
