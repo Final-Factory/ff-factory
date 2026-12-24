@@ -2009,6 +2009,21 @@ later ones; the frantic ffu#3148 waited 48 min on 2026-12-23 while later gates s
 later job is not known. To measure again: `ff-runs -R Final-Factory/ffu -w ci.yml -L 500 --jobs`; a gate was queued when its
 run's skipped jobs read `started_at`.
 
+**Time held back is not CI's (w10890):** the 6-hour limit on a run (`BLOCKER_STUCK_MS.ci`) counts from the wait's admission, not
+from when it was set: the queue stamps `heldUntil` on the wait while it holds it back, and `at` stays its place. A held-back wait
+is never cleared for its age or for CI reads that fail. A merge-on-green wait whose worker's computer is on hold, paused or
+offline (`Agents.workerAway`) needs no worker: it is admitted, tested and merged as any other, and a hung run or CI that cannot
+be read keeps the wait until the worker can run. A red run, a conflict, a pushed branch or a missing run still clears it to the
+worker, and its request's log says so. (On 2026-12-23, 6 hours after 45 to 73 waits were being held back, ffu pull requests lost
+their wait one by one while their workers' computer was on hold; nobody set them again, so they left the queue for good.)
+
+**Putting a lost wait back:** `ci_hold` with `requeue: ["w10515", ...]` (the dispatcher, or an owner's own orchestrator) sets
+again the merge-on-green CI wait each request's worker last set itself, read from its transcript (`server/ciRequeue.ts`), with
+all of `blocked_on`'s checks. It takes its old place, because the queue remembers a run it cancelled for 7 days. Nobody is
+resumed and nothing jumps the order. A request is left out, with why, when it is not active, waits on something else, its worker
+is running or was sent a message since, its last wait had no merge on green, or the pull request conflicts, is closed or has a
+head that is neither the one the queue cancelled nor the queue's own merge of the trunk on it. Check for a stated hold ("do not merge") first: the tool cannot.
+
 **Seeing it:** `ci_hold` with no arguments lists the holds, then each repo's queue in order (`1. Final-Factory/ffu#2686
 w9696 in GitHub's queue (frantic, waiting since 03:05Z)`), with counts of held back, admitted, merged-in and conflicts. A
 held-back request's CI wait text names its place. The portal log has `ci queue:` lines for every hold-back and admission

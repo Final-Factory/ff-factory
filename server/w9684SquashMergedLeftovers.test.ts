@@ -269,7 +269,7 @@ test('w9684: grafted shallow clone with multiple unpushed branches requires EVER
 
   // Only one of the two unpushed branches has a merged PR -> must stay KEEP.
   setGithubMergedPr(async (_slug, branch) => branch === 'w8397-stop-bots-inserters');
-  assert.equal(await unpushedWorkWhy(shallow), '1 commit on no remote', 'unverified second branch keeps grafted shallow clone KEEP');
+  assert.equal(await unpushedWorkWhy(shallow), '1 commit on no remote, 1 commit of branch w8378-panel-toggles on no remote', 'unverified second branch keeps grafted shallow clone KEEP');
 
   // Both branches verified (one by merged PR, one by tip SHA on GitHub) -> DELETE.
   setGithubCommitExists(async (_slug, sha) => sha === sha8378);

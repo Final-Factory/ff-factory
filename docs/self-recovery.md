@@ -1596,7 +1596,9 @@ check a clone (`server/cleanup.ts` `localWorkWhy`, which `hasLocalWork` and ever
 three levels below it, or around it (a `check` of a path inside a clone, unless git ignores that path: a sandbox's `Builds/`)
 with uncommitted changes (real ones: a file git status flags whose `git diff HEAD --ignore-cr-at-eol` shows no change, a line-ending-only rewrite or an LFS file whose index still holds the pointer's size, is not work since w3330), commits on no remote or a stash makes it `KEEP`, naming the repo and what it holds, with the ledger's
 own verdict beside it. A stash counts in the sweeps too since w1387; a linked worktree's stashes are its main clone's, so they
-keep the main clone only. Tests: `server/cleanupFolders.test.ts` (w1387).
+keep the main clone only. Commits of another branch than HEAD's, or of a tag, count too since w10337 (only HEAD was counted, so
+a clone whose HEAD was pushed went with them), unless that branch's pull request merged or a remote has its tip. Tests:
+`server/cleanupFolders.test.ts` (w1387), `server/w10337OtherBranches.test.ts`.
 
 **The rule for people writing briefs**: a clean-up brief never carries a list of live or "will resume" workers; it says to run
 `ff-leftovers folders` and delete only the DELETE rows, each with `ff-leftovers remove <path>` (w4394), player slots

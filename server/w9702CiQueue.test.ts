@@ -235,7 +235,11 @@ class FakeGitHub {
   }
 }
 
+/** w10890: what the wait watcher's harness needs changed: why a worker cannot run, and its CI reads failing. */
+const world: { away?: string; ciFails?: boolean; health?: object; merged: string[] } = { merged: [] };
+
 async function setup(t: { after: (fn: () => void | Promise<void>) => void }, repo = repoCi(FFU)!, floor = 0, conflictsMode?: () => unknown, earlyConflictFront?: () => unknown) {
+  Object.assign(world, { away: undefined, ciFails: undefined, health: undefined, merged: [] });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w9702-'));
   const cfg = {
     dataDir: dir, sandboxRoot: dir, standingRoot: path.join(dir, '_agents'),
@@ -278,6 +282,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, rep
   /** What GitHub's runs read as for each PR: the run of the wait's head, as the CI read would see it. */
   const ciRead = async (ref: string, _p?: string, head?: string) => {
     reads.push(ref);
+    if (world.ciFails) throw new Error('HTTP 502');
     now += readMs.each;
     const r = gh.runs.filter((x) => x.head_sha && head && x.head_sha.startsWith(head.slice(0, 7))).pop();
     if (!r) return { done: false, none: true, text: `no CI run on ${ref} yet` };
@@ -290,7 +295,9 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, rep
     store, orchestrators: o, now: () => now,
     ci: ciRead,
     pr: async (ref: string) => ({ state: 'open', text: `PR ${ref} is open` }),
-    prHealth: async () => ({ state: 'open' }),
+    prHealth: async () => ({ state: 'open', ...world.health }),
+    workerAway: () => world.away,
+    merge: async (ref: string) => void world.merged.push(ref),
     ciQueue: { tick: () => queueWatch.tick(), hold: (ref: string, head: string | undefined, r: never) => queueWatch.hold(ref, head, r), ...(skipHeld ? { isHeldBack: (ref: string, head: string | undefined) => queueWatch.isHeldBack(ref, head) } : {}) },
   } as unknown as BlockerWatchDeps);
   let watch = newWatch();
@@ -302,7 +309,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, rep
     }
   };
   return {
-    store, o, gh, wakes, lines, run, reads, readMs,
+    store, o, agents, gh, wakes, lines, run, reads, readMs,
     waiter,
     /** The portal starts again as a new process; `skipHeld` wires the wait watcher's skip of held-back waits (w10758). */
     restart: (skipHeld = false) => {
@@ -1210,4 +1217,183 @@ test('w10856: someone else\'s push after a failed start is never taken for the q
   assert.deepEqual(s.wakes.map((w) => w.sid), ['s-w3']);
   assert.match(s.wakes[0].note, /its branch was pushed/);
   assert.deepEqual(s.gh.tried, [103]);
+});
+
+// ——— w10890: time held back in our own queue is not the run's, and a worker that cannot run loses nothing ———
+// On 2026-12-23 nine ffu pull requests lost their wait at 6 h, all of it spent held back, and their workers' computer (m5) was
+// on hold: nobody set the wait again, so they lost their place, their merge on green and their report for good.
+
+const HOUR_MIN = 60;
+const awayHeld = async (t: Parameters<typeof setup>[0]) => {
+  const s = await heldThird(t);
+  world.away = 'm5 is on hold (Ben: very low battery)';
+  world.health = { headRef: 'w3-branch', headRepo: 'Final-Factory/ffu', head: 'ccc3333' };
+  const w = s.store.work.get('w3')!;
+  w.blocked = { ...w.blocked!, mergeOnGreen: { ...w.blocked!.mergeOnGreen!, headRef: 'w3-branch' } };
+  s.store.putWork(w);
+  return s;
+};
+/** w3's own wakes: the two builds the runners hold belong to other waits, whose hung runs wake their own workers. */
+const wokeW3 = (s: Awaited<ReturnType<typeof setup>>) => s.wakes.filter((w) => w.sid === 's-w3');
+const finish = (s: Awaited<ReturnType<typeof setup>>, conclusion: string) => Object.assign(s.gh.runs.find((r) => r.id === 13)!, { status: 'completed', conclusion });
+
+for (const skipHeld of [false, true])
+  test(`w10890: held back past 6 h with its worker's computer on hold, a wait keeps its place, is admitted in order and merges on green (${skipHeld ? 'held waits skipped' : 'every wait read'})`, async (t) => {
+    const s = await awayHeld(t);
+    if (skipHeld) s.restart(true);
+    await s.run(2, 7 * HOUR_MIN);
+    assert.deepEqual(wokeW3(s), []);
+    assert.equal(s.s('w3').status, 'blocked');
+    assert.equal(s.s('w3').blocked!.at, at(-20 * MIN), 'its place is by when it was set');
+    assert.equal(queueState(s)?.entries[0]?.since, at(-20 * MIN));
+    // A younger one set meanwhile goes after it.
+    s.waiter('w4', 104, 'ddd4444', 'normal', 7 * HOUR_MIN);
+    s.gh.gate(14, 'ddd4444');
+    await s.run(7 * HOUR_MIN + 1, 7 * HOUR_MIN + 1);
+    for (const id of [11, 12]) s.gh.runs.find((r) => r.id === id)!.status = 'in_progress';
+    s.gh.pool(0, 2);
+    await s.run(7 * HOUR_MIN + 2, 7 * HOUR_MIN + 2);
+    assert.deepEqual(s.gh.reran, [13], 'the older one first');
+    // The 6 h limit starts at its admission: not over at once, nor after a restart.
+    if (skipHeld) s.restart(true);
+    s.gh.runs.find((r) => r.id === 13)!.status = 'in_progress';
+    await s.run(7 * HOUR_MIN + 3, 9 * HOUR_MIN);
+    assert.equal(s.s('w3').status, 'blocked');
+    finish(s, 'success');
+    await s.run(9 * HOUR_MIN + 1, 9 * HOUR_MIN + 2);
+    assert.deepEqual(world.merged, ['Final-Factory/ffu#103'], 'merged with its worker still away');
+    assert.notEqual(s.s('w3').status, 'blocked');
+    assert.ok(!s.wakes.some((w) => w.sid === 's-w3'));
+  });
+
+test('w10890: a wait held back before this deploy (no heldUntil yet) is not late at its admission', async (t) => {
+  const s = await awayHeld(t);
+  world.away = undefined;
+  await s.run(2, 3);
+  const w = s.store.work.get('w3')!;
+  delete w.blocked!.heldUntil;
+  s.store.putWork(w);
+  s.restart(true);
+  free(s);
+  await s.run(7 * HOUR_MIN, 7 * HOUR_MIN + 3);
+  assert.deepEqual(s.gh.reran, [13]);
+  assert.equal(s.s('w3').status, 'blocked');
+  assert.deepEqual(wokeW3(s), []);
+});
+
+test('w10890: a run that hangs 6 h after its admission still wakes a worker that can run, and waits for one that cannot', async (t) => {
+  const s = await awayHeld(t);
+  await s.run(2, 5);
+  free(s);
+  await s.run(6, 6);
+  assert.deepEqual(s.gh.reran, [13]);
+  s.gh.runs.find((r) => r.id === 13)!.status = 'in_progress';
+  await s.run(7, 7);
+  await s.run(6 * HOUR_MIN + 10, 6 * HOUR_MIN + 12);
+  assert.equal(s.s('w3').status, 'blocked');
+  assert.deepEqual(wokeW3(s), []);
+  world.away = undefined;
+  await s.run(6 * HOUR_MIN + 13, 6 * HOUR_MIN + 13);
+  assert.equal(wokeW3(s).length, 1);
+  assert.match(wokeW3(s)[0].note, /CI has not finished in 6 h/);
+});
+
+test('w10890: CI reads that fail do not clear a held-back wait, nor an armed one whose worker cannot run', async (t) => {
+  const s = await awayHeld(t);
+  s.restart(true);
+  world.away = undefined;
+  world.ciFails = true;
+  await s.run(2, 60);
+  assert.equal(s.s('w3').status, 'blocked', 'held back: its failed backstop reads say nothing');
+  world.ciFails = false;
+  world.away = 'm5 is offline';
+  free(s);
+  await s.run(61, 61);
+  s.gh.runs.find((r) => r.id === 13)!.status = 'in_progress';
+  await s.run(62, 63);
+  world.ciFails = true;
+  await s.run(64, 100);
+  assert.equal(s.s('w3').status, 'blocked');
+  assert.ok(!s.wakes.some((w) => w.sid === 's-w3'));
+  world.ciFails = false;
+  finish(s, 'success');
+  await s.run(101, 104);
+  assert.deepEqual(world.merged, ['Final-Factory/ffu#103']);
+});
+
+test('w10890: a red run of an armed wait still goes to its worker, whose computer is on hold', async (t) => {
+  const s = await awayHeld(t);
+  free(s);
+  await s.run(2, 2);
+  finish(s, 'failure');
+  await s.run(3, 5);
+  assert.deepEqual(world.merged, []);
+  assert.deepEqual(s.wakes.map((w) => w.sid), ['s-w3']);
+  assert.match(s.wakes[0].note, /failure/);
+});
+
+/** w3 cleared as on 2026-12-23: its wait gone, its worker's own blocked_on call in its transcript. */
+async function clearedW3(t: Parameters<typeof setup>[0], input: Record<string, unknown> = {}) {
+  const s = await awayHeld(t);
+  await s.run(2, 2);
+  s.store.append('s-w3', { kind: 'tool_use', toolUseId: 'b1', name: 'mcp__machine__blocked_on', input: { prs: ['ci:Final-Factory/ffu#103'], head: 'ccc3333', merge_on_green: 'DONE: w3', what: 'CI on ffu#103', ...input } });
+  s.store.append('s-w3', { kind: 'tool_result', toolUseId: 'b1', isError: false, text: 'Recorded' });
+  s.store.append('s-w3', { kind: 'result', ok: true, text: 'w3: still open: blocked on CI', costUsd: 0, turns: 1, durationMs: 1 });
+  const w = s.store.work.get('w3')!;
+  s.store.putWork({ ...w, status: 'active', blocked: undefined } as WorkItem);
+  await s.run(3, 4);
+  assert.equal(queueState(s)?.entries.length, 0);
+  const a = s.agents as unknown as { prHealth: () => Promise<unknown>; mergeEvidenceProblem: () => Promise<undefined>; requeueCiWaits: (chat: unknown, ids: string[]) => Promise<string>; isTrunkMerge: (c: unknown, now: string, head: string) => Promise<boolean> };
+  a.isTrunkMerge = async (_c, now, head) => now === 'merged103' && head === 'ccc3333';
+  a.prHealth = async () => ({ state: 'open', head: 'ccc3333', headRef: 'w3-branch', headRepo: 'Final-Factory/ffu', ...world.health });
+  a.mergeEvidenceProblem = async () => undefined;
+  (s.o as unknown as { d: { mergeOnGreenPilot: () => boolean } }).d.mergeOnGreenPilot = () => true;
+  (s.o as unknown as { mergeOwnerOf: () => unknown }).mergeOwnerOf = () => ({ request: 'w3', sandboxBranches: ['w3-branch'] });
+  const chat = { info: { id: 'orch', kind: 'orchestrator', orchestratorRole: 'personal', requestedBy: LOTH } };
+  return { ...s, requeue: (...ids: string[]) => a.requeueCiWaits(chat, ids), refused: () => a.requeueCiWaits({ info: { id: 's-w3', kind: 'worker' } }, ['w3']) };
+}
+
+test('w10890: ci_hold requeue sets a cleared wait again at its old place, merge on green, waking nobody', async (t) => {
+  const s = await clearedW3(t);
+  await assert.rejects(s.refused(), /only the dispatcher or an owner/);
+  assert.match(await s.requeue('w3', 'w77'), /w3: Final-Factory\/ffu#103 at ccc3333 is back in the CI queue, merge on green\n- w77: left out: not in the ledger/);
+  assert.match(await s.requeue('w3'), /left out: it is Blocked on .* already/);
+  assert.equal(s.s('w3').blocked!.mergeOnGreen?.report, 'DONE: w3');
+  await s.run(5, 6);
+  assert.equal(queueState(s)?.entries[0]?.since, at(-20 * MIN), 'its old place');
+  assert.deepEqual(wokeW3(s), []);
+  free(s);
+  await s.run(7, 7);
+  assert.deepEqual(s.gh.reran, [13]);
+});
+
+test('w10890: ci_hold requeue takes a wait cleared just after its admission at the head the queue merged the trunk into', async (t) => {
+  const s = await clearedW3(t);
+  const q = queueState(s)!;
+  s.store.putSettings({ ciQueue: { 'final-factory/ffu': { ...q, cancelled: [] } } });
+  world.health = { head: 'pushed9' };
+  assert.match(await s.requeue('w3'), /left out: .*its head is not the queue's merge/);
+  assert.equal(s.s('w3').status, 'active');
+  world.health = { head: 'merged103' };
+  assert.match(await s.requeue('w3'), /ffu#103 at merged103 is back in the CI queue, merge on green/);
+  const b = s.s('w3').blocked!;
+  assert.equal(b.mergeOnGreen?.head, 'merged103');
+  assert.ok(b.heldUntil && b.at < b.heldUntil, 'its old place, and 6 h from now');
+});
+
+test('w10890: ci_hold requeue leaves out a worker that went on, a wait not merged on green, a conflict and a run the queue did not cancel', async (t) => {
+  const s = await clearedW3(t);
+  world.health = { conflict: { base: 'main' } };
+  assert.match(await s.requeue('w3'), /left out: .*conflict/);
+  world.health = { head: 'eeeeeeee' };
+  assert.match(await s.requeue('w3'), /left out: .*head is eeeeeeee/);
+  world.health = undefined;
+  const q = queueState(s)!;
+  s.store.putSettings({ ciQueue: { 'final-factory/ffu': { ...q, cancelled: [] } } });
+  assert.match(await s.requeue('w3'), /left out: the CI queue holds no cancelled run/);
+  s.store.append('s-w3', { kind: 'user', text: 'stop', from: 'human' });
+  assert.match(await s.requeue('w3'), /left out: its worker was sent a message/);
+  assert.equal(s.s('w3').status, 'active');
+  const s2 = await clearedW3(t, { merge_on_green: undefined });
+  assert.match(await s2.requeue('w3'), /left out: .*left no merge on green/);
 });
