@@ -349,8 +349,28 @@ async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved): Promi
     over.commitCount += n;
     const log = await git(repo, ['log', '-n', '20', '--format=%h %s', ...mine, ...(pushed.size ? ['--not', ...pushed] : [])]);
     over.commits.push(...lines(log.stdout).map((l) => `${path.basename(repo)} ${l}`));
+    const made = await commitsMade(repo, git, [...mine, ...(pushed.size ? ['--not', ...pushed] : [])], n);
+    if (made) over.made.push(made);
   }
   return n ? `${n} commit(s) its remotes do not have now` : undefined;
+}
+
+/**
+ * When the first and the last of the `n` commits `range` names were made (a rebase or an amend, maybe by a later worker, moves
+ * only a commit's committer date, so the first counts from the author's), or undefined when that does not say who was in the
+ * folder then: one is older than the clone, so it was made elsewhere, or git or the disk did not tell.
+ */
+async function commitsMade(repo: string, git: GitRun, range: string[], n: number): Promise<{ from: number; to: number } | undefined> {
+  const log = await git(repo, ['log', '--format=%at %ct', ...range]);
+  const at = lines(log.stdout).map((l) => l.split(' ').map((x) => Number(x) * 1000));
+  if (log.code !== 0 || at.length !== n || !at.flat().every((t) => t > 0)) return undefined;
+  const from = at.flat().reduce((a, b) => Math.min(a, b));
+  try {
+    const cloned = fs.statSync(path.join(repo, '.git')).birthtimeMs;
+    return cloned > 0 && from >= Math.floor(cloned / 1000) * 1000 ? { from, to: at.flat().reduce((a, b) => Math.max(a, b)) } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Whether `repo` has commit `sha` of its remote `name`, fetched now when it lacks it. No ref and no file of its checkout changes. */
@@ -398,6 +418,8 @@ export interface Unsaved {
   /** The newest commits, `commitCount` in all. */
   commits: string[];
   commitCount: number;
+  /** When each repository's commits were made (commitsMade); one it could not be told for is missing. */
+  made: { from: number; to: number }[];
   /** Something could not be read or did not answer, so this is not all there is to know. */
   unchecked?: true;
 }
@@ -691,11 +713,13 @@ export class LightFolders {
 
   /** Throws when a finished worker's folder holds what a new clone would lack. What could not be checked now says nothing about it, so that refusal has no mark. */
   private async refuseUnsaved(id: string, p: string, git: GitRun, mark: string | undefined): Promise<void> {
-    const found: Unsaved = { files: [], commits: [], commitCount: 0 };
+    const found: Unsaved = { files: [], commits: [], commitCount: 0, made: [] };
     const why = [...(await unsavedWork(p, git, found)), ...(await onlyHere(p, git, found))];
     if (!why.length) return;
     const text = `delete refused: light folder ${id} holds what a new clone would lack (${why.join('; ')}); `;
-    throw new Error(found.unchecked || !mark ? `${text}${UNCHECKED}` : withFolderState(`${text}nothing was deleted`, { mark, items: unsavedItems(p, found, why) }));
+    // As many as there are findings: all that is unsaved is commits, and each repository's are dated.
+    const made = found.made.length === why.length ? { from: Math.min(...found.made.map((m) => m.from)), to: Math.max(...found.made.map((m) => m.to)) } : undefined;
+    throw new Error(found.unchecked || !mark ? `${text}${UNCHECKED}` : withFolderState(`${text}nothing was deleted`, { mark, items: unsavedItems(p, found, why), ...(made ? { made } : {}) }));
   }
 
   /** Whether light folder `id` is on disk; undefined: the folder they are in cannot be read now. */

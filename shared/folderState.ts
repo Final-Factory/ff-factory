@@ -7,22 +7,29 @@ export interface FolderState {
   mark: string;
   /** What is unsaved, one line each: files with their sizes, commits with their subjects. */
   items: string[];
+  /** When the first and the last of it were made (ms), where all of it is commits made in the folder. */
+  made?: { from: number; to: number };
 }
 
 const TAG = /\n\[unsaved ([0-9a-f]{32})\]((?:\n- [^\n]*)*)$/;
+
+/** The dates go as the first item, so a portal that does not know them still reads the rest. */
+const MADE = /^made (\d{1,15})-(\d{1,15})$/;
 
 const oneLine = (s: string): string => {
   const line = s.replace(/[\u0000-\u001f\u007f]+/g, ' ');
   return line.length > 600 ? `${line.slice(0, 600)}... (cut here)` : line;
 };
 
-export const withFolderState = (why: string, s: FolderState): string => `${why}\n[unsaved ${s.mark}]${s.items.map((i) => `\n- ${oneLine(i)}`).join('')}`;
+export const withFolderState = (why: string, s: FolderState): string => `${why}\n[unsaved ${s.mark}]${[...(s.made ? [`made ${s.made.from}-${s.made.to}`] : []), ...s.items].map((i) => `\n- ${oneLine(i)}`).join('')}`;
 
 /** A refusal's words and, where its daemon gave one, the folder's state. */
 export function splitFolderState(text: string): { why: string; state?: FolderState } {
   const m = TAG.exec(text);
   if (!m) return { why: text };
-  return { why: text.slice(0, m.index), state: { mark: m[1]!, items: m[2]!.split('\n- ').slice(1) } };
+  const items = m[2]!.split('\n- ').slice(1);
+  const made = MADE.exec(items[0] ?? '');
+  return { why: text.slice(0, m.index), state: { mark: m[1]!, items: made ? items.slice(1) : items, ...(made ? { made: { from: Number(made[1]), to: Number(made[2]) } } : {}) } };
 }
 
 /** How a refusal ends when something in the folder could not be checked now (a remote that did not answer): it carries no mark. */
