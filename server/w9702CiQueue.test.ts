@@ -1298,6 +1298,31 @@ test('w10890: a run that hangs 6 h after its admission still wakes a worker that
   assert.match(wokeW3(s)[0].note, /CI has not finished in 6 h/);
 });
 
+test("w10890: a stale green's recheck near the 6 h limit starts it again, and the wait keeps its place", async (t) => {
+  const s = await awayHeld(t);
+  world.away = undefined;
+  await s.run(2, 5);
+  free(s);
+  await s.run(6, 6);
+  assert.deepEqual(s.gh.reran, [13]);
+  s.gh.runs.find((r) => r.id === 13)!.status = 'in_progress';
+  await s.run(7, 7);
+  await s.run(5 * HOUR_MIN + 50, 5 * HOUR_MIN + 50);
+  const { at: set, head } = s.s('w3').blocked!;
+  s.o.moveCiHead('Final-Factory/ffu#103', head!, 'eee5555', { by: 'fresh-before-merge', recheck: true });
+  world.health = { ...world.health!, head: 'eee5555' };
+  s.gh.gate(15, 'eee5555');
+  s.gh.runs.find((r) => r.id === 15)!.status = 'in_progress';
+  await s.run(6 * HOUR_MIN + 10, 6 * HOUR_MIN + 12);
+  assert.equal(s.s('w3').status, 'blocked', 'the fresh run is minutes old');
+  assert.equal(s.s('w3').blocked!.at, set, 'its place');
+  assert.deepEqual(wokeW3(s), []);
+  // A recheck that hangs is still looked at, 6 h after it started.
+  await s.run(12 * HOUR_MIN, 12 * HOUR_MIN + 1);
+  assert.equal(wokeW3(s).length, 1);
+  assert.match(wokeW3(s)[0].note, /CI has not finished in 6 h/);
+});
+
 test('w10890: CI reads that fail do not clear a held-back wait, nor an armed one whose worker cannot run', async (t) => {
   const s = await awayHeld(t);
   s.restart(true);
