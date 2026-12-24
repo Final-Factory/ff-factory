@@ -520,6 +520,13 @@ test('w11165: entries the folder above hands down without the "(I)" mark are not
   assert.equal(labelProblem(beastRust('S-1-15-3-1024-132000074-4282653157:(S,X)'), dir, handed), undefined, 'an entry that only lets it be read');
   for (const own of ['BUILTIN\\Users:(M)', 'Everyone:(F)', 'BUILTIN\\Users:(RX,W)', 'BUILTIN\\Users:(DENY)(RX)', 'BEAST\\rydin:(DENY)(F)', 'BUILTIN\\Users:(N)', 'Mandatory Label\\Medium Mandatory Level:(NW)'])
     assert.match(labelProblem(beastRust(own), dir, handed)!, /rustup\.exe holds an access entry of its own/, own);
+  // A file that lost what gives the agents access is not healthy because what is left is harmless.
+  for (const gone of ['BUILTIN\\Users:(RX)', 'NT AUTHORITY\\Authenticated Users:(M)']) {
+    const cut = beastRust().split('\r\n');
+    cut.splice(cut.findLastIndex((l) => l.trim() === gone), 1);
+    assert.match(labelProblem(cut.join('\r\n'), dir, handed)!, /rustup\.exe holds .* not all that the folder above hands down/, gone);
+  }
+
   assert.match(labelProblem(beastRust('Mandatory Label\\Low Mandatory Level:(I)(NW)'), dir, handed)!, /is labelled/);
 });
 

@@ -541,9 +541,11 @@ test('w11165: a stage held for a moment is waited for with the installed copy st
   const { root, kept } = await placed();
   const live = agentRustDir(root);
   let n = 0;
+  const inPlace: boolean[] = [];
   const isStage = (a: string) => /rust-1\.94\.0\.part-\d+$/.test(a);
   const forGood = rust();
-  assert.equal(await failing('renameSync', (a) => (isStage(a) ? (assert.ok(fs.existsSync(live), 'the copy is in place meanwhile'), 'EPERM') : undefined), () => ensureAgentRust(root, forGood.d)), undefined);
+  assert.equal(await failing('renameSync', (a) => (isStage(a) ? (inPlace.push(fs.existsSync(live)), 'EPERM') : undefined), () => ensureAgentRust(root, forGood.d)), undefined);
+  assert.deepEqual(inPlace, Array(6).fill(true), 'the installed copy is in place at every try');
   assert.ok(kept());
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
   const a = rust();
@@ -578,4 +580,46 @@ test('w11165: a toolchain a build is running is never swapped, whether it ran be
     assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
   }
   assert.equal((await ensureAgentRust(root, rust().d))?.status, 'installed', 'the build has ended');
+});
+
+test('w11165: a build that starts while a held copy is waited for, or as it is put aside, keeps its toolchain', async () => {
+  const { root, kept } = await placed();
+  const live = agentRustDir(root);
+  const exe = path.join('rustup', 'toolchains', TC, 'bin', 'rustc.exe');
+  const only = () => assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
+  let tries = 0;
+  const a = rust();
+  await failing('openSync', (p, f) => (p === path.join(live, exe) && f === 'r+' && tries ? 'EBUSY' : undefined), () =>
+    failing('renameSync', (p) => (p === live && ++tries === 1 ? 'EPERM' : undefined), () => ensureAgentRust(root, a.d)));
+  assert.equal(tries, 1, 'no second try once it runs');
+  assert.ok(kept() && a.said.some((l) => l.includes('rustc.exe is running')), a.said.join('\n'));
+  only();
+  const b = rust();
+  await failing('openSync', (p, f) => (/rust\.old-\d+/.test(p) && f === 'r+' ? 'EBUSY' : undefined), () => ensureAgentRust(root, b.d));
+  assert.ok(kept() && b.said.some((l) => l.includes('started from the rust')), b.said.join('\n'));
+  only();
+  tries = 0;
+  const c = rust();
+  assert.equal((await failing('renameSync', (p) => (p === live && ++tries < 3 ? 'EPERM' : undefined), () => ensureAgentRust(root, c.d)))?.status, 'installed', 'a copy held for a moment is waited for');
+});
+
+test('w11165: a new copy whose files cannot be hashed never takes the place of the old one', async () => {
+  const { root, kept } = await placed();
+  const { d, said } = rust();
+  const r = await failing('openSync', (p, f) => (f !== 'r+' && /rust-1\.94\.0\.|rust.rustup/.test(p) && p.endsWith('settings.toml') && said.some((l) => l.includes('replaced')) ? 'EIO' : undefined), () => ensureAgentRust(root, d));
+  assert.equal(r, undefined);
+  assert.ok(said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+  assert.ok(kept());
+});
+
+test('w11165: a copy left aside by an update that stopped halfway goes back before the tidy, network or not', async () => {
+  const { root } = await placed(true);
+  const now = Date.now();
+  const tools = path.join(root, 'tools');
+  fs.renameSync(agentRustDir(root), path.join(tools, `rust.old-${now - LEFTOVER_MS - 1000}`));
+  const { d, said, urls } = rust({ download: async () => Promise.reject(new Error('offline')) });
+  d.now = () => now;
+  assert.equal((await ensureAgentRust(root, d))?.status, 'current', said.join('\n'));
+  assert.deepEqual(urls, []);
+  assert.deepEqual(fs.readdirSync(tools).sort(), ['rust', 'rust.json']);
 });

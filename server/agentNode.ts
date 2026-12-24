@@ -225,7 +225,8 @@ function stampCheck(stampFile: string, dir: string, pin: Pin): { ok: true; files
  * above (`tools`) without Windows' auto-inherit flag, every folder made in it gets the same entries unmarked (measured on
  * BEAST: a fresh Rust copy was called rewritten on 133 updates, and each replacement came out the same). So an entry equal
  * to one the folder above hands down (`handed`, from handedDown) is no fault of the copy, nor is one that allows only
- * reading and running: neither lets a Low worker write more than a fresh copy would.
+ * reading and running: neither lets a Low worker write more than a fresh copy would. That holds only for a file or folder
+ * that has every entry handed down: one that lost some may be closed to the agents, and only a fresh copy gives them back.
  */
 export function labelProblem(out: string, dir: string, handed: ReadonlySet<string> = new Set()): string | undefined {
   const lines = out.split(/\r?\n/);
@@ -233,12 +234,19 @@ export function labelProblem(out: string, dir: string, handed: ReadonlySet<strin
   if (!sum) return 'icacls did not finish';
   if (!/Failed processing 0 files/.test(sum)) return `icacls could not read some: ${sum.trim()}`;
   let entry = '';
+  let unmarked = '';
+  let keys = new Set<string>();
+  const lost = () => (unmarked && [...handed].some((k) => !keys.has(k)) ? `${entry} holds an access entry of its own: ${unmarked}, and not all that the folder above hands down` : undefined);
   let root = true;
   let seen = 0;
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     if (raw === sum) break;
     if (!raw.trim()) {
+      const bad = lost();
+      if (bad) return bad;
+      unmarked = '';
+      keys = new Set();
       if (entry) root = false;
       continue;
     }
@@ -258,10 +266,15 @@ export function labelProblem(out: string, dir: string, handed: ReadonlySet<strin
     if (!/^(\([A-Z,]+\))+$/.test(flags)) return `icacls line not read: ${ace.slice(0, 120)}`;
     const label = /\((NW|NR|NX)\)/.test(flags) || /Mandatory Label\\/i.test(ace);
     if (label && !/^Mandatory Label\\(Medium|Medium Plus|High|System) Mandatory Level:/i.test(ace)) return `${entry} is labelled ${ace}`;
-    if (flags.includes('(I)') || (label ? root : handed.has(aceKey(ace)) || readOnlyAce(ace))) continue;
+    if (!label) keys.add(aceKey(ace));
+    if (flags.includes('(I)') || (label && root)) continue;
+    if (!label && handed.size && (handed.has(aceKey(ace)) || readOnlyAce(ace))) {
+      unmarked ||= ace;
+      continue;
+    }
     return `${entry} holds an access entry of its own: ${ace}`;
   }
-  return seen ? undefined : 'icacls named nothing';
+  return lost() ?? (seen ? undefined : 'icacls named nothing');
 }
 
 const INHERITANCE = new Set(['I', 'OI', 'CI', 'IO', 'NP']);
