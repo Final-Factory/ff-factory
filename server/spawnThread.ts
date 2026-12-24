@@ -236,6 +236,7 @@ export interface ThreadExecOptions {
   windowsHide?: boolean;
   encoding?: BufferEncoding;
   signal?: AbortSignal;
+  killSignal?: NodeJS.Signals;
   /** w6784: the probe guard's kind for a timed program (server/probeGuard.ts); default: its program, arguments and folder. */
   probe?: string;
   /** Start it as a process group of its own (a Mac or Linux), so it can be ended with all it started (w5616). */

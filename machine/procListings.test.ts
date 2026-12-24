@@ -5,6 +5,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { memOfPids } from './procMemory.ts';
+import { runQuiet, runQuietEnv } from './sharedCaches.ts';
 import { procPlaces } from '../server/procPlaces.ts';
 import { useSpawnThread } from '../server/spawnThread.ts';
 import { TYPEPERF_COMMIT_ARGS, TypeperfGate, WIN_COMMIT_SCRIPT, parseTypeperfCommit, parseWinCommit } from '../server/system.ts';
@@ -274,7 +276,7 @@ test('w10912 (Windows): the helper, built with the in-box csc, lists what WMI li
   assert.notEqual((await d.run(exe, ['nonsense'], 15_000)).code, 0);
 });
 
-test("w9235: reading where processes run from starts no program on the daemon's own loop", async () => {
+async function offLoop(work: () => Promise<void>): Promise<void> {
   const real = childProcess.execFile;
   const started: string[] = [];
   childProcess.execFile = ((cmd: string) => {
@@ -284,13 +286,34 @@ test("w9235: reading where processes run from starts no program on the daemon's 
   syncBuiltinESMExports();
   useSpawnThread('thread', () => {});
   try {
-    const places = await procPlaces();
+    await work();
     assert.deepEqual(started, []);
-    const mine = places?.find((p) => p.pid === process.pid)?.exe;
-    assert.equal(mine && fs.realpathSync(mine), fs.realpathSync(process.execPath));
   } finally {
     useSpawnThread(false);
     childProcess.execFile = real;
     syncBuiltinESMExports();
   }
+}
+
+test("w9235: reading where processes run from starts no program on the daemon's own loop", () =>
+  offLoop(async () => {
+    const mine = (await procPlaces())?.find((p) => p.pid === process.pid)?.exe;
+    assert.equal(mine && fs.realpathSync(mine), fs.realpathSync(process.execPath));
+  }));
+
+test("w9235: the daemon's cache and memory programs start off its own loop, and answer as before", () =>
+  offLoop(async () => {
+    const env = { ...process.env, FF_W9235: 'seen' };
+    const good = await runQuietEnv(process.execPath, ['-e', 'console.log(process.env.FF_W9235)'], env);
+    assert.equal(good.out.trim(), 'seen');
+    assert.equal(good.error, undefined);
+    const bad = await runQuiet(process.execPath, ['-e', 'console.error("why"); process.exit(3)'], 60_000);
+    assert.equal(bad.error, 'why');
+    assert.match((await runQuiet(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], 300)).error ?? '', /^still waiting/);
+    if (process.platform === 'win32') assert.ok(((await memOfPids(process.platform, [process.pid])).get(process.pid) ?? 0) > 0);
+  }));
+
+test('w9235: the files whose one-shot programs run in the daemon call no execFile of their own', () => {
+  const files = ['machine/sharedCaches.ts', 'machine/procMemory.ts', 'machine/csHelper.ts', 'machine/noFollowDelete.ts', 'machine/uvDirWin.ts', 'machine/runnerCopy.ts', 'machine/compileCacheBreaker.ts', 'server/agentPython.ts', 'server/procPlaces.ts'];
+  for (const f of files) assert.doesNotMatch(fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8'), /import \{[^}]*\bexecFile\b[^}]*\} from 'node:child_process'/, f);
 });

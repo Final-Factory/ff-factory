@@ -1,7 +1,7 @@
 // w10898: what given processes hold in memory now, on every OS, for the choice of which builds run beside a CI job.
 
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import { execFileOffThread } from '../server/spawnThread.ts';
 
 const KB_PER_GB = 1024 ** 2;
 
@@ -41,10 +41,10 @@ export async function memOfPids(platform: NodeJS.Platform, pids: number[]): Prom
   const opts = { timeout: 20_000, windowsHide: true };
   return new Promise((done) => {
     if (platform === 'win32') {
-      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsQuery(pids)], opts, (_e, out) => done(parseByteLines(String(out ?? ''))));
+      execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsQuery(pids)], opts, (_e, out) => done(parseByteLines(String(out ?? ''))));
     } else {
       // `ps` exits 1 when one of the pids is gone and still prints the others
-      execFile('ps', ['-o', 'pid=,rss=', '-p', pids.join(',')], opts, (_e, out) => done(parsePsMem(String(out ?? ''))));
+      execFileOffThread('ps', ['-o', 'pid=,rss=', '-p', pids.join(',')], opts, (_e, out) => done(parsePsMem(String(out ?? ''))));
     }
   });
 }

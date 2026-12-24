@@ -5,8 +5,8 @@
 // threadpool thread for good. On LothDesktop's ReFS V: (Node 24.22.1) it also followed a junction anywhere in the folder, since
 // lstat calls one a folder there (measured by the w8255 reviewer). A job can write the runner's folder while it is copied (the
 // move copies while the runner is idle, and a job may come meanwhile), so every look and every open here holds against a swap.
-import { execFile } from 'node:child_process';
 import path from 'node:path';
+import { execFileOffThread } from '../server/spawnThread.ts';
 
 /**
  * The child copyRunnerFolder runs (plain JavaScript for `node -e`). It enters the source folder and walks it one level at a time
@@ -157,7 +157,7 @@ export type CopyTestSwap = { rel: string; kind: 'link' | 'dirlink' | 'fifo'; tar
 export function copyRunnerFolder(src: string, dest: string, opts: { skipTop?: Iterable<string>; timeoutMs?: number; test?: CopyTestSwap } = {}): Promise<void> {
   const arg = JSON.stringify({ src: path.resolve(src), dest: path.resolve(dest), skipTop: [...(opts.skipTop ?? [])], test: opts.test });
   return new Promise((resolve, reject) => {
-    execFile(process.execPath, ['-e', COPY_CHILD, arg], { timeout: opts.timeoutMs ?? 15 * 60_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16 }, (err, _out, stderr) => {
+    execFileOffThread(process.execPath, ['-e', COPY_CHILD, arg], { timeout: opts.timeoutMs ?? 15 * 60_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16 }, (err, _out, stderr) => {
       if (!err) return resolve();
       const why = String(stderr).trim().split('\n').slice(-1)[0] || err.message;
       const e = err as { killed?: boolean; code?: unknown };

@@ -1,8 +1,8 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON } from './daemonPythonPin.ts';
 import { agentUvDir, LEFTOVER_MS, labelsProblem, pinnedUvReady, tree, type AgentUvGhDeps } from './agentUvGh.ts';
+import { execFileOffThread } from './spawnThread.ts';
 
 /**
  * The agents' python (w7004 step 6, docs/worker-install.md "The agent tools"): CPython DAEMON_PYTHON.version, the daemon's
@@ -142,7 +142,7 @@ export function agentPythonLookup(
 
 function runUvDefault(uv: string, args: string[], env: NodeJS.ProcessEnv): Promise<Ran> {
   return new Promise((resolve) => {
-    execFile(uv, args, { encoding: 'utf8', timeout: 15 * 60_000, windowsHide: true, env, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
+    execFileOffThread(uv, args, { encoding: 'utf8', timeout: 15 * 60_000, windowsHide: true, env, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
       const code = e ? (typeof (e as { code?: unknown }).code === 'number' ? ((e as { code: number }).code) : 1) : 0;
       resolve({ code, stdout: stdout ?? '', stderr: stderr ? stderr : e ? e.message : '' });
     });

@@ -1,5 +1,4 @@
 import { bareEnv } from './maxEventsFence.ts';
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +10,7 @@ import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_GITLEAKS_FOLDER, DAEMON_SHE
 import { fencedArgv, type WorkerFence } from '../server/workerFence.ts';
 import { isExplicitMedium } from './lowIntegrity.ts';
 import { FF_LANDLOCK } from './writeLock.ts';
+import { execFileOffThread } from '../server/spawnThread.ts';
 
 /**
  * The machine's shared caches inside the worker install folder (w5281). Before it, every `uv run --with pillow ...` the
@@ -618,7 +618,7 @@ export class UvCachePruner {
 /** Runs a command with a timeout, low and hidden; the error text when it failed or timed out. */
 export function runQuiet(bin: string, args: string[], timeoutMs: number): Promise<{ out: string; error?: string }> {
   return new Promise((resolve) => {
-    execFile(bin, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
+    execFileOffThread(bin, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
       const out = `${stdout ?? ''}\n${stderr ?? ''}`;
       if (e) resolve({ out, error: (e as NodeJS.ErrnoException & { killed?: boolean }).killed ? `still waiting after ${Math.round(timeoutMs / 60_000)} min (another uv process holds the cache); tried again next turn` : String(stderr || e.message).trim() });
       else resolve({ out });
@@ -1151,7 +1151,7 @@ export async function copyUvCacheEntries(from: string, to: string, o: { trustedA
   }
   const out = await new Promise<string>((resolve, reject) => {
     // r423 m3: none of the daemon's tokens or keys reach a child the workers' rights could open; PATH finds python3 or sandbox-exec.
-    execFile(cmd, argv, { timeout: o.timeoutMs ?? UV_COPY_TIMEOUT_MS, maxBuffer: 1 << 20, windowsHide: true, env: { ...bareEnv(), ...(process.env.PATH ? { PATH: process.env.PATH } : {}) } }, (err, stdout, stderr) => {
+    execFileOffThread(cmd, argv, { timeout: o.timeoutMs ?? UV_COPY_TIMEOUT_MS, maxBuffer: 1 << 20, windowsHide: true, env: { ...bareEnv(), ...(process.env.PATH ? { PATH: process.env.PATH } : {}) } }, (err, stdout, stderr) => {
       if (err) reject(new Error(`the copy failed (${err.killed ? 'timed out' : `exit ${err.code}`}): ${copyFailure(String(stderr) || err.message)}`));
       else resolve(String(stdout));
     });
@@ -1343,7 +1343,7 @@ export function workerWritable(p: string, root: string, appDir: string): boolean
 /** runQuiet with an environment. */
 export function runQuietEnv(bin: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs = UV_PRUNE_TIMEOUT_MS): Promise<{ out: string; error?: string }> {
   return new Promise((resolve) => {
-    execFile(bin, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
+    execFileOffThread(bin, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
       resolve({ out: `${stdout ?? ''}\n${stderr ?? ''}`, ...(e ? { error: String(stderr || e.message).trim() } : {}) });
     });
   });
