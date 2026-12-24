@@ -597,7 +597,7 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       const read = b.ref ? f.ci?.(b.ref, b.head) : undefined;
       // w10890: the time our own queue held its run back is not the run's: the 6 h limit counts from its admission.
       const heldUntil = Date.parse(b.heldUntil ?? '') || 0;
-      const ranFor = f.now - Math.max(at, heldUntil);
+      const sinceAdmitted = f.now - Math.max(at, heldUntil);
       // w10890: merge on green needs no worker, and one whose computer is on hold, paused or offline cannot look at a slow or
       // unread CI: the wait stays (in the queue, merged on green), and is given to the worker once its computer is back.
       const away = b.mergeOnGreen ? f.workerAway?.(b.mergeOnGreen.session) : undefined;
@@ -655,9 +655,9 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       if (u && unreadableFor >= CI_UNREADABLE_MS) return { state: 'clear', why: `FF Factory could not read CI on ${b.ref} for ${Math.round(unreadableFor / 60_000)} min (${u.why}), so its worker checks CI itself` };
       // w1094: a run hung past its limit wakes the worker that waits on it (it looks for itself), never a silent stall.
       const open = c?.text ?? `CI on ${b.ref} is running`;
-      if (ranFor < BLOCKER_STUCK_MS.ci!) return { state: 'open', why: open };
-      if (away) return { state: 'open', why: `${open} for ${since(ranFor)}; its worker looks at it once it can run (${away}), and FF Factory merges it if it passes first` };
-      return { state: 'clear', why: `${open} for ${since(ranFor)}: CI has not finished in ${since(BLOCKER_STUCK_MS.ci!)}, so its worker looks at it itself` };
+      if (sinceAdmitted < BLOCKER_STUCK_MS.ci!) return { state: 'open', why: open };
+      if (away) return { state: 'open', why: `${open} for ${since(sinceAdmitted)}; its worker looks at it once it can run (${away}), and FF Factory merges it if it passes first` };
+      return { state: 'clear', why: `${open} for ${since(sinceAdmitted)}: CI has not finished in ${since(BLOCKER_STUCK_MS.ci!)}, so its worker looks at it itself` };
     }
     case 'pr': {
       const p = b.ref ? f.pr?.(b.ref) : undefined;
