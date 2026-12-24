@@ -337,7 +337,7 @@ daemon.json `"env"`.
 running with nobody waiting: on 2026-12-24 six held 23.5 GB on BEAST. `FF_ABANDONED_GIT` (in the daemon's environment, daemon.json `env`) says
 what a daemon does with the ones its own git left: `log` (the default) writes `abandoned git: ... would be ended` to its log, `end` ends them,
 `off` does neither. They are looked for every 5 minutes, and must be seen so for 10 (`machine/abandonedGit.ts`, whose
-header lists what proves one abandoned; whatever cannot be read is kept). A line every 6 hours says how many were found, none included. A worker's
+header lists what proves one abandoned; whatever cannot be read is kept). A line 15 minutes after a daemon's first look, then every 6 hours, says how many were found, none included, and how many left-over files in how many clones. A worker's
 own git is the leftover reaper's, and a person's carries no mark, so it is kept. A light folder's delete check fetches from a remote only when the folder has
 commits nothing fetched before accounts for: first the remote's commits alone (no files), then the files only when that does not
 answer, each into a folder of its own in the clone's objects (`tmp_ff-fetch-*`), so a fetch cut off leaves nothing among the clone's packs. After one that

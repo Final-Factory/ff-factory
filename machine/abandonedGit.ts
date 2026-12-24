@@ -29,6 +29,8 @@ export const GRACE_MS = 10 * 60_000;
 export const LOOK_EVERY_MS = 5 * 60_000;
 /** Said this often even when there are none, so "none" can be told from "not looking". */
 export const SUMMARY_EVERY_MS = 6 * 60 * 60_000;
+/** The first one, this long after the first look: daemons start again every 1 to 3 hours on a busy day, and a line only every 6 hours never came. */
+export const FIRST_SUMMARY_MS = 15 * 60_000;
 
 const READS = new Set(['fetch', 'fetch-pack', 'remote-http', 'remote-https', 'index-pack', 'unpack-objects', 'ls-remote', 'rev-list']);
 /** Git's own options that take the next argument as their value. */
@@ -121,6 +123,7 @@ export class AbandonedGitFinder {
   private found = 0;
   private summaryAt?: number;
   private filesAt?: number;
+  private filesSaid = 'left-over files not looked for yet';
 
   constructor(d: AbandonedGitDeps) {
     this.d = d;
@@ -160,9 +163,9 @@ export class AbandonedGitFinder {
       const due = all.filter((g) => now - this.first.get(key(g))! >= GRACE_MS && !(mode === 'end' ? this.ended : this.said).has(key(g)));
       if (due.length) await this.act(due, mode, now);
       if (this.filesAt === undefined || now - this.filesAt >= FILES_EVERY_MS) await this.files(mode, now);
-      this.summaryAt ??= now;
+      this.summaryAt ??= now - SUMMARY_EVERY_MS + FIRST_SUMMARY_MS;
       if (now - this.summaryAt >= SUMMARY_EVERY_MS) {
-        this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line (${mode}, w11147)`);
+        this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line; ${this.filesSaid} (${mode}, w11147)`);
         this.looks = this.found = 0;
         this.summaryAt = now;
       }
@@ -180,15 +183,21 @@ export class AbandonedGitFinder {
     this.filesAt = now;
     const pids = new Set(procs.map((p) => p.pid));
     const o = { now, host: os.hostname(), alive: (pid: number) => pids.has(pid) };
-    for (const clone of await this.d.clones()) {
+    const clones = await this.d.clones();
+    let files = 0;
+    let unread = 0;
+    for (const clone of clones) {
       try {
         const left = await leftFiles(clone, o);
+        files += left.length;
         const did = left.length && mode === 'end' ? await removeLeft(clone, left, o) : undefined;
         for (const f of left) this.d.log(`abandoned git: ${did ? did.get(f.path) : 'would be deleted'}: ${f.path}, ${Math.round(f.bytes / 1024 ** 2)} MB, untouched since ${new Date(f.at).toISOString()} (w11147)`);
       } catch (e) {
+        unread++;
         this.d.log(`abandoned git: could not look through ${clone}: ${(e as Error).message.slice(0, 200)} (w11147)`);
       }
     }
+    this.filesSaid = `${files} left-over file(s) in ${clones.length} clone(s) at ${new Date(now).toISOString()}${unread ? `, ${unread} not readable` : ''}`;
   }
 
   /** ps rounds a start to a second, one way or the other: off Windows a process is told by its pid and command line. */
