@@ -134,6 +134,8 @@ test('w10991: a git stopped at its time limit has not said there is no work', as
   const dir = repo(path.join(session(t), 'ffu'), REAL);
   const stopped = async (): Promise<string> => { throw Object.assign(new Error('stopped'), { killed: true, signal: 'SIGTERM' }); };
   assert.deepEqual(await ownUnpushedWork(dir, stopped, 1000), ['git did not answer in time']);
+  const scan = async (): Promise<string> => { throw Object.assign(new Error('scan'), { code: 128, scanTimedOut: true }); };
+  assert.deepEqual(await ownUnpushedWork(dir, scan, 1000), ['git did not answer in time'], "the fence's own look at the config");
   const refused = async (): Promise<string> => { throw Object.assign(new Error('fatal'), { killed: false, code: 128 }); };
   assert.deepEqual(await ownUnpushedWork(dir, refused, 1000), []);
 });
@@ -157,6 +159,24 @@ test('w10991: a repository inside a folder the clone tracks, and one git cannot 
     for (const why of [unpushedWorkWhy, localWorkWhy]) assert.match((await why(outer)) ?? '', /clone target\/proto: its git state could not be read/, file);
     fs.writeFileSync(p, was);
   }
+});
+
+test('w10991: a submodule git cannot read keeps the clone; a half-deleted repository without objects does not', async (t) => {
+  const s = session(t);
+  const outer = pushed(s);
+  const sub = repo(path.join(outer, 'sub'), REAL);
+  git(outer, REAL, 'add', 'sub');
+  git(outer, REAL, 'commit', '-qm', 'sub');
+  git(outer, REAL, 'push', '-q');
+  assert.match((await unpushedWorkWhy(outer)) ?? '', /submodule sub: 1 commit on no remote/);
+  const head = path.join(sub, '.git', 'HEAD');
+  fs.writeFileSync(head, '');
+  for (const why of [unpushedWorkWhy, localWorkWhy]) assert.match((await why(outer)) ?? '', /submodule sub: its git state could not be read/);
+
+  const other = pushed(s, 'other');
+  put(path.join(other, 'target', 'half', '.git', 'config'), '');
+  put(path.join(other, 'target', 'empty', '.git'), '');
+  assert.equal(await unpushedWorkWhy(other), undefined);
 });
 
 test('w10991: a worktree in it whose git folder is gone holds no commit', async (t) => {

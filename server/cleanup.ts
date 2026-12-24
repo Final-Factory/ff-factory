@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gitExecFile } from './safeGit.ts';
+import { gitExecFile, isScanTimeout } from './safeGit.ts';
 import type { CleanupPolicy } from './config.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from '../shared/types.ts';
 import type { StaleOutputSettings } from './staleOutput.ts';
@@ -621,7 +621,7 @@ const GIT_LATE = 'git did not answer in time';
 /** Whether git was ended before it answered (its time limit, or more output than is read), not refused. */
 const gitWasStopped = (e: unknown): boolean => {
   const x = e as { killed?: boolean; signal?: string | null; code?: unknown };
-  return !!x.killed || !!x.signal || x.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+  return isScanTimeout(e) || !!x.killed || !!x.signal || x.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
 };
 
 /** The commits on no remote and the stashes of a clone itself, not of the ones inside it. */
@@ -706,6 +706,21 @@ export async function clonesInside(dir: string, skip: string[] = [], entries = I
 
 const samePath = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
 
+/** Whether `repo`'s `.git` holds no object, so no commit: an empty file, or a folder a test on Windows left half deleted. */
+function noObjects(repo: string): boolean {
+  try {
+    const dotGit = path.join(repo, '.git');
+    const st = fs.lstatSync(dotGit);
+    if (st.isFile()) return st.size === 0;
+    if (!st.isDirectory()) return false;
+    const objects = path.join(dotGit, 'objects');
+    if (!fs.existsSync(objects)) return true;
+    return !fs.readdirSync(objects, { withFileTypes: true, recursive: true }).some((e) => !e.isDirectory());
+  } catch {
+    return false;
+  }
+}
+
 /** Whether `repo` is a worktree or submodule whose git folder is gone: it holds no commit. */
 function linkedToNothing(repo: string): boolean {
   try {
@@ -762,6 +777,17 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
   };
   const used: string[] = [];
   const subs: string[] = [];
+  let common = '';
+  let gitDir = '';
+  await part('its git folder', async () => {
+    [gitDir = '', common = ''] = (await run(['-C', dir], 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).trim().split('\n');
+  });
+  /** Why a repository inside this one cannot be judged: git passes over a broken `.git` and answers for the clone around it. */
+  const unreadInside = async (repo: string): Promise<string | undefined> => {
+    if (untracked && noObjects(repo)) return undefined;
+    const own = await run(['-C', repo], 'rev-parse', '--path-format=absolute', '--git-dir').then((o) => o.trim(), () => '');
+    return !own || same(own, gitDir) ? 'its git state could not be read' : undefined;
+  };
   await part('its submodules', async () => {
     for (const e of (await run(['-C', dir], 'ls-files', '-s', '-z')).split('\0')) {
       if (!e.startsWith('160000 ')) continue;
@@ -771,14 +797,9 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
       if (!st) continue;
       subs.push(sub);
       used.push(st.isFile() ? path.resolve(sub, /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, 'utf8'))?.[1] ?? '.git') : dotGit);
-      const why = await which(sub, timeoutMs, depth + 1);
+      const why = (await unreadInside(sub)) ?? (await which(sub, timeoutMs, depth + 1));
       if (why) work.push(`submodule ${path.relative(dir, sub).replace(/\\/g, '/')}: ${why}`);
     }
-  });
-  let common = '';
-  let gitDir = '';
-  await part('its git folder', async () => {
-    [gitDir = '', common = ''] = (await run(['-C', dir], 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).trim().split('\n');
   });
   const gitDirs: string[] = [];
   const unread: string[] = [];
@@ -826,7 +847,7 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
     const name = `submodule git folder ${path.relative(dir, gd).replace(/\\/g, '/')}`;
     await part(name, async () => {
       const n: string[] = [];
-      const ahead = Number((await run(['--git-dir', gd], 'rev-list', '--count', 'HEAD', '--not', '--remotes').catch((e) => {
+      const ahead = Number((await run(['--git-dir', gd], 'rev-list', '--count', 'HEAD', '--branches', '--not', '--remotes').catch((e) => {
         // A git folder whose HEAD has no commit yet fails here; unpushedWorkWhy counts that as none, localWorkWhy as unknown.
         if (untracked && !gitWasStopped(e)) return '0';
         throw e;
@@ -844,14 +865,8 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
     for (const { repo, bare } of inner.repos) {
       const name = `clone ${path.relative(dir, repo).replace(/\\/g, '/')}`;
       if (!bare && linkedToNothing(repo) && untracked) continue;
-      // Git passes over a broken `.git` and answers for the clone around it.
-      const own = await run(['-C', repo], 'rev-parse', '--path-format=absolute', '--git-dir').then((o) => o.trim(), () => '');
-      if (!own || same(own, gitDir)) {
-        work.push(`${name}: its git state could not be read`);
-        continue;
-      }
       // A bare repository has no files to be uncommitted.
-      const why = await (bare ? unpushedWorkWhy : which)(repo, timeoutMs, depth + 1);
+      const why = (await unreadInside(repo)) ?? (await (bare ? unpushedWorkWhy : which)(repo, timeoutMs, depth + 1));
       if (why) work.push(`${name}: ${why}`);
     }
     if (inner.unread) work.push(`not every folder in it could be searched for clones (${inner.unread})`);
