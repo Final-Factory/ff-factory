@@ -20,7 +20,6 @@ export const CLOSED_CLONE_DEFAULT: ClosedCloneMode = 'on';
 /** Unused this long, or this long while the disk is low, before it goes. */
 export const CLOSED_CLONE_MS = 24 * 3600_000;
 export const CLOSED_CLONE_LOW_MS = 6 * 3600_000;
-const MIN_BYTES = 50e6;
 /** A clone unchanged since it was judged is judged again after this long. */
 const MEMO_MS = 6 * 3600_000;
 
@@ -194,7 +193,6 @@ export interface ClosedClonesDeps {
   now?: () => number;
   /** No clone is begun past this time: the next pass goes on. */
   until?: number;
-  minBytes?: number;
 }
 
 /** One pass. Answers the clones removed (or, without `act`, that would be tried). Never throws. */
@@ -226,8 +224,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         // Without such work the closed worker's own rule takes it (installLeftovers.ts closedSession).
         const work = await unpushedWorkWhy(dir, 60_000);
         const bytes = work ? await d.size(dir) : 0;
-        // One whose rescue was begun is finished whatever its size.
-        if (!work || (bytes < (d.minBytes ?? MIN_BYTES) && !fs.existsSync(path.join(dir, '.git', RESCUE_BEGUN)))) {
+        if (!work) {
           say(dir, '');
           continue;
         }
