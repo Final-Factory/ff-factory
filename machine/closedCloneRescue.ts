@@ -1,0 +1,288 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
+import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
+import type { MoveRescueCheckout } from '../server/moveRescue.ts';
+import { clonesIn } from './moveRescue.ts';
+import { CLONE_NOTE, type CloneMemo, cloneGit, lastUsed, lookWhy, reason, restoreFiles, structureWhy, trulyWithin, workerFolders } from './pausedClones.ts';
+
+/**
+ * w10337: the git clones of workers whose requests all closed, kept with no age limit because a commit or stash in them is on no
+ * remote (server/cleanup.ts unpushedWorkWhy). On m3 (2026-12-24) one such FFU checkout held 3.95 GB for twelve edited files and
+ * one commit of a pull request long merged. This rule saves that work first, edits, untracked files, and every local branch and
+ * stash that origin lacks (a clone where only a tag holds a commit stays; ignored files are not saved), to `rescue/move/closed-<session>-...` branches on the clone's own private GitHub repository, by the rescue a moved
+ * worker gets (moveRescue.ts rescueCheckout), and removes the clone only once the push landed whole. A public repository's clone
+ * stays: a push there cannot be taken back. Every OS.
+ */
+export type ClosedCloneMode = 'off' | 'warn' | 'on';
+export const CLOSED_CLONE_DEFAULT: ClosedCloneMode = 'warn';
+/** Unused this long, or this long while the disk is low, before it goes. */
+export const CLOSED_CLONE_MS = 24 * 3600_000;
+export const CLOSED_CLONE_LOW_MS = 6 * 3600_000;
+const MIN_BYTES = 50e6;
+/** A clone unchanged since it was judged is judged again after this long. */
+const MEMO_MS = 6 * 3600_000;
+
+/** daemon.json `closedCloneRescueMode`: "on" saves and removes, "warn" only logs, "off" does neither (the way back). A value it does not know is "warn". */
+export function closedCloneMode(v: unknown): ClosedCloneMode {
+  if (v === undefined) return CLOSED_CLONE_DEFAULT;
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  return s === 'on' || s === 'off' ? s : 'warn';
+}
+
+export function closedCloneModeLine(v: unknown): string {
+  return `clean-up: closed workers' unpushed clones rule ${closedCloneMode(v)}${v === undefined ? ' (the default)' : ` (daemon.json closedCloneRescueMode ${JSON.stringify(v)})`} (w10337)`;
+}
+
+/** Why a rescue does not prove that all of the checkout's work is on GitHub; undefined when it does. */
+export function notSaved(r: MoveRescueCheckout): string | undefined {
+  if (r.error) return r.error;
+  if (r.othersError) return `its other branches could not be read (${r.othersError})`;
+  if (r.othersLeftOut) return `${r.othersLeftOut} of its branches and stashes were too many to save`;
+  if (r.othersEarlier) return 'some of its branches or stashes were left out';
+  if (!r.head) return 'it has no commit';
+  if (r.rescue) return r.rescue.pushed ? undefined : `the push failed (${r.rescue.error ?? 'no reason given'})`;
+  return r.dirty || r.unpushed || r.others?.length ? 'nothing was saved' : undefined;
+}
+
+const read = (p: string) => {
+  try {
+    return fs.readFileSync(p, 'utf8');
+  } catch {
+    return '';
+  }
+};
+const real = (p: string) => {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return undefined;
+  }
+};
+
+/** A repository with no checkout, or a git folder kept beside one. */
+const isBare = (dir: string) => !fs.existsSync(path.join(dir, '.git')) && ['HEAD', 'objects', 'refs'].every((n) => fs.existsSync(path.join(dir, n)));
+
+/** The clones and worktrees among `all` that `dir` cannot go without breaking: they borrow its objects, live in its git folder or fetch from it. */
+export function dependents(dir: string, all: readonly string[]): string[] {
+  const inDir = (p: string) => [p, real(p)].some((x) => x && [dir, real(dir)].some((d) => d && (norm(x) === norm(d) || within(x, d))));
+  return all.filter((o) => {
+    if (norm(o) === norm(dir)) return false;
+    const dot = isBare(o) ? o : path.join(o, '.git');
+    const objects = path.join(dot, 'objects');
+    const file = fs.statSync(dot, { throwIfNoEntry: false })?.isFile() ? /^gitdir:\s*(.+)$/m.exec(read(dot))?.[1] : undefined;
+    const paths = [
+      ...(file ? [path.resolve(o, file.trim())] : []),
+      ...read(path.join(objects, 'info', 'alternates')).split(/\r?\n/).filter(Boolean).map((l) => path.resolve(objects, l.trim())),
+      ...[...read(path.join(dot, 'config')).matchAll(/^\s*(?:url|worktree)\s*=\s*"?(?:file:\/\/)?([^"\n]+)/gim)].map((m) => path.resolve(o, m[1]!.trim())),
+    ];
+    return paths.some(inDir);
+  });
+}
+
+/**
+ * Every folder under `top` that holds a .git or is a bare repository, in build folders and in other clones too, down to `depth`.
+ * `cut`: some folder was never looked at (the walk ran out of `entries`, or could not read one), so a clone may be missing from
+ * the list. With `skip`, the look around the workers' temp folders (sandboxes, build slots, light folders): not into the folders
+ * it names, into a clone it found, or below `depth`, none of which makes it cut.
+ */
+export async function gitFolders(top: string, depth = 12, entries = 1_000_000, skip?: (dir: string) => boolean): Promise<{ dirs: string[]; cut: boolean }> {
+  const dirs: string[] = [];
+  let cut = false;
+  const walk = async (dir: string, left: number): Promise<void> => {
+    if (skip && left < 0) return;
+    const names = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => undefined);
+    if (!names || (entries -= names.length) < 0 || left < 0) return void (cut = true);
+    if (names.some((n) => n.name === '.git') || ['HEAD', 'objects', 'refs'].every((x) => names.some((n) => n.name === x))) {
+      dirs.push(dir);
+      if (skip) return;
+    }
+    for (const n of names) if (n.isDirectory() && n.name !== '.git' && !skip?.(path.join(dir, n.name))) await walk(path.join(dir, n.name), left - 1);
+  };
+  await walk(top, depth);
+  return { dirs, cut };
+}
+
+/** Folders outside the workers' temp folders that hold no clone and hundreds of thousands of files. */
+const HEAVY = /^(?:library|node_modules|target|temp|obj)$/i;
+const AROUND_DEPTH = 6;
+
+/**
+ * What the clone holds, in a form that changes with any edit: refs, stashes, index, and each changed or untracked file's size and
+ * times. Read before the push and after it: whatever was written in between is not in the push.
+ */
+export async function cloneState(dir: string): Promise<string> {
+  const at = (p: string) => {
+    const st = fs.lstatSync(p, { throwIfNoEntry: false });
+    return st ? `${st.size} ${st.mtimeMs} ${st.ctimeMs}` : '-';
+  };
+  const status = await cloneGit(dir, ['status', '--porcelain', '-z', '--untracked-files=all'], 5 * 60_000);
+  const files = status.split('\0').filter(Boolean).flatMap((l) => [`${l} ${at(path.join(dir, l.slice(3)))}`]);
+  const git = (...a: string[]) => cloneGit(dir, a).catch(() => '');
+  return [await git('rev-parse', 'HEAD'), await git('symbolic-ref', '-q', 'HEAD'), await git('for-each-ref'), await git('stash', 'list', '--format=%H'), at(path.join(dir, '.git', 'index')), ...files].join('\n');
+}
+
+const hasLfs = (dir: string) => cloneGit(dir, ['lfs', 'version'], 15_000).then(() => true, () => false);
+
+/** What the rescue would leave behind without saying so: a commit only a tag holds, or LFS files this machine cannot push. */
+async function wouldMiss(dir: string, lfs: (dir: string) => Promise<boolean>): Promise<string | undefined> {
+  const tagged = Number(await cloneGit(dir, ['rev-list', '--count', '--tags', '--not', '--branches', '--remotes', 'HEAD']));
+  if (tagged) return `${tagged} commit${tagged === 1 ? '' : 's'} only a tag holds, which the rescue does not push`;
+  if (await cloneGit(dir, ['config', '--get', 'lfs.storage']).catch(() => '')) return 'it keeps its LFS files in another folder';
+  const objects = path.join(dir, '.git', 'lfs', 'objects');
+  return fs.existsSync(objects) && fs.readdirSync(objects).length && !(await lfs(dir)) ? 'it holds LFS files, and git-lfs does not run here to push them' : undefined;
+}
+
+/** Left in a clone's git folder once its work is pushed, right before its delete: a delete cut short is finished by a later pass. */
+export const SAVED_MARK = 'ff-work-saved';
+
+export interface ClosedClonesDeps {
+  root: string;
+  tempRoots: string[];
+  /** The temp folders of workers whose requests all closed. */
+  closed: string[];
+  low: boolean;
+  /** Whether that folder's worker is still closed: asked again right before the push and the delete. */
+  still: (session: string) => boolean;
+  /** The first running process that names a folder; throws when the processes cannot be read. */
+  user: (dir: string) => Promise<string | undefined>;
+  /** Why the clean-up may never delete a folder (cleanup.ts neverDelete), or undefined. */
+  guard: (dir: string) => string | undefined;
+  /** Bytes the folder's delete frees. */
+  size: (dir: string) => Promise<number>;
+  /** Whether its origin is a private GitHub repository; undefined when it cannot be told. */
+  isPrivate: (dir: string) => Promise<boolean | undefined>;
+  /** Saves the checkout to rescue branches (moveRescue.ts rescueCheckout with `save`). */
+  rescue: (dir: string, session: string) => Promise<MoveRescueCheckout>;
+  /** Whether git-lfs runs here: without it the push leaves LFS files out and still succeeds (server/gitHooks/pre-push). */
+  lfs?: (dir: string) => Promise<boolean>;
+  log: (line: string) => void;
+  /** Save and remove; false only says what would go. */
+  act: boolean;
+  seen?: CloneMemo;
+  now?: () => number;
+  /** No clone is begun past this time: the next pass goes on. */
+  until?: number;
+  minBytes?: number;
+}
+
+/** One pass. Answers the clones removed (or, without `act`, that would be tried). Never throws. */
+export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: string; bytes: number }[]> {
+  const done: { dir: string; bytes: number }[] = [];
+  const now = d.now ?? Date.now;
+  const late = () => d.until !== undefined && now() > d.until;
+  const seen: CloneMemo = d.seen ?? new Map();
+  for (const dir of seen.keys()) if (!fs.existsSync(path.join(dir, '.git'))) seen.delete(dir);
+  const say = (dir: string, line: string) => {
+    if (line && seen.get(dir)?.said !== line) d.log(line);
+    seen.set(dir, { used: lastUsed(dir), at: now(), said: line });
+  };
+  let every: { dirs: string[]; cut: boolean } | undefined;
+  for (const session of workerFolders(d.closed, d.tempRoots, d.root)) {
+    if (late()) break;
+    if (!d.still(session)) continue;
+    for (const dir of await clonesIn(session)) {
+      if (late()) break;
+      try {
+        if (d.act && hasCleanSuffix(dir) && fs.existsSync(path.join(dir, '.git', SAVED_MARK)) && !d.guard(dir) && trulyWithin(dir, d.root)) {
+          await removeTree(dir);
+          continue;
+        }
+        let used = lastUsed(dir);
+        const memo = seen.get(dir);
+        if (norm(dir) === norm(session) || hasCleanSuffix(dir) || now() - used < (d.low ? CLOSED_CLONE_LOW_MS : CLOSED_CLONE_MS)) continue;
+        if (memo && memo.used === used && now() - memo.at < MEMO_MS) continue;
+        // Without such work the closed worker's own rule takes it (installLeftovers.ts closedSession).
+        const work = await unpushedWorkWhy(dir, 60_000);
+        const bytes = work ? await d.size(dir) : 0;
+        if (!work || bytes < (d.minBytes ?? MIN_BYTES)) {
+          say(dir, '');
+          continue;
+        }
+        const what = `a closed worker's clone ${dir} (${(bytes / 1e9).toFixed(2)} GB, ${work})`;
+        const stays = (why: string) => say(dir, `${what} stays: ${why}`);
+        // Any clone in the install folder may borrow from this one, so all of them are looked for, once a pass.
+        if (!every) {
+          every = { dirs: [], cut: false };
+          for (const t of d.tempRoots) {
+            const g = await gitFolders(t);
+            every.dirs.push(...g.dirs);
+            every.cut ||= g.cut;
+          }
+          const temps = new Set(d.tempRoots.map(norm));
+          const g = await gitFolders(d.root, AROUND_DEPTH, 1_000_000, (p) => temps.has(norm(p)) || HEAVY.test(path.basename(p)));
+          every.dirs.push(...g.dirs);
+          every.cut ||= g.cut;
+        }
+        const inner = await gitFolders(dir);
+        // The stopped-worker rule took its files out (pausedClones.ts): they come back first, so all below sees the whole clone.
+        const emptied = fs.existsSync(path.join(dir, CLONE_NOTE));
+        const user0 = dependents(dir, every.dirs)[0];
+        const odd =
+          d.guard(dir) ??
+          structureWhy(dir) ??
+          (inner.dirs.some((c) => norm(c) !== norm(dir)) ? 'another clone is inside it' : inner.cut || every.cut ? 'not every folder could be looked at for clones that need it' : user0 ? `another clone lives off it (${user0})` : undefined) ??
+          (emptied ? undefined : await lookWhy(dir)) ??
+          (await wouldMiss(dir, d.lfs ?? hasLfs));
+        if (odd) {
+          stays(odd);
+          continue;
+        }
+        if ((await d.isPrivate(dir)) !== true) {
+          stays('its origin is not known to be a private GitHub repository, so its work cannot be pushed there');
+          continue;
+        }
+        const busy = await d.user(session);
+        if (busy) {
+          stays(`a running process names its folder (${busy.slice(0, 160)})`);
+          continue;
+        }
+        if (!d.act) {
+          say(dir, `would save to a rescue branch and remove ${what}`);
+          done.push({ dir, bytes });
+          continue;
+        }
+        if (!d.still(session)) break;
+        if (emptied) {
+          await restoreFiles(dir, d.user);
+          const other = await lookWhy(dir);
+          if (other) {
+            stays(other);
+            continue;
+          }
+          used = lastUsed(dir);
+        }
+        const state = await cloneState(dir);
+        const r = await d.rescue(dir, session);
+        const unsaved = notSaved(r);
+        if (unsaved) {
+          stays(`its work could not be saved: ${unsaved}`);
+          continue;
+        }
+        // The push took a while: whatever was written since is not in it.
+        const user = await d.user(session);
+        const why = user ? `a running process names its folder (${user.slice(0, 160)})` : !trulyWithin(dir, d.root) ? 'a link is on its way now' : lastUsed(dir) !== used || (await cloneState(dir)) !== state ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
+        if (why) {
+          stays(why);
+          continue;
+        }
+        const mark = path.join(dir, '.git', SAVED_MARK);
+        fs.writeFileSync(mark, '');
+        let refused = '';
+        const doomed = await renameAway(dir).catch((e) => ((refused = ` (${reason(e)})`), dir));
+        if (doomed === dir) {
+          fs.rmSync(mark, { force: true });
+          stays(`it could not be renamed${refused}`);
+          continue;
+        }
+        const refs = r.rescue ? [r.rescue.ref, ...(r.rescue.extra ?? []).map((x) => x.ref)].join(', ') : 'its remote, which has all of it';
+        d.log(`removing ${what}; its work is on ${refs}`);
+        await removeTree(doomed);
+        done.push({ dir, bytes });
+      } catch (e) {
+        d.log(`the closed worker's clone ${dir} could not be judged: ${reason(e)}`);
+      }
+    }
+  }
+  return done;
+}

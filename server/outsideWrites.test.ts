@@ -196,10 +196,13 @@ test('w9769: the voice setup keeps uv, its Python and Hugging Face inside the vo
 test('w9769: no FF Factory code starts Codex or names its home folder', () => {
   const repo = path.resolve(import.meta.dirname, '..');
   const CODEX = /CODEX_HOME|codex-runtimes|\.codex\/|\bspawn(?:Sync)?\(\s*['"`]codex['"`]|\bexecFile(?:Sync)?\(\s*['"`]codex['"`]/;
+  // It looks for session files in a deleted worker's home inside the root, to keep them (w10895): no write, no start, not ~/.codex.
+  const READS_ONLY = new Set(['machine/slotLeavings.ts']);
   const hits: string[] = [];
   for (const dir of ['machine', 'server', 'shared', 'scripts']) {
     for (const f of fs.readdirSync(path.join(repo, dir), { recursive: true }) as string[]) {
       if (!/\.(ts|sh|ps1|py)$/.test(f) || /\.test\.ts$/.test(f) || f.split(/[\\/]/).includes('node_modules')) continue;
+      if (READS_ONLY.has(`${dir}/${f.replace(/\\/g, '/')}`)) continue;
       if (CODEX.test(fs.readFileSync(path.join(repo, dir, f), 'utf8'))) hits.push(`${dir}/${f}`);
     }
   }

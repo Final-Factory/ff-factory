@@ -457,6 +457,8 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): 
     if (gitDir === common) {
       const stashes = await git('stash', 'list');
       if (stashes) work.push(n(stashes.split('\n').length, 'stash', 'stashes'));
+      const other = await otherRefWork(dir, git, timeoutMs);
+      if (other) work.push(other);
     }
     work.push(...(await submoduleWorkWhy(dir, localWorkWhy, timeoutMs, depth, false)));
     return work.length ? work.join(', ') : undefined;
@@ -466,8 +468,8 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): 
 }
 
 /**
- * What work a clone of a worker whose requests all closed holds that exists nowhere else (w3656): commits on no remote and
- * stashes only. Uncommitted changes do not count there: the request closed, so what it meant to keep was pushed or dropped,
+ * What work a clone of a worker whose requests all closed holds that exists nowhere else (w3656): commits on no remote (of
+ * HEAD, or of any other branch or tag: w10337) and stashes only. Uncommitted changes do not count there: the request closed, so what it meant to keep was pushed or dropped,
  * and LothDesktop kept 13.3 GB for "1 uncommitted change" (ffa-6b25d859/clone-3286) and 8.5 GB for 43,754 of them. A git
  * that cannot read the clone counts as no work either (a dozen red/green checkout copies on LothDesktop were kept forever
  * as "its git state could not be read"); only a count git gives keeps it.
@@ -534,9 +536,11 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
   const n = (k: number, one: string, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
   const work: string[] = [];
   let stashWhy: string | undefined;
+  let ownRefs = false;
   try {
     const [gitDir, common] = (await git('rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).split('\n');
     if (gitDir === common) {
+      ownRefs = true;
       const stashes = await git('stash', 'list');
       if (stashes) stashWhy = n(stashes.split('\n').length, 'stash', 'stashes');
     }
@@ -552,6 +556,14 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
     // no HEAD, or not readable: nothing git can show
   }
   if (stashWhy) work.push(stashWhy);
+  if (ownRefs) {
+    try {
+      const other = await otherRefWork(dir, git, timeoutMs);
+      if (other) work.push(other);
+    } catch {
+      // as above
+    }
+  }
   try {
     work.push(...(await submoduleWorkWhy(dir, unpushedWorkWhy, timeoutMs, depth, true)));
   } catch {
@@ -724,12 +736,15 @@ async function realChanges(dir: string, lines: string[], timeoutMs: number): Pro
   }
 }
 
-/** Runs git in `dir` with `input` on stdin (rev lists too long for a command line), off the event loop (w9564). */
+/**
+ * Runs git in `dir` with `input` on stdin (rev lists too long for a command line), off the event loop (w9564). It fetches
+ * nothing: a partial clone asked about 2,773 remote tips fetched each one it lacked, past any timeout (w10337).
+ */
 function gitWithInput(dir: string, args: string[], input: string, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) =>
     gitExecFile(
       ['--no-optional-locks', '-C', dir, ...args],
-      { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, input },
+      { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' }, input },
       (e, out, err) => (e ? reject(new Error(err.trim() || e.message || `git ${args[0]} failed`)) : resolve(String(out).trim())),
     ),
   );
@@ -953,6 +968,73 @@ export function localRemotePath(url: string, base: string): string | undefined {
   return path.resolve(base, url);
 }
 
+/** A clone's remote URLs, and the tips each remote has at this moment that this clone has the objects of. */
+async function remoteTipsNow(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<{ urls: string[]; have: string[] }> {
+  const NL = '\n';
+  const tips = new Set<string>();
+  const urls = [
+    ...new Set(
+      // The URLs as configured: `remote -v` shows them after url.<base>.insteadOf, which hides a GitHub remote's name.
+      (await git('config', '--get-regexp', '^remote\\..*\\.url$').catch(() => ''))
+        .split(NL)
+        .map((l) => l.replace(/^\S+\s+/, '').trim())
+        .filter(Boolean),
+    ),
+  ];
+  for (const url of urls) {
+    const local = localRemotePath(url, dir);
+    const refs = local
+      ? fs.existsSync(local)
+        ? await gitWithInput(local, ['for-each-ref', '--format=%(objectname)'], '', timeoutMs).catch(() => '')
+        : ''
+      : await gitWithInput(dir, ['ls-remote', '--heads', '--tags', url], '', timeoutMs).catch(() => '');
+    for (const line of refs.split(NL)) {
+      const sha = line.split(/\s/)[0];
+      if (sha && /^[0-9a-f]{40,64}$/.test(sha)) tips.add(sha);
+    }
+  }
+  const have = tips.size
+    ? (await gitWithInput(dir, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], [...tips].join(NL) + NL, timeoutMs))
+        .split(NL)
+        .filter((l) => / (commit|tag)$/.test(l))
+        .map((l) => l.split(' ')[0]!)
+    : [];
+  return { urls, have };
+}
+
+/**
+ * w10337: what a clone's other branches and its tags hold that neither HEAD nor any remote does, in words ("2 commits of
+ * branch side on no remote"), or undefined. Only HEAD was counted, so a clone whose HEAD was pushed went with the commits of
+ * a branch its worker had switched away from. A branch whose pull request merged, or whose tip GitHub has, holds none
+ * (tipVerified, as for HEAD). Stops at the first ref that holds work: one is enough to keep the clone. Once a first count
+ * found such commits, a git error counts as work. For a clone with refs of its own, not a linked worktree.
+ */
+async function otherRefWork(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<string | undefined> {
+  const NL = '\n';
+  const head = (await git('rev-parse', '--verify', '--quiet', 'HEAD^{commit}').catch(() => '')).trim();
+  const notHead = head ? [`^${head}`] : [];
+  if (!Number(await git('rev-list', '--count', '--branches', '--tags', '--not', '--remotes', ...(head ? ['HEAD'] : [])))) return undefined;
+  try {
+    const { urls, have } = await remoteTipsNow(dir, git, timeoutMs);
+    const known = [...notHead, ...have.map((s) => `^${s}`)].join(NL) + NL;
+    const lacking = new Set((await gitWithInput(dir, ['rev-list', '--branches', '--tags', '--not', '--remotes', '--stdin'], known, timeoutMs)).split(NL).filter(Boolean));
+    if (!lacking.size) return undefined;
+    const refs = (await git('for-each-ref', '--format=%(refname) %(objectname) %(*objectname)', 'refs/heads', 'refs/tags')).split(/\r?\n/).filter(Boolean);
+    for (const line of refs) {
+      const [ref, own, peeled] = line.trim().split(' ') as [string, string, string?];
+      const sha = peeled || own;
+      if (!lacking.has(sha)) continue;
+      const branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : undefined;
+      if (await tipVerified(dir, urls, branch, sha, timeoutMs)) continue;
+      const k = Number(await gitWithInput(dir, ['rev-list', '--count', sha, '--not', '--remotes', '--stdin'], known, timeoutMs));
+      return `${k} commit${k === 1 ? '' : 's'} of ${branch ? `branch ${branch}` : `tag ${ref.slice('refs/tags/'.length)}`} on no remote`;
+    }
+    return undefined;
+  } catch {
+    return 'commits of another branch or a tag on no known remote';
+  }
+}
+
 /**
  * How many of HEAD's commits no remote holds now: the clone's remote refs plus every tip each remote has at this moment
  * (a local remote's refs read in place, a network remote's heads and tags by ls-remote), counting only tips this clone
@@ -962,35 +1044,8 @@ export function localRemotePath(url: string, base: string): string | undefined {
 async function aheadOfRemotesNow(dir: string, fallback: number, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<number> {
   const NL = '\n';
   try {
-    const tips = new Set<string>();
-    const urls = [
-      ...new Set(
-        // The URLs as configured: `remote -v` shows them after url.<base>.insteadOf, which hides a GitHub remote's name.
-        (await git('config', '--get-regexp', '^remote\..*\.url$').catch(() => ''))
-          .split(NL)
-          .map((l) => l.replace(/^\S+\s+/, ''))
-          .filter(Boolean),
-      ),
-    ];
-    for (const url of urls) {
-      const local = localRemotePath(url, dir);
-      const refs = local
-        ? fs.existsSync(local)
-          ? await gitWithInput(local, ['for-each-ref', '--format=%(objectname)'], '', timeoutMs).catch(() => '')
-          : ''
-        : await gitWithInput(dir, ['ls-remote', '--heads', '--tags', url], '', timeoutMs).catch(() => '');
-      for (const line of refs.split(NL)) {
-        const sha = line.split(/\s/)[0];
-        if (sha && /^[0-9a-f]{40,64}$/.test(sha)) tips.add(sha);
-      }
-    }
+    const { urls, have } = await remoteTipsNow(dir, git, timeoutMs);
     let ahead = fallback;
-    const have = tips.size
-      ? (await gitWithInput(dir, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], [...tips].join(NL) + NL, timeoutMs))
-          .split(NL)
-          .filter((l) => / (commit|tag)$/.test(l))
-          .map((l) => l.split(' ')[0]!)
-      : [];
     if (have.length) {
       const count = Number(await gitWithInput(dir, ['rev-list', '--count', 'HEAD', '--not', '--remotes', '--stdin'], have.map((s) => `^${s}`).join(NL) + NL, timeoutMs));
       if (Number.isFinite(count)) ahead = Math.min(count, fallback);
@@ -1129,6 +1184,17 @@ export function setGithubCommitExists(f: GithubCommitExists | undefined): void {
   githubCommitExists = f ?? ghCommitExists;
 }
 
+/** Whether a tip's work is safe elsewhere: a throwaway proof branch, a branch whose pull request merged, or a commit a remote has. */
+async function tipVerified(dir: string, urls: string[], branch: string | undefined, sha: string, timeoutMs: number): Promise<boolean> {
+  if (branch && isThrowawayProofBranch(branch)) return true;
+  for (const slug of new Set(urls.map(githubSlug).filter((s): s is string => Boolean(s)))) {
+    if (branch && !PROTECTED_PR_BRANCH.test(branch) && (await githubMergedPr(slug, branch, timeoutMs)) === true) return true;
+    if ((await githubCommitExists(slug, sha, timeoutMs)) === true) return true;
+  }
+  for (const url of urls) if (await remoteContains(url, dir, sha, timeoutMs)) return true;
+  return false;
+}
+
 /**
  * w9684: for a closed-request clone with no stash and no uncommitted changes, returns true when EVERY local branch
  * with unpushed commits (and detached HEAD, if detached) is verified safe to delete:
@@ -1153,19 +1219,6 @@ async function unpushedBranchesMergedOrThrowaway(dir: string, git: (...a: string
           .filter(Boolean),
       ),
     ];
-    const slugs = [...new Set(urls.map(githubSlug).filter((s): s is string => Boolean(s)))];
-
-    const tipVerified = async (branch: string | undefined, sha: string): Promise<boolean> => {
-      if (branch && isThrowawayProofBranch(branch)) return true;
-      for (const slug of slugs) {
-        if (branch && !PROTECTED_PR_BRANCH.test(branch) && (await githubMergedPr(slug, branch, timeoutMs)) === true) return true;
-        if ((await githubCommitExists(slug, sha, timeoutMs)) === true) return true;
-      }
-      for (const url of urls) {
-        if (await remoteContains(url, dir, sha, timeoutMs)) return true;
-      }
-      return false;
-    };
 
     const branchLines = (await git('for-each-ref', '--format=%(refname:short) %(objectname)', 'refs/heads'))
       .split(/\r?\n/)
@@ -1182,14 +1235,14 @@ async function unpushedBranchesMergedOrThrowaway(dir: string, git: (...a: string
       if (!Number.isFinite(count)) return false;
       if (count === 0) continue;
       checkedAny = true;
-      if (!(await tipVerified(branch, sha))) return false;
+      if (!(await tipVerified(dir, urls, branch, sha, timeoutMs))) return false;
     }
 
     const symHead = await git('symbolic-ref', '-q', 'HEAD').catch(() => '');
     if (!symHead) {
       const headSha = await git('rev-parse', 'HEAD');
       checkedAny = true;
-      if (!(await tipVerified(undefined, headSha))) return false;
+      if (!(await tipVerified(dir, urls, undefined, headSha, timeoutMs))) return false;
     }
 
     return checkedAny;

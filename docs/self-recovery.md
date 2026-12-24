@@ -1224,6 +1224,27 @@ newest 2 (below): a resumed worker needs at most its newest builds. And once suc
 the newest builds included (w1719, below), and while the disk is below its soft threshold after 15 minutes, a whole Library apart (w1813):
 the folder and the work in it stay, a resumed worker rebuilds the rest.
 
+**The files of a stopped worker's clone go too (w10337).** On m3, 2026-12-24, seven stopped workers whose requests were open each held
+a full FFU checkout (about 6.7 GB in all, w10893). Each clean-up pass now looks at the git clones in such folders
+(`machine/pausedClones.ts`, every OS) and takes out the checked-out files, about 60% of an FFU clone; the git folder stays whole, with
+every commit, branch, stash and setting. Git does it (`git sparse-checkout set`), and takes only tracked files that equal its
+index: an edited, untracked or ignored file stays. A clone is left alone unless nothing of it was used for 6 hours (1 hour while the
+disk is low), no process names the worker's folder or runs in it, no check-in is due within 30 minutes, 50 MB or more would go, and
+it has no uncommitted change, operation under way, worktree or submodule. The daemon puts the files back, with no network, before that
+worker starts again (`restoreClones`); `FF-CLONE-FILES-REMOVED.md` in the clone names the way by hand: `git sparse-checkout disable`. daemon.json `pausedClonesMode`: `warn` (the default) logs
+`clean-up: would remove the checked-out files of a stopped worker's clone …` with their size, `on` removes them, `off` does neither.
+
+**A closed worker's unpushed clone is saved, then goes (w10337).** A clone in the temp folder of a worker whose requests all closed
+stayed with no age limit when a commit or stash in it was on no remote; on m3 one held 3.95 GB for twelve edited files. Each pass now
+takes those unused for 24 hours (6 while the disk is low) and of 50 MB or more (`machine/closedCloneRescue.ts`, every OS): the edits,
+untracked files, and the local branches and stashes the remote lacks are pushed to `rescue/move/closed-<session>-…` branches of the clone's own repository
+with the machine's gh login, by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
+repository is not known to be private, when the push fails, when anything in it changed during the push, when only a tag holds a
+commit, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
+fails), or when it has submodules, worktrees or another clone in the install folder that needs it.
+Ignored files and commits only the reflog names are not saved. To get work back: `git fetch origin <rescue branch>`. daemon.json `closedCloneRescueMode`: `warn` (the
+default) logs `clean-up: would save to a rescue branch and remove …`, `on` does it, `off` does neither.
+
 **A finished worker's bulk goes too (w2223).** On 2026-10-26 LothDesktop's V: clean-up (w2219) freed 0 GB of a 60 GB
 target: the four biggest folders, about 55 GB, belonged to finished work (w1909's before/after test folders, a w2135 pair
 leg's copied Unity caches, a w2093 pair leg's checkout, w1851's revert clone), and the hold kept them whole while the
@@ -1577,7 +1598,9 @@ check a clone (`server/cleanup.ts` `localWorkWhy`, which `hasLocalWork` and ever
 three levels below it, or around it (a `check` of a path inside a clone, unless git ignores that path: a sandbox's `Builds/`)
 with uncommitted changes (real ones: a file git status flags whose `git diff HEAD --ignore-cr-at-eol` shows no change, a line-ending-only rewrite or an LFS file whose index still holds the pointer's size, is not work since w3330), commits on no remote or a stash makes it `KEEP`, naming the repo and what it holds, with the ledger's
 own verdict beside it. A stash counts in the sweeps too since w1387; a linked worktree's stashes are its main clone's, so they
-keep the main clone only. Tests: `server/cleanupFolders.test.ts` (w1387).
+keep the main clone only. Commits of another branch than HEAD's, or of a tag, count too since w10337 (only HEAD was counted, so
+a clone whose HEAD was pushed went with them), unless that branch's pull request merged or a remote has its tip. Tests:
+`server/cleanupFolders.test.ts` (w1387), `server/w10337OtherBranches.test.ts`.
 
 **The rule for people writing briefs**: a clean-up brief never carries a list of live or "will resume" workers; it says to run
 `ff-leftovers folders` and delete only the DELETE rows, each with `ff-leftovers remove <path>` (w4394), player slots
