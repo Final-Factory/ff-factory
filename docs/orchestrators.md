@@ -1886,6 +1886,11 @@ CI for 36 minutes over a test that hung now and then, 33 of them after its fix (
 - When the test passes on the trunk and each failing branch's message names a file or identifier that no other branch's
   does (`failForOwnReasons`, w10855), each has its own mistake to fix, as with a test that checks a list
   (`tick_census`): nothing is filed. Numbers, times and an absolute path's folders do not count as a difference.
+- Before a "fails now and then" request is filed, CI's own reruns are read from the failing runs' gate logs (w11144). A
+  failure that failed again alone and passes at its base is that pull request's own, and one that fails at the base of a
+  stacked pull request is that base's: neither counts towards the three branches (`ownFailure`). One that passed alone, has
+  no verdict, or fails on the trunk itself counts as before. The log calls any base "main's tip", so the pull request's base
+  branch and the commit decide. Holds do not use this.
 - With an open fix whose gate is green and which can merge, nothing is held: merging it is all that is left.
 
 A hold on a test also clears when the test passes on the trunk by the same measure. Replays of those days are in

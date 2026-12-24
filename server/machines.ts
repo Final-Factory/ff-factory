@@ -2698,14 +2698,15 @@ export class MachineManager {
    * Why `m` is at its agent limit (agentCap), or undefined. A new start and a resume both ask it, whatever folder it runs in.
    * w11131: a message sent now waits behind the new workers whose first message is held (seatsOn, placement's count). For a
    * message already in the send queue (`queued`) they do not count: the queue goes in order and each takes its seat as it is
-   * sent, so a held worker never waits for its own seat, nor anyone for one that cannot go.
+   * sent, so a held worker never waits for its own seat, nor anyone for one that cannot go. `coming`: more whose light folder is
+   * being made for a message (w10897).
    */
-  capFull(m: Machine, queued = false): string | undefined {
+  capFull(m: Machine, queued = false, coming = 0): string | undefined {
     const others = this.othersCounted(m.id);
     const held = queued ? 0 : this.seatsOn(m.id).held;
-    const all = this.runningOn(m.id) + held;
+    const all = this.runningOn(m.id) + held + coming;
     const cap = agentCap(m);
-    const notes = [others ? `${others} of them other projects', w8913` : '', held ? `${held} of them new, waiting to start, w11131` : ''].filter(Boolean).join('; ');
+    const notes = [others ? `${others} of them other projects', w8913` : '', held ? `${held} of them new, waiting to start, w11131` : '', coming ? `${coming} of them about to start in a new folder, w10897` : ''].filter(Boolean).join('; ');
     return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${notes ? ` (${notes})` : ''} (its agent cap ${cap})` : undefined;
   }
 

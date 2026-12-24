@@ -25,7 +25,7 @@ import { describeBugThreads } from './ffboxThreadList.ts';
 import { describeOpenThreads } from './ffboxOpenThreads.ts';
 import { describeArchivedThreads } from './ffboxArchivedThreads.ts';
 import { closeThreads, scanOpenThreads, CLOSE_MAX } from './ffboxClose.ts';
-import { describeReports, fetchFfboxReport, ffboxReportsArgs, REPORT_ID, REPORT_VIEW_GAMES, reportsView, type FetchedReport } from './ffboxReports.ts';
+import { BUSY_WAIT_ORCHESTRATOR_MS, describeReports, fetchFfboxReport, ffboxReportsArgs, REPORT_ID, REPORT_VIEW_GAMES, reportsView, type FetchedReport } from './ffboxReports.ts';
 import { describeThreadFiles, fetchThreadFiles, parseDiscordThread, type FetchedThreadFiles } from './ffboxThreadFiles.ts';
 import { describeHistory, ffboxHistoryArgs, fetchFfboxHistory, type FetchedHistory } from './ffboxHistory.ts';
 import { describeDiagnosisFiles, describeSymbols, fetchFfboxDiagnosis, fetchFfboxSymbols, ffboxSymbolsArgs, type FetchedFiles } from './ffboxSymbols.ts';
@@ -1291,10 +1291,12 @@ export class Agents {
         return h ? this.keepIdle(h, true, !!h.info.machineId && machines.canSaveWork(h.info.machineId)) : 'gone';
       },
       queued: (id) => sessions.hasQueued(id),
-      stopLive: (id, why) => {
+      agentsFull: (m, coming) => machines.capFull(m, true, coming),
+      queuedSince: (id) => Date.parse(sessions.queued().find((q) => q.id === id)?.at ?? '') || undefined,
+      stopLive: (id, why, folder) => {
         const h = sessions.sessions.get(id);
         if (!h) return;
-        store.append(id, { kind: 'system', text: `Stopped by FF Factory while waiting: ${why}, so its sandbox can take other work meanwhile (w640). Its history is kept: its check-in, or a message, resumes it.` });
+        store.append(id, { kind: 'system', text: `Stopped by FF Factory while waiting: ${why}, so ${folder ? 'its folder can go if everything in it is saved elsewhere (w10897)' : 'its sandbox can take other work meanwhile (w640)'}. Its history is kept: its check-in, or a message, resumes it${folder ? ', in a new folder if this one went' : ''}.` });
         h.stop(true);
       },
       stopEditor: (m, sb) => machines.unity(m, 'stop', false, sb),
@@ -1826,6 +1828,8 @@ export class Agents {
     const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
     if (night) return `${night} runs under its process (w8417)`;
     if (this.sessions.hasQueued(i.id)) return 'a message to it is queued';
+    // w10897: until its daemon reports the turn it still reads idle, and a stop on purpose drops the message for good.
+    if (this.machines.turnComing(s)) return 'a message to it was just sent';
     const git = i.machineId && i.machineSandbox ? this.store.machines.get(i.machineId)?.sandboxes?.find((x) => x.id === i.machineSandbox)?.git : undefined;
     if (git && git.dirty > 0 && !ignoreDirty) return `its sandbox has ${git.dirty} uncommitted change(s)`;
     return undefined;
@@ -11754,7 +11758,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           if (show === 'report') {
             if (!report) return 'show: "report" needs report (an FFBox report id; show: "reports" lists them).';
             if (!this.attachments) return 'attachments are not wired into this server.';
-            const f = await fetchFfboxReport(p, this.attachments, { id: report, ...(file ? { file } : {}), ...(game && game !== 'any' ? { game } : {}) });
+            const f = await fetchFfboxReport(p, this.attachments, { id: report, ...(file ? { file } : {}), ...(game && game !== 'any' ? { game } : {}) }, undefined, { leftMs: BUSY_WAIT_ORCHESTRATOR_MS });
             return [f.text, ...(f.records.length ? ['Stored as attachments (pass the ids to a worker with start_agent or a message; it gets copies in its Inbox/):', ...f.records.map((r) => attachmentLine(this.attachments!.stored(r)))] : [])].join('\n');
           }
           if (show === 'thread_files' || show === 'thread_file') {
@@ -11763,7 +11767,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if ('error' in parsed) return parsed.error;
             if (show === 'thread_files') return describeThreadFiles(await p.query('thread_files', { thread: parsed.thread }));
             if (!this.attachments) return 'attachments are not wired into this server.';
-            const f = await fetchThreadFiles(p, this.attachments, { thread, ...(file ? { file } : {}), ...(sha256 ? { sha256 } : {}) });
+            const f = await fetchThreadFiles(p, this.attachments, { thread, ...(file ? { file } : {}), ...(sha256 ? { sha256 } : {}) }, undefined, { leftMs: BUSY_WAIT_ORCHESTRATOR_MS });
             return [f.text, ...(f.records.length ? ['Stored as attachments (pass the ids to a worker with start_agent or a message; it gets copies in its Inbox/):', ...f.records.map((r) => attachmentLine(this.attachments!.stored(r)))] : [])].join('\n');
           }
           const conv = (n: number) => p.conversations(n).map((c) => `- ${c.id} [${c.source}, ${c.opener}, ${c.agentClass}] ${c.state}${c.verdict ? ` ${c.verdict}` : ''}${c.pr ? ` PR #${c.pr.number} ${c.pr.state}` : ''}${c.key ? ` key ${c.key}` : ''}${c.threadId ? ` thread ${c.threadId}` : ''}: "${c.title}" (updated ${c.updatedAt})`);

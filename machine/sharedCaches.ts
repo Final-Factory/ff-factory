@@ -309,6 +309,15 @@ export function findUv(env: NodeJS.ProcessEnv = process.env, home = os.homedir()
  * bucket of uv 0.11 and 0.12 and theirs those of 0.13.10 (the bucket names differ): the uvx agents run, the warm-up that fills
  * their cache and the prune of it must be one uv.
  */
+/** A lookup kept once made: called, it looks itself when it is due; `due` and `keep` let a thread make the look first (w11127). */
+export interface KeptLookup<T> {
+  (): T | undefined;
+  /** Whether a call now would look (never looked, or a miss old enough to look again). */
+  due(): boolean;
+  /** Takes a look made elsewhere, as its own; one that is no longer due is dropped. */
+  keep(found: T | undefined, why: string): void;
+}
+
 /**
  * w10802: Memoize a pinned tool lookup so a hit is kept for the process lifetime, while a miss is re-checked after
  * `recheckMs` (default 60 s), matching agentPythonLookup and pinnedNodeDecision. Eliminates permanent `null` memoization
@@ -322,23 +331,29 @@ export function pinnedToolLookup<T>(
     onHit?: (found: T, wasMiss: boolean) => void;
     onFirstMiss?: (why: string) => void;
   } = {},
-): () => T | undefined {
+): KeptLookup<T> {
   const now = d.now ?? (() => performance.now());
   const recheckMs = d.recheckMs ?? 60_000;
   let memo: T | null | undefined;
   let missAt = 0;
-  return () => {
-    if (memo === undefined || (memo === null && now() - missAt >= recheckMs)) {
+  const due = () => memo === undefined || (memo === null && now() - missAt >= recheckMs);
+  const keep = (found: T | undefined, why: string) => {
+    if (!due()) return;
+    const before = memo;
+    memo = found ?? null;
+    missAt = now();
+    if (found !== undefined) d.onHit?.(found, before === null);
+    else if (before === undefined) d.onFirstMiss?.(why);
+  };
+  const lookup = () => {
+    if (due()) {
       let why = 'not found';
       const found = find((w) => (why = w));
-      const before = memo;
-      memo = found ?? null;
-      missAt = now();
-      if (found !== undefined) d.onHit?.(found, before === null);
-      else if (before === undefined) d.onFirstMiss?.(why);
+      keep(found, why);
     }
     return memo ?? undefined;
   };
+  return Object.assign(lookup, { due, keep });
 }
 
 /** Optional parent tool locations for light child daemons (w10802): resolves the machine's single shared pinned tool cache. */

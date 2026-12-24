@@ -374,19 +374,22 @@ export function onYou(input: OnYouInput): OnYou {
   const foldedHandUp = (i: WaitingItem) => !!i.live.handUpCard && askedAbout.has(i.w.id) && !i.w.question && !i.w.flag && !(i.w.needsYou && !i.w.needsYou.answered);
   const mine = queue.filter((i) => (i.mine || askedOf.has(i.w.id)) && !foldedHandUp(i));
   const others = queue.filter((i) => !(i.mine || askedOf.has(i.w.id)));
+  // w11141: a request's workers by id, not every session for every card (part of 1 to 2 s portal blocks, 2026-12-24).
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  const onIt = (w: Pick<WorkItem, 'sessionIds'> | undefined) => (w?.sessionIds ?? []).flatMap((id) => { const s = byId.get(id); return s ? [s] : []; });
   const cards: Exclude<OnYouItem, { kind: 'permission' } | { kind: 'delegation' }>[] = [];
   for (const i of mine) {
-    const workers = sessions.filter((s) => s.kind === 'worker' && onRequest(i.w, s.id));
+    const workers = onIt(i.w).filter((s) => s.kind === 'worker' && onRequest(i.w, s.id));
     // Its worker's permission prompt is on top already: one wait, one row.
     if (i.ask === 'check' && workers.some((s) => prompted.has(s.id)) && !(i.w.needsYou && !i.w.needsYou.answered)) continue;
     // A request its card asks the viewer's orchestrator's question about (w6813) counts as theirs, but keeps its own `mine`:
     // its card answers as the Waiting on input tab always did (for its owner, or not at all).
     // w6925: a wait of several questions is a card per question, each counted, each with its own buttons.
     const parts = i.ask === 'approve' ? [] : cardParts(i.w);
-    if (parts.length) for (const part of parts) cards.push({ kind: 'wait', key: `w:${i.w.id}:q${part.index + 1}`, at: i.since, holds: holdsWorker(i.w, sessions), item: i, part });
-    else cards.push({ kind: 'wait', key: `w:${i.w.id}`, at: i.since, holds: holdsWorker(i.w, sessions), item: i });
+    if (parts.length) for (const part of parts) cards.push({ kind: 'wait', key: `w:${i.w.id}:q${part.index + 1}`, at: i.since, holds: holdsWorker(i.w, onIt(i.w)), item: i, part });
+    else cards.push({ kind: 'wait', key: `w:${i.w.id}`, at: i.since, holds: holdsWorker(i.w, onIt(i.w)), item: i });
   }
-  for (const a of asks) cards.push({ kind: 'ask', key: `a:${a.sessionId}:${a.a.seq}`, at: a.a.at, holds: holdsWorker(a.w, sessions), item: a });
+  for (const a of asks) cards.push({ kind: 'ask', key: `a:${a.sessionId}:${a.a.seq}`, at: a.a.at, holds: holdsWorker(a.w, onIt(a.w)), item: a });
   const perms = items.filter((i) => i.kind === 'permission').sort((x, y) => x.at.localeCompare(y.at));
   const dels = items.filter((i) => i.kind === 'delegation').sort((x, y) => x.at.localeCompare(y.at));
   return { items: [...perms, ...dels, ...waitOrder(cards)], queue, others };

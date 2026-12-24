@@ -83,9 +83,11 @@ once, within a minute. What could not be prepared is done by `runSpec` itself.
 The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
 the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
-step runs whole on the thread, in one of two lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
-background. The sweeps of
-stopped and closed workers' clones ask there too. The read-log helper, a program that keeps running, is started and ended on a
+step runs whole on the thread, in one of four lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
+background, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), and `fence` for the Low labelling's link
+checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). A link
+check that could not be made fails the labelling, as a failed `icacls` does. The sweeps of stopped and closed workers' clones
+ask there too, and the poll of an agent's output asks its file's size without waiting. The read-log helper, a program that keeps running, is started and ended on a
 thread of its own (`server/pipedChild.ts`). A hello waits 25 s at most for the tool probes; they follow it when they are done. An ask that takes 2 s or more
 is a `file checks:` line in daemon.log with its number of file calls and its longest one. New start-up or timer code that
 calls `realpath` goes through one of them.
@@ -2396,6 +2398,19 @@ takes such work".
   - `lightFolderCap` (set_app_config, owner-only, read live): `{ "default": "off"|"warn"|"on", "machines": { "<id>":
     "off"|"warn"|"on"|<limit> } }`. Unset is on everywhere. `"warn"` journals what would go; `{"default":"off"}` is the way
     back, nobody at the machine. A value the portal does not know reads as `"warn"`.
+  - **Workers that wait with their process running, or with a message queued (w10897).** A folder over the limit, or numbered
+    above it, was kept while its worker's idle process ran (60 min, and as long as a check-in was pending) or while a message
+    to it waited for an agent place, so biscuit had 27 folders for a limit of 5 (2026-12-24). `lightFolderCap.early`
+    (`"off"|"warn"|"on"`, the same on every computer; unset is `"warn"`, which only journals "would stop ...") frees them:
+    a process idle for 30 min with no check-in within 45 min, job, permission, pair run or Live view is stopped, and the next
+    pass retires its folder; a folder whose message has waited 30 min goes with the message still queued. The
+    highest number first, two at once, only as many as are over, never a worker that lost a folder in the last 4 h, and the
+    daemon's own checks for unsaved work stay as they are; what they refuse keeps its worker's process for 4 h. The way back is
+    `"early": "off"`.
+  - A worker whose folder went gets its next one only once an agent place is free there (`PlaceAgainDeps.agentsFull`,
+    w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
+    switch this. An idle process is also kept while a message just sent to it has no report from its daemon (`keepIdle`):
+    a stop then lost the message.
 - **Workers that left a folder id (w6993).** A folder id is reused (the first free one), and the store keeps every worker
   it ever had under that id: lothdesktop/agent2's sweep line on 2026-11-29 named 19. A worker released from an earlier
   folder of the id (`placeReleased`; a worker placed in a folder has it cleared) left it. Its reopened work resumes in a

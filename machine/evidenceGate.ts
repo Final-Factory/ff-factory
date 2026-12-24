@@ -616,7 +616,7 @@ function runnable(p: string): boolean {
  * is placed (the retry of a failed start-time write) points the shim at it and never removes it: agents started before
  * have the shim but not the pinned folder on their PATH.
  */
-export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '', platform: NodeJS.Platform = process.platform, canRun = runnable, pinnedDir?: string): 'written' | 'removed' | 'none' {
+export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '', platform: NodeJS.Platform = process.platform, canRun = runnable, pinnedDir?: string | (() => string | undefined)): 'written' | 'removed' | 'none' {
   if (platform === 'win32') return 'none';
   const shim = path.join(bin, 'python');
   const dirs = pathVar.split(':').filter((d) => d && path.resolve(d) !== path.resolve(bin));
@@ -629,7 +629,8 @@ export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '',
     return 'removed';
   }
   if (fs.existsSync(shim) && !mine) return 'none';
-  const pinned = pinnedDir ? ['python3', 'python'].map((n) => path.posix.join(pinnedDir, n)).find((p) => canRun(p)) : undefined;
+  const from = typeof pinnedDir === 'function' ? pinnedDir() : pinnedDir;
+  const pinned = from ? ['python3', 'python'].map((n) => path.posix.join(from, n)).find((p) => canRun(p)) : undefined;
   writePythonShim(bin, pinned ?? python3);
   return 'written';
 }
