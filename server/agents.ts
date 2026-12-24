@@ -2969,6 +2969,8 @@ export class Agents {
     if (isMidTurn(s)) throw new Error(`its worker ${sid} is running now`);
     const wait = lastArmedWait(this.store.readTranscript(sid), id);
     if ('why' in wait) throw new Error(wait.why);
+    // The transcript has no undelivered message: one from a person or an orchestrator may be a hold.
+    if ([...this.sessions.queued(), ...this.sessions.parked(sid)].some((q) => q.id === sid && q.from !== 'system')) throw new Error(`a message to its worker ${sid} waits to be delivered: read it first, the wait may not be what it wants now`);
     const head = await this.requeueHead(wait.ref, wait.head);
     const said = await this.declareBlocked(sid, { request: id, prs: [`ci:${wait.ref}`], head, merge_on_green: wait.report, what: wait.what });
     // Its place is by when its worker set it; the 6 h a run gets start now.

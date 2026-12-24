@@ -2023,7 +2023,8 @@ their wait one by one while their workers' computer was on hold; nobody set them
 again the merge-on-green CI wait each request's worker last set itself, read from its transcript (`server/ciRequeue.ts`), with
 all of `blocked_on`'s checks. It takes its old place, because the queue remembers a run it cancelled for 7 days. Nobody is
 resumed and nothing jumps the order. A request is left out, with why, when it is not active, waits on something else, its worker
-is running or was sent a message since, its last wait had no merge on green, or the pull request conflicts, is closed or has a
+is running or was sent a message since (FF Factory's own notices the worker answered with the same "still open: blocked on CI on"
+line do not count; a person's or an orchestrator's does, delivered or not), its last wait had no merge on green, or the pull request conflicts, is closed or has a
 head that is neither the one the queue cancelled nor the queue's own merge of the trunk on it. Check for a stated hold ("do not merge") first: the tool cannot.
 
 **Seeing it:** `ci_hold` with no arguments lists the holds, then each repo's queue in order (`1. Final-Factory/ffu#2686
