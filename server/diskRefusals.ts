@@ -7,14 +7,27 @@ import { isCargoShortWhy } from '../shared/capacity.ts';
  */
 export const REFUSAL_LOG_MINUTES = 60;
 export const ROOM_ASK_MINUTES = 10;
+/** How often a computer's hold for started builds is said while it lasts. */
+export const HOLD_LOG_MINUTES = 10;
 
 export class DiskRefusals {
   private said = new Map<string, number>();
   private asked = new Map<string, number>();
+  private heldSaid = new Map<string, number>();
   private readonly d: { ask(machineId: string, why: string): boolean; log?(line: string): void; now?(): number };
 
   constructor(d: { ask(machineId: string, why: string): boolean; log?(line: string): void; now?(): number }) {
     this.d = d;
+  }
+
+  /** A computer takes no new FFU work because of the builds already started there: "disk hold (w10337): ...", every HOLD_LOG_MINUTES while it lasts. */
+  held(machineId: string, why: string): void {
+    const now = this.d.now?.() ?? Date.now();
+    const id = machineId.toLowerCase();
+    const last = this.heldSaid.get(id);
+    if (last !== undefined && now - last < HOLD_LOG_MINUTES * 60_000) return;
+    this.heldSaid.set(id, now);
+    this.d.log?.(`disk hold (w10337): ${id}: ${why}`);
   }
 
   /** `why` as unfitWhy or cargoShortOf gives it; any other reason is not a disk refusal and does nothing. */

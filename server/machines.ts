@@ -1663,6 +1663,11 @@ export class MachineManager {
     log: (line) => console.log(line),
   });
 
+  /** w10337: placement keeps new FFU work off a computer for the builds already started there. */
+  ffuDiskHeld(machineId: string, why: string): void {
+    this.diskRefusals.held(machineId, why);
+  }
+
   /** One request a computer could not take, with the reason; only a disk-space reason does anything. */
   diskRefused(workId: string, machineId: string, why: string): void {
     try {
