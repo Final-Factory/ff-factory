@@ -62,7 +62,8 @@ import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githu
 import { ghRpc } from './ghThrottleHub.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
-import { CONTEXT_PORTAL_EVENTS, readPortalLogs, realJournal, type PortalLogsInput } from './portalLogs.ts';
+import { CONTEXT_PORTAL_EVENTS, readPortalLogs, readTranscriptTail, realJournal, type PortalLogsInput } from './portalLogs.ts';
+import { compactionSummaries, describeSummary } from './compactionSummary.ts';
 import { PATH_HEALTH_FILE, filePathHealth } from './pathHealth.ts';
 import { cliTranscriptPath } from './cliTranscript.ts';
 
@@ -405,6 +406,9 @@ export interface AgentTranscriptArgs {
   since?: string;
   until?: string;
   timing?: boolean;
+  /** w10887: the nth newest compaction summary (1: the latest) in place of the events, its text from character `offset`. */
+  summary?: number;
+  offset?: number;
 }
 const TRANSCRIPT_WINDOW_MAX_MS = 24 * 3600_000;
 
@@ -427,7 +431,7 @@ export function transcriptArgs(a: Record<string, unknown>): Record<string, unkno
   return rest;
 }
 
-const WORKER_AGENT_TRANSCRIPT_TOOL = `Read the recent condensed transcript of any agent session (a worker, an orchestrator, a standing agent), read-only: yours by default, refused only to a worker on a request filed from players' text (Discord, FFBox). Its messages, tool calls, errors and turn results; secrets are masked as it is read. session_id from search_transcripts. since and until (ISO times with a zone, at most 24 h apart) read that window instead of the last events, each event with its time; timing: true answers how each whole turn in the window spent its wall time (model steps, every tool call, a message from a person waiting mid-turn), an hour back by default (w5222).`;
+const WORKER_AGENT_TRANSCRIPT_TOOL = `Read the recent condensed transcript of any agent session (a worker, an orchestrator, a standing agent), read-only: yours by default, refused only to a worker on a request filed from players' text (Discord, FFBox). Its messages, tool calls, errors and turn results; secrets are masked as it is read. session_id from search_transcripts. since and until (ISO times with a zone, at most 24 h apart) read that window instead of the last events, each event with its time; timing: true answers how each whole turn in the window spent its wall time (model steps, every tool call, a message from a person waiting mid-turn), an hour back by default (w5222). summary: 1 reads the latest compaction summary of an orchestrator, with each section's size (w10887).`;
 const WORKER_SEARCH_TRANSCRIPTS_TOOL = `Full-text search across every agent's transcript, read-only: yours by default, refused only to a worker on a request filed from players' text (Discord, FFBox). All words must match ("quoted phrases" stay together). Filters: sandbox, machine, agent (a session id, standing agent id or part of a title), since and until (ISO times or dates) for a time window. Each hit names its session (read it whole with agent_transcript); secrets are masked in the snippets.`;
 
 /** work_timing's description (w4531, docs/orchestrators.md "Where a request's wall time went"). */
@@ -2949,7 +2953,7 @@ export class Agents {
             .filter((i) => i.kind === 'orchestrator' && (this.orchestrators.isDispatcher(i) || this.orchestrators.isPersonal(i)))
             .map((i) => ({
               label: this.orchestrators.isDispatcher(i) ? 'dispatcher' : `${this.orchestrators.ownerOf(i)?.displayName ?? i.title}'s orchestrator`,
-              ...(i.sdkSessionId ? { file: cliTranscriptPath(fs.existsSync(this.cfg.repo.basePath) ? this.cfg.repo.basePath : path.resolve('.'), i.sdkSessionId) } : {}),
+              file: this.coordinatorTranscriptFile(i),
               // w9068: an agy coordinator has no Claude Code transcript; its cycles come from the portal's own
               portal: () => this.store.readTranscript(i.id, CONTEXT_PORTAL_EVENTS),
             })),
@@ -3010,10 +3014,22 @@ export class Agents {
     if (untrusted.length) throw new Error(`${tool} is closed to a worker on a request filed from players' text (${untrusted.join(', ')}): such a worker never reads other agents' transcripts, so a player's words cannot carry them out. Every other worker has it by default; ask your orchestrator in your report if you need something from a transcript.`);
   }
 
+  /** Claude Code's own transcript of an orchestrator's conversation, on this host; undefined when it is not here. */
+  private coordinatorTranscriptFile(i: SessionInfo): string | undefined {
+    return i.sdkSessionId ? cliTranscriptPath(fs.existsSync(this.cfg.repo.basePath) ? this.cfg.repo.basePath : path.resolve('.'), i.sdkSessionId) : undefined;
+  }
+
   /** agent_transcript's answer, for an orchestrator or a worker: masked again as it is read (w1688). */
   async agentTranscriptText(a: AgentTranscriptArgs): Promise<string> {
     const s = this.sessions.get(a.session_id);
     const head = `${s.info.title} [${s.info.status}${s.info.statusDetail ? `: ${s.info.statusDetail}` : ''}] turns=${s.info.turns} cost=$${s.info.costUsd.toFixed(2)}`;
+    if (a.summary !== undefined) {
+      if (s.info.kind !== 'orchestrator') throw new Error("summary reads an orchestrator's compaction summary: another agent's Claude Code transcript is on its own machine");
+      const file = this.coordinatorTranscriptFile(s.info);
+      const r = file ? readTranscriptTail(file) : undefined;
+      if (!r) throw new Error('this orchestrator has no Claude Code transcript on the portal host');
+      return redactSecrets(`${head}\n${describeSummary(compactionSummaries(r.text), a.summary, a.offset)}`);
+    }
     if (a.since || a.until || a.timing) {
       // w5222: a time window (an hour back by default for timing), read by offset so a gigabyte coordinator transcript costs a few reads
       const until = a.until ? new Date(a.until) : new Date();
@@ -3041,7 +3057,7 @@ export class Agents {
   /** w4497, w4528: a worker's agent_transcript, any worker's but one on a request quoting players' text. */
   async agentTranscriptFor(sessionId: string, raw: Record<string, unknown>): Promise<string> {
     this.transcriptAccessOf(sessionId, 'agent_transcript');
-    const { args: a, warnings } = clampArgs(transcriptArgs(raw), { last: [5, 400] });
+    const { args: a, warnings } = clampArgs(transcriptArgs(raw), { last: [5, 400], summary: [1], offset: [0] });
     if (typeof a.session_id !== 'string' || !a.session_id) throw new Error('session_id is required: the session id, from search_transcripts');
     return withWarnings(await this.agentTranscriptText(a as unknown as AgentTranscriptArgs), warnings);
   }
