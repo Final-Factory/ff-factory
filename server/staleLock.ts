@@ -12,6 +12,12 @@ const UNITY = /(?:^["']?|[\\/])(?:unity|bee_backend|unityshadercompiler|unity\.i
 const NAMES_A_PROJECT = /\s-(?:projectpath|createproject)(?:[\s=]|$)/i;
 const EDITOR = /(?:^["']?|[\\/])unity(?:\.exe)?(?:["'\s]|$)/i;
 
+/** Why a project with no lock file is still in use: a Unity process that names it, or processes that could not be read. */
+export function openWithoutLock(project: string, cmds: string[] | undefined): string | undefined {
+  if (!cmds?.length) return 'the running processes could not be read';
+  return cmds.some((c) => UNITY.test(c) && mentions(c, project)) ? 'a Unity process names the project' : undefined;
+}
+
 /**
  * Whether the lock of `project` holds nothing: undefined when there is no lock, else `stale` with why. Every doubt keeps it
  * held: processes that could not be read (or read as none: a computer always runs some), a Unity process that names the

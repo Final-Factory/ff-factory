@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { cleanupRules, DEFAULT_CLEANUP, planCleanup, runCleanup, sceneArchiveBusyNow, type CleanupGuard } from './cleanup.ts';
-import { cleanupPass, STALE_OUTPUT_DEFAULTS, staleOutputSettings } from './staleOutput.ts';
+import { cleanupPass, hostSceneArchives, STALE_OUTPUT_DEFAULTS, staleOutputSettings, workerSceneArchives } from './staleOutput.ts';
 
 /**
  * w10378: every player build that changes the scenes leaves one more hash-named archive in
@@ -158,9 +158,45 @@ test('w10378: a removal the system refuses leaves the archive whole under its ow
 
 test('w10337: old scene archives are removed by default; warn and off are the way back', () => {
   assert.equal(STALE_OUTPUT_DEFAULTS.sceneArchives, 'on');
-  assert.equal(staleOutputSettings({ sceneArchives: 'yes' }).sceneArchives, 'on');
+  assert.equal(staleOutputSettings({}).sceneArchives, 'on');
+  for (const bad of ['yes', 'Warn', false, null]) assert.equal(staleOutputSettings({ sceneArchives: bad }).sceneArchives, 'warn', 'a value that is none of the three never removes');
   assert.equal(staleOutputSettings({ sceneArchives: 'warn' }).sceneArchives, 'warn');
   assert.equal(staleOutputSettings({ sceneArchives: 'off' }).sceneArchives, 'off');
+});
+
+test('w10337: a worker removes only with the whole block on; the portal host never does', () => {
+  assert.equal(workerSceneArchives(staleOutputSettings({})), 'on');
+  assert.equal(workerSceneArchives(staleOutputSettings({ mode: 'dry-run' })), 'warn');
+  assert.equal(workerSceneArchives(staleOutputSettings({ mode: 'off', sceneArchives: 'off' })), 'off');
+  for (const v of [undefined, 'on', 'warn', 'yes']) assert.equal(hostSceneArchives(staleOutputSettings({ sceneArchives: v })), 'warn');
+  assert.equal(hostSceneArchives(staleOutputSettings({ sceneArchives: 'off' })), 'off');
+});
+
+test('w10337: the setting turned to warn or off stops a pass that is already removing', async (t) => {
+  const w = world(t);
+  const s = w.sandbox('slot1', { [HEX('a')]: 90, [HEX('b')]: 80, [HEX('c')]: 2 }, RECORD(HEX('c')));
+  const items = await w.plan('on');
+  let on = true;
+  const busy = sceneArchiveBusyNow(async () => true, async () => ['/bin/sh'], () => on);
+  const r = await runCleanup(items, w.guard, async (it) => {
+    const why = await busy(it);
+    on = false;
+    return why;
+  });
+  assert.deepEqual([names(r.removed), r.failed, s.left()], [[HEX('a')], [], [HEX('b'), HEX('c')]]);
+  on = true;
+  const slow = sceneArchiveBusyNow(async () => true, async () => ((on = false), ['/bin/sh']), () => on);
+  assert.deepEqual((await runCleanup(items.slice(1), w.guard, slow)).removed, [], 'turned off while the processes were read');
+});
+
+test('w10337: a Unity that names the project keeps its archives right before a removal, with no lock file too', async (t) => {
+  const w = world(t);
+  const s = w.sandbox('slot1', { [HEX('a')]: 90, [HEX('b')]: 2 }, RECORD(HEX('b')));
+  const [item] = await w.plan('on');
+  const now = (cmds: string[] | undefined) => sceneArchiveBusyNow(async () => true, async () => cmds)(item);
+  assert.match((await now([`/opt/unity/Editor/Unity -batchmode -projectPath ${s.project}`])) ?? '', /names the project/);
+  assert.match((await now(undefined)) ?? '', /could not be read/);
+  assert.equal(await now(['/opt/unity/Editor/Unity -projectPath /srv/other', `du ${s.project}`]), undefined);
 });
 
 test('w10378: a lock a dead editor left keeps no archive; a live editor, a fresh Temp or unread processes do, in the plan and right before a removal', async (t) => {

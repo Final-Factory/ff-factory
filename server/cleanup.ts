@@ -10,7 +10,7 @@ import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
 import { removeTree, renameAway } from './renameAway.ts';
-import { lockVerdict } from './staleLock.ts';
+import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink } from './fsLink.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
@@ -2034,11 +2034,14 @@ export async function planCleanup(opts: {
  * back, or when an editor, a build or a new build record needs it since the plan. Unreadable free space keeps it. `cmds` reads
  * the running processes' command lines now, so a lock a dead editor left does not count as an open project; without it the lock
  * file alone keeps the archive. One listing serves the archives looked at in the next LISTING_MS: on a busy Windows computer one can
- * take a minute. An editor that starts meanwhile writes its Temp, which is read each time (lockVerdict).
+ * take a minute. An editor that starts meanwhile writes its Temp, which is read each time (lockVerdict). With no
+ * lock file, a Unity process that names the project keeps it too (w10337). `on` reads the setting now: turned to warn or off, the
+ * way back stops a pass that is already removing.
  */
 const SPACE_BACK = 'free space is no longer short';
+const TURNED_OFF = 'the setting no longer removes scene archives';
 const LISTING_MS = 15_000;
-export function sceneArchiveBusyNow(short: () => Promise<boolean | undefined>, cmds?: () => Promise<string[] | undefined>): (it: CleanupItem) => Promise<string | undefined> {
+export function sceneArchiveBusyNow(short: () => Promise<boolean | undefined>, cmds?: () => Promise<string[] | undefined>, on: () => boolean = () => true): (it: CleanupItem) => Promise<string | undefined> {
   let listing: { at: number; cmds: string[] | undefined } | undefined;
   const listed = async () => {
     if (!listing || Date.now() - listing.at > LISTING_MS) {
@@ -2049,10 +2052,18 @@ export function sceneArchiveBusyNow(short: () => Promise<boolean | undefined>, c
   };
   return async (it) => {
     if (it.archiveAt === undefined) return undefined;
+    if (!on()) return TURNED_OFF;
     const s = await short();
     if (s !== true) return s === false ? SPACE_BACK : 'free space could not be read';
     if (!cmds) return archiveHeld(it.path);
-    return archiveHeld(it.path, async (project) => (projectOpen(project) ? lockVerdict(project, await listed()) : undefined));
+    const held = await archiveHeld(it.path, async (project) => {
+      const c = await listed();
+      if (projectOpen(project)) return lockVerdict(project, c);
+      const why = openWithoutLock(project, c);
+      return why ? { stale: false, why } : undefined;
+    });
+    // The process list can take a minute: the setting may have changed meanwhile.
+    return held ?? (on() ? undefined : TURNED_OFF);
   };
 }
 
@@ -2073,7 +2084,7 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
     }
     // A job handed out since the plan (endStrays and the awaits before it take time) must not lose its checkout (w5502).
     const busy = busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined;
-    if (busy === SPACE_BACK) continue; // enough went: the rest stay by design, no failure
+    if (busy === SPACE_BACK || busy === TURNED_OFF) continue; // enough went, or the rule was turned off: the rest stay by design, no failure
     if (busy) {
       out.failed.push({ path: it.path, why: `kept: ${busy}` });
       continue;
