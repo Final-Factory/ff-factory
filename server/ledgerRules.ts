@@ -873,7 +873,28 @@ export function stallCandidate(w: WorkItem): boolean {
   return true;
 }
 
-/** The finished request that probably covers an old one: a newer finished release for a release, else a strong overlap. */
+/** A request that only looks: its title, or the opening of its brief, says it investigates and fixes nothing (w10349, w9312). */
+export function investigationOnly(w: Pick<WorkItem, 'title' | 'brief'>): boolean {
+  return /\b(?:investigat(?:e|ion)|diagnos(?:e|is)|analysis|audit)[ -]only\b|\bdo(?:es)? not fix (?:the|any) (?:bugs?|faults?|findings?)\b/i.test(`${w.title}\n${w.brief.slice(0, 2000)}`);
+}
+
+/** Whether `w` came out of `y`: `y` handed it up, or `w` names `y` (its related ids, title or brief) and was filed after it. */
+export function cameOutOf(w: WorkItem, y: WorkItem): boolean {
+  if (y.handedUp?.filed.some((id) => id.toLowerCase() === w.id)) return true;
+  if (y.createdAt > w.createdAt) return false;
+  return w.keys.includes(`work:${y.id}`) || (w.relatedIds ?? []).some((id) => id.trim().toLowerCase() === y.id) || new RegExp(`\\b${y.id}\\b`, 'i').test(`${w.title}\n${w.brief}`);
+}
+
+/**
+ * The keys that can show two requests are the same work: not `work:`, which only says that one names the other (or both name
+ * a third). w10681, a fix, named w10349, the audit that found it, and was stalled as superseded by it (w11219).
+ */
+export const sameWorkKeys = (keys: readonly string[]): string[] => keys.filter((k) => !k.startsWith('work:'));
+
+/**
+ * The finished request that probably covers an old one: a newer finished release for a release, else a strong overlap
+ * (`strong`, worked out on sameWorkKeys) that `w` did not come out of and that did more than look, unless `w` only looks too.
+ */
 export function supersededBy(w: WorkItem, finished: readonly WorkItem[], strong: readonly { ref: string }[]): WorkItem | undefined {
   const newer = finished.filter((y) => y.status === 'done' && y.id !== w.id && y.updatedAt > w.createdAt);
   if (isRelease(w)) {
@@ -882,7 +903,7 @@ export function supersededBy(w: WorkItem, finished: readonly WorkItem[], strong:
   }
   for (const o of strong) {
     const y = newer.find((x) => x.id === o.ref);
-    if (y) return y;
+    if (y && !cameOutOf(w, y) && (!investigationOnly(y) || investigationOnly(w))) return y;
   }
   return undefined;
 }
