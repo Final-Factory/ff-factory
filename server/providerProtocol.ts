@@ -126,6 +126,8 @@ export const ProviderConversationSchema = z.object({
 export const ProviderIntakeSchema = z.object({
   reportId: z.string().regex(/^\d{8}T\d{6}Z-(crash|desync|hang)-[0-9a-f]{6,32}$/),
   kind: z.enum(['crash', 'desync', 'hang']),
+  /** Whose report it is, as ffintake decided it (w10217); absent (a connector from before it) is Final Factory. `unknown`: no game, or facts that contradict each other. */
+  game: z.enum(['ff', 'ffu', 'unknown']).optional().catch('unknown'),
   receivedAt: iso,
   gameVersion: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/),
   platform: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/),
@@ -188,10 +190,6 @@ export const CapacitySchema = z.object({
 export const ConversationMessageSchema = z.object({ type: z.literal('conversation'), cursor, conversation: ProviderConversationSchema });
 export const IntakeMessageSchema = z.object({ type: z.literal('intake'), cursor, event: ProviderIntakeSchema });
 
-
-export type ProviderHello = z.infer<typeof HelloSchema>;
-export type ProviderCapacityMessage = z.infer<typeof CapacitySchema>;
-
 // ---------------------------------------------------------------- portal → connector
 
 export type ToConnector =
@@ -236,9 +234,8 @@ export type ToConnector =
  * The queries the ffbox_activity tool offers. Not a gate: any name matching QUERY_NAME may be sent, and FFBox answers
  * error unsupported for one it does not know.
  */
-export const PROVIDER_QUERIES = ['config', 'board_log', 'status', 'conversation', 'logs', 'reports', 'report', 'thread_files', 'thread_file', 'bug_threads', 'thread_messages', 'post_message', 'close_thread', 'open_threads', 'open_thread_posts', 'set_config', 'run_file', 'symbols', 'symbol_file', 'diagnosis_files', 'diagnosis_file', 'history'] as const;
+export const PROVIDER_QUERIES = ['config', 'board_log', 'status', 'conversation', 'logs', 'reports', 'report', 'thread_files', 'thread_file', 'bug_threads', 'thread_messages', 'post_message', 'close_thread', 'open_threads', 'open_thread_posts', 'archived_threads', 'archived_thread_messages', 'set_config', 'run_file', 'symbols', 'symbol_file', 'diagnosis_files', 'diagnosis_file', 'history'] as const;
 export const QUERY_NAME = /^[a-z_]{1,32}$/;
-export type ProviderQuery = (typeof PROVIDER_QUERIES)[number];
 
 export const QUERY_LIMITS = {
   /** How long the portal waits for a query_result before it falls back to the last answer it kept. */
@@ -249,7 +246,7 @@ export const QUERY_LIMITS = {
   inFlight: 8,
   /** conversation and logs are answered on FFBox's next pass (about 5 s; logs reads the journal for up to 6 s), and the
    * connector gives up at 12 s. */
-  timeoutMsByQuery: { conversation: 15_000, logs: 15_000, reports: 15_000, report: 15_000, thread_files: 15_000, thread_file: 15_000, bug_threads: 15_000, thread_messages: 15_000, post_message: 20_000, close_thread: 20_000, open_threads: 20_000, open_thread_posts: 15_000, set_config: 20_000, run_file: 15_000, symbols: 15_000, symbol_file: 15_000, diagnosis_files: 15_000, diagnosis_file: 15_000, history: 15_000, symbols_put: 10_000, symbols_ingest: 15_000 } as Record<string, number>,
+  timeoutMsByQuery: { conversation: 15_000, logs: 15_000, reports: 15_000, report: 15_000, thread_files: 15_000, thread_file: 15_000, bug_threads: 15_000, thread_messages: 15_000, post_message: 20_000, close_thread: 20_000, open_threads: 20_000, open_thread_posts: 15_000, archived_threads: 15_000, archived_thread_messages: 15_000, set_config: 20_000, run_file: 15_000, symbols: 15_000, symbol_file: 15_000, diagnosis_files: 15_000, diagnosis_file: 15_000, history: 15_000, symbols_put: 10_000, symbols_ingest: 15_000 } as Record<string, number>,
   /** Conversations whose last answer is kept for the fallback. */
   keptConversations: 20,
 } as const;
@@ -877,7 +874,6 @@ export const UpdaterSchema = z.object({
     warnings: z.array(z.string().max(1000)).max(20).default([]),
   }),
 });
-export type UpdaterMessage = z.infer<typeof UpdaterSchema>;
 
 /**
  * connector → portal: FFBox's outside watch on this portal (w5892, scripts/outside_watch.py in ffbox), sent when it
@@ -902,7 +898,6 @@ export const OutsideWatchStatusSchema = z.object({
     last_alert: z.object({ at: iso, title: z.string().max(200), ok: z.boolean() }).optional(),
   }),
 });
-export type OutsideWatchStatusMessage = z.infer<typeof OutsideWatchStatusSchema>;
 
 export const FromConnectorSchema = z.discriminatedUnion('type', [
   HelloSchema,

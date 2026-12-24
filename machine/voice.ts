@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PyWorker } from '../server/voice.ts';
 import { VOICE_DEFAULTS, type VoiceConfig } from '../server/config.ts';
-import { WORKER, modelDir, setupNeeded, setupRunning, setupVoice, voicePaths } from '../server/voiceSetup.ts';
+import { WORKER, hfHome, modelDir, setupNeeded, setupRunning, setupVoice, voicePaths } from '../server/voiceSetup.ts';
 import { wavSeconds, type RemoteVoiceStatus } from '../shared/voice.ts';
 import type { HostStats } from '../shared/types.ts';
 import { workerWritable } from './sharedCaches.ts';
@@ -169,7 +169,7 @@ export class DaemonVoice {
         () => {
           const args = [WORKER, '--model', modelDir(this.v), '--threads', String(this.v.cpuThreads)];
           if (this.v.computeType) args.push('--compute-type', this.v.computeType);
-          return { python: voicePaths(this.v).python, args, device: this.v.device };
+          return { python: voicePaths(this.v).python, args, device: this.v.device, hfHome: hfHome(this.v) };
         },
         () => this.v.idleMinutes,
       );

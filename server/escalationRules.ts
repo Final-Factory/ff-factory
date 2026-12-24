@@ -5,6 +5,7 @@
 import { z } from 'zod';
 import { classifyBug, cleanBlock, cleanLine, quoteUntrusted } from './intakeRules.ts';
 import { DiagnosisSchema, type Diagnosis } from './diagnosisRules.ts';
+import { HandoffSchema, type Handoff } from './reportRules.ts';
 import { MAX_ATTACHMENTS } from '../shared/attachments.ts';
 import { digestFromFfbox, digestFromPlayer } from '../shared/intakeDigest.ts';
 import type { WorkSource, WorkTriage } from '../shared/types.ts';
@@ -41,12 +42,18 @@ export type Escalation = z.infer<typeof EscalationSchema>;
 
 /**
  * The body checked, or what was wrong with it: field names and rules, never the values. `source: "intake"` is FFBox's
- * finished intake diagnosis (w361, server/diagnosisRules.ts), with no Discord fields; anything else is Max's escalation,
+ * finished intake diagnosis (w361, server/diagnosisRules.ts), with no Discord fields, and `source: "report"` player reports
+ * it hands over undiagnosed (w10217, server/reportRules.ts); anything else is Max's escalation,
  * whose strict schema refuses a `source` field, so a Discord-less body is accepted only as a diagnosis.
  */
-export function parseEscalation(raw: unknown): { escalation: Escalation } | { diagnosis: Diagnosis } | { error: string } {
+export function parseEscalation(raw: unknown): { escalation: Escalation } | { diagnosis: Diagnosis } | { handoff: Handoff } | { error: string } {
   const why = (issues: z.core.$ZodIssue[]) => issues.slice(0, 5).map((i) => `${i.path.join('.') || '(body)'}: ${i.message}`).join('; ');
-  if (raw && typeof raw === 'object' && !Array.isArray(raw) && (raw as Record<string, unknown>).source === 'intake') {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>).source : undefined;
+  if (source === 'report') {
+    const h = HandoffSchema.safeParse(raw);
+    return h.success ? { handoff: h.data } : { error: why(h.error.issues) };
+  }
+  if (source === 'intake') {
     const d = DiagnosisSchema.safeParse(raw);
     return d.success ? { diagnosis: d.data } : { error: why(d.error.issues) };
   }

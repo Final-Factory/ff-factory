@@ -1,6 +1,6 @@
 import { HOST_ROLES, PROVIDER_ROLES, dispatcherPoolOf, pinnedVaultEntry, type ClaudeAccount, type Config, type HostRole, type ProviderRole } from './config.ts';
 import type { Requester, SessionInfo, SessionKind } from '../shared/types.ts';
-import { PoolHeldError, isSamePerson, vaultContext, type VaultContext, type VaultRole } from './vault.ts';
+import { PoolHeldError, isSamePerson, vaultContext, type VaultContext, type VaultEntryMeta, type VaultRole } from './vault.ts';
 import { githubFromVault } from './githubTokens.ts';
 import { tokenKey, usageEnv } from './usage.ts';
 import { poolLimits, reserveOf, reserveReason, type PoolLimits, type Reserve } from './tokenPool.ts';
@@ -370,9 +370,10 @@ function poolAccount(c: { entry: { name: string; last4: string }; how: 'normal' 
  * system payer's pool, poolRunEnv). A pinned token the vault cannot give (no such entry, disabled, or the key does not open
  * it) stops the dispatcher's start with the reason (w1078: no fallback), which the log and system_status show.
  */
-export function pinnedDispatcherEnv(cfg: Pick<Config, 'claudeAccounts'>, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } | undefined {
+export function pinnedDispatcherEnv(cfg: Pick<Config, 'claudeAccounts'>, ctx: VaultContext | undefined = vaultContext(), claudeOnly = false): { env: Record<string, string | undefined>; account: string } | undefined {
   // w8912: a dispatcher on agy runs on the system payer's Antigravity sign-in (poolRunEnv), not a pinned Claude token
-  if (runsOnAgy('dispatcher', ctx)) return undefined;
+  // w9516: when the caller (orchestratorEnv) already resolved the model list to Claude, do not hijack back onto agy.
+  if (!claudeOnly && runsOnAgyNow('dispatcher', ctx?.payer?.(), ctx)) return undefined;
   const name = pinnedDispatcherEntry(cfg);
   if (name === undefined) return undefined;
   const got = ctx?.vault.claudeByName(name);
@@ -385,27 +386,68 @@ export function pinnedDispatcherEnv(cfg: Pick<Config, 'claudeAccounts'>, ctx: Va
 }
 
 /** What a machine run starts with (machineRunEnv): its environment, whether it drops the daemon's own credentials, and its account for people. */
-/** w8912: whether a role's sessions run on agy (config agentProvider, handed to the vault context as providerOf). */
+/** w8912: whether a role's sessions run on agy (config agentProvider, handed to the vault context as providerOf). ops stays on Claude (w10806). */
 export function runsOnAgy(role: string, ctx: VaultContext | undefined = vaultContext()): boolean {
+  if (role === 'ops') return false;
   return !!ctx?.providerOf && (PROVIDER_ROLES as readonly string[]).includes(role) && ctx.providerOf(role as ProviderRole) === 'agy';
 }
 
+/** Helper: pick the best Antigravity sign-in for `person` using `vault.pickAgy()` when available, else `vault.agyFor()`. */
+function pickAgyFor(
+  ctx: VaultContext,
+  person: string | undefined,
+  opts: { poolPref?: string; ownPoolOnly?: boolean; sessionId?: string } = {},
+): { entry?: VaultEntryMeta; token?: string; held?: { why: string; next?: string } } | undefined {
+  if (typeof ctx.vault.pickAgy === 'function') {
+    const live = ctx.agyLiveOn ?? ctx.liveOnNow?.() ?? ctx.liveOn;
+    return ctx.vault.pickAgy(person, {
+      poolPref: opts.poolPref,
+      ownPoolOnly: opts.ownPoolOnly,
+      agyInfo: ctx.agyInfo,
+      agyHeld: ctx.agyHeld,
+      ...(live ? { liveOn: (fp: string) => live(fp, opts.sessionId) } : {}),
+      offsetHours: ctx.limits?.()?.resetOffsetHours,
+      now: ctx.now?.(),
+    });
+  }
+  const got = ctx.vault.agyFor?.(opts.poolPref ?? person);
+  if (!got) return undefined;
+  const held = ctx.agyHeld?.(got.entry.name);
+  if (held) return { held: { why: held.why, ...(held.until ? { next: held.until } : {}) } };
+  return { entry: got.entry, token: got.token };
+}
+
+const isSpecialPool = (v: string | undefined) => !!v && (v.toLowerCase() === 'pool' || v.toLowerCase() === 'own-first' || v.toLowerCase().startsWith('vault:'));
+
 /**
- * w8912: the environment that runs a session on agy instead of Claude (server/agyQuery.ts): the person's Antigravity CLI
- * sign-in from the vault (their own, else one shared with anyone) as FF_AGY_BUNDLE, their Gemini model pick, and on the
- * portal the agy it runs. No Claude token: the session never starts Claude Code. None: the start fails with the reason.
+ * w9491, w10804: whether a role config agentProvider puts on agy runs there now: true when at least one eligible
+ * Antigravity sign-in is not held by the portal's weekly cap, exhausted, or unhealthy.
+ */
+export function runsOnAgyNow(role: string, pool: string | undefined, ctx: VaultContext | undefined = vaultContext(), person: string | undefined = pool): boolean {
+  if (!runsOnAgy(role, ctx) || !ctx) return false;
+  const picked = pickAgyFor(ctx, person, { poolPref: pool });
+  if (!picked) return true; // no sign-in at all: let agySessionEnv report the missing sign-in
+  return !!picked.entry;
+}
+
+/**
+ * w8912, w10804: the environment that runs a session on agy instead of Claude (server/agyQuery.ts): picks the highest-ranked
+ * usable Antigravity CLI sign-in via `pickAgyPool()` (automatically skipping capped, exhausted, or unhealthy sign-ins)
+ * as FF_AGY_BUNDLE, their Gemini model pick, and on the portal the agy it runs.
  */
 export function agySessionEnv(person: string | undefined, what: string, ctx: VaultContext, portal: boolean, runModel?: string, pool: string | undefined = person): { env: Record<string, string>; account: string } {
-  // the sign-in of the pool the person's pool setting names (w1717), as the Claude token is: Scott's runs on Ben's when his
-  // setting names Ben's pool (ben, 2026-12-10: "scott can make requests through his orchestrator into my machines, thats the whole point")
-  const got = ctx.vault.agyFor(pool);
-  if (!got) {
-    const whose = pool && person && !isSamePerson(pool, person) ? `${pool}'s (${person}'s pool setting names it)` : `${pool ?? 'its person'}'s`;
+  const other = !!pool && !isSpecialPool(pool) && !isSamePerson(pool, person);
+  const picked = pickAgyFor(ctx, person, { poolPref: pool });
+  if (!picked) {
+    const whose = other ? `${pool}'s (${person}'s pool setting names it)` : `${person ?? pool ?? 'its person'}'s`;
     const why = `${what} runs on the Antigravity CLI (config agentProvider), and the vault holds no Antigravity sign-in of ${whose} or shared with anyone: sign one in on the vault page (docs/vault.md section 16)`;
     ctx.onProblem?.(why);
     throw new PoolHeldError(why);
   }
-  const env: Record<string, string> = { FF_AGY_BUNDLE: got.token };
+  if (!picked.entry || !picked.token) {
+    throw new PoolHeldError(`${what} would run on Gemini through the Antigravity CLI, and ${picked.held?.why ?? 'no Google sign-in is available'}`, picked.held?.next);
+  }
+  const env: Record<string, string> = { FF_AGY_BUNDLE: picked.token };
   // w8946: a run that names its Gemini model (a worker started on gemini-*) runs on that one, not the person's pick.
   const model = runModel ?? ctx.agyModelFor?.(person);
   if (model) env.FF_AGY_MODEL = model;
@@ -414,25 +456,40 @@ export function agySessionEnv(person: string | undefined, what: string, ctx: Vau
     if (!agy) throw new PoolHeldError(`${what} runs on the Antigravity CLI, and this portal's copy of it is not in place yet (it downloads at the start); try again in a minute`, new Date(Date.now() + 60_000).toISOString());
     env.FF_AGY_PATH = agy;
   }
-  return { env, account: `Antigravity sign-in ${got.entry.name} (${got.entry.owner ?? 'shared'}'s Google account${pool && person && !isSamePerson(pool, person) ? `, ${person}'s pool setting names ${pool}'s` : ''}, docs/vault.md section 16)` };
+  return { env, account: `Antigravity sign-in ${picked.entry.name} (${picked.entry.owner ?? 'shared'}'s Google account${other ? `, ${person}'s pool setting names ${pool}'s` : ''}, docs/vault.md section 16)` };
 }
 
 /**
- * w8996: the environment of a coordinator (a person's orchestrator, a portal chat, the dispatcher) on Gemini through agy, for
- * config orchestrator.gemini: the one sign-in orchestrator.agySignIn names (else the system payer's own), whoever it is for,
- * that model, the portal's agy, and `home`, the folder its agy conversations are kept in across processes. Throws
- * PoolHeldError with the reason when it cannot (no such sign-in, agy not in place): the caller then runs it on Claude.
+ * w8996, w10804: the environment of a coordinator (a person's orchestrator, a portal chat, the dispatcher) on Gemini through agy, for
+ * config orchestrator.gemini: the one sign-in orchestrator.agySignIn names (or ranked multi-account pick for `pool:<login>` or
+ * unpinned pools), whoever it is for, that model, the portal's agy, and `home`, the folder its agy conversations are kept in across processes.
+ * Throws PoolHeldError with the reason when it cannot (no such sign-in, all capped/exhausted/unhealthy, agy not in place): the caller then runs it on Claude.
  */
 export function coordinatorAgyEnv(run: { model: string; signIn?: string | null; payer?: string; home: string }, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
   if (!ctx) throw new PoolHeldError(NO_VAULT);
-  // w9028: "vault:<name>", "pool:<login>" or a bare name (w8996's, the live "agy-ben"), as claudeAccounts reads a pin
-  const got = run.signIn ? ctx.vault.agyForPin(run.signIn) : ctx.vault.agyFor(run.payer);
-  if (!got) throw new PoolHeldError(run.signIn ? `the vault has no usable Antigravity sign-in for ${run.signIn} (config orchestrator.agySignIn)` : `the vault holds no Antigravity sign-in of ${run.payer ?? 'the system payer'}'s (set config orchestrator.agySignIn to one)`);
+  let entry: VaultEntryMeta | undefined;
+  let token: string | undefined;
+  if (run.signIn && !run.signIn.trim().startsWith('pool:')) {
+    const got = ctx.vault.agyForPin(run.signIn);
+    if (!got) throw new PoolHeldError(`the vault has no usable Antigravity sign-in for ${run.signIn} (config orchestrator.agySignIn)`);
+    const held = ctx.agyHeld?.(got.entry.name);
+    if (held) throw new PoolHeldError(held.why, held.until);
+    entry = got.entry;
+    token = got.token;
+  } else {
+    const poolOwner = run.signIn ? run.signIn.trim().slice(5) : run.payer;
+    const ownPoolOnly = !!run.signIn;
+    const picked = pickAgyFor(ctx, poolOwner, { poolPref: ownPoolOnly ? poolOwner : undefined, ownPoolOnly });
+    if (!picked) throw new PoolHeldError(run.signIn ? `the vault has no usable Antigravity sign-in for ${run.signIn} (config orchestrator.agySignIn)` : `the vault holds no Antigravity sign-in of ${run.payer ?? 'the system payer'}'s or shared with anyone (set config orchestrator.agySignIn to one)`);
+    if (!picked.entry || !picked.token) throw new PoolHeldError(picked.held?.why ?? 'no Google sign-in is available', picked.held?.next);
+    entry = picked.entry;
+    token = picked.token;
+  }
   const agy = ctx.agyPath?.();
   if (!agy) throw new PoolHeldError("this portal's Antigravity CLI is not in place yet (it downloads at the start)", new Date(Date.now() + 60_000).toISOString());
   return {
-    env: { ...hostBaseEnv(), FF_AGY_BUNDLE: got.token, FF_AGY_MODEL: run.model, FF_AGY_PATH: agy, FF_AGY_HOME: run.home },
-    account: `Antigravity sign-in ${got.entry.name} (${got.entry.owner ?? 'shared'}'s Google account, config orchestrator.gemini, docs/agy-runtime.md)`,
+    env: { ...hostBaseEnv(), FF_AGY_BUNDLE: token, FF_AGY_MODEL: run.model, FF_AGY_PATH: agy, FF_AGY_HOME: run.home },
+    account: `Antigravity sign-in ${entry.name} (${entry.owner ?? 'shared'}'s Google account, config orchestrator.gemini, docs/agy-runtime.md)`,
   };
 }
 
@@ -464,32 +521,39 @@ export interface MachineRunEnv {
 export function machineRunEnv(
   cfg: Pick<Config, 'machines'> & Partial<Pick<Config, 'claudeAccounts'>>,
   machine: MachineRef,
-  run: { role: VaultRole; requestedBy?: Requester; sessionId?: string; tokenUser?: string; geminiModel?: string },
+  run: { role: VaultRole; requestedBy?: Requester; sessionId?: string; tokenUser?: string; githubUser?: string; geminiModel?: string },
   ctx: VaultContext | undefined = vaultContext(),
 ): MachineRunEnv {
   if (!ctx) throw new PoolHeldError(NO_VAULT);
   const person = run.tokenUser ?? run.requestedBy?.userId ?? ctx.payer?.();
   // w1717: the Claude token comes from the pool the person's setting names (their own unless they picked another's); the
-  // GitHub token and the other secrets stay theirs. That pool's own caps, reserve and stop line apply; held, the run waits.
+  // GitHub token and the other secrets stay theirs — except (w9511) when `run.githubUser` keeps a reachable GitHub token
+  // after another owner without repo access took over the request for Claude/AI billing.
   const pool = person ? (ctx.poolOf?.(person) ?? person) : undefined;
-  const other = !!pool && !isSamePerson(pool, person);
+  const other = !!pool && !isSpecialPool(pool) && !isSamePerson(pool, person);
+  const claudeOwner = pool && !isSamePerson(pool, person) ? pool : undefined;
+  const githubPerson = run.githubUser ?? person;
+  const otherGithub = !!githubPerson && !isSamePerson(githubPerson, person);
   const wantGithub = githubFromVault(cfg, refId(machine));
   // w8946: a run started on a Gemini model runs on agy whatever its role's provider is (docs/agy-runtime.md "One worker on agy").
-  const agy = !!run.geminiModel || runsOnAgy(run.role, ctx);
-  const s = ctx.vault.forRun({ machineId: refId(machine), role: run.role, userId: person, ...(other ? { claudeOwner: pool } : {}), sessionId: run.sessionId }, { claude: !agy, github: wantGithub, githubUsable: ctx.githubUsable, usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, reservedFor: ctx.reservedFor, now: ctx.now });
+  const agy = !!run.geminiModel || runsOnAgyNow(run.role, pool, ctx, person);
+  const s = ctx.vault.forRun(
+    { machineId: refId(machine), role: run.role, userId: person, ...(claudeOwner ? { claudeOwner } : {}), ...(otherGithub ? { githubOwner: githubPerson } : {}), sessionId: run.sessionId },
+    { claude: !agy, github: wantGithub, githubUsable: ctx.githubUsable, usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, reservedFor: ctx.reservedFor, now: ctx.now },
+  );
   for (const p of s.problems) ctx.onProblem?.(p);
-  // GitHub (w868): the person's own token, else the machine's own gh login as before; never another person's.
+  // GitHub (w868): the person's own token (or the request's reachable GitHub owner, w9511), else the machine's own gh login as before.
   const github = s.github ? { github: `${s.github.name} …${s.github.last4}` } : {};
-  if (s.github) ctx.onGithubUse?.(s.github, `given to a ${run.role} run on ${refId(machine)}${person ? ` for ${person}` : ''}`);
+  if (s.github) ctx.onGithubUse?.(s.github, `given to a ${run.role} run on ${refId(machine)}${githubPerson ? ` for ${githubPerson}` : ''}`);
   else if (wantGithub) {
-    ctx.onProblem?.(`no usable vault GitHub token for a ${run.role} run on ${refId(machine)}${person ? ` for ${person}` : ''}; it uses the machine's own gh login`);
-    ctx.onGithubMissing?.(person, refId(machine), `a ${run.role} run`);
+    ctx.onProblem?.(`no usable vault GitHub token for a ${run.role} run on ${refId(machine)}${githubPerson ? ` for ${githubPerson}` : ''}; it uses the machine's own gh login`);
+    ctx.onGithubMissing?.(githubPerson, refId(machine), `a ${run.role} run`);
   }
   // GitHub Apps (w1519, docs/github-apps.md): the apps this run may use, by name. Its daemon keeps their installation tokens,
   // and the run's git and gh take one for a repository an app is installed on. Only beside a vault GitHub token: the git
   // credential helper that routes by repository replaces the machine's own helpers, so a run on the machine's login gets none.
   const secretEnv = [...Object.keys(s.env), 'CLAUDE_CODE_OAUTH_TOKEN'];
-  const apps = s.github ? ctx.vault.githubAppsFor({ machineId: refId(machine), role: run.role, userId: person }).map((e) => e.name) : [];
+  const apps = s.github ? ctx.vault.githubAppsFor({ machineId: refId(machine), role: run.role, userId: githubPerson }).map((e) => e.name) : [];
   if (apps.length) s.env.FF_GH_APP_NAMES = apps.join(',');
   if (agy) {
     // w8912: an agy run: the Antigravity sign-in of the pool the person's setting names (their own unless they picked another's), else one shared, instead of a Claude token
@@ -515,20 +579,26 @@ export function machineRunEnv(
  * session start shows it. w1717: the pool is the one the person's pool setting names (their own unless they picked another's),
  * with the same rules there as on their own.
  */
-export function poolRunEnv(run: { role: 'orchestrator' | 'ops'; personId: string | undefined; sessionId?: string; ownPool?: boolean; dispatcher?: boolean }, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
+export function poolRunEnv(run: { role: 'orchestrator' | 'ops'; personId: string | undefined; sessionId?: string; ownPool?: boolean; dispatcher?: boolean; claudeOnly?: boolean }, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
   if (!ctx) throw new PoolHeldError(NO_VAULT);
-  // w8912: on agy the person's (or the system payer's, for the dispatcher) Google sign-in replaces the pool token
-  if (runsOnAgy(run.dispatcher || run.ownPool ? 'dispatcher' : run.role, ctx)) {
-    const agyPool = run.ownPool || !run.personId ? run.personId : (ctx.poolOf?.(run.personId) ?? run.personId);
-    const a = agySessionEnv(run.personId, run.dispatcher || run.ownPool ? 'the dispatcher' : run.role === 'ops' ? 'the orchestration worker' : 'an orchestrator', ctx, true, undefined, agyPool);
+  // w8912: on agy the person's (or the system payer's, for the dispatcher) Google sign-in replaces the pool token.
+  // w9516: when the caller (orchestratorEnv) already resolved the model list / fallback to Claude, stay on Claude so
+  // applyAccountConfig and orchestratorEnv never disagree (and never start a coordinator on agy without FF_AGY_HOME).
+  const agyPool = run.ownPool || !run.personId ? run.personId : (ctx.poolOf?.(run.personId) ?? run.personId);
+  if (run.role !== 'ops' && !run.claudeOnly && runsOnAgyNow(run.dispatcher || run.ownPool ? 'dispatcher' : run.role, agyPool, ctx, run.personId)) {
+    const a = agySessionEnv(run.personId, run.dispatcher || run.ownPool ? 'the dispatcher' : 'an orchestrator', ctx, true, undefined, agyPool);
     return { env: { ...hostBaseEnv(), ...a.env }, account: a.account };
   }
   const what = run.ownPool ? 'the dispatcher (claudeAccounts.dispatcher names this pool)' : run.role === 'ops' ? 'the orchestration worker' : 'an orchestrator';
   if (!run.personId) throw new PoolHeldError(noTokenWhy(undefined, { problems: [] }, what));
   // w5891: the dispatcher on "pool:<login>" runs on that person's own pool, whatever their pool setting names: never another.
   const pool = run.ownPool ? run.personId : (ctx.poolOf?.(run.personId) ?? run.personId);
-  const other = !isSamePerson(pool, run.personId);
-  const s = ctx.vault.forRun({ machineId: 'portal', role: run.role, userId: run.personId, ...(other ? { claudeOwner: pool } : {}), sessionId: run.sessionId }, { claude: true, usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, reservedFor: ctx.reservedFor, now: ctx.now });
+  const other = !isSpecialPool(pool) && !isSamePerson(pool, run.personId);
+  const claudeOwner = !isSamePerson(pool, run.personId) ? pool : undefined;
+  const s = ctx.vault.forRun(
+    { machineId: 'portal', role: run.role, userId: run.personId, ...(claudeOwner ? { claudeOwner } : {}), ...(run.ownPool ? { ownPoolOnly: true } : {}), sessionId: run.sessionId },
+    { claude: true, usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, reservedFor: ctx.reservedFor, now: ctx.now },
+  );
   for (const p of s.problems) ctx.onProblem?.(p);
   if (s.claude) return { env: { ...hostBaseEnv(), CLAUDE_CODE_OAUTH_TOKEN: s.claude.token }, account: run.ownPool ? `vault token ${s.claude.entry.name} …${s.claude.entry.last4} (the dispatcher's, from ${pool}'s pool: claudeAccounts.dispatcher "pool:${pool}", docs/vault.md)` : poolAccount(s.claude, pool, other ? run.personId : undefined) };
   // Only a pool whose every token is used up gets here (pickPool's use-it-up for both roles): Claude would refuse them all.

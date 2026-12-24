@@ -450,7 +450,7 @@ export interface RunnerStartDeps {
   /** The host folder, read at every look (hostFolderOf); undefined: nothing is done this look. */
   host(): Promise<string | undefined> | string | undefined;
   /** Whether this install owns the runner and it is an ffu runner (runnerOwner.ts, runnerPlace.ts isFfuRunner); others are left alone. */
-  owned(r: PlacedRunner): boolean;
+  owned(r: PlacedRunner): boolean | Promise<boolean>;
   /** The runners on this machine, as RunnerPlace gets them. */
   runners(): Promise<PlacedRunner[]>;
   /** The runner's logon start entry (Windows: its Startup .cmd; else its unit or plist), undefined when none. */
@@ -511,7 +511,8 @@ export class RunnerStart {
     if (mode === 'off') return;
     const host = await this.d.host();
     if (!host) return;
-    const runners = (await this.d.runners()).filter((r) => this.d.owned(r));
+    const runners: PlacedRunner[] = [];
+    for (const r of await this.d.runners()) if (await this.d.owned(r)) runners.push(r);
     // a machine with no ffu runner of this install gets no file
     if (!runners.length) return;
     const file = startFileOf(host, platform);

@@ -4,7 +4,7 @@ import { api, ApiError, UnauthorizedError } from '../api';
 import { holdReload } from '../freshness';
 import { takeFocus } from '../keep';
 import type { ImageInput } from '../../../shared/types';
-import { attempt, clearReply, focusEvent, showLatest, startReply, toast, useStore, type ReplyTarget } from '../store';
+import { attempt, clearReply, flushPendingClear, focusEvent, showLatest, startReply, toast, useStore, type ReplyTarget } from '../store';
 import { ATTACH_DEFAULTS, attachProblem, clearPending, restorePending, startUpload, usePendingFiles, type PendingFile } from '../upload';
 import { PendingFileChips } from './PendingFiles';
 import { enterAction } from '../../../shared/keys';
@@ -333,7 +333,11 @@ ${cur}` : t));
    * The box (and its saved draft) empties as soon as the message is on its way (w893): a slow answer, a queued turn or a
    * reload no longer leaves it filled. If the send fails, the message is put back and the failure said.
    */
-  const send = (override?: string) => {
+  const voiceDismissRef = useRef<(() => void) | null>(null);
+  const send = (override?: string, fromAutoSend = false) => {
+    // If the user sends while dictation is still recording/transcribing/errored, commit & stop dictation cleanly
+    // so no late live pass or final transcript can re-insert text into the emptied box (w9009).
+    if (!fromAutoSend) voiceDismissRef.current?.();
     const t = (override ?? text).trim();
     // Dictated with the page's mic, even in part (w8923): the server starts it with the voice line.
     const voiced = dictated.current;
@@ -358,6 +362,8 @@ ${cur}` : t));
     void (async () => {
       try {
         const plain = sentImages.map(({ mediaType, data }) => ({ mediaType, data }));
+        // w9430: a bubble clear still in its undo window reaches the server before this message does.
+        if (session) await flushPendingClear(session.id);
         const res = session
           ? await api.sendMessage(session.id, t, plain, sentFiles.map((f) => f.ref!.id), sentReply?.seq, id, voiced)
           : await target!.send({ text: t, images: plain, reply: sentReply, clientId: id, voiced });
@@ -383,7 +389,8 @@ ${cur}` : t));
   const voiceMode = useVoiceMode(session);
   const hasContent = !!text.trim() || images.length > 0 || files.length > 0;
   const { bargeIn } = useVoicePrefs();
-  const voice = useTextareaDictation({ value: text, setValue: setText, ref: ta, onAutoSend: (t) => send(t), onDictated: () => (dictated.current = true) });
+  const voice = useTextareaDictation({ value: text, setValue: setText, ref: ta, onAutoSend: (t) => send(t, true), onDictated: () => (dictated.current = true) });
+  voiceDismissRef.current = voice.d.active ? voice.d.dismiss : null;
 
   const stop = async () => {
     setStopping(true);

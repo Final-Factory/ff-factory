@@ -6,8 +6,8 @@
 import type { Config } from './config.ts';
 import type { SessionInfo } from '../shared/types.ts';
 
-/** The routine model by default (lothsahn, w1158: "use sonnet"). config orchestrator.routineModel "off" keeps every turn on the coordinator's own. */
-export const ROUTINE_MODEL_DEFAULT = 'claude-sonnet-5-5';
+/** The routine model by default (lothsahn, w1158: "use sonnet"; w10137: alias, no hardcoded version id). config orchestrator.routineModel "off" keeps every turn on the coordinator's own. */
+export const ROUTINE_MODEL_DEFAULT = 'sonnet';
 
 /**
  * How long after a turn on the coordinator's own model its routine turns stay on it (config

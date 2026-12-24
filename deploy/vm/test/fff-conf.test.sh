@@ -59,8 +59,13 @@ fi
 if printf '%s\n' "$out" | matches -E '^(MY_API_TOKEN|DB_PASSWORD|FFF_VAULT_KEY)'; then fail "get: printed a line fff.conf.example does not define: $out"; fi
 [ "$(ctl get HEALTH_START_GRACE_SEC)" = "HEALTH_START_GRACE_SEC=120 (set in $conf)" ] || fail "get KEY: $(ctl get HEALTH_START_GRACE_SEC)"
 [ "$(ctl get BACKUP_SSH_TARGET)" = "BACKUP_SSH_TARGET=<redacted> (a person's: where the backups go: the account the backup key logs in to)" ] || fail "get KEY: a refused one: $(ctl get BACKUP_SSH_TARGET)"
+# w9538: an empty refused setting shows (empty), not <redacted>, so empty BACKUP_SSH_TARGET is never hidden.
+empty_conf=$tmp/empty.conf
+printf 'BACKUP_SSH_TARGET=\n' >"$empty_conf"
+got_empty=$(FFF_TEST_NOROOT=1 FFF_LIB=$G FFF_CONF=$empty_conf FFF_PATH_PREFIX=$tmp/bin bash $G/fffctl conf get BACKUP_SSH_TARGET 2>&1)
+[ "$got_empty" = "BACKUP_SSH_TARGET=(empty) (a person's: where the backups go: the account the backup key logs in to)" ] || fail "get KEY: empty refused one: $got_empty"
 if ctl get MY_API_TOKEN >/dev/null; then fail "get: a key fff.conf.example does not define was answered"; fi
-ok "conf get prints every setting, one line each, the refused ones and tokens as <redacted>, and every key is classified"
+ok "conf get prints every setting, one line each, the refused ones (non-empty as <redacted>, empty as (empty)) and tokens as <redacted>, and every key is classified"
 
 # ---- set: one line out, one line changed, the file before kept, and load_conf reads it
 out=$(ctl set HEALTH_START_GRACE_SEC 300)

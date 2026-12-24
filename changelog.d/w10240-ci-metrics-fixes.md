@@ -1,0 +1,1 @@
+- **w10240**: Fixed `comparePr` and `ci_mark` to cut strictly at PR merge time (with live on-demand PR refresh when `merged_at` is missing, never falling back to `created_at`), and added budget-aware parallel backfill acceleration (`backfillBudgetFor`) so the live portal catches up past 7+ days within GitHub's API limits.

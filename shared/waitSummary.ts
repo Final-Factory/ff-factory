@@ -17,6 +17,7 @@ import { aboutProblem, content, plainWords } from './cardContext.ts';
 import { isVideoPath } from './imagePaths.ts';
 import { approveAction, approveQuestion, declineAction } from './intakeDigest.ts';
 import { legacySteps, plainQuestion } from './questionCard.ts';
+import { GAME_NAMES } from './reportGames.ts';
 import type { SessionInfo, WorkItem } from './types.ts';
 import type { WaitingAsk } from './waiting.ts';
 import type { WorkLive } from './workState.ts';
@@ -111,9 +112,9 @@ export function briefSentence(brief: string): string | undefined {
   for (const para of paras) {
     const flat = plainQuestion(para.replace(/\*\*|__|`/g, '').replace(/^(?:Goal|Background|Context|TL;DR)\s*:\s*/i, ''));
     const sentences = flat.split(/(?<=[.!?])\s+/).map((x) => x.trim()).filter(Boolean);
-    for (const s of sentences.slice(0, 3)) {
+    for (const s of sentences.slice(0, 8)) {
       // A line of names and ids ("FFU (Final-Factory/ffu, crate ffu-ui).") says nothing either: its words outside brackets.
-      if (PROVENANCE.test(s) || plainWords(s.replace(/\([^)]*\)/g, ' ')).length < 4) continue;
+      if (PROVENANCE.test(s) || PREAMBLE.test(s) || plainWords(s.replace(/\([^)]*\)/g, ' ')).length < 4) continue;
       return sentenceLine(s);
     }
   }
@@ -122,6 +123,9 @@ export function briefSentence(brief: string): string | undefined {
 
 /** A brief's filing line: where the request came from, not what it does (w9022). */
 const PROVENANCE = /^(?:(?:part of|follow-?up (?:to|of|for)|from|for|filed (?:by|for|from)|requested by|request|handed up (?:by|from|on)|split from|see)\b[\s:]*(?:w\d+|[\w.-]+[.:]?$|[\w-]+\.$)|(?:gap|step|stage|part|leg|phase|item) \d+\w? of\b|for \w+\.$)/i;
+
+/** A brief's role or instruction preamble: who the worker is or which repo/branch to use, not what the work is (w10066). */
+const PREAMBLE = /^(?:you(?:'re|’re| are)\b|act as\b|(?:your\s+)?role\s*:|your\s+role\s+is\b|your\s+instructions\s+(?:are|live)\b|follow\s+(?:the\s+)?instructions\b|repo(?:sitory)?\b[\s:]+|(?:branch|base(?:\s+branch)?|target(?:\s+branch)?|machine|sandbox|model|workspace|working\s+(?:dir|directory)|cwd)\s*:|(?:base|target)(?:\s+branch)?\s+[\w.-]+\/[\w.-]+|(?:work|run|start|operate)\s+on\s+(?:a\s+|the\s+)?(?:branch|repo|repository|machine|sandbox)\b|(?:check\s*out|checkout|switch\s+to|create|use)\s+(?:a\s+(?:new\s+|fresh\s+)?|the\s+)?(?:branch|repo|repository|sandbox|machine)\b)/i;
 
 /** One sentence of a brief as the card's "what it is" line, or undefined when it is not one. */
 function sentenceLine(s: string): string | undefined {
@@ -150,6 +154,8 @@ export function intakeWhat(w: Pick<WorkItem, 'title' | 'source'>): string | unde
       return `A fix FFBox wrote and pushed on a branch nobody has reviewed yet: ${quoted(w.title)}.`;
     case 'ffbox-diagnosis':
       return `FFBox's diagnosis of a player's report${on ? ` (${on})` : ''}${s.rootCause === 'found' ? ', root cause found' : s.rootCause === 'not_found' ? ', root cause not found' : ''}${s.branch ? ', with a fix branch nobody has reviewed yet' : ''}.`;
+    case 'ffbox-report':
+      return `${GAME_NAMES[s.game ?? 'ff']} players' report${on ? ` (${on})` : ''} FFBox handed over undiagnosed: ${quoted(w.title)}.`;
     case 'ffbox-request':
     case 'ffbox-dev':
       return `A request FFBox passed on${by}: ${quoted(w.title)}.`;
@@ -176,7 +182,8 @@ export function intakeWhat(w: Pick<WorkItem, 'title' | 'source'>): string | unde
 
 /** 1. What the request is: the worker's own line, else where it came from, else its brief's first sentence, else its title. */
 export function whatOf(w: Pick<WorkItem, 'id' | 'title' | 'brief' | 'source' | 'needsYou'>): string {
-  const own = w.needsYou && !w.needsYou.answered ? w.needsYou.about : undefined;
+  const rawOwn = w.needsYou && !w.needsYou.answered ? w.needsYou.about : undefined;
+  const own = rawOwn && !PREAMBLE.test(rawOwn.trim()) ? rawOwn : undefined;
   // w7369: a line of ids or the title again says nothing; the request's own words say more.
   if (own && !aboutProblem(own, { title: w.title })) return own;
   const derived = intakeWhat(w) ?? briefSentence(w.brief);
@@ -281,6 +288,21 @@ export function followUpsOf(w: Pick<WorkItem, 'handedUp'>): FollowUp[] {
     });
 }
 
+/** w10066: "What it is" for a follow-up hand-up card: the follow-up's own title and why it matters, not the parent brief's first line. */
+export function handUpWhat(w: Pick<WorkItem, 'id' | 'title' | 'brief' | 'source' | 'needsYou'>, followUps: readonly FollowUp[]): string {
+  if (followUps.length === 1) {
+    const f = followUps[0]!;
+    const lead = /^follow-?up\b/i.test(f.title) ? f.title : `Follow-up: ${f.title}`;
+    return f.gist ? `${lead} — ${f.gist}` : lead;
+  }
+  if (followUps.length > 1) {
+    const parent = intakeWhat(w) ?? briefSentence(w.brief);
+    if (parent) return parent;
+    return clip(`${followUps.length} follow-ups from “${clip(w.title, 100)}”: ${followUps.map((f) => f.title).join('; ')}`, WHAT_CHARS);
+  }
+  return whatOf(w);
+}
+
 /**
  * w5577: a hand-up left unfiled 12 h, as a question for the person it was handed up to: File them (through their own
  * orchestrator's file_follow_ups, its limits included) or Drop them. FF Factory never files them by itself. w9022: the
@@ -328,7 +350,8 @@ export function waitSummary(item: { w: WorkItem; live: WorkLive; ask: WaitingAsk
   // w9022: a hand-up's card asks to file or drop the follow-ups it lists. Its worker has finished (it handed them up and
   // stopped), so "the worker that asked is gone" is no news, and nothing waits for a typed answer.
   if (live.handUpCard) {
-    return { kind: 'question', what: whatOf(w), who, since: item.since, asks: [handUpAsk(w)], question: '', previews: [], followUps: followUpsOf(w) };
+    const followUps = followUpsOf(w);
+    return { kind: 'question', what: handUpWhat(w, followUps), who, since: item.since, asks: [handUpAsk(w)], question: '', previews: [], followUps };
   }
   const r = w.needsYou && !w.needsYou.answered ? w.needsYou : undefined;
   const worker = r?.worker ?? live.worker;

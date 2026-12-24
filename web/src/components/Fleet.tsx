@@ -1,7 +1,7 @@
 // Every computer and what it is working on (shared/fleet.ts), drawn twice: as collapsible groups in the
 // sidebar, and as one card per computer on the Overview board. A group is its header (name, online, load,
 // sandbox and editor counts) and its sandboxes with their live agents (every worker runs in one, w536).
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { AppState, HostHealth, Provider, SessionInfo, UserInfo } from '../../../shared/types';
 import { benchGlance } from '../../../shared/benchGlance';
 import { BenchStopButtons } from './BenchStop';
@@ -415,12 +415,20 @@ function Places({ c, viewer, now, sel, variant, go, onNewSandbox, rows }: { c: F
   // A free slot where a worker waits on the viewer stays a row, so its call shows (w1430).
   // w1838: the badge reads the view with its sandbox's editor (shared/liveReady.ts), so it says "go" only when it can be used.
   const callOf = (sb: FleetSandbox) => slotCall(sb.agents, viewer.views, viewer.me, (v, s) => liveReady(v, { sandbox: sb.machineSandbox, session: s }));
-  const free = variant === 'board' && !rows ? c.sandboxes.filter((s) => s.free && !callOf(s)) : [];
-  const shown = variant === 'board' ? c.sandboxes.filter((s) => !free.includes(s)) : c.sandboxes;
+  const calls = new Map<string, SlotCall | undefined>();
+  const free: FleetSandbox[] = [];
+  const shown: FleetSandbox[] = [];
+  const splitFree = variant === 'board' && !rows;
+  for (const sb of c.sandboxes) {
+    const call = callOf(sb);
+    calls.set(sb.key, call);
+    if (splitFree && sb.free && !call) free.push(sb);
+    else shown.push(sb);
+  }
   return (
     <div className="fl-places">
       {shown.map((sb) => (
-        <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={callOf(sb)} now={now} sel={sel} variant={variant} go={go} page={rows} />
+        <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={calls.get(sb.key)} now={now} sel={sel} variant={variant} go={go} page={rows} />
       ))}
       {free.length > 0 && (
         <div className="fl-free-line" data-testid="fl-free-line">
@@ -468,9 +476,91 @@ function Places({ c, viewer, now, sel, variant, go, onNewSandbox, rows }: { c: F
 let lastFleet: { key: unknown[]; fleet: FleetComputer[] } | undefined;
 
 /** fleetOf, computed once per change of what it reads (the page re-renders on every server event). */
+function sameAgentInFleet(a: SessionInfo, b: SessionInfo): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.title === b.title &&
+    a.status === b.status &&
+    a.pendingPermissions.length === b.pendingPermissions.length &&
+    a.hostFailure === b.hostFailure &&
+    a.waitingOn === b.waitingOn &&
+    a.wakeAt === b.wakeAt &&
+    a.wakeNote === b.wakeNote &&
+    a.queuedSend === b.queuedSend &&
+    a.queuedOn === b.queuedOn &&
+    a.heldSince === b.heldSince &&
+    a.placeReleased === b.placeReleased &&
+    a.backgroundTasks === b.backgroundTasks &&
+    a.backgroundJobs === b.backgroundJobs &&
+    a.statusDetail === b.statusDetail
+  );
+}
+
+function sameSandboxInFleet(a: FleetSandbox, b: FleetSandbox): boolean {
+  if (a === b) return true;
+  if (
+    a.key !== b.key ||
+    a.id !== b.id ||
+    a.branch !== b.branch ||
+    a.unity !== b.unity ||
+    a.free !== b.free ||
+    a.machineSandbox !== b.machineSandbox ||
+    a.agents.stopped !== b.agents.stopped ||
+    a.agents.live.length !== b.agents.live.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.agents.live.length; i++) {
+    if (!sameAgentInFleet(a.agents.live[i], b.agents.live[i])) return false;
+  }
+  return true;
+}
+
+function sameFleetComputer(a: FleetComputer, b: FleetComputer): boolean {
+  if (a === b) return true;
+  if (
+    a.key !== b.key ||
+    a.name !== b.name ||
+    a.online !== b.online ||
+    a.stats !== b.stats ||
+    a.machine !== b.machine ||
+    a.daemon !== b.daemon ||
+    a.bench !== b.bench ||
+    a.live !== b.live ||
+    a.busy !== b.busy ||
+    a.editors !== b.editors ||
+    a.editorLimit !== b.editorLimit ||
+    a.sandboxLimit !== b.sandboxLimit ||
+    a.sandboxes.length !== b.sandboxes.length ||
+    (a.lights?.length ?? 0) !== (b.lights?.length ?? 0)
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.sandboxes.length; i++) {
+    if (!sameSandboxInFleet(a.sandboxes[i], b.sandboxes[i])) return false;
+  }
+  const al = a.lights ?? [];
+  const bl = b.lights ?? [];
+  for (let i = 0; i < al.length; i++) {
+    if (!sameSandboxInFleet(al[i], bl[i])) return false;
+  }
+  return true;
+}
+
 export function fleetFor(app: AppState): FleetComputer[] {
   const key = [app.sessions, app.machines, app.system, app.machineStats, app.work];
-  if (!lastFleet || key.some((k, i) => k !== lastFleet!.key[i])) lastFleet = { key, fleet: fleetOf(app, sessionIndex(app.sessions)) };
+  if (!lastFleet || key.some((k, i) => k !== lastFleet!.key[i])) {
+    const next = fleetOf(app, sessionIndex(app.sessions));
+    if (lastFleet) {
+      const prevByKey = new Map(lastFleet.fleet.map((c) => [c.key, c]));
+      for (let i = 0; i < next.length; i++) {
+        const prev = prevByKey.get(next[i].key);
+        if (prev && sameFleetComputer(prev, next[i])) next[i] = prev;
+      }
+    }
+    lastFleet = { key, fleet: next };
+  }
   return lastFleet.fleet;
 }
 
@@ -533,30 +623,67 @@ function ComputerFacts({ c, health, now }: { c: FleetComputer; health?: HostHeal
 
 // ---------------------------------------------------------------- the sidebar's groups
 
-export function FleetGroups({ app, sel, go, onNewSandbox }: { app: AppState; sel: FleetSelection; go: (r: Route) => void; onNewSandbox: () => void }) {
+const ComputerGroup = memo(function ComputerGroup({
+  c,
+  closed,
+  health,
+  viewer,
+  now,
+  sel,
+  go,
+  toggle,
+  onNewSandbox,
+}: {
+  c: FleetComputer;
+  closed: boolean;
+  health?: HostHealth;
+  viewer: Viewer;
+  now: number;
+  sel: FleetSelection;
+  go: (r: Route) => void;
+  toggle: (key: string) => void;
+  onNewSandbox?: () => void;
+}) {
+  return (
+    <div className={`fl-group${closed ? ' collapsed' : ''}`} data-testid={`fl-group-${c.key}`}>
+      <button className="fl-head" onClick={() => toggle(c.key)} aria-expanded={!closed} title={closed ? `Show ${c.name}'s sandboxes and agents` : `Hide ${c.name}'s sandboxes and agents`}>
+        <Head c={c} health={health} now={now} fold />
+      </button>
+      {!closed && <Places c={c} viewer={viewer} now={now} sel={sel} variant="side" go={go} onNewSandbox={onNewSandbox} />}
+    </div>
+  );
+});
+
+export const FleetGroups = memo(function FleetGroups({ app, sel, go, onNewSandbox }: { app: AppState; sel: FleetSelection; go: (r: Route) => void; onNewSandbox: () => void }) {
   const now = useNow(15_000);
   const [collapsed, toggle] = useCollapsed();
-  const viewer = viewerOf(app);
+  const toggleStable = useCallback(toggle, [collapsed]);
+  const liveViews = app.config.live?.enabled ? app.live : undefined;
+  const viewer = useMemo<Viewer>(() => ({ me: app.me, views: liveViews }), [app.me, liveViews]);
+  const fleet = fleetFor(app);
   return (
     <>
       {/* Providers first: a short group with no sandboxes, so it stays in view above the machines' lists. */}
       {(app.providers ?? []).map((p) => (
         <ProviderGroup key={p.id} p={p} now={now} go={go} />
       ))}
-      {fleetFor(app).map((c) => {
-        const closed = collapsed.has(c.key);
-        return (
-          <div key={c.key} className={`fl-group${closed ? ' collapsed' : ''}`} data-testid={`fl-group-${c.key}`}>
-            <button className="fl-head" onClick={() => toggle(c.key)} aria-expanded={!closed} title={closed ? `Show ${c.name}'s sandboxes and agents` : `Hide ${c.name}'s sandboxes and agents`}>
-              <Head c={c} health={c.host ? app.host?.health : undefined} now={now} fold />
-            </button>
-            {!closed && <Places c={c} viewer={viewer} now={now} sel={sel} variant="side" go={go} onNewSandbox={c.host ? onNewSandbox : undefined} />}
-          </div>
-        );
-      })}
+      {fleet.map((c) => (
+        <ComputerGroup
+          key={c.key}
+          c={c}
+          closed={collapsed.has(c.key)}
+          health={c.host ? app.host?.health : undefined}
+          viewer={viewer}
+          now={now}
+          sel={sel}
+          go={go}
+          toggle={toggleStable}
+          onNewSandbox={c.host ? onNewSandbox : undefined}
+        />
+      ))}
     </>
   );
-}
+});
 
 /** "425G": a byte count in the unit's letter only, so the cells fit the sidebar. */
 const short = (n: number) => fmtBytes(n).replace(/ ([KMGT])B$/, '$1');

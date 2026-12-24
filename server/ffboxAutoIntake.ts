@@ -4,7 +4,8 @@
 // at most max_per_day started or queued in any 24 hours. FF Factory starts none of them. This reads FFBox's own
 // answers (the live `config` and `reports` queries, and the conversations the connector pushed) and says what it
 // cannot know instead of asserting it.
-import type { ProviderConversation } from '../shared/types.ts';
+import type { ProviderConversation, ReportGame } from '../shared/types.ts';
+import { GAME_NAMES, gameName } from '../shared/reportGames.ts';
 import type { QueryAnswer } from './providers.ts';
 import { redactSecrets } from './secrets.ts';
 
@@ -31,6 +32,8 @@ export interface AutoIntakeSettings {
   crashPool?: string;
   desyncPool?: string;
   handoff?: { enabled?: boolean; operator?: string | null };
+  /** intake.ledger (w10217): the kinds of each game's reports FFBox hands to FF Factory undiagnosed instead. */
+  ledger?: Partial<Record<ReportGame, string[]>>;
 }
 
 /** The settings, or undefined when the answer has no intake.auto block (an older FFBox, or a config without it). */
@@ -39,6 +42,8 @@ export function autoIntakeSettings(data: Record<string, unknown> | undefined): A
   const auto = obj(intake?.auto);
   if (!intake || !auto) return undefined;
   const handoff = obj(intake.fff_handoff);
+  const ledger = obj(intake.ledger);
+  const kinds = (v: unknown) => (Array.isArray(v) ? v.filter((k): k is string => k === 'crash' || k === 'hang' || k === 'desync') : []);
   return {
     enabled: typeof auto.enabled === 'boolean' ? auto.enabled : undefined,
     by: auto.by === null ? null : word(auto.by),
@@ -47,6 +52,7 @@ export function autoIntakeSettings(data: Record<string, unknown> | undefined): A
     crashPool: word(intake.crash_pool),
     desyncPool: word(intake.desync_pool),
     ...(handoff ? { handoff: { enabled: typeof handoff.enabled === 'boolean' ? handoff.enabled : undefined, operator: handoff.operator === null ? null : word(handoff.operator) } } : {}),
+    ...(ledger ? { ledger: { ff: kinds(ledger.ff), ffu: kinds(ledger.ffu) } } : {}),
   };
 }
 
@@ -58,14 +64,15 @@ interface ReportRow {
   platform?: string;
   side?: string;
   conversation?: number;
+  handoff?: { state?: string; work?: string; why?: string };
 }
 
 /**
  * The automatic-diagnosis lines of ffbox_activity show "signatures": FFBox's settings (live, or last known and said
  * so), the intake conversations it opened in the last 24 h, and each report of the last 24 h with the conversation
- * that diagnosed it. `config` and `reports` are FFBox's answers to those queries (reports asked with since = 24 h ago).
+ * that diagnosed it. `config` and `reports` are FFBox's answers to those queries (reports asked per game with since = 24 h ago).
  */
-export function describeAutoIntake(config: QueryAnswer, reports: QueryAnswer, conversations: ProviderConversation[], now: number, limit = 30): string[] {
+export function describeAutoIntake(config: QueryAnswer, reports: { game: string; answer: QueryAnswer }[], conversations: ProviderConversation[], now: number, limit = 30): string[] {
   const out: string[] = [];
   const s = config.data ? autoIntakeSettings(config.data) : undefined;
   const from = config.live
@@ -84,33 +91,44 @@ export function describeAutoIntake(config: QueryAnswer, reports: QueryAnswer, co
       `Automatic diagnosis: ON, per ${from}. FFBox diagnoses every new crash and desync report itself, ${settle === undefined ? 'after a settle time this answer does not give' : `about ${settle} min after it arrives`} (intake.auto, billed to ${s.by ?? "FFBox's model.default"}): a crash in its own ${s.crashPool ?? '?'} conversation, a desync with the rest of its play session in ${s.desyncPool ?? '?'}; at most ${s.maxPerDay ?? '?'} started or queued in any 24 h. Desync fixes that push a branch are handed to FF Factory to test and merge (intake.fff_handoff): ${handoff}. FF Factory starts none of these.`,
     );
   }
+  if (s?.ledger) {
+    const each = (['ff', 'ffu'] as const).map((g) => `${GAME_NAMES[g]} ${s.ledger![g]?.join(', ') || 'none'}`);
+    out.push(`Handed to FF Factory undiagnosed instead (intake.ledger; docs/intake.md "Reports handed over by FFBox"): ${each.join('; ')}. FFBox diagnoses one of those itself only when FF Factory cannot take it.`);
+  }
   const recent = conversations.filter((c) => c.source === 'intake' && now - Date.parse(c.createdAt) < DAY);
   const states = new Map<string, number>();
   for (const c of recent) states.set(c.state, (states.get(c.state) ?? 0) + 1);
   out.push(
     `Intake conversations FFBox opened in the last 24 h: ${recent.length}${recent.length ? ` (${[...states].map(([k, v]) => `${v} ${k}`).join(', ')}; ids ${recent.slice(0, 20).map((c) => c.id).join(', ')})` : ''}, operators' clicks on /intake included. FFBox does not send its own count against max_per_day.`,
   );
-  if (!reports.data) {
-    out.push(`Reports of the last 24 h and their diagnoses: unknown here, FFBox's reports query failed (${clean(reports.error ?? 'no answer', 60)}).`);
-    return out;
-  }
-  const d = reports.data as { reports?: unknown[]; next_offset?: number };
-  const rows = (Array.isArray(d.reports) ? d.reports : []).map(obj).filter((r): r is Record<string, unknown> => !!r) as ReportRow[];
   const byId = new Map(conversations.map((c) => [c.id, c]));
-  const diagnosed = rows.filter((r) => typeof r.conversation === 'number').length;
-  out.push(
-    `Reports received in the last 24 h${reports.live ? '' : ` (last known from ${reports.receivedAt ?? 'an unknown time'})`}: ${rows.length}${d.next_offset !== undefined ? '+ (more than one page; show "reports" with offset for the rest)' : ''}, ${diagnosed} with a diagnosis conversation of their own. A desync that joined its play session's diagnosis shows none: FFBox links a conversation to its lead report only.`,
-  );
-  for (const r of rows.slice(0, limit)) {
-    const head = `- ${clean(r.id, 64)} ${clean(r.kind, 10)} ${clean(r.game_version, 64)} ${clean(r.platform, 64)}${r.side ? ` from the ${clean(r.side, 10)}` : ''}`;
-    if (typeof r.conversation === 'number') {
-      const c = byId.get(String(r.conversation));
-      out.push(`${head}: diagnosed in FFBox conversation ${r.conversation}${c ? ` (${c.state}${c.verdict ? ` ${clean(c.verdict, 40)}` : ''}${c.pr ? `, PR #${c.pr.number} ${c.pr.state}` : ''})` : ''}`);
+  for (const { game, answer } of reports) {
+    const name = gameName(game === 'ffu' || game === 'unknown' ? game : 'ff');
+    if (!answer.data) {
+      out.push(`${name} reports of the last 24 h and their diagnoses: unknown here, FFBox's reports query failed (${clean(answer.error ?? 'no answer', 60)}).`);
       continue;
     }
-    const age = r.received_at ? (now - Date.parse(r.received_at)) / 60_000 : NaN;
-    const settling = s?.enabled && settle !== undefined && age >= 0 && age < settle;
-    out.push(`${head}: no conversation of its own yet${Number.isFinite(age) ? ` (received ${Math.round(age)} min ago${settling ? ', still inside the settle time' : ''})` : ''}`);
+    const d = answer.data as { reports?: unknown[]; next_offset?: number };
+    const rows = (Array.isArray(d.reports) ? d.reports : []).map(obj).filter((r): r is Record<string, unknown> => !!r) as ReportRow[];
+    const diagnosed = rows.filter((r) => typeof r.conversation === 'number').length;
+    out.push(
+      `${name} reports received in the last 24 h${answer.live ? '' : ` (last known from ${answer.receivedAt ?? 'an unknown time'})`}: ${rows.length}${d.next_offset !== undefined ? '+ (more than one page; show "reports" with offset for the rest)' : ''}, ${diagnosed} with a diagnosis conversation of their own. A desync that joined its play session's diagnosis shows none: FFBox links a conversation to its lead report only.`,
+    );
+    for (const r of rows.slice(0, limit)) {
+      const head = `- ${clean(r.id, 64)} ${name} ${clean(r.kind, 10)} ${clean(r.game_version, 64)} ${clean(r.platform, 64)}${r.side ? ` from the ${clean(r.side, 10)}` : ''}`;
+      if (typeof r.conversation === 'number') {
+        const c = byId.get(String(r.conversation));
+        out.push(`${head}: diagnosed in FFBox conversation ${r.conversation}${c ? ` (${c.state}${c.verdict ? ` ${clean(c.verdict, 40)}` : ''}${c.pr ? `, PR #${c.pr.number} ${c.pr.state}` : ''})` : ''}`);
+        continue;
+      }
+      if (r.handoff) {
+        out.push(`${head}: handed to FF Factory, ${clean(r.handoff.state, 20)}${r.handoff.work ? ` ${clean(r.handoff.work, 16)}` : ''}${r.handoff.why ? ` (${clean(r.handoff.why, 200)})` : ''}`);
+        continue;
+      }
+      const age = r.received_at ? (now - Date.parse(r.received_at)) / 60_000 : NaN;
+      const settling = s?.enabled && settle !== undefined && age >= 0 && age < settle;
+      out.push(`${head}: no conversation of its own yet${Number.isFinite(age) ? ` (received ${Math.round(age)} min ago${settling ? ', still inside the settle time' : ''})` : ''}`);
+    }
   }
   return out;
 }

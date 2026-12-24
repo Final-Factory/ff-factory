@@ -28,7 +28,8 @@ export function busySlotsOf(held: StalePlan['held'], root: string | undefined): 
   const base = path.resolve(root, 'ffu-sandboxes').toLowerCase();
   const out = new Set<string>();
   for (const h of held) {
-    if (!h.why.startsWith(KEPT) || !BUSY.test(h.why)) continue;
+    // w10356: the plan joins its nested targets' own reasons behind the slot's; they say nothing about the slot.
+    if (!h.why.startsWith(KEPT) || !BUSY.test(h.why.split("; an ffu slot's nested cargo target ")[0]!)) continue;
     const p = path.resolve(h.path);
     if (path.basename(p).toLowerCase() !== 'target') continue;
     const slot = path.dirname(p);
@@ -81,6 +82,11 @@ export class FfuBusyRetry {
     if (s.mode === 'off') return;
     const until = this.now() + Math.max(1, s.everyMinutes) * 60_000;
     for (const id of busySlotsOf(plan?.held, this.d.root())) this.watch.set(id, until);
+  }
+
+  /** A re-check is running now (machine/ffuFloorRetry.ts waits for it). */
+  get busy() {
+    return this.ticking;
   }
 
   private lastTick = 0;

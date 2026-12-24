@@ -6,6 +6,7 @@
 // (auth.ts projectRole), so a default of "on" would reach every cell made later.
 import path from 'node:path';
 import { checkObject, readJsonCached, writeJsonDurable } from './durable.ts';
+import type { ProjectPoolPolicy } from './projects.ts';
 import { AGY_BUNDLE_MAX, LENT_KINDS, VAULT_ROLES, type LentClaude, type LentKind } from './vault.ts';
 
 export const LENDING_FILE = 'claude-lending.json';
@@ -36,11 +37,15 @@ export interface LendingPeople {
   roleIn(user: string | undefined, project: string): 'owner' | 'member' | undefined;
 }
 
-/** One cell as lending sees it: its project id and, for a remote cell, the machine it runs on (cell.machine). */
+/** One cell as lending sees it: its project id, remote/machines info, and optional admin pool restriction (w10805). */
 export interface LendingCell {
   id: string;
   remote: boolean;
   machine?: string;
+  /** w10803: worker machines assigned or enrolled to this project cell. */
+  machines?: readonly string[];
+  /** w10805: optional admin pool restriction ('off' or 'allowlist'); omitted = default-ON portal pool. */
+  pool?: ProjectPoolPolicy;
 }
 
 export class ClaudeLending {
@@ -60,13 +65,12 @@ export class ClaudeLending {
   }
 
   /**
-   * Whether `person`'s Claude entries go to `project`'s cell: only when they own the project and switched it on
-   * themselves. Off by default for everyone, the admin too (w8926's review: the admin owns every project, so "on for his
-   * own projects" meant every cell, a new one on another machine included).
+   * w10805: Whether `person`'s entries go to `project`'s cell: default ON unless explicitly switched off (`choice === false`).
+   * Personal (`share: 'owner'`) entries are still further restricted by `lentFor` to projects where the owner has a role.
    */
   lends(people: LendingPeople, person: string, project: string): boolean {
     if (people.roleIn(person, project) !== 'owner') return false;
-    return this.choice(person, project) === true;
+    return this.choice(person, project) !== false;
   }
 
   /** Set the person's own choice (the vault page's switch); `on` undefined forgets it, back to the default (off). */
@@ -83,19 +87,32 @@ export class ClaudeLending {
 }
 
 /**
- * What `cell` gets: the enabled Claude entries of each owner of its project who lends to it, and only those whose
- * machines grant covers where the cell keeps them. A cell on the hub's own VM (local) holds them where the hub does; a
- * remote cell keeps them on its machine, so an entry granted only to other machines never goes there. Undefined when an
- * owner's entries cannot be read now (the hub's vault key): the hub then sends nothing, so the cell keeps what it has.
+ * w10805: What `cell` gets from the hub's authoritative account pool:
+ * - If `cell.pool?.mode === 'off'`, returns `[]` (admin restricted this project; takes back any lent entries).
+ * - Otherwise, default-ON for all portal-pool (`share === 'anyone'`) entries across every project regardless of which
+ *   owner created the project, unless the entry's owner explicitly opted out (`choice === false`) or `cell.pool` is an
+ *   allowlist that excludes the entry name.
+ * - Personal (`share === 'owner'`) entries ONLY go to cells where their owner holds a role (`owner` or `member`) and
+ *   has not opted out — so personal accounts never reach projects their owner is not in, and serve only their owner and whoever's pool setting names that owner (w1717).
+ * - For a remote cell, entries must also match `machines` (`*`, `cell.machine`, or any worker machine in `cell.machines`).
+ * - Undefined when an owner's entries cannot be read now (the hub's vault key): the hub sends nothing so the cell keeps what it has.
  */
 export function lentFor(cell: LendingCell, people: LendingPeople, lending: ClaudeLending, lendable: (owner: string) => LentClaude[] | undefined): LentClaude[] | undefined {
+  if (cell.pool?.mode === 'off') return [];
+  const allowSet = cell.pool?.mode === 'allowlist' ? new Set((cell.pool.allow ?? []).map((n) => n.toLowerCase())) : undefined;
+  const allowed = new Set<string>();
+  if (cell.machine) allowed.add(cell.machine.toLowerCase());
+  for (const m of cell.machines ?? []) if (m) allowed.add(m.toLowerCase());
   const out: LentClaude[] = [];
   for (const a of people.accounts()) {
-    if (!lending.lends(people, a.userId, cell.id)) continue;
+    if (lending.choice(a.userId, cell.id) === false) continue;
     const theirs = lendable(a.userId);
     if (!theirs) return undefined;
+    const role = people.roleIn(a.userId, cell.id);
     for (const e of theirs) {
-      const fits = !cell.remote || e.machines.includes('*') || (!!cell.machine && e.machines.includes(cell.machine.toLowerCase()));
+      if (e.share === 'owner' && !role) continue;
+      if (allowSet && !allowSet.has(e.name.toLowerCase())) continue;
+      const fits = !cell.remote || e.machines.includes('*') || e.machines.some((m) => allowed.has(m.toLowerCase()));
       if (fits) out.push(e);
     }
   }

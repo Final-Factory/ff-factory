@@ -41,11 +41,32 @@ export function fileLink(target: string, at: string): boolean {
   }
 }
 
-/** A bare origin and a clone of it with one pushed commit on `work`. */
-export function setup(): { root: string; origin: string; clone: string } {
+/** The fixtures setup() and setupLfs() copy, each built once per test file's process (w9941). */
+const templates = new Map<string, string>();
+
+/**
+ * A copy of a fixture built once per process: on a Windows runner building it took about 2.4 s a test (six git processes,
+ * a clone and a push among them), and the w6998 files make 48 of them (w9941: machine/moveRescueTips.test.ts ran 186 s
+ * against the job's 180 s per-file cap, run 50482404120). The copy keeps every file's time, so the index still matches;
+ * only origin's path is set again. A fresh fixture's reflog is from the test's own start, a copy's from the template's,
+ * at most one test file's run earlier; the w7160 tests that date reflogs place their worker at least 10 minutes back.
+ */
+function fromTemplate(name: string, build: (root: string, origin: string, clone: string) => void): { root: string; origin: string; clone: string } {
+  let tpl = templates.get(name);
+  if (!tpl) {
+    tpl = tmpDir(`w6998-${name}-`);
+    build(tpl, path.join(tpl, 'origin.git'), path.join(tpl, 'clone'));
+    templates.set(name, tpl);
+  }
   const root = tmpDir('w6998-');
+  fs.cpSync(tpl, root, { recursive: true, preserveTimestamps: true });
   const origin = path.join(root, 'origin.git');
   const clone = path.join(root, 'clone');
+  git(clone, 'remote', 'set-url', 'origin', origin);
+  return { root, origin, clone };
+}
+
+function buildBase(root: string, origin: string, clone: string): void {
   fs.mkdirSync(origin);
   git(origin, 'init', '--bare', '-q');
   git(root, 'clone', '-q', origin, clone);
@@ -55,7 +76,23 @@ export function setup(): { root: string; origin: string; clone: string } {
   git(clone, 'add', '-A');
   git(clone, 'commit', '-q', '-m', 'one');
   git(clone, 'push', '-q', 'origin', 'work');
-  return { root, origin, clone };
+}
+
+/** A bare origin and a clone of it with one pushed commit on `work`. */
+export function setup(): { root: string; origin: string; clone: string } {
+  return fromTemplate('base', buildBase);
+}
+
+/** setup(), then git-lfs installed in the clone and tracking *.bin, that commit pushed (no LFS object in it yet). */
+export function setupLfs(): { root: string; origin: string; clone: string } {
+  return fromTemplate('lfs', (root, origin, clone) => {
+    buildBase(root, origin, clone);
+    git(clone, 'lfs', 'install', '--local');
+    git(clone, 'lfs', 'track', '*.bin');
+    git(clone, 'add', '-A');
+    git(clone, 'commit', '-q', '-m', 'track');
+    git(clone, 'push', '-q', 'origin', 'work');
+  });
 }
 
 export function deps(root: string, over: Partial<MoveRescueDeps> = {}): MoveRescueDeps & { published: string[] } {

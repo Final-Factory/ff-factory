@@ -15,6 +15,9 @@ import type { ModelTiers } from './types.ts';
 
 export type ModelEngine = 'claude' | 'agy';
 
+/** All configured model engines in catalog order (w9590: general cross-provider fallback iterates these with no fixed pairing). */
+export const MODEL_ENGINES: readonly ModelEngine[] = ['claude', 'agy'] as const;
+
 /** A person's lists. "dispatcher" is the portal's own list (AppSettings.dispatcherModels), owners only. */
 export const MODEL_LIST_KINDS = ['chat', 'worker', 'small'] as const;
 export type ModelListKind = (typeof MODEL_LIST_KINDS)[number];
@@ -34,7 +37,9 @@ export interface CatalogModel {
  * The models a list may hold. The Gemini ids are the ones the Gemini API lists for Google AI Ultra accounts (measured by
  * w8013 on 2026-12-03: models/gemini-4-argon, -carbon, -hydrogen, -neon) and agy takes as `--model` (agy 1.5.23,
  * https://antigravity.google/docs/models names "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini 4 Argon",
- * and "gemini-4-neon-xhigh" for Neon's extra-high level).
+ * and "gemini-4-neon-xhigh" for Neon's extra-high level). w9877: Gemini Helium (released 2026-12-18) is "gemini-helium" in the
+ * Gemini API (https://aistudio.google.com/docs/models/gemini-helium) and "gemini-helium" / "gemini-helium-xhigh" as agy's
+ * `--model` (https://antigravity.google/docs/models); it draws on the same shared Gemini quota as Neon.
  */
 export const MODEL_CATALOG: readonly CatalogModel[] = [
   { id: 'fable', engine: 'claude', label: 'Fable 5.2', full: 'claude-fable-5-2' },
@@ -42,13 +47,12 @@ export const MODEL_CATALOG: readonly CatalogModel[] = [
   { id: 'sonnet', engine: 'claude', label: 'Sonnet 5.5', full: 'claude-sonnet-5-5' },
   { id: 'gemini-4-neon', engine: 'agy', label: 'Gemini 4 Neon', full: 'gemini-4-neon' },
   { id: 'gemini-4-neon-xhigh', engine: 'agy', label: 'Gemini 4 Neon, extra-high effort', full: 'gemini-4-neon-xhigh' },
+  { id: 'gemini-helium', engine: 'agy', label: 'Gemini Helium', full: 'gemini-helium' },
+  { id: 'gemini-helium-xhigh', engine: 'agy', label: 'Gemini Helium, extra-high effort', full: 'gemini-helium-xhigh' },
   { id: 'gemini-4-carbon', engine: 'agy', label: 'Gemini 4 Carbon', full: 'gemini-4-carbon' },
   { id: 'gemini-4-argon', engine: 'agy', label: 'Gemini 4 Argon', full: 'gemini-4-argon' },
   { id: 'gemini-4-hydrogen', engine: 'agy', label: 'Gemini 4 Hydrogen', full: 'gemini-4-hydrogen' },
 ];
-
-/** The longest list kept (every model once). */
-export const MODEL_LIST_MAX = MODEL_CATALOG.length;
 
 export const catalogModel = (id: string | undefined): CatalogModel | undefined => MODEL_CATALOG.find((m) => m.id === (id ?? '').trim().toLowerCase());
 export const modelLabel = (id: string): string => catalogModel(id)?.label ?? id;
@@ -104,6 +108,9 @@ export function effectiveHours(hours: number, offset = DEFAULT_RESET_OFFSET_HOUR
  * Weighted quota score in %/day (w971, w1659, restored w9194):
  * ((100 - weeklyPercent) / effectiveHours(hoursToWeeklyReset, offsetHours)) * 24 * (100 - sessionPercent) / 100.
  * A plan with no 5-hour limit passes sessionPercent = 0 (full 5-hour room, never the old 50% placeholder of r36).
+ * `capPercent` (default 100) is the share of the weekly quota the portal may use (w9203): the Gemini cap (w9491, 80) or a
+ * Claude token's own weekly cap (w2785). The weekly room is measured up to it, not to 100%, so a plan nearing its cap is not
+ * scored as if the owner's reserved share were still open to the portal.
  * Returns undefined when weeklyResetsAt is missing or unparseable.
  */
 export function quotaScorePerDay(o: {
@@ -112,11 +119,13 @@ export function quotaScorePerDay(o: {
   sessionPercent?: number;
   now: number;
   offsetHours?: number;
+  capPercent?: number;
 }): number | undefined {
   const reset = o.weeklyResetsAt ? Date.parse(o.weeklyResetsAt) : NaN;
   if (!Number.isFinite(reset)) return undefined;
   const hours = effectiveHours((reset - o.now) / 3_600_000, o.offsetHours ?? DEFAULT_RESET_OFFSET_HOURS);
-  const left = Math.max(0, 100 - o.weeklyPercent);
+  const cap = typeof o.capPercent === 'number' && Number.isFinite(o.capPercent) ? Math.min(100, Math.max(0, o.capPercent)) : 100;
+  const left = Math.max(0, cap - o.weeklyPercent);
   const sessionLeft = Math.max(0, 100 - (o.sessionPercent ?? 0));
   return ((left / hours) * 24 * sessionLeft) / 100;
 }
@@ -194,13 +203,14 @@ const tiers = (primary: string[], fallback: string[] = []): ModelTiers => {
  * - small: Primary gemini-4-neon and sonnet, no Fallback.
  * - dispatcher: unchanged (config orchestrator.gemini if set, then orchestratorModel).
  */
-export function autoModelTiers(kind: AnyModelList, o: { gemini?: string; geminiOff?: boolean; orchestratorModel?: string; workerModel?: string } = {}): ModelTiers {
+export function autoModelTiers(kind: AnyModelList, o: { gemini?: string; geminiOff?: boolean; agyDefault?: boolean; orchestratorModel?: string; workerModel?: string } = {}): ModelTiers {
   const own = o.orchestratorModel?.trim() || 'opus';
   switch (kind) {
     case 'chat':
-      return o.geminiOff ? tiers([own]) : tiers([own], [o.gemini || 'gemini-4-neon']);
+      if (o.geminiOff) return tiers([own]);
+      return o.agyDefault ? tiers([o.gemini || 'gemini-4-neon'], [own]) : tiers([own], [o.gemini || 'gemini-4-neon']);
     case 'dispatcher':
-      return o.gemini ? tiers([o.gemini], [own]) : tiers([own]);
+      return o.gemini || (o.agyDefault && !o.geminiOff) ? tiers([o.gemini || 'gemini-4-neon'], [own]) : tiers([own]);
     case 'worker':
       return tiers(['gemini-4-neon', o.workerModel?.trim() || 'opus']);
     case 'small':
@@ -386,7 +396,7 @@ export const tierModels = (t: ModelTiers | undefined): string[] => (t ? [...t.pr
 
 /** The legacy Claude choices (w8628 "Default model") and Gemini ones (agy's), as set_default_model and old clients send them. */
 export const LEGACY_CLAUDE = ['fable', 'opus', 'sonnet'] as const;
-export const LEGACY_GEMINI: Readonly<Record<string, string>> = { neon: 'gemini-4-neon', 'neon-xhigh': 'gemini-4-neon-xhigh' };
+export const LEGACY_GEMINI: Readonly<Record<string, string>> = { neon: 'gemini-4-neon', 'neon-xhigh': 'gemini-4-neon-xhigh', helium: 'gemini-helium', 'helium-xhigh': 'gemini-helium-xhigh' };
 
 /**
  * w9100's migration of the settings w8628 kept (AppSettings.model: one Claude model forced on a person's orchestrator and
@@ -428,6 +438,7 @@ export function agyGeminiQuota(
   groups: readonly { group: string; weekly?: { percent: number; resetsAt?: string }; fiveHour?: { percent: number; resetsAt?: string } }[] | undefined,
   now = Date.now(),
   offsetHours = DEFAULT_RESET_OFFSET_HOURS,
+  capPercent = 100,
 ): ModelState {
   const gem = (groups ?? []).filter((g) => /gemini/i.test(g.group));
   const live = (iso: string | undefined) => !iso || !(Date.parse(iso) <= now);
@@ -442,7 +453,7 @@ export function agyGeminiQuota(
     if (g.weekly && future(g.weekly.resetsAt)) {
       const hasSessionLimit = !!g.fiveHour;
       const sessionPercent = g.fiveHour && live(g.fiveHour.resetsAt) ? g.fiveHour.percent : 0;
-      const score = quotaScorePerDay({ weeklyPercent: g.weekly.percent, weeklyResetsAt: g.weekly.resetsAt, sessionPercent, now, offsetHours });
+      const score = quotaScorePerDay({ weeklyPercent: g.weekly.percent, weeklyResetsAt: g.weekly.resetsAt, sessionPercent, now, offsetHours, capPercent });
       if (score !== undefined) scored.push({ resetsAt: g.weekly.resetsAt, score, hasSessionLimit });
     } else if (g.fiveHour && future(g.fiveHour.resetsAt)) {
       const score = quotaScorePerDay({ weeklyPercent: g.fiveHour.percent, weeklyResetsAt: g.fiveHour.resetsAt, sessionPercent: 0, now, offsetHours: 0 });

@@ -127,6 +127,8 @@ try:
         socket.create_connection(({'tcp': '127.0.0.1', 'tcp6': '::1', 'tcpany': '0.0.0.0'}[kind], int(where)), timeout=3).close()
     elif kind == 'tfo':
         s = socket.socket(); s.settimeout(3); s.sendto(b'x', socket.MSG_FASTOPEN, ('127.0.0.1', int(where))); s.close()
+    elif kind == 'tfo6':
+        s = socket.socket(socket.AF_INET6); s.settimeout(3); s.sendto(b'x', socket.MSG_FASTOPEN, ('::1', int(where))); s.close()
     elif kind == 'unix':
         unix(where)
     elif kind == 'link':
@@ -237,7 +239,10 @@ test('live Linux: ff-landlock --deny-tcp refuses a pool port, by connect and by 
     assert.equal(await run(pool6!, 'tcp6'), 'refused', `pool port ${pool6} on ::1`);
     const tfo = await run(pool!, 'tfo');
     console.log(`w8066: TCP Fast Open to pool port ${pool} under the lock: ${tfo}`);
-    assert.equal(tfo, 'refused', 'sendto with MSG_FASTOPEN opens no connection to a pool port');
+    assert.equal(tfo, 'refused', 'sendto with MSG_FASTOPEN opens no connection to a pool port (needs a kernel with "landlock: Fix TCP Fast Open connection bypass", Ubuntu 7.0.0-41.41+)');
+    const tfo6 = await run(pool6!, 'tfo6');
+    console.log(`w8066: TCP Fast Open to pool port ${pool6} on ::1 under the lock: ${tfo6}`);
+    assert.equal(tfo6, 'refused', 'sendto with MSG_FASTOPEN opens no connection to a pool port on ::1 (needs a kernel with "landlock: Fix TCP Fast Open connection bypass", Ubuntu 7.0.0-41.41+)');
     assert.equal(await run(free!), 'ok', `port ${free}`);
     const tfoFree = await run(free!, 'tfo');
     console.log(`w8066: TCP Fast Open to port ${free} under the lock: ${tfoFree}`);

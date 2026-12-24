@@ -185,6 +185,7 @@ test('runnerEnvOps on macOS: plutil writes the keys, adding EnvironmentVariables
       ['plutil', '-replace', 'EnvironmentVariables.TMPDIR', '-string', '/t', plist],
       ['plutil', '-replace', 'EnvironmentVariables.DOTNET_EnableDiagnostics', '-string', '0', plist],
       ['plutil', '-replace', 'EnvironmentVariables.GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT', '-string', '300', plist],
+      ['plutil', '-replace', 'KeepAlive', '-bool', 'true', plist],
     ]);
     assert.ok(fs.existsSync(path.join(ffw, 'tmp-daemon', 'runner-env', 'actions.runner.x.plist.orig')));
     calls.length = 0;

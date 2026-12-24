@@ -42,6 +42,7 @@ import { RUST_BUILD_JOBS_MAX } from '../../machine/rustBuildJobs.ts';
 import { pinnedClaude } from '../../machine/baseline.ts';
 import { LIGHT_DIR, isLightId, scanRepos } from '../../machine/lightFolders.ts';
 import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, moveSandboxes, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
+import { devDriveReportLines, devDriveSettingLine, type DevDriveOutcome, type DevDriveReading } from '../../server/devDriveReport.ts';
 import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJson, rebasePath, rebaseText, writeMoved } from './driveRoot.ts';
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
@@ -53,12 +54,12 @@ import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { NOT_FROM_HUB, cellRefusalNote } from '../../server/machineProtocol.ts';
 import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
-import { HEAL, healKeep, healPortalToStandard, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
+import { HEAL, healFlag, healKeep, healPortalToStandard, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
 import { mainCloneWorktrees } from '../../machine/storeLock.ts';
 import type { MachinePlatform } from '../../shared/types.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
-import { editorWhere, helperDrift, helperDriftLine, helperHealSetting, promptRulesReport, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type EditorWhere, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { editorWhere, helperDrift, helperDriftLine, helperHealSetting, promptRulesReport, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type DevDriveDefenderRecord, type EditorWhere, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { machineConfigWriters, repairMachineConfigWriters } from '../../machine/machineConfigWriters.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, MachineConfigRaced, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigWritersMode, writersWords, WRITERS_UNREAD, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
@@ -160,7 +161,7 @@ export const anchorOf = (m: Pick<Manifest, 'devDrive'> | undefined) => (m?.devDr
 
 /** What the uninstall removes besides the root, recorded as the install makes it. */
 export interface OutsideItem {
-  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task' | 'read-log-daemon' | 'read-log-unit' | 'baseline-runner' | 'game-ports';
+  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'defender-devdrive' | 'read-log-task' | 'read-log-daemon' | 'read-log-unit' | 'baseline-runner' | 'game-ports';
   name: string;
   /** authorized-key: the key's base64 (the lines the uninstall removes). */
   note?: string;
@@ -189,6 +190,8 @@ export interface Manifest {
   outside: OutsideItem[];
   /** Windows: the Dev Drive this install made in its root (w900, docs/worker-install.md "The Dev Drive"). */
   devDrive?: DevDriveRecord;
+  /** Windows: verified Dev Drive Defender performance mode / exclusion status (w9743). */
+  devDriveDefender?: DevDriveDefenderRecord;
   /** A play-only computer (w1946, w2004): no game repo clone and no Dev Drive, now and at every update; the tray app stays. */
   playOnly?: boolean;
   /** Its portal's project is no Unity game (install --no-unity, w57): it may run no Unity editor, now and at every update. */
@@ -231,17 +234,42 @@ export function manifestProblem(root: string): string {
   }
 }
 
+/** renameOver's hands, for its tests. */
+export interface RenameHands {
+  platform: NodeJS.Platform;
+  rename: (from: string, to: string) => void;
+  sleep: (ms: number) => void;
+}
+
+/**
+ * Rename a finished file over the one it replaces. Windows refuses that while any process has the old one open (the daemon,
+ * just started again, reads root.json; a virus scanner reads what was just written), for a moment: EPERM, EACCES or EBUSY. On
+ * 2026-12-23 one such moment failed a whole worker update in CI ("EPERM ... rename root.json.tmp", w10337). So on Windows it is
+ * tried again for up to 5.5 s in all, then the last error is thrown; any other error, and any other platform, throws at once.
+ */
+export function renameOver(from: string, to: string, h: RenameHands = { platform: process.platform, rename: fs.renameSync, sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }): void {
+  for (let i = 1; ; i++) {
+    try {
+      h.rename(from, to);
+      return;
+    } catch (e) {
+      if (h.platform !== 'win32' || i > 10 || !['EPERM', 'EACCES', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+      h.sleep(100 * i);
+    }
+  }
+}
+
 function writeManifest(root: string, m: Manifest) {
   const l = layoutOf(root, anchorOf(m));
   const text = JSON.stringify(m, null, 2) + '\n';
   fs.writeFileSync(l.manifest + '.tmp', text);
-  fs.renameSync(l.manifest + '.tmp', l.manifest);
+  renameOver(l.manifest + '.tmp', l.manifest);
   // Its spare copy in the daemon's folder (w1918), off the Dev Drive for a root on it: the daemon puts root.json back from it
   // when a reset drive took it (machine/selfUpdate.ts keepRootJson). Once the daemon's folder is made.
   if (!fs.existsSync(l.daemon)) return;
   const spare = rootBackupOf(l.daemon);
   fs.writeFileSync(spare + '.tmp', text);
-  fs.renameSync(spare + '.tmp', spare);
+  renameOver(spare + '.tmp', spare);
 }
 
 /**
@@ -290,6 +318,8 @@ export interface InstallOptions {
   /** Windows task name or Mac LaunchAgent label; a second install on one computer (a test root) uses its own. */
   service: string;
   firewall: boolean;
+  /** Windows: configure Dev Drive Defender trust, performance mode, and scoped Dev Drive exclusion (w9743; default true, --no-defender turns off). */
+  defender?: boolean;
   /** w8274, Linux and macOS: put in the game ports' tailnet-only rules (gamePorts.ts); once a machine has them, every install or update keeps them current without it. */
   gamePorts?: boolean;
   /** No clean-up passes of its own (a test install on a computer that holds other work). */
@@ -1018,6 +1048,37 @@ async function syncSource(l: Layout, from: string) {
   await must('checking out the installer revision', 'git', ['-C', l.src, '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', head]);
 }
 
+/**
+ * w10802: Lightweight pinned-binary sync for Windows installs and updates (matching macOS/Linux `placePinnedTools`),
+ * ensuring `uv`, `gh`, and `agy` stay in sync across `PINNED_*` bumps without waiting for a separate `tools` run.
+ * Failures log a WARNING and never block the daemon update.
+ */
+export async function syncWindowsPinnedTools(
+  root: string,
+  d: {
+    exec?: typeof exec;
+    say?: (s: string) => void;
+    owner?: string;
+    giveTo?: (owner: string, paths: string[]) => Promise<void>;
+    platform?: NodeJS.Platform;
+  } = {},
+): Promise<void> {
+  const runExec = d.exec ?? exec;
+  const logSay = d.say ?? say;
+  const platform = d.platform ?? process.platform;
+  const give = d.giveTo ?? giveTo;
+  for (const fn of [ensureAgentUv, ensureAgentGh, ensureAgentAgy]) {
+    try {
+      const placed = await fn(root, { exec: runExec, say: logSay, platform });
+      if (placed?.status === 'installed' && d.owner) {
+        await give(d.owner, [placed.dir]).catch((e) => logSay(`WARNING: could not give ${placed.dir} to ${d.owner}: ${(e as Error).message}`));
+      }
+    } catch (e) {
+      logSay(`WARNING: pinned tool sync failed (${(e as Error).message}); continuing daemon update`);
+    }
+  }
+}
+
 async function installDaemonWin(o: InstallOptions, l: Layout, id: string, probe: { node?: string; claude?: string; sid?: string; home: string }) {
   // w6603: the daemon runs on the agents' pinned node, its own copy in the daemon's folder; when that cannot be placed, on
   // the node it had (never no node), and the line says so.
@@ -1029,6 +1090,9 @@ async function installDaemonWin(o: InstallOptions, l: Layout, id: string, probe:
   // w6899: the daemon's own pinned Python, which it runs bench_queue.py and pr_evidence.py with (evidenceGate.ts
   // trustedPython). When it cannot be placed the line says so and the daemon finds a python on its PATH as before.
   await ensureDaemonPython(l.daemon, { exec, say, platform: process.platform });
+  // w10802: lightweight pinned-binary sync (uv, gh, agy) matching macOS/Linux placePinnedTools so a Windows update past a
+  // PINNED_AGY/GH/UV bump never strands the daemon with a mismatched stamp.
+  await syncWindowsPinnedTools(l.root, { owner: o.owner });
   const config = JSON.stringify(daemonJson(o, l, id, probe.claude), null, 2);
   const service = { task: o.service, only: true };
   const tgz = path.join(os.tmpdir(), `ff-worker-${process.pid}.tgz`);
@@ -1623,11 +1687,32 @@ export const devDrivePsArgs = (a: string[]) => ['-NoProfile', '-NonInteractive',
 export const devDriveFile = (root: string) => path.join(root, 'devdrive.json');
 
 /** What devdrive.ps1 says about the drive without changing it (no administrator needed): attached? which letter? `host`: the folder that holds the VHDX. */
-async function devDriveStatus(host: string): Promise<{ exists: boolean; attached: boolean; letter: string; maxGB: number }> {
+type DevDriveStatus = { exists: boolean; attached: boolean; letter: string; maxGB: number; vhdx: string; volume?: { totalGB: number; freeGB: number }; hostVolume?: { totalGB: number; freeGB: number } };
+
+const volOf = (v: unknown) => {
+  const o = v as { totalGB?: unknown; freeGB?: unknown } | null | undefined;
+  return o && Number.isFinite(Number(o.totalGB)) && Number.isFinite(Number(o.freeGB)) ? { totalGB: Number(o.totalGB), freeGB: Number(o.freeGB) } : undefined;
+};
+
+async function devDriveStatus(host: string): Promise<DevDriveStatus> {
   const r = await exec('powershell.exe', devDrivePsArgs(['-Action', 'status', '-Root', host]), { timeoutMs: 2 * 60_000 });
   const out = parseDevDriveOutput(r.stdout);
-  return { exists: !!out?.exists, attached: !!out?.attached, letter: String(out?.letter ?? ''), maxGB: Number(out?.maxGB) || 0 };
+  return { exists: !!out?.exists, attached: !!out?.attached, letter: String(out?.letter ?? ''), maxGB: Number(out?.maxGB) || 0, vhdx: String(out?.vhdx ?? path.join(host, 'devdrive.vhdx')), volume: volOf(out?.volume), hostVolume: volOf(out?.hostVolume) };
 }
+
+/** The drive as the update's Dev Drive report reads it (w9543); undefined when it cannot be read (no report then fails the update). */
+async function devDriveReading(host: string): Promise<DevDriveStatus | undefined> {
+  try {
+    return await devDriveStatus(host);
+  } catch {
+    return undefined;
+  }
+}
+
+const readingOf = (s: DevDriveStatus | undefined): DevDriveReading | undefined => (s?.exists ? { maxGB: s.maxGB, volumeGB: s.volume?.totalGB, freeGB: s.volume?.freeGB } : undefined);
+
+/** w9543: a larger maximum written for the daemon, said in the update's "Settings changed" lines (devdrive.json is not daemon.json). */
+let devDriveSetting: string | undefined;
 
 /** Run devdrive.ps1 (-Action ensure by default): in this process when it is elevated, else in an elevated copy (one UAC prompt). `host`: the folder that holds the VHDX. */
 async function devDriveEnsure(host: string, args: string[], action = 'ensure', stateName = 'devdrive', promptTimeoutMs?: number, strict = false): Promise<DevDriveState> {
@@ -1692,14 +1777,14 @@ async function hasDesktop(): Promise<boolean> {
  * the PC's desktop, waited for 5 minutes; a session without a desktop (ssh) says so instead. An elevated update ran that step
  * already, so the task is there and this does nothing.
  */
-async function ensureHelperTask(task: string, what: string, host: string, ensureArgs: string[], personRan: boolean) {
+async function ensureHelperTask(task: string, what: string, host: string, ensureArgs: string[], personRan: boolean): Promise<boolean> {
   const installed = async () => (await exec('schtasks', ['/query', '/tn', task], { timeoutMs: 30_000 })).code === 0;
-  if (await installed()) return void clearHelperAsk(host, task);
-  if (!elevated() && !(await hasDesktop())) return void say(`Dev Drive: ${what} (${task}) is not installed, and this session has no desktop for the administrator prompt that installs it: it waits until an update from the PC, an administrator's ssh session or the installer installs it.`);
+  if (await installed()) return (clearHelperAsk(host, task), true);
+  if (!elevated() && !(await hasDesktop())) return (say(`Dev Drive: ${what} (${task}) is not installed, and this session has no desktop for the administrator prompt that installs it: it waits until an update from the PC, an administrator's ssh session or the installer installs it.`), false);
   // w6906: an update over the daemon's link asked on every update while the task was missing (LothLaptop: eight prompts in eight
   // updates); a declined or failed ask is written down, and only an update a person runs asks again.
   const d = helperAskDecision(readHelperAsks(host), task, personRan || elevated());
-  if (!d.ask) return void say(`Dev Drive: ${what} (${task}) is not installed: its administrator prompt was declined or failed on ${d.declined.at.slice(0, 10)}, so an update over the daemon's link does not ask again (w6906). An update run at the PC or the installer asks once more.`);
+  if (!d.ask) return (say(`Dev Drive: ${what} (${task}) is not installed: its administrator prompt was declined or failed on ${d.declined.at.slice(0, 10)}, so an update over the daemon's link does not ask again (w6906). An update run at the PC or the installer asks once more.`), false);
   say(`Dev Drive: installing ${what} (${task}): one administrator prompt on this PC (waited for 5 minutes)...`);
   let why = '';
   try {
@@ -1709,20 +1794,35 @@ async function ensureHelperTask(task: string, what: string, host: string, ensure
   } catch (e) {
     why = (e as Error).message;
   }
-  if (await installed()) return void clearHelperAsk(host, task);
+  if (await installed()) return (clearHelperAsk(host, task), true);
   why ||= 'the administrator step ended and the task is still not registered';
   noteHelperDeclined(host, task, why);
   say(`Dev Drive: ${what} was not installed (${why}). Updates over the daemon's link will not ask for it again (w6906); an update run at the PC or the installer asks once more.`);
+  return false;
 }
 
-async function wantDevDriveGrow(host: string, wantGB: number, haveGB: number, ensureArgs: string[], personRan: boolean) {
-  await ensureHelperTask('ffsb-helper-grow', 'the grow task', host, ensureArgs, personRan);
+/**
+ * w9543: the grow's outcome for the update's report. pending: the daemon grows it (its own event says when); admin: the grow
+ * task is not installed, so it waits on the administrator prompt; refused: more than the host volume that holds the VHDX
+ * (ffsb-helper.ps1 grow refuses it too, and would only fail every few minutes), and nothing is written.
+ */
+async function wantDevDriveGrow(host: string, wantGB: number, haveGB: number, ensureArgs: string[], personRan: boolean, hostVolume?: { totalGB: number; freeGB: number }): Promise<{ outcome: DevDriveOutcome; detail: string }> {
+  if (hostVolume && wantGB > Math.floor(hostVolume.totalGB)) {
+    const detail = `${wantGB} GB is more than the ${hostVolume.totalGB.toFixed(1)} GB volume that holds the VHDX (${hostVolume.freeGB.toFixed(1)} GB free there); the maximum stays ${haveGB} GB`;
+    say(`Dev Drive: the grow is refused: ${detail}.`);
+    return { outcome: 'refused', detail };
+  }
+  const task = await ensureHelperTask('ffsb-helper-grow', 'the grow task', host, ensureArgs, personRan);
   const file = devDriveFile(host);
   const st = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
   // maxGB too: the update's own reading of the VHDX (haveGB), where the file could say more (LothLaptop's said 1024 for an 80 GB
   // drive, w1918) and the daemon's guard, which grows only to a want above the file's maxGB, would then never grow it (w1947).
   fs.writeFileSync(file, JSON.stringify({ ...st, maxGB: haveGB, wantGB }, null, 2));
   say(`Dev Drive: ${haveGB} GB now, ${wantGB} GB asked: the daemon grows it in place (ffsb-helper-grow) once no agent or editor is in a sandbox, holding new ones for the minute or two it takes.`);
+  devDriveSetting = devDriveSettingLine(haveGB, wantGB);
+  return task
+    ? { outcome: 'pending', detail: `devdrive.json asks for ${wantGB} GB; the daemon grows the drive from ${haveGB} GB once no agent or editor is in a sandbox and no CI job runs on it` }
+    : { outcome: 'admin', detail: `the grow task (ffsb-helper-grow) is not installed; devdrive.json asks for ${wantGB} GB` };
 }
 
 /** An ask at or below the drive's maximum takes back a grow an earlier update asked for and the daemon has not done (w2748). */
@@ -1731,9 +1831,10 @@ function cancelDevDriveGrow(host: string, askedGB: number, haveGB: number) {
   const st = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, '')) as Record<string, unknown>;
   // maxGB: the update's own reading of the VHDX, as wantDevDriveGrow writes it (w1947).
   const next = cancelledGrow({ ...st, maxGB: haveGB }, askedGB);
-  if (!next) return;
+  if (!next) return '';
   fs.writeFileSync(file, JSON.stringify(next, null, 2));
   say(`Dev Drive: the grow to ${st.wantGB} GB is taken back: ${askedGB} GB asked, and the drive is already ${haveGB} GB.`);
+  return `; the grow to ${st.wantGB} GB an earlier update asked for is taken back`;
 }
 
 /**
@@ -1763,8 +1864,31 @@ const realAndUsed = (dir: string) => {
  * --move-to-dev-drive; without it the drive is made and kept ready, and everything stays where it was.
  */
 async function setupDevDrive(o: InstallOptions, l: Layout, f: Facts & { probe: { sid?: string; user?: string } }, m: Manifest): Promise<void> {
+  // w9543: an update that asks something of the drive reports what happened to it, read on the machine before and after.
+  const asked = process.platform === 'win32' && (o.devDriveMaxGB !== undefined || o.devDrive === 'on' || !!o.moveToDevDrive);
+  if (!asked) return setupDevDriveSteps(o, l, f, m);
+  const host = hostDirOf(m.devDrive, l.root);
+  const before = await devDriveReading(host);
+  const r: { outcome?: DevDriveOutcome; detail?: string } = {};
+  try {
+    await setupDevDriveSteps(o, l, f, m, r);
+  } catch (e) {
+    Object.assign(r, { outcome: 'failed', detail: (e as Error).message });
+    throw e;
+  } finally {
+    const after = await devDriveReading(host);
+    const outcome = r.outcome ?? (!before?.exists && after?.exists ? 'made' : 'already');
+    const detail = r.detail ?? (outcome === 'made' ? `a new drive of ${after?.maxGB} GB` : `its maximum is ${after?.maxGB ?? before?.maxGB ?? '?'} GB`);
+    for (const line of devDriveReportLines({ vhdx: after?.vhdx || before?.vhdx || path.join(host, 'devdrive.vhdx'), letter: after?.letter || before?.letter || m.devDrive?.letter, askedGB: o.devDriveMaxGB, before: readingOf(before), after: readingOf(after), outcome, detail })) say(line);
+  }
+}
+
+async function setupDevDriveSteps(o: InstallOptions, l: Layout, f: Facts & { probe: { sid?: string; user?: string } }, m: Manifest, report: { outcome?: DevDriveOutcome; detail?: string } = {}): Promise<void> {
   const dec = decideDevDrive({ platform: process.platform, update: !!o.update, flag: o.devDrive, hasOne: !!m.devDrive, rootFileSystem: f.rootFileSystem });
-  if (dec.action === 'none') return void say(`Dev Drive: none (${dec.why}).${m.devDrive ? ` The existing one (${m.devDrive.letter}:) is left as it is.` : ''}`);
+  if (dec.action === 'none') {
+    Object.assign(report, { outcome: 'refused', detail: `no Dev Drive step: ${dec.why}` });
+    return void say(`Dev Drive: none (${dec.why}).${m.devDrive ? ` The existing one (${m.devDrive.letter}:) is left as it is.` : ''}`);
+  }
   say(`Dev Drive: ${dec.why}.`);
   const had = m.devDrive;
   const host = hostDirOf(had, l.root);
@@ -1782,7 +1906,10 @@ async function setupDevDrive(o: InstallOptions, l: Layout, f: Facts & { probe: {
   if (!elevated() && !process.stdin.isTTY && o.update) {
     // Nobody can answer an administrator prompt here (an ssh session that is not elevated): only an existing, attached drive can be used.
     const st = await devDriveStatus(host);
-    if (!st.exists) return void say('Dev Drive: not made: this session is not elevated and nobody can answer a prompt. Run the update from an administrator\'s ssh session, or the installer at the PC.');
+    if (!st.exists) {
+      Object.assign(report, { outcome: 'admin', detail: 'no drive was made: this session is not elevated and nobody can answer the administrator prompt; run the update from an administrator\'s ssh session, or the installer at the PC' });
+      return void say('Dev Drive: not made: this session is not elevated and nobody can answer a prompt. Run the update from an administrator\'s ssh session, or the installer at the PC.');
+    }
     if (!st.attached) {
       say('Dev Drive: not attached; starting its boot-mount task (ffsb-helper-mount)...');
       await exec('schtasks', ['/run', '/tn', 'ffsb-helper-mount'], { timeoutMs: 30_000 });
@@ -1801,15 +1928,26 @@ async function setupDevDrive(o: InstallOptions, l: Layout, f: Facts & { probe: {
     // An existing drive keeps its maximum here: a larger one is grown by the daemon (below), a smaller one cannot be (ReFS does
     // not shrink), and only a root move makes the drive again at a new one (w1070).
     const maxGB = had?.maxGB || newDriveMaxGB(o, f);
-    if (had && o.devDriveMaxGB !== undefined && o.devDriveMaxGB < had.maxGB) say(`Dev Drive: its maximum stays ${had.maxGB} GB: ReFS cannot shrink, so a smaller maximum (${o.devDriveMaxGB} GB) means making the drive again, which --move-to-dev-drive does while the root moves onto it (w1070).`);
+    if (had && o.devDriveMaxGB !== undefined && o.devDriveMaxGB < had.maxGB) {
+      say(`Dev Drive: its maximum stays ${had.maxGB} GB: ReFS cannot shrink, so a smaller maximum (${o.devDriveMaxGB} GB) means making the drive again, which --move-to-dev-drive does while the root moves onto it (w1070).`);
+      Object.assign(report, { outcome: 'refused', detail: `${o.devDriveMaxGB} GB is smaller than its ${had.maxGB} GB maximum, and ReFS cannot shrink` });
+    }
     state = await devDriveEnsure(host, ensureArgs(maxGB));
   }
-  if (had && o.devDriveMaxGB !== undefined && o.devDriveMaxGB > state.maxGB) await wantDevDriveGrow(host, o.devDriveMaxGB, state.maxGB, ensureArgs(state.maxGB), personRan);
-  else if (had && o.devDriveMaxGB !== undefined) cancelDevDriveGrow(host, o.devDriveMaxGB, state.maxGB);
+  if (had && o.devDriveMaxGB !== undefined && o.devDriveMaxGB > state.maxGB) Object.assign(report, await wantDevDriveGrow(host, o.devDriveMaxGB, state.maxGB, ensureArgs(state.maxGB), personRan, (await devDriveReading(host))?.hostVolume));
+  else if (had && o.devDriveMaxGB !== undefined) {
+    const back = cancelDevDriveGrow(host, o.devDriveMaxGB, state.maxGB);
+    if (o.devDriveMaxGB < state.maxGB) report.outcome ??= 'refused';
+    if (report.outcome === 'refused') report.detail ??= `${o.devDriveMaxGB} GB is smaller than its ${state.maxGB} GB maximum, and ReFS cannot shrink`;
+    else Object.assign(report, { outcome: 'already', detail: `its maximum is already ${state.maxGB} GB${back}` });
+    if (report.outcome === 'refused' && back) report.detail += back;
+  }
   // The weekly full ReFS dedup pass (w4517): a drive made before it gets it here; on a volume without ReFS dedup it runs nothing.
   if (had) await ensureHelperTask('ffsb-helper-dedup', 'the weekly full dedup task', host, ensureArgs(state.maxGB), personRan);
   // The nightly dedup repair (w6597): ends a dedup service left not watching the drive after a remount, before the night's job.
   if (had) await ensureHelperTask('ffsb-helper-deduprepair', 'the nightly dedup repair task', host, ensureArgs(state.maxGB), personRan);
+  // Live kernel dumps kept (w9489): the ensure that registers the prune task also sets Windows to keep the next hang's dump.
+  if (had) await ensureHelperTask('ffsb-helper-livedumps', 'the live kernel dump retention task', host, ensureArgs(state.maxGB), personRan);
   say(`Dev Drive: ${state.created ? 'created' : 'reused'} ${state.vhdx} as ${state.letter}: (${state.fileSystem || 'ReFS'}${state.devDrive ? ', Dev Drive' : ', not a Dev Drive format'}, block clone ${state.blockClone ? 'yes' : 'not reported'}, up to ${state.maxGB} GB).`);
   if (state.letterChangedFrom) say(`Dev Drive: its letter was ${state.letterChangedFrom}: and is taken, so it is ${state.letter}: now.`);
   const room = { vhdx: state.vhdx || path.join(host, 'devdrive.vhdx'), maxGB: state.maxGB || had?.maxGB || 0 };
@@ -2139,9 +2277,60 @@ export function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number,
  */
 export type { ElevatedStep } from './elevatedCheck.ts';
 
+/** defender.ps1's arguments (w9743): Dev Drive trust, performance mode, and scoped Dev Drive exclusion (never C:). */
+export function defenderArgs(action: 'ensure' | 'status' | 'remove', letter: string, workerRoot?: string, rootOnly = false): string[] {
+  const script = path.join(SRC, 'scripts', 'worker', 'defender.ps1');
+  const l = letter.toUpperCase();
+  if (rootOnly && workerRoot) return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', action, '-Letter', l, '-WorkerRoot', windowsPathForm(workerRoot), '-RootOnly'];
+  const wr = workerRoot && !windowsPathForm(workerRoot).toUpperCase().startsWith(`${l}:\\`) ? ['-WorkerRoot', windowsPathForm(workerRoot)] : [];
+  return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', action, '-Letter', l, ...wr];
+}
+
+/**
+ * w9743/w9801: which drive defender.ps1 configures, and whether it excludes only the worker root. The installer's own Dev
+ * Drive (root.json devDrive) is excluded whole; a root that sits on its own ReFS volume the installer did not make
+ * (BEAST's F:\\ffw) gets the drive's trust and performance mode but an exclusion of the worker root only, since that
+ * drive may hold other things. Never C: or the system drive. undefined: no Dev Drive to configure.
+ */
+export function defenderTarget(devDriveLetter: string | undefined, root: string, rootFileSystem: string | undefined, systemDrive = 'C'): { letter: string; rootOnly: boolean } | undefined {
+  const sys = (systemDrive || 'C').slice(0, 1).toUpperCase();
+  const ok = (l: string | undefined): l is string => !!l && /^[A-Za-z]$/.test(l) && l.toUpperCase() !== 'C' && l.toUpperCase() !== sys;
+  if (ok(devDriveLetter)) return { letter: devDriveLetter.toUpperCase(), rootOnly: false };
+  const rootLetter = /^([A-Za-z]):[\\/]/.exec(windowsPathForm(root))?.[1];
+  if (/^refs$/i.test(rootFileSystem ?? '') && ok(rootLetter)) return { letter: rootLetter.toUpperCase(), rootOnly: true };
+  return undefined;
+}
+
+/** Parse defender.ps1's trailing `FFW-DEFENDER {json}` line into a DevDriveDefenderRecord (w9743). */
+export function parseDefenderOutput(text: string, now = new Date()): DevDriveDefenderRecord | undefined {
+  const lines = text.replace(/\r/g, '').split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line.startsWith('FFW-DEFENDER ')) continue;
+    try {
+      const j = JSON.parse(line.slice('FFW-DEFENDER '.length)) as Record<string, unknown>;
+      if (typeof j.letter !== 'string' || !/^[A-Za-z]$/.test(j.letter)) return undefined;
+      return {
+        letter: j.letter.toUpperCase(),
+        paths: Array.isArray(j.paths) ? j.paths.filter((x): x is string => typeof x === 'string') : [],
+        devDrive: !!j.devDrive,
+        trusted: !!j.trusted,
+        performanceMode: !!j.performanceMode,
+        excluded: !!j.excluded,
+        ...(typeof j.defenderAvailable === 'boolean' ? { defenderAvailable: j.defenderAvailable } : {}),
+        checkedAt: now.toISOString(),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /** What an administrator step does, in the install's words (w6599 added the read log's task). */
 function stepWhat(s: ElevatedStep, doing = false): string {
   if (s.kind === 'firewall') return doing ? 'Windows Firewall: making the rules' : 'the firewall rules';
+  if (s.kind === 'defender') return doing ? 'Windows Defender: configuring Dev Drive performance mode and exclusions (w9743)' : 'the Dev Drive Defender settings';
   if (s.kind === 'read-log-task') return "the read log's elevated helper (the FFFactoryReadLog task)";
   if (s.kind === 'baseline-runner') return `the baseline runner (the ${BASELINE_TASK} task, w7248, warn only)`;
   return doing ? "the portal's ssh key into administrators_authorized_keys" : "the portal's ssh key in administrators_authorized_keys";
@@ -2278,13 +2467,20 @@ async function registerPortalSsh(o: InstallOptions) {
   else say(`The portal's ssh: registered as ${r.host} (host key pinned), but its ssh does not get in yet: ${r.detail}`);
 }
 
+/** The root.json keys manifestFor decides (sets, carries by its own rule, or drops); every other key is carried over (w9963). */
+const MANIFEST_OWNED = new Set(['installId', 'layout', 'machineId', 'portalUrl', 'platform', 'service', 'slots', 'repoUrl', 'firewallSuffix', 'instance', 'createdAt', 'updatedAt', 'outside', 'devDrive', 'playOnly', 'noUnity', 'testInstall', 'portalKeyPending', 'devDriveDefender']);
+
 /**
  * The root.json an install or update writes: what is new from the options, and what the root already had (its id, creation time,
  * the list of things outside it, its Dev Drive: w1038). Exported for tests.
  */
 export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 'portalUrl' | 'service' | 'maxSandboxes' | 'repoUrl' | 'firewallSuffix' | 'playOnly' | 'noUnity' | 'instance' | 'noCleanup'>, machineId: string, root: string, now: string, platform: NodeJS.Platform = process.platform): Manifest {
   const drive = carryDevDrive(prev, root);
+  // w9963: every key this function does not decide is carried over as it was (the Defender record, w9743, and whatever a
+  // later step or a newer daemon writes), so an install or update never drops a record it does not know about.
+  const kept = Object.fromEntries(Object.entries(prev ?? {}).filter(([k]) => !MANIFEST_OWNED.has(k)));
   return {
+    ...kept,
     installId: prev?.installId ?? crypto.randomUUID(),
     layout: LAYOUT_VERSION,
     machineId,
@@ -2305,6 +2501,9 @@ export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 
     // w7042: false rules this root out as a test install whatever daemon.json's leftovers says (isTestInstall).
     testInstall: !!o.noCleanup,
     ...(prev?.portalKeyPending ? { portalKeyPending: prev.portalKeyPending } : {}),
+    // w9852: the elevated Defender record (w9743) stays too. Without it an update dropped it, and the unelevated helper
+    // baseline (which cannot see ExclusionPath) then read lothdesktop "missing" and BEAST "ok (no Dev Drive)".
+    ...(prev?.devDriveDefender ? { devDriveDefender: prev.devDriveDefender } : {}),
   };
 }
 
@@ -2609,7 +2808,6 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   // w8386: with the machine's own unity_editor_root and unity_path when daemon.json sets them (an editor no Hub list
   // names), as the daemon's check reads them (helperBaseline.ts readHelperBaseline).
   const editors = isWin && o.firewall ? unityEditors(f.probe.home, undefined, undefined, editorWhereOf(o, l.daemon)) : [];
-  const sfx = o.firewallSuffix ? ` ${o.firewallSuffix}` : '';
   const recordFirewall = () => recordFirewallGroups(l, m, o.maxSandboxes, editors, o.firewallSuffix);
   // Groups made but never listed (w6913 fifth review: a prompt accepted as its wait ran out, a read-back that failed) are
   // read and listed here, before anything else, so the uninstall removes them: only rules in installOnlyGroups count.
@@ -2624,6 +2822,12 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   if (hold) say(`Skipped the firewall rules (w6913): ${hold}. machine_update helper_heal on makes them.`);
   else if (isWin && o.firewall) steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix) });
   else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
+  // w9743: Windows Dev Drive Defender performance mode, trust, and scoped Dev Drive path exclusion, in the same one prompt.
+  // w9801: a root on its own ReFS volume (BEAST's F:\\ffw) is configured too, its exclusion the worker root only.
+  const defTarget = defenderTarget(m.devDrive?.letter, l.root, f.rootFileSystem, process.env.SystemDrive);
+  const wantDefender = isWin && o.defender !== false && !o.firewallSuffix && !!defTarget;
+  if (wantDefender) steps.push({ kind: 'defender', args: defenderArgs('ensure', defTarget!.letter, l.root, defTarget!.rootOnly) });
+  else if (isWin && o.defender === false) say('Skipped Dev Drive Defender configuration (--no-defender).');
   // w8275 (warn only): the Windows-prompt rules on finalfactory.exe and Unity.exe copies, listed for lothsahn's review.
   if (isWin && o.firewall) {
     await sayPromptRules(path.join(l.root, 'tmp'));
@@ -2661,7 +2865,7 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
     // Only what this run's steps can put right counts (w6913 review): the key only with a key step (the installer writes it
     // only where an sshd answers its keyscan, which a Running service on another port does not), the rules only with the
     // firewall step. Else an accepted prompt that fixes nothing would be asked again at every update.
-    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : /^readLogTask /.test(d) ? readLog : /^baselineRunner /.test(d) ? baseline : steps.some((s) => s.kind === 'firewall'));
+    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : /^devDriveDefender /.test(d) ? steps.some((s) => s.kind === 'defender') : /^readLogTask /.test(d) ? readLog : /^baselineRunner /.test(d) ? baseline : steps.some((s) => s.kind === 'firewall'));
     const read = unattended ? await helperDriftNow(l, m, keyExisted !== undefined, readLog, baseline) : undefined;
     const drift = read?.filter(addressed);
     const decision = helperHealDecision({ update: !!o.update, elevated: elevated(), console: !!process.stdin.isTTY, desktop: unattended && (await hasDesktop()), heal, drift, declined: readHealRecord(l.root) });
@@ -2676,6 +2880,14 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
         if (steps.some((s) => s.kind === 'firewall')) {
           recordFirewall();
           say("The agent node's rule: from the tailnet only (100.64.0.0/10, fd7a:115c:a1e0::/48), on every Windows worker (w6913).");
+        }
+        if (steps.some((s) => s.kind === 'defender')) {
+          const defRec = parseDefenderOutput(text);
+          if (defRec) {
+            m.devDriveDefender = defRec;
+            noteOutside(m, { kind: 'defender-devdrive', name: `${defRec.letter}:\\`, note: `Windows Defender Dev Drive performance mode and scoped exclusion for ${defRec.paths.join(', ') || `${defRec.letter}:\\`} (w9743)` });
+            writeManifest(l.root, m);
+          }
         }
         // Read again: what the step could not put right is noted as asked, so the next update does not ask for it again
         // (only something new missing does); all of it put right clears the note.
@@ -2817,8 +3029,9 @@ export interface UpdateFlags {
   ref?: string;
   /** A local ff-factory checkout to install from instead, with no download at all. */
   source?: string;
-  /** Override what the install did: firewall rules (Windows) and the portal's ssh (--no-firewall, --no-ssh). */
+  /** Override what the install did: firewall rules (Windows), Dev Drive Defender (Windows, w9743) and the portal's ssh (--no-firewall, --no-defender, --no-ssh). */
   firewall?: boolean;
+  defender?: boolean;
   ssh?: boolean;
   /** w8274: put in the game ports' tailnet-only rules on Linux or macOS (--game-ports). */
   gamePorts?: boolean;
@@ -2856,6 +3069,8 @@ export interface UpdateFlags {
   longRuns?: 'off' | 'warn' | 'on';
   /** w7013: daemon.json runnerEnvHeal (machine/runnerHeal.ts): restart an idle runner whose live temp environment differs from what the daemon wrote, once per value; warn (default) only logs it, off looks at nothing; every OS. Unset carries daemon.json's. */
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
+  /** w9597: daemon.json runnerListenerHeal (machine/runnerListenerHeal.ts): restart an idle dead or stalled CI runner listener, rate-limited 3/day; warn (default) only logs and reports health, off does neither; every OS. Unset carries daemon.json's. */
+  runnerListenerHeal?: 'off' | 'warn' | 'enforce';
   /** w7344: daemon.json workerSsh (server/workerSsh.ts): refuse has this machine's worker sessions refused ssh, scp, sftp and ssh git remotes, and their git's ssh program refuses; off (default) is the way back; every OS. Unset carries daemon.json's. */
   workerSsh?: 'off' | 'refuse';
   /** w6378: daemon.json liveRunGuard: warn (the default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives; off looks at nothing (the way back). Unset carries daemon.json's. */
@@ -2872,8 +3087,8 @@ export interface UpdateFlags {
   slotClaudeHome?: 'off' | 'warn' | 'on';
   /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start. */
   ffuSlotLease?: 'off' | 'on' | 'start';
-  /** w8814: daemon.json `ffuCacheShare`, every OS. on: ffu slots on this machine share one cargo home (`<root>/cache/ffu-shared/cargo`) and one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is deleted. Off or unset: as before. A prototype on LothDesktop only. Takes effect at the daemon's next start. */
-  ffuCacheShare?: 'off' | 'on';
+  /** w8814/w9593: daemon.json `ffuCacheShare`, every OS. cargo (w9593): ffu slots share one cargo home (`<root>/cache/ffu-shared/cargo`) while keeping each slot's target warm on release and the existing sccache store. on (w8814): shared cargo home plus one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is deleted. Off or unset: as before. Takes effect at the daemon's next start. */
+  ffuCacheShare?: 'off' | 'cargo' | 'on';
   /** w5768: daemon.json `rustBuildJobs`, every OS: 1 to 256 caps the parallel rustc and linker jobs of every worker the daemon starts (CARGO_BUILD_JOBS, FF_RUST_BUILD_JOBS); 0 deletes the key (the default: unset, cargo's own default); unset carries daemon.json's. Takes effect for each worker started after the update. */
   rustBuildJobs?: number;
   /** w8623: daemon.json `ffuTakeSweepMode` (w8544, ffu-slot take's stale-unit sweep), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start. */
@@ -2882,7 +3097,7 @@ export interface UpdateFlags {
   ffuFirstSweep?: 'off' | 'warn' | 'on';
   /** w8623: daemon.json `deadSlotCacheMode` (w8594, the slot caches' removal of a dead slot cache), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start. */
   deadSlotCache?: 'off' | 'warn' | 'on';
-  /** w8726: daemon.json `ffuTakeAdmissionMode` (ffu-slot take's admission by projected disk need, every OS): off, warn or on; the default is warn, which only logs "would wait"; on makes a take wait (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. */
+  /** w8726: daemon.json `ffuTakeAdmissionMode` (ffu-slot take's admission by projected disk need, every OS): off, warn or on; the default is on (w10363); warn only logs "would wait"; on makes a take wait (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. */
   ffuTakeAdmission?: 'off' | 'warn' | 'on';
   /** w8741: daemon.json `runnerTargetMode` (w6291, rule ffu-runner-target: an idle FFU CI runner's cargo target, its stale units then the 24 GB cap), every OS: off (the daemon's default), warn (lists what on would take, ffu-runner-sweep-warn.json counts misses) or on, which deletes. Takes effect at the daemon's next start. */
   runnerTargetCap?: 'off' | 'warn' | 'on';
@@ -3123,6 +3338,18 @@ export function applyRunnerEnvHeal(config: Record<string, unknown>, setting: 'of
   return setting ? { ...config, runnerEnvHeal: setting } : config;
 }
 
+/** `--runner-listener-heal off|warn|enforce` (w9597): anything else is refused, never guessed at. Exported for tests. */
+export function runnerListenerHealFlag(v: string | undefined): 'off' | 'warn' | 'enforce' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'warn' && v !== 'enforce') throw new Error(`--runner-listener-heal is off, warn or enforce, not "${v}"`);
+  return v;
+}
+
+/** daemon.json with runnerListenerHeal set (w9597); every platform. Exported for tests. */
+export function applyRunnerListenerHeal(config: Record<string, unknown>, setting: 'off' | 'warn' | 'enforce' | undefined): Record<string, unknown> {
+  return setting ? { ...config, runnerListenerHeal: setting } : config;
+}
+
 /** `--worker-ssh off|refuse` (w7344): anything else is refused, never guessed at. Exported for tests. */
 export function workerSshFlag(v: string | undefined): 'off' | 'refuse' | undefined {
   if (v === undefined) return undefined;
@@ -3205,10 +3432,10 @@ export function ffuSlotLeaseFlag(v: string | undefined): 'off' | 'on' | 'start' 
   return v;
 }
 
-/** `--ffu-cache-share off|on` (w8814): anything else is refused, never guessed at. Exported for tests. */
-export function ffuCacheShareFlag(v: string | undefined): 'off' | 'on' | undefined {
+/** `--ffu-cache-share off|cargo|on` (w8814/w9593): anything else is refused, never guessed at. Exported for tests. */
+export function ffuCacheShareFlag(v: string | undefined): 'off' | 'cargo' | 'on' | undefined {
   if (v === undefined) return undefined;
-  if (v !== 'off' && v !== 'on') throw new Error(`--ffu-cache-share is off or on, not "${v}"`);
+  if (v !== 'off' && v !== 'cargo' && v !== 'on') throw new Error(`--ffu-cache-share is off, cargo or on, not "${v}"`);
   return v;
 }
 
@@ -3297,7 +3524,7 @@ export function applyWorkerPrefFence(config: Record<string, unknown>, setting: b
 
 /** The switches this run's own flags set among the ones the heal raises: left to the flags (an update's flag wins). */
 export function healExplicit(f: object): string[] {
-  return Object.keys(HEAL).filter((k) => (f as Record<string, unknown>)[k] !== undefined);
+  return Object.keys(HEAL).filter((k) => healFlag(f, k) !== undefined);
 }
 
 /** What an install or update says about the heal (w7745). Exported for tests. */
@@ -3341,8 +3568,8 @@ export function applySlotClaudeHome(config: Record<string, unknown>, setting: 'o
 
 /**
  * daemon.json with the delete rules' switches set (w8623: ffuTakeSweepMode, ffuFirstSweepMode, deadSlotCacheMode; w8726: ffuTakeAdmissionMode; w8741: runnerTargetMode), every
- * platform; one named stays as daemon.json has it otherwise. None is a HEAL key (shared/machineStandard.ts), so no
- * machineStandardKeep entry is made: the heal never raises them. Exported for tests.
+ * platform; one named stays as daemon.json has it otherwise. All are HEAL keys (shared/machineStandard.ts), so a
+ * flag that lowers one is kept in machineStandardKeep (healKeep), and later updates leave it there. Exported for tests.
  */
 export function applySweepModes(config: Record<string, unknown>, f: Pick<UpdateFlags, 'ffuTakeSweep' | 'ffuFirstSweep' | 'deadSlotCache' | 'ffuTakeAdmission' | 'runnerTargetCap'>): Record<string, unknown> {
   return {
@@ -3360,8 +3587,8 @@ export function applyFfuSlotLease(config: Record<string, unknown>, setting: 'off
   return setting ? { ...config, ffuSlotLease: setting } : config;
 }
 
-/** daemon.json with ffuCacheShare set (w8814); every platform. Exported for tests. */
-export function applyFfuCacheShare(config: Record<string, unknown>, setting: 'off' | 'on' | undefined): Record<string, unknown> {
+/** daemon.json with ffuCacheShare set (w8814/w9593); every platform. Exported for tests. */
+export function applyFfuCacheShare(config: Record<string, unknown>, setting: 'off' | 'cargo' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, ffuCacheShare: setting } : config;
 }
 
@@ -3430,6 +3657,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     // off (this update's flag, else daemon.json) is the way back: an update then keeps to what root.json remembers, as
     // before w6913, so a machine on warn (BEAST under Ben's hold) gains nothing new from any update, elevated or not.
     firewall: f.firewall ?? ((!testInstall && healOn) || m.outside.some((x) => x.kind === 'firewall-group')),
+    defender: f.defender ?? ((!testInstall && healOn) || !!m.devDriveDefender || m.outside.some((x) => x.kind === 'defender-devdrive')),
     // w6919: a key whose fetch failed (root.json portalKeyPending) is still wanted, so this update tries it again.
     ssh: f.ssh ?? ((!testInstall && healOn) || m.outside.some((x) => x.kind === 'authorized-key') || !!m.portalKeyPending),
     ...(m.firewallSuffix ? { firewallSuffix: m.firewallSuffix } : {}),
@@ -3444,7 +3672,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyRustBuildJobs(applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), f.rustBuildJobs), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyRustBuildJobs(applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerListenerHeal(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.runnerListenerHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), f.rustBuildJobs), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3900,6 +4128,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.hostRestage) say(`host restage: ${f.hostRestage}`);
   if (f.longRuns) say(`long runs: ${f.longRuns}`);
   if (f.runnerEnvHeal) say(`runner env heal: ${f.runnerEnvHeal}`);
+  if (f.runnerListenerHeal) say(`runner listener heal: ${f.runnerListenerHeal}`);
   if (f.workerSsh) say(`worker ssh: ${f.workerSsh}`);
   if (f.runnerPlace) say(`runner place: ${f.runnerPlace}`);
   if (f.workerIntegrityLockGameData !== undefined) say(`worker integrity lock game data: ${f.workerIntegrityLockGameData ? 'on' : 'off'} (Windows only)`);
@@ -4000,6 +4229,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   const want = onDisk;
   const after = JSON.parse(fs.readFileSync(configFile, 'utf8')) as Record<string, unknown>;
   const diff = settingsDiff(config, after);
+  if (devDriveSetting) diff.push(devDriveSetting);
   say(`\nAfter: daemon ${want ?? 'unknown'} (was ${before.version ?? 'unknown'}).`);
   say(diff.length ? `Settings changed (daemon.json; everything else carried):\n${diff.map((d) => `  ${d}`).join('\n')}` : 'Settings: none changed (every setting carried).');
   say(`Credential: the machine's own (${path.basename(l.token)}), reused; nothing issued or printed.`);
@@ -4858,7 +5088,6 @@ export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSet
     ...(seen.stale ? [`${seen.stale} rule(s) earlier prompts left under ${l.tmp}`] : []),
   ].join('; ');
   if (!elevated()) return say(`WARNING: Windows Firewall: ${what}. This session is not elevated; an elevated tools run or update (the portal's ssh, ops_worker machine_update) makes them.`);
-  const sfx = m.firewallSuffix ? ` ${m.firewallSuffix}` : '';
   try {
     say(`Windows Firewall: ${what}; making the install's rules again.`);
     const editors = unityEditors(undefined, undefined, undefined, editorWhere(l.daemon));
@@ -5124,6 +5353,13 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   // 4. Firewall rules, the portal's ssh key (w568: exactly its lines, unless they were there before) and the slot config.
   const steps: ElevatedStep[] = [];
   if (isWin && m.outside.some((x) => x.kind === 'firewall-group')) steps.push({ kind: 'firewall', args: firewallArgs('remove', l, m.slots, [], m.firewallSuffix) });
+  if (isWin && (m.devDriveDefender || m.outside.some((x) => x.kind === 'defender-devdrive'))) {
+    const defLetter = m.devDriveDefender?.letter ?? m.devDrive?.letter;
+    if (defLetter && /^[A-Za-z]$/.test(defLetter) && defLetter.toUpperCase() !== 'C') {
+      // w9801: no installer Dev Drive means the exclusion was the worker root only (defenderTarget's rootOnly).
+      steps.push({ kind: 'defender', args: defenderArgs('remove', defLetter, l.root, !m.devDrive?.letter) });
+    }
+  }
   for (const k of m.outside.filter((x) => x.kind === 'authorized-key' && !x.existed && x.note)) {
     if (isWin && /administrators_authorized_keys$/i.test(k.name)) steps.push({ kind: 'revoke-key', file: k.name, blob: k.note! });
     else say(`The portal's ssh key: removed ${revokeIn(k.name, k.note!)} line(s) from ${k.name}.`);
@@ -5377,7 +5613,7 @@ async function readCredential(): Promise<string> {
 
 const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall|check|tools|read-log-helper|baseline-runner|game-ports|prompt-rules> --root <folder> [options]
   install   --portal-url <url> --credential-stdin [--max-sandboxes 3] [--max-agents-per-sandbox 2] [--max-unity 2]
-            [--repo-url ${DEFAULT_REPO}] [--service <task or label>] [--no-firewall] [--game-ports (w8274, Linux and macOS: UDP 7777-9999 from the tailnet only)] [--no-cleanup] [--absolute-worktrees] [--unity-slots-dir <dir> (a test install)]
+            [--repo-url ${DEFAULT_REPO}] [--service <task or label>] [--no-firewall] [--no-defender] [--game-ports (w8274, Linux and macOS: UDP 7777-9999 from the tailnet only)] [--no-cleanup] [--absolute-worktrees] [--unity-slots-dir <dir> (a test install)]
             [--instance <name> [--claude-config-dir <dir>] (a second instance's daemon beside the main one: docs/instances.md)]
             [--owner <user> (Windows: run elevated, e.g. over ssh, and give what it makes to that user)]
             [--seed-from <a local clone of the game repo> (its origin branches seed the root's clone: no download, and no
@@ -5393,7 +5629,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--machine-standard warn|heal] (w7745: daemon.json machineStandard, as on the update)
   update    [--max-sandboxes N] [--max-agents-per-sandbox N] [--max-unity N] (only to change them)
             [--ref portal|main|<commit> (the daemon code; default: the commit the portal runs)] [--source <checkout>]
-            [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-ssh] [--game-ports (w8274)]
+            [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-defender] [--no-ssh] [--game-ports (w8274)]
             (this machine's own install, in place: every setting, the credential and the PATH carried; no game-repo
              fetch; restarts the daemon and checks the portal sees it; docs/worker-install.md, "Updating")
             [--voice-whisper <model>|off] (the GPU Whisper for the portal's mic, w615; default: as daemon.json has it)
@@ -5478,10 +5714,11 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              does that and also takes an ffu slot for an ffu request's worker as it starts (lease stage 3); off, the
              default and the way back, has the worker's ffu-slot write them itself; daemon.json ffuSlotLease; takes effect at the daemon's
              next start; default: as daemon.json has it, off if it has none)
-            [--ffu-cache-share off|on] (w8814, every OS, a prototype on LothDesktop only: on has the ffu slots share one cargo home
-             (<root>/cache/ffu-shared/cargo) and one sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS), and
-             deletes a released slot's target folder; off, the default and the way back, leaves each slot its own; daemon.json
-             ffuCacheShare; takes effect at the daemon's next start; default: as daemon.json has it, off if it has none)
+            [--ffu-cache-share off|cargo|on] (w8814/w9593, every OS: cargo shares one cargo home (<root>/cache/ffu-shared/cargo) while
+             keeping each slot's target warm on release and the existing sccache store; on also shares one sccache store
+             (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS) and deletes a released slot's target folder; off, the
+             default and the way back, leaves each slot its own; daemon.json ffuCacheShare; takes effect at the daemon's next
+             start; default: as daemon.json has it, off if it has none)
             [--rust-build-jobs N] (w5768, every OS: 1 to 256 caps the parallel rustc and linker jobs of every worker the daemon starts, as
              CARGO_BUILD_JOBS and FF_RUST_BUILD_JOBS; 0 clears it; daemon.json rustBuildJobs; takes effect for each worker started after
              the update; default: as daemon.json has it, unset if it has none)
@@ -5492,7 +5729,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              if it has none)
             [--ffu-take-admission off|warn|on] (w8726, every OS: daemon.json ffuTakeAdmissionMode, ffu-slot take's admission by projected
              disk need; warn only logs "would wait", on makes a take wait (exit 4) when the disk cannot hold the slot's cold build, off
-             is the way back; takes effect at the daemon's next start; default: as daemon.json has it, warn if it has none)
+             is the way back; takes effect at the daemon's next start; default: as daemon.json has it, on if it has none)
             [--runner-target-cap off|warn|on] (w8741, every OS: daemon.json runnerTargetMode (w6291, an idle FFU CI runner's cargo
              target: stale units, then the 24 GB cap); warn only logs what would go, on deletes, off is the way back; takes effect at
              the daemon's next start; default: as daemon.json has it, off if it has none)
@@ -5624,6 +5861,7 @@ export async function main(argv = process.argv.slice(2)) {
       repoUrl: opts['repo-url'] ?? DEFAULT_REPO,
       service: opts.service ?? (isWin ? win.TASK_NAME : LABEL),
       firewall: !flags.has('no-firewall'),
+      defender: !flags.has('no-defender'),
       noCleanup: flags.has('no-cleanup'),
       absoluteWorktrees: flags.has('absolute-worktrees'),
       unitySlotsDir: opts['unity-slots-dir'],
@@ -5667,6 +5905,7 @@ export async function main(argv = process.argv.slice(2)) {
     const hostRestage = flags.has('host-restage') ? hostRestageFlag('') : hostRestageFlag(opts['host-restage']);
     const longRuns = flags.has('long-runs') ? longRunsFlag('') : longRunsFlag(opts['long-runs']);
     const runnerEnvHeal = flags.has('runner-env-heal') ? runnerEnvHealFlag('') : runnerEnvHealFlag(opts['runner-env-heal']);
+    const runnerListenerHeal = flags.has('runner-listener-heal') ? runnerListenerHealFlag('') : runnerListenerHealFlag(opts['runner-listener-heal']);
     const workerSsh = flags.has('worker-ssh') ? workerSshFlag('') : workerSshFlag(opts['worker-ssh']);
     const runnerPlace = flags.has('runner-place') ? runnerPlaceFlag('') : runnerPlaceFlag(opts['runner-place']);
     const workerIntegrityLockGameData = flags.has('integrity-lock-game-data') ? integrityLockGameDataFlag('') : integrityLockGameDataFlag(opts['integrity-lock-game-data']);
@@ -5700,6 +5939,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(opts.ref ? { ref: opts.ref } : {}),
       ...(opts.source ? { source: opts.source } : {}),
       ...(flags.has('no-firewall') ? { firewall: false } : {}),
+      ...(flags.has('no-defender') ? { defender: false } : {}),
       ...(flags.has('no-ssh') ? { ssh: false } : {}),
       ...(opts['voice-whisper'] !== undefined ? { voiceWhisper: opts['voice-whisper'] } : {}),
       ...(workerFence ? { workerFence } : {}),
@@ -5718,6 +5958,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(hostRestage ? { hostRestage } : {}),
       ...(longRuns ? { longRuns } : {}),
       ...(runnerEnvHeal ? { runnerEnvHeal } : {}),
+      ...(runnerListenerHeal ? { runnerListenerHeal } : {}),
       ...(workerSsh ? { workerSsh } : {}),
       ...(runnerPlace ? { runnerPlace } : {}),
       ...(workerIntegrityLockGameData !== undefined ? { workerIntegrityLockGameData } : {}),
@@ -5755,6 +5996,7 @@ export async function main(argv = process.argv.slice(2)) {
       maxUnity: opt('max-unity'),
       ...(opts.owner ? { owner: opts.owner } : {}),
       ...(flags.has('no-firewall') ? { firewall: false } : {}),
+      ...(flags.has('no-defender') ? { defender: false } : {}),
       ...(flags.has('no-ssh') ? { ssh: false } : {}),
       ...devDriveFlags(opts, flags),
       ...(flags.has('game-ports') ? { gamePorts: true } : {}),
@@ -5794,6 +6036,7 @@ export async function main(argv = process.argv.slice(2)) {
               repoUrl: opts['repo-url'] ?? (opts.config ? '' : DEFAULT_REPO),
           service: opts.service ?? (isWin ? win.TASK_NAME : LABEL),
           firewall: !flags.has('no-firewall'),
+          defender: !flags.has('no-defender'),
           noCleanup: flags.has('no-cleanup'),
           absoluteWorktrees: flags.has('absolute-worktrees'),
           owner: opts.owner,

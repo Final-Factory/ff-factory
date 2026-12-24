@@ -53,6 +53,9 @@ export const BEAT_MS = 3000;
 export const BEAT_STALE_MS = 30_000;
 /** How often each side reads the other's file. */
 const POLL_MS = 100;
+/** w10826: daemon-side poll interval for idle hosts (not mid-turn, no recent output/commands); snaps back to POLL_MS immediately on activity. */
+const IDLE_POLL_MS = 500;
+const IDLE_AFTER_MS = 2000;
 /** w6595: how long the daemon keeps a host's out.jsonl open between polls (it opens it again after that). */
 const TAIL_KEEP_OPEN_MS = 2000;
 /** A host given no message to deliver this long after it started closes (a daemon died between start and send). */
@@ -330,6 +333,8 @@ export type HostCommand = { n: number } & (
   | { op: 'decide'; requestId: string; allow: boolean; message?: string }
   | { op: 'rpc_result'; id: string; ok: boolean; text: string }
   | { op: 'editor'; up: boolean }
+  /** w9269: a machine-level notice for the worker's next tool result (ci first lowered or bench quiet suspended its processes). */
+  | { op: 'note'; text: string }
   | { op: 'clear_marks' }
   /** A daemon took the host back: the host says its state again and asks its unanswered tool calls again. */
   | { op: 'attach' }
@@ -394,9 +399,9 @@ const readJson = <T>(file: string): T | undefined => {
  * stale one is still the host (and not a reused pid) takes its start time (hostWatch.ts hostIdentity).
  */
 export type HostLook = 'starting' | 'alive' | 'stale' | 'gone';
-export function hostLook(dir: string, now = Date.now()): HostLook {
+export function hostLook(dir: string, now = Date.now(), cachedRec?: HostRecord): HostLook {
   const f = hostFiles(dir);
-  const rec = readJson<HostRecord>(f.host);
+  const rec = cachedRec ?? readJson<HostRecord>(f.host);
   if (!rec) return 'starting';
   if (!pidAlive(rec.pid)) return 'gone';
   try {
@@ -424,8 +429,13 @@ export interface HostDeps {
   events: EventEmitter;
   /** The tools the portal answers for this session (Daemon.handlers). */
   handlers: () => Partial<Record<CatalogTool, ToolHandler>>;
-  /** The spec for a new host, resolved as the daemon would run it (stdio MCP, temp folders, the slots env). */
-  spec: () => LaunchSpec;
+  /** The spec for a new host, resolved as the daemon would run it (stdio MCP, temp folders, the slots env). `look` (w10397): only to compare its credentials and tools; no folder is made for it. */
+  spec: (look?: boolean) => LaunchSpec;
+  /**
+   * w10397: does the slow file work of the next start (its folders, its Git, its ports) off the event loop, before `spec` is asked
+   * for it. Without it, or when it fails, `spec` does that work itself, as before.
+   */
+  prepare?: () => Promise<void>;
   /** Its sandbox's editor is up (the guard's view), undefined outside sandboxes. */
   editorUp: () => boolean | undefined;
   /** The record or liveness changed (the daemon keeps the machine awake while agents run). */
@@ -511,7 +521,10 @@ export class HostedSession implements SessionHandle {
   private n = 0;
   private sends: Extract<HostCommand, { op: 'send' }>[] = [];
   private tail?: LineTail;
-  private polls = 0;
+  private lastHostLookAt = 0;
+  private hostRec?: HostRecord;
+  private pollIntervalMs = POLL_MS;
+  private lastActivityAt = Date.now();
   private launchedAt = 0;
   /** w6784: this start is not yet told to the streak counter (it is once the host is alive, or failed). */
   private startUntold = false;
@@ -562,6 +575,11 @@ export class HostedSession implements SessionHandle {
   private checking = false;
   /** A gone host's journal is being read (endGone, w5973). */
   private goneLooking = false;
+  /** w10397: `prepare` running for the next start; its messages wait in `waiting`, and what came for its host in `early`. */
+  private preparing = false;
+  private early: (() => void)[] = [];
+  /** Whether the turn was open before the message that is being prepared for, so a failed start leaves the mark as it was. */
+  private openBefore: { at?: string } | undefined;
   /** Its host's tree being stopped and its folder removed (w799); messages sent meanwhile wait in `waiting`. */
   private stoppingNow?: Promise<void>;
   private waiting: Omit<Extract<HostCommand, { op: 'send' }>, 'n'>[] = [];
@@ -596,12 +614,12 @@ export class HostedSession implements SessionHandle {
 
   /** A host process runs or starts for it, or its tree is being stopped: the host watch leaves its folder alone. */
   get followed() {
-    return this.running || !!this.stoppingNow;
+    return this.running || this.preparing || !!this.stoppingNow;
   }
 
   /** A host process runs (or is starting) for it: what it is told reaches its agent (w3673's interrupt answer). */
   get hostRunning() {
-    return this.running;
+    return this.running || this.preparing;
   }
 
   /** Its host's tree is being stopped (w799). */
@@ -685,7 +703,10 @@ export class HostedSession implements SessionHandle {
       ...(attachments?.length ? { attachments } : {}),
     } as const;
     let other: string | undefined;
-    if (this.stoppingNow || this.waiting.length || (!this.running && this.commandsPending)) {
+    if (this.early.length) {
+      // w10397: after a stop or an interrupt that waits for the start being prepared, so it goes to the host after them.
+      this.early.push(() => this.sends.push(this.command(cmd) as Extract<HostCommand, { op: 'send' }>));
+    } else if (this.stoppingNow || this.waiting.length || (!this.running && this.commandsPending)) {
       // Its old host's tree is still being stopped (w799): the new host starts once it is gone, with this message. Or the
       // old host's last commands are still being appended (w6695): the new host's folder is made once they are.
       this.waiting.push(cmd);
@@ -697,6 +718,11 @@ export class HostedSession implements SessionHandle {
       this.waiting.push(cmd);
       this.command({ op: 'stop', onPurpose: false });
       this.deps.log(`agent host ${this.info.id}: a message for ${other}: a new host carries it once this one has closed`);
+    } else if (!this.running && this.deps.prepare && !this.detached) {
+      // w10397: starting one held the daemon's loop for up to 42.4 s; its folders are checked off the loop first.
+      this.openBefore = { ...(this.info.turnOpenSince ? { at: this.info.turnOpenSince } : {}) };
+      this.waiting.push(cmd);
+      this.startWaiting();
     } else if (!this.running) {
       // No host started (w665, w691): nothing runs, so it is not mid-turn. Marking it so reported a worker running for
       // hours that had nothing running, and the portal showed its request Working.
@@ -728,7 +754,7 @@ export class HostedSession implements SessionHandle {
    *   A host this daemon started that has not written host.json yet runs this daemon's code from this daemon's spec.
    */
   private otherThanHost(): string | undefined {
-    const spec = this.deps.spec();
+    const spec = this.deps.spec(true);
     if (this.creds !== credsOf(spec.env)) return 'other credentials than its host started with (w1745)';
     const rec = readJson<HostRecord>(this.files.host);
     if (!rec) return undefined;
@@ -739,6 +765,7 @@ export class HostedSession implements SessionHandle {
 
   async interrupt() {
     if (this.running) this.command({ op: 'interrupt' });
+    else if (this.preparing) this.early.push(() => void this.interrupt());
   }
 
   /** Compact the agent's conversation (w1469): FF Factory's automatic compaction only, and only while its host runs. */
@@ -752,10 +779,12 @@ export class HostedSession implements SessionHandle {
   async setMode(mode: PermissionMode) {
     this.info.permissionMode = mode;
     if (this.running) this.command({ op: 'mode', mode });
+    else if (this.preparing) this.early.push(() => void this.setMode(mode));
   }
 
   stop(onPurpose = true) {
     if (this.running) this.command({ op: 'stop', onPurpose });
+    else if (this.preparing) this.early.push(() => this.stop(onPurpose));
   }
 
   /**
@@ -763,6 +792,12 @@ export class HostedSession implements SessionHandle {
    * tree (claude, its shells, builds and players under it) ended at once, without the host's own close. Resolves when it is gone.
    */
   endNow(why: string): Promise<void> {
+    // w10397: a start still being prepared ends with it, message included, as the host it would have had by now.
+    if (this.preparing) {
+      this.waiting = [];
+      this.early = [];
+      this.openBefore = undefined;
+    }
     if (this.running || this.liveNow) this.ended(why);
     return this.stoppingNow ?? this.teardown(0);
   }
@@ -782,8 +817,16 @@ export class HostedSession implements SessionHandle {
     if (this.running) this.command({ op: 'editor', up });
   }
 
+  /** Deliver a machine-level notice to the worker's next tool result (w9269). */
+  note(text: string) {
+    if (this.running) this.command({ op: 'note', text });
+    else if (this.preparing) this.early.push(() => this.note(text));
+  }
+
   /** The daemon is going (a restart, an update): stop reading, leave the host running for the next daemon. */
   detach() {
+    // w10397: a start still being prepared happens now, as it did before there was a prepare, so its message is not lost.
+    if (this.preparing && !this.stoppingNow && !this.commandsPending) this.startNow();
     this.detached = true;
     clearInterval(this.timer);
     this.tail?.close();
@@ -845,6 +888,8 @@ export class HostedSession implements SessionHandle {
     this.startUntold = true;
     this.hang = undefined;
     this.staleSince = undefined;
+    this.checking = false;
+    this.goneLooking = false;
     this.pid = undefined;
     this.follow(0);
     const gen = ++this.launchGen;
@@ -896,6 +941,7 @@ export class HostedSession implements SessionHandle {
 
   /** w6695: a command for the host, appended to in.jsonl off the loop, after every one before it. */
   private command(c: DistributiveOmit<HostCommand, 'n'>): HostCommand {
+    this.noteActivity();
     const cmd = { ...c, n: ++this.n } as HostCommand;
     this.cmdQueue.push(JSON.stringify(cmd) + '\n');
     this.writeCommands();
@@ -904,6 +950,7 @@ export class HostedSession implements SessionHandle {
 
   /** The first command of a new host, appended now (start() launches the host right after; nothing is queued then). */
   private commandNow(c: DistributiveOmit<HostCommand, 'n'>): HostCommand {
+    this.noteActivity();
     const cmd = { ...c, n: ++this.n } as HostCommand;
     fs.appendFileSync(this.files.in, JSON.stringify(cmd) + '\n');
     return cmd;
@@ -939,12 +986,28 @@ export class HostedSession implements SessionHandle {
     return this.commandsWritten();
   }
 
+  private noteActivity() {
+    this.lastActivityAt = Date.now();
+    if (this.timer && this.pollIntervalMs !== POLL_MS) this.setPollInterval(POLL_MS);
+  }
+
+  private setPollInterval(ms: number) {
+    if (this.pollIntervalMs === ms && this.timer) return;
+    clearInterval(this.timer);
+    this.pollIntervalMs = ms;
+    this.timer = setInterval(() => this.poll(true), ms);
+    this.timer.unref?.();
+  }
+
   private follow(offset: number) {
     clearInterval(this.timer);
+    this.timer = undefined;
     this.tail?.close();
+    this.hostRec = undefined;
+    this.lastHostLookAt = Date.now();
+    this.lastActivityAt = Date.now();
     this.tail = new LineTail(this.files.out, (line) => this.onLine(line), offset, TAIL_KEEP_OPEN_MS);
-    this.timer = setInterval(() => this.poll(true), POLL_MS);
-    this.timer.unref?.();
+    this.setPollInterval(POLL_MS);
   }
 
   /** `timer` (w6695): the poll timer's, whose tail may open its file off the loop; adopt's reads at once. */
@@ -952,10 +1015,18 @@ export class HostedSession implements SessionHandle {
     if (!this.tail) return;
     this.tail.poll(timer);
     this.saveOffset();
+    const now = Date.now();
+    if (timer) {
+      const idle = this.running && this.liveNow && !isMidTurn(this.info) && !this.commandsPending && now - this.lastActivityAt >= IDLE_AFTER_MS;
+      const want = idle ? IDLE_POLL_MS : POLL_MS;
+      if (this.pollIntervalMs !== want) this.setPollInterval(want);
+    }
     // A host that died without closing (a crash, the machine's power): what it recorded is forwarded above. Looked at
     // every 2 s. One that has not written host.json yet is still starting, for up to START_MS.
-    if (++this.polls % 20 !== 0 || !this.running) return;
-    switch (hostLook(this.files.dir)) {
+    if (!this.running || now - this.lastHostLookAt < 2000) return;
+    this.lastHostLookAt = now;
+    if (!this.hostRec) this.hostRec = readJson<HostRecord>(this.files.host);
+    switch (hostLook(this.files.dir, now, this.hostRec)) {
       case 'alive':
         this.tellStart(true);
         if (this.staleSince !== undefined) this.deps.log(`agent host ${this.info.id}: its heartbeat is back after ${Math.round((Date.now() - this.staleSince) / 1000)} s`);
@@ -997,9 +1068,12 @@ export class HostedSession implements SessionHandle {
     const rec = readJson<HostRecord>(this.files.host);
     if (!pid || !rec) return;
     this.checking = true;
+    // w10691: this look can take many seconds on a busy machine, and its host may close and a new one start meanwhile.
+    // Its answer is about this host only: on 2026-12-23 it ended beast's new host 1.7 s after its start, message and all.
+    const gen = this.launchGen;
     void hostIdentity(this.procs, pid, rec.startedAt)
       .then((who) => {
-        if (!this.running || this.stoppingNow) return;
+        if (gen !== this.launchGen || !this.running || this.stoppingNow) return;
         if (who === 'gone' || who === 'other') {
           this.tail?.poll();
           if (who === 'gone') this.endGone();
@@ -1009,7 +1083,9 @@ export class HostedSession implements SessionHandle {
           this.ended(`its agent host gave no heartbeat for ${Math.round((Date.now() - this.staleSince!) / 60_000)} min while its process ran: stopped`);
         }
       })
-      .finally(() => (this.checking = false));
+      .finally(() => {
+        if (gen === this.launchGen) this.checking = false;
+      });
   }
 
   /**
@@ -1113,7 +1189,9 @@ export class HostedSession implements SessionHandle {
   private endGone() {
     if (this.goneLooking) return;
     this.goneLooking = true;
+    const gen = this.launchGen;
     void this.goneWhy('its agent host stopped unexpectedly').then((why) => {
+      if (gen !== this.launchGen) return; // a new host runs by now (w10691)
       this.goneLooking = false;
       if (this.running && !this.stoppingNow) this.ended(why);
     });
@@ -1174,6 +1252,7 @@ export class HostedSession implements SessionHandle {
   }
 
   private onLine(line: string) {
+    this.noteActivity();
     let m: HostMessage;
     try {
       m = JSON.parse(line) as HostMessage;
@@ -1405,17 +1484,49 @@ export class HostedSession implements SessionHandle {
   /** Messages that came while its old host was being stopped: a new host carries them, in order. */
   private startWaiting() {
     // w6695: once the old host's last commands are appended (writeCommands calls this again).
-    if (this.commandsPending) return;
+    if (this.commandsPending || this.preparing) return;
+    if (!this.deps.prepare || !this.waiting.length || this.disposed || this.running) return this.startNow();
+    this.preparing = true;
+    void this.deps
+      .prepare()
+      .catch((e: Error) => this.deps.log(`agent host ${this.info.id}: its start was not prepared off the loop (${e.message}); it is done as it starts (w10397)`))
+      .then(() => {
+        if (!this.preparing) return; // started by detach()
+        // Its old host is being stopped again, or its last commands are being written: both start it when they are done.
+        if (this.detached || this.stoppingNow || this.commandsPending) this.preparing = false;
+        else this.startNow();
+      });
+  }
+
+  /** The start itself, with every waiting message, and what was asked of its host while the start was prepared. */
+  private startNow() {
+    this.preparing = false;
     const [first, ...rest] = this.waiting;
+    const early = this.early;
+    const before = this.openBefore;
     this.waiting = [];
+    this.early = [];
+    this.openBefore = undefined;
     if (!first || this.disposed || this.running) return;
+    const open = this.info.turnOpenSince;
+    // As before w10397: the turn counts as open once its host has started, so a failed start leaves the mark as it was.
+    const mark = () => {
+      if (before?.at) this.info.turnOpenSince = before.at;
+      else if (before) delete this.info.turnOpenSince;
+    };
+    mark();
     try {
-      if (this.start(first)) for (const c of rest) this.sends.push(this.command(c) as Extract<HostCommand, { op: 'send' }>);
+      if (!this.start(first)) return;
+      if (open) this.info.turnOpenSince = open;
+      for (const c of rest) this.sends.push(this.command(c) as Extract<HostCommand, { op: 'send' }>);
+      for (const f of early) f();
     } catch (e) {
       this.running = false;
       this.liveNow = false;
-      Object.assign(this.info, { status: 'error', statusDetail: `could not deliver a message: ${(e as Error).message}` });
-      this.deps.out({ type: 'failed', sessionId: this.info.id, error: `could not deliver a message: ${(e as Error).message}` });
+      // A new start's refusal reaches the portal in its own words, as when send() threw it.
+      const error = before ? (e as Error).message : `could not deliver a message: ${(e as Error).message}`;
+      Object.assign(this.info, { status: 'error', statusDetail: error });
+      this.deps.out({ type: 'failed', sessionId: this.info.id, error });
       this.deps.changed();
     }
   }
@@ -1581,9 +1692,11 @@ export async function runHost(dir: string, start: HostStart): Promise<void> {
   const state = () => {
     if (!s) return;
     const m: HostMessage = { op: 'state', info: s.info, live: s.live, lastFrom: s.lastFrom, turnFrom: s.turnFrom };
-    out(m);
+    // w10826: redact & serialize once for both out.jsonl and state.json.
+    const json = JSON.stringify(redactValue(m));
+    fs.appendFileSync(f.out, json + '\n');
     try {
-      fs.writeFileSync(`${f.state}.tmp`, JSON.stringify(redactValue(m)));
+      fs.writeFileSync(`${f.state}.tmp`, json);
       fs.renameSync(`${f.state}.tmp`, f.state);
     } catch {
       // state.json is only the adopting daemon's start; out.jsonl has every record
@@ -1634,6 +1747,7 @@ export async function runHost(dir: string, start: HostStart): Promise<void> {
       out({ op: 'closed', consumed });
       clearInterval(beatTimer);
       clearInterval(pollTimer);
+      tail.close();
       // The caps log their peaks as they stop (a few seconds at most); then the host goes.
       void Promise.race([stopCaps?.().catch(() => undefined), new Promise((r) => setTimeout(r, 3000))]).finally(() => setTimeout(() => process.exit(0), 200));
     }, CLOSE_GRACE_MS);
@@ -1714,6 +1828,9 @@ export async function runHost(dir: string, start: HostStart): Promise<void> {
       case 'editor':
         editorUp = c.up;
         return;
+      case 'note':
+        pushCapNote(c.text);
+        return;
       case 'clear_marks':
         session.clearRestartMarks();
         return;
@@ -1724,14 +1841,20 @@ export async function runHost(dir: string, start: HostStart): Promise<void> {
         return;
     }
   };
-  const tail = new LineTail(f.in, (line) => {
-    try {
-      apply(JSON.parse(line) as HostCommand);
-    } catch (e) {
-      console.log(new Date().toISOString(), `bad command: ${(e as Error).message}`);
-    }
-  });
-  const pollTimer = setInterval(() => tail.poll(), POLL_MS);
+  // w10826: keep in.jsonl handle open across polls (off-loop reopen) just like the daemon side, avoiding 10 Hz openSync/close per host.
+  const tail = new LineTail(
+    f.in,
+    (line) => {
+      try {
+        apply(JSON.parse(line) as HostCommand);
+      } catch (e) {
+        console.log(new Date().toISOString(), `bad command: ${(e as Error).message}`);
+      }
+    },
+    0,
+    TAIL_KEEP_OPEN_MS,
+  );
+  const pollTimer = setInterval(() => tail.poll(true), POLL_MS);
   tail.poll();
   // Started and never given a message (its daemon died in between): nothing to keep running.
   setTimeout(() => {

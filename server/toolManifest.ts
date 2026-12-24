@@ -52,6 +52,7 @@ export const TOOL_MANIFEST = {
   delete_memory: { group: 'core', kinds: [D, P] },
   restore_memory: { group: 'core', kinds: [D, P] },
   ask_person: { group: 'core', kinds: [P], always: [P] },
+  other_chat_asks: { group: 'core', kinds: [P] },
   close_question: { group: 'core', kinds: [P] },
   message_person: { group: 'core', kinds: [P], always: [P] },
   // ledger
@@ -91,6 +92,7 @@ export const TOOL_MANIFEST = {
   list_sandboxes: { group: 'sandboxes', kinds: [D, P, R, O], always: [D, O] },
   create_sandbox: { group: 'sandboxes', kinds: [D, R] },
   delete_sandbox: { group: 'sandboxes', kinds: [D, R] },
+  rename_sandbox: { group: 'sandboxes', kinds: [D, R] },
   list_branches: { group: 'sandboxes', kinds: [D, P, R] },
   switch_branch: { group: 'sandboxes', kinds: [D, R, W], always: [D] },
   unity: { group: 'sandboxes', kinds: [D, R, W], always: [D] },
@@ -105,6 +107,7 @@ export const TOOL_MANIFEST = {
   set_machine_label: { group: 'machines', kinds: [D, R] },
   hold_machine: { group: 'machines', kinds: [D] },
   machine_settings: { group: 'machines', kinds: [D, P] },
+  ci_runners: { group: 'machines', kinds: [D, P] },
   machine_daemon: { group: 'machines', kinds: [D, R] },
   convert_machine: { group: 'machines', kinds: [D, R] },
   relocate_machines: { group: 'machines', kinds: [D, R] },
@@ -165,6 +168,7 @@ export const TOOL_MANIFEST = {
   portal_action: { group: 'admin', kinds: [P] },
   ask_project: { group: 'admin', kinds: [P] },
   route_to_project: { group: 'admin', kinds: [P] },
+  message_master: { group: 'admin', kinds: [P] },
   request_app_update: { group: 'admin', kinds: [D, R] },
   republish_public: { group: 'admin', kinds: [D, R] },
   // standing

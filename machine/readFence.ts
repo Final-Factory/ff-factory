@@ -17,7 +17,6 @@ import { fenceRootReadBack } from '../server/daemonReads.ts';
  *   leaves runs without read rules until the next probe passes, so a wrong rule degrades to warn, never to a lockout.
  */
 export type ReadFenceMode = 'off' | 'warn' | 'on';
-export const READ_FENCE_MODES: readonly ReadFenceMode[] = ['off', 'warn', 'on'];
 export const readFenceModeFile = (appDir: string) => path.join(appDir, 'read-fence');
 
 export function readFenceMode(appDir: string): ReadFenceMode {

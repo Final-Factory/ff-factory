@@ -1,6 +1,7 @@
 // The sidebar's "External" strip: the two things outside this portal that FF Factory reads, on one quiet line
 // above the meters. Max (the Discord bot: token ok or not, when it last posted) and FFBox (on or off, free slots).
 // Each opens its page; FFBox's opens even while it is off, to say what it needs.
+import { memo } from 'react';
 import type { AppState, Provider } from '../../../shared/types';
 import { fmtRelative, maxGlance, navigate, providerGlance, useNow, type Glance, type Route } from '../util';
 import { Dot } from './ui';
@@ -18,7 +19,7 @@ export function ffboxShort(p: Provider, now: number): { tone: Glance['tone']; te
   return { tone: g.tone, text: free !== undefined ? `${free} free` : 'on' };
 }
 
-export function ExternalStrip({ app, route, onNavigate }: { app: AppState; route: Route; onNavigate: () => void }) {
+export const ExternalStrip = memo(function ExternalStrip({ app, route, onNavigate }: { app: AppState; route: Route; onNavigate: () => void }) {
   const now = useNow(15_000);
   const m = app.max;
   const f = app.ffbox ?? app.providers?.find((p) => p.id === 'ffbox');
@@ -60,4 +61,11 @@ export function ExternalStrip({ app, route, onNavigate }: { app: AppState; route
       )}
     </div>
   );
-}
+}, (prev, next) =>
+  prev.app.max === next.app.max &&
+  prev.app.ffbox === next.app.ffbox &&
+  prev.app.providers === next.app.providers &&
+  prev.app.config?.project?.community === next.app.config?.project?.community &&
+  prev.route === next.route &&
+  prev.onNavigate === next.onNavigate,
+);

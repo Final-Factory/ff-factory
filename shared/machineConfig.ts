@@ -99,10 +99,13 @@ export const DERIVED_DAEMON_KEYS: readonly string[] = [
   'sandboxes',
   // Tests only (updateOrigin, w5516's update e2e).
   'updateOrigin',
-  // A child daemon's (w8913 S3 / w8946): its project, its parent's admission channel and its own RPC key file, written by
-  // the parent's childConfig, never by the installer; a machine's own daemon.json holds none of them.
+  // A child daemon's (w8913 S3 / w8946 / w10802): its project, its parent's admission channel, its parent's root/appDir
+  // for pinned tools, and its own RPC key file, written by the parent's childConfig, never by the installer; a machine's
+  // own daemon.json holds none of them.
   'project',
   'parentAdmission',
+  'parentRoot',
+  'parentAppDir',
   'rpcKeyFile',
   'sharedRoot',
 ];
@@ -193,6 +196,8 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   pause: 'state',
   drain: 'state',
   workSettings: 'state',
+  ciRunnerCounts: 'state',
+  ciRunners: 'state',
   daemonExtras: 'daemon',
   guard: 'state',
   fence: 'state',

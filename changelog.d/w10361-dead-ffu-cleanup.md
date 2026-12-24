@@ -1,0 +1,1 @@
+- Clean-up: judge `target.gone-*` folders by processes using that folder itself instead of the live FFU slot, add warn-first rules for old FFU runner `_work/_temp/*` entries (`runnerTempMode`) and replaced tool copies (`oldToolsMode`), and clear Windows dangling junctions in `removeTree` with clearer EPERM diagnostics in `ff-leftovers remove` (w10361).

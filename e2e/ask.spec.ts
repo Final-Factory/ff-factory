@@ -246,9 +246,9 @@ test('w2664: a 4-option design pick with 2 stills each shows all 10 stills and a
   const src = path.join(review, 'w000-options', '1-option-A-left-of-item-rows-1920.png');
   const names = ['q-desk', 'q-dock', ...['strip', 'card', 'tiles', 'banner'].flatMap((n) => [`${n}-desk`, `${n}-dock`])];
   for (const n of names) fs.copyFileSync(src, path.join(dir, `${n}.png`));
-  const p = (n: string) => `![${n}](<${dir.split(path.sep).join('/')}/${n}.png>)`;
+  const p = (n: string) => `![Station info ${n} layout preview](<${dir.split(path.sep).join('/')}/${n}.png>)`;
   const tag = uniq('w2664');
-  const opt = (l: string, n: string) => ({ label: `${l} ${tag}`, description: `What ${l} does. ${p(`${n}-desk`)} ${p(`${n}-dock`)}` });
+  const opt = (l: string, n: string) => ({ label: `${l} ${tag}`, description: `What ${l} does; no performance change. ${p(`${n}-desk`)} ${p(`${n}-dock`)}` });
   const me = await appState(page.request);
   await useTool(page.request, me.orchestratorId, 'ask_person', {
     question: `Which Station Info design should I build? ${tag} ${p('q-desk')} ${p('q-dock')}`,

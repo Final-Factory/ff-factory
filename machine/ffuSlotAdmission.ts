@@ -10,7 +10,8 @@
  * (pendingGB), less the machine's warning line. When it does not fit, under mode "on" the daemon's ffu first clean-up step
  * (the released slots' targets, w6044/w8603) is asked first, and if it still does not fit the take answers as "no free slot"
  * does (exit 4, with the GB numbers), so `ffu-slot take --wait` queues it. A warm slot on the worker's own branch is never
- * refused, and a slot the worker already holds is never checked. Mode "warn" (the default) refuses nothing: it writes one
+ * refused, and a slot the worker already holds is never checked. Mode "on" is the default (w10363, lothsahn: "make it wait on every computer").
+ * Mode "warn" refuses nothing: it writes one
  * line per hand-over in `ffu-sandboxes/take-sweep.log` ("would wait: needs N GB, M GB free"), and says the would-wait ones to
  * the taker. daemon.json `ffuTakeAdmissionMode`, `ops_worker machine_update ffu_take_admission`; docs/ffu-sandboxes.md.
  *
@@ -19,6 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeFresh } from '../server/fsLink.ts';
+import { FFU_COLD_BUILD_GB } from '../shared/capacity.ts';
 import { DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
 
 /**
@@ -26,7 +28,16 @@ import { DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
  * w8623: 11-14 GB into a fresh target; 28-32 GB into m3's three slot targets in 22-40 min): the top of that range. A GUESS on
  * every other machine (Windows and Linux targets differ in debug info and binary sizes); the warn lines are there to check it.
  */
-export const FFU_COLD_BUILD_GB = 14;
+export { FFU_COLD_BUILD_GB } from '../shared/capacity.ts';
+/**
+ * w10356: what a hand-over to another branch writes at least, in GB, however full the target is: cargo keeps the last branch's
+ * units beside the new ones. MEASURED ON M5 on 2026-12-23, target sizes at the take and one to four hours later: slot1 9.7 to
+ * 19.3 GB, slot4 11.2 to 20.7, slot2 9.6 to 17.3 (7.7 to 9.6 GB each). Until then a target of 14 GB or more needed nothing, and
+ * a take at 19.5 GB free was logged "warm, nothing to check". A guess on every other machine, but no lower on Linux: a whole test
+ * build in a slot there is 9.3 GB once ffu #3166 drops split-debuginfo (w10522; w6298's figure of 2026-11-27, not measured again). With the 15 GB warning line and
+ * the cold build above, a machine at the 30 GB placement floor with no other build writing still admits any take.
+ */
+export const FFU_HANDOVER_GB = 10;
 /**
  * What a target grows to over a long session, in GB: 20-24 measured on m3 the same day, a guess elsewhere. Not used to refuse
  * (the clean-up's 16 GB cap and its stale-unit sweeps answer that growth); each line says it, so the switch can be judged.
@@ -60,8 +71,8 @@ export const admissionModeText = (v: unknown): AdmissionMode => {
   const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
   return s === 'on' || s === 'off' ? s : 'warn';
 };
-/** daemon.json `ffuTakeAdmissionMode`: on, warn or off; anything else (unset included) is warn. */
-export const admissionModeOf = (cfg: { ffuTakeAdmissionMode?: unknown }): AdmissionMode => admissionModeText(cfg.ffuTakeAdmissionMode);
+/** daemon.json `ffuTakeAdmissionMode`: on, warn or off; unset is on (w10363), and a value it does not know is warn, which refuses nothing. */
+export const admissionModeOf = (cfg: { ffuTakeAdmissionMode?: unknown }): AdmissionMode => cfg.ffuTakeAdmissionMode === undefined ? 'on' : admissionModeText(cfg.ffuTakeAdmissionMode);
 /**
  * The file the daemon writes at start with the mode daemon.json gives. An agent's environment is fixed when its host starts
  * and hosts outlive a daemon restart, so every take reads this first (as ffu-take-sweep.json, w8544): a flip back to warn or
@@ -94,14 +105,14 @@ export interface TargetSize {
 }
 
 /**
- * The size of a cargo target, by a walk that stops at `budgetMs` or once it has counted `stopGB` (past a cold build's size
- * there is nothing more to learn). Links and junctions are never followed. A folder that is not there is 0 GB, whole.
+ * The size of a cargo target, by a walk that stops at `budgetMs` or once it has counted `stopGB` (past a long
+ * session's size there is nothing more to learn). Links and junctions are never followed. A folder that is not there is 0 GB, whole.
  * Never throws: what cannot be read counts for nothing.
  */
 export function targetSizeGB(dir: string, o: { budgetMs?: number; stopGB?: number; now?: () => number } = {}): TargetSize {
   const now = o.now ?? Date.now;
   const until = now() + (o.budgetMs ?? ADMISSION_WALK_MS);
-  const stop = (o.stopGB ?? FFU_COLD_BUILD_GB) * 1024 ** 3;
+  const stop = (o.stopGB ?? FFU_LONG_SESSION_GB) * 1024 ** 3;
   let bytes = 0;
   let n = 0;
   // cargo hard-links its outputs (deps/ and the profile folder): each file is counted once, by its device and inode.
@@ -141,16 +152,21 @@ export function targetSizeGB(dir: string, o: { budgetMs?: number; stopGB?: numbe
 
 /**
  * What handing a slot over is likely to write, in GB: nothing for a warm target on the taker's own branch (never refused),
- * else what a cold build's target still lacks (a warm target of another branch rebuilds what differs, at most that).
+ * else what a cold build's target still lacks, and on another branch never under FFU_HANDOVER_GB (w10356).
  */
 export function admissionNeedGB(o: { targetGB: number; ownBranch: boolean }): number {
   if (o.ownBranch && o.targetGB >= FFU_WARM_TARGET_MIN_GB) return 0;
-  return Math.max(0, FFU_COLD_BUILD_GB - o.targetGB);
+  return Math.max(o.ownBranch ? 0 : FFU_HANDOVER_GB, FFU_COLD_BUILD_GB - o.targetGB);
 }
 
-/** What another holder's cold build still has to write: only within FFU_COLD_PENDING_MS of its take, and only while it runs. */
-export function pendingGB(o: { targetGB: number; takenMsAgo: number; live: boolean; needGB?: number }): number {
+/**
+ * What another holder's build still has to write: only within FFU_COLD_PENDING_MS of its take, and only while it runs. With the
+ * need its take was judged to have and the size its target had then (`fromGB`, both sizes whole walks), the need less what the
+ * target grew since (w10356); else what a cold build's target still lacks, at most the need.
+ */
+export function pendingGB(o: { targetGB: number; takenMsAgo: number; live: boolean; needGB?: number; fromGB?: number }): number {
   if (!o.live || !(o.takenMsAgo >= 0) || o.takenMsAgo > FFU_COLD_PENDING_MS) return 0;
+  if (o.needGB !== undefined && o.fromGB !== undefined) return Math.max(0, Math.min(o.needGB, o.needGB - (o.targetGB - o.fromGB)));
   // A take judged to need less (a warm slot of its own branch: 0) writes no more than that.
   return Math.max(0, Math.min(FFU_COLD_BUILD_GB - o.targetGB, o.needGB ?? Infinity));
 }
@@ -192,8 +208,8 @@ export function judgeAdmission(i: AdmissionInput): AdmissionVerdict {
   const roomGB = i.freeGB - pending - warnGB;
   const fits = needGB <= 0 || needGB <= roomGB + 1e-9; // w8948: a tie exact in GB but not in floats fits
   const target = i.fresh ? 'a new slot, no target' : `target ${i.target.whole ? '' : 'at least '}${i.target.gb.toFixed(1)} GB${i.ownBranch ? ', its own branch' : ''}`;
-  const others = i.others.length ? `${n1(pending)} GB the other holders' cold builds still have to write (${i.others.map((o) => `${o.slot} ${n1(o.gb)}`).join(', ')})` : 'no other cold build writing';
-  const text = `needs ${tenth(needGB, !fits)} GB, ${tenth(i.freeGB, fits)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n1(warnGB)} GB; ${tenth(roomGB, fits)} GB left for it; a cold build is ${FFU_COLD_BUILD_GB} GB and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3, a guess elsewhere)`;
+  const others = i.others.length ? `${n1(pending)} GB the other holders' builds still have to write (${i.others.map((o) => `${o.slot} ${n1(o.gb)}`).join(', ')})` : 'no other build writing';
+  const text = `needs ${tenth(needGB, !fits)} GB, ${tenth(i.freeGB, fits)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n1(warnGB)} GB; ${tenth(roomGB, fits)} GB left for it; a cold build is ${FFU_COLD_BUILD_GB} GB, a hand-over to another branch ${FFU_HANDOVER_GB} GB or more and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3 and, for the other branch, m5; a guess elsewhere)`;
   return { fits, needGB, roomGB, pendingGB: pending, warnGB, text };
 }
 

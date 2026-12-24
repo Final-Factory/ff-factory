@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { removeTree, run } from '../server/proc.ts';
+import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
+import { RETIRED_HELD } from '../server/lightCap.ts';
+import { ATTACHMENT_ID, INBOX_DIR } from '../shared/attachments.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
 
 /**
@@ -99,43 +102,313 @@ export function reposIn(dir: string, depth = 3): string[] {
 }
 
 export type GitRun = (cwd: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
-const realGit: GitRun = (cwd, args) => run('git', ['-C', cwd, ...args], { timeoutMs: 60_000 });
+const realGit: GitRun = (cwd, args) => run('git', ['-C', cwd, ...args], { timeoutMs: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
+
+const lines = (text: string): string[] => text.split('\n').map((l) => l.trimEnd()).filter((l) => l.trim());
+
+/** A remote on another computer: a clone whose remote is a path on this one may be the only copy of what it pushed there. */
+export const isNetworkRemote = (url: string): boolean =>
+  (/^(https?|ssh|git):\/\//i.test(url) || /^[^\s/\\:]{2,}@?[^\s/\\:]*:(?![\\/]{2})/.test(url)) && !/^([a-z]+:\/\/)?([^/]*@)?(localhost|127\.[\d.]+|\[::1\]|0\.0\.0\.0)([:/]|$)/i.test(url);
+
+/** A remote's address with no user or token in it: it is sent to the portal and shown to a worker. */
+export const bareRemote = (url: string): string => url.replace(/^([a-z]+:\/\/).*@/i, '$1').replace(/[?#].*$/, '');
+
+/** Refs that are a remote's copy, or that another check reads (the stash). A name with no / at its end is that one ref. Every other ref counts as work: a backup, a note, a tag. */
+const NOT_OWN = ['refs/remotes/', 'refs/prefetch/', 'refs/stash'];
+/** A clone brings tags whose commits are on no branch, so only the check that asks the remotes for every ref reads them. */
+const NOT_PUSHED = [...NOT_OWN, 'refs/tags/'];
+
+/** What `repo`'s own refs point at, those under `skip` left out, or undefined when they could not be read. */
+async function ownRefs(repo: string, git: GitRun, skip = NOT_OWN): Promise<string[] | undefined> {
+  const r = await git(repo, ['for-each-ref', '--format=%(objectname) %(refname)']);
+  if (r.code !== 0) return undefined;
+  return lines(r.stdout).map((l) => l.split(' ')).filter(([, ref]) => !skip.some((p) => (p.endsWith('/') ? ref?.startsWith(p) : ref === p))).map(([sha]) => sha!);
+}
+
+/**
+ * How many of `repo`'s commits its remotes lack (-1: could not be read), on any ref of its own but a tag, or a detached HEAD. When its
+ * remote-tracking refs say some are missing, the remotes are asked before that is believed (w10659: five folders of
+ * lothdesktop were kept on 2026-12-23 for commits "on no remote branch"): a tip the remote lists itself is there with all its
+ * commits, and GitHub keeps listing a pull request's (`refs/pull/N/head`) after the merge deleted its branch. Only an exact
+ * tip counts, and only on a network remote; a remote that does not answer leaves the commits counted as missing.
+ */
+async function unpushedCommits(repo: string, git: GitRun): Promise<number> {
+  const head = await git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+  // Exit 1 is a HEAD with no commit yet; any other failure (a timeout) says nothing.
+  if (head.code !== 0 && head.code !== 1) return -1;
+  const own = await ownRefs(repo, git, NOT_PUSHED);
+  if (!own) return -1;
+  const mine = [...NOT_PUSHED.map((p) => `--exclude=${p}${p.endsWith('/') ? '*' : ''}`), '--all', ...(head.code === 0 ? ['HEAD'] : [])];
+  const count = async (onRemote: string[]) => {
+    const r = await git(repo, ['log', ...mine, '--not', '--remotes', ...onRemote, '--oneline']);
+    return r.code === 0 ? lines(r.stdout).length : -1;
+  };
+  const first = await count([]);
+  if (first <= 0) return first;
+  const remotes = await git(repo, ['remote']);
+  if (remotes.code !== 0) return first;
+  const listed = new Set<string>();
+  for (const name of lines(remotes.stdout)) {
+    const url = await git(repo, ['remote', 'get-url', name]);
+    if (url.code !== 0 || !isNetworkRemote(url.stdout.trim())) continue;
+    const refs = await git(repo, ['ls-remote', name]);
+    if (refs.code === 0) for (const l of lines(refs.stdout)) listed.add(l.split(/\s/)[0]!);
+  }
+  return count([...new Set([...own, head.stdout.trim()])].filter((sha) => /^[0-9a-f]{40,64}$/.test(sha) && listed.has(sha)));
+}
 
 /**
  * What in `dir` its remotes lack, one line per repository, or [] when nothing: uncommitted or untracked files, commits no
  * remote branch has, a stash. A repository git cannot read counts as holding work (a delete then refuses).
  */
 export async function unsavedWork(dir: string, git: GitRun = realGit): Promise<string[]> {
-  const lines: string[] = [];
+  const found: string[] = [];
   const scan = scanRepos(dir);
-  for (const d of scan.unsure) lines.push(`${path.relative(dir, d) || '.'}: could not be searched to the end for clones (too deep or unreadable)`);
+  for (const d of scan.unsure) found.push(`${path.relative(dir, d) || '.'}: could not be searched to the end for clones (too deep or unreadable)`);
   for (const repo of scan.repos) {
     const rel = path.relative(dir, repo) || '.';
     const status = await git(repo, ['status', '--porcelain', '--untracked-files=normal']);
     if (status.code !== 0) {
-      lines.push(`${rel}: git could not read it (${(status.stderr || status.stdout).trim().split('\n')[0] || `exit ${status.code}`})`);
+      found.push(`${rel}: git could not read it (${(status.stderr || status.stdout).trim().split('\n')[0] || `exit ${status.code}`})`);
       continue;
     }
     const why: string[] = [];
-    const changed = status.stdout.split('\n').filter((l) => l.trim()).length;
+    const changed = lines(status.stdout).length;
     if (changed) why.push(`${changed} uncommitted or untracked file(s)`);
-    const ahead = await git(repo, ['log', '--branches', '--not', '--remotes', '--oneline']);
-    const n = ahead.code === 0 ? ahead.stdout.split('\n').filter((l) => l.trim()).length : -1;
+    const n = await unpushedCommits(repo, git);
     if (n < 0) why.push('its unpushed commits could not be read');
     else if (n) why.push(`${n} commit(s) on no remote branch`);
     const stash = await git(repo, ['stash', 'list']);
-    if (stash.code === 0 && stash.stdout.trim()) why.push(`${stash.stdout.trim().split('\n').length} stash entr(ies)`);
-    if (why.length) lines.push(`${rel}: ${why.join(', ')}`);
+    if (stash.code !== 0) why.push('its stashes could not be read');
+    else if (stash.stdout.trim()) why.push(`${stash.stdout.trim().split('\n').length} stash entr(ies)`);
+    if (why.length) found.push(`${rel}: ${why.join(', ')}`);
   }
-  return lines;
+  return found;
+}
+
+/** Names an install or the system makes again wherever they are: a retired folder may lose them. */
+const REBUILT = new Set(['node_modules', '.cargo', '.rustup', '.venv', 'venv', '__pycache__', '.pytest_cache', '.DS_Store', 'Thumbs.db', 'desktop.ini']);
+/** Build caches where git ignores them. What a worker saved goes at their top (target/bench.csv): a data file there keeps the folder. */
+const CACHES = new Set(['target', 'Library', '.cache', '.vite', '.turbo', 'test-results', 'playwright-report']);
+/** Build output where git ignores the whole folder; a note, a secret or a data file in one still keeps it. */
+const OUTPUT = new Set(['dist', 'build', 'Temp']);
+/** Output whose own files are data files, so only a note or a secret in one keeps it. */
+const DATA_OUTPUT = new Set(['obj', 'coverage']);
+/** What cargo and other tools put in a cache of theirs (https://bford.info/cachedir/), so a cache outside a repository is known. */
+const CACHE_TAG = 'CACHEDIR.TAG';
+/** Cargo's own clones of dependencies, never a worker's. */
+const TOOL_HOMES = new Set(['.cargo', '.rustup']);
+const handMade = (name: string): boolean => /^\.env|\.(md|patch|diff|pem|key)$/i.test(name);
+const dataFile = (name: string): boolean => handMade(name) || (!name.startsWith('.') && /\.(json|jsonl|csv|tsv|txt|log|zip|gz|7z|db|sqlite|sav|save|sh|ps1|py)$/i.test(name));
+/** What `prepareInbox` writes: an attachment's copy (fetched again by its id) and the folder's .gitignore. */
+const inboxCopy = (name: string): boolean => name === '.gitignore' || (name[16] === '-' && ATTACHMENT_ID.test(name.slice(0, 16)));
+
+interface Found {
+  /** Files in no repository. */
+  loose: string[];
+  /** Repositories `scanRepos` does not list: submodules, clones inside a clone or deep in build output. */
+  hidden: string[];
+}
+
+/**
+ * Walks all of `dir`, repositories and build output too, for what no check of its `repos` would see. Asynchronous, so a cargo
+ * target of 100,000 files does not hold the daemon's loop. Each list stops at `max`.
+ */
+export async function looseFiles(dir: string, repos: string[], max = 5): Promise<Found> {
+  const known = new Set(repos);
+  const f: Found = { loose: [], hidden: [] };
+  const add = (list: string[], p: string, note = '') => void (list.length < max && list.push(`${path.relative(dir, p) || '.'}${note}`));
+  const walk = async (d: string, covered: boolean): Promise<void> => {
+    let names: fs.Dirent[];
+    try {
+      names = await fs.promises.readdir(d, { withFileTypes: true });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') add(f.loose, d, ' (unreadable)');
+      return;
+    }
+    const has = (n: string) => names.some((x) => x.name === n);
+    const isRepo = has('.git') || (has('HEAD') && has('objects') && has('refs'));
+    if (isRepo && !known.has(d)) add(f.hidden, d);
+    for (const n of names) {
+      if (f.loose.length >= max || f.hidden.length >= max) return;
+      const p = path.join(d, n.name);
+      if (n.name === '.git' || TOOL_HOMES.has(n.name)) continue;
+      const known = covered || isRepo || has(CACHE_TAG) || REBUILT.has(n.name) || (d === path.join(dir, INBOX_DIR) && inboxCopy(n.name));
+      if (n.isDirectory()) await walk(p, known);
+      else if (!known) add(f.loose, p);
+    }
+  };
+  await walk(dir, false);
+  return f;
+}
+
+/** The ignored files `git status --ignored -z` lists that nothing builds again. */
+async function ignoredKept(repo: string, status: string): Promise<string[]> {
+  const kept: string[] = [];
+  for (const f of status.split('\0').filter((l) => l.startsWith('!! ')).map((l) => l.slice(3))) {
+    const parts = f.split('/').filter(Boolean);
+    if (parts.some((n) => REBUILT.has(n)) || /\.(tsbuildinfo|pyc)$/.test(f)) continue;
+    const cache = parts.findIndex((n) => CACHES.has(n));
+    if (cache >= 0) {
+      if (!f.endsWith('/')) {
+        if (cache === parts.length - 2 && dataFile(parts.at(-1)!)) kept.push(f);
+      } else if (cache === parts.length - 1) {
+        const top = await fs.promises.readdir(path.join(repo, f), { withFileTypes: true }).catch(() => undefined);
+        if (!top) kept.push(`${f} (unreadable)`);
+        else kept.push(...top.filter((n) => !n.isDirectory() && dataFile(n.name)).map((n) => `${f}${n.name}`));
+      }
+      continue;
+    }
+    const output = parts.some((n) => OUTPUT.has(n));
+    if (!f.endsWith('/') || !(output || parts.some((n) => DATA_OUTPUT.has(n)))) {
+      kept.push(f);
+      continue;
+    }
+    const made = output ? dataFile : handMade;
+    const inside = await fs.promises.readdir(path.join(repo, f), { recursive: true }).catch(() => undefined);
+    if (!inside) kept.push(`${f} (unreadable)`);
+    else kept.push(...inside.filter((n) => made(path.basename(n)) && !n.split(/[\\/]/).some((x) => REBUILT.has(x))).map((n) => `${f}${n}`));
+  }
+  return kept;
+}
+
+/** What git leaves in its folder while a rebase, merge, cherry-pick, revert or bisect is half-way: status can read clean beside them. */
+const UNFINISHED = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'sequencer'];
+
+/** Commits given to one git call: Windows takes 32,767 characters of command line. */
+const SHAS_AT_ONCE = 300;
+
+/**
+ * Why `repo`'s commits are not all on its network remotes as those are NOW, or undefined when they are. A remote-tracking ref
+ * is not believed by itself (a branch deleted unmerged leaves one behind): a commit counts as pushed when a tip that a remote
+ * lists now holds it, or the remote's default branch as last fetched. Every ref of its own counts as work, as branches do.
+ */
+async function notOnRemotesNow(repo: string, git: GitRun): Promise<string | undefined> {
+  const unread = 'its commits could not be compared with its remotes';
+  const head = await git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+  const remotes = await git(repo, ['remote']);
+  const local = await ownRefs(repo, git);
+  const tracked = await git(repo, ['for-each-ref', '--format=%(objectname)', 'refs/remotes']);
+  if ((head.code !== 0 && head.code !== 1) || remotes.code !== 0 || !local || tracked.code !== 0) return unread;
+  const listed = new Set<string>();
+  const pushed = new Set<string>();
+  for (const name of lines(remotes.stdout)) {
+    const url = await git(repo, ['remote', 'get-url', name]);
+    if (url.code !== 0 || !isNetworkRemote(url.stdout.trim())) continue;
+    const refs = await git(repo, ['ls-remote', '--symref', name]);
+    if (refs.code !== 0) return `its remote ${name} did not answer`;
+    for (const l of lines(refs.stdout)) {
+      const main = /^ref: refs\/heads\/(\S+)\s+HEAD$/.exec(l)?.[1];
+      if (!main) {
+        listed.add(l.split(/\s/)[0]!);
+        continue;
+      }
+      const at = await git(repo, ['rev-parse', '--verify', '--quiet', `refs/remotes/${name}/${main}`]);
+      if (at.code === 0) pushed.add(at.stdout.trim());
+    }
+  }
+  const mine = [...new Set([...local, ...(head.code === 0 ? [head.stdout.trim()] : [])])].filter((sha) => !listed.has(sha));
+  if (!mine.length) return undefined;
+  if (mine.length > SHAS_AT_ONCE) return `${mine.length} branches, tags and other refs its remotes do not list`;
+  for (const sha of [...local, ...lines(tracked.stdout)]) if (listed.has(sha) && pushed.size < SHAS_AT_ONCE) pushed.add(sha);
+  const r = await git(repo, ['rev-list', '--count', ...mine, ...(pushed.size ? ['--not', ...pushed] : [])]);
+  if (r.code !== 0 || !/^\d+$/.test(r.stdout.trim())) return unread;
+  const n = Number(r.stdout.trim());
+  return n ? `${n} commit(s) its remotes do not have now` : undefined;
+}
+
+/**
+ * What a folder whose worker still has open work would lose beyond `unsavedWork` if it went (w10659): files outside every
+ * repository, a repository inside another or inside build output, ignored files no build makes again, edits in files git was
+ * told not to look at, an unfinished rebase or merge (its autostash is in no list), a linked worktree elsewhere, commits its
+ * remotes do not have now, and a repository with no network remote to clone again from. [] when nothing.
+ */
+export async function onlyHere(dir: string, git: GitRun = realGit): Promise<string[]> {
+  const { repos } = scanRepos(dir);
+  const found: string[] = [];
+  const { loose, hidden } = await looseFiles(dir, repos);
+  if (loose.length) found.push(`file(s) outside any repository: ${loose.join(', ')}`);
+  if (hidden.length) found.push(`repositories inside others or in build output: ${hidden.join(', ')}`);
+  for (const repo of repos) {
+    const say = (why: string) => found.push(`${path.relative(dir, repo) || '.'}: ${why}`);
+    const ignored = await git(repo, ['status', '--porcelain', '--ignored', '--untracked-files=normal', '-z']);
+    if (ignored.code !== 0) say('its ignored files could not be read');
+    const kept = await ignoredKept(repo, ignored.stdout);
+    if (kept.length) say(`ignored file(s) nothing builds again: ${kept.slice(0, 5).join(', ')}`);
+    // status never shows an edit to a file marked `S` (skip-worktree) or in lower case (assume-unchanged). A sparse checkout
+    // marks the files it leaves out so, and those are not on disk.
+    const flags = await git(repo, ['ls-files', '-v', '-z']);
+    const unseen = flags.stdout.split('\0').filter((l) => /^[a-zS] /.test(l) && fs.existsSync(path.join(repo, l.slice(2))));
+    if (flags.code !== 0) say('its file flags could not be read');
+    else if (unseen.length) say(`${unseen.length} file(s) git was told to ignore changes in: ${unseen.slice(0, 3).map((l) => l.slice(2)).join(', ')}`);
+    const gitDir = await git(repo, ['rev-parse', '--absolute-git-dir']);
+    const inGit = (n: string) => fs.existsSync(path.join(gitDir.stdout.trim(), n));
+    if (gitDir.code !== 0) say('its git folder could not be found');
+    else {
+      const half = UNFINISHED.filter(inGit);
+      if (half.length) say(`an unfinished git operation (${half.join(', ')})`);
+      if (inGit('modules')) say('it has submodules');
+    }
+    const trees = await git(repo, ['worktree', 'list', '--porcelain']);
+    const n = trees.code === 0 ? lines(trees.stdout).filter((l) => l.startsWith('worktree ')).length : -1;
+    if (n !== 1) say(n < 0 ? 'its worktrees could not be read' : `it has ${n - 1} linked worktree(s)`);
+    const url = await git(repo, ['remote', 'get-url', 'origin']);
+    if (url.code !== 0 || !isNetworkRemote(url.stdout.trim())) say('its origin is not a remote it can be cloned from again');
+    const why = await notOnRemotesNow(repo, git);
+    if (why) say(why);
+  }
+  return found;
+}
+
+/** The repositories in `dir` as a worker needs them to clone again: folder, address, branch and commit. */
+export async function reposHeld(dir: string, git: GitRun = realGit): Promise<string[]> {
+  const held: string[] = [];
+  for (const repo of scanRepos(dir).repos) {
+    const url = await git(repo, ['remote', 'get-url', 'origin']);
+    const branch = await git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const sha = await git(repo, ['rev-parse', 'HEAD']);
+    const at = branch.stdout.trim();
+    held.push(`${path.relative(dir, repo) || '.'} (${bareRemote(url.stdout.trim())}, ${at === 'HEAD' ? 'detached' : `branch ${at}`}${sha.code === 0 ? ` at ${sha.stdout.trim()}` : ''})`);
+  }
+  return held;
+}
+
+/** What `remove` renames a folder to before it deletes anything in it. */
+const TRASH = /^\.trash-agent\d{1,3}-\d+$/;
+
+interface LightOptions {
+  root: () => string | undefined;
+  git?: GitRun;
+  /** Every process's executable and working folder (procPlaces); undefined when they could not be read. */
+  places?: () => Promise<ProcPlace[] | undefined>;
+  onChange?: () => void;
+}
+
+/** The processes that run from `dir` or have it, or a folder in it, as their working folder. */
+export function processesIn(dir: string, places: ProcPlace[], platform: NodeJS.Platform = process.platform): number[] {
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  const key = (s: string) => (platform === 'linux' ? p.normalize(s) : p.normalize(s).normalize('NFC').toLowerCase());
+  const roots = [dir];
+  try {
+    roots.push(fs.realpathSync(dir));
+  } catch {
+    /* a folder that is gone has no other name */
+  }
+  const inside = (at: string | undefined) => !!at && roots.some((r) => key(at) === key(r) || key(at).startsWith(key(r) + p.sep));
+  return places.filter((x) => inside(x.cwd) || inside(x.exe)).map((x) => x.pid);
 }
 
 export class LightFolders {
-  private readonly deleting = new Set<string>();
+  /** Folders being deleted, as last listed. Each keeps its id until the delete is over: a new folder never gets it before. */
+  private readonly deleting = new Map<string, DaemonSandbox>();
 
-  private readonly o: { root: () => string | undefined; git?: GitRun; onChange?: () => void };
+  /** The folders at the last good read, and when each id was last made here: NTFS gives a name made again within seconds its old creation time. */
+  private last: DaemonSandbox[] = [];
+  private readonly made = new Map<string, number>();
 
-  constructor(o: { root: () => string | undefined; git?: GitRun; onChange?: () => void }) {
+  private readonly o: LightOptions;
+
+  constructor(o: LightOptions) {
     this.o = o;
   }
 
@@ -150,31 +423,44 @@ export class LightFolders {
     return d && isLightId(id) ? path.join(d, id) : undefined;
   }
 
-  /** Every light folder on disk, as the portal sees sandboxes (kind "light": no branch, no editor, never git status). */
+  /** What is in agent-work ([] when none was made yet), or undefined when it cannot be told: the sandbox root is away, or a read failed. */
+  private read(d: string): fs.Dirent[] | undefined {
+    try {
+      return fs.readdirSync(d, { withFileTypes: true });
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'ENOENT' && fs.existsSync(path.dirname(d)) ? [] : undefined;
+    }
+  }
+
+  /**
+   * Every light folder on disk, as the portal sees sandboxes (kind "light": no branch, no editor, never git status). Folders
+   * that cannot be read are listed as they last were: one missing from the list is gone to the portal, and its worker moves.
+   */
   list(): DaemonSandbox[] {
     const d = this.dir();
     if (!d) return [];
-    let names: fs.Dirent[];
-    try {
-      names = fs.readdirSync(d, { withFileTypes: true });
-    } catch {
-      return [];
-    }
+    const names = this.read(d);
+    if (names) this.last = this.ready(d, names);
+    return this.last
+      .filter((s) => !this.deleting.has(s.id))
+      .concat([...this.deleting.values()])
+      .sort((a, b) => Number(a.id.slice(5)) - Number(b.id.slice(5)));
+  }
+
+  private ready(d: string, names: fs.Dirent[]): DaemonSandbox[] {
     return names
-      .filter((n) => n.isDirectory() && isLightId(n.name))
+      .filter((n) => n.isDirectory() && isLightId(n.name) && !this.deleting.has(n.name))
       .map((n) => {
         const p = path.join(d, n.name);
         let createdAt = new Date(0).toISOString();
         try {
           const st = fs.statSync(p);
-          createdAt = (st.birthtimeMs > 0 ? st.birthtime : st.mtime).toISOString();
+          createdAt = new Date(Math.max(st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs, this.made.get(n.name) ?? 0)).toISOString();
         } catch {
           /* listed a moment ago */
         }
-        const deleting = this.deleting.has(n.name);
-        return { id: n.name, kind: 'light' as const, branch: '', base: '', path: p, createdAt, status: deleting ? ('deleting' as const) : ('ready' as const), unity: { state: 'stopped' as const } };
-      })
-      .sort((a, b) => Number(a.id.slice(5)) - Number(b.id.slice(5)));
+        return { id: n.name, kind: 'light' as const, branch: '', base: '', path: p, createdAt, status: 'ready' as const, unity: { state: 'stopped' as const } };
+      });
   }
 
   has(id: string): boolean {
@@ -185,31 +471,69 @@ export class LightFolders {
   create(id: string): string {
     const p = this.pathOf(id);
     if (!p) throw new Error(this.dir() ? `"${id}" is not a light folder id (agent1, agent2, ...)` : 'this machine has no sandbox_root, so no light folders');
+    if (this.deleting.has(id)) throw new Error(`light folder ${id} is still being deleted; nothing was made`);
+    if (this.last.length && !this.read(path.dirname(p))) throw new Error(`the light folders of this computer cannot be read now, so light folder ${id} was not made`);
     const had = fs.existsSync(p);
     fs.mkdirSync(p, { recursive: true });
+    if (!had) this.made.set(id, Math.floor(fs.statSync(p).mtimeMs));
     this.o.onChange?.();
     return had ? `Light folder ${id} at ${p} is there already; kept as it is.` : `Made light folder ${id} at ${p}.`;
   }
 
   /**
    * Delete a light folder, unless a repository in it holds work its remote lacks (then nothing is deleted and the refusal
-   * says what): `force` deletes anyway, for a person's word only.
+   * says what): `force` deletes anyway, for a person's word only. `retire` (w10659): its worker still has open work and will
+   * clone again in another folder, so `onlyHere` refuses too, and the answer names what it held. `busy` is asked again after
+   * the checks, which take seconds: an agent started meanwhile keeps the folder, and so does any other program that runs in it
+   * (a dev server, a build an agent left). Then the folder is renamed before anything in it is deleted: a daemon that ends half-way leaves a trash folder (`emptyTrash`), never half a folder a worker resumes in, and
+   * Windows refuses the rename while a program has the folder open.
    */
-  async remove(id: string, force = false): Promise<string> {
+  async remove(id: string, o: { force?: boolean; retire?: boolean; busy?: () => number } = {}): Promise<string> {
     const p = this.pathOf(id);
+    if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);
+    if (p && !this.read(path.dirname(p))) throw new Error(`delete refused: the folder light folder ${id} is in could not be read; nothing was deleted`);
     if (!p || !fs.existsSync(p)) return `no light folder ${id}; nothing to delete`;
-    if (this.deleting.has(id)) return `light folder ${id} is being deleted already`;
-    const unsaved = force ? [] : await unsavedWork(p, this.o.git);
+    const unsaved = o.force ? [] : await unsavedWork(p, this.o.git);
     if (unsaved.length) throw new Error(`delete refused: light folder ${id} holds work its remotes lack (${unsaved.join('; ')}); nothing was deleted`);
-    this.deleting.add(id);
+    const only = o.retire ? await onlyHere(p, this.o.git) : [];
+    if (only.length) throw new Error(`delete refused: light folder ${id} holds what a new clone would lack (${only.join('; ')}); nothing was deleted`);
+    const held = o.retire ? await reposHeld(p, this.o.git) : [];
+    const places = o.force ? [] : await (this.o.places ?? procPlaces)().catch(() => undefined);
+    if (!places && o.retire) throw new Error(`delete refused: the programs running in light folder ${id} could not be read; nothing was deleted`);
+    const pids = processesIn(p, places ?? []);
+    if (pids.length) throw new Error(`delete refused: ${pids.length} program(s) run in light folder ${id} now (pid ${pids.slice(0, 5).join(', ')}); nothing was deleted`);
+    if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);
+    const live = o.busy?.() ?? 0;
+    if (live) throw new Error(`delete refused: ${live} agent(s) run in light folder ${id} now; nothing was deleted`);
+    const as = this.list().find((s) => s.id === id);
+    if (!as) return `no light folder ${id}; nothing to delete`;
+    this.deleting.set(id, { ...as, status: 'deleting' });
     this.o.onChange?.();
     try {
-      const r = await removeTree(p);
-      if (fs.existsSync(p)) throw new Error(`could not delete ${p}: ${(r.stderr || r.stdout).trim().split('\n')[0] || `exit ${r.code}`}`);
-      return `Deleted light folder ${id} (${p}).`;
+      const trash = path.join(path.dirname(p), `.trash-${id}-${Date.now()}`);
+      try {
+        fs.renameSync(p, trash);
+      } catch (e) {
+        throw new Error(`delete refused: light folder ${id} could not be moved aside (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}): a program may have it open; nothing was deleted`);
+      }
+      const r = await removeTree(trash);
+      const left = fs.existsSync(trash) ? ` Part of it is still at ${trash} (${(r.stderr || r.stdout).trim().split('\n')[0] || `exit ${r.code}`}); the daemon's next start removes it.` : '';
+      return `Deleted light folder ${id} (${p}).${left}${held.length ? `${RETIRED_HELD}${held.join('; ')}` : ''}`;
     } finally {
       this.deleting.delete(id);
       this.o.onChange?.();
     }
+  }
+
+  /** Remove what a delete cut short left, at the daemon's start: a folder gets such a name only once every check passed. */
+  async emptyTrash(): Promise<string[]> {
+    const d = this.dir();
+    const names = d ? await fs.promises.readdir(d).catch(() => [] as string[]) : [];
+    const gone: string[] = [];
+    for (const p of names.filter((n) => TRASH.test(n)).map((n) => path.join(d!, n))) {
+      await removeTree(p);
+      if (!fs.existsSync(p)) gone.push(p);
+    }
+    return gone;
   }
 }

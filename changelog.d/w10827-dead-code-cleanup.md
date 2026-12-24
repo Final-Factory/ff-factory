@@ -1,0 +1,1 @@
+- Prune verified dead exports, components, types, and unused imports across `web/src`, `machine`, `server`, and `shared` (`ScreenshotsDrawer`, `WIN_USAGE_SCRIPT` eager module-load call, `guardStoreOrigin`, `ghNoreply`, `processStartTime`, `ADOPT_PROTOCOL`, `CLAUDE_MODEL_IDS`, etc.) after a repo-wide static import-graph and string-reference audit (w10827).

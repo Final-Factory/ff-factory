@@ -8,7 +8,7 @@
 // the ones never walked first and then the oldest, until the time budget runs out. A unit not reached this time keeps its
 // numbers from the scan that last walked it, with their age (measured on LothDesktop, 2026-12-04: one depth-first walk of
 // V:\ffw cut by its budget under load walked 26k entries, all in one folder, and every other folder read 0).
-import { spawn } from 'node:child_process';
+import { execFileOffThread } from '../server/spawnThread.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -152,44 +152,36 @@ export interface WalkRun {
   error?: string;
 }
 
-/** Run one walker: each JSON line it finished. Killed when it outlives its budget by two minutes. */
-export function runWalk(c: WalkCommand, spec: WalkSpec, spawnFn: typeof spawn = spawn): Promise<WalkRun> {
+/**
+ * Run one walker: each JSON line it finished. Killed when it outlives its budget by two minutes. Started off the event loop
+ * (w10397: its start alone held LothDesktop's daemon 38.9 s, 2026-12-23 08:28Z).
+ */
+export function runWalk(c: WalkCommand, spec: WalkSpec, exec: typeof execFileOffThread = execFileOffThread): Promise<WalkRun> {
   return new Promise((resolve) => {
     if (walksStopped) {
       resolve({ results: [], error: 'not started: the daemon is shutting down' });
       return;
     }
-    let out = '';
-    let err = '';
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawnFn(c.cmd, c.args, { stdio: [spec.units ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true });
-    } catch (e) {
-      resolve({ results: [], error: `could not start the walker: ${(e as Error).message}` });
-      return;
-    }
-    liveWalks.add(child);
-    if (child.pid) c.lower?.(child.pid);
-    if (spec.units) {
-      child.stdin?.on('error', () => undefined);
-      child.stdin?.end(`${spec.units.join('\n')}\n`, 'utf8');
-    }
-    const kill = setTimeout(() => child.kill('SIGKILL'), spec.budgetMs + 120_000);
-    child.stdout?.setEncoding('utf8').on('data', (d: string) => {
-      if (out.length < 64 * 1024 * 1024) out += d;
-    });
-    child.stderr?.setEncoding('utf8').on('data', (d: string) => {
-      if (err.length < 4000) err += d;
-    });
-    let done = false;
-    const finish = (why?: string) => {
-      if (done) return;
-      done = true;
-      clearTimeout(kill);
-      liveWalks.delete(child);
+    const gone = new AbortController();
+    let pid: number | undefined;
+    // By pid at once when it is known (a shutdown does not wait for the thread), else as soon as the thread has started it.
+    const live = {
+      kill: () => {
+        gone.abort();
+        if (pid === undefined) return true;
+        try {
+          return process.kill(pid, 'SIGKILL');
+        } catch {
+          return false; // gone already
+        }
+      },
+    };
+    const finish = (stdout: string, stderr: string, why?: string) => {
+      liveWalks.delete(live);
+      const err = stderr.trim() ? `: ${stderr.trim().slice(0, 300)}` : '';
       const results: WalkResult[] = [];
       // Every whole line: a walker cut off mid-line loses only that line.
-      for (const line of out.split('\n')) {
+      for (const line of stdout.split('\n')) {
         try {
           const r = JSON.parse(line) as WalkResult;
           if (Array.isArray(r?.nodes)) results.push(r);
@@ -197,10 +189,30 @@ export function runWalk(c: WalkCommand, spec: WalkSpec, spawnFn: typeof spawn = 
           // a partial or empty line
         }
       }
-      resolve({ results, ...(why || !results.length ? { error: why ?? `the walker gave no result${err.trim() ? `: ${err.trim().slice(0, 300)}` : ''}` } : {}) });
+      resolve({ results, ...(why || !results.length ? { error: why ? `${why}${err}` : `the walker gave no result${err}` } : {}) });
     };
-    child.on('error', (e) => finish(`the walker failed: ${e.message}`));
-    child.on('close', (code, signal) => finish(signal || code ? `the walker ended ${signal ? `on ${signal}` : `with ${code}`}${err.trim() ? `: ${err.trim().slice(0, 300)}` : ''}` : undefined));
+    liveWalks.add(live);
+    try {
+      exec(
+        c.cmd,
+        c.args,
+        {
+          windowsHide: true,
+          timeout: spec.budgetMs + 120_000,
+          maxBuffer: 64 * 1024 * 1024,
+          signal: gone.signal,
+          ...(spec.units ? { input: `${spec.units.join('\n')}\n` } : {}),
+          onPid: (p) => {
+            pid = p;
+            if (walksStopped) live.kill();
+            else c.lower?.(p);
+          },
+        },
+        (e, stdout, stderr) => finish(stdout, stderr, e ? `the walker ${e.signal ? `ended on ${e.signal}` : typeof e.code === 'number' ? `ended with ${e.code}` : `failed: ${e.message.slice(0, 300)}`}` : undefined),
+      );
+    } catch (e) {
+      finish('', '', `could not start the walker: ${(e as Error).message}`);
+    }
   });
 }
 
@@ -511,7 +523,7 @@ export function realWalk(appDir: string, log: (s: string) => void): Walker {
         ionice: found(['/usr/bin/ionice', '/bin/ionice']),
         taskpolicy: found(['/usr/sbin/taskpolicy']),
         run: (cmd, args) => {
-          spawn(cmd, args, { stdio: 'ignore' }).on('error', () => undefined);
+          execFileOffThread(cmd, args, { windowsHide: true }, () => undefined);
         },
       },
       spec,

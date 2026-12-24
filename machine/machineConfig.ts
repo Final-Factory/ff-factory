@@ -44,11 +44,13 @@ export function readMachineConfigReport(o: {
   const file = o.file ?? machineConfigPath(o.platform ?? process.platform, o.env ?? process.env, o.home);
   const daemon = o.daemon ?? rawDaemonJson(o.configFile);
   const mode = machineConfigMode(daemon.machineConfig);
-  // A file changed since its check (another stamp, before or after this read) is not checked yet: its owner may be another.
+  // w10826: read machine.json once on a single open fd (fstat + read) so we compute its trust stamp and report from the
+  // exact same bytes with 1 read + 1 SHA-256 instead of 3 reads + 2 SHA-256, with zero TOCTOU window.
   const platform = o.platform ?? process.platform;
-  const before = trustStamp(file, daemon, platform);
-  const report = readReport(file, daemon, o);
-  const checked = o.trust && o.trust.stamp === before && before === trustStamp(file, daemon, platform) ? o.trust : undefined;
+  const { stamp: fileStamp, text, readError } = readFileWithStamp(file);
+  const currentStamp = trustStampFrom(fileStamp, daemon, platform);
+  const report = machineConfigReport(file, text, daemon, { root: o.root, home: o.home, readError });
+  const checked = o.trust && o.trust.stamp === currentStamp ? o.trust : undefined;
   const trust = mode === 'warn' ? {} : checked ? (checked.held ? { held: checked.held } : { trusted: true as const }) : { held: 'not checked yet' };
   // w7076, either mode: who else may write the file, as the last check found; `unchecked` (never sent) asks for a check.
   const writers = checked?.writers ? { writers: checked.writers } : {};
@@ -57,15 +59,28 @@ export function readMachineConfigReport(o: {
   return { ...report, mode, ...trust, ...writers, ...writersMode, ...unchecked };
 }
 
-function readReport(file: string, daemon: Record<string, unknown>, o: { root?: string; home: string }): MachineConfigReport {
-  let text: string | undefined;
-  let readError: string | undefined;
+function readFileWithStamp(file: string): { stamp: string; text?: string; readError?: string } {
+  let fd: number;
   try {
-    text = fs.readFileSync(file, 'utf8');
+    fd = fs.openSync(file, 'r');
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') readError = (e as Error).message;
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { stamp: 'missing' };
+    return { stamp: 'missing', readError: (e as Error).message };
   }
-  return machineConfigReport(file, text, daemon, { root: o.root, home: o.home, readError });
+  try {
+    const s = fs.fstatSync(fd, { bigint: true });
+    const buf = fs.readFileSync(fd);
+    const sum = s.size < 1_000_000n ? crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16) : 'big';
+    return { stamp: `${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.ino}:${sum}`, text: buf.toString('utf8') };
+  } catch (e) {
+    return { stamp: 'missing', readError: (e as Error).message };
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // already closed
+    }
+  }
 }
 
 /** w7002: the file as it is now (its size, change time and inode), or "missing": a trust check holds for one stamp only. */
@@ -87,11 +102,15 @@ export function machineConfigStamp(file: string): string {
  * What a trust verdict holds for (w7002 review N7): the file as it is now, and daemon.json's worker fence as written, so
  * turning the fence off or on makes the verdict "not checked yet" again (the machine id is the daemon's own, fixed).
  */
-function trustStamp(file: string, daemon: Record<string, unknown>, platform: NodeJS.Platform): string {
+function trustStampFrom(fileStamp: string, daemon: Record<string, unknown>, platform: NodeJS.Platform): string {
   // w7076 review (w7084): the mode too, since a warn check checks only the writers: a daemon.json switched to enforce under
   // the same daemon must check the file again before it is trusted.
   // w7076: and the writers mode, since a verdict made under writers warn never held the file for its writers.
-  return `${machineConfigStamp(file)}|fence ${JSON.stringify(daemon[workerFenceOf(platform).key] ?? null)}|mode ${machineConfigMode(daemon.machineConfig)}|writers ${machineConfigWritersMode(daemon.machineConfigWriters)}`;
+  return `${fileStamp}|fence ${JSON.stringify(daemon[workerFenceOf(platform).key] ?? null)}|mode ${machineConfigMode(daemon.machineConfig)}|writers ${machineConfigWritersMode(daemon.machineConfigWriters)}`;
+}
+
+function trustStamp(file: string, daemon: Record<string, unknown>, platform: NodeJS.Platform): string {
+  return trustStampFrom(machineConfigStamp(file), daemon, platform);
 }
 
 /**

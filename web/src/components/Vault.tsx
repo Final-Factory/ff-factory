@@ -129,6 +129,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
   const [rotating, setRotating] = useState(false);
   const [value, setValue] = useState('');
   const [editing, setEditing] = useState(false);
+  const [share, setShare] = useState<VaultShare>(e.share);
   const [machines, setMachines] = useState(e.machines.join(', '));
   const [roles, setRoles] = useState(e.roles.join(', '));
   const [email, setEmail] = useState(e.email ?? '');
@@ -136,6 +137,9 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
   const [appOwners, setAppOwners] = useState((e.appOwners ?? []).join(', '));
   const [uninstallOthers, setUninstallOthers] = useState(!!e.uninstallOthers);
   const [sure, setSure] = useState(false);
+  useEffect(() => {
+    setShare(e.share);
+  }, [e.share]);
   const owner = people.find((p) => p.userId.toLowerCase() === e.owner?.toLowerCase())?.displayName ?? e.owner;
   return (
     <li className={`vault-row${e.disabled ? ' dim' : ''}`} data-testid={`vault-${e.name}`}>
@@ -191,6 +195,10 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
       )}
       {editing && (
         <div className="field-row">
+          <select className="input" aria-label="share" value={share} onChange={(x) => setShare(x.target.value as VaultShare)}>
+            <option value="owner" disabled={!e.owner}>the owner&apos;s own work only</option>
+            <option value="anyone">any run (portal pool)</option>
+          </select>
           <input className="input" aria-label="computers" placeholder="computers: m3, m5 or *" value={machines} onChange={(x) => setMachines(x.target.value)} />
           <input className="input" aria-label="roles" placeholder="roles: workers, standing" value={roles} onChange={(x) => setRoles(x.target.value)} />
           {(e.kind === 'claude' || e.kind === 'gemini') && <input className="input" type="email" aria-label="account email" placeholder={e.kind === 'gemini' ? 'Google account email (optional)' : 'Claude account email (optional)'} value={email} onChange={(x) => setEmail(x.target.value)} />}
@@ -205,7 +213,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
             className="btn btn-primary"
             onClick={async () => {
               const app = e.kind === 'github-app' ? { appId: appId.trim(), appOwners: list(appOwners), uninstallOthers } : {};
-              await onChange(api.vaultUpdate(e.name, { machines: list(machines), roles: list(roles) as VaultRole[], ...(e.kind === 'claude' || e.kind === 'gemini' ? { email: email.trim() } : {}), ...app }), `changed ${e.name}`);
+              if (!(await onChange(api.vaultUpdate(e.name, { share, machines: list(machines), roles: list(roles) as VaultRole[], ...(e.kind === 'claude' || e.kind === 'gemini' ? { email: email.trim() } : {}), ...app }), `changed ${e.name}`))) return;
               setEditing(false);
             }}
           >
@@ -297,7 +305,8 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
   const [kind, setKind] = useState<VaultKind>('claude');
   const [env, setEnv] = useState('');
   const [owner, setOwner] = useState('');
-  const [share, setShare] = useState<VaultShare>('owner');
+  const [share, setShare] = useState<VaultShare>('anyone');
+  const [shareTouched, setShareTouched] = useState(false);
   const [roles, setRoles] = useState('workers, standing');
   const [machines, setMachines] = useState('*');
   const [email, setEmail] = useState('');
@@ -315,7 +324,16 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
     <div className="vault-add">
       <div className="field-row">
         <input className="input" aria-label="name" placeholder="name, e.g. ben-max" value={name} onChange={(x) => setName(x.target.value)} />
-        <select className="input" aria-label="kind" value={kind} onChange={(x) => setKind(x.target.value as VaultKind)}>
+        <select
+          className="input"
+          aria-label="kind"
+          value={kind}
+          onChange={(x) => {
+            const next = x.target.value as VaultKind;
+            setKind(next);
+            if (!shareTouched) setShare(next === 'claude' || next === 'antigravity' ? 'anyone' : 'owner');
+          }}
+        >
           {view.kinds.filter((k) => k !== 'antigravity').map((k) => (
             <option key={k} value={k}>
               {k === 'claude' ? 'Claude token (setup-token)' : k === 'github' ? 'GitHub token' : k === 'github-app' ? 'GitHub App (private key)' : k === 'gemini' ? 'Gemini API key (Google account)' : 'another secret (env)'}
@@ -333,9 +351,17 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
             </option>
           ))}
         </select>
-        <select className="input" aria-label="share" value={share} onChange={(x) => setShare(x.target.value as VaultShare)}>
-          <option value="owner">the owner's own work only</option>
-          <option value="anyone">any run</option>
+        <select
+          className="input"
+          aria-label="share"
+          value={share}
+          onChange={(x) => {
+            setShare(x.target.value as VaultShare);
+            setShareTouched(true);
+          }}
+        >
+          <option value="anyone">any run (portal pool)</option>
+          <option value="owner">the owner&apos;s own work only (personal)</option>
         </select>
       </div>
       <div className="field-row">
@@ -501,6 +527,7 @@ function AgySignInPanel({
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("agy-");
   const [owner, setOwner] = useState("");
+  const [share, setShare] = useState<VaultShare>("anyone");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [cur, setCur] = useState<AgySignInView | undefined>(view.agySignIn);
@@ -536,7 +563,7 @@ function AgySignInPanel({
       <p className="small dim">
         Signs a Google account in to Google&apos;s Antigravity CLI on the
         portal, so it runs on that account&apos;s Google AI plan the way Claude
-        Code runs on a Claude subscription. No run uses it yet.
+        Code runs on a Claude subscription.
       </p>
       {!live ? (
         <div className="field-row">
@@ -560,12 +587,21 @@ function AgySignInPanel({
               </option>
             ))}
           </select>
+          <select
+            className="input"
+            aria-label="share"
+            value={share}
+            onChange={(x) => setShare(x.target.value as VaultShare)}
+          >
+            <option value="anyone">any run (portal pool)</option>
+            <option value="owner">the owner&apos;s own work only (personal)</option>
+          </select>
           <button
             className="btn btn-sm"
-            disabled={busy || !name.trim() || !owner}
+            disabled={busy || !name.trim() || (share === "owner" && !owner)}
             onClick={() =>
               run(async () => {
-                const r = await api.agySignInStart(name.trim(), owner);
+                const r = await api.agySignInStart(name.trim(), owner || undefined, share);
                 setCur(r.signIn);
                 if (r.signIn.state === "failed")
                   toastError(

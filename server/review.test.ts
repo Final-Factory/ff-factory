@@ -125,6 +125,18 @@ test('publish_review: the per-file, per-call and file-count caps hold; a chunk p
   const [u] = store.plan('ld', { topic: 'x', files: [{ name: 'a.txt', size: 5, sha256: sha(body) }] }).uploads;
   await assert.rejects(store.append('ld', u.uploadId, 0, [Buffer.from('1234567')]), (e: ReviewError) => e.status === 413 && e.received === 0);
   assert.equal(store.status('ld', u.uploadId).received, 0);
+  // w10825: refusing a chunk closes only its own file. One opened while the body ends got the same number, and was closed.
+  let other = -1;
+  const tooLong = async function* () {
+    try {
+      yield Buffer.from('1234567');
+    } finally {
+      other = fs.openSync(path.join(work, 'big.mp4'), 'r');
+    }
+  };
+  await assert.rejects(store.append('ld', u.uploadId, 0, tooLong()), (e: ReviewError) => e.status === 413);
+  assert.equal(fs.fstatSync(other).size, MB + 1, 'the other file is still open');
+  fs.closeSync(other);
   await store.append('ld', u.uploadId, 0, [Buffer.from('123')]);
   await assert.rejects(store.append('ld', u.uploadId, 0, [Buffer.from('45')]), (e: ReviewError) => e.status === 409 && e.received === 3);
   assert.equal((await store.append('ld', u.uploadId, 3, [Buffer.from('45')])).path, path.join(root, 'x', 'a.txt'));

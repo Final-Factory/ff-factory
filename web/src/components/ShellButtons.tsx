@@ -2,12 +2,12 @@
 // the bell, which opens the list full screen (w6825); between the phone and a wide window, the orchestrator's header's
 // "N waiting on you" button, which opens the list as a page.
 import { useAttention } from '../attention';
-import { openWait, setDrawer, useStore } from '../store';
+import { openWait, setDrawer } from '../store';
 import { navigate } from '../util';
 import { Icon } from './ui';
 
 export function DrawerButton() {
-  const count = useAttention(useStore((s) => s.app)).length;
+  const count = useAttention().length;
   return (
     <button className="btn btn-ghost btn-icon drawer-btn show-phone" onClick={() => setDrawer(true)} aria-label="Menu" title="Sandboxes, computers and agents">
       <Icon name="menu" />
@@ -17,7 +17,7 @@ export function DrawerButton() {
 }
 
 export function AttentionButton({ portal }: { portal?: boolean } = {}) {
-  const items = useAttention(useStore((s) => s.app));
+  const items = useAttention();
   if (!items.length) return null;
   return (
     <button
@@ -37,7 +37,7 @@ export function AttentionButton({ portal }: { portal?: boolean } = {}) {
 
 /** Between 861 and 1279 px: the orchestrator's header's "N waiting on you", which opens the list as a page (w6825). */
 export function WaitingButton({ portal }: { portal?: boolean } = {}) {
-  const items = useAttention(useStore((s) => s.app));
+  const items = useAttention();
   if (!items.length) return null;
   return (
     <button

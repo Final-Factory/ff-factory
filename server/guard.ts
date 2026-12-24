@@ -13,9 +13,13 @@ import { headBranch, isUrgentBranch } from './releaseHandBack.ts';
 import fs from 'node:fs';
 import { checkMainCloneShell, flatten, normPath, pathSpellings, spellingsRegex, type MainCloneGrant } from './mainCloneGuard.ts';
 import { checkTiming } from './timingGuard.ts';
+import { checkWorkBarsLaunch, shellCommandOf } from './workBarsGuard.ts';
+import type { BenchRefusalMark } from '../machine/benchLock.ts';
+import type { WorkBars } from '../shared/workSettings.ts';
 import { checkGameRepoClone } from './cloneGuard.ts';
 import { checkPrivateFfuTarget } from './ffuTargetGuard.ts';
 import { checkFfuBuildOutsideSlot } from './ffuSlotBuildGuard.ts';
+import { checkFfuSlotGitWrite } from './ffuSlotGitGuard.ts';
 import { heldSlots, readSlotState, slotDir, slotWriteRefusal } from '../machine/ffuSlots.ts';
 import { checkTimedAsk, type TimedAskState } from './timedAsk.ts';
 import { checkDetachedBench } from './benchDetachGuard.ts';
@@ -212,6 +216,17 @@ export function sandboxGuard(opts: {
    */
   crashHeld?: () => CrashHoldMark | undefined;
   /**
+   * w9771: this machine's active work settings (noBuildWork, noLoadTests, noGpuWork; machine/benchLock.ts readWorkBars),
+   * else undefined. On a noGpuWork machine, game players, FFU clients and screen captures are refused; on a noLoadTests
+   * machine, uncapped/frame-rate/timing/load/bench runs are refused (server/workBarsGuard.ts). Absent: not checked.
+   */
+  workBars?: () => WorkBars | undefined;
+  /**
+   * w9771: this worker session's recent refused exclusive bench-lock attempt on this machine (machine/benchLock.ts
+   * readBenchRefusal), else undefined. Once refused, game/FFU/uncapped/load runs cannot run unticketed here. Absent: not checked.
+   */
+  benchRefusal?: () => BenchRefusalMark | undefined;
+  /**
    * w1829: while another worker's timed run keeps this sandbox's editor closed, the refusal for a Unity MCP call into it
    * (machine/benchTurn.ts closedRefusalFor), else undefined. Absent: not checked.
    */
@@ -361,6 +376,13 @@ export function sandboxGuard(opts: {
       const monitorReason = await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ownerOnly: opts.ownerOnlyRepos });
       if (monitorReason) return deny(monitorReason);
     }
+    // w10789: every tool that runs a shell command meets the machine's work bars, whichever provider's it is (the Monitor
+    // tool, Codex's shell). Bash and PowerShell meet them below, after the other shell rules.
+    const otherShell = tool === 'Bash' || tool === 'PowerShell' ? undefined : shellCommandOf(tool, args);
+    if (otherShell && (opts.workBars || opts.benchRefusal)) {
+      const barred = checkWorkBarsLaunch(otherShell, { cwd: input.cwd || opts.sandboxPath, env: opts.env, workBars: opts.workBars, benchRefusal: opts.benchRefusal, ownHold: opts.timingHold });
+      if (barred) return deny(barred);
+    }
     if (tool === 'Bash' || tool === 'PowerShell') {
       const cmd = String(args.command ?? '');
       // w3784: no rerun of a CI job that failed in a step (a flaky test gets its cause fixed; server/rerunGuard.ts). Read
@@ -381,6 +403,8 @@ export function sandboxGuard(opts: {
         (opts.benchBusy ? checkBenchBusyLaunch(cmd, opts.benchBusy) : undefined) ??
         (opts.personBusy ? checkPersonPlayLaunch(cmd, opts.personBusy) : undefined) ??
         (opts.crashHeld ? checkCrashHoldLaunch(cmd, opts.crashHeld) : undefined) ??
+        // w9771: enforce noGpuWork, noLoadTests, and refused exclusive bench-lock guards on direct commands and invoked scripts.
+        (opts.workBars || opts.benchRefusal ? checkWorkBarsLaunch(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, workBars: opts.workBars, benchRefusal: opts.benchRefusal, ownHold: opts.timingHold }) : undefined) ??
         checkRawUnityBatch(cmd, cloneSpellings) ??
         // w3703: no full clone of the game repo (its LFS files and Library copies filled V: and F:); players build in the sandbox.
         checkGameRepoClone(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, gameRepos: opts.gameRepos ?? [], sandboxPath: opts.sandboxPath }) ??
@@ -388,6 +412,9 @@ export function sandboxGuard(opts: {
         checkPrivateFfuTarget(withoutTextArgs(cmd), { env: opts.env, root: opts.workerRoot, session: opts.session }) ??
         // w5920: and a worker holding none waits for one instead of building ffu elsewhere (server/ffuSlotBuildGuard.ts).
         (opts.ffuSlotEnforce ? checkFfuBuildOutsideSlot(withoutTextArgs(cmd), input.cwd || opts.sandboxPath, { env: opts.env, root: opts.workerRoot, session: opts.session }) : undefined) ??
+        // w9993: and a session that does not hold an ffu slot runs no git write there: a checkout rewrote the holder's files and index
+        // before the slot's reference-transaction hook refused its HEAD move (server/ffuSlotGitGuard.ts).
+        (opts.ffuSlotEnforce ? checkFfuSlotGitWrite(withoutTextArgs(cmd), input.cwd || opts.sandboxPath, { env: opts.env, root: opts.workerRoot, session: opts.session }) : undefined) ??
         timing(tool, args, input.cwd || opts.sandboxPath) ??
         (opts.timedAsk ? checkTimedAsk(cmd, opts.timedAsk()) : undefined) ??
         // w3731: no bench ticket under nohup, setsid, disown or & (server/benchDetachGuard.ts): run_in_background instead.

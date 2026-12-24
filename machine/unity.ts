@@ -5,7 +5,7 @@ import path from 'node:path';
 import { run } from '../server/proc.ts';
 import { DEFAULT_HANG, bridgeInfo, bridgePing, bridgeUpSince, editorVerdict, restartAllowed, type HangThresholds } from '../server/unityHang.ts';
 import { closeWindow, decide, decideClose, describeDialog, findClosable, findDialogs, listWindows, mainWindow, parsePsJson, pressButton, sceneFilesUnchanged, type Dialog } from '../server/watchdog.ts';
-import { ensureBurstPrefOn, linuxPrefsPath, realBurstPrefDeps } from './burstPref.ts';
+import { ensureBurstPrefOn, realBurstPrefDeps } from './burstPref.ts';
 import { editorStatusDir } from './editorHome.ts';
 import { startHostLoadSampler } from './hostLoad.ts';
 import { scoped } from './linuxScope.ts';
@@ -1156,6 +1156,8 @@ function realDepsMac(): UnityDeps {
   return {
     procs: async () => {
       const r = await run('ps', ['-axo', 'pid=,ppid=,pgid=,command='], { timeoutMs: 15_000 });
+      // A ps cut off by its time limit still returns the lines it had: part of a list is no list (w10378), as on Windows below.
+      if (r.code !== 0) throw new Error(`listing processes failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`);
       return macProcs(r.stdout);
     },
     kill: (pid, signal) => {

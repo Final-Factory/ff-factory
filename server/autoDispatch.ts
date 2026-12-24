@@ -213,15 +213,16 @@ export function earlyDeferReason(w: WorkItem, trigger: AutoDispatchTrigger, ctx:
   if (w.legs?.length && w.status === 'active') return 'active_with_queued_leg';
   if (w.status !== 'new' && w.status !== 'queued') return `status:${w.status}`;
   if (ctx.blockingOverlapsCount > 0) return `blocking_overlaps:${ctx.blockingOverlapsCount}`;
-  if (ctx.allOverlapsCount > 0) return `overlaps:${ctx.allOverlapsCount}`;
   if (ctx.crashPeersCount > 0) return `crash_peers:${ctx.crashPeersCount}`;
   if (ctx.gateProblem) return 'open_gate';
   if (ctx.liveWorkersCount > 0) return `live_workers:${ctx.liveWorkersCount}`;
   if (ctx.startUnderWay) return 'start_under_way';
 
-  // For new filings and Start-now, check textual judgement signals.
-  // For capacity_freed, the request was already triaged as queued for capacity.
+  // For new filings and Start-now, check non-blocking keyword overlaps and textual judgement signals.
+  // For capacity_freed, the request was already triaged as queued for capacity (w10073: avoids waking
+  // the dispatcher model on every capacity ping for already-queued batches sharing keywords).
   if (trigger !== 'capacity_freed') {
+    if (ctx.allOverlapsCount > 0) return `overlaps:${ctx.allOverlapsCount}`;
     const sig = hasJudgementSignals(w, {
       openRelatedLiveWorker: ctx.openRelatedLiveWorker,
       machineIds: ctx.machineIds,

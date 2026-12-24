@@ -161,8 +161,8 @@ test('the ledger dedupes: the overlap is found at once, a repeat is the same req
     // The dispatcher page lists them: the merged one under the closed ones.
     await page.goto('/#/dispatcher');
     const panel = page.locator('.dispatcher-panel');
-    // Not decided yet: the dispatcher has it, so Working, not Queued, which is capacity only (w643).
-    await expect(panel.getByTestId(`work-${a.id}`)).toContainText(`Working · New · tester, Team Mate`);
+    // Not decided yet: no worker works on it, so Queued for the dispatcher, not Working (w9482).
+    await expect(panel.getByTestId(`work-${a.id}`)).toContainText(`Queued · New · tester, Team Mate`);
     await expect(panel.getByTestId(`work-id-${a.id}`)).toHaveText(a.id);
     await expect(panel.getByTestId(`work-${b.id}`)).toHaveCount(0);
     await panel.getByRole('button', { name: /closed$/ }).click();
@@ -203,8 +203,11 @@ test("worker updates go to the chats of the people the work is for, never to the
     await expect.poll(async () => (await heard(page.request, mate.orchestratorId, '[worker update]', `also the tooltips ${tag}`)).length).toBe(1);
     expect((await heard(page.request, mate.orchestratorId, '[worker update]', `also the tooltips ${tag}`))[0]).toMatch(/Echo: \[about w\d+ "Inventory /);
     expect(await heard(page.request, me.orchestratorId, '[worker update]', `Inventory ${tag}`)).toEqual([]);
-    // And the owner's orchestrator may not follow up on the teammate's worker.
-    expect(await useTool(page.request, me.orchestratorId, 'message_agent', { session_id: v.id, text: 'mine now' })).toBe(`ERROR: ${v.id} "Inventory ${tag}" is Team Mate's work: follow up only on tester's own workers and other owners' workers; for anything else, request_work`);
+    // A member's orchestrator still may not follow up on another person's worker.
+    expect(await useTool(mateCtx.request, mate.orchestratorId, 'message_agent', { session_id: worker, text: 'mine now' })).toBe(`ERROR: ${worker} "${w.id}: Skip ${tag}" is tester's work: follow up only on Team Mate's own workers; for anything else, request_work`);
+    // w10806: an owner's orchestrator may follow up on a member's worker, notifying the member's orchestrator.
+    expect(await useTool(page.request, me.orchestratorId, 'message_agent', { session_id: v.id, text: `owner unblock ${tag}` })).toBe("Sent, for tester. It is Team Mate's work: Team Mate's orchestrator is told, and the worker stays theirs.");
+    await expect.poll(async () => (await heard(mateCtx.request, mate.orchestratorId, '[from another owner]', `owner unblock ${tag}`)).length).toBe(1);
   } finally {
     await mateCtx.close();
   }

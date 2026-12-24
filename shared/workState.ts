@@ -5,7 +5,8 @@
 //
 // The three waits (w643, Lothsahn: "make sure you consistently apply all 3 states in all cases"): Waiting on input is a
 // PERSON who must act, and says on whom; Queued is capacity ONLY (no free machine, sandbox or agent slot), and a Queued
-// request while a computer that could take it has room is flagged; Blocked is a THING (another request, a deploy, a
+// request while a computer that could take it has room is flagged (w9482: one not decided yet, its [work request] in the
+// dispatcher's pile, is Queued too, for the dispatcher, unflagged); Blocked is a THING (another request, a deploy, a
 // machine, a usage limit, a lock, a time, CI) and names it. A worker between turns with its own work still going (a
 // background job such as CI, a check-in it set) is Working: it holds the request and comes back to it by itself.
 //
@@ -44,7 +45,7 @@ import { needsAwayText } from './availability.ts';
 import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Requester, type SessionInfo, type WorkItem } from './types.ts';
 import { agentState, comesBackByItself, holdsSandbox, hostFailureText } from './agentState.ts';
 import { isFetchingDetail } from './attachments.ts';
-import { gatesName, gatesOf, onRequest } from './blockers.ts';
+import { gatesName, gatesOf, onRequest, waitElsewhere } from './blockers.ts';
 import { admitsPriority, ffuSlotsPass, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
 import { lostLine, lostStands } from './lostCheckIn.ts';
@@ -718,6 +719,8 @@ function followUpReason(w: WorkItem): string | undefined {
  */
 export const UNDECIDED_BOUND_MS = 15 * 60_000;
 export const UNDECIDED_STALL_MS = 5 * 60_000;
+/** w10691: a merged request with a step left and no worker to run it is Stalled this long after the merge or its worker's last act. */
+export const FOLLOWUP_STALL_MS = 10 * 60_000;
 
 const names = (rs: readonly { displayName: string }[]) => rs.map((r) => r.displayName);
 const ago = (iso: string | undefined, now: number) => {
@@ -819,8 +822,23 @@ export function personWaitSettled(w: Pick<WorkItem, 'notes' | 'needsYou' | 'prs'
   return undefined;
 }
 
+/**
+ * w10691: the CI waits (a CI hold's included) that another open request records on a pull request open on `w` too, for a worker
+ * on both. Read from there, never copied: the gate clears once and its worker is woken once.
+ */
+function sharedCiGates(w: WorkItem, workers: readonly SessionInfo[], items: Iterable<WorkItem>): { id: string; gates: NonNullable<WorkItem['blocked']>[] } | undefined {
+  const refs = new Set((w.prs ?? []).filter((p) => p.state === 'open').map((p) => `${p.repo}#${p.number}`.toLowerCase()));
+  if (!refs.size) return undefined;
+  for (const x of items) {
+    if (x.id === w.id || x.status !== 'blocked' || !workers.some((s) => x.sessionIds.includes(s.id) && onRequest(x, s.id))) continue;
+    const gates = gatesOf(x).filter((g) => (g.kind === 'ci' || g.ciHold) && refs.has((g.ref ?? '').toLowerCase()));
+    if (gates.length) return { id: x.id, gates };
+  }
+  return undefined;
+}
+
 /** Blocked on a thing (w643): the gates it records, each named, with what the first waits for and who set it. */
-function blockedLive(gates: readonly NonNullable<WorkItem['blocked']>[], now: number): WorkLive {
+function blockedLive(gates: readonly NonNullable<WorkItem['blocked']>[], now: number, where = ''): WorkLive {
   const first = gates[0];
   const more = gates.length > 1 ? `; also ${gates.slice(1).map((g) => g.what).join('; ')}` : '';
   // w1094: what the blocker watch last read of a CI gate's checks, so a gate that is still open says why.
@@ -829,7 +847,7 @@ function blockedLive(gates: readonly NonNullable<WorkItem['blocked']>[], now: nu
   // w2140: a deploy gate the automatic deploy holds on red CI cannot clear until that is fixed; it says so first.
   const held = gates.find((g) => g.kind === 'deploy' && g.held)?.held;
   const hold = held ? `${held.text} (since ${ago(held.at, now)}): ` : '';
-  return { state: 'blocked', why: `${hold}${first.what}${more} (since ${ago(first.at, now)}, set by ${first.by})${ci}`, waitsOn: gates.map((g) => gatesName([g], now)) };
+  return { state: 'blocked', why: `${hold}${first.what}${more} (since ${ago(first.at, now)}, set by ${first.by})${where}${ci}`, waitsOn: gates.map((g) => gatesName([g], now)) };
 }
 
 /** w7751: a gate's Blocked line, with the follow-ups its worker handed up that still wait to be filed. */
@@ -1024,7 +1042,7 @@ export function roomShares(items: readonly WorkItem[], f: RoomFacts, extra?: { w
   if (!f.roomSlots) return undefined;
   const queue: { key: string; w: WorkItem; wanted?: readonly string[] }[] = items
     .filter((w) => live(w) && w.id !== extra?.w.id && (w.status === 'queued' || w.legs?.length))
-    .map((w) => (w.status === 'queued' ? { key: w.id, w, wanted: queuedNeeds(w) } : { key: `${w.id}:leg`, w, wanted: w.legs!.flatMap((l) => l.needs) }));
+    .map((w) => (w.status === 'queued' ? { key: w.id, w, wanted: queuedNeeds(w) } : { key: `${w.id}:leg`, w, wanted: (w.legs ?? []).flatMap((l) => l.needs) }));
   if (extra) queue.push({ key: extra.w.id, w: extra.w, wanted: extra.wanted });
   queue.sort((a, b) => PRIORITY_RANK[asWorkPriority(a.w.priority) ?? 'normal'] - PRIORITY_RANK[asWorkPriority(b.w.priority) ?? 'normal'] || a.w.createdAt.localeCompare(b.w.createdAt) || a.key.localeCompare(b.key));
   const left = new Map(Object.entries(f.roomSlots));
@@ -1101,6 +1119,24 @@ function queuedLive(w: WorkItem, f: WorkLiveFacts, wanted: readonly string[] | u
   // w3507: the sandbox FF Factory frees for it from lower-priority work, or why none may be taken (server/priorityReclaim.ts).
   const reclaim = w.reclaim && key === w.id ? `; ${w.reclaim.text}` : '';
   return { state: 'queued', why: `${head} ${what}${known ? ': no computer that could take it has ' + slot : ''}${heldWhy}${reclaim}` };
+}
+
+/**
+ * A request not decided yet (`new`), as Queued (w9482, lothsahn: "If they're queued why are they working in the dispatchers
+ * view?"): no worker, no sandbox, only its [work request] in the dispatcher's pile, so nothing works on it. It was Working
+ * since w643, and a backlog of ~150 FFU fixes the dispatcher worked through a few a turn showed as 150 Working beside ~19
+ * live workers. Its line says what it waits for: the dispatcher's decision, and the room a computer it could take has (an
+ * agent slot, a game sandbox; an FFU build slot when all of a computer's are held, ffuSlotsPass). No `roomOn`: the WRONG flag
+ * is for work the dispatcher queued beside room; one it has not decided turns Stalled past the bound (w2217) instead.
+ */
+function undecidedLive(w: WorkItem, f: WorkLiveFacts): WorkLive {
+  const head = `waiting for the dispatcher to decide it, since ${ago(w.updatedAt, f.now)}`;
+  const { kind, known, fits, unfit } = roomFor(w, f, undefined);
+  if (!known) return { state: 'queued', why: head };
+  const slot = kind === 'agent' ? 'an agent slot' : 'room';
+  if (fits.length) return { state: 'queued', why: `${head}; ${fits.join(', ')} ${fits.length > 1 ? 'have' : 'has'} ${slot} for it` };
+  const cannot = unfit.length ? `; ${unfit.map((u) => `${u.id} has ${slot} but cannot take it: ${u.why}`).join('; ')}` : '';
+  return { state: 'queued', why: `${head}; no computer that could take it has ${slot} now${cannot}` };
 }
 
 /**
@@ -1387,9 +1423,12 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
     if (f.dispatcherLimited) {
       const since = Date.parse(u?.since ?? w.updatedAt) || f.now;
       const mins = Math.round((f.now - since) / 60_000);
-      return { state: since && f.now - since >= UNDECIDED_BOUND_MS ? 'stalled' : 'working', why: `undecided for ${mins} min: ${f.dispatcherLimited} (w5921), so nothing decides it before then` };
+      // w9482: a usage limit is a thing it waits on (Blocked), not work going on.
+      return since && f.now - since >= UNDECIDED_BOUND_MS
+        ? { state: 'stalled', why: `undecided for ${mins} min: ${f.dispatcherLimited} (w5921), so nothing decides it before then` }
+        : { state: 'blocked', why: `undecided for ${mins} min: ${f.dispatcherLimited} (w5921), so nothing decides it before then`, waitsOn: ["the dispatcher's usage limit"] };
     }
-    return { state: 'working', why: `the dispatcher has it to decide, since ${ago(w.updatedAt, f.now)}` };
+    return undecidedLive(w, f);
   }
 
   // Queued: capacity only. With a computer that could take it free, that is wrong, and says so (w643).
@@ -1411,8 +1450,15 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
     return { state: 'paused', why: `worker ${pausing.id} on ${first || 'other work'} first` };
   }
 
+  // w10691: its worker waits on the CI of a pull request it shares with another request, and recorded the wait only there
+  // (w10385 beside w10547 on ffu#3196 on 2026-12-23): the wait's end wakes the worker for both, so both are Blocked on it.
+  const shared = sharedCiGates(w, workers, f.items);
+  if (shared) return blockedLive(shared.gates, f.now, ` (recorded on ${shared.id}, the same worker's and pull request's)`);
+
   // The cleanup stalled it: its own reason, which says more than anything derived here (w418: kept as it is).
-  if (w.stalled) return { state: 'stalled', why: `${w.stalled.kind}: ${w.stalled.reason}` };
+  // w10691: not while its worker's wait on another of its requests is open (used below, after a wait on a person).
+  const elsewhere = waitElsewhere(w, f.items, (id) => !!f.session(id));
+  if (w.stalled && !elsewhere) return { state: 'stalled', why: `${w.stalled.kind}: ${w.stalled.reason}` };
 
   // w1841: what each of its workers last said about it, also one that went on to other work since (its last report on it in
   // the log). (c) A wait on a person stands whichever worker said it (w1782: item 3 waited on Ben's pick through ac694f80
@@ -1448,10 +1494,22 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   const orchLate = lines.find((x) => !weighed(x) && orchestratorAskIn(x.l.line) && stands(atOf(x), names(w.requesters), x.l.line));
   if (orchLate) return orchestratorLive(w, orchLate.s.id, orchLate.l.line);
 
+  // w10691: its worker waits on another of its requests, whose gate's end resumes it for this one too.
+  if (elsewhere) return blockedLive(gatesOf(elsewhere), f.now, ` (recorded on ${elsewhere.id}, which the same worker holds and which resumes it)`);
+
   // Merged, follow-up pending: its pull requests merged, none is open, and the request is still open.
   const prs = w.prs ?? [];
   if (prs.some((p) => p.state === 'merged') && !prs.some((p) => p.state === 'open')) {
-    return { state: 'followup', why: followUpReason(w) ?? 'merged; the cleanup has not said yet what is left' };
+    const left = followUpReason(w);
+    // w10691: a step is left and nothing will run it: every worker of it is stopped or gone, and no check-in, wait or answer
+    // (all read above) brings one back. It read "Merged, follow-up pending" for hours (w10476), which no sweep looks at.
+    const over = w.sessionIds.length > 0 && workers.every((s) => s.status === 'stopped' || s.status === 'error');
+    const last = Math.max(0, ...prs.map((p) => Date.parse(p.at ?? '') || 0), ...workers.map((s) => Date.parse(s.lastActivityAt) || 0));
+    if (over && f.now - last >= FOLLOWUP_STALL_MS) {
+      const who = workers.length ? `its worker ${workers.map((s) => s.id).join(', ')} stopped` : 'its workers are gone';
+      return { state: 'stalled', why: `merged, but its follow-up is not done and nothing runs it: ${who}, with no check-in or wait to bring it back (w10691); left: ${left ?? 'the cleanup has not said yet'}` };
+    }
+    return { state: 'followup', why: left ?? 'merged; the cleanup has not said yet what is left' };
   }
 
   // Stalled: nothing works on it and nothing waits on a person.

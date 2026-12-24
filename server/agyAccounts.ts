@@ -25,7 +25,7 @@ import {
   type VaultEntryMeta,
 } from "./vault.ts";
 import { PINNED_AGY } from "./uvGhPin.ts";
-import type { AgyAccountHealth, AgyPlan, AgyQuotaGroup, AgySignInView, UsageMeter } from "../shared/types.ts";
+import type { AgyAccountHealth, AgyPlan, AgyQuotaGroup, AgySignInView, UsageMeter, VaultShare } from "../shared/types.ts";
 
 /** How often each sign-in's quota is read when the portal gives no interval (AgyDeps.checkEveryMs). */
 export const AGY_CHECK_EVERY_MS = 15 * 60_000;
@@ -68,6 +68,8 @@ export interface AgyDeps {
   checkEveryMs?: () => number;
   /** w9226: called whenever `agy usage` returns a Gemini quota reading, so QuotaCalibration can record the time series. */
   onQuota?: (sample: { at: string; name: string; fingerprint: string; weeklyPct?: number; weeklyResetsAt?: string; fiveHourPct?: number; fiveHourResetsAt?: string }) => void;
+  /** w10805: on a cell with an active hub broker lease, returns true for `fromHub` sign-ins so the cell skips `agy usage` & Google OAuth refresh. */
+  skipCheck?: (entry: VaultEntryMeta) => boolean;
   fetch?: (url: string) => Promise<{
     ok: boolean;
     status: number;
@@ -341,7 +343,7 @@ export class AgyRunner {
 
   private exec(cmd: string, args: string[], cwd: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      const p = nodeSpawn(cmd, args, { cwd, stdio: "ignore" });
+      const p = nodeSpawn(cmd, args, { cwd, stdio: "ignore", windowsHide: true });
       p.on("error", reject);
       p.on("exit", (c) =>
         c === 0 ? resolve() : reject(new Error(`${cmd} exited ${c}`)),
@@ -359,7 +361,7 @@ export class AgyRunner {
   /** agy in a pseudo-terminal (it shows its sign-in only on one; measured: piped, it asks for a -p prompt). */
   pty(agy: string, args: string[], home: string): ChildProcess {
     const sp =
-      this.d.spawn ?? ((c, a, o) => nodeSpawn(c, a, { ...o, stdio: "pipe" }));
+      this.d.spawn ?? ((c, a, o) => nodeSpawn(c, a, { ...o, stdio: "pipe", windowsHide: true }));
     // w8912: Windows has no pty module, and needs none: `agy acp --login` with plain pipes prints the sign-in link and
     // "Then paste the authorization code ... and press Enter:", reads the code from stdin and exits once signed in, and it
     // waits for the code without a limit (measured on LothDesktop, agy 1.5.23: still waiting at 100 s; `agy -p` gives up
@@ -384,7 +386,7 @@ export class AgyRunner {
     const sp =
       this.d.spawn ??
       ((c, a, o) =>
-        nodeSpawn(c, a, { ...o, stdio: ["ignore", "pipe", "pipe"] }));
+        nodeSpawn(c, a, { ...o, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }));
     const t0 = Date.now();
     return new Promise((resolve) => {
       const p = sp(agy, args, { cwd: home, env: agyEnv(home, this.d.platform ?? process.platform) });
@@ -555,8 +557,10 @@ export class AgyAccounts {
   }
 
   private base(e: VaultEntryMeta): AgyAccountHealth {
-    const seen = this.prints.get(e.name) ?? new Set<string>();
+    const key = e.id || e.name;
+    const seen = this.prints.get(key) ?? this.prints.get(e.name) ?? new Set<string>();
     seen.add(e.fingerprint);
+    this.prints.set(key, seen);
     this.prints.set(e.name, seen);
     return {
       name: e.name,
@@ -614,6 +618,7 @@ export class AgyAccounts {
       if (!live.has(n)) this.health.delete(n);
     this.notify();
     for (const { entry, token } of all) {
+      if (this.d.skipCheck?.(entry)) continue;
       const h = this.health.get(entry.name);
       const fresh = this.seen.get(entry.name) === undefined;
       if (
@@ -632,6 +637,43 @@ export class AgyAccounts {
           `antigravity: ${entry.name} ${got.ok ? `signed in${got.model ? ` (${got.model} answered)` : ""}` : `failed: ${got.error}`}`,
         );
     }
+  }
+
+  /**
+   * w10805: apply hub-authoritative Antigravity sign-in health & quota on a cell for `hubNames` (fromHub sign-ins only),
+   * without running `agy usage` or Google OAuth refresh on the cell. Returns true if anything changed.
+   */
+  applyHubState(
+    items: readonly { name: string; fingerprint: string; owner?: string; email?: string; checkedAt: number; ok: boolean; error?: string; model?: string; quota?: AgyQuotaGroup[]; usage?: string[] }[],
+    hubNames: ReadonlySet<string>,
+  ): boolean {
+    let dirty = false;
+    for (const item of items) {
+      if (!hubNames.has(item.name)) continue;
+      const next: AgyAccountHealth = {
+        name: item.name,
+        fingerprint: item.fingerprint,
+        checkedAt: item.checkedAt,
+        ok: item.ok,
+        ...(item.owner ? { owner: item.owner } : {}),
+        ...(item.email ? { email: item.email } : {}),
+        ...(item.error ? { error: item.error } : {}),
+        ...(item.model ? { model: item.model } : {}),
+        ...(item.quota ? { quota: item.quota } : {}),
+        ...(item.usage ? { usage: item.usage } : {}),
+      };
+      const prev = this.health.get(item.name);
+      if (!prev || JSON.stringify(prev) !== JSON.stringify(next)) {
+        this.health.set(item.name, next);
+        this.seen.set(item.name, item.fingerprint);
+        const seenPrints = this.prints.get(item.name) ?? new Set<string>();
+        seenPrints.add(item.fingerprint);
+        this.prints.set(item.name, seenPrints);
+        dirty = true;
+      }
+    }
+    if (dirty) this.notify();
+    return dirty;
   }
 
   /** One check in a fresh private HOME: `agy usage`, and the one-word prompt when asked; the vault takes refreshed files. */
@@ -840,8 +882,8 @@ export class AgySignIn {
     this.cur = undefined;
   }
 
-  /** Start agy's sign-in and wait for its Google link (up to a minute). */
-  async start(name: string, owner: string | undefined): Promise<AgySignInView> {
+  /** Start agy's sign-in and wait for its Google link (up to a minute). Defaults to `share: 'anyone'` (portal pool, w10804). */
+  async start(name: string, owner: string | undefined, share: VaultShare = "anyone"): Promise<AgySignInView> {
     const v = this.view();
     if (
       v &&
@@ -868,6 +910,7 @@ export class AgySignIn {
       id: crypto.randomBytes(6).toString("hex"),
       name,
       ...(owner ? { owner } : {}),
+      share,
       state: "starting",
       startedAt: this.now(),
     };
@@ -983,7 +1026,7 @@ export class AgySignIn {
         kind: "antigravity",
         value: bundle!,
         ...(c.view.owner ? { owner: c.view.owner } : {}),
-        share: "owner",
+        share: c.view.share ?? "anyone",
       });
     } catch (e) {
       this.end(

@@ -8,6 +8,7 @@ import { CATEGORY_LABEL, COORDINATION_NOTE, gemBasis, isCoordinatorRole, type Ge
 import { api } from '../api';
 import { onBaseChange } from '../base';
 import { sessionRoute } from '../attention';
+import { sessionIndex } from '../store';
 import { fmtCost, fmtTokens, href, navigate } from '../util';
 
 type Summary = SpendSummaryReply['requests'];
@@ -26,7 +27,9 @@ function subscribe(l: () => void) {
   listeners.add(l);
   if (!timer) {
     loadSummary();
-    timer = setInterval(loadSummary, 60_000);
+    timer = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') loadSummary();
+    }, 60_000);
   }
   return () => {
     listeners.delete(l);
@@ -125,7 +128,7 @@ export function RequestSpendBlock({ id, app }: { id: string; app: AppState }) {
       <p className="small dim">Sessions (one that served several requests shows this request’s share):</p>
       <ul className="spend-sessions small">
         {r.sessions.map((s) => {
-          const live = app.sessions.find((x) => x.id === s.id);
+          const live = sessionIndex(app.sessions).get(s.id);
           const kept = s.transcript.state === 'pruned' ? `transcript pruned ${s.transcript.prunedAt?.slice(0, 10) ?? ''}` : !s.hasTranscript ? 'transcript gone' : s.keptWhileOpen ? `transcript kept ${s.transcript.state === 'gz' ? '(compressed) ' : ''}while the request is open` : s.keptUntil ? `transcript kept ${s.transcript.state === 'gz' ? '(compressed) ' : ''}until ${s.keptUntil.slice(0, 10)}` : 'transcript kept';
           return (
             <li key={s.id}>

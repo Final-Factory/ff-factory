@@ -1,4 +1,5 @@
 import type { MoveRescueConfig } from './moveRescue.ts';
+import type { LightFolderCapConfig } from './lightCap.ts';
 import type { CheckoutPinConfig } from './checkoutPin.ts';
 import type { PortalSshConfig } from './machineSsh.ts';
 import type { AttachmentConfig } from './attachments.ts';
@@ -127,6 +128,12 @@ export interface IntakeConfig {
      * maxPerDay a day; past that it waits for a reviewer. Default on, 10 a day, inside dailyCap and workLimits.intake.
      */
     crash?: { enabled?: boolean; maxPerDay?: number };
+    /**
+     * Player reports FFBox hands over undiagnosed (lothsahn, 2026-12-22, w10217; docs/intake.md, "Reports handed over by
+     * FFBox"): every one is approved at once and urgent; a repeat joins its open request. At most maxPerDay new requests
+     * a day for each game on its own: FFBox keeps and lists what the cap holds back and offers it again. Default on, 10.
+     */
+    reports?: { enabled?: boolean; maxPerDay?: number };
   };
   /**
    * The bug threads' owners (w1783, docs/intake.md "Every bug thread has an owner"), on by default and read-only on Discord:
@@ -406,6 +413,46 @@ export interface Config {
    */
   lightSweepLeft?: 'off' | 'warn' | 'on';
   /**
+   * w10750 (server/ciQueue.ts, server/ciQueueWatch.ts): conflict-aware CI queue handling for held-back PRs:
+   * "on" (unset) enables both early conflict detection while waiting and file-overlap concurrency avoidance at admission;
+   * "early" enables early conflict detection only; "off" disables both (the recovery switch). Read live.
+   */
+  ciQueueConflicts?: 'off' | 'early' | 'on';
+  /**
+   * w10758 (server/ciQueue.ts, server/ciQueueWatch.ts, server/blockerWatch.ts): anti-death-spiral backlog scaling:
+   * "on" (unset) skips polling held-back PRs in BlockerWatch (O(1) API), merges active PRs immediately on green,
+   * prioritizes queued rechecks over fresh normal PRs, and backfills admission conflicts;
+   * "poll-only" skips held-back polling only; "off" disables all w10758 behaviour at once. Read live.
+   */
+  ciQueueScale?: 'off' | 'poll-only' | 'on';
+  /**
+   * w10758 (server/ciMetricsDaily.ts): alert lothsahn's FF Factory chat when gates per merged PR rises while the FFU
+   * PR backlog grows ("on" unset = enabled; "off" = disabled at once). Read live.
+   */
+  ciDeathSpiralAlert?: 'off' | 'on';
+  /**
+   * w10758 (server/groupedRecheck.ts, server/blockerWatch.ts): grouped repeat check (K=2) for already-green PRs
+   * needing a pre-merge freshness recheck ("off" unset = disabled; "on" = enabled; setting "off" cancels in-flight
+   * pairs and falls back to solo checks at once). Read live.
+   */
+  ciGroupedRecheck?: 'off' | 'on';
+  /**
+   * w10758 (server/ciQueueWatch.ts): limit early conflict checks to the front N held-back PRs ("off" unset = uncapped,
+   * preserving w10750's full sweep; "on" = front 5 PRs; integer 1..50 = that front window size). Read live.
+   */
+  ciEarlyConflictFront?: 'off' | 'on' | number;
+  /**
+   * w10758 (server/freshBeforeMerge.ts, server/blockerWatch.ts): cap on automatic pre-merge freshness rechecks per
+   * (request, PR) (integer 0..5; unset = 2; 0 disables automatic freshness rechecks at once). Read live.
+   */
+  ciFreshRecheckMax?: number;
+  /**
+   * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
+   * everywhere, each computer's limit its agent cap for light work (totalAgentCapOf). `machines` gives a computer its own
+   * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.
+   */
+  lightFolderCap?: LightFolderCapConfig;
+  /**
    * w5985 (server/agentCensus.ts, placementCountOf): "on" makes placement count a machine's agents as capFull does (turns
    * sent and not yet reported included, standing agents too) and take the larger of that and its daemon's census while
    * the census is under 45 s old; "off" (unset) counts reported mid-turn sandbox sessions, as before (the recovery switch).
@@ -439,6 +486,11 @@ export interface Config {
    */
   publicUrl?: string;
   /**
+   * Optional LAN-only HTTPS address for the portal (w9237 / w9248), e.g. "https://192.168.51.10:18790".
+   * Offered by the offline/reconnecting banner when the Tailscale/public address cannot connect.
+   */
+  lanUrl?: string;
+  /**
    * The name of the person who runs this portal. Agents' prompts call them "the user"; with a name set,
    * each prompt adds one line saying who that is (ownerLine), so agents can address them by name.
    */
@@ -454,6 +506,13 @@ export interface Config {
    * login and people's own tokens, and each machine daemon's login. Default 15. The usage endpoint rate-limits.
    */
   usagePollMinutes: number;
+  /**
+   * w9491 (ben: "make sure that this portal cannot use more than 80% of my weekly google usage so i have 20% for my personal
+   * use"): the share of each Antigravity sign-in's weekly Gemini quota the portal may use (weeklyPercent, default 80; 100 or
+   * more: off), the age after which an unread meter counts as over it (staleMinutes, default 60), and the sign-ins it applies
+   * to (signIns, vault entry names; absent: every one). server/agyCap.ts; docs/agy-runtime.md "The weekly cap".
+   */
+  agyCap?: import('./agyCap.ts').AgyCapConfig;
   /**
    * Filing caps of the work ledger's automated sources (docs/orchestrators.md): requests an hour and a day per
    * requester, default 10 and 40 each. People filing through their own orchestrator are never capped.
@@ -507,7 +566,13 @@ export interface Config {
    * portal VM (systemd). drainMinutes (30, at most 60): how long the deploy's drain waits for busy turns. repo (owner/name)
    * and branch (main): default this checkout's origin and main.
    */
-  autoDeploy?: { enabled?: boolean; quietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number; repo?: string; branch?: string };
+  autoDeploy?: { enabled?: boolean; quietMinutes?: number; urgentQuietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number; repo?: string; branch?: string };
+  /**
+   * Automatic `@anthropic-ai/claude-agent-sdk` updater (w10137, server/claudeSdkUpdater.ts): checks npm periodically
+   * (default every 6 hours), smoke-tests candidates in an isolated staging directory before touching `main`, skips
+   * known-bad versions, and files an update request when a newer version passes smoke. On unless `enabled` is false.
+   */
+  claudeSdkAutoUpdate?: { enabled?: boolean; checkHours?: number };
   /**
    * Repos whose history is public, and the identity agents commit to them with. The guard refuses a push
    * to one of `repos` (default: this app's own origin) when a commit in it has an author or committer
@@ -583,6 +648,11 @@ export interface Config {
      * worker root machine (server/agentTools.ts, w1476). On unless this is false.
      */
     publishAgentToolsAfterDeploy?: boolean;
+    /**
+     * Canary machine updated and Claude smoke-checked first in every rollout (w10137, default `'lothdesktop'`). If the
+     * canary fails its update or smoke check, it is rolled back automatically and the rest of the rollout halts.
+     */
+    rolloutCanary?: string;
   };
   /**
    * Which vault token THIS host's agents run on, per role (docs/accounts.md): the orchestrators on their person's pool
@@ -1537,8 +1607,9 @@ export const AGENT_PROVIDERS: readonly AgentProvider[] = ['claude', 'agy'];
 export type ProviderRole = ConnectorRole | 'ops';
 export const PROVIDER_ROLES: readonly ProviderRole[] = [...CONNECTOR_ROLES, 'ops'];
 
-/** The runtime a role's sessions run on (config agentProvider); Claude unless it names agy. */
+/** The runtime a role's sessions run on (config agentProvider); Claude unless it names agy. ops always stays on Claude (w10806). */
 export function agentProviderFor(cfg: Pick<Config, 'agentProvider'>, role: ProviderRole): AgentProvider {
+  if (role === 'ops') return 'claude';
   const v = cfg.agentProvider;
   if (typeof v === 'string') return v;
   return v?.[role] ?? 'claude';
@@ -1556,6 +1627,9 @@ export function checkProviderConfig(cfg: Pick<Config, 'agentProvider'>) {
   for (const [role, v] of Object.entries(c)) {
     if (!PROVIDER_ROLES.includes(role as ProviderRole)) throw new Error(`config agentProvider.${role}: no such role (${PROVIDER_ROLES.join(', ')})`);
     one(v, `agentProvider.${role}`);
+    if (role === 'ops' && v === 'agy') {
+      throw new Error('config agentProvider.ops cannot be "agy": the orchestration worker runs only on Claude inside the fff-ops OS sandbox (fff-ops.socket has no agy runner)');
+    }
   }
 }
 
@@ -1612,9 +1686,10 @@ export function publicIdentityOf(cfg: Pick<Config, 'publicGitIdentity'>): { repo
 }
 
 /** One brief line on committing to public repos ("" when there is none to name). */
-export function publicIdentityLine(cfg: Pick<Config, 'publicGitIdentity'>): string {
+export function publicIdentityLine(cfg: Pick<Config, 'publicGitIdentity'>, identity?: { name: string; email: string }): string {
   const pub = publicIdentityOf(cfg);
   if (!pub.repos.length) return '';
-  const who = pub.name && pub.email ? `\`${pub.name} <${pub.email}>\`` : 'your GitHub noreply address (\`<id>+<login>@users.noreply.github.com\`)';
+  const id = identity?.name && identity.email ? identity : pub.name && pub.email ? { name: pub.name, email: pub.email } : undefined;
+  const who = id ? `\`${id.name} <${id.email}>\`` : 'your GitHub noreply address (`<id>+<login>@users.noreply.github.com`)';
   return `Commits you push to ${pub.repos.map((r) => `\`${r}\``).join(', ')}, or to any other public GitHub repo, are public: commit there as ${who} (your git already commits as it in every clone, fresh clones in your temp folder included). The harness refuses pushes to public repos whose commits carry any other email.\n`;
 }

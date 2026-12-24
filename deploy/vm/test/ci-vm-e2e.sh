@@ -442,6 +442,9 @@ echo "ok: the vault key is root's and loaded by the portal; values and credentia
 # Whose tokens (w512, docs/vault.md): a person's tokens kept on the host go into the vault with fff-vm vault-sync, never
 # printed; a classic GitHub token is refused; a second sync changes nothing; a removed file removes its entry; the key's
 # spare copy on the host matches the VM's key.
+# Pause the periodic vault-pull timer while this section tests manual vault-sync/add-claude/vault-pull; otherwise a
+# scheduled fff-vm-vault-pull.service tick can race with `fff-vm vault-pull` and copy vault-ci3-1 first.
+systemctl stop fff-vm-vault-pull.timer fff-vm-vault-pull.service
 # No head at the end of the pipe: under pipefail its early exit would SIGPIPE the writers.
 rnd() { local s; s=$(head -c 96 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9'); printf '%s' "${s:0:$1}"; }
 ct="sk-ant-oat01-$(rnd 44)"
@@ -507,6 +510,7 @@ rm -f "$f"
 /usr/local/sbin/fff-vm vault-sync --prune >/dev/null 2>&1 || true
 if g 'sudo fffctl vault list --names' | matches -x 'vault-ci3-1'; then fail "deleting the host file and syncing did not remove the entry"; fi
 rm -rf /etc/fff-vm/secrets/people/ci3
+systemctl start fff-vm-vault-pull.timer
 echo "ok: fffctl vault add-claude from stdin, the host's copy (0600, logged by name and last four characters), a sync keeps the entry, delete + sync removes it"
 # fffctl migrate (w499) in a real guest: the wrapper, node in the release, ssh as fff with the portal's key. No BEAST here,
 # so it cannot connect: it says so, prints the line that authorizes the key, and changes nothing. (The modes themselves
@@ -522,6 +526,29 @@ printf '%s' "$out" | matches 'cannot reach BEAST as rydin@beast.invalid' || fail
 if printf '%s' "$out" | matches 'ci-dummy'; then fail "fffctl migrate printed the token"; fi
 g 'test ! -e /srv/fff/migrate/dry-run.json' || fail "fffctl migrate --key changed something"
 echo "ok: fffctl migrate runs in the guest: it says when BEAST cannot be reached, with the key line to authorize"
+
+step "optional LAN HTTPS proxy (w9237): bind, TLS, auth, non-root blocked"
+printf 'LAN_PROXY_BIND=%s\nLAN_PROXY_PORT=18790\n' "$lan" >>/etc/fff-vm/fff-vm.conf
+deploy/vm/host/install.sh --host-only --yes
+systemctl is-active --quiet fff-vm-lan-proxy.service || fail "fff-vm-lan-proxy.service is not active"
+systemctl is-enabled --quiet fff-vm-lan-proxy.service || fail "fff-vm-lan-proxy.service is not enabled"
+lan_ss=$(ss -Hltn "sport = :18790")
+printf '%s\n' "$lan_ss" | matches -F "$lan:18790" || fail "LAN proxy not bound to $lan:18790: $lan_ss"
+if printf '%s\n' "$lan_ss" | matches -E '(0\.0\.0\.0|\*|\[::\]):18790'; then fail "LAN proxy bound to wildcard: $lan_ss"; fi
+openssl x509 -in /etc/fff-vm/lan-tls/cert.pem -noout -ext subjectAltName | matches -F "IP Address:$lan" || fail "LAN proxy cert missing SAN IP:$lan"
+lan_hdr=$(curl -fsSk -D - -o /tmp/lan-index.html "https://$lan:18790/")
+printf '%s\n' "$lan_hdr" | matches -i '^strict-transport-security:' || fail "LAN proxy response missing HSTS header"
+printf '%s\n' "$lan_hdr" | matches -iF "$lan:18790" || fail "LAN proxy CSP missing Host $lan:18790"
+curl -fsSk "https://$lan:18790/api/health" | matches '"ok":true' || fail "LAN proxy /api/health failed"
+lan_me=$(curl -sk -o /dev/null -w '%{http_code}' "https://$lan:18790/api/me")
+[ "$lan_me" = 401 ] || fail "LAN proxy /api/me unauthenticated returned $lan_me, want 401"
+lan_state=$(curl -sk -o /dev/null -w '%{http_code}' "https://$lan:18790/api/state")
+[ "$lan_state" = 401 ] || fail "LAN proxy /api/state unauthenticated returned $lan_state, want 401"
+runuser -u nobody -- timeout 5 bash -c "</dev/tcp/$lan/18790" && fail "a non-root host account reached the LAN proxy"
+g "timeout 5 bash -c '</dev/tcp/$lan/18790'" && fail "the VM reached the host LAN proxy"
+nft list table inet fff_vm | matches 'LAN proxy from allowed LAN subnet' || fail "LAN proxy nftables rule missing"
+/usr/local/sbin/fff-vm status | matches -F "https://$lan:18790" || fail "fff-vm status missing lan-proxy line"
+echo "ok: LAN HTTPS proxy serves https://$lan:18790 (TLS SAN, HSTS, CSP, 401 unauth, non-root and VM blocked)"
 
 step "the orchestration worker (w597): its account, its capped scratch, its socket, its two sudo rights, its launcher"
 g 'id fff-ops' | matches 'fff-ops' || fail "no fff-ops account"
@@ -1059,7 +1086,9 @@ g 'sudo fffctl status' | matches -F 'fff-ops.socket' || fail "fffctl status lack
 g 'sudo systemctl stop fff-ops.socket'
 g 'systemctl is-active fff-ops.socket' | matches -x active && fail "fff-ops.socket did not stop"
 wait_for 120 "fff-health restarts the stopped fff-ops.socket" g 'systemctl is-active --quiet fff-ops.socket'
-g 'sudo jq -e "[.events[] | select(.unit == \"fff-ops.socket\" and .action == \"restart\")] | length > 0" /srv/fff/data/unit-watchdog.json' >/dev/null || fail "the watchdog's file has no restart of fff-ops.socket: $(g 'sudo cat /srv/fff/data/unit-watchdog.json')"
+# fff-watchdog restarts fff-ops.socket inside its unit loop and writes unit-watchdog.json after the loop finishes (wd_publish),
+# so poll for the published event instead of racing against wd_publish.
+wait_for 30 "the watchdog's file records the restart of fff-ops.socket" g 'sudo jq -e "[.events[] | select(.unit == \"fff-ops.socket\" and .action == \"restart\")] | length > 0" /srv/fff/data/unit-watchdog.json'
 g 'sudo journalctl -t fff-watchdog --no-pager -n 20' | matches 'restarted fff-ops.socket' || fail "the restart is not in the journal (tag fff-watchdog)"
 g 'sudo fffctl status' | matches -F 'fff-ops.socket restart (attempt 1)' || fail "fffctl status does not show the restart"
 # The vault key loads after this cold restart too (w736, w5506): systemd opened the key afresh at this boot, and the fence holds.
@@ -1152,7 +1181,7 @@ deploy/vm/host/uninstall.sh --delete-disk
 ! virsh dominfo $VM >/dev/null 2>&1 || fail "the domain is still defined"
 ! virsh net-info fff-isolated >/dev/null 2>&1 || fail "the network is still defined"
 ! nft list table inet fff_vm >/dev/null 2>&1 || fail "the firewall table is still loaded"
-if [ -e /usr/local/sbin/fff-vm ] || [ -e /etc/systemd/system/fff-vm-watch.timer ]; then fail "files left"; fi
+if [ -e /usr/local/sbin/fff-vm ] || [ -e /etc/systemd/system/fff-vm-watch.timer ] || [ -e /etc/systemd/system/fff-vm-lan-proxy.service ]; then fail "files left"; fi
 echo "libvirt default network autostart after uninstall: $(virsh net-info default 2>/dev/null | awk '/^Autostart:/ {print $2}')"
 echo
 echo "ALL PASSED ($MODE)"

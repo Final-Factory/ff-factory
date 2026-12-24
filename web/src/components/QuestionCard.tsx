@@ -50,12 +50,12 @@ export function Previews({ media, session, base }: { media: CardMedia[]; session
         </figure>
       ))}
       {stills.map(({ m, it }, i) => (
-        // w6825: the file's name under the still, as under a clip, so a still that is still loading is not a blank frame.
+        // w6825 + w9238: show the still's caption (what to look at and which side is which), falling back to its filename.
         <figure key={m.url} className="qc-still-fig">
           <button type="button" className="qc-thumb" data-testid="qc-still" title={`${it.name}: open full size`} aria-label={`Open ${it.name} full size`} onClick={() => openLightbox(stills.map((x) => x.it), i)}>
             <img ref={watchStill('card')} src={it.src} alt={it.name} loading="eager" onError={(e) => (reportStill(e.currentTarget, 'card', 'error'), lost(m.url))} />
           </button>
-          <figcaption className="small dim qc-cap">{m.url.split(/[\\/]/).pop()}</figcaption>
+          <figcaption className="small dim qc-cap">{it.name}</figcaption>
         </figure>
       ))}
     </div>
@@ -178,6 +178,14 @@ export function QuestionCard(p: QuestionCardProps) {
     const el = freeBox.current;
     if (!el) return;
     const fit = () => {
+      // w9493: in a hidden pane (the All projects Waiting pane on a phone is `display: none` until shown) every size
+      // reads 0, and fitting then pinned the box at 0 px: shown, all the boxes grew back a frame later and WebKit
+      // dropped the scroll to the card a notice's Answer had just started. Unlaid out, the box keeps its own height
+      // (its rows) and is fitted once it has a width (the observer below).
+      if (!el.clientWidth) {
+        el.style.height = '';
+        return;
+      }
       el.style.height = 'auto';
       el.style.height = `${Math.min(el.scrollHeight + el.offsetHeight - el.clientHeight, 160)}px`;
     };

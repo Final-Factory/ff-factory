@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
+import { warmPanels } from './lazyPanel';
 import { boot } from './store';
 import './styles.css';
 import { lockViewport } from './viewport';
@@ -13,3 +14,4 @@ createRoot(document.getElementById('root')!).render(
     <App />
   </StrictMode>,
 );
+warmPanels();

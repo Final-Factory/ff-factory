@@ -1,0 +1,1 @@
+- Fixed the flaky WebKit e2e test for the offline LAN banner (w9962): it now waits for the service worker to finish activating and warm the app-shell cache before it reloads, and each readiness condition is checked by name.

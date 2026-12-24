@@ -20,6 +20,28 @@ export function partialView(platform: NodeJS.Platform = process.platform): strin
   return undefined; // macOS: Seatbelt is (allow default) and lsof lists this user's processes
 }
 
+/**
+ * w10073: whether this process's view of command lines (`ps -axww -o command=` / Win32_Process) is partial.
+ * Unlike `partialView` (which also checks `/proc/<pid>/cwd` for `ffuSlotTakeSweep`), Linux `/proc/<pid>/cmdline` is
+ * mode 0444 and readable for all same-user processes even when a Landlock fence or PR_SET_DUMPABLE=0 refuses `/cwd`.
+ * Only an unreadable `/proc` makes Linux command-line inspection partial.
+ */
+export function cmdlinePartialView(platform: NodeJS.Platform = process.platform): string | undefined {
+  if (platform === 'win32') {
+    const level = windowsIntegrity();
+    return level === 'medium' || level === 'high' || level === 'system' ? undefined : `at ${level ?? 'an unread'} integrity the process list is partial (w8544)`;
+  }
+  if (platform === 'linux') {
+    try {
+      fs.readdirSync('/proc');
+      return undefined;
+    } catch {
+      return 'no /proc to read: the process list is partial (w8544)';
+    }
+  }
+  return undefined;
+}
+
 /** Each of this user's processes and the error code reading its working folder gave (undefined: read). */
 function linuxOwnLinks(): { pid: number; code?: string }[] {
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;

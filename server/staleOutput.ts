@@ -4,7 +4,8 @@ import path from 'node:path';
 import type { OwnLeftoverPlan } from './ownLeftovers.ts';
 import { boundedSizes, guardedMediaFolder } from './homeWalk.ts';
 import { onInstallDrive } from './rootFence.ts';
-import { fenceToRoot, hasLocalWork, neverDelete, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type PassOptions } from './cleanup.ts';
+import { runFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
+import { fenceToRoot, hasLocalWork, neverDelete, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type FailedLeftoverCache, type PassOptions } from './cleanup.ts';
 
 /**
  * Stale, rebuildable output in the places agents work (w459, docs/self-recovery.md "Stale build output"): player builds
@@ -57,6 +58,14 @@ export interface StaleOutputSettings {
    * warn: log what it would free, free nothing; off: nothing.
    */
   ffuSlotSweep: 'off' | 'warn' | 'on';
+  /**
+   * w10378: packed scene archives of earlier player builds (Library/EntitySceneBundles/ContentArchives) that a sandbox's last
+   * build does not name, in a low pass (cleanup.ts `sandbox-lib-scene-archives`). warn (the default, warn-first): measured and
+   * logged, none removed; on: removed, oldest first, until free space is no longer short; off: not looked at.
+   */
+  sceneArchives: 'off' | 'warn' | 'on';
+  /** w9594: unattributed entries in `<sandbox>/Builds/` or `.nightly-builds/` untouched this many days (and holding no git repo) go. */
+  unattributedBuildDays: number;
 }
 
 export const STALE_OUTPUT_DEFAULTS: StaleOutputSettings = {
@@ -71,6 +80,8 @@ export const STALE_OUTPUT_DEFAULTS: StaleOutputSettings = {
   ffuBusyRetry: 'on',
   ffuBusyRetryMinutes: 5,
   ffuSlotSweep: 'on',
+  sceneArchives: 'warn',
+  unattributedBuildDays: 14,
 };
 
 /** The settings in force: the defaults under whatever config gave (unknown or ill-typed values ignored). */
@@ -89,6 +100,8 @@ export function staleOutputSettings(raw: unknown): StaleOutputSettings {
     ffuBusyRetry: r.ffuBusyRetry === 'off' || r.ffuBusyRetry === 'warn' || r.ffuBusyRetry === 'on' ? r.ffuBusyRetry : STALE_OUTPUT_DEFAULTS.ffuBusyRetry,
     ffuBusyRetryMinutes: n('ffuBusyRetryMinutes', 1, 60),
     ffuSlotSweep: r.ffuSlotSweep === 'off' || r.ffuSlotSweep === 'warn' || r.ffuSlotSweep === 'on' ? r.ffuSlotSweep : STALE_OUTPUT_DEFAULTS.ffuSlotSweep,
+    sceneArchives: r.sceneArchives === 'off' || r.sceneArchives === 'warn' || r.sceneArchives === 'on' ? r.sceneArchives : STALE_OUTPUT_DEFAULTS.sceneArchives,
+    unattributedBuildDays: n('unattributedBuildDays', 1, 365),
     ...(Array.isArray(r.nightlyRoots) ? { nightlyRoots: r.nightlyRoots.filter((x): x is string => typeof x === 'string' && x.trim() !== '') } : {}),
   };
 }
@@ -236,11 +249,19 @@ export async function planStaleOutput(opts: {
       const lower = d.name.toLowerCase();
       if (lower === 'builds') {
         // Builds/ (any case: on Windows and macOS builds/ is the same folder): a worker's builds and scratch.
+        // w9544: Builds/cache and Builds/bench* are owned by installLeftovers (keepNewest / bench-build); skipping them here
+        // avoids listing them as "not attributable to a request or a commit" and timing out a 60 s size walk on every pass.
         for (const e of await children(dir)) {
+          if (e.isDirectory() && (e.name.toLowerCase() === 'cache' || /^bench/i.test(e.name))) continue;
           const p = path.join(dir, e.name);
           if (await byRequest(p, place.path, 'stale-build', 'build output')) continue;
           if (e.isDirectory() && SHA_BUILD.test(e.name)) {
             await take(p, place.path, 'commit-build', `a player build of commit ${e.name.slice(0, 12)} (rebuildable), untouched for ${s.shaBuildDays} day(s)`, Math.max(s.shaBuildDays * DAY, s.untouchedHours * HOUR));
+            continue;
+          }
+          const oldEnough = await blocked(p, place.path, Math.max(s.unattributedBuildDays * DAY, s.untouchedHours * HOUR));
+          if (!oldEnough) {
+            items.set(p, { path: p, rule: 'old-unattributed-build', why: `unattributed build output in ${place.id}/${d.name} untouched for ${s.unattributedBuildDays} days (w9594)`, base: place.path });
             continue;
           }
           const b = await blocked(p, place.path, s.untouchedHours * HOUR);
@@ -248,6 +269,7 @@ export async function planStaleOutput(opts: {
         }
       } else if (lower === '.nightly-builds') {
         for (const e of await children(dir)) {
+          if (e.isDirectory() && /^(cache|clips|shots)$/i.test(e.name)) continue;
           const p = path.join(dir, e.name);
           if (e.isDirectory() && SHA_BUILD.test(e.name)) {
             await take(p, place.path, 'commit-build', `a player build of commit ${e.name.slice(0, 12)} (rebuildable), untouched for ${s.shaBuildDays} day(s)`, Math.max(s.shaBuildDays * DAY, s.untouchedHours * HOUR));
@@ -270,8 +292,14 @@ export async function planStaleOutput(opts: {
         await take(dir, place.path, 'unity-temp', `Unity's Temp of a stopped editor (${place.id}), untouched for ${s.tempHours} h`, s.tempHours * HOUR);
       } else if (lower === 'logs' && place.kind === 'sandbox' && place.editorRunning === false) {
         for (const e of await children(dir)) {
-          if (!e.isFile()) continue;
-          await take(path.join(dir, e.name), place.path, 'old-log', `a log of a stopped editor (${place.id}), untouched for ${s.logRetentionDays} days`, s.logRetentionDays * DAY);
+          const p = path.join(dir, e.name);
+          if (e.isFile()) {
+            await take(p, place.path, 'old-log', `a log of a stopped editor (${place.id}), untouched for ${s.logRetentionDays} days`, s.logRetentionDays * DAY);
+          } else if (e.isDirectory() && !/^scene-backups-/i.test(e.name)) {
+            // w9563: old run/benchmark folders inside <sandbox>/Logs/ (e.g. BEAST slot2/Logs/w622runs, 9.55 GiB untouched for 2+ months).
+            if (await byRequest(p, place.path, 'stale-log-dir', 'log output')) continue;
+            await take(p, place.path, 'old-log-dir', `a log folder of a stopped editor (${place.id}), untouched for ${s.runRetentionDays} days`, s.runRetentionDays * DAY);
+          }
         }
       }
     }
@@ -366,6 +394,14 @@ export async function cleanupPass(o: {
   firstSweep?: { plan(): Promise<StalePlan>; report?(items: CleanupItem[], ms: number, run?: CleanupRun): void };
   /** FF Factory's own leftovers (server/ownLeftovers.ts, w626): the caller passes them only while free space is low. */
   own?: { plan(): Promise<OwnLeftoverPlan>; run(plan: OwnLeftoverPlan): Promise<CleanupRun> };
+  /** w9564: dead slot caches (machine/slotCaches.ts), pruned right after ownRemove and before the long walks. */
+  deadSlotCaches?: () => Promise<string | undefined>;
+  /** w10379: idle light folders' slot caches (machine/slotCaches.ts trimIdle), just before `floor` and under the same floor. */
+  idleCaches?: () => Promise<string | undefined>;
+  /** w9564: skip `.ffclean-*` folders that failed with ENOTEMPTY while unchanged. */
+  failedLeftovers?: FailedLeftoverCache;
+  /** w10337: the last step that removes anything (server/ffuFloor.ts): released ffu slots' whole targets, only while the drive is still under the FFU floor. */
+  floor?: FfuFloorStep;
   /** Ends the plan's strays, before its items go (a deleted file's space comes back only when its writer ends); not in a dry run. */
   /** Asked right before an item's removal: a reason to keep it now, or undefined (w5502: a runner's job started since the plan). */
   busyNow?: (it: CleanupItem) => Promise<string | undefined>;
@@ -389,7 +425,12 @@ export async function cleanupPass(o: {
     return f.inside;
   };
   // w5795: each step timed, for the summary (LothDesktop's low passes took over an hour to plan, longer than its daemon ran).
-  const phasesMs: Record<string, number> = {};
+  // w9569: a resumed pass carries forward the completed steps and removal totals from before the restart.
+  const resumed = o.opts.dryRun ? undefined : o.opts.resume;
+  const resumedDone = resumed?.done ?? {};
+  const prevRemoved = resumed?.soFar?.removed ?? 0;
+  const prevBytes = resumed?.soFar?.bytes ?? 0;
+  const phasesMs: Record<string, number> = { ...resumedDone };
   // What this pass has removed so far: each step's plan goes as soon as the step is planned (w5795), so the marker says it too.
   const r: CleanupRun = { removed: [], failed: [], bytes: 0 };
   const add = (x: CleanupRun) => {
@@ -399,23 +440,35 @@ export async function cleanupPass(o: {
   };
   const timed = async <T>(name: string, f: () => Promise<T>): Promise<T> => {
     const t = Date.now();
-    o.opts.step?.(name, { ...phasesMs }, { removed: r.removed.length, bytes: r.bytes });
+    o.opts.step?.(name, { ...phasesMs }, { removed: prevRemoved + r.removed.length, bytes: prevBytes + r.bytes });
     try {
       return await f();
     } finally {
       phasesMs[name] = Date.now() - t;
     }
   };
+  /** w9569: true when a plan(+remove) step already finished before a restart cut off this pass. */
+  const stepDone = (name: string, removeName?: string, laterSteps: string[] = []): boolean => {
+    if (!resumed || !(name in resumedDone)) return false;
+    if (!removeName) return true;
+    return removeName in resumedDone || laterSteps.some((s) => s in resumedDone);
+  };
   const none: OwnLeftoverPlan = { items: [], listed: [] };
-  const remove = (items: CleanupItem[]) => (o.removing ? o.removing(items, () => runCleanup(items, o.guard, o.busyNow)) : runCleanup(items, o.guard, o.busyNow));
+  const remove = (items: CleanupItem[]) => (o.removing ? o.removing(items, () => runCleanup(items, o.guard, o.busyNow, o.failedLeftovers)) : runCleanup(items, o.guard, o.busyNow, o.failedLeftovers));
   // What a step's removal has tried so far: own's removal keeps clear of it (withoutOverlap).
   const attempted: CleanupItem[] = [];
   // The first step's items: removed before own was planned, so an own item inside one is dropped outright (withoutOverlap
   // would keep own's and drop the first item, which is gone already).
   const firstTaken: CleanupItem[] = [];
+  const afterFirst = ['ffu firstSweep', 'own', 'ownRemove', 'deadSlotCaches', 'regular', 'remove', 'stale', 'stale (install leftovers)', 'cap', 'removeStale', 'listed'];
+  const afterFirstSweep = ['own', 'ownRemove', 'deadSlotCaches', 'regular', 'remove', 'stale', 'stale (install leftovers)', 'cap', 'removeStale', 'listed'];
   // w6044: the released ffu slots' targets first, removed at once with the mode on, before any slower step can cut the pass off.
-  for (const [first, label] of [[o.first, 'ffu first'], [o.firstSweep, 'ffu firstSweep']] as const) {
+  for (const [first, label, later] of [
+    [o.first, 'ffu first', afterFirst],
+    [o.firstSweep, 'ffu firstSweep', afterFirstSweep],
+  ] as const) {
     if (!first || o.mode === 'off' || o.opts.dryRun) continue;
+    if (stepDone(label, `${label}Remove`, [...later])) continue;
     const t0 = Date.now();
     const fp = await timed(label, () => first.plan().catch(() => ({ items: [], listed: [] }) as StalePlan));
     const items = o.root ? fenceToRoot(fp.items, o.root).inside : fp.items;
@@ -435,10 +488,20 @@ export async function cleanupPass(o: {
   }
   // A failure there must not cost the regular pass: nothing of it is removed then.
   const ownPlan = o.own;
-  // Planned first (w5795): the removals of each step below keep clear of what it keeps or removes itself (withoutOverlap).
-  const own0 = ownPlan ? await timed('own', () => ownPlan.plan().catch(() => none)) : none;
-  const own = { ...own0, items: fence(own0.items) };
   const dry = !!o.opts.dryRun;
+  const ownDone = stepDone('own', 'ownRemove', ['deadSlotCaches', 'regular', 'remove', 'stale', 'stale (install leftovers)', 'cap', 'removeStale', 'listed']);
+  // Planned first (w5795): the removals of each step below keep clear of what it keeps or removes itself (withoutOverlap).
+  const own0 = ownPlan && !ownDone ? await timed('own', () => ownPlan.plan().catch(() => none)) : none;
+  const own = { ...own0, items: fence(own0.items) };
+  // w9564: fast, high-value removals (idle player slots in ownRemove, dead slot caches) run before the long regular/stale walks
+  // so a pass cut off by a daemon restart still frees space.
+  if (!dry) {
+    if (!ownDone) {
+      own.items = withoutOverlap(firstTaken, own).own.filter((i) => !firstTaken.some((t) => within(i.path, t.path)));
+      if (ownPlan && own.items.length) add(await timed('ownRemove', () => ownPlan.run(own).catch((e) => ({ removed: [], failed: [{ path: '(own leftovers)', why: (e as Error).message }], bytes: 0 }) as CleanupRun)));
+    }
+    if (o.deadSlotCaches && !stepDone('deadSlotCaches')) await timed('deadSlotCaches', () => o.deadSlotCaches!().catch(() => undefined));
+  }
   // Each step's plan removed at once, not after every step is planned (w5795): LothDesktop's low passes planned for about
   // 55 min, its daemon restarted about hourly, and four passes in a row were cut off having removed nothing.
   const removeNow = async (name: string, items: CleanupItem[]) => {
@@ -447,14 +510,33 @@ export async function cleanupPass(o: {
     attempted.push(...first);
     if (first.length) add(await timed(name, () => remove(first)));
   };
-  const regular = fence(await timed('regular', o.regular));
-  await removeNow('remove', regular);
-  const planned: StalePlan = o.opts.stale && o.mode !== 'off' ? await timed('stale', o.stale) : o.mode === 'on' && o.cap ? await timed('cap', o.cap) : { items: [], listed: [] };
+  const regularDone = stepDone('regular', 'remove', ['stale', 'stale (install leftovers)', 'cap', 'removeStale', 'listed']);
+  const regular = regularDone ? [] : fence(await timed('regular', o.regular));
+  // w10378: a warn-first rule's items are said, never removed.
+  const warned = regular.filter((i) => i.warnOnly);
+  if (!regularDone) await removeNow('remove', regular.filter((i) => !i.warnOnly));
+  const staleStep = o.opts.stale && o.mode !== 'off' ? 'stale' : o.mode === 'on' && o.cap ? 'cap' : undefined;
+  const staleDone = staleStep ? stepDone(staleStep, 'removeStale', ['listed']) : false;
+  const planned: StalePlan = staleDone
+    ? { items: [], listed: [] }
+    : staleStep === 'stale'
+      ? await timed('stale', o.stale)
+      : staleStep === 'cap'
+        ? await timed('cap', o.cap!)
+        : { items: [], listed: [] };
   const plan = { ...planned, items: fence(planned.items) };
-  if (!dry && o.mode === 'on') {
+  if (!dry && !staleDone && o.mode === 'on') {
     // Ends the plan's strays, before its items go (a deleted file's space comes back only when its writer ends).
     if (plan.strays?.length && o.endStrays) await o.endStrays(plan.strays).catch(() => undefined);
     await removeNow('removeStale', plan.items);
+  }
+  if (o.idleCaches && !dry && o.mode === 'on') await timed('idle slot caches', () => o.idleCaches!().catch(() => undefined));
+  // w10337: after everything safer went. A warm target is taken only when nothing else made the room.
+  const floor = o.floor;
+  if (floor && !dry && o.mode === 'on') {
+    const fenced = { ...floor, plan: async () => fence(await floor.plan()) };
+    const run = await timed('ffu floor', () => runFfuFloor(fenced, remove).catch((e) => (floor.report?.(`ffu floor (w10337) failed: ${(e as Error).message}`), undefined)));
+    if (run) add(run);
   }
   // On Windows nothing off the install drive is measured or listed (w1755, lothsahn: "You need to only look at v:.  Stop
   // messing with my c:"): a listed C: folder was a clean-up worker's cue to measure it.
@@ -474,16 +556,16 @@ export async function cleanupPass(o: {
     const unmeasured = (l: { why: string }) => (l.why.includes('(size not measured: ') ? 1 : 0);
     return sized.sort((a, b) => unmeasured(b) - unmeasured(a) || b.bytes - a.bytes);
   };
-  const held = (plan.held ?? []).filter((h) => onDrive(h.path)).sort((a, b) => b.bytes - a.bytes);
+  const floorKept = (floor?.kept?.() ?? []).filter((k) => !plan.held?.some((h) => norm(h.path) === norm(k.path)) && !r.removed.some((x) => norm(x.path) === norm(k.path)));
+  const held = [...(plan.held ?? []), ...floorKept].filter((h) => onDrive(h.path)).sort((a, b) => b.bytes - a.bytes);
   const kept = { ...(held.length ? { held } : {}), phasesMs };
   if (dry) {
     const listed = await measureListed();
     return { removed: [], failed: [], bytes: 0, planned: await timed('size', () => sizePlan([...regular, ...plan.items, ...own.items])), listed, ...kept };
   }
-  own.items = withoutOverlap(attempted, own).own.filter((i) => !firstTaken.some((t) => within(i.path, t.path)));
-  if (ownPlan && own.items.length) add(await timed('ownRemove', () => ownPlan.run(own).catch((e) => ({ removed: [], failed: [{ path: '(own leftovers)', why: (e as Error).message }], bytes: 0 }) as CleanupRun)));
   const listed = await measureListed();
-  return { ...r, ...(o.mode === 'dry-run' && plan.items.length ? { planned: await sizePlan(plan.items) } : {}), listed, ...kept };
+  const said = [...warned, ...(o.mode === 'dry-run' ? plan.items : [])];
+  return { ...r, ...(said.length ? { planned: await sizePlan(said) } : {}), listed, ...kept };
 }
 
 const norm = (p: string) => path.resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();

@@ -28,6 +28,14 @@ export const agentPythonStamp = (root: string) => path.join(root, 'tools', 'pyth
 /** The files the Windows build must hold before it is used (its stamp covers every file). */
 const KEY_FILES = ['python.exe', 'pythonw.exe', 'python3.dll', `python${DAEMON_PYTHON.version.split('.').slice(0, 2).join('')}.dll`, path.join('Lib', 'EXTERNALLY-MANAGED')];
 
+/**
+ * w10265: `python3` in the Windows copy, python.exe's own bytes under that name (uv's build has only python.exe; run under
+ * either name its sys.executable is itself). Without it `python3` in an agent's shell was the Microsoft Store's, whose
+ * sys.executable is under the agent's own home folder, where no such file is: a script that started sys.executable got
+ * FileNotFoundError. A real .exe, not a shell or .cmd shim: Rust's Command and Python's subprocess find only an .exe.
+ */
+const PYTHON3 = 'python3.exe';
+
 type Stamp = { version: string; tree?: boolean; files: Record<string, string> };
 type Ran = { code: number | null; stdout: string; stderr: string };
 
@@ -50,7 +58,9 @@ function stamped(dir: string, stampFile: string, version: string): { ok: boolean
     if (st.version !== version) return { ok: false, why: `a stamp of python ${st.version}, not ${version} (${stampFile})` };
     if (st.tree !== true) return { ok: false, why: `a stamp of its key files only, from before the w7107 review (${stampFile})` };
     const now = tree(dir);
-    const want = st.files ?? {};
+    const want = { ...(st.files ?? {}) };
+    // w10265: a copy placed before python3.exe got it beside the stamp (addPython3): the stamped python.exe's bytes, nothing else.
+    if (want[PYTHON3] === undefined && want['python.exe'] !== undefined && now.files[PYTHON3] === want['python.exe']) want[PYTHON3] = want['python.exe'];
     const changed = [...new Set([...Object.keys(want), ...Object.keys(now.files)])].filter((k) => want[k] !== now.files[k]).sort();
     if (changed.length) return { ok: false, why: `files that are not the ones stamped in ${stampFile} (${changed.slice(0, 3).join(', ')}${changed.length > 3 ? ', ...' : ''})` };
     if (now.linked.length) return { ok: false, why: `a file with another hard link (${now.linked.slice(0, 3).join(', ')})` };
@@ -175,6 +185,20 @@ function tidyLeftovers(tools: string, dir: string, now: number, say: (line: stri
   }
 }
 
+/**
+ * w10265: gives the stamped copy at `dir` its python3.exe when it was placed before there was one. In place, so agents
+ * running that python neither stop it nor lose it: copied into this run's stage, then renamed in whole. Its stamp stays as it
+ * is (stamped() takes these bytes). Whether it added one; throws when it could not.
+ */
+function addPython3(dir: string, stage: string): boolean {
+  if (fs.existsSync(path.join(dir, PYTHON3))) return false;
+  fs.mkdirSync(stage, { recursive: true });
+  const part = path.join(stage, PYTHON3);
+  fs.copyFileSync(path.join(dir, 'python.exe'), part);
+  fs.renameSync(part, path.join(dir, PYTHON3));
+  return true;
+}
+
 export type AgentPythonResult = { dir: string; status: 'current' | 'installed' };
 
 /**
@@ -206,6 +230,12 @@ export async function ensureAgentPython(root: string, d: AgentPythonDeps): Promi
     tidyLeftovers(tools, dir, run, d.say);
     let st = stamped(dir, stampFile, version);
     if (st.ok) {
+      try {
+        if (addPython3(dir, stage)) d.say(`${label}: added ${PYTHON3} at ${dir} (w10265).`);
+      } catch (e) {
+        d.say(`WARNING: ${label}: could not add ${PYTHON3} at ${dir}: ${(e as Error).message}; the next update tries again.`);
+      }
+      remove(stage);
       const bad = await labelsProblem(dir, d);
       if (bad) st = { ok: false, why: bad };
     }
@@ -247,6 +277,7 @@ export async function ensureAgentPython(root: string, d: AgentPythonDeps): Promi
     // Its Lib compiled here, once: agents' imports then write no __pycache__ into the stamped tree (0.5 s, measured).
     const cc = await d.exec(path.join(unpacked, 'python.exe'), ['-I', '-m', 'compileall', '-q', '-j', '0', path.join(unpacked, 'Lib')], { timeoutMs: 10 * 60_000 });
     if (cc.code !== 0) throw new Error(`compileall of its Lib failed (${cc.code}): ${(cc.stderr || cc.stdout).trim().slice(-300)}`);
+    if (!fs.existsSync(path.join(unpacked, PYTHON3))) fs.copyFileSync(path.join(unpacked, 'python.exe'), path.join(unpacked, PYTHON3));
     const t = tree(unpacked);
     if (t.linked.length) throw new Error(`the build holds a file with another hard link (${t.linked.slice(0, 3).join(', ')})`);
     if (fs.existsSync(dir)) {

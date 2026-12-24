@@ -254,7 +254,7 @@ test('w2217: a request left undecided past the bound is offered to the dispatche
   // Inside the bound: nothing is offered again, and it is Working.
   at(5);
   assert.deepEqual(o.undecidedBound(), []);
-  assert.match((await call(dispatcher().info, 'list_work', { id: 'w1' })).text, /Working \(the dispatcher has it to decide/);
+  assert.match((await call(dispatcher().info, 'list_work', { id: 'w1' })).text, /Queued \(waiting for the dispatcher to decide it/);
   // Past it (w2192 sat 3 h so): offered again, once, with the request in full, and its log says so.
   at(16);
   assert.deepEqual(o.undecidedBound(), ['w1']);
@@ -262,7 +262,7 @@ test('w2217: a request left undecided past the bound is offered to the dispatche
   await until('the dispatcher hears it again', () => heard(dispatcher().info.id, '[work request] w1').length === 2);
   assert.match(heard(dispatcher().info.id, '[work request] w1')[1].text, /Offered again by FF Factory \(w2217\): it has sat undecided for 16 min/);
   assert.match(store.work.get('w1')!.log.join('\n'), /undecided for 16 min: offered to the dispatcher again \(w2217\)/);
-  assert.match((await call(dispatcher().info, 'list_work', { id: 'w1' })).text, /Working \(the dispatcher has it to decide/, 'the dispatcher has a few minutes to decide it');
+  assert.match((await call(dispatcher().info, 'list_work', { id: 'w1' })).text, /Queued \(waiting for the dispatcher to decide it/, 'the dispatcher has a few minutes to decide it');
   // Still undecided after that: Stalled, with how long.
   at(22);
   assert.match((await call(dispatcher().info, 'list_work', { id: 'w1' })).text, /Stalled \(undecided for 22 min: its \[work request\] went to the dispatcher when it was filed and again 6 min ago/);
@@ -319,7 +319,7 @@ test('w5921: while the dispatcher is rate-limited an undecided request says so a
   o.dispatcherLimited = () => limited;
   at(5);
   assert.deepEqual(o.undecidedBound(), []);
-  assert.match((await call(dispatcher().info, 'list_work', { id: 'w1' })).text, /Working \(undecided for \d+ min: the dispatcher is rate-limited on vault-ben-2 …abcd until 2026-11-26 08:00Z \(w5921\), so nothing decides it before then/);
+  assert.match((await call(dispatcher().info, 'list_work', { id: 'w1' })).text, /Blocked on the dispatcher's usage limit \(undecided for \d+ min: the dispatcher is rate-limited on vault-ben-2 …abcd until 2026-11-26 08:00Z \(w5921\), so nothing decides it before then/);
   // Past the bound (w5907 sat 30+ min so on 2026-11-26): Stalled with the reason, and not re-offered to the same dead process.
   at(31);
   assert.deepEqual(o.undecidedBound(), [], 'not offered again while the dispatcher is rate-limited');

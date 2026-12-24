@@ -106,6 +106,23 @@ test('w502: reportFixesOf: a finished request\'s reports once its fix is merged 
   assert.equal(fixLearnable(item('w1', { delivery: { fixPr: 1064 } })), true, 'a PR without its commit can be learnt');
 });
 
+test('w10228: FFU fixLearnable and reportFixesOf mark FFU reports fixed on merge in Final-Factory/ffu main', () => {
+  const ffuSource = { kind: 'ffbox-report' as const, untrusted: true as const, channel: 'FFBox', game: 'ffu' as const };
+  assert.equal(fixLearnable(item('w901', { source: ffuSource, outcome: 'RESOLVED: already fixed by PR #42' })), true);
+  assert.equal(fixLearnable(item('w902', { source: ffuSource, delivery: { fixCommit: 'abcdef1234567890' } })), true, 'still needs fixPr and fixAt');
+  assert.equal(fixLearnable(item('w903', { source: ffuSource, delivery: { fixCommit: 'abcdef1234567890', fixPr: 42 } })), true, 'still needs fixAt');
+  assert.equal(fixLearnable(item('w904', { source: ffuSource, delivery: { fixCommit: 'abcdef1234567890', fixPr: 42, fixAt: '2026-12-20T00:00:00Z' } })), false, 'FFU never waits for FF1 releasedIn');
+
+  const work = new Map<string, WorkItem>();
+  work.set('w905', item('w905', { source: ffuSource, keys: ['report:20261005T035612Z-crash-6102d405dc'], delivery: { fixCommit: 'ABCDEF1234567890', fixPr: 42, fixAt: '2026-12-20T00:00:00Z' } }));
+  work.set('w906', item('w906', { source: ffuSource, keys: ['report:20261005T035747Z-crash-1216e47e7d'], status: 'merged', mergedInto: 'w907' }));
+  work.set('w907', item('w907', { keys: [], delivery: { fixCommit: '1234567890abcdef', fixPr: 43, fixAt: '2026-12-20T01:00:00Z' } }));
+  assert.deepEqual(reportFixesOf(work, 'master', NOW, 30), [
+    { reportId: '20261005T035612Z-crash-6102d405dc', workId: 'w905', pr: 42, version: 'merged in ffu main at abcdef123456', mergedIn: 'main@ABCDEF1234567890' },
+    { reportId: '20261005T035747Z-crash-1216e47e7d', workId: 'w907', pr: 43, version: 'merged in ffu main at 1234567890ab', mergedIn: 'main@1234567890abcdef' },
+  ]);
+});
+
 test('w502: reportSweep: claimed reports are certain, mentioned ones are for a person', () => {
   const work = new Map<string, WorkItem>();
   work.set('w414', item('w414', { title: 'Fix the crash on load', brief: 'Reports 20261005T035612Z-crash-6102d405dc and 20261005T035747Z-crash-1216e47e7d.', keys: [] }));

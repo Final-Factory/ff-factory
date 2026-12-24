@@ -1,9 +1,10 @@
-import { memo, useCallback, useEffect, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import type { SessionInfo } from '../../../shared/types';
 import { api } from '../api';
 import { attempt, openSession, reloadTranscript, toast, useStore } from '../store';
 import { Composer } from './Composer';
 import { IdLinksOn } from './IdLink';
+import { NoticeSourceProvider } from './NoticeAnswer';
 import { PeopleMessages } from './PeopleMessages';
 import { ModeSelect } from './SessionView';
 import { Transcript } from './Transcript';
@@ -105,23 +106,26 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
       </section>
     );
   }
-  const empty = (
-    <div className="orch-empty">
-      <div className="orch-mark" aria-hidden>
-        <span />
-        <span />
-        <span />
+  const empty = useMemo(
+    () => (
+      <div className="orch-empty">
+        <div className="orch-mark" aria-hidden>
+          <span />
+          <span />
+          <span />
+        </div>
+        <h1>{project?.heading ?? 'What should the factory work on?'}</h1>
+        <p>Say it in plain words. Your orchestrator checks what is already in flight, hands the work to the dispatcher, and reports back here.</p>
+        <div className="chips">
+          {homeSuggestions(pageProject(project)).map((s) => (
+            <button key={s} className="suggest" onClick={() => setPrefill(s)}>
+              {s}
+            </button>
+          ))}
+        </div>
       </div>
-      <h1>{project?.heading ?? 'What should the factory work on?'}</h1>
-      <p>Say it in plain words. Your orchestrator checks what is already in flight, hands the work to the dispatcher, and reports back here.</p>
-      <div className="chips">
-        {homeSuggestions(pageProject(project)).map((s) => (
-          <button key={s} className="suggest" onClick={() => setPrefill(s)}>
-            {s}
-          </button>
-        ))}
-      </div>
-    </div>
+    ),
+    [project],
   );
 
   return (
@@ -204,7 +208,10 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
       </header>
       {/* The ids its messages name open their page in the right panel (w6216, ./IdLink.tsx). */}
       <IdLinksOn.Provider value>
-        <Transcript session={session} size={compact ? 'normal' : 'large'} empty={empty} interactive hideRoutine={quiet && !showRoutine} />
+        {/* w9956: the portal owners' All projects chat answers its notices where they are (NoticeAnswer.tsx). */}
+        <NoticeSourceProvider on={!!session.portal}>
+          <Transcript session={session} size={compact ? 'normal' : 'large'} empty={empty} interactive hideRoutine={quiet && !showRoutine} />
+        </NoticeSourceProvider>
       </IdLinksOn.Provider>
       <div className="orch-composer-wrap">
         {/* Messages from other people, unread until cleared here (w1546): right over the box, where you look to write. */}

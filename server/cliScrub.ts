@@ -8,58 +8,15 @@
 // learnt that was not known, it looks back through every file for it once. It reports file paths and counts, never a value.
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeadWatchName } from './fsLink.ts';
+import { fileId, scrubInPlace } from './scrubInPlace.ts';
+import { ScrubThread } from './scrubInPlaceClient.ts';
 import { secretBytesMatcher, secretValuesSince, secretValuesVersion } from './secrets.ts';
+
+export { inPlaceMask, scrubInPlace } from './scrubInPlace.ts';
 
 /** Files the CLI writes that hold text: transcripts, tool results, notes. Images and PDFs are left alone. */
 const TEXT = /\.(?:jsonl|json|txt|md|log)$/i;
-/** w3855: 1 MB, about 15 ms of scanning on the portal VM (a guess from its 2026-11-09 15:11 stall profile), not 8 MB. */
-const CHUNK = 1024 * 1024;
-
-/** The same-length mask (ASCII, JSON-safe): "[redacted******]", or stars when the match is shorter than 10 bytes. */
-export const inPlaceMask = (n: number) => Buffer.from(n >= 10 ? `[redacted${'*'.repeat(n - 10)}]` : '*'.repeat(n), 'latin1');
-
-/**
- * Overwrite every match of `m` in `file` from byte `from` on (a little before it, so a value cut by the last scan's end is
- * found), in place: same length, nothing else touched. How many it found (on a dry run: would mask), and the size it read to.
- */
-/** w6479: which file this is under its name: its inode (Windows' file index) and its birth time, as ext4 reuses inodes. */
-const fileId = (st: fs.Stats) => `${st.ino}:${st.birthtimeMs}`;
-
-export async function scrubInPlace(file: string, m: { re: RegExp; maxLen: number }, from = 0, o: { dryRun?: boolean } = {}): Promise<{ count: number; size: number; id: string }> {
-  // w3855: read by the thread pool, CHUNK at a time, so a chunk's scan is the event loop's only long piece (it was 8 MB read here)
-  const fh = await fs.promises.open(file, o.dryRun ? 'r' : 'r+');
-  try {
-    const st = await fh.stat();
-    const size = st.size;
-    const id = fileId(st);
-    const overlap = m.maxLen - 1;
-    let pos = Math.max(0, Math.min(from, size) - overlap);
-    let count = 0;
-    const buf = Buffer.alloc(CHUNK + overlap);
-    while (pos < size) {
-      const { bytesRead: n } = await fh.read(buf, 0, Math.min(buf.length, size - pos), pos);
-      if (n <= 0) break;
-      const last = pos + n >= size;
-      // a match starting in the overlap at the end is found by the next chunk, which starts there
-      const upTo = last ? n : n - overlap;
-      const s = buf.toString('latin1', 0, n);
-      const re = new RegExp(m.re.source, 'g');
-      for (let hit = re.exec(s); hit && hit.index < upTo; hit = re.exec(s)) {
-        count++;
-        if (!o.dryRun) {
-          const mask = inPlaceMask(hit[0].length);
-          await fh.write(mask, 0, mask.length, pos + hit.index);
-        }
-      }
-      if (last) break;
-      pos += upTo;
-      await new Promise((r) => setImmediate(r));
-    }
-    return { count, size, id };
-  } finally {
-    await fh.close();
-  }
-}
 
 /** Every text file below `root`, with its size, never following a link. */
 function textFiles(root: string, ids?: Map<string, string>): Map<string, number> {
@@ -152,6 +109,11 @@ export interface CliScrubOptions {
   extraRoots?: () => string[];
   /** w9235: skip periodic sweeps while the machine is paused and idle (keeps any pending back-scan for unpause). */
   paused?: () => boolean;
+  /**
+   * Run the back-scans (every file, for a value learnt or at start) on a thread of their own (w10825). On the portal's loop
+   * they took 10-19 s of each minute for the first 6-8 minutes after a restart. Off by default: the daemons scan as before.
+   */
+  thread?: boolean;
 }
 
 /**
@@ -226,6 +188,11 @@ export class CliScrubber {
     if (this.watcher) return;
     try {
       this.watcher = fs.watch(this.o.root, { recursive: true, persistent: false }, (_e, name) => {
+        if (isDeadWatchName(name)) {
+          this.watcher?.close();
+          this.watcher = undefined;
+          return;
+        }
         if (!name) return;
         const f = path.join(this.o.root, String(name));
         if (!TEXT.test(f)) return;
@@ -320,17 +287,19 @@ export class CliScrubber {
     const report: CliScrubReport = { kind: 'secret-scrub', at: new Date().toISOString(), root: this.o.root, trigger: back || backAll ? 'back-scan' : trigger, scanned: 0, files: [], total: 0, errors: [] };
     const files = back || backAll ? await this.filesAsync() : new Map([...this.dirty].map((f) => [f, 0]));
     this.dirty.clear();
+    const thread = this.o.thread && (back || backAll) ? new ScrubThread((why) => this.o.log(`secrets: the scan's thread ${why}; the scan goes on without it`)) : undefined;
+    const scan = (f: string, m: { re: RegExp; maxLen: number }, from: number) => (thread ? thread.scrub(f, m, from) : scrubInPlace(f, m, from));
     for (const f of files.keys()) {
       try {
         const prev = backAll ? 0 : (this.read.get(f) ?? 0);
         let count = 0;
         // values learnt now: every byte already read, for them only; then the new bytes for every value
-        if (back && prev > 0) count += (await scrubInPlace(f, back, 0)).count;
-        let r = await scrubInPlace(f, all, prev);
+        if (back && prev > 0) count += (await scan(f, back, 0)).count;
+        let r = await scan(f, all, prev);
         // w6479: shorter than what was read, or not the file read (made again under its name, which is forgotten only at the
         // next sweep now, or never seen gone in an unwatched folder): all of it
         const was = this.ids.get(f);
-        if (prev > 0 && (r.size < prev || (was !== undefined && r.id !== was))) r = await scrubInPlace(f, all, 0);
+        if (prev > 0 && (r.size < prev || (was !== undefined && r.id !== was))) r = await scan(f, all, 0);
         count += r.count;
         this.read.set(f, r.size);
         this.ids.set(f, r.id);
@@ -348,6 +317,7 @@ export class CliScrubber {
         else report.errors.push({ file: f, error: code ?? (e as Error).name });
       }
     }
+    thread?.end();
     if (report.total || report.errors.length) {
       for (const x of report.files) this.o.log(`secrets: ${x.file}: masked ${x.count} secret value(s) in place (${report.trigger})`);
       for (const x of report.errors) this.o.log(`secrets: ${x.file}: not scrubbed (${x.error})`);

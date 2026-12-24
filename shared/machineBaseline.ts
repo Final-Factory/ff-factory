@@ -50,17 +50,24 @@ export const FEATURE_KEYS = [
   'runnerFirstMode',
   'ffuFirstSweepMode',
   'ffuSlotLowMode',
+  'ffuFloorMode',
   'ffuTakeSweepMode',
   'deadSlotCacheMode',
+  'idleSlotCacheFloorMode',
   'slotCacheLinks',
   'ffuTakeAdmissionMode',
   'runnerTargetMode',
+  'deadLeftoversMode',
+  'ffuNestedTargetMode',
+  'runnerTempMode',
+  'oldToolsMode',
   'benchQuiet',
   'ciHookRefresh',
   'ciHookInstall',
   'ciHookRestart',
   'licenseClientHeal',
   'runnerEnvHeal',
+  'runnerListenerHeal',
   'workerSsh',
   'runnerPlace',
   'runnerStart',
@@ -97,13 +104,13 @@ export const FEATURE_KEYS = [
  * sandboxIdleStopMinutes, sessionSweep, cleanup, rustBuildJobs (w5768: the machine's cap on parallel rustc and linker jobs, set for the
  * machine its hardware limits, unset on the rest). One machine's own: hostGuard (the portal host's guard), voice (a GPU
  * machine's), ownRunners (its own CI runner folders, w6853), compileCache (its LAN cache server and disk size, w7864), updateOrigin (tests only).
- * A child daemon's (w8913 S3): project and parentAdmission, written by its parent (machine/childDaemons.ts childConfig).
+ * A child daemon's (w8913 S3 / w10802): project, parentAdmission, parentRoot and parentAppDir, written by its parent (machine/childDaemons.ts childConfig).
  */
 export const NON_FEATURE_KEYS = [
   'env', 'extraRoots', 'portalUrl', 'id', 'token', 'tokenFile', 'root', 'repoPath', 'claude', 'appDir', 'unityEditorRoot',
   'unityPath', 'tempDir', 'maxEventsFile', 'unityMcpServer', 'previousPortalUrl', 'relocatedAt', 'configFile',
   'unitySlotsDir', 'machineStandardKeep', 'slotQueueDir', 'maxSessions', 'sandboxes', 'rustBuildJobs', 'sandboxIdleStopMinutes', 'sessionSweep', 'cleanup',
-  'hostGuard', 'voice', 'ownRunners', 'compileCache', 'updateOrigin', 'project', 'parentAdmission', 'rpcKeyFile', 'sharedRoot',
+  'hostGuard', 'voice', 'ownRunners', 'compileCache', 'updateOrigin', 'project', 'parentAdmission', 'parentRoot', 'parentAppDir', 'rpcKeyFile', 'sharedRoot',
 ] as const;
 
 /** Feature keys whose value is sizing (sandboxCacheTrim's kept builds and GB): compared only as on, off or unset. */
@@ -205,13 +212,14 @@ export function baselineDrift(machines: BaselineMachine[]): Map<MachinePlatform,
  * by the installer"): the daemon's and the agents' node (`AGENT_NODE`, server/agentNode.ts; FF_NODE_VERSION in
  * scripts/worker/tools.sh), the daemon's python (`DAEMON_PYTHON`, server/daemonPythonPin.ts; FF_PYTHON_VERSION) and the agents' (`agentPython`, the same
  * version, server/agentPython.ts, w7004 step 6), the
- * agents' git on Windows (`AGENT_GIT`, server/agentGit.ts) and claude, the Agent SDK's own binary that package-lock.json
- * fixes, gh, uv and the Antigravity CLI agy (`PINNED_GH`, `PINNED_UV`, `PINNED_AGY` (w8014), `PINNED_SHELLCHECK` and `PINNED_GITLEAKS` (w8987), server/uvGhPin.ts, which the installer and the daemon place), and rustc and cargo
+ * agents' git on Windows (`AGENT_GIT`, server/agentGit.ts), gh, uv and the Antigravity CLI agy (`PINNED_GH`, `PINNED_UV`, `PINNED_AGY` (w8014), `PINNED_SHELLCHECK` and `PINNED_GITLEAKS` (w8987), server/uvGhPin.ts, which the installer and the daemon place), and rustc and cargo
  * (the toolchain `PINNED_RUST`, server/rustPin.ts, which the installer's pinned rustup installs). Tests keep
- * each equal to its source. A tool with no pin here (git and bash on a Mac or Linux) is compared with its peers only
- * (`baselineDrift`).
+ * each equal to its source. Claude Code (`claude`) is NOT pinned here (w10137: it tracks `@anthropic-ai/claude-agent-sdk`
+ * automatically via `ClaudeSdkUpdater` and stays in `ROOT_TOOLS` so every machine still runs it from `ffw`, compared with
+ * peers via `baselineDrift`). A tool with no pin here (claude, and git and bash on a Mac or Linux) is compared with its
+ * peers only (`baselineDrift`).
  */
-const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', agentPython: '3.13.17', claude: '2.1.323', gh: '2.106.0', agy: '1.5.23', shellcheck: '0.11.0', gitleaks: '8.30.1', uv: '0.13.10', rustc: '1.94.0', cargo: '1.94.0' };
+const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', agentPython: '3.13.17', gh: '2.106.0', agy: '1.5.30', shellcheck: '0.11.0', gitleaks: '8.30.1', uv: '0.13.10', rustc: '1.94.0', cargo: '1.94.0' };
 export const PINNED_TOOLS: Record<MachinePlatform, Record<string, string>> = {
   win32: { ...UNIX_PINS, git: '2.56.1.windows.1' },
   darwin: UNIX_PINS,

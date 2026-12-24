@@ -31,6 +31,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { REGISTRATION_FILES } from './runnerMove.ts';
 import { sameRoot, withEnv } from './runnerEnv.ts';
+import { winSetTaskRestartByNameScript } from './runnerListenerHeal.ts';
 import { isFfuRunner } from './runnerPlace.ts';
 import { runnerCensus } from './benchRunners.ts';
 import { trustedGh } from './evidenceGate.ts';
@@ -499,6 +500,8 @@ export interface RunnerAdoptDeps {
    * <name>, and /delete when a failed install must not leave the task it made pointing at a removed folder.
    */
   task(verb: 'list' | 'xml' | 'run' | 'delete', name: string): Promise<{ code: number; out: string }>;
+  /** w9597: ensure the newly registered runner scheduled task restarts on exit (RestartCount=999, RestartInterval=PT1M). */
+  configureTaskRestart?(name: string): Promise<void>;
   /** Whether a runner listener runs from this folder now. */
   listening(dir: string): Promise<boolean>;
   /** Throws unless icacls reads `dir` and it is not labelled Low or Untrusted (lowIntegrity.ts runnerStageCheck; w7725). */
@@ -993,6 +996,14 @@ export class RunnerAdopt {
       const outside = envOutsideRoot(text, d.root);
       if (outside) return { result: await undo(outside) };
       fs.writeFileSync(envFile, text);
+      // w9597: ensure the newly registered task restarts on non-zero exit (RestartCount=999, RestartInterval=PT1M, MultipleInstances=IgnoreNew)
+      if (d.configureTaskRestart) {
+        try {
+          await d.configureTaskRestart(name);
+        } catch (e) {
+          d.log(`runner adopt ${name}: could not set task RestartCount (${(e as Error).message}); continuing (w9597)`);
+        }
+      }
       // From the /run on the runner may be running, whatever it answers (a timeout, an error after the start; a listener
       // takes seconds to show and the process list is cached): nothing is removed or deleted any more (review of #1839).
       started = true;
@@ -1233,6 +1244,10 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
       const args = verb === 'list' ? ['/query', '/fo', 'csv', '/nh'] : verb === 'xml' ? ['/query', '/tn', name, '/xml'] : verb === 'run' ? ['/run', '/tn', name] : ['/delete', '/f', '/tn', name];
       const r = await runAsync(schtasks, args, { timeoutMs: 30_000 });
       return { code: r.code, out: schtasksText(`${r.stdout}${r.stderr}`) };
+    },
+    async configureTaskRestart(name) {
+      const r = await runAsync(powershell, ['-NoProfile', '-NonInteractive', '-Command', winSetTaskRestartByNameScript(name)], { timeoutMs: 30_000 });
+      if (r.code !== 0) throw new Error((r.stderr || r.stdout || `exit ${r.code}`).trim().slice(0, 200));
     },
     stageCheck: (dir) => runnerStageCheck(dir, exec),
     helperReady: async () => (await helper()) !== undefined,

@@ -11,6 +11,7 @@ import {
   buildKey,
   bundleExe,
   logDirOf,
+  playersBroker,
   playersRpcHandlers,
   processStartTimes,
   START_TIMES_TIMEOUT_MS,
@@ -721,6 +722,20 @@ test("launch refuses bad args and a bad config (400) without starting anything",
   assert.equal(b.launches.length, 1);
 });
 
+test("launch passes the caller's mute: false on, refuses a mute that is not true or false (w9351)", async (t) => {
+  const b = broker(t);
+  await b.h["players/install"](ME, {
+    player: macBuild(path.join(b.sandbox, "Build")),
+  });
+  for (const mute of ["0", 0, null])
+    await refused(() => b.h["players/launch"](ME, { mute }), 400, /mute is true or false/);
+  assert.equal(b.launches.length, 0);
+  await b.h["players/launch"](ME, { mute: false });
+  assert.equal(b.launches[0].mute, false, "the caller's FF_MUTE=0 reaches brokerPlayerEnv");
+  await b.h["players/launch"](ME, { mute: true, share: true });
+  assert.equal(b.launches[1].mute, undefined, "muted, the default (w9328)");
+});
+
 test("launch of a Mac build starts the bundle's executable and writes the automation config beside the .app; none removes it", async (t) => {
   const b = broker(t);
   await b.h["players/install"](ME, {
@@ -1037,6 +1052,19 @@ test("brokerPlayerEnv: the sandbox's own audit folder replaces the daemon's mach
     "no sandbox folder (sharedLock off): the daemon's, as the sandbox's shell has too");
 });
 
+test("brokerPlayerEnv: a broker player starts silent, FF_MUTE=1 (w9328)", () => {
+  assert.equal(brokerPlayerEnv({ PATH: "/bin" }, launchOf("/w"), undefined, "linux").FF_MUTE, "1",
+    "the game's AudioController mutes under FF_MUTE, as a worker's own launches are");
+  assert.equal(brokerPlayerEnv({ PATH: "/bin" }, { ...launchOf("/w"), mute: true }, undefined, "linux").FF_MUTE, "1");
+  assert.equal(brokerPlayerEnv({ PATH: "/bin", FF_MUTE: "0" }, launchOf("/w"), undefined, "linux").FF_MUTE, "1",
+    "the daemon's own FF_MUTE never decides it; only the caller's mute does");
+});
+
+test("brokerPlayerEnv: mute: false (the caller's FF_MUTE=0) starts the player with FF_MUTE=0, so it plays (w9351)", () => {
+  assert.equal(brokerPlayerEnv({ PATH: "/bin" }, { ...launchOf("/w"), mute: false }, undefined, "linux").FF_MUTE, "0",
+    "AudioController.MutedByEnvironment reads \"0\" as not muted");
+});
+
 test("playerWritable opens the player's audit folder inside the root (w8295)", () => {
   const root = path.resolve("/w");
   const audit = path.join(root, "cache", "slots", "slot3", "determinism-audit");
@@ -1306,4 +1334,126 @@ test("w6212 B2: a slot that is a link and a players folder that is a link are re
   fs.renameSync(path.join(b.root, "players"), path.join(b.root, "players-real"));
   fs.symlinkSync(path.join(b.root, "players-real"), path.join(b.root, "players"), "junction");
   await refused(() => b.h["players/install"](ME, { player: good }), 409, /players folder that is a link/);
+});
+
+// w9939: lothdesktop/slot2-0 on 2026-12-19 (w9938). 55 broker leases from 2026-12-14..18 whose players were long gone, and
+// at 11:18Z loth2800-40792-17c16724.json (session 40b355dd, written 2026-12-14T12:56Z) made players/install refuse with 409
+// "holds a running player (pid 40792)": Windows had given pid 40792 to a process WMI names no CreationDate for, and
+// process.kill answered EPERM for it. The same leases here, in this test root's slot3-0.
+const LOTH = "loth2800";
+const AT_1118 = Date.parse("2026-12-19T11:18:00Z");
+function lothLease(slot: string, name: string, pid: number, when: string, session: string): string {
+  const f = path.join(slot, "leases", name);
+  const t = Date.parse(when);
+  put(f, JSON.stringify({ pid, host: LOTH, sandbox: "V:/ffw/sandboxes/slot2", time: t / 1000, when: when.slice(0, 19), session, broker: true }));
+  fs.utimesSync(f, t / 1000, t / 1000);
+  return f;
+}
+const leaseNames = (slot: string) => fs.readdirSync(path.join(slot, "leases")).sort();
+
+test("w9939: a 5-day-old lease whose reused pid's start time cannot be read no longer blocks install, and every dead local lease is removed", async (t) => {
+  const pids = new Map<number, boolean | "eperm">();
+  const b = broker(t, {
+    deps: {
+      host: LOTH,
+      now: () => AT_1118,
+      alive: (pid) => pids.get(pid) ?? false,
+      startedAt: async () => new Map(), // WMI's Where-Object { $_.CreationDate } left pid 40792 out
+    },
+  });
+  const first = macBuild(path.join(b.sandbox, "A"));
+  const second = macBuild(path.join(b.sandbox, "B"), "a different build");
+  await b.h["players/install"](ME, { player: first });
+  const reused = lothLease(b.slot(), "loth2800-40792-17c16724.json", 40792, "2026-12-14T12:56:00Z", "40b355dd");
+  pids.set(40792, true);
+  // the other leases' players are gone (their pids name nothing now)
+  const gone = [
+    lothLease(b.slot(), "loth2800-11872-0a1b2c3d.json", 11872, "2026-12-14T09:02:00Z", "8b595652"),
+    lothLease(b.slot(), "loth2800-27340-4e5f6a7b.json", 27340, "2026-12-16T21:40:00Z", "9075c7c5"),
+    lothLease(b.slot(), "loth2800-6012-8c9d0e1f.json", 6012, "2026-12-18T03:15:00Z", "6ca421dd"),
+  ];
+  // another computer's lease is never judged here, nor removed
+  const elsewhere = path.join(b.slot(), "leases", "elsewhere.json");
+  put(elsewhere, JSON.stringify({ pid: 4242, host: "hostB", session: "sx" }));
+  await refused(() => b.h["players/install"](ME, { player: second }), 409, /holds a running player \(pid 4242\)/);
+  assert.ok(!fs.existsSync(reused), "the reused pid's lease is removed");
+  for (const f of gone) assert.ok(!fs.existsSync(f), `${path.basename(f)} is removed`);
+  assert.deepEqual(leaseNames(b.slot()), ["elsewhere.json"]);
+  assert.ok(b.log.some((l) => /slot3-0's lease loth2800-40792-17c16724\.json is dead: pid 40792's start time cannot be read and the lease is 118 h old; removed it \(w9939\)/.test(l)), b.log.join("\n"));
+  assert.ok(b.log.some((l) => /lease loth2800-11872-0a1b2c3d\.json is dead: pid 11872 is gone; removed it/.test(l)));
+  fs.rmSync(elsewhere);
+  assert.equal(((await b.h["players/install"](ME, { player: second })) as { filled: boolean }).filled, true);
+  // a lease within the bound whose start cannot be read still counts (a player started an hour ago, the OS not saying)
+  const fresh = lothLease(b.slot(), "loth2800-5150-aa00bb11.json", 5150, "2026-12-19T10:18:00Z", "s0");
+  pids.set(5150, true);
+  await refused(() => b.h["players/install"](ME, { player: first }), 409, /\(pid 5150\)/);
+  assert.ok(fs.existsSync(fresh));
+});
+
+test("w9939: a lease whose pid answers only EPERM counts only when its start time is read and fits", async (t) => {
+  const born = new Map<number, number>();
+  const answer = { fail: false };
+  const b = broker(t, {
+    deps: {
+      host: LOTH,
+      now: () => AT_1118,
+      alive: (pid) => (pid === 40792 ? "eperm" : false),
+      startedAt: async () => {
+        if (answer.fail) throw new Error("WMI stalled");
+        return born;
+      },
+    },
+  });
+  const first = macBuild(path.join(b.sandbox, "A"));
+  const second = macBuild(path.join(b.sandbox, "B"), "a different build");
+  await b.h["players/install"](ME, { player: first });
+  const written = "2026-12-19T10:18:00Z"; // an hour old: inside the age bound, so only EPERM decides
+  // its start is read and is the lease's own player's: it counts, and stays
+  let f = lothLease(b.slot(), "loth2800-40792-17c16724.json", 40792, written, "40b355dd");
+  born.set(40792, Date.parse(written) - 5000);
+  await refused(() => b.h["players/install"](ME, { player: second }), 409, /\(pid 40792\)/);
+  assert.ok(fs.existsSync(f));
+  // the query leaves it out: EPERM alone is no live player
+  born.clear();
+  assert.equal(((await b.h["players/install"](ME, { player: second })) as { filled: boolean }).filled, true);
+  assert.ok(!fs.existsSync(f));
+  assert.ok(b.log.some((l) => /pid 40792 answers only EPERM and its start time cannot be read; removed it \(w9939\)/.test(l)), b.log.join("\n"));
+  // the query fails: EPERM alone still is none
+  f = lothLease(b.slot(), "loth2800-40792-17c16724.json", 40792, written, "40b355dd");
+  answer.fail = true;
+  assert.equal(((await b.h["players/install"](ME, { player: first })) as { filled: boolean }).filled, true);
+  assert.ok(!fs.existsSync(f));
+});
+
+test("w9939: the lease sweep removes dead local leases in every slot, even one nobody calls about", async (t) => {
+  const root = tmp(t);
+  const pids = new Map<number, boolean | "eperm">([[7001, true]]);
+  const log: string[] = [];
+  const now = Date.parse("2026-12-19T11:18:00Z");
+  const broker2 = playersBroker({
+    root,
+    host: LOTH,
+    sandboxPath: () => undefined,
+    copy: async () => undefined,
+    removeTree: async (d) => fs.rmSync(d, { recursive: true, force: true }),
+    launch: async () => ({ refused: "not in this test" }),
+    alive: (pid) => pids.get(pid) ?? false,
+    startedAt: async () => new Map([[7001, Date.parse("2026-12-19T11:00:00Z")]]),
+    log: (l) => log.push(l),
+    now: () => now,
+  });
+  const s20 = path.join(root, "players", "slot2-0");
+  const s21 = path.join(root, "players", "slot2-1");
+  fs.mkdirSync(path.join(root, "players", "slot4-0"), { recursive: true }); // no leases/ at all
+  lothLease(s20, "loth2800-40792-17c16724.json", 40792, "2026-12-14T12:56:00Z", "40b355dd");
+  lothLease(s20, "loth2800-11872-0a1b2c3d.json", 11872, "2026-12-14T09:02:00Z", "8b595652");
+  lothLease(s20, "loth2800-7001-99887766.json", 7001, "2026-12-19T11:00:05Z", "live0001"); // a running player's own
+  put(path.join(s20, "leases", "elsewhere.json"), JSON.stringify({ pid: 4242, host: "hostB", session: "sx" }));
+  put(path.join(s20, "leases", "half.json"), "{ not json"); // half-written: left for its writer
+  lothLease(s21, "loth2800-27340-4e5f6a7b.json", 27340, "2026-12-16T21:40:00Z", "9075c7c5");
+  assert.equal(await broker2.sweepLeases(), 3);
+  assert.deepEqual(leaseNames(s20), ["elsewhere.json", "half.json", "loth2800-7001-99887766.json"]);
+  assert.deepEqual(leaseNames(s21), []);
+  assert.equal(await broker2.sweepLeases(), 0, "nothing left to remove");
+  assert.equal(log.filter((l) => /removed it \(w9939\)/.test(l)).length, 3);
 });

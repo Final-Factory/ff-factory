@@ -496,7 +496,7 @@ export class AutoCompactor {
       this.save(s, undefined);
       console.warn(`auto-compact ${id} (${s.info.title}): attempt ${o.attempts} of ${MAX_COMPACT_ATTEMPTS} failed (${err}); given up, tried again after a later turn`);
       this.sessions.note(id, `FF Factory gave up compacting this conversation after ${o.attempts} attempts (the last failed: ${err}). It tries again after a later turn, ${RETRY_AFTER_MS / 60_000} minutes from now at the earliest; the messages that waited for it go now.`);
-      setImmediate(() => this.sessions.drain());
+      setImmediate(() => this.sessions.drainSliced());
       return;
     }
     const wait = this.retryDelaysMs[Math.min(o.attempts, this.retryDelaysMs.length) - 1];

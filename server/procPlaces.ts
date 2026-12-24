@@ -29,7 +29,8 @@ type Done = (r: { code: number; stdout: string }) => void;
 const answer = (resolve: Done) => (err: Error | null, stdout: string | Buffer) =>
   resolve({ code: err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as unknown as { code: number }).code : -1) : 0, stdout: String(stdout ?? '') });
 // Each program named literally (server/safeGit.test.ts, w5541: no spawn of a program a variable names).
-const lsof = (args: string[]) => new Promise<{ code: number; stdout: string }>((resolve) => void execFile('lsof', args, OPTS, answer(resolve)));
+// In the C locale lsof escapes every byte of a name that is not ASCII, and no path compares equal to it (w10659).
+const lsof = (args: string[]) => new Promise<{ code: number; stdout: string }>((resolve) => void execFile('lsof', args, { ...OPTS, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } }, answer(resolve)));
 const powershell = (args: string[]) => new Promise<{ code: number; stdout: string }>((resolve) => void execFile('powershell.exe', args, OPTS, answer(resolve)));
 
 /** lsof's -F output (`p<pid>`, `f<fd>`, `n<name>` lines) as places: the first txt is the executable. */

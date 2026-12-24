@@ -24,6 +24,8 @@ test('w3764: a worker takes a slot on its branch, keeps it, and the next worker 
   const cfg = fs.readFileSync(path.join(root, 'ffu-sandboxes', 'slot1', '.cargo', 'config.toml'), 'utf8');
   assert.match(cfg, /^\[build\]$/m);
   assert.match(cfg, /^incremental = false$/m, 'w5499: a slot builds with incremental off, as ffu CI does');
+  for (const c of ['ffu-server', 'ffu-client']) assert.ok(cfg.includes(`[profile.dev.package.${c}]\nopt-level = 0\n`), `w10332: ${c} builds unoptimised`);
+  assert.doesNotMatch(cfg, /ffu-sim|profile\.release|profile\.bench/, 'w10332: the sim and release builds keep their levels');
   assert.ok(cfg.includes(`target-dir = ${JSON.stringify(slotTarget(root, id).split(path.sep).join('/'))}`), cfg);
   // w7904: binaries run through the slot's own copy of FF Factory's test runner, on the node FF Factory runs.
   const runner = path.join(root, 'ffu-sandboxes', 'slot1', '.cargo', 'ffu-test-runner.ts');
@@ -67,11 +69,12 @@ test("w3764: a stopped holder's slot frees itself when its work is pushed, and w
 test("w5991: ffu-slot's own git runs no hook but on a push, and keeps the caller's config entries", () => {
   const env = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_VALUE_0: 'c' };
   const e = slotGitEnv(['-C', 'x', 'checkout', '--quiet', 'feat'], env);
-  assert.equal(e.GIT_CONFIG_COUNT, '2');
+  assert.equal(e.GIT_CONFIG_COUNT, '3'); // w10397: and maintenance.auto=false
   assert.equal(e.GIT_CONFIG_KEY_0, 'a.b');
   assert.equal(e.GIT_CONFIG_KEY_1, 'core.hooksPath');
   assert.ok(fs.statSync(e.GIT_CONFIG_VALUE_1 ?? '').isFile(), 'a regular file: git finds no hook there');
-  assert.equal(slotGitEnv(['push', '--quiet', 'origin', 'x'], env), env, "a push keeps git-lfs's pre-push");
+  const push = slotGitEnv(['push', '--quiet', 'origin', 'x'], env);
+  assert.ok(!Object.values(push).includes('core.hooksPath'), "a push keeps git-lfs's pre-push");
 });
 
 test('w3764: no new slot below the free-disk floor, and take prints the lines eval runs', (t) => {
@@ -152,7 +155,7 @@ test('w5885: a waiting holder keeps its slot for the short-wait grace, then give
   const early = at(root, 'bbbb2222', NOW + FFU_SLOT_WAIT_GRACE_MS - 60_000, { live: ['aaaa1111', 'bbbb2222'], owners });
   assert.equal(ffuSlotMain(['take'], early), 4, 'inside the grace a waiting holder keeps it');
   const said = early.said.join('');
-  assert.match(said, /which waits, used 29 min ago/);
+  assert.match(said, new RegExp(`which waits, used ${Math.round((FFU_SLOT_WAIT_GRACE_MS - 60_000) / 60_000)} min ago`));
   assert.match(said, /Do not build ffu anywhere else/, 'the refusal says to wait');
   assert.doesNotMatch(said, /Build in your temp folder|ffu-target/, 'and no longer says to build in the temp folder');
   const late = at(root, 'bbbb2222', NOW + FFU_SLOT_WAIT_GRACE_MS + 60_000, { live: ['aaaa1111', 'bbbb2222'], owners });

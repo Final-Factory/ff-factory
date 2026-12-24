@@ -704,7 +704,7 @@ test('w741: a DONE carries a Learned: line; without one it is refused and the wo
   const s1 = worker('s1');
   o.workerTurnEnded(s1, 'Merged.\nDONE: w1');
   assert.equal(get('w1').status, 'active');
-  assert.match(get('w1').log.join('\n'), /said DONE, refused: say what it taught you: add a line `Learned: <the file or PR where you wrote it down>` or `Learned: nothing new`/);
+  assert.match(get('w1').log.join('\n'), /said DONE, refused: say what it taught you: add a line `Learned: <the file or PR where you wrote it down>`, `Learned: problem: <what got in the way, where>` or `Learned: nothing new`/);
   o.workerTurnEnded(s1, 'Merged.\nDONE: w1\n**Learned:** nothing new');
   assert.equal(get('w1').status, 'done', 'markdown around the line is fine');
   // w704: closed on unit tests, reopened by its person: the DONE names the check that would have caught it.

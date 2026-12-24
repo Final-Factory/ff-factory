@@ -104,7 +104,7 @@ export function readChildFence(appDir: string): ChildFence | undefined {
 }
 
 /** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's. */
-const COPIED = ['workerFence', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
+const COPIED = ['ffuTakeAdmissionMode', 'workerFence', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
 
 /** The machine-wide managers a parent runs for the whole machine (runners, CI hooks, bench quiet): off in a child. */
 const MACHINE_WIDE_OFF = {
@@ -117,13 +117,16 @@ const MACHINE_WIDE_OFF = {
   ciHookRestart: 'off',
   licenseClientHeal: 'off',
   runnerEnvHeal: 'off',
+  runnerListenerHeal: 'off',
   benchQuiet: 'off',
   runnerFirstMode: 'off',
+  runnerTargetMode: 'off',
   ffuFirstSweepMode: 'off',
   helperHeal: 'off',
   liveRunGuard: 'off',
   ffuTakeSweepMode: 'off',
   deadSlotCacheMode: 'off',
+  idleSlotCacheFloorMode: 'off',
 } as const;
 
 /**
@@ -131,10 +134,11 @@ const MACHINE_WIDE_OFF = {
  * fence of the machine; no tray, no clean-up and no leftover reaper (as a test install beside a computer's main one, w1596:
  * they read the whole machine, which is the parent's); light folders only (no game sandbox, no Unity editor). Exported for tests.
  */
-export function childConfig(parent: DaemonConfig, project: string, cap: number, root: string): DaemonConfig {
+export function childConfig(parent: DaemonConfig, project: string, cap: number, root: string, parentAppDir?: string): DaemonConfig {
   const f = childFiles(root);
   const copied: Record<string, unknown> = {};
   for (const k of COPIED) if (parent[k] !== undefined) copied[k] = parent[k];
+  const resolvedParentAppDir = parentAppDir ?? parent.appDir ?? (parent.root ? path.join(parent.root, 'daemon') : undefined);
   return {
     ...copied,
     ...MACHINE_WIDE_OFF,
@@ -142,6 +146,8 @@ export function childConfig(parent: DaemonConfig, project: string, cap: number, 
     id: parent.id,
     token: '',
     root,
+    ...(parent.root ? { parentRoot: parent.root } : {}),
+    ...(resolvedParentAppDir ? { parentAppDir: resolvedParentAppDir } : {}),
     repoPath: path.join(root, 'repo'),
     parentAdmission: f.channel,
     rpcKeyFile: path.join(f.secrets, 'daemon-rpc.key'),
@@ -602,7 +608,7 @@ export class ChildDaemons {
   private writeConfig(c: Child) {
     const f = childFiles(c.root);
     fs.mkdirSync(f.appDir, { recursive: true });
-    const cfg = c.rec.profile === 'full' ? fullChildConfig(this.d.cfg, c.rec.project, c.rec.cap, c.root) : childConfig(this.d.cfg, c.rec.project, c.rec.cap, c.root);
+    const cfg = c.rec.profile === 'full' ? fullChildConfig(this.d.cfg, c.rec.project, c.rec.cap, c.root) : childConfig(this.d.cfg, c.rec.project, c.rec.cap, c.root, path.resolve(this.d.appDir));
     fs.writeFileSync(f.config, JSON.stringify(cfg, null, 2), { mode: 0o600 });
   }
 

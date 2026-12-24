@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import type { SessionManager } from './sessions.ts';
 import type { Store } from './store.ts';
 import type { Sandbox, SessionInfo } from '../shared/types.ts';
@@ -20,6 +19,11 @@ interface WakeRecord {
 /** Tries to deliver a wake whose session could not be started (the agent limit, the host guard): once a minute. */
 const RETRIES = 10;
 
+/** w10772: how long due wakes are delivered before the event loop gets a turn. */
+export const WAKE_SLICE = { ms: 50 };
+
+type Pending = { timer: NodeJS.Timeout } & WakeRecord;
+
 /**
  * Timed wake-ups (docs: the wake_me tools). An agent that wants to check back later ends its turn;
  * after N minutes it gets a message with its own note. Plus the orchestrator's optional heartbeat:
@@ -31,7 +35,16 @@ export class Waker {
   private readonly sessions: SessionManager;
   private readonly store: Store;
   private readonly file?: string;
-  private readonly timers = new Map<string, { timer: NodeJS.Timeout } & WakeRecord>();
+  private readonly timers = new Map<string, Pending>();
+  /**
+   * w10772: due wakes waiting for the loop's next turn, in the order they came due. Node runs every due timer in one go, and
+   * each delivery starts a turn and saves two files: 3.0 s of a 5.4 s freeze on 2026-12-24. A waiting wake stays in
+   * `timers` (and in the file) until it is delivered.
+   */
+  private due: { sessionId: string; tries: number; wake: Pending }[] = [];
+  /** When the running stretch of deliveries ends; undefined: none runs. */
+  private sliceEnd?: number;
+  clock: () => number = () => performance.now();
   /** Per orchestrator woken by the heartbeat: when it last was, and since when its person's workers are busy. */
   private readonly lastBeat = new Map<string, number>();
   private readonly busySince = new Map<string, number>();
@@ -73,6 +86,7 @@ export class Waker {
   close() {
     for (const t of this.timers.values()) clearTimeout(t.timer);
     this.timers.clear();
+    this.due = [];
   }
 
   cancel(sessionId: string) {
@@ -133,9 +147,38 @@ export class Waker {
   private arm(sessionId: string, w: WakeRecord, tries = 0, delay = Math.max(0, w.at - this.now())) {
     const old = this.timers.get(sessionId);
     if (old) clearTimeout(old.timer);
-    const timer = setTimeout(() => this.fire(sessionId, tries), delay);
+    const timer = setTimeout(() => this.comeDue(sessionId, tries, wake), delay);
     timer.unref?.();
-    this.timers.set(sessionId, { timer, ...w });
+    const wake: Pending = { timer, ...w };
+    this.timers.set(sessionId, wake);
+  }
+
+  /** w10772: deliver a due wake now, or on a later turn of the loop when this one's stretch is used up or others wait. */
+  private comeDue(sessionId: string, tries: number, wake: Pending) {
+    if (this.sliceEnd === undefined) this.openSlice();
+    if (this.due.length || this.clock() >= this.sliceEnd!) this.due.push({ sessionId, tries, wake });
+    else this.fire(sessionId, tries);
+  }
+
+  private openSlice() {
+    this.sliceEnd = this.clock() + WAKE_SLICE.ms;
+    setImmediate(() => this.nextSlice());
+  }
+
+  private nextSlice() {
+    this.sliceEnd = undefined;
+    if (!this.due.length) return;
+    this.openSlice();
+    do {
+      const { sessionId, tries, wake } = this.due.shift()!;
+      // Cancelled, replaced or fired early while it waited: this one is no longer the session's wake.
+      if (this.timers.get(sessionId) !== wake) continue;
+      try {
+        this.fire(sessionId, tries);
+      } catch (e) {
+        console.error(`wake_me: delivering the check-in of ${sessionId}:`, e);
+      }
+    } while (this.due.length && this.clock() < this.sliceEnd!);
   }
 
   private save() {

@@ -383,3 +383,81 @@ test('a copy ensureAgentRust placed against the pinned digest is the one pinnedR
   fs.writeFileSync(agentRustStamp(root), JSON.stringify(st));
   assert.deepEqual(pinnedRustReady(root, 'x64'), { ok: true, why: 'stamped' });
 });
+
+function holding(held: (p: string) => boolean): () => void {
+  const orig = fs.rmSync;
+  (fs as { rmSync: typeof fs.rmSync }).rmSync = ((p: fs.PathLike, o?: fs.RmOptions) => {
+    if (held(String(p))) throw Object.assign(new Error(`EPERM, Permission denied: '${String(p)}'`), { code: 'EPERM' });
+    return orig(p, o);
+  }) as typeof fs.rmSync;
+  return () => void ((fs as { rmSync: typeof fs.rmSync }).rmSync = orig);
+}
+
+test('w9567: a put-aside rust.old-* copy held by a running cargo/rustc does not fail the install: the new copy is placed and stamped, the old one stays and a later run removes it once nothing holds it', async () => {
+  const root = tmp();
+  const tools = path.join(root, 'tools');
+  const now = Date.now();
+  const first = rust();
+  first.d.now = () => now - 10_000;
+  await ensureAgentRust(root, first.d);
+  // BEAST, 2026-12-17: an explicit ACE on tools\rust triggered a replacement while cargo/rustc still ran from the old copy.
+  const { d, said } = rust({ own: { '': 'BEAST\\rydin:(OI)(CI)(F)' } });
+  d.now = () => now;
+  let stillHeld = true;
+  const restore = holding((p) => stillHeld && /rust\.old-\d+$/.test(p));
+  try {
+    assert.deepEqual(await ensureAgentRust(root, d), { dir: agentRustDir(root), status: 'installed' });
+    assert.ok(!said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+    assert.ok(said.some((l) => l.includes(`rust.old-${now}`) && l.includes('still held (EPERM)')), said.join('\n'));
+    assert.deepEqual(fs.readdirSync(tools).sort(), ['rust', 'rust.json', `rust.old-${now}`]);
+    const next = rust();
+    next.d.now = () => now + 60_000;
+    assert.equal((await ensureAgentRust(root, next.d))?.status, 'current', 'the new copy is the stamped one');
+    assert.deepEqual(next.urls, []);
+    assert.ok(fs.existsSync(path.join(tools, `rust.old-${now}`)), 'a fresh put-aside copy is never removed by a tidy');
+    // An hour on, still held: it stays, and the run says so without a WARNING.
+    const later = rust();
+    later.d.now = () => now + LEFTOVER_MS + 60_000;
+    assert.equal((await ensureAgentRust(root, later.d))?.status, 'current');
+    assert.ok(later.said.some((l) => l.includes(`rust.old-${now}`) && l.includes('still held')), later.said.join('\n'));
+    assert.ok(!later.said.some((l) => l.startsWith('WARNING')), later.said.join('\n'));
+    assert.ok(fs.existsSync(path.join(tools, `rust.old-${now}`)));
+  } finally {
+    restore();
+  }
+  // The holder has exited: the next run removes it.
+  stillHeld = false;
+  const healed = rust();
+  healed.d.now = () => now + LEFTOVER_MS + 120_000;
+  assert.equal((await ensureAgentRust(root, healed.d))?.status, 'current');
+  assert.deepEqual(fs.readdirSync(tools).sort(), ['rust', 'rust.json']);
+  assert.ok(!healed.said.some((l) => l.includes('still held')), healed.said.join('\n'));
+});
+
+test('w9567: leftover rust.old-* copies of earlier runs are removed once an hour old, and one still held stays without a WARNING', async () => {
+  const root = tmp();
+  const tools = path.join(root, 'tools');
+  const now = Date.now();
+  const first = rust();
+  first.d.now = () => now - 3 * LEFTOVER_MS;
+  await ensureAgentRust(root, first.d);
+  const stale = [`rust.old-${now - 2 * LEFTOVER_MS}`, `rust.old-${now - LEFTOVER_MS - 1}`, `rust-${PINNED_RUST.toolchain}.part-${now - 2 * LEFTOVER_MS}`];
+  const held = `rust.old-${now - 3 * LEFTOVER_MS}`;
+  const fresh = `rust.old-${now - 1000}`;
+  for (const n of [...stale, held, fresh]) {
+    fs.mkdirSync(path.join(tools, n, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(tools, n, 'bin', 'rustup.exe'), 'old');
+  }
+  const { d, said, urls } = rust();
+  d.now = () => now;
+  const restore = holding((p) => p.endsWith(held));
+  try {
+    assert.equal((await ensureAgentRust(root, d))?.status, 'current');
+  } finally {
+    restore();
+  }
+  assert.deepEqual(urls, [], 'the stamped copy is kept');
+  assert.deepEqual(fs.readdirSync(tools).sort(), ['rust', 'rust.json', fresh, held].sort());
+  assert.ok(said.some((l) => l.includes(held) && l.includes('still held')), said.join('\n'));
+  assert.ok(!said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+});

@@ -17,6 +17,7 @@ export const PAGE_OMITTED_SESSION_FIELDS = [
   'sdkSessionId',
   'ranAs',
   'ranFor',
+  'ranGithubFor',
   'ranOn',
   'sdkCostUsd',
   'agySdkCostUsd',
@@ -326,6 +327,27 @@ export class SessionRevs {
       out[id] = report === undefined ? [this.revs.get(id) ?? 0, key] : [this.revs.get(id) ?? 0, key, report ? 1 : 0];
     }
     return { v: 1, epoch: this.boot, rev: this.rev, past: this.past, sessions: out };
+  }
+
+  /**
+   * w10825: JSON.stringify(this.saved(sessions)) in slices (yielding every `sliceMs`), so a background save shortly after
+   * startup does not synchronously hash all ~14k pending sessions in one multi-second event-loop block.
+   */
+  async savedAsync(sessions: ReadonlyMap<string, SessionInfo>, sliceMs = 25): Promise<string> {
+    const out: SavedRevs['sessions'] = {};
+    let start = performance.now();
+    for (const [id, s] of sessions) {
+      if (performance.now() - start >= sliceMs) {
+        await new Promise<void>((r) => setImmediate(r));
+        start = performance.now();
+      }
+      this.check(id);
+      let key = this.keys.get(id);
+      if (key === undefined) this.keys.set(id, (key = contentKey(s)));
+      const report = this.reports.get(id);
+      out[id] = report === undefined ? [this.revs.get(id) ?? 0, key] : [this.revs.get(id) ?? 0, key, report ? 1 : 0];
+    }
+    return JSON.stringify({ v: 1, epoch: this.boot, rev: this.rev, past: this.past, sessions: out });
   }
 }
 

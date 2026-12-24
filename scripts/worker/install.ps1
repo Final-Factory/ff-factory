@@ -123,11 +123,11 @@
   slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at
   the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER FfuCacheShare
-  With -Update (w8814, a prototype on LothDesktop only): set daemon.json's ffuCacheShare, as ops_worker machine_update
-  ffu_cache_share does, every OS. on: ffu slots on this machine share one cargo home (<root>/cache/ffu-shared/cargo) and one
-  sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is
-  deleted; off or unset: each slot keeps its own, as before. Takes effect at the daemon's next start. Left out: the install
-  keeps what it has.
+  With -Update (w8814/w9593): set daemon.json's ffuCacheShare, as ops_worker machine_update ffu_cache_share does, every OS.
+  cargo: ffu slots share one cargo home (<root>/cache/ffu-shared/cargo) while keeping each slot's target warm on release and
+  the existing sccache store; on: also shares one sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS)
+  and deletes a released slot's target folder; off or unset: each slot keeps its own, as before. Takes effect at the daemon's
+  next start. Left out: the install keeps what it has.
 .PARAMETER RustBuildJobs
   With -Update (w5768, docs/worker-caps.md): cap the parallel rustc and linker jobs of every worker this machine's daemon starts, as
   ops_worker machine_update rust_build_jobs does, every OS: a whole number from 1 to 256 is written as daemon.json's
@@ -148,7 +148,7 @@
 
 .PARAMETER FfuTakeAdmission
   With -Update (w8726): set daemon.json's ffuTakeAdmissionMode (ffu-slot take's admission by projected disk need, every OS), as ops_worker
-  machine_update ffu_take_admission does. off, warn or on; the default is warn, which only logs "would wait"; on makes a take wait
+  machine_update ffu_take_admission does. off, warn or on; the default is on (w10363); warn only logs "would wait"; on makes a take wait
   (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 
 .PARAMETER RunnerTargetCap
@@ -281,6 +281,7 @@ param(
     [ValidateSet('warn', 'on')][string]$HostRestage,
     [ValidateSet('off', 'warn', 'on')][string]$LongRuns,
     [ValidateSet('off', 'warn', 'enforce')][string]$RunnerEnvHeal,
+    [ValidateSet('off', 'warn', 'enforce')][string]$RunnerListenerHeal,
     [ValidateSet('off', 'refuse')][string]$WorkerSsh,
     [ValidateSet('off', 'warn')][string]$LiveRunGuard,
     [ValidateSet('off', 'configs', 'home', 'path', 'configs+path', 'home+path')][string]$WorkerIsolation,
@@ -289,7 +290,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
     [ValidateSet('off', 'on', 'start')][string]$FfuSlotLease,
-    [ValidateSet('off', 'on')][string]$FfuCacheShare,
+    [ValidateSet('off', 'cargo', 'on')][string]$FfuCacheShare,
     [string]$RustBuildJobs,
     [ValidateSet('off', 'warn', 'on')][string]$FfuTakeSweep,
     [ValidateSet('off', 'warn', 'on')][string]$FfuFirstSweep,
@@ -587,6 +588,7 @@ if ($Update) {
     if ($HostRestage) { $argv += @('--host-restage', $HostRestage) }
     if ($LongRuns) { $argv += @('--long-runs', $LongRuns) }
     if ($RunnerEnvHeal) { $argv += @('--runner-env-heal', $RunnerEnvHeal) }
+    if ($RunnerListenerHeal) { $argv += @('--runner-listener-heal', $RunnerListenerHeal) }
     if ($WorkerSsh) { $argv += @('--worker-ssh', $WorkerSsh) }
     if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
     if ($WorkerIsolation) { $argv += @('--worker-isolation', $WorkerIsolation) }

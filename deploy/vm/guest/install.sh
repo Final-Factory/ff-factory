@@ -358,7 +358,7 @@ fi
 
 log "10/10 systemd units"
 c=""
-for u in fff-portal.service fff-health.service fff-health.timer fff-update.path fff-update.service fff-backup.service fff-base-refresh.service fff-base-refresh.timer fff-cell@.service fff-cell-apply.path fff-cell-apply.service; do
+for u in fff-portal.service fff-health.service fff-health.timer fff-update.path fff-update.service fff-backup.service fff-base-refresh.service fff-base-refresh.timer fff-cell@.service fff-cell-apply.path fff-cell-apply.service fff-migrate-h4.path fff-migrate-h4.service; do
   c+=$(write_file "/etc/systemd/system/$u" 0644 <"$here/units/$u")
 done
 c+=$(render_unit "$here/units/fff-backup.timer.in" BACKUP_TIME | write_file /etc/systemd/system/fff-backup.timer 0644)
@@ -371,7 +371,7 @@ fi
 c+=$(write_file /etc/systemd/system/tailscaled.service.d/10-fff-restart.conf 0644 <"$here/units/tailscaled-restart.conf")
 [ -z "$c" ] || run_cmd systemctl daemon-reload
 # The cells themselves are enabled one by one by fff-cell create; the path unit answers the hub's requests (w8913).
-run_cmd systemctl enable fff-portal.service fff-health.timer fff-update.path fff-backup.timer fff-base-refresh.timer fff-cell-apply.path
+run_cmd systemctl enable fff-portal.service fff-health.timer fff-update.path fff-backup.timer fff-base-refresh.timer fff-cell-apply.path fff-migrate-h4.path
 # Every critical unit starts at boot (w698): enable is idempotent, and a unit that stays disabled is one that does not come
 # back after a reboot (the unit list is FFF_CRITICAL_UNITS in lib.sh, which fff-watchdog and deploy/vm/test/fff-units.test.sh
 # read too). tailscaled is the package's unit: its postinst enables it, but this does not rely on that.
@@ -389,7 +389,7 @@ if [ "$DRY_RUN" != 1 ]; then
   log "enabled at boot: ${FFF_CRITICAL_UNITS[*]}"
 fi
 if [ "$START" = 1 ]; then
-  run_cmd systemctl start fff-update.path fff-health.timer fff-backup.timer fff-base-refresh.timer fff-cell-apply.path
+  run_cmd systemctl start fff-update.path fff-health.timer fff-backup.timer fff-base-refresh.timer fff-cell-apply.path fff-migrate-h4.path
   if { [ -n "$c" ] || [ "$url_changed" = 1 ]; } && portal_active; then
     log "$([ -n "$c" ] && echo "units changed" || echo "publicUrl changed"): restarting the portal with a drain"
     run_cmd /usr/local/sbin/fffctl restart --drain-minutes 5

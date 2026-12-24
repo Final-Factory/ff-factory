@@ -6,13 +6,12 @@ import { POST_TARGETS } from '../shared/ffboxPost.ts';
 import { z } from 'zod';
 import { WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import os from 'node:os';
-import path from 'node:path';
 import { sandboxGuard } from './guard.ts';
 import { factoryInstalls, type PrivacyContext } from './privacyGuard.ts';
 import { portalDropReader } from './rerunGuard.ts';
 import { localPluginEnv } from './pluginPaths.ts';
 import { editorBenchGateFor, GATE_HOOK_TIMEOUT_S } from '../machine/editorBenchGate.ts';
-import { foreignTimedHold, ownTimedHold, readCrashHold, readTimedAsk } from '../machine/benchLock.ts';
+import { foreignTimedHold, ownTimedHold, readBenchRefusal, readCrashHold, readTimedAsk, readWorkBars } from '../machine/benchLock.ts';
 import { personHoldReason } from '../machine/personPlay.ts';
 import { closedRefusalFor } from '../machine/benchTurn.ts';
 import { writeLockSpawner } from '../machine/writeLock.ts';
@@ -42,7 +41,7 @@ export const REPORT_FILTER = {
 };
 /** test_history's arguments (w4922, server/testHistory.ts QueryArgs), for workers and orchestrators alike. */
 export const TEST_HISTORY_ARGS = {
-  query: z.enum(TEST_HISTORY_QUERIES).describe('summary, slowest, false_positives, detections, never_caught, failures, test, local_runs, sql, set_label (a hand label), or relabel (recompute the labeller\'s own local fp labels with today\'s rules; a dry run unless dryRun is false).'),
+  query: z.enum(TEST_HISTORY_QUERIES).describe('summary, slowest, false_positives, detections, never_caught, failures, test, local_runs, gate_tuning, ci_scoreboard (today vs prev 7d, change, top causes by cost, before/after for compareDate/comparePr), ci_breaks (main breaks by cause), ci_markers, ci_mark (mark a merged change on the trend), sql, set_label, or relabel.'),
   days: z.number().int().min(1).max(3650).optional().describe('The window in days; default 30.'),
   limit: z.number().int().min(1).max(200).optional().describe('At most this many rows; default 20 (sql: 200).'),
   sources: z.array(z.enum(TEST_HISTORY_SOURCES)).max(5).optional().describe('Only runs of these sources; default all.'),
@@ -58,7 +57,10 @@ export const TEST_HISTORY_ARGS = {
   failureId: z.number().int().min(1).optional().describe('set_label: the failure (failure_id in query failures).'),
   dryRun: z.boolean().optional().describe('relabel: report only (the default); false writes and logs every change.'),
   batch: z.string().max(40).optional().describe('relabel: undo this batch (its id as the write reported it).'),
-  reason: z.string().max(500).optional().describe('set_label: what shows it (a re-run, the commit that fixed it).'),
+  reason: z.string().max(500).optional().describe('set_label: what shows it (a re-run, the commit that fixed it). ci_mark: short label for the marked change.'),
+  compareDate: z.string().max(40).optional().describe('ci_scoreboard / ci_mark: ISO date/time ("2026-12-22") for before/after comparison or trend marker.'),
+  comparePr: z.number().int().min(1).optional().describe('ci_scoreboard / ci_mark: PR number for before/after comparison or trend marker.'),
+  includeRetired: z.boolean().optional().describe('ci_scoreboard: include retired metrics\' retained history.'),
 };
 import { DESCRIPTION_CHARS, LABEL_INPUT_CHARS, MAX_OPTIONS, MEDIA_CHARS, MIN_OPTIONS } from '../shared/ask.ts';
 import { CARD_QUESTION_CHARS, MAX_ASKS } from '../shared/questionCard.ts';
@@ -89,16 +91,41 @@ export const questionsShape = (bare = false) => {
   };
   const words = d(`ONE plain question of at most ${CARD_QUESTION_CHARS} characters (its stills aside), readable without opening anything; no file paths, PR lists or ids. A still: ![what](<absolute path>).`);
   const label = d('A full-sentence answer in their voice, sent as their words; never just "Yes". Over 90 characters it is shortened and the full text goes in its description.');
-  const desc = d('One line: what it means.');
+  const desc = d('One line: what it changes and what it costs/saves (or "not measured"). Prefer structured changes + cost fields.');
+  const changes = d('Structured: what picking this option changes, in a few plain words (w9238).');
+  const cost = d('Structured: what it costs or saves with basis, or "not measured" / "no change" (w9238).');
   const rec = d('true on the ONE you recommend.');
+  const stillShape = z.object({
+    path: str(400, 1, d('Published portal path (/srv/fff/review/...) from publish_review.')),
+    look_at: str(200, 1, d('What to look at or compare in this still ("jagged vs smooth station edges").')),
+    sides: str(120, 0, d('Which side is which in a comparison ("left: off, right: 2x").')).optional(),
+  });
+  const stills = z.array(stillShape).max(4).optional().describe('Structured stills/clips (<=4): portal assembles each into a captioned preview (w9238).');
   const options = z.array(
-    z.object({
-      label: str(LABEL_INPUT_CHARS, 1, label),
-      description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
-      recommended: rec ? z.boolean().optional().describe(rec) : z.boolean().optional(),
-    }),
+    bare
+      ? z.object({
+          label: str(LABEL_INPUT_CHARS, 1, label),
+          description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
+          recommended: z.boolean().optional(),
+        })
+      : z.object({
+          label: str(LABEL_INPUT_CHARS, 1, label),
+          description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
+          changes: str(160, 0, changes).optional(),
+          cost: str(120, 0, cost).optional(),
+          stills,
+          recommended: rec ? z.boolean().optional().describe(rec) : z.boolean().optional(),
+        }),
   );
-  const asks = z.array(z.object({ question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words), options: bare ? options : options.min(MIN_OPTIONS).max(MAX_OPTIONS) }));
+  const asks = z.array(
+    bare
+      ? z.object({ question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words), options })
+      : z.object({
+          question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words),
+          stills,
+          options: options.min(MIN_OPTIONS).max(MAX_OPTIONS),
+        }),
+  );
   return bare ? asks : asks.min(1).max(MAX_ASKS);
 };
 
@@ -279,6 +306,8 @@ export const CATALOG = {
         z.object({
           title: z.string().min(1).max(160).describe('The request title, as its dashboard row shows it: "w2194 stage 1: the dragon model and rig".'),
           brief: z.string().min(1).max(4000).describe('The brief as a new worker needs it, whole: what to build, where the design is (file and commit), what done is, what it waits for.'),
+          repo: z.string().max(120).optional().describe('The repository the work is in, "owner/name" ("Final-Factory/ffu", "Final-Factory/FinalFactory" for the game). Default: your own request\'s; set it when this item is in another one (w10341).'),
+          attachments: z.array(z.string().max(40)).max(10).optional().describe('Ids of files the new request takes along ("att_k2m9x0q7p3a1"): yours from publish_attachment, or your request\'s own. Naming an id only in the brief attaches nothing (w10341).'),
         }),
       )
       .min(1)
@@ -307,7 +336,8 @@ export const CATALOG = {
     who: z.string().min(1).max(120).describe('Whose action it waits on: a name ("Ben"), several separated by commas, or "a reviewer".'),
     what: z.string().min(1).max(400).describe('What they must do, in a line ("reboot the m3 and log in: FileVault asks for a password").'),
     questions: questionsShape().describe(`What their card on the dashboard asks: ONE question per decision (several decisions: one each, at most ${MAX_ASKS}, a card each, w6925), each with 2 to 4 full-sentence answers as buttons, your pick marked recommended, each answer's description saying what it does and costs (time, spend, risk). An action ("reboot the m3") is a question too: "Have you rebooted the m3 and logged in?" with "Done: the m3 is back" / "Not today". Stills and clips go in as ![what](<path>) previews, by the path publish_review answers (a path on your own machine shows on no card); pull requests, ids and report text stay in your report.`),
-    about: z.string().min(1).max(WAIT_LINE_CHARS).describe('What the request is and why you ask now, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead; the fix is ready and needs your go"); shown under the question, above the answers. Not the title again; an id or a PR number is no word (w7369: at least 8 plain words).'),
+    about: z.string().min(1).max(WAIT_LINE_CHARS).optional().describe('What the request is and why you ask now, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead; the fix is ready and needs your go"); shown under the question, above the answers. Not the title again; an id or a PR number is no word (w7369: at least 8 plain words).'),
+    what_changed: z.string().min(1).max(WAIT_LINE_CHARS).optional().describe('Alias for about: what changed and why it matters now, in one plain line (w9238).'),
     after: z.string().min(1).max(WAIT_LINE_CHARS).describe('What happens once they answer ("I merge the fix and it ships in the next dev build"; "I build the picked look and bring you its clip").'),
     request: z.string().max(16).optional().describe('The request ("w665") it is about, when you serve several; default: all of them.'),
     decided_override: z.string().max(300).optional().describe('Only after a refusal that their note already decided it (w2085), or that their own notes on the request may settle a question (w2756): what those notes leave open, for each question. Logged on the request.'),
@@ -400,11 +430,11 @@ export const CATALOG = {
     file: z.string().max(260).optional().describe('One file inside the zip, exactly as the report lists it (e.g. "logs/Player.log"). Default: the whole zip.'),
     diagnosis: z.string().max(120).optional().describe('Instead of the zip: one file FFBox\'s diagnosis of the report kept, by its name (e.g. "summary.md"); list_ffbox_files what "diagnosis" lists them.'),
     run: z.number().int().min(1).optional().describe('With diagnosis: which diagnosis run (default the newest that kept the file).'),
-    game: z.enum(['ff', 'ffu']).optional().describe('ff: a Final Factory report (default). ffu: a Final Factory Universe (FFU) report, which FFBox keeps apart.'),
+    game: z.enum(['ff', 'ffu', 'unknown']).optional().describe('ff: a Final Factory report (default). ffu: a Final Factory Universe (FFU) report, which FFBox keeps apart. unknown: one FFBox could not place.'),
   },
   /** docs/ffbox.md, "Release symbols and diagnosis files" (w1542). The portal asks FFBox; nothing on the machine is read. */
   list_ffbox_files: {
-    what: z.enum(['symbols', 'reports', 'diagnosis', 'threads', 'open_threads']).describe('symbols: the release symbol store (every version, or with version its files). reports: players\' crash, desync and hang reports. diagnosis (needs id): the files FFBox\'s diagnosis of one report kept. threads: the Discord threads created in #bug-reports and dev_bug_reports between since and until, each with its URL, channel, title, created time, FFBox conversation id and verdict. open_threads: every open thread of #bug_reports, dev_bug_reports and #feedback_and_suggestions with its opening post (author, time, files, text), paged with offset and limit.'),
+    what: z.enum(['symbols', 'reports', 'diagnosis', 'threads', 'open_threads', 'archived_threads']).describe('symbols: the release symbol store (every version, or with version its files). reports: players\' crash, desync and hang reports. diagnosis (needs id): the files FFBox\'s diagnosis of one report kept. threads: the Discord threads created in #bug-reports and dev_bug_reports between since and until, each with its URL, channel, title, created time, FFBox conversation id and verdict. open_threads: every open thread of #bug_reports, dev_bug_reports and #feedback_and_suggestions with its opening post (author, time, files, text), paged with offset and limit. archived_threads: the closed threads of #bug_reports or dev_bug_reports back to the oldest (February 2024), paged with before and limit; with thread, that thread\'s opening post and replies.'),
     version: z.string().max(64).optional().describe('symbols: one release\'s files, e.g. "1.0.0.0". reports: that game version exactly.'),
     commit: z.string().max(40).optional().describe('symbols: the builds made from this commit (7 to 40 hex digits).'),
     name: z.string().max(128).optional().describe('symbols: files whose name holds this, any case (e.g. "burst"); searches every version without version.'),
@@ -412,12 +442,14 @@ export const CATALOG = {
     app: z.string().max(16).optional().describe('symbols: main or demo.'),
     id: z.string().max(64).optional().describe('reports: only this report. diagnosis, required: the report id, e.g. 20261003T101500Z-crash-3a9f01c2d4.'),
     kind: z.enum(['any', 'crash', 'desync', 'hang']).optional().describe('reports only (default any).'),
-    game: z.enum(['ff', 'ffu']).optional().describe('reports only: ff, Final Factory\'s reports (default), or ffu, Final Factory Universe\'s (FFU), which FFBox keeps apart.'),
+    game: z.enum(['ff', 'ffu', 'unknown']).optional().describe('reports only: ff, Final Factory\'s reports (default), ffu, Final Factory Universe\'s (FFU), which FFBox keeps apart, or unknown, those FFBox could not place.'),
     since: z.string().max(40).optional().describe('reports: received from this ISO time with a zone. threads: created from this ISO time with a zone, e.g. 2026-10-28T22:44:00Z (default 7 days ago).'),
     until: z.string().max(40).optional().describe('reports: received up to this ISO time with a zone. threads: created up to this time (default now).'),
-    channel: z.string().max(64).optional().describe('threads and open_threads: one channel by its alias as the list shows it (default every bug channel; open_threads also the feedback channel).'),
-    thread: z.string().max(25).optional().describe('open_threads only: one thread by its Discord id, with its whole opening post (up to 4000 characters).'),
-    limit: rangedNumber(1, 500, 'How many (symbols default 200, reports default 20, threads default 200, open_threads default 20 and at most 50); a page also stops at about 40 KB.').optional(),
+    channel: z.string().max(64).optional().describe('threads and open_threads: one channel by its alias as the list shows it (default every bug channel; open_threads also the feedback channel). archived_threads: bug_reports (default) or dev_bug_reports.'),
+    before: z.string().max(40).optional().describe('archived_threads: the next page, as the last one gave it: an ISO time with a zone (threads archived before it), or with thread a message id (the messages before it).'),
+    after: z.string().max(25).optional().describe('archived_threads with thread: the messages after this message id, as the last page gave it.'),
+    thread: z.string().max(25).optional().describe('open_threads: one thread by its Discord id, with its whole opening post (up to 4000 characters). archived_threads: that thread\'s messages, oldest first, open or closed.'),
+    limit: rangedNumber(1, 500, 'How many (symbols default 200, reports default 20, threads default 200, open_threads default 20 and at most 50, archived_threads default 50 and at most 100); a page also stops at about 40 KB.').optional(),
     offset: rangedNumber(0, 100000, 'Skip this many, for the next page (the answer says it).').optional(),
   },
   /** docs/ffbox.md, "Release symbols and diagnosis files" (w1542). The portal fetches the parts from FFBox; the daemon the file. */
@@ -502,7 +534,7 @@ export const CATALOG = {
     state: z
       .union([LIVE_STATE, z.array(LIVE_STATE).min(1).max(WORK_LIVE_STATES.length)])
       .optional()
-      .describe('Only requests in these live states: working (mid-turn, or between turns with its own work going), sleeping (its worker is stopped until its own check-in and holds no sandbox, agent slot or job), waiting (on input: a person must act), queued (capacity only), blocked (on a thing: another request, a deploy, a machine, a usage limit, a lock, a time, CI), paused (its worker set it aside for another request), followup (merged, follow-up pending), stalled.'),
+      .describe('Only requests in these live states: working (mid-turn, or between turns with its own work going), sleeping (its worker is stopped until its own check-in and holds no sandbox, agent slot or job), waiting (on input: a person must act), queued (capacity only, or not decided by the dispatcher yet), blocked (on a thing: another request, a deploy, a machine, a usage limit, a lock, a time, CI), paused (its worker set it aside for another request), followup (merged, follow-up pending), stalled.'),
     person: z.string().max(64).optional().describe('Only the requests of this person (user id or display name).'),
     offset: rangedNumber(0, undefined, 'Skip this many matching requests (the next page).').optional(),
     limit: rangedNumber(1, 50, 'Requests per page, default 20; a page also stops at 40,000 characters.').optional(),
@@ -745,7 +777,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   })());
   // w3758: a worker with a vault GitHub token keeps the token's last calls for the portal's CI waits and merges, and hears
   // when one command of its own spent hundreds of them (server/ghSpendHook.ts).
-  const spend = spec.env?.GH_TOKEN ? ghSpendHooks(rateLimitReader(spec.env.GH_TOKEN)) : undefined;
+  // w9813: and its commands that would fan GitHub calls out in parallel are refused (server/ghFanOut.ts).
+  const spend = spec.env?.GH_TOKEN ? ghSpendHooks(rateLimitReader(spec.env.GH_TOKEN), Date.now, { env: agentEnv }) : undefined;
   const hooks = [
     sandboxGuard({
       sandboxId: g.id,
@@ -776,6 +809,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       ...(g.workerRoot ? { personBusy: () => personHoldReason(g.workerRoot) } : {}),
       // w3740: no game player for a request whose player or timed leg here last took the machine down, until a person says yes.
       ...(g.workerRoot ? { crashHeld: () => readCrashHold(g.workerRoot, agentEnv.FF_SESSION_ID) } : {}),
+      // w9771: enforce noGpuWork, noLoadTests, and refused exclusive bench-lock guards (even when a brief names this machine).
+      ...(g.workerRoot ? { workBars: () => readWorkBars(g.workerRoot), benchRefusal: () => readBenchRefusal(g.workerRoot, agentEnv.FF_SESSION_ID) } : {}),
       // w1829: no Unity MCP call into an editor another worker's timed run closed; it says why and when it comes back.
       ...(g.workerRoot ? { benchClosed: () => closedRefusalFor(g.workerRoot, g.id) } : {}),
       // w1923: no timing measurement (an editor snippet reading a clock, a Performance test, a profiler capture) without an

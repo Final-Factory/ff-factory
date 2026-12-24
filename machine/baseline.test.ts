@@ -170,16 +170,18 @@ test('w6899: with the daemon\'s folder, the baseline probes the python the daemo
   assert.deepEqual(toolCommands({ ...o, env: {}, exists: (p) => p === own }).python, [own, ['--version']]);
 });
 
-test("w7004: every pin is the version the repo places: node, python, git, and the Agent SDK's claude", () => {
+test("w7004/w10137: every pinned tool matches the repo's source, and claude is unpinned (tracks the Agent SDK) while staying in ROOT_TOOLS", () => {
   const sh = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'tools.sh'), 'utf8');
   const shVar = (k: string) => new RegExp(`^${k}=(\\S+)$`, 'm').exec(sh)?.[1];
-  const sdk = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'package.json'), 'utf8')) as { claudeCodeVersion: string };
+  const sdk = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'package.json'), 'utf8')) as { claudeCodeVersion?: string };
+  assert.ok(sdk.claudeCodeVersion, 'Agent SDK declares claudeCodeVersion');
   for (const os of ['win32', 'darwin', 'linux'] as const) {
     const pins = PINNED_TOOLS[os];
     assert.equal(`v${pins.daemonNode}`, AGENT_NODE.version, os);
     assert.equal(`v${pins.agentNode}`, AGENT_NODE.version, os);
     assert.equal(pins.python, DAEMON_PYTHON.version, os);
-    assert.equal(pins.claude, sdk.claudeCodeVersion, os);
+    assert.equal(pins.claude, undefined, `${os}: claude is not hardcoded in PINNED_TOOLS (w10137)`);
+    assert.ok(ROOT_TOOLS[os].includes('claude'), `${os}: claude stays in ROOT_TOOLS so agents run it from ffw`);
     assert.ok(ROOT_TOOLS[os].includes('uv') && ROOT_TOOLS[os].includes('gh'), os);
     assert.equal(pins.gh, PINNED_GH.version, os);
     assert.equal(pins.agy, PINNED_AGY.version, os);
@@ -210,9 +212,9 @@ test('w7004: pinnedToolsLine names each tool off its pin or not run from the roo
   const b = (tools: Record<string, string>) => ({ tools, flags: {} });
   assert.equal(
     pinnedToolsLine('win32', b({ claude: '2.1.312', 'claude.from': 'profile', uv: '0.11.26', 'uv.from': 'profile', gh: '2.102.0', 'gh.from': 'system', python: '3.13.17', 'python.from': 'ffw' })),
-    'off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; gh 2.102.0, not the pinned 2.106.0, from system; uv 0.11.26, not the pinned 0.13.10, from profile',
+    'off the pins: gh 2.102.0, not the pinned 2.106.0, from system; uv 0.11.26, not the pinned 0.13.10, from profile; claude from profile',
   );
-  assert.equal(pinnedToolsLine('win32', b({ claude: '2.1.323', 'claude.from': 'ffw', git: '2.56.1.windows.1', 'git.from': 'ffw' })), undefined);
+  assert.equal(pinnedToolsLine('win32', b({ claude: '2.1.355', 'claude.from': 'ffw', git: '2.56.1.windows.1', 'git.from': 'ffw' })), undefined);
   // git and bash from the system are expected on a Mac or Linux, and their version has no pin there.
   assert.equal(pinnedToolsLine('linux', b({ git: '2.43.0', 'git.from': 'system', bash: '5.2', 'bash.from': 'system' })), undefined);
   assert.equal(pinnedToolsLine('darwin', b({ daemonNode: '26.5.0' })), 'off the pins: daemonNode 26.5.0, not the pinned 24.22.1');

@@ -1186,7 +1186,7 @@ export function gitExecFileSync(args: string[], opts?: ExecFileSyncOptions): str
 export function gitExecFileSync(args: string[], opts: ExecFileSyncOptions = {}): string | Buffer {
   const f = gitFenceSync(args, { cwd: cwdOf(opts), env: opts.env });
   if (f.refused !== undefined) throw refusedError(args, f.refused);
-  return execFileSync('git', f.args, { ...opts, env: f.env });
+  return execFileSync('git', f.args, { windowsHide: true, ...opts, env: f.env });
 }
 
 export function gitSpawnSync(args: string[], opts: SpawnSyncOptionsWithStringEncoding): SpawnSyncReturns<string>;
@@ -1198,7 +1198,7 @@ export function gitSpawnSync(args: string[], opts: SpawnSyncOptions = {}): Spawn
     const as = (x: string) => (opts.encoding && opts.encoding !== 'buffer' ? x : Buffer.from(x));
     return { pid: 0, output: [null, as(''), as(err)], stdout: as(''), stderr: as(err), status: REFUSED_EXIT, signal: null };
   }
-  return spawnSync('git', f.args, { ...opts, env: f.env });
+  return spawnSync('git', f.args, { windowsHide: true, ...opts, env: f.env });
 }
 
 /** spawn('git', ...) with the fence; the scan runs synchronously so the child is returned at once. */
@@ -1206,7 +1206,7 @@ export function gitSpawn(args: string[], opts?: SpawnOptionsWithoutStdio): Child
 export function gitSpawn(args: string[], opts: SpawnOptions): ChildProcess;
 export function gitSpawn(args: string[], opts: SpawnOptions = {}): ChildProcess {
   const f = gitFenceSync(args, { cwd: cwdOf(opts), env: opts.env });
-  return spawn('git', f.args, { ...opts, env: f.env });
+  return spawn('git', f.args, { windowsHide: true, ...opts, env: f.env });
 }
 
 /**
@@ -1218,6 +1218,6 @@ export function gitExecFile(args: string[], opts: Omit<ThreadExecOptions, 'encod
   gitFence(args, { cwd: opts.cwd, env: opts.env }).then((f) =>
     f.refused !== undefined
       ? cb(refusedError(args, f.refused), '', refusedStderr(f.refused))
-      : execFileOffThread('git', f.args, { ...opts, encoding: 'utf8', env: f.env }, (e, out, err) => cb(e, String(out ?? ''), String(err ?? ''))),
+      : execFileOffThread('git', f.args, { windowsHide: true, ...opts, encoding: 'utf8', env: f.env }, (e, out, err) => cb(e, String(out ?? ''), String(err ?? ''))),
   );
 }

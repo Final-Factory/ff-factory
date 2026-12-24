@@ -94,7 +94,7 @@ export const JOIN_PATHS = new Set(['/machine/join', '/join', ...Object.keys(SCRI
  * cmd.exe needs. The URL is checked here too, since it goes into a command line: an origin with no quote or space.
  */
 export function windowsInstaller(template: string, portalUrl: string, code = ''): string {
-  if (!/^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?$/.test(portalUrl)) throw new Error(`not a portal URL: ${portalUrl}`);
+  if (!/^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?(\/p\/[a-z0-9-]+)?$/.test(portalUrl)) throw new Error(`not a portal URL: ${portalUrl}`);
   if (!/^[0-9A-Z-]*$/.test(code)) throw new Error('a join code is digits, capital letters and dashes');
   return template.split(PORTAL_URL_MARK).join(portalUrl).split(JOIN_CODE_MARK).join(code).replace(/\r?\n/g, '\r\n');
 }

@@ -62,33 +62,80 @@ interface StretchFit {
   mape?: number;
 }
 
-/** Fit usage units per 1% of quota across busy stretches (Δpct >= 1% in the same reset window with Δunits > 0). */
+/**
+ * Fit usage units per 1% of quota across busy stretches (Δpct >= 1% in the same reset window with Δunits > 0).
+ * Advances an anchor across flat polls (Δpct === 0) so spend accumulated while an integer percentage stays unchanged
+ * is included in the stretch rather than dropped.
+ */
 export function fitStretches(
   samples: readonly { atMs: number; pct: number; resetsAt?: string }[],
   unitsBetween: (fromMs: number, toMs: number) => number,
 ): StretchFit {
-  const stretches: { dPct: number; dUnits: number }[] = [];
+  if (samples.length < 2) return { stretches: 0 };
+  const all: { dPct: number; dUnits: number; onEdge: boolean; resetGroup: number; contiguous: boolean }[] = [];
+  let anchor = samples[0];
+  let anchorOnEdge = false;
+  let resetGroup = 0;
+  let prevPushedEndMs = -1;
   for (let i = 1; i < samples.length; i++) {
-    const prev = samples[i - 1];
     const cur = samples[i];
-    if (cur.atMs <= prev.atMs) continue;
-    if (!sameResetWindow(prev.resetsAt, cur.resetsAt)) continue;
-    const dPct = cur.pct - prev.pct;
+    if (cur.atMs <= anchor.atMs) continue;
+    if (!sameResetWindow(anchor.resetsAt, cur.resetsAt) || cur.pct < anchor.pct) {
+      anchor = cur;
+      anchorOnEdge = false;
+      resetGroup++;
+      continue;
+    }
+    const dPct = cur.pct - anchor.pct;
     if (dPct < 1) continue;
-    const dUnits = unitsBetween(prev.atMs, cur.atMs);
-    if (!(dUnits > 0)) continue;
-    stretches.push({ dPct, dUnits });
+    const dUnits = unitsBetween(anchor.atMs, cur.atMs);
+    if (dUnits > 0) {
+      all.push({ dPct, dUnits, onEdge: anchorOnEdge, resetGroup, contiguous: anchor.atMs === prevPushedEndMs });
+      prevPushedEndMs = cur.atMs;
+    }
+    anchor = cur;
+    anchorOnEdge = true;
   }
-  if (!stretches.length) return { stretches: 0 };
+  if (!all.length) return { stretches: 0 };
+  // Drop a 1%-tick startup stretch (where anchor was the first observed poll, not an integer boundary transition)
+  // once we have >= 3 clean edge-to-edge stretches.
+  const edgeOnly = all.filter((s) => s.onEdge);
+  const stretches = !all[0].onEdge && all[0].dPct === 1 && edgeOnly.length >= 3 ? edgeOnly : all;
   const sumUnits = stretches.reduce((a, x) => a + x.dUnits, 0);
   const sumPct = stretches.reduce((a, x) => a + x.dPct, 0);
   const unitsPerPct = sumPct > 0 ? sumUnits / sumPct : undefined;
   if (!unitsPerPct || stretches.length < 2) {
     return { unitsPerPct, stretches: stretches.length };
   }
+  // Coalesce contiguous same-reset-window 1%-tick stretches when total observed % is large enough so single-turn
+  // timestamp jitter across integer 1% boundaries averages out instead of inflating MAE/MAPE.
+  const minStepPct = sumPct >= 20 ? 5 : sumPct >= 9 ? 3 : 1;
+  const evalStretches: { dPct: number; dUnits: number; resetGroup: number; contiguousTail: boolean }[] = [];
+  if (minStepPct > 1) {
+    let cur: { dPct: number; dUnits: number; resetGroup: number; contiguousFromPrev: boolean } | undefined;
+    for (const s of stretches) {
+      if (cur && s.resetGroup === cur.resetGroup && s.contiguous && cur.dPct < minStepPct) {
+        cur.dPct += s.dPct;
+        cur.dUnits += s.dUnits;
+      } else {
+        if (cur) evalStretches.push({ dPct: cur.dPct, dUnits: cur.dUnits, resetGroup: cur.resetGroup, contiguousTail: cur.contiguousFromPrev });
+        cur = { dPct: s.dPct, dUnits: s.dUnits, resetGroup: s.resetGroup, contiguousFromPrev: s.contiguous };
+      }
+    }
+    if (cur) {
+      const prev = evalStretches.at(-1);
+      if (prev && cur.dPct < minStepPct && cur.resetGroup === prev.resetGroup && cur.contiguousFromPrev) {
+        prev.dPct += cur.dPct;
+        prev.dUnits += cur.dUnits;
+      } else {
+        evalStretches.push({ dPct: cur.dPct, dUnits: cur.dUnits, resetGroup: cur.resetGroup, contiguousTail: cur.contiguousFromPrev });
+      }
+    }
+  }
+  const scored = evalStretches.length >= 2 ? evalStretches : stretches;
   let absErrSum = 0;
   let relErrSum = 0;
-  for (const s of stretches) {
+  for (const s of scored) {
     const pred = s.dUnits / unitsPerPct;
     const err = Math.abs(pred - s.dPct);
     absErrSum += err;
@@ -97,8 +144,8 @@ export function fitStretches(
   return {
     unitsPerPct,
     stretches: stretches.length,
-    maePct: Math.round((absErrSum / stretches.length) * 100) / 100,
-    mape: Math.round((relErrSum / stretches.length) * 1000) / 1000,
+    maePct: Math.round((absErrSum / scored.length) * 100) / 100,
+    mape: Math.round((relErrSum / scored.length) * 1000) / 1000,
   };
 }
 
@@ -145,35 +192,76 @@ export class QuotaCalibrationStore {
   recordSample(s: QuotaSample): void {
     if (s.weeklyPct === undefined && s.fiveHourPct === undefined) return;
     const key = s.account;
+    // w9697: if a sign-in was renamed (e.g. agy-ben -> vault-ben-4), merge the old key's history and aliases into the new key
+    // when any incoming alias (such as agy:<fingerprint>) already belongs to an existing entry of the same provider.
+    let mergedAliases: string[] | undefined = s.aliases ? [...s.aliases] : undefined;
+    if (s.aliases?.length) {
+      const incoming = new Set(s.aliases.map((a) => a.toLowerCase()));
+      for (const [oldKey, oldList] of [...this.byAccount]) {
+        if (oldKey === key) continue;
+        const matchesOld = oldList.some(
+          (x) => x.provider === s.provider && x.aliases?.some((a) => incoming.has(a.toLowerCase())),
+        );
+        if (!matchesOld) continue;
+        const cur = this.byAccount.get(key) ?? [];
+        const moved = oldList.map((x) => ({
+          ...x,
+          account: key,
+          aliases: [...new Set([...(x.aliases ?? []), oldKey])],
+        }));
+        const combined = [...moved, ...cur].sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
+        this.byAccount.set(key, combined);
+        this.byAccount.delete(oldKey);
+        mergedAliases = [...new Set([...(mergedAliases ?? []), oldKey])];
+        this.file.changed();
+      }
+    }
+    const sample: QuotaSample = mergedAliases ? { ...s, aliases: mergedAliases } : s;
     const list = this.byAccount.get(key) ?? [];
     const last = list.at(-1);
-    const tMs = Date.parse(s.at) || this.now();
+    const tMs = Date.parse(sample.at) || this.now();
     if (
       last &&
       tMs - (Date.parse(last.at) || 0) < DEDUPE_MS &&
-      last.weeklyPct === s.weeklyPct &&
-      last.fiveHourPct === s.fiveHourPct &&
-      last.weeklyResetsAt === s.weeklyResetsAt &&
-      last.fiveHourResetsAt === s.fiveHourResetsAt
+      last.weeklyPct === sample.weeklyPct &&
+      last.fiveHourPct === sample.fiveHourPct &&
+      last.weeklyResetsAt === sample.weeklyResetsAt &&
+      last.fiveHourResetsAt === sample.fiveHourResetsAt
     ) {
       return;
     }
-    list.push(s);
+    list.push(sample);
     const cutoff = this.now() - RETENTION_MS;
     const trimmed = list.filter((x) => (Date.parse(x.at) || 0) >= cutoff).slice(-MAX_SAMPLES_PER_ACCOUNT);
     this.byAccount.set(key, trimmed);
     this.file.changed();
   }
 
-  samplesFor(account: string): QuotaSample[] {
-    const direct = this.byAccount.get(account);
-    if (direct?.length) return direct;
+  /** Resolve an account key or persisted alias (e.g. a rotated `account agy:<fp>` or renamed `Antigravity sign-in agy-ben`) back to its canonical plan key. */
+  canonicalAccount(account: string): string | undefined {
+    if (this.byAccount.has(account)) return account;
     const low = account.toLowerCase();
+    const bare = low.replace(/^account /, '').replace(/^antigravity sign-in /, '').split(/\s+/)[0];
     for (const [k, list] of this.byAccount) {
-      if (k.toLowerCase() === low) return list;
-      if (list.some((s) => s.aliases?.some((a) => a.toLowerCase() === low))) return list;
+      const kl = k.toLowerCase();
+      if (kl === low || kl === bare) return k;
+      if (
+        list.some((s) =>
+          s.aliases?.some((a) => {
+            const al = a.toLowerCase();
+            return al === low || al === bare;
+          }),
+        )
+      ) {
+        return k;
+      }
     }
-    return [];
+    return undefined;
+  }
+
+  samplesFor(account: string): QuotaSample[] {
+    const k = this.canonicalAccount(account);
+    return k ? (this.byAccount.get(k) ?? []) : [];
   }
 
   latestFor(account: string): QuotaSample | undefined {

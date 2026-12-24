@@ -13,19 +13,21 @@ import type { Auth } from './auth.ts';
 import { HUB_USER, signHeaders, type Reach } from './cellIdentity.ts';
 import { clientAddress } from './clientAddress.ts';
 import { BADGE_MAX_AGE_MS, checkBadgeAnswer, checkNoticesAnswer, NOTICE_MAX_AGE_MS, relayedNotice } from './cellNotices.ts';
+import { checkMasterOutboxAnswer, type OutboxMasterMessage } from '../shared/masterMessage.ts';
 import type { Notice } from './notify.ts';
 import { checkMachineLink, type MachineLinkMode } from './machineLinkGate.ts';
 import { cellSecret, type CellTarget, type Projects } from './projects.ts';
 import { tailnetOnly } from './remoteChat.ts';
 import type { LentClaude } from './vault.ts';
 import type { UserRole } from '../shared/types.ts';
+import { ACCOUNT_LEASE_REFRESH_MS, checkCellAccountEventsAnswer, type CellAccountEventsAnswer, type HubAccountStatePayload, type HubUserPrefsPayload } from './accountBroker.ts';
 
 /** The CSP every file the portal hands out gets (index.ts's FileReply; §4.2 forces it on a cell's non-JSON answers). */
 export const FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
 
-/** The paths the hub passes on (§4.2, w8946); anything else under /p/<id>/ is the hub's own (the page, S2b). */
-const CELL_PATH = /^\/p\/([^/]+)\/(api|ws|live|mcp|machine|provider)(\/.*)?$/;
-export type CellKind = 'api' | 'ws' | 'live' | 'mcp' | 'machine' | 'provider';
+/** The paths the hub passes on (§4.2, w8946, w9516); anything else under /p/<id>/ is the hub's own (the page, S2b). */
+const CELL_PATH = /^\/p\/([^/]+)\/(api|ws|live|mcp|machine|join|provider)(\/.*)?$/;
+export type CellKind = 'api' | 'ws' | 'live' | 'mcp' | 'machine' | 'join' | 'provider';
 
 /** Bearer token pass-through modes: machine tokens (`ffm_`), scoped intake keys (`ffsb_`), or FFBox provider token. */
 export type PassBearer = 'machine' | 'intake' | 'provider' | false;
@@ -170,8 +172,6 @@ export function reachOf(req: Pick<http.IncomingMessage, 'headers' | 'socket'>): 
 export const NO_LOGIN = { status: 401, body: { error: 'login required' } } as const;
 export const NO_KEY = { status: 401, body: { error: 'API key required' } } as const;
 export const NO_PROJECT = { status: 404, body: { error: 'no such project' } } as const;
-/** What a cell answers a bad machine credential with (index.ts's /machine HTTP routes, machines.ts's upgrade). */
-export const NO_MACHINE = { status: 401, body: { error: 'a valid machine token is required' } } as const;
 /** A cell that does not answer, or answers what the hub will not pass on; it names no project (S2a review, L2). */
 const NOT_REACHABLE = { error: 'the project is not reachable' } as const;
 /**
@@ -198,11 +198,19 @@ export interface CellProxyDeps {
   now?: () => number;
   /** S2c: send a cell's notice to the phones of the people who hold a grant to project `id` (Notifier.relay). */
   relay?: (id: string, n: Notice, users: string[] | undefined) => void;
+  /** w10694: deliver a project-orchestrator message polled from cell `id` to the same person's master orchestrator. */
+  relayMaster?: (id: string, name: string, msg: OutboxMasterMessage) => Promise<void> | void;
   /**
    * w8926 (docs/vault.md §17): the Claude entries the hub lends the cell (server/claudeLending.ts lentFor), sent as PUT
    * /internal/claude with the people and settings; an empty list takes back what was lent. Absent: nothing is sent.
    */
   claude?: (cell: CellTarget) => LentClaude[] | undefined;
+  /** w10805: hub-authoritative account state (usage, marks, refusals, agy health/cap, other-cell live counts; zero secrets). */
+  accountState?: (cell: CellTarget) => HubAccountStatePayload | undefined;
+  /** w10805: per-user model lists & pool preferences for this cell's people (PUT /internal/user-prefs). */
+  userPrefs?: (cell: CellTarget, people: string[]) => HubUserPrefsPayload | undefined;
+  /** w10805: handle account events (markOut, markRefused, rateLimit) and live occupancy polled from a cell. */
+  onAccountEvents?: (cellId: string, answer: CellAccountEventsAnswer) => void;
 }
 
 interface Piped {
@@ -216,6 +224,9 @@ interface Piped {
 
 /** How often the hub sends each cell its people and settings again even when nothing changed (a restarted cell). */
 const RESEND_MS = 10 * 60_000;
+/** Bounded backoff for transient `{ probe: true }` failures (status 0 / 5xx): 15 s -> 30 s -> 60 s (w10803). */
+const CLAUDE_PROBE_BACKOFF_MIN_MS = 15_000;
+const CLAUDE_PROBE_BACKOFF_MAX_MS = 60_000;
 
 export class CellProxy {
   private readonly d: CellProxyDeps;
@@ -226,11 +237,18 @@ export class CellProxy {
   private readonly sent = new Map<string, { at: number; body: string }>();
   /** The cells that answered PUT /internal/claude with a 404 (a cell older than w8926), logged once each. */
   private readonly noClaudeRoute = new Set<string>();
+  /** w10805: cells that answered PUT /internal/account-state or PUT /internal/user-prefs with 404 (older than w10805), logged once each. */
+  private readonly noAccountStateRoute = new Set<string>();
+  private readonly noUserPrefsRoute = new Set<string>();
   /**
    * The cells that answered the hub's `{probe: true}` with a 200 since it last saw them fail: only they are sent a token.
    * A cell older than w8926 (404) or one whose vault key is missing (503) never is.
    */
   private readonly claudeReady = new Set<string>();
+  /** w10803: per-cell bounded backoff after a transient `{ probe: true }` failure (status 0 or 5xx). */
+  private readonly claudeProbeBackoff = new Map<string, { fails: number; retryAt: number }>();
+  /** w10803: worker machines each cell reported as enrolled when answering `{ probe: true }`. */
+  private readonly claudeCellMachines = new Map<string, string[]>();
   /** The cells the hub sent no list because its own vault key could not open the entries, logged once each. */
   private readonly claudeHeld = new Set<string>();
   private readonly log: (line: string) => void;
@@ -345,6 +363,12 @@ export class CellProxy {
       if (!this.d.auth.account(who.user)) return answer(401, { error: 'API key refused: its login no longer exists' });
       if (!this.granted(who.user, m.id)) return say(this.refusal(who.user, m.id));
       user = who.user;
+    } else if (m.kind === 'join') {
+      // w9516: tailnet-only bootstrap scripts (/p/<id>/join, /p/<id>/join/unix.sh, ...); no login required, never leaks unknown projects.
+      const off = tailnetOnly(req, 'joining a machine');
+      if (off) return answer(403, { error: off });
+      if (!this.d.projects.cellOf(m.id)) return answer(502, NOT_REACHABLE);
+      user = '';
     } else {
       const v = checkMachineLink(req, this.d.machineLinkMode(), `HTTP /p/${m.id.slice(0, 40)}/machine`);
       if (v.refuse) return answer(403, { error: 'the daemon link is tailnet-only' });
@@ -386,7 +410,7 @@ export class CellProxy {
       this.log(`cell ${cell.id}: no hub secret: ${(e as Error).message}`);
       return answer(502, NOT_REACHABLE);
     }
-    const noNotReady = kind === 'machine' || passBearer === 'intake';
+    const noNotReady = kind === 'machine' || kind === 'join' || passBearer === 'intake';
     await new Promise<void>((resolve0) => {
       const out = this.request(cell, req.method ?? 'GET', cellPath, headers);
       // An MCP call can run for minutes: the sweep ends it when its login or its grant goes (S2a review L4).
@@ -614,6 +638,11 @@ export class CellProxy {
     void this.pushAll(true);
   }
 
+  /** w10803: worker machines a cell reported as enrolled on `{ probe: true }`. */
+  enrolledMachinesOf(id: string): string[] {
+    return this.claudeCellMachines.get(id) ?? [];
+  }
+
   /**
    * w8926: send `id`'s cell an empty list of lent Claude entries now, taking back what it holds (before the project is
    * archived, after which it gets no pushes). Undefined when it took them back or never took any (404), else why not.
@@ -623,6 +652,7 @@ export class CellProxy {
     if (!cell || !this.d.claude) return undefined;
     const r = await this.call(cell, 'PUT', '/internal/claude', { entries: [] });
     this.sent.delete(`${id} /internal/claude`);
+    this.claudeProbeBackoff.delete(id);
     return (r.status >= 200 && r.status < 300) || r.status === 404 ? undefined : String(r.status || 'unreachable');
   }
 
@@ -757,11 +787,12 @@ export class CellProxy {
 
   private async pushCell(cell: CellTarget, force: boolean): Promise<void> {
     const now = this.now();
-    const bodies: [string, object][] = [
-      ['/internal/people', { people: this.peopleOf(cell.id) }],
+    const people = this.peopleOf(cell.id);
+    const bodies: [string, object, { hashBody?: object; resendMs?: number }?][] = [
+      ['/internal/people', { people }],
       ['/internal/project', this.settingsOf(cell.id)],
     ];
-    // w8926: the lent Claude entries carry their tokens; only their hash is kept, and the body is never logged.
+    // w8926, w10805: the lent Claude/Antigravity entries carry their secrets; only their hash is kept, and the body is never logged.
     if (this.d.claude) {
       const entries = this.d.claude(cell);
       if (entries) {
@@ -772,31 +803,76 @@ export class CellProxy {
         this.log(`cell ${cell.id}: lent Claude entries held back: the hub's vault cannot open them now (its key); the cell keeps what it has`);
       }
     }
-    for (const [p, body] of bodies) {
+    // w10805: hub-authoritative account state (usage, marks, refusals, agy health/cap, occupancy; zero secrets).
+    // Hash excludes asOf/leaseExpiresAt so unchanged state only re-sends every ACCOUNT_LEASE_REFRESH_MS (2 min) to keep the 10-min lease fresh.
+    if (this.d.accountState) {
+      const st = this.d.accountState(cell);
+      if (st) bodies.push(['/internal/account-state', st, { hashBody: { claude: st.claude, agy: st.agy }, resendMs: ACCOUNT_LEASE_REFRESH_MS }]);
+    }
+    // w10805: per-user model lists & pool preferences for this cell's people.
+    if (this.d.userPrefs) {
+      const prefs = this.d.userPrefs(cell, people.map((p) => p.userId));
+      if (prefs) bodies.push(['/internal/user-prefs', prefs]);
+    }
+    for (const [p, initialBody, opts] of bodies) {
+      let body = initialBody;
       const key = `${cell.id} ${p}`;
-      const text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+      const resendMs = opts?.resendMs ?? RESEND_MS;
+      let text = createHash('sha256').update(JSON.stringify(opts?.hashBody ?? body)).digest('hex');
       const last = this.sent.get(key);
-      if (!force && last && last.body === text && now - last.at < RESEND_MS) continue;
+      if (!force && last && last.body === text && now - last.at < resendMs) continue;
       if (p === '/internal/claude' && !this.claudeReady.has(cell.id)) {
+        const back = this.claudeProbeBackoff.get(cell.id);
+        if (!force && back && now < back.retryAt) continue;
         // No token goes to a cell before it says it takes them: an older cell (404) or one with no vault key (503).
         const q = await this.call(cell, 'PUT', p, { probe: true });
         if (q.status === 404) {
+          this.claudeProbeBackoff.delete(cell.id);
           this.sent.set(key, { at: now, body: text });
           if (!this.noClaudeRoute.has(cell.id)) this.log(`cell ${cell.id}: takes no lent Claude entries yet (PUT /internal/claude answered 404; it runs code older than w8926)`);
           this.noClaudeRoute.add(cell.id);
           continue;
         }
-        if (q.status < 200 || q.status >= 300) {
-          this.sent.set(key, { at: now, body: text });
-          this.log(`cell ${cell.id}: takes no lent Claude entries now (${q.status || 'unreachable'}): ${q.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+        if (q.status === 0 || q.status >= 500) {
+          // w10803: transient failure (timeout / unreachable / 5xx) must NOT write this.sent (10 min suppression); use short bounded backoff.
+          const fails = (back?.fails ?? 0) + 1;
+          const delayMs = Math.min(CLAUDE_PROBE_BACKOFF_MAX_MS, CLAUDE_PROBE_BACKOFF_MIN_MS * 2 ** (fails - 1));
+          this.claudeProbeBackoff.set(cell.id, { fails, retryAt: this.now() + delayMs });
+          this.log(`cell ${cell.id}: takes no lent Claude entries now (${q.status || 'unreachable'}, retry in ${Math.round(delayMs / 1000)}s): ${q.body.replace(/\s+/g, ' ').slice(0, 200)}`);
           continue;
         }
+        if (q.status < 200 || q.status >= 300) {
+          this.claudeProbeBackoff.delete(cell.id);
+          this.sent.set(key, { at: now, body: text });
+          this.log(`cell ${cell.id}: takes no lent Claude entries now (${q.status}): ${q.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+          continue;
+        }
+        this.claudeProbeBackoff.delete(cell.id);
         this.noClaudeRoute.delete(cell.id);
         this.claudeReady.add(cell.id);
+        // w10803: a cell may report its directly-enrolled worker machines in its probe answer; recompute lent entries if so.
+        try {
+          const parsed = JSON.parse(q.body) as { machines?: unknown };
+          if (Array.isArray(parsed.machines)) {
+            const list = parsed.machines.filter((m): m is string => typeof m === 'string' && m.length > 0 && m.length <= 64);
+            this.claudeCellMachines.set(cell.id, list);
+            if (list.length && this.d.claude) {
+              const refreshed = this.d.claude(cell);
+              if (refreshed) {
+                body = { entries: refreshed };
+                text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+              }
+            }
+          }
+        } catch {
+          // older cell or non-JSON probe answer
+        }
       }
       const r = await this.call(cell, 'PUT', p, body);
       if (r.status >= 200 && r.status < 300) {
         this.sent.set(key, { at: now, body: text });
+        if (p === '/internal/account-state') this.noAccountStateRoute.delete(cell.id);
+        if (p === '/internal/user-prefs') this.noUserPrefsRoute.delete(cell.id);
         if ('people' in body) this.delivered.set(cell.id, new Set((body as { people: { userId: string }[] }).people.map((x) => x.userId)));
         if (p === '/internal/claude') {
           this.noClaudeRoute.delete(cell.id);
@@ -811,6 +887,14 @@ export class CellProxy {
           if (n(s.added) + n(s.adopted) + n(s.rotated) + n(s.updated) + n(s.removed) + n(s.problems))
             this.log(`cell ${cell.id}: lent Claude entries: ${n(s.added)} added, ${n(s.adopted)} taken over, ${n(s.rotated)} rotated, ${n(s.updated)} regranted, ${n(s.removed)} taken back, ${n(s.problems)} refused`);
         }
+      } else if (r.status === 404 && (p === '/internal/account-state' || p === '/internal/user-prefs')) {
+        // w10805: older cell does not support this additive broker route yet; log once and suppress until RESEND_MS or upgrade.
+        this.sent.set(key, { at: now, body: text });
+        const set = p === '/internal/account-state' ? this.noAccountStateRoute : this.noUserPrefsRoute;
+        if (!set.has(cell.id)) {
+          set.add(cell.id);
+          this.log(`cell ${cell.id}: PUT ${p} answered 404 (cell runs code older than w10805; falling back gracefully)`);
+        }
       } else {
         this.sent.delete(key);
         // Asked again with a probe before the next token goes (a cell that lost its key, or went back to older code).
@@ -824,6 +908,12 @@ export class CellProxy {
 
   /** Per cell, where the hub stands in its notice log. */
   private readonly noticeAt = new Map<string, { boot: string; seq: number }>();
+  /** w10694: per cell, where the hub stands in its master-message outbox. */
+  private readonly masterOutboxAt = new Map<string, { boot: string; seq: number }>();
+  /** w10805: per cell, where the hub stands in its account-events outbox. */
+  private readonly accountEventsAt = new Map<string, { boot: string; seq: number }>();
+  /** w10694: settable handler for polled master-outbox messages (wired once MasterInbox exists). */
+  onMasterMessage?: (id: string, name: string, msg: OutboxMasterMessage) => Promise<void> | void;
   /** Per cell, its people's "waiting on you" counts, and when the hub got them. */
   private readonly badges = new Map<string, { at: number; counts: Record<string, number> }>();
   /** w8984: when each cell last did not answer its badge poll at all (unreachable, or a 502 to 504 in front of it). */
@@ -845,7 +935,7 @@ export class CellProxy {
     }
   }
 
-  private async poll(kind: 'notices' | 'badge' | 'census', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
+  private async poll(kind: 'notices' | 'badge' | 'census' | 'master' | 'accounts', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
     await Promise.all(
       this.d.projects.cells().map(async (cell) => {
         const key = `${cell.id} ${kind}`;
@@ -877,6 +967,53 @@ export class CellProxy {
       const now = this.now();
       for (const n of a.notices) if (now - n.at < NOTICE_MAX_AGE_MS) this.d.relay?.(cell.id, relayedNotice(cell.id, name, n.notice), n.users);
       this.noticeAt.set(cell.id, { boot: a.boot, seq: a.seq });
+      return undefined;
+    });
+  }
+
+  /**
+   * w10694: Ask every cell for outbound project-orchestrator -> master-orchestrator messages queued since the last poll,
+   * validate them, and pass each to `onMasterMessage` / `relayMaster`. Cells running an older release (404) are skipped
+   * quietly until they update.
+   */
+  pollMasterOutbox(): Promise<void> {
+    const handler = this.onMasterMessage ?? this.d.relayMaster;
+    if (!handler) return Promise.resolve();
+    return this.poll('master', async (cell) => {
+      const at = this.masterOutboxAt.get(cell.id);
+      const r = await this.call(cell, 'POST', '/internal/master-outbox', at ? { boot: at.boot, after: at.seq } : {}, true);
+      if (r.status === 404) return undefined;
+      if (r.status !== 200) return `POST /internal/master-outbox failed (${r.status || 'unreachable'})`;
+      const a = checkMasterOutboxAnswer(parsed(r.body));
+      if (typeof a === 'string') return `POST /internal/master-outbox: a bad answer: ${a}`;
+      const name = this.d.projects.list().find((p) => p.id === cell.id)?.name ?? cell.id;
+      this.masterOutboxAt.set(cell.id, { boot: a.boot, seq: a.seq });
+      for (const m of a.messages) {
+        try {
+          await handler(cell.id, name, m);
+        } catch (e) {
+          this.log(`w10694: master-outbox relay from ${cell.id} (${m.id}) failed: ${(e as Error).message}`);
+        }
+      }
+      return undefined;
+    });
+  }
+
+  /**
+   * w10805: Poll every cell for account events (markOut, markRefused, rateLimit) and live account occupancy
+   * (POST /internal/account-events). Older cells returning 404 are skipped quietly.
+   */
+  pollAccountEvents(): Promise<void> {
+    if (!this.d.onAccountEvents) return Promise.resolve();
+    return this.poll('accounts', async (cell) => {
+      const at = this.accountEventsAt.get(cell.id);
+      const r = await this.call(cell, 'POST', '/internal/account-events', at ? { boot: at.boot, after: at.seq } : {}, true);
+      if (r.status === 404) return undefined;
+      if (r.status !== 200) return `POST /internal/account-events failed (${r.status || 'unreachable'})`;
+      const a = checkCellAccountEventsAnswer(parsed(r.body));
+      if (typeof a === 'string') return `POST /internal/account-events: a bad answer: ${a}`;
+      this.accountEventsAt.set(cell.id, { boot: a.boot, seq: a.seq });
+      this.d.onAccountEvents?.(cell.id, a);
       return undefined;
     });
   }
@@ -923,6 +1060,37 @@ export class CellProxy {
     const b = this.badges.get(id);
     if (!b || this.now() - b.at > BADGE_MAX_AGE_MS) return undefined;
     return b.counts[user.toLowerCase()] ?? 0;
+  }
+
+  /**
+   * w10801: Ask a cell to trigger an immediate `--only <cell>` update-all roll (POST /internal/cell-update).
+   * Cells running code older than w10801 answer 404 (logged quietly; their scheduled task still rolls them).
+   */
+  async triggerCellUpdate(cellId: string, opts: { sha?: string; immediate?: boolean } = {}): Promise<{ ok: boolean; status: number; body: string }> {
+    const cell = this.d.projects.cellOf(cellId);
+    if (!cell) return { ok: false, status: 404, body: 'no cell' };
+    const body = { ...(opts.sha ? { sha: opts.sha } : {}), immediate: opts.immediate ?? true };
+    const r = await this.call(cell, 'POST', '/internal/cell-update', body, true);
+    if (r.status >= 200 && r.status < 300) {
+      this.log(`cell ${cell.id}: triggered on-demand cell update${opts.sha ? ` for ${opts.sha.slice(0, 9)}` : ''}`);
+      return { ok: true, status: r.status, body: r.body };
+    }
+    if (r.status === 404) {
+      this.log(`cell ${cell.id}: POST /internal/cell-update answered 404 (cell runs code older than w10801; scheduled updater will roll it)`);
+      return { ok: false, status: 404, body: r.body };
+    }
+    this.log(`cell ${cell.id}: POST /internal/cell-update failed (${r.status || 'unreachable'}): ${r.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+    return { ok: false, status: r.status, body: r.body };
+  }
+
+  /** w10801: Trigger an immediate update on every configured project cell (called right after a hub deploy verifies). */
+  async triggerAllCellUpdates(opts: { sha?: string; immediate?: boolean } = {}): Promise<Array<{ id: string; ok: boolean; status: number; body: string }>> {
+    return Promise.all(
+      this.d.projects.cells().map(async (cell) => ({
+        id: cell.id,
+        ...(await this.triggerCellUpdate(cell.id, opts)),
+      })),
+    );
   }
 }
 

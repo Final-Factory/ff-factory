@@ -1,4 +1,5 @@
 import { moveRescueConfigError, type MoveRescueConfig } from './moveRescue.ts';
+import { lightCapConfigError, type LightFolderCapConfig } from './lightCap.ts';
 import { checkoutPinConfigError, type CheckoutPinConfig } from './checkoutPin.ts';
 import { portalSshConfigError, type PortalSshConfig } from './machineSsh.ts';
 import fs from 'node:fs';
@@ -53,8 +54,13 @@ export const SETTABLE_KEYS = [
   'machines.cleanup.staleOutput',
   // How often every Claude account's plan usage is polled, here and by the machines' daemons (the endpoint rate-limits).
   'usagePollMinutes',
+  // w9491: the portal's cap on each Antigravity sign-in's weekly Gemini quota (server/agyCap.ts).
+  'agyCap.weeklyPercent',
+  'agyCap.staleMinutes',
   // The address machines and the outside watchdog reach this portal at (the Tailscale Funnel URL).
   'publicUrl',
+  // Optional LAN-only HTTPS address offered in the offline/reconnecting banner when publicUrl is unreachable (w9248).
+  'lanUrl',
   // The front door (docs/identity.md), the owner's only: believe a local proxy's X-Forwarded-For/-Proto (Tailscale Funnel),
   // and whether a member's login from a new browser waits for an owner's approval ("off" or "members").
   'trustProxy',
@@ -102,6 +108,23 @@ export const SETTABLE_KEYS = [
   // (server/placeAgain.ts lightSweep): "warn" (unset: holds, journalled), "on" (does not) or "off" (holds, silent: the
   // recovery switch); null puts back "warn".
   'lightSweepLeft',
+  // w10750: conflict-aware CI queue handling (server/ciQueueWatch.ts): "on" (unset: early conflict detection while waiting
+  // + file-overlap concurrency avoidance at admission), "early" (early conflict detection only) or "off" (disabled: the
+  // recovery switch); null puts back "on".
+  'ciQueueConflicts',
+  // w10758: anti-death-spiral CI queue scaling (server/ciQueue.ts, server/ciQueueWatch.ts, server/blockerWatch.ts):
+  // "on" (unset: O(1) held-back poll skip + immediate merge on green + recheck-first admission + conflict backfill),
+  // "poll-only" (O(1) held-back poll skip only) or "off" (disabled: the recovery switch); null puts back "on".
+  'ciQueueScale',
+  // w10758: alert lothsahn's FF Factory chat when gates per merged PR rises while the PR backlog grows ("on" unset; "off" disables at once).
+  'ciDeathSpiralAlert',
+  // w10758: grouped repeat check (K=2) for already-green PRs needing pre-merge freshness rechecks ("off" unset; "on" enables, "off" disables at once).
+  'ciGroupedRecheck',
+  // w10758: limit early conflict checks to the front N held-back PRs ("off" unset = uncapped; "on" = front 5; integer 1..50).
+  'ciEarlyConflictFront',
+  // w10758: cap on automatic pre-merge freshness rechecks per (request, PR) (integer 0..5; unset = 2; null puts back 2).
+  'ciFreshRecheckMax',
+  'lightFolderCap',
   // The privacy guards (w17, docs/privacy.md), the owner's only: true or false; null puts back the default (on for every
   // factory but Final Factory).
   'privacyGuards',
@@ -251,7 +274,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciDeathSpiralAlert', 'ciGroupedRecheck', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'lightFolderCap']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -559,7 +582,8 @@ const TRUST_PROXY_ENFORCE =
 export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config, users?: readonly string[]): unknown {
   if (value === null || value === undefined) {
     // w5721: a reset to the default is a reset to enforce, so it takes the same lockout-pair check as "enforce".
-    if (key === 'machineLinkTailnet' && cfg?.trustProxy === false) throw new Error(TRUST_PROXY_ENFORCE);
+    // In cell mode (docs/multi-project.md §4.6), trustProxy is intentionally false and daemons connect through the hub.
+    if (key === 'machineLinkTailnet' && !cfg?.cellMode && cfg?.trustProxy === false) throw new Error(TRUST_PROXY_ENFORCE);
     return undefined;
   }
   switch (key) {
@@ -658,12 +682,17 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (typeof value !== 'string' || !/^https?:\/\/[^/\s]+\/?$/.test(value.trim())) throw new Error("publicUrl is the portal's base URL, e.g. https://<host>.<tailnet>.ts.net");
       return value.trim().replace(/\/+$/, '');
     }
+    case 'lanUrl': {
+      if (value === null || value === undefined || value === '') return undefined;
+      if (typeof value !== 'string' || !/^https?:\/\/[^/\s]+\/?$/.test(value.trim())) throw new Error("lanUrl is the portal's LAN base URL, e.g. https://192.168.1.10:18790 (or null to clear)");
+      return value.trim().replace(/\/+$/, '');
+    }
     case 'trustProxy': {
       if (value === true || value === 'true') return true;
       if (value === false || value === 'false') {
         // w5575: every daemon comes in through Tailscale Serve, a hop on this machine; with trustProxy off its X-Forwarded-For
         // is not believed, so under enforce each one is judged by that hop and refused.
-        if (cfg && (cfg.machineLinkTailnet === undefined || cfg.machineLinkTailnet === 'enforce')) throw new Error(TRUST_PROXY_ENFORCE);
+        if (cfg && !cfg.cellMode && (cfg.machineLinkTailnet === undefined || cfg.machineLinkTailnet === 'enforce')) throw new Error(TRUST_PROXY_ENFORCE);
         return false;
       }
       throw new Error("trustProxy is true (believe X-Forwarded-For/-Proto from a proxy on this machine, such as Tailscale Funnel) or false");
@@ -681,7 +710,7 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'machineLinkTailnet': {
       if (value === undefined || value === null) return undefined;
       if (value === 'off' || value === 'warn' || value === 'enforce') {
-        if (value === 'enforce' && cfg?.trustProxy === false) throw new Error(TRUST_PROXY_ENFORCE);
+        if (value === 'enforce' && !cfg?.cellMode && cfg?.trustProxy === false) throw new Error(TRUST_PROXY_ENFORCE);
         return value;
       }
       throw new Error('machineLinkTailnet is "warn" (log a daemon link from outside the tailnet, let it in), "enforce" (refuse it) or "off" (no check: the recovery switch); null puts back the default, "enforce"');
@@ -700,6 +729,43 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'warn' || value === 'off') return value;
       throw new Error('lightSweepLeft is "on" (a light agent folder held only by workers that left it is deleted; its daemon still refuses one with unpushed work), "warn" (such a folder is kept, and journalled once as one "on" would delete: the way back) or "off" (kept, nothing journalled); null puts back "on" (w6993, w7077)');
+    }
+    case 'ciQueueConflicts': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'early' || value === 'off') return value;
+      throw new Error('ciQueueConflicts is "on" (early conflict detection while waiting + file-overlap concurrency avoidance at admission), "early" (early conflict detection only) or "off" (disabled: the recovery switch); null puts back "on" (w10750)');
+    }
+    case 'ciQueueScale': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'poll-only' || value === 'off') return value;
+      throw new Error('ciQueueScale is "on" (O(1) held-back poll skip + immediate merge on green + recheck-first admission + conflict backfill), "poll-only" (held-back poll skip only) or "off" (disabled: the recovery switch); null puts back "on" (w10758)');
+    }
+    case 'ciDeathSpiralAlert': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'off') return value;
+      throw new Error('ciDeathSpiralAlert is "on" (alert lothsahn\'s chat when gates/merge rises while PR backlog grows) or "off" (disabled at once); null puts back "on" (w10758)');
+    }
+    case 'ciGroupedRecheck': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'off') return value;
+      throw new Error('ciGroupedRecheck is "on" (grouped K=2 repeat check for already-green PRs needing pre-merge freshness rechecks) or "off" (disabled at once; default); null puts back "off" (w10758)');
+    }
+    case 'ciEarlyConflictFront': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'off') return value;
+      if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 50) return value;
+      throw new Error('ciEarlyConflictFront is "off" (uncapped, default), "on" (front 5 held-back PRs), or an integer 1..50; null puts back "off" (w10758)');
+    }
+    case 'ciFreshRecheckMax': {
+      if (value === undefined || value === null) return undefined;
+      if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 5) return value;
+      throw new Error('ciFreshRecheckMax is an integer 0..5 (default 2; 0 disables automatic pre-merge freshness rechecks at once); null puts back 2 (w10758)');
+    }
+    case 'lightFolderCap': {
+      if (value === undefined || value === null) return undefined;
+      const err = lightCapConfigError(value);
+      if (err) throw new Error(`${err}; null puts back the default ("on" everywhere, the limit each computer's agent cap for light work)`);
+      return value;
     }
     case 'moveRescue': {
       if (value === undefined || value === null) return undefined;
@@ -749,6 +815,16 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === true || value === 'true') return true;
       if (value === false || value === 'false') return false;
       throw new Error("privacyGuards is true (workers get the privacy guard: no whole-desktop capture, no person's own files, no remote access; docs/privacy.md), false, or null for the default (on for every factory but Final Factory)");
+    }
+    case 'agyCap.weeklyPercent': {
+      const n = Number(value);
+      if (!Number.isFinite(n) || n < 0 || n > 100) throw new Error('agyCap.weeklyPercent is the share (0 to 100) of each Antigravity sign-in’s weekly Gemini quota the portal may use; 100 turns the cap off (w9491)');
+      return n;
+    }
+    case 'agyCap.staleMinutes': {
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 10 || n > 720) throw new Error('agyCap.staleMinutes is a whole number of minutes from 10 to 720: a Gemini meter older than that counts as over the cap (w9491)');
+      return n;
     }
     case 'usagePollMinutes': {
       const n = Number(value);
@@ -855,7 +931,7 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'orchestrator.routineModel': {
       const m = String(value).trim();
-      if (!/^(off|opus|sonnet|haiku|claude-[a-z0-9.-]{3,40})$/.test(m)) throw new Error('orchestrator.routineModel is a model ("claude-sonnet-5-5", "sonnet") or "off" (every coordinator turn on orchestrator.model)');
+      if (!/^(off|opus|sonnet|haiku|claude-[a-z0-9.-]{3,40})$/.test(m)) throw new Error('orchestrator.routineModel is a model ("sonnet", "opus", "haiku") or "off" (every coordinator turn on orchestrator.model)');
       return m;
     }
     case 'orchestrator.gemini': {
@@ -1085,12 +1161,12 @@ function checkStaleOutput(key: string, value: unknown): Partial<StaleOutputSetti
       return value;
     }
   })() : value;
-  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`${key} is an object such as { "mode": "dry-run" } (mode on, dry-run or off; everyHours, untouchedHours, shaBuildDays, runRetentionDays, logRetentionDays, tempHours, nightlyKeep, nightlyRoots, ffuBusyRetry off, warn or on, ffuBusyRetryMinutes, ffuSlotSweep off, warn or on)`);
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`${key} is an object such as { "mode": "dry-run" } (mode on, dry-run or off; everyHours, untouchedHours, shaBuildDays, runRetentionDays, logRetentionDays, tempHours, nightlyKeep, nightlyRoots, ffuBusyRetry off, warn or on, ffuBusyRetryMinutes, ffuSlotSweep and sceneArchives off, warn or on)`);
   const out: Record<string, unknown> = {};
   const normal = staleOutputSettings(v) as unknown as Record<string, unknown>;
   for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
     if (!(k in STALE_OUTPUT_DEFAULTS) && k !== 'nightlyRoots') throw new Error(`${key}: unknown key "${k}"; known: ${[...Object.keys(STALE_OUTPUT_DEFAULTS), 'nightlyRoots'].join(', ')}`);
-    if (JSON.stringify(normal[k]) !== JSON.stringify(x)) throw new Error(`${key}.${k}: ${JSON.stringify(x)} is not allowed (mode is on, dry-run or off; numbers in range: everyHours 1-336, untouchedHours 6-720, shaBuildDays, runRetentionDays and logRetentionDays 1-365, tempHours 1-720, nightlyKeep 1-20, ffuBusyRetryMinutes 1-60; ffuBusyRetry and ffuSlotSweep off, warn or on; nightlyRoots a list of folders)`);
+    if (JSON.stringify(normal[k]) !== JSON.stringify(x)) throw new Error(`${key}.${k}: ${JSON.stringify(x)} is not allowed (mode is on, dry-run or off; numbers in range: everyHours 1-336, untouchedHours 6-720, shaBuildDays, runRetentionDays and logRetentionDays 1-365, tempHours 1-720, nightlyKeep 1-20, ffuBusyRetryMinutes 1-60; ffuBusyRetry, ffuSlotSweep and sceneArchives off, warn or on; nightlyRoots a list of folders)`);
     out[k] = x;
   }
   return out as Partial<StaleOutputSettings>;
@@ -1236,7 +1312,7 @@ export function setMachineAppConfigFields(file: string, cfg: Config, id: string,
 export function setAppConfig(file: string, cfg: Config, key: SettableKey, value: unknown, opts: { machine?: string; users?: readonly string[] } = {}): { before: unknown; after: unknown } {
   if (!SETTABLE_KEYS.includes(key)) throw new Error(`${key} cannot be changed by an agent; allowed: ${SETTABLE_KEYS.join(', ')}`);
   // w8913 (docs/multi-project.md §3.1): a cell's publicUrl is the hub's to set, over /internal/project.
-  if (cfg.cellMode && key === 'publicUrl') throw new Error('publicUrl of a project cell is set by the hub (docs/multi-project.md §3.1)');
+  if (cfg.cellMode && (key === 'publicUrl' || key === 'lanUrl')) throw new Error(`${key} of a project cell is set by the hub (docs/multi-project.md §3.1)`);
   const perMachine = key === 'machines.githubFromVault' || key.startsWith('machines.activityPause.') || key.startsWith('machines.personPlay.') || (key.startsWith('machines.cleanup.') && key !== 'machines.cleanup.staleOutput');
   if (opts.machine !== undefined && (!perMachine || !MACHINE_KEY.test(opts.machine))) throw new Error(`machine is only for machines.githubFromVault, machines.activityPause.*, machines.personPlay.* and machines.cleanup.*, and is a machine id such as "m5"`);
   const v = normalizeSetting(key, value, cfg, opts.users);
@@ -1261,6 +1337,10 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'voice.ttsVoice') cfg.voice.ttsVoice = (v as string | undefined) ?? VOICE_DEFAULTS.ttsVoice;
   else if (key === 'hostGuard.devDriveVhdx') cfg.hostGuard.devDriveVhdx = (v as string | undefined) ?? '';
   else if (key === 'publicUrl') cfg.publicUrl = v as string | undefined;
+  else if (key === 'lanUrl') {
+    if (v === undefined) delete cfg.lanUrl;
+    else cfg.lanUrl = v as string;
+  }
   else if (key === 'trustProxy') cfg.trustProxy = v as boolean;
   else if (key === 'deviceApproval') cfg.deviceApproval = v as 'off' | 'members' | undefined;
   else if (key === 'ownerDeviceApproval') {
@@ -1280,7 +1360,14 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'ffuSlotFence') cfg.ffuSlotFence = v as 'warn' | 'on' | undefined;
   else if (key === 'junctionRmFence') cfg.junctionRmFence = v as 'warn' | 'on' | undefined;
   else if (key === 'lostCheckIns') cfg.lostCheckIns = v as 'warn' | 'on' | undefined;
+  else if (key === 'lightFolderCap') cfg.lightFolderCap = v as LightFolderCapConfig | undefined;
   else if (key === 'lightSweepLeft') cfg.lightSweepLeft = v as 'off' | 'warn' | 'on' | undefined;
+  else if (key === 'ciQueueConflicts') cfg.ciQueueConflicts = v as 'off' | 'early' | 'on' | undefined;
+  else if (key === 'ciQueueScale') cfg.ciQueueScale = v as 'off' | 'poll-only' | 'on' | undefined;
+  else if (key === 'ciDeathSpiralAlert') cfg.ciDeathSpiralAlert = v as 'off' | 'on' | undefined;
+  else if (key === 'ciGroupedRecheck') cfg.ciGroupedRecheck = v as 'off' | 'on' | undefined;
+  else if (key === 'ciEarlyConflictFront') cfg.ciEarlyConflictFront = v as 'off' | 'on' | number | undefined;
+  else if (key === 'ciFreshRecheckMax') cfg.ciFreshRecheckMax = v as number | undefined;
   else if (key === 'privacyGuards') {
     if (v === undefined) delete cfg.privacyGuards;
     else cfg.privacyGuards = v as boolean;
@@ -1398,6 +1485,9 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'orchestrator.gemini') cfg.orchestrator = { ...cfg.orchestrator, gemini: v as string | undefined };
   else if (key === 'orchestrator.agySignIn') cfg.orchestrator = { ...cfg.orchestrator, agySignIn: v as string | undefined };
   else if (key === 'orchestrator.autoDispatch') cfg.orchestrator = { ...cfg.orchestrator, autoDispatch: v as 'off' | 'shadow' | 'live' | undefined };
+  // Live: every agy start and model pick reads it (server/agyCap.ts), and the cap's minute timer tells people of a change.
+  else if (key === 'agyCap.weeklyPercent') cfg.agyCap = { ...cfg.agyCap, weeklyPercent: v as number | undefined };
+  else if (key === 'agyCap.staleMinutes') cfg.agyCap = { ...cfg.agyCap, staleMinutes: v as number | undefined };
   else if (key === 'usagePollMinutes') cfg.usagePollMinutes = (v as number | undefined) ?? DEFAULT_USAGE_POLL_MINUTES;
   else if (key === 'hostGuard.cleanup.everyMinutes') cfg.hostGuard.cleanup.everyMinutes = (v as number | undefined) ?? DEFAULT_CLEANUP.everyMinutes;
   else if (key === 'hostGuard.cleanup.softFreeGB') cfg.hostGuard.cleanup.softFreeGB = (v as number | undefined) ?? DEFAULT_CLEANUP.softFreeGB;

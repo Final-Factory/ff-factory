@@ -430,7 +430,8 @@ test('w5615: a worker asking through its sandbox mailbox is answered there, a ba
     } finally {
       clearInterval(timer);
     }
-    now += STALE_MS + 1_000;
+    // From the file's own time, not the test's start: a CI runner whose clock stepped forward in between kept the file.
+    now = fs.statSync(path.join(mine, 'ans-bad.json')).mtimeMs + STALE_MS + 1_000;
     await broker.tick();
     assert.deepEqual(fs.readdirSync(mine), [], 'the answer nobody took goes after a while, in the subfolder too');
   } finally {

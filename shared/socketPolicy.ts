@@ -61,9 +61,29 @@ export const SOCKET_SLOW_BACKOFF_MS = 30_000;
  */
 export const SOCKET_REFUSED_MS = 2_000;
 
+/** RFC 6455 Service Restart (w9264): the portal is restarting for a deploy or planned stop; reconnect on the fast schedule. */
+export const SOCKET_CLOSE_RESTART = 1012;
+
 /** The count of slow attempts in a row after an attempt failed `failedAfterMs` after it began, before it opened. */
-export function socketSlowAfterFailure(slow: number, failedAfterMs: number): number {
+export function socketSlowAfterFailure(slow: number, failedAfterMs: number, closeCode?: number): number {
+  if (closeCode === SOCKET_CLOSE_RESTART) return 0;
   return failedAfterMs < SOCKET_REFUSED_MS ? 0 : slow;
+}
+
+/**
+ * w9264: what a waking tab (`visibilitychange` to visible, or `online`) does with its current socket state.
+ * Resets any stale slow-timeout backoff accumulated while backgrounded/offline, and on `online` replaces a
+ * pre-offline CONNECTING socket at once instead of waiting up to SOCKET_CONNECT_TIMEOUT_MAX_MS (60 s).
+ */
+export function socketWakeAction(
+  state: 'connecting' | 'open' | 'none',
+  eventType: string,
+  verdict: 'keep' | 'stale' | 'timeout',
+): 'open' | 'abandon-stale' | 'abandon-timeout' | 'keep' {
+  if (state === 'none') return 'open';
+  if (verdict === 'stale') return 'abandon-stale';
+  if (verdict === 'timeout' || (state === 'connecting' && eventType === 'online')) return 'abandon-timeout';
+  return 'keep';
 }
 
 /**

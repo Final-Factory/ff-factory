@@ -236,33 +236,43 @@ test('settings: a browser with no Web Push shows notices in the page until "Turn
 });
 
 
-test("settings: the Claude pool row (w1717) is the signed-in operator's own, defaults to self, and offers every other operator's pool", async ({ page }) => {
+test("settings: the Account pool row (w1717, w10804) defaults to the portal pool, offers own-first and every other operator's pool", async ({ page }) => {
   await signIn(page);
   await page.goto('/');
   const sidebar = await openSidebar(page);
   await sidebar.getByRole('button', { name: 'Settings' }).click();
   const pools = page.getByRole('dialog').getByTestId('pool-settings');
-  await expect(pools).toContainText('Claude pool');
+  await expect(pools).toContainText('Account pool');
   // one row, the signed-in tester's own (the model lists are their own section since w9100)
-  const mine = pools.getByRole('combobox', { name: 'Bill my work to' });
+  const mine = pools.getByRole('combobox', { name: 'Account preference' });
   await expect(pools.getByRole('combobox')).toHaveCount(1);
-  await expect(mine).toHaveValue('self');
-  // every other login with a Claude token is offered, and not the tester's own (that is "My own pool")
-  await expect(mine.locator('option')).toContainText(['My own pool', 'Team Mate’s pool', 'Compact Tester’s pool', 'Ask Tester’s pool']);
+  await expect(mine).toHaveValue('pool');
+  // defaults to the unified portal pool, offers own-first, and every other login with a pool (not tester's own name)
+  await expect(mine.locator('option')).toContainText([
+    'Portal pool (shared accounts)',
+    'Use my own accounts first',
+    'Team Mate’s pool',
+    'Compact Tester’s pool',
+    'Ask Tester’s pool',
+  ]);
   await expect(mine.locator('option', { hasText: /^tester’s pool$/i })).toHaveCount(0);
   // pick another operator's: the server keeps it under the tester's own id and the page hears it
   await mine.selectOption('teammate');
   // The tester's own key only: juggler's is set by e2e/server.ts (w8925).
   await expect.poll(async () => (await appState(page.request)).settings.pool?.tester).toBe('teammate');
   await expect(mine).toHaveValue('teammate');
+  // pick own-first: the server keeps 'own-first'
+  await mine.selectOption('own-first');
+  await expect.poll(async () => (await appState(page.request)).settings.pool?.tester).toBe('own-first');
+  await expect(mine).toHaveValue('own-first');
   // the server refuses what the menu never offers
   const bad = await page.request.post('/api/settings', { data: { pool: 'nobody' } });
   expect(bad.status()).toBe(400);
   expect(await bad.text()).toContain('nobody is not a login here');
   const shape = await page.request.post('/api/settings', { data: { pool: { person: 'teammate', from: 'tester' } } });
   expect(shape.status(), "only the caller's own: no person to name").toBe(400);
-  // back to self: no key left
-  await mine.selectOption('self');
+  // back to portal pool: no key left
+  await mine.selectOption('pool');
   await expect.poll(async () => Object.hasOwn((await appState(page.request)).settings.pool ?? {}, 'tester')).toBe(false);
 });
 

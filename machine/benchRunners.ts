@@ -235,6 +235,11 @@ export interface BenchRunnersDeps {
   owns?(root: string): boolean;
   /** Listener pids the load gate or a person's hold suspended (machine/loadRunners.ts, w5916): left to it, never continued here. */
   othersPaused?(): Set<number>;
+  /**
+   * w9960: mark the ticket a CI job started in (writeCiStarted): the game repo's `bench_queue.py timed` reads the mark and
+   * warns its holder to drop the samples timed since. Answers why it could not be written, nothing when written.
+   */
+  flag?(ticket: string, mark: CiStartedMark): string | void;
   read(): RunnersState | undefined;
   write(s: RunnersState): void;
   log(text: string): void;
@@ -264,6 +269,15 @@ export class BenchRunners {
   private hookSaid = new Set<string>();
   /** w7719: the running and parked jobs last said for this ticket. */
   private jobsSaid = '';
+  /**
+   * w9960: the jobs running at this ticket's first look (a job running at the grant is one the grant waits out:
+   * bench_queue.py wait_for_ci_quiet), and the ones already marked as started in it. A job not in the first set that runs
+   * later started inside the turn: a parked one the hook let go, or a new one no hook parked.
+   */
+  private runningAtGrant: Set<number> | undefined;
+  private startedSaid = new Set<number>();
+  /** w9960: the jobs seen parked this ticket, to say a job the hook let go from one that no hook parked. */
+  private parkedSeen = new Set<number>();
 
   constructor(d: BenchRunnersDeps) {
     this.d = d;
@@ -311,6 +325,9 @@ export class BenchRunners {
       this.st = { paused: [], ended: [] };
       this.heldSaid.clear();
       this.jobsSaid = '';
+      this.runningAtGrant = undefined;
+      this.startedSaid.clear();
+      this.parkedSeen.clear();
       this.save();
       return;
     }
@@ -321,6 +338,9 @@ export class BenchRunners {
       this.st = { ticket: h.ticket, paused: this.st.paused, ended: [] };
       this.hookSaid.clear();
       this.jobsSaid = '';
+      this.runningAtGrant = undefined;
+      this.startedSaid.clear();
+      this.parkedSeen.clear();
       changed = true;
     }
     let procs = await this.d.procs();
@@ -337,6 +357,23 @@ export class BenchRunners {
         `bench runners: ${h.ticket}: CI jobs here: ${run.length} running${run.length ? ` (${names(run)})` : ''}, ${park.length} parked by the ci-park hook${park.length ? ` (${names(park)}): a parked job runs nothing until no granted exclusive ticket is left` : ''} (w7719)`,
       );
     }
+    // w9960: on biscuit on 2026-12-19 a job parked during w9902's turns ran from 11:37:31Z inside t00000641 and from
+    // 14:23:35Z inside t00000647: the hook's 45-minute bound (bench_queue.py CI_PARK_MAX_S) counted from its first park,
+    // behind the tickets before, and let it go mid-turn ("the bound reached, going on after 2700 s"). Whatever lets a job
+    // start inside a turn, the turn's ticket is marked so its timed holder can drop the samples taken since.
+    if (!this.runningAtGrant) this.runningAtGrant = new Set(run.map((w) => w.pid));
+    for (const w of run) {
+      if (this.runningAtGrant.has(w.pid) || this.startedSaid.has(w.pid)) continue;
+      this.startedSaid.add(w.pid);
+      const wasParked = this.parkedSeen.has(w.pid);
+      const runner = w.root.split('/').pop() ?? w.root;
+      const at = new Date(this.d.now()).toISOString();
+      const err = this.d.flag ? this.d.flag(h.ticket, { at, runner, pid: w.pid, parked: wasParked }) : 'nothing writes marks here';
+      this.d.log(
+        `bench runners: warn: ${h.ticket}: a CI job started inside the turn (${runner} worker ${w.pid}, ${wasParked ? 'parked by the ci-park hook until now' : 'not parked by any hook'}) at ${at}: timings taken since are disturbed; ${err ? `the ticket could not be marked: ${err}` : "the ticket is marked (ci-started), so its holder's bench_queue.py timed warns"} (w9960)`,
+      );
+    }
+    for (const w of park) this.parkedSeen.add(w.pid);
     if (this.d.hook) {
       for (const l of c.listeners) {
         if (this.hookSaid.has(l.root) || this.d.opsRunner?.(l.root)) continue;
@@ -444,6 +481,33 @@ export class BenchRunners {
       }
     }
     if (changed) this.save();
+  }
+}
+
+/** w9960: one CI job that started inside an exclusive turn: a line of the ticket's ci-started file. */
+export interface CiStartedMark {
+  at: string;
+  runner: string;
+  pid: number;
+  /** It waited in the ci-park hook before (the hook let it go), else no hook parked it. */
+  parked: boolean;
+}
+
+/** w9960: the mark's file in a ticket's folder (bench_queue.py CI_STARTED_FILE): one JSON line per job. */
+export const CI_STARTED_FILE = 'ci-started';
+
+/**
+ * w9960: appends a mark to <root>/daemon/bench.queue/<ticket>/ci-started. Only into a ticket folder that exists (a ticket
+ * let go in the meantime is not made again) and is no link; answers why it was not written.
+ */
+export function writeCiStarted(root: string, ticket: string, mark: CiStartedMark): string | void {
+  if (!/^t\d{8}$/.test(ticket)) return `not a ticket name: ${ticket}`;
+  const dir = path.join(root, 'daemon', 'bench.queue', ticket);
+  try {
+    if (isLink(dir) || !fs.statSync(dir).isDirectory()) return `${dir} is not a ticket folder`;
+    fs.appendFileSync(path.join(dir, CI_STARTED_FILE), `${JSON.stringify(mark)}\n`);
+  } catch (e) {
+    return (e as Error).message;
   }
 }
 

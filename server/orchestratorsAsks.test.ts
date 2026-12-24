@@ -217,7 +217,7 @@ test('w4739: the w3031 replay: a design request closing with no open questions h
   const info = store.sessions.get(id)!;
   await firstTurn(info);
   const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
-  assert.match(machines.hooks!.specFor(info, store.machines.get('pc')!).append, /ask them all together on one card \(one `waiting_on_person` call with every one in `questions`\)/);
+  assert.match(machines.hooks!.specFor(info, store.machines.get('pc')!).append, /ask all open questions together on one `waiting_on_person` card/);
   // Revisions 1 to 3 left questions open; the link keeps them.
   await h.file_report!({ title: 'Multi-selecting mobile stations to move them: options and recommendation', kind: 'design', body: '## Open questions\n1. **Q4:** control groups in v1?\n2. **Q5:** cap the selection?\n' });
   assert.deepEqual(store.work.get('w1')!.reports![0].openQuestions, ['Q4: control groups in v1?', 'Q5: cap the selection?']);
@@ -1060,24 +1060,24 @@ test("w3606: an owner changes the other owner's priority in their own words; out
   await until('Ben is told', () => heard(ben.info.id, '[from another owner]').some((e) => e.text.startsWith('[from another owner] Lothsahn changed its priority normal → urgent, on your w1')));
 });
 
-test("w3606: a member's request, or a question waiting on a member, stays theirs even in an owner's own turn", async (t) => {
-  const { store, dispatcher, chat, call, says, loth } = await crossOwnerQuestion(t);
+test("w10806: an owner answers, reprioritizes, or moves a member's request in their own words, notifying the member's orchestrator; a member still cannot act on another person's request", async (t) => {
+  const { store, dispatcher, chat, call, says, loth, heard } = await crossOwnerQuestion(t);
   const cara = chat(CARA);
   cara.lastFrom = 'human';
   await call(cara.info, 'request_work', { title: "Cara's thing", brief: 'x' });
   await call(dispatcher().info, 'decide_work', { id: 'w2', action: 'ask', note: 'Which one?', questions: [{ question: 'Which?', options: [{ label: 'A', recommended: true }, { label: 'B' }] }] });
-  says('Answer it: A. And make it urgent, and give its question to me.');
-  assert.match((await call(loth.info, 'update_work', { id: 'w2', note: 'A' })).text, /^ERROR: w2 is Cara's request, not Lothsahn's: an owner adds notes only to another owner's request/);
-  assert.match((await call(loth.info, 'update_work', { id: 'w2', priority: 'urgent' })).text, /its priority stays its people's to change/);
-  assert.match((await call(loth.info, 'update_work', { id: 'w2', question_for: 'lothsahn' })).text, /^ERROR: w2 is Cara's request, not Lothsahn's: its question stays with whoever it waits on/);
-  assert.equal(store.work.get('w2')!.status, 'question');
-  // Ben's question handed to Cara stays Cara's.
-  const ben = chat(BEN);
-  ben.lastFrom = 'human';
-  assert.equal((await call(ben.info, 'update_work', { id: 'w1', question_for: 'cara' })).isError, false);
-  says('Answer w1: keep it.');
-  assert.match((await call(loth.info, 'update_work', { id: 'w1', note: 'keep it' })).text, /w1's question waits on Cara, not on an owner: it stays theirs/);
-  assert.deepEqual(store.work.get('w1')!.question!.for, [CARA]);
+  says('Make w2 urgent and answer it: A.');
+  const prio = await call(loth.info, 'update_work', { id: 'w2', priority: 'urgent' });
+  assert.equal(prio.isError, false, prio.text);
+  assert.equal(store.work.get('w2')!.priority, 'urgent');
+  const ans = await call(loth.info, 'update_work', { id: 'w2', note: 'A' });
+  assert.equal(ans.isError, false, ans.text);
+  assert.equal(store.work.get('w2')!.status, 'new');
+  assert.match(store.work.get('w2')!.log.join('\n'), /Lothsahn \(an owner, on Cara's request/);
+  await until('Cara is told', () => heard(cara.info.id, '[from another owner]').some((e) => e.text.includes('w2')));
+  // A member still cannot act on another person's request.
+  assert.match((await call(cara.info, 'update_work', { id: 'w1', note: 'keep it' })).text, /only an owner/);
+  assert.match((await call(cara.info, 'update_work', { id: 'w1', priority: 'urgent' })).text, /only an owner/);
 });
 
 test('w3615: w3533 as it happened: its blocker cancelled, the [needs you] question sent, a note outside Ben\'s turn, the dispatcher settles it as blocked on another request: Blocked, the question closed, Ben\'s card withdrawn and Ben told', async (t) => {
@@ -1836,7 +1836,38 @@ test('w6925: the dispatcher\'s two questions are a card each: the first answer k
   assert.ok(done.needsYou?.answered);
 });
 
-test('w9197: close_question on a [for you] message already closed by the person’s direct reply says "already closed by their reply"', async (t) => {
+test('w9430: file_follow_ups never files a handed-up item twice: one with a title longer than a stored title, filed in an earlier call, is "Already filed"', async (t) => {
+  const { store, chat, call } = setup(t);
+  const loth = chat(LOTH).info;
+  const parent = /Filed (w\d+)/.exec((await call(loth, 'request_work', { title: 'FFU vs FF1 parity pass, logistics', brief: 'Compare FFU logistics with FF1.' })).text)![1];
+  // w9311's item 12: a title past the 120 characters a request's title is stored with.
+  const long = 'FFU: logistics power gates differ: unpowered requester still supplied, holds need >0 not 50%, towers >0 not 10% (w9311 finding, logistics pass)';
+  assert.ok(long.length > 120);
+  const items = [
+    { title: 'FFU: drone hop limit differs from FF1', brief: 'Drones in FFU hop further than FF1 allows.' },
+    { title: long, brief: 'Fix all three gates to FF1 thresholds.' },
+    { title: 'FFU: cargo hold filter ignored by bots', brief: 'Bots ignore a hold filter in FFU.' },
+  ];
+  const w = store.work.get(parent)!;
+  store.putWork({ ...w, handedUp: { worker: 'abc12345', at: new Date().toISOString(), count: items.length, items, to: ['lothsahn'], filed: [] } });
+  const first = await call(loth, 'file_follow_ups', { request: parent, items: [2] });
+  assert.equal(first.isError, false, first.text);
+  const filedAs = /2\. "[^"]*": .*?Filed (w\d+)/.exec(first.text)?.[1];
+  assert.ok(filedAs, first.text);
+  assert.deepEqual(store.work.get(parent)!.handedUp!.filedItems, [{ n: 2, id: filedAs }]);
+  const before = store.work.size;
+  // All of them, no items: item 2 is not filed again; the other two are.
+  const all = await call(loth, 'file_follow_ups', { request: parent });
+  assert.equal(all.isError, false, all.text);
+  assert.match(all.text, new RegExp(`2\. "[^"]*": Already filed as ${filedAs}`));
+  assert.equal(store.work.size, before + 2, all.text);
+  assert.equal([...store.work.values()].filter((x) => x.title.startsWith('FFU: logistics power gates differ')).length, 1, 'one request for item 2');
+  // request_work with that long title again finds the stored, clipped one too.
+  const again = await call(loth, 'request_work', { title: long, brief: 'Fix all three gates.' });
+  assert.match(again.text, new RegExp(`Already filed as ${filedAs}`));
+});
+
+test('w9197: close_question on a [for you] message already closed by the person’s direct reply says "already closed by their reply" (w9430: not an error)', async (t) => {
   const { store, o, chat, call } = setup(t);
   store.onEvent = (sid, e) => o.observeAsk(sid, e);
   const loth = chat(LOTH);
@@ -1846,7 +1877,8 @@ test('w9197: close_question on a [for you] message already closed by the person�
   store.append(loth.info.id, { kind: 'user', from: 'human', text: o.replyWords(loth.info.id, 'Yes, do it.', fy), requestedBy: LOTH });
   assert.equal(o.personalOf('lothsahn')!.info.forYou, undefined, 'the reply closed the [for you]');
   const r = await call(loth.info, 'close_question', { seq: fy, why: 'lothsahn replied' });
-  assert.equal(r.isError, true);
+  // w9430: nothing is left to close, so that is the answer, not an error.
+  assert.equal(r.isError, false, r.text);
   assert.match(r.text, /already closed by their reply/);
   // A seq that was never a [for you] message keeps the plain refusal.
   const plain = store.append(loth.info.id, { kind: 'assistant', text: 'w12 started.' }).seq;

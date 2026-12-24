@@ -4,11 +4,11 @@ import { APPROVE_LABEL, DECLINE_LABEL, followUpsOf, handUpAsk, whatOf } from '..
 import type { Ask } from '../../../shared/ask';
 import { LINE_MAX, type ForMeCard, type ForMeLine } from '../../../shared/forMe';
 import type { ImageRef } from '../../../shared/types';
-import { andList, atWork, linePhase, masterPlaceholder, masterStarters, noneAnswers, noticeLink, stillReading, stillWaiting, unreadNote, unreadSentence, waitingNone, type NoticeAnswer as AnswerKind, type NoticeLink, type PendingSend } from '../../../shared/masterChat';
+import { andList, atWork, linePhase, masterPlaceholder, masterStarters, noneAnswers, noticeLink, stillReading, stillWaiting, unreadNote, unreadSentence, waitingNone, type PendingSend } from '../../../shared/masterChat';
 import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
 import { labelParts, needsYouForPerson, parseNotice, type Notice } from '../../../shared/notices';
 import { projectApi } from '../base';
-import { aimSend, answerAsk, approveDelegation, beginSend, decideIntake, decidePermission, dropSend, readAll, readWholeLine, routeMessage, sendTo, setAddingProject, setMasterOpen, setProjects, startPolling, useAddingProject, useMaster, type MasterProject } from '../master';
+import { aimSend, answerAsk, approveDelegation, beginSend, decideIntake, decidePermission, dropSend, readWholeLine, routeMessage, sendTo, setAddingProject, setMasterOpen, setProjects, startPolling, useAddingProject, useMaster, type MasterProject } from '../master';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { refreshTabs, startReply, switchProject, toast, toastError, useStore } from '../store';
@@ -17,6 +17,7 @@ import { fmtClock, fmtDay, href } from '../util';
 import { AnsweredQuotes } from './AnsweredQuotes';
 import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
 import { ImageStrip, MentionedImages } from './Images';
+import { AttachmentBase } from './Attachments';
 import { IdLinkScopeContext, type IdLinkScope } from './IdLink';
 import { LocalImages, Markdown } from './Markdown';
 import { glance, useActionsHost } from './MessageActions';
@@ -25,6 +26,7 @@ import { ForYouTag, JumpPill, NOTICE_ICON, markFoot } from './Transcript';
 import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
 import { NothingWaits } from './NothingWaits';
+import { linkWords, NoticeAnswer, NoticeDone, wordsLink, type NoticeAnswerer } from './NoticeAnswer';
 import { portalHash } from '../../../shared/ledgerScope';
 
 /**
@@ -53,22 +55,30 @@ export function MasterView() {
   const still = reading ? '' : stillReading(projects);
   const unread = useMemo(() => unreadNote(projects), [projects]);
   // w8979: a notice's "Answer" brings its card into view and marks it for a moment; on a phone the Waiting pane first.
-  const [marked, setMarked] = useState<{ card: string; n: number } | undefined>();
+  const [marked, setMarked] = useState<{ card: string; n: number; fromHidden: boolean } | undefined>();
   const toCard = useCallback((pid: string, key: string) => {
+    const waiting = document.querySelector<HTMLElement>('.master-waiting');
+    const fromHidden = !!waiting && getComputedStyle(waiting).display === 'none';
     setPane('waiting');
-    setMarked((m) => ({ card: `${pid}:${key}`, n: (m?.n ?? 0) + 1 }));
+    setMarked((m) => ({ card: `${pid}:${key}`, n: (m?.n ?? 0) + 1, fromHidden }));
   }, []);
   useEffect(() => {
     if (!marked) return;
-    const el = document.querySelector<HTMLElement>(`.master-waiting [data-card="${CSS.escape(marked.card)}"]`);
-    if (el) {
-      const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
-      el.scrollIntoView({ block: 'center', behavior: still ? 'auto' : 'smooth' });
-      // Keyboard and screen reader on the card too, without a second scroll.
+    // On a phone `.master-waiting` just switched from `display: none` to `display: flex`: wait a frame so WebKit has
+    // laid out the scroll container, focus before scrolling so `focus()` cannot cancel a smooth scroll, and jump
+    // directly (`auto`) when revealing a hidden pane instead of starting a smooth scroll that WebKit can drop.
+    const raf = requestAnimationFrame(() => {
+      const el = document.querySelector<HTMLElement>(`.master-waiting [data-card="${CSS.escape(marked.card)}"]`);
+      if (!el) return;
       el.focus({ preventScroll: true });
-    }
+      const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      el.scrollIntoView({ block: 'center', behavior: still || marked.fromHidden ? 'auto' : 'smooth' });
+    });
     const t = setTimeout(() => setMarked(undefined), MARK_MS);
-    return () => clearTimeout(t);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(t);
+    };
   }, [marked]);
   return (
     <div className="master" data-testid="master-view">
@@ -478,9 +488,11 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
                       <span>{fmtDay(l.at, now)}</span>
                     </div>
                   )}
-                  <IdLinkScopeContext.Provider value={scopes.get(p.id)}>
-                    <MasterLine l={l} pid={p.id} pname={p.name} base={p.base} sid={p.orchestrator?.id ?? ''} head={head} onReply={reply} link={links.get(k)} onAnswer={onAnswer} />
-                  </IdLinkScopeContext.Provider>
+                  <AttachmentBase.Provider value={p.base}>
+                    <IdLinkScopeContext.Provider value={scopes.get(p.id)}>
+                      <MasterLine l={l} pid={p.id} pname={p.name} base={p.base} sid={p.orchestrator?.id ?? ''} head={head} onReply={reply} link={links.get(k)} onAnswer={onAnswer} />
+                    </IdLinkScopeContext.Provider>
+                  </AttachmentBase.Provider>
                 </Fragment>
               );
             })}
@@ -822,6 +834,11 @@ function MasterNotice({
   const w = useMemo(() => noticeWords(n), [n]);
   const person = n.kind === 'person-message' && !!n.fromName && !!n.body;
   const card = useMemo(() => (link ? wordsLink(link) : undefined), [link]);
+  // w8913: through its project's own routes (master.ts), never another project's; its toast names the project.
+  const answerer = useMemo<NoticeAnswerer>(
+    () => ({ where: pname, decide: (sid, rid, allow) => decidePermission(pid, sid, rid, allow), approve: (d) => approveDelegation(pid, d), go: (key) => onAnswer(pid, key) }),
+    [pid, pname, onAnswer],
+  );
   return (
     <div className="master-notice-row">
     <details className={`master-notice${w.body ? '' : ' master-notice-plain'}`} data-testid={testId} data-line={where} data-notice={n.kind} open={person || undefined}>
@@ -866,12 +883,8 @@ function MasterNotice({
       )}
     </details>
     {/* w8979: what it stood for is settled: said under it, and nothing offered. */}
-    {card?.state === 'done' && (
-      <div className="master-notice-done" data-testid={`${testId}-done`} data-answer={card.answer}>
-        <Icon name={card.answer === 'deny' || card.answer === 'reject' ? 'x' : 'check'} size={12} /> {doneWords(card)}
-      </div>
-    )}
-    {card?.state === 'waiting' && <NoticeAnswer pid={pid} pname={pname} link={card} onAnswer={onAnswer} testId={`${testId}-answer`} />}
+    {card?.state === 'done' && <NoticeDone link={card} testId={testId} />}
+    {card?.state === 'waiting' && <NoticeAnswer link={card} answerer={answerer} testId={`${testId}-answer`} />}
     {/* w9011: another person's message takes a Reply, as a project's lines do; it goes to this project's orchestrator,
         which relays it to them (message_person). Shown, not on hover: the row's own tap opens and shuts it. */}
     {person && (
@@ -900,81 +913,8 @@ function noticeOf(l: ForMeLine): Notice {
   return n;
 }
 
-/** A notice's link as plain words for MasterLine's memo, and back. */
-const linkWords = (k: NoticeLink) => JSON.stringify(k);
-const wordsLink = (s: string) => JSON.parse(s) as NoticeLink;
-
-/**
- * w9012: what an answered notice says. A permission says how it was answered, a delegation how it was decided, and who
- * answered when it was not the person ("Allowed", "Denied by Sam", "Approved automatically"): "No longer waiting on
- * you" alone left it unsaid once the toast had gone (ben; a fresh critic found the same of an approved delegation).
- */
-const ANSWER_WORDS: Record<AnswerKind, string> = { allow: 'Allowed', deny: 'Denied', approve: 'Approved', reject: 'Rejected' };
-function doneWords(k: Extract<NoticeLink, { state: 'done' }>): string {
-  if (!k.answer) return 'No longer waiting on you';
-  return `${ANSWER_WORDS[k.answer]}${k.auto ? ' automatically' : k.by ? ` by ${k.by}` : ''}`;
-}
-
-/**
- * What a notice that still waits offers (w8979), under its row: a permission's Allow and Deny, through its project's own
- * route (master.ts decidePermission), or "Answer", which brings its card in Waiting on you into view. A fresh critic found
- * both rows with nothing to press and no way to their answer. w9012: a delegation also offers Approve, through its
- * project's own route (master.ts approveDelegation); rejecting it, with a reason, stays on its card.
- */
-function NoticeAnswer({ pid, pname, link, onAnswer, testId }: { pid: string; pname: string; link: Extract<NoticeLink, { state: 'waiting' }>; onAnswer: (pid: string, key: string) => void; testId: string }) {
-  const [busy, setBusy] = useState(false);
-  const perm = link.permission;
-  if (perm) {
-    const decide = async (allow: boolean) => {
-      setBusy(true);
-      try {
-        await decidePermission(pid, perm.sessionId, perm.requestId, allow);
-        // Stays pressed: the next read of the project shows the row answered.
-        toast(allow ? `Allowed in ${pname}.` : `Denied in ${pname}.`);
-      } catch (e) {
-        setBusy(false);
-        toast(`${pname}: ${(e as Error).message}`, 'error');
-      }
-    };
-    return (
-      <div className="master-notice-act" role="group" aria-label="Answer the permission" data-testid={testId}>
-        <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void decide(true)} data-testid={`${testId}-allow`}>
-          <Icon name="check" size={13} /> Allow
-        </button>
-        <button type="button" className="btn btn-sm btn-outline" disabled={busy} onClick={() => void decide(false)} data-testid={`${testId}-deny`}>
-          <Icon name="x" size={13} /> Deny
-        </button>
-      </div>
-    );
-  }
-  const delegation = link.delegation;
-  const approve = async () => {
-    if (!delegation) return;
-    setBusy(true);
-    try {
-      await approveDelegation(pid, delegation);
-      // Stays pressed: the next read of the project shows the row answered.
-      toast(`Approved in ${pname}.`);
-    } catch (e) {
-      setBusy(false);
-      toast(`${pname}: ${(e as Error).message}`, 'error');
-    }
-  };
-  // w9012: no chevron on Answer. Under a notice's fold mark, two alike chevrons said "open here" and "go there" the same
-  // way (a critic); its words say where it goes.
-  return (
-    <div className="master-notice-act" role={delegation ? 'group' : undefined} aria-label={delegation ? 'Answer the delegation' : undefined} data-testid={testId}>
-      {delegation && (
-        <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void approve()} data-testid={`${testId}-approve`}>
-          <Icon name="check" size={13} /> Approve
-        </button>
-      )}
-      <button type="button" className="btn btn-sm btn-outline" disabled={busy} onClick={() => onAnswer(pid, link.key)} title="Show its card in Waiting on you" data-testid={`${testId}-go`}>
-        Answer
-      </button>
-    </div>
-  );
-}
+// The notice's answer and its done line (NoticeAnswer, NoticeDone, doneWords) are NoticeAnswer.tsx's since w9956: the
+// portal owners' All projects chat shows them too.
 
 // Each label says what its answer does, so neither carries a second line (w8938): "Approve it: the dispatcher picks it
 // up and work starts" over "The dispatcher picks it up and work starts." said everything twice (a fresh critic).
@@ -1188,6 +1128,3 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
     </div>
   );
 }
-
-/** Read every project again now (after a tab switch back to the view). */
-export const refreshMaster = () => void readAll();

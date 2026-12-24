@@ -299,8 +299,7 @@ it.
   (`decidedDelegations`); `noticeLink` matches one to a notice the way it matches a card. A permission answered before a
   restart, or anything older, says "No longer waiting on you". **Answer**
   has no chevron: beside an opened notice's fold mark, two alike chevrons said "open here" and "go there" the same way.
-  The portal owners' All projects chat (OrchestratorView since w9008) has none of these notice actions: its Waiting
-  panel answers them.
+  The portal owners' All projects chat (OrchestratorView since w9008) offers the same since w9956 (§14).
 - **Nothing in it (w8938).** The words are in shared/masterChat.ts, so `node --test` reads them. The chat with no line
   is the project chat's own first screen (`.orch-empty`): a heading, one line on how a message finds its project, and
   `masterStarters`, three first messages. A starter's chip keeps the short words and its message names every project
@@ -476,8 +475,30 @@ and WaitingPanel) instead of a separate top-bar `Chat | Dispatcher | Workers | C
   a message to target projects via `route_to_project` (`POST /internal/route` + `POST /internal/route-reply` on cells, or
   in-process delivery for a built-in hub project on legacy hubs), enforcing per-person grants (`projects.tabsFor`) and
   relaying each target project orchestrator's initial reply back as `[routed reply <id>]`.
+- **Project-to-master direct messaging (`message_master`, `shared/masterMessage.ts`, `server/masterMessage.ts`, w10694).**
+  A person's project-cell orchestrator (or built-in hub project orchestrator) can message that same person's All projects
+  (master) orchestrator directly instead of asking the user to copy-paste into the All projects chat. Following the
+  hub-initiated cell channel ([multi-project.md §4.5](multi-project.md#45-the-hub-cell-channel)), cells queue outbound
+  messages in `MasterOutbox` (`POST /internal/master-outbox`, polled by the hub every 5 s); `MasterInbox` at the hub
+  independently validates per-person project and portal grants, deduplication, in-flight caps (4), and hourly/harness
+  loop guards (3 harness turns without a human message; 12/hr), delivers the message as a system line tagged
+  `[from <project> orchestrator <id>]` (never `from: 'human'`, so all `personTurn` approval gates stay intact), polls for
+  the master orchestrator's turn to finish, and posts the outcome back via `POST /internal/master-reply` as
+  `[master reply <id>]`. Tests: `server/masterMessage.test.ts`.
 - Tests: `server/projectRoute.test.ts`, `server/ledgerScope.test.ts`, `e2e/unifiedMasterChat.spec.ts`,
   `e2e/allProjectsViews.spec.ts`, `e2e/portalViewsProbe.spec.ts`.
+- **Its notices lead to their answers too (w9956, ben).** The portal orchestrator's transcript (Transcript.tsx
+  `NoticeRow`) offers what MasterView's notices do (§10, w8979, w9012), from the same pieces in
+  web/src/components/NoticeAnswer.tsx: `noticeLink` matches each notice to a card of the page's own Waiting on you list
+  (`cardsOf(useOnYou().list.items)`) or to `answered`/`decided` of `GET /api/for-me?ledger=portal` (read again when a
+  permission or delegation leaves the list), a permission's notice knowing the same worker's notice before it. A
+  permission gets Allow and Deny (`notice-<seq>-answer-allow`, `-deny`; `POST /api/sessions/<id>/permission`), a
+  delegation Approve (`-approve`; `POST /api/delegations/<id>/approve`) beside Answer (`-go`), and an answered one
+  `notice-<seq>-done` with `data-answer`, in the same words (`doneWords`). Only OrchestratorView with `session.portal`
+  sets the `NoticeSourceProvider`; elsewhere a notice offers nothing, as before. Answer opens Waiting on you at its card
+  (`openOnYou`); the panel scrolls it into view (to the top on the phone's page) and rings it for 1.5 s (`.flash` on the
+  card), on every press (`waitOpenN`), so a press for a card already open still shows where it is (a critic).
+  e2e/portalNoticeActions.spec.ts.
 
 ## 15. Reply to a person, links in a line, and the project chat's question (w9011)
 

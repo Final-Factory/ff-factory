@@ -49,6 +49,11 @@ export function followed(id: string, work: ReadonlyMap<string, WorkItem>): WorkI
 /** Whether a finished request's fix (its commit, its PR) can still be learnt: an auto-close, a linked one, or a PR named. */
 export function fixLearnable(w: WorkItem): boolean {
   if (w.status !== 'done') return false;
+  if (w.source?.game === 'ffu') {
+    // w10228: FFU fixes land in Final-Factory/ffu (main) and have no FF1 release version; learn PR and merge time.
+    if (w.delivery?.fixCommit) return !w.delivery.fixPr || !w.delivery.fixAt;
+    return !!(w.delivery?.fixPr || w.autoClosed?.sha || w.autoClosed?.by || fixedByPr(w.outcome));
+  }
   if (w.delivery?.fixCommit) return !w.delivery.fixPr || !w.delivery.releasedIn;
   return !!(w.delivery?.fixPr || w.autoClosed?.sha || w.autoClosed?.by || fixedByPr(w.outcome));
 }
@@ -85,9 +90,9 @@ export interface ReportFix {
 }
 
 /**
- * Every report a finished request claims whose fix is merged and released (w502): one line per report, from the request
- * it continues as (a merge into another follows that one). `target` is the branch the fix landed on ("master").
- * Requests that changed in the last `days` days only.
+ * Every report a finished request claims whose fix is merged and released (w502; for FFU, merged in Final-Factory/ffu
+ * main, w10228): one line per report, from the request it continues as (a merge into another follows that one). `target`
+ * is the FF1 branch the fix landed on ("master"). Requests that changed in the last `days` days only.
  */
 export function reportFixesOf(work: ReadonlyMap<string, WorkItem>, target: string, now: number, days = 30): ReportFix[] {
   const out = new Map<string, ReportFix>();
@@ -96,8 +101,11 @@ export function reportFixesOf(work: ReadonlyMap<string, WorkItem>, target: strin
     if (!ids.length) continue;
     const f = followed(w.id, work);
     const d = f?.delivery;
-    if (!f || f.status !== 'done' || !d?.fixCommit || !d.releasedIn || now - Date.parse(f.updatedAt) > days * 86_400_000) continue;
-    for (const reportId of ids) out.set(reportId, { reportId, workId: f.id, ...(d.fixPr ? { pr: d.fixPr } : {}), version: d.releasedIn, mergedIn: `${target}@${d.fixCommit}` });
+    const isFfu = f?.source?.game === 'ffu' || w.source?.game === 'ffu';
+    if (!f || f.status !== 'done' || !d?.fixCommit || (!isFfu && !d.releasedIn) || now - Date.parse(f.updatedAt) > days * 86_400_000) continue;
+    const version = isFfu ? `merged in ffu main at ${d.fixCommit.toLowerCase().slice(0, 12)}` : d.releasedIn!;
+    const mergedIn = `${isFfu ? 'main' : target}@${d.fixCommit}`;
+    for (const reportId of ids) out.set(reportId, { reportId, workId: f.id, ...(d.fixPr ? { pr: d.fixPr } : {}), version, mergedIn });
   }
   return [...out.values()].sort((a, b) => a.reportId.localeCompare(b.reportId));
 }
@@ -116,7 +124,7 @@ export function reportSweep(work: ReadonlyMap<string, WorkItem>, now: number, da
   for (const w of work.values()) {
     if (w.status !== 'done' || now - Date.parse(w.updatedAt) > days * 86_400_000) continue;
     const own = new Set(reportIdsOf(w));
-    if (own.size) certain.push({ workId: w.id, reportIds: [...own], released: !!(w.delivery?.fixCommit && w.delivery.releasedIn) });
+    if (own.size) certain.push({ workId: w.id, reportIds: [...own], released: !!(w.delivery?.fixCommit && (w.source?.game === 'ffu' || w.delivery.releasedIn)) });
     const text = [w.title, w.brief, w.outcome ?? '', ...(w.notes ?? []).map((n) => n.text)].join('\n');
     const named = [...new Set([...text.matchAll(new RegExp(REPORT_ID, 'g'))].map((m) => m[0]))].filter((id) => !own.has(id));
     if (named.length) uncertain.push({ workId: w.id, title: w.title, reportIds: named.slice(0, 20) });

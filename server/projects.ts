@@ -24,6 +24,13 @@ export interface CellPlace {
   machine?: string;
 }
 
+export interface ProjectPoolPolicy {
+  /** 'off': no hub pool accounts sent to this cell; 'allowlist': only listed vault entry names sent. Omitted = default-ON portal pool (w10805). */
+  mode: 'off' | 'allowlist';
+  /** Vault entry names allowed when mode === 'allowlist'. */
+  allow?: string[];
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;
@@ -36,6 +43,8 @@ export interface ProjectRecord {
   github?: { login: string; token?: string };
   /** The computers that take its work, each with a cap, reserve, and optional full-profile / pending-assign flags (§5, §7, w8946). */
   machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full'; pendingAssign?: boolean }>;
+  /** w10805: optional admin pool restriction (default omitted = portal pool ON for this project). */
+  pool?: ProjectPoolPolicy;
   createdBy?: string;
   createdAt?: string;
   /**
@@ -127,6 +136,14 @@ export function checkProject(p: unknown, opts?: { allowFinalFactory?: boolean })
       if (!/^[\w-]{1,64}$/.test(id) || !isObj(m) || !count(m.cap) || !count(m.reserve)) return `machines.${id.slice(0, 40)}: { cap, reserve }, each a whole number`;
       if (m.profile !== undefined && m.profile !== 'light' && m.profile !== 'full') return `machines.${id.slice(0, 40)}.profile must be "light" or "full"`;
       if (m.pendingAssign !== undefined && typeof m.pendingAssign !== 'boolean') return `machines.${id.slice(0, 40)}.pendingAssign must be true or false`;
+    }
+  }
+  if (p.pool !== undefined && p.pool !== null) {
+    if (!isObj(p.pool) || (p.pool.mode !== 'off' && p.pool.mode !== 'allowlist')) return 'pool.mode must be "off" or "allowlist"';
+    if (p.pool.allow !== undefined) {
+      if (!Array.isArray(p.pool.allow) || p.pool.allow.length > 64 || !p.pool.allow.every((s) => typeof s === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(s))) {
+        return 'pool.allow must be a list of up to 64 vault entry names';
+      }
     }
   }
   if (p.createdBy !== undefined && typeof p.createdBy !== 'string') return 'createdBy is a login name';
@@ -240,8 +257,8 @@ export class Projects {
     return rec;
   }
 
-  /** S2c: archive a project (no tab, its cell stopped, its folder and grants kept) or bring it back. */
-  update(id: string, patch: { name?: string; archived?: boolean; importLogins?: boolean }): ProjectRecord {
+  /** S2c: archive a project (no tab, its cell stopped, its folder and grants kept) or bring it back; w10805: optionally set pool restriction. */
+  update(id: string, patch: { name?: string; archived?: boolean; importLogins?: boolean; pool?: ProjectPoolPolicy | null }): ProjectRecord {
     const records = this.raw();
     const allowFF = this.ffIsCell(records);
     if (id === HUB_PROJECT && !allowFF) throw new Error(`${HUB_PROJECT} is the hub's own project`);
@@ -253,6 +270,8 @@ export class Projects {
     else if (patch.archived === false) delete rec.archived;
     if (patch.importLogins === true) rec.importLogins = true;
     else if (patch.importLogins === false) delete rec.importLogins;
+    if (patch.pool === null) delete rec.pool;
+    else if (patch.pool !== undefined) rec.pool = patch.pool;
     const why = checkProject(rec, { allowFinalFactory: allowFF });
     if (why) throw new Error(why);
     records[i] = rec;

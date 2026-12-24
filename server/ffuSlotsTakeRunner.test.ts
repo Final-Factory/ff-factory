@@ -171,7 +171,7 @@ test('w8522: the first step sweeps a held, idle slot with ffuFirstSweepMode on, 
   assert.equal(it?.ffuSlot, undefined, 'a sweep of a held slot carries no slot mark (the mark refuses an item whose holder runs)');
   assert.deepEqual(listedOf(on), []);
 
-  const warn = await plan(root, { inUse, scope: 'ffu-slots-sweep' });
+  const warn = await plan(root, { inUse, scope: 'ffu-slots-sweep', settings: { ffuFirstSweepMode: 'warn' } });
   assert.deepEqual(ffuItems(root, warn), [], 'warn removes nothing');
   const l = listedOf(warn);
   assert.deepEqual(l.map((x) => rel(root, x.path)), ['ffu-sandboxes/slot1/target']);

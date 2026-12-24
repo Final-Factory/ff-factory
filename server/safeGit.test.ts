@@ -48,6 +48,9 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'server/cellUpdate.ts|node': 'node (from ff-instances-update task, instances.json nodeDir, or process.execPath) running update-all.ts detached for POST /internal/cell-update (w10801)',
+  'machine/ghRuns.ts|process.execPath': "node running the gh shim's script (gh through FF Factory's GitHub throttle) for ff-runs' page-by-page fallback (w9813)",
+  'machine/ghThrottleClient.ts|gh': 'the real gh, found past the shim on PATH, for `gh api rate_limit` and the shimmed command itself (w9813)',
   'machine/childDaemons.ts|cmd': "whoami.exe and icacls.exe by full path (System32 under SystemRoot), locking a child daemon's secrets folder (lockSecrets), and node (process.execPath) starting a child daemon from the parent's code (ChildDaemons spawn, w8913 S3)",
   'scripts/worker/sleepAware.ts|cmd': "pmset and sysctl, `pmset -g batt` and `sysctl -n kern.sleeptime` on macOS: the power source and last sleep before an update (powerState, w9199)",
   'machine/evalRuns.ts|d.node ?? process.execPath': 'node (the daemon itself, or a test stand-in) running an allow-listed eval script from the deployed code (ff-eval, w8920)',
@@ -62,6 +65,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/compileCacheBreaker.ts|l.cmd': "the daemon's own sccache (<appDir>/tools/sccache-0.20.1), or the player fence's wrapper around it, asked only --show-stats --stats-format=json or --stop-server of a slot's own server (runDaemonSccache, w7864, w8105)",
   'machine/playersLaunch.ts|cmd': 'a players-broker player, inside the player fence (fencedPlayer: sandbox-exec or the Landlock wrapper around the slot exe, w5615)',
   'machine/daemon.ts|runnerEnvCmd': 'plutil, launchctl and powershell.exe for the macOS and Windows CI runners (machine/runnerEnv.ts, w5999)',
+  'machine/daemon.ts|listenerSockCmd': 'netstat.exe, ss and lsof checking established TCP :443 sockets of CI runner listeners (machine/runnerListenerHeal.ts, w9597)',
   'scripts/worker/unixTools.ts|exe': "the root's pinned node (<root>/daemon/node-<version>/bin/node), asked only its version (pinnedNode, w6919)",
   'server/agentNode.ts|exe': "the root's pinned node (<root>/daemon/node-<version>/bin/node), asked only its version (pinnedPosixNode, w7004)",
   'scripts/worker/elevatedRun.ts|cmd': 'System32 powershell.exe and icacls.exe by full path (systemExe), for the elevated steps\' protected route (w7036)',

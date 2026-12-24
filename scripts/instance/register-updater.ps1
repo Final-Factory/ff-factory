@@ -17,8 +17,10 @@ if (-not (Test-Path $Node)) { throw "no node at $Node" }
 # run for hours; IgnoreNew keeps the next 5-minute start from overlapping it (the script's lock file does too).
 $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless `"$Node`" `"$script`" --list `"$List`"" -WorkingDirectory $app
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $EveryMinutes)
+# -Priority 4 (w10847): the default 7 starts the task, and the git and npm it runs, at BelowNormal CPU, low I/O and low
+# memory priority; 4 is Normal in all three. update-all.ts raises itself too, for a task registered before this.
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 6) -MultipleInstances IgnoreNew `
-  -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+  -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -Priority 4
 # The plain user name: over ssh $env:USERDOMAIN reads WORKGROUP (docs/project.md, w4038).
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal `

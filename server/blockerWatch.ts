@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
 import { run as runProc, type RunOptions, type RunResult } from './proc.ts';
-import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, type BlockerFacts, type BlockerVerdict, CI_NO_RUN_MS, CI_RERUN_WAIT_MS, CANCEL_RAN_MIN, ranLongNote, type PrHealth } from '../shared/blockers.ts';
+import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, waitElsewhere, type BlockerFacts, type BlockerVerdict, CI_RERUN_WAIT_MS, CANCEL_RAN_MIN, ranLongNote, type PrHealth } from '../shared/blockers.ts';
 import { conditionalVerdict } from '../shared/conditional.ts';
 import { comesBackByItself } from '../shared/agentState.ts';
 import { ghRunner, isRateLimitText } from './githubTokens.ts';
@@ -36,6 +36,10 @@ import { steamShortIn } from '../shared/capacity.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, isAwayLeg, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, offlineByMachine, type Leg, type Runner as AwayRunner } from '../machine/awayRunners.ts';
 import { mergeTimeProblem } from './mergeOwner.ts';
 import type { GithubStatusRead } from './githubStatus.ts';
+import { assessPreMergeFreshness, checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshCheckResult } from './freshBeforeMerge.ts';
+import type { GroupedRecheck } from './groupedRecheck.ts';
+import { ciQueueScaleMode } from './ciQueue.ts';
+import { repoCi } from './repoCi.ts';
 
 const EVERY_MS = 60_000;
 /**
@@ -44,6 +48,10 @@ const EVERY_MS = 60_000;
  * on CI is resumed within about 4 minutes of its checks finishing (2 to read, 1 for the watch, 1 for its check-in).
  */
 const CI_EVERY_MS = 2 * 60_000;
+/** w10758: active (not held-back) CI gates are read at most this often when ciQueueScale is 'on' so green PRs merge immediately. */
+export const CI_ACTIVE_EVERY_MS = 30_000;
+/** w10758: held-back CI gates skip GitHub polling (O(1) API scaling), with a 15-min backstop read for external merges/closes. */
+export const HELD_BACKSTOP_MS = 15 * 60_000;
 /**
  * w7760: the longest gap between reads of a head with no run while GitHub reports an Actions or Webhooks incident: the reads
  * back off from CI_EVERY_MS, doubling each time, up to this (an outage is no time to spend the token's budget every 2 min).
@@ -89,7 +97,7 @@ export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?:
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease'>>;
+    Partial<Pick<Orchestrators, 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -128,6 +136,8 @@ export interface BlockerWatchDeps {
   pr?: (ref: string, person?: string) => Promise<PrState | undefined>;
   /** w2045: merge a pull request at exactly this head (merge-on-green pilot); default gh, as for ci. Throws with what GitHub said. */
   merge?: (ref: string, head: string, person?: string) => Promise<void>;
+  /** w10154: pre-merge freshness check for merge-on-green; default checkPreMergeFreshness on repos with freshBeforeMerge. */
+  freshCheck?: (ref: string, head: string, person?: string) => Promise<FreshCheckResult>;
   /**
    * w3110: where the default merge finds pr_evidence.py. The portal passes its own checkout (machine/evidenceGate.ts
    * portalPrEvidence): this runs on the portal, which has no plugin cache or FF_SKILLS. Default: findLocalPrEvidence.
@@ -135,6 +145,25 @@ export interface BlockerWatchDeps {
   evidenceScript?: () => string | undefined | Promise<string | undefined>;
   /** Whose GitHub token a request's reads use (w868); undefined: the portal's own gh login. */
   githubPerson?: (w: WorkItem) => string | undefined;
+  /** w9701: holds PR CI while a repo's trunk does not build, and runs a mass merge's cancels and check (server/trunkWatch.ts). */
+  trunkWatch?: { tick(): Promise<void> };
+  /**
+   * w9702 / w10758: FF Factory's CI priority queue (server/ciQueueWatch.ts): holds back PR gate runs past the free runners
+   * and admits them by priority; `hold` is the text a held-back wait reads instead of its cancel, or undefined (fail open).
+   * `isHeldBack` checks held-back state without GitHub API calls; `consumeJustFinished` returns refs whose gate just completed.
+   */
+  ciQueue?: {
+    tick(): Promise<void>;
+    hold(ref: string, head: string | undefined, read: CiState | undefined): string | undefined;
+    isHeldBack?(ref: string, head: string | undefined): string | undefined;
+    consumeJustFinished?(): Set<string>;
+  };
+  /** w10758: live config ciQueueScale ('off' | 'poll-only' | 'on'; unset = 'on'). */
+  scaleMode?: () => unknown;
+  /** w10758: live config ciFreshRecheckMax (integer 0..5; unset = MAX_FRESH_RECHECKS (2)). */
+  freshRecheckMax?: () => number;
+  /** w10758: grouped repeat check (K=2) for already-green PRs needing pre-merge freshness rechecks. */
+  groupedRecheck?: GroupedRecheck;
   /** w8934: why FF Factory may not merge this request's PR (an owner-only repo, and not every person of it an owner of Final Factory), else undefined. Absent: not checked. */
   ownerOnlyMerge?: (w: WorkItem, ref: string) => string | undefined;
   /**
@@ -201,6 +230,8 @@ export class BlockerWatch {
   private readonly mergedThisLook = new Map<string, PrState>();
   /** w4531: failed merge-on-green tries per request and pull request, while GitHub's error is a transient one. */
   private readonly mergeTries = new Map<string, number>();
+  /** w10154: automatic pre-merge freshness branch updates per request and pull request (capped at MAX_FRESH_RECHECKS). */
+  private readonly freshRechecks = new Map<string, number>();
   private readonly healthFailing = new Map<string, Failing>();
   private readonly prFailing = new Map<string, Failing>();
   /** w3758: pull requests whose reads GitHub's rate limit refuses now (their gates' logs say so once). */
@@ -282,7 +313,9 @@ export class BlockerWatch {
           const at = l.at ?? reportAt(s);
           const key = `${s.id}@${at}`;
           // w2457: a report from before its last gate went names a wait that is over (the deploy that woke it, the request it named).
-          if (w.waitRecorded === key || !at || now - at > REPORTED_WAIT_MS || (w.gateEndedAt && at <= w.gateEndedAt)) continue;
+          // w10144: handed-up follow-ups can sit waiting to be filed for days or weeks (w6806 waited 12 days for w9587), so
+          // REPORTED_WAIT_MS does not expire a wait on a handed-up follow-up.
+          if (w.waitRecorded === key || !at || (!handUp && now - at > REPORTED_WAIT_MS) || (w.gateEndedAt && at <= w.gateEndedAt)) continue;
           if (sibling) {
             if (record(w.id, s.id, { worker: sibling, line: l.line, at, key })) {
               out.push([w.id, `recorded: the wait on worker ${sibling} its worker ${s.id}'s report names (w2476)`]);
@@ -322,6 +355,30 @@ export class BlockerWatch {
             break;
           }
         }
+        // w10144: if no live worker session remains on `w`, still pick up a handed-up follow-up wait from its log/outcome
+        // so a pre-existing stuck request whose session is gone is gated or handed back to the dispatcher.
+        if (!newest && !gatesOf(w).length && w.handedUp?.worker && !w.done?.[w.handedUp.worker] && !w.movedOff?.[w.handedUp.worker]) {
+          const sid = w.handedUp.worker;
+          const l = lastOpenLine(w, { id: sid, lastResult: undefined }, now);
+          const line = l?.line ?? (w.outcome ? stillOpenIn(w.outcome).get(w.id) : undefined);
+          if (line && !personWaitOn(line, team)) {
+            const lookup = (id: string) => this.d.store.work.get(id.toLowerCase());
+            const named = requestWaitOf(line, w.id);
+            const handUp = !named ? (handUpWaitRef(w, line, lookup) ?? handUpClosedRef(w, line, lookup)) : undefined;
+            const at = l?.at ?? (Date.parse(w.handedUp.at) || now);
+            const key = `${sid}@${at}`;
+            if (handUp && w.waitRecorded !== key && (!w.gateEndedAt || at > w.gateEndedAt)) {
+              const closed = followMerged(handUp, lookup);
+              if (closed && ['done', 'rejected', 'cancelled'].includes(closed.status)) {
+                if (resume?.(w.id, sid, { ref: handUp, handedUp: true, line, key })) {
+                  out.push([w.id, `resumed: its worker ${sid}'s report waits on ${closed.id}, closed already (w10144)`]);
+                }
+              } else if (record(w.id, sid, { ref: handUp, onReport: false, line, at, key })) {
+                out.push([w.id, `recorded: the wait on ${handUp} its worker ${sid}'s report names (w10144)`]);
+              }
+            }
+          }
+        }
       } catch (e) {
         console.warn(`blocker watch: ${w.id}: recording its worker's reported wait: ${(e as Error).message}`);
       }
@@ -343,7 +400,8 @@ export class BlockerWatch {
     if (!flag) return [];
     const now = this.now();
     const out: [string, string][] = [];
-    for (const w of [...this.d.store.work.values()]) {
+    const openWork = this.d.store.openWork ?? this.d.store.work;
+    for (const w of [...openWork.values()]) {
       if (w.status !== 'blocked') continue;
       for (const g of gatesOf(w)) {
         const t = g.kind === 'request' && g.ref ? this.d.store.work.get(g.ref.toLowerCase()) : undefined;
@@ -355,6 +413,8 @@ export class BlockerWatch {
         if (!s || !STOPPED.has(s.status) || s.queuedSend || this.d.queued?.(s.id) || this.d.checkInPending?.(s.id) || comesBackByItself(s, now)) continue;
         // w8226: nor while a person is asked on it: their answer resumes its worker.
         if (this.personWakes(t, s)) continue;
+        // w10691: nor while its worker's wait on another of its requests is open: that one's end resumes the worker for both.
+        if (waitElsewhere(t, openWork.values(), (id) => !!this.d.store.sessions.get(id), (id) => this.d.store.work.get(id.toLowerCase()))) continue;
         const since = Date.parse(s.lastActivityAt) || 0;
         if (!since || now - since < DEAD_WAIT_MS) continue;
         // w8226: w8014 was flagged six times on one stop of w8013's worker (2026-12-04, 30 to 121 min): the in-memory key
@@ -379,7 +439,8 @@ export class BlockerWatch {
    */
   private personWakes(t: WorkItem, s: SessionInfo): boolean {
     if (s.waitingOn || (t.needsYou && !t.needsYou.answered) || t.question || t.flag) return true;
-    for (const o of this.d.store.sessions.values()) if (o.openAsks?.some((a) => a.request?.toLowerCase() === t.id)) return true;
+    const askSessions = this.d.store.openAskSessions ?? this.d.store.sessions;
+    for (const o of askSessions.values()) if (o.openAsks?.some((a) => a.request?.toLowerCase() === t.id)) return true;
     const people = [t.requestedBy, ...t.requesters].flatMap((r) => (r ? [r.displayName, r.userId] : []));
     return !!personWaitIn(s.lastResult, t.id, people);
   }
@@ -414,14 +475,31 @@ export class BlockerWatch {
       for (const [id, why] of this.d.orchestrators.retellReportWaits?.() ?? []) did.set(id, why);
       // w2433: requests Blocked on a machine offline past ledger.offlineNoticeMinutes under their workers are named to the dispatcher.
       for (const id of this.d.orchestrators.noticeLongOffline?.() ?? []) did.set(id, 'named to the dispatcher: its machine has been offline long');
+      // w9701: trunk-red holds set or cleared, and held runs cancelled, before the holds are read below.
+      await this.d.trunkWatch?.tick().catch((e: Error) => console.log(`trunk hold: ${e.message}`));
+      // w9702: the CI queue holds back and admits PR gate runs, after the holds (a hold pauses it).
+      await this.d.ciQueue?.tick().catch((e: Error) => console.log(`ci queue: ${e.message}`));
+      // w10758: advance any in-flight grouped recheck batches before judging gates so passed pairs merge on this tick.
+      await this.d.groupedRecheck?.tick().catch((e: Error) => console.log(`grouped recheck: ${e.message}`));
+      const scaleMode = ciQueueScaleMode(this.d.scaleMode?.());
+      // w10758: PRs whose in-progress gate run just disappeared from unfinishedRuns get their cache invalidated
+      // so BlockerWatch reads their completion and merges on green immediately on this tick.
+      const justFinished = scaleMode === 'on' ? (this.d.ciQueue?.consumeJustFinished?.() ?? new Set<string>()) : new Set<string>();
+      if (justFinished.size) {
+        for (const key of [...this.ciSeen.keys()]) {
+          const ref = key.split('@')[0].toLowerCase();
+          if (justFinished.has(ref)) this.ciSeen.delete(key);
+        }
+      }
       const pr = new Map<string, PrState | undefined>();
       // w7945: a repo-wide CI hold's PRs are read first; a hold whose PRs all merged clears, one still holding sets aside the
       // CI waits set in its repo since the last look, and the waits of a cleared hold are given back, staggered.
       // A pr gate on one of them set after its last read reads it again (w7730), as below.
-      const prGateAt = (ref: string) => Math.max(0, ...[...this.d.store.work.values()].filter((x) => x.status === 'blocked').flatMap((x) => gatesOf(x)).filter((g) => g.kind === 'pr' && g.ref?.toLowerCase() === ref.toLowerCase()).map((g) => Date.parse(g.at) || 0));
+      const openWork = this.d.store.openWork ?? this.d.store.work;
+      const prGateAt = (ref: string) => Math.max(0, ...[...openWork.values()].filter((x) => x.status === 'blocked').flatMap((x) => gatesOf(x)).filter((g) => g.kind === 'pr' && g.ref?.toLowerCase() === ref.toLowerCase()).map((g) => Date.parse(g.at) || 0));
       for (const { ref, w } of this.d.orchestrators.ciHoldPrs?.() ?? []) if (!pr.has(ref)) pr.set(ref, await this.prOf(ref, this.d.githubPerson?.(w), prGateAt(ref)));
       for (const [id, why] of this.d.orchestrators.ciHoldsPass?.((ref) => pr.get(ref)) ?? []) did.set(id, why);
-      const blocked = [...this.d.store.work.values()].filter((w) => w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup');
+      const blocked = [...openWork.values()].filter((w) => w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup');
       const ci = new Map<string, CiState | undefined>();
       const health = new Map<string, PrHealth | undefined>();
       // w7730: a pr gate set after the last read of its pull request reads it again now, so a PR that merged before the
@@ -429,15 +507,39 @@ export class BlockerWatch {
       const gateSetAt = new Map<string, number>();
       for (const w of blocked) for (const g of gatesOf(w)) if (g.kind === 'pr' && g.ref) gateSetAt.set(g.ref.toLowerCase(), Math.max(gateSetAt.get(g.ref.toLowerCase()) ?? 0, Date.parse(g.at) || 0));
       this.mergedThisLook.clear();
+      // w10845: at most a fifteenth of the held-back waits are read a look, so each is still read about every 15 min. After
+      // a restart none has been read yet, and reading them all in one look took it 10 min (2026-12-24, 02:28Z to 02:37Z).
+      const heldBack = new Map<string, string>();
+      if (scaleMode !== 'off')
+        for (const w of blocked)
+          for (const g of gatesOf(w)) {
+            const text = g.kind === 'ci' && g.ref ? this.d.ciQueue?.isHeldBack?.(g.ref, g.head) : undefined;
+            if (text) heldBack.set(ciKey(g.ref!, g.head), text);
+          }
+      let heldReadsLeft = Math.ceil(heldBack.size / (HELD_BACKSTOP_MS / EVERY_MS));
       for (const w of blocked) {
         for (const g of gatesOf(w)) {
           if (!g.ref) continue;
+          // w10758: when a CI gate is held back by FF Factory's CI queue (cancelled while queued, not yet admitted),
+          // skip per-PR GitHub API polling (with a 15-min backstop read) so 100-500 waiting PRs never exhaust the
+          // 5000/hr GitHub REST limit. Active (non-held) PRs still poll every tick/30s for immediate merge on green.
+          if (g.kind === 'ci') {
+            const key = ciKey(g.ref, g.head);
+            const heldText = heldBack.get(key);
+            if (heldText && !ci.has(key)) {
+              if (this.now() - (this.ciSeen.get(key)?.at ?? 0) < HELD_BACKSTOP_MS || heldReadsLeft <= 0) {
+                ci.set(key, { done: false, text: heldText, ...(g.head ? { head: g.head } : {}) });
+                continue;
+              }
+              heldReadsLeft--;
+            } else if (heldText) continue;
+          }
           // A pull request several requests wait on is read once, on the first one's person's token.
           // w907: its head and mergeability, for a ci gate and for a pr gate its worker set itself. Read first (w3758): the
           // CI read takes its state and head from it instead of asking GitHub again.
           if ((g.kind === 'ci' || (g.kind === 'pr' && g.by.startsWith('worker ') && !g.ciHold)) && !health.has(g.ref)) health.set(g.ref, await this.healthOf(g.ref, this.d.githubPerson?.(w)));
           // w3786: read per commit waited on, so a wait at a new head never takes the old head's reading.
-          if (g.kind === 'ci' && !ci.has(ciKey(g.ref, g.head))) ci.set(ciKey(g.ref, g.head), await this.ciOf(g.ref, this.d.githubPerson?.(w), health.get(g.ref), g.head));
+          if (g.kind === 'ci' && !ci.has(ciKey(g.ref, g.head))) ci.set(ciKey(g.ref, g.head), await this.ciOf(g.ref, this.d.githubPerson?.(w), health.get(g.ref), g.head, scaleMode === 'on'));
           else if (g.kind === 'pr' && !pr.has(g.ref)) pr.set(g.ref, await this.prOf(g.ref, this.d.githubPerson?.(w), gateSetAt.get(g.ref.toLowerCase())));
         }
       }
@@ -446,7 +548,17 @@ export class BlockerWatch {
       const heldReads = blocked.flatMap((w) => (w.ciHeld?.gates ?? []).filter((g) => g.kind === 'ci' && g.ref).map((g) => ({ w, g })));
       for (const { w, g } of heldReads) {
         if (!health.has(g.ref!)) health.set(g.ref!, await this.healthOf(g.ref!, this.d.githubPerson?.(w)));
-        if (!ci.has(ciKey(g.ref!, g.head))) ci.set(ciKey(g.ref!, g.head), await this.ciOf(g.ref!, this.d.githubPerson?.(w), health.get(g.ref!), g.head));
+        if (!ci.has(ciKey(g.ref!, g.head))) ci.set(ciKey(g.ref!, g.head), await this.ciOf(g.ref!, this.d.githubPerson?.(w), health.get(g.ref!), g.head, scaleMode === 'on'));
+      }
+      // w9702: a run FF Factory's CI queue held back (cancelled while queued) or just admitted reads as waiting, not done, so
+      // its worker sleeps on; while the queue is not looking (FF Factory stopped, an error) the cancel reads as a cancel.
+      if (this.d.ciQueue) {
+        for (const [key, r] of ci) {
+          const at = key.lastIndexOf('@');
+          const ref = at < 0 ? key : key.slice(0, at);
+          const text = this.d.ciQueue.hold(ref, at < 0 ? undefined : key.slice(at + 1), r);
+          if (text) ci.set(key, { done: false, text, ...(r?.head ? { head: r.head } : {}) });
+        }
       }
       // w7760: GitHub's status, only while some head has no run (the one case it changes), from its cache most looks; read
       // before the held waits are judged, so they see this look's status as the live ones do.
@@ -480,6 +592,8 @@ export class BlockerWatch {
         const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
         const hl = g.ref ? health.get(g.ref) : undefined;
         if (heldCancel(r, g) && !(hl?.state === 'open' && hl.conflict)) return false;
+        // w9701: a run that failed on its trunk-red hold's break is the trunk's failure, not the worker's: it stays held.
+        if (r?.done && r.failed && !r.cancelled && !(hl?.state === 'open' && hl.conflict) && this.d.orchestrators.brokeOnTrunk?.(w, r.head ?? g.head)) return false;
         if (g.ref && r?.done && !r.cancelled && tickNow - (this.ciDoneAt.get(ciKey(g.ref, g.head)) ?? tickNow) >= RESUME_SWEEP_MS) return true;
         return blockerVerdict({ ...g, afterHold: undefined }, heldFacts, w.id).state === 'clear';
       };
@@ -575,6 +689,8 @@ export class BlockerWatch {
           await judge(w);
         }
       }
+      // w10758: pair and dispatch any stale green PRs enqueued during this tick's judge loop immediately.
+      await this.d.groupedRecheck?.tick().catch((e: Error) => console.log(`grouped recheck: ${e.message}`));
       // w2357: a wait cycle (A Blocked on B, B Blocked on A) clears by itself never: the side that can act is resumed, and it
       // is logged. w2335 and its timed leg w2338 waited on each other until the 4-hourly unjam sweep found them.
       for (const cycle of waitCycles(this.d.store.work.values(), (w) => this.saysWaitsOn(w))) {
@@ -603,6 +719,17 @@ export class BlockerWatch {
       for (const [key, state] of ci) {
         if (!state?.done) this.ciDoneAt.delete(key);
         else if (!this.ciDoneAt.has(key)) this.ciDoneAt.set(key, now);
+      }
+      // w10758: a green PR held for a grouped recheck waits on that pair's run (about 20 min), not on a clear that threw: the
+      // sweep's clock starts when the pair lets go (GroupedRecheck ends every pair itself: 3 min unpaired, 90 min running).
+      // On 2026-12-24 04:21Z the sweep woke w10421 from the first live pair, whose worker then merged ffu#3191 by hand.
+      for (const w of this.d.store.work.values()) {
+        if (w.status !== 'blocked' || !this.d.groupedRecheck) continue;
+        for (const g of gatesOf(w)) {
+          if (g.kind !== 'ci' || !g.ref || !g.mergeOnGreen || !this.ciDoneAt.has(ciKey(g.ref, g.head))) continue;
+          const st = this.d.groupedRecheck.status(g.ref, g.mergeOnGreen.head);
+          if (st === 'pending' || st === 'running') this.ciDoneAt.set(ciKey(g.ref, g.head), now);
+        }
       }
       for (const w of this.d.store.work.values()) {
         if (w.status !== 'blocked') continue;
@@ -734,17 +861,82 @@ export class BlockerWatch {
     if (!ci.get(ciKey(g.ref!, g.head))?.green) return this.d.orchestrators.unblock(w.id, `${why}; FF Factory did not merge it (the checks are not all green), and the report you left with merge_on_green was not filed`);
     try {
       await this.ownedAtMerge(w, g);
+      if (await this.checkFreshBeforeMerge(w, g)) return;
       await (this.d.merge ? this.d.merge(g.ref!, g.mergeOnGreen!.head, this.d.githubPerson?.(w)) : ghMerge(g.ref!, g.mergeOnGreen!.head, ghRunner(this.d.githubPerson?.(w), `the merge of ${g.ref}`), this.d.evidenceScript));
     } catch (e) {
       const said = clipLine((e as Error).message, 1200);
       if (this.retryMerge(w, g.ref!, said)) return;
       console.warn(`blocker watch: ${w.id}: merge on green of ${g.ref} failed: ${said}`);
+      this.d.groupedRecheck?.noteFailedMerge(g.ref!, g.mergeOnGreen!.head);
       return this.d.orchestrators.unblock(w.id, `${why}; FF Factory tried to merge it: ${said}. ${this.afterRefusal(w, g as WorkBlocker, said)}`);
     }
     // Merged: its state is read back from GitHub (noteMerged, w7730) and other gates on it judged on that.
     this.mergeTries.delete(`${w.id} ${g.ref}`);
+    this.freshRechecks.delete(`${w.id} ${g.ref}`);
     this.d.orchestrators.mergedOnGreen(w.id, why);
-    await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
+    const mergeSha = await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
+    this.d.groupedRecheck?.noteMerged(g.ref!, g.mergeOnGreen!.head, mergeSha);
+  }
+
+  /**
+   * w10154: before merge-on-green merges a PR, check whether the trunk moved in overlapping src/ crates since its green
+   * gate started. Returns true if the branch was updated and merge is deferred for the fast recheck; false to merge now.
+   * Throws on a merge conflict so afterRefusal keeps the report and wakes the worker to resolve it.
+   */
+  private async checkFreshBeforeMerge(w: WorkItem, g: { ref?: string; head?: string; mergeOnGreen?: { head: string; headRef?: string; rechecks?: number } }): Promise<boolean> {
+    const m = CI_REF.exec(g.ref ?? '');
+    if (!m || !g.mergeOnGreen) return false;
+    const c = repoCi(m[1]);
+    if (!this.d.freshCheck && (!c?.freshBeforeMerge || this.d.merge)) return false;
+    if (this.d.orchestrators.ciQueuePaused?.(m[1])) return false;
+    // w10234: a PR fixing a red trunk (build, test, or automatic revert) must merge on its first green run without trunk-merge restarts.
+    if (this.d.orchestrators.isTrunkFixWork?.(w, m[1], Number(m[2]), g.mergeOnGreen.headRef)) return false;
+    const maxRechecks = this.d.freshRecheckMax?.() ?? MAX_FRESH_RECHECKS;
+    const key = `${w.id} ${g.ref}`;
+    const n = Math.max(this.freshRechecks.get(key) ?? 0, g.mergeOnGreen.rechecks ?? 0);
+    if (n >= maxRechecks) return false;
+    // w10758: grouped repeat check (K=2) for already-green PRs when ciGroupedRecheck is 'on'.
+    const gr = this.d.groupedRecheck;
+    if (gr && !this.d.freshCheck && gr.enabled()) {
+      const st = gr.status(g.ref!, g.mergeOnGreen.head);
+      if (st === 'pending' || st === 'running') return true;
+      if (st === 'ready') {
+        const post = await gr.verifyReadyToMerge(g.ref!, g.mergeOnGreen.head);
+        if (post.action === 'merge') return false;
+        // Another overlapping commit landed while the batch ran: count the batch as 1 recheck and fall back to solo if under cap.
+        this.freshRechecks.set(key, n + 1);
+        if (n + 1 >= maxRechecks) return false;
+      } else if (st === 'none') {
+        const assessed = await assessPreMergeFreshness(
+          ghRunner(this.d.githubPerson?.(w), `freshness assess of ${g.ref}`),
+          c!,
+          Number(m[2]),
+          g.mergeOnGreen.head,
+        );
+        if (assessed.action === 'merge') return false;
+        gr.enqueue({
+          workId: w.id,
+          repo: c!.repo,
+          ref: g.ref!,
+          pr: Number(m[2]),
+          head: g.mergeOnGreen.head,
+          person: this.d.githubPerson?.(w),
+          files: assessed.files,
+        });
+        return true;
+      }
+      // st === 'solo' falls through to normal solo checkPreMergeFreshness below.
+    }
+    const res = this.d.freshCheck
+      ? await this.d.freshCheck(g.ref!, g.mergeOnGreen.head, this.d.githubPerson?.(w))
+      : await checkPreMergeFreshness(ghRunner(this.d.githubPerson?.(w), `freshness check of ${g.ref}`), c!, Number(m[2]), g.mergeOnGreen.head);
+    if (res.action === 'merge') return false;
+    if (res.action === 'conflict') throw new Error(`not merged: Pull request is not mergeable (${res.why})`);
+    if (!this.d.orchestrators.moveCiHead) return false;
+    this.freshRechecks.set(key, n + 1);
+    this.d.orchestrators.moveCiHead(g.ref!, g.mergeOnGreen.head, res.newHead, { by: 'fresh-before-merge', recheck: true });
+    console.log(`blocker watch: ${w.id}: ${g.ref} stale before merge (${res.why}); merged trunk -> ${res.newHead.slice(0, 10)} for fast recheck (${n + 1}/${maxRechecks})`);
+    return true;
   }
 
   /**
@@ -809,17 +1001,21 @@ export class BlockerWatch {
       const g = x.g;
       try {
         await this.ownedAtMerge(w, g);
+        if (await this.checkFreshBeforeMerge(w, g)) continue;
         await (this.d.merge ? this.d.merge(g.ref!, g.mergeOnGreen!.head, this.d.githubPerson?.(w)) : ghMerge(g.ref!, g.mergeOnGreen!.head, ghRunner(this.d.githubPerson?.(w), `the merge of ${g.ref}`), this.d.evidenceScript));
       } catch (e) {
         const said = clipLine((e as Error).message, 1200);
         if (this.retryMerge(w, g.ref!, said)) continue;
         console.warn(`blocker watch: ${w.id}: merge on green of ${g.ref} failed: ${said}`);
+        this.d.groupedRecheck?.noteFailedMerge(g.ref!, g.mergeOnGreen!.head);
         rest.push({ g, v: { why: `${x.v.why}; FF Factory tried to merge it: ${said}. ${this.afterRefusal(w, g, said)}` } });
         continue;
       }
       this.mergeTries.delete(`${w.id} ${g.ref}`);
+      this.freshRechecks.delete(`${w.id} ${g.ref}`);
       this.d.orchestrators.mergedOnGreen!(w.id, x.v.why, g);
-      await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
+      const mergeSha = await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
+      this.d.groupedRecheck?.noteMerged(g.ref!, g.mergeOnGreen!.head, mergeSha);
     }
     if (rest.length) this.d.orchestrators.gatesCleared(w.id, rest.map((x) => x.g), rest.map((x) => x.v.why).join('; '));
   }
@@ -1103,13 +1299,17 @@ export class BlockerWatch {
    * w7730: FF Factory merged `ref` on green: its state is read again now, and once GitHub says merged every pr gate on it is
    * judged on that in this look.
    */
-  private async noteMerged(ref: string, person?: string) {
+  private async noteMerged(ref: string, person?: string): Promise<string | undefined> {
     // Read back, not assumed: on a branch with a merge queue, gh pr merge exiting 0 can mean queued, not merged.
     this.prSeen.delete(ref.toLowerCase());
     const state = await this.prOf(ref, person);
-    if (state?.state === 'merged') this.mergedThisLook.set(ref.toLowerCase(), state);
+    if (state?.state === 'merged') {
+      this.mergedThisLook.set(ref.toLowerCase(), state);
+      return state.sha;
+    }
     // Not merged yet: the next look reads it fresh, as before w7730, not from this read's cache.
-    else this.prSeen.delete(ref.toLowerCase());
+    this.prSeen.delete(ref.toLowerCase());
+    return undefined;
   }
 
   /**
@@ -1175,12 +1375,13 @@ export class BlockerWatch {
    * A pull request's checks, read at most every CI_EVERY_MS. A read that fails is remembered (ciUnreadable) and logged, the
    * first time and every 30 minutes after (w829: it failed in silence for hours), and so is its recovery.
    */
-  private async ciOf(ref: string, person?: string, health?: PrHealth, head?: string): Promise<CiState | undefined> {
+  private async ciOf(ref: string, person?: string, health?: PrHealth, head?: string, fastActive = false): Promise<CiState | undefined> {
     const seen = this.ciSeen.get(ciKey(ref, head));
     const now = this.now();
     // w7760: a head with no run during a GitHub incident is read less and less often (2, 4, 8, then every 10 min).
     const quiet = seen?.state?.none && this.ghStatus?.open.length ? (seen.quiet ?? 0) : 0;
-    const every = Math.max(this.every(person), quiet ? Math.min(CI_EVERY_MS * 2 ** quiet, INCIDENT_READ_MAX_MS) : 0);
+    const baseEvery = fastActive && this.every(person) === CI_EVERY_MS ? CI_ACTIVE_EVERY_MS : this.every(person);
+    const every = Math.max(baseEvery, quiet ? Math.min(CI_EVERY_MS * 2 ** quiet, INCIDENT_READ_MAX_MS) : 0);
     if (seen && now - seen.at < every) return seen.state;
     let state: CiState | undefined;
     let why = 'no answer';

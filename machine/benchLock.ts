@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BenchLock, BenchPriority, BenchQueueReport, CrashHoldMark, NoTimedRuns, TimedAskMark } from '../shared/types.ts';
+import type { WorkBars } from '../shared/workSettings.ts';
 import type { TimedAskState } from '../server/timedAsk.ts';
 import { pidAlive } from './pids.ts';
 import { benchQueueDir, queueTickets, type QueueTicket } from './benchQueue.ts';
@@ -30,7 +31,7 @@ export const BENCH_LOCK_STALE_MS = 40 * 60_000;
 export { pidAlive };
 
 /** The bench lock under the worker root while a run holds it, or undefined (free, stale, or no worker root). */
-export function readBenchLock(root: string | undefined, now: number = Date.now(), alive: (pid: number) => boolean = pidAlive): BenchLock | undefined {
+export function readBenchLock(root: string | undefined, now: number = Date.now(), alive: (pid: number) => boolean = pidAlive, tickets?: QueueTicket[]): BenchLock | undefined {
   if (!root) return undefined;
   const dir = benchLockDir(root);
   let st: fs.Stats;
@@ -48,7 +49,7 @@ export function readBenchLock(root: string | undefined, now: number = Date.now()
   }
   const ticket = /\[(t\d{8})\]/.exec(owner)?.[1];
   if (ticket) {
-    const t = queueTickets(dir, alive).find((x) => x.ticket === ticket);
+    const t = (tickets ?? queueTickets(dir, alive)).find((x) => x.ticket === ticket);
     if (!t?.granted || t.revoked) return undefined; // its holder is gone or revoked: the next waiter clears the dir
     return { owner, since: new Date(t.granted.ts * 1000).toISOString() };
   }
@@ -61,9 +62,9 @@ export function readBenchLock(root: string | undefined, now: number = Date.now()
  * running or waiting, or undefined when there are none (or no worker root). A waiting one counts as much as a running one:
  * a build started now would run before it, or beside the run it is part of.
  */
-export function readBenchQueue(root: string | undefined, alive: (pid: number) => boolean = pidAlive): BenchQueueReport | undefined {
+export function readBenchQueue(root: string | undefined, alive: (pid: number) => boolean = pidAlive, tickets?: QueueTicket[]): BenchQueueReport | undefined {
   if (!root) return undefined;
-  const timed = queueTickets(benchLockDir(root), alive).filter((t) => t.mode === 'exclusive' && !t.revoked);
+  const timed = (tickets ?? queueTickets(benchLockDir(root), alive)).filter((t) => t.mode === 'exclusive' && !t.revoked);
   return timed.length ? { timed: timed.length, ...(timed[0].what ? { first: timed[0].what.slice(0, 120) } : {}) } : undefined;
 }
 
@@ -75,7 +76,7 @@ export function readBenchQueue(root: string | undefined, alive: (pid: number) =>
  * `no_timed_runs` {why, elsewhere} (w1861): this machine takes no timed runs, so bench_queue.py refuses every exclusive
  * ticket here and names the machines in `elsewhere`. Errors are logged, never thrown: the queue then goes on in its old order.
  */
-export function writeBenchPriorities(root: string | undefined, sessions: Record<string, BenchPriority>, at = new Date(), singleWorker?: boolean, noTimedRuns?: NoTimedRuns, timedAsk?: TimedAskMark, passed?: Record<string, PassedMark>, placed?: Record<string, string>): string | undefined {
+export function writeBenchPriorities(root: string | undefined, sessions: Record<string, BenchPriority>, at = new Date(), singleWorker?: boolean, noTimedRuns?: NoTimedRuns, timedAsk?: TimedAskMark, passed?: Record<string, PassedMark>, placed?: Record<string, string>, workBars?: WorkBars): string | undefined {
   if (!root) return undefined;
   const dir = benchQueueDir(benchLockDir(root));
   const file = path.join(dir, 'priorities.json');
@@ -91,11 +92,99 @@ export function writeBenchPriorities(root: string | undefined, sessions: Record<
     // w2413: `placed` {session: sandbox}, where each worker session runs now: bench_queue.py own_sandboxes lets that
     // sandbox's editor ride along with the session's exclusive ticket (a worker placed again elsewhere, a timed_run ticket)
     const where = placed && Object.keys(placed).length ? { placed } : {};
-    fs.writeFileSync(tmp, JSON.stringify({ at: at.toISOString(), ...marks, ...(noTimedRuns ? { no_timed_runs: noTimedRuns } : {}), ...(timedAsk ? { timed_ask: timedAsk } : {}), ...kept, ...where, sessions }));
+    // w9771: `work_bars` {noBuildWork?, noLoadTests?, noGpuWork?}: this machine's active work settings, enforced by sandboxGuard.
+    const bars = workBars && Object.keys(workBars).length ? { work_bars: workBars } : {};
+    fs.writeFileSync(tmp, JSON.stringify({ at: at.toISOString(), ...marks, ...(noTimedRuns ? { no_timed_runs: noTimedRuns } : {}), ...(timedAsk ? { timed_ask: timedAsk } : {}), ...kept, ...where, ...bars, sessions }));
     fs.renameSync(tmp, file);
     return file;
   } catch (e) {
     console.warn(`bench priorities: ${(e as Error).message}`);
+    return undefined;
+  }
+}
+
+/** w9771: this machine's active work settings (noBuildWork, noLoadTests, noGpuWork) in priorities.json, or undefined. */
+export function readWorkBars(root: string | undefined): WorkBars | undefined {
+  if (!root) return undefined;
+  try {
+    const d = JSON.parse(fs.readFileSync(path.join(benchQueueDir(benchLockDir(root)), 'priorities.json'), 'utf8')) as { work_bars?: WorkBars };
+    const wb = d.work_bars;
+    if (!wb || typeof wb !== 'object') return undefined;
+    const out: WorkBars = {};
+    if (typeof wb.noBuildWork === 'string' && wb.noBuildWork.trim()) out.noBuildWork = wb.noBuildWork;
+    if (typeof wb.noLoadTests === 'string' && wb.noLoadTests.trim()) out.noLoadTests = wb.noLoadTests;
+    if (typeof wb.noGpuWork === 'string' && wb.noGpuWork.trim()) out.noGpuWork = wb.noGpuWork;
+    return Object.keys(out).length ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** w9771: a refused exclusive bench-lock attempt for one worker session, kept in <root>/daemon/bench.queue/refusals.json. */
+export interface BenchRefusalMark {
+  at: string;
+  what?: string;
+  reason: string;
+}
+
+/** How long a refused exclusive bench-lock mark stays active for a session (6 h; cleared immediately on a granted exclusive ticket). */
+export const BENCH_REFUSAL_TTL_MS = 6 * 60 * 60_000;
+
+const refusalsFile = (root: string) => path.join(benchQueueDir(benchLockDir(root)), 'refusals.json');
+
+/** w9771: record that `session`'s exclusive bench-lock request was refused on this machine. */
+export function recordBenchRefusal(root: string | undefined, session: string | undefined, rec: BenchRefusalMark, now = Date.now()): void {
+  if (!root || !session) return;
+  const file = refusalsFile(root);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    let data: Record<string, BenchRefusalMark> = {};
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (raw && typeof raw === 'object') data = raw as Record<string, BenchRefusalMark>;
+    } catch {
+      // fresh file
+    }
+    for (const [k, v] of Object.entries(data)) {
+      const ts = Date.parse(v?.at ?? '');
+      if (!Number.isFinite(ts) || now - ts > BENCH_REFUSAL_TTL_MS) delete data[k];
+    }
+    data[session] = { at: rec.at, ...(rec.what ? { what: rec.what.slice(0, 200) } : {}), reason: rec.reason.slice(0, 400) };
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data));
+    fs.renameSync(tmp, file);
+  } catch {
+    // never crash the daemon on refusal audit write
+  }
+}
+
+/** w9771: clear a session's refused exclusive bench-lock mark (e.g. once it holds a granted exclusive ticket). */
+export function clearBenchRefusal(root: string | undefined, session: string | undefined): void {
+  if (!root || !session) return;
+  const file = refusalsFile(root);
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, BenchRefusalMark>;
+    if (!raw || !Object.hasOwn(raw, session)) return;
+    delete raw[session];
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(raw));
+    fs.renameSync(tmp, file);
+  } catch {
+    // absent or unreadable
+  }
+}
+
+/** w9771: this worker session's recent exclusive bench-lock refusal on this machine, or undefined. */
+export function readBenchRefusal(root: string | undefined, session: string | undefined, now = Date.now()): BenchRefusalMark | undefined {
+  if (!root || !session) return undefined;
+  try {
+    const raw = JSON.parse(fs.readFileSync(refusalsFile(root), 'utf8')) as Record<string, BenchRefusalMark>;
+    const r = raw?.[session];
+    if (!r || typeof r.reason !== 'string' || typeof r.at !== 'string') return undefined;
+    const ts = Date.parse(r.at);
+    if (!Number.isFinite(ts) || now - ts > BENCH_REFUSAL_TTL_MS) return undefined;
+    return r;
+  } catch {
     return undefined;
   }
 }

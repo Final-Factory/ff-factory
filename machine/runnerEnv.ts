@@ -31,6 +31,8 @@
 // never while a worker runs under it, its log says busy, a bench turn or the load gate holds it suspended, or it cooled
 // less than COOLDOWN_MS. An operations runner (ff-ops-runner, the deploy route) gets its configuration but is never
 // restarted: it takes it at its next start. Every failure is said once and changes nothing else: no agent waits on this.
+import { twinRuns } from './runnerPlace.ts';
+import { offLoop } from '../server/fsChecks.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,7 +40,7 @@ import type { RunnerCensus } from './benchRunners.ts';
 import { runnerRestartScript, startedText } from './hostGuard.ts';
 import { pointedRoot } from './runnerPointer.ts';
 import { REGULAR_READ_CAP, isLink, openRegular, ownFolderUnder, presentAt, writeFresh } from '../server/fsLink.ts';
-import { HOOK_ENV_VAR, type HookEnv, readRunnerEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
+import { HOOK_ENV_VAR, type HookEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 import { COOLDOWN_MS, busySince } from './runnerUnits.ts';
 
@@ -226,7 +228,7 @@ export interface RunnerEnvDeps {
   /** w7320, macOS: daemon.json ciHookRestart (machine/hookRestart.ts hookRestartMode), read at every look; no dep: "off". */
   hookRestartMode?(): HookRestartMode;
   /** w7320: the job-started hook a runner's .env names and when .env last changed (hookRestart.ts readHookEnv). */
-  hookEnv?(root: string): HookEnv | undefined;
+  hookEnv?(root: string): HookEnv | undefined | Promise<HookEnv | undefined>;
   /** w7320: when a process started, ms (hookRestart.ts darwinStartedAt); undefined when unreadable. */
   startedAt?(pid: number): Promise<number | undefined>;
   /** Why the runner must not be restarted here (a Windows service), or undefined. */
@@ -250,7 +252,7 @@ export interface RunnerEnvDeps {
    */
   reviveMode?(): RunnerHealMode;
   /** w8040: the GitHub runner name in the folder's .runner (runnerPlace.ts readRegistration); undefined when unreadable. */
-  agentName?(root: string): string | undefined;
+  agentName?(root: string): string | undefined | Promise<string | undefined>;
   /** w8040: whether a runner move (runnerPlace.ts, runnerMove.ts) under way names this folder: revive() leaves it to the move. */
   moving?(root: string): boolean;
   census(): Promise<RunnerCensus>;
@@ -432,8 +434,8 @@ export class RunnerEnv {
       if (s.restarting.some((e) => sameRoot(e.root, r.root, p))) { miss(); continue; }
       if (census.workers.some((w) => sameRoot(w.root, r.root, p))) { miss(); continue; }
       if (this.d.held(r) || this.d.moving?.(r.root)) { miss(); continue; }
-      const name = this.d.agentName?.(r.root);
-      if (name && census.listeners.some((l) => !sameRoot(l.root, r.root, p) && this.d.agentName?.(l.root) === name)) {
+      const name = await this.d.agentName?.(r.root);
+      if (name && (await twinRuns(census.listeners, (l) => !sameRoot(l.root, r.root, p), name, (root) => this.d.agentName?.(root)))) {
         miss();
         this.sayOnce(`${r.name}/revive-twin`, `${r.name} (${r.root}) has no listener, but its registration ${name} runs from another folder: not started (w8040)`);
         continue;
@@ -517,7 +519,7 @@ export class RunnerEnv {
   private async hookRestart(r: EnvRunner, pid: number, s: RunnerEnvState): Promise<boolean> {
     const mode = this.d.hookRestartMode?.() ?? 'off';
     if (mode === 'off') return false;
-    const env = this.d.hookEnv?.(r.root);
+    const env = await this.d.hookEnv?.(r.root);
     if (!env) return false;
     const say = (k: string, text: string) => {
       if (this.said.has(k)) return;
@@ -971,9 +973,13 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       configure: async (r, want) => {
         const plist = r.plist!;
         keepOriginal(workerRoot!, r.name, plist, '.plist');
-        const j = (await readPlist(plist)) as { EnvironmentVariables?: unknown };
+        const j = (await readPlist(plist)) as { EnvironmentVariables?: unknown; KeepAlive?: unknown };
         if (!j.EnvironmentVariables || typeof j.EnvironmentVariables !== 'object') await o.exec('plutil', ['-insert', 'EnvironmentVariables', '-xml', '<dict/>', plist]);
         for (const [k, v] of want) await o.exec('plutil', ['-replace', `EnvironmentVariables.${k}`, '-string', v, plist]);
+        // w9597: ensure launchd restarts the runner listener on exit (keep any existing KeepAlive dictionary as-is)
+        if (j.KeepAlive !== true && !(j.KeepAlive && typeof j.KeepAlive === 'object')) {
+          await o.exec('plutil', ['-replace', 'KeepAlive', '-bool', 'true', plist]);
+        }
       },
       current: async (r, _pid, want) => {
         const env = launchctlEnv(await o.exec('launchctl', ['print', job(r)]).catch(() => undefined));
@@ -1033,13 +1039,13 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
     },
     configured: async (r) => {
       // w8300: as a regular file only (readRunnerEnv): a link or a junction there is refused, not followed
-      const env = readRunnerEnv(envFile(r));
+      const env = await offLoop('readRunnerEnv', envFile(r));
       return env ? envFileValues(env.text) : new Map();
     },
     configure: async (r, want) => {
       const file = envFile(r);
       // w8300: read as a regular file only (a link or a junction at .env is refused), and the original kept from that text
-      const text = readRunnerEnv(file)?.text;
+      const text = (await offLoop('readRunnerEnv', file))?.text;
       if (text !== undefined) keepOriginal(workerRoot!, r.name, file, '.env', text);
       // w8300: the temp sits in the job-writable runner folder: a random part, so no job can plant a link at its name first
       // (a name a job can guess could be a dangling link, which Windows' 'wx' follows), and made fresh ('wx')
@@ -1064,12 +1070,12 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
     current: async (r, pid) => {
       const started = Date.parse((await ps(winStartTimeScript(pid))).trim());
       if (!Number.isFinite(started)) return undefined;
-      const env = readRunnerEnv(envFile(r));
+      const env = await offLoop('readRunnerEnv', envFile(r));
       return env ? started > env.mtime : undefined;
     },
     // Windows shows no other process's environment: the .env it has not read is named by when it last changed
     seen: async (r) => {
-      const env = readRunnerEnv(envFile(r));
+      const env = await offLoop('readRunnerEnv', envFile(r));
       return env ? `.env changed at ${new Date(env.mtime).toISOString()} after it started` : undefined;
     },
     // config.cmd --runasservice leaves .service: RunnerService.exe runs that listener, not run.cmd's loop

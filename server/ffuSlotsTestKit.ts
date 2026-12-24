@@ -78,6 +78,7 @@ export function deps(root: string, session: string, o: { live?: string[]; max?: 
   return {
     ...real,
     procs: undefined, // w8597: the machine's process list is not read; a test that needs it sets its own
+    refusalFreshMs: undefined, // w10397: every look judges the slots; a test of the remembered refusal sets it
     partialView: undefined, // w8597: a whole view unless a test says otherwise (this worker itself runs at Low)
     max: o.max ?? 2,
     facts: { at: new Date(o.factsAt ?? NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: o.live ?? [session], resumable: [], open: [], closed: [] } as FfuSlotDeps['facts'],
@@ -115,7 +116,7 @@ export function target(root: string, slot: string, ageH: number, incBytes = 10, 
   return t;
 }
 
-export async function plan(root: string, o: { low?: boolean; critical?: boolean; procs?: ProcLite[]; places?: ProcPlace[]; inUse?: string[]; settings?: Record<string, unknown>; scope?: 'cargo-cap' | 'ffu-slots' | 'ffu-slots-sweep' | 'ffu-busy-retry'; slots?: string[] } = {}) {
+export async function plan(root: string, o: { low?: boolean; critical?: boolean; aboveFfuFloor?: boolean; floor?: boolean; procs?: ProcLite[]; places?: ProcPlace[]; inUse?: string[]; settings?: Record<string, unknown>; scope?: 'cargo-cap' | 'ffu-slots' | 'ffu-slots-sweep' | 'ffu-busy-retry'; slots?: string[] } = {}) {
   const guard: CleanupGuard = { keep: [path.join(root, 'sandboxes')], inUse: o.inUse ?? [], home: path.join(root, 'home') };
   return planInstallLeftovers({
     root,
@@ -128,6 +129,8 @@ export async function plan(root: string, o: { low?: boolean; critical?: boolean;
     now: NOW,
     localWork: async () => false,
     low: o.low,
+    ...(o.floor ? { floor: true } : {}),
+    ...(o.aboveFfuFloor ? { aboveFfuFloor: true } : {}),
     ...(o.critical ? { critical: true } : {}),
     heldMinBytes: 0,
     alive: () => true,

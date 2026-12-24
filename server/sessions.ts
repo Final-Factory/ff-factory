@@ -27,6 +27,7 @@ import { capNotesHook } from './workerCapNotes.ts';
 import { ffuSlotBuildHook } from './ffuSlotBuildHook.ts';
 import { tmpWriteHook } from './tmpWriteFence.ts';
 import { agyQuery, isAgyEnv } from './agyQuery.ts';
+import { AGY_CAP_MOVE_WHY } from './agyCap.ts';
 
 /** A session is mid-turn: working, starting or waiting for a permission answer. Only these count toward the agent limits (w384). */
 export const MID_TURN: ReadonlySet<SessionInfo['status']> = new Set(['running', 'starting', 'waiting_permission']);
@@ -399,6 +400,26 @@ export const SEAL_REFUSED_NOTE = (why: string) =>
   `[FF Factory] This conversation's transcript was changed outside its own process since its last turn (${why}), so it was not resumed: this is a fresh conversation, and you remember nothing of the earlier one. Pick the work up from the request's ledger (read_work), your branch's commits and any notes you left; do not trust what the earlier transcript says now (w5563, docs/transcript-seal.md).`;
 
 /**
+ * w9304: what Claude Code says when the conversation a resume names is not in its store (`--resume <id>` with no
+ * <id>.jsonl in its project folder): "Claude Code returned an error result: No conversation found with session ID: <id>".
+ */
+export const LOST_CONVERSATION = /No conversation found with session ID:?\s*([0-9a-z-]+)/i;
+
+/** w9304: a lost conversation is started again at most once an hour per session (its loop guard). */
+export const LOST_HEAL_EVERY_MS = 60 * 60_000;
+
+/**
+ * w9304: the mark a process whose resume of `id` found no conversation leaves (SessionInfo.conversationLost). It heals
+ * (the portal starts it again in a fresh conversation, server/conversationHeal.ts) unless the session healed one less than
+ * LOST_HEAL_EVERY_MS before, or this same id already: a config that loses every conversation (a wrong store folder) stops
+ * there with the error, for a person, instead of starting fresh conversations forever.
+ */
+export function lostConversationMark(prev: SessionInfo['conversationLost'], id: string, now = Date.now()): NonNullable<SessionInfo['conversationLost']> {
+  const recent = !!prev && (prev.id === id || now - Date.parse(prev.at) < LOST_HEAL_EVERY_MS);
+  return { id, at: new Date(now).toISOString(), heal: !recent };
+}
+
+/**
  * How long (ms) a session whose process ended by itself keeps its restart marks (turnOpenSince, backgroundTasks).
  * Agent processes can end a moment before the server does (a console close or a process-tree stop reaches
  * them first); if the server is still up after this, the process ended on its own and there is nothing to resume.
@@ -752,6 +773,8 @@ export class AgentSession implements SessionHandle {
   /** w8996: what a failed agy process of this session does (AgyFailed); this process runs on agy (agyRun). */
   private readonly agyFailed?: AgyFailed;
   private agyRun = false;
+  /** w9304: the conversation this process was started to resume (undefined: a fresh one). */
+  private resumedFrom?: string;
 
   constructor(info: SessionInfo, store: SessionSink, makeOptions: OptionsFactory, events: EventEmitter, pickModel?: TurnModelPick, agyFailed?: AgyFailed) {
     this.info = info;
@@ -1031,6 +1054,7 @@ export class AgentSession implements SessionHandle {
     // from Claude Code's transcript when it was not (w1556). From here on the transcript's new lines say what the stream does not.
     const sid = this.info.sdkSessionId;
     const cwd = typeof options.cwd === 'string' ? options.cwd : process.cwd();
+    this.resumedFrom = sid;
     this.agyRun = isAgyEnv(options.env as Record<string, string | undefined>);
     if (this.agyRun) {
       // w8912: on agy (server/agyQuery.ts) there is no Claude Code transcript to tail or seal: agy keeps its own conversation,
@@ -1068,6 +1092,7 @@ export class AgentSession implements SessionHandle {
   private async consume(q: Query, abort: AbortController) {
     let crashed: string | undefined;
     let fellBack: string | undefined;
+    let lost: SessionInfo['conversationLost'];
     try {
       for await (const m of q) {
         // After stop() this query is no longer the session's: a buffered state event must not mark a stopped session idle.
@@ -1081,7 +1106,12 @@ export class AgentSession implements SessionHandle {
       // Its own controller (w638): the next process's, already started, would make this stop read as an error.
       const aborted = abort.signal.aborted;
       if (!aborted) this.store.append(this.info.id, { kind: 'error', text: msg });
-      if (this.q === q) this.update({ status: aborted ? 'stopped' : 'error', statusDetail: aborted ? undefined : clip(msg, 300) });
+      // w9304: the conversation it resumed is not in its runtime's store (moved to another runtime, a lost transcript). The id
+      // can never resume again: it goes, and the mark tells the portal to start it fresh with a hand-off (conversationHeal.ts).
+      const lostId = !aborted && this.q === q ? LOST_CONVERSATION.exec(msg)?.[1] : undefined;
+      lost = lostId && lostId === this.resumedFrom ? lostConversationMark(this.info.conversationLost, lostId) : undefined;
+      if (this.q === q) this.update({ status: aborted ? 'stopped' : 'error', statusDetail: aborted ? undefined : clip(msg, 300), ...(lost ? { sdkSessionId: undefined, conversationLost: lost } : {}) });
+      if (lost) this.store.append(this.info.id, { kind: 'system', text: lost.heal ? `Its conversation ${lost.id} could not be resumed (it is not in its runtime's store): FF Factory starts it again in a new conversation, with a hand-off from this transcript and the message it had not answered (w9304).` : `Its conversation ${lost.id} could not be resumed (it is not in its runtime's store), and one was lost less than an hour before: not started again by itself (w9304's loop guard). Its next message starts a new conversation.` });
       if (!aborted) crashed = msg;
       // w8996: a coordinator on agy that failed answers on Claude for now, the turn it failed in included, and the chat says so
       if (!aborted && this.agyRun) fellBack = this.agyFailed?.(this.info, msg);
@@ -1092,7 +1122,9 @@ export class AgentSession implements SessionHandle {
         // w5563: the transcript is sealed once the process has exited (final), or as it is when it has not after 30 s.
         void this.sealAtExit(this.sealGen);
         // w4067: the messages it took behind the turn it crashed in were never read; they go again in a new process.
-        const unread = crashed === undefined ? [] : this.unreadBehindCrash(!!fellBack);
+        // w9304: after a lost conversation nothing goes again from here (a new process would resume nothing): the portal
+        // sends its unanswered messages again behind a hand-off, or (the loop guard) the failure waits for a person.
+        const unread = crashed === undefined ? [] : lost ? (this.unreadBehindCrash(true), []) : this.unreadBehindCrash(!!fellBack);
         // what came after its last call (tool results it had read) is in the conversation the next process resumes
         this.saveMeter();
         this.q = undefined;
@@ -1875,6 +1907,9 @@ export class AgentSession implements SessionHandle {
   }
 }
 
+/** w10772: how long a drain of the send queue runs before the event loop gets a turn (SessionManager.drainSliced). */
+export const DRAIN_SLICE = { ms: 100 };
+
 export class SessionManager {
   /** The coordinators' per-turn model (w1158, server/turnModel.ts), set by Agents at boot; nothing else is switched. */
   turnModel?: TurnModelPick;
@@ -1892,7 +1927,6 @@ export class SessionManager {
   readonly events = new EventEmitter();
   private readonly cfg: Config;
   private readonly store: Store;
-  private readonly factories = new Map<string, OptionsFactory>();
   /** Messages waiting for a free running slot, oldest first (w384). */
   private queue: QueuedSend[] = [];
   private readonly queueFile?: string;
@@ -2017,7 +2051,7 @@ export class SessionManager {
     // A turn's end frees a slot: a message a daemon refused at its agent cap (w3597) is tried again with the rest.
     this.events.on('turnEnd', () => (this.clearCapRefused(), this.drainSoon()));
     this.events.on('ended', () => (this.clearCapRefused(), this.drainSoon()));
-    this.drainTimer = setInterval(() => this.drain(), 30_000);
+    this.drainTimer = setInterval(() => this.drainSliced(), 30_000);
     this.drainTimer.unref?.();
   }
 
@@ -2131,7 +2165,7 @@ export class SessionManager {
     // w8934: never while background tasks run (a restart would end them); the message waits until they end.
     if (!isMidTurn(s.info) && !s.info.backgroundTasks && (since === undefined || Date.now() - since > MOVE_RESTOP_MS)) {
       this.moving.set(s.info.id, Date.now());
-      this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? 'on another Claude account' : model ? 'on another model, its conversation kept' : "on its machine's FF Factory code"}: ${why}.` });
+      this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? 'on another Claude account' : model ? `on another model, ${model.includes(AGY_CAP_MOVE_WHY) ? 'in a new conversation opened with a hand-off' : 'its conversation kept'}` : "on its machine's FF Factory code"}: ${why}.` });
       s.stop(false);
     }
     return why;
@@ -2150,6 +2184,26 @@ export class SessionManager {
     // Parked messages (w2231) wait on a usage gate, not for a slot: they claim no sandbox and show no Queued line.
     return this.queue.filter((q) => !q.parked);
   }
+
+  /**
+   * w10772: whether a message waits for a slot for session `id` (queued()), from one set of ids kept until the queue changes.
+   * Placement asks it once per released worker, for each computer: a copy of the whole queue per ask was the largest own
+   * time in most of the portal's placement freezes on 2026-12-23. Every change of the queue or of a message's parked goes
+   * through saveQueue; the queue itself and its length are compared too, so a change on its way there is seen.
+   */
+  /** w10825: cached Set of session ids with a non-parked queued message (same cache as hasQueued). */
+  queuedSessionIds(): ReadonlySet<string> {
+    const m = this.queuedIds;
+    if (m && m.queue === this.queue && m.length === this.queue.length) return m.ids;
+    const ids = new Set(this.queued().map((q) => q.id));
+    this.queuedIds = { queue: this.queue, length: this.queue.length, ids };
+    return ids;
+  }
+
+  hasQueued(id: string): boolean {
+    return this.queuedSessionIds().has(id);
+  }
+  private queuedIds?: { queue: QueuedSend[]; length: number; ids: Set<string> };
 
   /** The messages parked on a worker's Claude pool (w2231), oldest first. */
   parked(id?: string): readonly QueuedSend[] {
@@ -2226,6 +2280,7 @@ export class SessionManager {
   onQueueChange?: () => void;
 
   private saveQueue() {
+    this.queuedIds = undefined;
     this.onQueueChange?.();
     // w3843: a drain writes the file once, at its end (each write is an fsync on the event loop).
     if (this.draining) this.queueDirty = true;
@@ -2235,6 +2290,9 @@ export class SessionManager {
   /** w3843: a drain under way (a drain asked meanwhile runs again after it, never inside it), and its queue not yet written. */
   private draining = false;
   private drainAgain = false;
+  /** w10772: the drain under way, kept while the event loop runs between its stretches (draining is false then). */
+  private drainPass?: { round: number; sent: number; steps: Generator<void, void> };
+  private drainSliceMs = Infinity;
   private queueDirty = false;
 
   private writeQueue() {
@@ -2304,6 +2362,29 @@ export class SessionManager {
     return true;
   }
 
+  /** The gate resume the message last handed to `id`'s process was for (w10691: kept with it until its transcript shows it). */
+  resumeOfLast(id: string): QueuedSend['resumeOf'] {
+    return this.lastResumeOf.get(id);
+  }
+
+  /**
+   * w10691: a message its worker never got (its agent host ended before taking it) goes out again: ahead of any later message
+   * to the session, as soon as it may go. Answers false when it is queued already.
+   */
+  sendAgain(m: Omit<QueuedSend, 'at' | 'why' | 'on'>, why: string, now = Date.now()): boolean {
+    if (this.queue.some((x) => x.uuid === m.uuid)) return false;
+    const q: QueuedSend = { ...m, at: new Date(now).toISOString(), why, on: 'machine' };
+    for (const k of ['images', 'requestedBy', 'attachments', 'resumeOf'] as const) if (q[k] === undefined || (Array.isArray(q[k]) && !q[k].length)) delete q[k];
+    const at = this.queue.findIndex((x) => x.id === q.id);
+    if (at < 0) this.queue.push(q);
+    else this.queue.splice(at, 0, q);
+    this.saveQueue();
+    this.store.append(q.id, { kind: 'system', text: `A message did not reach it: ${why}. FF Factory sends it again (w10691; nothing to resend).` });
+    console.log(`sessions: sending a message to ${q.id} again: ${why} (w10691)`);
+    this.drainSoon();
+    return true;
+  }
+
   /** A resume that does not go (w1128): said in its transcript and the server log. */
   private notDelivered(id: string, why: string) {
     this.store.append(id, { kind: 'system', text: `A resume was not delivered: ${why}.` });
@@ -2311,11 +2392,27 @@ export class SessionManager {
   }
 
   private drainSoon() {
-    setImmediate(() => this.drain());
+    setImmediate(() => this.drainSliced());
   }
 
-  /** Deliver the queued messages that may go now, in order. Returns how many went. */
+  /**
+   * Deliver the queued messages that may go now, in order, before this returns (and first the rest of a sliced drain under
+   * way). Returns how many went. The portal itself calls drainSliced: a long queue here holds the event loop throughout.
+   */
   drain(now = Date.now()): number {
+    return this.drainRun(Infinity, now);
+  }
+
+  /**
+   * w10772: drain() in stretches of DRAIN_SLICE.ms with the event loop free between them; the first runs before this returns.
+   * Whole, it held the portal 19.8 s, 15.8 s and 11.6 s on 2026-12-23, each time a computer's daemon had dropped its link.
+   */
+  drainSliced(): void {
+    this.drainRun(DRAIN_SLICE.ms, Date.now());
+  }
+
+  /** One stretch of a drain (`resumed`: of the one under way), at most three rounds in all; sliceMs Infinity runs to its end. */
+  private drainRun(sliceMs: number, now: number, resumed = false): number {
     if (this.done) return 0;
     // w3843: a drain asked during one (a placement that failed at once drains from its finally) runs after it. Run inside,
     // it walked the whole queue again (once per sandbox tried) and the outer pass went on over a queue it had changed.
@@ -2323,32 +2420,59 @@ export class SessionManager {
       this.drainAgain = true;
       return 0;
     }
+    if (resumed && !this.drainPass) return 0;
+    if (this.drainPass && !resumed) {
+      this.drainAgain = true;
+      if (sliceMs !== Infinity) return 0;
+    }
+    if (!this.drainPass) this.drainAgain = false;
+    const p = (this.drainPass ??= { round: 1, sent: 0, steps: this.drainOnce(now) });
+    const t0 = performance.now();
+    let paused = false;
     this.draining = true;
-    let sent = 0;
+    this.drainSliceMs = sliceMs;
     try {
-      for (let round = 0; round < 3; round++) {
+      for (;;) {
+        // Each stretch has its own memo: what changed while the loop was free is read again.
+        const step = () => p.steps.next();
+        const r = this.placementPass ? this.placementPass(step) : step();
+        paused = !r.done;
+        if (paused) break;
+        if (!this.drainAgain || p.round >= 3) break;
+        p.round++;
         this.drainAgain = false;
-        const at = round ? Date.now() : now;
-        sent += this.placementPass ? this.placementPass(() => this.drainOnce(at)) : this.drainOnce(at);
-        if (!this.drainAgain) break;
+        p.steps = this.drainOnce(Date.now());
+        paused = performance.now() - t0 >= sliceMs;
+        if (paused) break;
       }
     } finally {
       this.draining = false;
+      if (!paused) this.drainPass = undefined;
       if (this.queueDirty) {
         this.queueDirty = false;
         this.writeQueue();
       }
     }
-    if (this.drainAgain) this.drainSoon();
-    return sent;
+    if (paused) setImmediate(() => this.drainRun(DRAIN_SLICE.ms, 0, true));
+    else if (this.drainAgain) this.drainSoon();
+    return p.sent;
   }
 
-  private drainOnce(now: number): number {
-    let sent = 0;
+  /** One round over the queue; it yields where a stretch ends (drainRun), and counts what went in drainPass.sent. */
+  private *drainOnce(now: number): Generator<void, void> {
     // w3843: what changes placement (a send, a drop, a fresh start) runs without the drain's memo of places and claims.
     // w6381: one inside another (deliver's drop) runs as it is: the outer one empties the memo as it ends, after both.
     let freeing = false;
+    // w10772: whether the message under way emptied the memo, the messages since it was built, and when the stretch and the
+    // first message after the build began and ended. Building it costs far more than reading it, so a stretch that still has
+    // it runs sliceMs past the build; one that lost it ends at sliceMs in all, since the next message builds it either way.
+    let emptied = false;
+    let since = 0;
+    let began = performance.now();
+    let built = 0;
+    let yielded = false;
     const free = <T>(fn: () => T): T => {
+      emptied = true;
       if (freeing || !this.placementFree) return fn();
       freeing = true;
       try {
@@ -2366,6 +2490,30 @@ export class SessionManager {
     const offline = new Set<string>();
     for (const q of [...this.queue]) {
       if (held.has(q.id)) continue;
+      const t = performance.now();
+      if (emptied) since = 0;
+      else if (since === 1) built = t;
+      if (emptied ? t - began >= this.drainSliceMs : since > 0 && t - built >= this.drainSliceMs) {
+        yield;
+        yielded = true;
+        since = 0;
+        began = performance.now();
+        // A computer may have come back meanwhile: the next send there is tried as a send that changes placement.
+        offline.clear();
+      }
+      emptied = false;
+      since++;
+      // The queue may have changed while the loop was free: gone, or no longer its session's first (they go in order, w496).
+      if (yielded) {
+        const first = this.queue.find((x) => x.id === q.id);
+        if (first !== q) {
+          if (first) {
+            held.add(q.id);
+            this.drainAgain = true;
+          }
+          continue;
+        }
+      }
       const s = this.sessions.get(q.id);
       const drop = () =>
         free(() => {
@@ -2432,7 +2580,10 @@ export class SessionManager {
       }
       const restart = onHold ? undefined : this.moveFor(s, q.requestedBy?.userId);
       // Its process may have been stopped for the restart: placement is read again.
-      if (restart) this.placementChanged?.();
+      if (restart) {
+        emptied = true;
+        this.placementChanged?.();
+      }
       // w3597: refused at its machine's agent cap: it waits for a turn to end there (requeueRefused) or CAP_REFUSED_HOLD_MS.
       const refused = q.capRefusedAt && now - (Date.parse(q.capRefusedAt) || 0) < CAP_REFUSED_HOLD_MS ? q.why : undefined;
       let hold = onHold ?? (restart || this.fullFor(s) || refused);
@@ -2479,10 +2630,9 @@ export class SessionManager {
         continue;
       }
       const mid = s.info.machineId;
-      if (mid && offline.has(mid) ? this.deliver(s, q, now, held, drop) : free(() => this.deliver(s, q, now, held, drop))) sent++;
+      if (mid && offline.has(mid) ? this.deliver(s, q, now, held, drop) : free(() => this.deliver(s, q, now, held, drop))) this.drainPass!.sent++;
       else if (mid && OFFLINE.test(this.deliverError ?? '') && this.deliverError!.startsWith(`machine ${mid} `)) offline.add(mid);
     }
-    return sent;
   }
 
   /** w6513: why the last deliver's send failed (drainOnce's offline machines), or undefined once it went. */

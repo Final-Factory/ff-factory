@@ -5,6 +5,8 @@
 //   "mcp"        → starts the session's first stdio MCP server, lists its tools, and says their names
 //   compaction (w8996): the portal's summary ask → a summary (none when its focus is "nothing"); the seed of the new
 //                session → OK; "home" → writes a conversation file into its --gemini-dir and says so
+//   FAKE_ACP_NO_MODEL=<n> (w9497) → the first n prompts answer agy's "plan model not specified" warning with end_turn;
+//   FAKE_ACP_SET_MODEL=refuse → session/set_model is refused (Method not found)
 //   "env"        → says whether FF_AGY_BUNDLE or CLAUDE_CODE_OAUTH_TOKEN reached it, and its --gemini-dir's sign-in file
 // Every request it gets is appended as a JSON line to $FAKE_ACP_LOG.
 import fs from 'node:fs';
@@ -28,9 +30,16 @@ let cancel;
 let mcpServers = [];
 let sessions = 0;
 
+// w9497: FAKE_ACP_NO_MODEL=<n> → the first n prompts get agy's "no model" warning as their text and end_turn, as agy did on beast
+let noModelLeft = Number(process.env.FAKE_ACP_NO_MODEL ?? 0);
 async function prompt(id, p) {
   const sid = p.sessionId;
   const text = p.prompt.map((b) => b.text ?? '').join('');
+  if (noModelLeft > 0) {
+    noModelLeft--;
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ failed to construct executor: plan model not specified; you must specify a valid model' } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   if (text === 'hello') {
     update(sid, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } });
     update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hi ' } });
@@ -137,6 +146,38 @@ async function prompt(id, p) {
     update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
+  // w9509: reproduce cff1b819 (permission refusal aborts sibling Read calls with empty tool_call_update and ends turn ok with no text).
+  if (text === 'refuse-batch' || text === 'narrate-then-refuse') {
+    if (text === 'narrate-then-refuse') {
+      update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking slot2...' } });
+    }
+    const bash = { toolCallId: 'b1', title: 'cat env', kind: 'execute', status: 'pending', rawInput: { command: 'cat > "$TMPDIR/env.sh"' } };
+    update(sid, { sessionUpdate: 'tool_call', ...bash });
+    const r = await ask('session/request_permission', { sessionId: sid, toolCall: bash, options: [{ optionId: 'a', name: 'Allow', kind: 'allow_once' }, { optionId: 'r', name: 'Reject', kind: 'reject_once' }] });
+    const ok = r.outcome?.optionId === 'a';
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'b1', status: ok ? 'completed' : 'failed', content: [{ type: 'content', content: { type: 'text', text: ok ? 'ok' : 'permission check failed for unsandboxed "cat > $TMPDIR/env.sh": user denied permission' } }] });
+    if (!ok) {
+      const read = { toolCallId: 'r1', title: 'Read', kind: 'read', status: 'pending', rawInput: { Path: '/Users/benryding/ffw/ffu-sandboxes/slot2/ffu/CLAUDE.md' } };
+      update(sid, { sessionUpdate: 'tool_call', ...read });
+      update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'r1', status: 'failed' });
+      return send({ id, result: { stopReason: 'end_turn' } });
+    }
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'all ok' } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text === 'silent-empty') {
+    const read = { toolCallId: 'r2', title: 'Read', kind: 'read', status: 'pending', rawInput: { Path: '/Users/benryding/ffw/ffu-sandboxes/slot2/ffu/CLAUDE.md' } };
+    update(sid, { sessionUpdate: 'tool_call', ...read });
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'r2', status: 'failed' });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text.startsWith('Your previous turn ended with no final reply')) {
+    if (process.env.FAKE_ACP_STAY_EMPTY === '1') {
+      return send({ id, result: { stopReason: 'end_turn' } });
+    }
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `recovered: ${text}` } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   send({ id, result: { stopReason: 'refusal' } });
 }
 
@@ -164,7 +205,8 @@ process.stdin.on('data', (s) => {
       mcpServers = m.params.mcpServers;
       if (m.params.sessionId === 'gone') send({ id: m.id, error: { code: -32002, message: 'no such session' } });
       else send({ id: m.id, result: {} });
-    } else if (m.method === 'session/set_model' || m.method === 'session/set_config_option') send({ id: m.id, result: {} });
+    } else if (m.method === 'session/set_model' && process.env.FAKE_ACP_SET_MODEL === 'refuse') send({ id: m.id, error: { code: -32601, message: 'Method not found' } });
+    else if (m.method === 'session/set_model' || m.method === 'session/set_config_option') send({ id: m.id, result: {} });
     else if (m.method === 'session/prompt') void prompt(m.id, m.params);
     else if (m.method === 'session/cancel') cancel?.();
     else if (m.id !== undefined) send({ id: m.id, error: { code: -32601, message: 'nope' } });

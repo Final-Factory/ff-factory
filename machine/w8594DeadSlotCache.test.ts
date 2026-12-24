@@ -26,6 +26,8 @@ function clone(root: string, id: string) {
   const dir = slotCacheDir(root, id);
   put(path.join(dir, MARKER), JSON.stringify({ v: 1, made: 1, tools: ["uv", "cargo"] }));
   put(path.join(dir, "uv", "archive-v0", `${id}-wheel`, "file"), id);
+  // w10379: the pointer uv writes beside it; an archive none names stays out of the seed
+  put(path.join(dir, "uv", "wheels-v1", "pypi", `${id}-wheel`, "1.0-py3-none-any"), `archive-v0/${id}-wheel`);
   put(path.join(dir, "cargo", "registry", "src", "crate", "lib.rs"), "fn x() {}");
   return dir;
 }
@@ -66,14 +68,15 @@ function keeper(t: TestContext, mode: DeadSlotCacheMode | undefined, list: Sb[],
   return { root, log, removed, caches };
 }
 
-test("w8594: the mode parser and its start line: warn by default, on and off as said, anything else warn", () => {
-  assert.equal(deadSlotCacheMode(undefined), "warn");
+test("w8594: the mode parser and its start line: on by default (w9594), warn and off as said, anything else on", () => {
+  assert.equal(deadSlotCacheMode(undefined), "on");
   assert.equal(deadSlotCacheMode(" ON "), "on");
+  assert.equal(deadSlotCacheMode("warn"), "warn");
   assert.equal(deadSlotCacheMode("off"), "off");
-  assert.equal(deadSlotCacheMode("yes"), "warn");
-  assert.match(deadSlotCacheModeLine(undefined), /warn/);
-  assert.match(deadSlotCacheModeLine("on"), /rule on/);
-  assert.match(deadSlotCacheModeLine("yes"), /warn/);
+  assert.equal(deadSlotCacheMode("yes"), "on");
+  assert.match(deadSlotCacheModeLine(undefined), /rule on/);
+  assert.match(deadSlotCacheModeLine("warn"), /rule warn/);
+  assert.match(deadSlotCacheModeLine("yes"), /rule on/);
 });
 
 test("w8594 warn: an idle light folder's cache untouched 2 h is logged once with its size and listed, never removed", async (t) => {
@@ -103,7 +106,7 @@ test("w8594 on: the dead cache goes (merged back first); a young one, a busy one
   for (const id of ["agent3", "agent5", "agent6", "slot1"]) age(clone(p.root, id), DEAD_MS + 60_000);
   clone(p.root, "agent4"); // written now
   const l = await p.caches.pruneDead(list);
-  assert.match(l ?? "", /removed 1 dead slot cache: agent3 \(1 new entry merged back first\)/);
+  assert.match(l ?? "", /removed 1 dead slot cache: agent3 \(2 new entries merged back first\)/);
   assert.ok(!fs.existsSync(slotCacheDir(p.root, "agent3")));
   assert.ok(fs.existsSync(path.join(p.root, "cache", "uv", "archive-v0", "agent3-wheel", "file")), "its download went back to the seed");
   for (const id of ["agent4", "agent5", "agent6", "slot1"]) assert.ok(fs.existsSync(slotCacheDir(p.root, id)), `${id} stays`);

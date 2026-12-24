@@ -162,10 +162,10 @@ test("w5745: one rule gives a sandbox agent and its editor the workers' uv folde
   for (const v of Object.values(want)) assert.ok(v.startsWith(path.join(r, 'cache') + path.sep) && !v.includes('cache-medium'), v);
   // (b) the editor of a sandbox gets the same, with its game data folder kept
   const ed = sandboxEditorEnv({ ...daemon, [GAME_DATA_VARIABLE]: path.resolve('/data') }, 'slot1', r);
-  assert.deepEqual({ ...ed, [GAME_DATA_VARIABLE]: undefined, FF_TEST_HISTORY_DIR: undefined }, { ...want, [GAME_DATA_VARIABLE]: undefined, FF_TEST_HISTORY_DIR: undefined });
+  assert.deepEqual({ ...ed, [GAME_DATA_VARIABLE]: undefined, FF_TEST_HISTORY_DIR: undefined }, { ...want, FF_MUTE: '1', [GAME_DATA_VARIABLE]: undefined, FF_TEST_HISTORY_DIR: undefined }, 'w9328: and it starts muted');
   assert.ok(ed.FF_TEST_HISTORY_DIR?.endsWith(path.join('test-history', 'slot1')), 'w5616: and its own test-history spool folder');
   assert.ok(ed[GAME_DATA_VARIABLE]?.includes('slot1'));
-  assert.deepEqual(sandboxEditorEnv(daemon, 'slot1', undefined), {}, 'no root: nothing moves');
+  assert.deepEqual(sandboxEditorEnv(daemon, 'slot1', undefined), { FF_MUTE: '1' }, 'no root: nothing moves, and it is still muted (w9328)');
   // (a) the Seatbelt fence's env sets no uv folder of its own, so it cannot disagree with sandboxUvEnv
   const fe = fenceEnv({ root: r, home: path.resolve('/h'), darwinTemp: '/t', darwinCache: '/c' } as Parameters<typeof fenceEnv>[0]);
   assert.deepEqual(Object.keys(fe).filter((k) => k.startsWith('UV_')), []);

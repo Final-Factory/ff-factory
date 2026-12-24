@@ -1,0 +1,512 @@
+// w10805 (Track B, step 6 of w10796): Hub-authoritative account broker for all project cells.
+//
+// The hub owns the single authoritative account pool, Claude UsageTracker polling, Google OAuth refresh (AgyAccounts),
+// agyCap, refusal/out marks, cross-cell occupancy, and per-user model/pool preferences.
+//
+// Channel direction (hub-initiated, same HMAC-SHA256 + hubPeer channel as all other /internal/* routes):
+// - Hub -> Cell: PUT /internal/claude        (sealed credentials for allowed pool/personal entries; zero secrets logged)
+// - Hub -> Cell: PUT /internal/account-state (read-only usage, marks, refusals, agy health/cap, other-cell live counts, lease TTL; ZERO secrets)
+// - Hub -> Cell: PUT /internal/user-prefs    (per-user modelLists + pool preferences; ZERO secrets)
+// - Hub <- Cell: POST /internal/account-events (polled every 5s: cell-observed markOut/markRefused/rateLimit + live occupancy)
+import { randomBytes } from 'node:crypto';
+import path from 'node:path';
+import type { AgyQuotaGroup, ModelTiers, PlanUsage } from '../shared/types.ts';
+import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { modelListProblem, type ModelListKind } from '../shared/modelPriority.ts';
+import type { TokenOutMark, TokenRefusal } from './usage.ts';
+
+/** How long a hub-pushed account-state lease remains active on a cell during a hub restart or brief blip (10 minutes). */
+export const ACCOUNT_LEASE_TTL_MS = 10 * 60_000;
+/** How often the hub refreshes /internal/account-state even when unchanged, keeping the 10-minute lease fresh. */
+export const ACCOUNT_LEASE_REFRESH_MS = 2 * 60_000;
+/** Maximum age of a last-known hub pool snapshot before a cell treats it as critically stale (24 hours). */
+export const ACCOUNT_POOL_MAX_STALE_MS = 24 * 60 * 60_000;
+/** How long a cell's reported live occupancy counts are kept on the hub without a fresh poll (60 seconds). */
+export const OCCUPANCY_MAX_AGE_MS = 60_000;
+/** Persisted last-known hub account state on a cell (contains ZERO secrets). */
+export const ACCOUNT_STATE_FILE = 'hub-account-state.json';
+
+const KEY_RE = /^token:[0-9a-f]{8,64}$/;
+const NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const USER_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const MAX_ACCOUNTS = 64;
+const MAX_EVENTS = 200;
+const MODEL_LIST_KINDS: readonly ModelListKind[] = ['chat', 'worker', 'small'];
+
+export interface HubClaudeAccountState {
+  /** Token key ("token:<fingerprint>"). Never a secret token value. */
+  key: string;
+  label?: string;
+  usage?: PlanUsage;
+  /** Whether the hub holds a fresh reading (vs persisted) for this token. */
+  fresh?: boolean;
+  /** Authoritative rate-limit / usage-limit out mark, or null if clear. */
+  out?: TokenOutMark | null;
+  /** Authoritative refusal mark (w8924), or null if clear. */
+  refused?: TokenRefusal | null;
+  /** Live sessions on this token across the hub and OTHER cells (excluding the receiving cell). */
+  otherLive?: number;
+}
+
+export interface HubAgyCapState {
+  held: boolean;
+  capped: boolean;
+  capPercent: number;
+  line: string;
+  why?: string;
+  until?: string;
+}
+
+export interface HubAgyAccountState {
+  name: string;
+  fingerprint: string;
+  owner?: string;
+  email?: string;
+  checkedAt: number;
+  ok: boolean;
+  error?: string;
+  model?: string;
+  quota?: AgyQuotaGroup[];
+  usage?: string[];
+  /** Authoritative agyCap state from the hub (w9491). */
+  cap?: HubAgyCapState;
+  /** Live sessions on this sign-in across the hub and OTHER cells (excluding the receiving cell). */
+  otherLive?: number;
+}
+
+export interface HubAccountStatePayload {
+  version: 1;
+  /** Hub epoch ms when this snapshot was built. */
+  asOf: number;
+  /** Epoch ms when this lease expires (asOf + ACCOUNT_LEASE_TTL_MS). */
+  leaseExpiresAt: number;
+  claude: HubClaudeAccountState[];
+  agy: HubAgyAccountState[];
+}
+
+export type CellAccountEvent =
+  | {
+      seq: number;
+      kind: 'markOut';
+      key: string;
+      label?: string;
+      mark: TokenOutMark;
+    }
+  | {
+      seq: number;
+      kind: 'markRefused';
+      key: string;
+      label?: string;
+      refusal: TokenRefusal;
+    }
+  | {
+      seq: number;
+      kind: 'rateLimit';
+      key: string;
+      at: number;
+      rateLimitType?: string;
+      utilization?: number;
+      resetsAt?: number;
+    };
+
+export type CellAccountEventInput =
+  | { kind: 'markOut'; key: string; label?: string; mark: TokenOutMark }
+  | { kind: 'markRefused'; key: string; label?: string; refusal: TokenRefusal }
+  | { kind: 'rateLimit'; key: string; at: number; rateLimitType?: string; utilization?: number; resetsAt?: number };
+
+export interface CellAccountEventsAnswer {
+  boot: string;
+  seq: number;
+  events: CellAccountEvent[];
+  liveClaude: Record<string, number>;
+  liveAgy: Record<string, number>;
+}
+
+export interface HubUserPrefsPayload {
+  version: 1;
+  /** Per-user pool preference (login -> pref string). Only users with a grant to this cell are included. */
+  pool: Record<string, string>;
+  /** Per-user model lists (login -> { chat?, worker?, small? }). Only users with a grant to this cell are included. */
+  modelLists: Record<string, Partial<Record<ModelListKind, ModelTiers>>>;
+  /** Optional portal-wide dispatcher model list (null clears to Auto). */
+  dispatcherModels?: ModelTiers | null;
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+
+function checkOutMark(v: unknown): TokenOutMark | undefined {
+  if (!isObj(v)) return undefined;
+  if (v.field !== 'session' && v.field !== 'weekly') return undefined;
+  if (!isFiniteNum(v.until) || !isFiniteNum(v.at) || typeof v.why !== 'string' || v.why.length > 500) return undefined;
+  return { field: v.field, until: v.until, at: v.at, why: v.why };
+}
+
+function checkRefusal(v: unknown): TokenRefusal | undefined {
+  if (!isObj(v)) return undefined;
+  if (!isFiniteNum(v.at) || typeof v.why !== 'string' || v.why.length > 500) return undefined;
+  return { at: v.at, why: v.why };
+}
+
+/** Validate PUT /internal/account-state body. Returns the normalized payload or an error string. */
+export function checkHubAccountState(v: unknown): HubAccountStatePayload | string {
+  if (!isObj(v)) return 'not a JSON object';
+  if (v.version !== 1) return 'unsupported account-state version';
+  if (!isFiniteNum(v.asOf) || !isFiniteNum(v.leaseExpiresAt) || v.leaseExpiresAt < v.asOf) return 'invalid asOf/leaseExpiresAt';
+  if (!Array.isArray(v.claude) || v.claude.length > MAX_ACCOUNTS) return 'claude must be a list of at most 64 entries';
+  if (!Array.isArray(v.agy) || v.agy.length > MAX_ACCOUNTS) return 'agy must be a list of at most 64 entries';
+
+  const claude: HubClaudeAccountState[] = [];
+  for (const raw of v.claude) {
+    if (!isObj(raw) || typeof raw.key !== 'string' || !KEY_RE.test(raw.key)) return 'malformed claude account key';
+    if (raw.label !== undefined && (typeof raw.label !== 'string' || raw.label.length > 120)) return 'malformed claude label';
+    if (raw.fresh !== undefined && typeof raw.fresh !== 'boolean') return 'malformed claude fresh flag';
+    if (raw.otherLive !== undefined && (!Number.isInteger(raw.otherLive) || (raw.otherLive as number) < 0 || (raw.otherLive as number) > 10_000)) return 'malformed claude otherLive';
+    let out: TokenOutMark | null | undefined;
+    if (raw.out === null) out = null;
+    else if (raw.out !== undefined) {
+      const checked = checkOutMark(raw.out);
+      if (!checked) return `malformed out mark for ${raw.key}`;
+      out = checked;
+    }
+    let refused: TokenRefusal | null | undefined;
+    if (raw.refused === null) refused = null;
+    else if (raw.refused !== undefined) {
+      const checked = checkRefusal(raw.refused);
+      if (!checked) return `malformed refusal for ${raw.key}`;
+      refused = checked;
+    }
+    if (raw.usage !== undefined && !isObj(raw.usage)) return `malformed usage for ${raw.key}`;
+    claude.push({
+      key: raw.key,
+      ...(raw.label !== undefined ? { label: raw.label } : {}),
+      ...(raw.usage !== undefined ? { usage: raw.usage as unknown as PlanUsage } : {}),
+      ...(raw.fresh !== undefined ? { fresh: raw.fresh } : {}),
+      ...(out !== undefined ? { out } : {}),
+      ...(refused !== undefined ? { refused } : {}),
+      ...(raw.otherLive !== undefined ? { otherLive: raw.otherLive as number } : {}),
+    });
+  }
+
+  const agy: HubAgyAccountState[] = [];
+  for (const raw of v.agy) {
+    if (!isObj(raw) || typeof raw.name !== 'string' || !NAME_RE.test(raw.name)) return 'malformed agy name';
+    if (typeof raw.fingerprint !== 'string' || !/^[0-9a-f]{8,64}$/.test(raw.fingerprint)) return `malformed agy fingerprint for ${raw.name}`;
+    if (!isFiniteNum(raw.checkedAt) || typeof raw.ok !== 'boolean') return `malformed agy health for ${raw.name}`;
+    if (raw.otherLive !== undefined && (!Number.isInteger(raw.otherLive) || (raw.otherLive as number) < 0 || (raw.otherLive as number) > 10_000)) return `malformed agy otherLive for ${raw.name}`;
+    let cap: HubAgyCapState | undefined;
+    if (raw.cap !== undefined) {
+      if (!isObj(raw.cap) || typeof raw.cap.held !== 'boolean' || typeof raw.cap.capped !== 'boolean' || !isFiniteNum(raw.cap.capPercent) || typeof raw.cap.line !== 'string') {
+        return `malformed agy cap for ${raw.name}`;
+      }
+      cap = {
+        held: raw.cap.held,
+        capped: raw.cap.capped,
+        capPercent: raw.cap.capPercent,
+        line: raw.cap.line.slice(0, 300),
+        ...(typeof raw.cap.why === 'string' ? { why: raw.cap.why.slice(0, 300) } : {}),
+        ...(typeof raw.cap.until === 'string' ? { until: raw.cap.until.slice(0, 64) } : {}),
+      };
+    }
+    agy.push({
+      name: raw.name,
+      fingerprint: raw.fingerprint,
+      ...(typeof raw.owner === 'string' ? { owner: raw.owner.slice(0, 64) } : {}),
+      ...(typeof raw.email === 'string' ? { email: raw.email.slice(0, 200) } : {}),
+      checkedAt: raw.checkedAt,
+      ok: raw.ok,
+      ...(typeof raw.error === 'string' ? { error: raw.error.slice(0, 300) } : {}),
+      ...(typeof raw.model === 'string' ? { model: raw.model.slice(0, 120) } : {}),
+      ...(Array.isArray(raw.quota) ? { quota: raw.quota as AgyQuotaGroup[] } : {}),
+      ...(Array.isArray(raw.usage) ? { usage: raw.usage.filter((s): s is string => typeof s === 'string').slice(0, 20) } : {}),
+      ...(cap ? { cap } : {}),
+      ...(raw.otherLive !== undefined ? { otherLive: raw.otherLive as number } : {}),
+    });
+  }
+
+  return { version: 1, asOf: v.asOf, leaseExpiresAt: v.leaseExpiresAt, claude, agy };
+}
+
+/** Validate POST /internal/account-events response on the hub. */
+export function checkCellAccountEventsAnswer(v: unknown): CellAccountEventsAnswer | string {
+  if (!isObj(v)) return 'not a JSON object';
+  if (typeof v.boot !== 'string' || !/^[0-9a-f]{8,32}$/.test(v.boot)) return 'malformed boot';
+  if (!Number.isInteger(v.seq) || (v.seq as number) < 0) return 'malformed seq';
+  if (!Array.isArray(v.events) || v.events.length > MAX_EVENTS) return 'malformed events';
+
+  const events: CellAccountEvent[] = [];
+  for (const raw of v.events) {
+    if (!isObj(raw) || !Number.isInteger(raw.seq) || (raw.seq as number) < 1) return 'malformed event seq';
+    if (typeof raw.key !== 'string' || !KEY_RE.test(raw.key)) return 'malformed event key';
+    if (raw.kind === 'markOut') {
+      const mark = checkOutMark(raw.mark);
+      if (!mark) return 'malformed markOut event';
+      events.push({ seq: raw.seq as number, kind: 'markOut', key: raw.key, ...(typeof raw.label === 'string' ? { label: raw.label.slice(0, 120) } : {}), mark });
+    } else if (raw.kind === 'markRefused') {
+      const refusal = checkRefusal(raw.refusal);
+      if (!refusal) return 'malformed markRefused event';
+      events.push({ seq: raw.seq as number, kind: 'markRefused', key: raw.key, ...(typeof raw.label === 'string' ? { label: raw.label.slice(0, 120) } : {}), refusal });
+    } else if (raw.kind === 'rateLimit') {
+      if (!isFiniteNum(raw.at)) return 'malformed rateLimit event';
+      events.push({
+        seq: raw.seq as number,
+        kind: 'rateLimit',
+        key: raw.key,
+        at: raw.at,
+        ...(typeof raw.rateLimitType === 'string' ? { rateLimitType: raw.rateLimitType.slice(0, 40) } : {}),
+        ...(isFiniteNum(raw.utilization) ? { utilization: raw.utilization } : {}),
+        ...(isFiniteNum(raw.resetsAt) ? { resetsAt: raw.resetsAt } : {}),
+      });
+    } else {
+      return 'unknown event kind';
+    }
+  }
+
+  const checkLiveMap = (m: unknown, keyRe: RegExp): Record<string, number> | undefined => {
+    if (m === undefined) return {};
+    if (!isObj(m)) return undefined;
+    const out: Record<string, number> = {};
+    const entries = Object.entries(m);
+    if (entries.length > MAX_ACCOUNTS) return undefined;
+    for (const [k, n] of entries) {
+      if (!keyRe.test(k) || !Number.isInteger(n) || (n as number) < 0 || (n as number) > 10_000) return undefined;
+      if ((n as number) > 0) out[k] = n as number;
+    }
+    return out;
+  };
+
+  const liveClaude = checkLiveMap(v.liveClaude, KEY_RE);
+  if (!liveClaude) return 'malformed liveClaude';
+  const liveAgy = checkLiveMap(v.liveAgy, NAME_RE);
+  if (!liveAgy) return 'malformed liveAgy';
+
+  return { boot: v.boot, seq: v.seq as number, events, liveClaude, liveAgy };
+}
+
+/** Validate PUT /internal/user-prefs body on a cell. */
+export function checkUserPrefsBody(v: unknown): HubUserPrefsPayload | string {
+  if (!isObj(v)) return 'not a JSON object';
+  if (v.version !== 1) return 'unsupported user-prefs version';
+  if (!isObj(v.pool)) return 'pool must be an object';
+  if (!isObj(v.modelLists)) return 'modelLists must be an object';
+
+  const pool: Record<string, string> = {};
+  for (const [u, pref] of Object.entries(v.pool)) {
+    if (!USER_RE.test(u) || typeof pref !== 'string' || pref.length > 100) return `malformed pool pref for ${u.slice(0, 40)}`;
+    pool[u] = pref;
+  }
+
+  const modelLists: Record<string, Partial<Record<ModelListKind, ModelTiers>>> = {};
+  for (const [u, lists] of Object.entries(v.modelLists)) {
+    if (!USER_RE.test(u) || !isObj(lists)) return `malformed modelLists for ${u.slice(0, 40)}`;
+    const out: Partial<Record<ModelListKind, ModelTiers>> = {};
+    for (const [k, tiers] of Object.entries(lists)) {
+      if (!(MODEL_LIST_KINDS as readonly string[]).includes(k)) return `unknown model list kind ${k.slice(0, 40)}`;
+      if (tiers === null || tiers === undefined) continue;
+      const bad = modelListProblem(tiers);
+      if (bad) return `${u}.${k}: ${bad}`;
+      out[k as ModelListKind] = tiers as ModelTiers;
+    }
+    if (Object.keys(out).length) modelLists[u] = out;
+  }
+
+  let dispatcherModels: ModelTiers | null | undefined;
+  if (v.dispatcherModels !== undefined) {
+    if (v.dispatcherModels === null) {
+      dispatcherModels = null;
+    } else {
+      const bad = modelListProblem(v.dispatcherModels);
+      if (bad) return `dispatcherModels: ${bad}`;
+      dispatcherModels = v.dispatcherModels as ModelTiers;
+    }
+  }
+
+  return { version: 1, pool, modelLists, ...(dispatcherModels !== undefined ? { dispatcherModels } : {}) };
+}
+
+/**
+ * Cell-side outbox for account events (markOut, markRefused, rateLimit) polled by the hub via POST /internal/account-events.
+ * Tracks unacknowledged local marks so an in-flight older hub snapshot never wipes out a brand-new local refusal before the hub polls it.
+ */
+export class CellAccountEvents {
+  readonly boot: string;
+  private seq = 0;
+  private ackedSeq = 0;
+  private readonly items: CellAccountEvent[] = [];
+
+  constructor(boot?: string) {
+    this.boot = boot ?? randomBytes(8).toString('hex');
+  }
+
+  record(ev: CellAccountEventInput): CellAccountEvent {
+    const entry = { ...ev, seq: ++this.seq } as CellAccountEvent;
+    this.items.push(entry);
+    if (this.items.length > MAX_EVENTS) this.items.shift();
+    return entry;
+  }
+
+  /** Latest `at` timestamp of an unacknowledged local markOut/markRefused for `key`, if any. */
+  pendingMarkAt(key: string, kind: 'markOut' | 'markRefused'): number | undefined {
+    let latest: number | undefined;
+    for (const ev of this.items) {
+      if (ev.seq <= this.ackedSeq || ev.key !== key || ev.kind !== kind) continue;
+      const at = ev.kind === 'markOut' ? ev.mark.at : ev.refusal.at;
+      if (latest === undefined || at > latest) latest = at;
+    }
+    return latest;
+  }
+
+  /** Answer the hub's POST /internal/account-events `{ boot?, after? }` poll. */
+  answer(body: unknown, liveClaude: Record<string, number>, liveAgy: Record<string, number>): CellAccountEventsAnswer {
+    const b = isObj(body) ? body : {};
+    const sameBoot = b.boot === this.boot;
+    const after = sameBoot && typeof b.after === 'number' && Number.isInteger(b.after) && b.after >= 0 ? b.after : 0;
+    if (sameBoot && after > this.ackedSeq) this.ackedSeq = after;
+    const events = this.items.filter((e) => e.seq > after);
+    return { boot: this.boot, seq: this.seq, events, liveClaude, liveAgy };
+  }
+}
+
+/**
+ * Cell-side broker state: stores and persists the hub's latest authoritative account-state snapshot & lease.
+ * Contains ZERO secret token values (only fingerprints, names, meters, marks, caps, and occupancy counts).
+ */
+export class CellAccountBroker {
+  private readonly file: string;
+  private readonly now: () => number;
+  private current?: HubAccountStatePayload;
+  private claudeByKey = new Map<string, HubClaudeAccountState>();
+  private agyByName = new Map<string, HubAgyAccountState>();
+
+  constructor(dataDir: string, now: () => number = Date.now) {
+    this.file = path.join(dataDir, ACCOUNT_STATE_FILE);
+    this.now = now;
+    const kept = readJsonDurable<unknown>(this.file, { check: checkObject });
+    if (kept !== undefined) {
+      const checked = checkHubAccountState(kept);
+      if (typeof checked !== 'string') this.setInMemory(checked);
+    }
+  }
+
+  private setInMemory(p: HubAccountStatePayload) {
+    this.current = p;
+    this.claudeByKey = new Map(p.claude.map((c) => [c.key, c]));
+    this.agyByName = new Map(p.agy.map((a) => [a.name, a]));
+  }
+
+  /** Apply a newly validated hub account-state payload; persists durably if changed. */
+  apply(p: HubAccountStatePayload): boolean {
+    const prev = this.current ? JSON.stringify(this.current) : '';
+    this.setInMemory(p);
+    const next = JSON.stringify(p);
+    if (prev !== next) {
+      try {
+        writeJsonDurable(this.file, p, { indent: 2 });
+      } catch {
+        // best-effort persistence; in-memory state is authoritative
+      }
+      return true;
+    }
+    return false;
+  }
+
+  state(): HubAccountStatePayload | undefined {
+    return this.current;
+  }
+
+  /** True once this cell has ever received hub account state. */
+  hasHubState(): boolean {
+    return !!this.current;
+  }
+
+  /** True while the hub's lease is active (covers normal operation + brief hub restarts up to ACCOUNT_LEASE_TTL_MS). */
+  isLeaseActive(now: number = this.now()): boolean {
+    return !!this.current && now <= this.current.leaseExpiresAt;
+  }
+
+  /** True if the last-known hub snapshot is older than ACCOUNT_POOL_MAX_STALE_MS (24h). */
+  isPoolTooStale(now: number = this.now()): boolean {
+    return !!this.current && now - this.current.asOf > ACCOUNT_POOL_MAX_STALE_MS;
+  }
+
+  claudeStateOf(key: string): HubClaudeAccountState | undefined {
+    return this.claudeByKey.get(key);
+  }
+
+  agyStateOf(name: string): HubAgyAccountState | undefined {
+    return this.agyByName.get(name);
+  }
+
+  allAgyStates(): HubAgyAccountState[] {
+    return this.current?.agy ?? [];
+  }
+
+  /** Live sessions on `token:<fp>` across the hub and OTHER cells (0 when lease expired so stale occupancy never blocks forever). */
+  otherClaudeLive(fp: string, now: number = this.now()): number {
+    if (!this.isLeaseActive(now)) return 0;
+    return this.claudeByKey.get(`token:${fp}`)?.otherLive ?? 0;
+  }
+
+  /** Live sessions on Antigravity sign-in `name` across the hub and OTHER cells (0 when lease expired). */
+  otherAgyLive(name: string, now: number = this.now()): number {
+    if (!this.isLeaseActive(now)) return 0;
+    return this.agyByName.get(name)?.otherLive ?? 0;
+  }
+
+  /** Authoritative hub agyCap state for `name` while the lease is active, else undefined (cell falls back to local agyCap). */
+  agyCapOf(name: string, now: number = this.now()): HubAgyCapState | undefined {
+    if (!this.isLeaseActive(now)) return undefined;
+    return this.agyByName.get(name)?.cap;
+  }
+}
+
+/**
+ * Hub-side tracker of live account occupancy reported by every project cell (via POST /internal/account-events).
+ * Entries expire after OCCUPANCY_MAX_AGE_MS so an unreachable or restarted cell never pins occupancy forever.
+ */
+export class HubOccupancyTracker {
+  private readonly now: () => number;
+  private readonly cells = new Map<string, { at: number; claude: Record<string, number>; agy: Record<string, number> }>();
+
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
+
+  /** Update a cell's live occupancy counts; returns true if any count changed. */
+  update(cellId: string, liveClaude: Record<string, number>, liveAgy: Record<string, number>, now: number = this.now()): boolean {
+    const prev = this.cells.get(cellId);
+    const same = prev && JSON.stringify(prev.claude) === JSON.stringify(liveClaude) && JSON.stringify(prev.agy) === JSON.stringify(liveAgy);
+    this.cells.set(cellId, { at: now, claude: { ...liveClaude }, agy: { ...liveAgy } });
+    return !same;
+  }
+
+  /** Total live sessions on `key` ("token:<fp>") across the hub and all cells EXCEPT `excludeCellId`. */
+  otherClaudeLive(excludeCellId: string | undefined, key: string, hubLive: number, now: number = this.now()): number {
+    let total = hubLive;
+    for (const [id, entry] of this.cells) {
+      if (id === excludeCellId || now - entry.at > OCCUPANCY_MAX_AGE_MS) continue;
+      total += entry.claude[key] ?? 0;
+    }
+    return total;
+  }
+
+  /** Total live sessions on Antigravity sign-in `name` across the hub and all cells EXCEPT `excludeCellId`. */
+  otherAgyLive(excludeCellId: string | undefined, name: string, hubLive: number, now: number = this.now()): number {
+    let total = hubLive;
+    for (const [id, entry] of this.cells) {
+      if (id === excludeCellId || now - entry.at > OCCUPANCY_MAX_AGE_MS) continue;
+      total += entry.agy[name] ?? 0;
+    }
+    return total;
+  }
+
+  /** Live sessions on `key` across all cells (for adding to the hub's own liveOn count). */
+  cellsClaudeLive(key: string, now: number = this.now()): number {
+    return this.otherClaudeLive(undefined, key, 0, now);
+  }
+
+  /** Live sessions on Antigravity sign-in `name` across all cells. */
+  cellsAgyLive(name: string, now: number = this.now()): number {
+    return this.otherAgyLive(undefined, name, 0, now);
+  }
+}

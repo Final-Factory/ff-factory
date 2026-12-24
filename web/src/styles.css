@@ -1124,10 +1124,6 @@ select.input {
   font-family: var(--mono);
 }
 
-.limits .at-limit b {
-  color: var(--amber);
-}
-
 .plan-asof {
   font-size: var(--fs-xs);
   color: var(--text-3);
@@ -2645,6 +2641,16 @@ button.react-chip:hover {
   overflow-wrap: anywhere;
 }
 
+/* w9956: a notice's answer, or how it was answered, in the portal owners' All projects chat: under the notice's words
+   (its row's padding and 14px icon set them in). */
+.notice > .master-notice-act,
+.notice > .master-notice-done {
+  margin-left: calc(14px + var(--s-2));
+}
+.notice > .master-notice-act {
+  margin-bottom: var(--s-1);
+}
+
 /* A run of tool calls and thinking, folded into one line. */
 .activity {
   font-size: var(--fs-md);
@@ -3604,6 +3610,13 @@ button.react-chip:hover {
   text-decoration: none;
 }
 
+.md a.attach-chip {
+  color: var(--text);
+  text-decoration: none;
+  vertical-align: middle;
+  margin: 2px 2px;
+}
+
 .attach-chip:hover {
   border-color: var(--accent);
 }
@@ -3921,9 +3934,9 @@ button.react-chip:hover {
   border-bottom: none;
 }
 
-/* A narrow row (w8938: the Dispatcher's is about 556 px beside the chat on a 1440 px desktop, where its six tabs ran 34 px
+/* A narrow row (w8938: the Dispatcher's is about 556 px beside the chat on a 1440 px desktop, where its tabs ran
    over and the last was cut) sets its tabs closer and drops a label's tail (`.tab-tail`: "Waiting<span> on input</span>"),
-   so all of them show there. By the row's own width, not the window's: a wide row (the pane by itself, a 1920 px desktop)
+   so all seven show there (w10240 adds CI). By the row's own width, not the window's: a wide row (the pane by itself, a 1920 px desktop)
    is drawn as before. */
 @container tab-row (max-width: 719px) {
   .tab-row > .tabs {
@@ -3931,8 +3944,8 @@ button.react-chip:hover {
   }
 
   .tab-row .tab {
-    padding-left: var(--s-2);
-    padding-right: var(--s-2);
+    padding-left: 6px;
+    padding-right: 6px;
   }
 
   /* Out of sight, not out of the page: a screen reader still reads the tab's whole name. */
@@ -4189,10 +4202,6 @@ button.react-chip:hover {
   overflow: auto;
 }
 
-.unity-dismissed {
-  margin-top: 6px;
-}
-
 .session-title {
   display: flex;
   align-items: center;
@@ -4274,26 +4283,6 @@ button.react-chip:hover {
   border-width: 0 0 1px;
 }
 
-.banner-action {
-  display: flex;
-  align-items: center;
-  gap: var(--s-3);
-  overflow-wrap: anywhere;
-}
-
-.banner-action > span {
-  flex: 1;
-  min-width: 0;
-}
-
-.banner-action b {
-  color: var(--text);
-}
-
-.banner-action .btn {
-  flex: none;
-}
-
 /* Global notices (App.tsx Bar): opaque one-line bars above the page, in the layout flow. */
 .main-col {
   min-width: 0;
@@ -4369,6 +4358,66 @@ button.react-chip:hover {
   flex: none;
 }
 
+/* w9248: clear, easy-to-hit button in the connecting/reconnecting banner to open the LAN (or Tailscale) address in a new tab. */
+.gbar-link {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 11px;
+  border: 1px solid rgba(255, 176, 32, 0.58);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 176, 32, 0.18);
+  color: #ffd782;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.gbar-link:hover,
+.gbar-link:focus-visible {
+  background: rgba(255, 176, 32, 0.3);
+  border-color: rgba(255, 194, 77, 0.9);
+  color: #fff3d1;
+  text-decoration: none;
+}
+
+@media (max-width: 640px) {
+  .gbar.gbar-has-link {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 6px var(--s-3);
+  }
+
+  .gbar.gbar-has-link .gbar-text {
+    flex: 1 1 calc(100% - 28px);
+    padding: 2px 0;
+  }
+
+  .gbar.gbar-has-link .gbar-link {
+    min-height: 34px;
+    padding: 5px 12px;
+    width: 100%;
+    justify-content: center;
+  }
+
+  .main-col:has(.gbar) .orch-empty {
+    margin-top: var(--s-2);
+  }
+
+  .main-col:has(.gbar) .orch-empty h1 {
+    margin-top: var(--s-2);
+  }
+
+  .main-col:has(.gbar) .orch-empty p {
+    margin-bottom: var(--s-3);
+  }
+}
+
 .panel-empty {
   flex: 1;
   display: flex;
@@ -4383,13 +4432,6 @@ button.react-chip:hover {
 
 .panel-empty p {
   margin: 0;
-}
-
-.panel-empty-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: var(--s-2);
 }
 
 /* ---------- standing agents ---------- */
@@ -5428,6 +5470,47 @@ button.react-chip:hover {
   background: var(--bg);
 }
 
+.splash-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s-3);
+  text-align: center;
+  max-width: 360px;
+}
+
+.splash-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  font-size: var(--fs-md);
+  color: var(--text);
+}
+
+.splash-alt {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s-2);
+  padding: var(--s-3) var(--s-4);
+  border: 1px solid rgba(255, 176, 32, 0.45);
+  border-radius: var(--radius-md);
+  background: #2a2110;
+}
+
+.splash-alt-hint {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+}
+
+.splash-alt-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+}
+
 .splash {
   display: flex;
   justify-content: center;
@@ -6439,9 +6522,6 @@ body {
   color: var(--text-2);
   overflow-wrap: anywhere;
 }
-.mx-failed {
-  box-shadow: inset 3px 0 0 var(--red);
-}
 /* w8984: the time, what happened and where, always on the row's first line; a long thread name ends in an ellipsis. */
 .mx-row > .pv-line {
   flex-wrap: nowrap;
@@ -6582,28 +6662,6 @@ body {
 .pv-budget-title {
   font-weight: 560;
   color: var(--text);
-}
-.pv-meter {
-  position: relative;
-  height: 6px;
-  margin: 8px 0 6px;
-  border-radius: 3px;
-  background: var(--panel-3);
-  overflow: hidden;
-}
-.pv-meter i {
-  position: absolute;
-  inset: 0 auto 0 0;
-  background: var(--blue);
-}
-.pv-budget-cells {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 14px;
-  color: var(--text-3);
-}
-.pv-budget-cells b {
-  color: var(--text-2);
 }
 .pv-budget p {
   margin: 6px 0 0;
@@ -6954,26 +7012,6 @@ body {
   flex: none;
   font-size: var(--fs-xs);
   font-weight: 600;
-}
-
-.fl-stopped {
-  padding: 1px var(--s-2) 2px 19px;
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-}
-
-/* "+N older" (w1430): the folded chats open in place. */
-.fl-older {
-  align-self: flex-start;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  text-align: left;
-}
-
-.fl-older:hover {
-  background: var(--hover);
-  color: var(--text-2);
 }
 
 /* A slot whose worker waits on the viewer (w1430): "Live view: go" or "Needs you" under its row, on the row's text edge
@@ -8632,16 +8670,6 @@ a.wc-pr:hover {
   object-fit: cover;
 }
 
-.qc-play {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  font-size: 20px;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
-}
-
 .qc-options {
   display: flex;
   flex-direction: column;
@@ -10133,6 +10161,23 @@ a.wc-pr:hover {
   margin: var(--s-1) 0 0 calc(24px + var(--s-2));
 }
 
+/* w9956: as tall as the Waiting on you panel's own buttons for the same prompt (a critic: two heights on one screen). */
+.master-notice-act .btn {
+  min-height: 34px;
+}
+
+/* w9956: on a touch screen a notice's buttons are finger-sized, as the Waiting page's own for the same prompt (a critic). */
+@media (pointer: coarse) {
+  .master-notice-act {
+    gap: var(--s-3);
+  }
+
+  .master-notice-act .btn {
+    min-height: 44px;
+    padding-inline: var(--s-4);
+  }
+}
+
 .master-notice-done {
   display: flex;
   align-items: center;
@@ -10850,59 +10895,4 @@ a.wc-pr:hover {
   gap: 2px;
 }
 
-/* w8997: the All projects view's Chat, Dispatcher and Workers (AllProjectsViews), the same row at the top of each. */
-.all-views {
-  display: flex;
-  gap: var(--s-1, 4px);
-  padding: 0 var(--s-3, 12px);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
-  flex: none;
-}
 
-.all-view {
-  background: none;
-  border: none;
-  border-bottom: 2px solid transparent;
-  padding: 10px 12px 8px;
-  min-height: 40px;
-  color: var(--text-3);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.all-view:hover {
-  color: var(--text);
-}
-
-.all-view.on {
-  color: var(--text);
-  border-bottom-color: var(--accent);
-  cursor: default;
-}
-
-.master.with-views {
-  grid-template-rows: auto minmax(0, 1fr);
-}
-
-.master.with-views > .all-views {
-  grid-column: 1 / -1;
-}
-
-@media (max-width: 899px) {
-  .master.with-views {
-    grid-template-rows: auto auto minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 860px) {
-  .all-views {
-    padding: 0 var(--s-2, 8px);
-  }
-
-  .all-view {
-    flex: 1;
-    min-height: 44px;
-  }
-}

@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SUBSCRIPTION_KINDS, Vault, newKeyText, parseAgyPin, setVaultContext, type VaultContext } from './vault.ts';
-import { coordinatorAgyEnv } from './secrets.ts';
+import { PoolHeldError, SUBSCRIPTION_KINDS, Vault, newKeyText, parseAgyPin, poolPeopleFrom, setVaultContext, withPool, type VaultContext } from './vault.ts';
+import { agySessionEnv, coordinatorAgyEnv } from './secrets.ts';
 import { setAppConfig } from './appConfig.ts';
 import { poolLimits } from './tokenPool.ts';
 import type { Config } from './config.ts';
@@ -136,6 +136,22 @@ test("w9028: every coordinator stays on Ben's Neon: the live pin, and its new fo
   assert.throws(() => coordinatorAgyEnv({ model: 'gemini-4-neon', signIn: 'pool:lothsahn', home: '/tmp/h' }, ctx), /no usable Antigravity sign-in for pool:lothsahn/);
 });
 
+test('w9491: a sign-in the weekly cap holds is refused at every agy start, and only that one', (t) => {
+  const { make } = setup(t);
+  const v = make();
+  seedLive(v);
+  const why = "agy-ben: Gemini held for its owner's own use: at or over the portal's 80% cap (w9491)";
+  const ctx: VaultContext = { vault: v, payer: () => 'ben', onProblem: () => {}, onGithubMissing: () => {}, limits: () => poolLimits(undefined), agyPath: () => '/opt/agy', agyHeld: (n) => (n === 'agy-ben' ? { why, until: '2026-12-20T00:00:00.000Z' } : undefined) };
+  setVaultContext(ctx);
+  // a coordinator: PoolHeldError, which its caller answers on Claude
+  assert.throws(() => coordinatorAgyEnv({ model: 'gemini-4-neon', signIn: 'agy-ben', home: '/tmp/h' }, ctx), (e: unknown) => e instanceof PoolHeldError && /80% cap/.test((e as Error).message));
+  // a worker or standing agent: waits until the weekly reset
+  assert.throws(() => agySessionEnv('ben', 'w1 (test)', ctx, false), (e: unknown) => e instanceof PoolHeldError && (e as PoolHeldError).next === '2026-12-20T00:00:00.000Z');
+  // with no hold the same start goes ahead
+  const free: VaultContext = { ...ctx, agyHeld: () => undefined };
+  assert.equal(coordinatorAgyEnv({ model: 'gemini-4-neon', signIn: 'agy-ben', home: '/tmp/h' }, free).env.FF_AGY_MODEL, 'gemini-4-neon');
+});
+
 test('w9028: set_app_config takes orchestrator.agySignIn in the pin forms and refuses anything else', (t) => {
   const { dir } = setup(t);
   const file = path.join(dir, 'config.json');
@@ -146,4 +162,44 @@ test('w9028: set_app_config takes orchestrator.agySignIn in the pin forms and re
     assert.equal(cfg.orchestrator.agySignIn, pin);
   }
   for (const bad of ['pool:', 'vault:', 'agy ben', 'pool:x/y']) assert.throws(() => setAppConfig(file, cfg, 'orchestrator.agySignIn', bad), /orchestrator\.agySignIn names a vault Antigravity sign-in/, bad);
+});
+
+test('w10803: Google-only (antigravity) owners appear in poolPeopleFrom and pass hasPool / withPool', (t) => {
+  const { make } = setup(t);
+  const v = make();
+  v.add({ name: 'vault-ben-1', kind: 'claude', value: claudeTok('a'), owner: 'ben', share: 'owner' });
+  v.add({ name: 'agy-google-only', kind: 'antigravity', value: bundle('g'), owner: 'googleonly', share: 'owner' });
+  v.add({ name: 'agy-disabled', kind: 'antigravity', value: bundle('d'), owner: 'disableduser', share: 'owner' });
+  v.update('agy-disabled', { disabled: true });
+  v.add({ name: 'gh-only', kind: 'github', value: GH, owner: 'ghuser', share: 'owner' });
+
+  const people = [
+    { userId: 'ben', displayName: 'Ben' },
+    { userId: 'googleonly', displayName: 'Google Only' },
+    { userId: 'disableduser', displayName: 'Disabled User' },
+    { userId: 'ghuser', displayName: 'GH User' },
+    { userId: 'cassidy', displayName: 'Cassidy' },
+  ];
+  const listed = poolPeopleFrom(v.list(), people);
+  assert.deepEqual(
+    listed.map((p) => [p.userId, p.hasPool]),
+    [
+      ['ben', true],
+      ['googleonly', true],
+      ['disableduser', false],
+      ['ghuser', false],
+      ['cassidy', false],
+    ],
+  );
+
+  assert.equal(v.hasClaudeFor('googleonly'), false);
+  assert.equal(v.hasAgyFor('googleonly'), true);
+  assert.equal(v.hasAgyFor('disableduser'), false);
+  assert.equal(v.hasAgyFor('cassidy'), false);
+
+  const hasPool = (u: string) => v.hasClaudeFor(u) || v.hasAgyFor(u);
+  const ids = people.map((p) => p.userId);
+  assert.deepEqual(withPool({}, 'cassidy', 'googleonly', ids, hasPool), { cassidy: 'googleonly' });
+  assert.throws(() => withPool({}, 'cassidy', 'disableduser', ids, hasPool), /disableduser has no Claude or Google pool/);
+  assert.throws(() => withPool({}, 'cassidy', 'ghuser', ids, hasPool), /ghuser has no Claude or Google pool/);
 });

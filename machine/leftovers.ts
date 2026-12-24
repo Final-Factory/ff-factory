@@ -48,10 +48,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
-import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, planFolders, renderFolders, type CleanupFacts, type FolderRow, type SlotContext } from '../server/cleanupFolders.ts';
+import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, planFolders, renderFolders, StepWatch, type CleanupFacts, type FolderRow, type PlanClock, type SlotContext } from '../server/cleanupFolders.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { isAlive } from '../server/proc.ts';
 import { freeableBytes, norm, within, type Freeable } from '../server/cleanup.ts';
+import { apfsPrivateBytes } from '../server/apfsPrivate.ts';
 import { runnerWorkRoute } from '../server/installLeftovers.ts';
 import { publishedFile, readPublished } from '../server/published.ts';
 import { parsePsJson } from '../server/watchdog.ts';
@@ -64,6 +65,7 @@ import { inspectProcs, type ProcFacts } from './unityReaper.ts';
 import { askDaemon, orDaemon, procsMailbox, type ProcsAsk, type ProcsWho } from './procsBroker.ts';
 import { ShellGroupTracker, readShellGroups, shellGroupsDir, withShellGroups, type KnownSessionHost, type ShellGroup } from './shellGroups.ts';
 import { isLink } from '../server/fsLink.ts';
+import { removeLinksInTree } from '../server/renameAway.ts';
 import { isMainModule } from './isMain.ts';
 
 const MIN = 60_000;
@@ -1454,6 +1456,20 @@ export function readCleanupFacts(file: string | undefined): CleanupFacts | undef
 /** One path for `check`: by the ledger, and inside a finished worker's kept folder by its rebuildable bulk (w2223). */
 async function checkPath(p: string, facts: CleanupFacts, now: number, published: ReturnType<typeof readPublished>, slots?: SlotContext): Promise<Pick<FolderRow, 'verdict' | 'why'>> {
   const r = await judgeWithGit(p, facts, now, slots);
+  if (r.kind === 'slot-cache' && process.platform === 'darwin' && fs.existsSync(p)) {
+    try {
+      const [priv, sz] = await Promise.all([apfsPrivateBytes([p]), freeableBytes([p])]);
+      const pBytes = priv?.[0];
+      const logical = sz.together.bytes;
+      if (typeof pBytes === 'number' && logical > 0) {
+        const shared = Math.max(0, logical - pBytes);
+        const fmt = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`);
+        return { verdict: r.verdict, why: `${r.why} [measured APFS: ${fmt(pBytes)} private, ${fmt(shared)} shared with clones, ${fmt(logical)} logical]` };
+      }
+    } catch {
+      // best-effort annotation only
+    }
+  }
   if (r.verdict === 'delete' || r.kind !== 'session-temp' || !facts.tempRoot) return r;
   const name = norm(p).slice(norm(facts.tempRoot).length + 1).split('/')[0]!;
   const dir = path.join(facts.tempRoot, name);
@@ -1476,11 +1492,11 @@ async function checkPath(p: string, facts: CleanupFacts, now: number, published:
  * check <slot>) and the shells that ran it, while `folders`, whose command line names no slot, said DELETE. The chain is
  * this pid's parents by ppid, and the MSYS parents the shim found (FF_LEFTOVERS_CALLERS), whose Windows ppid can be lost.
  */
-export function slotProcs(procs: Proc[], self: number, callers: number[] = []): string[] {
-  return slotProcList(procs, self, callers).map((p) => p.cmd);
-}
-
-/** slotProcs with the pids kept (w5235): an FFU runner's job is found by its Runner.Worker's pid and parent. */
+/**
+ * Processes other than the check itself and its ancestor shells (w5235): an FFU runner's job is found by its
+ * Runner.Worker's pid and parent. The chain is this pid's parents by ppid, and the MSYS parents the shim found
+ * (FF_LEFTOVERS_CALLERS), whose Windows ppid can be lost.
+ */
 export function slotProcList(procs: Proc[], self: number, callers: number[] = []): Proc[] {
   const by = new Map(procs.map((p) => [p.pid, p]));
   const skip = new Set<number>(callers);
@@ -1669,6 +1685,35 @@ export function removeFenceProblem(p: string, root: string, o: { home: string; d
   return undefined;
 }
 
+/**
+ * w9768: why this process cannot delete `p` itself, or undefined. A sandbox worker's write fence (Seatbelt, w5333) refuses
+ * writes to other workers' folders and to a sibling ParrelSync clone, which `folders` judges DELETE all the same: on m5 a
+ * worker's `remove` of sandboxes/slot2_clone_0/Library (25.3 GB) and seven dead tmp/ffa-* folders failed EPERM on each
+ * (w3133, 2026-12-18). access(W_OK) does not ask the fence, so a real write answers: a probe folder made and removed in
+ * the folder to delete (its entries are unlinked from it), or in its parent for a file. The probe changes nothing a verdict
+ * reads when it is refused, and the folder goes next when it is not.
+ */
+export function fenceRefusesRemove(p: string): string | undefined {
+  let dir = p;
+  try {
+    if (!fs.lstatSync(p).isDirectory()) dir = path.dirname(p);
+  } catch {
+    return undefined;
+  }
+  try {
+    fs.rmdirSync(fs.mkdtempSync(path.join(dir, '.ff-leftovers-probe-')));
+    return undefined;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'EPERM' || code === 'EACCES' ? code : undefined;
+  }
+}
+
+/** w9768: the KEEP line for a DELETE row this worker's fence cannot write: the daemon's pass takes it, not this worker. */
+export function fenceRefusedWhy(code: string): string {
+  return `this worker cannot write here (${code}: the worker write fence, or a folder made read-only), so nothing was touched; the FF Factory daemon runs outside the fence and its own clean-up pass removes such a leftover by the same rules (hourly; on a disk clean-up request of this machine, mcp__machine__machine_cleanup runs that pass now) (w9768)`;
+}
+
 export async function removeFolders(
   args: string[],
   facts: CleanupFacts | undefined,
@@ -1734,11 +1779,26 @@ export async function removeFolders(
       no(a, `${fenceAgain ?? again.why} (seen on the second look, just before the delete)`);
       continue;
     }
+    const denied = fenceRefusesRemove(p);
+    if (denied) {
+      no(a, fenceRefusedWhy(denied));
+      continue;
+    }
     const freeBefore = apfs ? await volume(path.dirname(p)) : undefined;
     try {
-      fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 });
+      try {
+        fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 });
+      } catch (firstErr) {
+        const firstCode = (firstErr as NodeJS.ErrnoException).code;
+        if ((o.platform ?? process.platform) === 'win32' && (firstCode === 'EPERM' || firstCode === 'EACCES' || firstCode === 'ENOTEMPTY') && (await removeLinksInTree(p)) > 0) {
+          fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 });
+        } else {
+          throw firstErr;
+        }
+      }
     } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
+      const err = e as NodeJS.ErrnoException;
+      const code = err.code;
       // w5499: an FFU runner's folders carry Windows' Medium integrity label with no-write-up (icacls on BEAST's ffu-runners:
       // "Mandatory Label\Medium Mandatory Level:(OI)(CI)(NW)"), so a fenced worker at Low integrity gets EPERM on every file
       // in them, whether a job runs or not. The daemon runs at Medium: its rule ffu-runner-work takes the same folder on its
@@ -1749,7 +1809,11 @@ export async function removeFolders(
         no(a, `a fenced worker cannot delete an FFU runner's folders (${code}: they carry a Medium integrity label a Low integrity process cannot write); ${runnerWorkRoute()}`);
         continue;
       }
-      no(a, `the delete failed part-way (${code ?? (e as Error).message})${fs.existsSync(p) ? '; what is left stays: run it again, or report it' : ''}`);
+      const at = err.path && norm(err.path) !== norm(p) ? ` at ${err.path}` : '';
+      const winFence = (o.platform ?? process.platform) === 'win32' && (code === 'EPERM' || code === 'EACCES')
+        ? '; a file or subfolder inside may carry a Medium integrity label or open handle that a fenced worker cannot remove (the daemon runs outside the fence and removes it on its next clean-up pass, or mcp__machine__machine_cleanup on a disk clean-up request) (w10361)'
+        : '';
+      no(a, `the delete failed part-way (${code ?? (e as Error).message}${at})${winFence}${fs.existsSync(p) ? '; what is left stays: run it again, or report it' : ''}`);
       continue;
     }
     const freeAfter = freeBefore === undefined ? undefined : await volume(path.dirname(p));
@@ -1799,7 +1863,7 @@ function logRemoval(log: string, now: number, p: string, bytes: number, why: str
   }
 }
 
-export async function foldersMain(cmd: 'folders' | 'check' | 'remove-slot' | 'remove', args: string[], e: NodeJS.ProcessEnv = process.env, now = Date.now(), out: (s: string) => void = (s) => void process.stdout.write(s), slots: () => Promise<SlotContext> = slotContext): Promise<number> {
+export async function foldersMain(cmd: 'folders' | 'check' | 'remove-slot' | 'remove', args: string[], e: NodeJS.ProcessEnv = process.env, now = Date.now(), out: (s: string) => void = (s) => void process.stdout.write(s), slots: () => Promise<SlotContext> = slotContext, startedAt = Date.now(), limits?: PlanClock): Promise<number> {
   const facts = readCleanupFacts(e.FF_CLEANUP_FACTS);
   // What this machine's workers published, beside the facts in the daemon's folder (w2223): a finished worker's evidence published there may go.
   const published = readPublished(e.FF_CLEANUP_FACTS ? publishedFile(path.dirname(e.FF_CLEANUP_FACTS)) : undefined);
@@ -1834,21 +1898,47 @@ export async function foldersMain(cmd: 'folders' | 'check' | 'remove-slot' | 're
     }
     return kept ? 1 : 0;
   }
-  const rows = factsProblem(facts, now) ? [] : await planFolders(facts!, { now, published, slots: await slots() });
-  out(renderFolders(rows, facts, now));
-  return factsProblem(facts, now) ? 1 : 0;
+  if (factsProblem(facts, now)) {
+    out(renderFolders([], facts, now));
+    return 1;
+  }
+  // w9542: --cache-cost also measures the per-agent slot caches' apparent and real (APFS-private) size: minutes on a big machine.
+  const cacheCost = args.includes('--cache-cost');
+  const given = args.includes('--seconds') ? Number(args[args.indexOf('--seconds') + 1]) : undefined;
+  if (given !== undefined && !(Number.isFinite(given) && given >= 0)) {
+    out('usage: ff-leftovers folders [--cache-cost] [--seconds <n>]   (0: no limit)\n');
+    return 2;
+  }
+  // w10362: every step is limited, and what is judged is printed at once: a busy machine starts a process in seconds, and this starts hundreds.
+  const seconds = given ?? (cacheCost ? 0 : FOLDERS_LIMIT_S);
+  const clock: PlanClock | undefined = limits ?? (seconds ? { endAt: startedAt + seconds * 1000, stepMs: Math.max(60, seconds / 10) * 1000 } : undefined);
+  const onStall = (what: string) => out(`STALLED ${what}\n`);
+  out(`Judging the folders under ${facts!.root}${seconds ? `, for at most ${seconds} s` : ''}. Each row is printed once judged; the DELETE rows come again at the end, with their sizes.\n`);
+  const watch = new StepWatch(clock, onStall);
+  const read = await watch.run("reading this machine's process list", () => slots());
+  // Unread within its limit counts as unreadable: whatever needs the list is kept.
+  const ctx = 'value' in read ? read.value : await slotContext({ procs: () => Promise.reject(new Error(read.stalled)) });
+  const rows = await planFolders(facts!, { now, published, slots: ctx, cacheCost, clock, jobs: FOLDERS_JOBS, onStall, onRow: (r) => out(`${r.verdict === 'keep' ? 'KEEP  ' : 'DELETE'}  ${r.path}\n        ${r.why}\n`) });
+  if (watch.stalled.length) rows.stalled = [...watch.stalled, ...(rows.stalled ?? [])];
+  out(`\n${renderFolders(rows, facts, now, { keepPrinted: true })}`);
+  return rows.stalled || rows.unjudged ? 3 : 0;
 }
+
+/** How long `folders` may take from its process's start, in seconds, unless --seconds says otherwise (w10362). */
+const FOLDERS_LIMIT_S = 90;
+/** How many folders `folders` judges at once (w10362): their gits mostly wait to be started. */
+const FOLDERS_JOBS = 4;
 
 /** `ff-leftovers [list|end]`: what this worker's session started that still runs, and ending it. */
 /** `t`: a test's hands (the readers, the signal sender, the waits, the platform); the real ones otherwise. */
 export async function leftoversMain(argv: string[], e: NodeJS.ProcessEnv = process.env, t: { read?: ProcReaders; signal?: (pid: number, sig: 'SIGTERM' | 'SIGKILL') => unknown; wait?: (ms: number) => Promise<void>; platform?: UnityPlatform } = {}): Promise<number> {
   const cmd = argv[0] ?? 'list';
-  if (cmd === 'folders' || cmd === 'check' || cmd === 'remove-slot' || cmd === 'remove') return foldersMain(cmd, argv.slice(1), e);
+  if (cmd === 'folders' || cmd === 'check' || cmd === 'remove-slot' || cmd === 'remove') return foldersMain(cmd, argv.slice(1), e, undefined, undefined, undefined, performance.timeOrigin);
   const session = e.FF_SESSION_ID;
   const platform: UnityPlatform = t.platform ?? (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin');
   if (session && cmd === 'launch' && argv.length > 1) return (await launchForPerson(argv.slice(1), session, e, platform)).code;
   if (!session || !['list', 'end'].includes(cmd)) {
-    process.stdout.write(`usage: ff-leftovers [list|end|launch <program> [args]...|folders|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
+    process.stdout.write(`usage: ff-leftovers [list|end|launch <program> [args]...|folders [--cache-cost] [--seconds <n>]|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders); --cache-cost also measures the per-agent slot caches' apparent and real (APFS clone) size, a few minutes (w9542). Rows are printed as they are judged; it stops after 90 s (--seconds <n>, 0 for no limit), names each step that stalled and each folder not judged, and exits 3 (w10362)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
     return session ? 2 : 1;
   }
   const { realDeps } = await import('./unity.ts');

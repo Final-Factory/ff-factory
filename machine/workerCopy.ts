@@ -160,7 +160,8 @@ export interface WorkerCopyDeps {
   /** Linux: ff-landlock.py's arguments for a worker, its write lock and read half, or undefined with no lock. */
   linuxLock?: () => string[] | undefined;
   /** Windows: the Low node copy, or undefined when none can be made. */
-  lowNode?: () => string | undefined;
+  /** w9796: may answer later (the daemon makes the copy off its event loop). */
+  lowNode?: () => string | undefined | Promise<string | undefined>;
   run: (cmd: string, argv: string[]) => Promise<Ran>;
   removeTree: (dir: string) => Promise<void>;
 }
@@ -185,7 +186,7 @@ export function workerCopier(d: WorkerCopyDeps): WorkerCopy {
     let argv: string[];
     if (o.hardLink && platform !== 'linux') throw new Error(`hard-linked copies are made on Linux only, not ${platform} (w9062)`);
     if (platform === 'win32') {
-      const node = d.lowNode?.();
+      const node = await d.lowNode?.();
       if (!node) throw new Error("no Low node copy to copy with; a worker's files are never copied with the daemon's rights");
       [cmd, argv] = [node, ['-e', LOW_COPY_SCRIPT, s, dst, o.links]];
     } else {

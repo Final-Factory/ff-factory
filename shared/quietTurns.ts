@@ -18,9 +18,6 @@ import { parseNotice } from './notices.ts';
 import { parseReaction } from './replies.ts';
 import type { TranscriptEvent } from './types.ts';
 
-/** The config key (per person: { <user id>: true }), set with set_app_config. */
-export const QUIET_CHAT_KEY = 'quietChat';
-
 /**
  * A reply with nothing for the person: empty, or only marks and punctuation ("-", "—", "…", "."), or one of the few words
  * an orchestrator answers a routine message with. Anything longer shows.

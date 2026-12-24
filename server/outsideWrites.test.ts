@@ -95,6 +95,7 @@ test('outside writes: a batch Unity run without -logFile gets one in the worker\
  * the write into it if it can (rootEnv, sharedCaches.ts), else add it to docs/worker-root.md 2.6 and raise the count here.
  */
 const KNOWN: Record<string, [number, string]> = {
+  'server/ghFanOut.ts': [2, 'w9813: reads HOME/USERPROFILE only to resolve a ~/ script path the fan-out guard reads; writes nothing'],
   'server/agyQuery.ts': [5, "w8912: an agy session's sign-in copy goes in the run's own TMPDIR/TEMP (inside the root for workers); the system temp only for a run with neither; removed on close. HOME/USERPROFILE: reads the Claude plugin marketplaces' .agents/plugins.json when CLAUDE_CONFIG_DIR is unset (marketplacePluginLists), writes nothing there"],
   'machine/benchQueue.ts': [1, 'exception: the bench helper\'s status file with no root given, warned in the log (w5834: <root>/tmp/bench-status otherwise)'],
   'machine/burstPref.ts': [1, 'exception: Unity\'s Burst EditorPref (registry, plist, ~/.local/share/unity3d)'],
@@ -170,4 +171,46 @@ test('outside writes: no new place in the daemon names the home folder, AppData 
   }
   const news = Object.entries(found).filter(([f, n]) => n > (KNOWN[f]?.[0] ?? 0));
   assert.deepEqual(news, [], 'new uses of the home folder, AppData or the system temp: does each write outside the root? (see KNOWN above)');
+});
+
+// w9769 (lothsahn: move FF Factory's remaining writes outside the install folder into it): Hugging Face's folder. Unset,
+// huggingface_hub writes $XDG_CACHE_HOME/huggingface, else ~/.cache/huggingface (7.1 GB on m5); the voice setup and its
+// workers name it inside the voice tools.
+test('w9769: the voice setup keeps uv, its Python and Hugging Face inside the voice tools folder', async () => {
+  const { hfHome, voiceSetupEnv } = await import('./voiceSetup.ts');
+  const tools = path.join(ROOT, 'daemon', 'tools', 'whisper');
+  const env = voiceSetupEnv({ toolsDir: tools }, { HOME: '/home/someone' });
+  for (const k of ['UV_CACHE_DIR', 'UV_PYTHON_INSTALL_DIR', 'HF_HOME'] as const) assert.ok(env[k]?.startsWith(tools + path.sep), `${k}=${env[k]} is outside ${tools}`);
+  assert.equal(env.HF_HOME, hfHome({ toolsDir: tools }));
+  const repo = path.resolve(import.meta.dirname, '..');
+  for (const f of ['server/voice.ts', 'machine/voice.ts']) {
+    const src = fs.readFileSync(path.join(repo, f), 'utf8');
+    const commands = src.match(/return \{ python: [^\n]*\};/g) ?? [];
+    assert.ok(commands.length > 0, `${f}: no PyWorker command found`);
+    for (const c of commands) assert.match(c, /hfHome: hfHome\(this\.v\)/, `${f}: a PyWorker command without its HF_HOME: ${c}`);
+  }
+});
+
+// w9769: ~/.codex (6.5 GB on m5) and ~/.cache/codex-runtimes are not FF Factory's: nothing here starts Codex or names its
+// folder (docs/worker-root.md 2.7). A daemon that starts Codex must give it a CODEX_HOME inside the root first.
+test('w9769: no FF Factory code starts Codex or names its home folder', () => {
+  const repo = path.resolve(import.meta.dirname, '..');
+  const CODEX = /CODEX_HOME|codex-runtimes|\.codex\/|\bspawn(?:Sync)?\(\s*['"`]codex['"`]|\bexecFile(?:Sync)?\(\s*['"`]codex['"`]/;
+  const hits: string[] = [];
+  for (const dir of ['machine', 'server', 'shared', 'scripts']) {
+    for (const f of fs.readdirSync(path.join(repo, dir), { recursive: true }) as string[]) {
+      if (!/\.(ts|sh|ps1|py)$/.test(f) || /\.test\.ts$/.test(f) || f.split(/[\\/]/).includes('node_modules')) continue;
+      if (CODEX.test(fs.readFileSync(path.join(repo, dir, f), 'utf8'))) hits.push(`${dir}/${f}`);
+    }
+  }
+  assert.deepEqual(hits, [], 'Codex started or its folder named: give it a CODEX_HOME inside the root, and update docs/worker-root.md 2.7');
+});
+
+// w9769: each place outside the root that FF Factory or its scripts write, or that w9767 measured and found not FF Factory's,
+// has its row in docs/worker-root.md 2.7, so a later audit starts from it.
+test('w9769: the outside-writes inventory names each audited place', () => {
+  const doc = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'docs', 'worker-root.md'), 'utf8');
+  const s27 = doc.slice(doc.indexOf('### 2.7'), doc.indexOf('### 2.8'));
+  for (const place of ['~/.cache/huggingface', '~/.codex', 'codex-runtimes', '~/.config/finalfactory/unity-slots.json', '~/.config/finalfactory/player-slots.json', '~/.config/ffdiscord', '~/ff-pipeline', '~/.claude/projects', '~/.claude.json', '~/.cache/uv', '~/.cache/gh'])
+    assert.ok(s27.includes(place), `docs/worker-root.md 2.7 has no row naming ${place}`);
 });

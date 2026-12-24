@@ -184,6 +184,15 @@ test('trustProxy false is refused while machineLinkTailnet is enforce, and enfor
     assert.throws(() => setAppConfig(file, cfg, 'machineLinkTailnet', 'enforce'), /would refuse every daemon/);
     assert.throws(() => setAppConfig(file, cfg, 'machineLinkTailnet', null), /would refuse every daemon/, 'a reset to the default is enforce');
     assert.equal(cfg.machineLinkTailnet, 'warn');
+
+    // In cell mode (docs/multi-project.md §4.6), trustProxy is intentionally false and daemons connect through the hub.
+    const cellCfg = { cellMode: { project: 'wingman', hubPeer: '100.64.0.1', secretFile: '/tmp/secret' } } as Config;
+    setAppConfig(file, cellCfg, 'trustProxy', false);
+    assert.equal(cellCfg.trustProxy, false);
+    setAppConfig(file, cellCfg, 'machineLinkTailnet', 'enforce');
+    assert.equal(cellCfg.machineLinkTailnet, 'enforce');
+    setAppConfig(file, cellCfg, 'machineLinkTailnet', null);
+    assert.equal(cellCfg.machineLinkTailnet, undefined);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -191,6 +191,9 @@ function Invoke-Native([string]$Exe, [string[]]$Argv) {
  */
 export const KEEPER_RX = String.raw`^("[^"]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe"|[^" ]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe) -e "/\*${KEEPER_MARK}\*/`;
 
+/** The command line of a bench ticket helper the daemon holds for a worker (w10523), as Get-FFKillSet matches it. */
+export const HOLD_HELPER_RX = String.raw`bench_queue\.py"? .*\bhold\b.*[\\/]bench-holds[\\/]h[0-9a-f]{16}("|\s|$)`;
+
 export const KILL_SET = `
 function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = '', $KeeperRuns = $null, [string]$KeeperRule = 'warn', $KeeperDirs = $null) {
   $script:FFKeeperUnlisted = @()
@@ -203,6 +206,10 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = 
     $c = [string]$p.CommandLine
     foreach ($m in $marks) { if ($c.IndexOf($m, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $queue.Enqueue([int]$p.ProcessId) } }
     if (-not $Agents) { foreach ($h in $hosts) { if ($c.IndexOf($h, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $null = $keep.Add([int]$p.ProcessId) } } }
+    # w10523: the helper that holds a worker's bench ticket (machine/benchProxy.ts take: \`bench_queue.py ... hold ... --status
+    # <appDir>\\bench-holds\\h<16 hex>\`) follows the worker's job, which this stop leaves running. Ended with the daemon that
+    # started it, it left six running jobs without their tickets (LothDesktop, 2026-12-23 12:33Z). It ends with its job.
+    if (-not $Agents -and $c -match '${HOLD_HELPER_RX}') { $null = $keep.Add([int]$p.ProcessId) }
     if ($KeeperRx -and [string]$p.Name -cmatch '^node(-[0-9]+-[0-9]+(-[0-9]+)?)?\\.exe$' -and $c -cmatch $KeeperRx) {
       # Only this install's keeper is ours: its command line names one of $KeeperDirs (machine/longRuns.ts keeperScript,
       # /*${KEEPER_RUNS_TAG}<folder>*/ after the mark; review w7775 finding 1).
@@ -380,7 +387,7 @@ function Invoke-FFQuietRelease {
     $flags = $(if ($a.Success) { $a.Groups[1].Value } else { '' })
     $logs = Join-Path $d 'logs'
     try {
-      $p = Start-Process -FilePath $node -ArgumentList ($flags + ' "' + $cli + '" "' + ($root -replace '(\\\\+)$', '$1$1') + '" --daemon-stopped') -WorkingDirectory (Join-Path $d 'app') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'quiet-release.log') -RedirectStandardError (Join-Path $logs 'quiet-release.err.log')
+      $p = Start-Process -FilePath $node -ArgumentList ($flags + ' "' + $cli + '" "' + ($root -replace '(\\\\+)$', '$1$1') + '" --daemon-stopped') -WorkingDirectory (Join-Path $d 'app') -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logs 'quiet-release.log') -RedirectStandardError (Join-Path $logs 'quiet-release.err.log')
       # the handle read now, or ExitCode is empty once it ended (Start-Process -PassThru; measured on BEAST)
       $null = $p.Handle
       if (-not $p.WaitForExit(${QUIET_RELEASE_WAIT_MS})) { try { $p.Kill() } catch { }; Write-Host "bench quiet (w8143): the resume of what a turn paused took over ${QUIET_RELEASE_WAIT_MS / 1000} s and was ended; see logs\\quiet-release.log" }
@@ -1213,7 +1220,7 @@ while ($true) {
   $asked = $false
   Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
   try {
-    $proc = Start-Process -FilePath $node -ArgumentList $argv -WorkingDirectory $app -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs $out) -RedirectStandardError (Join-Path $logs $err)
+    $proc = Start-Process -FilePath $node -ArgumentList $argv -WorkingDirectory $app -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logs $out) -RedirectStandardError (Join-Path $logs $err)
     $null = $proc.Handle
     Say "started the daemon, pid $($proc.Id)"
     Beat $proc.Id

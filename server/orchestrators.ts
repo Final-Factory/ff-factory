@@ -11,9 +11,9 @@ import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
 import { LOOP_GUARD_RANGE, type Config } from './config.ts';
 import type { Store } from './store.ts';
-import { blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
+import { gateOwnerOf, blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
-import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
+import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, LOST_CONVERSATION, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
 import { isPortalWork, portalWorkProblem } from '../shared/portalWork.ts';
 import { classifyOrchestratorNotice } from '../shared/displayOnly.ts';
@@ -59,9 +59,9 @@ import {
 } from './work.ts';
 import { autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, crashPeersBlock, identityKeys, ownApprovalCount, parseMarkers, quoteUntrusted, sourceTag, titleOnly } from './intakeRules.ts';
 import { readDiscordConfig } from './discordConfig.ts';
-import { LIMIT_END, doneIdsIn, isRescueSession, plainHandOverTo, unmarkRescue, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
+import { LIMIT_END, doneIdsIn, isRescueSession, malformedDoneLine, plainHandOverTo, unmarkRescue, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
-import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpCardOf, handUpPerson, handUpsPending, holdsOf, orchestratorAskIn, standingTargetOf, personWaitIn, questionShareKey, reportWaitKey, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
+import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpCardOf, handUpPerson, handUpsPending, handUpWaitIn, holdsOf, lastOpenLine, orchestratorAskIn, standingTargetOf, personWaitIn, personWaitOn, questionShareKey, reportAt, reportWaitKey, requestWaitOf, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
 import { capacityBlockProblem, capacityWaitIn, noteAsksGame, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
 import { mentionsSteam, saysNoSteam, STEAM_NONE, STEAM_READ } from '../shared/steam.ts';
 import { mentionsMenus, MENUS_NONE, MENUS_READ, needsWindow, saysNone } from '../shared/desktop.ts';
@@ -70,24 +70,37 @@ import { machinePinOf } from './machinePin.ts';
 import { needsAwayText } from '../shared/availability.ts';
 import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKindOf, unusableText, type RoomNow, type TimedFacts, type TimedKind } from './placement.ts';
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
-import { TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
+import { ffuTimedLeg, PINNED_STUCK_MS, TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
-import { barredWorkOf, minPriorityText } from '../shared/capacity.ts';
+import { barredWorkOf, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
 import { workBarText, workBarsOf } from '../shared/workSettings.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
-import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, numOfRef, ownHoldNote, repoOfRef, holderOf, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
+import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, holdWaitsFor, numOfRef, ownHoldNote, repoOfRef, holderOf, trunkOf, waitsForTrunk, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
+import { repoCi, type RepoCi } from './repoCi.ts';
+import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS, testNameNeedles } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
-import { ASK_TOOL, askExcerpt, answerOf, checkAsk, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
-import { aboutProblem, answersProblem, cardClarityProblem } from '../shared/cardContext.ts';
+import { ASK_TOOL, askExcerpt, answerOf, checkAsk, chosenIn, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
+import {
+  extractAskRequestId,
+  findCrossChatDuplicate,
+  formatCrossChatRefusal,
+  formatOtherChatsLookup,
+  RECENT_ASK_WINDOW_MS,
+  RECENT_ASKS_KEPT,
+  type CrossChatSnapshot,
+  type CrossChatTimer,
+} from '../shared/crossChatAsk.ts';
+import { aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
+import type { CardCritic } from './cardCritic.ts';
 import { answerExcerpt, answeredText, ANSWERS_MAX, excerptOf, isEmoji, PERSON_MESSAGE_CHARS, reactionRemovedText, reactionsByMessage, reactionText, REPLY_MARK, replyText, sentText, splitReply, splitSent, type Answered, type Quoted } from '../shared/replies.ts';
 import { grantCovers, grantKey, grantWords, GRANT_MS, isNo, isYes, PROPOSAL_MAX_AGE_MS, proposalText, type GateNeed, type ReactionGrant } from '../shared/reactionGrant.ts';
 import { NOTICE_TAG, parseNotice } from '../shared/notices.ts';
 import { MD_IMAGE } from '../shared/imagePaths.ts';
 import { PermissionAnswers } from './forMePoll.ts';
-import { reviewRootOf } from './reviewMedia.ts';
+import { outsideReview, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { declineHold, declineLine, declineMatches, declineNotes, type Decline } from './declines.ts';
@@ -97,20 +110,20 @@ import { holdsItsPlace, stoppedOffline } from '../shared/agentState.ts';
 import { displayName } from '../shared/labels.ts';
 import { permissionAccess, permissionWhat, type PermissionAccess } from '../shared/permissionAccess.ts';
 import { OPS_ID, OPS_PEOPLE } from './opsWorker.ts';
-import { inheritedPayer, isSamePerson, personForWork, sessionPerson, tokenPersonForWork } from './vault.ts';
+import { githubPersonForWork, inheritedPayer, isSamePerson, personForWork, sessionGithubPerson, sessionPerson, tokenPersonForWork, unattributedKind, vaultContext, workRepoSlug } from './vault.ts';
 import { MERGE_ON_GREEN_MARK } from './mergeOnGreen.ts';
 import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOwner.ts';
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
-import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, WorkFfbox, WorkFfboxDev, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
 import { auditExclusions, exclusionMode, exclusionReason, markText, needsUnreasoned, warnLine, type ExclusionFacts, type ExclusionVerdict } from './exclusionAudit.ts';
 import { waitingItems } from '../shared/waiting.ts';
 import type { WorkLive } from '../shared/workState.ts';
-import { DISK_CLEANUP_FLOOR_GB, REPORT_KINDS, WORK_PRIORITIES, asWorkPriority, atLeast, questionFor, type ReportKind, type ReportSummary } from '../shared/types.ts';
+import { DISK_CLEANUP_FLOOR_GB, REPORT_KINDS, WORK_PRIORITIES, asWorkPriority, atLeast, priorityIndex, questionFor, type ReportKind, type ReportSummary } from '../shared/types.ts';
 import { FOR_YOU_CHARS, FOR_YOU_KEPT, forYouId, splitForYou } from '../shared/forYou.ts';
 
 /** w5976: what a room move changes on a request, taken before it (moveBeforeOf), so Orchestrators.moveUndone can put it back. */
@@ -152,6 +165,8 @@ export function moveBeforeOf(w: WorkItem, sessionId: string): MoveBefore {
 
 /** w2045: the most of a worker's after-merge report a merge-on-green gate keeps (a DONE report is rarely longer). */
 const MERGE_ON_GREEN_REPORT_CHARS = 12_000;
+/** A request's title as stored (fileNow), and as a repeat is compared with it (w9430). */
+const TITLE_CHARS = 120;
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
@@ -197,10 +212,10 @@ export const HAND_UP_TAG = '[follow-ups to file]';
 export const HAND_UP_ASK_RE = /follow[- ]?ups?|handed[- ]up|hand[- ]ups?|\bfile (?:them|these|those|it|the)\b|\bstages?\b/i;
 
 /** w2969: the `[follow-ups to file]` message: the briefs (or the report that names them) and how to file or drop them. */
-export function handUpText(w: Pick<WorkItem, 'id' | 'title' | 'notes'>, worker: string, person: string, h: { count: number; items: readonly { title: string; brief: string }[]; line?: string }, report: string): string {
+export function handUpText(w: Pick<WorkItem, 'id' | 'title' | 'notes'>, worker: string, person: string, h: { count: number; items: readonly HandUpItem[]; line?: string }, report: string): string {
   const note = w.notes?.at(-1);
   const body = h.items.length
-    ? h.items.map((i, n) => `${n + 1}. ${i.title}\n${clip(i.brief, 1500)}`).join('\n\n')
+    ? h.items.map((i, n) => `${n + 1}. ${i.title}${i.repo ? ` [repo ${i.repo}]` : ''}${i.attachments?.length ? ` [files ${i.attachments.join(', ')}]` : ''}\n${clip(i.brief, 1500)}`).join('\n\n')
     : `Its line: ${clip(h.line ?? '', 600)}${report ? `\n\nIts report:\n${clip(report, 3000)}` : ''}`;
   return (
     `${HAND_UP_TAG} ${w.id} "${clip(w.title, 120)}"\n` +
@@ -265,6 +280,19 @@ interface FilingWindow {
   bug?: string;
 }
 
+/** w9350: what a filing counts toward: the filings limit (request_work, update_work) or the handed-up follow-ups' ceiling. */
+type FilingKind = 'filings' | 'followUps';
+/**
+ * w9350: update_work fields that file no work: a note (an answer among them) or a priority, and what only qualifies them.
+ * Any other field (a close, a reopen, a hand-off, a hold, a report, a grant) makes the update a filing as before.
+ */
+const NOTE_ONLY_FIELDS: ReadonlySet<string> = new Set(['id', 'note', 'priority', 'answers_question', 'already_asked', 'words']);
+/** w9350: whether an update_work is only a note and/or a priority (NOTE_ONLY_FIELDS), so it uses up no filing. */
+export function notesOnly(input: object): boolean {
+  const set = Object.entries(input).filter(([, v]) => v !== undefined && v !== false && v !== null && v !== '');
+  return set.some(([k]) => k === 'note' || k === 'priority') && set.every(([k]) => NOTE_ONLY_FIELDS.has(k));
+}
+
 /** A call a gate refused, held for the person's next message (w830). */
 interface HeldCall {
   at: string;
@@ -285,6 +313,8 @@ const DONE_TEXT_CHARS = 4000;
 /** A worker is asked how a request stands at most this often (askStatus, w631). */
 const STATUS_ASK_EVERY_MS = 6 * 3_600_000;
 /** A still-open line saying the request was never begun (w3281: "w3236: still open: not started"). */
+/** w9350: the key suffix of a chat's tally of handed-up follow-ups filed (tally kind 'followUps'). */
+const FOLLOW_UP_TALLY = ':follow-ups';
 const NOT_STARTED = /\b(?:not(?: yet)? (?:started|begun)|(?:has|have)(?:n't| not)(?: yet)? (?:started|begun)|untouched)\b/i;
 
 /**
@@ -303,6 +333,16 @@ export const FILINGS_PER_MESSAGE = 20;
  * not have to do it."): every person's orchestrator, every kind of turn. Its own filing counts against no limit.
  */
 export const INVESTIGATE_AT = 100;
+/**
+ * w9350: handed-up follow-ups a personal orchestrator may file (file_follow_ups, or the hand-up card's File) between two
+ * messages of its person, on a budget of their own: they never use up the filings limit, and the filings limit never holds
+ * them. On 2026-12-16 nine FFU parity passes (w9307, w9309-w9316) handed up about 140 bugs to lothsahn, whose standing rule
+ * is to file them at once; the filings limit of 20 filed 20 and held the rest until lothsahn wrote ("Why are you waiting
+ * for my message to file the bugs?"). Each one is a brief a worker wrote that is not filed yet (a repeat returns the open
+ * request), so a loop of the orchestrator alone cannot make more of them; this ceiling still stops a runaway of workers
+ * handing up, and reaching it files the investigation bug (as INVESTIGATE_AT does for the rest).
+ */
+export const FOLLOW_UP_FILINGS_PER_MESSAGE = 200;
 /** The repository the investigation bug is filed for: FF Factory's own. */
 export const INVESTIGATE_REPO = 'Final-Factory/ff-factory';
 /**
@@ -367,6 +407,47 @@ export const personMessageId = (m: { id?: string; at: string }) => m.id ?? m.at;
 const GATHER_MS = 1500;
 /** Intake requests reach the dispatcher gathered this long, so a poll's reports arrive as one turn it can batch. */
 const INTAKE_GATHER_MS = 60_000;
+/**
+ * w10772: the capacity pass over every Queued request gives the event loop back this often, and leaves it free this long after
+ * each start. One pass over 160 requests blocked the portal 6.1 s on 2026-12-23. A request is assessed whole, so a stretch can
+ * pass sliceMs by one request's time.
+ */
+export const CAPACITY_PASS = { sliceMs: 50, startGapMs: 250, retryMs: 1000 };
+
+/**
+ * w10772: `each` over `items` in order, in synchronous stretches of CAPACITY_PASS.sliceMs with the event loop free between
+ * them. `once` wraps each stretch (a memo that must not outlive it). An item that has work to await answers it as a function:
+ * the stretch ends there, and the function runs outside `once` before the next item. `resumed` runs before each later stretch.
+ * One stretch that covers every item, with nothing to await, is done when this returns: it answers undefined, not a promise.
+ */
+export function inSlices<T>(
+  items: readonly T[],
+  o: { each: (item: T) => void | (() => Promise<void>); once?: <R>(fn: () => R) => R; resumed?: () => void },
+): Promise<void> | undefined {
+  const once = o.once ?? (<R>(fn: () => R) => fn());
+  let i = 0;
+  const slice = () =>
+    once(() => {
+      const until = performance.now() + CAPACITY_PASS.sliceMs;
+      while (i < items.length) {
+        const act = o.each(items[i++]!);
+        if (act) return act;
+        if (performance.now() >= until) break;
+      }
+      return undefined;
+    });
+  const first = slice();
+  if (!first && i >= items.length) return undefined;
+  return (async () => {
+    if (first) await first();
+    while (i < items.length) {
+      await new Promise<void>((r) => setImmediate(r));
+      o.resumed?.();
+      const act = slice();
+      if (act) await act();
+    }
+  })();
+}
 /** "Capacity may have freed" wakes of the dispatcher: after a quiet spell, at least this far apart, at most this many an hour. */
 const CAPACITY = { quietMs: 30_000, gapMs: 2 * 60_000, perHour: 20, maxQuietMs: 2 * 60_000 };
 /**
@@ -438,6 +519,10 @@ export interface OrchestratorsDeps {
    * Capacity block and the page read (server/placement.ts roomNow). Without it, `room` is the game room and nothing is held.
    */
   roomFacts?: () => RoomNow;
+  /** w10337: a computer with room could not take request `workId`, for `why`: one short of disk is asked for a clean-up (server/diskRefusals.ts). */
+  diskRefused?: (workId: string, machineId: string, why: string) => void;
+  /** w10341: the stored files of attachment ids; throws, naming the id, for one the store lacks. */
+  attachments?: (ids: string[]) => AttachmentRef[];
   /** w6003: which computers fit a pre-w5297 pair run by their agents' measured integrity (server/placement.ts legacyFit). */
   legacyFit?: (w: { pair: Pick<WorkPair, 'legacyData' | 'legs'> }) => { fits: string[]; short: boolean; line: string };
   /** The computers that take no timed runs, and those that take timed work of kind `t`, best first (w1872, placement.ts timedFacts). */
@@ -448,7 +533,7 @@ export interface OrchestratorsDeps {
    */
   timedSmall?: () => { states: SmallState[]; waitWhy: string };
   /** A Queued timed leg's next step, and whether its needs reach the big computers (w2055, Agents.timedLegStepFor). */
-  timedLegStep?: (w: WorkItem) => { step: LegStep; big: boolean } | undefined;
+  timedLegStep?: (w: WorkItem) => { step: LegStep; big: boolean; pinned?: boolean } | undefined;
   /**
    * w2417: the files request `w`'s workers published (publish_attachment), as one "Published files" block, or '' (Agents
    * publishedFilesOf). Every relay of a request's report to a worker waiting on it carries it outside the report's cut.
@@ -508,6 +593,10 @@ export interface OrchestratorsDeps {
   /** w9223: deterministic auto-dispatch tracker (shadow comparison & live counters) and planner/executor. */
   autoDispatch?: AutoDispatchTracker;
   autoAssessAndRun?: (w: WorkItem, trigger: AutoDispatchTrigger) => Promise<'handled' | 'wake_model'>;
+  /** w10772: its synchronous half: the outcome, or the start or queueing it planned, to call outside autoAssessOnce (Agents.assessAutoDispatch). */
+  autoAssess?: (w: WorkItem, trigger: AutoDispatchTrigger) => 'handled' | 'wake_model' | (() => Promise<'handled' | 'wake_model'>);
+  /** w10772: runs `fn` with placement worked out once for every request it assesses (Agents.assessOnce). */
+  autoAssessOnce?: <T>(fn: () => T) => T;
   /** A worker's pending wake_me check-in, if any (w829: kept before a block cancels it). */
   pendingWake?: (sessionId: string) => { at: string; note: string } | undefined;
   /**
@@ -528,6 +617,10 @@ export interface OrchestratorsDeps {
   poolOf?: (person: string) => string;
   /** w8685: keep a worker's parked messages parked after its usage gate is released quietly (SessionManager.keepParked). */
   keepParked?: (sessionId: string) => number;
+  /** w9232: timers of an orchestrator session, for cross-chat duplicate checks and other_chat_asks. */
+  timersOf?: (sessionId: string) => CrossChatTimer[];
+  /** w9232: display name of this portal's built-in project (default "Final Factory"), for labelling chats in cross-chat notices. */
+  projectName?: string;
   now?: () => Date;
   /** How long intake notices gather before they reach the dispatcher (tests shorten it). */
   intakeGatherMs?: number;
@@ -885,6 +978,8 @@ export class Orchestrators {
   readonly permissionAnswers = new PermissionAnswers();
   /** Per personal orchestrator: its filings since its person last wrote. */
   private readonly filed = new Map<string, number>();
+  /** w9350: per personal orchestrator, its handed-up follow-ups filed since its person last wrote (FOLLOW_UP_FILINGS_PER_MESSAGE). */
+  private readonly followUpsFiled = new Map<string, number>();
   /** w1867: the last message each orchestrator got from its timers, so a turn it opened is known, and which timers sent it. */
   private readonly timerSends = new Map<string, { uuid: string; timers: { id: string; title: string }[] }>();
   /** w1867: per personal orchestrator, its filings since its person last wrote (all of them, counted or not), turn by turn. */
@@ -1128,6 +1223,21 @@ export class Orchestrators {
     return this.personalFor(r, w?.ledger === 'portal');
   }
 
+  /**
+   * w10800: resolve the orchestrator session for a hub callback (ops_worker, cell machine_update).
+   * Delivers directly to `callerSessionId` when it names an existing personal orchestrator of `person`,
+   * otherwise falls back to `personalFor(person, fallbackPortal)`.
+   */
+  callbackTargetFor(person: Requester, callerSessionId: string | undefined, fallbackPortal: boolean): SessionHandle {
+    if (callerSessionId) {
+      const h = this.sessions.sessions.get(callerSessionId);
+      if (h && this.isPersonal(h.info) && h.info.requestedBy && same(h.info.requestedBy.userId, person.userId)) {
+        return h;
+      }
+    }
+    return this.personalFor(person, fallbackPortal);
+  }
+
   /** w8945: a person's orchestrators that exist (their project's and their portal one), for closing their cards. */
   chatsOf(userId: string): SessionHandle[] {
     return [this.personalOf(userId), this.personalOf(userId, true)].filter((h): h is SessionHandle => !!h);
@@ -1138,9 +1248,14 @@ export class Orchestrators {
     const old = this.personalOf(r.userId, portal);
     if (old) this.sessions.remove(old.info.id);
     this.filed.delete(old?.info.id ?? '');
+    this.followUpsFiled.delete(old?.info.id ?? '');
     this.tallies.delete(old?.info.id ?? '');
+    this.tallies.delete(`${old?.info.id ?? ''}${FOLLOW_UP_TALLY}`);
     return this.personalFor(r, portal);
   }
+
+  /** w10694: called when a person writes directly in a personal orchestrator chat (resets message_master harness loop counter). */
+  onPersonWrote?: (sessionId: string) => void;
 
   /**
    * A person wrote to this chat themselves: its budgets start again (loops need a person's message to go on), they may
@@ -1149,11 +1264,14 @@ export class Orchestrators {
    */
   personWrote(sessionId: string) {
     this.filed.delete(sessionId);
+    this.followUpsFiled.delete(sessionId);
     this.tallies.delete(sessionId);
+    this.tallies.delete(`${sessionId}${FOLLOW_UP_TALLY}`);
     for (const k of [...this.followUps.keys()]) if (k.startsWith(`${sessionId}:`)) this.followUps.delete(k);
     const owner = this.ownerOf(this.sessions.sessions.get(sessionId)?.info ?? { kind: 'worker' });
     const me = owner?.userId.toLowerCase();
     if (me) for (const m of [this.messaged, this.ownerLoop]) for (const k of [...m.keys()]) if (k.startsWith(`${me}:`) || k.endsWith(`:${me}`)) m.delete(k);
+    this.onPersonWrote?.(sessionId);
   }
 
   /**
@@ -1174,6 +1292,9 @@ export class Orchestrators {
     h.info.personMessages = keep.length ? keep : undefined;
     h.info.forYou = keepMine.length ? keepMine : undefined;
     this.store.putSession(h.info);
+    // w9430: who cleared what, so an orchestrator's close_question on a [for you] message gone from the list can be traced.
+    const mineGone = mine.length - keepMine.length;
+    console.log(`bubble (w1546): ${sessionId} cleared ${gone - mineGone} person message(s) and ${mineGone} [for you] message(s)${mineGone ? ` (${mine.filter((m) => !keepMine.includes(m)).map((m) => m.seq).join(', ')})` : ''}`);
     return gone;
   }
 
@@ -1473,6 +1594,17 @@ export class Orchestrators {
    */
   private placeNeedsYou(w: WorkItem, wait: NeedsYouWait, opts: { also?: readonly WorkItem[]; digest?: boolean; at?: string; told?: string }): { r: WorkNeedsYou; to: Requester[] } | undefined {
     if (!isOpen(w) || alreadySent(w, wait.key)) return undefined;
+    // w9238 (w9675): never let a bare report status line overwrite an unanswered declared card with structured options
+    // from the same worker (e.g. when a system notice cleared waitingOn and the worker restated its status line).
+    if (
+      wait.kind === 'report' &&
+      w.needsYou &&
+      !w.needsYou.answered &&
+      w.needsYou.worker === wait.worker &&
+      (w.needsYou.asks?.length || (w.needsYou.kind === 'declared' && pointerQuestionProblem(wait.question)))
+    ) {
+      return undefined;
+    }
     const to = whoOf(wait.names, this.d.identity.list(), wait.kind === 'question' ? questionFor(w) : w.requesters);
     const at = opts.at ?? this.now().toISOString();
     const carriers = this.carriers(w, wait);
@@ -1928,9 +2060,17 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /** w2969: the worker tool hand_up_requests: follow-up requests a worker wrote that only an orchestrator can file. */
-  handUp(sessionId: string, a: { items: { title: string; brief: string }[]; request?: string }): string {
+  handUp(sessionId: string, a: { items: HandUpItem[]; request?: string }): string {
     const w = this.workerRequest(sessionId, a.request, 'hand_up_requests');
-    const items = a.items.map((i) => ({ title: clip(i.title.trim(), 160), brief: clip(i.brief.trim(), 4000) })).filter((i) => i.title && i.brief).slice(0, 10);
+    const items: HandUpItem[] = a.items
+      .map((i) => {
+        const repo = clip(i.repo?.trim() ?? '', 120);
+        // w10341: an id the store lacks is refused here, where the worker can still correct it, not when it is filed.
+        const files = i.attachments?.length ? (this.d.attachments?.(i.attachments) ?? []).map((f) => f.id) : [];
+        return { title: clip(i.title.trim(), 160), brief: clip(i.brief.trim(), 4000), ...(repo ? { repo } : {}), ...(files.length ? { attachments: files } : {}) };
+      })
+      .filter((i) => i.title && i.brief)
+      .slice(0, 10);
     if (!items.length) throw new Error('hand_up_requests needs at least one item with a title and a brief');
     const to = this.handUpTo(w, sessionId, { count: items.length, items }, '');
     return (
@@ -1941,7 +2081,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /** Records a hand-up on `w` and tells its requester's orchestrator; returns that person's name, or '' when nobody was told. */
-  private handUpTo(w: WorkItem, worker: string, h: { count: number; items: { title: string; brief: string }[]; line?: string }, report: string): string {
+  private handUpTo(w: WorkItem, worker: string, h: { count: number; items: HandUpItem[]; line?: string }, report: string): string {
     const known = this.d.identity.list();
     const to = [w.requestedBy, ...w.requesters].filter((r, i, all) => known.some((u) => u.userId.toLowerCase() === r.userId.toLowerCase()) && all.findIndex((x) => x.userId === r.userId) === i).slice(0, 1);
     const was = w.handedUp && handUpsPending(w) ? w.handedUp : undefined;
@@ -1952,6 +2092,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       items: [...(was?.items ?? []), ...h.items],
       ...(h.line ? { line: h.line } : was?.line ? { line: was.line } : {}),
       to: to.map((r) => r.userId), filed: was?.filed ?? [],
+      ...(was?.filedItems?.length ? { filedItems: was.filedItems } : {}),
     };
     const what = h.items.length ? `${h.items.length} brief${h.items.length === 1 ? '' : 's'} with hand_up_requests` : `"${clip(h.line ?? '', 160)}"`;
     this.stamp(w, to.length ? `${HAND_UP_TAG} sent to ${to[0].displayName}'s orchestrator: worker ${worker} handed up ${what}; its DONE waits until they are filed or dropped (w2969)` : `worker ${worker} handed up ${what}, and its requester has no orchestrator to tell (w2969)`);
@@ -2031,9 +2172,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         brief: `Worker ${h.worker} on ${w.id} "${clip(w.title, 100)}" wrote ${h.count} follow-up request${h.count === 1 ? '' : 's'} it could not file, in its report: "${clip(h.line ?? '', 600)}". Read ${w.id}'s findings (read_work) for the briefs, and do each.`,
         related_ids: [w.id],
         follow_up_of: w.id,
+        ...(w.repo ? { repo: w.repo } : {}),
       };
       try {
-        text = this.file(chat, input);
+        text = this.file(chat, input, { followUp: true });
       } catch (e) {
         text = `refused: ${e instanceof Error ? e.message : String(e)}`;
       }
@@ -2059,8 +2201,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     h.dropped = { at: this.now().toISOString(), by: by.displayName, ...(note?.trim() ? { note: clip(note.trim(), 300) } : {}) };
     // w7316: kept as declines; the card's Drop is the person's own click.
     const filedTitles = new Set(h.filed.map((f) => this.store.work.get(f)?.title.trim().toLowerCase()).filter(Boolean));
+    const droppedTitles: string[] = [];
     for (const [i, it] of h.items.entries()) {
       if (filedTitles.has(it.title.trim().toLowerCase()) || h.droppedItems?.some((d) => d.n === i + 1)) continue;
+      droppedTitles.push(it.title);
       this.recordDecline({ what: it.title, from: w.id, words: h.dropped.note ?? `dropped on the follow-ups card by ${by.displayName}`, by: by.displayName, userId: by.userId, at: h.dropped.at, via: 'card' });
     }
     this.stamp(w, `${by.displayName} dropped its ${left} unfiled handed-up follow-up${left === 1 ? '' : 's'}${h.dropped.note ? `: "${h.dropped.note}"` : ''} (w5577)`);
@@ -2068,6 +2212,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     console.log(`ledger: ${HAND_UP_TAG} ${w.id}: ${by.userId} dropped ${left} (w5577)`);
     this.handUpSettled(w);
     this.recheckDone(w.id, `${by.displayName} dropped its handed-up follow-ups (w5577)`);
+    this.tellFollowUpDropped(w, droppedTitles, by.displayName, h.dropped.note);
+    this.resumeDroppedHandUpWait(w.id, by.displayName, h.dropped.note);
     return this.store.work.get(w.id) ?? w;
   }
 
@@ -2078,6 +2224,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * the tool calls were 2.9 s of it. Each item still goes through file(), so every request_work guard holds: the chat's filing
    * budget, the person's limits, a repeat of an open request, a gated call held for the person's next message.
    */
+  /** w9430: the request fileNow last filed or found filed already (read right after a file() call by fileFollowUps). */
+  private lastFiled?: string;
+
   fileFollowUps(chat: SessionHandle, input: { request?: unknown; items?: unknown; priority?: unknown; drop?: unknown; reason?: unknown }): string {
     const owner = this.ownerOf(chat.info);
     if (!owner) throw new Error('only a person’s own orchestrator files work requests');
@@ -2099,8 +2248,31 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         out.push(`${n}. "${clip(i.title, 80)}": dropped already, not filed (w6581)`);
         continue;
       }
+      const had = h.filedItems?.find((f) => f.n === n);
+      if (had) {
+        const x = this.store.work.get(had.id);
+        out.push(`${n}. "${clip(i.title, 80)}": Already filed as ${had.id}${x ? ` (${x.status})` : ''} by an earlier file_follow_ups; not filed again (w9430).`);
+        continue;
+      }
       try {
-        out.push(`${n}. "${clip(i.title, 80)}": ${this.file(chat, { title: i.title, brief: i.brief, related_ids: [w.id], follow_up_of: w.id, ...(priority ? { priority } : {}) })}`);
+        this.lastFiled = undefined;
+        // w10341: its repo, else its parent's: an FFU follow-up with neither was guessed to need a game sandbox (w10339).
+        const repo = i.repo ?? w.repo;
+        const files = this.handUpFiles(i);
+        const said = this.file(
+          chat,
+          { title: i.title, brief: i.brief, related_ids: [w.id], follow_up_of: w.id, ...(repo ? { repo } : {}), ...(files.refs.length ? { attachments: files.refs } : {}), ...(priority ? { priority } : {}) },
+          { followUp: true },
+        );
+        out.push(`${n}. "${clip(i.title, 80)}": ${said}${files.gone.length ? ` Without ${files.gone.join(', ')}: no longer stored (w10341).` : ''}`);
+        // w9430: the request it became (new, or the open one it repeats), so a later call skips it whatever its title.
+        const made = this.lastFiled as string | undefined;
+        const now: WorkHandedUp = this.store.work.get(w.id)?.handedUp ?? h;
+        if (made && this.store.work.has(made) && !now.filedItems?.some((f) => f.n === n)) {
+          now.filedItems = [...(now.filedItems ?? []), { n, id: made }];
+          if (now !== h) h.filedItems = now.filedItems;
+          this.store.putWork(this.store.work.get(w.id) ?? w);
+        }
       } catch (e) {
         // a guard refused it (the filing budget, a limit, a gate): the rest would be refused the same way, so stop and say so
         out.push(`${n}. "${clip(i.title, 80)}": refused: ${e instanceof Error ? e.message : String(e)}`);
@@ -2108,6 +2280,20 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       }
     }
     return `${w.id}'s follow-ups, as its worker wrote them (w5222):\n${out.join('\n')}`;
+  }
+
+  /** w10341: a handed-up item's files, looked up when it is filed; one retention deleted since is left out and named, never a reason to refuse the item. */
+  private handUpFiles(i: HandUpItem): { refs: AttachmentRef[]; gone: string[] } {
+    const refs: AttachmentRef[] = [];
+    const gone: string[] = [];
+    for (const id of i.attachments ?? []) {
+      try {
+        refs.push(...(this.d.attachments?.([id]) ?? []));
+      } catch {
+        gone.push(id);
+      }
+    }
+    return { refs, gone };
   }
 
   /** w7316: keep a decline (server/declines.ts) and log it on its source request when that is still in the ledger. */
@@ -2170,7 +2356,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const take = named.filter((n) => !settled(n));
     if (named.length && !take.length) throw new Error(`${w.id}'s item${skip.length === 1 ? '' : 's'} ${skip.join(', ')} ${skip.length === 1 ? 'is' : 'are'} filed or dropped already`);
     // w7316: each item dropped is kept as a decline, so a filing of the same idea later is held with these words.
-    for (const n of named.length ? take : open) this.recordDecline({ what: h.items[n - 1].title, from: w.id, words: why, by: owner.displayName, userId: owner.userId, at, via: 'drop' });
+    const droppedNums = named.length ? take : open;
+    const droppedTitles = droppedNums.map((n) => h.items[n - 1].title);
+    for (const n of droppedNums) this.recordDecline({ what: h.items[n - 1].title, from: w.id, words: why, by: owner.displayName, userId: owner.userId, at, via: 'drop' });
     if (!named.length || take.length >= left || (open.length > 0 && open.every((n) => take.includes(n)))) {
       h.dropped = { at, by, note: why };
       this.stamp(w, `${by} dropped its ${left} unfiled handed-up follow-up${left === 1 ? '' : 's'}: "${why}" (w6581)`);
@@ -2183,6 +2371,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     console.log(`ledger: ${HAND_UP_TAG} ${w.id}: ${owner.userId}'s orchestrator dropped ${left - now}; ${now} left (w6581)`);
     if (!now) this.handUpSettled(w);
     if (!now) this.recheckDone(w.id, `${by} dropped its handed-up follow-ups (w6581)`);
+    this.tellFollowUpDropped(w, droppedTitles, by, why);
+    if (!now) this.resumeDroppedHandUpWait(w.id, by, why);
     return `${w.id}: dropped ${left - now} handed-up follow-up${left - now === 1 ? '' : 's'} ("${why}")${skip.length ? `; ${skip.join(', ')} filed or dropped already` : ''}; ${now ? `${now} still to file or drop` : 'none left, and its card, if it had one, is gone'} (w6581).`;
   }
 
@@ -2200,6 +2390,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       this.stamp(w, `follow-up ${filed.id} "${clip(filed.title, 80)}" filed for it; ${left ? `${left} still to file` : 'all its follow-ups are filed'} (w2969)`);
       this.store.putWork(w);
       this.tellFollowUpFiled(w, filed);
+      this.tieHandUpWait(w, filed);
       if (!left) this.handUpSettled(w);
       if (!left) this.recheckDone(w.id, 'its follow-up requests are filed (w2969)');
     }
@@ -2223,7 +2414,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const since = Date.parse(h.at) || 0;
     let n = 0;
     for (const u of new Set([...h.to, ...(h.for ? [h.for.userId] : [])].map((x) => x.toLowerCase()))) {
-      for (const chat of this.chatsOf(u)) n += this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= since && HAND_UP_ASK_RE.test(`${a.ask.question} ${a.ask.about ?? ''}`));
+      for (const chat of this.chatsOf(u)) n += this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= since && HAND_UP_ASK_RE.test(`${a.ask.question} ${a.ask.about ?? ''}`), { outcome: 'closed', answer: 'follow-ups settled' });
     }
     if (n) console.log(`ledger: ${HAND_UP_TAG} ${w.id}: settled, ${n} open question${n === 1 ? '' : 's'} about its follow-ups closed (w9032)`);
   }
@@ -2238,6 +2429,138 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       `If ${w.id} waits on it, call blocked_on with requests ["${filed.id}"] and end your turn: you are resumed when ${filed.id} closes, as done or not. ` +
       `If nothing of yours waits on it, carry on.`;
     if (this.wakeNow(sid, note)) this.stamp(w, `worker ${sid}, mid-turn, is told its follow-up's id ${filed.id} (w6397)`);
+  }
+
+  /**
+   * w10222: mirror of tellFollowUpFiled for drops (w10186's worker e2bada0d was mid-turn when its follow-up was dropped,
+   * so resumeDroppedHandUpWait skipped it and it ended its turn waiting on the dropped follow-up). Never notifies a
+   * finished request or a worker that already said DONE.
+   */
+  private tellFollowUpDropped(w: WorkItem, titles: readonly string[], who: string, reason: string | undefined) {
+    const cur = this.store.work.get(w.id) ?? w;
+    if (!(isOpen(cur) || cur.status === 'stalled')) return;
+    const sid = cur.handedUp?.worker;
+    const s = sid ? this.store.sessions.get(sid) : undefined;
+    if (!sid || !s || cur.done?.[sid] || !onRequest(cur, sid) || !BUSY.includes(s.status)) return;
+    const why = reason?.trim() ? `: "${clip(reason.trim(), 300)}"` : '';
+    const what = titles.length === 1 ? `, "${clip(titles[0], 100)}",` : titles.length > 1 ? ` (${titles.length} items)` : '';
+    const note =
+      `[follow-up dropped] ${cur.id}: the follow-up you handed up${what} was dropped by ${who}${why} (w10222). ` +
+      `Nothing was filed for it, so decide how ${cur.id} goes on without it (carry on, adjust your plan, or say DONE).`;
+    if (this.wakeNow(sid, note, cur.id)) {
+      this.stamp(cur, `worker ${sid}, mid-turn, is told its follow-up was dropped by ${who}${why} (w10222)`);
+      this.store.putWork(cur);
+    }
+  }
+
+  /**
+   * w10144: if `sid` (the worker that handed up a follow-up on `w`) stopped waiting on that follow-up
+   * ("wN: still open: blocked on the follow-up I handed up"), return the wait line, timestamp and dedupe key —
+   * with no 3-day REPORTED_WAIT_MS expiry (w6806 waited 12 days for w9587 to be filed) and even when its session
+   * is gone. Returns undefined when the worker is mid-turn, done/moved off, superseded by a newer live worker,
+   * waiting on a person or a specifically named request, or did not say it waits on the follow-up.
+   */
+  private handUpWaitOf(w: WorkItem, sid: string | undefined): { sid: string; line: string; at: number; key: string; gone: boolean } | undefined {
+    if (!sid || w.done?.[sid] || w.movedOff?.[sid]) return undefined;
+    const newest = newestFirst(w).find((x) => this.store.sessions.get(x) && !w.done?.[x] && !w.movedOff?.[x]);
+    if (newest && newest !== sid) return undefined;
+    const now = this.now().getTime();
+    const team = [...new Set([w.requestedBy, ...w.requesters].map((r) => r.displayName))];
+    const s = this.store.sessions.get(sid);
+    if (s) {
+      if (BUSY.includes(s.status) || s.queuedSend) return undefined;
+      const l = lastOpenLine(w, s, now);
+      if (!l || personWaitOn(l.line, team) || requestWaitOf(l.line, w.id) || !handUpWaitIn(l.line)) return undefined;
+      const at = l.at ?? reportAt(s);
+      if (!at || (w.gateEndedAt && at <= w.gateEndedAt)) return undefined;
+      return { sid, line: l.line, at, key: `${sid}@${at}`, gone: false };
+    }
+    const l = lastOpenLine(w, { id: sid, lastResult: undefined }, now);
+    const line = l?.line ?? (w.outcome ? stillOpenIn(w.outcome).get(w.id) : undefined);
+    if (!line || personWaitOn(line, team) || requestWaitOf(line, w.id) || !handUpWaitIn(line)) return undefined;
+    const at = l?.at ?? (Date.parse(w.handedUp?.at ?? '') || now);
+    if (w.gateEndedAt && at <= w.gateEndedAt) return undefined;
+    return { sid, line, at, key: `${sid}@${at}`, gone: true };
+  }
+
+  /**
+   * w10144: when a handed-up follow-up is filed, immediately tie a stopped (or gone) waiting parent worker's wait
+   * to `filed.id` (or resume it if `filed` is already closed), rather than waiting on BlockerWatch's 3-day window.
+   */
+  private tieHandUpWait(w: WorkItem, filed: WorkItem) {
+    const wait = this.handUpWaitOf(w, w.handedUp?.worker);
+    if (!wait) return;
+    if (workClosed(filed)) {
+      if ((w.status === 'active' || w.status === 'stalled') && !gatesOf(w).length) {
+        this.resumeClosedWait(w.id, wait.sid, { ref: filed.id, handedUp: true, line: wait.line, key: wait.key });
+      }
+      return;
+    }
+    if (!isOpen(filed)) return;
+    if ((w.status === 'active' || w.status === 'stalled') && !gatesOf(w).length) {
+      this.recordReportedWait(w.id, wait.sid, { ref: filed.id, onReport: false, line: wait.line, at: wait.at, key: wait.key });
+      return;
+    }
+    if (w.status === 'blocked' && w.waitRecorded === wait.key && !gatesOf(w).some((g) => g.kind === 'request' && g.ref?.toLowerCase() === filed.id.toLowerCase())) {
+      const gate = this.makeGate({ kind: 'request', ref: filed.id, what: `${filed.id} finishing` }, new Date(wait.at).toISOString(), `worker ${wait.sid}`);
+      gate.reported = wait.key;
+      w.alsoBlocked = [...(w.alsoBlocked ?? []), gate];
+      noteWaitedOn(w, [gate]);
+      this.stamp(w, `also blocked on ${gatesName([gate], this.now().getTime())} (follow-up handed up by worker ${wait.sid}, w10144)`);
+      this.store.putWork(w);
+    }
+  }
+
+  /**
+   * w10144: hand a parent request back to the dispatcher when the follow-up it waited on finishes or is dropped
+   * and its worker's session is gone or its machine is offline.
+   */
+  private handBackToDispatcher(w: WorkItem, sid: string, reason: string, outcome: string) {
+    const s = this.store.sessions.get(sid);
+    const whyGone = !s ? `its worker ${sid} is gone` : `its worker ${sid} is on offline machine ${s.machineId}`;
+    w.status = 'new';
+    w.stalled = undefined;
+    this.stamp(w, `handed back to the dispatcher (${whyGone}): ${clip(reason, 220)} (w10144)`);
+    this.store.putWork(w);
+    this.toPeople(w.requesters, dispatchNotice(w, `${reason}; ${whyGone}, so the dispatcher starts it on an online machine next`));
+    const msg = `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}): ${reason}. ${outcome} Because ${whyGone}, place it on an online machine now: start_agent with work_id "${w.id}". If no computer that can take it has room, decide_work queue it; if it still waits on something, decide_work block it on that (w10144).`;
+    this.dispatchOrSend(w, 'start_now', w.requestedBy, msg);
+  }
+
+  /**
+   * w10144: when all pending handed-up follow-ups are settled via a drop (and none remain open), resume a worker
+   * that stopped waiting on the follow-up it handed up, telling it the follow-up was dropped (or hand back to the
+   * dispatcher if its machine is offline or its session is gone). Never resumes a worker that was not waiting, or twice.
+   */
+  private resumeDroppedHandUpWait(id: string, who: string, reason: string | undefined) {
+    const w = this.store.work.get(id);
+    const h = w?.handedUp;
+    if (!w || !h || handUpsPending(w) > 0) return;
+    if ((w.status !== 'active' && w.status !== 'stalled') || gatesOf(w).length) return;
+    if (h.filed.some((fid) => { const t = this.store.work.get(fid.toLowerCase()); return !!t && !workClosed(t); })) return;
+    const wait = this.handUpWaitOf(w, h.worker);
+    if (!wait) return;
+    const told = `${wait.sid}>dropped@${wait.at}`;
+    if (w.closedWaitsTold?.includes(told)) return;
+    const why = reason?.trim() ? `: "${clip(reason.trim(), 300)}"` : '';
+    const s = this.store.sessions.get(wait.sid);
+    const offline = !!s?.machineId && this.d.machineOnline?.(s.machineId) === false;
+    w.closedWaitsTold = [...(w.closedWaitsTold ?? []), told].slice(-20);
+    w.waitRecorded = wait.key;
+    if (!s || offline) {
+      this.handBackToDispatcher(w, wait.sid, `the follow-up it handed up was dropped by ${who}${why}`, `Nothing was filed for it, so decide how ${w.id} goes on without it.`);
+      return;
+    }
+    const note =
+      `[follow-up dropped] ${w.id}: the follow-up you handed up was dropped by ${who}${why} (w10144). ` +
+      `Nothing was filed for it, so decide how ${w.id} goes on without it (carry on, adjust your plan, or say DONE).`;
+    if (!this.wakeNow(wait.sid, note, w.id)) return;
+    if (w.status === 'stalled') {
+      w.status = 'active';
+      w.stalled = undefined;
+    }
+    this.stamp(w, `its worker ${wait.sid} is resumed: the follow-up it handed up was dropped by ${who}${why} (w10144)`);
+    this.store.putWork(w);
   }
 
   /**
@@ -2334,10 +2657,12 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * Send each of these people's own orchestrators a harness message (made if missing; `existing`: only to one they have, w5921).
    * w8945: a message about a request in the portal's ledger (the request it names first, as every work notice does) goes
    * to their portal orchestrator, its new home, for who holds the portal grant.
+   * w10800: callers that already know whether the notice belongs to the portal ledger pass `portalOverride` explicitly
+   * instead of relying on regex-scanning the first 240 chars.
    */
-  toPeople(people: readonly Requester[], text: string, existing = false) {
+  toPeople(people: readonly Requester[], text: string, existing = false, portalOverride?: boolean) {
     const seen = new Set<string>();
-    const portal = this.inPortalLedger(/\bw\d+\b/.exec(text.slice(0, 240))?.[0]);
+    const portal = portalOverride ?? this.inPortalLedger(/\bw\d+\b/.exec(text.slice(0, 240))?.[0]);
     // w9224: shared no-wake rule for EVERY personal orchestrator (every person, every project, hub and cells).
     const route = classifyOrchestratorNotice(text);
     for (const r of people) {
@@ -2491,10 +2816,36 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const login = this.d.identity.get(by.userId);
     if (!login) return false;
     const was = tokenPersonForWork(this.d.cfg, w) ?? w.requestedBy.userId;
+    const wasGithub = githubPersonForWork(this.d.cfg, w) ?? w.requestedBy.userId;
+    const repo = workRepoSlug(this.d.cfg, w);
+    const canReach = vaultContext()?.githubCanReach;
+    // w10192: for person-created requests, GitHub attribution (commits, PR opener, merger) follows the request creator
+    // even when another owner takes over Claude/AI billing (w1031, w3606) — unless the creator's token cannot reach the
+    // repo while the acting owner's can. For unattributed requests (intake/FFBox/nightly nobody asked for by name),
+    // w9511 applies: switch GitHub to the acting owner when reachable, else keep the previous reachable GitHub owner.
+    const personCreated = !unattributedKind(w);
+    const creator = w.requestedBy.userId;
+    let keepGithubAs: string | undefined;
+    let keepReason: 'requester' | 'repo' | undefined;
+    if (personCreated && !same(creator, login.userId)) {
+      const creatorLacksRepo = !!repo && !!canReach && !canReach(creator, repo) && canReach(login.userId, repo);
+      if (!creatorLacksRepo) {
+        keepGithubAs = creator;
+        keepReason = 'requester';
+      }
+    } else if (!personCreated && !!repo && !!canReach && !same(wasGithub, login.userId) && !canReach(login.userId, repo)) {
+      keepGithubAs = wasGithub;
+      keepReason = 'repo';
+    }
     const at = this.now().toISOString();
-    w.runsFor = { userId: login.userId, displayName: login.displayName, at, why: clip(why, 200) };
+    w.runsFor = { userId: login.userId, displayName: login.displayName, at, why: clip(why, 200), ...(keepGithubAs ? { githubUserId: keepGithubAs } : {}) };
     if (same(was, login.userId)) return false;
-    this.stamp(w, `now runs for ${login.displayName}: ${why} (was ${was}; their Claude pool and GitHub token, from the next worker process start)`);
+    const ghNote = keepGithubAs
+      ? keepReason === 'requester'
+        ? `their Claude pool, keeping ${keepGithubAs}'s GitHub attribution (requester)`
+        : `their Claude pool, keeping ${keepGithubAs}'s GitHub token because ${login.displayName}'s lacks ${repo}`
+      : 'their Claude pool and GitHub token';
+    this.stamp(w, `now runs for ${login.displayName}: ${why} (was ${was}; ${ghNote}, from the next worker process start)`);
     return true;
   }
 
@@ -2526,23 +2877,46 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
+   * Whose GitHub token worker `sessionId`'s next process starts on (w9511): mirrors `sessionPersonOf`, keeping a
+   * reachable GitHub token when another owner took over a request whose repo their GitHub token cannot reach.
+   */
+  sessionGithubPersonOf(sessionId: string): string | undefined {
+    const { held, served } = this.inHand(sessionId);
+    const s = this.store.sessions.get(sessionId);
+    return sessionGithubPerson(this.d.cfg, held, served, s?.ranGithubFor ?? s?.ranFor);
+  }
+
+  /**
    * Why request `w` may not go into worker `sessionId`'s session (w1076, lothsahn: "Why was that running on Ben's account? I
    * messaged that on discord. It should have run on my account"): the worker has another person's open request in hand, so
-   * its process runs on that person's Claude pool, and every turn it spent on `w` would too. One session serves one person;
-   * `w` gets a new session instead (message_agent starts one in the same sandbox). Undefined when it may go there: a worker
-   * on nothing else, or only on requests of `w`'s own person (a live process on another person's account then restarts on
-   * theirs at its next turn, SessionManager.accountMove).
+   * its process runs on that person's Claude pool or GitHub identity (w10192), and every turn or commit it spent on `w`
+   * would too. One session serves one person; `w` gets a new session instead (message_agent starts one in the same sandbox).
+   * Undefined when it may go there: a worker on nothing else, or only on requests of `w`'s own person (a live process on
+   * another person's account then restarts on theirs at its next turn, SessionManager.accountMove).
    */
   accountClash(w: WorkItem, sessionId: string): string | undefined {
     const mine = personForWork(this.d.cfg, w);
-    const theirs = this.inHand(sessionId).held.filter((x) => x.id !== w.id && !isSamePerson(personForWork(this.d.cfg, x), mine));
-    if (!theirs.length) return undefined;
-    // Two people's requests in one session already (a take-over, or a join from before w1076): the one whose person the
-    // session runs for stays, the other is the one that moves (sessionPersonOf keeps the person it last ran for).
-    const runs = this.sessionPersonOf(sessionId) ?? personForWork(this.d.cfg, theirs[0]);
-    if (isSamePerson(runs, mine)) return undefined;
-    const whose = (x: WorkItem) => `${x.id} "${clip(x.title, 60)}" (${this.personName(personForWork(this.d.cfg, x))}'s)`;
-    return `${w.id} runs on ${this.personName(mine)}'s Claude tokens, and worker ${sessionId} is on ${theirs.map(whose).join(', ')}, so its process runs on ${this.personName(runs)}'s`;
+    const held = this.inHand(sessionId).held;
+    const theirs = held.filter((x) => x.id !== w.id && !isSamePerson(personForWork(this.d.cfg, x), mine));
+    if (theirs.length) {
+      // Two people's requests in one session already (a take-over, or a join from before w1076): the one whose person the
+      // session runs for stays, the other is the one that moves (sessionPersonOf keeps the person it last ran for).
+      const runs = this.sessionPersonOf(sessionId) ?? personForWork(this.d.cfg, theirs[0]);
+      if (!isSamePerson(runs, mine)) {
+        const whose = (x: WorkItem) => `${x.id} "${clip(x.title, 60)}" (${this.personName(personForWork(this.d.cfg, x))}'s)`;
+        return `${w.id} runs on ${this.personName(mine)}'s Claude tokens, and worker ${sessionId} is on ${theirs.map(whose).join(', ')}, so its process runs on ${this.personName(runs)}'s`;
+      }
+    }
+    // w10192: also keep separate GitHub attribution people in separate sessions (e.g. Ben's request taken over by Lothsahn
+    // for billing still commits/pushes as Ben, so it must not share a session with a request of Lothsahn's).
+    const ghOf = (x: WorkItem) => githubPersonForWork(this.d.cfg, x) ?? x.requestedBy.userId;
+    const myGh = ghOf(w);
+    const theirGh = held.filter((x) => x.id !== w.id && !isSamePerson(ghOf(x), myGh));
+    if (!theirGh.length) return undefined;
+    const runsGh = this.sessionGithubPersonOf(sessionId) ?? ghOf(theirGh[0]);
+    if (isSamePerson(runsGh, myGh)) return undefined;
+    const whoseGh = (x: WorkItem) => `${x.id} "${clip(x.title, 60)}" (${this.personName(ghOf(x))}'s GitHub)`;
+    return `${w.id} commits as ${this.personName(myGh)}, and worker ${sessionId} is on ${theirGh.map(whoseGh).join(', ')}, so its process runs as ${this.personName(runsGh)}`;
   }
 
   /**
@@ -2617,14 +2991,62 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return out;
   }
 
-  /** w2566: once a worker said DONE for its part of `w`, its workers stopped on an away computer no longer hold it open. */
+  /** w2566, w10222: once a worker said DONE for its part of `w`, its workers stopped on an away computer (w2566) or replaced/failed earlier workers (w10222) no longer hold it open. */
   private releaseAfterDone(w: WorkItem): string[] {
     const done = doneOf(w);
     const by = Object.keys(done).sort((a, b) => done[b].at.localeCompare(done[a].at))[0];
     if (!by) return [];
     // w8991: the ops worker's DONE is for its job's part: a worker of the request with work left on it is not taken off.
     const opsOnly = Object.keys(done).every((id) => id === OPS_ID);
-    return this.releaseStoppedAway(w, (sid) => !done[sid] && !(opsOnly && this.workLeftOn(w, sid)),(_sid, away) => `it is stopped and ${away}, and worker ${by} said DONE for its part, so it no longer holds ${w.id} open (w2566)`);
+    const away = this.releaseStoppedAway(w, (sid) => !done[sid] && !(opsOnly && this.workLeftOn(w, sid)), (_sid, a) => `it is stopped and ${a}, and worker ${by} said DONE for its part, so it no longer holds ${w.id} open (w2566)`);
+    const replaced = this.releaseReplacedAfterDone(w);
+    return [...away, ...replaced];
+  }
+
+  /**
+   * w10222: once a newer non-ops worker said full DONE for `w` (requestDonesOf: never LEG DONE, never OPS_ID), an earlier
+   * stopped or failed worker still listed on `w` (e.g. w10187's 148f310f on beast/agent8, failed with "no sandbox agent8"
+   * after its light folder was deleted, or w9203's bcce13f1 stopped days earlier with a stale "still open" report) stops
+   * holding `w` open. Keeps live co-workers, pair-run legs, and stopped co-workers that still have an active wait or wake
+   * (queued message, waitingOn, own open gate, non-released pending check-in, or brief machine-offline drop).
+   */
+  private releaseReplacedAfterDone(w: WorkItem): string[] {
+    // Pair runs have their own multi-leg replacement rule (w2239): a single leg's DONE must not drop earlier legs before the newest attempt's verdict is in.
+    if (w.pair) return [];
+    const full = requestDonesOf(w);
+    const nonOps = Object.keys(full).filter((id) => id !== OPS_ID);
+    if (!nonOps.length) return [];
+    const by = nonOps.sort((a, b) => full[b].at.localeCompare(full[a].at))[0];
+    const order = newestFirst(w);
+    const bi = order.indexOf(by);
+    if (bi < 0) return [];
+    const queuedIds = new Set(this.sessions.queued().map((q) => q.id));
+    const gates = gatesOf(w);
+    const out: string[] = [];
+    for (const sid of [...w.sessionIds]) {
+      if (sid === by || doneOf(w)[sid] || !onRequest(w, sid)) continue;
+      const si = order.indexOf(sid);
+      if (si <= bi) continue;
+      const s = this.store.sessions.get(sid);
+      if (!s || s.kind !== 'worker' || (s.status !== 'stopped' && s.status !== 'error')) continue;
+      if (gates.some((g) => gateSetter(g) === sid)) continue;
+      if (s.waitingOn && (!s.waitingOn.request || s.waitingOn.request === w.id)) continue;
+      if (queuedIds.has(sid)) continue;
+      let why: string | undefined;
+      if (s.status === 'error') {
+        why = `it failed (${clip(s.statusDetail || 'error', 120)}) and replacement worker ${by} said DONE, so it no longer holds ${w.id} open (w10222)`;
+      } else if (s.placeReleased) {
+        why = `it is stopped with its sandbox released (${clip(s.placeReleased.why, 120)}) and replacement worker ${by} said DONE, so it no longer holds ${w.id} open (w10222)`;
+      } else if (!this.d.pendingWake?.(sid) && !stoppedOffline(s) && !w.question) {
+        why = `it is stopped with nothing pending to wake it and replacement worker ${by} said DONE, so it no longer holds ${w.id} open (w10222)`;
+      }
+      if (!why) continue;
+      this.moveOff(w, sid, why);
+      if (!this.handsOf(sid).length) this.d.cancelWake?.(sid);
+      console.log(`ledger: ${w.id}: taken off replaced/failed worker ${sid} after ${by} said DONE (w10222)`);
+      out.push(sid);
+    }
+    return out;
   }
 
   /**
@@ -2907,16 +3329,16 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * A repeat of the person's open request with the same title returns that one. Otherwise the server finds what it
    * may repeat, stores it, and the dispatcher gets it (gathered for a moment with others from the same person).
    */
-  file(chat: SessionHandle, input: WorkInput): string {
+  file(chat: SessionHandle, input: WorkInput, opts: { followUp?: boolean } = {}): string {
     try {
       input = withPriority(input);
-      return this.withBugNote(chat, this.withOpenCards(chat, this.fileNow(chat, input)));
+      return this.withBugNote(chat, this.withOpenCards(chat, this.fileNow(chat, input, opts)));
     } catch (e) {
       throw this.refusedCall(chat, 'request_work', { title: input.title, brief: input.brief }, e);
     }
   }
 
-  private fileNow(chat: SessionHandle, input: WorkInput): string {
+  private fileNow(chat: SessionHandle, input: WorkInput, opts: { followUp?: boolean } = {}): string {
     const owner = this.ownerOf(chat.info);
     if (!owner) throw new Error('only a person’s own orchestrator files work requests');
     const title = input.title.replace(/\s+/g, ' ').trim();
@@ -2933,7 +3355,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const human = mine.own;
     const cloneMachine = input.main_clone ? this.mainCloneMachine(owner, input.main_clone, human, mine.hint) : undefined;
     const cleanupMachine = input.disk_cleanup?.trim() ? this.machineIdOf('disk_cleanup', input.disk_cleanup) : undefined;
-    const repeat = repeatOf(this.store.work.values(), owner, title);
+    // w9430: compared as it is stored (clipped to TITLE_CHARS below): a longer title never matched its own earlier filing.
+    const repeat = repeatOf(this.store.work.values(), owner, clip(title, TITLE_CHARS));
     if (repeat) {
       this.stamp(repeat, `filed again by ${owner.displayName}'s orchestrator${human ? ' in their own turn' : ''}: ${firstLine(brief)}`);
       // Filed again in the person's own turn: they asked for it themselves now, which the destructive tools need.
@@ -2942,6 +3365,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (human) this.takeOver(repeat, owner, `${owner.displayName} filed it again`);
       this.store.putWork(repeat);
       if (confirmed) this.gatherForDispatcher(owner, updateNotice(repeat, owner, 'asked for it again in their own words'));
+      this.lastFiled = repeat.id;
       return `Already filed as ${repeat.id} (${repeat.status}); the new text is in its log. To change what it asks for, use update_work with a note${cloneMachine ? ` (and main_clone: "${cloneMachine}" for the main-clone grant)` : ''}.`;
     }
     // w7316: something its person decided against, held until their own words ask for it (override_decline); anyone else's, noted.
@@ -2951,7 +3375,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const override = input.override_decline?.trim() ?? '';
     if (mineDeclined.length && override.length < 4) throw new Error(declineHold(owner.displayName, mineDeclined));
     const declinedLines = declineNotes(declineMatches(declines, title, relatedIn));
-    this.spend(chat, owner, `new request "${clip(title, 50)}"`);
+    if (opts.followUp) this.spendFollowUp(chat, owner, `follow-up "${clip(title, 50)}"`);
+    else this.spend(chat, owner, `new request "${clip(title, 50)}"`);
     const now = this.now();
     // A person filing through their own orchestrator is not capped; automated sources are (work.ts limitsFor).
     const limit = limitProblem(this.store.work.values(), owner, now.getTime(), limitsFor('person', this.d.cfg.workLimits));
@@ -2986,7 +3411,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const priority = failurePriority(input.priority, failure);
     const w: WorkItem = {
       id,
-      title: clip(title, 120),
+      title: clip(title, TITLE_CHARS),
       brief: clip(brief, 8000),
       ...(input.constraints?.trim() ? { constraints: clip(input.constraints.trim(), 2000) } : {}),
       priority,
@@ -3028,6 +3453,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const overlap = `${w.overlaps.length ? ` Possible overlap: ${w.overlaps.slice(0, 3).map(overlapLine).join('; ')}. Tell ${owner.displayName}; the dispatcher decides.` : ''}${declinedLines.length && !mineDeclined.length ? ` ${declinedLines.join(' ')} Tell ${owner.displayName}.` : ''}`;
     const urgent = failure && priority !== (input.priority ?? 'normal') ? ` Filed urgent: it is a ${failure.kind} (${failure.why}); desyncs, crashes and hangs are urgent (w4810). Lower it with update_work only if it is not one.` : '';
     const relayed = !human && (chat.turnFrom ?? chat.lastFrom) === 'human' ? ` Filed as not ${owner.displayName}'s own ask${mine.hint} (w5507): the tools that need their ask refuse it until update_work with their words.` : '';
+    this.lastFiled = id;
     return `${relayed ? relayed.trim() + ' ' : ''}Filed ${id} with the dispatcher${w.report ? (w.report.asked === false ? `; marked ${w.report.kind}, but not asked by a person: a worker note, no report for people and no DONE gate (w5223; mark it from a turn of their own words)` : `; its result is a report (${w.report.kind}), which its worker files with file_report`) : ''}.${overlap} You get a [dispatch] message with its decision.${urgent}`;
   }
 
@@ -3049,13 +3475,30 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
+   * w9350: count a handed-up follow-up filed (file_follow_ups, the card's File) against its own budget,
+   * FOLLOW_UP_FILINGS_PER_MESSAGE since its person last wrote, in any kind of turn, never against the filings limit. Its
+   * own tally files the investigation bug when the ceiling is reached; past it the call is held for the person's message.
+   */
+  private spendFollowUp(chat: SessionHandle, owner: Requester, ref: string) {
+    const n = this.followUpsFiled.get(chat.info.id) ?? 0;
+    if (n >= FOLLOW_UP_FILINGS_PER_MESSAGE) {
+      const bug = this.tallies.get(`${chat.info.id}${FOLLOW_UP_TALLY}`)?.bug;
+      throw new GateRefused(`${FOLLOW_UP_FILINGS_PER_MESSAGE} handed-up follow-ups filed since ${owner.displayName} last wrote (a ceiling against runaway hand-ups, w9350)${bug ? `; FF Factory filed ${bug} to find out why so many` : ''}`);
+    }
+    this.followUpsFiled.set(chat.info.id, n + 1);
+    this.tally(chat, owner, ref, 'followUps');
+  }
+
+  /**
    * Count an update_work against the budget, except a close (done or cancelled) in a turn its person started with their
    * own message (w631: Lothsahn's one "close everything that's done" was refused after three closes). The cap stops
-   * loops, which run on harness turns; a person asking to close their finished work is no loop. The investigation tally
-   * counts it all the same (w1867).
+   * loops, which run on harness turns; a person asking to close their finished work is no loop. w9350: a note or a
+   * priority alone, on a request of the person's own (own), files no work, so it is never counted either (a plain note
+   * was held behind lothsahn's handed-up bugs). The investigation tally counts it all the same (w1867).
    */
-  private spendUpdate(chat: SessionHandle, owner: Requester, input: { close?: 'done' | 'cancelled' }, ref: string) {
+  private spendUpdate(chat: SessionHandle, owner: Requester, input: { close?: 'done' | 'cancelled' }, ref: string, own = false) {
     if (input.close && (chat.turnFrom ?? chat.lastFrom) === 'human') return this.tally(chat, owner, ref);
+    if (own && notesOnly(input)) return this.tally(chat, owner, ref);
     this.spend(chat, owner, ref);
   }
 
@@ -3074,8 +3517,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * Count a filing toward the investigation bug (w1867): at INVESTIGATE_AT in one turn, or since its person last wrote,
    * FF Factory files the bug itself, once for that turn and that stretch, in any kind of turn, for any person.
    */
-  private tally(chat: SessionHandle, owner: Requester, ref: string) {
-    const id = chat.info.id;
+  private tally(chat: SessionHandle, owner: Requester, ref: string, kind: FilingKind = 'filings') {
+    const id = kind === 'followUps' ? `${chat.info.id}${FOLLOW_UP_TALLY}` : chat.info.id;
+    const at_ = kind === 'followUps' ? FOLLOW_UP_FILINGS_PER_MESSAGE : INVESTIGATE_AT;
     const at = this.now().toISOString();
     const turnId = chat.turnId ?? '';
     const timers = this.timerTurn(chat);
@@ -3103,13 +3547,18 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (win.turns.length > 200) win.turns.shift();
     }
     count(inWin);
-    const hit = turn.count === INVESTIGATE_AT && !turn.bug ? 'turn' : win.count === INVESTIGATE_AT && !win.bug ? 'stretch' : undefined;
+    const hit = turn.count === at_ && !turn.bug ? 'turn' : win.count === at_ && !win.bug ? 'stretch' : undefined;
     if (!hit) return;
     try {
-      const w = this.fileInvestigation(chat, owner, hit, turn, win);
+      const w = this.fileInvestigation(chat, owner, hit, turn, win, kind);
       turn.bug = win.bug = w.id;
-      const limit = timers ? `filings in turns your timers start stop at ${timerFilings(this.d.cfg, owner.userId)}` : `the filings limit is ${loopGuards(this.d.cfg).filings}`;
-      this.bugNotes.set(id, `[FF Factory] That was filing ${INVESTIGATE_AT} ${hit === 'turn' ? 'in this turn' : `since ${owner.displayName} last wrote`}: FF Factory filed ${w.id} "${w.title}" by itself to find out why (w1867). Do not file it again; tell ${owner.displayName} in a line. Until ${owner.displayName} writes, ${limit}.`);
+      const limit =
+        kind === 'followUps'
+          ? `no more handed-up follow-ups are filed (the ceiling is ${FOLLOW_UP_FILINGS_PER_MESSAGE}, w9350)`
+          : timers
+            ? `filings in turns your timers start stop at ${timerFilings(this.d.cfg, owner.userId)}`
+            : `the filings limit is ${loopGuards(this.d.cfg).filings}`;
+      this.bugNotes.set(chat.info.id, `[FF Factory] That was ${kind === 'followUps' ? 'handed-up follow-up' : 'filing'} ${at_} ${hit === 'turn' ? 'in this turn' : `since ${owner.displayName} last wrote`}: FF Factory filed ${w.id} "${w.title}" by itself to find out why (w1867). Do not file it again; tell ${owner.displayName} in a line. Until ${owner.displayName} writes, ${limit}.`);
     } catch (e) {
       console.warn(`orchestrators: the investigation bug for ${owner.displayName}'s orchestrator was not filed: ${(e as Error).message}`);
     }
@@ -3131,22 +3580,26 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * FF Factory's own bug request (w1867), for the orchestrator's person, on FF Factory's repo: what reached INVESTIGATE_AT,
    * the turns with their starters, counts and requests, and the transcript's link. Counts against no limit.
    */
-  private fileInvestigation(chat: SessionHandle, owner: Requester, hit: 'turn' | 'stretch', turn: TurnFilings, win: FilingWindow): WorkItem {
+  private fileInvestigation(chat: SessionHandle, owner: Requester, hit: 'turn' | 'stretch', turn: TurnFilings, win: FilingWindow, kind: FilingKind = 'filings'): WorkItem {
     const now = this.now();
+    const at = kind === 'followUps' ? FOLLOW_UP_FILINGS_PER_MESSAGE : INVESTIGATE_AT;
+    const what = kind === 'followUps' ? 'handed-up follow-ups filed (file_follow_ups, w9350)' : 'filings (request_work, update_work notes, closes, reopens)';
     const link = `${(this.d.cfg.publicUrl ?? '').replace(/\/+$/, '')}/#/session/${chat.info.id}`;
     const turns = hit === 'turn' ? [turn] : win.turns;
     const shown = turns.slice(-40);
     const timers = [...new Set(turns.map((t) => t.by).filter((b) => b.startsWith('timer ')))];
-    const title = clip(`Investigate: ${owner.displayName}'s orchestrator made ${INVESTIGATE_AT} filings ${hit === 'turn' ? 'in one turn' : `since ${owner.displayName} last wrote`}`, 120);
+    const title = clip(`Investigate: ${owner.displayName}'s orchestrator ${kind === 'followUps' ? `filed ${at} handed-up follow-ups` : `made ${at} filings`} ${hit === 'turn' ? 'in one turn' : `since ${owner.displayName} last wrote`}`, 120);
     const brief = [
       `FF Factory filed this by itself (w1867; lothsahn: "Any orchestrator that hits 100 in a turn should file an investigation bug, the orchestrator should not have to do it.").`,
-      `${owner.displayName}'s orchestrator (session ${chat.info.id}: ${link}) reached ${INVESTIGATE_AT} filings (request_work, update_work notes, closes, reopens) ${hit === 'turn' ? `in one turn, from ${turn.at} to ${now.toISOString()}, started by ${turn.by}` : `between ${win.since} and ${now.toISOString()}, with no message from ${owner.displayName} in between`}.`,
+      `${owner.displayName}'s orchestrator (session ${chat.info.id}: ${link}) reached ${at} ${what} ${hit === 'turn' ? `in one turn, from ${turn.at} to ${now.toISOString()}, started by ${turn.by}` : `between ${win.since} and ${now.toISOString()}, with no message from ${owner.displayName} in between`}.`,
       timers.length ? `Timers that started these turns: ${timers.join('; ')}.` : 'No timer started these turns.',
       '',
       `The turns (the times are in that transcript)${shown.length < turns.length ? `, the last ${shown.length} of ${turns.length}` : ''}:`,
       ...shown.map((t) => `- ${t.at}: started by ${t.by}; ${t.count} filing${t.count === 1 ? '' : 's'}: ${t.refs.join(', ')}`),
       '',
-      'Find out why: read those turns (agent_transcript on the session, or the link), say what made it file so many (a timer job working through a backlog, a loop, a refusal it kept retrying), and fix the harness or the brief if it ran away. Say whether the limits (orchestrator.filingsPerMessage, orchestrator.timerFilingsPerMessage) fit what it was doing.',
+      kind === 'followUps'
+        ? `Find out why: read those turns and the requests whose workers handed the follow-ups up, say whether the workers ran away (handing up the same work again, a loop of hand-ups) or it was a real backlog, and fix the harness or the brief if it ran away. Say whether the ceiling (FOLLOW_UP_FILINGS_PER_MESSAGE, ${FOLLOW_UP_FILINGS_PER_MESSAGE}) fits; past it the rest wait for ${owner.displayName}'s next message.`
+        : 'Find out why: read those turns (agent_transcript on the session, or the link), say what made it file so many (a timer job working through a backlog, a loop, a refusal it kept retrying), and fix the harness or the brief if it ran away. Say whether the limits (orchestrator.filingsPerMessage, orchestrator.timerFilingsPerMessage) fit what it was doing.',
     ].join('\n');
     const placed = resolveNeeds({ needs: 'agent', repo: INVESTIGATE_REPO, title, brief }, repoSlug(this.d.cfg.repo.url));
     const w: WorkItem = {
@@ -3169,7 +3622,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       log: [],
     };
     w.overlaps = findOverlaps({ keys: w.keys, title: w.title }, this.pool(w.id));
-    this.stamp(w, `filed by FF Factory for ${owner.displayName} (w1867): their orchestrator reached ${INVESTIGATE_AT} filings ${hit === 'turn' ? 'in one turn' : 'since they last wrote'}; counts against no limit; needs ${placed.needs === 'agent' ? 'an agent slot only' : 'a game sandbox'} (${placed.how})`);
+    this.stamp(w, `filed by FF Factory for ${owner.displayName} (w1867): their orchestrator reached ${at} ${kind === 'followUps' ? 'handed-up follow-ups filed' : 'filings'} ${hit === 'turn' ? 'in one turn' : 'since they last wrote'}; counts against no limit; needs ${placed.needs === 'agent' ? 'an agent slot only' : 'a game sandbox'} (${placed.how})`);
     this.store.putWork(w);
     this.store.dropWork(pruneIds(this.store.work.values(), undefined, now.getTime()));
     this.dispatchOrGather(w, 'work_request', owner, requestNotice(w, this.blockingOverlaps(w)));
@@ -3478,7 +3931,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!note && !input.priority && !input.close && !input.reopen && !input.assign_to && !input.question_for && !input.hold) throw new Error('give a note, a priority, close, assign_to, question_for, hold or reopen');
     const problem = updateProblem(w, input, this.now().getTime());
     if (problem) throw new Error(problem);
-    this.spendUpdate(chat, owner, input, w.id);
+    this.spendUpdate(chat, owner, input, w.id, isFor(w, owner.userId));
     // A HAND-OFF (w1511, Lothsahn: "If I've solved my part of it, I should just assign it to Ben ... it's not assigned to me"):
     // the request stays open and has the same state for everyone; it moves to the other person and comes off this one.
     // A close never does this: it closes the request for every requester (below).
@@ -3492,7 +3945,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (input.close || input.reopen || input.priority) throw new Error('question_for stands alone (a note giving the reason is fine): it hands the open question on and keeps the request open');
       if (forOwner) {
         const to = this.personNamed(input.question_for, `to move ${w.id}'s question to`);
-        if (!this.isOwnerRole(to.userId)) throw new Error(`${w.id} is ${names(w.requesters)}'s request: another owner moves its question only to an owner, and ${to.displayName} is not one (w3606)`);
+        if (!this.isOwnerRole(to.userId) && !isFor(w, to.userId)) throw new Error(`${w.id} is ${names(w.requesters)}'s request: an owner moves its question only to an owner or its requester, and ${to.displayName} is not one (w3606, w10806)`);
         this.stamp(w, `${owner.displayName} (an owner, on ${names(w.requesters)}'s request) moved its question from ${names(asked)} to ${to.displayName}, in their own words: ${this.ownWords(chat, note)}`);
       }
       const moved = this.handQuestion(chat, w, owner, input.question_for, note, input.already_asked, forOwner, asked, input.words);
@@ -3526,7 +3979,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       w.stalled = undefined;
       // A wrong automatic close, reopened by hand (w340: w50 and w128 on 2026-10-04): it no longer says it was closed.
       // And what was read as "finished" before the reopen no longer counts (w731).
-      what.push(this.reopened(w));
+      what.push(this.reopened(w, this.turnOwnWords(chat, input.words).own ? owner : undefined));
     } else if (w.status === 'stalled' && !input.close) {
       w.status = 'new';
       w.stalled = undefined;
@@ -3590,9 +4043,15 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       settleByHand(w);
       w.status = input.close;
       if (note) w.outcome = clip(note, 300);
-      // w7316: a person's cancel with a reason is a decline of the work: a filing of the same title later is held with it.
-      if (input.close === 'cancelled' && note?.trim()) this.recordDecline({ what: w.title, from: w.id, words: note.trim(), by: owner.displayName, userId: owner.userId, at: this.now().toISOString(), via: 'cancel' });
       what.push(input.close === 'done' ? 'closed as done' : 'cancelled');
+      // w7316: a person's cancel with a reason is a decline of the work: a filing of the same title later is held with it.
+      // w10341: only theirs, in a turn they started or by their click. The orchestrator's own cancel (to file it again with
+      // its attachments, w10339) is no decision of theirs, and kept as one it held the refile and nine sibling requests.
+      if (input.close === 'cancelled' && note?.trim()) {
+        if ((chat.turnFrom ?? chat.lastFrom) === 'human' || this.reactionTurn(chat, { verb: 'close_cancelled', refs: [w.id] }, input.words).own)
+          this.recordDecline({ what: w.title, from: w.id, words: note.trim(), by: owner.displayName, userId: owner.userId, at: this.now().toISOString(), via: 'cancel', own: true });
+        else what.push(`not kept as ${owner.displayName}'s decline, since no message of theirs started this turn (w10341; if they did decide against it, record_decline with their words)`);
+      }
     }
     this.stamp(w, `${owner.displayName}${forOwner ? ` (an owner, on ${names(w.requesters)}'s request, in their own words: ${this.ownWords(chat, note)})` : ''}: ${what.join('; ')}${w.humanAsked ? '' : ' (not in a turn of theirs)'}`);
     this.store.putWork(w);
@@ -3644,8 +4103,89 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   // ---------------------------------------------------------------- questions with buttons (ask_person, w1397)
 
+  /** w9232: hub-side hook that fetches open/recent cards and timers for `userId` from remote project cells. */
+  remotePersonAsks?: (userId: string) => Promise<CrossChatSnapshot[]>;
+  /** w9238: cheap reader-critic pass before a card is shown to a person (wired in server/index.ts; optional in tests). */
+  cardCritic?: CardCritic;
+
+  /** Cross-chat duplicates refused once by crossChatRefusal (w9232): the same call again goes through. */
+  private readonly crossChatDupes = new Set<string>();
+
+  /** Label for a local orchestrator chat in cross-chat notices and lookup (w9232). */
+  private chatLabel(info: Pick<SessionInfo, 'portal'>): string {
+    return info.portal ? 'All projects (master)' : (this.d.projectName ?? this.d.cfg.cellMode?.project ?? 'Final Factory');
+  }
+
+  /** Snapshot of one local orchestrator chat's open cards, recently answered/closed cards (30d), and timers (w9232). */
+  private localSnapshotOf(handle: SessionHandle): CrossChatSnapshot {
+    const nowMs = this.now().getTime();
+    const recent = (handle.info.recentAsks ?? []).filter((r) => {
+      const ms = Date.parse(r.closedAt || r.at) || 0;
+      return ms === 0 || nowMs - ms <= RECENT_ASK_WINDOW_MS;
+    });
+    return {
+      chat: this.chatLabel(handle.info),
+      sessionId: handle.info.id,
+      open: handle.info.openAsks ?? [],
+      recent,
+      timers: this.d.timersOf?.(handle.info.id) ?? [],
+    };
+  }
+
+  /** Snapshot of `userId`'s local project orchestrator chat, for a cell's POST /internal/person-asks endpoint (w9232). */
+  personAsksFor(userId: string): CrossChatSnapshot | undefined {
+    const mine = this.personalOf(userId, false);
+    return mine ? this.localSnapshotOf(mine) : undefined;
+  }
+
+  /** Snapshots of all OTHER orchestrator chats belonging to `person` (local sibling chats + remote project cells, w9232). */
+  private async otherChatsOf(person: Requester, excludeSessionId: string): Promise<CrossChatSnapshot[]> {
+    const local = this.chatsOf(person.userId)
+      .filter((c) => c.info.id !== excludeSessionId)
+      .map((c) => this.localSnapshotOf(c));
+    let remote: CrossChatSnapshot[] = [];
+    if (this.remotePersonAsks) {
+      try {
+        remote = await this.remotePersonAsks(person.userId);
+      } catch {
+        remote = [];
+      }
+    }
+    return [...local, ...remote];
+  }
+
+  /**
+   * w9232: refuse an ask_person card that duplicates an open card, a recently answered/closed card (30 days), or an active
+   * standing timer in another orchestrator chat of the same person. Refused once per asker/match/question so a deliberate
+   * retry goes through if it truly is a different question.
+   */
+  private async crossChatRefusal(asker: string, person: Requester, ask: Ask, input: unknown): Promise<string | undefined> {
+    const others = await this.otherChatsOf(person, asker);
+    if (!others.length) return undefined;
+    const raw = (input ?? {}) as { request?: unknown };
+    const req = extractAskRequestId(ask, typeof raw.request === 'string' ? raw.request : undefined);
+    const match = findCrossChatDuplicate({ ask, ...(req ? { request: req } : {}) }, others, this.now().getTime());
+    if (!match) return undefined;
+    const matchId = match.kind === 'timer' ? `timer:${match.timer.id}` : `${match.kind}:${match.card.seq}`;
+    const key = `${asker}\n${match.chat}\n${matchId}\n${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
+    if (this.crossChatDupes.has(key)) return undefined;
+    this.crossChatDupes.add(key);
+    console.log(`ask_person refused (w9232) for ${person.displayName}: duplicates ${match.kind} in "${match.chat}" (${match.by})`);
+    return formatCrossChatRefusal(person.displayName, match);
+  }
+
+  /** w9232: read-only lookup of a person's open cards, recently answered/closed cards, and active timers in all their OTHER chats. */
+  async otherChatAsks(chat: SessionHandle, input: { query?: unknown; days?: unknown } = {}): Promise<string> {
+    const owner = this.isDispatcher(chat.info) ? undefined : this.ownerOf(chat.info);
+    if (!owner) throw new Error('only a person’s own orchestrator can inspect their other chats');
+    const others = await this.otherChatsOf(owner, chat.info.id);
+    const query = typeof input.query === 'string' ? input.query.trim() : undefined;
+    const days = typeof input.days === 'number' && Number.isFinite(input.days) ? input.days : undefined;
+    return formatOtherChatsLookup(owner.displayName, others, this.now().getTime(), { ...(query ? { query } : {}), ...(days !== undefined ? { days } : {}) });
+  }
+
   /** The orchestrator's ask_person call: checked, and answered so it ends its turn. The page draws the call as buttons. */
-  askWithButtons(chat: SessionHandle, input: unknown): string {
+  async askWithButtons(chat: SessionHandle, input: unknown): Promise<string> {
     const owner = this.isDispatcher(chat.info) ? undefined : this.ownerOf(chat.info);
     if (!owner) throw new Error('only a person’s own orchestrator asks with buttons');
     const checked = checkAsk(input);
@@ -3661,10 +4201,36 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (again) throw new Error(again);
     const copy = this.cardCopyRefusal(chat.info.id, owner, checked.ask, input);
     if (copy) throw new Error(copy);
+    // w9232: cross-chat duplicate guard across all of this person's other orchestrator chats (open, recent 30d, active timers).
+    const cross = await this.crossChatRefusal(chat.info.id, owner, checked.ask, input);
+    if (cross) throw new Error(cross);
     const settled = this.settledByNotes(owner, checked.ask, input);
     if (settled) throw new Error(settled);
     const missing = this.previewsMissing(checked.ask, input, owner.displayName);
     if (missing) throw new Error(missing);
+    // w9238: every still/clip on an ask_person card must be published to the portal, never a local machine path,
+    // and review cards must ask one decision, caption stills with what to look at, and state option costs.
+    const reviewRoot = reviewRootOf(this.d.cfg);
+    const localMedia = [checked.ask.question, ...checked.ask.options.map((o) => o.description)]
+      .flatMap((t) => splitMedia(t).media.map((m) => m.url))
+      .find((u) => outsideReview(u, reviewRoot));
+    if (localMedia) {
+      console.log(`ask_person refused (w9238) for ${owner.displayName}: unpublished local media "${localMedia}"`);
+      throw new Error(`"${localMedia}" is on a worker machine, not published to the portal, so the card would show no picture (w9238). Ask the worker to publish it with publish_review and use the /srv/fff/review/... path. Nothing was shown.`);
+    }
+    const reviewBad = cardReviewProblem([checked.ask], { about: checked.ask.about, reviewRoot });
+    if (reviewBad) {
+      console.log(`ask_person refused (w9238) for ${owner.displayName}: ${reviewBad.slice(0, 160)}`);
+      throw new Error(`${reviewBad} Nothing was shown: call ask_person again with it.`);
+    }
+    // w9238: cheap reader-critic pass ("Can I decide from this card alone? What's missing or extra?").
+    if (this.cardCritic) {
+      const verdict = await this.cardCritic.review(chat.info.id, owner.userId, checked.ask);
+      if (!verdict.ok && verdict.reason) {
+        console.log(`ask_person refused by card critic (w9238) for ${owner.displayName}: ${verdict.reason.slice(0, 160)}`);
+        throw new Error(`Card review check failed (w9238): ${verdict.reason} Fix the card and call ask_person again. Nothing was shown.`);
+      }
+    }
     const pick = checked.ask.options[0].recommended ? `, ${checked.ask.options[0].label} recommended` : '';
     const media = cardMedia(checked.ask);
     const shown = `Shown to ${owner.displayName} as ${checked.ask.options.length} buttons${pick}, and a last "Chat more about this" that only opens their reply box.${media.size ? ` The card shows its ${media.size} still${media.size === 1 ? '' : 's'} and clips itself: do not show them again in a message (w2664).` : ''} End your turn now. Their click arrives as their own message (their words are the label, your question quoted under the reply mark), in their own turn; they may also just type. Do not ask it again in text.`;
@@ -3745,8 +4311,28 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       this.cardShown.delete(sid);
       const reply = splitReply(e.text, NOTE_MARKS);
       const seq = reply.quote?.seq;
-      // w6813: a reply that only asks back answers nothing: its card stays open until it is answered or closed.
-      if (seq !== undefined) this.closeAsks(sid, (a) => a.seq === seq && !onlyAsksBack(reply.words, a.ask));
+      // w6813 & w9238: a reply that only asks back answers nothing and is counted on the card for ask-back rate tracking.
+      if (seq !== undefined) {
+        const info = this.sessions.sessions.get(sid)?.info ?? this.store.sessions.get(sid);
+        let askedBackHit = false;
+        for (const a of info?.openAsks ?? []) {
+          if (a.seq === seq && onlyAsksBack(reply.words, a.ask)) {
+            a.askedBack = (a.askedBack ?? 0) + 1;
+            askedBackHit = true;
+            console.log(`ask_person ask-back (w9238) on #${seq}: "${clip(reply.words.trim(), 120)}"`);
+          }
+        }
+        if (askedBackHit && info) this.store.putSession(info);
+        this.closeAsks(
+          sid,
+          (a) => a.seq === seq && !onlyAsksBack(reply.words, a.ask),
+          {
+            outcome: 'answered',
+            answer: clip(reply.words.trim(), 300),
+            typedReply: (a) => chosenIn(a.ask, e.text, NOTE_MARKS) === undefined,
+          },
+        );
+      }
       if (seq !== undefined) this.closeForYou(sid, (m) => m.seq === seq);
     }
   }
@@ -3799,16 +4385,40 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.store.putSession(info);
   }
 
-  /** Close the open questions of chat `sid` that `which` picks; returns how many went. */
-  private closeAsks(sid: string, which: (a: OpenAsk) => boolean): number {
+  /** Close the open questions of chat `sid` that `which` picks; returns how many went. When `record` is set, keeps them in `recentAsks` (w9232). */
+  private closeAsks(sid: string, which: (a: OpenAsk) => boolean, record?: { outcome: 'answered' | 'closed'; answer?: string; typedReply?: (a: OpenAsk) => boolean }): number {
     const info = this.sessions.sessions.get(sid)?.info ?? this.store.sessions.get(sid);
     const before = info?.openAsks ?? [];
     const kept = before.filter((a) => !which(a));
     if (!info || kept.length === before.length) return 0;
+    const closed = before.filter((x) => !kept.includes(x));
     info.openAsks = kept.length ? kept : undefined;
+    if (record) {
+      const nowIso = this.now().toISOString();
+      const nowMs = this.now().getTime();
+      const prev = (info.recentAsks ?? []).filter((r) => {
+        const ms = Date.parse(r.closedAt || r.at) || 0;
+        return ms === 0 || nowMs - ms <= RECENT_ASK_WINDOW_MS;
+      });
+      const added: RecentAsk[] = closed.map((a) => {
+        const typed = record.typedReply ? record.typedReply(a) : false;
+        return {
+          seq: a.seq,
+          at: a.at,
+          closedAt: nowIso,
+          ask: a.ask,
+          ...(a.request ? { request: a.request } : {}),
+          outcome: record.outcome,
+          ...(record.answer ? { answer: clip(record.answer.trim(), 300) } : {}),
+          ...(a.askedBack ? { askedBack: a.askedBack } : {}),
+          ...(typed ? { typedReply: true } : {}),
+        };
+      });
+      info.recentAsks = [...prev, ...added].slice(-RECENT_ASKS_KEPT);
+    }
     this.store.putSession(info);
-    for (const a of before.filter((x) => !kept.includes(x))) this.handUpCardAnswered(a, info.requestedBy);
-    return before.length - kept.length;
+    for (const a of closed) this.handUpCardAnswered(a, info.requestedBy);
+    return closed.length;
   }
 
   /**
@@ -3841,7 +4451,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const hit = about.filter((a) => asksAnsweredBy([a.ask], note).length);
     const go = hit.length ? hit : about.length === 1 ? about : [];
     const twins = record ? (chat.info.openAsks ?? []).filter((a) => !go.includes(a) && asksWhatItAsks(a.ask, record)) : [];
-    if (go.length || twins.length) this.closeAsks(chat.info.id, (a) => go.includes(a) || twins.includes(a));
+    if (go.length || twins.length) this.closeAsks(chat.info.id, (a) => go.includes(a) || twins.includes(a), { outcome: 'answered', answer: clip(note.trim(), 300) });
   }
 
   /**
@@ -3863,7 +4473,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (r && !opts.keepRecord) r.answered = { by, at: this.now().toISOString(), ...(w.outcome ? { outcome: w.outcome } : {}) };
     let cards = 0;
     for (const p of asked) {
-      for (const chat of this.chatsOf(p.userId)) cards += this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= since);
+      for (const chat of this.chatsOf(p.userId)) cards += this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= since, { outcome: 'closed', answer: `settled by ${by}` });
     }
     if (!asked.length) return { asked, line: `it settles the question asked at ${(q?.at ?? r!.at).slice(11, 16)} UTC (w3615)` };
     return { asked, line: `it settles the question that waited on ${names(asked)} (asked ${(q?.at ?? r!.at).slice(11, 16)} UTC): nothing waits on ${asked.length > 1 ? 'them' : 'their answer'} now${cards ? `, and ${cards > 1 ? `${cards} cards about it are` : 'their card about it is'} withdrawn` : ''} (w3615)` };
@@ -3912,13 +4522,16 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       return `${qs}${fy}Call close_question with the seq of the one to close.`;
     }
     if (this.closeForYou(chat.info.id, (m) => m.seq === seq)) return `Closed #${seq} (${why}): it left the list over your person's message box.`;
-    if (!this.closeAsks(chat.info.id, (a) => a.seq === seq)) {
+    if (!this.closeAsks(chat.info.id, (a) => a.seq === seq, { outcome: 'closed', answer: why })) {
       const openList = [...open, ...waiting].map((a) => a.seq).join(', ') || 'none open';
       const later = this.store.readTranscriptFrom(chat.info.id, seq);
       const ev = later.find((e) => e.seq === seq);
+      // w9430: a [for you] message of this chat that is not waiting any more was taken off the list already: they replied to
+      // it, or cleared it from the bubble over their message box (readPersonMessages), maybe after FF Factory listed it with
+      // their message. Nothing is left to close, so that is the answer, not an error.
       if (ev?.kind === 'assistant' && splitForYou(ev.text).forYou) {
         const replied = later.some((e) => e.kind === 'user' && e.from === 'human' && splitReply(e.text, NOTE_MARKS).quote?.seq === seq);
-        if (replied) throw new Error(`#${seq} is already closed by their reply (no close_question needed; open now: ${openList})`);
+        return `#${seq} is off your person's list, ${replied ? 'already closed by their reply' : 'already cleared by them from the bubble over their message box'}. Nothing to close (open now: ${openList}).`;
       }
       throw new Error(`#${seq} is not an open question or [for you] message of yours (${openList})`);
     }
@@ -4138,6 +4751,19 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!chat) return 'no such chat';
     const r = this.turnOwnWords(chat, quoted, o);
     return r.own ? undefined : r.hint.replace(/^; /, '');
+  }
+
+  /**
+   * w10807: Strictly verify that `quoted` appears verbatim in a `from: 'human'` message of this chat's current turn
+   * (so cross-orchestrator hops can carry a harness-signed proof that the person actually wrote those words).
+   */
+  verifyHumanWords(chatId: string, quoted: string): boolean {
+    const chat = this.sessions.sessions.get(chatId);
+    if (!chat) return false;
+    if ((chat.turnFrom ?? chat.lastFrom) !== 'human') return false;
+    const q = quoted.trim();
+    if (!q) return false;
+    return inPersonWords(q, this.turnPersonMessages(chat));
   }
 
   /** The person's own messages in the current turn (w5507): from the one that opened it on, `from` 'human' only. */
@@ -4500,14 +5126,23 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.toPeople([d.by], `[conditional decision] Dropped ${d.id} on ${w.id} "${clip(w.title, 80)}" (${actionName(d.action)} when ${conditionName(d.when)}): ${why}, so it was not carried out. It was ${theirs}. Tell ${d.by.displayName} in a line; it is theirs to decide again.`);
   }
 
-  /** A closed request is reopened (w731): its earlier DONEs and PR links no longer count (work.ts reopenWork). Returns the log's words. */
-  private reopened(w: WorkItem): string {
+  /**
+   * A closed request is reopened (w731): its earlier DONEs and PR links no longer count (work.ts reopenWork). Returns the
+   * log's words. w10341: the decline its cancel recorded goes too, so nothing about it is held any more; a decline that is
+   * known to be a person's own goes only when that person (`by`) reopens it in their own words, and is named otherwise.
+   */
+  private reopened(w: WorkItem, by?: Requester): string {
+    const { gone, kept } = this.store.declines.withdraw(w, by?.userId);
+    if (gone.length) console.log(`ledger: ${w.id} reopened: decline${gone.length > 1 ? 's' : ''} ${gone.map((d) => d.id).join(', ')} withdrawn (w10341)`);
+    const declines =
+      (gone.length ? `; its decline ${gone.map((d) => d.id).join(', ')} is withdrawn (w10341)` : '') +
+      (kept.length ? `; ${kept.map((d) => `${d.by}'s decline ${d.id}`).join(', ')} still holds a new filing of it, until their own words ask for it (w10341)` : '');
     const had = gatesOf(w).length;
     const dropped = reopenWork(w, this.now().toISOString());
     const prs = dropped.length ? `PR${dropped.length > 1 ? 's' : ''} ${dropped.map((n) => `#${n}`).join(', ')} and ` : '';
     const gates = gatesOf(w);
     const back = gates.length && !had ? `; blocked again on ${gatesName(gates, this.now().getTime())}, the gate${gates.length > 1 ? 's' : ''} its close dropped (w5316)${gates.some((g) => g.mergeOnGreen) ? ', merge on green' : ''}` : '';
-    return `reopened (its earlier ${prs}DONEs no longer count: it closes again only on a DONE or a PR opened and merged after this)${back}`;
+    return `reopened (its earlier ${prs}DONEs no longer count: it closes again only on a DONE or a PR opened and merged after this)${back}${declines}`;
   }
 
   /**
@@ -4547,6 +5182,19 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.stamp(w, `${by}: ${window ? 'draws a window' : 'runs headless'}, said outright (w4868; it read as ${was ? 'drawing a window' : 'headless'}): ${clip(note.trim(), 200)}`);
     this.store.putWork(w);
     return window ? `${w.id} draws a window now (w4868): it never goes on a computer whose screen is locked, and waits Queued for one whose screen is unlocked.` : `${w.id} runs headless now (w4868), whatever its words say: a computer whose screen is locked takes it.`;
+  }
+
+  /**
+   * w10337: say outright whether a request builds an FFU checkout (decide_work ffu_build): isFfuCargoWork then reads neither its
+   * repo nor its words. One that builds none takes no ffu build slot and is not held to the disk space of a cold cargo build.
+   */
+  setFfuBuildMark(w: WorkItem, build: boolean, by: string, note: string): string {
+    const was = isFfuCargoWork(w);
+    w.ffuBuildMark = { build, at: this.now().toISOString(), by, note: clip(note.trim(), 300) };
+    this.roomFlags.delete(w.id);
+    this.stamp(w, `${by}: ${build ? 'builds an FFU checkout' : 'builds no FFU checkout'}, said outright (w10337; it read as ${was ? 'FFU build work' : 'no FFU build work'}): ${clip(note.trim(), 200)}`);
+    this.store.putWork(w);
+    return build ? `${w.id} is FFU build work now (w10337): it needs an ffu build slot and room for a cold cargo build.` : `${w.id} builds no FFU checkout now (w10337), whatever its repo or words say: it takes no ffu build slot, and only the ordinary disk warning line holds for it.`;
   }
 
   /**
@@ -4597,6 +5245,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (nbPin) throw new Error(`${workBarText(m, nbPin)}. ${w.id} is not pinned to ${m}: pin it to another computer, or not at all.`);
     w.machinePin = { ids: [m], why: `the dispatcher: ${clip(note.trim(), 280)}` };
     w.awayKept = undefined;
+    // w9287: align queuedFor.needs with the new pin immediately so nothing sees stale needs.
+    if (w.status === 'queued') w.queuedFor = { at: w.queuedFor?.at ?? w.createdAt, needs: [m] };
     this.roomFlags.delete(w.id);
     this.stamp(w, `pinned to ${m} by the dispatcher: ${clip(note.trim(), 200)}`);
     this.store.putWork(w);
@@ -4758,7 +5408,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const verb = input.reopen ? 'reopened' : input.close === 'done' ? 'closed as done' : 'cancelled';
     // Like a person's own close or reopen, it is final: no automatic-close mark survives it (w370).
     if (input.reopen) {
-      this.reopened(w);
+      this.reopened(w, own ? by : undefined);
       w.status = reopenedStatus(w);
       w.stalled = undefined;
       if (own) this.takeOver(w, by, `${by.displayName} reopened it`);
@@ -4791,22 +5441,22 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    */
   private ownerActsForOwner(chat: SessionHandle, by: Requester, w: WorkItem, input: UpdateInput): boolean {
     if (input.close || input.reopen || input.assign_to) return false;
-    if (!this.isOwnerRole(by.userId) || !w.requesters.every((r) => this.isOwnerRole(r.userId)) || !this.isOwnerRole(w.requestedBy.userId)) return false;
+    // w3606 / w10806: any project owner may answer/move questions, reprioritize, or set/lift a hold on another person's
+    // request (owner or member) in their own words, with attribution recorded and the requester's orchestrator notified.
+    if (!this.isOwnerRole(by.userId)) return false;
     const open = !['done', 'cancelled'].includes(w.status) && (w.status === 'question' || !!w.question || !!w.flag || (!!w.needsYou && !w.needsYou.answered));
-    const answer = !!input.note?.trim() && open && !input.priority && !input.question_for;
-    if (!answer && !input.priority && !input.question_for) return false;
+    const answer = !!input.note?.trim() && open && !input.priority && !input.question_for && !input.hold;
+    if (!answer && !input.priority && !input.question_for && !input.hold) return false;
     const whose = `${names(w.requesters)}'s`;
-    const act = input.question_for ? 'moves its question' : input.priority ? 'changes its priority' : 'answers its question';
+    const act = input.question_for ? 'moves its question' : input.priority ? 'changes its priority' : input.hold ? 'changes its hold' : 'answers its question';
     const mine = this.turnOwnWords(chat, input.words);
     if (!mine.own) {
-      // A note alone outside their turn stays a note (w677); a priority or a move waits for their own words. A turn a
+      // A note alone outside their turn stays a note (w677, w10806); a priority, hold or move waits for their own words. A turn a
       // relayed message joined takes their words quoted (w5507).
       if (answer) return false;
       throw new GateRefused(`${w.id} is ${whose} request, not ${by.displayName}'s: ${by.displayName}'s orchestrator ${act} only on ${by.displayName}'s own words (w3606)${mine.hint}`);
     }
     if (input.priority && input.question_for) throw new Error('question_for stands alone (a note giving the reason is fine): it hands the open question on and keeps the request open');
-    const asked = questionFor(w);
-    if ((answer || input.question_for) && !asked.every((r) => this.isOwnerRole(r.userId))) throw new Error(`${w.id}'s question waits on ${names(asked)}, not on an owner: it stays theirs (w3606: owners answer or move only each other's questions)`);
     return true;
   }
 
@@ -4842,7 +5492,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const whose = `${names(w.requesters)}'s`;
     const note = text?.trim();
     if (!note) throw new Error(`${w.id} is ${whose} request, not ${by.displayName}'s: another owner may add a note to it, or close or reopen it (with a note saying why)`);
-    if (!this.isOwnerRole(w.requestedBy.userId)) throw new Error(`${w.id} is ${whose} request, not ${by.displayName}'s: an owner adds notes only to another owner's request; for anything else, request_work (related_ids: ["${w.id}"])`);
+    // w10806: project owners may add notes to member requests as well as other owners' requests, with attribution and notification.
     const problem = updateProblem(w, {}, this.now().getTime());
     if (problem) throw new Error(problem);
     this.spend(chat, by, `note on ${w.id}`);
@@ -4920,7 +5570,10 @@ ${note}`, 'orchestrator', undefined, { requestedBy: asRequester(by) });
       if (!on.length) this.noteNobodyToTell(x, waiter, g);
       for (const sid of on) {
         const s = this.store.sessions.get(sid);
-        if (!s || s.kind !== 'worker' || s.status === 'error' || s.waitingOn || !servedBy(sid, all).has(x.id) || out.includes(sid) || told.has(sid)) continue;
+        // w10073: never queue report-wait notices onto a worker currently mid-turn (status === 'running'): if that turn
+        // finishes with DONE, every waiter unblocks from the finished report without waking the worker again (w10136's
+        // 2d7d4d24 was woken ~30 times after DONE). If the turn ends still-open, retellReportWaits batches them into one turn.
+        if (!s || s.kind !== 'worker' || s.status === 'error' || s.status === 'running' || s.waitingOn || !servedBy(sid, all).has(x.id) || out.includes(sid) || told.has(sid)) continue;
         try {
           this.sessions.send(sid, `[about ${x.id} "${clip(x.title, 80)}"]
 ${waiter.id} ("${clip(waiter.title, 80)}") is blocked until a report of yours on ${x.id} carries: ${g.what}.
@@ -4960,19 +5613,68 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * each look. Returns the waiting requests and whom it told.
    */
   retellReportWaits(): [string, string][] {
+    const all = [...this.store.work.values()];
     const did: [string, string][] = [];
-    for (const w of [...this.store.work.values()]) {
+    // w10073: batch multiple blocked requests waiting on the same (x.id, worker) into a single message so the worker
+    // handles all of them in one turn instead of waking once per blocked request.
+    const groups = new Map<string, { x: WorkItem; sid: string; items: { waiter: WorkItem; gate: WorkBlocker }[] }>();
+    for (const w of all) {
       if (w.status !== 'blocked') continue;
       const gates = gatesOf(w).filter((g) => g.kind === 'request' && g.on === 'report' && !!g.ref);
-      if (!gates.length) continue;
-      const told = this.tellReportWaited(w, gates);
-      if (told.length) did.push([w.id, `told ${told.join(', ')} to mark its result "For ${w.id}:" (w3289)`]);
+      for (const g of gates) {
+        const x = this.store.work.get(g.ref!.toLowerCase());
+        if (!x || !isOpen(x)) continue;
+        const told = toldOf(g, x, w.id);
+        const still = this.stillOn(x);
+        const live = still.filter((sid) => this.store.sessions.get(sid)?.status !== 'stopped');
+        const on = live.length ? live : newestFirst(x).filter((sid) => still.includes(sid)).slice(0, 1);
+        if (!on.length) {
+          this.noteNobodyToTell(x, w, g);
+          continue;
+        }
+        for (const sid of on) {
+          const s = this.store.sessions.get(sid);
+          if (!s || s.kind !== 'worker' || s.status === 'error' || s.status === 'running' || s.waitingOn || !servedBy(sid, all).has(x.id) || told.has(sid)) continue;
+          const key = `${x.id}\0${sid}`;
+          let grp = groups.get(key);
+          if (!grp) {
+            grp = { x, sid, items: [] };
+            groups.set(key, grp);
+          }
+          if (!grp.items.some((it) => it.waiter.id === w.id && it.gate === g)) grp.items.push({ waiter: w, gate: g });
+        }
+      }
+    }
+    for (const { x, sid, items } of groups.values()) {
+      if (items.length === 1) {
+        const { waiter, gate } = items[0]!;
+        const told = this.tellReportWaited(waiter, [gate]);
+        if (told.length) did.push([waiter.id, `told ${told.join(', ')} to mark its result "For ${waiter.id}:" (w3289)`]);
+        continue;
+      }
+      const list = items.map(({ waiter, gate }) => `- ${waiter.id} ("${clip(waiter.title, 80)}"): ${gate.what}`).join('\n');
+      try {
+        this.sessions.send(sid, `[about ${x.id} "${clip(x.title, 80)}"]
+${items.length} requests are blocked until a report of yours on ${x.id} carries what they wait for:
+${list}
+${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line "For <id>: <the result, or where it is>" and its "DONE: ${x.id}", or every leg's "DONE: ${x.id}", unblocks each; another leg's turn end never does, whatever it says.` : `When one does, put a line "For <id>: <the result, or where it is>" in that report (one per ready request): that line, or your "DONE: ${x.id}", unblocks them. They need not wait for your DONE or for an after-check still open on ${x.id}: once what they wait for has happened, write the lines in one reply (w3289/w10073).`} A "${x.id}: still open:" progress line does not. If any have happened already, end this turn with those lines now. Nothing else changes: carry on with your work, and a check-in you set stays set.`, 'system');
+      } catch {
+        continue;
+      }
+      for (const { waiter, gate } of items) {
+        const told = toldOf(gate, x, waiter.id);
+        gate.told = [...told, sid].slice(-20);
+        this.stamp(x, `${waiter.id} waits on its report (${gate.what}): told ${sid} to mark it "For ${waiter.id}:"`);
+        this.store.putWork(waiter);
+        did.push([waiter.id, `told ${sid} to mark its result "For ${waiter.id}:" (w3289)`]);
+      }
+      this.store.putWork(x);
     }
     return did;
   }
 
   /** The dispatcher decides about a request (decide_work); the requesters' orchestrators get the reply. */
-  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; seat?: 'game' | 'agent'; pin?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined>; _autoDispatch?: boolean }): string {
+  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; ffu_build?: boolean; seat?: 'game' | 'agent'; pin?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined>; _autoDispatch?: boolean }): string {
     let keptBefore: WorkBlocker[] = [];
     const w = this.requireWork(input.id);
     if (w.approval?.state === 'pending') throw new Error(`${w.id} waits for a person to approve it (intake); it is not yours to decide yet`);
@@ -4992,6 +5694,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (input.window !== undefined) {
       const decided = this.decide({ ...input, window: undefined });
       return `${this.setWindowMark(this.requireWork(input.id), input.window, 'dispatcher', input.note)} ${decided}`.trim();
+    }
+    // w10337: whether it builds an FFU checkout, said outright: isFfuCargoWork reads no words for it after this.
+    if (input.ffu_build !== undefined) {
+      const decided = this.decide({ ...input, ffu_build: undefined });
+      return `${this.setFfuBuildMark(this.requireWork(input.id), input.ffu_build, 'dispatcher', input.note)} ${decided}`.trim();
     }
     // w6931: what it needs of a computer, said outright: start_agent places it by this after.
     if (input.seat !== undefined) {
@@ -5497,15 +6204,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * not 0b5f813d that set the gate, and nobody merged the PR.
    */
   private gateOwner(w: WorkItem, gates: readonly WorkBlocker[]): { sid: string; gone?: string } | undefined {
-    const exists = (sid: string) => !!this.store.sessions.get(sid) && onRequest(w, sid);
-    const setters = [...new Set(gates.map(gateSetter).filter((x): x is string => !!x))];
-    const setter = setters.find(exists);
-    if (setter) return { sid: setter };
-    // w1126: a usage hold stopped a worker that has work in hand (w1116..w1124 waited two hours for someone to message them):
-    // its end resumes that worker as CI's and a deploy's do; with none, the dispatcher starts the request.
-    if (!setters.length && !gates.some((g) => g.kind === 'ci' || g.kind === 'deploy' || g.kind === 'usage')) return undefined;
-    const sid = newestFirst(w).find(exists);
-    return sid ? { sid, ...(setters.length ? { gone: setters[0] } : {}) } : undefined;
+    return gateOwnerOf(w, gates, (sid) => !!this.store.sessions.get(sid));
   }
 
   /**
@@ -5519,6 +6218,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const owner = this.gateOwner(w, gates);
     if (!owner) return [];
     const sid = owner.sid;
+    // w10144: when a handed-up follow-up clears while the parent worker's machine is offline, do not queue a wake on
+    // the offline machine — return [] so unblock hands the parent back to the dispatcher to place on an online machine.
+    const isHandUpGate = gates.some((g) => g.kind === 'request' && !!g.ref && !!w.handedUp?.filed.some((x) => x.toLowerCase() === g.ref!.toLowerCase()));
+    const ownerSession = this.store.sessions.get(sid);
+    if (isHandUpGate && ownerSession?.machineId && this.d.machineOnline?.(ownerSession.machineId) === false) return [];
     // w2433: a worker its machine's drop stopped mid-turn. One whose process lived through the drop runs on: nothing to resume.
     const cutOff = gates.filter((g) => g.kind === 'machine' && g.by === `worker ${sid}`);
     const status = this.store.sessions.get(sid)?.status;
@@ -5829,9 +6533,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * (a hold id): lift it; the blocker watch gives the waits back, staggered. With neither: list the holds.
    * An owner's own orchestrator sets it as that owner; the dispatcher only for an owner its conversation shows asking (`for`).
    */
-  ciHold(chat: SessionHandle, input: { repo?: string; prs?: number[]; request?: string; why?: string; for?: string; lift?: string; words?: string }): string {
+  ciHold(chat: SessionHandle, input: { repo?: string; prs?: number[]; request?: string; why?: string; for?: string; lift?: string; words?: string; mode?: 'mass-merge'; merged?: string }): string {
     const owner = this.ownerOf(chat.info);
-    const all = [...this.store.work.values()].flatMap((w) => (w.ciHolds ?? []).map((h) => ({ w, h })));
+    const all = this.allCiHolds();
     // A hold parks every person's CI waits in the repo: only an owner sets or lifts one, through their own orchestrator or
     // the dispatcher acting for them (`for`, a person of this portal).
     // The dispatcher acts only in a turn that person started by writing to it, with no relayed text joined
@@ -5853,22 +6557,39 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (!this.isOwnerRole(person.userId)) throw new Error(`a repo-wide CI hold parks every person's CI waits in the repo: only an owner can ${doing} one, and ${person.displayName} is not one`);
       return owner ? owner.displayName : `the dispatcher, for ${person.displayName}`;
     };
+    // w9701: a mass merge's batch merged: one trunk check now (FF Factory dispatches it), and the hold clears once it passes.
+    // Not a start: the orchestrator running the batch marks it, without its owner's words (the hold was theirs already).
+    if (input.merged?.trim()) {
+      const id = input.merged.trim().toLowerCase();
+      const hit = all.find(({ h }) => h.id === id);
+      if (!hit || hit.h.kind !== 'mass-merge') throw new Error(`merged: the id of a mass merge${all.some(({ h }) => h.kind === 'mass-merge' && !h.cleared) ? `; there is ${all.filter(({ h }) => h.kind === 'mass-merge' && !h.cleared).map(({ h }) => h.id).join(', ')}` : '; none holds'}`);
+      if (hit.h.cleared) return `${hit.h.id} already cleared (${hit.h.cleared.why}).`;
+      if (hit.h.phase === 'checking') return `${hit.h.id} was marked merged at ${hit.h.mergedAt}; ${trunkOf(hit.h)}'s check runs (once a ${trunkOf(hit.h)} commit).`;
+      hit.h.phase = 'checking';
+      hit.h.mergedAt = this.now().toISOString();
+      this.saveCiHold(hit.h);
+      return `Marked ${hit.h.id} merged. Within 2 min FF Factory stops cancelling ${trunkOf(hit.h)}'s runs and dispatches ${repoCi(hit.h.repo)?.trunkCheck.workflow ?? 'its CI'} on ${trunkOf(hit.h)} once; PR checks stay held. If it fails, clean-up PRs fix ${trunkOf(hit.h)} (mark each [fixes-trunk] in its title or with the fixes-trunk label so its CI runs): each new ${trunkOf(hit.h)} commit gets one check while it is red. The hold clears when one passes, and each held worker is woken once, one a minute, to merge ${trunkOf(hit.h)} and push.`;
+    }
     if (input.lift?.trim()) {
       const who = whoFor('lift');
       const id = input.lift.trim().toLowerCase();
       const hit = all.find(({ h }) => h.id === id);
       if (!hit) throw new Error(`no CI hold "${input.lift}"${all.length ? `; there are ${all.map(({ h }) => h.id).join(', ')}` : ''}`);
       if (hit.h.cleared) return `${hit.h.id} already cleared (${hit.h.cleared.why}).`;
-      hit.h.cleared = { at: this.now().toISOString(), why: `${who} lifted it${input.why?.trim() ? ` ("${clip(input.why.trim(), 160)}")` : ''}` };
-      this.stamp(hit.w, `CI hold ${hit.h.id} lifted by ${who}`);
-      this.store.putWork(hit.w);
+      this.clearCiHold(hit.h, `${who} lifted it${input.why?.trim() ? ` ("${clip(input.why.trim(), 160)}")` : ''}`);
       const held = [...this.store.work.values()].filter((w) => w.ciHeld?.hold === hit.h.id).length;
-      return `Lifted ${hit.h.id}. ${held} held request${held === 1 ? '' : 's'} get${held === 1 ? 's' : ''} its CI wait back, one every ${CI_HOLD_STAGGER_MS / 1000} s.`;
+      return waitsForTrunk(hit.h)
+        ? `Lifted ${hit.h.id}. ${held} held request${held === 1 ? '' : 's'} ${held === 1 ? 'is' : 'are'} woken, one every ${CI_HOLD_STAGGER_MS / 1000} s, to merge ${trunkOf(hit.h)} and push once.`
+        : `Lifted ${hit.h.id}. ${held} held request${held === 1 ? '' : 's'} get${held === 1 ? 's' : ''} its CI wait back, one every ${CI_HOLD_STAGGER_MS / 1000} s.`;
     }
     if (!input.repo && !input.prs?.length) {
       const live = all.filter(({ h }) => !h.cleared || this.now().getTime() - Date.parse(h.cleared.at) < 86_400_000);
-      return live.length ? live.map(({ w, h }) => `- ${ciHoldLine(h)} (on ${w.id}; ${[...this.store.work.values()].filter((x) => x.ciHeld?.hold === h.id).length} held)`).join('\n') : 'No CI holds.';
+      const holds = live.length ? live.map(({ w, h }) => `- ${ciHoldLine(h)} (${w ? `on ${w.id}` : "FF Factory's own"}; ${[...this.store.work.values()].filter((x) => x.ciHeld?.hold === h.id).length} held)`).join('\n') : 'No CI holds.';
+      // w9702: the CI priority queue of each repo, in order, below the holds.
+      const queue = this.ciQueueListing?.();
+      return queue ? `${holds}\n\n${queue}` : holds;
     }
+    if (input.mode === 'mass-merge') return this.startMassMerge(input, whoFor('start a mass merge with'), all);
     const who = whoFor('set');
     const problem = ciHoldProblem(input);
     if (problem) throw new Error(problem);
@@ -5876,8 +6597,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (!w) throw new Error(`request: the open request this hold serves (the one whose PRs go first, or that cancelled the runs)${input.request ? `; ${input.request} is not in the ledger` : ''}`);
     if (workClosed(w)) throw new Error(`${w.id} is ${w.status}: a hold is kept on an open request, and lifts when it closes`);
     const repo = input.repo!.trim();
-    const same = all.find(({ h }) => !h.cleared && h.repo.toLowerCase() === repo.toLowerCase());
-    if (same) throw new Error(`${same.h.id} already holds PR CI on ${same.h.repo} (${prList(same.h.prs)}): lift it first (lift "${same.h.id}"), then set the new one`);
+    // A trunk-red hold (FF Factory's own) may hold beside it: it holds different runs and clears by itself.
+    const same = all.find(({ h }) => !h.cleared && h.kind !== 'trunk-red' && h.repo.toLowerCase() === repo.toLowerCase());
+    if (same) throw new Error(`${same.h.id} already holds PR CI on ${same.h.repo} (${holdWaitsFor(same.h)}): lift it first (lift "${same.h.id}"), then set the new one`);
     const prs = [...new Set(input.prs!)];
     const seq = Math.max(0, ...(w.ciHolds ?? []).map((h) => Number(/\.h(\d+)$/.exec(h.id)?.[1] ?? 0))) + 1;
     const h: CiHold = { id: `${w.id}.h${seq}`, repo, prs, by: who, why: clip(input.why!.trim(), 400), at: this.now().toISOString() };
@@ -5890,6 +6612,454 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
+   * w9701: an operator's mass merge of a repo (docs/orchestrators.md "Mass merge mode"), the ci_hold tool's mode
+   * "mass-merge": only on an owner's own words (whoFor), never by FF Factory itself. Kept on the batch request; holds every
+   * PR CI wait in the repo at once (as a w7945 hold with no PRs), and server/trunkWatch.ts cancels the repo's PR gate runs and
+   * the trunk's own runs while it merges. Merging itself is never held or slowed.
+   */
+  private startMassMerge(input: { repo?: string; prs?: number[]; request?: string; why?: string }, who: string, all: { h: CiHold; w?: WorkItem }[]): string {
+    const c = repoCi(input.repo);
+    if (!c) throw new Error(`repo: a mass merge needs a repo whose CI FF Factory knows (${['Final-Factory/ffu', 'Final-Factory/FinalFactory'].join(', ')})${input.repo ? `; not "${input.repo}"` : ''}`);
+    if (!input.why?.trim()) throw new Error("why: the operator's words that called for the mass merge");
+    const w = input.request ? this.store.work.get(input.request.trim().toLowerCase()) : undefined;
+    if (!w) throw new Error(`request: the open batch request whose worker merges the pull requests${input.request ? `; ${input.request} is not in the ledger` : ''}`);
+    if (workClosed(w)) throw new Error(`${w.id} is ${w.status}: a mass merge is kept on the open batch request, and ends when it closes`);
+    const same = all.find(({ h }) => !h.cleared && h.kind !== 'trunk-red' && h.repo.toLowerCase() === c.repo.toLowerCase());
+    if (same) throw new Error(`${same.h.id} already holds PR CI on ${same.h.repo} (${holdWaitsFor(same.h)}): lift it first (lift "${same.h.id}"), then start the mass merge`);
+    const seq = Math.max(0, ...(w.ciHolds ?? []).map((h) => Number(/\.h(\d+)$/.exec(h.id)?.[1] ?? 0))) + 1;
+    const h: CiHold = { id: `${w.id}.h${seq}`, repo: c.repo, prs: [...new Set(input.prs ?? [])], by: who, why: clip(input.why.trim(), 400), at: this.now().toISOString(), kind: 'mass-merge', phase: 'merging' };
+    w.ciHolds = [...(w.ciHolds ?? []).filter((x) => !x.cleared || this.now().getTime() - Date.parse(x.cleared.at) < 7 * 86_400_000), h];
+    this.stamp(w, `Mass merge ${h.id} started by ${who}: PR CI on ${c.repo} held, its runs and ${c.trunk}'s cancelled while the batch merges ("${clip(h.why, 160)}")`);
+    this.store.putWork(w);
+    console.log(`ledger: ${ciHoldLine(h)}`);
+    const { held, told } = this.applyCiHold(h);
+    return `Started mass merge ${h.id} on ${c.repo}. ${held.length ? `Held now: ${held.join(', ')}` : 'No request is Blocked on CI there now'}${told.length ? `; told now (in a turn): ${told.join(', ')}` : ''}. Within 2 min FF Factory cancels every queued and running PR gate run there (but ${w.id}'s own${h.prs.length ? ` and ${prList(h.prs)}` : ''}) and keeps doing so, and cancels ${c.trunk}'s own runs (${c.trunkRuns.join(', ')}) as the merges start them. Merging is not held: merge the batch oldest first. When the last one merged, call ci_hold with merged "${h.id}": ${c.trunk}'s check then runs once, and the hold clears when ${c.trunk} is green, waking each held worker once, one a minute. It ends early on lift "${h.id}", when ${w.id} closes, or after ${MASS_MERGE_MAX_MS / 3600_000} h.`;
+  }
+
+  /** w9701: every CI hold, the requests' (w7945 holds, mass merges) and FF Factory's own (trunk-red, in settings). */
+  allCiHolds(): { h: CiHold; w?: WorkItem; holderOpen: boolean }[] {
+    return [
+      ...[...this.store.work.values()].flatMap((w) => (w.ciHolds ?? []).map((h) => ({ h, w, holderOpen: !workClosed(w) }))),
+      ...(this.store.settings.ciHolds ?? []).map((h) => ({ h, holderOpen: true })),
+    ];
+  }
+
+  /** w9701: keep FF Factory's own hold, new or changed (cleared ones a week). */
+  putRepoCiHold(h: CiHold): void {
+    const now = this.now().getTime();
+    const rest = (this.store.settings.ciHolds ?? []).filter((x) => x.id !== h.id && (!x.cleared || now - Date.parse(x.cleared.at) < 7 * 86_400_000));
+    this.store.putSettings({ ciHolds: [...rest, h] });
+  }
+
+  /** w9701: persist a hold where it is kept: its request, or the portal's settings. */
+  saveCiHold(h: CiHold): void {
+    const w = [...this.store.work.values()].find((x) => x.ciHolds?.some((y) => y.id === h.id));
+    if (!w) return this.putRepoCiHold(h);
+    w.ciHolds = w.ciHolds!.map((y) => (y.id === h.id ? h : y));
+    this.store.putWork(w);
+  }
+
+  /** w9701: clear a hold (any kind): its held requests are given back, paced, by ciHoldsPass. */
+  clearCiHold(h: CiHold, why: string): void {
+    if (h.cleared) return;
+    h.cleared = { at: this.now().toISOString(), why };
+    const w = [...this.store.work.values()].find((x) => x.ciHolds?.some((y) => y.id === h.id));
+    if (w) this.stamp(w, `CI hold ${h.id} cleared: ${why}`);
+    this.saveCiHold(h);
+    console.log(`ledger: CI hold ${h.id} cleared: ${why}`);
+  }
+
+  /** w9701: the pull requests a hold lets CI run on: its own, and those its request waits on itself (a batch's own PRs). */
+  ciHoldThrough(h: CiHold): number[] {
+    const w = this.store.work.get(holderOf(h));
+    const refs = w ? gatesOf(w).filter((g) => (g.kind === 'ci' || g.kind === 'pr') && !g.ciHold && repoOfRef(g.ref) === h.repo.toLowerCase()).map((g) => numOfRef(g.ref!)) : [];
+    return [...new Set([...h.prs, ...refs.filter((n): n is number => n !== undefined)])];
+  }
+
+  /** w9702: the CI queue's listing for ci_hold (set by the portal once its queue watch exists). */
+  ciQueueListing?: () => string;
+
+  /** w10234: open automatic batch-revert PR numbers in `repo` (wired to BatchReverts.pending()). */
+  pendingReverts?: (repo: string) => number[];
+
+  /** w9702 / w10234: the open CI waits on pull requests of `repo` the CI queue orders (Blocked requests' ci gates no hold set aside). */
+  ciQueueWaits(repo: string): { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string; trunkFix?: boolean; recheck?: boolean; lastRead?: string }[] {
+    const r = repo.toLowerCase();
+    const out: { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string; trunkFix?: boolean; recheck?: boolean; lastRead?: string }[] = [];
+    const seen = new Set<string>();
+    const ws = [...this.store.work.values()].filter((w) => w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup').sort((a, b) => priorityIndex(b.priority) - priorityIndex(a.priority));
+    for (const w of ws) {
+      for (const g of gatesOf(w)) {
+        if (g.kind !== 'ci' || !g.ref || repoOfRef(g.ref) !== r) continue;
+        const pr = numOfRef(g.ref);
+        const key = `${g.ref.toLowerCase()}@${(g.head ?? '').toLowerCase()}`;
+        if (pr === undefined || seen.has(key)) continue;
+        seen.add(key);
+        const trunkFix = this.isTrunkFixWork(w, repo, pr, g.mergeOnGreen?.headRef);
+        const recheck = !!g.mergeOnGreen?.recheck;
+        out.push({
+          request: w.id,
+          ...(w.priority ? { priority: w.priority } : {}),
+          ref: g.ref,
+          pr,
+          ...(g.head ? { head: g.head } : {}),
+          at: g.at,
+          ...(trunkFix ? { trunkFix: true } : {}),
+          ...(recheck ? { recheck: true } : {}),
+          ...(g.read?.text ? { lastRead: g.read.text } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * w10234: open requests and PR numbers that fix a failure on trunk in `repo`:
+   * - any open red-trunk request (master-batch, frantic red-main/red-master tracker, or active trunk-red hold's fixRequest)
+   * - AND every request or PR that such a red-trunk request waits on (e.g. w10141 waiting on w10227 / ffu#3050 and w10236 / ffu#3057),
+   *   transitively, whatever test a hold is about.
+   */
+  private openRedMainFixes(repo: string): { requestIds: Set<string>; prs: Set<number> } {
+    const r = repo.toLowerCase();
+    const requestIds = new Set<string>();
+    const prs = new Set<number>();
+    for (const n of this.pendingReverts?.(repo) ?? []) prs.add(n);
+    const activeRed = this.allCiHolds().filter(({ h }) => !h.cleared && h.kind === 'trunk-red' && h.repo.toLowerCase() === r);
+    const activeFixReqs = new Set(activeRed.map(({ h }) => h.trunk?.fixRequest).filter((x): x is string => !!x));
+    for (const { h } of activeRed) if (h.trunk?.fixPr) prs.add(h.trunk.fixPr);
+    const repoMatches = (w: WorkItem) => {
+      if (w.repo) return w.repo.toLowerCase() === r;
+      // Without w.repo, check if its gates or PRs reference another repo exclusively; if any matches r or none set, allow.
+      const refs = [...gatesOf(w).map((g) => (g.ref ? repoOfRef(g.ref) : undefined)), ...(w.prs ?? []).map((p) => p.repo.toLowerCase())].filter((x): x is string => !!x);
+      return refs.length === 0 || refs.includes(r);
+    };
+    const redTrunkPhrase = /\b(red\s+(main|master)|main\s+red|master\s+red|broken\s+(main|master)|fix\s+(red\s+)?(main|master)|main\s+is\s+red|master\s+is\s+red|main\s+batch|master\s+batch|post-merge\s+fail|unblock\s+(main|master)|blocking\s+(main|master)|ui\s+gate|pr\s+gate|ci\s+gate)\b/i;
+    const isRedTrunkTracker = (w: WorkItem): boolean => {
+      if (workClosed(w) || !repoMatches(w)) return false;
+      if (activeFixReqs.has(w.id)) return true;
+      if (w.source?.kind === 'master-batch' && w.source.masterBatch?.kind !== 'hung' && w.source.masterBatch?.kind !== 'gate-miss') return true;
+      if (w.priority === 'frantic') {
+        const text = [w.title ?? '', w.brief ?? '', ...(w.notes ?? []).map((n) => n.text)].join('\n');
+        if (text.toLowerCase().includes(`[${FIX_MARK}]`) || redTrunkPhrase.test(text)) return true;
+      }
+      if ((w.keys ?? []).some((k) => k.startsWith('trunk-break:') || k.startsWith('master-batch:'))) return true;
+      return false;
+    };
+    const queue: WorkItem[] = [];
+    const seen = new Set<string>();
+    const addWork = (w: WorkItem) => {
+      if (seen.has(w.id)) return;
+      seen.add(w.id);
+      requestIds.add(w.id);
+      queue.push(w);
+    };
+    for (const w of this.store.work.values()) if (isRedTrunkTracker(w)) addWork(w);
+    // Walk up to 3 hops of `request` / `pr` / `ci` gates and `relatedIds` linked to an open red-trunk tracker
+    // (including reverse links from open frantic requests whose relatedIds/notes/brief cite a red-trunk tracker).
+    for (let depth = 0; depth < 3 && queue.length; depth++) {
+      const batch = queue.splice(0, queue.length);
+      const batchIds = new Set(batch.map((w) => w.id.toLowerCase()));
+      for (const w of batch) {
+        for (const p of w.prs ?? []) if (p.repo.toLowerCase() === r) prs.add(p.number);
+        for (const g of gatesOf(w)) {
+          if ((g.kind === 'ci' || g.kind === 'pr') && g.ref && repoOfRef(g.ref) === r) {
+            const n = numOfRef(g.ref);
+            if (n !== undefined) prs.add(n);
+          } else if (g.kind === 'request' && g.ref) {
+            const target = this.store.work.get(g.ref);
+            if (target && !workClosed(target)) addWork(target);
+          }
+        }
+        for (const rid of w.relatedIds ?? []) {
+          const target = this.store.work.get(rid);
+          if (target && !workClosed(target) && repoMatches(target)) addWork(target);
+        }
+      }
+      for (const cand of this.store.work.values()) {
+        if (seen.has(cand.id) || workClosed(cand) || cand.priority !== 'frantic' || !repoMatches(cand)) continue;
+        if ((cand.relatedIds ?? []).some((rid) => batchIds.has(rid.toLowerCase()))) {
+          addWork(cand);
+          continue;
+        }
+        const text = [cand.brief ?? '', ...(cand.notes ?? []).map((n) => n.text)].join('\n').toLowerCase();
+        for (const tid of batchIds) {
+          if (new RegExp(`\\b${tid}\\b`).test(text)) {
+            addWork(cand);
+            break;
+          }
+        }
+      }
+    }
+    return { requestIds, prs };
+  }
+
+  /**
+   * w10234: whether `w` (and optionally its PR `pr` / branch `headRef` in `repo`) is fixing a broken trunk (red main / master).
+   * Safe signals: automatic or manual revert branch (`revert-<n>-<head>`), pending BatchReverts PR, open red-main request or
+   * any request/PR it waits on (e.g. w10141 -> w10227 / ffu#3050), linked to an active trunk-red hold, or frantic `[fixes-trunk]`.
+   */
+  isTrunkFixWork(w: WorkItem, repo: string, pr?: number, headRef?: string): boolean {
+    if (isRevertBranch(headRef)) return true;
+    if (pr !== undefined && (this.pendingReverts?.(repo) ?? []).includes(pr)) return true;
+    const { requestIds, prs } = this.openRedMainFixes(repo);
+    if (requestIds.has(w.id)) return true;
+    if (pr !== undefined && prs.has(pr)) return true;
+    const r = repo.toLowerCase();
+    const red = this.allCiHolds().find(({ h }) => !h.cleared && h.kind === 'trunk-red' && h.repo.toLowerCase() === r)?.h;
+    if (red?.trunk) {
+      if (red.trunk.fixRequest === w.id) return true;
+      if (pr !== undefined && red.trunk.fixPr === pr) return true;
+      const title = (w.title ?? '').toLowerCase();
+      if (red.trunk.test) {
+        const { shortName, modName } = testNameNeedles(red.trunk.test);
+        if ((shortName.length >= 6 && title.includes(shortName)) || (modName.length >= 6 && title.includes(modName))) return true;
+      }
+      if (red.trunk.file && title.includes(red.trunk.file.toLowerCase())) return true;
+    }
+    if (w.priority === 'frantic' && (w.title ?? '').toLowerCase().includes(`[${FIX_MARK}]`)) return true;
+    if (w.priority === 'frantic' && w.source?.kind === 'master-batch' && w.source.masterBatch?.kind !== 'hung' && w.source.masterBatch?.kind !== 'gate-miss') return true;
+    return false;
+  }
+
+  /** w10234: PR numbers linked specifically to this hold's own fixRequest/fixPr (watched for merge to clear this hold). */
+  holdFixPrs(h: Pick<CiHold, 'repo' | 'trunk'>): number[] {
+    const out = new Set<number>();
+    if (h.trunk?.fixPr) out.add(h.trunk.fixPr);
+    if (h.trunk?.fixRequest) {
+      const w = this.store.work.get(h.trunk.fixRequest);
+      if (w) {
+        const r = h.repo.toLowerCase();
+        for (const g of gatesOf(w)) {
+          if ((g.kind === 'ci' || g.kind === 'pr') && g.ref && repoOfRef(g.ref) === r) {
+            const n = numOfRef(g.ref);
+            if (n !== undefined) out.add(n);
+          }
+        }
+        for (const p of w.prs ?? []) {
+          if (p.repo.toLowerCase() === r) out.add(p.number);
+        }
+      }
+    }
+    // w10270: and of every request that names the test, closed in the last day too: the hold may have been tied to another
+    // one (ffu-trunk-4 was, and never saw its fix merge), and a request closes when its fix merges.
+    for (const w of this.requestsNaming(h.repo, h.trunk?.test)) for (const p of w.prs ?? []) if (p.repo.toLowerCase() === h.repo.toLowerCase()) out.add(p.number);
+    return [...out];
+  }
+
+  /** w10270: the requests of a repo whose title or brief names a test, open or closed in the last day, open ones first. */
+  private requestsNaming(repo: string, test: string | undefined): WorkItem[] {
+    const { shortName } = testNameNeedles(test);
+    if (shortName.length < 6) return [];
+    const dayAgo = this.now().getTime() - 24 * 3600_000;
+    return [...this.store.work.values()]
+      .filter((w) => (!w.repo || w.repo.toLowerCase() === repo.toLowerCase()) && (!workClosed(w) || (Date.parse(w.updatedAt) || 0) > dayAgo) && `${w.title}\n${w.brief}`.toLowerCase().includes(shortName))
+      .sort((a, b) => Number(workClosed(a)) - Number(workClosed(b)));
+  }
+
+  /**
+   * w10270: a test that fails now and then on the trunk gets one fix request (an open one that names it, raised to high, or a
+   * new one) and no hold: other pull requests' gates mostly pass it. Undefined when a request that names it closed since its
+   * newest failure: that was the fix.
+   */
+  ensureFlakyFix(c: RepoCi, brk: TrunkBreak): { id: string; action: 'filed' | 'raised' | 'existing' } | undefined {
+    return this.ensureTestFix(c, brk, 'high', `${brk.test} fails now and then in ${c.repo}'s PR gates`, () => ({
+      title: `${c.repo.split('/')[1]} ${c.trunk}: fix intermittent test ${brk.test}`,
+      brief: [
+        `Repo ${c.repo}, ${c.trunk} (auto-filed by FF Factory, w10270).`,
+        `\nThe test \`${brk.test}\` failed in ${brk.branches.length} unrelated PR gate runs (${brk.branches.slice(0, 6).join(', ')}; runs ${brk.runs.slice(-6).join(', ')}) and passed in others on the same ${c.trunk} in between: it fails now and then. PR gates are not held for it.`,
+        brk.error ? `\nError:\n${brk.error}` : '',
+        `\nDone when: the cause of the intermittent failure is fixed without weakening or skipping the test, CI is green, and the PR is merged.`,
+      ].filter(Boolean).join('\n'),
+      priority: 'high',
+      keys: [`test:${brk.test}`],
+      stamp: `auto-filed by FF Factory: ${brk.test} fails now and then`,
+      told: (id, title) => `[flaky test] Auto-filed ${id} "${title}": it fails now and then in ${c.repo}'s PR gates, which are not held for it.`,
+    }));
+  }
+
+  /** w10855: a test broken on the trunk on one OS only gets one frantic fix request, as ensureFlakyFix gives a high one, and no hold. */
+  ensureOneOsFix(c: RepoCi, brk: TrunkBreak, os: string): { id: string; action: 'filed' | 'raised' | 'existing' } | undefined {
+    return this.ensureTestFix(c, brk, 'frantic', `${brk.test} is broken on ${c.trunk} on ${os} in ${c.repo}`, () => ({
+      title: `${c.repo.split('/')[1]} ${c.trunk} [${FIX_MARK}]: fix test broken on ${os}: ${brk.test}`,
+      brief: [
+        `Repo ${c.repo}, ${c.trunk} (auto-filed by FF Factory, w10855).`,
+        `\nThe test \`${brk.test}\` is broken on ${os} only: it failed there in ${brk.branches.length} unrelated PR gate runs (${brk.branches.slice(0, 6).join(', ')}; runs ${brk.runs.slice(-6).join(', ')}), and two branches have not passed it on ${os} since, while it passes on the other OS. PR gates are not held for it, so every one that runs on ${os} fails until this merges.`,
+        brk.error ? `\nError:\n${brk.error}` : '',
+        `\nInclude \`[${FIX_MARK}]\` in the PR title (or the \`${FIX_MARK}\` label). A gate that ran on the other OS does not show the fix works: it must pass on ${os}.`,
+        `\nDone when: the cause is fixed without weakening or skipping the test, it passes on ${os}, CI is green, and the PR is merged.`,
+      ].filter(Boolean).join('\n'),
+      priority: 'frantic',
+      keys: [`test:${brk.test}`],
+      stamp: `auto-filed by FF Factory: ${brk.test} is broken on ${c.trunk} on ${os}`,
+      told: (id, title) => `[broken on ${os}] Auto-filed frantic fix ${id} "${title}". PR gates are not held for it. Start it immediately.`,
+    }));
+  }
+
+  /** The one open request that names a test, raised to `priority`, or a new one; undefined when one closed since its newest failure. */
+  private ensureTestFix(c: RepoCi, brk: TrunkBreak, priority: WorkPriority, why: string, fresh: () => Parameters<Orchestrators['fileTrunkFix']>[1]): { id: string; action: 'filed' | 'raised' | 'existing' } | undefined {
+    const [known] = this.requestsNaming(c.repo, brk.test).filter((w) => !workClosed(w) || (Date.parse(w.updatedAt) || 0) > (Date.parse(brk.latestFailAt ?? '') || 0));
+    if (!known) return { id: this.fileTrunkFix(c, fresh()).id, action: 'filed' };
+    if (workClosed(known)) return undefined;
+    if (WORK_PRIORITIES.indexOf(known.priority) >= WORK_PRIORITIES.indexOf(priority)) return { id: known.id, action: 'existing' };
+    const old = known.priority;
+    known.priority = priority;
+    this.stamp(known, `raised to ${priority} from ${old} by FF Factory: ${why}`);
+    this.store.putWork(known);
+    return { id: known.id, action: 'raised' };
+  }
+
+  /** w10234: PR numbers linked to a trunk-red hold's fix request OR any open red-main fix in `h.repo` (never cancelled/held). */
+  trunkFixPrs(h: CiHold): number[] {
+    const out = new Set<number>([...this.openRedMainFixes(h.repo).prs, ...this.holdFixPrs(h)]);
+    return [...out];
+  }
+
+  /**
+   * w10234: when a trunk-red hold is detected (build or broken test), find an existing open fix request and raise it to
+   * frantic, or file one frantic fix request immediately so a worker fixes trunk right away.
+   */
+  ensureTrunkFix(h: CiHold, c: RepoCi): { id: string; action: 'filed' | 'raised' | 'existing' } | undefined {
+    const brk = h.trunk;
+    if (!brk) return undefined;
+    if (brk.fixRequest) {
+      const cur = this.store.work.get(brk.fixRequest);
+      if (cur && !workClosed(cur)) return { id: cur.id, action: 'existing' };
+    }
+    const repoShort = c.repo.split('/')[1]?.toLowerCase() ?? c.repo.toLowerCase();
+    const { modName: needleMod } = testNameNeedles(brk.test);
+    const needleFile = brk.file?.toLowerCase() ?? '';
+    const open = [...this.store.work.values()].filter((w) => !workClosed(w) && (!w.repo || w.repo.toLowerCase() === c.repo.toLowerCase()));
+    // w10270: a request that names the test itself, before any that shares only its module or file.
+    const existing = this.requestsNaming(c.repo, brk.test).find((w) => !workClosed(w)) ?? open.find((w) => {
+      const hay = `${w.title}\n${w.brief}`.toLowerCase();
+      if (!hay.includes(repoShort) && !hay.includes(c.repo.toLowerCase())) return false;
+      if (needleMod.length >= 6 && hay.includes(needleMod) && hay.includes(c.trunk.toLowerCase())) return true;
+      if (needleFile && hay.includes(needleFile) && (hay.includes('build') || hay.includes(c.trunk.toLowerCase()) || hay.includes('broken'))) return true;
+      return false;
+    });
+    if (existing) {
+      if (existing.priority !== 'frantic') {
+        const old = existing.priority;
+        existing.priority = 'frantic';
+        this.stamp(existing, `raised to frantic from ${old} by FF Factory: ${h.id} (${clip(h.why, 160)})`);
+        this.store.putWork(existing);
+        return { id: existing.id, action: 'raised' };
+      }
+      return { id: existing.id, action: 'existing' };
+    }
+    const label = brk.kind === 'test' ? brk.test ?? brk.key : brk.file || brk.key;
+    const title = clip(`${c.repo.split('/')[1]} ${c.trunk}: fix broken ${brk.kind === 'test' ? `test ${label}` : `build in ${label}`} [${FIX_MARK}]`, 120);
+    const brief = [
+      `Repo ${c.repo}, ${c.trunk} (auto-filed by FF Factory for trunk-red hold ${h.id}).`,
+      '',
+      brk.kind === 'test'
+        ? `The test \`${brk.test}\` failed in ${brk.branches.length} unrelated PR gate runs (${brk.branches.slice(0, 6).join(', ')}). Other PR gates are held until this fix merges.`
+        : `The build failed in ${brk.branches.length} unrelated PR gate runs on \`${brk.key}\` (${brk.branches.slice(0, 6).join(', ')}). Other PR gates are held until this fix merges.`,
+      brk.error ? `\nError:\n${brk.error}` : '',
+      brk.file ? `\nFile mentioned: \`${brk.file}\`` : '',
+      `\nInclude \`[${FIX_MARK}]\` in the PR title (or the \`${FIX_MARK}\` label) so it bypasses the trunk hold and merges on its first green run without pre-merge freshness restarts.`,
+      `\nDone when: root cause on ${c.trunk} is fixed without weakening or skipping the test, CI is green, and the PR is merged.`,
+    ].filter(Boolean).join('\n');
+    const w = this.fileTrunkFix(c, {
+      title,
+      brief,
+      priority: 'frantic',
+      keys: [...new Set([`trunk-break:${h.id}`, ...(brk.test ? [`test:${brk.test}`] : []), ...(brk.file ? [`file:${brk.file}`] : [])])],
+      stamp: `auto-filed frantic fix by FF Factory for trunk-red hold ${h.id}`,
+      told: (id, title) => `[trunk-red] Auto-filed frantic fix ${id} "${title}" for ${h.id} (${clip(h.why, 180)}). Start it immediately.`,
+    });
+    return { id: w.id, action: 'filed' };
+  }
+
+  /** Files a fix request of FF Factory's own (a broken trunk's, an intermittent test's), approved, and hands it to a dispatcher. */
+  private fileTrunkFix(c: RepoCi, f: { title: string; brief: string; priority: WorkPriority; keys: string[]; stamp: string; told: (id: string, title: string) => string }): WorkItem {
+    const now = this.now();
+    const by = asRequester(this.d.identity.systemPayer());
+    const title = clip(f.title, 120);
+    const placed = resolveNeeds({ repo: c.repo, title, brief: f.brief }, repoSlug(this.d.cfg.repo.url));
+    const w: WorkItem = {
+      id: `w${++this.store.workSeq}`,
+      title,
+      brief: clip(f.brief, 8000),
+      priority: f.priority,
+      keys: f.keys,
+      requestedBy: by,
+      requesters: [by],
+      humanAsked: false,
+      status: 'new',
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      sessionIds: [],
+      overlaps: [],
+      asks: 0,
+      log: [],
+      approval: { state: 'approved', by: 'auto', at: now.toISOString() },
+      repo: c.repo,
+      needs: placed.needs,
+    };
+    this.stamp(w, f.stamp);
+    this.store.putWork(w);
+    this.dispatchOrGather(w, 'work_request', by, f.told(w.id, w.title));
+    return w;
+  }
+
+  /** w9702: whether a live CI hold of any kind holds `repo` (the CI queue then admits and holds back nothing). */
+  ciQueuePaused(repo: string): boolean {
+    return this.allCiHolds().some(({ h, holderOpen }) => holderOpen && !h.cleared && h.repo.toLowerCase() === repo.toLowerCase());
+  }
+
+  getCiQueue(repo: string): CiQueueState | undefined {
+    return this.store.settings.ciQueue?.[repo.toLowerCase()];
+  }
+
+  putCiQueue(repo: string, q: CiQueueState): void {
+    this.store.putSettings({ ciQueue: { ...this.store.settings.ciQueue, [repo.toLowerCase()]: q } });
+  }
+
+  /** w9702 / w10234: FF Factory merged the trunk into `ref`'s branch: its CI waits at `from` wait on `to` now. */
+  moveCiHead(ref: string, from: string, to: string, opts?: { by?: 'ci-queue' | 'fresh-before-merge'; recheck?: boolean }): void {
+    const same = (a: string | undefined, b: string) => !!a && (a.toLowerCase().startsWith(b.toLowerCase()) || b.toLowerCase().startsWith(a.toLowerCase()));
+    const actor = opts?.by === 'fresh-before-merge' ? "FF Factory's pre-merge freshness check" : "FF Factory's CI queue";
+    for (const w of this.store.work.values()) {
+      if (w.status !== 'blocked') continue;
+      let moved = false;
+      for (const g of gatesOf(w)) {
+        if (g.kind !== 'ci' || g.ref?.toLowerCase() !== ref.toLowerCase() || !same(g.head, from)) continue;
+        g.head = to;
+        // The merge on green the worker left (w2045) merges at `to` too: at its old head GitHub refused it with "Head branch
+        // was modified" (ffu#2704, #2707, #2719, #2727, FinalFactory#4798, 18 Dec), and the worker was woken to merge it itself.
+        // `to` is `from` plus GitHub's own merge of the trunk, the commit whose CI the gate waits on, so only green CI merges it.
+        if (g.mergeOnGreen && same(g.mergeOnGreen.head, from)) {
+          g.mergeOnGreen = {
+            ...g.mergeOnGreen,
+            head: to.toLowerCase(),
+            ...(opts?.recheck ? { rechecks: (g.mergeOnGreen.rechecks ?? 0) + 1, recheck: true } : {}),
+          };
+        }
+        moved = true;
+      }
+      if (!moved) continue;
+      this.stamp(w, `${ref}: ${actor} merged the trunk into the branch; CI is now waited on at ${to.slice(0, 10)} (pull the branch before pushing again)`);
+      this.store.putWork(w);
+    }
+  }
+
+  /** w9702: wake the requests waiting on CI at `ref` (merging the trunk in conflicted on admission). */
+  wakeCiWait(ref: string, why: string): string[] {
+    const ids = [...this.store.work.values()].filter((w) => w.status === 'blocked' && gatesOf(w).some((g) => g.kind === 'ci' && g.ref?.toLowerCase() === ref.toLowerCase())).map((w) => w.id);
+    for (const id of ids) this.unblock(id, why);
+    return ids;
+  }
+
+  /** w9701: whether a held CI wait read failed at `head` failed on its trunk-red hold's break (it is held, not woken). */
+  brokeOnTrunk(w: WorkItem, head: string | undefined): boolean {
+    if (!head || !w.ciHeld) return false;
+    const h = this.allCiHolds().find(({ h }) => h.id === w.ciHeld!.hold)?.h;
+    // Cleared too: such a wait is then given back with the hold's others, paced (ciHoldsPass), never all at once.
+    return !!h && h.kind === 'trunk-red' && !!h.trunk?.heads?.some((x) => sameCommit(x, head));
+  }
+
+  /**
    * w7945: set aside the CI wait of every request Blocked on CI in `h`'s repo (not on the hold's own PRs): its CI gates are kept
    * in `ciHeld` and pr gates on the hold's PRs, marked `ciHold`, stand in. Its workers' pending check-ins are cancelled (kept,
    * handed back when it is unblocked), and a worker in a turn is told once now; a stopped one is not woken (a wake is what
@@ -5899,13 +7069,17 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const now = this.now().toISOString();
     const held: string[] = [];
     const told: string[] = [];
+    const trunkFixPrSet = h.kind === 'trunk-red' ? new Set(this.trunkFixPrs(h)) : undefined;
     for (const w of this.store.work.values()) {
       if (w.status !== 'blocked' || !w.blocked) continue;
       // The request the hold serves runs its own CI (its PRs are the ones going first; a stand-in gate on them would park it).
       if (w.id === holderOf(h)) continue;
+      // w10234: a trunk-red hold never holds a request fixing a failure on trunk (or its PRs), whatever test the hold is about.
+      if (h.kind === 'trunk-red' && this.isTrunkFixWork(w, h.repo)) continue;
       // One kept by another hold (one still giving its waits back, or of another repo) is left to it: one record a request.
       if (w.ciHeld && w.ciHeld.hold !== h.id) continue;
       const gates = gatesOf(w);
+      if (h.kind === 'trunk-red' && gates.some((g) => g.kind === 'ci' && (isRevertBranch(g.mergeOnGreen?.headRef) || (g.ref && trunkFixPrSet?.has(numOfRef(g.ref) ?? -1))))) continue;
       // A worker's waits are set aside only when its whole wait is CI in the repo, every one caught (`only`): a stand-in beside
       // another gate of the same worker would keep that gate's clearing (a failure) from waking it. One that waits on more is
       // woken as ever, and told of the hold (heldNote); so is one whose CI already failed on another gate (failedBeside).
@@ -5918,7 +7092,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // blocked_on replaces only its own gates), and a request never has more gates than before.
       const stand = [...new Set(aside.map((g) => g.by))]
         .filter((by) => !left.some((g) => g.ciHold === h.id && g.by === by))
-        .map((by): WorkBlocker => ({ kind: 'pr', ref: holdRefs(h)[0], what: clip(`PR CI on ${h.repo} is held for ${prList(h.prs)} merging (${h.id}, ${h.by})`, 200), at: now, by, ciHold: h.id }));
+        // w9701: a trunk hold has no PRs of its own: the stand-in names the worker's own pull request.
+        .map((by): WorkBlocker => ({ kind: 'pr', ref: waitsForTrunk(h) ? aside.find((g) => g.by === by)!.ref : holdRefs(h)[0], what: clip(`PR CI on ${h.repo} is held for ${holdWaitsFor(h)} (${h.id}, ${h.by})`, 200), at: now, by, ciHold: h.id }));
       const next = [...left, ...stand];
       w.blocked = next[0];
       w.alsoBlocked = next.length > 1 ? next.slice(1) : undefined;
@@ -5934,7 +7109,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         w.ciHoldTold = [...(w.ciHoldTold ?? []), `${h.id} ${sid}`].slice(-20);
         told.push(sid);
       }
-      this.stamp(w, `CI hold ${h.id} (${h.by}): its wait on CI on ${refs.join(', ')} now waits for ${prList(h.prs)} merging; its worker is not woken, and gets the CI wait back when the hold clears${cancelled}`);
+      this.stamp(w, `CI hold ${h.id} (${h.by}): its wait on CI on ${refs.join(', ')} now waits for ${holdWaitsFor(h)}; its worker is not woken, and ${waitsForTrunk(h) ? `is woken once to merge ${trunkOf(h)} and push` : 'gets the CI wait back'} when the hold clears${cancelled}`);
       this.store.putWork(w);
       held.push(w.id);
     }
@@ -5992,8 +7167,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /** w7945: the hold still holding PR CI on `repo`, if any. */
   activeCiHold(repo: string | undefined): CiHold | undefined {
     if (!repo) return undefined;
-    for (const w of this.store.work.values()) for (const h of w.ciHolds ?? []) if (!h.cleared && h.repo.toLowerCase() === repo.toLowerCase()) return h;
-    return undefined;
+    const live = this.allCiHolds().filter(({ h }) => !h.cleared && h.repo.toLowerCase() === repo.toLowerCase());
+    // A request's hold (an owner's, a mass merge) before FF Factory's own trunk-red one beside it.
+    return (live.find(({ w }) => w) ?? live[0])?.h;
   }
 
   /**
@@ -6031,16 +7207,20 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * w7945, each look of the blocker watch, after CI is read and before any gate clears: a CI wait in a held repo whose runs
    * finished only cancelled waits for the hold's PRs instead of waking its worker. One that passed or failed wakes it as ever.
    */
-  ciHoldCatch(ci: (ref: string, head: string | undefined, g: WorkBlocker) => { done: boolean; cancelled?: true; green?: true } | undefined): [string, string][] {
+  ciHoldCatch(ci: (ref: string, head: string | undefined, g: WorkBlocker) => { done: boolean; cancelled?: true; green?: true; failed?: string; head?: string } | undefined): [string, string][] {
     const did: [string, string][] = [];
-    for (const w of [...this.store.work.values()]) {
-      for (const h of w.ciHolds ?? []) {
-        if (h.cleared) continue;
-        // A wait an earlier hold gave back is caught by this one too (its cancelled runs must not be re-run while this holds).
-        // Every CI gate of the worker must read cancelled (applyCiHold): one that failed or runs on keeps all of them.
-        const caught = (g: WorkBlocker) => g.afterHold?.hold !== h.id && !!g.ref && !!ci(g.ref, g.head, g)?.done && !!ci(g.ref, g.head, g)?.cancelled;
-        for (const id of this.applyCiHold(h, caught, true).held) did.push([id, `CI hold ${h.id}: its runs on ${h.repo} were cancelled; it waits for ${prList(h.prs)} merging instead of waking its worker`]);
-      }
+    // w9701: a request's holds first, then FF Factory's trunk-red one (a wait is kept by one hold).
+    for (const { h } of this.allCiHolds().sort((a, b) => Number(!a.w) - Number(!b.w))) {
+      if (h.cleared) continue;
+      // A wait an earlier hold gave back is caught by this one too (its cancelled runs must not be re-run while this holds).
+      // Every CI gate of the worker must read cancelled (applyCiHold): one that failed or runs on keeps all of them.
+      // w9701: under a trunk-red hold, also one that failed on the break (its head is among the break's): the trunk's fault.
+      const broke = (r: { failed?: string; head?: string; cancelled?: true } | undefined, g: WorkBlocker) => h.kind === 'trunk-red' && !!r?.failed && !r.cancelled && !!h.trunk?.heads?.some((x) => sameCommit(x, r.head ?? g.head ?? ''));
+      const caught = (g: WorkBlocker) => {
+        const r = g.ref ? ci(g.ref, g.head, g) : undefined;
+        return g.afterHold?.hold !== h.id && !!r?.done && (!!r.cancelled || broke(r, g));
+      };
+      for (const id of this.applyCiHold(h, caught, true).held) did.push([id, `CI hold ${h.id}: its runs on ${h.repo} were cancelled${h.kind === 'trunk-red' ? ' or failed on the break' : ''}; it waits for ${holdWaitsFor(h)} instead of waking its worker`]);
     }
     return did;
   }
@@ -6053,18 +7233,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   ciHoldsPass(pr: (ref: string) => PrState | undefined): [string, string][] {
     const did: [string, string][] = [];
     const now = this.now();
-    const holds = new Map<string, { h: CiHold; w: WorkItem }>();
-    for (const w of [...this.store.work.values()]) {
-      for (const h of w.ciHolds ?? []) {
-        holds.set(h.id, { h, w });
-        if (h.cleared) continue;
-        const why = ciHoldClears(h, { now: now.getTime(), holderOpen: !workClosed(w), pr });
-        if (!why) continue;
-        h.cleared = { at: now.toISOString(), why };
-        this.stamp(w, `CI hold ${h.id} cleared: ${why}`);
-        this.store.putWork(w);
-        console.log(`ledger: CI hold ${h.id} cleared: ${why}`);
-      }
+    const holds = new Map<string, { h: CiHold; w?: WorkItem }>();
+    for (const { h, w, holderOpen } of this.allCiHolds()) {
+      holds.set(h.id, { h, w });
+      if (h.cleared) continue;
+      const why = ciHoldClears(h, { now: now.getTime(), holderOpen, pr });
+      if (why) this.clearCiHold(h, why);
     }
     const waiting = [...this.store.work.values()].filter((w) => w.ciHeld).sort((a, b) => Date.parse(a.ciHeld!.at) - Date.parse(b.ciHeld!.at) || a.id.localeCompare(b.id));
     for (const w of waiting) {
@@ -6085,12 +7259,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (h?.releasedAt && now.getTime() - Date.parse(h.releasedAt) < CI_HOLD_STAGGER_MS) continue;
       if (h && holder) {
         h.releasedAt = now.toISOString();
-        this.store.putWork(holder.w);
+        this.saveCiHold(h);
       }
       const text = h ? afterHoldText(h) : `the CI hold ${c.hold} that held it is gone`;
       const left = gatesOf(w).filter((g) => g.ciHold !== c.hold);
       // Only the waits of a worker whose stand-in is still there: one whose own blocked_on replaced it moved on.
-      const back = c.gates.filter((g) => mine.some((m) => m.by === g.by) && !left.some((x) => sameGate(x, g))).map(({ heldCancelled, ...g }): WorkBlocker => ({ ...g, at: heldCancelled ? now.toISOString() : g.at, afterHold: { at: now.toISOString(), hold: c.hold, text: clip(text, 400) } }));
+      // w9701: a trunk hold's held runs tested the old trunk: with nothing else to wait on, the worker is woken now, once, to
+      // merge the trunk and push (afterHoldText), not given back a wait on runs that are moot.
+      const back = h && waitsForTrunk(h) && !left.length ? [] : c.gates.filter((g) => mine.some((m) => m.by === g.by) && !left.some((x) => sameGate(x, g))).map(({ heldCancelled, ...g }): WorkBlocker => ({ ...g, at: heldCancelled ? now.toISOString() : g.at, afterHold: { at: now.toISOString(), hold: c.hold, text: clip(text, 400) } }));
       const next = [...left, ...back];
       w.ciHeld = undefined;
       if (!next.length) {
@@ -6647,10 +7823,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * w2610: timed_place told a timed leg's own worker it may not time where it is: no new leg is filed (that looped, w2607 ->
    * w2608 -> w2609); its log says so and the dispatcher is told to move it. Returns what the worker is told.
    */
-  misplacedTimedLeg(sessionId: string, id: string, from: string, needs: readonly string[], why: string): string {
+  misplacedTimedLeg(sessionId: string, id: string, from: string, needs: readonly string[], why: string, pinned?: { id: string; why: string }): string {
     const w = this.store.work.get(id);
     const to = needs.length ? needs.join(' > ') : 'a computer that takes timed runs';
     if (w) {
+      // w9287: persist the pin from timed_place on ownLeg so moving/re-queuing never loses it to the auto-starter or w6754.
+      if (pinned) {
+        const m = placeId(pinned.id);
+        w.machinePin = { ids: [m], why: pinned.why };
+        if (w.status === 'queued') w.queuedFor = { at: w.queuedFor?.at ?? w.createdAt, needs: [m] };
+      }
       this.stamp(w, `timed leg ask (w1969) from its own worker ${sessionId.slice(0, 8)} on ${from}: not here, it moves to ${to}; no new leg filed (w2610): ${why}`);
       this.store.putWork(w);
       this.toDispatcher(`[ledger] ${w.id} "${clip(w.title, 80)}" is a timed leg whose own worker ${sessionId.slice(0, 8)} runs on ${from}, where timed_place does not let it time (${why}). Move it: stop_agent with move_to ${needs[0] ?? 'a computer that takes timed runs'}, or decide_work queue it with needs ${to}. FF Factory filed no new leg (w2610).`, w.requestedBy);
@@ -6672,7 +7854,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.store.putWork(w);
   }
 
-  /** The request fileTimedLeg files (w1969): the asking request's people and priority, a game sandbox, Queued for the small computers. */
+  /** The request fileTimedLeg files (w1969): the asking request's people and priority, a game sandbox (an agent seat for an FFU leg, w10795), Queued for the small computers. */
   private newTimedLeg(w: WorkItem, sessionId: string, x: { what: string; brief: string; from: string; needs: string[]; why: string; platform?: string; pinned?: { id: string; why: string } }): WorkItem {
     const now = this.now().toISOString();
     const title = clip(`Timed leg for ${w.id}: ${x.what}`, 120);
@@ -6685,10 +7867,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       ].join('\n'),
       8000,
     );
+    const ffu = ffuTimedLeg(w, x);
     const leg: WorkItem = {
       id: `w${++this.store.workSeq}`,
       title,
       brief,
+      ...(ffu && isCargoRepo(w.repo) ? { repo: w.repo } : {}),
       constraints: x.pinned ? `Must run on ${x.pinned.id} only (w2521: ${x.pinned.why}); never on any other computer, however idle` : `a timed leg (w1969): runs on ${x.needs.join(' or ')}`,
       ...(x.pinned ? { machinePin: { ids: [x.pinned.id], why: x.pinned.why } } : {}),
       priority: w.priority,
@@ -6703,7 +7887,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       createdAt: now,
       updatedAt: now,
       sessionIds: [],
-      needs: 'game',
+      needs: ffu ? 'agent' : 'game',
       timedLeg: { for: w.id, forSession: sessionId, from: x.from, small: [...x.needs], ask: timedAskKey(x.brief), ...(x.platform ? { platform: x.platform } : {}) },
       overlaps: [],
       asks: 0,
@@ -6820,6 +8004,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const r = this.d.timedLegStep?.(w);
       if (!r) continue;
       const { step, big } = r;
+      if (r.pinned && 'wait' in step) this.notePinnedStuck(w, step.short?.join('; ') || step.why);
       if ('start' in step || 'preempt' in step) {
         const to = 'start' in step ? step.start : step.preempt;
         if (this.d.startTimedLeg?.(w, to, step.why, 'preempt' in step ? step.moves : [])) {
@@ -6827,6 +8012,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           this.store.putWork(w);
           console.log(`timed leg (w2055): ${w.id} (timed leg of ${leg.for}, ${w.priority}) ${'preempt' in step ? 'pre-empts' : 'starts on'} ${to}: ${step.why}`);
           did(w.id);
+        } else if (r.pinned) {
+          const held = this.d.heldFor?.(to, w);
+          if (held) this.notePinnedStuck(w, held);
         }
         continue;
       }
@@ -6836,7 +8024,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (was.length === needs.length && was.every((x, i) => x === needs[i])) continue;
       w.queuedFor = { at: w.queuedFor?.at ?? w.createdAt, needs: [...needs] };
       const first = big && !leg.widened;
-      const { widened: _w, ...rest } = leg;
+      const { widened: _w, ...rest } = w.timedLeg ?? leg;
       w.timedLeg = big ? { ...rest, widened: leg.widened ?? this.now().toISOString() } : rest;
       this.roomFlags.delete(w.id);
       this.stamp(w, `${big ? 'ledger: BIG-COMPUTER FALLBACK (w2048, w2055)' : 'ledger: timed leg queue (w2055)'}: ${step.why}; Queued for ${needs.join(' > ')}${big ? '. Its numbers then come from that one computer only and compare with no other computer\'s: its worker runs every side there, the baseline included' : ''}`);
@@ -6855,6 +8043,29 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         `[ledger] Timed legs that may now go to a big computer (w2048 fallback; w2055: high or urgent with no idle or freeable small computer, or every smaller class offline): ${widened.map((id) => `${id} "${clip(this.store.work.get(id)?.title ?? '', 80)}"`).join('; ')}. Start each on the first of its needs with room (start_agent with its work_id). Its worker calls timed_place there and is told: ${bigFallbackRules('that computer')}.`,
       );
     return done;
+  }
+
+  /**
+   * w10795: a pinned leg Queued for PINNED_STUCK_MS says in its log and its asker's which condition its computer fails, the
+   * measured value beside the needed one, and again every PINNED_STUCK_MS: w10600 waited 7 h with no reason on it.
+   */
+  private notePinnedStuck(w: WorkItem, why: string): void {
+    const leg = w.timedLeg;
+    if (!leg) return;
+    const now = this.now();
+    const since = Date.parse(w.queuedFor?.at ?? w.createdAt);
+    if (!(now.getTime() - Math.max(since, Date.parse(leg.stuckNotedAt ?? '') || 0) >= PINNED_STUCK_MS)) return;
+    const hours = Math.floor((now.getTime() - since) / 3_600_000);
+    w.timedLeg = { ...leg, stuckNotedAt: now.toISOString() };
+    const line = `has waited ${hours} h and cannot start on its pinned computer (w10795): ${why}`;
+    this.stamp(w, `ledger: PINNED LEG STUCK: it ${line}`);
+    this.store.putWork(w);
+    const asker = this.store.work.get(leg.for);
+    if (asker && isOpen(asker)) {
+      this.stamp(asker, `ledger: its timed leg ${w.id} ${line}`);
+      this.store.putWork(asker);
+    }
+    console.log(`timed leg (w10795): ${w.id} ${line}`);
   }
 
   /** A line on a timed leg FF Factory could not start itself (w2055). */
@@ -7335,6 +8546,19 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const told = `${sessionId}>${t.id}`;
     if (w.closedWaitsTold?.includes(told)) return false;
     const how = closedOutcome(t);
+    const s = this.store.sessions.get(sessionId);
+    const offline = !!s?.machineId && this.d.machineOnline?.(s.machineId) === false;
+    if (a.handedUp && (!s || offline)) {
+      w.closedWaitsTold = [...(w.closedWaitsTold ?? []), told].slice(-20);
+      w.waitRecorded = a.key;
+      this.handBackToDispatcher(
+        w,
+        sessionId,
+        `waited on the follow-up it handed up (${t.id} "${clip(t.title, 100)}"), which has closed already`,
+        `${how}. Read it in full with read_work ${t.id}.`,
+      );
+      return true;
+    }
     const note =
       `[wait over] ${w.id}: your report waits on ${a.handedUp ? `the follow-up you handed up, filed as ${t.id} "${clip(t.title, 100)}"` : t.id}, and ${t.id} has closed already, so nothing is left to wait for (w7433). ` +
       `${how}. Read it in full with read_work ${t.id}, then go on with ${w.id} from that result (merge, fix what it found, or say DONE). ` +
@@ -7690,7 +8914,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const pr = prHeads?.get(ref);
     const notOwn = mergeOwnerProblem(ref, pr, this.mergeOwnerOf(w, sessionId));
     if (notOwn) throw new Error(mergeOwnerRefusal(ref, notOwn));
-    gates[0].mergeOnGreen = { head: head!.trim().toLowerCase(), report: text.slice(0, MERGE_ON_GREEN_REPORT_CHARS), session: sessionId, headRef: pr!.headRef! };
+    gates[0].mergeOnGreen = {
+      head: head!.trim().toLowerCase(),
+      report: text.slice(0, MERGE_ON_GREEN_REPORT_CHARS),
+      session: sessionId,
+      headRef: pr!.headRef!,
+      ...(kept?.rechecks ? { rechecks: kept.rechecks } : {}),
+    };
     w.keptMergeReport = undefined;
     this.stamp(w, `${MERGE_ON_GREEN_MARK}: worker ${sessionId} ${kept ? `re-armed with the report kept from the refused merge at ${kept.head.slice(0, 12)} (w3906)` : 'left its after-merge report'} (${clip(firstLine(text), 160)}); FF Factory merges ${gates[0].ref} on green at ${head!.trim().slice(0, 12)}`);
     return { merge: true, ...(kept ? { rearmed: true as const } : {}) };
@@ -7862,7 +9092,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const w = this.store.work.get(id);
     const m = gate.mergeOnGreen;
     if (!w || !m || !gate.ref) return;
-    w.keptMergeReport = { ref: gate.ref, head: m.head, report: m.report, session: m.session, at: this.now().toISOString() };
+    w.keptMergeReport = {
+      ref: gate.ref,
+      head: m.head,
+      report: m.report,
+      session: m.session,
+      at: this.now().toISOString(),
+      ...(m.rechecks ? { rechecks: m.rechecks } : {}),
+    };
     this.stamp(w, `${MERGE_ON_GREEN_MARK}: GitHub refused the merge of ${gate.ref} at ${m.head.slice(0, 12)} on green CI as not mergeable (${clip(said, 200)}); worker ${m.session}'s report is kept, and re-arms when it blocks on ${gate.ref} again (w3906)`);
     this.store.putWork(w);
   }
@@ -8722,7 +9959,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const done = doneOf(w);
       if (!isOpen(w) || !onRequest(w, s.id) || !Object.keys(done).length || done[s.id]) continue;
       if (this.releaseAfterDone(w).includes(s.id)) {
-        this.recheckDone(w.id, `its worker ${s.id} ended on a paused or offline computer after another worker's DONE (w2566)`);
+        this.recheckDone(w.id, `its worker ${s.id} ended after another worker's DONE (w2566, w10222)`);
         continue;
       }
       if (this.stillOn(w, s.id).length) continue;
@@ -8775,7 +10012,22 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    */
   private doneMarkers(s: SessionInfo, text: string, ops?: { workIds: ReadonlySet<string>; by: Requester; tell: (lines: string[]) => void }, mergedOnGreen?: true) {
     const ids = doneIdsIn(text);
-    if (!ids.length) return;
+    if (!ids.length) {
+      const bad = malformedDoneLine(text);
+      if (!bad) return;
+      const open = ops
+        ? [...ops.workIds].map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && (isOpen(w) || w.status === 'stalled'))
+        : this.itemsOf(s.id).filter((w) => isOpen(w) || w.status === 'stalled');
+      if (!open.length) return;
+      const sample = open[0].id;
+      const msg = `your line "${clip(bad, 120)}" looks like a DONE but could not be read: end with \`DONE: ${sample}\` or \`${sample}: DONE\` on its own line (one request per line)`;
+      for (const w of open) {
+        this.stamp(w, `worker ${s.id} wrote an unreadable DONE line ("${clip(bad, 120)}"), refused (w10222)`);
+        this.store.putWork(w);
+      }
+      this.tellRefused(s, [msg], ops?.tell);
+      return;
+    }
     const refused: string[] = [];
     const parts: string[] = [];
     const live: string[] = [];
@@ -8823,8 +10075,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.done = { ...doneOf(w), [s.id]: { at: this.now().toISOString(), report, text: (was ? `${was}\n\n${text}` : text).slice(-DONE_TEXT_CHARS) } };
       this.releaseAfterDone(w);
       if (!ops) this.dropWorkerWaitsOf(w, s.id);
-      // w6397: its follow-up's id, sent mid-turn (tellFollowUpFiled), would resume it after this DONE for nothing (w6401).
-      if (this.d.pendingWake?.(s.id)?.note.startsWith(`[follow-up filed] The follow-up you handed up for ${w.id},`)) this.d.cancelWake?.(s.id);
+      // w6397 / w10222: its follow-up's id or drop notice, sent mid-turn, would resume it after this DONE for nothing (w6401).
+      const pendingNote = this.d.pendingWake?.(s.id)?.note ?? '';
+      if (
+        pendingNote.startsWith(`[follow-up filed] The follow-up you handed up for ${w.id},`) ||
+        pendingNote.startsWith(`[follow-up dropped] ${w.id}:`)
+      ) this.d.cancelWake?.(s.id);
       const others = this.stillOn(w, s.id);
       if (others.length && !ops) this.tellLegsRunOver(w, s.id, others);
       // w8991: the ops worker's DONE closes it only when no worker of it has work left on it.
@@ -9359,12 +10615,65 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const w = this.store.work.get(id);
     if (!w) return false;
     if (w.log.some((l) => l.includes(a.mark))) return 'already';
+    // w10234: when an automatic revert fails or conflicts, raise the culprit's request to frantic so trunk is unblocked immediately.
+    if (w.priority !== 'frantic') {
+      const old = w.priority;
+      w.priority = 'frantic';
+      this.stamp(w, `raised to frantic from ${old} by FF Factory (batch revert failed)`);
+    }
     if (w.status !== 'blocked' || !w.blocked) return this.tellPostMergeRevert(id, a, 'FF Factory (batch revert)');
     w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: 'FF Factory (batch revert)', text: a.text.slice(0, 2000) }].slice(-20);
     this.stamp(w, a.line);
     this.store.putWork(w);
     this.unblock(id, a.text);
     return 'unblocked';
+  }
+
+  /**
+   * w10234: when an automatic batch revert conflicts or cannot merge and no open culprit request takes it, file a frantic
+   * fix request with the right repo and slot kind (`game` for FF1, `agent` for FFU) so a worker reverts by hand immediately.
+   */
+  fileRevertConflictFix(p: { repo: string; culprit: number; revert: number; url: string; by: string }, what: string): string | undefined {
+    const key = `batch-revert-failed:${p.repo.toLowerCase()}#${p.culprit}`;
+    const open = [...this.store.work.values()].find((w) => !workClosed(w) && w.keys.includes(key));
+    if (open) return open.id;
+    const now = this.now();
+    const by = asRequester(this.d.identity.systemPayer());
+    const repoShort = p.repo.split('/')[1] ?? p.repo;
+    const title = clip(`${repoShort}: revert PR #${p.culprit} (automatic revert #${p.revert} failed) [${FIX_MARK}]`, 120);
+    const brief = [
+      `Repo ${p.repo} (auto-filed frantic fix by FF Factory after automatic revert PR #${p.revert} failed).`,
+      '',
+      `FF Factory's automatic revert of PR #${p.culprit}, PR #${p.revert} (${p.url}), which ${p.by} named as the culprit, ${what}`,
+      '',
+      `No open culprit request was available to revert it by hand. Revert PR #${p.culprit} now: resolve conflicts on PR #${p.revert} (or close it and open a clean \`revert-${p.culprit}\` branch from the trunk) and merge it on green CI.`,
+      `Include \`[${FIX_MARK}]\` in the PR title so it goes first in the CI queue and merges on its first green run.`,
+    ].join('\n');
+    const placed = resolveNeeds({ repo: p.repo, title, brief }, repoSlug(this.d.cfg.repo.url));
+    const w: WorkItem = {
+      id: `w${++this.store.workSeq}`,
+      title,
+      brief: clip(brief, 8000),
+      priority: 'frantic',
+      keys: [key, `pr:${p.repo.toLowerCase()}#${p.culprit}`],
+      requestedBy: by,
+      requesters: [by],
+      humanAsked: false,
+      status: 'new',
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      sessionIds: [],
+      overlaps: [],
+      asks: 0,
+      log: [],
+      approval: { state: 'approved', by: 'auto', at: now.toISOString() },
+      repo: p.repo,
+      needs: placed.needs,
+    };
+    this.stamp(w, `auto-filed frantic fix by FF Factory: revert PR #${p.revert} of #${p.culprit} failed (${clip(what, 140)})`);
+    this.store.putWork(w);
+    this.dispatchOrGather(w, 'work_request', by, `[batch revert] Auto-filed frantic fix ${w.id} "${w.title}": revert #${p.revert} of #${p.culprit} ${what} Start it immediately.`);
+    return w.id;
   }
 
   /**
@@ -9773,7 +11082,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.approval = { state: 'declined', by: asRequester(by), at: this.now().toISOString() };
     w.status = 'rejected';
     w.outcome = clip(note?.trim() || `declined by ${by.displayName}`, 300);
-    if (note?.trim()) this.recordDecline({ what: w.title, from: w.id, words: note.trim(), by: by.displayName, userId: by.userId, at: this.now().toISOString(), via: 'intake' });
+    if (note?.trim()) this.recordDecline({ what: w.title, from: w.id, words: note.trim(), by: by.displayName, userId: by.userId, at: this.now().toISOString(), via: 'intake', own: true });
     this.stamp(w, `declined by ${by.displayName}${note?.trim() ? `: ${note.trim()}` : ''}${w.triage?.class === 'needs-human' ? ` (triage at filing: ${clip(w.triage.reason, 160)})` : ''}`);
     this.takeOver(w, by, `${by.displayName} declined it`);
     this.store.putWork(w);
@@ -10073,9 +11382,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     if (w.status !== 'done') return {};
     const d = w.delivery;
+    const mergedTarget = w.source?.game === 'ffu' ? 'main' : target;
     return {
       version: d?.releasedIn ?? null,
-      mergedIn: d?.fixCommit ? `${target}@${d.fixCommit}` : null,
+      mergedIn: d?.fixCommit ? `${mergedTarget}@${d.fixCommit}` : null,
       ...(branch ? { branch } : {}),
     };
   }
@@ -10383,7 +11693,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    */
   devLinksOf(w: WorkItem): { link: WorkFfboxDev; on: WorkItem }[] {
     const out = (w.ffboxDev ?? []).map((link) => ({ link, on: w }));
-    for (const x of this.store.work.values()) if (x.id !== w.id && x.mergedInto === w.id) out.push(...(x.ffboxDev ?? []).map((link) => ({ link, on: x })));
+    for (const x of this.store.mergedInto(w.id)) if (x.id !== w.id) out.push(...(x.ffboxDev ?? []).map((link) => ({ link, on: x })));
     return out;
   }
 
@@ -10732,15 +12042,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
-   * Another owner's work this worker is on (w677), for an owner's follow-up: the requests of other owners linked to it
-   * (as followUpItems), or none when another owner started it; and whose they are. Undefined when it is no other owner's.
+   * Another person's work this worker is on (w677, w10806), for an owner's follow-up: the requests of other people
+   * (owners or members) linked to it (as followUpItems), or none when another person started it; and whose they are.
+   * Undefined when it is nobody else's.
    */
   private otherOwnersWork(worker: SessionInfo, sender: Requester): { about: WorkItem[]; people: Requester[] } | undefined {
-    const ownerOf = (r: Requester) => !same(r.userId, sender.userId) && this.isOwnerRole(r.userId);
-    const about = this.workerItems(worker.id, (w) => w.requesters.some(ownerOf));
+    const otherPerson = (r: Requester) => !same(r.userId, sender.userId);
+    const about = this.workerItems(worker.id, (w) => w.requesters.some(otherPerson));
     const people = new Map<string, Requester>();
-    for (const w of about) for (const r of w.requesters) if (!same(r.userId, sender.userId)) people.set(r.userId.toLowerCase(), asRequester(r));
-    if (!people.size && worker.requestedBy && ownerOf(worker.requestedBy)) people.set(worker.requestedBy.userId.toLowerCase(), asRequester(worker.requestedBy));
+    for (const w of about) for (const r of w.requesters) if (otherPerson(r)) people.set(r.userId.toLowerCase(), asRequester(r));
+    if (!people.size && worker.requestedBy && otherPerson(worker.requestedBy)) people.set(worker.requestedBy.userId.toLowerCase(), asRequester(worker.requestedBy));
     return people.size ? { about, people: [...people.values()] } : undefined;
   }
 
@@ -10823,6 +12134,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   workerStatus(s: SessionInfo) {
     if (s.kind !== 'worker') return;
     if (s.status !== 'error') return void this.failed.delete(s.id);
+    // w9304: a lost conversation the portal starts again by itself (Agents.healLostConversation) is no failure to decide.
+    if (s.conversationLost?.heal && LOST_CONVERSATION.test(s.statusDetail ?? '')) return;
     if (this.failed.has(s.id)) return;
     this.failed.add(s.id);
     for (const w of this.itemsOf(s.id)) {
@@ -10874,9 +12187,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       return;
     }
     const worker = newestFirst(w).find((sid) => this.store.sessions.get(sid));
+    const workerSession = worker ? this.store.sessions.get(worker) : undefined;
+    const workerOffline = !!workerSession?.machineId && this.d.machineOnline?.(workerSession.machineId) === false;
     this.toPeople(w.requesters, dispatchNotice(w, `unblocked: it waited on ${name} (${b.what}), and ${why}; the dispatcher starts it next`));
-    const msg = `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) is unblocked: it waited on ${name} (${b.what}), and ${why}. Start it now: start_agent with work_id "${w.id}"${worker ? `, or message_agent with work_id to its worker ${worker}` : ''}. If no computer that can take it has room, decide_work queue it; if it still waits on something, decide_work block it on that.`;
-    if (worker) this.toDispatcher(msg, w.requestedBy);
+    const msg = `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) is unblocked: it waited on ${name} (${b.what}), and ${why}.${workerOffline ? ` Its worker ${worker} is on offline machine ${workerSession!.machineId}.` : ''} Start it now: start_agent with work_id "${w.id}"${worker && !workerOffline ? `, or message_agent with work_id to its worker ${worker}` : ''}. If no computer that can take it has room, decide_work queue it; if it still waits on something, decide_work block it on that.`;
+    if (worker && !workerOffline) this.toDispatcher(msg, w.requestedBy);
     else this.dispatchOrSend(w, 'start_now', w.requestedBy, msg);
   }
 
@@ -10992,7 +12307,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // without it, so it is resumed with the news (its resume names the follow-up and how it closed), not its person asked.
     const followUp = g.kind === 'request' && !!g.ref && !!w.handedUp?.filed.some((x) => x.toLowerCase() === g.ref!.toLowerCase());
     const setter = gateSetter(g);
-    if (followUp && setter && this.store.sessions.get(setter) && onRequest(w, setter)) {
+    if (followUp && setter && onRequest(w, setter)) {
       const news = `${why}: the follow-up it handed up will not deliver, so decide how ${w.id} goes on without it (w6397)`;
       // Its other waits go with it (it blocks again on what still holds), unless another worker set them.
       if (gatesOf(w).every((x) => gateSetter(x) === setter)) this.unblock(w.id, news);
@@ -11278,7 +12593,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const live = new Set<string>();
     for (const w of this.store.work.values()) {
       if (w.status === 'done' || w.status === 'rejected' || w.status === 'cancelled' || w.status === 'merged') continue;
-      const parent = w.pair?.for ? this.store.work.get(w.pair.for) : undefined;
+      const parentId = w.pair?.for ?? w.timedLeg?.for;
+      const parent = parentId ? this.store.work.get(parentId) : undefined;
       const lines: string[] = [];
       const drop = { avoid: [] as string[], needs: [] as string[] };
       let marks: string[] | undefined;
@@ -11439,7 +12755,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.capacityEvents = [...this.capacityEvents, { what, at }].slice(-5);
     this.capacityFirstAt ??= at;
     clearTimeout(this.capacityTimer);
-    const fire = () => {
+    const fire = async () => {
+      // w10772: a pass gives the loop back between requests, so the next can come due meanwhile: it waits for this one's
+      // assessing to end (seconds), not for a start it awaits.
+      if (this.capacityAssessing) {
+        this.capacityTimer = setTimeout(run, CAPACITY_PASS.retryMs);
+        this.capacityTimer.unref?.();
+        return;
+      }
+      const events = this.capacityEvents;
+      if (!events.length) return;
       const now = this.now().getTime();
       while (this.capacityWakes.length && now - this.capacityWakes[0] > 3_600_000) this.capacityWakes.shift();
       // By priority, then started work that runs only on named computers (w2049), then oldest (capacityOrder): the order the
@@ -11451,78 +12776,166 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.capacityJumps = new Set(jumps);
       // The room now, not the room when the event happened: only a queued request that a computer with room could take is worth
       // a ping; w1944: one it can run on (no Mac for an MP scenario, no m5 for timed work).
-      const facts = this.roomNow();
+      let facts = this.roomNow();
       // w2358: nor a computer whose last free sandbox start_agent would refuse it (held for an older pair run or timed work).
       const fit = (w: WorkItem) => {
         const r = roomForWork(facts, w, roomNeeds(w));
         const held = this.heldOn(w, w.pair, r.ids);
         return held.length ? { ...r, ids: r.ids.filter((id) => !held.some((h) => h.id === id)), unfit: [...r.unfit, ...held] } : r;
       };
-      const usable = queued.filter((w) => fit(w).ids.length);
+      // w10337: a computer passed over for its disk alone is asked for a clean-up at once.
+      const usable: WorkItem[] = [];
+      const unfit: string[] = [];
+      // w10772: each request's fit once, in slices (it was worked out up to three times, all in one block); the room is read
+      // again after each yield. A queue one slice covers never yields.
+      this.capacityAssessing = true;
+      try {
+        const rest = inSlices(queued, {
+          once: this.d.placesOnce,
+          resumed: () => (facts = this.roomNow()),
+          each: (w) => {
+            const f = fit(w);
+            for (const u of f.unfit) {
+              this.d.diskRefused?.(w.id, u.id, u.why);
+              unfit.push(`${w.id}: ${u.why}`);
+            }
+            if (f.ids.length) usable.push(w);
+          },
+        });
+        // Awaited only when it yielded: a queue one slice covers is pinged in this same tick, as before.
+        if (rest) await rest;
+      } finally {
+        this.capacityAssessing = false;
+      }
       // Too soon after the last wake, or too many this hour: wait until one is allowed rather than dropping it. w1944: urgent
       // work that fits is not held by the hourly cap, only by the gap.
       const hourly = this.capacityWakes.length >= CAPACITY.perHour && !usable.some((w) => atLeast(w.priority, 'urgent')) ? this.capacityWakes[0] + 3_600_000 - now : 0;
       const wait = Math.max((this.capacityWakes.at(-1) ?? 0) + CAPACITY.gapMs - now, hourly);
       if (wait > 0 && usable.length) {
         if (hourly > 0) console.log(`ledger: capacity ping waits ${Math.round(wait / 1000)} s: ${this.capacityWakes.length} this hour (at most ${CAPACITY.perHour}); fitting ${usable.map((w) => w.id).join(', ')}`);
-        this.capacityTimer = setTimeout(fire, wait);
+        clearTimeout(this.capacityTimer);
+        this.capacityTimer = setTimeout(run, wait);
         this.capacityTimer.unref?.();
         return;
       }
-      const events = this.capacityEvents;
-      this.capacityEvents = [];
-      this.capacityFirstAt = undefined;
+      // w10772: an event that came while this pass yielded keeps its own timer, and is not this pass's.
+      this.capacityEvents = this.capacityEvents.filter((e) => !events.includes(e));
+      this.capacityFirstAt = this.capacityEvents[0]?.at;
       if (!queued.length) return;
       if (!usable.length) {
-        const unfit = queued.flatMap((w) => fit(w).unfit.map((u) => `${w.id}: ${u.why}`));
         console.log(`ledger: no capacity ping: ${events.map((e) => e.what).join('; ')}, but no computer with room can take ${queued.map((w) => w.id).join(', ')} now${unfit.length ? ` (room it cannot use: ${clip(unfit.join('; '), 600)})` : ''}`);
         return;
       }
       const sendPing = (forUsable: WorkItem[]) => {
-        if (!forUsable.length) return;
+        // w10753: re-check live state before sending; requests can stop waiting for capacity during live auto-dispatch awaits.
+        const liveUsable = forUsable
+          .map((w) => this.store.work.get(w.id))
+          .filter((w): w is WorkItem => !!w && waitsForRoom(w));
+        if (!liveUsable.length) return;
         this.capacityWakes.push(now);
-        console.log(`ledger: capacity ping: ${events.map((e) => e.what).join('; ')}; fitting ${forUsable.map((w) => w.id).join(', ')}`);
+        console.log(`ledger: capacity ping: ${events.map((e) => e.what).join('; ')}; fitting ${liveUsable.map((w) => w.id).join(', ')}`);
         const old = (e: { what: string; at: number }) => `${e.what}, ${Math.max(0, Math.round((now - e.at) / 60_000))} min ago`;
-        const line = (w: WorkItem) => `${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}${roomNeeds(w)?.length ? `; needs ${roomNeeds(w)!.join(' or ')}` : ''}${needsOf(w) === 'agent' ? '; needs only an agent slot' : ''}${startedPinned(w) ? '; started, runs only there' : ''}${w.status !== 'queued' ? `; a leg, its own worker elsewhere: ${clip(w.legs!.map((l) => l.what).join('; '), 120)}` : ''}${w.pair ? `; ${pairText(w.pair)}: start its legs together, e.g. on ${pairRoom(w, fit(w).ids, facts.fit).pick?.join(' + ')} (start_agent with pair_sandboxes)${w.pair.warm ? `; ${warmText(w.pair.warm)}` : ''}` : ''})`;
+        const line = (w: WorkItem) => {
+          const rn = roomNeeds(w);
+          const legText = w.status !== 'queued' && w.legs?.length ? `; a leg, its own worker elsewhere: ${clip(w.legs.map((l) => l.what).join('; '), 120)}` : '';
+          return `${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}${rn?.length ? `; needs ${rn.join(' or ')}` : ''}${needsOf(w) === 'agent' ? '; needs only an agent slot' : ''}${startedPinned(w) ? '; started, runs only there' : ''}${legText}${w.pair ? `; ${pairText(w.pair)}: start its legs together, e.g. on ${pairRoom(w, fit(w).ids, facts.fit).pick?.join(' + ')} (start_agent with pair_sandboxes)${w.pair.warm ? `; ${warmText(w.pair.warm)}` : ''}` : ''})`;
+        };
         const room = [facts.game.length ? `game work: ${facts.game.join(', ')}` : '', facts.agent.length ? `agent-slot work: ${facts.agent.join(', ')}` : '', facts.held.length ? heldText(facts.held) : '', ...(facts.reserved ?? []).map((r) => `${r.id} has room for ${minPriorityText(r.min)} (placement.minPriority)`)].filter(Boolean).join('; ');
-        const rest = queued.filter((w) => !forUsable.includes(w));
+        const usableIds = new Set(liveUsable.map((w) => w.id));
+        const rest = queued
+          .map((w) => this.store.work.get(w.id))
+          .filter((w): w is WorkItem => !!w && waitsForRoom(w) && !usableIds.has(w.id));
         // w1944: why the room now is no room for one, when that is it ("w1941: m5 is a Mac, which refuses ...").
         const restLine = (w: WorkItem) => {
           const { unfit: u, short } = fit(w);
           const why = [...(short ? [short] : []), ...u.map((x) => x.why)];
           return why.length ? `${w.id} (${why.join('; ')})` : w.id;
         };
-        this.toDispatcher(`[ledger] Capacity may have freed (${events.map(old).join('; ')}). Room now: ${room}. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: ${forUsable.map(line).join('; ')}.${rest.length ? ` Queued with no room for them now: ${rest.map(restLine).join(', ')}.` : ''} Start what fits now (start_agent into a FREE sandbox: list_sandboxes marks them, and check the sandbox is still free); leave queued only what no computer with room can take, and block what waits on something else. A computer's room goes to started work that runs only there before general work of its priority or lower (w2049); higher work that fits another computer with room starts there.`);
+        this.toDispatcher(`[ledger] Capacity may have freed (${events.map(old).join('; ')}). Room now: ${room}. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: ${liveUsable.map(line).join('; ')}.${rest.length ? ` Queued with no room for them now: ${rest.map(restLine).join(', ')}.` : ''} Start what fits now (start_agent into a FREE sandbox: list_sandboxes marks them, and check the sandbox is still free); leave queued only what no computer with room can take, and block what waits on something else. A computer's room goes to started work that runs only there before general work of its priority or lower (w2049); higher work that fits another computer with room starts there.`);
       };
       const adMode = autoDispatchMode(this.d.cfg.orchestrator.autoDispatch);
-      const runAd = this.d.autoAssessAndRun;
-      if (adMode === 'off' || !runAd) {
+      const assess = this.d.autoAssess;
+      if (adMode === 'off' || !assess) {
         sendPing(usable);
         return;
       }
       if (adMode === 'shadow') {
-        for (const w of usable) void runAd(w, 'capacity_freed').catch((e) => console.warn(`[auto-dispatch] shadow capacity assess error on ${w.id}: ${(e as Error).message}`));
+        void this.assessForCapacity(usable, assess, 'shadow');
         sendPing(usable);
         return;
       }
       // live mode: try each fitting queued request in strict capacityOrder; only wake the dispatcher for any left unhandled.
       void (async () => {
-        const remaining: WorkItem[] = [];
-        for (const w of usable) {
-          try {
-            const res = await runAd(w, 'capacity_freed');
-            if (res !== 'handled') remaining.push(w);
-          } catch (e) {
-            console.warn(`[auto-dispatch] live capacity assess error on ${w.id}: ${(e as Error).message}`);
-            remaining.push(w);
-          }
+        try {
+          const remaining = await this.assessForCapacity(usable, assess, 'live');
+          const stillWaiting = remaining
+            .map((w) => this.store.work.get(w.id))
+            .filter((w): w is WorkItem => !!w && waitsForRoom(w));
+          // w10772: the rest of the queue's reasons read placement once, not once per request.
+          this.d.placesOnce ? this.d.placesOnce(() => sendPing(stillWaiting)) : sendPing(stillWaiting);
+        } catch (e) {
+          console.warn(`[auto-dispatch] live capacity ping error: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
         }
-        sendPing(remaining);
       })();
     };
+    const run = () => void fire().catch((e) => console.warn(`ledger: capacity pass failed: ${e instanceof Error ? e.stack ?? e.message : String(e)}`));
     // w1944: the quiet spell, but never past CAPACITY.maxQuietMs after the first event, so a busy fleet still gets its ping.
-    this.capacityTimer = setTimeout(fire, Math.max(0, Math.min(CAPACITY.quietMs, this.capacityFirstAt + CAPACITY.maxQuietMs - at)));
+    this.capacityTimer = setTimeout(run, Math.max(0, Math.min(CAPACITY.quietMs, this.capacityFirstAt + CAPACITY.maxQuietMs - at)));
     this.capacityTimer.unref?.();
+  }
+
+  /** w10772: a capacity pass is assessing (yielding between slices), not awaiting a start: the next one waits for it. */
+  private capacityAssessing = false;
+
+  /**
+   * w9223, w10772: assess each of `works` in order for room that freed, and carry out what each assessment planned before the
+   * next one. Requests in one slice share one placement result (autoAssessOnce); a slice ends at CAPACITY_PASS.sliceMs or at
+   * the first request with something to do, so whatever starts, or whatever else runs while the loop is free, is read afresh
+   * by the next. Answers the requests left to the dispatcher.
+   */
+  private async assessForCapacity(works: readonly WorkItem[], assess: NonNullable<OrchestratorsDeps['autoAssess']>, mode: 'live' | 'shadow'): Promise<WorkItem[]> {
+    const remaining: WorkItem[] = [];
+    const failed = (w: WorkItem, e: unknown) => {
+      console.warn(`[auto-dispatch] ${mode} capacity assess error on ${w.id}: ${(e as Error).message}`);
+      remaining.push(w);
+    };
+    this.capacityAssessing = true;
+    try {
+      const rest = inSlices(works, {
+        once: this.d.autoAssessOnce,
+        each: (w) => {
+          const current = this.store.work.get(w.id);
+          if (!current || !waitsForRoom(current)) return;
+          let res: ReturnType<typeof assess>;
+          try {
+            res = assess(current, 'capacity_freed');
+          } catch (e) {
+            failed(current, e);
+            return;
+          }
+          if (typeof res !== 'function') {
+            if (res !== 'handled') remaining.push(current);
+            return;
+          }
+          const act = res;
+          return async () => {
+            this.capacityAssessing = false;
+            try {
+              if ((await act()) === 'handled') await new Promise((r) => setTimeout(r, CAPACITY_PASS.startGapMs));
+              else remaining.push(current);
+            } catch (e) {
+              failed(current, e);
+            }
+            this.capacityAssessing = true;
+          };
+        },
+      });
+      // As in fire: done in one slice, the flag below clears in this same tick.
+      if (rest) await rest;
+    } finally {
+      this.capacityAssessing = false;
+    }
+    return remaining;
   }
 }
 

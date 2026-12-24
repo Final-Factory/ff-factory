@@ -537,6 +537,14 @@ w1832), the daemon:
   ci-park hook" each time that changes during a turn. The CI-first priority code and the commit check's "CI jobs running"
   count only running jobs. Before w7719 a parked job counted as running: during w7664's turn on LothDesktop
   (t00001293, 2026-12-02 14:35:53-14:38:09Z) the daemon said "2 CI jobs running" while both jobs sat in their hook.
+  A CI job that starts inside a turn (one the hook let go, or a new one no hook parked) marks the ticket (w9960):
+  the daemon logs "bench runners: warn: <ticket>: a CI job started inside the turn" and appends a JSON line to
+  `<root>/daemon/bench.queue/<ticket>/ci-started` (`writeCiStarted`); the game repo's `bench_queue.py timed` prints
+  "bench queue: warn: <ticket>: a CI job started inside this turn at <time> ... count every number taken after <time>
+  disturbed" into its holder's output, so a timed leg drops those samples. A job running at the ticket's first look is
+  not marked (the grant waits it out). On biscuit on 2026-12-19 the hook's 45-minute bound, then counted from the job's
+  first park across w9902's back-to-back tickets, let a job go 10 minutes into t00000641 and 3 minutes into t00000647;
+  the game repo's hook now counts the bound per ticket and marks the ticket when it still lets a job go.
 - **pauses other agents' build tools (w7737)**: while a timed exclusive ticket is granted, `machine/benchQuiet.ts`
   pauses the cargo, cargo-nextest, rustc, clippy-driver, rustdoc, rustfmt, linker, build-script, `ffu*` and cargo test
   binary (`target/.../deps/<name>-<hash>`) processes another agent session started (FF_SESSION_ID set and not the
@@ -544,7 +552,9 @@ w1832), the daemon:
   resumes them when the turn ends, and any process paused 15 minutes even while the turn goes on (lothsahn's go,
   2026-12-04: "Yes, pause them, but resume any process that has been paused for 15 minutes even if the…"); a process
   the cap resumed is not paused again in that turn. It logs "bench quiet: <ticket>: paused N build tool process(es)"
-  and "resumed N process(es) (the turn ended | paused 15 min, the cap)". What it paused is in
+  and "resumed N process(es) (the turn ended | paused 15 min, the cap)". Other agents' FFU servers and bots stop too: a
+  soak beside several tickets loses the sum of their turns (w10167's lost 15 minutes to four), and each resume notice
+  tells its worker how long, to leave out of its numbers (w10355). What it paused is in
   `<root>/daemon/bench.queue/quiet.json`, so a daemon restarted mid-turn resumes it. Nothing stays paused for good
   (w8095's review): each process is checked to be the one listed right before it is signalled (`machine/quietSignal.ts`:
   its image and start time, through the same handle on Windows), all in one call; an entry is written before its
@@ -555,12 +565,32 @@ w1832), the daemon:
   daemon.json `benchQuiet` "warn" only logs what it would pause (stage 1, #1862), "off" turns it off. Why: during
   w7664's turn on LothDesktop other sessions' cargo, clippy, a build.sh and a release ffu-server ran beside the timing
   (w7719); BEAST's log-only day (2026-12-03) would have paused up to 67 processes of 10 sessions in one turn.
+- **pauses workers' compiles for a CI job short of memory (w10817)**: not a turn, but the same pause. On a machine in
+  `machine/ciMemory.ts`'s `CI_MEMORY` (biscuit), while a CI job runs, no timed ticket is granted and less than 8 GB is
+  available, other sessions' cargo, rustc, clippy-driver, rustdoc and linkers are paused until 12 GB is available, the
+  job ends or 15 minutes pass. Live servers and tests keep running. The log and the worker's note name the ticket
+  `ci-memory-<time>` and say "a CI job is short of memory". On 2026-12-23 the kernel killed `check (Linux)`'s compile
+  there beside three workers' builds. ffu's build gate slows the CI build itself under 6 GB.
 - **holds the rest as before**: `unity start` queues (a shared ticket), builds, batch compiles and the editor's compiles,
   imports and tests wait for their shared turn, and the guard refuses new players and screen grabs (w1750).
   `unity-slot run` with no ticket of its own (`FF_BENCH_TICKETS=off`; one that cannot be taken stops the run) waits for another worker's
   timed run to end before it starts (`foreignTimedHold`, w1860), and a run whose ticket is revoked under it ends its
   command (SIGTERM to the tree, a hard stop 20 s later; `taskkill /T /F` on Windows) and exits 75: its helper is a
   service owner that stops nothing itself, and until w1860 the build went on beside the timed run granted next.
+- **A run keeps its bench ticket when the helper that holds it dies** (w10523). On LothDesktop on 2026-12-23 a daemon update
+  ended six helpers at 12:33Z; their jobs ran on without tickets, and at 12:48:57Z an exclusive ticket was granted beside
+  slot4's batch Unity. The daemon now takes a worker's ticket with `bench_queue.py hold --keep` (the game repo's
+  Bench-Lock.md): the queue itself keeps a granted ticket while the process it follows runs (its pid and start time), so
+  no other ticket is granted in the gap, daemon or no daemon. `machine/benchProxy.ts` `restore` then starts a new helper on
+  the same ticket (`hold --resume`): when a helper of its own exits, at the daemon's start, once a minute, and when the run
+  asks for its state; one that keeps dying is retried after 5 s, doubling to 10 min. The grant time stays, so the time held
+  counts towards the shared group's 60 min. A revoked ticket is never held again (the run is told and stops), nor is one
+  let go or one whose job ended. `unity-slot run` says each loss and recovery in its own log. On Windows the update's stop
+  also leaves these helpers running (`HOLD_HELPER_RX`, `server/machineDeployWin.ts`), which covers jobs whose ticket was
+  taken before `--keep`, and waiting tickets. The daemon's own tickets still end with it: a running editor takes a new one
+  within a minute or so and is closed by a timed run's turn whether it has one or not (w1829), and a timed run's player ends with the daemon
+  that plays it (`TimedRunner.daemonStops`). Test: `server/w10523TicketAcrossRestart.test.ts` (`FF_TEST_BENCH_QUEUE=<a
+  bench_queue.py>` runs it on the real queue script).
 
 Never touched: the holder's own sandbox (its ticket's `FF_SANDBOX_ID`), any process under the ticket's owner (its
 script's peer editor or player), its session's players, an editor the pool does not own (a person's own project, the

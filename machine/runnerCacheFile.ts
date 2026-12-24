@@ -1,3 +1,4 @@
+import { offLoop } from '../server/fsChecks.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ownFolderUnder, pinnedOps, readRegularText, writeFresh, type PinnedOp } from '../server/fsLink.ts';
@@ -70,19 +71,19 @@ export interface RunnerCacheFilesDeps {
   /** The worker root (daemon.json root): a runner's folder and its work folder must both be inside it. */
   root: string;
   /** Whether the runner at this folder serves ffu (its .runner's repository or group). Absent: every runner inside the root. */
-  serves?: (root: string) => boolean;
+  serves?: (root: string) => boolean | Promise<boolean>;
   /** The runners' folders this daemon manages (its own, by the ownership rule). */
   runners: () => Promise<{ root: string }[]> | { root: string }[];
   /** The compile cache's pairs for this runner now: compileCacheEnv's four and the runner's port. Empty: the cache is not ready. */
   env: (root: string) => [string, string][];
-  read?: (file: string) => string | undefined;
+  read?: (file: string) => string | undefined | Promise<string | undefined>;
   /** Writes through a temp file in the same folder and a rename. */
   write?: (file: string, text: string) => void;
   remove?: (file: string) => void;
   /** Makes the write or the removal in the work folder, checked (and with `make`, made) as a real folder under the root with no gap for a swap (pinnedOps; tests stand in). Used when `write` and `remove` are not given. */
   pinned?: (root: string, folder: string, opts: { make?: boolean }, ops: PinnedOp[]) => Promise<void>;
   /** The work folder's check (ownFolderUnder: a real folder under the root, no link on the way; throws ENOENT when it is not there). Tests of another OS's paths stand in. */
-  ownFolder?: (root: string, folder: string, opts?: { make?: boolean }) => void;
+  ownFolder?: (root: string, folder: string, opts?: { make?: boolean }) => void | Promise<void>;
   log: (line: string) => void;
 }
 
@@ -113,14 +114,15 @@ export class RunnerCacheFiles {
     if (this.busy) return;
     this.busy = true;
     try {
-      const read = this.d.read ?? readText;
+      const read = this.d.read ?? ((f: string) => offLoop('readRegularText', f));
       const pinned = this.d.pinned ?? pinnedOps;
       const runners = await this.d.runners();
       /** The files this look keeps (by `this.key`): a remembered file not in here is stale once the look is done. */
       const kept = new Set<string>();
       for (const r of runners) {
-        const skip = !insideRoot(this.d.root, r.root, this.d.platform) ? 'its folder is outside the worker root' : this.d.serves && !this.d.serves(r.root) ? 'it does not serve ffu' : undefined;
-        const dir = skip ? undefined : runnerWorkFolder(r.root, this.d.platform, read);
+        const skip = !insideRoot(this.d.root, r.root, this.d.platform) ? 'its folder is outside the worker root' : this.d.serves && !(await this.d.serves(r.root)) ? 'it does not serve ffu' : undefined;
+        const reg = skip ? undefined : await read((this.d.platform === 'win32' ? path.win32 : path.posix).join(r.root, '.runner'));
+        const dir = skip ? undefined : runnerWorkFolder(r.root, this.d.platform, () => reg);
         const out = !skip && dir && !insideRoot(this.d.root, dir, this.d.platform) ? `its work folder ${dir} is outside the worker root` : undefined;
         if (skip ?? out) {
           if (!this.said.has(`skip ${r.root}`)) {
@@ -139,7 +141,7 @@ export class RunnerCacheFiles {
           // a look by path first (a read through a swapped folder only sees another file by that name, O_NOFOLLOW and never a
           // FIFO); the change itself is made by pinnedOps in the folder it checks
           try {
-            (this.d.ownFolder ?? ownFolderUnder)(this.d.root, dir);
+            await (this.d.ownFolder ?? ownFolderOffLoop)(this.d.root, dir);
           } catch (e) {
             if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
             if (want === undefined) {
@@ -147,7 +149,7 @@ export class RunnerCacheFiles {
               continue; // no folder: no file to remove
             }
           }
-          const have = read(file);
+          const have = await read(file);
           if (want === undefined) {
             if (have === undefined && !presentAt(file)) {
               this.written.delete(this.key(file));
@@ -187,7 +189,7 @@ export class RunnerCacheFiles {
   /** w8106: a change in a work folder: through pinnedOps, or (tests that stand in `write`/`remove`) the folder checked first. */
   private async change(pinned: NonNullable<RunnerCacheFilesDeps['pinned']>, dir: string, op: PinnedOp, legacy: () => void): Promise<void> {
     if (this.d.write || this.d.remove) {
-      (this.d.ownFolder ?? ownFolderUnder)(this.d.root, dir, { make: op.op === 'write' });
+      await (this.d.ownFolder ?? ownFolderUnder)(this.d.root, dir, { make: op.op === 'write' });
       legacy();
     } else await pinned(this.d.root, dir, { make: op.op === 'write' }, [op]);
   }
@@ -198,19 +200,19 @@ export class RunnerCacheFiles {
   }
 
   /** w8107: removes each remembered file this look did not keep (its runner left the list, no longer serves ffu, or moved its work folder), the w8106 way. */
-  private async dropStale(kept: Set<string>, read: (file: string) => string | undefined, pinned: NonNullable<RunnerCacheFilesDeps['pinned']>): Promise<void> {
+  private async dropStale(kept: Set<string>, read: NonNullable<RunnerCacheFilesDeps['read']>, pinned: NonNullable<RunnerCacheFilesDeps['pinned']>): Promise<void> {
     for (const [k, { file, dir, runner }] of [...this.written]) {
       if (kept.has(k)) continue;
       const key = `stale ${file}`;
       try {
         let folder = true;
         try {
-          (this.d.ownFolder ?? ownFolderUnder)(this.d.root, dir); // a real folder under the root, no link on the way (w8106)
+          await (this.d.ownFolder ?? ownFolderOffLoop)(this.d.root, dir); // a real folder under the root, no link on the way (w8106)
         } catch (e) {
           if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
           folder = false; // the folder is gone: so is the file
         }
-        if (folder && (read(file) !== undefined || presentAt(file))) {
+        if (folder && ((await read(file)) !== undefined || presentAt(file))) {
           await this.change(pinned, dir, { op: 'remove', name: RUNNER_CACHE_FILE }, () => (this.d.remove ?? ((f: string) => fs.rmSync(f, { force: true })))(file));
           this.d.log(`compile cache: removed ${file}: ${runner} is no longer a runner of this daemon that serves ffu there (w8107)`);
         }
@@ -228,6 +230,8 @@ export class RunnerCacheFiles {
 }
 
 /** A regular file's text, or undefined (w8106, review 15): a FIFO or a link a job planted reads as no file, never waits for a writer. */
+/** ownFolderUnder's check off the event loop (w10397). */
+const ownFolderOffLoop = (root: string, folder: string): Promise<void> => offLoop('ownFolder', root, folder);
 const readText = (file: string): string | undefined => readRegularText(file);
 
 function presentAt(file: string): boolean {

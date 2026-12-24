@@ -10,6 +10,8 @@
 #   fffctl approvals [--since DATE] [--split DATE]
 #                                      the permission prompts a person answered, as counts only (w1097): per day and by kind,
 #                                      before and after DATE (YYYY-MM-DD). Read only, run as the portal's account; no other word
+#   fffctl agy-cap [--percent N] [--json]
+#                                      the portal's weekly Gemini cap per sign-in (w9491): free or HELD. Read only
 #   fffctl disk-usage                where the VM's disk went (w2267): sizes, counts, dates and paths only (du of the portal's
 #                                      folder, data/, the releases and their node_modules, the portal account's .claude, /var/log,
 #                                      auth.log's and syslog's lines counted by the program that wrote them). Read only; no other word
@@ -33,7 +35,7 @@
 #                                      portal's recent "agent account" lines (read only)
 #   fffctl agents off | warn           start every agent as the portal's account again (off also stops fff-agent.socket;
 #                                      warn keeps checking it): the recovery route that needs no orchestrator. on is a person's
-#   fffctl logs [N]                    the portal's last N journal lines (default 200, at most 2000), secrets redacted
+#   fffctl logs [migrate-h4] [N]       the portal's (or fff-migrate-h4's, w9538) last N journal lines (default 200, at most 2000), secrets redacted
 #   fffctl machine-ssh --check         the portal's ssh to each machine, then its authorized_keys line (fff-machine-ssh
 #                                      --check, read only; machine-ssh-check is the same). Its PATH's fff-machine-ssh
 #                                      (ops-bin/fff-machine-ssh) comes here too, so `fff-machine-ssh --check` works (w676)
@@ -302,6 +304,22 @@ case "${1:-help}" in
     [ $# -eq 1 ] || refuse "fence-check takes nothing more"
     exec "$FFFCTL" fence-check
     ;;
+  agy-cap)
+    # Read only (w9491): each Antigravity sign-in free or HELD under the portal's weekly Gemini cap. --percent N (a number
+    # from 0 to 100) only simulates another threshold; --json. Nothing written.
+    shift
+    local_args=()
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --json) local_args+=(--json); shift ;;
+        --percent)
+          [[ ${2:-} =~ ^[0-9]{1,3}(\.[0-9]+)?$ ]] || refuse "agy-cap --percent takes a number from 0 to 100"
+          local_args+=(--percent "$2"); shift 2 ;;
+        *) refuse "agy-cap takes only --json and --percent N (read only)" ;;
+      esac
+    done
+    exec "$FFFCTL" agy-cap ${local_args[@]+"${local_args[@]}"}
+    ;;
   disk-usage)
     # Read only (w2267): du, find, df and line counts by program; nothing written, no file's text printed. No option.
     [ $# -eq 1 ] || refuse "disk-usage takes nothing more (sizes, counts, dates and paths only)"
@@ -351,16 +369,98 @@ case "${1:-help}" in
     exec "$FFFCTL" migrate --help
     ;;
   migrate-h4)
+    # w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via
+    # fff-migrate-h4.service (--no-wait, outside fff-ops@.service's sandbox so it survives portal stop/start),
+    # for Ben only (--by ben).
     case "${2:-}" in
-      dry-run | help) [ $# -eq 2 ] || refuse "migrate-h4 $2 takes nothing more"; exec "$FFFCTL" migrate-h4 "$2" ;;
-      *) refuse "migrate-h4 dry-run | help (apply and rollback are a person's)" ;;
+      dry-run)
+        shift 2
+        h4_args=()
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --port)
+              [ $# -ge 2 ] && [[ $2 =~ ^[0-9]{2,5}$ ]] && [ "$2" -ge 1024 ] && [ "$2" -le 65535 ] || refuse "migrate-h4 dry-run: --port N (1024-65535)"
+              h4_args+=(--port "$2"); shift 2
+              ;;
+            --agy-owner)
+              if [ $# -lt 2 ] || { [ "$2" != hub ] && [ "$2" != final-factory ]; }; then refuse "migrate-h4 dry-run: --agy-owner hub|final-factory"; fi
+              h4_args+=(--agy-owner "$2"); shift 2
+              ;;
+            --backup-target)
+              [ $# -ge 2 ] && [[ $2 =~ ^([A-Za-z0-9._][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || refuse "migrate-h4 dry-run: --backup-target TARGET (machine alias like biscuit or user@host)"
+              h4_args+=(--backup-target "$2"); shift 2
+              ;;
+            --backup-dir)
+              [ $# -ge 2 ] && [[ $2 =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] && [[ ! $2 =~ (^|/)\.\.(/|$) ]] && [[ $2 != */ ]] && [[ $2 != . ]] || refuse "migrate-h4 dry-run: --backup-dir DIR (relative path under target home, no '..')"
+              h4_args+=(--backup-dir "$2"); shift 2
+              ;;
+            --measure-minutes)
+              # w9964: times a full backup pass of the running hub (read-only, scratch removed) to estimate the downtime.
+              [ $# -ge 2 ] && [[ $2 =~ ^[0-9]{1,2}$ ]] && [ "$2" -le 30 ] || refuse "migrate-h4 dry-run: --measure-minutes N (0-30)"
+              h4_args+=(--measure-minutes "$2"); shift 2
+              ;;
+            *) refuse "migrate-h4 dry-run [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N]" ;;
+          esac
+        done
+        exec "$FFFCTL" migrate-h4 dry-run "${h4_args[@]}"
+        ;;
+      status | help)
+        [ $# -eq 2 ] || refuse "migrate-h4 $2 takes nothing more"
+        exec "$FFFCTL" migrate-h4 "$2"
+        ;;
+      apply)
+        shift 2
+        h4_args=(--no-wait)
+        h4_by=""
+        h4_re_dir='^[A-Za-z0-9._][A-Za-z0-9._/-]*$'
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --port)
+              [ $# -ge 2 ] && [[ $2 =~ ^[0-9]{2,5}$ ]] && [ "$2" -ge 1024 ] && [ "$2" -le 65535 ] || refuse "migrate-h4 apply: --port N (1024-65535)"
+              h4_args+=(--port "$2"); shift 2
+              ;;
+            --agy-owner)
+              if [ $# -lt 2 ] || { [ "$2" != hub ] && [ "$2" != final-factory ]; }; then refuse "migrate-h4 apply: --agy-owner hub|final-factory"; fi
+              h4_args+=(--agy-owner "$2"); shift 2
+              ;;
+            --backup-target)
+              [ $# -ge 2 ] && [[ $2 =~ ^([A-Za-z0-9._][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || refuse "migrate-h4 apply: --backup-target TARGET (machine alias like biscuit or user@host)"
+              h4_args+=(--backup-target "$2"); shift 2
+              ;;
+            --backup-dir)
+              [ $# -ge 2 ] && [[ $2 =~ $h4_re_dir ]] && [[ ! $2 =~ (^|/)\.\.(/|$) ]] && [[ $2 != */ ]] && [[ $2 != . ]] || refuse "migrate-h4 apply: --backup-dir DIR (relative path under target home, no '..')"
+              h4_args+=(--backup-dir "$2"); shift 2
+              ;;
+            --by)
+              [ $# -ge 2 ] && [ "$2" = ben ] || refuse "migrate-h4 apply: --by ben (portal owner approval)"
+              h4_by=$2; shift 2
+              ;;
+            *) refuse "migrate-h4 apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben" ;;
+          esac
+        done
+        [ "$h4_by" = ben ] || refuse "migrate-h4 apply requires --by ben"
+        exec "$FFFCTL" migrate-h4 apply "${h4_args[@]}" --by ben
+        ;;
+      rollback)
+        [ $# -eq 4 ] && [ "$3" = --by ] && [ "$4" = ben ] || refuse "migrate-h4 rollback --by ben (uses --join asynchronously via fff-migrate-h4.service)"
+        exec "$FFFCTL" migrate-h4 rollback --no-wait --by ben
+        ;;
+      *) refuse "migrate-h4 dry-run | status | help | apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben" ;;
     esac
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;
   logs)
-    n=${2:-200}
-    if ! [[ $n =~ ^[0-9]{1,4}$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 2000 ]; then refuse "logs [N]: N from 1 to 2000"; fi
-    journalctl -u fff-portal.service -n "$n" --no-pager -o short-iso | redact
+    if [ "${2:-}" = migrate-h4 ]; then
+      [ $# -le 3 ] || refuse "logs migrate-h4 [N]: N from 1 to 2000"
+      n=${3:-200}
+      if ! [[ $n =~ ^[0-9]{1,4}$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 2000 ]; then refuse "logs migrate-h4 [N]: N from 1 to 2000"; fi
+      journalctl -u fff-migrate-h4.service -n "$n" --no-pager -o short-iso | redact
+    else
+      [ $# -le 2 ] || refuse "logs [N] | logs migrate-h4 [N]: N from 1 to 2000"
+      n=${2:-200}
+      if ! [[ $n =~ ^[0-9]{1,4}$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 2000 ]; then refuse "logs [N] | logs migrate-h4 [N]: N from 1 to 2000"; fi
+      journalctl -u fff-portal.service -n "$n" --no-pager -o short-iso | redact
+    fi
     ;;
   machine-ssh-check) [ $# -eq 1 ] || refuse "machine-ssh-check takes nothing more"; machine_ssh --check ;;
   machine-ssh)
@@ -550,5 +650,5 @@ case "${1:-help}" in
     echo "asked for: the portal asks its busy agents to commit, push and end their turn, restarts on the same release and resumes them. Your process ends with the old portal; FF Factory messages you when the new one is up."
     ;;
   help | -h | --help) awk 'NR > 5 && /^#$/ {exit} NR > 5' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) refuse "fffctl $1 is a person's (rollbacks, settings, the vault, migrations). You have: status, state, config [--check], units [--check], vault list [--names] / vault help, machine-credential list, migrate --help, logs [N], disk-usage, approvals, machine-ssh --check / --key / --pin USER@HOST FINGERPRINT, credential list, credential issue ID --to TARGET, apikey list / issue / revoke for a member login, conf / conf get [KEY] / conf set KEY VALUE (fff.conf, not its credentials, keys or secrets), update with a deploy grant, and restart with a restart grant" ;;
+  *) refuse "fffctl $1 is a person's (rollbacks, settings, the vault, migrations). You have: status, state, config [--check], units [--check], vault list [--names] / vault help, machine-credential list, migrate --help, logs [N], disk-usage, agy-cap, approvals, machine-ssh --check / --key / --pin USER@HOST FINGERPRINT, credential list, credential issue ID --to TARGET, apikey list / issue / revoke for a member login, conf / conf get [KEY] / conf set KEY VALUE (fff.conf, not its credentials, keys or secrets), update with a deploy grant, and restart with a restart grant" ;;
 esac

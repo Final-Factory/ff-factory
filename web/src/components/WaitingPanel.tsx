@@ -3,14 +3,14 @@
 // item a folded row, one card open in full; an answered card leaves a one-line receipt and the next one opens. The cards
 // are the Waiting on input tab's own (WaitCard, AskWaitCard, PermissionCard, DelegationActions): a click sends exactly what
 // it sends there.
-import { useEffect, useMemo, useRef } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
 import type { AppState } from '../../../shared/types';
 import { ownerAnswersFor, receiptFor, type OnYouItem, type WaitingItem } from '../../../shared/waiting';
 import { waitedFor } from '../../../shared/waitSummary';
 import { partCardId } from '../../../shared/questionCard';
 import { splitMedia } from '../../../shared/ask';
 import { promptFrom, sessionRoute, useOnYou } from '../attention';
-import { focusWait, openWait, useStore, type AnsweredCard } from '../store';
+import { focusWait, openWait, sessionIndex, useStore, type AnsweredCard } from '../store';
 import { useKeepScroll } from '../scrollKeep';
 import { navigate, useNow } from '../util';
 import { Markdown } from './Markdown';
@@ -58,12 +58,21 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 
 /** "1 permission prompt, 1 agent's request, 3 requests and 10 questions from your orchestrator." */
 export function countLine(items: readonly OnYouItem[]): string {
-  const n = (k: OnYouItem['kind']) => items.filter((i) => i.kind === k).length;
+  let perm = 0;
+  let deleg = 0;
+  let wait = 0;
+  let ask = 0;
+  for (const i of items) {
+    if (i.kind === 'permission') perm++;
+    else if (i.kind === 'delegation') deleg++;
+    else if (i.kind === 'wait') wait++;
+    else if (i.kind === 'ask') ask++;
+  }
   const parts = [
-    n('permission') && plural(n('permission'), 'permission prompt', 'permission prompts'),
-    n('delegation') && plural(n('delegation'), "agent's request", "agents' requests"),
-    n('wait') && plural(n('wait'), 'request', 'requests'),
-    n('ask') && plural(n('ask'), 'question from your orchestrator', 'questions from your orchestrator'),
+    perm && plural(perm, 'permission prompt', 'permission prompts'),
+    deleg && plural(deleg, "agent's request", "agents' requests"),
+    wait && plural(wait, 'request', 'requests'),
+    ask && plural(ask, 'question from your orchestrator', 'questions from your orchestrator'),
   ].filter(Boolean) as string[];
   return parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}` : (parts[0] ?? '');
 }
@@ -77,8 +86,13 @@ function rowWords(app: AppState, it: Card): { question: string; chips: string[];
     }
     case 'wait': {
       const { w, ask } = it.item;
-      // w6925: a question's own card of several shows its own question.
-      const one = it.part ? (w.needsYou?.asks?.length ? w.needsYou.asks : w.question?.asks)?.[it.part.index] : undefined;
+      // w6925 + w9238: always show the actual structured question when one exists (both multi-card parts and single-question cards),
+      // never a summary `what` or worker status line in its place.
+      const asks = w.needsYou && !w.needsYou.answered && w.needsYou.asks?.length ? w.needsYou.asks : w.question?.asks;
+      const openIdx = it.part
+        ? it.part.index
+        : asks?.findIndex((_, i) => !(w.needsYou?.answeredAsks ?? []).includes(i));
+      const one = openIdx !== undefined && openIdx >= 0 ? asks?.[openIdx] : undefined;
       const q = one ? splitMedia(one.question).text : w.needsYou && !w.needsYou.answered ? w.needsYou.question : w.question?.text ?? w.flag?.text ?? it.item.text;
       const chips = [ask === 'approve' ? 'Approve or decline' : '', it.part ? `Question ${it.part.index + 1} of ${it.part.of}` : '', it.holds ? 'A worker waits on this' : ''].filter(Boolean);
       return { question: ask === 'approve' ? `${w.title}` : q, chips, about: `${w.id} · ${clip(w.title, 60)}` };
@@ -135,12 +149,12 @@ function Receipt({ r, k }: { r: AnsweredCard; k: string }) {
 /** A receipt stays this long after its item has left the list (the server saw the answer). */
 const RECEIPT_MS = 15 * 60_000;
 
-export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
+export const WaitingPanel = memo(function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
   const now = useNow(30_000);
   const { list } = useOnYou();
   const answered = useStore((s) => s.answered);
   const wanted = useStore((s) => s.waitOpen);
-  const prompts = list.items.filter((i): i is Extract<OnYouItem, { kind: 'permission' }> => i.kind === 'permission');
+  const prompts = useMemo(() => list.items.filter((i): i is Extract<OnYouItem, { kind: 'permission' }> => i.kind === 'permission'), [list]);
   const cards = useMemo(() => list.items.filter((i): i is Card => i.kind !== 'permission'), [list]);
   const open = openKey(cards, answered, wanted);
   // Receipts of cards answered here whose items have since left the list, newest first.
@@ -161,12 +175,31 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
   }, [answered, cards, now]);
   const scroll = useKeepScroll(page ? 'waiting-page' : 'waiting-panel');
   const root = useRef<HTMLDivElement | null>(null);
-  // A row clicked elsewhere (the sidebar's Needs you) brings its card into view.
+  const setScrollEl = useCallback(
+    (el: HTMLDivElement | null) => {
+      root.current = el;
+      scroll(el);
+    },
+    [scroll],
+  );
+  // A row clicked elsewhere (the sidebar's Needs you, a notice's Answer) brings its card into view, and marks it: a card
+  // already open and in view showed nothing for the press (w9956, a fresh critic).
+  const asks = useStore((s) => s.waitOpenN);
   useEffect(() => {
     if (!wanted) return;
-    root.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(wanted)}"]`)?.scrollIntoView({ block: 'nearest' });
-  }, [wanted]);
-  const byId = new Map(app.sessions.map((s) => [s.id, s]));
+    const el = root.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(wanted)}"]`);
+    if (!el) return;
+    // On the phone's page, at the top: "nearest" left it half under the fold (a critic).
+    el.scrollIntoView({ block: page ? 'start' : 'nearest' });
+    // The ring on the card itself, so it follows the card's rounded corners (a critic: square on a round card).
+    const card = (el.firstElementChild as HTMLElement | null) ?? el;
+    card.classList.remove('flash');
+    void card.offsetWidth;
+    card.classList.add('flash');
+    const t = setTimeout(() => card.classList.remove('flash'), 1600);
+    return () => clearTimeout(t);
+  }, [wanted, asks, page]);
+  const byId = sessionIndex(app.sessions);
   const total = list.items.length;
   return (
     <section className={`wp ${page ? 'wp-page' : 'wp-panel'}`} data-testid="waiting-panel" aria-label="Waiting on you">
@@ -189,13 +222,7 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
           </p>
         )}
       </header>
-      <div
-        className="wp-scroll"
-        ref={(el) => {
-          root.current = el;
-          scroll(el);
-        }}
-      >
+      <div className="wp-scroll" ref={setScrollEl}>
         {prompts.length > 0 && (
           <section className="wp-sec" data-testid="wp-prompts">
             <h3 className="wp-h">Permission prompts · {prompts.length}</h3>
@@ -280,7 +307,17 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
       </div>
     </section>
   );
-}
+}, (prev, next) =>
+  prev.page === next.page &&
+  prev.app.delegations === next.app.delegations &&
+  prev.app.me === next.app.me &&
+  prev.app.owners === next.app.owners &&
+  prev.app.work === next.app.work &&
+  prev.app.live === next.app.live &&
+  prev.app.config.live === next.app.config.live &&
+  prev.app.intake === next.app.intake &&
+  prev.app.orchestratorId === next.app.orchestratorId,
+);
 
 function OtherRow({ i, now }: { i: WaitingItem; now: number }) {
   return (

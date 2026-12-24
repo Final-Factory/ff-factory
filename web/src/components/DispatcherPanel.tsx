@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { FLAG_LABEL, type AppState, type IntakeSummary, type WorkItem, type WorkPriority } from '../../../shared/types';
 
 /** The priorities the dashboard sets (w2049), highest first. */
@@ -12,7 +12,7 @@ import { gatesName, gatesOf } from '../../../shared/blockers';
 import { namesReporter, namesRequesters, sourceLabel, untrustedLabel } from '../../../shared/workLabels';
 import { FFBOX_LAN_LABEL, ffboxConversationHref, isFfboxConversationId } from '../../../shared/ffboxLinks';
 import { sessionRoute, useOnYou } from '../attention';
-import { attempt, focusWait, reloadTranscript, sessionsByIds, toast } from '../store';
+import { attempt, focusWait, reloadTranscript, sessionIndex, sessionsByIds, toast } from '../store';
 import { CostChip, RequestSpendBlock, SpendTab, useSpendSummary } from './Spend';
 import { contextGlance, dispatcherGlance, useWorkLive, fmtCost, fmtRelative, href, isBusy, isOpenWork, lsGet, lsSet, navigate, shownEl, useNow, workLabel, workTone, type Tone } from '../util';
 import { Markdown } from './Markdown';
@@ -29,7 +29,9 @@ import { ReportPage, ReportsTab, WorkReports } from './Reports';
 import { inLedger, scopeWork, type LedgerScope } from '../../../shared/ledgerScope';
 import { dispatcherIn, usePortalViews } from '../ledgerScope';
 
-type Tab = 'requests' | 'waiting' | 'intake' | 'reports' | 'spend' | 'conversation';
+const CiMetricsTab = lazy(() => import('./CiMetrics').then((m) => ({ default: m.CiMetricsTab })));
+
+type Tab = 'requests' | 'waiting' | 'intake' | 'reports' | 'spend' | 'ci' | 'conversation';
 
 const names = (w: WorkItem) => w.requesters.map((r) => r.displayName).join(', ');
 
@@ -100,26 +102,38 @@ function revealRow(row: HTMLElement | null) {
 export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app: AppState; tab?: string; onClose?: () => void; scope?: LedgerScope }) {
   const now = useNow(15_000);
   const [confirmReset, setConfirmReset] = useState(false);
-  const session = app.sessions.find((s) => s.id === app.dispatcherId);
+  const session = app.dispatcherId ? sessionIndex(app.sessions).get(app.dispatcherId) : undefined;
   const portalViews = usePortalViews();
   const portal = scope === 'portal';
   // w8997: a request named in the address is listed in its own ledger's Dispatcher: the All projects one for a portal
   // request, the project's for the others. A login without All projects' views sees a portal request in the project's.
-  const named = tab && /^w\d+$/.test(tab) ? app.work?.find((w) => w.id === tab) : undefined;
+  const named = useMemo(() => (tab && /^w\d+$/.test(tab) ? app.work?.find((w) => w.id === tab) : undefined), [app.work, tab]);
   const elsewhere = !!named && !inLedger(named, scope) && (portal || portalViews);
   useEffect(() => {
     if (elsewhere && named) navigate(dispatcherIn(portal ? 'project' : 'portal', named.id), true);
   }, [elsewhere, named, portal]);
   // Open requests first (questions, new, queued, active), then the closed ones; the viewer's own first within each (shared/workOrder.ts).
   // w8997: only this scope's ledger (shared/ledgerScope.ts), with the one request the address names when it has no other place.
-  const scoped = portalViews || portal ? scopeWork(app.work, scope) : (app.work ?? []);
-  const work = ledgerOrder(named && !scoped.includes(named) && !elsewhere ? [...scoped, named] : scoped, app.me?.userId);
-  const open = work.filter(isOpenWork);
-  const stalled = work.filter((w) => w.status === 'stalled');
-  const closed = work.filter((w) => !isOpenWork(w) && w.status !== 'stalled');
+  const work = useMemo(() => {
+    const scoped = portalViews || portal ? scopeWork(app.work, scope) : (app.work ?? []);
+    return ledgerOrder(named && !scoped.includes(named) && !elsewhere ? [...scoped, named] : scoped, app.me?.userId);
+  }, [app.work, app.me?.userId, portalViews, portal, scope, named, elsewhere]);
+  const { open, stalled, closed, waiting } = useMemo(() => {
+    const open: WorkItem[] = [];
+    const stalled: WorkItem[] = [];
+    const closed: WorkItem[] = [];
+    let waiting = 0;
+    for (const w of work) {
+      if (isOpenWork(w)) open.push(w);
+      else if (w.status === 'stalled') stalled.push(w);
+      else closed.push(w);
+      if (w.source && pendingApproval(w)) waiting++;
+    }
+    return { open, stalled, closed, waiting };
+  }, [work]);
   // A report's page (w2541) is "rN", under the Reports tab.
   const reportId = tab && /^r\d+$/.test(tab) ? tab : undefined;
-  const picked: Tab = tab === 'conversation' ? 'conversation' : tab === 'waiting' ? 'waiting' : tab === 'intake' ? 'intake' : tab === 'reports' || reportId ? 'reports' : tab === 'spend' ? 'spend' : 'requests';
+  const picked: Tab = tab === 'conversation' ? 'conversation' : tab === 'waiting' ? 'waiting' : tab === 'intake' ? 'intake' : tab === 'reports' || reportId ? 'reports' : tab === 'spend' ? 'spend' : tab === 'ci' ? 'ci' : 'requests';
   // w8997: the All projects Dispatcher lists the portal's requests and the dispatcher's own conversation (its log); the
   // tabs of the whole page (everyone's waits, intake, reports, spend) stay on the project's.
   const current: Tab = portal && picked !== 'conversation' ? 'requests' : picked;
@@ -136,7 +150,6 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
   const account = session ? accountOf(app, session.id) : undefined;
   // Its context and last compaction (w535).
   const ctx = session ? contextGlance(session, now) : undefined;
-  const waiting = work.filter((w) => w.source && pendingApproval(w)).length;
 
   return (
     <section className={`sb-panel sa-panel dispatcher-panel${portal ? ' dispatcher-portal' : ''}`} data-testid={portal ? 'dispatcher-portal' : 'dispatcher-project'}>
@@ -241,6 +254,9 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
             <button role="tab" aria-selected={current === 'spend'} className={`tab${current === 'spend' ? ' active' : ''}`} onClick={() => setTab('spend')}>
               Spend
             </button>
+            <button role="tab" aria-selected={current === 'ci'} className={`tab${current === 'ci' ? ' active' : ''}`} onClick={() => setTab('ci')} data-testid="tab-ci">
+              CI
+            </button>
           </>
         )}
         <button role="tab" aria-selected={current === 'conversation'} className={`tab${current === 'conversation' ? ' active' : ''}`} onClick={() => setTab('conversation')}>
@@ -249,11 +265,14 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
       </TabRow>
 
       {current === 'requests' && focus && <RequestNotFound work={app.work} id={focus} scope={scope} />}
-      {current === 'requests' && <Requests app={app} work={work} open={open} stalled={stalled} closed={closed} focus={focus} now={now} waiting={portal ? 0 : totals.total} onMe={onMe} scope={scope} />}
+      {current === 'requests' && <Requests app={app} live={live} open={open} stalled={stalled} closed={closed} focus={focus} now={now} waiting={portal ? 0 : totals.total} onMe={onMe} scope={scope} />}
       {current === 'waiting' && <WaitingTab app={app} now={now} />}
-      {current === 'intake' && app.intake && <IntakeTab app={app} intake={app.intake} work={work} now={now} />}
-      {current === 'reports' && (reportId ? <ReportPage key={reportId} app={app} id={reportId} now={now} /> : <ReportsTab app={app} now={now} />)}
-      {current === 'spend' && <SpendTab />}
+      {current === 'intake' && app.intake && <IntakeTab app={app} intake={app.intake} work={work} live={live} now={now} />}
+      <Suspense fallback={<div className="panel-empty"><span className="spinner" /></div>}>
+        {current === 'reports' && (reportId ? <ReportPage key={reportId} app={app} id={reportId} now={now} /> : <ReportsTab app={app} now={now} />)}
+        {current === 'spend' && <SpendTab />}
+        {current === 'ci' && <CiMetricsTab />}
+      </Suspense>
       {current === 'conversation' &&
         (session ? (
           <SessionView key={session.id} session={session} embedded readOnly={<TalkToYourOrchestrator />} answeredBy={owner ? undefined : 'the owner'} />
@@ -357,14 +376,15 @@ function RequestNotFound({ work, id, scope }: { work?: WorkItem[]; id: string; s
   );
 }
 
-function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe, scope }: { app: AppState; work: WorkItem[]; open: WorkItem[]; stalled: WorkItem[]; closed: WorkItem[]; focus?: string; now: number; waiting: number; onMe: number; scope: LedgerScope }) {
+function Requests({ app, live, open, stalled, closed, focus, now, waiting, onMe, scope }: { app: AppState; live: ReadonlyMap<string, WorkLive>; open: WorkItem[]; stalled: WorkItem[]; closed: WorkItem[]; focus?: string; now: number; waiting: number; onMe: number; scope: LedgerScope }) {
   // Opened from a link, the list goes to the request, not back to where it was last scrolled (w7954): the kept place
   // was put back for 1.5 s as rows drew, undoing the scroll to the row.
   const keep = useKeepScroll(scope === 'portal' ? 'dispatcher:portal' : 'dispatcher:requests', !focus);
-  const live = useWorkLive(app, work, now);
+  const spend = useSpendSummary();
   const [picked, setPicked] = usePickedStates(scope === 'portal' ? 'portal' : 'requests');
   const only = picked.size > 0;
   const [expanded, setExpanded] = useState<string | null>(focus ?? null);
+  const toggleRow = useCallback((id: string) => setExpanded((cur) => (cur === id ? null : id)), []);
   const [showClosed, setShowClosed] = useState(false);
   const [showStalled, setShowStalled] = useState(false);
   const [cleaning, setCleaning] = useState(false);
@@ -374,13 +394,15 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe,
   const [flash, setFlash] = useState<string | undefined>();
   const ledger = app.ledger;
   useEffect(() => {
+    let flashTimer: number | undefined;
     const reveal = (id: string) => {
       setLinked(id);
       setExpanded(id);
       setFlash(id);
       // Two frames: the extra row and the opened detail are drawn first, then scrolled to.
       requestAnimationFrame(() => requestAnimationFrame(() => revealRow(shownEl(`[id="${CSS.escape(workRowId(id))}"]`))));
-      window.setTimeout(() => setFlash((f) => (f === id ? undefined : f)), 2400);
+      window.clearTimeout(flashTimer);
+      flashTimer = window.setTimeout(() => setFlash((f) => (f === id ? undefined : f)), 2400);
     };
     if (focus) reveal(focus);
     // The same link clicked again while the page is on it (IdRef): the hash does not change, so it says so here.
@@ -389,7 +411,10 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe,
       if (id === focus) reveal(id);
     };
     window.addEventListener(REVEAL_REQUEST_EVENT, again);
-    return () => window.removeEventListener(REVEAL_REQUEST_EVENT, again);
+    return () => {
+      window.clearTimeout(flashTimer);
+      window.removeEventListener(REVEAL_REQUEST_EVENT, again);
+    };
     // The focus comes from a link (a notice in a chat): open it once, then leave the rows to the user.
   }, [focus]);
 
@@ -407,7 +432,7 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe,
     );
   }
   const drawRow = (w: WorkItem, fromLink: boolean) => (
-    <WorkRow key={w.id} app={app} w={w} live={live.get(w.id)} open={expanded === w.id} onToggle={() => setExpanded(expanded === w.id ? null : w.id)} now={now} flash={flash === w.id} fromLink={fromLink} />
+    <WorkRow key={w.id} app={app} w={w} live={live.get(w.id)} spend={spend} open={expanded === w.id} onToggle={toggleRow} now={now} flash={flash === w.id} fromLink={fromLink} />
   );
   const row = (w: WorkItem) => drawRow(w, false);
   // States picked: every open and stalled request in one of them, whatever its stored status.
@@ -508,9 +533,11 @@ function SourceMore({ children }: { children: ReactNode }) {
  * person's approval (Approve / Decline), those already in the ledger with their state and how the fix reaches players,
  * and what the intake saw lately. The settings are config.json's; this page shows them, and the two nightly chips are switches.
  */
-function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: IntakeSummary; work: WorkItem[]; now: number }) {
+function IntakeTab({ app, intake: s, work, live, now }: { app: AppState; intake: IntakeSummary; work: WorkItem[]; live: ReadonlyMap<string, WorkLive>; now: number }) {
   const keep = useKeepScroll('dispatcher:intake');
+  const spend = useSpendSummary();
   const [expanded, setExpanded] = useState<string | null>(null);
+  const toggleRow = useCallback((id: string) => setExpanded((cur) => (cur === id ? null : id)), []);
   const [busy, setBusy] = useState<string | null>(null);
   const items = work.filter((w) => w.source);
   const pending = items.filter(pendingApproval);
@@ -527,14 +554,14 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
     await attempt(f());
     setBusy(null);
   };
-  const live = useWorkLive(app, work, now);
   const [picked, setPicked] = usePickedStates('intake');
   // The ledger list's filter counts only its own (intake) requests.
-  const restLive = new Map([...live].filter(([id]) => rest.some((w) => w.id === id)));
+  const restIds = new Set(rest.map((w) => w.id));
+  const restLive = new Map([...live].filter(([id]) => restIds.has(id)));
   // A stalled one is named on the fold's line, so folding it hides no trouble.
   const autoStalled = autoApproved.filter((w) => live.get(w.id)?.state === 'stalled').length;
   const restShown = picked.size ? rest.filter((w) => picked.has(live.get(w.id)?.state as WorkLiveState)) : rest;
-  const row = (w: WorkItem) => <WorkRow key={w.id} app={app} w={w} live={live.get(w.id)} open={expanded === w.id} onToggle={() => setExpanded(expanded === w.id ? null : w.id)} now={now} />;
+  const row = (w: WorkItem) => <WorkRow key={w.id} app={app} w={w} live={live.get(w.id)} spend={spend} open={expanded === w.id} onToggle={toggleRow} now={now} />;
   const d = s.discord;
   const f = s.ffbox;
   const n = s.nightly;
@@ -719,18 +746,37 @@ function deliveryLine(w: WorkItem): string {
   return [d.fixCommit && `fix ${d.fixCommit.slice(0, 10)}`, d.landedAt && 'on master', d.repliedAt && 'replied in Discord', d.closedAt && 'thread closed', d.releasedIn && `live in ${d.releasedIn}`, d.announcedBy && `follow-up ${d.announcedBy}`].filter(Boolean).join(' · ');
 }
 
-function WorkRow({ app, w, live, open, onToggle, now, flash = false, fromLink = false }: { app: AppState; w: WorkItem; live?: WorkLive; open: boolean; onToggle: () => void; now: number; flash?: boolean; fromLink?: boolean }) {
-  const workers = sessionsByIds(app.sessions, w.sessionIds);
-  const spend = useSpendSummary();
+const WorkRow = memo(function WorkRow({
+  app,
+  w,
+  live,
+  spend,
+  open,
+  onToggle,
+  now,
+  flash = false,
+  fromLink = false,
+}: {
+  app: AppState;
+  w: WorkItem;
+  live?: WorkLive;
+  spend: ReturnType<typeof useSpendSummary>;
+  open: boolean;
+  onToggle: (id: string) => void;
+  now: number;
+  flash?: boolean;
+  fromLink?: boolean;
+}) {
+  const workers = open ? sessionsByIds(app.sessions, w.sessionIds) : [];
   const portalViews = usePortalViews();
   const tone = live ? LIVE_TONE[live.state] : w.approval?.state === 'pending' && isOpenWork(w) ? 'amber' : workTone(w.status);
   const s = w.source;
-  const delivery = deliveryLine(w);
+  const delivery = open ? deliveryLine(w) : '';
   // w4238: another owner's waiting question this owner may answer for them; its card is on the Waiting on input tab.
   const forOwner = live?.state === 'waiting' || w.question || w.flag ? ownerAnswersFor(w, live, app.me, app.owners)?.join(' and ') : undefined;
   return (
     <div id={workRowId(w.id)} className={`run-row work-row${open ? ' open' : ''}${flash ? ' work-row-flash' : ''}`} data-testid={`work-${w.id}`} data-from-link={fromLink || undefined}>
-      <button className="run-row-top" onClick={onToggle} aria-expanded={open}>
+      <button className="run-row-top" onClick={() => onToggle(w.id)} aria-expanded={open}>
         <Dot tone={tone} pulse={live?.state === 'working'} title={live ? WORK_LIVE_LABEL[live.state] : workLabel[w.status]} />
         <span className="work-main">
           <span className="work-title">
@@ -980,4 +1026,4 @@ function WorkRow({ app, w, live, open, onToggle, now, flash = false, fromLink = 
       )}
     </div>
   );
-}
+});

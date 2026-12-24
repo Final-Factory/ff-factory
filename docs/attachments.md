@@ -34,6 +34,11 @@ parsing, no preview.
   save is big). The composer refuses a bigger file before uploading anything; the server refuses it too.
 - In the transcript each file is a chip with its name and size. A click downloads it. Its tooltip has its kind, id,
   SHA-256 and, when an agent did not get its copy, why.
+- **Agents handing a file to a person in chat (w9241)**: write the bare attachment id in plain text (for example
+  `att_4jzi7uujice4`, not in backticks and without building a URL). The chat resolves its metadata through the
+  message's project base and renders it as a clickable download chip with its name and size on every project tab
+  (including All projects) and on desktop and phone. Markdown links to `/api/attachments/<id>/download` in messages
+  also resolve through the same base-path helper and open as downloads.
 
 ## In the question cards (w1912)
 

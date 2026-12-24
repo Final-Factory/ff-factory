@@ -1,4 +1,5 @@
-import { Activity, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Activity, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { lazyPanel } from './lazyPanel';
 import { dismissedUserKey, undismissed, unitEventKey } from '../../shared/dismissals';
 import type { AppState, HostStatus } from '../../shared/types';
 import { OnYouProvider, useAttention } from './attention';
@@ -6,30 +7,40 @@ import { WaitingPanel } from './components/WaitingPanel';
 import { Login } from './components/Login';
 import { NoAccess } from './components/Projects';
 import { ProjectDown, ProjectTabs } from './components/ProjectTabs';
-import { NewSandboxModal } from './components/Modals';
 import { OrchestratorView } from './components/OrchestratorView';
-import { DispatcherPanel } from './components/DispatcherPanel';
 import { SessionView } from './components/SessionView';
 import { Sidebar } from './components/Sidebar';
 import { api } from './api';
 import { Icon } from './components/ui';
-import { StandingAgentModal } from './components/StandingModal';
-import { StandingPanel } from './components/StandingPanel';
-import { AddMachineModal, MachinePanel } from './components/MachinePanel';
-import { ProviderPanel } from './components/ProviderPanel';
-import { MaxPanel } from './components/MaxPanel';
-import { MachineSandboxPanel } from './components/MachineSandboxPanel';
-import { LiveView } from './components/LiveView';
 import { OverviewBoard } from './components/Fleet';
 import { scopeOf, usePortalViews } from './ledgerScope';
 import { Toasts } from './components/Toasts';
-import { SearchView } from './components/SearchView';
 import { reloadNow, useNewVersion } from './freshness';
+import { altPortalLink } from './altUrl';
 import { BASE } from './base';
-import { getState, PageBaseContext, setDrawer, toast, toastError, useMountedPages, useProject, useStore, wantSession } from './store';
+import { getState, PageBaseContext, personalOrchestrators, sessionIndex, setDrawer, toast, toastError, useMountedPages, useProject, useStore, wantSession } from './store';
 import { sessionRoute } from './attention';
 import { displayName, fmtBytes, fmtClock, href, navigate, useMediaQuery, useRoute, type Route } from './util';
 import { brandOf, productOf, useProduct } from './brand';
+
+// Route panels and modals not shown on the default home page: loaded on demand to keep initial index.js small.
+const NewSandboxModal = lazyPanel(() => import('./components/Modals').then((m) => m.NewSandboxModal), true);
+const DispatcherPanel = lazyPanel(() => import('./components/DispatcherPanel').then((m) => m.DispatcherPanel), true);
+const StandingAgentModal = lazyPanel(() => import('./components/StandingModal').then((m) => m.StandingAgentModal));
+const StandingPanel = lazyPanel(() => import('./components/StandingPanel').then((m) => m.StandingPanel), true);
+const MachinePanel = lazyPanel(() => import('./components/MachinePanel').then((m) => m.MachinePanel), true);
+const AddMachineModal = lazyPanel(() => import('./components/MachinePanel').then((m) => m.AddMachineModal));
+const ProviderPanel = lazyPanel(() => import('./components/ProviderPanel').then((m) => m.ProviderPanel));
+const MaxPanel = lazyPanel(() => import('./components/MaxPanel').then((m) => m.MaxPanel));
+const MachineSandboxPanel = lazyPanel(() => import('./components/MachineSandboxPanel').then((m) => m.MachineSandboxPanel));
+const LiveView = lazyPanel(() => import('./components/LiveView').then((m) => m.LiveView));
+const SearchView = lazyPanel(() => import('./components/SearchView').then((m) => m.SearchView), true);
+
+const PanelFallback = (
+  <div className="panel-empty">
+    <span className="spinner" />
+  </div>
+);
 
 export function App() {
   // w8913: the project tab bar, over whatever the page shows (none for a login with one project).
@@ -91,12 +102,7 @@ function Page() {
   if (auth === 'elsewhere') return <NoAccess />;
   if (auth === 'down' && !app) return <ProjectDown />;
   if (auth === 'unknown' || !app) {
-    return (
-      <div className="splash">
-        <span className="spinner" /> Connecting…
-        <Toasts />
-      </div>
-    );
+    return <ConnectingSplash />;
   }
   return (
     <OnYouProvider app={app}>
@@ -133,13 +139,18 @@ function Shell({ app }: { app: AppState }) {
   const at = href(route);
   useEffect(() => setDrawer(false), [at]);
 
-  const orch = app.sessions.find((s) => s.id === app.orchestratorId);
+  const byId = sessionIndex(app.sessions);
+  const orch = byId.get(app.orchestratorId);
   const portalViews = usePortalViews();
   const portalOnly = useStore((s) => s.tabsCurrent === 'portal' && BASE === '');
   const inPortal = portalOnly || (portalViews && scopeOf(route) === 'portal');
-  const portalOrch = app.portalOrchestratorId ? app.sessions.find((s) => s.id === app.portalOrchestratorId) : undefined;
+  const portalOrch = app.portalOrchestratorId ? byId.get(app.portalOrchestratorId) : undefined;
   const activeOrch = inPortal ? (portalOrch ?? orch) : orch;
-  const content = renderRoute(route, app, wide, portalViews, () => setNewMachine(true), portalOnly, inPortal, activeOrch);
+  const openNewSandbox = useCallback(() => setNewSandbox(true), []);
+  const openNewStanding = useCallback(() => setNewStanding(true), []);
+  const openNewMachine = useCallback(() => setNewMachine(true), []);
+  const closeDrawer = useCallback(() => setDrawer(false), []);
+  const content = renderRoute(route, app, wide, portalViews, openNewMachine, portalOnly, inPortal, activeOrch);
 
   return (
     <div className={`shell${drawer ? ' drawer-open' : ''}`}>
@@ -150,13 +161,13 @@ function Shell({ app }: { app: AppState }) {
           route={route}
           portalScope={inPortal}
           portalOnly={portalOnly}
-          onNewSandbox={() => setNewSandbox(true)}
-          onNewStanding={() => setNewStanding(true)}
-          onNewMachine={() => setNewMachine(true)}
-          onNavigate={() => setDrawer(false)}
+          onNewSandbox={openNewSandbox}
+          onNewStanding={openNewStanding}
+          onNewMachine={openNewMachine}
+          onNavigate={closeDrawer}
         />
       </div>
-      <div className="scrim" onClick={() => setDrawer(false)} />
+      <div className="scrim" onClick={closeDrawer} />
 
       <div className="main-col">
         {/* Global notices sit above the page in the layout flow: they push it down, never cover its header. */}
@@ -164,12 +175,16 @@ function Shell({ app }: { app: AppState }) {
           <ConnectionBanner />
           <HostBanner host={app.host} app={app} />
         </div>
-        <main className={`main main-${content.layout}`}>{content.node ?? <OrchestratorView session={activeOrch} />}</main>
+        <main className={`main main-${content.layout}`}>
+          <Suspense fallback={PanelFallback}>{content.node ?? <OrchestratorView session={activeOrch} />}</Suspense>
+        </main>
       </div>
 
-      {newSandbox && <NewSandboxModal app={app} onClose={() => setNewSandbox(false)} />}
-      {newStanding && <StandingAgentModal app={app} onClose={() => setNewStanding(false)} />}
-      {newMachine && <AddMachineModal app={app} onClose={() => setNewMachine(false)} />}
+      <Suspense fallback={null}>
+        {newSandbox && <NewSandboxModal app={app} onClose={() => setNewSandbox(false)} />}
+        {newStanding && <StandingAgentModal app={app} onClose={() => setNewStanding(false)} />}
+        {newMachine && <AddMachineModal app={app} onClose={() => setNewMachine(false)} />}
+      </Suspense>
       <Toasts />
     </div>
   );
@@ -190,14 +205,20 @@ async function recheckGithub() {
   }
 }
 
-function Bar({ kind, text, children, onDismiss, busy, action }: { kind: 'warn' | 'error'; text: string; children: ReactNode; onDismiss?: () => void; busy?: boolean; action?: { label: string; onClick: () => void } }) {
+function Bar({ kind, text, children, onDismiss, busy, action, link }: { kind: 'warn' | 'error'; text: string; children: ReactNode; onDismiss?: () => void; busy?: boolean; action?: { label: string; onClick: () => void }; link?: { label: string; href: string; title?: string } }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className={`gbar gbar-${kind}${open ? ' open' : ''}`} role="status">
+    <div className={`gbar gbar-${kind}${open ? ' open' : ''}${link ? ' gbar-has-link' : ''}`} role="status">
       {busy && <span className="spinner spinner-sm" />}
       <button type="button" className="gbar-text" title={text} aria-expanded={open} onClick={() => setOpen(!open)}>
         {children}
       </button>
+      {link && (
+        <a href={link.href} target="_blank" rel="noopener noreferrer" className="btn btn-sm gbar-link" title={link.title ?? link.href} data-testid="connection-alt-link">
+          <span>{link.label}</span>
+          <Icon name="external" size={12} />
+        </a>
+      )}
       {action && (
         <button type="button" className="btn btn-sm gbar-x" onClick={action.onClick}>
           {action.label}
@@ -212,31 +233,66 @@ function Bar({ kind, text, children, onDismiss, busy, action }: { kind: 'warn' |
   );
 }
 
+/**
+ * Splash screen before the first state lands (including an offline reload when IndexedDB has no saved copy, w9248):
+ * after a moment, offer the alternate portal address (LAN or Tailscale) if this browser remembers one from login.
+ */
+function ConnectingSplash() {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setSlow(true), 2500);
+    return () => clearTimeout(t);
+  }, []);
+  const alt = slow ? altPortalLink() : undefined;
+  return (
+    <div className="splash">
+      <div className="splash-box">
+        <div className="splash-status">
+          <span className="spinner" /> Connecting…
+        </div>
+        {alt && (
+          <div className="splash-alt" role="status">
+            <p className="splash-alt-hint">Can’t reach this address right now.</p>
+            <a href={alt.url} target="_blank" rel="noopener noreferrer" className="btn btn-primary splash-alt-btn" title={`Open ${alt.url} in a new tab`} data-testid="connection-alt-link">
+              <span>{alt.label}</span>
+              <Icon name="external" size={14} />
+            </a>
+          </div>
+        )}
+      </div>
+      <Toasts />
+    </div>
+  );
+}
+
 /** The live connection dropped: say so (after a moment, so a quick reconnect does not flash). */
 function ConnectionBanner() {
-  const ws = useStore((s) => s.ws);
+  const open = useStore((s) => s.ws === 'open');
   const shell = useStore((s) => s.shell);
+  const appConfig = useStore((s) => s.app?.config);
   const [show, setShow] = useState(false);
   useEffect(() => {
-    if (ws === 'open') {
+    if (open) {
       setShow(false);
       return;
     }
     const t = setTimeout(() => setShow(true), 2500);
     return () => clearTimeout(t);
-  }, [ws]);
+  }, [open]);
   if (!show) return null;
+  const alt = altPortalLink(appConfig);
+  const link = alt ? { label: alt.label, href: alt.url, title: `Open ${alt.url} in a new tab` } : undefined;
   // w6763: a fresh load drawn from the page's saved copy says how old what it shows is until the live state lands.
   if (shell !== null) {
     const at = new Date(shell).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     return (
-      <Bar kind="warn" busy text={`Showing the copy saved at ${at}. Connecting…`}>
+      <Bar kind="warn" busy text={`Showing the copy saved at ${at}. Connecting…${alt ? ` (${alt.url})` : ''}`} link={link}>
         <b>Showing the copy saved at {at}.</b> Connecting…
       </Bar>
     );
   }
   return (
-    <Bar kind="warn" busy text="Connection lost. Reconnecting…">
+    <Bar kind="warn" busy text={`Connection lost. Reconnecting…${alt ? ` (${alt.url})` : ''}`} link={link}>
       <b>Connection lost.</b> Reconnecting…
     </Bar>
   );
@@ -258,7 +314,7 @@ export function NewVersionBanner() {
  * Each can be dismissed; it comes back when what it says changes. The VM watchdog's restarts are remembered per person on the
  * server (w751): a closed restart stays closed, a new one shows the bar again.
  */
-function HostBanner({ host, app }: { host?: HostStatus; app: AppState }) {
+const HostBanner = memo(function HostBanner({ host, app }: { host?: HostStatus; app: AppState }) {
   const [dismissed, setDismissed] = useState<Set<string>>(new Set());
   const h = host?.health;
   const drive = h && h.sandboxRoot !== 'ok';
@@ -275,7 +331,8 @@ function HostBanner({ host, app }: { host?: HostStatus; app: AppState }) {
   const tokenWarnings = host?.tokenWarnings ?? [];
   if (!host || (!host.elevated && !host.drain && !drive && !disk && !host.dryRun && !pathShown && !wdShown && !tokenWarnings.length)) return null;
   const low = h?.disks.filter((d) => d.level !== 'ok').map((d) => `${d.path} ${d.freeBytes === undefined ? '?' : fmtBytes(d.freeBytes)} free`).join(', ');
-  const title = (id: string) => app.sessions.find((s) => s.id === id)?.title ?? id;
+  const byId = sessionIndex(app.sessions);
+  const title = (id: string) => byId.get(id)?.title ?? id;
   // `events`: the event keys closing the bar remembers for this person (on the server); other bars are forgotten on reload.
   const bars: { key: string; kind: 'warn' | 'error'; lead: string; rest: string; fixed?: boolean; events?: string[]; action?: { label: string; onClick: () => void } }[] = [];
   // Not dismissible: a dry run (FFSB_DRY_RUN=1) must never pass for the real portal.
@@ -394,7 +451,13 @@ function HostBanner({ host, app }: { host?: HostStatus; app: AppState }) {
       ))}
     </>
   );
-}
+}, (prev, next) =>
+  prev.host === next.host &&
+  prev.app.me === next.app.me &&
+  prev.app.settings.dismissedEvents === next.app.settings.dismissedEvents &&
+  prev.app.config?.project === next.app.config?.project &&
+  (!next.host?.drain || prev.app.sessions === next.app.sessions),
+);
 
 /** "14:05" for today, "Oct 7 14:05" for another day. */
 function fmtSince(iso: string): string {
@@ -416,7 +479,8 @@ function renderRoute(
 ): { node: ReactNode; layout: string; title: string } {
   // An old #/sandbox/<id> link (the portal's own sandboxes, gone in w510): the same name on this host's own daemon.
   if (route.view === 'sandbox') route = { view: 'msandbox', machineId: app.machines.find((m) => m.local)?.id ?? '', sandboxId: route.sandboxId, sessionId: route.sessionId };
-  const orch = activeOrch ?? app.sessions.find((s) => s.id === app.orchestratorId);
+  const byId = sessionIndex(app.sessions);
+  const orch = activeOrch ?? byId.get(app.orchestratorId);
   const homeRoute: Route = inPortal && !portalOnly ? { view: 'portal-home' } : { view: 'home' };
   if (route.view === 'portal-home') {
     if (!portalViews) return { node: <Missing what="page" />, layout: 'single', title: 'Not found' };
@@ -424,7 +488,8 @@ function renderRoute(
   }
   if (route.view === 'chat') {
     // Someone else's own orchestrator, read only; your own is the home page.
-    const s = app.sessions.find((x) => x.kind === 'orchestrator' && x.orchestratorRole === 'personal' && !x.portal && x.requestedBy?.userId.toLowerCase() === route.userId.toLowerCase());
+    const targetUser = route.userId.toLowerCase();
+    const s = personalOrchestrators(app.sessions).find((x) => x.requestedBy?.userId.toLowerCase() === targetUser);
     if (!s) return { node: <Missing what="conversation" />, layout: 'single', title: 'Not found' };
     if (s.id === app.orchestratorId) return home(app, wide, orch);
     return { layout: 'single', title: s.title, node: <OrchestratorView key={s.id} session={s} readOnly /> };
@@ -571,13 +636,13 @@ function renderRoute(
   }
   if (route.view === 'live') {
     // Off, or no view for this session (it ended, or this person may not watch it): the same panel as any page that is gone.
-    const s = app.sessions.find((x) => x.id === route.sessionId);
+    const s = byId.get(route.sessionId);
     const v = app.live?.find((x) => x.sessionId === route.sessionId);
     if (!app.config.live?.enabled || !s || !v) return { node: <Missing what="live view" />, layout: 'single', title: 'Not found' };
     return { layout: wide ? 'live' : 'single', title: s.title, node: <LiveView app={app} session={s} view={v} wide={wide} /> };
   }
   if (route.view === 'session') {
-    const s = app.sessions.find((x) => x.id === route.sessionId);
+    const s = byId.get(route.sessionId);
     if (!s) return { node: <MissingSession id={route.sessionId} />, layout: 'single', title: 'Session' };
     if (s.id === app.orchestratorId || s.id === app.portalOrchestratorId) return home(app, wide, s);
     if (s.kind === 'orchestrator') return renderRoute(sessionRoute(s, app), app, wide, portalViews, onNewMachine, portalOnly, inPortal, activeOrch);
@@ -613,7 +678,7 @@ function renderRoute(
  * The chat is the same element as on the other split pages, so it stays mounted when another page takes the panel.
  */
 function home(app: AppState, wide: boolean, orchOverride?: AppState['sessions'][number]): { node: ReactNode; layout: string; title: string } {
-  const orch = orchOverride ?? app.sessions.find((s) => s.id === app.orchestratorId);
+  const orch = orchOverride ?? sessionIndex(app.sessions).get(app.orchestratorId);
   if (!wide) return { node: <OrchestratorView session={orch} />, layout: 'single', title: 'Orchestrator' };
   return {
     layout: 'split',

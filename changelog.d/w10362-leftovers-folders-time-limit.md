@@ -1,0 +1,1 @@
+- `ff-leftovers folders` no longer looks hung on a busy machine: it prints each row once judged, checks four folders at a time, stops after 90 s (`--seconds <n>`), and names every step that stalled and every folder it did not judge, with exit code 3 (w10362).

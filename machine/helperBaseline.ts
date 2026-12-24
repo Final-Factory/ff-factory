@@ -71,20 +71,46 @@ export function helperPrograms(root: string, pairs: number, unity: string[]): He
   return { slots, node: agentNodeExe(root), ffu: ffuServerExes(root), unity };
 }
 
+/** w9743: what defender.ps1 verified and wrote into root.json for the worker's Dev Drive. */
+export interface DevDriveDefenderRecord {
+  letter: string;
+  paths: string[];
+  devDrive: boolean;
+  trusted: boolean;
+  performanceMode: boolean;
+  excluded: boolean;
+  defenderAvailable?: boolean;
+  checkedAt: string;
+}
+
 /**
  * The PowerShell that reads the helper baseline with no administrator rights: "sshd <status>" or "sshd none" (whether an
- * OpenSSH Server is installed; the portal's key is placed only where one is), then firewallCheckScript's lines for every
+ * OpenSSH Server is installed; the portal's key is placed only where one is), Microsoft Defender Performance Mode and
+ * exclusions when readable unelevated (w9743), then firewallCheckScript's lines for every
  * program, with the agents' node and ffu-server checked for tailnet only (w5581), and the player slots and the Unity
  * editors for the tailnet and the home network (w6948).
  */
-export function helperBaselineScript(p: HelperPrograms, tmp: string): string {
+export function helperBaselineScript(p: HelperPrograms, tmp: string, root?: string): string {
   const sshd = `try { $s = Get-Service -Name sshd -ErrorAction Stop; "sshd $($s.Status)" } catch { 'sshd none' }\n`;
-  return sshd + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity], p.unity, true);
+  const defender = `try { $mp = Get-MpPreference -ErrorAction Stop; if ($null -ne $mp.PSObject.Properties['PerformanceModeStatus']) { "defender-perf $($mp.PerformanceModeStatus)" }; $ep = @($mp.ExclusionPath | Where-Object { $_ -and $_ -notmatch '^N/A' }); if ($ep.Count) { "defender-excl $($ep -join ';')" } else { 'defender-excl hidden-or-none' } } catch { "defender-unread $($_.Exception.Message -replace '\\s+',' ')" }\n`;
+  // w9801: the root volume's file system, so a root on its own ReFS drive (BEAST's F:\\ffw) is checked like a Dev Drive.
+  // w9852: .NET's DriveInfo as a fallback, which reads the file system without the storage CIM provider Get-Volume uses.
+  const rootLetter = root ? /^([A-Za-z]):/.exec(root)?.[1] : undefined;
+  const rootFs = rootLetter ? `try { $v = Get-Volume -DriveLetter '${rootLetter}' -ErrorAction Stop; "rootfs $($v.FileSystem)" } catch { try { "rootfs $(([System.IO.DriveInfo]'${rootLetter}:\\').DriveFormat)" } catch { 'rootfs unread' } }\n` : '';
+  return sshd + defender + rootFs + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity], p.unity, true);
 }
 
 /** What helperBaselineScript read, or undefined when its output could not be read. */
 export interface HelperRead {
   sshd: boolean | undefined;
+  /** w9743: Get-MpPreference PerformanceModeStatus (1 = Enabled, 0 = Disabled in PowerShell), when readable. */
+  defenderPerf?: number;
+  /** w9743: Get-MpPreference ExclusionPath (lowercase, trailing-backslash-trimmed), or 'hidden-or-none' when empty/hidden unelevated. */
+  defenderExcl?: string[] | 'hidden-or-none';
+  /** w9743: error message when Get-MpPreference threw unelevated. */
+  defenderUnread?: string;
+  /** w9801: the root volume's file system (Get-Volume), when read. */
+  rootFs?: string;
   /** Programs read with an allow rule ("ok <path>"). A program on neither list was not read, and is never taken as ok. */
   ok: string[];
   missing: string[];
@@ -110,11 +136,27 @@ export function parseHelperBaseline(out: string): HelperRead | undefined {
   const seen = parseFirewallCheck(out);
   if (!seen) return undefined;
   const lines = out.replace(/\r/g, '').split('\n').map((l) => l.trim());
-  const s = /^sshd (\S+)/m.exec(lines.join('\n'));
+  const joined = lines.join('\n');
+  const s = /^sshd (\S+)/m.exec(joined);
+  const dp = /^defender-perf (\d+)/m.exec(joined);
+  const de = /^defender-excl (.+)$/m.exec(joined);
+  const du = /^defender-unread (.+)$/m.exec(joined);
+  const rf = /^rootfs (\S+)$/m.exec(joined);
+  // w9852: unelevated, Windows 11 answers ExclusionPath with the one string "N/A: Must be an administrator to view
+  // exclusions"; any entry that is not a drive or UNC path means the list was hidden, never a real exclusion list.
+  const exclList = de && de[1] !== 'hidden-or-none' ? de[1].split(';').map((x) => x.trim().replace(/\\+$/, '').toLowerCase()).filter(Boolean) : [];
+  const defenderExcl = de ? (de[1] === 'hidden-or-none' || !exclList.length || exclList.some((x) => !/^([a-z]:|\\\\)/i.test(x)) ? 'hidden-or-none' as const : exclList) : undefined;
   const ok = lines.filter((l) => l.startsWith('ok ')).map((l) => l.slice(3));
   // Only a running service counts (w6913 review): the installer's own test is that an sshd answers (worker.ts sshdAnswers),
   // and a stopped one (OpenSSH Server installed and left Manual) gets no key, so judging it "missing" would ask every update.
-  return { sshd: s ? s[1] === 'Running' : undefined, ok, missing: seen.missing, blocked: seen.blocked, absent: seen.absent, wide: seen.wide, public: seen.public, half: seen.half, prompts: parsePromptRules(out), addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale };
+  return {
+    sshd: s ? s[1] === 'Running' : undefined,
+    ...(dp ? { defenderPerf: Number(dp[1]) } : {}),
+    ...(defenderExcl !== undefined ? { defenderExcl } : {}),
+    ...(du ? { defenderUnread: du[1] } : {}),
+    ...(rf && rf[1] !== 'unread' ? { rootFs: rf[1] } : {}),
+    ok, missing: seen.missing, blocked: seen.blocked, absent: seen.absent, wide: seen.wide, public: seen.public, half: seen.half, prompts: parsePromptRules(out), addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale,
+  };
 }
 
 /** The slot config as the machine has it: ok when it points at this root's players folder with this many pairs. */
@@ -135,13 +177,37 @@ export function slotFileState(file: string, root: string, pairs: number, read: (
 }
 
 /**
+ * w9743: canonical, machine-independent value for `install.devDriveDefender` (no drive letter in the string, so machines
+ * with different Dev Drive letters like BEAST F: and LothDesktop V: do not trigger false cross-machine baseline drift).
+ * Combines live unelevated Get-MpPreference readings (PerformanceModeStatus, plus ExclusionPath when visible) with the
+ * elevated verification record in root.json (like install.portalSsh, since Windows 11 hides ExclusionPath from non-admins).
+ */
+export function devDriveDefenderFlag(devDriveLetter: string | undefined, record: DevDriveDefenderRecord | undefined, read: HelperRead | undefined): string {
+  if (!devDriveLetter || !/^[A-Za-z]$/.test(devDriveLetter)) return 'ok (no Dev Drive)';
+  const letter = devDriveLetter.toUpperCase();
+  // Live Get-MpPreference reports PerformanceModeStatus = 0 when disabled (1 when enabled, per Microsoft Learn).
+  if (read?.defenderPerf === 0) return 'performance mode off';
+  if (record && typeof record.letter === 'string' && record.letter.toUpperCase() === letter) {
+    if (record.defenderAvailable === false) return 'ok (Defender not available)';
+    if (!record.excluded) return 'exclusion missing';
+    if (record.devDrive && !record.trusted) return 'untrusted';
+    if (!record.performanceMode) return 'performance mode off';
+    // The paths defender.ps1 excluded (the drive, or the worker root alone: w9801), read live when visible unelevated.
+    const want = (Array.isArray(record.paths) && record.paths.length ? record.paths : [`${letter}:`]).map((x) => String(x).replace(/\\+$/, '').toLowerCase());
+    if (Array.isArray(read?.defenderExcl) && want.some((w) => !(read.defenderExcl as string[]).includes(w))) return 'exclusion missing';
+    return record.devDrive ? 'ok (excluded, performance mode on, trusted)' : 'ok (excluded, performance mode on, plain ReFS)';
+  }
+  return 'missing';
+}
+
+/**
  * The machine baseline's install.* flags (w6603's baselineDrift compares them across the machines of one OS, and
  * helperDrift reads them against the baseline): "ok" when the machine has what the installer gives every Windows worker,
  * else what is off. `read` undefined: the firewall could not be read. `key`: root.json records the portal's key (the
  * administrators' key file is unreadable unelevated). `slotFile` undefined: not checked (a test install's suffixed groups
- * write no slot config).
+ * write no slot config). `devDriveDefender` undefined: not checked (test install or caller omitted).
  */
-export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key: boolean, slotFile: 'ok' | 'missing' | 'stale' | undefined): Record<string, string> {
+export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key: boolean, slotFile: 'ok' | 'missing' | 'stale' | undefined, devDriveDefender?: string): Record<string, string> {
   const has = (list: string[], e: string) => list.some((m) => m.toLowerCase() === e.toLowerCase());
   // An address-checked program is narrow only when its rule's addresses were read and none is outside what it may take:
   // the tailnet for the node and ffu-server (w5581), the tailnet and LocalSubnet for the slots and editors (w6948).
@@ -193,6 +259,7 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
     'install.ffuRules': of(p.ffu, true),
     'install.unityRules': of(p.unity, true),
     ...(slotFile ? { 'install.slotFile': slotFile } : {}),
+    ...(devDriveDefender ? { 'install.devDriveDefender': devDriveDefender } : {}),
     // The administrators' key file is unreadable unelevated, so a placed key is root.json's record of it, said so.
     'install.portalSsh': key ? 'ok (recorded in root.json)' : read?.sshd === undefined ? 'unread' : read.sshd ? 'missing (sshd runs, no key)' : 'ok (no sshd)',
     // w8275: the Windows-prompt rules, said on list_machines and never drift while PROMPT_RULES_STAGE is warn.
@@ -292,8 +359,15 @@ export const BLOCKED = 'blocked by a Windows rule';
 export const PUBLIC_NOTE = ' (home network on public networks)';
 export const PUBLIC_HOME = 'home network on public networks';
 
+/** The list_machines line for install.devDriveDefender (w9743), on a Windows machine whose daemon reads it. */
+export function devDriveDefenderLine(platform: string | undefined, flags: Record<string, string> | undefined): string | undefined {
+  const v = flags?.['install.devDriveDefender'];
+  if (platform !== 'win32' || !v) return undefined;
+  return `Dev Drive Defender (w9743): ${v}`;
+}
+
 /** The flags helperFlags writes (an older daemon's install.firewallGroups and yes/no portalSsh are not read as drift). */
-export const HELPER_KEYS = ['install.nodeRule', 'install.slotRules', 'install.ffuRules', 'install.unityRules', 'install.slotFile', 'install.portalSsh'];
+export const HELPER_KEYS = ['install.nodeRule', 'install.slotRules', 'install.ffuRules', 'install.unityRules', 'install.slotFile', 'install.portalSsh', 'install.devDriveDefender'];
 
 /**
  * The install.* flags off the baseline: each "<flag> <value>" whose value is not ok (tailnet for the node rule). A slot or
@@ -496,11 +570,30 @@ export async function readUnixHelpers(o: { root: string; pairs: number; platform
  * Reads this Windows computer's helper baseline: the install.* flags (helperFlags). `ps` runs a PowerShell script and
  * answers its output (throws when it fails). A Mac or Linux PC is read by readUnixHelpers.
  */
-export async function readHelperBaseline(o: { root: string; pairs: number; key: boolean; ps: (script: string) => Promise<string>; platform?: NodeJS.Platform; suffix?: string; unity?: string[]; where?: EditorWhere; env?: NodeJS.ProcessEnv; read?: (f: string) => string }): Promise<Record<string, string>> {
+export async function readHelperBaseline(o: { root: string; pairs: number; key: boolean; ps: (script: string) => Promise<string>; platform?: NodeJS.Platform; suffix?: string; unity?: string[]; where?: EditorWhere; env?: NodeJS.ProcessEnv; read?: (f: string) => string; devDriveLetter?: string; defenderRecord?: DevDriveDefenderRecord }): Promise<Record<string, string>> {
   if ((o.platform ?? process.platform) !== 'win32') return {};
   const p = helperPrograms(o.root, o.pairs, o.unity ?? unityEditors(undefined, 'win32', o.env, o.where ?? editorWhere(path.join(o.root, 'daemon'), o.read)));
-  const out = await o.ps(helperBaselineScript(p, path.join(o.root, 'tmp'))).catch(() => '');
-  const flags = helperFlags(p, parseHelperBaseline(out), o.key, o.suffix ? undefined : slotFileState(winSlotConfig(o.env), o.root, o.pairs, o.read));
+  const out = await o.ps(helperBaselineScript(p, path.join(o.root, 'tmp'), o.root)).catch(() => '');
+  const parsed = parseHelperBaseline(out);
+  let devDriveLetter = o.devDriveLetter;
+  let defenderRecord = o.defenderRecord;
+  if (!o.suffix && (devDriveLetter === undefined || defenderRecord === undefined)) {
+    try {
+      const read = o.read ?? ((f: string) => fs.readFileSync(f, 'utf8'));
+      const m = JSON.parse(read(path.join(o.root, 'root.json')).replace(/^\uFEFF/, '')) as { devDrive?: { letter?: unknown }; devDriveDefender?: DevDriveDefenderRecord } | null;
+      if (devDriveLetter === undefined && typeof m?.devDrive?.letter === 'string' && /^[A-Za-z]$/.test(m.devDrive.letter)) devDriveLetter = m.devDrive.letter;
+      if (defenderRecord === undefined && m?.devDriveDefender && typeof m.devDriveDefender === 'object') defenderRecord = m.devDriveDefender;
+    } catch {
+      // no root.json or unreadable
+    }
+  }
+  // w9801: no installer Dev Drive, but the root's own volume is ReFS (BEAST's F:\\ffw): that drive is the one to check.
+  if (!o.suffix && devDriveLetter === undefined) {
+    const rl = /^([A-Za-z]):/.exec(o.root)?.[1];
+    if (rl && rl.toUpperCase() !== 'C' && (/^refs$/i.test(parsed?.rootFs ?? '') || defenderRecord?.letter?.toUpperCase() === rl.toUpperCase())) devDriveLetter = rl.toUpperCase();
+  }
+  const defenderFlag = o.suffix ? undefined : devDriveDefenderFlag(devDriveLetter, defenderRecord, parsed);
+  const flags = helperFlags(p, parsed, o.key, o.suffix ? undefined : slotFileState(winSlotConfig(o.env), o.root, o.pairs, o.read), defenderFlag);
   const declined = readHealRecord(o.root, o.read);
   return declined ? { ...flags, 'install.healDeclined': declined.at.slice(0, 10) } : flags;
 }

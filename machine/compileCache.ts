@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { pinnedSccacheReady, sccacheLayout } from '../server/agentSccache.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from './compileCachePorts.ts';
@@ -121,10 +121,21 @@ const CARGO_TAKEN = new Set(['CARGO_HOME', 'CARGO_INCREMENTAL', 'CARGO_TARGET_DI
 
 /** What sccache's server of a slot is told, in every set of lines (the names `unset` after a take that sets none of them). */
 export const SLOT_SCCACHE_NAMES = [
-  'SCCACHE_DIR', 'SCCACHE_CACHE_SIZE', 'SCCACHE_LOCAL_RW_MODE', 'SCCACHE_BASEDIRS', 'SCCACHE_SERVER_PORT', 'SCCACHE_SERVER_UDS', 'SCCACHE_IDLE_TIMEOUT',
+  'SCCACHE_DIR', 'SCCACHE_CACHE_SIZE', 'SCCACHE_LOCAL_RW_MODE', 'SCCACHE_BASEDIRS', 'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS', 'SCCACHE_SERVER_PORT', 'SCCACHE_SERVER_UDS', 'SCCACHE_IDLE_TIMEOUT',
   'SCCACHE_ALLOW_INCREMENTAL', 'SCCACHE_IGNORE_SERVER_IO_ERROR', 'SCCACHE_CONF', 'SCCACHE_SKIP_CACHE_CHECK',
   'SCCACHE_CACHE_READ_TIMEOUT_SECS', 'SCCACHE_DIRECT',
 ] as const;
+
+/**
+ * w9265: env vars that sccache 0.20.1 must hash verbatim (without stripping SCCACHE_BASEDIRS) when a Rust crate reads them
+ * via `env!()` / `option_env!()`. Registry crates like `sdl3-src` (`pub const SOURCE_DIR = concat!(env!("CARGO_MANIFEST_DIR"), "/SDL")`),
+ * `sdl3-image-src`, `sdl3-mixer-src`, `sdl3-ttf-src`, and `intel_tex_2` bake `CARGO_MANIFEST_DIR` into their compiled output;
+ * stripping `CARGO_HOME` from that env-dep made sccache serve one agent's/slot's compiled `libsdl3_src.rlib` (embedding its own
+ * `CARGO_HOME` path) to another agent/slot whose `CARGO_HOME` differed, failing `sdl3-sys`'s CMake with a missing source dir.
+ * Because sccache only hashes env-deps that a crate's `rustc` dep-info actually records, crates that do not read
+ * `CARGO_MANIFEST_DIR`/`CARGO_MANIFEST_PATH` keep the exact same cache keys and still hit cross-slot and CI entries.
+ */
+export const SLOT_VERBATIM_ENV_DEPS = 'CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH';
 
 /**
  * daemon.json `compileCache.cargoEnv`: the CARGO_* variables the slots export besides their own, an object of name to value.
@@ -588,7 +599,9 @@ export function slotLocalPairs(dir: string, basedirs: string, at: SlotServerAddr
     ['SCCACHE_CACHE_SIZE', writable ? slotCacheSize(gb) : SLOT_READ_ONLY_CACHE_SIZE],
     ['SCCACHE_LOCAL_RW_MODE', writable ? 'READ_WRITE' : 'READ_ONLY'],
     // w8814: none in the shared mode, so every key holds the build's own absolute paths
-    ...(basedirs ? [['SCCACHE_BASEDIRS', basedirs] as [string, string]] : []),
+    // w9265: when base dirs are active, hash CARGO_MANIFEST_DIR and CARGO_MANIFEST_PATH verbatim so crates that bake them
+    // via env!() (e.g. sdl3-src, intel_tex_2) are never shared across different CARGO_HOME or checkout paths
+    ...(basedirs ? [['SCCACHE_BASEDIRS', basedirs] as [string, string], ['SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS', SLOT_VERBATIM_ENV_DEPS] as [string, string]] : []),
     ...addrPairs(at),
     ['SCCACHE_IDLE_TIMEOUT', '600'],
     ['SCCACHE_ALLOW_INCREMENTAL', '1'],
@@ -819,7 +832,7 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   }
   // w8814: what the other mode exports and this one does not, cleared from a shell that took a slot before the mode changed
   const exported = new Set([...pairs.map(([k]) => k), ...Object.keys(cargo)]);
-  const gone = ['SCCACHE_BASEDIRS', ...(remapVar ? [remapVar] : [])].filter((k) => share && !exported.has(k));
+  const gone = ['SCCACHE_BASEDIRS', 'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS', ...(remapVar ? [remapVar] : [])].filter((k) => share && !exported.has(k));
   return [...(gone.length ? [`unset ${gone.join(' ')}`] : []), `export RUSTC_WRAPPER=${shq(fwd(sccache))}`, ...[...pairs, ...Object.entries(cargo)].map(([k, v]) => `export ${k}=${/^[\w.,=-]+$/.test(v) ? v : shq(v)}`)];
 }
 

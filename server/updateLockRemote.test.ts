@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import * as win from './machineDeployWin.ts';
 import * as lockRemote from './updateLockRemote.ts';
@@ -399,40 +400,104 @@ test('w7192 holdLock: renewing stops once the holder session closes (it let go b
   await lock.release();
 });
 
-test('w7192 holdLock: a holder that keeps saying it waits is answered for past answerMs (a silent one is gone past: the test above)', async () => {
-  const said: string[] = [];
-  const chatty = await lockRemote.holdLock(
-    {
-      cmd: process.execPath,
-      args: ['-e', 'let i = 0; const t = setInterval(() => { if (++i < 8) console.log("Update lock (w7121): waiting " + i); else { clearInterval(t); console.log("FFLOCK waited held=true"); setTimeout(() => {}, 60_000); } }, 100)'],
-      stdin: '',
-      keepOpen: false,
-      release: async () => undefined,
+function fakeChild() {
+  const proc = new EventEmitter();
+  const stdout = new EventEmitter();
+  const stderr = new EventEmitter();
+  const stdin = Object.assign(new EventEmitter(), { write: () => true, end: () => undefined });
+  let closed = false;
+  const close = (code: number | null = 0) => {
+    if (closed) return;
+    closed = true;
+    proc.emit('close', code);
+  };
+  let killed = false;
+  const child: lockRemote.HoldChild & { stdout: EventEmitter; stderr: EventEmitter; close: (code?: number | null) => void; readonly killed: boolean } = {
+    stdout,
+    stderr,
+    stdin,
+    on: (ev: 'close' | 'error', cb: (...args: any[]) => void) => proc.on(ev, cb),
+    kill: () => {
+      killed = true;
+      close(null);
     },
-    (l) => said.push(l),
-    { answerMs: 400, exitWaitMs: 100 },
-  );
+    close,
+    get killed() {
+      return killed;
+    },
+  };
+  return child;
+}
+
+const fakeSession = (): lockRemote.HoldSession => ({ cmd: 'fake', args: [], stdin: '', keepOpen: true, release: async () => undefined });
+
+test('w7192 holdLock: a holder that keeps saying it waits is answered for past answerMs (a silent one is gone past: the test above)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const c = fakeChild();
+  const said: string[] = [];
+  let settled = false;
+  const p = lockRemote.holdLock(fakeSession(), (l) => said.push(l), { answerMs: 400, exitWaitMs: 100, spawn: () => c });
+  void p.then(() => (settled = true));
+  for (let i = 1; i < 8; i++) {
+    t.mock.timers.tick(100);
+    await Promise.resolve();
+    assert.equal(settled, false, `still waiting after ${i * 100} ms`);
+    c.stdout.emit('data', `Update lock (w7121): waiting ${i}\n`);
+  }
+  t.mock.timers.tick(100);
+  c.stdout.emit('data', 'FFLOCK waited held=true\n');
+  const chatty = await p;
   assert.deepEqual([chatty.held, chatty.how], [true, 'waited'], 'answered after 800 ms of lines with a 400 ms answer wait');
   assert.match(said.join('\n'), /waiting 7/);
+  c.close(0);
   await chatty.release();
 });
 
-test('w7198 holdLock: lines restart the answer wait only up to its cap, and empty lines restart nothing', async () => {
-  const forever = (line: string) => ({ cmd: process.execPath, args: ['-e', `setInterval(() => console.log(${JSON.stringify(line)}), 50)`], stdin: '', keepOpen: true, release: async () => undefined });
+test('w7198 holdLock: lines restart the answer wait only up to its cap, and empty lines restart nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const c1 = fakeChild();
   const said: string[] = [];
-  const began = Date.now();
-  const chatty = await lockRemote.holdLock(forever('Update lock (w7121): waiting'), (l) => said.push(l), { answerMs: 200, answerCapMs: 700, exitWaitMs: 100 });
-  const took = Date.now() - began;
+  let settled1 = false;
+  const p1 = lockRemote.holdLock(fakeSession(), (l) => said.push(l), { answerMs: 200, answerCapMs: 700, exitWaitMs: 100, spawn: () => c1 });
+  void p1.then(() => (settled1 = true));
+  for (let elapsed = 0; elapsed < 600; elapsed += 100) {
+    t.mock.timers.tick(100);
+    await Promise.resolve();
+    assert.equal(settled1, false, `a holder that prints forever is still answered for at ${elapsed + 100} ms`);
+    c1.stdout.emit('data', 'Update lock (w7121): waiting\n');
+  }
+  t.mock.timers.tick(99);
+  await Promise.resolve();
+  assert.equal(settled1, false, 'a holder that prints forever is still answered for just before the cap (699 ms)');
+  t.mock.timers.tick(1);
+  const chatty = await p1;
   assert.deepEqual([chatty.held, chatty.how], [false, 'none']);
-  assert.ok(took >= 650, `a holder that prints forever is answered for until the cap (${took} ms)`);
   assert.match(said.join('\n'), /no answer from the lock's holder in \d+ min, the most the deploy waits/);
-  await chatty.release();
+  const rel1 = chatty.release();
+  await Promise.resolve();
+  t.mock.timers.tick(100);
+  await rel1;
+  assert.equal(c1.killed, true, 'the stuck holder session is ended after exitWaitMs');
+
+  const c2 = fakeChild();
   const said2: string[] = [];
-  const began2 = Date.now();
-  const blank = await lockRemote.holdLock(forever(''), (l) => said2.push(l), { answerMs: 200, answerCapMs: 5_000, exitWaitMs: 100 });
-  const took2 = Date.now() - began2;
+  let settled2 = false;
+  const p2 = lockRemote.holdLock(fakeSession(), (l) => said2.push(l), { answerMs: 200, answerCapMs: 5_000, exitWaitMs: 100, spawn: () => c2 });
+  void p2.then(() => (settled2 = true));
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(50);
+    c2.stdout.emit('data', '\n');
+    c2.stdout.emit('data', '   \r\n');
+    await Promise.resolve();
+    assert.equal(settled2, false, `still waiting before answerMs at ${(i + 1) * 50} ms`);
+  }
+  t.mock.timers.tick(50);
+  const blank = await p2;
   assert.deepEqual([blank.held, blank.how], [false, 'none']);
-  assert.ok(took2 < 2_000, `empty lines did not restart the answer wait (${took2} ms)`);
   assert.match(said2.join('\n'), /no answer and no line from the lock's holder/);
-  await blank.release();
+  const rel2 = blank.release();
+  await Promise.resolve();
+  t.mock.timers.tick(100);
+  await rel2;
+  assert.equal(c2.killed, true, 'the silent holder session is ended after exitWaitMs');
 });

@@ -71,26 +71,6 @@ export function isAlive(pid: number): boolean {
 }
 
 /** The full command line of a process, or undefined if it is gone. Used to prove a pid is ours before killing it. */
-/**
- * When a process started, as an opaque string that is stable for the life of the process, or
- * undefined if it is gone or the OS will not say. A pid whose start time differs from the one
- * recorded at launch has been reused by another program.
- */
-export async function processStartTime(pid: number): Promise<string | undefined> {
-  if (isWindows) {
-    const r = await run('powershell.exe', [
-      '-NoProfile',
-      '-Command',
-      `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).StartTime.ToUniversalTime().ToString('o')`,
-    ]);
-    const s = r.stdout.trim();
-    return r.code === 0 && s ? s : undefined;
-  }
-  const r = await run('ps', ['-o', 'lstart=', '-p', String(pid)], { env: { ...process.env, LC_ALL: 'C' } });
-  const s = r.stdout.trim();
-  return r.code === 0 && s ? s : undefined;
-}
-
 /** Drop a process to below-normal CPU priority so it cannot starve the live game on this machine. Best effort. */
 export function lowerPriority(pid: number) {
   try {
@@ -159,8 +139,9 @@ export async function launchIndependent(cmd: string, args: string[]): Promise<nu
   const relay = [
     '$a = $env:FFSB_LAUNCH_ARGS | ConvertFrom-Json',
     // CreateProcess quoting: quote what needs it, backslash-escape embedded double quotes.
-    String.raw`$q = ($a | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq '') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '`,
-    '(Start-Process $env:FFSB_LAUNCH_CMD -WindowStyle Hidden -ArgumentList $q -PassThru).Id',
+    // w9686: launch through conhost.exe --headless so Windows Terminal as default terminal never opens a visible window.
+    String.raw`$q = (@('--headless', $env:FFSB_LAUNCH_CMD) + @($a) | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq '') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '`,
+    '(Start-Process conhost.exe -ArgumentList $q -PassThru).Id',
   ].join('; ');
   const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(relay, 'utf16le').toString('base64')], {
     timeoutMs: 60_000,

@@ -10,7 +10,8 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { IntakeManager, type DiscordReader } from './intake.ts';
 import { parseBugThread, type DiscordMessage, type DiscordThread } from './intakeRules.ts';
-import { PoolHeldError, Vault, fingerprintOf, newKeyText, tokenPersonForWork, type KeySource, type VaultContext } from './vault.ts';
+import { PoolHeldError, Vault, fingerprintOf, githubPersonForWork, newKeyText, setVaultContext, tokenPersonForWork, type KeySource, type VaultContext } from './vault.ts';
+import { GithubTokens } from './githubTokens.ts';
 import { machineRunEnv, poolRunEnv } from './secrets.ts';
 import { poolLimits } from './tokenPool.ts';
 import { describeItem } from './work.ts';
@@ -19,6 +20,7 @@ import { UNRECORDED_ACCOUNT, zeroTok, type ModelTok } from '../shared/spend.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo, TranscriptEvent, UserInfo, WorkItem } from '../shared/types.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
+import { until } from './testMachine.ts';
 
 /**
  * Whose Claude pool and GitHub token a request's workers run on (w1031): the person who last acted on it, the intake's
@@ -440,7 +442,7 @@ test('spend_report attributes each turn to the account its process ran on, and a
   assert.deepEqual(Object.fromEntries(Object.entries(r.accounts!).map(([k, v]) => [k, Math.round(v.usd * 100) / 100])), { [info.ranAs]: 0.7, "vault token vault-ben-1 …bbbb (ben's pool, docs/vault.md)": 0.5 });
   assert.match(renderRequest(spend, 'w1', (id) => `#/session/${id}`, 7), /Per Claude account[^]*vault-lothsahn-1 …EAAA[^]*vault-ben-1 …bbbb/);
   const report = buildReport(spend, T0 + 600_000, { days: 1 });
-  assert.deepEqual(report.accounts.map((a) => a.account), ["vault token vault-lothsahn-1 …EAAA (lothsahn's pool, docs/vault.md)", "vault token vault-ben-1 …bbbb (ben's pool, docs/vault.md)"]);
+  assert.deepEqual(report.accounts.map((a) => a.account), ['vault-lothsahn-1 …EAAA', 'vault-ben-1 …bbbb']);
   assert.match(renderReport(report), /By Claude account the turns ran on[^\n]*vault-lothsahn-1 …EAAA[^\n]*\$0\.70/);
   assert.equal(spend.session('s1')!.accounts![info.ranAs]!.usd.toFixed(2), '0.70');
   // a session that left no account is not credited to one it never ran on
@@ -527,7 +529,7 @@ test("the pool setting is checked on the server (w1717): a login that exists, a 
   agents.hasPool = (u) => u === 'ben';
   assert.throws(() => agents.setPool('sam', 'ben', 'Ben'), /sam is not a login here/);
   assert.throws(() => agents.setPool('ben', 'sam', 'Ben'), /sam is not a login here/);
-  assert.throws(() => agents.setPool('ben', 'lothsahn', 'Ben'), /lothsahn has no Claude pool/);
+  assert.throws(() => agents.setPool('ben', 'lothsahn', 'Ben'), /lothsahn has no Claude or Google pool/);
   assert.equal(agents.poolOf('ben'), 'ben', 'nothing written');
   assert.equal(agents.setPool('LOTHSAHN', 'Ben', 'Lothsahn'), 'ben', "kept in the logins' own spelling");
   assert.deepEqual(store.settings.pool, { lothsahn: 'ben' });
@@ -856,4 +858,140 @@ test("w8912: a person whose pool setting names another's pool runs on agy on tha
   // lothsahn's setting names his own pool: Ben's owner-only sign-in is not his
   assert.throws(() => machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: LOTH, sessionId: 's4' }, ctx), /no Antigravity sign-in of lothsahn's/);
   assert.throws(() => poolRunEnv({ role: 'orchestrator', personId: 'lothsahn', sessionId: 's5' }, ctx), /no Antigravity sign-in of lothsahn's/);
+});
+
+test("w9511 / w10192: takeover switches Claude billing to the answering owner, keeps GitHub attribution on the creator for person-created requests, and keeps a reachable token on unattributed requests", async (t) => {
+  const { cfg, store, agents, o, bug, call, human, newest } = setup(t);
+  const { v } = vaultOf(t);
+  const BEN_GH = `github_pat_${'b'.repeat(40)}`;
+  const LOTH_GH = `github_pat_${'l'.repeat(40)}`;
+  v.add({ name: 'vault-ben-github', kind: 'github', value: BEN_GH, owner: 'ben', share: 'owner' });
+  v.add({ name: 'vault-lothsahn-github', kind: 'github', value: LOTH_GH, owner: 'lothsahn', share: 'owner' });
+
+  // Probe both tokens: Lothsahn reaches both FinalFactory and ffu; Ben reaches FinalFactory, not ffu (404).
+  const fakeFetch = async (url: string, init: { headers: Record<string, string> }) => {
+    const isBen = init.headers.Authorization === `Bearer ${BEN_GH}`;
+    const headers = { get: () => null };
+    if (url.endsWith('/user')) return { status: 200, headers, json: async () => ({ login: isBen ? 'bryding' : 'Lothsahn', id: isBen ? 481770 : 10092359 }) };
+    if (isBen && /\/repos\/Final-Factory\/ffu(\b|\/|$)/i.test(url)) return { status: 404, headers, json: async () => ({ message: 'Not Found' }) };
+    return { status: 200, headers, json: async () => ({ data: { repository: { discussions: { totalCount: 0 } } } }) };
+  };
+  const ghCfg = { machines: { githubFromVault: true } };
+  const github = new GithubTokens({
+    vault: () => v,
+    cfg: ghCfg,
+    fetch: fakeFetch,
+    repos: () => ['Final-Factory/FinalFactory', 'Final-Factory/ffu'],
+    probePortalLogin: false,
+  });
+  await github.tick(true);
+  assert.equal(github.canReachRepo('lothsahn', 'Final-Factory/ffu'), true);
+  assert.equal(github.canReachRepo('ben', 'Final-Factory/ffu'), false);
+  assert.equal(github.canReachRepo('ben', 'Final-Factory/FinalFactory'), true);
+
+  const ctx: VaultContext = {
+    ...ctxOf(v),
+    githubUsable: github.usable,
+    githubCanReach: (person, repo) => github.canReachRepo(person, repo),
+    githubIdentity: (person) => github.identityFor(person),
+  };
+  setVaultContext(ctx);
+  t.after(() => setVaultContext(undefined));
+
+  const tokenUserOf = (agents as unknown as { tokenUserOf(id: string): string | undefined }).tokenUserOf.bind(agents);
+  const githubUserOf = (agents as unknown as { githubUserOf(id: string): string | undefined }).githubUserOf.bind(agents);
+  const publicGit = (agents as unknown as { publicGit(person?: string, sid?: string): { name: string; email: string; repos: string[] } }).publicGit.bind(agents);
+
+  // 1. Lothsahn files an FFU request; a question waits on Lothsahn; Ben answers as another owner (w3606).
+  await call(human(LOTH).info, 'request_work', { title: 'FFU hotbar icons', brief: 'Fix dark icons in ffu', repo: 'Final-Factory/ffu' });
+  const ffu = newest();
+  ffu.status = 'question';
+  ffu.question = { text: 'Use bright tint?', at: new Date().toISOString(), for: [LOTH] };
+  ffu.sessionIds = ['s-ffu'];
+  ffu.links = { 's-ffu': { at: new Date().toISOString(), how: 'sent' } };
+  store.putWork(ffu);
+
+  const ans = await call(human(BEN).info, 'update_work', { id: ffu.id, note: 'Yes, use the bright tint.' });
+  assert.equal(ans.isError, false, ans.text);
+  assert.equal(ffu.runsFor?.userId, 'ben', 'Claude/AI billing moves to the answering owner (w3606)');
+  assert.equal(ffu.runsFor?.githubUserId, 'lothsahn', "GitHub attribution stays Lothsahn's (creator)");
+  assert.match(ffu.log.join('\n'), /keeping lothsahn's GitHub attribution \(requester\)/);
+  assert.match(describeItem(ffu, () => ''), /their Claude pool, lothsahn's GitHub token\./);
+  assert.equal(tokenUserOf('s-ffu'), 'ben');
+  assert.equal(githubUserOf('s-ffu'), 'lothsahn');
+
+  const envFfu = machineRunEnv(ghCfg, { id: 'm3' }, { role: 'workers', requestedBy: LOTH, sessionId: 's-ffu', tokenUser: tokenUserOf('s-ffu'), githubUser: githubUserOf('s-ffu') }, ctx);
+  assert.equal(envFfu.env.CLAUDE_CODE_OAUTH_TOKEN, B1, "worker bills Ben's Claude pool");
+  assert.equal(envFfu.env.GH_TOKEN, LOTH_GH, "worker gets Lothsahn's GitHub token which reaches Final-Factory/ffu");
+  assert.match(envFfu.github ?? '', /^vault-lothsahn-github /);
+  assert.equal(publicGit(githubUserOf('s-ffu'), 's-ffu').email, '10092359+Lothsahn@users.noreply.github.com');
+
+  // 2. w10192: Even on a shared repo Ben CAN reach (Final-Factory/FinalFactory), answering Lothsahn's request keeps
+  // GitHub attribution (token, commits, PR opener/merger) on Lothsahn while Claude billing moves to Ben.
+  await call(human(LOTH).info, 'request_work', { title: 'FF1 tooltip tweak', brief: 'Fix tooltip in FinalFactory', repo: 'Final-Factory/FinalFactory' });
+  const ff1 = newest();
+  ff1.status = 'question';
+  ff1.question = { text: 'Hide on hover?', at: new Date().toISOString(), for: [LOTH] };
+  ff1.sessionIds = ['s-ff1'];
+  ff1.links = { 's-ff1': { at: new Date().toISOString(), how: 'sent' } };
+  store.putWork(ff1);
+
+  const ans1 = await call(human(BEN).info, 'update_work', { id: ff1.id, note: 'Yes, hide it.' });
+  assert.equal(ans1.isError, false, ans1.text);
+  assert.equal(ff1.runsFor?.userId, 'ben', 'Claude billing moves to Ben');
+  assert.equal(ff1.runsFor?.githubUserId, 'lothsahn', 'GitHub attribution stays Lothsahn (creator) even on shared repo');
+  const envFf1 = machineRunEnv(ghCfg, { id: 'm3' }, { role: 'workers', requestedBy: LOTH, sessionId: 's-ff1', tokenUser: tokenUserOf('s-ff1'), githubUser: githubUserOf('s-ff1') }, ctx);
+  assert.equal(envFf1.env.CLAUDE_CODE_OAUTH_TOKEN, B1);
+  assert.equal(envFf1.env.GH_TOKEN, LOTH_GH);
+  assert.equal(publicGit(githubUserOf('s-ff1'), 's-ff1').email, '10092359+Lothsahn@users.noreply.github.com');
+
+  // 3. Reverse direction: Lothsahn answers Ben's request -> Claude billing moves to Lothsahn, GitHub stays Ben's.
+  await call(human(BEN).info, 'request_work', { title: 'Ben UI tweak', brief: 'Fix UI', repo: 'Final-Factory/FinalFactory' });
+  const benReq = newest();
+  benReq.status = 'question';
+  benReq.question = { text: 'Center it?', at: new Date().toISOString(), for: [BEN] };
+  benReq.sessionIds = ['s-ben'];
+  benReq.links = { 's-ben': { at: new Date().toISOString(), how: 'sent' } };
+  store.putWork(benReq);
+  // A [from another owner] notice may be running as a harness turn in Lothsahn's chat, and nothing said in it counts as
+  // Lothsahn's own. Wait for that turn to end, however long it takes: a fixed 30 ms failed CI three times (w10270).
+  await until("the notice's turn in Lothsahn's chat to end", () => human(LOTH).turnFrom === 'human');
+  const ansBen = await call(human(LOTH).info, 'update_work', { id: benReq.id, note: 'Yes, center it.' });
+  assert.equal(ansBen.isError, false, ansBen.text);
+  assert.equal(benReq.runsFor?.userId, 'lothsahn');
+  assert.equal(benReq.runsFor?.githubUserId, 'ben');
+  assert.equal(githubUserOf('s-ben'), 'ben');
+  assert.equal(publicGit(githubUserOf('s-ben'), 's-ben').email, '481770+bryding@users.noreply.github.com');
+
+  // 4. accountClash separates different GitHub people even when Claude billing matches (both bill Lothsahn, one commits as Ben).
+  await call(human(LOTH).info, 'request_work', { title: 'Loth UI tweak', brief: 'Another UI fix', repo: 'Final-Factory/FinalFactory' });
+  const lothReq = newest();
+  assert.match(o.accountClash(lothReq, 's-ben') ?? '', /commits as Lothsahn.*Ben's GitHub/);
+
+  // 5. Unattributed request (player bug report): Ben approving on FinalFactory switches both Claude and GitHub to Ben;
+  // on FFU (where Ben lacks access), w9511 keeps Lothsahn's GitHub token.
+  const uFf1 = bug();
+  uFf1.repo = 'Final-Factory/FinalFactory';
+  store.putWork(uFf1);
+  o.approveIntake(uFf1.id, BEN);
+  assert.equal(uFf1.runsFor?.userId, 'ben');
+  assert.equal(uFf1.runsFor?.githubUserId, undefined, 'unattributed request on shared repo switches GitHub to adopting owner');
+  assert.equal(githubPersonForWork(cfg, uFf1), 'ben');
+
+  const uFfu = bug();
+  uFfu.repo = 'Final-Factory/ffu';
+  store.putWork(uFfu);
+  o.approveIntake(uFfu.id, BEN);
+  assert.equal(uFfu.runsFor?.userId, 'ben');
+  assert.equal(uFfu.runsFor?.githubUserId, 'lothsahn', 'unattributed FFU request keeps reachable Lothsahn GitHub token');
+  assert.match(uFfu.log.join('\n'), /keeping lothsahn's GitHub token because Ben's lacks final-factory\/ffu/);
+
+  // 6. Safety net: even a pre-w10192 runsFor without githubUserId on a person-created request still returns the creator.
+  const legacy = { ...ff1, runsFor: { userId: 'ben', displayName: 'Ben', at: new Date().toISOString(), why: 'Ben answered' } };
+  assert.equal(githubPersonForWork(cfg, legacy), 'lothsahn');
+
+  // 7. Neutral fallback: a person with no known GitHub identity never silently credits Ben's publicGitIdentity.
+  cfg.publicGitIdentity = { name: 'Final Factory', email: '481770+bryding@users.noreply.github.com' };
+  const unknownId = publicGit('scott', 's-scott');
+  assert.deepEqual({ name: unknownId.name, email: unknownId.email }, { name: 'FF Factory', email: 'ff-factory@users.noreply.github.com' });
 });

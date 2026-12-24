@@ -7,6 +7,8 @@ import { run } from './proc.ts';
 import { redactLogText, stillLooksSecret } from './logRedact.ts';
 import type { CleanupSummary, TranscriptEvent } from '../shared/types.ts';
 import { HOUR_MS, type BenchHourRow } from '../shared/benchHours.ts';
+import { formatThrottleLogLine, sanitizeThrottleEvent, THROTTLE_LOG_FILE, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
+import { formatUsageSampleLine, sanitizeUsageSample, USAGE_HISTORY_FILE, type UsageSample } from '../shared/usageHistory.ts';
 
 /**
  * portal_logs (w920, docs/portal-logs.md): a worker on any machine reads the portal's own logs, read-only. The portal
@@ -60,6 +62,8 @@ type SourceDef =
   | { kind: 'doc'; file: string; what: string }
   | { kind: 'context'; what: string }
   | { kind: 'bench_hours'; what: string }
+  | { kind: 'process_throttle'; what: string }
+  | { kind: 'usage_history'; what: string }
   | { kind: 'path_health'; what: string };
 
 /** Everything portal_logs can read. A name outside this list is refused; nothing else in data/ or the VM is reachable. */
@@ -70,6 +74,8 @@ export const LOG_SOURCES: Record<string, SourceDef> = {
   health: { kind: 'journal', units: [JOURNAL_UNITS.health], what: 'the health check, update verification and the unit watchdog (fff-health.service)' },
   // w1420: the Funnel outages of 2026-10-13..17 could not be traced because only a person could read this journal.
   tailscaled: { kind: 'journal', units: ['tailscaled.service'], what: "the portal VM's Tailscale daemon (tailscaled.service): its control connection (PollNetMap, dial plan), link changes, DERP, Funnel hand-offs (peerapi, ingress) and the packet filter's Drop lines" },
+  // w9538: H4 cut-over migration service journal, so any worker or ops-worker can diagnose backup or split failures.
+  migrate_h4: { kind: 'journal', units: ['fff-migrate-h4.service'], what: 'the H4 migration service (fff-migrate-h4.service): off-VM backup, split, verification and rollback' },
   cleanup: { kind: 'cleanup', what: "a computer's clean-up passes as the portal keeps them (data/cleanup/<machine>/cleanup-log.jsonl; no machine: this host's own), one line per pass, per item removed, kept or planned" },
   update_result: { kind: 'doc', file: 'update.result.json', what: "data/update.result.json: how the last portal update ended (ok or the error, the commit before and after)" },
   update_verified: { kind: 'doc', file: 'update.verified.json', what: 'data/update.verified.json: the last update the VM verified healthy (its commit); the machines are updated after it' },
@@ -84,6 +90,10 @@ export const LOG_SOURCES: Record<string, SourceDef> = {
   coordinator_context: { kind: 'context', what: "how the coordinators' conversations (the dispatcher's and each person's orchestrator's) grow between compactions (w1866): per cycle the start size and what it held, then the tokens each tool, kind of harness message and the coordinator's own output added, and which kinds of turn added them; counts only, computed from Claude Code's own transcripts (the portal's own for an agy coordinator, w9068), never their text (since and until pick cycles; grep a coordinator's name)" },
   // w1996: lothsahn, "We're wasting system resources like crazy locking beast down to a single timing job": before and after numbers.
   bench_hours: { kind: 'bench_hours', what: "what each machine's exclusive bench tickets cost it, per UTC hour (w1996; data/bench-hours.json, reported by the daemons from their bench queue history, 14 days kept): one line per machine-hour, exclusive minutes and holds, idle slot-minutes (the other sandboxes' editor slots idled behind the holds, a lower bound), the minutes other sessions' shared tickets waited behind them, the minutes any shared ticket was granted, and the requests that held (machine: one machine; since and until pick hours; a totals line per machine heads the answer)" },
+  // w9269: ci first lowered or bench quiet suspended an agent session's processes; surfaced so timed runs and hang investigations see external pauses.
+  process_throttle: { kind: 'process_throttle', what: "when a machine's daemon lowered (ci first) or suspended/resumed (bench quiet) an agent session's processes (w9269; data/throttle/<machine>/throttle-log.jsonl; machine: one machine, absent for all; grep a session id or process name)" },
+  // w9691: 10-minute machine usage-stats history (CPU, RAM, disk free/IO, GPU, thermal, load, top procs, busy CI runners + job ids, agents, Unity, Windows terminal count; 14 days kept).
+  usage_history: { kind: 'usage_history', what: "10-minute machine usage samples (w9691; data/usage-history/<machine>/usage-history.jsonl, 14 days kept): CPU, RAM, per-drive disk free & I/O, GPU, thermal/throttling, load avg, top CPU/RAM procs, busy CI runners & job ids, agents, Unity, visible Windows terminals (machine: one machine, absent for all; since/until match GitHub job times)" },
 };
 export const LOG_SOURCE_NAMES = Object.keys(LOG_SOURCES);
 
@@ -223,6 +233,33 @@ function readInData(d: PortalLogsDeps, file: string, maxBytes: number): { text: 
     return { text: buf.toString('utf8'), truncated: start > 0 };
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+/** w10825: async tail-read of a file inside dataDir (same security checks as readInData, without blocking the event loop). */
+async function readInDataAsync(d: PortalLogsDeps, file: string, maxBytes: number): Promise<{ text: string; truncated: boolean } | undefined> {
+  let root: string;
+  let realFile: string;
+  try {
+    root = await fs.promises.realpath(d.dataDir);
+    if ((await fs.promises.lstat(file)).isSymbolicLink()) throw new Error('a link');
+    realFile = await fs.promises.realpath(file);
+  } catch (e) {
+    if ((e as Error).message === 'a link') throw new Error('that file is a link: refused');
+    return undefined;
+  }
+  const rel = path.relative(root, realFile);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('that file is outside the portal data folder: refused');
+  const h = await fs.promises.open(realFile, 'r');
+  try {
+    const size = (await h.stat()).size;
+    if (size === 0) return { text: '', truncated: false };
+    const start = Math.max(0, size - maxBytes);
+    const buf = Buffer.alloc(size - start);
+    await h.read(buf, 0, buf.length, start);
+    return { text: buf.toString('utf8'), truncated: start > 0 };
+  } finally {
+    await h.close();
   }
 }
 
@@ -425,6 +462,146 @@ function readBenchHours(d: PortalLogsDeps, p: Parsed): Raw {
   };
 }
 
+function readProcessThrottle(d: PortalLogsDeps, p: Parsed): Raw {
+  const root = path.join(d.dataDir, 'throttle');
+  let targets: { id: string; dir: string }[] = [];
+  let labelId = 'every machine';
+  const asked = p.machine;
+  if (asked !== undefined && asked !== '') {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(asked)) throw new Error(`machine: "${asked.slice(0, 40)}" is not a machine id. Known: ${d.machineIds().join(', ') || 'none'}.`);
+    const m = d.machine(asked);
+    if (!m) throw new Error(`machine: no machine "${asked}". Known: ${d.machineIds().join(', ') || 'none'}.`);
+    labelId = m.id;
+    targets = [{ id: m.id, dir: path.join(root, m.id) }];
+  } else {
+    try {
+      targets = fs
+        .readdirSync(root)
+        .filter((n) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(n))
+        .sort()
+        .map((id) => ({ id, dir: path.join(root, id) }));
+    } catch {
+      targets = [];
+    }
+  }
+  const rows: { at: number; machine: string; e: ProcessThrottleEvent }[] = [];
+  let found = false;
+  for (const t of targets) {
+    const files = [path.join(t.dir, THROTTLE_LOG_FILE), path.join(t.dir, `${THROTTLE_LOG_FILE}.1`)];
+    const rawRows: string[] = [];
+    for (const f of files) {
+      const r = readInData(d, f, FILE_READ_MAX);
+      if (!r) continue;
+      found = true;
+      const lines = r.text.split('\n').filter(Boolean);
+      if (r.truncated) lines.shift();
+      rawRows.unshift(...lines);
+    }
+    for (const row of rawRows) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row);
+      } catch {
+        continue;
+      }
+      const e = sanitizeThrottleEvent(parsed);
+      if (!e) continue;
+      const at = Date.parse(e.at);
+      if (Number.isNaN(at)) continue;
+      if ((p.sinceMs !== undefined && at < p.sinceMs) || (p.untilMs !== undefined && at > p.untilMs)) continue;
+      rows.push({ at, machine: t.id, e });
+    }
+  }
+  rows.sort((a, b) => b.at - a.at);
+  return {
+    lines: rows.map((r) => formatThrottleLogLine(r.machine, r.e)),
+    order: 'newest first',
+    label: `process throttle/suspend events of ${labelId}`,
+    ...(found ? {} : { note: `no process_throttle log for ${labelId} yet (written when ci first lowers/raises or bench quiet suspends/resumes a session's processes)` }),
+    window: p.sinceMs === undefined && p.untilMs === undefined ? 'all kept' : `${p.sinceMs === undefined ? 'start' : isoOf(p.sinceMs)} to ${p.untilMs === undefined ? 'now' : isoOf(p.untilMs)}`,
+  };
+}
+
+/**
+ * w10825: async usage_history reader that reads files off the main thread and yields every 25 ms while parsing/formatting
+ * so 14 days of samples across all machines never freezes the portal event loop (previously up to 2.3 s).
+ */
+async function readUsageHistorySource(d: PortalLogsDeps, p: Parsed): Promise<Raw> {
+  const root = path.join(d.dataDir, 'usage-history');
+  let targets: { id: string; dir: string }[] = [];
+  let labelId = 'every machine';
+  const asked = p.machine;
+  if (asked !== undefined && asked !== '') {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(asked)) throw new Error(`machine: "${asked.slice(0, 40)}" is not a machine id. Known: ${d.machineIds().join(', ') || 'none'}.`);
+    const m = d.machine(asked);
+    if (!m) throw new Error(`machine: no machine "${asked}". Known: ${d.machineIds().join(', ') || 'none'}.`);
+    labelId = m.id;
+    targets = [{ id: m.id, dir: path.join(root, m.id) }];
+  } else {
+    try {
+      const names = await fs.promises.readdir(root);
+      targets = names
+        .filter((n) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(n))
+        .sort()
+        .map((id) => ({ id, dir: path.join(root, id) }));
+    } catch {
+      targets = [];
+    }
+  }
+  const rows: { at: number; machine: string; s: UsageSample }[] = [];
+  let found = false;
+  let sliceStart = performance.now();
+  const maybeYield = async () => {
+    if (performance.now() - sliceStart >= 25) {
+      await new Promise<void>((r) => setImmediate(r));
+      sliceStart = performance.now();
+    }
+  };
+  for (const t of targets) {
+    const files = [path.join(t.dir, USAGE_HISTORY_FILE), path.join(t.dir, `${USAGE_HISTORY_FILE}.1`)];
+    const byAt = new Map<string, UsageSample>();
+    for (const f of files) {
+      const r = await readInDataAsync(d, f, FILE_READ_MAX);
+      if (!r) continue;
+      found = true;
+      const lines = r.text.split('\n').filter(Boolean);
+      if (r.truncated) lines.shift();
+      for (const row of lines) {
+        await maybeYield();
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(row);
+        } catch {
+          continue;
+        }
+        const s = sanitizeUsageSample(parsed);
+        if (!s) continue;
+        byAt.set(s.at, s);
+      }
+    }
+    for (const s of byAt.values()) {
+      await maybeYield();
+      const at = Date.parse(s.at);
+      if (Number.isNaN(at)) continue;
+      if ((p.sinceMs !== undefined && at < p.sinceMs) || (p.untilMs !== undefined && at > p.untilMs)) continue;
+      rows.push({ at, machine: t.id, s });
+    }
+  }
+  rows.sort((a, b) => b.at - a.at || a.machine.localeCompare(b.machine));
+  const formatted: string[] = [];
+  for (const r of rows) {
+    await maybeYield();
+    formatted.push(formatUsageSampleLine(r.machine, r.s));
+  }
+  return {
+    lines: formatted,
+    order: 'newest first',
+    label: `10-minute usage history of ${labelId}`,
+    ...(found ? {} : { note: `no usage_history log for ${labelId} yet (daemons record one sample every 10 minutes, skipped while a bench/timing lock holds)` }),
+    window: p.sinceMs === undefined && p.untilMs === undefined ? 'all kept (14 days)' : `${p.sinceMs === undefined ? 'start' : isoOf(p.sinceMs)} to ${p.untilMs === undefined ? 'now' : isoOf(p.untilMs)}`,
+  };
+}
+
 /** Control characters out, a line cut at LINE_MAX. */
 const tidy = (l: string) => l.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, ' ').slice(0, LINE_MAX);
 
@@ -436,9 +613,23 @@ export async function readPortalLogs(d: PortalLogsDeps, input: PortalLogsInput):
   if (input.source === undefined || input.source === '') return `${describeSources(d)}
 ${await journalHealth(d)}`;
   const p = parse(d, input);
-  if (p.machine && p.def.kind !== 'cleanup' && p.def.kind !== 'bench_hours') throw new Error(`machine: only the cleanup and bench_hours sources take one (${p.name} is the portal's own).`);
+  if (p.machine && p.def.kind !== 'cleanup' && p.def.kind !== 'bench_hours' && p.def.kind !== 'process_throttle' && p.def.kind !== 'usage_history') throw new Error(`machine: only the cleanup, bench_hours, process_throttle and usage_history sources take one (${p.name} is the portal's own).`);
   const raw =
-    p.def.kind === 'journal' ? await readJournal(d, p as never) : p.def.kind === 'cleanup' ? readCleanup(d, p) : p.def.kind === 'context' ? readContext(d, p) : p.def.kind === 'bench_hours' ? readBenchHours(d, p) : p.def.kind === 'path_health' ? readPathHealth(d, p) : readDoc(d, p as never);
+    p.def.kind === 'journal'
+      ? await readJournal(d, p as never)
+      : p.def.kind === 'cleanup'
+        ? readCleanup(d, p)
+        : p.def.kind === 'context'
+          ? readContext(d, p)
+          : p.def.kind === 'bench_hours'
+            ? readBenchHours(d, p)
+            : p.def.kind === 'process_throttle'
+              ? readProcessThrottle(d, p)
+              : p.def.kind === 'usage_history'
+                ? await readUsageHistorySource(d, p)
+                : p.def.kind === 'path_health'
+                  ? readPathHealth(d, p)
+                  : readDoc(d, p as never);
 
   // Redact the whole text first (a private key spans lines), then filter: a pattern never sees a secret.
   const clean = redactLogText(raw.lines.join('\n')).split('\n');
@@ -528,7 +719,7 @@ function describeSources(d: PortalLogsDeps): string {
     'The portal logs a worker can read (portal_logs, read-only; every line is redacted before it is filtered):',
     ...rows,
     `Clean-up logs kept for: ${machines || 'no machine yet'}${d.machineIds().length ? `. Machines: ${d.machineIds().join(', ')}` : ''}.`,
-    'Call portal_logs with source, and optionally machine (cleanup, bench_hours), since / until (ISO with a zone), grep (a substring, any case), regex (any case, no quantified group, backreference or lookaround), limit (default 200, at most 2000) and offset (the next page).',
+    'Call portal_logs with source, and optionally machine (cleanup, bench_hours, process_throttle), since / until (ISO with a zone), grep (a substring, any case), regex (any case, no quantified group, backreference or lookaround), limit (default 200, at most 2000) and offset (the next page).',
   ].join('\n');
 }
 
