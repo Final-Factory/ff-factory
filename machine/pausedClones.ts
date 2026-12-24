@@ -17,7 +17,7 @@ import { clonesIn } from './moveRescue.ts';
  * a kept git folder rules out.
  */
 export type PausedClonesMode = 'off' | 'warn' | 'on';
-export const PAUSED_CLONES_DEFAULT: PausedClonesMode = 'warn';
+export const PAUSED_CLONES_DEFAULT: PausedClonesMode = 'on';
 /** Unused this long, or this long while the disk is low, before its files go. */
 export const PAUSED_CLONE_MS = 6 * 3600_000;
 export const PAUSED_CLONE_LOW_MS = 3600_000;
@@ -25,7 +25,7 @@ export const PAUSED_CLONE_LOW_MS = 3600_000;
 export const PAUSED_CLONE_MIN_BYTES = 50e6;
 export const CLONE_NOTE = 'FF-CLONE-FILES-REMOVED.md';
 
-/** daemon.json `pausedClonesMode`: "on" removes, "warn" only logs, "off" does neither (the way back). A value it does not know is "warn". */
+/** daemon.json `pausedClonesMode`: "on" removes, "warn" only logs, "off" does neither (the way back). Unset is "on". A value it does not know is "warn". */
 export function pausedClonesMode(v: unknown): PausedClonesMode {
   if (v === undefined) return PAUSED_CLONES_DEFAULT;
   const s = typeof v === 'string' ? v.trim().toLowerCase() : '';

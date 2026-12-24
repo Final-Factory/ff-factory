@@ -666,20 +666,20 @@ export interface DaemonConfig {
   deadSlotCacheMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `pausedClonesMode`, every OS: what a clean-up pass does with a git clone in the temp folder of a stopped
-   * worker whose request is still open, unused for hours (machine/pausedClones.ts). warn (the default): log the size of its checked-out
-   * files; on: take the unchanged ones out, its git folder kept whole, `git sparse-checkout disable` brings them back; off: neither. Takes effect at the daemon's next start.
+   * worker whose request is still open, unused for hours (machine/pausedClones.ts). warn: log the size of its checked-out
+   * files; on (the default): take the unchanged ones out, its git folder kept whole, `git sparse-checkout disable` brings them back; off: neither. Takes effect at the daemon's next start.
    */
   pausedClonesMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `closedCloneRescueMode`, every OS: what a clean-up pass does with a git clone of a worker whose requests all
-   * closed, kept because work in it is on no remote (machine/closedCloneRescue.ts). warn (the default): log it with its size; on:
+   * closed, kept because work in it is on no remote (machine/closedCloneRescue.ts). warn: log it with its size; on (the default):
    * push that work to rescue branches on its private GitHub repository, then remove it; off: neither. Takes effect at the next start.
    */
   closedCloneRescueMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
-   * seed there and has not for a day (machine/unusedSeed.ts). warn (the default): log it with its size; on: remove it; off:
-   * neither. Takes effect at the daemon's next start.
+   * seed there and has not for a day, an hour while the disk is low (machine/unusedSeed.ts). warn: log it with its size; on (the
+   * default): remove it; off: neither. Takes effect at the daemon's next start.
    */
   unusedSeedMode?: 'off' | 'warn' | 'on';
   /**
@@ -2803,7 +2803,7 @@ export class Daemon {
           passOpts.step?.('stray temp', {});
           await this.sweepStrayTemp(opts.dryRun);
           passOpts.step?.('library seed', {});
-          await this.sweepUnusedSeed(opts.dryRun);
+          await this.sweepUnusedSeed(low, opts.dryRun);
           await this.trimSeedLibrary(opts.dryRun);
           passOpts.step?.('stopped workers\' clones', {});
           await this.sweepPausedClones(low, opts.dryRun);
@@ -3676,7 +3676,7 @@ export class Daemon {
   private unusedSeedSaid = '';
 
   /** w10337: `<root>/seed/Library` goes when nothing seeds from it (machine/unusedSeed.ts has the rule). Never throws. */
-  private async sweepUnusedSeed(dryRun?: boolean): Promise<void> {
+  private async sweepUnusedSeed(low: boolean, dryRun?: boolean): Promise<void> {
     const root = this.cfg.root;
     const mode = unusedSeedMode(this.cfg.unusedSeedMode);
     if (!root) return;
@@ -3697,6 +3697,7 @@ export class Daemon {
       const source = () => librarySource(this.cfg.repoPath, this.pool.list().map((r) => ({ path: r.path, status: r.status, editorUp: this.pool.editorUp(r.id) })), hasLibrary, this.poolSettings?.librarySeed);
       const d: UnusedSeedDeps = {
         root,
+        low,
         appDir,
         pool: () => this.poolSettings,
         source,

@@ -15,7 +15,7 @@ import { CLONE_NOTE, type CloneMemo, cloneGit, lastUsed, lookWhy, reason, restor
  * stays: a push there cannot be taken back. Every OS.
  */
 export type ClosedCloneMode = 'off' | 'warn' | 'on';
-export const CLOSED_CLONE_DEFAULT: ClosedCloneMode = 'warn';
+export const CLOSED_CLONE_DEFAULT: ClosedCloneMode = 'on';
 /** Unused this long, or this long while the disk is low, before it goes. */
 export const CLOSED_CLONE_MS = 24 * 3600_000;
 export const CLOSED_CLONE_LOW_MS = 6 * 3600_000;
@@ -23,7 +23,7 @@ const MIN_BYTES = 50e6;
 /** A clone unchanged since it was judged is judged again after this long. */
 const MEMO_MS = 6 * 3600_000;
 
-/** daemon.json `closedCloneRescueMode`: "on" saves and removes, "warn" only logs, "off" does neither (the way back). A value it does not know is "warn". */
+/** daemon.json `closedCloneRescueMode`: "on" saves and removes, "warn" only logs, "off" does neither (the way back). Unset is "on". A value it does not know is "warn". */
 export function closedCloneMode(v: unknown): ClosedCloneMode {
   if (v === undefined) return CLOSED_CLONE_DEFAULT;
   const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
