@@ -1567,6 +1567,8 @@ export class Agents {
           return base(rec.root) === tag || base(rec.appDir ? path.dirname(rec.appDir) : undefined) === tag;
         },
         linkUpdate: (id, form, commit, timeoutMs) => machines.linkUpdate(id, { form, commit, ...(timeoutMs ? { timeoutMs } : {}) }),
+        portalCommit: () => machines.bundles.head(),
+        linkRollback: (id, commit) => machines.linkUpdate(id, { commit, rollback: true }),
         tell: (person, text) => {
           const to = person ? this.orchestrators.personalFor(person, this.orchestrators.holdsPortal(person.userId)).info.id : store.orchestratorId;
           if (to) void sessions.send(to, text, 'system', undefined, person ? { requestedBy: person } : undefined);
@@ -1590,6 +1592,8 @@ export class Agents {
         },
       },
     });
+    // w11146: the only earlier commit a machine may be sent is the one the rollout recorded for it.
+    machines.previousVerified = (id) => this.rollout.verifiedOf(id);
     this.standing = new StandingAgents({
       cfg,
       store,
