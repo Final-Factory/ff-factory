@@ -300,6 +300,8 @@ function quietSetup(t: Parameters<typeof setup>[0], idleSeconds: number) {
   const env = setup(t, { compactAtTokens: 50_000, compactHardAtTokens: 100_000, compactIdleSeconds: idleSeconds });
   const turnEnds: number[] = [];
   const compactedAt: number[] = [];
+  // How many turns had ended when each compaction started: the order itself, which two stamps of one millisecond lose.
+  const turnsAtCompact: number[] = [];
   // w10436: ahead of AutoCompactor's own listener, so a process held up between the two never makes the quiet wait look short.
   env.sessions.events.prependListener('turnEnd', (_h: SessionHandle, _text: string, meta?: TurnEndMeta) => {
     if (!meta?.compaction) turnEnds.push(Date.now());
@@ -307,9 +309,10 @@ function quietSetup(t: Parameters<typeof setup>[0], idleSeconds: number) {
   const real = env.sessions.compact;
   env.sessions.compact = (...args) => {
     compactedAt.push(Date.now());
+    turnsAtCompact.push(turnEnds.length);
     return real(...args);
   };
-  return { ...env, turnEnds, compactedAt };
+  return { ...env, turnEnds, compactedAt, turnsAtCompact };
 }
 
 test('w1538: above the soft threshold, after the quiet wait with no message, it compacts by itself', async (t) => {
@@ -365,7 +368,7 @@ test('w1538: at the hard threshold it compacts at the turn end, however busy the
  */
 for (const first of ['human', 'system'] as const) {
   test(`w9025: at the hard threshold it compacts at the turn end ahead of a burst already waiting (a ${first} turn)`, async (t) => {
-    const { store, sessions, compactions, ends, turnEnds, compactedAt, make } = quietSetup(t, 60);
+    const { store, sessions, compactions, ends, turnEnds, compactedAt, turnsAtCompact, make } = quietSetup(t, 60);
     const o = make();
     // A person's turn holds the harness messages for its end (w5931); a harness turn has them in its input already.
     sessions.send(o.info.id, '#slow big #ctx 120000', first, undefined, first === 'human' ? { requestedBy: LOTHSAHN } : {});
@@ -379,7 +382,8 @@ for (const first of ['human', 'system'] as const) {
     await until(() => compacted(store, o.info.id).length === 1 && ends.at(-1)?.text === 'Echo: [dispatch] notice 5', 'the compaction and the burst');
     assert.equal(compactions.length, 1);
     assert.match(compactions[0].auto!.reason, /^the context reached the hard limit of 100,000 tokens \(120,000 tokens now/, 'at the first turn end, not after the burst grew it');
-    assert.ok(compactedAt[0] < turnEnds[1] && Math.abs(compactedAt[0] - turnEnds[0]) < 1000, `it started at the first turn end (${compactedAt[0] - turnEnds[0]} ms after it)`);
+    assert.equal(turnsAtCompact[0], 1, 'it started before a second turn ended');
+    assert.ok(Math.abs(compactedAt[0] - turnEnds[0]) < 1000, `it started at the first turn end (${compactedAt[0] - turnEnds[0]} ms after it)`);
     // (A message delivered after a /compact makes the compaction's own turn end look like a turn, w535: hence the last five.)
     assert.deepEqual(doneBefore.slice(-5), [true, true, true, true, true], 'every waiting message is answered after it');
     assert.deepEqual(
