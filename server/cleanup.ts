@@ -294,6 +294,15 @@ export function neverDelete(p: string, g: CleanupGuard, opts: { claudeWorktrees?
 /** Whether `p` is strictly inside `root` (the root itself is not); a list of roots: inside any of them. */
 export const strictlyWithin = (p: string, root: string | string[]) => [root].flat().some((r) => norm(p).startsWith(norm(r) + '/'));
 
+/**
+ * w10985: what a pass kept inside the install folder first, else in the given order. Its first 50 are shown, and on m3 folders
+ * outside the install folder, which no pass may remove, filled all 50, so nothing said why a closed worker's folder stayed.
+ */
+export function listedFirst<T extends { path: string }>(listed: T[], root: string | undefined): T[] {
+  if (!root) return listed;
+  return [...listed.filter((l) => within(l.path, root)), ...listed.filter((l) => !within(l.path, root))];
+}
+
 /** Why a pass only lists an item outside the worker install folder (w896). */
 export const OUTSIDE_ROOT_WHY = 'outside the worker install folder: clean-up deletes only inside it, so this is measured and listed, not removed';
 
@@ -1965,11 +1974,11 @@ async function childrenNotLinks(dir: string): Promise<string[]> {
 }
 
 /**
- * touchedSince with its reason: 'changed' (something changed after the cutoff, or is unreadable), 'too-big' (more than
+ * touchedSince with its reason: 'changed' (something changed after the cutoff), 'unreadable' (a folder in it could not be read, w10985), 'too-big' (more than
  * `budget` entries and none of those changed: unknown), or undefined (nothing changed). w1575: a stopped session's folder of
  * 12 game clones (about 630,000 entries, 139 GB on beast) answered "changed recently" this way and was kept, unlisted, for good.
  */
-export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000): Promise<'changed' | 'too-big' | undefined> {
+export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000): Promise<'changed' | 'unreadable' | 'too-big' | undefined> {
   const stack = [p];
   let seen = 0;
   while (stack.length) {
@@ -1986,7 +1995,7 @@ export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000):
     try {
       for (const n of await childrenNotLinks(cur)) stack.push(n);
     } catch {
-      return 'changed'; // unreadable inside: not ours to judge
+      return 'unreadable'; // not ours to judge
     }
   }
   return undefined;
@@ -2603,7 +2612,7 @@ export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: 
       const from = Date.now();
       stopped = await askAgain(it, busyNow);
       if (stopped) break;
-      nextAsk = Date.now() + Math.max(recheckMs, RECHECK_REST * (Date.now() - from));
+      nextAsk = Date.now() + (recheckMs && Math.max(recheckMs, RECHECK_REST * (Date.now() - from)));
     }
     const st = await fs.promises.lstat(m).catch(() => undefined);
     if (!st) continue;
@@ -3349,7 +3358,7 @@ export class CleanupRunner {
         ...(withStale ? { stale: true } : {}),
         ...(dryRun ? { dryRun: true } : {}),
         ...(r.planned?.length ? { planned: r.planned.slice(0, 200), plannedBytes: r.planned.reduce((n, x) => n + x.bytes, 0) } : {}),
-        ...(r.listed?.length ? { listed: r.listed.slice(0, 50) } : {}),
+        ...(r.listed?.length ? { listed: listedFirst(r.listed, this.d.root?.()).slice(0, 50) } : {}),
         ...(r.held?.length ? { held: r.held.slice(0, 50) } : {}),
         ...(r.media ? { media: r.media } : {}),
         ...(r.phasesMs ? { phasesMs: r.phasesMs } : {}),
