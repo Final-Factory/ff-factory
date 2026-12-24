@@ -371,8 +371,8 @@ export async function deriveMainBreaks(
     };
     return earlier.some((o) => wentGreen(o) || passedThen(o)) || new Set(earlier.flatMap((o) => (o.pr === null ? [] : [Number(o.pr)]))).size >= 2;
   };
-  const flakyEpisodes = new Set<Episode>();
-  for (const e of episodes) if (await isFlaky(e)) flakyEpisodes.add(e);
+  const flakyOrNot = await Promise.all(episodes.map(isFlaky));
+  const flakyEpisodes = new Set(episodes.filter((_, i) => flakyOrNot[i]));
 
   const groups = new Map<string, Episode[]>();
   for (const e of episodes) {
