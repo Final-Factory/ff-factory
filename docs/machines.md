@@ -2595,6 +2595,26 @@ visible to you"). Each computer has three settings, each on or off:
 Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a
 deploy): LothLaptop has noLoadTests and noGpuWork on (its integrated GPU; it overheated under load, w8413), BEAST has
 noLoadTests on (lothsahn: "Avoid load tests on beast as it has a failing CPU"). No computer has noBuildWork by default.
+
+**noNewHeavyWork** (w11267) keeps new heavy work off a computer while light agents still start there. Heavy work is what the
+settings above call build and test work, GPU work or a load test (`shared/capacity.ts` `heavyWorkOf`): an FFU checkout, a game
+sandbox or editor, a pair run, timed work, a player build, a window. A request with no mark needs a game sandbox, so it is
+heavy. It replaces a note on a request: on 2026-12-24 a note asking for this (w11226) was ignored by automatic placement,
+which reads no notes. While it is on:
+- Automatic placement, `start_agent`, `message_agent` with a request the worker is not on, moves, pair legs, pins and timed
+  runs pass the computer over or refuse, naming the setting and its reason. Urgent work waits too when it fits nowhere else.
+- A worker mid-turn there goes on, keeps its editor and is still told things. A stopped worker on heavy work resumes on
+  another computer. Until part two of w11267, a worker already there can still take a free ffu or Unity build slot.
+- It holds this portal's own project only. Every project's portal has its own machine records, and `benchPrioritiesMsg` leaves
+  it (and a timed-run refusal it causes) out of what the daemon hears, whose file the daemons of other projects read too. To
+  cover two projects, set it in each portal. CI runners are not touched (`ci_runners`).
+- Only a person with the owner role sets or lifts it (`Agents.heavyWorkRight`): through their own orchestrator, or by the
+  dispatcher with `work_id`, an open request an owner asked for. The machine record names no owner of its own.
+- It is off everywhere by default and has no end of its own yet: it holds until `off` or `default`.
+
+On: `machine_settings {machine: "m5", setting: "noNewHeavyWork", value: "on", why: "...", work_id: "w11226"}`. Tests:
+`server/w11267NoNewHeavyWork.test.ts`.
+
 The dispatcher and a person's orchestrator change them at runtime with **`machine_settings`** (machine, setting, value
 `on`, `off` or `default`, why): an entry is kept on the machine record (`Machine.workSettings`, saved with the store's
 state like a drain, so it survives portal restarts), wins over the default (an `off` entry turns a default off),
