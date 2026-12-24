@@ -12657,9 +12657,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * worker's waits, with `only.report` as its report (the turn that just ended).
    */
   personWaits(only?: { worker: string; report: string }): { w: WorkItem; wait: NeedsYouWait }[] {
-    const live = this.workLive();
+    const items = only ? this.mayWaitOnPerson(only.worker, only.report) : [...this.store.work.values()];
+    if (!items.length) return [];
+    const live = this.workLive(only && items);
     const out: { w: WorkItem; wait: NeedsYouWait }[] = [];
-    for (const w of this.store.work.values()) {
+    for (const w of items) {
       const l = live.get(w.id);
       // At a turn's end a machine worker may still read mid-turn here (its idle state can come after the signal): its own
       // declaration or report decides then, not the live state.
@@ -12719,11 +12721,28 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
 
   /** list_work's answer: one request in full, or one line per request. */
   /** Every open or stalled request's live state (shared/workState.ts), from this host's sessions and send queue. */
-  workLive(): Map<string, WorkLive> {
-    return this.withPlacesOnce(() => this.workLiveNow());
+  workLive(of?: readonly WorkItem[]): Map<string, WorkLive> {
+    return this.withPlacesOnce(() => this.workLiveNow(of));
   }
 
-  private workLiveNow(): Map<string, WorkLive> {
+  /**
+   * w10866: the requests a turn of `worker` that ended with `report` can leave waiting on a person, before the ledger's live
+   * state is asked: those it is on, when it declared a wait for them, or its report names or ends asking a person.
+   * personWaits still decides on each. Every other turn's end read every request's state and every computer's room to find
+   * none (0.5 to 1.8 s blocks under onWorkerTurnEnd, 2026-12-24).
+   */
+  private mayWaitOnPerson(worker: string, report: string): WorkItem[] {
+    const s = this.store.sessions.get(worker);
+    if (s?.kind !== 'worker') return [];
+    const asks = asksAPerson(report);
+    return [...this.store.work.values()].filter((w) => {
+      if (!w.sessionIds.includes(worker) || !newestFirst(w).includes(worker)) return false;
+      if (asks || (s.waitingOn && (!s.waitingOn.request || s.waitingOn.request.toLowerCase() === w.id))) return true;
+      return !!personWaitIn(report, w.id, [w.requestedBy, ...w.requesters].map((r) => r.displayName));
+    });
+  }
+
+  private workLiveNow(of?: readonly WorkItem[]): Map<string, WorkLive> {
     const queued = this.sessions.queued();
     const extras = this.roomExtras();
     return workLiveAll([...this.store.work.values()], {
@@ -12752,7 +12771,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       dispatcherLimited: this.orchestrators.dispatcherLimited?.(),
       // The clock the room's since (w1944) and the WRONG flag read.
       now: this.orchestrators.now().getTime(),
-    });
+    }, of);
   }
 
   /**
@@ -13470,21 +13489,24 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     if (w && (w.pair || a.pair_sandboxes?.length)) return this.startPairLegs(w, a, from, actor(a.for_user, a.work_id), override);
     if (a.pair_sandboxes?.length) throw new Error('pair_sandboxes is for a request (work_id): its legs are recorded on it, and the host leg reports for it');
     // Where it goes after what the request itself is (a repeat, a gate): w1607.
-    if (role === 'dispatcher' && !lightOn) this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
-    // w1945: a computer's last free sandbox is not taken from an older pair run that waits for it.
-    if (role === 'dispatcher' && needs === 'game' && !a.extra_agent) {
-      const hold = this.pairHoldProblem(this.newWorkOn(a.sandbox, a.machine), w);
-      if (hold) throw new Error(hold);
-      // w1995: nor from timed work Queued for a small computer, when other computers can take this.
-      const timedHold = this.timedHoldProblem(this.newWorkOn(a.sandbox, a.machine), w, !!w?.timedLeg || !!timedKind(needsTimed(w, a.prompt)));
-      if (timedHold) throw new Error(timedHold);
-    }
-    // w5860: nor, of any kind, the place an older or higher leg (w1863) waits for there: w5833's leg for biscuit lost
-    // four freed places in an hour to later work of its own priority, seat-only reviews among them.
+    // w10866: these checks only read, so they share one reading of the computers (each read them afresh, up to five times).
     if (role === 'dispatcher') {
-      const on = this.machineOf(a.sandbox, a.machine);
-      const legHold = this.legHoldProblem(on, w, needs === 'game' || this.newWorkOn(a.sandbox, a.machine) ? 'sandbox' : 'seat');
-      if (legHold) throw new Error(legHold);
+      this.withPlacesOnce(() => {
+        if (!lightOn) this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
+        // w1945: a computer's last free sandbox is not taken from an older pair run that waits for it.
+        if (needs === 'game' && !a.extra_agent) {
+          const hold = this.pairHoldProblem(this.newWorkOn(a.sandbox, a.machine), w);
+          if (hold) throw new Error(hold);
+          // w1995: nor from timed work Queued for a small computer, when other computers can take this.
+          const timedHold = this.timedHoldProblem(this.newWorkOn(a.sandbox, a.machine), w, !!w?.timedLeg || !!timedKind(needsTimed(w, a.prompt)));
+          if (timedHold) throw new Error(timedHold);
+        }
+        // w5860: nor, of any kind, the place an older or higher leg (w1863) waits for there: w5833's leg for biscuit lost
+        // four freed places in an hour to later work of its own priority, seat-only reviews among them.
+        const on = this.machineOf(a.sandbox, a.machine);
+        const legHold = this.legHoldProblem(on, w, needs === 'game' || this.newWorkOn(a.sandbox, a.machine) ? 'sandbox' : 'seat');
+        if (legHold) throw new Error(legHold);
+      });
     }
     // w2544: a person named this computer for it: pinned there, so the timing order and later moves keep it there.
     const pinOn = this.machineOf(a.sandbox, a.machine);
@@ -13577,9 +13599,13 @@ ${w.brief}
 ${w.repo ?? ''}
 ` : ''}${a.prompt}`) ? { person: w ? personForWork(this.cfg, w) : requestedBy.userId } : undefined;
     // Work that needs a Live view goes to placement.live first (w1600): said in the note, by request or prompt.
-    const hint = this.placeNote(newOn, needs, workflows, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, w?.id, ffuCargo && !w?.pair);
     // w2054: what placement named for it and each computer's load at that moment, read before it is placed; portal_logs shows it.
-    const placedLog = newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, ffuCargo && !w?.pair) : undefined;
+    // w10866: both only read, from one reading of the computers.
+    const first = needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt));
+    const { hint, placedLog } = this.withPlacesOnce(() => ({
+      hint: this.placeNote(newOn, needs, workflows, first, w?.priority, w?.id, ffuCargo && !w?.pair),
+      placedLog: newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, first, w?.priority, ffuCargo && !w?.pair) : undefined,
+    }));
     // A sandbox a waiting worker released on its own branch is switched to a fresh one first (w640), never for work
     // that needs only an agent seat, nor under a worker there (w1607). branch (w5278): switched to that one instead.
     // w2548: the request is held from here until its worker is linked, and checked again after the wait in the same
