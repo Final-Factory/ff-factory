@@ -39,10 +39,11 @@ export function pausedClonesModeLine(v: unknown): string {
 /** Files in the git folder that say an operation is under way. */
 const UNDER_WAY = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply', 'sequencer', 'index.lock'];
 
-const git = (dir: string, args: string[], timeout = 60_000) =>
+export const cloneGit = (dir: string, args: string[], timeout = 60_000, input?: string) =>
   new Promise<string>((resolve, reject) =>
-    gitExecFile(['--no-optional-locks', '-C', dir, ...args], { encoding: 'utf8', timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out).trimEnd()))),
+    gitExecFile(['--no-optional-locks', '-C', dir, ...args], { encoding: 'utf8', timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024, ...(input === undefined ? {} : { input }) }, (e, out) => (e ? reject(e) : resolve(String(out).trimEnd()))),
   );
+const git = cloneGit;
 /** What went wrong, in git's own words when it said any (the first line of the error is only the command). */
 export const reason = (e: unknown) => {
   const m = String((e as Error)?.message ?? e);
@@ -110,17 +111,37 @@ FF Factory's clean-up took them out on ${at.toISOString()} (w10337), while the c
 whole: every commit, branch, stash and setting is there, and so is every file git did not track. Git shows no change, since the
 files are left out by a sparse checkout.
 
-To get the files back, from the clone's own git folder, run in this folder (${dir.replace(/\\/g, '/')}):
+FF Factory puts the files back by itself when the worker starts again. To do it by hand, from the clone's own git folder, run in
+this folder (${dir.replace(/\\/g, '/')}):
 
     git sparse-checkout disable && rm -f ${CLONE_NOTE}
 
-If git then lists files as deleted, the removal was cut short: \`git checkout -- <file>\` brings each back.
+If git says that \`.git/index.lock\` exists, the removal was cut short: with no git running in here, delete that file and run the
+command again. If git then lists files as deleted, \`git checkout -- .\` brings them back; it also undoes edits made since.
 `;
 }
 
 /** Takes the unchanged tracked files out of a judged clone; the note first, so a removal cut short has its way back beside it. */
-export async function removeFiles(dir: string, at = new Date()): Promise<void> {
+export function removeFiles(dir: string, at = new Date()): Promise<void> {
+  const run = takeOut(dir, at);
+  removing.set(norm(dir), run);
+  return run.finally(() => removing.delete(norm(dir)));
+}
+
+/** Removals under way: a worker that starts meanwhile waits for its clone's, then gets the files back. */
+const removing = new Map<string, Promise<void>>();
+
+/** The clone's own ignore list, which no commit holds: the note is not its worker's work, so no status or `git add` shows it. */
+const excludeFile = (dir: string) => path.join(dir, '.git', 'info', 'exclude');
+const readExclude = (dir: string) => (fs.existsSync(excludeFile(dir)) ? fs.readFileSync(excludeFile(dir), 'utf8') : '');
+
+async function takeOut(dir: string, at: Date): Promise<void> {
   const note = path.join(dir, CLONE_NOTE);
+  const exclude = readExclude(dir);
+  if (!exclude.split('\n').includes(`/${CLONE_NOTE}`)) {
+    fs.mkdirSync(path.dirname(excludeFile(dir)), { recursive: true });
+    fs.writeFileSync(excludeFile(dir), `${exclude}${exclude && !exclude.endsWith('\n') ? '\n' : ''}/${CLONE_NOTE}\n`);
+  }
   fs.writeFileSync(note, cloneNote(dir, at), { flag: 'wx' });
   try {
     await git(dir, ['sparse-checkout', 'set', '--no-cone', `/${CLONE_NOTE}`], 10 * 60_000);
@@ -129,6 +150,47 @@ export async function removeFiles(dir: string, at = new Date()): Promise<void> {
     if (back) fs.rmSync(note, { force: true });
     throw e;
   }
+}
+
+/**
+ * Puts the files removeFiles took out back, from the clone's own git folder. A removal cut short (the daemon ended in it) left
+ * git's lock and files its index still counts as there: `user` says that no git runs in the clone any more, then the lock goes and
+ * the missing files come back too. The clone had no deletion of its own when its files went, and an edited file is never touched.
+ */
+export async function restoreFiles(dir: string, user: (dir: string) => Promise<string | undefined>): Promise<void> {
+  await removing.get(norm(dir))?.catch(() => {});
+  const note = path.join(dir, CLONE_NOTE);
+  if (!fs.existsSync(note)) return;
+  const lock = path.join(dir, '.git', 'index.lock');
+  if (fs.existsSync(lock)) {
+    const busy = await user(dir);
+    if (busy) throw new Error(`git may still run in it (${busy.slice(0, 160)})`);
+    fs.rmSync(lock, { force: true });
+  }
+  await git(dir, ['sparse-checkout', 'disable'], 10 * 60_000);
+  const gone = await git(dir, ['ls-files', '-d', '-z']);
+  if (gone) await git(dir, ['checkout-index', '-z', '--stdin'], 10 * 60_000, gone);
+  const exclude = readExclude(dir);
+  fs.writeFileSync(excludeFile(dir), exclude.split('\n').filter((l) => l !== `/${CLONE_NOTE}`).join('\n'));
+  fs.rmSync(note, { force: true });
+}
+
+/** Every clone in a worker's temp folder gets its files back before the worker starts. Answers how many; never throws. */
+export async function restoreClones(session: string, user: (dir: string) => Promise<string | undefined>, log: (line: string) => void): Promise<number> {
+  let n = 0;
+  if (!fs.existsSync(session)) return n;
+  for (const dir of await clonesIn(session)) {
+    if (!removing.has(norm(dir)) && !fs.existsSync(path.join(dir, CLONE_NOTE))) continue;
+    try {
+      const t = Date.now();
+      await restoreFiles(dir, user);
+      log(`put the checked-out files of ${dir} back for its worker, in ${((Date.now() - t) / 1000).toFixed(1)} s`);
+      n++;
+    } catch (e) {
+      log(`the checked-out files of ${dir} could not be put back (${reason(e)}); ${CLONE_NOTE} in it says how`);
+    }
+  }
+  return n;
 }
 
 /** A clone judged lately: when it was last used then, when it was judged, and what was said of it. */
