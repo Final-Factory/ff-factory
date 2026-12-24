@@ -3026,7 +3026,7 @@ export class Agents {
     if (a.summary !== undefined) {
       if (s.info.kind !== 'orchestrator') throw new Error("summary reads an orchestrator's compaction summary: another agent's Claude Code transcript is on its own machine");
       const file = this.coordinatorTranscriptFile(s.info);
-      const r = file ? readTranscriptTail(file) : undefined;
+      const r = file ? await readTranscriptTail(file) : undefined;
       if (!r) throw new Error('this orchestrator has no Claude Code transcript on the portal host');
       return redactSecrets(`${head}\n${describeSummary(compactionSummaries(r.text), a.summary, a.offset)}`);
     }

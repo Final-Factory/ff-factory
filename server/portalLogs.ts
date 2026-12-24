@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describeCleanup } from './cleanup.ts';
 import { describeMedia } from './mediaRetention.ts';
-import { contextCycles, contextReport, portalCycles } from './contextGrowth.ts';
+import { contextCyclesSliced, contextReport, portalCyclesSliced } from './contextGrowth.ts';
 import { run } from './proc.ts';
 import { redactLogText, stillLooksSecret } from './logRedact.ts';
 import type { CleanupSummary, TranscriptEvent } from '../shared/types.ts';
@@ -351,39 +351,44 @@ function readDoc(d: PortalLogsDeps, p: Parsed & { def: Extract<SourceDef, { kind
 }
 
 /** The tail of a coordinator's transcript, read-only, never through a link, never a file the server did not name. */
-export function readTranscriptTail(file: string): { text: string; truncated: boolean; size: number } | undefined {
+export async function readTranscriptTail(file: string): Promise<{ text: string; truncated: boolean; size: number } | undefined> {
   if (!file.endsWith('.jsonl')) return undefined;
   try {
-    if (!fs.lstatSync(file).isFile()) return undefined;
+    if (!(await fs.promises.lstat(file)).isFile()) return undefined;
   } catch {
     return undefined;
   }
-  const fd = fs.openSync(file, 'r');
+  const fh = await fs.promises.open(file, 'r');
   try {
-    const size = fs.fstatSync(fd).size;
+    const size = (await fh.stat()).size;
     const start = Math.max(0, size - CONTEXT_READ_MAX);
     const buf = Buffer.alloc(size - start);
-    fs.readSync(fd, buf, 0, buf.length, start);
-    return { text: buf.toString('utf8'), truncated: start > 0, size };
+    let got = 0;
+    while (got < buf.length) {
+      const { bytesRead } = await fh.read(buf, got, buf.length - got, start + got);
+      if (!bytesRead) break;
+      got += bytesRead;
+    }
+    return { text: buf.toString('utf8', 0, got), truncated: start > 0, size };
   } finally {
-    fs.closeSync(fd);
+    await fh.close();
   }
 }
 
 /** coordinator_context (w1866): each coordinator's cycles as counts (server/contextGrowth.ts), in order. */
-function readContext(d: PortalLogsDeps, p: Parsed): Raw {
+async function readContext(d: PortalLogsDeps, p: Parsed): Promise<Raw> {
   const lines: string[] = [];
   const notes: string[] = [];
   const mb = (b: number) => `${(b / 1024 ** 2).toFixed(1)} MB`;
   for (const c of d.coordinators?.() ?? []) {
-    const r = c.file ? readTranscriptTail(c.file) : undefined;
+    const r = c.file ? await readTranscriptTail(c.file) : undefined;
     // w9068: an agy-backed coordinator writes no Claude Code transcript; the portal's own one is read instead
     const events = r ? undefined : c.portal?.();
     if (!r && !events?.length) {
       notes.push(`${c.label}: no transcript on this host`);
       continue;
     }
-    const all = r ? contextCycles(r.text, r.truncated) : portalCycles(events!);
+    const all = await (r ? contextCyclesSliced(r.text, r.truncated) : portalCyclesSliced(events!));
     const cycles = all.filter(
       (y) => (p.sinceMs === undefined || Date.parse(y.endedAt ?? y.startedAt ?? '') >= p.sinceMs) && (p.untilMs === undefined || Date.parse(y.startedAt ?? '') <= p.untilMs),
     );
@@ -620,7 +625,7 @@ ${await journalHealth(d)}`;
       : p.def.kind === 'cleanup'
         ? readCleanup(d, p)
         : p.def.kind === 'context'
-          ? readContext(d, p)
+          ? await readContext(d, p)
           : p.def.kind === 'bench_hours'
             ? readBenchHours(d, p)
             : p.def.kind === 'process_throttle'

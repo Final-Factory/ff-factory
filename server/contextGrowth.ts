@@ -110,6 +110,32 @@ const base = (p: string) => p.replace(/\\/g, '/').split('/').filter(Boolean).pop
 
 /** Every cycle of a transcript's text (a tail may start mid-line: the first line is dropped when `partialStart`). */
 export function contextCycles(text: string, partialStart = false): Cycle[] {
+  const run = cycleSteps(text, partialStart);
+  for (;;) {
+    const s = run.next();
+    if (s.done) return s.value;
+  }
+}
+
+/**
+ * contextCycles, letting the event loop run every sliceMs (w10825): a 32 MB transcript read in one go held the portal 2.7 s
+ * (stall profile 2026-12-24T05:52:27Z).
+ */
+export async function contextCyclesSliced(text: string, partialStart = false, sliceMs = 10): Promise<Cycle[]> {
+  const run = cycleSteps(text, partialStart);
+  let start = performance.now();
+  for (;;) {
+    const s = run.next();
+    if (s.done) return s.value;
+    if (performance.now() - start >= sliceMs) {
+      await new Promise<void>((r) => setImmediate(r));
+      start = performance.now();
+    }
+  }
+}
+
+/** The reading itself, a step per line. */
+function* cycleSteps(text: string, partialStart: boolean): Generator<undefined, Cycle[]> {
   const lines = text.split('\n');
   if (partialStart) lines.shift();
   const cycles: Cycle[] = [];
@@ -194,6 +220,7 @@ export function contextCycles(text: string, partialStart = false): Cycle[] {
   };
 
   for (const line of lines) {
+    yield;
     if (!line) continue;
     let d: D;
     try {
@@ -395,6 +422,12 @@ function portalCompaction(text: string): { trigger: string; pre?: number; post?:
  * tool inputs) is estimated by characters, as the portal keeps no output tokens per call.
  */
 export function portalCycles(events: readonly TranscriptEvent[]): Cycle[] {
+  return contextCycles(portalLines(events));
+}
+/** portalCycles, letting the event loop run (w10825). */
+export const portalCyclesSliced = (events: readonly TranscriptEvent[]) => contextCyclesSliced(portalLines(events));
+
+function portalLines(events: readonly TranscriptEvent[]): string {
   const lines: string[] = [];
   const put = (d: D) => lines.push(JSON.stringify(d));
   let lastCall: string | undefined;
@@ -439,5 +472,5 @@ export function portalCycles(events: readonly TranscriptEvent[]): Cycle[] {
       }
     }
   }
-  return contextCycles(lines.join('\n'));
+  return lines.join('\n');
 }
