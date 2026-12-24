@@ -192,6 +192,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   ssh: 'install',
   // The install decides it (root.json's ssh, adoptLayout): the file's noSsh is reported only (PORTAL_KEY_HOMES).
   noSsh: 'install',
+  sshPending: 'state',
   status: 'state',
   statusDetail: 'state',
   online: 'state',
