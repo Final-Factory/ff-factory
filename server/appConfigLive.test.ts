@@ -62,6 +62,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   ciDeathSpiralAlert: 'off',
   ciGroupedRecheck: 'on',
   ciEarlyConflictFront: 5,
+  ciFreshRecheckMax: 1,
   lightFolderCap: { machines: { lothdesktop: 20 } },
   privacyGuards: false,
   'claudeAccounts.dispatcher': 'pool:ben',

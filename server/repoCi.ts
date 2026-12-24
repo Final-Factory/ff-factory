@@ -153,7 +153,7 @@ async function ghJson<T>(gh: Runner, args: string[]): Promise<T> {
 }
 
 /** Runs of `workflow` in the repo, newest first (one page: `per_page` at most 100). */
-export async function listRuns(gh: Runner, c: RepoCi, workflow: string, q: { event?: string; status?: string; branch?: string; created?: string; per_page?: number } = {}): Promise<ActionsRun[]> {
+export async function listRuns(gh: Runner, c: RepoCi, workflow: string, q: { event?: string; status?: string; branch?: string; head_sha?: string; created?: string; per_page?: number } = {}): Promise<ActionsRun[]> {
   const p = new URLSearchParams();
   for (const [k, v] of Object.entries({ per_page: 100, ...q })) if (v !== undefined) p.set(k, String(v));
   const body = await ghJson<{ workflow_runs?: ActionsRun[] }>(gh, ['-X', 'GET', `repos/${c.repo}/actions/workflows/${workflow}/runs?${p}`]);

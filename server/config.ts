@@ -442,6 +442,11 @@ export interface Config {
    */
   ciEarlyConflictFront?: 'off' | 'on' | number;
   /**
+   * w10758 (server/freshBeforeMerge.ts, server/blockerWatch.ts): cap on automatic pre-merge freshness rechecks per
+   * (request, PR) (integer 0..5; unset = 2; 0 disables automatic freshness rechecks at once). Read live.
+   */
+  ciFreshRecheckMax?: number;
+  /**
    * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
    * everywhere, each computer's limit its agent cap for light work (totalAgentCapOf). `machines` gives a computer its own
    * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.

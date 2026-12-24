@@ -760,6 +760,24 @@ test('app config (w10758): ciEarlyConflictFront is "off", "on" or integer 1..50,
   assert.equal(cfg.ciEarlyConflictFront, undefined);
 });
 
+test('app config (w10758): ciFreshRecheckMax is integer 0..5, owner-only, live; null puts back default (2)', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciFreshRecheckMax'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciFreshRecheckMax'));
+  assert.throws(() => normalizeSetting('ciFreshRecheckMax', '1'), /0\.\.5/);
+  assert.throws(() => normalizeSetting('ciFreshRecheckMax', -1), /0\.\.5/);
+  assert.throws(() => normalizeSetting('ciFreshRecheckMax', 6), /0\.\.5/);
+  assert.throws(() => normalizeSetting('ciFreshRecheckMax', 1.5), /0\.\.5/);
+  setAppConfig(file, cfg, 'ciFreshRecheckMax', 1);
+  assert.equal(cfg.ciFreshRecheckMax, 1);
+  setAppConfig(file, cfg, 'ciFreshRecheckMax', 0);
+  assert.equal(cfg.ciFreshRecheckMax, 0);
+  setAppConfig(file, cfg, 'ciFreshRecheckMax', 2);
+  assert.equal(cfg.ciFreshRecheckMax, 2);
+  setAppConfig(file, cfg, 'ciFreshRecheckMax', null);
+  assert.equal(cfg.ciFreshRecheckMax, undefined);
+});
+
 test('app config (w7100): checkoutPin is settable by an admin (not owner-only, so the way back needs no owner), validated; null puts back the built-in default', (t) => {
   const { file, cfg } = setup(t);
   assert.ok(SETTABLE_KEYS.includes('checkoutPin'));
