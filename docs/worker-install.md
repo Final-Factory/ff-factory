@@ -624,6 +624,8 @@ and not put back while it was healthy, on the new code. Since w11146:
 - **A slow first run is no failure.** `claude --version` gets 30 s, then one more try of 60 s (`CLAUDE_VERSION_TRIES_MS`; it
   was one try of 15 s). Only a time-out is tried again: a program that is missing, corrupt or exits non-zero fails at once. The
   error says which it was: "timed out after 30 s, then after 60 s" with what the program said, or its own error and exit code.
+  The session after it is the same: 70 s, then one more try of 140 s (`CLAUDE_SESSION_TRIES`), only after a time-out. Its error
+  says whether the session had started. On 2026-12-24 one try of 70 s put BEAST back while its disks were 100% busy.
 - **A rollback names one commit only**, over the link and over ssh. The portal keeps, per machine, the last verified commit on
   which that machine passed its Claude check (`verified` in the rollout's own state file, `verifiedOf`), written when the next
   rollout starts and never from what a daemon says it ran. A machine that failed, was offline or skipped, was found already on

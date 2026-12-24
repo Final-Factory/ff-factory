@@ -35,7 +35,7 @@ import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, RELOCA
 import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, UpdateScanTimedOut, unwaitedAnswer, updateRefused } from './machineLink.ts';
 import type { OutsideWatchConfig } from '../machine/outsideWatch.ts';
 import type { PortalPinStatus } from '../machine/portalPin.ts';
-import { CLAUDE_VERSION_BUDGET_MS, type ClaudeSmokeResult } from './claudeSmoke.ts';
+import { claudeSmokeBudgetMs, type ClaudeSmokeResult } from './claudeSmoke.ts';
 import { branchProblem, normalizePurpose, slugify } from './sandboxes.ts';
 import { gameSandboxes, lightFolders } from '../shared/sandboxKind.ts';
 import { lightLeftOf } from './folderSaves.ts';
@@ -5343,9 +5343,9 @@ export class MachineManager {
    */
   smokeClaude(machineId: string, o: { model?: string; token?: string; timeoutMs?: number } = {}): Promise<ClaudeSmokeResult> {
     if (!this.canClaudeSmoke(machineId)) return Promise.reject(new Error(`${machineId}'s daemon does not support claude_smoke (offline or predates w10137)`));
-    // w11146: `timeoutMs` is the session's share; the daemon asks the CLI its version before it, and that has its own limits.
+    // w11146: `timeoutMs` is the session's first try; the daemon asks the CLI its version before it, and tries again on a time-out.
     const sessionMs = Math.max(10_000, (o.timeoutMs ?? 75_000) - 5_000);
-    const timeoutMs = sessionMs + CLAUDE_VERSION_BUDGET_MS + 5_000;
+    const timeoutMs = claudeSmokeBudgetMs(sessionMs) + 5_000;
     return new Promise<ClaudeSmokeResult>((resolve, reject) => {
       const id = randomUUID();
       const timer = setTimeout(() => {

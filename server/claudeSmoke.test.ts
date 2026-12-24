@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { Query, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import {
   CLAUDE_SMOKE_MODEL_DEFAULT,
+  claudeSmokeBudgetMs,
   installedSdkVersion,
   isLinuxMusl,
   parseClaudeVersion,
@@ -307,4 +308,50 @@ test('w11146: a real program that is slow the first time passes; one that is mis
   const gone = await runClaudeSmoke({ claudeExecutable: path.join(dir, 'no-such-claude'), queryFn: okQuery });
   assert.equal(gone.ok, false);
   assert.match(gone.error ?? '', /claude --version failed \(.*ENOENT/);
+});
+
+test('w11146: a session that does not answer in time is tried once more with more time; an answer or its own end is the verdict', async () => {
+  const init = { type: 'system', subtype: 'init', model: 'claude-sonnet-5-6' } as unknown as SDKMessage;
+  const done = { type: 'result', subtype: 'success', is_error: false, result: 'OK' } as unknown as SDKMessage;
+  // One session: its messages, then either its end or silence until it is stopped (which throws, or just ends the stream).
+  const go = async (sessions: { msgs: SDKMessage[]; hang?: 'throws' | 'ends'; error?: string }[]) => {
+    let n = 0;
+    const queryFn: SmokeQueryFn = ({ options }) => {
+      const s = sessions[Math.min(n++, sessions.length - 1)];
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield* s.msgs;
+          if (s.error) throw new Error(s.error);
+          if (!s.hang) return;
+          const sig = options!.abortController!.signal;
+          const hold = setTimeout(() => {}, 60_000);
+          await new Promise<void>((r) => (sig.aborted ? r() : sig.addEventListener('abort', () => r(), { once: true })));
+          clearTimeout(hold);
+          if (s.hang === 'throws') throw new Error('aborted');
+        },
+      } as unknown as Query;
+    };
+    const res = await runClaudeSmoke({ claudeExecutable: '/x/claude', runVersion: async () => ({ code: 0, stdout: '2.1.358 (Claude Code)', stderr: '' }), queryFn, timeoutMs: 30 });
+    return { res, n };
+  };
+  // BEAST 2026-12-24 22:03Z: started, named its model, no answer in time.
+  for (const hang of ['throws', 'ends'] as const) {
+    const slow = await go([{ msgs: [init], hang }, { msgs: [init, done] }]);
+    assert.equal(slow.res.ok, true, slow.res.error);
+    assert.equal(slow.res.modelId, 'claude-sonnet-5-6');
+    assert.equal(slow.n, 2);
+    const dead = await go([{ msgs: [init], hang }]);
+    assert.equal(dead.res.ok, false, 'a session that never answers fails');
+    assert.match(dead.res.error ?? '', /^smoke session timed out after 0 s, then after 0 s \(it had started, no answer came\)$/);
+    assert.equal(dead.n, 2, 'bounded');
+  }
+  assert.match((await go([{ msgs: [], hang: 'throws' }])).res.error ?? '', /it never started/);
+  const refused = await go([{ msgs: [init, { type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key' } as unknown as SDKMessage] }]);
+  assert.deepEqual([refused.res.ok, refused.res.error, refused.n], [false, 'Invalid API key', 1]);
+  const crashed = await go([{ msgs: [], error: 'process exited with code 1' }]);
+  assert.deepEqual([crashed.res.ok, crashed.res.error, crashed.n], [false, 'process exited with code 1', 1]);
+});
+
+test('w11146: who waits for a smoke check allows for every try of the version and of the session', () => {
+  assert.equal(claudeSmokeBudgetMs(70_000), 30_000 + 60_000 + 70_000 + 140_000);
 });
