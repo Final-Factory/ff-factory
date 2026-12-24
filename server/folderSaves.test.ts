@@ -150,7 +150,8 @@ test('w10896: no worker is sent where nobody, several people or a folder request
   assert.match(none([item('w5'), item('w6', { sessionIds: [], movedOff: { s1: iso(NOW - 30 * HOUR) }, requestedBy: BEN })]), /several people/, 'one it was moved off');
   assert.match(none([item('w5')], [session('s1'), session('s2')]), /a person who is not known \(w5, worker s2\)/);
   assert.match(none([item('w5')], [session('s1'), session('s2', { requestedBy: BEN })]), /several people \(w5, worker s2\)/);
-  assert.match(none([item('w5')], [session('s1'), session('s2', { requestedBy: LOTH, ranFor: BEN.userId })]), /several people/, 'whose tokens it ran on, not who started it');
+  assert.match(none([item('w5')], [session('s1'), session('s2', { requestedBy: LOTH, ranFor: BEN.userId })]), /several people/, 'its own record names two');
+  assert.match(none([], [session('s1', { requestedBy: LOTH, ranFor: LOTH.userId, ranGithubFor: BEN.userId })]), /several people/);
   assert.match(none([item('w5', { folderSave: { machine: 'pc', folder: 'agent4', mark: MARK2, session: 'x' } })]), /itself sent to save a folder/);
   assert.match(none([item('w5')], [session('s1', { lastActivityAt: iso(NOW - 60 * HOUR) })]), /no worker is known/, 'an earlier folder of the same id');
   assert.match(none([item('w5')], undefined, { mode: 'warn' }), /would be filed$/);
@@ -274,7 +275,7 @@ function sweep(sessions: SessionInfo[], work: WorkItem[], drop: (cleared?: strin
   let now = NOW;
   const p = new PlaceAgain({
     sessions: () => sessions, machine: () => machine, machines: () => [machine], isLive: () => false, online: () => true, unityHolders: () => [],
-    workOver: (s: SessionInfo) => (work.some((w) => w.sessionIds.includes(s.id) && w.status !== 'done') ? undefined : 'its request is closed'),
+    workOver: (s: SessionInfo) => (work.some((w) => w.sessionIds.includes(s.id) && w.status !== 'done') || !work.some((w) => w.sessionIds.includes(s.id)) ? undefined : 'its request is closed'),
     keepLive: () => undefined, queued: () => true, stopLive: () => undefined, stopEditor: async () => undefined, switchBranch: async () => ({ notes: [] }),
     save: () => undefined, saveMachine: () => undefined, note: () => undefined, report: (x: string) => void reports.push(x), drain: () => undefined, now: () => now,
     agentOnly: () => true, seats: () => 2, light: () => true, held: () => o.hold?.(), makeLight: async () => folder(),
@@ -353,9 +354,10 @@ test('w10896: on a held computer the sweep asks for no delete until the hold is 
   await k.tick();
   await k.tick(LIGHT_RETRY_MS + 1);
   assert.deepEqual([k.drops.length, k.filed.length, k.reports.length], [0, 0, 0]);
+  k.work.length = 0;
   hold = undefined;
   await k.tick(1000);
-  assert.equal(k.drops.length, 1);
+  assert.equal(k.drops.length, 1, 'also when its closed request left the ledger during the hold');
 });
 
 test('w10896: a request that cannot be filed leaves the folder, reported, and is not tried each minute', async () => {
@@ -405,6 +407,10 @@ test('w10896: with its request gone from the ledger, one is filed for the person
   store.putSession(session('s1', { requestedBy: BEN }));
   assert.match((agents as unknown as { folderSaves: FolderSaves }).folderSaves.kept('pc', folder(), refusal()).why, /was filed to see to it$/);
   const w = [...store.work.values()].find((x) => x.folderSave)!;
+  store.putMachine({ ...store.machines.get('pc')!, drain: { at: iso(NOW), by: LOTH, why: 'moving house' } as unknown as Machine['drain'] });
+  store.putWork({ ...w, status: 'cancelled', folderSave: undefined });
+  const drained = (agents as unknown as { folderSaves: FolderSaves }).folderSaves.kept('pc', folder(), refusal());
+  assert.match(drained.why, /no worker is sent while pc is held \(pc is drained/);
   assert.deepEqual([w.requestedBy, w.relatedIds, w.source?.untrusted, w.approval?.state], [BEN, [], true, 'approved']);
 });
 
