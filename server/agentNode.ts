@@ -266,7 +266,8 @@ export function labelProblem(out: string, dir: string, handed: ReadonlySet<strin
     if (!/^(\([A-Z,]+\))+$/.test(flags)) return `icacls line not read: ${ace.slice(0, 120)}`;
     const label = /\((NW|NR|NX)\)/.test(flags) || /Mandatory Label\\/i.test(ace);
     if (label && !/^Mandatory Label\\(Medium|Medium Plus|High|System) Mandatory Level:/i.test(ace)) return `${entry} is labelled ${ace}`;
-    if (!label) keys.add(aceKey(ace));
+    // One that is only for what is made inside gives nothing on the folder itself.
+    if (!label && !readAce(ace).marks.has('IO')) keys.add(aceKey(ace));
     if (flags.includes('(I)') || (label && root)) continue;
     if (!label && handed.size && (handed.has(aceKey(ace)) || readOnlyAce(ace))) {
       unmarked ||= ace;

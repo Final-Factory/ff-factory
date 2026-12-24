@@ -4,6 +4,6 @@
   every update. A file or folder that has every entry the folder above hands down is no longer blamed for
   them, or for one more that only allows reading; a Low label, a missing entry, an added deny or extra write access still counts. A Rust, uv, gh, agy, shellcheck or gitleaks slow to say its version is asked again with 180 s after the first
   30 s, and the `WARNING` names the time limit or the exit code instead of "says nothing". Rust's swap waits out a held stage
-  before it touches the installed copy, puts that copy back on failure (also one an earlier update left aside), and is not made while a program of that toolchain
-  runs. `worker.ts` `exec` now says when it ended a program at its time limit; it answered a bare -1.
+  before it touches the installed copy, puts that copy back on failure (a stamp that cannot be written included, and one an earlier update left aside), and is not
+  made while a program of the installed copy runs, whatever its version. `worker.ts` `exec` now says when it ended a program at its time limit; it answered a bare -1.
   Tests: `agentRust.test.ts`, `agentUvGh.test.ts`, `agentNode.test.ts`.

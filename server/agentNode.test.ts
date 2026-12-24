@@ -526,7 +526,9 @@ test('w11165: entries the folder above hands down without the "(I)" mark are not
     cut.splice(cut.findLastIndex((l) => l.trim() === gone), 1);
     assert.match(labelProblem(cut.join('\r\n'), dir, handed)!, /rustup\.exe holds .* not all that the folder above hands down/, gone);
   }
-
+  // The folder's own entry gone, with only the one for what is made inside it left: the agents cannot open the folder.
+  const shut = beastRust().split('\r\n').filter((l, i) => i > 9 || l.trim() !== 'BUILTIN\\Users:(RX)');
+  assert.match(labelProblem(shut.join('\r\n'), dir, handed)!, /tools\\rust holds .* not all that the folder above hands down/);
   assert.match(labelProblem(beastRust('Mandatory Label\\Low Mandatory Level:(I)(NW)'), dir, handed)!, /is labelled/);
 });
 
