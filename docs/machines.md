@@ -2463,7 +2463,10 @@ takes such work".
     from the first author date to the last commit date), and only workers that could have been in the folder then count, so one that left before does not make it "several people".
     A file, a stash or a commit older than its clone does not say who made it: then every worker of the folder counts.
     The request says how many workers it left out and counts as untrusted, since one may have committed what an earlier one left.
-  - *Held computers.* On one that is held, paused, drained or offline the sweep neither deletes nor retires a light folder.
+  - *Held computers.* A hold, a pause or a drain stops work from being placed on a computer, not its daemon's updates and clean-up (lothsahn,
+    2026-12-24, w10897: "You can do daemon updates and cleanup on m5. You should just not schedule work"), so the sweep deletes and retires light
+    folders there as elsewhere. Unsaved work stays, and the worker that would see to it is sent once the hold is lifted. An offline one is not swept,
+    and on a paused one the daemon's own hourly pass still deletes only when the disk is low.
   - *A person decides* where no worker is known, the workers in it worked for several people or one not known, the folder is one a folder request's own worker
     left, or its request closed without clearing it. The folder stays and the dispatcher hears it
     once, also over restarts (`foldersAsked`), with the first three unsaved files or commits.
