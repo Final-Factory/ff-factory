@@ -82,7 +82,7 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
-import { limitOfWelcome, queueWaitingSessions } from '../shared/agentBudget.ts';
+import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, sweepClosedClones } from './closedCloneRescue.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
@@ -5298,8 +5298,6 @@ export class Daemon {
       lightFolders: true,
       // w9596: it renames a game sandbox in place (same-volume move + sidecar folders).
       renameSandbox: true,
-      // w9530: it enforces the higher total agent cap for light folders and excludes active local queue waiters from its mid-turn count.
-      lightCap: true,
       // w10659: its light folder delete takes `retire` (refuses what a new clone would lack, answers what the folder held).
       lightRetire: true,
       // w8913 S3 / w8946: it runs child daemons (light and full-profile) for projects the hub assigns this machine to.
@@ -5471,8 +5469,6 @@ export class Daemon {
       // Its ffu build slots (w5912): the machine view and list_sandboxes show who holds each, and which holds are stale.
       this.refreshFfuReport();
       const ffuSlots = this.ffuReport;
-      // w9530: keep the latest local queue state so countedIn() and census() exclude active queue waiters.
-      this.lastQueueStats = { ffuSlots, unity, bench };
       // w8417: its live agents a night runs under (machine/longRunHold.ts): the portal moves none of them between turns.
       this.send({ type: 'stats', stats, ciMemory: this.ciMemoryNow(), ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), longRuns: this.longRunHolds(), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
     } catch (e) {
@@ -8988,19 +8984,15 @@ export class Daemon {
     return [...this.entries.values()].filter((e) => e.s.live && e.spec?.sandbox === sandbox).length;
   }
 
-  /** Latest local queue state (w9530) used by countedIn() to exclude active queue waiters from the mid-turn cap. */
-  private lastQueueStats?: { ffuSlots?: FfuSlotsReport; unity?: ReturnType<UnitySlots['report']>; bench?: ReturnType<typeof readBenchState> };
-
   /** This machine's one agent limit (w10894), or the total an older portal means by the base it sends. */
   private effectiveTotalCap(): number {
     return limitOfWelcome({ agentLimit: this.agentLimit, maxSessions: this.maxSessions }, !!this.currentPool());
   }
 
-  /** The agents runningIn counts, by id, place and state (w5972, w9530): a refusal names them, and the stats carry them (the census). */
+  /** The agents runningIn counts, by id, place and state (w5972), those waiting in a local queue included (w10894): a refusal names them, and the stats carry them (the census). */
   private countedIn(sandbox: string | undefined | '*'): CensusAgent[] {
-    const waiting = queueWaitingSessions({ ...this.lastQueueStats, ...(this.ffuReport ? { ffuSlots: this.ffuReport } : {}) }, Date.now());
     return [...this.entries]
-      .filter(([id, e]) => isMidTurn(e.s.info) && !waiting.has(id) && (sandbox === '*' ? !!e.spec?.sandbox : e.spec?.sandbox === sandbox))
+      .filter(([id, e]) => isMidTurn(e.s.info) && (sandbox === '*' ? !!e.spec?.sandbox : e.spec?.sandbox === sandbox))
       .map(([id, e]) => ({ id, ...(e.spec?.sandbox ? { sandbox: e.spec.sandbox } : {}), status: e.s.info.status, live: e.s.live }));
   }
 
@@ -9064,6 +9056,12 @@ export class Daemon {
     if (why || !this.children?.active()) return why;
     // w8913 S3 (review F13): while this machine runs children, its own starts count theirs against the machine's total too.
     return this.children.admission.parentRefusal(this.census().midTurn.length, this.effectiveTotalCap(), Date.now());
+  }
+
+  /** Why no further agent may be mid-turn here: the machine's agent limit alone (w10894), its children's agents included. */
+  private limitRefusal(): string | undefined {
+    const counted = this.census().midTurn;
+    return agentLimitRefusal(counted, this.effectiveTotalCap()) ?? (this.children?.active() ? this.children.admission.parentRefusal(counted.length, this.effectiveTotalCap(), Date.now()) : undefined);
   }
 
   private localStartRefusal(spec: LaunchSpec, sessionId: string): string | undefined {
@@ -9440,7 +9438,10 @@ export class Daemon {
         let leaseNote: string | undefined;
         // Review w9084 L2: the slot that lease took, given back if this start is refused (before or after the take ends).
         let lease: ReturnType<typeof startLease> | undefined;
-        const refusal = () => (this.entries.get(id)?.s.live ? undefined : (this.startRefusal(msg.spec, id) ?? parentWhy));
+        // w10894: a live agent with no turn running takes a slot with this message, so it needs a free one too. Only when the portal
+        // saw it so as well (msg.info): it keeps the message of such a send, and queues it again on this refusal.
+        const wakes = () => !isMidTurn(this.entries.get(id)!.s.info) && !isMidTurn(msg.info);
+        const refusal = () => (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal() : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy));
         const deliver = (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
           try {
             const why = refusal();

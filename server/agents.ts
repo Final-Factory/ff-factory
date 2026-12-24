@@ -9993,8 +9993,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const offersLight = this.machines.offersLight(m.id);
       const mine = placed.get(m.id) ?? [];
       const waiting = this.machines.queueWaiting(m.id);
-      const activeMine = mine.filter((s) => isMidTurn(s.info) && !waiting.has(s.info.id));
-      const waitingCount = mine.filter((s) => isMidTurn(s.info) && waiting.has(s.info.id)).length;
+      const activeMine = mine.filter((s) => isMidTurn(s.info));
+      const waitingCount = activeMine.filter((s) => waiting.has(s.info.id)).length;
       const others = this.machines.othersCounted(m.id);
       // w5985, config placementAgentCount "on": counted as its agent cap counts (turns sent, not yet reported, and standing
       // agents too), and the larger of that and its daemon's fresh census, which refuses a start past it.
@@ -10029,7 +10029,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ...(m.fence?.agentIntegrityWhy ? { agentIntegrityWhy: m.fence.agentIntegrityWhy } : {}),
         live: mine.filter((s) => s.live).length,
         // w8913 S4: the other projects' agents there count against its cap too (their parent daemon refuses a start past it).
-        // w9530: active local queue waiters (ffu-slot, bench, Unity slot) are excluded when its daemon supports lightCap.
+        // w10894: those waiting in a local queue (ffu-slot, bench, Unity slot) count too; queueWaiting says how many.
         midTurn: (counted?.midTurn ?? activeMine.length) + others,
         maxAgents: agentCap(m),
         ...(waitingCount > 0 ? { queueWaiting: waitingCount } : {}),
