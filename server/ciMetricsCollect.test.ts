@@ -16,7 +16,7 @@ import {
   type RawGhJob,
   type RawGhRun,
 } from './ciMetricsCollect.ts';
-import { FFU_REPO, GAME_REPO, TestHistory, type CiPrRecord } from './testHistory.ts';
+import { FFU_REPO, GAME_REPO, TestHistory, type CiPrRecord, type CiRunRecord } from './testHistory.ts';
 
 function tmpHistory(now = () => Date.parse('2026-12-22T20:00:00Z')) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-ci-metrics-'));
@@ -549,6 +549,78 @@ test('a run the finished backfill lost is found again by the sweep of older slic
       await collector.look();
     }
     assert.deepEqual(history.all('SELECT run_id FROM ci_runs ORDER BY 1').map((r) => r.run_id), [1, 2, 3, 4]);
+  } finally {
+    cleanup();
+  }
+});
+
+test('rechecks stored without a mark or an earlier green become pr-gates once, and keep their old reason (w10868)', async () => {
+  const nowMs = Date.parse('2026-12-24T06:00:00Z');
+  const { history, cleanup } = tmpHistory(() => nowMs);
+  try {
+    const GREEN = '0000111100001111';
+    const at = (runId: number) => `2026-12-0${runId < 200 ? 4 : 5}T01:00:00.${runId}Z`;
+    const run = (runId: number, o: Partial<CiRunRecord> & { hit?: 0 | 1; noSteps?: boolean } = {}): CiRunRecord => {
+      const { hit, noSteps, ...rest } = o;
+      return {
+        repo: FFU_REPO, runId, attempt: 1, workflow: 'ci.yml', name: 'ci', event: 'pull_request', reason: 'recheck', branch: 'b', sha: `s${runId}`,
+        pr: 1, request: null, status: 'completed', conclusion: 'success', createdAt: at(runId), startedAt: at(runId), completedAt: at(runId),
+        queueS: 0, runS: 60, runnerS: 60, greenKey: null, url: null,
+        jobs: [
+          {
+            jobId: runId, name: 'gate', status: 'completed', conclusion: 'success', runner: 'r', computer: null, createdAt: at(runId), startedAt: at(runId),
+            completedAt: at(runId), queueS: 0, runS: 60, cacheHit: hit ?? null,
+            steps: noSteps ? [] : [{ stepNum: 1, name: 'Set up job', category: 'setup', conclusion: 'success', startedAt: null, completedAt: null, runS: 1 }],
+          },
+        ],
+        ...rest,
+      };
+    };
+    const wrong = [run(101), run(102, { greenKey: 'a'.repeat(40) }), run(103, { runnerS: 0, conclusion: 'cancelled', jobs: [] }), run(201)];
+    // Enough of them for more than one batch.
+    for (let i = 0; i < 120; i++) wrong.push(run(300 + i));
+    const right = [
+      run(110, { reason: 'pr-gate', greenKey: GREEN }),
+      run(111, { greenKey: GREEN }),
+      run(112, { pr: 2, hit: 1 }),
+      run(113, { pr: 3, hit: 0 }),
+      run(114, { noSteps: true }),
+      run(115, { event: 'workflow_dispatch', pr: null }),
+      run(116, { repo: GAME_REPO }),
+    ];
+    // The same key is no evidence on another pull request, after a failure, or from a later run.
+    wrong.push(run(120, { pr: 4, greenKey: GREEN }), run(121, { pr: 5, greenKey: GREEN, conclusion: 'failure' }), run(122, { pr: 5, greenKey: GREEN }));
+    history.addCiRuns([...wrong, ...right]);
+    const reasons = () => new Map(history.all('SELECT run_id, reason FROM ci_runs').map((r) => [Number(r.run_id), r.reason]));
+    const before = reasons();
+    const logs: string[] = [];
+    const look = () =>
+      new CiMetricsCollector({
+        cfg: { dataDir: '', testHistory: { enabled: true, repo: GAME_REPO, ffuRepo: FFU_REPO } },
+        history,
+        gh: fakeGitHub(() => []),
+        now: () => nowMs,
+        backfillDays: 1,
+        log: (l) => logs.push(l),
+      }).look();
+    await look();
+    const after = reasons();
+    for (const r of wrong) assert.equal(after.get(r.runId), 'pr-gate', `run ${r.runId}`);
+    for (const r of right) assert.equal(after.get(r.runId), before.get(r.runId), `run ${r.runId}`);
+    const kept = () => history.all('SELECT run_id, old_reason, new_reason FROM ci_reason_changes ORDER BY run_id');
+    assert.deepEqual(kept().map((r) => Number(r.run_id)), wrong.map((r) => r.runId).sort((a, b) => a - b));
+    assert.ok(kept().every((r) => r.old_reason === 'recheck' && r.new_reason === 'pr-gate'));
+    assert.ok(logs.some((l) => l.includes('relabelled 127 recheck runs') && l.includes('2026-12-04 6, 2026-12-05 121')), logs.join('\n'));
+    assert.ok(logs.some((l) => l.includes('1 recheck runs') && l.includes('114#1')), logs.join('\n'));
+
+    // A second pass changes nothing, by the mark and by the rows themselves.
+    const n = logs.length;
+    await look();
+    assert.equal(logs.length, n);
+    const again = history.relabelRechecks(FFU_REPO, { runId: 0, attempt: 0 }, 1000);
+    assert.deepEqual(again, { changed: {}, undecided: [{ runId: 114, attempt: 1, why: 'it ran, but none of its steps are stored' }], next: null });
+    assert.deepEqual(reasons(), after);
+    assert.equal(kept().length, wrong.length);
   } finally {
     cleanup();
   }
