@@ -5,7 +5,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CLOSED_CLONE_LOW_MS, CLOSED_CLONE_MS, closedCloneMode, notSaved, sweepClosedClones, type ClosedClonesDeps } from '../machine/closedCloneRescue.ts';
+import { CLOSED_CLONE_LOW_MS, CLOSED_CLONE_MS, SAVED_MARK, closedCloneMode, dependents, notSaved, sweepClosedClones, type ClosedClonesDeps } from '../machine/closedCloneRescue.ts';
 import { rescueCheckout } from '../machine/moveRescue.ts';
 
 const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
@@ -48,12 +48,13 @@ function world(t: { after: (fn: () => void) => void }) {
     low: false,
     still: () => s.closed,
     user: async () => s.user,
+    guard: () => undefined,
     size: async () => 4e9,
     isPrivate: async () => s.priv,
     rescue: async (dir) => {
       s.rescues++;
       const scratch = path.join(root, 'daemon', `scratch${s.rescues}`);
-      fs.mkdirSync(path.dirname(scratch), { recursive: true });
+      fs.mkdirSync(scratch, { recursive: true });
       const r = await rescueCheckout(
         {
           session: '0a1b2c3d',
@@ -119,6 +120,7 @@ test('w10337: warn mode, and what is not closed, unused or private, push and rem
   assert.equal(await left(), 0);
   w.s.user = undefined;
   assert.equal(await left({ user: async () => Promise.reject(new Error('ps')) }), 0);
+  assert.equal(await left({ guard: () => 'kept' }), 0);
   assert.equal(await left({ size: async () => 1000 }), 0);
   assert.equal(await left({ root: path.join(w.root, 'elsewhere') }), 0);
   w.s.later = CLOSED_CLONE_LOW_MS + 60_000;
@@ -133,7 +135,9 @@ test('w10337: a clone stays when the push fails, or when it or its worker came b
     ['a process', (w) => (w.s.during = () => (w.s.user = 'vim')), /running process/],
     ['resumed', (w) => (w.s.during = () => (w.s.closed = false)), /resumed/],
     ['submodules', (w) => fs.mkdirSync(path.join(w.clone, '.git', 'modules')), /submodules/],
-    ['a clone inside it', (w) => (git(w.root, 'clone', '-q', w.remote, path.join(w.clone, 'inner')), git(path.join(w.clone, 'inner'), 'remote', 'set-url', 'origin', 'https://github.com/a/b')), /another clone/],
+    ['a clone in its build folder', (w) => git(w.root, 'clone', '-q', w.remote, path.join(w.clone, 'target', 'x', 'inner')), /another clone is inside/],
+    ['a deep clone that borrows from it', (w) => git(w.root, 'clone', '-q', '--shared', w.clone, path.join(w.root, 'tmp', 'ffa-9', 'a', 'b', 'c', 'd', 'e')), /lives off it/],
+    ['a file git looks away from', (w) => git(w.clone, 'update-index', '--assume-unchanged', 'b.txt'), /look away/],
   ];
   for (const [name, make, said] of cases)
     await t.test(name, async (t2) => {
@@ -144,6 +148,28 @@ test('w10337: a clone stays when the push fails, or when it or its worker came b
       assert.ok(fs.existsSync(path.join(w.clone, 'new.txt')));
       assert.match(w.log.join('\n'), said);
     });
+});
+
+test('w10337: a delete cut short is finished by a later pass', async (t) => {
+  const w = world(t);
+  const half = `${w.clone}.ffclean-1`;
+  fs.renameSync(w.clone, half);
+  await sweepClosedClones(w.d);
+  assert.ok(fs.existsSync(half), 'no mark, no delete');
+  put(path.join(half, '.git', SAVED_MARK), '');
+  await sweepClosedClones({ ...w.d, act: false });
+  assert.ok(fs.existsSync(half));
+  await sweepClosedClones(w.d);
+  assert.ok(!fs.existsSync(half));
+  assert.equal(w.s.rescues, 0);
+});
+
+test('w10337: the clones that need another one', (t) => {
+  const w = world(t);
+  const all = ['shared', 'plain'].map((n) => path.join(w.root, n));
+  git(w.root, 'clone', '-q', '--shared', w.clone, all[0]!);
+  git(w.root, 'clone', '-q', w.remote, all[1]!);
+  assert.deepEqual(dependents(w.clone, [w.clone, ...all]), [all[0]]);
 });
 
 test('w10337: only a rescue that names no gap counts as saved', () => {

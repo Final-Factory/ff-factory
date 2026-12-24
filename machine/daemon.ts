@@ -132,7 +132,7 @@ import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
-import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes } from '../server/cleanup.ts';
+import { within as pathIn, CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
 import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
@@ -661,8 +661,8 @@ export interface DaemonConfig {
   deadSlotCacheMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `pausedClonesMode`, every OS: what a clean-up pass does with a git clone in the temp folder of a stopped
-   * worker whose request is still open, when its remote has all of it (machine/pausedClones.ts). warn (the default): log it with
-   * its size; on: remove it and leave a script that fetches it back; off: neither. Takes effect at the daemon's next start.
+   * worker whose request is still open, unused for hours (machine/pausedClones.ts). warn (the default): log the size of its checked-out
+   * files; on: take the unchanged ones out, its git folder kept whole, `git sparse-checkout disable` brings them back; off: neither. Takes effect at the daemon's next start.
    */
   pausedClonesMode?: 'off' | 'warn' | 'on';
   /**
@@ -3511,6 +3511,17 @@ export class Daemon {
     if (r.removed.length) for (const k of r.kept) log(`clean-up: kept ${k.path}: ${k.why}`);
   }
 
+  /** The first process, listed now, that names a folder or runs in it (its working folder or program); throws when they cannot be read. */
+  private async folderUser(dir: string): Promise<string | undefined> {
+    const named = await procNaming((await (this.freshProcs ?? this.procs)()).map((pr) => pr.cmd), dir);
+    if (named) return named;
+    const places = await procPlaces();
+    if (!places) throw new Error('where the running processes run from could not be read');
+    const real = await fs.promises.realpath(dir);
+    const p = places.find((x) => [x.cwd, x.exe].some((at) => at && (pathIn(at, dir) || pathIn(at, real))));
+    return p && `process ${p.pid}, ${p.cwd && (pathIn(p.cwd, dir) || pathIn(p.cwd, real)) ? `working in ${p.cwd}` : `running ${p.exe}`}`;
+  }
+
   private readonly closedCloneSeen: CloneMemo = new Map();
 
   /** w10337: a closed worker's clone kept for unpushed work goes once that work is on rescue branches (machine/closedCloneRescue.ts has the rule). */
@@ -3527,7 +3538,8 @@ export class Daemon {
       closed: this.closedSessionDirs(),
       low,
       still: (dir) => this.sessionClosed(idOf(dir)),
-      user: async (dir) => procNaming((await this.procs()).map((pr) => pr.cmd), dir),
+      user: (dir) => this.folderUser(dir),
+      guard: (dir) => neverDelete(dir, this.cleanupGuard()),
       size: async (dir) => (await freeableBytes([dir])).together.freed,
       isPrivate: async (dir) => {
         const url = await new Promise<string>((resolve) => gitExecFile(['-C', dir, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', timeout: 15_000, windowsHide: true }, (e, out) => resolve(e ? '' : String(out).trim())));
@@ -3580,7 +3592,7 @@ export class Daemon {
   /** Verdicts on stopped workers' clones, so a pass every few minutes neither asks GitHub nor logs again (machine/pausedClones.ts). */
   private readonly pausedCloneSeen: CloneMemo = new Map();
 
-  /** w10337: a stopped worker's clone that GitHub has whole goes, with a script in its place (machine/pausedClones.ts has the rule). */
+  /** w10337: the unchanged checked-out files of a stopped worker's clone go, its git folder stays (machine/pausedClones.ts has the rule). */
   private async sweepPausedClones(low: boolean, dryRun?: boolean): Promise<void> {
     const root = this.cfg.root;
     const mode = pausedClonesMode(this.cfg.pausedClonesMode);
@@ -3597,7 +3609,7 @@ export class Daemon {
       paused: [...ids.keys()].filter(still),
       low,
       still,
-      user: async (dir) => procNaming((await this.procs()).map((pr) => pr.cmd), dir),
+      user: (dir) => this.folderUser(dir),
       size: async (dir) => (await freeableBytes([dir])).together.freed,
       log: (line) => log(`clean-up: ${line} (w10337)`),
       remove: mode === 'on' && !dryRun,
