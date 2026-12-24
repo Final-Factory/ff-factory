@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { PlayerCacheReport } from '../shared/types.ts';
+import { writeFresh } from '../server/fsLink.ts';
 import { checkPlayerArchive } from './playerArchive.ts';
 
 /** The entry folders player_cache.py makes and evicts (its ENTRY_RE). */
@@ -178,7 +179,8 @@ export async function installPlayer(
     if (!root) throw new Error('this computer has no player cache (no worker root and no FF_PLAYER_CACHE)');
     const entry = path.join(root, key);
     if (!playerEntryProblem(entry, sha, os)) {
-      fs.writeFileSync(path.join(entry, 'last-used'), `${new Date().toISOString()}\n`);
+      // w11176: never through a link planted at the name.
+      writeFresh(path.join(entry, 'last-used'), `${new Date().toISOString()}\n`, true);
       cacheLog(root, 'hit', key, 'fetch_attachment found it already here (w4613)');
       return { entry, player: path.join(entry, 'player'), fresh: false };
     }

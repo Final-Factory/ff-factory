@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { judgeWithGit, planFolders, type CleanupFacts, type SlotContext } from './cleanupFolders.ts';
+import { INSTALL_LEFTOVER_DEFAULTS } from './installLeftovers.ts';
 import { foldersMain } from '../machine/leftovers.ts';
 
 /**
@@ -50,14 +51,15 @@ function world(t: { after: (fn: () => void) => void }, slots: { id: string; hold
   return { root, base, facts, ctx, target };
 }
 
-test('w4422: a released, idle slot\'s target and its incremental cache are DELETE with the reason; a held slot is KEEP', async (t) => {
+test('w4422, w11176: a released slot\'s target is a warm cache until ffuSlotIdleDays, its incremental cache is DELETE; a held slot is KEEP', async (t) => {
   const { base, facts, ctx } = world(t, [{ id: 'slot1' }, { id: 'slot2', holder: 'a1a1a1a1' }, { id: 'slot3', holder: 'deadbeef' }]);
   const at = (rel: string, procs?: string[]) => judgeWithGit(path.join(base, rel), facts, Date.now(), ctx(procs));
 
-  const whole = await at('slot1/target');
-  assert.equal(whole.verdict, 'delete');
-  assert.equal(whole.kind, 'ffu-slot-target');
-  assert.match(whole.why, /ffu slot1's cargo target, a slot released \(ffu-slot list\), no running process names the slot and nothing in it was written for 15 min/);
+  // w11176: two hours idle: the hourly pass keeps it (rule ffu-slot-target, w10337), so the tool does too.
+  const warm = await at('slot1/target');
+  assert.equal(warm.verdict, 'keep');
+  assert.equal(warm.kind, 'ffu-slot-target');
+  assert.match(warm.why, /ffu slot1's cargo target, a slot released \(ffu-slot list\): a warm cache for the next build, last written 120 min ago/);
   const inc = await at('slot1/target/debug/incremental');
   assert.equal(inc.verdict, 'delete');
   assert.match(inc.why, /^inside ffu slot1's cargo target/);
@@ -67,8 +69,14 @@ test('w4422: a released, idle slot\'s target and its incremental cache are DELET
   assert.match(held.why, /held by worker a1a1a1a1, which runs/);
   // A holder that neither runs nor has a request not closed holds nothing, as the daemon's holderUp judges it.
   const stale = await at('slot3/target');
-  assert.equal(stale.verdict, 'delete');
+  assert.equal(stale.verdict, 'keep');
   assert.match(stale.why, /held by worker deadbeef, which neither runs nor has a request not closed/);
+  // Idle past ffuSlotIdleDays the pass takes it whole, and the row says so.
+  const later = Date.now() + (INSTALL_LEFTOVER_DEFAULTS.ffuSlotIdleDays + 1) * 24 * HOUR;
+  const fresh = { ...facts, at: new Date(later + 1000).toISOString(), contextAt: new Date(later).toISOString() };
+  const whole = await judgeWithGit(path.join(base, 'slot1/target'), fresh, later, ctx());
+  assert.equal(whole.verdict, 'delete', whole.why);
+  assert.match(whole.why, /no running process names the slot and nothing in it was written for /);
   // Resumable or on an open request is held too.
   assert.equal((await judgeWithGit(path.join(base, 'slot3/target'), { ...facts, resumable: ['deadbeef'] }, Date.now(), ctx())).verdict, 'keep');
 });
@@ -120,7 +128,7 @@ test('w4422: `ff-leftovers folders` lists slot targets and stray checkout target
   target(path.join(base, 'slot1', 'ffu', 'target'));
   const rows = (await planFolders(facts, { slots: ctx(), sizes: 'none' })).filter((r) => r.kind === 'ffu-slot-target');
   const verdicts = Object.fromEntries(rows.map((r) => [path.relative(base, r.path).replace(/\\/g, '/'), r.verdict]));
-  assert.deepEqual(verdicts, { 'slot1/ffu/target': 'delete', 'slot1/target': 'delete', 'slot2/target': 'keep' });
+  assert.deepEqual(verdicts, { 'slot1/ffu/target': 'delete', 'slot1/target': 'keep', 'slot1/target/debug/incremental': 'delete', 'slot2/target': 'keep' });
 
   const file = path.join(root, 'cleanup-facts.json');
   fs.writeFileSync(file, JSON.stringify(facts));
