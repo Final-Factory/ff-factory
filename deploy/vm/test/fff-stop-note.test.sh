@@ -37,7 +37,8 @@ ok "an asked stop names who asked, with its parents, and the package change unde
 
 printf '1 0 systemd\n200 1 node-portal\n' >"$tmp/table"
 out=$(FFF_APT_HISTORY=$tmp/none MAINPID=200 "$G/fff-stop-note")
-grep -qF 'none of systemctl' <<<"$out" && grep -qF 'none found' <<<"$out" || fail "nothing found: $out"
+grep -qF 'none of systemctl' <<<"$out" || fail "no asker found: $out"
+grep -qF 'none found' <<<"$out" || fail "no package change found: $out"
 ok "it says so when nothing is found"
 
 grep -qx 'ExecStop=-+/usr/local/lib/fff/fff-stop-note' "$G/units/fff-portal.service" || fail "fff-portal.service does not run fff-stop-note at its stop"
