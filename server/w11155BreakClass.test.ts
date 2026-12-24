@@ -29,10 +29,13 @@ async function classOf(o: {
   /** Tests the red run's runner saw fail again alone. */
   alone?: string[];
   verdict?: string;
+  verdictPr?: number;
   fixNamesCulprit?: boolean;
   /** Pull request gates after the merge, on their own branches. */
   later?: Leg[];
   laterAt?: string;
+  /** Whose gate that is; default an innocent pull request's. */
+  laterPr?: number;
   /** When that branch passed the test again, its diff unchanged. */
   laterPass?: { created: string; done: string };
   /** Run the automatic labeller; label every failure `fp`, by hand; or label those of one leg. */
@@ -83,11 +86,11 @@ async function classOf(o: {
     if (o.headGate) ciRun(3, 'pr-gate', HEAD, at('15:20'), at('15:50'), 'success', o.headGate);
     ciRun(4, 'main-batch', HEAD, at('16:24'), at('17:45'), 'failure', o.red);
     if (o.alone) h.noteReruns(FFU_REPO, 4, 1, JSON.stringify({ passed: {}, failed: o.alone }));
-    if (o.verdict) h.noteMainVerdict(FFU_REPO, { tip: shaOf(HEAD), verdict: o.verdict });
-    if (o.later) ciRun(5, 'pr-gate', 3447, o.laterAt ?? at('17:00'), at('19:00'), 'failure', o.later);
+    if (o.verdict) h.noteMainVerdict(FFU_REPO, { tip: shaOf(HEAD), verdict: o.verdict, pr: o.verdictPr });
+    if (o.later) ciRun(5, 'pr-gate', o.laterPr ?? 3447, o.laterAt ?? at('17:00'), o.laterAt ? at('21:00') : at('17:20'), 'failure', o.later);
     if (o.second) ciRun(7, 'main-batch', 3450, at('18:30'), at('19:10'), 'failure', o.second.red);
     if (o.second?.alone) h.noteReruns(FFU_REPO, 7, 1, JSON.stringify({ passed: {}, failed: o.second.alone }));
-    if (o.laterPass) ciRun(8, 'pr-gate', 3447, o.laterPass.created, o.laterPass.done, 'success', on('gate-Linux'));
+    if (o.laterPass) ciRun(8, 'pr-gate', o.laterPr ?? 3447, o.laterPass.created, o.laterPass.done, 'success', on('gate-Linux'));
     if (o.label === 'auto') assert.ok((await labelFailures(h, async () => [])) > 0);
     else if (o.label) {
       const mode = o.label === 'by hand' ? '%' : o.label.mode;
@@ -180,6 +183,14 @@ test('a later gate red on the gate\'s OS only until main was fixed is no flake, 
   const named = { red: redOnWindows, fixNamesCulprit: true, gate: on('gate-linux-Linux'), later: [{ mode: 'gate-Linux', failed: [LIMITED] }], label: 'auto' as const };
   assert.equal((await classOf({ ...named, laterPass: { created: at('21:30'), done: at('22:00') } })).cause, 'merge-clash');
   assert.equal((await classOf({ ...named, laterPass: { created: at('19:05'), done: at('19:20') } })).cause, 'gate-missed');
+  // Fixed is when the fix merged (19:30), not when the next batch began (20:00).
+  assert.equal((await classOf({ ...named, laterPass: { created: at('19:32'), done: at('19:52') } })).cause, 'merge-clash');
+  // The fix's own gate, red and then green before it merged, is no flake either.
+  assert.equal((await classOf({ ...named, laterPr: 3480, laterPass: { created: at('19:05'), done: at('19:20') } })).cause, 'merge-clash');
+  // With no known fix, a pass before the last red batch began is a flake, one after it is not.
+  const byVerdict = { ...named, fixNamesCulprit: false, verdict: 'named', verdictPr: CULPRIT };
+  assert.equal((await classOf({ ...byVerdict, laterPass: { created: at('17:45'), done: at('18:10') }, second: { red: redOnWindows } })).cause, 'gate-missed');
+  assert.equal((await classOf({ ...byVerdict, laterPass: { created: at('19:32'), done: at('19:52') }, second: { red: redOnWindows } })).cause, 'merge-clash');
   // A failure there after main was fixed is another matter.
   assert.equal((await classOf({ ...named, label: undefined, laterAt: at('20:30') })).cause, 'gate-missed');
 });

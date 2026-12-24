@@ -311,7 +311,7 @@ export async function deriveMainBreaks(
   }
   const mergedAt = new Map<number, string>();
   const prByMergeSha = new Map<string, number>();
-  const fixes: { mergedAt: string; blames: PrBlames }[] = [];
+  const fixes: { pr: number; mergedAt: string; blames: PrBlames }[] = [];
   for (const p of await read(
     'SELECT pr, merge_sha, merged_at, blames FROM ci_prs WHERE repo = ? AND merged_at >= ? AND merged_at < ? ORDER BY merged_at',
     repo,
@@ -322,7 +322,7 @@ export async function deriveMainBreaks(
     mergedAt.set(Number(p.pr), at);
     if (p.merge_sha) prByMergeSha.set(String(p.merge_sha), Number(p.pr));
     const blames = readBlames(p.blames);
-    if (blames.prs.length) fixes.push({ mergedAt: at, blames });
+    if (blames.prs.length) fixes.push({ pr: Number(p.pr), mergedAt: at, blames });
   }
   const mergedBefore = (e: Episode, pr: number) => (mergedAt.get(pr) ?? '~') <= e.reds[0]!.createdAt;
   /** New in the first red batch: merged by then, and after the batch before it began. */
@@ -480,6 +480,14 @@ export async function deriveMainBreaks(
   };
   /** One of the break's tests, not a flaky one, failed again alone in a red run of it. */
   const failedAlone = (b: Break) => b.episodes.some((e) => !flakyEpisodes.has(e) && e.reds.some((r) => r.reruns?.failed.includes(e.key)));
+  /**
+   * The merge that repaired main: a fix that blames the culprit. Without one, main was still broken when its last red batch began;
+   * the green batch starts too late to tell, an hour or more after the merge.
+   */
+  const repairOf = (b: Break): { pr: number | null; at: string } => {
+    const fix = fixes.find((f) => b.pr !== null && f.blames.prs.includes(b.pr) && f.mergedAt > firstOf(b).createdAt);
+    return { pr: fix?.pr ?? null, at: fix?.mergedAt ?? redRunsOf(b).reduce((m, r) => (r.createdAt > m ? r.createdAt : m), firstOf(b).createdAt) };
+  };
   const breaks: MainBreakSummary[] = [];
   const spans: { startMs: number; endMs: number }[] = [];
   // Asked for all breaks at once: one after another, each answer waited for its own turn of the portal's busy loop (w10318).
@@ -490,7 +498,7 @@ export async function deriveMainBreaks(
       const failedTests = otherReason ? [] : failedTestsOf(b);
       const test = failedTests[0]?.name ?? null;
       // The merge at the head of the batch is nobody's culprit, so its gate says nothing about the break (w11155).
-      const gate = await gateOf(read, repo, b.headOnly ? null : b.pr, lasted(b).first.createdAt, test === null ? null : { name: test, redOn: redOsesOf(b, test), until: fixedOf(b)?.createdAt ?? untilIso });
+      const gate = await gateOf(read, repo, b.headOnly ? null : b.pr, lasted(b).first.createdAt, test === null ? null : { name: test, redOn: redOsesOf(b, test), until: fixedOf(b)?.createdAt ?? untilIso, repair: repairOf(b) });
       return { b, failedTests, flaky: flaky && !otherReason, otherReason, gate };
     }),
   );
@@ -569,7 +577,7 @@ async function gateOf(
   repo: string,
   pr: number | null,
   beforeIso: string,
-  test: { name: string; redOn: ReadonlySet<string | null>; until: string } | null,
+  test: { name: string; redOn: ReadonlySet<string | null>; until: string; repair: { pr: number | null; at: string } } | null,
 ): Promise<{ green: boolean; stale: boolean; ranTest: boolean | null }> {
   const none = { green: false, stale: false, ranTest: null };
   if (pr === null) return none;
@@ -597,20 +605,22 @@ async function gateOf(
     const ranOn = new Set(legs.map((l) => osOf(l.mode)));
     ranTest = legs.length > 0;
     if (ranTest && test.redOn.size > 0 && ![...ranOn, ...test.redOn].includes(null) && ![...ranOn].some((o) => test.redOn.has(o))) {
-      // A pull request's gate gets an automatic `fp` when the test passes later with its diff unchanged. So does every innocent one
-      // that was red only until main was fixed: no flake, unless it passed on that branch while main was still broken.
+      // A pull request's gate gets an automatic `fp` when the test passes later with no game code changed. So does every innocent one
+      // that was red only until main was fixed: no flake, unless it passed on that branch while main was still broken. The fix's own
+      // branch passes before it merges and proves nothing.
       const since = await read(
         `SELECT r.mode FROM tests t JOIN failures f ON f.test_id = t.id JOIN runs r ON r.id = f.run_id
           WHERE t.name = ? AND coalesce(r.repo, ?) = ? AND coalesce(r.started, r.finished) >= ? AND coalesce(r.started, r.finished) < ?
             AND (coalesce(f.label, '') <> 'fp' OR (f.labelled_by = 'auto' AND r.source = 'pr-gate' AND NOT EXISTS (
               SELECT 1 FROM results x JOIN runs p ON p.id = x.run_id
-               WHERE x.test_id = t.id AND x.outcome = 'pass' AND p.branch = r.branch AND p.source = 'pr-gate' AND p.finished > r.finished AND p.finished < ?)))`,
+               WHERE x.test_id = t.id AND x.outcome = 'pass' AND p.branch = r.branch AND p.source = 'pr-gate' AND p.finished > r.finished AND p.finished < ? AND p.pr IS NOT ?)))`,
         test.name,
         repo,
         repo,
         typeof mergedAt === 'string' ? mergedAt : beforeIso,
         test.until,
-        test.until,
+        test.repair.at,
+        test.repair.pr,
       );
       ranTest = since.some((f) => ranOn.has(osOf(f.mode)));
     }
