@@ -52,6 +52,17 @@ green on every merge while the full batch stays red):
 - **Two counts, side by side** (w10822): `breaks_per_merged_pr_pct` counts every red cause, as before;
   `merge_breaks_per_merged_pr_pct` leaves out flaky tests and infrastructure. The second is lower because of how it counts, not
   because main got better: compare each only with itself.
+- **Covered merges** (w10994): both rates above divide by every merge of the window, also those main was not tested with yet, so
+  they read low while a batch is still running. The lines "Over covered merges only" give the same break counts over the
+  **covered** merges. A merge is covered when the head of a **full main run that finished green or red** has it as an ancestor
+  (its merge commit, by the commits' parents, never by times). What covers nothing: a cancelled run; a run of another workflow
+  (ffu's `mainhash.yml` and `batch.yml`); a run of the full workflow that only decided there was nothing to run (under 600
+  runner-seconds: those took 19 to 121, real batches 1,224 and more, 2026-12-10 to 12-24). The full workflows are ffu's `ci.yml`
+  and the game's `master-batch.yml`. Beside the rates: how many merges are not covered yet, how long ago the oldest of them
+  merged, and the median and p90 minutes from a merge to the end of the first run that covered it (covered merges only, so the
+  ones still waiting are not in it). Only merges into main (the game's master) count, so the game's total can be below its
+  merged PRs, which include pre-1.0. "Prev 7d" is judged by what is known now. Before/after comparisons, the daily trend and the
+  metric history have the old rates only. The code is `server/mergeCoverage.ts`.
 - A batch red for two breaks splits its runner-hours between them, and main's red hours count an overlap once. A break that
   began before the window (up to 3 days) is listed as "before the window" and not counted in the scoreboard's breaks.
 
@@ -140,5 +151,6 @@ no build, 14 need 1 to 3 crates, 21 need 4 to 11, 20 need 12 to 20 and 6 need al
 ## Collection, retention, and daily regression check
 
 - **Collector (`server/ciMetricsCollect.ts`):** runs every 5 min with conditional ETag requests (`ghGet`), backs off below `GH_LOW_REMAINING` (500), reads the newest 100 completed runs of the trunk apart from the newest 100 of the repository (a main batch of two hours is past the latter before it completes), uses day-sliced backfill (`created=YYYY-MM-DD`) to avoid GitHub's 1,000-result pagination cap, reads slices of six hours of the past again on every look for the runs those pages never show (w10272: a run that completed, or was run again, after 100 newer ones; the last two days about every 20 min, the rest of the backfill window about every 10 h, with the earlier attempts of a run that was run again), and writes off-loop through `server/testHistoryWriter.ts`.
-- **Bounded storage (`TestHistory.prune`):** `ci_steps` 60 days, `ci_jobs` 180 days, `ci_runs` / `ci_reason_changes` / `ci_prs` / `ci_markers` / `ci_metric_history` 365 days.
+- **Main's commits (`ci_main_commits`, w10994):** when a finished full run is new, the collector reads the commits up to its head, back to the first one already kept: a page or two of 100 for each such run, about 12 a day in ffu, and once about 10 days of them (about 70 pages for ffu, 80 at most). The scoreboard itself asks GitHub nothing.
+- **Bounded storage (`TestHistory.prune`):** `ci_main_commits` 30 days, `ci_steps` 60 days, `ci_jobs` 180 days, `ci_runs` / `ci_reason_changes` / `ci_prs` / `ci_markers` / `ci_metric_history` 365 days.
 - **Daily check (`server/ciMetricsDaily.ts`):** runs once a day (default 09:00 UTC), snapshots active metrics into `ci_metric_history`, and compares the last 24 h against the previous 7 days. Silent on normal days; files at most 1 de-duplicated fix request per repo per day (capped at 2/day total) with measured evidence when a metric clearly worsens or a single break cause exceeds threshold. Never auto-changes gates, runners, or tests.

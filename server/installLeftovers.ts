@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { hasCleanSuffix, withoutCleanSuffix } from './renameAway.ts';
 import path from 'node:path';
 import type { FfuFloorMode } from './ffuFloor.ts';
-import { dropNested, hasLocalWork, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
+import { dropNested, hasLocalWork, hasRealCommits, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
 import { expandShortNamesAsync, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
@@ -851,6 +851,9 @@ const NEVER_SEGMENT = /^(library|assets|projectsettings|packages|usersettings|in
  * way to the repo may carry the name (w9785).
  */
 const FIXTURE_REPO = /^(ffbox-test-|ffsb-e2e-|build-player-restore-|w\d+-lostlines-|w\d+-lines-|agent-tools-|ffw-w1379-)/i;
+/** Whether `repo` is such a test's: a folder below `base` has the name, and no commit git can show is by anyone else (w10991). */
+const isFixture = async (repo: string, base: string): Promise<boolean> =>
+  norm(repo).slice(norm(base).length).split('/').some((seg) => FIXTURE_REPO.test(seg)) && !(await hasRealCommits(repo));
 /** How deep a stopped session's folder is taken apart when it cannot go whole. */
 const SPLIT_DEPTH = 3;
 /**
@@ -1354,7 +1357,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
       }
       if (!e.isDirectory() || NEVER_SEGMENT.test(e.name)) continue;
       if (isRepo(p)) {
-        const fixture = norm(p).slice(norm(session).length).split('/').some((seg) => FIXTURE_REPO.test(seg));
+        const fixture = await isFixture(p, session);
         const work = fixture ? undefined : await localWork(p);
         if (work) {
           keep.push({ path: p, why: `a git repo with work on no remote: ${work}` });
@@ -1798,7 +1801,7 @@ export async function planInstallLeftovers(o: {
     };
     await down(p, 0);
     for (const r of repos) {
-      if (norm(r).slice(norm(base).length).split('/').some((seg) => FIXTURE_REPO.test(seg))) continue;
+      if (await isFixture(r, base)) continue;
       if (closedWork ? await unpushedWork(r) : await localWork(r)) return { why: closedWork ? `holds a git repo with commits on no remote or a stash (${r})` : `holds a git repo with uncommitted or unpushed work (${r})`, list: true, split: true };
     }
     return undefined;

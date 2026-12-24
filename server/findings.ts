@@ -129,20 +129,52 @@ function outcomeText(w: WorkItem): string {
 const stamp = (at: string) => at.slice(0, 16).replace('T', ' ');
 
 /**
- * The record as list_work with an id prints it: the outcome, then the worker reports newest first, each whole as kept.
- * Empty when there is nothing yet (a request older than w3706 shows its Latest line and log as before).
+ * How much of one worker's newest reports the short record prints whole (w10887): a short "blocked on CI" turn end never
+ * hides the report before it, which is printed too until this many characters of that worker's have been.
  */
-export function findingsLines(w: WorkItem, indent = '  '): string[] {
+export const FINDING_WHOLE = 1_200;
+/** What an older report's one line quotes of its opening, and of its closing status line. */
+const FINDING_LINE = 160;
+
+/** An older report in one line: how it opens and, when it says so, how it left the request (still open on what, DONE). */
+function reportGist(text: string): string {
+  const rows = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  const first = rows[0] ?? '';
+  const status = [...rows].reverse().find((l) => STATUS_LINE.test(l));
+  return `${clip(first, FINDING_LINE)}${status && status !== first ? ` … ${clip(status, FINDING_LINE)}` : ''}`;
+}
+
+/**
+ * The record as printed: the outcome, then the worker reports newest first, each whole as kept. Empty when there is
+ * nothing yet (a request older than w3706 shows its Latest line and log as before).
+ *
+ * `short` (w10887) is what list_work with an id prints a coordinator without full_log: each worker's newest report whole
+ * (FINDING_WHOLE), its older ones a line each. Six progress reports of one worker were most of a 7,000 token answer, and
+ * that call was the largest part of what fills a coordinator's context. What the ledger wrote (an earlier outcome) stays
+ * whole. Workers' read_work prints everything.
+ */
+export function findingsLines(w: WorkItem, indent = '  ', short = false): string[] {
   const fs = w.findings ?? [];
   const o = w.finalOutcome;
   if (!fs.length && !o) return [];
   const block = (text: string, pad: string) => text.split('\n').map((l) => (l ? `${pad}${l}` : '')).join('\n');
   const lines = [`Findings / outcome (w3706: kept across its workers; the outcome, then ${fs.length} worker report${fs.length === 1 ? '' : 's'}, newest first):`];
   if (o) lines.push(`${indent}Outcome (${o.status}, ${stamp(o.at)}):`, block(o.text, indent + indent));
+  const shown = new Map<string, number>();
+  let folded = 0;
   for (const f of [...fs].reverse()) {
+    const before = shown.get(f.by) ?? 0;
+    shown.set(f.by, before + f.text.length);
+    const gist = short && f.by !== 'ledger' && before >= FINDING_WHOLE ? reportGist(f.text) : undefined;
+    if (gist !== undefined && gist.length < f.text.trim().length) {
+      folded++;
+      lines.push(`${indent}${stamp(f.at)} worker ${f.by}, in short: ${gist}`);
+      continue;
+    }
     const cut = f.chars ? ` (the first ${f.text.length} of ${f.chars} characters)` : '';
     const who = f.by === 'ledger' ? 'the ledger' : `worker ${f.by}`;
     lines.push(`${indent}${stamp(f.at)} ${who}${cut}:`, o && o.text.includes(f.text) ? `${indent}${indent}(quoted in the outcome above)` : block(f.text, indent + indent));
   }
+  if (folded) lines.push(`${indent}(${folded} older report${folded === 1 ? '' : 's'} in short; full_log: true prints ${folded === 1 ? 'it' : 'them'} whole)`);
   return lines;
 }

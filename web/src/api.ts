@@ -398,6 +398,8 @@ export const api = {
   setActivityPause: (id: string, body: { enabled?: boolean; idleMinutes?: number }) =>
     request<{ enabled: boolean; idleMinutes: number }>('POST', at(`/api/machines/${enc(id)}/activity-pause`), body),
   labelMachine: (id: string, purpose: string) => request<Machine>('POST', at(`/api/machines/${enc(id)}/label`), { purpose }),
+  /** w10946: an owner's decision on a computer's changed ssh host key; `change` is the one the page showed. */
+  decideSshKey: (id: string, change: string, verdict: 'confirm' | 'reject') => request<Machine>('POST', at(`/api/machines/${enc(id)}/ssh-key/${verdict}`), { change }),
   removeMachine: (id: string) => request<{ note: string }>('DELETE', at(`/api/machines/${enc(id)}`)),
   machineSandboxUnity: (machine: string, sandbox: string, action: 'start' | 'stop') =>
     request<{ note: string }>('POST', at(`/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/unity`), { action }),

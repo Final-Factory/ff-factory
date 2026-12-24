@@ -329,7 +329,9 @@ test('w9544: isTestFixtureRepo ignores synthetic test repos in closed ffa-* but 
   const ffa = path.join(root, 'tmp', 'ffa-deadbeef');
   const mkRepo = (dir: string, email: string, remote?: string) => {
     mk(dir);
-    const git = (...a: string[]) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
+    // A worker's own git identity comes in its environment and would win over the repo's config.
+    const env = { ...process.env, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email };
+    const git = (...a: string[]) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', env });
     git('init', '-q');
     git('config', 'user.email', email);
     git('config', 'user.name', 'test');

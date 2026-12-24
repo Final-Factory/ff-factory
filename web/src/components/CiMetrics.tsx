@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   activeCiMetrics,
+  coverageText,
   formatMetricValue,
   MAIN_BREAK_CAUSE_LABEL,
   NO_CULPRIT_LABEL,
@@ -246,6 +247,16 @@ export function CiMetricsTab() {
               })}
             </tbody>
           </table>
+
+          {data.today.mainHealth.coverage && data.prev7d.mainHealth.coverage && (
+            <p className="small" style={{ marginBottom: 14 }} title="A merge is covered once a full run of main that finished green or red holds it.">
+              <strong>Over covered merges only</strong>
+              <br />
+              Today: {coverageText(data.today.mainHealth.coverage)}
+              <br />
+              <span className="dim">Prev 7d: {coverageText(data.prev7d.mainHealth.coverage)}</span>
+            </p>
+          )}
 
           {/* Before / After comparison */}
           {data.comparison && (

@@ -199,6 +199,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
               <BenchStopButtons machineId={m.id} bench={app.machineStats?.[m.id]?.bench} />
             </div>
           )}
+          {m.sshPending && <SshKeyChange m={m} owner={app.me?.role === 'owner'} />}
           {/* A person playing Final Factory there (w1894): no new work, the agents' editors closed, players quit, builds at idle priority. */}
           {play && (
             <div className="unity-bar" data-testid="machine-play">
@@ -304,6 +305,65 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
         />
       )}
     </section>
+  );
+}
+
+/** w10946: its ssh host key is not the pinned one: an owner compares the fingerprint on that computer, then confirms or rejects it. */
+function SshKeyChange({ m, owner }: { m: Machine; owner: boolean }) {
+  // The change as it was when the dialog opened: a newer key does not slip in under the owner's click (the server checks its id).
+  const now = useNow();
+  const [shown, setShown] = useState<NonNullable<Machine['sshPending']>>();
+  const [busy, setBusy] = useState(false);
+  const decide = async (verdict: 'confirm' | 'reject') => {
+    if (!shown || busy) return;
+    setBusy(true);
+    const r = await attempt(api.decideSshKey(m.id, shown.id, verdict));
+    setBusy(false);
+    setShown(undefined);
+    if (r) {
+      upsertMachine(r);
+      toast(verdict === 'confirm' ? 'New ssh key confirmed' : 'New ssh key rejected; the old one stays');
+    }
+  };
+  const keys = (list: string[]) => list.map((k) => <div key={k} className="mono small" style={{ overflowWrap: 'anywhere' }}>{k}</div>);
+  return (
+    <div className="unity-bar" data-testid="machine-ssh-key">
+      <Chip tone="amber">ssh key changed</Chip>
+      <span className="dim small">{owner ? 'The old key stays in use until you decide.' : 'The old key stays in use until an owner decides.'}</span>
+      {owner && (
+        <button className="btn btn-sm" onClick={() => setShown(m.sshPending)}>
+          Review
+        </button>
+      )}
+      {shown && (
+        <Modal
+          title={`Is this ${m.name ?? m.id}'s new ssh key?`}
+          onClose={() => setShown(undefined)}
+          footer={
+            <>
+              <button className="btn btn-ghost" disabled={busy} onClick={() => decide('reject')}>
+                Reject
+              </button>
+              <button className="btn btn-primary" disabled={busy} onClick={() => decide('confirm')}>
+                Confirm new key
+              </button>
+            </>
+          }
+        >
+          <p>
+            It registered as <span className="mono">{shown.user}@{shown.host}</span> from {shown.from}, {fmtRelative(shown.at, now)}. This is expected after its system or ssh server was
+            installed again. Otherwise reject it.
+          </p>
+          <p>New key:</p>
+          {keys(shown.fingerprints)}
+          <p>Key in use now:</p>
+          {keys(shown.pinned)}
+          <p className="dim">
+            To compare, run <span className="mono">ssh-keyscan 127.0.0.1 | ssh-keygen -lf -</span> on that computer: the SHA256 values must match the new key.
+          </p>
+        </Modal>
+      )}
+    </div>
   );
 }
 

@@ -8,7 +8,7 @@ import { tmpDir } from './testTmp.ts';
 import { localWorkWhy, setGithubCommitExists, setGithubContains, setGithubMergedPr, unpushedWorkWhy } from './cleanup.ts';
 
 const git = (cwd: string, ...a: string[]) =>
-  execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=dev@example.com', '-C', cwd, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=1+dev@users.noreply.github.com', '-C', cwd, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const commit = (dir: string, name: string) => {
   fs.writeFileSync(path.join(dir, name), name);
   git(dir, 'add', '.');

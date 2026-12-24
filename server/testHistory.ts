@@ -25,6 +25,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { GateTuning } from './gateTuning.ts';
 import type { SpendStore } from './spend.ts';
 import { buildScoreboard, deriveMainBreaks, formatScoreboardText } from './ciMetrics.ts';
+import type { MainCommit } from './mergeCoverage.ts';
 import { MAIN_BREAK_CAUSE_LABEL, MERGE_BREAK_CAUSES, NO_CULPRIT_LABEL } from '../shared/ciMetrics.ts';
 
 export const TEST_HISTORY_FILE = 'test-history.db';
@@ -36,6 +37,8 @@ export const KEEP_DAYS_DAYS = 365;
 export const KEEP_CI_STEPS_DAYS = 60;
 export const KEEP_CI_JOBS_DAYS = 180;
 export const KEEP_CI_RUNS_DAYS = 365;
+/** w10994: main's commits; the scoreboard looks 8 days back. */
+export const KEEP_MAIN_COMMITS_DAYS = 30;
 /** A failure that nothing has decided after this long is labelled unknown. */
 export const DECIDE_WITHIN_DAYS = 7;
 const DAY = 86_400_000;
@@ -422,6 +425,10 @@ CREATE TABLE IF NOT EXISTS ci_prs(
   PRIMARY KEY(repo, pr)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ci_prs_merged ON ci_prs(repo, merged_at);
 CREATE INDEX IF NOT EXISTS ci_prs_branch ON ci_prs(repo, branch);
+CREATE TABLE IF NOT EXISTS ci_main_commits(
+  repo TEXT NOT NULL, sha TEXT NOT NULL, parents TEXT NOT NULL, at TEXT NOT NULL,
+  PRIMARY KEY(repo, sha)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ci_main_commits_at ON ci_main_commits(repo, at);
 CREATE TABLE IF NOT EXISTS ci_markers(
   id INTEGER PRIMARY KEY, repo TEXT NOT NULL, at TEXT NOT NULL, pr INTEGER, request TEXT,
   label TEXT NOT NULL, by TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -575,6 +582,7 @@ export type WriterJob =
   | { op: 'addCiRuns'; runs: readonly CiRunRecord[] }
   | { op: 'relabelRechecks'; repo: string; after: RunCursor; limit: number }
   | { op: 'addCiPrs'; prs: readonly CiPrRecord[] }
+  | { op: 'addMainCommits'; repo: string; commits: readonly MainCommit[] }
   | { op: 'noteCompileError'; repo: string; runId: number; attempt: number; error: string }
   | { op: 'noteMachineKill'; repo: string; runId: number; attempt: number; reason: string }
   | { op: 'noteReruns'; repo: string; runId: number; attempt: number; reruns: string };
@@ -713,6 +721,11 @@ export class TestHistory {
   /** w10240: batch-upsert PR metadata in the writer thread. */
   addCiPrsApart(prs: readonly CiPrRecord[]): Promise<number> {
     return this.ask({ op: 'addCiPrs', prs });
+  }
+
+  /** addMainCommits in the writer thread. */
+  addMainCommitsApart(repo: string, commits: readonly MainCommit[]): Promise<number> {
+    return this.ask({ op: 'addMainCommits', repo, commits });
   }
 
   /** noteCompileError in the writer thread. */
@@ -895,6 +908,16 @@ export class TestHistory {
         }
       }
       return { runs: nRuns, jobs: nJobs, steps: nSteps };
+    });
+  }
+
+  /** w10994: main's commits with their parents, in one transaction: a commit kept has main's line behind it. */
+  addMainCommits(repo: string, commits: readonly MainCommit[]): number {
+    return this.tx(() => {
+      const add = this.db.prepare('INSERT OR IGNORE INTO ci_main_commits(repo, sha, parents, at) VALUES(?,?,?,?)');
+      let n = 0;
+      for (const c of commits) n += Number(add.run(repo, c.sha, c.parents.join(' '), c.at).changes);
+      return n;
     });
   }
 
@@ -1261,6 +1284,7 @@ export class TestHistory {
     this.db.prepare('DELETE FROM ci_reason_changes WHERE EXISTS (SELECT 1 FROM ci_runs r WHERE r.repo = ci_reason_changes.repo AND r.run_id = ci_reason_changes.run_id AND r.attempt = ci_reason_changes.attempt AND r.created_at < ?)').run(runsCutoff);
     this.db.prepare('DELETE FROM ci_runs WHERE created_at < ?').run(runsCutoff);
     this.db.prepare('DELETE FROM ci_prs WHERE coalesce(merged_at, closed_at, updated_at) < ?').run(runsCutoff);
+    this.db.prepare('DELETE FROM ci_main_commits WHERE at < ?').run(new Date(this.now() - KEEP_MAIN_COMMITS_DAYS * DAY).toISOString());
     this.db.prepare('DELETE FROM ci_markers WHERE at < ?').run(runsCutoff);
     this.db.prepare('DELETE FROM ci_metric_history WHERE day < ?').run(runsCutoff.slice(0, 10));
     return Number(r.changes);

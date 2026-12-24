@@ -51,6 +51,12 @@ test('w10318: every figure of the scoreboard is what it was before its queries w
       const sb = await buildScoreboard(h, { repo, comparePr, nowMs: FIXTURE_NOW, spend });
       assert.equal(!!sb.comparison, !!comparePr);
       assert.ok(sb.trend.some((d) => d.breaks > 0) && sb.prev7d.mergedPrs > 0, `${repo}: the fixture must have breaks and merges to compare`);
+      // w10994 added the figures over covered merges and moved no other: without them the hashes are the old ones.
+      if (repo === FFU_REPO) assert.ok(sb.prev7d.mainHealth.coverage!.coveredMerges > 0, 'the fixture must have covered merges');
+      for (const w of [sb.today, sb.prev7d]) {
+        assert.ok(w.mainHealth.coverage, 'coverage');
+        delete w.mainHealth.coverage;
+      }
       assert.equal(createHash('sha256').update(JSON.stringify(sb)).digest('hex').slice(0, 16), sha, `${repo} comparePr ${comparePr}`);
     }
   }, 0.3));
