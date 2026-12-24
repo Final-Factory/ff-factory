@@ -326,7 +326,7 @@ daemon.json `"env"`.
 **Abandoned git (w11147).** On Windows a git that runs out of time leaves its helpers (`git remote-https`, `fetch-pack`, `index-pack`)
 running with nobody waiting: on 2026-12-24 six held 23.5 GB on BEAST. `FF_ABANDONED_GIT` (in the daemon's environment, daemon.json `env`) says
 what a daemon does with the ones its own git left: `log` (the default) writes `abandoned git: ... would be ended` to its log, `end` ends them,
-`off` does neither. They are looked for when a git runs out of time (`server/gitTree.ts`) and every 5 minutes (`machine/abandonedGit.ts`, whose
+`off` does neither. They are looked for every 5 minutes, and must be seen so for 10 (`machine/abandonedGit.ts`, whose
 header lists what proves one abandoned; whatever cannot be read is kept). A line every 6 hours says how many were found, none included. A worker's
 own git is the leftover reaper's, and a person's is never looked at. A light folder's delete check fetches from a remote only when the folder has
 commits nothing fetched before accounts for: first the remote's commits alone (no files), into a temp folder; the files only when that does not

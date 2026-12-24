@@ -1,7 +1,6 @@
 /**
- * Git programs this daemon started and nothing waits on any more (w11147, server/gitTree.ts). A git that runs out of time ends
- * with its helpers there; this finds what is left all the same: the helpers of a git a daemon restart or a crash cut off, or
- * that started while the others were being ended. On BEAST six such helpers held 23.5 GB for up to three hours.
+ * Git programs this daemon started and nothing waits on any more (w11147, server/gitTree.ts): the helpers of a git that ran out
+ * of time, or that a daemon restart or a crash cut off. On BEAST six such helpers held 23.5 GB for up to three hours.
  *
  * What proves one abandoned, all of it, at two looks at least GRACE_MS apart and once more right before it is ended:
  * - it is a git that only reads from a remote (READS; never a push, gc, maintenance or fsmonitor, some of which outlive their
@@ -13,7 +12,8 @@
  *   again); a parent that is itself such a git counts as gone with it. The daemon reads only the output of the git it started
  *   itself, whose parent it is, so nothing waits on one without it.
  * Anything that could not be read (command line, start time, environment, the parent's start time) keeps the process.
- * The end checks the start time on the open handle, so a pid used again is never hit.
+ * The end checks the start time on the open handle on Windows, so a pid used again is never hit; elsewhere it reads the
+ * command line again right before the signal.
  */
 import os from 'node:os';
 import { run } from '../server/proc.ts';
@@ -228,7 +228,13 @@ export async function endGits(platform: UnityPlatform, gits: AbandonedGit[]): Pr
     for (const g of gits) if (!out.has(g.pid)) out.set(g.pid, `not ended (${r.code}): ${r.stderr.trim().slice(0, 100)}`);
     return out;
   }
+  const words = (s: string): string => s.replace(/\s+/g, ' ').trim();
   for (const g of gits) {
+    const now = await run('ps', ['-ww', '-o', 'command=', '-p', String(Math.trunc(g.pid))], { timeoutMs: 15_000 });
+    if (words(now.stdout) !== words(g.cmd)) {
+      out.set(g.pid, words(now.stdout) ? 'kept: another process has its pid now' : 'gone already, or not readable');
+      continue;
+    }
     try {
       process.kill(g.pid, 'SIGTERM');
       out.set(g.pid, 'ended');

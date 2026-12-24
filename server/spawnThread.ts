@@ -19,7 +19,6 @@ import fs from 'node:fs';
 import { Worker } from 'node:worker_threads';
 import { probeBegin } from './probeGuard.ts';
 import { countSpawn } from './spawnCount.ts';
-import { TREE_EXEC_JS } from './gitTree.ts';
 
 /**
  * w5616: execFile hands spawn only some of its options (cwd, env, shell, signal, uid, gid, windowsHide) and drops `detached`,
@@ -83,9 +82,6 @@ const groupExec = new Function(`${GROUP_EXEC_JS}; return groupExec;`)() as (
   opts: { cwd?: string | URL; env?: NodeJS.ProcessEnv; timeout?: number; maxBuffer?: number; signal?: AbortSignal; input?: string },
   done: (err: unknown, stdout: string, stderr: string) => void,
 ) => ReturnType<typeof spawn>;
-
-type TreeExec = (run: typeof execFile, cmd: string, args: string[], opts: object, done: (err: unknown, stdout: unknown, stderr: unknown) => void, note: (line: string) => void) => { child: ReturnType<typeof execFile>; stop: () => void };
-const treeExec = new Function(`${TREE_EXEC_JS}; return treeExec;`)() as TreeExec;
 
 /** Where programs start: a worker thread, a helper process (w10867), or (false) the calling thread. */
 export type SpawnMode = 'thread' | 'process' | false;
@@ -181,14 +177,11 @@ const { execFile, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const kids = new Map();
 ${GROUP_EXEC_JS}
-${TREE_EXEC_JS}
-const note = (line) => parentPort.postMessage({ note: line });
 parentPort.on('message', (m) => {
   if (m.launch !== undefined) return launch(m);
   if (m.kill !== undefined) {
     const c = kids.get(m.kill);
-    if (c && c.stopTree) c.stopTree();
-    else if (c) c.kill();
+    if (c) c.kill();
     return;
   }
   let c;
@@ -199,11 +192,7 @@ parentPort.on('message', (m) => {
   try {
     const hasInput = m.input !== undefined;
     const opts = { windowsHide: true, ...m.opts };
-    if (opts.tree) {
-      const t = treeExec(execFile, m.cmd, m.args, opts, done, note);
-      c = t.child;
-      c.stopTree = t.stop;
-    } else c = opts.detached ? groupExec(spawn, m.cmd, m.args, hasInput ? { ...opts, input: m.input } : opts, done) : execFile(m.cmd, m.args, opts, done);
+    c = opts.detached ? groupExec(spawn, m.cmd, m.args, hasInput ? { ...opts, input: m.input } : opts, done) : execFile(m.cmd, m.args, opts, done);
     if (hasInput && !m.opts.detached && c.stdin) {
       c.stdin.on('error', () => {});
       c.stdin.end(m.input);
@@ -252,8 +241,6 @@ export interface ThreadExecOptions {
   probe?: string;
   /** Start it as a process group of its own (a Mac or Linux), so it can be ended with all it started (w5616). */
   detached?: boolean;
-  /** w11147, Windows: at its timeout or abort, the git helpers it started are ended with it ('end') or logged ('log'); server/gitTree.ts. */
-  tree?: 'log' | 'end';
   /** Written to stdin and closed (w9564: gitWithInput off the event loop). */
   input?: string;
   /** Told the program's pid once it started (w5616: the ffu slot lease kills a run's whole tree, not the program alone). Stays on this side. */
@@ -344,8 +331,7 @@ function lost(why: string) {
 function thread(): Carrier | undefined {
   if (worker || !enabled) return worker;
   try {
-    const w: Carrier = startCarrier(enabled, THREAD, (m: { note?: string; launched?: number; started?: number; pid?: number; id: number; err: { message: string; code?: number | string; signal?: string | null; killed?: boolean } | null; stdout: string; stderr: string }) => {
-      if (m.note !== undefined) return say(m.note);
+    const w: Carrier = startCarrier(enabled, THREAD, (m: { launched?: number; started?: number; pid?: number; id: number; err: { message: string; code?: number | string; signal?: string | null; killed?: boolean } | null; stdout: string; stderr: string }) => {
       if (m.launched !== undefined) {
         const cb = launches.get(m.launched);
         launches.delete(m.launched);
@@ -414,17 +400,7 @@ export function execFileOffThread(cmd: string, args: string[], opts: ThreadExecO
         cb(err as Parameters<ExecCallback>[0], String(stdout), String(stderr));
       };
       const opts = { windowsHide: true, ...execOpts };
-      if (opts.tree) {
-        const { signal, ...rest } = opts;
-        const t = treeExec(execFile, cmd, args, { ...rest, encoding: opts.encoding ?? 'utf8' }, (err, stdout, stderr) => {
-          signal?.removeEventListener('abort', t.stop);
-          if (err && signal?.aborted) err = Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' });
-          after(err, stdout, stderr);
-        }, say);
-        child = t.child;
-        if (signal?.aborted) t.stop();
-        else signal?.addEventListener('abort', t.stop, { once: true });
-      } else child = opts.detached
+      child = opts.detached
         ? groupExec(spawn, cmd, args, input !== undefined ? { ...opts, input } : opts, after)
         : execFile(cmd, args, { ...opts, encoding: opts.encoding ?? 'utf8' }, after);
       if (input !== undefined && !execOpts.detached && child.stdin) {

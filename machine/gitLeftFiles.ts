@@ -20,15 +20,19 @@ import { removeTree } from '../server/proc.ts';
 
 export const STALE_MS = 24 * 60 * 60_000;
 export const FETCH_DIR = 'ff-fetch-';
+/** As mkdtemp names it. */
+const OWN_DIR = /^ff-fetch-[A-Za-z0-9]{6}$/;
 
 export interface LeftFile {
   path: string;
   bytes: number;
   /** When it was last touched. */
   at: number;
+  /** Where its folder really is, links followed. */
+  real: string;
 }
 
-const { lstat, readdir, readFile, unlink } = fs.promises;
+const { lstat, readdir, readFile, realpath, unlink } = fs.promises;
 /** lstat calls a junction a folder on a Dev Drive (measured on BEAST), so isLink asks another way. */
 const realDir = async (p: string): Promise<boolean> => (await lstat(p).then((s) => s.isDirectory(), () => false)) && !isLink(p);
 const touched = (s: fs.Stats): number => Math.max(s.mtimeMs, s.ctimeMs, s.birthtimeMs);
@@ -50,6 +54,7 @@ export async function leftFiles(clone: string, o: { now: number; host: string; a
   const pack = path.join(objects, 'pack');
   for (const d of [path.join(clone, '.git'), objects]) if (!(await realDir(d))) return [];
   const out: LeftFile[] = [];
+  const real = await realpath(objects);
   const stale = (f: LeftFile): void => void (o.now - f.at >= STALE_MS && out.push(f));
   if (await realDir(pack)) {
     const names = await readdir(pack);
@@ -63,13 +68,13 @@ export async function leftFiles(clone: string, o: { now: number; host: string; a
         const m = s.size < 400 ? /^fetch-pack (\d+) on (\S+)\s*$/.exec(await readFile(p, 'utf8').catch(() => '')) : null;
         if (!m || m[2]!.toLowerCase() !== o.host.toLowerCase() || o.alive(Number(m[1])) || !names.includes(n.replace(/keep$/, 'idx'))) continue;
       }
-      stale({ path: p, bytes: s.size, at: touched(s) });
+      stale({ path: p, bytes: s.size, at: touched(s), real: path.join(real, 'pack') });
     }
   }
   for (const n of await readdir(objects)) {
     const dir = path.join(objects, n);
-    if (!n.startsWith(FETCH_DIR) || !(await realDir(dir))) continue;
-    const f: LeftFile = { path: dir, bytes: 0, at: 0 };
+    if (!OWN_DIR.test(n) || !(await realDir(dir))) continue;
+    const f: LeftFile = { path: dir, bytes: 0, at: 0, real };
     const walk = async (d: string): Promise<void> => {
       f.at = Math.max(f.at, touched(await lstat(d)));
       for (const e of await readdir(d, { withFileTypes: true })) {
@@ -102,6 +107,11 @@ export async function removeLeft(clone: string, files: LeftFile[], o: Parameters
     const s = still.get(f.path);
     if (!s || s.at !== f.at || s.bytes !== f.bytes) {
       out.set(f.path, 'kept: it changed');
+      continue;
+    }
+    // The last thing before each delete: no folder above it became a link since.
+    if ((await realpath(path.dirname(f.path)).catch(() => '')) !== s.real || s.real !== f.real) {
+      out.set(f.path, 'kept: its folder moved');
       continue;
     }
     const gone = path.basename(f.path).startsWith(FETCH_DIR) ? tree(f.path) : unlink(f.path);

@@ -8,6 +8,7 @@ import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { RETIRED_HELD } from '../server/lightCap.ts';
 import { ATTACHMENT_ID, INBOX_DIR } from '../shared/attachments.ts';
 import { UNCHECKED, withFolderState } from '../shared/folderState.ts';
+import { isLink } from '../server/fsLink.ts';
 import { FETCH_DIR } from './gitLeftFiles.ts';
 import { folderMark, unsavedItems } from './folderState.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
@@ -446,21 +447,36 @@ async function hasCommit(repo: string, git: GitRun, sha: string, name: string): 
   const dir = gitFolderOf(repo);
   if (!dir) return false;
   const objects = objectsOf(path.resolve(dir));
-  const own = await fs.promises.mkdtemp(path.join(objects, FETCH_DIR));
+  const packs = path.join(objects, 'pack');
+  const moved: string[] = [];
+  let own: string | undefined;
   try {
+    // A pack folder that is a link would put them somewhere else.
+    if (isLink(objects) || isLink(packs)) return false;
+    own = await fs.promises.mkdtemp(path.join(objects, FETCH_DIR));
     const env = { GIT_OBJECT_DIRECTORY: own, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects };
     const fetched = await git(repo, ['-c', 'fetch.unpackLimit=1', '-c', 'fetch.writeCommitGraph=false', 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--no-auto-maintenance', name, sha], env);
     if (fetched.timedOut) tooLong.set(key, Date.now() + FETCH_AGAIN_MS);
     if (fetched.code !== 0) return false;
-    const got = (await fs.promises.readdir(path.join(own, 'pack'))).filter((n) => /^pack-[0-9a-f]+\.(pack|rev|idx)$/.test(n));
-    await fs.promises.mkdir(path.join(objects, 'pack'), { recursive: true });
+    const from = path.join(own, 'pack');
+    const got = (await fs.promises.readdir(from)).filter((n) => /^pack-[0-9a-f]+\.(pack|rev|promisor|idx)$/.test(n));
+    await fs.promises.mkdir(packs, { recursive: true });
+    if (isLink(packs)) return false;
     // The .idx last: git reads a pack once its index is there.
-    for (const n of got.sort((a, b) => Number(a.endsWith('.idx')) - Number(b.endsWith('.idx')))) await fs.promises.rename(path.join(own, 'pack', n), path.join(objects, 'pack', n));
+    for (const n of got.sort((a, b) => Number(a.endsWith('.idx')) - Number(b.endsWith('.idx')))) {
+      // Named by what it holds: one already there is the same.
+      if (fs.existsSync(path.join(packs, n))) continue;
+      await fs.promises.rename(path.join(from, n), path.join(packs, n));
+      moved.push(n);
+    }
+    moved.length = 0;
     return await has();
   } catch {
+    // Half of a pack is no use to git and nothing would ever delete it.
+    for (const n of moved) await fs.promises.unlink(path.join(packs, n)).catch(() => undefined);
     return false;
   } finally {
-    await removeTree(own).catch(() => undefined);
+    if (own) await removeTree(own).catch(() => undefined);
   }
 }
 

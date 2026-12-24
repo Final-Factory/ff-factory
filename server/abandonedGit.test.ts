@@ -6,14 +6,13 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { lightClones, FETCH_DIR, leftFiles, STALE_MS } from '../machine/gitLeftFiles.ts';
+import { lightClones, FETCH_DIR, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
 import { AbandonedGitFinder, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
 import type { Proc } from '../machine/unity.ts';
 import { inspectProcs, type ProcFacts } from '../machine/unityReaper.ts';
 import { abandonedGitMode, DAEMON_GIT_ENV, markDaemonGit, type AbandonedGitMode } from './gitTree.ts';
 import { isWindows, run, sleep } from './proc.ts';
-import { useSpawnThread } from './spawnThread.ts';
 
 const ROOT = 'F:\\ffw';
 const T = 1_800_000_000_000;
@@ -222,6 +221,23 @@ test('w11147: files: a half pack, a dead fetch\'s .keep and an own fetch folder 
   assert.deepEqual(await lightClones(c.root), [c.clone]);
   assert.deepEqual(await c.found(), c.LEFT_FILES);
   assert.deepEqual(await c.found({ now: Date.now() }), []);
+  fs.renameSync(c.own, path.join(c.clone, '.git', 'objects', `${FETCH_DIR}a&b c`));
+  assert.deepEqual(await c.found(), c.LEFT_FILES.slice(1), 'a name mkdtemp does not make');
+});
+
+test('w11147: files: a folder that became a link after the look keeps what is behind it', async (t) => {
+  const c = cutOff(t);
+  const left = await leftFiles(c.clone, c.o);
+  const away = `${c.clone}-away`;
+  fs.renameSync(c.clone, away);
+  fs.symlinkSync(away, c.clone, 'junction');
+  const did = await removeLeft(c.clone, left, c.o);
+  assert.ok(did.size === 3 && [...did.values()].every((v) => /^kept/.test(v)), JSON.stringify([...did]));
+});
+
+test('w11147: off Windows a pid another program has now is not ended', { skip: isWindows }, async () => {
+  const did = await endGits('linux', [{ pid: process.pid, startedAt: 0, sub: 'fetch', cmd: 'git fetch origin' }]);
+  assert.match(did.get(process.pid)!, /another process/);
 });
 
 test('w11147: files: a .keep stays when its fetch runs, is another computer\'s, or was made by somebody else', async (t) => {
@@ -276,7 +292,6 @@ async function silent(t: TestContext) {
     srv.closeAllConnections();
     srv.close();
     markDaemonGit(undefined);
-    delete process.env.FF_ABANDONED_GIT;
   });
   execFileSync('git', ['init', '-q', dir]);
   const port = (srv.address() as AddressInfo).port;
@@ -290,32 +305,10 @@ async function silent(t: TestContext) {
   return { dir, url: `http://127.0.0.1:${port}/x.git`, alive };
 }
 
-for (const thread of [false, true]) {
-  test(`w11147: with real git: a fetch that runs out of time ends with its helpers${thread ? ', on the spawn thread' : ''}`, async (t) => {
-    const lines: string[] = [];
-    useSpawnThread(thread, (l) => lines.push(l));
-    t.after(() => useSpawnThread(false, (l) => console.warn(l)));
-    const { dir, url, alive } = await silent(t);
-    process.env.FF_ABANDONED_GIT = 'end';
-    const r = await run('git', ['-C', dir, 'fetch', '--quiet', url], { timeoutMs: 4_000 });
-    assert.equal(r.timedOut, true);
-    assert.equal(r.code, -1);
-    await sleep(1_000);
-    assert.deepEqual(alive(), []);
-    if (isWindows) assert.match(lines.join('\n'), /ran out of time \(pid \d+\) left remote-http pid \d+, \d+ MB in RAM \(\d+ MB private\): ended/);
-  });
-}
-
-test('w11147: with real git, Windows: log leaves the helpers, and the finder\'s own reads prove them abandoned and end them', { skip: !isWindows }, async (t) => {
-  const lines: string[] = [];
-  useSpawnThread(false, (l) => lines.push(l));
+test('w11147: with real git, Windows: a git that ran out of time answers at once, and the finder\'s own reads prove its helpers abandoned and end them', { skip: !isWindows }, async (t) => {
   const { dir, url, alive } = await silent(t);
-  process.env.FF_ABANDONED_GIT = 'log';
   markDaemonGit(dir);
-  // Not awaited: the helpers hold its output open, so it answers once they are gone.
-  const going = run('git', ['-C', dir, 'fetch', '--quiet', url], { timeoutMs: 4_000 });
-  for (let i = 0; i < 60 && !/would be ended/.test(lines.join('\n')); i++) await sleep(500);
-  assert.match(lines.join('\n'), /would be ended/);
+  assert.equal((await run('git', ['-C', dir, 'fetch', '--quiet', url], { timeoutMs: 4_000 })).timedOut, true);
   await sleep(1_000);
   const left = alive();
   assert.ok(left.length >= 2, 'the fault: helpers outlive the git that ran out of time');
@@ -336,7 +329,6 @@ test('w11147: with real git, Windows: log leaves the helpers, and the finder\'s 
   assert.equal(alive().length, left.length);
   const did = await endGits('win32', found);
   assert.ok([...did.values()].every((v) => v === 'ended' || v === 'gone already'), JSON.stringify([...did]));
-  assert.equal((await going).timedOut, true);
   assert.deepEqual(alive(), []);
 });
 
