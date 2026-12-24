@@ -153,6 +153,8 @@ import { seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
+import { McpEditorList } from './mcpEditorList.ts';
+import { takeListings } from './procListings.ts';
 import { takeSpawnCounts, watchSpawns } from '../server/spawnCount.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
@@ -3957,6 +3959,7 @@ export class Daemon {
   private mcpPass: { at: number } | undefined;
   /** w10826: true once an empty status-file scan has been synced, so idle 5s ticks skip spawning `ps`/WMI when no editor status files exist. */
   private mcpFilesWereEmpty = false;
+  private mcpEditorList = new McpEditorList({ list: async () => unityProcesses(await this.procs(), machinePlatformOf(process.platform)), alive: isAlive, now: Date.now });
 
   private async refreshMcpScopesOnce(current: () => boolean) {
     const sandboxes = this.pool.list();
@@ -3975,19 +3978,19 @@ export class Daemon {
       this.mcpEditors = undefined;
       return;
     }
-    let editors: ReturnType<typeof unityProcesses> | undefined;
-    try {
-      editors = unityProcesses(await this.procs(), machinePlatformOf(process.platform));
-    } catch (e) {
-      if (current()) log(`unity mcp: reading the processes: ${(e as Error).message}`);
-    }
-    if (!current()) return;
-    this.mcpEditors = editors;
     // w6595: each sandbox's Library/EditorInstance.json, read off the loop (read in syncMcpScopes, these held it 6.6 s on
     // LothDesktop's busy disk, 2026-11-27 23:00Z).
     const projects = sandboxes.map((sb) => sb.path);
     const pids = await Promise.all(projects.map((p) => editorInstancePidAsync(p)));
     if (!current()) return;
+    let editors: ReturnType<typeof unityProcesses> | undefined;
+    try {
+      editors = await this.mcpEditorList.read(files, sandboxes.map((sb, i) => ({ project: sb.path, pids: [sb.unity.pid, pids[i]] })));
+    } catch (e) {
+      if (current()) log(`unity mcp: reading the processes: ${(e as Error).message}`);
+    }
+    if (!current()) return;
+    this.mcpEditors = editors;
     this.mcpInstancePids = new Map(projects.map((p, i) => [p, pids[i]]));
     await this.syncMcpScopes(files, true, current);
     if (current()) this.mcpFilesWereEmpty = files.length === 0;
@@ -5377,7 +5380,7 @@ export class Daemon {
    * Low-integrity sandbox workers) and forwarded to the portal; skipped when a timing or bench lock is held.
    */
   private usageHistoryBusy = false;
-  private daemonMeter = new DaemonMeter(realDaemonMeterDeps(takeSpawnCounts, () => this.pause.current()));
+  private daemonMeter = new DaemonMeter(realDaemonMeterDeps(takeSpawnCounts, () => this.pause.current(), takeListings));
   private async recordUsageSample() {
     if (this.usageHistoryBusy || process.env.FF_KEEP_AWAKE === 'off') return;
     this.usageHistoryBusy = true;
