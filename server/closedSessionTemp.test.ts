@@ -95,7 +95,7 @@ test('w3656: a closed worker\'s folder stays while it was written lately, a proc
 });
 
 function git(cwd: string, ...a: string[]) {
-  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=main', '-c', 'core.autocrlf=false', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=1+dev@users.noreply.github.com', '-c', 'init.defaultBranch=main', '-c', 'core.autocrlf=false', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
 test('w3656: unpushedWorkWhy counts commits on no remote and stashes, not uncommitted changes or an unreadable git', async (t) => {

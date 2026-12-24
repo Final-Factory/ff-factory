@@ -145,7 +145,6 @@ test('w10337: warn mode, and what is not closed, unused or private, push and rem
   w.s.user = undefined;
   assert.equal(await left({ user: async () => Promise.reject(new Error('ps')) }), 0);
   assert.equal(await left({ guard: () => 'kept' }), 0);
-  assert.equal(await left({ size: async () => 1000 }), 0);
   assert.equal(await left({ root: path.join(w.root, 'elsewhere') }), 0);
   w.s.later = CLOSED_CLONE_LOW_MS + 60_000;
   assert.equal(await left(), 0);

@@ -1238,13 +1238,13 @@ without the files; a pass tries again for a running worker. daemon.json `pausedC
 
 **A closed worker's unpushed clone is saved, then goes (w10337).** A clone in the temp folder of a worker whose requests all closed
 stayed with no age limit when a commit or stash in it was on no remote; on m3 one held 3.95 GB for twelve edited files. Each pass now
-takes those unused for 24 hours (6 while the disk is low) and of 50 MB or more (`machine/closedCloneRescue.ts`, every OS): the edits,
+takes those unused for 24 hours (6 while the disk is low) (`machine/closedCloneRescue.ts`, every OS): the edits,
 untracked files, and the local branches and stashes the remote lacks are pushed to `rescue/move/closed-<session>-…` branches of the clone's own repository
 with the machine's gh login, by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
 repository is not known to be private, when the push fails, when anything in it changed during the push, when only a tag, a note or a ref of its own holds a
 commit, when it holds ignored files other than whole build folders (`target/`, `node_modules/` and the like; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
 fails), or when it has submodules, worktrees or another clone in the install folder that needs it.
-Commits only the reflog names are not saved. A clone whose push landed but that stayed is marked (`.git/ff-rescue-begun`), so the older rule keeps it and a later pass saves the rest. To get work back: `git fetch origin <rescue branch>`. daemon.json `closedCloneRescueMode`: `warn` (the
+Commits only the reflog names are not saved. A clone whose push landed but that stayed is marked (`.git/ff-rescue-begun`), so the older rule keeps it and a later pass saves the rest. To get work back: `git fetch origin <rescue branch>`. A throwaway clone one of our tests left (w10985) is no work and goes with its folder: it has a remote, every remote is a path inside the same `ffa-…` folder with links followed, and every commit in it, stashes and reflogs included, is by a test's identity such as `t@t` (`server/cleanup.ts` `isTestsOwnClone`). daemon.json `closedCloneRescueMode`: `warn` (the
 default) logs `clean-up: would save to a rescue branch and remove …`, `on` does it, `off` does neither.
 
 **A finished worker's bulk goes too (w2223).** On 2026-10-26 LothDesktop's V: clean-up (w2219) freed 0 GB of a 60 GB
