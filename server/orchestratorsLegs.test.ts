@@ -928,7 +928,8 @@ test('w2457: a stopped worker whose report says it waits on an FF Factory change
   await firstTurn(info);
   const w = store.work.get('w1')!;
   // w3 (w2446) waits on w1's report, as blocked_on reports recorded it, while w1's worker sat idle.
-  Object.assign(store.work.get('w3')!, { status: 'blocked', blocked: { kind: 'request', ref: 'w1', on: 'report', what: "w1's worker reporting", at: new Date(clock).toISOString(), by: 'worker zz' } });
+  // Its worker was told so then (told): else the first tick tells it now, a real turn that races the stop faked below.
+  Object.assign(store.work.get('w3')!, { status: 'blocked', blocked: { kind: 'request', ref: 'w1', on: 'report', what: "w1's worker reporting", at: new Date(clock).toISOString(), by: 'worker zz', told: [id] } });
   // w2434 at 03:44 UTC: the line names no open request (w2, closed, is quoted), only FF Factory.
   Object.assign(info, { status: 'stopped', lastActivityAt: new Date(clock - 60_000).toISOString(), lastResult: 'w1: still open: blocked on FF Factory letting lothdesktop grant the exclusive ticket to timed runs (the w2 gate refused two), or lothsahn naming another timing machine', lastResultAt: new Date(clock - 60_000).toISOString() });
   assert.match((await watch.tick()).get('w1') ?? '', /^recorded: the wait on a portal deploy its worker \w+'s report names \(w2457\)/);

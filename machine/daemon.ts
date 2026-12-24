@@ -82,10 +82,10 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
-import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
+import { limitOfWelcome, queueWaitingSessions } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, sweepClosedClones } from './closedCloneRescue.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
-import { SandboxPool, hasLibrary, librarySource, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
+import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
 import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } from './switchHolds.ts';
@@ -153,6 +153,8 @@ import { seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
+import { McpEditorList } from './mcpEditorList.ts';
+import { takeListings } from './procListings.ts';
 import { takeSpawnCounts, watchSpawns } from '../server/spawnCount.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
@@ -679,8 +681,8 @@ export interface DaemonConfig {
   closedCloneRescueMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
-   * seed there and has not for a day (machine/unusedSeed.ts). warn (the default): log it with its size; on: remove it; off:
-   * neither. Takes effect at the daemon's next start.
+   * seed there and has not for a day, an hour while the disk is low (machine/unusedSeed.ts). warn: log it with its size; on (the
+   * default): remove it; off: neither. Takes effect at the daemon's next start.
    */
   unusedSeedMode?: 'off' | 'warn' | 'on';
   /**
@@ -1146,6 +1148,8 @@ export class Daemon {
   private caffeinate?: ChildProcess;
   /** The machine's agent cap (the portal's welcome.maxSessions, w536): its sandboxes' and standing agents mid-turn together. */
   private maxSessions = 3;
+  /** w10894: its agent limit as the portal means it (welcome.agentLimit); undefined from an older portal. */
+  private agentLimit?: number;
   private readonly timers: NodeJS.Timeout[] = [];
   private readonly makeSession: SessionFactory;
   /** Agents run in agent hosts (cfg.agentHosts; tests that give a session factory run them in this process). */
@@ -2805,7 +2809,7 @@ export class Daemon {
           passOpts.step?.('stray temp', {});
           await this.sweepStrayTemp(opts.dryRun);
           passOpts.step?.('library seed', {});
-          await this.sweepUnusedSeed(opts.dryRun);
+          await this.sweepUnusedSeed(low, opts.dryRun);
           await this.trimSeedLibrary(opts.dryRun);
           passOpts.step?.('stopped workers\' clones', {});
           await this.sweepPausedClones(low, opts.dryRun);
@@ -3685,7 +3689,7 @@ export class Daemon {
   private unusedSeedSaid = '';
 
   /** w10337: `<root>/seed/Library` goes when nothing seeds from it (machine/unusedSeed.ts has the rule). Never throws. */
-  private async sweepUnusedSeed(dryRun?: boolean): Promise<void> {
+  private async sweepUnusedSeed(low: boolean, dryRun?: boolean): Promise<void> {
     const root = this.cfg.root;
     const mode = unusedSeedMode(this.cfg.unusedSeedMode);
     if (!root) return;
@@ -3706,6 +3710,7 @@ export class Daemon {
       const source = () => librarySource(this.cfg.repoPath, this.pool.list().map((r) => ({ path: r.path, status: r.status, editorUp: this.pool.editorUp(r.id) })), hasLibrary, this.poolSettings?.librarySeed);
       const d: UnusedSeedDeps = {
         root,
+        low,
         appDir,
         pool: () => this.poolSettings,
         source,
@@ -3944,6 +3949,7 @@ export class Daemon {
   private mcpPass: { at: number } | undefined;
   /** w10826: true once an empty status-file scan has been synced, so idle 5s ticks skip spawning `ps`/WMI when no editor status files exist. */
   private mcpFilesWereEmpty = false;
+  private mcpEditorList = new McpEditorList({ list: async () => unityProcesses(await this.procs(), machinePlatformOf(process.platform)), alive: isAlive, now: Date.now });
 
   private async refreshMcpScopesOnce(current: () => boolean) {
     const sandboxes = this.pool.list();
@@ -3962,19 +3968,19 @@ export class Daemon {
       this.mcpEditors = undefined;
       return;
     }
-    let editors: ReturnType<typeof unityProcesses> | undefined;
-    try {
-      editors = unityProcesses(await this.procs(), machinePlatformOf(process.platform));
-    } catch (e) {
-      if (current()) log(`unity mcp: reading the processes: ${(e as Error).message}`);
-    }
-    if (!current()) return;
-    this.mcpEditors = editors;
     // w6595: each sandbox's Library/EditorInstance.json, read off the loop (read in syncMcpScopes, these held it 6.6 s on
     // LothDesktop's busy disk, 2026-11-27 23:00Z).
     const projects = sandboxes.map((sb) => sb.path);
     const pids = await Promise.all(projects.map((p) => editorInstancePidAsync(p)));
     if (!current()) return;
+    let editors: ReturnType<typeof unityProcesses> | undefined;
+    try {
+      editors = await this.mcpEditorList.read(files, sandboxes.map((sb, i) => ({ project: sb.path, pids: [sb.unity.pid, pids[i]] })));
+    } catch (e) {
+      if (current()) log(`unity mcp: reading the processes: ${(e as Error).message}`);
+    }
+    if (!current()) return;
+    this.mcpEditors = editors;
     this.mcpInstancePids = new Map(projects.map((p, i) => [p, pids[i]]));
     await this.syncMcpScopes(files, true, current);
     if (current()) this.mcpFilesWereEmpty = files.length === 0;
@@ -5364,7 +5370,7 @@ export class Daemon {
    * Low-integrity sandbox workers) and forwarded to the portal; skipped when a timing or bench lock is held.
    */
   private usageHistoryBusy = false;
-  private daemonMeter = new DaemonMeter(realDaemonMeterDeps(takeSpawnCounts, () => this.pause.current()));
+  private daemonMeter = new DaemonMeter(realDaemonMeterDeps(takeSpawnCounts, () => this.pause.current(), takeListings));
   private async recordUsageSample() {
     if (this.usageHistoryBusy || process.env.FF_KEEP_AWAKE === 'off') return;
     this.usageHistoryBusy = true;
@@ -8944,9 +8950,9 @@ export class Daemon {
   /** Latest local queue state (w9530) used by countedIn() to exclude active queue waiters from the mid-turn cap. */
   private lastQueueStats?: { ffuSlots?: FfuSlotsReport; unity?: ReturnType<UnitySlots['report']>; bench?: ReturnType<typeof readBenchState> };
 
-  /** Effective total agent cap on this machine, including w9530 light-folder headroom when a sandbox pool is configured. */
-  private effectiveTotalCap(base = this.maxSessions): number {
-    return totalAgentCap(base, !!this.currentPool());
+  /** This machine's one agent limit (w10894), or the total an older portal means by the base it sends. */
+  private effectiveTotalCap(): number {
+    return limitOfWelcome({ agentLimit: this.agentLimit, maxSessions: this.maxSessions }, !!this.currentPool());
   }
 
   /** The agents runningIn counts, by id, place and state (w5972, w9530): a refusal names them, and the stats carry them (the census). */
@@ -9037,10 +9043,7 @@ export class Daemon {
     if (!spec.sandbox) {
       // No agent works in the main clone (w536); a standing agent works in its own folder, under the machine's cap.
       if (path.resolve(spec.cwd).toLowerCase() === path.resolve(this.cfg.repoPath).toLowerCase()) return "this machine runs workers in sandboxes only: start it in one of this machine's sandboxes";
-      const counted = this.census().midTurn;
-      const all = counted.length;
-      const cap = this.effectiveTotalCap();
-      return all >= cap ? `already ${all} agents mid-turn on this machine, in its sandboxes and standing agents together (its agent cap ${cap}); counted: ${describeCounted(counted)}` : undefined;
+      return agentLimitRefusal(this.census().midTurn, this.effectiveTotalCap());
     }
     const sb = this.pool.list().find((s) => s.id === spec.sandbox) ?? (isLightId(spec.sandbox) ? this.light.list().find((s) => s.id === spec.sandbox) : undefined);
     if (!sb) return `no sandbox "${spec.sandbox}" on this machine`;
@@ -9049,17 +9052,7 @@ export class Daemon {
     const max = this.poolSettings?.maxAgentsPerSandbox ?? this.cfg.sandboxes?.maxAgentsPerSandbox ?? 2;
     const inThis = this.countedIn(sb.id);
     if (inThis.length >= max) return `already ${max} agents mid-turn in sandbox ${sb.id} (max_agents_per_sandbox); counted: ${describeCounted(inThis)}`;
-    const inSandboxes = this.countedIn('*');
-    const pool = this.currentPool();
-    const baseMax = pool?.maxAgents;
-    const totalMax = baseMax !== undefined ? totalAgentCap(baseMax, true) : undefined;
-    const totalWhy = totalAgentsRefusal(inSandboxes.length, totalMax !== undefined ? { maxAgents: totalMax } : pool, inSandboxes);
-    if (totalWhy) return totalWhy;
-    if (!isLightId(sb.id) && baseMax !== undefined && totalMax !== undefined && totalMax > baseMax) {
-      const inGame = inSandboxes.filter((a) => !a.sandbox || !isLightId(a.sandbox));
-      return totalAgentsRefusal(inGame.length, { maxAgents: baseMax }, inGame);
-    }
-    return undefined;
+    return agentLimitRefusal(this.census().midTurn, this.effectiveTotalCap());
   }
 
   /** The pool settings the portal last sent (welcome). */
@@ -9346,6 +9339,7 @@ export class Daemon {
       case 'welcome': {
         // The machine's agent cap (w536; a portal before it sent the old main-clone max_agents here).
         this.maxSessions = msg.maxSessions;
+        this.agentLimit = msg.agentLimit;
         this.lightLimit = msg.lightLimit;
         if (msg.resumable) this.resumable = new Set(msg.resumable);
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);

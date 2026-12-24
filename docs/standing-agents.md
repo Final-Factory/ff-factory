@@ -40,7 +40,7 @@ Stored in `data/state.json` (`StandingAgent` in `shared/types.ts`), in the porta
   NOTES.md, end with a summary"). When the turn ends, the server stops the process. Between runs
   the agent is asleep and does not count toward its machine's agent cap. During a run it does: the cap counts the
   machine's sandbox agents and standing agents mid-turn together (w536, `agentCap` in `server/machines.ts`:
-  `max_sandbox_agents`, else every sandbox full; 2 on a machine without sandboxes).
+  its agent limit, `machine_settings` `agentLimit`, w10894).
 - **No overlap.** An agent has at most one pending or active run. A schedule tick that comes due
   while a run is active is recorded as `skipped (previous run still going)`.
 - **Limit full.** A due run is queued (dashboard: "Queued for a slot"; w643: capacity is Queued, its machine offline

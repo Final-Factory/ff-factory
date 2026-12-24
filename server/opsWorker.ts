@@ -891,6 +891,8 @@ export const opsWorkRule = (ids: readonly string[]) =>
 /** An ssh target and a root folder that may be put into a shell command (no spaces, no quotes). */
 export const SAFE_TARGET = /^[\w@.\-]+$/;
 export const SAFE_ROOT = /^[\w:\\/. \-]+$/;
+/** A root folder that may stand unquoted in a shell command: SAFE_ROOT's characters and no white space. */
+export const shellSafeRoot = (root: unknown): root is string => typeof root === 'string' && SAFE_ROOT.test(root) && !/\s/.test(root);
 
 /** The [machine update] message an update over the daemon's link ends with (w1596): what its job did, the installer's lines. Exported for tests. */
 export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdateReport, growEvent?: GrowEvent): string {
@@ -1074,6 +1076,8 @@ export const installerUrl = (commit: string, platform?: string) => `https://raw.
 function installerRemote(m: { root: string; platform?: string }, commit: string, mode: string, extra = ''): string {
   // w5516: only a full commit id pins anything; a branch or a short id would let whatever is on GitHub then run.
   if (!FULL_COMMIT.test(commit)) throw new Error(`the installer is pinned to a full 40-character commit id, not "${commit}" (w5516)`);
+  // w8916: the root folder is what the machine's daemon reported; only a plain path goes into a command a shell reads.
+  if (!shellSafeRoot(m.root)) throw new Error('the root folder has characters that are not passed to a shell (w8916)');
   return m.platform === 'win32'
     ? `powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm ${installerUrl(commit, 'win32')}))) ${mode} -Ref ${commit} -Root ${m.root}${extra ? ` ${extra}` : ''}"`
     : `bash -c "$(curl -fsSL ${installerUrl(commit)})" -- ${mode} --ref ${commit} --root ${m.root}${extra ? ` ${extra}` : ''}`;

@@ -10,7 +10,7 @@ import https from 'node:https';
 import type net from 'node:net';
 import type stream from 'node:stream';
 import type { Auth } from './auth.ts';
-import { HUB_USER, signHeaders, type Reach } from './cellIdentity.ts';
+import { HUB_USER, NO_SUCH_CALL, signHeaders, type Reach } from './cellIdentity.ts';
 import { clientAddress } from './clientAddress.ts';
 import { BADGE_MAX_AGE_MS, checkBadgeAnswer, checkNoticesAnswer, NOTICE_MAX_AGE_MS, relayedNotice } from './cellNotices.ts';
 import { checkMasterOutboxAnswer, type OutboxMasterMessage } from '../shared/masterMessage.ts';
@@ -1064,9 +1064,10 @@ export class CellProxy {
 
   /**
    * w10801: Ask a cell to trigger an immediate `--only <cell>` update-all roll (POST /internal/cell-update).
-   * Cells running code older than w10801 answer 404 (logged quietly; their scheduled task still rolls them).
+   * A cell older than w10801 has no such call and says so (`oldCell`; its scheduled updater still rolls it). Any other
+   * refusal, a 404 for another reason included, is logged with its status and the cell's own reason (w10938).
    */
-  async triggerCellUpdate(cellId: string, opts: { sha?: string; immediate?: boolean } = {}): Promise<{ ok: boolean; status: number; body: string }> {
+  async triggerCellUpdate(cellId: string, opts: { sha?: string; immediate?: boolean } = {}): Promise<{ ok: boolean; status: number; body: string; oldCell?: boolean }> {
     const cell = this.d.projects.cellOf(cellId);
     if (!cell) return { ok: false, status: 404, body: 'no cell' };
     const body = { ...(opts.sha ? { sha: opts.sha } : {}), immediate: opts.immediate ?? true };
@@ -1075,11 +1076,12 @@ export class CellProxy {
       this.log(`cell ${cell.id}: triggered on-demand cell update${opts.sha ? ` for ${opts.sha.slice(0, 9)}` : ''}`);
       return { ok: true, status: r.status, body: r.body };
     }
-    if (r.status === 404) {
+    const error = (parsed(r.body) as { error?: unknown } | undefined)?.error;
+    if (r.status === 404 && error === NO_SUCH_CALL) {
       this.log(`cell ${cell.id}: POST /internal/cell-update answered 404 (cell runs code older than w10801; scheduled updater will roll it)`);
-      return { ok: false, status: 404, body: r.body };
+      return { ok: false, status: 404, body: r.body, oldCell: true };
     }
-    this.log(`cell ${cell.id}: POST /internal/cell-update failed (${r.status || 'unreachable'}): ${r.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+    this.log(`cell ${cell.id}: POST /internal/cell-update failed (${r.status || 'unreachable'}): ${(typeof error === 'string' ? error : r.body).replace(/\s+/g, ' ').slice(0, 400)}`);
     return { ok: false, status: r.status, body: r.body };
   }
 

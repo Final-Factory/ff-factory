@@ -254,7 +254,7 @@ function sweep(sessions: SessionInfo[], work: WorkItem[], drop: (cleared?: strin
       drops.push(cleared);
       return drop(cleared);
     },
-    lightSaving: (m: string, id: string) => k.f.standing(m, id),
+    lightSaving: () => k.f.standings(),
     lightUnsaved: (m: string, sb: MachineSandbox, why: string) => k.f.kept(m, sb, why),
   } as unknown as ConstructorParameters<typeof PlaceAgain>[0]);
   const tick = async (later = 0) => {
@@ -615,4 +615,18 @@ test('w10896: "warn" deletes nothing the plain check would keep', async (t) => {
   assert.match(r.why, /uncommitted or untracked/);
   assert.equal(r.state, undefined);
   await c.store().remove('agent1', { over: true });
+});
+
+test('w10896: many folders are asked about with one read of the ledger, and only the requests about folders are looked into', () => {
+  const ref = { machine: 'pc', folder: 'agent1', mark: MARK, session: 's1' };
+  const other = item('w1');
+  Object.defineProperty(other, 'done', { get: () => assert.fail('a request about no folder was looked into') });
+  const k = saves([other, item('w9', { folderSave: ref, done: doneSaying(clearedLine('pc', 'agent1', MARK)) }), item('w8', { folderSave: { ...ref, folder: 'agent2' }, status: 'active' })]);
+  let reads = 0;
+  const deps = (k.f as unknown as { d: { work: () => WorkItem[] } }).d;
+  const work = deps.work;
+  deps.work = () => (reads++, work());
+  const of = k.f.standings();
+  assert.deepEqual([of('pc', 'agent1'), of('pc', 'agent2'), of('pc', 'agent3')], [{ cleared: MARK }, { open: 'w8' }, {}]);
+  assert.equal(reads, 1);
 });

@@ -8,7 +8,7 @@ import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
-import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, replacedKey, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
+import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, matchMachineToken, readMachineTokens, replacedKey, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
 import { gitExecFileSync } from './safeGit.ts';
@@ -39,7 +39,7 @@ import { branchProblem, normalizePurpose, slugify } from './sandboxes.ts';
 import { gameSandboxes, lightFolders } from '../shared/sandboxKind.ts';
 import { lightLeftOf } from './folderSaves.ts';
 import { isLightId, lightName } from '../machine/lightFolders.ts';
-import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
+import { queueWaitingSessions } from '../shared/agentBudget.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
 import { openPr } from './gitStatus.ts';
 import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type SessionOwner } from './resumable.ts';
@@ -193,7 +193,7 @@ export const INTERRUPT_ANSWER_MS = { value: 30_000 };
 export const RESUME_DELAY_MS = { value: 3000 };
 
 /**
- * The daemon's refusals of a start at an agent cap (machine/daemon.ts startRefusal, machine/sandboxes.ts totalAgentsRefusal):
+ * The daemon's refusals of a start at an agent cap (machine/daemon.ts startRefusal, machine/sandboxes.ts agentLimitRefusal, totalAgentsRefusal before w10894):
  * the machine's sandboxes at max_sandbox_agents, a sandbox at max_agents_per_sandbox, the machine at its agent cap. A
  * capacity wait, queued again by the portal (w3597), never a failure. w8913 S3: and any refusal of the machine's admission
  * (machine/childAdmission.ts: its parent daemon's total, a project's cap or reserve, its pause or bench hold), a child's or
@@ -244,8 +244,8 @@ export interface SandboxLimits {
   maxUnity?: number;
   diskWarnGB?: number;
   diskCriticalGB?: number;
-  /** Live agents across all its sandboxes (unset: no total). */
-  maxSandboxAgents?: number;
+  /** Its agent limit (w10894, Machine.agentLimit): the agents mid-turn on it at once, of every kind. */
+  agentLimit?: number;
 }
 
 /** A machine's pool extras (docs/beast-machine.md): the Library seed, editor priority and the folders never to touch. */
@@ -313,7 +313,7 @@ export function poolSettingsOf(m: Pick<Machine, 'sandboxRoot'> & SandboxLimits &
     maxUnity: m.maxUnity ?? 2,
     diskWarnGB: warn,
     diskCriticalGB: Math.min(m.diskCriticalGB ?? DISK_CRITICAL_GB_DEFAULT, warn),
-    ...(m.maxSandboxAgents !== undefined ? { maxAgents: m.maxSandboxAgents } : {}),
+    ...(m.agentLimit !== undefined ? { maxAgents: m.agentLimit } : {}),
     ...(m.librarySeed ? { librarySeed: m.librarySeed } : {}),
     ...(m.librarySeedCopy ? { librarySeedCopy: m.librarySeedCopy } : {}),
     ...(m.librarySeedGB !== undefined ? { librarySeedGB: m.librarySeedGB } : {}),
@@ -333,13 +333,45 @@ export function poolSettingsOf(m: Pick<Machine, 'sandboxRoot'> & SandboxLimits &
 export const STANDING_CAP_NO_POOL = 2;
 
 /**
- * A machine's one live-agent cap (w536): the agents mid-turn in its sandboxes and its standing agents together. With a
- * pool it is max_sandbox_agents, else every sandbox full (max_sandboxes x max_agents_per_sandbox).
+ * A machine's one agent limit (w536, w10894): the agents mid-turn on it, each taking one slot, in a game sandbox, in a light
+ * agent folder or standing. Its record's agentLimit, which every machine with sandboxes gets when its pool is first known
+ * (pinAgentLimit) and machine_settings changes; until then, defaultAgentLimit.
  */
 export function agentCap(m: Pick<Machine, 'sandboxRoot'> & SandboxLimits & PoolExtras): number {
   if (m.playOnly?.trim()) return 0; // w1946: it runs no agent at all, standing ones included
-  const pool = poolSettingsOf(m);
-  return pool ? (pool.maxAgents ?? pool.maxSandboxes * pool.maxAgentsPerSandbox) : STANDING_CAP_NO_POOL;
+  return m.agentLimit ?? defaultAgentLimit(m);
+}
+
+/** w10894: a machine with sandboxes and no agent limit yet gets its own, so its sandbox counts never decide it later. */
+export function pinAgentLimit(m: Machine): void {
+  if (m.agentLimit === undefined && poolSettingsOf({ ...m, playOnly: undefined })) m.agentLimit = defaultAgentLimit(m);
+}
+
+/**
+ * w10894: gives `m` its agent limit from the settings before it, once; returns what changed, or undefined. Every machine
+ * starts at the cap its game sandbox work had: its max_sandbox_agents, else every sandbox full. Neither its game work nor its
+ * total (twice that, with light agents) can then rise before someone sets a limit (lothsahn: BEAST and LothLaptop "have CPU
+ * issues, so we don't want to drastically increase their load"); from then on machine_settings agentLimit changes it. A cell's record (`cell`)
+ * keeps the cap its hub gave it. maxSandboxAgents stays in the record for a rolled-back portal.
+ */
+export function migrateAgentLimit(m: Machine, cell: boolean): string | undefined {
+  if (m.agentLimit !== undefined) return undefined;
+  if (cell) {
+    if (m.maxSandboxAgents === undefined) return undefined;
+    m.agentLimit = m.maxSandboxAgents;
+    return `${m.id} ${m.agentLimit}`;
+  }
+  const pool = poolSettingsOf({ ...m, playOnly: undefined }); // a play-only computer's too, for when that is cleared
+  if (!pool) return undefined; // no sandboxes: STANDING_CAP_NO_POOL, or its installer's hello pins it (adoptLayout)
+  const total = m.maxSandboxAgents ?? pool.maxSandboxes * pool.maxAgentsPerSandbox;
+  m.agentLimit = Math.min(total, SANDBOX_LIMIT_BOUNDS.agentLimit[1]);
+  return `${m.id} ${m.agentLimit}`;
+}
+
+/** The limit a machine has when nobody set one (machine_settings agentLimit default): every sandbox full, or STANDING_CAP_NO_POOL. */
+export function defaultAgentLimit(m: Pick<Machine, 'sandboxRoot'> & SandboxLimits & PoolExtras): number {
+  const pool = poolSettingsOf({ ...m, playOnly: undefined });
+  return pool ? pool.maxSandboxes * pool.maxAgentsPerSandbox : STANDING_CAP_NO_POOL;
 }
 
 /**
@@ -455,7 +487,7 @@ export function limitOptions(opts: SandboxLimits, prev: SandboxLimits | undefine
   };
   // The bounds are shared with the machine config's (w7002, shared/machineConfig.ts SANDBOX_LIMIT_BOUNDS).
   const b = SANDBOX_LIMIT_BOUNDS;
-  const out = { maxSandboxes: pick('maxSandboxes', ...b.maxSandboxes), maxAgentsPerSandbox: pick('maxAgentsPerSandbox', ...b.maxAgentsPerSandbox), maxUnity: pick('maxUnity', ...b.maxUnity), diskWarnGB: pick('diskWarnGB', ...b.diskWarnGB), diskCriticalGB: pick('diskCriticalGB', ...b.diskCriticalGB), maxSandboxAgents: pick('maxSandboxAgents', ...b.maxSandboxAgents) };
+  const out = { maxSandboxes: pick('maxSandboxes', ...b.maxSandboxes), maxAgentsPerSandbox: pick('maxAgentsPerSandbox', ...b.maxAgentsPerSandbox), maxUnity: pick('maxUnity', ...b.maxUnity), diskWarnGB: pick('diskWarnGB', ...b.diskWarnGB), diskCriticalGB: pick('diskCriticalGB', ...b.diskCriticalGB), agentLimit: pick('agentLimit', ...b.agentLimit) };
   if (out.diskWarnGB !== undefined && out.diskCriticalGB !== undefined && out.diskCriticalGB > out.diskWarnGB) throw new Error('disk_critical_gb must not be above disk_warn_gb');
   return out;
 }
@@ -656,6 +688,18 @@ export class MachineManager {
       const text = `[machines] max_agents is gone (w536): workers run in sandboxes only and standing agents count against the machine's agent cap; dropped it from ${dropped.join(', ')}`;
       setImmediate(() => (this.report ? this.report(text) : console.log(text)));
     }
+    // w10894: one agent limit per machine, from the settings before it.
+    const limited: string[] = [];
+    for (const m of store.machines.values()) {
+      const was = migrateAgentLimit(m, !!cfg.cellMode);
+      if (!was) continue;
+      store.putMachine(m);
+      limited.push(was);
+    }
+    if (limited.length) {
+      const text = `[machines] one agent limit per computer (w10894), every agent takes one slot: ${limited.join(', ')}`;
+      setImmediate(() => (this.report ? this.report(text) : console.log(text)));
+    }
     // Labels set before w575 (a worker's set_label, set_sandbox_label) give way to the sandbox's name.
     for (const m of store.machines.values()) {
       if (!m.sandboxes?.some((sb) => sb.purpose !== sb.id)) continue;
@@ -852,7 +896,7 @@ export class MachineManager {
       maxSandboxes: m.maxSandboxes,
       maxAgentsPerSandbox: m.maxAgentsPerSandbox,
       maxUnity: m.maxUnity,
-      maxSandboxAgents: m.maxSandboxAgents,
+      agentLimit: m.agentLimit,
       diskWarnGB: m.diskWarnGB,
       diskCriticalGB: m.diskCriticalGB,
       librarySeed: m.librarySeed,
@@ -2398,7 +2442,7 @@ export class MachineManager {
       const here = this.runningIn(m.id, sbId);
       if (here >= max) return `${here} agents mid-turn in sandbox ${m.id}/${sbId} (max_agents_per_sandbox ${max})`;
     } else if (this.mainCloneRefusal(m, s.info.kind)) return undefined; // refused outright by dispatchSend: no queue for it
-    return this.capFull(m, { light: !!sbId && isLightId(sbId) });
+    return this.capFull(m);
   }
 
   /** w5972: each machine's daemon's census against the portal's own count, warn only. */
@@ -2459,19 +2503,6 @@ export class MachineManager {
     return n;
   }
 
-  /** Active mid-turn agents in game sandboxes and standing agents on `id` (excludes light agent folders, w9530). */
-  gameMidTurnTotal(id: string) {
-    const c = this.liveCountsOf(id);
-    if (c) return c.gameTotal;
-    const waiting = this.queueWaiting(id);
-    let n = 0;
-    for (const s of this.sessions.sessions.values()) {
-      const sb = s.info.machineSandbox;
-      if (s.info.machineId === id && sb !== '' && (!sb || !isLightId(sb)) && (isMidTurn(s.info) || this.isStarting(s)) && !waiting.has(s.info.id)) n++;
-    }
-    return n;
-  }
-
   /**
    * w6513: within a drain pass (SessionManager.placementPass, wired by Agents), the mid-turn counts of runningIn and
    * midTurnTotal for every machine, counted in one walk of the sessions the first time a pass asks and kept until what
@@ -2523,31 +2554,22 @@ export class MachineManager {
         const mid = s.info.machineId;
         if (!mid || !(isMidTurn(s.info) || this.isStarting(s)) || waitingFor(mid).has(s.info.id)) continue;
         let c = pass.of.get(mid);
-        if (!c) pass.of.set(mid, (c = { total: 0, gameTotal: 0, inSandboxes: 0, bySandbox: new Map() }));
+        if (!c) pass.of.set(mid, (c = { total: 0, inSandboxes: 0, bySandbox: new Map() }));
         const sb = s.info.machineSandbox;
         c.bySandbox.set(sb, (c.bySandbox.get(sb) ?? 0) + 1);
         if (sb) c.inSandboxes++;
-        if (sb !== '') {
-          c.total++;
-          if (!sb || !isLightId(sb)) c.gameTotal++;
-        }
+        if (sb !== '') c.total++;
       }
     }
     return pass.of.get(id) ?? NO_LIVE;
   }
 
-  /** Why `m` is at its agent cap (agentCap / totalAgentCapOf), or undefined. */
-  capFull(m: Machine, opts?: { light?: boolean }): string | undefined {
+  /** Why `m` is at its agent limit (agentCap), or undefined. A new start and a resume both ask it, whatever folder it runs in. */
+  capFull(m: Machine): string | undefined {
     const others = this.othersCounted(m.id);
     const all = this.midTurnTotal(m.id) + others;
-    const baseCap = agentCap(m);
-    const totalCap = this.totalAgentCapOf(m);
-    if (all >= totalCap) return `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${totalCap})`;
-    if (!opts?.light && totalCap > baseCap) {
-      const game = this.gameMidTurnTotal(m.id) + others;
-      if (game >= baseCap) return `${game} agents mid-turn on ${m.id}, in sandboxes and standing agents together${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${baseCap})`;
-    }
-    return undefined;
+    const cap = agentCap(m);
+    return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${cap})` : undefined;
   }
 
   /** w8913 S4: the other projects' agents mid-turn on `id` that placement here counts against its cap (none in a cell). */
@@ -2574,7 +2596,9 @@ export class MachineManager {
   register(m: Omit<Machine, 'online' | 'sessionIds' | 'createdAt'> & Partial<Pick<Machine, 'sessionIds' | 'createdAt'>>): { machine: Machine; token: string } {
     if (!MACHINE_ID.test(m.id)) throw new Error(`machine id "${m.id}" must be lower-case letters, digits and dashes`);
     const prev = this.store.machines.get(m.id);
-    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.ffuSlotCount ? { ffuSlotCount: prev.ffuSlotCount } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...m };
+    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.ffuSlotCount ? { ffuSlotCount: prev.ffuSlotCount } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...(prev?.limitSettings ? { limitSettings: prev.limitSettings } : {}), ...m };
+    // A new record gets its limit here, so the next start's migrateAgentLimit (for records from before w10894) leaves it.
+    if (!this.cfg.cellMode) pinAgentLimit(machine);
     const token = stageMachineToken(this.cfg.dataDir, m.id);
     this.store.putMachine(machine);
     return { machine, token };
@@ -2584,6 +2608,24 @@ export class MachineManager {
     const m = this.require(id);
     Object.assign(m, patch);
     this.store.putMachine(m);
+    return m;
+  }
+
+  /**
+   * w10894: sets machine `id`'s agent limit, `count` or its default, with who and why (machine_settings). Placement and every
+   * resume read the record at once; a linked daemon gets it in a welcome (no restart), its config file too (w7002), an offline
+   * one when it links. Nobody is ended by it. A later setting of this kind (w10899's FFU build slots) goes beside it.
+   */
+  setAgentLimit(id: string, count: number | 'default', why: string, by: string, at: string): Machine {
+    const m = this.require(id);
+    const limit = count === 'default' ? defaultAgentLimit(m) : count;
+    const [min, max] = SANDBOX_LIMIT_BOUNDS.agentLimit;
+    if (!Number.isInteger(limit) || limit < min || limit > max) throw new Error(`agentLimit must be a whole number from ${min} to ${max}`);
+    m.limitSettings = { ...(m.limitSettings ?? {}), agentLimit: { count: limit, why, by, at } };
+    m.agentLimit = limit;
+    this.store.putMachine(m);
+    this.syncMachineConfig(m);
+    this.links.get(m.id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
     return m;
   }
 
@@ -2682,12 +2724,8 @@ export class MachineManager {
   private credential(header: string | undefined): { id: string; hash: string; staged: boolean } | undefined {
     const m = BEARER.exec(header ?? '');
     if (!m) return undefined;
-    const t = this.tokens();
-    const got = createHash('sha256').update(m[1]).digest();
-    const same = (want: string | undefined) => !!want && timingSafeEqual(Buffer.from(want, 'hex'), got);
-    if (same(t[m[2]])) return { id: m[2], hash: t[m[2]], staged: false };
-    if (same(t[stagedKey(m[2])])) return { id: m[2], hash: t[stagedKey(m[2])], staged: true };
-    return undefined;
+    const hit = matchMachineToken(this.tokens(), m[2], m[1]);
+    return hit && { id: m[2], ...hit };
   }
 
   /**
@@ -2807,6 +2845,7 @@ export class MachineManager {
       ...(!local && prev?.daemonExtras ? { daemonExtras: prev.daemonExtras } : {}),
       ...dirs,
       ...limits,
+      ...(prev?.maxSandboxAgents !== undefined ? { maxSandboxAgents: prev.maxSandboxAgents } : {}), // for a rolled-back portal (w10894)
     });
     // The portal's own host keeps its main clone (the base clone): a redeploy's probe would pick the shortest clone it
     // finds, which on BEAST could be the live game's checkout.
@@ -3434,7 +3473,7 @@ export class MachineManager {
     const pool = m.sandboxRoot || !m.root ? poolSettingsOf(m) : undefined;
     const { ids: resumable, wakes, owners, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
     this.sentResumable.set(m.id, key);
-    return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
+    return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
@@ -4552,8 +4591,7 @@ export class MachineManager {
   }
 
   /**
-   * w9530: whether `machineId`'s daemon supports the higher light-agent total cap (`totalAgentCap`) and excludes active
-   * local queue waiters from its mid-turn count (`hello.lightCap`). Stays false on older daemons so starts are never refused.
+   * w9530: whether `machineId`'s daemon excludes active local queue waiters from its mid-turn count (`hello.lightCap`). Stays false on older daemons so starts are never refused.
    */
   offersLightCap(machineId: string): boolean {
     return this.offersLight(machineId) && this.hellos.get(machineId)?.lightCap === true;
@@ -4562,11 +4600,6 @@ export class MachineManager {
   /** w10659: whether `machineId`'s daemon checks a folder it retires for all a new clone would lack (`hello.lightRetire`). */
   offersLightRetire(machineId: string): boolean {
     return this.offersLight(machineId) && this.hellos.get(machineId)?.lightRetire === true;
-  }
-
-  /** w9530: total mid-turn agent cap on `m`, including light-agent headroom when its daemon advertises `lightCap`. */
-  totalAgentCapOf(m: Machine): number {
-    return totalAgentCap(agentCap(m), this.offersLightCap(m.id));
   }
 
   /** w9530: sessions actively waiting in a local resource queue on `machineId` (excluded from mid-turn count when `offersLightCap`). */
@@ -5327,11 +5360,12 @@ export function adoptLayout(m: Machine, layout: NonNullable<Extract<FromDaemon, 
       maxUnity: m.maxUnity ?? pool.maxUnity,
       diskWarnGB: m.diskWarnGB ?? pool.diskWarnGB,
       diskCriticalGB: m.diskCriticalGB ?? pool.diskCriticalGB,
-      ...(m.maxSandboxAgents === undefined && pool.maxAgents !== undefined ? { maxSandboxAgents: pool.maxAgents } : {}),
+      agentLimit: m.agentLimit ?? pool.maxAgents,
       ...(pool.librarySeed && (moved || !m.librarySeed) ? { librarySeed: pool.librarySeed } : {}),
     });
     // A root that moved onto its Dev Drive (w1070) brings its seed's copy mode with it: a block clone there.
     if (moved && pool.librarySeedCopy) m.librarySeedCopy = pool.librarySeedCopy;
+    pinAgentLimit(m);
   }
   // Protected paths in the old root are the same places in the new one (w1070), but for what stayed where it was: a root on its
   // Dev Drive keeps the daemon's folder in the old one (layout.appDir there).
@@ -5468,8 +5502,7 @@ export function fenceReportOf(raw: unknown): WorkerFenceReport | undefined {
 /** w6513: one machine's mid-turn agents (MachineManager.liveCountsOf): per sandbox (undefined: standing agents), in any sandbox, and all. */
 interface LiveCounts {
   total: number;
-  gameTotal: number;
   inSandboxes: number;
   bySandbox: Map<string | undefined, number>;
 }
-const NO_LIVE: LiveCounts = { total: 0, gameTotal: 0, inSandboxes: 0, bySandbox: new Map() };
+const NO_LIVE: LiveCounts = { total: 0, inSandboxes: 0, bySandbox: new Map() };

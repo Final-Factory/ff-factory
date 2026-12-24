@@ -225,7 +225,7 @@ async function gpuNow(memTotalBytes: number): Promise<ProbeResult<HostStats['gpu
 
 /**
  * Windows' commit charge (w6411): what processes have committed against RAM plus the page file, and that limit, in
- * bytes, from Win32_PerfRawData_PerfOS_Memory (the counters \Memory\Committed Bytes and \Memory\Commit Limit). A
+ * bytes, from Win32_PerfRawData_PerfOS_Memory when typeperf does not give them (the counters \Memory\Committed Bytes and \Memory\Commit Limit). A
  * computer can run out of commit while its RAM still shows room (BEAST, 2026-11-27, w6409: 127.8 GB committed of 127.8).
  */
 export const WIN_COMMIT_SCRIPT = '$m = Get-CimInstance Win32_PerfRawData_PerfOS_Memory -Property CommittedBytes,CommitLimit; "$($m.CommittedBytes) $($m.CommitLimit)"';
@@ -239,7 +239,28 @@ export function parseWinCommit(out: string, at = Date.now()): HostStats['commit'
   return limitBytes > 0 && committedBytes <= limitBytes * 1.01 ? { committedBytes, limitBytes, at } : undefined;
 }
 
+/**
+ * w10912: the same two counters through typeperf, a small program every Windows has: no PowerShell and no WMI query, which
+ * six daemons and five portals on BEAST made 22 times a minute between them (measured 2026-12-24).
+ */
+export const TYPEPERF_COMMIT_ARGS = ['\\Memory\\Committed Bytes', '\\Memory\\Commit Limit', '-sc', '1'];
+
+/** typeperf's one sample line, `"<time>","<committed>","<limit>"`; undefined for anything else (its errors, a localized Windows). */
+export function parseTypeperfCommit(out: string, at = Date.now()): HostStats['commit'] {
+  const m = /^"[^"]*\d[^"]*","(\d+)(?:[.,]\d+)?","(\d+)(?:[.,]\d+)?"\s*$/m.exec(out);
+  return m ? parseWinCommit(`${m[1]} ${m[2]}`, at) : undefined;
+}
+
+const TYPEPERF_RETRY_MS = 60 * 60_000;
+let typeperfOffUntil = 0;
+
 async function winCommitNow(): Promise<ProbeResult<HostStats['commit']>> {
+  if (Date.now() >= typeperfOffUntil) {
+    const t = await runOffThread('typeperf.exe', TYPEPERF_COMMIT_ARGS, 15_000);
+    const value = t.code === 0 ? parseTypeperfCommit(t.stdout) : undefined;
+    if (value) return { value, timedOut: false };
+    typeperfOffUntil = Date.now() + TYPEPERF_RETRY_MS;
+  }
   const r = await runOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WIN_COMMIT_SCRIPT], 15_000);
   return { value: r.code === 0 ? parseWinCommit(r.stdout) : undefined, timedOut: r.timedOut };
 }
