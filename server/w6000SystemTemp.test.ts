@@ -151,7 +151,7 @@ const CENSUS: Record<string, [number, string]> = {
   'server/agyQuery.ts': [2, "w8912: mkdtemp for an agy session's sign-in copy, in the run's own TMPDIR/TEMP (a worker's ffa- folder inside the root); os.tmpdir() only for a run with neither; removed when the session closes"],
   'server/agyAccounts.ts': [2, "mkdtemp in the portal's data folder (cfg.dataDir): the agy download's stage and each Antigravity CLI sign-in's own HOME (w8013), removed after use"],
   'server/sessionGit.ts': [9, "w8269: comments on Git Bash's /tmp mount, and '/tmp' as cygpath's msys path argument (probeSessionTmp asks which Windows folder a session's /tmp is); nothing is written there"],
-  'machine/daemonTemp.ts': [16, 'the move itself: reads os.tmpdir() to keep it in FF_SYSTEM_TMPDIR, and names it in comments and log lines; defines systemTempDir, systemTempEnv and editorSystemTempEnv'],
+  'machine/daemonTemp.ts': [15, 'the move itself: reads os.tmpdir() to keep it in FF_SYSTEM_TMPDIR, and names it in comments and log lines; defines systemTempDir, systemTempEnv and editorSystemTempEnv'],
   'machine/benchQueue.ts': [1, 'a bench status file with no root (w5834): os.tmpdir(), the daemon\'s own <root>/tmp-daemon once moved'],
   'machine/daemon.ts': [4, 'a comment; the Git Bash /tmp kept from clean-up (reads, with systemTempDir()); writer: agentTempRoot\'s no-temp_dir default, the system temp as before w6000 (an install always sets temp_dir to <root>/tmp, so only a hand-made daemon.json without it lands there)'],
   'machine/lfsUnlink.ts': [2, "w8365: a header comment, and the LFS unlink sweep's scratch folder default, os.tmpdir(): the daemon's own <root>/tmp-daemon once moved, on the sandboxes' volume and closed to workers (w8387 point 2)"],
