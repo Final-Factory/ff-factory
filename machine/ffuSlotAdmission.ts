@@ -20,6 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeFresh } from '../server/fsLink.ts';
+import { FFU_COLD_BUILD_GB } from '../shared/capacity.ts';
 import { DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
 
 /**
@@ -27,7 +28,7 @@ import { DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
  * w8623: 11-14 GB into a fresh target; 28-32 GB into m3's three slot targets in 22-40 min): the top of that range. A GUESS on
  * every other machine (Windows and Linux targets differ in debug info and binary sizes); the warn lines are there to check it.
  */
-export const FFU_COLD_BUILD_GB = 14;
+export { FFU_COLD_BUILD_GB } from '../shared/capacity.ts';
 /**
  * w10356: what a hand-over to another branch writes at least, in GB, however full the target is: cargo keeps the last branch's
  * units beside the new ones. MEASURED ON M5 on 2026-12-23, target sizes at the take and one to four hours later: slot1 9.7 to

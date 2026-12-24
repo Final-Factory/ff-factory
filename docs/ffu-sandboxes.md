@@ -754,6 +754,14 @@ the daemon (the file reaches running agents); a unit swept by mistake is rebuilt
 while it is asking (seen within 3 minutes of the slot report, w10337): one that stopped keeps its place in line for 30 minutes,
 but no longer holds the computer back. The take itself still judges the disk (below).
 
+**Builds that have started reserve the disk they still have to write (w10337).** On m3 on 2026-12-24 three workers placed
+within 6 seconds were each given an empty slot at 39.1 GB free with "no other build writing", and their builds took the disk to
+8 GB. The daemon takes a worker's slot before the worker starts, so the running list in cleanup-facts.json did not name the
+other holders, and the take's sum left them out. A holder whose take is newer than that list, or under 2 minutes older, now
+counts as building in that sum. Placement counts them too: the slot report's
+`pendingGB` (sent where admission is `on`) and 14 GB for each FFU worker placed there that holds no slot yet come off the free
+space before the 30 GB floor is checked, so further FFU work goes to another computer or stays Queued.
+
 **A take is admitted by the disk its cold build needs (w8726, part of w8623).** The 40 GB check above covers only a NEW slot,
 yet a take of an existing slot whose target is empty, or was emptied by the clean-up, starts the same cold build: on m3 on
 2026-12-06 two or three cold builds started together and took the disk under its 10 GB critical line (17:18Z) before any

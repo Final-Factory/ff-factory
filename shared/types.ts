@@ -839,6 +839,8 @@ export interface FfuSlotsReport {
   /** The slots a machine may make (FF_FFU_SLOTS_MAX). */
   max: number;
   slots: FfuSlotView[];
+  /** w10337: the GB the holders' builds taken in the last hour still have to write; absent: none, a daemon from before it, or takes that do not wait for the disk. */
+  pendingGB?: number;
   /**
    * w6803: work a sweep saved on a rescue branch that is not on origin yet (machine/ffuSlots.ts pushRescue): kept in the
    * shared clone, and tried again by a later sweep when `due` (RESCUE_RETRY_MS after the last try). `error` is why the last

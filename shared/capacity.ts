@@ -446,6 +446,8 @@ export function fetchPlayerNote(commit: string | undefined, player: PairPlayer |
  * LothDesktop's 300 GB V: ran out three times that day under running workers' targets: below this line such work queues.
  */
 export const CARGO_MIN_FREE_GB = 30;
+/** What a cold ffu build writes, in GB: machine/ffuSlotAdmission.ts FFU_COLD_BUILD_GB, where it was measured. */
+export const FFU_COLD_BUILD_GB = 14;
 
 /** Whether a request's repo is FFU (Final-Factory/ffu), whose workers build Rust with cargo (w3396). */
 export function isCargoRepo(repo: string | undefined): boolean {
@@ -497,7 +499,7 @@ export function saysNoFfuBuild(...texts: (string | undefined)[]): boolean {
 }
 
 /** The free space (GB) a drive needs before a new FFU worker is placed there: a cold build on top of the pool's warn line (w3396, w10073). */
-export const cargoFloorGB = (warnGB?: number): number => (warnGB !== undefined ? Math.max(CARGO_MIN_FREE_GB, warnGB + 14) : CARGO_MIN_FREE_GB);
+export const cargoFloorGB = (warnGB?: number): number => (warnGB !== undefined ? Math.max(CARGO_MIN_FREE_GB, warnGB + FFU_COLD_BUILD_GB) : CARGO_MIN_FREE_GB);
 
 /** Whether a computer was ruled out by cargoShortOf, that is for disk space alone (w10337): unfitWhy puts the computer's id before it. */
 export const isCargoShortWhy = (why: string): boolean => /\bits sandbox drive has [\d.]+ GB free, under the \d+ GB a new FFU \(cargo\) worker needs\b/.test(why);
@@ -531,12 +533,27 @@ export const FFU_NEW_SLOT_MIN_FREE_GB = 40;
 const diskWaiterAsking = (r: FfuSlotsReport): boolean =>
   !!r.waiters?.some((w) => w.disk && Date.parse(r.at) - (Date.parse(w.seen) || 0) < FFU_WAITER_ACTIVE_MS);
 
-export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number): string | undefined {
+/**
+ * w10337: why the FFU builds already started on a computer leave no room for one more, or undefined: its free space less what
+ * the holders' builds still have to write (FfuSlotsReport.pendingGB) and a cold build for each of the `placed` workers that hold
+ * no slot yet is under the floor (cargoFloorGB). Free space alone is cargoShortOf's. On m3, 2026-12-24 03:20Z, three workers were
+ * placed within 6 seconds on the same 39 GB, and their builds took it to 8 GB.
+ */
+function startedBuildsShortOf(r: FfuSlotsReport, placed: number, freeBytes?: number, warnGB?: number): string | undefined {
+  const pending = r.pendingGB ?? 0;
+  const reserved = pending + placed * FFU_COLD_BUILD_GB;
+  if (freeBytes === undefined || !reserved) return undefined;
+  const free = freeBytes / 1024 ** 3;
+  if (free - reserved >= cargoFloorGB(warnGB)) return undefined;
+  return `its ${free.toFixed(1)} GB free less ${reserved.toFixed(1)} GB for the FFU builds already started there (${pending.toFixed(1)} GB still to write in held slots, ${placed} worker${placed === 1 ? '' : 's'} with no slot yet) is under the ${cargoFloorGB(warnGB)} GB a new FFU worker needs, so it waits for them (w10337)`;
+}
+
+export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number, warnGB?: number): string | undefined {
   if (!r) return undefined;
   // w10073: if a live waiter is already blocked on w8726 disk admission, new FFU workers placed here would wait on disk too.
   if (diskWaiterAsking(r)) return `a worker there is already waiting on FFU disk admission (w8726), so a new FFU worker there would wait too (w10073)`;
   const take = ffuSlotsToTake(r, freeBytes);
-  if (take > placed) return undefined;
+  if (take > placed) return startedBuildsShortOf(r, placed, freeBytes, warnGB);
   if (!take) {
     if (r.slots.length < r.max && freeBytes !== undefined && freeBytes < FFU_NEW_SLOT_MIN_FREE_GB * 1024 ** 3) {
       return `all ${r.slots.length} of its ffu build slots are held (cannot make slot ${r.slots.length + 1} with ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under ${FFU_NEW_SLOT_MIN_FREE_GB} GB), so a new FFU worker there waits for one (w10073)`;
@@ -583,7 +600,7 @@ export function ffuPlacedSince(r: FfuSlotsReport | undefined, workers: readonly 
  * w7548: whether a computer's report shows an ffu build slot a new FFU worker can take now, or room to make one, that the
  * `placed` FFU workers started there since that report have not taken yet; false when unknown.
  */
-export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number): boolean => !!r && !diskWaiterAsking(r) && ffuSlotsToTake(r, freeBytes) > placed;
+export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number, warnGB?: number): boolean => !!r && !ffuSlotsFullOf(r, placed, freeBytes, warnGB);
 
 /** w7581: a worker that has waited long for an ffu slot on `from`, and the computers that have one to take now (`to`). */
 export interface FfuMoveOffer {
