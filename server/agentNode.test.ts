@@ -6,7 +6,7 @@ import { tmpDir } from './testTmp.ts';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseHolders, holdersScript, type Holder } from './agentNodeHolders.ts';
-import { AGENT_NODE, HOME_FORMS, TAILNET_FORMS, agentNodeDir, agentNodeExe, agentNodeHome, agentNodePathDir, agentNodeStamp, daemonNodeDir, daemonNodeExe, ensureAgentNode, ensureDaemonNode, labelProblem, readProblem, agentsCannotRun, treeDiff, treeDigest, firewallCheckScript, parseFirewallCheck, type AgentNodeDeps } from './agentNode.ts';
+import { AGENT_NODE, HOME_FORMS, TAILNET_FORMS, agentNodeDir, agentNodeExe, agentNodeHome, agentNodePathDir, agentNodeStamp, daemonNodeDir, daemonNodeExe, ensureAgentNode, ensureDaemonNode, handedDown, labelProblem, labelProblemOf, readProblem, agentsCannotRun, treeDiff, treeDigest, firewallCheckScript, parseFirewallCheck, type AgentNodeDeps } from './agentNode.ts';
 
 /**
  * w1742: the agents' node lives at one fixed path per Windows worker root, so no worker unpacks its own into a session temp
@@ -484,6 +484,73 @@ test("w5839: labelProblem reads icacls's layout: paths and accounts with spaces,
   assert.match(labelProblem([top, file('x.js', 'Mandatory Label\\Medium Mandatory Level:(NW)'), sum(2)].join('\r\n'), dir)!, /x\.js holds an access entry of its own/);
   assert.match(labelProblem([file('x.js'), sum(1)].join('\r\n'), 'F:\\other')!, /outside/);
   assert.equal(labelProblem(sum(0), dir), 'icacls named nothing');
+});
+
+// What icacls printed on BEAST on 2026-12-24: `tools` had lost Windows' auto-inherit flag, so the copy's entries carry no "(I)".
+const BEAST_TOOLS = [
+  'F:\\ffw\\tools S-1-15-3-1024-132000074-4282653157:(S,X)',
+  '             BEAST\\rydin:(OI)(CI)(F)',
+  '             BUILTIN\\Administrators:(I)(OI)(CI)(F)',
+  '             NT AUTHORITY\\SYSTEM:(I)(F)',
+  '             NT AUTHORITY\\SYSTEM:(I)(OI)(CI)(IO)(F)',
+  '             NT AUTHORITY\\Authenticated Users:(I)(M)',
+  '             NT AUTHORITY\\Authenticated Users:(I)(OI)(CI)(IO)(M)',
+  '             BUILTIN\\Users:(I)(RX)',
+  '             BUILTIN\\Users:(I)(OI)(CI)(IO)(GR,GE)',
+  '             Mandatory Label\\Medium Mandatory Level:(OI)(CI)(NW)',
+  '',
+  'Successfully processed 1 files; Failed processing 0 files',
+  '',
+].join('\r\n');
+const beastRust = (...extra: string[]) => {
+  const e = (p: string, aces: string[]) => [`${p} ${aces[0]}`, ...aces.slice(1).map((a) => `${' '.repeat(p.length + 1)}${a}`), ''];
+  return [
+    ...e('F:\\ffw\\tools\\rust', ['BEAST\\rydin:(OI)(CI)(F)', 'BUILTIN\\Administrators:(OI)(CI)(F)', 'NT AUTHORITY\\SYSTEM:(F)', 'NT AUTHORITY\\SYSTEM:(I)(OI)(CI)(IO)(F)', 'NT AUTHORITY\\Authenticated Users:(M)', 'NT AUTHORITY\\Authenticated Users:(I)(OI)(CI)(IO)(M)', 'BUILTIN\\Users:(RX)', 'BUILTIN\\Users:(I)(OI)(CI)(IO)(GR,GE)', 'Mandatory Label\\Medium Mandatory Level:(I)(OI)(CI)(NW)']),
+    ...e('F:\\ffw\\tools\\rust\\rustup.exe', ['BEAST\\rydin:(F)', 'BUILTIN\\Administrators:(F)', 'NT AUTHORITY\\SYSTEM:(F)', 'NT AUTHORITY\\Authenticated Users:(M)', 'BUILTIN\\Users:(RX)', ...extra, 'Mandatory Label\\Medium Mandatory Level:(I)(NW)']),
+    'Successfully processed 2 files; Failed processing 0 files',
+    '',
+  ].join('\r\n');
+};
+
+test('w11165: entries the folder above hands down without the "(I)" mark are not the copy\'s own; anything beyond them still is', () => {
+  const dir = 'F:\\ffw\\tools\\rust';
+  const handed = handedDown(BEAST_TOOLS, 'F:\\ffw\\tools');
+  assert.match(labelProblem(beastRust(), dir)!, /holds an access entry of its own: BEAST\\rydin/, 'what every update on BEAST said');
+  assert.equal(labelProblem(beastRust(), dir, handed), undefined);
+  assert.equal(labelProblem(beastRust('S-1-15-3-1024-132000074-4282653157:(S,X)'), dir, handed), undefined, 'an entry that only lets it be read');
+  for (const own of ['BUILTIN\\Users:(M)', 'Everyone:(F)', 'BUILTIN\\Users:(RX,W)', 'BUILTIN\\Users:(DENY)(RX)', 'BEAST\\rydin:(DENY)(F)', 'BUILTIN\\Users:(N)', 'Mandatory Label\\Medium Mandatory Level:(NW)'])
+    assert.match(labelProblem(beastRust(own), dir, handed)!, /rustup\.exe holds an access entry of its own/, own);
+  assert.match(labelProblem(beastRust('Mandatory Label\\Low Mandatory Level:(I)(NW)'), dir, handed)!, /is labelled/);
+});
+
+test('w11165: only what a folder hands to files and folders alike counts, and nothing from a read that failed or is of another folder', () => {
+  const read = (...aces: string[]) => ['C:\\t X:(I)(F)', ...aces.map((a) => `     ${a}`), '', 'Successfully processed 1 files; Failed processing 0 files'].join('\r\n');
+  assert.deepEqual([...handedDown(read('A:(OI)(CI)(F)', 'B:(F)', 'C:(CI)(F)', 'D:(OI)(F)', 'E:(OI)(CI)(NP)(F)', 'G H:(I)(OI)(CI)(IO)(GR,GE)'), 'C:\\t')], ['a:F', 'g h:RX']);
+  assert.equal(handedDown(BEAST_TOOLS, 'F:\\other').size, 0);
+  assert.equal(handedDown(BEAST_TOOLS.replace('processing 0', 'processing 1'), 'F:\\ffw\\tools').size, 0);
+});
+
+test('w11165: the folder above is read only when the copy looks wrong, and one that cannot be read excuses nothing', async () => {
+  const ran: string[] = [];
+  const dir = path.join(path.sep, 'r', 'tools', 'rust');
+  const as = (s: string) => s.replaceAll('F:\\ffw\\tools\\rust', dir).replaceAll('F:\\ffw\\tools', path.dirname(dir));
+  // The indents follow the longer or shorter paths of this computer, as icacls prints them.
+  const fit = (s: string) => {
+    let pad = 0;
+    return as(s).split('\r\n').map((l) => {
+      if (/^\s+\S/.test(l)) return ' '.repeat(pad) + l.trim();
+      const m = /^(\S+) /.exec(l);
+      if (m) pad = m[1]!.length + 1;
+      return l;
+    }).join('\r\n');
+  };
+  const d = (code: number) => ({ exec: async (cmd: string, args: string[]) => (ran.push([cmd, ...args].join(' ')), { code, stdout: fit(BEAST_TOOLS), stderr: '' }) });
+  assert.equal(await labelProblemOf(fit(beastRust()), dir, d(0)), undefined);
+  assert.deepEqual(ran, [`icacls ${path.dirname(dir)}`]);
+  assert.match((await labelProblemOf(fit(beastRust()), dir, d(5)))!, /access entry of its own/);
+  ran.length = 0;
+  assert.match((await labelProblemOf(fit(beastRust('Mandatory Label\\Low Mandatory Level:(NW)')).replace(/BEAST.rydin:(\(OI\)\(CI\))?\(F\)/g, 'BEAST\\rydin:(I)(F)').replace(/^(.*?)(Administrators|SYSTEM|Users):(?!\(I\))/gm, '$1$2:(I)'), dir, d(0)))!, /is labelled/);
+  assert.deepEqual(ran, []);
 });
 
 test("w5839: another folder with the pinned bytes, inherited Medium labels and a copy of the record is put there again (w5868's review)", async () => {

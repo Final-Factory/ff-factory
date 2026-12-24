@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fetchBytes } from './agentGit.ts';
-import { labelsProblem, rmInside, stamped, tidyLeftovers, tree, type AgentUvGhDeps, type AgentUvGhResult } from './agentUvGh.ts';
+import { labelsProblem, renameHeld, rmInside, stamped, tidyLeftovers, tree, versionProblem, type AgentUvGhDeps, type AgentUvGhResult } from './agentUvGh.ts';
 import { PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, type RustTarget } from './rustPin.ts';
 
 /**
@@ -20,7 +20,7 @@ import { PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, type RustTarget } from
  * rule). It writes only under the root; on C: it runs the rustup it unpacked and Windows' own icacls (to read labels).
  */
 
-export interface AgentRustDeps extends Pick<AgentUvGhDeps, 'say' | 'platform' | 'download' | 'now' | 'arch' | 'sha256'> {
+export interface AgentRustDeps extends Pick<AgentUvGhDeps, 'say' | 'platform' | 'download' | 'now' | 'arch' | 'sha256' | 'retryMs'> {
   exec: (cmd: string, args: string[], o?: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>;
 }
 
@@ -56,6 +56,29 @@ function rustupEnv(stage: string): NodeJS.ProcessEnv {
   return env;
 }
 
+/**
+ * The program of the toolchain at `dir` that is running, if one is: Windows refuses to open a running program for writing
+ * (EBUSY, measured on BEAST; Linux says ETXTBSY), though it lets the folder it runs from be renamed. So a swap under a build
+ * succeeds and takes rustc's own files from under it (w11165). Nothing is written.
+ */
+function runningIn(dir: string, target: RustTarget): string | undefined {
+  const bin = path.join(dir, 'rustup', 'toolchains', rustToolchainFolder(target), 'bin');
+  let names: string[];
+  try {
+    names = fs.readdirSync(bin).filter((n) => /\.exe$/i.test(n));
+  } catch {
+    return undefined; // no toolchain there to run
+  }
+  return names.find((n) => {
+    try {
+      fs.closeSync(fs.openSync(path.join(bin, n), 'r+'));
+      return false;
+    } catch (e) {
+      return ['EBUSY', 'ETXTBSY'].includes((e as NodeJS.ErrnoException).code ?? '');
+    }
+  });
+}
+
 /** Put the pinned rustup and Rust toolchain at `<root>\tools\rust`, unless they are there already. Windows only; never throws. */
 export async function ensureAgentRust(root: string, d: AgentRustDeps): Promise<AgentUvGhResult | undefined> {
   if (d.platform !== 'win32') return undefined;
@@ -72,7 +95,7 @@ export async function ensureAgentRust(root: string, d: AgentRustDeps): Promise<A
   const run = (d.now ?? Date.now)();
   const version = PINNED_RUST.toolchain;
   // This run's own stage (as agentUvGh.ts): two installs at once on one root never remove each other's. It becomes the folder.
-  const stage = path.join(tools, `${NAME}-${version}.part-${run}`);
+  let stage = path.join(tools, `${NAME}-${version}.part-${run}`);
   let old: string | undefined;
   try {
     const held = tidyLeftovers(tools, NAME, run);
@@ -87,6 +110,13 @@ export async function ensureAgentRust(root: string, d: AgentRustDeps): Promise<A
       d.say(`${LABEL}: rustup ${PINNED_RUSTUP.version} with Rust ${version} at ${dir} (current).`);
       return { dir, status: 'current' };
     }
+    // Never swapped under a build: asked before the 600 MB download, and again right before the swap.
+    const busy = () => {
+      const exe = runningIn(dir, target);
+      if (exe) d.say(`${LABEL}: the rust at ${dir} has ${st.why}, but its ${exe} is running; it stays until the next rollout (w11165).`);
+      return !!exe;
+    };
+    if (busy()) return undefined;
     if (st.why !== 'none there') d.say(`${LABEL}: the rust at ${dir} has ${st.why}; it is replaced from a fresh download.`);
     fs.mkdirSync(path.join(stage, 'bin'), { recursive: true });
     const bytes = await (d.download ?? fetchBytes)(`${PINNED_RUSTUP.base}/${asset.triple}/${PINNED_RUSTUP.fileWin}`);
@@ -105,14 +135,30 @@ export async function ensureAgentRust(root: string, d: AgentRustDeps): Promise<A
     const missing = exesOf(target).find((e) => !fs.existsSync(path.join(stage, e)));
     if (missing) throw new Error(`the installed toolchain holds no ${missing}`);
     for (const exe of ['rustc', 'cargo']) {
-      const r = await d.exec(path.join(stage, 'rustup', 'toolchains', rustToolchainFolder(target), 'bin', `${exe}.exe`), ['--version'], { timeoutMs: 30_000 });
-      const got = r.code === 0 ? r.stdout.trim() : '';
-      if (!got.startsWith(`${exe} ${version}`)) throw new Error(`the installed ${exe} says ${got.split(/\r?\n/)[0] || 'nothing'}, not ${exe} ${version}`);
+      const says = (out: string) => {
+        const line = out.trim().split(/\r?\n/)[0]!;
+        return line.startsWith(`${exe} ${version}`) ? `${exe} ${version}` : line;
+      };
+      const wrong = await versionProblem(path.join(stage, 'rustup', 'toolchains', rustToolchainFolder(target), 'bin', `${exe}.exe`), `the installed ${exe}`, `${exe} ${version}`, says, d);
+      if (wrong) throw new Error(wrong);
+    }
+    // A scanner may still hold files of the stage, which refuses its rename: that is waited out here, while the installed copy
+    // is still in its place, not with the folder missing under the agents (w11165).
+    const ready = path.join(tools, `${NAME}-${version}.ready.part-${run}`);
+    await renameHeld(stage, ready, d.retryMs);
+    stage = ready;
+    if (busy()) {
+      try {
+        rmInside(tools, stage);
+      } catch {
+        // left for the next run's tidy
+      }
+      return undefined;
     }
     if (fs.existsSync(dir)) {
       old = path.join(tools, `${NAME}.old-${run}`);
       try {
-        fs.renameSync(dir, old);
+        await renameHeld(dir, old, d.retryMs);
       } catch (e) {
         old = undefined;
         d.say(`${LABEL}: the rust at ${dir} is in use (${(e as NodeJS.ErrnoException).code}); it stays until the next rollout.`);
@@ -124,7 +170,7 @@ export async function ensureAgentRust(root: string, d: AgentRustDeps): Promise<A
         return undefined;
       }
     }
-    fs.renameSync(stage, dir);
+    await renameHeld(stage, dir, d.retryMs, old ? 3 : 6);
     fs.writeFileSync(stampFile, `${JSON.stringify({ version, archive: want, tree: true, files: tree(dir).files } satisfies Stamp)}\n`);
     // w9567 (as w8273 in agentUvGh.ts): the new copy is in place and stamped. On Windows a running cargo.exe or rustc.exe
     // from the copy put aside lets its folder be renamed but not its binary removed (EPERM), so a removal that fails here
@@ -151,7 +197,7 @@ export async function ensureAgentRust(root: string, d: AgentRustDeps): Promise<A
     // The copy put aside comes back when the new one did not get its place: a machine keeps the tool it had.
     if (old && !fs.existsSync(dir)) {
       try {
-        fs.renameSync(old, dir);
+        await renameHeld(old, dir, d.retryMs);
       } catch {
         // left aside: the next run finds none there and places it again
       }
