@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CLOSED_CLONE_LOW_MS, CLOSED_CLONE_MS, SAVED_MARK, closedCloneMode, dependents, notSaved, sweepClosedClones, type ClosedClonesDeps } from '../machine/closedCloneRescue.ts';
+import { removeFiles } from '../machine/pausedClones.ts';
 import { rescueCheckout } from '../machine/moveRescue.ts';
 
 const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
@@ -31,6 +32,10 @@ function world(t: { after: (fn: () => void) => void }) {
   put(path.join(clone, 'side.txt'), 'side\n');
   git(clone, 'add', '.');
   git(clone, 'commit', '-qm', 'side');
+  git(clone, 'checkout', '-q', '-b', 'rescue/mine', 'main');
+  put(path.join(clone, 'mine.txt'), 'mine\n');
+  git(clone, 'add', '.');
+  git(clone, 'commit', '-qm', 'mine');
   git(clone, 'checkout', '-q', 'main');
   put(path.join(clone, 'a.txt'), 'stashed\n');
   git(clone, 'stash');
@@ -63,6 +68,7 @@ function world(t: { after: (fn: () => void) => void }) {
           targets: [],
           scratch,
           localOrigin: true,
+          rescueBranches: true,
           publish: async () => Promise.reject(new Error('none')),
           git: (args, cwd, e) => new Promise((res) => execFile('git', args, { cwd, env: { ...env, ...e }, maxBuffer: 1e8 }, (err, out, er) => res({ code: err ? 1 : 0, out, err: er }))),
         },
@@ -91,6 +97,7 @@ test('w10337: every kind of unpushed work is on the remote before the clone goes
   assert.equal(git(w.remote, 'show', `${main}:new.txt`), 'new');
   assert.equal(git(w.remote, 'show', `${all.find((b) => b.includes('-branch-side-'))}:side.txt`), 'side');
   assert.equal(git(w.remote, 'show', `${all.find((b) => b.includes('-stash0-'))}:a.txt`), 'stashed');
+  assert.equal(git(w.remote, 'show', `${all.find((b) => b.includes('-branch-rescue-mine-'))}:mine.txt`), 'mine', "the worker's own rescue/ branch too");
   for (const b of all) assert.ok(w.log.join('\n').includes(b), 'the log names where the work is');
 });
 
@@ -132,6 +139,12 @@ test('w10337: a clone stays when the push fails, or when it or its worker came b
   const cases: [string, (w: ReturnType<typeof world>) => void, RegExp][] = [
     ['a push refused', (w) => fs.renameSync(w.remote, `${w.remote}-gone`), /could not be saved/],
     ['used meanwhile', (w) => (w.s.during = () => put(path.join(w.clone, 'late.txt'))), /used while its work was saved/],
+    ['a deep file edited meanwhile', (w) => (put(path.join(w.clone, 'd', 'e', 'f.txt'), '1'), (w.s.during = () => put(path.join(w.clone, 'd', 'e', 'f.txt'), '2'))), /used while its work was saved/],
+    ['a branch made meanwhile', (w) => (w.s.during = () => git(w.clone, 'branch', 'late', 'HEAD~1')), /used while its work was saved/],
+    ['a sandbox that borrows from it', (w) => git(w.root, 'clone', '-q', '--shared', w.clone, path.join(w.root, 'sandboxes', 'agent-work', 'agent1', 'x')), /lives off it/],
+    ['a bare clone that borrows from it', (w) => git(w.root, 'clone', '-q', '--bare', '--shared', w.clone, path.join(w.root, 'tmp', 'ffa-9', 'b.git')), /lives off it/],
+    ['a commit only a tag holds', (w) => (git(w.clone, 'stash', '-u'), git(w.clone, 'checkout', '-q', '--detach'), git(w.clone, 'commit', '-qm', 't', '--allow-empty'), git(w.clone, 'tag', 'only'), git(w.clone, 'checkout', '-q', 'main'), git(w.clone, 'stash', 'pop')), /only a tag holds/],
+    ['LFS files with no git-lfs', (w) => (put(path.join(w.clone, '.git', 'lfs', 'objects', 'ab', 'x')), (w.d.lfs = async () => false)), /git-lfs does not run/],
     ['a process', (w) => (w.s.during = () => (w.s.user = 'vim')), /running process/],
     ['resumed', (w) => (w.s.during = () => (w.s.closed = false)), /resumed/],
     ['submodules', (w) => fs.mkdirSync(path.join(w.clone, '.git', 'modules')), /submodules/],
@@ -148,6 +161,28 @@ test('w10337: a clone stays when the push fails, or when it or its worker came b
       assert.ok(fs.existsSync(path.join(w.clone, 'new.txt')));
       assert.match(w.log.join('\n'), said);
     });
+});
+
+test('w10337: a clone whose files the stopped-worker rule took out goes whole, its work saved', async (t) => {
+  const w = world(t);
+  git(w.clone, 'stash', '-u');
+  await removeFiles(w.clone);
+  assert.equal((await sweepClosedClones(w.d)).length, 1, w.log.join('\n'));
+  assert.ok(!fs.existsSync(w.clone));
+  const main = w.branches().find((b) => /-[0-9a-f]{8}$/.test(b) && !/-(branch|stash)/.test(b))!;
+  assert.deepEqual(git(w.remote, 'ls-tree', '--name-only', main).split('\n'), ['a.txt', 'b.txt']);
+});
+
+test('w10337: a clone that cannot be renamed stays without its mark, and the next clone is still done', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const w = world(t);
+  const held = path.join(w.session, 'a', 'first');
+  fs.mkdirSync(path.dirname(held));
+  fs.cpSync(w.clone, held, { recursive: true, preserveTimestamps: true });
+  fs.chmodSync(path.dirname(held), 0o555);
+  const gone = await sweepClosedClones(w.d).finally(() => fs.chmodSync(path.dirname(held), 0o755));
+  assert.deepEqual(gone.map((g) => g.dir), [w.clone]);
+  assert.ok(fs.existsSync(path.join(held, 'new.txt')) && !fs.existsSync(path.join(held, '.git', SAVED_MARK)));
+  assert.match(w.log.join('\n'), /stays: it could not be renamed/);
 });
 
 test('w10337: a delete cut short is finished by a later pass', async (t) => {

@@ -83,7 +83,7 @@ import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, sweepClosedClones } from './closedCloneRescue.ts';
-import { pausedClonesMode, pausedClonesModeLine, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
+import { pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, hasLibrary, librarySource, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
@@ -3583,6 +3583,8 @@ export class Daemon {
               publish: async () => Promise.reject(new Error('a clean-up pass publishes nothing')),
               ...(pushEnv ? { pushEnv } : {}),
               originPrivate: originPrivateAs(gh),
+              objectStores: [path.join(this.cfg.repoPath, '.git', 'objects'), path.join(this.cfg.repoPath, 'objects')],
+              rescueBranches: true,
             },
             { dir, label: `closed worker's clone ${path.basename(dir)}` },
           );
@@ -3598,7 +3600,7 @@ export class Daemon {
     }).catch((e) => log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`));
   }
 
-  /** Verdicts on stopped workers' clones, so a pass every few minutes neither asks GitHub nor logs again (machine/pausedClones.ts). */
+  /** Verdicts on stopped workers' clones, so a pass every few minutes neither judges nor logs again (machine/pausedClones.ts). */
   private readonly pausedCloneSeen: CloneMemo = new Map();
 
   /** w10337: the unchanged checked-out files of a stopped worker's clone go, its git folder stays (machine/pausedClones.ts has the rule). */
@@ -3609,7 +3611,7 @@ export class Daemon {
     const ids = new Map([...this.resumable].flatMap((id) => this.sessionTemps(id).map((t) => [t, id] as const)));
     const still = (dir: string) => {
       const id = ids.get(dir);
-      // One due back within the half hour would only fetch it again.
+      // One due back within the half hour would only get them back again.
       return !!id && this.welcomed && this.resumable.has(id) && !this.sessionLive(id) && (this.wakes.get(id) ?? Infinity) > Date.now() + 30 * 60_000;
     };
     await sweepPausedClones({
@@ -6386,6 +6388,11 @@ export class Daemon {
    */
   private async prepareRun(id: string, spec: LaunchSpec): Promise<void> {
     this.preparedRuns.delete(id);
+    // w10337: a clone whose files the clean-up took out while this worker was stopped has them back before it looks.
+    for (const t of this.sessionTemps(id)) {
+      const back = restoreClones(t, (dir) => this.folderUser(dir), (line) => log(`agent ${id}: ${line} (w10337)`)).catch((e) => log(`agent ${id}: its clones' files could not be looked at: ${(e as Error).message} (w10337)`));
+      await Promise.race([back, new Promise<void>((r) => setTimeout(r, RESTORE_WAIT_MS).unref())]);
+    }
     if (!spec.sandbox) return;
     // w10379: first, so no trim takes the caches of a folder whose worker is on its way up (sandboxInUse), then the ones it lacks
     this.startingIn.set(spec.sandbox.toLowerCase(), Date.now() + STARTING_MS);
@@ -9692,6 +9699,9 @@ export async function probeTerminalWindows(): Promise<number | undefined> {
 const HELLO_PROBE_TTL_MS = 60 * 60_000;
 /** w7093: how often the daemon reads its baseline again and sends it, beside the hello's. */
 const BASELINE_RESEND_MS = 60 * 60_000;
+/** How long a worker's start waits for its clones' files (w10337); a slower one goes on beside the worker. */
+const RESTORE_WAIT_MS = 120_000;
+
 /** How long the first hello waits for the lab fixtures' folder look (w6486). */
 const LAB_FIXTURES_HELLO_WAIT_MS = 15_000;
 
@@ -9703,11 +9713,6 @@ function readVersion() {
   }
 }
 
-/**
- * A push's or fetch's environment for the GitHub token the portal sent with a switch or save (w868, docs/vault.md section
- * 13): GH_TOKEN and the credential helper that reads it, as a run with a vault GitHub token gets (githubCredentialEnv).
- * The token is learnt by redaction first. None: undefined, the machine's own login.
- */
 /** Whether an https GitHub URL is a private repository, asked with `token`; undefined when GitHub does not say (moveRescue.ts privateOnly). */
 export function originPrivateAs(token: string | undefined) {
   return async (url: string, timeoutMs: number): Promise<boolean | undefined> => {
@@ -9723,6 +9728,11 @@ export function originPrivateAs(token: string | undefined) {
   };
 }
 
+/**
+ * A push's or fetch's environment for the GitHub token the portal sent with a switch or save (w868, docs/vault.md section
+ * 13): GH_TOKEN and the credential helper that reads it, as a run with a vault GitHub token gets (githubCredentialEnv).
+ * The token is learnt by redaction first. None: undefined, the machine's own login.
+ */
 export function githubNetEnv(token: string | undefined): NodeJS.ProcessEnv | undefined {
   if (!token) return undefined;
   addSecretValues([token]);

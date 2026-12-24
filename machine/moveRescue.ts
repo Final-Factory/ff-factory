@@ -113,6 +113,8 @@ export interface MoveRescueDeps {
    * it HEAD could name another repository's commits, and the bundle would carry them.
    */
   objectStores?: string[];
+  /** w10337: the checkout is deleted after this, so its own rescue/* branches are saved like any other that origin lacks. */
+  rescueBranches?: boolean;
   /**
    * A folder of the daemon's own where a bundle that could not be published is kept (over the portal's limit, or its publish
    * failed), since nothing is left in the checkout (S-2). Unset: it goes with the scratch folder.
@@ -415,7 +417,7 @@ async function refTouched(git: MoveRescueDeps['git'], dir: string, ref: string):
   return r.code === 0 ? entryTime(r.out) : undefined;
 }
 
-async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, branch: string | undefined, since?: number): Promise<{ tips: OtherTip[]; leftOut: number; earlier: number } | { error: string }> {
+async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, branch: string | undefined, since?: number, rescueBranches = false): Promise<{ tips: OtherTip[]; leftOut: number; earlier: number } | { error: string }> {
   const fe = await git(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads'], dir, READ_ONLY_GIT);
   if (fe.code !== 0) return { error: `not read: git for-each-ref: ${short(fe.err) || `exit ${fe.code}`}` };
   const heads = fe.out
@@ -423,7 +425,7 @@ async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, 
     .map((l) => l.trim().split(' '))
     .filter((p): p is [string, string] => p.length === 2 && /^[0-9a-f]{40,64}$/.test(p[0]!) && p[1]!.startsWith('refs/heads/'))
     // A rescue/* branch is a rescue already (w5885's, or this one's): it is named by its own report, not rescued again.
-    .filter(([sha, ref]) => sha !== head && ref !== `refs/heads/${branch ?? ''}` && !ref.startsWith('refs/heads/rescue/'));
+    .filter(([sha, ref]) => sha !== head && ref !== `refs/heads/${branch ?? ''}` && (rescueBranches || !ref.startsWith('refs/heads/rescue/')));
   const all: OtherTip[] = [];
   let earlier = 0;
   if (heads.length) {
@@ -461,7 +463,7 @@ async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, 
  * review of PR #1673, L-2: of origin's, where the new worker fetches, not of any remote's), and its other branches and
  * stashes that origin lacks (M-2).
  */
-export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, opts: { others?: boolean; placedAt?: number } = {}): Promise<{ branch?: string; head?: string; dirty: number; unpushed: number; others?: OtherTip[]; othersLeftOut?: number; othersEarlier?: number; othersError?: string; error?: string }> {
+export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, opts: { others?: boolean; placedAt?: number; rescueBranches?: boolean } = {}): Promise<{ branch?: string; head?: string; dirty: number; unpushed: number; others?: OtherTip[]; othersLeftOut?: number; othersEarlier?: number; othersError?: string; error?: string }> {
   const head = await git(['rev-parse', '--verify', '--quiet', 'HEAD'], dir, READ_ONLY_GIT);
   if (head.code !== 0) return { dirty: 0, unpushed: 0, error: short(head.err) || 'no commit checked out' };
   const branch = (await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], dir, READ_ONLY_GIT)).out.trim() || undefined;
@@ -485,7 +487,7 @@ export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, op
   // review (P2): no reflog switch at all, since an earlier worker's switch onto the branch HEAD still stands on reached
   // back weeks and claimed that worker's stashes. With no placement record, nothing tells them apart and all count.
   const since = opts.placedAt;
-  const o = await otherTips(git, dir, at.head, branch, since);
+  const o = await otherTips(git, dir, at.head, branch, since, opts.rescueBranches);
   // w7160 (Low 3): a failed read of the other branches is noted for them only; HEAD's own work is still saved.
   if ('error' in o) return { ...at, dirty, unpushed, othersError: o.error };
   return { ...at, dirty, unpushed, ...(o.tips.length ? { others: o.tips } : {}), ...(o.leftOut ? { othersLeftOut: o.leftOut } : {}), ...(o.earlier ? { othersEarlier: o.earlier } : {}) };
@@ -497,7 +499,8 @@ const safeName = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+
  * Commit the checkout's uncommitted files through a separate index (GIT_INDEX_FILE in `scratch`), so its working tree, index
  * and HEAD stay as they were: a copy of its index (else read-tree HEAD), add -A (which keeps .gitignore), write-tree,
  * commit-tree on HEAD. The copy keeps the index's stat cache (the w7016 review, M4): from read-tree alone `add -A` hashes
- * every tracked file again and runs the LFS filter on each, minutes in a game sandbox. It also keeps what was staged.
+ * every tracked file again and runs the LFS filter on each, minutes in a game sandbox. A staged
+ * version that was edited again is not kept, only the file as it is.
  */
 async function snapshotCommit(d: MoveRescueDeps, dir: string, pin: Pinned, objects: NodeJS.ProcessEnv, label: string, branch: string | undefined): Promise<string> {
   const idx = path.join(d.scratch, `index-${safeName(d.session.slice(0, 8))}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
@@ -527,7 +530,8 @@ async function snapshotCommit(d: MoveRescueDeps, dir: string, pin: Pinned, objec
       seeded = false;
     }
     if (!seeded) await must(['read-tree', 'HEAD'], 'git read-tree');
-    await must(['add', '-A'], 'git add');
+    // --sparse: without it git refuses a new file in a clone whose files the clean-up took out (pausedClones.ts, w10337).
+    await must(['add', '-A', '--sparse'], 'git add');
     const tree = await must(['write-tree'], 'git write-tree');
     // A file whose stat changed but whose content did not counts as dirty in the survey, which runs no LFS filter.
     if (tree === (await must(['rev-parse', 'HEAD^{tree}'], 'git rev-parse'))) return await must(['rev-parse', 'HEAD'], 'git rev-parse');
@@ -812,7 +816,7 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
   if ('error' in pin) return { label: t.label, dirty: 0, unpushed: 0, error: pin.error.replace(/^not pinned: /, 'not read: ') };
   // Every call in the checkout is pinned to its own git folder and work tree (S-1).
   const dp: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git([...pinnedConfig(), ...args], cwd, { ...env, ...pin.env }) };
-  const s = await surveyCheckout(dp.git, t.dir, { others: !t.commonDir, ...(t.placedAt !== undefined ? { placedAt: t.placedAt } : {}) });
+  const s = await surveyCheckout(dp.git, t.dir, { others: !t.commonDir, ...(t.placedAt !== undefined ? { placedAt: t.placedAt } : {}), ...(d.rescueBranches ? { rescueBranches: true } : {}) });
   const base: MoveRescueCheckout = { label: t.label, ...(s.branch ? { branch: s.branch } : {}), ...(s.head ? { head: s.head } : {}), dirty: s.dirty, unpushed: s.unpushed, ...(s.others ? { others: s.others } : {}), ...(s.othersLeftOut ? { othersLeftOut: s.othersLeftOut } : {}), ...(s.othersEarlier ? { othersEarlier: s.othersEarlier } : {}), ...(s.othersError ? { othersError: s.othersError } : {}), ...(s.error ? { error: s.error } : {}) };
   if (s.error || !s.head || (!s.dirty && !s.unpushed && !s.others?.length) || !d.save) return base;
   // The second review, L4: a checkout another worker took during the rescue is left to it.
