@@ -1,0 +1,351 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { lightClones, FETCH_DIR, leftFiles, STALE_MS } from '../machine/gitLeftFiles.ts';
+import { AbandonedGitFinder, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
+import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
+import type { Proc } from '../machine/unity.ts';
+import { inspectProcs, type ProcFacts } from '../machine/unityReaper.ts';
+import { abandonedGitMode, DAEMON_GIT_ENV, markDaemonGit, type AbandonedGitMode } from './gitTree.ts';
+import { isWindows, run, sleep } from './proc.ts';
+import { useSpawnThread } from './spawnThread.ts';
+
+const ROOT = 'F:\\ffw';
+const T = 1_800_000_000_000;
+const URL_ = 'https://github.com/o/r';
+type P = { pid: number; ppid: number; cmd: string; name?: string; at?: number; env?: ProcEnv; unread?: boolean };
+/** The leftovers of 2026-12-24: git ended at its timeout (pid 10 gone), its helpers run on. */
+const LEFT: P[] = [
+  { pid: 1000, ppid: 4, cmd: 'node.exe daemon.ts', name: 'node.exe', at: T - 9e6 },
+  { pid: 11, ppid: 10, cmd: `git remote-https origin ${URL_}`, name: 'git.exe', at: T, env: { git: ROOT } },
+  { pid: 12, ppid: 11, cmd: `"C:\\Program Files\\Git\\git-remote-https.exe" origin ${URL_}`, name: 'git-remote-https.exe', at: T + 5, env: { git: ROOT } },
+  { pid: 13, ppid: 11, cmd: 'git -c x=y index-pack --stdin --fix-thin', name: 'git.exe', at: T + 9, env: { git: 'f:/ffw/' } },
+];
+const pick = (ps: P[], platform: 'win32' | 'linux' = 'win32', root = ROOT) =>
+  pickAbandoned(
+    ps.map(({ pid, ppid, cmd, name }): Proc => ({ pid, ppid, cmd, ...(name ? { name } : {}) })),
+    new Map(ps.map((p): [number, ProcFacts] => [p.pid, { pid: p.pid, startedAt: p.at }])),
+    new Map(ps.filter((p) => p.env).map((p) => [p.pid, p.env!])),
+    new Set(ps.filter((p) => p.unread).map((p) => p.pid)),
+    { root, platform, self: 1000 },
+  ).map((g) => g.pid);
+/** LEFT with process `pid` changed; the ones below it hang on the same change. */
+const but = (pid: number, o: Partial<P>, more: P[] = []): P[] => [...LEFT.map((p) => (p.pid === pid ? { ...p, ...o } : p)), ...more];
+
+test('w11147: what a timed-out git of this daemon left is found, whole', () => {
+  assert.deepEqual(pick(LEFT), [11, 12, 13]);
+});
+
+const KEPT: [string, P[], number[]][] = [
+  ['one whose git still runs (the daemon waits on it)', [...LEFT, { pid: 10, ppid: 1000, cmd: 'git fetch', name: 'git.exe', at: T - 100, env: { git: ROOT } }], []],
+  ['one started by something that is not git and still runs', [...LEFT, { pid: 10, ppid: 4, cmd: 'bash -c x', name: 'bash.exe', at: T - 100 }], []],
+  ['one whose parent\'s start could not be read', [...LEFT, { pid: 10, ppid: 4, cmd: '', name: 'x.exe' }], []],
+  ['a person\'s own git (no mark)', but(11, { env: undefined }), []],
+  ['another daemon\'s', but(11, { env: { git: 'F:\\ffw\\math-factory\\worker' } }), []],
+  ['a worker\'s', but(11, { env: { git: ROOT, session: 's' } }), []],
+  ['one started for a person', but(11, { env: { git: ROOT, person: 's' } }), []],
+  ['one whose environment could not be read', but(11, { unread: true }), []],
+  ['one whose own start could not be read', but(11, { at: undefined }), []],
+  ['one with no readable command line', but(11, { cmd: '' }), []],
+  ['a push', but(11, { cmd: 'git push origin main' }), []],
+  ['a git meant to outlive its starter', but(11, { cmd: 'git -C F:\\x fsmonitor--daemon run' }), []],
+];
+for (const [what, procs, want] of KEPT) test(`w11147: kept: ${what}`, () => assert.deepEqual(pick(procs), want));
+
+test('w11147: a parent\'s pid used again by a later process does not make it the parent', () => {
+  assert.deepEqual(pick([...LEFT, { pid: 10, ppid: 4, cmd: 'notepad.exe', name: 'notepad.exe', at: T + 50_000 }]), [11, 12, 13]);
+});
+
+test('w11147: off Windows an orphan is init\'s child; one with a living starter, or the daemon\'s own as pid 1, stays', () => {
+  const ps: P[] = [
+    { pid: 1, ppid: 0, cmd: 'init', at: 0 },
+    { pid: 11, ppid: 1, cmd: 'git index-pack --stdin', at: T, env: { git: '/w' } },
+    { pid: 12, ppid: 900, cmd: 'git index-pack --stdin', at: T, env: { git: '/w' } },
+    { pid: 900, ppid: 1, cmd: 'systemd --user', at: 1 },
+  ];
+  assert.deepEqual(pick(ps, 'linux', '/w'), [11]);
+  const facts = new Map(ps.map((p): [number, ProcFacts] => [p.pid, { pid: p.pid, startedAt: p.at }]));
+  assert.deepEqual(pickAbandoned(ps, facts, new Map([[11, { git: '/w' }]]), new Set(), { root: '/w', platform: 'linux', self: 1 }), []);
+});
+
+test('w11147: which git programs only read', () => {
+  const sub = (cmd: string, name?: string) => readingGit({ cmd, ...(name ? { name } : {}) });
+  assert.equal(sub('git -C "F:\\a b\\r" --git-dir x fetch --quiet origin'), 'fetch');
+  assert.equal(sub('"C:\\Program Files\\Git\\cmd\\git.exe" ls-remote o', 'git.exe'), 'ls-remote');
+  for (const c of ['git push', 'git gc --auto', 'git maintenance run', 'git -C fetch status', 'bash -c "git fetch"', 'git', '']) assert.equal(sub(c), undefined, c);
+  assert.equal(sub('git fetch', 'evil.exe'), undefined);
+});
+
+function finder(mode: AbandonedGitMode) {
+  const s = { procs: LEFT as P[], now: T + 60_000, mode, ended: Array<number>(), lines: Array<string>(), fail: false, blind: undefined as string | undefined, reads: 0, clones: Array<string>(), onEnvs: undefined as (() => void) | undefined };
+  const f = new AbandonedGitFinder({
+    platform: 'win32',
+    root: ROOT,
+    self: 1000,
+    mode: () => s.mode,
+    procs: async () => {
+      s.reads++;
+      if (s.fail) throw new Error('WMI did not answer');
+      return s.procs.map(({ pid, ppid, cmd, name }) => ({ pid, ppid, cmd, name }));
+    },
+    inspect: async (pids) => s.procs.filter((p) => pids.includes(p.pid)).map((p) => ({ pid: p.pid, startedAt: p.at })),
+    envs: async () => (s.onEnvs?.(), new Map(s.procs.filter((p) => p.env).map((p) => [p.pid, p.env!]))),
+    partial: () => s.blind,
+    memory: async (pids) => new Map(pids.map((p) => [p, '3900 MB in RAM'])),
+    end: async (gits: AbandonedGit[]) => (s.ended.push(...gits.map((g) => g.pid)), new Map(gits.map((g) => [g.pid, 'ended']))),
+    clones: async () => s.clones,
+    now: () => s.now,
+    log: (l) => s.lines.push(l),
+  });
+  return { s, f };
+}
+
+test('w11147: log (the default) names each once after the grace, and ends nothing', async () => {
+  assert.equal(abandonedGitMode(undefined), 'log');
+  assert.equal(abandonedGitMode('nonsense'), 'log');
+  const { s, f } = finder('log');
+  await f.tick();
+  s.now += GRACE_MS - 1;
+  await f.tick();
+  assert.deepEqual(s.lines, []);
+  s.now += 1;
+  await f.tick();
+  await f.tick();
+  assert.equal(s.lines.length, 3);
+  assert.match(s.lines[0]!, /would be ended: remote-https pid 11, started .*, 3900 MB in RAM: git remote-https/);
+  assert.deepEqual(s.ended, [] as number[]);
+  s.procs = [];
+  s.now += SUMMARY_EVERY_MS;
+  await f.tick();
+  assert.match(s.lines.at(-1)!, /5 look\(s\), 3 found/);
+});
+
+test('w11147: off looks at nothing', async () => {
+  const { s, f } = finder('off');
+  await f.tick();
+  assert.equal(s.reads, 0);
+});
+
+test('w11147: a daemon that cannot see every process looks for nothing: a living parent would read as gone', async () => {
+  const { s, f } = finder('end');
+  s.blind = 'at low integrity the process list is partial';
+  await f.tick();
+  s.now += GRACE_MS;
+  await f.tick();
+  assert.equal(s.reads, 0);
+  assert.deepEqual(s.ended, [] as number[]);
+  assert.deepEqual(s.lines, ['abandoned git: not looked for: at low integrity the process list is partial (w11147)']);
+});
+
+test('w11147: the git a launcher started, left by a timeout, and a whole fetch left by a daemon restart, are both found', () => {
+  const fetch = 'git.exe -C F:\\oma fetch --quiet --no-tags upstream abc';
+  const real: P = { pid: 21, ppid: 20, cmd: fetch, name: 'git.exe', at: T, env: { git: ROOT } };
+  const revList: P = { pid: 22, ppid: 21, cmd: 'git rev-list --objects --stdin --not --all --quiet --alternate-refs', name: 'git.exe', at: T + 1, env: { git: ROOT } };
+  assert.deepEqual(pick([LEFT[0]!, real, revList]), [21, 22]);
+  const launcher: P = { pid: 20, ppid: 999, cmd: fetch, name: 'git.exe', at: T - 1, env: { git: ROOT } };
+  assert.deepEqual(pick([LEFT[0]!, launcher, real, revList]), [20, 21, 22]);
+});
+
+test('w11147: end ends them after the grace, but not one that is another process by then', async () => {
+  const { s, f } = finder('end');
+  await f.tick();
+  assert.deepEqual(s.ended, [] as number[]);
+  s.now += GRACE_MS;
+  let n = 0;
+  // The second read of that look, right before the end: pid 13 is a new process.
+  s.onEnvs = () => {
+    if (++n === 2) s.procs = but(13, { at: s.now });
+  };
+  s.procs = LEFT;
+  await f.tick();
+  // pid 13 changed only after the re-look read its facts or before: either way its old start is not ended.
+  assert.ok(!s.ended.includes(13));
+  assert.deepEqual(s.ended, [11, 12]);
+  assert.match(s.lines.find((l) => / pid 13,/.test(l))!, /kept: not proved abandoned at the last look/);
+});
+
+test('w11147: a listing that fails ends nothing, and says so', async () => {
+  const { s, f } = finder('end');
+  await f.tick();
+  s.now += GRACE_MS;
+  s.fail = true;
+  await f.tick();
+  assert.deepEqual(s.ended, [] as number[]);
+  assert.match(s.lines[0]!, /could not look, so nothing was ended: WMI/);
+});
+
+test('w11147: an address\'s token is not logged', async () => {
+  const { s, f } = finder('log');
+  s.procs = but(11, { cmd: 'git fetch https://u:secret@github.com/o/r' });
+  await f.tick();
+  s.now += GRACE_MS;
+  await f.tick();
+  assert.ok(s.lines.length && !s.lines.join().includes('secret'));
+});
+
+test('w11147: the mark is asked for only by the finder', () => {
+  assert.ok(!winEnvScript([5]).includes("Contains('FF_DAEMON_GIT=')"));
+  assert.ok(winEnvScript([5], false, false, true).includes("Contains('FF_DAEMON_GIT=')"));
+});
+
+// ---- what a cut-off fetch leaves in a clone
+
+const SHA = 'a'.repeat(40);
+function cutOff(t: TestContext) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w11147-files-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const clone = path.join(root, 'agent1', 'r');
+  const pack = path.join(clone, '.git', 'objects', 'pack');
+  fs.mkdirSync(pack, { recursive: true });
+  const write = (n: string, text = 'x') => fs.writeFileSync(path.join(pack, n), text);
+  write(`pack-${SHA}.pack`);
+  write(`pack-${SHA}.idx`);
+  write(`pack-${SHA}.keep`, `fetch-pack 73132 on ${os.hostname()}`);
+  write('tmp_pack_8goBLI');
+  fs.chmodSync(path.join(pack, 'tmp_pack_8goBLI'), 0o444);
+  const own = path.join(clone, '.git', 'objects', `${FETCH_DIR}abc123`);
+  fs.mkdirSync(path.join(own, 'pack'), { recursive: true });
+  fs.writeFileSync(path.join(own, 'pack', 'tmp_pack_ZGZpWL'), 'x');
+  const LEFT_FILES = [`${FETCH_DIR}abc123`, `pack-${SHA}.keep`, 'tmp_pack_8goBLI'];
+  const o = { now: Date.now() + STALE_MS + 60_000, host: os.hostname(), alive: (_: number) => false };
+  const found = async (more: Partial<typeof o> = {}) => (await leftFiles(clone, { ...o, ...more })).map((f) => path.basename(f.path)).sort();
+  return { root, clone, pack, write, own, o, found, LEFT_FILES };
+}
+
+test('w11147: files: a half pack, a dead fetch\'s .keep and an own fetch folder are found once a day old; the pack never', async (t) => {
+  const c = cutOff(t);
+  assert.deepEqual(await lightClones(c.root), [c.clone]);
+  assert.deepEqual(await c.found(), c.LEFT_FILES);
+  assert.deepEqual(await c.found({ now: Date.now() }), []);
+});
+
+test('w11147: files: a .keep stays when its fetch runs, is another computer\'s, or was made by somebody else', async (t) => {
+  const c = cutOff(t);
+  const keep = `pack-${SHA}.keep`;
+  assert.ok(!(await c.found({ alive: (pid) => pid === 73132 })).includes(keep));
+  assert.ok(!(await c.found({ host: 'another' })).includes(keep));
+  for (const text of ['', 'my own', `fetch-pack 1 on ${os.hostname()} and more`]) {
+    c.write(keep, text);
+    assert.ok(!(await c.found()).includes(keep), text);
+  }
+});
+
+test('w11147: files: nothing behind a link is looked at', async (t) => {
+  const c = cutOff(t);
+  const away = path.join(c.root, 'away');
+  fs.renameSync(c.pack, away);
+  fs.symlinkSync(away, c.pack, 'junction');
+  assert.deepEqual(await c.found(), [`${FETCH_DIR}abc123`]);
+});
+
+test('w11147: files: log deletes nothing, end deletes them, and neither looks while a git reads from a remote', async (t) => {
+  const c = cutOff(t);
+  const { s, f } = finder('end');
+  s.clones = [c.clone];
+  s.now = c.o.now;
+  // Somebody's own fetch, anywhere on the computer.
+  s.procs = [{ pid: 5, ppid: 4, cmd: 'git fetch', name: 'git.exe', at: T }];
+  await f.tick();
+  assert.deepEqual(await c.found(), c.LEFT_FILES);
+  assert.deepEqual(s.lines, []);
+  s.procs = [LEFT[0]!];
+  const log = finder('log');
+  Object.assign(log.s, { clones: s.clones, now: s.now, procs: s.procs });
+  await log.f.tick();
+  assert.equal(log.s.lines.filter((l) => /would be deleted: /.test(l)).length, 3);
+  assert.deepEqual(await c.found(), c.LEFT_FILES);
+  await f.tick();
+  assert.equal(s.lines.filter((l) => /: deleted: /.test(l)).length, 3, s.lines.join('\n'));
+  assert.deepEqual(await c.found(), []);
+  assert.deepEqual(fs.readdirSync(c.pack).sort(), [`pack-${SHA}.idx`, `pack-${SHA}.pack`]);
+});
+
+// ---- with real programs
+
+/** A server that takes a request and never answers it: a fetch from it hangs in its helper. */
+async function silent(t: TestContext) {
+  const srv = http.createServer(() => {});
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11147-'));
+  t.after(() => {
+    srv.closeAllConnections();
+    srv.close();
+    markDaemonGit(undefined);
+    delete process.env.FF_ABANDONED_GIT;
+  });
+  execFileSync('git', ['init', '-q', dir]);
+  const port = (srv.address() as AddressInfo).port;
+  const alive = (): number[] => {
+    if (isWindows) {
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name like 'git%'" | Where-Object { $_.CommandLine -like '*:${port}/*' } | ForEach-Object { $_.ProcessId }`], { encoding: 'utf8' });
+      return out.split(/\s+/).filter(Boolean).map(Number);
+    }
+    return execFileSync('ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' }).split('\n').filter((l) => l.includes(`:${port}/`) && /git/.test(l)).map((l) => parseInt(l, 10));
+  };
+  return { dir, url: `http://127.0.0.1:${port}/x.git`, alive };
+}
+
+for (const thread of [false, true]) {
+  test(`w11147: with real git: a fetch that runs out of time ends with its helpers${thread ? ', on the spawn thread' : ''}`, async (t) => {
+    const lines: string[] = [];
+    useSpawnThread(thread, (l) => lines.push(l));
+    t.after(() => useSpawnThread(false, (l) => console.warn(l)));
+    const { dir, url, alive } = await silent(t);
+    process.env.FF_ABANDONED_GIT = 'end';
+    const r = await run('git', ['-C', dir, 'fetch', '--quiet', url], { timeoutMs: 4_000 });
+    assert.equal(r.timedOut, true);
+    assert.equal(r.code, -1);
+    await sleep(1_000);
+    assert.deepEqual(alive(), []);
+    if (isWindows) assert.match(lines.join('\n'), /ran out of time \(pid \d+\) left remote-http pid \d+, \d+ MB in RAM \(\d+ MB private\): ended/);
+  });
+}
+
+test('w11147: with real git, Windows: log leaves the helpers, and the finder\'s own reads prove them abandoned and end them', { skip: !isWindows }, async (t) => {
+  const lines: string[] = [];
+  useSpawnThread(false, (l) => lines.push(l));
+  const { dir, url, alive } = await silent(t);
+  process.env.FF_ABANDONED_GIT = 'log';
+  markDaemonGit(dir);
+  // Not awaited: the helpers hold its output open, so it answers once they are gone.
+  const going = run('git', ['-C', dir, 'fetch', '--quiet', url], { timeoutMs: 4_000 });
+  for (let i = 0; i < 60 && !/would be ended/.test(lines.join('\n')); i++) await sleep(500);
+  assert.match(lines.join('\n'), /would be ended/);
+  await sleep(1_000);
+  const left = alive();
+  assert.ok(left.length >= 2, 'the fault: helpers outlive the git that ran out of time');
+  const ps = execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid = $_.ProcessId; ppid = $_.ParentProcessId; name = $_.Name; cmd = [string]$_.CommandLine } } | ConvertTo-Json -Compress'], { encoding: 'utf8', maxBuffer: 64 << 20 });
+  const procs = JSON.parse(ps) as Proc[];
+  const gits = procs.filter((p) => left.includes(p.pid));
+  const unread = new Set<number>();
+  // No `ci`: a CI runner's own processes carry its marks.
+  const env = await readEnvs('win32', left, { git: true, unread });
+  assert.equal(env.get(left[0]!)?.git, dir);
+  const facts = new Map((await inspectProcs('win32', gits.flatMap((p) => [p.pid, p.ppid]))).map((f) => [f.pid, f]));
+  const strip = new Map([...env].map(([pid, e]): [number, ProcEnv] => [pid, { git: e.git }])); // this test runs in a worker's shell
+  const found = pickAbandoned(procs, facts, strip, unread, { root: dir, platform: 'win32', self: process.pid });
+  assert.deepEqual(found.map((g) => g.pid).sort(), [...left].sort());
+  assert.equal((await memoryOf('win32', left)).size, left.length);
+  const other = await endGits('win32', found.map((g) => ({ ...g, startedAt: g.startedAt - 60_000 })));
+  assert.ok([...other.values()].every((v) => /another process has its pid/.test(v)), JSON.stringify([...other]));
+  assert.equal(alive().length, left.length);
+  const did = await endGits('win32', found);
+  assert.ok([...did.values()].every((v) => v === 'ended' || v === 'gone already'), JSON.stringify([...did]));
+  assert.equal((await going).timedOut, true);
+  assert.deepEqual(alive(), []);
+});
+
+test('w11147: run() marks the git it starts, and no other program, with the daemon\'s folder', async (t) => {
+  t.after(() => markDaemonGit(undefined));
+  markDaemonGit('/w root');
+  const node = await run(process.execPath, ['-p', `String(process.env.${DAEMON_GIT_ENV})`]);
+  assert.equal(node.stdout.trim(), 'undefined');
+  const git = await run('git', ['-c', `alias.w=!echo "$${DAEMON_GIT_ENV}"`, 'w']);
+  if (git.code === 0) assert.equal(git.stdout.trim(), '/w root');
+  else assert.match(git.stderr, /refused/);
+});

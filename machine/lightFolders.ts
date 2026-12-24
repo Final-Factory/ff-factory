@@ -1,10 +1,13 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { gitFolderOf, objectsOf, plainRefName } from '../server/isolatedFetch.ts';
 import { removeTree, run } from '../server/proc.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { RETIRED_HELD } from '../server/lightCap.ts';
 import { ATTACHMENT_ID, INBOX_DIR } from '../shared/attachments.ts';
 import { UNCHECKED, withFolderState } from '../shared/folderState.ts';
+import { FETCH_DIR } from './gitLeftFiles.ts';
 import { folderMark, unsavedItems } from './folderState.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
 
@@ -103,8 +106,8 @@ export function reposIn(dir: string, depth = 3): string[] {
   return scanRepos(dir, depth).repos;
 }
 
-export type GitRun = (cwd: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
-const realGit: GitRun = (cwd, args) => run('git', ['-C', cwd, ...args], { timeoutMs: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
+export type GitRun = (cwd: string, args: string[], env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>;
+const realGit: GitRun = (cwd, args, env) => run('git', ['-C', cwd, ...args], { timeoutMs: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...env } });
 
 const lines = (text: string): string[] => text.split('\n').map((l) => l.trimEnd()).filter((l) => l.trim());
 
@@ -311,6 +314,7 @@ async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved): Promi
   const listed = new Set<string>();
   const pushed = new Set<string>();
   const trunks: string[] = [];
+  const tips: { now: string; name: string }[] = [];
   for (const name of lines(remotes.stdout)) {
     const url = await git(repo, ['remote', 'get-url', name]);
     if (url.code !== 0 && over) return unchecked(`the address of its remote ${name} could not be read`);
@@ -326,14 +330,25 @@ async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved): Promi
       const at = await git(repo, ['rev-parse', '--verify', '--quiet', `refs/remotes/${name}/${main}`]);
       if (at.code === 0) pushed.add(at.stdout.trim());
       const now = over ? lines(refs.stdout).find((x) => x.endsWith(`\trefs/heads/${main}`))?.split(/\s/)[0] : undefined;
-      if (now && !(await hasCommit(repo, git, now, name))) unchecked('');
-      else if (now) {
-        pushed.add(now);
-        trunks.push(now);
-      }
+      if (now) tips.push({ now, name });
     }
   }
   let mine = [...new Set([...local, ...(head.code === 0 ? [head.stdout.trim()] : [])])].filter((sha) => !listed.has(sha));
+  if (!mine.length) return undefined;
+  // w11147: a remote's newest commit is fetched only when the commits here are not already accounted for by what was fetched
+  // before. That fetch can be the whole of what the remote gained since: 11 GB on 2026-12-24, at every delete try.
+  if (over && tips.length && mine.length <= SHAS_AT_ONCE) {
+    const known = [...pushed, ...[...local, ...lines(tracked.stdout)].filter((sha) => listed.has(sha))].slice(0, SHAS_AT_ONCE);
+    const more = known.length ? await git(repo, ['rev-list', '--count', ...mine, '--not', ...known]) : undefined;
+    if (more?.code === 0 && more.stdout.trim() === '0') return undefined;
+    if (await onNewestTrunks(repo, git, mine, known, tips)) return undefined;
+    for (const { now, name } of tips) {
+      if (await hasCommit(repo, git, now, name)) {
+        pushed.add(now);
+        trunks.push(now);
+      } else unchecked('');
+    }
+  }
   if (over && mine.length <= SHAS_AT_ONCE) {
     const needed: string[] = [];
     for (const sha of mine) if (!(await addsNothing(repo, git, sha, trunks, () => unchecked('')))) needed.push(sha);
@@ -373,12 +388,79 @@ async function commitsMade(repo: string, git: GitRun, range: string[], n: number
   }
 }
 
-/** Whether `repo` has commit `sha` of its remote `name`, fetched now when it lacks it. No ref and no file of its checkout changes. */
+/** w11147: a clone's fetch from a remote that ran out of time is not started again for this long: it would only run out again. */
+export const FETCH_AGAIN_MS = 6 * 60 * 60_000;
+const tooLong = new Map<string, number>();
+/** The clone itself, not its path: a light folder's path is used again by a later clone. */
+const cloneKey = (repo: string, name: string): string => {
+  let born = 0;
+  try {
+    born = fs.statSync(path.join(repo, '.git')).birthtimeMs;
+  } catch {
+    // no .git to date: its path alone
+  }
+  return `${repo}\0${born}\0${name}`;
+};
+
+/**
+ * Whether `mine` are all in the `tips` its remotes list now, told from commits alone (w11147): the files of 11 GB of new history
+ * say nothing about that. The commits go to a folder of their own, deleted here, and the promisor keys are given on the
+ * command line, so the clone and its config stay as they are. false also when it could not be told: the full fetch then says.
+ */
+async function onNewestTrunks(repo: string, git: GitRun, mine: string[], known: string[], tips: { now: string; name: string }[]): Promise<boolean> {
+  const dir = gitFolderOf(repo);
+  if (!dir || mine.length > SHAS_AT_ONCE) return false;
+  const scratch = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ff-commits-'));
+  try {
+    const env = { GIT_OBJECT_DIRECTORY: scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectsOf(path.resolve(dir)), GIT_NO_LAZY_FETCH: '1' };
+    const at = [...known];
+    for (const { now, name } of tips) {
+      const has = async () => (await git(repo, ['cat-file', '-e', `${now}^{commit}`], env)).code === 0;
+      const key = cloneKey(repo, name);
+      if (!(await has()) && plainRefName(name) && Date.now() >= (tooLong.get(key) ?? 0)) {
+        const only = ['-c', `remote.${name}.promisor=true`, '-c', `remote.${name}.partialclonefilter=tree:0`, '-c', 'fetch.writeCommitGraph=false'];
+        const r = await git(repo, [...only, 'fetch', '--quiet', '--filter=tree:0', '--no-tags', '--no-write-fetch-head', '--no-auto-maintenance', name, now], env);
+        if (r.timedOut) tooLong.set(key, Date.now() + FETCH_AGAIN_MS);
+      }
+      if (await has()) at.push(now);
+    }
+    const left = at.length ? await git(repo, ['rev-list', '--count', ...mine, '--not', ...at], env) : undefined;
+    return left?.code === 0 && left.stdout.trim() === '0';
+  } finally {
+    await removeTree(scratch).catch(() => undefined);
+  }
+}
+
+/**
+ * Whether `repo` has commit `sha` of its remote `name`, fetched now when it lacks it. No ref and no file of its checkout changes.
+ * It comes down in a folder of its own beside the clone's packs, which get it only whole (w11147): a fetch cut off leaves no
+ * half pack and no .keep among them. What a helper still holds open then, machine/gitLeftFiles.ts finds later.
+ */
 async function hasCommit(repo: string, git: GitRun, sha: string, name: string): Promise<boolean> {
   const has = async () => (await git(repo, ['cat-file', '-e', `${sha}^{commit}`])).code === 0;
   if (await has()) return true;
-  await git(repo, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--no-auto-maintenance', name, sha]);
-  return has();
+  const key = cloneKey(repo, name);
+  if (Date.now() < (tooLong.get(key) ?? 0)) return false;
+  tooLong.delete(key);
+  const dir = gitFolderOf(repo);
+  if (!dir) return false;
+  const objects = objectsOf(path.resolve(dir));
+  const own = await fs.promises.mkdtemp(path.join(objects, FETCH_DIR));
+  try {
+    const env = { GIT_OBJECT_DIRECTORY: own, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects };
+    const fetched = await git(repo, ['-c', 'fetch.unpackLimit=1', '-c', 'fetch.writeCommitGraph=false', 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--no-auto-maintenance', name, sha], env);
+    if (fetched.timedOut) tooLong.set(key, Date.now() + FETCH_AGAIN_MS);
+    if (fetched.code !== 0) return false;
+    const got = (await fs.promises.readdir(path.join(own, 'pack'))).filter((n) => /^pack-[0-9a-f]+\.(pack|rev|idx)$/.test(n));
+    await fs.promises.mkdir(path.join(objects, 'pack'), { recursive: true });
+    // The .idx last: git reads a pack once its index is there.
+    for (const n of got.sort((a, b) => Number(a.endsWith('.idx')) - Number(b.endsWith('.idx')))) await fs.promises.rename(path.join(own, 'pack', n), path.join(objects, 'pack', n));
+    return await has();
+  } catch {
+    return false;
+  } finally {
+    await removeTree(own).catch(() => undefined);
+  }
 }
 
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';

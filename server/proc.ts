@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { gitFence, isGit, REFUSED_EXIT, refusedStderr } from './safeGit.ts';
 import { execFileOffThread } from './spawnThread.ts';
+import { abandonedGitMode, daemonGitOwner, DAEMON_GIT_ENV } from './gitTree.ts';
 import { hasTrickName, presentAt } from './fsLink.ts';
 
 export const isWindows = process.platform === 'win32';
@@ -34,13 +35,17 @@ export async function run(cmd: string, args: string[], opts: RunOptions = {}): P
   const f: { args: string[]; env: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? await gitFence(args, { cwd: opts.cwd, env: opts.env }) : { args, env: opts.env ?? process.env };
   // w6834: a refused call is answered as git's fatal error, the reason its whole stderr, and git never starts.
   if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
+  // w11147: git started here is marked as the daemon's, and its helpers do not outlive its timeout (server/gitTree.ts).
+  const mode = isGit(cmd) ? abandonedGitMode() : 'off';
+  const mark = isGit(cmd) ? daemonGitOwner() : undefined;
+  const env = mark ? { ...f.env, [DAEMON_GIT_ENV]: mark } : f.env;
   return new Promise((resolve) => {
     // w6077, w10867: the daemon starts programs from its spawn thread, the portal on Linux from its helper process
     // (server/spawnThread.ts); elsewhere this is execFile itself.
     execFileOffThread(
       cmd,
       f.args,
-      { cwd: opts.cwd, timeout: opts.timeoutMs ?? 0, maxBuffer: 64 * 1024 * 1024, env: f.env, windowsHide: true, signal: opts.signal, ...(opts.probe ? { probe: opts.probe } : {}) },
+      { cwd: opts.cwd, timeout: opts.timeoutMs ?? 0, maxBuffer: 64 * 1024 * 1024, env, windowsHide: true, signal: opts.signal, ...(isWindows && mode !== 'off' ? { tree: mode } : {}), ...(opts.probe ? { probe: opts.probe } : {}) },
       (err, stdout, stderr) => {
         // err.code is the exit status for a program that ran, or a string like ENOENT when it could not start.
         const raw = (err as { code?: unknown } | null)?.code;

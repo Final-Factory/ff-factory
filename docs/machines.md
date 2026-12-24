@@ -321,6 +321,18 @@ started before that can still hang, so a stall can still leave more than 3 of a 
 60 s timer), but fewer than warn's 9 Win32_Process PowerShells there. To go back to warn on one computer, set `FF_PROBE_GUARD=warn` in its
 daemon.json `"env"`.
 
+**Abandoned git (w11147).** On Windows a git that runs out of time leaves its helpers (`git remote-https`, `fetch-pack`, `index-pack`)
+running with nobody waiting: on 2026-12-24 six held 23.5 GB on BEAST. `FF_ABANDONED_GIT` (in the daemon's environment, daemon.json `env`) says
+what a daemon does with the ones its own git left: `log` (the default) writes `abandoned git: ... would be ended` to its log, `end` ends them,
+`off` does neither. They are looked for when a git runs out of time (`server/gitTree.ts`) and every 5 minutes (`machine/abandonedGit.ts`, whose
+header lists what proves one abandoned; whatever cannot be read is kept). A line every 6 hours says how many were found, none included. A worker's
+own git is the leftover reaper's, and a person's is never looked at. A light folder's delete check fetches from a remote only when the folder has
+commits nothing fetched before accounts for: first the remote's commits alone (no files), into a temp folder; the files only when that does not
+answer, into a folder of its own in the clone's objects (`ff-fetch-*`), so a fetch cut off leaves nothing among the clone's packs. After one that
+ran out of time it does not try again for 6 hours (`machine/lightFolders.ts`). A daemon that cannot see every process (low integrity) looks for
+nothing and says so. Every 6 hours, by the same setting, the clones in light folders are looked through for what cut-off fetches left: `tmp_pack_*`,
+a `.keep` naming a fetch that no longer runs, `ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`); `log` says `would be deleted`.
+
 - **Auth.** A 256-bit token per machine; the portal keeps only its SHA-256 (state.json) and compares
   in constant time. `/machine` is on the public Funnel URL, so a bad token is logged and throttled.
 - **The daemon link is tailnet-only** (w5575, finding 3 of the w5450 network audit; `server/machineLinkGate.ts`). Every
