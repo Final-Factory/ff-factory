@@ -24,10 +24,15 @@ async function env(t: Parameters<typeof setupOnMachine>[0]) {
   agentsRoom(e.agents, ['pc']);
   putRequests(e.store, [{ id: 'w1', status: 'new', needs: 'agent', repo: 'Final-Factory/ff-factory' }]);
   const asked: { go: () => void; fail: (why: string) => void }[] = [];
+  const room = { folders: 1 };
   e.machines.offersLight = () => true;
   e.machines.createLightFolder = (async () => {
     const sb = e.store.machines.get('pc')!.sandboxes![asked.length]!;
-    return new Promise((res, rej) => asked.push({ go: () => res(sb), fail: (why) => rej(new Error(why)) }));
+    return new Promise((res, rej) => {
+      asked.push({ go: () => res(sb), fail: (why) => rej(new Error(why)) });
+      // A start that should have been refused fails here at once instead of waiting for ever.
+      if (asked.length > room.folders) rej(new Error('TEST: a folder was asked for by a start that should be refused'));
+    });
   }) as unknown as typeof e.machines.createLightFolder;
   const a = e.agents as unknown as Inside;
   const start = (extra: Record<string, unknown> = {}) => e.call(e.dispatcher().info, 'start_agent', { ...START, ...extra });
@@ -36,6 +41,7 @@ async function env(t: Parameters<typeof setupOnMachine>[0]) {
   /** One start, its folder made at once. */
   const started = async (extra: Record<string, unknown> = {}) => {
     const n = asked.length;
+    room.folders = n + 1;
     const p = start(extra);
     // A refusal answers before any folder is asked for.
     await Promise.race([p, until('its folder is asked for', () => asked.length === n + 1)]);
@@ -44,7 +50,7 @@ async function env(t: Parameters<typeof setupOnMachine>[0]) {
     assert.equal(r.isError, false, r.text);
     return /Started agent (\w+)/.exec(r.text)![1]!;
   };
-  return { ...e, a, asked, start, auto, workers, started };
+  return { ...e, a, asked, room, start, auto, workers, started };
 }
 
 test('w10922: auto-dispatch waits for its folder first: a start_agent with override_duplicate or another_worker is refused, one worker starts', async (t) => {
@@ -123,6 +129,7 @@ test('w10922: a worker linked while start_agent waited is never doubled, another
   const one = await e.started();
   const w = e.store.work.get('w1')!;
   e.store.putWork({ ...w, sessionIds: [] });
+  e.room.folders = 2;
   const p = e.start({ another_worker: 'IGNORED: it had none when asked' });
   await until('it asks for its folder', () => e.asked.length === 2);
   e.store.putWork({ ...e.store.work.get('w1')!, sessionIds: [one] });
