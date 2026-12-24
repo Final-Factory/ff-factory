@@ -38,7 +38,7 @@ import { mergeTimeProblem } from './mergeOwner.ts';
 import type { GithubStatusRead } from './githubStatus.ts';
 import { assessPreMergeFreshness, checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshCheckResult } from './freshBeforeMerge.ts';
 import type { GroupedRecheck } from './groupedRecheck.ts';
-import { ciQueueScaleMode } from './ciQueue.ts';
+import { ciQueueScaleMode, isHeldBackText } from './ciQueue.ts';
 import { repoCi } from './repoCi.ts';
 
 const EVERY_MS = 60_000;
@@ -82,7 +82,7 @@ export const GATE_SLICE_MS = 25;
  * Final-Factory/ffu: the cancelled queued jobs of the 15:53Z clear-out have no runner_name, and their started_at is their
  * created_at, up to 80 min before the cancel).
  */
-export type CiState = { done: boolean; text: string; none?: boolean; green?: true; failed?: string; head?: string; cancelled?: true; ranLong?: true; cancelId?: string };
+export type CiState = { done: boolean; text: string; none?: boolean; green?: true; failed?: string; head?: string; cancelled?: true; ranLong?: true; cancelId?: string; queued?: true };
 
 /** w7945: a cancelled job that ran on a runner this long may have hit its time limit (ranLong). */
 export const CANCEL_RAN_MS = CANCEL_RAN_MIN * 60_000;
@@ -114,6 +114,8 @@ export interface BlockerWatchDeps {
   online?: (machineId: string) => boolean | undefined;
   /** w2443: whether a machine is paused from its tray app. */
   paused?: (machineId: string) => boolean;
+  /** w10890: why a worker cannot run now (its computer on hold, paused or offline), or undefined. */
+  workerAway?: (sessionId: string) => string | undefined;
   /** Whether a Claude account's meters are clear (by its email or label); undefined when unknown. */
   usageClear?: (account: string) => boolean | undefined;
   /** w3338: a machine's sandbox volume, its free bytes and its warning line (Machines.diskRoom); undefined when unknown. */
@@ -528,7 +530,7 @@ export class BlockerWatch {
             const heldText = heldBack.get(key);
             if (heldText && !ci.has(key)) {
               if (this.now() - (this.ciSeen.get(key)?.at ?? 0) < HELD_BACKSTOP_MS || heldReadsLeft <= 0) {
-                ci.set(key, { done: false, text: heldText, ...(g.head ? { head: g.head } : {}) });
+                ci.set(key, { done: false, text: heldText, queued: true, ...(g.head ? { head: g.head } : {}) });
                 continue;
               }
               heldReadsLeft--;
@@ -557,7 +559,7 @@ export class BlockerWatch {
           const at = key.lastIndexOf('@');
           const ref = at < 0 ? key : key.slice(0, at);
           const text = this.d.ciQueue.hold(ref, at < 0 ? undefined : key.slice(at + 1), r);
-          if (text) ci.set(key, { done: false, text, ...(r?.head ? { head: r.head } : {}) });
+          if (text) ci.set(key, { done: false, text, ...(isHeldBackText(text) ? { queued: true as const } : {}), ...(r?.head ? { head: r.head } : {}) });
         }
       }
       // w7760: GitHub's status, only while some head has no run (the one case it changes), from its cache most looks; read
@@ -612,7 +614,7 @@ export class BlockerWatch {
         return (hl && (hl.state !== 'open' || hl.conflict)) || (r?.ranLong && !heldCancel(r, g)) ? undefined : r;
       }) ?? []) did.set(id, why);
       // w1094: what each pull request's checks say now, on its gates, so a gate still open says why in the ledger.
-      for (const [key, state] of ci) if (state) this.d.orchestrators.noteCiRead?.(key.split('@')[0], state.text);
+      for (const [key, state] of ci) if (state) this.d.orchestrators.noteCiRead?.(key.split('@')[0], state.text, { head: key.split('@')[1], ...(state.queued ? { queued: true } : {}) });
       // w3758: a read GitHub's rate limit refused pauses the gate (it never clears it), once in each waiting request's log.
       for (const ref of new Set([...ci.keys(), ...pr.keys()])) {
         const f = this.ciFailing.get(ref)?.rateLimited ? this.ciFailing.get(ref) : this.prFailing.get(ref)?.rateLimited ? this.prFailing.get(ref) : undefined;
@@ -1106,6 +1108,7 @@ export class BlockerWatch {
       ...(this.d.daemonSha ? { daemonSha: this.d.daemonSha } : {}),
       ...(this.d.online ? { online: this.d.online } : {}),
       ...(this.d.paused ? { paused: this.d.paused } : {}),
+      ...(this.d.workerAway ? { workerAway: this.d.workerAway } : {}),
       ...(this.d.usageClear ? { usageClear: this.d.usageClear } : {}),
       ...(this.d.disk ? { disk: this.d.disk } : {}),
       nightlyAt: this.d.nightlyAt?.(),

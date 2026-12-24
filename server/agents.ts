@@ -50,6 +50,8 @@ import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
+import { cancelOf } from './ciQueue.ts';
+import { lastArmedWait } from './ciRequeue.ts';
 import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts';
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorGeminiModel, geminiModelIdOf, withModelPref } from './modelPrefs.ts';
@@ -2891,6 +2893,57 @@ export class Agents {
       `a claims table (| Claim | Basis |, each row MEASURED or SOURCED with what you ran or read), and a "Not verified:" line (or "Not verified: nothing"); ` +
       `check it with pr_evidence.py --repo ${ref.split('#')[0]} --pr ${n}. Then call blocked_on again with merge_on_green. Nothing was recorded.`
     );
+  }
+
+  /**
+   * w10890: why this worker cannot run now, for a wait that needs it only if something goes wrong: its computer is offline,
+   * paused or on hold. Undefined: it can, or it is unknown.
+   */
+  workerAway(sessionId: string): string | undefined {
+    const s = this.sessions.sessions.get(sessionId);
+    const m = s?.info.machineId?.toLowerCase();
+    if (!s || !m) return undefined;
+    if (this.store.machines.has(m) && !this.machines.isOnline(m)) return `${m} is offline`;
+    return this.machineHold(s);
+  }
+
+  /**
+   * w10890, ci_hold's requeue: set again the merge-on-green CI wait each request's worker last left (server/ciRequeue.ts), so
+   * its pull request goes back to its old place in the CI queue. Nothing resumes the worker. A request is left out, with why,
+   * when it is not open and free of waits, the queue did not cancel its run, its worker went on since, or blocked_on refuses.
+   */
+  async requeueCiWaits(chat: SessionHandle, ids: readonly string[]): Promise<string> {
+    refuseInDryRun('ci_hold requeue');
+    const owner = this.orchestrators.ownerOf(chat.info);
+    if (!this.orchestrators.isDispatcher(chat.info) && !(owner && this.orchestrators.isOwnerRole(owner.userId))) throw new Error("requeue: only the dispatcher or an owner's own orchestrator puts CI waits back");
+    const by = owner?.displayName;
+    const out: string[] = [];
+    for (const id of [...new Set(ids.map((x) => x.trim().toLowerCase()).filter(Boolean))]) {
+      try {
+        out.push(`- ${id}: ${await this.requeueCiWait(id, by ? `${by}'s orchestrator` : 'the dispatcher')}`);
+      } catch (e) {
+        out.push(`- ${id}: left out: ${(e as Error).message}`);
+      }
+    }
+    return `${out.join('\n')}\nThe queue takes them at its next look (within 2 min), each at its old waiting time; ci_hold with no arguments lists their places.`;
+  }
+
+  private async requeueCiWait(id: string, by: string): Promise<string> {
+    const w = this.store.work.get(id);
+    if (!w) throw new Error('not in the ledger');
+    if (w.status === 'blocked') throw new Error(`it is Blocked on ${gatesName(gatesOf(w), Date.now())} already`);
+    if (w.status !== 'active') throw new Error(`it is ${w.status}, not active`);
+    // The newest worker on it is the one whose wait counts: an older one's was replaced with it.
+    const sid = latestWorker(w);
+    const s = sid ? this.store.sessions.get(sid) : undefined;
+    if (!sid || !s) throw new Error('no worker is on it');
+    if (isMidTurn(s)) throw new Error(`its worker ${sid} is running now`);
+    const wait = lastArmedWait(this.store.readTranscript(sid), id);
+    if ('why' in wait) throw new Error(wait.why);
+    if (!cancelOf(this.orchestrators.getCiQueue(wait.ref.split('#')[0]), wait.ref, wait.head)) throw new Error(`the CI queue holds no cancelled run of ${wait.ref} at ${wait.head.slice(0, 12)}: its run started since, or its cancel is over 7 days old`);
+    const said = await this.declareBlocked(sid, { request: id, prs: [`ci:${wait.ref}`], head: wait.head, merge_on_green: wait.report, what: wait.what });
+    this.orchestrators.noteWork(this.store.work.get(id) ?? w, `${by} put its worker ${sid}'s CI wait on ${wait.ref} back, as the worker set it at ${wait.at.slice(0, 16)}Z (w10890): its place in the CI queue is kept, and its worker is not resumed`);
+    return /merge on green \(w2045\)/.test(said) ? `${wait.ref} at ${wait.head.slice(0, 12)} is back in the CI queue, merge on green` : `${wait.ref} is back in the CI queue, but NOT merge on green: ${clip(said, 300)}`;
   }
 
   /** Why a ci: wait on `ref` should not be set: its pull request conflicts, or its head is not the pushed `head`; or a warning. */
@@ -12161,10 +12214,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           words: z.string().optional().describe("A personal orchestrator outside its person's own turn: their words that asked for it, verbatim from their message."),
           lift: z.string().optional().describe('The id of a hold to lift, e.g. "w7942.h1".'),
           mode: z.enum(['mass-merge']).optional().describe('w9701: "mass-merge" starts an operator\'s mass merge of repo, kept on request (the batch request): only on lothsahn\'s or ben\'s own words that call for it (docs/orchestrators.md "Mass merge mode"). prs may be left out.'),
+          requeue: z.array(z.string()).max(20).optional().describe("w10890: request ids whose merge-on-green CI wait FF Factory cleared while their worker could not run: set each again as its worker left it, at its old place in the CI queue, waking nobody. Answers each one put back, or why it was left out. First check each has no hold a person stated."),
           merged: z.string().optional().describe('w9701: the id of a mass merge whose batch has all merged: its trunk check runs once, and it clears when the trunk is green.'),
         },
         wrap(async (a) => {
-          const said = o.ciHold(chat(), a);
+          const said = a.requeue?.length ? await this.requeueCiWaits(chat(), a.requeue) : o.ciHold(chat(), a);
           this.blockerWatch?.kick();
           return said;
         }),

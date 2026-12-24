@@ -415,7 +415,10 @@ export interface BlockerFacts {
   nightlyAt?: number;
   /** A pull request's checks: done (none still running, or it merged or closed) and a line saying how. */
   /** w3786: `head`, the commit the gate waits on, when it names one; the reading's `head` is the commit it is of. */
-  ci?: (ref: string, head?: string) => { done: boolean; text: string; none?: boolean; head?: string; cancelled?: true; ranLong?: true } | undefined;
+  /** w10890: `queued`: FF Factory's CI queue holds its run back, so nothing runs and no time limit counts. */
+  ci?: (ref: string, head?: string) => { done: boolean; text: string; none?: boolean; head?: string; cancelled?: true; ranLong?: true; queued?: true } | undefined;
+  /** w10890: why a worker cannot run now (its computer on hold, paused or offline), or undefined when it can. */
+  workerAway?: (sessionId: string) => string | undefined;
   /**
    * w7760: GitHub's status page (server/githubStatus.ts): its open Actions or Webhooks incidents, and when this portal last
    * saw one end; undefined when unknown (not read, unreachable), and a ci wait then behaves as without it (fail open).
@@ -592,6 +595,12 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
     }
     case 'ci': {
       const read = b.ref ? f.ci?.(b.ref, b.head) : undefined;
+      // w10890: the time our own queue held its run back is not the run's: the 6 h limit counts from its admission.
+      const heldUntil = Date.parse(b.heldUntil ?? '') || 0;
+      const ranFor = f.now - Math.max(at, heldUntil);
+      // w10890: merge on green needs no worker, and one whose computer is on hold, paused or offline cannot look at a slow or
+      // unread CI: the wait stays (in the queue, merged on green), and is given to the worker once its computer is back.
+      const away = b.mergeOnGreen ? f.workerAway?.(b.mergeOnGreen.session) : undefined;
       // w3786: with a head, only a reading of that commit counts: w3681's wait at fa33b83 on ffu#500 was cleared three
       // times in 90 s by a reading of the old head 3514881 ("3 of 4 workflow runs failed") while its own runs were queued.
       const stale = !!b.head && !!read?.head && !sameCommit(read.head, b.head);
@@ -611,6 +620,9 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
         return { state: 'clear', why: `${c.text} (${b.afterHold.text})` };
       }
       if (c?.done) return { state: 'clear', why: c.text };
+      // w10890: held back in FF Factory's own CI queue: no run exists to be late or missing, however long it waits there
+      // (nine ffu pull requests lost their place on 2026-12-23, their 6 h spent in the queue and their workers on hold).
+      if (c?.queued) return { state: 'open', why: c.text };
       // w829: checks FF Factory cannot read do not hold the request in silence: after CI_UNREADABLE_MS its worker looks.
       // The clock starts at the later of the first failed read and this block, so a request blocked again on the same
       // unreadable CI waits its own CI_UNREADABLE_MS (no clear-and-block-again loop every minute).
@@ -627,7 +639,7 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
         // earlier of the push as seen and the gate's own time (kept in the ledger), so a portal restart does not reset it.
         const inc = f.github?.open[0];
         const sha = (b.head ?? h.head ?? '').slice(0, 7);
-        const capped = f.now - Math.min(pushedAt, at) >= BLOCKER_STUCK_MS.ci!;
+        const capped = f.now - Math.max(Math.min(pushedAt, at), heldUntil) >= BLOCKER_STUCK_MS.ci!;
         if (inc && !capped) return { state: 'open', why: `waiting on GitHub incident "${inc.name}" (${inc.url}): no CI run for ${prLabel(b.ref)}'s head ${sha} yet; held until a run appears or ${CI_NO_RUN_MS / 60_000} min after it ends`, incident: inc };
         const ended = f.github?.resolvedAt;
         if (ended !== undefined && ended > pushedAt && f.now - ended < CI_NO_RUN_MS && !capped) return { state: 'open', why: `GitHub's Actions/Webhooks incident ended at ${utc(new Date(ended).toISOString(), f.now)}; with still no CI run for ${prLabel(b.ref)}'s head ${sha} ${CI_NO_RUN_MS / 60_000} min after that, its worker is woken`, ended: true };
@@ -639,11 +651,13 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       // were cleared after 16 minutes of rate-limited reads, waking their workers to CI that was still running).
       if (u?.rateLimited) return { state: 'open', why: `paused: GitHub's rate limit refuses reads of CI on ${b.ref} (${u.why}); FF Factory reads it again when the limit refills` };
       const unreadableFor = u ? f.now - Math.max(u.since, at) : 0;
+      if (u && unreadableFor >= CI_UNREADABLE_MS && away) return { state: 'open', why: `FF Factory could not read CI on ${b.ref} for ${Math.round(unreadableFor / 60_000)} min (${u.why}); it keeps trying, and merges it on green, while its worker cannot run (${away})` };
       if (u && unreadableFor >= CI_UNREADABLE_MS) return { state: 'clear', why: `FF Factory could not read CI on ${b.ref} for ${Math.round(unreadableFor / 60_000)} min (${u.why}), so its worker checks CI itself` };
       // w1094: a run hung past its limit wakes the worker that waits on it (it looks for itself), never a silent stall.
       const open = c?.text ?? `CI on ${b.ref} is running`;
-      const v = late(open);
-      return v.state === 'stuck' ? { state: 'clear', why: `${open} for ${since(age)}: CI has not finished in ${since(BLOCKER_STUCK_MS.ci!)}, so its worker looks at it itself` } : v;
+      if (ranFor < BLOCKER_STUCK_MS.ci!) return { state: 'open', why: open };
+      if (away) return { state: 'open', why: `${open} for ${since(ranFor)}; its worker looks at it once it can run (${away}), and FF Factory merges it if it passes first` };
+      return { state: 'clear', why: `${open} for ${since(ranFor)}: CI has not finished in ${since(BLOCKER_STUCK_MS.ci!)}, so its worker looks at it itself` };
     }
     case 'pr': {
       const p = b.ref ? f.pr?.(b.ref) : undefined;

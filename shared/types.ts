@@ -3518,6 +3518,12 @@ export interface WorkBlocker {
    */
   read?: { at: string; text: string };
   /**
+   * ci (w10890): until when FF Factory's own CI queue held this wait's run back, by the watch's reads. The 6 h limit
+   * (BLOCKER_STUCK_MS.ci) counts from here, not from `at`: time in our queue says nothing about the run. `at` stays the
+   * time it was set, which is its place in the queue.
+   */
+  heldUntil?: string;
+  /**
    * ci, the merge-on-green pilot (w2045, docs/orchestrators.md "Merge on green, a pilot"): FF Factory merges the pull request
    * itself when every check passed, at this head (--match-head-commit), and files `report` as the worker's report, with no model
    * turn. On red, or a merge that fails, the worker is resumed as without it. `session`: the worker that set it.

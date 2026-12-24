@@ -112,6 +112,7 @@ import { permissionAccess, permissionWhat, type PermissionAccess } from '../shar
 import { OPS_ID, OPS_PEOPLE } from './opsWorker.ts';
 import { githubPersonForWork, inheritedPayer, isSamePerson, personForWork, sessionGithubPerson, sessionPerson, tokenPersonForWork, unattributedKind, vaultContext, workRepoSlug } from './vault.ts';
 import { MERGE_ON_GREEN_MARK } from './mergeOnGreen.ts';
+import { isHeldBackText } from './ciQueue.ts';
 import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOwner.ts';
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
@@ -6437,13 +6438,18 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * What the blocker watch read of a pull request's checks (w1094): kept on each open CI gate that names it, so the ledger
    * says why it is still Blocked ("1 of 3 workflow runs still running (Portal VM scripts)"). Saved when the words change.
    */
-  noteCiRead(ref: string, text: string) {
+  noteCiRead(ref: string, text: string, r: { head?: string; queued?: true } = {}) {
     const at = this.now().toISOString();
     for (const w of this.store.work.values()) {
       if (w.status !== 'blocked') continue;
       let changed = false;
       for (const g of gatesOf(w)) {
         if (g.kind !== 'ci' || g.ref !== ref) continue;
+        // w10890: a read of another head says nothing about this wait.
+        if (g.head && r.head && !sameCommit(g.head, r.head)) continue;
+        // w10890: held back now, or until this read (its last one said so): the 6 h limit counts from here. Saved with the
+        // words, so the change on admission always saves it.
+        if (r.queued || isHeldBackText(g.read?.text)) g.heldUntil = at;
         changed ||= g.read?.text !== text;
         g.read = { at, text };
       }
