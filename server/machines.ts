@@ -59,7 +59,7 @@ import { pageStats } from './ffuSlotsView.ts';
 import type { StaleContext } from './staleOutput.ts';
 import { SEND_AGAIN_MAX, UNREPORTED_MS, UnreportedSends, type UnreportedSend } from './unreportedSends.ts';
 import { DRY_RUN_WHY, dryRun, refuseInDryRun } from './dryRun.ts';
-import { writeKnownHosts, type MachineSsh } from './machineSsh.ts';
+import { sshTargetProblem, writeKnownHosts, type MachineSsh } from './machineSsh.ts';
 import { beatWasLate } from './loopWatch.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
@@ -2742,6 +2742,9 @@ export class MachineManager {
   deployMachine(opts: { id: string; host?: string; portalUrl?: string; repoPath?: string; purpose?: string; force?: boolean; local?: boolean; workerInstall?: boolean } & MachineDirs & SandboxLimits & PoolExtras) {
     const typed = opts.id.trim();
     const id = typed.toLowerCase();
+    // w8916: the host becomes an argument of ssh and scp, so only a host or user@host is taken.
+    const hostProblem = opts.host === undefined || opts.host === '' ? undefined : sshTargetProblem(opts.host);
+    if (hostProblem) throw new Error(hostProblem);
     refuseInDryRun(`deploying ${id}`);
     if (!MACHINE_ID.test(id)) throw new Error(`machine id "${id}" must be lower-case letters, digits and dashes (e.g. "m5")`);
     if (this.deploying.has(id)) throw new Error(`${id} is already being deployed`);
