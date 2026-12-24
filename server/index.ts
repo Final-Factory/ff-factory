@@ -4331,7 +4331,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
 function cellMachineDeps(): CellMachineDeps {
   return {
     has: (id) => store.machines.has(id),
-    register: (id, cap) => machines.register({ id, host: id, purpose: `assigned to ${cellIdentity?.project ?? 'this project'} by the hub`, status: 'ready', repoPath: '', home: '', portalUrl: cfg.publicUrl ?? '', noSsh: true, maxSandboxAgents: cap }).token,
+    register: (id, cap) => machines.register({ id, host: id, purpose: `assigned to ${cellIdentity?.project ?? 'this project'} by the hub`, status: 'ready', repoPath: '', home: '', portalUrl: cfg.publicUrl ?? '', noSsh: true, agentLimit: cap }).token,
     issue: (id) => issueMachineToken(cfg.dataDir, id),
     revoke: (id) => revokeMachineToken(cfg.dataDir, id),
     log: (line) => console.log(`w8913: ${line}`),
