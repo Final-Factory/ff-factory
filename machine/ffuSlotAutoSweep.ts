@@ -14,7 +14,7 @@
  *   off: nothing.
  * Only holders that no longer run are freed (sweepSlots skips running ones when it has no session); a running holder's stale
  * slot is left to the next take. w8597: except one free on the contended limits (another worker with no slot asks and none is
- * free), which the sweep frees for the line. The sweep runs in a child process, so a failure is a log line and never stops the daemon; the portal's
+ * free), which the sweep frees for the line, and (w10898) one whose holder waits on CI with everything pushed. The sweep runs in a child process, so a failure is a log line and never stops the daemon; the portal's
  * machines.cleanup.staleOutput.ffuSlotSweep turns it off again with nobody at the machine.
  *
  * w6803: a report that names a rescue not on origin yet (unpushedRescues, due RESCUE_RETRY_MS after its last try) runs a
@@ -38,8 +38,9 @@ export function staleSlotsOf(r: FfuSlotsReport | undefined): FfuSlotsReport['slo
   // would lose what that holder writes next to the next take's reset; a take frees and hands it over in one locked step.
   // w8597: and a running holder's slot free on the shorter limits while another worker asks and none is free (contended): the
   // report and the sweep run as the daemon, which sees every process, and the waiter's next take (every 30 s) gets it
+  // w10898: and one whose holder waits on CI with everything pushed and no build there, whether or not another worker asks
   // w10899: and a stale one the computer's count leaves to nobody (free: false there), so a lowered count is reached
-  return (r?.slots ?? []).filter((s) => s.stale && !!s.holder && (s.holderIs === 'stopped' || s.holderIs === 'gone' || (s.holderIs === 'live' && !!s.contended)));
+  return (r?.slots ?? []).filter((s) => s.stale && !!s.holder && (s.holderIs === 'stopped' || s.holderIs === 'gone' || (s.holderIs === 'live' && (!!s.contended || !!s.ciWait))));
 }
 
 /** w10899: the released slots above the computer's count, which a sweep saves the work of and removes. */

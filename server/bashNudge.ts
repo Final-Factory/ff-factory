@@ -40,7 +40,7 @@ export function nudgeKey(toolName: string, input: Record<string, unknown>, agent
 }
 
 /** The deny the worker reads instead of waiting on a person. */
-export function nudgeMessage(toolName: string): string {
+export function nudgeMessage(toolName: string, command = ''): string {
   return (
     `${NUDGE_MARK} This ${toolName} command needs a person's approval, so it did not run. Do the same thing another way that needs none: ` +
     'a dedicated tool (Read, or Grep or Glob where your tool list has them, to read and search; Edit or Write to change a file), an MCP tool (mcp__machine__* for ' +
@@ -48,7 +48,9 @@ export function nudgeMessage(toolName: string): string {
     "Claude Code's check flagged: one step per call, a delete with every path written out under $TMPDIR). " +
     'If there is truly no such route, run this exact command again with its description starting "No other route: " and the ' +
     'concrete reason (what you need, and why no tool or allowed command does it). A person is then asked, with your reason ' +
-    'beside the command, and FF Factory files a request to build the missing route. Ask once per command: a second ask goes to a person.'
+    'beside the command, and FF Factory files a request to build the missing route. Ask once per command: a second ask goes to a person.' +
+    // w10898: two m3 workers' release was in one command with a refused rm; they went on to wait on CI with both slots held
+    (/\bffu-slot\s+release\b/.test(command) ? ' Nothing in the command ran, `ffu-slot release` included, so your ffu slot is still held: run `ffu-slot release` now, as a command of its own.' : '')
   );
 }
 

@@ -1,6 +1,6 @@
 import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
 import { isFfuCargoWork } from '../shared/capacity.ts';
-import { priorityRank, WORK_OPEN, type HeldCheckIn, type WorkItem, type WorkPriority } from '../shared/types.ts';
+import { priorityRank, WORK_OPEN, type HeldCheckIn, type SessionStatus, type WorkItem, type WorkPriority } from '../shared/types.ts';
 
 /** A request that still waits for its workers: open, or stalled (the ledger's follow-ups resume it). Never a closed one (w3656). */
 const stillWaits = (w: WorkItem) => w.status !== 'merged' && (WORK_OPEN.includes(w.status) || w.status === 'stalled');
@@ -142,6 +142,22 @@ export interface SessionOwner {
   /** The machine sandbox it works in, when it has one: a sandbox's build and capture output belongs to its worker. */
   sandbox?: string;
   requests: OwnedRequest[];
+  /**
+   * w10898: its turn is over and every request it is on waits on CI (ciWaitGates): its computer frees its ffu slot by itself once
+   * all in it is pushed and no build runs there (machine/ffuSlots.ts slotFree). Absent from an older portal: the older rules hold.
+   */
+  ciWait?: true;
+}
+
+/**
+ * The CI gates a session waits on (w846), `w12: CI on owner/repo#3` each, or undefined: every open request it is on is Blocked, and
+ * on a CI gate of its own or the dispatcher's, never another worker's on the same request (w1094). `items`: the requests it is on.
+ */
+export function ciWaitGates(items: Iterable<WorkItem>, session: string): string[] | undefined {
+  const mine = [...items].filter((w) => isWith(w, session) && WORK_OPEN.includes(w.status));
+  if (!mine.length || !mine.every((w) => w.status === 'blocked' && w.blocked)) return undefined;
+  const ci = mine.flatMap((w) => gatesOf(w).filter((g) => g.kind === 'ci' && (!gateSetter(g) || gateSetter(g) === session)).map((g) => `${w.id}: CI on ${g.ref}`));
+  return ci.length ? ci : undefined;
 }
 
 /**
@@ -151,12 +167,12 @@ export interface SessionOwner {
  * before it, w1374's worker kept a hand-written list of the stopped workers that would resume, and left out a735f37c,
  * on w1332, stalled that day, whose builds and preview clips it deleted).
  */
-export function ownersOf(sessions: Iterable<{ id: string; machineSandbox?: string }>, work: Iterable<WorkItem>): Record<string, SessionOwner> {
+export function ownersOf(sessions: Iterable<{ id: string; machineSandbox?: string; status?: SessionStatus }>, work: Iterable<WorkItem>): Record<string, SessionOwner> {
   return ownersIn(resumableIndex(work), sessions);
 }
 
 /** ownersOf from a read of the ledger made once for many machines (resumableIndex; w2026: the requests by session, not a scan of every request per session). */
-export function ownersIn(index: ResumableIndex, sessions: Iterable<{ id: string; machineSandbox?: string }>): Record<string, SessionOwner> {
+export function ownersIn(index: ResumableIndex, sessions: Iterable<{ id: string; machineSandbox?: string; status?: SessionStatus }>): Record<string, SessionOwner> {
   const out: Record<string, SessionOwner> = {};
   for (const s of sessions) {
     const mine = index.bySession.get(s.id);
@@ -164,6 +180,8 @@ export function ownersIn(index: ResumableIndex, sessions: Iterable<{ id: string;
     out[s.id] = {
       ...(s.machineSandbox ? { sandbox: s.machineSandbox } : {}),
       requests: mine.map((w) => ({ id: w.id.toLowerCase(), status: w.status, with: isWith(w, s.id) || !!index.gated.get(w)?.has(s.id), ...(w.priority ? { priority: w.priority } : {}) })).sort((a, b) => a.id.localeCompare(b.id)),
+      // blocked_on is called mid-turn: only once the turn is over (w10898)
+      ...((s.status === 'idle' || s.status === 'stopped') && ciWaitGates(mine, s.id) ? { ciWait: true as const } : {}),
     };
   }
   return out;

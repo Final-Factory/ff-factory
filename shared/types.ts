@@ -838,6 +838,8 @@ export interface FfuSlotView {
   stale: boolean;
   /** w8597: free only on the shorter limits while another worker asks and none is free: the daemon's sweep frees it even from a running holder. */
   contended?: boolean;
+  /** w10898: free as its holder waits on CI with all of it pushed and no build there: the daemon's sweep frees it even from a running holder. */
+  ciWait?: boolean;
   /** w8597: freed on the shorter limits and still unused: the daemon's sweep marks it checked, so a Low worker's take may reset it. */
   recheck?: boolean;
   /** w10899: above the computer's count (shared/ffuSlotCount.ts): free to nobody, and removed once nobody holds it. */

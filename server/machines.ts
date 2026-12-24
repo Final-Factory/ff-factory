@@ -3593,7 +3593,7 @@ export class MachineManager {
   private ownersOfMachine(m: Machine, index: ResumableIndex): Record<string, SessionOwner> {
     const sessions = m.sessionIds.flatMap((sid) => {
       const info = this.store.sessions.get(sid);
-      return info ? [{ id: sid, machineSandbox: info.machineSandbox }] : [];
+      return info ? [{ id: sid, machineSandbox: info.machineSandbox, status: info.status }] : [];
     });
     return ownersIn(index, sessions);
   }
