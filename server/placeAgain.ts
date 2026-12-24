@@ -551,7 +551,7 @@ export interface PlaceAgainDeps {
   /** w5924: delete an empty light folder (MachineManager.deleteLightFolder); its daemon refuses one that holds unpushed work. */
   dropLight?: (machineId: string, id: string) => Promise<unknown>;
   /** w10896 (server/folderSaves.ts): what the ledger says of a light folder's unsaved work. An open request on it keeps it; a state a closed one cleared may go now. */
-  lightSaving?: (machineId: string, id: string) => { open?: string; cleared?: string };
+  lightSaving?: () => (machineId: string, id: string) => { open?: string; cleared?: string };
   /** w10896: a finished worker's folder was refused for `why`: the words to report, and whether to ask again soon, and whether a person is to hear it now (Kept). */
   lightUnsaved?: (machineId: string, sb: MachineSandbox, why: string) => { why: string; soon?: true; person?: boolean };
   /** w6993: config lightSweepLeft, read live (lightSweepLeftMode; unset is "on", w7077). */
@@ -1380,13 +1380,14 @@ export class PlaceAgain {
       }
       return byFolder.get(`${machineId}\0${sandbox}`) ?? [];
     };
+    const savingOf = this.d.lightSaving?.();
     for (const m of this.d.machines()) {
       if (!this.d.online(m.id) || !this.d.light?.(m.id)) continue;
       for (const sb of m.sandboxes ?? []) {
         if (!isLight(sb) || sb.status !== 'ready') continue;
         const key = `${m.id}/${sb.id}`;
         if (this.dropping.has(key) || now - Date.parse(sb.createdAt) < LIGHT_GRACE_MS) continue;
-        const saving = this.d.lightSaving?.(m.id, sb.id);
+        const saving = savingOf?.(m.id, sb.id);
         if (saving?.open) continue;
         const cleared = saving?.cleared && this.clearedTried.get(key) !== saving.cleared ? saving.cleared : undefined;
         if (!cleared && this.refusedNow(this.dropRefused, key, sb, sessionsIn(m.id, sb.id), now)) continue;
