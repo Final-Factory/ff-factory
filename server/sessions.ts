@@ -1937,7 +1937,7 @@ export class SessionManager {
    * A machine session's place is full of mid-turn agents (its sandbox, or the machine's agent cap): why, or undefined.
    * Set by MachineManager. The portal runs no workers of its own (w510), so only a machine's limits apply.
    */
-  placeFull?: (s: SessionHandle) => string | undefined;
+  placeFull?: (s: SessionHandle, queued?: boolean) => string | undefined;
   /** Why this idle session must not be stopped to make room (a pending wake_me, a dirty sandbox, …), or undefined. Set by Agents. */
   keepIdle?: (s: SessionHandle) => string | undefined;
   /**
@@ -2172,9 +2172,9 @@ export class SessionManager {
   }
 
   /** Why a message to this session must wait for a free running slot, or undefined (it may go now). */
-  private fullFor(s: SessionHandle): string | undefined {
+  private fullFor(s: SessionHandle, queued = false): string | undefined {
     if (s.info.kind === 'orchestrator' || s.info.kind === 'ops' || isMidTurn(s.info)) return undefined;
-    return s.info.machineId ? this.placeFull?.(s) : undefined;
+    return s.info.machineId ? this.placeFull?.(s, queued) : undefined;
   }
 
   /** The messages waiting for a slot (oldest first): for the status views and tests. */
@@ -2598,7 +2598,7 @@ export class SessionManager {
       }
       // w3597: refused at its machine's agent cap: it waits for a turn to end there (requeueRefused) or CAP_REFUSED_HOLD_MS.
       const refused = q.capRefusedAt && now - (Date.parse(q.capRefusedAt) || 0) < CAP_REFUSED_HOLD_MS ? q.why : undefined;
-      let hold = onHold ?? (restart || this.fullFor(s) || refused);
+      let hold = onHold ?? (restart || this.fullFor(s, true) || refused);
       // w1532: a paused machine's worker hands its requests back instead of waiting for the unpause; the message goes with them.
       // w6381: the check reads only (MachinePause.heldResume) and runs inside the memo; only the drop empties it. Run in free(),
       // each message held on a computer (beast's daemon dropping) made the next one build claims and places again (1.1-1.7 s
@@ -2739,7 +2739,12 @@ export class SessionManager {
     // later message to a session that already has one waiting, so its messages keep their order.
     const full = this.fullFor(s);
     // A released worker's machine offline is a machine to wait for, not capacity (w643).
-    if (full) return queue(full, OFFLINE.test(full) ? 'machine' : 'capacity');
+    if (full) {
+      const uuid = queue(full, OFFLINE.test(full) ? 'machine' : 'capacity');
+      // w11131: only new workers' held messages are ahead of it: the queue is taken in order now, not at the next 30 s pass.
+      if (!this.fullFor(s, true)) this.drainSoon();
+      return uuid;
+    }
     const earlier = isMidTurn(s.info) ? undefined : this.queue.find((q) => q.id === id);
     if (earlier) return queue('an earlier message to it is still waiting', earlier.on ?? 'capacity');
     // What refuses a held first prompt now (its machine's daemon outdated or offline, the host guard) is its machine.

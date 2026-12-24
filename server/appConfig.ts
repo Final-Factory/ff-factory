@@ -92,10 +92,6 @@ export const SETTABLE_KEYS = [
   // where nothing is refused or removed. null puts back the default (unused ["ffbox"], every machine warn). Sent to each
   // daemon at connect, and read by GET /machine/ssh.
   'portalSsh',
-  // w5985: what placement counts on a machine (server/agentCensus.ts): "on" (as capFull counts, and the larger of that and
-  // its daemon's fresh census) or "off" (unset: reported mid-turn sandbox sessions, as before; the recovery switch); null
-  // puts back "off".
-  'placementAgentCount',
   'tmpWriteFence',
   'ffuSlotFence',
   // w8067: a Windows worker's rm -r of a folder holding a junction: "on" (unset: refused, with the rd command) or "warn"
@@ -276,7 +272,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciGroupedRecheck', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'lightFolderCap', 'folderSaves']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciGroupedRecheck', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'lightFolderCap', 'folderSaves']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -796,11 +792,6 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       const err = portalSshConfigError(value);
       if (err) throw new Error(`${err}; null puts back the default (unused: ["ffbox"], every machine warn)`);
       return value;
-    }
-    case 'placementAgentCount': {
-      if (value === undefined || value === null) return undefined;
-      if (value === 'on' || value === 'off') return value;
-      throw new Error(`placementAgentCount is "on" (placement counts a machine's agents as its agent cap does, turns sent and not yet reported included, and takes the larger of that and its daemon's census while it is under 45 s old) or "off" (the default: reported mid-turn sandbox sessions, as before; the recovery switch); null puts back "off" (w5985)`);
     }
     case 'lostCheckIns': {
       if (value === undefined || value === null) return undefined;
@@ -1367,7 +1358,6 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   // w8245: GET /machine/ssh and the connect-time portal_ssh message read cfg.portalSsh, so "warn" (the way back from an
   // enforce that locks the portal out) takes effect at once, with no restart.
   else if (key === 'portalSsh') cfg.portalSsh = v as PortalSshConfig | undefined;
-  else if (key === 'placementAgentCount') cfg.placementAgentCount = v as 'off' | 'on' | undefined;
   else if (key === 'tmpWriteFence') cfg.tmpWriteFence = v as 'warn' | 'on' | undefined;
   else if (key === 'ffuSlotFence') cfg.ffuSlotFence = v as 'warn' | 'on' | undefined;
   else if (key === 'junctionRmFence') cfg.junctionRmFence = v as 'warn' | 'on' | undefined;

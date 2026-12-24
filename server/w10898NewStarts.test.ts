@@ -32,8 +32,8 @@ test('w10898: a worker just started takes a build slot in the count before its d
 
   inner.starting.set(id, { at: Date.now(), text: 'x', from: 'system', uuid: 'u', images: [], attachments: [] });
   assert.deepEqual(placed(), TAKEN, 'sent, not yet reported');
-  inner.starting.set(id, { at: Date.now() - 3 * 60_000, text: 'x', from: 'system', uuid: 'u', images: [], attachments: [] });
-  assert.deepEqual(placed(), OPEN, 'a daemon that never reported it frees the slot after 2 minutes');
+  inner.starting.set(id, { at: Date.now() - 6 * 60_000, text: 'x', from: 'system', uuid: 'u', images: [], attachments: [] });
+  assert.deepEqual(placed(), OPEN, 'a daemon that never reported it frees the slot after 5 minutes');
   inner.starting.delete(id);
 
   inner.sessions.hasQueued = (s) => s === id;
