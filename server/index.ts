@@ -98,9 +98,9 @@ import { checkObject, dataRecoveries, describeRecovery, readJsonDurable, Snapsho
 import { DispatcherChatRefused, PermissionAnswerRefused } from './orchestrators.ts';
 import { OPS_LIMITS, OPS_PEOPLE, OPS_REFUSED } from './opsWorker.ts';
 import { backupMemory, healMemory, MEMORY_TRASH_DAYS, memoryDirFor, memoryRootOf, pruneMemoryTrash } from './orchestratorMemory.ts';
-import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
+import { deleteLogin, LOGIN_DELETE_DIR, serveLoginDeletes } from './loginDelete.ts';
 import { goneProbeChats } from './probeChat.ts';
-import { serveProbeStills } from './probeStills.ts';
+import { PROBE_STILLS_DIR, serveProbeStills } from './probeStills.ts';
 import { addRemoteProject, serveProjectAdds } from './projectAdd.ts';
 import { describeMemoryGit, versionMemory } from './memoryGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
@@ -136,8 +136,8 @@ import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
 import { appendCleanupLog, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
-import { appendThrottleLog } from './throttleLog.ts';
-import { appendUsageSample } from './usageHistoryStore.ts';
+import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
+import { fileWrites } from './writeLane.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
 import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, hostSceneArchives, type StalePlace } from './staleOutput.ts';
 import { TASK_NAME, checkElevation } from './elevation.ts';
@@ -318,6 +318,12 @@ if (host.elevated) {
 // When the last server was last alive (its heartbeat), read before this one beats: after an unclean stop it
 // dates the outage and tells a power cut (the machine booted since) from a server crash.
 const lastAlive = readAlive(cfg.dataDir);
+// w11167: from here on what the portal saves, and what it asks of its small files with every request, goes through threads of their
+// own: a disk that hangs no longer holds its event loop. FF_WRITE_THREAD=off in its environment does both here again, as before.
+if (process.env.FF_WRITE_THREAD !== 'off') {
+  fileWrites.offLoop();
+  fileStamps.watch();
+}
 writeAlive(cfg.dataDir);
 setInterval(() => writeAlive(cfg.dataDir), 30_000);
 // w10867: gh, git and the rest start from a helper process (a thread off Linux), not from this one: a fork of a process this big
@@ -739,8 +745,14 @@ machines.onActivitySet = (id, a) => {
 // at connect and every 10 minutes, and its every pass is kept here too (data/cleanup/<machine>/cleanup-log.jsonl).
 machines.cleanupContext = () => staleContextOf(store.work.values());
 machines.cleanupLog = (machineId, entry) => appendCleanupLog(path.join(cfg.dataDir, 'cleanup', machineId.replace(/[^\w.-]/g, '_')), { machine: machineId, ...entry });
-machines.processThrottle = (machineId, event) => appendThrottleLog(path.join(cfg.dataDir, 'throttle', machineId.replace(/[^\w.-]/g, '_')), event);
-machines.usageSample = (machineId, sample) => appendUsageSample(path.join(cfg.dataDir, 'usage-history', machineId.replace(/[^\w.-]/g, '_')), sample);
+machines.processThrottle = (machineId, event) => {
+  const dir = path.join(cfg.dataDir, 'throttle', machineId.replace(/[^\w.-]/g, '_'));
+  void fileWrites.run(dir, 'throttleEvent', dir, event).catch(() => {});
+};
+machines.usageSample = (machineId, sample) => {
+  const dir = path.join(cfg.dataDir, 'usage-history', machineId.replace(/[^\w.-]/g, '_'));
+  void fileWrites.run(dir, 'usageSample', dir, sample).catch(() => {});
+};
 setInterval(() => machines.pushCleanupContext(), 10 * 60_000).unref();
 machines.cleanupNotice = (machineId, text) => {
   notifier.host(`Disk space on ${machineId}`, text);
@@ -3271,6 +3283,8 @@ route('GET', '/api/search', async (_r, _p, url) => {
  */
 const SENDS_KEPT_MS = 10 * 60_000;
 const takenSends = new Map<string, number>();
+/** A taken message is on disk when the page hears so, as before its writes left the event loop (w11167); a disk that hangs holds no answer. */
+const savedSoon = () => fileWrites.allWithin(2000);
 
 route('POST', '/api/sessions/([\\w-]+)/message', async (req, [id]) => {
   // The page has no input here; a direct POST gets this error.
@@ -3317,7 +3331,9 @@ route('POST', '/api/sessions/([\\w-]+)/message', async (req, [id]) => {
   const spoken = voice === true ? voiceText(words) : words;
   const said = spoken + (s.info.kind === 'orchestrator' ? agents.orchestrators.heldOffer(id, words) : '');
   await agents.sendWithAttachments(id, said, 'human', { images: imgs, attachments: files, requestedBy: requesterOf(req) });
-  return taken({});
+  const done = taken({});
+  await savedSoon();
+  return done;
 });
 
 // An emoji reaction on a message of the person's own orchestrator chat (w866): a short answer the orchestrator reads with the
@@ -3353,6 +3369,7 @@ route('POST', '/api/sessions/([\\w-]+)/answer', async (req, [id]) => {
   agents.orchestrators.personWrote(id);
   await agents.sendWithAttachments(id, words + agents.orchestrators.heldOffer(id), 'human', { images: [], attachments: files, requestedBy: requesterOf(req) });
   if (sendKey) takenSends.set(sendKey, Date.now());
+  await savedSoon();
   return {};
 });
 
@@ -3516,7 +3533,8 @@ route('GET', '/api/uploads/([\\w-]+)/([\\w-]+)', async (_r, [sessionId, imageId]
     if (gone) return new FileReply('image/svg+xml', placeholderSvg(gone.days));
     throw new HttpError(404, 'no such image');
   }
-  return new FileReply(MEDIA_TYPE[f.split('.').pop()!] ?? 'application/octet-stream', fs.readFileSync(f));
+  await fileWrites.landed(f);
+  return new FileReply(MEDIA_TYPE[f.split('.').pop()!] ?? 'application/octet-stream', await fs.promises.readFile(f));
 });
 
 /**
@@ -6424,7 +6442,7 @@ const restartFlag = path.join(cfg.dataDir, 'restart.request');
 fs.rmSync(restartFlag, { force: true });
 fs.rmSync(path.join(cfg.dataDir, 'drain.done'), { force: true });
 setInterval(() => {
-  if (!fs.existsSync(restartFlag)) return;
+  if (fileKey(restartFlag) === 'missing') return;
   let text = '';
   try {
     text = fs.readFileSync(restartFlag, 'utf8');
@@ -6433,16 +6451,23 @@ setInterval(() => {
     return;
   }
   fs.rmSync(restartFlag, { force: true });
+  forgetKey(restartFlag);
   const req = parseRestartRequest(text);
   if (req === 'now') drainer.stopNow(plainStop('restart'));
   else agents.requestRestart!(req);
 }, 1000);
 
+/** Whether a CLI left a request file in this folder of the data folder; looked for off the event loop (w11167). */
+const requestWaits = async (dir: string) => (await fileStamps.names(path.join(cfg.dataDir, dir))).some((n) => n.endsWith('.json') && !n.endsWith('.result.json'));
+
 // `fffctl user delete` (w1864, server/userCli.ts) hands a login's delete to the running portal, which holds its sessions, its
 // settings and its orchestrator in memory: data/login-delete/<id>.json in, <id>.result.json out (server/loginDelete.ts).
-setInterval(() => {
-  if (isDryRun) return;
+let loginDeletesBusy = false;
+setInterval(async () => {
+  if (isDryRun || loginDeletesBusy) return;
+  loginDeletesBusy = true;
   try {
+    if (!(await requestWaits(LOGIN_DELETE_DIR))) return;
     serveLoginDeletes(cfg.dataDir, (r) =>
       deleteLogin(
         {
@@ -6469,6 +6494,8 @@ setInterval(() => {
     );
   } catch (e) {
     console.warn('login delete:', (e as Error).message);
+  } finally {
+    loginDeletesBusy = false;
   }
 }, 1000);
 
@@ -6478,7 +6505,8 @@ let probeStillsBusy = false;
 setInterval(() => {
   if (isDryRun || probeStillsBusy) return;
   probeStillsBusy = true;
-  serveProbeStills(cfg.dataDir, (file, by) => attachments.addFile(file, { uploadedBy: by, source: 'probe' }))
+  requestWaits(PROBE_STILLS_DIR)
+    .then((some) => (some ? serveProbeStills(cfg.dataDir, (file, by) => attachments.addFile(file, { uploadedBy: by, source: 'probe' })) : 0))
     .catch((e) => console.warn('probe stills:', (e as Error).message))
     .finally(() => (probeStillsBusy = false));
 }, 1000);
@@ -6518,11 +6546,16 @@ if (!cfg.cellMode)
 // Local scripts that outlive a restart (scripts/republish-public.ps1) report to the orchestrator by dropping a
 // text file in data/orchestrator-inbox; each is sent once as a system message, then renamed *.sent.
 const inbox = path.join(cfg.dataDir, 'orchestrator-inbox');
-setInterval(() => {
-  const id = store.orchestratorId;
+let inboxBusy = false;
+setInterval(async () => {
   // A dry run leaves the copied inbox alone: those notes are the real portal's.
-  if (!id || isDryRun || !fs.existsSync(inbox)) return;
-  for (const name of fs.readdirSync(inbox).filter((n) => n.endsWith('.txt')).sort()) {
+  if (!store.orchestratorId || isDryRun || inboxBusy) return;
+  inboxBusy = true;
+  const names = await fileStamps.names(inbox).catch(() => []);
+  inboxBusy = false;
+  const id = store.orchestratorId;
+  if (!id) return;
+  for (const name of names.filter((n) => n.endsWith('.txt')).sort()) {
     const file = path.join(inbox, name);
     let text = '';
     try {

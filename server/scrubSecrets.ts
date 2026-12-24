@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileWrites } from './writeLane.ts';
 import zlib from 'node:zlib';
 import { Worker } from 'node:worker_threads';
 import { knownSecretValues, redactInPlace, redactSecrets, redactValue } from './secrets.ts';
@@ -257,7 +258,12 @@ function scrubOnThread(dataDir: string): Promise<ScrubReport> {
     w.on('message', (m: { commit?: ScrubCommit; done?: ScrubReport }) => {
       if (m.commit) {
         const c = m.commit;
-        w.postMessage(timed(() => commitScrubbed(c)));
+        // w11167: the portal's writes run on a thread of their own now, so the swap waits until none of this file's is under way;
+        // from that turn on none can start before it is done.
+        void (async () => {
+          while (fileWrites.busy(c.file)) await fileWrites.landed(c.file);
+          w.postMessage(timed(() => commitScrubbed(c)));
+        })();
       } else if (m.done) {
         done = true;
         resolve({ ...m.done, longestTurnMs: Math.round(longest), longestTurnCpuMs: Math.round(longestCpu) });

@@ -1,6 +1,7 @@
 import { redactInPlace, redactValue } from './secrets.ts';
 import { declineStore, type DeclineStore } from './declines.ts';
 import { SnapshotFile, REFRESH_EVERY, STRINGIFY_SLICE_MS, dataRecoveries, prettyLeaf, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
+import { fileWrites, withPending } from './writeLane.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -293,8 +294,6 @@ export class Store {
   transcriptRewrites = 0;
   /** lastSeqAsync's unzips, one after another (w2026). */
   private unzipQueue: Promise<unknown> = Promise.resolve();
-  /** Transcripts whose last line this process has checked is complete (see appendLine). */
-  private readonly tailChecked = new Set<string>();
 
   constructor(dataDir: string) {
     this.sessions = new IndexedMap<string, SessionInfo>(
@@ -551,6 +550,11 @@ export class Store {
 
   /** How many result lines a session's transcript holds (a turn each): 1 right after a session's first turn ended. */
   countResults(sessionId: string, atMost = Infinity): number {
+    if (fileWrites.busy(this.transcriptPath(sessionId))) {
+      // a new session's few lines, still on their way to the disk
+      const text = this.transcriptText(sessionId) ?? '';
+      return Math.min(atMost, text.split(RESULT_MARK).length - 1);
+    }
     // w2026: read in pieces and stop at `atMost` (the spend store only asks "more than one?"): a coordinator's gigabyte transcript
     // read whole and split held the event loop for seconds at a time.
     const f = this.transcriptPath(sessionId);
@@ -591,6 +595,7 @@ export class Store {
    */
   async readTranscriptAsync(sessionId: string, maxBytes: number): Promise<TranscriptEvent[] | undefined> {
     const f = this.transcriptPath(sessionId);
+    await fileWrites.landed(f);
     let buf: Buffer;
     try {
       if ((await fs.promises.stat(f)).size > maxBytes) return undefined;
@@ -744,13 +749,15 @@ export class Store {
 
   /** Rewrite one already-persisted event (used to record a permission decision). */
   amend(sessionId: string, seq: number, patch: Partial<TranscriptEvent>) {
-    this.unzip(sessionId);
     const all = this.readTranscript(sessionId);
     const i = all.findIndex((e) => e.seq === seq);
     if (i < 0) return;
     all[i] = redactValue({ ...all[i], ...patch } as TranscriptEvent);
     this.transcriptRewrites++;
-    writeFileDurable(this.transcriptPath(sessionId), all.map((e) => JSON.stringify(e)).join('\n') + '\n', { generations: 0 });
+    const f = this.transcriptPath(sessionId);
+    // nothing appended: only the plain file back, were it compressed
+    void fileWrites.appendLines(f, '');
+    fileWrites.write(f, all.map((e) => JSON.stringify(e)).join('\n') + '\n', { generations: 0 }).catch((e: Error) => console.error(`store: a change in ${sessionId} was not saved: ${e.message}`));
     emit({ type: 'transcript', sessionId, event: all[i] });
   }
 
@@ -768,6 +775,7 @@ export class Store {
    */
   async *scanTranscript(sessionId: string, keep: (line: string) => boolean): AsyncGenerator<TranscriptEvent> {
     const f = this.transcriptPath(sessionId);
+    await fileWrites.landed(f);
     const gz = !fs.existsSync(f);
     if (gz && !fs.existsSync(`${f}.gz`)) return;
     const raw = fs.createReadStream(gz ? `${f}.gz` : f, { highWaterMark: 4 * 1024 * 1024 });
@@ -811,6 +819,7 @@ export class Store {
    */
   async prCreateResults(sessionId: string): Promise<PrCreateResult[]> {
     const f = this.transcriptPath(sessionId);
+    await fileWrites.landed(f);
     let file = f;
     let st: fs.Stats;
     try {
@@ -872,6 +881,11 @@ export class Store {
   /** The transcript's text, from its file or, once the data guard compressed it (server/dataGuard.ts), its .gz; undefined: none. */
   transcriptText(sessionId: string): string | undefined {
     const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    return p?.whole !== undefined ? withPending(undefined, p) : withPending(this.textOnDisk(f), p);
+  }
+
+  private textOnDisk(f: string): string | undefined {
     try {
       return fs.readFileSync(f, 'utf8');
     } catch (e) {
@@ -898,6 +912,14 @@ export class Store {
   /** tailText, and whether the text is the whole transcript. */
   private tail(sessionId: string, lines: number): { text: string; whole: boolean } | undefined {
     const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    if (!p) return this.tailOnDisk(f, lines);
+    if (p.whole !== undefined) return { text: withPending(undefined, p)!, whole: true };
+    const t = this.tailOnDisk(f, lines);
+    return { text: withPending(t?.text, p)!, whole: t?.whole ?? true };
+  }
+
+  private tailOnDisk(f: string, lines: number): { text: string; whole: boolean } | undefined {
     let fd: number;
     try {
       fd = fs.openSync(f, 'r');
@@ -906,7 +928,7 @@ export class Store {
       // compressed (idle a day, dataGuard.ts): its last lines from the tail file beside it, else the whole file once, and the tail file written for next time (w2026)
       const side = readTailFile(`${f}.gz`, lines);
       if (side) return side;
-      const text = this.transcriptText(sessionId);
+      const text = this.textOnDisk(f);
       if (text !== undefined) writeTailFile(`${f}.gz`, text);
       return text === undefined ? undefined : { text, whole: true };
     }
@@ -939,48 +961,26 @@ export class Store {
   /** Whether the session has a transcript on disk, plain or compressed. */
   hasTranscript(sessionId: string): boolean {
     const f = this.transcriptPath(sessionId);
-    return fs.existsSync(f) || fs.existsSync(`${f}.gz`);
+    return fileWrites.busy(f) || fs.existsSync(f) || fs.existsSync(`${f}.gz`);
   }
 
   /** Where each session's `gh pr create` scan stopped (prCreateResults). */
   private readonly prScans = new Map<string, { file: string; size: number; mtimeMs: number; offset: number; created: Set<string>; results: PrCreateResult[] }>();
 
-  /** Transcripts the data guard compressed in this process: the next append to one restores its plain file. */
-  private readonly compressed = new Set<string>();
-  noteCompressed(sessionId: string) {
-    this.compressed.add(sessionId);
-  }
-
-  /** A compressed transcript is written to again (the session was resumed): the plain file comes back first. */
-  private unzip(sessionId: string) {
-    const f = this.transcriptPath(sessionId);
-    if (fs.existsSync(f) || !fs.existsSync(`${f}.gz`)) return;
-    fs.writeFileSync(f, zlib.gunzipSync(fs.readFileSync(`${f}.gz`)));
-    fs.rmSync(`${f}.gz`, { force: true });
-    fs.rmSync(`${f}.gz.tail`, { force: true });
-  }
-
   /**
-   * Append one event line. The first append to a transcript in this process makes sure the file ends with a newline:
-   * after a crash its last line can be torn, and the next event would otherwise be glued to it and lost.
+   * Append one event line, off the event loop and in order (w11167: on BEAST one file call held a portal for 90 s). The write lane
+   * gives a compressed transcript its plain file back first and ends a last line a crash tore; until the line is on disk every
+   * read here adds it (fileWrites.pending).
    */
   private appendLine(sessionId: string, line: string) {
-    const f = this.transcriptPath(sessionId);
-    // A compressed transcript (server/dataGuard.ts) gets its plain file back before an append: on the first append of this process,
-    // and again whenever the guard compressed it since (noteCompressed), so a stat per event is not needed.
-    if (!this.tailChecked.has(sessionId) || this.compressed.delete(sessionId)) this.unzip(sessionId);
-    let prefix = '';
-    if (!this.tailChecked.has(sessionId)) {
-      this.tailChecked.add(sessionId);
-      const last = lastByte(f);
-      prefix = last === undefined || last === 0x0a ? '' : '\n';
-    }
-    fs.appendFileSync(f, prefix + line + '\n');
+    fileWrites.appendLines(this.transcriptPath(sessionId), line + '\n').catch((e: Error) => console.error(`store: a line of ${sessionId} was not saved: ${e.message}`));
   }
 
   deleteTranscript(sessionId: string) {
     this.seqs.delete(sessionId);
     this.transcriptRewrites++;
+    // a line still on its way would bring the file back
+    if (fileWrites.busy(this.transcriptPath(sessionId))) fileWrites.settleSync();
     fs.rmSync(this.transcriptPath(sessionId), { force: true });
     fs.rmSync(`${this.transcriptPath(sessionId)}.gz.tail`, { force: true });
     fs.rmSync(`${this.transcriptPath(sessionId)}.gz`, { force: true });
@@ -989,25 +989,26 @@ export class Store {
 
   /** The images a session's transcript shows (they go with the transcript). */
   deleteUploads(sessionId: string) {
-    fs.rmSync(path.join(this.uploadDir, safeId(sessionId)), { recursive: true, force: true });
+    const dir = path.join(this.uploadDir, safeId(sessionId));
+    if (fileWrites.busyBelow(dir)) fileWrites.settleSync();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 
   /** Keep an image with a session (sent by the user, or returned by a tool); returns its id. */
   saveImage(sessionId: string, mediaType: string, data: string, id: string = randomUUID()): string {
     const ext = IMAGE_EXT[mediaType];
     if (!ext) throw new Error(`unsupported image type ${mediaType}`);
-    const dir = path.join(this.uploadDir, safeId(sessionId));
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, `${safeId(id)}.${ext}`), Buffer.from(data, 'base64'));
+    const f = path.join(this.uploadDir, safeId(sessionId), `${safeId(id)}.${ext}`);
+    fileWrites.put(path.dirname(this.uploadDir), f, Buffer.from(data, 'base64')).catch((e: Error) => console.error(`store: image ${id} of ${sessionId} was not saved: ${e.message}`));
     return id;
   }
 
-  /** The file behind an ImageRef, or undefined. */
+  /** The file behind an ImageRef, or undefined. One just saved may still be on its way to the disk: await fileWrites.landed before reading it. */
   imagePath(sessionId: string, id: string): string | undefined {
     const dir = path.join(this.uploadDir, safeId(sessionId));
     for (const ext of Object.values(IMAGE_EXT)) {
       const f = path.join(dir, `${safeId(id)}.${ext}`);
-      if (fs.existsSync(f)) return f;
+      if (fileWrites.busy(f) || fs.existsSync(f)) return f;
     }
     return undefined;
   }
@@ -1048,6 +1049,7 @@ export class Store {
     const from = Date.parse(since);
     const to = Date.parse(until);
     const f = this.transcriptPath(sessionId);
+    await fileWrites.landed(f);
     if (!fs.existsSync(f)) {
       const events: TranscriptEvent[] = [];
       let bytes = 0;
@@ -1196,6 +1198,7 @@ export class Store {
   /** Resolves once no background save is running or due (tests). */
   async saved() {
     await Promise.all([this.stateFile.idle(), this.workFile.idle()]);
+    await fileWrites.idle();
   }
 
   /** w10825: work items whose `mergedInto === targetId`, in O(1) via mergedByTarget. */
@@ -1313,23 +1316,6 @@ export class Store {
       machines: [...this.machines.values()],
       settings: this.settings,
     };
-  }
-}
-
-/** A file's last byte, or undefined when it is missing or empty. */
-function lastByte(f: string): number | undefined {
-  let fd: number | undefined;
-  try {
-    fd = fs.openSync(f, 'r');
-    const size = fs.fstatSync(fd).size;
-    if (!size) return undefined;
-    const b = Buffer.alloc(1);
-    fs.readSync(fd, b, 0, 1, size - 1);
-    return b[0];
-  } catch {
-    return undefined;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 

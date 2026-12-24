@@ -38,7 +38,8 @@
 // - build_plan done (or PLAN_MAX_MS past due, or its builder's requests all closed) ends it: the hold lifts, the queued
 //   resumes go, and each worker paused mid-turn is told to carry on.
 import type { BenchLock, BenchQueueReport, BuildHold, SessionInfo, WorkItem } from '../shared/types.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { benchText, timedText } from './placement.ts';
 import { gaveUpNotice, RELEASE_SANDBOX, SEAT_GIVE_UP_MS, seatedNotice, type Seat } from './releaseSeat.ts';
 
@@ -536,11 +537,7 @@ export class BuildPlans {
 
   private save() {
     if (!this.d.file) return;
-    try {
-      writeJsonDurable(this.d.file, Object.fromEntries(this.plans), { indent: 2 });
-    } catch (e) {
-      console.warn('build plans: could not save:', (e as Error).message);
-    }
+    saveJsonSoon(this.d.file, Object.fromEntries(this.plans), { indent: 2 }, (e) => console.warn('build plans: could not save:', e.message));
   }
 }
 
