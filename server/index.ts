@@ -18,6 +18,7 @@ import { BenchHolderWatch } from './benchHolders.ts';
 import { BenchStopError } from './benchStop.ts';
 import { TIMER_LIMITS } from './timers.ts';
 import { Agents } from './agents.ts';
+import { MachineSends } from './machineSends.ts';
 import { MachineManager, agentCap, enrolledMachines, machineForPath, revokeMachineToken } from './machines.ts';
 import { timedRunSize } from './timedAsk.ts';
 import { LiveError, LiveHub } from './live.ts';
@@ -4999,13 +5000,19 @@ function sendToPage(c: WebSocket, data: string) {
   }
   c.send(data);
 }
+// w10983: each machine's newest view, once, one machine per turn of the event loop, not inside the change that moved it.
+const machineSends = new MachineSends((m) => {
+  const machine = machineView(m);
+  freeSent.set(machine.id, freeKey(machine));
+  atWorkSent.set(machine.id, atWorkKey({ sandboxes: (machine.sandboxes ?? []).map((sb) => sb.sessionIds), machine: machine.sessionIds }));
+  toPages({ type: 'machine', machine });
+});
 function broadcast(e: ServerEvent) {
-  if (e.type === 'machine') {
-    const machine = machineView(e.machine);
-    freeSent.set(machine.id, freeKey(machine));
-    atWorkSent.set(machine.id, atWorkKey({ sandboxes: (machine.sandboxes ?? []).map((sb) => sb.sessionIds), machine: machine.sessionIds }));
-    e = { ...e, machine };
-  }
+  if (e.type === 'machine') return machineSends.add(e.machine);
+  if (e.type === 'machine_removed') machineSends.drop(e.id);
+  toPages(e);
+}
+function toPages(e: ServerEvent) {
   // w8913 S4: a machine with other projects' agents on it shows them to each person as they may see them (othersFor).
   if (e.type === 'machine_stats' && e.stats && machines.occupancy.listOn(e.id, Date.now()).length) {
     for (const [c, user] of clients) if (c.readyState === c.OPEN) sendToPage(c, JSON.stringify({ ...e, stats: statsForUser(e.id, e.stats, user) } satisfies ServerEvent));
