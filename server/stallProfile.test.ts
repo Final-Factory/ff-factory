@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Session } from 'node:inspector';
-import { LoopTally, StallProfiler, summarizeProfile, type CpuProfile } from './stallProfile.ts';
+import { blockPath, LoopTally, StallProfiler, summarizeProfile, type CpuProfile } from './stallProfile.ts';
 
 function busyLoopForStallTest(ms: number) {
   const end = Date.now() + ms;
@@ -45,6 +45,30 @@ test('w2044: a block\'s own line counts only the samples taken in it, not the re
   const minute = summarizeProfile(profile);
   assert.equal(block.totalMs, minute.totalMs - 3, 'the save\'s three samples are left out');
   assert.deepEqual(minute.under.map((x) => x.fn).sort(), ['places (server/agents.ts:21)', 'save (server/agents.ts:11)']);
+});
+
+test('w11141: a block\'s calls name who called what, split where two callers share the time, small ones left out', () => {
+  const node = (id: number, functionName: string, lineNumber: number, children: number[] = [], url = 'file:///srv/fff/server/agents.ts') => ({ id, callFrame: { functionName, url, lineNumber, columnNumber: 0 }, children });
+  const profile: CpuProfile = {
+    nodes: [
+      node(1, '(root)', 0, [2, 9], ''),
+      node(2, 'step', 9, [3, 5, 7]),
+      node(3, 'fullFor', 19, [4]),
+      node(4, 'places', 29, [8]),
+      node(5, 'deliver', 39, [6]),
+      node(6, 'places', 29),
+      node(7, 'rare', 49),
+      node(8, 'places', 29), // places called itself
+      node(9, 'before', 59),
+    ],
+    startTime: 0,
+    endTime: 40_000,
+    // 5 ms of another call before the block, then 20 ms of it: 12 under fullFor, 7 under deliver, 1 of a rare call.
+    samples: [...Array(5).fill(9), ...Array(6).fill(4), ...Array(6).fill(8), ...Array(7).fill(6), 7],
+    timeDeltas: Array(26).fill(1000),
+  };
+  assert.equal(blockPath(profile, [5.5, 40]).replace(/ \d\.\d/g, ''), 'step agents.ts:10 > [fullFor agents.ts:20 > places agents.ts:30 | deliver agents.ts:40 > places agents.ts:30]');
+  assert.equal(blockPath(profile, [100, 200]), '', 'no sample of ours in the span');
 });
 
 test('w6382: a slow state build gets a line of its own from its samples, with no stall in the window', () => {
