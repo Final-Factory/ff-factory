@@ -578,7 +578,7 @@ export async function runOwnLeftovers(plan: OwnLeftoverPlan & { prune?: string[]
   for (const c of prune) {
     // The record of a lost worktree can be all that names its commits: git drops them some time after the prune (w11008).
     // git leaves the record of a worktree that is still there alone.
-    if (await worktreeWork(c, (...a) => git(c, a), 15_000, true).catch(() => undefined)) continue;
+    if (await worktreeWork(c, (...a) => git(c, a), 15_000, undefined, true).catch(() => 'unknown')) continue;
     await git(c, ['worktree', 'prune']).catch(() => undefined);
   }
   return out;
