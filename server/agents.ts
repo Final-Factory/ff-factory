@@ -25,7 +25,7 @@ import { describeBugThreads } from './ffboxThreadList.ts';
 import { describeOpenThreads } from './ffboxOpenThreads.ts';
 import { describeArchivedThreads } from './ffboxArchivedThreads.ts';
 import { closeThreads, scanOpenThreads, CLOSE_MAX } from './ffboxClose.ts';
-import { describeReports, fetchFfboxReport, ffboxReportsArgs, REPORT_ID, REPORT_VIEW_GAMES, reportsView, type FetchedReport } from './ffboxReports.ts';
+import { BUSY_WAIT_ORCHESTRATOR_MS, describeReports, fetchFfboxReport, ffboxReportsArgs, REPORT_ID, REPORT_VIEW_GAMES, reportsView, type FetchedReport } from './ffboxReports.ts';
 import { describeThreadFiles, fetchThreadFiles, parseDiscordThread, type FetchedThreadFiles } from './ffboxThreadFiles.ts';
 import { describeHistory, ffboxHistoryArgs, fetchFfboxHistory, type FetchedHistory } from './ffboxHistory.ts';
 import { describeDiagnosisFiles, describeSymbols, fetchFfboxDiagnosis, fetchFfboxSymbols, ffboxSymbolsArgs, type FetchedFiles } from './ffboxSymbols.ts';
@@ -11750,7 +11750,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           if (show === 'report') {
             if (!report) return 'show: "report" needs report (an FFBox report id; show: "reports" lists them).';
             if (!this.attachments) return 'attachments are not wired into this server.';
-            const f = await fetchFfboxReport(p, this.attachments, { id: report, ...(file ? { file } : {}), ...(game && game !== 'any' ? { game } : {}) });
+            const f = await fetchFfboxReport(p, this.attachments, { id: report, ...(file ? { file } : {}), ...(game && game !== 'any' ? { game } : {}) }, undefined, { leftMs: BUSY_WAIT_ORCHESTRATOR_MS });
             return [f.text, ...(f.records.length ? ['Stored as attachments (pass the ids to a worker with start_agent or a message; it gets copies in its Inbox/):', ...f.records.map((r) => attachmentLine(this.attachments!.stored(r)))] : [])].join('\n');
           }
           if (show === 'thread_files' || show === 'thread_file') {
@@ -11759,7 +11759,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if ('error' in parsed) return parsed.error;
             if (show === 'thread_files') return describeThreadFiles(await p.query('thread_files', { thread: parsed.thread }));
             if (!this.attachments) return 'attachments are not wired into this server.';
-            const f = await fetchThreadFiles(p, this.attachments, { thread, ...(file ? { file } : {}), ...(sha256 ? { sha256 } : {}) });
+            const f = await fetchThreadFiles(p, this.attachments, { thread, ...(file ? { file } : {}), ...(sha256 ? { sha256 } : {}) }, undefined, { leftMs: BUSY_WAIT_ORCHESTRATOR_MS });
             return [f.text, ...(f.records.length ? ['Stored as attachments (pass the ids to a worker with start_agent or a message; it gets copies in its Inbox/):', ...f.records.map((r) => attachmentLine(this.attachments!.stored(r)))] : [])].join('\n');
           }
           const conv = (n: number) => p.conversations(n).map((c) => `- ${c.id} [${c.source}, ${c.opener}, ${c.agentClass}] ${c.state}${c.verdict ? ` ${c.verdict}` : ''}${c.pr ? ` PR #${c.pr.number} ${c.pr.state}` : ''}${c.key ? ` key ${c.key}` : ''}${c.threadId ? ` thread ${c.threadId}` : ''}: "${c.title}" (updated ${c.updatedAt})`);
