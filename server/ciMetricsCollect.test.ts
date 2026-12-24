@@ -428,3 +428,128 @@ test('backfillBudgetFor scales with GitHub REST remaining and fetchPr upserts me
     cleanup();
   }
 });
+
+/** A GitHub that lists as the real one does: newest created first, 100 a page, a run at its latest attempt only. */
+function fakeGitHub(attempts: () => RawGhRun[]): CiMetricsGh {
+  const latest = () => {
+    const all = attempts();
+    return all.filter((r) => !all.some((o) => o.id === r.id && o.runAttempt > r.runAttempt));
+  };
+  return {
+    runs: async (repo, { page, created, branch }) => {
+      if (repo !== FFU_REPO) return [];
+      const [from, to] = created?.includes('..') ? created.split('..') : [`${created}T00:00:00Z`, `${created}T23:59:59Z`];
+      return latest()
+        .filter((r) => r.status === 'completed' && (!branch || r.branch === branch) && (!created || (r.createdAt >= from! && r.createdAt <= to!)))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id - a.id)
+        .slice((page - 1) * 100, page * 100);
+    },
+    attempt: async (_repo, id, n) => attempts().find((r) => r.id === id && r.runAttempt === n),
+    jobs: async () => [],
+    prs: async () => [],
+  };
+}
+
+const ciRun = (id: number, createdAt: string, over: Partial<RawGhRun> = {}): RawGhRun => ({
+  id,
+  runAttempt: 1,
+  workflow: 'repeat.yml',
+  name: 'repeat',
+  event: 'workflow_dispatch',
+  branch: 'w1-x',
+  sha: `sha${id}`,
+  pr: null,
+  status: 'completed',
+  conclusion: 'success',
+  createdAt,
+  startedAt: createdAt,
+  updatedAt: createdAt,
+  commitMessage: null,
+  url: null,
+  ...over,
+});
+
+test('a run that completes, or is run again, after 100 newer ones is recorded with every attempt (w10272)', async () => {
+  let nowMs = Date.parse('2026-12-23T12:05:00Z');
+  const { history, cleanup } = tmpHistory(() => nowMs);
+  try {
+    history.setMeta(`ci_metrics_backfill_done:${FFU_REPO}`, '2026-12-23T00:00:00Z');
+    let runs = [ciRun(1, '2026-12-23T11:51:00Z', { status: 'in_progress', conclusion: null }), ciRun(2, '2026-12-23T11:52:00Z')];
+    const collector = new CiMetricsCollector({
+      cfg: { dataDir: '', testHistory: { enabled: true, repo: GAME_REPO, ffuRepo: FFU_REPO } },
+      history,
+      gh: fakeGitHub(() => runs),
+      now: () => nowMs,
+      backfillDays: 2,
+    });
+    const recorded = () => history.all('SELECT run_id, attempt FROM ci_runs WHERE run_id < 1000 ORDER BY 1, 2').map((r) => `${r.run_id}#${r.attempt}`);
+    await collector.look();
+    assert.deepEqual(recorded(), ['2#1']);
+
+    const newer = Array.from({ length: 100 }, (_, i) => ciRun(1000 + i, '2026-12-23T14:00:00Z'));
+    // Run 1 completed late, run 2 was run again, and run 3 was run again before any look saw its first attempt.
+    const late = [1, 2, 3].flatMap((id) => [ciRun(id, '2026-12-23T11:52:00Z', { conclusion: 'cancelled' }), ...(id > 1 ? [ciRun(id, '2026-12-23T11:52:00Z', { runAttempt: 2 })] : [])]);
+    runs = [...newer, ...late];
+    for (let i = 0; i < 12; i++) {
+      nowMs = Date.parse('2026-12-23T14:40:00Z') + i * 5 * 60_000;
+      await collector.look();
+    }
+    assert.deepEqual(recorded(), ['1#1', '2#1', '2#2', '3#1', '3#2']);
+    assert.equal(history.all('SELECT count(*) AS n FROM ci_runs')[0]!.n, 105);
+  } finally {
+    cleanup();
+  }
+});
+
+test('a look that ends before its runs are written does not move the backfill past them (w10272)', async () => {
+  const nowMs = Date.parse('2026-12-22T20:00:00Z');
+  const { history, cleanup } = tmpHistory(() => nowMs);
+  try {
+    let down = true;
+    const collector = new CiMetricsCollector({
+      cfg: { dataDir: '', testHistory: { enabled: true, repo: GAME_REPO, ffuRepo: FFU_REPO } },
+      history,
+      gh: {
+        ...fakeGitHub(() => [ciRun(7, '2026-12-20T01:00:00Z')]),
+        jobs: async () => {
+          if (down) throw new Error('the portal stopped here');
+          return [];
+        },
+      },
+      now: () => nowMs,
+      backfillDays: 2,
+    });
+    await collector.look();
+    assert.equal(history.meta(`ci_metrics_backfill_done:${FFU_REPO}`), undefined);
+    down = false;
+    await collector.look();
+    assert.deepEqual(history.all('SELECT run_id FROM ci_runs').map((r) => r.run_id), [7]);
+    assert.ok(history.meta(`ci_metrics_backfill_done:${FFU_REPO}`));
+  } finally {
+    cleanup();
+  }
+});
+
+test('a run the finished backfill lost is found again by the sweep of older slices, across restarts (w10272)', async () => {
+  let nowMs = Date.parse('2026-12-24T04:00:00Z');
+  const { history, cleanup } = tmpHistory(() => nowMs);
+  try {
+    history.setMeta(`ci_metrics_backfill_done:${FFU_REPO}`, '2026-12-23T05:28:24Z');
+    const days = ['2026-11-28T00:20:00Z', '2026-12-05T13:00:00Z', '2026-12-21T17:00:00Z', '2026-12-22T11:00:00Z'];
+    const github = fakeGitHub(() => days.map((d, k) => ciRun(k + 1, d)));
+    for (let i = 0; i < 125; i++) {
+      nowMs += 5 * 60_000;
+      const collector = new CiMetricsCollector({
+        cfg: { dataDir: '', testHistory: { enabled: true, repo: GAME_REPO, ffuRepo: FFU_REPO } },
+        history,
+        gh: { ...github, runs: async (repo, o) => (o.created ? github.runs(repo, o) : []) },
+        now: () => nowMs,
+        backfillDays: 30,
+      });
+      await collector.look();
+    }
+    assert.deepEqual(history.all('SELECT run_id FROM ci_runs ORDER BY 1').map((r) => r.run_id), [1, 2, 3, 4]);
+  } finally {
+    cleanup();
+  }
+});
