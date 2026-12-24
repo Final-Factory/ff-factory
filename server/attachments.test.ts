@@ -430,3 +430,13 @@ test('w9241: linkAttachmentsInTree wraps bare att_ ids outside links and code wi
   assert.equal(p.children!.find((c) => c.tagName === 'code')!.children!.length, 1, 'inline code untouched');
   assert.equal(p.children!.find((c) => c.tagName === 'a')!.children!.length, 1, 'existing link untouched');
 });
+
+test('w11175: the timed runs whose results are stored, by the archive name, until retention deletes them', async (t) => {
+  const { store, clock } = setup(t);
+  await upload(store, 'timed-tr_71f0a0562c.tar.gz', Buffer.from('results'));
+  await upload(store, 'my-timed-tr_other.tar.gz', Buffer.from('a file'));
+  assert.deepEqual(store.timedResults(), ['tr_71f0a0562c']);
+  clock.now += 31 * DAY;
+  store.prune();
+  assert.deepEqual(store.timedResults(), []);
+});

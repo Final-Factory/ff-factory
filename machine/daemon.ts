@@ -2985,6 +2985,9 @@ export class Daemon {
                 timedBusy: () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
                 sessions: () => this.openSessions(),
                 slotIds: () => this.slotIds(),
+                timedSent: this.timedSent,
+                childProjects: !!this.children?.active(),
+                childSlots: !!this.children?.hasFullProfile(),
                 ffuSized: this.ffuSized,
                 repoCache,
                 // w6291: the warn period of the FFU runners' cargo-target sweep counts its misses here, in the daemon's own folder.
@@ -3178,16 +3181,22 @@ export class Daemon {
         alive: pidAlive,
       }),
     );
-    const small = smallLeavingBusyNow(async () => ({
-      root: this.cfg.root!,
-      now: Date.now(),
-      slots: this.slotIds(),
-      open: this.staleCtx ? new Set(this.staleCtx.open) : undefined,
-      sessions: this.openSessions(),
-      procs: await (this.freshProcs ?? this.procs)().catch(() => undefined),
-      places: () => procPlaces(),
-      timedBusy: () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
-    }));
+    const small = smallLeavingBusyNow(async () => {
+      // The slow looks first: the sandboxes are read last, as one may be made meanwhile.
+      const procs = await (this.freshProcs ?? this.procs)().catch(() => undefined);
+      const seen = await procPlaces();
+      return {
+        root: this.cfg.root!,
+        now: Date.now(),
+        slots: this.slotIds(),
+        closed: this.children?.active() || !this.staleCtx ? undefined : new Set(this.staleCtx.closed),
+        sessions: this.children?.hasFullProfile() ? undefined : this.openSessions(),
+        procs,
+        places: async () => seen,
+        timedSent: this.timedSent,
+        timedBusy: () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
+      };
+    });
     // w10378: superseded scene archives go one by one, only while the sandboxes' volume is still short.
     const short = async () => {
       const v = await volumeStat(this.sandboxRoot() ?? HOME).catch(() => undefined);
@@ -4021,14 +4030,23 @@ export class Daemon {
 
   /**
    * w11175: every sandbox and light folder here, and those a session that runs, starts or may resume is in; undefined while that
-   * is not known (no welcome, no facts, an agent whose folder is not known).
+   * is not known (no welcome, no facts, an agent whose folder is not known, a sandbox folder that cannot be read, or a child
+   * daemon that owns the sandboxes of this root).
    */
   private slotIds(): string[] | undefined {
     const open = this.openSessions();
     const pool = this.pool.list();
-    if (!this.welcomed || !open || !pool.length || this.hostOfUnknownFolder()) return undefined;
+    const root = this.sandboxRoot();
+    if (!this.welcomed || !open || !this.owners || !pool.length || !root || this.hostOfUnknownFolder() || !this.gameOwner()) return undefined;
+    let there: string[];
+    try {
+      there = [...fs.readdirSync(root), ...(fs.existsSync(path.join(root, 'agent-work')) ? fs.readdirSync(path.join(root, 'agent-work')) : [])];
+    } catch {
+      return undefined;
+    }
     const waiting = new Set(open);
-    const ids = [...pool.map((s) => s.id), ...this.light.list().map((l) => l.id), ...this.lingeringHosts().map((l) => l.sandbox)];
+    // owners: a stopped worker has no entry here after a daemon restart, and its sandbox's record may be gone.
+    const ids = [...there, ...this.renaming, ...Object.values(this.owners).map((o) => o.sandbox), ...pool.map((s) => s.id), ...this.light.list().map((l) => l.id), ...this.lingeringHosts().map((l) => l.sandbox)];
     for (const [id, until] of this.startingIn) if (until > Date.now()) ids.push(id);
     for (const [sid, e] of this.entries) if (waiting.has(sid) || this.sessionLive(sid)) ids.push(e.spec?.sandbox);
     return ids.filter((x): x is string => !!x);
@@ -6762,6 +6780,10 @@ export class Daemon {
 
   /** w10379: the sandboxes (lowercased) a worker is starting in, and until when that counts if it never comes up. */
   private startingIn = new Map<string, number>();
+  /** w11175: sandboxes being renamed: the old name's homes move after its record has the new one. */
+  private renaming = new Set<string>();
+  /** w11175: the timed runs whose results the portal holds (welcome); undefined: a portal that does not say. */
+  private timedSent?: ReadonlySet<string>;
   /** w10379: the clones a starting worker's light folder lacks (slotCaches.ts ensureStart), within the create op's time. */
   private async startClones(sandbox: string): Promise<void> {
     try {
@@ -9720,6 +9742,7 @@ export class Daemon {
         this.writeCleanupFacts();
         return;
       case 'welcome': {
+        this.timedSent = msg.timedSent && new Set(msg.timedSent);
         // The machine's agent cap (w536; a portal before it sent the old main-clone max_agents here).
         this.maxSessions = msg.maxSessions;
         this.agentLimit = msg.agentLimit;
@@ -10002,6 +10025,7 @@ export class Daemon {
             reply(Promise.reject(new Error(`${live} agent(s) still run in sandbox ${msg.sandbox}; stop them first`)));
             return;
           }
+          this.renaming.add(msg.sandbox);
           reply(
             this.pool.rename(msg.sandbox, msg.to).then((r) => {
               const side = moveSandboxSidecars({
@@ -10016,7 +10040,7 @@ export class Daemon {
               const movedNote = side.moved.length ? ` Sidecars moved: ${side.moved.join(', ')}.` : '';
               const warnNote = side.warnings.length ? ` Warnings: ${side.warnings.join('; ')}.` : '';
               return `Renamed sandbox ${r.from} -> ${r.to} (${r.oldPath} -> ${r.newPath}, ${r.kind}, same-volume move).${movedNote}${warnNote}`;
-            }),
+            }).finally(() => this.renaming.delete(msg.sandbox)),
           );
         }
         return;

@@ -1788,6 +1788,11 @@ export async function planInstallLeftovers(o: {
   sessions?: () => readonly string[] | undefined;
   /** w11175: every sandbox and light folder here, and those a session not finished names; undefined: not known (then nothing of a gone one is named). */
   slotIds?: () => readonly string[] | undefined;
+  /** w11175: the timed runs whose results the portal holds; undefined: it has not said, and none of them goes by age. */
+  timedSent?: ReadonlySet<string>;
+  /** w11175: a child daemon of another project runs on this root (its requests are not in ctx), and one that owns the sandboxes here. */
+  childProjects?: boolean;
+  childSlots?: boolean;
   /** Each ffu slot's target size this pass measured (w5912): the daemon caches it for its status, so a report never runs a du. */
   ffuSized?: (slot: string, bytes: number) => void;
   /**
@@ -3070,7 +3075,7 @@ export async function planInstallLeftovers(o: {
 
   // ---- w11175: the small leavings no other rule judges (smallLeavings.ts)
   if (s.smallLeavingsMode !== 'off') {
-    const ask = { root, now, slots: o.slotIds?.(), open: ctx && open, sessions: o.sessions?.(), procs: o.procs, places, timedBusy: o.timedBusy };
+    const ask = { root, now, slots: o.slotIds?.(), closed: o.childProjects ? undefined : ctx && new Set(ctx.closed.filter((id) => !open.has(id))), sessions: o.childSlots ? undefined : o.sessions?.(), procs: o.procs, places, timedBusy: o.timedBusy, timedSent: o.timedSent };
     for (const l of await smallLeavings(ask)) {
       if (items.has(l.path)) continue;
       // A link has nothing of its own to judge; what it leads to is not looked at.

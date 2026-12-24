@@ -86,6 +86,10 @@ test('w10895: what may exist only there is kept, with the reason', async (t) => 
     assert.match(pass.kept[0].why, why);
     assert.ok(fs.existsSync(p), rel);
   }
+  // w11175: only the small leavings' own rule lets an empty shell folder go, behind its own mode.
+  const shell = rig(t);
+  fs.mkdirSync(path.join(path.dirname(shell.put('home/workers/agent9/.gitconfig')), 'Desktop'));
+  assert.match((await shell.l.sweep(7)).kept[0]?.why ?? '', /Desktop/);
   const waiting = rig(t, { sessionKept: (s) => s === '0123abcd' });
   assert.match((await waiting.l.sweep(7)).kept[0].why, /0123abcd may still have programs/);
 });

@@ -109,17 +109,18 @@ const hasLink = (dir: string): boolean =>
   });
 
 /** Why a gone sandbox's home may not go (w11175, server/smallLeavings.ts): the rule of a light folder's. Throws when it cannot be read. */
-export const homeHeld = (d: { home: string } | { claude: string }): string | undefined => ('home' in d ? workerHomeHeld(d.home) : claudeWords(d.claude));
+export const homeHeld = (d: { home: string } | { claude: string }): string | undefined => ('home' in d ? workerHomeHeld(d.home, true) : claudeWords(d.claude));
 
-function workerHomeHeld(dir: string): string | undefined {
-  const own = fs.readdirSync(dir).filter((n) => !HOME_MADE.has(n) && !emptyShellFolder(path.join(dir, n)));
+/** `emptyOk`: a folder with no file of a worker's in it counts as nothing (the small leavings' rule, behind its own mode). */
+function workerHomeHeld(dir: string, emptyOk = false): string | undefined {
+  const own = fs.readdirSync(dir).filter((n) => !HOME_MADE.has(n) && !(emptyOk && emptyShellFolder(path.join(dir, n))));
   if (own.length) return `a worker put ${own.slice(0, 5).join(', ')} there, which may exist only there`;
   return claudeWords(path.join(dir, '.claude')) ?? wordsIn(dir, HOME_WORDS);
 }
 
 /** Why a folder may not go, by what kind of place it is in. */
 const KEEP = {
-  home: workerHomeHeld,
+  home: (d: string) => workerHomeHeld(d),
   claude: claudeWords,
   tests: (d: string) => (firstFile(d) ? 'its test runs are not all sent to the portal yet' : undefined),
   gameData: (d: string) => (firstFile(d) ? 'it holds game data (saves, logs)' : undefined),

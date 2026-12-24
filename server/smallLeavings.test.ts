@@ -99,7 +99,8 @@ const ask = (root: string, o: Partial<SmallLeavingsAsk> = {}): SmallLeavingsAsk 
   root,
   now: NOW,
   slots: ['slot1', 'agent1'],
-  open: new Set(['w700']),
+  closed: new Set(['w605']),
+  timedSent: new Set(['tr_0a1b2c']),
   sessions: [LIVE],
   procs: [],
   places: async () => [],
@@ -124,6 +125,7 @@ const plan = (root: string, mode: 'off' | 'warn' | 'on', o: { procs?: ProcLite[]
     sessions: () => [LIVE],
     slotIds: o.slotIds ?? (() => ['slot1', 'agent1']),
     timedBusy: () => undefined,
+    timedSent: new Set(['tr_0a1b2c']),
   });
 
 test('w11175: warn names exactly the leavings and takes none; on takes them, a link as a link, and nothing else', async (t) => {
@@ -149,8 +151,8 @@ test('w11175: what is not known keeps: no sandboxes, no requests, no sessions, n
   const root = made(t);
   const named = async (o: Partial<SmallLeavingsAsk>) => (await smallLeavings(ask(root, o))).map((l) => rel(root, l.path));
   for (const slots of [undefined, []]) assert.deepEqual((await named({ slots })).filter((p) => /slot4|sb1|agent9/.test(p)), []);
-  assert.ok(!(await named({ open: undefined })).includes('tmp/w605-e2e'));
-  assert.ok(!(await named({ open: new Set(['w605']) })).includes('tmp/w605-e2e'));
+  assert.ok(!(await named({ closed: undefined })).includes('tmp/w605-e2e'));
+  assert.ok(!(await named({ closed: new Set(['w604']) })).includes('tmp/w605-e2e'));
   assert.ok(!(await named({ sessions: undefined })).some((p) => p.startsWith('sccache-sock')));
   assert.ok(!(await named({ procs: undefined })).some((p) => p.endsWith('.lock')));
   assert.ok(!(await named({ timedBusy: () => 'a run' })).some((p) => p.startsWith('timing')));
@@ -213,6 +215,60 @@ test('w11175: the look before the removal keeps what came back since the plan', 
   const r = await runCleanup([{ ...it('claude/ff-slots/sb1'), why: 'x', base: path.join(root, 'claude', 'ff-slots'), link: true }], guardOf(root));
   assert.match(r.failed[0]?.why ?? '', /no link any more/);
   assert.ok(fs.existsSync(path.join(root, 'claude/ff-slots/sb1/x.txt')));
+});
+
+test('w11175: after the rename, its owner is asked for again by name: back or not known, it is put back', async (t) => {
+  const root = made(t);
+  const moved = (p: string, o: Partial<SmallLeavingsAsk> = {}) => smallLeavingBusyNow(async () => ask(root, o))({ path: path.join(root, p), rule: SMALL_LEAVING_RULE, movedTo: path.join(root, `${p}.ffclean-1`) });
+  for (const p of GONE) assert.equal(await moved(p), undefined, p);
+  for (const p of ['home/workers/slot4', 'home/editors/slot4', 'claude/ff-slots/slot4', 'tools-medium/slot-plugins/slot4.replaced']) {
+    assert.match((await moved(p, { slots: ['slot1', 'slot4'] })) ?? '', /slot4 exists again/, p);
+    assert.match((await moved(p, { slots: undefined })) ?? '', /not known/, p);
+  }
+  assert.match((await moved('tmp/editor-agent9', { slots: ['agent9'] })) ?? '', /agent9 exists again/);
+  assert.match((await moved('tmp/w605-e2e', { closed: undefined })) ?? '', /not known/);
+  assert.match((await moved('sccache-sock/0123456789ab', { sessions: undefined })) ?? '', /not known/);
+  assert.match((await moved('timing/runs/tr_0a1b2c', { timedBusy: () => 'a run' })) ?? '', /in flight/);
+  put(path.join(root, `player-cache/.staging-${KEY}-mac-1/x`));
+  assert.match((await moved(`player-cache/${KEY}-mac.lock`)) ?? '', /there again/);
+  // The whole way: the sandbox is made again while its home is renamed, and the home is back whole.
+  let asked = 0;
+  const run = await runCleanup(
+    [{ path: path.join(root, 'home/workers/slot4'), rule: SMALL_LEAVING_RULE, why: 'x', base: path.join(root, 'home', 'workers') }],
+    guardOf(root),
+    smallLeavingBusyNow(async () => ask(root, asked++ ? { slots: ['slot1', 'slot4'] } : {})),
+  );
+  assert.equal(asked, 2);
+  assert.ok(fs.existsSync(path.join(root, 'home/workers/slot4/.gitconfig')));
+});
+
+test("w11175: a timed run whose results the portal does not name is kept and told", async (t) => {
+  const root = made(t);
+  for (const timedSent of [undefined, new Set(['tr_other'])]) {
+    const runs = (await smallLeavings(ask(root, { timedSent }))).filter((l) => l.path.includes('tr_0a1b2c'));
+    assert.equal(runs.length, 2);
+    assert.ok(runs.every((l) => /may exist only here/.test(l.held ?? '')));
+  }
+});
+
+test('w11175: a folder whose parent is a link out of the root is left alone', async (t) => {
+  const root = made(t);
+  const out = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-small-out-')));
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  put(path.join(out, 'editors/slot4/x.txt'));
+  age(out, 10 * 24 * HOUR);
+  fs.renameSync(path.join(root, 'home'), path.join(root, 'home-was'));
+  link(out, path.join(root, 'home'));
+  assert.deepEqual((await smallLeavings(ask(root))).filter((l) => l.path.includes(`${path.sep}home${path.sep}`)), []);
+});
+
+test('w11175: an interrupted removal is taken up again after an hour, whoever has the name now', async (t) => {
+  const root = made(t);
+  const old = NOW - 2 * HOUR;
+  const dirs = ['claude/ff-slots/slot4', 'home/workers/slot1', 'home/editors/slot4', 'tmp/agent9', 'tools-medium/slot-plugins/slot4.replaced', 'timing/runs/tr_9'];
+  for (const d of dirs) for (const at of [old, NOW - 60_000]) put(path.join(root, `${d}.ffclean-${at}`, d.startsWith('home') ? 'AppData/x.txt' : 'x.txt'));
+  const named = (await smallLeavings(ask(root))).filter((l) => /ffclean-/.test(l.path) && !l.path.includes('node.old') && !l.held).map((l) => rel(root, l.path));
+  assert.deepEqual(named.sort(), dirs.map((d) => `${d}.ffclean-${old}`).sort());
 });
 
 test("w11175: a light folder's player slot goes by the slots' own rule: listed under warn, taken under on", async (t) => {
