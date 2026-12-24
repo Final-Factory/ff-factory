@@ -68,7 +68,7 @@ function runners(root: string) {
 }
 
 function ctx(o: { procs?: ProcLite[]; log?: (r: string) => string | undefined; alive?: (pid: number) => boolean } = {}): SlotContext {
-  const procs = o.procs ?? [];
+  const procs = o.procs ?? [{ pid: 1, ppid: 0, cmd: 'init' }];
   return { host: 'test', alive: o.alive ?? (() => false), procs: procs.map((p) => p.cmd), procList: procs, runnerLog: o.log ?? (() => idleLog(NOW - HOUR)), freeBytes: async () => 2 ** 30 };
 }
 
