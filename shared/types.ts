@@ -745,6 +745,14 @@ export interface UnitySlotsReport {
   /** w1949: `session`, the worker that ran it (FF_SESSION_ID), and `position` in the queue (1 first), from a daemon since w1949. */
   waiting: { label: string; count: number; holder: string; since: string; why: string; session?: string; position?: number }[];
   granted: { label: string; count: number; holder: string; since: string }[];
+  /**
+   * w10901: memory claimed there and not held yet, GB (machine/memClaims.ts): by Unity that still grows and workers' builds,
+   * and by CI's steps; and CI jobs held at their first step for a timed run. The placement counts them (server/placement.ts).
+   * Absent: none, or a daemon before w10901.
+   */
+  claimedGB?: number;
+  ciClaimGB?: number;
+  ciParked?: number;
   at: string;
 }
 

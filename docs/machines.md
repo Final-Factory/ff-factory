@@ -2726,7 +2726,7 @@ and w1891 waited behind it there, and w1789 waited on LothDesktop behind shared 
   later, lower work meanwhile, and the leg said nothing. Now `pinnedShort` (`server/timedLegPlace.ts`) asks only what the
   leg's own seat uses. A **game** leg: a sandbox, an agent slot and `pinnedMemNeedGB` (14 GB, at most 60% of the
   computer's RAM), with nothing kept for CI. That is safe because the daemon's Unity gate is unchanged
-  (`machine/unitySlots.ts`, 24 GB while a CI job runs) and the leg takes its exclusive bench ticket, which pauses the
+  (`machine/unitySlots.ts`, w10901: its own room plus 10 GB per CI job, a held one included) and the leg takes its exclusive bench ticket, which pauses the
   runners, before it opens Unity. An **FFU** leg: an agent slot, disk and an ffu slot; `timed_place` files it as `needs: agent`
   (`ffuTimedLeg`) and it starts in a light folder. While it waits, `pinnedLegHold` keeps the computer's next such place
   from lower-ranked work (priority, then age). After 2 h (`PINNED_STUCK_MS`), and every 2 h after, the leg and its asker
