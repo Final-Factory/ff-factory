@@ -292,7 +292,7 @@ export interface CellInternalDeps {
   machineUpdate?: (body: unknown) => { status: number; body: unknown };
   machineUpdateStatus?: (body: unknown) => { status: number; body: unknown };
   /** w10801: POST /internal/cell-update, trigger an immediate --only <cell> update-all roll on this cell's host (server/cellUpdate.ts). */
-  cellUpdate?: (body: unknown) => { status: number; body: unknown };
+  cellUpdate?: (body: unknown) => Promise<{ status: number; body: unknown }>;
   /** S2c: the answer to the hub's `{ boot, after }`, from the cell's notice log (server/cellNotices.ts NoticeLog.answer). */
   notices?: (body: unknown) => unknown;
   /** S2c: per login with a grant here, how many things wait on them (the tab bar's count; no titles). */
@@ -335,6 +335,9 @@ export interface CellInternalDeps {
   userPrefs?: (body: unknown) => { status: number; body: unknown };
 }
 
+/** The answer to an /internal call this cell's code does not have; the hub tells an older cell by it (CellProxy.triggerCellUpdate, w10938). */
+export const NO_SUCH_CALL = 'no such internal call';
+
 /**
  * The /internal routes a cell answers (§4.5), after CellIdentity.verify passed them (the hub's peer, signed by user
  * "hub", a channel version this side speaks). PUT /internal/people and PUT /internal/project are S2a's, POST
@@ -370,7 +373,7 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
     return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/cell-update' && req.method === 'POST' && d.cellUpdate) {
-    const r = d.cellUpdate(await d.readJson(req));
+    const r = await d.cellUpdate(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
   // S2c: POST, not the plan's GET: the hub's call is signed over the path alone, so its position goes in the body.
@@ -431,5 +434,5 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
     await d.readJson(req);
     return d.send(res, 200, { counts: d.badge() });
   }
-  return d.send(res, 404, { error: 'no such internal call' });
+  return d.send(res, 404, { error: NO_SUCH_CALL });
 }

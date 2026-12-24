@@ -339,11 +339,13 @@ export function samePath(a: string, b: string, platform: NodeJS.Platform = proce
   return k(a) === k(b);
 }
 
-/** Live agents across a machine's sandboxes against the pool's total (maxAgents), as a refusal, or undefined. Exported for tests. */
-export function totalAgentsRefusal(liveInSandboxes: number, settings: Pick<SandboxPoolSettings, 'maxAgents'> | undefined | null, counted?: readonly CensusAgent[]): string | undefined {
-  const max = settings?.maxAgents;
-  // w5972: the agents it counted, by id: beast's refusal of 06:37:34Z on 2026-11-26 named none, while the portal counted 2.
-  return max !== undefined && liveInSandboxes >= max ? `already ${liveInSandboxes} agents running in this machine's sandboxes (max_sandbox_agents ${max}); stop one first${counted ? `; counted: ${describeCounted(counted)}` : ''}` : undefined;
+/**
+ * Why no more agents may start on a machine, or undefined: it is at its agent limit, every agent mid-turn there taking one
+ * slot (w10894). It names those it counted (w5972: beast's refusal of 06:37:34Z on 2026-11-26 named none, while the portal
+ * counted 2). Its words are a capacity wait to the portal (server/machines.ts AGENT_CAP_REFUSAL), older ones included.
+ */
+export function agentLimitRefusal(counted: readonly CensusAgent[], limit: number): string | undefined {
+  return counted.length >= limit ? `already ${counted.length} agents mid-turn on this machine, in its sandboxes and standing agents together (its agent cap ${limit}); counted: ${describeCounted(counted)}` : undefined;
 }
 
 /** Running editors to stop for being idle: up, no agent mid-turn there, nothing done there for `idleMinutes`. Exported for tests. */

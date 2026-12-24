@@ -96,7 +96,10 @@ import { ciRunnersText } from './ciRunners.ts';
 import { FFU_SLOT_SETTING, FFU_SLOTS_DEFAULT_MAX, FFU_SLOTS_MOST, ffuSlotCountArg, ffuSlotCountLine, ffuSlotCountOf } from '../shared/ffuSlotCount.ts';
 import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
 import { lightCapOf } from './lightCap.ts';
-import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
+/** What machine_settings changes: the on/off work settings, and the agent limit, a number (w10894). */
+const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING] as const;
+type MachineSettingKey = (typeof MACHINE_SETTINGS)[number];
+import { MAIN_CLONE_NO_AGENTS, agentCap, defaultAgentLimit, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
 import { searchTranscripts } from './search.ts';
 import { describeTurnTimings, turnTimings } from './turnTiming.ts';
@@ -1023,7 +1026,7 @@ export class Agents {
     this.machines = machines;
     machines.pushHoldFor = (m, branch) => this.pushHold(m, branch);
     machines.lightLimit = (m) => {
-      const c = machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, machines.totalAgentCapOf(m)) : undefined;
+      const c = machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m)) : undefined;
       return c?.mode === 'on' ? c.cap : undefined;
     };
     this.identity = identity;
@@ -1244,7 +1247,7 @@ export class Agents {
       lightSaving: (id, sb) => this.folderSaves.standing(id, sb),
       lightUnsaved: (id, sb, why) => this.folderSaves.kept(id, sb, why),
       lightSweepLeft: () => this.cfg.lightSweepLeft,
-      lightCap: (m) => (machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, machines.totalAgentCapOf(m)) : undefined),
+      lightCap: (m) => (machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m)) : undefined),
       retireLight: (id, sb) => machines.deleteLightFolder(id, sb, false, true),
       soon: () => void setTimeout(() => !this.closed && this.releasePass(), 5000).unref?.(),
       pass: (run) => {
@@ -1741,7 +1744,14 @@ export class Agents {
     // w3843: each session's first queued message, in one pass (a find over the queue for every session before: O(sessions x queue)).
     const queued = new Map<string, QueuedSend>();
     for (const x of this.sessions.queued()) if (!queued.has(x.id)) queued.set(x.id, x);
-    for (const s of this.store.sessions.values()) {
+    // w10866: a session outside activeSessions carries none of these fields (isDormantSession), so only the active ones and
+    // those that wait now can change. Every one of ~15k sessions was looked at on each queue change before.
+    const look = new Set(this.store.activeSessions.values());
+    for (const id of [...queued.keys(), ...this.waker.all().map((x) => x.sessionId)]) {
+      const s = this.store.sessions.get(id);
+      if (s) look.add(s);
+    }
+    for (const s of look) {
       const wake = this.waker.pending(s.id);
       const wakeAt = wake?.at;
       // Its note's start (w509): what the agent said it will check then.
@@ -2969,6 +2979,8 @@ export class Agents {
     if (isMidTurn(s)) throw new Error(`its worker ${sid} is running now`);
     const wait = lastArmedWait(this.store.readTranscript(sid), id);
     if ('why' in wait) throw new Error(wait.why);
+    // The transcript has no undelivered message: one from a person or an orchestrator may be a hold.
+    if ([...this.sessions.queued(), ...this.sessions.parked(sid)].some((q) => q.id === sid && q.from !== 'system')) throw new Error(`a message to its worker ${sid} waits to be delivered: read it first, the wait may not be what it wants now`);
     const head = await this.requeueHead(wait.ref, wait.head);
     const said = await this.declareBlocked(sid, { request: id, prs: [`ci:${wait.ref}`], head, merge_on_green: wait.report, what: wait.what });
     // Its place is by when its worker set it; the 6 h a run gets start now.
@@ -3926,15 +3938,27 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
   }
 
-  /** w5197: ffu row `w` started beside `clashes`: a line in its log, and each other open request's worker told once. */
+  /**
+   * w5197: ffu row `w` started beside `clashes`: a line in its log, and each other open request's worker told once. w10866:
+   * each is told in a loop turn of its own, after the start: a message to a worker reads the ledger and every session, and
+   * all of them inside start_agent held the loop 1.0 to 1.4 s on 2026-12-24. tellPrConflict reads the request again.
+   */
   private tellFfuShared(w: WorkItem, clashes: readonly FfuClash[]) {
     const lines = clashes.map(clashLine);
     this.orchestrators.noteOnRequest(w.id, `ffu files shared with work in flight (w5197), started anyway: ${lines.join('; ')}`);
     console.log(`ffu overlap check: ${w.id} shares files: ${lines.join('; ')}`);
-    for (const c of clashes) {
-      const peer = c.id && c.id !== w.id ? this.store.work.get(c.id) : undefined;
-      if (peer) this.orchestrators.tellPrConflict(peer.id, { mark: `ffu files shared with ${w.id} (w5197)`, text: peerFilesNote(w.id, c.files) });
-    }
+    const peers = clashes.filter((c) => c.id && c.id !== w.id);
+    const next = () => {
+      const c = peers.shift();
+      if (!c || this.closed) return;
+      try {
+        this.orchestrators.tellPrConflict(c.id!, { mark: `ffu files shared with ${w.id} (w5197)`, text: peerFilesNote(w.id, c.files) });
+      } catch (e) {
+        console.warn(`ffu overlap check: ${c.id} not told of ${w.id}: ${(e as Error).message}`);
+      }
+      if (peers.length) setImmediate(next);
+    };
+    setImmediate(next);
   }
 
   startWorker(req: { sandbox?: string; machine?: string; prompt: string; title?: string; model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string; small?: boolean; effort?: EffortLevel; permissionMode?: PermissionMode; from: 'human' | 'orchestrator'; requestedBy?: Requester; attachments?: AttachmentRef[]; workId?: string }) {
@@ -5676,6 +5700,36 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return `work settings (w8509, machine_settings): ${parts.join('; ')}`;
   }
 
+  /**
+   * w10894: machine `id`'s agent limit read back: the value set, and the one new starts and resumes go by, taken from what
+   * placement compares (placesNow), with the agents that count against it now.
+   */
+  agentLimitLine(id: string): string {
+    const m = this.store.machines.get(placeId(id));
+    if (!m) return `agent limit: no machine ${id}`;
+    const e = m.limitSettings?.agentLimit;
+    const set = m.agentLimit ?? defaultAgentLimit(m);
+    const place = this.placesNow().find((p) => p.id === m.id);
+    const used = place?.maxAgents ?? agentCap(m);
+    const running = place?.midTurn ?? this.machines.midTurnTotal(m.id);
+    const from = e && e.count === m.agentLimit ? `set by ${e.by} at ${e.at.slice(0, 16).replace('T', ' ')}Z: ${e.why}` : 'not set with machine_settings';
+    const differs = used === set ? '' : `; NOT IN EFFECT: placement uses ${used}${m.playOnly?.trim() ? ', a play-only computer runs no agents' : ''}`;
+    const over = running > used ? `: over it, so nothing new starts until fewer than ${used} run; nobody is stopped` : '';
+    return `agent limit (w10894, machine_settings agentLimit): set ${set}, placement uses ${used}, ${running} running${over} (${from})${differs}${this.machines.isOnline(m.id) ? '' : '; its daemon is offline and gets it when it links'}`;
+  }
+
+  /** machine_settings agentLimit: a whole number or default. Answers the change and the live read-back. */
+  private setAgentLimit(id: string, value: string | number, why: string, by: string): string {
+    const count = value === 'default' ? 'default' : typeof value === 'number' ? value : /^\d+$/.test(value) ? Number(value) : NaN;
+    if (Number.isNaN(count)) throw new Error(`machine_settings: agentLimit takes a whole number or default, not ${value}`);
+    const was = agentCap(this.machines.require(id));
+    const m = this.machines.setAgentLimit(id, count, why, by, (this.orchestrators?.now() ?? new Date()).toISOString());
+    const now = agentCap(m);
+    console.log(`[machines] ${id} agentLimit ${value === 'default' ? `back to its default ${m.agentLimit}` : m.agentLimit} by ${by}: ${why} (was ${was}, now ${now}; w10894)`);
+    if (now > was) this.orchestrators?.capacityMayHaveFreed(`${id}'s agent limit went from ${was} to ${now}`);
+    return `${id}: agent limit ${was} -> ${now}. ${now === was ? 'Nothing changed for placement. ' : ''}It holds from the next start or resume on; running agents go on.\n${this.agentLimitLine(id)}`;
+  }
+
   /** w9551: machine `id`'s CI runner counts and its runners' live state, read back live (server/ciRunners.ts). */
   ciRunnersLine(id: string): string {
     const m = this.store.machines.get(placeId(id));
@@ -5719,15 +5773,16 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * default holds again. It steers only new work, from the next placement on: no running worker is ended or moved by it.
    * Throws on a refusal. Answers the live read-back.
    */
-  machineSettings(arg: { machine: string; setting?: WorkSettingKey | typeof FFU_SLOT_SETTING; value?: number | string; why?: string }, by: string): string {
+  machineSettings(arg: { machine: string; setting?: MachineSettingKey; value?: number | string; why?: string }, by: string): string {
     const mm = this.machines;
     const m = mm.require(placeId(arg.machine));
-    if (arg.setting === undefined && arg.value === undefined) return `${this.workSettingsLine(m.id)}\n${this.ffuSlotCountLine(m.id)}`;
-    if (!arg.setting || arg.value === undefined || arg.value === '') throw new Error(`machine_settings: a change takes setting and value (on, off or default; ${FFU_SLOT_SETTING}: 1 to ${FFU_SLOTS_MOST} or default); with neither it reads them back`);
+    if (arg.setting === undefined && arg.value === undefined) return [this.agentLimitLine(m.id), this.ffuSlotCountLine(m.id), this.workSettingsLine(m.id)].join('\n');
+    if (!arg.setting || arg.value === undefined || arg.value === '') throw new Error(`machine_settings: a change takes setting and value (on, off or default; agentLimit: a whole number from 1 to 64 or default; ${FFU_SLOT_SETTING}: 1 to ${FFU_SLOTS_MOST} or default); with neither it reads them back`);
     if (!arg.why?.trim()) throw new Error('machine_settings: a change needs why: the reason, and whose words asked for it if a person did');
+    if (arg.setting === 'agentLimit') return this.setAgentLimit(m.id, arg.value, arg.why.trim(), by);
     if (arg.setting === FFU_SLOT_SETTING) return this.setFfuSlotCount(m.id, ffuSlotCountArg(arg.value), arg.why.trim(), by);
     const value = String(arg.value).trim().toLowerCase();
-    if (value !== 'on' && value !== 'off' && value !== 'default') throw new Error(`machine_settings: ${arg.setting} takes on, off or default, not "${arg.value}"; a number goes with ${FFU_SLOT_SETTING} only`);
+    if (value !== 'on' && value !== 'off' && value !== 'default') throw new Error(`machine_settings: ${arg.setting} takes on, off or default, not "${arg.value}"; a number goes with agentLimit or ${FFU_SLOT_SETTING} only`);
     const a = { setting: arg.setting, value, why: arg.why };
     const was = !!workSettingOf(m.id, a.setting);
     const rest = { ...(m.workSettings ?? {}) };
@@ -9875,8 +9930,6 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const waiting = this.machines.queueWaiting(m.id);
       const activeMine = mine.filter((s) => isMidTurn(s.info) && !waiting.has(s.info.id));
       const waitingCount = mine.filter((s) => isMidTurn(s.info) && waiting.has(s.info.id)).length;
-      const baseCap = agentCap(m);
-      const totalCap = this.machines.totalAgentCapOf(m);
       const others = this.machines.othersCounted(m.id);
       // w5985, config placementAgentCount "on": counted as its agent cap counts (turns sent, not yet reported, and standing
       // agents too), and the larger of that and its daemon's fresh census, which refuses a start past it.
@@ -9913,13 +9966,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         // w8913 S4: the other projects' agents there count against its cap too (their parent daemon refuses a start past it).
         // w9530: active local queue waiters (ffu-slot, bench, Unity slot) are excluded when its daemon supports lightCap.
         midTurn: (counted?.midTurn ?? activeMine.length) + others,
-        maxAgents: baseCap,
-        ...(totalCap > baseCap
-          ? {
-              maxTotalAgents: totalCap,
-              gameMidTurn: activeMine.filter((s) => !isLightId(s.info.machineSandbox!)).length + others,
-            }
-          : {}),
+        maxAgents: agentCap(m),
         ...(waitingCount > 0 ? { queueWaiting: waitingCount } : {}),
         sandboxes: sbs.length,
         maxSandboxes: pool.maxSandboxes,
@@ -11398,6 +11445,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // Reserved for higher work (w1643, config placement.minPriority): who may be placed here.
       ...(this.reservedLine(m.id) ? [this.reservedLine(m.id)!] : []),
       // w8509: its work settings (noBuildWork, noLoadTests, noGpuWork), on or off, set or default.
+      `  ${this.agentLimitLine(m.id)}`,
       `  ${this.workSettingsLine(m.id)}`,
       // w10899: its ffu build slot count, set and in use.
       `  ${this.ffuSlotCountLine(m.id)}`,
@@ -11583,7 +11631,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           max_unity: z.number().int().min(0).max(8).optional().describe('Sandbox Unity editors that may run at once there (default 2). Omitted: kept.'),
           disk_warn_gb: z.number().int().min(1).optional().describe("Its disk guard: below this many GB free on the sandbox volume, no new sandboxes or sandbox editors (default 15, w1951). Omitted: kept."),
           disk_critical_gb: z.number().int().min(1).optional().describe('Below this, idle sandbox editors stop and busy sandbox agents are asked to commit, push and end their turn (default 10, w628). Omitted: kept.'),
-          max_sandbox_agents: z.number().int().min(1).max(16).optional().describe('Its agent cap: agents that may be mid-turn at once on it, in its sandboxes and its standing agents together (default max_sandboxes x max_agents_per_sandbox). Omitted: kept.'),
+          agent_limit: z.number().int().min(1).max(64).optional().describe('Its agent limit: the agents that may run (be mid-turn) on it at once. Every agent takes one slot, in a game sandbox, in a light agent folder or standing (default for a new computer: max_sandboxes x max_agents_per_sandbox). Omitted: kept.'),
+          max_sandbox_agents: z.unknown().optional().describe('Gone (w10894): refused. Set agent_limit, or machine_settings agentLimit.'),
           protected_paths: z.array(z.string()).optional().describe('Absolute folders its agents must never touch and its clean-up never deletes, besides its main clone and daemon folder (e.g. a live game checkout). Omitted: kept.'),
           library_seed: z.string().optional().describe('Absolute path of a warm Library folder new sandboxes are seeded from first (else the main clone\'s, else a sandbox\'s). Omitted: kept; "": cleared.'),
           library_seed_copy: z.enum(['robocopy', 'clone']).optional().describe('How a Windows machine copies the seed: "clone" block-clones on a ReFS Dev Drive (seed and sandboxes on one volume), "robocopy" copies. Omitted: kept.'),
@@ -11617,6 +11666,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           tailnet_name: z.string().optional().describe('With join_code: the PC\'s tailnet device name as the Tailscale admin console shows it (default: the id).'),
         },
         wrap(async (a) => {
+          if (a.max_sandbox_agents !== undefined) throw new Error('add_machine: max_sandbox_agents is gone (w10894): every agent, light or not, takes one slot of one limit. Set agent_limit here, or machine_settings with setting agentLimit.');
           if (a.join_code) {
             // w9516: a project cell never hands a person a join shell command; machines are enrolled and assigned from the hub.
             if (this.cfg.cellMode) throw new Error("this is a project cell: machines are enrolled and assigned to this project from the hub (Final Factory)'s All projects chat and its ops_worker, never by handing a person a join command to run themselves (w9516)");
@@ -11660,7 +11710,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             maxUnity: a.max_unity,
             diskWarnGB: a.disk_warn_gb,
             diskCriticalGB: a.disk_critical_gb,
-            maxSandboxAgents: a.max_sandbox_agents,
+            agentLimit: a.agent_limit,
             protectedPaths: a.protected_paths?.map((p) => machineDir(p, 'protected_paths')!).filter(Boolean),
             librarySeed: a.library_seed === '' ? '' : a.library_seed === undefined ? undefined : machineDir(a.library_seed, 'library_seed'),
             librarySeedCopy: a.library_seed_copy,
@@ -11721,11 +11771,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         'machine_settings',
-        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. A fourth setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. With only machine it reads all of them back, the slot count beside the count the computer really uses.`,
+        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. A fourth setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. With only machine it reads all of them back, the agent limit and the slot count each beside the number really used.`,
         {
           machine: z.string(),
-          setting: z.enum([...WORK_SETTINGS, FFU_SLOT_SETTING]).optional().describe('Which setting to change; absent: read them back.'),
-          value: z.union([z.number(), z.string()]).optional().describe(`on or off sets a work setting (an off entry turns a default off); ${FFU_SLOT_SETTING} takes a number from 1 to ${FFU_SLOTS_MOST}; default removes the entry so the default holds again.`),
+          setting: z.enum(MACHINE_SETTINGS).optional().describe('Which setting to change; absent: read them back.'),
+          value: z.union([z.number(), z.string()]).optional().describe(`on or off sets a work setting (an off entry turns a default off); ${FFU_SLOT_SETTING} takes a number from 1 to ${FFU_SLOTS_MOST}, agentLimit one from 1 to 64; default puts the default back (agentLimit: max_sandboxes x max_agents_per_sandbox).`),
           why: z.string().optional().describe("Every change: why, with the person's words quoted when a person asked."),
         },
         wrap(async ({ machine, setting, value, why }) => this.machineSettings({ machine, setting, value, why }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`)),

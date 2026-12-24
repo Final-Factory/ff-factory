@@ -34,7 +34,7 @@ import type { SaveResult } from './saveWork.ts';
 import { unityInstanceName } from '../shared/unityInstance.ts';
 import type { WorkPriority } from '../shared/types.ts';
 import { PREEMPT_STANDS_MS, RECLAIM_STANDS_MS, outrankedOn, pickReclaim, preemptNotice, preemptResume, protectedUntil, rankOf, topPriority, type Pressure, type SandboxHolders } from './priorityReclaim.ts';
-import { PLACES_SLICE, runSliced, runWhole } from './slices.ts';
+import { LET_GO, PLACES_SLICE, runSliced, runWhole, type Steps } from './slices.ts';
 import { isLightId } from '../machine/lightFolders.ts';
 
 /**
@@ -1044,14 +1044,18 @@ export class PlaceAgain {
   }
 
   /** The release pass's steps: it lets go before each session that may be acted on and between its sweeps (w10866). */
-  private *releaseSteps(): Generator<void, string[]> {
+  private *releaseSteps(): Steps<string[]> {
     const did: string[] = [];
     const freed = new Set<string>();
     let stoppedDue = false;
     const byMachine = new Map<string, PlaceFacts>();
-    const targets = this.reclaimPass(did);
-    const placed = (s: SessionInfo) => s.kind === 'worker' && !!s.machineId && !!s.machineSandbox;
+    const targets = yield* this.reclaimPass(did);
     const picked = this.stretch;
+    if (this.closed) return did;
+    // The picks took a reading of every computer; the first session's facts are read in a stretch of their own.
+    yield LET_GO;
+    if (this.closed) return did;
+    const placed = (s: SessionInfo) => s.kind === 'worker' && !!s.machineId && !!s.machineSandbox;
     let stretch = this.stretch;
     let byId = new Map([...this.d.sessions()].map((s) => [s.id, s]));
     for (const id of [...byId.values()].filter(placed).map((s) => s.id)) {
@@ -1210,14 +1214,22 @@ export class PlaceAgain {
    * w3507: take a sandbox for queued game work that has no room (server/priorityReclaim.ts). Reads the pass's pressure
    * (kept for claims() and answer() until the next pass), ends reclaims whose work left the queue or that stood too long,
    * picks a sandbox for each request with none standing, highest priority first, and asks a mid-turn worker to yield once.
-   * Returns the workers to stop or release this pass, each with why.
+   * Returns the workers to stop or release this pass, each with why. w10866: it lets go between its two readings, each of
+   * every computer's places; what presses for a resume stays from the last pass meanwhile.
    */
-  private reclaimPass(did: string[]): Map<string, Reclaim> {
+  private *reclaimPass(did: string[]): Steps<Map<string, Reclaim>> {
+    const resuming = this.pressureNow.filter((p) => p.resume);
     this.readPressure();
     this.claimsMemo?.clear();
     // The room it read counted the claims of released workers that now yield to it (yieldsTo): read it again without them,
     // or a sandbox one of them would have claimed looks taken and another worker's is freed for nothing.
     if (this.pressureNow.some((p) => !p.room) || this.pairsNow.length) {
+      const first = this.pressureNow;
+      this.pressureNow = [...first, ...resuming];
+      yield LET_GO;
+      if (this.closed) return new Map();
+      this.pressureNow = first;
+      this.claimsMemo?.clear();
       this.readPressure();
       this.claimsMemo?.clear();
     }

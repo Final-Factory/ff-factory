@@ -1445,7 +1445,12 @@ export interface Machine {
    * limits, protectedPaths, librarySeed, the workers' Claude account). At most one machine is local.
    */
   local?: boolean;
-  /** Live agents that may run at once across all its sandboxes (unset: only max_agents_per_sandbox limits them). */
+  /**
+   * w10894: its agent limit, the agents that may be mid-turn on it at once. Every agent takes one slot: in a game sandbox,
+   * in a light agent folder or standing. Unset only on a record without sandboxes (server/machines.ts agentCap).
+   */
+  agentLimit?: number;
+  /** Retired by agentLimit (w10894), read by nothing here: kept for a portal rolled back to a version before it. */
   maxSandboxAgents?: number;
   /** Folders its agents must never touch and its clean-up never deletes, besides its main clone and daemon folder (e.g. a live game). */
   protectedPaths?: string[];
@@ -1503,6 +1508,8 @@ export interface Machine {
    * takes its default (shared/ciRunnerCounts.ts CI_RUNNER_COUNT_DEFAULTS), else all its runners.
    */
   ciRunnerCounts?: import('./ciRunnerCounts.ts').CiRunnerCountsRecord;
+  /** w10894: who last set each of its limits with machine_settings, and why; the value in force is its own field (agentLimit). */
+  limitSettings?: { agentLimit?: { count: number; why: string; by: string; at: string } };
   /** w9551: its CI runners and their live state, as its daemon last said (machine/ciRunnerScale.ts). */
   ciRunners?: import('./ciRunnerCounts.ts').CiRunnersReport;
   /**
@@ -1626,7 +1633,7 @@ export interface SandboxPoolSettings {
   maxUnity: number;
   diskWarnGB: number;
   diskCriticalGB: number;
-  /** Protocol 6 (docs/beast-machine.md): live agents across all sandboxes; unset: no total. */
+  /** Protocol 6 (docs/beast-machine.md): the computer's agent limit (Machine.agentLimit), for a daemon from before w10894. */
   maxAgents?: number;
   /** Protocol 6: the Library new sandboxes are seeded from first. */
   librarySeed?: string;
