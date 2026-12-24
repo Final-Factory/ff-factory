@@ -553,9 +553,9 @@ if (!dryRun()) machines.pinHostKeys();
 // Files people attach to messages (docs/attachments.md): stored by SHA-256, never opened; old ones go by retention.
 const attachments = new AttachmentStore(cfg.dataDir, () => cfg.attachments);
 machines.attachments = attachments;
-const pruneAttachments = () => {
+const pruneAttachments = async () => {
   try {
-    const r = attachments.prune();
+    const r = await attachments.pruneSoon();
     if (r.records || r.blobs || r.partials) console.log(`attachments: retention removed ${r.records} record(s), ${r.blobs} stored file(s), ${r.partials} unfinished upload(s)`);
   } catch (e) {
     console.warn(`attachments: retention failed: ${(e as Error).message}`);
@@ -4422,10 +4422,13 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         },
         // w10694 (shared/masterMessage.ts): project-orchestrator -> master-orchestrator outbox & reply delivery.
         masterOutbox: (body) => masterOutbox?.answer(body) ?? { boot: 'none', seq: 0, messages: [] },
-        masterReply: (body) => {
+        masterReply: async (body) => {
           const b = checkMasterReplyBody(body);
           if (typeof b === 'string') return { status: 400, body: { error: b } };
-          return masterOutbox ? masterOutbox.receiveReply(b) : { status: 404, body: { error: 'master outbox not active' } };
+          if (!masterOutbox) return { status: 404, body: { error: 'master outbox not active' } };
+          const r = masterOutbox.receiveReply(b);
+          await savedSoon(); // the hub does not send it again once it hears 200
+          return r;
         },
         census: (body) => {
           const c = checkCensus(body);
@@ -4471,17 +4474,18 @@ function closeCellUser(user: string) {
 }
 
 /** A cell: the hub's settings for it (§4.5 PUT /internal/project), kept in <dataDir>/cell-project.json and applied. */
+/** The settings on file, as this process read or last wrote them. */
+let cellSettingsKept: string | undefined;
 function applyCellSettings(s: CellSettings) {
   const file = path.join(cfg.dataDir, CELL_SETTINGS_FILE);
   const text = `${JSON.stringify(s, null, 2)}\n`;
-  let old = '';
-  try {
-    old = fs.readFileSync(file, 'utf8');
-  } catch {
-    // none yet
-  }
-  if (old !== text) {
-    writeFileDurable(file, text);
+  if (cellSettingsKept !== text) {
+    cellSettingsKept = text;
+    // Off the event loop (w11167); one that failed is saved when the hub sends them next.
+    fileWrites.write(file, text).catch((e: Error) => {
+      cellSettingsKept = undefined;
+      console.warn(`cell mode: could not save this project's settings: ${e.message}`);
+    });
     console.log(`cell mode: the hub set this project's settings (${s.publicUrl ?? 'no publicUrl'})`);
   }
   if (s.publicUrl) cfg.publicUrl = s.publicUrl;
@@ -4489,6 +4493,7 @@ function applyCellSettings(s: CellSettings) {
 if (cellIdentity) {
   // The settings the hub sent last, until it sends them again.
   const kept = readJsonDurable<unknown>(path.join(cfg.dataDir, CELL_SETTINGS_FILE), { check: checkObject });
+  if (kept !== undefined) cellSettingsKept = `${JSON.stringify(kept, null, 2)}\n`;
   const s = kept === undefined ? undefined : checkCellSettings(cellIdentity.project, kept);
   if (s && typeof s !== 'string' && s.publicUrl) cfg.publicUrl = s.publicUrl;
 }
@@ -6440,8 +6445,10 @@ process.on('SIGTERM', () => stopServer(plainStop('terminated (SIGTERM)')));
 // now. JSON: drain first (scripts/restart.ps1; see server/restart.ts parseRestartRequest).
 const restartFlag = path.join(cfg.dataDir, 'restart.request');
 fs.rmSync(restartFlag, { force: true });
-// The first look is made here, not on the timer's first tick (w11167).
+// The first look at each file asked about all the time is made here, not by a request or a timer while the disk hangs (w11167).
 fileKey(restartFlag);
+auth.users();
+projects.list();
 fs.rmSync(path.join(cfg.dataDir, 'drain.done'), { force: true });
 setInterval(() => {
   if (fileKey(restartFlag) === 'missing') return;
@@ -6548,31 +6555,41 @@ if (!cfg.cellMode)
 // Local scripts that outlive a restart (scripts/republish-public.ps1) report to the orchestrator by dropping a
 // text file in data/orchestrator-inbox; each is sent once as a system message, then renamed *.sent.
 const inbox = path.join(cfg.dataDir, 'orchestrator-inbox');
+// While one is being delivered it is *.sending: one left so by a crash is sent again.
 let inboxBusy = false;
+const inboxSent = new Set<string>();
 setInterval(async () => {
   // A dry run leaves the copied inbox alone: those notes are the real portal's.
   if (!store.orchestratorId || isDryRun || inboxBusy) return;
   inboxBusy = true;
-  const names = await fileStamps.names(inbox).catch(() => []);
-  inboxBusy = false;
-  const id = store.orchestratorId;
-  if (!id) return;
-  for (const name of names.filter((n) => n.endsWith('.txt')).sort()) {
-    const file = path.join(inbox, name);
-    let text = '';
-    try {
-      text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim();
-      fs.renameSync(file, file.replace(/\.txt$/, '.sent'));
-    } catch {
-      continue; // being written; next tick
-    }
-    if (text) {
+  try {
+    const names = await fileStamps.names(inbox).catch(() => []);
+    for (const name of names.filter((n) => /\.(txt|sending)$/.test(n) && !inboxSent.has(n)).sort()) {
+      const file = path.join(inbox, name);
+      const sending = file.replace(/\.txt$/, '.sending');
+      let text = '';
       try {
-        sessions.send(id, text.slice(0, 8000), 'system');
-      } catch (e) {
-        console.warn(`orchestrator inbox: could not deliver ${name}: ${(e as Error).message}`);
+        text = (await fs.promises.readFile(file, 'utf8')).replace(/^\uFEFF/, '').trim();
+        if (file !== sending) await fs.promises.rename(file, sending);
+      } catch {
+        continue; // being written; next tick
       }
+      const id = store.orchestratorId;
+      if (!id) return;
+      if (text) {
+        try {
+          sessions.send(id, text.slice(0, 8000), 'system');
+        } catch (e) {
+          console.warn(`orchestrator inbox: could not deliver ${name}: ${(e as Error).message}`);
+        }
+        await fileWrites.allWithin(10 * 60_000);
+      }
+      const left = path.basename(sending);
+      inboxSent.add(left);
+      await fs.promises.rename(sending, sending.replace(/\.sending$/, '.sent')).then(() => inboxSent.delete(left), (e: Error) => console.warn(`orchestrator inbox: ${left} stays: ${e.message}`));
     }
+  } finally {
+    inboxBusy = false;
   }
 }, 5000);
 

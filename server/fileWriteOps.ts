@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { commitDurable, fsyncDir, replaceDurable, type DurableOptions } from './durable.ts';
+import { commitDurable, fsyncDir, replaceDurable, retrySync, type DurableOptions } from './durable.ts';
 import { appendThrottleLog } from './throttleLog.ts';
 import { appendUsageSample } from './usageHistoryStore.ts';
 import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
@@ -71,9 +71,6 @@ function lastByte(file: string): number | undefined {
   }
 }
 
-/** Files whose append failed, by the place in the order of the first that did: later lines wait for it to be tried again. */
-const stuck = new Map<string, number>();
-
 /** The one folder a file goes in, never its parents: a data folder that is gone (a test's) must not come back for a late write. */
 function makeLeaf(dir: string) {
   try {
@@ -105,13 +102,16 @@ export const FILE_WRITES = {
    * Append whole lines. A transcript the data guard compressed (`<file>.gz`) gets its plain file back first; a last line torn by a
    * crash is ended first, or this text would be glued to it and lost. `redo`: an earlier try was cut off; only what it left is added.
    */
-  appendLines: (file: string, data: string, redo: boolean, seq: number) => {
-    const first = stuck.get(file);
-    if (first !== undefined && first < seq) throw new Error('lines before these are not on disk yet');
-    stuck.set(file, seq);
-    append(file, data, redo);
-    stuck.delete(file);
+  appendLines: (file: string, data: string, redo: boolean) => append(file, data, redo),
+  /** An appended file whole again, one of its lines changed. The compressed one it may have come from goes after. */
+  rewrite: (file: string, data: string) => {
+    replaceDurable(file, data, { generations: 0 });
+    fs.rmSync(`${file}.gz`, { force: true });
+    fs.rmSync(`${file}.gz.tail`, { force: true });
   },
+  /** Files that go; one already gone is fine. */
+  remove: (files: string[]) => files.forEach((f) => fs.rmSync(f, { force: true })),
+  removeTree: (dir: string) => fs.rmSync(dir, { recursive: true, force: true }),
   /**
    * A file written whole beside itself and renamed, its folder made first (`root`, which must exist, and what is below it): one a
    * power cut may lose (no fsync), as these were written before.
@@ -121,8 +121,10 @@ export const FILE_WRITES = {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, data);
-    fs.renameSync(tmp, file);
+    retrySync(() => fs.renameSync(tmp, file));
   },
+  /** An image of a chat, by `put`: no newer version follows it, so a refused one is tried again (writeLane.ts KEPT). */
+  image: (root: string, file: string, data: Uint8Array): void => FILE_WRITES.put(root, file, data),
   usageSample: (dir: string, sample: UsageSample) => appendUsageSample(dir, sample),
   throttleEvent: (dir: string, event: ProcessThrottleEvent) => appendThrottleLog(dir, event),
   /** One piece of a snapshot's temp file; `first` starts it. */

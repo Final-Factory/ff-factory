@@ -714,7 +714,7 @@ export class Auth {
   }
 
   private keys(): ApiKeyRecord[] {
-    return readJsonDurable<ApiKeyRecord[]>(this.keysFile, { check: checkArray }) ?? [];
+    return readJsonCached<ApiKeyRecord[]>(this.keysFile, { check: checkArray }) ?? [];
   }
 
   /**
@@ -1095,7 +1095,7 @@ export class Auth {
   }
 
   private links(now = Date.now()): LinkRecord[] {
-    return (readJsonDurable<LinkRecord[]>(this.linksFile, { check: checkArray }) ?? []).filter((l) => l.expires > now);
+    return (readJsonCached<LinkRecord[]>(this.linksFile, { check: checkArray }) ?? []).filter((l) => l.expires > now);
   }
 
   /**

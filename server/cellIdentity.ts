@@ -329,7 +329,7 @@ export interface CellInternalDeps {
    * orchestrator here to their All projects (master) orchestrator at the hub; POST /internal/master-reply, its reply back.
    */
   masterOutbox?: (body: unknown) => unknown;
-  masterReply?: (body: unknown) => { status: number; body: unknown };
+  masterReply?: (body: unknown) => Promise<{ status: number; body: unknown }>;
   /** w10805: hub-authoritative account broker: PUT /internal/account-state, POST /internal/account-events, PUT /internal/user-prefs. */
   accountState?: (body: unknown) => { status: number; body: unknown };
   accountEvents?: (body: unknown) => unknown;
@@ -417,7 +417,7 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
     return d.send(res, 200, d.masterOutbox(await d.readJson(req)));
   }
   if (pathname === '/internal/master-reply' && req.method === 'POST' && d.masterReply) {
-    const r = d.masterReply(await d.readJson(req));
+    const r = await d.masterReply(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/account-state' && req.method === 'PUT' && d.accountState) {

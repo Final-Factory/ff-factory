@@ -40,6 +40,11 @@ const steps = Object.fromEntries(Object.entries(FILE_WRITES).map(([op, run]) => 
     if (half) fs.appendFileSync(a[0], a[1].slice(0, Number(half)));
     process.exit(3);
   }
+  if (op === 'image' && has('refuse-image')) {
+    fs.rmSync(path.join(d, 'refuse-image'));
+    throw Object.assign(new Error('in use'), { code: 'EPERM' });
+  }
+  if (op === 'appendLines' && has('refuse-all')) throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
   if (op === 'appendLines' && has('refuse')) {
     fs.rmSync(path.join(d, 'refuse'));
     // as a full disk does: refused inside the step
@@ -113,7 +118,7 @@ test('w11167: settleSync puts everything on disk before it returns, and tells wh
   } finally {
     console.error = err;
   }
-  assert.match(told.join(), /1 did not reach the disk in 0 s: a\.json/);
+  assert.match(told.join(), /1 \(a\.json\) did not reach the disk in 0 s/);
   assert.equal(text(a), 'a3');
 });
 
@@ -124,14 +129,166 @@ test('w11167: lines the disk refused are tried again before the lines after them
   flag(d, 'refuse');
   const one = lane.appendLines(log, '1\n');
   const two = lane.appendLines(log, '2\n');
-  // both asked of the thread at once: the second must not go in while the first is out
   assert.ok(lane.settleSync());
   await Promise.all([one, two]);
   assert.equal(text(log), '1\n2\n');
   await assert.rejects(lane.write(path.join(d, 'none', 'x.json'), 'x'), { code: 'ENOENT' });
-  await lane.appendLines(path.join(d, 'none', 'deep', 'x.jsonl'), 'x\n');
+  await assert.rejects(lane.appendLines(path.join(d, 'none', 'deep', 'x.jsonl'), 'x\n'), { code: 'ENOENT' });
   assert.ok(!fs.existsSync(path.join(d, 'none')), 'a folder that is gone does not come back for a late line');
   await lane.idle();
+});
+
+test('w11167: a folder gone for a while costs the lines of that while, not every line after them', async (t) => {
+  const d = folder(t);
+  const cli = new WriteLane();
+  for (const [lane, sub] of [[laneOn(t, d), 'one'], [cli, 'two']] as const) {
+    const log = path.join(d, sub, 'in', 'log.jsonl');
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    await lane.appendLines(log, '1\n');
+    fs.renameSync(path.join(d, sub), path.join(d, 'away'));
+    await assert.rejects(lane.appendLines(log, '2\n'), { code: 'ENOENT' });
+    fs.renameSync(path.join(d, 'away'), path.join(d, sub));
+    await lane.appendLines(log, '3\n');
+    assert.equal(text(log), '1\n3\n');
+  }
+});
+
+test('w11167: while the disk refuses a file: its readers go on, a stop names it, a rewrite takes its place, a removal ends it', async (t) => {
+  const d = folder(t);
+  const lane = laneOn(t, d);
+  const log = path.join(d, 'log.jsonl');
+  const gone = path.join(d, 'gone.jsonl');
+  const b = path.join(d, 'b.json');
+  await lane.appendLines(log, '1\n');
+  await lane.appendLines(gone, '1\n');
+  flag(d, 'refuse-all');
+  const two = lane.appendLines(log, '2\n');
+  const lost = lane.appendLines(gone, '2\n');
+  await lane.landed(log); // refused, not on disk: a reader that waited until it is might wait forever
+  assert.equal(text(log), '1\n');
+  const err = console.error;
+  const told: string[] = [];
+  console.error = (l: string) => told.push(l);
+  const other = lane.write(b, 'b1');
+  try {
+    assert.equal(lane.settleSync(300), false);
+  } finally {
+    console.error = err;
+  }
+  assert.match(told.join(), /2 \(log\.jsonl, gone\.jsonl\) did not reach the disk/);
+  assert.equal(text(b), 'b1', 'the other files are not held up');
+  await other;
+  const three = lane.appendLines(log, '3\n');
+  void lane.rewrite(log, '1\ntwo\n3\n');
+  const whole = lane.rewrite(log, '1\nTWO\n3\n');
+  const four = lane.appendLines(log, '4\n');
+  assert.equal(withPending('1\n', lane.pending(log)), '1\nTWO\n3\n4\n');
+  const removed = lane.remove(gone);
+  assert.equal(withPending('1\n', lane.pending(gone)), undefined);
+  clear(d, 'refuse-all');
+  await Promise.all([two, three, whole, four, lost, removed]);
+  assert.equal(text(log), '1\nTWO\n3\n4\n');
+  await lane.idle();
+  assert.ok(!fs.existsSync(gone), 'a line refused before the removal does not bring the file back');
+  assert.equal(text(path.join(d, 'ran')).match(/rewrite/g)?.length, 1, 'rewrites that wait go as one');
+});
+
+test('w11167: a reader of lines that wait behind refused ones goes on, and a stop gives them up as soon as the refused ones', { timeout: 60_000 }, async (t) => {
+  const d = folder(t);
+  const lane = laneOn(t, d);
+  const log = path.join(d, 'log.jsonl');
+  flag(d, 'refuse-all');
+  void lane.appendLines(log, '1\n');
+  await lane.landed(log); // refused once
+  void lane.appendLines(log, '2\n'); // waits behind it
+  await lane.landed(log);
+  const t0 = performance.now();
+  assert.equal(lane.settleSync(50_000), false);
+  assert.ok(performance.now() - t0 < 40_000, 'not the whole limit');
+  clear(d, 'refuse-all');
+  await lane.idle();
+  assert.equal(text(log), '1\n2\n');
+});
+
+test('w11167: a refused image is tried again until it is on disk', async (t) => {
+  const d = folder(t);
+  const lane = laneOn(t, d);
+  const f = path.join(d, 'uploads', 's1', 'i.png');
+  flag(d, 'refuse-image');
+  await lane.run(f, 'image', d, f, new Uint8Array([1, 2, 3]));
+  assert.ok(!fs.existsSync(path.join(d, 'refuse-image')), 'it was refused once');
+  assert.deepEqual([...fs.readFileSync(f)], [1, 2, 3]);
+});
+
+test('w11167: a stop notices a thread that ended before this process was told', { timeout: 60_000 }, async (t) => {
+  const d = folder(t);
+  const lane = laneOn(t, d);
+  const log = path.join(d, 'log.jsonl');
+  await lane.appendLines(log, '1\n');
+  void lane.stopForTests(); // terminated: its exit is told only when the event loop turns
+  void lane.appendLines(log, '2\n');
+  assert.equal(lane.settleSync(40_000), true);
+  assert.equal(text(log), '1\n2\n');
+});
+
+test('w11167: writes are kept where no thread can be made at all', async (t) => {
+  const d = folder(t);
+  const lane = new WriteLane(new URL('http://localhost/none.ts')); // the Worker constructor throws
+  lane.offLoop();
+  const a = path.join(d, 'a.json');
+  const log = path.join(d, 'log.jsonl');
+  await Promise.all([lane.write(a, '{}'), lane.appendLines(log, '1\n')]);
+  assert.equal(text(a), '{}');
+  assert.equal(text(log), '1\n');
+});
+
+test('w11167: a stop waits once for a thread that never starts, not once a file', { timeout: 90_000 }, (t) => {
+  const d = folder(t);
+  const never = path.join(d, 'never.mjs');
+  fs.writeFileSync(never, 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);\n');
+  const lane = new WriteLane(pathToFileURL(never));
+  lane.offLoop();
+  t.after(() => lane.stopForTests());
+  const files = [1, 2, 3, 4, 5].map((i) => path.join(d, `${i}.json`));
+  for (const f of files) void lane.write(f, '{}');
+  assert.equal(lane.settleSync(30_000), true);
+  for (const f of files) assert.equal(text(f), '{}');
+});
+
+test('w11167: a synchronous write waits for its own file only, whatever another hangs on', async (t) => {
+  const d = folder(t);
+  const lane = laneOn(t, d);
+  const a = path.join(d, 'a.json');
+  const b = path.join(d, 'b.json');
+  flag(d, 'stall');
+  const saves = [lane.write(a, 'a1'), lane.write(b, 'b1')];
+  await sleep(50);
+  assert.ok(lane.settleFileSync(b, 2000));
+  assert.equal(text(b), 'b1');
+  assert.ok(!fs.existsSync(a) && lane.writing(a));
+  clear(d, 'stall');
+  await Promise.all(saves);
+});
+
+test('w11167: a stop writes what it must itself when the thread does not start, or dies each time', { timeout: 60_000 }, async (t) => {
+  const d = folder(t);
+  const dies = path.join(d, 'dies.mjs');
+  fs.writeFileSync(dies, `
+import { workerData } from 'node:worker_threads';
+await import(${here('checkLane.ts')}).then((m) => m.serveChecks({ appendLines: () => process.exit(1) }));
+`);
+  const err = console.error;
+  console.error = () => {};
+  t.after(() => (console.error = err));
+  for (const thread of [dies, path.join(d, 'missing.mjs')]) {
+    const lane = new WriteLane(pathToFileURL(thread));
+    lane.offLoop();
+    const log = path.join(d, `${path.basename(thread)}.jsonl`);
+    const lines = lane.appendLines(log, '1\n');
+    assert.ok(lane.settleSync(40_000), thread);
+    assert.equal(text(log), '1\n');
+    await lines;
+  }
 });
 
 test('w11167: a lost thread\'s writes go to the next one, none twice, none torn', async (t) => {
@@ -206,13 +363,13 @@ test('w11167: appended lines: a compressed transcript comes back first, a torn l
   const d = folder(t);
   const f = path.join(d, 'x.jsonl');
   fs.writeFileSync(`${f}.gz`, zlib.gzipSync('one\n'));
-  FILE_WRITES.appendLines(f, 'two\n', false, 1);
+  FILE_WRITES.appendLines(f, 'two\n', false);
   assert.equal(text(f), 'one\ntwo\n');
   assert.ok(!fs.existsSync(`${f}.gz`));
   fs.appendFileSync(f, 'thr');
-  FILE_WRITES.appendLines(f, 'four\n', false, 2);
+  FILE_WRITES.appendLines(f, 'four\n', false);
   assert.equal(text(f), 'one\ntwo\nthr\nfour\n');
-  FILE_WRITES.appendLines(f, 'four\nfive\n', true, 3);
+  FILE_WRITES.appendLines(f, 'four\nfive\n', true);
   assert.equal(text(f), 'one\ntwo\nthr\nfour\nfive\n');
   assert.equal(overlap(Buffer.from('abab'), Buffer.from('abc')), 2);
 });

@@ -177,6 +177,8 @@ export async function gzipFile(file: string): Promise<{ from: number; to: number
   return { from: raw.length, to: gz.length };
 }
 
+const removeTranscript = (dir: string, id: string) => fileWrites.remove(path.join(dir, `${id}.jsonl`), path.join(dir, `${id}.jsonl.gz.tail`), path.join(dir, `${id}.jsonl.gz`));
+
 /** One pass: measure, plan, compress, prune, record in the spend record which transcripts are which. */
 export async function runDataGuard(o: { dir: string; spend: SpendStore; store: Pick<Store, 'sessions'> & { deleteUploads?: (sessionId: string) => void }; config: DataGuardConfig; now?: number; disk?: () => { usedBytes: number; totalBytes: number } | undefined }): Promise<GuardRun> {
   const now = o.now ?? Date.now();
@@ -198,9 +200,7 @@ export async function runDataGuard(o: { dir: string; spend: SpendStore; store: P
     const until = o.spend.protectedUntil(f.id, c.retainDays);
     if (until === undefined || until > now) continue;
     try {
-      fs.rmSync(path.join(o.dir, f.id + '.jsonl'), { force: true });
-      fs.rmSync(path.join(o.dir, f.id + '.jsonl.gz'), { force: true });
-      fs.rmSync(path.join(o.dir, f.id + '.jsonl.gz.tail'), { force: true });
+      await removeTranscript(o.dir, f.id);
       o.store.deleteUploads?.(f.id);
       run.pruned++;
       run.prunedBytes += f.bytes;
@@ -227,9 +227,8 @@ export async function runDataGuard(o: { dir: string; spend: SpendStore; store: P
   for (const id of plan.prune) {
     const f = files.find((x) => x.id === id);
     try {
-      fs.rmSync(path.join(o.dir, `${id}.jsonl`), { force: true });
-      fs.rmSync(path.join(o.dir, `${id}.jsonl.gz`), { force: true });
-      fs.rmSync(path.join(o.dir, `${id}.jsonl.gz.tail`), { force: true });
+      if (fileWrites.busy(path.join(o.dir, `${id}.jsonl`))) continue; // written to again since the plan (w11167)
+      await removeTranscript(o.dir, id);
       o.store.deleteUploads?.(id);
       run.pruned++;
       run.prunedBytes += f?.bytes ?? 0;

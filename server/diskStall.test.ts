@@ -35,6 +35,9 @@ for (const call of ['renameSync', 'appendFileSync', 'writeFileSync', 'statSync',
 }
 `;
 
+/** The stall lasts until the test ends it, so an answer within this, on however busy a computer, came during the stall. */
+const ANSWERED_MS = 20_000;
+
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(what: string, ok: () => boolean, ms = 15_000) {
   for (const end = Date.now() + ms; !ok(); await wait(25)) if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
@@ -84,10 +87,12 @@ async function startCell(base: string, env: Record<string, string> = {}) {
   await until('the cell to start', () => {
     if (child.exitCode !== null) assert.fail(`the cell exited (${child.exitCode}):\n${log}`);
     return /on http:\/\/127\.0\.0\.1:\d+ /.test(log);
-  }, 90_000);
+  }, 90_000).catch((e: Error) => assert.fail(`${e.message}; it said:\n${log.slice(-3000)}`));
   const at = `http://127.0.0.1:${/on http:\/\/127\.0\.0\.1:(\d+) /.exec(log)![1]}`;
+  const heldBy = (who: 'main' | 'thread') => log.split('\n').filter((l) => l.startsWith(`held ${who} `));
+  const unanswered = (what: string, ms: number) => (e: Error) => assert.fail(`${what} was not answered in ${ms} ms (${e.message}); on the event loop: ${heldBy('main').join('\n') || 'no file call'}`);
   const ask = (method: string, p: string, user: string, body?: unknown, ms = 60_000) =>
-    fetch(at + p, { method, signal: AbortSignal.timeout(ms), headers: { ...signHeaders(key, 'gizmo', user, 'tailnet', method, p), ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }).catch((e: Error) => assert.fail(`${method} ${p} was not answered in ${ms} ms: ${e.message}`));
+    fetch(at + p, { method, signal: AbortSignal.timeout(ms), headers: { ...signHeaders(key, 'gizmo', user, 'tailnet', method, p), ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }).catch(unanswered(`${method} ${p}`, ms));
   const file = path.join(data, ACCOUNT_STATE_FILE);
   return {
     data,
@@ -96,8 +101,8 @@ async function startCell(base: string, env: Record<string, string> = {}) {
     exited,
     ask,
     log: () => log,
-    held: (who: 'main' | 'thread') => log.split('\n').filter((l) => l.startsWith(`held ${who} `)),
-    health: (ms: number) => fetch(`${at}/api/health`, { signal: AbortSignal.timeout(ms) }).catch((e: Error) => assert.fail(`the health check was not answered in ${ms} ms: ${e.message}`)),
+    held: heldBy,
+    health: (ms: number) => fetch(`${at}/api/health`, { signal: AbortSignal.timeout(ms) }).catch(unanswered('the health check', ms)),
     /** The hub's push that hung: the account state the cell keeps in memory and saves. */
     push: (asOf: number, ms?: number) => ask('PUT', '/internal/account-state', 'hub', { version: 1, asOf, leaseExpiresAt: asOf + 1, claude: [], agy: [] }, ms),
     saved: () => (fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, 'utf8')) as { asOf: number }).asOf : undefined),
@@ -119,21 +124,20 @@ function base(t: TestContext) {
 
 test('w11167: while a state write hangs, a cell answers its health check, its page and its people; the write then lands, and a stop waits for it', { timeout: 240_000 }, async (t) => {
   const cell = await startCell(base(t));
-  t.after(()=>console.log('DBG', cell.log().split('\n').filter(l=>/^held|stopping|block/.test(l)).join('\n')));
   assert.equal((await cell.ask('PUT', '/internal/people', 'hub', { people: [{ userId: 'scott', displayName: 'Scott', role: 'member' }] })).status, 200);
   assert.equal((await cell.push(1)).status, 200);
   await until('the first save', () => cell.saved() === 1);
   // each page's files once before, as a person who has the page open has
   const pages = ['/', '/api/me', '/api/state'];
-  for (const p of pages) assert.ok((await cell.ask('GET', p, 'scott')).status < 500, p);
+  for (const p of pages) assert.equal((await cell.ask('GET', p, 'scott')).status, 200, p);
 
   cell.stall();
-  for (const asOf of [2, 3, 4]) assert.equal((await cell.push(asOf, 5000)).status, 200, 'the push is answered');
-  await until('a save to hang', () => cell.held('thread').some((l) => l.includes(ACCOUNT_STATE_FILE)));
+  for (const asOf of [2, 3, 4]) assert.equal((await cell.push(asOf, ANSWERED_MS)).status, 200, 'the push is answered');
+  await until('a save to hang', () => cell.held('thread').some((l) => l.includes('fileWriteOps')));
   // longer than the timers that look each second for request files
   for (const end = Date.now() + 4000; Date.now() < end; await wait(200)) {
-    assert.equal((await cell.health(5000)).status, 200);
-    for (const p of pages) assert.ok((await cell.ask('GET', p, 'scott', undefined, 5000)).status < 500, p);
+    assert.equal((await cell.health(ANSWERED_MS)).status, 200);
+    for (const p of pages) assert.equal((await cell.ask('GET', p, 'scott', undefined, ANSWERED_MS)).status, 200, p);
   }
   assert.equal(cell.saved(), 1, 'the last whole version is what the disk holds');
   assert.deepEqual(cell.held('main'), [], 'no file call held the event loop');
@@ -146,7 +150,7 @@ test('w11167: while a state write hangs, a cell answers its health check, its pa
   const saves = () => cell.held('thread').filter((l) => l.includes(ACCOUNT_STATE_FILE)).length;
   const held = saves();
   cell.stall(ACCOUNT_STATE_FILE);
-  assert.equal((await cell.push(5, 5000)).status, 200);
+  assert.equal((await cell.push(5, ANSWERED_MS)).status, 200);
   await until('that save to hang', () => saves() > held);
   // as scripts/restart.ps1 stops it, while the save hangs: it goes only once the save has landed
   fs.writeFileSync(path.join(cell.data, 'restart.request'), '');
@@ -164,8 +168,8 @@ test('w11167: a cell killed while a state write hangs leaves the last whole vers
   assert.equal((await cell.push(1)).status, 200);
   await until('the first save', () => cell.saved() === 1);
   cell.stall();
-  assert.equal((await cell.push(2, 5000)).status, 200);
-  await until('a save to hang', () => cell.held('thread').some((l) => l.includes(ACCOUNT_STATE_FILE)));
+  assert.equal((await cell.push(2, ANSWERED_MS)).status, 200);
+  await until('a save to hang', () => cell.held('thread').some((l) => l.includes('fileWriteOps')));
   cell.child.kill('SIGKILL');
   await cell.exited;
   assert.equal(cell.saved(), 1);

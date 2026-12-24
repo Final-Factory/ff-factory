@@ -2051,14 +2051,18 @@ So a failure that damaged every recent write still leaves an older good one.
 **Off the event loop** (w11167, `server/writeLane.ts`, `server/fileStamps.ts`). On 2026-12-24 one `close()` of a cell's
 account snapshot took 90.3 s on BEAST, and the cell answered nothing for as long. So a running portal (the hub or a cell)
 hands its regular writes to one write thread: the JSON files it saves, transcript lines, the meter, spend and usage records.
-Writes run in the order they were made; a whole-file write that still waits takes the newer content, and transcript lines
-that wait go as one append. A read in the portal sees what is still waiting. A stop waits for all of it. A process killed
-during a stall loses what was waiting, as a crash always lost the newest second, never a line from the middle. The questions
+Writes of one file run in the order they were made (there is no promise between files); a whole-file write that still waits takes the newer content, and transcript lines
+that wait go as one append. A read in the portal sees what is still waiting. Transcript lines and chat images the disk refuses are tried
+again until they land; lines whose folder is gone are given up and logged. A stop waits up to 5 minutes for all of it (whoever
+stops the portal may end it sooner: the restart script after 60 s, systemd after 75 s), says which files it waits for, and writes them itself when the thread is dead or never started; files the disk still refuses after
+10 s are named in the log and lost. A process killed during a stall loses what was waiting, as a crash always lost the newest
+second, never a line from the middle. The questions
 "did this file change?" (`users.json`, the vault, a cell's hub secret, `restart.request`) are answered from a look a second
-thread takes each second, so a change by `fffctl` or a script shows within about a second, or once the disk answers.
+thread takes each second, so a change by `fffctl` or a script (a login or a key taken away included) shows within
+about a second, or once the disk answers. No answer is older than 5 minutes: past that, whoever asks looks itself.
 Command-line tools and tests write in place; `FF_WRITE_THREAD=off` in the portal's environment makes the portal do so too.
-A few rare writes stay on the event loop: a person's settings and logins, the vault's own file, attachments, reports and
-timed runs. `server/diskStall.test.ts` holds a real cell's file calls and checks that it still answers.
+Some rare calls stay on the event loop: writing a person's settings and logins, the vault's own file, the list of attachments,
+reports and timed runs; reading a changed file once, and a chat's transcript when it is first opened; starting an agent. `server/diskStall.test.ts` holds a real cell's file calls and checks that it still answers.
 
 **Loads** (`readJsonDurable`). A file is good when it is not empty, not zero bytes, parses, and passes its schema check
 (`state.json`: its lists, and an id on every entry). A damaged file is moved aside as `<name>.damaged-<time>` (never

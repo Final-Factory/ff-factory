@@ -4,7 +4,8 @@
 // existsSync of the restart.request timer took 1.4 s on BEAST on 2026-12-24). So in the portal a thread of its own (checkLane.ts)
 // asks once a second for all of them, and fileKey answers from the last look.
 //
-// A change by another process (fffctl, the hub's push) shows within about a second, later while the disk hangs. A change by this
+// A change by another process (fffctl, the hub's push) shows within about a second, later while the disk hangs, but no answer is older than
+// MAX_AGE_MS (users, people, tokens and secrets hang on them): after that whoever asks looks itself. A change by this
 // process shows at once (forgetKey, which durable.ts calls after each write). Not watching (a CLI, tests): fileKey is statKey.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -35,9 +36,12 @@ export const FILE_LOOKS = {
 };
 export type FileLooks = typeof FILE_LOOKS;
 
+/** The oldest look an answer is taken from. Longer than any stall seen (90 s): past it, a held event loop is the lesser harm. */
+export const MAX_AGE_MS = 5 * 60_000;
+
 export class FileStamps {
   private readonly lane: ReturnType<typeof checkLane<FileLooks>>;
-  private readonly known = new Map<string, { key: string }>();
+  private readonly known = new Map<string, { key: string; at: number }>();
   private timer?: NodeJS.Timeout;
   private looking = false;
 
@@ -56,13 +60,15 @@ export class FileStamps {
     if (!this.timer) return statKey(file);
     const f = path.resolve(file);
     let e = this.known.get(f);
-    if (!e) this.known.set(f, (e = { key: statKey(f) }));
+    if (!e || performance.now() - e.at > MAX_AGE_MS) this.known.set(f, (e = { key: statKey(f), at: performance.now() }));
     return e.key;
   }
 
-  /** This process changed the file: the next ask looks itself. */
+  /** This process just changed the file: it is looked at here, beside its write, and not by whoever asks next while the disk hangs. */
   forget(file: string) {
-    if (this.timer) this.known.delete(path.resolve(file));
+    const f = path.resolve(file);
+    // A new entry, so a look under way, maybe older than the write, does not replace it.
+    if (this.known.has(f)) this.known.set(f, { key: statKey(f), at: performance.now() });
   }
 
   /** A folder's names, read off the event loop. */
@@ -75,11 +81,12 @@ export class FileStamps {
     if (this.looking || !this.known.size) return;
     this.looking = true;
     const asked = [...this.known];
+    const at = performance.now();
     try {
       const keys = await this.lane.ask('keys', asked.map(([f]) => f));
-      // A file forgotten meanwhile (this process wrote it) has a newer entry or none: this look may be older than the write.
+      // A file this process wrote meanwhile has a newer entry: this look may be older than the write.
       asked.forEach(([f, e], i) => {
-        if (this.known.get(f) === e) e.key = keys[i];
+        if (this.known.get(f) === e) Object.assign(e, { key: keys[i], at });
       });
     } catch (e) {
       // No answer, no trust in the old ones: the next ask of each looks itself.

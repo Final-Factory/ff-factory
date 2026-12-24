@@ -261,7 +261,9 @@ function scrubOnThread(dataDir: string): Promise<ScrubReport> {
         // w11167: the portal's writes run on a thread of their own now, so the swap waits until none of this file's is under way;
         // from that turn on none can start before it is done.
         void (async () => {
-          while (fileWrites.busy(c.file)) await fileWrites.landed(c.file);
+          // (An append to a compressed transcript is asked under the plain file's name.) Lines the disk refused wait their next try.
+          const f = c.file.replace(/\.gz$/, '');
+          while (fileWrites.writing(f) || fileWrites.pending(f)?.whole !== undefined) await fileWrites.landed(f);
           w.postMessage(timed(() => commitScrubbed(c)));
         })();
       } else if (m.done) {

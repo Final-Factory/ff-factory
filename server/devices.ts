@@ -3,6 +3,7 @@ import path from 'node:path';
 import type http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { checkArray, generationPath, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { fileKey } from './fileStamps.ts';
 
 /**
  * Device approval (docs/identity.md, "Device approval"; owners: "Owner device approval", w5524): with config `deviceApproval` "members", a member's right password
@@ -89,7 +90,13 @@ export class Devices {
   private lost = false;
   private hadData = false;
 
+  /** What the file held when it last read well, and its look then: the owner check asks on every request (w11167). */
+  private good?: { of: string; raw: DeviceRecord[] };
+
   private read(): DeviceRecord[] {
+    const of = fileKey(this.file);
+    if (this.good && this.good.of === of && of !== 'missing' && !this.lost) return structuredClone(this.good.raw);
+    this.good = undefined;
     const existed = [this.file, ...[1, 2, 3, 4, 5].map((k) => generationPath(this.file, k))].some((f) => fs.existsSync(f));
     const raw = readJsonDurable<DeviceRecord[]>(this.file, { check: checkArray });
     if (raw === undefined) {
@@ -98,6 +105,7 @@ export class Devices {
     }
     this.lost = false;
     this.hadData = true;
+    if (fileKey(this.file) === of) this.good = { of, raw: structuredClone(raw) };
     return raw;
   }
 

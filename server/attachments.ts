@@ -398,7 +398,7 @@ export class AttachmentStore {
    * Delete what retention says is old: records not used for retentionDays, then every stored file no record names,
    * and uploads left unfinished for a day. Returns what went.
    */
-  prune(): { records: number; blobs: number; partials: number } {
+  prune(listed = this.listNow()): { records: number; blobs: number; partials: number } {
     const now = this.now();
     const days = this.settings.retentionDays;
     let records = 0;
@@ -416,16 +416,16 @@ export class AttachmentStore {
     }
     const wanted = new Set([...this.records.values()].map((r) => r.sha256));
     let blobs = 0;
-    for (const sub of safeList(this.blobDir)) {
+    for (const [sub, names] of listed.blobs) {
       const dir = path.join(this.blobDir, sub);
-      for (const f of safeList(dir)) {
+      for (const f of names) {
         if (SHA256.test(f) && wanted.has(f)) continue;
         fs.rmSync(path.join(dir, f), { force: true });
         blobs++;
       }
     }
     let partials = 0;
-    for (const f of safeList(this.partialDir)) {
+    for (const f of listed.partials) {
       const p = path.join(this.partialDir, f);
       const id = f.replace(/\.json$/, '');
       if (this.writing.has(id)) continue;
@@ -440,6 +440,18 @@ export class AttachmentStore {
       if (!g.size) this.grants.delete(m);
     }
     return { records, blobs, partials };
+  }
+
+  private listNow(): Listed {
+    return { blobs: safeList(this.blobDir).map((sub) => [sub, safeList(path.join(this.blobDir, sub))]), partials: safeList(this.partialDir) };
+  }
+
+  /** prune, with its folders listed off the event loop (w11167): what goes is still judged here, against the records of now. */
+  async pruneSoon(): Promise<ReturnType<AttachmentStore['prune']>> {
+    const names = (dir: string) => fs.promises.readdir(dir).catch((): string[] => []);
+    const blobs: Listed['blobs'] = [];
+    for (const sub of await names(this.blobDir)) blobs.push([sub, await names(path.join(this.blobDir, sub))]);
+    return this.prune({ blobs, partials: await names(this.partialDir) });
   }
 
   /** Drop these records now (w1946: a timed run's pieces after a few days unused); their files go at the next prune. */
@@ -644,6 +656,12 @@ export async function sha256File(file: string): Promise<string> {
 export function downloadDisposition(name: string): string {
   const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
+/** The names in the store's folders. */
+interface Listed {
+  blobs: [folder: string, names: string[]][];
+  partials: string[];
 }
 
 function safeList(dir: string): string[] {

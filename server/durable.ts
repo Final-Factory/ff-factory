@@ -67,7 +67,7 @@ function sleepSync(ms: number) {
 /** Windows refuses a rename or a read for a moment while an indexer or antivirus has the file open. */
 const TRANSIENT = new Set(['EBUSY', 'EPERM', 'EACCES']);
 
-function retrySync<T>(fn: () => T, tries = 5, ms = 50): T {
+export function retrySync<T>(fn: () => T, tries = 5, ms = 50): T {
   for (let i = 1; ; i++) {
     try {
       return fn();
@@ -192,7 +192,7 @@ export const commitDurable = (file: string, tmp: string, o: DurableOptions) => c
  */
 export function writeFileDurable(file: string, data: string | Uint8Array, o: DurableOptions = {}) {
   // Older content still on its way would land over this one.
-  if (fileWrites.busy(file)) fileWrites.settleSync();
+  if (fileWrites.busy(file) && !fileWrites.settleFileSync(file)) throw new Error(`${path.basename(file)}: an earlier write of it is still under way`);
   try {
     replaceDurable(file, data, o);
   } finally {
@@ -393,7 +393,13 @@ const iso = (ms: number | undefined) => (ms === undefined ? undefined : new Date
  * and the recovery says so).
  */
 export function readJsonDurable<T>(file: string, o: { check?: Check; generations?: number; extra?: string[]; mode?: number; inPlace?: boolean } = {}): T | undefined {
-  if (fileWrites.busy(file)) fileWrites.settleSync(); // w11167: what this process asked to save is what it loads
+  // w11167: what this process asked to save is what it loads, on disk already or not.
+  const asked = fileWrites.pending(file)?.whole;
+  if (asked) {
+    const value: unknown = JSON.parse(asked);
+    if (!o.check?.(value)) return value as T;
+  }
+  if (fileWrites.busy(file)) fileWrites.settleFileSync(file);
   const first = readCandidate(file, o.check);
   if (first.ok) return first.value as T;
   const candidates = [...Array.from({ length: o.generations ?? DEFAULT_GENERATIONS }, (_, i) => generationPath(file, i + 1)), ...(o.extra ?? [])];

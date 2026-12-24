@@ -883,12 +883,23 @@ export class Vault {
     this.publishValues();
   }
 
+  private keyRead?: { file: string; of: string; key: Buffer };
+
   private key(): { key?: Buffer; status: Omit<VaultStatus, 'entries'> } {
     const src = this.o.key();
     if (!src.file) return { status: { key: 'missing', why: src.why } };
     let key: Buffer;
     try {
-      key = src.key ?? readKey(src.file, { credentialsDir: src.credentialsDir });
+      if (src.key) key = src.key;
+      else {
+        // Read and checked again only when the file changed (w11167: a status ask read it each time, and that read held a portal 8 s).
+        const of = fileKey(src.file);
+        if (this.keyRead?.file !== src.file || this.keyRead.of !== of || of === 'missing') {
+          this.keyRead = undefined;
+          this.keyRead = { file: src.file, of, key: readKey(src.file, { credentialsDir: src.credentialsDir }) };
+        }
+        key = this.keyRead.key;
+      }
     } catch (e) {
       return { status: { key: 'unreadable', why: (e as Error).message, keyFile: src.file } };
     }

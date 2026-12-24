@@ -5,14 +5,17 @@
 // one thread of their own (checkLane.ts, as the daemon's file checks do), one at a time, in the order they were asked for.
 //
 // What holds:
-//   order      per file, writes land in the order asked. A whole-file write still waiting takes a newer one's content (the older
+//   order      per file, writes land in the order asked; between files there is no promise (a waiting write that takes newer
+//              content keeps its place, before files asked for since). A whole-file write still waiting takes a newer one's content (the older
 //              would be replaced at once); appends still waiting go as one.
 //   crash      each whole-file write is atomic as before (durable.ts: temp file, fsync, rename). A killed process loses only what was
 //              not yet on disk: the newest writes, never one before them of the same file.
-//   shutdown   a process that exits (process.exit included) first waits here for everything asked (settleWritesSync).
+//   shutdown   a process that exits (process.exit included) first waits here for everything asked (settleSync), and says which
+//              files it waits for. What the disk still refuses, or holds longer than whoever stops the process allows, is lost.
 //   reading    a file with writes still waiting is read with them: pendingWrites, withPending.
-//   failure    a whole-file write that fails rejects, as the synchronous one threw. Appended lines have no newer version to
-//              follow them, so they are tried again until they land. A lost thread's writes go to the next one, in order.
+//   failure    a whole-file write that fails rejects, as the synchronous one threw. Appended lines and a rewritten transcript have
+//              no newer version to follow them, so they are tried again until they land, before anything asked later of their file.
+//              A lost thread's writes go to the next one, in order.
 import fs from 'node:fs';
 import path from 'node:path';
 import { checkLane, LaneLost } from './checkLane.ts';
@@ -21,12 +24,18 @@ import { FILE_WRITES, type FileWrites } from './fileWriteOps.ts';
 
 /** How long a stopping process waits for its last writes; the longest stall seen was 90 s. */
 export const SETTLE_MS = 5 * 60_000;
+/** But this long for what the disk refuses, rather than holds: a file that stays refused must not make every stop long. */
+const REFUSED_MS = 10_000;
+/** It says what it waits for after this long, well before a service manager or script stops waiting for the process (60 s or more). */
+const TELL_MS = 10_000;
 /** Lost this often in a row, the thread is given up for the write at hand, which then runs on the main thread. */
 const LOST_MAX = 3;
 
 type Op = keyof FileWrites;
 /** A snapshot's steps (durable.ts SnapshotFile) were in the background everywhere before the thread, and stay so. */
 const SNAPSHOT_STEPS: ReadonlySet<Op> = new Set(['piece', 'commitPieces', 'dropPieces', 'exists']);
+/** Nothing newer follows these, so a refused one is tried again. */
+const KEPT: ReadonlySet<Op> = new Set(['appendLines', 'rewrite', 'image']);
 interface Entry {
   /** Its place in the order asked. */
   seq: number;
@@ -38,21 +47,27 @@ interface Entry {
   posted?: boolean;
   tries: number;
   notBefore: number;
+  /** The file was removed meanwhile: not tried again. */
+  dropped?: boolean;
+  /** Told once it landed, failed or was refused a first time (landed). */
+  lookers: (() => void)[];
   waiters: { resolve: (v: unknown) => void; reject: (e: Error) => void }[];
 }
 
 export interface PendingWrites {
   /** The whole new content still on its way: the file on disk is older. */
   whole?: string;
+  /** The file is being removed; `whole` is then empty. */
+  gone?: boolean;
   /** Lines being appended now: some of them may be on disk already. */
   landing: string;
   /** Lines waiting behind those: none is on disk. */
   waiting: string;
 }
 
-type Step = Pick<Entry, 'op' | 'args' | 'lines' | 'tries' | 'seq'>;
-/** What the thread is asked: appended lines go with whether they were tried before, and their place in the order. */
-const argsOf = (e: Step) => (e.op === 'appendLines' ? [e.args[0], e.lines, e.tries > 0, e.seq] : e.args);
+type Step = Pick<Entry, 'op' | 'args' | 'lines' | 'tries'>;
+/** What the thread is asked: appended lines go with whether they were tried before. */
+const argsOf = (e: Step) => (e.op === 'appendLines' ? [e.args[0], e.lines, e.tries > 0] : e.args);
 const runHere = (e: Step) => (FILE_WRITES[e.op] as (...a: unknown[]) => unknown)(...argsOf(e));
 
 const keyOf = (file: string) => path.resolve(file);
@@ -64,6 +79,8 @@ export class WriteLane {
   private timer?: NodeJS.Timeout;
   private lostInARow = 0;
   private hooked = false;
+  /** Inside drive: this thread waits, and its event loop does not turn. */
+  private holding = false;
   /** Whether writes go to the thread. Off (a CLI, most tests): each write is done, by the same code, before its call returns. */
   private threaded = process.env.FF_WRITE_THREAD === 'on';
 
@@ -106,7 +123,7 @@ export class WriteLane {
     return this.add(key, 'put', [root, file, body]) as Promise<void>;
   }
 
-  /** Append whole lines (each with its newline): tried until they are on disk. Resolves then, or when the file's folder is gone. */
+  /** Append whole lines (each with its newline): tried until they are on disk. Rejects when the file's folder, or the file, is gone. */
   appendLines(file: string, lines: string): Promise<void> {
     const key = keyOf(file);
     const last = this.queue.findLast((e) => e.key === key);
@@ -115,6 +132,47 @@ export class WriteLane {
       return new Promise((resolve, reject) => last.waiters.push({ resolve: resolve as () => void, reject }));
     }
     return this.add(key, 'appendLines', [file], lines) as Promise<void>;
+  }
+
+  /**
+   * An appended file whole, one of its lines changed: `text` holds every line asked before, on disk or not, so what still waits for
+   * this file is left out. Tried until it is on disk.
+   */
+  rewrite(file: string, text: string): Promise<void> {
+    const key = keyOf(file);
+    const waiting = this.queue.filter((e) => e.key === key && !e.posted);
+    const first = waiting.shift();
+    if (!first) return this.add(key, 'rewrite', [file, text]) as Promise<void>;
+    for (const e of waiting) {
+      first.waiters.push(...e.waiters);
+      first.lookers.push(...e.lookers);
+    }
+    this.queue = this.queue.filter((e) => !waiting.includes(e));
+    first.op = 'rewrite';
+    first.args = [file, text];
+    first.lines = undefined;
+    return new Promise((resolve, reject) => first.waiters.push({ resolve: resolve as () => void, reject }));
+  }
+
+  /** Remove a file and those that belong to it, after a write under way; what waits for it is dropped, or it would come back. */
+  remove(file: string, ...beside: string[]): Promise<void> {
+    const key = keyOf(file);
+    this.drop((e) => e.key === key);
+    return this.add(key, 'remove', [[file, ...beside]]) as Promise<void>;
+  }
+
+  /** The same for a folder. */
+  removeTree(dir: string): Promise<void> {
+    const under = keyOf(dir) + path.sep;
+    this.drop((e) => e.key.startsWith(under));
+    return this.add(keyOf(dir), 'removeTree', [dir]) as Promise<void>;
+  }
+
+  private drop(which: (e: Entry) => boolean) {
+    const out = this.queue.filter((e) => which(e) && !e.posted);
+    for (const e of this.queue) if (e.posted && which(e)) e.dropped = true;
+    this.queue = this.queue.filter((e) => !out.includes(e));
+    for (const e of out) this.tell(e, (w) => w.resolve(undefined));
   }
 
   /** Another step of the thread's, in its turn. `file`: whose order it is in. */
@@ -128,6 +186,12 @@ export class WriteLane {
     return this.queue.some((e) => e.key === key);
   }
 
+  /** Whether the thread is writing this file now. Until the event loop turns, no other write of it starts. */
+  writing(file: string): boolean {
+    const key = keyOf(file);
+    return this.queue.some((e) => e.posted && e.key === key);
+  }
+
   /** What of a file is still on its way to the disk; undefined: nothing. */
   pending(file: string): PendingWrites | undefined {
     if (!this.queue.length) return undefined;
@@ -136,6 +200,8 @@ export class WriteLane {
     for (const e of this.queue) {
       if (e.key !== key) continue;
       if (e.op === 'write' && typeof e.args[1] === 'string') out = { whole: e.args[1], landing: '', waiting: '' };
+      else if (e.op === 'rewrite') out = { whole: e.args[1] as string, landing: '', waiting: '' };
+      else if (e.op === 'remove') out = { whole: '', gone: true, landing: '', waiting: '' };
       else if (e.op === 'put' && typeof e.args[2] === 'string') out = { whole: e.args[2], landing: '', waiting: '' };
       else if (e.op === 'appendLines') {
         out ??= { landing: '', waiting: '' };
@@ -147,25 +213,30 @@ export class WriteLane {
     return out;
   }
 
-  /** Resolves once everything asked for this file so far landed or failed. More may have been asked meanwhile. */
+  /**
+   * Resolves once everything asked for this file so far landed or failed, or was refused and waits to be tried again (its reader
+   * must not wait for a file that stays refused). More may have been asked meanwhile.
+   */
   async landed(file: string): Promise<void> {
     const key = keyOf(file);
     const last = this.queue.findLast((e) => e.key === key);
-    if (last) await new Promise<unknown>((r) => last.waiters.push({ resolve: r, reject: r }));
+    if (last) await new Promise<void>((r) => last.lookers.push(r));
   }
 
   /** landed, waiting at most `maxMs`: an answer that should mean "saved" where the disk is quick, and still be given where it is not. */
   async landedWithin(file: string, maxMs: number): Promise<void> {
-    if (!this.busy(file)) return;
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([this.landed(file), new Promise((r) => (timer = setTimeout(r, maxMs)))]);
-    clearTimeout(timer);
+    if (this.busy(file)) await this.within(this.landed(file), maxMs);
   }
 
-  /** The same for everything asked so far, of any file (they land in the order asked). */
+  /** The same for everything asked so far, of any file. */
   async allWithin(maxMs: number): Promise<void> {
-    const last = this.queue.at(-1);
-    if (last) await this.landedWithin(last.key, maxMs);
+    if (this.queue.length) await this.within(Promise.all(this.queue.map((e) => new Promise<void>((r) => e.lookers.push(r)))), maxMs);
+  }
+
+  private async within(done: Promise<unknown>, maxMs: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([done, new Promise((r) => (timer = setTimeout(r, maxMs)))]);
+    clearTimeout(timer);
   }
 
   /** Whether anything below this folder is still on its way. */
@@ -180,22 +251,69 @@ export class WriteLane {
   }
 
   /**
-   * Everything asked so far on disk before this returns, holding the thread that asks: a stop, or a synchronous write or load of a
-   * file that has writes waiting. False: `maxMs` passed first.
+   * Everything asked so far on disk before this returns, holding the thread that asks: a stop. False: `maxMs` passed first, or the
+   * disk went on refusing something; the log then names the files.
    */
   settleSync(maxMs = SETTLE_MS): boolean {
-    if (!this.queue.length) return true;
-    clearTimeout(this.timer);
-    this.timer = undefined;
-    const all = this.queue;
-    for (const e of all) if (!e.posted) this.post(e);
-    if (!this.lane.settleSync(maxMs)) {
-      console.error(`file writes: ${all.length} did not reach the disk in ${Math.round(maxMs / 1000)} s: ${[...new Set(all.map((e) => path.basename(e.key)))].slice(0, 10).join(', ')} (w11167)`);
-      return false;
+    for (const e of this.queue) e.notBefore = 0;
+    return this.drive(() => !this.queue.length, maxMs);
+  }
+
+  /**
+   * One file's writes on disk before this returns: a synchronous write or load of a file that has some waiting. It waits for no other
+   * file's: what the thread has not begun is done here.
+   */
+  settleFileSync(file: string, maxMs = SETTLE_MS): boolean {
+    const key = keyOf(file);
+    const until = performance.now() + maxMs;
+    for (let e = this.queue.find((x) => x.key === key); e; e = this.queue.find((x) => x.key === key)) {
+      const at = e;
+      const inThread = SNAPSHOT_STEPS.has(at.op); // its temp file is open there
+      if (at.posted || inThread) {
+        if (!this.drive(() => !this.queue.includes(at) || (!at.posted && !inThread), until - performance.now())) return false;
+        continue;
+      }
+      try {
+        const v = runHere(at);
+        this.finish(at, (w) => w.resolve(v));
+      } catch (x) {
+        this.failed(at, x as Error);
+        if (this.queue.includes(at)) return false; // refused, and tried again later
+      }
     }
-    // Done; their answers come when the event loop turns again, and one that failed is taken up again then.
-    this.queue = [];
     return true;
+  }
+
+  /** Runs the queue without the event loop until `done`. */
+  private drive(done: () => boolean, maxMs: number): boolean {
+    if (done()) return true;
+    const names = () => `${this.queue.length} (${[...new Set(this.queue.map((e) => path.basename(e.key)))].slice(0, 10).join(', ')})`;
+    const from = performance.now();
+    let told = false;
+    const outer = this.holding;
+    this.holding = true;
+    try {
+      for (;;) {
+        this.pump();
+        if (done()) return true;
+        const now = performance.now();
+        const left = from + maxMs - now;
+        const posted = this.queue.some((e) => e.posted);
+        if (left <= 0 || (now - from > REFUSED_MS && this.queue.every((e) => !e.posted && this.queue.find((x) => x.key === e.key)!.tries > 0))) {
+          console.error(`file writes: ${names()} did not reach the disk in ${Math.round((now - from) / 1000)} s (w11167)`);
+          return false;
+        }
+        if (!told && now - from > TELL_MS) {
+          told = true;
+          console.error(`file writes: waiting for ${names()} to reach the disk (w11167)`);
+        }
+        const wait = Math.min(left, told ? left : TELL_MS + 1);
+        if (posted) this.lane.take(wait);
+        else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(wait, 50)); // refused ones, until their next try
+      }
+    } finally {
+      this.holding = outer;
+    }
   }
 
   async stopForTests() {
@@ -204,9 +322,9 @@ export class WriteLane {
 
   private add(key: string, op: Op, args: unknown[], lines?: string): Promise<unknown> {
     if (!this.threaded && !SNAPSHOT_STEPS.has(op)) {
-      if (this.queue.some((e) => e.key === key)) this.settleSync();
+      this.settleFileSync(key);
       try {
-        return Promise.resolve(runHere({ op, args, lines, tries: 0, seq: this.seq++ }));
+        return Promise.resolve(runHere({ op, args, lines, tries: 0 }));
       } catch (e) {
         return Promise.reject(e as Error);
       }
@@ -216,7 +334,7 @@ export class WriteLane {
       process.on('exit', () => this.settleSync());
     }
     return new Promise((resolve, reject) => {
-      this.queue.push({ seq: this.seq++, key, op, args, lines, tries: 0, notBefore: 0, waiters: [{ resolve, reject }] });
+      this.queue.push({ seq: this.seq++, key, op, args, lines, tries: 0, notBefore: 0, lookers: [], waiters: [{ resolve, reject }] });
       this.pump();
     });
   }
@@ -243,54 +361,65 @@ export class WriteLane {
 
   private post(e: Entry) {
     e.posted = true;
-    (this.lane.ask as (op: string, ...a: unknown[]) => Promise<unknown>)(e.op, ...argsOf(e)).then(
+    if (this.holding && this.lostInARow >= LOST_MAX) {
+      try {
+        const v = runHere(e);
+        return this.finish(e, (w) => w.resolve(v));
+      } catch (x) {
+        return this.failed(e, x as Error);
+      }
+    }
+    this.lane.post(
+      e.op,
+      argsOf(e) as never,
       (v) => {
         this.lostInARow = 0;
-        this.finish(e, () => e.waiters.forEach((w) => w.resolve(v)));
+        this.finish(e, (w) => w.resolve(v));
       },
-      (err: Error) => this.failed(e, err),
+      (err) => this.failed(e, err),
     );
   }
 
-  private finish(e: Entry, tell: () => void) {
+  private tell(e: Entry, how: (w: Entry['waiters'][number]) => void) {
+    e.waiters.forEach(how);
+    e.lookers.forEach((l) => l());
+  }
+
+  private finish(e: Entry, how: (w: Entry['waiters'][number]) => void) {
     const i = this.queue.indexOf(e);
     if (i >= 0) this.queue.splice(i, 1);
-    tell();
+    this.tell(e, how);
     this.pump();
   }
 
   private failed(e: Entry, err: Error): void {
     const lost = err instanceof LaneLost;
-    const gone = (err as NodeJS.ErrnoException).code === 'ENOENT';
-    if (!lost && (e.op !== 'appendLines' || gone)) {
-      if (e.op !== 'appendLines') return this.finish(e, () => e.waiters.forEach((w) => w.reject(err)));
-      // The folder is gone (a test's temp folder, or the data drive): nothing to append to.
-      console.warn(`file writes: ${path.basename(e.key)}: its folder is gone; ${e.lines!.length} characters dropped (w11167)`);
-      return this.finish(e, () => e.waiters.forEach((w) => w.resolve(undefined)));
-    }
+    // A folder that is gone (a test's temp folder, or the data drive) leaves nothing to append to.
+    const over = e.dropped || (!lost && (!KEPT.has(e.op) || (err as NodeJS.ErrnoException).code === 'ENOENT'));
+    if (over) return this.finish(e, (w) => w.reject(err));
     // Again: the same step, before everything asked after it.
     e.posted = false;
     e.tries++;
-    if (!this.queue.includes(e)) {
-      const at = this.queue.findIndex((x) => x.seq > e.seq);
-      this.queue.splice(at < 0 ? this.queue.length : at, 0, e);
-    }
     if (lost) {
-      if (e === this.queue[0]) this.lostInARow++;
+      // No event loop turns to start another thread's file from a disk that hangs, or that lacks it: this write is done here.
+      this.lostInARow = err.unstarted && this.holding ? LOST_MAX : this.lostInARow + 1;
       if (this.lostInARow === 1 || this.lostInARow === LOST_MAX) console.error(`file writes: ${err.message}; ${this.lostInARow < LOST_MAX ? 'its writes go to a new one' : `writing ${path.basename(e.key)} on the main thread`} (w11167)`);
       if (this.lostInARow >= LOST_MAX) {
-        this.lostInARow = 0;
+        // A stop finds no thread that starts: the rest is written here too, without the wait for one per file.
+        this.lostInARow = err.unstarted && this.holding ? LOST_MAX : 0;
         e.posted = true;
         try {
           const v = runHere(e);
-          return this.finish(e, () => e.waiters.forEach((w) => w.resolve(v)));
+          return this.finish(e, (w) => w.resolve(v));
         } catch (x) {
           return this.failed(e, x as Error);
         }
       }
     } else {
-      e.notBefore = Date.now() + Math.min(30_000, 250 * 2 ** e.tries);
-      if (e.tries <= 3 || e.tries % 20 === 0) console.warn(`file writes: could not append to ${path.basename(e.key)}, trying again (${e.tries}): ${err.message} (w11167)`);
+      e.notBefore = Date.now() + Math.min(this.holding ? 500 : 30_000, 250 * 2 ** e.tries);
+      // Those who look at what waits behind it too.
+      for (const x of this.queue) if (x.key === e.key) x.lookers.splice(0).forEach((l) => l());
+      if (e.tries <= 3 || e.tries % 20 === 0) console.warn(`file writes: could not write ${path.basename(e.key)}, trying again (${e.tries}): ${err.message} (w11167)`);
     }
     this.pump();
   }
@@ -299,7 +428,7 @@ export class WriteLane {
 /** A file's text with what is still on its way to it. `text`: what was read, undefined when there is no file yet. */
 export function withPending(text: string | undefined, p: PendingWrites | undefined): string | undefined {
   if (!p) return text;
-  if (p.whole !== undefined) return p.whole + p.waiting;
+  if (p.whole !== undefined) return p.gone && !p.waiting ? undefined : p.whole + p.waiting;
   // A last line without its end is one half appended (it follows whole, below) or one a crash tore.
   const base = (text ?? '').slice(0, (text ?? '').lastIndexOf('\n') + 1);
   const { landing } = p;
@@ -339,5 +468,3 @@ export function linesNow(file: string): string | undefined {
 export function readTextNow(file: string): string {
   return fileWrites.pending(file)?.whole ?? fs.readFileSync(file, 'utf8');
 }
-
-export const settleWritesSync = (maxMs?: number) => fileWrites.settleSync(maxMs);

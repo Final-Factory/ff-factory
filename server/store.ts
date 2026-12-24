@@ -550,16 +550,13 @@ export class Store {
 
   /** How many result lines a session's transcript holds (a turn each): 1 right after a session's first turn ended. */
   countResults(sessionId: string, atMost = Infinity): number {
-    if (fileWrites.busy(this.transcriptPath(sessionId))) {
-      // a new session's few lines, still on their way to the disk
-      const text = this.transcriptText(sessionId) ?? '';
-      return Math.min(atMost, text.split(RESULT_MARK).length - 1);
-    }
     // w2026: read in pieces and stop at `atMost` (the spend store only asks "more than one?"): a coordinator's gigabyte transcript
     // read whole and split held the event loop for seconds at a time.
     const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
     let fd: number;
     try {
+      if (p?.whole !== undefined) throw Object.assign(new Error('its newer content is on its way'), { code: 'ENOENT' });
       fd = fs.openSync(f, 'r');
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
@@ -571,8 +568,20 @@ export class Store {
     let n = 0;
     let keep = 0;
     try {
+      // w11167: up to where the file ends now, and the lines on their way that it does not have there yet.
+      let left = fs.fstatSync(fd).size;
+      if (p) {
+        const end = Buffer.alloc(Math.min(left, Buffer.byteLength(p.landing) + 1));
+        const got = fs.readSync(fd, end, 0, end.length, left - end.length);
+        const tail = end.toString('utf8', 0, got);
+        n = Math.max(0, withPending(tail, p)!.split(RESULT_MARK).length - tail.split(RESULT_MARK).length);
+        if (n >= atMost) return atMost;
+      }
+      let at = 0;
       for (;;) {
-        const got = fs.readSync(fd, buf, keep, buf.length - keep, null);
+        const got = fs.readSync(fd, buf, keep, Math.min(left, buf.length - keep), at);
+        at += got;
+        left -= got;
         if (got <= 0) break;
         const end = keep + got;
         for (let i = buf.indexOf(mark); i >= 0 && i + mark.length <= end; i = buf.indexOf(mark, i + mark.length)) if (++n >= atMost) return n;
@@ -748,16 +757,23 @@ export class Store {
   }
 
   /** Rewrite one already-persisted event (used to record a permission decision). */
-  amend(sessionId: string, seq: number, patch: Partial<TranscriptEvent>) {
-    const all = this.readTranscript(sessionId);
+  amend(sessionId: string, seq: number, patch: Partial<TranscriptEvent>, again = false) {
+    const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    const disk = p?.whole === undefined ? this.textOnDisk(f) : undefined;
+    const all = parseLines(withPending(disk, p) ?? '');
+    // w11167: this writes the file whole, so what was read must be all of it. Only lines on their way, and not the session's first:
+    // what is on disk could not be read just now.
+    if (p && p.whole === undefined && disk === undefined && all.length && all[0].seq !== 1) {
+      if (again) console.error(`store: a change in ${sessionId} was not saved: its transcript could not be read`);
+      else void fileWrites.landed(f).then(() => this.amend(sessionId, seq, patch, true));
+      return;
+    }
     const i = all.findIndex((e) => e.seq === seq);
     if (i < 0) return;
     all[i] = redactValue({ ...all[i], ...patch } as TranscriptEvent);
     this.transcriptRewrites++;
-    const f = this.transcriptPath(sessionId);
-    // nothing appended: only the plain file back, were it compressed
-    void fileWrites.appendLines(f, '');
-    fileWrites.write(f, all.map((e) => JSON.stringify(e)).join('\n') + '\n', { generations: 0 }).catch((e: Error) => console.error(`store: a change in ${sessionId} was not saved: ${e.message}`));
+    fileWrites.rewrite(f, all.map((e) => JSON.stringify(e)).join('\n') + '\n').catch((e: Error) => console.error(`store: a change in ${sessionId} was not saved: ${e.message}`));
     emit({ type: 'transcript', sessionId, event: all[i] });
   }
 
@@ -893,6 +909,12 @@ export class Store {
     }
     try {
       return zlib.gunzipSync(fs.readFileSync(`${f}.gz`)).toString('utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+    }
+    try {
+      // w11167: the write thread may just have put the plain file back and removed the .gz, between the two looks above.
+      return fs.readFileSync(f, 'utf8');
     } catch {
       return undefined;
     }
@@ -914,7 +936,10 @@ export class Store {
     const f = this.transcriptPath(sessionId);
     const p = fileWrites.pending(f);
     if (!p) return this.tailOnDisk(f, lines);
-    if (p.whole !== undefined) return { text: withPending(undefined, p)!, whole: true };
+    if (p.whole !== undefined) {
+      const text = withPending(undefined, p);
+      return text === undefined ? undefined : { text, whole: true };
+    }
     const t = this.tailOnDisk(f, lines);
     return { text: withPending(t?.text, p)!, whole: t?.whole ?? true };
   }
@@ -961,7 +986,9 @@ export class Store {
   /** Whether the session has a transcript on disk, plain or compressed. */
   hasTranscript(sessionId: string): boolean {
     const f = this.transcriptPath(sessionId);
-    return fileWrites.busy(f) || fs.existsSync(f) || fs.existsSync(`${f}.gz`);
+    const p = fileWrites.pending(f);
+    if (p) return withPending('', p) !== undefined;
+    return fs.existsSync(f) || fs.existsSync(`${f}.gz`) || fs.existsSync(f); // again: see textOnDisk
   }
 
   /** Where each session's `gh pr create` scan stopped (prCreateResults). */
@@ -979,19 +1006,20 @@ export class Store {
   deleteTranscript(sessionId: string) {
     this.seqs.delete(sessionId);
     this.transcriptRewrites++;
-    // a line still on its way would bring the file back
-    if (fileWrites.busy(this.transcriptPath(sessionId))) fileWrites.settleSync();
-    fs.rmSync(this.transcriptPath(sessionId), { force: true });
-    fs.rmSync(`${this.transcriptPath(sessionId)}.gz.tail`, { force: true });
-    fs.rmSync(`${this.transcriptPath(sessionId)}.gz`, { force: true });
+    this.removeTranscript(sessionId).catch((e: Error) => console.warn(`store: the transcript of ${sessionId} was not removed: ${e.message}`));
     this.deleteUploads(sessionId);
+  }
+
+  /** The transcript's files gone, off the event loop; a line still on its way does not bring them back. */
+  removeTranscript(sessionId: string): Promise<void> {
+    const f = this.transcriptPath(sessionId);
+    return fileWrites.remove(f, `${f}.gz.tail`, `${f}.gz`);
   }
 
   /** The images a session's transcript shows (they go with the transcript). */
   deleteUploads(sessionId: string) {
     const dir = path.join(this.uploadDir, safeId(sessionId));
-    if (fileWrites.busyBelow(dir)) fileWrites.settleSync();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fileWrites.removeTree(dir).catch((e: Error) => console.warn(`store: the images of ${sessionId} were not removed: ${e.message}`));
   }
 
   /** Keep an image with a session (sent by the user, or returned by a tool); returns its id. */
@@ -999,7 +1027,7 @@ export class Store {
     const ext = IMAGE_EXT[mediaType];
     if (!ext) throw new Error(`unsupported image type ${mediaType}`);
     const f = path.join(this.uploadDir, safeId(sessionId), `${safeId(id)}.${ext}`);
-    fileWrites.put(path.dirname(this.uploadDir), f, Buffer.from(data, 'base64')).catch((e: Error) => console.error(`store: image ${id} of ${sessionId} was not saved: ${e.message}`));
+    fileWrites.run(f, 'image', path.dirname(this.uploadDir), f, new Uint8Array(Buffer.from(data, 'base64'))).catch((e: Error) => console.error(`store: image ${id} of ${sessionId} was not saved: ${e.message}`));
     return id;
   }
 
