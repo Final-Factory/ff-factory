@@ -339,7 +339,7 @@ commits nothing fetched before accounts for: first the remote's commits alone (n
 answer, each into a folder of its own in the clone's objects (`tmp_ff-fetch-*`), so a fetch cut off leaves nothing among the clone's packs. After one that
 ran out of time it does not try again for 6 hours, or until the daemon restarts (`machine/lightFolders.ts`). A daemon that cannot see every process (low integrity) looks for
 nothing and says so. Every 6 hours, by the same setting, the clones in light folders are looked through for what cut-off fetches left: `tmp_pack_*`,
-a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`); `log` says `would be deleted`.
+a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`; in the main clone of a linked worktree only git's own prune clears them); `log` says `would be deleted`.
 
 - **Auth.** A 256-bit token per machine; the portal keeps only its SHA-256 (state.json) and compares
   in constant time. `/machine` is on the public Funnel URL, so a bad token is logged and throttled.

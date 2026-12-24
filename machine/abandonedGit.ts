@@ -110,8 +110,9 @@ const shown = (cmd: string): string => cmd.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\
 export class AbandonedGitFinder {
   private readonly d: AbandonedGitDeps;
   private readonly first = new Map<string, number>();
-  private readonly said = new Set<string>();
-  /** Those that ended. One that did not is tried again at the next look, and logged once. */
+  /** What was last logged of each. */
+  private readonly said = new Map<string, string>();
+  /** Those that ended. One that did not is tried again at the next look, and logged again only when the answer changes. */
   private readonly ended = new Set<string>();
   private busy = false;
   /** Asked until it is told, then kept: a process's integrity does not change while it runs. */
@@ -154,7 +155,7 @@ export class AbandonedGitFinder {
       const key = (g: AbandonedGit): string => this.keyOf(g);
       const here = new Set(all.map(key));
       for (const k of this.first.keys()) if (!here.has(k)) this.first.delete(k);
-      for (const known of [this.said, this.ended]) for (const k of known) if (!here.has(k)) known.delete(k);
+      for (const known of [this.said, this.ended]) for (const k of known.keys()) if (!here.has(k)) known.delete(k);
       for (const g of all) if (!this.first.has(key(g))) this.first.set(key(g), now);
       const due = all.filter((g) => now - this.first.get(key(g))! >= GRACE_MS && !(mode === 'end' ? this.ended : this.said).has(key(g)));
       if (due.length) await this.act(due, mode, now);
@@ -207,13 +208,12 @@ export class AbandonedGitFinder {
     for (const g of due) {
       const k = this.keyOf(g);
       const size = mb.get(g.pid) ?? 'memory not read';
-      const over = /^(ended|gone already)/.test(did?.get(g.pid) ?? '');
-      if (over) this.ended.add(k);
-      const first = !this.said.has(k);
-      if (first) this.found++;
-      this.said.add(k);
-      if (!first && !over) continue;
       const what = did ? (did.get(g.pid) ?? 'kept: not proved abandoned at the last look') : 'would be ended';
+      if (/^(ended|gone already)$/.test(what)) this.ended.add(k);
+      const was = this.said.get(k);
+      if (was === undefined) this.found++;
+      this.said.set(k, what);
+      if (was === what) continue;
       this.d.log(`abandoned git: ${what}: ${g.sub} pid ${g.pid}, started ${new Date(g.startedAt).toISOString()} (${Math.round((now - g.startedAt) / 60_000)} min ago), ${size}: ${shown(g.cmd)} (w11147)`);
     }
   }

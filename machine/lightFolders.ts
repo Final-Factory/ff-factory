@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { gitFolderOf, objectsOf, plainRefName } from '../server/isolatedFetch.ts';
 import type { Borrowers } from '../server/borrowers.ts';
