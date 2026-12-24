@@ -304,3 +304,63 @@ test('w10825: a record replaced while a save yields is never cached as it was', 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('w10825: a ledger sync, a system call and a transcript mark serialize only the records they touch', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w10825-spend-only-'));
+  try {
+    const work = Array.from({ length: 200 }, (_, i) => mkWork(`w${i + 1}`, 'done'));
+    const spend = new SpendStore(dir, { session: () => undefined, work: () => work.values(), now: () => Date.parse('2026-12-23T12:00:00.000Z'), priorResults: () => 0 });
+    const tok = () => ({ in: 100, out: 50, cr: 200, cw: 10, usd: 0.12345 });
+    const at = '2026-12-23T00:00:00.000Z';
+    for (const w of work) {
+      const sid = `s-${w.id}`;
+      spend.requests.set(w.id, { id: w.id, title: w.title, kind: 'other', firstAt: at, lastAt: at, turns: 1, calls: 1, compactions: 0, total: tok(), estimated: tok(), models: { m: tok() }, cats: {}, days: { '2026-12-23': tok() }, sessions: { [sid]: { role: 'worker', total: tok(), models: { m: tok() }, turns: 1, how: {} } } } as never);
+      spend.sessions.set(sid, { id: sid, role: 'worker', title: sid, firstAt: at, lastAt: at, calls: 1, ctxMax: 1, compactions: 0, total: tok(), estimated: tok(), models: { m: tok() }, cats: {}, requests: { [w.id]: 0.12345 }, turns: 1 } as never);
+    }
+    const inner = spend as unknown as { persistedSlicedPieces(): Promise<(string | Buffer)[]>; persisted(): unknown; reqBufCache: Map<string, Buffer>; sessBufCache: Map<string, Buffer> };
+    const save = async () => assert.equal(piecesToString(await inner.persistedSlicedPieces()), JSON.stringify(inner.persisted()));
+    /** The records whose cached text `act` dropped; the next save must still be right to the byte. */
+    const dropped = async (act: () => void) => {
+      const reqs = [...inner.reqBufCache.keys()];
+      const sess = [...inner.sessBufCache.keys()];
+      act();
+      const out = [...reqs.filter((k) => !inner.reqBufCache.has(k)), ...sess.filter((k) => !inner.sessBufCache.has(k))];
+      await save();
+      return out;
+    };
+    spend.syncWork();
+    await save();
+    assert.deepEqual(await dropped(() => spend.syncWork()), [], 'nothing moved');
+    const cases: [string, Partial<WorkItem>][] = [
+      ['title', { title: 'Renamed' }],
+      ['status', { status: 'active' }],
+      ['requesters', { requesters: [{ userId: 'x', displayName: 'X' }] as never }],
+      ['project', { repo: 'Final-Factory/ffu' } as never],
+    ];
+    for (const [what, change] of cases) {
+      Object.assign(work[4], change);
+      assert.deepEqual(await dropped(() => spend.syncWork()), ['w5'], what);
+    }
+    // A kind the record holds wrong is put right on disk too.
+    spend.requests.get('w9')!.kind = 'nonsense' as never;
+    inner.reqBufCache.delete('w9');
+    await save();
+    assert.deepEqual(await dropped(() => spend.syncWork()), ['w9'], 'kind');
+    // Gone from the ledger: closed.
+    spend.requests.get('w7')!.closedAt = undefined;
+    inner.reqBufCache.delete('w7');
+    await save();
+    work.splice(6, 1);
+    assert.deepEqual(await dropped(() => spend.syncWork()), ['w7'], 'dropped from the ledger');
+    assert.deepEqual(await dropped(() => spend.setTranscript('s-w3', { state: 'pruned', prunedAt: at })), ['s-w3']);
+    const call = () => spend.recordSystem('_standing:x', at, { m: tok() }, undefined, 'Ben', 'judge');
+    await dropped(call);
+    assert.deepEqual(await dropped(call), ['_standing:x', 'sys:_standing:x']);
+    const extra = () => spend.recordExtra('s-w3', at, { m: tok() }, 'ff-eval');
+    await dropped(extra);
+    const x = await dropped(extra);
+    assert.ok(x.includes('s-w3') && x.length <= 3, x.join());
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
