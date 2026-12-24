@@ -1101,7 +1101,8 @@ changed", with 296 to 526 of 1926 to 2255 units stale).
      `--ffu-slot-lease start`, install.ps1 `-FfuSlotLease start`. The heal leaves it (it raises only unset and `off`); the
      dashboard shows it off the standard ("on") until it becomes the standard.
    - The portal marks an ffu request's worker (`isCargoRepo` on the request's repo) with `ffuWorker` in its launch spec
-     (`server/agents.ts` machineSandboxSpec). The daemon's `send`, for an agent not yet running, after its admission and
+     (`server/agents.ts` machineSandboxSpec), until the worker's first turn has ended (w10337): one resumed later, for its CI,
+     a merge, a report or a new token, gets no slot by itself and takes one when it builds. The daemon's `send`, for an agent not yet running, after its admission and
      before its first message, runs `ffuLeaseAtStart` (`machine/daemon.ts`; the gate is `wantsLeaseAtStart`): a take through the
      same `ffu/slot` handler a worker's own take asks, so it is seeded and logged alike. It asks for the branch this worker
      last had a slot on (`lastBranchOf`: the newest free slot whose `lastHolder` it is), so a worker started again gets its
