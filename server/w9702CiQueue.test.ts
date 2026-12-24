@@ -15,10 +15,10 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_FRONT_DEFAULT, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, RECHECK_ALONE_MS, ciEarlyConflictFrontLimit, ciQueueConflictsMode, ciQueueScaleMode, heldBackText, heldSinceOf, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
+import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_FRONT_DEFAULT, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, RECHECK_ALONE_MS, admitRetryMs, ciEarlyConflictFrontLimit, ciQueueConflictsMode, ciQueueScaleMode, heldBackText, heldSinceOf, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
 import { repoCi, type ActionsRun, type ActionsRunner } from './repoCi.ts';
 import { gatesOf } from '../shared/blockers.ts';
-import type { Runner } from './githubTokens.ts';
+import { isTemporaryGithubError, type Runner } from './githubTokens.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo, UserInfo, WorkItem, WorkPriority } from '../shared/types.ts';
 
@@ -132,13 +132,30 @@ class FakeGitHub {
   cancelled: number[] = [];
   reran: number[] = [];
   updated: number[] = [];
+  /** w10856: GitHub's own merges of the trunk: the merge commit, and the head it was made on. */
+  merges = new Map<string, string>();
   down = false;
+  /** w10856: starts (a re-run, an update-branch) GitHub answers with `error`, `times` over; `happens`: it does them all the same. */
+  startFails = new Map<number, { error: string; times: number; happens?: boolean }>();
+  /** w10856: the PRs whose start was asked for, failed ones too. */
+  tried: number[] = [];
+  /** w10856: reads of these answer HTTP 502. */
+  readFails?: RegExp;
+  private start(pr: number, go: () => { code: number; stdout: string; stderr: string }) {
+    this.tried.push(pr);
+    const f = this.startFails.get(pr);
+    if (!f || f.times <= 0) return go();
+    f.times--;
+    if (f.happens) go();
+    return { code: 1, stdout: '', stderr: f.error };
+  }
   gh: Runner = async (_cmd, args) => {
     const ok = (o: unknown) => ({ code: 0, stdout: JSON.stringify(o), stderr: '' });
     if (this.down) return { code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
     const a = args.filter((x) => !['api', '-X', 'GET', 'POST', 'PUT', '--jq'].includes(x));
     const url = a[0];
     let m: RegExpExecArray | null;
+    if (this.readFails?.test(url)) return { code: 1, stdout: '', stderr: 'gh: HTTP 502' };
     if ((m = /actions\/runs\/(\d+)\/cancel$/.exec(url))) {
       const r = this.runs.find((x) => x.id === Number(m![1]));
       if (!r || r.status === 'completed') return { code: 1, stdout: '', stderr: 'HTTP 409' };
@@ -150,18 +167,24 @@ class FakeGitHub {
     }
     if ((m = /actions\/runs\/(\d+)\/rerun$/.exec(url))) {
       const r = this.runs.find((x) => x.id === Number(m![1]))!;
-      Object.assign(r, { status: 'queued', conclusion: null });
-      this.reran.push(r.id);
-      return ok({});
+      return this.start(90 + r.id, () => {
+        Object.assign(r, { status: 'queued', conclusion: null });
+        this.reran.push(r.id);
+        return ok({});
+      });
     }
     if ((m = /pulls\/(\d+)\/update-branch$/.exec(url))) {
       const n = Number(m[1]);
       if (this.conflict.has(n)) return { code: 1, stdout: '', stderr: 'gh: merge conflict between base and head (HTTP 422)' };
+      return this.start(n, () => {
       this.updated.push(n);
       const head = `merged${n}000000`;
+      const from = args.find((x) => x.startsWith('expected_head_sha='))!.split('=')[1];
+      this.merges.set(head, from);
       this.heads.set(n, head);
       this.runs.push({ id: 900 + n, event: 'pull_request', path: '.github/workflows/ci.yml', status: 'queued', head_sha: head, created_at: at(0), pull_requests: [] });
       return ok({ message: 'Updating pull request branch.' });
+      });
     }
     if ((m = /pulls\/(\d+)\/files/.exec(url))) {
       const files = this.prFiles.get(Number(m[1])) ?? [];
@@ -174,6 +197,10 @@ class FakeGitHub {
       this.mergeableReads.push(n);
       const mg = this.mergeable.has(n) ? this.mergeable.get(n)! : true;
       return ok({ state: 'open', mergeable: mg, mergeable_state: mg === false ? 'dirty' : 'clean', head: { sha } });
+    }
+    if ((m = /commits\/(merged\w+|f00f00f)$/.exec(url))) {
+      const from = this.merges.get(m[1]);
+      return ok(from ? { committer: { login: 'web-flow' }, commit: { message: "Merge branch 'main' into w3-branch" }, parents: [{ sha: from }, { sha: 'trunk00' }] } : { committer: { login: 'someone' }, commit: { message: 'More work' }, parents: [{ sha: 'ccc3333' }] });
     }
     if (/commits\/(main|master)$/.test(url)) {
       if (!this.trunkSha) return { code: 1, stdout: '', stderr: 'HTTP 404' };
@@ -1031,4 +1058,156 @@ test('w10758 watch (c2): ciEarlyConflictFront limits early conflict checks to th
   await s.run(2, 2);
   assert.ok(s.gh.mergeableReads.includes(105) && s.gh.mergeableReads.includes(106), 'uncapped when turned off');
   assert.ok(s.wakes.some((x) => x.sid === 's-w5') && s.wakes.some((x) => x.sid === 's-w6'));
+});
+
+// ——— w10856: GitHub fails while a held-back run is being started ———
+
+/** #103 held back and behind the trunk, with both runners' runs started and runners free for the next look. */
+async function readyToAdmit(t: Parameters<typeof setup>[0], behind = 3) {
+  const s = await heldThird(t);
+  assert.deepEqual(s.gh.cancelled, [13]);
+  if (behind) s.gh.behind.set('ccc3333', behind);
+  free(s);
+  return s;
+}
+const entry = (s: Awaited<ReturnType<typeof setup>>, pr = 103) => queueState(s)?.entries.find((e) => e.ref === `${FFU}#${pr}`);
+const E502 = 'gh: Server Error (HTTP 502)';
+
+test('w10856: which GitHub errors pass, and how long the queue waits after each failed try', () => {
+  for (const x of [E502, 'HTTP 500', 'gh: HTTP 503: Service Unavailable', 'gh: You have exceeded a secondary rate limit (HTTP 403)', 'API rate limit exceeded for user ID 1', 'error connecting to api.github.com', 'net/http: TLS handshake timeout', 'read: connection reset by peer', 'context deadline exceeded', 'Unexpected end of JSON input', 'unexpected EOF', 'HTTP 429', 'Command failed: gh api -X PUT x'])
+    assert.equal(isTemporaryGithubError(x), true, x);
+  for (const x of ['', undefined, 'gh: Not Found (HTTP 404)', 'gh: Resource not accessible by personal access token (HTTP 403)', 'gh: Bad credentials (HTTP 401)', 'gh: merge conflict between base and head (HTTP 422)', 're-run 502: gh: Not Found (HTTP 404)'])
+    assert.equal(isTemporaryGithubError(x), false, String(x));
+  assert.deepEqual([1, 2, 3, 4, 5, 50].map((n) => admitRetryMs(n) / MIN), [1, 2, 4, 8, 15, 15]);
+});
+
+for (const how of ['merged', 'rerun'] as const)
+  test(`w10856: a temporary error, then success (${how}): held at its place, its worker asleep, started once`, async (t) => {
+    const s = await readyToAdmit(t, how === 'merged' ? 3 : 0);
+    const since = entry(s)!.since;
+    s.gh.startFails.set(103, { error: E502, times: 2 });
+    await s.run(2, 2);
+    assert.equal(s.wakes.length, 0, 'its worker sleeps on');
+    assert.equal(s.s('w3').status, 'blocked');
+    assert.equal(s.s('w3').blocked?.mergeOnGreen?.report, 'DONE: w3', 'its merge on green stays');
+    assert.equal(entry(s)?.since, since, 'at its place');
+    assert.equal(entry(s)?.admittedAt, undefined);
+    assert.match(s.lines.join('\n'), /HTTP 502\); a temporary GitHub error \(try 1\), still held back/);
+    // Tried at 2 min, again at 3, then 2 min later.
+    await s.run(3, 4);
+    assert.deepEqual(s.gh.tried, [103, 103], 'the wait doubles');
+    await s.run(5, 6);
+    assert.deepEqual(s.gh.tried, [103, 103, 103]);
+    assert.deepEqual(how === 'merged' ? s.gh.updated : s.gh.reran, how === 'merged' ? [103] : [13]);
+    assert.equal(s.wakes.length, 0);
+    assert.equal(s.head('w3'), how === 'merged' ? 'merged103000000' : 'ccc3333');
+    assert.equal(entry(s)?.tries, undefined);
+  });
+
+test('w10856: an error before GitHub is asked to start it (the compare, the run\'s read) holds it the same way', async (t) => {
+  const s = await readyToAdmit(t);
+  s.gh.readFails = /compare\/|actions\/runs\/13$/;
+  await s.run(2, 6);
+  assert.equal(s.wakes.length, 0);
+  assert.deepEqual(s.gh.tried, []);
+  assert.equal(entry(s)?.asked, undefined);
+  s.gh.readFails = undefined;
+  await s.run(7, 14);
+  assert.deepEqual(s.gh.updated, [103]);
+  assert.equal(s.wakes.length, 0);
+});
+
+test('w10856: GitHub keeps failing one PR for hours: it stays held at its place, the others are admitted, across a restart too', async (t) => {
+  const s = await heldThird(t, (s) => {
+    s.waiter('w4', 104, 'ddd4444', 'normal', -10);
+    s.waiter('w5', 105, 'eee5555', 'normal', -5);
+    s.gh.gate(14, 'ddd4444');
+    s.gh.gate(15, 'eee5555');
+  });
+  assert.deepEqual([...s.gh.cancelled].sort(), [13, 14, 15]);
+  s.gh.behind.set('ccc3333', 3);
+  s.gh.startFails.set(103, { error: E502, times: Infinity });
+  // Room for one run at a time: #103 is first, fails, and the place goes to the next.
+  for (const id of [11, 12]) s.gh.runs.find((r) => r.id === id)!.status = 'in_progress';
+  await s.run(2, 2);
+  assert.deepEqual([s.gh.tried, s.gh.reran], [[103], []]);
+  await s.run(3, 4);
+  assert.deepEqual(s.gh.reran, [14]);
+  s.gh.runs.find((r) => r.id === 14)!.status = 'in_progress';
+  await s.run(5, 20);
+  s.gh.runs.find((r) => r.id === 15)!.status = 'in_progress';
+  s.restart(true);
+  await s.run(21, 200);
+  assert.deepEqual([...s.gh.reran].sort(), [14, 15], 'the other held PRs run');
+  assert.equal(s.wakes.filter((w) => w.sid === 's-w3').length, 0);
+  assert.equal(entry(s)?.head, 'ccc3333');
+  assert.ok(entry(s)!.tries! > 5);
+  assert.ok(s.gh.tried.filter((n) => n === 103).length < 25, 'at most every 15 min');
+  s.gh.startFails.clear();
+  await s.run(201, 216);
+  assert.deepEqual(s.gh.updated, [103]);
+});
+
+test('w10856 plan: one in backoff keeps its place in the order and takes no room, a frantic one included', () => {
+  const cs = [cand('a', 'frantic', 0, { queued: false, backoff: true }), cand('b', 'normal', 1, { queued: false }), cand('c', 'normal', 2, { queued: false })];
+  const p = queuePlan({ cands: cs, idle: 0, otherQueued: 0, pending: 0, jobs: 1, floor: 0 });
+  assert.deepEqual(p.order.map((c) => c.ref), ['a', 'b', 'c']);
+  assert.deepEqual(p.admit.map((c) => c.ref), ['b']);
+});
+
+test('w10856: a lasting refusal (no permission, the pull request gone) ends the hold and tells the worker why', async (t) => {
+  for (const error of ['gh: Resource not accessible by personal access token (HTTP 403)', 'gh: Not Found (HTTP 404)']) {
+    const s = await readyToAdmit(t);
+    s.gh.startFails.set(103, { error, times: Infinity });
+    await s.run(2, 5);
+    assert.deepEqual(s.gh.tried, [103], 'asked once');
+    assert.deepEqual(s.wakes.map((w) => w.sid), ['s-w3']);
+    assert.ok(s.wakes[0].note.includes(error), s.wakes[0].note);
+    assert.equal(entry(s), undefined);
+  }
+});
+
+for (const how of ['merged', 'rerun'] as const)
+  test(`w10856: GitHub answers 502 but did start it (${how}): no second start, and its run is let through`, async (t) => {
+    const s = await readyToAdmit(t, how === 'merged' ? 3 : 0);
+    s.gh.startFails.set(103, { error: E502, times: 1, happens: true });
+    await s.run(2, 2);
+    assert.equal(s.wakes.length, 0);
+    // No runner is free now: a run the queue did not know for its own would be held back again.
+    s.gh.pool(0, 4);
+    await s.run(3, 12);
+    assert.deepEqual(s.gh.tried, [103], 'started once');
+    assert.deepEqual(s.gh.cancelled, [13], 'and not cancelled again');
+    assert.equal(s.wakes.length, 0);
+    const head = how === 'merged' ? 'merged103000000' : 'ccc3333';
+    assert.equal(s.head('w3'), head, 'the wait follows it');
+    assert.equal(s.s('w3').blocked?.mergeOnGreen?.head, head);
+    assert.equal(queueState(s)?.counts?.admitted, 1);
+    assert.match(s.lines.join('\n'), /GitHub had started it although it answered/);
+  });
+
+test('w10856: whether it started cannot be read: nothing is asked again until it can', async (t) => {
+  const s = await readyToAdmit(t);
+  s.gh.startFails.set(103, { error: E502, times: 1, happens: true });
+  await s.run(2, 2);
+  s.gh.readFails = /pulls\/103$/;
+  await s.run(3, 20);
+  assert.deepEqual(s.gh.tried, [103]);
+  assert.equal(s.wakes.length, 0);
+  s.gh.readFails = undefined;
+  await s.run(21, 21);
+  assert.equal(s.head('w3'), 'merged103000000');
+  assert.deepEqual(s.gh.tried, [103]);
+});
+
+test('w10856: someone else\'s push after a failed start is never taken for the queue\'s merge: the worker is told', async (t) => {
+  const s = await readyToAdmit(t);
+  s.gh.startFails.set(103, { error: E502, times: 1 });
+  await s.run(2, 2);
+  s.gh.heads.set(103, 'f00f00f');
+  await s.run(3, 3);
+  assert.equal(s.head('w3') === 'f00f00f', false);
+  assert.deepEqual(s.wakes.map((w) => w.sid), ['s-w3']);
+  assert.match(s.wakes[0].note, /its branch was pushed/);
+  assert.deepEqual(s.gh.tried, [103]);
 });

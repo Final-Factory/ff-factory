@@ -61,6 +61,11 @@ export const ADMIT_DROP_MS = 20 * 60_000;
  * pull request's worker over a shorter outage costs more than the outage.
  */
 export const QUEUE_STALE_MS = 60 * 60_000;
+/** w10856: the wait after a temporary GitHub error at admission; it doubles with each failed try, up to ADMIT_RETRY_MAX_MS. */
+export const ADMIT_RETRY_MS = 60_000;
+export const ADMIT_RETRY_MAX_MS = 15 * 60_000;
+/** How long to wait after the `tries`-th failed try (1 for the first). */
+export const admitRetryMs = (tries: number) => Math.min(ADMIT_RETRY_MAX_MS, ADMIT_RETRY_MS * 2 ** Math.min(10, Math.max(0, tries - 1)));
 /** How often a repo's queue looks (the blocker watch looks every minute). */
 export const QUEUE_LOOK_MS = 60_000;
 /** w10750: minimum time between early conflict wakes for the same held-back PR (settled by 3-day replay). */
@@ -126,6 +131,8 @@ export interface QueueCand {
   recheck?: boolean;
   /** A repo-wide hold holds it: neither admitted nor cancelled by the queue. */
   held?: boolean;
+  /** w10856: GitHub failed to start it a moment ago (CiQueueEntry.retryAt): it keeps its place, and the places go to the others. */
+  backoff?: boolean;
   /** w10750: repo-relative files changed by this PR (used for file-overlap concurrency avoidance). */
   files?: readonly string[];
   /** w10750: times this PR was passed over at admission due to file overlap (capped at CONFLICT_PASSOVER_MAX). */
@@ -259,7 +266,9 @@ function pickConflictAwareAdmits(
  * FRANTIC_ALONE_MS the oldest of the others has one place. Admitted and recheck runs are never cancelled, and use up that room.
  */
 export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQueued: number; pending: number; jobs: number; admittedSoFar?: number; paused?: boolean; floor?: number; franticFor?: number; recheckExclusive?: boolean; recheckFor?: number; conflictAware?: boolean; inFlightFiles?: ReadonlySet<string> }): QueuePlan {
-  const order = queueOrder(o.cands, o.admittedSoFar ?? 0);
+  const full = queueOrder(o.cands, o.admittedSoFar ?? 0);
+  if (full.some((c) => c.backoff)) return { ...queuePlan({ ...o, cands: o.cands.filter((c) => !c.backoff) }), order: full };
+  const order = full;
   const room = Math.max(0, Math.floor((o.idle + QUEUE_BUFFER - o.otherQueued - o.pending) / Math.max(1, o.jobs)));
   if (o.paused) return { room, order, cancel: [], admit: [] };
   const protectedCount = order.filter((c) => c.trunkFix || c.admitted || c.recheck).length;
@@ -369,7 +378,8 @@ export function heldBackText(ref: string, p: { place: number; of: number; entry:
   if (e.conflict) return `${ref}: held back in FF Factory's CI queue; merging the trunk in conflicted (${e.conflict}): resolve, ff-pr push, and block on CI again`;
   if (e.admittedAt) return `${ref}: admitted from FF Factory's CI queue at ${e.admittedAt.slice(11, 16)}Z (${e.how === 'merged' ? 'the trunk merged in, a fresh run starting' : 'its run re-run'})`;
   const by = e.why === 'queue' ? 'no free runner' : `held by ${e.why}`;
-  return `${ref}: ${HELD_BACK}${p.place} of ${p.of} (${by}, since ${e.since.slice(11, 16)}Z); it starts on today's trunk when admitted: do not re-run it`;
+  const again = e.retryAt ? `; GitHub failed to start it (${e.tries ?? 1} so far), tried again from ${e.retryAt.slice(11, 16)}Z` : '';
+  return `${ref}: ${HELD_BACK}${p.place} of ${p.of} (${by}, since ${e.since.slice(11, 16)}Z)${again}; it starts on today's trunk when admitted: do not re-run it`;
 }
 
 /** One line per repo for ci_hold's listing and the log. */

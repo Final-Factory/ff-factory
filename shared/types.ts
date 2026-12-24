@@ -3645,6 +3645,14 @@ export interface CiQueueEntry {
   lastEarlyWakeAt?: string;
   /** w10750: how many times this PR was passed over at admission due to file overlap with an in-flight PR (capped by CONFLICT_PASSOVER_MAX). */
   passovers?: number;
+  /** w10856: tries to start it that GitHub failed with a temporary error (a 5xx, a timeout, a rate limit) since it last ran. */
+  tries?: number;
+  /** w10856: when it is tried again after such an error (ISO); others go first until then, and it keeps its place. */
+  retryAt?: string;
+  /** w10856: what GitHub said to the last failed try. */
+  lastError?: string;
+  /** w10856: a failed try asked GitHub for this, so it may have happened although the answer was an error: looked for before any other try. */
+  asked?: 'rerun' | 'merged';
 }
 
 /**
