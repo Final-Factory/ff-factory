@@ -239,7 +239,7 @@ async function othersTemp(dir: string): Promise<boolean> {
 }
 
 const WALK_MS = 10 * 60_000;
-const FRESH_MS = 20_000;
+const FRESH_MS = 60_000;
 /** One look serves the items a pass removes in this time; clones made since are looked for at each (`fresh`). */
 const LOOK_MS = 2 * 60_000;
 /** Where workers make their clones: <root>/tmp/<session>/<clone>, <root>/sandboxes/agent-work/<agent>/<clone>, and Claude Code's scratchpad in a session's folder. */
@@ -307,7 +307,7 @@ export class Borrowers {
   }
 
   /** The worktrees elsewhere of the repositories at `dirs`: each names its own, so one outside the install folder counts too. */
-  private async worktrees(dirs: string[], inP: (x: string) => boolean): Promise<string[]> {
+  private async worktrees(dirs: string[], inP: (x: string) => boolean, here: (x: string) => string): Promise<string[]> {
     const out: string[] = [];
     for (const d of dirs)
       for (const admin of [path.join(d, '.git', 'worktrees'), path.join(d, 'worktrees')]) {
@@ -322,7 +322,7 @@ export class Borrowers {
           const back = /^gitdir:\s*(.+?)\s*$/m.exec(await read(file))?.[1];
           // Its record outlives a worktree that went, and its folder may hold something else by now.
           if (!back || inP(file) || needsNothing(file) || inP((await real(file)) ?? file)) continue;
-          const r = await real(path.resolve(path.dirname(file), back));
+          const r = await real(here(path.resolve(path.dirname(file), back)));
           if (r !== undefined && key(r) === key((await real(path.join(admin, n))) ?? '')) out.push(path.dirname(file));
         }
       }
@@ -344,7 +344,7 @@ export class Borrowers {
       const { roots, borrowers, cut } = await this.found();
       const at = [p, (await real(p)) ?? p];
       const inP = (x: string) => at.some((d) => inside(x, d));
-      const by = await timed(this.worktrees(own?.dirs ?? [], inP), REPO_MS);
+      const by = await timed(this.worktrees(own?.dirs ?? [], inP, (x) => (was && inside(x, was) ? path.join(p, path.relative(was, x)) : x)), REPO_MS);
       const ask = (repos: string[]) =>
         eachOf(repos, async (b) => {
           if (inP(b) || needsNothing(b) || by.some((x) => key(x) === key(b)) || inP((await real(b)) ?? b)) return;

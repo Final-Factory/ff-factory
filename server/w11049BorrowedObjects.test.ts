@@ -11,7 +11,8 @@ import { INSTALL_LEFTOVER_DEFAULTS, planInstallLeftovers } from './installLeftov
 import { runOwnLeftovers } from './ownLeftovers.ts';
 import { sweepGitBashStray } from './gitBashPath.ts';
 import { dependents } from '../machine/closedCloneRescue.ts';
-import { dropRetiredSlots } from '../machine/ffuSlots.ts';
+import { dropRetiredSlots, readSlotState, releaseSlot, slotCheckout, slotDir, sweepSlots, takeSlot } from '../machine/ffuSlots.ts';
+import { deps as slotDeps, world } from './ffuSlotsTestKit.ts';
 import { LightFolders } from '../machine/lightFolders.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 
@@ -363,9 +364,75 @@ test('w11049: the stray temp folders and a retired slot ask too; a slot that len
   assert.ok(readable(b));
   assert.ok(!fs.existsSync(path.join(was, 'target')));
   fs.rmSync(b, { recursive: true, force: true, maxRetries: 5 });
-  const last = await dropRetiredSlots(w.install, undefined, w.borrowers);
-  assert.deepEqual([last.gone.length, last.failed], [1, []], 'it is retired again once the clone is gone');
-  assert.ok(!fs.existsSync(was));
+  await dropRetiredSlots(w.install, undefined, w.borrowers);
+  assert.ok(fs.existsSync(was), 'only the locked sweep retires it again');
+
+  // What is borrowed may be in the build output, and a worktree outside the install folder names the slot's old place.
+  const store = path.join(was, 'target', 'lender');
+  fs.mkdirSync(path.dirname(store));
+  fs.renameSync(path.join(was, 'lender'), store);
+  const c = borrow(store, path.join(w.other, 'c'));
+  fs.renameSync(was, path.join(slots, 'retired', 'slot3-124'));
+  w.guard.borrowers = new Borrowers({ roots: () => [w.install] });
+  await dropRetiredSlots(w.install, undefined, w.guard.borrowers);
+  assert.ok(readable(c));
+  fs.rmSync(c, { recursive: true, force: true, maxRetries: 5 });
+  const wt = path.join(w.root, 'outside-wt');
+  git(store, 'worktree', 'add', '-q', '-b', 'side', wt);
+  fs.renameSync(was, path.join(slots, 'retired', 'slot3-125'));
+  w.guard.borrowers = new Borrowers({ roots: () => [w.install] });
+  const r3 = await dropRetiredSlots(w.install, undefined, w.guard.borrowers);
+  assert.deepEqual(r3.gone, []);
+  assert.ok(git(wt, 'log', '-1', '--format=%H'), 'its repository is back where it looks for it');
+});
+
+test('w11049: a slot put back for a clone is retired again by the locked sweep alone, a day later, its work saved and never while held', async (t) => {
+  const { root, remote } = world(t);
+  const as = (s: string, max: number, days = 0) => Object.assign(slotDeps(root, s, { live: ['a', 'b', 'c'], max }), { procs: () => [] }, days ? { now: () => Date.now() + days * 86_400_000 } : {});
+  for (const s of ['a', 'b', 'c']) takeSlot(as(s, 3), { remote });
+  releaseSlot(as('c', 3), {});
+  const listed = () => readSlotState(root).slots.map((s) => s.id);
+  const was = slotDir(root, 'slot3');
+  let lent = true;
+  const borrowers = { of: async (p: string) => (lent && !p.endsWith('target') ? { by: ['x'], why: 'lent' } : undefined) };
+  sweepSlots(as('', 2));
+  await dropRetiredSlots(root, undefined, borrowers);
+  assert.ok(fs.existsSync(was) && !listed().includes('slot3'));
+
+  sweepSlots(as('', 2));
+  assert.ok(fs.existsSync(was), 'not at every report');
+  const state = path.join(root, 'ffu-sandboxes', 'slots.json');
+  const text = fs.readFileSync(state, 'utf8');
+  fs.writeFileSync(state, text.slice(0, 20));
+  try {
+    sweepSlots(as('', 2, 2));
+  } catch {} // it may refuse
+  assert.ok(fs.existsSync(was), 'nor while the list cannot be read');
+  fs.writeFileSync(state, text);
+  sweepSlots(Object.assign(as('', 2, 2), { procs: () => undefined }));
+  assert.ok(fs.existsSync(was), 'nor while the processes cannot be read');
+
+  // Commits made there since are saved first.
+  const wt = slotCheckout(root, 'slot3');
+  git(wt, 'checkout', '-q', '-b', 'wip');
+  fs.writeFileSync(path.join(wt, 'late'), 'late');
+  git(wt, 'add', '-A');
+  git(wt, 'commit', '-qm', 'late');
+  const sha = git(wt, 'rev-parse', 'HEAD').trim();
+  lent = false;
+  const d = as('', 2, 2);
+  sweepSlots(d);
+  assert.ok(!fs.existsSync(was), d.said.join(''));
+  assert.ok(readSlotState(root).rescues?.some((r) => r.sha === sha), 'its commit is on a rescue branch');
+
+  // Taken again: the mark goes with the take, so a lost list cannot make it look like one that only lends.
+  takeSlot(as('c', 3), { remote });
+  releaseSlot(as('c', 3), {});
+  lent = true;
+  sweepSlots(as('', 2));
+  await dropRetiredSlots(root, undefined, borrowers);
+  assert.equal(takeSlot(as('c', 3), { remote }), 'slot3');
+  assert.deepEqual(fs.readdirSync(was).filter((n) => n.startsWith('ff-retired')), []);
 });
 
 test('w11049: the rescue of a closed worker\'s clone counts borrowers and remotes, and passes over what is on its way out', async (t) => {
