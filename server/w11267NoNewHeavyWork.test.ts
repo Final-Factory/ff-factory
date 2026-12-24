@@ -205,7 +205,7 @@ test('w11267: a worker already on a heavy request there is still told things and
 test('w11267: a stopped worker resumes there while it has its sandbox or has no open request; one on heavy work that gave it up goes elsewhere', async (t) => {
   const e = await env(t);
   await e.set('on');
-  const info = (o: Partial<SessionInfo> = {}) => ({ id: 's1', kind: 'worker', title: 'x', status: 'stopped', machineId: 'pc', machineSandbox: 'alpha', pendingPermissions: [], ...o }) as unknown as SessionInfo;
+  const info = (o: Partial<SessionInfo> = {}) => ({ id: 's1', kind: 'worker', title: 'x', status: 'stopped', turns: 3, sdkSessionId: 'x1', machineId: 'pc', machineSandbox: 'alpha', pendingPermissions: [], ...o }) as unknown as SessionInfo;
   const released = { placeReleased: { at: '2026-12-24T10:00:00Z', sandbox: 'alpha', branch: 'feature/x', why: 'it waits on CI' } } as Partial<SessionInfo>;
   const place = (e.agents as unknown as { placeAgain: { answer(i: SessionInfo): string | undefined } }).placeAgain;
   const HELD = /^no sandbox on pc for .*takes no new heavy work/;
@@ -221,6 +221,19 @@ test('w11267: a stopped worker resumes there while it has its sandbox or has no 
     assert.match(place.answer(info(released)) ?? '', HELD, id);
     assert.equal(e.agents.workBarOfWorker(info({ machineId: 'other' }), 'pc')?.key, 'noNewHeavyWork', `${id}: not moved there`);
   }
+  on('w2');
+  const queued = info({ turns: 0, sdkSessionId: undefined });
+  assert.match(place.answer(queued) ?? '', HELD, 'a start that has not begun is new work');
+  const ffu = info();
+  place.answer(ffu);
+  assert.equal(ffu.placeReleased, undefined, 'not sent to a light folder, which would hold it');
+  // with noLoadTests on too, a load test's worker that has its sandbox still resumes there
+  await e.call(e.disp, 'machine_settings', { machine: 'pc', setting: 'noLoadTests', value: 'on', why: 'test' });
+  on('w3');
+  Object.assign(e.store.work.get('w3')!, { title: 'relay load test', brief: 'run a stress test on the relay for an hour' });
+  assert.equal(e.agents.workBarOfWorker(info(), 'pc')?.key, 'noLoadTests');
+  assert.doesNotMatch(place.answer(info()) ?? '', HELD, 'as with noLoadTests alone');
+  assert.match(place.answer(info(released)) ?? '', HELD);
   on('w1');
   assert.doesNotMatch(place.answer(info(released)) ?? '', HELD, 'light work');
   on('none');

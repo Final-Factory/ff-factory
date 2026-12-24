@@ -676,6 +676,9 @@ export interface PairWant {
   machines: string[];
 }
 
+/** A worker whose first turn has not begun: queued at the agent cap or waiting for its sandbox. */
+export const neverRan = (info: Pick<SessionInfo, 'turns' | 'sdkSessionId'>): boolean => info.turns === 0 && !info.sdkSessionId;
+
 export class PlaceAgain {
   private readonly d: PlaceAgainDeps;
   /** Placements under way: session id to the machine and sandbox it is being put in. */
@@ -1826,7 +1829,9 @@ export class PlaceAgain {
     const game = anyBar && !this.agentOnly(info) ? kindBarOf(info.machineId, 'game', 'game work') : work;
     // w11267: noNewHeavyWork stops new work only, so it goes by what barredWork says of this worker: one that still has its
     // sandbox, or serves no open request, resumes there; one on heavy work that gave its sandbox up goes elsewhere.
-    const bar = game?.key === 'noNewHeavyWork' ? work : game;
+    // Another setting's bar on that work (noLoadTests) holds such a worker no more than it does alone.
+    const starts = !!info.placeReleased || neverRan(info);
+    const bar = game?.key !== 'noNewHeavyWork' ? game : work && (work.key === 'noNewHeavyWork' || starts) ? game : undefined;
     if (bar) return `no sandbox on ${info.machineId} for ${bar.what}: it ${settingSays(bar.key)} (${bar.key}: ${bar.why}); it resumes on another computer once one has room`;
     if (!info.placeReleased) this.lightDue(info);
     const r = info.placeReleased;
@@ -1928,7 +1933,9 @@ export class PlaceAgain {
     if (!info.machineId || !info.machineSandbox || this.d.isLive(info.id) || info.status !== 'stopped' || info.pendingPermissions.length) return;
     // A worker's first turn starts where start_agent put it (extra_agent beside another, or a computer that made no light
     // folder then): only a worker that already ran there moves, on a later resume.
-    if (info.turns === 0 && !info.sdkSessionId) return;
+    if (neverRan(info)) return;
+    // w11267: under noNewHeavyWork a worker resumes where it is: marked released, FFU work would be held, its commits here.
+    if (workBarsOf(info.machineId).noNewHeavyWork) return;
     if (!this.d.light?.(info.machineId) || !this.d.makeLight) return;
     const m = this.d.machine(info.machineId);
     const sb = m?.sandboxes?.find((x) => x.id === info.machineSandbox);

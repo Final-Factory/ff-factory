@@ -5954,7 +5954,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         // w8420: no build or test request is linked to a worker on a computer that takes none (LothLaptop)
         const nb = s.machineId ? barredWorkOf(workBarsOf(s.machineId), w, '', s.machineId) : undefined;
         // w11267: noNewHeavyWork stops new work only, so a worker already on the request may be linked again
-        if (nb && !(nb.key === 'noNewHeavyWork' && w.sessionIds.includes(sid))) throw new Error(`${workBarText(s.machineId!, nb)}. ${w.id} is not linked to ${this.workerLine(sid)}: start a worker for it on another computer.`);
+        if (nb && !(nb.key === 'noNewHeavyWork' && onRequest(w, sid))) throw new Error(`${workBarText(s.machineId!, nb)}. ${w.id} is not linked to ${this.workerLine(sid)}: start a worker for it on another computer.`);
         const other = this.handsOf(sid).filter((h) => h.id !== w.id);
         const rel = other.length ? this.relationTo(w, sid) : undefined;
         if (rel && !rel.related) {

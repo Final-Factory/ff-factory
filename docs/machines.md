@@ -2606,7 +2606,8 @@ which reads no notes. While it is on:
 - The dashboard's own start is refused there too, except in a light agent folder: it names no request, so it counts as heavy.
 - A worker mid-turn there goes on, keeps its editor and is still told things. A stopped worker that still has its sandbox
   resumes in it, since work it has not pushed may be there; one on heavy work that gave its sandbox up resumes on another
-  computer. A new session for its request (`session: "new"`) is a new start, so it is refused. A timed run still queued for
+  computer, and so does a start that had not begun when it went on. One that is pinned there, or is a timed leg, waits until
+  it is off. A new session for its request (`session: "new"`) is a new start, so it is refused. A timed run still queued for
   the computer fails and says to call `timed_run` again, as with the other settings. Until part two of w11267, a worker already there can still take a free ffu or Unity build slot.
 - It holds this portal's own project only. Every project's portal has its own machine records, and `benchPrioritiesMsg` leaves
   it (and a timed-run refusal it causes) out of what the daemon hears, whose file the daemons of other projects read too. To

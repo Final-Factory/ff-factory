@@ -40,7 +40,7 @@ import { agentState, agentStateText, holdsItsPlace, holdsSandbox, sortAgents, so
 import { idleClosedPart } from './liveIdle.ts';
 import { FAILED_START_MS, failedStartPressure, rankOf, topPriority, type Pressure } from './priorityReclaim.ts';
 import { FolderSaves } from './folderSaves.ts';
-import { HOLD_PLACE_MS, LIVE_HOLD_MS, PlaceAgain, RELEASE_AFTER_MS, RELEASE_WAKE_NOTE, handOverBranch, keepWhy, moveBranchOf, occupies, releasedOn, workerBranch, type PairWant } from './placeAgain.ts';
+import { HOLD_PLACE_MS, LIVE_HOLD_MS, PlaceAgain, RELEASE_AFTER_MS, RELEASE_WAKE_NOTE, handOverBranch, keepWhy, moveBranchOf, neverRan, occupies, releasedOn, workerBranch, type PairWant } from './placeAgain.ts';
 import { agentQueueAll, agentQueueFacts, editorSlotRefusal, queueWaitsAll } from '../shared/queueWaits.ts';
 import { GAME_REPO, otherComputerOf, pairStepLine, pairWaitLine, pairWaitNotice } from './pairRuns.ts';
 import { applyPairRaises, type PairState } from './pairRaise.ts';
@@ -3771,10 +3771,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   heavyStartRefusal(sandbox?: string, machine?: string): string | undefined {
     const t = this.target(sandbox, machine);
-    const bar = kindBarOf(t.machine, 'game', 'a start in a game sandbox');
-    if (bar?.key !== 'noNewHeavyWork') return undefined;
+    const why = workSettingOf(t.machine, 'noNewHeavyWork');
+    if (!why) return undefined;
     const sb = this.store.machines.get(t.machine)?.sandboxes?.find((x) => x.id === t.machineSandbox);
-    return sb && isLight(sb) ? undefined : `${workBarText(t.machine, bar)}.`;
+    return sb && isLight(sb) ? undefined : `${workBarText(t.machine, { key: 'noNewHeavyWork', why, what: 'a start in a game sandbox' })}.`;
   }
 
   /** The branch a sandbox is on now, if it can be told (a machine's sandbox as its daemon last reported it). */
@@ -5967,7 +5967,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * w8420, w8509: the first of worker `info`'s open requests that computer `machine`'s work settings bar (barredWorkOf), or,
    * when it serves none, its game work (kindBarOf 'game'); undefined when nothing it does is barred there.
    * w11267: noNewHeavyWork stops new work only. On its own computer it bars no worker that still has its sandbox (work not
-   * pushed may be in it), nor one that serves no open request (a question to it).
+   * pushed may be in it), nor one that serves no open request (a question to it). A start that has not begun is new work.
    */
   workBarOfWorker(info: SessionInfo, machine: string | undefined): WorkBar | undefined {
     if (!machine) return undefined;
@@ -5975,7 +5975,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!Object.keys(bars).length) return undefined;
     const open = this.workIdsOf(info, this.workByWorker, this.workByWorker && this.store.work).map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
     const here = placeId(info.machineId ?? '') === placeId(machine);
-    const goesOn = (bar: WorkBar) => bar.key === 'noNewHeavyWork' && here && (!info.placeReleased || !open.length);
+    const goesOn = (bar: WorkBar) => bar.key === 'noNewHeavyWork' && here && !(open.length && (info.placeReleased || neverRan(info)));
     if (!open.length) {
       const bar = kindBarOf(machine, 'game', 'game work');
       return bar && !goesOn(bar) ? bar : undefined;
