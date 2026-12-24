@@ -28,12 +28,14 @@
 // folders in one run (agentTools.ts). Until the Medium folder's plugins are in, a Medium agent starts on the legacy folder,
 // never on the workers' one (agentClaudeEnv).
 import fs from 'node:fs';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createOnly, isLink, presentAt, removeLink } from './fsLink.ts';
 import { startCheck } from './startChecks.ts';
+import { startProgram, type PipedChild } from './pipedChild.ts';
+import { execFileOffThread } from './spawnThread.ts';
 
 /** The folder the daemon moved its agents from (the person's ~/.claude); set only by moveClaudeHome. */
 export const LEGACY_VAR = 'FF_CLAUDE_LEGACY_DIR';
@@ -270,12 +272,12 @@ function childAsync(payload: object, cwd: string, ended: (pid: number) => void, 
   const timeoutMs = c.timeoutMs ?? SLOT_BACKGROUND_MS;
   return new Promise((resolve, reject) => {
     if (c.signal?.aborted) return reject(new Error(`${cwd}: the slot home step was not started (the daemon is stopping)`));
-    const child = spawn(process.execPath, childArgs(payload), { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = startProgram(process.execPath, childArgs(payload), { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
     let why: string | undefined;
-    child.stdout.setEncoding('utf8').on('data', (s: string) => (out += s));
-    child.stderr.setEncoding('utf8').on('data', (s: string) => (err = (err + s).slice(-4000)));
+    child.stdout!.setEncoding('utf8').on('data', (s: string) => (out += s));
+    child.stderr!.setEncoding('utf8').on('data', (s: string) => (err = (err + s).slice(-4000)));
     const end = (reason: string) => {
       if (why) return;
       why = reason;
@@ -304,14 +306,10 @@ function childAsync(payload: object, cwd: string, ended: (pid: number) => void, 
 }
 
 /** Ends `child` and what it started: taskkill /T on Windows (its icacls), a kill elsewhere (its spawnSync children end with it). */
-async function endTree(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
-  if (process.platform === 'win32') {
-    await new Promise<void>((r) => {
-      const k = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      k.on('error', () => r());
-      k.on('close', () => r());
-    });
+async function endTree(child: PipedChild): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (child.pid && process.platform === 'win32') {
+    await new Promise<void>((r) => execFileOffThread('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => r()));
   }
   if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
 }

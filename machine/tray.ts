@@ -8,8 +8,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { spawn, type ChildProcess } from 'node:child_process';
 import { run } from '../server/proc.ts';
+import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 
 export const TRAY_EXE = 'FFFactoryTray.exe';
 export const TRAY_SOURCES = ['FFFactoryTray.cs', 'fff.ico', 'fff-paused.ico'];
@@ -85,7 +85,7 @@ export interface TrayHostDeps {
 
 /** Starts the tray app, keeps it running (backing off 10 s to 5 min when it keeps ending) and carries its messages. */
 export class TrayHost {
-  private child?: ChildProcess;
+  private child?: PipedChild;
   private stopped = false;
   private restarts = 0;
   private timer?: NodeJS.Timeout;
@@ -109,7 +109,7 @@ export class TrayHost {
       return;
     }
     if (this.stopped) return;
-    const child = spawn(build.exe, ['--instance', this.d.instance], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: false });
+    const child = startProgram(build.exe, ['--instance', this.d.instance], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: false });
     this.child = child;
     this.startedAt = Date.now();
     child.on('error', (e) => this.d.log(`tray: ${e.message}`));

@@ -6,13 +6,13 @@
 // asks for a warm-up when recording starts, so the load overlaps the speech) and end after
 // voice.idleMinutes unused, which frees their VRAM for the Unity editors. Audio and text go over
 // stdin/stdout: nothing is written to disk unless voice.keepAudio (a debug switch) is on.
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import type { Config } from './config.ts';
 import { TTS_WORKER, WORKER, hfHome, modelDir, setupNeeded, setupRunning, setupVoice, voicePaths } from './voiceSetup.ts';
 import { wavSeconds, type LastTranscription, type LiveStats, type RemoteVoiceStatus, type TranscribeResult, type TtsStatus, type VoiceStatus } from '../shared/voice.ts';
+import { startProgram, type PipedChild } from './pipedChild.ts';
 
 const REQUEST_TIMEOUT_MS = 120_000;
 const LOAD_TIMEOUT_MS = 180_000;
@@ -39,7 +39,7 @@ export interface PyCommand {
 }
 
 export class PyWorker {
-  private proc?: ChildProcessWithoutNullStreams;
+  private proc?: PipedChild;
   private ready?: Promise<void>;
   private pending = new Map<number, Pending>();
   private nextId = 1;
@@ -97,7 +97,7 @@ export class PyWorker {
         reject(new Error(`${this.name} timed out`));
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, { resolve, reject, timer });
-      proc.stdin.write(JSON.stringify({ ...msg, id }) + '\n');
+      proc.stdin!.write(JSON.stringify({ ...msg, id }) + '\n');
     });
     this.touch();
     if (r.error) throw new Error(String(r.error));
@@ -112,7 +112,7 @@ export class PyWorker {
     this.device = undefined;
     clearTimeout(this.idleTimer);
     this.failAll(new Error(`${this.name} stopped (${why})`));
-    proc.stdin.end();
+    proc.stdin!.end();
     setTimeout(() => {
       if (proc.exitCode === null) proc.kill();
     }, 5000).unref();
@@ -142,7 +142,7 @@ export class PyWorker {
   private spawn(forceDevice?: string) {
     const c = this.command();
     const args = [...c.args, '--device', forceDevice ?? c.device];
-    const proc = spawn(c.python, ['-u', ...args], {
+    const proc = startProgram(c.python, ['-u', ...args], {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, PYTHONIOENCODING: 'utf-8', HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', ...(c.hfHome ? { HF_HOME: c.hfHome } : {}) },
@@ -162,7 +162,7 @@ export class PyWorker {
       if (this.proc === proc) this.unload('load timed out');
     }, LOAD_TIMEOUT_MS);
     const t0 = Date.now();
-    readline.createInterface({ input: proc.stdout }).on('line', (line) => {
+    readline.createInterface({ input: proc.stdout! }).on('line', (line) => {
       let m: Reply;
       try {
         m = JSON.parse(line);
@@ -191,7 +191,7 @@ export class PyWorker {
       clearTimeout(pend.timer);
       pend.resolve(m);
     });
-    readline.createInterface({ input: proc.stderr }).on('line', (line) => {
+    readline.createInterface({ input: proc.stderr! }).on('line', (line) => {
       stderr.push(line);
       if (stderr.length > 30) stderr.shift();
     });

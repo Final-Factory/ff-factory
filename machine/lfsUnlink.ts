@@ -24,6 +24,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { startCheck } from '../server/startChecks.ts';
 
 const OID = /^[0-9a-f]{64}$/;
 
@@ -52,6 +53,29 @@ function realFolders(base: string, dir: string): boolean {
   return true;
 }
 
+export type RealFolderEntry = { name: string; dir: boolean; file: boolean };
+
+/**
+ * What `dir` holds, read right after each folder from `base` down to it was checked: 'linked' when one is not a real folder,
+ * 'unread' when it cannot be listed. unlinkLfsObjects runs it on a thread (w11127: the walk's lstats held BEAST's event loop
+ * for about 10 s of its first 200).
+ */
+export function listRealFolder(base: string, dir: string): RealFolderEntry[] | 'linked' | 'unread' {
+  if (!realFolders(base, dir)) return 'linked';
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true }).map((e) => ({ name: e.name, dir: e.isDirectory(), file: e.isFile() }));
+  } catch {
+    return 'unread';
+  }
+}
+
+/** Renames `tmp` over `file` right after its folders were checked; false when one is no longer a real folder. */
+export function renameInRealFolder(base: string, tmp: string, file: string): boolean {
+  if (!realFolders(base, path.dirname(file))) return false;
+  fs.renameSync(tmp, file);
+  return true;
+}
+
 /**
  * Replace every object in `<dir>/.git/lfs/objects` that has more than one name with a copy of its own. Only a slot repo's
  * own `.git` folder is looked in (a worktree's LFS store is the main clone's own). `scratch`: a folder no worker can read
@@ -60,7 +84,6 @@ function realFolders(base: string, dir: string): boolean {
 export async function unlinkLfsObjects(dir: string, signal?: AbortSignal, scratch: string = os.tmpdir()): Promise<LfsUnlink> {
   const out: LfsUnlink = { linked: 0, replaced: 0, skipped: [] };
   const root = path.join(dir, '.git', 'lfs', 'objects');
-  if (!realFolders(dir, root)) return out;
   let work: string | undefined;
   try {
     const dirs = [root];
@@ -70,23 +93,20 @@ export async function unlinkLfsObjects(dir: string, signal?: AbortSignal, scratc
         return out;
       }
       const d = dirs.pop()!;
-      if (!realFolders(dir, d)) {
-        out.skipped.push(`${path.relative(root, d)}: not a real folder`);
+      const ents = await startCheck('lfs', 'listRealFolder', dir, d).catch((e: Error) => e);
+      if (ents === 'linked' && d === root) return out;
+      if (ents === 'linked' || ents instanceof Error) {
+        out.skipped.push(`${path.relative(root, d)}: ${ents === 'linked' ? 'not a real folder' : ents.message.slice(0, 160)}`);
         continue;
       }
-      let ents: fs.Dirent[];
-      try {
-        ents = await fs.promises.readdir(d, { withFileTypes: true });
-      } catch {
-        continue;
-      }
+      if (ents === 'unread') continue;
       for (const e of ents) {
         const p = path.join(d, e.name);
-        if (e.isDirectory()) {
+        if (e.dir) {
           dirs.push(p);
           continue;
         }
-        if (!e.isFile() || !OID.test(e.name)) continue;
+        if (!e.file || !OID.test(e.name)) continue;
         const st = await fs.promises.lstat(p, { bigint: true }).catch(() => undefined);
         if (!st?.isFile() || st.nlink < 2n) continue;
         out.linked++;
@@ -121,8 +141,7 @@ async function ownCopy(base: string, file: string, oid: string, work: string, si
     const st = await fs.promises.lstat(tmp, { bigint: true });
     if (!st.isFile() || st.nlink !== 1n) return 'the copy is not a file of one name';
     if ((await sha256(tmp, signal)) !== oid) return 'the content is not its id';
-    if (!realFolders(base, path.dirname(file))) return 'its folder is no longer a real folder';
-    await fs.promises.rename(tmp, file);
+    if (!(await startCheck('lfs', 'renameInRealFolder', base, tmp, file))) return 'its folder is no longer a real folder';
     return undefined;
   } catch (e) {
     return (e as Error).message.slice(0, 160);
