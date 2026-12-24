@@ -83,6 +83,12 @@ export interface CellTarget {
   port: number;
   /** A remote cell (cell.url), not one on this machine's loopback. */
   remote: boolean;
+  /**
+   * w11189: set for a cell placed by a port (made by fff-cell on the hub's own server): it runs the hub's release, and
+   * fff-update restarts it onto the new one after each verified deploy (docs/multi-project.md 4.7). A cell placed by a url,
+   * loopback included, has its own checkout and updater.
+   */
+  hubRelease?: true;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -367,7 +373,7 @@ export class Projects {
 
 function cellTargetOf(p: ProjectRecord): CellTarget | undefined {
   if (p.builtIn || p.archived || !p.cell) return undefined;
-  if (typeof p.cell.port === 'number') return { id: p.id, protocol: 'http:', host: '127.0.0.1', port: p.cell.port, remote: false };
+  if (typeof p.cell.port === 'number') return { id: p.id, protocol: 'http:', host: '127.0.0.1', port: p.cell.port, remote: false, hubRelease: true };
   if (typeof p.cell.url === 'string') {
     const u = new URL(p.cell.url);
     const port = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;

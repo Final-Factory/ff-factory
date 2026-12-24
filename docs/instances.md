@@ -120,8 +120,10 @@ State and log: `update-all.json` and `update-all.log` beside the list; a lock fi
 
 ## The lead's update call (w10801, w10938)
 
-Right after a verified deploy the lead calls `POST /internal/cell-update` on every cell, and the cell starts
-`update-all.ts --only <itself> --immediate` instead of waiting for the next scheduled pass (`server/cellUpdate.ts`).
+Right after a verified deploy the lead calls `POST /internal/cell-update` on every cell with its own updater (one placed by a
+`url` in projects.json), and the cell starts `update-all.ts --only <itself> --immediate` instead of waiting for the next
+scheduled pass (`server/cellUpdate.ts`). A cell placed by a `port` runs the hub's own release and gets no such call (w11189;
+[multi-project.md](multi-project.md) 4.7, "Deploys").
 
 - **Finding the updater:** the cell looks in each folder above its own for `instances/instances.json`, then `instances.json`,
   and takes the first list with an instance whose app folder is its own, however deep the cell sits. Only when there is none
