@@ -203,6 +203,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   drain: 'state',
   workSettings: 'state',
   ffuSlotCount: 'state',
+  ciMemory: 'state',
   ciRunnerCounts: 'state',
   limitSettings: 'state',
   ciRunners: 'state',

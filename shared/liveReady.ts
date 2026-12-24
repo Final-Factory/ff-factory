@@ -105,6 +105,7 @@ export function liveReady(view: Pick<LiveViewInfo, 'state' | 'detail' | 'hold' |
     if (/queued in the bench queue/i.test(unity.detail ?? '')) return r('queued', 'amber', 'queued', `The sandbox editor's start waits its turn in the bench queue: ${String(unity.detail).replace(/^queued in the bench queue:\s*/i, '')}`, 'The editor starts by itself at its turn, never beside a timed run; then its worker sets the view up.');
     return r('editor-starting', 'amber', 'editor starting', 'The sandbox editor is starting (a minute or two to load)', 'The view streams once its worker puts the game in play mode.');
   }
+  if (down && /^queued for memory/i.test(unity?.detail ?? '')) return r('queued', 'amber', 'queued', `The sandbox editor's start waits until this computer's memory holds it: ${unity!.detail!.replace(/^queued for memory:\s*/i, '')}`, 'The editor starts by itself once it fits (w10901).');
   if (down && NO_SLOT.test(unity?.detail ?? '')) return r('queued', 'amber', 'waiting on a slot', `The sandbox editor did not start: ${unity!.detail}`, backByWake(view, ctx, 'start the editor again and set the view up'));
   if (down) {
     const crashed = unity?.state === 'crashed';
