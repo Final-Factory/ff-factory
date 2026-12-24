@@ -56,6 +56,11 @@ async function eachOf<T>(all: readonly T[], run: (x: T) => Promise<void>): Promi
   await Promise.all(Array.from({ length: 8 }, lane));
   if (failed.length) throw failed[0];
 }
+/** `p` with the real path of the nearest folder above it that is there. */
+async function realUp(p: string): Promise<string> {
+  const up = path.dirname(p);
+  return (await real(p)) ?? (up === p ? p : path.join(await realUp(up), path.basename(p)));
+}
 const BARE = ['HEAD', 'objects', 'refs'];
 
 /** The folders an `objects` folder borrows from, those they borrow from included. */
@@ -344,14 +349,20 @@ export class Borrowers {
       const { roots, borrowers, cut } = await this.found();
       const at = [p, (await real(p)) ?? p];
       const inP = (x: string) => at.some((d) => inside(x, d));
-      const by = await timed(this.worktrees(own?.dirs ?? [], inP, (x) => (was && inside(x, was) ? path.join(p, path.relative(was, x)) : x)), REPO_MS);
+      // git records real paths, and there is nothing at `was` now.
+      const wasAt = was ? [was, await realUp(was)] : [];
+      const here = (x: string) => {
+        const w = wasAt.find((d) => inside(x, d));
+        return w ? path.join(p, path.relative(w, x)) : x;
+      };
+      const by = await timed(this.worktrees(own?.dirs ?? [], inP, here), REPO_MS);
       const ask = (repos: string[]) =>
         eachOf(repos, async (b) => {
           if (inP(b) || needsNothing(b) || by.some((x) => key(x) === key(b)) || inP((await real(b)) ?? b)) return;
           // Read again: it may be gone, or repacked, since the look.
           for (const l of await lenders(b)) {
             const r = await real(l);
-            if (!(was && inside(l, was)) && (r === undefined || !(inP(l) || inP(r)))) continue;
+            if (!wasAt.some((d) => inside(l, d)) && (r === undefined || !(inP(l) || inP(r)))) continue;
             by.push(b);
             break;
           }

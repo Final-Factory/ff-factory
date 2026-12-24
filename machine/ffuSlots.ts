@@ -1228,6 +1228,8 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
       why: j.why,
     };
   });
+  // w11049: named, or no sweep would start for one.
+  for (const { id } of lentSlots(d, st0)) slots.push({ id, free: true, stale: false, why: 'put back a day ago for a clone that borrowed from it' });
   // w6803: rescues not on origin yet, so the daemon's sweep runs to try them again even with no stale slot.
   const st = readSlotLine(d.root);
   const unpushed = (st.rescues ?? []).filter((r) => !r.pushed);
@@ -2679,7 +2681,6 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
       d.say(`ffu-slot: made ${pick.id}: its first build is cold\n`);
     }
     needCurrent();
-    fs.rmSync(path.join(slotDir(d.root, pick.id), LENDS_MARK), { force: true }); // taken again: no longer only kept for a clone
     // Your own slot keeps its checkout as you left it, unless you ask for another branch.
     const yours = pick.holder === d.session || pick === back;
     // w8948: a slot of this session's set up again (switched to another branch, or its checkout made again) starts a new build
@@ -2738,6 +2739,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
     delete st.refused; // w10397: the slots changed hands
     setReleased(st, releasedNow(d, st).filter((x) => x.session !== d.session)); // w10337: it holds one again
     writeSlotState(d.root, st);
+    fs.rmSync(path.join(slotDir(d.root, pick.id), LENDS_MARK), { force: true }); // taken again: no longer only kept for a clone
     dropPlace(slotsBase(d.root), d.session);
     return pick.id;
   }
@@ -2937,10 +2939,10 @@ function retireSlots(d: FfuSlotDeps, st: FfuSlotState): void {
  */
 function lentSlots(d: FfuSlotDeps, st: FfuSlotState): FfuSlot[] {
   try {
-    readSlotStateStrict(d.root);
+    const listed = [...st.slots, ...readSlotStateStrict(d.root).slots];
     return fs
       .readdirSync(slotsBase(d.root))
-      .filter((id) => /^slot\d+$/.test(id) && overSlotCount(id, d.max) && !st.slots.some((s) => s.id === id))
+      .filter((id) => /^slot\d+$/.test(id) && overSlotCount(id, d.max) && !listed.some((s) => s.id === id))
       .filter((id) => d.now() - (fs.statSync(path.join(slotDir(d.root, id), LENDS_MARK), { throwIfNoEntry: false })?.mtimeMs ?? Infinity) > LENDS_AGAIN_MS)
       .map((id) => ({ id }));
   } catch {
@@ -3002,7 +3004,7 @@ export async function dropRetiredSlots(root: string, rm: (p: string) => Promise<
       const dir = path.join(base, e.name);
       const was = path.join(slotsBase(root), e.name.replace(/-\d+$/, ''));
       const lent = await borrowers?.of(dir, was);
-      if (lent?.by.length && !fs.existsSync(was)) {
+      if (lent && (lent.by.length || fs.existsSync(path.join(dir, LENDS_MARK))) && !fs.existsSync(was)) {
         const target = path.join(dir, 'target');
         if (!(await borrowers!.of(target, path.join(was, 'target')))) await rm(target);
         fs.writeFileSync(path.join(dir, LENDS_MARK), 'A clone elsewhere borrows git objects from this checkout (w11049).\n');

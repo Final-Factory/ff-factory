@@ -11,7 +11,8 @@ import { INSTALL_LEFTOVER_DEFAULTS, planInstallLeftovers } from './installLeftov
 import { runOwnLeftovers } from './ownLeftovers.ts';
 import { sweepGitBashStray } from './gitBashPath.ts';
 import { dependents } from '../machine/closedCloneRescue.ts';
-import { dropRetiredSlots, readSlotState, releaseSlot, slotCheckout, slotDir, sweepSlots, takeSlot } from '../machine/ffuSlots.ts';
+import { dropRetiredSlots, readSlotState, releaseSlot, slotCheckout, slotDir, slotsReport, sweepSlots, takeSlot } from '../machine/ffuSlots.ts';
+import { retiringSlotsOf } from '../machine/ffuSlotAutoSweep.ts';
 import { deps as slotDeps, world } from './ffuSlotsTestKit.ts';
 import { LightFolders } from '../machine/lightFolders.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
@@ -366,6 +367,20 @@ test('w11049: the stray temp folders and a retired slot ask too; a slot that len
   fs.rmSync(b, { recursive: true, force: true, maxRetries: 5 });
   await dropRetiredSlots(w.install, undefined, w.borrowers);
   assert.ok(fs.existsSync(was), 'only the locked sweep retires it again');
+  fs.renameSync(was, path.join(slots, 'retired', 'slot3-9'));
+  await dropRetiredSlots(w.install, undefined, { of: async () => ({ by: [], why: 'it cannot be told' }) });
+  assert.ok(fs.existsSync(was), 'it goes back when it cannot be told, too');
+  if (process.platform !== 'win32') {
+    // The install folder may be reached through a link, while git records real paths.
+    const link = path.join(w.root, 'linked');
+    fs.symlinkSync(w.install, link);
+    const e = borrow(path.join(was, 'lender'), path.join(w.other, 'e'));
+    fs.renameSync(was, path.join(slots, 'retired', 'slot3-10'));
+    const by = await new Borrowers({ roots: () => [link] }).of(path.join(link, 'ffu-sandboxes', 'retired', 'slot3-10'), path.join(link, 'ffu-sandboxes', 'slot3'));
+    assert.equal(by?.by.length, 1);
+    fs.renameSync(path.join(slots, 'retired', 'slot3-10'), was);
+    fs.rmSync(e, { recursive: true, force: true, maxRetries: 5 });
+  }
 
   // What is borrowed may be in the build output, and a worktree outside the install folder names the slot's old place.
   const store = path.join(was, 'target', 'lender');
@@ -401,6 +416,8 @@ test('w11049: a slot put back for a clone is retired again by the locked sweep a
 
   sweepSlots(as('', 2));
   assert.ok(fs.existsSync(was), 'not at every report');
+  assert.deepEqual(retiringSlotsOf(slotsReport(as('', 2))).map((s) => s.id), []);
+  assert.deepEqual(retiringSlotsOf(slotsReport(as('', 2, 2))).map((s) => s.id), ['slot3'], 'the report names it, so a sweep starts');
   const state = path.join(root, 'ffu-sandboxes', 'slots.json');
   const text = fs.readFileSync(state, 'utf8');
   fs.writeFileSync(state, text.slice(0, 20));
