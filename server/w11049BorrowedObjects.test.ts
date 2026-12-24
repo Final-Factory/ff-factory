@@ -146,6 +146,13 @@ test('w11049: when it cannot be told who borrows, a folder with a repository sta
   const stuck = await gitWalk([w.install], { ms: 300, readdir: (d) => (d === w.other ? new Promise(() => {}) : real(d)) });
   assert.match(stuck.cut!, /took over 0.3 s/);
   assert.ok(stuck.dirs.includes(w.lender));
+  let again = 0;
+  assert.match((await gitWalk([w.install], { readdir: (d) => (d === w.other && again++, real(d)) })).cut!, /gives no answer/);
+  assert.equal(again, 0, 'a read that has not answered is not asked again');
+  // A mount whose program ended holds nothing, and must not stop the rest.
+  const dead = path.join(w.session, 'mnt');
+  fs.mkdirSync(dead);
+  assert.equal((await gitWalk([w.session], { readdir: (d) => (d === dead ? Promise.reject(Object.assign(new Error('x'), { code: 'ENOTCONN' })) : real(d)) })).cut, undefined);
 });
 
 test('w11049: an unreadable folder makes it unknown', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
@@ -216,7 +223,7 @@ test('w11049: the daemon gives every delete rule the same look', () => {
   assert.match(src, /runOwnLeftovers\([^\n]*this\.borrowers\)/);
   assert.match(src, /sweepGitBashStray\([^\n]*this\.borrowers\)/);
   assert.match(src, /dropRetiredSlots\([^\n]*this\.borrowers\)/);
-  assert.match(src, /new Borrowers\(\{ roots: \(\) => \[this\.cfg\.root, this\.sandboxRoot\(\), \.\.\.this\.agentTempRoots\(\)\]/);
+  assert.match(src, /new Borrowers\(\{ roots: \(\) => \[this\.cfg\.root, this\.sandboxRoot\(\), \.\.\.this\.agentTempRoots\(\), [^\n]*gitBashStrayRoot\(/);
   assert.match(src, /await sweepClosedClones\(\{[\s\S]{0,3000}borrowers: this\.borrowers/);
 });
 
@@ -232,7 +239,20 @@ const linkDir = (to: string, at: string) => fs.symlinkSync(to, at, 'junction');
 test('w11049: a clone made after the look is seen', async (t) => {
   const w = place(t);
   assert.equal(await w.borrowers.of(w.lender), undefined);
-  assert.match(await stays(w, w.lender, borrow(w.lender, path.join(w.other, 'late'))), /late/);
+  const at = path.join(w.other, 'late');
+  assert.match(await stays(w, w.lender, borrow(w.lender, at)), /late/);
+
+  // Made again where another clone was at the look, and deep in Claude Code's scratchpad.
+  for (const p of [at, path.join(w.other, 'claude-1000', 'slug', 'sess', 'scratchpad', 'c')]) {
+    fs.rmSync(at, { recursive: true, force: true, maxRetries: 5 });
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    git(w.other, 'clone', '-q', '--no-local', w.lender, at);
+    w.guard.borrowers = new Borrowers({ roots: () => [w.install] });
+    assert.equal(await w.guard.borrowers.of(w.lender), undefined);
+    fs.rmSync(at, { recursive: true, force: true, maxRetries: 5 });
+    await stays(w, w.lender, borrow(w.lender, p));
+    fs.rmSync(p, { recursive: true, force: true, maxRetries: 5 });
+  }
 });
 
 test('w11049: a borrower behind a link is seen: a root that is a link in another root, and a linked folder outside', async (t) => {
@@ -281,6 +301,15 @@ test('w11049: a worktree outside the install folder keeps its repository, its re
   assert.match(await stays(w, w.lender, wt), /elsewhere/);
   fs.rmSync(wt, { recursive: true, force: true, maxRetries: 5 });
   assert.equal(await w.borrowers.of(w.lender), undefined);
+});
+
+test('w11049: a worktree beside its repository goes with it, however its path is spelled', { skip: process.platform === 'win32' }, async (t) => {
+  const w = place(t);
+  git(w.lender, 'worktree', 'add', '-q', '-b', 'side', path.join(w.session, 'wt'));
+  const other = path.join(w.root, 'spelled');
+  fs.symlinkSync(w.session, other);
+  fs.writeFileSync(path.join(w.lender, '.git', 'worktrees', 'wt', 'gitdir'), `${path.join(other, 'wt', '.git')}\n`);
+  assert.equal(await w.borrowers.of(w.session), undefined);
 });
 
 test('w11049: a folder of objects alone, and a git folder inside a clone, are lenders too', async (t) => {
@@ -334,8 +363,9 @@ test('w11049: the stray temp folders and a retired slot ask too; a slot that len
   assert.ok(readable(b));
   assert.ok(!fs.existsSync(path.join(was, 'target')));
   fs.rmSync(b, { recursive: true, force: true, maxRetries: 5 });
-  fs.renameSync(was, path.join(slots, 'retired', 'slot3-124'));
-  assert.deepEqual(await dropRetiredSlots(w.install, undefined, w.borrowers), { gone: ['slot3-124'], failed: [] });
+  const last = await dropRetiredSlots(w.install, undefined, w.borrowers);
+  assert.deepEqual([last.gone.length, last.failed], [1, []], 'it is retired again once the clone is gone');
+  assert.ok(!fs.existsSync(was));
 });
 
 test('w11049: the rescue of a closed worker\'s clone counts borrowers and remotes, and passes over what is on its way out', async (t) => {

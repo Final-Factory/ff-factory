@@ -2887,6 +2887,8 @@ export function sweepSlots(d: FfuSlotDeps): string[] {
 
 /** w10899: where a retired slot's folder waits for its delete, out of every take's way (`<slot>-<ms>`). */
 const RETIRED_DIR = 'retired';
+/** In a retired slot's folder that was put back for a clone that borrows from it (dropRetiredSlots). */
+const LENDS_MARK = 'ff-retired-lends';
 const RETIRED_NAME = /^slot\d+-\d+$/;
 
 /**
@@ -2965,13 +2967,25 @@ function saveSlotWork(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot): void {
  * w10899: delete the folders of retired slots, run by the daemon after its report: gigabytes, so never under the slots' lock nor
  * in a run with a time limit. Only folders retireSlots named, inside the worker install folder, never through a link. Answers the
  * names deleted and what could not be; those are tried again at the next report. One whose checkout lends its git objects to a
- * clone elsewhere (w11049) goes back to where that clone looks for them, without its build output.
+ * clone elsewhere (w11049) goes back to where that clone looks for them, without its build output, and is retired again once
+ * that clone is gone.
  */
 export async function dropRetiredSlots(root: string, rm: (p: string) => Promise<void> = (p) => fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 }), borrowers?: Pick<Borrowers, 'of'>): Promise<{ gone: string[]; failed: string[] }> {
   const base = path.join(slotsBase(root), RETIRED_DIR);
   const gone: string[] = [];
   const failed: string[] = [];
   if (!fs.lstatSync(base, { throwIfNoEntry: false })?.isDirectory()) return { gone, failed };
+  for (const e of borrowers ? fs.readdirSync(slotsBase(root), { withFileTypes: true }) : []) {
+    const dir = path.join(slotsBase(root), e.name);
+    if (!e.isDirectory() || !/^slot\d+$/.test(e.name) || !fs.existsSync(path.join(dir, LENDS_MARK))) continue;
+    const listed = () => readSlotState(root).slots.some((s) => s.id === e.name);
+    try {
+      if (listed()) fs.rmSync(path.join(dir, LENDS_MARK), { force: true }); // the count took it in again
+      else if (!(await borrowers!.of(dir)) && !listed()) fs.renameSync(dir, path.join(base, `${e.name}-${Date.now()}`));
+    } catch (err) {
+      failed.push(`${e.name}: ${(err as Error).message}`);
+    }
+  }
   for (const e of fs.readdirSync(base, { withFileTypes: true })) {
     if (!e.isDirectory() || !RETIRED_NAME.test(e.name)) continue;
     try {
@@ -2980,6 +2994,7 @@ export async function dropRetiredSlots(root: string, rm: (p: string) => Promise<
       const lent = await borrowers?.of(dir, was);
       if (lent?.by.length && !fs.existsSync(was)) {
         await rm(path.join(dir, 'target'));
+        fs.writeFileSync(path.join(dir, LENDS_MARK), 'A clone elsewhere borrows git objects from this checkout (w11049).\n');
         await fs.promises.rename(dir, was);
       }
       if (lent) throw new Error(lent.why);

@@ -3563,7 +3563,7 @@ export class Daemon {
 
   /** What clean-up never touches on this machine: the clone, its sandboxes, the daemon's folder, Unity, and the temp folders of agents running now. */
   /** Who borrows git objects from whom in the install folder, looked up once for all that a pass removes (w11049). */
-  private readonly borrowers = new Borrowers({ roots: () => [this.cfg.root, this.sandboxRoot(), ...this.agentTempRoots()], log: (line) => log(line) });
+  private readonly borrowers = new Borrowers({ roots: () => [this.cfg.root, this.sandboxRoot(), ...this.agentTempRoots(), process.platform === 'win32' ? gitBashStrayRoot(agentTempRoot(this.cfg.tempDir)) : undefined], log: (line) => log(line) });
 
   private cleanupGuard(): CleanupGuard {
     const c = this.cfg;
