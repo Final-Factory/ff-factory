@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { gitExecFile } from './safeGit.ts';
+import { AFTER_BORROWERS, borrowersFirst, type Borrowers } from './borrowers.ts';
 import { guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
 import { hasLocalWork, neverDelete, norm, removeRenamed, touchedSince, within, worktreeWork, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
 
@@ -564,17 +565,23 @@ export async function planOwnLeftovers(i: OwnLeftoverInputs): Promise<OwnLeftove
  * Remove a plan's items, each checked again first (`recheck`: the guard, a process started, the folder used since),
  * renamed, then deleted, as the regular clean-up does. Then each clone whose worktree went prunes its record.
  */
-export async function runOwnLeftovers(plan: OwnLeftoverPlan & { prune?: string[] }, recheck: (it: OwnLeftoverItem) => Promise<string | undefined>, git: GitRunner = runGit): Promise<CleanupRun> {
+export async function runOwnLeftovers(plan: OwnLeftoverPlan & { prune?: string[] }, recheck: (it: OwnLeftoverItem) => Promise<string | undefined>, git: GitRunner = runGit, borrowers?: Borrowers): Promise<CleanupRun> {
   const out: CleanupRun = { removed: [], failed: [], bytes: 0 };
   const prune = new Set(plan.prune ?? []);
-  for (const it of plan.items) {
+  await borrowersFirst(plan.items, borrowers, async (it, borrowed) => {
     const no = await recheck(it);
     if (no) {
       out.failed.push({ path: it.path, why: `refused: ${no}` });
-      continue;
+      return;
+    }
+    const kept = it.rule === 'leftover' ? undefined : await borrowed();
+    if (kept === AFTER_BORROWERS) return;
+    if (kept) {
+      out.failed.push({ path: it.path, why: `kept: ${kept}` });
+      return;
     }
     if ((await removeRenamed(it, out)) && it.clone) prune.add(it.clone);
-  }
+  });
   for (const c of prune) {
     // The record of a lost worktree can be all that names its commits: git drops them some time after the prune (w11008).
     // git leaves the record of a worktree that is still there alone.

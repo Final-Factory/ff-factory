@@ -143,6 +143,7 @@ import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admission
 import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
+import { Borrowers } from '../server/borrowers.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
 import { FfuBusyRetry } from './ffuBusyRetry.ts';
 import { FfuFloorRetry } from './ffuFloorRetry.ts';
@@ -2701,7 +2702,7 @@ export class Daemon {
       now: () => Date.now(),
       log: (line) => log(line),
     });
-    this.light = new LightFolders({ root: () => this.sandboxRoot(), onChange: () => this.reportSandboxes() });
+    this.light = new LightFolders({ root: () => this.sandboxRoot(), onChange: () => this.reportSandboxes(), borrowers: this.borrowers });
     if (cfg.root) {
       this.leavings = new SlotLeavings({
         root: cfg.root,
@@ -3313,7 +3314,7 @@ export class Daemon {
       plan: async () => planOwnLeftovers(await inputs()),
       run: async (plan: Awaited<ReturnType<typeof planOwnLeftovers>>) => {
         const i = await inputs();
-        return runOwnLeftovers(plan, ownRecheck({ guard: i.guard, busy: i.busy, host: i.host, alive: i.alive, low, procs: async () => (await this.procs()).map((p) => p.cmd) }));
+        return runOwnLeftovers(plan, ownRecheck({ guard: i.guard, busy: i.busy, host: i.host, alive: i.alive, low, procs: async () => (await this.procs()).map((p) => p.cmd) }), undefined, this.borrowers);
       },
     };
   }
@@ -3571,6 +3572,9 @@ export class Daemon {
   }
 
   /** What clean-up never touches on this machine: the clone, its sandboxes, the daemon's folder, Unity, and the temp folders of agents running now. */
+  /** Who borrows git objects from whom in the install folder, looked up once for all that a pass removes (w11049). */
+  private readonly borrowers = new Borrowers({ roots: () => [this.cfg.root, this.sandboxRoot(), ...this.agentTempRoots(), process.platform === 'win32' ? gitBashStrayRoot(agentTempRoot(this.cfg.tempDir)) : undefined], log: (line) => log(line) });
+
   private cleanupGuard(): CleanupGuard {
     const c = this.cfg;
     return {
@@ -3581,6 +3585,7 @@ export class Daemon {
         ...[keepGitBashTmp(this.bashTmp, [systemTempDir(), os.tmpdir(), ...this.agentTempRoots()])].filter((x): x is string => !!x),
       ],
       home: HOME,
+      borrowers: this.borrowers,
       // Before the portal's welcome nobody knows which stopped workers a request waits for (w1379): every worker folder stays.
       resumable: this.welcomed ? [...this.resumable].flatMap((id) => this.sessionTemps(id)) : this.agentTempRoots(),
       ...(this.welcomed && this.owners ? {} : { waitersUnknown: true }),
@@ -3676,7 +3681,7 @@ export class Daemon {
     if (process.platform !== 'win32' || !this.welcomed || !this.owners) return;
     const stray = gitBashStrayRoot(agentTempRoot(this.cfg.tempDir));
     if (!stray || !fs.existsSync(stray)) return;
-    const r = await sweepGitBashStray(stray, gitBashStrayTop(stray), (id) => this.sessionClosed(id), dryRun).catch((e) => {
+    const r = await sweepGitBashStray(stray, gitBashStrayTop(stray), (id) => this.sessionClosed(id), dryRun, this.borrowers).catch((e) => {
       log(`clean-up: the stray temp folder ${stray} could not be read: ${(e as Error).message}`);
       return undefined;
     });
@@ -3762,6 +3767,7 @@ export class Daemon {
       },
       log: (line) => log(`clean-up: ${line} (w10337)`),
       act: mode === 'on' && !dryRun,
+      borrowers: this.borrowers,
       seen: this.closedCloneSeen,
       until,
     }).catch((e) => log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`));
@@ -5643,7 +5649,7 @@ export class Daemon {
     if (!root || this.droppingRetired) return;
     this.droppingRetired = true;
     try {
-      const { gone, failed } = await this.sharedWrite(() => dropRetiredSlots(root), ffuSlotOwnedPaths(root));
+      const { gone, failed } = await this.sharedWrite(() => dropRetiredSlots(root, undefined, this.borrowers), ffuSlotOwnedPaths(root));
       if (gone.length) log(`ffu slots: deleted the folders of retired ${gone.join(', ')} (w10899)`);
       const why = failed.join('; ');
       if (why && why !== this.lastDropFail) log(`ffu slots: a retired slot's folder could not be deleted yet: ${why} (w10899)`);

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Borrowers } from '../server/borrowers.ts';
 import { removeTree, run } from '../server/proc.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { RETIRED_HELD } from '../server/lightCap.ts';
@@ -558,6 +559,8 @@ interface LightOptions {
   /** Every process's executable and working folder (procPlaces); undefined when they could not be read. */
   places?: () => Promise<ProcPlace[] | undefined>;
   onChange?: () => void;
+  /** The look for clones that borrow git objects from another (w11049). */
+  borrowers?: Pick<Borrowers, 'of'>;
 }
 
 /** The processes that run from `dir` or have it, or a folder in it, as their working folder. */
@@ -684,6 +687,9 @@ export class LightFolders {
     const only = o.retire ? await onlyHere(p, this.o.git) : [];
     if (only.length) throw new Error(`delete refused: light folder ${id} holds what a new clone would lack (${only.join('; ')}); nothing was deleted`);
     const held = o.retire ? await reposHeld(p, this.o.git) : [];
+    // Even one with all its work pushed lends its objects to clones elsewhere (w11049).
+    const lent = o.force ? undefined : await this.o.borrowers?.of(p);
+    if (lent) throw new Error(`delete refused: light folder ${id}: ${lent.why}; nothing was deleted`);
     const places = o.force ? [] : await (this.o.places ?? procPlaces)().catch(() => undefined);
     if (!places && o.retire) throw new Error(`delete refused: the programs running in light folder ${id} could not be read; nothing was deleted`);
     const pids = processesIn(p, places ?? []);
