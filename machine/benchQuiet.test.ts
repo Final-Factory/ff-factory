@@ -1412,12 +1412,16 @@ test("a CI job short of memory pauses other sessions' compiles and nothing else,
     assert.ok(!ENVS.get(p.pid)?.ci && !ENVS.get(p.pid)?.person);
   }
   assert.ok(m.suspended(202) && m.suspended(203) && !m.suspended(502));
-  assert.match(m.lines.at(-1)!, /ci-memory-23:32:\d\dZ: paused \d+ build tool process\(es\) of other sessions while a CI job is short of memory, up to 15 min/);
+  assert.match(m.lines.at(-1)!, /ci-memory-23:32:\d\dZ: paused \d+ build tool process\(es\) of other sessions while a CI job runs and there is no memory for them beside it, up to 15 min/);
   const ticket = ci.holder()!.ticket;
-  assert.equal(await tick(11), true, 'between the marks it stays');
+  assert.equal(await tick(11), true, 'between the marks they stay');
   assert.equal(ci.holder()!.ticket, ticket);
-  assert.equal(await tick(12), false);
-  assert.match(m.lines.at(-1)!, /\(the CI job ended or has memory again, w7737\)/);
+  // w10898: at the upper mark the first goes on, and the next once there is room for it too
+  assert.equal(await tick(12), true);
+  assert.ok(!m.suspended(101) && !m.suspended(102) && m.suspended(202) && m.suspended(300));
+  assert.match(m.lines.at(-1)!, /resumed \d+ process\(es\) \(its turn: there is memory for it/);
+  assert.equal(await tick(12), true, 'one more only with room for both');
+  assert.equal(await tick(20), false);
 
   assert.equal(await tick(3.5), true);
   t += PAUSE_CAP_MS;
@@ -1428,7 +1432,7 @@ test("a CI job short of memory pauses other sessions' compiles and nothing else,
   await tick(3.5);
   assert.ok(m.suspended(202));
   timed = undefined;
-  assert.equal(await tick(20), false);
+  assert.equal(await tick(20, 0), false);
   assert.match(m.lines.at(-1)!, /\(the turn ended, w7737\)/);
 });
 

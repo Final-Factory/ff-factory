@@ -565,12 +565,20 @@ w1832), the daemon:
   daemon.json `benchQuiet` "warn" only logs what it would pause (stage 1, #1862), "off" turns it off. Why: during
   w7664's turn on LothDesktop other sessions' cargo, clippy, a build.sh and a release ffu-server ran beside the timing
   (w7719); BEAST's log-only day (2026-12-03) would have paused up to 67 processes of 10 sessions in one turn.
-- **pauses workers' compiles for a CI job short of memory (w10817)**: not a turn, but the same pause. On a machine in
-  `machine/ciMemory.ts`'s `CI_MEMORY` (biscuit), while a CI job runs, no timed ticket is granted and less than 8 GB is
-  available, other sessions' cargo, rustc, clippy-driver, rustdoc and linkers are paused until 12 GB is available, the
-  job ends or 15 minutes pass. Live servers and tests keep running. The log and the worker's note name the ticket
-  `ci-memory-<time>` and say "a CI job is short of memory". On 2026-12-23 the kernel killed `check (Linux)`'s compile
-  there beside three workers' builds. ffu's build gate slows the CI build itself under 6 GB.
+- **lets a build start beside a CI job only when there is memory for it (w10817, w10898)**: not a turn, but the same pause.
+  On a machine in `machine/ciMemory.ts`'s `CI_MEMORY` (biscuit: 8 and 12 GB), while a CI job runs and no timed ticket is
+  granted, sessions' builds (cargo, rustc, clippy-driver, rustdoc, linkers) queue in the order they came. The next one goes
+  on when the available memory, less what the running builds may still grow by, leaves 8 GB after its own room (12 - 8 =
+  4 GB, less what it already holds, at least 2 GB). A later build never passes an earlier one. Below 8 GB every build
+  waits, and they go on again one by one. Once 8 GB is available, a build that waited 15 minutes goes whatever its room,
+  one such build at a time; its paused processes are resumed at 15 minutes in any case. Builds already running when a CI
+  job starts go on. A cargo that has started no compiler yet is not held (it may hold the package lock CI's cargo needs),
+  and live servers and tests keep running. The worker's note says "waits for memory beside a CI job (10.5 GB free, it
+  starts when 12.0 GB is there, 1 build ahead of it)"; the log names the ticket `ci-memory-<time>`. Why: on 2026-12-23 the
+  kernel killed `check (Linux)`'s compile there beside three workers' builds. Pausing and resuming all builds together
+  (w10817) stopped that, but on 2026-12-24 the paused compiles themselves held 6.4 to 10 GB, so memory stayed under 12 GB,
+  builds stood still about two thirds of the time, and CI's own tests waited 300 s each for memory. ffu's build gate slows
+  the CI build itself under 6 GB.
 - **holds the rest as before**: `unity start` queues (a shared ticket), builds, batch compiles and the editor's compiles,
   imports and tests wait for their shared turn, and the guard refuses new players and screen grabs (w1750).
   `unity-slot run` with no ticket of its own (`FF_BENCH_TICKETS=off`; one that cannot be taken stops the run) waits for another worker's

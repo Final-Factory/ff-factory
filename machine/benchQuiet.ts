@@ -125,6 +125,29 @@ export interface QuietHolder {
   /** Why it pauses, and why it stops, for the log and the paused session's note; unset, a timed run's. */
   why?: string;
   over?: string;
+  /** w10898: of these builds, the sessions that wait now and why; the others run. Unset, every one waits to the ticket's end. */
+  hold?: (builds: QuietBuild[]) => Map<string, string>;
+  /** With hold: memory is back, so a build that runs may be paused again for the whole cap (as a new ticket would allow). */
+  fresh?: boolean;
+}
+
+/** One session's compile tools (w10898): what they hold in memory, and whether a compiler or linker runs (not cargo alone). */
+export interface QuietBuild {
+  session: string;
+  heldGB: number;
+  compiling: boolean;
+}
+
+/** The picks by session, in the order of their lowest pid. */
+export function quietBuilds(picks: QuietPick[], memGB: Map<number, number>): QuietBuild[] {
+  const out = new Map<string, QuietBuild>();
+  for (const p of picks) {
+    const b = out.get(p.session) ?? { session: p.session, heldGB: 0, compiling: false };
+    b.heldGB += memGB.get(p.pid) ?? 0;
+    b.compiling ||= !p.image.startsWith('cargo');
+    out.set(p.session, b);
+  }
+  return [...out.values()];
 }
 
 export interface QuietPick {
@@ -390,6 +413,8 @@ export interface BenchQuietDeps {
   freshProcs?(): Promise<Proc[]>;
   /** FF_SESSION_ID and the other FF variables of these pids, with the CI flag (leftovers.ts readEnvs). */
   envOf(pids: number[]): Promise<Map<number, ProcEnv>>;
+  /** w10898: the resident memory of these pids, GB, for a holder that lets some builds run; one it cannot read is left out. */
+  memOf?(pids: number[]): Promise<Map<number, number>>;
   log(line: string): void;
   /** Suspend (resume false) or resume these processes, each checked to be the one meant (quietSignal.ts); any mode resumes. */
   signal?: QuietSignal;
@@ -579,7 +604,7 @@ export class BenchQuiet {
     if (gone.length) this.d.log(`bench quiet: ${this.pausedTicket}: ${gone.length} paused process(es) ended meanwhile: ${listOf(gone)}`);
   }
 
-  private emitBySession(list: QuietPaused[], action: 'suspended' | 'resumed', ticket: string | undefined, why: string) {
+  private emitBySession(list: QuietPaused[], action: 'suspended' | 'resumed', ticket: string | undefined, why: string | ((session: string) => string)) {
     if (!this.d.onEvent || !list.length) return;
     const bySession = new Map<string, QuietPaused[]>();
     for (const q of list) if (q.session) bySession.set(q.session, [...(bySession.get(q.session) ?? []), q]);
@@ -594,7 +619,7 @@ export class BenchQuiet {
         // w10355: how long they stood still, so a soak's worker can take it out of its numbers
         ...(action === 'resumed' ? { ms: Math.max(0, now - Math.min(...qs.map((q) => q.at))) } : {}),
         ...(ticket ? { ticket } : {}),
-        why,
+        why: typeof why === 'string' ? why : why(session),
       });
     }
   }
@@ -772,7 +797,20 @@ export class BenchQuiet {
         const e = this.envs.get(keyOf(p));
         if (e) envs.set(p.pid, e);
       }
-      const picks = cands.length ? quietPicks(procs, envs, h) : [];
+      let picks = cands.length ? quietPicks(procs, envs, h) : [];
+      let held: Map<string, string> | undefined;
+      if (h.hold) {
+        // a cargo with no compiler below it holds little, and may hold the package lock the CI job's cargo waits for
+        const compilers = picks.filter((p) => !p.image.startsWith('cargo'));
+        picks = picks.filter((p) => !p.image.startsWith('cargo') || compilers.some((c) => descendsFrom(c.pid, p.pid, procs)));
+        const mem = picks.length ? await this.d.memOf?.(picks.map((p) => p.pid)) : undefined;
+        held = h.hold(quietBuilds(picks, mem ?? new Map()));
+        if (h.fresh && enforce) {
+          const runs = new Set(picks.filter((p) => !held!.has(p.session)).map((p) => p.pid));
+          for (const p of procs) if (runs.has(p.pid) && !this.paused.has(keyOf(p))) this.first.delete(keyOf(p));
+        }
+        picks = picks.filter((p) => held!.has(p.session));
+      }
       if (!enforce) {
         this.warn(h, picks);
         return;
@@ -781,6 +819,15 @@ export class BenchQuiet {
       const t = this.now();
       const over = [...this.paused.entries()].filter(([, p]) => t - p.at >= PAUSE_CAP_MS).map(([k]) => k);
       if (over.length) await this.resume(over, `paused ${PAUSE_CAP_MS / 60_000} min, the cap`);
+      if (held) {
+        const go = [...this.paused.entries()].filter(([, p]) => !held!.has(p.session)).map(([k]) => k);
+        if (go.length) {
+          await this.resume(go, 'its turn: there is memory for it, or it waited long enough');
+          // paused again later, it gets its whole 15 minutes, as after a ticket's end
+          for (const k of go) if (!this.paused.has(k)) this.first.delete(k);
+          this.save();
+        }
+      }
       const cmdOf = new Map(procs.map((p) => [p.pid, p.cmd]));
       const pausedPids = new Set([...this.paused.values()].map((p) => p.pid));
       let fresh = picks.filter((p) => {
@@ -853,7 +900,7 @@ export class BenchQuiet {
         this.d.log(
           `bench quiet: ${h.ticket}: paused ${done.length} build tool process(es) of other sessions ${h.why ? `while ${h.why}, up to` : "to the turn's end or"} ${PAUSE_CAP_MS / 60_000} min (w7737): ${listOf(done)}`,
         );
-        this.emitBySession(done, 'suspended', h.ticket, `${h.why ?? 'timed run'}, up to ${PAUSE_CAP_MS / 60_000} min`);
+        this.emitBySession(done, 'suspended', h.ticket, (session) => `${held?.get(session) ?? h.why ?? 'timed run'}, up to ${PAUSE_CAP_MS / 60_000} min`);
       }
     } catch (e) {
       this.d.log(`bench quiet: ${this.d.holder()?.ticket ?? '-'}: ${(e as Error).message}`);
