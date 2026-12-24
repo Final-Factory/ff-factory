@@ -23,7 +23,7 @@ import { holdReason, placeId, type Computer, type ExclusionMode, type PlacementP
 import type { WorkItem } from '../shared/types.ts';
 import { barredWorkOf } from '../shared/capacity.ts';
 import { workBarText } from '../shared/workSettings.ts';
-import { excludedMachinesFromText } from './timedLegPlace.ts';
+import { excludedMachinesFromText, withoutSetupPhrases } from './timedLegPlace.ts';
 
 export type ExclusionReasonKind = 'crash-hold' | 'machine-hold' | 'config' | 'capability' | 'person' | 'failed-leg' | 'subject';
 
@@ -78,7 +78,7 @@ const hhmm = (iso: string) => `${iso.slice(11, 16)}Z`;
 function personSaysNot(text: string | undefined, machine: string): boolean {
   if (!text) return false;
   const m = machine.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(String.raw`\b(?:not|never|no|avoid|except|without|off)\b[^.;\n]{0,40}\b${m}\b`, 'i').test(text);
+  return new RegExp(String.raw`\b(?:not|never|no|avoid|except|without|off)\b[^.;\n]{0,40}\b${m}\b`, 'i').test(withoutSetupPhrases(text));
 }
 
 type Subject = Pick<WorkItem, 'id' | 'constraints' | 'notes' | 'needs' | 'pair'> & Partial<Pick<WorkItem, 'title' | 'brief' | 'timedLeg' | 'timedMark' | 'machinePin'>>;

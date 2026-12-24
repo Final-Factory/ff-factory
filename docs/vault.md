@@ -181,7 +181,17 @@ orchestrators get no vault tool; `system_status` gets one summary line.
 | `github-app` (w1519) | a GitHub App's private key (the `.pem` file), with its App ID and the accounts whose installations are used; added on the vault page with the `.pem` file chosen in the browser (or `--app-id`, `--app-owners`) | never to a run: the portal mints the app's installation tokens and a run's git and gh use them for the repositories it is installed on ([github-apps.md](github-apps.md)); the name may not start `vault-` or `host-` |
 
 **Grants.** Each entry names the roles it serves (`workers`, `standing`), the machines (`*` or ids), an owner (a portal
-user id) and who may use it: `share: owner` (only work its owner asked for, the default) or `share: anyone`.
+user id) and who may use it: `share: owner` or `share: anyone` (everyone's work). A `claude` or `antigravity` entry added in
+the portal is `anyone` unless its adder says otherwise (w10804); any other kind, and one added with `fffctl`, is `owner`.
+An `owner` entry serves work its owner asked for; a `claude` or `github` one also serves the work of a person whose pool
+setting names that owner (w1717, section 4: lothsahn's work runs on ben's pool this way), so naming a pool is not a second
+permission its owner gives. A pool setting of `vault:<name>` reaches an `owner` entry only for its own owner. One exception
+is the portal's own setting: `orchestrator.agySignIn` (section 16) puts every coordinator on the one Google sign-in it names.
+
+**Who changes an entry's sharing (w10948).** Only the entry's owner or the admin changes its owner, `share`, roles or machines,
+or switches it back on (`PATCH /api/vault/<name>`, `sharingChanges` in `server/vault.ts`): another portal owner gets a 403
+that names the owner. Another portal owner may still correct its email, switch it off, rotate it and remove it. An entry with
+no owner is any portal owner's to manage. Before, only a Claude entry's owner field was guarded (w8926).
 
 ## 3. Distribution
 
@@ -2177,6 +2187,18 @@ how it was read: pools (`Vault.pools`, system_status, `fffctl vault list`) liste
 
 ## 17. Claude sign-ins lent from the main portal to project cells (w8926)
 
+**Now (w10805, w10948).** Lending is **on by default for every project** with a cell, whoever owns the project (ben,
+2026-12-23: the shared pool serves every project, with an opt-out per project and per owner):
+
+| Entry | Goes to | Serves there |
+|---|---|---|
+| `share: anyone` | every project | everyone in it |
+| `share: owner` | only projects where its owner holds a role (owner or member) | its owner, and whoever's pool setting names them |
+
+Three things take an entry out: its **owner's own switch** for that project (any project, one they hold no role in included), the
+**admin's limit** on the project (`ProjectRecord.pool`: `off`, or an `allowlist` of entry names), and, for a cell on another
+machine, the entry's **machines** grant. The rest of this section is how it works, and why it was built.
+
 ben, 2026-12-09 (w8926): an owner signs in to Claude once, on the main portal (the hub), and each project cell they own runs
 their orchestrator and workers on that account, with no token pasted into the cell's vault.
 
@@ -2185,7 +2207,7 @@ Google sign-in for agy) are lent with their Claude entries, by the same switch: 
 means `claude`, so an older hub's push reads as before), the cell checks the bundle as `agyBundleProblem` does (up to
 `AGY_BUNDLE_MAX`, where a Claude token keeps its 4096 limit) and keeps it as an `antigravity` entry with `fromHub`, and the
 cell's agy runs (`Vault.agyFor`, config `agentProvider`) take it like one signed in there. So Ben signs in to Google once, on
-the hub, and a project cell he lends to (Wingman) runs on it. Like a Claude entry it keeps the hub's `share`: an `owner`
+the hub, and the project cells (Wingman) run on it. Like a Claude entry it keeps the hub's `share`: an `owner`
 sign-in serves only its owner's sessions (`agyFor` takes the session's person, not their Claude pool setting), so another
 member's agy runs there need their own sign-in or one shared with anyone. A cell on code older than w8912 refuses a push
 carrying one (a bundle is over its 4096 limit) and keeps what it had until it updates.
@@ -2193,19 +2215,20 @@ carrying one (a bundle is over its 4096 limit) and keeps what it had until it up
 **What goes where** (`server/claudeLending.ts`, `Vault.lendable`, `Vault.syncFromHub`):
 
 - The hub keeps each person's choice per project in `data/claude-lending.json` (`{version: 1, choices: {person: {project:
-  boolean}}}`). Settings → Vault on the main portal shows "Your Claude sign-in in your projects": one switch per project with
-  a cell that the signed-in person owns, the entries that go, and "(the default)" until they choose; Default forgets the
-  choice.
-- Only an owner of a project lends to it, and **only by their own switch: the default is off for everyone, the admin
-  too**. The request allowed "on by default for Ben's own projects" if that was safe; it is not: the admin holds every
-  project as owner (`auth.ts` `projectRole`), so that default meant every cell, a project added later on another machine
-  (Legal on m5) included, would get his tokens with no click (w8926's adversarial review, finding 1). A member's choice
-  lends nothing; Lothsahn's pool, or any other owner's, moves only by that owner's switch.
-- What a cell gets (`lentFor`): each lending owner's enabled `claude` entries, never one the hub was itself lent. A remote
-  cell (one on another machine) gets only entries whose machines grant is `*` or names that cell's `cell.machine`; a cell on
+  boolean}}}`). Settings → Vault on the main portal shows "Your Claude and Google sign-ins in the projects": one switch per
+  project with a cell, whoever owns it, the entries that go, and "(the default)" until they choose; Default forgets the choice.
+  `GET` and `PUT /api/vault/lending` answer a portal owner, and a member who owns a `claude` or `antigravity` entry.
+- **The default is on** (w10805). w8926 had it off for everyone, because the admin holds every project as owner and so a
+  project added later on another machine would get his tokens with no click; ben chose that on 2026-12-23. A person's choice
+  covers their own entries only.
+- What a cell gets (`lentFor`): each owner's enabled `claude` and `antigravity` entries by the table above, never one the hub was itself lent. A remote
+  cell (one on another machine) gets only entries whose machines grant is `*` or names that cell's `cell.machine` or one of its worker machines; a cell on
   the hub's VM holds them where the hub does. When the hub's own key is not loaded or one of the entries does not open,
   the hub sends that cell nothing (said once in its log), never a short list: a key problem on the hub must not take the
   tokens from every project's runs.
+- **Usage goes with the entries** (`PUT /internal/account-state`, w10805): names, emails, meters and limits, no secret, and only
+  of the entries that cell gets. When the hub cannot read its vault it cannot tell which those are, and sends no usage at all
+  (w10948; it sent every account's before).
 - The hub sends the list as `PUT /internal/claude` (`{entries: [{id, name, owner, email?, share, roles, machines, value}]}`)
   with the people and settings pushes (`CellProxy.pushCell`): at start, every 15 s when it changed, every ten minutes
   anyway, at once on a vault change or a switch. It keeps only a SHA-256 of what it sent and never logs the body. A cell
@@ -2215,20 +2238,20 @@ carrying one (a bundle is over its 4096 limit) and keeps what it had until it up
   one with no vault key 503: neither is ever sent a token. A failed push asks again with a probe.
 - **Archiving takes them back.** An archived project gets no pushes, so the admin's archive sends its cell an empty list
   first (`CellProxy.takeBackClaude`); if the cell does not answer, the hub logs it, and the entries are rotated on the hub.
-- **Only an entry's owner (or the admin) gives a Claude entry to someone else** (`PATCH /api/vault/<name>` with `owner`):
-  the owner now decides where it is lent, so a relabel by another Final Factory owner would move the token to their cells.
+- **Only an entry's owner (or the admin) changes its sharing** (section 2): a relabel, or a wider share, by another Final
+  Factory owner would move the token to other people's work and projects.
 - The cell checks the body (`checkLentBody`: at most 32 entries, each field typed and bounded) and makes its hub entries
   exactly that list (`syncFromHub`), under its file lock in one write, and writes nothing when nothing changed. Each entry
-  is checked as a typed add is (`valueProblem`, `checkGrant`, a value already held under another name), and its owner must
-  be an owner of the cell's project (the cell's own people, from `/internal/people`): an entry failing a check is refused
+  is checked as a typed add is (`valueProblem`, `checkGrant`, a value already held under another name), and the owner of a
+  `share: owner` entry must hold a role in the cell's project (the cell's own people, from `/internal/people`): an entry failing a check is refused
   and named in the answer and the cell's log, never its value.
 - On the cell such an entry carries `fromHub: {id, adopted?}` and shows "Lent by the main portal…" in place of Rotate,
   Change and Remove; the API refuses those with 409 (the next push would undo them anyway). `fffctl` on the cell's machine
   still can, as a repair; the next push sets the entry back.
 
 **The copies pasted into cells before** (BEAST, measured 2026-12-09: `ben-factory` held vault-ben-1 and vault-ben-github,
-`lens-factory` vault-ben-1 to 3 and vault-ben-github, `math-factory` ben-main-ultra; Wingman's vault was empty). Nothing changes
-in a cell until its owner switches lending on there. The first push after that **takes them over**, with nothing lost: an
+`lens-factory` vault-ben-1 to 3 and vault-ben-github, `math-factory` ben-main-ultra; Wingman's vault was empty). The
+first push to a cell **takes them over**, with nothing lost: an
 enabled local `claude` entry of the same owner with the same value, or with the same name when both carry the same account
 email, becomes the hub's entry (`adopted`), keeps its name, so a run, a cap or a pin naming it still works, and takes the
 hub's grant (and, for a name match, its value). Any other same-name entry (another owner's, one with no email to prove its
@@ -2238,8 +2261,8 @@ never touched. When the owner stops lending (or removes the entry on the
 hub), an adopted entry goes with the rest: the owner took it back.
 
 **Checking a cell runs on a lent sign-in** (w8926, measured on Wingman, 2026-12-10). A throwaway member login does not test
-it: lent entries keep the hub's `share` (`owner` for vault-ben-1 and -3), so only their owner's orchestrator, or someone
-billed to the owner's pool, runs on them. Read the cell's own files on its machine instead, read-only and with no values:
+it: lent entries keep the hub's `share`, and an `owner` one runs only its owner's work, or that of someone billed to the
+owner's pool. Read the cell's own files on its machine instead, read-only and with no values:
 each orchestrator in its `data/state.json` names its `account` as `token:<12 hex>`, which is the `fingerprint` of the
 `data/vault.json` entry it ran on, and an entry from the hub carries `fromHub`. Then check that the `lastResultAt` of the
 owner's personal orchestrator and the dispatcher is after the cell's `w8926: the hub's Claude entries: added …` line, and that
@@ -2253,13 +2276,13 @@ disabled copies and tokens sent to cells that cannot take them were fixed as abo
 covers the method, path, time and nonce but not the body (true of every `/internal` call; the channel to a remote cell runs
 inside the tailnet's WireGuard), and `cell.machine` is a label the admin types.
 
-**Threat model.** A remote cell runs on another machine and is treated as untrusted: it is sent only what its owners chose to
-lend it and what their machines grants allow on its machine, and the hub takes nothing from it (the push is one way; the
+**Threat model.** A remote cell runs on another machine and is treated as untrusted: it is sent only what the table above
+gives it, less what an owner or the admin left out and what the machines grants keep off its machine, and the hub takes nothing from it (the push is one way; the
 cell's answer is names and counts, logged by the hub as counts). A cell compromised on its machine holds the tokens it was
 lent, as it held the pasted copies before: switching the project off, or rotating the entry on the hub, is the way back.
 
 **Final Factory cell vault key and `agy-ben` single-owner rule (w8946, H4).** When Final Factory moves into `/p/final-factory/`:
 
 - **No re-sealing (`--copy-vault-key`):** Vault AES-256-GCM AAD binds only to `ffvault1|id|kind` (`server/vault.ts`), not to file path or portal. `fff-cell create final-factory --copy-vault-key` copies `/etc/fff/vault.key` to `/etc/fff/cells/final-factory/vault.key` (`0600 root:root`), so `server/h4FinalFactoryCell.ts` splits `vault.json` entries byte-for-byte without unsealing any secret.
-- **Plain Claude copies:** Migrated Claude tokens stay plain entries (no `fromHub`, `claude-lending.json` untouched). `Vault.syncFromHub` only manages `fromHub` entries, so lending stays off unless an owner turns it on later (at which point fingerprint adoption takes over cleanly).
-- **`agy-ben` single owner:** `server/agyAccounts.ts` runs `agy usage` and rotates Google's refresh token when `!entry.fromHub`, so two plain copies would race each other. `h4FinalFactoryCell.ts` places `agy-ben` in one vault only (`--agy-owner hub|final-factory`, default `hub`; lending can still share it to cells with `fromHub` if enabled later).
+- **Plain Claude copies:** Migrated Claude tokens stay plain entries (no `fromHub`, `claude-lending.json` untouched). `Vault.syncFromHub` only manages `fromHub` entries; lending is on by default (w10805), so the hub's first push takes over a copy with the same fingerprint.
+- **`agy-ben` single owner:** `server/agyAccounts.ts` runs `agy usage` and rotates Google's refresh token when `!entry.fromHub`, so two plain copies would race each other. `h4FinalFactoryCell.ts` places `agy-ben` in one vault only (`--agy-owner hub|final-factory`, default `hub`; lending shares it to cells with `fromHub`).

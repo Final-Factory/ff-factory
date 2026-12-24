@@ -241,10 +241,10 @@ test('w10285: biscuit memory admission holds Unity player builds during check-or
   const base = { platform: 'linux' as const, procs: [] as Proc[], requests: [req], places: [], limit: 1, now: NOW };
 
   // 03:31:37Z: check-oracle running on ffu-biscuit (ciJobs: 1), 22.7 of 26.5 GB free, swap 3.8 of 8.0 GB free.
-  // Needs 10 (Unity) + 10 (CI) + 4 (reserve) = 24 GB > 22.7 GB -> HELD in queue.
+  // Needs 60% of 26.5 GB (Unity and the reserve, w10901) + 10 (CI) = 25.9 GB > 22.7 GB -> HELD in queue.
   const at0331 = assess({ ...base, ramPct: 14, memFreeGB: 22.7, memTotalGB: 26.5, swapFreeGB: 3.8, swapTotalGB: 8.0, ciJobs: 1 });
   assert.deepEqual(at0331.grant, []);
-  assert.match(at0331.waiting[0]!.why, /22\.7 GB RAM free with 1 CI job running.*needs 24 GB/);
+  assert.match(at0331.waiting[0]!.why, /22\.7 GB memory free, 25\.9 GB needed \(.*10 GB for 1 CI job\)/);
 
   // 03:38:28Z: 10.6 of 26.5 GB free (60% RAM used), check-oracle running -> HELD.
   const at0338 = assess({ ...base, ramPct: 60, memFreeGB: 10.6, memTotalGB: 26.5, swapFreeGB: 1.7, swapTotalGB: 8.0, ciJobs: 1 });
@@ -257,7 +257,7 @@ test('w10285: biscuit memory admission holds Unity player builds during check-or
   const afterCi = assess({ ...base, ramPct: 14, memFreeGB: 22.7, memTotalGB: 26.5, swapFreeGB: 3.8, swapTotalGB: 8.0, ciJobs: 0 });
   assert.deepEqual(afterCi.grant, ['r1']);
 
-  // On a 64 GB host (e.g. BEAST/LothDesktop) with 35 GB free and 1 CI job -> GRANTED (35 >= 24 GB).
+  // On a 64 GB host (e.g. BEAST/LothDesktop) with 35 GB free and 1 CI job -> GRANTED (35 >= 28 GB).
   const bigHost = assess({ ...base, ramPct: 45, memFreeGB: 35.0, memTotalGB: 64.0, ciJobs: 1 });
   assert.deepEqual(bigHost.grant, ['r1']);
 });
@@ -277,7 +277,7 @@ test('w10285: placement avoids biscuit for new game/build work while a CI job is
     ciBusy: 1,
   };
   assert.equal(hasRoom(biscuit), false);
-  assert.ok(busyReasons(biscuit).some((r) => /10\.6 GB RAM free with 1 CI job running/.test(r)));
+  assert.ok(busyReasons(biscuit).some((r) => /10\.6 GB memory free, 24\.0 GB needed \(.*1 CI job/.test(r)));
 
   // Without CI running, biscuit has room.
   assert.equal(hasRoom({ ...biscuit, ciBusy: 0 }), true);
