@@ -1,5 +1,5 @@
 import type { RunResult } from '../server/proc.ts';
-import { approvedRemote, guardRemote } from '../server/remoteGuard.ts';
+import { approvedRemote } from '../server/remoteGuard.ts';
 import { gitFolderOf, isolatedFetch, type RawGit } from '../server/isolatedFetch.ts';
 import { scratchFor } from '../server/baseFetch.ts';
 
@@ -26,24 +26,6 @@ type Git = (args: string[], opts?: { timeoutMs?: number; signal?: AbortSignal })
 
 /** A fetch that moves under 1 KB/s for a minute gives up, so a stalled server does not hold the main clone's lock. */
 const SLOW = ['-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=60'];
-
-/**
- * w7773 (w7748's review of #1861): the w6099 check before the daemon fetches the store. While the store lock is off or warn
- * a worker can write the store's config; a remote.origin.url, or a url.<x>.insteadOf that rewrites it, pointing at a bare
- * repository on the disk would make the daemon's fetch run that repository's git-upload-pack in the daemon's own, unfenced
- * process. `git remote get-url` applies insteadOf, so both are seen. Returns the refusal, or undefined to go on.
- */
-export async function guardStoreOrigin(git: Git, what: string, signal?: AbortSignal): Promise<string | undefined> {
-  // A read git refused says why (the git fence, w5573, refuses every call in a repository whose own config sets
-  // url.<x>.insteadOf): that reason goes with the refusal, so the warning names what to remove.
-  let why: string | undefined;
-  const refused = await guardRemote(async (args) => {
-    const r = await git(args, { signal, timeoutMs: 60_000 });
-    if (r.code !== 0) why ??= short(r);
-    return r.code === 0 ? r.stdout : undefined;
-  }, what);
-  return refused && why ? `${refused} (git said: ${why})` : refused;
-}
 
 const short = (r: RunResult) => (r.stderr || r.stdout).trim().split('\n').slice(-3).join(' | ').slice(0, 400) || `exit ${r.code}`;
 

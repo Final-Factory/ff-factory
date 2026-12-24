@@ -5,7 +5,7 @@ import path from 'node:path';
 import { run } from '../server/proc.ts';
 import { DEFAULT_HANG, bridgeInfo, bridgePing, bridgeUpSince, editorVerdict, restartAllowed, type HangThresholds } from '../server/unityHang.ts';
 import { closeWindow, decide, decideClose, describeDialog, findClosable, findDialogs, listWindows, mainWindow, parsePsJson, pressButton, sceneFilesUnchanged, type Dialog } from '../server/watchdog.ts';
-import { ensureBurstPrefOn, linuxPrefsPath, realBurstPrefDeps } from './burstPref.ts';
+import { ensureBurstPrefOn, realBurstPrefDeps } from './burstPref.ts';
 import { editorStatusDir } from './editorHome.ts';
 import { startHostLoadSampler } from './hostLoad.ts';
 import { scoped } from './linuxScope.ts';

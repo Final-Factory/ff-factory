@@ -177,9 +177,6 @@ export function winUsageScript(statePath?: string): string {
   ].join('\n');
 }
 
-/** The Windows probe without a CPU state file (each sample's window is the 2 s it waits). */
-export const WIN_USAGE_SCRIPT = winUsageScript();
-
 export interface PlatformProbeData {
   disks?: UsageDisk[];
   thermal?: UsageThermal[];

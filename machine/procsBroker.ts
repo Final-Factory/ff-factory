@@ -156,22 +156,31 @@ export class ProcsBroker {
       const now = (this.d.now ?? Date.now)();
       let n = 0;
       // w5615: the mailbox itself and each sandbox's subfolder (procsMailbox).
-      const dirs = [this.d.dir];
-      for (const e of fs.readdirSync(this.d.dir, { withFileTypes: true }))
-        if (e.isDirectory()) dirs.push(path.join(this.d.dir, e.name));
-      for (const dir of dirs) {
-        let names: string[] = [];
-        try {
-          names = fs.readdirSync(dir);
-        } catch {
-          continue;
-        }
+      // w10826: async readdir off the event loop and avoid scanning the top dir twice.
+      const topEntries = await fs.promises.readdir(this.d.dir, { withFileTypes: true });
+      const topNames: string[] = [];
+      const subDirs: string[] = [];
+      for (const e of topEntries) {
+        if (e.isDirectory()) subDirs.push(path.join(this.d.dir, e.name));
+        else topNames.push(e.name);
+      }
+      const subLists = await Promise.all(
+        subDirs.map(async (dir) => {
+          try {
+            return { dir, names: await fs.promises.readdir(dir) };
+          } catch {
+            return { dir, names: [] as string[] };
+          }
+        }),
+      );
+      const scans = [{ dir: this.d.dir, names: topNames }, ...subLists];
+      for (const { dir, names } of scans) {
         for (const name of names) {
           const f = path.join(dir, name);
           if (/^ans-[\w-]+\.json$/.test(name) || name.endsWith(".tmp")) {
             // A worker that never read its answer (it timed out and went): removed after a while.
             try {
-              if (now - fs.statSync(f).mtimeMs > STALE_MS) rm(f);
+              if (now - (await fs.promises.stat(f)).mtimeMs > STALE_MS) rm(f);
             } catch {
               // taken meanwhile
             }
@@ -182,8 +191,12 @@ export class ProcsBroker {
           let text: string;
           let age = 0;
           try {
-            text = fs.readFileSync(f, "utf8");
-            age = now - fs.statSync(f).mtimeMs;
+            const [content, st] = await Promise.all([
+              fs.promises.readFile(f, "utf8"),
+              fs.promises.stat(f),
+            ]);
+            text = content;
+            age = now - st.mtimeMs;
           } catch {
             continue;
           }

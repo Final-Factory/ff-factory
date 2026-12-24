@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { BenchWarning } from '../shared/types.ts';
 import { benchLockDir, pidAlive } from './benchLock.ts';
-import { benchQueueDir, queueTickets } from './benchQueue.ts';
+import { benchQueueDir, queueTickets, type QueueTicket } from './benchQueue.ts';
 
 type CheckoutState = Pick<BenchWarning, 'dirty' | 'unpushed' | 'branch'> | undefined;
 
@@ -42,11 +42,11 @@ export async function checkoutState(cwd: string | undefined, git?: (args: string
 const seen = new Map<string, { done: boolean; state?: CheckoutState }>();
 
 /** The warned holders in this machine's bench queue: granted, unrevoked, with a worker session and a `warned` deadline. */
-export function readBenchWarnings(root: string | undefined, alive: (pid: number) => boolean = pidAlive, state: (cwd: string | undefined) => Promise<CheckoutState> = checkoutState): BenchWarning[] {
+export function readBenchWarnings(root: string | undefined, alive: (pid: number) => boolean = pidAlive, state: (cwd: string | undefined) => Promise<CheckoutState> = checkoutState, tickets?: QueueTicket[]): BenchWarning[] {
   if (!root) return [];
   const lock = benchLockDir(root);
   const out: BenchWarning[] = [];
-  for (const t of queueTickets(lock, alive)) {
+  for (const t of tickets ?? queueTickets(lock, alive)) {
     if (!t.granted || t.revoked || !t.session) continue;
     let lim: { deadline?: number; warned?: number; why?: string; release?: string } | undefined;
     try {

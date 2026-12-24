@@ -850,9 +850,6 @@ export function fillUvClone(own: string, cloneDir: string, forWhom: string, o: {
   })();
 }
 
-/** The uv cache buckets the agents' `uvx --offline` installs from (measured, uv 0.13.10: without `simple-v*` it fails offline). */
-export const UV_CACHE_COPY_BUCKETS = /^(archive|wheels|simple)-v\d+$/;
-
 /**
  * w8101 (r422 findings 1 and 6): how a command that writes a cache workers can write runs with those workers' own rights,
  * or why it cannot. A folder a worker swaps for a link between a check and a write then sends the write, or a delete,
