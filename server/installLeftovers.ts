@@ -16,7 +16,7 @@ import { bootFor, lockDeadSinceBoot, oursFor } from '../machine/pids.ts';
 import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine/benchRunners.ts';
 import { FFU_SLOTS_DIR, readSlotState, readSlotStateStrict } from '../machine/ffuSlots.ts';
 import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
-import { redactSecrets } from './secrets.ts';
+import { redactTokenShapes } from '../shared/secretShapes.ts';
 
 /**
  * Leftovers inside the install folder (w899, docs/self-recovery.md "Install-folder leftovers"): what w876 had to remove
@@ -1669,6 +1669,11 @@ export async function planInstallLeftovers(o: {
   ctx?: StaleContext;
   procs?: ProcLite[];
   /**
+   * Masks secrets in a command line before it is cut for a log line: the daemon gives its own, which knows its environment's
+   * values too. Not imported here: server/secrets.ts brings the agent SDK, and scripts CI runs with no packages import this file.
+   */
+  mask?: (text: string) => string;
+  /**
    * Each process's executable and working folder (w6240, server/procPlaces.ts; tests pass a list). Read once, only when an ffu
    * slot's target is judged; undefined from the reader keeps the slots' targets.
    */
@@ -1892,7 +1897,7 @@ export async function planInstallLeftovers(o: {
     }
     const user = await procMentioning(dir);
     if (user) {
-      closedKept.set(dir, `process ${user.pid} names it: ${redactSecrets(user.cmd).slice(0, 160)}`);
+      closedKept.set(dir, `process ${user.pid} names it: ${(o.mask ?? redactTokenShapes)(user.cmd).slice(0, 160)}`);
       return true;
     }
     const mins = s.closedSessionMinutes || 15;

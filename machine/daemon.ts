@@ -2894,6 +2894,7 @@ export class Daemon {
                 ctx: this.staleCtx,
                 procs: await this.procs().catch(() => undefined),
                 self: [process.pid, process.ppid],
+                mask: redactSecrets,
                 // Below the soft threshold (or asked), stopped sessions' caches go after minutes, not a day (w1813).
                 low,
                 ...this.aboveFfuFloor(),
@@ -2924,6 +2925,7 @@ export class Daemon {
                 ctx: this.staleCtx,
                 procs: await this.procs().catch(() => undefined),
                 self: [process.pid, process.ppid],
+                mask: redactSecrets,
                 scope: 'cargo-cap',
                 skipFfuSlots: runnerFirstSettings(this.cfg).ffuFirstSweepMode === 'on',
                 closed: this.closedSessionDirs(),

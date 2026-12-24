@@ -207,3 +207,17 @@ test('w10985: the daemon says why an old folder is not judged, and says nothing 
   assert.equal(lines.length, 1);
   assert.match(lines[0]!, /not judged closed/);
 });
+
+test('w10985: the scripts CI runs before npm ci still load without a package', () => {
+  // A script that imports the clean-up must not reach the agent SDK through it (the commit identity check, #2605).
+  const root = path.resolve(import.meta.dirname, '..');
+  const seen = new Set([path.join(root, 'scripts/check-identity.ts')]);
+  for (const f of seen) {
+    for (const m of fs.readFileSync(f, 'utf8').matchAll(/^(?:import|export)\s+(?!type\b)[^;]*?from\s+'([^']+)'/gm)) {
+      const x = m[1]!;
+      assert.ok(x.startsWith('.') || x.startsWith('node:'), `${path.relative(root, f)} imports the package ${x}`);
+      if (x.startsWith('.')) seen.add(path.resolve(path.dirname(f), x));
+    }
+  }
+  assert.ok(seen.size > 3);
+});
