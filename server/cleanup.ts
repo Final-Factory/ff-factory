@@ -1443,28 +1443,35 @@ export async function expandDir(dir: string): Promise<string[]> {
  * entries, Temp, Logs or UserSettings. An editor has it open while Temp/UnityLockfile exists: never listed.
  * A Library that is a link (a ParrelSync clone sharing another's) is never listed either.
  */
-export async function staleUnityLibraries(roots: string[], minDays: number, now = Date.now(), depth = 3): Promise<{ path: string; days: number }[]> {
+export async function staleUnityLibraries(roots: string[], minDays: number, now = Date.now(), depth = 3, stop?: () => boolean): Promise<{ path: string; days: number }[]> {
   const out: { path: string; days: number }[] = [];
   const skip = /^(\.|node_modules$|appdata$|library$|temp$|logs$|packages$|assets$)/i;
   const mtime = async (p: string) => (await fs.promises.lstat(p).catch(() => undefined))?.mtimeMs ?? 0;
   const visit = async (dir: string, left: number) => {
-    if (guardedMediaFolder(dir, roots)) return;
+    if (stop?.() || guardedMediaFolder(dir, roots)) return;
     const lib = path.join(dir, 'Library');
     if (fs.existsSync(path.join(dir, 'ProjectSettings', 'ProjectVersion.txt'))) {
       const st = await fs.promises.lstat(lib).catch(() => undefined);
       if (!st?.isDirectory() || isLink(lib) || fs.existsSync(path.join(dir, 'Temp', 'UnityLockfile'))) return;
       let newest = Math.max(st.mtimeMs, await mtime(path.join(dir, 'Temp')), await mtime(path.join(dir, 'Logs')), await mtime(path.join(dir, 'UserSettings')));
-      for (const n of await fs.promises.readdir(lib).catch(() => [] as string[])) newest = Math.max(newest, await mtime(path.join(lib, n)));
+      for (const n of await fs.promises.readdir(lib).catch(() => [] as string[])) {
+        if (stop?.()) return;
+        newest = Math.max(newest, await mtime(path.join(lib, n)));
+      }
       const days = Math.floor((now - newest) / 86_400_000);
       if (days >= minDays) out.push({ path: lib, days });
       return;
     }
     if (left <= 0) return;
     for (const e of await homeWalkEntries(dir, { roots })) {
+      if (stop?.()) return;
       if (e.isDirectory() && !skip.test(e.name)) await visit(path.join(dir, e.name), left - 1);
     }
   };
-  for (const r of [...new Set(roots)]) await visit(r, depth);
+  for (const r of [...new Set(roots)]) {
+    if (stop?.()) break;
+    await visit(r, depth);
+  }
   return out;
 }
 
@@ -2158,6 +2165,9 @@ export const ROOM_LINE_MARGIN_GB = 5;
 /** w10337: between the soft threshold and the FFU line, a pass that freed less than this is repeated only this often. */
 export const ROOM_PASS_WORTH_BYTES = GB;
 export const ROOM_IDLE_PASS_MINUTES = 60;
+/** w9235: on a paused machine a low-space pass is repeated only this often, or sooner once free space fell by PAUSED_FALL_BYTES. */
+export const PAUSED_LOW_PASS_MINUTES = 60;
+export const PAUSED_FALL_BYTES = GB;
 /** The free space under which a pass runs early and by the low rules: the soft threshold, or the FFU line above it (w10337). */
 export function passLineBytes(s: { softFreeGB: number; room?: { lineGB: number; floorGB: number } }, totalBytes: number | undefined): number {
   const soft = softFreeBytes(s.softFreeGB, totalBytes);
@@ -2276,7 +2286,7 @@ export interface CleanupRunnerDeps {
   /** The hour of day (0-23) at `ms` on this machine, for the nightly stale pass (tests pin it). Default: local time. */
   localHour?: (ms: number) => number;
   /** Unity Libraries worth reporting (staleUnityLibraries past the report age). */
-  stale?(): Promise<{ path: string; days: number }[]>;
+  stale?(stop?: () => boolean): Promise<{ path: string; days: number }[]>;
   /** The pass's full record, for the log file. */
   log(entry: object): void;
   /**
@@ -2288,6 +2298,11 @@ export interface CleanupRunnerDeps {
   hold?(): string | undefined;
   /** Below this much free space a hold no longer defers a pass (the pool's disk_warn_gb + 5 GB). Absent: a hold always defers. */
   holdFloorGB?(): number | undefined;
+  /**
+   * w9235: the machine is paused. Only low space starts a pass then, at most every PAUSED_LOW_PASS_MINUTES while free space
+   * holds; the hourly pass waits for the unpause.
+   */
+  paused?(): boolean;
   /** A pass a hold deferred, said once per held stretch (the clean-up log shows why no pass ran). */
   deferred?(why: string): void;
   /** The machine's worker install folder (w896): clean-up deletes only inside it; the notice says so. Absent: none (the portal's host). */
@@ -2440,6 +2455,12 @@ export class CleanupRunner {
     return undefined;
   }
 
+  private dueWhilePaused(trigger: 'hourly' | 'low-space', freeBytes: number | undefined): boolean {
+    if (trigger !== 'low-space') return false;
+    if (this.last?.freeBytes === undefined || freeBytes === undefined) return true;
+    return freeBytes <= this.last.freeBytes - PAUSED_FALL_BYTES || this.now() - this.lastPassAt >= PAUSED_LOW_PASS_MINUTES * 60_000;
+  }
+
   /** The periodic look (the host guard's tick, the daemon's timer). */
   /** A pass is running now (w6290: the busy ffu slots' re-check waits for it). */
   get inPass() {
@@ -2475,7 +2496,7 @@ export class CleanupRunner {
     const v = await this.volumes();
     this.recordFree(v.free);
     const trigger = this.due(v.free, undefined, this.d.fitSoftToVolume ? v.total : undefined);
-    if (!trigger) return undefined;
+    if (!trigger || (this.d.paused?.() && !this.dueWhilePaused(trigger, v.free))) return undefined;
     const hold = this.d.hold?.();
     const floor = this.d.holdFloorGB?.();
     if (hold && !(floor !== undefined && v.free !== undefined && v.free < floor * GB)) {
@@ -2593,19 +2614,21 @@ export class CleanupRunner {
       // w8623: what follows the pass only measures, and a pass is not over (nor the next one started) until it ends: each
       // part is named in the marker and has AFTER_PASS_MS; one still out then is dropped (its late answer is not read).
       const soFar = { removed: r.removed.length, bytes: r.bytes };
-      const after1 = async <T>(name: string, run: (() => Promise<T[]>) | undefined): Promise<T[] | undefined> => {
+      const after1 = async <T>(name: string, run: ((stop: () => boolean) => Promise<T[]>) | undefined): Promise<T[] | undefined> => {
         if (!run) return undefined;
         step?.(name, r.phasesMs ?? {}, soFar);
-        const p = run();
+        let stopped = false;
+        const p = run(() => stopped);
         let timer: NodeJS.Timeout | undefined;
         const late = Symbol('late');
         const got = await Promise.race([p.catch(() => [] as T[]), new Promise<typeof late>((res) => (timer = setTimeout(() => res(late), this.d.afterPassMs ?? AFTER_PASS_MS)))]);
         clearTimeout(timer);
         if (got !== late) return got;
+        stopped = true;
         (summary.cutShort ??= []).push(name);
         return [];
       };
-      const stale = await after1('stale libraries', this.d.stale && (() => this.d.stale!()));
+      const stale = await after1('stale libraries', this.d.stale && ((stop) => this.d.stale!(stop)));
       if (stale?.length) summary.staleLibraries = stale.sort((a, b) => b.days - a.days).slice(0, 10);
       let notice: string | undefined;
       // w6551: free space is read again when the pass ends, after the slow steps (stale scan, consumers), so a pass of
@@ -2635,6 +2658,9 @@ export class CleanupRunner {
       return summary;
     } finally {
       if (!opts.dryRun) {
+        // w9235: enforce LOW_PASS_MINUTES / everyMinutes as a cooldown after the pass finishes, not only from its start,
+        // so a pass that ran longer than LOW_PASS_MINUTES on a low disk never triggers back-to-back passes with zero gap.
+        this.lastPassAt = this.now();
         this.d.marker?.clear();
         this.lastEndAt = this.now();
       }

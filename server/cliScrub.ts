@@ -107,6 +107,8 @@ export interface CliScrubOptions {
    * tasks' output files).
    */
   extraRoots?: () => string[];
+  /** w9235: skip periodic sweeps while the machine is paused and idle (keeps any pending back-scan for unpause). */
+  paused?: () => boolean;
   /**
    * Run the back-scans (every file, for a value learnt or at start) on a thread of their own (w10825). On the portal's loop
    * they took 10-19 s of each minute for the first 6-8 minutes after a restart. Off by default: the daemons scan as before.
@@ -227,6 +229,7 @@ export class CliScrubber {
    * is forgotten by its own pass (ENOENT), so only the files the walk no longer lists are looked at here, by the pool.
    */
   async sweep(): Promise<void> {
+    if (this.o.paused?.()) return;
     this.watch();
     // w6494: a file made again under its name at the same size is a new file too (its identity differs), scanned whole
     const nowIds = new Map<string, string>();

@@ -1442,6 +1442,14 @@ A pause stops work, never maintenance (w6873): the rollout after a deploy, ops_w
 settings and the drift check reach a paused, online computer, which stays paused; "Offline and paused computers take no
 work" below lists what it does and does not block.
 
+While paused the daemon itself sits near idle (w9235). Each recurring timer in `machine/daemon.ts` has a policy in
+`machine/pauseTimers.ts`, and a test fails for one that has none: `keep` (portal link, tray, self-update, supervisor
+health, the stats with free disk space, the gate that holds the CI runners), `skip-when-paused` (background maintenance)
+or `skip-when-paused-quiet` (what agents and editors need until the last of them has ended). The disk stays watched:
+free space is read every minute and reported to the portal, and below the soft threshold a low-space clean-up pass runs,
+repeated at most hourly while free space holds (after 15 minutes if another 1 GB went). The hourly clean-up, the disk
+breakdown and the slot cache refresh wait for the unpause.
+
 - **The tray app** (`machine/tray/FFFactoryTray.cs`, `machine/tray.ts`). The daemon builds it with the C# compiler .NET
   Framework 4 puts on every Windows 10 and 11 PC (`Framework64\v4.0.30319\csc.exe`: C# 5, no SDK, no binary in the
   repository) into `<app_dir>/tray`, outside the `app` folder an update swaps, and builds it again whenever its sources
