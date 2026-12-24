@@ -29,7 +29,7 @@ import type { Requester, SessionInfo, UserInfo, WorkItem } from '../shared/types
 const LOTH: Requester = { userId: 'lothsahn', displayName: 'lothsahn' };
 const PEOPLE: UserInfo[] = [{ ...LOTH, role: 'owner' }];
 const OLD = new Date(Date.now() - 3 * 3600_000).toISOString();
-const BISCUIT_FULL = '4 agents mid-turn on biscuit, in sandboxes and standing agents together (its agent cap 4)';
+const BISCUIT_FULL = '4 agents mid-turn on biscuit, in sandboxes and standing agents together (its agent limit 4)';
 const BEAST_REFUSED = "6 agents mid-turn on beast by its daemon's count (it refused the start: already 6 agents running in this machine's sandboxes (max_sandbox_agents 6))";
 const pc = (id: string, over: Partial<Computer> = {}): Computer => ({ id, online: true, live: 0, midTurn: 0, maxAgents: 6, sandboxes: 6, maxSandboxes: 6, freeSandboxes: 3, platform: 'win32', ...over });
 
@@ -131,7 +131,7 @@ test('w5942: MoveGuard remembers a move for HOME_WAIT_MS and a cap refusal for R
   assert.equal(g.movedLately(['w5895'], t0 + 29_000), undefined, 'another request moves as before');
   assert.equal(g.movedLately(['w5869'], t0 + HOME_WAIT_MS), undefined, 'a wait past HOME_WAIT_MS may move again');
   g.noteRefusal('beast', 'already 6 agents running', t0);
-  assert.match(g.refusals(t0 + 60_000).beast ?? '', /refused a start at its agent cap 60 s ago \(w5942\)/);
+  assert.match(g.refusals(t0 + 60_000).beast ?? '', /refused a start at its agent limit 60 s ago \(w5942\)/);
   assert.deepEqual(g.refusals(t0 + REFUSED_FOR_MS), {}, 'it is a target again after REFUSED_FOR_MS, the recovery that needs nobody');
   // beast's miscount lasted 10 to 18 min (the w5949 review): still skipped at 18 min.
   g.noteRefusal('beast', 'already 6 agents running', t0);
@@ -177,7 +177,7 @@ test("w5942: tonight's w5869 sequence replayed moves the request once: a warm wo
   const [to, id] = String(starts[0]).split(':') as [string, string];
   if (to === 'beast') machines.capRefused?.('beast', 'already 6 agents running in this machine\'s sandboxes (max_sandbox_agents 6)');
   const copy = store.sessions.get(id)!;
-  const hold = to === 'beast' ? BEAST_REFUSED : `6 agents mid-turn on ${to}, in sandboxes and standing agents together (its agent cap 6)`;
+  const hold = to === 'beast' ? BEAST_REFUSED : `6 agents mid-turn on ${to}, in sandboxes and standing agents together (its agent limit 6)`;
 
   // The copy (turns 0) waits for its seat there: before the fix its 20 s move went on to the next computer.
   const q2 = queued(id, 'resume', tMove + 5000);

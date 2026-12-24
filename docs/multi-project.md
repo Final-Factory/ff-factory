@@ -656,7 +656,7 @@ the page used to show a login form for it, a second sign-in that could not work.
   with a per-child token the parent writes into the child's folder) before it starts a worker. A paused machine or a
   held bench refuses the child too.
 - **Admission (F13).** The parent sees the whole machine, so it decides every start, its own and its children's,
-  against the machine's total (`max_sandbox_agents`), each project's cap and reserve, and the holds. A reserve is a
+  against the machine's agent limit (`agentLimit`), each project's cap and reserve, and the holds. A reserve is a
   floor only while the project has work waiting: when a slot frees, a project under its reserve with a start waiting
   gets it first. Nothing running is stopped. A refused start goes back to its dispatcher's queue with the reason.
 - **Sweeps.** Children's roots are siblings, so the parent's clean-up, leftovers and disk scan never walk them. The
@@ -694,7 +694,7 @@ the page used to show a login form for it, a second sign-in that could not work.
 - **Admission:** `machine/childAdmission.ts`, on 127.0.0.1 with a per-child token in `<child root>/secrets/
   parent-admission.json`. The token is new at each start of the parent.
   - The child asks `/admit` before each worker start and reports its census every 15 s.
-  - The parent decides against its pause, an exclusive bench ticket granted, its agent cap as the machine's total,
+  - The parent decides against its pause, an exclusive bench ticket granted, its agent limit as the machine's total,
     each project's cap, and the reserves of projects with a start refused in the last 5 minutes.
   - An admitted start holds its slot until the child counts it, or for 1 minute.
   - While it has children, the parent's own starts are counted against the same total.

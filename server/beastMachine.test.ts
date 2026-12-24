@@ -195,7 +195,7 @@ test('beast machine: the Library seed comes first and is block-cloned; a protect
   assert.equal(librarySource(r.base, [{ path: path.join(r.sbRoot, 'mp-r2'), status: 'ready', editorUp: false }], (dir) => fs.existsSync(path.join(dir, 'Library')), path.join(r.root, 'nope')), path.join(r.sbRoot, 'mp-r2', 'Library'));
   const six = Array.from({ length: 6 }, (_, i) => ({ id: `a${i}`, sandbox: `slot${i}`, status: 'running' as const, live: true }));
   assert.equal(agentLimitRefusal(six.slice(1), 6), undefined);
-  assert.match(agentLimitRefusal(six, 6)!, /already 6 agents mid-turn on this machine, .*\(its agent cap 6\)/);
+  assert.match(agentLimitRefusal(six, 6)!, /already 6 agents mid-turn on this machine, .*\(its agent limit 6\)/);
   assert.equal(samePath('C:\\ffsb\\_base\\.git', 'c:/ffsb/_base/.git/', 'win32'), true);
   assert.equal(samePath('/a/b', '/a/B', 'darwin'), false);
 });
@@ -581,7 +581,7 @@ test('w536: a daemon refuses every agent in its main clone, and checks a standin
     d.entries.set('i', { s: { info: { status: 'idle' } }, spec: { cwd: dir, sandbox: 'sb1' }, seq: 0 });
     assert.equal(d.startRefusal(standing), undefined, 'an idle agent takes no slot');
     d.entries.set('b', midTurn());
-    assert.match(d.startRefusal(standing)!, /already 2 agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent cap 2\)/);
+    assert.match(d.startRefusal(standing)!, /already 2 agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent limit 2\)/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

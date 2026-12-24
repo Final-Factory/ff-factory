@@ -78,8 +78,8 @@ test('w416: BEAST full (the 05:22 numbers): busy, LothDesktop is next, and the c
   assert.equal(roomOf(BEAST), 0);
   const lines = capacityLines([BEAST, LOTH]);
   assert.match(lines[0], /^## Capacity/);
-  assert.equal(lines[1], '- beast: BUSY (RAM 86% used; no free sandbox (5 of 5 made, all in use)): load 86% (CPU unknown over the last minute; w2054); 7 live agents of 12 (5 mid-turn); 0 of 5 sandboxes free; RAM 86% used; editors 2 of 3; agent slot: free (5 of 12 mid-turn)');
-  assert.match(lines[2], /^- lothdesktop: ROOM \d+%: load 20% \(CPU unknown over the last minute; w2054\); 2 live agents of 5 \(1 mid-turn\); 2 of 5 sandboxes free \(2 more can be made\); RAM 47% used; editors 1 of 2; agent slot: free \(1 of 5 mid-turn\)$/);
+  assert.equal(lines[1], '- beast: BUSY (RAM 86% used; no free sandbox (5 of 5 made, all in use)): load 86% (CPU unknown over the last minute; w2054); 5 of 12 agents (7 live); 0 of 5 sandboxes free; RAM 86% used; editors 2 of 3; agent slot: free (5 of 12 mid-turn)');
+  assert.match(lines[2], /^- lothdesktop: ROOM \d+%: load 20% \(CPU unknown over the last minute; w2054\); 1 of 5 agents \(2 live\); 2 of 5 sandboxes free \(2 more can be made\); RAM 47% used; editors 1 of 2; agent slot: free \(1 of 5 mid-turn\)$/);
   assert.equal(lines[3], 'Next new game-repo work: lothdesktop (the only one with room; beast is busy).');
   assert.match(placementHint('beast', [BEAST, LOTH]) ?? '', /^ Note: beast is busy \(RAM 86% used; no free sandbox .*\); the next new game-repo work goes to lothdesktop/);
 });
@@ -148,7 +148,7 @@ test('w428: the capacity block tags each computer, and placing on an avoided BEA
   const cs = [idle('beast', 6), idle('lothdesktop', 5)];
   const lines = capacityLines(cs, undefined, PREFS);
   assert.match(lines[0], /^## Capacity \(placement\.prefer first, spilling to the next under 50% load \(placement\.spillAtPercent, w2054\), avoided last, the rest spread by room;/);
-  assert.match(lines[1], /^- beast \[avoided: BEAST unstable, 2026-10-05\]: ROOM \d+%: load 0% \(CPU unknown over the last minute; w2054\); 0 live agents of 6/);
+  assert.match(lines[1], /^- beast \[avoided: BEAST unstable, 2026-10-05\]: ROOM \d+%: load 0% \(CPU unknown over the last minute; w2054\); 0 of 6 agents/);
   assert.match(lines[2], /^- lothdesktop \[preferred #1\]: ROOM \d+%/);
   assert.match(lines[3], /^Next new game-repo work: lothdesktop \(first with room in placement\.prefer/);
   // BEAST avoided: Live view work does not override the avoid (w1600).
@@ -334,7 +334,7 @@ test('w2054: placement.spillAtPercent moves the threshold; 100 turns the tiers o
   // The Capacity block says the rule and each computer's load.
   const lines = capacityLines(cs, undefined, SPILL_PREFS);
   assert.match(lines[0], /^## Capacity \(placement\.prefer first, spilling to the next under 50% load \(placement\.spillAtPercent, w2054\), avoided last/);
-  assert.match(lines[1], /^- beast \[preferred #1\]: ROOM \d+%: load 60% \(CPU 60% over the last minute; w2054\); 2 live agents of 6/);
+  assert.match(lines[1], /^- beast \[preferred #1\]: ROOM \d+%: load 60% \(CPU 60% over the last minute; w2054\); \d of 6 agents \(2 live/);
   assert.match(preferLine(cs, undefined, SPILL_PREFS) ?? '', /^Next new game-repo work: lothdesktop \(spilled past beast/);
 });
 

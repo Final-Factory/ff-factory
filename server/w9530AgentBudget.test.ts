@@ -94,7 +94,7 @@ test('w9530: 2026-12-17 beast scenario (6 light agents, 0 editors, 4 free sandbo
   const lines = capacityLines([beast]);
   const line = lines.find((l) => l.startsWith('- beast')) ?? '';
   assert.match(line, /load 56%/);
-  assert.match(line, /13 live agents of 12 \(6 mid-turn, 3 waiting in queue\)/);
+  assert.match(line, /6 of 12 agents \(13 live, 3 waiting in queue\)/);
   assert.match(line, /agent slot: free \(6 of 12 mid-turn\)/);
 });
 

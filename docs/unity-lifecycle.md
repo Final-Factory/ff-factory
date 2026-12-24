@@ -355,7 +355,7 @@ last shared lock work started... And if that was a long time ago, all workers sh
   (`machine/benchLock.ts` `holdEnds`, timedHolder `kept`).
 - Exempt, by marks only the portal writes in `priorities.json` (`BenchPriority.exempt`, `Agents.benchPriorities`): the
   urgent release lane's builder (`release`; since w4620 `Agents.benchPriorities` no longer marks it, its tickets go at its request's priority) and the scheduled nightly's worker (`nightly`, a
-  request of source kind `nightly-run`). A machine whose agent cap is 1 (`Machines.singleWorker`, `agentCap`; lothsahn:
+  request of source kind `nightly-run`). A machine whose agent limit is 1 (`Machines.singleWorker`, `agentCap`; lothsahn:
   "If a machine has only one worker it always runs in exclusive mode and never gets preempted", "I mean a machine that
   only hosts a single worker") gets `single_worker` and no limits at all. The file carries `v: 2`; a queue reading an
   older daemon's file honours a pre-empt ticket as before.

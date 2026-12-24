@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { agentBusyReasons, busyReasons, classOf, hasAgentRoom, hasRoom, type Computer } from './placement.ts';
-import { AGENT_CAP_REFUSAL, MachineManager, adoptLayout, agentCap, migrateAgentLimit, poolSettingsOf } from './machines.ts';
+import { AGENT_CAP_REFUSAL, MachineManager, adoptLayout, agentCap, migrateAgentLimit, poolSettingsOf, sandboxSeatsRefusal } from './machines.ts';
 import { SessionManager } from './sessions.ts';
 import { Store } from './store.ts';
 import { agentLimitRefusal } from '../machine/sandboxes.ts';
@@ -86,8 +86,8 @@ test('w10894: with a limit of 2 a third agent waits, whatever folder the two and
       add('one', pair[0]);
       assert.equal(mm.capFull(get('pc')), undefined, 'a second agent fits');
       add('two', pair[1]);
-      assert.match(mm.capFull(get('pc')) ?? '', /^2 agents mid-turn .*\(its agent cap 2\)$/, String(pair));
-      for (const place of ['agent3', undefined] as const) assert.match(mm.placeFull(add('resumed', place, { status: 'idle' }, false)) ?? '', /its agent cap 2/, `a resume in ${place ?? 'no sandbox'}`);
+      assert.match(mm.capFull(get('pc')) ?? '', /^2 agents mid-turn .*\(its agent limit 2\)$/, String(pair));
+      for (const place of ['agent3', undefined] as const) assert.match(mm.placeFull(add('resumed', place, { status: 'idle' }, false)) ?? '', /its agent limit 2/, `a resume in ${place ?? 'no sandbox'}`);
       const c = computer(mm, get('pc'));
       assert.equal(hasAgentRoom(c), false);
       assert.equal(hasRoom(c), false);
@@ -160,7 +160,7 @@ test('w10894: machine_settings sets the agent limit and reads back the value set
   const disp = env.dispatcher().info;
   const set = await env.call(env.chat(LOTH).info, 'machine_settings', { machine: 'pc', setting: 'agentLimit', value: '3', why: 'lothsahn: "3 agent slots"' });
   assert.equal(set.isError, false, set.text);
-  assert.match(set.text, /^pc: agent limit \d+ -> 3\./);
+  assert.match(set.text, /^pc: \d+ -> 3 agents, \d+ running\./);
   assert.match(set.text, /set 3, placement uses 3, \d+ running.*\(set by .*orchestrator at .*3 agent slots/);
   assert.equal(agentCap(env.store.machines.get('pc')!), 3);
   assert.match((await env.call(disp, 'machine_settings', { machine: 'pc' })).text, /agent limit .*set 3, placement uses 3/);
@@ -175,6 +175,39 @@ test('w10894: machine_settings sets the agent limit and reads back the value set
   // A play-only computer: the value set is not the one in effect, and the line says so.
   env.store.machines.get('pc')!.playOnly = 'timing';
   assert.match((await env.call(disp, 'machine_settings', { machine: 'pc' })).text, /set 3, placement uses 0.*NOT IN EFFECT/);
+  assert.match((await env.call(disp, 'machine_settings', { machine: 'pc', setting: 'agentLimit', value: 5, why: 'test' })).text, /^pc: agent limit set to 5, but it has NO EFFECT: placement uses 0/);
+});
+
+test('w10894: a settings answer is what placement does: the change, no change, or a refusal naming the setting that decides', async (t) => {
+  const env = await twoComputers(t);
+  const disp = env.dispatcher().info;
+  const call = (tool: string, a: Record<string, unknown>) => env.call(disp, tool, { why: 'test', ...a });
+  const pc = () => env.store.machines.get('pc')!;
+  const placed = () => env.agents.places().find((p) => p.id === 'pc')!.maxAgents;
+  await call('machine_settings', { machine: 'pc', setting: 'agentLimit', value: 4 });
+  assert.equal(placed(), 4);
+  const down = await call('machine_settings', { machine: 'pc', setting: 'agentLimit', value: 2 });
+  assert.match(down.text, /^pc: 4 -> 2 agents, 0 running\./);
+  assert.equal(placed(), 2);
+  assert.match((await call('machine_settings', { machine: 'pc', setting: 'agentLimit', value: 2 })).text, /^pc: agent limit 2 already, nothing changed, 0 running/);
+  // The three numbers in one read: running agents, folders on disk, ffu build slots.
+  const all = (await env.call(disp, 'machine_settings', { machine: 'pc' })).text;
+  assert.match(all, /^agent limit .*set 2, placement uses 2/m);
+  assert.match(all, /^folder limit/m);
+  assert.match(all, /ffuBuildSlots/);
+  // Agents per game sandbox does not raise the computer's limit, and says which setting does (LothLaptop, 2026-12-24).
+  const seats = pc().maxAgentsPerSandbox;
+  const up = await env.call(disp, 'add_machine', { id: 'pc', max_agents_per_sandbox: 6 });
+  assert.equal(up.isError, true);
+  assert.match(up.text, /would change nothing on pc: at most 2 agents run on it at once.*machine_settings agentLimit/);
+  assert.equal(pc().maxAgentsPerSandbox, seats);
+  assert.equal(placed(), 2);
+  assert.match(sandboxSeatsRefusal({ ...pc(), sandboxRoot: undefined }, 6) ?? '', /it has no game sandboxes.*machine_settings agentLimit/);
+  assert.equal(sandboxSeatsRefusal({ ...pc(), agentLimit: 8, maxAgentsPerSandbox: 2 }, 3), undefined);
+  assert.equal(sandboxSeatsRefusal({ ...pc(), agentLimit: 1, maxAgentsPerSandbox: 3 }, 2), undefined, 'lowering is never refused');
+  // The status lines say N of M agents, with the limit placement uses.
+  for (const tool of ['list_sandboxes', 'list_machines']) assert.doesNotMatch((await env.call(disp, tool, {})).text, /agents each|live agents of/);
+  assert.match((await env.call(disp, 'list_sandboxes', {})).text, /pc .*0 of 2 agents/);
 });
 
 test('w10894: a computer starts at the cap its game work had, and a cell takes its hub\'s cap as it stands', () => {
@@ -196,10 +229,10 @@ test('w10894: a changed limit is the one placement uses, for a computer that had
       for (const id of ['a', 'b', 'c']) add(id, 'agent1');
       assert.equal(mm.capFull(get('pc')), undefined);
       mm.deployMachine({ id: 'pc', agentLimit: 3 });
-      assert.match(mm.capFull(get('pc')) ?? '', /its agent cap 3/);
+      assert.match(mm.capFull(get('pc')) ?? '', /its agent limit 3/);
       assert.equal(hasAgentRoom(computer(mm, get('pc'))), false);
       // The sandbox counts no longer decide it.
-      mm.deployMachine({ id: 'pc', maxAgentsPerSandbox: 6 });
+      mm.deployMachine({ id: 'pc', maxAgentsPerSandbox: 1 });
       assert.equal(agentCap(get('pc')), 3);
     });
   }

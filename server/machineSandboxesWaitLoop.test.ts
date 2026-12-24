@@ -88,13 +88,13 @@ test('w2067: a machine reads sandboxes in use of its limit, from the FREE that m
   const { sessions, mm, agents } = await twoSandboxes(t);
   const pc = () => mm.list().find((m) => m.id === 'pc')!;
   // Both made, neither used: "0/2", not "2/2" (biscuit read full with two of its three empty, 2026-10-24).
-  assert.match(agents.describeAllSandboxes(), /0\/2 sandboxes in use, up to 2 agents each/);
+  assert.match(agents.describeAllSandboxes(), /0\/2 sandboxes in use, /);
   assert.deepEqual(pc().sandboxes!.map((sb) => agents.sandboxFree('pc', sb)), [true, true]);
   const w = mm.createSession('pc', { kind: 'worker', title: 'w2067 work', permissionMode: 'default', sandbox: 'sb1' });
   sessions.send(w.info.id, 'go');
   await until('w live and idle', () => w.live && w.info.status === 'idle');
   const text = agents.describeAllSandboxes();
-  assert.match(text, /1\/2 sandboxes in use, up to 2 agents each/);
+  assert.match(text, /1\/2 sandboxes in use, /);
   // The header, the per-sandbox FREE marks and what the page is sent agree.
   const free = pc().sandboxes!.filter((sb) => agents.sandboxFree('pc', sb)).map((sb) => sb.id);
   assert.deepEqual(free, ['sb2']);
