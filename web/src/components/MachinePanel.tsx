@@ -213,8 +213,8 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
           {m.runnerHold && runnerHoldText(m.runnerHold) && (
             <div className="unity-bar" data-testid="machine-runner-hold">
               <Chip tone="amber">{m.runnerHold.busy.length ? 'CI draining' : 'CI stopped'}</Chip>
-              <span className="dim small ellipsis" title={`held: ${m.runnerHold.why}`}>
-                {runnerHoldText(m.runnerHold)}: they start again when the hold lifts
+              <span className="dim small ellipsis" title={`${m.runnerHold.pause ? 'paused' : 'held'}: ${m.runnerHold.why}`}>
+                {runnerHoldText(m.runnerHold)}: they start again when {m.runnerHold.pause ? 'it is unpaused' : 'the hold lifts'}
               </span>
             </div>
           )}
