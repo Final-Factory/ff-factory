@@ -547,6 +547,8 @@ export interface PlaceAgainDeps {
    * agent-only worker resumes in its own light folder there, or moves into a new one from a game sandbox. Unset: seatFor.
    */
   light?: (machineId: string) => boolean;
+  /** Why nothing may start on the computer (a hold, a pause, a drain): the sweep deletes and retires no light folder there meanwhile (w10896). */
+  held?: (machineId: string) => string | undefined;
   makeLight?: (machineId: string, why: string) => Promise<MachineSandbox>;
   /** w5924: delete an empty light folder (MachineManager.deleteLightFolder); its daemon refuses one that holds unpushed work. */
   dropLight?: (machineId: string, id: string) => Promise<unknown>;
@@ -1394,7 +1396,7 @@ export class PlaceAgain {
     };
     const savingOf = this.d.lightSaving?.();
     for (const m of this.d.machines()) {
-      if (!this.d.online(m.id) || !this.d.light?.(m.id)) continue;
+      if (!this.d.online(m.id) || !this.d.light?.(m.id) || this.d.held?.(m.id)) continue;
       for (const sb of m.sandboxes ?? []) {
         if (!isLight(sb) || sb.status !== 'ready') continue;
         const key = `${m.id}/${sb.id}`;
