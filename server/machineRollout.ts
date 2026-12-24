@@ -8,7 +8,7 @@ import { AGENT_PLUGINS, EXIT, LINE, parseVersions, type Versions } from './agent
 import type { LinkUpdateReport } from './machineProtocol.ts';
 import { jobSection, settingsOfLog } from './updateLog.ts';
 import { DEV_DRIVE_REPORT, parseDevDriveReport, type ParsedDevDriveReport } from './devDriveReport.ts';
-import { UpdateNotReached } from './machineLink.ts';
+import { UpdateNotReached, UpdateScanTimedOut } from './machineLink.ts';
 import { diskAboveLine, sameCommit } from '../shared/blockers.ts';
 import type { ClaudeSmokeResult } from './claudeSmoke.ts';
 
@@ -80,6 +80,10 @@ export const ROLLOUT_LIMITS = {
   /** w5593: times one rollout sends an update or tools run again whose bundle download was cut, each cutRetryMs after it failed. */
   cutRetries: 3,
   cutRetryMs: 5 * 60_000,
+  /** w10940: times one rollout sends an update or tools run again whose git config scan timed out: the first scanRetryMs after
+   * it failed, each later one after twice the wait before it (10, 20, 40 min), so a slow computer has time to recover. */
+  scanRetries: 3,
+  scanRetryMs: 10 * 60_000,
   /** w9199: a machine whose update job deferred because it slept (a laptop on battery) is sent the update again this much later. */
   asleepRetryMs: 15 * 60_000,
   /** w9562: a machine that refused an update/tools job because another update job is still running (e.g. a previous deploy's
@@ -164,6 +168,8 @@ export interface ToolsOutcome {
   checkout?: string;
   note?: string;
   summary?: string[];
+  /** w10940: the run was refused because the git fence's config scan timed out. */
+  scanTimedOut?: boolean;
   /** A run that published but said WARNING (w1742: a firewall rule missing on a computer the run could not fix). */
   warnings?: string[];
   at?: string;
@@ -198,6 +204,9 @@ export interface MachineOutcome {
   diskFull?: { at: string; retries: number };
   /** w5593: its update's (or tools run's) bundle download was cut: sent again by itself cutRetryMs later, up to cutRetries. */
   cutDownload?: { at: string; retries: number };
+  /** w10940: its update or tools run (whichever is true) was refused because the git fence's config scan timed out: sent again
+   * by itself, up to scanRetries times. */
+  scanTimeout?: { at: string; retries: number; update?: boolean; tools?: boolean };
   /** w9199: its update job deferred because the machine slept (a laptop on battery): pending, and sent again from this time. */
   asleepUntil?: string;
   /** w9562: refused because another update job is still running; retried boundedly until inFlightWaitMs. */
@@ -426,11 +435,12 @@ export class MachineRollout {
         }
         this.retryDiskFull(m.id, o);
         this.retryCutDownload(m.id, o);
+        this.retryScanTimeout(m.id, o);
         this.retryInFlightTools(m.id, o);
         if (o.status !== 'pending') {
           if (this.toolsDue(m, o)) publishing.push(this.publishTools(m, o));
           this.save();
-          if (this.isCanary(m.id) && o.status === 'failed' && !o.diskFull && !o.cutDownload) {
+          if (this.isCanary(m.id) && o.status === 'failed' && !o.diskFull && !o.cutDownload && !o.scanTimeout?.update) {
             this.haltFromCanary(m.id, o.note ?? 'canary update failed');
           }
           continue;
@@ -477,7 +487,7 @@ export class MachineRollout {
           delete o.held;
           await this.updateOne(m, o, sha);
           const afterStatus = o.status as MachineOutcome['status'];
-          if (this.isCanary(m.id) && afterStatus === 'failed' && !o.diskFull && !o.cutDownload) {
+          if (this.isCanary(m.id) && afterStatus === 'failed' && !o.diskFull && !o.cutDownload && !o.scanTimeout?.update) {
             this.haltFromCanary(m.id, o.note ?? 'canary update failed');
           }
           if (this.isCanary(m.id) && afterStatus === 'pending') {
@@ -544,6 +554,39 @@ export class MachineRollout {
     } else return;
     delete o.told;
     console.log(`machine rollout: ${id}: the download of its ${what} was cut: sent again (try ${c.retries} of ${this.lim.cutRetries})`);
+  }
+
+  /** w10940: how long after its nth failure (0: the first) a timed-out scan's update is sent again. */
+  private scanWaitMs(retries: number): number {
+    return this.lim.scanRetryMs * 2 ** retries;
+  }
+
+  /**
+   * w10940: an update, or a tools run, that the daemon refused because the git fence's scan of its checkout's config timed out
+   * is sent again by itself while the machine is online, up to scanRetries in one rollout. The daemon changed nothing, and the
+   * scan passes once the computer is less busy: BEAST's update to c21dc2743 was refused twice at 09:04-09:06Z on 2026-12-24,
+   * and the tools run through the same checkout was taken right after.
+   */
+  private retryScanTimeout(id: string, o: MachineOutcome): void {
+    const c = o.scanTimeout;
+    if (!c || c.retries >= this.lim.scanRetries || !this.d.host.online(id) || this.now() - Date.parse(c.at) < this.scanWaitMs(c.retries)) return;
+    const toolsCut = !!c.tools && o.tools?.status === 'failed';
+    const what = c.update && o.status === 'failed' ? 'update' : toolsCut && o.status !== 'failed' ? 'agent tools' : undefined;
+    if (!what) return;
+    c.retries++;
+    const again = `sent again (try ${c.retries} of ${this.lim.scanRetries})`;
+    if (what === 'update') Object.assign(o, { status: 'pending', note: `the git config scan before its update timed out: ${again}` });
+    // An update's tools run comes after it again.
+    if (toolsCut || o.tools?.status === 'skipped') delete o.tools;
+    delete o.told;
+    console.log(`machine rollout: ${id}: the git config scan before its ${what} timed out: ${again}`);
+  }
+
+  /** w10940: what a timed-out scan's note says next: when it is sent again, or that its resends ran out. */
+  private scanNext(retries: number): string {
+    return retries < this.lim.scanRetries
+      ? `sent again by itself in ${Math.round(this.scanWaitMs(retries) / 60_000)} min`
+      : `its ${this.lim.scanRetries} resends are used up and the scan still timed out: the computer has been too slow all this time, so it waits for the next deploy (needs a look at what keeps its disks or CPU busy)`;
   }
 
   /**
@@ -620,6 +663,13 @@ export class MachineRollout {
       // it next comes online, as a machine offline at the deploy is.
       if (e instanceof UpdateNotReached && !host.online(m.id)) {
         Object.assign(o, { status: 'pending', note: `offline before the update reached it (${why})` });
+        return;
+      }
+      if (e instanceof UpdateScanTimedOut) {
+        const retries = o.scanTimeout?.retries ?? 0;
+        o.scanTimeout = { ...o.scanTimeout, at: new Date(this.now()).toISOString(), retries, update: true };
+        delete o.inFlight;
+        Object.assign(o, { status: 'failed', note: `${why}; nothing was changed, and the daemon keeps working; ${this.scanNext(retries)}` });
         return;
       }
       if (/refused it:/.test(why)) {
@@ -794,6 +844,7 @@ export class MachineRollout {
     const before = host.daemon(m.id);
     const agentsBefore = host.agents(m.id);
     Object.assign(o, { status: 'updating', note: undefined, before, agentsBefore: agentsBefore.length });
+    delete o.scanTimeout?.update; // this try's own outcome says it again
     this.save();
     console.log(`machine rollout: updating ${m.id} (${before ?? 'unknown'} -> ${sha.slice(0, 9)}; ${agentsBefore.length} agent(s) alive${this.viaLink(m.id) ? "; over its daemon's link" : ''})`);
     if (!FULL_SHA.test(sha)) Object.assign(o, { status: 'failed', note: `the verified commit "${sha}" is not a full 40-character sha, so no installer can be pinned to it; nothing was changed` });
@@ -915,6 +966,12 @@ export class MachineRollout {
       o.cutDownload = { at: t.at, retries: o.cutDownload?.retries ?? 0 };
       t.note = `${t.note}; ${this.cutNext(o.cutDownload.retries)}`;
     }
+    delete o.scanTimeout?.tools;
+    if (t.scanTimedOut) {
+      const retries = o.scanTimeout?.retries ?? 0;
+      o.scanTimeout = { ...o.scanTimeout, at: t.at, retries, tools: true };
+      t.note = `${t.note}; ${this.scanNext(retries)}`;
+    }
     if (t.status === 'failed' && IN_FLIGHT.test(t.note ?? '')) {
       const since = o.toolsInFlight ? Date.parse(o.toolsInFlight.since) : this.now();
       if (this.now() - since < this.lim.inFlightWaitMs) {
@@ -962,7 +1019,7 @@ export class MachineRollout {
         Object.assign(t, toolsResult(r.code, `${r.stdout}\n${r.stderr}`));
       }
     } catch (e) {
-      Object.assign(t, { status: 'failed', note: (e as Error).message });
+      Object.assign(t, { status: 'failed', note: (e as Error).message, ...(e instanceof UpdateScanTimedOut ? { scanTimedOut: true } : {}) });
     }
     return 'done';
   }
