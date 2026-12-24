@@ -6019,9 +6019,14 @@ usage.onQuota = (key, label, u) => {
     ...(u.session ? { fiveHourPct: u.session.percent, ...(u.session.resetsAt ? { fiveHourResetsAt: u.session.resetsAt } : {}) } : {}),
   });
 };
+// w10983: a report asks for every plan in one go: the turns are gathered once for it, not again for each plan.
+let calibrationTurns: ReturnType<typeof spend.readCalibrationTurns> | undefined;
 agents.planQuota = (account, provider) => {
-  const sinceMs = Date.now() - 14 * 86_400_000;
-  const turns = spend.readCalibrationTurns(sinceMs);
+  if (!calibrationTurns) {
+    calibrationTurns = spend.readCalibrationTurns(Date.now() - 14 * 86_400_000);
+    queueMicrotask(() => (calibrationTurns = undefined));
+  }
+  const turns = calibrationTurns;
   if (provider === 'gemini') {
     const direct = agyAccounts.signInOf(account);
     const canonical = direct?.name ?? quotaCalibration.canonicalAccount(account);
