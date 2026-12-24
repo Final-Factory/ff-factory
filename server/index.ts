@@ -6203,6 +6203,13 @@ agents.requestRestart = (req) => {
 // with green CI goes out by itself once main is quiet, through the deploy path fffctl update uses (data/update.wanted).
 let appRepo: Promise<string | undefined> | undefined;
 let appSlug: string | undefined;
+/** Whether the VM's updater is at work. A oneshot unit is "activating" while it runs, which `is-active` does not count (w11015). */
+async function updaterRuns(): Promise<boolean> {
+  const r = await runProc('systemctl', ['show', '-p', 'ActiveState', '--value', 'fff-update.service'], { timeoutMs: 10_000 });
+  const state = r.stdout.trim();
+  if (r.code !== 0 || !state) throw new Error(`systemctl show fff-update.service: ${(r.stderr || `exit ${r.code}`).trim()}`);
+  return state !== 'inactive' && state !== 'failed';
+}
 const autoDeploy = new AutoDeploy({
   dataDir: cfg.dataDir,
   // w8913 (§4.8): a cell's portal is deployed by the hub (S2c), never by itself.
@@ -6221,7 +6228,7 @@ const autoDeploy = new AutoDeploy({
     if (has('update.wanted')) out.push('an update was asked for and has not started');
     if (has('update.prepared.json')) out.push('an update is built and waits for its restart');
     if (has('update.verifying.json')) out.push('the last update is still being verified');
-    if ((await runProc('systemctl', ['is-active', '--quiet', 'fff-update.service'], { timeoutMs: 10_000 }).catch(() => undefined))?.code === 0) out.push('fff-update is building a release');
+    if (await updaterRuns().catch(() => false)) out.push('fff-update is building a release');
     const r = agents.rollout.state;
     if (r.sha && !r.reported) out.push(`the machines are still being updated to ${r.sha.slice(0, 9)}`);
     // The turns the restart stops and does not resume (restart.ts collectResume takes workers only).
@@ -6231,6 +6238,23 @@ const autoDeploy = new AutoDeploy({
     }
     for (const p of agents.builds.all()) out.push(`a release build is declared on ${p.machine} (${p.what})`);
     return out;
+  },
+  // w11015: in the order an update moves (asked for, built, handed over, drained), so one moving on between two looks is
+  // still seen; the updater writes each file before it ends.
+  underway: async () => {
+    const has = (f: string) => fs.existsSync(path.join(cfg.dataDir, f));
+    const out: string[] = [];
+    if (has('update.wanted')) out.push('an update was asked for and has not started');
+    if (await updaterRuns()) out.push('fff-update is building a release');
+    if (has('restart.request')) out.push('its restart was just asked for');
+    if (drainer.status) out.push(`a restart is pending (${drainer.status.reason})`);
+    if (stopping || has('update.request')) out.push('the restart into it is under way');
+    if (has('update.verifying.json')) out.push('it is still being verified');
+    return out;
+  },
+  warn: (text) => {
+    notifier.host('Portal deploys keep being cut off', text);
+    agents.orchestrators.toPeople([identity.owner()], `[portal deploy] ${text}`);
   },
   request: (o) => writeUpdateWanted(cfg.dataDir, { ...o, auto: true }),
   peopleOf: (n) => {

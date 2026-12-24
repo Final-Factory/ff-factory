@@ -44,6 +44,8 @@ Restart=always
 RestartSec=3
 # Covers an update built at start (one a crash cut off) and the server's own startup.
 TimeoutStartSec=20min
+# As root, never failing the stop (w11015): one journal line with what asked for the stop (systemctl, needrestart, apt).
+ExecStop=-+/usr/local/lib/fff/fff-stop-note
 # SIGTERM to the server only: it records what to resume and stops its agents itself (server/index.ts stopServer);
 # whatever is left after TimeoutStopSec is killed.
 KillMode=mixed
