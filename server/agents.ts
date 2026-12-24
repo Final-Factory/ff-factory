@@ -94,10 +94,11 @@ import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts'
 import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
 import { ciRunnersText } from './ciRunners.ts';
 import { FFU_SLOT_SETTING, FFU_SLOTS_DEFAULT_MAX, FFU_SLOTS_MOST, ffuSlotCountArg, ffuSlotCountLine, ffuSlotCountOf } from '../shared/ffuSlotCount.ts';
+import { CI_MEMORY_SETTING, ciMemoryArg, ciMemoryLine, ciMemoryOf } from '../shared/ciMemorySetting.ts';
 import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
 import { lightCapOf } from './lightCap.ts';
 /** What machine_settings changes: the on/off work settings, and the agent limit, a number (w10894). */
-const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING] as const;
+const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING, CI_MEMORY_SETTING] as const;
 type MachineSettingKey = (typeof MACHINE_SETTINGS)[number];
 import { MAIN_CLONE_NO_AGENTS, agentCap, defaultAgentLimit, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
@@ -5792,11 +5793,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   machineSettings(arg: { machine: string; setting?: MachineSettingKey; value?: number | string; why?: string }, by: string): string {
     const mm = this.machines;
     const m = mm.require(placeId(arg.machine));
-    if (arg.setting === undefined && arg.value === undefined) return [this.agentLimitLine(m.id), this.ffuSlotCountLine(m.id), this.workSettingsLine(m.id)].join('\n');
-    if (!arg.setting || arg.value === undefined || arg.value === '') throw new Error(`machine_settings: a change takes setting and value (on, off or default; agentLimit: a whole number from 1 to 64 or default; ${FFU_SLOT_SETTING}: 1 to ${FFU_SLOTS_MOST} or default); with neither it reads them back`);
+    if (arg.setting === undefined && arg.value === undefined) return [this.agentLimitLine(m.id), this.ffuSlotCountLine(m.id), this.ciMemoryLine(m.id), this.workSettingsLine(m.id)].join('\n');
+    if (!arg.setting || arg.value === undefined || arg.value === '') throw new Error(`machine_settings: a change takes setting and value (on, off or default; agentLimit: a whole number from 1 to 64 or default; ${FFU_SLOT_SETTING}: 1 to ${FFU_SLOTS_MOST} or default; ${CI_MEMORY_SETTING}: such as 8/12, off or default); with neither it reads them back`);
     if (!arg.why?.trim()) throw new Error('machine_settings: a change needs why: the reason, and whose words asked for it if a person did');
     if (arg.setting === 'agentLimit') return this.setAgentLimit(m.id, arg.value, arg.why.trim(), by);
     if (arg.setting === FFU_SLOT_SETTING) return this.setFfuSlotCount(m.id, ffuSlotCountArg(arg.value), arg.why.trim(), by);
+    if (arg.setting === CI_MEMORY_SETTING) return this.setCiMemory(m.id, ciMemoryArg(arg.value), arg.why.trim(), by);
     const value = String(arg.value).trim().toLowerCase();
     if (value !== 'on' && value !== 'off' && value !== 'default') throw new Error(`machine_settings: ${arg.setting} takes on, off or default, not "${arg.value}"; a number goes with agentLimit or ${FFU_SLOT_SETTING} only`);
     const a = { setting: arg.setting, value, why: arg.why };
@@ -5836,6 +5838,25 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           ? 'The slots come back by themselves as builds ask for them.'
           : 'Nothing changes there.';
     return `${id}: ${FFU_SLOT_SETTING} is ${now} now (was ${was}). ${next}\n${this.ffuSlotCountLine(id)}`;
+  }
+
+  /** w10898: set or clear the memory marks for builds beside a CI job on machine `id` (machine_settings, setting ciMemoryGB); its daemon uses them from its next look. */
+  private setCiMemory(id: string, marks: string, why: string, by: string): string {
+    const mm = this.machines;
+    const was = ciMemoryOf(mm.require(id));
+    const at = (this.orchestrators?.now() ?? new Date()).toISOString();
+    mm.update(id, { ciMemory: marks === 'default' ? undefined : { marks, why, by, at } });
+    const now = ciMemoryOf(mm.require(id));
+    mm.ciMemoryChanged(id);
+    console.log(`[machines] ${id} ${CI_MEMORY_SETTING} ${marks === 'default' ? 'back to its default' : marks} by ${by}: ${why} (was ${was}, now ${now}; w10898)`);
+    return `${id}: ${CI_MEMORY_SETTING} is ${now} now (was ${was}). ${mm.isOnline(id) ? 'Its daemon uses it from its next look; the read-back shows it with its next stats.' : 'Its daemon is offline: it is applied when it links again.'}\n${this.ciMemoryLine(id)}`;
+  }
+
+  /** w10898: machine `id`'s memory marks read back live: the ones set, and the ones its daemon uses. */
+  ciMemoryLine(id: string): string {
+    const m = this.machines.require(placeId(id));
+    const online = this.machines.isOnline(m.id);
+    return ciMemoryLine({ id: m.id, online, ciMemory: m.ciMemory }, online ? this.machines.statsOf(m.id)?.ciMemory : undefined);
   }
 
   /** w10899: machine `id`'s ffu build slot count read back live: the count set, the count it really uses, and why they differ. */
@@ -11494,6 +11515,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       `  ${this.workSettingsLine(m.id)}`,
       // w10899: its ffu build slot count, set and in use.
       `  ${this.ffuSlotCountLine(m.id)}`,
+      // w10898: its memory marks for builds beside a CI job, set and in use.
+      `  ${this.ciMemoryLine(m.id)}`,
       // w9551: its CI runner counts by kind, and each runner's live state.
       `  ${this.ciRunnersLine(m.id).replace(/\n/g, '\n  ')}`,
       // w5895: its hold, read back live, and a hold its person asked for that nobody set yet.
@@ -11816,11 +11839,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         'machine_settings',
-        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. A fourth setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. With only machine it reads all of them back, the agent limit and the slot count each beside the number really used.`,
+        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. A fourth setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. ${CI_MEMORY_SETTING} (w10898), holds workers' builds back while a CI job runs there: "8/12" pauses them below 8 GB available and lets one go on when its share of the 4 GB between the marks fits; off never holds them. Default 8/12 on biscuit, off elsewhere; it takes effect at once. With only machine it reads all of them back, the agent limit, the slot count and the marks each beside what the computer really uses.`,
         {
           machine: z.string(),
           setting: z.enum(MACHINE_SETTINGS).optional().describe('Which setting to change; absent: read them back.'),
-          value: z.union([z.number(), z.string()]).optional().describe(`on or off sets a work setting (an off entry turns a default off); ${FFU_SLOT_SETTING} takes a number from 1 to ${FFU_SLOTS_MOST}, agentLimit one from 1 to 64; default puts the default back (agentLimit: max_sandboxes x max_agents_per_sandbox).`),
+          value: z.union([z.number(), z.string()]).optional().describe(`on or off sets a work setting (an off entry turns a default off); ${FFU_SLOT_SETTING} takes a number from 1 to ${FFU_SLOTS_MOST}, agentLimit one from 1 to 64, ${CI_MEMORY_SETTING} "<pause below>/<go on at>" in GB, or off; default puts the default back (agentLimit: max_sandboxes x max_agents_per_sandbox).`),
           why: z.string().optional().describe("Every change: why, with the person's words quoted when a person asked."),
         },
         wrap(async ({ machine, setting, value, why }) => this.machineSettings({ machine, setting, value, why }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`)),

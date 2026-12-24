@@ -12,24 +12,39 @@
 // time and CI's own tests waited beside them. So while a CI job runs, builds queue: one goes on only when there is memory for
 // it beside the CI job and the builds already running, the oldest first, and the rest are held before they grow.
 
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { writeFresh } from '../server/fsLink.ts';
+import { ciMemoryDefaultOf, ciMemoryMarks, type CiMemorySettings } from '../shared/ciMemorySetting.ts';
 import type { QuietBuild, QuietHolder } from './benchQuiet.ts';
 import { PAUSE_CAP_MS } from './benchQuiet.ts';
 
-export interface CiMemorySettings {
-  /** Pause workers' compiles while a CI job runs and less than this is available (GB). */
-  pauseBelowAvailGB: number;
-  /** The first may go on once this much is available again (GB); the gap between the two marks is the room one build needs. */
-  resumeAtAvailGB: number;
+/** The marks as the portal last sent them (machine_settings ciMemoryGB, shared/ciMemorySetting.ts); beside ffu-slot-count.json. */
+export const ciMemoryFile = (root: string) => path.join(root, 'ci-memory.json');
+
+/** Keep the marks for a restarted daemon too. Throws when it cannot. */
+export function writeCiMemory(root: string, marks: string): void {
+  writeFresh(ciMemoryFile(root), `${JSON.stringify({ marks })}\n`, true);
 }
 
-/** biscuit (26.5 GB): above the 6 GB at which ffu's build gate starts to hold the CI build itself back (build_gate.py). */
-export const CI_MEMORY: Record<string, CiMemorySettings> = { biscuit: { pauseBelowAvailGB: 8, resumeAtAvailGB: 12 } };
+/** The marks this computer uses: the kept ones, else its default. "8/12" or "off". */
+export function liveCiMemory(root: string | undefined, id: string): string {
+  try {
+    const { marks } = JSON.parse(fs.readFileSync(ciMemoryFile(root!), 'utf8')) as { marks?: unknown };
+    if (ciMemoryMarks(marks) !== undefined) return marks as string;
+  } catch {
+    // none kept yet, or a broken one
+  }
+  return ciMemoryDefaultOf(id);
+}
 
 /** Compiles and links only: a live ffu server, a client or a running test keeps going. */
 export const COMPILE_TOOL_RE = /^(cargo|cargo-clippy|rustc|clippy-driver|rustdoc|link|lld|ld|ld\.lld|ld64\.lld|rust-lld|lld-link|cc)$/;
 
 export interface CiMemoryDeps {
-  settings?: CiMemorySettings;
+  /** The marks now, or none (off): read at every look, so a change holds at once. */
+  settings: () => CiMemorySettings | null | undefined;
   /** CI jobs running here; undefined: not known, which pauses nothing. */
   ciJobs: () => number | undefined;
   availGB: () => number | undefined;
@@ -72,13 +87,13 @@ export class CiMemory {
   }
 
   holder(): QuietHolder | undefined {
-    const s = this.d.settings;
+    const s = this.d.settings();
     const avail = s && this.d.ciJobs() ? this.d.availGB() : undefined;
     if (!s || avail === undefined) {
       this.ticket = undefined;
       this.held = this.holding = false;
       // jobs or memory not known for a moment keeps the queue: nobody in it becomes a build that was here first
-      if (s && this.d.ciJobs() === 0) {
+      if (!s || this.d.ciJobs() === 0) {
         this.places.clear();
         this.looked = false;
       }
