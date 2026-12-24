@@ -530,6 +530,11 @@ export interface PlaceAgainDeps {
   keepLive: (id: string) => string | undefined;
   /** Why it keeps its process and sandbox for its Live view while it waits on a person (Agents.liveHold, w1582), or undefined. */
   liveHold?: (s: SessionInfo) => string | undefined;
+  /**
+   * w10825: optional subset of sessions that may occupy, hold, or wait for a sandbox (non-dormant + queued), used by
+   * sessionsOn() to avoid scanning ~15k permanently-dormant historical sessions on every claims/placement pass.
+   */
+  relevantSessions?: () => Iterable<SessionInfo>;
   /** Why it keeps its sandbox as a leg of a pair run under way (Agents.pairHold, w2305), or undefined. */
   pairHold?: (s: SessionInfo) => string | undefined;
   /**
@@ -737,18 +742,19 @@ export class PlaceAgain {
 
   /** The sessions placed on `machineId`, in store order: grouped once per claims memo (w3843), else filtered now. */
   private sessionsOn(machineId: string): SessionInfo[] {
+    const src = () => (this.d.relevantSessions ? this.d.relevantSessions() : this.d.sessions());
     const memo = this.sessionsMemo;
-    if (!this.claimsMemo || !memo) return [...this.d.sessions()].filter((s) => s.machineId === machineId && s.machineSandbox);
+    if (!this.claimsMemo || !memo) return [...src()].filter((s) => s.machineId === machineId && s.machineSandbox);
     const had = memo.get(machineId);
     if (had) return had;
     if (!memo.size) {
-      for (const s of this.d.sessions()) if (s.machineId && s.machineSandbox) (memo.get(s.machineId) ?? memo.set(s.machineId, []).get(s.machineId)!).push(s);
+      for (const s of src()) if (s.machineId && s.machineSandbox) (memo.get(s.machineId) ?? memo.set(s.machineId, []).get(s.machineId)!).push(s);
       const all = memo.get(machineId) ?? [];
       memo.set(machineId, all);
       return all;
     }
     // Its entry went (releasePass did something there): only its own sessions are read again.
-    const out = [...this.d.sessions()].filter((s) => s.machineId === machineId && s.machineSandbox);
+    const out = [...src()].filter((s) => s.machineId === machineId && s.machineSandbox);
     memo.set(machineId, out);
     return out;
   }

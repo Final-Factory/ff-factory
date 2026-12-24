@@ -1181,6 +1181,7 @@ export class Agents {
     // w640: a sandbox is not held for a worker whose check-in is far off; it is placed again when it resumes.
     this.placeAgain = new PlaceAgain({
       sessions: () => store.sessions.values(),
+      relevantSessions: () => this.relevantPlaceSessions(),
       machine: (id) => store.machines.get(id),
       machines: () => store.machines.values(),
       isLive: (id) => !!sessions.sessions.get(id)?.live,
@@ -9042,7 +9043,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   pairPlan(facts: RoomNow): PairPlan {
     const rank = (p: WorkPriority | undefined) => priorityIndex(p ?? 'normal');
     const since = (x: WorkItem) => Date.parse(x.queuedFor?.at ?? x.createdAt) || 0;
-    const pairs = [...this.store.work.values()].filter((p) => p.pair && !p.pair.started && p.status === 'queued').sort((x, y) => rank(y.priority) - rank(x.priority) || since(x) - since(y) || x.id.localeCompare(y.id));
+    const pairs = [...this.store.openWork.values()].filter((p) => p.pair && !p.pair.started && p.status === 'queued').sort((x, y) => rank(y.priority) - rank(x.priority) || since(x) - since(y) || x.id.localeCompare(y.id));
     const plan: PairPlan = new Map();
     const fits = (p: WorkItem) => roomForWork(facts, { ...p, pair: { ...p.pair!, legs: 1 } }, queuedNeeds(p)).ids.filter((id) => !plan.has(id));
     for (const p of pairs) for (const id of pairRoom(p, fits(p), facts.fit).pick ?? []) plan.set(id, { pair: p });
@@ -9082,14 +9083,14 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const before = (l: WorkItem) => rank(l.priority) > rank(w?.priority) || (rank(l.priority) === rank(w?.priority) && age(l) < mine);
     const order = (x: WorkItem, y: WorkItem) => rank(y.priority) - rank(x.priority) || age(x) - age(y);
     // w10795: a Queued timed leg pinned to this computer can start nowhere else, so its room there is held while it waits.
-    const pinned: PinnedLeg[] = [...this.store.work.values()]
+    const pinned: PinnedLeg[] = [...this.store.openWork.values()]
       .filter((l) => l.status === 'queued' && l.timedLeg && l.id !== w?.id && before(l) && this.pinOf(l)?.ids.includes(place.id))
       .filter((l) => !timedEligible(place, this.placement(), l.timedLeg!.platform, this.timedLegExclusions(l), needsOf(l)))
       .sort(order)
       .map((l) => ({ id: l.id, title: l.title, priority: l.priority ?? 'normal', since: l.queuedFor?.at ?? l.createdAt, kind: needsOf(l), ffu: isFfuCargoWork(l) }));
     const pinnedHold = pinnedLegHold(place, pinned, { sandbox: takes === 'sandbox', game: !w || needsOf(w) === 'game', ffu: !!w && isFfuCargoWork(w) });
     if (pinnedHold) return pinnedHold;
-    const ahead = [...this.store.work.values()]
+    const ahead = [...this.store.openWork.values()]
       .filter((l) => isOpen(l) && l.id !== w?.id && l.legs?.some((g) => g.needs.some((n) => placeId(n) === place.id)))
       .filter(before)
       .sort(order);
@@ -9460,19 +9461,40 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     }
   }
 
+  /** w10825: the last holdsIndex and the ledger rev it was built at, kept across placement passes (like byWorkerKept). */
+  private holdsKept?: { rev: number } & ReturnType<typeof holdsIndex>;
+
+  /**
+   * w10825: non-dormant sessions plus any queued-to-resume session, so PlaceAgain.sessionsOn skips ~15k permanently-dormant
+   * historical workers while staying 100% exact for occupies/claims/waiting.
+   */
+  private relevantPlaceSessions(): SessionInfo[] {
+    if (this.store.sessions.size <= 500) return [...this.store.sessions.values()];
+    const out = [...this.store.activeSessions.values()];
+    const seen = new Set(this.store.activeSessions.keys());
+    for (const id of this.sessions.queuedSessionIds()) {
+      if (seen.has(id)) continue;
+      const s = this.store.sessions.get(id);
+      if (s) {
+        seen.add(id);
+        out.push(s);
+      }
+    }
+    return out;
+  }
+
   /**
    * Within withPlacesOnce or a release pass: holdsIndex of the ledger, built again once a request is saved or dropped
    * (Store.workRev). w6336: after #1446 the release pass alone still scanned the ledger per worker (0.6 s of workIdsOf, 0.4 s of
-   * live in its 2.6 s block at 10:06Z on 2026-11-27).
+   * live in its 2.6 s block at 10:06Z on 2026-11-27). w10825: kept across placement passes at one Store.workRev.
    */
   private holdsIndexNow(): ReturnType<typeof holdsIndex> | undefined {
     const pass = this.placesPass ?? this.holdsPass;
     if (!pass) return undefined;
     if (pass.holds?.rev !== this.store.workRev) {
-      // w6428: within a page build, the index the last page build made, while the ledger is unchanged (pageKept).
-      const kept = this.pageMemo && this.pageKept?.rev === this.store.workRev ? this.pageKept : undefined;
-      pass.holds = kept?.holds?.rev === this.store.workRev ? kept.holds : { rev: this.store.workRev, ...holdsIndex([...this.store.work.values()]) };
-      if (kept) kept.holds = pass.holds;
+      const kept = this.holdsKept?.rev === this.store.workRev ? this.holdsKept : undefined;
+      pass.holds = kept ?? (this.holdsKept = { rev: this.store.workRev, ...holdsIndex([...this.store.work.values()]) });
+      if (this.pageMemo && this.pageKept?.rev === this.store.workRev) this.pageKept.holds = pass.holds;
     }
     return pass.holds;
   }
@@ -9522,10 +9544,29 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
 
   private placesWork(): Computer[] {
     const out: Computer[] = [];
-    const all = [...this.sessions.sessions.values()].filter((s) => s.info.kind !== 'orchestrator');
+    // w10825: in large production stores (~15k sessions), only non-dormant + open-work sessions can be live, mid-turn, or
+    // recently placed on an open FFU request; small stores (tests) scan all handles directly.
+    let all: SessionHandle[];
+    if (this.sessions.sessions.size <= 500) {
+      all = [...this.sessions.sessions.values()].filter((s) => s.info.kind !== 'orchestrator');
+    } else {
+      all = [];
+      const seen = new Set<string>();
+      const add = (id: string) => {
+        if (seen.has(id)) return;
+        const h = this.sessions.sessions.get(id);
+        if (h && h.info.kind !== 'orchestrator') {
+          seen.add(id);
+          all.push(h);
+        }
+      };
+      for (const id of this.store.activeSessions.keys()) add(id);
+      for (const id of this.sessions.queuedSessionIds()) add(id);
+      for (const w of this.store.openWork.values()) for (const id of w.sessionIds) add(id);
+    }
     const mem = this.hostMem();
     // w1863: the legs requests hold for named computers (decide_work queue with needs beside the request's own worker).
-    const legs = [...this.store.work.values()].filter((w) => isOpen(w) && w.status !== 'queued' && w.legs?.length).sort(ledgerOrder);
+    const legs = [...this.store.openWork.values()].filter((w) => isOpen(w) && w.status !== 'queued' && w.legs?.length).sort(ledgerOrder);
     // w3843: each machine's placed sessions in one pass, in store order (a filter of every session per machine before).
     const placed = new Map<string, SessionHandle[]>();
     for (const s of all) if (s.info.machineId && s.info.machineSandbox) (placed.get(s.info.machineId) ?? placed.set(s.info.machineId, []).get(s.info.machineId)!).push(s);
@@ -9557,6 +9598,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // started up to FFU_PLACED_GRACE_MS before it, or in line). Only those started since then are looked up, by the requests-by-worker index (w7753: workOfIndexed).
       const ffuAt = st?.ffuSlots ? Date.parse(st.ffuSlots.at) : NaN;
       const ffuPlaced = st?.ffuSlots ? ffuPlacedSince(st.ffuSlots, mine.filter((x) => Date.parse(x.info.createdAt) > ffuAt - FFU_PLACED_GRACE_MS && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : 0;
+      // w10825: compute free() once per sandbox in placesWork instead of twice (freeSandboxes + idleEditors).
+      const freeSbs = new Set<string>();
+      for (const s of sbs) if (this.free(s, m.id)) freeSbs.add(s.id);
       out.push({
         id: m.id,
         // w2358: not before its daemon's first report since this portal started (one every 15 s): until then a person playing
@@ -9584,7 +9628,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ...(waitingCount > 0 ? { queueWaiting: waitingCount } : {}),
         sandboxes: sbs.length,
         maxSandboxes: pool.maxSandboxes,
-        freeSandboxes: sbs.filter((s) => this.free(s, m.id)).length,
+        freeSandboxes: freeSbs.size,
         // Released workers whose resume waits for a sandbox there (w640): the next one to free is theirs.
         resumesWaiting: this.placeAgain.waiting(m.id).length,
         // Seats for an agent that needs no editor (w1098): each sandbox's max_agents_per_sandbox less the agents mid-turn in it, and a whole sandbox's worth for each it may still make.
@@ -9596,7 +9640,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         editors: st?.unity?.used ?? sbs.filter((s) => s.unity.state === 'running' || s.unity.state === 'starting').length,
         maxEditors: pool.maxUnity,
         // w2055: editors open in sandboxes no worker holds run nothing: the timing order's "idle" does not count them.
-        idleEditors: sbs.filter((s) => (s.unity.state === 'running' || s.unity.state === 'starting') && this.free(s, m.id)).length,
+        idleEditors: sbs.filter((s) => (s.unity.state === 'running' || s.unity.state === 'starting') && freeSbs.has(s.id)).length,
         ...(st?.unity ? { editorsDetail: unitySlotsLine(st.unity).replace(/^editors \d+ of \S+: /, '') } : {}),
         // Its GPU Whisper for the portal's mic, while loaded (w615): VRAM the editors share.
         ...voiceVram(this.machines.voiceMachines().find((v) => v.machine === m.id)?.status),

@@ -243,6 +243,34 @@ export function* joinedPieces(pieces: readonly string[], size = WRITE_PIECE_CHAR
   if (group.length) yield group.join('');
 }
 
+/**
+ * w10825: pre-encoded UTF-8 Buffer pieces (and occasional small strings) gathered into ~`size`-byte Buffer chunks via
+ * Buffer.concat so writeFileDurableAsync writes directly to libuv without re-running utf8Write on unchanged JSON.
+ */
+export function* joinedBufferPieces(pieces: readonly (string | Buffer)[], size = WRITE_PIECE_CHARS): Generator<Buffer> {
+  let group: Buffer[] = [];
+  let n = 0;
+  for (const p of pieces) {
+    const b = typeof p === 'string' ? Buffer.from(p, 'utf8') : p;
+    if (b.length === 0) continue;
+    if (b.length > size) {
+      if (group.length) yield group.length === 1 ? group[0]! : Buffer.concat(group, n);
+      group = [];
+      n = 0;
+      for (let i = 0; i < b.length; i += size) yield b.subarray(i, Math.min(b.length, i + size));
+      continue;
+    }
+    group.push(b);
+    n += b.length;
+    if (n >= size) {
+      yield group.length === 1 ? group[0]! : Buffer.concat(group, n);
+      group = [];
+      n = 0;
+    }
+  }
+  if (group.length) yield group.length === 1 ? group[0]! : Buffer.concat(group, n);
+}
+
 /** The text in pieces of about `size` UTF-16 units, never splitting a surrogate pair (w6381). */
 export function* textPieces(text: string, size = WRITE_PIECE_CHARS): Generator<string> {
   for (let i = 0; i < text.length; ) {
@@ -261,13 +289,24 @@ export function* textPieces(text: string, size = WRITE_PIECE_CHARS): Generator<s
  * synchronous write in between cannot be overtaken by an older one; it is tried once, never slept on: a refused rename
  * throws, and the caller writes again later. Returns whether it was committed.
  */
-export async function writeFileDurableAsync(file: string, data: string | Buffer | readonly string[], o: DurableOptions & { stillWanted?: () => boolean } = {}): Promise<boolean> {
+export async function writeFileDurableAsync(file: string, data: string | Buffer | readonly (string | Buffer)[], o: DurableOptions & { stillWanted?: () => boolean } = {}): Promise<boolean> {
   const tmp = `${file}.async.tmp`;
   const h = await fs.promises.open(tmp, 'w', o.mode ?? 0o666);
   try {
     // A big text goes in pieces (w6381): encoding all of it at once held the event loop 0.4 s (stall profile 2026-11-27
     // 10:47Z: utf8Write under writeFileDurableAsync). Each piece is encoded and written whole before the next.
-    await h.writeFile(typeof data === 'string' ? (data.length > WRITE_PIECE_CHARS ? textPieces(data) : data) : Buffer.isBuffer(data) ? data : joinedPieces(data));
+    // w10825: when callers supply pre-encoded Buffer pieces (cached unchanged items), gather into ~1 MB Buffer chunks directly.
+    const body =
+      typeof data === 'string'
+        ? data.length > WRITE_PIECE_CHARS
+          ? textPieces(data)
+          : data
+        : Buffer.isBuffer(data)
+          ? data
+          : data.some((x) => Buffer.isBuffer(x))
+            ? joinedBufferPieces(data)
+            : joinedPieces(data as readonly string[]);
+    await h.writeFile(body);
     await h.sync();
   } finally {
     await h.close();
@@ -491,13 +530,16 @@ export async function stringifyPrettySliced(value: unknown, sliceMs = STRINGIFY_
  * as they are, so a 70 MB work.json is never one string on the main thread (its join alone held the loop 70 ms in
  * scripts/bench-loop-blocks.ts).
  */
+/** Pretty-print one value indented by `pad` (the leaf format of stringifyPrettyPieces, w10825). */
+export function prettyLeaf(v: unknown, pad: string): string | undefined {
+  const j = JSON.stringify(v, null, 2);
+  return j === undefined || !pad || !j.includes('\n') ? j : j.replace(/\n/g, `\n${pad}`);
+}
+
 export async function stringifyPrettyPieces(value: unknown, sliceMs = STRINGIFY_SLICE_MS, depth = 2): Promise<string[]> {
   let start = performance.now();
   const out: string[] = [];
-  const leaf = (v: unknown, pad: string): string | undefined => {
-    const j = JSON.stringify(v, null, 2);
-    return j === undefined || !pad || !j.includes('\n') ? j : j.replace(/\n/g, `\n${pad}`);
-  };
+  const leaf = prettyLeaf;
   const walk = async (v: object, pad: string, level: number): Promise<void> => {
     const inner = `${pad}  `;
     const arr = Array.isArray(v);
@@ -545,9 +587,9 @@ export class SnapshotFile {
   private readonly serialize: () => string;
   private readonly o: SnapshotOptions;
   /** The same text built in slices, for the background write (w3855); flushSync still uses serialize. */
-  private readonly serializeAsync?: () => Promise<string | readonly string[]>;
+  private readonly serializeAsync?: () => Promise<string | Buffer | readonly (string | Buffer)[]>;
 
-  constructor(file: string, serialize: () => string, o: SnapshotOptions, serializeAsync?: () => Promise<string | readonly string[]>) {
+  constructor(file: string, serialize: () => string, o: SnapshotOptions, serializeAsync?: () => Promise<string | Buffer | readonly (string | Buffer)[]>) {
     this.file = file;
     this.serialize = serialize;
     this.o = o;

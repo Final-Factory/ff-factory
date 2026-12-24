@@ -11672,7 +11672,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    */
   devLinksOf(w: WorkItem): { link: WorkFfboxDev; on: WorkItem }[] {
     const out = (w.ffboxDev ?? []).map((link) => ({ link, on: w }));
-    for (const x of this.store.work.values()) if (x.id !== w.id && x.mergedInto === w.id) out.push(...(x.ffboxDev ?? []).map((link) => ({ link, on: x })));
+    for (const x of this.store.mergedInto(w.id)) if (x.id !== w.id) out.push(...(x.ffboxDev ?? []).map((link) => ({ link, on: x })));
     return out;
   }
 
