@@ -801,7 +801,7 @@ export class SpendStore {
       ...(acct !== UNRECORDED_ACCOUNT ? { acct } : {}),
       ev: what.slice(0, 80),
     });
-    this.changed();
+    this.changedOnly([bucketId], [sid]);
   }
 
   /** w9226: read turn-log entries from `sinceMs` onward for quota calibration (both Claude USD and Gemini effective tokens). */
@@ -919,7 +919,10 @@ export class SpendStore {
       models: roundModels(models),
       ev: what.slice(0, 80),
     });
-    this.changed();
+    this.changedOnly(
+      allocs.map((a) => a.id),
+      [s.id],
+    );
   }
 
   /** The account a live turn ran on: its process's (ranAs, set at each process start), else a host session's account label. */
@@ -1004,7 +1007,8 @@ export class SpendStore {
   syncWork() {
     const byId = new Map<string, WorkItem>();
     for (const w of this.ctx.work()) byId.set(w.id.toLowerCase(), w);
-    let changed = false;
+    // Only the records that moved are serialized again (w10825): one title change rewrote all ~25k.
+    const moved = new Set<string>();
     for (const r of this.requests.values()) {
       if (isBucket(r.id)) continue;
       const w = byId.get(r.id);
@@ -1012,34 +1016,35 @@ export class SpendStore {
         // Dropped from the ledger a week after it closed: it was closed by then.
         if (!r.closedAt) {
           r.closedAt = r.lastAt;
-          changed = true;
+          moved.add(r.id);
         }
         continue;
       }
       const open = (WORK_OPEN as readonly string[]).includes(w.status) || w.status === 'stalled';
       const person = w.requesters.map((x) => x.displayName).join(', ');
       const project = projectOfWork(w, this.ctx.defaultProject);
-      if (r.title !== w.title || r.status !== w.status || r.person !== person || r.project !== project) changed = true;
+      const kind = kindOfWork(w);
+      if (r.title !== w.title || r.status !== w.status || r.person !== person || r.project !== project || r.kind !== kind) moved.add(r.id);
       r.title = w.title;
       r.status = w.status;
       r.person = person;
       r.project = project;
-      r.kind = kindOfWork(w);
+      r.kind = kind;
       if (!r.filedAt && w.createdAt) {
         r.filedAt = w.createdAt;
-        changed = true;
+        moved.add(r.id);
       }
       if (open) {
         if (r.closedAt) {
           r.closedAt = undefined;
-          changed = true;
+          moved.add(r.id);
         }
       } else if (!r.closedAt) {
         r.closedAt = w.updatedAt;
-        changed = true;
+        moved.add(r.id);
       }
     }
-    if (changed) this.changed();
+    if (moved.size) this.changedOnly(moved, []);
   }
 
   // ---- backfill
@@ -1787,7 +1792,7 @@ export class SpendStore {
     const s = this.sessions.get(sessionId);
     if (!s) return;
     s.transcript = t;
-    this.changed();
+    this.changedOnly([], [sessionId]);
   }
 
   /** Requests with spend in the window (UTC days `sinceDay` to `untilDay`, inclusive), with that window's own dollars and tokens. */
