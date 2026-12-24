@@ -173,7 +173,10 @@ export class WinSuspender {
     this.ready = false;
     for (const done of [...this.waiting.values()]) done(null);
     if (!child) return;
+    // Its stdin's end ends it; killed at once it left Add-Type's compile folder in the temp folder.
     child.stdin.end();
-    child.kill();
+    const late = setTimeout(() => child.kill(), SUSPENDER_CALL_MS);
+    late.unref();
+    child.once('exit', () => clearTimeout(late));
   }
 }
