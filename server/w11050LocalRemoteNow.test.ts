@@ -314,3 +314,67 @@ test('w11050: a submodule git folder whose host does not answer goes when GitHub
   setGithubCommitExists(async () => true);
   await goes(c);
 });
+
+test('w11050: a merged pull request of a branch with the same name does not vouch for a folder\'s clone', async (t) => {
+  const { a, b, sha, stays, goes } = place(t);
+  noGithub(t);
+  git(b, 'remote', 'add', 'origin', 'https://github.com/o/r.git');
+  setGithubMergedPr(async (_slug, branch) => branch === 'side');
+  await stays(a, /1 commit on no remote/, 'made after that merge');
+  setGithubContains(async (_slug, x) => x === sha);
+  setGithubCommitExists(async (_slug, x) => x === sha);
+  await goes(a, 'GitHub has the commit itself');
+});
+
+test('w11050: a bundle made in a shallow repository lacks the history before its tip', async (t) => {
+  const { root, a, stays, goes } = place(t);
+  const [sh, thin, whole] = ['sh', 'thin.bundle', 'whole.bundle'].map((n) => path.join(root, n)) as [string, string, string];
+  git(root, 'clone', '-q', '--depth', '1', '--branch', 'side', `file://${a}`, sh);
+  git(sh, 'bundle', 'create', '-q', thin, 'side');
+  git(a, 'bundle', 'create', '-q', whole, 'side', 'main');
+  git(a, 'remote', 'set-url', 'origin', thin);
+  await stays(a, /on no remote/);
+  git(a, 'remote', 'set-url', 'origin', whole);
+  await goes(a);
+});
+
+test('w11050: a folder that borrows objects from a lender without its own, or from what goes, vouches for nothing', async (t) => {
+  const { root, a, stays, goes } = place(t);
+  const [one, two, last, back] = ['l1', 'l2', 'm', 'back'].map((n) => path.join(root, n)) as [string, string, string, string];
+  git(root, 'clone', '-q', '--bare', a, one);
+  git(root, 'clone', '-q', '--bare', '--shared', one, two);
+  git(root, 'clone', '-q', '--bare', '--shared', two, last);
+  for (const r of [one, two, last]) git(r, 'remote', 'remove', 'origin');
+  git(a, 'remote', 'set-url', 'origin', last);
+  await goes(a, 'the lenders are all there');
+  fs.rmSync(one, { recursive: true });
+  await stays(a, /on no remote/, 'the lender\'s lender is gone');
+  git(root, 'clone', '-q', '--bare', '--shared', a, back);
+  git(back, 'remote', 'remove', 'origin');
+  git(a, 'remote', 'set-url', 'origin', back);
+  await stays(a, /on no remote/, 'its objects are in the clone that would go');
+});
+
+test('w11050: a submodule folder with many branches is judged with few git calls', async (t) => {
+  const { root, s, goes } = place(t);
+  const sub = path.join(root, 'sub');
+  fs.mkdirSync(sub);
+  git(sub, 'init', '-q', '-b', 'main');
+  const base = commit(sub, 'sub base');
+  for (let i = 0; i < 40; i++) git(sub, 'update-ref', `refs/heads/b${i}`, git(sub, 'commit-tree', '-p', base, '-m', `b${i}`, `${base}^{tree}`));
+  const tagged = git(sub, 'commit-tree', '-p', base, '-m', 'v1', `${base}^{tree}`);
+  git(sub, 'update-ref', 'refs/tags/v1', tagged);
+  const sup = path.join(root, 'sup');
+  fs.mkdirSync(sup);
+  git(sup, 'init', '-q', '-b', 'main');
+  git(sup, 'submodule', 'add', '-q', sub, 'lib');
+  commit(sup, 'sup');
+  const d = path.join(s, 'd');
+  git(root, 'clone', '-q', '--recurse-submodules', sup, d);
+  git(d, 'submodule', 'deinit', '-q', '-f', '--all');
+  let calls = 0;
+  failGitForTests(() => (calls++, undefined));
+  t.after(() => failGitForTests(undefined));
+  await goes(d);
+  assert.ok(calls < 100, `${calls} git calls for two judgements`);
+});

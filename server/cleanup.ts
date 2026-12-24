@@ -631,6 +631,8 @@ export function isTestFixtureRepo(dir: string): boolean {
  * without it a clone kept for what was written meanwhile would look like one with nothing to keep.
  */
 export const RESCUE_BEGUN = 'ff-rescue-begun';
+/** What unpushedWorkWhy says of a repository when that mark is all it finds. */
+export const RESCUE_UNFINISHED = 'a rescue of its work that did not finish';
 
 export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0, gone?: string): Promise<string | undefined> {
   const git = askGit(dir, timeoutMs);
@@ -657,7 +659,7 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
   } catch (e) {
     if (gitWasStopped(e)) work.push(stoppedWhy(e)); // else as above
   }
-  if (!work.length && fs.existsSync(path.join(dir, '.git', RESCUE_BEGUN))) work.push('a rescue of its work that did not finish');
+  if (!work.length && fs.existsSync(path.join(dir, '.git', RESCUE_BEGUN))) work.push(RESCUE_UNFINISHED);
   return work.length ? work.join(', ') : undefined;
 }
 
@@ -751,7 +753,7 @@ export async function ownUnpushedWork(dir: string, git: (...a: string[]) => Prom
     if (gitWasStopped(e)) work.push(stoppedWhy(e));
     else refused ??= e;
   };
-  let proof: RemoteProof = { not: [], urls: [], ask: [], tips: [] };
+  let proof: RemoteProof = { not: [], urls: [], hubs: [], ask: [], tips: [] };
   try {
     proof = await remoteProof(dir, git, timeoutMs, gone ?? dir);
   } catch (e) {
@@ -790,7 +792,7 @@ export async function ownUnpushedWork(dir: string, git: (...a: string[]) => Prom
   }
   // Not cached: some of it rests on a call that did not run.
   if (work.length && proof.cut) work.push(GIT_NOT_RUN);
-  if (!work.length && refused && (await heldBack(dir, git, refused, timeoutMs))) work.push(GIT_REFUSED);
+  if (!work.length && refused && (await heldBack(dir, git, refused, timeoutMs, undefined, proof))) work.push(GIT_REFUSED);
   return [...new Set(work)];
 }
 
@@ -815,14 +817,19 @@ const NOT_ALLOWED = /permission denied|access is denied|operation not permitted|
  * One without objects, or whose HEAD, branches, tags and last reflog entry name no commit that is there, is the unreadable
  * leftover that goes (w3656); so is one whose HEAD is lost or zeroed.
  */
-async function heldBack(dir: string, git: (...a: string[]) => Promise<string>, refused: unknown, timeoutMs: number, gitDir?: string): Promise<boolean> {
+async function heldBack(dir: string, git: (...a: string[]) => Promise<string>, refused: unknown, timeoutMs: number, gitDir?: string, proof?: RemoteProof): Promise<boolean> {
   if (await noObjects(gitDir ?? dir)) return false;
   if (NOT_ALLOWED.test(String((refused as { stderr?: unknown }).stderr ?? ''))) return true;
   try {
     const all = (await git('for-each-ref', '--format=%(refname) %(objectname)')).split(/\r?\n/).filter(Boolean);
     // What a network remote was seen to hold is there. Any other tracking ref may be the last that names a commit (w11050).
     const told = (await remoteRows(gitDir ?? dir, git).catch(() => [])).some((r) => r.network);
-    const refs = all.filter((l) => !told || !l.startsWith('refs/remotes/'));
+    let refs = all.filter((l) => !told || !l.startsWith('refs/remotes/'));
+    // Nor is one that a folder remote holds now.
+    if (proof && refs.some((l) => l.startsWith('refs/remotes/'))) {
+      const has = new Set((await remoteTipsNow(dir, proof, timeoutMs, { localOnly: true, ...(gitDir ? { gitDir } : {}) })).have);
+      refs = refs.filter((l) => !l.startsWith('refs/remotes/') || !has.has(l.split(' ')[1]!));
+    }
     const head = await git('rev-parse', '--verify', '--quiet', 'HEAD').catch(() => '');
     const names = [...new Set([...refs.map((l) => l.split(' ')[1]!), head, lastHead(gitDir ?? gitFolder(dir))].filter(Boolean))];
     return !!names.length && / (?:commit|tag)$/m.test(await objectTypes(dir, timeoutMs, gitDir)(`${names.join('\n')}\n`));
@@ -1087,9 +1094,11 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
       const rest = ['--single-worktree', '--exclude=refs/stash', '--all'];
       const known = async (): Promise<boolean> => {
         const refs = (await run(['--git-dir', gd], 'for-each-ref', '--format=%(refname) %(objectname) %(*objectname)')).split(/\r?\n/).filter((l) => l && !l.startsWith('refs/stash '));
+        const { have } = await remoteTipsNow(dir, proof, timeoutMs, { gitDir: gd, allRefs: true });
+        const lacking = new Set((await gitWithInput(dir, ['--git-dir', gd, 'rev-list', ...rest, '--not', ...proof.not, '--stdin'], have.map((h) => `^${h}\n`).join(''), timeoutMs)).split('\n'));
         for (const l of refs) {
           const [, own, peeled] = l.trim().split(' ');
-          if ((await now([peeled || own!])) && !(await tipVerified(gd, proof.urls, undefined, peeled || own!, timeoutMs))) return false;
+          if (lacking.has(peeled || own!) && !(await tipVerified(gd, proof.urls, proof.hubs, undefined, peeled || own!, timeoutMs))) return false;
         }
         return true;
       };
@@ -1470,8 +1479,7 @@ function holdsObjects(p: string): boolean {
     if (!fs.readFileSync(path.join(git, 'HEAD'), 'utf8').trim()) return false;
     const objects = path.join(git, 'objects');
     const lent = readIf(path.join(objects, 'info', 'alternates'));
-    // Objects it borrows from a folder that is gone are gone from it too (w11050).
-    if (lent !== undefined) return lent.split('\n').every((l) => !l.trim() || l.startsWith('#') || fs.existsSync(path.resolve(objects, l.trim())));
+    if (lent !== undefined) return true; // whoever lends them is looked at by lendersStay
     return fs.readdirSync(objects, { withFileTypes: true }).some((e) => e.isDirectory() && e.name !== 'info' && fs.readdirSync(path.join(objects, e.name)).length > 0);
   } catch {
     return false;
@@ -1488,6 +1496,8 @@ interface RemoteProof {
   ask: string[];
   urls: string[];
   tips: string[];
+  /** GitHub repositories of a remote that is a folder: asked about a commit only, since a branch of the same name there may be another. */
+  hubs: string[];
   /** A remote was not asked because git did not run: what is held as unproven may be proven on the next pass. */
   cut?: boolean;
 }
@@ -1631,21 +1641,48 @@ async function remoteProof(dir: string, git: (...a: string[]) => Promise<string>
     for (const r of await rows(repo)) for (const u of r.all) if (path.isAbsolute(u) && (await leadsBack(u, seen))) return true;
     return false;
   };
+  /** Whether every folder a repository borrows objects from is there and stays when `gone` goes: without one it lacks them too (w11050). */
+  const lendersStay = async (objects: string, seen = new Set<string>()): Promise<boolean> => {
+    const [key, top] = [await keyOf(objects), await keyOf(gone)];
+    if (key === top || key.startsWith(`${top}/`)) return false;
+    if (seen.has(key)) return true;
+    seen.add(key);
+    try {
+      await fs.promises.access(objects);
+      const lent = await fs.promises.readFile(path.join(objects, 'info', 'alternates'), 'utf8').catch((e) => {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return '';
+        throw e;
+      });
+      for (const l of lent.split(/\r?\n/)) if (l.trim() && !l.startsWith('#') && !(await lendersStay(path.resolve(objects, l.trim()), seen))) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** Whether a folder or bundle can vouch for a commit once `gone` is removed. */
+  const stays = async (p: string): Promise<boolean> => {
+    if (!holdsObjects(p) || (await leadsBack(p))) return false;
+    if (isFile(p)) return true;
+    const git = isBareRepo(p) ? p : path.join(p, '.git');
+    return isFile(git) || lendersStay(path.join(git, 'objects'));
+  };
   const goes = async (r: RemoteRow): Promise<string[]> => {
     const back: string[] = [];
-    for (const u of r.all) if (path.isAbsolute(u) && (!holdsObjects(u) || (await leadsBack(u)))) back.push(u);
+    for (const u of r.all) if (path.isAbsolute(u) && !(await stays(u))) back.push(u);
     return back;
   };
   // One cloned from a folder and pointed at a network address since: git kept the tracking refs of the folder, so they count as a
   // folder's, and both are asked now.
+  const proof: RemoteProof = { not: [], ask: [], urls: [], hubs: [], tips: [] };
   const asCloned = async (r: RemoteRow, repo: string, at?: string): Promise<RemoteRow> => {
-    const from = r.network ? clonedFrom(at ?? gitFolder(repo), r.name) : undefined;
+    // The `.git` of a submodule or a worktree is a file: its reflogs are where that leads.
+    const kept = async () => (isFile(gitFolder(repo)) ? path.resolve(repo, await askGit(repo, timeoutMs)('rev-parse', '--git-common-dir')) : gitFolder(repo));
+    const from = r.network ? clonedFrom(at ?? (await kept()), r.name) : undefined;
     const folder = from && localRemotePath(from, repo);
     if (!folder) return r;
-    return { ...r, network: false, all: holdsObjects(folder) && !(await leadsBack(folder)) ? [...r.all, folder] : r.all };
+    return { ...r, network: false, all: (await stays(folder)) ? [...r.all, folder] : r.all };
   };
   const own = await Promise.all((await rowsNow(dir, git, gitDir)).map((r) => asCloned(r, dir, gitDir)));
-  const proof: RemoteProof = { not: [], ask: [], urls: [], tips: [] };
   const todo: string[] = [];
   const stay: RemoteRow[] = [];
   for (const r of own) {
@@ -1655,8 +1692,8 @@ async function remoteProof(dir: string, git: (...a: string[]) => Promise<string>
       stay.push(r);
       proof.ask.push(...(r.network ? r.configured : r.all));
       proof.urls.push(...r.configured);
-      // A folder that dropped a merged branch, or amended it, may have had it on GitHub: that is asked by name.
-      for (const u of r.all) if (path.isAbsolute(u)) for (const x of await rows(u)) proof.urls.push(...x.configured.filter((c) => githubSlug(c)));
+      // A folder that dropped a merged branch may have had it on GitHub: that is asked for the commit.
+      for (const u of r.all) if (path.isAbsolute(u)) for (const x of await rows(u)) proof.hubs.push(...x.configured.filter((c) => githubSlug(c)));
     } else proof.urls.push(...r.configured.filter((u) => githubSlug(u))); // GitHub itself is asked by its name
   }
   // Tracking refs are told apart by their names, so beside a remote whose refs do not count only the ones sure to be another's do.
@@ -1741,34 +1778,36 @@ async function heldOf(local: string, shas: string, timeoutMs: number): Promise<s
  * The commits a git bundle holds whole, by its header, a line each. One that builds on commits it lacks, leaves objects out, or
  * whose pack does not match the checksum at its end (cut short, damaged) vouches for none.
  */
-async function bundleTips(file: string): Promise<string> {
+async function bundleTips(file: string): Promise<{ tips: string; objects: number }> {
+  const none = { tips: '', objects: 0 };
   try {
     const fd = await fs.promises.open(file, 'r');
     try {
       const buf = Buffer.alloc(4 * 1024 * 1024);
       const text = buf.toString('latin1', 0, (await fd.read(buf, 0, buf.length, 0)).bytesRead);
       const end = text.indexOf('\n\n');
-      if (end < 0 || !/^# v[23] git bundle\n/.test(text)) return '';
+      if (end < 0 || !/^# v[23] git bundle\n/.test(text)) return none;
       const lines = text.slice(0, end).split('\n').slice(1);
-      if (lines.some((l) => l.startsWith('-') || l.startsWith('@filter'))) return '';
+      if (lines.some((l) => l.startsWith('-') || l.startsWith('@filter'))) return none;
       const kind = lines.includes('@object-format=sha256') ? 'sha256' : 'sha1';
       const sum = createHash(kind);
       const stop = (await fd.stat()).size - (kind === 'sha1' ? 20 : 32);
+      const objects = buf.readUInt32BE(end + 2 + 8); // the pack's header: PACK, its version, its number of objects
       let pos = end + 2;
       while (pos < stop) {
         const { bytesRead } = await fd.read(buf, 0, Math.min(buf.length, stop - pos), pos);
-        if (!bytesRead) return '';
+        if (!bytesRead) return none;
         sum.update(buf.subarray(0, bytesRead));
         pos += bytesRead;
       }
       const last = Buffer.alloc(kind === 'sha1' ? 20 : 32);
-      if (pos !== stop || (await fd.read(last, 0, last.length, stop)).bytesRead !== last.length || !sum.digest().equals(last)) return '';
-      return lines.filter((l) => !l.startsWith('@')).join('\n');
+      if (pos !== stop || (await fd.read(last, 0, last.length, stop)).bytesRead !== last.length || !sum.digest().equals(last)) return none;
+      return { tips: lines.filter((l) => !l.startsWith('@')).join('\n'), objects };
     } finally {
       await fd.close();
     }
   } catch {
-    return '';
+    return none;
   }
 }
 
@@ -1788,8 +1827,12 @@ async function remoteTipsNow(dir: string, proof: RemoteProof, timeoutMs: number,
     if (!local && how.localOnly) continue;
     let refs: string;
     if (!local) refs = await gitWithInput(dir, [...at, 'ls-remote', ...(how.allRefs || isBareRepo(dir) ? [] : ['--heads', '--tags']), url], '', timeoutMs).catch(silent);
-    else if (isFile(local)) refs = await bundleTips(local);
-    else if (!fs.existsSync(local)) refs = '';
+    else if (isFile(local)) {
+      const { tips: b, objects } = await bundleTips(local);
+      // One made in a shallow repository names no commit it lacks: it holds fewer objects than its tips reach here.
+      const reached = b && Number(await gitWithInput(dir, [...at, 'rev-list', '--objects', '--count', '--stdin'], `${b.replace(/ .*/gm, '')}\n`, timeoutMs).catch(silent));
+      refs = reached && reached <= objects ? b : '';
+    } else if (!fs.existsSync(local)) refs = '';
     else {
       refs = await gitWithInput(local, ['for-each-ref', '--format=%(objectname)'], '', timeoutMs).catch(silent);
       if (refs) refs += NL + (await heldOf(local, (told ??= await toldTips(dir, at, timeoutMs).catch(silent)), timeoutMs).catch(silent));
@@ -1878,7 +1921,7 @@ export async function worktreeWork(dir: string, git: (...a: string[]) => Promise
       if (!Number(await git('rev-list', '--count', sha, ...pushed))) continue;
       remotes ??= await remoteTipsNow(dir, proof, timeoutMs);
       const k = Number(await gitWithInput(dir, ['rev-list', '--count', sha, ...pushed, '--stdin'], `${remotes.have.map((h) => `^${h}`).join('\n')}\n`, timeoutMs));
-      if (!k || (await tipVerified(dir, remotes.urls, undefined, sha, timeoutMs))) continue;
+      if (!k || (await tipVerified(dir, remotes.urls, proof.hubs, undefined, sha, timeoutMs))) continue;
       return `${k} commit${k === 1 ? '' : 's'} of worktree ${name} on no remote`;
     } catch (e) {
       return `the commits of worktree ${name} could not be read${gitDidNotRun(e) ? `: ${GIT_NOT_RUN}` : ''}`;
@@ -1919,7 +1962,7 @@ async function otherRefWork(dir: string, git: (...a: string[]) => Promise<string
       // `refs/commit/<sha>` naming that very commit is how uv and cargo keep a dependency they fetched: a download, no work.
       if (ref === 'refs/stash' || ref === `refs/commit/${own}` || !lacking.has(sha)) continue;
       const branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : undefined;
-      if (await tipVerified(dir, urls, branch, sha, timeoutMs)) continue;
+      if (await tipVerified(dir, urls, proof.hubs, branch, sha, timeoutMs)) continue;
       const k = Number(await gitWithInput(dir, ['rev-list', '--count', sha, '--not', ...proof.not, '--stdin'], known, timeoutMs));
       return `${k} commit${k === 1 ? '' : 's'} of ${branch ? `branch ${branch}` : ref.startsWith('refs/tags/') ? `tag ${ref.slice('refs/tags/'.length)}` : ref} on no remote`;
     }
@@ -1950,7 +1993,7 @@ async function aheadOfRemotesNow(dir: string, fallback: number, git: (...a: stri
     // GitHub one by its compare API against the default branch. Any failure leaves the count (unknown counts as work).
     if (ahead > 0) {
       const head = await git('rev-parse', 'HEAD');
-      for (const url of urls) if (await remoteContains(url, dir, head, timeoutMs)) return 0;
+      for (const url of [...urls, ...proof.hubs]) if (await remoteContains(url, dir, head, timeoutMs)) return 0;
     }
     return ahead;
   } catch (e) {
@@ -2080,12 +2123,13 @@ export function setGithubCommitExists(f: GithubCommitExists | undefined): void {
 }
 
 /** Whether a tip's work is safe elsewhere: a throwaway proof branch, a branch whose pull request merged, or a commit a remote has. */
-async function tipVerified(dir: string, urls: string[], branch: string | undefined, sha: string, timeoutMs: number): Promise<boolean> {
+async function tipVerified(dir: string, urls: string[], hubs: string[], branch: string | undefined, sha: string, timeoutMs: number): Promise<boolean> {
   if (branch && isThrowawayProofBranch(branch)) return true;
   for (const slug of new Set(urls.map(githubSlug).filter((s): s is string => Boolean(s)))) {
     if (branch && !PROTECTED_PR_BRANCH.test(branch) && (await githubMergedPr(slug, branch, timeoutMs)) === true) return true;
     if ((await githubCommitExists(slug, sha, timeoutMs)) === true) return true;
   }
+  if (hubs.length && (await tipVerified(dir, hubs, [], undefined, sha, timeoutMs))) return true;
   for (const url of urls) if (await remoteContains(url, dir, sha, timeoutMs)) return true;
   return false;
 }
@@ -2124,14 +2168,14 @@ async function unpushedBranchesMergedOrThrowaway(dir: string, git: (...a: string
       if (!Number.isFinite(count)) return false;
       if (count === 0) continue;
       checkedAny = true;
-      if (!(await tipVerified(dir, urls, branch, sha, timeoutMs))) return false;
+      if (!(await tipVerified(dir, urls, proof.hubs, branch, sha, timeoutMs))) return false;
     }
 
     const symHead = await git('symbolic-ref', '-q', 'HEAD').catch(() => '');
     if (!symHead) {
       const headSha = await git('rev-parse', 'HEAD');
       checkedAny = true;
-      if (!(await tipVerified(dir, urls, undefined, headSha, timeoutMs))) return false;
+      if (!(await tipVerified(dir, urls, proof.hubs, undefined, headSha, timeoutMs))) return false;
     }
 
     return checkedAny;

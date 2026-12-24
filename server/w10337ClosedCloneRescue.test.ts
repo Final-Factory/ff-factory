@@ -289,3 +289,15 @@ test('w10337: a mark is never written through a link', { skip: process.platform 
   }
   assert.equal(fs.readFileSync(outside, 'utf8'), 'keep me');
 });
+
+test('w11050: a clone whose rescue was cut off goes once its worker has pushed all of it', async (t) => {
+  const w = world(t);
+  git(w.clone, 'stash', 'drop');
+  git(w.clone, 'add', '.');
+  git(w.clone, 'commit', '-qm', 'all');
+  git(w.clone, 'push', '-q', 'origin', 'main', 'side', 'rescue/mine');
+  put(path.join(w.clone, '.git', 'ff-rescue-begun'));
+  assert.equal((await sweepClosedClones(w.d)).length, 1, w.log.join('\n'));
+  assert.equal(fs.existsSync(w.clone), false);
+  assert.match(w.log.join('\n'), /its work is on its remote, which has all of it/);
+});

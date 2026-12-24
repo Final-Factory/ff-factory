@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, norm, unpushedWorkWhy, unsavedCounter } from '../server/cleanup.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, RESCUE_UNFINISHED, norm, unpushedWorkWhy, unsavedCounter } from '../server/cleanup.ts';
 import { Borrowers, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
 import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
@@ -257,8 +257,9 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         const state = await cloneState(dir);
         const held = (await stashes(dir)).split('\n').filter(Boolean);
         const r = await d.rescue(dir, session);
-        // There was work, or it would not be here: a rescue that found none to push did not see it (w11050).
-        const unsaved = notSaved(r) ?? (r.rescue ? undefined : 'the rescue found nothing to push') ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved');
+        // There was work, or it would not be here: a rescue that found none to push did not see it (w11050). But one left unfinished
+        // is all that `work` says when a remote has the rest by now, and wouldMiss() found nothing it lacks.
+        const unsaved = notSaved(r) ?? (r.rescue || work === RESCUE_UNFINISHED ? undefined : 'the rescue found nothing to push') ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved');
         if (unsaved) {
           stays(`its work could not be saved: ${unsaved}`);
           continue;
@@ -282,7 +283,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
           stays(`it could not be renamed${refused}`);
           continue;
         }
-        const refs = [r.rescue!.ref, ...(r.rescue!.extra ?? []).map((x) => x.ref)].join(', ');
+        const refs = r.rescue ? [r.rescue.ref, ...(r.rescue.extra ?? []).map((x) => x.ref)].join(', ') : 'its remote, which has all of it';
         d.log(`removing ${what}; its work is on ${refs}`);
         await removeTree(doomed);
         done.push({ dir, bytes });
