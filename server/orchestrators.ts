@@ -6862,17 +6862,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * newest failure: that was the fix.
    */
   ensureFlakyFix(c: RepoCi, brk: TrunkBreak): { id: string; action: 'filed' | 'raised' | 'existing' } | undefined {
-    const [known] = this.requestsNaming(c.repo, brk.test).filter((w) => !workClosed(w) || (w.status === 'done' && (Date.parse(w.updatedAt) || 0) > (Date.parse(brk.latestFailAt ?? '') || 0)));
-    if (known && workClosed(known)) return undefined;
-    if (known) {
-      if (WORK_PRIORITIES.indexOf(known.priority) >= WORK_PRIORITIES.indexOf('high')) return { id: known.id, action: 'existing' };
-      const old = known.priority;
-      known.priority = 'high';
-      this.stamp(known, `raised to high from ${old} by FF Factory: ${brk.test} fails now and then in ${c.repo}'s PR gates`);
-      this.store.putWork(known);
-      return { id: known.id, action: 'raised' };
-    }
-    const w = this.fileTrunkFix(c, {
+    return this.ensureTestFix(c, brk, 'high', `${brk.test} fails now and then in ${c.repo}'s PR gates`, () => ({
       title: `${c.repo.split('/')[1]} ${c.trunk}: fix intermittent test ${brk.test}`,
       brief: [
         `Repo ${c.repo}, ${c.trunk} (auto-filed by FF Factory, w10270).`,
@@ -6884,8 +6874,38 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       keys: [`test:${brk.test}`],
       stamp: `auto-filed by FF Factory: ${brk.test} fails now and then`,
       told: (id, title) => `[flaky test] Auto-filed ${id} "${title}": it fails now and then in ${c.repo}'s PR gates, which are not held for it.`,
-    });
-    return { id: w.id, action: 'filed' };
+    }));
+  }
+
+  /** w10855: a test broken on the trunk on one OS only gets one frantic fix request, as ensureFlakyFix gives a high one, and no hold. */
+  ensureOneOsFix(c: RepoCi, brk: TrunkBreak, os: string): { id: string; action: 'filed' | 'raised' | 'existing' } | undefined {
+    return this.ensureTestFix(c, brk, 'frantic', `${brk.test} is broken on ${c.trunk} on ${os} in ${c.repo}`, () => ({
+      title: `${c.repo.split('/')[1]} ${c.trunk} [${FIX_MARK}]: fix test broken on ${os}: ${brk.test}`,
+      brief: [
+        `Repo ${c.repo}, ${c.trunk} (auto-filed by FF Factory, w10855).`,
+        `\nThe test \`${brk.test}\` is broken on ${os} only: it failed there in ${brk.branches.length} unrelated PR gate runs (${brk.branches.slice(0, 6).join(', ')}; runs ${brk.runs.slice(-6).join(', ')}), and two branches have not passed it on ${os} since, while it passes on the other OS. PR gates are not held for it, so every one that runs on ${os} fails until this merges.`,
+        brk.error ? `\nError:\n${brk.error}` : '',
+        `\nInclude \`[${FIX_MARK}]\` in the PR title (or the \`${FIX_MARK}\` label). A gate that ran on the other OS does not show the fix works: it must pass on ${os}.`,
+        `\nDone when: the cause is fixed without weakening or skipping the test, it passes on ${os}, CI is green, and the PR is merged.`,
+      ].filter(Boolean).join('\n'),
+      priority: 'frantic',
+      keys: [`test:${brk.test}`],
+      stamp: `auto-filed by FF Factory: ${brk.test} is broken on ${c.trunk} on ${os}`,
+      told: (id, title) => `[broken on ${os}] Auto-filed frantic fix ${id} "${title}". PR gates are not held for it. Start it immediately.`,
+    }));
+  }
+
+  /** The one open request that names a test, raised to `priority`, or a new one; undefined when one closed since its newest failure. */
+  private ensureTestFix(c: RepoCi, brk: TrunkBreak, priority: WorkPriority, why: string, fresh: () => Parameters<Orchestrators['fileTrunkFix']>[1]): { id: string; action: 'filed' | 'raised' | 'existing' } | undefined {
+    const [known] = this.requestsNaming(c.repo, brk.test).filter((w) => !workClosed(w) || (Date.parse(w.updatedAt) || 0) > (Date.parse(brk.latestFailAt ?? '') || 0));
+    if (!known) return { id: this.fileTrunkFix(c, fresh()).id, action: 'filed' };
+    if (workClosed(known)) return undefined;
+    if (WORK_PRIORITIES.indexOf(known.priority) >= WORK_PRIORITIES.indexOf(priority)) return { id: known.id, action: 'existing' };
+    const old = known.priority;
+    known.priority = priority;
+    this.stamp(known, `raised to ${priority} from ${old} by FF Factory: ${why}`);
+    this.store.putWork(known);
+    return { id: known.id, action: 'raised' };
   }
 
   /** w10234: PR numbers linked to a trunk-red hold's fix request OR any open red-main fix in `h.repo` (never cancelled/held). */

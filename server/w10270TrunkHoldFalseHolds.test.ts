@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { passEvidence, pickProbe, testNameNeedles, testsOfFailure, trunkHoldClears, TRUNK_QUIET_MS, type TestPass } from './trunkHold.ts';
+import { failForOwnReasons, failureNames, osOfMode, passEvidence, pickProbe, testNameNeedles, testsOfFailure, trunkHoldClears, TRUNK_QUIET_MS, type TestFailure, type TestPass } from './trunkHold.ts';
 import { TrunkWatch } from './trunkWatch.ts';
 import { REPO_CI, type ActionsRun, type RepoCi } from './repoCi.ts';
 import { recentPrGateTestFailures, recentTestPasses, TestHistory } from './testHistory.ts';
@@ -26,7 +26,7 @@ const STANDBY = 'shard::tests::the_standby_of_a_loose_shard_takes_over_the_place
 const STANDBY_MSG = `timed out: ${STANDBY} after 240s`;
 
 /** One recorded gate run: when GitHub created it, when it finished, and what the test did in it. */
-interface Rec { run: number; pr?: number; branch: string; created: string; finished: string; ok: boolean; source?: 'pr-gate' | 'master-batch'; name?: string; message?: string; sha?: string }
+interface Rec { run: number; pr?: number; branch: string; created: string; finished: string; ok: boolean; source?: 'pr-gate' | 'master-batch'; name?: string; message?: string; sha?: string; mode?: string }
 /** A pull request as GitHub has it. */
 interface Pr { branch: string; head: string; files?: string[]; patch?: string; merged?: string; sha?: string; title?: string; mergeable?: boolean; draft?: boolean; gate?: 'success' | 'failure' }
 
@@ -119,7 +119,7 @@ function day(t: { after: (fn: () => void | Promise<void>) => void }, c: RepoCi, 
         if (added.has(r.run) || ms(r.finished) > now) continue;
         added.add(r.run);
         th.addRun(
-          { source: r.source ?? 'pr-gate', key: `gh:${r.run}:a`, repo: c.repo, ciRun: r.run, ...(r.pr ? { pr: r.pr } : {}), branch: r.branch, sha: r.sha ?? `head${r.run}`, started: r.created, finished: r.finished },
+          { source: r.source ?? 'pr-gate', key: `gh:${r.run}:a`, repo: c.repo, ciRun: r.run, ...(r.pr ? { pr: r.pr } : {}), branch: r.branch, sha: r.sha ?? `head${r.run}`, started: r.created, finished: r.finished, ...(r.mode ? { mode: r.mode } : {}) },
           [{ name: r.ok ? o.test : (r.name ?? o.test), outcome: r.ok ? 'pass' : 'fail', ms: 500, ...(r.ok ? {} : { message: r.message ?? 'broken' }) }],
         );
       }
@@ -361,4 +361,147 @@ test('w10270 pickProbe and the clearing of a build break by its probe', () => {
   assert.equal(pickProbe(b, [r(2, '2026-12-20T10:12:00Z'), r(3, '2026-12-20T10:15:00Z')])?.id, 3);
   const h = { id: 'x', repo: ffu.repo, prs: [], by: 'FF Factory', why: '', at: '2026-12-20T10:11:00Z', kind: 'trunk-red', trunk: b } as CiHold;
   assert.match(trunkHoldClears(h, { now: ms('2026-12-20T10:30:00Z'), probePassed: { run: 3 } })!, /probe run 3, .*builds on main/);
+});
+
+// w10855: session_end on 2026-12-23. #3143 broke it on Windows at 14:52:51Z, #3209 fixed it at 17:36:07Z. Linux passed it all
+// along, which hid the break. Its message is the runner's, cut where the history cut it.
+const SESSION = 'ffu-server/session_end::ctrl_c_ends_a_served_session_and_a_service_stop_does_not';
+const SESSION_KILLED = { name: 'ffu-server/session_end::(binary)', message: 'exit 1: timed out: session_end::ctrl_c_ends_a_served_session_and_a_service_stop_does_not after 240s (limit 240s); peak 1' };
+const SESSION_RECS: Rec[] = [
+  { run: 51361838195, pr: 3188, branch: 'w10354-guards', created: '2026-12-23T14:55:17Z', finished: '2026-12-23T15:20:52Z', ok: false, mode: 'gate-Windows', ...SESSION_KILLED },
+  { run: 51372059590, pr: 3179, branch: 'w10391-copy-station', created: '2026-12-23T15:42:32Z', finished: '2026-12-23T16:05:21Z', ok: false, mode: 'gate-Windows', ...SESSION_KILLED },
+  { run: 51368545725, pr: 3172, branch: 'w10463-nonadjacent-move', created: '2026-12-23T15:26:14Z', finished: '2026-12-23T16:08:35Z', ok: false, mode: 'gate-Windows', ...SESSION_KILLED },
+  { run: 51379826487, pr: 3201, branch: 'w10427-planner-organic-compounds', created: '2026-12-23T16:18:45Z', finished: '2026-12-23T16:57:20Z', ok: false, mode: 'gate-Windows', ...SESSION_KILLED },
+  { run: 51382963728, pr: 3210, branch: 'w10431-dyson-platform-line', created: '2026-12-23T16:33:14Z', finished: '2026-12-23T17:19:08Z', ok: false, mode: 'gate-Windows', ...SESSION_KILLED },
+  { run: 51393510453, pr: 3222, branch: 'w10440-station-heat-variable', created: '2026-12-23T17:23:14Z', finished: '2026-12-23T17:56:41Z', ok: false, mode: 'gate-Windows', ...SESSION_KILLED },
+  { run: 51364226247, pr: 3142, branch: 'w10388-before-quit-backup', created: '2026-12-23T15:06:25Z', finished: '2026-12-23T15:14:24Z', ok: true, mode: 'gate-Linux' },
+  { run: 51363697692, pr: 3183, branch: 'fix/w10334-imported-world-server-hang', created: '2026-12-23T15:04:02Z', finished: '2026-12-23T15:24:01Z', ok: true, mode: 'gate-Linux' },
+  { run: 51365394110, pr: 3165, branch: 'w10332-gate-opt0', created: '2026-12-23T15:11:48Z', finished: '2026-12-23T15:35:16Z', ok: true, mode: 'gate-Linux' },
+  { run: 51366210533, pr: 3152, branch: 'w10395-slow-server-reconnect', created: '2026-12-23T15:15:32Z', finished: '2026-12-23T15:40:42Z', ok: true, mode: 'gate-Linux' },
+  { run: 51368507377, pr: 3194, branch: 'w10372-ff1-guard-tests', created: '2026-12-23T15:26:04Z', finished: '2026-12-23T15:48:32Z', ok: true, mode: 'gate-Linux' },
+  { run: 51371028831, pr: 3137, branch: 'w9035-4b', created: '2026-12-23T15:37:43Z', finished: '2026-12-23T15:59:06Z', ok: true, mode: 'gate-Linux' },
+  { run: 51369181966, pr: 3183, branch: 'fix/w10334-imported-world-server-hang', created: '2026-12-23T15:29:16Z', finished: '2026-12-23T16:06:19Z', ok: true, mode: 'gate-Linux' },
+  { run: 51372329925, pr: 3153, branch: 'w10404-hold-recount', created: '2026-12-23T15:43:48Z', finished: '2026-12-23T16:07:46Z', ok: true, mode: 'gate-Linux' },
+  { run: 51377391209, pr: 3201, branch: 'w10427-planner-organic-compounds', created: '2026-12-23T16:07:31Z', finished: '2026-12-23T16:15:56Z', ok: true, mode: 'gate-Linux' },
+  { run: 51377438443, pr: 3157, branch: 'w10401-owner-term-park', created: '2026-12-23T16:07:44Z', finished: '2026-12-23T16:17:36Z', ok: true, mode: 'gate-Linux' },
+  { run: 51377458544, pr: 3162, branch: 'w10407-bots-fetch-inventory-boxes', created: '2026-12-23T16:07:50Z', finished: '2026-12-23T16:24:18Z', ok: true, mode: 'gate-Linux' },
+  { run: 51378258036, pr: 3153, branch: 'w10404-hold-recount', created: '2026-12-23T16:11:34Z', finished: '2026-12-23T16:31:09Z', ok: true, mode: 'gate-Linux' },
+  { run: 51379941573, pr: 3159, branch: 'w10403-host-load-holds', created: '2026-12-23T16:19:17Z', finished: '2026-12-23T16:32:04Z', ok: true, mode: 'gate-Linux' },
+  { run: 51380013581, pr: 3206, branch: 'w10278-quit-keeps-last-op', created: '2026-12-23T16:19:37Z', finished: '2026-12-23T16:48:36Z', ok: true, mode: 'gate-Linux' },
+  { run: 51382091137, pr: 3192, branch: 'w10462-snapshot-hash', created: '2026-12-23T16:29:14Z', finished: '2026-12-23T16:49:11Z', ok: true, mode: 'gate-Linux' },
+  { run: 51386551608, pr: 3219, branch: 'w10551-tool-test-timeouts', created: '2026-12-23T16:50:10Z', finished: '2026-12-23T16:58:11Z', ok: true, mode: 'gate-Linux' },
+  { run: 51381545347, pr: 3209, branch: 'w10616-windows-ctrl-c', created: '2026-12-23T16:26:39Z', finished: '2026-12-23T17:01:34Z', ok: true, mode: 'gate-Linux' },
+  { run: 51381816095, pr: 3162, branch: 'w10407-bots-fetch-inventory-boxes', created: '2026-12-23T16:27:55Z', finished: '2026-12-23T17:23:48Z', ok: true, mode: 'gate-Linux' },
+  { run: 51386612220, pr: 3160, branch: 'w10386-host-menu-presentation', created: '2026-12-23T16:50:27Z', finished: '2026-12-23T17:39:27Z', ok: true, mode: 'gate-Linux' },
+  { run: 51396029147, pr: 3168, branch: 'w10408-swap-disabled-slots', created: '2026-12-23T17:35:18Z', finished: '2026-12-23T17:49:04Z', ok: true, mode: 'gate-Linux' },
+  { run: 51394895443, pr: 3162, branch: 'w10407-bots-fetch-inventory-boxes', created: '2026-12-23T17:29:57Z', finished: '2026-12-23T17:49:30Z', ok: true, mode: 'gate-Linux' },
+  { run: 51397985088, pr: 3227, branch: 'w10441-hover-power-charge', created: '2026-12-23T17:44:50Z', finished: '2026-12-23T17:58:09Z', ok: true, mode: 'gate-Linux' },
+  { run: 51399591024, pr: 3231, branch: 'w10323-cheap-los-blockers', created: '2026-12-23T17:52:45Z', finished: '2026-12-23T18:28:13Z', ok: true, mode: 'gate-Linux' },
+  { run: 51415388126, pr: 3242, branch: 'w10365-save-blueprint-lists', created: '2026-12-23T19:10:18Z', finished: '2026-12-23T19:22:38Z', ok: true, mode: 'gate-Windows' },
+  { run: 51411116204, pr: 3173, branch: 'w10409-barge-start-anchor', created: '2026-12-23T18:49:04Z', finished: '2026-12-23T19:27:10Z', ok: true, mode: 'gate-Windows' },
+];
+const BREAK_3143: Pr = { branch: 'w10387-session-ended', head: 'head3143', merged: '2026-12-23T14:52:51Z', sha: 'e0b65fe5af' };
+const FIX_3209: Pr = { branch: 'w10616-windows-ctrl-c', head: 'head3209', patch: '+fn ctrl_c_ends_a_served_session_and_a_service_stop_does_not() {', merged: '2026-12-23T17:36:07Z', sha: '8c3f614c6b', gate: 'failure' };
+
+test('w10855 replay: session_end, broken on Windows only, gets one frantic fix request and no hold', async (t) => {
+  const d = day(t, ffu, { start: '2026-12-23T15:00:00Z', test: SESSION, recs: SESSION_RECS, prs: { 3143: BREAK_3143, 3209: FIX_3209 } });
+  await d.until('2026-12-23T16:07:00Z');
+  assert.equal(d.store.work.size, 0, 'two branches are not enough');
+  await d.until('2026-12-23T16:12:00Z');
+  const filed = [...d.store.work.values()];
+  assert.equal(filed.length, 1, 'filed within 4 minutes of the third branch failing');
+  assert.equal(filed[0].priority, 'frantic');
+  assert.match(filed[0].title, /^ffu main \[fixes-trunk\]: fix test broken on Windows: ffu-server\/session_end::/);
+  assert.match(filed[0].brief, /it must pass on Windows/);
+  await d.until('2026-12-23T17:35:00Z');
+  filed[0].prs = [{ repo: ffu.repo, number: 3209, url: '', state: 'open' }] as never;
+  await d.until('2026-12-23T17:38:00Z');
+  d.store.putWork({ ...d.store.work.get(filed[0].id)!, status: 'done', updatedAt: '2026-12-23T17:38:00Z' });
+  await d.until('2026-12-23T19:40:00Z');
+  assert.equal(d.store.work.size, 1, 'and none again, though #3222 ran on the old main and failed after the fix');
+  assert.equal(d.holds().length, 0);
+  assert.deepEqual(d.cancelled, []);
+});
+
+test('w10855: an open request that names the test is raised to frantic instead', async (t) => {
+  const d = day(t, ffu, { start: '2026-12-23T16:06:00Z', test: SESSION, recs: SESSION_RECS, prs: { 3143: BREAK_3143, 3209: FIX_3209 } });
+  d.request('w10616', { title: 'ctrl_c_ends_a_served_session_and_a_service_stop_does_not fails on Windows' });
+  await d.until('2026-12-23T16:12:00Z');
+  assert.equal(d.store.work.get('w10616')!.priority, 'frantic');
+  assert.equal(d.store.work.size, 1);
+});
+
+// w10855: tick_census on 2026-12-24. It checks a list, and three pull requests each forgot their own entry: w10834 was filed
+// at 01:51:43Z for a test with nothing wrong with it. The messages as recorded, the second cut at 600 characters.
+const CENSUS = 'ffu-sim/tick_census::every_station_tick_reader_is_classified';
+const census = (n: number, id: number, line: number, sep: string, rest: string) =>
+  `thread 'tick_census::every_station_tick_reader_is_classified' (${id}) panicked at crates${sep}ffu-sim${sep}tests${sep}it${sep}tick_census.rs:${line}:5: ${n} function(s) read a station's tick with no class in tick_census::table (docs/station-doze.md section 3): ${rest}`;
+const CENSUS_RECS: Rec[] = [
+  { run: 51465179905, pr: 3208, branch: 'w10432-research-points-message', created: '2026-12-23T23:37:41Z', finished: '2026-12-24T00:39:50Z', ok: false, mode: 'gate-Windows',
+    message: census(1, 21456, 402, '\\', 'sector/research_gains.rs note_research_gain: [(60, "let tick = self.tick;"), (62, ".retain(|g| tick.saturating_sub(g.tick) < KEEP_TICKS);"), (64, "tick,")] note: run with `RUST_BACKTRACE=1`') },
+  { run: 51473687650, pr: 3229, branch: 'w10444-platform-abilities', created: '2026-12-24T00:31:01Z', finished: '2026-12-24T00:49:11Z', ok: false, mode: 'gate-Linux',
+    message: census(8, 118822, 402, '/', 'sector/abilities.rs cast_seats: [(1029, "fn cast_seats(&self, player: u32, kind: ItemId, tick: u64) -> Option<[Option<Lent>; 4]> {"), (1030, "let own = usize::try_from(self.own_ready_ships(player, kind, tick)).unwrap_or(usize::MAX);"), (1037, "let out = self.platform_lent(i, kind, tick);"), (1041, "x")]').slice(0, 600) },
+  { run: 51483507887, pr: 3312, branch: 'w10531-duplicator-marked', created: '2026-12-24T01:33:49Z', finished: '2026-12-24T01:42:26Z', ok: false, mode: 'gate-Linux',
+    message: census(1, 90113, 405, '/', 'ff1power.rs runs_phase2: [(4808, "pub fn runs_phase2(heartbeat: u64) -> bool {"), (4809, "heartbeat == 1 || (heartbeat >= CYCLE && heartbeat % CYCLE == 2)")] note: run with `RUST_BACKTRACE=1`') },
+  { run: 51457570608, pr: 3284, branch: 'w10348-ff1-bug-guards', created: '2026-12-23T22:52:22Z', finished: '2026-12-23T23:44:09Z', ok: true, mode: 'gate-Windows' },
+  { run: 51462877616, pr: 3144, branch: 'w10299-ff1-raid-clock', created: '2026-12-23T23:23:39Z', finished: '2026-12-23T23:47:50Z', ok: true, mode: 'gate-Windows' },
+  { run: 51464998030, pr: 3156, branch: 'test/w10392-mp-regression-tests', created: '2026-12-23T23:36:32Z', finished: '2026-12-23T23:53:11Z', ok: true, mode: 'gate-Linux' },
+  { run: 51465706692, pr: 3216, branch: 'w10368-save-pictures', created: '2026-12-23T23:40:55Z', finished: '2026-12-24T00:06:35Z', ok: true, mode: 'gate-Linux' },
+  { run: 51465373984, pr: 3233, branch: 'w10442-map-transmitter-beams', created: '2026-12-23T23:38:53Z', finished: '2026-12-24T00:20:25Z', ok: true, mode: 'gate-Windows' },
+  { run: 51472366579, pr: 3285, branch: 'w10351-circuit-guards', created: '2026-12-24T00:22:40Z', finished: '2026-12-24T00:39:32Z', ok: true, mode: 'gate-Linux' },
+  { run: 51468138889, pr: 3284, branch: 'w10348-ff1-bug-guards', created: '2026-12-23T23:56:08Z', finished: '2026-12-24T00:49:54Z', ok: true, mode: 'gate-Linux' },
+  { run: 51467411109, pr: 3303, branch: 'w10817-linux-build-throttle', created: '2026-12-23T23:51:29Z', finished: '2026-12-24T00:59:28Z', ok: true, mode: 'gate-Linux' },
+  { run: 51472714907, pr: 3305, branch: 'w10812-gate-coverage', created: '2026-12-24T00:24:54Z', finished: '2026-12-24T01:00:07Z', ok: true, mode: 'gate-Windows' },
+  { run: 51474635343, pr: 3245, branch: 'w10715-build-gate-closed-console', created: '2026-12-24T00:36:59Z', finished: '2026-12-24T01:06:19Z', ok: true, mode: 'gate-Linux' },
+  { run: 51473959445, pr: 3238, branch: 'w10248-aim', created: '2026-12-24T00:32:43Z', finished: '2026-12-24T01:12:48Z', ok: true, mode: 'gate-Windows' },
+  { run: 51471008465, pr: 3079, branch: 'w10215-valid-slots-cost', created: '2026-12-24T00:14:07Z', finished: '2026-12-24T01:16:23Z', ok: true, mode: 'gate-Windows' },
+  { run: 51479001491, pr: 3236, branch: 'w10429-research-bot-beam', created: '2026-12-24T01:04:54Z', finished: '2026-12-24T01:27:01Z', ok: true, mode: 'gate-Linux' },
+  { run: 51477709615, pr: 3173, branch: 'w10409-barge-start-anchor', created: '2026-12-24T00:56:33Z', finished: '2026-12-24T01:35:00Z', ok: true, mode: 'gate-Windows' },
+  { run: 51473589647, pr: 3306, branch: 'w10812-oom-retry', created: '2026-12-24T00:30:27Z', finished: '2026-12-24T01:40:15Z', ok: true, mode: 'gate-Linux' },
+];
+
+test('w10855 replay: tick_census, failing on each of three branches for its own missing entry, gets no request and no hold', async (t) => {
+  const d = day(t, ffu, { start: '2026-12-24T01:30:00Z', test: CENSUS, recs: CENSUS_RECS });
+  await d.until('2026-12-24T02:30:00Z');
+  assert.deepEqual([...d.store.work.values()].map((w) => w.title), []);
+  assert.equal(d.holds().length, 0);
+  assert.ok(d.log.some((l) => l.includes(CENSUS) && l.includes('names something of its own')), d.log.join('\n'));
+});
+
+// A real flake's messages (ffu-client's desync consent test): the same assertion, in each runner's own random folders.
+const leak = (dir: string, n: string) => `thread 'desync::tests::consent' (${n}) panicked at crates/ffu-client/src/desync.rs:306:9: assertion \`left == right\` failed: ["${dir}/crashes/desync-ffu-${n}-1.json"] left: 1 right: 0`;
+for (const [c, name, messages, modes] of [
+  [ffu, 'ffu-client/ffu_client::desync::tests::a_report_waits_for_the_players_consent', [
+    leak('F:\\\\ffw\\\\ffu-runners\\\\ffu-beast-2\\\\_work\\\\_temp\\\\ffu-leak-check.p0AmaZ\\\\u3ywdbo1d\\\\ffu-client-desync-KpMf61', '10').replaceAll('/crashes/', '\\\\crashes\\\\'),
+    leak('F:\\\\ffw\\\\ffu-runners\\\\ffu-lothdesktop\\\\_work\\\\_temp\\\\ffu-leak-check.DThWaf\\\\uabcdefgh\\\\ffu-client-desync-QrStuv', '7').replaceAll('/crashes/', '\\\\crashes\\\\'),
+    leak('/opt/actions-runner/_work/_temp/ffu-leak-check.NrFqQD/uywr15gxv/ffu-client-desync-YmJQqn', '1'),
+  ], ['gate-Windows', 'gate-Windows', 'gate-Linux']],
+  [ff1, 'FinalFactory.Tests.HeartbeatTests.CatchesUpAfterAStall', [
+    'Expected: less than 50 But was: 61.25 at FinalFactory.Tests.HeartbeatTests.CatchesUpAfterAStall () [0x0001a] in /opt/actions-runner/_work/FinalFactory/Assets/Tests/HeartbeatTests.cs:88',
+    'Expected: less than 50 But was: 58 at FinalFactory.Tests.HeartbeatTests.CatchesUpAfterAStall () [0x0001a] in F:\\runner\\_work\\FinalFactory\\Assets\\Tests\\HeartbeatTests.cs:88',
+    'Expected: less than 50 But was: 143.5 at FinalFactory.Tests.HeartbeatTests.CatchesUpAfterAStall () [0x0001a] in D:\\build\\Assets\\Tests\\HeartbeatTests.cs:91',
+  ], ['EditMode', 'EditMode', 'EditMode']],
+] as const) {
+  test(`w10855 ${c.repo.split('/')[1]}: a flake whose messages differ only in numbers, times and folders still gets its one high request`, async (t) => {
+    const at = (m: number) => iso(ms('2026-12-20T10:00:00Z') + m * MIN);
+    const one = (run: number, m: number, ok: boolean, mode: string, message?: string): Rec => ({ run, pr: 5000 + run, branch: `b${run}`, created: at(m), finished: at(m + 15), ok, mode, ...(message ? { message } : {}) });
+    const recs = [one(1, 0, false, modes[0], messages[0]), one(2, 5, true, modes[0]), one(3, 6, true, modes[0]), one(4, 10, false, modes[1], messages[1]), one(5, 20, false, modes[2], messages[2]), one(6, 21, true, modes[2]), one(7, 22, true, modes[2])];
+    const d = day(t, c, { start: at(30), test: name, recs });
+    await d.until(at(60));
+    assert.deepEqual([...d.store.work.values()].map((w) => [w.priority, /fix intermittent test/.test(w.title)]), [['high', true]]);
+    assert.equal(d.holds().length, 0);
+  });
+}
+
+test('w10855 osOfMode, failureNames, failForOwnReasons', () => {
+  assert.deepEqual(['gate-Linux', 'test-Windows', 'check-oracle-Linux', 'EditMode', '', undefined, null].map(osOfMode), ['Linux', 'Windows', 'Linux', undefined, undefined, undefined, undefined]);
+  assert.deepEqual(failureNames('panicked at crates/ffu-sim/tests/it/tick_census.rs:405:5: ff1power.rs runs_phase2 after 240s in note_research_gain, BeltTests'), ['tick_census.rs', 'ff1power.rs', 'note_research_gain', 'BeltTests']);
+  assert.deepEqual(failureNames('left_side of some_na', true), ['left_side'], 'the word the cut fell in is left out');
+  assert.deepEqual(failureNames('/tmp/random_folder/x/belts.rs:3 and C:\\Users\\some_person\\belts.rs:4'), ['belts.rs']);
+  const f = (branch: string, ...names: string[]): TestFailure => ({ run: 1, branch, at: '', test: 'x', error: '', names });
+  assert.equal(failForOwnReasons([f('a', 'both', 'one'), f('b', 'both', 'two')]), true);
+  assert.equal(failForOwnReasons([f('a', 'both', 'one'), f('b', 'both', 'two'), f('c', 'both')]), false, 'one with nothing of its own');
+  assert.equal(failForOwnReasons([f('a', 'one'), f('b', 'one'), f('c', 'two')]), false, 'two alike');
+  assert.equal(failForOwnReasons([f('a', 'one'), f('a', 'two')]), false, 'one branch says nothing');
+  assert.equal(failForOwnReasons([f('a'), f('b')]), false);
 });
