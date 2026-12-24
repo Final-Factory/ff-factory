@@ -71,7 +71,7 @@ test('w10866: the live state of some requests is theirs in the whole answer', as
   for (const w of store.work.values()) assert.deepEqual([...agents.workLive([w])], [[w.id, whole.get(w.id)]]);
 });
 
-test('w10866: a start\'s hold checks and its placement notes each read the computers once', async (t) => {
+test('w10866: a start\'s hold checks and its placement notes read the computers once between them (w11141)', async (t) => {
   const { store, agents, dispatcher, call } = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta', 'gamma'] });
   putRequests(store, [{ id: 'w1' }]);
   const by = new Map<string, number>();
@@ -90,7 +90,5 @@ test('w10866: a start\'s hold checks and its placement notes each read the compu
   const r = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it', title: 'w1: Job', work_id: 'w1' });
   assert.equal(r.isError, false, r.text);
   assert.equal(by.size, 5);
-  const sum = (...names: string[]) => names.reduce((n, x) => n + by.get(x)!, 0);
-  assert.ok(sum('pairHoldProblem', 'timedHoldProblem', 'legHoldProblem') <= 1, JSON.stringify([...by]));
-  assert.equal(sum('placeNote', 'placedLog'), 1, JSON.stringify([...by]));
+  assert.equal([...by.values()].reduce((n, x) => n + x, 0), 1, JSON.stringify([...by]));
 });

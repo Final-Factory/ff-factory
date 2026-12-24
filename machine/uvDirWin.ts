@@ -16,8 +16,8 @@
  *   ids are compared only with ids this script printed.
  * The folder goes in by the environment (FF_UV_DIR), never as code.
  */
-import { spawn } from 'node:child_process';
 import path from 'node:path';
+import { startProgram } from '../server/pipedChild.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
 
 export const UV_DIR_PS = String.raw`$ErrorActionPreference = 'Stop'
@@ -119,10 +119,10 @@ export function makeLabelledDir(dir: string, sddl = MEDIUM_DIR_SDDL): Promise<{ 
  */
 export function holdDir(dir: string, timeoutMs = 120_000): Promise<{ id: string; release: () => Promise<void> } | { refuse: string }> {
   return new Promise((resolve) => {
-    const p = spawn('powershell.exe', argv(), { env: { ...process.env, FF_UV_DIR_OP: 'hold', FF_UV_DIR: dir }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const p = startProgram('powershell.exe', argv(), { env: { ...process.env, FF_UV_DIR_OP: 'hold', FF_UV_DIR: dir }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const exited = new Promise<void>((r) => p.once('close', () => r()));
     const release = () => {
-      p.stdin.end();
+      p.stdin!.end();
       return exited;
     };
     let out = '';
@@ -138,18 +138,18 @@ export function holdDir(dir: string, timeoutMs = 120_000): Promise<{ id: string;
       p.kill();
       finish({ refuse: `${dir} could not be held open (timed out)` });
     }, timeoutMs);
-    p.stdout.on('data', (b: Buffer) => {
+    p.stdout!.on('data', (b: Buffer) => {
       out += String(b);
       const nl = out.indexOf('\n');
       if (nl < 0) return;
       const line = out.slice(0, nl).trim();
       if (line.startsWith('held ')) finish({ id: line.slice(5), release });
       else {
-        p.stdin.end();
+        p.stdin!.end();
         finish({ refuse: `${dir} could not be held open: ${line}` });
       }
     });
-    p.stderr.on('data', (b: Buffer) => {
+    p.stderr!.on('data', (b: Buffer) => {
       err += String(b);
     });
     p.on('error', (e) => finish({ refuse: `${dir} could not be held open (${e.message})` }));

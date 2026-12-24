@@ -79,8 +79,9 @@ import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKi
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { ffuTimedLeg, PINNED_STUCK_MS, TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
-import { barredWorkOf, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
-import { workBarText, workBarsOf } from '../shared/workSettings.ts';
+import { barredWorkOf, loadTestYesOf, loadTestYesText, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
+import { noLoadTestsOf, workBarText, workBarsOf } from '../shared/workSettings.ts';
+import { findLoadTestYes, yesNeeds } from './loadTestYes.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
@@ -313,7 +314,7 @@ interface HeldCall {
 }
 /** update_work's input (Agents' tool). */
 type HoldInput = { machine: string; action: 'hold' | 'lift'; except?: string[]; hours?: number; resumes?: 'running' | 'all' };
-type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; answers_question?: number | 'all'; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false; needs?: 'game' | 'agent' };
+type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; answers_question?: number | 'all'; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; load_test_yes?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false; needs?: 'game' | 'agent' };
 
 /** Held calls kept per chat at most, and for how long. */
 const HELD_MAX = 10;
@@ -3906,6 +3907,12 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       const rest = { ...input, id: undefined, disk_cleanup: undefined };
       if (!Object.values(rest).some((v) => v !== undefined && !(Array.isArray(v) && !v.length) && v !== '')) return line;
     }
+    // AN OWNER'S YES FOR ONE LOAD TEST (w11163): recorded or taken back by a call of its own.
+    if (input.load_test_yes !== undefined) {
+      const rest = { ...input, id: undefined, load_test_yes: undefined, words: undefined };
+      if (Object.values(rest).some((v) => v !== undefined && !(Array.isArray(v) && !v.length) && v !== '')) throw new Error('load_test_yes goes with id and words only: a call of its own');
+      return this.setLoadTestYes(chat, owner, w, input.load_test_yes, input.words);
+    }
     // LEDGER READING (w642): grant or take back; with nothing else asked, that is the whole update.
     let readLine = '';
     // SPEND EXPORT (w2653): the same, for spend_export.
@@ -4930,7 +4937,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       else hint = turn.hint;
       if (!click) throw new GateRefused(`a decision that waits for a fact is recorded only on ${n}'s own words${hint}`);
     }
-    if (input.reopen || input.priority || input.subjects?.length || input.ledger_read !== undefined || input.spend_read !== undefined || input.main_clone !== undefined) throw new Error('when goes with one action (approve, decline or close) and its note, nothing else');
+    if (input.reopen || input.priority || input.subjects?.length || input.ledger_read !== undefined || input.spend_read !== undefined || input.main_clone !== undefined || input.load_test_yes !== undefined) throw new Error('when goes with one action (approve, decline or close) and its note, nothing else');
     if (actions.length !== 1) throw new Error('when needs exactly one action: approve, decline, or close (done or cancelled)');
     const action = actions[0];
     const when = parseCondition(input.when!, w.id);
@@ -5287,7 +5294,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!this.machineIds().map(placeId).includes(m)) throw new Error(`pin: ${machine} is no computer FF Factory knows (${this.machineIds().join(', ')})`);
     if (!note.trim()) throw new Error('pin needs a note: why the work needs exactly that computer');
     // w8420: build or test work is never pinned to a computer that takes none (it could never run there).
-    const nbPin = barredWorkOf(workBarsOf(m), w);
+    const nbPin = barredWorkOf(workBarsOf(m), w, '', m);
     if (nbPin) throw new Error(`${workBarText(m, nbPin)}. ${w.id} is not pinned to ${m}: pin it to another computer, or not at all.`);
     w.machinePin = { ids: [m], why: `the dispatcher: ${clip(note.trim(), 280)}` };
     w.awayKept = undefined;
@@ -5419,6 +5426,74 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.stamp(w, `${owner.displayName}, ${turn.words ? `on their own answer, ${turn.words}` : 'in their own turn'}: its workers on ${id} may work in its main clone (quit the editor, back up, git fetch and checkout, reopen Unity)`);
     this.store.putWork(w);
     return `${w.id}: its workers on ${id} may now work in that machine's main clone: quit the editor open there, back up, git fetch and checkout, reopen Unity, and nothing else. A worker already running gets it with its next message.`;
+  }
+
+  /**
+   * w11163: record an owner's own yes that lets this one request past one computer's noLoadTests setting when it is placed,
+   * until it closes, or take it back (docs/machines.md "An owner's yes for one load test"). Only an owner's orchestrator, and
+   * only on words the server finds in that owner's own messages (server/loadTestYes.ts), in whatever turn it is recorded: an
+   * owner's turn alone is no yes. Placement only: the worker's command guard does not read it.
+   */
+  private setLoadTestYes(chat: SessionHandle, owner: Requester, w: WorkItem, machine: string | false, words?: string): string {
+    const n = owner.displayName;
+    if (machine === false || !machine.trim()) {
+      if (!isFor(w, owner.userId) && !this.isOwnerRole(owner.userId)) throw new Error(`${w.id} is not ${n}'s request`);
+      const was = w.loadTestYes;
+      if (!was) return `${w.id} has no load-test yes.`;
+      this.endLoadTestYes(w);
+      this.stamp(w, `${n}: ${loadTestYesText(was)} for its load test on ${was.machine} taken back`);
+      this.store.putWork(w);
+      return `${w.id}: the load-test yes for ${was.machine} is taken back. New placements there are refused again; a worker already running goes on.`;
+    }
+    if (!this.isOwnerRole(owner.userId)) throw new Error(`only an owner's own yes lets a load test onto a computer whose noLoadTests is on, and ${n} has no owner role`);
+    if (w.source) throw new Error(`${w.id} came from the intake (${w.source.kind}): its text is not a person's own, so it never carries a load-test yes`);
+    if (!isOpen(w) && w.status !== 'stalled') throw new Error(`${w.id} is ${w.status}: a load-test yes counts only while its request is open`);
+    const id = this.machineIdOf('load_test_yes', machine);
+    if (!noLoadTestsOf(id)) throw new Error(`${id} takes load tests (its noLoadTests is off): ${w.id} needs no yes there`);
+    const messages = this.store
+      .readTranscript(chat.info.id, 4000)
+      .flatMap((e) => (e.kind === 'user' && e.from === 'human' && e.requestedBy && same(e.requestedBy.userId, owner.userId) ? [{ at: e.t, text: e.text }] : []));
+    const since = Math.max(Date.parse(w.reopenedAt ?? '') || 0, Date.parse(w.loadTestYesEndedAt ?? '') || 0);
+    const machines = this.d.places().machines.map((m) => m.id);
+    const found = findLoadTestYes({ request: w.id, machine: id, machines, quoted: words ?? '', messages, now: this.now().getTime(), ...(since ? { since } : {}) });
+    if ('refused' in found) throw new Error(`load_test_yes is not recorded on ${w.id}: ${found.refused}. ${yesNeeds(w.id, id, n)}`);
+    const yes = { request: w.id, machine: id, by: n, userId: owner.userId, at: this.now().toISOString(), saidAt: found.at, words: clip(found.words, 300) };
+    const was = w.loadTestYes;
+    if (was && was.machine === id && was.saidAt === yes.saidAt) return `${w.id} already has ${loadTestYesText(was)} for its load test on ${id}.`;
+    w.loadTestYes = yes;
+    this.stamp(w, `${loadTestYesText(yes)} lets its load test onto ${id} until it closes (w11163)${was ? `, in place of the yes for ${was.machine}` : ''}`);
+    this.store.putWork(w);
+    console.log(`[load-test yes] ${w.id} on ${id}: recorded, ${loadTestYesText(yes)}`);
+    this.tellOwnersOfAct(w, owner, `let its load test onto ${id}`, `"${yes.words}"`);
+    return `${w.id}: ${loadTestYesText(yes)} is recorded. Placement lets ${w.id}, and no other request, onto ${id} until it closes; every use is logged on it. noLoadTests stays on, and the worker's command guard there still refuses load-test launches.`;
+  }
+
+  private endLoadTestYes(w: WorkItem) {
+    delete w.loadTestYes;
+    w.loadTestYesEndedAt = this.now().toISOString();
+  }
+
+  /** w11163: what a placement of `w` on `machine` says when it rests on an owner's yes (and the journal line for it), or ''. */
+  private loadTestYesUse(w: WorkItem, machine: string | undefined, sessionId: string, how: string): string {
+    const yes = machine && noLoadTestsOf(machine) ? loadTestYesOf(w, machine) : undefined;
+    if (!yes) return '';
+    console.log(`[load-test yes] ${w.id} on ${yes.machine}: worker ${sessionId} ${how} on ${loadTestYesText(yes)}`);
+    return `, let onto ${yes.machine} (noLoadTests on) by ${loadTestYesText(yes)}`;
+  }
+
+  /** Each stop of a worker whose resume a yes let through, by session: PlaceAgain asks at every pass, and one resume is one use. */
+  private readonly yesResumes = new Map<string, string>();
+
+  noteLoadTestResume(s: Pick<SessionInfo, 'id' | 'machineId' | 'lastActivityAt' | 'sdkSessionId'>, workIds: readonly string[]) {
+    // A first start has no conversation yet, and linkWorker logs it.
+    if (!s.sdkSessionId || !s.machineId || !noLoadTestsOf(s.machineId) || this.yesResumes.get(s.id) === s.lastActivityAt) return;
+    for (const id of workIds) {
+      const w = this.store.work.get(id);
+      const use = w ? this.loadTestYesUse(w, s.machineId, s.id, 'may resume') : '';
+      if (!use) continue;
+      this.yesResumes.set(s.id, s.lastActivityAt);
+      this.ledgerEdit(id, `worker ${s.id} may resume${use}`, () => {}, true);
+    }
   }
 
   /**
@@ -5877,7 +5952,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const clash = this.accountClash(w, sid);
         if (clash) throw new Error(`${clash}. A request runs on its own person's tokens (w1076): give it its own session (start_agent with work_id "${w.id}", or message_agent with work_id, which starts a new session in that worker's sandbox).`);
         // w8420: no build or test request is linked to a worker on a computer that takes none (LothLaptop)
-        const nb = s.machineId ? barredWorkOf(workBarsOf(s.machineId), w) : undefined;
+        const nb = s.machineId ? barredWorkOf(workBarsOf(s.machineId), w, '', s.machineId) : undefined;
         if (nb) throw new Error(`${workBarText(s.machineId!, nb)}. ${w.id} is not linked to ${this.workerLine(sid)}: start a worker for it on another computer.`);
         const other = this.handsOf(sid).filter((h) => h.id !== w.id);
         const rel = other.length ? this.relationTo(w, sid) : undefined;
@@ -5892,6 +5967,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.links = { ...w.links, ...Object.fromEntries(ids.map((sid) => [sid, { at, how: 'linked' as const }])) };
       unmarkRescue(w, ids); // w8545: linked on purpose, so it holds the request as any worker does
       what = `linked to ${ids.map((sid) => this.workerLine(sid)).join(', ')}, already on it`;
+      for (const sid of ids) what += this.loadTestYesUse(w, this.store.sessions.get(sid)?.machineId, sid, 'linked');
     } else if (input.action === 'ask') {
       // w2867: asked of the person it is for (`for`), else its requester; a question handed on is not asked of the requester.
       const target = input.for?.trim() ? this.personNamed(input.for, `to ask about ${w.id}`) : undefined;
@@ -5979,7 +6055,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // start a timing worker there when a slot frees"). It was the request's status, so the next message to that worker
       // (linkWorker: active) dropped it, and w1789's and w1785's m5 legs waited 8 hours unseen. Now it is its own entry.
       // w8420: needs that name only computers taking no build or test work would wait forever for build work: refused.
-      const nbBars = needs.map((n) => [n, barredWorkOf(workBarsOf(n), w)] as const);
+      const nbBars = needs.map((n) => [n, barredWorkOf(workBarsOf(n), w, '', n)] as const);
       const nbAll = needs.length > 0 && nbBars.every(([, b]) => b);
       if (nbAll) throw new Error(`${workBarText(nbBars[0]![0], nbBars[0]![1]!)}. ${w.id} is not queued on ${needs.join(' or ')}: queue it without needs, or on another computer.`);
       const worker = w.status === 'active' && w.sessionIds.some((sid) => this.store.sessions.get(sid) && onRequest(w, sid));
@@ -9487,6 +9563,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // after this link). w8661: a message with work_id to a marked session already on it (a second "Stand down") is no
     // give-back and keeps the mark; decide_work link is one and clears it.
     if (!wasOn) unmarkRescue(w, [s.id]);
+    what += this.loadTestYesUse(w, s.machineId ?? this.store.sessions.get(s.id)?.machineId, s.id, 'placed');
     // Started or sent to a worker: whatever held it is over (stamp drops a blocker or a capacity note).
     const was = w.blocked ? ` (it was blocked on ${gatesName(gatesOf(w))})` : '';
     // w1863: a worker on a computer a leg names is that leg starting; one anywhere else (its own worker, messaged) leaves it.

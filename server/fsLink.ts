@@ -1,7 +1,7 @@
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileOffThread } from './spawnThread.ts';
 
 /**
  * A junction, a mount point or a symbolic link. Missing: false.
@@ -342,14 +342,12 @@ export function pinnedOps(root: string, folder: string, opts: { make?: boolean }
   const parts = rel === '' ? [] : rel.split(path.sep);
   const arg = JSON.stringify({ root: path.resolve(root), parts, make: opts.make === true, ops });
   return new Promise((resolve, reject) => {
-    const child = execFile(process.execPath, ['-e', PINNED_CHILD], { cwd: path.resolve(root), timeout: 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16 }, (err, _out, stderr) => {
+    // the ops go on stdin (w8299 review: a 244 KB hook file in the argument list is E2BIG on Linux, too long on Windows)
+    execFileOffThread(process.execPath, ['-e', PINNED_CHILD], { cwd: path.resolve(root), timeout: 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16, input: arg }, (err, _out, stderr) => {
       if (!err) return resolve();
       const why = String(stderr).trim().split('\n').slice(-1)[0] || err.message;
       reject(Object.assign(new Error(`${folder}: ${why}`), (err as { code?: unknown }).code === 3 ? { code: 'ENOENT' } : {}));
     });
-    // the ops go on stdin (w8299 review: a 244 KB hook file in the argument list is E2BIG on Linux, too long on Windows)
-    child.stdin?.on('error', () => {}); // a child that refused before reading (EPIPE): its exit says why
-    child.stdin?.end(arg);
   });
 }
 

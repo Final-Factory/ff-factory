@@ -12,23 +12,23 @@ import { LOCKED_CHILDREN, writeLockArgs } from '../machine/writeLock.ts';
 
 const file = '/r/daemon/max/max-events.jsonl';
 
-test('the daemon\'s check reads REFUSED, WROTE or neither from the fenced shell', () => {
+test('the daemon\'s check reads REFUSED, WROTE or neither from the fenced shell', async () => {
   const seen: string[][] = [];
   const run = (out: string, status = 0) => (cmd: string, args: string[]) => {
     seen.push([cmd, ...args]);
     return { status, stdout: out };
   };
-  const refused = probeMaxEvents('landlock', ['python3', 'll.py', '--', ...maxProbeArgv('/bin/sh', file)], file, { run: run('REFUSED\n') });
+  const refused = await probeMaxEvents('landlock', ['python3', 'll.py', '--', ...maxProbeArgv('/bin/sh', file)], file, { run: run('REFUSED\n') });
   assert.equal(refused.refused, true);
   assert.match(refused.line, /landlock refuses a fenced worker's write/);
   assert.deepEqual(seen[0], ['python3', 'll.py', '--', '/bin/sh', '-c', MAX_EVENTS_PROBE, 'max-events-probe', file]);
-  const wrote = probeMaxEvents('Low integrity', maxProbeArgv('bash.exe', file), file, { run: run('WROTE\r\n') });
+  const wrote = await probeMaxEvents('Low integrity', maxProbeArgv('bash.exe', file), file, { run: run('WROTE\r\n') });
   assert.equal(wrote.refused, false);
   assert.match(wrote.line, /WARNING: a worker inside Low integrity could write/);
-  const broken = probeMaxEvents('seatbelt', ['sandbox-exec'], file, { run: () => ({ status: 65, stdout: '', stderr: 'sandbox-exec: invalid profile' }) });
+  const broken = await probeMaxEvents('seatbelt', ['sandbox-exec'], file, { run: () => ({ status: 65, stdout: '', stderr: 'sandbox-exec: invalid profile' }) });
   assert.equal(broken.refused, undefined);
   assert.match(broken.line, /could not check .*exited 65; stderr: sandbox-exec: invalid profile/);
-  assert.equal(probeMaxEvents('x', ['nope'], file, { run: () => ({ status: null, error: new Error('ENOENT') }) }).refused, undefined);
+  assert.equal((await probeMaxEvents('x', ['nope'], file, { run: () => ({ status: null, error: new Error('ENOENT') }) })).refused, undefined);
 });
 
 test('with a worker root the events file is in the daemon\'s folder, whatever daemon.json names', () => {
@@ -60,10 +60,10 @@ test('a sandbox agent gets no FF_MAX_EVENTS, whatever its spec carried; other ag
   assert.equal(withoutMaxEvents(undefined, true), undefined);
 });
 
-test('w5717: the Low probe runs the agent Git bash with none of the daemon environment', () => {
+test('w5717: the Low probe runs the agent Git bash with none of the daemon environment', async () => {
   const env = bareEnv({ SystemRoot: 'C:/Windows', windir: 'C:/Windows', GH_TOKEN: 'secret', ANTHROPIC_API_KEY: 'k', PATH: '/x' });
   assert.deepEqual(env, { SystemRoot: 'C:/Windows', windir: 'C:/Windows' });
   let got: NodeJS.ProcessEnv | undefined;
-  probeMaxEvents('Low integrity', ['bash.exe', '-c', 'x'], 'f', { env, run: (_c, _a, _t, e) => ((got = e), { status: 0, stdout: 'REFUSED' }) });
+  await probeMaxEvents('Low integrity', ['bash.exe', '-c', 'x'], 'f', { env, run: (_c, _a, _t, e) => ((got = e), { status: 0, stdout: 'REFUSED' }) });
   assert.deepEqual(got, env);
 });

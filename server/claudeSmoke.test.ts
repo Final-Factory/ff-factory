@@ -12,6 +12,7 @@ import {
   runClaudeSmoke,
   type SmokeQueryFn,
 } from './claudeSmoke.ts';
+import { run } from './proc.ts';
 import { tmpDir } from './testTmp.ts';
 
 function fakeQueryStream(messages: Partial<SDKMessage>[], delayMs = 0): SmokeQueryFn {
@@ -246,4 +247,64 @@ test('w10281: resolveSdkBinary handles win32, darwin, linux glibc, and linux mus
   } finally {
     if (process.report && origGetReport) process.report.getReport = origGetReport;
   }
+});
+
+const okQuery = fakeQueryStream([{ type: 'system', subtype: 'init', model: 'claude-sonnet-5-6' } as Partial<SDKMessage>, { type: 'result', subtype: 'success', is_error: false } as Partial<SDKMessage>]);
+
+test('w11146: a slow first `claude --version` is a time-out, not a broken program: it is asked again with more time', async () => {
+  // BEAST 2026-12-24 18:23:07Z: the check failed 17 s after its update job ended, and the program itself was fine.
+  const limits: number[] = [];
+  const res = await runClaudeSmoke({
+    claudeExecutable: '/x/claude',
+    runVersion: async (_c, _a, o) => {
+      limits.push(o.timeoutMs!);
+      if (limits.length === 1) return { code: -1, stdout: '', stderr: 'Command failed: /x/claude --version', signal: 'SIGTERM', timedOut: true };
+      return { code: 0, stdout: '2.1.358 (Claude Code)\n', stderr: '' };
+    },
+    queryFn: okQuery,
+  });
+  assert.equal(res.error, undefined);
+  assert.equal(res.ok, true);
+  assert.equal(res.cliVersion, '2.1.358');
+  assert.equal(limits.length, 2);
+  assert.ok(limits[1] > limits[0], 'the second try gets longer');
+});
+
+test('w11146: a `claude --version` that never answers fails, saying it timed out, after how long, and what the program said', async () => {
+  let tries = 0;
+  const run = (stderr: string) =>
+    runClaudeSmoke({ claudeExecutable: '/x/claude', runVersion: async () => (tries++, { code: -1, stdout: '', stderr, signal: 'SIGTERM', timedOut: true }), queryFn: okQuery });
+  const silent = await run('Command failed: /x/claude --version');
+  assert.equal(silent.ok, false);
+  assert.match(silent.error ?? '', /^claude --version timed out after 30 s, then after 60 s \(it printed nothing\)$/);
+  assert.equal(tries, 2, 'bounded');
+  assert.match((await run('waiting for a lock\nmore')).error ?? '', /timed out after 30 s, then after 60 s \(it said: waiting for a lock\)/);
+});
+
+test('w11146: a program that is missing, corrupt or exits non-zero still fails at once, with no second try', async () => {
+  for (const [r, want] of [
+    [{ code: -1, stdout: '', stderr: 'spawn /x/claude ENOENT' }, /failed \(spawn \/x\/claude ENOENT\)/],
+    [{ code: -1, stdout: '', stderr: 'spawn UNKNOWN' }, /failed \(spawn UNKNOWN\)/],
+    [{ code: 3, stdout: '', stderr: 'Command failed: /x/claude --version' }, /failed \(exit 3\)/],
+    [{ code: -1, stdout: '', stderr: 'Segmentation fault', signal: 'SIGSEGV' }, /failed \(Segmentation fault\)/],
+  ] as const) {
+    let tries = 0;
+    const res = await runClaudeSmoke({ claudeExecutable: '/x/claude', runVersion: async () => (tries++, { ...r }), queryFn: okQuery });
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? '', want);
+    assert.equal(tries, 1, r.stderr);
+  }
+});
+
+test('w11146: a real program that is slow the first time passes; one that is missing fails', async () => {
+  const dir = tmpDir('w11146-smoke-');
+  // The real run() and its real time limit, on Node standing in for the program.
+  const js = path.join(dir, 'slow.mjs');
+  fs.writeFileSync(js, `import fs from 'node:fs'; const f = ${JSON.stringify(path.join(dir, 'ran'))}; if (!fs.existsSync(f)) { fs.writeFileSync(f, ''); setTimeout(() => {}, 60_000); } else console.log('2.1.358 (Claude Code)');`);
+  const res = await runClaudeSmoke({ claudeExecutable: process.execPath, versionTriesMs: [3_000, 30_000], runVersion: (c, _a, o) => run(c, [js], o), queryFn: okQuery });
+  assert.equal(res.error, undefined);
+  assert.equal(res.cliVersion, '2.1.358');
+  const gone = await runClaudeSmoke({ claudeExecutable: path.join(dir, 'no-such-claude'), queryFn: okQuery });
+  assert.equal(gone.ok, false);
+  assert.match(gone.error ?? '', /claude --version failed \(.*ENOENT/);
 });

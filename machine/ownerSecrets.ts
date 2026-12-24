@@ -11,11 +11,11 @@
  * with `gh auth token` and gives it to that run as GH_TOKEN, as a vault token is given. So the files stay denied to every
  * fenced run, and the login reaches only the runs that have no token of their own (docs/worker-fence.md, "Owner secrets").
  */
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { trustedGh } from './evidenceGate.ts';
 import { run } from '../server/proc.ts';
+import { execFileOffThread } from '../server/spawnThread.ts';
 import { NO_READ_UP, type LabelTarget } from './lowIntegrity.ts';
 
 export type OwnerSecretKind = 'gh' | 'ssh' | 'browser' | 'keychain' | 'credentials';
@@ -488,38 +488,25 @@ export function sayOwnerLabels(mode: string, plan: OwnerLabelPlan, gh: 'keyring'
 /** gh run by the daemon (outside the fence, no token in its environment), with optional stdin. */
 export type GhRun = (args: string[], o?: { input?: string }) => Promise<{ code: number | null; stdout: string; stderr: string }>;
 
-/** The real GhRun: the trusted gh (evidenceGate.ts trustedGh), machineGhStatusEnv, 60 s. */
-export const realGhRun: GhRun = (args, o = {}) =>
-  new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
-    let done = false;
-    const end = (code: number | null) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve({ code, stdout, stderr });
-    };
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(trustedGh(), args, { env: machineGhStatusEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    } catch (e) {
-      resolve({ code: null, stdout: '', stderr: (e as Error).message });
-      return;
-    }
-    const timer = setTimeout(() => {
-      child.kill();
-      end(null);
-    }, 60_000);
-    child.stdout?.on('data', (d) => (stdout += String(d)));
-    child.stderr?.on('data', (d) => (stderr += String(d)));
-    child.on('error', (e) => {
-      stderr += e.message;
-      end(null);
-    });
-    child.on('close', (c) => end(c));
-    child.stdin?.end(o.input ?? '');
-  });
+/**
+ * The real GhRun: the trusted gh (evidenceGate.ts trustedGh), machineGhStatusEnv, 60 s. Started on the spawn thread: its start
+ * alone held BEAST's daemon for about 27 s after the restart of 2026-12-24 19:16 UTC (w11127).
+ */
+export const realGhRun: GhRun = (args, o = {}) => {
+  let gh: string;
+  try {
+    gh = trustedGh();
+  } catch (e) {
+    return Promise.resolve({ code: null, stdout: '', stderr: (e as Error).message });
+  }
+  return new Promise((resolve) =>
+    execFileOffThread(gh, args, { env: machineGhStatusEnv(), windowsHide: true, timeout: 60_000, input: o.input ?? '' }, (err, stdout, stderr) => {
+      const exited = !err || (typeof err.code === 'number' && err.code >= 0);
+      if (exited) resolve({ code: err ? Number(err.code) : 0, stdout, stderr });
+      else resolve({ code: null, stdout, stderr: err.killed ? stderr : stderr + err.message });
+    }),
+  );
+};
 
 /** The github.com accounts `gh auth status` says are logged in. */
 export const ghLoginAccounts = (statusOut: string): string[] => [...statusOut.matchAll(/(?:Logged|Failed to log|Timeout trying to log) in to github\.com account (\S+)/gi)].map((m) => m[1]);

@@ -63,7 +63,7 @@ export function machinePinOf(w: Pick<WorkItem, 'constraints' | 'machinePin'> | u
   // w8420: a pin of build or test work to a computer that takes none (LothLaptop) is no pin: that work never runs there, and
   // a pin it cannot honour would keep it Queued for that computer forever. Only a whole request (with its words) is judged.
   // w8509: the same for a computer whose noGpuWork or noLoadTests setting bars the work.
-  const kept = 'title' in w ? ids.filter((id) => !barredWorkOf(workBarsOf(id), w as Parameters<typeof barredWorkOf>[1])) : ids;
+  const kept = 'title' in w ? ids.filter((id) => !barredWorkOf(workBarsOf(id), w as Parameters<typeof barredWorkOf>[1], '', id)) : ids;
   if (!kept.length) return undefined;
   if (pin) return { ids: kept, why: pin.why };
   return { ids: kept, why: `its constraints: "${w.constraints!.replace(/\s+/g, ' ').trim().slice(0, 200)}"` };

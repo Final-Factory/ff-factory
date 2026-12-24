@@ -220,19 +220,33 @@ function stampCheck(stampFile: string, dir: string, pin: Pin): { ok: true; files
  * again, which needs nobody. On BEAST's live `tools\node` every entry but the folder's Medium label is inherited (2459
  * entries in 5.3 s, measured). Labels are matched in English, as everywhere in machine/lowIntegrity.ts; another
  * language's names are unread labels, so that machine reinstalls each rollout rather than trusting them.
+ *
+ * w11165: an entry without the "(I)" mark is not always the copy's own. Once something rewrites the access list of the folder
+ * above (`tools`) without Windows' auto-inherit flag, every folder made in it gets the same entries unmarked (measured on
+ * BEAST: a fresh Rust copy was called rewritten on 133 updates, and each replacement came out the same). So an entry equal
+ * to one the folder above hands down (`handed`, from handedDown) is no fault of the copy, nor is one that allows only
+ * reading and running: neither lets a Low worker write more than a fresh copy would. That holds only for a file or folder
+ * that has every entry handed down: one that lost some may be closed to the agents, and only a fresh copy gives them back.
  */
-export function labelProblem(out: string, dir: string): string | undefined {
+export function labelProblem(out: string, dir: string, handed: ReadonlySet<string> = new Set()): string | undefined {
   const lines = out.split(/\r?\n/);
   const sum = lines.find((l) => /^Successfully processed \d+ files; Failed processing (\d+) files/.test(l));
   if (!sum) return 'icacls did not finish';
   if (!/Failed processing 0 files/.test(sum)) return `icacls could not read some: ${sum.trim()}`;
   let entry = '';
+  let unmarked = '';
+  let keys = new Set<string>();
+  const lost = () => (unmarked && [...handed].some((k) => !keys.has(k)) ? `${entry} holds an access entry of its own: ${unmarked}, and not all that the folder above hands down` : undefined);
   let root = true;
   let seen = 0;
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     if (raw === sum) break;
     if (!raw.trim()) {
+      const bad = lost();
+      if (bad) return bad;
+      unmarked = '';
+      keys = new Set();
       if (entry) root = false;
       continue;
     }
@@ -252,14 +266,70 @@ export function labelProblem(out: string, dir: string): string | undefined {
     if (!/^(\([A-Z,]+\))+$/.test(flags)) return `icacls line not read: ${ace.slice(0, 120)}`;
     const label = /\((NW|NR|NX)\)/.test(flags) || /Mandatory Label\\/i.test(ace);
     if (label && !/^Mandatory Label\\(Medium|Medium Plus|High|System) Mandatory Level:/i.test(ace)) return `${entry} is labelled ${ace}`;
-    if (!flags.includes('(I)') && !(root && label)) return `${entry} holds an access entry of its own: ${ace}`;
+    // One that is only for what is made inside gives nothing on the folder itself.
+    if (!label && !readAce(ace).marks.has('IO')) keys.add(aceKey(ace));
+    if (flags.includes('(I)') || (label && root)) continue;
+    if (!label && handed.size && (handed.has(aceKey(ace)) || readOnlyAce(ace))) {
+      unmarked ||= ace;
+      continue;
+    }
+    return `${entry} holds an access entry of its own: ${ace}`;
   }
-  return seen ? undefined : 'icacls named nothing';
+  return lost() ?? (seen ? undefined : 'icacls named nothing');
+}
+
+const INHERITANCE = new Set(['I', 'OI', 'CI', 'IO', 'NP']);
+
+/** An access entry icacls printed, as its account, its inheritance marks and the rest (`(DENY)`, the rights). */
+function readAce(ace: string): { account: string; marks: Set<string>; rest: string[] } {
+  const at = ace.lastIndexOf(':');
+  const groups = [...ace.slice(at + 1).matchAll(/\(([A-Z,]+)\)/g)].map((m) => m[1]!);
+  return { account: ace.slice(0, at), marks: new Set(groups.filter((g) => INHERITANCE.has(g))), rest: groups.filter((g) => !INHERITANCE.has(g)) };
+}
+
+/** Who an entry names and what it gives them, without where it came from. Generic rights are named as the entry a child gets from them. */
+function aceKey(ace: string): string {
+  const { account, rest } = readAce(ace);
+  return `${account.toLowerCase()}:${rest.map((g) => (g === 'GR,GE' ? 'RX' : g === 'GA' ? 'F' : g)).join('|')}`;
+}
+
+const READ_RIGHTS = new Set(['R', 'RX', 'X', 'S', 'GR', 'GE', 'RC', 'RD', 'REA', 'RA']);
+
+/** An entry that allows reading and running and nothing else (Windows' `S-1-15-3-...:(S,X)`); never one that denies. */
+function readOnlyAce(ace: string): boolean {
+  const { rest } = readAce(ace);
+  return rest.length === 1 && rest[0]!.split(',').every((r) => READ_RIGHTS.has(r));
+}
+
+/** What `icacls <parent>` (no /T) shows the folder handing to everything made in it, as labelProblem's `handed`; empty when it cannot be read. */
+export function handedDown(out: string, parent: string): Set<string> {
+  const keys = new Set<string>();
+  const lines = out.split(/\r?\n/);
+  if (!lines.some((l) => /^Successfully processed 1 files; Failed processing 0 files/.test(l))) return keys;
+  if (!lines[0]!.toLowerCase().startsWith(`${parent.toLowerCase()} `)) return keys;
+  for (const [i, l] of lines.entries()) {
+    if (!l.trim()) break;
+    const ace = (i ? l : l.slice(parent.length)).trim();
+    if (!/:(\([A-Z,]+\))+$/.test(ace) || /Mandatory Label\\/i.test(ace)) continue;
+    const { marks } = readAce(ace);
+    // Both kinds of child get it, and so do theirs: one for folders or files alone, or for one level, is not everything's.
+    if (marks.has('OI') && marks.has('CI') && !marks.has('NP')) keys.add(aceKey(ace));
+  }
+  return keys;
+}
+
+/** labelProblem on `tree`, the output of `icacls <dir> /T /C`; the folder above is read only when the copy alone looks wrong (w11165). */
+export async function labelProblemOf(tree: string, dir: string, d: Pick<AgentNodeDeps, 'exec'>): Promise<string | undefined> {
+  const alone = labelProblem(tree, dir);
+  if (!alone?.includes('holds an access entry of its own')) return alone;
+  const parent = path.dirname(dir);
+  const r = await d.exec('icacls', [parent], { timeoutMs: 60_000 });
+  return r.code === 0 ? labelProblem(tree, dir, handedDown(r.stdout, parent)) : alone;
 }
 
 async function labelCheck(dir: string, d: AgentNodeDeps): Promise<string | undefined> {
   const r = await d.exec('icacls', [dir, '/T', '/C'], { timeoutMs: 5 * 60_000 });
-  const p = r.code === 0 ? labelProblem(r.stdout, dir) : `icacls could not read it (${r.code}: ${(r.stderr || r.stdout).trim().slice(-200)})`;
+  const p = r.code === 0 ? await labelProblemOf(r.stdout, dir, d) : `icacls could not read it (${r.code}: ${(r.stderr || r.stdout).trim().slice(-200)})`;
   return p && `its labels let a Low worker write it: ${p}`;
 }
 

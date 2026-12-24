@@ -735,3 +735,20 @@ test('w9875: a held put-aside move is tried again before the old copy is called 
   }
   assert.equal(refused, 3);
 });
+
+test('w11165: a gh that does not answer in time is asked again, and entries tools hands down unmarked do not replace it', async () => {
+  const root = tmp();
+  const first = gh();
+  const run = first.d.exec;
+  let asked = 0;
+  first.d.exec = async (cmd, args, o) => (args[0] === '--version' && ++asked === 1 ? { code: -1, stdout: '', stderr: '\n(stopped after 30 s)' } : run(cmd, args, o));
+  assert.equal((await ensureAgentGh(root, first.d))?.status, 'installed', first.said.join('\n'));
+  assert.equal(asked, 2);
+  const next = gh({ own: { '': 'BEAST\\rydin:(OI)(CI)(F)' } });
+  const exec = next.d.exec;
+  const tools = path.join(root, 'tools');
+  next.d.exec = async (cmd, args, o) =>
+    cmd === 'icacls' && args[0] === tools ? { code: 0, stdout: `${tools} BEAST\\rydin:(OI)(CI)(F)\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`, stderr: '' } : exec(cmd, args, o);
+  assert.equal((await ensureAgentGh(root, next.d))?.status, 'current', next.said.join('\n'));
+  assert.deepEqual(next.urls, []);
+});
