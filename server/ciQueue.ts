@@ -72,8 +72,8 @@ export const QUEUE_LOOK_MS = 60_000;
 export const EARLY_CONFLICT_COOLDOWN_MS = 30 * 60_000;
 /** w10750: maximum early conflict wakes per held-back PR while waiting before falling back to admission-time check. */
 export const EARLY_CONFLICT_MAX_WAKES = 2;
-/** w10750: max held-back PR mergeability checks per 1-min look (bounds GitHub API burst). */
-export const EARLY_CONFLICT_BUDGET_PER_LOOK = 8;
+/** w10750: max workers woken for an early conflict per 1-min look; the rest are woken by the next looks. */
+export const EARLY_CONFLICT_WAKES_PER_LOOK = 8;
 /** w10758: default front-of-queue window size for early conflict checks when ciEarlyConflictFront is 'on' (c2: 4..6 PRs). */
 export const EARLY_CONFLICT_FRONT_DEFAULT = 5;
 /** w10758: maximum front-of-queue window size accepted by ciEarlyConflictFront. */
