@@ -351,7 +351,7 @@ function readDoc(d: PortalLogsDeps, p: Parsed & { def: Extract<SourceDef, { kind
 }
 
 /** The tail of a coordinator's transcript, read-only, never through a link, never a file the server did not name. */
-function readTranscriptTail(file: string): { text: string; truncated: boolean; size: number } | undefined {
+export function readTranscriptTail(file: string): { text: string; truncated: boolean; size: number } | undefined {
   if (!file.endsWith('.jsonl')) return undefined;
   try {
     if (!fs.lstatSync(file).isFile()) return undefined;

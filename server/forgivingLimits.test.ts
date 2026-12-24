@@ -184,3 +184,30 @@ test('w4499: portal_logs says in its description that regex is at most 100 chara
   assert.match(launch, /regex: z\.string\(\)\.max\(100\)/);
   assert.match(agents, /const PORTAL_LOGS_TOOL = .*regex \(any case; at most 100 characters/);
 });
+
+test('w10887: agent_transcript with summary reads an orchestrator\'s compaction summary, secrets masked, and refuses another agent\'s', async (t) => {
+  const env = setup(t);
+  const claude = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-claude-'));
+  const old = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = claude;
+  t.after(() => {
+    if (old === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = old;
+    fs.rmSync(claude, { recursive: true, force: true });
+  });
+  const token = `ghp_${'a1B2'.repeat(9)}`;
+  env.ben.info.sdkSessionId = 'summary-test-0001';
+  fs.mkdirSync(path.join(claude, 'projects', 'any'), { recursive: true });
+  const line = (text: string) => JSON.stringify({ type: 'user', isCompactSummary: true, message: { content: text } });
+  fs.writeFileSync(path.join(claude, 'projects', 'any', 'summary-test-0001.jsonl'), `${line('the older one')}\n${line(`1. Holds:\nSam holds the lamps ${token}`)}\n`);
+  const latest = await env.agents.agentTranscriptText({ session_id: env.ben.info.id, summary: 1 });
+  assert.match(latest, /- Holds: about \d+ tokens \(100%\)/);
+  assert.match(latest, /Sam holds the lamps/);
+  assert.ok(!latest.includes(token), 'masked');
+  assert.match(await env.agents.agentTranscriptText({ session_id: env.ben.info.id, summary: 2 }), /the older one$/);
+  env.dispatcher.info.sdkSessionId = undefined;
+  await assert.rejects(env.agents.agentTranscriptText({ session_id: env.dispatcher.info.id, summary: 1 }), /no Claude Code transcript/);
+  env.ben.info.kind = 'worker' as never;
+  await assert.rejects(env.agents.agentTranscriptText({ session_id: env.ben.info.id, summary: 1 }), /on its own machine/);
+  env.ben.info.kind = 'orchestrator';
+});
