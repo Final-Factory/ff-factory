@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { hasCleanSuffix, withoutCleanSuffix } from './renameAway.ts';
 import path from 'node:path';
 import type { FfuFloorMode } from './ffuFloor.ts';
-import { dropNested, hasLocalWork, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, reposUnder, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, dropNested, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, reposUnder, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
 import { expandShortNamesAsync, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
@@ -1269,7 +1269,7 @@ export interface FinishedBulkOptions {
   /** The machine's published files (server/published.ts): evidence published elsewhere may go. */
   published?: Map<string, PublishedRecord[]>;
   /** Why a repo holds work (uncommitted changes, commits on no remote, a stash), or undefined (cleanup.ts localWorkWhy). */
-  localWork?: (repo: string) => Promise<string | undefined>;
+  localWork?: (repo: string, gone?: string) => Promise<string | undefined>;
   /** The evidence files git ignores in a repo's work tree (they go with the clone); undefined when git could not say. */
   ignoredEvidence?: (repo: string) => Promise<string[] | undefined>;
   projectOpen?: (project: string) => boolean;
@@ -1304,9 +1304,9 @@ export function gitIgnoredEvidence(repo: string, timeoutMs = 60_000): Promise<st
  * Why a rebuildable cache stays for a git repo in it, at any depth (w11008), or undefined. A bare repository there is as a rule a
  * tool's download (cargo's git/db), so only what no remote has keeps it.
  */
-async function repoInCache(p: string, unpushedWork: (dir: string) => Promise<unknown>): Promise<string | undefined> {
+async function repoInCache(p: string, unpushedWork: (dir: string, gone?: string) => Promise<unknown>): Promise<string | undefined> {
   const { repos, unread } = await reposUnder(p);
-  for (const { repo, bare } of repos) if (!bare || (await unpushedWork(repo))) return `holds a git repo (${repo})`;
+  for (const { repo, bare } of repos) if (!bare || (await unpushedWork(repo, p))) return `holds a git repo (${repo})`;
   return unread && `not every folder in it could be searched for git repos (${unread})`;
 }
 
@@ -1325,7 +1325,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
   const take: IdleCache[] = [];
   const keep: FinishedBulk['keep'] = [];
   const published = o.published ?? new Map<string, PublishedRecord[]>();
-  const localWork = o.localWork ?? ((d: string) => localWorkWhy(d, 60_000));
+  const localWork = o.localWork ?? ((d: string, gone?: string) => localWorkWhy(d, 60_000, 0, gone));
   const ignoredEvidence = o.ignoredEvidence ?? ((d: string) => gitIgnoredEvidence(d));
   const caches = await idleCachesIn(session, 1, [], { projectOpen: o.projectOpen });
   const cacheAt = new Set(caches.map((c) => norm(c.path)));
@@ -1336,7 +1336,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
   /** repoInCache, asked once for each cache. */
   const inCache = (p: string) => {
     const key = norm(p);
-    if (!cacheRepos.has(key)) cacheRepos.set(key, repoInCache(p, (d) => unpushedWorkWhy(d, 60_000)));
+    if (!cacheRepos.has(key)) cacheRepos.set(key, repoInCache(p, (d, gone) => unpushedWorkWhy(d, 60_000, 0, gone)));
     return cacheRepos.get(key)!;
   };
   /** Why `dir` cannot go whole, or undefined: a repo, a Unity project or unpublished evidence in it, or too many entries. */
@@ -1375,7 +1375,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
       if (!e.isDirectory() || NEVER_SEGMENT.test(e.name)) continue;
       if (isRepo(p)) {
         const fixture = await isFixture(p, session);
-        const work = fixture ? undefined : await localWork(p);
+        const work = fixture ? undefined : await localWork(p, session);
         if (work) {
           keep.push({ path: p, why: `a git repo with work on no remote: ${work}` });
           repos.push({ repo: p, taken: false });
@@ -1677,9 +1677,9 @@ export async function planInstallLeftovers(o: {
   now?: number;
   /** Pids never named a stray (this daemon and its parents). */
   self?: number[];
-  localWork?: (dir: string) => Promise<boolean>;
+  localWork?: (dir: string, gone?: string) => Promise<boolean | string | undefined>;
   /** Whether a repo holds commits on no remote or a stash (tests; default cleanup.ts unpushedWorkWhy). */
-  unpushedWork?: (dir: string) => Promise<boolean>;
+  unpushedWork?: (dir: string, gone?: string) => Promise<boolean | string | undefined>;
   /**
    * Session folders of stopped workers whose requests all closed (w3656: no open, stalled or paused request is on them and
    * none waits for them; the daemon's closedSessionDirs). Absent: the portal has not said, and none is judged closed.
@@ -1748,8 +1748,8 @@ export async function planInstallLeftovers(o: {
   const root = o.root;
   const s = o.settings ?? INSTALL_LEFTOVER_DEFAULTS;
   const now = o.now ?? Date.now();
-  const localWork = o.localWork ?? (o.repoCache ? async (d: string) => (await o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000), now)) !== undefined : (d: string) => hasLocalWork(d, 60_000));
-  const unpushedWork = o.unpushedWork ?? (o.repoCache ? async (d: string) => (await o.repoCache!.check('unpushed', d, () => unpushedWorkWhy(d, 60_000), now)) !== undefined : async (d: string) => (await unpushedWorkWhy(d, 60_000)) !== undefined);
+  const localWork = o.localWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => localWorkWhy(d, 60_000, 0, gone));
+  const unpushedWork = o.unpushedWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('unpushed', d, () => unpushedWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => unpushedWorkWhy(d, 60_000, 0, gone));
   const closed = new Set((o.closed ?? []).map(norm));
   const items = new Map<string, CleanupItem>();
   const listed = new Map<string, string>();
@@ -1831,7 +1831,9 @@ export async function planInstallLeftovers(o: {
     const { repos, unread } = await reposUnder(p);
     for (const { repo: r } of o.repoCache?.keptFirst(closedWork ? 'unpushed' : 'local', repos) ?? repos) {
       if (await isFixture(r, base)) continue;
-      if (closedWork ? await unpushedWork(r) : await localWork(r)) return { why: closedWork ? `holds a git repo with commits on no remote or a stash (${r})` : `holds a git repo with uncommitted or unpushed work (${r})`, list: true, split: true };
+      const work = await (closedWork ? unpushedWork : localWork)(r, p);
+      if (typeof work === 'string' && (work.includes(GIT_NOT_RUN) || work.includes(GIT_REFUSED))) return { why: `holds a git repo that could not be judged on this pass (${work.includes(GIT_NOT_RUN) ? GIT_NOT_RUN : GIT_REFUSED}: ${r})`, list: true, split: true };
+      if (work) return { why: closedWork ? `holds a git repo with commits on no remote or a stash (${r})` : `holds a git repo with uncommitted or unpushed work (${r})`, list: true, split: true };
     }
     if (unread) return { why: `not every folder in it could be searched for git repos (${unread})`, list: true, split: true };
     return undefined;
@@ -2125,7 +2127,7 @@ export async function planInstallLeftovers(o: {
     if (!s.idleCacheHours && !quickOn) return;
     if (await procMentioning(session)) return;
     const projectOpen = makeProjectOpen(await expandedProcs());
-    const bulkLocalWork = o.localWhy ?? (o.repoCache ? (d: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000), now) : undefined);
+    const bulkLocalWork = o.localWhy ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000, 0, gone), now) : undefined);
     const bulk = await finishedBulkIn(session, { published: o.published, localWork: bulkLocalWork, ignoredEvidence: o.ignoredEvidence, projectOpen });
     for (const k of bulk.keep) if (k.path !== session) listed.set(k.path, `in a finished worker's folder: ${k.why}`);
     if (!bulk.take.length) return;

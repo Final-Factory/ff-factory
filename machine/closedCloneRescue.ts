@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { RESCUE_BEGUN, norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
 import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { clonesIn } from './moveRescue.ts';
@@ -222,7 +222,13 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         if (norm(dir) === norm(session) || hasCleanSuffix(dir) || now() - used < (d.low ? CLOSED_CLONE_LOW_MS : CLOSED_CLONE_MS)) continue;
         if (memo && memo.used === used && now() - memo.at < MEMO_MS) continue;
         // Without such work the closed worker's own rule takes it (installLeftovers.ts closedSession).
-        const work = await unpushedWorkWhy(dir, 60_000);
+        const work = await unpushedWorkWhy(dir, 60_000, 0, session);
+        // Nothing is known of what it holds: neither this rescue nor the rule touches it, and the next pass asks again.
+        if (work && (work.includes(GIT_NOT_RUN) || work.includes(GIT_REFUSED))) {
+          say(dir, `a closed worker's clone ${dir} stays for this pass, and is asked again on the next: ${work}`);
+          seen.get(dir)!.used = -1;
+          continue;
+        }
         const bytes = work ? await d.size(dir) : 0;
         if (!work) {
           say(dir, '');

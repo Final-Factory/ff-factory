@@ -138,6 +138,8 @@ test('w10991: a git stopped at its time limit has not said there is no work', as
   const scan = async (): Promise<string> => { throw Object.assign(new Error('scan'), { code: 128, scanTimedOut: true }); };
   assert.deepEqual(await ownUnpushedWork(dir, scan, 1000), ['git did not answer in time'], "the fence's own look at the config");
   const refused = async (): Promise<string> => { throw Object.assign(new Error('fatal'), { killed: false, code: 128 }); };
+  assert.deepEqual(await ownUnpushedWork(dir, refused, 1000), ['git refused to say what it holds'], 'a whole repository with a commit (w11039)');
+  fs.rmSync(path.join(dir, '.git', 'HEAD'));
   assert.deepEqual(await ownUnpushedWork(dir, refused, 1000), []);
 });
 

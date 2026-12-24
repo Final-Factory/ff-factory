@@ -1066,13 +1066,13 @@ export function gitIgnores(repo: string, p: string, timeoutMs = 30_000): Promise
  * Why a git repo keeps `p`, or undefined: one in or under it with uncommitted changes, commits on no remote or a stash
  * (cleanup.ts localWorkWhy, the portal sweeps' own check), or the one around it with such work when git does not ignore `p`.
  */
-export async function gitKeeps(p: string, root: string, localWork: (dir: string) => Promise<string | undefined> = (d) => localWorkWhy(d, 60_000)): Promise<string | undefined> {
+export async function gitKeeps(p: string, root: string, localWork: (dir: string, gone?: string) => Promise<string | undefined> = (d, gone) => localWorkWhy(d, 60_000, 0, gone)): Promise<string | undefined> {
   const held: string[] = [];
   // Those inside at any depth, as the clean-up itself looks (w11008); reposAround finds the one around it.
   const { repos, unread } = await reposUnder(p);
   for (const { repo, around } of [...reposAround(p, root).filter((r) => r.around), ...repos.map((r) => ({ repo: r.repo, around: false }))]) {
     if (around && (await gitIgnores(repo, p))) continue;
-    const why = await localWork(repo);
+    const why = await localWork(repo, p);
     if (why) held.push(`${repo}${around ? ' (around it)' : ''}: ${why}`);
   }
   if (!held.length) return unread && `not every folder in it could be searched for git repos (${unread}): look at it before anything is deleted`;
@@ -1080,7 +1080,7 @@ export async function gitKeeps(p: string, root: string, localWork: (dir: string)
 }
 
 /** A DELETE row checked for git work, which turns it into KEEP with the reason and the ledger's own verdict beside it. */
-export async function withGitCheck(r: FolderRow, root: string | undefined, localWork?: (dir: string) => Promise<string | undefined>): Promise<FolderRow> {
+export async function withGitCheck(r: FolderRow, root: string | undefined, localWork?: (dir: string, gone?: string) => Promise<string | undefined>): Promise<FolderRow> {
   if (r.verdict !== 'delete' || !root) return r;
   const why = await gitKeeps(r.path, root, localWork);
   return why ? { ...r, verdict: 'keep', why: `${why}. The ledger alone said: ${r.why}` } : r;
@@ -1140,13 +1140,13 @@ export async function judgeOldToolPath(p: string, f: CleanupFacts, now: number, 
  * w3707 `check` used localWorkWhy for both, so a closed worker's folder holding a .git with no HEAD or refs read
  * "its git state could not be read" and KEEP while the pass judged it DELETE (ffa-f1beecb0 on LothDesktop, 2026-11-08).
  */
-export async function judgeWithGit(p: string, f: CleanupFacts, now: number, slots?: SlotContext, o: { localWork?: (dir: string) => Promise<string | undefined>; unpushedWork?: (dir: string) => Promise<string | undefined> } = {}): Promise<FolderRow> {
+export async function judgeWithGit(p: string, f: CleanupFacts, now: number, slots?: SlotContext, o: { localWork?: (dir: string, gone?: string) => Promise<string | undefined>; unpushedWork?: (dir: string, gone?: string) => Promise<string | undefined> } = {}): Promise<FolderRow> {
   const judged = (await judgeFfuSlotPath(p, f, now, slots)) ?? (await judgeParrelClonePath(p, f, now, slots)) ?? (await judgeSandboxCicdPath(p, f, now, slots)) ?? (await judgeSandboxLibraryPath(p, f, slots, now)) ?? (await judgeSeedLibraryPath(p, f, slots, now)) ?? (await judgeRunnerWorkPath(p, f, now, slots)) ?? (await judgePlayerCachePath(p, f, now, slots)) ?? (await judgeOldToolPath(p, f, now, slots)) ?? judgePath(p, f, now, slots);
   // A runner's checkout is CI's own scratch (w5235): actions/checkout (clean: true, its default) runs git clean -ffdx and
   // git reset --hard before every job, so its uncommitted files are a build's leftovers that the next job wipes anyway.
   if (judged.kind === 'ffu-runner-work') return judged;
   const closed = judged.kind === 'session-temp' && judged.verdict === 'delete';
-  return withGitCheck(judged, f.root, closed ? (o.unpushedWork ?? ((d: string) => unpushedWorkWhy(d, 60_000))) : o.localWork);
+  return withGitCheck(judged, f.root, closed ? (o.unpushedWork ?? ((d: string, gone?: string) => unpushedWorkWhy(d, 60_000, 0, gone))) : o.localWork);
 }
 
 /** Worker `sid` finished (w2223): stopped, no request that has not closed is on it, and only a pending check-in keeps its folder (the 7-day reopen hold went in w3656). */
@@ -1249,12 +1249,12 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
   /** `p`'s rows; none for an empty player slot. */
   const judgeOne = async (p: string, beat: (at: string) => void, over: () => boolean): Promise<FolderRow[] | undefined> => {
     // Each repo is a step of its own, and a folder given up starts no more gits.
-    const step = (check: (dir: string) => Promise<string | undefined>) => async (dir: string) => {
+    const step = (check: (dir: string, gone?: string) => Promise<string | undefined>) => async (dir: string, gone?: string) => {
       if (over()) return 'not checked';
       beat(`the git checks of ${dir}`);
-      return check(dir);
+      return check(dir, gone);
     };
-    const g = { localWork: step(o.localWork ?? ((d) => localWorkWhy(d, 60_000))), unpushedWork: step(o.unpushedWork ?? ((d) => unpushedWorkWhy(d, 60_000))) };
+    const g = { localWork: step(o.localWork ?? ((d, gone) => localWorkWhy(d, 60_000, 0, gone))), unpushedWork: step(o.unpushedWork ?? ((d, gone) => unpushedWorkWhy(d, 60_000, 0, gone))) };
     const got: FolderRow[] = [];
     const r = await judgeWithGit(p, f, now, o.slots, g);
     // An emptied slot is no candidate (w5168): nothing to free, and its folder stays.
