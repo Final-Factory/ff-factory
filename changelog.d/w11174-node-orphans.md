@@ -5,3 +5,6 @@
   unattributed stay spared. It only logs at first: daemon.json `env` `FF_NODE_ORPHANS` is `log` (default), `end` or `off`.
   `ff-leftovers folders` and `check` now say KEEP, with the pid and program, while a program runs in the folder. Docs:
   machines.md.
+- **Windows: the leftovers sweep tells two daemons on one install folder apart** (w11174): it read each process's
+  `FF_DAEMON_SCOPE` and dropped it, so one daemon could end what a stopped worker of the other left. Now it spares it, as on
+  Linux and macOS.

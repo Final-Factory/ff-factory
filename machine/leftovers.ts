@@ -253,6 +253,10 @@ export interface LeftoverDeps {
   nodeOrphans?(): NodeOrphanMode;
   /** w11174: which of these a CI runner or job started, and which cannot be read. Absent: none can be read, so all are kept. */
   ciMarks?(pids: number[]): Promise<CiMarks>;
+  /** w11174: envOf that throws when the read fails and fills `unread`; mode end rests on what it does not find. Absent: envOf. */
+  strictEnvOf?(pids: number[], unread: Set<number>): Promise<Map<number, ProcEnv>>;
+  /** w11174: a process listing taken now, never a shared or kept one, just before ending. Absent: procs. */
+  freshProcs?(): Promise<Proc[]>;
   /** w11174: the daemon's own FF_SESSION_ID (started from a worker's shell): its helpers inherit it, so it attributes nothing. */
   ownSession?(): string | undefined;
 }
@@ -569,6 +573,9 @@ export class LeftoverReaper {
   private readonly nodeStopped = new Map<string, number>();
   private nodeLooks = new Map<string, { n: number; cpuMs?: number; at: number; busyAt?: number }>();
   private readonly nodeStuck = new Map<string, number>();
+  /** w11174: the ones of the last look that no worker of this daemon started, and the last failure said. */
+  private nodeForeign = new Set<string>();
+  private nodeFailure?: string;
   private busy?: Promise<Ended[]>;
   private lastLook = 0;
   private players: PlayerLine[] = [];
@@ -927,7 +934,17 @@ export class LeftoverReaper {
     for (const [group, items] of toEnd) out.push(await this.end(group, items, procs));
     // After everything above, with clocks of its own, so what it judges changes nothing the look itself decides.
     const mode = d.nodeOrphans?.() ?? 'off';
-    if (mode !== 'off') out.push(...(await this.nodePass(mode, byNode, hard, topBatch).catch((e) => (d.log(`leftovers: node orphans: look failed: ${(e as Error).message}`), []))));
+    if (mode !== 'off') {
+      try {
+        out.push(...(await this.nodePass(mode, byNode, hard, topBatch)));
+        this.nodeFailure = undefined;
+      } catch (e) {
+        // Said once until it works again or fails otherwise: a read that keeps failing would say it every minute.
+        const why = (e as Error).message;
+        if (why !== this.nodeFailure) d.log(`leftovers: daemon's node (FF_NODE_ORPHANS=${mode}): look failed, nothing judged: ${why} (w11174)`);
+        this.nodeFailure = why;
+      }
+    }
     return out;
   }
 
@@ -937,6 +954,14 @@ export class LeftoverReaper {
    */
   private async nodePass(mode: NodeOrphanMode, byNode: Proc[], hard: Set<number>, topBatch: Set<number>): Promise<Ended[]> {
     const d = this.d;
+    if (!byNode.length) {
+      this.nodeStopped.clear();
+      this.nodeLooks.clear();
+      this.nodeForeign.clear();
+      this.nodeStuck.clear();
+      this.nodeOrphanSaid.clear();
+      return [];
+    }
     const procs = await d.procs();
     const now = d.now();
     const byPid = new Map(procs.map((p) => [p.pid, p]));
@@ -945,7 +970,10 @@ export class LeftoverReaper {
     const say = (p: Proc, tag: string, why: string) => this.sayNodeOrphan(mode, p, tag, why);
     const roots = new Set(byNode.filter((p) => byPid.get(p.pid)?.cmd === p.cmd).map((p) => p.pid));
     const judged = [...treesOf(roots, procs)].filter((pid) => byPid.has(pid) && !hard.has(pid) && !above(pid, procs, isInit).includes(daemonPid));
-    const env = judged.length ? await d.envOf(judged) : new Map<number, ProcEnv>();
+    const unread = new Set<number>();
+    const envs = async (pids: number[]) => (!pids.length ? new Map<number, ProcEnv>() : d.strictEnvOf ? d.strictEnvOf(pids, unread) : d.envOf(pids));
+    const env = await envs(judged);
+    const foreignNow = new Set<string>();
     // Stricter than the look's own test: a process that does not say which root and daemon scope it is of is not ours.
     const foreign = (e: ProcEnv): string | undefined => {
       if (!e.session) return 'no worker session';
@@ -962,7 +990,10 @@ export class LeftoverReaper {
       const not = e ? foreign(e) : 'no worker session, or it cannot be read';
       if (not || !e?.session) {
         // What runs below a judged process is only said when it is a candidate itself.
-        if (roots.has(pid)) say(p, 'foreign', `its environment names ${not}`);
+        // Said from its second look on, so programs that come and go leave no line each.
+        const id = `${pid}|${p.cmd}`;
+        if (roots.has(pid) && this.nodeForeign.has(id)) say(p, 'foreign', `its environment names ${not}`);
+        foreignNow.add(id);
         continue;
       }
       sessions.add(e.session);
@@ -971,6 +1002,7 @@ export class LeftoverReaper {
       if (kind === 'server' || kind === 'editor' || kind === 'unity-worker') continue;
       stopped.push({ p, kind, session: e.session, sandbox: e.sandbox, via: 'env' });
     }
+    this.nodeForeign = foreignNow;
     for (const s of sessions) {
       if (d.sessionLive(s)) this.nodeStopped.delete(s);
       else if (!this.nodeStopped.has(s)) this.nodeStopped.set(s, now);
@@ -987,7 +1019,8 @@ export class LeftoverReaper {
       const cpuMs = facts.get(pid)?.cpuMs;
       const read = was?.cpuMs !== undefined && cpuMs !== undefined && now > was.at;
       const busy = read && ((cpuMs - was.cpuMs!) * MIN) / (now - was.at) >= LEFTOVER.BUSY_CPU_MS;
-      looks.set(id, { n: (was?.n ?? 0) + 1, cpuMs, at: now, busyAt: busy ? now : was?.busyAt });
+      // A new process is work too: a script that waits between short children uses no CPU of its own.
+      looks.set(id, { n: (was?.n ?? 0) + 1, cpuMs, at: now, busyAt: busy || !was ? now : was.busyAt });
     }
     this.nodeLooks = looks;
     const lookOf = (pid: number) => looks.get(`${pid}|${byPid.get(pid)?.cmd}`);
@@ -998,8 +1031,12 @@ export class LeftoverReaper {
     const due: { c: Candidate; why: string }[] = [];
     for (const c of stopped) {
       const s = c.session!;
-      const v = sessionVerdict({ live: false, resumable: d.resumable(s), moved: d.movedRequests?.(s), wakeAt: d.wakeAt(s), holdsTicket: d.holdsTicket?.(s), stoppedSince: this.nodeStopped.get(s) ?? now, now });
-      if (!v.end || !d.ready() || (lookOf(c.p.pid)?.n ?? 0) < LEFTOVER.LOOKS || facts.get(c.p.pid)?.startedAt === undefined) continue;
+      const born = facts.get(c.p.pid)?.startedAt;
+      if (born === undefined || !d.ready() || (lookOf(c.p.pid)?.n ?? 0) < LEFTOVER.LOOKS) continue;
+      if (mode === 'log' && this.nodeOrphanSaid.has(`${c.p.pid}|${c.p.cmd}|end`)) continue;
+      // Not before the process itself is as old as the grace: its worker may have run again between two looks and started it.
+      const v = sessionVerdict({ live: false, resumable: d.resumable(s), moved: d.movedRequests?.(s), wakeAt: d.wakeAt(s), holdsTicket: d.holdsTicket?.(s), stoppedSince: Math.max(this.nodeStopped.get(s) ?? now, Math.min(born, now)), now });
+      if (!v.end) continue;
       const stuckAt = this.nodeStuck.get(`${c.p.pid}|${c.p.cmd}`);
       if (stuckAt === undefined || now - stuckAt >= LEFTOVER.STUCK_RETRY_MS) due.push({ c, why: v.why });
     }
@@ -1010,7 +1047,7 @@ export class LeftoverReaper {
     const all = [...new Set([...kin.values()].flatMap((k) => [...k]))];
     const none: CiMarks = { ci: new Set(), unread: new Set(all) };
     const marks = d.ciMarks ? await d.ciMarks(all).catch(() => none) : none;
-    const kinEnv = await d.envOf(all);
+    const kinEnv = await envs(all);
     /** Why process `pid` keeps what is above or below it: a tag for the log's once-only rule, and the words. */
     const keeps = (pid: number, isAbove: boolean): [string, string] | undefined => {
       const cmd = posix(byPid.get(pid)?.cmd ?? '');
@@ -1018,7 +1055,8 @@ export class LeftoverReaper {
       if (hard.has(pid)) return ['spared', 'is spared by the look itself'];
       if (marks.ci.has(pid) || CI_RUNNER_CMD.test(cmd)) return ['ci', `is a CI runner's or job's`];
       if (DAEMON_CMD.test(cmd)) return ['daemon', 'is a daemon or an agent host'];
-      if (marks.unread.has(pid)) return ['unread', 'has an environment that cannot be read'];
+      // One whose environment was read a moment ago and now gives nothing is unread as well.
+      if (marks.unread.has(pid) || unread.has(pid) || (env.has(pid) && !e)) return ['unread', 'has an environment that cannot be read'];
       if (e?.person) return ['person', 'was started for a person'];
       if (e?.run && d.timedRunLive?.(e.run)) return ['run', `serves the live timed run ${e.run}`];
       if (e?.session) {
@@ -1036,7 +1074,16 @@ export class LeftoverReaper {
       const { p, session, sandbox } = x.c;
       let kept: [string, string] | undefined;
       let by = 0;
-      for (const pid of kin.get(p.pid)!) if ((kept = keeps(pid, ups.get(p.pid)!.includes(pid)))) { by = pid; break; }
+      // Work, and not measured yet, pass by themselves: said only when nothing else keeps it.
+      for (const pid of kin.get(p.pid)!) {
+        const k = keeps(pid, ups.get(p.pid)!.includes(pid));
+        if (!k) continue;
+        const passes = k[0] === 'busy' || k[0] === 'new';
+        if (kept && passes) continue;
+        kept = k;
+        by = pid;
+        if (!passes) break;
+      }
       if (kept) say(p, kept[0], `${by === p.pid ? 'it' : `pid ${by} (${ups.get(p.pid)!.includes(by) ? 'above' : 'below'} it)`} ${kept[1]}`);
       else if (mode !== 'end') say(p, 'end', `left by worker ${session}${sandbox ? ` (sandbox ${sandbox})` : ''}: ${x.why}`);
       else toEnd.set(session!, [...(toEnd.get(session!) ?? []), x]);
@@ -1044,8 +1091,21 @@ export class LeftoverReaper {
     const out: Ended[] = [];
     for (const [session, items] of toEnd) {
       // The listing again just before: a pid may have gone to another program, and a worker may have come back.
-      const fresh = await d.procs();
-      const still = items.filter(({ c }) => fresh.some((p) => p.pid === c.p.pid && p.cmd === c.p.cmd && p.ppid === c.p.ppid));
+      // Whatever runs above or below it now must be what was judged, and of no worker that runs.
+      const fresh = await (d.freshProcs ?? d.procs)();
+      const cmdNow = new Map(fresh.map((p) => [p.pid, p.cmd]));
+      const bornNow = new Map((await d.inspect(items.map(({ c }) => c.p.pid))).map((f) => [f.pid, f.startedAt]));
+      const still = items.filter(({ c }) => {
+        const { pid, cmd, ppid } = c.p;
+        if (!fresh.some((p) => p.pid === pid && p.cmd === cmd && p.ppid === ppid)) return false;
+        const at = bornNow.get(pid);
+        // Start times read from ps's elapsed seconds move by a second or two.
+        if (at === undefined || Math.abs(at - facts.get(pid)!.startedAt!) > 3_000) return false;
+        return [...above(pid, fresh, isInit, facts), ...treesOf([pid], fresh)].every((x) => {
+          const s = kinEnv.get(x)?.session;
+          return kin.get(pid)!.has(x) && cmdNow.get(x) === byPid.get(x)?.cmd && !(s && d.sessionLive(s));
+        });
+      });
       if (!still.length || d.sessionLive(session)) continue;
       const e = await this.end(session, still, fresh);
       for (const pid of e.stuck ?? []) this.nodeStuck.set(`${pid}|${byPid.get(pid)?.cmd}`, d.now());
@@ -1671,7 +1731,10 @@ export function slotProcList(procs: Proc[], self: number, callers: number[] = []
   for (let grew = true; grew; ) {
     grew = false;
     for (const p of procs) {
-      if (skip.has(p.pid) || !skip.has(p.ppid) || p.cmd !== by.get(p.ppid)?.cmd) continue;
+      if (skip.has(p.pid) || !skip.has(p.ppid)) continue;
+      // Or the filter its output goes to (`| grep <path>`), which only reads. Not tee: that one writes where it says.
+      const filter = p.ppid !== self && /^(\S*\/)?(grep|egrep|fgrep|rg|head|tail|less|more|cat|wc|sort|uniq|cut|jq|sed|awk|gawk|mawk)(\s|$)/.test(p.cmd) && SHELL.test(path.posix.basename((by.get(p.ppid)?.cmd ?? '').split(/\s/)[0]!));
+      if (p.cmd !== by.get(p.ppid)?.cmd && !filter) continue;
       skip.add(p.pid);
       grew = true;
     }

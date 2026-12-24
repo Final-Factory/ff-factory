@@ -769,7 +769,9 @@ it running, mid-turn or idle. The next daemon takes it back.
     machine and daemon scope, with no daemon above it. It is kept while anything above or below it is spared by the sweep,
     a CI runner's (`GITHUB_ACTIONS`, `RUNNER_TRACKING_ID`, or a runner's program or folder), a daemon or agent host, a
     person's, a running worker's, a live timed run's, still at work (2 s of CPU a minute, held 5 minutes) or unreadable,
-    or while a living parent is of no worker. The log says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
+    or while a living parent is of no worker. A child seen for the first time counts as work for 5 minutes, and a failed
+    environment read judges nothing. Just before ending, a fresh listing must show the same tree, or it waits for the
+    next look. The log says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
     on every OS: `log` (the default: `leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
     `end`, or `off`. The mode is logged when the daemon starts.
   - **`ff-leftovers folders` and `check` keep a folder a program runs in** (w11174, `runningIn`), with the pid and the

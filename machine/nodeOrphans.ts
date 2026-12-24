@@ -50,7 +50,7 @@ export function withoutDaemonNode(cmd: string, keys: string[]): string {
 /** A CI runner by its command line (forward slashes): GitHub's own programs and services, and the folders runners live in. */
 export const CI_RUNNER_CMD = /Runner\.(Listener|Worker|Service)|RunnerService\.js|run-helper|runsvc|actions-runner|ffu-runners/i;
 /** A daemon or an agent host, whichever folder it runs from (another daemon on this computer, a worker's test copy). */
-export const DAEMON_CMD = /\/machine\/(daemon|agentHost)\.ts(?=$|[\s"'])/i;
+export const DAEMON_CMD = /(?:^|[\s"'/])machine\/(daemon|agentHost)\.ts(?=$|[\s"'])/i;
 
 /** The pids of `roots` and everything below them. */
 export function treesOf(roots: Iterable<number>, procs: Proc[]): Set<number> {
@@ -92,17 +92,19 @@ export interface CiMarks {
 
 const CI = /^(GITHUB_ACTIONS|RUNNER_TRACKING_ID)=./;
 
-/** `ps -x -E -ww -o pid=,command=` as CI marks; a line with no environment is unread; a pid with no line, or a
- * defunct one, is gone and neither. An environment is read when it shows both HOME and PATH: a command line may hold one. */
+/**
+ * `ps -x -E -ww -o pid=,command=` as CI marks. A line with no environment is unread, and so is a pid with no line: gone, or
+ * another user's, which `ps -x` lists no more than a gone one. A defunct one is neither. An environment is read when it shows
+ * both HOME and PATH: a command line may hold one.
+ */
 export function macCiMarks(stdout: string, pids: number[]): CiMarks {
   const ci = new Set<number>();
-  const unread = new Set<number>();
-  const want = new Set(pids);
+  const unread = new Set(pids);
   for (const line of stdout.split('\n')) {
     const pid = Number(/^\s*(\d+)\s/.exec(line)?.[1]);
-    if (!want.has(pid) || /<defunct>|^\s*\d+\s+\([^)]*\)\s*$/.test(line)) continue;
+    if (!unread.has(pid)) continue;
     if (/\s(GITHUB_ACTIONS|RUNNER_TRACKING_ID)=\S/.test(line)) ci.add(pid);
-    if (!/\sHOME=/.test(line) || !/\sPATH=/.test(line)) unread.add(pid);
+    if (/<defunct>|^\s*\d+\s+\([^)]*\)\s*$/.test(line) || (/\sHOME=/.test(line) && /\sPATH=/.test(line))) unread.delete(pid);
   }
   return { ci, unread };
 }
