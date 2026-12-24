@@ -332,6 +332,10 @@ export interface CellInternalDeps {
    */
   masterOutbox?: (body: unknown) => unknown;
   masterReply?: (body: unknown) => { status: number; body: unknown };
+  /** w10805: hub-authoritative account broker: PUT /internal/account-state, POST /internal/account-events, PUT /internal/user-prefs. */
+  accountState?: (body: unknown) => { status: number; body: unknown };
+  accountEvents?: (body: unknown) => unknown;
+  userPrefs?: (body: unknown) => { status: number; body: unknown };
 }
 
 /**
@@ -413,6 +417,17 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   }
   if (pathname === '/internal/master-reply' && req.method === 'POST' && d.masterReply) {
     const r = d.masterReply(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/account-state' && req.method === 'PUT' && d.accountState) {
+    const r = d.accountState(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/account-events' && req.method === 'POST' && d.accountEvents) {
+    return d.send(res, 200, d.accountEvents(await d.readJson(req)));
+  }
+  if (pathname === '/internal/user-prefs' && req.method === 'PUT' && d.userPrefs) {
+    const r = d.userPrefs(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {

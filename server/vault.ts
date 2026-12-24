@@ -631,14 +631,14 @@ export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
     if (run.role !== 'ops' && !e.machines.includes('*') && !e.machines.some((m) => same(m, run.machineId))) return false;
   }
   if (e.kind === 'claude') {
-    if (run.ownPoolOnly) return same(e.owner, run.claudeOwner ?? run.userId);
+    if (run.ownPoolOnly) return same(e.owner, run.claudeOwner ?? run.userId) && (same(e.owner, run.userId) || e.share === 'anyone');
     const co = run.claudeOwner?.trim();
     if (co && co.toLowerCase().startsWith('vault:')) {
       const pin = co.slice(6).trim();
       return same(e.name, pin) && (e.share === 'anyone' || same(e.owner, run.userId));
     }
     if (co && co.toLowerCase() !== 'pool' && co.toLowerCase() !== 'own-first' && !same(co, run.userId)) {
-      return same(e.owner, co);
+      return same(e.owner, co) && e.share === 'anyone';
     }
     return e.share === 'anyone' || same(e.owner, run.userId);
   }
@@ -1156,20 +1156,22 @@ export class Vault {
    * in `items` are removed, adopted ones too: the owner withdrew them. `mayOwn` says whether a person may own one here (an
    * owner of this project); the items of anyone else are refused and theirs removed.
    */
-  syncFromHub(items: LentClaude[], mayOwn: (person: string) => boolean): HubSync {
+  syncFromHub(items: LentClaude[], mayOwn?: (person: string) => boolean): HubSync {
     const out: HubSync = { added: [], adopted: [], rotated: [], updated: [], removed: [], problems: [] };
     const take: LentClaude[] = [];
     const ids = new Set<string>();
     const fps = new Set<string>();
     for (const i of items) {
+      // w10805: portal-pool entries (`share === 'anyone'`) serve any project cell regardless of who owns the entry;
+      // personal entries (`share === 'owner'`) still require `mayOwn(i.owner)` so they never land on a cell their owner is not in.
       const why = !HUB_ID.test(i.id)
         ? 'a malformed hub id'
         : !NAME.test(i.name)
           ? 'a malformed name'
           : ids.has(i.id)
             ? 'listed twice'
-            : !mayOwn(i.owner)
-              ? `its owner ${i.owner} is not an owner of this project`
+            : i.share === 'owner' && mayOwn && !mayOwn(i.owner)
+              ? `its owner ${i.owner} is not a member of this project`
               : valueProblem(i.kind ?? 'claude', i.value);
       let grantWhy: string | undefined;
       if (!why) {
@@ -1331,7 +1333,7 @@ export class Vault {
       return all.filter((x) => same(x.entry.name, pin) && (x.entry.share === 'anyone' || same(x.entry.owner, person)));
     }
     if (pref && pref.toLowerCase() !== 'pool' && pref.toLowerCase() !== 'own-first' && !same(pref, person)) {
-      return all.filter((x) => same(x.entry.owner, pref));
+      return all.filter((x) => same(x.entry.owner, pref) && x.entry.share === 'anyone');
     }
     return all.filter((x) => x.entry.share === 'anyone' || same(x.entry.owner, person));
   }
@@ -1720,6 +1722,8 @@ export interface VaultContext {
   agyHeld?: (signInName: string) => { why: string; until?: string } | undefined;
   /** w10804: quota, health-check failure, and effective cap percent for an Antigravity sign-in, used by `vault.pickAgy()`. */
   agyInfo?: (signInName: string) => { quota?: readonly AgyQuotaGroup[]; unhealthy?: { why: string }; capPercent?: number } | undefined;
+  /** w10805: live session count on an Antigravity sign-in (local + cross-cell occupancy from hub broker). */
+  agyLiveOn?: (fingerprint: string, exceptSession?: string) => number;
   /** A run that wanted a vault Claude token and fell back, or an entry that would not open: for the log and system_status. */
   onProblem?: (line: string) => void;
   /** Whether a GitHub token may be handed out (not refused by GitHub, not expired: server/githubTokens.ts, w868). */

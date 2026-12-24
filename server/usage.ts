@@ -997,6 +997,7 @@ export class UsageTracker {
   /** One timer per mark, for its one re-check just after its reset (w8737); a new mark for the token replaces it. */
   private armRecheck(key: string) {
     clearTimeout(this.recheckTimers.get(key));
+    if (this.skipPollKey?.(key)) return;
     const o = this.outs.get(key);
     if (!o) return;
     const timer = setTimeout(() => void this.recheckOuts(), Math.min(2 ** 31 - 1, Math.max(0, o.until - Date.now()) + RECHECK_AFTER_MS));
@@ -1012,7 +1013,7 @@ export class UsageTracker {
    * else the next weekly reset, and re-checked once then. A probe that could not be made leaves it as a mark's end did.
    */
   async recheckOuts(now: number = Date.now()): Promise<void> {
-    const due = [...this.outs].filter(([, o]) => o.until <= now);
+    const due = [...this.outs].filter(([k, o]) => o.until <= now && !this.skipPollKey?.(k));
     if (!due.length) return;
     for (const [key] of due) {
       this.outs.delete(key);
@@ -1061,6 +1062,102 @@ export class UsageTracker {
 
   /** The vault's Claude tokens with their labels; wired by index.ts. */
   personTokens?: () => { token: string; label: string }[];
+  /** w10805: on a cell with an active hub broker lease, returns true for `fromHub` token keys so the cell skips independent polling. */
+  skipPollKey?: (key: string) => boolean;
+
+  /** w10805: snapshot of all tracked vault token usage, out marks, and refusals for the hub to push to cells (zero secrets). */
+  hubSnapshot(now: number = Date.now()): { key: string; label?: string; usage?: PlanUsage; fresh: boolean; out: TokenOutMark | null; refused: TokenRefusal | null }[] {
+    const keys = new Set<string>();
+    for (const x of this.tokens()) keys.add(tokenKey(x.token));
+    for (const k of this.entries.keys()) if (k.startsWith('token:')) keys.add(k);
+    for (const k of this.outs.keys()) if (k.startsWith('token:')) keys.add(k);
+    for (const k of this.refusals.keys()) if (k.startsWith('token:')) keys.add(k);
+    const out: { key: string; label?: string; usage?: PlanUsage; fresh: boolean; out: TokenOutMark | null; refused: TokenRefusal | null }[] = [];
+    for (const key of keys) {
+      const e = this.entries.get(key);
+      const label = e?.label ?? this.tokens().find((x) => tokenKey(x.token) === key)?.label;
+      out.push({
+        key,
+        ...(label ? { label } : {}),
+        ...(e?.usage ? { usage: e.usage } : {}),
+        fresh: this.freshKeys.has(key),
+        out: this.outOf(key, now) ?? null,
+        refused: this.refusals.get(key) ?? null,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * w10805: apply hub-authoritative Claude usage, out marks, and refusals on a cell for `hubKeys` (fromHub tokens only).
+   * Preserves any unacknowledged local mark newer than `asOf` until the hub polls it. Returns true if anything changed.
+   */
+  applyHubState(
+    items: readonly { key: string; label?: string; usage?: PlanUsage; fresh?: boolean; out?: TokenOutMark | null; refused?: TokenRefusal | null }[],
+    hubKeys: ReadonlySet<string>,
+    opts?: { asOf?: number; pendingMarkAt?: (key: string, kind: 'markOut' | 'markRefused') => number | undefined; now?: number; silent?: boolean },
+  ): boolean {
+    const now = opts?.now ?? Date.now();
+    let dirty = false;
+    const byKey = new Map(items.map((x) => [x.key, x]));
+    for (const key of hubKeys) {
+      if (!key.startsWith('token:')) continue;
+      const item = byKey.get(key);
+      if (!item) continue;
+      // 1. Usage reading
+      if (item.usage) {
+        const prev = this.entries.get(key);
+        const nextEntry: UsageEntry = { kind: 'token', direct: true, ...(item.label ? { label: item.label } : prev?.label ? { label: prev.label } : {}), usage: item.usage };
+        if (!prev || JSON.stringify(prev) !== JSON.stringify(nextEntry)) {
+          this.entries.set(key, nextEntry);
+          dirty = true;
+        }
+      }
+      const wasFresh = this.freshKeys.has(key);
+      if (item.fresh) {
+        if (!wasFresh) {
+          this.freshKeys.add(key);
+          dirty = true;
+        }
+      } else if (wasFresh) {
+        this.freshKeys.delete(key);
+        dirty = true;
+      }
+      // 2. Out mark (hub is authoritative; cancel any cell-side recheck timer).
+      // Any unacknowledged local mark in CellAccountEvents must not be cleared by a hub push until the hub has polled & acked it
+      // (protects the 0-5s window before pollAccountEvents() even when the hub's clock is ahead of the cell's).
+      clearTimeout(this.recheckTimers.get(key));
+      this.recheckTimers.delete(key);
+      const pendingOut = opts?.pendingMarkAt?.(key, 'markOut') !== undefined;
+      const prevOut = this.outs.get(key);
+      if (item.out && item.out.until > now) {
+        if (!prevOut || prevOut.until !== item.out.until || prevOut.field !== item.out.field || prevOut.why !== item.out.why) {
+          this.outs.set(key, item.out);
+          dirty = true;
+        }
+      } else if (item.out === null && prevOut && !pendingOut) {
+        this.outs.delete(key);
+        dirty = true;
+      }
+      // 3. Refusal mark (w8924)
+      const pendingRef = opts?.pendingMarkAt?.(key, 'markRefused') !== undefined;
+      const prevRef = this.refusals.get(key);
+      if (item.refused) {
+        if (!prevRef || prevRef.at !== item.refused.at || prevRef.why !== item.refused.why) {
+          this.refusals.set(key, item.refused);
+          dirty = true;
+        }
+      } else if (item.refused === null && prevRef && !pendingRef) {
+        this.refusals.delete(key);
+        dirty = true;
+      }
+    }
+    if (dirty && !opts?.silent) {
+      this.save();
+      this.changed();
+    }
+    return dirty;
+  }
 
   /** Every token to poll, each once. */
   private tokens(): { token: string; label: string }[] {
@@ -1094,7 +1191,9 @@ export class UsageTracker {
   /** The tokens that are near a pool limit now (5-hour at NEAR_SESSION_PERCENT or weekly at NEAR_WEEKLY_PERCENT), or have no numbers. */
   nearTokens(): { token: string; label: string }[] {
     return this.tokens().filter((x) => {
-      const u = this.entries.get(tokenKey(x.token))?.usage;
+      const k = tokenKey(x.token);
+      if (this.skipPollKey?.(k)) return false;
+      const u = this.entries.get(k)?.usage;
       return !u?.available || !!u.error || (u.session?.percent ?? 0) >= NEAR_SESSION_PERCENT || (u.weekly?.percent ?? 0) >= NEAR_WEEKLY_PERCENT;
     });
   }
@@ -1253,7 +1352,8 @@ export class UsageTracker {
       // A replaced token's numbers are no longer anyone's.
       for (const k of [...this.entries.keys()]) if (k.startsWith('token:') && !keep.has(k)) this.entries.delete(k);
       this.tokenSeen = this.tokensKey();
-      await Promise.all(tokens.map((x) => this.refreshToken(x.token, x.label)));
+      const pollable = tokens.filter((x) => !this.skipPollKey?.(tokenKey(x.token)));
+      await Promise.all(pollable.map((x) => this.refreshToken(x.token, x.label)));
       this.save();
     } finally {
       if (this.pollId === mine) this.inFlightSince = 0;

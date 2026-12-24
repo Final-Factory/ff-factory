@@ -93,7 +93,7 @@ test("a cell refuses what it must not take: a non-owner's entry, someone else's 
   assert.equal(r.problems.length, 6, r.problems.join(' | '));
   assert.match(r.problems.join(' | '), /ben-again: its value is already here as ben-off, switched off here/);
   assert.equal(cell.list().find((e) => e.name === 'ben-off')?.disabled, true, 'a copy switched off here stays off');
-  assert.match(r.problems.join(' | '), /lothsahn-1: its owner lothsahn is not an owner/);
+  assert.match(r.problems.join(' | '), /lothsahn-1: its owner lothsahn is not a member of this project/);
   assert.match(r.problems.join(' | '), /ben-x: its value is already here as cassidy-1/);
   assert.equal(cell.list().find((e) => e.name === 'shared')?.owner, 'cassidy', "someone else's entry of that name is left alone");
   assert.ok(!JSON.stringify(r).includes(C.slice(13, 40)) && !JSON.stringify(r).includes(D.slice(13, 40)), 'the answer names entries, never a value');
@@ -129,35 +129,38 @@ function people(admin: string, roles: Record<string, Record<string, 'owner' | 'm
   return { accounts: () => [admin, ...Object.keys(roles)].map((userId) => ({ userId })), roleIn: (u, p) => (u === admin ? 'owner' : u ? roles[u]?.[p] : undefined) };
 }
 
-test("lending: off until each owner switches it on (the admin too), and a remote cell gets only entries granted to its machine", (t) => {
+test("lending (w10805): default-ON across projects with explicit opt-out, admin restrictions, personal privacy, and remote machine filtering", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8926-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const l = new ClaudeLending(dir);
   const p = people('ben', { lothsahn: { wingman: 'owner', 'lens-scout': 'owner' }, scott: { wingman: 'member' } });
   const pools: Record<string, LentClaude[]> = {
-    ben: [lent('b1', 'vault-ben-1', A), lent('b2', 'vault-ben-m5', B, { machines: ['m5'] }), lent('b3', 'vault-ben-beast', C, { machines: ['beast'] })],
-    lothsahn: [lent('l1', 'loth-1', D, { owner: 'lothsahn' })],
-    scott: [lent('s1', 'scott-1', E, { owner: 'scott' })],
+    ben: [
+      lent('b1', 'vault-ben-1', A, { share: 'anyone' }),
+      lent('b2', 'vault-ben-m5', B, { share: 'anyone', machines: ['m5'] }),
+      lent('b3', 'vault-ben-beast', C, { share: 'anyone', machines: ['beast'] }),
+    ],
+    lothsahn: [lent('l1', 'loth-1', D, { owner: 'lothsahn', share: 'owner' })],
+    scott: [lent('s1', 'scott-1', E, { owner: 'scott', share: 'owner' })],
   };
-  const names = (cell: { id: string; remote: boolean; machine?: string }) => (lentFor(cell, p, l, (o) => pools[o] ?? []) ?? []).map((e) => e.name);
+  const names = (cell: { id: string; remote: boolean; machine?: string; pool?: { mode: 'off' | 'allowlist'; allow?: string[] } }) =>
+    (lentFor(cell, p, l, (o) => pools[o] ?? []) ?? []).map((e) => e.name);
   const wingman = { id: 'wingman', remote: true, machine: 'beast' };
-  for (const id of ['wingman', 'lens-scout', 'legal']) assert.deepEqual(names({ id, remote: true, machine: 'beast' }), [], `${id}: nothing until an owner switches it on, the admin's pool included`);
-  l.set('ben', 'wingman', true);
-  l.set('ben', 'lens-scout', true);
-  assert.deepEqual(names(wingman), ['vault-ben-1', 'vault-ben-beast'], "Ben's, by his choice; not the m5-only entry on BEAST; not Lothsahn's pool");
-  assert.deepEqual(names({ id: 'wingman', remote: true }), ['vault-ben-1'], 'a remote cell with no machine named gets only "*" entries');
-  assert.deepEqual(names({ id: 'lens-scout', remote: false }), ['vault-ben-1', 'vault-ben-m5', 'vault-ben-beast'], 'a cell on the hub VM holds them where the hub does');
-  assert.deepEqual(names({ id: 'legal', remote: false }), [], 'a project he never switched on: nothing, though the admin owns it');
+  // Default-ON: wingman gets Ben's matching entries + Lothsahn's and Scott's personal entries (they belong to wingman), NOT vault-ben-m5.
+  assert.deepEqual(names(wingman), ['vault-ben-1', 'vault-ben-beast', 'loth-1', 'scott-1']);
+  assert.deepEqual(names({ id: 'wingman', remote: true }), ['vault-ben-1', 'loth-1', 'scott-1'], 'a remote cell with no machine named gets only "*" entries');
+  assert.deepEqual(names({ id: 'lens-scout', remote: false }), ['vault-ben-1', 'vault-ben-m5', 'vault-ben-beast', 'loth-1'], 'lens-scout gets Ben pool + Lothsahn personal (not Scott personal)');
+  assert.deepEqual(names({ id: 'legal', remote: false }), ['vault-ben-1', 'vault-ben-m5', 'vault-ben-beast'], 'legal gets shared pool entries only (neither Lothsahn nor Scott is in legal)');
+  assert.deepEqual(names({ id: 'legal', remote: false, pool: { mode: 'off' } }), [], 'admin-restricted project gets nothing');
   assert.equal(lentFor(wingman, p, l, (o) => (o === 'ben' ? undefined : [])), undefined, "an owner's entries unreadable: nothing is sent, not a short list");
-  l.set('lothsahn', 'wingman', true);
-  l.set('scott', 'wingman', true);
-  assert.deepEqual(names(wingman), ['vault-ben-1', 'vault-ben-beast', 'loth-1'], "Lothsahn's by his own choice; a member's choice lends nothing");
+  // Explicit opt-out still works and persists on disk
   l.set('ben', 'wingman', false);
-  assert.deepEqual(names(wingman), ['loth-1']);
+  assert.deepEqual(names(wingman), ['loth-1', 'scott-1']);
   assert.equal(new ClaudeLending(dir).choice('ben', 'wingman'), false, 'kept on disk');
+  assert.equal(l.lends(p, 'ben', 'wingman'), false, 'explicitly opted out');
   l.set('ben', 'wingman', undefined);
   assert.equal(l.choice('ben', 'wingman'), undefined, 'back to the default');
-  assert.equal(l.lends(p, 'ben', 'wingman'), false, 'the default is off');
+  assert.equal(l.lends(p, 'ben', 'wingman'), true, 'the default is on (w10805)');
 });
 
 test('the cell checks the body: entries, their fields and their count', () => {

@@ -399,7 +399,7 @@ function pickAgyFor(
   opts: { poolPref?: string; ownPoolOnly?: boolean; sessionId?: string } = {},
 ): { entry?: VaultEntryMeta; token?: string; held?: { why: string; next?: string } } | undefined {
   if (typeof ctx.vault.pickAgy === 'function') {
-    const live = ctx.liveOnNow?.() ?? ctx.liveOn;
+    const live = ctx.agyLiveOn ?? ctx.liveOnNow?.() ?? ctx.liveOn;
     return ctx.vault.pickAgy(person, {
       poolPref: opts.poolPref,
       ownPoolOnly: opts.ownPoolOnly,

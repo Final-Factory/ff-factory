@@ -42,7 +42,7 @@ const FF_ONLY_DATA_FILES = [
 /** Data files copied identically to both hub and FF cell. */
 const COPY_BOTH_DATA_FILES = ['usage.json', '.secret-scrub.json'] as const;
 
-export type AgyOwner = 'hub' | 'final-factory';
+export type AgyOwner = 'hub' | 'final-factory' | 'both';
 export type Side = 'hub' | 'ff' | 'both';
 
 export interface H4Options {
@@ -228,9 +228,9 @@ export function classifySessions(
   return { map, sharedHistoricalWorkers: shared.sort() };
 }
 
-/** Vault entry classification: ZERO re-sealing, ZERO fromHub, agy-ben on exactly one side. */
+/** Vault entry classification: ZERO re-sealing, ZERO fromHub; hub-authoritative broker (w10805) allows antigravity on hub, ff, or both without OAuth refresh collisions. */
 export function classifyVaultEntry(entry: VaultEntryRaw, agyOwner: AgyOwner): Side {
-  if (entry.kind === 'antigravity') return agyOwner === 'hub' ? 'hub' : 'ff';
+  if (entry.kind === 'antigravity') return agyOwner === 'both' ? 'both' : agyOwner === 'hub' ? 'hub' : 'ff';
   if (entry.kind === 'env' || entry.kind === 'github-app') return 'ff';
   // claude & github entries copied byte-for-byte to both (plain copy, no fromHub, no lending change)
   return 'both';
@@ -306,11 +306,11 @@ export function h4CountsProblem(
   if (hub.wakes + ff.wakes !== before.wakes) problems.push(`wakes mismatch: hub(${hub.wakes}) + ff(${ff.wakes}) !== before(${before.wakes})`);
   if (hub.reports + ff.reports !== before.reports) problems.push(`reports mismatch: hub(${hub.reports}) + ff(${ff.reports}) !== before(${before.reports})`);
   if (hub.claudeLendingSha256 !== before.claudeLendingSha256) problems.push('claude-lending.json was modified!');
-  if (before.agyEntries > 0 && hub.agyEntries + ff.agyEntries !== before.agyEntries) {
-    problems.push(`antigravity entries must live on exactly one side: hub(${hub.agyEntries}) + ff(${ff.agyEntries}) !== before(${before.agyEntries})`);
+  if (before.agyEntries > 0 && hub.agyEntries + ff.agyEntries < before.agyEntries) {
+    problems.push(`antigravity entries lost: hub(${hub.agyEntries}) + ff(${ff.agyEntries}) < before(${before.agyEntries})`);
   }
-  if (hub.agyEntries > 0 && ff.agyEntries > 0) {
-    problems.push('antigravity entries appeared on BOTH hub and ff cell');
+  if (hub.agyEntries > before.agyEntries || ff.agyEntries > before.agyEntries) {
+    problems.push(`antigravity entries duplicated beyond source: hub(${hub.agyEntries}), ff(${ff.agyEntries}) > before(${before.agyEntries})`);
   }
   const beforeById = new Map(beforeVault.map((e) => [e.id, vaultEntryFingerprint(e)]));
   for (const [side, list] of [['hub', hubVault], ['ff', ffVault]] as const) {
