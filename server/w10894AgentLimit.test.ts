@@ -145,7 +145,7 @@ test('w10894: any whole number from 1 is a limit whatever the sandbox count, def
   inTemp((dir) => {
     const { mm, get } = portal(dir, [record({ maxSandboxes: 3 })]);
     const sent: { type: string; agentLimit?: number }[] = [];
-    (mm as unknown as { links: Map<string, unknown> }).links.set('pc', { ws: { send: (s: string) => sent.push(JSON.parse(s)) } });
+    (mm as unknown as { links: Map<string, unknown> }).links.set('pc', { ws: { ping: () => {}, close: () => {}, terminate: () => {}, send: (s: string) => sent.push(JSON.parse(s)) } });
     const set = (n: number | 'default') => agentCap(mm.setAgentLimit('pc', n, 'w', 'b', '2026-12-24T08:00:00.000Z'));
     for (const n of [1, 3, 7, 64]) assert.equal(set(n), n);
     assert.equal(set('default'), 6);
