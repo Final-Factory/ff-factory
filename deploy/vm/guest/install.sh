@@ -106,6 +106,8 @@ Unattended-Upgrade::Package-Blacklist {
   "tailscale$";
 };
 EOF
+# The upgrade's needrestart leaves the portal's services and tailscaled running (w11015).
+write_file /etc/needrestart/conf.d/53-fff.conf 0644 <"$here/needrestart.conf" >/dev/null
 
 log "3/10 packages"
 # zstd and bzip2: fffctl migrate unpacks BEAST's copy with them (w517).

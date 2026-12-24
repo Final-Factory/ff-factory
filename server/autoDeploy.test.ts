@@ -28,6 +28,9 @@ function world(t: TestContext, over: { enabled?: boolean; busy?: string[]; ci?: 
     ci: over.ci ?? ({ state: 'green', text: 'all green' } as CiVerdict),
     busy: over.busy ?? ([] as string[]),
     prs: [{ number: 485, title: 'Dev Drive status' }] as BatchPr[],
+    /** What of an update is still going (w11015); a throw when it cannot be read. */
+    underway: (() => []) as () => string[],
+    warned: [] as string[],
     requests: [] as { ref: string; reason: string; drainMinutes: number }[],
     told: [] as [string, string][],
     holds: [] as DeployHold[],
@@ -40,7 +43,9 @@ function world(t: TestContext, over: { enabled?: boolean; busy?: string[]; ci?: 
       enabled: () => w.enabled,
       running: () => w.running,
       github: { head: async () => w.head, ci: async () => w.ci, prsBetween: async () => w.prs },
-      busy: () => w.busy,
+      busy: () => [...w.busy, ...(fs.existsSync(path.join(dir, 'update.prepared.json')) ? ['an update is built and waits for its restart'] : [])],
+      underway: () => w.underway(),
+      warn: (text) => void w.warned.push(text),
       request: (o) => void w.requests.push(o),
       peopleOf: (n) => w.people[n] ?? [],
       ...(over.urgentOf ? { urgentOf: over.urgentOf } : {}),
@@ -299,4 +304,162 @@ test('w10807: non-urgent PR still waits the full 15-min quiet window when urgent
   w.now += 13 * MIN;
   await ad.tick();
   assert.equal(w.requests.length, 1, 'deploys normally after 15 min');
+});
+
+/** w11015: a deploy of A asked for, in a portal that then restarts: `make()` is the next portal. */
+async function asked(t: TestContext) {
+  const x = world(t);
+  await x.ad.tick();
+  x.w.now += 15 * MIN;
+  await x.ad.tick();
+  assert.equal(x.w.requests.length, 1);
+  return { ...x, prepared: path.join(x.w.dir, 'update.prepared.json') };
+}
+
+test('w11015: a restart before the switch: the next portal clears the deploy and deploys the newest main within minutes', async (t) => {
+  const { w, make, prepared } = await asked(t);
+  fs.writeFileSync(prepared, JSON.stringify({ sha: A }));
+  w.now += 2 * MIN; // built and draining, then something else restarts the portal: still on OLD
+  w.head = B;
+  const next = make();
+  await next.tick();
+  assert.equal(next.pending(), false, 'cleared at the first look, not after 90 minutes');
+  assert.equal(fs.existsSync(prepared), false, 'the left-over release holds up nothing');
+  assert.equal(next.state.history[0]!.outcome, 'interrupted');
+  assert.deepEqual(next.state.failed, [], 'the commit itself is not blamed');
+  assert.equal(w.lines.filter((l) => /did not land: the portal restarted in the middle of it, still on 1111111a*, and no updater is running \(1 in a row\)/.test(l)).length, 1, w.lines.join('\n'));
+  assert.deepEqual(w.warned, []);
+  w.now += 2 * MIN;
+  await next.tick();
+  assert.deepEqual(w.requests.map((r) => r.ref), [A, B], 'the newest main goes out 2 minutes later');
+  await next.tick();
+  assert.equal(w.requests.length, 2, 'one at a time');
+  assert.ok(next.pending(), 'its own deploy is waited for, not taken for a cut-off one');
+});
+
+test('w11015: after a cut-off deploy, green CI and idle coordinators are still needed', async (t) => {
+  const { w, make } = await asked(t);
+  w.busy = ['Ben (orchestrator) is mid-turn'];
+  const next = make();
+  await next.tick();
+  w.now += 5 * MIN;
+  await next.tick();
+  assert.equal(w.requests.length, 1);
+  w.busy = [];
+  w.ci = { state: 'running', text: 'still running' };
+  await next.tick();
+  assert.equal(w.requests.length, 1);
+  w.ci = { state: 'green', text: 'green' };
+  await next.tick();
+  assert.deepEqual(w.requests.map((r) => r.ref), [A, A], 'the same commit goes again when main has not moved');
+});
+
+test('w11015: a restart during the switch: the new commit runs and is being verified, and nothing is cleared', async (t) => {
+  const { w, make } = await asked(t);
+  w.now += 3 * MIN;
+  w.running = A.slice(0, 7);
+  w.underway = () => ['it is still being verified'];
+  const next = make();
+  await next.tick();
+  assert.ok(next.pending(), 'left to the verification');
+  // The verification fails and fff-update rolls back: failed as ever, and not tried again.
+  w.running = OLD.slice(0, 7);
+  w.underway = () => [];
+  fs.writeFileSync(path.join(w.dir, 'update.result.json'), JSON.stringify({ ok: false, ref: A, error: 'rolled back', at: new Date(w.now).toISOString() }));
+  const back = make();
+  await back.tick();
+  assert.equal(back.state.history[0]!.outcome, 'failed');
+  w.now += 60 * MIN;
+  await back.tick();
+  await back.tick();
+  assert.equal(w.requests.length, 1, 'a rolled-back commit is not deployed again');
+});
+
+test('w11015: a restart after a successful switch is a normal deploy', async (t) => {
+  const { w, make } = await asked(t);
+  w.now += 4 * MIN;
+  w.running = A.slice(0, 7);
+  verified(w.dir, A, w.now);
+  const next = make();
+  await next.tick();
+  assert.equal(next.pending(), false);
+  assert.equal(next.state.history[0]!.outcome, 'deployed');
+  assert.equal(next.state.interrupted, undefined);
+  assert.equal(w.told.length, 1);
+});
+
+test('w11015: an updater still running, or one that cannot be asked about, is waited for; the 90-minute limit stays', async (t) => {
+  const { w, make, prepared } = await asked(t);
+  fs.writeFileSync(prepared, '{}');
+  w.underway = () => ['fff-update is building a release'];
+  const next = make();
+  await next.tick();
+  assert.ok(next.pending());
+  assert.ok(fs.existsSync(prepared), 'its release is left alone');
+  assert.match(next.state.waiting ?? '', /still going: fff-update is building a release/);
+  w.underway = () => {
+    throw new Error('systemctl: timed out');
+  };
+  w.now += 5 * MIN;
+  await next.tick();
+  assert.ok(next.pending(), 'not known: never two updates at once');
+  assert.match(next.state.waiting ?? '', /could not be read \(systemctl: timed out\)/);
+  assert.equal(w.requests.length, 1);
+  w.now += 86 * MIN;
+  await next.tick();
+  assert.equal(next.pending(), false);
+  assert.equal(next.state.history[0]!.outcome, 'failed', 'the backstop');
+  // The other way it ends: the updater is gone and the portal did not move.
+  const second = await asked(t);
+  second.w.underway = () => ['fff-update is building a release'];
+  const after = second.make();
+  await after.tick();
+  second.w.underway = () => [];
+  second.w.now += MIN;
+  await after.tick();
+  assert.equal(after.state.history[0]!.outcome, 'interrupted', 'looked at again at each pass');
+});
+
+test('w11015: a commit that never gets the portal onto it is tried 3 times, then given up with a warning; the next commit goes', async (t) => {
+  const { w, make } = await asked(t);
+  let ad = make();
+  for (let i = 0; i < 20; i++) {
+    await ad.tick();
+    w.now += MIN;
+    ad = make(); // every minute the portal starts again, still on OLD
+  }
+  assert.deepEqual(w.requests.map((r) => r.ref), [A, A, A], 'bounded');
+  assert.equal(w.warned.length, 1);
+  assert.match(w.warned[0]!, /3 in a row ended with the portal restarted before the switch, the last one aaaaaaa1b/);
+  assert.deepEqual(ad.state.failed, [A]);
+  assert.ok(w.lines.some((l) => l.includes('WARNING: ')));
+  w.head = B;
+  await ad.tick();
+  w.now += 15 * MIN;
+  await ad.tick();
+  assert.equal(w.requests.at(-1)!.ref, B);
+  w.running = B.slice(0, 7);
+  verified(w.dir, B, w.now);
+  await make().tick();
+  const saved = JSON.parse(fs.readFileSync(path.join(w.dir, AUTO_DEPLOY_FILE), 'utf8'));
+  assert.equal(saved.interrupted, undefined, 'a deploy that lands starts the count again');
+});
+
+test('w11015: a left-over release with no automatic deploy pending (an update by hand cut off) is let go at the start, one in use is not', async (t) => {
+  const { w, make, ad } = world(t);
+  const prepared = path.join(w.dir, 'update.prepared.json');
+  await ad.tick();
+  fs.writeFileSync(prepared, '{}');
+  await ad.tick();
+  assert.ok(fs.existsSync(prepared), 'built while this portal ran: its drain is under way');
+  w.underway = () => ['a restart is pending (update)'];
+  const next = make();
+  w.now += 15 * MIN;
+  await next.tick();
+  assert.ok(fs.existsSync(prepared));
+  assert.equal(w.requests.length, 0, 'one update at a time');
+  w.underway = () => [];
+  await next.tick();
+  assert.equal(fs.existsSync(prepared), false);
+  assert.equal(w.requests.length, 1);
 });

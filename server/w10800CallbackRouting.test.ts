@@ -399,6 +399,7 @@ test('w10800: AutoDeploy and MachineRollout route portal-wide events to personal
       prsBetween: async () => [{ number: 999, title: 'fix', sha: nextSha }],
     },
     busy: async () => [],
+    underway: () => [],
     request: () => undefined,
     peopleOf: () => [BEN, CARA],
     tell: (person, text) => void sessions.send(o.personalFor(person, o.holdsPortal(person.userId)).info.id, text, 'system', undefined, { requestedBy: person }),

@@ -639,6 +639,14 @@ turns it on, without the CUDA wheels (w570; measurements and the choice of model
   because data formats move forward: `durable.ts`'s versions cover crashes, not downgrades.
 - **Node and gh** update through unattended-upgrades (their repositories are added to its origins with
   `site=` patterns *(sourced: unattended-upgrades README)*), Node within its major version (`node_24.x`).
+- **Restarts after an upgrade** (w11015): `needrestart` restarts the services that use a replaced library.
+  `/etc/needrestart/conf.d/53-fff.conf` (`deploy/vm/guest/needrestart.conf`) keeps it off `fff-*` and `tailscaled`, which
+  take the new library at the nightly restart at 12:00 UTC. The portal was restarted at 11:01:12 UTC on 2026-12-24, in the
+  daily upgrade's window and in the same second as `systemd-resolved`, in the middle of a deploy. That it was needrestart
+  is an inference: the package logs are not in `portal_logs`. Since then `fff-portal.service`'s `ExecStop`
+  (`fff-stop-note`) writes one journal line at every stop systemd is asked for: which of `systemctl`, `needrestart`,
+  `apt`, `dpkg` and `fffctl` were running, with their parents, and the last package change
+  (`portal_logs {source: "journal", grep: "fff-stop-note"}`).
 - **Tailscale** updates only in the nightly restart (w2474): `fffctl prepare-shutdown` upgrades the package after the
   portal has stopped, so tailscaled's restart falls in the downtime. unattended-upgrades holds it back
   (`Package-Blacklist` in `53fff-third-party`) and Tailscale's own auto-update is off (`tailscale set

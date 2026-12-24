@@ -710,11 +710,22 @@ deploy`, `sudo fffctl update`) still works as before, on Lothsahn's or Ben's own
      daemon in the middle, so no deploy starts until the plan is done (a plan ends by itself 3 hours after it was due). The
      game's own release lane runs on FFBox's CI and needs the portal for nothing.
    - **A restart or update already under way**: a drain pending, `update.wanted`, `update.prepared.json` or
-     `update.verifying.json` present, `fff-update.service` active, or the last deploy's machine rollout not yet reported.
+     `update.verifying.json` present, `fff-update.service` running (a oneshot unit is `activating` while it runs, which
+     `systemctl is-active` does not count), or the last deploy's machine rollout not yet reported.
 5. **The deploy.** It writes `data/update.wanted` with `ref` (the commit whose CI it read), `auto: true` and a 30-minute
    drain: from there it is `fffctl update`'s path. `fff-update request` builds exactly that commit, refusing one that is
    not on `origin/main` (`prepare --on-branch`), runs its system setup, then asks the server for the drain and restart;
    `fff-health` verifies the new code and `fff-update` rolls back by itself when it does not answer.
+   **A restart in the middle of a deploy** (w11015): a portal that starts with a deploy pending compares its own commit with
+   it. The same commit: the verification settles it. Another commit: it asks what of the update is still going
+   (`update.wanted`, `fff-update.service`, `restart.request`, a drain, `update.request`, `update.verifying.json`). Anything
+   going, or a `systemctl` that does not answer: it waits and looks again each minute, and the 90-minute limit stays as the
+   backstop. Nothing going: the deploy is recorded as `interrupted` with one log line, the left-over `update.prepared.json`
+   is removed, and `main`'s newest commit goes out after the short quiet wait (`urgentQuietMinutes`, 2), with green CI and
+   idle coordinators as ever. After 3 in a row the commit counts as failed and the owner gets a warning; the count starts
+   again when a deploy lands. A commit that switched and did not answer is rolled back and never retried, as before. On
+   2026-12-24 a restart at 11:01:12 UTC, 49 s into a drain, blocked every deploy instead: the pending deploy was waited for
+   90 minutes, and `update.prepared.json` held deploys with no limit at all.
 6. **The record.** `data/auto-deploy.json` (`portal_logs` source `auto_deploy`): what it waits for now, the deploy asked
    for and the last 50, each with its commit, the commit before, the pull requests, why it went then, the outcome and who
    was told. The deploy itself is recorded where every deploy is: `update.result.json` (`update_result`),
