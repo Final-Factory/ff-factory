@@ -224,6 +224,8 @@ export interface AdmissionVerdict {
   roomGB: number;
   pendingGB: number;
   warnGB: number;
+  /** w10337: it fits only because no other build is writing: what is free is under what builds here measured. */
+  alone?: boolean;
   /** The numbers, for the log, the taker and the refusal. */
   text: string;
 }
@@ -242,12 +244,12 @@ export function judgeAdmission(i: AdmissionInput): AdmissionVerdict {
   const roomGB = i.freeGB - pending - warnGB;
   // w10337: with no other build writing, the rule for every computer lets a build in: a computer that cannot be cleaned up to its
   // measured figure would else refuse FFU work until that figure is a fortnight old, since a refused take measures nothing.
-  const alone = pending <= 0 && need() <= roomGB + 1e-9;
+  const alone = pending <= 0 && needGB > roomGB + 1e-9 && need() <= roomGB + 1e-9;
   const fits = needGB <= 0 || needGB <= roomGB + 1e-9 || alone; // w8948: a tie exact in GB but not in floats fits
   const target = i.fresh ? 'a new slot, no target' : `target ${i.target.whole ? '' : 'at least '}${i.target.gb.toFixed(1)} GB${i.ownBranch ? ', its own branch' : ''}`;
   const others = i.others.length ? `${n1(pending)} GB the other holders' builds still have to write (${i.others.map((o) => `${o.slot} ${n1(o.gb)}`).join(', ')})` : 'no other build writing';
-  const text = `needs ${tenth(needGB, !fits)} GB, ${tenth(i.freeGB, fits)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n1(warnGB)} GB; ${tenth(roomGB, fits)} GB left for it; ${i.measuredGB ? `builds here added ${i.measuredGB} GB (measured${alone && needGB > roomGB + 1e-9 ? ', more than is left, but no other build is writing' : ''}); ` : ''}a cold build is ${FFU_COLD_BUILD_GB} GB, a hand-over to another branch ${FFU_HANDOVER_GB} GB or more and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3 and, for the other branch, m5; a guess elsewhere)`;
-  return { fits, needGB, roomGB, pendingGB: pending, warnGB, text };
+  const text = `needs ${tenth(needGB, !fits)} GB, ${tenth(i.freeGB, fits)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n1(warnGB)} GB; ${tenth(roomGB, fits)} GB left for it; ${i.measuredGB ? `builds here added ${i.measuredGB} GB (measured${alone ? ', more than is left, but no other build is writing' : ''}); ` : ''}a cold build is ${FFU_COLD_BUILD_GB} GB, a hand-over to another branch ${FFU_HANDOVER_GB} GB or more and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3 and, for the other branch, m5; a guess elsewhere)`;
+  return { fits, needGB, roomGB, pendingGB: pending, warnGB, ...(alone ? { alone } : {}), text };
 }
 
 /** The line take-sweep.log gets for every hand-over judged (and the taker, when it would wait). */

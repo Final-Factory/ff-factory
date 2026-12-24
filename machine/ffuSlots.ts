@@ -313,7 +313,7 @@ export interface FfuSlotDeps {
    * target, and take-sweep.log). `canAsk`: a take refused here may ask the daemon's first clean-up step once (ffu-slot's
    * main does, outside the lock, then looks again); `refused` and `asked` are that exchange's marks.
    */
-  admission?: { mode: () => AdmissionMode; sizeOf?: (dir: string) => TargetSize; log?: (line: string) => void; canAsk?: boolean; refused?: boolean; asked?: boolean; askLogged?: boolean; waitUntil?: number; judged?: { slot: string; gb: number; targetGB: number; whole: boolean } };
+  admission?: { mode: () => AdmissionMode; sizeOf?: (dir: string) => TargetSize; log?: (line: string) => void; canAsk?: boolean; refused?: boolean; asked?: boolean; askLogged?: boolean; /** w10337: refused only until the clean-up was asked once. */ alone?: boolean; waitUntil?: number; judged?: { slot: string; gb: number; targetGB: number; whole: boolean } };
   /**
    * w8597: the command lines of the machine's running processes, or undefined when they cannot be read (slotInUse then
    * frees nothing on the shorter limits). Read at most once per call that needs it; absent (tests): not readable.
@@ -2152,7 +2152,9 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
   // Third review: the workers refused for disk who asked before this one (by w8597's order) wait for the same room, so while
   // any still asks only a hand-over that needs nothing (a warm slot of the own branch) goes past them. Mode on only.
   const diskAhead = mode === 'on' ? waitersAhead(d, st, true) : [];
-  const ok = (w: AdmissionVerdict) => w.fits && (!diskAhead.length || w.needGB === 0);
+  // w10337: one that fits only as the lone build asks the clean-up for the measured room first, then goes in whatever that freed.
+  const askFirst = !!a.canAsk && !a.asked;
+  const ok = (w: AdmissionVerdict) => w.fits && (!diskAhead.length || w.needGB === 0) && !(w.alone && askFirst);
   let pick = first;
   let v = judge(first);
   if (mode === 'on' && !ok(v) && cands !== 'new') {
@@ -2165,7 +2167,9 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
       break;
     }
   }
-  if (mode === 'on' && v.fits && !ok(v)) {
+  a.alone = mode === 'on' && !!v.alone && !ok(v) && !diskAhead.length;
+  if (a.alone) v = { ...v, fits: false, text: `${v.text}; the clean-up is asked for that room once, then it goes ahead` };
+  else if (mode === 'on' && v.fits && !ok(v)) {
     v = { ...v, fits: false, text: `${v.text}; ${diskAhead.length} worker(s) refused for disk asked before you and wait for that room (${diskAhead.map((w) => w.session).join(', ')})` };
   }
   if (v.fits || mode !== 'on') {
@@ -2753,14 +2757,14 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
 
 /**
  * w8726: a take the disk refused in this process (not the daemon's, which asks by itself) asks the first clean-up step once,
- * then looks again when that freed something, or when a wait is still owed: takeSlotWaiting left `waitUntil` for this, for
+ * then looks again when that freed something, when it was refused only for that ask (`alone`, w10337), or when a wait is still owed: takeSlotWaiting left `waitUntil` for this, for
  * `--wait N` and `--wait=N` alike.
  */
 export async function retakeAfterAsk(argv: readonly string[], code: number, a: FfuSlotDeps['admission'], ask: () => Promise<boolean>, again: () => number): Promise<number> {
   if (code !== 4 || argv[0] !== 'take' || !a?.refused || !a.canAsk || a.asked) return code;
   a.asked = true;
   const freed = await ask();
-  return freed || a.waitUntil !== undefined ? again() : code;
+  return freed || a.alone || a.waitUntil !== undefined ? again() : code;
 }
 
 /** Keep the told marks a refused take set. */

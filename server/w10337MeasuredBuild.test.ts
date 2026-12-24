@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DiskShort, readSlotState, releaseSlot, slotsReport, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { DiskShort, readSlotState, releaseSlot, retakeAfterAsk, slotsReport, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import { admissionNeedGB, judgeAdmission, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type TargetSize } from '../machine/ffuSlotAdmission.ts';
 import { cargoFloorGB, ffuBuildGB, ffuSlotFreeOf, ffuSlotsFullOf, isStartedBuildsWhy } from '../shared/capacity.ts';
 import { ffuRoom, ffuRoomLineGB, underFfuFloor } from './ffuFloor.ts';
@@ -86,6 +86,32 @@ test('w10337: a release records what a hand-over\'s builds added, and the next b
   assert.throws(() => takeSlot(at(root, 'more1111', now, size, { free: 47, max: 2, live: ['next1111'] }), { remote, branch: 'third' }), (e: unknown) => e instanceof DiskShort && /needs 18\.0 GB/.test(e.message));
   assert.equal(takeSlot(at(root, 'more1111', now, size, { free: 51, max: 2, live: ['next1111'] }), { remote, branch: 'third' }), 'slot2');
   assert.equal(slotsReport(at(root, '', now, size, { mode: 'warn' })).buildGB, undefined, 'takes that never wait raise no floor');
+});
+
+test('w10337: a lone build under the measured room asks the clean-up once, then goes in whatever that freed', async (t) => {
+  const { root, remote } = world(t);
+  const now = worked(root, remote, 5, { gb: 33, whole: true });
+  for (const freed of [false, true]) {
+    const s = freed ? 'more1111' : 'next1111';
+    const d = at(root, s, now, { gb: 15, whole: true }, { free: 31.7 });
+    d.admission!.canAsk = true;
+    let asks = 0;
+    const take = () => {
+      try {
+        assert.equal(takeSlot(d, { remote, branch: s }), 'slot1');
+        return 0;
+      } catch (e) {
+        assert.ok(e instanceof DiskShort, String(e));
+        assert.match(e.message, /the clean-up is asked for that room once/);
+        return 4;
+      }
+    };
+    const first = take();
+    assert.equal(first, 4);
+    assert.equal(await retakeAfterAsk(['take'], first, d.admission, async () => (asks++, freed), take), 0);
+    assert.equal(asks, 1);
+    releaseSlot(d);
+  }
 });
 
 test('w10337: new slots\' cold builds leave the figure alone', (t) => {

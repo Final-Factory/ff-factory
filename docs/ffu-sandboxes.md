@@ -698,7 +698,7 @@ Otherwise:
   (`growth` in `slots.json`: the last 12 within 14 days, those of 1 GB or more; a cold slot's builds and a size walk cut off are not written). From four on,
   their upper quartile, at most 24 GB, is what a take needs when that is more than the 14 GB (new or cold slot) or 10 GB (other
   branch) rule; a warm slot of the taker's own branch still needs nothing. The most recent odd session alone never sets it.
-  With no other build writing, a take that fits the 14 or 10 GB rule goes ahead all the same, and the next one is told of the
+  With no other build writing, a take that fits the 14 or 10 GB rule asks the clean-up for the measured room once and then goes ahead, and the next one is told of the
   whole measured figure: else a computer that cannot be cleaned up that far would refuse FFU work until the figure is a
   fortnight old. Over 14 GB the slot report carries it (`buildGB`): the clean-up's floor goes by it (at 18 GB with the 15 GB
   warning line 33 GB, not 30), and so does placement while a build started there still writes or a worker is on its way.
