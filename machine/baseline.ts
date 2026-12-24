@@ -10,12 +10,14 @@ import { agentNodeExe, agentNodePathDir } from '../server/agentNode.ts';
 import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv } from './sharedCaches.ts';
 import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
+import { execFileOffThread } from '../server/spawnThread.ts';
+import { startCheck } from '../server/startChecks.ts';
 import { pinnedAgentPython } from '../server/agentPython.ts';
 import { trustedPython } from './evidenceGate.ts';
 import { readHelperBaseline, readUnixHelpers, type EditorWhere } from './helperBaseline.ts';
 import { installHasSsh, installHelpersOf } from './installSsh.ts';
 import { readJson } from './selfUpdate.ts';
-import { LOCAL, failureDetail, psScript } from '../server/machineDeployWin.ts';
+import { LOCAL, failureDetail, scriptCommand, stdinOf } from '../server/machineDeployWin.ts';
 
 export type ProbeRun = (cmd: string, args: string[], o: { timeoutMs: number }) => Promise<{ code: number; stdout: string; stderr: string }>;
 
@@ -208,6 +210,13 @@ export function toolCommands(o: { root?: string; appDir?: string; claude?: strin
   };
 }
 
+type ToolsAsked = Parameters<typeof toolCommands>[0];
+/** toolCommands, and the file each command runs. */
+export function probeTools(o: ToolsAsked): { cmds: Record<string, [string, string[]]>; files: Record<string, string | undefined> } {
+  const cmds = toolCommands(o);
+  return { cmds, files: Object.fromEntries(Object.entries(cmds).map(([name, [cmd]]) => [name, resolveTool(cmd, o.env ?? process.env, o.platform, o.exists)])) };
+}
+
 function agentPythonCommand(root: string | undefined, appDir: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists: (p: string) => boolean, decided?: string | null): [string, string[]] {
   const dir = decided !== undefined ? (decided ?? undefined) : root || appDir ? pinnedAgentPython(root, appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined;
   if (dir) return [platform === 'win32' ? path.win32.join(dir, 'python.exe') : path.posix.join(dir, 'python3'), ['--version']];
@@ -259,11 +268,18 @@ export function toolSource(file: string, o: { root?: string; appDir?: string; ho
   return 'system';
 }
 
-/** A local PowerShell script's output; throws when it fails (the helper baseline's read, 60 s). */
-async function localPs(script: string): Promise<string> {
-  const r = await psScript(LOCAL, script, { timeoutMs: 60_000 });
-  if (r.code !== 0) throw new Error(failureDetail(r));
-  return r.stdout;
+/**
+ * A local PowerShell script's output; throws when it fails (the helper baseline's read, 60 s). On the spawn thread (w11127):
+ * ending one that ran past its time held BEAST's daemon for 12 s.
+ */
+function localPs(script: string): Promise<string> {
+  const [cmd, args] = scriptCommand(LOCAL);
+  return new Promise((resolve, reject) => {
+    execFileOffThread(cmd, args, { input: stdinOf(script), timeout: 60_000, windowsHide: true, maxBuffer: 16 << 20 }, (err, stdout, stderr) => {
+      if (!err) return resolve(stdout.replace(/\r\n/g, '\n'));
+      reject(new Error(failureDetail({ code: typeof err.code === 'number' ? err.code : -1, stdout, stderr: stderr || err.message, timedOut: err.killed === true })));
+    });
+  });
 }
 
 /**
@@ -328,7 +344,9 @@ function cfgUnity(cfg: Record<string, unknown>): EditorWhere {
 
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
 export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; node?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
-  const cmds = toolCommands(o);
+  // w11127: the stamp and link checks of the pinned tools run on a thread; a test's `exists` cannot go there.
+  const { root, appDir, claude, agentPython, rust, node, env } = o;
+  const { cmds, files } = o.exists ? probeTools(o) : await startCheck('soon', 'probeTools', { root, appDir, claude, agentPython, rust, node, env: env && { ...env }, platform: o.platform });
   // w7093 review: `helpers`, a helper read already finished (the late one a hello went without), is taken as it is, not read again.
   const helpers = o.helpers ? Promise.resolve(o.helpers) : helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env, cfgUnity(o.cfg)), o.helperWaitMs ?? 15_000);
   const entries = await Promise.all(
@@ -344,8 +362,8 @@ export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unkn
   // w7004: where each tool that ran is, as `<tool>.from` (shared/machineBaseline.ts pinnedToolsLine).
   const platform = o.platform ?? process.platform;
   const where = (file: string | undefined) => (file ? toolSource(file, { root: o.root, appDir: o.appDir, home: o.home, platform }) : undefined);
-  const froms = Object.entries(cmds).flatMap(([name, [cmd]]) => {
-    const from = where(resolveTool(cmd, o.env ?? process.env, platform, o.exists));
+  const froms = Object.entries(files).flatMap(([name, file]) => {
+    const from = where(file);
     return from ? [[`${name}.from`, from] as const] : [];
   });
   const daemonFrom = where(o.daemonExe ?? process.execPath);

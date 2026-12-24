@@ -33,6 +33,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createOnly, isLink, presentAt, removeLink } from './fsLink.ts';
+import { startCheck } from './startChecks.ts';
 
 /** The folder the daemon moved its agents from (the person's ~/.claude); set only by moveClaudeHome. */
 export const LEGACY_VAR = 'FF_CLAUDE_LEGACY_DIR';
@@ -166,17 +167,18 @@ export function ensureSlotHome(workerDir: string, slot: string, legacy: string |
 
 /**
  * w7646: ensureSlotHome without holding the event loop, for the daemon, which runs it in the background after it has
- * connected to the portal and started its tray (startSlotHomes). The same checks; the writes in the same child process,
+ * connected to the portal and started its tray (startSlotHomes). The same checks, on a thread (w11127: one realpath of them
+ * held BEAST's daemon for 109 s); the writes in the same child process,
  * spawned, and ended (with what it started) when `timeoutMs` passes or `signal` aborts.
  */
 export async function ensureSlotHomeAsync(workerDir: string, slot: string, legacy: string | undefined, o: { now?: number; medium?: string; owner?: string; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<{ dir: string; did: string[] } | undefined> {
-  const p = prepareSlotHome(workerDir, slot, legacy, o.now ?? Date.now(), o.medium, o.owner);
+  const p = await startCheck('sweep', 'prepareSlotHome', workerDir, slot, legacy, o.now ?? Date.now(), o.medium, o.owner);
   if (p?.work) p.did.push(...(await inSlotHomeAsync(p.work, { timeoutMs: o.timeoutMs, signal: o.signal })));
   return p && { dir: p.dir, did: p.did };
 }
 
-/** ensureSlotHome's checks, made here (cheap); `work` is what the child must do, when there is anything. */
-function prepareSlotHome(workerDir: string, slot: string, legacy: string | undefined, now: number, medium?: string, owner?: string): { dir: string; did: string[]; work?: SlotHomeWork } | undefined {
+/** ensureSlotHome's checks; `work` is what the child must do, when there is anything. */
+export function prepareSlotHome(workerDir: string, slot: string, legacy: string | undefined, now: number, medium?: string, owner?: string): { dir: string; did: string[]; work?: SlotHomeWork } | undefined {
   const dir = slotClaudeDir(workerDir, slot);
   if (!dir) return undefined;
   const did: string[] = [];
@@ -1023,7 +1025,7 @@ export async function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slot
         if (!made) line = `${s} (not a folder name, stays shared)`;
         else {
           const did = made.did.length ? `; ${made.did.join(', ')}` : '';
-          line = `${s} ${slotHomeReady(made.dir, worker) ? 'ready' : 'waits on the agent tools publish for its plugins'}${did}`;
+          line = `${s} ${(await startCheck('sweep', 'slotHomeReady', made.dir, worker)) ? 'ready' : 'waits on the agent tools publish for its plugins'}${did}`;
         }
       } catch (e) {
         line = `${s} could not be made (${(e as Error).message}), stays shared`;

@@ -23,6 +23,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { RpcRefused, type Caller } from "./daemonRpc.ts";
 import { run } from "../server/proc.ts";
+import { startCheck } from "../server/startChecks.ts";
 import { parseStartTimes, startTimePids, startTimesQuery } from "./processStart.ts";
 import { PLAYER_CACHE_ENTRY } from "./playerCache.ts";
 import { isLightId } from "./lightFolders.ts";
@@ -778,37 +779,48 @@ export function playersBroker(d: PlayersBrokerDeps): {
   };
   const sweepLeases = async () => {
     let removed = 0;
-    let slots: string[] = [];
-    if (!plainDirAt(players, d.root, "players")) return 0;
-    try {
-      slots = fs
-        .readdirSync(players, { withFileTypes: true })
-        .filter((e) => e.isDirectory() && !e.isSymbolicLink())
-        .map((e) => e.name);
-    } catch {
-      return 0;
-    }
-    for (const s of slots) {
-      const ld = path.join(players, s, "leases");
-      if (!plainDirAt(ld, path.join(players, s), "leases")) continue;
-      const count = () => {
-        try {
-          return fs.readdirSync(ld).filter((n) => n.endsWith(".json")).length;
-        } catch {
-          return 0;
-        }
-      };
-      if (!count()) continue;
+    for (const s of await startCheck("sweep", "playerSlots", d.root)) {
+      const slotDir = path.join(players, s);
+      if (!(await startCheck("sweep", "holdsLeases", slotDir))) continue;
+      const count = () => leaseCount(path.join(slotDir, "leases"));
       // in the broker's one queue, so an install or launch in that slot never reads it half-swept
       removed += await serial(async () => {
         const before = count();
-        await liveLeases(path.join(players, s));
+        await liveLeases(slotDir);
         return Math.max(0, before - count());
       });
     }
     return removed;
   };
   return { handlers, sweepLeases };
+}
+
+const leaseCount = (dir: string): number => {
+  try {
+    return fs.readdirSync(dir).filter((n) => n.endsWith(".json")).length;
+  } catch {
+    return 0;
+  }
+};
+
+/** The player slots in `<root>/players`; none when that is a link or cannot be read. */
+export function playerSlots(root: string): string[] {
+  const players = path.join(root, "players");
+  if (!plainDirAt(players, root, "players")) return [];
+  try {
+    return fs
+      .readdirSync(players, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.isSymbolicLink())
+      .map((e) => e.name);
+  } catch {
+    return [];
+  }
+}
+
+/** Whether player slot `slotDir` holds a lease in a leases folder of its own, not a link. */
+export function holdsLeases(slotDir: string): boolean {
+  const dir = path.join(slotDir, "leases");
+  return plainDirAt(dir, slotDir, "leases") && leaseCount(dir) > 0;
 }
 
 /** The environment a broker-started player gets: no credential (editorEnv.ts's rule), the display, the sandbox's data root. */

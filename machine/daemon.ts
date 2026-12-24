@@ -4,6 +4,8 @@
 // everything they record back.
 //
 //   node machine/daemon.ts [config.json]      (default <home>/.ff-factory/daemon.json; a deploy passes it)
+import { onSlowCheck } from '../server/checkLane.ts';
+import { startCheck } from '../server/startChecks.ts';
 import { offLoop } from '../server/fsChecks.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -5073,6 +5075,7 @@ export class Daemon {
     if (this.baselineRereading || this.ws?.readyState !== WebSocket.OPEN) return;
     this.baselineRereading = true;
     try {
+      await this.lookAtPinnedRust();
       const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
@@ -5303,23 +5306,42 @@ export class Daemon {
     const terminalWindowsPromise = probeTerminalWindows();
     let probed = this.helloProbes;
     if (!probed || Date.now() - probed.at > HELLO_PROBE_TTL_MS) {
+      // w11127: the baseline's file checks run on a thread, where one may take a minute on a busy computer; the hello does
+      // not wait for that, and the baseline follows it.
+      let probedBaseline = false;
+      const probing = this.lookAtPinnedRust()
+        .then(() => probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }))
+        .catch((e: Error) => {
+          log(`machine baseline (w6603): ${e.message}`);
+          return undefined;
+        })
+        .finally(() => (probedBaseline = true));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<undefined>((done) => (timer = setTimeout(done, HELLO_BASELINE_MS, undefined)));
       // w6603: the claude its agents run (the SDK's own when none is configured), and the machine baseline beside it.
       const [osv, claude, baseline] = await Promise.all([
         process.platform === 'darwin' ? run('sw_vers', ['-productVersion'], { timeoutMs: 5000 }) : Promise.resolve({ code: -1, stdout: '', stderr: '' }),
         run(agentClaude(this.agentClaude()), ['--version'], { timeoutMs: 15000 }),
-        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }).catch((e: Error) => {
-          log(`machine baseline (w6603): ${e.message}`);
-          return undefined;
-        }),
+        Promise.race([probing, late]),
       ]);
       // A failed probe (claude missing or timed out) is tried again on the next hello, and so is a helper read that had
       // not finished (w6913: kept, the portal would go an hour without it).
       this.helloProbes = claude.code === 0 && baseline?.flags['install.helpers'] !== 'pending' ? { at: Date.now(), osv, claude, baseline } : undefined;
       probed = { at: Date.now(), osv, claude, baseline };
+      clearTimeout(timer);
+      if (!probedBaseline) {
+        this.helloProbes = undefined;
+        log(`machine baseline (w11127): not done after ${HELLO_BASELINE_MS / 1000} s; the hello goes without it`);
+        void probing.then((b) => {
+          if (!b) return;
+          this.resentBaseline = { at: Date.now(), baseline: b };
+          this.send({ type: 'baseline', baseline: b });
+        });
+      }
       // w7093: the hello went without the helper read (pending, or the last read's), and the hello is sent only on connect:
       // the read, once done, goes to the portal on its own.
-      const late = helperReadInFlight();
-      if (late) void late.then((h) => this.resendBaseline(h));
+      const lateHelpers = helperReadInFlight();
+      if (lateHelpers) void lateHelpers.then((h) => this.resendBaseline(h));
     }
     const { osv, claude, baseline } = probed!;
     const [labFixtures, terminalWindows] = await Promise.all([fixtures, terminalWindowsPromise]);
@@ -7283,6 +7305,26 @@ export class Daemon {
       onFirstMiss: (why) => log(`gitleaks: the pinned gitleaks is not placed here yet (${why}); looking again each minute it is asked for`),
     },
   );
+  /** w11127: pinnedRustDecision's look, made on a thread, for the hello: its stamp check held BEAST's daemon for 5 s. */
+  private async lookAtPinnedRust(): Promise<void> {
+    if (!this.pinnedRustDue()) return;
+    const { found, why } = await startCheck('soon', 'pinnedRust', this.cfg.root, appDirOfConfig(this.cfg));
+    if (this.pinnedRustDue()) this.keepPinnedRust(found, why);
+  }
+
+  private pinnedRustDue(): boolean {
+    return this.pinnedRustMemo === undefined || (this.pinnedRustMemo === null && performance.now() - this.pinnedRustMissAt >= 60_000);
+  }
+
+  private keepPinnedRust(found: { rustc: string; cargo: string } | undefined, why: string): void {
+    const before = this.pinnedRustMemo;
+    this.pinnedRustMemo = found ?? null;
+    this.pinnedRustMissAt = performance.now();
+    this.pinnedRustWhy = found ? '' : why;
+    if (found) log(`rust: the pinned Rust ${PINNED_RUST.toolchain} at ${found.rustc} (w7004)`);
+    else if (before === undefined) log(`rust: the pinned Rust is not placed here yet (${why}); the baseline asks the PATH`);
+  }
+
   /**
    * w7004: the rustc and cargo the baseline probe runs (sharedCaches.ts pinnedRust), decided once and logged: the pinned
    * toolchain once it is placed, else undefined and the probe asks the PATH. Warn-only: nothing else runs them. The Windows
@@ -7290,15 +7332,10 @@ export class Daemon {
    * (an update restarts the daemon before its tools step places the toolchain, as agentPythonDir).
    */
   private pinnedRustDecision(): { rustc: string; cargo: string } | undefined {
-    if (this.pinnedRustMemo === undefined || (this.pinnedRustMemo === null && performance.now() - this.pinnedRustMissAt >= 60_000)) {
+    if (this.pinnedRustDue()) {
       let why = 'not found';
-      const before = this.pinnedRustMemo;
       const found = pinnedRust(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
-      this.pinnedRustMemo = found ?? null;
-      this.pinnedRustMissAt = performance.now();
-      this.pinnedRustWhy = found ? '' : why;
-      if (found) log(`rust: the pinned Rust ${PINNED_RUST.toolchain} at ${found.rustc} (w7004)`);
-      else if (before === undefined) log(`rust: the pinned Rust is not placed here yet (${why}); the baseline asks the PATH`);
+      this.keepPinnedRust(found, why);
     }
     return this.pinnedRustMemo ?? undefined;
   }
@@ -9040,11 +9077,13 @@ export class Daemon {
     if (removed.length || news) this.out({ type: 'cleanup_log', entry: { at: new Date().toISOString(), trigger: 'light-leavings', removed, kept } });
   }
 
-  /** The tool caches of light folder number `id`, once it has no folder: the next one of that number starts with fresh ones. */
-  private dropLightCache(id: string) {
-    void this.leavings?.dropCache(id).then(({ removed, kept }) => {
+  /** The tool caches of light folder number `id`, once it has no folder: the next one of that number starts with fresh ones. Resolves when they are out of its way (w11127). */
+  private dropLightCache(id: string): Promise<void> {
+    const { leavings } = this;
+    if (!leavings) return Promise.resolve();
+    return new Promise((moved) => void leavings.dropCache(id, moved).then(({ removed, kept }) => {
       if (removed.length || kept.length) log(`light folders: ${id}'s slot cache: ${kept.length ? kept.map((k) => k.why).join('; ') : 'removed'} (w10895)`);
-    }, (e: Error) => log(`light folders: ${id}'s slot cache: ${e.message} (w10895)`));
+    }, (e: Error) => log(`light folders: ${id}'s slot cache: ${e.message} (w10895)`)));
   }
 
   /** Live agents in one place: a sandbox, or outside sandboxes (standing agents, sandbox undefined). */
@@ -9696,13 +9735,12 @@ export class Daemon {
           const live = msg.op === 'create' || msg.op === 'log' ? 0 : this.liveIn(msg.sandbox);
           if (live) reply(Promise.reject(new Error(`${live} agent(s) still run in light folder ${msg.sandbox}; stop them first`)));
           else if (msg.op === 'create') {
-            this.dropLightCache(msg.sandbox);
-            reply(Promise.resolve().then(() => this.light.create(msg.sandbox)).then((text) => this.lightClones(msg.sandbox, text)));
+            reply(this.dropLightCache(msg.sandbox).then(() => this.light.create(msg.sandbox)).then((text) => this.lightClones(msg.sandbox, text)));
           }
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
             reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
-              this.dropLightCache(msg.sandbox);
+              void this.dropLightCache(msg.sandbox);
               return text;
             }));
           }
@@ -9936,6 +9974,8 @@ export async function probeTerminalWindows(): Promise<number | undefined> {
   }
 }
 
+/** How long a hello waits for the machine baseline. */
+const HELLO_BASELINE_MS = 25_000;
 /** How long a hello's OS and claude probes are reused by the next one. */
 const HELLO_PROBE_TTL_MS = 60 * 60_000;
 /** w7093: how often the daemon reads its baseline again and sends it, beside the hello's. */
@@ -9991,6 +10031,7 @@ if (isMainModule(import.meta.filename)) {
   // w6077: programs start from a thread of their own, not the loop (server/spawnThread.ts): starting one PowerShell held BEAST's
   // loop up to 35.5 s. FF_SPAWN_THREAD=off (daemon.json "env") starts them on the loop again; a thread that keeps dying does too.
   useSpawnThread(process.env.FF_SPAWN_THREAD !== 'off', (line) => log(line));
+  onSlowCheck((line) => log(line));
   useWinProcs(appDirOfConfig(cfg), (line) => log(line));
   // w8616: a home walk's folder read that does not answer (a macOS privacy check) is said in the log and passed over.
   useHomeWalkLog((line) => log(line));
