@@ -28,10 +28,10 @@ const STANDBY_MSG = `timed out: ${STANDBY} after 240s`;
 /** One recorded gate run: when GitHub created it, when it finished, and what the test did in it. */
 interface Rec { run: number; pr?: number; branch: string; created: string; finished: string; ok: boolean; source?: 'pr-gate' | 'master-batch'; name?: string; message?: string; sha?: string; mode?: string }
 /** A pull request as GitHub has it. */
-interface Pr { branch: string; head: string; files?: string[]; patch?: string; merged?: string; sha?: string; title?: string; mergeable?: boolean; draft?: boolean; gate?: 'success' | 'failure' }
+interface Pr { branch: string; head: string; files?: string[]; patch?: string; merged?: string; sha?: string; title?: string; mergeable?: boolean; draft?: boolean; gate?: 'success' | 'failure'; base?: string }
 
 /** A repo's day: its test history filled in as runs finish, GitHub as it stood at `now`, and the trunk watch looking at it. */
-function day(t: { after: (fn: () => void | Promise<void>) => void }, c: RepoCi, o: { start: string; test: string; recs: Rec[]; prs?: Record<number, Pr>; blind?: boolean }) {
+function day(t: { after: (fn: () => void | Promise<void>) => void }, c: RepoCi, o: { start: string; test: string; recs: Rec[]; prs?: Record<number, Pr>; blind?: boolean; jobs?: Record<number, Record<string, string>>; onTrunk?: string[] }) {
   const { store, o: orch } = setup(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w10270-'));
   const th = new TestHistory({ dataDir: dir });
@@ -43,6 +43,7 @@ function day(t: { after: (fn: () => void | Promise<void>) => void }, c: RepoCi, 
   const live: ActionsRun[] = [];
   const cancelled: number[] = [];
   const log: string[] = [];
+  const logReads: number[] = [];
   const added = new Set<number>();
   const landed = () => Object.values(prs).filter((p) => p.merged && ms(p.merged) <= now).sort((a, b) => ms(b.merged!) - ms(a.merged!));
   const files = (p?: Pr) => [{ filename: 'x', patch: p?.patch ?? '' }];
@@ -61,7 +62,13 @@ function day(t: { after: (fn: () => void | Promise<void>) => void }, c: RepoCi, 
       cancelled.push(Number(m[1]));
       return ok({});
     }
-    if ((m = /\/actions\/runs\/(\d+)\/jobs/.exec(url))) return ok({ jobs: [] });
+    // Its jobs by name, each with its log's lines ('' for a log GitHub does not have).
+    if ((m = /\/actions\/runs\/(\d+)\/jobs/.exec(url))) return ok({ jobs: Object.keys(o.jobs?.[Number(m[1])] ?? {}).map((name, i) => ({ id: Number(m![1]) * 10 + i, name, status: 'completed', conclusion: 'failure' })) });
+    if ((m = /\/actions\/jobs\/(\d+)(\d)\/logs$/.exec(url))) {
+      logReads.push(Number(m[1]));
+      const text = Object.values(o.jobs?.[Number(m[1])] ?? {})[Number(m[2])];
+      return text ? { code: 0, stdout: text, stderr: '' } : no;
+    }
     if ((m = /\/actions\/runs\/(\d+)$/.exec(url))) {
       const r = runs().find((x) => x.id === Number(m![1]));
       return r ? ok(r) : no;
@@ -79,7 +86,7 @@ function day(t: { after: (fn: () => void | Promise<void>) => void }, c: RepoCi, 
       if (!p) return no;
       const merged = !!p.merged && ms(p.merged) <= now;
       // As GitHub answers: a merged pull request's state is "closed", never "merged".
-      return ok({ state: merged ? 'closed' : 'open', merged, merged_at: merged ? p.merged : null, merge_commit_sha: p.sha ?? null, draft: p.draft ?? false, mergeable: merged ? null : (p.mergeable ?? true), head: { sha: p.head, ref: p.branch } });
+      return ok({ state: merged ? 'closed' : 'open', merged, merged_at: merged ? p.merged : null, merge_commit_sha: p.sha ?? null, draft: p.draft ?? false, mergeable: merged ? null : (p.mergeable ?? true), head: { sha: p.head, ref: p.branch }, base: { ref: p.base ?? c.trunk } });
     }
     if (/\/commits\?.*path=/.test(url)) {
       const file = new URLSearchParams(url.split('?')[1]).get('path')!;
@@ -89,6 +96,7 @@ function day(t: { after: (fn: () => void | Promise<void>) => void }, c: RepoCi, 
     if (/\/commits\?/.test(url)) return ok([...landed().map((p, i, a) => ({ sha: p.sha, parents: [{ sha: a[i + 1]?.sha ?? 'root' }], commit: { committer: { date: p.merged } } })), { sha: 'root', parents: [], commit: { committer: { date: '2026-12-22T00:00:00Z' } } }]);
     if (url.endsWith(`/commits/${c.trunk}`)) return ok({ sha: landed()[0]?.sha ?? 'root000000' });
     if ((m = /\/commits\/(\w+)$/.exec(url))) return ok({ files: files(Object.values(prs).find((p) => p.sha === m![1])) });
+    if (o.onTrunk?.some((sha) => url.includes(`/compare/${sha}...${c.trunk}`))) return ok({ status: 'ahead', behind_by: 0 });
     if (/\/compare\//.test(url)) return ok({ status: 'diverged', behind_by: 1, files: [] });
     return no;
   };
@@ -127,7 +135,7 @@ function day(t: { after: (fn: () => void | Promise<void>) => void }, c: RepoCi, 
     }
   };
   const request = (id: string, more: Partial<WorkItem>) => store.putWork({ id, title: id, brief: '', repo: c.repo, priority: 'normal', keys: [], requestedBy: { userId: 'lothsahn', displayName: 'Lothsahn' }, requesters: [], humanAsked: true, status: 'active', createdAt: iso(now), updatedAt: iso(now), sessionIds: [], overlaps: [], asks: 0, log: [], ...more } as WorkItem);
-  return { store, orch, holds, holding, until, recs, live, cancelled, log, request, now: () => now };
+  return { store, orch, holds, holding, until, recs, live, cancelled, log, logReads, request, now: () => now };
 }
 
 // The recorded runs of no_battle_zones on 2026-12-22 that decide it, by GitHub's created_at and the history's finish.
@@ -504,4 +512,81 @@ test('w10855 osOfMode, failureNames, failForOwnReasons', () => {
   assert.equal(failForOwnReasons([f('a', 'one'), f('b', 'one'), f('c', 'two')]), false, 'two alike');
   assert.equal(failForOwnReasons([f('a', 'one'), f('a', 'two')]), false, 'one branch says nothing');
   assert.equal(failForOwnReasons([f('a'), f('b')]), false);
+});
+
+// w11144: the three gate runs of 2026-12-24 whose crosscheck failures were filed as w11137 "fails now and then". Run, branch,
+// times and log lines are GitHub's (timestamps off); the passes between them are made up, as any two other branches' are.
+const GOLDEN = 'ffu-headless/crosscheck_golden::the_gate_crosscheck_every_scenario_matches_its_golden_trace_at_one_thread';
+const goldenMsg = (thread: number, runner: string, rest: string) =>
+  `thread 'crosscheck_golden::the_gate_crosscheck_every_scenario_matches_its_golden_trace_at_one_thread' (${thread}) panicked at crates/ffu-headless/tests/it/crosscheck_golden.rs:136:5:\n1 of 35 scenarios differ from their golden trace or across thread counts (1). A change meant to move a trace declares a per-PR re-pin (\`ffu-headless crosscheck --scenario <name> --threads 1 --golden golden/crosscheck --repin <request-or-branch-id> --reason "<why>"\`) instead of editing golden/crosscheck/*.csv directly (w10759), and proves the cause in its pull request:\nworld-ff1 (exit status: 1):\n##[error]world-ff1 on linux/x86_64 (${runner}) at 4 threads differs from golden/crosscheck/world-ff1.csv at ${rest}`;
+const GOLDEN_FAILS: Rec[] = [
+  { run: 51616625104, pr: 3436, branch: 'w10677-raid-notice', created: '2026-12-24T15:38:40Z', finished: '2026-12-24T16:24:57Z', ok: false, mode: 'gate-Linux', message: goldenMsg(26645, 'ffghr-loth2400-ffu3-d2e71b18', 'tick 3: e2bfa0d2e2cc0ecb where 25a6e585093a1ba8 was expected') },
+  { run: 51621621485, pr: 3448, branch: 'w10295-signal-per-grid', created: '2026-12-24T16:08:52Z', finished: '2026-12-24T17:46:49Z', ok: false, mode: 'gate-Linux', message: goldenMsg(26363, 'ffghr-loth2400-ffu1-6c59a1b3', 'tick 7: bc5ab05ef3893588 where 0c6efd6d503b6deb was expected') },
+  { run: 51622061281, pr: 3439, branch: 'w10603-own-share', created: '2026-12-24T16:11:31Z', finished: '2026-12-24T16:51:05Z', ok: false, mode: 'gate-Linux', message: goldenMsg(747618, 'ffu-biscuit', 'tick 3: c69509196982aac6 where 7c806b43c63cae24 was expected') },
+];
+const GOLDEN_RECS: Rec[] = [
+  ...GOLDEN_FAILS,
+  { run: 51617000001, pr: 3401, branch: 'other-a', created: '2026-12-24T15:50:00Z', finished: '2026-12-24T16:30:00Z', ok: true, mode: 'gate-Linux' },
+  { run: 51617000002, pr: 3402, branch: 'other-b', created: '2026-12-24T16:00:00Z', finished: '2026-12-24T16:40:00Z', ok: true, mode: 'gate-Linux' },
+];
+const flakyItem = (verdict: string, run: number) => `FFU-FLAKY {"test": "${GOLDEN}", "verdict": "${verdict}", "blocks": true, "crate": "crates/ffu-headless", "where": "pull_request", "job": "gate", "os": "Linux", "run_url": "https://github.com/Final-Factory/ffu/actions/runs/${run}"}`;
+const broken = (run: number, tip: string) => [`run_tests_parallel: rerun alone: ${GOLDEN}: FAILED (broken)`, flakyItem('broken', run), `##[error]${GOLDEN} failed again when it ran alone: a real break`, `inherited: 1 failing tests; each runs at main's tip ${tip} (the merge's first parent)`];
+const ownLog = (run: number, tip: string) => [...broken(run, tip), `##[error]${GOLDEN} passes at main's tip ${tip}: this pull request breaks it.`].join('\n');
+const inheritedLog = (run: number, tip: string) => [...broken(run, tip), `##[warning]${GOLDEN} fails at main's tip ${tip} too: main is red on it, not this pull request. Main's batch and its culprit job own the fix.`].join('\n');
+const passedLog = (run: number) => [`run_tests_parallel: rerun alone: ${GOLDEN}: passed (flaky)`, flakyItem('flaky', run)].join('\n');
+const GOLDEN_JOBS = {
+  51616625104: { gate: ownLog(51616625104, 'f3a3b97a93') },
+  51621621485: { 'gate-linux': ownLog(51621621485, 'fc6dadd879') },
+  51622061281: { gate: inheritedLog(51622061281, '5bb70a6bd0') },
+};
+const goldenDay = (t: Parameters<typeof day>[0], o: Partial<Parameters<typeof day>[2]> = {}) =>
+  day(t, ffu, { start: '2026-12-24T16:20:00Z', test: GOLDEN, recs: GOLDEN_RECS, prs: { 3439: { branch: 'w10603-own-share', head: '1c58668d88', base: 'w10261-import-mobile-stations' } }, jobs: GOLDEN_JOBS, ...o });
+
+test('w11144 replay: three pull requests whose own changes break the golden trace get no "fails now and then" request', async (t) => {
+  const d = goldenDay(t);
+  await d.until('2026-12-24T18:10:00Z');
+  assert.deepEqual([...d.store.work.values()].map((w) => w.title), []);
+  assert.equal(d.holds().length, 0);
+  assert.deepEqual([...d.logReads].sort(), [51616625104, 51621621485, 51622061281], 'each log is read once, not every look');
+});
+
+test('w11144: a base that was retargeted to main still counts as stacked while main does not have its commit', async (t) => {
+  const d = goldenDay(t, { prs: {} , recs: GOLDEN_RECS.map((r) => (r.pr === 3439 ? { ...r, pr: undefined } : r)) });
+  await d.until('2026-12-24T18:10:00Z');
+  assert.equal(d.store.work.size, 0);
+});
+
+test('w11144: reruns that passed alone, no verdict, unreadable logs and a red main commit still file exactly one request', async (t) => {
+  const all = (f: (run: number) => string) => Object.fromEntries(GOLDEN_FAILS.map((r) => [r.run, { gate: f(r.run) }]));
+  const cases: [string, Partial<Parameters<typeof day>[2]>][] = [
+    ['passed alone', { jobs: all(passedLog) }],
+    ['passed alone on one leg, broken on another', { jobs: Object.fromEntries(GOLDEN_FAILS.map((r) => [r.run, { 'gate-linux': passedLog(r.run), 'gate-windows': ownLog(r.run, 'f3a3b97a93') }])) }],
+    ['no verdict', { jobs: all(() => 'nothing here') }],
+    ['logs GitHub does not have', { jobs: all(() => '') }],
+    ['failed again, not tried on main', { jobs: all((run) => broken(run, 'f3a3b97a93').join('\n')) }],
+    ['fails on main itself', { jobs: all((run) => inheritedLog(run, 'f3a3b97a93')), onTrunk: ['f3a3b97a93'], prs: Object.fromEntries(GOLDEN_FAILS.map((r) => [r.pr!, { branch: r.branch, head: 'h' }])) }],
+  ];
+  await Promise.all(
+    cases.map(async ([what, o]) => {
+      const d = goldenDay(t, o);
+      await d.until('2026-12-24T18:10:00Z');
+      const filed = [...d.store.work.values()].map((w) => w.title);
+      assert.equal(filed.length, 1, `${what}: ${filed.join('; ')}`);
+      assert.match(filed[0]!, /^ffu main: fix intermittent test ffu-headless\/crosscheck_golden::/, what);
+      assert.equal(d.holds().length, 0, what);
+    }),
+  );
+});
+
+test('w11144: a pull request that breaks the test itself does not make up the third branch', async (t) => {
+  const d = goldenDay(t, { jobs: { ...GOLDEN_JOBS, 51621621485: { 'gate-linux': passedLog(51621621485) }, 51622061281: { gate: passedLog(51622061281) } } });
+  await d.until('2026-12-24T18:10:00Z');
+  assert.equal(d.store.work.size, 0);
+});
+
+test('w11144: with no pass on main the test holds as before, whatever the reruns say, and no log is read for it', async (t) => {
+  const d = goldenDay(t, { recs: GOLDEN_FAILS });
+  await d.until('2026-12-24T17:50:00Z');
+  assert.equal(d.holding().length, 1);
+  assert.deepEqual(d.logReads, []);
 });

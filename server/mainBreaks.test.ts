@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { MainBreakSummary } from '../shared/ciMetrics.ts';
-import { blamesOf, compileErrorIn, joinReruns, rerunVerdictsIn } from './breakEvidence.ts';
+import { blamesOf, compileErrorIn, joinReruns, rerunVerdictsIn, tipVerdictsIn } from './breakEvidence.ts';
 import { buildScoreboard, deriveWindowSnapshot, formatScoreboardText } from './ciMetrics.ts';
 import { CiMetricsCollector } from './ciMetricsCollect.ts';
 import { deriveMainBreaks } from './mainBreaks.ts';
@@ -366,6 +366,20 @@ test('w10822: rerunVerdictsIn reads the rerun-alone lines and the FFU-FLAKY item
   assert.deepEqual(v, { passed: { 'a::one': 1, 'a::three': 1 }, failed: ['a::two'] });
   assert.deepEqual(joinReruns([v, v]).passed, { 'a::one': 2, 'a::three': 2 });
   assert.deepEqual(rerunVerdictsIn('nothing here'), { passed: {}, failed: [] });
+});
+
+test('w11144: tipVerdictsIn reads whether a failed test passes at the base, and not the line that only announces the look', () => {
+  const t = '2026-12-24T16:50:51.6Z ';
+  const log = [
+    `${t}inherited: 2 failing tests; each runs at main's tip 5bb70a6bd0 (the merge's first parent)`,
+    `${t}##[warning]a/b::one fails at main's tip 5bb70a6bd0 too: main is red on it, not this pull request.`,
+    `${t}##[error]a/b::two passes at main's tip 5bb70a6bd0: this pull request breaks it.`,
+  ].join('\n');
+  assert.deepEqual(tipVerdictsIn(log), [
+    { test: 'a/b::one', passes: false, base: '5bb70a6bd0' },
+    { test: 'a/b::two', passes: true, base: '5bb70a6bd0' },
+  ]);
+  assert.deepEqual(tipVerdictsIn('nothing here'), []);
 });
 
 /** #1 is green, #2 merges, its batch is red for `failed` with `reruns`, and the batch after it is as `then` says. */
