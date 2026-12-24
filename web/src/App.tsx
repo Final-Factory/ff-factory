@@ -1,4 +1,5 @@
-import { Activity, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Activity, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { lazyPanel } from './lazyPanel';
 import { dismissedUserKey, undismissed, unitEventKey } from '../../shared/dismissals';
 import type { AppState, HostStatus } from '../../shared/types';
 import { OnYouProvider, useAttention } from './attention';
@@ -23,17 +24,17 @@ import { displayName, fmtBytes, fmtClock, href, navigate, useMediaQuery, useRout
 import { brandOf, productOf, useProduct } from './brand';
 
 // Route panels and modals not shown on the default home page: loaded on demand to keep initial index.js small.
-const NewSandboxModal = lazy(() => import('./components/Modals').then((m) => ({ default: m.NewSandboxModal })));
-const DispatcherPanel = lazy(() => import('./components/DispatcherPanel').then((m) => ({ default: m.DispatcherPanel })));
-const StandingAgentModal = lazy(() => import('./components/StandingModal').then((m) => ({ default: m.StandingAgentModal })));
-const StandingPanel = lazy(() => import('./components/StandingPanel').then((m) => ({ default: m.StandingPanel })));
-const MachinePanel = lazy(() => import('./components/MachinePanel').then((m) => ({ default: m.MachinePanel })));
-const AddMachineModal = lazy(() => import('./components/MachinePanel').then((m) => ({ default: m.AddMachineModal })));
-const ProviderPanel = lazy(() => import('./components/ProviderPanel').then((m) => ({ default: m.ProviderPanel })));
-const MaxPanel = lazy(() => import('./components/MaxPanel').then((m) => ({ default: m.MaxPanel })));
-const MachineSandboxPanel = lazy(() => import('./components/MachineSandboxPanel').then((m) => ({ default: m.MachineSandboxPanel })));
-const LiveView = lazy(() => import('./components/LiveView').then((m) => ({ default: m.LiveView })));
-const SearchView = lazy(() => import('./components/SearchView').then((m) => ({ default: m.SearchView })));
+const NewSandboxModal = lazyPanel(() => import('./components/Modals').then((m) => m.NewSandboxModal), true);
+const DispatcherPanel = lazyPanel(() => import('./components/DispatcherPanel').then((m) => m.DispatcherPanel), true);
+const StandingAgentModal = lazyPanel(() => import('./components/StandingModal').then((m) => m.StandingAgentModal));
+const StandingPanel = lazyPanel(() => import('./components/StandingPanel').then((m) => m.StandingPanel), true);
+const MachinePanel = lazyPanel(() => import('./components/MachinePanel').then((m) => m.MachinePanel), true);
+const AddMachineModal = lazyPanel(() => import('./components/MachinePanel').then((m) => m.AddMachineModal));
+const ProviderPanel = lazyPanel(() => import('./components/ProviderPanel').then((m) => m.ProviderPanel));
+const MaxPanel = lazyPanel(() => import('./components/MaxPanel').then((m) => m.MaxPanel));
+const MachineSandboxPanel = lazyPanel(() => import('./components/MachineSandboxPanel').then((m) => m.MachineSandboxPanel));
+const LiveView = lazyPanel(() => import('./components/LiveView').then((m) => m.LiveView));
+const SearchView = lazyPanel(() => import('./components/SearchView').then((m) => m.SearchView), true);
 
 const PanelFallback = (
   <div className="panel-empty">
