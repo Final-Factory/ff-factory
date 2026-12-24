@@ -55,6 +55,7 @@ import {
   stallCandidate,
   handedAway,
   stillOpenIn,
+  sameWorkKeys,
   supersededBy,
   type OpenedPr,
   type PrRecord,
@@ -1059,9 +1060,11 @@ export class LedgerSweep {
     if (idle < STALL_AFTER_MS) return;
     if ((w.prs ?? []).some((p) => p.state === 'open')) return;
     const finished = [...this.d.store.work.values()].filter((y) => y.status === 'done');
-    const strong = this.d.orchestrators.currentOverlaps(w).filter((o) => o.kind === 'work' && o.score >= 0.8);
+    const strong = this.d.orchestrators.currentOverlaps({ ...w, keys: sameWorkKeys(w.keys) }).filter((o) => o.kind === 'work' && o.score >= 0.8);
     const y = supersededBy(w, finished, strong);
     if (y) return this.stall(w, 'superseded', `probably superseded by ${y.id} "${clip(y.title, 80)}", which is done`, acts, y.id);
+    // The dispatcher put it in line for a computer: it waits for capacity, however long (w11219; w527 for delegations).
+    if (w.status === 'queued') return;
     const last = this.latest(workers);
     const days = idle >= 2 * 86_400_000 ? `${Math.floor(idle / 86_400_000)} days` : `${Math.floor(idle / 3_600_000)} hours`;
     // Its worker said what is left, in so many words (w631): that is the reason, not a guess from the report.

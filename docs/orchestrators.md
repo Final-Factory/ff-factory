@@ -2651,8 +2651,12 @@ stalled. Ben's requests are included. In this order, the first that fits applies
    nightly comparison) ran up to about 2.5 hours each in w342, so a request still quiet after 6 is asked at most about 10
    hours after its merge, and one whose worker is still busy on its step is not.
 5. **Superseded.** A request nothing has touched for 24 hours whose work a finished request covers (a newer finished
-   release, or a finished request that overlaps it strongly) is stalled with "probably superseded by w…".
-6. **Stalled.** A new, queued or active request with no running worker and no activity for 24 hours (its last update, and
+   release, or a finished request that overlaps it strongly) is stalled with "probably superseded by w…". Naming a request
+   is not doing its work (w11219: w10681 and w10786, fixes two audits had found, were stalled as superseded by those
+   audits): a shared request id does not count (`sameWorkKeys`), a request never counts as superseded by the one that handed
+   it up or that it names and was filed after (`cameOutOf`), and one that only investigates supersedes no fix
+   (`investigationOnly`).
+6. **Stalled.** A queued request waits for capacity and is never stalled for being quiet (w11219). A new or active request with no running worker and no activity for 24 hours (its last update, and
    its workers' last activity) is stalled with the reason: no worker ever started, its last worker's own status line
    ("its worker said: "w12: still open: the portal deploy"", w631), or its last worker ended and its report is not clear.
 

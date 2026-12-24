@@ -450,6 +450,22 @@ test('superseded: an old release request after a newer release finished is stall
   assert.match(get('w1').stalled!.reason, /^probably superseded by w2/);
 });
 
+test('w11219: a finished audit does not supersede the fixes it found, queued fixes are not stalled as idle, and a later request that did the same work still supersedes', async (t) => {
+  // On the real clock, which the orchestrators read too: a finished request leaves their overlap pool after 48 hours.
+  const now = Date.now();
+  const past = (hours: number) => new Date(now - hours * 3_600_000).toISOString();
+  const { request, sweep, get } = setup(t, {}, now);
+  request('w10349', { title: "w10328 audit, combat and enemies: check FF1's fixed bugs against FFU (investigation only)", status: 'done', keys: ['work:w10328'], createdAt: past(38), updatedAt: past(12) });
+  request('w10352', { title: "w10328 audit, UI panels and text: check FF1's fixed bugs against FFU (investigation only)", status: 'done', keys: ['work:w10328'], createdAt: past(38), updatedAt: past(25) });
+  request('w10681', { title: "FFU: the Spawner Chest's item picker does not list the enemy ships", brief: 'Found by w10349 (combat part of w10328), row CB-0032.', status: 'queued', relatedIds: ['w10349'], keys: ['work:w10349', 'work:w10328'], createdAt: past(28), updatedAt: past(28) });
+  request('w10786', { title: 'FFU: the landing zone panel does not list the stations that dock there or say why one cannot', brief: "From w10352 (audit of FF1's fixed UI bugs against FFU), row UI-0223.", status: 'queued', relatedIds: ['w10352'], keys: ['work:w10352'], createdAt: past(25), updatedAt: past(25) });
+  request('w20', { title: 'Belts drop items at a corner', status: 'queued', keys: ['branch:corner-belts'], createdAt: past(60), updatedAt: past(50) });
+  request('w21', { title: 'Corner belts lose their load', status: 'done', keys: ['branch:corner-belts'], createdAt: past(40), updatedAt: past(5) });
+  await sweep.run();
+  assert.deepEqual([get('w10681').status, get('w10786').status], ['queued', 'queued']);
+  assert.deepEqual([get('w20').status, get('w20').stalled?.kind, get('w20').stalled?.by], ['stalled', 'superseded', 'w21']);
+});
+
 test('a stalled request is its person’s: a note revives it, close ends it, and the cleanup does not touch it again', async (t) => {
   const { request, sweep, get, o } = setup(t);
   request('w1', { status: 'new', updatedAt: ago(30) });
