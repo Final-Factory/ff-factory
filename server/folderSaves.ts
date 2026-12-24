@@ -82,13 +82,28 @@ export class FolderSaves {
 
   /** What the ledger says of the folder: an open request is on it (it stays), or a closed one cleared this state. */
   standing(machine: string, folder: string): { open?: string; cleared?: string } {
+    return this.standings()(machine, folder);
+  }
+
+  /**
+   * `standing` for many folders at one moment: the ledger (every request ever filed) is read once, not once per folder, which
+   * blocked the portal for about a second in each release pass (stall profile, 2026-12-24). Keep the reader only within one
+   * synchronous stretch: a request filed after it was made is not in it.
+   */
+  standings(): (machine: string, folder: string) => { open?: string; cleared?: string } {
+    const about = [...this.d.work()].filter((w) => w.folderSave || w.foldersTold?.length);
+    return (machine, folder) => this.standingIn(about, machine, folder);
+  }
+
+  private standingIn(about: readonly WorkItem[], machine: string, folder: string): { open?: string; cleared?: string } {
     let cleared: { at: string; mark: string } | undefined;
-    for (const w of this.d.work()) {
+    for (const w of about) {
       const own = w.folderSave && at(w.folderSave, machine, folder) ? w.folderSave : undefined;
       if (own && isOpen(w)) return { open: w.id };
-      if (w.status !== 'done') continue;
+      const marks = [...(own ? [own] : []), ...(w.foldersTold ?? []).filter((x) => at(x, machine, folder))];
+      if (w.status !== 'done' || !marks.length) continue;
       const said = Object.values(requestDonesOf(w)).sort((a, b) => b.at.localeCompare(a.at))[0];
-      for (const f of [...(own ? [own] : []), ...(w.foldersTold ?? []).filter((x) => at(x, machine, folder))]) {
+      for (const f of marks) {
         if (said && saysCleared(said.last ?? said.text ?? said.report, machine, folder, f.mark) && !(cleared && cleared.at > said.at)) cleared = { at: said.at, mark: f.mark };
       }
     }

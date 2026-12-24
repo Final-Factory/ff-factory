@@ -71,7 +71,7 @@ export function localMachine(now: number, extra: Partial<Machine> = {}): Machine
     sandboxRoot: LOCAL_SANDBOX_ROOT,
     maxSandboxes: 5,
     maxUnity: 4,
-    maxSandboxAgents: 6,
+    agentLimit: 6,
     sessionIds: [],
     sandboxes: [],
     createdAt: new Date(now - 60 * 24 * 12 * MIN).toISOString(),

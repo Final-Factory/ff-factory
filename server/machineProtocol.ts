@@ -323,8 +323,10 @@ export type ToDaemon =
    * First message after connecting: the portal's sessions on this machine and where their transcripts end.
    * `maxSessions` (its name kept so an older daemon still reads it, w536): the machine's agent cap, which the daemon
    * applies to agents outside sandboxes (standing agents) with its sandboxes' mid-turn agents counted in.
+   * `agentLimit` (w10894): the same number, meant as it stands: every agent mid-turn takes one slot. A daemon before it
+   * doubles maxSessions for itself, so it is only laxer than the portal, which asks its own limit before every start.
    */
-  | { type: 'welcome'; machineId: string; maxSessions: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; ffuQueued?: number[]; lightLimit?: number }
+  | { type: 'welcome'; machineId: string; maxSessions: number; agentLimit?: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; ffuQueued?: number[]; lightLimit?: number }
   /**
    * The sessions here whose temp folder must survive while they are stopped: a request they are on still waits for them
    * (server/resumable.ts, w1097). Sent in the welcome and again whenever the set changes; the daemon's sweep and clean-up
@@ -647,7 +649,7 @@ export type FromDaemon =
       lightFolders?: boolean;
       /** w9596: it supports renaming a game sandbox in place (`sandbox` op `rename`). An older portal ignores it. */
       renameSandbox?: boolean;
-      /** w9530: it enforces the higher total agent cap for light agent folders (totalAgentCap) and excludes active local queue waiters (ffu-slot, bench, Unity slot) from its mid-turn count. */
+      /** w9530: it excludes active local queue waiters (ffu-slot, bench, Unity slot) from its mid-turn count. */
       lightCap?: boolean;
       /** w10659: its light folder delete takes `retire`. An older daemon would ignore the word and check less, so the portal retires folders only where it is set. */
       lightRetire?: boolean;

@@ -1,0 +1,1 @@
+- **Windows computers spend less on asking Windows about their processes** (w10912, for lothsahn): the daemon's process listing asks for four properties instead of all of them, the Unity status refresh lists again only when an editor started or ended (or after a minute), and the commit charge is read without PowerShell or WMI. The usage history names the code behind each listing.

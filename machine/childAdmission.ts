@@ -40,7 +40,7 @@ export interface MachineHolds {
   bench?: string;
   /** w8946: Dev Drive grow hold active on parent HostGuard; blocks new child starts until grow completes. */
   devDriveHold?: string;
-  /** The machine's agent total (its agent cap, max_sandbox_agents). */
+  /** The machine's agent total (its agent limit). */
   total: number;
   /** The parent's own agents mid-turn (Final Factory's). */
   parentUsed: number;
