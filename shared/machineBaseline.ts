@@ -53,6 +53,7 @@ export const FEATURE_KEYS = [
   'ffuFloorMode',
   'ffuTakeSweepMode',
   'deadSlotCacheMode',
+  'pausedClonesMode',
   'idleSlotCacheFloorMode',
   'slotCacheLinks',
   'ffuTakeAdmissionMode',
