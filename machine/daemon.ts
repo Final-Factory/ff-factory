@@ -6257,8 +6257,9 @@ export class Daemon {
       const ref = JSON.parse(await call('fetch_attachment')(args)) as AttachmentRef;
       const folder = this.entries.get(sessionId)?.spec?.cwd;
       if (!folder) throw new Error('this session has no working folder on this machine yet');
-      // w4613: a packed game player goes into this computer's shared player cache, not the Inbox.
-      if (playerAttachmentOf(ref.name)) {
+      // w4613: a packed game player goes into this computer's shared player cache, not the Inbox. w10944: only one the portal
+      // recorded as published from a player cache; any other file of such a name is a plain file.
+      if (ref.publishedPlayer === true && playerAttachmentOf(ref.name)) {
         const root = playerCacheRoot(this.cfg.root);
         if (!root) throw new Error('this computer has no player cache (no worker root and no FF_PLAYER_CACHE): build the player here instead');
         fs.mkdirSync(root, { recursive: true });
@@ -6420,14 +6421,14 @@ export class Daemon {
         const packed = await packPlayer(playerCacheRoot(this.cfg.root), args.player, temp);
         try {
           const packSecs = Math.round((Date.now() - t0) / 1000);
-          const out = await publishAttachmentFromMachine(this.cfg.portalUrl, this.cfg.token, folder, roots, { file: packed.file }, call('publish_attachment', 120_000));
+          const out = await publishAttachmentFromMachine(this.cfg.portalUrl, this.cfg.token, folder, roots, { file: packed.file, player: packed.key }, call('publish_attachment', 120_000));
           log(`player cache: published ${packed.key} (packed in ${packSecs} s, ${Math.round((Date.now() - t0) / 1000)} s in all)`);
           return `${out}\nPacked from this computer's player cache entry ${packed.key} in ${packSecs} s (w4613). Hand it to a pair run with request_pair's player, or to a worker on a ${packed.key.slice(41)} computer, whose fetch_attachment unpacks it into its own player cache.`;
         } finally {
           fs.rmSync(packed.file, { force: true });
         }
       }
-      const out = await publishAttachmentFromMachine(this.cfg.portalUrl, this.cfg.token, folder, roots, args, call('publish_attachment'));
+      const out = await publishAttachmentFromMachine(this.cfg.portalUrl, this.cfg.token, folder, roots, { file: args.file }, call('publish_attachment'));
       if (typeof args.file === 'string') recordPublished(publishedFile(appDirOfConfig(this.cfg)), [path.resolve(folder, args.file)]);
       return out;
     };

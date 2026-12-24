@@ -182,8 +182,16 @@ after (`machine/playerCache.ts` `packPlayer`). It refuses an entry whose manifes
 OS, a short commit two entries match, and a commit the cache does not hold. A Windows player of 1963 MB packed to 748 MB
 in 27 s (measured, lothdesktop, 2026-11-17).
 
-`fetch_attachment` of such a name downloads into `<cache>/.fetch-<id>-<name>` and unpacks it into a work folder in the
-cache, checks the manifest says ok for the commit and OS in the name, and renames it to the entry with a `last-used`
+The daemon tells the portal which cache entry it packed, and the portal marks the finished record `publishedPlayer`
+(`server/attachments.ts` `uploadForMachine`, w10944). No other upload sets the mark: not the page, `/mcp`, FFBox, the review
+folder, nor `publish_attachment {file}`, whatever the file's name. `fetch_attachment` installs only a marked file; any other
+file of such a name lands in the Inbox as `<id>-file-player-….tar.gz`, a plain file, and `request_pair` refuses it as a
+player. So do players published before w10944 or by a daemon older than it: publish them again.
+
+`fetch_attachment` of a marked player downloads into `<cache>/.fetch-<id>-<name>` and unpacks it into a work folder in
+the cache. Before it unpacks, it reads the archive's headers (`machine/playerArchive.ts`) and refuses it when a member
+or link is absolute, has a parent path or leaves the entry, or is anything but `build-manifest.json` and `player/`. Then
+it checks the manifest says ok for the commit and OS in the name, and renames the folder to the entry with a `last-used`
 file and a `fetched` line in `cache.log` (`installPlayer`), so `build_player.sh` finds it and skips the build. Another
 OS's player and an entry already there that is not ready are refused; an entry already ready is kept (a `hit`). The
 tarball goes either way. Eviction is `player_cache.py evict`'s, as for a built entry.

@@ -636,6 +636,11 @@ export interface AttachmentRef {
   /** What it is from its name alone (never opened): "Final Factory bug report (zip)", "Unity Player.log", ... */
   kind: string;
   mediaType: string;
+  /**
+   * w10944: the portal recorded it as a game player a worker's daemon packed from its computer's player cache
+   * (publish_attachment with player). Only such a file is installed into a player cache; its name alone never is enough.
+   */
+  publishedPlayer?: true;
 }
 
 /** An attachment as one agent got it: where its copy is for that agent, or why it is not there. */

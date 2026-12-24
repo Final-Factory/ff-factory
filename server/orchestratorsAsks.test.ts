@@ -1625,7 +1625,9 @@ test('w4613: request_pair with a published player: a leg on a computer of its OS
   const sha = '670a034960aa11bb22cc33dd44ee55ff66778899';
   const packed = path.join(dir, `player-${sha}-win.tar.gz`);
   fs.writeFileSync(packed, 'a packed player');
-  const att = await files.addFile(packed, { source: 'worker "w665" on pc', session: 'x' });
+  const { uploadId } = files.begin({ name: path.basename(packed), size: fs.statSync(packed).size, machineId: 'beast', publishedPlayer: `${sha}-win`, session: 'x' });
+  const att = (await files.append(uploadId, 0, fs.createReadStream(packed))).attachment!;
+  const unmarked = await files.addFile(packed, { source: 'the review folder', session: 'x' });
   const note = path.join(dir, 'notes.txt');
   fs.writeFileSync(note, 'not a player');
   const plain = await files.addFile(note, { source: 'worker "w665" on pc', session: 'x' });
@@ -1633,6 +1635,7 @@ test('w4613: request_pair with a published player: a leg on a computer of its OS
   const a = await startedFor(env, 'w665');
   const ask = (extra: Record<string, unknown>) => a.h.request_pair!({ what: 'MP determinism pair on PR #2340', brief: 'Run the MP determinism pair on the branch; pass: none diverged.', legs: 1, ...extra });
   await assert.rejects(async () => ask({ player: plain.id }), /player: att_\w+ is notes\.txt, not a packed game player/);
+  await assert.rejects(async () => ask({ player: unmarked.id }), /named like a packed game player, but FF Factory did not record it/);
   await assert.rejects(async () => ask({ player: 'att_zzzzzzzzzzzz' }), /player: no attachment "att_zzzzzzzzzzzz"/);
   await assert.rejects(async () => ask({ player: att.id, commit: 'abcdef1234' }), new RegExp(`player ${att.id} is a player of 670a034960, not of commit abcdef1234`));
   const out = String(await ask({ player: att.id }));

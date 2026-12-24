@@ -2893,6 +2893,8 @@ export class Agents {
     if (!rec) throw new Error(`player: no attachment "${clip(id, 40)}" (publish_attachment with player: <commit> answers one)`);
     const p = playerAttachmentOf(rec.name);
     if (!p) throw new Error(`player: ${rec.id} is ${rec.name}, not a packed game player; publish one with publish_attachment player: <commit>`);
+    // w10944: fetch_attachment would put it in the leg's Inbox, not its player cache.
+    if (!rec.publishedPlayer) throw new Error(`player: ${rec.id} is named like a packed game player, but FF Factory did not record it as published from a player cache. Publish it again with publish_attachment player: <commit>; if that changes nothing, this computer's FF Factory update is still to come: leave player out, and the legs build their own`);
     return { id: rec.id, key: p.key, os: p.os, size: rec.size };
   }
 
