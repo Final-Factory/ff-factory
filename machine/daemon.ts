@@ -1933,7 +1933,7 @@ export class Daemon {
       afterKill: () => this.slots.tick(),
       personPlay: () => this.personSettings.enabled,
       nodeOrphans: () => nodeOrphanMode(),
-      strictEnvOf: (pids, unread) => readEnvs(platform, pids, { unread }),
+      strictEnvOf: (pids, unread) => readEnvs(platform, pids, { unread, owner: true }),
       ...(real ? { freshProcs: () => realUnityDeps(platform).procs() } : {}),
       ciMarks: (pids) => readCiMarks(platform, pids, (want, unread) => readEnvs(platform, want, { ci: true, unread })),
       ownSession: () => process.env.FF_SESSION_ID,

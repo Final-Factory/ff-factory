@@ -12,12 +12,15 @@
  * is kept unless every one of these is known:
  *  - its own environment names a session of this daemon's workers (same install root, machine and daemon scope), and that
  *    session is stopped (sessionVerdict's graces);
+ *    A test run drops FF_SESSION_ID on purpose (scripts/testEnv.ts), so FF_TEST_OWNER says whose it is instead, on every
+ *    OS; with neither, on Linux, the agent scope it runs in names the worker, which this daemon must know;
  *  - the daemon is not above it, and what is above it is of stopped workers of this daemon too;
  *  - nothing above or below it is spared by the sweep, a CI runner's, a daemon or agent host, a person's, a live worker's or
  *    timed run's, at work, or unreadable.
  */
 import fs from 'node:fs';
 import { run } from '../server/proc.ts';
+import type { ProcEnv } from './leftovers.ts';
 import type { Proc, UnityPlatform } from './unity.ts';
 import type { ProcFacts } from './unityReaper.ts';
 
@@ -135,4 +138,33 @@ export async function readCiMarks(platform: UnityPlatform, pids: number[], winEn
     }
   }
   return { ci, unread };
+}
+
+/** The worker an agent's systemd scope is named for (linuxScope.ts scopeUnit: its host folder, which is the session id). */
+export function scopeSession(cgroup: string): string | undefined {
+  return /\/ffw-agent-([0-9a-f]{8})-[0-9a-z]+\.scope(?:\/|$)/m.exec(cgroup)?.[1];
+}
+
+export function cgroupOf(pid: number): string {
+  try {
+    return fs.readFileSync(`/proc/${pid}/cgroup`, 'latin1');
+  } catch {
+    return '';
+  }
+}
+
+/** `e`, and when it names no session or person, the session its test run or (Linux) its agent scope names, marked `by`. */
+export function withOwner({ owner, ...e }: ProcEnv, cgroup?: () => string): ProcEnv {
+  if (e.session || e.person) return e;
+  if (owner) {
+    try {
+      const [session, machine, root, scope, run, sandbox] = owner.split(',').map((x) => decodeURIComponent(x));
+      if (session) return { ...e, session, by: 'test', ...(machine ? { machine } : {}), ...(root ? { root } : {}), ...(scope ? { scope } : {}), ...(run ? { run } : {}), ...(sandbox ? { sandbox } : {}) };
+    } catch {
+      // not one of ours
+    }
+    return e;
+  }
+  const session = cgroup && scopeSession(cgroup());
+  return session ? { ...e, session, by: 'scope' } : e;
 }
