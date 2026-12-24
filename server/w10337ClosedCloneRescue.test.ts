@@ -242,6 +242,17 @@ test('w10337: only a rescue that names no gap counts as saved', () => {
   assert.deepEqual([undefined, 'on', ' OFF ', 'yes'].map(closedCloneMode), ['on', 'on', 'off', 'warn']);
 });
 
+test('w10337: a clone with a git filter of its own stays: the push would hold less than its files', async (t) => {
+  const w = world(t);
+  git(w.clone, 'config', 'filter.strip.clean', 'cat >/dev/null; printf stored');
+  put(path.join(w.clone, '.git', 'info', 'attributes'), '*.nb filter=strip\n');
+  put(path.join(w.clone, 'big.nb'), 'output git never stores');
+  assert.equal((await sweepClosedClones(w.d)).length, 0);
+  assert.match(w.log.at(-1)!, /stays: a git filter \(strip\)/);
+  assert.equal(fs.readFileSync(path.join(w.clone, 'big.nb'), 'utf8'), 'output git never stores');
+  assert.deepEqual(w.branches(), []);
+});
+
 test('w10337: build output that git ignores does not keep a clone', async (t) => {
   const w = world(t);
   ignored(w.clone, 'target/debug/x.o', 'crates/a/target/y.o');

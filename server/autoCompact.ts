@@ -86,10 +86,12 @@ export const COMPACT_HOLD = 'its conversation is being compacted';
 export const SETTLE_MS = 2_000;
 
 /**
- * The size a coordinator's summary is asked to stay under (w10887), in characters: about 8,000 and 10,000 tokens (÷ 2.3,
+ * The size a coordinator's summary is asked to stay under (w10887), in characters: about 7,800 and 10,000 tokens (÷ 2.3,
  * contextGrowth.ts). Measured 2026-12-24: with no size asked for, each summary carried the one before it forward and grew.
  * A person's orchestrator had 58,772-81,377 characters (47% of the latest a list of messages long handled), the
  * dispatcher's went from 19,850 to 60,604 in five hours, so each compaction left 55,000-73,000 tokens of the 150,000.
+ * Real compactions were then replayed at several sizes, each summary checked for what was still open or in force: 12,000 and
+ * 15,000 lost decisions no ledger holds (docs/orchestrators.md, "What it keeps"). Measure so before a cut.
  */
 export const SUMMARY_MAX_CHARS = { personal: 18_000, dispatcher: 23_000 } as const;
 
@@ -102,11 +104,11 @@ const freshSummary = (chars: number) =>
  * every compaction, and list_work id shows a request and its waiting card whole, so a summary that repeats them pays twice.
  */
 export const LEAN_SUMMARY =
-  'Under "All user messages" list only those not fully handled. Leave out: finished or answered things, results already reported, files and attachments of requests others work on, how tools work, and what your brief, CLAUDE.md, memory or mcp__sandboxes__list_work id already says. Say each thing once, each id with what it is.';
+  'Under "All user messages" list only those not fully handled. Leave out: finished or answered things, results already reported, files and attachments of requests others work on, what tool descriptions say, and what your brief, CLAUDE.md, memory or mcp__sandboxes__list_work id already says. Say each thing once, each id with what it is.';
 
 /** What a person's orchestrator keeps across an automatic compaction: Claude Code's /compact focus. */
 export const PERSONAL_FOCUS =
-  `${freshSummary(SUMMARY_MAX_CHARS.personal)} Keep, exactly: every question you asked your person that they have not answered, and theirs you have not; decisions, approvals, holds and standing instructions still in force, in the person's own words, with who and when; what you promised to report, check or undo, and when; findings not told yet; timers, heartbeat and wake_me check-ins, and why; what you were in the middle of. One short line per open request you still act on: its id, what it is, what it waits on. ${LEAN_SUMMARY}`;
+  `${freshSummary(SUMMARY_MAX_CHARS.personal)} Keep, exactly: every question you asked your person that they have not answered, and theirs you have not; decisions, approvals, holds and standing instructions still in force, in the person's own words, with who and when, and what ends each; what you promised to report, check or undo, and when; working rules you learned that your brief and memory lack; findings not told yet; timers, heartbeat and wake_me check-ins, and why; what you were in the middle of. One short line per open request you still act on: its id, what it is, what it waits on. ${LEAN_SUMMARY}`;
 
 /** What a worker keeps across an automatic compaction (w1469). */
 export const WORKER_FOCUS =
@@ -234,7 +236,7 @@ export function workerCompactionDue(info: Pick<SessionInfo, 'contextTokens' | 'l
 
 /** What the dispatcher keeps across an automatic compaction. */
 export const DISPATCHER_FOCUS =
-  `${freshSummary(SUMMARY_MAX_CHARS.dispatcher)} Keep, exactly: decisions, approvals, holds and priorities still in force, in the person's own words, with who and when; every hold or limit on a machine; for a request not started, the brief you prepared, only what its ledger text lacks (who gets it, its order, override_duplicate, limits); work placed or moved whose start you have not seen; deploy and release checks in flight; what you promised to check, timers and why; capacity facts you still rely on, and since when. Other open requests: ids only, by state. ${LEAN_SUMMARY}`;
+  `${freshSummary(SUMMARY_MAX_CHARS.dispatcher)} Keep, exactly: decisions, approvals, holds and priorities still in force, in the person's own words, with who and when, and what ends each; questions to or from a person not answered yet; every hold or limit on a machine; each check, timer or promise still to come, with its time, its request and why; working rules you learned that your brief and memory lack, a line each (what a tool or computer refuses, why you decline an offer); for a request not started, the brief you prepared, only what its ledger text lacks (who gets it, its order, override_duplicate, limits); work placed or moved whose start you have not seen; deploy and release checks in flight; capacity facts you still rely on, and since when. Other open requests: ids only, by state. ${LEAN_SUMMARY}`;
 
 export interface AutoCompactSettings {
   atTokens: number;

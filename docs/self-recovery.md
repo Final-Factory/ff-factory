@@ -1231,7 +1231,7 @@ every commit, branch, stash and setting. Git does it (`git sparse-checkout set`)
 index: an edited, untracked or ignored file stays. A clone is left alone unless nothing of it was used for 6 hours (1 hour while the
 disk is low), no process names the worker's folder or runs in it, no check-in is due within 30 minutes, 50 MB or more would go, and
 it has no uncommitted change, operation under way, worktree or submodule. One the daemon would not put back as it was stays too: LFS
-files left as pointers or not in the git folder, `lfs.fetchinclude` or `lfs.fetchexclude` set, or line endings or a filter the daemon's own git treats another way (one file of each kind is compared). The daemon puts the files back, with no network, before that
+files left as pointers or not in the git folder, `lfs.fetchinclude` or `lfs.fetchexclude` set, any git filter but LFS (one that strips on commit leaves git with less than the file holds), a sparse checkout list of its own, or line endings the daemon's own git treats another way (one file of each kind is compared). The daemon puts the files back, with no network, before that
 worker starts again (`restoreClones`); `FF-CLONE-FILES-REMOVED.md` in the clone names the way by hand: `git sparse-checkout disable`. When that fails, or takes over two minutes, the worker is told in its next tool result, since git status looks clean
 without the files; a pass tries again for a running worker. daemon.json `pausedClonesMode`: `warn` logs
 `clean-up: would remove the checked-out files of a stopped worker's clone …` with their size, `on` (the default) removes them, `off` does neither.
@@ -1242,7 +1242,7 @@ takes those unused for 24 hours (6 while the disk is low) and of 50 MB or more (
 untracked files, and the local branches and stashes the remote lacks are pushed to `rescue/move/closed-<session>-…` branches of the clone's own repository
 with the machine's gh login, by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
 repository is not known to be private, when the push fails, when anything in it changed during the push, when only a tag, a note or a ref of its own holds a
-commit, when it holds ignored files other than whole build folders (`target/`, `node_modules/` and the like; they are never pushed: one may be a secret), when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
+commit, when it holds ignored files other than whole build folders (`target/`, `node_modules/` and the like; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
 fails), or when it has submodules, worktrees or another clone in the install folder that needs it.
 Commits only the reflog names are not saved. A clone whose push landed but that stayed is marked (`.git/ff-rescue-begun`), so the older rule keeps it and a later pass saves the rest. To get work back: `git fetch origin <rescue branch>`. daemon.json `closedCloneRescueMode`: `warn`
 logs `clean-up: would save to a rescue branch and remove …`, `on` (the default) does it, `off` does neither.

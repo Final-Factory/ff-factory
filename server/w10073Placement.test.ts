@@ -25,10 +25,10 @@ const pc = (id: string, maxAgents: number, extra: Partial<Computer> = {}): Compu
 
 test('w10073: balances across placement.prefer instead of piling onto prefer[0] while others are idle', () => {
   const cs = [
-    pc('lothdesktop', 10, { maxTotalAgents: 20, midTurn: 4, live: 4, cpuPct: 45 }),
-    pc('m5', 4, { maxTotalAgents: 8, midTurn: 0, live: 0, cpuPct: 9 }),
-    pc('biscuit', 4, { maxTotalAgents: 8, midTurn: 0, live: 0, cpuPct: 3 }),
-    pc('beast', 6, { maxTotalAgents: 12, midTurn: 0, live: 0, cpuPct: 18 }),
+    pc('lothdesktop', 20, { midTurn: 4, live: 4, cpuPct: 45 }),
+    pc('m5', 8, { midTurn: 0, live: 0, cpuPct: 9 }),
+    pc('biscuit', 8, { midTurn: 0, live: 0, cpuPct: 3 }),
+    pc('beast', 12, { midTurn: 0, live: 0, cpuPct: 18 }),
     pc('lothlaptop', 1, { midTurn: 0, live: 0, cpuPct: 2 }),
   ];
   const p = pickComputer(cs, undefined, PREFS, 'agent')!;
@@ -38,11 +38,11 @@ test('w10073: balances across placement.prefer instead of piling onto prefer[0] 
 
 test('w10073: sequential placements spread evenly across idle preferred computers, never touching overflow while under spill', () => {
   const fleet = [
-    pc('lothdesktop', 10, { maxTotalAgents: 20, cpuPct: 0 }),
-    pc('m5', 4, { maxTotalAgents: 8, cpuPct: 0 }),
-    pc('biscuit', 4, { maxTotalAgents: 8, cpuPct: 0 }),
-    pc('m3', 3, { maxTotalAgents: 6, cpuPct: 0 }),
-    pc('beast', 6, { maxTotalAgents: 12, cpuPct: 0 }),
+    pc('lothdesktop', 20, { cpuPct: 0 }),
+    pc('m5', 8, { cpuPct: 0 }),
+    pc('biscuit', 8, { cpuPct: 0 }),
+    pc('m3', 6, { cpuPct: 0 }),
+    pc('beast', 12, { cpuPct: 0 }),
     pc('lothlaptop', 1, { cpuPct: 0 }),
   ];
   const picks: string[] = [];
@@ -57,14 +57,14 @@ test('w10073: sequential placements spread evenly across idle preferred computer
 
 test('w10073: busy CI runners add CI_BUSY_LOAD_PCT to loadOf and route local work to CI-free machines', () => {
   assert.equal(CI_BUSY_LOAD_PCT, 25);
-  const ldCi = pc('lothdesktop', 10, { maxTotalAgents: 20, midTurn: 2, live: 2, cpuPct: 15, ciBusy: 1 });
+  const ldCi = pc('lothdesktop', 20, { midTurn: 2, live: 2, cpuPct: 15, ciBusy: 1 });
   assert.equal(loadOf(ldCi), 35, '10% agents + 25% CI = 35% > 15% CPU');
   assert.match(loadText(ldCi), /1 CI job/);
-  const ldTwoCi = pc('lothdesktop', 10, { maxTotalAgents: 20, midTurn: 2, live: 2, cpuPct: 15, ciBusy: 2 });
+  const ldTwoCi = pc('lothdesktop', 20, { midTurn: 2, live: 2, cpuPct: 15, ciBusy: 2 });
   assert.equal(loadOf(ldTwoCi), 60, '10% agents + 50% CI = 60% (>= 50% spill)');
   assert.match(loadText(ldTwoCi), /2 CI jobs/);
 
-  const beastIdle = pc('beast', 6, { maxTotalAgents: 12, midTurn: 0, live: 0, cpuPct: 18, ciBusy: 0 });
+  const beastIdle = pc('beast', 12, { midTurn: 0, live: 0, cpuPct: 18, ciBusy: 0 });
   const p = pickComputer([ldCi, beastIdle], undefined, PREFS, 'agent')!;
   assert.equal(p.pick.id, 'beast', 'beast (18%, 0 CI) beats lothdesktop (35%, 1 CI)');
 });
@@ -82,9 +82,9 @@ test('w10073: high RAM (>= 70%) enters loadOf so RAM-bound machines are avoided 
 
 test('w10073: when all computers are >= 50%, picks least loaded preferred computer instead of prefer[0]', () => {
   const cs = [
-    pc('lothdesktop', 10, { maxTotalAgents: 20, midTurn: 6, live: 6, cpuPct: 95 }),
-    pc('m5', 4, { maxTotalAgents: 8, midTurn: 3, live: 3, cpuPct: 70 }),
-    pc('beast', 6, { maxTotalAgents: 12, midTurn: 3, live: 3, cpuPct: 55 }),
+    pc('lothdesktop', 20, { midTurn: 6, live: 6, cpuPct: 95 }),
+    pc('m5', 8, { midTurn: 3, live: 3, cpuPct: 70 }),
+    pc('beast', 12, { midTurn: 3, live: 3, cpuPct: 55 }),
     pc('lothlaptop', 1, { midTurn: 0, live: 0, cpuPct: 60 }),
   ];
   const p = pickComputer(cs, undefined, PREFS, 'agent')!;

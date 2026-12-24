@@ -110,13 +110,34 @@ const checkedOut = (dir: string, file: string) =>
     gitExecFile(['--no-optional-locks', '-C', dir, 'cat-file', '--filters', `:${file}`], { encoding: 'utf8', timeout: 60_000, windowsHide: true, maxBuffer: 256 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out)))),
   );
 
+/** Each file named with the git filter its attributes give it, those without one left out. */
+async function filtersOf(dir: string, files: readonly string[]): Promise<Map<string, string>> {
+  // path, "filter", value, each ended by a NUL
+  const attrs = files.length ? (await git(dir, ['check-attr', '-z', '--stdin', 'filter'], 5 * 60_000, files.map((f) => `${f}\0`).join(''))).split('\0') : [];
+  const filters = new Map<string, string>();
+  for (let i = 0; i + 2 < attrs.length; i += 3) if (!/^(?:unspecified|unset)$/.test(attrs[i + 2]!)) filters.set(attrs[i]!, attrs[i + 2]!);
+  return filters;
+}
+
+/**
+ * A filter of its own on any file, tracked or not: one that strips on commit (nbstripout) leaves git with less than the file holds,
+ * and git status calls that unchanged. LFS keeps the whole file.
+ */
+export async function filterWhy(dir: string): Promise<string | undefined> {
+  const files = (await git(dir, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], 5 * 60_000)).split('\0').filter(Boolean);
+  const own = [...(await filtersOf(dir, files))].find(([, f]) => f !== 'lfs');
+  return own ? `a git filter (${own[1]}) stands between its files and git, which may not hold all that is in them (${own[0]})` : undefined;
+}
+
 /**
  * Why the daemon could not put the files back as they are, from the clone alone. LFS files left as pointers (GIT_LFS_SKIP_SMUDGE,
  * which no clone remembers) would come back whole, and ones whose content is not in the git folder need the network. And the
- * daemon's git may turn line endings another way than the worker's own (core.autocrlf), or lack a filter or be kept from running one
- * (an `lfs.url`, server/safeGit.ts): the smallest file of each kind and of each filter is compared.
+ * daemon's git may turn line endings another way than the worker's own (core.autocrlf), or be kept from running git-lfs
+ * (an `lfs.url`, server/safeGit.ts): the smallest file of each kind is compared, and the smallest LFS file.
  */
 export async function otherBackWhy(dir: string): Promise<string | undefined> {
+  const own = await filterWhy(dir);
+  if (own) return own;
   const lfs = (await git(dir, ['ls-files', '-s', '-z', '--', ':(attr:filter=lfs)'])).split('\0').filter(Boolean).map((l) => ({ blob: l.split(' ')[1]!, file: l.slice(l.indexOf('\t') + 1) }));
   if (lfs.length) {
     // git-lfs leaves the files these name as pointers when it checks out, though their worker may have fetched them by hand.
@@ -130,10 +151,7 @@ export async function otherBackWhy(dir: string): Promise<string | undefined> {
     }
   }
   const eol = (await git(dir, ['ls-files', '--eol', '-z'], 5 * 60_000)).split('\0').filter(Boolean).map((l) => ({ kind: l.slice(0, l.indexOf('\t')), file: l.slice(l.indexOf('\t') + 1) }));
-  // path, "filter", value, each ended by a NUL
-  const attrs = eol.length ? (await git(dir, ['check-attr', '-z', '--stdin', 'filter'], 5 * 60_000, eol.map((e) => `${e.file}\0`).join(''))).split('\0') : [];
-  const filters = new Map<string, string>();
-  for (let i = 0; i + 2 < attrs.length; i += 3) if (!/^(?:unspecified|unset)$/.test(attrs[i + 2]!)) filters.set(attrs[i]!, attrs[i + 2]!);
+  const filters = await filtersOf(dir, eol.map((e) => e.file));
   const smallest = new Map<string, { file: string; size: number }>();
   for (const { kind, file } of eol) {
     const filter = filters.get(file);
@@ -147,11 +165,16 @@ export async function otherBackWhy(dir: string): Promise<string | undefined> {
   return undefined;
 }
 
+const sparseFile = (dir: string) => path.join(dir, '.git', 'info', 'sparse-checkout');
+const ourList = (dir: string) => fs.readFileSync(sparseFile(dir), 'utf8').trim() === `/${CLONE_NOTE}`;
+
 /** Why its files stay, or undefined. No work can be lost to the removal; a clone in the middle of an edit is left alone all the same. */
 export async function judgeClone(dir: string): Promise<string | undefined> {
   try {
     const odd = structureWhy(dir) ?? (await lookWhy(dir));
     if (odd) return odd;
+    // A list left from an earlier sparse checkout would make a removal cut short look like the worker's own (putBack).
+    if (fs.existsSync(sparseFile(dir)) && !ourList(dir)) return 'it has a sparse checkout list of its own';
     const changes = lines(await git(dir, ['status', '--porcelain', '--untracked-files=normal']));
     return changes.length ? `${changes.length} uncommitted change${changes.length === 1 ? '' : 's'}` : await otherBackWhy(dir);
   } catch (e) {
@@ -220,11 +243,20 @@ export function restoreFiles(dir: string, user: (dir: string) => Promise<string 
   return run;
 }
 
+/** In the clone's git folder from a restore's begin until every file is back: git's own setting is off long before that. */
+const backBegun = (dir: string) => path.join(dir, '.git', 'ff-files-back-begun');
+
 /** Every tracked file that is not there comes back; one that is there is never touched. */
 async function filesBack(dir: string): Promise<void> {
+  fs.rmSync(backBegun(dir), { force: true });
+  fs.writeFileSync(backBegun(dir), '', { flag: 'wx' });
+  // Its exit code says nothing of files it could not write.
   await git(dir, ['sparse-checkout', 'disable'], 10 * 60_000);
   const gone = await git(dir, ['ls-files', '-d', '-z']);
   if (gone) await git(dir, ['checkout-index', '-z', '--stdin'], 10 * 60_000, gone);
+  const still = (await git(dir, ['ls-files', '-d', '-z'])).split('\0').filter(Boolean);
+  if (still.length) throw new Error(`${still.length} file${still.length === 1 ? ' is' : 's are'} still missing (${still[0]})`);
+  fs.rmSync(backBegun(dir), { force: true });
 }
 
 /** Restores under way: a worker's start and a clean-up pass may ask for the same one. */
@@ -236,21 +268,20 @@ async function putBack(dir: string, user: (dir: string) => Promise<string | unde
   if (!fs.existsSync(note)) return;
   const link = linkWhy(dir);
   if (link) throw new Error(link);
-  const lock = path.join(dir, '.git', 'index.lock');
-  const cut = fs.existsSync(lock);
+  const locks = ['index.lock', 'config.lock', 'config.worktree.lock', path.join('info', 'sparse-checkout.lock')].map((f) => path.join(dir, '.git', f)).filter((f) => fs.existsSync(f));
+  const cut = locks.length > 0;
   if (cut) {
     const busy = await user(dir);
     if (busy) throw new Error(`git may still run in it (${busy.slice(0, 160)})`);
-    fs.rmSync(lock, { force: true });
+    for (const l of locks) fs.rmSync(l, { force: true });
   }
   // A git that cannot read the clone must not pass for one that says "nothing to put back": the note is the only sign left.
   await git(dir, ['rev-parse', '--verify', 'HEAD']);
   const on = (await git(dir, ['config', '--default', 'false', '--get', 'core.sparseCheckout'])) === 'true';
   // Its worker may have done it by hand and left the note: then what is missing, or a sparse checkout, is the worker's own doing.
   // A removal ended early has switched the setting on and may not have written its list yet.
-  const sparse = path.join(dir, '.git', 'info', 'sparse-checkout');
-  const ours = on && (!fs.existsSync(sparse) || fs.readFileSync(sparse, 'utf8').trim() === `/${CLONE_NOTE}`);
-  if (ours || cut) await filesBack(dir);
+  const ours = on && (!fs.existsSync(sparseFile(dir)) || ourList(dir));
+  if (ours || cut || fs.existsSync(backBegun(dir))) await filesBack(dir);
   const exclude = readExclude(dir);
   fs.writeFileSync(excludeFile(dir), exclude.split('\n').filter((l) => l !== `/${CLONE_NOTE}`).join('\n'));
   fs.rmSync(note, { force: true });

@@ -4,7 +4,7 @@ import { RESCUE_BEGUN, norm, unpushedWorkWhy, within } from '../server/cleanup.t
 import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { clonesIn } from './moveRescue.ts';
-import { CLONE_NOTE, type CloneMemo, cloneGit, lastUsed, lookWhy, reason, restoreFiles, structureWhy, trulyWithin, workerFolders } from './pausedClones.ts';
+import { CLONE_NOTE, type CloneMemo, cloneGit, lastUsed, filterWhy, lookWhy, reason, restoreFiles, structureWhy, trulyWithin, workerFolders } from './pausedClones.ts';
 
 /**
  * w10337: the git clones of workers whose requests all closed, kept with no age limit because a commit or stash in them is on no
@@ -157,8 +157,8 @@ async function wouldMiss(dir: string, lfs: (dir: string) => Promise<boolean>): P
   if (tagged) return `${tagged} commit${tagged === 1 ? '' : 's'} only a tag holds, which the rescue does not push`;
   const other = Number(await cloneGit(dir, ['rev-list', '--count', '--exclude=refs/stash', '--exclude=refs/prefetch/*', '--all', '--not', '--branches', '--remotes', 'HEAD']));
   if (other) return `${other} commit${other === 1 ? '' : 's'} only a note or a ref of its own holds, which the rescue does not push`;
-  const ignored = await ignoredWhy(dir);
-  if (ignored) return ignored;
+  const kept = (await ignoredWhy(dir)) ?? (await filterWhy(dir));
+  if (kept) return kept;
   if (await cloneGit(dir, ['config', '--get', 'lfs.storage']).catch(() => '')) return 'it keeps its LFS files in another folder';
   const objects = path.join(dir, '.git', 'lfs', 'objects');
   return fs.existsSync(objects) && fs.readdirSync(objects).length && !(await lfs(dir)) ? 'it holds LFS files, and git-lfs does not run here to push them' : undefined;
