@@ -848,7 +848,7 @@ test('w11172: a check that fetches limits the threads and mapped packs of the in
   const git: GitRun = async (cwd, a) => {
     if (a[0] === 'remote' && a[1] === 'get-url') return { code: 0, stdout: 'https://github.com/o/r\n', stderr: '' };
     // git unpacks a download this small unless told to keep the pack. run() adds the limits (server/gitLimits.ts).
-    const seen = a.includes('fetch') ? { GIT_TRACE2_EVENT: trace, GIT_TRACE2_CONFIG_PARAMS: 'pack.threads,core.packedgitlimit' } : {};
+    const seen = a.includes('fetch') ? { GIT_TRACE2_EVENT: trace, GIT_TRACE2_CONFIG_PARAMS: 'pack.threads,core.packedgitlimit,core.packedgitwindowsize' } : {};
     return run('git', ['-C', cwd, ...(a.includes('fetch') ? ['-c', 'fetch.unpackLimit=1'] : []), ...a], { env: { ...process.env, ...seen } });
   };
   await onlyHere(c.dir, git, { files: [], commits: [], commitCount: 0, made: [] });
@@ -857,7 +857,7 @@ test('w11172: a check that fetches limits the threads and mapped packs of the in
   assert.ok(packs.length, 'an index-pack ran');
   for (const p of packs) {
     const has = events.filter((e) => e.event === 'def_param' && e.sid === p.sid).map((e) => `${e.param!.toLowerCase()}=${e.value}`);
-    assert.ok(has.includes('pack.threads=2') && has.includes('core.packedgitlimit=1g'), has.join());
+    assert.ok(has.includes('pack.threads=2') && has.includes('core.packedgitlimit=1g') && has.includes('core.packedgitwindowsize=64m'), has.join());
   }
 });
 
