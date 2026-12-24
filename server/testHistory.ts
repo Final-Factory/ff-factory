@@ -771,10 +771,13 @@ export class TestHistory {
     return !!this.db.prepare('SELECT 1 FROM ci_runs WHERE repo = ? AND run_id = ? AND attempt = ?').get(repo, runId, attempt);
   }
 
-  /** w10240: whether an earlier completed success run on this PR recorded the same green_key (identifies recheck runs). */
+  /**
+   * w10240: whether an earlier completed success run on this PR recorded the same green_key (identifies recheck runs). w10983:
+   * by the pull request's own runs: left to choose, SQLite reads every run of the repository before `beforeIso` (created_at's index).
+   */
   hasPriorGreenKey(repo: string, pr: number, greenKey: string, beforeIso: string): boolean {
     return !!this.db
-      .prepare("SELECT 1 FROM ci_runs WHERE repo = ? AND pr = ? AND green_key = ? AND conclusion = 'success' AND created_at < ? LIMIT 1")
+      .prepare("SELECT 1 FROM ci_runs INDEXED BY ci_runs_pr WHERE repo = ? AND pr = ? AND green_key = ? AND conclusion = 'success' AND created_at < ? LIMIT 1")
       .get(repo, pr, greenKey, beforeIso);
   }
 
