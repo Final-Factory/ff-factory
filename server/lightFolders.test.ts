@@ -13,6 +13,7 @@ import { LIGHT_DIR, LightFolders, bareRemote, isLightId, isNetworkRemote, lightN
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { capacityLines, hasRoomFor, type Computer } from './placement.ts';
 import { LIGHT_GRACE_MS, PlaceAgain, leftLightFolder, movedNote } from './placeAgain.ts';
+import { ROOM_WAIT } from './resumeMove.ts';
 import type { Machine, MachineSandbox, SessionInfo } from '../shared/types.ts';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -189,7 +190,7 @@ const worker = (id: string, over: Partial<SessionInfo> = {}): SessionInfo => ({
   ...over,
 });
 
-function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; pairHold?: () => string | undefined; liveHold?: () => string | undefined; lightCap?: () => { mode: LightCapMode; cap: number } | undefined; retireLight?: (m: string, id: string) => Promise<string>; now?: () => number; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
+function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { isLive?: (id: string) => boolean; stopLive?: (id: string, why: string, folder?: boolean) => void; keepLive?: (id: string) => string | undefined; queuedSince?: (id: string) => number | undefined; agentsFull?: (m: Machine, coming: number) => string | undefined; workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; pairHold?: () => string | undefined; liveHold?: () => string | undefined; lightCap?: () => { mode: LightCapMode; cap: number; early?: LightCapMode } | undefined; retireLight?: (m: string, id: string) => Promise<string>; now?: () => number; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
   const machine = { id: 'pc', online: true, sandboxes } as unknown as Machine;
   const made: string[] = [];
   const notes: string[] = [];
@@ -199,13 +200,15 @@ function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { workOver
     sessions: () => sessions,
     machine: () => machine,
     machines: () => [machine],
-    isLive: () => false,
+    isLive: o.isLive ?? (() => false),
     online: () => true,
     unityHolders: () => [],
     workOver: o.workOver ?? (() => undefined),
-    keepLive: () => undefined,
+    keepLive: o.keepLive ?? (() => undefined),
     queued: () => true,
-    stopLive: () => undefined,
+    stopLive: o.stopLive ?? (() => undefined),
+    queuedSince: o.queuedSince,
+    agentsFull: o.agentsFull,
     stopEditor: async () => undefined,
     switchBranch: async (_m: string, branch: string, sb: string) => (o.switched?.push(`${sb}:${branch}`), { notes: [] }),
     save: () => undefined,
@@ -469,6 +472,176 @@ test('w10895: a waiting worker\'s folder numbered above the limit goes though th
   assert.match(r.sessions[2]!.placeReleased!.why, /its number is above pc's limit of 6/);
 });
 
+/** `numbered`, with workers of status "idle" live until stopped, and messages queued `queuedMin` ago. */
+function early(list: Parameters<typeof numbered>[0], cap: number, mode: LightCapMode | undefined, o: { keep?: string[]; queuedMin?: number; refuse?: Record<string, string>; stubborn?: string[] } = {}) {
+  let now = NOW;
+  const sessions = list.map(([n, over]) => waiting(`w${n}`, `agent${n}`, 300, over));
+  const sbs = list.map(([n]) => light(`agent${n}`, { sessionIds: [`w${n}`] }));
+  const live = new Set(sessions.filter((s) => s.status !== 'stopped').map((s) => s.id));
+  const asked: string[] = [];
+  const stopped: string[] = [];
+  const k = kit(sessions, sbs, {
+    now: () => now,
+    isLive: (id) => live.has(id),
+    keepLive: (id) => (o.keep?.includes(id) ? 'its own background job is still at work' : undefined),
+    queuedSince: () => NOW - (o.queuedMin ?? 60) * MIN,
+    stopLive: (id, _why, folder) => {
+      assert.equal(folder, true);
+      stopped.push(id);
+      if (o.stubborn?.includes(id)) return;
+      live.delete(id);
+      const s = sessions.find((x) => x.id === id)!;
+      s.status = 'stopped';
+      s.lastActivityAt = iso(now);
+    },
+    dropLight: async (_m, id) => assert.fail(id),
+    lightCap: () => ({ mode: 'on', cap, early: mode }),
+    retireLight: async (_m, id) => {
+      asked.push(id);
+      if (o.refuse?.[id]) throw new Error(o.refuse[id]);
+      sbs.splice(sbs.findIndex((s) => s.id === id), 1);
+      return `Deleted light folder ${id} (/x).`;
+    },
+  });
+  const pass = async (min = 1) => {
+    now += min * MIN;
+    k.p.tick();
+    await settle();
+  };
+  /** It worked just now and waits with an idle process again. */
+  const again = (id: string) => {
+    const s = sessions.find((x) => x.id === id)!;
+    live.add(id);
+    s.status = 'idle';
+    s.lastActivityAt = iso(now + MIN);
+    delete s.releaseDue;
+  };
+  return { k, sessions, sbs, asked, stopped, pass, again };
+}
+const idle: Partial<SessionInfo> = { status: 'idle' };
+const queuedMsg: Partial<SessionInfo> = { queuedSend: '5 agents mid-turn on pc' };
+
+test('w10897: early "on": an idle worker over the limit is stopped, highest number first, and the next pass retires its folder', async () => {
+  const r = early([[1, idle], [2, idle], [3, idle], [4, idle], [5, idle]], 2, 'on');
+  await r.pass();
+  assert.deepEqual(r.stopped, ['w5', 'w4'], 'two at once');
+  assert.deepEqual(r.asked, []);
+  await r.pass();
+  assert.deepEqual(r.asked, ['agent5', 'agent4']);
+  for (let i = 0; i < 4; i++) await r.pass();
+  assert.deepEqual(r.stopped, ['w5', 'w4', 'w3'], 'only as many as are over');
+  assert.deepEqual(r.asked, ['agent5', 'agent4', 'agent3']);
+});
+
+test('w10897: early "on": stopped workers\' folders go before any idle worker is stopped', async () => {
+  const r = early([[1], [2, idle], [3, idle]], 2, 'on');
+  for (let i = 0; i < 3; i++) await r.pass();
+  assert.deepEqual([r.asked, r.stopped[0]], [['agent1', 'agent3'], 'w3'], 'agent1 first; then agent3, numbered above the limit');
+});
+
+test('w10897: early "warn", "off" and unset stop and retire nothing more; "warn" journals it once', async () => {
+  for (const mode of ['warn', 'off', undefined] as const) {
+    const logged: string[] = [];
+    const log = console.log;
+    console.log = (...a: unknown[]) => void logged.push(a.join(' '));
+    try {
+      const r = early([[1, idle], [2, queuedMsg], [3, idle]], 1, mode);
+      await r.pass();
+      await r.pass();
+      assert.deepEqual([r.stopped, r.asked], [[], []]);
+      assert.ok(r.sessions.every((s) => !s.placeReleased && !s.releaseDue));
+    } finally {
+      console.log = log;
+    }
+    assert.equal(logged.filter((l) => /would stop the idle worker of, or retire under a waiting message, agent3, agent2 /.test(l)).length, mode === 'warn' ? 1 : 0);
+  }
+});
+
+test('w10897: early "on" leaves a worker that runs, asks, is due soon, has a job, worked lately, was refused or lost a folder lately', async () => {
+  const r = early(
+    [
+      [11, { status: 'running' }],
+      [12, { ...idle, pendingPermissions: [{}] as unknown as SessionInfo['pendingPermissions'] }],
+      [13, { ...idle, wakeAt: iso(NOW + 10 * MIN) }],
+      [14, { ...idle, backgroundJobs: [{ type: 'shell', description: 'x' }] }],
+      [15, { ...idle, lastActivityAt: iso(NOW - 5 * MIN) }],
+      [16, { ...idle, lightRetiredAt: iso(NOW - 60 * MIN) }],
+      [17, idle],
+      [18, { ...idle, ...queuedMsg }],
+      [19, { ...queuedMsg, queuedOn: 'machine' }],
+    ],
+    1,
+    'on',
+    { keep: ['w17'] },
+  );
+  await r.pass();
+  await r.pass();
+  assert.deepEqual([r.stopped, r.asked], [[], []]);
+  // A far check-in does not hold it: it resumes a stopped worker.
+  const far = early([[1], [9, { ...idle, wakeAt: iso(NOW + 300 * MIN) }]], 2, 'on');
+  await far.pass();
+  assert.deepEqual(far.stopped, ['w9']);
+  // What the daemon refused is not asked, nor its worker stopped, again and again.
+  const no = early([[9, idle]], 4, 'on', { refuse: { agent9: 'delete refused: light folder agent9 holds what a new clone would lack; nothing was deleted' } });
+  for (let i = 0; i < 5; i++) await no.pass();
+  assert.deepEqual([no.stopped, no.asked], [['w9'], ['agent9']]);
+  assert.equal(no.sessions[0]!.placeReleased, undefined);
+});
+
+test('w10897: a message that waited 30 min for an agent place no longer keeps the folder; no new one is made until a place is free', async () => {
+  const fresh = early([[9, queuedMsg]], 4, 'on', { queuedMin: 5 });
+  await fresh.pass();
+  assert.deepEqual(fresh.asked, []);
+  const r = early([[9, queuedMsg]], 4, 'on');
+  await r.pass();
+  assert.deepEqual(r.asked, ['agent9']);
+  assert.equal(r.sessions[0]!.placeReleased?.retired, 'gone');
+  let full: string | undefined = '5 agents mid-turn on pc (its agent cap 5)';
+  const w = r.sessions[0]!;
+  const k = kit([w], r.sbs, { agentsFull: () => full });
+  const held = k.p.answer(w) ?? '';
+  assert.match(held, /^waiting for an agent place before its light agent folder is made: 5 agents mid-turn on pc/);
+  assert.doesNotMatch(held, ROOM_WAIT, 'no reason to move it to another computer');
+  await settle();
+  assert.deepEqual(k.made, []);
+  full = undefined;
+  assert.match(k.p.answer(w) ?? '', /new light agent folder/);
+  await settle();
+  assert.equal(k.made.length, 1);
+  assert.equal(w.placeReleased, undefined);
+});
+
+test('w10897: folders being made count against the free agent places', async () => {
+  const gone = (n: number) => waiting(`w${n}`, `agent${n}`, 300, { ...queuedMsg, placeReleased: { at: iso(NOW - 60 * MIN), sandbox: `agent${n}`, branch: '', why: 'x', retired: 'gone' } });
+  const [a, b] = [gone(1), gone(2)];
+  const k = kit([a, b], [], { agentsFull: (_m, coming) => (4 + coming >= 5 ? `4 agents mid-turn on pc, ${coming} about to start` : undefined) });
+  assert.match(k.p.answer(a) ?? '', /being placed in a new light agent folder/);
+  assert.match(k.p.answer(b) ?? '', /^waiting for an agent place/);
+  await settle();
+  assert.equal(k.made.length, 1);
+});
+
+test('w10897: early "on": unsaved work refused once keeps its idle worker running for 4 hours, though it worked in between', async () => {
+  const r = early([[9, idle]], 4, 'on', { refuse: { agent9: 'delete refused: light folder agent9 holds work its remotes lack (ffu: 1 commit(s) on no remote branch); nothing was deleted' } });
+  await r.pass();
+  await r.pass();
+  assert.deepEqual([r.stopped, r.asked], [['w9'], ['agent9']]);
+  r.again('w9');
+  await r.pass(40);
+  await r.pass(60);
+  assert.deepEqual(r.stopped, ['w9']);
+  await r.pass(200);
+  assert.deepEqual(r.stopped, ['w9', 'w9']);
+});
+
+test('w10897: early "on": a process that outlives its stop gives its turn to the next folder', async () => {
+  const r = early([[7, idle], [8, idle], [9, idle]], 4, 'on', { stubborn: ['w9', 'w8'] });
+  await r.pass();
+  assert.deepEqual(r.stopped, ['w9', 'w8']);
+  await r.pass(15);
+  assert.deepEqual(r.stopped, ['w9', 'w8', 'w7']);
+});
+
 test('w10895: over the limit the highest numbers go first, down to the limit', async () => {
   const r = numbered([[1], [2], [3], [11], [12], [13]], 3);
   for (let i = 0; i < 4; i++) await r.pass();
@@ -642,13 +815,17 @@ test('w7787: a worker the light sweep released (no branch) whose work is over re
 // ---------------------------------------------------------------- the limit per computer (w10659)
 
 test('w10659: the limit is the computer\'s agent cap, on everywhere; a computer can have its own limit or mode, and an unknown value deletes nothing', () => {
-  assert.deepEqual(lightCapOf(undefined, 'lothdesktop', 20), { mode: 'on', cap: 20 });
-  assert.deepEqual(lightCapOf({ machines: { LothDesktop: 12 } }, 'lothdesktop', 20), { mode: 'on', cap: 12 });
-  assert.deepEqual(lightCapOf({ machines: { lothdesktop: 'off' } }, 'lothdesktop', 20), { mode: 'off', cap: 20 });
-  assert.deepEqual(lightCapOf({ default: 'warn', machines: { m5: 'on' } }, 'beast', 8), { mode: 'warn', cap: 8 });
-  assert.deepEqual(lightCapOf(undefined, 'pc', 1), { mode: 'on', cap: 4 }, 'a derived limit has a floor');
-  assert.deepEqual(lightCapOf({ machines: { pc: 2 } }, 'pc', 1), { mode: 'on', cap: 2 }, 'an explicit one does not');
+  assert.deepEqual(lightCapOf(undefined, 'lothdesktop', 20), { mode: 'on', cap: 20, early: 'warn' });
+  assert.deepEqual(lightCapOf({ machines: { LothDesktop: 12 } }, 'lothdesktop', 20), { mode: 'on', cap: 12, early: 'warn' });
+  assert.deepEqual(lightCapOf({ machines: { lothdesktop: 'off' } }, 'lothdesktop', 20), { mode: 'off', cap: 20, early: 'warn' });
+  assert.deepEqual(lightCapOf({ default: 'warn', machines: { m5: 'on' } }, 'beast', 8), { mode: 'warn', cap: 8, early: 'warn' });
+  assert.deepEqual(lightCapOf(undefined, 'pc', 1), { mode: 'on', cap: 4, early: 'warn' }, 'a derived limit has a floor');
+  assert.deepEqual(lightCapOf({ machines: { pc: 2 } }, 'pc', 1), { mode: 'on', cap: 2, early: 'warn' }, 'an explicit one does not');
   for (const bad of ['on', { default: 'yes' }, { machines: { beast: 0 } }]) assert.equal(lightCapOf(bad, 'beast', 8).mode, 'warn');
+  assert.deepEqual(lightCapOf({ early: 'on', machines: { pc: 9 } }, 'pc', 20), { mode: 'on', cap: 9, early: 'on' });
+  assert.equal(lightCapOf({ early: 'yes' }, 'pc', 20).early, 'warn');
+  assert.equal(lightCapConfigError({ early: 'off' }), undefined);
+  assert.match(lightCapConfigError({ early: true }) ?? '', /early must be/);
   assert.equal(lightCapConfigError({ default: 'on', machines: { lothdesktop: 20, m5: 'off' } }), undefined);
   for (const bad of ['on', [], { cap: 3 }, { default: 3 }, { machines: { m5: 0 } }, { machines: { m5: 1.5 } }]) assert.ok(lightCapConfigError(bad));
 });
@@ -909,7 +1086,7 @@ const LOSSES: [string, RegExp, (c: ReturnType<typeof cloned>) => void][] = [
   ['a clone in an ignored folder', /repositories inside others.*scratch.other/, ({ repo }) => void execFileSync('git', ['init', '-q', path.join(repo, 'scratch', 'other')])],
   ['a clone deep in build output', /repositories inside others.*deep/, ({ dir }) => void execFileSync('git', ['init', '-q', path.join(dir, 'node_modules', 'x', 'y', 'deep')])],
   ['a note in an ignored build folder', /nothing builds again: build\/notes\.md/, ({ write }) => write('r/build/notes.md')],
-  ['a .env in an ignored build folder', /nothing builds again: build\/x\/\.env/, ({ write }) => write('r/build/x/.env')],
+  ['a .env in an ignored build folder', /nothing builds again: build[\\/]x[\\/]\.env/, ({ write }) => write('r/build/x/.env')],
   ['an own file in Inbox', /outside any repository: Inbox.mine\.txt/, ({ write }) => write('Inbox/mine.txt')],
   ['an edit git was told to assume away', /told to ignore changes in: a\.txt/, ({ repo, sh, write }) => (sh(repo, 'update-index', '--assume-unchanged', 'a.txt'), write('r/a.txt', 'mine'))],
   ['an edit under skip-worktree', /told to ignore changes in: a\.txt/, ({ repo, sh, write }) => (sh(repo, 'update-index', '--skip-worktree', 'a.txt'), write('r/a.txt', 'mine'))],
@@ -920,7 +1097,7 @@ const LOSSES: [string, RegExp, (c: ReturnType<typeof cloned>) => void][] = [
   ['a commit only a ref named like the stash holds', /1 commit\(s\) on no remote branch/, ({ repo, sh }) => (sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'update-ref', 'refs/stash-old', 'HEAD'), sh(repo, 'reset', '-q', '--hard', 'HEAD~1'))],
   ['a git note', /1 commit\(s\) on no remote branch/, ({ repo, sh }) => void sh(repo, 'notes', 'add', '-m', 'x')],
   ['a benchmark at the top of target', /nothing builds again: target\/bench\.csv/, ({ write }) => (write('r/target/debug/x.json'), write('r/target/bench.csv'))],
-  ['data in an ignored build folder', /nothing builds again: build\/out\/run\.jsonl/, ({ write }) => write('r/build/out/run.jsonl')],
+  ['data in an ignored build folder', /nothing builds again: build[\\/]out[\\/]run\.jsonl/, ({ write }) => write('r/build/out/run.jsonl')],
   ['findings in a Library outside a repository', /outside any repository: Library/, ({ write }) => write('Library/findings.md')],
   ['data in a .cache outside a repository', /outside any repository: \.cache/, ({ write }) => write('.cache/data.csv')],
 ];

@@ -2653,12 +2653,12 @@ export class MachineManager {
     return this.midTurnTotal(id) + this.othersCounted(id);
   }
 
-  /** Why `m` is at its agent limit (agentCap), or undefined. A new start and a resume both ask it, whatever folder it runs in. */
-  capFull(m: Machine): string | undefined {
+  /** Why `m` is at its agent limit (agentCap), or undefined. A new start and a resume both ask it, whatever folder it runs in. `coming` more are about to start (w10897). */
+  capFull(m: Machine, coming = 0): string | undefined {
     const others = this.othersCounted(m.id);
     const all = this.runningOn(m.id);
     const cap = agentCap(m);
-    return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${cap})` : undefined;
+    return all + coming >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${coming ? `, and ${coming} about to start` : ''}${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${cap})` : undefined;
   }
 
   /** w8913 S4: the other projects' agents mid-turn on `id` that placement here counts against its cap (none in a cell). */

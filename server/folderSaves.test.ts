@@ -604,7 +604,7 @@ test('w10896: with real git: everything found is named or counted: loose files p
   const items = (await c.refused()).state!.items;
   const all = items.join('\n');
   assert.match(items[0]!, /stash/);
-  assert.match(all, /z\/deep\/inner: .*25 commit/);
+  assert.match(all, /z[\\/]deep[\\/]inner: .*25 commit/);
   assert.match(all, /^40 more files, not listed here$/m);
   assert.match(all, /^5 more commits, not listed here$/m);
 });
