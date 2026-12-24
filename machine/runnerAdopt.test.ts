@@ -7,6 +7,7 @@ import path from 'node:path';
 import { RUNNER_PRIORITY_ENFORCE } from './runnerPriority.ts';
 import { runnerStageCheck, type Exec } from './lowIntegrity.ts';
 import { csHelper, csHelperAsync } from './csHelper.ts';
+import { cscOffThread } from './cscOffThread.ts';
 import {
   ADOPT_PROFILES,
   ADOPT_ENV_KEYS,
@@ -16,7 +17,6 @@ import {
   plainRoot,
   adoptBaseEnv,
   adoptModulePath,
-  cscOffThread,
   onceHelper,
   adoptRefusedLine,
   droppedPathLines,
