@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import childProcess, { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { procPlaces } from '../server/procPlaces.ts';
+import { useSpawnThread } from '../server/spawnThread.ts';
 import { TYPEPERF_COMMIT_ARGS, TypeperfGate, WIN_COMMIT_SCRIPT, parseTypeperfCommit, parseWinCommit } from '../server/system.ts';
 import type { StatusFile } from '../server/unityMcp.ts';
 import { formatUsageSampleLine, sanitizeUsageSample } from '../shared/usageHistory.ts';
@@ -269,4 +272,25 @@ test('w10912 (Windows): the helper, built with the in-box csc, lists what WMI li
   assert.ok(Math.abs(got.limitBytes / want.limitBytes - 1) < 0.1);
   assert.ok(Math.abs(got.committedBytes / want.committedBytes - 1) < 0.25);
   assert.notEqual((await d.run(exe, ['nonsense'], 15_000)).code, 0);
+});
+
+test("w9235: reading where processes run from starts no program on the daemon's own loop", async () => {
+  const real = childProcess.execFile;
+  const started: string[] = [];
+  childProcess.execFile = ((cmd: string) => {
+    started.push(cmd);
+    throw new Error(`${cmd} started on the loop`);
+  }) as unknown as typeof real;
+  syncBuiltinESMExports();
+  useSpawnThread('thread', () => {});
+  try {
+    const places = await procPlaces();
+    assert.deepEqual(started, []);
+    const mine = places?.find((p) => p.pid === process.pid)?.exe;
+    assert.equal(mine && fs.realpathSync(mine), fs.realpathSync(process.execPath));
+  } finally {
+    useSpawnThread(false);
+    childProcess.execFile = real;
+    syncBuiltinESMExports();
+  }
 });
