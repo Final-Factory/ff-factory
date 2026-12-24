@@ -153,3 +153,14 @@ test('w6290: maybeTick re-checks at most every retryMinutes', async () => {
   await x.r.maybeTick();
   assert.equal(x.planned.length, 2);
 });
+
+test('w10337: tryNow re-checks a slot no pass has noted, at once, and off and warn do nothing', async () => {
+  const x = rig({ mode: 'on', plans: [{ items: [inc('slot1')], listed: [] }] });
+  await x.r.tryNow(['slot1']);
+  assert.deepEqual([x.planned, x.removed.length], [[['slot1']], 1]);
+  for (const mode of ['off', 'warn'] as const) {
+    const y = rig({ mode, plans: [] });
+    assert.equal(await y.r.tryNow(['slot1']), undefined);
+    assert.deepEqual([y.planned, y.r.watched()], [[], []]);
+  }
+});

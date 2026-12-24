@@ -134,7 +134,7 @@ import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
-import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, within as pathIn } from '../server/cleanup.ts';
+import { CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
 import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
@@ -143,6 +143,7 @@ import { publishedFile, readPublished, recordPublished } from '../server/publish
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
 import { FfuBusyRetry } from './ffuBusyRetry.ts';
 import { FfuFloorRetry } from './ffuFloorRetry.ts';
+import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode } from './slotGrowthStop.ts';
 import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, staleOutputSettings, workerSceneArchives, type StaleContext, type StalePlace } from '../server/staleOutput.ts';
 import { MACHINE_CLEANUP_DEFAULTS } from '../server/config.ts';
 import { editorFolderOf, ownRecheck, planOwnLeftovers, playerSlotRoots, procNaming, runOwnLeftovers, type OwnLeftoverInputs } from '../server/ownLeftovers.ts';
@@ -162,7 +163,7 @@ import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
-import { FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -573,6 +574,11 @@ export interface DaemonConfig {
    * when unset); "warn": that last step only says what it would take; "off": neither, and no stale Unity lock lines. Read once at the daemon's start.
    */
   ffuFloorMode?: 'off' | 'warn' | 'on';
+  /**
+   * w10337: under the critical line, the cargo that compiles into an ffu slot over the cap is ended (machine/slotGrowthStop.ts).
+   * "warn" (the default when unset): only logged; "on": ended; "off": not looked at. Read once at the daemon's start.
+   */
+  slotGrowthStopMode?: 'off' | 'warn' | 'on';
   /**
    * w8741: the rule ffu-runner-target (w6291, server/installLeftovers.ts runnerTargetMode): an idle FFU CI runner's cargo
    * target outside a low pass, its stale units at 48 h, the window narrowing over the 24 GB cap, then the whole target.
@@ -1411,6 +1417,7 @@ export class Daemon {
   readonly diskUsage: DiskUsage;
   private ffuRetry?: FfuBusyRetry;
   private ffuFloorRetry?: FfuFloorRetry;
+  private slotGrowthStop?: SlotGrowthStop;
   /** The shared uv cache's daily `uv cache prune` (w5281); only with a worker root. */
   private uvPruner?: UvCachePruner;
   private mediumUvPruner?: UvCachePruner;
@@ -1952,6 +1959,7 @@ export class Daemon {
     log(ffuFirstSweepModeLine(cfg));
     log(ffuSlotLowModeLine(cfg));
     log(ffuFloorModeLine(cfg));
+    log(slotGrowthStopLine(cfg.slotGrowthStopMode)); // w10337
     log(runnerTargetModeLine(cfg));
     log(deadLeftoversModeLine(cfg));
     log(ffuNestedTargetModeLine(cfg)); // w10356
@@ -2811,6 +2819,7 @@ export class Daemon {
     if (cfg.root) this.mediumUvPruner = new UvCachePruner({ dir: mediumUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(mediumUvCacheDir(cfg.root)) });
     this.ffuRetry = this.makeFfuRetry();
     this.ffuFloorRetry = this.makeFfuFloorRetry();
+    this.slotGrowthStop = this.makeSlotGrowthStop();
     this.diskUsage = new DiskUsage({
       machine: cfg.id,
       appDir: appDirOfConfig(cfg),
@@ -3014,6 +3023,28 @@ export class Daemon {
       remove: (items) => runCleanup(items, this.cleanupGuard(), this.cleanupBusyNow()),
       size: (items) => sizePlan(items),
       passRunning: () => this.cleaner.inPass,
+      log,
+      record: (e) => {
+        appendCleanupLog(appDirOfConfig(this.cfg), e);
+        this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
+      },
+    });
+  }
+
+  /** w10337: a build that fills the drive from one ffu slot is ended, and the slot swept at its first gap (machine/slotGrowthStop.ts). */
+  private makeSlotGrowthStop(): SlotGrowthStop | undefined {
+    if (!this.cfg.root) return undefined;
+    return new SlotGrowthStop({
+      mode: () => slotGrowthStopMode(this.cfg.slotGrowthStopMode),
+      free: () => this.sandboxFree(),
+      criticalBytes: () => (this.currentPool()?.diskCriticalGB ?? DISK_CRITICAL_GB_DEFAULT) * 1024 ** 3,
+      floorBytes: () => cargoFloorGB(this.currentPool()?.diskWarnGB) * 1024 ** 3,
+      slotsDir: () => (this.cfg.root ? path.join(this.cfg.root, FFU_SLOTS_DIR) : undefined),
+      capBytes: () => runnerFirstSettings(this.cfg).ffuSlotTargetCapGB * 1024 ** 3,
+      procs: () => (this.freshProcs ?? this.procs)().catch(() => undefined),
+      targetBytes: (target) => sizeOf(target, 1_000_000),
+      end: (pid) => endPid(pid),
+      sweep: async (slots) => this.ffuRetry?.tryNow(slots),
       log,
       record: (e) => {
         appendCleanupLog(appDirOfConfig(this.cfg), e);
@@ -4553,6 +4584,7 @@ export class Daemon {
     // w6290: the busy ffu slots a pass kept over the cap, judged again between passes.
     this.timers.push(setInterval(this.timerFn('ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
     this.timers.push(setInterval(this.timerFn('ffuFloorRetry.tick', () => void this.ffuFloorRetry?.maybeTick().catch((e) => log(`clean-up: ffu floor re-check failed (w10337): ${(e as Error).message}`))), 60_000));
+    this.timers.push(setInterval(this.timerFn('slotGrowthStop.tick', () => void this.slotGrowthStop?.tick().catch((e) => log(`slot growth check failed (w10337): ${(e as Error).message}`))), 15_000));
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
     const logsDir = path.join(appDirOfConfig(this.cfg), 'logs');
     const keepLogs = () => {

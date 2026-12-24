@@ -84,6 +84,15 @@ export class FfuBusyRetry {
     for (const id of busySlotsOf(plan?.held, this.d.root())) this.watch.set(id, until);
   }
 
+  /** w10337: slots that built over the cap on a full drive (machine/slotGrowthStop.ts), tried now, not at the next retry. */
+  async tryNow(slots: string[]) {
+    const s = this.d.settings();
+    if (s.mode !== 'on' || s.staleMode !== 'on') return undefined; // warn-only would say the same line every 30 s
+    const until = this.now() + Math.max(1, s.everyMinutes) * 60_000;
+    for (const id of slots) if (!this.watch.has(id)) this.watch.set(id, until);
+    return this.tick();
+  }
+
   /** A re-check is running now (machine/ffuFloorRetry.ts waits for it). */
   get busy() {
     return this.ticking;

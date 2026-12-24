@@ -1,0 +1,132 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { GAP_WATCH_MS, SlotGrowthStop, compilingCargos, programOf, slotGrowthStopLine, slotGrowthStopMode, type Proc, type SlotGrowthStopDeps } from './slotGrowthStop.ts';
+
+const GB = 1024 ** 3;
+const SLOTS = path.resolve('/ffw/ffu-sandboxes');
+const target = (id: string) => path.join(SLOTS, id, 'target');
+
+/** A worker's shell, its cargo (pid n) and sccache's client compiling into a slot; and the rustc sccache's server started for it. */
+const build = (id: string, n: number): Proc[] => [
+  { pid: n - 1, ppid: 1, cmd: `/bin/bash -c cargo build` },
+  { pid: n, ppid: n - 1, cmd: '/rust/bin/cargo build --workspace' },
+  { pid: n + 1, ppid: n, cmd: `/tools/sccache rustc --crate-name ffu_sim --out-dir ${path.join(target(id), 'debug', 'deps')} -C x=1` },
+  { pid: n + 2, ppid: 7, cmd: `/rust/bin/rustc --crate-name ffu_sim --out-dir ${path.join(target(id), 'debug', 'deps')} -C x=1` },
+];
+const server: Proc = { pid: 7, ppid: 1, cmd: '/tools/sccache' };
+
+test('w10337: the cargo compiling into a slot is found through sccache, and the shell and the sccache server are not', () => {
+  assert.deepEqual([...compilingCargos([server, ...build('slot1', 100), ...build('slot2', 200)], SLOTS)], [['slot1', [100]], ['slot2', [200]]]);
+});
+
+test('w10337: a cargo that only runs tests, a build elsewhere and another install are left alone', () => {
+  const at = (dir: string): Proc[] => [{ pid: 10, ppid: 1, cmd: 'cargo test' }, { pid: 11, ppid: 10, cmd: `rustc --out-dir ${dir}` }];
+  assert.equal(compilingCargos([{ pid: 10, ppid: 1, cmd: 'cargo test' }, { pid: 11, ppid: 10, cmd: path.join(target('slot1'), 'debug', 'deps', 'ffu_sim-0c') }], SLOTS).size, 0);
+  for (const dir of [path.resolve('/ffw/runner/work/target/debug/deps'), path.resolve('/ffw/ffu-sandboxes-old/slot1/target/debug'), path.join(SLOTS, 'repo', 'target'), path.join(SLOTS, 'slot1', 'ffu', 'other')]) assert.equal(compilingCargos(at(dir), SLOTS).size, 0, dir);
+});
+
+test('w10337: programs by name on every system, quoted paths and spaces included; a parent loop ends', () => {
+  assert.equal(programOf('"C:\\Program Files\\rust\\bin\\cargo.exe" build'), 'cargo');
+  assert.equal(programOf('C:\\Program Files\\rust\\bin\\RUSTC.EXE --crate-name x'), 'rustc');
+  assert.equal(programOf('/Users/x/.cargo/bin/cargo build'), 'cargo');
+  assert.equal(programOf('/usr/bin/python3 run.py cargo'), 'python3');
+  assert.equal(compilingCargos([{ pid: 1, ppid: 2, cmd: 'bash' }, { pid: 2, ppid: 1, cmd: `rustc --out-dir ${target('slot1')}/debug` }], SLOTS).size, 0);
+  const quoted: Proc[] = [{ pid: 3, ppid: 1, cmd: 'cargo build' }, { pid: 4, ppid: 3, cmd: `rustc --out-dir "${target('slot1')}/debug/deps"` }];
+  assert.deepEqual([...compilingCargos(quoted, SLOTS)], [['slot1', [3]]]);
+});
+
+function rig(over: Partial<SlotGrowthStopDeps> = {}) {
+  const w = { now: 1_000_000, free: 5, sizes: { slot1: 34.6, slot2: 20, slot3: 8 } as Record<string, number>, procs: [...build('slot1', 100), ...build('slot2', 200), ...build('slot3', 300)], ended: [] as number[], swept: [] as string[][], log: [] as string[], entries: [] as Record<string, unknown>[] };
+  const s = new SlotGrowthStop({
+    mode: () => 'on',
+    free: async () => w.free * GB,
+    criticalBytes: () => 10 * GB,
+    floorBytes: () => 30 * GB,
+    slotsDir: () => SLOTS,
+    capBytes: () => 16 * GB,
+    procs: async () => w.procs,
+    targetBytes: async (t) => w.sizes[path.basename(path.dirname(t))]! * GB,
+    end: async (pid) => (w.ended.push(pid), (w.procs = w.procs.filter((p) => p.pid !== pid && p.ppid !== pid)), true),
+    sweep: async (ids) => void w.swept.push(ids),
+    log: (l) => void w.log.push(l),
+    record: (e) => void w.entries.push(e),
+    now: () => w.now,
+    ...over,
+  });
+  return { w, s };
+}
+
+test('w10337: under the critical line the largest build over the cap ends, one a minute, never one within the cap', async () => {
+  const { w, s } = rig();
+  assert.equal(await s.tick(), 'slot1');
+  assert.deepEqual(w.ended, [100]);
+  w.now += 15_000;
+  assert.equal(await s.tick(), undefined, 'the free space must show what the first one did');
+  w.now += 45_000;
+  assert.equal(await s.tick(), 'slot2');
+  w.now += 60_000;
+  assert.equal(await s.tick(), undefined, 'slot3 is within the cap');
+  assert.deepEqual(w.ended, [100, 200]);
+  assert.match(w.log[0]!, /ended 1 of 1 cargo build\(s\) \(pid 100\).*5\.0 GB free.*slot1.*34\.6 GB, over the 16\.0 GB cap/);
+  assert.deepEqual([w.entries[0]!.trigger, w.entries[0]!.slot, w.entries[0]!.ended], ['slot-growth-stop', 'slot1', [100]]);
+});
+
+test('w10337: warn says what it would end and ends nothing; off looks at nothing', async () => {
+  const { w, s } = rig({ mode: () => 'warn' });
+  assert.equal(await s.tick(), 'slot1');
+  assert.deepEqual(w.ended, []);
+  assert.match(w.log[0]!, /^slot growth \(w10337, warn-only\): would end 1 cargo/);
+  const off = rig({ mode: () => 'off', free: () => assert.fail('read in off') as never });
+  assert.equal(await off.s.tick(), undefined);
+});
+
+test('w10337: above the critical line, with the free space unread, without a cap or a process list, nothing ends', async () => {
+  for (const [free, over] of [[10, {}], [5, { capBytes: () => 0 }], [5, { free: async () => undefined }], [5, { procs: async () => undefined }]] as [number, Partial<SlotGrowthStopDeps>][]) {
+    const { w, s } = rig(over);
+    w.free = free;
+    await s.tick();
+    assert.deepEqual([w.ended, w.log], [[], []]);
+  }
+});
+
+test('w10337: a build that ended by itself while its target was measured is not ended by its old pid', async () => {
+  let reads = 0;
+  const { w, s } = rig({ procs: async () => (reads++ ? [{ pid: 100, ppid: 1, cmd: 'vim notes' }] : build('slot1', 100)) });
+  assert.equal(await s.tick(), undefined);
+  assert.deepEqual(w.ended, []);
+});
+
+test('w10337: under the floor a slot over the cap is tried every 30 s, also once its build is over, until it fits or 15 min passed', async () => {
+  const { w, s } = rig();
+  w.free = 20;
+  await s.tick();
+  w.procs = [];
+  for (let i = 0; i < 4; i++) (w.now += 15_000), await s.tick();
+  assert.deepEqual([w.ended, w.swept], [[], [['slot1', 'slot2'], ['slot1', 'slot2'], ['slot1', 'slot2']]]);
+  w.sizes.slot1 = 12;
+  w.now += 30_000;
+  await s.tick();
+  assert.deepEqual(w.swept.at(-1), ['slot2']);
+  w.now += GAP_WATCH_MS;
+  await s.tick();
+  assert.equal(w.swept.length, 4);
+});
+
+test('w10337: two ticks never overlap', async () => {
+  let go!: () => void;
+  const wait = new Promise<void>((r) => (go = r));
+  const { w, s } = rig({ targetBytes: async () => (await wait, 30 * GB) });
+  const first = s.tick();
+  assert.equal(await s.tick(), undefined);
+  go();
+  await first;
+  assert.equal(w.ended.length, 1);
+});
+
+test('w10337: warn unless daemon.json says on or off, and the start line says which', () => {
+  assert.deepEqual([undefined, 'on', 'off', 'warn', true].map(slotGrowthStopMode), ['warn', 'on', 'off', 'warn', 'warn']);
+  assert.match(slotGrowthStopLine(undefined), /: warn \(the default\)/);
+  assert.match(slotGrowthStopLine('on'), /: on \(daemon\.json/);
+  assert.match(slotGrowthStopLine('yes'), /: warn \(daemon\.json slotGrowthStopMode "yes" is not/);
+});
