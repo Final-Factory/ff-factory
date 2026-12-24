@@ -82,6 +82,7 @@ export function scoreboardFixture(dataDir: string, scale = 1): TestHistory {
   const addJob = insert('ci_jobs', 'repo,job_id,run_id,attempt,name,status,conclusion,created_at,started_at,completed_at,queue_s,run_s,cache_hit');
   const addStep = insert('ci_steps', 'repo,job_id,run_id,attempt,step_num,name,category,conclusion,started_at,completed_at,run_s');
   const addPr = insert('ci_prs', 'repo,pr,title,merge_sha,request,state,created_at,merged_at,updated_at,blames');
+  const addCommit = insert('ci_main_commits', 'repo,sha,parents,at');
   const addVerdict = insert('main_verdicts', 'repo,sha,verdict,pr,at');
 
   for (let i = 1; i <= TESTS; i++) {
@@ -111,6 +112,7 @@ export function scoreboardFixture(dataDir: string, scale = 1): TestHistory {
       return { pr: i + 1, created, merged: merged !== null && merged < FIXTURE_NOW ? merged : null, sha: `${repo.slice(-3)}-m${i + 1}` };
     });
     const merges = prs.filter((p) => p.merged !== null).sort((a, b) => a.merged! - b.merged!);
+    merges.forEach((m, i) => addCommit(repo, m.sha, merges[i - 1]?.sha ?? '', iso(m.merged!)));
     prs.forEach((p) => {
       const blamed = rnd() < 0.05 ? merges.filter((m) => m.merged! < p.created).slice(-int(1, 6))[0] : undefined;
       addPr(repo, p.pr, `PR ${p.pr}`, p.merged === null ? null : p.sha, `w${p.pr}`, p.merged === null ? 'open' : 'merged', iso(p.created), p.merged === null ? null : iso(p.merged), iso(p.merged ?? p.created), blamed ? JSON.stringify({ prs: [blamed.pr], tests: [], compile: rnd() < 0.2 }) : null);

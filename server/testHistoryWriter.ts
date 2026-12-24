@@ -16,6 +16,7 @@ function work(m: WriterAsk): unknown {
   if (m.op === 'addCiRuns') return h.addCiRuns(m.runs);
   if (m.op === 'relabelRechecks') return h.relabelRechecks(m.repo, m.after, m.limit);
   if (m.op === 'addCiPrs') return h.addCiPrs(m.prs);
+  if (m.op === 'addMainCommits') return h.addMainCommits(m.repo, m.commits);
   if (m.op === 'noteCompileError') return h.noteCompileError(m.repo, m.runId, m.attempt, m.error);
   if (m.op === 'noteMachineKill') return h.noteMachineKill(m.repo, m.runId, m.attempt, m.reason);
   if (m.op === 'noteReruns') return h.noteReruns(m.repo, m.runId, m.attempt, m.reruns);
