@@ -2165,6 +2165,9 @@ export const ROOM_LINE_MARGIN_GB = 5;
 /** w10337: between the soft threshold and the FFU line, a pass that freed less than this is repeated only this often. */
 export const ROOM_PASS_WORTH_BYTES = GB;
 export const ROOM_IDLE_PASS_MINUTES = 60;
+/** w9235: on a paused machine a low-space pass is repeated only this often, or sooner once free space fell by PAUSED_FALL_BYTES. */
+export const PAUSED_LOW_PASS_MINUTES = 60;
+export const PAUSED_FALL_BYTES = GB;
 /** The free space under which a pass runs early and by the low rules: the soft threshold, or the FFU line above it (w10337). */
 export function passLineBytes(s: { softFreeGB: number; room?: { lineGB: number; floorGB: number } }, totalBytes: number | undefined): number {
   const soft = softFreeBytes(s.softFreeGB, totalBytes);
@@ -2295,6 +2298,11 @@ export interface CleanupRunnerDeps {
   hold?(): string | undefined;
   /** Below this much free space a hold no longer defers a pass (the pool's disk_warn_gb + 5 GB). Absent: a hold always defers. */
   holdFloorGB?(): number | undefined;
+  /**
+   * w9235: the machine is paused. Only low space starts a pass then, at most every PAUSED_LOW_PASS_MINUTES while free space
+   * holds; the hourly pass waits for the unpause.
+   */
+  paused?(): boolean;
   /** A pass a hold deferred, said once per held stretch (the clean-up log shows why no pass ran). */
   deferred?(why: string): void;
   /** The machine's worker install folder (w896): clean-up deletes only inside it; the notice says so. Absent: none (the portal's host). */
@@ -2447,6 +2455,12 @@ export class CleanupRunner {
     return undefined;
   }
 
+  private dueWhilePaused(trigger: 'hourly' | 'low-space', freeBytes: number | undefined): boolean {
+    if (trigger !== 'low-space') return false;
+    if (this.last?.freeBytes === undefined || freeBytes === undefined) return true;
+    return freeBytes <= this.last.freeBytes - PAUSED_FALL_BYTES || this.now() - this.lastPassAt >= PAUSED_LOW_PASS_MINUTES * 60_000;
+  }
+
   /** The periodic look (the host guard's tick, the daemon's timer). */
   /** A pass is running now (w6290: the busy ffu slots' re-check waits for it). */
   get inPass() {
@@ -2482,7 +2496,7 @@ export class CleanupRunner {
     const v = await this.volumes();
     this.recordFree(v.free);
     const trigger = this.due(v.free, undefined, this.d.fitSoftToVolume ? v.total : undefined);
-    if (!trigger) return undefined;
+    if (!trigger || (this.d.paused?.() && !this.dueWhilePaused(trigger, v.free))) return undefined;
     const hold = this.d.hold?.();
     const floor = this.d.holdFloorGB?.();
     if (hold && !(floor !== undefined && v.free !== undefined && v.free < floor * GB)) {

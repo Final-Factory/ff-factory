@@ -66,11 +66,19 @@ test('pauseTimers: every recurring timer in machine/daemon.ts is classified in D
     assert.ok(registered.includes(name), `stale entry ${name} in DAEMON_TIMER_POLICIES not found in machine/daemon.ts`);
   }
   // Essential pause/link/tray/update timers must stay 'keep'
-  for (const mustKeep of ['heartbeat', 'trayState', 'selfReboot', 'selfUpdate.tick', 'offerSelfUpdate', 'reportStats', 'outsideWatch.tick']) {
+  for (const mustKeep of ['heartbeat', 'trayState', 'selfReboot', 'selfUpdate.tick', 'offerSelfUpdate', 'reportStats', 'outsideWatch.tick', 'loadGate.tick', 'cleaner.tick']) {
     assert.equal(DAEMON_TIMER_POLICIES[mustKeep], 'keep', `${mustKeep} must stay 'keep' while paused`);
   }
+  for (const quiet of ['sweeper.tick', 'ffuRetry.tick', 'ffuFloorRetry.tick', 'pool.tick', 'ciRunnerScale.tick']) {
+    assert.equal(DAEMON_TIMER_POLICIES[quiet], 'skip-when-paused-quiet', `${quiet} must skip once paused and quiet`);
+  }
+  // Every recurring timer goes through timerFn: the callback is one, or a const made by one
+  const wrapped = new Set([...src.matchAll(/const (\w+) = this\.timerFn\(/g)].map((m) => m[1]!));
+  for (const m of src.matchAll(/this\.timers\.push\(\s*set(?:Interval|Timeout)\(\s*([\w.]+)/g)) {
+    assert.ok(m[1] === 'this.timerFn' || wrapped.has(m[1]!), `a timer in machine/daemon.ts runs ${m[1]} without this.timerFn and a pause policy`);
+  }
   // Heavy disk/maintenance timers must skip while paused
-  for (const mustSkip of ['cleaner.tick', 'slotCaches.tick', 'diskUsage.tick', 'sweeper.tick', 'ffuRetry.tick', 'reportBenchHours']) {
+  for (const mustSkip of ['slotCaches.tick', 'diskUsage.tick', 'reportBenchHours', 'runnerListenerHeal.tick']) {
     assert.equal(DAEMON_TIMER_POLICIES[mustSkip], 'skip-when-paused', `${mustSkip} must skip while paused`);
   }
 });
@@ -107,6 +115,46 @@ test('CleanupRunner: a low-space pass taking >= LOW_PASS_MINUTES enforces cooldo
   clock += LOW_PASS_MINUTES * 60_000;
   await runner.tick();
   assert.equal(passCount, 2);
+});
+
+test('CleanupRunner: a paused machine starts no hourly pass, and still a low-space one', async () => {
+  const GB = 1024 ** 3;
+  let clock = 1_000_000_000;
+  let free = 200 * GB;
+  let paused = true;
+  const lows: boolean[] = [];
+  const runner = new CleanupRunner({
+    settings: () => ({ everyMinutes: 60, softFreeGB: 100 }),
+    diskPaths: () => ['/fake'],
+    statfs: async () => ({ free, total: 500 * GB }),
+    pass: async (low) => {
+      lows.push(low);
+      return { removed: [], failed: [], bytes: 0 };
+    },
+    consumers: async () => [],
+    paused: () => paused,
+    log: () => undefined,
+    done: () => undefined,
+    now: () => clock,
+  });
+  const after = async (minutes: number) => {
+    clock += minutes * 60_000;
+    await runner.tick();
+    return lows.length;
+  };
+  assert.equal(await after(0), 0, 'plenty of space: no pass while paused');
+  assert.equal(await after(180), 0, 'however long the pause');
+  free = 50 * GB;
+  assert.equal(await after(1), 1, 'low space: a pass although paused');
+  assert.deepEqual(lows, [true]);
+  assert.equal(await after(20), 1, 'space holds: not repeated every 15 minutes');
+  free = 48 * GB;
+  assert.equal(await after(1), 2, 'space fell further: a pass again');
+  assert.equal(await after(61), 3, 'and hourly while it stays low');
+  free = 200 * GB;
+  assert.equal(await after(120), 3);
+  paused = false;
+  assert.equal(await after(1), 4, 'the hourly pass comes after the unpause');
 });
 
 test('staleUnityLibraries: stops walking when stop() returns true', async () => {

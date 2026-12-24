@@ -4,7 +4,7 @@
 // held LothDesktop's ffu-lothdesktop-1 suspended about 9.2 h and -2 about 6.7 h of the day's first 16.6 h (daemon log),
 // GitHub showed both offline, and CI-first (machine/ciFirstWin.ts, w6110) now gives a running job the machine's CPU over
 // agents' tools. LOAD_GATES is empty, so a runner is paused only by the exclusive bench turn (machine/benchRunners.ts)
-// or a person's hold (w5916, below); the CPU code stays for a machine a person gates again by name.
+// or a person's hold (w5916, below) or pause (w9235); the CPU code stays for a machine a person gates again by name.
 //
 // How a gate works where one is set: a job is offered to a runner only while its listener polls GitHub, so a listener that
 // does not run takes no job and the job goes to another runner with the label. So while the machine's CPU stays high the daemon suspends
@@ -21,6 +21,7 @@ import { holdsJob, listenerLog, runnerCensus, type ListenerLog, type RunnerCensu
 import { startedText } from './hostGuard.ts';
 import type { Proc } from './unity.ts';
 import type { RunnerHoldReport } from '../shared/runnerHold.ts';
+import type { LogFollow } from './runnerDrain.ts';
 
 export interface LoadGateSettings {
   /** Suspend once the mean CPU over pauseOverMs is at or over this (percent, all cores). */
@@ -128,7 +129,23 @@ export const RECONNECT_FOR_MS = 10 * 60_000;
 export const RESUME_RETRY_MS = 30_000;
 export const RESUME_RETRY_MAX_MS = 10 * 60_000;
 
+/** w9235: how often a runner that is to stop is looked at while its job runs, to stop it before its next job (one fstat each). */
+export const DRAIN_LOOK_MS = 50;
+/** w9235: on a paused machine whose runners are all stopped (or watched until their job ends) the process list is read this often. */
+export const PAUSED_LOOK_MS = 60_000;
+
 export interface LoadGateDeps {
+  /**
+   * w9235: this machine's pause (tray, schedule, activity), read at every look: it drains the runners as a hold does, for
+   * as long as it lasts. It comes from the daemon's own pause.json, so it needs no portal and survives a restart.
+   */
+  pause?(): { why: string; since: string } | undefined;
+  /** w9235: follow a runner's listener log while its job drains (machine/runnerDrain.ts). */
+  follow?(root: string): LogFollow | undefined;
+  /** w9235: calls `look` every DRAIN_LOOK_MS until the answer is called. Absent: nobody looks between two ticks. */
+  every?(look: () => void): () => void;
+  /** w9235: a drain waits on a busy runner (true) or no longer (false): Windows keeps its suspend helper ready meanwhile. */
+  draining?(on: boolean): void;
   settings: LoadGateSettings | undefined;
   /** w10285: memory admission gate for idle CI runners on low-RAM shared hosts. */
   memGate?: MemGateSettings;
@@ -164,6 +181,18 @@ export interface LoadGateDeps {
 /** A job runs on that runner: a worker under its listener, or any worker run from its folder (one whose parent link is lost). */
 const busy = (c: RunnerCensus, l: RunnerCensus['listeners'][number]) => l.busy || c.workers.some((w) => w.root.toLowerCase() === l.root.toLowerCase());
 
+/**
+ * w9235: the line that says the listener's last job is done, when that is the log's last word on jobs and the job came
+ * through GitHub's run service (its acknowledge is in the log). Such a job's worker reports the result itself; an older
+ * kind of job the listener completes after this line, so it is left to the ordinary look.
+ */
+export function jobEnded(tail: string): string | undefined {
+  const log = listenerLog(tail);
+  if (log.state !== 'idle' || !log.line || !/: Job .* completed with result: /.test(log.line)) return undefined;
+  const before = tail.slice(0, tail.lastIndexOf(log.line));
+  return before.lastIndexOf("Acknowledging runner request '") > before.lastIndexOf(' completed with result: ') ? log.line : undefined;
+}
+
 const base = (root: string) => root.replace(/\/+$/, '').split('/').pop() ?? root;
 const sameRoot = (a: string, b: string) => a.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === b.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 
@@ -180,6 +209,14 @@ export class LoadGate {
   private lifted = false;
   /** w7060: listeners whose resume failed (pid: when to try again, and the wait after that). */
   private retry = new Map<number, { at: number; wait: number }>();
+  /** w9235: the runners that are to stop once their job ends, their listener's log followed (by listener pid). */
+  private readonly watched = new Map<number, { root: string; log: LogFollow }>();
+  private stopLooking?: () => void;
+  /** w9235: the pause as the last look saw it, to tell its start and its end. */
+  private wasPaused = false;
+  private unpaused = false;
+  /** w9235: no full look before this while nothing changed on a paused machine (PAUSED_LOOK_MS). */
+  private nextLook = 0;
 
   constructor(d: LoadGateDeps) {
     this.d = d;
@@ -199,9 +236,16 @@ export class LoadGate {
     return this.st;
   }
 
+  /** What stops this machine's runners now: the portal's hold (w5916), else the machine's own pause (w9235). */
+  hold(): { why: string; since: string; pause?: true } | undefined {
+    if (this.st.hold) return this.st.hold;
+    const p = this.d.pause?.();
+    return p ? { why: p.why.slice(0, 300), since: p.since, pause: true } : undefined;
+  }
+
   /** w5916: the hold's effect on the runners, or undefined when no hold is on (set by each look). */
   holdReport(): RunnerHoldReport | undefined {
-    return this.st.hold ? this.report : undefined;
+    return this.hold() ? this.report : undefined;
   }
 
   /**
@@ -218,7 +262,7 @@ export class LoadGate {
     } else if (was) {
       this.st = { ...this.st, hold: undefined };
       this.lifted = true;
-      this.d.log(`ci hold: the hold on this machine was lifted: its CI runners take jobs again (w5916)`);
+      this.d.log(`ci hold: the hold on this machine was lifted: ${this.hold() ? 'its CI runners stay stopped while it is paused' : 'its CI runners take jobs again'} (w5916)`);
       this.d.write(this.st);
     } else return;
     await this.tick();
@@ -229,7 +273,7 @@ export class LoadGate {
    * lifts. Answers false when no hold is on (the caller starts them itself).
    */
   deferStart(roots: string[]): boolean {
-    if (!this.st.hold) return false;
+    if (!this.hold()) return false;
     const list = [...(this.st.startOnLift ?? [])];
     for (const r of roots) if (!list.some((x) => sameRoot(x, r))) list.push(r);
     this.st = { ...this.st, startOnLift: list };
@@ -263,19 +307,20 @@ export class LoadGate {
     const g = this.d.settings;
     const now = this.d.now();
     const h = this.st.hold;
+    this.lookAtPause();
     if (h && now - Date.parse(h.confirmedAt) > HOLD_LAPSE_MS) {
       this.st = { ...this.st, hold: undefined };
       this.lifted = true;
       this.d.log(`ci hold: the portal has not repeated this machine's hold (${h.why.slice(0, 120)}) since ${h.confirmedAt}: it lapses here and the CI runners take jobs again (w5916, HOLD_LAPSE_MS)`);
       this.d.write(this.st);
     }
-    let why = 'the hold on this machine was lifted';
+    let why = this.unpaused ? 'this machine was unpaused' : 'the hold on this machine was lifted';
     if (!g) {
       if (this.st.closed) {
         this.st = { ...this.st, closed: false };
         this.d.write(this.st);
       }
-      if (!this.st.hold && !this.lifted) why = 'no load gate is set for this machine';
+      if (!this.hold() && !this.lifted) why = 'no load gate is set for this machine';
     } else {
       this.samples.push({ at: now, pct: this.d.cpu() });
       // A slack past the longest window: ticks land a little over 5 s apart, so trimming at the window itself left the
@@ -317,7 +362,7 @@ export class LoadGate {
         }
       }
     }
-    const held = !!this.st.hold;
+    const held = !!this.hold();
     const cpuClosed = !!g && this.st.closed;
     const memClosed = !!mg && !!this.st.memClosed;
     const scaled = (root: string) => !!this.d.scaledOff?.(root) && !this.d.opsRunner?.(root);
@@ -328,9 +373,11 @@ export class LoadGate {
     // w8348: an entry from the old <root>/tmp file (old) is resumed whatever the gate says, and suspended again by this look if
     // the gate or a hold wants it: a forged one never stands for a listener that is in fact running (review of w8348)
     const off = this.st.suspended.filter((p) => p.mustResume || p.old || !wants(p.root));
+    const stale = this.st.suspended.filter((p) => now - Date.parse(p.at) > RECONNECT_AFTER_MS);
+    if (this.hold()?.pause && !off.length && !stale.length && !this.reconnect.size && now < this.nextLook) return;
     if (off.length) await this.resume(off, why);
     this.lifted = false;
-    const stale = this.st.suspended.filter((p) => now - Date.parse(p.at) > RECONNECT_AFTER_MS);
+    this.unpaused = false;
     if (stale.length) {
       for (const p of stale) this.reconnect.set(p.pid, now + RECONNECT_FOR_MS);
       await this.resume(stale, `suspended over ${RECONNECT_AFTER_MS / 86_400_000} days: it reconnects to GitHub for ${RECONNECT_FOR_MS / 60_000} minutes, so GitHub never removes it (14 days offline; w5916)`);
@@ -338,7 +385,111 @@ export class LoadGate {
     for (const [pid, until] of this.reconnect) if (until <= now) this.reconnect.delete(pid);
     if (!held && this.st.startOnLift?.length) await this.startLifted();
     if (held || cpuClosed || memClosed || this.d.scaledAny?.()) await this.suspendIdle(wants, scaled);
-    else this.report = undefined;
+    else {
+      this.report = undefined;
+      this.watch([]);
+    }
+  }
+
+  /** w9235: say when a pause starts and ends, and look at once then. */
+  private lookAtPause() {
+    const p = this.d.pause?.();
+    if (!!p === this.wasPaused) return;
+    this.wasPaused = !!p;
+    this.nextLook = 0;
+    if (p) this.d.log(`ci pause: this machine is paused (${p.why.slice(0, 200)}): each CI runner takes no new job until it is unpaused; one running a job finishes it first (w9235)`);
+    else {
+      this.lifted = true;
+      this.unpaused = true;
+      this.d.log(`ci pause: this machine was unpaused: ${this.st.hold ? 'its CI runners stay stopped by the hold on it' : 'its CI runners take jobs again'} (w9235)`);
+    }
+  }
+
+  /** w9235: watch exactly these busy runners until their job ends. Answers the roots that can be watched. */
+  private watch(list: { pid: number; root: string }[]): Set<string> {
+    for (const [pid, w] of this.watched)
+      if (!list.some((l) => l.pid === pid && l.root === w.root)) {
+        w.log.close();
+        this.watched.delete(pid);
+      }
+    for (const l of list) {
+      if (this.watched.has(l.pid)) continue;
+      const log = this.d.every && this.d.follow?.(l.root);
+      if (log) this.watched.set(l.pid, { root: l.root, log });
+    }
+    if (this.watched.size && !this.stopLooking) {
+      this.d.draining?.(true);
+      this.stopLooking = this.d.every!(() => void this.lookAtEnds());
+    } else if (!this.watched.size && this.stopLooking) {
+      this.stopLooking();
+      this.stopLooking = undefined;
+      this.d.draining?.(false);
+    }
+    return new Set([...this.watched.values()].map((w) => w.root));
+  }
+
+  /** Stop watching (the daemon stops). What is suspended stays so, and the next daemon takes it up from the state file. */
+  stop() {
+    this.watch([]);
+  }
+
+  /** w9235: whether this runner is to take no further job now: a hold, a pause, or the ci_runners setting. */
+  private drains(root: string): boolean {
+    return !this.d.opsRunner?.(root) && (!!this.hold() || !!this.d.scaledOff?.(root));
+  }
+
+  /**
+   * w9235: one look at the watched runners. One whose log says its job is done is suspended at once: its worker has ended,
+   * and nothing of the job is left for the listener (only for a job GitHub's run service handed over, which the worker
+   * itself completes: jobEnded). If its log then shows a next job after all, it is resumed at once, runs that job, and is
+   * watched until it ends.
+   */
+  async lookAtEnds(): Promise<void> {
+    await Promise.all(
+      [...this.watched].map(async ([pid, w]) => {
+        const tail = w.log.grown();
+        if (tail === undefined || !this.drains(w.root) || this.st.suspended.some((p) => p.pid === pid) || this.d.othersPaused?.().has(pid)) return;
+        const ended = jobEnded(tail);
+        if (!ended) {
+          if (listenerLog(tail).state === 'idle') this.nextLook = 0;
+          return;
+        }
+        const scaled = !this.hold();
+        this.st.suspended.push({ pid, root: w.root, at: new Date(this.d.now()).toISOString(), ...(scaled ? { scaled: true as const } : {}) });
+        this.d.write(this.st);
+        const err = await this.d.suspend(pid, false);
+        this.nextLook = 0;
+        if (err) {
+          this.st.suspended = this.st.suspended.filter((p) => p.pid !== pid);
+          this.d.write(this.st);
+          this.d.log(`ci drain: runner ${w.root} (listener pid ${pid}) could not be suspended as its job ended: ${err}`);
+          return;
+        }
+        const after = listenerLog(w.log.tail());
+        const lifted = !this.st.suspended.some((p) => p.pid === pid);
+        if (!lifted && after.state === 'idle' && after.line === ended) {
+          this.d.log(`ci drain: runner ${w.root} (listener pid ${pid}) suspended as its job ended: it takes no further CI job until ${scaled ? 'the ci_runners setting scales its kind up' : this.st.hold ? 'the hold is lifted' : 'this machine is unpaused'} (w9235)`);
+          return;
+        }
+        await this.undo(pid, w.root, lifted ? 'was to run again as it was suspended' : 'took its next job as it was suspended');
+      }),
+    );
+  }
+
+  /** Resume a listener that should not have been suspended; one that cannot be is kept and tried again (w7060). */
+  private async undo(pid: number, root: string, what: string): Promise<void> {
+    const err = await this.d.suspend(pid, true);
+    const rest = this.st.suspended.filter((p) => p.pid !== pid);
+    if (err) {
+      const was = this.st.suspended.find((p) => p.pid === pid) ?? { pid, root, at: new Date(this.d.now()).toISOString() };
+      this.st.suspended = [...rest, { ...was, mustResume: true }];
+      this.retry.set(pid, { at: this.d.now() + RESUME_RETRY_MS, wait: RESUME_RETRY_MS });
+      this.d.log(`ci load gate: runner ${root} (listener pid ${pid}) ${what} and could not be resumed: ${err}; tried again in ${RESUME_RETRY_MS / 1000} s (w7060)`);
+    } else {
+      this.st.suspended = rest;
+      this.d.log(`ci load gate: runner ${root} (listener pid ${pid}) ${what}: resumed; suspended once the job ends`);
+    }
+    this.d.write(this.st);
   }
 
   /**
@@ -418,26 +569,34 @@ export class LoadGate {
     const others = this.d.othersPaused?.() ?? new Set<number>();
     const stopped: (RunnerCensus['listeners'][number] & { log: ListenerLog })[] = [];
     const waits: string[] = [];
-    const hold = this.st.hold ? (root: string) => !this.d.opsRunner?.(root) : () => false;
+    const heldBy = this.hold();
+    const hold = heldBy ? (root: string) => !this.d.opsRunner?.(root) : () => false;
     const at = () => new Date(this.d.now()).toISOString();
     const drop = (pid: number) => {
       this.st.suspended = this.st.suspended.filter((p) => p.pid !== pid);
       this.d.write(this.st);
     };
+    // w9235: busy runners to stop at their job's end, and whether a runner needs the next look sooner than a paused machine's
+    const running: { pid: number; root: string }[] = [];
+    let soon = false;
     for (const l of c.listeners) {
-      if (done.has(l.pid) || others.has(l.pid) || !wants(l.root)) continue;
+      if (done.has(l.pid) || others.has(l.pid) || !wants(l.root) || this.st.suspended.some((p) => p.pid === l.pid)) continue;
       if (this.reconnect.has(l.pid)) {
         if (hold(l.root)) waits.push(l.root);
         continue;
       }
       if (busy(c, l)) {
         if (hold(l.root)) waits.push(l.root);
+        if (hold(l.root) || scaled(l.root)) running.push({ pid: l.pid, root: l.root });
         continue;
       }
       const log = listenerLog(this.d.diag(l.root));
       const why = holdsJob(log, this.d.now());
       if (why) {
+        soon = true;
         if (hold(l.root)) waits.push(l.root);
+        // handed a job, its worker not up yet: watched already, for a short job ends between two looks
+        if (log.state === 'job' && (hold(l.root) || scaled(l.root))) running.push({ pid: l.pid, root: l.root });
         if (this.heldSaid.get(l.pid) !== why) this.d.log(`ci load gate: runner ${l.root} (listener pid ${l.pid}) not suspended yet: ${why}`);
         this.heldSaid.set(l.pid, why);
         continue;
@@ -464,23 +623,14 @@ export class LoadGate {
         const after = listenerLog(this.d.diag(l.root));
         const seen = c.listeners.find((x) => x.pid === l.pid);
         if (!seen || busy(c, seen) || after.state !== 'idle' || after.line !== l.log.line) {
-          const err = await this.d.suspend(l.pid, true);
           if (hold(l.root)) waits.push(l.root);
-          if (err) {
-            // w7060: kept, marked to be resumed at the next looks (with resume's growing wait), whatever the gate says
-            this.st.suspended = this.st.suspended.map((p) => (p.pid === l.pid ? { ...p, mustResume: true } : p));
-            this.retry.set(l.pid, { at: this.d.now() + RESUME_RETRY_MS, wait: RESUME_RETRY_MS });
-            this.d.write(this.st);
-            this.d.log(`ci load gate: runner ${l.root} (listener pid ${l.pid}) took a job as it was suspended and could not be resumed: ${err}; tried again in ${RESUME_RETRY_MS / 1000} s (w7060)`);
-            continue;
-          }
-          drop(l.pid);
-          this.d.log(`ci load gate: runner ${l.root} (listener pid ${l.pid}) took a job as it was suspended: resumed; suspended once the job ends`);
+          soon = true;
+          await this.undo(l.pid, l.root, 'took a job as it was suspended');
           continue;
         }
         this.d.log(
-          this.st.hold && hold(l.root)
-            ? `ci hold: runner ${l.root} (listener pid ${l.pid}) suspended: it takes no CI job until the hold on this machine is lifted`
+          hold(l.root)
+            ? `ci hold: runner ${l.root} (listener pid ${l.pid}) suspended: it takes no CI job until ${heldBy?.pause ? 'this machine is unpaused' : 'the hold on this machine is lifted'}`
             : scaled(l.root)
               ? `ci runners: runner ${l.root} (listener pid ${l.pid}) suspended: the ci_runners setting scaled its kind down; it takes no CI job until scaled up again (w9551)`
               : `ci load gate: runner ${l.root} (listener pid ${l.pid}) suspended: it takes no CI job while this machine is loaded`,
@@ -489,10 +639,13 @@ export class LoadGate {
       }
     }
     if (changed) this.d.write(this.st);
-    if (this.st.hold) {
+    const seenAll = this.watch(running);
+    if (running.some((l) => !seenAll.has(l.root))) soon = true;
+    this.nextLook = soon ? 0 : this.d.now() + PAUSED_LOOK_MS;
+    if (heldBy) {
       const mine = new Set(this.st.suspended.map((p) => p.pid));
       const stoppedRoots = c.listeners.filter((l) => hold(l.root) && (mine.has(l.pid) || others.has(l.pid))).map((l) => base(l.root));
-      this.report = { why: this.st.hold.why, since: this.st.hold.since, stopped: [...new Set(stoppedRoots)].sort(), busy: [...new Set(waits.map(base))].sort(), startOnLift: (this.st.startOnLift ?? []).map(base) };
+      this.report = { why: heldBy.why, since: heldBy.since, ...(heldBy.pause ? { pause: true as const } : {}), stopped: [...new Set(stoppedRoots)].sort(), busy: [...new Set(waits.map(base))].sort(), startOnLift: (this.st.startOnLift ?? []).map(base) };
     } else this.report = undefined;
   }
 }
@@ -510,27 +663,32 @@ export function cpuSampler(cpus: () => os.CpuInfo[] = os.cpus): () => number {
   };
 }
 
+/**
+ * The PowerShell type that suspends and resumes: [FFSuspend]::Run(pid, resume), '' when done. Windows counts suspends, so a
+ * resume is given three times (w9235: a suspend whose answer was lost is given again); a running thread ignores the extra ones.
+ */
+export const WIN_SUSPEND_TYPE = [
+  `Add-Type -TypeDefinition @'`,
+  `using System; using System.Runtime.InteropServices;`,
+  `public static class FFSuspend {`,
+  `  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint a, bool i, int p);`,
+  `  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);`,
+  `  [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr h);`,
+  `  [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr h);`,
+  `  public static string Run(int pid, bool resume) {`,
+  `    IntPtr h = OpenProcess(0x0800, false, pid);`,
+  `    if (h == IntPtr.Zero) return "OpenProcess failed: error " + Marshal.GetLastWin32Error();`,
+  `    try { int s = resume ? NtResumeProcess(h) : NtSuspendProcess(h); if (resume) { NtResumeProcess(h); NtResumeProcess(h); } return s == 0 ? "" : "NTSTATUS 0x" + s.ToString("X8"); }`,
+  `    finally { CloseHandle(h); }`,
+  `  }`,
+  `}`,
+  `'@`,
+].join('\n');
+
 /** NtSuspendProcess / NtResumeProcess of one process of this user's (no admin, no window), as a PowerShell script. */
 export function winSuspendScript(pid: number, resume: boolean): string {
   if (!Number.isInteger(pid) || pid <= 4) throw new Error(`pid ${pid} is not a process to suspend`);
-  return [
-    `Add-Type -TypeDefinition @'`,
-    `using System; using System.Runtime.InteropServices;`,
-    `public static class FFSuspend {`,
-    `  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint a, bool i, int p);`,
-    `  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);`,
-    `  [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr h);`,
-    `  [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr h);`,
-    `  public static string Run(int pid, bool resume) {`,
-    `    IntPtr h = OpenProcess(0x0800, false, pid);`,
-    `    if (h == IntPtr.Zero) return "OpenProcess failed: error " + Marshal.GetLastWin32Error();`,
-    `    try { int s = resume ? NtResumeProcess(h) : NtSuspendProcess(h); return s == 0 ? "" : "NTSTATUS 0x" + s.ToString("X8"); }`,
-    `    finally { CloseHandle(h); }`,
-    `  }`,
-    `}`,
-    `'@`,
-    `[Console]::Out.Write([FFSuspend]::Run(${pid}, $${resume ? 'true' : 'false'}))`,
-  ].join('\n');
+  return [WIN_SUSPEND_TYPE, `[Console]::Out.Write([FFSuspend]::Run(${pid}, $${resume ? 'true' : 'false'}))`].join('\n');
 }
 
 /** w8348: the state file's name, in the daemon's own temp folder (machine/daemonState.ts). */

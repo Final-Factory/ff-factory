@@ -2,9 +2,9 @@
  * Pause-aware gating for the machine daemon's recurring timers (w9235).
  *
  * When a machine is paused, the daemon must keep only what pause, the portal link, the tray, self-update and
- * supervisor health need; background maintenance (clean-up, slot caches, disk usage, session sweep, CI/runner
- * watches) skips immediately while paused, and worker-support timers (Unity slot mailbox, bench turns, MCP scopes,
- * leftovers, host watch, read log, sandbox pool) skip once paused and no agent or sandbox editor is still winding
+ * supervisor health need, the gate that holds the CI runners, and the look at free disk space (low-space clean-up passes
+ * only); background maintenance (slot caches, disk usage, runner watches) skips immediately while paused, and
+ * worker-support timers (Unity slot mailbox, bench turns, MCP scopes, leftovers, session sweep, sandbox pool) skip once paused and no agent or sandbox editor is still winding
  * down. Leaving the intervals armed and gating their callbacks means unpause resumes every timer cleanly on its
  * next tick without re-registration races.
  */
@@ -35,6 +35,11 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'selfUpdate.tick': 'keep',
   reportStats: 'keep',
   keepLogs: 'keep',
+  recordUsageSample: 'keep',
+  // Holds the CI runners while paused: without it they go on taking jobs.
+  'loadGate.tick': 'keep',
+  // Starts low-space passes only while paused (CleanupRunnerDeps.paused), so the disk cannot fill unwatched.
+  'cleaner.tick': 'keep',
 
   // ---- Skip immediately while paused: background maintenance, disk walks, CI/runner watches ----
   'ghLogin.tick': 'skip-when-paused',
@@ -42,7 +47,6 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   resendBaseline: 'skip-when-paused',
   'runnerCache.tick': 'skip-when-paused',
   'compileBreaker.tick': 'skip-when-paused',
-  'loadGate.tick': 'skip-when-paused',
   'runnerUnits.tick': 'skip-when-paused',
   'runnerEnv.tick': 'skip-when-paused',
   'noCiRunners.first': 'skip-when-paused',
@@ -58,15 +62,13 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'runnerPriority.tick': 'skip-when-paused',
   benchPriorities: 'skip-when-paused',
   'slotCaches.tick': 'skip-when-paused',
-  writeCleanupFacts: 'skip-when-paused',
   warmScopeProbes: 'skip-when-paused',
   reportBenchHours: 'skip-when-paused',
-  'sweeper.tick': 'skip-when-paused',
-  'cleaner.tick': 'skip-when-paused',
   'diskUsage.tick': 'skip-when-paused',
-  'ffuRetry.tick': 'skip-when-paused',
   ensureBashTmp: 'skip-when-paused',
   loginRelabel: 'skip-when-paused',
+  'runnerListenerHeal.first': 'skip-when-paused',
+  'runnerListenerHeal.tick': 'skip-when-paused',
   'portalSshAudit.first': 'skip-when-paused',
   portalSshAudit: 'skip-when-paused',
 
@@ -89,6 +91,15 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'maxTail.poll': 'skip-when-paused-quiet',
   strayServerWatch: 'skip-when-paused-quiet',
   strayLowServers: 'skip-when-paused-quiet',
+  'benchProxy.restoreAll': 'skip-when-paused-quiet',
+  'playersLeaseSweep.first': 'skip-when-paused-quiet',
+  playersLeaseSweep: 'skip-when-paused-quiet',
+  'sweeper.tick': 'skip-when-paused-quiet',
+  writeCleanupFacts: 'skip-when-paused-quiet',
+  'ffuRetry.tick': 'skip-when-paused-quiet',
+  'ffuFloorRetry.tick': 'skip-when-paused-quiet',
+  // A ci_runners change (setPlan) and the gate's changes look at the runners by themselves while this is skipped.
+  'ciRunnerScale.tick': 'skip-when-paused-quiet',
 };
 
 /** Whether a timer with `policy` should run in `state`. */

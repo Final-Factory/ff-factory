@@ -31,7 +31,7 @@ export interface CiRunnerScaleDeps {
   root?: string;
   census(): Promise<RunnerCensus>;
   /** The load gate's state: which listeners it suspended, for the hold or for this setting. */
-  gate(): LoadGateState;
+  gate(): Pick<LoadGateState, 'suspended'> & { hold?: unknown };
   /** The listeners a timed run paused (machine/benchRunners.ts). */
   timedPaused(): Set<number>;
   /** The runner folders installed: each folder of <root>/ffu-runners. */

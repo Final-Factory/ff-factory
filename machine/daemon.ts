@@ -203,7 +203,8 @@ import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from '.
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { formatThrottleNote, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
-import { cpuSampler, LOAD_GATES, LoadGate, MEM_GATES, readLoadGateFile, winSuspendScript, writeLoadGateFile, type MemSnapshot } from './loadRunners.ts';
+import { followListenerLog, WinSuspender } from './runnerDrain.ts';
+import { cpuSampler, DRAIN_LOOK_MS, LOAD_GATES, LoadGate, MEM_GATES, readLoadGateFile, winSuspendScript, writeLoadGateFile, type MemSnapshot } from './loadRunners.ts';
 import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
@@ -1588,6 +1589,7 @@ export class Daemon {
         this.send({ type: 'pause', pause: p });
         this.trayState();
         this.pauseStop?.update(p.paused, p.detail);
+        this.lookAtRunners();
         if (unpaused) {
           if (this.gameOwner()) void this.pool.tick();
           this.writeCleanupFacts();
@@ -1998,7 +2000,7 @@ export class Daemon {
       this.ciRunnerScale = new CiRunnerScale({
         root,
         census: async () => runnerCensus(await pd.procs()),
-        gate: () => this.loadGate.state(),
+        gate: () => ({ suspended: this.loadGate.state().suspended, hold: this.loadGate.hold() }),
         timedPaused: () => new Set(this.benchRunners.paused().map((p) => p.pid)),
         folders: () => runnerFolders(root),
         agentName: (dir) => runnerAgentName(dir),
@@ -2007,7 +2009,7 @@ export class Daemon {
         noStart: () => {
           const noCi = noCiRunnersWhy(cfg.id);
           if (noCi) return `this machine's own look starts its runners (${noCi})`;
-          if (this.loadGate.state().hold) return 'a hold is on';
+          if (this.loadGate.hold()) return 'a hold or a pause is on';
           if (this.benchRunners.paused().length) return 'a timed run has the runners paused';
           return undefined;
         },
@@ -2018,7 +2020,20 @@ export class Daemon {
         now: () => Date.now(),
       });
     }
+    const winSuspender = machineReal && process.platform === 'win32' ? new WinSuspender((line) => log(line)) : undefined;
     this.loadGate = new LoadGate({
+      // w9235: a paused machine's runners finish their job and take no other until it is unpaused
+      pause: () => {
+        const p = this.pause.current();
+        return p.paused ? { why: p.detail, since: p.since ?? '' } : undefined;
+      },
+      follow: (root) => (real ? followListenerLog(root) : undefined),
+      every: (look) => {
+        const t = setInterval(loopLabel('drain loadGate.lookAtEnds', look), DRAIN_LOOK_MS);
+        t.unref();
+        return () => clearInterval(t);
+      },
+      draining: (on) => winSuspender?.keep(on),
       settings: machineReal ? LOAD_GATES[cfg.id.toLowerCase()] : undefined,
       memGate: machineReal ? MEM_GATES[cfg.id.toLowerCase()] : undefined,
       mem: machineReal ? () => this.memSnapshot() : undefined,
@@ -2027,7 +2042,8 @@ export class Daemon {
       cpu: cpuSampler(),
       suspend: async (pid, resume) => {
         if (process.platform !== 'win32') return sendSignal(pid, resume ? 'SIGCONT' : 'SIGSTOP');
-        return winSuspend(pid, resume);
+        const kept = await winSuspender!.call(pid, resume);
+        return kept === null ? winSuspend(pid, resume) : kept || undefined;
       },
       diag: (root) => (real ? readListenerLog(root) : undefined),
       // w5916: a person's hold drains every runner but an operations runner, and leaves a turn's paused ones to the turn
@@ -2156,7 +2172,7 @@ export class Daemon {
       opsRunner: (root) => real && isOpsRunner(root),
       healMode: () => runnerEnvHealMode(cfg),
       // w8413: a machine that runs no CI runner restarts none for its hook either (Linux; the ban's look is Windows only)
-      held: () => !!this.loadGate.state().hold || !!noCiRunnersWhy(cfg.id),
+      held: () => !!this.loadGate.hold() || !!noCiRunnersWhy(cfg.id),
       // w7320: an idle listener started before its .env named the ci-park hook, restarted once (daemon.json ciHookRestart)
       hookRestartMode: () => ciHookRestartMode(cfg, real),
       hookEnv: (root) => offLoop('readHookEnv', root),
@@ -2200,7 +2216,7 @@ export class Daemon {
           // w8413: a machine that runs no CI runner never restarts or revives one
           if (noCiRunnersWhy(cfg.id)) return true;
           const st = this.loadGate.state();
-          return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, r.root, envPlatform));
+          return !!this.loadGate.hold() || (st.startOnLift ?? []).some((x) => sameRoot(x, r.root, envPlatform));
         },
         opsRunner: (root) => isOpsRunner(root),
         owns: (root) => owners.mine(root, 'runner env'),
@@ -2267,7 +2283,7 @@ export class Daemon {
         held: (r) => {
           if (noCiRunnersWhy(cfg.id)) return true;
           const st = this.loadGate.state();
-          return !!st.hold || (st.startOnLift ?? []).some((x) => (healPlatform === 'win32' ? sameRoot(x, r.root, 'win32') : x === r.root));
+          return !!this.loadGate.hold() || (st.startOnLift ?? []).some((x) => (healPlatform === 'win32' ? sameRoot(x, r.root, 'win32') : x === r.root));
         },
         scaledOff: (r) => !!this.ciRunnerScale?.scaledOff(r),
         moving: (r) => {
@@ -2390,7 +2406,7 @@ export class Daemon {
                 paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
                 held: (root: string) => {
                   const st = this.loadGate.state();
-                  return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, root, plat === 'win32' ? 'win32' : 'darwin'));
+                  return !!this.loadGate.hold() || (st.startOnLift ?? []).some((x) => sameRoot(x, root, plat === 'win32' ? 'win32' : 'darwin'));
                 },
                 opsRunner: (root: string) => isOpsRunner(root),
                 restarting: (root: string) => !!this.runnerEnv?.restarting(root),
@@ -2722,6 +2738,7 @@ export class Daemon {
       hold: () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
       holdFloorGB: () => cleanupHoldFloorGB(this.currentPool()?.diskWarnGB),
       deferred: (why) => log(`clean-up: ${why}`),
+      paused: () => this.pause.paused,
       // The temp folder apart: a RAM-backed one (a Linux tmpfs) is never the disk (w566).
       diskPaths: () => [HOME, cfg.repoPath, ...(this.sandboxRoot() && fs.existsSync(this.sandboxRoot()!) ? [this.sandboxRoot()!] : [])],
       tempPaths: () => [env.tmp],
@@ -4016,7 +4033,7 @@ export class Daemon {
     this.timers.push(setInterval(this.timerFn('benchTurn.tick', () => void this.benchTurn.tick()), 5_000));
     this.timers.push(setInterval(this.timerFn('benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
     this.timers.push(setInterval(this.timerFn('benchQuiet.tick', () => void this.benchQuiet.tick()), 5_000));
-    this.timers.push(setInterval(this.timerFn('loadGate.tick', () => void this.loadGate.tick().then(() => this.sendRunnerHold())), 5_000));
+    this.timers.push(setInterval(this.timerFn('loadGate.tick', () => void this.loadGate.tick().then(() => this.runnersLooked())), 5_000));
     this.timers.push(setInterval(this.timerFn('runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     this.timers.push(setInterval(this.timerFn('machineConfig', () => this.sendMachineConfig()), 60_000));
     // w9551: the ci_runners setting's look: what it scales down, what it starts, and each runner's state to the portal
@@ -4354,6 +4371,7 @@ export class Daemon {
     this.rpc?.close();
     this.tray?.stop();
     this.pause.stop();
+    this.loadGate.stop();
     this.guard?.stop();
     this.cliScrub?.stop();
     clearTimeout(this.usageTimer);
@@ -4634,6 +4652,21 @@ export class Daemon {
     if (key === this.runnerHoldKey || this.ws?.readyState !== WebSocket.OPEN) return;
     this.runnerHoldKey = key;
     this.send({ type: 'runner_hold', report });
+  }
+
+  /** After the gate's look: its report, and on a quiet paused machine (its ciRunnerScale.tick skips) the runners' states with it. */
+  private runnersLooked() {
+    const sent = this.runnerHoldKey;
+    this.sendRunnerHold();
+    if (this.runnerHoldKey !== sent && this.pauseTimerState().quiet) void this.sendCiRunners();
+  }
+
+  /** w9235: a pause, an unpause or a new ci_runners plan acts on the CI runners now, not at the next timer. */
+  private lookAtRunners() {
+    void this.loadGate
+      ?.tick()
+      .then(() => this.sendRunnerHold())
+      .then(() => this.sendCiRunners());
   }
 
   /** The last ci_runners report sent on this link (w9551), without its time, so it goes only when it changes. */

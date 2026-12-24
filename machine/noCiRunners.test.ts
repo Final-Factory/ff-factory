@@ -164,7 +164,7 @@ test('daemon.ts: every runner start route and the look are gated by the ban (w84
   assert.match(src, /never: \(\) => noCiRunnersWhy\(cfg\.id\),/);
   // the host guard's start after a grow
   assert.match(src, /deferRunners: \(roots: string\[\]\) => \{\s*const noCi = noCiRunnersWhy\(this\.cfg\.id\);\s*return noCi \? `this machine runs no CI runner/);
-  assert.match(src, /held: \(\) => !!this\.loadGate\.state\(\)\.hold \|\| !!noCiRunnersWhy\(cfg\.id\)/, "RunnerUnits (Linux) restarts none for its hook");
+  assert.match(src, /held: \(\) => !!this\.loadGate\.hold\(\) \|\| !!noCiRunnersWhy\(cfg\.id\)/, "RunnerUnits (Linux) restarts none for its hook");
   // RunnerAdopt is built only when offered (offered is false for a banned machine)
   assert.match(src, /RunnerAdopt\.offered\(cfg\.id\)\) \{\s*this\.runnerAdopter = new RunnerAdopt/);
   // the look on its timers

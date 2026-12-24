@@ -237,7 +237,7 @@ export interface CiRunnerGithub {
 
 /** One runner's live state in a few words: "ffu-beast-2 (ffu): busy, plan on, GitHub online busy". */
 export function ciRunnerStateText(r: CiRunnerLocal, gh: CiRunnerGithub | undefined): string {
-  const local = r.state === 'suspended' ? `suspended${r.by ? ` (${r.by === 'scaled' ? 'scaled down' : r.by === 'hold' ? 'hold' : r.by === 'timed' ? 'timed run' : 'CPU gate'})` : ''}` : r.state;
+  const local = r.state === 'suspended' ? `suspended${r.by ? ` (${r.by === 'scaled' ? 'scaled down' : r.by === 'hold' ? 'hold or pause' : r.by === 'timed' ? 'timed run' : 'CPU gate'})` : ''}` : r.state;
   const kind = gh ? runnerKindOf(gh.labels) : undefined;
   const github = gh ? `GitHub ${gh.status}${gh.busy ? ' busy' : ''}` : 'GitHub not read';
   const heal = r.health
