@@ -11,7 +11,7 @@ import { clientAddress, directAddress, isLoopback } from './clientAddress.ts';
 /** The most a page may send in one message (w5527: ws's default is 100 MiB). The page sends only its ready line on /ws (w6336); ws closes the socket with 1009 above this, and the page reconnects with its backoff. */
 export const PAGE_MAX_PAYLOAD = 1024 * 1024;
 
-export type ClosedBy = 'page' | 'ping-timeout' | 'restart' | 'network';
+export type ClosedBy = 'page' | 'ping-timeout' | 'restart' | 'backlog' | 'network';
 export type Via = 'funnel' | 'tailnet' | 'local' | 'other';
 
 /** w9264: live connect-time budget (open + first state + parse + render) recorded in /api/health and warned when exceeded. */
@@ -287,7 +287,7 @@ export class PageSockets<S extends object> {
   }
 
   /** The server is about to end this socket itself (call before terminate/close), so its close line says so. */
-  serverClosing(ws: S, by: 'ping-timeout' | 'restart') {
+  serverClosing(ws: S, by: 'ping-timeout' | 'restart' | 'backlog') {
     const o = this.open.get(ws);
     if (o) o.serverClose = by;
   }
@@ -297,7 +297,7 @@ export class PageSockets<S extends object> {
     if (!o) return;
     this.open.delete(ws);
     const by: ClosedBy = o.serverClose ?? (code === 1006 ? 'network' : 'page');
-    if (by === 'ping-timeout' || by === 'network') this.countDrop(o.user);
+    if (by === 'ping-timeout' || by === 'backlog' || by === 'network') this.countDrop(o.user);
     const r = clean(reason);
     this.log(`page socket closed: ${o.user} from ${o.addr} via ${o.via}, code ${code}${r ? ` "${r}"` : ''}, by ${by}, open ${secs(this.now() - o.at)}${this.dropNote(o.user)}`);
   }
