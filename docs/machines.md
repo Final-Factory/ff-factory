@@ -2399,25 +2399,26 @@ takes such work".
     removal inside a file the branch also changed otherwise is not seen). In doubt it counts.
   - *The mark.* The refusal ends with `[unsaved <mark>]` and a list of files with sizes and commits. The mark
     (`machine/folderState.ts`) is a hash of every file's path, size and time, and of each repository's HEAD, branches, tags,
-    stashes and index: any change gives another. It is taken before the check, so what is written meanwhile is not in it. What
-    could not be read, or a remote that did not answer, gives no mark, so nothing is filed on a guess; a day after its workers'
+    stashes, index and worktrees: any change gives another, but for an edit that keeps a file's size and time. It is taken before the check, so what is written meanwhile is not in it. What
+    could not be read, a git call that failed, or a remote that did not answer gives no mark, so nothing is filed on a guess; a day after its workers'
     last activity such a folder is a person's to look at. The list names every finding first (stashes, worktrees, an unfinished
     rebase), then 20 files and 20 commits, and how many more.
   - *The request.* `low` priority, agent-only, pinned to that computer, for the person of the request the work came from and
     on their account; it keeps the untrusted mark of an untrusted source. The mark is on the request (`folderSave`), so a
-    restart forgets nothing: one open request per folder, never a second for the same mark, at most 3 for one folder, one open per
+    restart forgets nothing (closed ones are kept 90 days for this): one open request per folder, never a second for the same mark, at most 3 for one folder, one open per
     computer and 3 in all (one on a held or offline computer takes no place). What waits for room, or for a held computer, is asked about again each hour. It starts like any other
     request, within the computer's agent limit, its pause and its hours.
   - *Told instead.* While the request the work came from is open and its worker is on that computer, that worker is told
-    (`foldersTold`) and nothing is filed.
+    (`foldersTold`) and nothing is filed. When its worker is on another computer, a request is filed that only saves the work
+    and names the branch for that request.
   - *A person decides* where no request is known, the workers in it were on several people's requests, the folder is one a folder request's own worker
     left, or its request closed without clearing it. The folder stays and the dispatcher hears it
     once, also over restarts (`foldersAsked`).
   - *The worker* only reads the old folder (nothing new is allowed to it: a worker could always read there, and the write fences
     stay) and brings commits over with `git fetch <that folder>` into a clone of its own. It saves first, then decides from
     evidence to finish or to drop, and never puts a token or player data anywhere.
-  - *The delete.* Its newest DONE ends with `Folder cleared: <machine>/<folder> <mark>` (only DONE and Learned lines may follow;
-    quoted anywhere else it clears nothing). Once the request is closed the sweep asks for
+  - *The delete.* Its newest DONE ends with `Folder cleared: <machine>/<folder> <mark>` (only a bare DONE line and
+    a Learned line may follow; quoted anywhere else, or left out of a later DONE, it clears nothing). Once the request is closed the sweep asks for
     the delete at once, with that mark as `saved`. The daemon deletes the folder only while its mark is still that one; else it
     checks it as ever. Running programs still refuse. This is the one delete path: a request that is open keeps its folder.
   - `folderSaves` (set_app_config, owner-only, read live): unset or `"on"`; `"warn"` keeps such folders, and all the old check keeps, and says what

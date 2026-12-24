@@ -36,6 +36,7 @@ import type { PortalPinStatus } from '../machine/portalPin.ts';
 import type { ClaudeSmokeResult } from './claudeSmoke.ts';
 import { branchProblem, normalizePurpose, slugify } from './sandboxes.ts';
 import { gameSandboxes, lightFolders } from '../shared/sandboxKind.ts';
+import { lightLeftOf } from './folderSaves.ts';
 import { isLightId, lightName } from '../machine/lightFolders.ts';
 import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
@@ -3186,6 +3187,8 @@ export class MachineManager {
       this.liveCountsChanged();
     }
     if (moved || saved || lost) {
+      const left = lightLeftOf(s.info);
+      if (left) s.info.lightLeft = left;
       delete s.info.movedFrom;
       delete s.info.savedWork;
       delete s.info.liveLost;

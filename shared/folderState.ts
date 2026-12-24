@@ -33,13 +33,23 @@ export const CLEARED = 'Folder cleared:';
 /** The line a worker's DONE carries once nothing in the folder is needed any more: all of it saved, or shown not to be needed. */
 export const clearedLine = (machine: string, folder: string, mark: string): string => `${CLEARED} ${machine}/${folder} ${mark}`;
 
-/** Whether `report` ends with that line. Other cleared lines, DONE and Learned lines may follow it; anywhere else it is a quote, or was taken back after. */
+const DONE_ONLY = /^[\s*_>`-]*(DONE[*_`]*:?[*_`]*\s+[*_`]*w\d+|w\d+[*_`]*\s*[:\u2014\u2013-]\s*[*_`]*DONE)[\s.`*_]*$/i;
+const TRAILER = /^[\s*_>`-]*(Learned|Ships in|pre-1\.0|FFU)[*_`]*:/i;
+
+/**
+ * Whether `report`, one report's own text, ends with that line. After it only other cleared lines, one DONE line with nothing
+ * but its id, and one of each line that closes a report (Learned, ...) may follow; anywhere else it is a quote, or was taken back after.
+ */
 export function saysCleared(report: string, machine: string, folder: string, mark: string): boolean {
   const want = clearedLine(machine, folder, mark).toLowerCase();
   const own = report.split('\n').map((l) => l.trim().replace(/^`(.*)`$/, '$1')).filter(Boolean);
+  const after = new Set<string>();
   for (const l of own.reverse()) {
     if (l.toLowerCase() === want) return true;
-    if (!l.startsWith(CLEARED) && !/^[*_`]*((LEG )?DONE|Learned)[*_`]*: /.test(l)) return false;
+    if (l.startsWith(CLEARED)) continue;
+    const kind = DONE_ONLY.test(l) ? 'done' : TRAILER.exec(l)?.[1]!.toLowerCase();
+    if (!kind || after.has(kind)) return false;
+    after.add(kind);
   }
   return false;
 }

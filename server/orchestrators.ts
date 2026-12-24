@@ -10159,7 +10159,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // reports' text is kept for a later re-check (recheckDone): each DONE of this worker's on it, newest last (w515).
       const prior = doneOf(w)[s.id];
       const was = prior?.text;
-      w.done = { ...doneOf(w), [s.id]: { at: this.now().toISOString(), report, text: (was ? `${was}\n\n${text}` : text).slice(-DONE_TEXT_CHARS) } };
+      w.done = { ...doneOf(w), [s.id]: { at: this.now().toISOString(), report, text: (was ? `${was}\n\n${text}` : text).slice(-DONE_TEXT_CHARS), ...(w.folderSave || w.foldersTold ? { last: text.slice(-DONE_TEXT_CHARS) } : {}) } };
       this.releaseAfterDone(w);
       if (!ops) this.dropWorkerWaitsOf(w, s.id);
       // w6397 / w10222: its follow-up's id or drop notice, sent mid-turn, would resume it after this DONE for nothing (w6401).

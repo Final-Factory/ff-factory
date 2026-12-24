@@ -41,6 +41,8 @@ const KEEP_CLOSED = 300;
  * could no longer be reopened, listed or named by id within its seven).
  */
 export const KEEP_CLOSED_MS = 7 * 86_400_000;
+/** w10896: a closed request about a light folder's unsaved work is what keeps a second one for the same content from being filed. */
+export const KEEP_FOLDER_MS = 90 * 86_400_000;
 /** Never more closed ones than this, whatever their age: the file is rewritten on every change. */
 const MAX_CLOSED = 2000;
 
@@ -500,12 +502,13 @@ export function dispatchNotice(w: WorkItem, what: string, note?: string): string
 
 /**
  * Keep every open item, the newest `keepClosed` closed ones, and every one closed within KEEP_CLOSED_MS (MAX_CLOSED at
- * most); returns the ids to drop.
+ * most), and those about a light folder's unsaved work for KEEP_FOLDER_MS; returns the ids to drop.
  */
 export function pruneIds(items: Iterable<WorkItem>, keepClosed = KEEP_CLOSED, now = Date.now()): string[] {
   const closed = [...items].filter((w) => !isOpen(w) && w.status !== 'stalled').sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const recent = closed.filter((w) => now - (Date.parse(w.updatedAt) || 0) < KEEP_CLOSED_MS).length;
-  return closed.slice(Math.min(MAX_CLOSED, Math.max(keepClosed, recent))).map((w) => w.id);
+  const ofFolder = (w: WorkItem) => !!(w.folderSave || w.foldersTold || w.foldersAsked) && now - (Date.parse(w.updatedAt) || 0) < KEEP_FOLDER_MS;
+  return closed.slice(Math.min(MAX_CLOSED, Math.max(keepClosed, recent))).filter((w) => !ofFolder(w)).map((w) => w.id);
 }
 
 /** Open items first (question, new, queued, blocked, active; by priority, then oldest), then closed ones, newest first. */

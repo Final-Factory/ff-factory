@@ -1,5 +1,6 @@
 import type { MachineSandbox, SessionInfo, WorkItem } from '../shared/types.ts';
 import { clearedLine, saysCleared, splitFolderState, UNCHECKED, type FolderState } from '../shared/folderState.ts';
+import { isLightId } from '../machine/lightFolders.ts';
 import { latestWorker } from '../shared/blockers.ts';
 import { isOpen, requestDonesOf } from './work.ts';
 
@@ -88,7 +89,7 @@ export class FolderSaves {
       if (w.status !== 'done') continue;
       const said = Object.values(requestDonesOf(w)).sort((a, b) => b.at.localeCompare(a.at))[0];
       for (const f of [...(own ? [own] : []), ...(w.foldersTold ?? []).filter((x) => at(x, machine, folder))]) {
-        if (said && saysCleared(said.text ?? said.report, machine, folder, f.mark) && !(cleared && cleared.at > said.at)) cleared = { at: said.at, mark: f.mark };
+        if (said && saysCleared(said.last ?? said.text ?? said.report, machine, folder, f.mark) && !(cleared && cleared.at > said.at)) cleared = { at: said.at, mark: f.mark };
       }
     }
     return cleared ? { cleared: cleared.mark } : {};
@@ -152,7 +153,7 @@ export class FolderSaves {
       mark: state.mark,
       session: s.id,
       from: w,
-      untrusted: here.some((x) => all.some((r) => r.sessionIds.includes(x.id) && r.source?.untrusted)),
+      untrusted: from.some((x) => x.on.some((r) => r.source?.untrusted)),
     });
     return say(`${filed.id} was filed to see to it`);
   }
@@ -172,10 +173,16 @@ export class FolderSaves {
 const at = (f: { machine: string; folder: string }, machine: string, folder: string): boolean => f.machine === machine && f.folder === folder;
 
 /** Whether worker `s` worked in this folder, not in an earlier one of its id (ids are used again). */
+/** The light folders `s` left, with the one it moves out of now: `movedFrom` is deleted once its worker was told (w10896). */
+export function lightLeftOf(s: SessionInfo): SessionInfo['lightLeft'] {
+  const m = s.movedFrom;
+  return m && isLightId(m.sandbox) ? [...(s.lightLeft ?? []), { sandbox: m.sandbox, path: m.path, at: m.at }].slice(-10) : s.lightLeft;
+}
+
 function usedIt(s: SessionInfo, machine: string, sb: Pick<MachineSandbox, 'id' | 'path' | 'createdAt'>): boolean {
   if (s.kind !== 'worker' || s.machineId !== machine) return false;
   const since = Date.parse(sb.createdAt);
-  if (s.movedFrom?.sandbox === sb.id && s.movedFrom.path === sb.path && Date.parse(s.movedFrom.at) >= since) return true;
+  if (lightLeftOf(s)?.some((f) => f.sandbox === sb.id && f.path === sb.path && Date.parse(f.at) >= since)) return true;
   return s.machineSandbox === sb.id && Date.parse(s.lastActivityAt) >= since;
 }
 
@@ -211,7 +218,7 @@ const HOW = (sb: Pick<MachineSandbox, 'path'>): string[] => [
 ];
 
 const LAST = (machine: string, sb: Pick<MachineSandbox, 'id'>, state: FolderState): string[] => [
-  'Once everything in it is saved elsewhere or shown not to be needed, end your DONE report with this line, as it is and alone on its line; only the DONE and Learned lines may come after it:',
+  'Once everything in it is saved elsewhere or shown not to be needed, end your DONE report with this line, as it is and alone on its line; only a bare DONE line and the Learned line may come after it, and each new DONE report repeats it:',
   clearedLine(machine, sb.id, state.mark),
   'FF Factory then deletes the folder, if nothing in it changed since. Never delete it yourself, and leave the line out altogether, quoted too, if anything in it is still in doubt.',
 ];
@@ -224,7 +231,9 @@ function briefOf(w: WorkItem, s: SessionInfo, machine: string, sb: Pick<MachineS
     '',
     'What to do:',
     ...HOW(sb),
-    '- Then decide from evidence: the request, its pull requests, the trunk as it is now. Merged already, replaced or no longer wanted: drop it, and say what it was and why. Still wanted: finish it here, test it, open its pull request and merge it by the normal rules. In doubt, keep it saved and say so.',
+    isOpen(w)
+      ? `- ${w.id} is still open and its own worker finishes it, on another computer. Do not finish or merge anything here: name the branch in your report and under "For ${w.id}:". Drop only what is merged already or replaced, and say what it was and why.`
+      : '- Then decide from evidence: the request, its pull requests, the trunk as it is now. Merged already, replaced or no longer wanted: drop it, and say what it was and why. Still wanted: finish it here, test it, open its pull request and merge it by the normal rules. In doubt, keep it saved and say so.',
     `- If a worker runs in that folder again, stop, and end with "still open".`,
     '',
     ...LAST(machine, sb, state),

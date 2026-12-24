@@ -30,6 +30,7 @@ export const PAGE_OMITTED_SESSION_FIELDS = [
   'releaseSwitch',
   'savedWork',
   'movedFrom',
+  'lightLeft',
   'liveLost',
 ] as const satisfies readonly (keyof SessionInfo)[];
 

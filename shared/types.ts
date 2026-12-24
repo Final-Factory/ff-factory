@@ -493,6 +493,8 @@ export interface SessionInfo {
    * next message says so, then this goes.
    */
   savedWork?: { sha: string; files: number; pushed: boolean; branch: string; at: string; sideRef?: string };
+  /** w10896: the light folders `movedFrom` named before, the last ten: whose work may be in one. */
+  lightLeft?: { sandbox: string; path: string; at: string }[];
   /** Placed again in another sandbox than the one it stopped in (w640): its next message says where, then this goes. */
   /** `shared` (w1135): work that is not the game's, resumed on an agent seat beside another agent; its game tree is that agent's. */
   movedFrom?: { sandbox: string; path: string; at: string; why: string; branch: string; shared?: true; light?: true; /** w10659: its light folder was retired; the clones it held, "" when none or not known. */ retired?: string };
@@ -2853,7 +2855,7 @@ export interface WorkItem {
    * checked against again when its PRs change (w515; absent on DONEs recorded before). `leg`: a `LEG DONE: <id>` (w2972), one
    * leg of a fan-out finished: that worker is no longer on it, but nothing closes the request on it (requestDonesOf).
    */
-  done?: Record<string, { at: string; report: string; text?: string; told?: string; leg?: true }>;
+  done?: Record<string, { at: string; report: string; text?: string; /** w10896: the newest report alone, on a request a light folder's delete reads it from. */ last?: string; told?: string; leg?: true }>;
   /**
    * A hand-off request's last worker report in full (w3105): a timed leg, a pair run's leg, one another request is Blocked on
    * the report of, or one whose report has a `For wNNN:` line. A session's `lastResult` keeps only 1200 characters
