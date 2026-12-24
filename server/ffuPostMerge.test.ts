@@ -214,6 +214,28 @@ test('w4930: a PR read that fails is read again at the next look, not sent to a 
   assert.deepEqual(told.map((x) => x.id), ['w930']);
 });
 
+test('w10867: a log GitHub does not have is asked for once an hour once its run ended an hour ago, and still acted on when it comes', async (t) => {
+  const { work, told, gh, make, clock } = setup(t);
+  work.set('w930', item('w930', { prs: [{ repo: REPO, number: 921, state: 'merged', via: 'line' }] }));
+  const missing = new Error('gh api --allow-escape-sequences: gh: HTTP 404');
+  const old = { updatedAt: new Date(NOW - 2 * 3_600_000).toISOString() };
+  gh.list = [run(13, old), run(14), run(15, old)];
+  gh.logs.set(13, missing);
+  gh.logs.set(14, missing); // ended half an hour ago: its log may still come
+  gh.logs.set(15, new Error('HTTP 502')); // not an answer about the log
+  const reads = (id: number) => gh.calls.filter((c) => c === `log ${id}`).length;
+  const w = make();
+  await w.tick();
+  clock.t += 3 * 60_000;
+  await w.tick();
+  assert.deepEqual([reads(13), reads(14), reads(15)], [1, 2, 2]);
+  clock.t += 60 * 60_000;
+  gh.logs.set(13, logOf(verdict()));
+  await w.tick();
+  assert.equal(reads(13), 2);
+  assert.deepEqual(told.map((x) => x.id), ['w930']);
+});
+
 test('w4930: what a person must look at reaches the ops people: not reverted, no culprit, no request, no verdict, an unknown verdict', async (t) => {
   const { work, told, people, answer, gh, make } = setup(t);
   // A cancelled request: tellPostMergeRevert answers false (the real one is tested at the end).
