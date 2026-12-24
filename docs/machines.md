@@ -458,32 +458,24 @@ daemon.json `"env"`.
   lists sandbox computers only, and the daemon refuses any agent whose folder is the main clone (`mainCloneRefusal` in
   `server/machines.ts`, `startRefusal` in `machine/daemon.ts`). A machine without sandboxes (the m3, the m5) takes no
   workers: it gets a sandbox root through its worker-root install ([worker-root.md](worker-root.md), w513). Each
-  machine has **one agent cap** (`agentCap`): its sandboxes' agents and its standing agents mid-turn together, at most
-  `max_sandbox_agents`, else every sandbox full (`max_sandboxes` × `max_agents_per_sandbox`); a machine without
-  sandboxes runs up to 2 standing agents (`STANDING_CAP_NO_POOL`). Each sandbox has its own limit too
-  (`max_agents_per_sandbox`, below). `max_agents` is gone: the portal drops it from an old record at start and says so
+  machine has **one agent limit** (`Machine.agentLimit`, `agentCap`, w10894): the agents mid-turn on it, whether in a game
+  sandbox, a light agent folder or standing, each take one slot of it. A coordinator changes it with `machine_settings`
+  ([Agent limit](#agent-limit-w10894)). Unset, it is every sandbox full (`max_sandboxes` × `max_agents_per_sandbox`), and
+  2 on a machine without sandboxes (`STANDING_CAP_NO_POOL`). Each sandbox has its own limit too (`max_agents_per_sandbox`,
+  below). `max_agents` is gone: the portal drops it from an old record at start and says so
   once, and a daemon whose `daemon.json` still has `maxSessions` logs that it is obsolete (the portal's `welcome` sends
   the cap in that field, so an older daemon keeps working). The portal has no worker limit of its own: it runs none
   (`limits.maxSessions` and `limits.maxIdleAgents` are retired). The limits count agents
   mid-turn only, and a message that finds them full waits in the portal's queue instead of being refused; the daemon's
   own start check counts the same way, and idle finished workers are stopped by the portal's reaper
   ([orchestrators.md](orchestrators.md#agent-limits-and-idle-workers), w384).
-- **Light-agent headroom and queue-wait exclusion** (w9530, `shared/agentBudget.ts`). Lightweight agent-only workers in
-  light agent folders (w5924, measured peak ~0.7 GB RAM on `m5` vs. 8–12 GB for a Unity editor) previously shared the
-  same flat `max_sandbox_agents` cap as heavy game-sandbox workers, and workers waiting idle in local resource queues
-  (`ffu-slot`, `bench`, Unity slots) still held mid-turn slots. On multi-slot machines (`agentCap >= 2`) whose daemon
-  advertises `lightCap` in its hello:
-  - Total mid-turn capacity across game sandboxes, light folders and standing agents is `totalAgentCap(baseCap, true)` =
-    `2 × agentCap` (`beast` 6→12, `m5` 6→12, `lothdesktop` 10→20, `biscuit` 4→8; 1-slot machines such as `lothlaptop`
-    stay at 1 to preserve w1832/w2055).
-  - Heavy game-sandbox workers remain capped at `agentCap` (plus free sandboxes, `max_unity`, and 85% RAM), so light
-    agents no longer block game work when game sandboxes and editors are free.
-  - Extra light-agent headroom above `agentCap` pauses at `RAM_BUSY_PCT` (85%), and all new agent-only starts stop at
-    `AGENT_RAM_CRITICAL_PCT` (95%).
+- **RAM and queue waits in the agent limit** (w9530, w10894, `shared/agentBudget.ts`). Workers waiting idle in local resource
+  queues (`ffu-slot`, `bench`, Unity slots) held mid-turn slots. On a machine whose daemon advertises `lightCap` in its hello:
+  - With `RAM_BUSY_PCT` (85%) of the RAM used, new agent-only starts pause at half the agent limit (`ramPauseAt`, never under
+    2), and at `AGENT_RAM_CRITICAL_PCT` (95%) all of them stop.
   - Active local queue waiters (`queueWaitingSessions`: `ffu-slot` waiters seen within 3 minutes and not holding a slot,
     `bench` waiters not running, and `unity` slot waiters) are excluded from the mid-turn count on both portal and daemon.
-  - `loadOf` (w2054) divides active `midTurn` by the effective total cap so light agents no longer report a false 100%
-    load when CPU and RAM have headroom.
+  - `loadOf` (w2054) divides active `midTurn` by the agent limit.
 - **Count census** (w5972, warn only). The two counts can disagree. On 2026-11-26 placement counted beast at "2 of 6"
   while its daemon counted six agent hosts it had adopted at start, some of them stale copies of moved requests. The
   daemon's agent-cap refusals now name the agents they counted (`; counted: 11a84ee9 (slot1, running), d732483b (slot3,
@@ -1828,7 +1820,7 @@ change applies on the next reconnect; omitted on a redeploy: kept):
 | `sandbox_root` | Absolute folder for the sandboxes, e.g. `D:\work\ffsb`; unset: no sandboxes. Moving it is refused while sandboxes exist. | none |
 | `max_sandboxes` | Sandboxes that may exist at once | 3 |
 | `max_agents_per_sandbox` | Agents that may be mid-turn at once in one sandbox; idle ones take no slot, and a message past it is queued | 2 |
-| `max_sandbox_agents` | The machine's agent cap: agents mid-turn at once on it, its sandboxes' and its standing agents together (w536) | `max_sandboxes` × `max_agents_per_sandbox` |
+| `agent_limit` | The machine's agent limit at its first set-up; afterwards `machine_settings` changes it ([Agent limit](#agent-limit-w10894)) | `max_sandboxes` × `max_agents_per_sandbox` |
 | `max_unity` | Unity editors that may run at once on the machine: every top-level Unity process there counts, sandbox editors, the main clone's or its owner's own, `-batchmode` builds and test runs, peer-run editors, editors scripts start (w469, [unity-lifecycle.md](unity-lifecycle.md#unity-slots-every-editor-counts)); launches other than `unity start` wait in a queue for their slot (`unity-slot run`) | 2 |
 | `disk_warn_gb` | Below this many GB free on the sandbox volume: no new sandboxes, no new sandbox editors, and on a machine whose daemon runs the host guard (a Dev Drive install: lothdesktop's V:, BEAST) no new agent processes either (w1581) | 15 |
 | `disk_critical_gb` | Below this: idle sandbox editors stop, and agents mid-turn in sandboxes are asked to commit, push and end their turn | 10 |
@@ -2343,7 +2335,7 @@ takes such work".
   among them, is pushed (w10659). A game sandbox is never deleted or recreated by any of this.
 - **The limit per computer (w10659).** Until it, a folder stayed as long as its worker's request was open: lothdesktop had
   41 on 2026-12-23, most for workers waiting on CI, a build slot or a person. The limit (`server/lightCap.ts`) is the
-  computer's agent cap for light work (`totalAgentCapOf`: 20 on lothdesktop; at least 4), so every agent that can be mid-turn at once
+  computer's agent limit (`agentCap`; at least 4), so every agent that can be mid-turn at once
   has a folder. It never refuses a start. Above it each release pass, after the sweep, retires folders
   (`PlaceAgain.lightRetire`), two at a time per computer, the highest number first (w10895):
   - Within the limit too, a folder numbered above it goes, so the numbers end up at 1 to the limit: a new folder takes the
@@ -3014,7 +3006,7 @@ LothDesktop and Beast, not just when BEAST is full").
   its own) with its live agents against its limit (and how many are mid-turn), free sandboxes and how many
   more can be made, RAM used and its Unity editors against `max_unity` (every Unity process there, "editors 4 of 3: 1
   interactive, 3 batch", w469). Each is **BUSY** (offline; as many agents mid-turn
-  as its limit, `max_sandbox_agents` / `max_sandboxes` × `max_agents_per_sandbox`; `RAM_BUSY_PCT` (85%) of its RAM or more; no free sandbox and no room to make one; or its Unity editors at or over
+  as its agent limit; `RAM_BUSY_PCT` (85%) of its RAM or more; no free sandbox and no room to make one; or its Unity editors at or over
   `max_unity` with no editor up in a free sandbox, `editorsFull`, w4775: lothdesktop at "editors 4 of 3" still took w4773
   and w4774 on 2026-11-19 and refused their editor starts, while m3 had 0 of 1; agent-only work is not held by it) or **ROOM n%**: the
   mean of its free shares of agent slots, sandboxes (free plus those it may still make), RAM and editors, each
@@ -4402,6 +4394,27 @@ LothDesktop and Beast, not just when BEAST is full").
   takes 8-12 GB, about 15% of 64 GB) and the 10-point margin (one agent of ten slots, or about 6 GB of 64). Live agents
   count, not only mid-turn ones, because an idle agent's process holds its memory too (docs/orchestrators.md, "Agent
   limits and idle workers").
+
+### Agent limit (w10894)
+
+lothsahn: "Let's just set the agent limit on machines and each agent, light or otherwise, takes one agent slot", and "If
+machines differ, it should be a setting you can change". Every computer has one agent limit, by the same code and default.
+`machine_settings` with `machine`, `setting: agentLimit`, `value` (a whole number from 1 to 64, whatever its sandbox count,
+or `default`) and `why` sets it:
+
+- It is kept on the machine record (`Machine.agentLimit`, with who, when and why in `Machine.limitSettings`), so it survives
+  portal restarts, updates and a redeploy. The daemon gets it at once in a new `welcome`; nothing restarts.
+- It holds for new starts and resumes (`capFull` on the portal, `agentLimitRefusal` on the daemon). Lowering it ends no
+  running agent: nothing new starts until fewer run than the limit.
+- `machine_settings` with only `machine`, and `list_machines`, read back the number set, the number placement uses and how
+  many run, and say so when they differ.
+- Editors (`max_unity`), sandboxes, FFU build slots, CI runners and the CPU, RAM and disk rules keep their own limits.
+
+Until w10894 a computer had a cap for game sandbox work (`max_sandbox_agents`, now refused by `add_machine`) and twice that
+in total with light agents. The first start on the new version writes each computer the cap its
+game sandbox work had (`migrateAgentLimit`), so neither game work nor the total rises before someone sets a limit. For a mixed rollout: an older daemon is sent the limit in the fields it
+knows, and a newer daemon under an older portal takes the old total (`limitOfWelcome`). Tests:
+`server/w10894AgentLimit.test.ts`.
 
 ## The portal's own host as a machine
 

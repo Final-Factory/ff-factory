@@ -2023,7 +2023,8 @@ their wait one by one while their workers' computer was on hold; nobody set them
 again the merge-on-green CI wait each request's worker last set itself, read from its transcript (`server/ciRequeue.ts`), with
 all of `blocked_on`'s checks. It takes its old place, because the queue remembers a run it cancelled for 7 days. Nobody is
 resumed and nothing jumps the order. A request is left out, with why, when it is not active, waits on something else, its worker
-is running or was sent a message since, its last wait had no merge on green, or the pull request conflicts, is closed or has a
+is running or was sent a message since (FF Factory's own notices the worker answered with the same "still open: blocked on CI on"
+line do not count; a person's or an orchestrator's does, delivered or not), its last wait had no merge on green, or the pull request conflicts, is closed or has a
 head that is neither the one the queue cancelled nor the queue's own merge of the trunk on it. Check for a stated hold ("do not merge") first: the tool cannot.
 
 **Seeing it:** `ci_hold` with no arguments lists the holds, then each repo's queue in order (`1. Final-Factory/ffu#2686
@@ -3659,17 +3660,50 @@ compacts every orchestrator of this portal, the dispatcher included, by itself (
   started just to compact, so the next attempt waited for a later turn (05:59:09, with the context grown from 84,680 to
   92,409 tokens). That one was 79 s in when the nightly restart stopped the portal at 06:00:28.
 - **What it keeps.** Claude Code's `/compact` with a focus that asks for a summary written new, to a size
-  (`SUMMARY_MAX_CHARS`: 18,000 characters for a person's orchestrator, 23,000 for the dispatcher, about 8,000 and 10,000
+  (`SUMMARY_MAX_CHARS`: 18,000 characters for a person's orchestrator, 23,000 for the dispatcher, about 7,800 and 10,000
   tokens), of only what is still open or in force and would be lost otherwise. For a person's orchestrator
   (`PERSONAL_FOCUS`): unanswered questions both ways; decisions, approvals, holds and standing instructions in force, in
-  the person's own words, with who and when; promises; findings not told yet; timers and check-ins; one line per open
-  request it still acts on. The dispatcher's (`DISPATCHER_FOCUS`): the same decisions and holds, every hold or limit on a
-  machine, the prepared briefs of requests not started (what the ledger lacks), placements and deploy checks in flight,
+  the person's own words, with who and when and what ends each; promises; working rules it learned; findings not told
+  yet; timers and check-ins; one line per open request it still acts on. The dispatcher's (`DISPATCHER_FOCUS`): the same
+  decisions, holds and rules, unanswered questions, every hold or limit on a machine, checks still to come with their
+  times, the prepared briefs of requests not started (what the ledger lacks), placements and deploy checks in flight,
   promises, timers and capacity facts; other open requests as ids. Both leave out handled messages and what the brief,
   CLAUDE.md, memory or `list_work` already holds (`LEAN_SUMMARY`). Its memory folder is not touched.
   Why (w10887, measured 2026-12-24): with no size asked for, each summary carried the one before it forward. A person's
   orchestrator had summaries of 58,772 to 81,377 characters, 47% of the latest a list of messages long handled; the
   dispatcher's grew from 19,850 to 60,604 in five hours.
+  How the sizes were chosen (w10887, 2026-12-24): real compactions were replayed (a fresh agent read the summary before and
+  the conversation after it, then wrote the next summary at a given size), another agent wrote 30 questions with known
+  answers about what was open or in force, and a third answered them from the new summary alone. Whole answers of 30, one
+  run each:
+
+  | Chat | Size asked for (characters) | Answered | Lost |
+  | --- | --- | --- | --- |
+  | A person's, first stretch | none (the old summary, 53,860) | 29 | part of a timer's reason |
+  | | 18,000 | 29 | which request covers a topic |
+  | | 12,000 | 27 | which request covers a topic, or waits on what |
+  | | 7,000 | 24 | two decisions, a hold, a question's default, a timer |
+  | A person's, second stretch | 12,000 | 27 | three facts of requests |
+  | | 9,000 | 23 | the same, and details of a promise, a setting to enter and an open question |
+  | The dispatcher's | 23,000 | 24 | details of two questions, the end of a hold, reasons |
+  | | 15,000 | 24 | a question's detail, reasons, one request's own limits |
+  | | 10,000 | 22 | the same, and a decision no ledger holds |
+
+  Thirty questions are a sample and miss losses, so the dispatcher's first real summary (asked for 23,000 characters,
+  26,505 written) was also checked line by line against all 141 things in force before it. No hold or approval was lost outright, but dated
+  checks, unanswered questions and working rules were, so the focus now names them. The same compaction, by the same list, and a person's
+  orchestrator's second stretch by its own list of 170:
+
+  | Summary | Whole | Partly | Missing |
+  | --- | --- | --- | --- |
+  | Dispatcher's, the real one, first focus | 59 | 48 | 34 |
+  | Dispatcher's, replayed, new focus, 23,000 | 67 | 59 | 15 |
+  | Dispatcher's, replayed, new focus, 15,000 | 50 | 51 | 40 (a hold and a promise among them) |
+  | A person's, replayed, new focus, 18,000 | 142 | 17 | 11 |
+  | A person's, replayed, new focus, 12,000 | 107 | 24 | 39 (standing decisions no ledger holds among them) |
+
+  So both keep their sizes: the next smaller size tried lost decisions, though the 30 questions had passed it. Check a
+  cut against the whole list.
 - **What you see.** One line when it is done, "Compacted: 525,115 → 57,292 tokens (automatically: the context passed
   200,000 tokens), in 54 s"; nothing when it starts, and no push notification (`TurnEndMeta.compaction`; a person's
   `/compact` still notifies). A failure is an error line. The orchestrator's header shows **Context 182k**, and its
@@ -4184,7 +4218,7 @@ to do; ignore this reminder" notes, so no past wake had failed to fire and no re
 
 **The limits count agents mid-turn, nothing else** (w384, 2026-10-04: a follow-up to an idle worker was refused with
 "already 6 agents running" while six idle workers held every slot). A machine's
-agent cap (`max_sandbox_agents`: its sandboxes' and its standing agents together, w536) and `max_agents_per_sandbox` (the portal has no
+agent cap (`machine_settings` `agentLimit`, w10894: its sandboxes' and its standing agents together, w536) and `max_agents_per_sandbox` (the portal has no
 limit of its own since w510: it runs no workers, and `limits.maxSessions` is retired) count sessions that are
 running, starting or waiting for a permission answer (`isMidTurn`, `server/sessions.ts`). An idle session, its process up
 or not, takes no slot. Orchestrators never count. The Unity editor limits are unchanged.

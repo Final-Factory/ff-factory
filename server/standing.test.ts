@@ -160,7 +160,7 @@ function fakeMachines(port: FakePort): NonNullable<ConstructorParameters<typeof 
   return {
     list: () => [M1],
     // Its agent cap (w536) is port.max.
-    get: (id) => (id === 'm1' ? { ...M1, sandboxRoot: '/home/u/ffsb', maxSandboxAgents: port.max } : undefined),
+    get: (id) => (id === 'm1' ? { ...M1, sandboxRoot: '/home/u/ffsb', agentLimit: port.max } : undefined),
     isOnline: (id) => id === 'm1',
     liveCount: () => port.liveAgents(),
     createSession: (_m, opts) => port.create({ ...opts, options: () => assert.fail('a machine session gets no SDK options here') }),

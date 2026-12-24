@@ -353,7 +353,7 @@ its value. The machine's credential stays in `<root>\secrets`, and the vault sta
   root.json and drop `cleanup` and `tray` from the file.
 - `portal`: the portal's values for the machine (`PORTAL_CONFIG_KEYS`), each as its effective value
   (`MachineManager.configValuesOf`). They are:
-  - the record's sizing and pool extras: maxSandboxes, maxAgentsPerSandbox, maxUnity, maxSandboxAgents, the disk
+  - the record's sizing and pool extras: maxSandboxes, maxAgentsPerSandbox, maxUnity, agentLimit, the disk
     thresholds, the Library seed, unityBelowNormal, playerMaxFps and playerRefusedArgs (w7026), slotRepos, commitCheck and protectedPaths;
   - playOnly and noSsh;
   - the hard-coded sets' answer: `noTimedRuns` (NO_TIMED_RUNS in server/machines.ts) and `noPlayers` (NO_PLAYERS);

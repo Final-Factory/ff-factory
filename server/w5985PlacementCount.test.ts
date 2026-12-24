@@ -140,7 +140,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, mod
   const sent: string[] = [];
   sessions.send = ((id: string) => (sent.push(id), 'queued')) as SessionManager['send'];
   // beast: six sandboxes, its agent cap six (max_sandbox_agents 6, as its refusal said).
-  store.putMachine({ id: 'beast', host: 'beast', portalUrl: 'x', sessionIds: [], sandboxRoot: 'F:/ffw/sandboxes', maxSandboxes: 6, maxAgentsPerSandbox: 2, maxSandboxAgents: 6, sandboxes: SLOTS.map((id) => ({ id, sessionIds: [], unity: { state: 'stopped' } })) } as unknown as Machine);
+  store.putMachine({ id: 'beast', host: 'beast', portalUrl: 'x', sessionIds: [], sandboxRoot: 'F:/ffw/sandboxes', maxSandboxes: 6, maxAgentsPerSandbox: 2, agentLimit: 6, sandboxes: SLOTS.map((id) => ({ id, sessionIds: [], unity: { state: 'stopped' } })) } as unknown as Machine);
   const live = (id: string, sandbox: string, status: SessionInfo['status']) => {
     const info: SessionInfo = { id, kind: 'worker', title: `${id}: work`, status, permissionMode: 'default', createdAt: OLD, lastActivityAt: OLD, turns: 3, costUsd: 0, pendingPermissions: [], machineId: 'beast', machineSandbox: sandbox };
     store.putSession(info);

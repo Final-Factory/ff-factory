@@ -669,7 +669,7 @@ the page used to show a login form for it, a second sign-in that could not work.
 
 - **The cell:** `server/cellMachines.ts` answers `POST /internal/machine-credential`. The body is `{machine, action:
   "issue" | "revoke", cap?}`. It is routed by `cellInternal` after `CellIdentity.verify`, so only the hub's signed channel
-  reaches it. Issue makes the machine's record (no ssh, its cap as `maxSandboxAgents`) or replaces its credential. Revoke
+  reaches it. Issue makes the machine's record (no ssh, its cap as `agentLimit`) or replaces its credential. Revoke
   drops a live link. The record stays.
 - **The hub:** `PUT` and `DELETE /api/admin/projects/<id>/machines/<machine>` (server/index.ts, admin only), with a
   machine picker on the Projects tab (web/src/components/Projects.tsx).
