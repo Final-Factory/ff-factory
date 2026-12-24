@@ -248,35 +248,58 @@ export const OUTPUT_TOKENS_PER_CHAR = 0.75;
 export const IMAGE_CHARS = 3200;
 
 // ---------------------------------------------------------------------------------------------------------------------
-// List prices, USD per million tokens (the claude-api skill's table, 2026-10-06; cache reads 0.1x input except where the
-// table says otherwise, cache writes 1.25x input for 5 minutes and 2x for 1 hour). Used ONLY to weigh the shares of a
-// session's context among categories and to price the backfill's estimates: every dollar the portal shows as measured
-// is the SDK's own costUSD.
+// List prices, USD per million tokens (https://platform.claude.com/docs/en/about-claude/pricing, read 2026-12-24, w11230).
+// Cache writes are 1.25x input for 5 minutes and 2x for 1 hour on every model (`listUsd`); cache reads differ by version.
+// Used ONLY to weigh the shares of a session's context among categories and to price estimates: every dollar the portal shows
+// as measured is the SDK's own costUSD. Changing a price changes no turn already recorded.
 // ---------------------------------------------------------------------------------------------------------------------
 export interface Price {
   in: number;
   out: number;
   cr: number;
 }
-const PRICES: [prefix: string, p: Price][] = [
-  ['claude-fable', { in: 10, out: 50, cr: 0.25 }],
-  ['claude-mythos', { in: 10, out: 50, cr: 0.25 }],
-  ['claude-opus-5-5', { in: 4, out: 20, cr: 0.2 }],
-  ['claude-opus', { in: 5, out: 25, cr: 0.5 }],
-  ['claude-sonnet-5', { in: 2, out: 10, cr: 0.2 }],
-  ['claude-sonnet', { in: 3, out: 15, cr: 0.3 }],
-  ['claude-haiku-5', { in: 0.1, out: 0.5, cr: 0.01 }],
-  ['claude-haiku', { in: 1, out: 5, cr: 0.1 }],
-];
+/**
+ * Each family's prices, newest first, each from the version it began with. A version takes the newest row not newer than itself,
+ * so a release after the last row costs what the newest known one does until its own price is added; one older than every row
+ * takes the oldest. scripts/compact-compare.py holds a copy.
+ */
+const PRICES: Readonly<Record<string, readonly (readonly [major: number, minor: number, p: Price])[]>> = {
+  fable: [
+    [5, 2, { in: 8, out: 40, cr: 0.2 }],
+    [5, 1, { in: 10, out: 50, cr: 0.25 }],
+    [5, 0, { in: 10, out: 50, cr: 1 }],
+  ],
+  mythos: [
+    [5, 2, { in: 8, out: 40, cr: 0.2 }],
+    [5, 1, { in: 10, out: 50, cr: 0.25 }],
+    [5, 0, { in: 10, out: 50, cr: 1 }],
+  ],
+  opus: [
+    [5, 5, { in: 4, out: 20, cr: 0.2 }], // 5.6 too
+    [4, 5, { in: 5, out: 25, cr: 0.5 }], // 4.5 to 5
+    [4, 0, { in: 15, out: 75, cr: 1.5 }],
+  ],
+  sonnet: [
+    [5, 5, { in: 2, out: 10, cr: 0.1 }], // 5.6 too
+    [5, 0, { in: 2, out: 10, cr: 0.2 }],
+    [4, 0, { in: 3, out: 15, cr: 0.3 }],
+  ],
+  haiku: [
+    [5, 5, { in: 0.1, out: 0.5, cr: 0.01 }], // prompts up to 100,000 tokens; a longer one costs 5x, which a turn's summed tokens cannot show
+    [4, 5, { in: 1, out: 5, cr: 0.1 }],
+  ],
+};
 const DEFAULT_PRICE: Price = { in: 2, out: 10, cr: 0.2 };
+/** "claude-opus-5-6", "anthropic/claude-opus-5-6[1m]", "claude-opus-4-20250514" (4.0: a date is no minor version), or an alias ("opus", "sonnet[1m]"). */
+const MODEL_ID = /(?:^|\/)(?:claude-)?(fable|mythos|opus|sonnet|haiku)(?:-(\d{1,2})(?!\d)(?:[-.](\d{1,2})(?!\d))?)?/;
 export function priceOf(model: string | undefined): Price {
-  const m = (model ?? '').toLowerCase();
-  for (const [prefix, p] of PRICES) if (m.startsWith(prefix) || m.includes(`/${prefix}`)) return p;
-  // an alias the CLI reports ("opus", "sonnet", "haiku", with or without [1m])
-  if (m.startsWith('opus')) return { in: 4, out: 20, cr: 0.2 };
-  if (m.startsWith('haiku')) return { in: 0.1, out: 0.5, cr: 0.01 };
-  if (m.startsWith('fable')) return { in: 10, out: 50, cr: 0.25 };
-  return DEFAULT_PRICE;
+  const m = MODEL_ID.exec((model ?? '').toLowerCase());
+  const rows = m && PRICES[m[1]!];
+  if (!m || !rows) return DEFAULT_PRICE;
+  if (!m[2]) return rows[0]![2]; // an alias runs the newest of its family
+  const major = Number(m[2]);
+  const minor = Number(m[3] ?? 0);
+  return (rows.find(([a, b]) => major > a || (major === a && minor >= b)) ?? rows[rows.length - 1]!)[2];
 }
 /** The list price of some tokens: cache writes at the 1-hour rate (the CLI writes 1-hour entries) unless `cw5` says 5-minute. */
 export function listUsd(model: string | undefined, t: Partial<Tok> & { cw5?: number }): number {
