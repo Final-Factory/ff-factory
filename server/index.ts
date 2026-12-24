@@ -6440,6 +6440,8 @@ process.on('SIGTERM', () => stopServer(plainStop('terminated (SIGTERM)')));
 // now. JSON: drain first (scripts/restart.ps1; see server/restart.ts parseRestartRequest).
 const restartFlag = path.join(cfg.dataDir, 'restart.request');
 fs.rmSync(restartFlag, { force: true });
+// The first look is made here, not on the timer's first tick (w11167).
+fileKey(restartFlag);
 fs.rmSync(path.join(cfg.dataDir, 'drain.done'), { force: true });
 setInterval(() => {
   if (fileKey(restartFlag) === 'missing') return;
