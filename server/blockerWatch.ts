@@ -919,17 +919,21 @@ export class BlockerWatch {
     const g = gates.length === 1 && gates[0].kind === 'ci' && gates[0].ref && gates[0].mergeOnGreen ? gates[0] : undefined;
     if (!g || !this.d.orchestrators.mergedOnGreen) return this.d.orchestrators.unblock(w.id, why);
     if (!ci.get(ciKey(g.ref!, g.head))?.green) return this.d.orchestrators.unblock(w.id, `${why}; FF Factory did not merge it (the checks are not all green), and the report you left with merge_on_green was not filed`);
+    let unchecked: string | undefined;
     try {
       await this.ownedAtMerge(w, g);
-      if (await this.checkFreshBeforeMerge(w, g)) return;
+      const fresh = await this.checkFreshBeforeMerge(w, g);
+      if (fresh.defer) return;
+      unchecked = fresh.why;
       await (this.d.merge ? this.d.merge(g.ref!, g.mergeOnGreen!.head, this.d.githubPerson?.(w)) : ghMerge(g.ref!, g.mergeOnGreen!.head, ghRunner(this.d.githubPerson?.(w), `the merge of ${g.ref}`), this.d.evidenceScript));
     } catch (e) {
       const said = clipLine((e as Error).message, 1200);
-      if (this.retryMerge(w, g.ref!, said)) return;
-      console.warn(`blocker watch: ${w.id}: merge on green of ${g.ref} failed: ${said}`);
+      if (this.retryMerge(w, g.ref!, said, unchecked)) return;
+      console.warn(`blocker watch: ${w.id}: merge on green of ${g.ref} failed${unchecked ? ` (${unchecked})` : ''}: ${said}`);
       this.d.groupedRecheck?.noteFailedMerge(g.ref!, g.mergeOnGreen!.head);
       return this.d.orchestrators.unblock(w.id, `${why}; FF Factory tried to merge it: ${said}. ${this.afterRefusal(w, g as WorkBlocker, said)}`);
     }
+    this.logUnchecked(w, g, unchecked);
     // Merged: its state is read back from GitHub (noteMerged, w7730) and other gates on it judged on that.
     this.mergeTries.delete(`${w.id} ${g.ref}`);
     this.freshRechecks.delete(`${w.id} ${g.ref}`);
@@ -940,29 +944,32 @@ export class BlockerWatch {
 
   /**
    * w10154: before merge-on-green merges a PR, check whether the trunk moved in overlapping src/ crates since its green
-   * gate started. Returns true if the branch was updated and merge is deferred for the fast recheck; false to merge now.
+   * gate started. `defer`: the merge waits (the branch was updated for the fast recheck, or its pair runs). Else merge now;
+   * `why` (w11156) says why without a further recheck and how many it used, for the one journal line of the merge
+   * (logUnchecked), and is absent for a repo without the check.
    * Throws on a merge conflict so afterRefusal keeps the report and wakes the worker to resolve it.
    */
-  private async checkFreshBeforeMerge(w: WorkItem, g: { ref?: string; head?: string; mergeOnGreen?: { head: string; headRef?: string; rechecks?: number } }): Promise<boolean> {
+  private async checkFreshBeforeMerge(w: WorkItem, g: { ref?: string; head?: string; mergeOnGreen?: { head: string; headRef?: string; rechecks?: number } }): Promise<{ defer: true } | { defer: false; why?: string }> {
     const m = CI_REF.exec(g.ref ?? '');
-    if (!m || !g.mergeOnGreen) return false;
+    if (!m || !g.mergeOnGreen) return { defer: false };
     const c = repoCi(m[1]);
-    if (!this.d.freshCheck && (!c?.freshBeforeMerge || this.d.merge)) return false;
-    if (this.d.orchestrators.ciQueuePaused?.(m[1])) return false;
-    // w10234: a PR fixing a red trunk (build, test, or automatic revert) must merge on its first green run without trunk-merge restarts.
-    if (this.d.orchestrators.isTrunkFixWork?.(w, m[1], Number(m[2]), g.mergeOnGreen.headRef)) return false;
+    if (!this.d.freshCheck && (!c?.freshBeforeMerge || this.d.merge)) return { defer: false };
     const maxRechecks = this.d.freshRecheckMax?.() ?? MAX_FRESH_RECHECKS;
     const key = `${w.id} ${g.ref}`;
     const n = Math.max(this.freshRechecks.get(key) ?? 0, g.mergeOnGreen.rechecks ?? 0);
-    if (n >= maxRechecks) return false;
+    const mergeNow = (why: string) => ({ defer: false as const, why: `without a further freshness recheck: ${why}; rechecks used ${n}/${maxRechecks}` });
+    if (this.d.orchestrators.ciQueuePaused?.(m[1])) return mergeNow('the CI queue is paused (a CI hold is on)');
+    // w10234: a PR fixing a red trunk (build, test, or automatic revert) must merge on its first green run without trunk-merge restarts.
+    if (this.d.orchestrators.isTrunkFixWork?.(w, m[1], Number(m[2]), g.mergeOnGreen.headRef)) return mergeNow('it fixes a red trunk');
+    if (n >= maxRechecks) return mergeNow(maxRechecks ? 'the recheck cap is reached' : 'automatic rechecks are off (ciFreshRecheckMax 0)');
     // w10758: grouped repeat check (K=2) for already-green PRs when ciGroupedRecheck is 'on'.
     const gr = this.d.groupedRecheck;
     if (gr && gr.enabled()) {
       const st = gr.status(g.ref!, g.mergeOnGreen.head);
-      if (st === 'pending' || st === 'running') return true;
+      if (st === 'pending' || st === 'running') return { defer: true };
       if (st === 'ready') {
         const post = await gr.verifyReadyToMerge(g.ref!, g.mergeOnGreen.head);
-        if (post.action === 'merge') return false;
+        if (post.action === 'merge') return mergeNow(`its grouped recheck passed (${post.why ?? 'no reason given'})`);
         // The batch's run does not cover this merge, so it is no recheck of this PR: counted as one, it took a PR at 1/2 to
         // its cap and merged it on a tree no run had tested (ffu#3251, 2026-12-24 08:08Z). The solo check below decides.
       } else if (st === 'none') {
@@ -972,7 +979,7 @@ export class BlockerWatch {
           Number(m[2]),
           g.mergeOnGreen.head,
         );
-        if (assessed.action === 'merge') return false;
+        if (assessed.action === 'merge') return mergeNow(assessed.why ?? 'the freshness check found nothing stale');
         gr.enqueue({
           workId: w.id,
           repo: c!.repo,
@@ -982,20 +989,29 @@ export class BlockerWatch {
           person: this.d.githubPerson?.(w),
           files: assessed.files,
         });
-        return true;
+        return { defer: true };
       }
       // st === 'solo' falls through to normal solo checkPreMergeFreshness below.
     }
     const res = this.d.freshCheck
       ? await this.d.freshCheck(g.ref!, g.mergeOnGreen.head, this.d.githubPerson?.(w))
       : await checkPreMergeFreshness(ghRunner(this.d.githubPerson?.(w), `freshness check of ${g.ref}`), c!, Number(m[2]), g.mergeOnGreen.head);
-    if (res.action === 'merge') return false;
+    if (res.action === 'merge') return mergeNow(res.why ?? 'the freshness check found nothing stale');
     if (res.action === 'conflict') throw new Error(`not merged: Pull request is not mergeable (${res.why})`);
-    if (!this.d.orchestrators.moveCiHead) return false;
+    if (!this.d.orchestrators.moveCiHead) return mergeNow(`stale (${res.why}), but its CI wait cannot be moved to the new head`);
     this.freshRechecks.set(key, n + 1);
     this.d.orchestrators.moveCiHead(g.ref!, g.mergeOnGreen.head, res.newHead, { by: 'fresh-before-merge', recheck: true });
     console.log(`blocker watch: ${w.id}: ${g.ref} stale before merge (${res.why}); merged trunk -> ${res.newHead.slice(0, 10)} for fast recheck (${n + 1}/${maxRechecks})`);
-    return true;
+    return { defer: true };
+  }
+
+  /**
+   * w11156: the one journal line of a portal merge of a repo with freshBeforeMerge, written once it merged (never per look):
+   * ffu#3107 merged on 2026-12-23 on a gate older than an overlapping merge, and nothing said why it was not rechecked.
+   * A merge GitHub answered with an error carries the same words in its failure line, since it may have landed.
+   */
+  private logUnchecked(w: WorkItem, g: { ref?: string; mergeOnGreen?: { head: string } }, why: string | undefined): void {
+    if (why) console.log(`blocker watch: ${w.id}: merged ${g.ref} at ${g.mergeOnGreen!.head.slice(0, 10)} ${why}`);
   }
 
   /**
@@ -1016,7 +1032,7 @@ export class BlockerWatch {
    * hand. Between 2026-11-16 03:27Z and 09:40Z four merges (ffu#852, #856, #860, #862) failed so, and each resumed its
    * worker for a merge GitHub would have taken a minute later. True: wait for the next tick.
    */
-  private retryMerge(w: WorkItem, ref: string, said: string): boolean {
+  private retryMerge(w: WorkItem, ref: string, said: string, unchecked?: string): boolean {
     const key = `${w.id} ${ref}`;
     if (!transientMergeError(said)) {
       this.mergeTries.delete(key);
@@ -1028,7 +1044,7 @@ export class BlockerWatch {
       return false;
     }
     this.mergeTries.set(key, n);
-    console.warn(`blocker watch: ${w.id}: merge on green of ${ref} failed (try ${n} of ${MERGE_TRIES}, transient; trying again next tick): ${said}`);
+    console.warn(`blocker watch: ${w.id}: merge on green of ${ref} failed (try ${n} of ${MERGE_TRIES}, transient; trying again next tick)${unchecked ? ` (${unchecked})` : ''}: ${said}`);
     return true;
   }
 
@@ -1058,18 +1074,22 @@ export class BlockerWatch {
     const rest = cleared.filter((x) => !merge.includes(x));
     for (const x of merge) {
       const g = x.g;
+      let unchecked: string | undefined;
       try {
         await this.ownedAtMerge(w, g);
-        if (await this.checkFreshBeforeMerge(w, g)) continue;
+        const fresh = await this.checkFreshBeforeMerge(w, g);
+        if (fresh.defer) continue;
+        unchecked = fresh.why;
         await (this.d.merge ? this.d.merge(g.ref!, g.mergeOnGreen!.head, this.d.githubPerson?.(w)) : ghMerge(g.ref!, g.mergeOnGreen!.head, ghRunner(this.d.githubPerson?.(w), `the merge of ${g.ref}`), this.d.evidenceScript));
       } catch (e) {
         const said = clipLine((e as Error).message, 1200);
-        if (this.retryMerge(w, g.ref!, said)) continue;
-        console.warn(`blocker watch: ${w.id}: merge on green of ${g.ref} failed: ${said}`);
+        if (this.retryMerge(w, g.ref!, said, unchecked)) continue;
+        console.warn(`blocker watch: ${w.id}: merge on green of ${g.ref} failed${unchecked ? ` (${unchecked})` : ''}: ${said}`);
         this.d.groupedRecheck?.noteFailedMerge(g.ref!, g.mergeOnGreen!.head);
         rest.push({ g, v: { why: `${x.v.why}; FF Factory tried to merge it: ${said}. ${this.afterRefusal(w, g, said)}` } });
         continue;
       }
+      this.logUnchecked(w, g, unchecked);
       this.mergeTries.delete(`${w.id} ${g.ref}`);
       this.freshRechecks.delete(`${w.id} ${g.ref}`);
       this.d.orchestrators.mergedOnGreen!(w.id, x.v.why, g);
