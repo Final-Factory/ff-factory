@@ -1966,6 +1966,31 @@ test('w10894: a worker holding a bench ticket waits at the agent limit too, and 
   assert.deepEqual(sessions.queued().map((q) => q.id), [other.info.id]);
 });
 
+test('w10894: a message that wakes a live, idle agent waits when the computer itself counts its limit reached', async (t) => {
+  const { store, sessions, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  const d = daemon() as unknown as { agentLimit: number };
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, 60_000);
+  const m = store.machines.get('mx')!;
+  m.sandboxes = ['a', 'b'].map((id) => ({ ...m.sandboxes![0], id, sessionIds: [] }));
+  const [one, two] = m.sandboxes.map((sb) => mm.createSession('mx', { kind: 'worker', sandbox: sb.id, title: sb.id, permissionMode: 'default' }));
+  for (const s of [one, two]) sessions.send(s.info.id, 'hello', 'system');
+  await until('both idle, their processes up', () => [one, two].every((s) => s.live && s.info.status === 'idle' && s.info.turns === 1), 60_000);
+  // The portal would let both go, as it does while it has not yet heard who runs there.
+  m.agentLimit = 1000;
+  d.agentLimit = 1;
+  sessions.send(one.info.id, 'long one', 'system');
+  await until('one runs', () => one.info.status === 'running', 60_000);
+  sessions.send(two.info.id, 'long two', 'system');
+  await until('two waits', () => sessions.queued().length === 1, 60_000);
+  assert.deepEqual(sessions.queued().map((q) => [q.id, q.text]), [[two.info.id, 'long two']]);
+  assert.equal(two.info.status, 'idle', 'not in error: its message waits');
+  // The agent whose turn runs takes a further message: it holds its slot already.
+  sessions.send(one.info.id, 'long more', 'system');
+  await until('it got it', () => store.readTranscript(one.info.id).some((e) => e.kind === 'user' && e.text === 'long more'), 60_000);
+  assert.equal(sessions.queued().length, 1);
+});
+
 // w3663 (lothsahn): "a newer same_machine 'run it here' timed-run verdict gets overwritten by an older 'run it elsewhere'
 // one". The daemon's copy of a session is the one sent with its turn's message; on BEAST, 2026-11-07, worker 66b1c43c's
 // "here" (asked mid-turn) went back to "elsewhere (timed_run on lothdesktop)" on its next report, and its exclusive tickets

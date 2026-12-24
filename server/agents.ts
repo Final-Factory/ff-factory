@@ -3843,7 +3843,17 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * the new session's first message is the dispatcher's text, the request as filed and the handover (handoverNote). The old
    * session keeps its own requests and is stopped when it has nothing else in hand (Orchestrators.retireWhenFree).
    */
-  private async startFreshSession(old: SessionHandle, item: WorkItem, a: { text: string; title: string; requestedBy: Requester; attachments?: string[]; from: 'human' | 'orchestrator'; why: string; overrideGate?: string; moveFrom?: boolean }): Promise<string> {
+  private async startFreshSession(old: SessionHandle, item: WorkItem, a: Parameters<Agents['freshSessionHeld']>[2]): Promise<string> {
+    // w10922: held over its wait for the sandbox, as every start is.
+    const release = this.claimStart(item.id, `${old.info.machineId ?? '?'}/${old.info.machineSandbox ?? '?'}`);
+    try {
+      return await this.freshSessionHeld(old, item, a);
+    } finally {
+      release();
+    }
+  }
+
+  private async freshSessionHeld(old: SessionHandle, item: WorkItem, a: { text: string; title: string; requestedBy: Requester; attachments?: string[]; from: 'human' | 'orchestrator'; why: string; overrideGate?: string; moveFrom?: boolean }): Promise<string> {
     const problem = startProblem(item);
     if (problem) throw new Error(problem);
     const { machineId, machineSandbox } = old.info;
@@ -7175,7 +7185,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const note = `${stage}${primary.outcome ? `Its last report: ${primary.outcome}` : 'No report yet.'}`;
       let started: string;
       try {
-        started = await this.startMoved(info, primary, to, why, hold, branch, entry.lead, { machine: info.machineId!, sandbox: info.machineSandbox!, ...(branch ? { branch } : {}), why: reason, note, how, ...(saved ? { saved } : {}), ...(message ? { message } : {}), to });
+        const release = this.claimStart(primary.id, to); // w10922: startMoved waits for its folder or branch
+        try {
+          started = await this.startMoved(info, primary, to, why, hold, branch, entry.lead, { machine: info.machineId!, sandbox: info.machineSandbox!, ...(branch ? { branch } : {}), why: reason, note, how, ...(saved ? { saved } : {}), ...(message ? { message } : {}), to });
+        } finally {
+          release();
+        }
       } catch (e) {
         const err = (e as Error).message;
         if (undo) {
@@ -7465,8 +7480,27 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /** w2055: timed legs being started by FF Factory itself (leg id to where), so a pass does not start one twice. */
   private readonly legStarting = new Map<string, string>();
-  /** w2548: requests start_agent is starting now (work id to its sandbox), from its checks until its worker is linked. */
+  /**
+   * w2548, w10922: requests being started now (work id to where) by start_agent, auto-dispatch, a fresh session or a move,
+   * from the checks, before the first await, until the worker is linked or the start failed. In memory only: a portal
+   * restart, which ends the start itself, drops it too.
+   */
   private readonly agentStarting = new Map<string, string>();
+
+  /**
+   * w10922: takes request `id`'s one start, or throws when one is under way. Synchronous, so of two crossing starts exactly
+   * one gets it. The answer releases it, once however often it is called: a late call never drops a newer start's claim.
+   */
+  private claimStart(id: string, at: string): () => void {
+    const underWay = this.startUnderWay(id);
+    if (underWay) throw new Error(startedAlready(id, underWay));
+    this.agentStarting.set(id, at);
+    let held = true;
+    return () => {
+      if (held) this.agentStarting.delete(id);
+      held = false;
+    };
+  }
 
   /**
    * Why request `id` takes no new start now because one is under way (w2548), or undefined: FF Factory's own timed leg start
@@ -7480,7 +7514,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w6774 (review w6773, nit 1): FF Factory's fresh worker for its lost check-in (startLost).
     if (this.lostStarting.has(id)) return "FF Factory is starting a fresh worker for its lost check-in now (w6768)";
     const agent = mine !== 'agent' ? this.agentStarting.get(id) : undefined;
-    if (agent) return `a start_agent for it is starting it in ${agent} now`;
+    if (agent) return `another start of it (start_agent, auto-dispatch or a move) is starting it in ${agent} now`;
     return undefined;
   }
 
@@ -7496,6 +7530,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       if (!info || info.kind !== 'worker' || !onRequest(w, id)) return false;
       return ['running', 'starting', 'waiting_permission', 'idle'].includes(info.status) || occupies(info, !!this.sessions.sessions.get(id)?.live);
     });
+  }
+  /** Workers `ids` for a refusal: each with its place and its state (w10922). */
+  private workersNow(ids: readonly string[]): string {
+    return ids.map((id) => `${this.orchestrators.workerLine(id)} (${this.store.sessions.get(id)?.status ?? 'gone'})`).join(', ');
   }
   /** Workers a timed move (w2277, relocateTimedLeg) is taking off their computer now. */
   private readonly timedMoving = new Set<string>();
@@ -9209,7 +9247,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     a: { sandbox?: string; machine?: string; pair_sandboxes?: string[]; prompt: string; title?: string; model?: string; model_reason?: string; effort?: EffortLevel; permission_mode?: PermissionMode; attachments?: string[]; extra_agent?: boolean; override_gate?: string },
     from: 'human' | 'orchestrator',
     requestedBy: Requester,
-    override: string | undefined,
+    why: string,
   ): Promise<string> {
     const small = Agents.smallStart(a.model_reason);
     const picked = workerModelChoice(this.cfg, a, from, this.workerForcedModel(this.modelPersonFor(w.id, requestedBy.userId), small));
@@ -9320,7 +9358,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       }
       this.lastPlaced = l.machine;
       started.push({ session: s.info.id, sandbox: l.label });
-      this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${picked.note} as leg ${i + 1} of its pair run${override ? ` (not a repeat: ${override})` : ''}`, { overrideGate: a.override_gate });
+      this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${picked.note} as leg ${i + 1} of its pair run${why}`, { overrideGate: a.override_gate });
       lines.push(`leg ${i + 1}${i ? '' : ' (host)'}: agent ${s.info.id} in ${l.label}${handed.note}${this.queuedLine(s.info.id)}`);
     }
     this.orchestrators.pairStarted(w.id, started, crossOs ? { crossOs } : {});
@@ -10485,7 +10523,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             override_duplicate: z
               .string()
               .optional()
-              .describe("Only when the request's server check found a strong overlap still in flight (list_work shows it): what makes this different work. Refused without it then."),
+              .describe("Only for a strong overlap still in flight with ANOTHER request (list_work shows it): what makes this different work. Refused without it then."),
+            another_worker: z.string().optional().describe('This request has a worker and needs one MORE: why.'),
             override_gate: OVERRIDE_GATE,
             extra_agent: z.boolean().optional().describe("Dispatcher: true puts this request's worker beside another request's live agent in the sandbox on purpose (w1089): only for work that needs no editor and no game tree (FF Factory, FFBox, the plugin: it works in its own clone in its temp folder, w1098), and not past max_agents_per_sandbox. It never switches the sandbox's branch; game work beside a busy worker is refused even with it (w1607). Without it start_agent refuses a sandbox that is not FREE."),
             pair_sandboxes: z.array(z.string()).max(PAIR_MAX_LEGS - 1).optional().describe('Pair run: its other legs\' FREE sandboxes, one per computer; sandbox is leg 1 (host).'),
@@ -13608,7 +13647,18 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
    * Shared implementation of `start_agent` (MCP tool and deterministic auto-dispatch, w9223).
    * Enforces every placement, gate, overlap, hold, lock, disk, window, and model guard identically.
    */
-  private async runStartAgent(
+  private async runStartAgent(a: Parameters<Agents['startAgentHeld']>[0], opts: Parameters<Agents['startAgentHeld']>[1]): Promise<string> {
+    // w10922: the request's claim, taken in startAgentHeld before its first await. However that ends, it is let go here,
+    // but for a start that goes on after the answer (w5278), which lets it go itself (`later`).
+    const claim: StartClaim = { release: () => {}, later: false };
+    try {
+      return await this.startAgentHeld(a, opts, claim);
+    } finally {
+      if (!claim.later) claim.release();
+    }
+  }
+
+  private async startAgentHeld(
     a: {
       sandbox?: string;
       machine?: string;
@@ -13622,6 +13672,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
       work_id?: string;
       attachments?: string[];
       override_duplicate?: string;
+      another_worker?: string;
       override_gate?: string;
       extra_agent?: boolean;
       pair_sandboxes?: string[];
@@ -13634,6 +13685,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
       from: 'orchestrator' | 'human';
       actor: (forUser?: string, workId?: string) => Requester;
     },
+    claim: StartClaim,
   ): Promise<string> {
     const { role, from, actor } = opts;
     if (a.work_id && role !== 'dispatcher') throw new Error(WORK_ID_ONLY);
@@ -13656,6 +13708,9 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     if (needs === 'game' && namedFor && isLight(namedFor.sb)) throw new Error(gameInLightFolder(w?.id, `${namedFor.machine}/${namedFor.sb.id}`));
     const movedFrom = lightOn && namedFor && !isLight(namedFor.sb) ? `${namedFor.machine}/${namedFor.sb.id}` : undefined;
     const override = a.override_duplicate?.trim().slice(0, 300);
+    const another = a.another_worker?.trim().slice(0, 300);
+    // The workers it had when this start was asked for: another_worker is about these, never one that came meanwhile.
+    let had: string[] = [];
     if (w) {
       const problem = startProblem(w);
       if (problem) throw new Error(problem);
@@ -13676,11 +13731,15 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
       }
       // w2548: a start under way (FF Factory's timed leg start, another start_agent) is refused even with an override.
       const underWay = this.startUnderWay(w.id);
-      if (underWay) throw new Error(`${w.id} is being started already: ${underWay}. Do not start it again: its worker reports to its person's orchestrator once it runs.`);
-      const live = this.workersOn(w);
-      if (live.length && !override) {
-        throw new Error(`${w.id} already has ${live.map((id) => this.orchestrators.workerLine(id)).join(', ')}: send it there (message_agent with work_id), or pass override_duplicate saying why it needs another worker.`);
+      if (underWay) throw new Error(startedAlready(w.id, underWay));
+      // w10922: override_duplicate is about OTHER requests. On 2026-12-24 one given for an overlap also let w10842's second
+      // worker through, 3 s after auto-dispatch's.
+      had = this.workersOn(w);
+      if (had.length && !another) {
+        throw new Error(`${w.id} already has ${this.workersNow(had)}: send it there (message_agent with work_id; session "new" replaces its session), or, only if it needs one more worker beside that one (or a new one elsewhere for a stopped one), pass another_worker saying why (override_duplicate covers other requests only).`);
       }
+      // w10922: claimed here, in the same run as the checks, before any wait (a light folder, a gh read, a pair's legs).
+      claim.release = this.claimStart(w.id, a.sandbox?.trim() || a.machine?.trim() || '?');
     }
     // w2010: workers start on the default model; another needs a reason, logged on the request (before any sandbox is touched).
     // w8628: the person's own default model, when they picked one, replaces the orchestrator's pick.
@@ -13696,7 +13755,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     const modelWho = modelPerson && this.identity.get(modelPerson)?.displayName || modelPerson;
     const picked = workerModelChoice(this.cfg, a, from, forcedModel, modelWho);
     // w1945: a pair run's legs start together, each in a FREE sandbox on its own computer, or none does.
-    if (w && (w.pair || a.pair_sandboxes?.length)) return this.startPairLegs(w, a, from, actor(a.for_user, a.work_id), override);
+    if (w && (w.pair || a.pair_sandboxes?.length)) return this.startPairLegs(w, a, from, actor(a.for_user, a.work_id), startWhy(override, had.length ? another : undefined));
     if (a.pair_sandboxes?.length) throw new Error('pair_sandboxes is for a request (work_id): its legs are recorded on it, and the host leg reports for it');
     // Where it goes after what the request itself is (a repeat, a gate): w1607.
     // w10866: these checks only read, so they share one reading of the computers (each read them afresh, up to five times).
@@ -13818,25 +13877,18 @@ ${w.repo ?? ''}
     }));
     // A sandbox a waiting worker released on its own branch is switched to a fresh one first (w640), never for work
     // that needs only an agent seat, nor under a worker there (w1607). branch (w5278): switched to that one instead.
-    // w2548: the request is held from here until its worker is linked, and checked again after the wait in the same
-    // run as the start, so FF Factory's timed leg start (or another start_agent) cannot start it alongside.
+    // w2548: the request is held (since its checks, w10922) until its worker is linked, and checked again after the wait
+    // in the same run as the start, so FF Factory's timed leg start (or another start_agent) cannot start it alongside.
     const agentSeat = !!a.extra_agent || needs === 'agent';
     const switchTo = a.branch?.trim() ? { branch: a.branch.trim() } : undefined;
-    if (w) this.agentStarting.set(w.id, newOn ?? a.sandbox ?? '?');
-    let plan: ReturnType<Agents['planForNewWork']>;
-    try {
-      plan = this.planForNewWork(a.sandbox, a.machine, w?.id ?? nextId, w?.source, agentSeat, switchTo);
-    } catch (e) {
-      if (w) this.agentStarting.delete(w.id);
-      throw e;
-    }
+    const plan = this.planForNewWork(a.sandbox, a.machine, w?.id ?? nextId, w?.source, agentSeat, switchTo);
     const finish = (handed: { note: string; branch?: string }): string => {
       if (w) {
         const underWay = this.startUnderWay(w.id, 'agent');
-        if (underWay) throw new Error(`${w.id} is being started already: ${underWay}. Do not start it again: its worker reports to its person's orchestrator once it runs.`);
+        if (underWay) throw new Error(startedAlready(w.id, underWay));
         const curW = this.store.work.get(w.id) ?? w;
-        const live = this.workersOn(curW);
-        if (live.length && !override) throw new Error(`${w.id} already has ${live.map((id) => this.orchestrators.workerLine(id)).join(', ')}, started while this start_agent waited for its sandbox: send it there (message_agent with work_id).`);
+        const live = this.workersOn(curW).filter((id) => !had.includes(id));
+        if (live.length) throw new Error(`${w.id} already has ${this.workersNow(live)}, started while this start_agent waited for its sandbox: send it there (message_agent with work_id).`);
         // w9287: a pin set while start_agent waited for its sandbox always wins over the old machine.
         const pinNow = newOn ? this.pinOf(curW) : undefined;
         const pinErr = pinNow ? pinRefusal(curW.id, pinNow, newOn!) : undefined;
@@ -13857,7 +13909,7 @@ ${w.repo ?? ''}
       if (placedLog) console.log(placedLog);
       let item = '';
       if (w) {
-        const why = override ? ` (not a repeat: ${override})` : '';
+        const why = startWhy(override, had.length ? another : undefined);
         this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${modelNote}${why}`, { overrideGate: a.override_gate });
         this.failedStarts.delete(w.id); // w6432: started now, it holds no sandbox as a failed start any more
         item = ` for ${w.id}; ${names(w.requesters)}'s orchestrator is told`;
@@ -13877,21 +13929,11 @@ ${w.repo ?? ''}
     };
     if (!plan.pending) {
       // Nothing to switch: held over the same microtasks as before w5278 (it awaited prepareForNewWork), so w2548's hold is seen.
-      try {
-        await null;
-        await null;
-        return finish(plan);
-      } finally {
-        if (w) this.agentStarting.delete(w.id);
-      }
+      await null;
+      await null;
+      return finish(plan);
     }
-    if (role !== 'dispatcher') {
-      try {
-        return finish(await plan.pending);
-      } finally {
-        if (w) this.agentStarting.delete(w.id);
-      }
-    }
+    if (role !== 'dispatcher') return finish(await plan.pending);
     // w5278: the dispatcher does not wait for the switch (20 to 43 s on BEAST, measured in w5222): the worker starts
     // when it is done, and a start that fails says so in a message. The request and the sandbox stay held meanwhile.
     const label = w?.id ?? 'the agent';
@@ -13904,9 +13946,10 @@ ${w.repo ?? ''}
       if (w) this.orchestrators.noteOnRequest(w.id, `its start_agent in ${at} did not start after the sandbox was prepared (w5278): ${why}`);
       this.notifyDispatcher(`[start failed] ${label} did not start in ${at}: ${why}. Nothing was started for it: start_agent it again (another free sandbox if this one is the problem).`, requestedBy);
     };
+    claim.later = true;
     this.track(plan.pending).then(
       (h) => {
-        if (w) this.agentStarting.delete(w.id);
+        claim.release();
         try {
           const text = finish(h);
           console.log(`start_agent (w5278): ${text}`);
@@ -13916,7 +13959,7 @@ ${w.repo ?? ''}
         }
       },
       (e) => {
-        if (w) this.agentStarting.delete(w.id);
+        claim.release();
         failed(e);
       },
     );
@@ -14089,6 +14132,17 @@ ${w.repo ?? ''}
     }
   }
 }
+
+/** w10922: a start's hold on its request; `later`: the start goes on after its answer and releases it itself. */
+interface StartClaim {
+  release: () => void;
+  later: boolean;
+}
+
+const startedAlready = (id: string, underWay: string) => `${id} is being started already: ${underWay}. Do not start it again: its worker reports to its person's orchestrator once it runs.`;
+
+/** What a start's line on the request says of the reasons it was given. */
+const startWhy = (override?: string, another?: string) => `${override ? ` (not a repeat: ${override})` : ''}${another ? ` (one more worker on purpose: ${another})` : ''}`;
 
 /**
  * w8945 (docs/multi-project.md §8.1 H3): what a portal orchestrator is told on top of a person's brief. It answers for the

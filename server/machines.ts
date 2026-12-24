@@ -31,7 +31,7 @@ import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import type { UsageSample } from '../shared/usageHistory.ts';
 import { AnsweredCalls } from './answeredCalls.ts';
 import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, RELOCATE_FALLBACK_MINUTES, RELOCATE_PROTOCOL, SANDBOX_PROTOCOL, protocolProblem, relocateProblem, type DaemonLiveView, type DaemonSandbox, type FromDaemon, type LinkUpdateFlags, type SignalPos, type LinkUpdateReport, type ToDaemon } from './machineProtocol.ts';
-import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, unwaitedAnswer } from './machineLink.ts';
+import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, UpdateScanTimedOut, unwaitedAnswer, updateRefused } from './machineLink.ts';
 import type { OutsideWatchConfig } from '../machine/outsideWatch.ts';
 import type { PortalPinStatus } from '../machine/portalPin.ts';
 import type { ClaudeSmokeResult } from './claudeSmoke.ts';
@@ -60,7 +60,7 @@ import { pageStats } from './ffuSlotsView.ts';
 import type { StaleContext } from './staleOutput.ts';
 import { SEND_AGAIN_MAX, UNREPORTED_MS, UnreportedSends, type UnreportedSend } from './unreportedSends.ts';
 import { DRY_RUN_WHY, dryRun, refuseInDryRun } from './dryRun.ts';
-import { writeKnownHosts, type MachineSsh } from './machineSsh.ts';
+import { sshTargetProblem, writeKnownHosts, type MachineSsh } from './machineSsh.ts';
 import { beatWasLate } from './loopWatch.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
@@ -2208,7 +2208,9 @@ export class MachineManager {
       try {
         return await this.linkUpdateWith(id, thin, o);
       } catch (e) {
-        if (!THIN_REFUSED.test((e as Error).message)) throw e;
+        // w10940: a slow computer's timed-out scan says nothing about the bundle, and the full one (62 MB against a few) only
+        // gives it more to do at once: the caller has the reason, and the rollout sends this one again later.
+        if (e instanceof UpdateScanTimedOut || !THIN_REFUSED.test((e as Error).message)) throw e;
         console.log(`machine ${id}: its daemon could not read the incremental bundle (${(e as Error).message}); sending the full one`);
       }
     }
@@ -2771,6 +2773,9 @@ export class MachineManager {
   deployMachine(opts: { id: string; host?: string; portalUrl?: string; repoPath?: string; purpose?: string; force?: boolean; local?: boolean; workerInstall?: boolean } & MachineDirs & SandboxLimits & PoolExtras) {
     const typed = opts.id.trim();
     const id = typed.toLowerCase();
+    // w8916: the host becomes an argument of ssh and scp, so only a host or user@host is taken.
+    const hostProblem = opts.host === undefined || opts.host === '' ? undefined : sshTargetProblem(opts.host);
+    if (hostProblem) throw new Error(hostProblem);
     refuseInDryRun(`deploying ${id}`);
     if (!MACHINE_ID.test(id)) throw new Error(`machine id "${id}" must be lower-case letters, digits and dashes (e.g. "m5")`);
     if (this.deploying.has(id)) throw new Error(`${id} is already being deployed`);
@@ -4235,7 +4240,7 @@ export class MachineManager {
         return;
       }
       case 'self_update_ack':
-        if (!this.linkAcks.settle(msg.id, msg.ok ? true : new Error(`${id} refused it: ${msg.error ?? 'no reason given'}`)) && !this.linkAcks.repeat(msg.id)) console.log(unwaitedAnswer(id, msg.id, this.linkAcks.late(msg.id), msg.ok ? 'took it' : `refused it: ${msg.error ?? 'no reason given'}`));
+        if (!this.linkAcks.settle(msg.id, msg.ok ? true : updateRefused(id, msg)) && !this.linkAcks.repeat(msg.id)) console.log(unwaitedAnswer(id, msg.id, this.linkAcks.late(msg.id), msg.ok ? 'took it' : `refused it: ${msg.error ?? 'no reason given'}`));
         return;
       case 'self_update_report': {
         const r = msg.report;
