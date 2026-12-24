@@ -9798,8 +9798,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ...(() => {
           const dr = this.machines.diskRoom(m.id);
           const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB);
-          const full = ffuSlotsFullOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes);
-          const free = ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes);
+          const full = ffuSlotsFullOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB);
+          const free = ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB);
           const slotsFree = st?.ffuSlots ? Math.max(0, ffuSlotsToTake(st.ffuSlots, dr?.freeBytes) - ffuPlaced) : undefined;
           return {
             ...(cs ? { cargoShort: cs } : {}),

@@ -4178,13 +4178,13 @@ export class MachineManager {
         const stats: MachineStats = { ...msg.stats, ...(msg.unity ? { unity: msg.unity } : {}), ...(msg.benchLock ? { benchLock: msg.benchLock } : {}), ...(msg.benchQueue ? { benchQueue: msg.benchQueue } : {}), ...(msg.bench ? { bench: msg.bench } : {}), ...(msg.personPlay ? { personPlay: msg.personPlay } : {}), ...(msg.playerCache ? { playerCache: msg.playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), at: new Date().toISOString() };
         // w1894: a person's game starting or ending there is logged once (portal_logs shows it)
         const was = this.stats.get(id)?.personPlay;
-        const prevDiskFree = this.diskRoom(id)?.freeBytes;
-        const wasFfuFull = !!ffuSlotsFullOf(this.stats.get(id)?.ffuSlots, 0, prevDiskFree);
+        const prevDisk = this.diskRoom(id);
+        const wasFfuFull = !!ffuSlotsFullOf(this.stats.get(id)?.ffuSlots, 0, prevDisk?.freeBytes, prevDisk?.warnGB);
         if (!!was !== !!msg.personPlay) console.log(`machine ${id}: ${msg.personPlay ? `${msg.personPlay.who} is playing Final Factory there (pid ${(msg.personPlay.pids ?? []).join(', ')}): held, its agents yield (w1894)` : `the person's game there ended and its grace passed: it takes work again (w1894)`}`);
         this.stats.set(id, stats);
         if (was && !msg.personPlay) this.onPlayEnded?.(id);
-        const nowDiskFree = this.diskRoom(id)?.freeBytes;
-        if (wasFfuFull && ffuSlotFreeOf(msg.ffuSlots, 0, nowDiskFree)) this.onFfuSlotFreed?.(id);
+        const nowDisk = this.diskRoom(id);
+        if (wasFfuFull && ffuSlotFreeOf(msg.ffuSlots, 0, nowDisk?.freeBytes, nowDisk?.warnGB)) this.onFfuSlotFreed?.(id);
         if (msg.bench) noteBench(this.playerSeen.get(id) ?? this.playerSeen.set(id, new Map()).get(id)!, msg.bench, Date.now());
         this.noteCpu(id, msg.stats.loadPct);
         if (this.occupancyFromBeats) this.occupancy.note(id, msg.projects, Date.now());

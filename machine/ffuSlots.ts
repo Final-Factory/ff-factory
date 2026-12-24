@@ -72,6 +72,8 @@ export const FFU_SLOTS_DEFAULT_MAX = 4;
 export const FFU_NEW_SLOT_MIN_FREE_GB = 40;
 /** The facts file is trusted for other holders' liveness only while this fresh; older, every other holder counts as live. */
 const FACTS_FRESH_MS = 15 * 60_000;
+/** w10337: how long after its take a holder the cleanup facts do not list yet counts as starting. A GUESS: a start takes seconds. */
+const FFU_START_GRACE_MS = 2 * 60_000;
 /**
  * w5885: a holder that stopped, or whose every request waits (blocked_on, a question, queued), keeps its slot this long after
  * its last use; then a worker that needs one may take it (its work saved first, rescueWork). 30 min is the harness's own line
@@ -1113,10 +1115,13 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
   const unpushed = (st.rescues ?? []).filter((r) => !r.pushed);
   // w7581: the line, so the portal can offer a long waiter a computer with a free slot.
   const line = lineOf(d, st);
+  // w10337: what the builds started here still have to write, for placement; only where takes wait for the disk (mode on).
+  const pending = (d.admission?.mode() ?? liveAdmissionMode(d.root)) === 'on' ? buildsPending(d, st, admissionSizer(d, d.admission)).reduce((a, x) => a + x.gb, 0) : 0;
   return {
     at: new Date(d.now()).toISOString(),
     max: d.max,
     slots,
+    ...(pending ? { pendingGB: Math.round(pending * 10) / 10 } : {}),
     ...(unpushed.length ? { unpushedRescues: unpushed.map((r) => ({ branch: r.branch, holder: r.holder, slot: r.slot, at: r.at, due: rescueDue(d, r), ...(r.pushError ? { error: r.pushError } : {}) })) } : {}),
     ...(line.length ? { waiters: line.map((w) => ({ session: w.session, since: w.since, seen: w.seen, ...(w.branch ? { branch: w.branch } : {}), ...(w.disk ? { disk: true } : {}) })) } : {}),
   };
@@ -1917,7 +1922,7 @@ export const ADMISSION_ASK_WAIT_MS = 90_000;
  * own mtime is the same: a clean-up that removed or emptied it (the first step a refused take asks for) measures again, as
  * does an entry added or removed right in it (a build's deeper writes do not change it, hence the time limit too).
  */
-function admissionSizer(d: FfuSlotDeps, a: NonNullable<FfuSlotDeps['admission']>): (s: FfuSlot) => TargetSize {
+function admissionSizer(d: FfuSlotDeps, a: FfuSlotDeps['admission']): (s: FfuSlot) => TargetSize {
   const now = d.now();
   const mtimeOf = (dir: string) => {
     try {
@@ -1931,7 +1936,7 @@ function admissionSizer(d: FfuSlotDeps, a: NonNullable<FfuSlotDeps['admission']>
     const dir = slotTarget(d.root, s.id);
     const mtime = mtimeOf(dir);
     if (s.sized && now >= at && now - at < ADMISSION_SIZE_FRESH_MS && s.sized.mtime === mtime) return s.sized;
-    const m = (a.sizeOf ?? targetSizeGB)(dir);
+    const m = (a?.sizeOf ?? targetSizeGB)(dir);
     s.sized = { gb: Math.round((m.whole ? m.gb : Math.max(m.gb, FFU_COLD_BUILD_GB)) * 10) / 10, whole: m.whole, at: new Date(now).toISOString(), mtime };
     return s.sized;
   };
@@ -1958,6 +1963,30 @@ function admittedNeed(s: FfuSlot, target: TargetSize): { needGB?: number; fromGB
 }
 
 /**
+ * w10337: whether the holder of `s` may be building in it: it runs as the cleanup facts say, or its take is newer than those
+ * facts, or under FFU_START_GRACE_MS older. The daemon takes a new worker's slot before the worker starts (w5616), so the facts
+ * cannot list it yet. On m3, 2026-12-24 03:20:48 to 03:21:00Z, three workers started together were each admitted at 39.1 GB
+ * free with "no other build writing", and their builds took the disk to 8 GB.
+ */
+function holderMayBuild(d: FfuSlotDeps, s: FfuSlot): boolean {
+  if (!s.holder) return false;
+  if (s.holder === d.session || holderRuns(d, s.holder)) return true;
+  return !!d.facts && (Date.parse(s.takenAt ?? '') || 0) + FFU_START_GRACE_MS > Date.parse(d.facts.at ?? '');
+}
+
+/** w8726: what each holder's build still has to write (0.5 GB or more), `not` left out: for a take's sum and the slot report. */
+function buildsPending(d: FfuSlotDeps, st: FfuSlotState, size: (s: FfuSlot) => TargetSize, not?: FfuSlot): { slot: string; gb: number }[] {
+  const now = d.now();
+  return st.slots
+    .filter((x) => x !== not && now - (Date.parse(x.takenAt ?? '') || 0) <= FFU_COLD_PENDING_MS && holderMayBuild(d, x))
+    .map((x) => {
+      const t = size(x);
+      return { slot: x.id, gb: pendingGB({ targetGB: t.gb, takenMsAgo: now - (Date.parse(x.takenAt ?? '') || 0), live: true, ...admittedNeed(x, t) }) };
+    })
+    .filter((x) => x.gb >= 0.5);
+}
+
+/**
  * w8726: judge a hand-over by the disk its build needs, before anything of the slot is touched. `cands` are the slots the
  * take would pick from, the preferred first, or 'new' for a slot about to be made; never a slot the session holds. Answers
  * the slot to hand over. Mode warn: always the first, with one line in take-sweep.log, and the taker told when it would
@@ -1981,13 +2010,7 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
     const target = s ? size(s) : { gb: 0, whole: true };
     // No need (a warm slot of the own branch): the other holders' targets are not walked.
     const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch }) > 0;
-    const others = !needs ? [] : st.slots
-      .filter((x) => x !== s && !!x.holder && now - (Date.parse(x.takenAt ?? '') || 0) <= FFU_COLD_PENDING_MS && (x.holder === d.session || holderRuns(d, x.holder)))
-      .map((x) => {
-        const t = size(x);
-        return { slot: x.id, gb: pendingGB({ targetGB: t.gb, takenMsAgo: now - (Date.parse(x.takenAt ?? '') || 0), live: true, ...admittedNeed(x, t) }) };
-      })
-      .filter((x) => x.gb >= 0.5);
+    const others = !needs ? [] : buildsPending(d, st, size, s);
     return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB, others, warnGB: d.facts?.warnFreeGB });
   };
   const log = (v: AdmissionVerdict) => (a.log ?? ((l: string) => appendTakeSweepLog(d.root, `${new Date(now).toISOString()} ${l}`)))(admissionLine(mode, d.session, v, a.asked));
