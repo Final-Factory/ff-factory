@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { clonesInside, localWorkWhy, unpushedWorkWhy } from '../server/cleanup.ts';
+import { clonesInside, localWorkWhy, ownUnpushedWork, unpushedWorkWhy } from '../server/cleanup.ts';
 
 const REAL = 'Dev <1+dev@users.noreply.github.com>';
 const TEST = 'test <test@example.com>';
@@ -126,7 +126,45 @@ test('w10991: a link in an ignored folder is not followed', { skip: process.plat
 test('w10991: a search that reaches its limit says so', async (t) => {
   const outer = pushed(session(t));
   for (let i = 0; i < 30; i++) put(path.join(outer, 'target', `d${i % 5}`, `f${i}`));
-  const run = async (loc: string[], ...a: string[]) => execFileSync('git', [...loc, ...a], { encoding: 'utf8' });
-  assert.deepEqual(await clonesInside(outer, run, true), { repos: [], unread: undefined });
-  assert.match((await clonesInside(outer, run, true, 20)).unread ?? '', /more than 20 files and folders/);
+  assert.deepEqual(await clonesInside(outer), { repos: [], unread: undefined });
+  assert.match((await clonesInside(outer, [], 20)).unread ?? '', /more than 20 files and folders/);
+});
+
+test('w10991: a git stopped at its time limit has not said there is no work', async (t) => {
+  const dir = repo(path.join(session(t), 'ffu'), REAL);
+  const stopped = async (): Promise<string> => { throw Object.assign(new Error('stopped'), { killed: true, signal: 'SIGTERM' }); };
+  assert.deepEqual(await ownUnpushedWork(dir, stopped, 1000), ['git did not answer in time']);
+  const refused = async (): Promise<string> => { throw Object.assign(new Error('fatal'), { killed: false, code: 128 }); };
+  assert.deepEqual(await ownUnpushedWork(dir, refused, 1000), []);
+});
+
+test('w10991: a repository inside a folder the clone tracks, and one git cannot read, keep the clone', async (t) => {
+  const s = session(t);
+  const tracks = pushed(s, 'tracks');
+  put(path.join(tracks, 'tools', 'x', 'a'));
+  git(tracks, REAL, 'add', '.');
+  git(tracks, REAL, 'commit', '-qm', 'tools');
+  git(tracks, REAL, 'push', '-q');
+  repo(path.join(tracks, 'tools', 'x'), REAL);
+  for (const why of [unpushedWorkWhy, localWorkWhy]) assert.match((await why(tracks)) ?? '', /clone tools\/x: 1 commit on no remote/);
+
+  const outer = pushed(s);
+  const inner = repo(path.join(outer, 'target', 'proto'), REAL);
+  for (const [file, text] of [['HEAD', ''], ['config', '[core\n']] as const) {
+    const p = path.join(inner, '.git', file);
+    const was = fs.readFileSync(p);
+    fs.writeFileSync(p, text);
+    for (const why of [unpushedWorkWhy, localWorkWhy]) assert.match((await why(outer)) ?? '', /clone target\/proto: its git state could not be read/, file);
+    fs.writeFileSync(p, was);
+  }
+});
+
+test('w10991: a worktree in it whose git folder is gone holds no commit', async (t) => {
+  const s = session(t);
+  const outer = pushed(s);
+  const main = repo(path.join(s, 'main'), REAL);
+  git(main, REAL, 'worktree', 'add', '-q', path.join(outer, 'target', 'wt'), '-b', 'wt');
+  assert.match((await unpushedWorkWhy(outer)) ?? '', /clone target\/wt: 1 commit on no remote/);
+  fs.rmSync(main, { recursive: true, force: true });
+  assert.equal(await unpushedWorkWhy(outer), undefined);
 });

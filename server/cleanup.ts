@@ -600,10 +600,21 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
   return work.length ? work.join(', ') : undefined;
 }
 
+const GIT_LATE = 'git did not answer in time';
+/** Whether git was ended before it answered (its time limit, or more output than is read), not refused. */
+const gitWasStopped = (e: unknown): boolean => {
+  const x = e as { killed?: boolean; signal?: string | null; code?: unknown };
+  return !!x.killed || !!x.signal || x.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+};
+
 /** The commits on no remote and the stashes of a clone itself, not of the ones inside it. */
-async function ownUnpushedWork(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<string[]> {
+export async function ownUnpushedWork(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<string[]> {
   const n = (k: number, one: string, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
   const work: string[] = [];
+  // w10991: a git that was stopped at its time limit has not said there is no work.
+  const late = (e: unknown) => {
+    if (gitWasStopped(e)) work.push(GIT_LATE);
+  };
   let stashWhy: string | undefined;
   let ownRefs = false;
   try {
@@ -613,58 +624,58 @@ async function ownUnpushedWork(dir: string, git: (...a: string[]) => Promise<str
       const stashes = await git('stash', 'list');
       if (stashes) stashWhy = n(stashes.split('\n').length, 'stash', 'stashes');
     }
-  } catch {
-    // as above
+  } catch (e) {
+    late(e);
   }
   try {
     let ahead = Number(await git('rev-list', '--count', 'HEAD', '--not', '--remotes'));
     if (ahead > 0) ahead = await aheadOfRemotesNow(dir, ahead, git, timeoutMs);
     if (ahead > 0 && !stashWhy && (await unpushedBranchesMergedOrThrowaway(dir, git, timeoutMs))) ahead = 0;
     if (ahead > 0) work.push(n(ahead, 'commit', 'commits') + ' on no remote');
-  } catch {
-    // no HEAD, or not readable: nothing git can show
+  } catch (e) {
+    late(e); // else no HEAD, or not readable: nothing git can show
   }
   if (stashWhy) work.push(stashWhy);
   if (ownRefs) {
     try {
       const other = await otherRefWork(dir, git, timeoutMs);
       if (other) work.push(other);
-    } catch {
-      // as above
+    } catch (e) {
+      late(e);
     }
   }
-  return work;
+  return [...new Set(work)];
 }
 
 /** How many entries clonesInside reads in one clone: a Unity Library or a cargo target is some 100,000. */
 const INNER_ENTRIES = 1_000_000;
 
 /**
- * w10991: the clones and bare repositories in the folders of `dir` that git does not track, at any depth, in ignored folders
- * (`target/`, `Library/`, `node_modules/`) too: a real clone in one was deleted with a clone that was pushed whole. A clone found
- * is not searched further: it is judged by itself. Links are not followed. `unread`: why the search did not see all, which
- * keeps the clone. Without `untracked` only the ignored folders are searched, since the others are uncommitted changes already.
+ * w10991: the clones and bare repositories in the folders of `dir`, at any depth: in ignored folders (`target/`, `Library/`,
+ * `node_modules/`), where a real clone was deleted with a clone that was pushed whole, and in folders git tracks, whose inner
+ * `.git` no git listing shows. `skip`: the submodules, judged by themselves. A clone found is not searched further. Links are
+ * not followed. `unread`: why the search did not see all, which keeps the clone.
  */
-export async function clonesInside(dir: string, run: (loc: string[], ...a: string[]) => Promise<string>, untracked: boolean, entries = INNER_ENTRIES): Promise<{ repos: { repo: string; bare: boolean }[]; unread?: string }> {
+export async function clonesInside(dir: string, skip: string[] = [], entries = INNER_ENTRIES): Promise<{ repos: { repo: string; bare: boolean }[]; unread?: string }> {
   const repos: { repo: string; bare: boolean }[] = [];
   const limit = entries;
   let unread: string | undefined;
-  // Where git cannot list them, the whole clone is searched.
-  const listed = await run(['-C', dir], 'ls-files', '-o', ...(untracked ? [] : ['-i', '--exclude-standard']), '--directory', '-z').catch(() => undefined);
-  const todo = listed === undefined ? [dir] : listed.split('\0').filter((f) => f.endsWith('/')).map((f) => path.join(dir, f));
+  const todo = [dir];
   while (todo.length) {
     const d = todo.pop()!;
     let names: fs.Dirent[];
     try {
       names = await fs.promises.readdir(d, { withFileTypes: true });
     } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code ?? 'unreadable';
-      if (code !== 'ENOENT') unread ??= `${path.relative(dir, d).replace(/\\/g, '/')}: ${code}`;
+      if (d === dir && (e as NodeJS.ErrnoException).code === 'ENOENT') break; // it went meanwhile
+      // ENOENT too: a name Node cannot pass back to the system.
+      unread ??= `${path.relative(dir, d).replace(/\\/g, '/') || '.'}: ${(e as NodeJS.ErrnoException).code ?? 'unreadable'}`;
       continue;
     }
     const has = (n: string) => names.some((e) => e.name === n);
     if (d !== dir) {
       const bare = !has('.git');
+      if (!bare && skip.some((s) => samePath(s, d))) continue;
       if (!bare || ['HEAD', 'objects', 'refs'].every(has)) {
         repos.push({ repo: d, bare });
         continue;
@@ -674,6 +685,20 @@ export async function clonesInside(dir: string, run: (loc: string[], ...a: strin
     for (const e of names) if (e.isDirectory() && e.name !== '.git') todo.push(path.join(d, e.name));
   }
   return { repos, unread };
+}
+
+const samePath = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
+
+/** Whether `repo` is a worktree or submodule whose git folder is gone: it holds no commit. */
+function linkedToNothing(repo: string): boolean {
+  try {
+    const dotGit = path.join(repo, '.git');
+    if (!fs.statSync(dotGit).isFile()) return false;
+    const to = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, 'utf8'))?.[1];
+    return !!to && !fs.existsSync(path.resolve(repo, to));
+  } catch {
+    return false;
+  }
 }
 
 /** How deep submoduleWorkWhy follows submodules of submodules. */
@@ -689,9 +714,8 @@ const SUBMODULE_DEPTH = 4;
  * - each git folder under the common git folder's `modules`, this checkout's own git folder's, and (from a main clone) each
  *   linked worktree's, that no populated gitlink uses (a deinit'ed submodule keeps its commits and stashes there, with no
  *   working tree), for commits on no remote and stashes;
- * - each clone or bare repository in a folder git ignores (w10991), and with `untracked` (unpushedWorkWhy, which counts no
- *   uncommitted change) in any untracked folder (localWorkWhy counts such a folder as an uncommitted change already). A search
- *   that could not finish counts as work for both.
+ * - each other clone or bare repository in any of its folders (w10991). One that git cannot read, a git stopped at its time
+ *   limit and a search that could not finish count as work for both.
  * Found without `git submodule`, which the fence refuses. A part that cannot be read counts as work for localWorkWhy and as
  * none for unpushedWorkWhy (`untracked`), as each counts its own clone; it never hides what the other parts found. For
  * localWorkWhy that takes in (w6691) a git folder whose HEAD git cannot count, a folder under `modules` that cannot be listed
@@ -703,23 +727,24 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
       gitExecFile(['--no-optional-locks', ...loc, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out)))),
     );
   if (depth >= SUBMODULE_DEPTH) {
-    const inner = await clonesInside(dir, run, untracked);
+    // Not followed further: what a submodule this deep holds is unknown, which counts as work (w6691) for localWorkWhy.
+    const links = (await run(['-C', dir], 'ls-files', '-s', '-z').catch(() => '160000 ')).split('\0').filter((e) => e.startsWith('160000 '));
+    const inner = await clonesInside(dir, links.map((e) => path.join(dir, e.slice(e.indexOf('\t') + 1))));
     if (inner.repos.length || inner.unread) return [`clones more than ${SUBMODULE_DEPTH} levels down were not checked`];
-    if (untracked) return [];
-    // Not followed further: what a submodule this deep holds is unknown, which counts as work (w6691).
-    const links = await run(['-C', dir], 'ls-files', '-s', '-z').catch(() => '160000 ');
-    return links.split('\0').some((e) => e.startsWith('160000 ')) ? [`its submodules more than ${SUBMODULE_DEPTH} levels down were not checked`] : [];
+    return !untracked && links.length ? [`its submodules more than ${SUBMODULE_DEPTH} levels down were not checked`] : [];
   }
-  const same = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
+  const same = samePath;
   const work: string[] = [];
   const part = async (what: string, f: () => Promise<void>) => {
     try {
       await f();
     } catch (e) {
-      if (!untracked) work.push(`${what}: its git state could not be read (${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 120)})`);
+      if (gitWasStopped(e)) work.push(`${what}: ${GIT_LATE}`);
+      else if (!untracked) work.push(`${what}: its git state could not be read (${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 120)})`);
     }
   };
   const used: string[] = [];
+  const subs: string[] = [];
   await part('its submodules', async () => {
     for (const e of (await run(['-C', dir], 'ls-files', '-s', '-z')).split('\0')) {
       if (!e.startsWith('160000 ')) continue;
@@ -727,6 +752,7 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
       const dotGit = path.join(sub, '.git');
       const st = fs.statSync(dotGit, { throwIfNoEntry: false });
       if (!st) continue;
+      subs.push(sub);
       used.push(st.isFile() ? path.resolve(sub, /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, 'utf8'))?.[1] ?? '.git') : dotGit);
       const why = await which(sub, timeoutMs, depth + 1);
       if (why) work.push(`submodule ${path.relative(dir, sub).replace(/\\/g, '/')}: ${why}`);
@@ -785,7 +811,7 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
       const n: string[] = [];
       const ahead = Number((await run(['--git-dir', gd], 'rev-list', '--count', 'HEAD', '--not', '--remotes').catch((e) => {
         // A git folder whose HEAD has no commit yet fails here; unpushedWorkWhy counts that as none, localWorkWhy as unknown.
-        if (untracked) return '0';
+        if (untracked && !gitWasStopped(e)) return '0';
         throw e;
       })).trim());
       if (ahead > 0) n.push(`${ahead} ${ahead === 1 ? 'commit' : 'commits'} on no remote`);
@@ -797,11 +823,19 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
     });
   }
   await part('the clones inside it', async () => {
-    const inner = await clonesInside(dir, run, untracked);
+    const inner = await clonesInside(dir, subs);
     for (const { repo, bare } of inner.repos) {
+      const name = `clone ${path.relative(dir, repo).replace(/\\/g, '/')}`;
+      if (!bare && linkedToNothing(repo) && untracked) continue;
+      // Git passes over a broken `.git` and answers for the clone around it.
+      const own = await run(['-C', repo], 'rev-parse', '--path-format=absolute', '--git-dir').then((o) => o.trim(), () => '');
+      if (!own || same(own, gitDir)) {
+        work.push(`${name}: its git state could not be read`);
+        continue;
+      }
       // A bare repository has no files to be uncommitted.
       const why = await (bare ? unpushedWorkWhy : which)(repo, timeoutMs, depth + 1);
-      if (why) work.push(`clone ${path.relative(dir, repo).replace(/\\/g, '/')}: ${why}`);
+      if (why) work.push(`${name}: ${why}`);
     }
     if (inner.unread) work.push(`not every folder in it could be searched for clones (${inner.unread})`);
   });
