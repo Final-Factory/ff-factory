@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { checkStringMap, readJsonDurable, writeJsonDurable } from './durable.ts';
@@ -104,6 +104,23 @@ const newMachineToken = (id: string) => `ffm_${id}_${randomBytes(32).toString('b
 
 /** Where a deploy's new credential for machine `id` waits (w568): a key no machine id can be (MACHINE_ID has no ':'). */
 export const stagedKey = (id: string) => `next:${id}`;
+
+/**
+ * Which of machine `id`'s stored hashes this bearer token is (w8916): its current one, or a deploy's staged one. Only a
+ * hash the file itself holds under that name counts; a name that is not a key of the file (whatever an object answers for
+ * it by inheritance) matches nothing, and nothing here throws on what a caller sent.
+ */
+export function matchMachineToken(t: Record<string, string>, id: string, token: string): { hash: string; staged: boolean } | undefined {
+  const got = createHash('sha256').update(token).digest();
+  const held = (key: string) => {
+    const want = Object.hasOwn(t, key) ? t[key] : undefined;
+    return typeof want === 'string' && /^[0-9a-f]{64}$/.test(want) && timingSafeEqual(Buffer.from(want, 'hex'), got) ? want : undefined;
+  };
+  const current = held(id);
+  if (current) return { hash: current, staged: false };
+  const staged = held(stagedKey(id));
+  return staged ? { hash: staged, staged: true } : undefined;
+}
 
 /**
  * Where the hash of the credential machine `id` had before its current one is kept (w8913). It opens nothing: it only lets

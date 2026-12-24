@@ -8,7 +8,7 @@ import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
-import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, replacedKey, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
+import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, matchMachineToken, readMachineTokens, replacedKey, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
 import { gitExecFileSync } from './safeGit.ts';
@@ -2682,12 +2682,8 @@ export class MachineManager {
   private credential(header: string | undefined): { id: string; hash: string; staged: boolean } | undefined {
     const m = BEARER.exec(header ?? '');
     if (!m) return undefined;
-    const t = this.tokens();
-    const got = createHash('sha256').update(m[1]).digest();
-    const same = (want: string | undefined) => !!want && timingSafeEqual(Buffer.from(want, 'hex'), got);
-    if (same(t[m[2]])) return { id: m[2], hash: t[m[2]], staged: false };
-    if (same(t[stagedKey(m[2])])) return { id: m[2], hash: t[stagedKey(m[2])], staged: true };
-    return undefined;
+    const hit = matchMachineToken(this.tokens(), m[2], m[1]);
+    return hit && { id: m[2], ...hit };
   }
 
   /**
