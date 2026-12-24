@@ -1156,6 +1156,8 @@ function realDepsMac(): UnityDeps {
   return {
     procs: async () => {
       const r = await run('ps', ['-axo', 'pid=,ppid=,pgid=,command='], { timeoutMs: 15_000 });
+      // A ps cut off by its time limit still returns the lines it had: part of a list is no list (w10378), as on Windows below.
+      if (r.code !== 0) throw new Error(`listing processes failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`);
       return macProcs(r.stdout);
     },
     kill: (pid, signal) => {

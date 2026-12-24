@@ -188,6 +188,9 @@ test('w10378: a lock a dead editor left keeps no archive; a live editor, a fresh
   assert.deepEqual(await w.plan('on', true, none), []);
   assert.match((await now(async () => none)(items[0])) ?? '', /written/);
   quiet(2);
+  let listings = 0;
+  const one = now(async () => (listings++, none));
+  assert.deepEqual([await one(items[0]), await one(items[0]), listings], [undefined, undefined, 1], 'one listing for archives looked at together');
   const r = await runCleanup(items, w.guard, now(async () => none));
   assert.deepEqual([names(r.removed), s.left()], [[HEX('a')], [HEX('b')]]);
 });

@@ -309,13 +309,14 @@ const NO_ARCHIVE = '0'.repeat(32);
 /**
  * The folder of a project's scene archives, or undefined when it is not there or a link or junction on the way (the project itself,
  * Library, EntitySceneBundles, ContentArchives) leads elsewhere: its files are then another folder's, not this sandbox's.
+ * The system resolves the path (`native`): Node's own realpath passes over a junction a Low-integrity process made (fsLink.ts).
  */
 function sceneArchivesDir(project: string): string | undefined {
   const dir = path.join(project, 'Library', SCENE_ARCHIVES);
   const key = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
   try {
-    const want = path.join(fs.realpathSync(path.dirname(project)), path.basename(project), 'Library', SCENE_ARCHIVES);
-    return key(fs.realpathSync(dir)) === key(want) ? dir : undefined;
+    const want = path.join(fs.realpathSync.native(path.dirname(project)), path.basename(project), 'Library', SCENE_ARCHIVES);
+    return key(fs.realpathSync.native(dir)) === key(want) ? dir : undefined;
   } catch {
     return undefined;
   }

@@ -1642,16 +1642,26 @@ export async function planCleanup(opts: {
  * runCleanup's re-check for superseded scene archives (w10378), right before each one goes: kept once `short` says free space is
  * back, or when an editor, a build or a new build record needs it since the plan. Unreadable free space keeps it. `cmds` reads
  * the running processes' command lines now, so a lock a dead editor left does not count as an open project; without it the lock
- * file alone keeps the archive.
+ * file alone keeps the archive. One listing serves the archives looked at in the next LISTING_MS: on a busy Windows computer one can
+ * take a minute. An editor that starts meanwhile writes its Temp, which is read each time (lockVerdict).
  */
 const SPACE_BACK = 'free space is no longer short';
+const LISTING_MS = 15_000;
 export function sceneArchiveBusyNow(short: () => Promise<boolean | undefined>, cmds?: () => Promise<string[] | undefined>): (it: CleanupItem) => Promise<string | undefined> {
+  let listing: { at: number; cmds: string[] | undefined } | undefined;
+  const listed = async () => {
+    if (!listing || Date.now() - listing.at > LISTING_MS) {
+      const c = await cmds!().catch(() => undefined);
+      listing = { at: Date.now(), cmds: c };
+    }
+    return listing.cmds;
+  };
   return async (it) => {
     if (it.archiveAt === undefined) return undefined;
     const s = await short();
     if (s !== true) return s === false ? SPACE_BACK : 'free space could not be read';
     if (!cmds) return archiveHeld(it.path);
-    return archiveHeld(it.path, async (project) => (projectOpen(project) ? lockVerdict(project, await cmds().catch(() => undefined)) : undefined));
+    return archiveHeld(it.path, async (project) => (projectOpen(project) ? lockVerdict(project, await listed()) : undefined));
   };
 }
 
