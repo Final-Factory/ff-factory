@@ -1174,6 +1174,26 @@ test('machine: redeploying an outdated daemon resumes only the agent live mid-tu
   assert.match(resumed[0], new RegExp(`mx is back after its daemon lost its connection to the portal; resumed 1 agent\\(s\\) that were mid-turn: ${busy.info.id}\\.$`));
 });
 
+test('w11146: a stop on purpose is dated, so an update meanwhile is not said to have ended the agent; an interrupt, or a stop of one already lost, is not', async (t) => {
+  const { sessions, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon(undefined, StubbornAgent);
+  await until('online', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined, 30_000);
+  const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' }) as RemoteSession;
+  sessions.send(s.info.id, 'long build');
+  await until('mid-turn', () => s.info.status === 'running' && s.live, 30_000);
+  void s.interruptAnswered();
+  assert.equal(s.stoppedAt, 0, 'an interrupt ends no process');
+  const at = Date.now();
+  s.liveFlag = false;
+  s.stop(false);
+  s.stop();
+  assert.equal(s.stoppedAt, 0, 'its connected daemon had lost it already');
+  s.liveFlag = true;
+  s.stop();
+  assert.ok(s.stoppedAt >= at);
+});
+
 test('machine: an agent stopped with stop_agent is never resumed by a dropped link, whenever the stop came (2026-09-29)', async (t) => {
   const { store, sessions, mm, daemon, cleanup } = await setup();
   t.after(cleanup);

@@ -624,6 +624,8 @@ and not put back while it was healthy, on the new code. Since w11146:
 - **A slow first run is no failure.** `claude --version` gets 30 s, then one more try of 60 s (`CLAUDE_VERSION_TRIES_MS`; it
   was one try of 15 s). Only a time-out is tried again: a program that is missing, corrupt or exits non-zero fails at once. The
   error says which it was: "timed out after 30 s, then after 60 s" with what the program said, or its own error and exit code.
+  The session after it is the same: 70 s, then one more try of 140 s (`CLAUDE_SESSION_TRIES`), only after a time-out. Its error
+  says whether the session had started. On 2026-12-24 one try of 70 s put BEAST back while its disks were 100% busy.
 - **A rollback names one commit only**, over the link and over ssh. The portal keeps, per machine, the last verified commit on
   which that machine passed its Claude check (`verified` in the rollout's own state file, `verifiedOf`), written when the next
   rollout starts and never from what a daemon says it ran. A machine that failed, was offline or skipped, was found already on
@@ -633,6 +635,10 @@ and not put back while it was healthy, on the new code. Since w11146:
   `main` is unchanged. The bundle is made in a scratch repository that borrows the portal's objects, so the portal's checkout
   never moves. It puts back code only: a rollback with agent tools or settings is refused.
 - **A check the portal's restart cut short is made again** (`checkDue`): the machine counts as updated once it passes.
+- **The report says what runs now.** After a rollback the entry no longer keeps the update's own "After:" and "The portal sees"
+  lines; it has the rollback's, as "rollback: After: …" (`putBackSummary`). BEAST's entry of 2026-12-24 22:03Z had named both
+  commits. An agent the portal itself stopped during the update (idle too long, its request closed) is counted as "stopped by
+  FF Factory itself meanwhile", not under "AGENTS THAT ENDED": that day all 9 agents named there were such stops.
 - **A rollback that did not run says why**: "Rollback: failed (<reason>)" in the report and the portal's log.
 - **The second look.** A machine whose check and rollback both failed is checked again 5 minutes later, then after 10 and 20
   more (`ROLLOUT_LIMITS.recheckMs`, `rechecks`), while it is online and no timed run holds it. Nothing is installed or
