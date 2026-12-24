@@ -742,9 +742,10 @@ export function ffuSlotBusyNow(
         const stray = path.join(slot, 'ffu', 'target');
         const [t, cwdRoot] = it.rule === 'ffu-slot-stray-target' ? [it.path, it.path] : within(it.path, stray) ? [stray, stray] : [path.join(slot, 'target'), slot];
         // w10337: the floor step's items by a list read now, and after their rename (movedTo) under the new name too: a program
-        // that runs from the folder shows that one, one that was given its path the old one.
+        // that runs from the folder shows that one, one that was given its path the old one. A sweep's members are asked about
+        // again while they go (removeMembers): a build of the last seconds is only in a list read now.
         const where = await places().catch(() => undefined);
-        const pList = await (it.ffuSlot?.strict || it.movedTo ? freshProcs() : procs()).catch(() => undefined);
+        const pList = await (it.ffuSlot?.strict || it.movedTo || it.members ? freshProcs() : procs()).catch(() => undefined);
         const why = (await runsFromDir(t, cwdRoot, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
         if (why) return `since the plan: ${why}`;
         if (it.rule === 'ffu-slot-stray-target') {

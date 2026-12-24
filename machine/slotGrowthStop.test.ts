@@ -193,6 +193,29 @@ test('w10337: looks are 30 s apart with nothing found too, a target is measured 
   assert.equal(slow.w.swept.length, 2);
 });
 
+test('w10337: room made while it looked calls the end off, and so does a build that went on to its tests', async () => {
+  let reads = 0;
+  const room = rig({ free: async () => (reads++ ? 60 : 9) * GB });
+  assert.equal(await room.s.tick(), undefined);
+  assert.deepEqual([room.w.ended, room.w.log], [[], []]);
+  const asked: boolean[] = [];
+  const { w, s } = rig({ end: async (_pid, same) => ((w.procs = [{ pid: 100, ppid: 1, cmd: 'cargo test' }]), asked.push(await same()), false) });
+  await s.tick();
+  assert.deepEqual(asked, [false]);
+});
+
+test('w10337: an end is always said, also after the same build was named and could not be ended', async () => {
+  let ok = false;
+  let mode: 'warn' | 'on' = 'warn';
+  const { w, s } = rig({ mode: () => mode, end: async () => ok });
+  for (const [m, o] of [['warn', false], ['on', false], ['on', false], ['on', true]] as const) {
+    (mode = m), (ok = o);
+    await s.tick();
+    w.now += 60_000;
+  }
+  assert.deepEqual(w.entries.map((e) => e.ended), [[], [], [100]]);
+});
+
 test('w10337: two ticks never overlap', async () => {
   let go!: () => void;
   const wait = new Promise<void>((r) => (go = r));

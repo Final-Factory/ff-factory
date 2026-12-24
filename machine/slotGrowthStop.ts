@@ -170,19 +170,21 @@ export class SlotGrowthStop {
       for (const id of compilingCargos((await this.d.procs()) ?? [], slots).keys()) if ((await size(id)) > cap) over.push({ id, bytes: await size(id) });
       over.sort((a, b) => b.bytes - a.bytes);
       let acted: string | undefined;
-      if (critical && now - this.lastEnd >= GROWTH_STOP_EVERY_MS) for (const o of over) if ((acted = await this.stop(o, { mode, slots, cap, free, now }))) break;
+      if (critical && now - this.lastEnd >= GROWTH_STOP_EVERY_MS) for (const o of over) if ((acted = await this.stop(o, { mode, slots, cap, now }))) break;
       if (mode === 'on') {
         for (const o of over) this.watch.set(o.id, now);
         await this.sweepGap(now, cap, size, clock);
       }
       return acted;
     } finally {
+      // From its end: a look that takes long (a slow process list, a big target) rests as long as a quick one.
+      if (this.lastLook === now) this.lastLook = clock();
       this.ticking = false;
     }
   }
 
   /** Ends (or names) the worker's builds in this slot. Answers its id when there was one. */
-  private async stop(o: { id: string; bytes: number }, c: { mode: SlotGrowthStopMode; slots: string; cap: number; free: number; now: number }): Promise<string | undefined> {
+  private async stop(o: { id: string; bytes: number }, c: { mode: SlotGrowthStopMode; slots: string; cap: number; now: number }): Promise<string | undefined> {
     // A list read again: the walk before this takes seconds, and a pid may be another program's by now.
     const builds = compilingCargos((await this.d.procs()) ?? [], c.slots).get(o.id) ?? [];
     if (!builds.length) return undefined;
@@ -191,17 +193,23 @@ export class SlotGrowthStop {
     // A parent younger than its child is another program under a used pid.
     const pids = builds.filter((b) => workers.has(b.pid) && born.has(b.pid) && b.compilers.some((k) => born.has(k) && born.get(k)! + BORN_SLACK_MS >= born.get(b.pid)!)).map((b) => b.pid);
     if (!pids.length) return undefined;
+    // The lists and the walk took seconds: a pass may have made room meanwhile.
+    const free = await this.d.free();
+    if (free === undefined || free >= this.d.criticalBytes()) return undefined;
     this.lastEnd = c.now;
     const ended: number[] = [];
-    const same = (pid: number) => async () => Math.abs(((await this.d.born([pid])).get(pid) ?? NaN) - born.get(pid)!) <= BORN_SLACK_MS;
+    // The same process, and still compiling: a `cargo test` may have gone on to its tests.
+    const same = (pid: number) => async () =>
+      !!compilingCargos((await this.d.procs()) ?? [], c.slots).get(o.id)?.some((b) => b.pid === pid) && Math.abs(((await this.d.born([pid])).get(pid) ?? NaN) - born.get(pid)!) <= BORN_SLACK_MS;
     if (c.mode === 'on') for (const pid of pids) if (await this.d.end(pid, same(pid))) ended.push(pid);
-    const key = `${o.id}:${pids.join()}`;
-    if (this.said.has(key)) return o.id;
+    // An end is always said; what was named, or could not be ended, once.
+    const key = `${c.mode}:${o.id}:${pids.join()}`;
+    if (!ended.length && this.said.has(key)) return o.id;
     this.said.add(key);
     const gb = (n: number) => (n / 1024 ** 3).toFixed(1);
     const what = c.mode === 'on' ? `ended ${ended.length} of ${pids.length}` : `would end ${pids.length}`;
-    this.d.log(`slot growth (w10337${c.mode === 'on' ? '' : ', warn-only'}): ${what} cargo build(s) (pid ${pids.join(', ')}): the disk is critically low (${gb(c.free)} GB free) and ffu ${o.id}'s cargo target holds ${gb(o.bytes)} GB, over the ${gb(c.cap)} GB cap`);
-    this.d.record({ at: new Date(c.now).toISOString(), trigger: 'slot-growth-stop', slotGrowthStop: c.mode, slot: o.id, targetBytes: o.bytes, freeBytes: c.free, pids, ended, removed: 0, freedBytes: 0 });
+    this.d.log(`slot growth (w10337${c.mode === 'on' ? '' : ', warn-only'}): ${what} cargo build(s) (pid ${pids.join(', ')}): the disk is critically low (${gb(free)} GB free) and ffu ${o.id}'s cargo target holds ${gb(o.bytes)} GB, over the ${gb(c.cap)} GB cap`);
+    this.d.record({ at: new Date(c.now).toISOString(), trigger: 'slot-growth-stop', slotGrowthStop: c.mode, slot: o.id, targetBytes: o.bytes, freeBytes: free, pids, ended, removed: 0, freedBytes: 0 });
     return o.id;
   }
 

@@ -39,6 +39,9 @@ export function busySlotsOf(held: StalePlan['held'], root: string | undefined): 
   return [...out];
 }
 
+/** The same entries kept for the same reason are said this often. */
+export const KEPT_SAID_MS = 15 * 60_000;
+
 export interface FfuBusyRetryDeps {
   /** The install folder (root.json's root); without one nothing is watched. */
   root: () => string | undefined;
@@ -63,7 +66,7 @@ export class FfuBusyRetry {
   private watch = new Map<string, number>();
   private ticking = false;
   /** What the last re-check kept when it removed nothing. */
-  private lastKept = '';
+  private lastKept = { what: '', at: 0 };
   private d: FfuBusyRetryDeps;
   constructor(d: FfuBusyRetryDeps) {
     this.d = d;
@@ -152,11 +155,12 @@ export class FfuBusyRetry {
       if (this.d.passRunning()) return { slots, planned: items.length, removed: 0, deferred: true };
       const run = await this.d.remove(items);
       // Removed and no longer kept: done. Still kept (written within the settle time, say): watched until the next pass.
-      for (const id of acted) if (!stillBusy.has(id)) this.watch.delete(id);
-      // Tried every 30 s (tryNow), the same entries kept again say nothing new.
-      const kept = run.removed.length ? '' : run.failed.map((f) => f.path).sort().join('\n');
-      const again = kept !== '' && kept === this.lastKept;
-      this.lastKept = kept;
+      for (const id of acted) if (!stillBusy.has(id) && !run.failed.some((f) => slotOf(f.path) === id)) this.watch.delete(id);
+      // Tried every 30 s (tryNow), the same entries kept for the same reason say nothing new: once per KEPT_SAID_MS. Numbers differ
+      // from try to try (pids, minutes, entries).
+      const what = run.removed.length ? '' : run.failed.map((f) => `${f.path}: ${f.why.replace(/\d+/g, '#')}`).sort().join('\n');
+      const again = what !== '' && what === this.lastKept.what && now - this.lastKept.at < KEPT_SAID_MS;
+      if (!again) this.lastKept = { what, at: now };
       if (again) return { slots, planned: items.length, removed: 0 };
       this.d.log(`clean-up: ffu busy re-check (w6290): ${run.removed.length} removed (${(run.bytes / 1024 ** 3).toFixed(1)} GB) in ${[...acted].join(', ')}${run.failed.length ? `, ${run.failed.length} kept: ${run.failed.slice(0, 4).map((f) => `${f.path} (${f.why.slice(0, 160)})`).join('; ')}` : ''}`);
       if (run.removed.length || run.failed.length) this.d.record({ at, trigger: 'ffu-busy-retry', ffuBusyRetry: 'on', removed: run.removed.length, freedBytes: run.bytes, removedAll: run.removed, failed: run.failed.length, failedAll: run.failed });

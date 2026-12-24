@@ -155,7 +155,8 @@ export async function endPid(pid: number, wait: (ms: number) => Promise<void> = 
     return !alive();
   }
   for (let n = 0; n < 20 && alive(); n++) await wait(100);
-  if (!alive() || !(await same())) return true;
+  if (!alive()) return true;
+  if (!(await same())) return !alive();
   try {
     process.kill(pid, 'SIGKILL');
   } catch {
