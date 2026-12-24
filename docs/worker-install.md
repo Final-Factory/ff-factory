@@ -2077,6 +2077,15 @@ portal's host or in its VM:
      `known_hosts` (`server/machineSsh.ts`), and makes the record's ssh host `user@name`.
    - It tries its ssh at once. The installer prints `it reaches this machine as ...`, or why not.
    - A key is never accepted on first use.
+   - A computer registers only its own host (w10946, `server/machineSshOwn.ts`): the name or an address of the tailnet
+     device the request came from, as `tailscale whois` and the portal's own name lookup say. A host another record
+     holds is refused; if a computer replaces another, an owner removes the old record first. The same host and keys
+     again (every update does this) need nobody.
+   - A host key other than the pinned ones waits for an owner. The computer's page shows **ssh key changed** with
+     **Review**: both fingerprints, **Confirm new key** and **Reject**. Only an owner's own click decides; an
+     orchestrator's `portal_action` is refused. The owners are told when it happens. Until then the old pin stays in
+     force and rollouts go on over the daemon's link; only the ssh fallback does not get in if the old key is gone.
+     The installer prints why and finishes.
 
 No sshd running here (the Windows OpenSSH Server service, a Mac's Remote Login) is said, not fatal: the daemon works,
 only those four actions cannot reach it. `--no-ssh` / `-NoSsh` skips both steps. Such an install's daemon tells the portal

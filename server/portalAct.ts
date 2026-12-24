@@ -106,6 +106,7 @@ export const PORTAL_ACTIONS: readonly PortalActionRule[] = [
   { method: 'POST', pattern: '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/switch-branch', what: "Machines: switch a sandbox's branch", cls: 'act' },
   { method: 'POST', pattern: '/api/machines', what: 'Machines: add a machine (its install command)', cls: 'act' },
   { method: 'POST', pattern: '/api/machines/join', what: 'Machines: a join code for a new machine', cls: 'act' },
+  { method: 'POST', pattern: '/api/machines/([\\w-]+)/ssh-key/(confirm|reject)', what: "Machines: confirm or reject a computer's changed ssh host key", cls: 'refused', why: "an owner compares the key's fingerprint on that computer and confirms it with their own click (w10946)" },
   { method: 'POST', pattern: '/api/machines/([\\w-]+)/redeploy', what: 'Machines: redeploy a machine', cls: 'act' },
   { method: 'POST', pattern: '/api/machines/([\\w-]+)/daemon', what: "Machines: start, stop or restart a machine's daemon", cls: 'act' },
   { method: 'POST', pattern: '/api/machines/([\\w-]+)/activity-pause', what: "Machines: hold a machine's work while its person uses it, or let it go", cls: 'act' },

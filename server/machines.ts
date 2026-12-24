@@ -61,6 +61,7 @@ import type { StaleContext } from './staleOutput.ts';
 import { SEND_AGAIN_MAX, UNREPORTED_MS, UnreportedSends, type UnreportedSend } from './unreportedSends.ts';
 import { DRY_RUN_WHY, dryRun, refuseInDryRun } from './dryRun.ts';
 import { writeKnownHosts, type MachineSsh } from './machineSsh.ts';
+import { decideSshRegistration, heldText, keyFingerprint, sshChangeId, sshDeviceOf, sshHolder, sshResolve, sshUnchanged, type SshDevice, type SshEvidence } from './machineSshOwn.ts';
 import { beatWasLate } from './loopWatch.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
@@ -695,17 +696,81 @@ export class MachineManager {
   /**
    * A worker installer's ssh registration (POST /machine/ssh, w568): the user and name the portal reaches the machine
    * by, and its sshd's host keys. Kept on the record, pinned in known_hosts2, and the record's ssh host becomes
-   * user@host; then a check that ssh gets in with the key the installer authorized there.
+   * user@host; then a check that ssh gets in with the key the installer authorized there. Only its own host, seen from the
+   * request's address `from`, and never a changed key without an owner (w10946, server/machineSshOwn.ts).
    */
-  async registerSsh(id: string, ssh: MachineSsh): Promise<{ host: string; reachable: boolean; detail: string }> {
+  async registerSsh(id: string, ssh: MachineSsh, from: string): Promise<{ host: string; reachable: boolean; detail: string } | { refused: string }> {
     refuseInDryRun(`registering ${id}'s ssh`);
+    // What the portal finds out by itself first; the decision and the write are then one step on the records as they are.
+    const evidence: SshEvidence = sshUnchanged(this.require(id), ssh)
+      ? { from, resolved: [] }
+      : await Promise.all([this.sshDeviceOf(from), this.sshResolve(ssh.host)]).then(([device, resolved]) => ({ from, device, resolved }));
     const m = this.require(id);
+    const decision = decideSshRegistration(this.list(), m, ssh, evidence);
+    if (decision.kind === 'refused') {
+      console.warn(`machine ${m.id}: ssh registration of ${ssh.host} from ${from} refused: ${decision.why}`);
+      return { refused: decision.why };
+    }
+    if (decision.kind === 'confirm') return { refused: this.holdSsh(m, ssh, from) };
+    // A scan of its sshd may miss a key type: what is pinned stays pinned. Its pinned key back also settles a waiting change.
+    const kept = m.ssh && ssh.hostKeys.every((k) => m.ssh!.hostKeys.includes(k)) ? { ...ssh, hostKeys: m.ssh.hostKeys } : ssh;
+    return await this.applySsh(m, kept);
+  }
+
+  private async applySsh(m: Machine, ssh: MachineSsh) {
     const host = `${ssh.user}@${ssh.host}`;
-    this.update(m.id, { ssh, host });
+    this.update(m.id, { ssh, host, sshPending: undefined });
     this.pinHostKeys();
     const r = await this.sshCheck(host);
     console.log(`machine ${m.id}: ssh registered as ${host} (${ssh.hostKeys.length} host key(s) pinned); ${r.reachable ? 'the portal gets in' : `the portal does not get in yet: ${r.detail}`}`);
     return { host, ...r };
+  }
+
+  /** w10946: how the portal learns whose address a registration came from, and where the name it gives leads (tests replace both). */
+  sshDeviceOf: (address: string) => Promise<SshDevice | undefined> = sshDeviceOf;
+  sshResolve: (host: string) => Promise<string[]> = sshResolve;
+  /** Tells the owners a changed ssh host key waits for them; at most once an hour per machine (its page always shows it). */
+  sshPendingAlert?: (machineId: string, title: string, text: string) => void;
+  private readonly sshPendingToldAt = new Map<string, number>();
+
+  /**
+   * A changed host key waits on the record for an owner (decideSsh). The old host and pins stay in force: updates go over the
+   * daemon's link as before, and the portal's ssh gets in only where the old key still answers.
+   */
+  private holdSsh(m: Machine, ssh: MachineSsh, from: string): string {
+    const change = sshChangeId(ssh);
+    const told = `${m.id}'s ssh host key is not the one FF Factory has pinned: an owner confirms it on ${m.id}'s page in FF Factory, then nothing more is needed here. The daemon and its updates work meanwhile`;
+    if (m.sshPending?.id === change) return told;
+    const fingerprints = ssh.hostKeys.map(keyFingerprint);
+    this.update(m.id, { sshPending: { ...ssh, id: change, from, fingerprints, pinned: (m.ssh?.hostKeys ?? []).map(keyFingerprint) } });
+    console.warn(`machine ${m.id}: a changed ssh host key from ${from} waits for an owner: ${fingerprints.join(', ')}`);
+    const now = Date.now();
+    if (now - (this.sshPendingToldAt.get(m.id) ?? -Infinity) >= 60 * 60_000) {
+      this.sshPendingToldAt.set(m.id, now);
+      this.sshPendingAlert?.(
+        m.id,
+        `${m.name ?? m.id}: its ssh host key changed`,
+        `[machines] ${m.id} registered an ssh host key other than the pinned one (from ${from}). The pinned key stays in force and its updates go on over the daemon's link. ` +
+          `An owner (their own click, never an agent) confirms or rejects it on ${m.id}'s page, after comparing the fingerprint there. Expected after its OS or ssh server was installed again; otherwise reject it and look at that computer.`,
+      );
+    }
+    return told;
+  }
+
+  /** An owner's decision on machine `id`'s waiting ssh change `change` (w10946). Throws when that is not what waits now. */
+  async decideSsh(id: string, change: string, confirm: boolean, by: string): Promise<Machine> {
+    refuseInDryRun(`deciding ${id}'s ssh host key`);
+    const m = this.require(id);
+    const p = m.sshPending;
+    if (!p) throw new Error(`no ssh host key of ${m.id} waits for a decision`);
+    if (p.id !== change) throw new Error(`${m.id} has registered another key since this page showed it: look at the new fingerprint first`);
+    const holder = confirm ? sshHolder(this.list(), m.id, [p.host]) : undefined;
+    if (holder) throw new Error(heldText(p.host, holder.id));
+    console.log(`machine ${m.id}: changed ssh host key ${confirm ? 'confirmed' : 'rejected'} by ${by}: ${p.fingerprints.join(', ')}`);
+    this.sshPendingToldAt.delete(m.id);
+    if (confirm) await this.applySsh(m, { user: p.user, host: p.host, hostKeys: p.hostKeys, at: p.at });
+    else this.update(m.id, { sshPending: undefined });
+    return this.require(m.id);
   }
 
   /** Whether the portal's ssh gets into machine `id` now, with what its installer registered (w1592). */
