@@ -60,6 +60,7 @@ import { Notifier } from './notify.ts';
 import { describeBusy } from './wake.ts';
 import { machineLoadLine, systemStats } from './system.ts';
 import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
+import { standingControlRefusal } from './standing.ts';
 import { ownPath } from './ownPath.ts';
 import { PROJECT_CAP, PROJECT_RESERVE, Projects, cellSecret, type ProjectRecord } from './projects.ts';
 import { CellRequests } from './cellRequests.ts';
@@ -3722,12 +3723,19 @@ route('POST', '/api/standing/([\\w-]+)', async (req, [id]) => {
   return agents.standing.update(id, patch);
 });
 
-route('DELETE', '/api/standing/([\\w-]+)', async (_r, [id]) => {
+// w8916: removing, stopping, pausing and resuming a standing agent are its owner's or an owner's, as changing it is (w8931).
+const standingOwnerOnly = (req: http.IncomingMessage, id: string) => {
+  const why = standingControlRefusal(agents.standing.list().find((x) => x.id === id), requesterOf(req).userId, auth.userInfo(auth.user(req))?.role);
+  if (why) throw new HttpError(403, why);
+};
+route('DELETE', '/api/standing/([\\w-]+)', async (req, [id]) => {
+  standingOwnerOnly(req, id);
   agents.standing.remove(id);
   return {};
 });
 
 route('POST', '/api/standing/([\\w-]+)/(run|stop|pause|resume)', async (req, [id, action]) => {
+  if (action !== 'run') standingOwnerOnly(req, id);
   const st = agents.standing;
   if (action === 'run') return { note: st.runNow(id, 'manual', undefined, requesterOf(req)) };
   if (action === 'stop') return { note: st.stop(id) };
@@ -3893,7 +3901,13 @@ route('POST', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/switch-branch', async
 
 // ---- machines (docs/machines.md)
 
+// w8916: a computer is added over ssh, redeployed and removed, and its daemon started, stopped or its read fence changed,
+// by an owner only, as adding one with a join code is (requireJoinOwner below); docs/privacy.md "What a member does".
+const requireMachineOwner = (req: http.IncomingMessage) => {
+  if (auth.userInfo(auth.user(req))?.role !== 'owner') throw new HttpError(403, 'only an owner adds, redeploys or removes a computer, or controls its daemon');
+};
 route('POST', '/api/machines', async (req) => {
+  requireMachineOwner(req);
   const b = await readJson<{ id?: string; host?: string; portalUrl?: string; repoPath?: string; appDir?: string; unityEditorRoot?: string; unityPath?: string; tempDir?: string } & Pick<Machine, 'sandboxRoot' | 'maxSandboxes' | 'maxAgentsPerSandbox' | 'maxUnity' | 'diskWarnGB' | 'diskCriticalGB'>>(req);
   return machines.deployMachine({
     id: need(b.id, 'id'),
@@ -3964,6 +3978,7 @@ route('POST', '/api/machines/join', async (req) => {
   };
 });
 route('POST', '/api/machines/([\\w-]+)/redeploy', async (req, [id]) => {
+  requireMachineOwner(req);
   const b = await readJson<{ force?: boolean }>(req);
   const prev = store.machines.get(id.trim().toLowerCase());
   if (prev?.root) {
@@ -3976,6 +3991,7 @@ route('POST', '/api/machines/([\\w-]+)/redeploy', async (req, [id]) => {
 });
 
 route('POST', '/api/machines/([\\w-]+)/daemon', async (req, [id]) => {
+  requireMachineOwner(req);
   const b = await readJson<{ action?: string; force?: boolean }>(req);
   if (b.action !== 'start' && b.action !== 'stop' && b.action !== 'restart' && b.action !== 'read-fence-off' && b.action !== 'read-fence-warn' && b.action !== 'read-fence-on') throw new HttpError(400, 'action must be start, stop, restart, read-fence-off, read-fence-warn or read-fence-on');
   return { note: await machines.controlDaemon(id, b.action, !!b.force) };
@@ -4010,7 +4026,10 @@ route('POST', '/api/machines/([\\w-]+)/label', async (req, [id]) => {
   return machines.setPurpose(id, need(purpose, 'purpose'));
 });
 
-route('DELETE', '/api/machines/([\\w-]+)', async (_r, [id]) => ({ note: await machines.removeMachine(id) }));
+route('DELETE', '/api/machines/([\\w-]+)', async (req, [id]) => {
+  requireMachineOwner(req);
+  return { note: await machines.removeMachine(id) };
+});
 
 // ---- voice input (server/voice.ts, docs/voice.md)
 
