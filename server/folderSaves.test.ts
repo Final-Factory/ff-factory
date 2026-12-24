@@ -162,6 +162,34 @@ test('w10896: no worker is sent where nobody, several people or a folder request
   assert.equal(plain.filed.length, 0);
 });
 
+test('w10896: commits count only for the workers that could have been in the folder when they were made', () => {
+  const refused = (from: number, to = from, made = true) =>
+    withFolderState('delete refused: x', { mark: MARK, items: ['r: 1 commit(s) its remotes do not have now', 'commit r abc1234 Fix the gate'], ...(made ? { made: { from, to } } : {}) });
+  const people = () => [
+    session('s1', { createdAt: iso(NOW - 24 * HOUR) }),
+    session('s2', { requestedBy: BEN, machineSandbox: 'agent7', lightLeft: [{ sandbox: 'agent1', path: '/sb/agent-work/agent1', at: iso(NOW - 30 * HOUR) }] }),
+  ];
+  const after = saves([item('w5')], people());
+  assert.match(after.f.kept('pc', folder(), refused(NOW - 22 * HOUR)).why, /w901 was filed/);
+  assert.deepEqual([after.filed[0]!.from?.id, after.filed[0]!.untrusted], ['w5', true]);
+  assert.match(after.filed[0]!.brief, /1 other worker used the folder at another time/);
+
+  const before = saves([item('w5')], people());
+  before.f.kept('pc', folder(), refused(NOW - 35 * HOUR));
+  assert.deepEqual([before.filed[0]!.from, before.filed[0]!.session, before.filed[0]!.requestedBy], [undefined, 's2', BEN]);
+
+  const stops = (text: string) => {
+    const k = saves([item('w5')], people());
+    const { why } = k.f.kept('pc', folder(), text);
+    assert.equal(k.filed.length, 0);
+    return why;
+  };
+  assert.match(stops(refused(NOW - 35 * HOUR, NOW - 22 * HOUR)), /unsaved: commit r abc1234 Fix the gate, made 2026-12-23T01:00:00.000Z to .*several people/, 'made while both were there');
+  assert.match(stops(refused(NOW - 22 * HOUR, 0, false)), /unsaved: commit r abc1234 Fix the gate; .*several people/, 'not dated');
+  assert.match(stops(refused(NOW - 47 * HOUR)), /several people/, 'nobody known was there: everyone counts');
+  assert.deepEqual(splitFolderState(refused(5, 9)).state?.made, { from: 5, to: 9 });
+});
+
 test('w10896: an earlier worker whose request left the ledger does not stop the request: it is named, and the work counts as untrusted', () => {
   const old = session('s2', { title: 'Inserter model', requestedBy: LOTH, lastActivityAt: iso(NOW - 30 * HOUR) });
   const k = saves([item('w5')], [session('s1'), old]);
@@ -505,6 +533,27 @@ test('w10896: with real git: leftovers open nothing: logs, build output, a squas
   for (const n of fs.readdirSync(emptied)) if (n !== '.git') fs.rmSync(path.join(emptied, n), { recursive: true });
   await c.store().remove('agent1', { over: true });
   assert.ok(!fs.existsSync(c.dir));
+});
+
+test('w10896: with real git: a refusal says when the commits were made only where nothing else is unsaved and all were made in the clone', async (t) => {
+  const c = real(t);
+  const from = Math.floor(Date.now() / 1000) * 1000;
+  c.sh(c.repo, 'checkout', '-q', '-b', 'w5-x');
+  c.write('r/b.txt', 'b');
+  c.sh(c.repo, 'add', '.');
+  c.sh(c.repo, 'commit', '-q', '-m', 'adds b');
+  const made = (await c.refused()).state!.made!;
+  assert.ok(made.from >= from && made.to >= made.from && made.to <= Date.now(), JSON.stringify(made));
+  c.write('notes.md');
+  assert.equal((await c.refused()).state!.made, undefined, 'a file beside them');
+  fs.rmSync(path.join(c.dir, 'notes.md'));
+  c.write('r/a.txt', 'mine\n');
+  c.sh(c.repo, 'stash');
+  assert.equal((await c.refused()).state!.made, undefined, 'a stash beside them');
+  c.sh(c.repo, 'stash', 'drop');
+  assert.ok((await c.refused()).state!.made);
+  execFileSync('git', ['-C', c.repo, '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', 'commit', '-q', '--amend', '--no-edit', '--date=2026-01-02T00:00:00Z']);
+  assert.equal((await c.refused()).state!.made, undefined, 'written before the clone was, whenever it was last amended');
 });
 
 test('w10896: with real git: a branch only partly in the trunk, or one the trunk took back, still counts', async (t) => {

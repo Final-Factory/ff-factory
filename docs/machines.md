@@ -2433,10 +2433,14 @@ takes such work".
   - *A worker whose request is gone.* Closed requests leave the ledger after a week, so an older worker's is often not known. The
     request is filed all the same, for the person that worker's own record names (`requestedBy`, `ranFor`, `ranGithubFor`; where they differ a person decides): it lists that
     worker, says to find out first whose each piece is, and counts as untrusted, since whether the lost request was can no longer be told.
+  - *Who was there.* Where all that is unsaved is commits made in the folder, the refusal says when (`made <from>-<to>`, ms,
+    from the first author date to the last commit date), and only workers that could have been in the folder then count, so one that left before does not make it "several people".
+    A file, a stash or a commit older than its clone does not say who made it: then every worker of the folder counts.
+    The request says how many workers it left out and counts as untrusted, since one may have committed what an earlier one left.
   - *Held computers.* On one that is held, paused, drained or offline the sweep neither deletes nor retires a light folder.
   - *A person decides* where no worker is known, the workers in it worked for several people or one not known, the folder is one a folder request's own worker
     left, or its request closed without clearing it. The folder stays and the dispatcher hears it
-    once, also over restarts (`foldersAsked`).
+    once, also over restarts (`foldersAsked`), with the first three unsaved files or commits.
   - *The worker* only reads the old folder (nothing new is allowed to it: a worker could always read there, and the write fences
     stay) and brings commits over with `git fetch <that folder>` into a clone of its own. It saves first, then decides from
     evidence to finish or to drop, and never puts a token or player data anywhere.

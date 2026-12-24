@@ -119,8 +119,11 @@ export class FolderSaves {
     const mode = folderSavesMode(this.d.mode());
     const say = (more: string, soon?: true): Kept => ({ why: `${why}; ${more}`, ...(soon ? { soon } : {}) });
     if (mode === 'off') return { why };
-    const here = [...this.d.sessions()].filter((s) => usedIt(s, machine, sb)).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
-    const decides = (more: string, on: WorkItem | undefined): Kept => ({ ...say(`${more}: a person decides`), person: this.ask(`${machine}/${sb.id}@${sb.createdAt}`, on) });
+    const used = [...this.d.sessions()].filter((s) => usedIt(s, machine, sb));
+    const then = state?.made ? used.filter((s) => couldHaveMade(s, sb, state.made!)) : [];
+    const others = then.length ? used.length - then.length : 0;
+    const here = (then.length ? then : used).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+    const decides = (more: string, on: WorkItem | undefined): Kept => ({ ...say(`${unsavedText(state)}${more}: a person decides`), person: this.ask(`${machine}/${sb.id}@${sb.createdAt}`, on) });
     const all = [...this.d.work()];
     const from = here.flatMap((s) => {
       const on = requestsOf(s.id, all);
@@ -154,7 +157,7 @@ export class FolderSaves {
     if (w && now && now.machineId === machine) {
       w.foldersTold = [...(w.foldersTold ?? []), { machine, folder: sb.id, mark: state.mark, session: s.id }].slice(-10);
       this.d.save(w);
-      this.d.tell(w, now.id, toldText(w, machine, sb, state));
+      this.d.tell(w, now.id, toldText(w, others, machine, sb, state));
       return say(`the worker on ${w.id}, which it came from, was told`);
     }
     const before = mine.filter((x) => x.createdAt >= sb.createdAt);
@@ -166,14 +169,14 @@ export class FolderSaves {
     if (running >= MAX_OPEN) return say(`${running} such requests are open, the most at once`, true);
     const filed = this.d.file({
       title: `Save or drop the work left in ${machine}/${sb.id} (from ${w ? `${w.id}: ${w.title}` : `worker ${s.id}`})`,
-      brief: briefOf(w, s, lost, machine, sb, state),
+      brief: briefOf(w, s, lost, others, machine, sb, state),
       machine,
       folder: sb.id,
       mark: state.mark,
       session: s.id,
       from: w,
       requestedBy: w?.requestedBy ?? requesterOf(s),
-      untrusted: lost.length > 0 || from.some((x) => x.on.some((r) => r.source?.untrusted)),
+      untrusted: lost.length + others > 0 || from.some((x) => x.on.some((r) => r.source?.untrusted)),
     });
     return say(`${filed.id} was filed to see to it`);
   }
@@ -204,6 +207,23 @@ function usedIt(s: SessionInfo, machine: string, sb: Pick<MachineSandbox, 'id' |
   const since = Date.parse(sb.createdAt);
   if (lightLeftOf(s)?.some((f) => f.sandbox === sb.id && f.path === sb.path && Date.parse(f.at) >= since)) return true;
   return s.machineSandbox === sb.id && Date.parse(s.lastActivityAt) >= since;
+}
+
+/** Computers' clocks differ, and a worker's record is written a little after its last step. */
+const CLOCK_SLACK_MS = 10 * 60_000;
+
+/** Whether `s`, which used folder `sb`, was there at any time in `made`. Its own start stands for when it came, so in doubt it was. */
+function couldHaveMade(s: SessionInfo, sb: Pick<MachineSandbox, 'id' | 'path'>, made: { from: number; to: number }): boolean {
+  const left = (lightLeftOf(s) ?? []).filter((f) => f.sandbox === sb.id && f.path === sb.path).map((f) => Date.parse(f.at));
+  const until = Math.max(...left, ...(s.machineSandbox === sb.id ? [Date.parse(s.lastActivityAt)] : []));
+  return Date.parse(s.createdAt) - CLOCK_SLACK_MS <= made.to && until + CLOCK_SLACK_MS >= made.from;
+}
+
+/** The first of what is unsaved, for a person who has to decide about it. */
+function unsavedText(state: FolderState | undefined): string {
+  const items = (state?.items ?? []).filter((i) => /^(commit|file|folder) /.test(i));
+  const made = state?.made ? `, made ${new Date(state.made.from).toISOString()} to ${new Date(state.made.to).toISOString()}` : '';
+  return items.length ? `unsaved: ${items.slice(0, 3).map((i) => i.slice(0, 160)).join(', ')}${items.length > 3 ? ', ...' : ''}${made}; ` : '';
 }
 
 /** Everyone `s`'s own record names, which outlives its requests in the ledger: more than one, and whose its work is, is not certain. */
@@ -255,13 +275,14 @@ const LAST = (machine: string, sb: Pick<MachineSandbox, 'id'>, state: FolderStat
   'FF Factory then deletes the folder, if nothing in it changed since. Never delete it yourself, and leave the line out altogether, quoted too, if anything in it is still in doubt.',
 ];
 
-function briefOf(w: WorkItem | undefined, s: SessionInfo, lost: SessionInfo[], machine: string, sb: Pick<MachineSandbox, 'id' | 'path'>, state: FolderState): string {
+function briefOf(w: WorkItem | undefined, s: SessionInfo, lost: SessionInfo[], others: number, machine: string, sb: Pick<MachineSandbox, 'id' | 'path'>, state: FolderState): string {
   const whose = w
     ? `${lost.length ? 'One worker that used it was' : 'It was'} worker ${s.id}${lost.length ? '' : "'s"}, on ${w.id} ("${w.title.slice(0, 160)}", now ${w.status}). read_work ${w.id} shows that request.`
     : 'The requests of the workers that used it are no longer in the ledger.';
   return [
     `FF Factory filed this (w10896). The light agent folder ${machine}/${sb.id} (\`${sb.path}\`) is due to be deleted, but it holds work that is saved nowhere else. ${whose}`,
     ...(lost.length ? ['', ...lostText(lost)] : []),
+    ...othersText(others),
     '',
     ...found(state),
     '',
@@ -292,9 +313,19 @@ function lostText(lost: SessionInfo[]): string[] {
   ];
 }
 
-function toldText(w: WorkItem, machine: string, sb: Pick<MachineSandbox, 'id' | 'path'>, state: FolderState): string {
+/** A commit may hold files an earlier worker left, which its dates do not show. */
+function othersText(others: number): string[] {
+  if (!others) return [];
+  return [
+    '',
+    `${others} other worker${others > 1 ? 's' : ''} used the folder at another time than these commits were made. Should a commit still hold work of another request (author, message, content), do not go on with it: leave it, leave out the line that clears the folder, and say whose it is.`,
+  ];
+}
+
+function toldText(w: WorkItem, others: number, machine: string, sb: Pick<MachineSandbox, 'id' | 'path'>, state: FolderState): string {
   return [
     `[unsaved folder] The light agent folder ${machine}/${sb.id} (\`${sb.path}\`), used for ${w.id} before, is due to be deleted, but it holds work that is saved nowhere else. ${w.id} is still open, so it is yours to see to: save what is needed on your branch, then go on as before.`,
+    ...othersText(others),
     ...found(state),
     ...HOW(sb),
     ...LAST(machine, sb, state),
