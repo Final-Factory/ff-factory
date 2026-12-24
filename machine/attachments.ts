@@ -120,13 +120,14 @@ export async function publishAttachmentFromMachine(
   token: string,
   cwd: string,
   roots: string[],
-  args: { file?: unknown },
+  /** `player` (w10944): the cache entry packPlayer packed into `file`; the daemon sets it, never from an agent's own arguments. */
+  args: { file?: unknown; player?: string },
   plan: (a: Record<string, unknown>) => Promise<string>,
   o: PublishOptions = {},
 ): Promise<string> {
   const f = await publishableFile(cwd, args.file, roots);
   const sha256 = await sha256File(f.path);
-  const u = JSON.parse(await plan({ name: path.basename(f.path), size: f.size, sha256 })) as { uploadId: string; size: number; chunkBytes?: number };
+  const u = JSON.parse(await plan({ name: path.basename(f.path), size: f.size, sha256, ...(args.player ? { player: args.player } : {}) })) as { uploadId: string; size: number; chunkBytes?: number };
   if (u.size !== f.size) throw new Error('the portal answered an upload of another size');
   const url = `${portalUrl.replace(/\/+$/, '')}/machine/attachments/uploads/${encodeURIComponent(u.uploadId)}`;
   const body = await sendChunks(url, token, f.path, f.size, u.chunkBytes, o, (b) => !!b.attachment);

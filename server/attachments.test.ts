@@ -352,7 +352,7 @@ test('w4613: a packed game player from a machine has its own cap (3 GiB) and is 
   assert.throws(() => uploadForMachine(store, 'lothdesktop', { name: 'notes.tar.gz', size: big, sha256: h }, {}), (e: AttachmentError) => e.status === 413 && /attachments\.maxMB/.test(e.message));
   assert.throws(() => store.begin({ name, size: big }), (e: AttachmentError) => e.status === 413, 'a person cannot use the player cap');
   assert.throws(() => uploadForMachine(store, 'lothdesktop', { name, size: 4 * 1024 * 1024 * 1024, sha256: h }, {}), (e: AttachmentError) => e.status === 413 && /PLAYER_MAX_BYTES/.test(e.message));
-  assert.equal(attachmentKind(name).mediaType, 'application/gzip');
+  assert.equal(attachmentKind(name).kind, 'archive', 'its name alone does not make it a player (w10944)');
   const player = await upload(store, name, randomBytes(100));
   const log = await upload(store, 'b.log', randomBytes(100));
   clock.now += 3 * DAY;

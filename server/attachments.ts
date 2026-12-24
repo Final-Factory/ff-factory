@@ -5,7 +5,7 @@ import { redactFileText } from './scrubSecrets.ts';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { ATTACHMENT_ID, CHUNK_BYTES, INBOX_DIR, MAX_ATTACHMENTS, MAX_CHUNK_BYTES, attachmentKind, attachmentName, fmtBytes, inboxName, PLAYER_MAX_BYTES, PLAYER_RETENTION_DAYS, playerAttachmentOf } from '../shared/attachments.ts';
+import { ATTACHMENT_ID, CHUNK_BYTES, INBOX_DIR, MAX_ATTACHMENTS, MAX_CHUNK_BYTES, attachmentKind, attachmentName, fmtBytes, inboxName, PLAYER_KIND, PLAYER_MAX_BYTES, PLAYER_RETENTION_DAYS, playerAttachmentOf } from '../shared/attachments.ts';
 import type { AttachmentRef, AttachmentSettings, DeliveredAttachment } from '../shared/types.ts';
 import { isObject, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
 
@@ -58,6 +58,8 @@ interface PartialMeta {
   machineId?: string;
   /** The SHA-256 the sender announced: the finished file must match it, or it is dropped. */
   sha256?: string;
+  /** w10944: the finished record is marked publishedPlayer (UploadOrigin.publishedPlayer). */
+  publishedPlayer?: true;
   createdAt: string;
 }
 
@@ -71,6 +73,11 @@ export interface UploadOrigin {
   machineId?: string;
   /** The SHA-256 the sender computed; checked when the last byte arrives. */
   sha256?: unknown;
+  /**
+   * w10944: the cache entry (`<sha>-<os>`) a machine's daemon says it packed. Set by uploadForMachine alone: no route a
+   * person, FFBox or an orchestrator uploads by passes it, and begin takes it only with machineId and the entry's own name.
+   */
+  publishedPlayer?: unknown;
 }
 
 /** A refusal with the HTTP status it maps to; `received` tells a client where to resume. */
@@ -143,6 +150,9 @@ export class AttachmentStore {
     const player = !!input.machineId && !!playerAttachmentOf(name);
     const max = player ? PLAYER_MAX_BYTES : this.settings.maxBytes;
     if (size > max) throw new AttachmentError(413, `the file is ${fmtBytes(size)}; the limit is ${fmtBytes(max)} (${player ? 'a packed game player, PLAYER_MAX_BYTES' : 'config attachments.maxMB'})`);
+    if (input.publishedPlayer !== undefined && (!input.machineId || playerAttachmentOf(name)?.key !== input.publishedPlayer)) {
+      throw new AttachmentError(400, `player: ${name} is not the packed player a machine's daemon says it is`);
+    }
     const uploadId = randomBytes(16).toString('hex');
     const meta: PartialMeta = {
       uploadId,
@@ -153,6 +163,7 @@ export class AttachmentStore {
       ...(input.session ? { session: input.session } : {}),
       ...(input.machineId ? { machineId: input.machineId } : {}),
       ...(sha256 ? { sha256 } : {}),
+      ...(input.publishedPlayer !== undefined ? { publishedPlayer: true as const } : {}),
       createdAt: new Date(this.now()).toISOString(),
     };
     fs.writeFileSync(this.partialPath(uploadId), '');
@@ -267,8 +278,8 @@ export class AttachmentStore {
     else fs.renameSync(file, blob);
     fs.rmSync(this.metaPath(meta.uploadId), { force: true });
     const now = new Date(this.now()).toISOString();
-    const { kind, mediaType } = attachmentKind(meta.name);
-    const rec: AttachmentRecord = { id: this.newId(), name: meta.name, size, sha256: kept, kind, mediaType, ...(meta.uploadedBy ? { uploadedBy: meta.uploadedBy } : {}), ...(meta.source ? { source: meta.source } : {}), ...(meta.session ? { session: meta.session } : {}), createdAt: now, lastUsedAt: now };
+    const { kind, mediaType } = meta.publishedPlayer ? PLAYER_KIND : attachmentKind(meta.name);
+    const rec: AttachmentRecord = { id: this.newId(), name: meta.name, size, sha256: kept, kind, mediaType, ...(meta.uploadedBy ? { uploadedBy: meta.uploadedBy } : {}), ...(meta.source ? { source: meta.source } : {}), ...(meta.session ? { session: meta.session } : {}), ...(meta.publishedPlayer ? { publishedPlayer: true as const } : {}), createdAt: now, lastUsedAt: now };
     this.records.set(rec.id, rec);
     this.save();
     return rec;
@@ -494,11 +505,19 @@ export function machineAttachment(store: AttachmentStore, machineId: string | un
 /**
  * fetch_attachment from an agent on a machine: the record, as JSON, and leave for that machine's daemon to fetch the
  * file, which it then does into the agent's Inbox itself (machine/daemon.ts).
+ *
+ * w10944: a file named like a packed player that the portal did not mark as one goes out as `file-<name>`. A daemon from
+ * before the mark goes by the name alone; under this one it puts the file in the Inbox too, as today's daemon does.
  */
 export function attachmentForMachine(store: AttachmentStore, machineId: string, id: unknown): string {
   const [a] = store.resolve([String(id ?? '')]);
   store.grant(machineId, [a.id]);
-  return JSON.stringify(publicRef(a));
+  const ref = publicRef(a);
+  if (playerAttachmentOf(ref.name) && !ref.publishedPlayer) {
+    const name = `file-${ref.name}`;
+    return JSON.stringify({ ...ref, name, ...attachmentKind(name) });
+  }
+  return JSON.stringify(ref);
 }
 
 /**
@@ -512,11 +531,12 @@ export function publishedFilesBlock(records: readonly Pick<AttachmentRecord, 'id
 
 /**
  * publish_attachment from an agent on a machine (docs/attachments.md, "Agents' files"): open an upload of the file its
- * daemon announced (name, size, SHA-256), bound to that machine, and answer what the daemon sends it by, as JSON.
+ * daemon announced (name, size, SHA-256, and w10944 `player`: the cache entry it packed, which the daemon sends only for
+ * a player it packed itself, never for a file its agent named), bound to that machine, and answer what the daemon sends it by, as JSON.
  */
 export function uploadForMachine(store: AttachmentStore, machineId: string, a: Record<string, unknown>, origin: Pick<UploadOrigin, 'uploadedBy' | 'source' | 'session'>): string {
   if (typeof a.sha256 !== 'string') throw new AttachmentError(400, "sha256: the daemon sends the file's SHA-256");
-  const u = store.begin({ name: a.name, size: a.size, sha256: a.sha256, machineId, ...origin });
+  const u = store.begin({ name: a.name, size: a.size, sha256: a.sha256, machineId, ...origin, ...(a.player !== undefined ? { publishedPlayer: a.player } : {}) });
   return JSON.stringify({ uploadId: u.uploadId, name: u.name, size: u.size, chunkBytes: u.chunkBytes });
 }
 
@@ -548,7 +568,7 @@ export async function machineUploadHttp(store: AttachmentStore, machineId: strin
 
 /** What agents and the page get of a record: no uploader or dates. */
 export function publicRef(r: AttachmentRef): AttachmentRef {
-  return { id: r.id, name: r.name, size: r.size, sha256: r.sha256, kind: r.kind, mediaType: r.mediaType };
+  return { id: r.id, name: r.name, size: r.size, sha256: r.sha256, kind: r.kind, mediaType: r.mediaType, ...(r.publishedPlayer === true ? { publishedPlayer: true as const } : {}) };
 }
 
 /**

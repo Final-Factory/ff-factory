@@ -308,6 +308,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w10894 (no bump): `agentLimit?: number` on `welcome` (portal to daemon, optional): the machine's one agent limit, every agent one
 // slot. An older daemon ignores it and doubles maxSessions for light agents, so it is only laxer than its portal, which holds
 // the limit; an older portal omits it and the daemon keeps that portal's total (shared/agentBudget.ts limitOfWelcome).
+// w10944 (no bump): `player?` in publish_attachment's rpc args (daemon to portal) and `publishedPlayer?` on fetch_attachment's answer.
+// An older daemon sends no `player`, so its players are not marked and go to an Inbox; it is sent a changed name for an unmarked
+// player file, so it does not install it. An older portal ignores the first and never sends the second: the file goes to the Inbox.
 // w10896 (no bump): `over?` and `saved?` on the `sandbox` delete op (portal to daemon), both optional. An older daemon ignores
 // both: it deletes or refuses by its check as before, and its refusal carries no mark, so the portal files nothing for it. An older
 // portal sends neither.
