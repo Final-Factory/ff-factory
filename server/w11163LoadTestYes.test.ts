@@ -92,7 +92,7 @@ test('w11163: an owner who says ok to something else, or refuses with an ok in i
   const answer = (asked: string, own: string) => find(card('w11135', asked, own), own);
   refused(answer("Should I skip w11135's load test on beast?", 'Yes, skip the load test'), /not a plain yes/);
   for (const own of ['Ok, skip the load test', 'Ok, let it go', 'Yes, once it can run', 'Ok, just check', 'Yes, let me think']) refused(answer(ASKED, own), /not a plain yes/);
-  refused(answer('May w2 (the save server load test) run its load test on beast?', 'Yes'), /name w11135, w2/);
+  refused(answer('May w2 (the save server load test) run its load test on beast?', 'Yes'), /names w11135, w2/);
   for (const asked of [
     'The load test on beast found three bugs. Can I file them?',
     'Beast is barred from load tests. May I ask the dispatcher for another computer?',
