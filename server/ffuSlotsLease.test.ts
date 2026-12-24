@@ -24,6 +24,8 @@ test('w3764: a worker takes a slot on its branch, keeps it, and the next worker 
   const cfg = fs.readFileSync(path.join(root, 'ffu-sandboxes', 'slot1', '.cargo', 'config.toml'), 'utf8');
   assert.match(cfg, /^\[build\]$/m);
   assert.match(cfg, /^incremental = false$/m, 'w5499: a slot builds with incremental off, as ffu CI does');
+  for (const c of ['ffu-server', 'ffu-client']) assert.ok(cfg.includes(`[profile.dev.package.${c}]\nopt-level = 0\n`), `w10332: ${c} builds unoptimised`);
+  assert.doesNotMatch(cfg, /ffu-sim|profile\.release|profile\.bench/, 'w10332: the sim and release builds keep their levels');
   assert.ok(cfg.includes(`target-dir = ${JSON.stringify(slotTarget(root, id).split(path.sep).join('/'))}`), cfg);
   // w7904: binaries run through the slot's own copy of FF Factory's test runner, on the node FF Factory runs.
   const runner = path.join(root, 'ffu-sandboxes', 'slot1', '.cargo', 'ffu-test-runner.ts');
