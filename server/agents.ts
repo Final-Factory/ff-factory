@@ -5718,14 +5718,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /**
    * w10894: machine `id`'s agent limit read back: the value set, and the one new starts and resumes go by, taken from what
-   * placement compares (placesNow), with the agents that count against it now.
+   * placement compares (places), with the agents that count against it now.
    */
   agentLimitLine(id: string): string {
     const m = this.store.machines.get(placeId(id));
     if (!m) return `agent limit: no machine ${id}`;
     const e = m.limitSettings?.agentLimit;
     const set = m.agentLimit ?? defaultAgentLimit(m);
-    const place = this.placesNow().find((p) => p.id === m.id);
+    const place = this.places().find((p) => p.id === m.id);
     const used = place?.maxAgents ?? agentCap(m);
     const running = place?.midTurn ?? this.machines.midTurnTotal(m.id);
     const from = e && e.count === m.agentLimit ? `set by ${e.by} at ${e.at.slice(0, 16).replace('T', ' ')}Z: ${e.why}` : 'not set with machine_settings';
@@ -11540,7 +11540,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         'list_machines',
         "List the machines (the user's Macs and Windows PCs) agents can run on: platform, online state, label, repo and its branch/uncommitted files, sandboxes, agent cap and standing agents; detail adds folders and the last clean-up. Workers run in their sandboxes only (list_sandboxes).",
         { detail: z.boolean().optional().describe('Also each machine\'s folders (and protected paths) and its last clean-up (default: left out).') },
-        wrap(async ({ detail }) => [mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n') || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...this.ops.groupLines()].join('\n')),
+        // w10983: the places and claims once for the whole list, not per line of it (blocks of 3.0-3.8 s on 2026-12-24).
+        wrap(async ({ detail }) => [this.placementRead(() => mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n')) || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...this.ops.groupLines()].join('\n')),
       ),
       tool(
         'ffbox_activity',
