@@ -2613,7 +2613,7 @@ export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: 
       const from = Date.now();
       stopped = await askAgain(it, busyNow);
       if (stopped) break;
-      nextAsk = Date.now() + Math.max(recheckMs, RECHECK_REST * (Date.now() - from));
+      nextAsk = Date.now() + (recheckMs && Math.max(recheckMs, RECHECK_REST * (Date.now() - from)));
     }
     const st = await fs.promises.lstat(m).catch(() => undefined);
     if (!st) continue;
