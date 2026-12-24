@@ -448,7 +448,7 @@ async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved): Promi
       const at = await git(repo, ['rev-parse', '--verify', '--quiet', `refs/remotes/${name}/${main}`]);
       const now = lines(refs.stdout).find((x) => x.endsWith(`\trefs/heads/${main}`))?.split(/\s/)[0];
       if (at.code === 0) trunks.push({ at: at.stdout.trim(), on: there.at(-1)!, ...(now ? { now } : {}) });
-      if (now && over) tips.push({ now, name });
+      if (now) tips.push({ now, name });
     }
   }
   const all = [...new Set([...local, ...(head.code === 0 ? [head.stdout.trim()] : [])])];
@@ -487,7 +487,9 @@ async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved): Promi
       doubt = asked.why;
     }
   }
-  const trunk = over && tips.length && mine.length <= SHAS_AT_ONCE ? await newestTrunks(repo, git, tips) : undefined;
+  // Without `over` only a copy of the default branch not yet shown to be part of it needs the newest one.
+  const needed = over ? tips : tips.filter((t) => unproven.some((u) => u.now === t.now));
+  const trunk = needed.length && mine.length <= SHAS_AT_ONCE ? await newestTrunks(repo, git, needed) : undefined;
   // From here git also sees the trunks' commits, which the clone itself never gets.
   const g = trunk?.git ?? git;
   try {
@@ -497,11 +499,11 @@ async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved): Promi
     }
     for (const t of unproven) if (t.now && trunk?.has.includes(t.now) && (await g(repo, ['merge-base', '--is-ancestor', t.at, t.now], { GIT_NO_LAZY_FETCH: '1' })).code === 0) prove(t);
     if (trunk?.has.length && (await accounted(known, g))) return undefined;
-    if (trunk && tips.some((t) => plainRefName(t.name) && !trunk.has.includes(t.now))) doubt ??= 'the newest commit of its default branch could not be read';
+    if (trunk && needed.some((t) => plainRefName(t.name) && !trunk.has.includes(t.now))) doubt ??= 'the newest commit of its default branch could not be read';
     if (over && mine.length <= SHAS_AT_ONCE) {
-      const needed: string[] = [];
-      for (const sha of mine) if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], () => (doubt ??= 'its changes could not be compared with its default branch')))) needed.push(sha);
-      mine = needed;
+      const left: string[] = [];
+      for (const sha of mine) if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], () => (doubt ??= 'its changes could not be compared with its default branch')))) left.push(sha);
+      mine = left;
     }
     if (!mine.length) return undefined;
     if (mine.length > SHAS_AT_ONCE) return `${mine.length} branches, tags and other refs its remotes do not list`;

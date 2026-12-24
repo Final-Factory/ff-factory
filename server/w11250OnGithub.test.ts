@@ -286,3 +286,18 @@ test('w11250: more saved commits than one check asks about are done at the next,
   await assert.rejects(c.remove(c.withGithub(c.github)), (e: Error) => e.message.includes(GITHUB_LATER) && e.message.endsWith(UNCHECKED));
   assert.match(await c.remove(c.withGithub(c.github)), /^Deleted/);
 });
+
+test('w11250: a clean clone behind its default branch goes in every mode, though GitHub cannot be asked', async (t) => {
+  for (const o of [{ retire: true }, { over: true as const }]) {
+    const c = shallow(t);
+    sh(c.repo, 'checkout', '-q', 'main');
+    sh(c.repo, 'branch', '-q', '-D', 'w770-work');
+    c.commit(c.full, 'four');
+    sh(c.full, 'push', '-q', 'origin', 'main');
+    const before = c.files();
+    const down = c.withGithub(async () => ({ why: 'down' }));
+    assert.deepEqual(await onlyHere(c.dir, down, o.over ? over() : undefined), []);
+    assert.deepEqual(c.files(), before);
+    assert.match(await c.remove(down, o), /^Deleted/);
+  }
+});
