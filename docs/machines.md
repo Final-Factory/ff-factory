@@ -2311,9 +2311,11 @@ takes such work".
   `agentSeats` is unset, so `hasAgentRoom` is the agent cap less mid-turn agents. The Capacity block's line ends
   `; light folders: F free of N, a new one made per agent-only start` (`server/placement.ts` `capacityLines`);
   `list_sandboxes` lists them under each computer after its game sandboxes ("Light agent folders (w5924; ...)"), and
-  system_status's `sandboxes:` line counts them apart (`shared/sandboxKind.ts` `lightUseText`). The page shows them as
-  their own "Light agent folders" group under each computer, after the game sandboxes (`shared/fleet.ts`
-  `FleetComputer.lights`, `web/src/components/Fleet.tsx`), and the capacity line adds "N light".
+  system_status's `sandboxes:` line counts them apart (`shared/sandboxKind.ts` `lightUseText`). The page lists
+  their agents under each computer after the game sandboxes (`shared/fleet.ts` `FleetComputer.lights`), and counts them in
+  its one agents line, "Agents: 3 used, 2 available of 5", from the row placement decides on (`server/computerCapacity.ts`,
+  w10894); the line under it says its FFU build slots, "FFU build slots: 1 of 4 held, 3 free", and why free ones take no
+  new worker.
 - **What a game sandbox gave that it keeps.** The worker fence and write scope (the guard's own path is the folder), the
   transcript lock, the agent caps (the send queue and the daemon's own count), the urgent keep-between-turns rule (w5260;
   `keepFor` reads the request, not the folder), holds (`placement.hold`, its except list, a pause, a drain or a coming

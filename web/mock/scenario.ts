@@ -303,6 +303,8 @@ export function buildWorld(scenario: Scenario, now = Date.now()): World {
   // Two Macs reporting their load (protocol 4); an Apple GPU shares the RAM.
   const macStats = (): Record<string, MachineStats> => ({
     m5: {
+      capacity: { agents: { used: 3, limit: 5 } },
+      ffuSlots: { at: iso(0), max: 4, slots: [{ id: 'slot1', free: false, stale: false, holder: 's-live', holderIs: 'live' }, { id: 'slot2', free: false, stale: false, holder: 's-live', holderIs: 'live' }, { id: 'slot3', free: false, stale: false, holder: 's-live', holderIs: 'live' }, { id: 'slot4', free: false, stale: false, holder: 's-live', holderIs: 'live' }] },
       hostname: 'Bens-MacBook-Pro',
       platform: 'darwin 25.1.0',
       cpuModel: 'Apple M5 Max',
@@ -318,6 +320,8 @@ export function buildWorld(scenario: Scenario, now = Date.now()): World {
       at: iso(0),
     },
     m3: {
+      capacity: { agents: { used: 4, limit: 3 }, ffuWhy: 'low disk' },
+      ffuSlots: { at: iso(0), max: 2, slots: [{ id: 'slot1', free: false, stale: false, holder: 's-live', holderIs: 'live' }, { id: 'slot2', free: true, stale: false }] },
       hostname: 'Bens-MacBook-Air',
       platform: 'darwin 25.1.0',
       cpuModel: 'Apple M3 Pro',

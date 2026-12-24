@@ -53,7 +53,7 @@ import { desktopLabel, sanitizeDesktop } from '../shared/desktop.ts';
 import { isFetchingDetail } from '../shared/attachments.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
 import type { AttachmentStore } from './attachments.ts';
-import type { BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, FfuSlotsReport, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
+import type { ComputerCapacity, BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, FfuSlotsReport, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
 import { ffuSlotFreeOf, ffuSlotsFullOf, keptFfuReport } from '../shared/capacity.ts';
 import { pageStats } from './ffuSlotsView.ts';
@@ -1606,7 +1606,7 @@ export class MachineManager {
     const was = free();
     const next = { ...stats, ffuSlots: this.limitedFfu(id, raw) };
     this.stats.set(id, next);
-    emit({ type: 'machine_stats', id, stats: pageStats(next) });
+    this.emitStats(id);
     if (!was && free()) this.onFfuSlotFreed?.(id);
   }
 
@@ -2626,6 +2626,7 @@ export class MachineManager {
     this.store.putMachine(m);
     this.syncMachineConfig(m);
     this.links.get(m.id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
+    this.emitStats(m.id);
     return m;
   }
 
@@ -3368,6 +3369,27 @@ export class MachineManager {
   onPlayEnded?: (machineId: string) => void;
   /** w10073: an ffu build slot (or disk admission) freed on a previously full computer: Queued FFU work may start. */
   onFfuSlotFreed?: (machineId: string) => void;
+  /** w10894: a computer's agents and FFU slots as placement counts them, for the page (Agents.pageCapacity). */
+  capacityFor?: (machineId: string) => ComputerCapacity | undefined;
+  private readonly pageCaps = new Map<string, ComputerCapacity>();
+
+  /** Sends machine `id`'s stats to the page with its capacity now. */
+  private emitStats(id: string) {
+    const stats = this.stats.get(id);
+    if (!stats) return;
+    const capacity = this.capacityFor?.(id);
+    if (capacity) this.pageCaps.set(id, capacity);
+    else this.pageCaps.delete(id);
+    emit({ type: 'machine_stats', id, stats: pageStats({ ...stats, ...(capacity ? { capacity } : {}) }) });
+  }
+
+  /** Every machine's stats as a page that loads gets them: with the capacity last sent. */
+  allPageStats(): Record<string, MachineStats> {
+    return Object.fromEntries(Object.entries(this.allStats()).map(([id, s]) => {
+      const capacity = this.pageCaps.get(id);
+      return [id, pageStats(capacity ? { ...s, capacity } : s)];
+    }));
+  }
   private readonly liveWss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024, perMessageDeflate: false });
 
   /** The token check of an upgrade from a daemon (lockout, dry run); the socket is answered when it fails. */
@@ -3685,6 +3707,7 @@ export class MachineManager {
       c.reject(new Error(`${id} went offline before it answered the Claude smoke check`));
     }
     this.ffuReports.delete(id);
+    this.pageCaps.delete(id);
     if (this.stats.delete(id)) emit({ type: 'machine_stats', id, stats: null });
     if (this.occupancyFromBeats) this.occupancy.clear(id);
     const m = this.store.machines.get(id);
@@ -4314,7 +4337,7 @@ export class MachineManager {
         if (msg.bench) noteBench(this.playerSeen.get(id) ?? this.playerSeen.set(id, new Map()).get(id)!, msg.bench, Date.now());
         this.noteCpu(id, msg.stats.loadPct);
         if (this.occupancyFromBeats) this.occupancy.note(id, msg.projects, Date.now());
-        emit({ type: 'machine_stats', id, stats: pageStats(stats) });
+        this.emitStats(id);
         if (Array.isArray(msg.benchWarnings) && msg.benchWarnings.length) this.onBenchWarnings?.(id, msg.benchWarnings);
         this.noteCensus(id, msg.agents);
         // w8417: its live agents a night runs under; a daemon that predates it sends none (nothing held, as before).

@@ -19,10 +19,6 @@ export function pageStats(s: MachineStats): MachineStats {
   return { ...s, ffuSlots: { ...s.ffuSlots, slots: s.ffuSlots.slots.map(({ why: _why, ...rest }) => rest) } };
 }
 
-export function pageAllStats(all: Record<string, MachineStats>): Record<string, MachineStats> {
-  return Object.fromEntries(Object.entries(all).map(([id, s]) => [id, pageStats(s)]));
-}
-
 const GB = 1024 ** 3;
 
 /** "12 min", "3 h", "2 d": how long ago `iso` was from `now`. */

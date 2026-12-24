@@ -6797,12 +6797,6 @@ body {
   white-space: nowrap;
 }
 
-.fl-agents-sum {
-  flex: none;
-  font-size: var(--fs-xs);
-  color: var(--text-2);
-}
-
 .fl-meter .mbar {
   height: 11px;
 }
