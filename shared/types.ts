@@ -2971,6 +2971,15 @@ export interface WorkItem {
    */
   mainCloneAccess?: { machine: string; by: string; at: string };
   /**
+   * w11163: an owner's own yes that lets this request (`request`, its id) past `machine`'s noLoadTests setting when it is
+   * placed, until it closes (docs/machines.md "An owner's yes for one load test"). `words`: what the owner wrote, at
+   * `saidAt`, checked against their own messages; `at`: when it was recorded. Set only by an owner's orchestrator
+   * (update_work load_test_yes). Placement only: a worker's command guard never reads it.
+   */
+  loadTestYes?: { request: string; machine: string; by: string; userId: string; at: string; saidAt: string; words: string };
+  /** When its last load-test yes ended (the request closed, or it was taken back): words from before it count no more. */
+  loadTestYesEndedAt?: string;
+  /**
    * w3328: its work is freeing disk space on `machine` (a clean-up request): its workers there start past the machine's low-disk
    * gate, down to DISK_CLEANUP_FLOOR_GB free (machine/daemon.ts startRefusal, docs/self-recovery.md "A clean-up request starts
    * on a low disk"). Set by its person's orchestrator (request_work or update_work disk_cleanup), never read from its title.

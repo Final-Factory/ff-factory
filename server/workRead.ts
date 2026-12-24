@@ -9,6 +9,7 @@ import { WORK_OPEN, type WorkItem } from '../shared/types.ts';
 import { cleanBlock, cleanLine, sourceTag, UNTRUSTED_HEADER } from './intakeRules.ts';
 import { digestText } from '../shared/intakeDigest.ts';
 import { ledgerOrder, liveLine, names } from './work.ts';
+import { loadTestYesText } from '../shared/capacity.ts';
 import { gatesName, gatesOf, onRequest } from '../shared/blockers.ts';
 import { HANDOFF_REPORT_CHARS } from './handoffReport.ts';
 import { FINDINGS_CHARS, findingsLines } from './findings.ts';
@@ -229,6 +230,7 @@ function facts(w: WorkItem, work: Lookup = () => undefined): string[] {
     w.report ? (w.report.asked === false ? `Marked ${w.report.kind} by ${w.report.by} with no person asking: no report for people; findings go in the final message.` : `Its result is a ${w.report.kind} report (marked by ${w.report.by}): file it with file_report.`) : '',
     w.reports?.length ? `Reports: ${w.reports.map((r) => `${r.id} "${r.title}"`).join(', ')} (read_report).` : '',
     w.mainCloneAccess ? `Grants its workers on ${cleanLine(w.mainCloneAccess.machine, 60)} work in that machine's main clone (set by ${w.mainCloneAccess.by} ${w.mainCloneAccess.at.slice(0, 16).replace('T', ' ')}).` : '',
+    w.loadTestYes ? cleanLine(`Its load test may be placed on ${w.loadTestYes.machine} until it closes: ${loadTestYesText(w.loadTestYes)}. Placement only: the worker's command guard still refuses load-test launches.`, 600) : '',
     w.status === 'blocked' && w.blocked ? `Blocked on ${cleanLine(gatesName(gatesOf(w)), 200)}: ${cleanLine(gatesOf(w).map((g) => g.what).join('; '), 300)} (set by ${w.blocked.by} ${w.blocked.at.slice(0, 16).replace('T', ' ')}; it starts by itself when ${w.alsoBlocked?.length ? 'all of them clear' : 'that clears'}).` : '',
   ].filter(Boolean);
 }
