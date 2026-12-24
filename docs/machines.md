@@ -328,12 +328,12 @@ running with nobody waiting: on 2026-12-24 six held 23.5 GB on BEAST. `FF_ABANDO
 what a daemon does with the ones its own git left: `log` (the default) writes `abandoned git: ... would be ended` to its log, `end` ends them,
 `off` does neither. They are looked for every 5 minutes, and must be seen so for 10 (`machine/abandonedGit.ts`, whose
 header lists what proves one abandoned; whatever cannot be read is kept). A line every 6 hours says how many were found, none included. A worker's
-own git is the leftover reaper's, and a person's is never looked at. A light folder's delete check fetches from a remote only when the folder has
-commits nothing fetched before accounts for: first the remote's commits alone (no files), into a temp folder; the files only when that does not
-answer, into a folder of its own in the clone's objects (`ff-fetch-*`), so a fetch cut off leaves nothing among the clone's packs. After one that
-ran out of time it does not try again for 6 hours (`machine/lightFolders.ts`). A daemon that cannot see every process (low integrity) looks for
+own git is the leftover reaper's, and a person's carries no mark, so it is kept. A light folder's delete check fetches from a remote only when the folder has
+commits nothing fetched before accounts for: first the remote's commits alone (no files), then the files only when that does not
+answer, each into a folder of its own in the clone's objects (`tmp_ff-fetch-*`), so a fetch cut off leaves nothing among the clone's packs. After one that
+ran out of time it does not try again for 6 hours, or until the daemon restarts (`machine/lightFolders.ts`). A daemon that cannot see every process (low integrity) looks for
 nothing and says so. Every 6 hours, by the same setting, the clones in light folders are looked through for what cut-off fetches left: `tmp_pack_*`,
-a `.keep` naming a fetch that no longer runs, `ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`); `log` says `would be deleted`.
+a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`); `log` says `would be deleted`.
 
 - **Auth.** A 256-bit token per machine; the portal keeps only its SHA-256 (state.json) and compares
   in constant time. `/machine` is on the public Funnel URL, so a bad token is logged and throttled.

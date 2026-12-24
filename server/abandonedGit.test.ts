@@ -9,6 +9,7 @@ import { test, type TestContext } from 'node:test';
 import { lightClones, FETCH_DIR, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
 import { AbandonedGitFinder, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
+import { cmdlinePartialViewAsync } from '../machine/procView.ts';
 import type { Proc } from '../machine/unity.ts';
 import { inspectProcs, type ProcFacts } from '../machine/unityReaper.ts';
 import { abandonedGitMode, DAEMON_GIT_ENV, markDaemonGit, type AbandonedGitMode } from './gitTree.ts';
@@ -50,6 +51,7 @@ const KEPT: [string, P[], number[]][] = [
   ['one started for a person', but(11, { env: { git: ROOT, person: 's' } }), []],
   ['one whose environment could not be read', but(11, { unread: true }), []],
   ['one whose own start could not be read', but(11, { at: undefined }), []],
+  ['one whose own start Windows did not give', but(11, { at: null as unknown as undefined }), []],
   ['one with no readable command line', but(11, { cmd: '' }), []],
   ['a push', but(11, { cmd: 'git push origin main' }), []],
   ['a git meant to outlive its starter', but(11, { cmd: 'git -C F:\\x fsmonitor--daemon run' }), []],
@@ -60,14 +62,16 @@ test('w11147: a parent\'s pid used again by a later process does not make it the
   assert.deepEqual(pick([...LEFT, { pid: 10, ppid: 4, cmd: 'notepad.exe', name: 'notepad.exe', at: T + 50_000 }]), [11, 12, 13]);
 });
 
-test('w11147: off Windows an orphan is init\'s child; one with a living starter, or the daemon\'s own as pid 1, stays', () => {
+test('w11147: off Windows an orphan is a child of init or its user\'s systemd; one with a living starter, or the daemon\'s own as pid 1, stays', () => {
   const ps: P[] = [
     { pid: 1, ppid: 0, cmd: 'init', at: 0 },
     { pid: 11, ppid: 1, cmd: 'git index-pack --stdin', at: T, env: { git: '/w' } },
     { pid: 12, ppid: 900, cmd: 'git index-pack --stdin', at: T, env: { git: '/w' } },
-    { pid: 900, ppid: 1, cmd: 'systemd --user', at: 1 },
+    { pid: 900, ppid: 1, cmd: 'bash --user', at: 1 },
+    { pid: 13, ppid: 901, cmd: 'git index-pack --stdin', at: T, env: { git: '/w' } },
+    { pid: 901, ppid: 1, cmd: '/usr/lib/systemd/systemd --user', at: 1 },
   ];
-  assert.deepEqual(pick(ps, 'linux', '/w'), [11]);
+  assert.deepEqual(pick(ps, 'linux', '/w'), [11, 13]);
   const facts = new Map(ps.map((p): [number, ProcFacts] => [p.pid, { pid: p.pid, startedAt: p.at }]));
   assert.deepEqual(pickAbandoned(ps, facts, new Map([[11, { git: '/w' }]]), new Set(), { root: '/w', platform: 'linux', self: 1 }), []);
 });
@@ -81,7 +85,7 @@ test('w11147: which git programs only read', () => {
 });
 
 function finder(mode: AbandonedGitMode) {
-  const s = { procs: LEFT as P[], now: T + 60_000, mode, ended: Array<number>(), lines: Array<string>(), fail: false, blind: undefined as string | undefined, reads: 0, clones: Array<string>(), onEnvs: undefined as (() => void) | undefined };
+  const s = { procs: LEFT as P[], now: T + 60_000, mode, ended: Array<number>(), lines: Array<string>(), fail: false, blind: undefined as string | undefined, blindRead: true, answer: 'ended', reads: 0, clones: Array<string>(), onEnvs: undefined as (() => void) | undefined };
   const f = new AbandonedGitFinder({
     platform: 'win32',
     root: ROOT,
@@ -94,9 +98,9 @@ function finder(mode: AbandonedGitMode) {
     },
     inspect: async (pids) => s.procs.filter((p) => pids.includes(p.pid)).map((p) => ({ pid: p.pid, startedAt: p.at })),
     envs: async () => (s.onEnvs?.(), new Map(s.procs.filter((p) => p.env).map((p) => [p.pid, p.env!]))),
-    partial: () => s.blind,
+    partial: async () => ({ why: s.blind, read: s.blindRead }),
     memory: async (pids) => new Map(pids.map((p) => [p, '3900 MB in RAM'])),
-    end: async (gits: AbandonedGit[]) => (s.ended.push(...gits.map((g) => g.pid)), new Map(gits.map((g) => [g.pid, 'ended']))),
+    end: async (gits: AbandonedGit[]) => (s.ended.push(...gits.map((g) => g.pid)), new Map(gits.map((g) => [g.pid, s.answer]))),
     clones: async () => s.clones,
     now: () => s.now,
     log: (l) => s.lines.push(l),
@@ -168,6 +172,39 @@ test('w11147: end ends them after the grace, but not one that is another process
   assert.match(s.lines.find((l) => / pid 13,/.test(l))!, /kept: not proved abandoned at the last look/);
 });
 
+test('w11147: end tries again what did not end, and logs it once', async () => {
+  const { s, f } = finder('end');
+  await f.tick();
+  s.now += GRACE_MS;
+  s.answer = 'not ended: access denied';
+  await f.tick();
+  await f.tick();
+  assert.equal(s.ended.length, 6);
+  assert.equal(s.lines.length, 3, s.lines.join('\n'));
+  s.answer = 'ended';
+  await f.tick();
+  await f.tick();
+  assert.equal(s.ended.length, 9);
+  assert.equal(s.lines.filter((l) => /: ended: /.test(l)).length, 3);
+});
+
+test('w11147: a computer too busy to say what the daemon sees is asked again, and nothing is looked for until then', async () => {
+  const { s, f } = finder('log');
+  Object.assign(s, { blind: 'at an unread integrity', blindRead: false });
+  await f.tick();
+  await f.tick();
+  assert.equal(s.reads, 0);
+  assert.equal(s.lines.length, 1);
+  Object.assign(s, { blind: undefined, blindRead: true });
+  await f.tick();
+  assert.ok(s.reads > 0);
+  const whoami = (code: number, stdout: string) => cmdlinePartialViewAsync('win32', async () => ({ code, stdout, stderr: '' }));
+  assert.equal((await whoami(-1, '')).read, false);
+  assert.match((await whoami(-1, '')).why!, /unread/);
+  assert.deepEqual(await whoami(0, 'Mandatory Label\\Medium Mandatory Level Label S-1-16-8192'), { why: undefined, read: true });
+  assert.match((await whoami(0, 'Mandatory Label\\Low Mandatory Level Label S-1-16-4096')).why!, /low/);
+});
+
 test('w11147: a listing that fails ends nothing, and says so', async () => {
   const { s, f } = finder('end');
   await f.tick();
@@ -210,7 +247,7 @@ function cutOff(t: TestContext) {
   const own = path.join(clone, '.git', 'objects', `${FETCH_DIR}abc123`);
   fs.mkdirSync(path.join(own, 'pack'), { recursive: true });
   fs.writeFileSync(path.join(own, 'pack', 'tmp_pack_ZGZpWL'), 'x');
-  const LEFT_FILES = [`${FETCH_DIR}abc123`, `pack-${SHA}.keep`, 'tmp_pack_8goBLI'];
+  const LEFT_FILES = [`pack-${SHA}.keep`, `${FETCH_DIR}abc123`, 'tmp_pack_8goBLI'];
   const o = { now: Date.now() + STALE_MS + 60_000, host: os.hostname(), alive: (_: number) => false };
   const found = async (more: Partial<typeof o> = {}) => (await leftFiles(clone, { ...o, ...more })).map((f) => path.basename(f.path)).sort();
   return { root, clone, pack, write, own, o, found, LEFT_FILES };
@@ -222,7 +259,7 @@ test('w11147: files: a half pack, a dead fetch\'s .keep and an own fetch folder 
   assert.deepEqual(await c.found(), c.LEFT_FILES);
   assert.deepEqual(await c.found({ now: Date.now() }), []);
   fs.renameSync(c.own, path.join(c.clone, '.git', 'objects', `${FETCH_DIR}a&b c`));
-  assert.deepEqual(await c.found(), c.LEFT_FILES.slice(1), 'a name mkdtemp does not make');
+  assert.deepEqual(await c.found(), c.LEFT_FILES.filter((n) => !n.startsWith(FETCH_DIR)), 'a name mkdtemp does not make');
 });
 
 test('w11147: files: a folder that became a link after the look keeps what is behind it', async (t) => {

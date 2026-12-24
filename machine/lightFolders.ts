@@ -406,15 +406,19 @@ const cloneKey = (repo: string, name: string): string => {
 
 /**
  * Whether `mine` are all in the `tips` its remotes list now, told from commits alone (w11147): the files of 11 GB of new history
- * say nothing about that. The commits go to a folder of their own, deleted here, and the promisor keys are given on the
+ * say nothing about that. The commits go to a folder of their own beside the clone's packs, deleted here (what a helper still
+ * holds open then, machine/gitLeftFiles.ts finds later), and the promisor keys are given on the
  * command line, so the clone and its config stay as they are. false also when it could not be told: the full fetch then says.
  */
 async function onNewestTrunks(repo: string, git: GitRun, mine: string[], known: string[], tips: { now: string; name: string }[]): Promise<boolean> {
   const dir = gitFolderOf(repo);
   if (!dir || mine.length > SHAS_AT_ONCE) return false;
-  const scratch = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ff-commits-'));
+  let scratch: string | undefined;
   try {
-    const env = { GIT_OBJECT_DIRECTORY: scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectsOf(path.resolve(dir)), GIT_NO_LAZY_FETCH: '1' };
+    const objects = objectsOf(path.resolve(dir));
+    if (isLink(objects)) return false;
+    scratch = await fs.promises.mkdtemp(path.join(objects, FETCH_DIR));
+    const env = { GIT_OBJECT_DIRECTORY: scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects, GIT_NO_LAZY_FETCH: '1' };
     const at = [...known];
     for (const { now, name } of tips) {
       const has = async () => (await git(repo, ['cat-file', '-e', `${now}^{commit}`], env)).code === 0;
@@ -428,8 +432,10 @@ async function onNewestTrunks(repo: string, git: GitRun, mine: string[], known: 
     }
     const left = at.length ? await git(repo, ['rev-list', '--count', ...mine, '--not', ...at], env) : undefined;
     return left?.code === 0 && left.stdout.trim() === '0';
+  } catch {
+    return false;
   } finally {
-    await removeTree(scratch).catch(() => undefined);
+    if (scratch) await removeTree(scratch).catch(() => undefined);
   }
 }
 
@@ -439,7 +445,8 @@ async function onNewestTrunks(repo: string, git: GitRun, mine: string[], known: 
  * half pack and no .keep among them. What a helper still holds open then, machine/gitLeftFiles.ts finds later.
  */
 async function hasCommit(repo: string, git: GitRun, sha: string, name: string): Promise<boolean> {
-  const has = async () => (await git(repo, ['cat-file', '-e', `${sha}^{commit}`])).code === 0;
+  // In a clone without all its objects, cat-file would itself fetch one that is missing, past the wait below.
+  const has = async () => (await git(repo, ['cat-file', '-e', `${sha}^{commit}`], { GIT_NO_LAZY_FETCH: '1' })).code === 0;
   if (await has()) return true;
   const key = cloneKey(repo, name);
   if (Date.now() < (tooLong.get(key) ?? 0)) return false;

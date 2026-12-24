@@ -51,6 +51,9 @@ export function readingGit(p: Pick<Proc, 'cmd' | 'name'>): string | undefined {
 /** How often the clones are looked through for what a cut-off fetch left in them (machine/gitLeftFiles.ts). */
 export const FILES_EVERY_MS = 6 * 60 * 60_000;
 
+/** The daemon's own manager as a user service (server/machineDeployLinux.ts). */
+const USER_SYSTEMD = /^(\/usr)?\/lib\/systemd\/systemd\s(.*\s)?--user(\s|$)/;
+
 export interface AbandonedGit {
   pid: number;
   startedAt: number;
@@ -63,17 +66,17 @@ export function pickAbandoned(procs: Proc[], facts: Map<number, ProcFacts>, env:
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const own = (p: Proc): boolean => {
     const e = env.get(p.pid);
-    return p.pid !== o.self && !unread.has(p.pid) && !!e?.git && !e.session && !e.person && !e.ci && sameRoot(e.git, o.root, o.platform) && !!readingGit(p) && facts.get(p.pid)?.startedAt !== undefined;
+    return p.pid !== o.self && !unread.has(p.pid) && !!e?.git && !e.session && !e.person && !e.ci && sameRoot(e.git, o.root, o.platform) && !!readingGit(p) && typeof facts.get(p.pid)?.startedAt === 'number';
   };
   const starterGone = (p: Proc, seen: Set<number>): boolean => {
     if (seen.has(p.pid)) return false;
     seen.add(p.pid);
     const parent = byPid.get(p.ppid);
     if (p.ppid === o.self) return false;
-    // Off Windows an orphan is handed to init. One handed to another process (a systemd user manager) reads as having a starter, and stays.
-    if (!parent || (o.platform !== 'win32' && p.ppid === 1)) return true;
+    // Off Windows an orphan is handed to init, or on Linux to its user's systemd, which starts no marked git itself. One handed to another process reads as having a starter, and stays.
+    if (!parent || (o.platform !== 'win32' && (p.ppid === 1 || USER_SYSTEMD.test(parent.cmd)))) return true;
     const born = facts.get(parent.pid)?.startedAt;
-    if (born === undefined) return false;
+    if (typeof born !== 'number') return false;
     // ps counts whole seconds, so only Windows' times can tell a parent's pid used again.
     if (o.platform === 'win32' && born > facts.get(p.pid)!.startedAt!) return true;
     return own(parent) && starterGone(parent, seen);
@@ -87,8 +90,8 @@ export interface AbandonedGitDeps {
   self: number;
   mode(): AbandonedGitMode;
   procs(): Promise<Proc[]>;
-  /** Why this process cannot see every process (machine/procView.ts), or undefined: a parent it cannot see would read as gone. */
-  partial(): string | undefined;
+  /** Why this process cannot see every process (machine/procView.ts): a parent it cannot see would read as gone. `read`: false when it could not be told now. */
+  partial(): Promise<{ why?: string; read: boolean }>;
   inspect(pids: number[]): Promise<ProcFacts[]>;
   envs(pids: number[], unread: Set<number>): Promise<Map<number, ProcEnv>>;
   /** Memory of each, in words. */
@@ -108,9 +111,11 @@ export class AbandonedGitFinder {
   private readonly d: AbandonedGitDeps;
   private readonly first = new Map<string, number>();
   private readonly said = new Set<string>();
+  /** Those that ended. One that did not is tried again at the next look, and logged once. */
+  private readonly ended = new Set<string>();
   private busy = false;
-  /** Asked once: a process's integrity does not change while it runs. undefined: not asked yet. */
-  private blind?: { why?: string };
+  /** Asked until it is told, then kept: a process's integrity does not change while it runs. */
+  private view?: { why?: string; read: boolean };
   private looks = 0;
   private found = 0;
   private summaryAt?: number;
@@ -137,20 +142,21 @@ export class AbandonedGitFinder {
     if (mode === 'off' || this.busy) return;
     this.busy = true;
     try {
-      if (!this.blind) {
-        this.blind = { why: this.d.partial() };
-        if (this.blind.why) this.d.log(`abandoned git: not looked for: ${this.blind.why} (w11147)`);
+      if (!this.view?.read) {
+        const was = this.view?.why;
+        this.view = await this.d.partial();
+        if (this.view.why && this.view.why !== was) this.d.log(`abandoned git: not looked for: ${this.view.why}${this.view.read ? '' : '; asked again at each look'} (w11147)`);
       }
-      if (this.blind.why) return;
+      if (this.view.why) return;
       const now = this.d.now();
       const all = await this.pick();
       this.looks++;
       const key = (g: AbandonedGit): string => this.keyOf(g);
       const here = new Set(all.map(key));
       for (const k of this.first.keys()) if (!here.has(k)) this.first.delete(k);
-      for (const k of this.said) if (!here.has(k)) this.said.delete(k);
+      for (const known of [this.said, this.ended]) for (const k of known) if (!here.has(k)) known.delete(k);
       for (const g of all) if (!this.first.has(key(g))) this.first.set(key(g), now);
-      const due = all.filter((g) => now - this.first.get(key(g))! >= GRACE_MS && !this.said.has(key(g)));
+      const due = all.filter((g) => now - this.first.get(key(g))! >= GRACE_MS && !(mode === 'end' ? this.ended : this.said).has(key(g)));
       if (due.length) await this.act(due, mode, now);
       if (this.filesAt === undefined || now - this.filesAt >= FILES_EVERY_MS) await this.files(mode, now);
       this.summaryAt ??= now;
@@ -169,7 +175,7 @@ export class AbandonedGitFinder {
   /** What cut-off fetches left in the clones. Not while any git reads from a remote: the look is tried again at the next tick. */
   private async files(mode: AbandonedGitMode, now: number): Promise<void> {
     const procs = await this.d.procs();
-    if (!procs.length || procs.some((p) => readingGit(p) || (/^git/i.test(p.name ?? '') && !p.cmd))) return;
+    if (!procs.length || procs.some((p) => readingGit(p) || (/^git/i.test(p.name ?? '') && (!p.cmd || p.cmd === p.name)))) return;
     this.filesAt = now;
     const pids = new Set(procs.map((p) => p.pid));
     const o = { now, host: os.hostname(), alive: (pid: number) => pids.has(pid) };
@@ -200,9 +206,13 @@ export class AbandonedGitFinder {
     }
     for (const g of due) {
       const k = this.keyOf(g);
-      this.said.add(k);
-      this.found++;
       const size = mb.get(g.pid) ?? 'memory not read';
+      const over = /^(ended|gone already)/.test(did?.get(g.pid) ?? '');
+      if (over) this.ended.add(k);
+      const first = !this.said.has(k);
+      if (first) this.found++;
+      this.said.add(k);
+      if (!first && !over) continue;
       const what = did ? (did.get(g.pid) ?? 'kept: not proved abandoned at the last look') : 'would be ended';
       this.d.log(`abandoned git: ${what}: ${g.sub} pid ${g.pid}, started ${new Date(g.startedAt).toISOString()} (${Math.round((now - g.startedAt) / 60_000)} min ago), ${size}: ${shown(g.cmd)} (w11147)`);
     }
@@ -237,7 +247,7 @@ export async function endGits(platform: UnityPlatform, gits: AbandonedGit[]): Pr
     }
     try {
       process.kill(g.pid, 'SIGTERM');
-      out.set(g.pid, 'ended');
+      out.set(g.pid, 'asked to end');
     } catch (e) {
       out.set(g.pid, (e as NodeJS.ErrnoException).code === 'ESRCH' ? 'gone already' : `not ended: ${(e as Error).message}`);
     }

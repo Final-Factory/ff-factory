@@ -19,9 +19,10 @@ import { isLink } from '../server/fsLink.ts';
 import { removeTree } from '../server/proc.ts';
 
 export const STALE_MS = 24 * 60 * 60_000;
-export const FETCH_DIR = 'ff-fetch-';
+/** `tmp_`: git's own prune clears an old one too, in a clone this does not look through. */
+export const FETCH_DIR = 'tmp_ff-fetch-';
 /** As mkdtemp names it. */
-const OWN_DIR = /^ff-fetch-[A-Za-z0-9]{6}$/;
+const OWN_DIR = /^tmp_ff-fetch-[A-Za-z0-9]{6}$/;
 
 export interface LeftFile {
   path: string;

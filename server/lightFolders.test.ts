@@ -1139,6 +1139,8 @@ test('w11147: commits that only the remote\'s newest trunk holds are told from c
   const fetches: { args: string[]; timedOut?: boolean }[] = [];
   let slow = false;
   const git: GitRun = async (cwd, a, env) => {
+    // In a clone without all its objects this would download, past the wait after a slow fetch.
+    if (a[0] === 'cat-file' && a[2]?.endsWith('^{commit}')) assert.equal(env?.GIT_NO_LAZY_FETCH, '1', a.join(' '));
     if (a.includes('fetch')) {
       fetches.push({ args: a });
       if (slow) return { code: -1, stdout: '', stderr: '', timedOut: true };
@@ -1157,7 +1159,7 @@ test('w11147: commits that only the remote\'s newest trunk holds are told from c
   // A commit in no trunk: the files are needed to compare with, and the clone gets them only as a whole pack.
   commit(c.repo, 'more.txt');
   const objects = path.join(c.repo, '.git', 'objects');
-  const left = () => [...fs.readdirSync(objects).filter((n) => n.startsWith('ff-fetch-')), ...fs.readdirSync(path.join(objects, 'pack')).filter((n) => /^tmp_|\.keep$/.test(n))];
+  const left = () => [...fs.readdirSync(objects).filter((n) => n.startsWith('tmp_ff-fetch-')), ...fs.readdirSync(path.join(objects, 'pack')).filter((n) => /^tmp_|\.keep$/.test(n))];
   assert.match((await onlyHere(c.dir, git, over())).join(), /1 commit\(s\) its remotes do not have now/);
   assert.equal(c.sh(c.repo, 'cat-file', '-t', `${c.sh(c.bare, 'rev-parse', 'main')}:big.bin`), 'blob');
   assert.deepEqual(left(), []);

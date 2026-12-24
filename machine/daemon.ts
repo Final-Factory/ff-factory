@@ -49,7 +49,7 @@ import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
 import { gitExecFile } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
 import { abandonedGitMode, markDaemonGit } from '../server/gitTree.ts';
-import { cmdlinePartialView } from './procView.ts';
+import { cmdlinePartialViewAsync } from './procView.ts';
 import { lightClones } from './gitLeftFiles.ts';
 import { AbandonedGitFinder, LOOK_EVERY_MS as GIT_LOOK_EVERY_MS, endGits, memoryOf } from './abandonedGit.ts';
 import { warmScopeProbes } from './linuxScope.ts';
@@ -1854,7 +1854,7 @@ export class Daemon {
         self: process.pid,
         mode: () => abandonedGitMode(),
         procs: () => pd.procs(),
-        partial: () => cmdlinePartialView(platform as NodeJS.Platform),
+        partial: () => cmdlinePartialViewAsync(platform as NodeJS.Platform),
         inspect: realInspect(platform),
         envs: (pids, unread) => readEnvs(platform, pids, { git: true, ci: true, unread }),
         memory: (pids) => memoryOf(platform, pids),
