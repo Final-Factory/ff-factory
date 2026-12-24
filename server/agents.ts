@@ -8686,7 +8686,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     this.launchedAuthority.set(info.id, authority);
     const clone = this.mainCloneGrantOf(info, m);
     const cleanup = this.diskCleanupOf(info, m).length > 0;
-    const ffuWorker = this.workIdsOf(info).some((id) => isFfuCargoWork(this.store.work.get(id)));
+    // w10337: only until its first turn has ended. A worker resumed later (its CI, a merge, a report, a new token) takes a slot itself
+    // when it builds: on m3, 2026-12-24 06:56Z, one resumed only to wait for its CI was leased slot3, never used it, and the 14 GB
+    // kept for that slot refused new FFU work.
+    const ffuWorker = !info.turns && this.workIdsOf(info).some((id) => isFfuCargoWork(this.store.work.get(id)));
     return {
       cwd: sb.path,
       sandbox: sb.id,
