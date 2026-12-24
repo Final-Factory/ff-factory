@@ -194,6 +194,32 @@ before, sorted the same way, are all true repeats):
 **Did quick mode let anything through?** None found. Of its 6 failures 4 were a test or a compile error in a crate it still builds, 2 the
 hang above. The one main break in the window blamed on a merge (ffu#3107, a clash with a newer merge) had a full gate last.
 
+### Where a repeat run's build time goes (w11143)
+
+Source: the job logs of the repeat runs created 2026-12-23T13:50Z to 12-24T18:18Z that finished their build. Build is cargo's own
+"Finished" time, median seconds (longest). "Cold" means 30 or more outside crates compiled, the sign of an empty or useless `target/`.
+Single-PR repeats only; the 28 grouped ones are left out.
+
+| Computer | Before ffu#3166 (12-24T15:10Z): runs | Build | Cold | After: runs | Build | Cold |
+|---|---|---|---|---|---|---|
+| FFBox (loth2400) | 52 | 396 (816) | 0 | 5 | 870 (941) | 5 |
+| LothLaptop | 29 | 353 (539) | 1 | 9 | 503 (549) | 1 |
+| BEAST | 18 | 764 (1201) | 1 | 5 | 934 (999) | 1 |
+| biscuit | 13 | 237 (364) | 0 | 0 | | |
+
+- **Warm runs are slow because main moves `ffu-sim`.** 109 of 114 warm single-PR repeats compiled it again, and nearly every crate
+  waits for it. Main had 138 versions of the three `ffu-sim*` crates in 358 merges (12-22T10:00Z to 12-24T22:10Z).
+- **FFBox was cold after ffu#3166.** That change altered the linker flags, and FFBox refused to save the rebuilt check-oracle cache at
+  17:03Z, so its gates kept restoring one that no longer matched. The likely cause (inferred: the refusals fit the identity check's
+  120 s limit) is that the check did not look at runs GitHub lists as `pending`. ffbox#117, merged 12-24T22:06Z, makes it look.
+- **Building fewer crates would not shorten the chain.** 94 of the 109 test `ffu-client`, the end of the chain. Repeats that built 3
+  crates took a median 334 s on FFBox and 308 s on LothLaptop, against 438 s and 448 s for 17 crates (few runs, different PRs). The
+  crates left out would still need a type check, or a clash like run 51416084454's gets through.
+- **Reusing main's own `ffu-sim` build would not move the median.** In 73 of the 133 warm repeats that compiled `ffu-sim` (grouped ones
+  included) the PR had not changed it. Main's commit is known for 54: no finished batch of main had built that version, and at most 19
+  had a batch that began 20 minutes or more before. FFBox's `ffcompilecache` cannot supply it today either: it lets only a `push` to main
+  write, and main's batch has been a `workflow_dispatch` since w8666.
+
 ## Collection, retention, and daily regression check
 
 - **Collector (`server/ciMetricsCollect.ts`):** runs every 5 min with conditional ETag requests (`ghGet`), backs off below `GH_LOW_REMAINING` (500), reads the newest 100 completed runs of the trunk apart from the newest 100 of the repository (a main batch of two hours is past the latter before it completes), uses day-sliced backfill (`created=YYYY-MM-DD`) to avoid GitHub's 1,000-result pagination cap, reads slices of six hours of the past again on every look for the runs those pages never show (w10272: a run that completed, or was run again, after 100 newer ones; the last two days about every 20 min, the rest of the backfill window about every 10 h, with the earlier attempts of a run that was run again), and writes off-loop through `server/testHistoryWriter.ts`.
