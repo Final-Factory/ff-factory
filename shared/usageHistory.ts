@@ -71,6 +71,22 @@ export interface UsageUnity {
   players: number;
 }
 
+/** w9235: what the machine daemon itself cost since the sample before (machine/daemonMeter.ts). */
+export interface UsageDaemon {
+  secs: number;
+  /** All its threads, in percent of one core; the programs it starts are not in it. */
+  cpuPct: number;
+  readsPerSec: number;
+  writesPerSec: number;
+  /** I/O operations that are neither read nor write, such as opening or asking about a file (Windows only). */
+  otherPerSec?: number;
+  /** Programs it started, and the names it started most. */
+  started: number;
+  top?: { name: string; count: number }[];
+  /** The computer was paused for the whole window, or only by its end. */
+  paused?: 'whole' | 'part';
+}
+
 export interface UsageSample {
   at: string;
   cpuPct: number;
@@ -89,6 +105,7 @@ export interface UsageSample {
   runners?: UsageRunner[];
   agents?: UsageAgents;
   unity?: UsageUnity;
+  daemon?: UsageDaemon;
   /** Visible Windows Terminal windows (`CASCADIA_HOSTING_WINDOW_CLASS`, w9686). */
   visibleTerminals?: number;
   /** Visible classic Windows console windows (`ConsoleWindowClass`). */
@@ -183,6 +200,33 @@ function sanitizeRunner(raw: unknown): UsageRunner | undefined {
   };
 }
 
+function sanitizeDaemon(raw: unknown): UsageDaemon | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  const secs = int(o.secs, 1);
+  const cpuPct = fin(o.cpuPct, 0, 100_000);
+  const readsPerSec = fin(o.readsPerSec, 0);
+  const writesPerSec = fin(o.writesPerSec, 0);
+  const otherPerSec = fin(o.otherPerSec, 0);
+  const started = int(o.started, 0);
+  if (secs === undefined || cpuPct === undefined || readsPerSec === undefined || writesPerSec === undefined || started === undefined) return undefined;
+  const top = (Array.isArray(o.top) ? o.top : []).slice(0, USAGE_HISTORY_TOP_N).flatMap((t) => {
+    const name = cleanStr(t?.name, 48);
+    const count = int(t?.count, 1);
+    return name && count !== undefined ? [{ name, count }] : [];
+  });
+  return {
+    secs,
+    cpuPct: round1(cpuPct),
+    readsPerSec: round1(readsPerSec),
+    writesPerSec: round1(writesPerSec),
+    ...(otherPerSec !== undefined ? { otherPerSec: round1(otherPerSec) } : {}),
+    started,
+    ...(top.length ? { top } : {}),
+    ...(o.paused === 'whole' || o.paused === 'part' ? { paused: o.paused } : {}),
+  };
+}
+
 /** Validate and bound a usage sample from a daemon or JSONL file; returns undefined on malformed input. */
 export function sanitizeUsageSample(raw: unknown): UsageSample | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -250,6 +294,7 @@ export function sanitizeUsageSample(raw: unknown): UsageSample | undefined {
     }
   }
 
+  const daemon = sanitizeDaemon(o.daemon);
   const visibleTerminals = int(o.visibleTerminals, 0, 10_000);
   const visibleConsoles = int(o.visibleConsoles, 0, 10_000);
 
@@ -270,6 +315,7 @@ export function sanitizeUsageSample(raw: unknown): UsageSample | undefined {
     ...(runners?.length ? { runners } : {}),
     ...(agents ? { agents } : {}),
     ...(unity ? { unity } : {}),
+    ...(daemon ? { daemon } : {}),
     ...(visibleTerminals !== undefined ? { visibleTerminals } : {}),
     ...(visibleConsoles !== undefined ? { visibleConsoles } : {}),
   };
@@ -333,6 +379,13 @@ export function formatUsageSampleLine(machine: string, s: UsageSample): string {
       return `${r.name}${id}${name}${p}`;
     });
     parts.push(`ci ${rs.join(', ')}`);
+  }
+  if (s.daemon) {
+    const d = s.daemon;
+    const other = d.otherPerSec !== undefined ? ` other=${d.otherPerSec}/s` : '';
+    const top = d.top?.length ? ` (${d.top.map((t) => `${t.name} ${t.count}`).join(', ')})` : '';
+    const paused = d.paused === 'whole' ? ', paused throughout' : d.paused === 'part' ? ', paused for part of it' : '';
+    parts.push(`daemon ${d.cpuPct}% of a core r=${d.readsPerSec}/s w=${d.writesPerSec}/s${other} started ${d.started}${top} in ${d.secs}s${paused}`);
   }
   if (s.topCpu?.length) {
     parts.push(`topCpu[${s.topCpu.slice(0, 3).map((p) => `${p.name}(${p.pid}) ${p.cpuPct}%`).join(', ')}]`);

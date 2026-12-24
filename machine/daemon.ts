@@ -81,7 +81,9 @@ import { TRIM_DEFAULTS, staleCacheEntries, trimLibraryCaches, type TrimPolicy } 
 import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
+import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
+import { pausedClonesMode, pausedClonesModeLine, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, hasLibrary, librarySource, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
@@ -131,7 +133,7 @@ import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
-import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes } from '../server/cleanup.ts';
+import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
 import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
@@ -149,6 +151,8 @@ import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './un
 import { seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
+import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
+import { takeSpawnCounts, watchSpawns } from '../server/spawnCount.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
@@ -660,6 +664,12 @@ export interface DaemonConfig {
    */
   deadSlotCacheMode?: 'off' | 'warn' | 'on';
   /**
+   * w10337: daemon.json `pausedClonesMode`, every OS: what a clean-up pass does with a git clone in the temp folder of a stopped
+   * worker whose request is still open, unused for hours (machine/pausedClones.ts). warn (the default): log the size of its checked-out
+   * files; on: take the unchanged ones out, its git folder kept whole, `git sparse-checkout disable` brings them back; off: neither. Takes effect at the daemon's next start.
+   */
+  pausedClonesMode?: 'off' | 'warn' | 'on';
+  /**
    * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
    * seed there and has not for a day (machine/unusedSeed.ts). warn (the default): log it with its size; on: remove it; off:
    * neither. Takes effect at the daemon's next start.
@@ -1040,6 +1050,9 @@ const SLOT_CACHES_EVERY_MS = 10 * 60_000;
 const UV_FRESH_WAIT_MS = 35 * 60_000;
 /** w8088: how long one remove in a slot cache folder may run (a copy's limit is the same, machine/daemon.ts workerCopy). */
 const SLOT_REMOVE_TIMEOUT_MS = 30 * 60_000;
+/** w10895: how often what deleted light folders left is looked for, and the first look after a start (its link is up by then). */
+const LEAVINGS_MS = 10 * 60_000;
+const LEAVINGS_FIRST_MS = 2 * 60_000;
 /** w6393: how long a light folder's create waits for its cache clones before it answers: below the portal's 60 s for the create (server/machines.ts createLightFolder). */
 const LIGHT_CLONE_WAIT_MS = 45_000;
 /** w10379: how long a sandbox whose worker is starting counts as in use, whether or not the worker comes up. */
@@ -1259,6 +1272,11 @@ export class Daemon {
   private benchRaised = '';
   /** The pending wake_me check-ins of this machine's sessions (ms), as the portal last said (welcome, `resumable`; w1196). */
   private wakes = new Map<string, number>();
+  /** w10895: what deleted light folders left under the worker root (machine/slotLeavings.ts), and what of it stays. */
+  private leavings?: SlotLeavings;
+  private leavingsKept: Leaving[] = [];
+  /** The machine's limit on light folders while they are retired there, as the portal last said. */
+  private lightLimit?: number;
   /** The machine's gh login and its token's scopes, names only (w1463, machine/ghLogin.ts); none when the probes have no gh. */
   private ghLogin?: GhLoginWatch;
   /** The machine's Steam client: installed, running, signed in, as which account (w2459, machine/steamClient.ts). */
@@ -1904,6 +1922,7 @@ export class Daemon {
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
     log(deadSlotCacheModeLine(cfg.deadSlotCacheMode));
+    log(pausedClonesModeLine(cfg.pausedClonesMode));
     log(unusedSeedModeLine(cfg.unusedSeedMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
@@ -2620,6 +2639,18 @@ export class Daemon {
       log: (line) => log(line),
     });
     this.light = new LightFolders({ root: () => this.sandboxRoot(), onChange: () => this.reportSandboxes() });
+    if (cfg.root) {
+      this.leavings = new SlotLeavings({
+        root: cfg.root,
+        slotsDir: this.slotMailbox,
+        appDir: appDirOfConfig(cfg),
+        folderThere: (id) => this.light.onDisk(id),
+        inUse: (id) => this.lightNumberInUse(id),
+        blocked: () => (this.hostOfUnknownFolder() ? 'an agent runs here whose folder is not known, so nothing more is judged left over' : undefined),
+        sessionKept: (short) => [...this.wakes.keys()].some((s) => s.startsWith(short)) || [...this.entries.keys()].some((s) => s.startsWith(short) && this.sessionLive(s)) || this.lingeringHosts().some((l) => l.sessionId.startsWith(short)),
+        remove: (dir) => removeTree(dir, { run: (cmd, args) => run(cmd, args, { timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) }),
+      });
+    }
     this.pool = new SandboxPool(
       {
         repoPath: cfg.repoPath,
@@ -2766,6 +2797,8 @@ export class Daemon {
           passOpts.step?.('library seed', {});
           await this.sweepUnusedSeed(opts.dryRun);
           await this.trimSeedLibrary(opts.dryRun);
+          passOpts.step?.('stopped workers\' clones', {});
+          await this.sweepPausedClones(low, opts.dryRun);
           if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
         }
         const guard = this.cleanupGuard();
@@ -3509,6 +3542,46 @@ export class Daemon {
     for (const x of r.removed) log(`clean-up: ${verb} ${x.path} (${Math.round(x.bytes / 1e6)} MB), a closed worker's temp folder at Git Bash's spelling of the temp root (w3707)`);
     for (const e of r.emptied) log(`clean-up: removed the empty ${e} (w3707)`);
     if (r.removed.length) for (const k of r.kept) log(`clean-up: kept ${k.path}: ${k.why}`);
+  }
+
+  /** The first process, listed now, that names a folder or runs in it (its working folder or program); throws when they cannot be read. */
+  private async folderUser(dir: string): Promise<string | undefined> {
+    const named = await procNaming((await (this.freshProcs ?? this.procs)()).map((pr) => pr.cmd), dir);
+    if (named) return named;
+    const places = await procPlaces();
+    if (!places) throw new Error('where the running processes run from could not be read');
+    const real = await fs.promises.realpath(dir);
+    const p = places.find((x) => [x.cwd, x.exe].some((at) => at && (pathIn(at, dir) || pathIn(at, real))));
+    return p && `process ${p.pid}, ${p.cwd && (pathIn(p.cwd, dir) || pathIn(p.cwd, real)) ? `working in ${p.cwd}` : `running ${p.exe}`}`;
+  }
+
+  /** Verdicts on stopped workers' clones, so a pass every few minutes neither asks GitHub nor logs again (machine/pausedClones.ts). */
+  private readonly pausedCloneSeen: CloneMemo = new Map();
+
+  /** w10337: the unchanged checked-out files of a stopped worker's clone go, its git folder stays (machine/pausedClones.ts has the rule). */
+  private async sweepPausedClones(low: boolean, dryRun?: boolean): Promise<void> {
+    const root = this.cfg.root;
+    const mode = pausedClonesMode(this.cfg.pausedClonesMode);
+    if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
+    const ids = new Map([...this.resumable].flatMap((id) => this.sessionTemps(id).map((t) => [t, id] as const)));
+    const still = (dir: string) => {
+      const id = ids.get(dir);
+      // One due back within the half hour would only fetch it again.
+      return !!id && this.welcomed && this.resumable.has(id) && !this.sessionLive(id) && (this.wakes.get(id) ?? Infinity) > Date.now() + 30 * 60_000;
+    };
+    await sweepPausedClones({
+      root,
+      tempRoots: this.agentTempRoots(),
+      paused: [...ids.keys()].filter(still),
+      low,
+      still,
+      user: (dir) => this.folderUser(dir),
+      size: async (dir) => (await freeableBytes([dir])).together.freed,
+      log: (line) => log(`clean-up: ${line} (w10337)`),
+      remove: mode === 'on' && !dryRun,
+      seen: this.pausedCloneSeen,
+      until: Date.now() + 5 * 60_000,
+    }).catch((e) => log(`clean-up: stopped workers' clones could not be judged: ${(e as Error).message}`));
   }
 
   /** The delete of a seed set aside, which goes on after its pass: 14 to 90 GB must not hold the pass, nor a sandbox's copy. */
@@ -4320,6 +4393,7 @@ export class Daemon {
     this.timers.push(setInterval(this.timerFn('reportBenchHours', () => void this.reportBenchHours()), BENCH_HOURS_MS));
     // w9691: 10-minute machine usage-stats history (written locally under <appDir>/logs/ and sent to the portal; skipped while bench/timing locked).
     if (process.env.FF_KEEP_AWAKE !== 'off') {
+      watchSpawns();
       const usageTick = this.timerFn('recordUsageSample', () => void this.recordUsageSample());
       this.timers.push(setTimeout(usageTick, 30_000).unref());
       this.timers.push(setInterval(usageTick, USAGE_HISTORY_EVERY_MS).unref());
@@ -4334,6 +4408,9 @@ export class Daemon {
         }
       }), TEST_HISTORY_MS),
     );
+    const leavingsTick = this.timerFn('sweepLeavings', () => void this.sweepLeavings().catch((e: Error) => log(`light folders: what deleted ones left could not be looked at: ${e.message} (w10895)`)));
+    this.timers.push(setTimeout(leavingsTick, LEAVINGS_FIRST_MS).unref());
+    this.timers.push(setInterval(leavingsTick, LEAVINGS_MS).unref());
     // A stopped worker's temp folder (w913): swept a few minutes after its process ended, its clones after six hours.
     this.timers.push(setInterval(this.timerFn('sweeper.tick', () => void this.sweeper.tick().catch((e) => log(`session sweep failed: ${(e as Error).message}`))), 30_000));
     // Clean-up: every minute it looks whether a pass is due (every everyMinutes, sooner below softFreeGB).
@@ -5209,6 +5286,7 @@ export class Daemon {
    * Low-integrity sandbox workers) and forwarded to the portal; skipped when a timing or bench lock is held.
    */
   private usageHistoryBusy = false;
+  private daemonMeter = new DaemonMeter(realDaemonMeterDeps(takeSpawnCounts, () => this.pause.current()));
   private async recordUsageSample() {
     if (this.usageHistoryBusy || process.env.FF_KEEP_AWAKE === 'off') return;
     this.usageHistoryBusy = true;
@@ -5222,6 +5300,7 @@ export class Daemon {
         getHostStats: async () =>
           this.lastStats && Date.now() - this.lastStats.at < 30_000 ? this.lastStats.stats : this.probes.stats(this.diskPath()),
         getProcs: () => procs,
+        getDaemon: (other) => this.daemonMeter.take(other),
         getUnity: () => this.slots.report(),
         getAgents: () => {
           const c = this.census();
@@ -5580,7 +5659,7 @@ export class Daemon {
       const here = lingering.filter((l) => l.sandbox === sb.id).map(({ sessionId, pid, since }) => ({ sessionId, pid, since }));
       return here.length ? { ...sb, lingering: here } : sb;
     });
-    this.send({ type: 'sandboxes', list: [...list, ...light], disk: this.pool.diskState() });
+    this.send({ type: 'sandboxes', list: [...list, ...light], disk: this.pool.diskState(), ...(this.leavingsKept.length ? { leavings: this.leavingsKept } : {}) });
   }
 
   /**
@@ -8716,7 +8795,7 @@ export class Daemon {
     for (const [sid, e] of this.entries) {
       if (e.spec?.sandbox?.toLowerCase() === lower && (this.sessionLive(sid) || this.resumable.has(sid))) return true;
     }
-    if (this.hosted && hostFolders(this.hostsRoot).some((h) => !this.entries.get(h.sessionId)?.spec && this.sessionLive(h.sessionId))) return true;
+    if (this.hostOfUnknownFolder()) return true;
     return false;
   }
 
@@ -8726,6 +8805,48 @@ export class Daemon {
    */
   private lightBusy(id: string, since: number): number {
     return this.liveIn(id) + this.lingeringHosts().filter((l) => l.sandbox === id).length + ((this.lightSent.get(id) ?? 0) >= since ? 1 : 0);
+  }
+
+  /**
+   * Whether an agent runs, starts or closes under light folder number `id` (w10895). Unlike sandboxInUse, a waiting worker
+   * recorded there does not count: while its folder is on disk nothing of it is judged left over, and once it is retired it
+   * resumes under another number.
+   */
+  private lightNumberInUse(id: string): boolean {
+    if (!this.welcomed) return true;
+    if ((this.startingIn.get(id) ?? 0) > Date.now()) return true;
+    if (this.lingeringHosts().some((l) => l.sandbox === id)) return true;
+    for (const [sid, e] of this.entries) if (e.spec?.sandbox === id && this.sessionLive(sid)) return true;
+    return this.hostOfUnknownFolder();
+  }
+
+  private hostOfUnknownFolder(): boolean {
+    return this.hosted && hostFolders(this.hostsRoot).some((h) => !this.entries.get(h.sessionId)?.spec && this.sessionLive(h.sessionId));
+  }
+
+  /** What deleted light folders left on disk goes (w10895); what stays is told to the portal, and logged once when it changes. */
+  private async sweepLeavings() {
+    if (!this.leavings || !this.welcomed) return;
+    const trash = await this.light.emptyTrash();
+    const pass = await this.leavings.sweep(this.lightLimit);
+    const removed = [...trash, ...pass.removed];
+    const kept = [...this.light.trash().map((p) => ({ path: p, why: 'it could not be removed; tried again at the next pass' })), ...pass.kept];
+    const key = (l: Leaving[]) => l.map((x) => `${x.path}: ${x.why}`).join('; ');
+    const news = key(kept) !== key(this.leavingsKept);
+    this.leavingsKept = kept;
+    if (removed.length) log(`light folders: removed what deleted ones left: ${removed.join(', ')} (w10895)`);
+    if (news) {
+      log(kept.length ? `light folders: left by deleted ones and still there: ${key(kept)} (w10895)` : 'light folders: nothing of a deleted one is left (w10895)');
+      this.reportSandboxes();
+    }
+    if (removed.length || news) this.out({ type: 'cleanup_log', entry: { at: new Date().toISOString(), trigger: 'light-leavings', removed, kept } });
+  }
+
+  /** The tool caches of light folder number `id`, once it has no folder: the next one of that number starts with fresh ones. */
+  private dropLightCache(id: string) {
+    void this.leavings?.dropCache(id).then(({ removed, kept }) => {
+      if (removed.length || kept.length) log(`light folders: ${id}'s slot cache: ${kept.length ? kept.map((k) => k.why).join('; ') : 'removed'} (w10895)`);
+    }, (e: Error) => log(`light folders: ${id}'s slot cache: ${e.message} (w10895)`));
   }
 
   /** Live agents in one place: a sandbox, or outside sandboxes (standing agents, sandbox undefined). */
@@ -9126,6 +9247,7 @@ export class Daemon {
         return;
       case 'resumable':
         this.resumable = new Set(msg.sessionIds);
+        this.lightLimit = msg.lightLimit;
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
         if (msg.owners) {
           this.owners = msg.owners;
@@ -9137,6 +9259,7 @@ export class Daemon {
       case 'welcome': {
         // The machine's agent cap (w536; a portal before it sent the old main-clone max_agents here).
         this.maxSessions = msg.maxSessions;
+        this.lightLimit = msg.lightLimit;
         if (msg.resumable) this.resumable = new Set(msg.resumable);
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
         if (msg.owners) {
@@ -9378,10 +9501,16 @@ export class Daemon {
         if (isLightId(msg.sandbox) && (msg.op === 'create' || msg.op === 'delete' || msg.op === 'release' || msg.op === 'log')) {
           const live = msg.op === 'create' || msg.op === 'log' ? 0 : this.liveIn(msg.sandbox);
           if (live) reply(Promise.reject(new Error(`${live} agent(s) still run in light folder ${msg.sandbox}; stop them first`)));
-          else if (msg.op === 'create') reply(Promise.resolve().then(() => this.light.create(msg.sandbox)).then((text) => this.lightClones(msg.sandbox, text)));
+          else if (msg.op === 'create') {
+            this.dropLightCache(msg.sandbox);
+            reply(Promise.resolve().then(() => this.light.create(msg.sandbox)).then((text) => this.lightClones(msg.sandbox, text)));
+          }
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
-            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), busy: () => this.lightBusy(msg.sandbox, since) }));
+            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
+              this.dropLightCache(msg.sandbox);
+              return text;
+            }));
           }
           else if (msg.op === 'log') reply(Promise.resolve(`light folder ${msg.sandbox} has no editor, so no editor log`));
           else reply(Promise.resolve(`light folder ${msg.sandbox} released (it stays on disk until it is deleted)`));

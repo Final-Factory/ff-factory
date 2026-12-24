@@ -1022,6 +1022,10 @@ export class Agents {
     this.sessions = sessions;
     this.machines = machines;
     machines.pushHoldFor = (m, branch) => this.pushHold(m, branch);
+    machines.lightLimit = (m) => {
+      const c = machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, machines.totalAgentCapOf(m)) : undefined;
+      return c?.mode === 'on' ? c.cap : undefined;
+    };
     this.identity = identity;
     this.waker = new Waker(sessions, store, path.join(cfg.dataDir, 'wakes.json'));
     this.benchStops = new BenchStops({
@@ -10255,6 +10259,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // w5924: light agent folders, apart from the game sandboxes: one per agent-only worker, made when it starts.
       const offers = this.machines.offersLight(m.id);
       if (lights.length || offers) parts.push(`Light agent folders (w5924; agent-only work, no editor, counted against the agent cap only): ${lightUseText(lights.map((x) => this.lightBusy(x)), offers)}`, ...lights.map((x) => this.describeLightFolder(m, x)));
+      const left = this.machines.leavingsOf(m.id);
+      if (left.length) parts.push(`Left by deleted light folders and still on disk (w10895; looked at again every 10 min): ${left.map((l) => `${l.path}: ${l.why}`).join('; ')}`);
       // Its ffu build slots (w5912), a set of their own beside the game sandboxes: who holds each, and which holds are stale.
       const ffu = ffuSlotLines(m.id, this.machines.statsOf(m.id)?.ffuSlots, this.ffuHolder);
       if (ffu.length) parts.push('', ...ffu);

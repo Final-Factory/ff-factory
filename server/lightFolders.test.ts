@@ -349,6 +349,7 @@ test('w5924: through a real daemon: its hello offers light folders; the portal m
   const mm = new MachineManager(cfg, store, sessions);
   mm.hooks = { specFor: () => ({ cwd: r.main, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: r.main, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
   mm.cleanupFor = () => ({ everyMinutes: 0, softFreeGB: 0, staleOutput: { nightlyRoots: [] } });
+  mm.lightLimit = () => 7;
   const server = http.createServer();
   server.on('upgrade', (req, socket, head) => mm.upgrade(req, socket, head, '127.0.0.1'));
   await new Promise<void>((res) => server.listen(0, '127.0.0.1', res));
@@ -367,6 +368,15 @@ test('w5924: through a real daemon: its hello offers light folders; the portal m
   daemon.start();
   await until('online with hello', () => mm.isOnline('pc') && !!store.machines.get('pc')?.info);
   assert.equal(mm.offersLight('pc'), true);
+  // w10895: the daemon knows the limit its clean-up of deleted folders goes by, and says what of them is still there.
+  const inner = daemon as unknown as { lightLimit?: number; leavingsKept: { path: string; why: string }[]; reportSandboxes: () => void };
+  assert.equal(inner.lightLimit, 7);
+  inner.leavingsKept = [{ path: '/x/agent9', why: 'locked' }];
+  inner.reportSandboxes();
+  await until('what is left told', () => mm.leavingsOf('pc')[0]?.why === 'locked');
+  inner.leavingsKept = [];
+  inner.reportSandboxes();
+  await until('and gone again', () => !mm.leavingsOf('pc').length);
   // Its one game sandbox made: the pool is full for game work.
   await mm.createSandbox('pc', { name: 'sb1' });
   await until('sb1 ready', () => store.machines.get('pc')?.sandboxes?.find((s) => s.id === 'sb1')?.status === 'ready');
