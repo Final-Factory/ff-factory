@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, norm, provingRefs, unpushedWorkWhy } from '../server/cleanup.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, norm, unpushedWorkWhy, unsavedCounter } from '../server/cleanup.ts';
 import { Borrowers, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
 import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
@@ -116,10 +116,15 @@ const hasLfs = (dir: string) => cloneGit(dir, ['lfs', 'version'], 15_000).then((
 /** What the rescue would leave behind without saying so: a commit only a tag, a note or another ref holds, ignored files, or LFS files this machine cannot push. */
 async function wouldMiss(dir: string, session: string, lfs: (dir: string) => Promise<boolean>): Promise<string | undefined> {
   // The tracking refs of a remote that is a folder, or is no longer in the config, may be the last that hold a commit (w11050).
-  const saved = await provingRefs(dir, 60_000, session);
-  const tagged = Number(await cloneGit(dir, ['rev-list', '--count', '--tags', '--not', '--branches', ...saved, 'HEAD']));
+  const unsaved = await unsavedCounter(dir, 60_000, session);
+  // What it pushes: HEAD and the branches, but for what the tracking refs say origin has. Those may be out of date.
+  const pushes = ['--not', '--branches', 'HEAD', '--not'];
+  const all = await unsaved('HEAD', '--branches');
+  const left = all && all - (await unsaved('HEAD', '--branches', '--not', '--remotes=origin', '--not'));
+  if (left) return `${left} commit${left === 1 ? '' : 's'} its tracking refs say origin has, and no remote is known to hold now, which the rescue does not push`;
+  const tagged = await unsaved('--tags', ...pushes);
   if (tagged) return `${tagged} commit${tagged === 1 ? '' : 's'} only a tag holds, which the rescue does not push`;
-  const other = Number(await cloneGit(dir, ['rev-list', '--count', '--exclude=refs/stash', '--exclude=refs/prefetch/*', '--all', '--not', '--branches', ...saved, 'HEAD']));
+  const other = await unsaved('--exclude=refs/stash', '--all', ...pushes);
   if (other) return `${other} commit${other === 1 ? '' : 's'} only a note or a ref of its own holds, which the rescue does not push`;
   const kept = (await ignoredWhy(dir)) ?? (await filterWhy(dir));
   if (kept) return kept;
@@ -252,7 +257,8 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         const state = await cloneState(dir);
         const held = (await stashes(dir)).split('\n').filter(Boolean);
         const r = await d.rescue(dir, session);
-        const unsaved = notSaved(r) ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved');
+        // There was work, or it would not be here: a rescue that found none to push did not see it (w11050).
+        const unsaved = notSaved(r) ?? (r.rescue ? undefined : 'the rescue found nothing to push') ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved');
         if (unsaved) {
           stays(`its work could not be saved: ${unsaved}`);
           continue;
@@ -276,7 +282,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
           stays(`it could not be renamed${refused}`);
           continue;
         }
-        const refs = r.rescue ? [r.rescue.ref, ...(r.rescue.extra ?? []).map((x) => x.ref)].join(', ') : 'its remote, which has all of it';
+        const refs = [r.rescue!.ref, ...(r.rescue!.extra ?? []).map((x) => x.ref)].join(', ');
         d.log(`removing ${what}; its work is on ${refs}`);
         await removeTree(doomed);
         done.push({ dir, bytes });

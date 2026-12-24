@@ -198,3 +198,119 @@ test('w11050: a repository whose remotes are many clones of it reads each one\'s
   git(b, 'update-ref', 'refs/heads/main', git(b, 'commit-tree', '-m', 'other', 'main^{tree}'));
   assert.match((await unpushedWorkWhy(clones[0]!, undefined, 0, s)) ?? 'goes', /on no remote/);
 });
+
+test('w11050: origin named a folder and names GitHub now: the folder\'s tracking refs are not GitHub\'s', async (t) => {
+  const { a, b, sha, stays, goes } = place(t);
+  noGithub(t);
+  git(a, 'push', '-q', '-u', 'origin', 'side');
+  git(a, 'remote', 'set-url', 'origin', 'https://127.0.0.1:1/x/y');
+  await goes(a, 'the folder has it still');
+  git(b, 'branch', '-D', 'side');
+  await stays(a, /1 commit on no remote/);
+  git(a, 'remote', 'set-url', 'origin', 'https://github.com/x/y');
+  setGithubContains(async (_s, x) => x === sha);
+  await goes(a, 'GitHub has it');
+});
+
+test('w11050: a remote with a fetch line and no address proves nothing', async (t) => {
+  const { a, sha, stays } = place(t);
+  noGithub(t);
+  git(a, 'config', '--unset', 'remote.origin.url');
+  git(a, 'update-ref', 'refs/remotes/origin/side', sha);
+  await stays(a, /on no remote/);
+});
+
+test('w11050: a folder remote that lacks the history before its tips vouches for what it has', async (t) => {
+  const { root, a, b, stays, goes } = place(t);
+  git(a, 'push', '-q', 'origin', 'side');
+  const thin = path.join(root, 'thin.git');
+  git(root, 'clone', '-q', '--bare', '--depth', '1', '-b', 'side', `file://${b.replace(/\\/g, '/').replace(/^(?=[a-z]:)/i, '/')}`, thin);
+  git(a, 'remote', 'set-url', 'origin', thin);
+  await stays(a, /2 commits on no remote/, 'it has the last commit alone');
+  // One that borrows its objects from a folder that is gone has none.
+  const lent = path.join(root, 'lent.git');
+  git(root, 'clone', '-q', '--bare', '--shared', b, lent);
+  git(lent, 'remote', 'remove', 'origin');
+  git(a, 'remote', 'set-url', 'origin', lent);
+  await goes(a);
+  fs.renameSync(b, `${b}-gone`);
+  await stays(a, /2 commits on no remote/);
+});
+
+test('w11050: a clone of a shallow folder goes: the folder has all the clone has', async (t) => {
+  const { root, s, b, goes } = place(t);
+  const url = (p: string) => `file://${p.replace(/\\/g, '/').replace(/^(?=[a-z]:)/i, '/')}`;
+  git(b, 'update-ref', 'refs/heads/main', git(b, 'commit-tree', '-p', 'main', '-m', 'two', 'main^{tree}'));
+  const thin = path.join(root, 'thin.git');
+  git(root, 'clone', '-q', '--bare', '--depth', '1', url(b), thin);
+  git(thin, 'remote', 'remove', 'origin');
+  const c = path.join(s, 'c');
+  git(s, 'clone', '-q', url(thin), c);
+  await goes(c);
+});
+
+test('w11050: a damaged bundle counts for nothing', async (t) => {
+  const { root, s, a, goes, stays } = place(t);
+  const whole = path.join(root, 'whole.bundle');
+  git(a, 'bundle', 'create', '-q', whole, '--all');
+  const c = path.join(s, 'c');
+  git(s, 'clone', '-q', '-b', 'side', whole, c);
+  await goes(c);
+  const bytes = fs.readFileSync(whole);
+  fs.writeFileSync(whole, bytes.subarray(0, bytes.length - 60));
+  await stays(c, /2 commits on no remote/, 'cut short');
+  bytes[bytes.length - 40]! ^= 1;
+  fs.writeFileSync(whole, bytes);
+  await stays(c, /2 commits on no remote/, 'one bit changed');
+});
+
+test('w11050: what a network remote is known to hold still counts: a push turned off, pull requests, cargo\'s copies', async (t) => {
+  const { s, a, b, sha, goes, stays } = place(t);
+  noGithub(t);
+  git(a, 'remote', 'remove', 'origin');
+  git(a, 'remote', 'add', 'origin', 'https://127.0.0.1:1/x/y');
+  git(a, 'update-ref', 'refs/remotes/origin/side', sha);
+  git(a, 'remote', 'set-url', '--push', 'origin', 'no_push');
+  await goes(a);
+  // A pushurl that is a path was somewhere to push to.
+  git(a, 'remote', 'set-url', '--push', 'origin', path.join(s, 'gone.git'));
+  await stays(a, /on no remote/);
+  const db = path.join(s, 'home', 'git', 'db', 'dep-0a1b2c3d4e5f6071');
+  git(s, 'init', '-q', '--bare', db);
+  git(db, 'fetch', '-q', b, '+HEAD:refs/remotes/origin/HEAD');
+  await goes(db);
+  git(db, 'update-ref', 'refs/heads/mine', git(db, 'commit-tree', '-m', 'mine', 'refs/remotes/origin/HEAD^{tree}'));
+  await stays(db, /1 commit of branch mine on no remote/);
+});
+
+test('w11050: a folder that dropped a merged branch: its own GitHub is asked', async (t) => {
+  const { a, b, sha, stays, goes } = place(t, false);
+  noGithub(t);
+  git(a, 'push', '-q', 'origin', 'side');
+  git(b, 'remote', 'add', 'origin', 'https://github.com/x/y');
+  git(b, 'branch', '-D', 'side');
+  await stays(a, /on no remote/);
+  setGithubContains(async (_s, x) => x === sha);
+  await goes(a);
+});
+
+test('w11050: a submodule git folder whose host does not answer goes when GitHub has its commits', async (t) => {
+  const { root, s, b, stays, goes } = place(t);
+  noGithub(t);
+  const sup = path.join(root, 'sup');
+  git(root, 'init', '-q', '-b', 'main', sup);
+  git(sup, 'submodule', 'add', '-q', b, 'sub');
+  git(sup, 'commit', '-q', '-m', 'sub');
+  const c = path.join(s, 'c');
+  git(s, 'clone', '-q', '--recurse-submodules', sup, c);
+  git(c, 'submodule', 'deinit', '-q', '-f', 'sub');
+  const gd = path.join(c, '.git', 'modules', 'sub');
+  const g = (...x: string[]) => git(gd, '--git-dir=.', ...x);
+  const x = g('commit-tree', '-m', 'off every branch', 'refs/remotes/origin/main^{tree}');
+  g('update-ref', 'refs/tags/v1', x);
+  g('config', 'remote.origin.url', 'https://github.invalid/x/y');
+  g('config', '--add', 'remote.origin.url', 'https://github.com/x/y');
+  await stays(c, /submodule git folder .*on no remote/);
+  setGithubCommitExists(async () => true);
+  await goes(c);
+});
