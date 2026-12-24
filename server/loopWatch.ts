@@ -41,6 +41,9 @@ export function linkBeat(now: number, lastBeat: number, lastHeard: number, every
   return now - lastHeard > deadMs ? 'dead' : 'ping';
 }
 
+/** w10772: ping rounds a page is not judged while its ping has not left the portal (a minute, at SOCKET_PING_MS). */
+const UNSENT_ROUNDS = 4;
+
 /**
  * The heartbeat of the pages' sockets (w10772): each beat drops the ones that did not answer the last ping, and pings the rest.
  * A beat that came late pings and judges nobody, as machines.ts does for its links (w1377): the pongs that came during the
@@ -53,6 +56,8 @@ export class PageBeat<C extends object> {
   private alive = new WeakSet<C>();
   /** Silent at the last round that judged. */
   private silent = new WeakSet<C>();
+  /** w10772: sockets whose ping has not left the portal, with the rounds it has waited. */
+  private unsent = new WeakMap<C, number>();
   private everyMs: number;
   private lastBeat: number;
   private slackMs: number;
@@ -68,12 +73,19 @@ export class PageBeat<C extends object> {
     this.silent.delete(c);
   }
 
-  /** `spared`: a silent socket not to judge yet (its first state is still on its way). Answers whether the beat came late. */
-  beat(sockets: Iterable<C>, on: { ping: (c: C) => void; drop: (c: C) => void; spared: (c: C) => boolean }, now = Date.now()): boolean {
+  /**
+   * `spared`: a silent socket not to judge yet (its first state is still on its way). `ping` calls `sent` once the ping is
+   * written out: it waits behind the messages being compressed for that page, so on a busy portal every page's ping can be
+   * late at once, and a page cannot answer a ping it never got (w10772). Such a page is not judged for UNSENT_ROUNDS rounds;
+   * after them it is, so a dead connection whose buffer is full still goes. Answers whether the beat came late.
+   */
+  beat(sockets: Iterable<C>, on: { ping: (c: C, sent: () => void) => void; drop: (c: C) => void; spared: (c: C) => boolean }, now = Date.now()): boolean {
     const late = beatWasLate(now, this.lastBeat, this.everyMs, this.slackMs);
     this.lastBeat = now;
     for (const c of sockets) {
-      if (!late) {
+      const waited = this.unsent.get(c);
+      if (waited !== undefined) this.unsent.set(c, waited + 1);
+      if (!late && (waited === undefined || waited >= UNSENT_ROUNDS)) {
         if (!this.alive.has(c) && !on.spared(c)) {
           if (this.silent.has(c)) {
             on.drop(c);
@@ -83,9 +95,17 @@ export class PageBeat<C extends object> {
         }
         this.alive.delete(c);
       }
-      on.ping(c);
+      if (waited === undefined) this.unsent.set(c, 0);
+      on.ping(c, () => this.unsent.delete(c));
     }
     return late;
+  }
+
+  /** How many of `sockets` still wait for a ping of an earlier round to leave the portal. */
+  waiting(sockets: Iterable<C>): number {
+    let n = 0;
+    for (const c of sockets) if ((this.unsent.get(c) ?? 0) > 0) n++;
+    return n;
   }
 }
 

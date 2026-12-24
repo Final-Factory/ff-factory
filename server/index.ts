@@ -4853,7 +4853,7 @@ function sendStream(req: http.IncomingMessage, res: http.ServerResponse, f: Stre
 const pageBeat = new PageBeat<WebSocket>(SOCKET_PING_MS);
 setInterval(() => {
   const late = pageBeat.beat(clients.keys(), {
-    ping: (c) => c.ping(),
+    ping: (c, sent) => c.ping(undefined, undefined, sent),
     spared: (c) => (firstStateUntil.get(c) ?? 0) > Date.now(),
     drop: (c) => {
       clients.delete(c);
@@ -4862,6 +4862,8 @@ setInterval(() => {
     },
   });
   if (late && clients.size) console.warn('pages: the ping round came late (the event loop was blocked); no page is dropped on it (w10772)');
+  const waiting = pageBeat.waiting(clients.keys());
+  if (waiting) console.warn(`pages: the last ping to ${waiting} of ${clients.size} page(s) has not left the portal yet (queued behind their messages); not judged on it (w10772)`);
   broadcast({ type: 'ping' });
 }, SOCKET_PING_MS);
 
