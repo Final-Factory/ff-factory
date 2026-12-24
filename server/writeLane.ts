@@ -311,6 +311,8 @@ export class WriteLane {
         const began = this.pump();
         if (this.queue.some((e) => e.posted)) this.lane.take(wait);
         else if (!began) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(wait, 50)); // refused ones, until their next try
+        // Time a try spends held by the disk is not time it was refused.
+        if (refused !== undefined) refused += Math.max(0, performance.now() - now - 1000);
       }
     } finally {
       this.holding = outer;

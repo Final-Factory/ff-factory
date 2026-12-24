@@ -229,17 +229,16 @@ test('w11167: files that stay refused, each try slow, keep no other write from t
   return lane.idle();
 });
 
-test('w11167: a disk that held a line for long and then refused it once still gets it at a stop', { timeout: 60_000 }, async (t) => {
+test('w11167: a line refused, then held for long and refused again still lands at a stop: held is not refused', { timeout: 60_000 }, async (t) => {
   const d = folder(t);
   const thread = path.join(d, 'thread.mjs');
   fs.writeFileSync(thread, `
 const { FILE_WRITES } = await import(${here('fileWriteOps.ts')});
 const { serveChecks } = await import(${here('checkLane.ts')});
-let first = true;
+let tries = 0;
 serveChecks({ appendLines: (...a) => {
-  if (first) {
-    first = false;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 11_000);
+  if (++tries <= 2) {
+    if (tries === 2) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 11_000);
     throw Object.assign(new Error('busy'), { code: 'EBUSY' });
   }
   return FILE_WRITES.appendLines(...a);
