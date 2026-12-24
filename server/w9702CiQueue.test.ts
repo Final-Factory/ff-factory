@@ -15,8 +15,8 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_FRONT_DEFAULT, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, RECHECK_ALONE_MS, admitRetryMs, ciEarlyConflictFrontLimit, ciQueueConflictsMode, ciQueueScaleMode, heldBackText, heldSinceOf, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
-import { repoCi, type ActionsRun, type ActionsRunner } from './repoCi.ts';
+import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_FRONT_DEFAULT, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, RECHECK_ALONE_MS, admitRetryMs, ciEarlyConflictFrontLimit, ciOnceGreenFirstOn, ciQueueConflictsMode, ciQueueScaleMode, heldBackText, heldSinceOf, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
+import { onceGreen, repoCi, type ActionsRun, type ActionsRunner } from './repoCi.ts';
 import { gatesOf } from '../shared/blockers.ts';
 import { isTemporaryGithubError, type Runner } from './githubTokens.ts';
 import type { Config } from './config.ts';
@@ -238,7 +238,7 @@ class FakeGitHub {
 /** w10890: what the wait watcher's harness needs changed: why a worker cannot run, and its CI reads failing. */
 const world: { away?: string; ciFails?: boolean; health?: object; merged: string[] } = { merged: [] };
 
-async function setup(t: { after: (fn: () => void | Promise<void>) => void }, repo = repoCi(FFU)!, floor = 0, conflictsMode?: () => unknown, earlyConflictFront?: () => unknown) {
+async function setup(t: { after: (fn: () => void | Promise<void>) => void }, repo = repoCi(FFU)!, floor = 0, conflictsMode?: () => unknown, earlyConflictFront?: () => unknown, onceGreenFirst?: () => unknown) {
   Object.assign(world, { away: undefined, ciFails: undefined, health: undefined, merged: [] });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w9702-'));
   const cfg = {
@@ -290,7 +290,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, rep
     if (r.status === 'completed') return { done: true, ...(r.conclusion === 'success' ? { green: true as const } : { failed: 'ci: failure' }), text: `CI on ${ref} finished: ${r.conclusion}`, head };
     return { done: false, text: `1 of 1 workflow runs on ${ref} still ${r.status}`, head };
   };
-  let queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners, floor, ...(conflictsMode ? { conflictsMode } : {}), ...(earlyConflictFront ? { earlyConflictFront } : {}) });
+  let queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners, floor, ...(conflictsMode ? { conflictsMode } : {}), ...(earlyConflictFront ? { earlyConflictFront } : {}), ...(onceGreenFirst ? { onceGreenFirst } : {}) });
   const newWatch = (skipHeld = false) => new BlockerWatch({
     store, orchestrators: o, now: () => now,
     ci: ciRead,
@@ -1022,6 +1022,116 @@ test('w10758 watch: backfills admission conflict from next held-back PR in same 
   assert.deepEqual(s.gh.reran, [13], 'clean #103 was backfilled immediately in the same look');
   assert.equal(queueState(s)?.counts?.conflictBackfills, 1);
 });
+
+test('w10758 order: a once-green pull request goes ahead of older first gates of its priority, never of a higher one, and the oldest keeps every 4th place', () => {
+  const first = cand(`${FFU}#1`, 'normal', -90, { queued: false });
+  const first2 = cand(`${FFU}#2`, 'normal', -80, { queued: false });
+  const green = cand(`${FFU}#3`, 'normal', -10, { queued: false, onceGreen: true });
+  const high = cand(`${FFU}#4`, 'high', -5, { queued: false });
+  const all = [first, first2, green, high];
+  assert.deepEqual(queueOrder(all, 0).map((c) => c.pr), [4, 3, 1, 2]);
+  assert.deepEqual(queueOrder(all, ADMIT_OLDEST_EVERY - 1).map((c) => c.pr), [1, 4, 3, 2]);
+  assert.equal(ciOnceGreenFirstOn(undefined), true);
+  assert.equal(ciOnceGreenFirstOn('off'), false);
+});
+
+test('w10758 plan: queued rechecks do not use up the place of those held back; one admitted run waiting for a runner does', () => {
+  const rec = cand(`${FFU}#1`, 'normal', -20, { run: 1, recheck: true });
+  const frantic = cand(`${FFU}#2`, 'frantic', -15, { run: 2 });
+  const first = cand(`${FFU}#3`, 'normal', -90, { run: 3, queued: false });
+  const green = cand(`${FFU}#4`, 'normal', -30, { run: 4, queued: false, onceGreen: true });
+  const base = { idle: 0, otherQueued: 0, pending: 0, jobs: 1, recheckExclusive: true };
+  const admits = (cands: QueueCand[], aloneFor?: number) =>
+    queuePlan({ ...base, cands, franticFor: FRANTIC_ALONE_MS, recheckFor: RECHECK_ALONE_MS, ...(aloneFor === undefined ? {} : { aloneFor }) }).admit.map((c) => c.pr);
+
+  // With a frantic run and a recheck both queued: nothing before the limit, then one place, and it goes to the once-green one.
+  assert.deepEqual(admits([rec, frantic, first, green], FRANTIC_ALONE_MS - 1), []);
+  assert.deepEqual(admits([rec, frantic, first, green], FRANTIC_ALONE_MS), [4]);
+  assert.deepEqual(admits([rec, frantic, first, green]), [], 'switched off: the recheck uses the place up');
+
+  const oldest = queuePlan({ ...base, cands: [rec, frantic, first, green], aloneFor: FRANTIC_ALONE_MS, admittedSoFar: ADMIT_OLDEST_EVERY - 1 });
+  assert.deepEqual(oldest.admit.map((c) => c.pr), [3], "every 4th place is the oldest's");
+
+  // The same with rechecks alone, at their own limit.
+  assert.deepEqual(admits([rec, first, green], RECHECK_ALONE_MS - 1), []);
+  assert.deepEqual(admits([rec, first, green], RECHECK_ALONE_MS), [4]);
+
+  // One at a time: the one admitted before still waits for its runner.
+  const waiting = cand(`${FFU}#5`, 'normal', -60, { run: 5, admitted: true });
+  assert.deepEqual(admits([rec, frantic, first, green, waiting], FRANTIC_ALONE_MS), []);
+  assert.deepEqual(admits([rec, first, green, waiting], RECHECK_ALONE_MS), []);
+});
+
+test('w10758: onceGreen follows only GitHub\'s merges of the trunk back to a passed gate', async () => {
+  const gh = new FakeGitHub();
+  const c = repoCi(FFU)!;
+  const done = (id: number, head: string, conclusion: string) => gh.gate(id, head, 'completed', { conclusion });
+  gh.merges.set('mergedb', 'mergeda');
+  gh.merges.set('mergeda', 'own1111');
+  done(1, 'own1111', 'success');
+  done(2, 'mergeda', 'cancelled');
+  assert.equal(await onceGreen(gh.gh, c, 'mergedb'), true, 'through a held-back run');
+  assert.equal(await onceGreen(gh.gh, c, 'f00f00f'), false, "a worker's own commit is a first gate");
+  done(3, 'mergeda', 'failure');
+  assert.equal(await onceGreen(gh.gh, c, 'mergedb'), false, 'its content failed on a later trunk');
+  gh.readFails = /commits/;
+  await assert.rejects(onceGreen(gh.gh, c, 'mergedb'), /502/);
+});
+
+/** #101 (oldest) and #102 first gates, #103 (youngest) a merge of the trunk on a commit that passed, whose wait lost its mark: all held back. */
+async function heldOnceGreen(t: Parameters<typeof setup>[0], mode: () => unknown) {
+  const s = await setup(t, repoCi(FFU)!, 0, undefined, undefined, mode);
+  s.gh.pool(0, 2);
+  s.waiter('w0', 100, 'aaa0000', 'frantic', -5);
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -30);
+  s.waiter('w3', 103, 'merged3', 'normal', -20);
+  s.gh.merges.set('merged3', 'own3333');
+  s.gh.gate(9, 'own3333', 'completed', { conclusion: 'success' });
+  for (const [i, h] of ['aaa0000', 'aaa1111', 'bbb2222', 'merged3'].entries()) s.gh.gate(10 + i, h);
+  await s.run(1, 1);
+  assert.deepEqual(s.gh.cancelled.sort(), [11, 12, 13]);
+  return s;
+}
+const starts = (s: Awaited<ReturnType<typeof setup>>, id: number) => (s.gh.runs.find((r) => r.id === id)!.status = 'in_progress');
+
+test('w10758 watch: a held-back pull request that passed before is started first, and "off" starts the oldest', async (t) => {
+  const on = await heldOnceGreen(t, () => undefined);
+  assert.equal(queueState(on)?.entries.find((e) => e.ref === `${FFU}#103`)?.onceGreen, true);
+  starts(on, 10);
+  await on.run(2, 2);
+  assert.deepEqual(on.gh.reran, [13]);
+});
+
+test('w10758 watch: ciOnceGreenFirst "off" starts the oldest and reads nothing for it', async (t) => {
+  const off = await heldOnceGreen(t, () => 'off');
+  assert.equal(queueState(off)?.entries.find((e) => e.ref === `${FFU}#103`)?.onceGreen, undefined);
+  starts(off, 10);
+  await off.run(2, 2);
+  assert.deepEqual(off.gh.reran, [11]);
+});
+
+for (const mode of ['on', 'off'] as const)
+  test(`w10758 watch: frantic runs and rechecks taking turns ${mode === 'on' ? 'still leave a place after 45 min' : 'keep the rest out ("off")'}`, async (t) => {
+    const s = await heldOnceGreen(t, () => mode);
+    // From minute 20 the frantic run has started and a recheck waits instead; from minute 40 another frantic run waits too.
+    s.waiter('w4', 104, 'ddd4444', 'normal', -10);
+    const w = s.store.work.get('w4')!;
+    w.blocked = { ...w.blocked!, mergeOnGreen: { head: 'ddd4444', report: 'DONE: w4', session: 's-w4', recheck: true } };
+    s.store.putWork(w);
+    for (let m = 2; m <= 60; m++) {
+      if (m === 20) {
+        s.gh.gate(14, 'ddd4444');
+        starts(s, 10);
+      }
+      if (m === 40) {
+        s.waiter('w5', 105, 'eee5555', 'frantic', 39);
+        s.gh.gate(15, 'eee5555');
+      }
+      await s.run(m, m);
+    }
+    assert.deepEqual(s.gh.reran, mode === 'on' ? [13] : []);
+  });
 
 test('w10758: ciEarlyConflictFrontLimit defaults to 0 (uncapped) and accepts off, on (5), or 1..50', () => {
   assert.equal(ciEarlyConflictFrontLimit(undefined), 0);

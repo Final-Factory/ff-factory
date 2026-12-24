@@ -3710,6 +3710,8 @@ export interface CiQueueEntry {
   lastEarlyWakeAt?: string;
   /** w10750: how many times this PR was passed over at admission due to file overlap with an in-flight PR (capped by CONFLICT_PASSOVER_MAX). */
   passovers?: number;
+  /** w10758: its own content passed its gate before and only the trunk was merged in since (absent: not read yet). */
+  onceGreen?: boolean;
   /** w10856: tries to start it that GitHub failed with a temporary error (a 5xx, a timeout, a rate limit) since it last ran. */
   tries?: number;
   /** w10856: when it is tried again after such an error (ISO); others go first until then, and it keeps its place. */
@@ -3742,6 +3744,8 @@ export interface CiQueueState {
   franticSince?: string;
   /** w10758: since when, without a break, a queued recheck has held fresh non-frantic runs out of GitHub's queue (ISO). */
   recheckSince?: string;
+  /** w10758: since when, without a break, frantic runs, trunk fixes or queued rechecks have had the places alone (ISO). */
+  aloneSince?: string;
   /** The last look that read the runners and runs (for the listing; the fail-open goes by looks that failed, not by its age: w10845). */
   lookedAt?: string;
   /** w10750: last trunk tip SHA observed by the queue, for early conflict re-checks after merges. */

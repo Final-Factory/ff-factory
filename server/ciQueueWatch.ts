@@ -4,8 +4,8 @@
 // held-back ones as runners free, on today's trunk. Never throws; a failed read does nothing this look (fail open).
 import type { CiQueueCancel, CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
 import { isTemporaryGithubError, type Runner } from './githubTokens.ts';
-import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_BUDGET_PER_LOOK, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, QUEUE_LOOK_MS, admitRetryMs, cancelOf, ciEarlyConflictFrontLimit, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, needsPool, heldSinceOf, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing } from './ciQueue.ts';
-import { REPO_CI, behindTrunk, cancelRun, isTrunkMergeOf, orgRunners, prFilePaths, prHead, prMergeable, prOfRun, rerunRun, reservedRunners, runJobs, runOf, runsOfHead, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
+import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_BUDGET_PER_LOOK, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, ONCE_GREEN_READS_PER_LOOK, QUEUE_LOOK_MS, admitRetryMs, cancelOf, ciEarlyConflictFrontLimit, ciOnceGreenFirstOn, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, needsPool, heldSinceOf, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing } from './ciQueue.ts';
+import { REPO_CI, behindTrunk, cancelRun, isTrunkMergeOf, onceGreen, orgRunners, prFilePaths, prHead, prMergeable, prOfRun, rerunRun, reservedRunners, runJobs, runOf, runsOfHead, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
 import { isRevertBranch } from './trunkHold.ts';
 
 /** One request's CI wait on a pull request of a queue repo, as the ledger has it. */
@@ -56,6 +56,8 @@ export interface CiQueueWatchDeps {
   scaleMode?: () => unknown;
   /** w10758: live config ciEarlyConflictFront ('off' | 'on' | 1..50; unset = 'off' uncapped). */
   earlyConflictFront?: () => unknown;
+  /** w10758: live config ciOnceGreenFirst ('on' | 'off'; unset = 'on'). */
+  onceGreenFirst?: () => unknown;
 }
 
 /** Max cached PR file-path lists kept in memory (keyed by repo#pr@head). */
@@ -93,6 +95,8 @@ export class CiQueueWatch {
   private justFinished = new Set<string>();
   /** w10758: last observed idle runner count per repo (lower-case), used by GroupedRecheck to avoid holding lone PRs when idle. */
   private lastPoolIdle = new Map<string, number>();
+  /** w10758: whether a head's own content passed its gate before (readOnceGreen). */
+  private onceGreenHeads = new Map<string, boolean>();
   private d: CiQueueWatchDeps;
 
   constructor(d: CiQueueWatchDeps) {
@@ -426,8 +430,15 @@ export class CiQueueWatch {
       s.recheckSince = prev?.recheckSince ?? iso(now);
     }
     const recheckFor = s.recheckSince ? now - Date.parse(s.recheckSince) : 0;
+    const onceGreenFirst = ciOnceGreenFirstOn(this.d.onceGreenFirst?.());
+    if (onceGreenFirst) {
+      await this.readOnceGreen(gh, c, s, cands);
+      if (cands.some((x) => leads(x) && !x.held) || (scaleMode === 'on' && hasQueuedRecheck)) s.aloneSince = prev?.aloneSince ?? iso(now);
+    }
+    const aloneFor = s.aloneSince ? now - Date.parse(s.aloneSince) : 0;
     const plan = queuePlan({
       cands,
+      ...(onceGreenFirst ? { aloneFor } : {}),
       franticFor,
       recheckExclusive: scaleMode === 'on',
       recheckFor,
@@ -475,6 +486,7 @@ export class CiQueueWatch {
         run: x.run,
         since: iso(x.since),
         why: 'queue',
+        ...(x.onceGreen !== undefined ? { onceGreen: x.onceGreen } : {}),
         ...(hist ? { earlyWakes: hist.wakes, ...(hist.lastAt ? { lastEarlyWakeAt: hist.lastAt } : {}) } : {}),
       };
       s.entries = [...s.entries.filter((y) => y.ref.toLowerCase() !== x.ref.toLowerCase()), e];
@@ -580,6 +592,28 @@ export class CiQueueWatch {
     }
     if (!dry || plan.cancel.length || prev?.lookedAt === undefined || now - Date.parse(prev.lookedAt) > 5 * 60_000) this.d.ledger.putCiQueue(c.repo, s);
     if (plan.cancel.length || plan.admit.length || earlyCaught > 0) this.log(queueLine(c.repo, s, c.queue.mode));
+  }
+
+  /**
+   * w10758: marks the candidates whose own content passed its gate before. The answer is kept by head, and on the entry (a
+   * merge of the trunk does not change it), so each is read once. One GitHub cannot answer for now is ordered as a first gate.
+   */
+  private async readOnceGreen(gh: Runner, c: RepoCi, s: CiQueueState, cands: QueueCand[]): Promise<void> {
+    let reads = 0;
+    for (const x of [...cands].sort((a, b) => a.since - b.since)) {
+      if (!x.pr || x.trunkFix || x.recheck || x.admitted) continue;
+      const e = s.entries.find((y) => y.ref.toLowerCase() === x.ref.toLowerCase() && sameSha(y.head, x.head));
+      let green = e?.onceGreen ?? this.onceGreenHeads.get(x.head);
+      if (green === undefined && reads < ONCE_GREEN_READS_PER_LOOK) {
+        reads++;
+        green = await onceGreen(gh, c, x.head).catch(() => undefined);
+      }
+      if (green === undefined) continue;
+      if (this.onceGreenHeads.size >= PR_FILES_CACHE_MAX) this.onceGreenHeads.clear();
+      this.onceGreenHeads.set(x.head, green);
+      if (e) e.onceGreen = green;
+      x.onceGreen = green;
+    }
   }
 
   /** w10856: `e` stays held back at its place after a temporary GitHub error, tried again after admitRetryMs. */

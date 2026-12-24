@@ -426,6 +426,12 @@ export interface Config {
    */
   ciQueueScale?: 'off' | 'poll-only' | 'on';
   /**
+   * w10758 (server/ciQueue.ts, server/ciQueueWatch.ts): "on" (unset) puts a held-back pull request that passed its gate
+   * before, with only the trunk merged in since, ahead of first gates of its priority, and gives those held back one place
+   * once frantic runs and rechecks together have had them all for 30 to 45 min; "off" puts back the order before it. Read live.
+   */
+  ciOnceGreenFirst?: 'off' | 'on';
+  /**
    * w10758 (server/ciMetricsDaily.ts): alert lothsahn's FF Factory chat when gates per merged PR rises while the FFU
    * PR backlog grows ("on" unset = enabled; "off" = disabled at once). Read live.
    */

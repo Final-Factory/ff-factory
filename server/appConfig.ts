@@ -116,6 +116,7 @@ export const SETTABLE_KEYS = [
   // "on" (unset: O(1) held-back poll skip + immediate merge on green + recheck-first admission + conflict backfill),
   // "poll-only" (O(1) held-back poll skip only) or "off" (disabled: the recovery switch); null puts back "on".
   'ciQueueScale',
+  'ciOnceGreenFirst',
   // w10758: alert lothsahn's FF Factory chat when gates per merged PR rises while the PR backlog grows ("on" unset; "off" disables at once).
   'ciDeathSpiralAlert',
   // w10758: grouped repeat check (K=2) for already-green PRs needing pre-merge freshness rechecks ("off" unset; "on" enables, "off" disables at once).
@@ -275,7 +276,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciDeathSpiralAlert', 'ciGroupedRecheck', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'lightFolderCap', 'folderSaves']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciGroupedRecheck', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'lightFolderCap', 'folderSaves']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -740,6 +741,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'poll-only' || value === 'off') return value;
       throw new Error('ciQueueScale is "on" (O(1) held-back poll skip + immediate merge on green + recheck-first admission + conflict backfill), "poll-only" (held-back poll skip only) or "off" (disabled: the recovery switch); null puts back "on" (w10758)');
+    }
+    case 'ciOnceGreenFirst': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'off') return value;
+      throw new Error('ciOnceGreenFirst is "on" (a held-back pull request that passed its gate before goes ahead of first gates of its priority, and those held back get a place at least every 30 to 45 min) or "off" (the order before it: the recovery switch); null puts back "on" (w10758)');
     }
     case 'ciDeathSpiralAlert': {
       if (value === undefined || value === null) return undefined;
@@ -1371,6 +1377,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'lightSweepLeft') cfg.lightSweepLeft = v as 'off' | 'warn' | 'on' | undefined;
   else if (key === 'ciQueueConflicts') cfg.ciQueueConflicts = v as 'off' | 'early' | 'on' | undefined;
   else if (key === 'ciQueueScale') cfg.ciQueueScale = v as 'off' | 'poll-only' | 'on' | undefined;
+  else if (key === 'ciOnceGreenFirst') cfg.ciOnceGreenFirst = v as 'off' | 'on' | undefined;
   else if (key === 'ciDeathSpiralAlert') cfg.ciDeathSpiralAlert = v as 'off' | 'on' | undefined;
   else if (key === 'ciGroupedRecheck') cfg.ciGroupedRecheck = v as 'off' | 'on' | undefined;
   else if (key === 'ciEarlyConflictFront') cfg.ciEarlyConflictFront = v as 'off' | 'on' | number | undefined;

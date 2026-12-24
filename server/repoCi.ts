@@ -314,9 +314,36 @@ export async function prHead(gh: Runner, c: RepoCi, pr: number): Promise<{ head:
  * `from` as its first parent. A push of anyone's own is not, so it is never taken for the queue's.
  */
 export async function isTrunkMergeOf(gh: Runner, c: RepoCi, head: string, from: string): Promise<boolean> {
+  const first = await trunkMergeBase(gh, c, head);
+  return !!first && !!from && first.startsWith(from.toLowerCase());
+}
+
+/** w10758: the commit GitHub merged the trunk into to make `head`; undefined when `head` is anyone's own commit. */
+export async function trunkMergeBase(gh: Runner, c: RepoCi, head: string): Promise<string | undefined> {
   const j = await ghJson<{ committer?: { login?: string } | null; commit?: { message?: string }; parents?: { sha: string }[] }>(gh, [`repos/${c.repo}/commits/${head}`]);
   const first = j.parents?.[0]?.sha.toLowerCase();
-  return j.committer?.login === 'web-flow' && j.parents?.length === 2 && !!first && !!from && first.startsWith(from.toLowerCase()) && !!j.commit?.message?.startsWith(`Merge branch '${c.trunk}' into `);
+  return j.committer?.login === 'web-flow' && j.parents?.length === 2 && first && j.commit?.message?.startsWith(`Merge branch '${c.trunk}' into `) ? first : undefined;
+}
+
+/** w10758: how many merges of the trunk `onceGreen` follows back from a head. */
+const ONCE_GREEN_STEPS = 8;
+
+/**
+ * w10758: whether the pull request's own content at `head` has passed its gate before: only GitHub's merges of the trunk lie
+ * between `head` and a commit whose pull request gate succeeded, and no gate of that content failed since. Read from GitHub,
+ * so it holds however the wait lost its mark. It decides the queue's order only: the run on today's trunk is still made.
+ */
+export async function onceGreen(gh: Runner, c: RepoCi, head: string): Promise<boolean> {
+  let at = head;
+  for (let i = 0; i < ONCE_GREEN_STEPS; i++) {
+    const from = await trunkMergeBase(gh, c, at);
+    if (!from) return false;
+    const gates = (await runsOfHead(gh, c, from)).filter((r) => r.event === 'pull_request' && workflowOf(r) === c.gateWorkflow);
+    if (gates.some((r) => r.conclusion === 'failure')) return false;
+    if (gates.some((r) => r.conclusion === 'success')) return true;
+    at = from;
+  }
+  return false;
 }
 
 /**

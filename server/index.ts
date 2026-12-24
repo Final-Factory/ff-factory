@@ -1830,6 +1830,7 @@ const ciQueue = new CiQueueWatch({
   ledger: agents.orchestrators,
   gh: (repo) => ghRunner(undefined, `w9702 CI queue on ${repo}`),
   conflictsMode: () => cfg.ciQueueConflicts,
+  onceGreenFirst: () => cfg.ciOnceGreenFirst,
   scaleMode: () => cfg.ciQueueScale,
   earlyConflictFront: () => cfg.ciEarlyConflictFront,
 });

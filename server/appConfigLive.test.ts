@@ -59,6 +59,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   lightSweepLeft: 'off',
   ciQueueConflicts: 'off',
   ciQueueScale: 'off',
+  ciOnceGreenFirst: 'off',
   ciDeathSpiralAlert: 'off',
   ciGroupedRecheck: 'on',
   ciEarlyConflictFront: 5,
