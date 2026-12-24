@@ -46,7 +46,7 @@ test('w10801: findMatchingInstance matches by appDir, port, or project name', (t
   assert.equal(findMatchingInstance(list, { project: 'nope', appDir: path.join(dir, 'unknown') }), undefined);
 });
 
-test('w10801: CellUpdater spawns detached update-all --only <cell> --immediate and respects cooldown', () => {
+test('w10801: CellUpdater spawns detached update-all --only <cell> --immediate and respects cooldown', async () => {
   const spawned: Array<{ node: string; args: string[]; cwd: string }> = [];
   const logs: string[] = [];
   let clock = 100_000;
@@ -68,7 +68,7 @@ test('w10801: CellUpdater spawns detached update-all --only <cell> --immediate a
     },
   });
 
-  const r1 = updater.trigger({ sha: 'abcdef1234567', immediate: true });
+  const r1 = await updater.trigger({ sha: 'abcdef1234567', immediate: true });
   assert.equal(r1.status, 200);
   assert.equal(r1.body.ok, true);
   assert.equal(r1.body.triggered, true);
@@ -86,7 +86,7 @@ test('w10801: CellUpdater spawns detached update-all --only <cell> --immediate a
 
   // Within cooldown: no duplicate spawn.
   clock += 5_000;
-  const r2 = updater.trigger({ sha: 'abcdef1234567' });
+  const r2 = await updater.trigger({ sha: 'abcdef1234567' });
   assert.equal(r2.status, 200);
   assert.equal(r2.body.triggered, false);
   assert.equal(r2.body.alreadyRunning, true);
@@ -94,7 +94,7 @@ test('w10801: CellUpdater spawns detached update-all --only <cell> --immediate a
 
   // After cooldown: spawns again.
   clock += 20_000;
-  const r3 = updater.trigger({ immediate: false });
+  const r3 = await updater.trigger({ immediate: false });
   assert.equal(r3.status, 200);
   assert.equal(r3.body.triggered, true);
   assert.equal(spawned.length, 2);
@@ -135,7 +135,7 @@ test('w10801: hub CellProxy.triggerAllCellUpdates signs POST /internal/cell-upda
           r.writeHead(status, { 'content-type': 'application/json' });
           r.end(JSON.stringify(body));
         },
-        cellUpdate: (body) => {
+        cellUpdate: async (body) => {
           received.push(body);
           return { status: 200, body: { ok: true, triggered: true, instance: 'lens-scout', pid: 9999 } };
         },

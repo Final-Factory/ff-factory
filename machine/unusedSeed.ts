@@ -20,11 +20,13 @@ import { hasCleanSuffix, renameAway } from '../server/renameAway.ts';
  * ones in force, do not take it over. Such a seed is as unread as any other, so it goes too, and the log line says so.
  */
 export type UnusedSeedMode = 'off' | 'warn' | 'on';
-export const UNUSED_SEED_DEFAULT: UnusedSeedMode = 'warn';
+export const UNUSED_SEED_DEFAULT: UnusedSeedMode = 'on';
 export const UNUSED_SEED_MS = 24 * 3600_000;
+/** The wait while the disk is low. Being wrong costs no more: another warm Library is there to seed from. */
+export const UNUSED_SEED_LOW_MS = 3600_000;
 export const UNUSED_SEED_FILE = 'unused-seed.json';
 
-/** daemon.json `unusedSeedMode`: "on" removes, "warn" only logs, "off" does neither (the way back). A value it does not know is "warn". */
+/** daemon.json `unusedSeedMode`: "on" removes, "warn" only logs, "off" does neither (the way back). Unset is "on". A value it does not know is "warn". */
 export function unusedSeedMode(v: unknown): UnusedSeedMode {
   if (v === undefined) return UNUSED_SEED_DEFAULT;
   const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
@@ -37,6 +39,8 @@ export function unusedSeedModeLine(v: unknown): string {
 
 export interface UnusedSeedDeps {
   root: string;
+  /** The disk is low: the shorter wait. */
+  low?: boolean;
   /** Where the "unused since" mark is kept: the daemon's own folder. */
   appDir: string;
   /** The pool settings the portal sent; undefined until it did (null: this machine has no pool). Read anew at each look. */
@@ -151,7 +155,8 @@ export async function judgeUnusedSeed(d: UnusedSeedDeps): Promise<Kept | { since
     fs.writeFileSync(file, JSON.stringify({ seed, id: seedIdentity(seed), since }));
   }
   const from = Math.max(since, written);
-  if (now - from < UNUSED_SEED_MS) return { keep: `unused only since ${new Date(from).toISOString()} (it goes after ${UNUSED_SEED_MS / 3600_000} h)` };
+  const wait = d.low ? UNUSED_SEED_LOW_MS : UNUSED_SEED_MS;
+  if (now - from < wait) return { keep: `unused only since ${new Date(from).toISOString()} (it goes after ${wait / 3600_000} h)` };
   // Its parent: a copy into it may name only that.
   const user = await d.user(path.dirname(seed)).catch((e) => `the running processes could not be read: ${(e as Error).message}`);
   if (user) return { keep: `a running process names it (${user.slice(0, 160)})` };

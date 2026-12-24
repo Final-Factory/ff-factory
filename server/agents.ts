@@ -1741,7 +1741,14 @@ export class Agents {
     // w3843: each session's first queued message, in one pass (a find over the queue for every session before: O(sessions x queue)).
     const queued = new Map<string, QueuedSend>();
     for (const x of this.sessions.queued()) if (!queued.has(x.id)) queued.set(x.id, x);
-    for (const s of this.store.sessions.values()) {
+    // w10866: a session outside activeSessions carries none of these fields (isDormantSession), so only the active ones and
+    // those that wait now can change. Every one of ~15k sessions was looked at on each queue change before.
+    const look = new Set(this.store.activeSessions.values());
+    for (const id of [...queued.keys(), ...this.waker.all().map((x) => x.sessionId)]) {
+      const s = this.store.sessions.get(id);
+      if (s) look.add(s);
+    }
+    for (const s of look) {
       const wake = this.waker.pending(s.id);
       const wakeAt = wake?.at;
       // Its note's start (w509): what the agent said it will check then.
@@ -2969,6 +2976,8 @@ export class Agents {
     if (isMidTurn(s)) throw new Error(`its worker ${sid} is running now`);
     const wait = lastArmedWait(this.store.readTranscript(sid), id);
     if ('why' in wait) throw new Error(wait.why);
+    // The transcript has no undelivered message: one from a person or an orchestrator may be a hold.
+    if ([...this.sessions.queued(), ...this.sessions.parked(sid)].some((q) => q.id === sid && q.from !== 'system')) throw new Error(`a message to its worker ${sid} waits to be delivered: read it first, the wait may not be what it wants now`);
     const head = await this.requeueHead(wait.ref, wait.head);
     const said = await this.declareBlocked(sid, { request: id, prs: [`ci:${wait.ref}`], head, merge_on_green: wait.report, what: wait.what });
     // Its place is by when its worker set it; the 6 h a run gets start now.
@@ -3926,15 +3935,27 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
   }
 
-  /** w5197: ffu row `w` started beside `clashes`: a line in its log, and each other open request's worker told once. */
+  /**
+   * w5197: ffu row `w` started beside `clashes`: a line in its log, and each other open request's worker told once. w10866:
+   * each is told in a loop turn of its own, after the start: a message to a worker reads the ledger and every session, and
+   * all of them inside start_agent held the loop 1.0 to 1.4 s on 2026-12-24. tellPrConflict reads the request again.
+   */
   private tellFfuShared(w: WorkItem, clashes: readonly FfuClash[]) {
     const lines = clashes.map(clashLine);
     this.orchestrators.noteOnRequest(w.id, `ffu files shared with work in flight (w5197), started anyway: ${lines.join('; ')}`);
     console.log(`ffu overlap check: ${w.id} shares files: ${lines.join('; ')}`);
-    for (const c of clashes) {
-      const peer = c.id && c.id !== w.id ? this.store.work.get(c.id) : undefined;
-      if (peer) this.orchestrators.tellPrConflict(peer.id, { mark: `ffu files shared with ${w.id} (w5197)`, text: peerFilesNote(w.id, c.files) });
-    }
+    const peers = clashes.filter((c) => c.id && c.id !== w.id);
+    const next = () => {
+      const c = peers.shift();
+      if (!c || this.closed) return;
+      try {
+        this.orchestrators.tellPrConflict(c.id!, { mark: `ffu files shared with ${w.id} (w5197)`, text: peerFilesNote(w.id, c.files) });
+      } catch (e) {
+        console.warn(`ffu overlap check: ${c.id} not told of ${w.id}: ${(e as Error).message}`);
+      }
+      if (peers.length) setImmediate(next);
+    };
+    setImmediate(next);
   }
 
   startWorker(req: { sandbox?: string; machine?: string; prompt: string; title?: string; model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string; small?: boolean; effort?: EffortLevel; permissionMode?: PermissionMode; from: 'human' | 'orchestrator'; requestedBy?: Requester; attachments?: AttachmentRef[]; workId?: string }) {

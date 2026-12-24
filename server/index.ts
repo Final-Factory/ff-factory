@@ -2592,7 +2592,7 @@ route('POST', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/update-cell', async
   const immediate = typeof body?.immediate === 'boolean' ? body.immediate : true;
   console.log(`w10801: ${by} triggered on-demand cell update for "${id}" (immediate=${immediate}${sha ? `, sha=${sha.slice(0, 9)}` : ''})`);
   const r = await cellProxy.triggerCellUpdate(id, { sha, immediate });
-  if (!r.ok) throw new HttpError(r.status === 404 ? 501 : 502, `cell update trigger failed (${r.status || 'unreachable'}): ${r.body}`);
+  if (!r.ok) throw new HttpError(r.oldCell ? 501 : 502, `cell update trigger failed (${r.status || 'unreachable'}): ${r.body}`);
   let detail: unknown;
   try {
     detail = JSON.parse(r.body);

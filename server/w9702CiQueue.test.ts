@@ -1381,6 +1381,26 @@ test('w10890: ci_hold requeue takes a wait cleared just after its admission at t
   assert.ok(b.heldUntil && b.at < b.heldUntil, 'its old place, and 6 h from now');
 });
 
+test("w10890: ci_hold requeue: a system notice the worker answered with the same wait does not count, a person's message does", async (t) => {
+  const s = await clearedW3(t);
+  const said = (text: string) => s.store.append('s-w3', { kind: 'result', ok: true, text, costUsd: 0, turns: 1, durationMs: 1 });
+  s.store.append('s-w3', { kind: 'user', text: '[ffu files shared with work in flight (w5197)] w9 just started', from: 'system' });
+  assert.match(await s.requeue('w3'), /left out: its worker was sent a message/, 'not answered');
+  said('Noted.\n\nw3: still open: blocked on CI on Final-Factory/ffu#1034');
+  assert.match(await s.requeue('w3'), /left out: its worker was sent a message/, 'answered with another wait');
+  said('Noted.\n\nw3: still open: blocked on CI on Final-Factory/ffu#103');
+  const sessions = (s.agents as unknown as { sessions: { queued: () => unknown[] } }).sessions;
+  const queued = sessions.queued;
+  sessions.queued = () => [{ id: 's-w3', from: 'orchestrator', text: 'do not merge' }];
+  assert.match(await s.requeue('w3'), /left out: a message to its worker s-w3 waits to be delivered/);
+  sessions.queued = queued;
+  assert.match(await s.requeue('w3'), /ffu#103 at ccc3333 is back in the CI queue, merge on green/);
+  const s2 = await clearedW3(t);
+  s2.store.append('s-w3', { kind: 'user', text: 'do not merge', from: 'human' });
+  s2.store.append('s-w3', { kind: 'result', ok: true, text: 'w3: still open: blocked on CI on Final-Factory/ffu#103', costUsd: 0, turns: 1, durationMs: 1 });
+  assert.match(await s2.requeue('w3'), /left out: its worker was sent a message/);
+});
+
 test('w10890: ci_hold requeue leaves out a worker that went on, a wait not merged on green, a conflict and a run the queue did not cancel', async (t) => {
   const s = await clearedW3(t);
   world.health = { conflict: { base: 'main' } };

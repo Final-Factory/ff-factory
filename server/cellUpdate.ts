@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -68,7 +68,7 @@ export interface CellUpdaterDeps {
   now?: () => number;
   cooldownMs?: number;
   /** Override updater discovery for unit tests. */
-  discover?: () => DiscoveredUpdater | { error: string; status: number };
+  discover?: () => DiscoveredUpdater | LookupFailure | Promise<DiscoveredUpdater | LookupFailure>;
   /** Override detached spawn for unit tests. */
   spawnDetached?: (node: string, args: string[], cwd: string) => { pid?: number };
 }
@@ -125,67 +125,107 @@ export function findMatchingInstance(
   return byName?.name;
 }
 
-function defaultDiscover(hint: { project: string; appDir: string; port?: number; platform?: NodeJS.Platform }): DiscoveredUpdater | { error: string; status: number } {
-  const platform = hint.platform ?? process.platform;
-  let listFile: string | undefined;
-  let script: string | undefined;
-  let node: string | undefined;
+type LookupHint = { project: string; appDir: string; port?: number; platform?: NodeJS.Platform };
+export type LookupFailure = { error: string; status: number };
 
-  if (platform === 'win32') {
-    const r = spawnSync(
+/** What the ff-instances-update scheduled task runs (its arguments), or why it is not known. */
+export type TaskLookup = () => Promise<{ args: string } | { why: string }>;
+
+const TASK_LOOKUP_MS = 10_000;
+
+/** Windows: ask Task Scheduler. Never spawnSync: on a busy computer this takes seconds, and the cell's portal runs on (w10938). */
+const askScheduledTask: TaskLookup = () =>
+  new Promise((resolve) => {
+    execFile(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', "$t = Get-ScheduledTask -TaskName 'ff-instances-update' -ErrorAction SilentlyContinue; if ($t) { $t.Actions[0].Arguments }"],
-      { encoding: 'utf8', windowsHide: true, timeout: 10_000 },
+      { encoding: 'utf8', windowsHide: true, timeout: TASK_LOOKUP_MS },
+      (e, stdout) => {
+        if (e) resolve({ why: e.killed ? `the scheduled task lookup timed out after ${TASK_LOOKUP_MS / 1000} s` : `the scheduled task lookup failed (${e.code ?? 'no exit code'})` });
+        else if (!stdout.trim()) resolve({ why: 'no scheduled task ff-instances-update is visible to this portal' });
+        else resolve({ args: stdout.trim() });
+      },
     );
-    if (r.status === 0 && r.stdout?.trim()) {
-      const parsed = parseTaskUpdaterArgs(r.stdout.trim());
-      if (parsed.listFile && fs.existsSync(parsed.listFile)) listFile = parsed.listFile;
-      if (parsed.script && fs.existsSync(parsed.script)) script = parsed.script;
-      if (parsed.node && fs.existsSync(parsed.node)) node = parsed.node;
-    }
-  }
+  });
 
-  if (!listFile) {
-    // Fallback: check instances.json beside the cell's parent or sibling `instances` folder.
-    const cellRoot = path.dirname(hint.appDir);
-    const parent = path.dirname(cellRoot);
-    const candidates = [
-      path.join(parent, 'instances', 'instances.json'),
-      path.join(parent, 'instances.json'),
-    ];
-    listFile = candidates.find((f) => fs.existsSync(f));
-  }
-
-  if (!listFile) {
-    return { status: 404, error: 'no ff-instances-update task or instances.json found on this host' };
-  }
-
-  let list: CellInstanceList;
+const realPath = (p: string) => {
   try {
-    list = readInstanceList(listFile);
-  } catch (e) {
-    return { status: 500, error: `could not read ${listFile}: ${(e as Error).message}` };
+    return fs.realpathSync.native(p);
+  } catch {
+    return p;
+  }
+};
+
+/**
+ * The updater's list, looked for in every folder above the cell's: `<folder>/instances/instances.json`, then
+ * `<folder>/instances.json`. Cells sit at different depths (F:/ffw/ben-factory, F:/ffw/demos/audiology-demo; w10938).
+ * Only a list with an instance whose app folder is this cell's counts: a port or a name alone could be another
+ * computer's or a test's list, and would update another folder. `passed` says why each list found was not taken.
+ */
+export function findListAbove(hint: LookupHint): { listFile: string; list: CellInstanceList; instance: string } | { passed: string[] } {
+  const win = (hint.platform ?? process.platform) === 'win32';
+  const wantApp = normPath(realPath(hint.appDir), win);
+  const passed: string[] = [];
+  for (let dir = path.dirname(path.dirname(path.resolve(hint.appDir))); ; dir = path.dirname(dir)) {
+    for (const listFile of [path.join(dir, 'instances', 'instances.json'), path.join(dir, 'instances.json')]) {
+      if (!fs.existsSync(listFile)) continue;
+      try {
+        const list = readInstanceList(listFile);
+        const inst = list.instances.find((i) => normPath(realPath(i.app ?? path.join(i.dir, 'app')), win) === wantApp);
+        if (inst) return { listFile, list, instance: inst.name };
+        passed.push(`${listFile} does not list this cell`);
+      } catch (e) {
+        passed.push(`could not read ${listFile}: ${(e as Error).message}`);
+      }
+    }
+    if (path.dirname(dir) === dir) return { passed };
+  }
+}
+
+/**
+ * Find the updater for this cell: the list in a folder above it, and only when there is none, the scheduled task
+ * (Windows). A failure is 503 with every reason, never 404: the lead reads 404 as "this cell has no such call" (w10938).
+ */
+export async function discoverUpdater(hint: LookupHint, askTask: TaskLookup = askScheduledTask): Promise<DiscoveredUpdater | LookupFailure> {
+  const platform = hint.platform ?? process.platform;
+  let script: string | undefined;
+  let node: string | undefined;
+  let found: { listFile: string; list: CellInstanceList; instance: string };
+
+  const above = findListAbove(hint);
+  if ('listFile' in above) {
+    found = above;
+  } else {
+    const why = above.passed.length ? above.passed : [`no instances.json in any folder above ${path.dirname(hint.appDir)}`];
+    const fail = (reason: string): LookupFailure => ({ status: 503, error: `updater not found: ${[...why, reason].join('; ')}` });
+    if (platform !== 'win32') return { status: 503, error: `updater not found: ${why.join('; ')}` };
+    const task = await askTask();
+    if ('why' in task) return fail(task.why);
+    const parsed = parseTaskUpdaterArgs(task.args);
+    if (!parsed.listFile || !fs.existsSync(parsed.listFile)) return fail(`the scheduled task's list ${parsed.listFile ?? '(none given)'} does not exist`);
+    if (parsed.script && fs.existsSync(parsed.script)) script = parsed.script;
+    if (parsed.node && fs.existsSync(parsed.node)) node = parsed.node;
+    let list: CellInstanceList;
+    try {
+      list = readInstanceList(parsed.listFile);
+    } catch (e) {
+      return fail(`could not read ${parsed.listFile}: ${(e as Error).message}`);
+    }
+    const instance = findMatchingInstance(list, hint);
+    if (!instance) return fail(`cell "${hint.project}" (${hint.appDir}) is not listed in ${parsed.listFile}`);
+    found = { listFile: parsed.listFile, list, instance };
   }
 
-  const instance = findMatchingInstance(list, hint);
-  if (!instance) {
-    return { status: 404, error: `cell "${hint.project}" (${hint.appDir}) is not listed in ${listFile}` };
-  }
-
+  const { listFile, list, instance } = found;
   if (!script) {
-    const listDir = path.dirname(listFile);
-    const fromSelf = list.self ? path.join(list.self, 'scripts', 'instance', 'update-all.ts') : undefined;
     const candidates = [
-      fromSelf,
-      path.join(listDir, 'app', 'scripts', 'instance', 'update-all.ts'),
+      list.self ? path.join(list.self, 'scripts', 'instance', 'update-all.ts') : undefined,
+      path.join(path.dirname(listFile), 'app', 'scripts', 'instance', 'update-all.ts'),
       path.join(hint.appDir, 'scripts', 'instance', 'update-all.ts'),
     ].filter((c): c is string => !!c);
     script = candidates.find((f) => fs.existsSync(f));
   }
-
-  if (!script) {
-    return { status: 404, error: `update-all.ts not found for ${listFile}` };
-  }
+  if (!script) return { status: 503, error: `updater not found: update-all.ts not found for ${listFile}` };
 
   const resolvedNode = node ?? (list.nodeDir ? path.join(list.nodeDir, platform === 'win32' ? 'node.exe' : 'node') : process.execPath);
   return { node: fs.existsSync(resolvedNode) ? resolvedNode : process.execPath, script, listFile, instance };
@@ -197,6 +237,8 @@ function defaultSpawnDetached(node: string, args: string[], cwd: string): { pid?
   return { pid: child.pid };
 }
 
+type CellUpdateAnswer = { status: number; body: Record<string, unknown> };
+
 /** Cell-side handler for `POST /internal/cell-update`. */
 export class CellUpdater {
   private readonly d: CellUpdaterDeps;
@@ -204,6 +246,7 @@ export class CellUpdater {
   private readonly cooldownMs: number;
   private lastTriggeredAt = -Infinity;
   private lastInstance: string | undefined;
+  private running: Promise<CellUpdateAnswer> | undefined;
 
   constructor(d: CellUpdaterDeps) {
     this.d = d;
@@ -211,10 +254,24 @@ export class CellUpdater {
     this.cooldownMs = d.cooldownMs ?? DEFAULT_COOLDOWN_MS;
   }
 
-  trigger(body: unknown): { status: number; body: Record<string, unknown> } {
+  async trigger(body: unknown): Promise<CellUpdateAnswer> {
     const parsed = checkCellUpdateBody(body);
     if (typeof parsed === 'string') return { status: 400, body: { error: parsed } };
 
+    // The lookup may take seconds: a call that comes meanwhile gets the same answer, never a second updater.
+    if (this.running) {
+      const r = await this.running;
+      return r.status === 200 ? { status: 200, body: { ...r.body, triggered: false, alreadyRunning: true } } : r;
+    }
+    this.running = this.start(parsed);
+    try {
+      return await this.running;
+    } finally {
+      this.running = undefined;
+    }
+  }
+
+  private async start(parsed: CellUpdateRequest): Promise<CellUpdateAnswer> {
     const now = this.now();
     if (now - this.lastTriggeredAt < this.cooldownMs && this.lastInstance) {
       return {
@@ -224,9 +281,10 @@ export class CellUpdater {
     }
 
     const found = this.d.discover
-      ? this.d.discover()
-      : defaultDiscover({ project: this.d.project, appDir: this.d.appDir, port: this.d.port, platform: this.d.platform });
+      ? await this.d.discover()
+      : await discoverUpdater({ project: this.d.project, appDir: this.d.appDir, port: this.d.port, platform: this.d.platform });
     if ('error' in found) {
+      this.d.log(`cell ${this.d.project}: on-demand update not started: ${found.error}`);
       return { status: found.status, body: { error: found.error } };
     }
 
@@ -244,7 +302,9 @@ export class CellUpdater {
     try {
       pid = spawnFn(found.node, args, cwd).pid;
     } catch (e) {
-      return { status: 500, body: { error: `failed to spawn update-all: ${(e as Error).message}` } };
+      const error = `failed to spawn update-all: ${(e as Error).message}`;
+      this.d.log(`cell ${this.d.project}: on-demand update not started: ${error}`);
+      return { status: 500, body: { error } };
     }
 
     this.lastTriggeredAt = now;
