@@ -93,7 +93,7 @@ export class ClaudeLending {
  *   owner created the project, unless the entry's owner explicitly opted out (`choice === false`) or `cell.pool` is an
  *   allowlist that excludes the entry name.
  * - Personal (`share === 'owner'`) entries ONLY go to cells where their owner holds a role (`owner` or `member`) and
- *   has not opted out — so personal accounts never reach projects their owner is not in, and never serve anyone else.
+ *   has not opted out — so personal accounts never reach projects their owner is not in, and serve only their owner and whoever's pool setting names that owner (w1717).
  * - For a remote cell, entries must also match `machines` (`*`, `cell.machine`, or any worker machine in `cell.machines`).
  * - Undefined when an owner's entries cannot be read now (the hub's vault key): the hub sends nothing so the cell keeps what it has.
  */

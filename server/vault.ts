@@ -631,14 +631,14 @@ export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
     if (run.role !== 'ops' && !e.machines.includes('*') && !e.machines.some((m) => same(m, run.machineId))) return false;
   }
   if (e.kind === 'claude') {
-    if (run.ownPoolOnly) return same(e.owner, run.claudeOwner ?? run.userId) && (same(e.owner, run.userId) || e.share === 'anyone');
+    if (run.ownPoolOnly) return same(e.owner, run.claudeOwner ?? run.userId);
     const co = run.claudeOwner?.trim();
     if (co && co.toLowerCase().startsWith('vault:')) {
       const pin = co.slice(6).trim();
       return same(e.name, pin) && (e.share === 'anyone' || same(e.owner, run.userId));
     }
     if (co && co.toLowerCase() !== 'pool' && co.toLowerCase() !== 'own-first' && !same(co, run.userId)) {
-      return same(e.owner, co) && e.share === 'anyone';
+      return same(e.owner, co);
     }
     return e.share === 'anyone' || same(e.owner, run.userId);
   }
@@ -1333,7 +1333,7 @@ export class Vault {
       return all.filter((x) => same(x.entry.name, pin) && (x.entry.share === 'anyone' || same(x.entry.owner, person)));
     }
     if (pref && pref.toLowerCase() !== 'pool' && pref.toLowerCase() !== 'own-first' && !same(pref, person)) {
-      return all.filter((x) => same(x.entry.owner, pref) && x.entry.share === 'anyone');
+      return all.filter((x) => same(x.entry.owner, pref));
     }
     return all.filter((x) => x.entry.share === 'anyone' || same(x.entry.owner, person));
   }

@@ -152,15 +152,18 @@ test('default-ON cross-project pool: new project gets portal pool accounts with 
   assert.equal(r.problems.length, 1);
   assert.match(r.problems[0], /ben-personal: its owner ben is not a member of this project/);
 
-  // 7. Personal (share: 'owner') accounts NEVER serve another user even if that user sets poolPref = "<owner>" or "vault:<name>".
+  // 7. Personal (share: 'owner') accounts serve their owner and whoever's pool setting names that owner (w1717), never a
+  // person with no such setting or one who only pins the entry by name.
   const personalMeta = hubVault.list().find((e) => e.name === 'ben-personal')!;
-  assert.equal(eligible(personalMeta, { machineId: 'm3', role: 'workers', userId: 'alice', claudeOwner: 'ben' }), false);
+  assert.equal(eligible(personalMeta, { machineId: 'm3', role: 'workers', userId: 'alice', claudeOwner: 'ben' }), true);
+  assert.equal(eligible(personalMeta, { machineId: 'm3', role: 'workers', userId: 'alice' }), false);
   assert.equal(eligible(personalMeta, { machineId: 'm3', role: 'workers', userId: 'alice', claudeOwner: 'vault:ben-personal' }), false);
   assert.equal(eligible(personalMeta, { machineId: 'm3', role: 'workers', userId: 'ben' }), true);
   // Same for Antigravity personal sign-in:
   hubVault.add({ name: 'ben-agy-personal', kind: 'antigravity', value: AGY_BUNDLE_2, owner: 'ben', share: 'owner', machines: ['*'] });
   const aliceAgy = hubVault.agyCandidatesFor('alice', { poolPref: 'ben' }).map((x) => x.entry.name);
-  assert.deepEqual(aliceAgy, ['pool-agy']);
+  assert.deepEqual(aliceAgy.sort(), ['ben-agy-personal', 'pool-agy']);
+  assert.deepEqual(hubVault.agyCandidatesFor('alice').map((x) => x.entry.name), ['pool-agy']);
 });
 
 test('end-to-end hub <-> two cells: unified refusal/clear state, zero cell polling, cross-cell occupancy, user prefs sync, zero secrets logged', async (t) => {
