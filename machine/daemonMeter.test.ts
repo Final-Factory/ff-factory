@@ -81,3 +81,13 @@ test('w9235: the Windows probe still fits a command line and gives this process\
   const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(winUsageScript(undefined, process.pid), 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 60_000 });
   assert.ok((parseWinUsageOut(r.stdout).selfOtherOps ?? 0) > 0, r.stdout.slice(0, 500));
 });
+
+test('w9235: the main loop and what kept it busy survive the portal and show in the usage line', () => {
+  const s = { at: T0 };
+  const loop = { busyPct: 62.5, by: [{ name: 'walk (machine/slotCaches.ts:10)', pct: 40 }] };
+  const m = new DaemonMeter({ now: () => s.at, cpuUs: () => 0, io: () => ({ reads: 0, writes: 0 }), spawns: () => new Map(), pause: () => ({ paused: false }), loop: () => loop });
+  s.at = T0 + 600_000;
+  const sample = sanitizeUsageSample({ at: new Date(s.at).toISOString(), cpuPct: 1, memTotalBytes: 2, memUsedBytes: 1, memFreeBytes: 1, daemon: m.take() });
+  assert.deepEqual(sample?.daemon?.loop, loop);
+  assert.match(formatUsageSampleLine('beast', sample!), /started 0, main loop 62\.5% busy \(walk \(machine\/slotCaches\.ts:10\) 40%\) in 600s/);
+});
