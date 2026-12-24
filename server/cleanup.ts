@@ -628,9 +628,9 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
   // w11008: a bare repository git cannot read may be the only copy of a worker's commits. A clone's own case is w3656's, above.
   if (isBareRepo(dir) && !(await noObjects(dir))) {
     // It has no HEAD of a work tree to fall back on: a history git cannot walk says nothing about what is in it.
-    // A broken remote ref alone (a rescue's scratch copy whose clone is gone) is no work: nothing of its own names a commit.
-    const own = await git('rev-list', '--count', '--exclude=refs/remotes/*', '--all')
-      .then((k) => (Number(k) ? git('rev-list', '--count', '--all') : k))
+    // Its worktrees' commits are worktreeWork's to judge. A broken remote ref alone (a rescue's scratch copy whose clone is gone) is no work: nothing of its own names a commit.
+    const own = await git('rev-list', '--count', '--single-worktree', '--exclude=refs/remotes/*', '--all')
+      .then((k) => (Number(k) ? git('rev-list', '--count', '--single-worktree', '--all') : k))
       .then(() => git('rev-parse', '--path-format=absolute', '--git-dir'), () => '');
     if (!own || !samePath(realAsFar(own), realAsFar(dir))) return 'its git state could not be read';
   }
@@ -1228,7 +1228,7 @@ async function remoteTipsNow(dir: string, git: (...a: string[]) => Promise<strin
       ? fs.existsSync(local)
         ? await gitWithInput(local, ['for-each-ref', '--format=%(objectname)'], '', timeoutMs).catch(() => '')
         : ''
-      : await gitWithInput(dir, ['ls-remote', '--heads', '--tags', url], '', timeoutMs).catch(() => '');
+      : await gitWithInput(dir, ['ls-remote', ...(isBareRepo(dir) ? [] : ['--heads', '--tags']), url], '', timeoutMs).catch(() => '');
     for (const line of refs.split(NL)) {
       const sha = line.split(/\s/)[0];
       if (sha && /^[0-9a-f]{40,64}$/.test(sha)) tips.add(sha);
@@ -1249,7 +1249,7 @@ async function remoteTipsNow(dir: string, git: (...a: string[]) => Promise<strin
  * is counted as that branch. One whose commit the repository no longer has names nothing to save. `unread`: a HEAD that could not
  * be read, or that a crash left empty. `types` answers `git cat-file --batch-check` (objectTypes).
  */
-async function worktreeHeads(common: string, types: (shas: string) => Promise<string>): Promise<{ heads: { name: string; sha: string }[]; unread?: string }> {
+async function worktreeHeads(common: string, types: (shas: string) => Promise<string>, lostOnly = false): Promise<{ heads: { name: string; sha: string }[]; unread?: string }> {
   const none = (e: unknown) => ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '');
   const found: { name: string; ask: string; must: boolean }[] = [];
   let names: string[];
@@ -1259,6 +1259,7 @@ async function worktreeHeads(common: string, types: (shas: string) => Promise<st
     return { heads: [], ...(none(e) ? {} : { unread: 'its worktrees could not be listed' }) };
   }
   for (const name of names) {
+    if (lostOnly && !(await worktreeLost(path.join(common, 'worktrees', name)))) continue;
     const unread = { heads: [], unread: `the commit of its worktree ${name} could not be read` };
     try {
       const head = (await fs.promises.readFile(path.join(common, 'worktrees', name, 'HEAD'), 'utf8')).trim();
@@ -1282,16 +1283,22 @@ async function worktreeHeads(common: string, types: (shas: string) => Promise<st
   return { heads };
 }
 
+/** Whether the folder of a worktree is gone, by its record: `gitdir` names its .git file, from the record when relative. */
+async function worktreeLost(record: string): Promise<boolean> {
+  const at = (await fs.promises.readFile(path.join(record, 'gitdir'), 'utf8').catch(() => '')).trim();
+  return !at || !fs.existsSync(path.resolve(record, at));
+}
+
 /** For worktreeHeads: what git says each object name or revision is, a line each, in the repository at `dir` (or with git folder `gitDir`). */
 const objectTypes = (dir: string, timeoutMs: number, gitDir?: string) => (names: string): Promise<string> =>
   gitWithInput(dir, [...(gitDir ? ['--git-dir', gitDir] : []), 'cat-file', '--batch-check=%(objectname) %(objecttype)'], names, timeoutMs);
 
 /**
  * w11008: what the detached HEADs of a repository's worktrees hold that neither HEAD nor any remote does, in words, or undefined.
- * A commit whose history git cannot walk counts as work.
+ * A commit whose history git cannot walk counts as work. `lostOnly`: only the worktrees whose folder is gone.
  */
-export async function worktreeWork(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<string | undefined> {
-  const trees = await worktreeHeads((await git('rev-parse', '--path-format=absolute', '--git-common-dir')).trim(), objectTypes(dir, timeoutMs));
+export async function worktreeWork(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number, lostOnly = false): Promise<string | undefined> {
+  const trees = await worktreeHeads((await git('rev-parse', '--path-format=absolute', '--git-common-dir')).trim(), objectTypes(dir, timeoutMs), lostOnly);
   if (trees.unread) return trees.unread;
   if (!trees.heads.length) return undefined;
   const head = (await git('rev-parse', '--verify', '--quiet', 'HEAD^{commit}').catch(() => '')).trim();
@@ -1322,7 +1329,7 @@ async function otherRefWork(dir: string, git: (...a: string[]) => Promise<string
   const NL = '\n';
   const head = (await git('rev-parse', '--verify', '--quiet', 'HEAD^{commit}').catch(() => '')).trim();
   const notHead = head ? [`^${head}`] : [];
-  const refsOf = isBareRepo(dir) ? ['--exclude=refs/stash', '--exclude=refs/remotes/*', '--all'] : ['--branches', '--tags'];
+  const refsOf = isBareRepo(dir) ? ['--single-worktree', '--exclude=refs/stash', '--exclude=refs/remotes/*', '--all'] : ['--branches', '--tags'];
   if (!Number(await git('rev-list', '--count', ...refsOf, '--not', '--remotes', ...(head ? ['HEAD'] : [])))) return undefined;
   try {
     const { urls, have } = await remoteTipsNow(dir, git, timeoutMs);
@@ -1333,7 +1340,8 @@ async function otherRefWork(dir: string, git: (...a: string[]) => Promise<string
     for (const line of refs) {
       const [ref, own, peeled] = line.trim().split(' ') as [string, string, string?];
       const sha = peeled || own;
-      if (ref === 'refs/stash' || !lacking.has(sha)) continue;
+      // `refs/commit/<sha>` naming that very commit is how uv and cargo keep a dependency they fetched: a download, no work.
+      if (ref === 'refs/stash' || ref === `refs/commit/${own}` || !lacking.has(sha)) continue;
       const branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : undefined;
       if (await tipVerified(dir, urls, branch, sha, timeoutMs)) continue;
       const k = Number(await gitWithInput(dir, ['rev-list', '--count', sha, '--not', '--remotes', '--stdin'], known, timeoutMs));
@@ -1516,7 +1524,7 @@ async function tipVerified(dir: string, urls: string[], branch: string | undefin
  */
 async function unpushedBranchesMergedOrThrowaway(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<boolean> {
   try {
-    const status = await git('status', '--porcelain');
+    const status = isBareRepo(dir) ? '' : await git('status', '--porcelain');
     if (status) {
       const changes = await realChanges(dir, status.split(/\r?\n/).filter(Boolean), Math.max(timeoutMs, 60_000));
       if (changes > 0) return false;

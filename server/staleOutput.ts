@@ -206,7 +206,8 @@ export async function planStaleOutput(opts: {
     if (unread) return { why: `not every folder in it could be searched for git repos (${unread})`, list: true };
     if (repos.length) {
       for (const { repo: r } of repos) if (await hasLocalWork(r)) return { why: `holds a git repo with uncommitted or unpushed work (${r})`, list: true };
-      return { why: 'holds a git repo', list: true };
+      // A clone put there on purpose is a person's to judge; one deeper in, all of it pushed, is part of the output (w11008).
+      if (repos.some((r) => !r.bare && (r.repo === p || path.dirname(r.repo) === p))) return { why: 'holds a git repo', list: true };
     }
     return undefined;
   };

@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { hasRealCommits, localWorkWhy, planCleanup, reposUnder, unpushedWorkWhy, type CleanupGuard } from '../server/cleanup.ts';
+import { setGithubCommitExists, setGithubContains, setGithubMergedPr, hasRealCommits, localWorkWhy, planCleanup, reposUnder, unpushedWorkWhy, type CleanupGuard } from '../server/cleanup.ts';
 import { INSTALL_LEFTOVER_DEFAULTS, finishedBulkIn, planInstallLeftovers } from '../server/installLeftovers.ts';
 import { gitKeeps } from '../server/cleanupFolders.ts';
 import { planStaleOutput, STALE_OUTPUT_DEFAULTS } from '../server/staleOutput.ts';
@@ -318,22 +318,24 @@ test('w11008: a cache with a repository in it keeps the folder around the cache 
   assert.deepEqual(keep.map((x) => x.path), [path.join(web, 'node_modules')]);
 });
 
-test('w11008: a stale output folder with a repository deep in it or without a working tree is listed, not taken', async (t) => {
+test('w11008: a stale output folder with unpushed work deep in it or in a bare repository is listed, not taken', async (t) => {
   const s = session(t);
   const sb = path.join(s, 'sb1');
   repo(path.join(sb, 'Builds', 'w123-x', 'a', 'b', 'proto'));
   git(s, REAL, 'clone', '-q', '--bare', path.join(sb, 'Builds', 'w123-x', 'a', 'b', 'proto'), path.join(sb, 'Builds', 'w124-y', 'only.git'));
+  git(path.join(sb, 'Builds', 'w124-y', 'only.git'), REAL, 'remote', 'remove', 'origin');
   fs.mkdirSync(path.join(sb, 'Builds', 'w125-z'));
+  pushed(s, path.join(sb, 'Builds', 'w126-p', 'a', 'b', 'saved'), 'saved');
   const now = Date.now() + 90 * 24 * 3_600_000;
   const plan = await planStaleOutput({
     places: [{ kind: 'sandbox', path: sb } as never],
     nightlyRoots: [],
-    ctx: { at: new Date(now).toISOString(), open: [], closed: ['w123', 'w124', 'w125'] } as never,
+    ctx: { at: new Date(now).toISOString(), open: [], closed: ['w123', 'w124', 'w125', 'w126'] } as never,
     settings: STALE_OUTPUT_DEFAULTS,
     guard: { keep: [], inUse: [], home: os.homedir() } as unknown as CleanupGuard,
     now,
   });
-  assert.deepEqual(plan.items.map((x) => path.basename(x.path)), ['w125-z']);
+  assert.deepEqual(plan.items.map((x) => path.basename(x.path)).sort(), ['w125-z', 'w126-p']);
   assert.deepEqual(plan.listed.map((x) => path.basename(x.path)).sort(), ['w123-x', 'w124-y']);
 });
 
@@ -347,7 +349,45 @@ test('w11008: the record of a lost worktree with work is not pruned', async (t) 
   fs.rmSync(path.join(s, 'wt'), { recursive: true });
   await runOwnLeftovers({ items: [], prune: [main] } as never, async () => undefined);
   assert.deepEqual(records(), ['wt']);
+  add('live');
+  git(path.join(s, 'live'), REAL, 'commit', '-q', '--allow-empty', '-m', 'work in a worktree still there');
   git(main, REAL, 'push', '-q', 'origin', `${fs.readFileSync(path.join(main, '.git', 'worktrees', 'wt', 'HEAD'), 'utf8').trim()}:refs/heads/saved`);
   await runOwnLeftovers({ items: [], prune: [main] } as never, async () => undefined);
-  assert.ok(!fs.existsSync(path.join(main, '.git', 'worktrees', 'wt')));
+  assert.deepEqual(records(), ['live']);
+});
+
+test('w11008: a package tool\'s git cache and a bare repository whose worktree lost its commit still go', async (t) => {
+  const s = session(t);
+  const src = pushed(s, path.join(s, 'src'), 'src');
+  const db = path.join(s, 'uv', 'git-v0', 'db', '0a1b');
+  git(s, REAL, 'init', '-q', '--bare', db);
+  const sha = git(src, REAL, 'rev-parse', 'HEAD');
+  git(db, REAL, 'fetch', '-q', src, `+${sha}:refs/commit/${sha}`);
+  for (const why of both) assert.equal(await why(db), undefined);
+  git(db, REAL, 'update-ref', `refs/commit/${'1'.repeat(40)}`, sha);
+  for (const why of both) assert.match((await why(db)) ?? '', /1 commit of refs\/commit\/1+ on no remote/);
+
+  const bare = path.join(s, 'copy.git');
+  git(s, REAL, 'clone', '-q', '--bare', path.join(s, 'src.git'), bare);
+  git(bare, REAL, 'worktree', 'add', '-q', '--detach', path.join(s, 'wt'));
+  git(path.join(s, 'wt'), REAL, 'commit', '-q', '--allow-empty', '-m', 'work');
+  for (const why of both) assert.match((await why(bare)) ?? '', /1 commit of worktree wt on no remote/);
+  lose(bare, git(path.join(s, 'wt'), REAL, 'rev-parse', 'HEAD'));
+  for (const why of both) assert.equal(await why(bare), undefined);
+});
+
+test('w11008: a bare clone of a branch whose pull request merged goes, as a clone with a working tree does', async (t) => {
+  t.after(() => [setGithubContains, setGithubMergedPr, setGithubCommitExists].forEach((f) => f(undefined)));
+  const s = session(t);
+  const bare = path.join(s, 'feat.git');
+  git(s, REAL, 'clone', '-q', '--bare', repo(path.join(s, 'src')), bare);
+  git(bare, REAL, 'branch', '-m', 'main', 'feat');
+  git(bare, REAL, 'config', `url.${path.join(s, 'gone.git')}.insteadOf`, 'https://github.com/o/r.git');
+  git(bare, REAL, 'remote', 'set-url', 'origin', 'https://github.com/o/r.git');
+  setGithubContains(async () => false);
+  setGithubCommitExists(async () => false);
+  setGithubMergedPr(async () => undefined);
+  for (const why of both) assert.match((await why(bare)) ?? '', /1 commit/, 'nobody could say whether it merged');
+  setGithubMergedPr(async () => true);
+  for (const why of both) assert.equal(await why(bare), undefined);
 });
