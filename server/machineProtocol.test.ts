@@ -302,7 +302,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w10899 (no bump): `ffu_slot_count` (portal to daemon, new): how many ffu build slots the computer may have, sent at each connect
 // and when the setting changes. An older daemon's switch has no such case and drops it: it keeps 4, and the portal reads its
 // report under the count. An older portal never sends it: the daemon keeps the count its file holds, or 4.
-const DECIDED = { protocol: 9, fingerprint: '78a34280dab946a6' };
+// w10896 (no bump): `over?` and `saved?` on the `sandbox` delete op (portal to daemon), both optional. An older daemon ignores
+// both: it deletes or refuses by its check as before, and its refusal carries no mark, so the portal files nothing for it. An older
+// portal sends neither.
+const DECIDED = { protocol: 9, fingerprint: '315488ccd70ed9c5' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
