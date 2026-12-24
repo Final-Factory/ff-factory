@@ -50,12 +50,15 @@ green on every merge while the full batch stays red):
   red in one batch and another main batch within 14 days failed it and still went green (which takes a pass alone).
 - **A passed-alone test never fails its job**, so when nothing else accounts for the red batch the row shows what did: a
   machine kill, or the step that failed.
-- **Gate missed or clash** (w11155). A clash with a newer merge needs a compile error on main, or an established culprit whose
-  own green gate ran the test (or was stale and recorded no tests). With no culprit the row reads `gate did not run the test`; the gate of the merge at the head of
+- **Gate missed or clash** (w11155). A clash with a newer merge needs main not compiling (a compile error, or a failed build step with no failed test), or an established culprit whose
+  own green gate ran the test (or was stale and recorded no tests). With no culprit any other row reads `gate did not run the test`: a default, not a finding; the gate of the merge at the head of
   the batch is not looked at. A culprit's gate that ran the test only on another OS than main is red on did not run it, unless
   the test failed on the gate's OS too between the merge and the fix (then the code clashes, not the OS). The OS is the end of
-  the leg's `runs.mode` (`gate-linux-Linux`); a leg that names none changes nothing.
-- **"Not reproduced" does not make a test flaky that failed again alone** (w11155): the culprit job runs on another runner, so
+  the leg's `runs.mode` (`gate-linux-Linux`); a leg that names none changes nothing. Failures labelled `fp` and skipped tests
+  do not count. It can be wrong both ways: a clash on Windows alone behind a Linux-only gate reads as missed, and another pull
+  request that broke the test on the gate's OS meanwhile makes it a clash.
+- **"Not reproduced" does not make a test flaky that failed again alone** (w11155): neither the verdict nor the
+  `fp` label the labeller sets from it counts then (an `fp` a person or worker set does). The culprit job runs on another runner, so
   a test that fails for what one job's machine lacks passes there. `limited_checks` (2026-12-24) needed a `python3` that pull request
   gates put on PATH and main's `test` job did not.
 - **Two counts, side by side** (w10822): `breaks_per_merged_pr_pct` counts every red cause, as before;

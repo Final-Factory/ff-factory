@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { deriveMainBreaks } from './mainBreaks.ts';
-import { FFU_REPO, TestHistory } from './testHistory.ts';
+import { classifyBreakCause, deriveMainBreaks } from './mainBreaks.ts';
+import { FFU_REPO, labelFailures, TestHistory } from './testHistory.ts';
 
 const LIMITED = 'ffu-lint/tools::limited_checks';
 const HEAD = 3409;
@@ -17,6 +17,7 @@ interface Leg {
   mode: string;
   failed?: string[];
   passed?: string[];
+  skipped?: string[];
 }
 
 /** The 2026-12-24 ffu break as recorded: #3403 merged 13:22, #3409 at the head of the batch that went red at 16:24. */
@@ -32,6 +33,10 @@ async function classOf(o: {
   /** Pull request gates after the merge, on their own branches. */
   later?: Leg[];
   laterAt?: string;
+  /** Run the automatic labeller; label every failure `fp`, by hand; or label those of one leg. */
+  label?: 'auto' | 'by hand' | { mode: string };
+  /** A second red main run, before the fix, and the tests it saw fail again alone. */
+  second?: { red: Leg[]; alone?: string[] };
 }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11155-'));
   const h = new TestHistory({ dataDir: dir, now: () => Date.parse(at('23:00')) });
@@ -53,6 +58,7 @@ async function classOf(o: {
         [
           ...(leg.failed ?? []).map((name) => ({ name, outcome: 'fail' as const, ms: 1 })),
           ...(leg.passed ?? []).map((name) => ({ name, outcome: 'pass' as const, ms: 1 })),
+          ...(leg.skipped ?? []).map((name) => ({ name, outcome: 'skip' as const, ms: 0 })),
           ...Array.from({ length: 100 }, (_, i) => ({ name: `ffu/ok::t${i}`, outcome: 'pass' as const, ms: 1 })),
         ],
       );
@@ -77,6 +83,15 @@ async function classOf(o: {
     if (o.alone) h.noteReruns(FFU_REPO, 4, 1, JSON.stringify({ passed: {}, failed: o.alone }));
     if (o.verdict) h.noteMainVerdict(FFU_REPO, { tip: shaOf(HEAD), verdict: o.verdict });
     if (o.later) ciRun(5, 'pr-gate', 3447, o.laterAt ?? at('17:00'), at('19:00'), 'failure', o.later);
+    if (o.second) ciRun(7, 'main-batch', 3450, at('18:30'), at('19:10'), 'failure', o.second.red);
+    if (o.second?.alone) h.noteReruns(FFU_REPO, 7, 1, JSON.stringify({ passed: {}, failed: o.second.alone }));
+    if (o.label === 'auto') assert.ok((await labelFailures(h, async () => [])) > 0);
+    else if (o.label) {
+      const mode = o.label === 'by hand' ? '%' : o.label.mode;
+      const ids = h.all('SELECT f.id FROM failures f JOIN runs r ON r.id = f.run_id WHERE r.mode LIKE ?', mode);
+      assert.ok(ids.length > 0);
+      for (const f of ids) assert.ok(h.label(Number(f.id), 'fp', 'a flake', 'worker:x'));
+    }
     if (o.fixNamesCulprit) merged(3480, at('19:30'), { prs: [CULPRIT], tests: ['limited_checks'], compile: false });
     ciRun(6, 'main-batch', 3480, at('20:00'), at('21:00'), 'success', [{ mode: 'test-Windows', passed: [LIMITED] }]);
     const { breaks } = await deriveMainBreaks(h, FFU_REPO, at('00:00'), at('23:00'), async (sql, ...args) => h.all(sql, ...args));
@@ -124,4 +139,33 @@ test('a real clash stays a clash', async () => {
   // A leg that names no OS proves nothing.
   assert.deepEqual(await classOf({ ...named, gate: on('gate') }), clash);
   assert.deepEqual(await classOf({ ...named, gate: on('gate-Linux'), red: [{ mode: 'test', failed: [LIMITED] }] }), clash);
+});
+
+test('the automatic fp label of a "not reproduced" run does not make a test flaky that failed again alone; a label set by hand does', async () => {
+  const row = { red: redOnWindows, headGate: on('gate-Linux'), verdict: 'not reproduced' };
+  assert.equal((await classOf({ ...row, alone: [LIMITED], label: 'auto' })).cause, 'gate-missed');
+  assert.equal((await classOf({ ...row, label: 'auto' })).cause, 'flaky');
+  assert.equal((await classOf({ ...row, alone: [LIMITED], label: 'by hand' })).cause, 'flaky');
+});
+
+test('a failure alone in a later red run of the break counts too', async () => {
+  const row = { red: redOnWindows, verdict: 'not reproduced' };
+  assert.equal((await classOf({ ...row, second: { red: redOnWindows, alone: [LIMITED] } })).cause, 'gate-missed');
+});
+
+test('a false positive on an OS is no failure there, and a skipped test did not run', async () => {
+  const named = { red: redOnWindows, fixNamesCulprit: true };
+  const linuxFail = { mode: 'gate-Linux', failed: [LIMITED] };
+  assert.equal((await classOf({ ...named, gate: on('gate-linux-Linux'), later: [linuxFail], label: { mode: 'gate-Linux' } })).cause, 'gate-missed');
+  const both = [...redOnWindows, { mode: 'check-oracle-Linux', failed: [LIMITED] }];
+  assert.equal((await classOf({ ...named, gate: on('gate-linux-Linux'), red: both, label: { mode: 'check-oracle-Linux' } })).cause, 'gate-missed');
+  assert.equal((await classOf({ ...named, gate: [{ mode: 'gate-Windows', skipped: [LIMITED] }] })).cause, 'gate-missed');
+});
+
+test('a build step that failed with no test to name is a clash with or without a culprit; a killed machine is not', () => {
+  const noGate = { culpritPrGateRanTest: null, culpritPrHadGreenGate: false, culpritPrGateStale: false };
+  const build = { failedTests: [], failedSteps: [{ category: 'compile', name: 'clippy' }], jobConclusions: ['failure'], ...noGate };
+  assert.equal(classifyBreakCause(build), 'merge-clash');
+  assert.equal(classifyBreakCause({ ...build, machineKill: true }), 'infrastructure');
+  assert.equal(classifyBreakCause({ ...build, failedTests: [{ name: LIMITED, label: null }] }), 'gate-missed');
 });
