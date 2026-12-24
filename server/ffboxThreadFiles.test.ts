@@ -249,5 +249,5 @@ test('no write path: the thread surface is two read-only queries and a worker to
   const src = fs.readFileSync(new URL('./ffboxThreadFiles.ts', import.meta.url), 'utf8');
   assert.ok(!/\.send\(/.test(src), 'it sends no frame of its own');
   assert.ok(!/discord\.com\/api|DISCORD_TOKEN|Bot \$\{/.test(src), 'it talks to no Discord API and holds no token');
-  assert.match(src, /queryTransfer\('thread_file'/, 'the one thing it asks FFBox for bytes is the thread_file query');
+  assert.match(src, /transferWhenFree\(providers, 'thread_file'/, 'the one thing it asks FFBox for bytes is the thread_file query');
 });

@@ -6,7 +6,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { ProviderManager } from './providers.ts';
 import { AttachmentStore } from './attachments.ts';
-import { describeReports, fetchFfboxReport, ffboxReportsArgs, reportsView } from './ffboxReports.ts';
+import { BUSY_WAIT_MS, describeReports, fetchFfboxReport, ffboxReportsArgs, reportsView } from './ffboxReports.ts';
 import { FROM_CONNECTOR_TYPES, PROVIDER_QUERIES, REPORT_LIMITS, mintProviderToken, tokenSha256 } from './providerProtocol.ts';
 import { CATALOG } from './launch.ts';
 import { MockConnector } from '../e2e/mockConnector.ts';
@@ -89,6 +89,42 @@ test('reports: the args are checked here first; ids that are paths are refused',
   assert.deepEqual(ffboxReportsArgs({ game: 'ff' }), { args: { limit: 20, offset: 0 } });
   assert.deepEqual(ffboxReportsArgs({ game: 'unknown' }), { args: { limit: 20, offset: 0, game: 'unknown' } });
   assert.match((ffboxReportsArgs({ game: 'ff2' }) as { error: string }).error, /game: ff .*, ffu .* or unknown/);
+});
+
+test('reports: twelve small ones in a row all arrive from an FFBox that is busy in between (w11158)', async (t) => {
+  const { pm, store, c } = await setup(t);
+  let asks = 0;
+  t.after(
+    onQuery(c, (q) => {
+      // Every second ask is busy, by either limit: FFBox's staged copies, or the portal's own query rate.
+      if (++asks % 2 === 0) return c.send({ type: 'query_result', id: q.id, what: q.what, ok: false, error: asks % 4 ? 'busy' : 'rate_limited' });
+      sendReport(c, q.id, Buffer.from(`report ${asks}`));
+    }),
+  );
+  const slept: number[] = [];
+  for (let i = 0; i < 12; i++) {
+    const r = await fetchFfboxReport(pm, store, { id: RID }, undefined, { leftMs: BUSY_WAIT_MS, sleep: async (ms) => slept.push(ms) });
+    assert.equal(r.records.length, 2);
+  }
+  assert.ok(slept.length >= 11);
+  assert.ok(slept.every((ms) => ms === 3_000));
+});
+
+test('reports: an FFBox that stays busy ends in a sentence with the reason and when to ask again; no other error waits (w11158)', async (t) => {
+  const { pm, store, c } = await setup(t);
+  let answer: Record<string, unknown> = { error: 'busy', reason: 'eight copies are held' };
+  t.after(onQuery(c, (q) => c.send({ type: 'query_result', id: q.id, what: q.what, ok: false, ...answer })));
+  let slept = 0;
+  const wait = () => ({ leftMs: BUSY_WAIT_MS, sleep: async (ms: number) => (slept += ms) });
+  await assert.rejects(fetchFfboxReport(pm, store, { id: RID }, undefined, wait()), /busy.*eight copies are held; waited 200 s here, ask again in about five minutes/);
+  assert.equal(slept, BUSY_WAIT_MS);
+  slept = 0;
+  answer = { error: 'busy' }; // an FFBox from before w11158 gives no reason
+  await assert.rejects(fetchFfboxReport(pm, store, { id: RID }, undefined, wait()), /busy.*at most eight copies.*ask again/);
+  slept = 0;
+  answer = { error: 'not_found' };
+  await assert.rejects(fetchFfboxReport(pm, store, { id: RID }, undefined, wait()), /not_found/);
+  assert.equal(slept, 0);
 });
 
 test('reports: listed live from FFBox, each report with its facts and files, headed as untrusted players\' data', async (t) => {
@@ -254,7 +290,7 @@ test('no write path: the reports surface is two read-only queries and two inboun
   assert.deepEqual(Object.keys(CATALOG.fetch_ffbox_report).sort(), ['diagnosis', 'file', 'game', 'id', 'run'], 'the worker tool takes an id, its game and file names (and a diagnosis run), nothing else');
   const src = fs.readFileSync(new URL('./ffboxReports.ts', import.meta.url), 'utf8');
   assert.ok(!/\.send\(/.test(src), 'it sends no frame of its own');
-  assert.match(src, /queryTransfer\('report'/, 'the one thing it asks FFBox is the report query');
+  assert.match(src, /transferWhenFree\(providers, 'report'/, 'the one thing it asks FFBox is the report query');
 });
 
 test('w853: a report whose request was declined reads OBSOLETE, and a fixed one only FIXED', () => {
