@@ -67,7 +67,7 @@ import type { Borrowers } from '../server/borrowers.ts';
 import { type SlotCacheEnv, type SlotServerAddr, FFU_CACHE_SHARE_VAR, compileCacheLines, ffuSharedCargoHome, ffuSharedSccacheDir, slotCacheEnv, stopSlotServer } from './compileCache.ts';
 import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
-import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, admissionLine, admissionNeedGB, judgeAdmission, liveAdmissionMode, pendingGB, targetSizeGB, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
+import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, FFU_LONG_SESSION_GB, FFU_WARM_TARGET_MIN_GB, GROWTH_BUILD_GB, GROWTH_WALK_MS, admissionLine, admissionNeedGB, growthNow, judgeAdmission, liveAdmissionMode, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcDropped, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
 import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, keepPlace, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, type RefusedLook } from './ffuSlotPlaces.ts';
 
@@ -231,6 +231,8 @@ export interface FfuSlotState {
   refused?: RefusedLook;
   /** w10337: who gave a slot back and when, kept FFU_PLACED_GRACE_MS: placement keeps no disk or slot for them (shared/capacity.ts ffuComing). */
   released?: { session: string; at: string }[];
+  /** w10337: what the last hand-overs' builds added to their slots (measuredBuildGB). */
+  growth?: SlotGrowth[];
 }
 
 export interface Ran {
@@ -311,7 +313,7 @@ export interface FfuSlotDeps {
    * target, and take-sweep.log). `canAsk`: a take refused here may ask the daemon's first clean-up step once (ffu-slot's
    * main does, outside the lock, then looks again); `refused` and `asked` are that exchange's marks.
    */
-  admission?: { mode: () => AdmissionMode; sizeOf?: (dir: string) => TargetSize; log?: (line: string) => void; canAsk?: boolean; refused?: boolean; asked?: boolean; askLogged?: boolean; waitUntil?: number; judged?: { slot: string; gb: number; targetGB: number; whole: boolean } };
+  admission?: { mode: () => AdmissionMode; sizeOf?: (dir: string) => TargetSize; log?: (line: string) => void; canAsk?: boolean; refused?: boolean; asked?: boolean; askLogged?: boolean; /** w10337: refused only until the clean-up was asked once. */ alone?: boolean; waitUntil?: number; judged?: { slot: string; gb: number; targetGB: number; whole: boolean } };
   /**
    * w8597: the command lines of the machine's running processes, or undefined when they cannot be read (slotInUse then
    * frees nothing on the shorter limits). Read at most once per call that needs it; absent (tests): not readable.
@@ -397,7 +399,7 @@ export const slotStores = (root: string) => [path.join(repoDir(root), 'objects')
 
 function slotStateOf(text: string): FfuSlotState {
   const s = JSON.parse(text) as FfuSlotState;
-  return { slots: Array.isArray(s.slots) ? s.slots.filter((x) => x && /^slot\d+$/.test(x.id)) : [], ...(Array.isArray(s.rescues) && s.rescues.length ? { rescues: s.rescues } : {}), ...(Array.isArray(s.waiters) && s.waiters.length ? { waiters: s.waiters.filter((w) => w && typeof w.session === 'string') } : {}), ...(s.refused && typeof s.refused.key === 'string' && typeof s.refused.why === 'string' ? { refused: s.refused } : {}), ...(Array.isArray(s.released) && s.released.length ? { released: s.released.filter((x) => x && typeof x.session === 'string') } : {}) };
+  return { slots: Array.isArray(s.slots) ? s.slots.filter((x) => x && /^slot\d+$/.test(x.id)) : [], ...(Array.isArray(s.rescues) && s.rescues.length ? { rescues: s.rescues } : {}), ...(Array.isArray(s.waiters) && s.waiters.length ? { waiters: s.waiters.filter((w) => w && typeof w.session === 'string') } : {}), ...(s.refused && typeof s.refused.key === 'string' && typeof s.refused.why === 'string' ? { refused: s.refused } : {}), ...(Array.isArray(s.released) && s.released.length ? { released: s.released.filter((x) => x && typeof x.session === 'string') } : {}), ...(Array.isArray(s.growth) && s.growth.length ? { growth: s.growth.filter((x) => x && typeof x.gb === 'number' && typeof x.at === 'string') } : {}) };
 }
 
 export function readSlotState(root: string): FfuSlotState {
@@ -1237,12 +1239,15 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
   const line = lineOf(d, st);
   // w10337: what the builds started here still have to write, for placement; only where takes wait for the disk (mode on).
   const released = releasedNow(d, st).map((x) => x.session);
-  const pending = (d.admission?.mode() ?? liveAdmissionMode(d.root)) === 'on' ? buildsPending(d, st, admissionSizer(d, d.admission)).reduce((a, x) => a + x.gb, 0) : 0;
+  const waits = (d.admission?.mode() ?? liveAdmissionMode(d.root)) === 'on';
+  const measured = waits ? (measuredBuildGB(st.growth, d.now()) ?? 0) : 0;
+  const pending = waits ? buildsPending(d, st, admissionSizer(d, d.admission)).reduce((a, x) => a + x.gb, 0) : 0;
   const report: FfuSlotsReport = {
     at: new Date(d.now()).toISOString(),
     max: d.max,
     slots,
     ...(pending ? { pendingGB: Math.round(pending * 10) / 10 } : {}),
+    ...(measured > FFU_COLD_BUILD_GB ? { buildGB: measured } : {}),
     ...(released.length ? { released } : {}),
     ...(unpushed.length ? { unpushedRescues: unpushed.map((r) => ({ branch: r.branch, holder: r.holder, slot: r.slot, at: r.at, due: rescueDue(d, r), ...(r.pushError ? { error: r.pushError } : {}) })) } : {}),
     ...(line.length ? { waiters: line.map((w) => ({ session: w.session, since: w.since, seen: w.seen, ...(w.branch ? { branch: w.branch } : {}), ...(w.disk ? { disk: true } : {}) })) } : {}),
@@ -2134,19 +2139,22 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
   if (freeGB === undefined) return first;
   const now = d.now();
   const size = admissionSizer(d, a);
+  const measuredGB = measuredBuildGB(st.growth, now);
   const judge = (s?: FfuSlot): AdmissionVerdict => {
     const ownBranch = !!s && !!o.branch && s.branch === o.branch;
     const target = s ? size(s) : { gb: 0, whole: true };
     // No need (a warm slot of the own branch): the other holders' targets are not walked.
-    const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch }) > 0;
+    const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch, measuredGB }) > 0;
     const others = !needs ? [] : buildsPending(d, st, size, s);
-    return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB, others, warnGB: d.facts?.warnFreeGB });
+    return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB, others, warnGB: d.facts?.warnFreeGB, measuredGB });
   };
   const log = (v: AdmissionVerdict) => (a.log ?? ((l: string) => appendTakeSweepLog(d.root, `${new Date(now).toISOString()} ${l}`)))(admissionLine(mode, d.session, v, a.asked));
   // Third review: the workers refused for disk who asked before this one (by w8597's order) wait for the same room, so while
   // any still asks only a hand-over that needs nothing (a warm slot of the own branch) goes past them. Mode on only.
   const diskAhead = mode === 'on' ? waitersAhead(d, st, true) : [];
-  const ok = (w: AdmissionVerdict) => w.fits && (!diskAhead.length || w.needGB === 0);
+  // w10337: one that fits only as the lone build asks the clean-up for the measured room first, then goes in whatever that freed.
+  const askFirst = !!a.canAsk && !a.asked;
+  const ok = (w: AdmissionVerdict) => w.fits && (!diskAhead.length || w.needGB === 0) && !(w.alone && askFirst);
   let pick = first;
   let v = judge(first);
   if (mode === 'on' && !ok(v) && cands !== 'new') {
@@ -2159,7 +2167,9 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
       break;
     }
   }
-  if (mode === 'on' && v.fits && !ok(v)) {
+  a.alone = mode === 'on' && !!v.alone && !ok(v) && !diskAhead.length;
+  if (a.alone) v = { ...v, fits: false, text: `${v.text}; the clean-up is asked for that room once, then it goes ahead` };
+  else if (mode === 'on' && v.fits && !ok(v)) {
     v = { ...v, fits: false, text: `${v.text}; ${diskAhead.length} worker(s) refused for disk asked before you and wait for that room (${diskAhead.map((w) => w.session).join(', ')})` };
   }
   if (v.fits || mode !== 'on') {
@@ -2168,7 +2178,7 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
     if (!v.fits) d.say(`${admissionLine(mode, '', v)}; warn mode refuses nothing, the take goes on\n`);
     // Third review: what this hand-over was judged to need, so others' sums charge a warm take nothing (pendingGB). Kept
     // aside here and written on the slot only by a hand-over that completes (takeLocked), never by a look that is refused.
-    a.judged = pick ? { slot: pick.id, gb: v.needGB, targetGB: size(pick).gb, whole: size(pick).whole } : undefined;
+    a.judged = pick ? { slot: pick.id, gb: v.needGB, targetGB: size(pick).gb, whole: size(pick).whole } : cands === 'new' ? { slot: 'new', gb: v.needGB, targetGB: 0, whole: true } : undefined;
     return pick;
   }
   a.refused = true;
@@ -2726,7 +2736,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
     const judged = d.admission?.judged;
     // w8948: a slot of its own set up again (a branch switch, a checkout made again) was not judged: its old record goes.
     if (pick !== mine || restarted) {
-      if (judged?.slot === pick.id) pick.admitted = { gb: judged.gb, at, holder: d.session, targetGB: judged.targetGB, whole: judged.whole };
+      if (judged?.slot === pick.id || judged?.slot === 'new') pick.admitted = { gb: judged.gb, at, holder: d.session, targetGB: judged.targetGB, whole: judged.whole };
       else delete pick.admitted;
     }
     if (d.admission) d.admission.judged = undefined;
@@ -2747,14 +2757,14 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
 
 /**
  * w8726: a take the disk refused in this process (not the daemon's, which asks by itself) asks the first clean-up step once,
- * then looks again when that freed something, or when a wait is still owed: takeSlotWaiting left `waitUntil` for this, for
+ * then looks again when that freed something, when it was refused only for that ask (`alone`, w10337), or when a wait is still owed: takeSlotWaiting left `waitUntil` for this, for
  * `--wait N` and `--wait=N` alike.
  */
 export async function retakeAfterAsk(argv: readonly string[], code: number, a: FfuSlotDeps['admission'], ask: () => Promise<boolean>, again: () => number): Promise<number> {
   if (code !== 4 || argv[0] !== 'take' || !a?.refused || !a.canAsk || a.asked) return code;
   a.asked = true;
   const freed = await ask();
-  return freed || a.waitUntil !== undefined ? again() : code;
+  return freed || a.alone || a.waitUntil !== undefined ? again() : code;
 }
 
 /** Keep the told marks a refused take set. */
@@ -3028,13 +3038,35 @@ function setReleased(st: FfuSlotState, list: NonNullable<FfuSlotState['released'
 }
 
 /**
+ * w10337: what the builds of each slot's current hand-over added to its target, for those the take judged to need disk (a warm
+ * slot of the own branch says nothing about a new branch's builds). A cold slot's is left out: it writes everything anew, which
+ * says nothing about a hand-over, and counting it would raise the floor the clean-up empties slots for. Left out too: a size at the take or now that is not a whole
+ * walk's, unless it already grew by the most that counts; and a holder that built nothing. What the clean-up took meanwhile
+ * lowers the figure, never raises it over what was written.
+ */
+function growthOf(d: FfuSlotDeps, slots: FfuSlot[]): Map<string, { take: string; gb: number }> {
+  const out = new Map<string, { take: string; gb: number }>();
+  for (const s of slots) {
+    const m = s.admitted;
+    if (!m || m.holder !== s.holder || !m.whole || m.targetGB === undefined || m.targetGB < FFU_WARM_TARGET_MIN_GB || !(m.gb > 0)) continue;
+    const dir = slotTarget(d.root, s.id);
+    const t = d.admission?.sizeOf ? d.admission.sizeOf(dir) : targetSizeGB(dir, { budgetMs: GROWTH_WALK_MS, stopGB: m.targetGB + FFU_LONG_SESSION_GB });
+    const gb = Math.min(FFU_LONG_SESSION_GB, Math.round((t.gb - m.targetGB) * 10) / 10);
+    if (gb >= GROWTH_BUILD_GB && (t.whole || gb >= FFU_LONG_SESSION_GB)) out.set(s.id, { take: m.at, gb });
+  }
+  return out;
+}
+
+/**
  * Give back the slots you hold (w5885: all of them, or the one on `which.branch` or with id `which.slot`); the ids released.
  * A slot with work stays yours: the error names it, after the others are released.
  */
 export function releaseSlot(d: FfuSlotDeps, which: { branch?: string; slot?: string } = {}): string[] {
+  const asked = (st: FfuSlotState) => heldSlots(st, d.session).filter((s) => (!which.slot || s.id === which.slot) && (!which.branch || s.branch === which.branch));
+  const grew = growthOf(d, asked(readSlotState(d.root))); // before the lock: a walk of a big target takes seconds
   return withLock(d, () => {
     const st = readSlotLine(d.root);
-    const mine = heldSlots(st, d.session).filter((s) => (!which.slot || s.id === which.slot) && (!which.branch || s.branch === which.branch));
+    const mine = asked(st);
     // w7548: one that gives a slot back is not in line for one.
     if (st.waiters?.some((w) => w.session === d.session)) st.waiters = st.waiters.filter((w) => w.session !== d.session);
     dropPlace(slotsBase(d.root), d.session);
@@ -3049,6 +3081,8 @@ export function releaseSlot(d: FfuSlotDeps, which: { branch?: string; slot?: str
       delete s.holder;
       s.usedAt = new Date(d.now()).toISOString();
       out.push(s.id);
+      const g = grew.get(s.id);
+      if (g && g.take === s.admitted?.at) st.growth = growthNow([...(st.growth ?? []), { slot: s.id, gb: g.gb, at: s.usedAt }], d.now());
       // w8814: the slot's target is throwaway under the shared caches; whoever ran the release deletes it after the lock (dropTargets)
       if (d.share) setTargetAside(d.root, s.id, d.now());
     }

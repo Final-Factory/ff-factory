@@ -2955,7 +2955,7 @@ export class Daemon {
           // w6044: the released ffu slots' targets taken first, before the slow steps a restart cuts off.
           floor: this.ffuFloorStep(),
           // w10379: before the released slots' targets, which cost a build: a slot cache is cloned again in seconds
-          idleCaches: this.slotCachesMemo ? () => this.slotCachesMemo!.trimIdle({ floorBytes: cargoFloorGB(this.currentPool()?.diskWarnGB) * 1024 ** 3, free: this.sandboxFree }) : undefined,
+          idleCaches: this.slotCachesMemo ? () => this.slotCachesMemo!.trimIdle({ floorBytes: cargoFloorGB(this.currentPool()?.diskWarnGB, this.ffuReport?.buildGB) * 1024 ** 3, free: this.sandboxFree }) : undefined,
           first: this.ffuFirstStep(low, guard, '', !!opts.critical),
           // w8522: then the slots' stale units and over-cap trims by ffuFirstSweepMode, after the released targets went.
           firstSweep: this.ffuFirstSweep(low, guard, !!opts.critical),
@@ -3060,7 +3060,7 @@ export class Daemon {
       mode: () => slotGrowthStopMode(this.cfg.slotGrowthStopMode),
       free: () => this.sandboxFree(),
       criticalBytes: () => (this.currentPool()?.diskCriticalGB ?? DISK_CRITICAL_GB_DEFAULT) * 1024 ** 3,
-      floorBytes: () => cargoFloorGB(this.currentPool()?.diskWarnGB) * 1024 ** 3,
+      floorBytes: () => cargoFloorGB(this.currentPool()?.diskWarnGB, this.ffuReport?.buildGB) * 1024 ** 3,
       slotsDir: () => (this.cfg.root ? path.join(this.cfg.root, FFU_SLOTS_DIR) : undefined),
       capBytes: () => runnerFirstSettings(this.cfg).ffuSlotTargetCapGB * 1024 ** 3,
       procs: () => (this.freshProcs ?? this.procs)().catch(() => undefined),
@@ -3121,7 +3121,7 @@ export class Daemon {
 
   /** w10337: whether the sandbox drive is under the floor at which FFU work is refused, as the pool last read it. */
   private underFfuFloor(): boolean {
-    return runnerFirstSettings(this.cfg).ffuFloorMode !== 'off' && underFfuFloor(this.pool?.diskState().freeBytes, this.currentPool()?.diskWarnGB);
+    return runnerFirstSettings(this.cfg).ffuFloorMode !== 'off' && underFfuFloor(this.pool?.diskState().freeBytes, this.currentPool()?.diskWarnGB, this.ffuReport?.buildGB);
   }
 
   /** w10337: the line this computer's passes start at while its ffu slots need room; none without slots or with ffuFloorMode off. */
@@ -3130,6 +3130,7 @@ export class Daemon {
       mode: runnerFirstSettings(this.cfg).ffuFloorMode,
       hasSlots: !!this.cfg.root && fs.existsSync(path.join(this.cfg.root, 'ffu-sandboxes')),
       warnGB: this.currentPool()?.diskWarnGB,
+      buildGB: this.ffuReport?.buildGB,
       sandboxFreeBytes: this.pool?.diskState().freeBytes,
     });
     return room ? { room } : {};
@@ -3149,7 +3150,7 @@ export class Daemon {
     return ffuFloorStepOf({
       sayKept,
       cfg: this.cfg,
-      floorBytes: cargoFloorGB(this.currentPool()?.diskWarnGB) * 1024 ** 3,
+      floorBytes: cargoFloorGB(this.currentPool()?.diskWarnGB, this.ffuReport?.buildGB) * 1024 ** 3,
       free: this.sandboxFree,
       guard: () => this.cleanupGuard(),
       procs: () => this.procs().catch(() => undefined),
