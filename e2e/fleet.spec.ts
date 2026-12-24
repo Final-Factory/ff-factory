@@ -179,7 +179,7 @@ function onBeastsDaemon(online = true) {
       sandboxRoot: 'F:/ffsb',
       maxSandboxes: 5,
       maxUnity: 4,
-      maxSandboxAgents: 6,
+      agentLimit: 6,
       sessionIds: ['b-play', 'b-old'],
       sandboxes: [
         { ...machineSb('agent-a', 'Honest co-op playthrough', ['b-play', 'b-old'], 'running', 'feature/honest-coop'), path: 'F:/ffsb/agent-a' },

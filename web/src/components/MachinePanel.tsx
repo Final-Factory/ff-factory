@@ -20,10 +20,10 @@ import { selfRebootChip, selfRebootEligibility } from '../../../shared/selfReboo
 const midTurn = (status: string) => status === 'running' || status === 'starting' || status === 'waiting_permission';
 
 /**
- * A machine's agent cap, as server/machines.ts agentCap counts it (w536): its sandboxes' and its standing agents
- * mid-turn together, max_sandbox_agents or every sandbox full; 2 standing agents on a machine without sandboxes.
+ * A machine's agent limit, as server/machines.ts agentCap has it (w10894): every agent mid-turn there takes one slot; 2
+ * standing agents on a machine without sandboxes.
  */
-const agentCap = (m: Machine) => (m.sandboxRoot ? (m.maxSandboxAgents ?? (m.maxSandboxes ?? 3) * (m.maxAgentsPerSandbox ?? 2)) : 2);
+const agentCap = (m: Machine) => (m.sandboxRoot ? (m.agentLimit ?? (m.maxSandboxes ?? 3) * (m.maxAgentsPerSandbox ?? 2)) : 2);
 
 /**
  * One of the user's Macs or Windows PCs (docs/machines.md): its daemon's state, its clone and its sandboxes. Its

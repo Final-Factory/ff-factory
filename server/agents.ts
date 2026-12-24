@@ -96,7 +96,10 @@ import { ciRunnersText } from './ciRunners.ts';
 import { FFU_SLOT_SETTING, FFU_SLOTS_DEFAULT_MAX, FFU_SLOTS_MOST, ffuSlotCountArg, ffuSlotCountLine, ffuSlotCountOf } from '../shared/ffuSlotCount.ts';
 import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
 import { lightCapOf } from './lightCap.ts';
-import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
+/** What machine_settings changes: the on/off work settings, and the agent limit, a number (w10894). */
+const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING] as const;
+type MachineSettingKey = (typeof MACHINE_SETTINGS)[number];
+import { MAIN_CLONE_NO_AGENTS, agentCap, defaultAgentLimit, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
 import { searchTranscripts } from './search.ts';
 import { describeTurnTimings, turnTimings } from './turnTiming.ts';
@@ -1023,7 +1026,7 @@ export class Agents {
     this.machines = machines;
     machines.pushHoldFor = (m, branch) => this.pushHold(m, branch);
     machines.lightLimit = (m) => {
-      const c = machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, machines.totalAgentCapOf(m)) : undefined;
+      const c = machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m)) : undefined;
       return c?.mode === 'on' ? c.cap : undefined;
     };
     this.identity = identity;
@@ -1241,10 +1244,10 @@ export class Agents {
       light: (id) => machines.offersLight(id),
       makeLight: (id, why) => machines.createLightFolder(id, why),
       dropLight: (id, sb) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb)),
-      lightSaving: (id, sb) => this.folderSaves.standing(id, sb),
+      lightSaving: () => this.folderSaves.standings(),
       lightUnsaved: (id, sb, why) => this.folderSaves.kept(id, sb, why),
       lightSweepLeft: () => this.cfg.lightSweepLeft,
-      lightCap: (m) => (machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, machines.totalAgentCapOf(m)) : undefined),
+      lightCap: (m) => (machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m)) : undefined),
       retireLight: (id, sb) => machines.deleteLightFolder(id, sb, false, true),
       soon: () => void setTimeout(() => !this.closed && this.releasePass(), 5000).unref?.(),
       pass: (run) => {
@@ -1741,7 +1744,14 @@ export class Agents {
     // w3843: each session's first queued message, in one pass (a find over the queue for every session before: O(sessions x queue)).
     const queued = new Map<string, QueuedSend>();
     for (const x of this.sessions.queued()) if (!queued.has(x.id)) queued.set(x.id, x);
-    for (const s of this.store.sessions.values()) {
+    // w10866: a session outside activeSessions carries none of these fields (isDormantSession), so only the active ones and
+    // those that wait now can change. Every one of ~15k sessions was looked at on each queue change before.
+    const look = new Set(this.store.activeSessions.values());
+    for (const id of [...queued.keys(), ...this.waker.all().map((x) => x.sessionId)]) {
+      const s = this.store.sessions.get(id);
+      if (s) look.add(s);
+    }
+    for (const s of look) {
       const wake = this.waker.pending(s.id);
       const wakeAt = wake?.at;
       // Its note's start (w509): what the agent said it will check then.
@@ -3833,7 +3843,17 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * the new session's first message is the dispatcher's text, the request as filed and the handover (handoverNote). The old
    * session keeps its own requests and is stopped when it has nothing else in hand (Orchestrators.retireWhenFree).
    */
-  private async startFreshSession(old: SessionHandle, item: WorkItem, a: { text: string; title: string; requestedBy: Requester; attachments?: string[]; from: 'human' | 'orchestrator'; why: string; overrideGate?: string; moveFrom?: boolean }): Promise<string> {
+  private async startFreshSession(old: SessionHandle, item: WorkItem, a: Parameters<Agents['freshSessionHeld']>[2]): Promise<string> {
+    // w10922: held over its wait for the sandbox, as every start is.
+    const release = this.claimStart(item.id, `${old.info.machineId ?? '?'}/${old.info.machineSandbox ?? '?'}`);
+    try {
+      return await this.freshSessionHeld(old, item, a);
+    } finally {
+      release();
+    }
+  }
+
+  private async freshSessionHeld(old: SessionHandle, item: WorkItem, a: { text: string; title: string; requestedBy: Requester; attachments?: string[]; from: 'human' | 'orchestrator'; why: string; overrideGate?: string; moveFrom?: boolean }): Promise<string> {
     const problem = startProblem(item);
     if (problem) throw new Error(problem);
     const { machineId, machineSandbox } = old.info;
@@ -3928,15 +3948,27 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
   }
 
-  /** w5197: ffu row `w` started beside `clashes`: a line in its log, and each other open request's worker told once. */
+  /**
+   * w5197: ffu row `w` started beside `clashes`: a line in its log, and each other open request's worker told once. w10866:
+   * each is told in a loop turn of its own, after the start: a message to a worker reads the ledger and every session, and
+   * all of them inside start_agent held the loop 1.0 to 1.4 s on 2026-12-24. tellPrConflict reads the request again.
+   */
   private tellFfuShared(w: WorkItem, clashes: readonly FfuClash[]) {
     const lines = clashes.map(clashLine);
     this.orchestrators.noteOnRequest(w.id, `ffu files shared with work in flight (w5197), started anyway: ${lines.join('; ')}`);
     console.log(`ffu overlap check: ${w.id} shares files: ${lines.join('; ')}`);
-    for (const c of clashes) {
-      const peer = c.id && c.id !== w.id ? this.store.work.get(c.id) : undefined;
-      if (peer) this.orchestrators.tellPrConflict(peer.id, { mark: `ffu files shared with ${w.id} (w5197)`, text: peerFilesNote(w.id, c.files) });
-    }
+    const peers = clashes.filter((c) => c.id && c.id !== w.id);
+    const next = () => {
+      const c = peers.shift();
+      if (!c || this.closed) return;
+      try {
+        this.orchestrators.tellPrConflict(c.id!, { mark: `ffu files shared with ${w.id} (w5197)`, text: peerFilesNote(w.id, c.files) });
+      } catch (e) {
+        console.warn(`ffu overlap check: ${c.id} not told of ${w.id}: ${(e as Error).message}`);
+      }
+      if (peers.length) setImmediate(next);
+    };
+    setImmediate(next);
   }
 
   startWorker(req: { sandbox?: string; machine?: string; prompt: string; title?: string; model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string; small?: boolean; effort?: EffortLevel; permissionMode?: PermissionMode; from: 'human' | 'orchestrator'; requestedBy?: Requester; attachments?: AttachmentRef[]; workId?: string }) {
@@ -5678,6 +5710,36 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return `work settings (w8509, machine_settings): ${parts.join('; ')}`;
   }
 
+  /**
+   * w10894: machine `id`'s agent limit read back: the value set, and the one new starts and resumes go by, taken from what
+   * placement compares (placesNow), with the agents that count against it now.
+   */
+  agentLimitLine(id: string): string {
+    const m = this.store.machines.get(placeId(id));
+    if (!m) return `agent limit: no machine ${id}`;
+    const e = m.limitSettings?.agentLimit;
+    const set = m.agentLimit ?? defaultAgentLimit(m);
+    const place = this.placesNow().find((p) => p.id === m.id);
+    const used = place?.maxAgents ?? agentCap(m);
+    const running = place?.midTurn ?? this.machines.midTurnTotal(m.id);
+    const from = e && e.count === m.agentLimit ? `set by ${e.by} at ${e.at.slice(0, 16).replace('T', ' ')}Z: ${e.why}` : 'not set with machine_settings';
+    const differs = used === set ? '' : `; NOT IN EFFECT: placement uses ${used}${m.playOnly?.trim() ? ', a play-only computer runs no agents' : ''}`;
+    const over = running > used ? `: over it, so nothing new starts until fewer than ${used} run; nobody is stopped` : '';
+    return `agent limit (w10894, machine_settings agentLimit): set ${set}, placement uses ${used}, ${running} running${over} (${from})${differs}${this.machines.isOnline(m.id) ? '' : '; its daemon is offline and gets it when it links'}`;
+  }
+
+  /** machine_settings agentLimit: a whole number or default. Answers the change and the live read-back. */
+  private setAgentLimit(id: string, value: string | number, why: string, by: string): string {
+    const count = value === 'default' ? 'default' : typeof value === 'number' ? value : /^\d+$/.test(value) ? Number(value) : NaN;
+    if (Number.isNaN(count)) throw new Error(`machine_settings: agentLimit takes a whole number or default, not ${value}`);
+    const was = agentCap(this.machines.require(id));
+    const m = this.machines.setAgentLimit(id, count, why, by, (this.orchestrators?.now() ?? new Date()).toISOString());
+    const now = agentCap(m);
+    console.log(`[machines] ${id} agentLimit ${value === 'default' ? `back to its default ${m.agentLimit}` : m.agentLimit} by ${by}: ${why} (was ${was}, now ${now}; w10894)`);
+    if (now > was) this.orchestrators?.capacityMayHaveFreed(`${id}'s agent limit went from ${was} to ${now}`);
+    return `${id}: agent limit ${was} -> ${now}. ${now === was ? 'Nothing changed for placement. ' : ''}It holds from the next start or resume on; running agents go on.\n${this.agentLimitLine(id)}`;
+  }
+
   /** w9551: machine `id`'s CI runner counts and its runners' live state, read back live (server/ciRunners.ts). */
   ciRunnersLine(id: string): string {
     const m = this.store.machines.get(placeId(id));
@@ -5721,15 +5783,16 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * default holds again. It steers only new work, from the next placement on: no running worker is ended or moved by it.
    * Throws on a refusal. Answers the live read-back.
    */
-  machineSettings(arg: { machine: string; setting?: WorkSettingKey | typeof FFU_SLOT_SETTING; value?: number | string; why?: string }, by: string): string {
+  machineSettings(arg: { machine: string; setting?: MachineSettingKey; value?: number | string; why?: string }, by: string): string {
     const mm = this.machines;
     const m = mm.require(placeId(arg.machine));
-    if (arg.setting === undefined && arg.value === undefined) return `${this.workSettingsLine(m.id)}\n${this.ffuSlotCountLine(m.id)}`;
-    if (!arg.setting || arg.value === undefined || arg.value === '') throw new Error(`machine_settings: a change takes setting and value (on, off or default; ${FFU_SLOT_SETTING}: 1 to ${FFU_SLOTS_MOST} or default); with neither it reads them back`);
+    if (arg.setting === undefined && arg.value === undefined) return [this.agentLimitLine(m.id), this.ffuSlotCountLine(m.id), this.workSettingsLine(m.id)].join('\n');
+    if (!arg.setting || arg.value === undefined || arg.value === '') throw new Error(`machine_settings: a change takes setting and value (on, off or default; agentLimit: a whole number from 1 to 64 or default; ${FFU_SLOT_SETTING}: 1 to ${FFU_SLOTS_MOST} or default); with neither it reads them back`);
     if (!arg.why?.trim()) throw new Error('machine_settings: a change needs why: the reason, and whose words asked for it if a person did');
+    if (arg.setting === 'agentLimit') return this.setAgentLimit(m.id, arg.value, arg.why.trim(), by);
     if (arg.setting === FFU_SLOT_SETTING) return this.setFfuSlotCount(m.id, ffuSlotCountArg(arg.value), arg.why.trim(), by);
     const value = String(arg.value).trim().toLowerCase();
-    if (value !== 'on' && value !== 'off' && value !== 'default') throw new Error(`machine_settings: ${arg.setting} takes on, off or default, not "${arg.value}"; a number goes with ${FFU_SLOT_SETTING} only`);
+    if (value !== 'on' && value !== 'off' && value !== 'default') throw new Error(`machine_settings: ${arg.setting} takes on, off or default, not "${arg.value}"; a number goes with agentLimit or ${FFU_SLOT_SETTING} only`);
     const a = { setting: arg.setting, value, why: arg.why };
     const was = !!workSettingOf(m.id, a.setting);
     const rest = { ...(m.workSettings ?? {}) };
@@ -7122,7 +7185,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const note = `${stage}${primary.outcome ? `Its last report: ${primary.outcome}` : 'No report yet.'}`;
       let started: string;
       try {
-        started = await this.startMoved(info, primary, to, why, hold, branch, entry.lead, { machine: info.machineId!, sandbox: info.machineSandbox!, ...(branch ? { branch } : {}), why: reason, note, how, ...(saved ? { saved } : {}), ...(message ? { message } : {}), to });
+        const release = this.claimStart(primary.id, to); // w10922: startMoved waits for its folder or branch
+        try {
+          started = await this.startMoved(info, primary, to, why, hold, branch, entry.lead, { machine: info.machineId!, sandbox: info.machineSandbox!, ...(branch ? { branch } : {}), why: reason, note, how, ...(saved ? { saved } : {}), ...(message ? { message } : {}), to });
+        } finally {
+          release();
+        }
       } catch (e) {
         const err = (e as Error).message;
         if (undo) {
@@ -7412,8 +7480,27 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /** w2055: timed legs being started by FF Factory itself (leg id to where), so a pass does not start one twice. */
   private readonly legStarting = new Map<string, string>();
-  /** w2548: requests start_agent is starting now (work id to its sandbox), from its checks until its worker is linked. */
+  /**
+   * w2548, w10922: requests being started now (work id to where) by start_agent, auto-dispatch, a fresh session or a move,
+   * from the checks, before the first await, until the worker is linked or the start failed. In memory only: a portal
+   * restart, which ends the start itself, drops it too.
+   */
   private readonly agentStarting = new Map<string, string>();
+
+  /**
+   * w10922: takes request `id`'s one start, or throws when one is under way. Synchronous, so of two crossing starts exactly
+   * one gets it. The answer releases it, once however often it is called: a late call never drops a newer start's claim.
+   */
+  private claimStart(id: string, at: string): () => void {
+    const underWay = this.startUnderWay(id);
+    if (underWay) throw new Error(startedAlready(id, underWay));
+    this.agentStarting.set(id, at);
+    let held = true;
+    return () => {
+      if (held) this.agentStarting.delete(id);
+      held = false;
+    };
+  }
 
   /**
    * Why request `id` takes no new start now because one is under way (w2548), or undefined: FF Factory's own timed leg start
@@ -7427,7 +7514,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w6774 (review w6773, nit 1): FF Factory's fresh worker for its lost check-in (startLost).
     if (this.lostStarting.has(id)) return "FF Factory is starting a fresh worker for its lost check-in now (w6768)";
     const agent = mine !== 'agent' ? this.agentStarting.get(id) : undefined;
-    if (agent) return `a start_agent for it is starting it in ${agent} now`;
+    if (agent) return `another start of it (start_agent, auto-dispatch or a move) is starting it in ${agent} now`;
     return undefined;
   }
 
@@ -7443,6 +7530,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       if (!info || info.kind !== 'worker' || !onRequest(w, id)) return false;
       return ['running', 'starting', 'waiting_permission', 'idle'].includes(info.status) || occupies(info, !!this.sessions.sessions.get(id)?.live);
     });
+  }
+  /** Workers `ids` for a refusal: each with its place and its state (w10922). */
+  private workersNow(ids: readonly string[]): string {
+    return ids.map((id) => `${this.orchestrators.workerLine(id)} (${this.store.sessions.get(id)?.status ?? 'gone'})`).join(', ');
   }
   /** Workers a timed move (w2277, relocateTimedLeg) is taking off their computer now. */
   private readonly timedMoving = new Set<string>();
@@ -8639,7 +8730,7 @@ ${clone ? mainCloneGrantBrief(clone) : `- Protected: the machine's main clone \`
 - Tools: ${deferredToolsLine('worker', 'Your FF Factory tools (mcp__machine__*) are')} Rules few tasks need are in \`mcp__machine__read_rules\` (\`read_rules <topic>\`), named below where they apply: read the topic before you act in that case; it binds like this prompt. The ff-agents skills' scripts (ui_look.py, ui_layout.py, pr_evidence.py, record_clip.py, ...) are in \`$FF_SKILLS/<skill>/\` (\`${m.platform === 'win32' ? 'python' : 'python3'} "$FF_SKILLS/unity-ui/ui_look.py"\`; a bare \`python\` runs python3 on a machine that has only that; PowerShell \`$env:FF_SKILLS\`): never search a disk for them. A tool a message names that your list lacks: your process starts again on your machine's FF Factory code between turns by itself, so nobody restarts your agent host or process and you never ask anyone to; if the tool is still missing, blocked_on with deploys [your machine's id] or ["portal"].
 
 ${project.unity && !light ? `## Unity
-Your sandbox has its own Unity editor, managed by the FF Factory daemon on this ${mac}. Use \`mcp__machine__unity\` to check its state, start, stop or restart it (force: true for a frozen one); restart it whenever it is hung, crashed or misbehaving, without asking. Use the tool, never taskkill or kill: other sandboxes' editors share this ${mac}, so the harness refuses killing Unity by hand. Every Unity process on this ${mac} counts toward its limit of ${poolSettingsOf(m)?.maxUnity ?? 2} editors, whoever started it, and a start is refused while it is full or while launches wait ahead of yours (the refusal says who holds them; wake_me and try again). Run every other Unity launch (a -batchmode build or test run, a second editor for a peer run) under \`unity-slot run [--count N] [--label "<what>"] -- <command>\`, and \`read_rules unity\` before your first one, when a start is refused for a batch build, or at a fresh sandbox's first boot. Your own player build (a fix, a clip, a playtest) needs no plan: build where you are under \`unity-slot run\`. Start any build or \`unity-slot run\` in the background (\`run_in_background\`) with \`timeout\` 7200000: the time it waits in the slot queue counts toward Claude Code's default 30-minute background limit, which kills a queued build just after its slot is granted, and toward the 2 h most a task may run. Where the queue may be long (\`unity-slot status\`), start it as \`unity-slot run --detach ...\` instead: it waits and runs apart from the task and prints a job id; then \`unity-slot wait <id>\` in the background follows it to its exit code, run again if cut off. A release is FFBox's and builds nothing here; only an urgent release's build (a quick or urgent release) goes through \`build_plan\`, as soon as you know (its description says how). Your editor's MCP instance is \`${unityInstanceName(sb.path)}\`: before ANY Unity MCP call, \`set_active_instance\` with it, in one call (no \`mcpforunity://instances\` read needed; read it only if the pin is refused, and pin the \`${sb.id}@\` whose path is your worktree). The harness refuses Unity MCP calls until you pin, and refuses any other instance.${m.platform === 'win32' ? ' This is Windows: the Bash tool is Git Bash; paths are like D:\\... (forward slashes work in Bash and in git).' : ''}
+Your sandbox has its own Unity editor, managed by the FF Factory daemon on this ${mac}. Use \`mcp__machine__unity\` to check its state, start, stop or restart it (force: true for a frozen one); restart it whenever it is hung, crashed or misbehaving, without asking. Use the tool, never taskkill or kill: other sandboxes' editors share this ${mac}, so the harness refuses killing Unity by hand. Every Unity process on this ${mac} counts toward its limit of ${poolSettingsOf(m)?.maxUnity ?? 2} editors, whoever started it, and a start is refused while it is full or launches wait ahead of yours (it says who; wake_me and try again). One answered "Queued" (no memory for it yet) starts by itself. Run every other Unity launch (a -batchmode build or test run, a second editor for a peer run) under \`unity-slot run [--count N] [--label "<what>"] -- <command>\`, and \`read_rules unity\` before your first one, when a start is refused for a batch build, or at a fresh sandbox's first boot. Your own player build (a fix, a clip, a playtest) needs no plan: build where you are under \`unity-slot run\`. Start any build or \`unity-slot run\` in the background (\`run_in_background\`) with \`timeout\` 7200000: the time it waits in the slot queue counts toward Claude Code's default 30-minute background limit, which kills a queued build just after its slot is granted, and toward the 2 h most a task may run. Where the queue may be long (\`unity-slot status\`), start it as \`unity-slot run --detach ...\` instead: it waits and runs apart from the task and prints a job id; then \`unity-slot wait <id>\` in the background follows it to its exit code, run again if cut off. A release is FFBox's and builds nothing here; only an urgent release's build (a quick or urgent release) goes through \`build_plan\`, as soon as you know (its description says how). Your editor's MCP instance is \`${unityInstanceName(sb.path)}\`: before ANY Unity MCP call, \`set_active_instance\` with it, in one call (no \`mcpforunity://instances\` read needed; read it only if the pin is refused, and pin the \`${sb.id}@\` whose path is your worktree). The harness refuses Unity MCP calls until you pin, and refuses any other instance.${m.platform === 'win32' ? ' This is Windows: the Bash tool is Git Bash; paths are like D:\\... (forward slashes work in Bash and in git).' : ''}
 ` : ''}
 ## Waiting on a person
 When only a person can move you on (reboot/login, decision, approval, secret), call \`mcp__machine__waiting_on_person\` (who, what, about in one plain line, questions: one short plain sentence per decision, 2-4 short answers in the person's voice with your pick marked recommended and consequence per option, publish_review stills/clips as previews, no file names, code identifiers, jargon or bare ids), then end your turn with a report naming them and the action plus \`wNNN: still open: waiting on <Name> to <do what>\`. Never poll for a person with \`wake_me\` (it shows Working; an optional fallback check-in keeps Waiting on input). Your next message ends the declaration. Never ask a person for a computer (offline/asleep/paused/busy is Queued; timed_run, timed_place and request_pair queue by themselves; waiting_on_person refuses computer or unlock-screen asks — run headless work on locked screens and hand window-drawing steps to an unlocked computer).
@@ -9156,7 +9247,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     a: { sandbox?: string; machine?: string; pair_sandboxes?: string[]; prompt: string; title?: string; model?: string; model_reason?: string; effort?: EffortLevel; permission_mode?: PermissionMode; attachments?: string[]; extra_agent?: boolean; override_gate?: string },
     from: 'human' | 'orchestrator',
     requestedBy: Requester,
-    override: string | undefined,
+    why: string,
   ): Promise<string> {
     const small = Agents.smallStart(a.model_reason);
     const picked = workerModelChoice(this.cfg, a, from, this.workerForcedModel(this.modelPersonFor(w.id, requestedBy.userId), small));
@@ -9267,7 +9358,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       }
       this.lastPlaced = l.machine;
       started.push({ session: s.info.id, sandbox: l.label });
-      this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${picked.note} as leg ${i + 1} of its pair run${override ? ` (not a repeat: ${override})` : ''}`, { overrideGate: a.override_gate });
+      this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${picked.note} as leg ${i + 1} of its pair run${why}`, { overrideGate: a.override_gate });
       lines.push(`leg ${i + 1}${i ? '' : ' (host)'}: agent ${s.info.id} in ${l.label}${handed.note}${this.queuedLine(s.info.id)}`);
     }
     this.orchestrators.pairStarted(w.id, started, crossOs ? { crossOs } : {});
@@ -9877,8 +9968,6 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const waiting = this.machines.queueWaiting(m.id);
       const activeMine = mine.filter((s) => isMidTurn(s.info) && !waiting.has(s.info.id));
       const waitingCount = mine.filter((s) => isMidTurn(s.info) && waiting.has(s.info.id)).length;
-      const baseCap = agentCap(m);
-      const totalCap = this.machines.totalAgentCapOf(m);
       const others = this.machines.othersCounted(m.id);
       // w5985, config placementAgentCount "on": counted as its agent cap counts (turns sent, not yet reported, and standing
       // agents too), and the larger of that and its daemon's fresh census, which refuses a start past it.
@@ -9915,13 +10004,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         // w8913 S4: the other projects' agents there count against its cap too (their parent daemon refuses a start past it).
         // w9530: active local queue waiters (ffu-slot, bench, Unity slot) are excluded when its daemon supports lightCap.
         midTurn: (counted?.midTurn ?? activeMine.length) + others,
-        maxAgents: baseCap,
-        ...(totalCap > baseCap
-          ? {
-              maxTotalAgents: totalCap,
-              gameMidTurn: activeMine.filter((s) => !isLightId(s.info.machineSandbox!)).length + others,
-            }
-          : {}),
+        maxAgents: agentCap(m),
         ...(waitingCount > 0 ? { queueWaiting: waitingCount } : {}),
         sandboxes: sbs.length,
         maxSandboxes: pool.maxSandboxes,
@@ -9934,6 +10017,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           : { agentSeats: sbs.reduce((n, s) => n + Math.max(0, pool.maxAgentsPerSandbox - (midTurnIn.get(s.id) ?? 0)), 0) + Math.max(0, pool.maxSandboxes - sbs.length) * pool.maxAgentsPerSandbox }),
         ...(used !== undefined && total ? { memUsedBytes: used, memTotalBytes: total } : {}),
         // Every Unity process there, as its daemon counts them (w469); a daemon before that reports its sandbox editors only.
+        // w10901: and the memory they and the builds there claimed and do not hold yet
+        ...(st?.unity?.ciClaimGB ? { ciClaimGB: st.unity.ciClaimGB } : {}),
+        ...(st?.unity?.claimedGB ? { claimedGB: st.unity.claimedGB } : {}),
         editors: st?.unity?.used ?? sbs.filter((s) => s.unity.state === 'running' || s.unity.state === 'starting').length,
         maxEditors: pool.maxUnity,
         // w2055: editors open in sandboxes no worker holds run nothing: the timing order's "idle" does not count them.
@@ -10400,7 +10486,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ),
         tool(
           'unity',
-          "Start, stop, restart or inspect the Unity editor of a machine's sandbox (\"<machine>/<name>\", or machine plus sandbox; a machine's main clone takes no agents, w536). action: start | stop | restart | status | log. Restart whenever an editor is hung, crashed or misbehaving, without asking: stop asks it to quit and kills it (and what it started) after a grace period; force: true kills at once, for a frozen editor. Each machine's own watch answers an editor's safe dialogs; restart clears the rest. clear_batch (any sandbox of the machine) ends its orphaned or hung -batchmode builds holding Unity slots (owner gone, or no progress for 30 min after an hour) and removes their stale Temp/UnityLockfile.",
+          "Start, stop, restart or inspect the Unity editor of a machine's sandbox (\"<machine>/<name>\", or machine plus sandbox; a machine's main clone takes no agents, w536). action: start | stop | restart | status | log. Restart a hung, crashed or misbehaving editor without asking: stop asks it to quit and kills it (and what it started) after a grace period; force: true kills at once, for a frozen editor. A start short of memory is queued. Each machine's watch answers safe dialogs; restart clears the rest. clear_batch (any sandbox of the machine) ends its orphaned or hung -batchmode builds holding Unity slots (owner gone, or no progress for 30 min after an hour) and removes their stale Temp/UnityLockfile.",
           {
             sandbox: z.string().optional().describe(SANDBOX_ID),
             machine: z.string().optional().describe('A machine id (list_machines): the machine of a bare sandbox name.'),
@@ -10440,7 +10526,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             override_duplicate: z
               .string()
               .optional()
-              .describe("Only when the request's server check found a strong overlap still in flight (list_work shows it): what makes this different work. Refused without it then."),
+              .describe("Only for a strong overlap still in flight with ANOTHER request (list_work shows it): what makes this different work. Refused without it then."),
+            another_worker: z.string().optional().describe('This request has a worker and needs one MORE: why.'),
             override_gate: OVERRIDE_GATE,
             extra_agent: z.boolean().optional().describe("Dispatcher: true puts this request's worker beside another request's live agent in the sandbox on purpose (w1089): only for work that needs no editor and no game tree (FF Factory, FFBox, the plugin: it works in its own clone in its temp folder, w1098), and not past max_agents_per_sandbox. It never switches the sandbox's branch; game work beside a busy worker is refused even with it (w1607). Without it start_agent refuses a sandbox that is not FREE."),
             pair_sandboxes: z.array(z.string()).max(PAIR_MAX_LEGS - 1).optional().describe('Pair run: its other legs\' FREE sandboxes, one per computer; sandbox is leg 1 (host).'),
@@ -11397,6 +11484,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // Reserved for higher work (w1643, config placement.minPriority): who may be placed here.
       ...(this.reservedLine(m.id) ? [this.reservedLine(m.id)!] : []),
       // w8509: its work settings (noBuildWork, noLoadTests, noGpuWork), on or off, set or default.
+      `  ${this.agentLimitLine(m.id)}`,
       `  ${this.workSettingsLine(m.id)}`,
       // w10899: its ffu build slot count, set and in use.
       `  ${this.ffuSlotCountLine(m.id)}`,
@@ -11582,7 +11670,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           max_unity: z.number().int().min(0).max(8).optional().describe('Sandbox Unity editors that may run at once there (default 2). Omitted: kept.'),
           disk_warn_gb: z.number().int().min(1).optional().describe("Its disk guard: below this many GB free on the sandbox volume, no new sandboxes or sandbox editors (default 15, w1951). Omitted: kept."),
           disk_critical_gb: z.number().int().min(1).optional().describe('Below this, idle sandbox editors stop and busy sandbox agents are asked to commit, push and end their turn (default 10, w628). Omitted: kept.'),
-          max_sandbox_agents: z.number().int().min(1).max(16).optional().describe('Its agent cap: agents that may be mid-turn at once on it, in its sandboxes and its standing agents together (default max_sandboxes x max_agents_per_sandbox). Omitted: kept.'),
+          agent_limit: z.number().int().min(1).max(64).optional().describe('Its agent limit: the agents that may run (be mid-turn) on it at once. Every agent takes one slot, in a game sandbox, in a light agent folder or standing (default for a new computer: max_sandboxes x max_agents_per_sandbox). Omitted: kept.'),
+          max_sandbox_agents: z.unknown().optional().describe('Gone (w10894): refused. Set agent_limit, or machine_settings agentLimit.'),
           protected_paths: z.array(z.string()).optional().describe('Absolute folders its agents must never touch and its clean-up never deletes, besides its main clone and daemon folder (e.g. a live game checkout). Omitted: kept.'),
           library_seed: z.string().optional().describe('Absolute path of a warm Library folder new sandboxes are seeded from first (else the main clone\'s, else a sandbox\'s). Omitted: kept; "": cleared.'),
           library_seed_copy: z.enum(['robocopy', 'clone']).optional().describe('How a Windows machine copies the seed: "clone" block-clones on a ReFS Dev Drive (seed and sandboxes on one volume), "robocopy" copies. Omitted: kept.'),
@@ -11616,6 +11705,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           tailnet_name: z.string().optional().describe('With join_code: the PC\'s tailnet device name as the Tailscale admin console shows it (default: the id).'),
         },
         wrap(async (a) => {
+          if (a.max_sandbox_agents !== undefined) throw new Error('add_machine: max_sandbox_agents is gone (w10894): every agent, light or not, takes one slot of one limit. Set agent_limit here, or machine_settings with setting agentLimit.');
           if (a.join_code) {
             // w9516: a project cell never hands a person a join shell command; machines are enrolled and assigned from the hub.
             if (this.cfg.cellMode) throw new Error("this is a project cell: machines are enrolled and assigned to this project from the hub (Final Factory)'s All projects chat and its ops_worker, never by handing a person a join command to run themselves (w9516)");
@@ -11659,7 +11749,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             maxUnity: a.max_unity,
             diskWarnGB: a.disk_warn_gb,
             diskCriticalGB: a.disk_critical_gb,
-            maxSandboxAgents: a.max_sandbox_agents,
+            agentLimit: a.agent_limit,
             protectedPaths: a.protected_paths?.map((p) => machineDir(p, 'protected_paths')!).filter(Boolean),
             librarySeed: a.library_seed === '' ? '' : a.library_seed === undefined ? undefined : machineDir(a.library_seed, 'library_seed'),
             librarySeedCopy: a.library_seed_copy,
@@ -11720,11 +11810,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         'machine_settings',
-        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. A fourth setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. With only machine it reads all of them back, the slot count beside the count the computer really uses.`,
+        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. A fourth setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. With only machine it reads all of them back, the agent limit and the slot count each beside the number really used.`,
         {
           machine: z.string(),
-          setting: z.enum([...WORK_SETTINGS, FFU_SLOT_SETTING]).optional().describe('Which setting to change; absent: read them back.'),
-          value: z.union([z.number(), z.string()]).optional().describe(`on or off sets a work setting (an off entry turns a default off); ${FFU_SLOT_SETTING} takes a number from 1 to ${FFU_SLOTS_MOST}; default removes the entry so the default holds again.`),
+          setting: z.enum(MACHINE_SETTINGS).optional().describe('Which setting to change; absent: read them back.'),
+          value: z.union([z.number(), z.string()]).optional().describe(`on or off sets a work setting (an off entry turns a default off); ${FFU_SLOT_SETTING} takes a number from 1 to ${FFU_SLOTS_MOST}, agentLimit one from 1 to 64; default puts the default back (agentLimit: max_sandboxes x max_agents_per_sandbox).`),
           why: z.string().optional().describe("Every change: why, with the person's words quoted when a person asked."),
         },
         wrap(async ({ machine, setting, value, why }) => this.machineSettings({ machine, setting, value, why }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`)),
@@ -13560,7 +13650,18 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
    * Shared implementation of `start_agent` (MCP tool and deterministic auto-dispatch, w9223).
    * Enforces every placement, gate, overlap, hold, lock, disk, window, and model guard identically.
    */
-  private async runStartAgent(
+  private async runStartAgent(a: Parameters<Agents['startAgentHeld']>[0], opts: Parameters<Agents['startAgentHeld']>[1]): Promise<string> {
+    // w10922: the request's claim, taken in startAgentHeld before its first await. However that ends, it is let go here,
+    // but for a start that goes on after the answer (w5278), which lets it go itself (`later`).
+    const claim: StartClaim = { release: () => {}, later: false };
+    try {
+      return await this.startAgentHeld(a, opts, claim);
+    } finally {
+      if (!claim.later) claim.release();
+    }
+  }
+
+  private async startAgentHeld(
     a: {
       sandbox?: string;
       machine?: string;
@@ -13574,6 +13675,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
       work_id?: string;
       attachments?: string[];
       override_duplicate?: string;
+      another_worker?: string;
       override_gate?: string;
       extra_agent?: boolean;
       pair_sandboxes?: string[];
@@ -13586,6 +13688,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
       from: 'orchestrator' | 'human';
       actor: (forUser?: string, workId?: string) => Requester;
     },
+    claim: StartClaim,
   ): Promise<string> {
     const { role, from, actor } = opts;
     if (a.work_id && role !== 'dispatcher') throw new Error(WORK_ID_ONLY);
@@ -13608,6 +13711,9 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     if (needs === 'game' && namedFor && isLight(namedFor.sb)) throw new Error(gameInLightFolder(w?.id, `${namedFor.machine}/${namedFor.sb.id}`));
     const movedFrom = lightOn && namedFor && !isLight(namedFor.sb) ? `${namedFor.machine}/${namedFor.sb.id}` : undefined;
     const override = a.override_duplicate?.trim().slice(0, 300);
+    const another = a.another_worker?.trim().slice(0, 300);
+    // The workers it had when this start was asked for: another_worker is about these, never one that came meanwhile.
+    let had: string[] = [];
     if (w) {
       const problem = startProblem(w);
       if (problem) throw new Error(problem);
@@ -13628,11 +13734,15 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
       }
       // w2548: a start under way (FF Factory's timed leg start, another start_agent) is refused even with an override.
       const underWay = this.startUnderWay(w.id);
-      if (underWay) throw new Error(`${w.id} is being started already: ${underWay}. Do not start it again: its worker reports to its person's orchestrator once it runs.`);
-      const live = this.workersOn(w);
-      if (live.length && !override) {
-        throw new Error(`${w.id} already has ${live.map((id) => this.orchestrators.workerLine(id)).join(', ')}: send it there (message_agent with work_id), or pass override_duplicate saying why it needs another worker.`);
+      if (underWay) throw new Error(startedAlready(w.id, underWay));
+      // w10922: override_duplicate is about OTHER requests. On 2026-12-24 one given for an overlap also let w10842's second
+      // worker through, 3 s after auto-dispatch's.
+      had = this.workersOn(w);
+      if (had.length && !another) {
+        throw new Error(`${w.id} already has ${this.workersNow(had)}: send it there (message_agent with work_id; session "new" replaces its session), or, only if it needs one more worker beside that one (or a new one elsewhere for a stopped one), pass another_worker saying why (override_duplicate covers other requests only).`);
       }
+      // w10922: claimed here, in the same run as the checks, before any wait (a light folder, a gh read, a pair's legs).
+      claim.release = this.claimStart(w.id, a.sandbox?.trim() || a.machine?.trim() || '?');
     }
     // w2010: workers start on the default model; another needs a reason, logged on the request (before any sandbox is touched).
     // w8628: the person's own default model, when they picked one, replaces the orchestrator's pick.
@@ -13648,7 +13758,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     const modelWho = modelPerson && this.identity.get(modelPerson)?.displayName || modelPerson;
     const picked = workerModelChoice(this.cfg, a, from, forcedModel, modelWho);
     // w1945: a pair run's legs start together, each in a FREE sandbox on its own computer, or none does.
-    if (w && (w.pair || a.pair_sandboxes?.length)) return this.startPairLegs(w, a, from, actor(a.for_user, a.work_id), override);
+    if (w && (w.pair || a.pair_sandboxes?.length)) return this.startPairLegs(w, a, from, actor(a.for_user, a.work_id), startWhy(override, had.length ? another : undefined));
     if (a.pair_sandboxes?.length) throw new Error('pair_sandboxes is for a request (work_id): its legs are recorded on it, and the host leg reports for it');
     // Where it goes after what the request itself is (a repeat, a gate): w1607.
     // w10866: these checks only read, so they share one reading of the computers (each read them afresh, up to five times).
@@ -13770,25 +13880,18 @@ ${w.repo ?? ''}
     }));
     // A sandbox a waiting worker released on its own branch is switched to a fresh one first (w640), never for work
     // that needs only an agent seat, nor under a worker there (w1607). branch (w5278): switched to that one instead.
-    // w2548: the request is held from here until its worker is linked, and checked again after the wait in the same
-    // run as the start, so FF Factory's timed leg start (or another start_agent) cannot start it alongside.
+    // w2548: the request is held (since its checks, w10922) until its worker is linked, and checked again after the wait
+    // in the same run as the start, so FF Factory's timed leg start (or another start_agent) cannot start it alongside.
     const agentSeat = !!a.extra_agent || needs === 'agent';
     const switchTo = a.branch?.trim() ? { branch: a.branch.trim() } : undefined;
-    if (w) this.agentStarting.set(w.id, newOn ?? a.sandbox ?? '?');
-    let plan: ReturnType<Agents['planForNewWork']>;
-    try {
-      plan = this.planForNewWork(a.sandbox, a.machine, w?.id ?? nextId, w?.source, agentSeat, switchTo);
-    } catch (e) {
-      if (w) this.agentStarting.delete(w.id);
-      throw e;
-    }
+    const plan = this.planForNewWork(a.sandbox, a.machine, w?.id ?? nextId, w?.source, agentSeat, switchTo);
     const finish = (handed: { note: string; branch?: string }): string => {
       if (w) {
         const underWay = this.startUnderWay(w.id, 'agent');
-        if (underWay) throw new Error(`${w.id} is being started already: ${underWay}. Do not start it again: its worker reports to its person's orchestrator once it runs.`);
+        if (underWay) throw new Error(startedAlready(w.id, underWay));
         const curW = this.store.work.get(w.id) ?? w;
-        const live = this.workersOn(curW);
-        if (live.length && !override) throw new Error(`${w.id} already has ${live.map((id) => this.orchestrators.workerLine(id)).join(', ')}, started while this start_agent waited for its sandbox: send it there (message_agent with work_id).`);
+        const live = this.workersOn(curW).filter((id) => !had.includes(id));
+        if (live.length) throw new Error(`${w.id} already has ${this.workersNow(live)}, started while this start_agent waited for its sandbox: send it there (message_agent with work_id).`);
         // w9287: a pin set while start_agent waited for its sandbox always wins over the old machine.
         const pinNow = newOn ? this.pinOf(curW) : undefined;
         const pinErr = pinNow ? pinRefusal(curW.id, pinNow, newOn!) : undefined;
@@ -13809,7 +13912,7 @@ ${w.repo ?? ''}
       if (placedLog) console.log(placedLog);
       let item = '';
       if (w) {
-        const why = override ? ` (not a repeat: ${override})` : '';
+        const why = startWhy(override, had.length ? another : undefined);
         this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${modelNote}${why}`, { overrideGate: a.override_gate });
         this.failedStarts.delete(w.id); // w6432: started now, it holds no sandbox as a failed start any more
         item = ` for ${w.id}; ${names(w.requesters)}'s orchestrator is told`;
@@ -13829,21 +13932,11 @@ ${w.repo ?? ''}
     };
     if (!plan.pending) {
       // Nothing to switch: held over the same microtasks as before w5278 (it awaited prepareForNewWork), so w2548's hold is seen.
-      try {
-        await null;
-        await null;
-        return finish(plan);
-      } finally {
-        if (w) this.agentStarting.delete(w.id);
-      }
+      await null;
+      await null;
+      return finish(plan);
     }
-    if (role !== 'dispatcher') {
-      try {
-        return finish(await plan.pending);
-      } finally {
-        if (w) this.agentStarting.delete(w.id);
-      }
-    }
+    if (role !== 'dispatcher') return finish(await plan.pending);
     // w5278: the dispatcher does not wait for the switch (20 to 43 s on BEAST, measured in w5222): the worker starts
     // when it is done, and a start that fails says so in a message. The request and the sandbox stay held meanwhile.
     const label = w?.id ?? 'the agent';
@@ -13856,9 +13949,10 @@ ${w.repo ?? ''}
       if (w) this.orchestrators.noteOnRequest(w.id, `its start_agent in ${at} did not start after the sandbox was prepared (w5278): ${why}`);
       this.notifyDispatcher(`[start failed] ${label} did not start in ${at}: ${why}. Nothing was started for it: start_agent it again (another free sandbox if this one is the problem).`, requestedBy);
     };
+    claim.later = true;
     this.track(plan.pending).then(
       (h) => {
-        if (w) this.agentStarting.delete(w.id);
+        claim.release();
         try {
           const text = finish(h);
           console.log(`start_agent (w5278): ${text}`);
@@ -13868,7 +13962,7 @@ ${w.repo ?? ''}
         }
       },
       (e) => {
-        if (w) this.agentStarting.delete(w.id);
+        claim.release();
         failed(e);
       },
     );
@@ -14041,6 +14135,17 @@ ${w.repo ?? ''}
     }
   }
 }
+
+/** w10922: a start's hold on its request; `later`: the start goes on after its answer and releases it itself. */
+interface StartClaim {
+  release: () => void;
+  later: boolean;
+}
+
+const startedAlready = (id: string, underWay: string) => `${id} is being started already: ${underWay}. Do not start it again: its worker reports to its person's orchestrator once it runs.`;
+
+/** What a start's line on the request says of the reasons it was given. */
+const startWhy = (override?: string, another?: string) => `${override ? ` (not a repeat: ${override})` : ''}${another ? ` (one more worker on purpose: ${another})` : ''}`;
 
 /**
  * w8945 (docs/multi-project.md §8.1 H3): what a portal orchestrator is told on top of a person's brief. It answers for the

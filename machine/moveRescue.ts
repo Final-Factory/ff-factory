@@ -417,7 +417,7 @@ async function refTouched(git: MoveRescueDeps['git'], dir: string, ref: string):
   return r.code === 0 ? entryTime(r.out) : undefined;
 }
 
-async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, branch: string | undefined, since?: number, rescueBranches = false): Promise<{ tips: OtherTip[]; leftOut: number; earlier: number } | { error: string }> {
+async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, branch: string | undefined, since?: number, rescueBranches = false): Promise<{ tips: OtherTip[]; leftOut: number; earlier: number; partial?: string } | { error: string }> {
   const fe = await git(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads'], dir, READ_ONLY_GIT);
   if (fe.code !== 0) return { error: `not read: git for-each-ref: ${short(fe.err) || `exit ${fe.code}`}` };
   const heads = fe.out
@@ -445,17 +445,22 @@ async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, 
       all.push({ name: `branch ${ref.slice('refs/heads/'.length)}`, sha });
     }
   }
-  const has = await git(['rev-parse', '--verify', '--quiet', 'refs/stash'], dir, READ_ONLY_GIT);
+  // w10337: for-each-ref ends well with nothing when there is no stash; rev-parse's exit 1 also stood for a call that timed out.
+  const has = await git(['for-each-ref', '--format=%(objectname)', 'refs/stash'], dir, READ_ONLY_GIT);
+  let partial = has.code === 0 ? undefined : `not read: git for-each-ref refs/stash: ${short(has.err) || `exit ${has.code}`}`;
   if (has.code === 0 && has.out.trim()) {
     const st = await git(['log', '-g', '--date=unix', '--format=%H %gd', 'refs/stash', '--'], dir, READ_ONLY_GIT);
-    const entries = st.code === 0 ? st.out.split('\n').map((l) => l.trim().split(' ')).filter((p) => /^[0-9a-f]{40,64}$/.test(p[0] ?? '')) : [[has.out.trim()]];
+    const entries = st.code === 0 ? st.out.split('\n').map((l) => l.trim().split(' ')).filter((p) => /^[0-9a-f]{40,64}$/.test(p[0] ?? '')) : [];
+    if (st.code !== 0) partial = `its older stashes were not read: git log -g refs/stash: ${short(st.err) || `exit ${st.code}`}`;
+    // The newest one is known without its reflog.
+    if (!entries.length) entries.push([has.out.trim()]);
     entries.forEach(([sha, gd], i) => {
       // w7160: a stash made before this worker was placed is an earlier worker's (one with no entry time counts).
       if (since !== undefined && (entryTime(gd) ?? Infinity) < since) earlier++;
       else all.push({ name: `stash@{${i}}`, sha: sha! });
     });
   }
-  return { tips: all.slice(0, MAX_OTHER_TIPS), leftOut: Math.max(0, all.length - MAX_OTHER_TIPS), earlier };
+  return { tips: all.slice(0, MAX_OTHER_TIPS), leftOut: Math.max(0, all.length - MAX_OTHER_TIPS), earlier, ...(partial ? { partial } : {}) };
 }
 
 /**
@@ -490,7 +495,7 @@ export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, op
   const o = await otherTips(git, dir, at.head, branch, since, opts.rescueBranches);
   // w7160 (Low 3): a failed read of the other branches is noted for them only; HEAD's own work is still saved.
   if ('error' in o) return { ...at, dirty, unpushed, othersError: o.error };
-  return { ...at, dirty, unpushed, ...(o.tips.length ? { others: o.tips } : {}), ...(o.leftOut ? { othersLeftOut: o.leftOut } : {}), ...(o.earlier ? { othersEarlier: o.earlier } : {}) };
+  return { ...at, dirty, unpushed, ...(o.tips.length ? { others: o.tips } : {}), ...(o.leftOut ? { othersLeftOut: o.leftOut } : {}), ...(o.earlier ? { othersEarlier: o.earlier } : {}), ...(o.partial ? { othersError: o.partial } : {}) };
 }
 
 const safeName = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'x';

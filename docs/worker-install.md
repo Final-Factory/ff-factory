@@ -489,6 +489,9 @@ reach its port 22 (desktop-coosego) can now be updated, restarted and unloaded a
    incremental bundle is 790 KB (measured). A daemon whose checkout lacks the base refuses it ("the bundle is not one git
    can read", or "git fetch failed": `THIN_REFUSED`), and `linkUpdate` sends the full bundle in the same call, so no
    machine is left with less than the full bundle gave it. Any other refusal is not sent again that way.
+   Nor is one whose git config scan timed out on the daemon (w10940: `self_update_ack` with `reason: 'scan-timeout'`,
+   `UpdateScanTimedOut`; an older daemon's text is read for the same): the full bundle only gives a slow computer more to do
+   at once, so the rollout sends the incremental one again later (docs/ops-worker.md).
 2. **The daemon checks it before anything runs.** It downloads `GET /machine/update/<sha256>` with its own credential (the
    portal serves only the bundle it offered that machine, for an hour), checks the size and SHA-256 against the message (which
    came on its own authenticated link), runs `git bundle verify`, fetches it into the install's checkout `<daemon>/src` (git
@@ -604,7 +607,7 @@ smart enough to automatically reinstall it in v: if the V: ever gets reset"). No
   reads as JSON.
 
 **Tests**: `server/machineLink.test.ts` (a real daemon and portal over WebSockets: the update and its report, a second one
-refused while a job runs, a failed one put back, the incremental bundle and its fall back to the full one (w5593), who may fetch the bundle, a wrong size, SHA-256 or commit refused, a
+refused while a job runs, a failed one put back, the incremental bundle and its fall back to the full one (w5593), a timed-out config scan (w10940), who may fetch the bundle, a wrong size, SHA-256 or commit refused, a
 restart, an unload, a daemon outside a worker root left to ssh), `scripts/worker/linkJob.test.ts` (the job: an update, a put
 back, a put back that cannot move the folders or does not come online, a reboot, the tools and unload forms, the OS job's
 task XML, LaunchAgent and systemd-run line), `server/machineRollout.test.ts` and `server/opsWorker.test.ts` (the link path,

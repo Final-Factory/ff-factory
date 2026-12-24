@@ -208,7 +208,7 @@ test('w10222: replaced or failed earlier worker stops counting as "still on it" 
       prompt: 'Continue w1 on a free slot',
       title: 'w1: FFU name tag settings',
       work_id: 'w1',
-      override_duplicate: 'Previous worker stopped waiting for a free ffu-slot',
+      another_worker: 'Previous worker stopped waiting for a free ffu-slot',
     });
     assert.equal(started.isError, false, started.text);
     const newId = /Started agent (\w+)/.exec(started.text)![1];

@@ -306,7 +306,7 @@ test('w2548: the timing order starts a timed leg, and the dispatcher starting it
   assert.equal(again.isError, true, again.text);
   assert.match(again.text, new RegExp(`^ERROR: w2 already has worker ${first} "w2: timed leg for w1`));
   // With an override it is still refused in that sandbox: the leg's own worker occupies it.
-  const forced = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Profile it', title: 'w2: profiled capture', work_id: 'w2', override_duplicate: 'a second look' });
+  const forced = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Profile it', title: 'w2: profiled capture', work_id: 'w2', another_worker: 'a second look' });
   assert.equal(forced.isError, true, forced.text);
   assert.match(forced.text, new RegExp(`sandbox pc/alpha is not free: ${first} "w2: timed leg for w1`));
   assert.deepEqual(store.work.get('w2')!.sessionIds, [first], 'one worker on the leg');
@@ -321,8 +321,10 @@ test('w2548: a start under way holds the request: start_agent during the timing 
   // The order's start has begun (its sandbox being handed over) and has no worker yet: the dispatcher's start is refused,
   // into the same sandbox or another, override or not.
   assert.equal(agents.startTimedLeg(store.work.get('w2')!, 'pc', 'pc is idle'), true);
-  for (const extra of [{ sandbox: 'pc/alpha' }, { sandbox: 'pc/beta', override_duplicate: 'a second look', extra_agent: true }]) {
-    const r = await call(dispatcher().info, 'start_agent', { prompt: 'Profile it', title: 'w2: profiled capture', work_id: 'w2', ...extra });
+  // Both asked at once: on a loaded computer the order's start can end while a first refusal is answered.
+  const asks = [{ sandbox: 'pc/alpha' }, { sandbox: 'pc/beta', another_worker: 'a second look', extra_agent: true }]
+    .map((extra) => call(dispatcher().info, 'start_agent', { prompt: 'Profile it', title: 'w2: profiled capture', work_id: 'w2', ...extra }));
+  for (const r of await Promise.all(asks)) {
     assert.equal(r.isError, true, r.text);
     assert.match(r.text, /^ERROR: w2 is being started already: FF Factory is starting it itself on pc now \(its timing order, w2055\)/);
   }
@@ -332,7 +334,7 @@ test('w2548: a start under way holds the request: start_agent during the timing 
   // The other way round: while start_agent starts w3, the order does not start it too.
   const p = call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Profile it', title: 'w3: profiled capture', work_id: 'w3', extra_agent: true });
   await until('start_agent holds w3', () => agents.startUnderWay('w3') !== undefined);
-  assert.match(agents.startUnderWay('w3')!, /a start_agent for it is starting it in/);
+  assert.match(agents.startUnderWay('w3')!, /another start of it \(start_agent, auto-dispatch or a move\) is starting it in/);
   assert.equal(agents.startTimedLeg(store.work.get('w3')!, 'pc', 'pc is idle'), false);
   const r = await p;
   assert.equal(r.isError, false, r.text);

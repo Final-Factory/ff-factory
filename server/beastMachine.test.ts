@@ -15,7 +15,7 @@ import { PROTOCOL_VERSION } from './machineProtocol.ts';
 import { daemonConfig, type DeployOptions } from './machineDeploy.ts';
 import { LOCAL, installScript, scriptCommand } from './machineDeployWin.ts';
 import { Daemon, type Probes } from '../machine/daemon.ts';
-import { SandboxPool, librarySource, samePath, totalAgentsRefusal, type PoolDeps, type SandboxEditor } from '../machine/sandboxes.ts';
+import { SandboxPool, librarySource, samePath, agentLimitRefusal, type PoolDeps, type SandboxEditor } from '../machine/sandboxes.ts';
 import { machineRunEnv } from './secrets.ts';
 import { setVaultContext } from './vault.ts';
 import { fakeToken, useFakeVault } from './testVault.ts';
@@ -193,9 +193,9 @@ test('beast machine: the Library seed comes first and is block-cloned; a protect
 
   assert.equal(librarySource(r.base, [], () => false, path.join(r.root, 'empty-seed')), undefined, 'an empty or missing seed is skipped');
   assert.equal(librarySource(r.base, [{ path: path.join(r.sbRoot, 'mp-r2'), status: 'ready', editorUp: false }], (dir) => fs.existsSync(path.join(dir, 'Library')), path.join(r.root, 'nope')), path.join(r.sbRoot, 'mp-r2', 'Library'));
-  assert.equal(totalAgentsRefusal(5, { maxAgents: 6 }), undefined);
-  assert.match(totalAgentsRefusal(6, { maxAgents: 6 })!, /already 6 agents running in this machine's sandboxes \(max_sandbox_agents 6\)/);
-  assert.equal(totalAgentsRefusal(60, {}), undefined, 'no total set: none');
+  const six = Array.from({ length: 6 }, (_, i) => ({ id: `a${i}`, sandbox: `slot${i}`, status: 'running' as const, live: true }));
+  assert.equal(agentLimitRefusal(six.slice(1), 6), undefined);
+  assert.match(agentLimitRefusal(six, 6)!, /already 6 agents mid-turn on this machine, .*\(its agent cap 6\)/);
   assert.equal(samePath('C:\\ffsb\\_base\\.git', 'c:/ffsb/_base/.git/', 'win32'), true);
   assert.equal(samePath('/a/b', '/a/B', 'darwin'), false);
 });
@@ -346,7 +346,7 @@ test('beast machine: add_machine local takes its settings from the config, deplo
     return { platform: 'win32', home: 'C:\\Users\\rydin', repoPath: o.repoPath!, node: 'node.exe', nodeVersion: '24.0.0', version: 'abc1234', started: true };
   };
   // Its limits and Library seed are add_machine's (w510: the portal's own pool's limits went with it).
-  const m = mm.deployMachine({ id: 'BEAST', local: true, maxUnity: 3, maxSandboxes: 5, maxAgentsPerSandbox: 6, maxSandboxAgents: 6, librarySeed: 'F:\\ffsb\\_seed\\Library', librarySeedCopy: 'clone' });
+  const m = mm.deployMachine({ id: 'BEAST', local: true, maxUnity: 3, maxSandboxes: 5, maxAgentsPerSandbox: 6, agentLimit: 6, librarySeed: 'F:\\ffsb\\_seed\\Library', librarySeedCopy: 'clone' });
   assert.equal(m.local, true);
   assert.equal(m.name, 'BEAST');
   assert.equal(m.maxUnity, 3, 'what add_machine is given wins');

@@ -13,6 +13,7 @@ import { DOTNET_DIR, FF_LANDLOCK, makeDotnetShm } from './writeLock.ts';
 import { fencedEditorEnv, fencedEditorEnvLine, fencedEditorFallbackWarning, fencedEditorFullEnvLine, fullEnvFallback, type FencedEditorEnv } from './editorEnv.ts';
 import { editorTempEnv } from './sharedCaches.ts';
 import type { GitPackages } from './gitPackages.ts';
+import { noteListing } from './procListings.ts';
 import { SANDBOX_EXEC, seatbeltProfile, type WorkerFence } from '../server/workerFence.ts';
 import { accessibilityStep, axPrompt, axTrusted, closeMacWindow, listMacDialogs, macPermissionProblem, nodeBinary, pressMacButton, sessionAway, sessionState, tccAccessibility, type SessionState } from './macDialogs.ts';
 
@@ -1021,8 +1022,8 @@ export function parseWinProcs(json: string, log?: (line: string) => void): Proc[
 
 // Control characters other than tab and line breaks are dropped from names and command lines before ConvertTo-Json,
 // which in Windows PowerShell 5.1 lets them through raw (parsePsJson copes if one still does).
-const WIN_PROCS =
-  "$bad = '[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f]'; Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid = $_.ProcessId; ppid = $_.ParentProcessId; name = ([string]$_.Name) -replace $bad, ''; cmd = ([string]$_.CommandLine) -replace $bad, '' } } | ConvertTo-Json -Compress";
+export const WIN_PROCS =
+  "$bad = '[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f]'; Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CommandLine | ForEach-Object { [pscustomobject]@{ pid = $_.ProcessId; ppid = $_.ParentProcessId; name = ([string]$_.Name) -replace $bad, ''; cmd = ([string]$_.CommandLine) -replace $bad, '' } } | ConvertTo-Json -Compress";
 
 /** The PowerShell that starts the editor so that it is nobody's child (it outlives a daemon restart) and prints its pid. */
 export function winLaunchScript(bin: string, args: string[], cwd: string): string {
@@ -1079,9 +1080,13 @@ export function realDeps(platform: UnityPlatform = 'darwin', log: (line: string)
   return {
     ...base,
     procs: async () => {
+      noteListing();
       const r = await ps(WIN_PROCS, 60_000);
       if (r.code !== 0) throw new Error(`listing processes failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`);
-      return parseWinProcs(r.stdout);
+      const procs = parseWinProcs(r.stdout);
+      // w10912: this PowerShell is always in its own listing, so an empty one is a failure, never "no processes".
+      if (!procs.length) throw new Error(`listing processes failed: it named no process: ${r.stderr.trim().slice(0, 200)}`);
+      return procs;
     },
     // taskkill without /F asks the program to close (the editor may save and quit); /F ends it at once.
     kill: async (pid, signal) => {

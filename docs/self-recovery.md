@@ -1230,8 +1230,10 @@ a full FFU checkout (about 6.7 GB in all, w10893). Each clean-up pass now looks 
 every commit, branch, stash and setting. Git does it (`git sparse-checkout set`), and takes only tracked files that equal its
 index: an edited, untracked or ignored file stays. A clone is left alone unless nothing of it was used for 6 hours (1 hour while the
 disk is low), no process names the worker's folder or runs in it, no check-in is due within 30 minutes, 50 MB or more would go, and
-it has no uncommitted change, operation under way, worktree or submodule. The daemon puts the files back, with no network, before that
-worker starts again (`restoreClones`); `FF-CLONE-FILES-REMOVED.md` in the clone names the way by hand: `git sparse-checkout disable`. daemon.json `pausedClonesMode`: `warn` (the default) logs
+it has no uncommitted change, operation under way, worktree or submodule. One the daemon would not put back as it was stays too: LFS
+files left as pointers or not in the git folder, `lfs.fetchinclude` or `lfs.fetchexclude` set, any git filter but LFS (one that strips on commit leaves git with less than the file holds), a sparse checkout list of its own, or line endings the daemon's own git treats another way (one file of each kind is compared). The daemon puts the files back, with no network, before that
+worker starts again (`restoreClones`); `FF-CLONE-FILES-REMOVED.md` in the clone names the way by hand: `git sparse-checkout disable`. When that fails, or takes over two minutes, the worker is told in its next tool result, since git status looks clean
+without the files; a pass tries again for a running worker. daemon.json `pausedClonesMode`: `warn` (the default) logs
 `clean-up: would remove the checked-out files of a stopped worker's clone …` with their size, `on` removes them, `off` does neither.
 
 **A closed worker's unpushed clone is saved, then goes (w10337).** A clone in the temp folder of a worker whose requests all closed
@@ -1239,10 +1241,10 @@ stayed with no age limit when a commit or stash in it was on no remote; on m3 on
 takes those unused for 24 hours (6 while the disk is low) and of 50 MB or more (`machine/closedCloneRescue.ts`, every OS): the edits,
 untracked files, and the local branches and stashes the remote lacks are pushed to `rescue/move/closed-<session>-…` branches of the clone's own repository
 with the machine's gh login, by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
-repository is not known to be private, when the push fails, when anything in it changed during the push, when only a tag holds a
-commit, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
+repository is not known to be private, when the push fails, when anything in it changed during the push, when only a tag, a note or a ref of its own holds a
+commit, when it holds ignored files other than whole build folders (`target/`, `node_modules/` and the like; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
 fails), or when it has submodules, worktrees or another clone in the install folder that needs it.
-Ignored files and commits only the reflog names are not saved. To get work back: `git fetch origin <rescue branch>`. daemon.json `closedCloneRescueMode`: `warn` (the
+Commits only the reflog names are not saved. A clone whose push landed but that stayed is marked (`.git/ff-rescue-begun`), so the older rule keeps it and a later pass saves the rest. To get work back: `git fetch origin <rescue branch>`. daemon.json `closedCloneRescueMode`: `warn` (the
 default) logs `clean-up: would save to a rescue branch and remove …`, `on` does it, `off` does neither.
 
 **A finished worker's bulk goes too (w2223).** On 2026-10-26 LothDesktop's V: clean-up (w2219) freed 0 GB of a 60 GB
@@ -2015,10 +2017,10 @@ judges each KEEP, so no worker is shown a DELETE row it cannot delete. A daemon 
 **A seed nobody seeds from goes (w10337).** `<root>/seed/Library` is read only when the pool's `librarySeed` names it; without
 that setting a new game sandbox copies the main clone's Library, else a ready sandbox's. On m3, 2026-12-24, the unnamed seed
 held 14.0 GB (private bytes, w10893) while FFU builds waited for disk. Each clean-up pass now judges it (`machine/unusedSeed.ts`,
-every OS): it goes once the portal's settings have named no seed there for 24 hours on end, another warm Library is there to seed
+every OS): it goes once the portal's settings have named no seed there for 24 hours on end (one hour while the disk is low), another warm Library is there to seed
 from (one an editor imported), it is a real folder in the install folder with nothing but its build caches written in that time, no process names it, and
-no copy or trim of it runs. daemon.json `unusedSeedMode`: `warn` (the default) logs `clean-up: would remove the Library seed …`
-with its size, `on` renames it and deletes it after the pass, `off` does neither.
+no copy or trim of it runs. daemon.json `unusedSeedMode`: `warn` logs `clean-up: would remove the Library seed …`
+with its size, `on` (the default) renames it and deletes it after the pass, `off` does neither.
 A seed put there anew starts its own day, and a `librarySeed` that names a folder that is not there keeps it. daemon.json's own
 `librarySeed` does not: the portal's settings are the ones in force, and the log line names the difference. The way back: set `off`, copy a ready sandbox's Library to
 `<root>/seed/Library` with its editor stopped, and name it in the pool's `librarySeed` (a named seed is never judged unused).

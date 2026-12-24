@@ -1,11 +1,12 @@
 /** w10337: a stopped worker's clone loses its unchanged checked-out files and nothing else, and one git command brings them back. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CLONE_NOTE, PAUSED_CLONE_LOW_MS, PAUSED_CLONE_MS, judgeClone, pausedClonesMode, removeFiles, restoreClones, sweepPausedClones, type PausedClonesDeps } from '../machine/pausedClones.ts';
+import { CLONE_NOTE, PAUSED_CLONE_LOW_MS, PAUSED_CLONE_MS, type PausedClonesDeps, filterWhy, judgeClone, otherBackWhy, pausedClonesMode, removeFiles, restoreClones, sweepPausedClones } from '../machine/pausedClones.ts';
 import { rescueCheckout } from '../machine/moveRescue.ts';
 
 const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
@@ -205,3 +206,159 @@ test('w10337: a worker folder that is a link, or under one, is not touched', asy
 });
 
 test('w10337: the mode', () => assert.deepEqual([undefined, 'on', ' OFF ', 'yes'].map(pausedClonesMode), ['warn', 'on', 'off', 'warn']));
+
+const hasLfs = spawnSync('git', ['lfs', 'version']).status === 0;
+const lfsPointer = (oid: string, size: number) => `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${size}\n`;
+
+test('w10337: a clone whose files would not come back as they are keeps them', async (t) => {
+  const eol = world(t);
+  fs.writeFileSync(path.join(eol.clone, 'a.txt'), Buffer.from([0x61, 0xff, 0xfe, 0x0a]));
+  git(eol.clone, 'commit', '-qam', 'not UTF-8');
+  assert.equal(await otherBackWhy(eol.clone), undefined);
+  // The worker's git wrote LF; the one that would put the files back writes CRLF.
+  git(eol.clone, 'config', 'core.autocrlf', 'true');
+  assert.match((await otherBackWhy(eol.clone))!, /another way/);
+  git(eol.clone, 'config', 'core.autocrlf', 'false');
+  assert.equal(await otherBackWhy(eol.clone), undefined);
+
+  // A filter that strips on commit: git status is clean, and only some files, or untracked ones, hold more than git does.
+  const f = world(t);
+  git(f.clone, 'config', 'filter.mine.clean', 'cat >/dev/null; printf stored');
+  put(path.join(f.clone, '.gitattributes'), '*.dat filter=mine -text\n');
+  put(path.join(f.clone, 'a.dat'), 'stored');
+  put(path.join(f.clone, 'x.dat'), 'more than is stored');
+  git(f.clone, 'add', '.');
+  git(f.clone, 'commit', '-qm', 'filter');
+  assert.equal(git(f.clone, 'status', '--porcelain'), '');
+  assert.match((await otherBackWhy(f.clone))!, /a git filter \(mine\).*a\.dat/);
+  git(f.clone, 'rm', '-q', '--cached', 'a.dat', 'x.dat');
+  assert.match((await filterWhy(f.clone))!, /a git filter \(mine\)/);
+
+  const w = world(t);
+  git(w.clone, 'config', 'filter.lfs.process', '');
+  git(w.clone, 'config', 'filter.lfs.clean', 'cat');
+  git(w.clone, 'config', 'filter.lfs.smudge', 'cat');
+  const oid = createHash('sha256').update('content').digest('hex');
+  put(path.join(w.clone, '.gitattributes'), '*.bin filter=lfs -text\n');
+  put(path.join(w.clone, 'big.bin'), lfsPointer(oid, 7));
+  git(w.clone, 'add', '.');
+  git(w.clone, 'commit', '-qm', 'lfs');
+  assert.match((await otherBackWhy(w.clone))!, /not all of its LFS files/);
+  put(path.join(w.clone, '.git', 'lfs', 'objects', oid.slice(0, 2), oid.slice(2, 4), oid), 'content');
+  assert.match((await otherBackWhy(w.clone))!, /not checked out \(big\.bin\)/);
+  put(path.join(w.clone, 'big.bin'), 'content');
+  // The daemon's git runs git-lfs itself, whatever the clone's own config says.
+  if (hasLfs) assert.equal(await otherBackWhy(w.clone), undefined);
+  // Files these settings leave out would come back as pointers.
+  put(path.join(w.clone, '.lfsconfig'), '[lfs]\n\tfetchexclude = *.bin\n');
+  assert.match((await otherBackWhy(w.clone))!, /fetchexclude/);
+  fs.rmSync(path.join(w.clone, '.lfsconfig'));
+  git(w.clone, 'config', 'lfs.fetchinclude', 'other');
+  assert.match((await otherBackWhy(w.clone))!, /fetchinclude/);
+});
+
+test('w10337: a worker whose files could not be put back is told, and two restores at once are one', async (t) => {
+  const w = world(t);
+  await sweepPausedClones(w.d);
+  put(path.join(w.clone, '.git', 'index.lock'), '');
+  const told: string[] = [];
+  assert.equal(await restoreClones(w.session, async () => 'git', () => {}, (l) => told.push(l)), 0);
+  await restoreClones(w.session, async () => 'git', () => {}, (l) => told.push(l));
+  assert.equal(told.length, 1, 'once');
+  assert.match(told[0]!, /git sparse-checkout disable/);
+  const both = await Promise.all([1, 2].map(() => restoreClones(w.session, async () => undefined, () => {}, (l) => told.push(l))));
+  assert.ok(both.includes(1) && told.length === 1, told.join('\n'));
+  assert.ok(has(w.clone, 'a.txt') && !has(w.clone, CLONE_NOTE));
+});
+
+test('w10337: what a worker did by hand after a failed restore is not undone', async (t) => {
+  const w = world(t);
+  await sweepPausedClones(w.d);
+  git(w.clone, 'sparse-checkout', 'disable');
+  fs.rmSync(path.join(w.clone, 'a.txt'));
+  await restoreClones(w.session, async () => undefined, () => {});
+  assert.ok(!has(w.clone, 'a.txt') && !has(w.clone, CLONE_NOTE));
+  assert.match(git(w.clone, 'status', '--porcelain'), /D a\.txt/);
+});
+
+test('w10337: nothing is written through a link in the git folder', { skip: process.platform === 'win32' }, async (t) => {
+  const w = world(t);
+  const outside = path.join(w.root, 'outside');
+  put(outside, 'keep me');
+  for (const f of ['exclude', 'sparse-checkout']) {
+    const p = path.join(w.clone, '.git', 'info', f);
+    fs.rmSync(p, { force: true });
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.symlinkSync(outside, p);
+    assert.deepEqual(await sweepPausedClones(w.d), []);
+    assert.match(w.log.at(-1)!, /is a link/);
+    fs.rmSync(p);
+  }
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'keep me');
+});
+
+test('w10337: a restore git could not judge keeps the note, and the next one brings the files back', async (t) => {
+  const w = world(t);
+  await sweepPausedClones(w.d);
+  const head = path.join(w.clone, '.git', 'HEAD');
+  const was = fs.readFileSync(head, 'utf8');
+  fs.writeFileSync(head, '');
+  const told: string[] = [];
+  assert.equal(await restoreClones(w.session, async () => undefined, () => {}, (l) => told.push(l)), 0);
+  assert.ok(has(w.clone, CLONE_NOTE) && !has(w.clone, 'a.txt') && told.length === 1);
+  fs.writeFileSync(head, was);
+  assert.equal(await restoreClones(w.session, async () => undefined, () => {}), 1);
+  assert.ok(has(w.clone, 'a.txt') && !has(w.clone, CLONE_NOTE));
+});
+
+test('w10337: a removal ended before git wrote its list is undone whole', async (t) => {
+  const w = world(t);
+  // What a SIGTERM leaves: the setting on, no list, no lock, some files gone that the index still counts as there.
+  put(path.join(w.clone, CLONE_NOTE));
+  git(w.clone, 'config', 'core.sparseCheckout', 'true');
+  fs.rmSync(path.join(w.clone, 'src'), { recursive: true });
+  assert.equal(await restoreClones(w.session, async () => undefined, () => {}), 1);
+  assert.ok(has(w.clone, 'src', 'deep', 'b.txt') && has(w.clone, 'a.txt'));
+  assert.equal(git(w.clone, 'status', '--porcelain'), '');
+});
+
+test('w10337: a restore that could not write a file is not done, whatever the git setting says', async (t) => {
+  for (const cut of [true, false]) {
+    const w = world(t);
+    if (cut) {
+      put(path.join(w.clone, CLONE_NOTE));
+      git(w.clone, 'config', 'core.sparseCheckout', 'true');
+      fs.rmSync(path.join(w.clone, 'src'), { recursive: true });
+    } else await sweepPausedClones(w.d);
+    // A file where the folder has to go.
+    put(path.join(w.clone, 'src'), 'in the way');
+    for (const _ of [1, 2]) {
+      assert.equal(await restoreClones(w.session, async () => undefined, () => {}), 0, `cut ${cut}`);
+      assert.ok(has(w.clone, CLONE_NOTE));
+    }
+    assert.equal(fs.readFileSync(path.join(w.clone, 'src'), 'utf8'), 'in the way');
+    fs.rmSync(path.join(w.clone, 'src'));
+    assert.equal(await restoreClones(w.session, async () => undefined, () => {}), 1);
+    assert.ok(has(w.clone, 'src', 'deep', 'b.txt') && has(w.clone, 'a.txt') && !has(w.clone, CLONE_NOTE));
+    assert.ok(!has(w.clone, '.git', 'ff-files-back-begun'));
+  }
+});
+
+test('w10337: a list left from an earlier sparse checkout keeps the clone; the rule\'s own does not', async (t) => {
+  const w = world(t);
+  git(w.clone, 'sparse-checkout', 'set', 'src');
+  git(w.clone, 'sparse-checkout', 'disable');
+  assert.match((await judgeClone(w.clone))!, /sparse checkout list of its own/);
+  const again = world(t);
+  assert.equal((await sweepPausedClones(again.d)).length, 1);
+  await restoreClones(again.session, async () => undefined, () => {});
+  assert.equal(await judgeClone(again.clone), undefined);
+});
+
+test('w10337: every lock a killed git left goes before the restore', async (t) => {
+  const w = world(t);
+  await sweepPausedClones(w.d);
+  for (const f of ['index.lock', 'config.lock', 'config.worktree.lock']) put(path.join(w.clone, '.git', f), '');
+  assert.equal(await restoreClones(w.session, async () => undefined, () => {}), 1);
+  assert.ok(has(w.clone, 'a.txt') && !has(w.clone, CLONE_NOTE) && !has(w.clone, '.git', 'config.worktree.lock'));
+});

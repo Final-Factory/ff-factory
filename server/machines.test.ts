@@ -852,7 +852,7 @@ test('machine: add_machine on a worker root install changes its settings in plac
   await until('online', () => mm.isOnline('mx'));
   // LothDesktop after its fresh install: a root, six slots allowed, five left, 3 editors and 5 agents in all set before.
   const m = store.machines.get('mx')!;
-  Object.assign(m, { root: 'D:\work\ffw', sandboxRoot: 'D:\work\ffw\sandboxes', maxSandboxes: 6, maxAgentsPerSandbox: 2, maxUnity: 3, maxSandboxAgents: 5 });
+  Object.assign(m, { root: 'D:\work\ffw', sandboxRoot: 'D:\work\ffw\sandboxes', maxSandboxes: 6, maxAgentsPerSandbox: 2, maxUnity: 3, agentLimit: 5 });
   m.sandboxes = [1, 2, 3, 4, 5].map((k) => ({ id: `slot${k}`, path: `D:\work\ffw\sandboxes\slot${k}`, branch: `sandbox/slot${k}`, status: 'ready', purpose: 'unused', sessionIds: [] }) as unknown as NonNullable<typeof m.sandboxes>[number]);
   (mm as unknown as { runDeploy: () => Promise<void> }).runDeploy = async () => assert.fail('a root install is never redeployed over ssh');
   const sent: string[] = [];
@@ -863,7 +863,7 @@ test('machine: add_machine on a worker root install changes its settings in plac
   assert.throws(() => mm.deployMachine({ id: 'mx', maxSandboxes: 5 }), /sandbox count comes from its installer.*ops worker reruns the installer there with --max-sandboxes 5/);
   assert.equal(mm.deployMachine({ id: 'mx', maxSandboxes: 6 }).maxSandboxes, 6, 'the same count is no change');
   const after = mm.deployMachine({ id: 'mx', maxUnity: 4 });
-  assert.deepEqual([after.maxSandboxes, after.maxAgentsPerSandbox, after.maxUnity, after.maxSandboxAgents, after.status], [6, 2, 4, 5, 'ready'], 'only max_unity changed');
+  assert.deepEqual([after.maxSandboxes, after.maxAgentsPerSandbox, after.maxUnity, after.agentLimit, after.status], [6, 2, 4, 5, 'ready'], 'only max_unity changed');
   const welcome = JSON.parse(sent.filter((x) => JSON.parse(x).type === 'welcome').at(-1)!);
   assert.equal(welcome.sandboxes.maxUnity, 4, 'its daemon gets the new limit at once');
   assert.throws(() => mm.deployMachine({ id: 'mx', sandboxRoot: 'E:\\sb' }), /worker root install .*sandboxRoot come from its installer/);
@@ -1870,7 +1870,7 @@ test('w3597: a resume its daemon refuses at the agent cap is Queued for a slot, 
   await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, STALL_MS);
   // The daemon's own cap is full at one agent mid-turn, while the portal counts room (on 2026-11-08 BEAST refused three
   // resumes ffu #452's merge sent in one pass: "already 6 agents running in this machine's sandboxes (max_sandbox_agents 6)").
-  (d as unknown as { maxSessions: number }).maxSessions = 1;
+  (d as unknown as { agentLimit: number }).agentLimit = 1;
   const busy = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'busy', permissionMode: 'default' });
   sessions.send(busy.info.id, 'long build');
   await until('mid-turn', () => busy.info.status === 'running' && busy.live, STALL_MS);

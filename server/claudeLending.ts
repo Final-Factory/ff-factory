@@ -2,8 +2,8 @@
 // project cells they allow. The hub keeps each person's choice per project in data/claude-lending.json, works out what
 // each cell gets (lentFor), and CellProxy sends it as PUT /internal/claude; the cell checks the body (checkLentBody) and
 // makes its hub entries exactly that (Vault.syncFromHub). A cell that is not allowed gets an empty list, which takes
-// back whatever it was lent. Nothing is lent without its owner's own choice: the admin holds every project as owner
-// (auth.ts projectRole), so a default of "on" would reach every cell made later.
+// back whatever it was lent. On by default for every project (w10805); an entry's owner leaves out any
+// project, one they hold no role in included (w10948), and the admin may restrict a project (ProjectRecord.pool).
 import path from 'node:path';
 import { checkObject, readJsonCached, writeJsonDurable } from './durable.ts';
 import type { ProjectPoolPolicy } from './projects.ts';
@@ -65,15 +65,14 @@ export class ClaudeLending {
   }
 
   /**
-   * w10805: Whether `person`'s entries go to `project`'s cell: default ON unless explicitly switched off (`choice === false`).
-   * Personal (`share: 'owner'`) entries are still further restricted by `lentFor` to projects where the owner has a role.
+   * w10805: Whether `person` lets their entries go to `project`'s cell: default ON unless explicitly switched off
+   * (`choice === false`), whatever role they hold there (w10948). Which entries then go is `lentFor`'s answer.
    */
-  lends(people: LendingPeople, person: string, project: string): boolean {
-    if (people.roleIn(person, project) !== 'owner') return false;
+  lends(person: string, project: string): boolean {
     return this.choice(person, project) !== false;
   }
 
-  /** Set the person's own choice (the vault page's switch); `on` undefined forgets it, back to the default (off). */
+  /** Set the person's own choice (the vault page's switch); `on` undefined forgets it, back to the default (on, w10805). */
   set(person: string, project: string, on: boolean | undefined): void {
     if (!ID.test(person) || !ID.test(project)) throw new Error('a malformed person or project');
     const f = this.read();

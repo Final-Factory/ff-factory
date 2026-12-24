@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { hasLibrary, librarySource } from '../machine/sandboxes.ts';
 import { removeTree } from '../server/renameAway.ts';
-import { UNUSED_SEED_FILE, UNUSED_SEED_MS, judgeUnusedSeed, seedIdentity, setAsideUnusedSeed, unusedSeedMode, unusedSeedRests, type UnusedSeedDeps } from '../machine/unusedSeed.ts';
+import { UNUSED_SEED_FILE, UNUSED_SEED_LOW_MS, UNUSED_SEED_MS, judgeUnusedSeed, seedIdentity, setAsideUnusedSeed, unusedSeedMode, unusedSeedRests, type UnusedSeedDeps } from '../machine/unusedSeed.ts';
 
 function world(t: { after: (fn: () => void) => void }) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w10337-')));
@@ -53,6 +53,11 @@ test('w10337: a seed the pool does not name goes after a day unused, and only th
   const since = fs.readFileSync(w.mark, 'utf8');
   await kept(w.d);
   assert.equal(fs.readFileSync(w.mark, 'utf8'), since, 'the mark keeps its first time');
+  w.unusedFor(UNUSED_SEED_LOW_MS - 60_000);
+  assert.match((await kept({ ...w.d, low: true }))!, /after 1 h/);
+  w.unusedFor(UNUSED_SEED_LOW_MS + 60_000);
+  assert.match((await kept(w.d))!, /after 24 h/);
+  assert.equal(await kept({ ...w.d, low: true }), undefined, 'an hour is enough while the disk is low');
   w.unusedFor(UNUSED_SEED_MS + 1000);
   assert.equal(await kept(w.d), undefined);
   assert.equal(await removeUnusedSeed(w.d), undefined);
@@ -176,6 +181,6 @@ test('w10337: a removal cut short is finished, and nothing else in seed is taken
   assert.deepEqual(unusedSeedRests(path.join(w.root, 'none')), []);
 });
 
-test('w10337: the mode: warn by default, and for a value it does not know', () => {
-  assert.deepEqual([undefined, 'on', ' OFF ', 'warn', 'yes', true].map(unusedSeedMode), ['warn', 'on', 'off', 'warn', 'warn', 'warn']);
+test('w10337: the mode: on by default, warn for a value it does not know', () => {
+  assert.deepEqual([undefined, 'on', ' OFF ', 'warn', 'yes', true].map(unusedSeedMode), ['on', 'on', 'off', 'warn', 'warn', 'warn']);
 });

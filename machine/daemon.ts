@@ -33,7 +33,7 @@ import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type Laun
 import { MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
 import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
-import { StallProfiler } from '../server/stallProfile.ts';
+import { LoopTally, StallProfiler } from '../server/stallProfile.ts';
 import { runClaudeSmoke } from '../server/claudeSmoke.ts';
 import { USAGE_HISTORY_EVERY_MS } from '../shared/usageHistory.ts';
 import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
@@ -82,10 +82,10 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
-import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
+import { limitOfWelcome, queueWaitingSessions } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, sweepClosedClones } from './closedCloneRescue.ts';
-import { pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
-import { SandboxPool, hasLibrary, librarySource, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
+import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
+import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
 import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } from './switchHolds.ts';
@@ -153,6 +153,8 @@ import { seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
+import { McpEditorList } from './mcpEditorList.ts';
+import { takeListings } from './procListings.ts';
 import { takeSpawnCounts, watchSpawns } from '../server/spawnCount.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
@@ -174,6 +176,7 @@ import { postImagesFromFiles, postTextFromFile } from '../server/ffboxPostFile.t
 import { DaemonVoice, type DaemonVoiceSettings } from './voice.ts';
 import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './playerCache.ts';
 import type { WorkBars } from '../shared/workSettings.ts';
+import { CLAIM_REFRESH_MS, UnityMemory } from './memClaims.ts';
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
@@ -679,8 +682,8 @@ export interface DaemonConfig {
   closedCloneRescueMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
-   * seed there and has not for a day (machine/unusedSeed.ts). warn (the default): log it with its size; on: remove it; off:
-   * neither. Takes effect at the daemon's next start.
+   * seed there and has not for a day, an hour while the disk is low (machine/unusedSeed.ts). warn: log it with its size; on (the
+   * default): remove it; off: neither. Takes effect at the daemon's next start.
    */
   unusedSeedMode?: 'off' | 'warn' | 'on';
   /**
@@ -1146,6 +1149,8 @@ export class Daemon {
   private caffeinate?: ChildProcess;
   /** The machine's agent cap (the portal's welcome.maxSessions, w536): its sandboxes' and standing agents mid-turn together. */
   private maxSessions = 3;
+  /** w10894: its agent limit as the portal means it (welcome.agentLimit); undefined from an older portal. */
+  private agentLimit?: number;
   private readonly timers: NodeJS.Timeout[] = [];
   private readonly makeSession: SessionFactory;
   /** Agents run in agent hosts (cfg.agentHosts; tests that give a session factory run them in this process). */
@@ -1656,6 +1661,12 @@ export class Daemon {
       log: (line) => log(line),
       event: (text) => this.send({ type: 'sandbox_event', text }),
     });
+    // w10901: the memory Unity here still grows into, claimed in the build gate's own count (machine/memClaims.ts)
+    const unityMemory =
+      cfg.root && !poolDeps
+        ? new UnityMemory({ root: cfg.root, pid: process.pid, stateFile: path.join(appDirOfConfig(cfg), 'unity-seen.json'), now: () => Date.now(), alive: isAlive, memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line) })
+        : undefined;
+    if (unityMemory) setInterval(() => unityMemory.refresh(), CLAIM_REFRESH_MS).unref();
     this.slotMailbox = cfg.unitySlotsDir ?? path.join(appDirOfConfig(cfg), 'unity-slots');
     this.slots = new UnitySlots({
       dir: cfg.slotQueueDir ?? path.join(appDirOfConfig(cfg), 'slot-queue'),
@@ -1675,13 +1686,22 @@ export class Daemon {
       limit: () => this.currentPool()?.maxUnity,
       // The sandboxes' editors; any other (a person's own) counts as outside the gate (w536: no main-clone place).
       // w5324: with each editor's own session (editor:<sandbox>), whose priority a higher waiter may take its slot over
-      places: () => this.pool.list().map((sb) => ({ holder: `sandbox:${sb.id}`, path: sb.path, editorUp: this.pool.editorUp(sb.id), priority: this.pool.stoppedWithin(sb.id, 5 * 60_000), session: editorBenchSession(sb.id) })),
+      places: () => this.pool.list().map((sb) => ({ holder: `sandbox:${sb.id}`, path: sb.path, editorUp: this.pool.editorUp(sb.id), priority: this.pool.stoppedWithin(sb.id, 5 * 60_000), session: editorBenchSession(sb.id), benchQueued: this.pool.bootQueued(sb.id), waitSince: this.pool.memWaitSince(sb.id) })),
       // w5324: a lower-priority idle editor yields its slot to a waiting higher-priority run, closed through the editor
       preempt: (p, why) => this.slotPreemptClose(p, why),
       ramPct: () => this.ramPct(),
       ramWords: () => warnOnly('reading the commit figure', () => this.commitCheck.words(), log),
       memSnapshot: () => this.memSnapshot(),
       ciJobs: () => this.runningCiJobs(),
+      // w10901: the job a timed run holds at its first step runs on the moment that run ends
+      ciParked: () => (this.ciJobsSeen && Date.now() - this.ciJobsSeen.at < 2 * 60_000 ? this.ciJobsSeen.parked : undefined),
+      timed: () => {
+        const t = this.timedHolderHere();
+        return t && { ...(t.session ? { session: t.session } : {}), holders: [...(t.sandbox ? [t.sandbox] : []), ...(t.own ?? [])].map((id) => `sandbox:${id}`) };
+      },
+      editorMinFreeGB: () => (this.guard ? this.guard.settings.minFreeRamGB : undefined),
+      ...(unityMemory ? { memory: unityMemory } : {}),
+      onEditorTurn: (holder) => this.pool.editorTurn(holder.slice('sandbox:'.length)),
       onGrant: (r) => {
         void warnOnly('a unity-slot grant', () => this.commitCheck.check(`a unity-slot grant to "${r.label}" (${r.holder})`, r.count), log);
         // w6902: an orphaned licensing client would fail the batch Unity this grant starts (machine/licenseHeal.ts)
@@ -2685,14 +2705,15 @@ export class Daemon {
         log,
         // w1894: no editor starts while a person plays here (the turn closed the others; they reopen after its grace)
         // w6411: the commit check is warn-only: the gate is the host guard's and a person's, whatever it says (commitCharge.ts)
-        startGate: () => editorStartGate({ base: (commit) => this.guard?.blockReason('editor', { commit }) ?? this.personStartGate(), check: this.commitCheck, log }),
+        startGate: () => editorStartGate({ base: (commit) => this.guard?.blockReason('editor', { commit, ram: this.currentPool()?.maxUnity === undefined }) ?? this.personStartGate(), check: this.commitCheck, log }),
         onChange: () => this.reportSandboxes(),
         onEvent: (e) => {
           log(`sandboxes: ${e.text}`);
           if (e.unity) this.send({ type: 'unity_event', text: e.text, restarted: !!e.restarted, sandbox: e.sandbox });
           else this.send({ type: 'sandbox_event', text: e.text, sandbox: e.sandbox, checkpoint: e.checkpoint });
         },
-        editorSlot: (id) => this.slots.startRefusal(`sandbox:${id}`),
+        editorSlot: (id, taken) => this.slots.editorStart(`sandbox:${id}`, taken),
+        editorMemory: (id) => this.slots.editorMemShort(`sandbox:${id}`),
         slotsStatus: () => this.slotsNow(),
         // w1615: an editor boot takes a shared ticket in the machine's bench queue (the game repo's bench_queue.py).
         // w1860: held for as long as the editor runs, named so the game repo's bench_queue.py lets it ride along with its
@@ -2805,7 +2826,7 @@ export class Daemon {
           passOpts.step?.('stray temp', {});
           await this.sweepStrayTemp(opts.dryRun);
           passOpts.step?.('library seed', {});
-          await this.sweepUnusedSeed(opts.dryRun);
+          await this.sweepUnusedSeed(low, opts.dryRun);
           await this.trimSeedLibrary(opts.dryRun);
           passOpts.step?.('stopped workers\' clones', {});
           await this.sweepPausedClones(low, opts.dryRun);
@@ -3629,10 +3650,17 @@ export class Daemon {
   /** Verdicts on stopped workers' clones, so a pass every few minutes neither judges nor logs again (machine/pausedClones.ts). */
   private readonly pausedCloneSeen: CloneMemo = new Map();
 
+  /** Puts the files of one session's clones back, and tells its worker of each that failed. */
+  private restoreClonesOf(id: string, temp: string): Promise<number> {
+    return restoreClones(temp, (dir) => this.folderUser(dir), (line) => log(`agent ${id}: ${line} (w10337)`), (line) => this.hostSessions.get(id)?.note(line));
+  }
+
   /** w10337: the unchanged checked-out files of a stopped worker's clone go, its git folder stays (machine/pausedClones.ts has the rule). */
   private async sweepPausedClones(low: boolean, dryRun?: boolean): Promise<void> {
     const root = this.cfg.root;
     const mode = pausedClonesMode(this.cfg.pausedClonesMode);
+    // A daemon restart in the middle of a worker's start leaves its clones without their files: whatever the mode, they come back.
+    if (!dryRun) for (const id of [...this.entries.values()].filter((e) => e.s.live).map((e) => e.s.info.id)) for (const t of this.sessionTemps(id)) await this.restoreClonesOf(id, t).catch(() => 0);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
     const ids = new Map([...this.resumable].flatMap((id) => this.sessionTemps(id).map((t) => [t, id] as const)));
     const still = (dir: string) => {
@@ -3678,7 +3706,7 @@ export class Daemon {
   private unusedSeedSaid = '';
 
   /** w10337: `<root>/seed/Library` goes when nothing seeds from it (machine/unusedSeed.ts has the rule). Never throws. */
-  private async sweepUnusedSeed(dryRun?: boolean): Promise<void> {
+  private async sweepUnusedSeed(low: boolean, dryRun?: boolean): Promise<void> {
     const root = this.cfg.root;
     const mode = unusedSeedMode(this.cfg.unusedSeedMode);
     if (!root) return;
@@ -3699,6 +3727,7 @@ export class Daemon {
       const source = () => librarySource(this.cfg.repoPath, this.pool.list().map((r) => ({ path: r.path, status: r.status, editorUp: this.pool.editorUp(r.id) })), hasLibrary, this.poolSettings?.librarySeed);
       const d: UnusedSeedDeps = {
         root,
+        low,
         appDir,
         pool: () => this.poolSettings,
         source,
@@ -3937,6 +3966,7 @@ export class Daemon {
   private mcpPass: { at: number } | undefined;
   /** w10826: true once an empty status-file scan has been synced, so idle 5s ticks skip spawning `ps`/WMI when no editor status files exist. */
   private mcpFilesWereEmpty = false;
+  private mcpEditorList = new McpEditorList({ list: async () => unityProcesses(await this.procs(), machinePlatformOf(process.platform)), alive: isAlive, now: Date.now });
 
   private async refreshMcpScopesOnce(current: () => boolean) {
     const sandboxes = this.pool.list();
@@ -3955,19 +3985,19 @@ export class Daemon {
       this.mcpEditors = undefined;
       return;
     }
-    let editors: ReturnType<typeof unityProcesses> | undefined;
-    try {
-      editors = unityProcesses(await this.procs(), machinePlatformOf(process.platform));
-    } catch (e) {
-      if (current()) log(`unity mcp: reading the processes: ${(e as Error).message}`);
-    }
-    if (!current()) return;
-    this.mcpEditors = editors;
     // w6595: each sandbox's Library/EditorInstance.json, read off the loop (read in syncMcpScopes, these held it 6.6 s on
     // LothDesktop's busy disk, 2026-11-27 23:00Z).
     const projects = sandboxes.map((sb) => sb.path);
     const pids = await Promise.all(projects.map((p) => editorInstancePidAsync(p)));
     if (!current()) return;
+    let editors: ReturnType<typeof unityProcesses> | undefined;
+    try {
+      editors = await this.mcpEditorList.read(files, sandboxes.map((sb, i) => ({ project: sb.path, pids: [sb.unity.pid, pids[i]] })));
+    } catch (e) {
+      if (current()) log(`unity mcp: reading the processes: ${(e as Error).message}`);
+    }
+    if (!current()) return;
+    this.mcpEditors = editors;
     this.mcpInstancePids = new Map(projects.map((p, i) => [p, pids[i]]));
     await this.syncMcpScopes(files, true, current);
     if (current()) this.mcpFilesWereEmpty = files.length === 0;
@@ -4456,7 +4486,7 @@ export class Daemon {
     // the loop from V8's sampling profiler, as the portal's do (server/stallProfile.ts); profiles in <app>/profiles, the newest few.
     if (this.cfg.root && process.env.FF_STALL_PROFILE !== 'off') {
       const lw = this.loopWatch;
-      this.stallProfiler = new StallProfiler({ dataDir: appDirOfConfig(this.cfg), worstLagSince: (t) => lw.worstLagSince(t), blocksSince: (t) => lw.blocksSince(t), log: (l) => log(l), stallMs: DAEMON_STALL_LOG_MS, whose: "the daemon's" }).start();
+      this.stallProfiler = new StallProfiler({ dataDir: appDirOfConfig(this.cfg), worstLagSince: (t) => lw.worstLagSince(t), blocksSince: (t) => lw.blocksSince(t), log: (l) => log(l), stallMs: DAEMON_STALL_LOG_MS, whose: "the daemon's", onWindow: (p) => this.loopTally.add(p) }).start();
     }
     // An update job's result (w1596): sent once the link is up, then the job's task or LaunchAgent removed.
     this.timers.push(setInterval(this.timerFn('selfUpdate.tick', () => void this.selfUpdate.tick().catch((e) => log(`update job report: ${(e as Error).message}`))), 10_000));
@@ -5357,7 +5387,8 @@ export class Daemon {
    * Low-integrity sandbox workers) and forwarded to the portal; skipped when a timing or bench lock is held.
    */
   private usageHistoryBusy = false;
-  private daemonMeter = new DaemonMeter(realDaemonMeterDeps(takeSpawnCounts, () => this.pause.current()));
+  private loopTally = new LoopTally();
+  private daemonMeter = new DaemonMeter(realDaemonMeterDeps(takeSpawnCounts, () => this.pause.current(), takeListings, () => this.loopTally.take()));
   private async recordUsageSample() {
     if (this.usageHistoryBusy || process.env.FF_KEEP_AWAKE === 'off') return;
     this.usageHistoryBusy = true;
@@ -5596,6 +5627,8 @@ export class Daemon {
     } catch {
       // not made yet: the look makes it
     }
+    // w10901: an editor start that waits for memory has no file there
+    pending ||= this.pool.list().some((sb) => this.pool.memWaitSince(sb.id) !== undefined);
     if (!pending && Date.now() - this.lastSlotTick < 15_000) return;
     this.lastSlotTick = Date.now();
     await this.slots.tick().catch((e) => log(`unity slots: look failed: ${(e as Error).message}`));
@@ -6460,8 +6493,12 @@ export class Daemon {
     this.preparedRuns.delete(id);
     // w10337: a clone whose files the clean-up took out while this worker was stopped has them back before it looks.
     for (const t of this.sessionTemps(id)) {
-      const back = restoreClones(t, (dir) => this.folderUser(dir), (line) => log(`agent ${id}: ${line} (w10337)`)).catch((e) => log(`agent ${id}: its clones' files could not be looked at: ${(e as Error).message} (w10337)`));
-      await Promise.race([back, new Promise<void>((r) => setTimeout(r, RESTORE_WAIT_MS).unref())]);
+      const back = this.restoreClonesOf(id, t).catch((e) => log(`agent ${id}: its clones' files could not be looked at: ${(e as Error).message} (w10337)`));
+      const slow = Symbol('slow');
+      if ((await Promise.race([back, new Promise<symbol>((r) => setTimeout(() => r(slow), RESTORE_WAIT_MS).unref())])) !== slow) continue;
+      const tell = (line: string) => this.hostSessions.get(id)?.note(line);
+      tell(`FF Factory took the checked-out files of git clones in ${t} away while you were stopped, to free disk space, and is still putting them back. Until you are told it is done, a file missing there is not missing from its repository, though git status looks clean. A clone that waits holds ${CLONE_NOTE}.`);
+      void back.then(() => tell(`FF Factory is done putting back the files of your git clones in ${t}. One that still holds ${CLONE_NOTE} could not be done: that file says how.`));
     }
     if (!spec.sandbox) return;
     // w10379: first, so no trim takes the caches of a folder whose worker is on its way up (sandboxInUse), then the ones it lacks
@@ -8933,9 +8970,9 @@ export class Daemon {
   /** Latest local queue state (w9530) used by countedIn() to exclude active queue waiters from the mid-turn cap. */
   private lastQueueStats?: { ffuSlots?: FfuSlotsReport; unity?: ReturnType<UnitySlots['report']>; bench?: ReturnType<typeof readBenchState> };
 
-  /** Effective total agent cap on this machine, including w9530 light-folder headroom when a sandbox pool is configured. */
-  private effectiveTotalCap(base = this.maxSessions): number {
-    return totalAgentCap(base, !!this.currentPool());
+  /** This machine's one agent limit (w10894), or the total an older portal means by the base it sends. */
+  private effectiveTotalCap(): number {
+    return limitOfWelcome({ agentLimit: this.agentLimit, maxSessions: this.maxSessions }, !!this.currentPool());
   }
 
   /** The agents runningIn counts, by id, place and state (w5972, w9530): a refusal names them, and the stats carry them (the census). */
@@ -9026,10 +9063,7 @@ export class Daemon {
     if (!spec.sandbox) {
       // No agent works in the main clone (w536); a standing agent works in its own folder, under the machine's cap.
       if (path.resolve(spec.cwd).toLowerCase() === path.resolve(this.cfg.repoPath).toLowerCase()) return "this machine runs workers in sandboxes only: start it in one of this machine's sandboxes";
-      const counted = this.census().midTurn;
-      const all = counted.length;
-      const cap = this.effectiveTotalCap();
-      return all >= cap ? `already ${all} agents mid-turn on this machine, in its sandboxes and standing agents together (its agent cap ${cap}); counted: ${describeCounted(counted)}` : undefined;
+      return agentLimitRefusal(this.census().midTurn, this.effectiveTotalCap());
     }
     const sb = this.pool.list().find((s) => s.id === spec.sandbox) ?? (isLightId(spec.sandbox) ? this.light.list().find((s) => s.id === spec.sandbox) : undefined);
     if (!sb) return `no sandbox "${spec.sandbox}" on this machine`;
@@ -9038,17 +9072,7 @@ export class Daemon {
     const max = this.poolSettings?.maxAgentsPerSandbox ?? this.cfg.sandboxes?.maxAgentsPerSandbox ?? 2;
     const inThis = this.countedIn(sb.id);
     if (inThis.length >= max) return `already ${max} agents mid-turn in sandbox ${sb.id} (max_agents_per_sandbox); counted: ${describeCounted(inThis)}`;
-    const inSandboxes = this.countedIn('*');
-    const pool = this.currentPool();
-    const baseMax = pool?.maxAgents;
-    const totalMax = baseMax !== undefined ? totalAgentCap(baseMax, true) : undefined;
-    const totalWhy = totalAgentsRefusal(inSandboxes.length, totalMax !== undefined ? { maxAgents: totalMax } : pool, inSandboxes);
-    if (totalWhy) return totalWhy;
-    if (!isLightId(sb.id) && baseMax !== undefined && totalMax !== undefined && totalMax > baseMax) {
-      const inGame = inSandboxes.filter((a) => !a.sandbox || !isLightId(a.sandbox));
-      return totalAgentsRefusal(inGame.length, { maxAgents: baseMax }, inGame);
-    }
-    return undefined;
+    return agentLimitRefusal(this.census().midTurn, this.effectiveTotalCap());
   }
 
   /** The pool settings the portal last sent (welcome). */
@@ -9335,6 +9359,7 @@ export class Daemon {
       case 'welcome': {
         // The machine's agent cap (w536; a portal before it sent the old main-clone max_agents here).
         this.maxSessions = msg.maxSessions;
+        this.agentLimit = msg.agentLimit;
         this.lightLimit = msg.lightLimit;
         if (msg.resumable) this.resumable = new Set(msg.resumable);
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);

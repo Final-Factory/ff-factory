@@ -13,13 +13,14 @@ import type { AddressInfo } from 'node:net';
 import { Store } from './store.ts';
 import { SessionManager } from './sessions.ts';
 import { MachineManager } from './machines.ts';
-import { linkControlWaitMs, PendingCalls, type UpdateBundle, UpdateBundles, bundleServedLine, unwaitedAnswer, updateBundleFor } from './machineLink.ts';
+import { linkControlWaitMs, PendingCalls, type UpdateBundle, UpdateBundles, bundleServedLine, unwaitedAnswer, updateBundleFor, updateRefused, UpdateScanTimedOut } from './machineLink.ts';
 import type { FromDaemon, LinkUpdateReport } from './machineProtocol.ts';
 import { Daemon, RECONNECT_MS, REOFFER_MS, type DaemonConfig, type Probes } from '../machine/daemon.ts';
 import { ANSWERS, SelfUpdater, alive, checkPublished, checkoutFromBundle, downloadBundle, fetchError, inFlightRefusal, JOB_LIMIT, jobToEnd, keepRootJson, processCommand, readJson, rootBackupOf, selfUpdateProblem, updateFiles, writeJson, type UpdateJob } from '../machine/selfUpdate.ts';
 import type { JobSpec } from '../machine/osJob.ts';
 import type { Config } from './config.ts';
 import { tmpDir } from './testTmp.ts';
+import { scanTimeoutForTests } from './safeGit.ts';
 
 const PROBES: Probes = {
   stats: async () => ({ hostname: 'mx', platform: 'darwin', cpuCount: 1, cpuModel: 'x', loadPct: 0, memTotalBytes: 2 ** 30, memFreeBytes: 2 ** 30 }),
@@ -1211,4 +1212,75 @@ test('w6089: a read fence switch is waited for long enough to set the Windows la
   // BEAST answered read-fence-on 1 min 18 s to 3 min 13 s after it was sent (2026-11-26), past the old 60 s.
   for (const a of ['read-fence-off', 'read-fence-warn', 'read-fence-on']) assert.ok(linkControlWaitMs(a) >= 5 * 60_000, a);
   for (const a of ['restart', 'uninstall']) assert.equal(linkControlWaitMs(a), 60_000, a);
+});
+
+/** A git whose config scan hangs (POSIX), first on PATH, while `hang` exists; and one that floods while `flood` does. */
+function slowScanGit(t: { after: (fn: () => unknown) => void }): { hang: string; flood: string } {
+  const dir = tmpDir('ffslowgit-');
+  const real = execFileSync('sh', ['-c', 'command -v git']).toString().trim();
+  const at = { hang: path.join(dir, 'hang'), flood: path.join(dir, 'flood') };
+  fs.writeFileSync(
+    path.join(dir, 'git'),
+    `#!/bin/sh\ncase " $* " in *" config --show-scope "*)\n  [ -e '${at.hang}' ] && exec sleep 30\n  [ -e '${at.flood}' ] && exec head -c 6000000 /dev/zero\n;; esac\nexec '${real}' "$@"\n`,
+    { mode: 0o755 },
+  );
+  const was = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${was}`;
+  t.after(() => {
+    process.env.PATH = was;
+    scanTimeoutForTests();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return at;
+}
+
+test('w10940: a daemon whose config scan times out refuses with that reason, and the portal does not answer with the full bundle; an output cut stays a plain refusal', { skip: process.platform === 'win32' ? 'the stand-in git is a shell script' : false }, async (t) => {
+  const { s, offered, daemon, update, f } = await thinSetup(t);
+  assert.equal((await update()).ok, true);
+  const one = s.repo.commit;
+  portalRepo(s.repo.root, 'two');
+  daemon.runs = one;
+  // The portal's own bundles are made before its (shared) git gets slow.
+  const full = await s.mm.bundles.prepare();
+  await s.mm.bundles.thin(full, one);
+  const git1 = slowScanGit(t);
+  scanTimeoutForTests(400);
+  s.mm.bundles.prepare = async () => full;
+  const thin = await s.mm.bundles.thin(full, one);
+  s.mm.bundles.thin = async () => thin;
+  const sent = offered.length;
+
+  fs.writeFileSync(git1.hang, '');
+  const e = await s.mm.linkUpdate('mx').then(() => undefined, (x: Error) => x);
+  assert.ok(e instanceof UpdateScanTimedOut, String(e));
+  assert.match(e.message, /timed out after 0\.4 s.*a slow computer .* is the likely cause/);
+  assert.doesNotMatch(e.message, /oversized or hanging entry/);
+  assert.deepEqual(offered.slice(sent).map((b) => !!b.from), [true], 'only the incremental bundle went');
+  assert.equal(git(f.src, 'rev-parse', 'HEAD'), one, 'the cut scan refused the call: nothing changed');
+  fs.rmSync(git1.hang);
+
+  scanTimeoutForTests();
+  fs.writeFileSync(git1.flood, '');
+  const big = await s.mm.linkUpdate('mx').then(() => undefined, (x: Error) => x);
+  assert.ok(big && !(big instanceof UpdateScanTimedOut), String(big));
+  assert.match(big.message, /cut short \(ERR_CHILD_PROCESS_STDIO_MAXBUFFER\).*oversized or hanging entry and remove it/);
+  fs.rmSync(git1.flood);
+
+  // The computer has recovered: the same update goes through.
+  assert.equal((await update()).ok, true);
+});
+
+test('w10940: an older daemon sends only the old text: its SIGTERM is read as a timeout and said as one, its output limit is not', () => {
+  const old = (why: string) => `git fetch failed: fatal: refused by FF Factory (w6632): the fence's scan of this repository's config was cut short (${why}), so a key after the cut would run unchecked; look at \`git config --show-scope --includes --get-regexp .\` in that repository for an oversized or hanging entry and remove it`;
+  const t = updateRefused('beast', { error: old('SIGTERM') });
+  assert.ok(t instanceof UpdateScanTimedOut);
+  assert.match(t.message, /^beast refused it: git fetch failed: .*timed out after 60 s.*slow computer/);
+  assert.doesNotMatch(t.message, /oversized/);
+  for (const why of ['ERR_CHILD_PROCESS_STDIO_MAXBUFFER', 'ENOBUFS', 'SIGKILL', 'ended by SIGTERM', 'exit 3']) {
+    const e = updateRefused('beast', { error: old(why) });
+    assert.ok(!(e instanceof UpdateScanTimedOut), why);
+    assert.equal(e.message, `beast refused it: ${old(why)}`);
+  }
+  assert.ok(updateRefused('beast', { error: 'anything', reason: 'scan-timeout' }) instanceof UpdateScanTimedOut, 'the reason decides, not the text');
+  assert.equal(updateRefused('beast', {}).message, 'beast refused it: no reason given');
 });

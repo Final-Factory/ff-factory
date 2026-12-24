@@ -563,7 +563,7 @@ test('w1600: a Live view marks its request; a bench lock holds its editor; stop_
   assert.match((await move()).text, /beast is on hold \(Ben testing\).*stays on pc\/alpha/);
   cfg.placement = {};
   const places = agents.places.bind(agents);
-  agents.places = () => places().map((p) => (p.id === 'beast' ? { ...p, live: p.maxAgents, midTurn: p.maxAgents, gameMidTurn: p.maxAgents } : p));
+  agents.places = () => places().map((p) => (p.id === 'beast' ? { ...p, live: p.maxAgents, midTurn: p.maxAgents } : p));
   assert.match((await move()).text, /beast has no room for game work now \(\d+ agents mid-turn of \d+\): \w+ stays on pc\/alpha/);
   agents.places = places;
   assert.equal(store.work.get('w1')!.status, 'active');
@@ -599,7 +599,7 @@ test('w1606: a worker declares its build: the build computer is held, a worker t
   // pc is the build computer here (placement.build), and beast is full: the other worker there cannot move, so it is paused.
   cfg.placement = { build: ['pc'] };
   const places = agents.places.bind(agents);
-  agents.places = () => places().map((p) => (p.id === 'beast' ? { ...p, live: p.maxAgents, midTurn: p.maxAgents, gameMidTurn: p.maxAgents } : p));
+  agents.places = () => places().map((p) => (p.id === 'beast' ? { ...p, live: p.maxAgents, midTurn: p.maxAgents } : p));
   putRequests(store, [{ id: 'w1', by: BEN, status: 'active' }, { id: 'w2', by: BEN, status: 'active' }]);
   const a = await startedFor(env, 'w1');
   const b = await startedFor(env, 'w2');
@@ -1221,7 +1221,7 @@ test('w2900: parallel workers on one request each get their own timed leg; a dif
   agentsRoomFacts(agents, { game: ['pc'] });
   putRequests(store, [{ id: 'w1', title: 'FFU engine: fan out every unblocked PLAN.md row to parallel workers', brief: 'Rows D and E, in parallel.' }]);
   const rowE = await startedFor(env, 'w1');
-  const rowD = await startedFor(env, 'w1', { override_duplicate: 'row D of the fan-out, a parallel worker' });
+  const rowD = await startedFor(env, 'w1', { another_worker: 'row D of the fan-out, a parallel worker' });
   assert.notEqual(rowD.id, rowE.id);
   agents.places = () => askFleet();
   const legs = () => [...store.work.values()].filter((x) => x.timedLeg?.for === 'w1');

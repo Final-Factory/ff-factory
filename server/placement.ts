@@ -2,7 +2,8 @@ import { WORK_PRIORITIES, type AgentIntegrity, type BenchLock, type BenchQueueRe
 import type { SteamClient } from '../shared/steam.ts';
 import { windowLacks, type DesktopSession } from '../shared/desktop.ts';
 import { admitsPriority, ffuSlotsPass, holdLetsThrough, minPriorityText, MIN_PRIORITIES, reservedText, pairRoom, ROOM_STAND_MS, unfitWhy, legacyUnfitWhy, type MinPriority, type ReservedRoom, type RoomFit } from '../shared/capacity.ts';
-import { AGENT_RAM_CRITICAL_PCT } from '../shared/agentBudget.ts';
+import { AGENT_RAM_CRITICAL_PCT, ramPauseAt } from '../shared/agentBudget.ts';
+import { unityMemShort } from '../shared/unityMemory.ts';
 
 /**
  * Where new work has room (w416, Lothsahn: "make sure jobs are getting scheduled on LothDesktop", then "Game work should
@@ -33,15 +34,8 @@ export interface Computer {
   live: number;
   /** Of those, mid-turn (what its agent limit counts since w384; w9530 excludes active local queue waiters). */
   midTurn: number;
-  /** Base agent cap (game sandboxes / configured max_sandbox_agents; also sets sizeClass and timedRank). */
+  /** Its agent limit (server/machines.ts agentCap, w10894): every agent takes one slot. Also sets sizeClass and timedRank. */
   maxAgents: number;
-  /**
-   * w9530: total mid-turn agent cap when the machine supports light agent folders (totalAgentCap, e.g. 2x maxAgents on
-   * multi-slot machines). Undefined when equal to maxAgents (1-slot machines or older daemons).
-   */
-  maxTotalAgents?: number;
-  /** w9530: active mid-turn agents in game sandboxes (excludes light-folder workers); defaults to midTurn. */
-  gameMidTurn?: number;
   /** w9530: mid-turn agents currently waiting in a local resource queue (ffu-slot, bench, Unity slot), excluded from midTurn. */
   queueWaiting?: number;
   sandboxes: number;
@@ -109,6 +103,12 @@ export interface Computer {
   /** w10073: count of CI runners currently running a job on this computer (from Machine.ciRunners); absent when 0/unknown. */
   ciBusy?: number;
   /**
+   * w10901: memory claimed there and not held yet, GB, as its daemon counts it (UnitySlotsReport): by CI's steps, and by
+   * Unity that still grows and workers' builds. Absent: none, or a daemon before w10901.
+   */
+  ciClaimGB?: number;
+  claimedGB?: number;
+  /**
    * The legs requests hold for it in the ledger (w1863, WorkItem.legs), by priority then oldest: work already promised the
    * next place there, so they count as its queued timed work and the Capacity block names them.
    */
@@ -160,7 +160,7 @@ export const sizeClass = (slots: number): SizeClass => (slots <= SMALL_MAX_SLOTS
 export const classOf = (c: Pick<Computer, 'maxAgents'>) => sizeClass(c.maxAgents);
 /** Its place in SIZE_CLASSES: small 0 .. xlarge 3. */
 export const classRank = (c: Pick<Computer, 'maxAgents'>) => SIZE_CLASSES.indexOf(classOf(c));
-/** "biscuit (large, 4 agent slots)". */
+/** "biscuit (large, 5 agent slots)". */
 export const classText = (c: Pick<Computer, 'id' | 'maxAgents'>) => `${c.id} (${classOf(c)}, ${c.maxAgents} agent slot${c.maxAgents === 1 ? '' : 's'})`;
 
 /** config placement (w428): computers to try first, in order, and computers to keep work off, with why. */
@@ -388,10 +388,6 @@ export function timedRank(places: readonly Computer[], prefs: PlacementPrefs = {
  * brief), about 15% of 64 GB.
  */
 export const RAM_BUSY_PCT = 85;
-/** w10285: memory headroom (GB) game/build placement reserves beside running CI jobs (matches machine/unitySlots.ts). */
-export const GAME_CI_MEM_UNITY_GB = 10;
-export const GAME_CI_MEM_JOB_GB = 10;
-export const GAME_CI_MEM_RESERVE_GB = 4;
 
 /**
  * Room scores closer than this count as even: the next piece of work goes to the one with fewer live agents, then to
@@ -414,9 +410,6 @@ export const memPct = (p: Pick<Computer, 'memUsedBytes' | 'memTotalBytes'>): num
  * (w1983, lothsahn: "we have 20 queued runs, why are we not scheduling them on stuff?": at 03:50Z BEAST read BUSY at "9 live
  * agents of 6" with beast/slot4 free and 3 of them mid-turn, so no queued work, pair runs included, saw room there).
  */
-/** Effective total mid-turn agent cap (w9530): maxTotalAgents when light-agent headroom is active, else maxAgents. */
-export const effectiveAgentCap = (p: Pick<Computer, 'maxAgents' | 'maxTotalAgents'>): number => p.maxTotalAgents ?? p.maxAgents;
-
 /** CPU over the last minute, %, at which a computer counts as swamped once half its agents are mid-turn (w10397). */
 export const CPU_FULL_PCT = 95;
 
@@ -426,10 +419,23 @@ export const CPU_FULL_PCT = 95;
  * agents mid-turn in 40 minutes at 100% CPU, and its daemon stalled up to 25.7 s. CPU alone is no reason: one cargo build fills
  * every core, and a computer with few agents still takes work then (w10073, lothsahn: speed is the measure).
  */
-export function swampedWhy(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'maxTotalAgents'>): string | undefined {
-  const cap = effectiveAgentCap(p);
+export function swampedWhy(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents'>): string | undefined {
+  const cap = p.maxAgents;
   if (p.cpuPct === undefined || p.cpuPct < CPU_FULL_PCT || p.midTurn < Math.max(1, Math.ceil(cap / 2))) return undefined;
   return `CPU ${p.cpuPct}% over the last minute with ${p.midTurn} of ${cap} agents mid-turn: new work waits until it eases (w10397)`;
+}
+
+/**
+ * w10901: why a new Unity editor does not fit in a computer's memory, by the rule its daemon starts one with
+ * (shared/unityMemory.ts), or undefined: it fits, an editor is up in a free sandbox, or the computer reports no memory. With
+ * `least`, only what no start there goes under however long it waits: a computer short of that has no room for game work.
+ * One short of the whole need only comes last (pickComputer): its daemon queues the editor until it fits.
+ */
+export function editorMemShort(p: Pick<Computer, 'memTotalBytes' | 'memUsedBytes' | 'ciBusy' | 'ciClaimGB' | 'claimedGB' | 'idleEditors'>, least = false): string | undefined {
+  if (!p.memTotalBytes || p.memUsedBytes === undefined) return undefined;
+  if (!least && (p.idleEditors ?? 0) > 0) return undefined;
+  const totalGB = p.memTotalBytes / 1024 ** 3;
+  return unityMemShort({ freeGB: totalGB - p.memUsedBytes / 1024 ** 3, totalGB, ciJobs: p.ciBusy, ciClaimGB: p.ciClaimGB, otherClaimGB: p.claimedGB, waitedLong: least });
 }
 
 export function busyReasons(p: Computer): string[] {
@@ -440,22 +446,16 @@ export function busyReasons(p: Computer): string[] {
   if (p.noBuildWork) out.push(`it takes no build or test work (${p.noBuildWork})`);
   // w8509: and GPU work (its Unity editor)
   else if (p.noGpuWork) out.push(`it takes no GPU work, and game work runs a Unity editor (${p.noGpuWork})`);
-  const gameMid = p.gameMidTurn ?? p.midTurn;
-  const totalCap = effectiveAgentCap(p);
-  if (gameMid >= p.maxAgents) out.push(`${gameMid} agents mid-turn of ${p.maxAgents}`);
-  else if (p.midTurn >= totalCap) out.push(`${p.midTurn} agents mid-turn of ${totalCap}`);
+  if (p.midTurn >= p.maxAgents) out.push(`${p.midTurn} agents mid-turn of ${p.maxAgents}`);
   else {
     const swamped = swampedWhy(p);
     if (swamped) out.push(swamped);
   }
   const pct = memPct(p);
   if (pct !== undefined && pct >= RAM_BUSY_PCT) out.push(`RAM ${pct}% used`);
-  else if (p.ciBusy && p.ciBusy > 0 && p.memTotalBytes && p.memUsedBytes !== undefined) {
-    const freeGB = (p.memTotalBytes - p.memUsedBytes) / 1024 ** 3;
-    const needGB = GAME_CI_MEM_UNITY_GB + p.ciBusy * GAME_CI_MEM_JOB_GB + GAME_CI_MEM_RESERVE_GB;
-    if (freeGB < needGB) {
-      out.push(`${freeGB.toFixed(1)} GB RAM free with ${p.ciBusy} CI job${p.ciBusy === 1 ? '' : 's'} running (game/build work needs ${needGB} GB)`);
-    }
+  else {
+    const short = editorMemShort(p, true);
+    if (short) out.push(`${short}: no room for a Unity editor`);
   }
   if (!p.freeSandboxes && p.sandboxes >= p.maxSandboxes) out.push(`no free sandbox (${p.sandboxes} of ${p.maxSandboxes} made, all in use)`);
   const editors = editorsFull(p);
@@ -488,7 +488,7 @@ export function agentBusyReasons(p: Computer): string[] {
   const out: string[] = [];
   if (!p.online) out.push('offline');
   if (p.fenceFailed) out.push(`worker fence failed: ${p.fenceFailed}`);
-  const cap = effectiveAgentCap(p);
+  const cap = p.maxAgents;
   if (p.midTurn >= cap) out.push(`${p.midTurn} agents mid-turn of ${cap}`);
   else {
     const swamped = swampedWhy(p);
@@ -496,7 +496,7 @@ export function agentBusyReasons(p: Computer): string[] {
   }
   const pct = memPct(p);
   if (pct !== undefined && pct >= AGENT_RAM_CRITICAL_PCT) out.push(`RAM ${pct}% used`);
-  else if (pct !== undefined && pct >= RAM_BUSY_PCT && p.maxTotalAgents && p.midTurn >= p.maxAgents) out.push(`RAM ${pct}% used (light-agent headroom paused above ${p.maxAgents} mid-turn)`);
+  else if (pct !== undefined && pct >= RAM_BUSY_PCT && p.midTurn >= ramPauseAt(p.maxAgents)) out.push(`RAM ${pct}% used with ${p.midTurn} of ${p.maxAgents} agents mid-turn`);
   if (p.agentSeats !== undefined && p.agentSeats <= 0) out.push('no agent seat in any sandbox');
   return out;
 }
@@ -573,8 +573,8 @@ export const holdOf = (prefs: PlacementPrefs) => {
  * hasRoomFor said it has room.
  */
 export function slotsOf(p: Computer, kind: NeedKind): number {
-  const totalLeft = effectiveAgentCap(p) - p.midTurn;
-  const n = kind === 'game' ? Math.min(p.freeSandboxes + Math.max(0, p.maxSandboxes - p.sandboxes), p.maxAgents - (p.gameMidTurn ?? p.midTurn), totalLeft) : Math.min(p.agentSeats ?? totalLeft, totalLeft);
+  const totalLeft = p.maxAgents - p.midTurn;
+  const n = kind === 'game' ? Math.min(p.freeSandboxes + Math.max(0, p.maxSandboxes - p.sandboxes), totalLeft) : Math.min(p.agentSeats ?? totalLeft, totalLeft);
   return Math.max(1, n);
 }
 
@@ -654,7 +654,7 @@ export function roomNow(places: readonly Computer[], prefs: PlacementPrefs = {})
     const kinds = (['game', 'agent'] as const).filter((k) => hasRoomFor(p, k));
     if (!kinds.length) continue;
     for (const k of kinds) out.slots![`${k}:${p.id}`] = slotsOf(p, k);
-    out.detail![p.id] = `${p.freeSandboxes} of ${p.maxSandboxes} sandboxes free, ${p.midTurn} agents mid-turn of ${effectiveAgentCap(p)} (${p.live} live${p.queueWaiting ? `, ${p.queueWaiting} waiting in queue` : ''}), ${memPct(p) !== undefined ? `RAM ${memPct(p)}%` : 'RAM unknown'}`;
+    out.detail![p.id] = `${p.freeSandboxes} of ${p.maxSandboxes} sandboxes free, ${p.midTurn} agents mid-turn of ${p.maxAgents} (${p.live} live${p.queueWaiting ? `, ${p.queueWaiting} waiting in queue` : ''}), ${memPct(p) !== undefined ? `RAM ${memPct(p)}%` : 'RAM unknown'}`;
     out.fit![p.id] = fitOf(p);
     // w8420: a computer that takes no build or test work is never offered as room (a ledger ping, a queue refusal, the
     // "queued while room" flag), held, reserved or not, the same as pickComputer: read-only work goes there only when
@@ -713,7 +713,7 @@ export function roomOf(p: Computer): number {
 }
 
 /** How much agent room a computer has for work that needs no editor (w1098): its free share of agent slots, 0 when it has none. */
-export const agentRoomOf = (p: Computer) => (hasAgentRoom(p) ? Math.max(0, Math.min(1, 1 - p.midTurn / effectiveAgentCap(p))) : 0);
+export const agentRoomOf = (p: Computer) => (hasAgentRoom(p) ? Math.max(0, Math.min(1, 1 - p.midTurn / p.maxAgents)) : 0);
 
 const roomFor = (p: Computer, kind: NeedKind) => (kind === 'game' ? roomOf(p) : agentRoomOf(p));
 
@@ -751,8 +751,8 @@ export const RAM_LOAD_FLOOR_PCT = 70;
  * - its CPU use over the last minute,
  * - its RAM % when >= RAM_LOAD_FLOOR_PCT (70%).
  */
-export function loadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'maxTotalAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes'>): number {
-  const cap = effectiveAgentCap(p);
+export function loadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes'>): number {
+  const cap = p.maxAgents;
   const agents = cap > 0 ? Math.round((100 * p.midTurn) / cap) : 100;
   const ci = (p.ciBusy ?? 0) * CI_BUSY_LOAD_PCT;
   const ram = memPct(p);
@@ -764,7 +764,7 @@ export function loadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'm
  * Effective load for FFU work (w10073): factors FFU build-slot utilization (used / max) into loadOf so new FFU builds
  * spread across computers with free FFU slots before any box saturates its slots and Rust compiler CPU/RAM.
  */
-export function ffuLoadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'maxTotalAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes' | 'ffuSlotsFree' | 'ffuSlotsMax'>): number {
+export function ffuLoadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes' | 'ffuSlotsFree' | 'ffuSlotsMax'>): number {
   const base = loadOf(p);
   if (!p.ffuSlotsMax || p.ffuSlotsMax <= 0 || p.ffuSlotsFree === undefined) return base;
   const used = Math.max(0, p.ffuSlotsMax - p.ffuSlotsFree);
@@ -773,7 +773,7 @@ export function ffuLoadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' |
 }
 
 /** "beast 62% (CPU 62%, 2 of 6 agents mid-turn)": a computer's load as the spill tiers read it (w2054, w10073), for the notes and the log. */
-export const loadText = (p: Computer) => `${p.id} ${loadOf(p)}% (CPU ${p.cpuPct !== undefined ? `${p.cpuPct}%` : 'unknown'}, ${p.midTurn} of ${effectiveAgentCap(p)} agents mid-turn${p.ciBusy ? `, ${p.ciBusy} CI job${p.ciBusy === 1 ? '' : 's'}` : ''})`;
+export const loadText = (p: Computer) => `${p.id} ${loadOf(p)}% (CPU ${p.cpuPct !== undefined ? `${p.cpuPct}%` : 'unknown'}, ${p.midTurn} of ${p.maxAgents} agents mid-turn${p.ciBusy ? `, ${p.ciBusy} CI job${p.ciBusy === 1 ? '' : 's'}` : ''})`;
 
 /**
  * Load margin (%) within which game-work placement prefers a computer that already has a warm idle Unity editor
@@ -918,11 +918,15 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
     return { pick: rest.pick, why: `${none}, so its workflow push must go from elsewhere; ${rest.why}` };
   }
   const hold = holdOf(prefs);
-  const open = places.filter((p) => hasRoomFor(p, kind) && !hold.has(p.id));
-  if (!open.length) return undefined;
   const avoid = avoidOf(prefs);
+  const roomy = places.filter((p) => hasRoomFor(p, kind) && !hold.has(p.id));
+  // w10901: game work opens an editor, so a computer whose memory does not hold one now comes only after those that do.
+  const holds = kind === 'game' ? roomy.filter((p) => !avoid.has(p.id) && !editorMemShort(p)) : [];
+  const open = holds.length ? roomy.filter((p) => avoid.has(p.id) || holds.includes(p)) : roomy;
+  if (!open.length) return undefined;
   const busy = places.filter((p) => !hasRoomFor(p, kind)).map((p) => `${p.id} is busy`);
   busy.push(...places.filter((p) => hasRoomFor(p, kind) && hold.has(p.id)).map((p) => `${p.id} is held (${hold.get(p.id)})`));
+  busy.push(...roomy.filter((p) => !open.includes(p)).map((p) => `${p.id} has no memory for an editor now (${editorMemShort(p)}; w10901)`));
   const tail = busy.length ? `; ${busy.join(', ')}` : '';
   const prefer = (prefs.prefer ?? []).map(placeId);
   const usable = open.filter((p) => !avoid.has(p.id));
@@ -1001,11 +1005,10 @@ export const avoidOf = (prefs: PlacementPrefs) => new Map(Object.entries(prefs.a
 const loadPart = (p: Computer) => {
   const pct = memPct(p);
   const ram = pct !== undefined ? `; RAM ${pct}% used` : '';
-  const cap = effectiveAgentCap(p);
+  const cap = p.maxAgents;
   const waiting = p.queueWaiting ? `, ${p.queueWaiting} waiting in queue` : '';
-  const gameNote = p.maxTotalAgents ? `; game cap ${p.maxAgents}` : '';
   const ciNote = p.ciBusy ? `; ${p.ciBusy} CI job${p.ciBusy === 1 ? '' : 's'} running` : '';
-  return `load ${loadOf(p)}% (CPU ${p.cpuPct !== undefined ? `${p.cpuPct}%` : 'unknown'} over the last minute; w2054); ${p.live} live agents of ${cap} (${p.midTurn} mid-turn${waiting}${gameNote})${ciNote}; ${p.freeSandboxes} of ${p.maxSandboxes} sandboxes free${p.sandboxes < p.maxSandboxes ? ` (${p.maxSandboxes - p.sandboxes} more can be made)` : ''}${ram}${p.maxEditors ? `; editors ${p.editors ?? 0} of ${p.maxEditors}${p.editorsDetail ? `: ${p.editorsDetail}` : ''}` : ''}${p.voiceVramMiB ? `; Whisper holds ~${(p.voiceVramMiB / 1024).toFixed(1)} GB VRAM (unloaded for the editors when VRAM runs short)` : ''}${p.resumesWaiting ? `; ${p.resumesWaiting} released worker(s) wait to resume there and take the next sandbox that frees` : ''}${p.benchLock ? `; ${benchText(p.benchLock)}` : ''}${p.noTimedRuns ? '; no timed runs (w1861)' : ''}${p.untimed ? `; ${p.untimed} (w1923)` : ''}${p.legs?.length ? `; ${legsText(p.legs)}` : ''}`;
+  return `load ${loadOf(p)}% (CPU ${p.cpuPct !== undefined ? `${p.cpuPct}%` : 'unknown'} over the last minute; w2054); ${p.live} live agents of ${cap} (${p.midTurn} mid-turn${waiting})${ciNote}; ${p.freeSandboxes} of ${p.maxSandboxes} sandboxes free${p.sandboxes < p.maxSandboxes ? ` (${p.maxSandboxes - p.sandboxes} more can be made)` : ''}${ram}${p.maxEditors ? `; editors ${p.editors ?? 0} of ${p.maxEditors}${p.editorsDetail ? `: ${p.editorsDetail}` : ''}` : ''}${p.voiceVramMiB ? `; Whisper holds ~${(p.voiceVramMiB / 1024).toFixed(1)} GB VRAM (unloaded for the editors when VRAM runs short)` : ''}${p.resumesWaiting ? `; ${p.resumesWaiting} released worker(s) wait to resume there and take the next sandbox that frees` : ''}${p.benchLock ? `; ${benchText(p.benchLock)}` : ''}${p.noTimedRuns ? '; no timed runs (w1861)' : ''}${p.untimed ? `; ${p.untimed} (w1923)` : ''}${p.legs?.length ? `; ${legsText(p.legs)}` : ''}`;
 };
 
 /** "the ledger holds legs for it: w1789 (since 06:45Z), w1785 (since 06:46Z)" (w1863). */
@@ -1138,7 +1141,7 @@ export function capacityLines(places: readonly Computer[], last?: string, prefs:
     const reserved = m ? ` but RESERVED for ${minPriorityText(m)} (placement.minPriority ${m}): ${m === 'urgent' ? 'low, normal and high' : 'low and normal'} work does not go there` : '';
     const verdict = why.length ? `BUSY (${why.join('; ')})` : hold.has(p.id) ? `ROOM ${pctOf(roomOf(p))} but HELD (${hold.get(p.id)}): no new work goes there` : `ROOM ${pctOf(roomOf(p))}${reserved}`;
     // Agent room for non-game work (w1098), beside the game verdict: the dispatcher reads both from the one line.
-    const cap = effectiveAgentCap(p);
+    const cap = p.maxAgents;
     const agent = hasAgentRoom(p) ? (hold.has(p.id) ? 'agent slot: free but held' : `agent slot: free (${p.midTurn} of ${cap} mid-turn)${m ? `, ${minPriorityText(m)}` : ''}`) : `agent slot: none (${agentBusyReasons(p).join('; ')})`;
     // w5924: agent-only work starts there in a new light folder, whatever its game sandboxes hold.
     const light = p.light ? `; light folders: ${p.light.folders - p.light.inUse} free of ${p.light.folders}, a new one made per agent-only start` : '';
