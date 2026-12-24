@@ -654,7 +654,12 @@ export function roomNow(places: readonly Computer[], prefs: PlacementPrefs = {})
   const out: RoomNow = { game: [], agent: [], held: [], reserved: [], detail: {}, fit: {}, slots: {} };
   for (const p of places) {
     const kinds = (['game', 'agent'] as const).filter((k) => hasRoomFor(p, k));
-    if (!kinds.length) continue;
+    if (!kinds.length) {
+      // w10898: no room for want of memory alone: a Queued FFU request says so (ffuMissingText)
+      const busy = agentBusyReasons(p);
+      if (busy.length && busy.every((b) => b.startsWith('RAM '))) out.fit![p.id] = { ...fitOf(p), memShort: busy[0] };
+      continue;
+    }
     for (const k of kinds) out.slots![`${k}:${p.id}`] = slotsOf(p, k);
     out.detail![p.id] = `${p.freeSandboxes} of ${p.maxSandboxes} sandboxes free, ${p.midTurn} agents mid-turn of ${p.maxAgents} (${p.live} live${p.queueWaiting ? `, ${p.queueWaiting} waiting in queue` : ''}), ${memPct(p) !== undefined ? `RAM ${memPct(p)}%` : 'RAM unknown'}`;
     out.fit![p.id] = fitOf(p);

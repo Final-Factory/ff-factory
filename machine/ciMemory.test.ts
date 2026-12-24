@@ -39,6 +39,16 @@ test('two that come at once do not both take the same free memory', () => {
   assert.deepEqual(look(14.9, b('a', 1, false), b('b')), [], 'a only runs its tests now');
 });
 
+test('the reason counts what running builds may still take, so it never names less than what is free', () => {
+  const { k, ci, look } = kit();
+  look(20);
+  look(12.5, b('a'));
+  assert.deepEqual(look(12.5, b('a'), b('b')), ['b']);
+  assert.match(ci.holder()!.hold!([b('a'), b('b')]).get('b')!, /12\.5 GB free, it starts when 16\.0 GB is there, next in line/);
+  k.t += 1;
+  assert.deepEqual(look(16, b('a'), b('b')), []);
+});
+
 test('the queue is in order: a small build never passes one that waits for more, and the reason says its place', () => {
   const { k, ci, look } = kit();
   look(20);
@@ -46,7 +56,7 @@ test('the queue is in order: a small build never passes one that waits for more,
   assert.deepEqual(look(10.5, b('small', 3), b('large')), ['large', 'small'], 'small needs 2 GB and has them, but came later');
   const why = ci.holder()!.hold!([b('small', 3), b('large')]);
   assert.equal(why.get('large'), 'waits for memory beside a CI job (10.5 GB free, it starts when 12.0 GB is there, next in line)');
-  assert.equal(why.get('small'), 'waits for memory beside a CI job (10.5 GB free, it starts when 10.0 GB is there, 1 build ahead of it)');
+  assert.equal(why.get('small'), 'waits for memory beside a CI job (10.5 GB free, it starts when 14.0 GB is there, 1 build ahead of it)');
   k.t += 1;
   assert.deepEqual(look(12, b('small', 3), b('large')), ['small']);
 });

@@ -161,11 +161,15 @@ export class CiMemory {
       }
     }
 
+    // its number counts what comes first: the running builds' growth, and the builds ahead in line
+    let mark = s.pauseBelowAvailGB;
+    for (const { b, place } of compiling) if (place.running) mark += Math.max(0, (place.upTo ?? oneBuild) - b.heldGB);
     const out = new Map<string, string>();
     for (const { b, place } of compiling) {
       if (place.running) continue;
+      mark += needOf(b);
       const ahead = out.size ? `, ${out.size} build${out.size > 1 ? 's' : ''} ahead of it` : ', next in line';
-      out.set(b.session, `waits for memory beside a CI job (${gb(avail)} free, it starts when ${gb(s.pauseBelowAvailGB + needOf(b))} is there${ahead})`);
+      out.set(b.session, `waits for memory beside a CI job (${gb(avail)} free, it starts when ${gb(mark)} is there${ahead})`);
     }
     this.holding = out.size > 0;
     this.held ||= this.holding;

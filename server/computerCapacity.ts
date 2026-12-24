@@ -1,6 +1,7 @@
 // A computer's agents and FFU build slots for the page's overview (w10894, lothsahn: "Make sure the overview pane in the portal
 // is updated to show the number of used and available agents per machine", "Show FFU build slots in the overview pane"). Read
 // from the row placement itself decides on (Agents.places), so the page can never show another count or limit than it uses.
+import { isFfuDiskWhy } from '../shared/capacity.ts';
 import { agentBusyReasons, type Computer } from './placement.ts';
 import type { ComputerCapacity } from '../shared/types.ts';
 
@@ -21,7 +22,7 @@ function ffuBarOf(p: Computer, bar: string | undefined): string | undefined {
   if (p.midTurn >= p.maxAgents) return 'no agent slot free';
   if (p.cargoShort) return 'low disk';
   if (!p.ffuSlotsFull) return undefined;
-  if (/\bGB\b|disk admission/.test(p.ffuSlotsFull)) return 'low disk';
+  if (isFfuDiskWhy(p.ffuSlotsFull)) return 'low disk';
   // The rest: slots started workers are about to take, or released ones their daemon does not hand out yet (still written to).
   return /hold none yet/.test(p.ffuSlotsFull) ? 'workers already started take them' : 'not ready to take yet';
 }

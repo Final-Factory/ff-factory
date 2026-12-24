@@ -1,0 +1,1 @@
+A queued FFU request says first what it lacks and where: a free build slot, disk space or memory. The note on a build that waits for memory beside CI counts what comes before it, so it no longer names less memory than is free (w10898).

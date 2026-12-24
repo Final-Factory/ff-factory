@@ -46,7 +46,7 @@ import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Reque
 import { agentState, comesBackByItself, holdsSandbox, hostFailureText } from './agentState.ts';
 import { isFetchingDetail } from './attachments.ts';
 import { gatesName, gatesOf, onRequest, waitElsewhere } from './blockers.ts';
-import { admitsPriority, ffuSlotsPass, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
+import { admitsPriority, ffuMissingText, ffuSlotsPass, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
 import { lostLine, lostStands } from './lostCheckIn.ts';
 
@@ -1122,7 +1122,9 @@ function queuedLive(w: WorkItem, f: WorkLiveFacts, wanted: readonly string[] | u
   const heldWhy = `${held.length ? `; ${held.map((h) => `${h.id} has ${slot} but is held (${h.why})`).join('; ')}` : ''}${reservedWhy ? `; ${reservedWhy}` : ''}${unfit.length ? `; ${unfit.map((u) => `${u.id} has ${slot} but cannot take it: ${u.why}`).join('; ')}` : ''}`;
   // w3507: the sandbox FF Factory frees for it from lower-priority work, or why none may be taken (server/priorityReclaim.ts).
   const reclaim = w.reclaim && key === w.id ? `; ${w.reclaim.text}` : '';
-  return { state: 'queued', why: `${head} ${what}${known ? ': no computer that could take it has ' + slot : ''}${heldWhy}${reclaim}` };
+  // w10898: the plain words first; the computers' own reasons follow.
+  const lacks = ffuMissingText(w, f.roomFit, needs, held.map((h) => h.id));
+  return { state: 'queued', why: `${head} ${what}${lacks}${known ? ': no computer that could take it has ' + slot : ''}${heldWhy}${reclaim}` };
 }
 
 /**
@@ -1140,7 +1142,7 @@ function undecidedLive(w: WorkItem, f: WorkLiveFacts): WorkLive {
   const slot = kind === 'agent' ? 'an agent slot' : 'room';
   if (fits.length) return { state: 'queued', why: `${head}; ${fits.join(', ')} ${fits.length > 1 ? 'have' : 'has'} ${slot} for it` };
   const cannot = unfit.length ? `; ${unfit.map((u) => `${u.id} has ${slot} but cannot take it: ${u.why}`).join('; ')}` : '';
-  return { state: 'queued', why: `${head}; no computer that could take it has ${slot} now${cannot}` };
+  return { state: 'queued', why: `${head}; no computer that could take it has ${slot} now${ffuMissingText(w, f.roomFit, undefined, (f.heldRoom ?? []).map((h) => h.id))}${cannot}` };
 }
 
 /**
