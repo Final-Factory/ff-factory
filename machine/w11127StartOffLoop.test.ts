@@ -110,6 +110,7 @@ test('w11127: the sweeps of stopped and closed workers\' clones make no realpath
   fs.mkdirSync(clone, { recursive: true });
   const git = (dir: string, ...a: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=dev', '-c', 'user.email=1+dev@users.noreply.github.com', '-c', 'commit.gpgsign=false', ...a], { stdio: 'pipe' });
   git(clone, 'init', '-q');
+  git(clone, 'config', 'core.autocrlf', 'false');
   fs.writeFileSync(path.join(clone, 'a.txt'), 'a\n');
   git(clone, 'add', '.');
   git(clone, 'commit', '-qm', 'only here');
