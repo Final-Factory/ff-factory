@@ -23,13 +23,31 @@
 import { atLeast, type WorkPriority } from '../shared/types.ts';
 import { agentBusyReasons, avoidOf, busyReasons, classOf, effectiveAgentCap, GAME_CI_MEM_RESERVE_GB, GAME_CI_MEM_UNITY_GB, classRank, classText, holdOf, placeId, SIZE_CLASSES, type Computer, type PlacementPrefs, type SizeClass } from './placement.ts';
 
+const NOT_A_NAME = String.raw`(?!(?:not|never|no|avoid|except|without|off|on|to|in|at|or|and|nor)\b)[\w-]+`;
+const RUNNER_SETUP = new RegExp(
+  String.raw`\b(?:no|without|(?:not|never|don['’]t)\s+(?:to\s+)?(?:add|install|register|create|make|set\s+up|change|start))` +
+    String.raw`(?:\s+${NOT_A_NAME}){0,3}?\s+(?:runners?(?:\s+(?:count|slots?|services?|changes?|settings?|restarts?))?|(?:config(?:uration)?|settings?)(?:\s+changes?)?|reboots?|restarts?)` +
+    String.raw`(?:\s+(?:is\s+|are\s+)?(?:needed|required|wanted))?` +
+    String.raw`\s+(?:on|to|of|for|at|in)\s+(?:the\s+)?${NOT_A_NAME}(?:(?:\s*[,/]\s*(?:(?:or|and|nor)\s+)?|\s+(?:or|and|nor)\s+)(?:(?:on|to|of|for|at|in)\s+)?${NOT_A_NAME})*`,
+  'gi',
+);
+
+/**
+ * `text` without its phrases about how a computer is set up ("no extra runner on biscuit", "do not install a runner on
+ * m3"): they say what not to change there, not that the work stays off it. w10842's link leg, pinned to biscuit, was read
+ * as barred from it by that phrase and waited 4 h (w10922). Each becomes ";", which ends the reach of a "not" before it.
+ */
+export function withoutSetupPhrases(text: string): string {
+  return text.replace(RUNNER_SETUP, ';');
+}
+
 /**
  * Explicit machine exclusions in a timed leg's brief or constraints (w9287: e.g. "Do NOT run on BEAST or LothLaptop").
  * Strips FF Factory's auto-appended timed-leg boilerplate and ignores clauses citing a stale "crash hold" (w6687).
  */
 export function excludedMachinesFromText(text: string | undefined, known: readonly string[]): Record<string, string> {
   if (!text?.trim() || !known.length) return {};
-  const body = text.replace(/\n\nFF Factory filed this for worker[\s\S]*/, '');
+  const body = withoutSetupPhrases(text.replace(/\n\nFF Factory filed this for worker[\s\S]*/, ''));
   const out: Record<string, string> = {};
   for (const raw of known) {
     const id = placeId(raw);

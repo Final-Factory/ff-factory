@@ -3344,7 +3344,7 @@ LothDesktop and Beast, not just when BEAST is full").
   - Read by `start_agent` (refused for the dispatcher, with the leg to start first or drop), by `heldFor` (the room/WRONG
     flag, room moves, timed starts) and by `reclaimPressure` (a priority reclaim does not take a slot a leg ahead waits for).
   - The leg is not started by itself: its request usually has a worker running elsewhere, so a second one is the
-    dispatcher's call (`start_agent` with `work_id`, `override_duplicate` when that worker still runs).
+    dispatcher's call (`start_agent` with `work_id`, `another_worker` when that worker still runs).
   - Moves (w2046, the agent-cap move, resume into another sandbox): a request's legs pin it like `queuedFor.needs` and
     `decide_work pin` do (`moveFacts` `pinned`; at 00:23Z the agent-cap move took w5857, Queued for beast or biscuit to
     keep it off lothdesktop, to lothdesktop/slot1), and `moveDecision` now skips a computer in `held` for work of either
