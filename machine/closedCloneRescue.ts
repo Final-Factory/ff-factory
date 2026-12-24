@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
-import { Borrowers, gitWalk, lenders } from '../server/borrowers.ts';
+import { Borrowers, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
 import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { clonesIn } from './moveRescue.ts';
@@ -66,12 +66,15 @@ const isBare = (dir: string) => !fs.existsSync(path.join(dir, '.git')) && ['HEAD
 
 /** The clones and worktrees among `all` that `dir` cannot go without breaking: they borrow its objects, live in its git folder or fetch from it. */
 export async function dependents(dir: string, all: readonly string[]): Promise<string[]> {
-  const inDir = (p: string) => [p, real(p)].some((x) => x && [dir, real(dir)].some((d) => d && within(x, d)));
+  const inDir = (p: string) => [p, real(p)].some((x) => x && [dir, real(dir)].some((d) => d && inside(x, d)));
   const out: string[] = [];
   for (const o of all) {
-    if (norm(o) === norm(dir)) continue;
+    if (inside(o, dir) || needsNothing(o)) continue;
     const urls = [...read(path.join(isBare(o) ? o : path.join(o, '.git'), 'config')).matchAll(/^\s*(?:url|worktree)\s*=\s*"?(?:file:\/\/)?([^"\n]+)/gim)].map((m) => path.resolve(o, m[1]!.trim()));
-    if ([...(await lenders(o)), ...urls].some(inDir)) out.push(o);
+    const lent = await lenders(o).catch((e) => {
+      throw new Error(`whether ${o} lives off it could not be read: ${reason(e)}`);
+    });
+    if ([...lent, ...urls].some(inDir)) out.push(o);
   }
   return out;
 }
@@ -266,8 +269,9 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         const same = !ignored && lastUsed(dir) === used && (await cloneState(dir)) === state;
         const user = await d.user(session);
         const why = user ? `a running process names its folder (${user.slice(0, 160)})` : !trulyWithin(dir, d.root) ? 'a link is on its way now' : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
-        if (why) {
-          stays(why);
+        const lent = why ? undefined : await borrowers.of(dir); // a clone made while the push ran
+        if (why || lent) {
+          stays(why ?? lent!.why);
           continue;
         }
         const mark = writeMark(dir, SAVED_MARK);

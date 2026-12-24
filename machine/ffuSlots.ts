@@ -63,6 +63,7 @@ import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinCheckout, pinRef
 import { isMainModule } from './isMain.ts';
 import { COPIED_KEYS, configText, finishConversion, gitPathForm, isWorktree, worktreeRecordOf } from './slotRepo.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
+import type { Borrowers } from '../server/borrowers.ts';
 import { type SlotCacheEnv, type SlotServerAddr, FFU_CACHE_SHARE_VAR, compileCacheLines, ffuSharedCargoHome, ffuSharedSccacheDir, slotCacheEnv, stopSlotServer } from './compileCache.ts';
 import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
@@ -2963,9 +2964,10 @@ function saveSlotWork(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot): void {
 /**
  * w10899: delete the folders of retired slots, run by the daemon after its report: gigabytes, so never under the slots' lock nor
  * in a run with a time limit. Only folders retireSlots named, inside the worker install folder, never through a link. Answers the
- * names deleted and what could not be; those are tried again at the next report.
+ * names deleted and what could not be; those are tried again at the next report. One whose checkout lends its git objects to a
+ * clone elsewhere (w11049) goes back to where that clone looks for them, without its build output.
  */
-export async function dropRetiredSlots(root: string, rm: (p: string) => Promise<void> = (p) => fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 })): Promise<{ gone: string[]; failed: string[] }> {
+export async function dropRetiredSlots(root: string, rm: (p: string) => Promise<void> = (p) => fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 }), borrowers?: Pick<Borrowers, 'of'>): Promise<{ gone: string[]; failed: string[] }> {
   const base = path.join(slotsBase(root), RETIRED_DIR);
   const gone: string[] = [];
   const failed: string[] = [];
@@ -2973,7 +2975,15 @@ export async function dropRetiredSlots(root: string, rm: (p: string) => Promise<
   for (const e of fs.readdirSync(base, { withFileTypes: true })) {
     if (!e.isDirectory() || !RETIRED_NAME.test(e.name)) continue;
     try {
-      await rm(path.join(base, e.name));
+      const dir = path.join(base, e.name);
+      const was = path.join(slotsBase(root), e.name.replace(/-\d+$/, ''));
+      const lent = await borrowers?.of(dir, was);
+      if (lent?.by.length && !fs.existsSync(was)) {
+        await rm(path.join(dir, 'target'));
+        await fs.promises.rename(dir, was);
+      }
+      if (lent) throw new Error(lent.why);
+      await rm(dir);
       gone.push(e.name);
     } catch (err) {
       failed.push(`${e.name}: ${(err as Error).message}`);

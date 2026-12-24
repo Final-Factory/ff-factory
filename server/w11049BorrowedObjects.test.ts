@@ -9,6 +9,9 @@ import { Borrowers, gitWalk, lenders } from './borrowers.ts';
 import { runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
 import { INSTALL_LEFTOVER_DEFAULTS, planInstallLeftovers } from './installLeftovers.ts';
 import { runOwnLeftovers } from './ownLeftovers.ts';
+import { sweepGitBashStray } from './gitBashPath.ts';
+import { dependents } from '../machine/closedCloneRescue.ts';
+import { dropRetiredSlots } from '../machine/ffuSlots.ts';
 import { LightFolders } from '../machine/lightFolders.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 
@@ -138,8 +141,11 @@ test('w11049: when it cannot be told who borrows, a folder with a repository sta
   assert.deepEqual(run.removed.map((r) => r.path), [plain]);
   assert.match(run.failed[0]!.why, /cannot be told whether another clone borrows .*X could not be read/);
   assert.match((await new Borrowers({ roots: () => [undefined] }).of(w.lender))!.why, /install folder is not known/);
-  let at = 0;
-  assert.match((await gitWalk([w.install], { ms: 60_000, now: () => (at += 40_000) })).cut!, /took over 1 min/);
+  // A read that never answers holds neither the look nor what shares it.
+  const real = (d: string) => fs.promises.readdir(d, { withFileTypes: true });
+  const stuck = await gitWalk([w.install], { ms: 300, readdir: (d) => (d === w.other ? new Promise(() => {}) : real(d)) });
+  assert.match(stuck.cut!, /took over 0.3 s/);
+  assert.ok(stuck.dirs.includes(w.lender));
 });
 
 test('w11049: an unreadable folder makes it unknown', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
@@ -151,7 +157,7 @@ test('w11049: an unreadable folder makes it unknown', { skip: process.platform =
   assert.match(b!.why, /shut could not be read/);
 });
 
-test('w11049: the install folder is looked through once for all items, and again after ten minutes', async (t) => {
+test('w11049: the install folder is looked through once for all items, and again after two minutes', async (t) => {
   const w = place(t);
   let looks = 0;
   let now = 0;
@@ -159,7 +165,7 @@ test('w11049: the install folder is looked through once for all items, and again
   await Promise.all([b.of(w.lender), b.of(w.session)]);
   await b.of(w.lender);
   assert.equal(looks, 1);
-  now = 11 * 60_000;
+  now = 3 * 60_000;
   await b.of(w.lender);
   assert.equal(looks, 2);
 });
@@ -208,5 +214,160 @@ test('w11049: the daemon gives every delete rule the same look', () => {
   assert.match(src, /new LightFolders\(\{[^\n]*borrowers: this\.borrowers/);
   assert.match(src, /cleanupGuard\(\): CleanupGuard \{[\s\S]{0,1200}borrowers: this\.borrowers/);
   assert.match(src, /runOwnLeftovers\([^\n]*this\.borrowers\)/);
+  assert.match(src, /sweepGitBashStray\([^\n]*this\.borrowers\)/);
+  assert.match(src, /dropRetiredSlots\([^\n]*this\.borrowers\)/);
+  assert.match(src, /new Borrowers\(\{ roots: \(\) => \[this\.cfg\.root, this\.sandboxRoot\(\), \.\.\.this\.agentTempRoots\(\)\]/);
   assert.match(src, /await sweepClosedClones\(\{[\s\S]{0,3000}borrowers: this\.borrowers/);
 });
+
+const stays = async (w: ReturnType<typeof place>, p: string, b: string) => {
+  assert.ok(readable(b), 'the fixture works');
+  const run = await runCleanup([item(p)], w.guard);
+  assert.deepEqual(run.removed, []);
+  assert.ok(readable(b));
+  return run.failed[0]!.why;
+};
+const linkDir = (to: string, at: string) => fs.symlinkSync(to, at, 'junction');
+
+test('w11049: a clone made after the look is seen', async (t) => {
+  const w = place(t);
+  assert.equal(await w.borrowers.of(w.lender), undefined);
+  assert.match(await stays(w, w.lender, borrow(w.lender, path.join(w.other, 'late'))), /late/);
+});
+
+test('w11049: a borrower behind a link is seen: a root that is a link in another root, and a linked folder outside', async (t) => {
+  const w = place(t);
+  const away = path.join(w.root, 'away');
+  fs.mkdirSync(away);
+  const boxes = path.join(w.install, 'sandboxes');
+  linkDir(away, boxes);
+  const deep = path.join(away, 'agent-work', 'agent1');
+  fs.mkdirSync(deep, { recursive: true });
+  const b = borrow(w.lender, path.join(deep, 'b'));
+  w.guard.borrowers = new Borrowers({ roots: () => [w.install, boxes] });
+  await stays(w, w.lender, b);
+
+  const v = place(t);
+  const out = path.join(v.root, 'out');
+  fs.mkdirSync(out);
+  const c = borrow(v.lender, path.join(out, 'c'));
+  linkDir(out, path.join(v.other, 'link'));
+  await stays(v, v.lender, c);
+  // One that leads above the install folder is not walked.
+  linkDir(v.root, path.join(v.other, 'up'));
+  assert.ok(!(await gitWalk([v.install], { links: true })).dirs.includes(v.origin));
+});
+
+test('w11049: a lender in a build folder of its own borrower stays', async (t) => {
+  const w = place(t);
+  const target = path.join(w.other, 'proj', 'target');
+  const proj = borrow(w.lender, path.join(w.other, 'proj'));
+  fs.mkdirSync(target);
+  git(target, 'clone', '-q', '--bare', '--no-local', w.lender, 'ref');
+  fs.writeFileSync(path.join(proj, '.git', 'objects', 'info', 'alternates'), `${path.join(target, 'ref', 'objects')}\n`);
+  await stays(w, target, proj);
+});
+
+test('w11049: on Linux, Repo and repo are two clones', { skip: process.platform !== 'linux' }, async (t) => {
+  const w = place(t);
+  await stays(w, w.lender, borrow(w.lender, path.join(w.session, 'LENDER')));
+});
+
+test('w11049: a worktree outside the install folder keeps its repository, its record alone does not', async (t) => {
+  const w = place(t);
+  const wt = path.join(w.root, 'elsewhere');
+  git(w.lender, 'worktree', 'add', '-q', '-b', 'side', wt);
+  git(wt, 'commit', '-q', '--allow-empty', '-m', 'unpushed work');
+  assert.match(await stays(w, w.lender, wt), /elsewhere/);
+  fs.rmSync(wt, { recursive: true, force: true, maxRetries: 5 });
+  assert.equal(await w.borrowers.of(w.lender), undefined);
+});
+
+test('w11049: a folder of objects alone, and a git folder inside a clone, are lenders too', async (t) => {
+  const w = place(t);
+  const pool = path.join(w.session, 'pool');
+  fs.mkdirSync(pool);
+  fs.cpSync(path.join(w.lender, '.git', 'objects'), path.join(pool, 'objects'), { recursive: true });
+  const b = borrow(w.lender, path.join(w.other, 'b'));
+  assert.ok(await w.borrowers.of(path.join(w.lender, '.git')));
+  fs.writeFileSync(path.join(b, '.git', 'objects', 'info', 'alternates'), `${path.join(pool, 'objects')}\n`);
+  await stays(w, pool, b);
+});
+
+test('w11049: one broken clone does not keep every folder', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const w = place(t);
+  const zeroed = borrow(w.origin, path.join(w.other, 'zeroed'), '--no-local');
+  fs.writeFileSync(path.join(zeroed, '.git', 'commondir'), Buffer.alloc(20));
+  const shut = path.join(w.root, 'shut');
+  fs.mkdirSync(path.join(shut, 'x'), { recursive: true });
+  const b = borrow(w.origin, path.join(w.other, 'b'), '--no-local');
+  fs.writeFileSync(path.join(b, '.git', 'objects', 'info', 'alternates'), `${path.join(shut, 'x')}\n`);
+  const left = path.join(w.other, 'old.ffclean-1', 'in');
+  fs.mkdirSync(left, { recursive: true });
+  for (const d of [shut, left]) fs.chmodSync(d, 0);
+  const said = await w.borrowers.of(w.lender).finally(() => [shut, left].forEach((d) => fs.chmodSync(d, 0o755)));
+  assert.equal(said, undefined);
+  // One whose own list cannot be read could borrow from anything.
+  const own = path.join(b, '.git', 'objects', 'info', 'alternates');
+  fs.chmodSync(own, 0);
+  const why = (await new Borrowers({ roots: () => [w.install] }).of(w.lender))!.why;
+  assert.match(why, /cannot be told .*[\\/]b could not be read/);
+});
+
+test('w11049: the stray temp folders and a retired slot ask too; a slot that lends goes back to its place', async (t) => {
+  const w = place(t);
+  const b = borrow(w.lender, path.join(w.other, 'b'));
+  const stray = await sweepGitBashStray(path.dirname(w.session), w.root, (sid) => sid === '0a1b2c3d', false, w.borrowers);
+  assert.deepEqual(stray.removed, []);
+  assert.ok(readable(b));
+
+  const slots = path.join(w.install, 'ffu-sandboxes');
+  const was = path.join(slots, 'slot3');
+  fs.mkdirSync(path.join(slots, 'retired'), { recursive: true });
+  fs.renameSync(w.session, was);
+  fs.mkdirSync(path.join(was, 'target'));
+  fs.writeFileSync(path.join(b, '.git', 'objects', 'info', 'alternates'), `${path.join(was, 'lender', '.git', 'objects')}\n`);
+  fs.renameSync(was, path.join(slots, 'retired', 'slot3-123'));
+  const r = await dropRetiredSlots(w.install, undefined, w.borrowers);
+  assert.deepEqual(r.gone, []);
+  assert.match(r.failed[0]!, /slot3-123: another clone borrows/);
+  assert.ok(readable(b));
+  assert.ok(!fs.existsSync(path.join(was, 'target')));
+  fs.rmSync(b, { recursive: true, force: true, maxRetries: 5 });
+  fs.renameSync(was, path.join(slots, 'retired', 'slot3-124'));
+  assert.deepEqual(await dropRetiredSlots(w.install, undefined, w.borrowers), { gone: ['slot3-124'], failed: [] });
+});
+
+test('w11049: the rescue of a closed worker\'s clone counts borrowers and remotes, and passes over what is on its way out', async (t) => {
+  const w = place(t);
+  const b = borrow(w.lender, path.join(w.other, 'b'));
+  const remote = path.join(w.other, 'remote');
+  git(w.other, 'clone', '-q', '--no-local', w.lender, remote);
+  const doomed = path.join(w.other, 'c.ffclean-1');
+  borrow(w.lender, doomed);
+  assert.deepEqual(await dependents(w.lender, [w.lender, b, remote, doomed]), [b, remote]);
+});
+
+for (const [name, make] of [
+  ['a submodule', (w: ReturnType<typeof place>, at: string) => {
+    git(w.other, 'clone', '-q', w.origin, at);
+    const sub = path.join(at, '.git', 'modules', 'dep');
+    git(w.other, 'clone', '-q', '--bare', '--shared', w.lender, sub);
+    return sub;
+  }],
+  ['a bare repository', (w: ReturnType<typeof place>, at: string) => (git(w.other, 'clone', '-q', '--bare', '--shared', w.lender, at), at)],
+  ['a linked objects folder', (w: ReturnType<typeof place>, at: string) => {
+    git(w.other, 'clone', '-q', w.origin, at);
+    fs.rmSync(path.join(at, '.git', 'objects'), { recursive: true });
+    linkDir(path.join(w.lender, '.git', 'objects'), path.join(at, '.git', 'objects'));
+    return at;
+  }],
+] as const)
+  test(`w11049: ${name} that borrows keeps its lender`, async (t) => {
+    const w = place(t);
+    const b = make(w, path.join(w.other, 'b'));
+    assert.match(git(b, 'cat-file', '-t', 'HEAD^{tree}'), /tree/);
+    const run = await runCleanup([{ ...item(w.session), rule: 'session-end-temp' as CleanupItem['rule'] }], w.guard);
+    assert.deepEqual(run.removed, []);
+    assert.match(git(b, 'cat-file', '-t', 'HEAD^{tree}'), /tree/);
+  });

@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { norm, within } from './cleanup.ts';
+import { norm } from './cleanup.ts';
+import { guardedMediaFolder } from './homeWalk.ts';
 import { hasCleanSuffix } from './renameAway.ts';
 
 /**
@@ -11,27 +13,52 @@ import { hasCleanSuffix } from './renameAway.ts';
  */
 
 const code = (e: unknown) => (e as NodeJS.ErrnoException).code ?? (e as Error).message;
-const absent = (e: unknown) => /^(?:ENOENT|ENOTDIR)$/.test(code(e));
+/** Nothing is there, or can be: a name with a NUL in it (a file the disk zeroed), a link to itself, a name too long. */
+const absent = (e: unknown) => /^(?:ENOENT|ENOTDIR|ERR_INVALID_ARG_VALUE|ELOOP|ENAMETOOLONG)$/.test(code(e));
+const denied = (e: unknown) => /^(?:EACCES|EPERM)$/.test(code(e));
+
+/** As compared here: `repo` and `Repo` are two folders on Linux, unlike in cleanup.ts's `within`, which guards. */
+const key = (p: string) => (process.platform === 'linux' ? path.resolve(p) : norm(p));
+/** Whether `p` is `root` or inside it. */
+export const inside = (p: string, root: string) => {
+  const r = key(root);
+  return key(p) === r || key(p).startsWith(r.endsWith('/') ? r : `${r}/`);
+};
+
+/** `p`'s answer, or an error once `ms` passed: a read on a dead mount never answers. */
+async function timed<T>(p: Promise<T>, ms: number): Promise<T> {
+  let t: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, no) => (t = setTimeout(() => no(new Error(`no answer in ${ms / 1000} s`)), ms)));
+  return Promise.race([p, late]).finally(() => clearTimeout(t));
+}
+const REPO_MS = 30_000;
 /** A file's text, '' when there is none; throws when it cannot be read. */
 const read = async (p: string) =>
   fs.promises.readFile(p, 'utf8').catch((e) => {
     if (absent(e) || code(e) === 'EISDIR') return '';
     throw e;
   });
-/** The real path; undefined when there is nothing there. */
-const real = async (p: string) =>
-  fs.promises.realpath(p).catch((e) => {
+/** The real path, as far as it may be read; undefined when there is nothing there. */
+const real = async (p: string): Promise<string | undefined> =>
+  fs.promises.realpath(p).catch(async (e) => {
     if (absent(e)) return undefined;
-    throw e;
+    const up = path.dirname(p);
+    if (!denied(e) || up === p) throw e;
+    return path.join((await real(up)) ?? up, path.basename(p));
   });
 const BARE = ['HEAD', 'objects', 'refs'];
 
 /** The folders an `objects` folder borrows from, those they borrow from included. */
 async function alternates(objects: string, seen = new Set<string>()): Promise<string[]> {
-  if (seen.has(norm(objects)) || seen.size > 50) return [];
-  seen.add(norm(objects));
+  if (seen.has(key(objects)) || seen.size > 50) return [];
+  seen.add(key(objects));
   const out: string[] = [];
-  for (const raw of (await read(path.join(objects, 'info', 'alternates'))).split(/\r?\n/)) {
+  const text = await read(path.join(objects, 'info', 'alternates')).catch((e) => {
+    // A lender that cannot be read lends git nothing further either.
+    if (seen.size > 1 && denied(e)) return '';
+    throw e;
+  });
+  for (const raw of text.split(/\r?\n/)) {
     if (!raw || raw.startsWith('#')) continue;
     // git reads a line in quotes as a C string, odd bytes in octal.
     const line = raw.startsWith('"')
@@ -99,66 +126,97 @@ export async function lenders(repo: string): Promise<string[]> {
         if (!/^(?:[a-z][\w+.-]+:\/\/|[^/\\]{2,}:)/i.test(u)) out.push(path.resolve(repo, u));
       }
   }
-  const own = [repo, (await real(repo)) ?? repo];
-  return out.filter((p) => !own.some((o) => within(p, o)));
+  // Only its own git folder: a build folder in its checkout can lend to it, and go alone.
+  const own = [repo, (await real(repo)) ?? repo].flatMap((o) => (dot === repo ? ['objects', 'refs', 'modules'].map((n) => path.join(o, n)) : [path.join(o, '.git')]));
+  return out.filter((p) => key(p) !== key(repo) && !own.some((o) => inside(p, o)));
 }
 
 export interface GitWalk {
   /** Every folder that holds a .git or is a bare repository, those inside other clones too. */
   dirs: string[];
+  /** A folder of git objects with no repository around it: a clone can borrow from one. */
+  store?: boolean;
   /** Why a clone may be missing from `dirs`: the first folder that could not be read, or the limit that ran out. */
   cut?: string;
 }
 
-/** Every git repository at or under `tops`, `at` folders read at once. Links are not followed. */
-export async function gitWalk(tops: readonly string[], o: { ms?: number; at?: number; now?: () => number } = {}): Promise<GitWalk> {
-  const now = o.now ?? Date.now;
-  const until = now() + (o.ms ?? WALK_MS);
+/**
+ * Every git repository at or under `tops`, `at` folders read at once, `depth` levels down. A folder being removed is passed
+ * over. Links are not followed, but with `links` a linked folder outside `tops` and those directly in it are looked at too: no
+ * further, since such a link can lead to a whole disk (Wine's z:).
+ */
+export async function gitWalk(tops: readonly string[], o: { ms?: number; at?: number; depth?: number; links?: boolean; readdir?: (dir: string) => Promise<fs.Dirent[]> } = {}): Promise<GitWalk> {
+  const ms = o.ms ?? WALK_MS;
+  const readdir = o.readdir ?? ((dir: string) => fs.promises.readdir(dir, { withFileTypes: true }));
   const dirs: string[] = [];
+  let store = false;
   let cut: string | undefined;
-  const queue = [...tops];
-  const one = async (dir: string) => {
+  const queue: [string, number][] = tops.map((t) => [t, o.depth ?? Infinity]);
+  const realTops = o.links ? (await Promise.all(tops.map((t) => real(t).catch(() => undefined)))).filter((t): t is string => !!t) : [];
+  const linked = new Set<string>();
+  const isRepo = (names: fs.Dirent[]) => names.some((n) => n.name === '.git') || BARE.every((b) => names.some((n) => n.name === b));
+  const follow = async (link: string) => {
+    const to = await fs.promises.realpath(link);
+    if (linked.has(key(to)) || realTops.some((t) => inside(to, t) || inside(t, to))) return;
+    linked.add(key(to));
+    if (!(await fs.promises.stat(to)).isDirectory() || guardedMediaFolder(to, [os.homedir()])) return;
+    const names = await readdir(to);
+    if (isRepo(names)) dirs.push(to);
+    for (const n of names.slice(0, 200)) {
+      const p = path.join(to, n.name);
+      if (n.isDirectory() && n.name !== '.git' && !guardedMediaFolder(p, [os.homedir()]) && isRepo(await readdir(p).catch(() => []))) dirs.push(p);
+    }
+  };
+  const one = async ([dir, left]: [string, number]) => {
     let names: fs.Dirent[];
     try {
-      names = await fs.promises.readdir(dir, { withFileTypes: true });
+      names = await readdir(dir);
     } catch (e) {
-      // Gone since its parent was listed.
-      if (!absent(e)) cut ??= `${dir} could not be read (${code(e)})`;
+      // Gone since its parent was listed, or a service's own folder in the system's temp folder, which no other user may read.
+      if (!absent(e) && !/[\\/]systemd-private-[0-9a-f]{32}-[^\\/]+$/.test(dir)) cut ??= `${dir} could not be read (${code(e)})`;
       return;
     }
     const has = new Set(names.map((n) => n.name));
     const bare = BARE.every((n) => has.has(n));
     if (bare || has.has('.git')) dirs.push(dir);
-    for (const n of names) if (n.isDirectory() && n.name !== '.git' && !(bare && (n.name === 'objects' || n.name === 'refs'))) queue.push(path.join(dir, n.name));
+    else if (has.has('pack') && has.has('info')) store = true;
+    for (const n of names) {
+      const p = path.join(dir, n.name);
+      if (o.links && n.isSymbolicLink() && path.basename(dir) !== '.bin') await timed(follow(p), 5000).catch(() => {}); // outside the install folder: what can be seen of it
+      if (left > 0 && n.isDirectory() && n.name !== '.git' && !goingAwayName(n.name) && !(bare && (n.name === 'objects' || n.name === 'refs'))) queue.push([p, left - 1]);
+    }
   };
-  const running = new Set<Promise<void>>();
-  while (queue.length || running.size) {
-    if (now() > until) {
-      cut ??= `the look took over ${Math.round((o.ms ?? WALK_MS) / 60_000)} min`;
-      break;
-    }
+  let running = 0;
+  let wake = () => {};
+  let late = false;
+  // Its own timer: a read that never answers must not hold the look, nor the passes that share it.
+  const timer = setTimeout(() => ((late = true), wake()), ms);
+  while (!late && (queue.length || running)) {
     // Depth first, so the queue stays short.
-    while (queue.length && running.size < (o.at ?? 8)) {
-      const p: Promise<void> = one(queue.pop()!).finally(() => running.delete(p));
-      running.add(p);
+    while (queue.length && running < (o.at ?? 8)) {
+      running++;
+      void one(queue.pop()!)
+        .catch((e) => void (cut ??= code(e)))
+        .finally(() => (running--, wake()));
     }
-    await Promise.race(running);
+    await new Promise<void>((go) => (wake = go));
   }
-  await Promise.all(running);
-  return { dirs, ...(cut ? { cut } : {}) };
+  clearTimeout(timer);
+  if (late) cut ??= `the look took over ${ms < 60_000 ? `${ms / 1000} s` : `${Math.round(ms / 60_000)} min`}`;
+  return { dirs: [...dirs], ...(store ? { store } : {}), ...(cut ? { cut } : {}) };
 }
 
 const WALK_MS = 10 * 60_000;
-/** One look serves a pass's steps; a longer pass looks again, since a clone may have been made meanwhile. */
-const LOOK_MS = 10 * 60_000;
+/** One look serves the items a pass removes in this time; clones made since are looked for at each (`fresh`). */
+const LOOK_MS = 2 * 60_000;
+/** Where workers make their clones: <root>/tmp/<session>/<clone>, <root>/sandboxes/agent-work/<agent>/<clone>, and one deeper. */
+const FRESH_DEPTH = 5;
 
 /** Claude Code's own copy of a file edit, for its diff view: it holds no work, and goes with its worker's temp folder. */
 const EDIT_DIFF = /[\\/]claude-[^\\/]+[\\/]bash-edit-diff[\\/][^\\/]+$/i;
-/** Being removed already, itself or a folder it is in. */
-const goingAway = (p: string) => {
-  for (let d = p; d !== path.dirname(d); d = path.dirname(d)) if (hasCleanSuffix(d) || /^\.trash-agent\d+-\d+$/.test(path.basename(d))) return true;
-  return false;
-};
+const goingAwayName = (name: string) => hasCleanSuffix(name) || /^\.trash-agent\d+-\d+$/.test(name);
+/** Being removed already, itself or a folder it is in, or a copy for a diff view: what it borrows need not stay for it. */
+export const needsNothing = (p: string) => EDIT_DIFF.test(p) || p.split(/[\\/]/).some(goingAwayName);
 
 export interface Borrowed {
   why: string;
@@ -168,7 +226,7 @@ export interface Borrowed {
 
 /** Who borrows from whom in the install folder, looked up once for all that a pass removes. */
 export class Borrowers {
-  private look?: { at: number; found: Promise<{ dirs: string[]; borrowers: string[]; cut?: string }> };
+  private look?: { at: number; found: Promise<{ roots: string[]; dirs: string[]; borrowers: string[]; cut?: string }> };
   private readonly d: { roots: () => (string | undefined)[]; now?: () => number; walk?: typeof gitWalk; log?: (line: string) => void };
   constructor(d: { roots: () => (string | undefined)[]; now?: () => number; walk?: typeof gitWalk; log?: (line: string) => void }) {
     this.d = d;
@@ -197,23 +255,49 @@ export class Borrowers {
   private async lookNow() {
     const began = Date.now();
     const all = this.d.roots().filter((r): r is string => !!r);
-    const roots = all.filter((r, i) => !all.some((x, j) => (norm(x) === norm(r) ? j < i : within(r, x))));
-    const { dirs, cut: missed } = await (this.d.walk ?? gitWalk)(roots);
+    // By real path: a root that is a link in another root is not walked with it.
+    const at = await Promise.all(all.map(async (r) => (await timed(real(r), REPO_MS).catch(() => undefined)) ?? r));
+    const roots = all.filter((_, i) => !at.some((x, j) => (key(x) === key(at[i]!) ? j < i : inside(at[i]!, x))));
+    const { dirs, cut: missed } = await (this.d.walk ?? gitWalk)(roots, { links: true });
     let cut = roots.length ? missed : 'the install folder is not known';
     const borrowers: string[] = [];
     for (const r of dirs) {
       try {
-        if ((await lenders(r)).length) borrowers.push(r);
+        if (Date.now() - began > 2 * WALK_MS) throw new Error('the look ran out of time');
+        if ((await timed(lenders(r), REPO_MS)).length) borrowers.push(r);
       } catch (e) {
         cut ??= `${r} could not be read (${code(e)})`;
       }
     }
-    this.d.log?.(`clean-up: looked for clones that borrow another's objects in ${((Date.now() - began) / 1000).toFixed(0)} s: ${dirs.length} repositories, ${borrowers.length} that borrow${cut ? `; not all could be looked at: ${cut}` : ''} (w11049)`);
-    return { dirs, borrowers, ...(cut ? { cut } : {}) };
+    this.d.log?.(`clean-up: looked for clones that borrow another's objects in ${((Date.now() - began) / 1000).toFixed(0)} s: ${dirs.length} repositories, ${borrowers.length} that borrow${cut ? `; not all could be looked at, so every folder with a repository stays until that is put right: ${cut}` : ''} (w11049)`);
+    return { roots, dirs, borrowers, ...(cut ? { cut } : {}) };
   }
 
-  /** Why the folder `p` must stay: a clone outside it needs commits in it, or it cannot be told whether one does. */
-  async of(p: string): Promise<Borrowed | undefined> {
+  /** The worktrees elsewhere of the repositories at `dirs`: each names its own, so one outside the install folder counts too. */
+  private async worktrees(dirs: string[], inP: (x: string) => boolean): Promise<string[]> {
+    const out: string[] = [];
+    for (const d of dirs)
+      for (const admin of [path.join(d, '.git', 'worktrees'), path.join(d, 'worktrees')]) {
+        const names = await fs.promises.readdir(admin).catch((e) => {
+          if (absent(e)) return [];
+          throw e;
+        });
+        for (const n of names) {
+          const dot = (await read(path.join(admin, n, 'gitdir'))).trim();
+          if (!dot) continue;
+          const file = path.resolve(admin, n, dot);
+          const back = /^gitdir:\s*(.+?)\s*$/m.exec(await read(file))?.[1];
+          // Its record outlives a worktree that went, and its folder may hold something else by now.
+          if (!back || inP(file) || needsNothing(file)) continue;
+          const r = await real(path.resolve(path.dirname(file), back));
+          if (r !== undefined && key(r) === key((await real(path.join(admin, n))) ?? '')) out.push(path.dirname(file));
+        }
+      }
+    return out;
+  }
+
+  /** Why the folder `p` must stay: a clone outside it needs commits in it, or it cannot be told whether one does. `was`: where it lay before it moved here. */
+  async of(p: string, was?: string): Promise<Borrowed | undefined> {
     try {
       const st = await fs.promises.lstat(p).catch((e) => {
         if (absent(e)) return undefined;
@@ -223,23 +307,25 @@ export class Borrowers {
       // Most of what goes (build output, caches) holds no repository, so nothing can borrow from it.
       const inGit = p.split(/[\\/]/).some((n) => n === '.git' || n === 'objects');
       const own = inGit ? undefined : await gitWalk([p]);
-      if (own && !own.dirs.length && !own.cut) return undefined;
-      const { borrowers, cut } = await this.found();
+      if (own && !own.dirs.length && !own.store && !own.cut) return undefined;
+      const { roots, dirs, borrowers, cut } = await this.found();
       const at = [p, (await real(p)) ?? p];
-      const inP = (x: string) => at.some((d) => within(x, d));
-      const by: string[] = [];
-      for (const b of borrowers) {
-        if (inP(b) || goingAway(b) || EDIT_DIFF.test(b)) continue;
+      const inP = (x: string) => at.some((d) => inside(x, d));
+      const by = await this.worktrees(own?.dirs ?? [], inP);
+      const known = new Set(dirs.map(key));
+      const fresh = await gitWalk(roots, { depth: FRESH_DEPTH });
+      for (const b of [...borrowers, ...fresh.dirs.filter((d) => !known.has(key(d)))]) {
+        if (inP(b) || needsNothing(b) || by.some((x) => key(x) === key(b))) continue;
         // Read again: it may be gone, or repacked, since the look.
-        for (const l of await lenders(b)) {
+        for (const l of await timed(lenders(b), REPO_MS)) {
           const r = await real(l);
-          if (r === undefined || !(inP(l) || inP(r))) continue;
+          if (was && inside(l, was) ? r !== undefined : r === undefined || !(inP(l) || inP(r))) continue;
           by.push(b);
           break;
         }
       }
       if (by.length) return { by, why: `another clone borrows its git objects and would lose its commits (${by[0]}${by.length > 1 ? `, ${by.length - 1} more` : ''})` };
-      if (cut) return { by, why: `it cannot be told whether another clone borrows its git objects: ${cut}` };
+      if (cut ?? fresh.cut) return { by, why: `it cannot be told whether another clone borrows its git objects: ${cut ?? fresh.cut}` };
       return undefined;
     } catch (e) {
       return { by: [], why: `it cannot be told whether another clone borrows its git objects (${code(e)})` };
@@ -264,7 +350,7 @@ export async function borrowersFirst<T extends { path: string }>(items: readonly
       await each(it, async () => {
         const b = await borrowers?.of(it.path);
         const pending = [...left.slice(i + 1), ...later];
-        if (stuck || !b?.by.length || !b.by.every((c) => pending.some((x) => within(c, x.path)))) return b?.why;
+        if (stuck || !b?.by.length || !b.by.every((c) => pending.some((x) => inside(c, x.path)))) return b?.why;
         later.push(it);
         return AFTER_BORROWERS;
       });

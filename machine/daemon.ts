@@ -3627,7 +3627,7 @@ export class Daemon {
     if (process.platform !== 'win32' || !this.welcomed || !this.owners) return;
     const stray = gitBashStrayRoot(agentTempRoot(this.cfg.tempDir));
     if (!stray || !fs.existsSync(stray)) return;
-    const r = await sweepGitBashStray(stray, gitBashStrayTop(stray), (id) => this.sessionClosed(id), dryRun).catch((e) => {
+    const r = await sweepGitBashStray(stray, gitBashStrayTop(stray), (id) => this.sessionClosed(id), dryRun, this.borrowers).catch((e) => {
       log(`clean-up: the stray temp folder ${stray} could not be read: ${(e as Error).message}`);
       return undefined;
     });
@@ -5575,7 +5575,7 @@ export class Daemon {
     if (!root || this.droppingRetired) return;
     this.droppingRetired = true;
     try {
-      const { gone, failed } = await this.sharedWrite(() => dropRetiredSlots(root), ffuSlotOwnedPaths(root));
+      const { gone, failed } = await this.sharedWrite(() => dropRetiredSlots(root, undefined, this.borrowers), ffuSlotOwnedPaths(root));
       if (gone.length) log(`ffu slots: deleted the folders of retired ${gone.join(', ')} (w10899)`);
       const why = failed.join('; ');
       if (why && why !== this.lastDropFail) log(`ffu slots: a retired slot's folder could not be deleted yet: ${why} (w10899)`);
