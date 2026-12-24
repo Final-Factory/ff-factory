@@ -690,6 +690,17 @@ test('app config (w6993): lightSweepLeft is "off", "warn" or "on", owner-only, l
   assert.equal(cfg.lightSweepLeft, undefined);
 });
 
+test('app config (w10896): folderSaves is "off", "warn" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('folderSaves'));
+  assert.ok(OWNER_ONLY_KEYS.has('folderSaves'));
+  assert.throws(() => normalizeSetting('folderSaves', 'yes'), /"warn"/);
+  setAppConfig(file, cfg, 'folderSaves', 'off');
+  assert.equal(cfg.folderSaves, 'off');
+  setAppConfig(file, cfg, 'folderSaves', null);
+  assert.equal(cfg.folderSaves, undefined);
+});
+
 test('app config (w10750): ciQueueConflicts is "off", "early" or "on", owner-only, live; null puts back the default ("on")', (t) => {
   const { file, cfg } = setup(t);
   assert.ok(SETTABLE_KEYS.includes('ciQueueConflicts'));

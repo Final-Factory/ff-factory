@@ -493,6 +493,8 @@ export interface SessionInfo {
    * next message says so, then this goes.
    */
   savedWork?: { sha: string; files: number; pushed: boolean; branch: string; at: string; sideRef?: string };
+  /** w10896: the light folders `movedFrom` named before, the last ten: whose work may be in one. */
+  lightLeft?: { sandbox: string; path: string; at: string }[];
   /** Placed again in another sandbox than the one it stopped in (w640): its next message says where, then this goes. */
   /** `shared` (w1135): work that is not the game's, resumed on an agent seat beside another agent; its game tree is that agent's. */
   movedFrom?: { sandbox: string; path: string; at: string; why: string; branch: string; shared?: true; light?: true; /** w10659: its light folder was retired; the clones it held, "" when none or not known. */ retired?: string };
@@ -2869,7 +2871,7 @@ export interface WorkItem {
    * checked against again when its PRs change (w515; absent on DONEs recorded before). `leg`: a `LEG DONE: <id>` (w2972), one
    * leg of a fan-out finished: that worker is no longer on it, but nothing closes the request on it (requestDonesOf).
    */
-  done?: Record<string, { at: string; report: string; text?: string; told?: string; leg?: true }>;
+  done?: Record<string, { at: string; report: string; text?: string; /** w10896: the newest report alone, on a request a light folder's delete reads it from. */ last?: string; told?: string; leg?: true }>;
   /**
    * A hand-off request's last worker report in full (w3105): a timed leg, a pair run's leg, one another request is Blocked on
    * the report of, or one whose report has a `For wNNN:` line. A session's `lastResult` keeps only 1200 characters
@@ -3162,6 +3164,12 @@ export interface WorkItem {
    * constraints' words, "must run on X", pin it the same way without this field).
    */
   machinePin?: { ids: string[]; why: string };
+  /** w10896: FF Factory filed it to save or drop the unsaved work in this light folder, in this state (server/folderSaves.ts). */
+  folderSave?: FolderSaveRef;
+  /** w10896: light folders with unsaved work of this request, still open then, that its worker was told of. */
+  foldersTold?: FolderSaveRef[];
+  /** w10896: light folders ("<machine>/<folder>@<made>") a person was asked about, each once. */
+  foldersAsked?: string[];
   /**
    * w2544: its last move off a computer that was offline or paused past the grace (Agents.moveAwayWork): the line its log and
    * list_work's live state show ("moved from lothlaptop (offline 6 min) to lothdesktop/slot2").
@@ -3872,8 +3880,8 @@ export type ReportGame = 'ff' | 'ffu';
  * itself (nightly-run, w864; docs/intake.md, "The nightly run"), or a red master batch the game repo's CI found after
  * merges (master-batch, w1180; docs/intake.md, "Master batch reds").
  */
-export type WorkSourceKind = 'discord-bug' | 'discord-request' | 'ffbox-branch' | 'ffbox-diagnosis' | 'ffbox-report' | 'ffbox-request' | 'ffbox-dev' | 'release' | 'nightly' | 'nightly-run' | 'nightly-review' | 'master-batch' | 'harness-route';
-export const WORK_SOURCE_KINDS: readonly WorkSourceKind[] = ['discord-bug', 'discord-request', 'ffbox-branch', 'ffbox-diagnosis', 'ffbox-report', 'ffbox-request', 'ffbox-dev', 'release', 'nightly', 'nightly-run', 'nightly-review', 'master-batch', 'harness-route'];
+export type WorkSourceKind = 'discord-bug' | 'discord-request' | 'ffbox-branch' | 'ffbox-diagnosis' | 'ffbox-report' | 'ffbox-request' | 'ffbox-dev' | 'release' | 'nightly' | 'nightly-run' | 'nightly-review' | 'master-batch' | 'harness-route' | 'folder-save';
+export const WORK_SOURCE_KINDS: readonly WorkSourceKind[] = ['discord-bug', 'discord-request', 'ffbox-branch', 'ffbox-diagnosis', 'ffbox-report', 'ffbox-request', 'ffbox-dev', 'release', 'nightly', 'nightly-run', 'nightly-review', 'master-batch', 'harness-route', 'folder-save'];
 
 /** w5914: one worker whose shell approval card waits on a route request (WorkItem.route). */
 export interface RouteWaiter {
@@ -3895,6 +3903,15 @@ export interface WorkRoute {
   landed?: string;
   line?: string;
   told?: string[];
+}
+
+export interface FolderSaveRef {
+  machine: string;
+  folder: string;
+  /** The folder's exact state then (shared/folderState.ts). */
+  mark: string;
+  /** The worker whose work it is. */
+  session: string;
 }
 
 export interface WorkSource {

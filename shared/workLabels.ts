@@ -34,6 +34,8 @@ export function sourceLabel(s: WorkSource): string {
       return `${s.masterBatch?.branch ? `${s.masterBatch.branch} batch` : 'Master batch'} red${s.masterBatch?.pr ? ` (#${s.masterBatch.pr})` : ''}`;
     case 'harness-route':
       return 'Route for workers (w5914)';
+    case 'folder-save':
+      return 'Unsaved work in an agent folder (w10896)';
   }
 }
 
