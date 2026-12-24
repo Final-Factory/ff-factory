@@ -111,17 +111,22 @@ test('w10887: under the quiet rule the context grows by the whole threshold befo
 });
 
 test('w10887: a coordinator\'s summary is asked for new, to a size, without what is handled or in the ledger', () => {
+  // The next smaller sizes lost decisions in replays (docs/orchestrators.md, "What it keeps"): replay again before another cut.
+  assert.deepEqual(SUMMARY_MAX_CHARS, { personal: 18_000, dispatcher: 23_000 });
   for (const [f, chars] of [[PERSONAL_FOCUS, SUMMARY_MAX_CHARS.personal], [DISPATCHER_FOCUS, SUMMARY_MAX_CHARS.dispatcher]] as const) {
     assert.ok(f.includes(`at most ${chars.toLocaleString('en-US')} characters in all`), 'a size');
     assert.match(f, /An earlier summary here is raw material: drop what has closed since/);
     assert.match(f, /Under "All user messages" list only those not fully handled/);
     // What no ledger holds stays, in the person's own words.
-    assert.match(f, /decisions, approvals, holds and .* still in force, in the person's own words, with who and when/);
-    assert.match(f, /what you promised to/);
-    assert.match(f, /timers/);
+    assert.match(f, /decisions, approvals, holds and .* still in force, in the person's own words, with who and when, and what ends each/);
+    assert.match(f, /promise/);
+    assert.match(f, /working rules you learned that your brief and memory lack/);
+    assert.match(f, /timer/);
   }
   assert.match(PERSONAL_FOCUS, /every question you asked your person that they have not answered/);
   assert.match(DISPATCHER_FOCUS, /every hold or limit on a machine/);
+  assert.match(DISPATCHER_FOCUS, /questions to or from a person not answered yet/);
+  assert.match(DISPATCHER_FOCUS, /each check, timer or promise still to come, with its time/);
   assert.match(DISPATCHER_FOCUS, /a request not started, the brief you prepared/);
 });
 
