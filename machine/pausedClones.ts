@@ -121,12 +121,19 @@ async function filtersOf(dir: string, files: readonly string[]): Promise<Map<str
 
 /**
  * A filter of its own on any file, tracked or not: one that strips on commit (nbstripout) leaves git with less than the file holds,
- * and git status calls that unchanged. LFS keeps the whole file.
+ * and git status calls that unchanged. LFS keeps the whole file. Nor does git hold a binary file that its attributes call text (the
+ * game's `*.asset eol=lf` over a baked LightingData.asset): each CR LF in it went into git as LF.
  */
 export async function filterWhy(dir: string): Promise<string | undefined> {
   const files = (await git(dir, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], 5 * 60_000)).split('\0').filter(Boolean);
   const own = [...(await filtersOf(dir, files))].find(([, f]) => f !== 'lfs');
-  return own ? `a git filter (${own[1]}) stands between its files and git, which may not hold all that is in them (${own[0]})` : undefined;
+  if (own) return `a git filter (${own[1]}) stands between its files and git, which may not hold all that is in them (${own[0]})`;
+  for (const l of (await git(dir, ['ls-files', '-z', '--eol', '--cached', '--others', '--exclude-standard'], 5 * 60_000)).split('\0')) {
+    // "i/-text w/-text attr/text eol=lf<tab>path": binary on disk, and text for sure by its attributes (text=auto leaves binary alone).
+    const file = /^i\/\S* +w\/-text +attr\/text(?: [^\t]*)?\t([\s\S]+)$/.exec(l)?.[1];
+    if (file && (await fs.promises.readFile(path.join(dir, file))).includes('\r\n')) return `git turns line endings in a binary file, so it does not hold it as it is (${file})`;
+  }
+  return undefined;
 }
 
 /**

@@ -362,3 +362,19 @@ test('w10337: every lock a killed git left goes before the restore', async (t) =
   assert.equal(await restoreClones(w.session, async () => undefined, () => {}), 1);
   assert.ok(has(w.clone, 'a.txt') && !has(w.clone, CLONE_NOTE) && !has(w.clone, '.git', 'config.worktree.lock'));
 });
+
+test('w10337: a binary file whose line endings git turns keeps the clone; one without any does not', async (t) => {
+  const w = world(t);
+  put(path.join(w.clone, '.gitattributes'), '*.asset text eol=lf\n*.auto text=auto\n');
+  put(path.join(w.clone, 'plain.asset'), 'a\0b\n');
+  put(path.join(w.clone, 'kept.auto'), 'a\0b\r\n');
+  git(w.clone, 'add', '.');
+  git(w.clone, 'commit', '-qm', 'assets');
+  assert.equal(await filterWhy(w.clone), undefined);
+  put(path.join(w.clone, 'Lighting Data é.asset'), 'a\0b\r\nc');
+  assert.match((await filterWhy(w.clone))!, /binary file.*Lighting Data é\.asset/, 'not committed yet');
+  git(w.clone, 'add', '.');
+  git(w.clone, 'commit', '-qm', 'baked');
+  assert.equal(git(w.clone, 'status', '--porcelain'), '');
+  assert.match((await judgeClone(w.clone))!, /binary file/);
+});
