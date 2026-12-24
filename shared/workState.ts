@@ -128,6 +128,8 @@ export interface WorkLiveFacts {
   dispatcherLimited?: string;
   /** Every request (open ones are enough): which request a worker linked to several serves is decided across them. */
   items: readonly WorkItem[];
+  /** w11141: `items` looked up by worker and by id (workLiveAll makes it): the same answers without a scan per request. */
+  ledger?: LedgerLookup;
   /**
    * The server's send queue (w384): why a message to this worker waits, if one does, and on what (w643). Default: the
    * session's own copy (SessionInfo.queuedSend, queuedOn), which the page has too.
@@ -1273,7 +1275,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // w1841: another worker of the request reported after a time and this one did not: what came then went to that one.
   const waiting = (s: SessionInfo): WaitingWorker => ({ id: s.id, elsewhere: (t) => reportAt(s) <= t && workers.some((o) => o.id !== s.id && reportAt(o) > t) });
   const team = [...new Set([w.requestedBy, ...w.requesters].map((r) => r.displayName))];
-  const heldWith = (s: SessionInfo) => f.items.filter((x) => x.id !== w.id && live(x) && onRequest(x, s.id) && !x.done?.[s.id]);
+  const heldWith = (s: SessionInfo) => (f.ledger?.near([s.id]) ?? f.items).filter((x) => x.id !== w.id && live(x) && onRequest(x, s.id) && !x.done?.[s.id]);
 
   // Waiting on a person, declared (w691): the worker says only a person can move it on, and who. A check-in it set as
   // well does not make it Working: no wake-up moves a person.
@@ -1458,12 +1460,12 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
 
   // w10691: its worker waits on the CI of a pull request it shares with another request, and recorded the wait only there
   // (w10385 beside w10547 on ffu#3196 on 2026-12-23): the wait's end wakes the worker for both, so both are Blocked on it.
-  const shared = sharedCiGates(w, workers, f.items);
+  const shared = sharedCiGates(w, workers, f.ledger?.near(workers.map((s) => s.id)) ?? f.items);
   if (shared) return blockedLive(shared.gates, f.now, ` (recorded on ${shared.id}, the same worker's and pull request's)`);
 
   // The cleanup stalled it: its own reason, which says more than anything derived here (w418: kept as it is).
   // w10691: not while its worker's wait on another of its requests is open (used below, after a wait on a person).
-  const elsewhere = waitElsewhere(w, f.items, (id) => !!f.session(id));
+  const elsewhere = waitElsewhere(w, f.ledger?.near(w.sessionIds) ?? f.items, (id) => !!f.session(id), f.ledger?.get);
   if (w.stalled && !elsewhere) return { state: 'stalled', why: `${w.stalled.kind}: ${w.stalled.reason}` };
 
   // w1841: what each of its workers last said about it, also one that went on to other work since (its last report on it in
@@ -1489,7 +1491,8 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   }
   for (const x of lines) {
     const id = requestWaitOf(x.l.line, w.id);
-    const other = id ? f.items.find((o) => o.id.toLowerCase() === id && live(o)) : undefined;
+    const named = id ? (f.ledger ? f.ledger.get(id) : f.items.find((o) => o.id.toLowerCase() === id && live(o))) : undefined;
+    const other = named && live(named) ? named : undefined;
     if (other && stands(atOf(x), [], x.l.line)) {
       return { state: 'blocked', why: `${x.s.id} waits on ${other.id}: "${x.l.line.slice(0, 160)}" (blocked_on with requests or reports resumes it by itself)`, waitsOn: [other.id] };
     }
@@ -1556,6 +1559,32 @@ export function holdsIndex(items: readonly WorkItem[]): { of: Map<string, WorkIt
   return { of, byId };
 }
 
+/** w11141: a ledger's requests by worker and by id, from its holdsIndex. */
+export interface LedgerLookup {
+  /** The requests that list one of these workers, each once, in ledger order. */
+  near: (sessionIds: readonly string[]) => readonly WorkItem[];
+  /** The request of this id, in any case. */
+  get: (id: string) => WorkItem | undefined;
+}
+
+/**
+ * w11141: each open request's live state looked for its workers' other requests in the whole ledger, up to four times, so the
+ * waiting counts held the portal for 1 to 2 s (2026-12-24). A request that is no worker's of these can be none of the answers.
+ */
+export function ledgerLookup(items: readonly WorkItem[], of: ReadonlyMap<string, readonly WorkItem[]>): LedgerLookup {
+  let at: Map<WorkItem, number> | undefined;
+  let byId: Map<string, WorkItem> | undefined;
+  return {
+    near: (sessionIds) => {
+      const lists = [...new Set(sessionIds)].flatMap((id) => { const l = of.get(id); return l ? [l] : []; });
+      if (lists.length < 2) return lists[0] ?? [];
+      const order = (at ??= new Map(items.map((w, i) => [w, i])));
+      return [...new Set(lists.flat())].sort((a, b) => order.get(a)! - order.get(b)!);
+    },
+    get: (id) => (byId ??= new Map(items.map((w) => [w.id.toLowerCase(), w]))).get(id.toLowerCase()),
+  };
+}
+
 /** Every open (or stalled) request's live state, by id; or only those of `of` (w10866), each as in the whole answer. */
 export function workLiveAll(items: readonly WorkItem[], f: Omit<WorkLiveFacts, 'items'>, of: readonly WorkItem[] = items): Map<string, WorkLive> {
   const facts: WorkLiveFacts = { ...f, items };
@@ -1563,6 +1592,7 @@ export function workLiveAll(items: readonly WorkItem[], f: Omit<WorkLiveFacts, '
   const cache = new Map<string, Holds>();
   // w3843: each worker's requests read once, not every request for every worker (1-5 s portal blocks under workLive, 2026-11-09).
   const index = holdsIndex(items);
+  facts.ledger = ledgerLookup(items, index.of);
   const holds = (sid: string) => {
     let h = cache.get(sid);
     if (!h) cache.set(sid, (h = holdsOf(sid, index.of.get(sid) ?? [], index.byId)));
