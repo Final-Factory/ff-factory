@@ -59,10 +59,10 @@ test('w5972: the portal warns of a lasting count mismatch by session id, once, a
   assert.equal(w.note('beast', beast, portal, seen, t0 + 15_000), undefined, 'inside the grace');
   const line = w.note('beast', beast, portal, seen, t0 + CENSUS_GRACE_MS)!;
   assert.ok(line, 'warned after the grace and two reports');
-  assert.match(line, /^agent count: beast's daemon counts 6 agent\(s\) mid-turn \(.*\), the portal 3 \(2 reported mid-turn, which placement counts, and 1 sent, not yet reported\)/);
+  assert.match(line, /^agent count: beast's daemon counts 6 agent\(s\) mid-turn \(.*\), the portal 3 \(2 reported mid-turn, and 1 sent, not yet reported\)/);
   assert.match(line, /counted by its daemon only: 716b6111 \(slot2, running\) \[on biscuit for the portal\]; 847ebd50 \(slot4, running\) \[portal: stopped, no process\]; 9a8691c5 \(slot6, running\) \[portal: idle\]; d732483b \(slot3, running, no process\) \[portal: stopped, no process\]/);
   assert.match(line, /counted by the portal only: c1e9dd0c \(slot4, idle, no process\) \[sent, not yet reported\]/);
-  assert.match(line, /warn only/);
+  assert.match(line, /placement and the send check count both \(w11131\); nothing is stopped by it/);
   assert.equal(w.note('beast', beast, portal, seen, t0 + CENSUS_GRACE_MS + 15_000), undefined, 'the same mismatch is not warned again at once');
   assert.ok(w.note('beast', beast, portal, seen, t0 + CENSUS_GRACE_MS + CENSUS_REMIND_MS), 'reminded while it lasts');
   assert.equal(w.lastOf('beast')?.census, beast, 'the last census is kept for the enforce stage');

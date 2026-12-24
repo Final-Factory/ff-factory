@@ -25,7 +25,7 @@ import { DEFAULT_USAGE_POLL_MINUTES, ROOT, type Config } from './config.ts';
 import { emit, type Store } from './store.ts';
 import { COMPACTING, isMidTurn, type AutoCompaction, type SessionHandle, type SessionManager } from './sessions.ts';
 import { Occupancy } from './machineCensus.ts';
-import { CensusWatch, censusOf, placementCountMode, placementCountOf, type PlacementCount, type PortalCounted, type PortalSeen } from './agentCensus.ts';
+import { CENSUS_FRESH_MS, CensusWatch, censusOf, type PortalCounted, type PortalSeen } from './agentCensus.ts';
 import type { CatalogTool, LaunchSpec, ToolHandler } from './launch.ts';
 import type { RemoteVoiceStatus } from '../shared/voice.ts';
 import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
@@ -220,8 +220,12 @@ export const PASSING_REFUSAL = /is still being stopped; (?:send again|the sandbo
 /** What the send queue takes of a kept message. */
 const messageOf = (m: Pick<UnreportedSend, 'uuid' | 'text' | 'from' | 'images' | 'requestedBy' | 'attachments'>) => ({ uuid: m.uuid, text: m.text, from: m.from, images: m.images, requestedBy: m.requestedBy, attachments: m.attachments });
 
-/** How long a turn the portal sent counts as mid-turn before its daemon reports it (w3597, MachineManager.starting). */
-const START_COUNT_MS = 2 * 60_000;
+/**
+ * How long a turn the portal sent counts as mid-turn before its daemon reports it (w3597, MachineManager.starting). A refused
+ * or ended one stops counting at once; this is for one never heard of again. w11131: it was 2 minutes, and on 2026-12-24 busy
+ * biscuit began cb92520d's process 122 s after it was sent: its seat read free, and six messages went there to be refused.
+ */
+const START_COUNT_MS = 5 * 60_000;
 export { MAIN_CLONE_NO_AGENTS };
 
 /** What a daemon was told of its resumable sessions and their check-ins, so a change is sent once (w1097, w1196). */
@@ -681,7 +685,7 @@ export class MachineManager {
     this.sessions = sessions;
     // w8509: the work settings read each machine's own entries (machine_settings) over the defaults
     setWorkSettingsSource((id) => this.store.machines.get(id)?.workSettings);
-    sessions.placeFull = (s) => this.placeFull(s);
+    sessions.placeFull = (s, queued) => this.placeFull(s, queued);
     this.tokensFile = machineTokensFile(cfg.dataDir);
     this.joins = new JoinCodes(machineJoinsFile(cfg.dataDir));
     this.bundles = new UpdateBundles({ dataDir: cfg.dataDir, root: ROOT });
@@ -2470,8 +2474,7 @@ export class MachineManager {
    */
   runningIn(id: string, sandbox: string | undefined | '*') {
     const c = this.liveCountsOf(id);
-    if (c) return sandbox === '*' ? c.inSandboxes : (c.bySandbox.get(sandbox) ?? 0);
-    return [...this.sessions.sessions.values()].filter((s) => s.info.machineId === id && (sandbox === '*' ? !!s.info.machineSandbox : s.info.machineSandbox === sandbox) && (isMidTurn(s.info) || this.isStarting(s))).length;
+    return sandbox === '*' ? c.inSandboxes : (c.bySandbox.get(sandbox) ?? 0);
   }
 
   /**
@@ -2497,7 +2500,16 @@ export class MachineManager {
    * seven FFU workers went to biscuit's 3 build slots, each start reading the ones seconds before it as not there.
    */
   turnComing(s: SessionHandle): boolean {
-    return isMidTurn(s.info) || this.isStarting(s) || (!s.info.turns && this.sessions.hasQueued(s.info.id));
+    return isMidTurn(s.info) || this.isStarting(s) || this.heldStart(s);
+  }
+
+  /**
+   * w11131: whether `s` is a new worker whose first message waits in the send queue: it was started on its computer, so it has
+   * a seat there. The seat goes with the message (sent, dropped, or parked on a Claude pool) or with the worker (stopped on
+   * purpose, its sandbox released or due to be, moved to another computer).
+   */
+  private heldStart(s: SessionHandle): boolean {
+    return s.info.kind === 'worker' && !s.info.turns && !s.info.releaseDue && !s.info.placeReleased && !isMidTurn(s.info) && this.sessions.hasQueued(s.info.id);
   }
 
   /**
@@ -2519,8 +2531,11 @@ export class MachineManager {
    */
   placeAgain?: (info: SessionInfo) => string | undefined;
 
-  /** Why a message to this machine session must wait for a free running slot, or undefined (SessionManager.placeFull). */
-  placeFull(s: SessionHandle): string | undefined {
+  /**
+   * Why a message to this machine session must wait for a free running slot, or undefined (SessionManager.placeFull).
+   * `queued`: a drain asks for a message already in the send queue (capFull).
+   */
+  placeFull(s: SessionHandle, queued = false): string | undefined {
     const m = this.store.machines.get(s.info.machineId ?? '');
     if (!m) return undefined;
     // w5924: a stopped agent-only worker in a game sandbox is asked too: it moves to a light agent folder before it resumes.
@@ -2535,8 +2550,14 @@ export class MachineManager {
       const here = this.runningIn(m.id, sbId);
       if (here >= max) return `${here} agents mid-turn in sandbox ${m.id}/${sbId} (max_agents_per_sandbox ${max})`;
     } else if (this.mainCloneRefusal(m, s.info.kind)) return undefined; // refused outright by dispatchSend: no queue for it
-    return this.capFull(m);
+    return this.capFull(m, queued);
   }
+
+  /**
+   * w11131: per machine, the agents its daemon's last census counts mid-turn and the portal has no such report of (noteCensus),
+   * with their sandbox: those it knows nothing of, and those whose sent turn is not reported yet (countLive counts each once).
+   */
+  private readonly daemonOnly = new Map<string, { at: number; agents: Map<string, string | undefined> }>();
 
   /** w5972: each machine's daemon's census against the portal's own count, warn only. */
   private readonly census = new CensusWatch();
@@ -2544,7 +2565,8 @@ export class MachineManager {
   /**
    * w5972: compare what `id`'s daemon counts against its agent limits (its stats' census) with what this portal counts there
    * (runningIn: reported mid-turn, or a turn sent and not yet reported), and log a lasting difference by session id. Warn
-   * only (lothsahn's lockout rule): nothing is stopped, dropped or placed by it. A daemon before w5972 sends none.
+   * only (lothsahn's lockout rule): nothing is stopped or dropped by it. What only the daemon counts takes a seat in the one
+   * count (countLive, w11131), so nothing is sent there past what it accepts. A daemon before w5972 sends none.
    */
   private noteCensus(id: string, raw: unknown) {
     const census = censusOf(raw);
@@ -2556,41 +2578,29 @@ export class MachineManager {
       const h = this.sessions.sessions.get(sid);
       return h ? { ...(h.info.machineId ? { machine: h.info.machineId } : {}), status: h.info.status, live: h.live } : undefined;
     };
-    const line = this.census.note(id, census, portal, seen, Date.now(), { placement: placementCountMode(this.cfg.placementAgentCount), movedAway: movedAwayMode(this.cfg.movedAwayWorkers) });
+    const line = this.census.note(id, census, portal, seen, Date.now(), { movedAway: movedAwayMode(this.cfg.movedAwayWorkers) });
+    // w11131: the ones only the daemon counts take a seat here too (countLive), until its next census or their turn's end. One
+    // sent and not reported is kept with them: its mark may run out before the next census.
+    const mine = new Set(portal.filter((p) => !p.starting).map((p) => p.id));
+    this.daemonOnly.set(id, { at: Date.now(), agents: new Map(census.midTurn.filter((a) => !mine.has(a.id)).map((a) => [a.id, a.sandbox])) });
+    this.liveCountsChanged();
     if (line) console.warn(`machine ${id}: ${line}`);
-  }
-
-  /** The census `id`'s daemon sent last, and when (w5972; placement reads it with placementAgentCount "on", w5985). */
-  daemonCensus(id: string) {
-    return this.census.lastOf(id);
-  }
-
-  /**
-   * w5985: what placement counts on `id` with config placementAgentCount "on" (server/agentCensus.ts): capFull's count
-   * (midTurnTotal, turns sent and not yet reported included) and runningIn per sandbox of `sandboxes`, each the larger of
-   * that and its daemon's census while it is fresh. Undefined with "off" (the default): placement counts as before.
-   */
-  placementCount(id: string, sandboxes: readonly string[], now = Date.now()): (PlacementCount & { daemon?: number }) | undefined {
-    if (placementCountMode(this.cfg.placementAgentCount) !== 'on') return undefined;
-    // w6381: one pass over the sessions for every sandbox, not one per sandbox (the same counts as runningIn).
-    const inSandbox = new Map(sandboxes.map((sb) => [sb, 0]));
-    for (const s of this.sessions.sessions.values()) {
-      const sb = s.info.machineSandbox;
-      if (s.info.machineId !== id || sb === undefined || !inSandbox.has(sb) || !(isMidTurn(s.info) || this.isStarting(s))) continue;
-      inSandbox.set(sb, inSandbox.get(sb)! + 1);
-    }
-    const portal: PlacementCount = { midTurn: this.midTurnTotal(id), inSandbox };
-    return placementCountOf(portal, this.census.lastOf(id), now);
   }
 
   /** Agents mid-turn on a machine, in its sandboxes and standing agents together: what its agent cap counts (w536). */
   midTurnTotal(id: string) {
+    return this.liveCountsOf(id).total;
+  }
+
+  /**
+   * w11131: the seats taken on `id`, for placement and start_agent: runningOn and the new workers whose first message is
+   * held; and per sandbox. The send check compares the same count (capFull).
+   */
+  seatsOn(id: string): { total: number; held: number; inSandbox: ReadonlyMap<string | undefined, number> } {
     const c = this.liveCountsOf(id);
-    if (c) return c.total;
-    // w6381: its sandboxes ('*') and its standing agents (no sandbox) are every agent mid-turn there: one pass, not two.
-    let n = 0;
-    for (const s of this.sessions.sessions.values()) if (s.info.machineId === id && s.info.machineSandbox !== '' && (isMidTurn(s.info) || this.isStarting(s))) n++;
-    return n;
+    const inSandbox = new Map(c.bySandbox);
+    for (const [sb, n] of c.heldBySandbox) inSandbox.set(sb, (inSandbox.get(sb) ?? 0) + n);
+    return { total: c.total + c.held + this.othersCounted(id), held: c.held, inSandbox };
   }
 
   /**
@@ -2629,23 +2639,54 @@ export class MachineManager {
     }
   }
 
-  private liveCountsOf(id: string): LiveCounts | undefined {
+  private liveCountsOf(id: string): LiveCounts {
     const pass = this.liveCounts;
-    if (!pass) return undefined;
-    if (!pass.of) {
-      pass.of = new Map();
-      for (const s of this.sessions.sessions.values()) {
-        const mid = s.info.machineId;
-        if (!mid || !(isMidTurn(s.info) || this.isStarting(s))) continue;
-        let c = pass.of.get(mid);
-        if (!c) pass.of.set(mid, (c = { total: 0, inSandboxes: 0, bySandbox: new Map() }));
-        const sb = s.info.machineSandbox;
-        c.bySandbox.set(sb, (c.bySandbox.get(sb) ?? 0) + 1);
-        if (sb) c.inSandboxes++;
-        if (sb !== '') c.total++;
+    return (pass ? (pass.of ??= this.countLive()) : this.countLive(id)).get(id) ?? NO_LIVE;
+  }
+
+  /**
+   * w11131: the one count of agents per machine (`only`: that one alone), in one walk of the sessions. Running: reported
+   * mid-turn, or a turn sent and not yet reported, sandboxes and standing agents together, and the agents only its daemon
+   * counts, while its census is fresh (it refuses a start past its own count). Held apart: new workers whose first message
+   * waits in the send queue (heldStart).
+   */
+  private countLive(only?: string): Map<string, LiveCounts> {
+    const of = new Map<string, LiveCounts>();
+    const row = (mid: string) => {
+      let c = of.get(mid);
+      if (!c) of.set(mid, (c = { total: 0, inSandboxes: 0, bySandbox: new Map(), held: 0, heldBySandbox: new Map() }));
+      return c;
+    };
+    const run = (c: LiveCounts, sb: string | undefined) => {
+      c.bySandbox.set(sb, (c.bySandbox.get(sb) ?? 0) + 1);
+      if (sb) c.inSandboxes++;
+      if (sb !== '') c.total++;
+    };
+    const runs = (s: SessionHandle) => isMidTurn(s.info) || this.isStarting(s);
+    const now = Date.now();
+    const daemonHas = (mid: string, sid: string) => {
+      const d = this.daemonOnly.get(mid);
+      return !!d && now - d.at < CENSUS_FRESH_MS && d.agents.has(sid);
+    };
+    for (const s of this.sessions.sessions.values()) {
+      const mid = s.info.machineId;
+      if (!mid || (only !== undefined && mid !== only)) continue;
+      const sb = s.info.machineSandbox;
+      if (runs(s)) run(row(mid), sb);
+      else if (sb !== '' && this.heldStart(s) && !daemonHas(mid, s.info.id)) {
+        const c = row(mid);
+        c.held++;
+        c.heldBySandbox.set(sb, (c.heldBySandbox.get(sb) ?? 0) + 1);
       }
     }
-    return pass.of.get(id) ?? NO_LIVE;
+    for (const [mid, d] of this.daemonOnly) {
+      if ((only !== undefined && mid !== only) || now - d.at >= CENSUS_FRESH_MS) continue;
+      for (const [sid, sb] of d.agents) {
+        const s = this.sessions.sessions.get(sid);
+        if (!s || s.info.machineId !== mid || !runs(s)) run(row(mid), sb);
+      }
+    }
+    return of;
   }
 
   /** The agents that count against `m`'s agent limit now, other projects' included: what capFull compares (w10894). */
@@ -2653,12 +2694,20 @@ export class MachineManager {
     return this.midTurnTotal(id) + this.othersCounted(id);
   }
 
-  /** Why `m` is at its agent limit (agentCap), or undefined. A new start and a resume both ask it, whatever folder it runs in. `coming` more are about to start (w10897). */
-  capFull(m: Machine, coming = 0): string | undefined {
+  /**
+   * Why `m` is at its agent limit (agentCap), or undefined. A new start and a resume both ask it, whatever folder it runs in.
+   * w11131: a message sent now waits behind the new workers whose first message is held (seatsOn, placement's count). For a
+   * message already in the send queue (`queued`) they do not count: the queue goes in order and each takes its seat as it is
+   * sent, so a held worker never waits for its own seat, nor anyone for one that cannot go. `coming`: more whose light folder is
+   * being made for a message (w10897).
+   */
+  capFull(m: Machine, queued = false, coming = 0): string | undefined {
     const others = this.othersCounted(m.id);
-    const all = this.runningOn(m.id);
+    const held = queued ? 0 : this.seatsOn(m.id).held;
+    const all = this.runningOn(m.id) + held + coming;
     const cap = agentCap(m);
-    return all + coming >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${coming ? `, and ${coming} about to start` : ''}${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${cap})` : undefined;
+    const notes = [others ? `${others} of them other projects', w8913` : '', held ? `${held} of them new, waiting to start, w11131` : '', coming ? `${coming} of them about to start in a new folder, w10897` : ''].filter(Boolean).join('; ');
+    return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${notes ? ` (${notes})` : ''} (its agent cap ${cap})` : undefined;
   }
 
   /** w8913 S4: the other projects' agents mid-turn on `id` that placement here counts against its cap (none in a cell). */
@@ -3792,6 +3841,8 @@ export class MachineManager {
     clearTimeout(this.mcRetry.get(id));
     this.mcRetry.delete(id);
     this.census.forget(id);
+    this.daemonOnly.delete(id);
+    this.liveCountsChanged();
     this.hellos.delete(id);
     this.voices.delete(id);
     this.voiceDown.delete(id);
@@ -4086,7 +4137,10 @@ export class MachineManager {
           this.signalPos.set(s.info.id, msg.pos);
         }
         // meta (w1469): a compaction's turn end says so, as an AgentSession's here does; an older daemon sends none.
-        if (s && s.info.machineId === id && (msg.name === 'turnEnd' || msg.name === 'ended')) this.starting.delete(s.info.id);
+        if (s && s.info.machineId === id && (msg.name === 'turnEnd' || msg.name === 'ended')) {
+          this.starting.delete(s.info.id);
+          this.daemonOnly.get(id)?.agents.delete(s.info.id);
+        }
         // A turn ran for what it was handed, whether or not its engine names the message in its transcript (w10691).
         if (s && s.info.machineId === id && msg.name === 'turnEnd') this.unreported.dropAll(s.info.id);
         if (s && s.info.machineId === id) this.sessions.events.emit(msg.name, s, msg.arg, ...(msg.meta ? [msg.meta] : []));
@@ -5630,5 +5684,8 @@ interface LiveCounts {
   total: number;
   inSandboxes: number;
   bySandbox: Map<string | undefined, number>;
+  /** w11131: new workers whose first message is held in the send queue, not in the counts above. */
+  held: number;
+  heldBySandbox: Map<string | undefined, number>;
 }
-const NO_LIVE: LiveCounts = { total: 0, inSandboxes: 0, bySandbox: new Map() };
+const NO_LIVE: LiveCounts = { total: 0, inSandboxes: 0, bySandbox: new Map(), held: 0, heldBySandbox: new Map() };

@@ -32,7 +32,11 @@ export interface Computer {
   agentIntegrityWhy?: string;
   /** Agent processes up in its sandboxes; an idle one holds its memory too. */
   live: number;
-  /** Of those, mid-turn (what its agent limit counts, w384), those waiting in a local queue included (w10894). */
+  /**
+   * Its seats taken, as its agent limit counts them for placement and the send check alike (MachineManager.seatsOn, w11131):
+   * agents mid-turn (those waiting in a local queue too, w10894), turns sent and not yet reported, standing agents, other
+   * projects' agents, and new workers whose first message is held.
+   */
   midTurn: number;
   /** The agents that count against its agent limit as its starts are held to it (Machines.runningOn, w10894): shown, not placed by. */
   running?: number;

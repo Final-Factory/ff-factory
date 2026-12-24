@@ -684,7 +684,7 @@ test('w10896: with real git: a file beside tracked ones in node_modules counts, 
   c.write('r/sub/node_modules/x/y.js');
   c.write('r/node_modules/own/new.js', 'mine');
   const items = (await c.refused()).state!.items.join('\n');
-  assert.match(items, /own\/new\.js/);
+  assert.match(items, /own[\\/]new\.js/);
   assert.doesNotMatch(items, /y\.js/);
   fs.rmSync(path.join(c.repo, 'node_modules/own/new.js'));
   c.sh(c.repo, 'config', 'merge.ours.driver', 'true');
