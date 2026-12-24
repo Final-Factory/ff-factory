@@ -51,7 +51,6 @@ const SAMPLES: Record<SettableKey, unknown> = {
   moveRescue: { default: 'warn' },
   checkoutPin: { machines: { lothdesktop: 'warn' } },
   portalSsh: { machines: { lothdesktop: 'enforce' } },
-  placementAgentCount: 'on',
   tmpWriteFence: 'warn',
   ffuSlotFence: 'warn',
   junctionRmFence: 'warn',

@@ -477,7 +477,7 @@ daemon.json `"env"`.
     a computer ran more than its limit once the wait ended (lothlaptop, 3 agents of 2, 2026-12-24 10:08Z).
   - A resume waits for a slot as a new start does, one of a worker holding a bench ticket too; that one is first in line.
   - `loadOf` (w2054) divides active `midTurn` by the agent limit.
-- **Count census** (w5972, warn only). The two counts can disagree. On 2026-11-26 placement counted beast at "2 of 6"
+- **Count census** (w5972). The two counts can disagree. On 2026-11-26 placement counted beast at "2 of 6"
   while its daemon counted six agent hosts it had adopted at start, some of them stale copies of moved requests. The
   daemon's agent-cap refusals now name the agents they counted (`; counted: 11a84ee9 (slot1, running), d732483b (slot3,
   running, no process)`, `describeCounted` in `server/agentCensus.ts`). Its `stats` (every 15 s) carry `agents`, the list
@@ -485,20 +485,21 @@ daemon.json `"env"`.
   plus turns sent but not yet reported) by session id (`CensusWatch`, `noteCensus` in `server/machines.ts`). A
   difference that outlasts 60 s and two reports is logged as one `agent count:` warning naming each id counted on only
   one side and what the portal holds of it. The warning repeats when the set changes and every 30 minutes, and one
-  line follows when the counts agree again. Nothing is stopped, dropped or placed by it.
-- **Placement on the daemon's count** (w5985, off by default). The owner's setting `placementAgentCount` "on" (set_app_config,
-  read live) makes placement (`Agents.placesNow`, through `MachineManager.placementCount` and `placementCountOf` in
-  `server/agentCensus.ts`) count a machine as its agent limit does (`midTurnTotal`: reported mid-turn, turns sent and not
-  yet reported, standing agents too; `runningIn` per sandbox for its seats), and take the larger of that and its daemon's
-  last census while that is under 45 s old (`CENSUS_FRESH_MS`). Replayed on beast's 2026-11-26 case
-  (`server/w5985PlacementCount.test.ts`): "2 of 6" becomes 6 of 6, so placement sends nothing its daemon would refuse. It
-  only keeps work off a machine: it never stops or ends an agent (lothsahn's lockout rule). An agent only the daemon
-  counts that the portal holds on another computer (a moved request's stale copy, as 716b6111 was) stays counted until it
-  ends; stopping it is w5950's `movedAwayWorkers` "on" at its daemon's next hello, and the `agent count:` warning names
-  that setting's mode beside it. Recovery needs nobody at the machine: `placementAgentCount` "off" (or `null`) puts back
-  the old count at once, and a census gone stale (a daemon that stopped reporting) or never sent (a daemon before w5972)
-  is ignored by itself. The journal of 2026-11-26 13:24 to 2026-11-27 05:00 (local) held only lothdesktop mismatches, all
-  the portal counting more (turns sent, not yet reported) for about a minute; "on" counts those already, as capFull does.
+  line follows when the counts agree again. Nothing is stopped or dropped by it.
+- **One count for the agent limit** (w11131, `MachineManager.countLive`). Placement and the send check compare the same number
+  with the agent limit. An agent takes a seat when it is reported mid-turn, when a turn was sent to it and its daemon has not
+  reported it yet (up to 5 minutes), standing or in a folder; when only its daemon counts it, in a census under 45 s old
+  (`CENSUS_FRESH_MS`; it refuses a start past its own count); when another project runs it there; and when it is a new
+  worker whose first message is held in the send queue (`heldStart`).
+  - `start_agent` refuses the dispatcher's start on a computer whose seats are all taken, and the request stays Queued for any
+    computer. A clean-up of a low disk (`disk_cleanup`) still starts.
+  - A held worker never waits for its own seat: a message already in the send queue is checked against the running agents
+    only, and the queue goes in order. A message sent now goes behind the held new workers.
+  - The seat of a held worker goes with its message (sent, dropped, parked on a Claude pool) or with the worker (stopped, its
+    sandbox released, moved). A seat of a turn the daemon refused or ended goes at once.
+  - The count never stops an agent: a computer over its limit starts nothing until it is under it.
+  - It replaced the setting `placementAgentCount` (w5985), off by default, whose "off" was the smaller count of its own that
+    started seven workers on biscuit, limit 5, on 2026-12-24.
 - **Awake.** While any agent process is live the daemon holds `caffeinate -i`.
 - **Clean-up.** The daemon cleans its machine's disk by itself (the continuous clean-up,
   [self-recovery.md](self-recovery.md#5-continuous-clean-up)): a pass every hour, every 15 minutes while
