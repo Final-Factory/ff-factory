@@ -62,6 +62,7 @@ import type { StaleContext } from './staleOutput.ts';
 import { SEND_AGAIN_MAX, UNREPORTED_MS, UnreportedSends, type UnreportedSend } from './unreportedSends.ts';
 import { DRY_RUN_WHY, dryRun, refuseInDryRun } from './dryRun.ts';
 import { sshTargetProblem, writeKnownHosts, type MachineSsh } from './machineSsh.ts';
+import { decideSshRegistration, heldText, keyFingerprint, sshChangeId, sshDeviceOf, sshHolder, sshResolve, sshUnchanged, type SshDevice, type SshEvidence } from './machineSshOwn.ts';
 import { beatWasLate } from './loopWatch.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
@@ -740,17 +741,81 @@ export class MachineManager {
   /**
    * A worker installer's ssh registration (POST /machine/ssh, w568): the user and name the portal reaches the machine
    * by, and its sshd's host keys. Kept on the record, pinned in known_hosts2, and the record's ssh host becomes
-   * user@host; then a check that ssh gets in with the key the installer authorized there.
+   * user@host; then a check that ssh gets in with the key the installer authorized there. Only its own host, seen from the
+   * request's address `from`, and never a changed key without an owner (w10946, server/machineSshOwn.ts).
    */
-  async registerSsh(id: string, ssh: MachineSsh): Promise<{ host: string; reachable: boolean; detail: string }> {
+  async registerSsh(id: string, ssh: MachineSsh, from: string): Promise<{ host: string; reachable: boolean; detail: string } | { refused: string }> {
     refuseInDryRun(`registering ${id}'s ssh`);
+    // What the portal finds out by itself first; the decision and the write are then one step on the records as they are.
+    const evidence: SshEvidence = sshUnchanged(this.require(id), ssh)
+      ? { from, resolved: [] }
+      : await Promise.all([this.sshDeviceOf(from), this.sshResolve(ssh.host)]).then(([device, resolved]) => ({ from, device, resolved }));
     const m = this.require(id);
+    const decision = decideSshRegistration(this.list(), m, ssh, evidence);
+    if (decision.kind === 'refused') {
+      console.warn(`machine ${m.id}: ssh registration of ${ssh.host} from ${from} refused: ${decision.why}`);
+      return { refused: decision.why };
+    }
+    if (decision.kind === 'confirm') return { refused: this.holdSsh(m, ssh, from) };
+    // A scan of its sshd may miss a key type: what is pinned stays pinned. Its pinned key back also settles a waiting change.
+    const kept = m.ssh && ssh.hostKeys.every((k) => m.ssh!.hostKeys.includes(k)) ? { ...ssh, hostKeys: m.ssh.hostKeys } : ssh;
+    return await this.applySsh(m, kept);
+  }
+
+  private async applySsh(m: Machine, ssh: MachineSsh) {
     const host = `${ssh.user}@${ssh.host}`;
-    this.update(m.id, { ssh, host });
+    this.update(m.id, { ssh, host, sshPending: undefined });
     this.pinHostKeys();
     const r = await this.sshCheck(host);
     console.log(`machine ${m.id}: ssh registered as ${host} (${ssh.hostKeys.length} host key(s) pinned); ${r.reachable ? 'the portal gets in' : `the portal does not get in yet: ${r.detail}`}`);
     return { host, ...r };
+  }
+
+  /** w10946: how the portal learns whose address a registration came from, and where the name it gives leads (tests replace both). */
+  sshDeviceOf: (address: string) => Promise<SshDevice | undefined> = sshDeviceOf;
+  sshResolve: (host: string) => Promise<string[]> = sshResolve;
+  /** Tells the owners a changed ssh host key waits for them; at most once an hour per machine (its page always shows it). */
+  sshPendingAlert?: (machineId: string, title: string, text: string) => void;
+  private readonly sshPendingToldAt = new Map<string, number>();
+
+  /**
+   * A changed host key waits on the record for an owner (decideSsh). The old host and pins stay in force: updates go over the
+   * daemon's link as before, and the portal's ssh gets in only where the old key still answers.
+   */
+  private holdSsh(m: Machine, ssh: MachineSsh, from: string): string {
+    const change = sshChangeId(ssh);
+    const told = `${m.id}'s ssh host key is not the one FF Factory has pinned: an owner confirms it on ${m.id}'s page in FF Factory, then nothing more is needed here. The daemon and its updates work meanwhile`;
+    if (m.sshPending?.id === change) return told;
+    const fingerprints = ssh.hostKeys.map(keyFingerprint);
+    this.update(m.id, { sshPending: { ...ssh, id: change, from, fingerprints, pinned: (m.ssh?.hostKeys ?? []).map(keyFingerprint) } });
+    console.warn(`machine ${m.id}: a changed ssh host key from ${from} waits for an owner: ${fingerprints.join(', ')}`);
+    const now = Date.now();
+    if (now - (this.sshPendingToldAt.get(m.id) ?? -Infinity) >= 60 * 60_000) {
+      this.sshPendingToldAt.set(m.id, now);
+      this.sshPendingAlert?.(
+        m.id,
+        `${m.name ?? m.id}: its ssh host key changed`,
+        `[machines] ${m.id} registered an ssh host key other than the pinned one (from ${from}). The pinned key stays in force and its updates go on over the daemon's link. ` +
+          `An owner (their own click, never an agent) confirms or rejects it on ${m.id}'s page, after comparing the fingerprint there. Expected after its OS or ssh server was installed again; otherwise reject it and look at that computer.`,
+      );
+    }
+    return told;
+  }
+
+  /** An owner's decision on machine `id`'s waiting ssh change `change` (w10946). Throws when that is not what waits now. */
+  async decideSsh(id: string, change: string, confirm: boolean, by: string): Promise<Machine> {
+    refuseInDryRun(`deciding ${id}'s ssh host key`);
+    const m = this.require(id);
+    const p = m.sshPending;
+    if (!p) throw new Error(`no ssh host key of ${m.id} waits for a decision`);
+    if (p.id !== change) throw new Error(`${m.id} has registered another key since this page showed it: look at the new fingerprint first`);
+    const holder = confirm ? sshHolder(this.list(), m.id, [p.host]) : undefined;
+    if (holder) throw new Error(heldText(p.host, holder.id));
+    console.log(`machine ${m.id}: changed ssh host key ${confirm ? 'confirmed' : 'rejected'} by ${by}: ${p.fingerprints.join(', ')}`);
+    this.sshPendingToldAt.delete(m.id);
+    if (confirm) await this.applySsh(m, { user: p.user, host: p.host, hostKeys: p.hostKeys, at: p.at });
+    else this.update(m.id, { sshPending: undefined });
+    return this.require(m.id);
   }
 
   /** Whether the portal's ssh gets into machine `id` now, with what its installer registered (w1592). */
@@ -2017,7 +2082,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightCap?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; cellSecrets?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -2388,14 +2453,13 @@ export class MachineManager {
   /**
    * Mid-turn agents in one place of a machine (sandbox undefined: its standing agents), or in all its sandboxes
    * (sandbox '*'): what max_agents_per_sandbox and the machine's agent cap count (w384, w536). Idle agents, their
-   * process up or not, take no slot. When the daemon supports w9530 (`offersLightCap`), active local queue waiters
-   * (ffu-slot, bench, Unity slot) are excluded too.
+   * process up or not, take no slot. One waiting its turn in a local queue (ffu-slot, bench, a Unity slot) keeps its slot
+   * (w10894): its wait ends without asking the portal, so the slot lent out meanwhile put lothlaptop at 3 of 2.
    */
   runningIn(id: string, sandbox: string | undefined | '*') {
     const c = this.liveCountsOf(id);
     if (c) return sandbox === '*' ? c.inSandboxes : (c.bySandbox.get(sandbox) ?? 0);
-    const waiting = this.queueWaiting(id);
-    return [...this.sessions.sessions.values()].filter((s) => s.info.machineId === id && (sandbox === '*' ? !!s.info.machineSandbox : s.info.machineSandbox === sandbox) && (isMidTurn(s.info) || this.isStarting(s)) && !waiting.has(s.info.id)).length;
+    return [...this.sessions.sessions.values()].filter((s) => s.info.machineId === id && (sandbox === '*' ? !!s.info.machineSandbox : s.info.machineSandbox === sandbox) && (isMidTurn(s.info) || this.isStarting(s))).length;
   }
 
   /**
@@ -2464,9 +2528,8 @@ export class MachineManager {
   private noteCensus(id: string, raw: unknown) {
     const census = censusOf(raw);
     if (!census) return;
-    const waiting = this.queueWaiting(id);
     const portal: PortalCounted[] = [...this.sessions.sessions.values()]
-      .filter((s) => s.info.machineId === id && (isMidTurn(s.info) || this.isStarting(s)) && !waiting.has(s.info.id))
+      .filter((s) => s.info.machineId === id && (isMidTurn(s.info) || this.isStarting(s)))
       .map((s) => ({ id: s.info.id, ...(s.info.machineSandbox ? { sandbox: s.info.machineSandbox } : {}), status: s.info.status, live: s.live, starting: !isMidTurn(s.info) }));
     const seen = (sid: string): PortalSeen => {
       const h = this.sessions.sessions.get(sid);
@@ -2489,25 +2552,23 @@ export class MachineManager {
   placementCount(id: string, sandboxes: readonly string[], now = Date.now()): (PlacementCount & { daemon?: number }) | undefined {
     if (placementCountMode(this.cfg.placementAgentCount) !== 'on') return undefined;
     // w6381: one pass over the sessions for every sandbox, not one per sandbox (the same counts as runningIn).
-    const waiting = this.queueWaiting(id, now);
     const inSandbox = new Map(sandboxes.map((sb) => [sb, 0]));
     for (const s of this.sessions.sessions.values()) {
       const sb = s.info.machineSandbox;
-      if (s.info.machineId !== id || sb === undefined || !inSandbox.has(sb) || !(isMidTurn(s.info) || this.isStarting(s)) || waiting.has(s.info.id)) continue;
+      if (s.info.machineId !== id || sb === undefined || !inSandbox.has(sb) || !(isMidTurn(s.info) || this.isStarting(s))) continue;
       inSandbox.set(sb, inSandbox.get(sb)! + 1);
     }
     const portal: PlacementCount = { midTurn: this.midTurnTotal(id), inSandbox };
     return placementCountOf(portal, this.census.lastOf(id), now);
   }
 
-  /** Agents mid-turn on a machine, in its sandboxes and standing agents together: what its agent cap counts (w536, w9530 excludes active queue waiters when offersLightCap). */
+  /** Agents mid-turn on a machine, in its sandboxes and standing agents together: what its agent cap counts (w536). */
   midTurnTotal(id: string) {
     const c = this.liveCountsOf(id);
     if (c) return c.total;
-    const waiting = this.queueWaiting(id);
     // w6381: its sandboxes ('*') and its standing agents (no sandbox) are every agent mid-turn there: one pass, not two.
     let n = 0;
-    for (const s of this.sessions.sessions.values()) if (s.info.machineId === id && s.info.machineSandbox !== '' && (isMidTurn(s.info) || this.isStarting(s)) && !waiting.has(s.info.id)) n++;
+    for (const s of this.sessions.sessions.values()) if (s.info.machineId === id && s.info.machineSandbox !== '' && (isMidTurn(s.info) || this.isStarting(s))) n++;
     return n;
   }
 
@@ -2552,15 +2613,9 @@ export class MachineManager {
     if (!pass) return undefined;
     if (!pass.of) {
       pass.of = new Map();
-      const waitingByMachine = new Map<string, Set<string>>();
-      const waitingFor = (mid: string) => {
-        let w = waitingByMachine.get(mid);
-        if (!w) waitingByMachine.set(mid, (w = this.queueWaiting(mid)));
-        return w;
-      };
       for (const s of this.sessions.sessions.values()) {
         const mid = s.info.machineId;
-        if (!mid || !(isMidTurn(s.info) || this.isStarting(s)) || waitingFor(mid).has(s.info.id)) continue;
+        if (!mid || !(isMidTurn(s.info) || this.isStarting(s))) continue;
         let c = pass.of.get(mid);
         if (!c) pass.of.set(mid, (c = { total: 0, inSandboxes: 0, bySandbox: new Map() }));
         const sb = s.info.machineSandbox;
@@ -3788,7 +3843,7 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightCap ? { lightCap: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
@@ -4602,21 +4657,13 @@ export class MachineManager {
     return !!m && !!poolSettingsOf(m) && this.isOnline(m.id) && this.hellos.get(m.id)?.lightFolders === true;
   }
 
-  /**
-   * w9530: whether `machineId`'s daemon excludes active local queue waiters from its mid-turn count (`hello.lightCap`). Stays false on older daemons so starts are never refused.
-   */
-  offersLightCap(machineId: string): boolean {
-    return this.offersLight(machineId) && this.hellos.get(machineId)?.lightCap === true;
-  }
-
   /** w10659: whether `machineId`'s daemon checks a folder it retires for all a new clone would lack (`hello.lightRetire`). */
   offersLightRetire(machineId: string): boolean {
     return this.offersLight(machineId) && this.hellos.get(machineId)?.lightRetire === true;
   }
 
-  /** w9530: sessions actively waiting in a local resource queue on `machineId` (excluded from mid-turn count when `offersLightCap`). */
+  /** w9530: sessions waiting in a local resource queue on `machineId`: shown beside the count, never taken off it (w10894). */
   queueWaiting(machineId: string, now = Date.now()): Set<string> {
-    if (!this.offersLightCap(machineId)) return new Set();
     return queueWaitingSessions(this.statsOf(machineId), now);
   }
 

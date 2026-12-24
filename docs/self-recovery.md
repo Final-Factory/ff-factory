@@ -1231,21 +1231,21 @@ every commit, branch, stash and setting. Git does it (`git sparse-checkout set`)
 index: an edited, untracked or ignored file stays. A clone is left alone unless nothing of it was used for 6 hours (1 hour while the
 disk is low), no process names the worker's folder or runs in it, no check-in is due within 30 minutes, 50 MB or more would go, and
 it has no uncommitted change, operation under way, worktree or submodule. One the daemon would not put back as it was stays too: LFS
-files left as pointers or not in the git folder, `lfs.fetchinclude` or `lfs.fetchexclude` set, any git filter but LFS (one that strips on commit leaves git with less than the file holds), a sparse checkout list of its own, or line endings the daemon's own git treats another way (one file of each kind is compared). The daemon puts the files back, with no network, before that
+files left as pointers or not in the git folder, `lfs.fetchinclude` or `lfs.fetchexclude` set, any git filter but LFS (one that strips on commit leaves git with less than the file holds), a binary file whose attributes call it text and so lose its CR LF in git, a sparse checkout list of its own, or line endings the daemon's own git treats another way (one file of each kind is compared). The daemon puts the files back, with no network, before that
 worker starts again (`restoreClones`); `FF-CLONE-FILES-REMOVED.md` in the clone names the way by hand: `git sparse-checkout disable`. When that fails, or takes over two minutes, the worker is told in its next tool result, since git status looks clean
-without the files; a pass tries again for a running worker. daemon.json `pausedClonesMode`: `warn` (the default) logs
-`clean-up: would remove the checked-out files of a stopped worker's clone …` with their size, `on` removes them, `off` does neither.
+without the files; a pass tries again for a running worker. daemon.json `pausedClonesMode`: `warn` logs
+`clean-up: would remove the checked-out files of a stopped worker's clone …` with their size, `on` (the default) removes them, `off` does neither.
 
 **A closed worker's unpushed clone is saved, then goes (w10337).** A clone in the temp folder of a worker whose requests all closed
 stayed with no age limit when a commit or stash in it was on no remote; on m3 one held 3.95 GB for twelve edited files. Each pass now
-takes those unused for 24 hours (6 while the disk is low) and of 50 MB or more (`machine/closedCloneRescue.ts`, every OS): the edits,
+takes those unused for 24 hours (6 while the disk is low) (`machine/closedCloneRescue.ts`, every OS): the edits,
 untracked files, and the local branches and stashes the remote lacks are pushed to `rescue/move/closed-<session>-…` branches of the clone's own repository
 with the machine's gh login, by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
 repository is not known to be private, when the push fails, when anything in it changed during the push, when only a tag, a note or a ref of its own holds a
-commit, when it holds ignored files other than whole build folders (`target/`, `node_modules/` and the like; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
+commit, when it holds ignored files other than whole build folders (`target/`, `node_modules/` and the like; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files or git turns line endings in a binary one, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
 fails), or when it has submodules, worktrees or another clone in the install folder that needs it.
-Commits only the reflog names are not saved. A clone whose push landed but that stayed is marked (`.git/ff-rescue-begun`), so the older rule keeps it and a later pass saves the rest. To get work back: `git fetch origin <rescue branch>`. daemon.json `closedCloneRescueMode`: `warn` (the
-default) logs `clean-up: would save to a rescue branch and remove …`, `on` does it, `off` does neither.
+Commits only the reflog names are not saved. A clone whose push landed but that stayed is marked (`.git/ff-rescue-begun`), so the older rule keeps it and a later pass saves the rest. To get work back: `git fetch origin <rescue branch>`. A throwaway clone one of our tests left (w10985) is no work and goes with its folder: it has a remote, every remote is a path inside the same `ffa-…` folder with links followed, and every commit in it, stashes and reflogs included, is by a test's identity such as `t@t` (`server/cleanup.ts` `isTestsOwnClone`). A repository known by its config (`user.email = test@example.com`) or its folder name needs no remote, but the same commits (w10991): any commit by someone else keeps it. Clones and bare repositories in any of a clone's folders, ignored ones too, are judged as well, at any depth. One that git cannot read, a git stopped at its time limit, and a search that reaches 1,000,000 files and folders keep the clone. daemon.json `closedCloneRescueMode`: `warn`
+logs `clean-up: would save to a rescue branch and remove …`, `on` (the default) does it, `off` does neither.
 
 **A finished worker's bulk goes too (w2223).** On 2026-10-26 LothDesktop's V: clean-up (w2219) freed 0 GB of a 60 GB
 target: the four biggest folders, about 55 GB, belonged to finished work (w1909's before/after test folders, a w2135 pair

@@ -1,0 +1,2 @@
+- **A starting FF Factory daemon no longer freezes while it checks who may write the computer's config file** (w9235, for lothsahn): the check started its PowerShell on the daemon's main loop, where a slow start on a busy Windows computer holds everything else. It now starts from the daemon's spawn thread, like its other programs.
+- **A starting daemon also looks through the saved agent transcripts for secrets on a thread of its own** (w9235, for lothsahn), as the portal already does. That scan kept LothDesktop's daemon busy for its first ten minutes after every update.

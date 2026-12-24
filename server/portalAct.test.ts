@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PORTAL_ACTIONS, catalogue, clipAnswer, matchAction, syntheticRequest } from './portalAct.ts';
 import { DEVICE_DECISION_PATH } from './devices.ts';
+import { tmpDir } from './testTmp.ts';
 import { Auth } from './auth.ts';
 import { BEN, CARA, LOTH, setup, WITH_CARA } from './orchestratorsTestKit.ts';
 
@@ -139,4 +140,25 @@ test("w8928: portal_action runs a page route as the person's own orchestrator's 
   loth.lastFrom = 'human';
   await call(loth.info, 'portal_action', lending);
   assert.equal(ran.at(-1)![0], 'lothsahn');
+});
+
+test('an owner\'s own click only (w10946): their signed-in page decides, portal_action as that owner and everyone else do not', (t) => {
+  const dir = tmpDir('ffsb-own-click-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const auth = new Auth(dir, { trustProxy: false });
+  auth.ownsPortal = (u) => u === 'olive';
+  let signedIn: string | undefined = 'olive';
+  const real = auth.user.bind(auth);
+  auth.user = (req) => real(req) ?? signedIn;
+  const page = () => syntheticRequest('POST', '/api/machines/m3/ssh-key/confirm', {});
+  assert.equal(auth.ownClickRefusal(page()), undefined);
+  signedIn = 'max';
+  assert.match(auth.ownClickRefusal(page())!, /only an owner/);
+  signedIn = undefined;
+  assert.match(auth.ownClickRefusal(page())!, /only an owner/, 'not signed in');
+  signedIn = 'olive';
+  const acting = page();
+  auth.actAs(acting, 'olive');
+  assert.match(auth.ownClickRefusal(acting)!, /own click/);
+  for (const verdict of ['confirm', 'reject']) assert.match(matchAction('POST', `/api/machines/m3/ssh-key/${verdict}`, CONSTS).refused ?? '', /own click/);
 });

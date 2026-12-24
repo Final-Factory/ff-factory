@@ -20,11 +20,13 @@ import {
   type CiWindowSnapshot,
   type CostCauseRow,
   type MainBreakCause,
+  coverageText,
   type MainBreakSummary,
   type SpeedBreakdown,
 } from '../shared/ciMetrics.ts';
 import { allTokens } from '../shared/spend.ts';
 import { deriveMainBreaks } from './mainBreaks.ts';
+import { mergeCoverageReader } from './mergeCoverage.ts';
 import type { ReadRows, Row, TestHistory } from './testHistory.ts';
 import { GROUP_RECHECK_BRANCH_PREFIX } from './groupedRecheck.ts';
 
@@ -582,13 +584,15 @@ async function scoreboardFrom(h: TestHistory, opts: ScoreboardOptions, read: Rea
   const todaySince = new Date(nowMs - DAY_MS).toISOString();
   const prev7Since = new Date(nowMs - 8 * DAY_MS).toISOString();
 
-  const [todayRes, prev7Res, trend, markerRows, backlogThroughput] = await Promise.all([
+  const [todayRes, prev7Res, trend, markerRows, backlogThroughput, coverageOf] = await Promise.all([
     deriveWindowSnapshot(h, { repo: opts.repo, sinceIso: todaySince, untilIso, spend: opts.spend, read }),
     deriveWindowSnapshot(h, { repo: opts.repo, sinceIso: prev7Since, untilIso: todaySince, spend: opts.spend, read }),
     deriveDailyTrend(h, opts.repo, nowMs, Math.min(30, Math.max(1, opts.trendDays ?? 14)), read),
     read('SELECT id, repo, at, pr, request, label, by, created_at FROM ci_markers WHERE repo = ? ORDER BY at DESC LIMIT 50', opts.repo),
     deriveBacklogThroughput(read, opts.repo, prev7Since, untilIso),
+    mergeCoverageReader(read, opts.repo, prev7Since, untilIso, percentile),
   ]);
+  for (const w of [todayRes.snapshot, prev7Res.snapshot]) w.mainHealth.coverage = coverageOf(w);
 
   const markers: CiMarker[] = markerRows.map((m) => ({
     id: Number(m.id),
@@ -709,6 +713,11 @@ export function formatScoreboardText(s: CiScoreboardReply): string {
   const breakCounts = (w: CiWindowSnapshot) =>
     `${w.mainHealth.breaks} red for any cause, ${w.mainHealth.mergeBreaks} caused by a merge (${MAIN_BREAK_CAUSES.map((c) => `${MAIN_BREAK_CAUSE_LABEL[c]} ${w.mainHealth.byCause[c].breaks}`).join(', ')}) of ${w.mergedPrs} merged PRs`;
   lines.push(`Main breaks, today: ${breakCounts(s.today)} | prev 7d: ${breakCounts(s.prev7d)}`);
+  if (s.today.mainHealth.coverage && s.prev7d.mainHealth.coverage) {
+    lines.push('Over covered merges only (held by a full main run that finished green or red):');
+    lines.push(`  today: ${coverageText(s.today.mainHealth.coverage)}`);
+    lines.push(`  prev 7d: ${coverageText(s.prev7d.mainHealth.coverage)}`);
+  }
   lines.push('');
   lines.push('Top causes by runner-hours (prev 7d):');
   lines.push('cause | runner_h | share_pct | count');

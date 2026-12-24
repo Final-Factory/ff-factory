@@ -4,15 +4,12 @@
 // The enforce stage's half is the updater's (scripts/worker/worker.ts, scripts/worker/linkJob.ts): the file's read, its
 // owner check, its write, and the daemon.json kept for the put-back.
 
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { execFileOffThreadP } from '../server/spawnThread.ts';
 import { machineConfigWriters, WRITERS_UNREAD } from './machineConfigWriters.ts';
 import { convergeDaemonConfig, machineConfigMode, machineConfigWritersMode, machineConfigPath, machineConfigReport, parseMachineConfig, portalSectionAfter, workerFenceOf, type MachineConfig, type MachineConfigRead, type MachineConfigReport } from '../shared/machineConfig.ts';
-
-const execFileP = promisify(execFile);
 
 /** daemon.json as written, else {} (a daemon always has one; a test may not). */
 function rawDaemonJson(file: string | undefined): Record<string, unknown> {
@@ -211,7 +208,7 @@ export async function machineConfigOwnerProblem(file: string, o: { platform?: No
     // the variable left out, 5.1 builds its own default.
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath'));
     try {
-      out = (await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 60_000, windowsHide: true, env })).stdout;
+      out = (await execFileOffThreadP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 60_000, windowsHide: true, env })).stdout;
     } catch (e) {
       // The message's first line is the command echoed back; PowerShell's own reason is in stderr.
       const why = String((e as { stderr?: unknown }).stderr ?? '').split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? (e as Error).message.split(/\r?\n/)[0];

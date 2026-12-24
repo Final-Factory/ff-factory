@@ -193,7 +193,7 @@ test('w1379: the shim hands the facts file to the command', (t) => {
  * now keeps its folder in `folders` and `check`, with the repo and what it holds, as the portal's sweeps keep it.
  */
 function git(cwd: string, ...a: string[]) {
-  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=main', '-c', 'core.autocrlf=false', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=1+dev@users.noreply.github.com', '-c', 'init.defaultBranch=main', '-c', 'core.autocrlf=false', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
 /** A bare remote and a clone of it at `dir` with one pushed commit: no local work. */

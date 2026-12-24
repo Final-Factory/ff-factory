@@ -5,6 +5,7 @@ import type { HostStats, SystemStats, UnitySlotsReport } from '../shared/types.t
 import { unitySlotsLine } from '../shared/fleet.ts';
 import { CachedProbe, runOffThread, type ProbeResult } from './hostProbe.ts';
 import { memUsed } from '../shared/stats.ts';
+import { winProcs } from '../machine/winProcs.ts';
 
 export { memUsed };
 
@@ -252,14 +253,49 @@ export function parseTypeperfCommit(out: string, at = Date.now()): HostStats['co
 }
 
 const TYPEPERF_RETRY_MS = 60 * 60_000;
-let typeperfOffUntil = 0;
+const TYPEPERF_MAX_FAILS = 3;
+
+/**
+ * When typeperf is worth asking: one slow answer on a busy computer costs one WMI query, not an hour of them (w10912: BEAST's
+ * daemon was back on WMI within minutes of a restart, and nothing said why). Three in a row turn it off for an hour.
+ */
+export class TypeperfGate {
+  private fails = 0;
+  private offUntil = 0;
+
+  open(now = Date.now()): boolean {
+    return now >= this.offUntil;
+  }
+
+  worked(): void {
+    this.fails = 0;
+  }
+
+  /** The line to log. */
+  failed(why: string, now = Date.now()): string {
+    const off = ++this.fails >= TYPEPERF_MAX_FAILS;
+    if (off) {
+      this.fails = 0;
+      this.offUntil = now + TYPEPERF_RETRY_MS;
+    }
+    return `commit charge: typeperf failed (${why}); asking WMI instead${off ? ` for ${TYPEPERF_RETRY_MS / 60_000} minutes` : ''}`;
+  }
+}
+
+const typeperf = new TypeperfGate();
 
 async function winCommitNow(): Promise<ProbeResult<HostStats['commit']>> {
-  if (Date.now() >= typeperfOffUntil) {
+  const own = await winProcs()?.ask('commit', parseWinCommit, runOffThread);
+  if (own) return { value: own, timedOut: false };
+  if (typeperf.open()) {
     const t = await runOffThread('typeperf.exe', TYPEPERF_COMMIT_ARGS, 15_000);
     const value = t.code === 0 ? parseTypeperfCommit(t.stdout) : undefined;
-    if (value) return { value, timedOut: false };
-    typeperfOffUntil = Date.now() + TYPEPERF_RETRY_MS;
+    if (value) {
+      typeperf.worked();
+      return { value, timedOut: false };
+    }
+    const why = t.timedOut ? 'no answer in 15 s' : `exit ${t.code}: ${(t.stderr.trim() || t.stdout.trim()).slice(0, 200)}`;
+    console.log(`${new Date().toISOString()} ${typeperf.failed(why)}`);
   }
   const r = await runOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WIN_COMMIT_SCRIPT], 15_000);
   return { value: r.code === 0 ? parseWinCommit(r.stdout) : undefined, timedOut: r.timedOut };

@@ -253,6 +253,23 @@ export interface SpeedBreakdown {
   redMainWaitMin: { p50: number | null; p90: number | null };
 }
 
+/** A window's break rates over the merges main was tested with, and the merges it was not yet (w10994). */
+export interface MergeCoverage {
+  /** Pull requests merged to main in the window: the covered and the uncovered. */
+  merges: number;
+  /** Held by a full run of main that finished green or red. */
+  coveredMerges: number;
+  uncoveredMerges: number;
+  breaksPerCoveredMergePct: number | null;
+  mergeBreaksPerCoveredMergePct: number | null;
+  oldestUncoveredAt: string | null;
+  oldestUncoveredAgeMin: number | null;
+  /** From the merge to the end of the first run that held it, of the covered merges. */
+  mergeToCoveredMin: { p50: number | null; p90: number | null };
+  /** Finished full runs whose commits are not read from GitHub yet: while there are any, the covered merges are a lower bound. */
+  unreadRuns: number;
+}
+
 export interface CiWindowSnapshot {
   repo: string;
   since: string;
@@ -272,6 +289,8 @@ export interface CiWindowSnapshot {
     breakToFixMinP50: number | null;
     breakToFixMinP90: number | null;
     byCause: Record<MainBreakCause, { breaks: number; runnerHours: number }>;
+    /** Of the scoreboard's today and prev7d only. */
+    coverage?: MergeCoverage;
   };
   cost: {
     totalRunnerHours: number;
@@ -359,4 +378,17 @@ export interface CiScoreboardReply {
   };
   comparisonNote?: string;
   retiredHistory?: { metricId: string; label: string; retiredAt?: string; retiredReason?: string; daysRecorded: number; lastDay?: string; lastValue?: number }[];
+}
+
+const minutesText = (m: number | null) => (m === null ? '—' : m < 120 ? `${m} min` : `${(m / 60).toFixed(1)} h`);
+
+/** One window's covered-merge figures in a line (w10994): the text scoreboard's and the portal page's. */
+export function coverageText(c: MergeCoverage): string {
+  const pct = (n: number | null) => (n === null ? '—' : `${n.toFixed(1)}%`);
+  return [
+    `breaks ${pct(c.breaksPerCoveredMergePct)} red for any cause, ${pct(c.mergeBreaksPerCoveredMergePct)} caused by a merge, of ${c.coveredMerges} covered merges`,
+    `${c.uncoveredMerges} of ${c.merges} not covered yet${c.oldestUncoveredAgeMin === null ? '' : ` (oldest merged ${minutesText(c.oldestUncoveredAgeMin)} ago)`}`,
+    `merge to end of covering run p50 ${c.mergeToCoveredMin.p50 ?? '—'} min / p90 ${c.mergeToCoveredMin.p90 ?? '—'} min`,
+    ...(c.unreadRuns ? [`the commits of ${c.unreadRuns} finished runs are not read yet, so more merges may be covered`] : []),
+  ].join('; ');
 }

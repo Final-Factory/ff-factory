@@ -14,6 +14,7 @@ import { fencedEditorEnv, fencedEditorEnvLine, fencedEditorFallbackWarning, fenc
 import { editorTempEnv } from './sharedCaches.ts';
 import type { GitPackages } from './gitPackages.ts';
 import { noteListing } from './procListings.ts';
+import { winProcs } from './winProcs.ts';
 import { SANDBOX_EXEC, seatbeltProfile, type WorkerFence } from '../server/workerFence.ts';
 import { accessibilityStep, axPrompt, axTrusted, closeMacWindow, listMacDialogs, macPermissionProblem, nodeBinary, pressMacButton, sessionAway, sessionState, tccAccessibility, type SessionState } from './macDialogs.ts';
 
@@ -1016,7 +1017,23 @@ export class MacUnity {
  */
 export function parseWinProcs(json: string, log?: (line: string) => void): Proc[] {
   // Tolerant of raw control characters and of an unreadable entry (server/watchdog.ts parsePsJson).
-  const rows = parsePsJson<{ pid: number; ppid: number; cmd?: string | null; name?: string | null }>(json, 'the Windows process list', log);
+  return procsOf(parsePsJson<WinProcRow>(json, 'the Windows process list', log));
+}
+
+interface WinProcRow {
+  pid: number;
+  ppid: number;
+  cmd?: string | null;
+  name?: string | null;
+}
+
+/** machine/winProcs.cs's list; undefined unless it is whole and names this process, so a bad answer never reads as "no processes". */
+export function parseHelperProcs(out: string, self = process.pid): Proc[] | undefined {
+  const procs = procsOf((JSON.parse(out) as { procs: WinProcRow[] }).procs);
+  return procs.some((p) => p.pid === self) ? procs : undefined;
+}
+
+function procsOf(rows: WinProcRow[]): Proc[] {
   return rows.map((r) => ({ pid: Number(r.pid), ppid: Number(r.ppid), cmd: r.cmd || r.name || '', ...(r.name ? { name: r.name } : {}) }));
 }
 
@@ -1081,6 +1098,8 @@ export function realDeps(platform: UnityPlatform = 'darwin', log: (line: string)
     ...base,
     procs: async () => {
       noteListing();
+      const own = await winProcs()?.ask('procs', parseHelperProcs);
+      if (own) return own;
       const r = await ps(WIN_PROCS, 60_000);
       if (r.code !== 0) throw new Error(`listing processes failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`);
       const procs = parseWinProcs(r.stdout);
