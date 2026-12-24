@@ -21,7 +21,8 @@
  * class is skipped until it comes back, re-checked every pass.
  */
 import { atLeast, type WorkPriority } from '../shared/types.ts';
-import { agentBusyReasons, avoidOf, busyReasons, classOf, effectiveAgentCap, GAME_CI_MEM_RESERVE_GB, GAME_CI_MEM_UNITY_GB, classRank, classText, holdOf, placeId, SIZE_CLASSES, type Computer, type PlacementPrefs, type SizeClass } from './placement.ts';
+import { MEM_RESERVE_GB, UNITY_LAUNCH_MEM_GB, UNITY_MEM_SHARE } from '../shared/unityMemory.ts';
+import { agentBusyReasons, avoidOf, busyReasons, classOf, effectiveAgentCap, classRank, classText, holdOf, placeId, SIZE_CLASSES, type Computer, type PlacementPrefs, type SizeClass } from './placement.ts';
 
 /**
  * Explicit machine exclusions in a timed leg's brief or constraints (w9287: e.g. "Do NOT run on BEAST or LothLaptop").
@@ -241,9 +242,6 @@ export function timedRelocateStep(from: string, places: readonly Computer[], pre
   return { to: idle.id, why: `${classText(idle)} became idle while it waited on ${classText(here)} ${waits}, which would idle every other slot there; a timed leg runs on the smallest idle computer${osText(platform)} (w2055, w2168)` };
 }
 
-/** The most of a computer's RAM a pinned game leg may ask to be free (w10795): a need above what a small computer ever has free never starts. */
-const PINNED_MEM_SHARE = 0.6;
-
 const freeMemGB = (c: Computer): number | undefined => (c.memTotalBytes && c.memUsedBytes !== undefined ? (c.memTotalBytes - c.memUsedBytes) / 1024 ** 3 : undefined);
 
 /**
@@ -253,7 +251,7 @@ const freeMemGB = (c: Computer): number | undefined => (c.memTotalBytes && c.mem
  * holds that editor while a job runs. On biscuit (26.5 GB) the ordinary 24 GB was never free with a job running.
  */
 export const pinnedMemNeedGB = (c: Pick<Computer, 'memTotalBytes'>): number =>
-  Math.min(GAME_CI_MEM_UNITY_GB + GAME_CI_MEM_RESERVE_GB, c.memTotalBytes ? (PINNED_MEM_SHARE * c.memTotalBytes) / 1024 ** 3 : Infinity);
+  Math.min(UNITY_LAUNCH_MEM_GB + MEM_RESERVE_GB, c.memTotalBytes ? (UNITY_MEM_SHARE * c.memTotalBytes) / 1024 ** 3 : Infinity);
 
 /**
  * What `c` lacks for a leg pinned to it, each with its measured value beside the needed one; [] when the leg can start
@@ -263,7 +261,7 @@ export const pinnedMemNeedGB = (c: Pick<Computer, 'memTotalBytes'>): number =>
 export function pinnedShort(c: Computer, kind: LegKind = 'game', ffu = false): string[] {
   const out: string[] = [];
   if (kind === 'game') {
-    out.push(...busyReasons({ ...c, ciBusy: 0 }));
+    out.push(...busyReasons({ ...c, ciBusy: 0, ciClaimGB: 0 }));
     const free = freeMemGB(c);
     const need = pinnedMemNeedGB(c);
     if (c.ciBusy && free !== undefined && free < need) out.push(`${free.toFixed(1)} GB RAM free, ${need.toFixed(1)} GB needed for its Unity editor`);
@@ -306,7 +304,7 @@ export function pinnedLegHold(c: Computer, legs: readonly PinnedLeg[], takes: { 
   const games = held.filter((l) => l.kind === 'game').length;
   const ffus = held.filter((l) => l.ffu).length;
   const free = freeMemGB(c);
-  const memFor = pinnedMemNeedGB(c) + games * GAME_CI_MEM_UNITY_GB;
+  const memFor = pinnedMemNeedGB(c) + games * UNITY_LAUNCH_MEM_GB;
   let what: string | undefined;
   if (takes.sandbox && games && c.freeSandboxes <= games) what = `next free sandbox (${c.freeSandboxes} free)`;
   else if (takes.ffu && ffus && c.ffuSlotsFree !== undefined && c.ffuSlotsFree <= ffus) what = `next free ffu build slot (${c.ffuSlotsFree} free)`;

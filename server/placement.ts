@@ -3,6 +3,7 @@ import type { SteamClient } from '../shared/steam.ts';
 import { windowLacks, type DesktopSession } from '../shared/desktop.ts';
 import { admitsPriority, ffuSlotsPass, holdLetsThrough, minPriorityText, MIN_PRIORITIES, reservedText, pairRoom, ROOM_STAND_MS, unfitWhy, legacyUnfitWhy, type MinPriority, type ReservedRoom, type RoomFit } from '../shared/capacity.ts';
 import { AGENT_RAM_CRITICAL_PCT } from '../shared/agentBudget.ts';
+import { unityMemShort } from '../shared/unityMemory.ts';
 
 /**
  * Where new work has room (w416, Lothsahn: "make sure jobs are getting scheduled on LothDesktop", then "Game work should
@@ -108,6 +109,12 @@ export interface Computer {
   ffuSlotsMax?: number;
   /** w10073: count of CI runners currently running a job on this computer (from Machine.ciRunners); absent when 0/unknown. */
   ciBusy?: number;
+  /**
+   * w10901: memory claimed there and not held yet, GB, as its daemon counts it (UnitySlotsReport): by CI's steps, and by
+   * Unity that still grows and workers' builds. Absent: none, or a daemon before w10901.
+   */
+  ciClaimGB?: number;
+  claimedGB?: number;
   /**
    * The legs requests hold for it in the ledger (w1863, WorkItem.legs), by priority then oldest: work already promised the
    * next place there, so they count as its queued timed work and the Capacity block names them.
@@ -388,10 +395,6 @@ export function timedRank(places: readonly Computer[], prefs: PlacementPrefs = {
  * brief), about 15% of 64 GB.
  */
 export const RAM_BUSY_PCT = 85;
-/** w10285: memory headroom (GB) game/build placement reserves beside running CI jobs (matches machine/unitySlots.ts). */
-export const GAME_CI_MEM_UNITY_GB = 10;
-export const GAME_CI_MEM_JOB_GB = 10;
-export const GAME_CI_MEM_RESERVE_GB = 4;
 
 /**
  * Room scores closer than this count as even: the next piece of work goes to the one with fewer live agents, then to
@@ -432,6 +435,19 @@ export function swampedWhy(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' 
   return `CPU ${p.cpuPct}% over the last minute with ${p.midTurn} of ${cap} agents mid-turn: new work waits until it eases (w10397)`;
 }
 
+/**
+ * w10901: why a new Unity editor does not fit in a computer's memory, by the rule its daemon starts one with
+ * (shared/unityMemory.ts), or undefined: it fits, an editor is up in a free sandbox, or the computer reports no memory. With
+ * `least`, only what no start there goes under however long it waits: a computer short of that has no room for game work.
+ * One short of the whole need only comes last (pickComputer): its daemon queues the editor until it fits.
+ */
+export function editorMemShort(p: Pick<Computer, 'memTotalBytes' | 'memUsedBytes' | 'ciBusy' | 'ciClaimGB' | 'claimedGB' | 'idleEditors'>, least = false): string | undefined {
+  if (!p.memTotalBytes || p.memUsedBytes === undefined) return undefined;
+  if (!least && (p.idleEditors ?? 0) > 0) return undefined;
+  const totalGB = p.memTotalBytes / 1024 ** 3;
+  return unityMemShort({ freeGB: totalGB - p.memUsedBytes / 1024 ** 3, totalGB, ciJobs: p.ciBusy, ciClaimGB: p.ciClaimGB, otherClaimGB: p.claimedGB, waitedLong: least });
+}
+
 export function busyReasons(p: Computer): string[] {
   const out: string[] = [];
   if (!p.online) out.push('offline');
@@ -450,12 +466,9 @@ export function busyReasons(p: Computer): string[] {
   }
   const pct = memPct(p);
   if (pct !== undefined && pct >= RAM_BUSY_PCT) out.push(`RAM ${pct}% used`);
-  else if (p.ciBusy && p.ciBusy > 0 && p.memTotalBytes && p.memUsedBytes !== undefined) {
-    const freeGB = (p.memTotalBytes - p.memUsedBytes) / 1024 ** 3;
-    const needGB = GAME_CI_MEM_UNITY_GB + p.ciBusy * GAME_CI_MEM_JOB_GB + GAME_CI_MEM_RESERVE_GB;
-    if (freeGB < needGB) {
-      out.push(`${freeGB.toFixed(1)} GB RAM free with ${p.ciBusy} CI job${p.ciBusy === 1 ? '' : 's'} running (game/build work needs ${needGB} GB)`);
-    }
+  else {
+    const short = editorMemShort(p, true);
+    if (short) out.push(`${short}: no room for a Unity editor`);
   }
   if (!p.freeSandboxes && p.sandboxes >= p.maxSandboxes) out.push(`no free sandbox (${p.sandboxes} of ${p.maxSandboxes} made, all in use)`);
   const editors = editorsFull(p);
@@ -918,11 +931,15 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
     return { pick: rest.pick, why: `${none}, so its workflow push must go from elsewhere; ${rest.why}` };
   }
   const hold = holdOf(prefs);
-  const open = places.filter((p) => hasRoomFor(p, kind) && !hold.has(p.id));
-  if (!open.length) return undefined;
   const avoid = avoidOf(prefs);
+  const roomy = places.filter((p) => hasRoomFor(p, kind) && !hold.has(p.id));
+  // w10901: game work opens an editor, so a computer whose memory does not hold one now comes only after those that do.
+  const holds = kind === 'game' ? roomy.filter((p) => !avoid.has(p.id) && !editorMemShort(p)) : [];
+  const open = holds.length ? holds : roomy;
+  if (!open.length) return undefined;
   const busy = places.filter((p) => !hasRoomFor(p, kind)).map((p) => `${p.id} is busy`);
   busy.push(...places.filter((p) => hasRoomFor(p, kind) && hold.has(p.id)).map((p) => `${p.id} is held (${hold.get(p.id)})`));
+  busy.push(...roomy.filter((p) => !open.includes(p)).map((p) => (avoid.has(p.id) ? `${p.id} is avoided (${avoid.get(p.id)})` : `${p.id} has no memory for an editor now (${editorMemShort(p)}; w10901)`)));
   const tail = busy.length ? `; ${busy.join(', ')}` : '';
   const prefer = (prefs.prefer ?? []).map(placeId);
   const usable = open.filter((p) => !avoid.has(p.id));
