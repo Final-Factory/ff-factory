@@ -7,11 +7,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { unpushedWorkWhy } from '../server/cleanup.ts';
+import { NO_CONFIG } from './testGitConfig.ts';
 
 const REAL = ['A Person', '1234+person@users.noreply.github.com'] as const;
 const TEST = ['t', 't@t'] as const;
 const git = (cwd: string, who: readonly [string, string], ...a: string[]) =>
-  execFileSync('git', ['-c', 'init.defaultBranch=main', '-c', 'core.autocrlf=false', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_AUTHOR_NAME: who[0], GIT_AUTHOR_EMAIL: who[1], GIT_COMMITTER_NAME: who[0], GIT_COMMITTER_EMAIL: who[1], GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' } }).trim();
+  execFileSync('git', ['-c', 'init.defaultBranch=main', '-c', 'core.autocrlf=false', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_AUTHOR_NAME: who[0], GIT_AUTHOR_EMAIL: who[1], GIT_COMMITTER_NAME: who[0], GIT_COMMITTER_EMAIL: who[1], GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' } }).trim();
 
 /** The m3 case: tmp/ffa-c6860ae7/ffsb-pin-ZsgYiy/work, two commits, its origin a bare repository beside it. */
 function world(t: { after: (fn: () => void) => void }) {

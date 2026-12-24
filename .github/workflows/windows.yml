@@ -54,6 +54,7 @@ on:
       - 'server/cellUpdate.ts'
       - 'server/cellUpdateLookup.test.ts'
       - 'server/cleanup.test.ts'
+      - 'server/w11008RareClones.test.ts'
       - 'server/cleanup.ts'
       - 'server/agentTools.ts'
       - 'server/copyTree.test.ts'

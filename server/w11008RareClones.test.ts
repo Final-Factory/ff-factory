@@ -5,18 +5,19 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { setGithubCommitExists, setGithubContains, setGithubMergedPr, hasRealCommits, localWorkWhy, planCleanup, reposUnder, unpushedWorkWhy, type CleanupGuard } from '../server/cleanup.ts';
+import { RepoVerdictCache, setGithubCommitExists, setGithubContains, setGithubMergedPr, hasRealCommits, localWorkWhy, planCleanup, reposUnder, touchedWhy, unpushedWorkWhy, type CleanupGuard } from '../server/cleanup.ts';
 import { INSTALL_LEFTOVER_DEFAULTS, finishedBulkIn, planInstallLeftovers } from '../server/installLeftovers.ts';
 import { gitKeeps } from '../server/cleanupFolders.ts';
 import { planStaleOutput, STALE_OUTPUT_DEFAULTS } from '../server/staleOutput.ts';
 import { runOwnLeftovers } from '../server/ownLeftovers.ts';
+import { NO_CONFIG } from './testGitConfig.ts';
 
 const REAL = 'Dev <1+dev@users.noreply.github.com>';
 const TEST = 'test <test@example.com>';
 const git = (cwd: string, who: string, ...a: string[]) => {
   const [, name, email] = /^(.*) <(.*)>$/.exec(who)!;
   const id = { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email };
-  return execFileSync('git', ['-c', 'protocol.file.allow=always', ...a], { cwd, env: { ...process.env, ...id, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  return execFileSync('git', ['-c', 'protocol.file.allow=always', ...a], { cwd, env: { ...process.env, ...id, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 };
 const both = [unpushedWorkWhy, localWorkWhy];
 
@@ -390,4 +391,29 @@ test('w11008: a bare clone of a branch whose pull request merged goes, as a clon
   for (const why of both) assert.match((await why(bare)) ?? '', /1 commit/, 'nobody could say whether it merged');
   setGithubMergedPr(async () => true);
   for (const why of both) assert.equal(await why(bare), undefined);
+});
+
+test('w11008: a folder one repository keeps is answered by that one on the next pass', async (t) => {
+  const s = session(t);
+  for (const n of ['a', 'b', 'c']) pushed(s, path.join(s, n), n);
+  for (const n of ['a', 'b', 'c']) fs.renameSync(path.join(s, `${n}.git`), path.join(path.dirname(s), `${n}.git`));
+  for (const n of ['a', 'b', 'c']) git(path.join(s, n), REAL, 'remote', 'set-url', 'origin', path.join(path.dirname(s), `${n}.git`));
+  git(path.join(s, 'c'), REAL, 'commit', '-q', '--allow-empty', '-m', 'work');
+  const cache = new RepoVerdictCache();
+  const { repos } = await reposUnder(s);
+  for (const { repo: r } of repos) await cache.check('unpushed', r, () => unpushedWorkWhy(r));
+  assert.equal(cache.keptFirst('unpushed', repos)[0]!.repo, path.join(s, 'c'));
+  assert.equal(cache.keptFirst('unpushed', repos).length, repos.length);
+  assert.deepEqual(cache.keptFirst('local', repos), repos);
+});
+
+test('w11008: a subfolder nobody may open keeps its folder by the age check already', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const s = session(t);
+  const shut = path.join(s, 'run', 'shut');
+  fs.mkdirSync(shut, { recursive: true });
+  fs.writeFileSync(path.join(s, 'run', 'big.bin'), 'x');
+  fs.chmodSync(shut, 0);
+  const [touched, { unread }] = await Promise.all([touchedWhy(s, Date.now() + 3_600_000), reposUnder(s)]).finally(() => fs.chmodSync(shut, 0o755));
+  assert.equal(touched, 'changed', 'as before the wider search: it already kept the folder');
+  assert.match(unread ?? '', /EACCES/);
 });

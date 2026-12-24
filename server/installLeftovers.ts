@@ -1818,7 +1818,7 @@ export async function planInstallLeftovers(o: {
     if (touched === 'too-big') return { why: 'too many entries to judge its age (over 200,000)', list: true, split: true };
     if (anyRepo) return undefined; // a CI job's checkout: the job recreates it, and its commits are on the remote
     const { repos, unread } = await reposUnder(p);
-    for (const { repo: r } of repos) {
+    for (const { repo: r } of o.repoCache?.keptFirst(closedWork ? 'unpushed' : 'local', repos) ?? repos) {
       if (await isFixture(r, base)) continue;
       if (closedWork ? await unpushedWork(r) : await localWork(r)) return { why: closedWork ? `holds a git repo with commits on no remote or a stash (${r})` : `holds a git repo with uncommitted or unpushed work (${r})`, list: true, split: true };
     }

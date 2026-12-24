@@ -629,8 +629,10 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
   if (isBareRepo(dir) && !(await noObjects(dir))) {
     // It has no HEAD of a work tree to fall back on: a history git cannot walk says nothing about what is in it.
     // Its worktrees' commits are worktreeWork's to judge. A broken remote ref alone (a rescue's scratch copy whose clone is gone) is no work: nothing of its own names a commit.
-    const own = await git('rev-list', '--count', '--single-worktree', '--exclude=refs/remotes/*', '--all')
-      .then((k) => (Number(k) ? git('rev-list', '--count', '--single-worktree', '--all') : k))
+    const own = await git('rev-list', '--count', '--single-worktree', '--all')
+      .catch(async (e: unknown) => {
+        if (Number(await git('rev-list', '--count', '--single-worktree', '--exclude=refs/remotes/*', '--all'))) throw e;
+      })
       .then(() => git('rev-parse', '--path-format=absolute', '--git-dir'), () => '');
     if (!own || !samePath(realAsFar(own), realAsFar(dir))) return 'its git state could not be read';
   }
@@ -1073,6 +1075,16 @@ export class RepoVerdictCache {
     } catch {
       // missing or unreadable: start fresh
     }
+  }
+
+  /**
+   * `repos` with those last found to hold work first: a folder one of them keeps is then answered by it, and its other
+   * repositories, hundreds in a test run's folder at some 25 git calls each, are not judged again on every pass (w11008).
+   */
+  keptFirst<T extends { repo: string }>(kind: 'local' | 'unpushed', repos: T[]): T[] {
+    this.load();
+    const kept = (r: T) => this.entries.has(`${kind}:${norm(r.repo)}`);
+    return [...repos.filter(kept), ...repos.filter((r) => !kept(r))];
   }
 
   async check(kind: 'local' | 'unpushed', dir: string, compute: () => Promise<string | undefined>, now = Date.now()): Promise<string | undefined> {
@@ -1997,7 +2009,7 @@ export async function planCleanup(opts: {
         // A tool's download cache holds bare repositories (uv's git-v0/db): those are judged by what they hold.
         if (rule.repos !== 'pushed' && repos.some((r) => !r.bare)) continue;
         let dirty = false;
-        for (const { repo: r } of repos) {
+        for (const { repo: r } of opts.repoCache?.keptFirst('local', repos) ?? repos) {
           const why = opts.repoCache ? await opts.repoCache.check('local', r, () => localWorkWhy(r), now) : await localWorkWhy(r);
           if ((dirty = why !== undefined)) break;
         }
