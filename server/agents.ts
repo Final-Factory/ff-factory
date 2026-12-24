@@ -169,7 +169,7 @@ import { isProbeLogin, probeReply } from './probeChat.ts';
 import { ASK_TOOL, CHAT_MORE_LABEL, DESCRIPTION_CHARS, LABEL_CHARS, LABEL_INPUT_CHARS, MAX_OPTIONS, MEDIA_CHARS, MIN_OPTIONS, QUESTION_CHARS, splitMedia } from '../shared/ask.ts';
 import { quietChatOn } from '../shared/quietTurns.ts';
 import { WAIT_LINE_CHARS, summaryBrief, summaryText, waitSummary } from '../shared/waitSummary.ts';
-import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
+import { isDecision, isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
@@ -3232,7 +3232,7 @@ export class Agents {
 
   readWorkFor(sessionId: string, raw: Record<string, unknown>): string {
     const { args: a, warnings } = clampArgs(raw, { limit: [1, 50], offset: [0] });
-    return withWarnings(readWork([...this.store.work.values()], sessionId, a as ReadWorkArgs, this.workLive(), (id) => costLine(this.spend, id), (w) => this.publishedFilesOf(w), (w) => declineNotes(declineMatches(this.store.declines.list(), w.title, w.relatedIds ?? []).filter((m) => m.d.from !== w.id))), warnings);
+    return withWarnings(readWork([...this.store.work.values()], sessionId, a as ReadWorkArgs, (of) => this.workLive(of), (id) => costLine(this.spend, id), (w) => this.publishedFilesOf(w), (w) => declineNotes(declineMatches(this.store.declines.list(), w.title, w.relatedIds ?? []).filter((m) => m.d.from !== w.id))), warnings);
   }
 
   /**
@@ -13154,7 +13154,24 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   /** list_work's answer: one request in full, or one line per request. */
   /** Every open or stalled request's live state (shared/workState.ts), from this host's sessions and send queue. */
   workLive(of?: readonly WorkItem[]): Map<string, WorkLive> {
-    return this.withPlacesOnce(() => this.workLiveNow(of));
+    // w11141: for a few requests, the computers' room is worked out only when one of them waits for it.
+    return this.withPlacesOnce(() => this.workLiveNow(of, of ? 'asked' : 'read'));
+  }
+
+  /**
+   * w11141: every request's live state for the waiting counts and the cards behind them (onYou), without working out which
+   * computers have room (0.6 to 2 s of a portal block per read, 2026-12-24). Room decides who waits for one kind of request
+   * only: one with a leg queued beside a computer with room is Queued before it is Waiting on input (w1863), so those are
+   * asked in full. Anywhere else room is read only for a request already Queued, to say on what: `waiting` is exact here, and
+   * a queued line may miss its computers. onYou shows no such request unless it carries a decision; those are asked in full.
+   */
+  workLiveForWaits(): Map<string, WorkLive> {
+    return this.withPlacesOnce(() => {
+      const live = this.workLiveNow(undefined, 'none');
+      const full = [...this.store.work.values()].filter((w) => live.has(w.id) && (!!w.legs?.length || (live.get(w.id)!.state === 'queued' && isDecision(w))));
+      if (full.length) for (const [id, l] of this.workLiveNow(full, 'asked')) live.set(id, l);
+      return live;
+    });
   }
 
   /**
@@ -13174,26 +13191,23 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     });
   }
 
-  private workLiveNow(of?: readonly WorkItem[]): Map<string, WorkLive> {
+  private workLiveNow(of?: readonly WorkItem[], room: 'read' | 'asked' | 'none' = 'read'): Map<string, WorkLive> {
     const queued = this.sessions.queued();
-    const extras = this.roomExtras();
+    const readRoom = () => {
+      const { buildHolds: _, ...extras } = this.roomExtras();
+      return { room: this.roomNow(), ...extras };
+    };
     return workLiveAll([...this.store.work.values()], {
       session: (id) => this.store.sessions.get(id),
       // w9032: one spelling of each person on every count and filter.
       people: this.identity.list(),
       queuedSend: (id) => queued.find((q) => q.id === id)?.why,
-      room: this.roomNow(),
-      agentRoom: extras.agentRoom,
-      heldRoom: extras.heldRoom,
-      reservedRoom: extras.reservedRoom,
-      roomFit: extras.roomFit,
+      ...(room === 'read' ? readRoom() : room === 'asked' ? { readRoom } : {}),
       away: Object.fromEntries([...this.store.machines.keys()].flatMap((id) => { const a = this.longAwayOf(id)?.away.kind; return a ? [[id, a] as const] : []; })),
       // w2358: room start_agent refuses single game work for (a pair run's or timed work's hold) is not its room.
       roomHeld: (id, w) => (w.pair || needsOf(w) !== 'game' ? undefined : this.heldFor(id, w)),
       // A person's game and a coming build are short holds (placement(false) leaves them out): a pair waiting out one is Queued.
-      pairStuck: (w) => pairNoPlacement(this.places(), this.placement(false), w),
-      ...(extras.roomSince ? { roomSince: extras.roomSince } : {}),
-      ...(extras.roomSlots ? { roomSlots: extras.roomSlots } : {}),
+      ...(room === 'none' ? {} : { pairStuck: (w: WorkItem) => pairNoPlacement(this.places(), this.placement(false), w) }),
       // w1841: a worker an urgent release's build paused shows Blocked on it; a report waiting on a held bench lock, on that.
       buildHold: (id) => this.builds.pausedFor(id),
       benchLock: (id) => this.machines.statsOf(id)?.benchLock,
