@@ -347,3 +347,10 @@ test('w9235: a real process that takes its next job 700 ms after the last is sus
   for (const until = Date.now() + 10_000; jobs() === at && Date.now() < until; ) await new Promise((r) => setTimeout(r, 100));
   assert.equal(jobs(), at + 1, 'and takes jobs again once unpaused');
 });
+
+test('w9235: daemon.ts gives the gate its own pause, and every runner look asks for a pause as well as a hold', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'daemon.ts'), 'utf8');
+  assert.match(src, /new LoadGate\(\{[\s\S]{0,200}pause: \(\) => \{\s*const p = this\.pause\.current\(\);/);
+  assert.doesNotMatch(src, /loadGate\.state\(\)\.hold|\bst\.hold\b/, 'the portal\'s hold alone would let a paused machine\'s runner be started or restarted');
+  assert.match(src, /this\.pauseStop\?\.update\(p\.paused, p\.detail\);\s*this\.lookAtRunners\(\);/, 'a pause and an unpause act at once');
+});
