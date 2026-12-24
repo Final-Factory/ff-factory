@@ -1,0 +1,1 @@
+- `fffctl user probe --browser views` (w10824): opens the hub's ledger, machines, chat and Settings on the running portal, times each, and fails on any browser error, so a web app release is checked live. CI runs the same check on its own portal.
