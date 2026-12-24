@@ -49,6 +49,10 @@ import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
 import { gitExecFile } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
+import { abandonedGitMode, markDaemonGit } from '../server/gitTree.ts';
+import { cmdlinePartialViewAsync } from './procView.ts';
+import { lightClones } from './gitLeftFiles.ts';
+import { AbandonedGitFinder, LOOK_EVERY_MS as GIT_LOOK_EVERY_MS, endGits, memoryOf } from './abandonedGit.ts';
 import { warmScopeProbes } from './linuxScope.ts';
 import { FF_LANDLOCK, makeOpenRootChildren, readLockArgs, writeLockArgs } from './writeLock.ts';
 import { ensureDaemonOnlyDirs, ensureReadBackDirs, judgeReadProbe, READ_PROBE_SCRIPT, readFenceMode, readFenceModeFile, readFenceOnHeld, readFenceProbeTargets, readRulesForNewRun, ownerSocketsAfterProbe, OWNER_SOCKET_PROBE_TIMEOUT_MS, sayOwnerSocketProbe, sayReadProbe, secretsDirs, loginFenceFiles, LOGIN_LABEL_ON_SYSTEM_DRIVE, SOCKET_PROBE_SCRIPT, writeReadFenceMode, type ReadFenceMode } from './readFence.ts';
@@ -1201,6 +1205,8 @@ export class Daemon {
   readonly reaper: UnityReaper;
   /** Ends what a stopped worker left running: game players, Xvfb, builds, servers (machine/leftovers.ts, w1196, w1197). */
   readonly leftovers: LeftoverReaper;
+  /** Finds git programs of this daemon that nothing waits on any more (machine/abandonedGit.ts, w11147). */
+  readonly abandonedGit?: AbandonedGitFinder;
   /** w5401: <slots>/zsh is written, so sandbox agents get ZDOTDIR (a real daemon on a Mac only). */
   private shellGroupsOn = false;
   /** w9136: remembers verified shell-group leaders across looks so orphaned leaders stay owned while forged ones are ignored. */
@@ -1841,6 +1847,24 @@ export class Daemon {
         alive: isAlive,
         sessionOf: async (pid) => (real ? (await readEnvs(platform, [pid])).get(pid)?.session : undefined),
         startedAt: (pids) => processStartTimes(pids),
+        log: (line) => log(line),
+      });
+    }
+    // A daemon with no install folder marks none of its git (below), so it has none to find.
+    if (real && cfg.root) {
+      this.abandonedGit = new AbandonedGitFinder({
+        platform,
+        root: cfg.root,
+        self: process.pid,
+        mode: () => abandonedGitMode(),
+        procs: () => pd.procs(),
+        partial: () => cmdlinePartialViewAsync(platform as NodeJS.Platform),
+        inspect: realInspect(platform),
+        envs: (pids, unread) => readEnvs(platform, pids, { git: true, ci: true, unread }),
+        memory: (pids) => memoryOf(platform, pids),
+        end: (gits) => endGits(platform, gits),
+        clones: async () => lightClones(this.light.dir() ?? ''),
+        now: () => Date.now(),
         log: (line) => log(line),
       });
     }
@@ -2725,7 +2749,7 @@ export class Daemon {
         inUse: (id) => this.lightNumberInUse(id),
         blocked: () => (this.hostOfUnknownFolder() ? 'an agent runs here whose folder is not known, so nothing more is judged left over' : undefined),
         sessionKept: (short) => [...this.wakes.keys()].some((s) => s.startsWith(short)) || [...this.entries.keys()].some((s) => s.startsWith(short) && this.sessionLive(s)) || this.lingeringHosts().some((l) => l.sessionId.startsWith(short)),
-        remove: (dir) => removeTree(dir, { run: (cmd, args) => run(cmd, args, { timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) }),
+        remove: (dir) => removeTree(dir, { run: (cmd, args, o) => run(cmd, args, { ...o, timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) }),
       });
     }
     this.pool = new SandboxPool(
@@ -4525,6 +4549,7 @@ export class Daemon {
     }
     // What stopped workers left running (w1196, w1197): looked at once a minute.
     // w1894: each look also feeds the person's-game watch (machine/personPlay.ts)
+    if (this.cfg.leftovers !== false && this.abandonedGit) this.timers.push(setInterval(this.timerFn('abandonedGit.tick', () => void this.abandonedGit!.tick()), GIT_LOOK_EVERY_MS));
     if (this.cfg.leftovers !== false) this.timers.push(setInterval(this.timerFn('leftovers.tick', () => void this.leftovers.tick().then(() => this.feedPersonPlay())), 15_000));
     // The ledger facts for a clean-up worker's deletes (w1379): written every 30 s, so a stale file means a daemon that is not running.
     this.timers.push(setInterval(this.timerFn('writeCleanupFacts', () => this.writeCleanupFacts()), 30_000));
@@ -7510,7 +7535,7 @@ export class Daemon {
               // good (LothDesktop's clones' lane held past an hour, the step not yet known); one cut off leaves its folder,
               // which pruneGone and make see and try again.
               removeTree: async (dir) => {
-                await removeTree(dir, { run: (cmd, args) => run(cmd, args, { timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) });
+                await removeTree(dir, { run: (cmd, args, o) => run(cmd, args, { ...o, timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) });
               },
               ...(this.sharedLock === 'on' ? { lockIn: (dst: string) => this.lockShared(dst) } : {}),
               // w8088 (review w8126 1): a cache folder whose sandbox is still on disk is never judged gone, whatever the list said
@@ -10148,6 +10173,9 @@ if (isMainModule(import.meta.filename)) {
   // w11174: a stopped worker's programs that run the daemon's own node: FF_NODE_ORPHANS=off|log|end (machine/nodeOrphans.ts).
   log(`node orphans: ${nodeOrphanMode()} (w11174)`);
   log(`probe guard: ${useProbeGuard(process.env.FF_PROBE_GUARD, (line) => log(line))} (w6784)`);
+  // w11147: the git helpers a timeout or a restart leaves behind: FF_ABANDONED_GIT=off|log|end (server/gitTree.ts).
+  markDaemonGit(cfg.root);
+  log(`abandoned git: ${abandonedGitMode()} (w11147)`);
   // A worker root (w513): agents and the scripts they run find the player slots (and the nightly history) in it.
   // w5501: a CARGO_HOME outside the root (the person's ~/.cargo on C:, where a Low worker's `cargo fetch` was refused) moves
   // to <root>/cache/cargo, seeded in the background from the old one, which is only read; one inside the root stays.

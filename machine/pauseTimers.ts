@@ -86,6 +86,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'reaper.tick': 'skip-when-paused-quiet',
   'procsBroker.tick': 'skip-when-paused-quiet',
   'leftovers.tick': 'skip-when-paused-quiet',
+  'abandonedGit.tick': 'skip-when-paused-quiet',
   'hostWatch.tick': 'skip-when-paused-quiet',
   refreshMcpScopes: 'skip-when-paused-quiet',
   syncHostEditors: 'skip-when-paused-quiet',
