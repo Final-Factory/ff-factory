@@ -84,6 +84,10 @@ export const ROLLOUT_LIMITS = {
    * it failed, each later one after twice the wait before it (10, 20, 40 min), so a slow computer has time to recover. */
   scanRetries: 3,
   scanRetryMs: 10 * 60_000,
+  /** w11146: a machine whose Claude check failed and that could not be put back is looked at again: the first time recheckMs
+   * after it, each later one after twice the wait before it (5, 10, 20 min), up to rechecks times in one rollout. */
+  rechecks: 3,
+  recheckMs: 5 * 60_000,
   /** w9199: a machine whose update job deferred because it slept (a laptop on battery) is sent the update again this much later. */
   asleepRetryMs: 15 * 60_000,
   /** w9562: a machine that refused an update/tools job because another update job is still running (e.g. a previous deploy's
@@ -142,6 +146,8 @@ export interface RolloutHost {
   childManaged?(id: string): boolean;
   /** The installer's form over the daemon's link, to the deployed commit: its update job's report (server/machines.ts linkUpdate). */
   linkUpdate?(id: string, form: 'update' | 'tools', commit: string, timeoutMs?: number): Promise<LinkUpdateReport>;
+  /** w11146: back over the daemon's link to the commit recorded for it (verifiedOf); machines.ts refuses any other. */
+  linkRollback?(id: string, commit: string): Promise<LinkUpdateReport>;
   /** Send the report to a person's orchestrator, or (no person) the dispatcher. */
   tell(person: Requester | undefined, text: string): void;
   /** Who asked for the deploy that verified at this time (epoch ms), if anyone did through the ops worker. */
@@ -193,6 +199,12 @@ export interface MachineOutcome {
   settingsChanged?: string[];
   /** A failed update left the machine offline and the installer was run again at the commit it ran before. */
   rollback?: 'ok' | 'failed';
+  /** w11146: why the rollback failed (or was not possible). */
+  rollbackError?: string;
+  /** w11146: its Claude check and its rollback both failed: when it was last looked at, and how often since. */
+  recheck?: { at: string; tries: number };
+  /** w11146: the check that failed first, on a machine that passed when it was looked at again. */
+  firstCheck?: string;
   at?: string;
   /** The main report named it as it was; a later change is then reported as a follow-up. */
   told?: boolean;
@@ -228,6 +240,12 @@ export interface RolloutState {
   reported?: boolean;
   /** w10137: set when the canary machine fails its update or Claude smoke check; remaining machines are halted. */
   halted?: { by: string; reason: string; at: string };
+  /**
+   * w11146: per machine, the last verified commit it passed a rollout on before this one: the one commit it may be put back
+   * on over its link. Written from this file's own outcomes when the next rollout starts (passedBefore), never from what a
+   * daemon says it ran, and kept over rollouts a machine missed or failed.
+   */
+  verified?: Record<string, string>;
   machines: Record<string, MachineOutcome>;
 }
 
@@ -268,6 +286,8 @@ export function timedRunText(bench: BenchState | undefined, at: number, now = Da
 }
 
 const SHA = /^[0-9a-f]{7,40}$/i;
+/** How the note of a machine skipped by a halt starts (w10137). */
+const HALTED = 'halted: canary ';
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
@@ -384,6 +404,24 @@ export class MachineRollout {
     this.snap.flushSync();
   }
 
+  /** w11146: the one earlier verified commit recorded for a machine, or undefined. */
+  verifiedOf(id: string): string | undefined {
+    const v = this.state.verified;
+    return v && Object.hasOwn(v, id) && FULL_SHA.test(v[id]) ? v[id] : undefined;
+  }
+
+  /**
+   * w11146: the record for the next rollout: the commit of the one that ends here for every machine it updated and checked
+   * ('ok'). One already on that commit ('current') was not checked by this rollout, so it only fills an empty record.
+   */
+  private passedBefore(): Record<string, string> {
+    const { sha, machines, verified } = this.state;
+    const out = { ...verified };
+    if (!sha || !FULL_SHA.test(sha)) return out;
+    for (const [id, o] of Object.entries(machines)) if ((o.status === 'ok' && o.smoke?.ok !== false) || (o.status === 'current' && !out[id])) out[id] = sha;
+    return out;
+  }
+
   /** A verified deploy's marker, taken once: a new rollout for its commit. */
   private takeVerified() {
     if (!fs.existsSync(this.marker)) return;
@@ -399,7 +437,7 @@ export class MachineRollout {
       const by = this.d.host.requesterOf(at);
       const tools = this.d.tools?.() !== false;
       this.benchSeen.clear();
-      this.state = { sha, previous: v?.previous || undefined, verifiedAt: new Date(at).toISOString(), ...(by ? { by } : {}), ...(tools ? { tools } : {}), machines: {} };
+      this.state = { sha, previous: v?.previous || undefined, verifiedAt: new Date(at).toISOString(), ...(by ? { by } : {}), ...(tools ? { tools } : {}), verified: this.passedBefore(), machines: {} };
       this.saveNow();
       console.log(`machine rollout: portal ${sha.slice(0, 9)} verified${by ? ` (deploy asked for by ${by.userId})` : ''}; updating the machines' daemons${tools ? ' and agent tools' : ''}`);
       this.d.onVerified?.(sha);
@@ -425,11 +463,13 @@ export class MachineRollout {
       const ordered = this.orderedMachines();
       const known = new Set(ordered.map((m) => m.id));
       for (const id of Object.keys(this.state.machines)) if (!known.has(id)) delete this.state.machines[id];
+      for (const id of Object.keys(this.state.verified ?? {})) if (!known.has(id)) delete this.state.verified![id];
       for (const m of ordered) {
         const o = (this.state.machines[m.id] ??= { status: 'pending' });
+        await this.recheckSmoke(m, o, sha);
         if (this.state.halted) {
           if (o.status === 'pending') {
-            Object.assign(o, { status: 'skipped', note: `halted: canary ${this.state.halted.by} failed (${clip(this.state.halted.reason, 160)})`, at: new Date(this.now()).toISOString() });
+            Object.assign(o, { status: 'skipped', note: `${HALTED}${this.state.halted.by} failed (${clip(this.state.halted.reason, 160)})`, at: new Date(this.now()).toISOString() });
           }
           continue;
         }
@@ -788,38 +828,130 @@ export class MachineRollout {
       ...(res.modelId ? { modelId: res.modelId } : {}),
       error: err,
     };
-    console.log(`machine rollout: ${m.id}: Claude smoke FAILED (${err}); rolling back to ${before?.slice(0, 9) ?? 'unknown'}`);
+    // w11146: over the link, to the commit the portal recorded for it, whatever its daemon said it ran.
+    const viaLink = this.viaLink(m.id);
+    const to = viaLink ? this.verifiedOf(m.id) : before;
+    console.log(`machine rollout: ${m.id}: Claude smoke FAILED (${err}); rolling back to ${to?.slice(0, 9) ?? 'unknown'}`);
     let rolledBack = false;
-    if (before && SHA.test(before) && !sameCommit(before, sha)) {
-      if (this.viaLink(m.id)) {
+    let why: string | undefined;
+    if (viaLink && !to) {
+      why = 'the portal has no record of an earlier verified commit for it';
+      o.rollback = 'failed';
+    } else if (to && SHA.test(to) && !sameCommit(to, sha)) {
+      if (viaLink) {
         try {
-          const rb = await host.linkUpdate!(m.id, 'update', before);
-          rolledBack = rb.ok;
-          o.rollback = rolledBack ? 'ok' : 'failed';
-        } catch {
-          o.rollback = 'failed';
+          if (!host.linkRollback) throw new Error('this portal sends no rollback over the link');
+          const rb = await host.linkRollback(m.id, to);
+          if (!rb.ok) why = rb.note ?? `its update job failed (exit ${rb.exit})`;
+          else {
+            const now = await this.daemonOn(m.id, to);
+            rolledBack = sameCommit(now, to);
+            if (!rolledBack) why = now ? `its daemon came back on ${now.slice(0, 12)}` : 'its daemon did not come back';
+          }
+        } catch (e) {
+          why = (e as Error).message;
         }
+        o.rollback = rolledBack ? 'ok' : 'failed';
       } else if (!this.isLinkOnly() && !host.noSsh?.(m.id)) {
         try {
-          const rb = await host.ssh(m.target, this.installCommand(m, sha, before), this.lim.installMs);
+          const rb = await host.ssh(m.target, this.installCommand(m, sha, to), this.lim.installMs);
           rolledBack = rb.code === 0 || (await this.waitOnline(m.id));
-          o.rollback = rolledBack ? 'ok' : 'failed';
-        } catch {
-          o.rollback = 'failed';
+          if (!rolledBack) why = `the installer ended with exit ${rb.code} and its daemon is offline`;
+        } catch (e) {
+          why = (e as Error).message;
         }
+        o.rollback = rolledBack ? 'ok' : 'failed';
       } else {
+        why = 'it takes no update over its link now, and none is sent over ssh';
         o.rollback = 'failed';
       }
-      if (rolledBack) o.after = host.daemon(m.id) ?? before;
+      if (rolledBack) o.after = host.daemon(m.id) ?? to;
     } else {
+      why = `the commit it ran before is ${to ? 'the deployed one' : 'not known'}`;
       o.rollback = 'failed';
+    }
+    if (!rolledBack) {
+      o.rollbackError = clip((why ?? 'no reason given').replace(/\s+/g, ' '), 400);
+      o.recheck = { at: new Date(this.now()).toISOString(), tries: 0 };
+      console.log(`machine rollout: ${m.id}: rollback to ${to?.slice(0, 9) ?? 'unknown'} FAILED (${o.rollbackError}); looked at again in ${Math.round(this.recheckWaitMs(0) / 60_000)} min`);
     }
     Object.assign(o, {
       status: 'failed',
       note: rolledBack
-        ? `Claude smoke check failed (${err}); rolled back to ${before?.slice(0, 9)}`
-        : `Claude smoke check failed (${err}); rollback to ${before?.slice(0, 9) ?? 'unknown'} failed`,
+        ? `Claude smoke check failed (${err}); rolled back to ${to?.slice(0, 9)}`
+        : `Claude smoke check failed (${err}); rollback to ${to?.slice(0, 9) ?? 'unknown'} failed`,
     });
+  }
+
+  /** w11146: how long after its nth look a machine is looked at again. */
+  private recheckWaitMs(tries: number): number {
+    return this.lim.recheckMs * 2 ** tries;
+  }
+
+  /**
+   * w11146: a machine whose Claude check failed and that could not be put back runs the new code all the same, and may be
+   * healthy: BEAST was, on 2026-12-24, and stayed recorded as failed. It is asked again while it is online, a few times
+   * (ROLLOUT_LIMITS.rechecks); nothing is installed and no daemon restarts. A pass corrects its outcome, and the canary's
+   * lifts the halt it caused, so the machines that halt skipped are updated. A check that was skipped proves nothing.
+   */
+  private async recheckSmoke(m: RolloutMachine, o: MachineOutcome, sha: string): Promise<void> {
+    const c = o.recheck;
+    const host = this.d.host;
+    if (!c || o.status !== 'failed' || !host.smokeClaude || c.tries >= this.lim.rechecks || this.now() - Date.parse(c.at) < this.recheckWaitMs(c.tries)) return;
+    // Not while its agent tools are being installed or a timed run holds it: both make it slow, and a check would slow the run.
+    if (!host.online(m.id) || !host.hello(m.id) || o.tools?.status === 'publishing' || this.heldBack(m.id)) return;
+    const runs = host.daemon(m.id);
+    if (!sameCommit(runs, sha)) {
+      delete o.recheck;
+      const to = this.verifiedOf(m.id);
+      if (!runs || !to || !sameCommit(runs, to)) return;
+      // Its rollback went through after the portal stopped waiting for it.
+      delete o.rollbackError;
+      Object.assign(o, { rollback: 'ok', after: runs, note: `Claude smoke check failed (${o.smoke?.error ?? 'unknown error'}); rolled back to ${to.slice(0, 9)}, seen later` });
+      delete o.told;
+      console.log(`machine rollout: ${m.id}: its rollback to ${to.slice(0, 9)} did go through`);
+      return;
+    }
+    let res: ClaudeSmokeResult;
+    try {
+      res = await host.smokeClaude(m.id);
+    } catch (e) {
+      res = { ok: false, error: (e as Error).message, durationMs: 0 };
+    }
+    c.tries++;
+    c.at = new Date(this.now()).toISOString();
+    const nth = `look ${c.tries} of ${this.lim.rechecks} after its failed check`;
+    if (!res.ok || res.skipped || !sameCommit(host.daemon(m.id), sha)) {
+      console.log(`machine rollout: ${m.id}: ${nth}: ${res.skipped ? 'the check was skipped' : `still failing (${res.error ?? 'its daemon changed meanwhile'})`}`);
+      this.save();
+      return;
+    }
+    console.log(`machine rollout: ${m.id}: ${nth}: Claude smoke OK (CLI ${res.cliVersion ?? '?'}, model ${res.modelId ?? '?'}); recorded as updated`);
+    o.firstCheck = o.smoke?.error ?? 'unknown error';
+    o.smoke = { ok: true, ...(res.cliVersion ? { cliVersion: res.cliVersion } : {}), ...(res.modelId ? { modelId: res.modelId } : {}) };
+    for (const k of ['recheck', 'rollback', 'rollbackError', 'note', 'told'] as const) delete o[k];
+    Object.assign(o, { status: 'ok', after: host.daemon(m.id), at: c.at });
+    if (o.tools?.status === 'skipped') delete o.tools; // skipped for the failure this corrects: they come now
+    if (this.state.halted?.by === m.id) {
+      delete this.state.halted;
+      console.log(`machine rollout: the halt after canary ${m.id} is lifted; the machines it skipped are updated`);
+      for (const x of Object.values(this.state.machines)) {
+        if (x.status !== 'skipped' || !x.note?.startsWith(HALTED)) continue;
+        x.status = 'pending';
+        for (const k of ['note', 'told', 'at'] as const) delete x[k];
+      }
+    }
+    this.save();
+  }
+
+  /** The commit a machine's daemon says it runs, waiting a little for its hello to name `sha`. */
+  private async daemonOn(id: string, sha: string): Promise<string | undefined> {
+    let now = this.d.host.daemon(id);
+    for (let i = 0; !sameCommit(now, sha) && i < 6; i++) {
+      await this.sleep(Math.min(5_000, this.lim.settleMs));
+      now = this.d.host.daemon(id);
+    }
+    return now;
   }
 
   /**
@@ -845,6 +977,7 @@ export class MachineRollout {
     const agentsBefore = host.agents(m.id);
     Object.assign(o, { status: 'updating', note: undefined, before, agentsBefore: agentsBefore.length });
     delete o.scanTimeout?.update; // this try's own outcome says it again
+    for (const k of ['smoke', 'rollback', 'rollbackError', 'recheck', 'firstCheck'] as const) delete o[k];
     this.save();
     console.log(`machine rollout: updating ${m.id} (${before ?? 'unknown'} -> ${sha.slice(0, 9)}; ${agentsBefore.length} agent(s) alive${this.viaLink(m.id) ? "; over its daemon's link" : ''})`);
     if (!FULL_SHA.test(sha)) Object.assign(o, { status: 'failed', note: `the verified commit "${sha}" is not a full 40-character sha, so no installer can be pinned to it; nothing was changed` });
@@ -853,11 +986,13 @@ export class MachineRollout {
     if (o.status === 'ok') await this.checkEnded(m.id, o, sha);
     if (o.status === 'ok' && this.d.host.smokeClaude) await this.verifyClaudeSmoke(m, o, sha, before);
     o.at = new Date(this.now()).toISOString();
-    if (o.status === 'failed' && DISK_FULL.test([o.note, ...(o.summary ?? [])].join('\n'))) {
+    // A failed Claude check (w11146) is no failed update: it is looked at again (recheckSmoke), not sent again.
+    const checkFailed = o.smoke?.ok === false;
+    if (o.status === 'failed' && !checkFailed && DISK_FULL.test([o.note, ...(o.summary ?? [])].join('\n'))) {
       o.diskFull = { at: o.at, retries: o.diskFull?.retries ?? 0 };
       if (o.diskFull.retries < this.lim.diskFullRetries) o.note = `${o.note}; its disk was full: sent again by itself once the disk is back over its warning line`;
-    } else if (o.status !== 'failed') delete o.diskFull;
-    if (o.status === 'failed' && CUT_DOWNLOAD.test(o.note ?? '')) {
+    } else if (o.status !== 'failed' || checkFailed) delete o.diskFull;
+    if (o.status === 'failed' && !checkFailed && CUT_DOWNLOAD.test(o.note ?? '')) {
       o.cutDownload = { at: o.at, retries: o.cutDownload?.retries ?? 0 };
       o.note = `${o.note}; ${this.cutNext(o.cutDownload.retries)}`;
     }
@@ -1060,14 +1195,14 @@ export class MachineRollout {
     const limits = o.status === 'ok' || o.status === 'failed' ? (o.settingsChanged?.length ? ` SETTINGS CHANGED although none was asked for: ${o.settingsChanged.join('; ')}.` : ' Limits unchanged.') : '';
     const smoke = o.smoke && !o.smoke.skipped
       ? o.smoke.ok
-        ? ` Claude smoke: CLI ${o.smoke.cliVersion ?? '?'} (${o.smoke.modelId ?? '?'}).`
+        ? ` Claude smoke: CLI ${o.smoke.cliVersion ?? '?'} (${o.smoke.modelId ?? '?'}).${o.firstCheck ? ` Its first check failed (${o.firstCheck}); looked at again, it passed, so it is recorded as updated and nothing was put back.` : ''}`
         : ` Claude smoke FAILED (${o.smoke.error ?? 'unknown error'}).`
       : '';
     const commits = o.before || o.after ? ` ${o.before?.slice(0, 9) ?? '?'} → ${o.after?.slice(0, 9) ?? '?'}.` : '';
     const head =
       o.status === 'ok' ? `updated.${commits}${smoke}${limits}${agents}`
       : o.status === 'current' ? `already on the deployed commit (${o.after?.slice(0, 9) ?? 'unknown'}); its daemon was left alone.`
-      : o.status === 'failed' ? `FAILED: ${o.note}.${commits}${smoke}${limits}${agents}${o.rollback ? ` Rollback: ${o.rollback}.` : ''}`
+      : o.status === 'failed' ? `FAILED: ${o.note}.${commits}${smoke}${limits}${agents}${o.rollback ? ` Rollback: ${o.rollback}${o.rollbackError ? ` (${o.rollbackError})` : ''}.` : ''}${o.recheck && o.recheck.tries < this.lim.rechecks ? ` It is looked at again in ${Math.round(this.recheckWaitMs(o.recheck.tries) / 60_000)} min, up to ${this.lim.rechecks} times.` : ''}`
       : o.status === 'skipped' ? `skipped: ${o.note}.`
       : o.status === 'updating' ? 'updating now.'
       : o.held ? `waiting: ${o.note}.`
@@ -1101,7 +1236,7 @@ export class MachineRollout {
     }
     const fresh = entries.filter(([, o]) => !o.told && settled(o));
     if (!fresh.length) return;
-    this.send(`[machine updates] Follow-up for portal ${s.sha.slice(0, 9)}: ${fresh.length === 1 ? 'a machine that was offline or held back' : 'machines that were offline or held back'} now settled.\n${fresh.map(([id, o]) => this.line(id, o)).join('\n')}\n${tail}`);
+    this.send(`[machine updates] Follow-up for portal ${s.sha.slice(0, 9)}: ${fresh.length === 1 ? 'a machine that was offline or held back' : 'machines that were offline or held back'} now settled${fresh.some(([, o]) => o.firstCheck) ? ', or a failed check that passed when looked at again' : ''}.\n${fresh.map(([id, o]) => this.line(id, o)).join('\n')}\n${tail}`);
     for (const [, o] of fresh) o.told = true;
     this.save();
   }

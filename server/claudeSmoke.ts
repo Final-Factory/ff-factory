@@ -16,8 +16,16 @@ export const CLAUDE_SMOKE_MODEL_DEFAULT = 'sonnet';
 /** Default end-to-end timeout for a smoke session (ms). */
 export const CLAUDE_SMOKE_TIMEOUT_MS = 60_000;
 
-/** Version-probe timeout for `claude --version` (ms). */
-const VERSION_TIMEOUT_MS = 15_000;
+/**
+ * How long each try of `claude --version` may take (ms, w11146). It was one try of 15 s: on 2026-12-24 BEAST's check failed
+ * 17 s after its update job ended (very likely that limit: the program and the computer were fine), and it was recorded as a
+ * failed update. The first run of a new ~200 MB program is read from disk and scanned by the virus scanner, beside whatever
+ * else the computer does. Only a time-out is tried again: a program that is missing, corrupt or exits non-zero fails at once.
+ */
+export const CLAUDE_VERSION_TRIES_MS: readonly number[] = [30_000, 60_000];
+
+/** The most the version check takes; who waits for a smoke check allows this beside the session's own limit (machines.ts smokeClaude). */
+export const CLAUDE_VERSION_BUDGET_MS = CLAUDE_VERSION_TRIES_MS.reduce((a, b) => a + b, 0);
 
 export interface ClaudeSmokeResult {
   ok: boolean;
@@ -48,6 +56,8 @@ export interface ClaudeSmokeOptions {
   sdkModulePath?: string;
   /** End-to-end timeout in ms (default: 60s). */
   timeoutMs?: number;
+  /** The time limit of each try of `claude --version` (tests; default CLAUDE_VERSION_TRIES_MS). */
+  versionTriesMs?: readonly number[];
   /** Injectable query function for tests. */
   queryFn?: SmokeQueryFn;
   /** Injectable version command runner for tests. */
@@ -73,6 +83,13 @@ export function installedSdkVersion(rootDir: string = DEFAULT_ROOT): string | un
   } catch {
     return undefined;
   }
+}
+
+/** The first line a program printed itself: run() puts Node's own "Command failed: ..." where a program printed no error. */
+function programSaid(r: RunResult): string {
+  const line = (s: string) => s.trim().split(/\r?\n/)[0].slice(0, 300);
+  const err = line(r.stderr);
+  return err && !err.startsWith('Command failed:') ? err : line(r.stdout);
 }
 
 let cachedLinuxMusl: boolean | undefined;
@@ -166,13 +183,25 @@ export async function runClaudeSmoke(opts: ClaudeSmokeOptions = {}): Promise<Cla
 
   let cliVersion: string | undefined;
   try {
-    const ver = await runVer(exe, ['--version'], { timeoutMs: VERSION_TIMEOUT_MS, env });
-    if (ver.code !== 0) {
-      const detail = (ver.stderr || ver.stdout).trim().split(/\r?\n/)[0] || `exit ${ver.code}`;
+    const tries = opts.versionTriesMs ?? CLAUDE_VERSION_TRIES_MS;
+    let ver!: RunResult;
+    let timedOutTries = 0;
+    for (const timeoutMs of tries) {
+      const t0 = now();
+      ver = await runVer(exe, ['--version'], { timeoutMs, env });
+      // One that ends itself with an exit code when it is stopped at the limit (a SIGTERM handler) timed out all the same.
+      if (!ver.timedOut && (ver.code === 0 || now() - t0 < timeoutMs)) break;
+      timedOutTries++;
+    }
+    const timedOut = timedOutTries === tries.length;
+    if (timedOut || ver.code !== 0) {
+      const said = programSaid(ver);
       return {
         ok: false,
         ...(sdkVersion ? { sdkVersion } : {}),
-        error: `claude --version failed (${detail})`,
+        error: timedOut
+          ? `claude --version timed out after ${tries.map((ms) => `${Math.round(ms / 1000)} s`).join(', then after ')} (${said ? `it said: ${said}` : 'it printed nothing'})`
+          : `claude --version failed (${said || `exit ${ver.code}`})`,
         durationMs: Math.max(0, now() - started),
       };
     }

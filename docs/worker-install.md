@@ -615,6 +615,29 @@ with no ssh at all), and `scripts/worker/test/link-e2e.ts` on CI's real Windows 
 real installer, supervisor, daemon and job, an update, one whose daemon exits at start and is put back by its job, a
 restart and an unload.
 
+### The check after an update, its rollback and the second look (w11146)
+
+After a verified deploy's update the rollout (`server/machineRollout.ts`) has the machine's daemon run the pinned Claude Code
+CLI once (`server/claudeSmoke.ts`: `claude --version`, then a one-turn session). On 2026-12-24 BEAST was recorded as failed
+and not put back while it was healthy, on the new code. Since w11146:
+
+- **A slow first run is no failure.** `claude --version` gets 30 s, then one more try of 60 s (`CLAUDE_VERSION_TRIES_MS`; it
+  was one try of 15 s). Only a time-out is tried again: a program that is missing, corrupt or exits non-zero fails at once. The
+  error says which it was: "timed out after 30 s, then after 60 s" with what the program said, or its own error and exit code.
+- **A rollback over the link sends one commit only.** The portal keeps, per machine, the last verified commit that machine
+  passed a rollout on (`verified` in the rollout's own state file, `verifiedOf`), written from the portal's own outcomes when
+  the next rollout starts and never from what a daemon says it ran. A machine that failed, was offline or was skipped keeps its
+  older record; one found already on the commit only fills an empty record. `UpdateBundles.prepareRollback` refuses any commit
+  that is not exactly that record, in full, and an earlier commit of the portal's own code; every other request still gets HEAD
+  or nothing. The daemon's own check that the commit is on GitHub's `main` is unchanged. The bundle is made in a scratch
+  repository that borrows the portal's objects, so the portal's checkout never moves. It puts back code only: a rollback with
+  agent tools or settings is refused.
+- **A rollback that did not run says why**: "Rollback: failed (<reason>)" in the report and the portal's log.
+- **The second look.** A machine whose check and rollback both failed is checked again 5 minutes later, then after 10 and 20
+  more (`ROLLOUT_LIMITS.recheckMs`, `rechecks`), while it is online and no timed run holds it. Nothing is installed or
+  restarted. A pass records it as updated, naming the first failure; the canary's pass also lifts the halt it caused, so the
+  machines that halt skipped are updated. After the third failing look it stays failed.
+
 ### The tailnet (w1592)
 
 Since w1596 a PC that joins with a code needs nothing here: the portal updates it over its daemon's link. The block below is

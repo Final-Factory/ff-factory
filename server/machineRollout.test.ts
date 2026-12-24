@@ -107,6 +107,13 @@ function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: bo
       if (r.throws) throw r.notReached ? new UpdateNotReached(r.throws) : r.scanTimedOut ? new UpdateScanTimedOut(r.throws) : new Error(r.throws);
       return { id: 'j', form, commit, ok: true, exit: 0, log: '', at: '', ...r.report };
     },
+    linkRollback: async (id, commit) => {
+      linkCalls.push({ id, form: 'rollback', commit });
+      const r = find(id).linkRun!('update', commit);
+      if (r.after) Object.assign(find(id), r.after);
+      if (r.throws) throw new Error(r.throws);
+      return { id: 'j', form: 'update', commit, ok: true, exit: 0, log: '', at: '', ...r.report };
+    },
     tell: (to, text) => told.push({ to, text }),
     requesterOf: () => o.requester,
     timedRun: (id) => find(id).timed,
@@ -123,7 +130,9 @@ function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: bo
   const make = () =>
     new MachineRollout({ host, dataDir: dir, enabled: () => o.enabled !== false, tools: () => o.tools !== false, now: () => clock, sleep: async (ms) => void (clock += ms), limits: { settleMs: 10_000, graceMs: 10 * 60_000, ...o.limits } });
   const verify = (sha = NEW, at = clock) => fs.writeFileSync(path.join(dir, VERIFIED_FILE), JSON.stringify({ sha, previous: OLD, at: new Date(at).toISOString() }));
-  return { dir, calls, toolCalls, told, linkCalls, make, verify, advance: (ms: number) => void (clock += ms), setHello: (ids: string[]) => ((adopted = new Set(ids)), (helloAt = clock + 1)), find };
+  /** An earlier rollout, of `sha`, that every machine passed: the portal's own record of what each ran last (w11146). */
+  const passed = (sha = OLD) => fs.writeFileSync(path.join(dir, ROLLOUT_FILE), JSON.stringify({ sha, reported: true, machines: Object.fromEntries(machines.map((m) => [m.id, { status: 'ok', told: true }])) }));
+  return { dir, passed, calls, toolCalls, told, linkCalls, make, verify, advance: (ms: number) => void (clock += ms), setHello: (ids: string[]) => ((adopted = new Set(ids)), (helloAt = clock + 1)), find };
 }
 
 test('a verified deploy updates every online machine with the installer, naming no setting, and reports once to whoever asked', async () => {
@@ -1134,6 +1143,7 @@ test('w10137: when canary (lothdesktop) fails Claude smoke check, it rolls back 
     smoke: () => ({ ok: true, cliVersion: '2.1.999', modelId: 'claude-sonnet-5-6', durationMs: 40 }),
   });
   const w = world([beast, loth], { tools: false, requester: LOTH });
+  w.passed();
   w.verify();
   const r = w.make();
   await r.tick();
@@ -1161,6 +1171,7 @@ test('w10137: when a non-canary machine fails Claude smoke check, it rolls back 
     smoke: () => ({ ok: false, error: 'macOS binary failed', durationMs: 30 }),
   });
   const w = world([loth, m5], { tools: false });
+  w.passed();
   w.verify();
   const r = w.make();
   await r.tick();
@@ -1267,4 +1278,153 @@ test('w10940: a tools run whose scan timed out is sent again on its own; an upda
   assert.equal(updates, 2);
   assert.match(r.state.machines.m3.note ?? '', /some other reason/);
   r.close();
+});
+
+// w11146: BEAST 2026-12-24 18:23Z: its first `claude --version` was slow, the rollback was refused by the portal itself, and
+// a healthy computer stayed recorded as failed with no reason for the rollback.
+const slowSmoke = (over: Partial<FakeMachine> = {}, passFrom = 2, id = 'beast') => {
+  let n = 0;
+  return mac(id, {
+    platform: 'win32',
+    root: 'F:\\ffw',
+    linkRun: (_f, commit) => (commit === OLD ? { throws: 'the bundle could not be made' } : { after: { online: true, daemon: commit.slice(0, 7) } }),
+    smoke: () => (++n >= passFrom ? { ok: true, cliVersion: '2.1.358', modelId: 'claude-sonnet-5-6', durationMs: 9 } : { ok: false, error: 'claude --version timed out after 30 s, then after 60 s (it printed nothing)', durationMs: 90_000 }),
+    ...over,
+  });
+};
+
+test('w11146: a rollback that cannot run says why in the report', async () => {
+  const w = world([slowSmoke()], { tools: false });
+  w.passed();
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(r.state.machines.beast.rollback, 'failed');
+  assert.match(w.told[0].text, /- beast: FAILED: Claude smoke check failed \(claude --version timed out.*Rollback: failed \(the bundle could not be made\)/);
+  assert.match(w.told[0].text, /looked at again in 5 min/i);
+});
+
+test('w11146: after a failed check and a failed rollback the computer is looked at again, and a healthy one is recorded as updated', async () => {
+  const w = world([slowSmoke()], { tools: false });
+  w.passed();
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(r.state.machines.beast.status, 'failed');
+  w.advance(4 * MIN);
+  await r.tick();
+  assert.equal(r.state.machines.beast.status, 'failed', 'too soon');
+  w.advance(2 * MIN);
+  await r.tick();
+  const o = r.state.machines.beast;
+  assert.equal(o.status, 'ok');
+  assert.equal(o.smoke?.ok, true);
+  assert.equal(o.rollback, undefined);
+  assert.equal(o.note, undefined);
+  assert.equal(w.linkCalls.filter((c) => c.form === 'update').length, 1, 'nothing was installed again');
+  assert.equal(w.told.length, 2);
+  assert.match(w.told[1].text, /- beast: updated\..*first check failed.*timed out.*passed/s);
+  await r.tick();
+  assert.equal(w.told.length, 2, 'told once');
+});
+
+test('w11146: a computer still broken is looked at three times (5, 10 and 20 min apart) and stays failed; an offline one waits', async () => {
+  let checks = 0;
+  const m = slowSmoke({ smoke: () => (checks++, { ok: false, error: 'broken', durationMs: 1 }) });
+  const w = world([m], { tools: false });
+  w.passed();
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(checks, 1);
+  m.online = false;
+  w.advance(6 * MIN);
+  await r.tick();
+  assert.equal(checks, 1, 'offline: not asked, and no try is used up');
+  m.online = true;
+  for (const [min, want] of [[0, 2], [6, 2], [5, 3], [15, 3], [6, 4], [60, 4], [600, 4]]) {
+    w.advance(min * MIN);
+    await r.tick();
+    assert.equal(checks, want, `after ${min} more min`);
+  }
+  assert.equal(r.state.machines.beast.status, 'failed');
+  assert.equal(w.told.length, 1, 'nothing new to tell');
+});
+
+test('w11146: a skipped check proves nothing, and a computer no longer on the deployed commit is not called updated', async () => {
+  let n = 0;
+  const m = slowSmoke({ smoke: () => (++n === 1 ? { ok: false, error: 'x', durationMs: 1 } : { ok: true, skipped: true, durationMs: 0 }) });
+  const w = world([m], { tools: false });
+  w.passed();
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  w.advance(6 * MIN);
+  await r.tick();
+  assert.equal(n, 2);
+  assert.equal(r.state.machines.beast.status, 'failed');
+  m.daemon = OLD.slice(0, 7);
+  w.advance(11 * MIN);
+  await r.tick();
+  assert.equal(n, 2, 'another commit runs: no check');
+  assert.equal(r.state.machines.beast.status, 'failed');
+  assert.equal(r.state.machines.beast.rollback, 'ok', 'it did go back, later than the portal waited');
+  assert.equal(r.state.machines.beast.after, OLD.slice(0, 7));
+});
+
+test('w11146: a canary that passes when looked at again lifts its halt, and the others are updated', async () => {
+  const beast = mac('beast', { linkRun: (_f, commit) => ({ after: { online: true, daemon: commit.slice(0, 7) } }), smoke: () => ({ ok: true, durationMs: 1 }) });
+  const w = world([beast, slowSmoke({}, 2, 'lothdesktop')], { tools: false });
+  w.passed();
+  w.verify();
+  let r = w.make();
+  await r.tick();
+  assert.equal(r.state.machines.beast.status, 'skipped');
+  // The state survives a portal restart.
+  await r.idle();
+  r.close();
+  r = w.make();
+  w.advance(6 * MIN);
+  await r.tick();
+  assert.equal(r.state.halted, undefined);
+  assert.equal(r.state.machines.lothdesktop.status, 'ok');
+  assert.equal(r.state.machines.beast.status, 'ok');
+  assert.match(w.told.at(-1)!.text, /- beast: updated/);
+});
+
+test("w11146: the commit a computer goes back to is the portal's own record, never the daemon's word", async () => {
+  const LIE = 'e'.repeat(40);
+  const back: string[] = [];
+  const m = mac('beast', { daemon: LIE, linkRun: (_f, commit) => (back.push(commit), { after: { online: true, daemon: commit.slice(0, 7) } }), smoke: () => ({ ok: false, error: 'broken', durationMs: 1 }) });
+  const w = world([m], { tools: false });
+  w.passed();
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.deepEqual(back, [NEW, OLD]);
+  assert.equal(r.verifiedOf('beast'), OLD, 'a failed computer keeps its record');
+  // With no record nothing is sent, and the report says so.
+  const w2 = world([mac('beast', { daemon: LIE, linkRun: (_f, commit) => ({ after: { online: true, daemon: commit.slice(0, 7) } }), smoke: () => ({ ok: false, error: 'broken', durationMs: 1 }) })], { tools: false });
+  w2.verify();
+  const r2 = w2.make();
+  await r2.tick();
+  assert.equal(w2.linkCalls.length, 1);
+  assert.match(w2.told[0].text, /Rollback: failed \(the portal has no record of an earlier verified commit/);
+});
+
+test('w11146: the record moves on only when a computer passed a rollout: not when it failed, was offline or its check failed', async () => {
+  const third = 'd'.repeat(40);
+  const ok = mac('a', { linkRun: (_f, commit) => ({ after: { online: true, daemon: commit.slice(0, 7) } }), smoke: () => ({ ok: true, durationMs: 1 }) });
+  const bad = mac('b', { linkRun: (_f, commit) => ({ after: { online: true, daemon: commit.slice(0, 7) } }), smoke: () => ({ ok: false, error: 'x', durationMs: 1 }) });
+  const off = mac('c', { online: false });
+  const w = world([ok, bad, off], { tools: false });
+  w.passed();
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(r.verifiedOf('a'), OLD, 'during the rollout: the one before it');
+  w.verify(third);
+  await r.tick();
+  assert.deepEqual(['a', 'b', 'c'].map((id) => r.verifiedOf(id)), [NEW, OLD, OLD]);
+  assert.equal(r.verifiedOf('nobody'), undefined);
 });
