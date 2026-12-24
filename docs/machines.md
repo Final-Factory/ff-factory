@@ -2463,6 +2463,8 @@ state like a drain, so it survives portal restarts), wins over the default (an `
 it (a worker there resumes elsewhere only when its own work is barred, as below). `machine_settings` with only a machine
 reads them back, and `list_machines` shows a `work settings` line for every computer: each setting on or off, and who set
 it, when and why, or `(default: ...)`.
+The same tool sets how many ffu build slots a computer has: setting `ffuBuildSlots`, value 1 to 4 or `default` (4), kept as
+`Machine.ffuSlotCount` (w10899; [ffu-sandboxes.md](ffu-sandboxes.md), "How many slots a computer has is a live setting").
 
 Where they apply (`barredWorkOf` checks noBuildWork, then noGpuWork, then noLoadTests; `kindBarOf` for a kind of work):
 game room (`busyReasons`: noBuildWork or noGpuWork), `unfitWhy` (the capacity lines and room fit), timed placement and the
