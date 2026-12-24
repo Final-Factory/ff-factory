@@ -9894,7 +9894,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
 
   /** w10894: machine `id`'s agents and FFU slots for the page, from the row placement decides on. Undefined without a pool. */
   pageCapacity(id: string): ComputerCapacity | undefined {
-    const p = this.placesWork(id)[0];
+    // The same once-per-pass memos places() uses: every machine's heartbeat comes here.
+    const p = this.withPlacesOnce(() => this.placeAgain.withClaimsMemo(() => this.placesWork(id)[0]));
     const prefs = this.placement();
     return p && capacityOf(p, holdOf({ ...prefs, minPriority: undefined }).get(id));
   }

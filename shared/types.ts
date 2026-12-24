@@ -803,6 +803,8 @@ export interface MachineStats extends HostStats {
 export interface ComputerCapacity {
   agents: { used: number; limit: number; why?: string };
   ffuWhy?: string;
+  /** Ffu build slots a new worker could take now: fewer than are free on low disk, or while started workers have yet to take theirs. */
+  ffuTake?: number;
 }
 
 /** w8913 S4: another project's agents on a machine, for one viewer: `project` and `cap` only with a grant to it. */

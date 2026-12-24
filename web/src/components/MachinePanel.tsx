@@ -164,7 +164,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
           <div className="unity-bar">
             <Chip tone={machineTone(m)}>{machineLabel(m)}</Chip>
             <span className="dim small ellipsis">
-              {m.online ? computer && agentsLine(computer) : seen}
+              {m.online ? ((computer && agentsLine(computer)) ?? `${live + here.filter((s) => s.kind === 'standing' && midTurn(s.status)).length} agents running`) : seen}
               {m.statusDetail && m.status === 'ready' ? ` · ${m.statusDetail}` : ''}
             </span>
           </div>

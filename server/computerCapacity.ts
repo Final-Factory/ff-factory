@@ -8,6 +8,7 @@ import type { ComputerCapacity } from '../shared/types.ts';
 function barOf(p: Computer, hold: string | undefined): string | undefined {
   if (hold) return 'on hold';
   if (p.fenceFailed) return 'worker fence failed';
+  if (p.noBuildWork) return 'takes no build work'; // w8420: placement picks it for no work at all
   if (p.midTurn >= p.maxAgents) return undefined;
   const why = agentBusyReasons(p)[0];
   if (!why) return undefined;
@@ -16,17 +17,17 @@ function barOf(p: Computer, hold: string | undefined): string | undefined {
 
 /** Why its ffu build slots that nobody holds take no new FFU worker now, in a few words, or undefined. */
 function ffuBarOf(p: Computer, bar: string | undefined): string | undefined {
-  if (p.noBuildWork) return 'takes no build work';
   if (bar) return bar;
   if (p.midTurn >= p.maxAgents) return 'no agent slot free';
   if (p.cargoShort) return 'low disk';
   if (!p.ffuSlotsFull) return undefined;
   if (/\bGB\b|disk admission/.test(p.ffuSlotsFull)) return 'low disk';
-  return p.ffuPlaced ? 'workers already started take them' : undefined;
+  // The rest: slots started workers are about to take, or released ones their daemon does not hand out yet (still written to).
+  return /hold none yet/.test(p.ffuSlotsFull) ? 'workers already started take them' : 'not ready to take yet';
 }
 
 export function capacityOf(p: Computer, hold?: string): ComputerCapacity {
   const bar = barOf(p, hold);
   const ffuBar = ffuBarOf(p, bar);
-  return { agents: { used: p.midTurn, limit: p.maxAgents, ...(bar ? { why: bar } : {}) }, ...(ffuBar ? { ffuWhy: ffuBar } : {}) };
+  return { agents: { used: p.midTurn, limit: p.maxAgents, ...(bar ? { why: bar } : {}) }, ...(ffuBar ? { ffuWhy: ffuBar } : {}), ...(p.ffuSlotsFree !== undefined ? { ffuTake: p.ffuSlotsFree } : {}) };
 }

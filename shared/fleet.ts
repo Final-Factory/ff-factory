@@ -439,7 +439,7 @@ export function playerText(p: PlayerSeen): string {
 export function agentsLine(c: FleetComputer): string | undefined {
   const m = c.machine ?? c.daemon;
   const a = c.capacity?.agents;
-  if (!m || (!a && !m.sandboxRoot)) return undefined;
+  if (!m || m.playOnly?.trim() || (!a && !m.sandboxRoot)) return undefined;
   if (!m.online) return `Agents: offline${m.agentLimit !== undefined ? `, limit ${m.agentLimit}` : ''}`;
   if (!a) return `Agents: not counted yet${m.agentLimit !== undefined ? `, limit ${m.agentLimit}` : ''}`;
   return `Agents: ${a.used} used, ${Math.max(0, a.limit - a.used)} available of ${a.limit}${a.why ? ` · ${a.why}` : ''}`;
@@ -450,7 +450,7 @@ export function agentLimitHint(c: FleetComputer): string | undefined {
   const a = c.capacity?.agents;
   if (!a) return undefined;
   if (a.used > a.limit) return `Over its limit of ${a.limit}: nothing new starts until fewer than ${a.limit} run. Nobody is stopped.`;
-  return a.why ? `Every agent at work takes one slot. No new one starts now: ${a.why}.` : 'Every agent at work takes one slot.';
+  return a.why ? `Each agent at work in its sandboxes and agent folders takes one slot. No new one is placed there now: ${a.why}.` : 'Each agent at work in its sandboxes and agent folders takes one slot.';
 }
 
 /** "FFU build slots: 1 of 4 held, 3 free" (w10894), with why the free ones take no new worker. Undefined without a slot report. */
@@ -460,6 +460,8 @@ export function ffuLine(c: FleetComputer): string | undefined {
   const held = c.ffu.holders.length;
   if (held > max) return `FFU build slots: ${held} held, limit ${max}`;
   const free = max - held;
-  const why = c.capacity?.ffuWhy;
-  return `FFU build slots: ${held} of ${max} held${free ? `, ${free} free${why ? ` · ${why}` : ''}` : ''}`;
+  const take = c.capacity?.ffuTake;
+  const why = c.capacity?.ffuWhy ?? (take !== undefined && take < free ? `only ${take} can be taken now` : undefined);
+  const stale = c.ffu.report.slots.filter((s) => s.holder && s.stale).length;
+  return `FFU build slots: ${held} of ${max} held${stale ? ` (${stale} may be taken over)` : ''}${free ? `, ${free} free${why ? ` · ${why}` : ''}` : ''}`;
 }

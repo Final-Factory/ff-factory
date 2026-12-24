@@ -66,6 +66,17 @@ test('w10894: free FFU slots that take no new worker say why', () => {
   assert.equal(why({ memTotalBytes: 100, memUsedBytes: 99 }), 'low memory');
   assert.equal(why({ midTurn: 5 }), 'no agent slot free');
   assert.equal(why({ ffuPlaced: 1, ffuSlotsFull: 'its 1 ffu build slot to take goes to the 1 FFU worker there that hold none yet' }), 'workers already started take them');
+  assert.equal(why({ ffuSlotsFull: 'all 2 of its ffu build slots are held (up to 2), so a new FFU worker there waits for one (w7548)' }), 'not ready to take yet', 'released, still written to');
+  assert.equal(ffuLine(pane(capacityOf(row({ ffuSlotsFree: 1 })), report(1, 1, 4))), 'FFU build slots: 1 of 4 held, 3 free · only 1 can be taken now', 'no room on disk to make the others');
+  assert.equal(ffuLine(pane(capacityOf(row({ ffuSlotsFree: 1 })), report(1, 2))), 'FFU build slots: 1 of 2 held, 1 free');
+});
+
+test('w10894: a held slot that may be taken over, a computer with no build work, and a play-only one', () => {
+  const r = report(2, 2);
+  r.slots[0].stale = 'its worker stopped' as never;
+  assert.equal(ffuLine(pane(capacityOf(row()), r)), 'FFU build slots: 2 of 2 held (1 may be taken over)');
+  assert.equal(agentsLine(pane(capacityOf(row({ noBuildWork: 'lothsahn: no builds' })))), 'Agents: 3 used, 2 available of 5 · takes no build work');
+  assert.equal(agentsLine(pane(undefined, undefined, { playOnly: 'a player' })), undefined);
 });
 
 test('w10894: the page gets the count and limit placement uses, and a changed limit at once', async (t) => {
