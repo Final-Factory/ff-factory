@@ -29,7 +29,7 @@ import { evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceV
 import { pairDelivers, partOfIdsIn, reportDelivers, requestIdsIn, stillOpenIn } from './ledgerRules.ts';
 import { isOpen } from './work.ts';
 import { GAME_REPO } from './pairRuns.ts';
-import { diskWaitIn, handUpClosedRef, handUpWaitRef, lastOpenLine, personWaitIn, personWaitOn, portalWaitIn, reportAt, requestWaitOf, siblingWaitOf } from '../shared/workState.ts';
+import { diskWaitIn, handUpClosedRef, handUpWaitRef, lastOpenLine, personWaitIn, personWaitOn, portalWaitIn, reportAt, requestWaitOf, siblingWaitOf, type WorkLive } from '../shared/workState.ts';
 import type { SessionInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
 import type { RoomNow } from './placement.ts';
 import { steamShortIn } from '../shared/capacity.ts';
@@ -107,6 +107,8 @@ export interface BlockerWatchDeps {
   queued?: (sessionId: string) => boolean;
   /** Whether a session's wake_me check-in is pending (w2422: a worker that will come back by itself is left be). */
   checkInPending?: (sessionId: string) => boolean;
+  /** The live state list_work shows for these requests (Agents.workLive, w11288). */
+  workLive?: (of: readonly WorkItem[]) => ReadonlyMap<string, WorkLive>;
   /** The commit the portal runs. */
   portalSha?: () => string | undefined;
   /** The commit a machine's daemon runs. */
@@ -407,7 +409,8 @@ export class BlockerWatch {
   /**
    * w2457: a request Blocked on another request (its finishing or its report) whose worker is stopped with nothing to wake
    * it for DEAD_WAIT_MS: no gate of its own, no check-in, no message on its way, no person asked (personWakes), and no
-   * background task still running (w7861: comesBackByItself, the ledger's own Working between turns). w2446 waited on
+   * background task still running (w7861: comesBackByItself, the ledger's own Working between turns), and not Queued for
+   * capacity (w11288: list_work's own live state). w2446 waited on
    * w2434's report while w2434's worker sat idle waiting on w2446's fix, which no gate named. Flagged once per state of the
    * blocker (its worker and that worker's last report, w8226), kept on the waiting request (deadWaitFlagged) so a portal
    * restart does not say it again (Orchestrators.flagDeadWait), never cleared here: a person or the dispatcher decides
@@ -447,9 +450,13 @@ export class BlockerWatch {
         // and the end of that worker's last turn.
         const key = `${t.id}:${s.id}@${reportAt(s)}`;
         if (w.deadWaitFlagged?.[t.id] === key) continue;
+        // w11288: nor while it is Queued: a leg of it waits for capacity on another computer, and the queue starts a worker
+        // there (w11228 for w11004, w10776 for w11266). Asked last: working out the computers' room is the costly part.
+        const live = this.d.workLive?.([t]).get(t.id)?.state;
+        if (live === 'queued') continue;
         w.deadWaitFlagged = { ...w.deadWaitFlagged, [t.id]: key };
         const why = `${t.id}, which it waits on, has nothing to wake it: its worker ${s.id} stopped ${Math.round((now - since) / 60_000)} min ago with no wait of its own, no check-in and no message on its way. Resume ${t.id}'s worker, or unblock ${w.id}`;
-        flag(w.id, why);
+        flag(w.id, why, `${t.id} is ${live ?? 'unknown'}, ${t.legs?.length ?? 0} legs queued`);
         out.push([w.id, `flagged: ${why}`]);
       }
     }

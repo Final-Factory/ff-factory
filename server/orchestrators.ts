@@ -8874,15 +8874,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /**
    * w2457: a request Blocked on another whose worker is idle with nothing to wake it (no wait of its own, no check-in, no
    * message on its way): w2446 waited on w2434's report while w2434 waited on w2446's fix to deploy, with nothing to break
-   * it. Said once in its log and to its people, so a person or the dispatcher resumes one side.
+   * it. Said once in its log and to its people, so a person or the dispatcher resumes one side. `state`: the waited-on
+   * request's live state and queued legs, for the portal's log only (w11288).
    */
-  flagDeadWait(id: string, text: string) {
+  flagDeadWait(id: string, text: string, state?: string) {
     const w = this.store.work.get(id.toLowerCase());
     if (!w || w.status !== 'blocked') return;
     this.stamp(w, `flagged (w2457): ${text}`);
     this.store.putWork(w);
     this.toPeople(w.requesters, dispatchNotice(w, `may wait forever: ${text}`));
-    console.warn(`blocker watch: DEAD WAIT: ${w.id}: ${text}`);
+    console.warn(`blocker watch: DEAD WAIT: ${w.id}: ${text}${state ? ` (${state})` : ''}`);
   }
 
   /**
