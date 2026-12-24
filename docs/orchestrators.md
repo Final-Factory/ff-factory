@@ -619,6 +619,11 @@ Between owners (the `owner` role, `Orchestrators.isOwnerRole`; non-owners keep t
   (`personWaitSettled`) counts the answer as theirs and the card leaves the Waiting tab for both owners at once.
   Tests: `server/ownerAnswers.test.ts`, `w4238:` in `server/workState.test.ts` and `server/orchestrators*.test.ts`,
   `e2e/waitingCards.spec.ts`.
+- **A note that leaves the question open says so** (w11193). Lothsahn's click on Ben's w11104 was filed as a plain note and
+  their orchestrator told them "Your yes is recorded". A note that answers nothing while a question is open on the request
+  now returns `IT DID NOT ANSWER THE QUESTION OPEN ON IT` with what would (the owner's own words quoted in `words`), and the
+  request's log line says `(its open question is not answered by it)`. Why the click was not counted: "Whose turn it is",
+  below (a message sent as a turn ends). Tests: `w11193:` in `server/orchestratorsAsks.test.ts`.
 - **A resume held by its computer's hold moves** (w4238, w4125: worker fb20b1ad was answered at 20:02 UTC and released
   from BEAST, then its resume queued for 5 h behind BEAST's crash hold, shown Waiting on input). A queued resume whose
   only hold is "<machine> is on hold (…)" and whose sandbox was released goes to `roomMove` (`server/resumeMove.ts`
@@ -4388,7 +4393,20 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   runs joins it (the CLI folds it in) and changes nothing either way: a `[worker update]` arriving in the middle of
   Lothsahn's "Please drain and install on BEAST and m5" does not demote his turn, and his "go" arriving in the middle of
   a turn a `[worker update]` started lends that turn no authority. When the CLI answers the opening message and then
-  takes up one that waited behind it, the next turn is that message's. Before w607 any harness message among those
+  takes up one that waited behind it, the next turn is that message's, also when the CLI says idle between the two
+  (w11193): Claude Code sends a turn's idle before it reads a message that came as the turn ended, and agy says idle after
+  each message. That idle used to forget the waiting message, the harness messages held for the turn (w5931) then opened
+  "the next one", and a person's click read as the harness's. Now an orchestrator's message that no result has named keeps
+  its place: the idle ends the old turn (its listeners run, a compaction due goes first), and the next is open for the
+  first message waiting, with harness messages held if that is the person's. It ends by itself when a later result names other
+  messages and passes this one over, or after 30 s without a sign of the agent, with no second "finished" notification
+  (`AgentSession.turnIdle`, `keepUnread`; tests: `w11193:` in `server/personFirst.test.ts`). A message sent after a turn's
+  result but before its idle does not take over what that turn still does (a background task's work): it has the next one.
+  A process that ends before showing any sign of taking it up gets it sent again, and a harness message that starts a new process after a
+  person's turn died is the harness's. Three limits: when Claude Code reads several waiting messages as one turn, the first
+  one decides, so a click merged behind a `[worker update]` counts only when the orchestrator quotes it in `words`; and
+  stopping the agent to compact it (agy) or to interrupt it still forgets a waiting message. A turn Claude Code starts by
+  itself while a person's message waits (its own background task's end) reads as that person's. Before w607 any harness message among those
   not yet answered made the turn the harness's, and on 2026-10-07 (07:45-08:00 UTC) `ops_worker` refused Lothsahn's own
   request three times because a worker's report arrived mid-turn. Every gate reads this one value:
   - `ops_worker` `send` opening a job, `deploy` and `restart` ([ops-worker.md](ops-worker.md));

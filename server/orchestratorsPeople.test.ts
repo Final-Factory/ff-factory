@@ -453,10 +453,10 @@ test("w677: an owner's note on another owner's request reaches the dispatcher an
   loth.lastFrom = 'system';
   const r = await call(loth.info, 'update_work', { id: 'w1', note: 'Measured on the M3: the crash is in the Metal cache.' });
   assert.equal(r.isError, false, r.text);
-  assert.equal(r.text, `Noted on w1 (Ben's request). Ben's orchestrator and the dispatcher are told. Its worker ${id} got it already. It stays Ben's: its status, priority and questions are theirs.`);
+  assert.ok(r.text.startsWith(`Noted on w1 (Ben's request). Ben's orchestrator and the dispatcher are told. Its worker ${id} got it already. It stays Ben's: its status, priority and questions are theirs. IT DID NOT ANSWER THE QUESTION OPEN ON IT, which still waits; this turn is the harness's`), r.text); // w11193
   assert.deepEqual([w().status, w().question?.text, w().priority, w().requestedBy.userId], ['question', 'Which Mac?', 'normal', 'ben'], 'only the note: no answer, no status, no priority');
   assert.deepEqual(w().notes!.at(-1), { at: w().notes!.at(-1)!.at, by: 'Lothsahn', text: 'Measured on the M3: the crash is in the Metal cache.' });
-  assert.match(w().log.at(-1)!, /note by Lothsahn \(an owner, on Ben's request\) \(not in a turn of theirs\): Measured on the M3/);
+  assert.match(w().log.at(-1)!, /note by Lothsahn \(an owner, on Ben's request\) \(not in a turn of theirs\) \(its open question is not answered by it\): Measured on the M3/);
   await until('the worker got it', () => said().some((e) => e.text.endsWith('A note Lothsahn added to w1:\nMeasured on the M3: the crash is in the Metal cache.')));
   const m = said().at(-1)!;
   assert.ok(m.text.startsWith(`[about w1 "Mac GPU page fault"]\n${crossOwnerLine(LOTH, [BEN])}\n`), m.text);
