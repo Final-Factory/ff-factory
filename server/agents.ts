@@ -1260,7 +1260,6 @@ export class Agents {
         return (m && poolSettingsOf(m)?.maxAgentsPerSandbox) || 2;
       },
       light: (id) => machines.offersLight(id),
-      held,
       makeLight: (id, why) => machines.createLightFolder(id, why),
       dropLight: (id, sb) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb)),
       lightSaving: () => this.folderSaves.standings(),
