@@ -204,11 +204,9 @@ export function answerMessage(w: Pick<WorkItem, 'id' | 'title' | 'question' | 'f
     const n = part.index + 1;
     return `Answer on ${w.id} (${w.title}) to question ${n} of ${part.of}. It asked: “${splitMedia(one.question).text.slice(0, 300)}”\n\n${text}\n\nPlease put this on ${w.id} as my answer to question ${n} (update_work note, answers_question ${n}). Its other questions are cards of their own: each answer is recorded as it comes, and its worker resumes once the last is answered.`;
   }
-  const asked = w.needsYou?.asks?.length
-    ? w.needsYou.asks.filter((_, i) => !(w.needsYou?.answeredAsks ?? []).includes(i)).map((a) => splitMedia(a.question).text).join(' / ')
-    : w.question?.asks?.length
-      ? w.question.asks.map((a) => splitMedia(a.question).text).join(' / ')
-      : (w.question?.text ?? w.flag?.text ?? w.needsYou?.question ?? '');
+  // What the card showed, so an answer never quotes a question its person did not see (w11163).
+  const shown = cardQuestions(w);
+  const asked = shown.asks.length ? shown.asks.map((a) => splitMedia(a.question).text).join(' / ') : shown.text;
   return `Answer on ${w.id} (${w.title}). It asked: “${asked.slice(0, 300)}”\n\n${text}\n\nPlease put this on ${w.id} as my answer (update_work note).`;
 }
 

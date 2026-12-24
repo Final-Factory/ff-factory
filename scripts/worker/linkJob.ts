@@ -31,7 +31,7 @@ import { macControlScript } from '../../server/machineDeploy.ts';
 import { codeState, daemonLogWatch, putOldCodeBack, restartDaemon, script, shell } from './codeHeal.ts';
 import { UpdateLockRefused, takeUpdateLock, updateLockModeOf } from './updateLock.ts';
 import * as win from '../../server/machineDeployWin.ts';
-import { jobSection, settingsOfLog } from '../../server/updateLog.ts';
+import { jobSection, settingsOfLog, trimLog } from '../../server/updateLog.ts';
 import { SLEEP_DEFER_MS, asleepBeforeStart, awakeClock, powerState } from './sleepAware.ts';
 import { readJson, scrub, updateFiles, writeJson, type UpdateJob } from '../../machine/selfUpdate.ts';
 import { sameCommit, withStandardPaths, type UpdateFlags, type WhoAmI } from './worker.ts';
@@ -301,7 +301,7 @@ export function jobLog(file: string, id: string): Pick<LinkUpdateReport, 'log' |
     // no log: no settings either
   }
   const settings = settingsOfLog(section);
-  return { log: section.slice(-12_000), ...(settings ? { settings } : {}) };
+  return { log: trimLog(section), ...(settings ? { settings } : {}) };
 }
 
 // ---------------------------------------------------------------- the real job

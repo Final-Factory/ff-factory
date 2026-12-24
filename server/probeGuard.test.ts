@@ -159,6 +159,7 @@ test('w6784: a probe is named in the log by its program and the start of its scr
   const enc = Buffer.from('Get-CimInstance Win32_Process -Filter "Name=\'Unity.exe\'"', 'utf16le').toString('base64');
   assert.equal(probeLabel('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['-NoProfile', '-EncodedCommand', enc]), 'powershell.exe "Get-CimInstance Win32_Process -Filter "Name=\'Unity.exe\'""');
   assert.equal(probeLabel('powershell.exe', ['-NoProfile', '-Command', `(Get-Counter '\\GPU Engine(*)\\Utilization Percentage').CounterSamples`]), `powershell.exe "(Get-Counter '\\GPU Engine(*)\\Utilization Percentage').CounterSamples"`);
+  assert.equal(probeLabel('git', ['-c', 'pack.threads=2', '-C', 'F:/x', 'fetch', 'origin']), 'git "-C F:/x fetch origin"');
   assert.match(probeLabel('schtasks', ['/Query', '/TN', 'FFFactoryDaemon']), /^schtasks "\/Query \/TN FFFactoryDaemon"$/);
   assert.ok(probeLabel('powershell.exe', ['-Command', 'x'.repeat(200)]).endsWith('..."'));
 });

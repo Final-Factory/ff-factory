@@ -890,7 +890,7 @@ export class IntakeManager {
       if (w.approval?.state === 'declined') return { status: 'skipped', w, why: `${why}; a person declined ${w.id}`, notes: [] };
       const f = this.d.orchestrators.boardFacts(w);
       const covers = f.mergedIn ? handoffFixCovers(h, { version: f.version, fixAt: w.delivery?.fixAt }) : undefined;
-      if (covers === 'covers') return { status: 'done', w, why: `${why}; ${w.id} fixed it${f.version ? ` in ${f.version}` : ''}, after this build`, notes: [] };
+      if (covers === 'covers') return { status: 'done', w, why: `${why}; ${w.id} fixed it${f.version ? ` in ${f.version}` : ''}, after this ${h.report.crashedAt && !h.report.commitAt ? h.report.kind : 'build'}`, notes: [] };
       if (covers === 'unreleased') unreleased ??= { w, why: `${why}; its fix is merged, not released yet` };
       else if (covers === 'older') notes.push(`- A REGRESSION, or another cause: ${w.id} fixed this (${why}), and the reporting build already had that fix (${f.version ?? w.delivery?.fixCommit}).`);
       else notes.push(`- Seen before in ${w.id} (${why}), which closed ${covers === 'unknown' ? 'with a fix this build may or may not have' : `without a fix: ${cleanLine(w.outcome ?? 'no reason recorded', 200)}`}.`);

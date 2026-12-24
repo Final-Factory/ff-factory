@@ -48,3 +48,45 @@ export function settingsOfLog(section: string): string[] | undefined {
   }
   return out;
 }
+
+/** The most characters of a job's log its report carries over the link (the daemon's and the job's, w1596). */
+export const JOB_LOG_MAX = 12_000;
+
+/** The lines a reader takes one of each, the last (server/agentTools.ts LINE, machineRollout.ts toolsResult): the plugin versions. */
+const TOOLS_LINE = /^Agent tools (before|after|latest|checkout):/;
+/** The other lines a report is made of (machineRollout.ts installerSummary and toolsResult), a changed setting's own line included. */
+const SUMMARY_LINE = /^(?:Before:|After:|Settings|Dev Drive|The portal sees|The portal does not|Not updating|Credential:|NOT PUBLISHED|FAILED|ERROR|WARNING)|^\s+[+~-] \S+: /;
+
+/**
+ * w11146: a job's log cut to `max` characters without losing what its report is read from: the job's header, the plugin
+ * versions and the other summary lines stay, in their order, above the log's end. The end alone was sent before, so a
+ * computer whose tools run printed much was reported as "plugin versions unknown". A log that fits comes back as it is.
+ */
+export function trimLog(log: string, max = JOB_LOG_MAX): string {
+  if (log.length <= max) return log;
+  const lines = log.split('\n');
+  // A quarter for the kept lines, the rest for the end, with room for the line that says what is missing.
+  const room = Math.floor(max / 4);
+  const endRoom = max - room - 80;
+  let from = lines.length;
+  for (let n = 0; from > 0 && (n += lines[from - 1].length + 1) <= endRoom; ) from--;
+  const end = from < lines.length ? lines.slice(from).join('\n') : log.slice(-endRoom);
+  const cut = lines.slice(0, from < lines.length ? from : lines.length - 1);
+
+  const last = new Map<string, number>();
+  cut.forEach((l, i) => {
+    const key = HEADER.test(l) ? 'header' : TOOLS_LINE.exec(l)?.[1];
+    if (key) last.set(key, i);
+  });
+  const others = cut.map((_, i) => i).filter((i) => SUMMARY_LINE.test(cut[i])).reverse();
+  const kept = new Map<number, string>();
+  let used = 0;
+  for (const i of [...last.values(), ...others]) {
+    const l = cut[i].length > 400 ? `${cut[i].slice(0, 399)}…` : cut[i];
+    if (used + l.length + 1 > room) break;
+    used += l.length + 1;
+    kept.set(i, l);
+  }
+  const head = [...kept].sort(([a], [b]) => a - b).map(([, l]) => l);
+  return [...head, `… (${log.length - end.length - used} characters left out) …`, end].join('\n');
+}

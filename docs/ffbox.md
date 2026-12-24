@@ -192,6 +192,12 @@ queries do it (wire: [the contract](ffbox-connector-contract.md#read-only-querie
   check after the portal deploy got FF1's 20 reports for `game: "ffu"` while `machine_rollout` showed beast still
   `updating`. Check a new tool argument only after both deploys (`blocked_on` deploys `["portal", "<machine>"]`), and
   check that the answer is the other game's, not just an answer.
+- **A busy FFBox is waited out** (w11158): FFBox sends one file at a time and holds at most eight copies and 256 MB for the
+  connector. A fetch of a report, a thread's files or a diagnosis file that is answered `busy` (or `rate_limited`) asks
+  again after 3, 5, 10, 15 and then every 20 seconds, for 200 seconds in all (45 for an orchestrator's `ffbox_activity`),
+  then fails with FFBox's reason and when to ask again (`transferWhenFree`, `server/ffboxReports.ts`). FFBox itself
+  removes a copy about a second after the connector has sent it (ffbox #115); before that every copy stayed five minutes,
+  so the ninth fetch in five minutes was busy.
 
 On FFBox, `ffwatch` answers both on the host (it is in group `ffintake`; the connector is not), opens every file under
 the report root read-only and never through a symlink, finds a report by its id alone and a file inside a zip by an

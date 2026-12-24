@@ -779,6 +779,9 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      `default` (LothLaptop: noLoadTests and noGpuWork; BEAST: noLoadTests). It persists across portal restarts, is logged with
      who and why, steers only new work and never ends a running worker; `list_machines` shows all three for every computer,
      and `machine_settings` with only `machine` reads them back ([machines.md](machines.md), "A computer's work settings").
+     An owner who wants one load test on a computer with noLoadTests on does not need the setting changed: ask them on a card
+     ("May w123 run its load test on beast?"), then their orchestrator records their own words with `update_work`
+     `load_test_yes` and `words` (w11163; machines.md, "An owner's yes for one load test"). The dispatcher cannot record one.
    - **A reserved computer is named too** (w1643, config `placement.minPriority`, [machines.md](machines.md), "Placing
      work"). A computer reserved for high or urgent work is room only for a request whose priority now reaches its level:
      a normal request queued while only it has room is correctly Queued, its reason reads "beast has room but takes urgent

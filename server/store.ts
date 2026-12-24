@@ -480,6 +480,11 @@ export class Store {
   putWork(w: WorkItem) {
     // w3706: every close, whatever made it, writes the request's final outcome before it is saved (server/findings.ts).
     settleOutcome(w);
+    // w11163: an owner's load-test yes ends with its request, so a reopen needs a new one.
+    if (w.loadTestYes && !WORK_OPEN.includes(w.status) && w.status !== 'stalled') {
+      delete w.loadTestYes;
+      w.loadTestYesEndedAt = new Date().toISOString();
+    }
     // w6863: a request saved as `new` carries its undecided mark from then (its updatedAt, as the blocker watch would set
     // it), so the watch's next tick (Orchestrators.undecidedBound) has nothing to write. Set by that tick, the mark changed
     // requests nobody touched up to 60 s after they were filed, unseen by any page offline over the tick, which then had

@@ -128,5 +128,8 @@ const SETTING_ALLOWS: Record<WorkSettingKey, string> = {
 /** What a setting says in a line ("takes no GPU work"). */
 export const settingSays = (key: WorkSettingKey) => SETTING_SAYS[key];
 
+/** w11163: how an owner's yes for one load test is recorded, in every noLoadTests refusal. */
+export const LOAD_TEST_YES_HOW = "An owner can let one request's load test onto it with their own yes, which their orchestrator records (update_work load_test_yes with their words; w11163)";
+
 /** The one refusal line for work a machine's setting bars (w8420, w8509). */
-export const workBarText = (id: string, b: WorkBar) => `${id} ${SETTING_SAYS[b.key]} (${b.key}: ${b.why}), and this is ${b.what}: ${SETTING_ALLOWS[b.key]}`;
+export const workBarText = (id: string, b: WorkBar) => `${id} ${SETTING_SAYS[b.key]} (${b.key}: ${b.why}), and this is ${b.what}: ${SETTING_ALLOWS[b.key]}${b.key === 'noLoadTests' ? `. ${LOAD_TEST_YES_HOW}` : ''}`;

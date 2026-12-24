@@ -11,7 +11,15 @@ export type LightCapMode = 'off' | 'warn' | 'on';
 export interface LightFolderCapConfig {
   default?: LightCapMode;
   machines?: Record<string, LightCapMode | number>;
+  /**
+   * w10897: whether a folder is retired as well while its worker's idle process still runs (it is stopped first, as a game
+   * sandbox's is) or a message to it has waited long for an agent place. "warn" only journals which.
+   */
+  early?: LightCapMode;
 }
+
+/** `early` when unset. */
+export const LIGHT_EARLY_DEFAULT: LightCapMode = 'warn';
 
 /** The least a derived limit is: a computer set to run one or two agents still keeps some waiting workers' folders. */
 export const LIGHT_CAP_FLOOR = 4;
@@ -24,7 +32,12 @@ const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isI
  * lothdesktop), so every agent that can run has a folder and only waiting ones lose theirs, but never under LIGHT_CAP_FLOOR. A value the portal does not know
  * (a hand-edited config) reads as "warn", the side that deletes nothing.
  */
-export function lightCapOf(c: unknown, machine: string, agents: number): { mode: LightCapMode; cap: number } {
+export function lightCapOf(c: unknown, machine: string, agents: number): { mode: LightCapMode; cap: number; early: LightCapMode } {
+  const early = c && typeof c === 'object' ? (c as LightFolderCapConfig).early : undefined;
+  return { ...limitOf(c, machine, agents), early: early === undefined ? LIGHT_EARLY_DEFAULT : isMode(early) ? early : 'warn' };
+}
+
+function limitOf(c: unknown, machine: string, agents: number): { mode: LightCapMode; cap: number } {
   agents = Math.max(LIGHT_CAP_FLOOR, agents);
   if (c === undefined || c === null) return { mode: 'on', cap: agents };
   if (typeof c !== 'object') return { mode: 'warn', cap: agents };
@@ -41,10 +54,11 @@ export const lightNumber = (id: string): number => Number(id.slice('agent'.lengt
 
 /** Why `v` is no valid lightFolderCap setting (set_app_config), or undefined. */
 export function lightCapConfigError(v: unknown): string | undefined {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return 'lightFolderCap must be an object: { default?: "off"|"warn"|"on", machines?: { <machine id>: "off"|"warn"|"on"|<limit> } }';
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return 'lightFolderCap must be an object: { default?: "off"|"warn"|"on", early?: "off"|"warn"|"on", machines?: { <machine id>: "off"|"warn"|"on"|<limit> } }';
   const c = v as Record<string, unknown>;
-  for (const k of Object.keys(c)) if (k !== 'default' && k !== 'machines') return `lightFolderCap has no key "${k}" (default, machines)`;
+  for (const k of Object.keys(c)) if (k !== 'default' && k !== 'early' && k !== 'machines') return `lightFolderCap has no key "${k}" (default, early, machines)`;
   if (c.default !== undefined && !isMode(c.default)) return 'lightFolderCap.default must be "off", "warn" or "on"';
+  if (c.early !== undefined && !isMode(c.early)) return 'lightFolderCap.early must be "off", "warn" or "on"';
   if (c.machines !== undefined) {
     if (!c.machines || typeof c.machines !== 'object' || Array.isArray(c.machines)) return 'lightFolderCap.machines must be an object of machine id to "off", "warn", "on" or a limit';
     for (const [k, m] of Object.entries(c.machines)) if (!isMode(m) && !isCount(m)) return `lightFolderCap.machines.${k} must be "off", "warn", "on" or a whole number from 1 to 999`;

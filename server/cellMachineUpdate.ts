@@ -4,6 +4,7 @@ import { readJsonDurable, writeJsonDurable } from './durable.ts';
 import { ROLLOUT_LIMITS, linkReportSummary } from './machineRollout.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from './machineProtocol.ts';
 import { MACHINE_ID } from './machineTokens.ts';
+import { trimLog } from './updateLog.ts';
 import type { Requester } from '../shared/types.ts';
 
 /**
@@ -158,7 +159,7 @@ export function checkCellMachineUpdateStatus(body: unknown): string | { jobId: s
 
 function trimReport(r: LinkUpdateReport): LinkUpdateReport {
   if (!r.log || r.log.length <= CELL_UPDATE_LOG_MAX) return { ...r };
-  return { ...r, log: `…(trimmed)…\n${r.log.slice(-CELL_UPDATE_LOG_MAX)}` };
+  return { ...r, log: trimLog(r.log, CELL_UPDATE_LOG_MAX) };
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => {

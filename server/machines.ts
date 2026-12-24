@@ -35,7 +35,7 @@ import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, RELOCA
 import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, UpdateScanTimedOut, unwaitedAnswer, updateRefused } from './machineLink.ts';
 import type { OutsideWatchConfig } from '../machine/outsideWatch.ts';
 import type { PortalPinStatus } from '../machine/portalPin.ts';
-import type { ClaudeSmokeResult } from './claudeSmoke.ts';
+import { CLAUDE_VERSION_BUDGET_MS, type ClaudeSmokeResult } from './claudeSmoke.ts';
 import { branchProblem, normalizePurpose, slugify } from './sandboxes.ts';
 import { gameSandboxes, lightFolders } from '../shared/sandboxKind.ts';
 import { lightLeftOf } from './folderSaves.ts';
@@ -2283,11 +2283,14 @@ export class MachineManager {
    * Update a worker root machine over its daemon's link (w1596, server/machineLink.ts): the portal's own code, as a bundle the
    * daemon checks, run by its update job, which puts the old code back when the new daemon does not come back. Resolves with
    * the job's report (sent by the daemon that runs afterwards); rejects when the daemon refuses or nothing comes in time.
+   * `rollback` (w11146): back to the commit the portal recorded for this machine (previousVerified), which `commit` must name;
+   * every other commit but the portal's own is refused (UpdateBundles.prepare, prepareRollback).
    */
-  async linkUpdate(id: string, o: { form?: 'update' | 'tools'; flags?: LinkUpdateFlags; commit?: string; timeoutMs?: number } = {}): Promise<LinkUpdateReport> {
+  async linkUpdate(id: string, o: { form?: 'update' | 'tools'; flags?: LinkUpdateFlags; commit?: string; rollback?: boolean; timeoutMs?: number } = {}): Promise<LinkUpdateReport> {
     refuseInDryRun(`an update of ${id} over its link`);
     if (!this.canLink(id)) throw new Error(`${id}'s daemon does not update over its link (offline, not a worker root install, or a daemon from before w1596)`);
-    const full = await this.bundles.prepare(o.commit);
+    if (o.rollback && ((o.form ?? 'update') !== 'update' || Object.keys(o.flags ?? {}).length)) throw new Error('a rollback puts back only the code: no agent tools and no settings');
+    const full = o.rollback ? await this.bundles.prepareRollback(id, o.commit, this.previousVerified?.(id)) : await this.bundles.prepare(o.commit);
     // w5593: only what its checkout lacks, from the commit its daemon runs (machineLink.ts thin); the full bundle when there is
     // none, or when its daemon cannot read that one (THIN_REFUSED), so a machine is never left with less than before.
     const thin = await this.bundles.thin(full, this.daemonCommit(id));
@@ -2698,14 +2701,15 @@ export class MachineManager {
    * Why `m` is at its agent limit (agentCap), or undefined. A new start and a resume both ask it, whatever folder it runs in.
    * w11131: a message sent now waits behind the new workers whose first message is held (seatsOn, placement's count). For a
    * message already in the send queue (`queued`) they do not count: the queue goes in order and each takes its seat as it is
-   * sent, so a held worker never waits for its own seat, nor anyone for one that cannot go.
+   * sent, so a held worker never waits for its own seat, nor anyone for one that cannot go. `coming`: more whose light folder is
+   * being made for a message (w10897).
    */
-  capFull(m: Machine, queued = false): string | undefined {
+  capFull(m: Machine, queued = false, coming = 0): string | undefined {
     const others = this.othersCounted(m.id);
     const held = queued ? 0 : this.seatsOn(m.id).held;
-    const all = this.runningOn(m.id) + held;
+    const all = this.runningOn(m.id) + held + coming;
     const cap = agentCap(m);
-    const notes = [others ? `${others} of them other projects', w8913` : '', held ? `${held} of them new, waiting to start, w11131` : ''].filter(Boolean).join('; ');
+    const notes = [others ? `${others} of them other projects', w8913` : '', held ? `${held} of them new, waiting to start, w11131` : '', coming ? `${coming} of them about to start in a new folder, w10897` : ''].filter(Boolean).join('; ');
     return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${notes ? ` (${notes})` : ''} (its agent cap ${cap})` : undefined;
   }
 
@@ -5167,6 +5171,8 @@ export class MachineManager {
   private readonly saveCalls = new Map<string, { machine: string; sandbox: string; resolve: (r: SaveResult) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** Updates over the daemons' links (w1596, server/machineLink.ts): the portal's code as bundles, and the calls waiting. */
   bundles: UpdateBundles;
+  /** w11146: a machine's one previous verified commit in the portal's own record (machineRollout.ts verifiedOf, set by agents.ts); unset: no rollback over the link. */
+  previousVerified?: (id: string) => string | undefined;
   private readonly linkAcks = new PendingCalls<true>();
   private readonly linkReports = new PendingCalls<LinkUpdateReport>();
   private readonly linkControls = new PendingCalls<true>();
@@ -5337,7 +5343,9 @@ export class MachineManager {
    */
   smokeClaude(machineId: string, o: { model?: string; token?: string; timeoutMs?: number } = {}): Promise<ClaudeSmokeResult> {
     if (!this.canClaudeSmoke(machineId)) return Promise.reject(new Error(`${machineId}'s daemon does not support claude_smoke (offline or predates w10137)`));
-    const timeoutMs = o.timeoutMs ?? 75_000;
+    // w11146: `timeoutMs` is the session's share; the daemon asks the CLI its version before it, and that has its own limits.
+    const sessionMs = Math.max(10_000, (o.timeoutMs ?? 75_000) - 5_000);
+    const timeoutMs = sessionMs + CLAUDE_VERSION_BUDGET_MS + 5_000;
     return new Promise<ClaudeSmokeResult>((resolve, reject) => {
       const id = randomUUID();
       const timer = setTimeout(() => {
@@ -5351,7 +5359,7 @@ export class MachineManager {
           id,
           ...(o.model ? { model: o.model } : {}),
           ...(o.token ? { token: o.token } : {}),
-          timeoutMs: Math.max(10_000, timeoutMs - 5_000),
+          timeoutMs: sessionMs,
         });
       } catch (e) {
         clearTimeout(timer);

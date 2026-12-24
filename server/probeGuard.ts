@@ -89,6 +89,9 @@ export function probeLabel(cmd: string, args: string[]): string {
     } catch {
       text = '';
     }
+  } else if (/^git(\.exe)?$/i.test(prog)) {
+    // git's -c is a setting, not a script: what it was asked to do says more (w11172).
+    text = args.filter((a, i) => a !== '-c' && args[i - 1] !== '-c').join(' ');
   } else {
     const c = args.findIndex((a) => /^-(c|command)$/i.test(a));
     text = c >= 0 ? (args[c + 1] ?? '') : args.join(' ');

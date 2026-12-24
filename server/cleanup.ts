@@ -1,4 +1,5 @@
 import { execFileOffThread } from './spawnThread.ts';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1164,6 +1165,19 @@ function gitWithInput(dir: string, args: string[], input: string, timeoutMs: num
 
 /** w9564: how long a cached "has work" verdict for an unchanged repo stands before re-checking remotes. */
 export const REPO_VERDICT_TTL_MS = 6 * 3_600_000;
+
+/**
+ * w10985: names the rules a kept verdict was judged by, this file's own text, read once when the daemon starts (an update writes
+ * the file under the old process). With a fixed mark a folder the new rules let go stayed for up to 6 h more, under a reason the
+ * new rules no longer give.
+ */
+export const JUDGED_BY = (() => {
+  try {
+    return createHash('sha256').update(fs.readFileSync(fileURLToPath(import.meta.url))).digest('hex').slice(0, 12);
+  } catch {
+    return `start-${process.pid}-${Date.now()}`; // unknown rules: nothing an earlier start remembered counts
+  }
+})();
 /** w9564: how long a `.ffclean-*` leftover that failed with ENOTEMPTY is skipped while unchanged. */
 export const FAILED_LEFTOVER_TTL_MS = 24 * 3_600_000;
 
@@ -1223,10 +1237,12 @@ export class RepoVerdictCache {
   private dirtyCount = 0;
   private readonly file?: string;
   private readonly ttlMs: number;
+  private readonly judgedBy: string;
 
-  constructor(file?: string, ttlMs = REPO_VERDICT_TTL_MS) {
+  constructor(file?: string, ttlMs = REPO_VERDICT_TTL_MS, judgedBy = JUDGED_BY) {
     this.file = file;
     this.ttlMs = ttlMs;
+    this.judgedBy = judgedBy;
   }
 
   private load(): void {
@@ -1259,8 +1275,8 @@ export class RepoVerdictCache {
   async check(kind: 'local' | 'unpushed', dir: string, compute: () => Promise<string | undefined>, now = Date.now()): Promise<string | undefined> {
     this.load();
     const rawStamp = await repoStamp(dir);
-    // w9684: v2 stamp invalidates pre-w9684 cached KEEP verdicts so squash-merged/throwaway clones re-check on update.
-    const stamp = rawStamp ? `v2:${rawStamp}` : undefined;
+    // Judged again when an update changes the rules, not only when the repository changes (w9684, w10985).
+    const stamp = rawStamp ? `${this.judgedBy}:${rawStamp}` : undefined;
     const key = `${kind}:${norm(dir)}`;
     if (stamp) {
       const hit = this.entries.get(key);
