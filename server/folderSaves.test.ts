@@ -7,10 +7,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Machine, MachineSandbox, SessionInfo, WorkItem } from '../shared/types.ts';
-import { clearedLine, saysCleared, splitFolderState, withFolderState } from '../shared/folderState.ts';
+import { clearedLine, saysCleared, splitFolderState, UNCHECKED, withFolderState } from '../shared/folderState.ts';
 import { LIGHT_DIR, LightFolders, type GitRun } from '../machine/lightFolders.ts';
 import { classifyDispatcherNotice } from './autoDispatch.ts';
-import { FolderSaves, MAX_OPEN, MAX_PER_FOLDER, folderSavesMode, type FolderSaveRequest } from './folderSaves.ts';
+import { FolderSaves, MAX_OPEN, MAX_PER_FOLDER, UNCHECKED_ASK_MS, folderSavesMode, type FolderSaveRequest } from './folderSaves.ts';
 import { LIGHT_RETRY_MS, LIGHT_SOON_MS, PlaceAgain } from './placeAgain.ts';
 import { BEN, LOTH, setupOnMachine } from './orchestratorsTestKit.ts';
 import { run } from './proc.ts';
@@ -20,7 +20,7 @@ const HOUR = 3_600_000;
 const iso = (ms: number) => new Date(ms).toISOString();
 const MARK = 'a'.repeat(32);
 const MARK2 = 'b'.repeat(32);
-const refusal = (mark = MARK, items = ['r/notes.md (12 bytes)']) => withFolderState('delete refused: light folder agent1 holds unsaved work (1 uncommitted or untracked file(s)); nothing was deleted', { mark, items });
+const refusal = (mark = MARK, items = ['r/notes.md (12 bytes)']) => withFolderState('delete refused: light folder agent1 holds what a new clone would lack (1 uncommitted or untracked file(s)); nothing was deleted', { mark, items });
 
 const folder = (id = 'agent1'): MachineSandbox => ({ id, path: `/sb/agent-work/${id}`, kind: 'light', status: 'ready', createdAt: iso(NOW - 48 * HOUR), sessionIds: [], label: id, branch: '' }) as unknown as MachineSandbox;
 const session = (id: string, over: Partial<SessionInfo> = {}): SessionInfo =>
@@ -31,16 +31,18 @@ const item = (id: string, over: Partial<WorkItem> = {}): WorkItem => ({
 });
 const doneSaying = (text: string, at = iso(NOW - HOUR)) => ({ sX: { at, report: text.split('\n')[0]!, text } });
 
-function saves(work: WorkItem[], sessions: SessionInfo[] = [session('s1')], o: { mode?: string; held?: string } = {}) {
+function saves(work: WorkItem[], sessions: SessionInfo[] = [session('s1')], o: { mode?: string; held?: string | ((id: string) => string | undefined); now?: number; file?: () => never } = {}) {
   const filed: FolderSaveRequest[] = [];
   const told: { w: string; sid: string; text: string }[] = [];
   const f = new FolderSaves({
     work: () => work,
     sessions: () => sessions,
     mode: () => o.mode,
-    held: () => o.held,
+    now: () => o.now ?? NOW,
+    held: (id) => (typeof o.held === 'function' ? o.held(id) : o.held),
     person: (w) => w.requestedBy.userId || undefined,
     file: (r) => {
+      o.file?.();
       filed.push(r);
       const w = item(`w${900 + filed.length}`, { status: 'new', sessionIds: [], createdAt: iso(NOW), folderSave: { machine: r.machine, folder: r.folder, mark: r.mark, session: r.session } });
       work.push(w);
@@ -60,10 +62,11 @@ test('w10896: a refusal carries the folder\'s mark and what is unsaved, and one 
   assert.deepEqual(splitFolderState('delete refused: a program runs in it'), { why: 'delete refused: a program runs in it' });
 });
 
-test('w10896: only the exact cleared line, alone on its line, clears a state', () => {
+test('w10896: only the exact cleared line, at the end of the report, clears a state', () => {
   const line = clearedLine('pc', 'agent1', MARK);
-  assert.ok(saysCleared(`DONE: w9\nall pushed\n- \`${line}\``, 'pc', 'agent1', MARK));
-  for (const no of [`I will not write ${line}`, line.replace(MARK, MARK2), line.replace('agent1', 'agent10'), '']) assert.ok(!saysCleared(no, 'pc', 'agent1', MARK), no);
+  const other = clearedLine('pc', 'agent2', MARK2);
+  for (const yes of [`all pushed\n\`${line}\``, `all pushed\n${line}\n\nDONE: w9\nLearned: nothing`, `${line}\n${other}\n**DONE**: w9`]) assert.ok(saysCleared(yes, 'pc', 'agent1', MARK), yes);
+  for (const no of [`- ${line}`, `The line would be:\n${line}\nbut two files are in doubt, so it stays.\nDONE: w9`, `${line}\nLeft: one stash`, `I will not write ${line}`, line.replace(MARK, MARK2), line.replace('agent1', 'agent10'), '']) assert.ok(!saysCleared(no, 'pc', 'agent1', MARK), no);
 });
 
 test('w10896: a finished request\'s unsaved work gets one request, for its person, on its computer, naming where it came from', () => {
@@ -111,6 +114,12 @@ test('w10896: one at a time per computer, a few in all, none on a held computer;
   const k = saves([item('w5'), open('w6', 'pc2')]);
   k.f.kept('pc', folder(), refusal());
   assert.equal(k.filed.length, 1);
+  const away = saves([item('w5'), ...Array.from({ length: MAX_OPEN }, (_, i) => open(`w6${i}`, `pc${i + 2}`))], undefined, { held: (id) => (id === 'pc3' ? 'pc3 is offline' : undefined) });
+  away.f.kept('pc', folder(), refusal());
+  assert.equal(away.filed.length, 1, 'a request on a computer that is away takes no place');
+  const held = saves([item('w5', { status: 'active' })], undefined, { held: 'on hold' });
+  assert.equal(held.f.kept('pc', folder(), refusal()).soon, true);
+  assert.equal(held.told.length, 0, 'nor is a worker on a held computer told');
 });
 
 test('w10896: while the request is open its own worker is told, once per state, and no second request is filed; closed uncleared, one is', () => {
@@ -135,6 +144,9 @@ test('w10896: no worker is sent where nobody, several people or a folder request
   };
   assert.match(none([]), /no request is known/);
   assert.match(none([item('w5'), item('w6', { sessionIds: ['s2'], requestedBy: BEN })], [session('s1'), session('s2')]), /several people .*a person decides$/);
+  assert.match(none([item('w5'), item('w6', { requestedBy: BEN })]), /several people \(w5, w6\).*a person decides$/, 'two people\'s requests, one worker');
+  assert.match(none([item('w5'), item('w6', { sessionIds: [], movedOff: { s1: iso(NOW - 30 * HOUR) }, requestedBy: BEN })]), /several people/, 'one it was moved off');
+  assert.match(none([item('w5')], [session('s1'), session('s2')]), /a worker used it whose request is not known/);
   assert.match(none([item('w5', { folderSave: { machine: 'pc', folder: 'agent4', mark: MARK2, session: 'x' } })]), /itself sent to save a folder/);
   assert.match(none([item('w5')], [session('s1', { lastActivityAt: iso(NOW - 60 * HOUR) })]), /no request is known/, 'an earlier folder of the same id');
   assert.match(none([item('w5')], undefined, { mode: 'warn' }), /would be filed$/);
@@ -150,7 +162,7 @@ test('w10896: work of an untrusted source stays untrusted, and a long list never
   k.f.kept('pc', folder(), refusal(MARK, Array.from({ length: 40 }, (_, i) => `${i} ${'x'.repeat(230)}`)));
   assert.equal(k.filed[0]!.untrusted, true);
   assert.ok(k.filed[0]!.brief.length < 8000);
-  assert.match(k.filed[0]!.brief, /- and \d+ more\n/);
+  assert.match(k.filed[0]!.brief, /- and \d+ more findings, cut here\n/);
   assert.ok(k.filed[0]!.brief.includes(clearedLine('pc', 'agent1', MARK)));
 });
 
@@ -166,16 +178,39 @@ test('w10896: a folder is cleared only by a closed request\'s own DONE for its o
   assert.deepEqual(st({ folderSave: ref, done: doneSaying('dropped it all') }), {});
   assert.deepEqual(st({ folderSave: { ...ref, mark: MARK2 }, done }), {});
   assert.deepEqual(st({ done }), {}, 'a request that was never about the folder');
+  const later = { ...done, sY: { at: iso(NOW), report: 'x', text: 'one stash in it is still in doubt' } };
+  assert.deepEqual(st({ folderSave: ref, done: later }), {}, 'a newer DONE without the line takes it back');
 });
 
 test('w10896: only a person hears of a folder no worker is sent for; the rest is not worth a dispatcher turn', () => {
-  const kept = '[machines] the light agent folder pc/agent1 is kept: delete refused: light folder agent1 holds unsaved work (x)';
+  const kept = '[machines] the light agent folder pc/agent1 is kept: delete refused: light folder agent1 holds what a new clone would lack (x)';
   assert.equal(classifyDispatcherNotice(`${kept}; w901 was filed to see to it`).action, 'suppress');
   assert.notEqual(classifyDispatcherNotice(`${kept}; w901, filed to see to it, closed done: it stays until a person decides`).action, 'suppress');
 });
 
-function sweep(sessions: SessionInfo[], work: WorkItem[], drop: (cleared?: string) => Promise<unknown>) {
-  const k = saves(work, sessions);
+test('w10896: a person is asked once about a folder, not again after a restart', () => {
+  const work = [item('w5'), item('w9', { sessionIds: [], folderSave: { machine: 'pc', folder: 'agent1', mark: MARK, session: 's1' } })];
+  const k = saves(work);
+  assert.equal(k.f.kept('pc', folder(), refusal()).person, true);
+  assert.equal(k.f.kept('pc', folder(), refusal()).person, false);
+  assert.equal(saves(work).f.kept('pc', folder(), refusal()).person, false);
+  assert.equal(saves(work).f.kept('pc', { ...folder(), createdAt: iso(NOW - 47 * HOUR) }, refusal()).person, true, 'a new folder of the same id');
+});
+
+test('w10896: a folder that cannot be checked for a day after its work ended is a person\'s to look at', () => {
+  const text = `delete refused: light folder agent1 holds what a new clone would lack (r: its remote origin did not answer); ${UNCHECKED}`;
+  const ended = Date.parse(session('s1').lastActivityAt);
+  const kept = (now: number, words = text) => saves([item('w5')], undefined, { now }).f.kept('pc', folder(), words);
+  assert.equal(kept(ended + UNCHECKED_ASK_MS).person, undefined);
+  const late = kept(ended + UNCHECKED_ASK_MS + 1);
+  assert.equal(late.person, true);
+  assert.match(late.why, /a person decides$/);
+  assert.equal(kept(ended + UNCHECKED_ASK_MS + 1, 'delete refused: a program runs in it').person, undefined);
+});
+
+function sweep(sessions: SessionInfo[], work: WorkItem[], drop: (cleared?: string) => Promise<unknown>, o: { file?: () => never } = {}) {
+  const k = saves(work, sessions, o);
+  const reports: string[] = [];
   const machine = { id: 'pc', online: true, sandboxes: [folder()] } as unknown as Machine;
   const drops: (string | undefined)[] = [];
   let now = NOW;
@@ -183,7 +218,7 @@ function sweep(sessions: SessionInfo[], work: WorkItem[], drop: (cleared?: strin
     sessions: () => sessions, machine: () => machine, machines: () => [machine], isLive: () => false, online: () => true, unityHolders: () => [],
     workOver: (s: SessionInfo) => (work.some((w) => w.sessionIds.includes(s.id) && w.status !== 'done') ? undefined : 'its request is closed'),
     keepLive: () => undefined, queued: () => true, stopLive: () => undefined, stopEditor: async () => undefined, switchBranch: async () => ({ notes: [] }),
-    save: () => undefined, saveMachine: () => undefined, note: () => undefined, report: () => undefined, drain: () => undefined, now: () => now,
+    save: () => undefined, saveMachine: () => undefined, note: () => undefined, report: (x: string) => void reports.push(x), drain: () => undefined, now: () => now,
     agentOnly: () => true, seats: () => 2, light: () => true, makeLight: async () => folder(),
     dropLight: async (_m: string, id: string) => {
       const { cleared } = k.f.standing('pc', id);
@@ -198,7 +233,7 @@ function sweep(sessions: SessionInfo[], work: WorkItem[], drop: (cleared?: strin
     p.tick();
     await new Promise((r) => setTimeout(r, 5));
   };
-  return { ...k, drops, tick };
+  return { ...k, drops, reports, tick };
 }
 
 test('w10896: the sweep: refused, one request filed, kept while it is open, asked again at once when it is cleared', async () => {
@@ -238,6 +273,29 @@ test('w10896: what waits only for room is asked about again within the hour', as
   work[1]!.status = 'done';
   await k.tick(LIGHT_SOON_MS + 1);
   assert.equal(k.filed.length, 1);
+});
+
+test('w10896: a person hears of a folder first kept for something else, and once', async () => {
+  const work = [item('w5')];
+  const k = sweep([session('s1')], work, async () => {
+    throw new Error(refusal());
+  });
+  await k.tick();
+  work[1]!.status = 'done';
+  await k.tick(LIGHT_RETRY_MS + 1);
+  await k.tick(LIGHT_RETRY_MS + 1);
+  assert.equal(k.reports.length, 2);
+  assert.match(k.reports[0]!, /w901 was filed/);
+  assert.match(k.reports[1]!, /a person decides$/);
+});
+
+test('w10896: a request that cannot be filed leaves the folder, reported, and is not tried each minute', async () => {
+  const k = sweep([session('s1')], [item('w5')], async () => {
+    throw new Error(refusal());
+  }, { file: () => { throw new Error('disk full'); } });
+  for (let i = 0; i < 3; i++) await k.tick(60_000);
+  assert.equal(k.drops.length, 1);
+  assert.equal(k.reports.length, 1);
 });
 
 test('w10896: a folder whose worker runs, asks, or waits on open work is never asked about', async () => {
@@ -288,7 +346,7 @@ function real(t: { after: (f: () => void) => void }) {
     fs.writeFileSync(path.join(dir, rel), text);
   };
   const store = (g: GitRun = git) => new LightFolders({ root: () => root, git: g });
-  const refused = (o: { saved?: string } = {}, g?: GitRun) =>
+  const refused = (o: { saved?: string; over?: 'warn' } = {}, g?: GitRun) =>
     store(g).remove('agent1', { over: true, ...o }).then(() => assert.fail('it was deleted'), (e: Error) => splitFolderState(e.message));
   return { root, bare, dir, repo, sh, git, write, store, refused };
 }
@@ -303,7 +361,7 @@ test('w10896: with real git: unsaved work refuses with its state\'s mark, and on
   c.sh(c.repo, 'add', 'b.txt');
   c.sh(c.repo, 'commit', '-q', '-m', 'adds b');
   const first = await c.refused();
-  assert.match(first.why, /^delete refused: light folder agent1 holds unsaved work/);
+  assert.match(first.why, /^delete refused: light folder agent1 holds what a new clone would lack/);
   const items = first.state!.items.join('\n');
   for (const has of [/a\.txt \(/, /notes\.md \(/, /adds b/]) assert.match(items, has);
   assert.equal((await c.refused()).state!.mark, first.state!.mark, 'the same state, the same mark');
@@ -389,4 +447,73 @@ test('w10896: a cleared mark never gets past a program that runs in the folder',
   const { mark } = (await c.refused()).state!;
   await assert.rejects(c.store().remove('agent1', { over: true, saved: mark, busy: () => 1 }));
   assert.ok(fs.existsSync(path.join(c.dir, 'notes.md')));
+});
+
+test('w10896: with real git: everything found is named or counted: loose files past the list, a clone behind them, stashes', async (t) => {
+  const c = real(t);
+  for (let i = 0; i < 60; i++) c.write(`a${String(i).padStart(2, '0')}.md`);
+  const inner = path.join(c.dir, 'z', 'deep', 'inner');
+  fs.mkdirSync(path.dirname(inner), { recursive: true });
+  execFileSync('git', ['clone', '-q', c.bare, inner], { stdio: 'ignore' });
+  for (let i = 0; i < 25; i++) {
+    fs.writeFileSync(path.join(inner, 'a.txt'), `${i}\n`);
+    c.sh(inner, 'commit', '-q', '-am', `own ${i}`);
+  }
+  c.write('r/a.txt', 'stashed\n');
+  c.sh(c.repo, 'stash');
+  const items = (await c.refused()).state!.items;
+  const all = items.join('\n');
+  assert.match(items[0]!, /stash/);
+  assert.match(all, /z\/deep\/inner: .*25 commit/);
+  assert.match(all, /^40 more files, not listed here$/m);
+  assert.match(all, /^5 more commits, not listed here$/m);
+});
+
+test('w10896: with real git: a branch whose later commit took its change out again, and an own .cargo/config.toml, still count', async (t) => {
+  const c = real(t);
+  c.sh(c.repo, 'checkout', '-q', '-b', 'w5-x');
+  c.write('r/b.txt', 'b');
+  c.sh(c.repo, 'add', '.');
+  c.sh(c.repo, 'commit', '-q', '-m', 'adds b');
+  c.sh(c.repo, 'revert', '--no-edit', 'HEAD');
+  assert.match((await c.refused()).state!.items.join('\n'), /adds b/);
+  c.sh(c.repo, 'checkout', '-q', 'main');
+  c.sh(c.repo, 'branch', '-D', 'w5-x');
+  c.write('r/.cargo/config.toml', '[build]');
+  assert.match((await c.refused()).state!.items.join('\n'), /\.cargo/);
+});
+
+test('w10896: with real git: a file written while the check runs is not in the mark it gives', async (t) => {
+  const c = real(t);
+  c.write('notes.md');
+  let wrote = false;
+  const racing: GitRun = async (cwd, a) => {
+    if (a[0] === 'ls-remote' && !wrote) {
+      wrote = true;
+      c.write('late.md', 'written meanwhile');
+    }
+    return c.git(cwd, a);
+  };
+  const { mark } = (await c.refused({}, racing)).state!;
+  assert.ok(wrote);
+  await c.refused({ saved: mark });
+  assert.ok(fs.existsSync(path.join(c.dir, 'late.md')));
+});
+
+test('w10896: with real git: a status that fails gives no mark, a file named like a failure does', async (t) => {
+  const c = real(t);
+  c.write('its remote did not answer');
+  assert.ok((await c.refused()).state);
+  const r = await c.refused({}, async (cwd, a) => (a.includes('status') ? { code: 124, stdout: '', stderr: 'timed out' } : c.git(cwd, a)));
+  assert.equal(r.state, undefined);
+  assert.ok(r.why.endsWith(UNCHECKED));
+});
+
+test('w10896: "warn" deletes nothing the plain check would keep', async (t) => {
+  const c = real(t);
+  c.write('r/run.log');
+  const r = await c.refused({ over: 'warn' });
+  assert.match(r.why, /uncommitted or untracked/);
+  assert.equal(r.state, undefined);
+  await c.store().remove('agent1', { over: true });
 });

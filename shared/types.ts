@@ -3150,6 +3150,8 @@ export interface WorkItem {
   folderSave?: FolderSaveRef;
   /** w10896: light folders with unsaved work of this request, still open then, that its worker was told of. */
   foldersTold?: FolderSaveRef[];
+  /** w10896: light folders ("<machine>/<folder>@<made>") a person was asked about, each once. */
+  foldersAsked?: string[];
   /**
    * w2544: its last move off a computer that was offline or paused past the grace (Agents.moveAwayWork): the line its log and
    * list_work's live state show ("moved from lothlaptop (offline 6 min) to lothdesktop/slot2").

@@ -521,8 +521,8 @@ export interface PlaceAgainDeps {
   dropLight?: (machineId: string, id: string) => Promise<unknown>;
   /** w10896 (server/folderSaves.ts): what the ledger says of a light folder's unsaved work. An open request on it keeps it; a state a closed one cleared may go now. */
   lightSaving?: (machineId: string, id: string) => { open?: string; cleared?: string };
-  /** w10896: a finished worker's folder was refused for `why`: the words to report, and whether to ask again soon. */
-  lightKept?: (machineId: string, sb: MachineSandbox, why: string) => { why: string; soon?: true };
+  /** w10896: a finished worker's folder was refused for `why`: the words to report, and whether to ask again soon, and whether a person is to hear it now (Kept). */
+  lightKept?: (machineId: string, sb: MachineSandbox, why: string) => { why: string; soon?: true; person?: boolean };
   /** w6993: config lightSweepLeft, read live (lightSweepLeftMode; unset is "on", w7077). */
   lightSweepLeft?: () => unknown;
   /** w10659: the computer's limit on light folders (server/lightCap.ts), or undefined where its daemon cannot retire one. */
@@ -1378,9 +1378,14 @@ export class PlaceAgain {
             console.log(`place again: deleted the light agent folder ${key}`);
           })
           .catch((e) => {
-            const kept = this.d.lightKept?.(m.id, sb, (e as Error).message);
+            let kept: { why: string; soon?: true; person?: boolean } | undefined;
+            try {
+              kept = this.d.lightKept?.(m.id, sb, (e as Error).message);
+            } catch (err) {
+              console.error(`place again: what light agent folder ${key} holds could not be handed on: ${(err as Error).message}`);
+            }
             const why = kept?.why ?? (e as Error).message;
-            if (!this.dropRefused.has(key)) this.d.report?.(`[machines] the light agent folder ${key} is kept: ${why}`);
+            if (kept?.person ?? !this.dropRefused.has(key)) this.d.report?.(`[machines] the light agent folder ${key} is kept: ${why}`);
             this.dropRefused.set(key, this.now() - (kept?.soon ? LIGHT_RETRY_MS - LIGHT_SOON_MS : 0));
             console.warn(`place again: light agent folder ${key} kept: ${why}`);
           })

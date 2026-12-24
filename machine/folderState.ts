@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { FolderState } from '../shared/folderState.ts';
-import type { GitRun } from './lightFolders.ts';
+import type { GitRun, Unsaved } from './lightFolders.ts';
 
 /** Files the system writes by itself when a person looks at a folder. */
 const SYSTEM = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
@@ -53,10 +52,11 @@ export async function folderMark(dir: string, git: GitRun): Promise<string> {
   return h.digest('hex').slice(0, 32);
 }
 
-/** `files` (paths in `dir`) with their sizes, and `commits` as given, at most `max` of each. */
-export function unsavedItems(dir: string, files: string[], commits: string[], max = 20): string[] {
-  const some = (list: string[], what: string) => (list.length > max ? [...list.slice(0, max), `${list.length - max} more ${what}`] : list);
-  const sized = files.map((f) => {
+/** What was found, in lines: every finding, then files (paths in `dir`) with their sizes and commits, at most `max` of each and how many more. */
+export function unsavedItems(dir: string, found: Pick<Unsaved, 'files' | 'commits' | 'commitCount'>, notes: string[], max = 20): string[] {
+  const files = [...new Set(found.files)];
+  const more = (n: number, what: string) => (n > 0 ? [`${n} more ${what}, not listed here`] : []);
+  const sized = files.slice(0, max).map((f) => {
     try {
       const st = fs.lstatSync(path.join(dir, f));
       return st.isDirectory() ? `folder ${f}` : `file ${f} (${size(st.size)})`;
@@ -64,9 +64,6 @@ export function unsavedItems(dir: string, files: string[], commits: string[], ma
       return `file ${f} (deleted)`;
     }
   });
-  return [...some(sized, 'files'), ...some(commits.map((c) => `commit ${c}`), 'commits')];
-}
-
-export async function folderState(dir: string, git: GitRun, files: string[], commits: string[]): Promise<FolderState> {
-  return { mark: await folderMark(dir, git), items: unsavedItems(dir, files, commits) };
+  const commits = found.commits.slice(0, max);
+  return [...notes, ...sized, ...more(files.length - sized.length, 'files'), ...commits.map((c) => `commit ${c}`), ...more(found.commitCount - commits.length, 'commits')];
 }

@@ -11,7 +11,10 @@ export interface FolderState {
 
 const TAG = /\n\[unsaved ([0-9a-f]{32})\]((?:\n- [^\n]*)*)$/;
 
-const oneLine = (s: string): string => s.replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, 240);
+const oneLine = (s: string): string => {
+  const line = s.replace(/[\u0000-\u001f\u007f]+/g, ' ');
+  return line.length > 600 ? `${line.slice(0, 600)}... (cut here)` : line;
+};
 
 export const withFolderState = (why: string, s: FolderState): string => `${why}\n[unsaved ${s.mark}]${s.items.map((i) => `\n- ${oneLine(i)}`).join('')}`;
 
@@ -22,12 +25,21 @@ export function splitFolderState(text: string): { why: string; state?: FolderSta
   return { why: text.slice(0, m.index), state: { mark: m[1]!, items: m[2]!.split('\n- ').slice(1) } };
 }
 
+/** How a refusal ends when something in the folder could not be checked now (a remote that did not answer): it carries no mark. */
+export const UNCHECKED = 'part of it could not be checked now; nothing was deleted';
+
 export const CLEARED = 'Folder cleared:';
 
 /** The line a worker's DONE carries once nothing in the folder is needed any more: all of it saved, or shown not to be needed. */
 export const clearedLine = (machine: string, folder: string, mark: string): string => `${CLEARED} ${machine}/${folder} ${mark}`;
 
+/** Whether `report` ends with that line. Other cleared lines, DONE and Learned lines may follow it; anywhere else it is a quote, or was taken back after. */
 export function saysCleared(report: string, machine: string, folder: string, mark: string): boolean {
   const want = clearedLine(machine, folder, mark).toLowerCase();
-  return report.split('\n').some((l) => l.replace(/[`*]/g, '').replace(/^\s*[-•]\s*/, '').trim().replace(/\.$/, '').toLowerCase() === want);
+  const own = report.split('\n').map((l) => l.trim().replace(/^`(.*)`$/, '$1')).filter(Boolean);
+  for (const l of own.reverse()) {
+    if (l.toLowerCase() === want) return true;
+    if (!l.startsWith(CLEARED) && !/^[*_`]*((LEG )?DONE|Learned)[*_`]*: /.test(l)) return false;
+  }
+  return false;
 }

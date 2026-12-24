@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RETIRED_HELD, lightCapConfigError, lightCapOf, type LightCapMode } from './lightCap.ts';
+import { splitFolderState } from '../shared/folderState.ts';
 import { LIGHT_DIR, LightFolders, bareRemote, isLightId, isNetworkRemote, lightName, looseFiles, onlyHere, processesIn, reposIn, scanRepos, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { capacityLines, hasRoomFor, type Computer } from './placement.ts';
@@ -393,7 +394,15 @@ test('w5924: through a real daemon: its hello offers light folders; the portal m
   execFileSync('git', ['-C', clone, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'wip']);
   await assert.rejects(mm.deleteLightFolder('pc', 'agent2'), /delete refused: light folder agent2 holds work its remotes lack \(repo: 1 commit\(s\) on no remote branch\)/);
   assert.ok(fs.existsSync(clone));
-  await mm.deleteLightFolder('pc', 'agent1');
+  // w10896: a finished worker's folder gives its state's mark, over the wire, and goes only for the mark it still has.
+  fs.writeFileSync(path.join(a.path, 'notes.md'), 'findings');
+  const refused = (over: true | 'warn', cleared?: string) => mm.deleteLightFolder('pc', 'agent1', false, false, { over, cleared }).then(() => assert.fail('deleted'), (e: Error) => splitFolderState(e.message));
+  const { mark, items } = (await refused(true)).state!;
+  assert.ok(items.some((i) => /notes\.md/.test(i)));
+  fs.writeFileSync(path.join(a.path, 'late.md'), 'more');
+  const later = (await refused(true, mark)).state!.mark;
+  assert.notEqual(later, mark);
+  await mm.deleteLightFolder('pc', 'agent1', false, false, { over: true, cleared: later });
   assert.ok(!fs.existsSync(a.path));
   await until('agent1 gone from the store', () => !store.machines.get('pc')!.sandboxes!.some((s) => s.id === 'agent1'));
   assert.deepEqual(gameSandboxes(store.machines.get('pc')!.sandboxes).map((s) => s.id), ['sb1'], 'the game sandbox untouched');
