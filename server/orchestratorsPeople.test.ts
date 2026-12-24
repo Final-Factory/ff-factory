@@ -924,6 +924,26 @@ test('list_machines (w1159): folders and the last clean-up only with detail', as
   assert.match(full, /\n {2}last clean-up: /);
   assert.ok(full.length > short.length);
   assert.match(short, /\n {2}sandboxes: /, 'the sandboxes line stays');
+  // w10887: setup lines (here the portal pin) only with detail, or for the one machine named.
+  assert.doesNotMatch(short, /portal pin|portal hosts?:/i);
+  const one = (await call(dispatcher().info, 'list_machines', { machine: 'PC' })).text;
+  assert.match(one, /^- .*machine pc/);
+  assert.match(one, /\n {2}last clean-up: /, 'one machine is printed whole');
+  assert.ok(full.includes(one), 'the same text as in the full list');
+  assert.match((await call(dispatcher().info, 'list_machines', { machine: 'nope' })).text, /no machine "nope"; there are: .*pc/);
+});
+
+test('system_status (w10887): part prints one of its three parts; without it, all of them', async (t) => {
+  const { agents, dispatcher, call } = await setupOnMachine(t);
+  agents.usageLines = () => ['ACCOUNT LINE'];
+  agents.machineStatusLines = () => ['LOAD LINE'];
+  agents.extraStatusLines = () => ['EXTRA LINE'];
+  const status = async (args: object) => (await call(dispatcher().info, 'system_status', args as never)).text;
+  const has = (s: string) => [s.includes('## Capacity'), s.includes('LOAD LINE') && s.includes('EXTRA LINE'), s.includes('ACCOUNT LINE')];
+  assert.deepEqual(has(await status({})), [true, true, true]);
+  assert.deepEqual(has(await status({ part: 'capacity' })), [true, false, false]);
+  assert.deepEqual(has(await status({ part: 'load' })), [false, true, false]);
+  assert.deepEqual(has(await status({ part: 'accounts' })), [false, false, true]);
 });
 
 test("message_person: one person's orchestrator reaches another's chat as a tagged harness message, kept and unread", async (t) => {

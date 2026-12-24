@@ -99,6 +99,13 @@ that has to write it to the prompt cache pays the write price on all of it. So i
   brief keeps one line per topic: the gist that must hold without reading it, the w-numbers, and when to read it. The
   topic's text binds like the brief.
 - **No duplication.** A rule lives in one place: the brief, or the description of the tool it is about.
+- **Short lookups (w10887).** What a coordinator reads between two compactions sets how often it compacts, and three
+  lookups were a large part of it (measured 2026-12-24: `list_work` with an id 26-36% of the growth, at 4,700-7,000 tokens a
+  call; `list_machines` about 11,000 a call; `system_status` up to 17,900). `list_work` with an id now prints each worker's
+  newest report whole and its older ones in a line each (how it opened, what it left open); `full_log: true` prints them all.
+  A worker's `read_work` is unchanged. `list_machines` names a machine's setup warnings and leaves out their text;
+  `machine: "<id>"` prints one machine whole, `detail` every one. `system_status` takes `part`: `capacity`, `load` or
+  `accounts`.
 
 Measured on the API with each coordinator's own options and no conversation (Opus, the first call's input tokens,
 `scripts/coordinatorContext.ts` builds them; Claude Code's preset and its file tools are about 5,500 of each):
