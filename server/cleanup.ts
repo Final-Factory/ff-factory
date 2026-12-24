@@ -871,7 +871,6 @@ export class FailedLeftoverCache {
   private entries = new Map<string, { mtimeMs: number; at: number }>();
   private loaded = false;
   private dirty = false;
-  private dirtyCount = 0;
   private readonly file?: string;
   private readonly ttlMs: number;
 
@@ -932,7 +931,6 @@ export class FailedLeftoverCache {
       fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.entries)));
       fs.renameSync(tmp, this.file);
       this.dirty = false;
-      this.dirtyCount = 0;
     } catch {
       // never fail a pass on cache write
     }

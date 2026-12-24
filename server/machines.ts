@@ -7,7 +7,7 @@ import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
-import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, revokeMachineToken, stageMachineToken, stagedKey, tokenSha } from './machineTokens.ts';
+import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
 import { gitExecFileSync } from './safeGit.ts';
@@ -17,7 +17,7 @@ import type { CheckoutPinMode } from './checkoutPin.ts';
 import path from 'node:path';
 import type http from 'node:http';
 import type { Duplex } from 'node:stream';
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { DEFAULT_USAGE_POLL_MINUTES, ROOT, type Config } from './config.ts';
 import { emit, type Store } from './store.ts';
@@ -56,7 +56,6 @@ import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.
 import { ffuSlotFreeOf, ffuSlotsFullOf, keptFfuReport } from '../shared/capacity.ts';
 import { pageStats } from './ffuSlotsView.ts';
 import type { StaleContext } from './staleOutput.ts';
-import { checkStringMap, readJsonDurable, writeJsonDurable } from './durable.ts';
 import { SEND_AGAIN_MAX, UNREPORTED_MS, UnreportedSends, type UnreportedSend } from './unreportedSends.ts';
 import { DRY_RUN_WHY, dryRun, refuseInDryRun } from './dryRun.ts';
 import { writeKnownHosts, type MachineSsh } from './machineSsh.ts';
@@ -220,7 +219,6 @@ const messageOf = (m: Pick<UnreportedSend, 'uuid' | 'text' | 'from' | 'images' |
 /** How long a turn the portal sent counts as mid-turn before its daemon reports it (w3597, MachineManager.starting). */
 const START_COUNT_MS = 2 * 60_000;
 export { MAIN_CLONE_NO_AGENTS };
-const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 /** What a daemon was told of its resumable sessions and their check-ins, so a change is sent once (w1097, w1196). */
 const resumableKey = (ids: string[], wakes: Record<string, string>, owners: Record<string, SessionOwner> = {}, ffuQueued: number[] = []) => `${ids.join(',')}|${Object.entries(wakes).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}@${v}`).join(',')}|${JSON.stringify(owners)}${ffuQueued.length ? `|${ffuQueued.join(',')}` : ''}`;

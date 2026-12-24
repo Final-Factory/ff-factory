@@ -1,0 +1,1 @@
+- Prune the remaining unused imports, locals and private helpers in the portal, daemon and worker-installer sources (`describeSandbox`, `cloneName`, `maxTail` and unused imports in `server/agents.ts`, `server/index.ts` and `server/machines.ts`); no change in behaviour (w10827).

@@ -2808,7 +2808,6 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   // w8386: with the machine's own unity_editor_root and unity_path when daemon.json sets them (an editor no Hub list
   // names), as the daemon's check reads them (helperBaseline.ts readHelperBaseline).
   const editors = isWin && o.firewall ? unityEditors(f.probe.home, undefined, undefined, editorWhereOf(o, l.daemon)) : [];
-  const sfx = o.firewallSuffix ? ` ${o.firewallSuffix}` : '';
   const recordFirewall = () => recordFirewallGroups(l, m, o.maxSandboxes, editors, o.firewallSuffix);
   // Groups made but never listed (w6913 fifth review: a prompt accepted as its wait ran out, a read-back that failed) are
   // read and listed here, before anything else, so the uninstall removes them: only rules in installOnlyGroups count.
@@ -5089,7 +5088,6 @@ export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSet
     ...(seen.stale ? [`${seen.stale} rule(s) earlier prompts left under ${l.tmp}`] : []),
   ].join('; ');
   if (!elevated()) return say(`WARNING: Windows Firewall: ${what}. This session is not elevated; an elevated tools run or update (the portal's ssh, ops_worker machine_update) makes them.`);
-  const sfx = m.firewallSuffix ? ` ${m.firewallSuffix}` : '';
   try {
     say(`Windows Firewall: ${what}; making the install's rules again.`);
     const editors = unityEditors(undefined, undefined, undefined, editorWhere(l.daemon));
