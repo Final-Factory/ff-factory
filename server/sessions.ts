@@ -879,8 +879,14 @@ export class AgentSession implements SessionHandle {
     } finally {
       this.seating = false;
     }
-    if (unread && this.q && this.seatNext()) this.keepUnread();
-    else this.flushHeld();
+    if (unread && this.q && this.seatNext()) {
+      // The harness's own turn is next: what was held for the person's goes now, behind it, not after all that comes later.
+      if (this.turnStarter?.from !== 'human') {
+        this.flushHeld();
+        this.seatNext();
+      }
+      this.keepUnread();
+    } else this.flushHeld();
   }
 
   /** w11193: the next turn is open for the message that waits (turnStarter), until its result, or until the agent shows no sign of it. */
@@ -1243,7 +1249,9 @@ export class AgentSession implements SessionHandle {
         this.events.emit('ended', this);
         if (unread.length) this.sendAgainAfterCrash(unread, crashed!, !!fellBack);
         // w5931: what was held for the turn it ended in goes to a new process, as it would have to this one.
-        if (this.held.length && !this.stoppedOnPurpose) {
+        // w11193: unless their message sent again just now has the turn: it waits for that one's end.
+        const theirs = unread.length > 0 && !!this.q && this.turnStarter?.from === 'human';
+        if (this.held.length && !this.stoppedOnPurpose && !theirs) {
           this.info.turnOpenSince = undefined;
           this.flushHeld();
         }
@@ -1461,6 +1469,9 @@ export class AgentSession implements SessionHandle {
         if (answered.length) this.unkeep();
         // An error that names none may be the end of any of them: the idle after it clears them all, as it did before w11193.
         this.resultSinceIdle = answered.length > 0 || (m.subtype === 'success' && !m.is_error);
+        // Until then a harness message behind a click whose turn it may have ended is not read as the person's.
+        const behind = this.kept && !this.resultSinceIdle ? [...this.outstanding].find(([, x]) => x.from !== 'human') : undefined;
+        if (behind) this.turnStarter = { uuid: behind[0], from: behind[1].from };
         for (const u of [...answered, ...passed]) this.outstanding.delete(u);
         // The CLI goes on with a message that waited behind the one that started this turn: the next turn is that
         // message's (a [worker update] queued behind a person's message starts a turn of the harness's, w607).

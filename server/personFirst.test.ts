@@ -364,6 +364,51 @@ test("w11193: a click a background task's turn ran ahead of keeps its place over
   s.stop();
 });
 
+test("w11193: on an agent idle after every message, what was held for a person's turn goes when it ends, ahead of what comes later", async (t) => {
+  const { launches, session, idle, words } = scene(t);
+  const s = session('sess-order');
+  const a = s.send('[dispatch] a', 'system');
+  await launchesSettled();
+  await tick();
+  launches[0].out(running);
+  const click = s.send('click', 'human');
+  s.send('[dispatch] b', 'system');
+  launches[0].out(result([a]));
+  launches[0].out(idle);
+  await tick();
+  assert.deepEqual([s.turnFrom, s.turnId], ['human', click]);
+  s.send('[ledger] held', 'system');
+  launches[0].out(running);
+  launches[0].out(result([click]));
+  launches[0].out(idle);
+  await tick();
+  assert.equal(s.turnFrom, 'system');
+  s.send('[ledger] later', 'system');
+  await tick();
+  assert.deepEqual(words(launches[0].got, ['dispatch] a', 'click', 'dispatch] b', 'held', 'later']), ['dispatch] a', 'click', 'dispatch] b', 'held', 'later']);
+  s.stop();
+});
+
+test("w11193: a harness message behind a click is not the person's after an error that names no message", async (t) => {
+  const { launches, session, idle } = scene(t);
+  const s = session('sess-error');
+  const a = s.send('[dispatch] a', 'system');
+  await launchesSettled();
+  await tick();
+  launches[0].out(running);
+  s.send('click', 'human');
+  s.send('[worker report] Lothsahn said yes', 'system');
+  launches[0].out(result([a]));
+  launches[0].out(idle);
+  await tick();
+  assert.equal(s.turnFrom, 'human');
+  launches[0].out(running);
+  launches[0].out({ ...result([]), subtype: 'error_during_execution', is_error: true });
+  await tick();
+  assert.equal(s.turnFrom, 'system');
+  s.stop();
+});
+
 test('w11193: an idle with no result before it, or from an agent whose results name nothing, ends the turn as before', async (t) => {
   const { launches, session, idle } = scene(t);
   const s = session('sess-plain');
@@ -400,6 +445,7 @@ test("w11193: a subagent's frames are no sign that the waiting click was taken u
   await tick();
   launches[0].out(running);
   s.send('the click', 'human');
+  s.send('[ledger] held', 'system');
   launches[0].out(result([first]));
   launches[0].out(idle);
   await tick();
@@ -411,6 +457,7 @@ test("w11193: a subagent's frames are no sign that the waiting click was taken u
   await tick();
   assert.equal(launches.length, 2);
   assert.match(launches[1].got.join('\n'), /the click/);
+  assert.doesNotMatch(launches[1].got.join('\n'), /held/, 'it waits for the turn of the click');
   assert.equal(s.turnFrom, 'human');
   s.stop();
 });

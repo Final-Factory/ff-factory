@@ -4407,10 +4407,11 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   (`AgentSession.turnIdle`, `keepUnread`; tests: `w11193:` in `server/personFirst.test.ts`). A message sent after a turn's
   result but before its idle does not take over what that turn still does (a background task's work): it has the next one.
   A process that ends before showing any sign of taking it up gets it sent again, and a harness message that starts a new process after a
-  person's turn died is the harness's. Three limits: when Claude Code reads several waiting messages as one turn, the first
+  person's turn died is the harness's. Four limits: when Claude Code reads several waiting messages as one turn, the first
   one decides, so a click merged behind a `[worker update]` counts only when the orchestrator quotes it in `words`; and
   stopping the agent to compact it (agy) or to interrupt it still forgets a waiting message. A turn Claude Code starts by
-  itself while a person's message waits (its own background task's end) reads as that person's. Before w607 any harness message among those
+  itself while a person's message waits (its own background task's end) reads as that person's. A message sent between a harness turn's result and
+  its idle, and taken up with no idle at all, still reads as the harness's. Before w607 any harness message among those
   not yet answered made the turn the harness's, and on 2026-10-07 (07:45-08:00 UTC) `ops_worker` refused Lothsahn's own
   request three times because a worker's report arrived mid-turn. Every gate reads this one value:
   - `ops_worker` `send` opening a job, `deploy` and `restart` ([ops-worker.md](ops-worker.md));
