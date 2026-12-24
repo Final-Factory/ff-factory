@@ -319,7 +319,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // uncounted is only laxer than its portal, which holds the limit.
 // w10940 (no bump): `reason?: 'scan-timeout'` on `self_update_ack` (daemon to portal, optional). An older portal ignores it and
 // treats the refusal as before; an older daemon omits it, and the portal reads its old text (machineLink.ts updateRefused).
-const DECIDED = { protocol: 9, fingerprint: 'e0ec79960a037e52' };
+// w10897 (no bump): optional `looseFor` and `loose` on the light folder delete. An older daemon ignores both and refuses a folder
+// with files outside every repository, as before; an older portal sends neither, and this daemon then copies nothing.
+const DECIDED = { protocol: 9, fingerprint: '7343853a01987e56' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
