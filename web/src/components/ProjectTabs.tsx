@@ -1,4 +1,5 @@
-import { Activity, lazy, Suspense, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { Activity, Suspense, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { lazyPanel } from '../lazyPanel';
 import type { ProjectTab } from '../api';
 import { BASE, PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
@@ -12,7 +13,7 @@ import { Icon } from './ui';
 import { useRoute } from '../util';
 import { scopeOf } from '../ledgerScope';
 
-const PortalSettingsModal = lazy(() => import('./Settings').then((m) => ({ default: m.PortalSettingsModal })));
+const PortalSettingsModal = lazyPanel(() => import('./Settings').then((m) => m.PortalSettingsModal));
 
 /**
  * w8913 (docs/multi-project.md §8, S2b): one tab per project this login can open, along the top of the page, the current

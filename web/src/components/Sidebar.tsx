@@ -1,4 +1,5 @@
-import { lazy, memo, Suspense, useCallback, useMemo, useState, type ReactNode } from 'react';
+import { memo, Suspense, useCallback, useMemo, useState, type ReactNode } from 'react';
+import { lazyPanel } from '../lazyPanel';
 import type { AppState, SessionInfo } from '../../../shared/types';
 import type { FleetComputer } from '../../../shared/fleet';
 import { opsSession, personalOrchestrators, sessionIndex, useStore } from '../store';
@@ -32,7 +33,7 @@ import { brandOf, pageProject, productOf } from '../brand';
 import { scopeWork } from '../../../shared/ledgerScope';
 import { usePortalViews } from '../ledgerScope';
 
-const SettingsModal = lazy(() => import('./Settings').then((m) => ({ default: m.SettingsModal })));
+const SettingsModal = lazyPanel(() => import('./Settings').then((m) => m.SettingsModal), true);
 
 export const Sidebar = memo(function Sidebar({
   app,
