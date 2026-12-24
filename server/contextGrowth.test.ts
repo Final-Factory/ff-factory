@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { contextCycles, contextReport, messageKind, portalCycles } from './contextGrowth.ts';
+import { contextCycles, contextCyclesSliced, contextReport, messageKind, portalCycles, portalCyclesSliced } from './contextGrowth.ts';
 import type { TranscriptEvent } from '../shared/types.ts';
 import { readPortalLogs } from './portalLogs.ts';
 import { CHARS_PER_TOKEN } from '../shared/spend.ts';
@@ -237,4 +237,20 @@ test('w9068: portal_logs coordinator_context reads an agy coordinator\'s portal 
   assert.match(out, /own output \(text, thinking, tool inputs; estimated\)/);
   assert.match(out, /dispatcher: no transcript on this host/);
   assert.doesNotMatch(out, new RegExp(SECRET_WORDS));
+});
+
+test('w10825: the sliced reading gives the same cycles and lets the event loop run between lines', async () => {
+  const text = transcript();
+  for (const partial of [false, true]) assert.deepEqual(await contextCyclesSliced(text, partial, 0), contextCycles(text, partial));
+  assert.deepEqual(await portalCyclesSliced(agyEvents()), portalCycles(agyEvents()));
+  let ran = 0;
+  let going = true;
+  const beat = () => {
+    ran++;
+    if (going) setImmediate(beat);
+  };
+  setImmediate(beat);
+  await contextCyclesSliced(text, false, 0);
+  going = false;
+  assert.ok(ran >= text.split('\n').length / 2, `the loop ran ${ran} times`);
 });
