@@ -7,7 +7,7 @@ import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
-import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
+import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, replacedKey, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
 import { gitExecFileSync } from './safeGit.ts';
@@ -226,6 +226,12 @@ const resumableKey = (ids: string[], wakes: Record<string, string>, owners: Reco
 
 /** Machine ids: short, lower-case, safe in a path and a LaunchAgent label. */
 export { MACHINE_ID, enrolledMachines, issueMachineToken, revokeMachineToken };
+
+/** A daemon's bearer token: the whole token, and the machine id in it. */
+const BEARER = /^Bearer\s+(ffm_([a-z0-9-]+)_[A-Za-z0-9_-]{40,})$/;
+
+/** w8913: how long a replaced credential is dialled before it is told, how often again, and the pause that starts it over. */
+export const REPLACED_DIAL = { afterMs: 15 * 60_000, againMs: 24 * 60 * 60_000, gapMs: 10 * 60_000 };
 
 const SANDBOX_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
@@ -1097,6 +1103,13 @@ export class MachineManager {
   childAlert?: (machineId: string, project: string, ok: boolean, why: string | undefined) => void;
   /** When linkRefusedAlert last told about each machine (once an hour per machine). */
   private linkRefusedAt = new Map<string, number>();
+  /**
+   * w8913: a second daemon on a connected machine keeps dialling with the credential its current one replaced (wired by
+   * index.ts like linkRefusedAlert). Told after REPLACED_DIAL.afterMs of it, then once a day.
+   */
+  replacedDialAlert?: (machineId: string, title: string, text: string) => void;
+  /** Refused dials with a machine's replaced credential: since when, the last one, and when replacedDialAlert last told. */
+  private replacedDials = new Map<string, { since: number; last: number; told?: number }>();
 
   /** Its daemon's worker fence report (w5555, machine/fenceGate.ts): stored on the machine, alerted when it fails. */
   takeFence(id: string, raw: unknown): void {
@@ -2639,7 +2652,7 @@ export class MachineManager {
    * the current one and a staged one both open the portal until the machine connects with one of them.
    */
   private credential(header: string | undefined): { id: string; hash: string; staged: boolean } | undefined {
-    const m = /^Bearer\s+(ffm_([a-z0-9-]+)_[A-Za-z0-9_-]{40,})$/.exec(header ?? '');
+    const m = BEARER.exec(header ?? '');
     if (!m) return undefined;
     const t = this.tokens();
     const got = createHash('sha256').update(m[1]).digest();
@@ -3307,7 +3320,9 @@ export class MachineManager {
       if (!locked) recent.push(now);
       if (recent.length) this.failures.set(ip, recent);
       else this.failures.delete(ip);
-      console.warn(`machine: refused a connection from ${ip}${locked ? ' (too many failures)' : ''}`);
+      const old = this.replacedCredential(req.headers.authorization);
+      console.warn(`machine: refused a connection from ${ip}${locked ? ' (too many failures)' : ''}${old ? `: it presents ${old}'s replaced credential` : ''}`);
+      if (old) this.replacedDial(old, ip, now);
       // CRLF as HTTP has it: a bare LF made the daemon's client fail to parse the refusal and log a parse error, not the 401.
       socket.write(`HTTP/1.1 ${locked ? '429 Too Many Requests' : '401 Unauthorized'}\r\nConnection: close\r\n\r\n`);
       socket.destroy();
@@ -3317,6 +3332,37 @@ export class MachineManager {
     // The address each daemon links from (w5575): what the tailnet-only check judges, listed before it is enforced.
     console.log(`machine ${id}: link from ${ip}`);
     return { id, hash: cred!.hash, staged: cred!.staged };
+  }
+
+  /** The machine whose replaced credential (server/machineTokens.ts replacedKey) a refused bearer token is, if any (w8913). */
+  private replacedCredential(header: string | undefined): string | undefined {
+    const m = BEARER.exec(header ?? '');
+    const want = m && this.store.machines.has(m[2]) ? this.tokens()[replacedKey(m[2])] : undefined;
+    return want && timingSafeEqual(Buffer.from(want, 'hex'), createHash('sha256').update(m![1]).digest()) ? m![2] : undefined;
+  }
+
+  /**
+   * w8913: a refused dial with machine `id`'s replaced credential. While the machine is connected with its current one, the
+   * dialler is another daemon: BEAST's old Wingman daemon dialled so from 2026-12-19 to 12-24, 13,000 refusals that named
+   * only an address. The dials of a daemon that is just being given its new credential end before REPLACED_DIAL.afterMs.
+   */
+  private replacedDial(id: string, ip: string, now: number) {
+    const seen = this.replacedDials.get(id);
+    const d = seen && now - seen.last < REPLACED_DIAL.gapMs ? seen : { since: now, last: now, told: seen?.told };
+    d.last = now;
+    this.replacedDials.set(id, d);
+    if (!this.links.has(id) || now - d.since < REPLACED_DIAL.afterMs) return;
+    if (d.told !== undefined && now - d.told < REPLACED_DIAL.againMs) return;
+    d.told = now;
+    const name = this.store.machines.get(id)?.name ?? id;
+    this.replacedDialAlert?.(
+      id,
+      `${name}: a second daemon keeps dialling`,
+      `[machines] ${id} is connected, and another daemon has dialled this portal from ${ip} for ${Math.round((now - d.since) / 60_000)} min with the credential ` +
+        `${id}'s current one replaced. It is refused each time and takes no work. It is most likely an older install for this portal that nobody stopped ` +
+        `(on ${id}, or a copy of its folder elsewhere): find its task or service, check that it holds no sandboxes or unpushed work, and retire it. ` +
+        `docs/machines.md, "A second daemon with a replaced credential is named".`,
+    );
   }
 
   /**

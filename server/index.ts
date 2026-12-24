@@ -669,6 +669,11 @@ machines.linkRefusedAlert = (_machineId, title, text) => {
   notifier.host(title, text);
   machines.report?.(text);
 };
+// w8913: a second daemon on a connected machine dials with its replaced credential, to the orchestrator and the host's devices.
+machines.replacedDialAlert = (_machineId, title, text) => {
+  notifier.host(title, text);
+  machines.report?.(text);
+};
 // w5916: a person's hold on a machine (a drain, or config placement.hold) drains its CI runners (machine/loadRunners.ts)
 // w9551: the ci_runners setting: GitHub's runner lists, read every few minutes, give each runner its kind and its online
 // state; each daemon is sent its plan when it changes (server/ciRunners.ts, machine/ciRunnerScale.ts)
