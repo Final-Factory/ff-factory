@@ -67,7 +67,7 @@ import type { Borrowers } from '../server/borrowers.ts';
 import { type SlotCacheEnv, type SlotServerAddr, FFU_CACHE_SHARE_VAR, compileCacheLines, ffuSharedCargoHome, ffuSharedSccacheDir, slotCacheEnv, stopSlotServer } from './compileCache.ts';
 import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
-import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, FFU_LONG_SESSION_GB, GROWTH_BUILD_GB, GROWTH_WALK_MS, admissionLine, admissionNeedGB, growthNow, judgeAdmission, liveAdmissionMode, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
+import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, FFU_LONG_SESSION_GB, FFU_WARM_TARGET_MIN_GB, GROWTH_BUILD_GB, GROWTH_WALK_MS, admissionLine, admissionNeedGB, growthNow, judgeAdmission, liveAdmissionMode, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcDropped, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
 import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, keepPlace, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, type RefusedLook } from './ffuSlotPlaces.ts';
 
@@ -3035,7 +3035,8 @@ function setReleased(st: FfuSlotState, list: NonNullable<FfuSlotState['released'
 
 /**
  * w10337: what the builds of each slot's current hand-over added to its target, for those the take judged to need disk (a warm
- * slot of the own branch says nothing about a new branch's builds). Left out: a size at the take or now that is not a whole
+ * slot of the own branch says nothing about a new branch's builds). A cold slot's is left out: it writes everything anew, which
+ * says nothing about a hand-over, and counting it would raise the floor the clean-up empties slots for. Left out too: a size at the take or now that is not a whole
  * walk's, unless it already grew by the most that counts; and a holder that built nothing. What the clean-up took meanwhile
  * lowers the figure, never raises it over what was written.
  */
@@ -3043,7 +3044,7 @@ function growthOf(d: FfuSlotDeps, slots: FfuSlot[]): Map<string, { take: string;
   const out = new Map<string, { take: string; gb: number }>();
   for (const s of slots) {
     const m = s.admitted;
-    if (!m || m.holder !== s.holder || !m.whole || m.targetGB === undefined || !(m.gb > 0)) continue;
+    if (!m || m.holder !== s.holder || !m.whole || m.targetGB === undefined || m.targetGB < FFU_WARM_TARGET_MIN_GB || !(m.gb > 0)) continue;
     const dir = slotTarget(d.root, s.id);
     const t = d.admission?.sizeOf ? d.admission.sizeOf(dir) : targetSizeGB(dir, { budgetMs: GROWTH_WALK_MS, stopGB: m.targetGB + FFU_LONG_SESSION_GB });
     const gb = Math.min(FFU_LONG_SESSION_GB, Math.round((t.gb - m.targetGB) * 10) / 10);

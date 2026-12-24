@@ -54,10 +54,10 @@ export interface SlotGrowth {
   gb: number;
   at: string;
 }
-/** The newest growths kept, for how long, and how many it takes before they count: one odd session never moves a computer's number. */
+/** The newest growths kept, for how long, and how many it takes before they count: from four on, the upper quartile is never the largest one, so one odd session does not set it. */
 export const GROWTH_KEEP = 12;
 export const GROWTH_KEEP_MS = 14 * 24 * 3_600_000;
-export const GROWTH_MIN = 3;
+export const GROWTH_MIN = 4;
 /** Under this a holder built nothing to speak of, which says nothing about a build. */
 export const GROWTH_BUILD_GB = 1;
 /** The longest a release measures one target, outside the slots' lock; one cut off by it is not recorded. */
@@ -66,11 +66,13 @@ export const GROWTH_WALK_MS = 5_000;
 export const growthNow = (list: SlotGrowth[] | undefined, now: number): SlotGrowth[] =>
   (list ?? []).filter((g) => g.gb >= GROWTH_BUILD_GB && now - (Date.parse(g.at) || 0) < GROWTH_KEEP_MS).slice(-GROWTH_KEEP);
 
-/** What to give one more build here by what this computer's builds added: their upper quartile, at most FFU_BUILD_MAX_GB. Undefined with too few. */
+/** What to give one more hand-over here by what this computer's builds added: their upper quartile, at most FFU_BUILD_MAX_GB. Undefined with too few. */
 export function measuredBuildGB(list: SlotGrowth[] | undefined, now: number): number | undefined {
   const gbs = growthNow(list, now).map((g) => g.gb).sort((a, b) => a - b);
   return gbs.length < GROWTH_MIN ? undefined : Math.min(FFU_BUILD_MAX_GB, Math.ceil(gbs[Math.ceil(gbs.length * 0.75) - 1]));
 }
+/** The most a size walk counts to, in GB: over any target seen (33 GB on m3), so a large slot's builds are still measured. */
+export const TARGET_WALK_STOP_GB = 80;
 /**
  * A target under this many GB is cold ("far under a warm size"): its next build writes most of a cold build. A GUESS: a
  * quarter of the measured cold build, well under the 6.8 GB a workspace test build left (docs/ffu-sandboxes.md), and above
@@ -133,14 +135,14 @@ export interface TargetSize {
 }
 
 /**
- * The size of a cargo target, by a walk that stops at `budgetMs` or once it has counted `stopGB` (past a long
- * session's size there is nothing more to learn). Links and junctions are never followed. A folder that is not there is 0 GB, whole.
+ * The size of a cargo target, by a walk that stops at `budgetMs` or once it has counted `stopGB` (far
+ * past any target seen: until w10337 it stopped at 24 GB, and what builds still had to write to a larger one counted as nothing). Links and junctions are never followed. A folder that is not there is 0 GB, whole.
  * Never throws: what cannot be read counts for nothing.
  */
 export function targetSizeGB(dir: string, o: { budgetMs?: number; stopGB?: number; now?: () => number } = {}): TargetSize {
   const now = o.now ?? Date.now;
   const until = now() + (o.budgetMs ?? ADMISSION_WALK_MS);
-  const stop = (o.stopGB ?? FFU_LONG_SESSION_GB) * 1024 ** 3;
+  const stop = (o.stopGB ?? TARGET_WALK_STOP_GB) * 1024 ** 3;
   let bytes = 0;
   let n = 0;
   // cargo hard-links its outputs (deps/ and the profile folder): each file is counted once, by its device and inode.
@@ -233,14 +235,18 @@ const n1 = (v: number) => (Object.is(v, -0) ? 0 : v).toFixed(1);
 const tenth = (v: number, up: boolean) => n1((up ? Math.ceil(v * 10 - 1e-9) : Math.floor(v * 10 + 1e-9)) / 10);
 
 export function judgeAdmission(i: AdmissionInput): AdmissionVerdict {
-  const needGB = i.fresh ? Math.max(FFU_COLD_BUILD_GB, i.measuredGB ?? 0) : admissionNeedGB({ targetGB: i.target.gb, ownBranch: i.ownBranch, measuredGB: i.measuredGB });
+  const need = (measuredGB?: number) => (i.fresh ? Math.max(FFU_COLD_BUILD_GB, measuredGB ?? 0) : admissionNeedGB({ targetGB: i.target.gb, ownBranch: i.ownBranch, measuredGB }));
+  const needGB = need(i.measuredGB);
   const pending = i.others.reduce((a, o) => a + o.gb, 0);
   const warnGB = i.warnGB !== undefined && i.warnGB >= 0 ? i.warnGB : DISK_WARN_GB_DEFAULT;
   const roomGB = i.freeGB - pending - warnGB;
-  const fits = needGB <= 0 || needGB <= roomGB + 1e-9; // w8948: a tie exact in GB but not in floats fits
+  // w10337: with no other build writing, the rule for every computer lets a build in: a computer that cannot be cleaned up to its
+  // measured figure would else refuse FFU work until that figure is a fortnight old, since a refused take measures nothing.
+  const alone = pending <= 0 && need() <= roomGB + 1e-9;
+  const fits = needGB <= 0 || needGB <= roomGB + 1e-9 || alone; // w8948: a tie exact in GB but not in floats fits
   const target = i.fresh ? 'a new slot, no target' : `target ${i.target.whole ? '' : 'at least '}${i.target.gb.toFixed(1)} GB${i.ownBranch ? ', its own branch' : ''}`;
   const others = i.others.length ? `${n1(pending)} GB the other holders' builds still have to write (${i.others.map((o) => `${o.slot} ${n1(o.gb)}`).join(', ')})` : 'no other build writing';
-  const text = `needs ${tenth(needGB, !fits)} GB, ${tenth(i.freeGB, fits)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n1(warnGB)} GB; ${tenth(roomGB, fits)} GB left for it; ${i.measuredGB ? `builds here added ${i.measuredGB} GB (measured); ` : ''}a cold build is ${FFU_COLD_BUILD_GB} GB, a hand-over to another branch ${FFU_HANDOVER_GB} GB or more and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3 and, for the other branch, m5; a guess elsewhere)`;
+  const text = `needs ${tenth(needGB, !fits)} GB, ${tenth(i.freeGB, fits)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n1(warnGB)} GB; ${tenth(roomGB, fits)} GB left for it; ${i.measuredGB ? `builds here added ${i.measuredGB} GB (measured${alone && needGB > roomGB + 1e-9 ? ', more than is left, but no other build is writing' : ''}); ` : ''}a cold build is ${FFU_COLD_BUILD_GB} GB, a hand-over to another branch ${FFU_HANDOVER_GB} GB or more and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3 and, for the other branch, m5; a guess elsewhere)`;
   return { fits, needGB, roomGB, pendingGB: pending, warnGB, text };
 }
 

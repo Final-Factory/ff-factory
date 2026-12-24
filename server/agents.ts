@@ -10142,7 +10142,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         // a drive under 40 GB (FFU_NEW_SLOT_MIN_FREE_GB) also cannot create a new ffu slot beyond those already made.
         ...(() => {
           const dr = this.machines.diskRoom(m.id);
-          const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB, dr?.buildGB);
+          const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB);
           const full = ffuSlotsFullOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB);
           if (full && isStartedBuildsWhy(full)) this.machines.ffuDiskHeld?.(m.id, `${full}${ffuNext.length ? `; no slot yet: ${ffuNext.join(', ')}` : ''}`);
           const free = ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB);
@@ -13943,7 +13943,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     const ffuCargo = !!w && isFfuCargoWork({ ...w, needs }, a.prompt);
     const cargoOn = role === 'dispatcher' && ffuCargo && !a.disk_cleanup ? (lightOn ?? this.newWorkOn(a.sandbox, a.machine)) : undefined;
     const cargoDisk = cargoOn ? this.machines.diskRoom(cargoOn) : undefined;
-    const cargoNo = cargoDisk ? cargoShortOf(cargoDisk.freeBytes, cargoDisk.warnGB, cargoDisk.buildGB) : undefined;
+    const cargoNo = cargoDisk ? cargoShortOf(cargoDisk.freeBytes, cargoDisk.warnGB) : undefined;
     if (cargoNo) this.machines.diskRefused(w!.id, cargoOn!, cargoNo);
     if (cargoNo) throw new Error(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${cargoNo}. Leave it Queued: it starts there, or on a computer with room, once the clean-up frees the drive.`);
     // w11131: seats are counted at once, so of several starts in a row the one past the agent limit is refused here, not held.
@@ -14200,7 +14200,7 @@ ${w.repo ?? ''}
           if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt)) continue;
           if (this.awayProblem(id, fresh)) continue;
           if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
-          if (isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.diskCleanup && (() => { const dr = this.machines.diskRoom(id); return cargoShortOf(dr?.freeBytes, dr?.warnGB, dr?.buildGB); })()) continue;
+          if (isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.diskCleanup && (() => { const dr = this.machines.diskRoom(id); return cargoShortOf(dr?.freeBytes, dr?.warnGB); })()) continue;
           if (this.reservedProblem(id, fresh)) continue;
           if (this.timedPinProblem(id, timed)) continue;
           if (pinRefusal(fresh.id, pin, id)) continue;

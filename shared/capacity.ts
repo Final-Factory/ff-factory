@@ -455,8 +455,8 @@ export const FFU_COLD_BUILD_GB = 14;
 export const FFU_BUILD_MAX_GB = 24;
 /**
  * w10337: the disk one more FFU build is given on a computer, in whole GB: a cold build, or what its own slots' builds measured
- * when that is more (FfuSlotsReport.buildGB). Placement, `ffu-slot take` and the clean-up's floor all go by it, so no worker is
- * sent to a computer whose take then refuses it.
+ * when that is more (FfuSlotsReport.buildGB). The clean-up's floor goes by it, and so do placement and `ffu-slot take` while another
+ * build there still writes; with none, both let a build in by the 14 GB rule (judgeAdmission).
  */
 export const ffuBuildGB = (measured?: number): number => (measured && measured > FFU_COLD_BUILD_GB ? Math.min(FFU_BUILD_MAX_GB, Math.ceil(measured)) : FFU_COLD_BUILD_GB);
 
@@ -516,10 +516,10 @@ export const cargoFloorGB = (warnGB?: number, buildGB?: number): number => (warn
 export const isCargoShortWhy = (why: string): boolean => /\bits sandbox drive has [\d.]+ GB free, under the \d+ GB a new FFU \(cargo\) worker needs\b/.test(why);
 
 /** The cargoShort reason for a drive with `freeBytes` free (w3396/w10073), or undefined when it has room. */
-export function cargoShortOf(freeBytes: number | undefined, warnGB?: number, buildGB?: number): string | undefined {
+export function cargoShortOf(freeBytes: number | undefined, warnGB?: number): string | undefined {
   if (freeBytes === undefined) return undefined;
-  // w10073: count FFU disk admission (warnGB + a build: 14 GB, or what builds there measured, w10337) so machines whose ffu-slot take would refuse on disk admission stay Queued.
-  const minGB = cargoFloorGB(warnGB, buildGB);
+  // w10073: count FFU disk admission (warnGB + 14 GB) so machines whose ffu-slot take would refuse on disk admission stay Queued.
+  const minGB = cargoFloorGB(warnGB);
   if (freeBytes >= minGB * 1024 ** 3) return undefined;
   return `its sandbox drive has ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under the ${minGB} GB a new FFU (cargo) worker needs (w3396; work that builds no FFU checkout: decide_work ffu_build false)`;
 }
@@ -632,7 +632,7 @@ export const ffuPlacedSince = (r: FfuSlotsReport | undefined, workers: readonly 
  * that start_agent then refused for the disk.
  */
 export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number, warnGB?: number): boolean =>
-  !!r && !cargoShortOf(freeBytes, warnGB, r.buildGB) && !ffuSlotsFullOf(r, placed, freeBytes, warnGB);
+  !!r && !cargoShortOf(freeBytes, warnGB) && !ffuSlotsFullOf(r, placed, freeBytes, warnGB);
 
 /**
  * w10898: how many of `legs` FFU legs waiting for a computer could start there now: no more than its ffu build slots to take,
