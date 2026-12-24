@@ -1,9 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
 import { run } from './proc.ts';
 import { runOffThread } from './hostProbe.ts';
-import { endSpawnThreadForTest, execFileOffThread, portalSpawnMode, spawnThreadOn, useSpawnThread } from './spawnThread.ts';
+import { endSpawnThreadForTest, execFileOffThread, execFileOffThreadP, portalSpawnMode, spawnThreadOn, useSpawnThread } from './spawnThread.ts';
 
 const node = process.execPath;
 /** The daemon's worker thread and the Linux portal's helper process (w10867): the same code, held to the same answers. */
@@ -289,4 +293,39 @@ test('w10867: where the portal starts its programs', () => {
   assert.equal(portalSpawnMode({ FF_SPAWN_THREAD: 'off' }, 'linux', false), false);
   assert.equal(portalSpawnMode({ FF_SPAWN_THREAD: 'thread' }, 'linux', false), 'thread');
   assert.equal(portalSpawnMode({ FF_SPAWN_THREAD: 'process' }, 'win32', true), 'process');
+});
+
+test('w9235: the promise answers as promisify(execFile) does, and a failure carries its output', async () => {
+  const [off, on] = await both(async () => {
+    const ok = await execFileOffThreadP(node, ['-e', "process.stdout.write('out')"]);
+    const bad = await execFileOffThreadP(node, ['-e', "process.stderr.write('why'); process.exit(3)"]).catch((e) => ({ code: e.code, stderr: e.stderr }));
+    return { ok, bad };
+  });
+  assert.deepEqual(on, off);
+  assert.deepEqual(on, { ok: { stdout: 'out', stderr: '' }, bad: { code: 3, stderr: 'why' } });
+});
+
+test("w9235: the machine config check starts no program on the daemon's own loop", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w9235-writers-'));
+  const file = path.join(dir, 'machine.json');
+  fs.writeFileSync(file, '{}');
+  const real = childProcess.execFile;
+  const started: string[] = [];
+  childProcess.execFile = ((cmd: string) => {
+    started.push(cmd);
+    throw new Error(`${cmd} started on the loop`);
+  }) as unknown as typeof real;
+  syncBuiltinESMExports();
+  useSpawnThread('thread', () => {});
+  try {
+    const { machineConfigWriters, WRITERS_UNREAD } = { ...(await import('../machine/machineConfigWriters.ts')), ...(await import('../shared/machineConfig.ts')) };
+    const said = await machineConfigWriters(file);
+    assert.deepEqual(started, []);
+    assert.ok(!said?.startsWith(WRITERS_UNREAD), said ?? 'no writer found');
+  } finally {
+    useSpawnThread(false);
+    childProcess.execFile = real;
+    syncBuiltinESMExports();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -449,6 +449,13 @@ export function execFileOffThread(cmd: string, args: string[], opts: ThreadExecO
   }
 }
 
+/** execFileOffThread as a promise, answering as promisify(execFile) does: the error carries stdout and stderr (w9235). */
+export function execFileOffThreadP(cmd: string, args: string[], opts: ThreadExecOptions = {}): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFileOffThread(cmd, args, opts, (err, stdout, stderr) => (err ? reject(Object.assign(err, { stdout, stderr })) : resolve({ stdout, stderr })));
+  });
+}
+
 /** Tests: end the thread as a crash would (its pending programs answer code -1, the next one starts a new thread). */
 export function endSpawnThreadForTest(): Promise<unknown> | undefined {
   return worker?.terminate();
