@@ -80,7 +80,7 @@ test('w10378: an open project, one built within the hour and one an agent uses a
   assert.deepEqual(await w.plan('on'), []);
 });
 
-test('w10378: warn, the default, says what it would remove and removes nothing; on removes it and keeps the records', async (t) => {
+test('w10378: warn says what it would remove and removes nothing; on removes it and keeps the records', async (t) => {
   const w = world(t);
   const s = w.sandbox('slot1', { [HEX('a')]: 90, [HEX('b')]: 2 }, RECORD(HEX('b')));
   const warned = await w.pass();
@@ -156,10 +156,10 @@ test('w10378: a removal the system refuses leaves the archive whole under its ow
   assert.deepEqual([r.removed.length, r.failed.length, s.left()], [0, 1, [HEX('a'), HEX('b')]]);
 });
 
-test('w10378: the setting is warn unless the portal says otherwise', () => {
-  assert.equal(STALE_OUTPUT_DEFAULTS.sceneArchives, 'warn');
-  assert.equal(staleOutputSettings({ sceneArchives: 'yes' }).sceneArchives, 'warn');
-  assert.equal(staleOutputSettings({ sceneArchives: 'on' }).sceneArchives, 'on');
+test('w10337: old scene archives are removed by default; warn and off are the way back', () => {
+  assert.equal(STALE_OUTPUT_DEFAULTS.sceneArchives, 'on');
+  assert.equal(staleOutputSettings({ sceneArchives: 'yes' }).sceneArchives, 'on');
+  assert.equal(staleOutputSettings({ sceneArchives: 'warn' }).sceneArchives, 'warn');
   assert.equal(staleOutputSettings({ sceneArchives: 'off' }).sceneArchives, 'off');
 });
 

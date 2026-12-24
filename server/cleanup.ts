@@ -1916,7 +1916,7 @@ export async function planCleanup(opts: {
   /**
    * w10337: judge a Unity project's lock by the running processes' command lines too, for its stale cache entries (never for
    * the last-resort rule that takes the caches whole). `on` acts on a stale lock, `warn` says so and leaves it as before.
-   * The scene archives (w10378) go by the verdict in either mode: their own rule is warn-first (`sceneArchives`).
+   * The scene archives (w10378) go by the verdict in either mode: they have their own setting (`sceneArchives`).
    */
   staleLock?: { mode: 'warn' | 'on'; cmds: () => Promise<string[] | undefined>; log: (line: string) => void };
 }): Promise<CleanupItem[]> {

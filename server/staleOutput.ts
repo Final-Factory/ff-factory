@@ -60,8 +60,8 @@ export interface StaleOutputSettings {
   ffuSlotSweep: 'off' | 'warn' | 'on';
   /**
    * w10378: packed scene archives of earlier player builds (Library/EntitySceneBundles/ContentArchives) that a sandbox's last
-   * build does not name, in a low pass (cleanup.ts `sandbox-lib-scene-archives`). warn (the default, warn-first): measured and
-   * logged, none removed; on: removed, oldest first, until free space is no longer short; off: not looked at.
+   * build does not name, in a low pass (cleanup.ts `sandbox-lib-scene-archives`). warn (the way back): measured and
+   * logged, none removed; on (the default since w10337): removed, oldest first, until free space is no longer short; off: not looked at.
    */
   sceneArchives: 'off' | 'warn' | 'on';
   /** w9594: unattributed entries in `<sandbox>/Builds/` or `.nightly-builds/` untouched this many days (and holding no git repo) go. */
@@ -80,7 +80,7 @@ export const STALE_OUTPUT_DEFAULTS: StaleOutputSettings = {
   ffuBusyRetry: 'on',
   ffuBusyRetryMinutes: 5,
   ffuSlotSweep: 'on',
-  sceneArchives: 'warn',
+  sceneArchives: 'on',
   unattributedBuildDays: 14,
 };
 
