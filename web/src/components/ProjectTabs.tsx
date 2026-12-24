@@ -3,15 +3,15 @@ import type { ProjectTab } from '../api';
 import { BASE, PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
 import { DeviceRequests } from './DeviceRequests';
+import { NewProjectForm } from './Projects';
 import { NewVersionBanner } from '../App';
 import { Lightbox } from './Images';
+import { MasterView } from './MasterView';
 import { setAddingProject, setMasterOpen, setPortalSettingsOpen, useAddingProject, useMasterOpen, usePortalSettingsOpen } from '../master';
 import { Icon } from './ui';
 import { useRoute } from '../util';
 import { scopeOf } from '../ledgerScope';
 
-const NewProjectForm = lazy(() => import('./Projects').then((m) => ({ default: m.NewProjectForm })));
-const MasterView = lazy(() => import('./MasterView').then((m) => ({ default: m.MasterView })));
 const PortalSettingsModal = lazy(() => import('./Settings').then((m) => ({ default: m.PortalSettingsModal })));
 
 /**
@@ -214,27 +214,27 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
       )}
       <Suspense fallback={null}>
         {bar && portal && settingsOpen && <PortalSettingsModal onClose={() => setPortalSettingsOpen(false)} />}
-        {bar && adding === 'bar' && (
-          <div className="project-add-pop" role="dialog" aria-label="Add a project">
-            <h3>New project</h3>
-            <NewProjectForm
-              autoFocus
-              onCancel={() => setAdding(false)}
-              onAdded={(p) => {
-                setAdding(false);
-                refreshTabs();
-                switchProject(`/p/${p.id}/`);
-              }}
-            />
-          </div>
-        )}
       </Suspense>
+      {bar && adding === 'bar' && (
+        <div className="project-add-pop" role="dialog" aria-label="Add a project">
+          <h3>New project</h3>
+          <NewProjectForm
+            autoFocus
+            onCancel={() => setAdding(false)}
+            onAdded={(p) => {
+              setAdding(false);
+              refreshTabs();
+              switchProject(`/p/${p.id}/`);
+            }}
+          />
+        </div>
+      )}
       <div className="gbars portal-gbars" data-testid="portal-gbars">
         <NewVersionBanner />
         <DeviceRequests active={portal} />
       </div>
       <div className="tabs-body">
-        <Suspense fallback={null}>{master && <MasterView />}</Suspense>
+        {master && <MasterView />}
         {/* The project's own page stays mounted under the view, paused via Activity so going back to it is instant without burning timers/renders underneath. */}
         <Activity mode={master ? 'hidden' : 'visible'}>
           <div className="tabs-project">{children}</div>

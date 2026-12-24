@@ -4,6 +4,7 @@ import type { AppState, HostStatus } from '../../shared/types';
 import { OnYouProvider, useAttention } from './attention';
 import { WaitingPanel } from './components/WaitingPanel';
 import { Login } from './components/Login';
+import { NoAccess } from './components/Projects';
 import { ProjectDown, ProjectTabs } from './components/ProjectTabs';
 import { OrchestratorView } from './components/OrchestratorView';
 import { SessionView } from './components/SessionView';
@@ -22,7 +23,6 @@ import { displayName, fmtBytes, fmtClock, href, navigate, useMediaQuery, useRout
 import { brandOf, productOf, useProduct } from './brand';
 
 // Route panels and modals not shown on the default home page: loaded on demand to keep initial index.js small.
-const NoAccess = lazy(() => import('./components/Projects').then((m) => ({ default: m.NoAccess })));
 const NewSandboxModal = lazy(() => import('./components/Modals').then((m) => ({ default: m.NewSandboxModal })));
 const DispatcherPanel = lazy(() => import('./components/DispatcherPanel').then((m) => ({ default: m.DispatcherPanel })));
 const StandingAgentModal = lazy(() => import('./components/StandingModal').then((m) => ({ default: m.StandingAgentModal })));
@@ -98,7 +98,7 @@ function Page() {
   if (auth === 'needed') return <Login />;
   // w8946: on a portal-only hub, a non-portal multi-project login uses All projects (MasterView) directly with no hub socket.
   if (portalOnly && !tabsPortal && tabsCount >= 2) return null;
-  if (auth === 'elsewhere') return <Suspense fallback={PanelFallback}><NoAccess /></Suspense>;
+  if (auth === 'elsewhere') return <NoAccess />;
   if (auth === 'down' && !app) return <ProjectDown />;
   if (auth === 'unknown' || !app) {
     return <ConnectingSplash />;
