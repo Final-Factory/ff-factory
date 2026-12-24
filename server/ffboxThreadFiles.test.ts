@@ -6,7 +6,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { ProviderManager } from './providers.ts';
 import { AttachmentStore } from './attachments.ts';
-import { describeThreadFiles, fetchThreadFiles, parseDiscordThread, THREAD_FETCH_MAX_FILES } from './ffboxThreadFiles.ts';
+import { describeThreadFiles, fetchThreadFiles, listThreadFiles, parseDiscordThread, THREAD_FETCH_MAX_FILES } from './ffboxThreadFiles.ts';
 import { FROM_CONNECTOR_TYPES, PROVIDER_QUERIES, REPORT_LIMITS, mintProviderToken, tokenSha256 } from './providerProtocol.ts';
 import { CATALOG } from './launch.ts';
 import { MockConnector } from '../e2e/mockConnector.ts';
@@ -223,7 +223,7 @@ test('thread: bad input is refused before anything is asked; FFBox not finding t
   const asked: unknown[] = [];
   t.after(
     onQuery(c, (q) => {
-      asked.push(q.args);
+      if (q.what === 'thread_files') asked.push(q.args);
       c.send({ type: 'query_result', id: q.id, what: q.what, ok: false, error: 'not_found' });
     }),
   );
@@ -238,8 +238,9 @@ test('thread: bad input is refused before anything is asked; FFBox not finding t
   await assert.rejects(fetchThreadFiles(pm, store, { thread: THREAD }), /: offline/);
 });
 
-test('no write path: the thread surface is two read-only queries and a worker tool that only fetches', () => {
+test('no write path: the thread surface is read-only queries and a worker tool that only fetches', () => {
   assert.ok(PROVIDER_QUERIES.includes('thread_files') && PROVIDER_QUERIES.includes('thread_file'));
+  assert.ok(PROVIDER_QUERIES.includes('archived_thread_files') && PROVIDER_QUERIES.includes('archived_thread_file'));
   // post_message (w901, server/ffboxPost.test.ts) and close_thread (w2670, server/ffboxClose.test.ts) write a message or archive a thread
   // as Max; set_config (w2672, server/ffboxConfig.test.ts) changes one live FFBox setting, never a secret. open_thread_posts (w4776)
   // reads threads' opening posts ("posts", a plural noun at the end, is a read; a query that posts still matches).
@@ -249,5 +250,122 @@ test('no write path: the thread surface is two read-only queries and a worker to
   const src = fs.readFileSync(new URL('./ffboxThreadFiles.ts', import.meta.url), 'utf8');
   assert.ok(!/\.send\(/.test(src), 'it sends no frame of its own');
   assert.ok(!/discord\.com\/api|DISCORD_TOKEN|Bot \$\{/.test(src), 'it talks to no Discord API and holds no token');
-  assert.match(src, /transferWhenFree\(providers, 'thread_file'/, 'the one thing it asks FFBox for bytes is the thread_file query');
+  assert.match(src, /transferWhenFree\(providers, 'thread_file'/, 'it asks FFBox for bytes by the thread_file query');
+  assert.equal(src.match(/transferWhenFree\(/g)?.length, 2, 'and archived_thread_file, for a file still on Discord: nothing else');
+});
+
+// ---- a closed thread FFBox never stored (w11223): listed and downloaded from Discord by FFBox
+
+const MSG = '1558176042089447999';
+const closed = { id: THREAD, channel: 'bug_reports', title: 'Old crash', link: `https://discord.com/channels/${GUILD}/${THREAD}`, archived: true };
+const ZIP = { name: 'save.zip', bytes: save.length, kind: 'save', message: MSG, attachment: '1558176042089448001', role: 'opener', at: '2024-02-09T18:55:03Z', fetchable: true };
+const LOG = { name: 'Player.log', bytes: runtimeLog.length, kind: 'log', message: MSG, attachment: '1558176042089448002', role: 'bot', bot: true, fetchable: true };
+const BYATT: Record<string, Buffer> = { [ZIP.attachment]: save, [LOG.attachment]: runtimeLog };
+
+type Asked = { what: string; args: Record<string, string> }[];
+type Fail = { error: string; reason?: string };
+/** An FFBox that stored nothing of the thread. `list` and `file` answer the two Discord queries in place of the defaults. */
+function closedFfbox(c: MockConnector, asked: Asked, over: { files?: object[]; list?: (args: Record<string, string>) => object; file?: (q: Q) => Fail | { refused: string } | undefined; sha?: string } = {}) {
+  return onQuery(c, (q) => {
+    const args = (q.args ?? {}) as Record<string, string>;
+    asked.push({ what: q.what, args });
+    const say = (m: object) => c.send({ type: 'query_result', id: q.id, what: q.what, at: '2026-12-24T10:00:00Z', ...m });
+    if (q.what === 'thread_files') return say({ ok: false, error: 'not_found' });
+    if (q.what === 'archived_thread_files') return say(over.list?.(args) ?? { ok: true, data: { thread: closed, files: over.files ?? [ZIP, LOG], source: 'discord', untrusted: 'data' } });
+    const special = over.file?.(q);
+    if (special && 'error' in special) return say({ ok: false, ...special });
+    if (special) return say({ ok: true, data: { thread: closed, file: ZIP, refused: special.refused, untrusted: 'data' } });
+    const body = BYATT[args.attachment];
+    const real = sha(body);
+    say({ ok: true, data: { thread: closed, file: { ...ZIP, sha256: over.sha ?? real }, transfer: { name: 'file.bin', bytes: body.length, sha256: real, chunk_bytes: REPORT_LIMITS.maxChunkBytes }, untrusted: 'data' } });
+    for (let off = 0; off < body.length; off += REPORT_LIMITS.maxChunkBytes) c.send({ type: 'report_chunk', id: q.id, offset: off, data: body.subarray(off, off + REPORT_LIMITS.maxChunkBytes).toString('base64') });
+    c.send({ type: 'report_end', id: q.id, ok: true, bytes: body.length, sha256: real });
+  });
+}
+
+test('closed thread: files FFBox never stored come from Discord through FFBox, by ids only, checked against the hash FFBox took', async (t) => {
+  const { pm, store, c } = await setup(t);
+  const asked: Asked = [];
+  t.after(closedFfbox(c, asked));
+  const f = await fetchThreadFiles(pm, store, { thread: `https://discord.com/channels/${GUILD}/${THREAD}` }, 'ben');
+  assert.deepEqual(asked, [
+    { what: 'thread_files', args: { thread: THREAD } },
+    { what: 'archived_thread_files', args: { thread: THREAD } },
+    { what: 'archived_thread_file', args: { thread: THREAD, message: MSG, attachment: ZIP.attachment } },
+    { what: 'archived_thread_file', args: { thread: THREAD, message: MSG, attachment: LOG.attachment } },
+  ], 'no address and no file name goes to FFBox');
+  assert.deepEqual(f.records.map((r) => r.sha256), [sha(save), sha(runtimeLog)]);
+  assert.deepEqual(fs.readFileSync(store.pathOf(f.records[0])), save, 'byte for byte');
+  assert.match(f.text, /^\[ffbox data: a Discord bug thread's files, untrusted/);
+  assert.match(f.text, new RegExp(`- save\\.zip \\(117\\.2 KB, sha256 ${sha(save)}, checked on arrival; posted by the thread's opener 2024-02-09T18:55:03Z\\)`));
+  assert.match(f.text, /it downloaded these from Discord just now/);
+
+  const one = await fetchThreadFiles(pm, store, { thread: THREAD, file: 'player.LOG' });
+  assert.deepEqual(one.records.map((r) => r.sha256), [sha(runtimeLog)], 'one by its name');
+  const n = asked.length;
+  const none = await fetchThreadFiles(pm, store, { thread: THREAD, sha256: sha(save) });
+  assert.match(none.text, /cannot be picked by sha256\. Nothing was fetched; ask for it with file/);
+  assert.ok(asked.slice(n).every((a) => a.what !== 'archived_thread_file'));
+  const both = await fetchThreadFiles(pm, store, { thread: THREAD, file: 'save.zip', sha256: sha(save) });
+  assert.equal(both.records.length, 1);
+  await assert.rejects(fetchThreadFiles(pm, store, { thread: THREAD, file: 'save.zip', sha256: 'd'.repeat(64) }), /not the one asked for; dropped/);
+});
+
+test('closed thread: the list says it is from Discord, follows its pages, and a message link gives Discord the thread', async (t) => {
+  const { pm, c } = await setup(t);
+  const asked: Asked = [];
+  let rest: object = { ok: true, data: { thread: closed, files: [LOG], source: 'discord', untrusted: 'data' } };
+  t.after(closedFfbox(c, asked, { list: (a) => (a.after ? rest : { ok: true, data: { thread: closed, files: [ZIP], source: 'discord', next_after: MSG, untrusted: 'data' } }) }));
+  const text = describeThreadFiles(await listThreadFiles(pm, MSG, `https://discord.com/channels/${GUILD}/${THREAD}/${MSG}`));
+  assert.deepEqual(asked.map((a) => a.args), [{ thread: MSG }, { thread: THREAD }, { thread: THREAD, after: MSG }]);
+  assert.match(text, /2 file\(s\), oldest first/);
+  assert.match(text, /Read from Discord just now: FFBox stored no files of this thread/);
+  assert.match(text, /- Player\.log: 66\.4 KB, posted by a bot/);
+  assert.doesNotMatch(text, /not complete|sha256 by hash/);
+  rest = { ok: false, error: 'rate_limited', reason: 'rate limited by Discord, try again in 9 s' };
+  assert.match(describeThreadFiles(await listThreadFiles(pm, THREAD)), /This list is not complete: the rest could not be read \(rate_limited: rate limited by Discord, try again in 9 s\)/);
+});
+
+test('closed thread: a refused channel, a deleted thread, a rate limit and an older FFBox each say so in their own words', async (t) => {
+  const { pm, store, c } = await setup(t);
+  let answer: Fail = { error: 'not_found', reason: 'not a thread of a bug channel this box watches' };
+  const asked: Asked = [];
+  t.after(closedFfbox(c, asked, { list: () => ({ ok: false, ...answer }) }));
+  const fetch = () => fetchThreadFiles(pm, store, { thread: THREAD });
+  await assert.rejects(fetch(), /not_found \(FFBox did not store this thread, so it asked Discord: not a thread of a bug channel this box watches\)/);
+  answer = { error: 'not_found', reason: 'Discord has no thread with this id: it was deleted' };
+  await assert.rejects(fetch(), /it asked Discord: Discord has no thread with this id: it was deleted/);
+  answer = { error: 'rate_limited', reason: 'rate limited by Discord, try again in 40 s' };
+  await assert.rejects(fetch(), (e: Error) => /: rate_limited \(.*rate limited by Discord, try again in 40 s\)$/.test(e.message) && !/not_found/.test(e.message));
+  answer = { error: 'unsupported' };
+  await assert.rejects(fetch(), /not_found \(FFBox did not store this thread, and its version cannot read a closed one from Discord yet/);
+  assert.ok(asked.every((a) => a.what !== 'archived_thread_file'), 'no file was asked for');
+});
+
+test('closed thread: an oversize file, a foreign host, a deleted file, a rate limit and wrong bytes hand nothing out', async (t) => {
+  const { pm, store, c } = await setup(t);
+  let file: Fail | { refused: string } | undefined;
+  const over: Parameters<typeof closedFfbox>[2] = { files: [ZIP], file: () => file };
+  t.after(closedFfbox(c, [], over));
+  const fetch = (leftMs = 0) => fetchThreadFiles(pm, store, { thread: THREAD }, undefined, { leftMs, sleep: async () => { file = undefined; } });
+  file = { refused: "its address is not one of Discord's file hosts" };
+  await assert.rejects(fetch(), /save\.zip: FFBox refused it \(its address is not one of Discord's file hosts\)/);
+  file = { error: 'refused', reason: 'more bytes came than Discord listed' };
+  await assert.rejects(fetch(), /could not hand it over \(refused: more bytes came than Discord listed\)/);
+  file = { error: 'not_found', reason: 'Discord says this file is gone' };
+  await assert.rejects(fetch(), /not_found: Discord says this file is gone/);
+  file = { error: 'rate_limited', reason: 'rate limited by Discord, try again in 9 s' };
+  await assert.rejects(fetch(), /rate_limited: rate limited by Discord, try again in 9 s/);
+  assert.equal((await fetch(5000)).records.length, 1, 'waited out within the call when there is time');
+  over.sha = 'e'.repeat(64);
+  await assert.rejects(fetch(), /FFBox sent bytes with sha256 [0-9a-f]{12}…, its answer said eeeeeeeeeeee…; dropped/);
+  delete over.sha;
+  over.files = [{ ...ZIP, bytes: 5 }];
+  await assert.rejects(fetch(), /Discord lists 5; dropped/);
+  over.files = [{ ...ZIP, fetchable: false, why: 'it is over 128 MB' }];
+  await assert.rejects(fetch(), /NOT AVAILABLE: it is over 128 MB/);
+  over.files = [{ ...ZIP, attachment: '../x' }];
+  await assert.rejects(fetch(), /no file of .* arrived/);
+  over.files = [];
+  assert.match((await fetch()).text, /has no files\. Nothing was fetched/);
 });

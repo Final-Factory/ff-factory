@@ -256,7 +256,7 @@ export interface BusyWait {
  * copies and 256 MB; one before w11158 kept each copy five minutes, so the ninth fetch in five minutes was busy. Nothing
  * was begun on such an answer, so asking again is safe. When the wait runs out, the answer's reason says so.
  */
-export async function transferWhenFree(providers: ProviderManager, what: 'report' | 'thread_file' | 'diagnosis_file', args: Record<string, number | string>, sink: TransferSink, wait: BusyWait) {
+export async function transferWhenFree(providers: ProviderManager, what: 'report' | 'thread_file' | 'archived_thread_file' | 'diagnosis_file', args: Record<string, number | string>, sink: TransferSink, wait: BusyWait) {
   const sleep = wait.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   let waited = 0;
   for (let n = 0; ; n++) {
