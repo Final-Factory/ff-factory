@@ -121,11 +121,11 @@ not fixed by hand. A hand step is only for a broken machine that needs working n
 it shows is missing is reported for the requester to hand up. A job that asks this worker to carry a
 standard upgrade or a feature's rollout step by hand is answered with that missing change instead.
 
-The route has two halves. The dispatcher makes the settings it can (`add_machine` `max_unity`, `max_agents_per_sandbox`,
-`max_sandbox_agents`) and sends the requester's orchestrator the step in a `decide_work` note, naming the exact action.
+The route has two halves. The dispatcher makes the settings it can (`machine_settings` `agentLimit`, how many agents run on the
+computer; `add_machine` `max_unity`) and sends the requester's orchestrator the step in a `decide_work` note, naming the exact action.
 The orchestrator then calls `ops_worker` with action **`machine_update`**: `machine`, exactly one `work_ids` entry (the
-person's own open request that asks for it), and `max_sandboxes`, `max_agents_per_sandbox` or `max_unity` for what
-changes. On a Windows PC also `dev_drive` (make its Dev Drive if it has none), `move_to_dev_drive` (also re-create its
+person's own open request that asks for it), and `max_sandboxes`, `max_agents_per_sandbox` (agents that may share
+one game sandbox, never the agent limit; refused for a project cell's computer, where it decides nothing) or `max_unity` for what changes. On a Windows PC also `dev_drive` (make its Dev Drive if it has none), `move_to_dev_drive` (also re-create its
 sandboxes on it, which the installer refuses while an agent or an editor is in one) and `dev_drive_max_gb`
 ([worker-install.md](worker-install.md#the-dev-drive-w900), w900); an update that names none of them makes no drive. After a verified portal deploy none of this is needed for the daemon update itself: FF Factory does it, to every
 machine, by itself ([After a verified deploy](#after-a-verified-deploy-w887)). "Update the machines" at any other time is one

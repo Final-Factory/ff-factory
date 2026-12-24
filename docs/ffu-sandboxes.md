@@ -1151,7 +1151,7 @@ changed", with 296 to 526 of 1926 to 2255 units stale).
      warm slot back on that branch (review w9084 L4); a new worker's take has no branch. A session that holds a slot already (a resumed
      worker) takes none. It waits at most `LEASE_AT_START_BOUND_MS` (2 min); a slower take goes on and is logged when it
      ends. A refusal never stops the start. The agent's first message says which slot it got, or that none was free.
-   - A start refused after the take (the agent cap, admission, or attachments that could not be fetched) gives the slot back
+   - A start refused after the take (the agent limit, admission, or attachments that could not be fetched) gives the slot back
      (`startLease`, `ffuReleaseLeased`: `release --slot` through the same handler), whether the take ended before the refusal or
      after it (review w9084 L2).
    - A new worker's slot is taken on no branch. The worker's first `ffu-slot take --branch <b>` switches that slot (when it holds no

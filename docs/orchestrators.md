@@ -854,7 +854,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
    editors, while the ledger log still said "lothdesktop has room". The portal journal shows why: the flag lines in a
    request's log are stamped when they are written, and `ledger: queued while a computer has room` fired for
    lothdesktop at 01:11 UTC and for beast at 04:44 UTC; a line read hours later looked current. A flag now carries the
-   computer's numbers at that moment: "lothdesktop: 2 of 6 sandboxes free, 6 live agents of 10, RAM 63% at this time".)
+   computer's numbers at that moment: "lothdesktop: 2 of 6 sandboxes free, 6 of 10 agents, RAM 63% at this time".)
 
    **When room is re-checked, and what starts a queued request.** Nothing starts a queued request by itself: the
    dispatcher does, when it hears about room.
@@ -1607,7 +1607,7 @@ without one means it is off or failing, worth a person's look.
 | `shared/workState.ts` `workLive` | status `new`, the dispatcher deciding (was "Queued") | Working |
 | `shared/workState.ts` `workLive` | status `queued` (was "queued it for capacity", whatever the note said) | Queued; WRONG when a computer that could take it has room |
 | `shared/workState.ts` `workLive` | status `blocked` with its blocker | Blocked on the blocker |
-| `shared/workState.ts` `workLive`, `server/sessions.ts` `send` | a held message: agent cap or sandbox (`machines.ts` `placeFull`, `capFull`), placing again (`placeAgain.ts`) | Queued |
+| `shared/workState.ts` `workLive`, `server/sessions.ts` `send` | a held message: agent limit or sandbox (`machines.ts` `placeFull`, `capFull`), placing again (`placeAgain.ts`) | Queued |
 | the same | a held message: machine offline (`placeAgain.ts` "is offline"), a held brief its daemon refuses (outdated, offline, guard) | Blocked on the machine |
 | `shared/agentState.ts` `agentState` | agent between turns: job, check-in (was "Waiting") / held message | Working / Queued or Blocked |
 | `server/orchestrators.ts` `decide` | `queue` (was free text "it waits (say for what)") | Queued, capacity only, refused with room (w1089: for the kind of work it needs; a held computer is named, not counted) |
@@ -4232,7 +4232,7 @@ to do; ignore this reminder" notes, so no past wake had failed to fire and no re
 
 **The limits count agents mid-turn, nothing else** (w384, 2026-10-04: a follow-up to an idle worker was refused with
 "already 6 agents running" while six idle workers held every slot). A machine's
-agent cap (`machine_settings` `agentLimit`, w10894: its sandboxes' and its standing agents together, w536) and `max_agents_per_sandbox` (the portal has no
+agent limit (`machine_settings` `agentLimit`, w10894: its sandboxes' and its standing agents together, w536) and `max_agents_per_sandbox` (the portal has no
 limit of its own since w510: it runs no workers, and `limits.maxSessions` is retired) count sessions that are
 running, starting or waiting for a permission answer (`isMidTurn`, `server/sessions.ts`). An idle session, its process up
 or not, takes no slot. Orchestrators never count. The Unity editor limits are unchanged.
@@ -4247,7 +4247,7 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   one pass, the daemon refused the resumes past `max_sandbox_agents`, and each request sat "Stalled (<worker> failed)"). A
   turn the portal sends counts as mid-turn from the send until its daemon reports it, at most 2 minutes
   (`MachineManager.starting`, `server/machines.ts`), so one pass of resumes does not see the same free slot twice. A daemon
-  that still refuses at an agent cap (`AGENT_CAP_REFUSAL`: `max_sandbox_agents`, `max_agents_per_sandbox`, its agent cap)
+  that still refuses at an agent limit (`AGENT_CAP_REFUSAL`: its agent limit, `max_agents_per_sandbox`, or an older daemon's `max_sandbox_agents`)
   sends `failed`; the portal puts that message back in the send queue (`SessionManager.requeueRefused`) instead of marking
   the worker in error. The request shows Queued for a free agent slot; the message is tried again when any turn ends or
   after `CAP_REFUSED_HOLD_MS` (1 min), and may move to a computer with room (w2046).

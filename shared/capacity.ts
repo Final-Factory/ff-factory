@@ -22,14 +22,14 @@ import type { AgentIntegrity, FfuSlotsReport, PairPlayer, PlayerCacheReport, Wor
  * "RAM below 85%", "until capacity frees". Deliberately about the wait, not the nouns alone: a request named "sandbox
  * cleanup" or "w633's editor fix" is not a capacity wait.
  */
-const NOUN = '(?:sandbox(?:es)?|slots?|editors?|agent slots?|agent cap|capacity|room|ram|memory|machines?|computers?|places?)';
+const NOUN = '(?:sandbox(?:es)?|slots?|editors?|agent slots?|agent (?:cap|limit)|capacity|room|ram|memory|machines?|computers?|places?)';
 const CAPACITY_WAIT: readonly RegExp[] = [
   new RegExp(`\\b(?:free|open|empty|spare|available|vacant)\\s+${NOUN}\\b`, 'i'),
   new RegExp(`\\b(?:no|any|until|when|once|while)\\s+(?:a\\s+|an\\s+|the\\s+|more\\s+)?(?:\\w+\\s+)?${NOUN}\\s+(?:is|are|becomes?|frees?|free up|frees up|opens?|available|free|full|busy)\\b`, 'i'),
   new RegExp(`\\b(?:wait(?:s|ing)?|queue[ds]?|held|blocked)\\s+(?:for|on|until)\\s+(?:a\\s+|an\\s+|the\\s+|any\\s+)?(?:free\\s+)?${NOUN}\\b`, 'i'),
   /\b(?:all|every)\s+(?:\w+\s+){0,3}(?:in use|busy|taken|occupied|full)\b/i,
   /\bno\s+(?:free|room|capacity|place|seat)\b/i,
-  /\bagent cap\b/i,
+  /\bagent (?:cap|limit)\b/i,
   /\bram\b.{0,30}(?:\b\d{2}\s?%|\b(?:above|over|below|under|drops?|high)\b)/i,
 ];
 

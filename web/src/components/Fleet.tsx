@@ -132,7 +132,7 @@ function Meters({ c, health, now }: { c: FleetComputer; health?: HostHealth; now
       )}
       {/* w8913 S4: other projects' agents here; a project's name only for a person with a grant to it (server/machineCensus.ts). */}
       {!!s.others?.length && (
-        <span className="fl-meter" data-testid="other-projects" title="Agents of other projects on this computer. They count against its agent cap.">
+        <span className="fl-meter" data-testid="other-projects" title="Agents of other projects on this computer. They count against its agent limit.">
           Others: {s.others.map((o) => `${o.name} ${o.workers}${o.cap ? `/${o.cap}` : ''}`).join(', ')}
         </span>
       )}

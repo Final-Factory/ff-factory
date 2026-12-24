@@ -102,7 +102,7 @@ export function othersText(others: readonly OtherProjectCount[]): string {
 export function agentOthersLine(list: readonly ProjectOccupancy[]): string | undefined {
   const n = list.reduce((s, p) => s + p.workers, 0);
   if (!n) return undefined;
-  return `  other projects (w8913, counts only): ${n} agent${n === 1 ? '' : 's'} of other projects mid-turn here; they count against this machine's agent cap, and its parent daemon refuses a start past it`;
+  return `  other projects (w8913, counts only): ${n} agent${n === 1 ? '' : 's'} of other projects mid-turn here; they count against this machine's agent limit, and its parent daemon refuses a start past it`;
 }
 
 // ---------------------------------------------------------------- the hub's census for a cell (PUT /internal/census)

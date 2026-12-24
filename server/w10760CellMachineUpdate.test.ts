@@ -332,6 +332,9 @@ test('w10760: OpsWorker.cellMachineInstall enforces approval gates and HubCellMa
   await assert.rejects(() => ops.cellMachineInstall(orch('o2', BEN), { project: 'lens-scout', machine: 'cassidy-pc', workId: 'w9999', installTools: true }), /not your open request/);
   await assert.rejects(() => ops.cellMachineInstall(orch('o2', BEN), { project: 'unknown-cell', machine: 'cassidy-pc', workId: 'w10760', installTools: true }), /no configured cell/);
 
+  // w10894: it would change nothing there, so it is refused with the setting that decides.
+  await assert.rejects(() => ops.cellMachineInstall(orch('o2', BEN), { project: 'lens-scout', machine: 'cassidy-pc', workId: 'w10760', maxAgentsPerSandbox: 4 }), /machine_settings agentLimit/);
+
   // Happy path: starts immediately, polls to completion, tells Ben's orchestrator.
   const reply = await ops.cellMachineInstall(orch('o2', BEN), { project: 'lens-scout', machine: 'cassidy-pc', workId: 'w10760', installTools: true });
   assert.match(reply, /Updating cassidy-pc in project "lens-scout" over its daemon's link/);
