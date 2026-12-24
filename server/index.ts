@@ -1839,6 +1839,7 @@ const blockerWatch = new BlockerWatch({
   groupedRecheck: new GroupedRecheck({
     gh: (repo, person) => ghRunner(person, `w10758 grouped recheck on ${repo}`),
     mode: () => cfg.ciGroupedRecheck,
+    file: isDryRun ? undefined : path.join(cfg.dataDir, 'grouped-recheck.json'),
     hasIdleRunner: (repo) => ciQueue.hasIdleRunner(repo),
     isStillWaiting: (workId, ref, head) => {
       const w = store.work.get(workId.toLowerCase());

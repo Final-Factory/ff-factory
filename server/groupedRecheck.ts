@@ -15,6 +15,7 @@
 // - A single pending PR never stalls: it flushes to solo immediately if a runner is idle or after GROUP_RECHECK_WAIT_MS.
 // - Owner-only live config `ciGroupedRecheck` ('off' | 'on'; unset = 'off') turns it off at once: any pending or
 //   in-flight batch is cancelled/cleaned up and every PR immediately falls back to solo recheck.
+import { checkObject, readJsonDurable, writeFileDurable } from './durable.ts';
 import type { Runner } from './githubTokens.ts';
 import { checkPostBatchFreshness } from './freshBeforeMerge.ts';
 import { cancelRun, createBranch, deleteBranch, dispatch, listRuns, mergeIntoBranch, repoCi, trunkTip, type ActionsRun, type RepoCi } from './repoCi.ts';
@@ -69,6 +70,8 @@ export interface GroupedRecheckDeps {
   mode?: () => unknown;
   now?: () => number;
   log?: (line: string) => void;
+  /** Where the pairs are kept across a portal restart; absent: in memory only (tests, a dry run). */
+  file?: string;
   /** Whether the repo's CI runner pool currently has an idle runner (if so, never hold a lone pending PR). */
   hasIdleRunner?: (repo: string) => boolean;
   /** Whether `workId` is still blocked on CI for `ref` at `head` (if false, drop/cancel). */
@@ -92,6 +95,13 @@ export interface GroupedRecheckDeps {
   };
 }
 
+/** The state file's shape: the Sets of a batch as arrays. */
+interface SavedState {
+  pending: GroupedRecheckMember[];
+  batches: (Omit<GroupedRecheckBatch, 'mergedPartnerShas' | 'leftUnmerged'> & { mergedPartnerShas: string[]; leftUnmerged: number[] })[];
+  soloFallback: [string, number][];
+}
+
 const memberKey = (ref: string, head: string) => `${ref.toLowerCase()}@${head.toLowerCase()}`;
 
 export class GroupedRecheck {
@@ -100,10 +110,61 @@ export class GroupedRecheck {
   /** PRs at `ref@head` that must run solo (pair failed, conflicted, timed out, or timed out waiting for partner). */
   private soloFallback = new Map<string, number>();
   private seq = 0;
+  /** The state as last written. */
+  private savedText = '';
   private d: GroupedRecheckDeps;
 
   constructor(d: GroupedRecheckDeps) {
     this.d = d;
+    this.load();
+  }
+
+  /**
+   * A restart (every deploy, about hourly) used to forget the running pairs: their runs went on with nobody reading
+   * them, and the same pull requests were paired and run again (2 of the first 4 pairs, 2026-12-24 06:52Z).
+   */
+  private load(): void {
+    if (!this.d.file) return;
+    try {
+      const saved = readJsonDurable<Partial<SavedState>>(this.d.file, { check: checkObject, generations: 0 });
+      if (!saved) return;
+      const batches = (saved.batches ?? []).map((b): [string, GroupedRecheckBatch] => [
+        b.id,
+        { ...b, mergedPartnerShas: new Set(b.mergedPartnerShas), leftUnmerged: new Set(b.leftUnmerged) },
+      ]);
+      const paired = new Set(batches.flatMap(([, b]) => b.members.map((m) => memberKey(m.ref, m.head))));
+      const pending = (saved.pending ?? []).filter((m) => !paired.has(memberKey(m.ref, m.head)));
+      const solo = new Map(saved.soloFallback ?? []);
+      this.batches = new Map(batches);
+      this.pending = pending;
+      this.soloFallback = solo;
+      this.savedText = this.stateText();
+      for (const b of this.batches.values()) this.log(`resumed ${b.branch} (${b.state}) after a restart`);
+    } catch (e) {
+      this.log(`could not read the saved pairs (${(e as Error).message}); starting with none`);
+    }
+  }
+
+  private stateText(): string {
+    const state: SavedState = {
+      pending: this.pending,
+      batches: [...this.batches.values()].map((b) => ({ ...b, mergedPartnerShas: [...b.mergedPartnerShas], leftUnmerged: [...b.leftUnmerged] })),
+      soloFallback: [...this.soloFallback],
+    };
+    return JSON.stringify(state);
+  }
+
+  /** Write the state if it changed. A failed write costs only what a restart would forget, so it never stops a merge. */
+  private save(): void {
+    if (!this.d.file) return;
+    const text = this.stateText();
+    if (text === this.savedText) return;
+    try {
+      writeFileDurable(this.d.file, text, { generations: 0 });
+      this.savedText = text;
+    } catch (e) {
+      this.log(`could not save the pairs (${(e as Error).message})`);
+    }
   }
 
   private now() {
@@ -138,6 +199,7 @@ export class GroupedRecheck {
     if (st !== 'none') return st === 'pending' || st === 'running';
     this.pending.push({ ...member, enqueuedAt: this.now() });
     this.log(`queued ${member.ref} (${member.workId}) at ${member.head.slice(0, 10)} for grouped recheck (${this.pending.length} pending)`);
+    this.save();
     return true;
   }
 
@@ -181,9 +243,11 @@ export class GroupedRecheck {
     this.soloFallback.delete(key);
     this.pending = this.pending.filter((m) => memberKey(m.ref, m.head) !== key);
     const batch = this.findBatch(key);
-    if (!batch) return;
-    if (mergeSha) batch.mergedPartnerShas.add(mergeSha.toLowerCase());
-    this.removeMemberFromBatch(batch, key, true);
+    if (batch) {
+      if (mergeSha) batch.mergedPartnerShas.add(mergeSha.toLowerCase());
+      this.removeMemberFromBatch(batch, key, true);
+    }
+    this.save();
   }
 
   /** Record that merging `ref` at `head` failed after a passed batch; remove from batch and mark solo fallback. */
@@ -196,6 +260,14 @@ export class GroupedRecheck {
 
   /** Advance active batches and pair/flush pending PRs. Safe to call twice per BlockerWatch tick. */
   async tick(): Promise<void> {
+    try {
+      await this.advance();
+    } finally {
+      this.save();
+    }
+  }
+
+  private async advance(): Promise<void> {
     const now = this.now();
     // Prune stale soloFallback entries older than 6 h so memory stays bounded.
     for (const [k, at] of this.soloFallback) {
@@ -283,6 +355,7 @@ export class GroupedRecheck {
 
   private markSolo(ref: string, head: string): void {
     this.soloFallback.set(memberKey(ref, head), this.now());
+    this.save();
   }
 
   private async startPair(
@@ -335,6 +408,7 @@ export class GroupedRecheck {
         leftUnmerged: new Set(),
       };
       this.batches.set(id, batch);
+      this.save();
       this.log(`started ${branch} for #${a.pr}+#${b.pr} on ${c.trunk}@${baseMain.slice(0, 10)} -> ${batchSha.slice(0, 10)}`);
       return 'started';
     } catch (e) {
