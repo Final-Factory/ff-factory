@@ -201,6 +201,7 @@ import { configureAgentAccount } from './agentAccount.ts';
 import { dataGuardSettings, footprint, gzipRatioCached, runDataGuard } from './dataGuard.ts';
 import { cleanMediaTrouble, mediaTroubleLine } from '../shared/mediaTrouble.ts';
 import { LoopWatch, PageBeat } from './loopWatch.ts';
+import { PAGE_BACKLOG_BYTES, guardSocket } from './socketGuard.ts';
 import { CpuSampler, PAGE_DEFLATE, probePool, timeNextDeflate } from './connectTiming.ts';
 import { PageSockets, PAGE_MAX_PAYLOAD, fromThisMachine } from './pageSockets.ts';
 import { PageOpenQueue } from './pageOpenQueue.ts';
@@ -4662,6 +4663,8 @@ function pushLive() {
 }
 
 server.on('upgrade', (req, socket, head) => {
+  // w10825: no write to a page, a machine or a live view may wait in the kernel for its reader.
+  guardSocket(socket, `the ${(parseUrl(req.url)?.pathname ?? '?').slice(0, 60)} socket of ${clientAddress(req)}`);
   // w8913 (§4.2): the hub's /p/<id>/{ws,live,machine,provider} sockets go to that project's cell.
   if (cellProxy && cellProxy.upgrade(req, socket, head, parseUrl(req.url))) return;
   // w8946 (H4 PR 4): grace-period forwarding of /provider and FF /live/<sid> when hub.finalFactoryCell is on.
@@ -4923,6 +4926,17 @@ setInterval(() => {
   const moved = agents.withPlacesOnce(() => agents.placeAgain.withClaimsMemo(() => machines.list().filter((m) => freeSent.get(m.id) !== freeKey(machineView(m)))));
   for (const m of moved) emit({ type: 'machine', machine: m });
 }, 5_000).unref();
+/** Sends a page one message, or drops the page when too much is already queued for it (w10825): it reconnects and refetches. */
+function sendToPage(c: WebSocket, data: string) {
+  if (c.bufferedAmount > PAGE_BACKLOG_BYTES) {
+    console.warn(`pages: dropped a page ${Math.round(c.bufferedAmount / 1024 / 1024)} MB behind (w10825)`);
+    clients.delete(c);
+    pageSockets.serverClosing(c, 'backlog');
+    c.terminate();
+    return;
+  }
+  c.send(data);
+}
 function broadcast(e: ServerEvent) {
   if (e.type === 'machine') {
     const machine = machineView(e.machine);
@@ -4932,17 +4946,17 @@ function broadcast(e: ServerEvent) {
   }
   // w8913 S4: a machine with other projects' agents on it shows them to each person as they may see them (othersFor).
   if (e.type === 'machine_stats' && e.stats && machines.occupancy.listOn(e.id, Date.now()).length) {
-    for (const [c, user] of clients) if (c.readyState === c.OPEN) c.send(JSON.stringify({ ...e, stats: statsForUser(e.id, e.stats, user) } satisfies ServerEvent));
+    for (const [c, user] of clients) if (c.readyState === c.OPEN) sendToPage(c, JSON.stringify({ ...e, stats: statsForUser(e.id, e.stats, user) } satisfies ServerEvent));
     return;
   }
   if (e.type === 'host') {
-    for (const [c, user] of clients) if (c.readyState === c.OPEN) c.send(JSON.stringify({ ...e, host: hostForUser(e.host, user) } satisfies ServerEvent));
+    for (const [c, user] of clients) if (c.readyState === c.OPEN) sendToPage(c, JSON.stringify({ ...e, host: hostForUser(e.host, user) } satisfies ServerEvent));
     return;
   }
   const data = JSON.stringify(e);
   // A notice for some people only reaches their pages (docs/orchestrators.md: no interruptions).
   const only = e.type === 'notify' && e.users ? new Set(e.users.map((u) => u.toLowerCase())) : undefined;
-  for (const [c, user] of clients) if (c.readyState === c.OPEN && (!only || only.has(user.toLowerCase()))) c.send(data);
+  for (const [c, user] of clients) if (c.readyState === c.OPEN && (!only || only.has(user.toLowerCase()))) sendToPage(c, data);
 }
 bus.on('event', broadcast);
 // w6993: a session's change can move its machine's agents at work (a new worker's first turn starts, a turn ends with its

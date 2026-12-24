@@ -300,12 +300,17 @@ message:
   19:07:17Z (a close `by network` 3 s after their message, the next open `why=error gap=622.9s`), while the orchestrator
   answered in 11 s and `path health` showed Funnel layer 9 failing. Before w5318 one hung attempt held a page dark
   however long it hung.
-- `page socket closed: <login> from <address> via <via>, code <code> ["<reason>"], by page|ping-timeout|network, open <s>[; <login>'s drops: <n> in the last hour, <m> since start]`.
+- `page socket closed: <login> from <address> via <via>, code <code> ["<reason>"], by page|ping-timeout|backlog|network, open <s>[; <login>'s drops: <n> in the last hour, <m> since start]`.
   `by ping-timeout`: the server ended it, the page had not answered the previous ping within 15 s (server/index.ts, the
   `SOCKET_PING_MS` interval). `by network`: 1006, no close frame from anyone. `by page` with `code 4000`: the page gave up
   on a silent socket and its close still reached the server, so the path was up and the server was the quiet one.
 
-A drop is a close `by ping-timeout` or `by network`, or an open with `why=stale`. `/api/health` carries
+`by backlog` (w10825): more than 64 MB was queued for the page (`pages: dropped a page <n> MB behind`); it reconnects and
+  refetches. `socket guard: the <path> socket of <address> (fd <n>, ...) had become blocking` (server/socketGuard.ts): something
+  cleared the socket's O_NONBLOCK, so a write could have held the event loop until the reader took it, as on 2026-12-24 at
+  03:51Z (73.9 s in `writev`). The guard repaired it; the line's time and path are the lead to what cleared it.
+
+A drop is a close `by ping-timeout`, `by backlog` or `by network`, or an open with `why=stale`. `/api/health` carries
 `pageSockets: { open, dropsLastHour, dropsSinceStart }`, and `byUser` too when asked from the VM itself (`fffctl status`).
 To explain a person's drops: `regex: "page socket .*<login>"` around the time, with `grep: "event loop: blocked"` for
 the same minutes.

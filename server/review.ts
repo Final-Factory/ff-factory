@@ -187,18 +187,14 @@ export class ReviewStore {
           const b = typeof c === 'string' ? Buffer.from(c) : c;
           got += b.length;
           if (got > MAX_CHUNK || have + got > u.size) {
-            fs.closeSync(fd);
-            fs.truncateSync(this.partPath(uploadId), have);
+            // Closed once, below (w10825): the throw first awaits the body's end, and by then the number may be another file's.
+            fs.ftruncateSync(fd, have);
             throw new ReviewError(413, got > MAX_CHUNK ? `a chunk is at most ${fmtBytes(MAX_CHUNK)}` : `more than the ${u.size} bytes announced`, have);
           }
           fs.writeSync(fd, b);
         }
       } finally {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          // closed above
-        }
+        fs.closeSync(fd);
       }
       const received = have + got;
       if (received < u.size) return { received, size: u.size };
