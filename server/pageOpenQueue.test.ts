@@ -63,14 +63,15 @@ test('w10983: a first part is built on the turn before the rest, once, and a pag
   const { q, turns, step } = manual();
   const ran: string[] = [];
   let open = true;
-  q.add(() => true, () => void ran.push('a'), undefined, () => void ran.push('a first'));
-  q.add(() => open, () => void ran.push('b'), () => void ran.push('b left'), () => void ran.push('b first'));
+  q.add(() => true, () => void ran.push('a'), undefined, [() => void ran.push('a first')]);
+  q.add(() => open, () => void ran.push('b'), () => void ran.push('b left'), [() => void ran.push('b first'), () => void ran.push('b second')]);
   step();
   assert.deepEqual(ran, ['a first'], 'the rest waits for a turn of its own');
   assert.equal(turns.length, 1);
   step();
   assert.deepEqual(ran, ['a first', 'a']);
   step();
+  assert.deepEqual(ran, ['a first', 'a', 'b first'], 'one part a turn');
   open = false;
   step();
   assert.deepEqual(ran, ['a first', 'a', 'b first', 'b left']);
@@ -82,10 +83,14 @@ test('w10983: a first part that fails leaves its page to the rest of the build',
   const { q, step } = manual();
   t.mock.method(console, 'warn', () => undefined);
   const ran: string[] = [];
-  q.add(() => true, () => void ran.push('a'), undefined, () => {
-    throw new Error('no places');
-  });
+  q.add(() => true, () => void ran.push('a'), undefined, [
+    () => {
+      throw new Error('no places');
+    },
+    () => void ran.push('a second'),
+  ]);
   step();
   step();
-  assert.deepEqual(ran, ['a']);
+  step();
+  assert.deepEqual(ran, ['a second', 'a']);
 });

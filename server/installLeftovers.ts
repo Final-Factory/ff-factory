@@ -16,6 +16,7 @@ import { bootFor, lockDeadSinceBoot, oursFor } from '../machine/pids.ts';
 import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine/benchRunners.ts';
 import { FFU_SLOTS_DIR, readSlotState, readSlotStateStrict } from '../machine/ffuSlots.ts';
 import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
+import { redactTokenShapes } from '../shared/secretShapes.ts';
 
 /**
  * Leftovers inside the install folder (w899, docs/self-recovery.md "Install-folder leftovers"): what w876 had to remove
@@ -838,6 +839,8 @@ export interface Stray {
 
 export interface InstallPlan extends StalePlan {
   strays: Stray[];
+  /** w10985: every folder of a closed worker the plan keeps, with why, for the daemon's log; absent when it looked at none. */
+  closedKept?: { path: string; why: string }[];
 }
 
 const HOUR = 3_600_000;
@@ -1667,6 +1670,11 @@ export async function planInstallLeftovers(o: {
   ctx?: StaleContext;
   procs?: ProcLite[];
   /**
+   * Masks secrets in a command line before it is cut for a log line: the daemon gives its own, which knows its environment's
+   * values too. Not imported here: server/secrets.ts brings the agent SDK, and scripts CI runs with no packages import this file.
+   */
+  mask?: (text: string) => string;
+  /**
    * Each process's executable and working folder (w6240, server/procPlaces.ts; tests pass a list). Read once, only when an ffu
    * slot's target is judged; undefined from the reader keeps the slots' targets.
    */
@@ -1806,6 +1814,19 @@ export async function planInstallLeftovers(o: {
   const relaxed = (base: string): CleanupGuard => ({ ...o.guard, keep: o.guard.keep.filter((k) => !(norm(base) === norm(k) || norm(base).startsWith(norm(k) + '/'))) });
   const live = (p: string) => o.guard.inUse.some((k) => k && (within(p, k) || within(k, p)));
 
+  /** w10985: every folder of a closed worker this plan keeps, with why (InstallPlan.closedKept). */
+  const closedKept = new Map<string, string>();
+  const noteClosedKept = () => {
+    // Each path's parents looked up, not every item compared: thousands of both held the event loop for 2 s (review).
+    const going = new Set([...items.keys()].map((i) => norm(i)));
+    const goes = (p: string) => {
+      for (let at = norm(p); at; at = at.slice(0, Math.max(0, at.lastIndexOf('/')))) if (going.has(at)) return true;
+      return false;
+    };
+    const kept = [...closedKept].filter(([p]) => !goes(p));
+    plan.closedKept = kept.map(([p, why]) => ({ path: p, why }));
+  };
+
   /** Why `p` must stay, or undefined; `list`: worth showing a person; `split`: the rest of what is in it may still go. */
   const blocked = async (p: string, base: string, untouchedMs: number | undefined, anyRepo = false, closedWork = false): Promise<{ why: string; list: boolean; split?: boolean } | undefined> => {
     if (!within(p, root)) return { why: 'outside the install folder', list: false };
@@ -1816,6 +1837,7 @@ export async function planInstallLeftovers(o: {
     if (no) return { why: no, list: false };
     const touched = untouchedMs === undefined ? undefined : await touchedWhy(p, now - untouchedMs);
     if (touched === 'changed') return { why: 'changed recently', list: false, split: true };
+    if (touched === 'unreadable') return { why: 'a folder in it could not be read', list: closedWork, split: true };
     if (touched === 'too-big') return { why: 'too many entries to judge its age (over 200,000)', list: true, split: true };
     if (anyRepo) return undefined; // a CI job's checkout: the job recreates it, and its commits are on the remote
     const { repos, unread } = await reposUnder(p);
@@ -1844,10 +1866,17 @@ export async function planInstallLeftovers(o: {
     if (!b) return void items.set(p, { path: p, rule: closedWork ? 'closed-session-temp' : 'stopped-session-temp', why, base });
     const st = await fs.promises.lstat(p).catch(() => undefined);
     if (!b.split || depth >= SPLIT_DEPTH || !st?.isDirectory() || isRepoAt(p)) {
+      if (closedWork) closedKept.set(p, b.why);
       if (b.list) listed.set(p, b.why);
       return;
     }
-    for (const e of await children(p)) await takeApart(path.join(p, e.name), base, why, untouchedMs, depth + 1, closedWork);
+    const kids = await children(p);
+    // Unreadable, or empty: nothing below it will say why it stays (w10985).
+    if (closedWork && !kids.length) {
+      closedKept.set(p, b.why);
+      if (b.list) listed.set(p, b.why);
+    }
+    for (const e of kids) await takeApart(path.join(p, e.name), base, why, untouchedMs, depth + 1, closedWork);
   };
   /**
    * The folder of a stopped worker whose requests all closed (w3656, lothsahn, 2026-11-08: "once a request closes, why
@@ -1858,8 +1887,20 @@ export async function planInstallLeftovers(o: {
    * True when the folder was judged here.
    */
   const closedSession = async (dir: string, t: string): Promise<boolean> => {
-    if (!closed.has(norm(dir)) || live(dir)) return false;
-    if (!o.procs || (await procMentioning(dir))) return true;
+    if (!closed.has(norm(dir))) return false;
+    if (live(dir)) {
+      closedKept.set(dir, 'in use: a live session or sandbox holds it');
+      return false;
+    }
+    if (!o.procs) {
+      closedKept.set(dir, 'the running processes could not be listed');
+      return true;
+    }
+    const user = await procMentioning(dir);
+    if (user) {
+      closedKept.set(dir, `process ${user.pid} names it: ${(o.mask ?? redactTokenShapes)(user.cmd).slice(0, 160)}`);
+      return true;
+    }
     const mins = s.closedSessionMinutes || 15;
     await takeApart(dir, t, `the temp folder of a stopped worker whose requests all closed, untouched for ${mins} min (w3656)`, mins * 60_000, 0, true);
     return true;
@@ -2702,6 +2743,7 @@ export async function planInstallLeftovers(o: {
     if (listed.size) plan.listed = [...listed].map(([p, why]) => ({ path: p, why }));
     const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
     if (kept.length) plan.held = kept;
+    noteClosedKept();
     o.repoCache?.save(now);
     return plan;
   }
@@ -2977,6 +3019,7 @@ export async function planInstallLeftovers(o: {
       const big = await oversizeOutputs(dir, cap);
       await oldBuilds(dir, t);
       if (live(dir)) {
+        await closedSession(dir, t);
         for (const b of big) listed.set(b.file, `a task output of a LIVE session past ${s.outputCapGB} GB (${(b.bytes / GB).toFixed(1)} GB): kept, someone should look`);
         await idleCaches(dir, t);
         continue;
@@ -3006,6 +3049,7 @@ export async function planInstallLeftovers(o: {
   // A folder that goes whole (its session stopped long enough) is not also said to be kept.
   const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
   if (kept.length) plan.held = kept;
+  noteClosedKept();
   o.repoCache?.save(now);
   return plan;
 }
@@ -3016,5 +3060,5 @@ export function mergePlans(a: StalePlan, b: InstallPlan): InstallPlan {
   for (const it of [...a.items, ...b.items]) items.set(it.path, it);
   const listed = new Map<string, string>();
   for (const l of [...a.listed, ...b.listed]) if (![...items.keys()].some((p) => within(l.path, p))) listed.set(l.path, l.why);
-  return { items: [...items.values()], listed: [...listed].map(([path, why]) => ({ path, why })), strays: b.strays, ...(b.held ? { held: b.held } : {}) };
+  return { items: [...items.values()], listed: [...listed].map(([path, why]) => ({ path, why })), strays: b.strays, ...(b.held ? { held: b.held } : {}), ...(b.closedKept ? { closedKept: b.closedKept } : {}) };
 }
