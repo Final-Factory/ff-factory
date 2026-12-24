@@ -219,6 +219,9 @@ export interface QuietLock {
 /** A lock older than this, untouched, is taken over: its daemon stopped ticking (a tick touches it; a signal waits 120 s at most). */
 export const QUIET_LOCK_STALE_MS = 5 * 60_000;
 
+/** A lock this daemon holds is touched again once its time is this old (w10397), well inside QUIET_LOCK_STALE_MS. */
+export const QUIET_LOCK_TOUCH_MS = 60_000;
+
 const pidAlive = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -240,16 +243,19 @@ export function fileQuietLock(root: string, pid = process.pid, alive: (pid: numb
     }
   };
   const held = () => read()?.text === token;
+  let touching = false;
   return {
     held,
     take() {
       const cur = read();
       if (cur?.text === token) {
-        try {
+        // w10397: off the event loop, once a minute and one at a time: done here at every 5 s tick, it held LothDesktop's
+        // daemon for 11 to 20 s five times in six minutes (2026-12-23 14:42Z). One that fails is tried again at the next tick.
+        // One that lands after the lock changed hands only makes the new holder's lock look fresh.
+        if (!touching && Math.abs(now() - cur.mtime) >= QUIET_LOCK_TOUCH_MS) {
+          touching = true;
           const t = new Date(now());
-          fs.utimesSync(file, t, t);
-        } catch {
-          // kept by the next tick
+          fs.utimes(file, t, t, () => void (touching = false));
         }
         return true;
       }

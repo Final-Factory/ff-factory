@@ -82,6 +82,8 @@ export interface PersonPlayDeps {
   settings(): PersonPlaySettings;
   now(): number;
   log(text: string): void;
+  /** Writes person.json off the event loop (the daemon; w10397: one write held LothDesktop's loop 11.6 s). Absent: at once, here. */
+  write?(file: string, text: string): Promise<void>;
 }
 
 /** The person's-game watch: fed each leftovers look, read by the turn, the stats and the file. */
@@ -89,6 +91,8 @@ export class PersonPlay {
   private readonly d: PersonPlayDeps;
   private s?: PersonPlayState;
   private written?: string;
+  private writing = false;
+  private again = false;
 
   constructor(d: PersonPlayDeps) {
     this.d = d;
@@ -136,18 +140,40 @@ export class PersonPlay {
   private write() {
     const root = this.d.root;
     if (!root) return;
+    // One write at a time: a look made while one runs is written after it, with the state as it is then.
+    if (this.writing) {
+      this.again = true;
+      return;
+    }
     const st = this.state();
     const body = st ? { ...st, graceMinutes: this.d.settings().graceMinutes } : {};
     const j = JSON.stringify(body);
     // Written at every look (its `at` is the freshness the readers check), but logged only when it changes.
     const file = personFile(root);
+    const text = JSON.stringify({ at: this.d.now(), ...body });
+    const failed = (e: unknown) => {
+      if (this.written !== j) this.d.log(`person play: could not write ${file}: ${(e as Error).message}`);
+    };
+    if (this.d.write) {
+      this.writing = true;
+      void this.d
+        .write(file, text)
+        .then(() => void (this.written = j), failed)
+        .finally(() => {
+          this.writing = false;
+          if (!this.again) return;
+          this.again = false;
+          this.write();
+        });
+      return;
+    }
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       // In place, not by rename (w5546 lockout review): fenced workers read it, and their grant is on this file.
-      writeInPlace(file, JSON.stringify({ at: this.d.now(), ...body }));
+      writeInPlace(file, text);
       this.written = j;
     } catch (e) {
-      if (this.written !== j) this.d.log(`person play: could not write ${file}: ${(e as Error).message}`);
+      failed(e);
     }
   }
 }

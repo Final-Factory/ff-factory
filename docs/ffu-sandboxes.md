@@ -1570,7 +1570,8 @@ reachable. Workers off that LAN build as they did before.
     line an editor writes out of a commit; ffu's `*.cmd text eol=crlf` still checks out CRLF. Checkouts made before keep
     their CRLF copies (git rewrites only the files a checkout changes), so `prepare` (on a clean tree, after rescuing any
     work) deletes each file `git ls-files --eol` shows `i/lf w/crlf` without an `eol=crlf` rule and checks it out again,
-    once; the first take of an old slot says how many it rewrote, and cargo rebuilds those crates once. A CRLF file whose
+    once; the first take of an old slot says how many it rewrote, and cargo rebuilds those crates once. A take does this
+    once the slots' lock is free (w10397: reading every file held it 17 to 63 s on LothDesktop); the slot is its own by then. A CRLF file whose
     index stat is stale shows as modified under `input` with an empty diff; the four LothDesktop slots showed the same
     changes under `true` and `input` (0, 0, 138 and 50 files), so `input` is no worse here than `true` (measured). Registry dependencies are the same bytes on both sides, so they are expected to
     hit (not measured against CI here).

@@ -211,7 +211,7 @@ import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, r
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { RunnerCacheFiles } from './runnerCacheFile.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
-import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
+import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLoweredOffLoop } from './ciFirstWin.ts';
 import { formatThrottleNote, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
 import { followListenerLog, WinSuspender } from './runnerDrain.ts';
@@ -1772,7 +1772,16 @@ export class Daemon {
     } catch {
       // never sent yet: off until the portal says
     }
-    this.personPlay = new PersonPlay({ root: cfg.root, settings: () => this.personSettings, now: () => Date.now(), log: (line) => log(line) });
+    this.personPlay = new PersonPlay({
+      root: cfg.root,
+      settings: () => this.personSettings,
+      now: () => Date.now(),
+      log: (line) => log(line),
+      write: async (file, text) => {
+        await fs.promises.mkdir(path.dirname(file), { recursive: true });
+        await offLoop('writeInPlace', file, text);
+      },
+    });
     if (cfg.root) {
       this.timed = new TimedRunner({
         root: cfg.root,
@@ -2403,6 +2412,7 @@ export class Daemon {
     if (real && cfg.root) {
       // w8117: a runner is given the daemon's own checked sccache, never <root>/tools' (which a fenced worker can write)
       const runnerSccache = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line), undefined, (exe) => `compile cache: the CI runners get no compile cache until an update places the daemon's own sccache at ${exe} (worker.ts tools); a runner is never given the one under the worker root's tools (w8117)`);
+      const runnerPorts = new Map<string, number>();
       this.runnerCache = new RunnerCacheFiles({
         platform: process.platform,
         root: cfg.root,
@@ -2410,7 +2420,17 @@ export class Daemon {
         runners: async () => (await placeRunners()).filter((r) => owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env')),
         // w8066: none where a fenced worker could still reach a runner's server (runnerCacheSafe): the file is then removed
         // w8297: on Linux with the fence the job's server and stop step run in (withRunnerFence)
-        env: (root) => (this.runnerCacheSafe() ? withRunnerPort(withRunnerFence(runnerPairs(compileEnv(), runnerSccache), process.platform, FF_LANDLOCK), root, compilePorts, process.platform) : []),
+        env: async (root) => {
+          if (!this.runnerCacheSafe()) return [];
+          const pairs = withRunnerFence(runnerPairs(compileEnv(), runnerSccache), process.platform, FF_LANDLOCK);
+          // w10397: the registry is read off the loop (its realpath held LothDesktop's daemon 23.5 s, 2026-12-24 08:29Z). A read
+          // that gives no port now leaves the runner the one it was given before.
+          const key = runnerPortKey(root, process.platform);
+          const file = this.portsFile;
+          const port = file && pairs.some(([k, v]) => k === 'FF_SCCACHE' && v) ? await offLoop('registryPort', file, key) : undefined;
+          if (port !== undefined) runnerPorts.set(key, port);
+          return withRunnerPort(pairs, root, { port: (k) => runnerPorts.get(k) }, process.platform);
+        },
         log,
       });
     }
@@ -2652,7 +2672,7 @@ export class Daemon {
       held: () => !!(this.timedHolderHere() ?? this.personHolder()),
       setPriority: (pid, priority) => setPriorityOf(pid, priority),
       // no worker root, no record: enforce then lowers nothing (nothing a restart could undo)
-      record: cfg.root ? { read: () => readLowered(cfg.root!, log), write: (l) => writeLowered(cfg.root!, l) } : undefined,
+      record: cfg.root ? { read: () => readLowered(cfg.root!, log), write: (l) => writeLoweredOffLoop(cfg.root!, l) } : undefined,
       now: () => Date.now(),
       log: (line) => log(line),
       onEvent: (e) => this.recordThrottle(e),

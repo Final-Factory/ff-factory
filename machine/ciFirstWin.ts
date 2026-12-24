@@ -29,6 +29,7 @@
 //   and it needs nobody at the machine.
 // - "off": nothing is read or logged, beyond raising back what that record holds.
 import os from 'node:os';
+import { offLoop } from '../server/fsChecks.ts';
 import { daemonStateFile, readDaemonState, removeDaemonState, writeDaemonState } from './daemonState.ts';
 import type { RunnerCensus } from './benchRunners.ts';
 import type { Proc } from './unity.ts';
@@ -101,7 +102,7 @@ export interface WinCiFirstDeps {
   /** os.setPriority; false when it could not. Without it, or without `record`, nothing is lowered. */
   setPriority?: (pid: number, priority: number) => boolean;
   /** The record of what was lowered (<root>/tmp-daemon/ci-first-lowered.json, w8348). */
-  record?: { read: () => Lowered; write: (l: Lowered) => void };
+  record?: { read: () => Lowered; write: (l: Lowered) => void | Promise<void> };
   /**
    * w6217: FF_SESSION_ID and FF_WORKER_ROOT of these processes, where Windows lets them be read (machine/leftovers.ts
    * readEnvs; a process that shows none is left out), and `ci` for one whose environment holds GITHUB_ACTIONS or
@@ -267,6 +268,11 @@ export function writeLowered(root: string, l: Lowered) {
   // w8340: never through a link planted in the folder; w8348: in tmp-daemon (machine/daemonState.ts)
   if (!Object.keys(l).length) removeDaemonState(root, LOWERED_STATE);
   else writeDaemonState(root, LOWERED_STATE, JSON.stringify(l));
+}
+
+/** writeLowered on the file-check thread (w10397: on the event loop one write held LothDesktop's daemon 22.6 s, 2026-12-23 14:45Z). */
+export function writeLoweredOffLoop(root: string, l: Lowered): Promise<void> {
+  return Object.keys(l).length ? offLoop('writeDaemonState', root, LOWERED_STATE, JSON.stringify(l)) : offLoop('removeDaemonState', root, LOWERED_STATE);
 }
 
 const isUnity = (p: WinProc) => /^unity(\.exe)?$/i.test(p.name ?? '') || /(^|[\\/"])unity\.exe"?(\s|$)/i.test(p.cmd);
@@ -498,9 +504,9 @@ export class WinCiFirst {
       );
   }
 
-  private save(): boolean {
+  private async save(): Promise<boolean> {
     try {
-      this.d.record!.write(this.lowered);
+      await this.d.record!.write(this.lowered);
       if (this.recordFailing) this.d.log('ci first: the record of lowered processes is written again');
       this.recordFailing = false;
       return true;
@@ -671,7 +677,7 @@ export class WinCiFirst {
     for (const r of rec) if (stamp.includes(r.k)) keep[r.k] = entry(r, raisedAt);
     for (const k of [...this.raiseFails.keys()]) if (!keep[k] || keep[k].raisedAt !== undefined) this.raiseFails.delete(k);
     this.lowered = keep;
-    this.save();
+    await this.save();
     const fresh = rec.filter((r) => r.raisedAt === undefined).length;
     if (n || failed || fresh)
       this.d.log(
@@ -994,9 +1000,13 @@ export class WinCiFirst {
           ...(img ? { image: img } : {}),
         };
       }
-      if (!this.save()) {
+      if (!(await this.save())) {
         this.lowered = before;
         unwritten = true;
+      } else if (isHeld()) {
+        // w10397: a turn that began while the record was written is honoured: nothing is lowered
+        this.lowered = before;
+        await this.save();
       } else {
         for (const c of cands) {
           if (this.d.setPriority!(c.pid, s.priority)) {
@@ -1008,7 +1018,7 @@ export class WinCiFirst {
             else this.lowered[c.k] = before[c.k];
           }
         }
-        if (lowerFailed) this.save();
+        if (lowerFailed) await this.save();
       }
     }
     if (enforcing) this.lowHosts = low;
@@ -1018,7 +1028,7 @@ export class WinCiFirst {
     const normal = os.constants.priority.PRIORITY_NORMAL;
     const raisedPlayers: string[] = [];
     const raisedLive = new Map<string, ProcessThrottleProc[]>(); // by session, for its worker's notice (w10355)
-    if (lowering && !unwritten) {
+    if (lowering && !unwritten && !isHeld()) {
       let recChanged = false;
       for (const pid of kept.keys()) {
         const f = byPid.get(pid);
@@ -1036,7 +1046,7 @@ export class WinCiFirst {
           recChanged = true;
         }
       }
-      if (recChanged) this.save();
+      if (recChanged) await this.save();
       for (const [session, list] of raisedLive)
         this.d.onEvent?.({ at: new Date(now).toISOString(), source: 'ci_first', action: 'raised', session, ...throttleProcs(list), priority: 'Normal', why: 'game processes keep Normal beside CI jobs' });
       if (raisedPlayers.length)
@@ -1077,7 +1087,7 @@ export class WinCiFirst {
           pruned = true;
         }
       }
-      if (pruned) this.save();
+      if (pruned) await this.save();
     }
     const newly = orphanAbove.filter((pid) => !this.orphansSaid.has(keyOf(byPid.get(pid)!)));
     const liveKeys = new Set(facts.map(keyOf));

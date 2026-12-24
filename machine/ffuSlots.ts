@@ -277,6 +277,8 @@ export interface FfuSlotDeps {
   /** w6803: who a rescue commit is made as (rescueIdentity); absent: RESCUE_GIT_IDENTITY. */
   identity?: { name: string; email: string };
   now: () => number;
+  /** w10397: a take under the slots' lock leaves here the slots whose CRLF look (lfCheckout) is owed once the lock is free. */
+  lfLater?: Set<string>;
   /** `env` is added to the run's own (w7089: the pin of a slot's checkout to its own work tree and git folder). */
   git: (args: string[], cwd?: string, env?: NodeJS.ProcessEnv) => Ran;
   freeGB: (dir: string) => number | undefined;
@@ -1598,6 +1600,11 @@ function pinBarred(d: FfuSlotDeps, id: string): string | undefined {
 
 function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: string, newHolder: boolean): void {
   prepareCheckout(d, id, branch, base, newHolder);
+  if (d.lfLater) d.lfLater.add(id);
+  else lfNow(d, id);
+}
+
+function lfNow(d: FfuSlotDeps, id: string): void {
   const n = lfCheckout(d, id);
   if (n) d.say(`ffu-slot: ${id}: rewrote ${n} file(s) checked out with CRLF as committed (LF), as CI checks them out (w8459)\n`);
 }
@@ -1631,7 +1638,8 @@ function lfCheckout(d: FfuSlotDeps, id: string): number {
   const files = crlfCopies(ls.out);
   if (!files.length) return 0;
   for (const f of files) fs.rmSync(path.join(wt, f), { force: true });
-  must(d.git(['checkout', '--quiet', '--', '.'], wt, pin), 'git checkout');
+  // Only these files: the slot is its holder's by now, whose own edits elsewhere stay (w10397).
+  for (let i = 0; i < files.length; i += 100) must(d.git(['--literal-pathspecs', 'checkout', '--quiet', '--', ...files.slice(i, i + 100)], wt, pin), 'git checkout');
   return files.length;
 }
 
@@ -2184,6 +2192,26 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
   stay();
   const standing = (st: FfuSlotState, inLine: boolean) =>
     d.refusalFreshMs === undefined ? undefined : standingRefusal(st, { session: d.session, branch: o.branch, max: d.max, facts: d.facts, rank: sessionPriority(d.facts, d.session), now: d.now(), freshMs: d.refusalFreshMs, inLine });
+  // w10397: the CRLF look (`git ls-files --eol` reads every file: 17 to 63 s of the slots' lock on LothDesktop) runs once the lock
+  // is free. The slot is this session's by then, so no other take or sweep of its checkout can come between.
+  const taken = (l: Parameters<typeof takeUnderLock>[2]) => {
+    const later = (d.lfLater = new Set<string>());
+    let id: string;
+    try {
+      id = takeUnderLock(d, o, l);
+    } finally {
+      d.lfLater = undefined;
+    }
+    if (later.has(id)) {
+      try {
+        lfNow(d, id);
+      } catch (e) {
+        // The slot is taken and written down: the take still answers it, and says what is left to do.
+        d.say(`ffu-slot: ${id}: ${(e as Error).message}; files may be missing from its checkout: run \`git checkout -- .\` there before you build\n`);
+      }
+    }
+    return id;
+  };
   const known = standing(readSlotState(d.root), true);
   if (known !== undefined) throw new NoFreeSlot(known);
   let peeked = d.now();
@@ -2223,12 +2251,12 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
     );
   const judged = look(false);
   try {
-    return takeUnderLock(d, o, { standing, judged, current, stay });
+    return taken({ standing, judged, current, stay });
   } catch (e) {
     if (!(e instanceof FetchFirst)) throw e;
   }
   look(true);
-  return takeUnderLock(d, o, { standing, current: () => true, stay });
+  return taken({ standing, current: () => true, stay });
 }
 
 /** w10397: a slot can be had, but the refs are older than the take: it fetches outside the slots' lock, in line meanwhile, and takes then. */
