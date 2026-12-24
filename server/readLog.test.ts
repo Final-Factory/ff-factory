@@ -311,8 +311,9 @@ test('w6599: the real ETW helper reports a file a host\'s child opens outside th
     assert.ok(seen, `the outside read is flagged:\n${lines.join('\n')}`);
     const line = lines.find((l) => l.includes(outside))!;
     assert.match(line, /^read log: test-session: cmd\.exe read /i);
-    const file = fs.readdirSync(path.join(appDir, 'logs')).find((n) => n.startsWith('read-log-'))!;
+    // the line is logged before its row is written: the file is there only once the writes are flushed
     await r.flushed();
+    const file = fs.readdirSync(path.join(appDir, 'logs')).find((n) => n.startsWith('read-log-'))!;
     const rows = fs.readFileSync(path.join(appDir, 'logs', file), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { path: string });
     assert.ok(!rows.some((x) => x.path.toLowerCase() === inside.toLowerCase()), 'a file under the root is not reported');
   } finally {
