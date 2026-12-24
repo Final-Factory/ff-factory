@@ -360,6 +360,13 @@ daemon.json `"env"`.
   `linkRefused`), saying it is locked out, not offline. The token only names the machine; the request stays refused.
   Without this a refused machine would look like any offline one, whose alert says to ask nobody.
 
+  **A second daemon with a replaced credential is named** (w8913): a machine's new credential (a re-issue, a deploy, the
+  hub assigning it to a project) replaces its old one, whose hash stays in `machine-tokens.json` as `was:<id>`. It opens
+  nothing. A refused dial that presents it is logged as `... it presents <id>'s replaced credential`, and when such dials go
+  on for 15 minutes while the machine is connected, the orchestrator and the host's devices are told, once a day
+  (`replacedDialAlert`, `server/machines.ts` `replacedDial`): an older install nobody stopped. Only the last replaced
+  credential is known, and a revoke forgets it.
+
   **Recovery, with no person anywhere** (both owners away), first route first; each brings every refused daemon back on
   its next redial (a daemon redials forever after a refusal, at most about 37.5 s apart: 30 s with up to 25% jitter,
   `reconnectDelayMs`, `machine/daemon.ts`), and the portal VM runs the orchestrators, so none needs a daemon:
