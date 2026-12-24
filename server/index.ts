@@ -109,7 +109,7 @@ import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
-import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, poolPeopleFrom, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
@@ -2042,6 +2042,11 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
     },
     settings: store.settings,
     poolPeople: people,
+    // w10804: subscription accounts eligible for `me` to pin in Settings (own + shared portal pool, metadata only).
+    poolAccounts: vault
+      .list()
+      .filter((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && (e.share === 'anyone' || (e.owner && e.owner.toLowerCase() === me.userId.toLowerCase())))
+      .map((e) => ({ name: e.name, kind: e.kind as 'claude' | 'antigravity', ...(e.owner ? { owner: e.owner } : {}), share: e.share })),
     live,
     // w4238: an owner's page offers the buttons of another owner's waiting question; a member's page never needs the list.
     ...(me.role === 'owner' ? { owners: identity.list().filter((x) => x.role === 'owner').map((x) => ({ userId: x.userId, displayName: x.displayName })) } : {}),
@@ -2740,14 +2745,19 @@ route('GET', '/api/vault', async (req) => {
 route('POST', '/api/vault', async (req) => {
   requireOwner(req);
   const b = await readJson<Record<string, unknown>>(req, 64 * 1024);
+  const kind = String(b.kind ?? '') as VaultKind;
+  // w10804: portal-owner-added subscription accounts (claude, antigravity) default to shared portal pool access
+  // ('anyone') unless explicitly marked personal/owner-only.
+  const rawShare = typeof b.share === 'string' && b.share.trim() ? normalizeShare(b.share) : undefined;
+  const defaultShare: VaultShare | undefined = (SUBSCRIPTION_KINDS as readonly string[]).includes(kind) ? 'anyone' : undefined;
   vault.add({
     name: String(b.name ?? '').trim(),
-    kind: String(b.kind ?? '') as VaultKind,
+    kind,
     value: typeof b.value === 'string' ? b.value.trim() : '',
     env: typeof b.env === 'string' && b.env.trim() ? b.env.trim() : undefined,
     owner: typeof b.owner === 'string' && b.owner.trim() ? b.owner.trim() : undefined,
     email: typeof b.email === 'string' && b.email.trim() ? b.email.trim() : undefined,
-    share: (b.share as VaultShare | undefined) ?? undefined,
+    share: rawShare ?? defaultShare,
     roles: strings(b.roles) as VaultRole[] | undefined,
     machines: strings(b.machines),
     // A GitHub App (w1519): its App ID and the accounts whose installations it uses.
@@ -2762,9 +2772,10 @@ route('POST', '/api/vault', async (req) => {
 // Google, and pastes the code Google shows into the next route; agy's files go straight into the vault (server/agyAccounts.ts).
 route('POST', '/api/vault-agy/start', async (req) => {
   requireOwner(req);
-  const b = await readJson<{ name?: unknown; owner?: unknown }>(req, 4 * 1024);
+  const b = await readJson<{ name?: unknown; owner?: unknown; share?: unknown }>(req, 4 * 1024);
   const owner = typeof b.owner === 'string' && b.owner.trim() ? b.owner.trim() : undefined;
-  const signIn = await agySignIn.start(String(b.name ?? '').trim(), owner);
+  const share = typeof b.share === 'string' && b.share.trim() ? (normalizeShare(b.share) ?? 'anyone') : 'anyone';
+  const signIn = await agySignIn.start(String(b.name ?? '').trim(), owner, share);
   // The page the person opens (server/agySignInPage.ts): a link an orchestrator can hand them, holding no secret.
   const base = (cfg.publicUrl ?? `http://localhost:${cfg.port}`).replace(/\/+$/, '');
   return { signIn, page: `${base}/agy-sign-in/${signIn.id}` };
@@ -4941,6 +4952,16 @@ setVaultContext({
   agyModelFor: (person) => firstOfEngine(storedModelTiers(agents.modelLists(), person, 'worker'), 'agy'),
   // w9491: the weekly Gemini cap, asked at every agy start (secrets.ts agySessionEnv, coordinatorAgyEnv)
   agyHeld: (name) => agyCap.held(name),
+  // w10804: quota, health-check failure, and effective cap percent for multi-account Google ranking (pickAgyPool).
+  agyInfo: (name) => {
+    const h = agyAccounts.list().find((x) => x.name === name);
+    const st = agyCap.state(name);
+    return {
+      ...(h?.quota ? { quota: h.quota } : {}),
+      ...(h?.checkedAt && !h.ok ? { unhealthy: { why: h.error ?? 'Antigravity CLI check failed' } } : {}),
+      capPercent: st.capped ? st.capPercent : 100,
+    };
+  },
   dispatcherOn: () => dispatcherAccount(),
   githubUsable: github.usable,
   githubCanReach: (person, repo) => github.canReachRepo(person, repo),
@@ -5679,8 +5700,26 @@ agents.agyQuota = (name, offsetHours) => {
   return agyGeminiQuota(agyAccounts.list().find((h) => h.name === name)?.quota, Date.now(), offsetHours, st.capped ? st.capPercent : 100);
 };
 agents.agyCapHeldFor = (person) => {
-  const got = vault.agyFor?.(person ? agents.poolOf(person) : undefined);
-  return got ? agyCap.held(got.entry.name)?.why : undefined;
+  // w10804: only report a cap hold when ALL eligible Google sign-ins are held by agyCap (if another Google account
+  // has headroom, pickAgy rotates to it instead of falling back to Claude).
+  const poolPref = person ? agents.poolOf(person) : undefined;
+  const picked = vault.pickAgy?.(person, {
+    poolPref,
+    agyHeld: (name) => agyCap.held(name),
+    agyInfo: (name) => {
+      const h = agyAccounts.list().find((x) => x.name === name);
+      const st = agyCap.state(name);
+      return {
+        ...(h?.quota ? { quota: h.quota } : {}),
+        ...(h?.checkedAt && !h.ok ? { unhealthy: { why: h.error ?? 'Antigravity CLI check failed' } } : {}),
+        capPercent: st.capped ? st.capPercent : 100,
+      };
+    },
+    offsetHours: poolLimits(cfg).resetOffsetHours,
+  });
+  if (!picked || picked.entry) return undefined;
+  const allCapped = [...picked.views.values()].length > 0 && [...picked.views.values()].every((v) => v.state === 'capped');
+  return allCapped ? picked.held?.why : undefined;
 };
 if (!isDryRun) {
   sessions.events.on('rateLimit', (s: { info: SessionInfo }, info: RateLimitInfo) => tokenSwitch.rateLimit(s.info, info));
