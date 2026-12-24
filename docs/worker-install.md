@@ -1195,7 +1195,12 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    of the computer's: `toolchain install 1.94.0 --profile minimal -c clippy -c rustfmt --no-self-update`, then `default 1.94.0`.
    The stage's `cargo`, `rustup\downloads` and `rustup\tmp` are removed, its `rustc.exe --version` and `cargo.exe --version` must
    say 1.94.0, and it is swapped in with a stamp (`tools\rust.json`) as uv and gh are: Medium (`rust` is in `MEDIUM_TOOLS`),
-   kept when its whole-tree stamp and labels check, replaced otherwise. **On the agents' PATH (w7183)**: once its stamp checks (on Mac
+   kept when its whole-tree stamp and labels check, replaced otherwise. An access entry without icacls' `(I)` mark is no fault
+   when `tools` hands the same entry to everything in it, or when it only allows reading (w11165: `tools` on BEAST had lost
+   Windows' auto-inherit flag, so every update replaced healthy copies). A program that does not answer `--version` in 30 s is
+   asked again with 180 s, and the `WARNING` names the time limit or the exit code. A held stage is waited out before the
+   installed copy is touched, a failed swap puts that copy back, and a toolchain with a running program is left for the next
+   update. **On the agents' PATH (w7183)**: once its stamp checks (on Mac
    and Linux, once its `rustc` and `cargo` are files), the daemon puts its toolchain `bin` first on every agent's PATH, after the
    pinned python, and names it in `FF_PINNED_RUST_BIN`, so `cargo`, `rustc`, `cargo clippy` and `cargo fmt` are 1.94.0 itself,
    with no rustup proxy. `RUSTUP_HOME` is not set (nothing writes the Medium copy), except under worker isolation's home

@@ -501,6 +501,7 @@ export async function exec(cmd: string, args: string[], o: { cwd?: string; env?:
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let late = '';
     const settle = (r: Ran) => {
       if (settled) return;
       settled = true;
@@ -511,8 +512,9 @@ export async function exec(cmd: string, args: string[], o: { cwd?: string; env?:
     // keeps 'close' from ever coming (w1993: a PowerShell job inherits the pipe).
     const timer = o.timeoutMs
       ? setTimeout(() => {
+          late = `\n(stopped after ${Math.round(o.timeoutMs! / 1000)} s)`;
           child.kill();
-          setTimeout(() => settle({ code: -1, stdout, stderr: `${stderr}\n(stopped after ${Math.round(o.timeoutMs! / 1000)} s)` }), 5000).unref();
+          setTimeout(() => settle({ code: -1, stdout, stderr: stderr + late }), 5000).unref();
         }, o.timeoutMs)
       : undefined;
     let partial = '';
@@ -527,7 +529,8 @@ export async function exec(cmd: string, args: string[], o: { cwd?: string; env?:
     child.on('error', (e) => settle({ code: -1, stdout, stderr: stderr || e.message }));
     child.on('close', (code) => {
       if (partial && o.onLine) o.onLine(partial);
-      settle({ code: code ?? -1, stdout, stderr });
+      // One ended at its limit says so here too: its output usually closes at once, and the caller saw a bare -1 (w11165).
+      settle({ code: code ?? -1, stdout, stderr: code === 0 ? stderr : stderr + late });
     });
     // A program that exits without reading its input closes the pipe first (EPIPE): its exit code says how it went.
     child.stdin?.on('error', () => undefined);
