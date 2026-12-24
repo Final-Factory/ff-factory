@@ -4488,21 +4488,38 @@ export class MachineManager {
   async createLightFolder(machineId: string, why: string): Promise<MachineSandbox> {
     const m = this.requireSandboxDaemon(machineId);
     if (!this.offersLight(m.id)) throw new Error(`${m.id}'s daemon makes no light agent folders yet (w5924): it is updated once no agent runs there`);
-    const id = lightName([...lightFolders(m.sandboxes).map((s) => s.id), ...this.lightMaking]);
-    this.lightMaking.add(id);
+    const making = this.lightMaking.get(m.id) ?? new Set<string>();
+    this.lightMaking.set(m.id, making);
+    // w10895: a folder still being deleted is listed until it is gone, so its number is taken until then.
+    const live = [...this.store.sessions.values()].filter((s) => s.machineId === m.id && isLightId(s.machineSandbox) && !s.placeReleased && this.sessions.sessions.get(s.id)?.live);
+    const id = lightName([...lightFolders(m.sandboxes).map((s) => s.id), ...live.map((s) => s.machineSandbox!), ...making]);
+    making.add(id);
     try {
+      this.leaveLightFolder(m.id, id);
       const text = await this.sandboxCall(m.id, { op: 'create', sandbox: id, branch: '', base: '' }, 60_000);
       const sb = this.store.machines.get(m.id)?.sandboxes?.find((x) => x.id === id);
       if (!sb) throw new Error(`${m.id} answered "${text}" but has not reported light folder ${id}`);
       console.log(`light folder: ${m.id}/${id} made for ${why}`);
       return sb;
     } finally {
-      this.lightMaking.delete(id);
+      making.delete(id);
     }
   }
 
-  /** Light folder ids being made now (w5924): two starts at once never get one id. */
-  private readonly lightMaking = new Set<string>();
+  /** Light folder ids being made now, by machine (w5924): two starts at once never get one id. */
+  private readonly lightMaking = new Map<string, Set<string>>();
+
+  /**
+   * w10895: a number is used again, so a worker still recorded under it whose folder is gone (deleted by hand, say) has left
+   * it: it resumes in a folder of its own, never in the new one.
+   */
+  private leaveLightFolder(machineId: string, id: string) {
+    for (const s of this.store.sessions.values()) {
+      if (s.machineId !== machineId || s.machineSandbox !== id || s.placeReleased) continue;
+      s.placeReleased = { at: new Date().toISOString(), sandbox: id, branch: '', why: 'its light agent folder is not on its computer any more', retired: 'gone', deleted: true };
+      this.store.putSession(s);
+    }
+  }
 
   /**
    * Delete a light agent folder (w5924). Its daemon refuses while an agent runs in it, and while a git repository in it holds

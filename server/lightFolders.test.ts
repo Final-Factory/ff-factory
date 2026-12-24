@@ -397,6 +397,118 @@ test('w5924: through a real daemon: its hello offers light folders; the portal m
   assert.ok(!fs.existsSync(a.path));
   await until('agent1 gone from the store', () => !store.machines.get('pc')!.sandboxes!.some((s) => s.id === 'agent1'));
   assert.deepEqual(gameSandboxes(store.machines.get('pc')!.sandboxes).map((s) => s.id), ['sb1'], 'the game sandbox untouched');
+  // w10895: the next one takes the lowest unused number, and a worker still recorded under it does not come with it.
+  const old = worker('old', { machineSandbox: 'agent1' });
+  store.sessions.set('old', old);
+  const again = await mm.createLightFolder('pc', 'w9003');
+  assert.equal(again.id, 'agent1');
+  assert.equal(old.placeReleased?.retired, 'gone');
+  assert.ok(Date.parse(again.createdAt) >= Date.parse(old.placeReleased!.at) - 1000);
+  store.sessions.delete('old');
+  // One made at the same time gets the number after the taken ones, not one more another computer is using.
+  const [c, d] = await Promise.all([mm.createLightFolder('pc', 'w9004'), mm.createLightFolder('pc', 'w9005')]);
+  assert.deepEqual([c.id, d.id].sort(), ['agent3', 'agent4']);
+});
+
+/** Retires at `cap` on "pc" of the given folders, each `agentN` with one worker `wN`; answers the ids asked for, pass by pass. */
+function numbered(list: [n: number, over?: Partial<SessionInfo>][], cap: number, o: { refuse?: Record<string, string> } = {}) {
+  let now = NOW;
+  const sessions = list.map(([n, over]) => waiting(`w${n}`, `agent${n}`, 300, over));
+  const sbs = list.map(([n]) => light(`agent${n}`, { sessionIds: [`w${n}`] }));
+  const asked: string[] = [];
+  const k = kit(sessions, sbs, {
+    now: () => now,
+    dropLight: async (_m, id) => assert.fail(id),
+    lightCap: () => ({ mode: 'on', cap }),
+    retireLight: async (_m, id) => {
+      asked.push(id);
+      if (o.refuse?.[id]) throw new Error(o.refuse[id]);
+      sbs.splice(sbs.findIndex((s) => s.id === id), 1);
+      return `Deleted light folder ${id} (/x).`;
+    },
+  });
+  const pass = async (min = 1) => {
+    now += min * MIN;
+    k.p.tick();
+    await settle();
+  };
+  return { k, sessions, sbs, asked, pass };
+}
+
+test('w10895: a waiting worker\'s folder numbered above the limit goes though the count is within it; one at or below it stays, gap or not', async () => {
+  const r = numbered([[2], [5], [9]], 6);
+  await r.pass();
+  await r.pass();
+  assert.deepEqual(r.asked, ['agent9']);
+  assert.match(r.sessions[2]!.placeReleased!.why, /its number is above pc's limit of 6/);
+});
+
+test('w10895: over the limit the highest numbers go first, down to the limit', async () => {
+  const r = numbered([[1], [2], [3], [11], [12], [13]], 3);
+  for (let i = 0; i < 4; i++) await r.pass();
+  assert.deepEqual(r.asked, ['agent13', 'agent12', 'agent11']);
+});
+
+test('w10895: a folder above the limit that is in use stays with its number, and why is told', async () => {
+  const r = numbered([[8, { status: 'running' }], [9, { queuedSend: {} as SessionInfo['queuedSend'] }], [10, { lastActivityAt: iso(NOW - 5 * MIN) }]], 4);
+  await r.pass();
+  assert.deepEqual(r.asked, []);
+  assert.deepEqual(r.sbs.map((sb) => r.k.p.lightKept('pc', sb)?.why), ['w8: its process runs', 'w9: a message to it is queued', 'w10: it worked in the last 30 min']);
+});
+
+test('w10895: a worker that lost its folder in the last hours keeps the next one within the limit, and goes last over it', async () => {
+  const lately = { lightRetiredAt: iso(NOW - 60 * MIN) };
+  const within = numbered([[9, lately]], 4);
+  await within.pass();
+  assert.deepEqual(within.asked, []);
+  await within.pass(4 * 60);
+  assert.deepEqual(within.asked, ['agent9'], 'four hours later its number counts again');
+  const over = numbered([[1], [2], [9, lately]], 2);
+  await over.pass();
+  assert.deepEqual(over.asked, ['agent2']);
+  // Set when a retired worker gets its next folder.
+  const back = numbered([[9]], 4);
+  await back.pass();
+  const at = back.sessions[0]!.placeReleased!.at;
+  back.k.p.answer(back.sessions[0]!);
+  await settle();
+  assert.equal(back.sessions[0]!.placeReleased, undefined);
+  assert.equal(back.sessions[0]!.lightRetiredAt, at);
+});
+
+test('w10895: a folder refused for unsaved work says so and is asked again once its worker worked, its work is reported saved, or it is another folder', async () => {
+  const no = 'delete refused: light folder agent9 holds work its remotes lack (ffu: 2 commit(s) on no remote branch); nothing was deleted';
+  const mk = async () => {
+    const r = numbered([[9]], 4, { refuse: { agent9: no } });
+    await r.pass();
+    await r.pass(60);
+    assert.deepEqual(r.asked, ['agent9'], 'not asked every pass');
+    return r;
+  };
+  const r = await mk();
+  const kept = r.k.p.lightKept('pc', r.sbs[0]!)!;
+  assert.equal(kept.unsaved, true);
+  assert.match(kept.why, /ffu: 2 commit\(s\) on no remote branch/);
+  assert.equal(r.k.p.lightKept('pc', { ...r.sbs[0]!, createdAt: iso(NOW) }), undefined, 'not the next folder of that number');
+  r.k.p.retryLight('pc', 'agent9');
+  await r.pass();
+  assert.equal(r.asked.length, 2);
+  const worked = await mk();
+  worked.sessions[0]!.lastActivityAt = iso(NOW + 62 * MIN);
+  await worked.pass(10);
+  assert.equal(worked.asked.length, 1, 'it worked just now');
+  await worked.pass(30);
+  assert.equal(worked.asked.length, 2);
+  const other = await mk();
+  other.sbs[0]!.createdAt = iso(NOW + 5 * MIN);
+  await other.pass(60);
+  assert.equal(other.asked.length, 2);
+});
+
+test('w10895: stopping an idle worker does not start its 30 minutes again', async () => {
+  const r = numbered([[9, { lastActivityAt: iso(NOW), releaseDue: { at: iso(NOW), why: 'stopped while idle: idle for 61 min', workedAt: iso(NOW - 61 * MIN) } }]], 4);
+  await r.pass();
+  assert.deepEqual(r.asked, ['agent9']);
 });
 
 test('w6993: lightSweepLeft: a worker that left an earlier folder of the same id holds it only under "off" and "warn" (which journals it once); "on" and unset (w7077) delete it', async () => {
@@ -522,9 +634,9 @@ test('w10659: remotes on this computer do not count as a copy, and an address lo
 const settle = () => new Promise((r) => setTimeout(r, 10));
 const waiting = (id: string, folder: string, idleMin: number, over: Partial<SessionInfo> = {}) => worker(id, { machineSandbox: folder, wakeAt: undefined, lastActivityAt: iso(NOW - idleMin * MIN), ...over });
 
-test('w10659: above the limit the longest waiting worker\'s folder is retired; it resumes in a new one and is told what to clone; at the limit nothing goes', async () => {
-  const [a, b, c] = [waiting('a', 'agent1', 60), waiting('b', 'agent2', 300), waiting('c', 'agent3', 120)];
-  const sbs = [light('agent1', { sessionIds: ['a'] }), light('agent2', { sessionIds: ['b'] }), light('agent3', { sessionIds: ['c'] })];
+test('w10659: above the limit the highest-numbered waiting worker\'s folder is retired; it resumes in a new one and is told what to clone; at the limit nothing goes', async () => {
+  const [a, b, c] = [waiting('a', 'agent1', 60), waiting('b', 'agent3', 300), waiting('c', 'agent2', 120)];
+  const sbs = [light('agent1', { sessionIds: ['a'] }), light('agent3', { sessionIds: ['b'] }), light('agent2', { sessionIds: ['c'] })];
   const gone: string[] = [];
   let cap = 3;
   let answer!: () => void;
@@ -542,18 +654,18 @@ test('w10659: above the limit the longest waiting worker\'s folder is retired; i
   });
   assert.ok(!k.p.tick().some((l) => /retiring/.test(l)), 'three folders, limit three');
   cap = 2;
-  assert.ok(k.p.tick().some((l) => /retiring the light agent folder pc\/agent2 of b, stopped for 5\.0 h: 3 folders, the limit is 2/.test(l)));
+  assert.ok(k.p.tick().some((l) => /retiring the light agent folder pc\/agent3 of b, stopped for 5\.0 h: 3 folders, the limit is 2/.test(l)));
   assert.ok(!k.p.tick().some((l) => /retiring/.test(l)), 'the one going is counted as gone');
   assert.match(k.p.answer(b) ?? '', /checking whether its light agent folder can go/, 'no turn starts in a folder that is going');
   answer();
   await settle();
-  assert.deepEqual(gone, ['agent2']);
+  assert.deepEqual(gone, ['agent3']);
   assert.equal(b.placeReleased?.retired, 'gone');
   assert.match(k.p.answer(b) ?? '', /new light agent folder/);
   await settle();
   assert.equal(b.placeReleased, undefined);
   const note = movedNote({ id: 'pc' }, b.movedFrom!, { id: b.machineSandbox!, path: '/sb/agent-work/new' });
-  assert.match(note, /pc\/agent2 .* is gone: pc had 3 light agent folders/);
+  assert.match(note, /pc\/agent3 .* is gone: pc had 3 light agent folders/);
   assert.match(note, /https:\/\/github\.com\/o\/ffu, branch w1-x at abc/);
   assert.equal(a.placeReleased, undefined);
   assert.equal(c.placeReleased, undefined);
@@ -581,17 +693,17 @@ test('w10659: a worker that runs, asks, is due soon, has a message, job or pair 
 });
 
 test('w10659: a refused retire leaves the folder its worker\'s and tries another', async () => {
-  const b = waiting('b', 'agent1', 300);
-  const c = waiting('c', 'agent2', 200);
-  const sbs = [light('agent1', { sessionIds: ['b'] }), light('agent2', { sessionIds: ['c'] }), light('agent3', { createdAt: iso(NOW) })];
+  const b = waiting('b', 'agent2', 300);
+  const c = waiting('c', 'agent1', 200);
+  const sbs = [light('agent1', { sessionIds: ['c'] }), light('agent2', { sessionIds: ['b'] }), light('agent3', { createdAt: iso(NOW) })];
   const asked: string[] = [];
   const k = kit([b, c], sbs, {
     dropLight: async (_m, id) => assert.fail(id),
     lightCap: () => ({ mode: 'on', cap: 2 }),
     retireLight: async (_m, id) => {
       asked.push(id);
-      if (id !== 'agent1') return `Deleted light folder ${id} (/x).`;
-      throw new Error('delete refused: light folder agent1 holds what a new clone would lack (ffu: ignored file(s) nothing builds again: .env); nothing was deleted');
+      if (id !== 'agent2') return `Deleted light folder ${id} (/x).`;
+      throw new Error('delete refused: light folder agent2 holds what a new clone would lack (ffu: ignored file(s) nothing builds again: .env); nothing was deleted');
     },
   });
   k.p.tick();
@@ -600,7 +712,7 @@ test('w10659: a refused retire leaves the folder its worker\'s and tries another
   assert.equal(k.p.answer(b), undefined, 'it resumes where it was');
   k.p.tick();
   await settle();
-  assert.deepEqual(asked, ['agent1', 'agent2']);
+  assert.deepEqual(asked, ['agent2', 'agent1']);
   assert.match(k.p.answer(c) ?? '', /new light agent folder/);
   await settle();
 });
