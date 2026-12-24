@@ -27,10 +27,10 @@ export interface LightFolderCapConfig {
 }
 
 /**
- * `early` when unset: lothdesktop goes first. The folders the live warn pass named on every computer were checked on 2026-12-24:
- * each worker was idle and waiting, and the two with unsaved work were refused by the delete itself.
+ * `early` when unset: on for every computer since 2026-12-24, after lothdesktop ran it first. A worker resumed in a new folder
+ * started as fast as one resumed in its old one, and spent a median of 0 s (ffu) and 9 s (ff-factory) on the missing clone.
  */
-export const LIGHT_EARLY_DEFAULT: LightModes = { default: 'warn', lothdesktop: 'on' };
+export const LIGHT_EARLY_DEFAULT: LightModes = 'on';
 /** `loose` when unset. */
 export const LIGHT_LOOSE_DEFAULT: LightCapMode = 'warn';
 
