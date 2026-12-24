@@ -324,7 +324,7 @@ export type ToDaemon =
    * `maxSessions` (its name kept so an older daemon still reads it, w536): the machine's agent cap, which the daemon
    * applies to agents outside sandboxes (standing agents) with its sandboxes' mid-turn agents counted in.
    */
-  | { type: 'welcome'; machineId: string; maxSessions: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; ffuQueued?: number[] }
+  | { type: 'welcome'; machineId: string; maxSessions: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; ffuQueued?: number[]; lightLimit?: number }
   /**
    * The sessions here whose temp folder must survive while they are stopped: a request they are on still waits for them
    * (server/resumable.ts, w1097). Sent in the welcome and again whenever the set changes; the daemon's sweep and clean-up
@@ -334,8 +334,10 @@ export type ToDaemon =
    * `owners` (w1379): each session of the machine with a request not yet closed, with every request it is on and its
    * status (server/resumable.ts ownersOf). The daemon writes it, with its own facts, to the file `ff-leftovers folders`
    * reads, so a clean-up worker's deletes are checked against the ledger. An older daemon ignores it.
+   * `lightLimit` (w10895): the machine's limit on light agent folders while they are retired there; what a deleted folder
+   * numbered above it left elsewhere is removed (machine/slotLeavings.ts). Absent: nothing more is judged left over.
    */
-  | { type: 'resumable'; sessionIds: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; ffuQueued?: number[] }
+  | { type: 'resumable'; sessionIds: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; ffuQueued?: number[]; lightLimit?: number }
   /**
    * Start the session's process if needed (from `spec`) and send it a message. `attachments` (protocol 7): files the
    * daemon fetches into `<spec.cwd>/Inbox/` first; the message then names where each is, or why it is not.
@@ -734,7 +736,7 @@ export type FromDaemon =
   /** The daemon's own Unity watch: a hang or crash noticed, an automatic restart, the budget spent. */
   | { type: 'unity_event'; text: string; restarted: boolean; sandbox?: string }
   /** Every sandbox of the machine, whenever one changes (protocol 5): a full snapshot, at most maxSandboxes entries. */
-  | { type: 'sandboxes'; list: DaemonSandbox[]; disk?: { level: 'ok' | 'warn' | 'critical'; freeBytes?: number } }
+  | { type: 'sandboxes'; list: DaemonSandbox[]; disk?: { level: 'ok' | 'warn' | 'critical'; freeBytes?: number }; /** w10895: what deleted light folders left that is still on disk, and why. */ leavings?: { path: string; why: string }[] }
   | { type: 'sandbox_result'; id: string; ok: boolean; text: string }
   /** The sandbox pool did something the orchestrator should hear of (the disk guard, an idle editor stopped). */
   | { type: 'sandbox_event'; text: string; sandbox?: string; checkpoint?: boolean }

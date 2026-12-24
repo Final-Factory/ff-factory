@@ -517,7 +517,7 @@ export class LightFolders {
         throw new Error(`delete refused: light folder ${id} could not be moved aside (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}): a program may have it open; nothing was deleted`);
       }
       const r = await removeTree(trash);
-      const left = fs.existsSync(trash) ? ` Part of it is still at ${trash} (${(r.stderr || r.stdout).trim().split('\n')[0] || `exit ${r.code}`}); the daemon's next start removes it.` : '';
+      const left = fs.existsSync(trash) ? ` Part of it is still at ${trash} (${(r.stderr || r.stdout).trim().split('\n')[0] || `exit ${r.code}`}); the daemon tries again within 10 min.` : '';
       return `Deleted light folder ${id} (${p}).${left}${held.length ? `${RETIRED_HELD}${held.join('; ')}` : ''}`;
     } finally {
       this.deleting.delete(id);
@@ -525,12 +525,25 @@ export class LightFolders {
     }
   }
 
-  /** Remove what a delete cut short left, at the daemon's start: a folder gets such a name only once every check passed. */
-  async emptyTrash(): Promise<string[]> {
+  /** Whether light folder `id` is on disk; undefined: the folder they are in cannot be read now. */
+  onDisk(id: string): boolean | undefined {
+    const p = this.pathOf(id);
+    if (!p) return undefined;
+    const names = this.read(path.dirname(p));
+    return names && (this.deleting.has(id) || fs.existsSync(p));
+  }
+
+  /** What is left of folders whose delete was cut short and is not going on now. */
+  trash(): string[] {
     const d = this.dir();
-    const names = d ? await fs.promises.readdir(d).catch(() => [] as string[]) : [];
+    const names = d ? (this.read(d) ?? []) : [];
+    return names.map((n) => n.name).filter((n) => TRASH.test(n) && ![...this.deleting.keys()].some((id) => n.startsWith(`.trash-${id}-`))).map((n) => path.join(d!, n));
+  }
+
+  /** Remove what a delete cut short left (trash): a folder gets such a name only once every check passed. */
+  async emptyTrash(): Promise<string[]> {
     const gone: string[] = [];
-    for (const p of names.filter((n) => TRASH.test(n)).map((n) => path.join(d!, n))) {
+    for (const p of this.trash()) {
       await removeTree(p);
       if (!fs.existsSync(p)) gone.push(p);
     }
