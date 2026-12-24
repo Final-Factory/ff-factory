@@ -257,8 +257,8 @@ test('w2046: a released worker whose resume waits for room on its full computer 
 });
 
 for (const [what, hold] of [
-  ['the portal counts its agent cap full', '6 agents mid-turn on pc, in sandboxes and standing agents together (its agent limit 6)'],
-  ["its daemon refused the start at its cap", "6 agents mid-turn on pc by its daemon's count (it refused the start: already 6 agents mid-turn on this machine, in its sandboxes and standing agents together (its agent limit 6))"],
+  ['the portal counts its agent cap full', '6 agents mid-turn on pc, in sandboxes and standing agents together (its agent cap 6)'],
+  ["its daemon refused the start at its cap", "6 agents mid-turn on pc by its daemon's count (it refused the start: already 6 agents mid-turn on this machine, in its sandboxes and standing agents together (its agent cap 6))"],
 ] as const) for (const withNight of [true, false]) {
   test(withNight ? `w8425: a worker a night runs under, whose message waits on its full computer (${what}), is not moved by the w2046 room move, even past the w5942 home wait: its process and the night live on, and the message goes to it once there is room` : `w8425 (control): with no night under it, the same wait (${what}) moves the worker by the w2046 room move, stopping its process`, async (t) => {
     // The w8417 review's finding 4: ROOM_WAIT (resumeMove.ts) reads the agent-cap holds ("N agents mid-turn on X"), machine

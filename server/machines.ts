@@ -2641,7 +2641,7 @@ export class MachineManager {
     const others = this.othersCounted(m.id);
     const all = this.midTurnTotal(m.id) + others;
     const cap = agentCap(m);
-    return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${others ? ` (${others} of them other projects', w8913)` : ''} (its agent limit ${cap})` : undefined;
+    return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${cap})` : undefined;
   }
 
   /** w8913 S4: the other projects' agents mid-turn on `id` that placement here counts against its cap (none in a cell). */

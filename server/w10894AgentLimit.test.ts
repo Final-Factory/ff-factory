@@ -86,8 +86,8 @@ test('w10894: with a limit of 2 a third agent waits, whatever folder the two and
       add('one', pair[0]);
       assert.equal(mm.capFull(get('pc')), undefined, 'a second agent fits');
       add('two', pair[1]);
-      assert.match(mm.capFull(get('pc')) ?? '', /^2 agents mid-turn .*\(its agent limit 2\)$/, String(pair));
-      for (const place of ['agent3', undefined] as const) assert.match(mm.placeFull(add('resumed', place, { status: 'idle' }, false)) ?? '', /its agent limit 2/, `a resume in ${place ?? 'no sandbox'}`);
+      assert.match(mm.capFull(get('pc')) ?? '', /^2 agents mid-turn .*\(its agent cap 2\)$/, String(pair));
+      for (const place of ['agent3', undefined] as const) assert.match(mm.placeFull(add('resumed', place, { status: 'idle' }, false)) ?? '', /its agent cap 2/, `a resume in ${place ?? 'no sandbox'}`);
       const c = computer(mm, get('pc'));
       assert.equal(hasAgentRoom(c), false);
       assert.equal(hasRoom(c), false);
@@ -229,7 +229,7 @@ test('w10894: a changed limit is the one placement uses, for a computer that had
       for (const id of ['a', 'b', 'c']) add(id, 'agent1');
       assert.equal(mm.capFull(get('pc')), undefined);
       mm.deployMachine({ id: 'pc', agentLimit: 3 });
-      assert.match(mm.capFull(get('pc')) ?? '', /its agent limit 3/);
+      assert.match(mm.capFull(get('pc')) ?? '', /its agent cap 3/);
       assert.equal(hasAgentRoom(computer(mm, get('pc'))), false);
       // The sandbox counts no longer decide it.
       mm.deployMachine({ id: 'pc', maxAgentsPerSandbox: 1 });

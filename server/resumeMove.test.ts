@@ -129,7 +129,7 @@ test('a reservation (placement.minPriority) keeps normal work off, high work goe
 
 test('only waits for room on its own computer are moves: not an offline machine, not a placement under way', () => {
   assert.match('no sandbox on beast is free (its own, slot2, took other work after it was released: it waits on w1891: w2006 reporting); the next one to free there is its, ahead of new work', ROOM_WAIT);
-  assert.match('6 agents mid-turn on beast, in sandboxes and standing agents together (its agent limit 6)', ROOM_WAIT);
+  assert.match('6 agents mid-turn on beast, in sandboxes and standing agents together (its agent cap 6)', ROOM_WAIT);
   assert.match('2 agents mid-turn in sandbox beast/slot2 (max_agents_per_sandbox 2)', ROOM_WAIT);
   assert.match('no agent seat is free on beast (every sandbox has 2 agents); its work needs only a seat (w1098), and it takes the first that frees', ROOM_WAIT);
   assert.doesNotMatch('beast is offline: it is placed again once its daemon is back', ROOM_WAIT);

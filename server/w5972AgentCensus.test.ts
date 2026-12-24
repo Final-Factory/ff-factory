@@ -26,12 +26,12 @@ const seen = (id: string): PortalSeen => (id === '847ebd50' || id === 'd732483b'
 
 test('w5972: a refusal at an agent cap names the agents it counted, and the portal still reads it as a capacity wait', () => {
   const why = agentLimitRefusal(beast.midTurn, 6)!;
-  assert.match(why, /already 6 agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent limit 6\); counted: 11a84ee9 \(slot1, running\), /);
+  assert.match(why, /already 6 agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent cap 6\); counted: 11a84ee9 \(slot1, running\), /);
   assert.match(why, /d732483b \(slot3, running, no process\)/);
   assert.match(why, AGENT_CAP_REFUSAL, 'the portal requeues it as before (w3597)');
   // The daemon's other two refusals keep the words the portal matches, with the list after them.
   assert.match(`already 2 agents mid-turn in sandbox slot3 (max_agents_per_sandbox); counted: ${describeCounted(beast.midTurn.slice(0, 2))}`, AGENT_CAP_REFUSAL);
-  assert.match(`already 6 agents mid-turn on this machine, in its sandboxes and standing agents together (its agent limit 6); counted: ${describeCounted(beast.midTurn)}`, AGENT_CAP_REFUSAL);
+  assert.match(`already 6 agents mid-turn on this machine, in its sandboxes and standing agents together (its agent cap 6); counted: ${describeCounted(beast.midTurn)}`, AGENT_CAP_REFUSAL);
 });
 
 test('w5972: describeCounted names standing agents, shortens ids and caps a long list', () => {

@@ -24,7 +24,7 @@ import type { Requester, SessionInfo, UserInfo, WorkItem } from '../shared/types
 const LOTH: Requester = { userId: 'lothsahn', displayName: 'lothsahn' };
 const PEOPLE: UserInfo[] = [{ ...LOTH, role: 'owner' }];
 const OLD = new Date(Date.now() - 3 * 3600_000).toISOString();
-const BISCUIT_FULL = '4 agents mid-turn on biscuit, in sandboxes and standing agents together (its agent limit 4)';
+const BISCUIT_FULL = '4 agents mid-turn on biscuit, in sandboxes and standing agents together (its agent cap 4)';
 const pc = (id: string, over: Partial<Computer> = {}): Computer => ({ id, online: true, live: 0, midTurn: 0, maxAgents: 6, sandboxes: 6, maxSandboxes: 6, freeSandboxes: 3, platform: 'win32', ...over });
 
 type Internals = {
