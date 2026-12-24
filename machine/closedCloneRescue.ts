@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, norm, unpushedWorkWhy } from '../server/cleanup.ts';
 import { Borrowers, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
 import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { clonesIn } from './moveRescue.ts';
-import { CLONE_NOTE, type CloneMemo, cloneGit, lastUsed, filterWhy, lookWhy, reason, restoreFiles, structureWhy, trulyWithin, workerFolders } from './pausedClones.ts';
+import { CLONE_NOTE, type CloneMemo, cloneGit, lastUsed, filterWhy, lookWhy, reason, restoreFiles, structureWhy } from './pausedClones.ts';
+import { startCheck } from '../server/startChecks.ts';
 
 /**
  * w10337: the git clones of workers whose requests all closed, kept with no age limit because a commit or stash in them is on no
@@ -46,35 +47,25 @@ export function notSaved(r: MoveRescueCheckout): string | undefined {
   return r.dirty || r.unpushed || r.others?.length ? 'nothing was saved' : undefined;
 }
 
-const read = (p: string) => {
-  try {
-    return fs.readFileSync(p, 'utf8');
-  } catch {
-    return '';
-  }
-};
-const real = (p: string) => {
-  try {
-    return fs.realpathSync.native(p);
-  } catch {
-    return undefined;
-  }
-};
-
-/** A repository with no checkout, or a git folder kept beside one. */
-const isBare = (dir: string) => !fs.existsSync(path.join(dir, '.git')) && ['HEAD', 'objects', 'refs'].every((n) => fs.existsSync(path.join(dir, n)));
-
 /** The clones and worktrees among `all` that `dir` cannot go without breaking: they borrow its objects, live in its git folder or fetch from it. */
 export async function dependents(dir: string, all: readonly string[]): Promise<string[]> {
-  const inDir = (p: string) => [p, real(p)].some((x) => x && [dir, real(dir)].some((d) => d && inside(x, d)));
+  const realOf = (p: string) => fs.promises.realpath(p).catch(() => undefined);
+  const dirs = [dir, await realOf(dir)];
+  const inDir = async (p: string) => [p, await realOf(p)].some((x) => x && dirs.some((d) => d && inside(x, d)));
+  const text = (p: string) => fs.promises.readFile(p, 'utf8');
   const out: string[] = [];
   for (const o of all) {
     if (inside(o, dir) || needsNothing(o)) continue;
-    const urls = [...read(path.join(isBare(o) ? o : path.join(o, '.git'), 'config')).matchAll(/^\s*(?:url|worktree)\s*=\s*"?(?:file:\/\/)?([^"\n]+)/gim)].map((m) => path.resolve(o, m[1]!.trim()));
+    const config = await text(path.join(o, '.git', 'config')).catch((e) => ((e as NodeJS.ErrnoException).code === 'ENOENT' ? text(path.join(o, 'config')).catch(() => '') : ''));
+    const urls = [...config.matchAll(/^\s*(?:url|worktree)\s*=\s*"?(?:file:\/\/)?([^"\n]+)/gim)].map((m) => path.resolve(o, m[1]!.trim()));
     const lent = await lenders(o).catch((e) => {
       throw new Error(`whether ${o} lives off it could not be read: ${reason(e)}`);
     });
-    if ([...lent, ...urls].some(inDir)) out.push(o);
+    for (const p of [...lent, ...urls])
+      if (await inDir(p)) {
+        out.push(o);
+        break;
+      }
   }
   return out;
 }
@@ -181,13 +172,13 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
     seen.set(dir, { used: lastUsed(dir), at: now(), said: line });
   };
   const borrowers = d.borrowers ?? new Borrowers({ roots: () => [d.root, ...d.tempRoots] });
-  for (const session of workerFolders(d.closed, d.tempRoots, d.root)) {
+  for (const session of await startCheck('sweep', 'workerFolders', d.closed, d.tempRoots, d.root)) {
     if (late()) break;
     if (!d.still(session)) continue;
     for (const dir of await clonesIn(session)) {
       if (late()) break;
       try {
-        if (d.act && hasCleanSuffix(dir) && fs.existsSync(path.join(dir, '.git', SAVED_MARK)) && !d.guard(dir) && trulyWithin(dir, d.root)) {
+        if (d.act && hasCleanSuffix(dir) && fs.existsSync(path.join(dir, '.git', SAVED_MARK)) && (await startCheck('sweep', 'trulyWithin', dir, d.root)) && !d.guard(dir)) {
           await removeTree(dir);
           continue;
         }
@@ -266,9 +257,10 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         }
         // The push took a while: whatever was written since is not in it.
         const ignored = await ignoredWhy(dir);
+        const linked = !(await startCheck('sweep', 'trulyWithin', dir, d.root));
         const same = !ignored && lastUsed(dir) === used && (await cloneState(dir)) === state;
         const user = await d.user(session);
-        const why = user ? `a running process names its folder (${user.slice(0, 160)})` : !trulyWithin(dir, d.root) ? 'a link is on its way now' : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
+        const why = user ? `a running process names its folder (${user.slice(0, 160)})` : linked ? 'a link is on its way now' : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
         const lent = why ? undefined : await borrowers.of(dir); // a clone made while the push ran
         if (why || lent) {
           stays(why ?? lent!.why);

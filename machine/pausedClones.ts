@@ -3,6 +3,7 @@ import path from 'node:path';
 import { norm, within } from '../server/cleanup.ts';
 import { hasCleanSuffix } from '../server/renameAway.ts';
 import { gitExecFile } from '../server/safeGit.ts';
+import { startCheck } from '../server/startChecks.ts';
 import { clonesIn } from './moveRescue.ts';
 
 /**
@@ -64,6 +65,9 @@ export function trulyWithin(dir: string, root: string): boolean {
   return !!d && !!r && within(dir, root) && norm(d) === norm(path.join(r, path.relative(root, dir)));
 }
 
+/** Whether two paths lead to one folder; a path that cannot be followed stands for itself. */
+export const sameFolder = (a: string, b: string) => norm(real(a) ?? a) === norm(real(b) ?? b);
+
 /** When the clone was last used: its git folder's own files and its first level. Reading a clone's state writes none of them. */
 export function lastUsed(dir: string): number {
   const g = path.join(dir, '.git');
@@ -99,7 +103,7 @@ export function structureWhy(dir: string): string | undefined {
 export async function lookWhy(dir: string): Promise<string | undefined> {
   // core.worktree can name another folder: git would take that one's files.
   const top = await git(dir, ['rev-parse', '--show-toplevel']);
-  if (norm(real(top) ?? top) !== norm(real(dir) ?? dir)) return `its git folder belongs to another folder (${top})`;
+  if (!(await startCheck('sweep', 'sameFolder', top, dir))) return `its git folder belongs to another folder (${top})`;
   if ((await git(dir, ['config', '--get', 'core.sparseCheckout']).catch(() => '')) === 'true') return 'it has a sparse checkout of its own';
   // Told to look away from a file, git would take an edited one for an unchanged one.
   const hidden = lines(await git(dir, ['ls-files', '-v'])).find((l) => !l.startsWith('H '));
@@ -369,7 +373,7 @@ export async function sweepPausedClones(d: PausedClonesDeps): Promise<{ dir: str
     seen.set(dir, { used: lastUsed(dir), at: now(), said: line });
   };
   const settle = d.low ? PAUSED_CLONE_LOW_MS : PAUSED_CLONE_MS;
-  for (const session of workerFolders(d.paused, d.tempRoots, d.root)) {
+  for (const session of await startCheck('sweep', 'workerFolders', d.paused, d.tempRoots, d.root)) {
     if (late()) break;
     if (!d.still(session)) continue;
     for (const dir of await clonesIn(session)) {
@@ -400,7 +404,8 @@ export async function sweepPausedClones(d: PausedClonesDeps): Promise<{ dir: str
         }
         // Judging took a while: the worker may be back, or someone may have used the clone.
         const user = await d.user(session);
-        const change = user ? `a running process uses its worker's folder (${user.slice(0, 160)})` : !trulyWithin(dir, d.root) ? 'a link is on its way now' : lastUsed(dir) !== used ? 'it was used meanwhile' : d.still(session) ? undefined : 'its worker was resumed';
+        const linked = !(await startCheck('sweep', 'trulyWithin', dir, d.root));
+        const change = user ? `a running process uses its worker's folder (${user.slice(0, 160)})` : linked ? 'a link is on its way now' : lastUsed(dir) !== used ? 'it was used meanwhile' : d.still(session) ? undefined : 'its worker was resumed';
         if (change) {
           say(dir, `${what(bytes)} stay: ${change}`);
           continue;

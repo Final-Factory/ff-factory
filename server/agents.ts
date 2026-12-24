@@ -10066,7 +10066,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // started up to FFU_PLACED_GRACE_MS before it, or in line). Only those started since then are looked up, by the requests-by-worker index (w7753: workOfIndexed).
       const ffuAt = st?.ffuSlots ? Date.parse(st.ffuSlots.at) : NaN;
       // w10337: only one mid-turn (starting included) is about to take one: a worker that ended its turn (its CI, a person, done) is not.
-      const ffuNext = st?.ffuSlots ? ffuComing(st.ffuSlots, mine.filter((x) => isMidTurn(x.info) && Date.parse(x.info.createdAt) > ffuAt - FFU_PLACED_GRACE_MS && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : [];
+      // w10898: started seconds ago counts too, before its daemon reports the turn (turnComing).
+      const ffuNext = st?.ffuSlots ? ffuComing(st.ffuSlots, mine.filter((x) => this.machines.turnComing(x) && Date.parse(x.info.createdAt) > ffuAt - FFU_PLACED_GRACE_MS && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : [];
       // w10898: and those asleep in its slot line, or just resumed for a slot: a free slot there is theirs first.
       if (st?.ffuSlots) for (const sid of slotSleepers((slotWaits ??= slotWaitsOf(this.store.work.values(), Date.now())), m.id, st.ffuSlots)) if (!ffuNext.includes(sid)) ffuNext.push(sid);
       const ffuPlaced = ffuNext.length;

@@ -80,6 +80,16 @@ A sandbox agent's start does the same for its slots' ports, its own Git and its 
 before): `HostedSession` keeps the message, and any stop or interrupt, until they are done, and `runSpec` uses each answer
 once, within a minute. What could not be prepared is done by `runSpec` itself.
 
+The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
+the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
+few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
+step runs whole on the thread, in one of two lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
+background. The sweeps of
+stopped and closed workers' clones ask there too. The read-log helper, a program that keeps running, is started and ended on a
+thread of its own (`server/pipedChild.ts`). A hello waits 25 s at most for the tool probes; they follow it when they are done. An ask that takes 2 s or more
+is a `file checks:` line in daemon.log with its number of file calls and its longest one. New start-up or timer code that
+calls `realpath` goes through one of them.
+
 **A daemon stuck mid-exit (w6784).** A Windows process ended by TerminateProcess can stay in the kernel half-exited, with no
 user code running and its handle never signalled: on 2026-11-28 BEAST's daemon was frozen 181 s at 07:41:20Z, the freeze
 watch ended it at 07:41:25Z, and pid 16100 was still there hours later (two threads), with `run-daemon.ps1` waiting on it and
@@ -3094,7 +3104,8 @@ LothDesktop and Beast, not just when BEAST is full").
   soft: with no such computer, or no report, FFU work is placed as before, and `start_agent` refuses nothing for it. Pins
   and holds keep their precedence. The report comes every 2 minutes, so the FFU workers started on a computer since its
   last report that hold no slot in it (`ffuPlacedSince`) use up its slots to take: once they do, it counts as full too,
-  and a burst of FFU work does not all go to the one computer with a free slot. The Queued line, its WRONG flag and
+  and a burst of FFU work does not all go to the one computer with a free slot. One started seconds ago counts from the send,
+  before its daemon reports its first turn (`turnComing`, w10898: seven went to biscuit's 3 slots in 36 seconds). The Queued line, its WRONG flag and
   `decide_work queue` read the ffu pass the room shares made against the room older work leaves (`RoomShare.ffuPassed`), so
   the second of two FFU requests, with m5's one seat going to the first, is told lothdesktop, as its share says. A pair run
   is left out everywhere: its room, its start note, its lost check-in, and its resume and agent-cap moves.

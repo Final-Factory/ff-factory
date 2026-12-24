@@ -49,6 +49,7 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'machine/baseline.ts|cmd': "powershell on this machine (scriptCommand of LOCAL) reading the helper baseline's script from its input (localPs, w11127)",
   'server/cellUpdate.ts|node': 'node (from ff-instances-update task, instances.json nodeDir, or process.execPath) running update-all.ts detached for POST /internal/cell-update (w10801)',
   'machine/ghRuns.ts|process.execPath': "node running the gh shim's script (gh through FF Factory's GitHub throttle) for ff-runs' page-by-page fallback (w9813)",
   'machine/ghThrottleClient.ts|gh': 'the real gh, found past the shim on PATH, for `gh api rate_limit` and the shimmed command itself (w9813)',
