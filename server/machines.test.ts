@@ -1924,19 +1924,20 @@ for (const holds of ['both', 'the portal alone', 'the daemon alone'] as const)
     m.sandboxes = Array.from({ length: 24 }, (_, i) => ({ ...m.sandboxes![0], id: `sb${i}`, sessionIds: [] }));
     const all = m.sandboxes.map((sb) => mm.createSession('mx', { kind: 'worker', sandbox: sb.id, title: sb.id, permissionMode: 'default' }));
     // The limits of lothlaptop, m3, biscuit, m5, beast and lothdesktop on 2026-12-24. From the second on, most are resumes.
+    const reported = () => all.filter((s) => s.info.status === 'running' && s.live).length;
     for (const limit of [2, 3, 5, 6, 12, 20]) {
       CountedAgent.peak = 0;
       m.agentLimit = holds === 'the daemon alone' ? 1000 : limit;
       d.agentLimit = holds === 'the portal alone' ? 1000 : limit;
       const burst = all.slice(0, limit + 4);
       for (const s of burst) sessions.send(s.info.id, `long work under ${limit}`, 'system');
-      await until(`${limit} run`, () => CountedAgent.on.size === limit && sessions.queued().length === 4, 60_000);
+      await until(`${limit} run`, () => CountedAgent.on.size === limit && reported() === limit && sessions.queued().length === 4, 60_000);
       assert.equal(CountedAgent.peak, limit);
       if (holds !== 'the daemon alone') {
         // One slot frees: one of the waiting goes, not all four.
-        const first = burst.find((s) => s.info.status === 'running')!;
+        const first = burst.find((s) => s.info.status === 'running' && s.live)!;
         first.stop();
-        await until('the next one runs', () => first.info.status === 'stopped' && CountedAgent.on.size === limit && sessions.queued().length === 3, 60_000);
+        await until('the next one runs', () => first.info.status === 'stopped' && CountedAgent.on.size === limit && reported() === limit && sessions.queued().length === 3, 60_000);
         assert.equal(CountedAgent.peak, limit);
       }
       for (const q of sessions.queued()) sessions.dropQueued(q.id, 'the next limit');
