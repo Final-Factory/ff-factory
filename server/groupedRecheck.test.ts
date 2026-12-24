@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import type { Runner } from './githubTokens.ts';
 import { checkPostBatchFreshness } from './freshBeforeMerge.ts';
@@ -435,4 +438,113 @@ test('w10758: when one of a green pair leaves unmerged, the other is rechecked a
     assert.equal(v.action, 'solo', leave);
     assert.equal(gr.status(`${REPO}#102`, 'bbb222'), 'solo', leave);
   }
+});
+
+test('w10758: a pair survives a portal restart: its run is read, not started again, and both merge on it', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grouped-recheck-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'grouped-recheck.json');
+  let mode: 'off' | 'on' = 'on';
+  let runs: ActionsRun[] = [];
+  const dispatched: string[] = [];
+  const cancelled: number[] = [];
+  const ignored: string[][] = [];
+  const waiting = new Set(['w1', 'w2', 'w3']);
+  const portal = () =>
+    new GroupedRecheck({
+      gh: () => noopGh,
+      mode: () => mode,
+      now: () => 1_000_000,
+      log: () => {},
+      file,
+      hasIdleRunner: () => false,
+      isStillWaiting: (id) => waiting.has(id),
+      ops: {
+        trunkTip: async () => 'main000',
+        createBranch: async () => {},
+        mergeIntoBranch: async (_gh, _c, _branch, head) => ({ ok: true, sha: `merged-${head}` }),
+        deleteBranch: async () => true,
+        dispatch: async (_gh, _c, _wf, ref) => void dispatched.push(ref),
+        listRuns: async () => runs,
+        cancelRun: async (_gh, _c, run) => {
+          cancelled.push(run);
+          return true;
+        },
+        postBatchFreshness: async (_gh, _c, _files, _baseMain, ignore) => {
+          ignored.push([...ignore]);
+          return { action: 'merge' };
+        },
+      },
+    });
+  const add = (gr: GroupedRecheck, n: number, head: string) =>
+    gr.enqueue({ workId: `w${n}`, repo: REPO, ref: `${REPO}#10${n}`, pr: 100 + n, head, files: [] });
+
+  const first = portal();
+  add(first, 1, 'aaa111');
+  add(first, 2, 'bbb222');
+  add(first, 3, 'ccc333');
+  await first.tick();
+  assert.equal(dispatched.length, 1);
+
+  const second = portal();
+  assert.equal(second.status(`${REPO}#101`, 'aaa111'), 'running');
+  assert.equal(second.status(`${REPO}#102`, 'bbb222'), 'running');
+  assert.equal(second.status(`${REPO}#103`, 'ccc333'), 'pending');
+  runs = [{ id: 7, status: 'completed', conclusion: 'success', head_sha: 'merged-bbb222', head_branch: dispatched[0] } as ActionsRun];
+  await second.tick();
+  assert.equal(dispatched.length, 1, 'the pair is not run twice');
+  assert.equal((await second.verifyReadyToMerge(`${REPO}#101`, 'aaa111')).action, 'merge');
+  waiting.delete('w1');
+  second.noteMerged(`${REPO}#101`, 'aaa111', 'FEED01');
+
+  const third = portal();
+  await third.tick();
+  assert.equal(third.status(`${REPO}#102`, 'bbb222'), 'ready');
+  assert.equal((await third.verifyReadyToMerge(`${REPO}#102`, 'bbb222')).action, 'merge');
+  assert.deepEqual(ignored.at(-1), ['feed01'], "the partner's merge is still left out of the freshness check");
+  third.noteMerged(`${REPO}#102`, 'bbb222', 'FEED02');
+  assert.equal(portal().activeBatches().length, 0);
+
+  // Switched off while the portal was down: the resumed pair's run is cancelled and both go solo.
+  waiting.add('w4').add('w5').delete('w3');
+  runs = [];
+  const fourth = portal();
+  add(fourth, 4, 'ddd444');
+  add(fourth, 5, 'eee555');
+  await fourth.tick();
+  runs = [{ id: 9, status: 'queued', head_sha: 'merged-eee555', head_branch: dispatched[1] } as ActionsRun];
+  await fourth.tick();
+  mode = 'off';
+  const fifth = portal();
+  await fifth.tick();
+  assert.deepEqual(cancelled, [9]);
+  assert.equal(fifth.status(`${REPO}#104`, 'ddd444'), 'solo');
+});
+
+test('w10758: a partner merged just before a restart that was not recorded sends the other one solo', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grouped-recheck-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'grouped-recheck.json');
+  const member = (n: number, head: string) => ({ workId: `w${n}`, repo: REPO, ref: `${REPO}#10${n}`, pr: 100 + n, head, files: [], enqueuedAt: 1 });
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      pending: [member(1, 'aaa111')],
+      batches: [{ id: 'gr-1', repo: REPO, branch: 'ff-recheck/101-102-1-x', baseMain: 'main000', batchSha: 'b', members: [member(1, 'aaa111'), member(2, 'bbb222')], createdAt: 1, state: 'passed', mergedPartnerShas: [], leftUnmerged: [] }],
+      soloFallback: [],
+    }),
+  );
+  const gr = new GroupedRecheck({ gh: () => noopGh, mode: () => 'on', now: () => 1_000, log: () => {}, file, isStillWaiting: (id) => id === 'w2' });
+  assert.equal(gr.status(`${REPO}#101`, 'aaa111'), 'ready', 'paired wins over the pending entry a crash left');
+  await gr.tick();
+  assert.equal((await gr.verifyReadyToMerge(`${REPO}#102`, 'bbb222')).action, 'solo');
+});
+
+test('w10758: a damaged state file starts with no pairs', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grouped-recheck-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'grouped-recheck.json');
+  fs.writeFileSync(file, '{"batches":[{"id"');
+  const gr = new GroupedRecheck({ gh: () => noopGh, mode: () => 'on', log: () => {}, file });
+  assert.equal(gr.activeBatches().length, 0);
 });

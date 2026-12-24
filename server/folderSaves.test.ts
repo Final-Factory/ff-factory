@@ -255,7 +255,7 @@ function sweep(sessions: SessionInfo[], work: WorkItem[], drop: (cleared?: strin
       return drop(cleared);
     },
     lightSaving: (m: string, id: string) => k.f.standing(m, id),
-    lightKept: (m: string, sb: MachineSandbox, why: string) => k.f.kept(m, sb, why),
+    lightUnsaved: (m: string, sb: MachineSandbox, why: string) => k.f.kept(m, sb, why),
   } as unknown as ConstructorParameters<typeof PlaceAgain>[0]);
   const tick = async (later = 0) => {
     now += later;

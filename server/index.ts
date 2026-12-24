@@ -1839,6 +1839,7 @@ const blockerWatch = new BlockerWatch({
   groupedRecheck: new GroupedRecheck({
     gh: (repo, person) => ghRunner(person, `w10758 grouped recheck on ${repo}`),
     mode: () => cfg.ciGroupedRecheck,
+    file: isDryRun ? undefined : path.join(cfg.dataDir, 'grouped-recheck.json'),
     hasIdleRunner: (repo) => ciQueue.hasIdleRunner(repo),
     isStillWaiting: (workId, ref, head) => {
       const w = store.work.get(workId.toLowerCase());
@@ -1852,6 +1853,7 @@ const blockerWatch = new BlockerWatch({
   // workers that ran on through the drop (Machines.workersLived), so the watch never resumes one still mid-turn.
   online: (id) => (store.machines.has(id.toLowerCase()) ? machines.hasHello(id.toLowerCase()) : undefined),
   paused: (id) => !!store.machines.get(id.toLowerCase())?.pause?.paused,
+  workerAway: (id) => agents.workerAway(id),
   // A usage gate naming a vault token (w1109: the dispatcher token's stop) clears when that token's owner's pool can serve a
   // worker again, on that token or another; any other account when its meters are clear.
   usageClear: (account) => ownerPoolServes(account) ?? accountClear(account),

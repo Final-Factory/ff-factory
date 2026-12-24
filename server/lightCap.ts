@@ -36,6 +36,9 @@ export function lightCapOf(c: unknown, machine: string, agents: number): { mode:
   return { mode: isMode(own) ? own : 'warn', cap: agents };
 }
 
+/** N of a light folder's id `agentN`. */
+export const lightNumber = (id: string): number => Number(id.slice('agent'.length));
+
 /** Why `v` is no valid lightFolderCap setting (set_app_config), or undefined. */
 export function lightCapConfigError(v: unknown): string | undefined {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return 'lightFolderCap must be an object: { default?: "off"|"warn"|"on", machines?: { <machine id>: "off"|"warn"|"on"|<limit> } }';

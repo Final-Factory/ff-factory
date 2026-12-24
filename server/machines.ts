@@ -2,6 +2,7 @@ import type { LongRunHold } from '../machine/longRunHold.ts';
 import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf } from '../shared/workSettings.ts';
+import { ffuSlotCountOf, limitFfuReport } from '../shared/ffuSlotCount.ts';
 import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
 import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
@@ -52,7 +53,7 @@ import { desktopLabel, sanitizeDesktop } from '../shared/desktop.ts';
 import { isFetchingDetail } from '../shared/attachments.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
 import type { AttachmentStore } from './attachments.ts';
-import type { BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
+import type { BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, FfuSlotsReport, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
 import { ffuSlotFreeOf, ffuSlotsFullOf, keptFfuReport } from '../shared/capacity.ts';
 import { pageStats } from './ffuSlotsView.ts';
@@ -1532,6 +1533,30 @@ export class MachineManager {
     }
   }
 
+  /**
+   * w10899: machine `id`'s ffu build slot count changed (its record's ffuSlotCount): its daemon hears it now when it is linked,
+   * else as it connects, and its last slot report is read under the new count at once, for placement, the lists and the page.
+   */
+  ffuSlotCountChanged(id: string) {
+    this.post(id, { type: 'ffu_slot_count', count: ffuSlotCountOf(this.require(id)) }, false);
+    const stats = this.stats.get(id);
+    const raw = this.ffuReports.get(id);
+    if (!stats || !raw) return;
+    const disk = this.diskRoom(id);
+    const free = () => ffuSlotFreeOf(this.stats.get(id)?.ffuSlots, 0, disk?.freeBytes, disk?.warnGB);
+    const was = free();
+    const next = { ...stats, ffuSlots: this.limitedFfu(id, raw) };
+    this.stats.set(id, next);
+    emit({ type: 'machine_stats', id, stats: pageStats(next) });
+    if (!was && free()) this.onFfuSlotFreed?.(id);
+  }
+
+  /** w10899: each machine's last slot report as its daemon sent it, before its count is applied. */
+  private readonly ffuReports = new Map<string, FfuSlotsReport>();
+  private limitedFfu(id: string, r: FfuSlotsReport): FfuSlotsReport {
+    return limitFfuReport(r, ffuSlotCountOf(this.store.machines.get(id)));
+  }
+
   /** Send every connected daemon the ledger's facts for the stale-output rules (w459). */
   pushCleanupContext() {
     const ctx = this.cleanupContext?.();
@@ -2534,7 +2559,7 @@ export class MachineManager {
   register(m: Omit<Machine, 'online' | 'sessionIds' | 'createdAt'> & Partial<Pick<Machine, 'sessionIds' | 'createdAt'>>): { machine: Machine; token: string } {
     if (!MACHINE_ID.test(m.id)) throw new Error(`machine id "${m.id}" must be lower-case letters, digits and dashes`);
     const prev = this.store.machines.get(m.id);
-    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...m };
+    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.ffuSlotCount ? { ffuSlotCount: prev.ffuSlotCount } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...m };
     const token = stageMachineToken(this.cfg.dataDir, m.id);
     this.store.putMachine(machine);
     return { machine, token };
@@ -3514,6 +3539,7 @@ export class MachineManager {
     if (watch !== undefined) ws.send(JSON.stringify({ type: 'outside_watch', config: watch } satisfies ToDaemon));
     const cleanup = this.cleanupFor?.(id);
     if (cleanup) ws.send(JSON.stringify({ type: 'cleanup_config', config: cleanup } satisfies ToDaemon));
+    ws.send(JSON.stringify({ type: 'ffu_slot_count', count: ffuSlotCountOf(m) } satisfies ToDaemon)); // w10899: one set while it was offline
     const activity = this.activityFor?.(id);
     if (activity) ws.send(JSON.stringify({ type: 'activity_config', config: activity } satisfies ToDaemon));
     // w7722, warn only: the portal's key and addresses for the daemon's ssh key audit (it reads and reports, nothing more)
@@ -3570,6 +3596,7 @@ export class MachineManager {
       this.claudeSmokeCalls.delete(cid);
       c.reject(new Error(`${id} went offline before it answered the Claude smoke check`));
     }
+    this.ffuReports.delete(id);
     if (this.stats.delete(id)) emit({ type: 'machine_stats', id, stats: null });
     if (this.occupancyFromBeats) this.occupancy.clear(id);
     const m = this.store.machines.get(id);
@@ -4182,7 +4209,9 @@ export class MachineManager {
       case 'stats': {
         // w10397: a listing that failed (or a daemon that just restarted) sends no slot report. That read as "not known, so not
         // full", and FFU work went to a computer whose slots were all held: the last report stands meanwhile.
-        const ffuSlots = keptFfuReport(msg.ffuSlots, this.stats.get(id)?.ffuSlots, Date.now());
+        const raw = keptFfuReport(msg.ffuSlots, this.ffuReports.get(id), Date.now());
+        if (raw) this.ffuReports.set(id, raw);
+        const ffuSlots = raw && this.limitedFfu(id, raw); // w10899: under its count, also from a daemon that does not know it
         const stats: MachineStats = { ...msg.stats, ...(msg.unity ? { unity: msg.unity } : {}), ...(msg.benchLock ? { benchLock: msg.benchLock } : {}), ...(msg.benchQueue ? { benchQueue: msg.benchQueue } : {}), ...(msg.bench ? { bench: msg.bench } : {}), ...(msg.personPlay ? { personPlay: msg.personPlay } : {}), ...(msg.playerCache ? { playerCache: msg.playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), at: new Date().toISOString() };
         // w1894: a person's game starting or ending there is logged once (portal_logs shows it)
         const was = this.stats.get(id)?.personPlay;
@@ -4192,7 +4221,7 @@ export class MachineManager {
         this.stats.set(id, stats);
         if (was && !msg.personPlay) this.onPlayEnded?.(id);
         const nowDisk = this.diskRoom(id);
-        if (wasFfuFull && ffuSlotFreeOf(msg.ffuSlots, 0, nowDisk?.freeBytes, nowDisk?.warnGB)) this.onFfuSlotFreed?.(id);
+        if (wasFfuFull && msg.ffuSlots && ffuSlotFreeOf(ffuSlots, 0, nowDisk?.freeBytes, nowDisk?.warnGB)) this.onFfuSlotFreed?.(id);
         if (msg.bench) noteBench(this.playerSeen.get(id) ?? this.playerSeen.set(id, new Map()).get(id)!, msg.bench, Date.now());
         this.noteCpu(id, msg.stats.loadPct);
         if (this.occupancyFromBeats) this.occupancy.note(id, msg.projects, Date.now());
@@ -4496,21 +4525,54 @@ export class MachineManager {
   async createLightFolder(machineId: string, why: string): Promise<MachineSandbox> {
     const m = this.requireSandboxDaemon(machineId);
     if (!this.offersLight(m.id)) throw new Error(`${m.id}'s daemon makes no light agent folders yet (w5924): it is updated once no agent runs there`);
-    const id = lightName([...lightFolders(m.sandboxes).map((s) => s.id), ...this.lightMaking]);
-    this.lightMaking.add(id);
-    try {
-      const text = await this.sandboxCall(m.id, { op: 'create', sandbox: id, branch: '', base: '' }, 60_000);
-      const sb = this.store.machines.get(m.id)?.sandboxes?.find((x) => x.id === id);
-      if (!sb) throw new Error(`${m.id} answered "${text}" but has not reported light folder ${id}`);
-      console.log(`light folder: ${m.id}/${id} made for ${why}`);
-      return sb;
-    } finally {
-      this.lightMaking.delete(id);
+    const making = this.lightMaking.get(m.id) ?? new Set<string>();
+    this.lightMaking.set(m.id, making);
+    for (let attempt = 1; ; attempt++) {
+      // w10895: a folder still being deleted is listed until it is gone, so its number is taken until then.
+      const live = this.lightSessions(m.id).filter((s) => this.sessions.sessions.get(s.id)?.live);
+      const id = lightName([...lightFolders(this.store.machines.get(m.id)?.sandboxes).map((s) => s.id), ...live.map((s) => s.machineSandbox!), ...making]);
+      making.add(id);
+      try {
+        const text = await this.sandboxCall(m.id, { op: 'create', sandbox: id, branch: '', base: '' }, 60_000);
+        const sb = this.store.machines.get(m.id)?.sandboxes?.find((x) => x.id === id);
+        if (!sb) throw new Error(`${m.id} answered "${text}" but has not reported light folder ${id}`);
+        // The daemon did not list it before (its drive was away, say): it is an earlier worker's, with that worker's files.
+        if (/ is there already; kept as it is/.test(text)) {
+          if (attempt >= 3) throw new Error(`${m.id} already has light folder ${id}, which it did not list; nothing was made`);
+          console.log(`light folder: ${m.id}/${id} was there already though not listed; another number is taken for ${why}`);
+          continue;
+        }
+        this.leaveLightFolder(m.id, sb);
+        console.log(`light folder: ${m.id}/${id} made for ${why}`);
+        return sb;
+      } finally {
+        making.delete(id);
+      }
     }
   }
 
-  /** Light folder ids being made now (w5924): two starts at once never get one id. */
-  private readonly lightMaking = new Set<string>();
+  /** The sessions recorded in a light folder of `machineId` that have not left it. */
+  private lightSessions(machineId: string): SessionInfo[] {
+    return [...this.store.sessions.values()].filter((s) => s.machineId === machineId && isLightId(s.machineSandbox) && !s.placeReleased);
+  }
+
+  /** Light folder ids being made now, by machine (w5924): two starts at once never get one id. */
+  private readonly lightMaking = new Map<string, Set<string>>();
+
+  /**
+   * w10895: the daemon made folder `sb` anew, so a worker still recorded under that number whose folder is gone (deleted by
+   * hand, say) has left it: it resumes in a folder of its own, never in the new one. Only after the daemon's answer: a folder
+   * that is merely not listed (its drive is away) still holds its worker's files.
+   */
+  private leaveLightFolder(machineId: string, sb: MachineSandbox) {
+    // Before the new folder was made, so the worker is never read as having left the new one (placeAgain.ts leftLightFolder).
+    const at = new Date(Math.min(Date.now(), Date.parse(sb.createdAt) || Infinity) - 1).toISOString();
+    for (const s of this.lightSessions(machineId)) {
+      if (s.machineSandbox !== sb.id || this.sessions.sessions.get(s.id)?.live) continue;
+      s.placeReleased = { at, sandbox: sb.id, branch: '', why: 'its light agent folder is not on its computer any more', retired: 'gone', deleted: true };
+      this.store.putSession(s);
+    }
+  }
 
   /**
    * Delete a light agent folder (w5924). Its daemon refuses while an agent runs in it, and while a git repository in it holds

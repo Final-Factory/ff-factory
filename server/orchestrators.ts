@@ -113,6 +113,7 @@ import { OPS_ID, OPS_PEOPLE } from './opsWorker.ts';
 import type { FolderSaveRequest } from './folderSaves.ts';
 import { githubPersonForWork, inheritedPayer, isSamePerson, personForWork, sessionGithubPerson, sessionPerson, tokenPersonForWork, unattributedKind, vaultContext, workRepoSlug } from './vault.ts';
 import { MERGE_ON_GREEN_MARK } from './mergeOnGreen.ts';
+import { isHeldBackText } from './ciQueue.ts';
 import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOwner.ts';
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
@@ -451,7 +452,7 @@ export function inSlices<T>(
   })();
 }
 /** "Capacity may have freed" wakes of the dispatcher: after a quiet spell, at least this far apart, at most this many an hour. */
-const CAPACITY = { quietMs: 30_000, gapMs: 2 * 60_000, perHour: 20, maxQuietMs: 2 * 60_000 };
+const CAPACITY = { quietMs: 30_000, gapMs: 2 * 60_000, perHour: 20, maxQuietMs: 2 * 60_000, /** Fitting requests the ping writes in full; the rest are ids (w10887: it averaged 14,730 tokens). */ pingLines: 20 };
 /**
  * w2956: a request with a standing target ("keep 8 to 10 rows running") is checked this long after a worker on it ends a
  * turn, stops or merges, or a daemon connects (so a check-in or a gate its worker sets as it ends counts), and its
@@ -6439,13 +6440,18 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * What the blocker watch read of a pull request's checks (w1094): kept on each open CI gate that names it, so the ledger
    * says why it is still Blocked ("1 of 3 workflow runs still running (Portal VM scripts)"). Saved when the words change.
    */
-  noteCiRead(ref: string, text: string) {
+  noteCiRead(ref: string, text: string, r: { head?: string; queued?: true } = {}) {
     const at = this.now().toISOString();
     for (const w of this.store.work.values()) {
       if (w.status !== 'blocked') continue;
       let changed = false;
       for (const g of gatesOf(w)) {
         if (g.kind !== 'ci' || g.ref !== ref) continue;
+        // w10890: a read of another head says nothing about this wait.
+        if (g.head && r.head && !sameCommit(g.head, r.head)) continue;
+        // w10890: held back now, or until this read (its last one said so): the 6 h limit counts from here. Saved with the
+        // words, so the change on admission always saves it.
+        if (r.queued || isHeldBackText(g.read?.text)) g.heldUntil = at;
         changed ||= g.read?.text !== text;
         g.read = { at, text };
       }
@@ -12932,13 +12938,20 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const rest = queued
           .map((w) => this.store.work.get(w.id))
           .filter((w): w is WorkItem => !!w && waitsForRoom(w) && !usableIds.has(w.id));
-        // w1944: why the room now is no room for one, when that is it ("w1941: m5 is a Mac, which refuses ...").
-        const restLine = (w: WorkItem) => {
+        // w1944: why the room now is no room for one, when that is it ("w1941 (m5 is a Mac, which refuses ...)"). w10887: each
+        // reason once, with every request it holds back: the same computer's reason was repeated for each of them.
+        const whys = new Map<string, string[]>();
+        const plain: string[] = [];
+        for (const w of rest) {
           const { unfit: u, short } = fit(w);
-          const why = [...(short ? [short] : []), ...u.map((x) => x.why)];
-          return why.length ? `${w.id} (${why.join('; ')})` : w.id;
-        };
-        this.toDispatcher(`[ledger] Capacity may have freed (${events.map(old).join('; ')}). Room now: ${room}. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: ${liveUsable.map(line).join('; ')}.${rest.length ? ` Queued with no room for them now: ${rest.map(restLine).join(', ')}.` : ''} Start what fits now (start_agent into a FREE sandbox: list_sandboxes marks them, and check the sandbox is still free); leave queued only what no computer with room can take, and block what waits on something else. A computer's room goes to started work that runs only there before general work of its priority or lower (w2049); higher work that fits another computer with room starts there.`);
+          const why = new Set([...(short ? [short] : []), ...u.map((x) => x.why)]);
+          if (!why.size) plain.push(w.id);
+          for (const y of why) whys.set(y, [...(whys.get(y) ?? []), w.id]);
+        }
+        const restText = [...(plain.length ? [plain.join(', ')] : []), ...[...whys].map(([why, ids]) => `${ids.join(', ')} (${why})`)].join('; ');
+        const more = liveUsable.slice(CAPACITY.pingLines).map((w) => w.id);
+        const moreText = more.length ? `; and ${more.length} more that fit, in the same order (list_work id has each): ${more.join(', ')}` : '';
+        this.toDispatcher(`[ledger] Capacity may have freed (${events.map(old).join('; ')}). Room now: ${room}. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: ${liveUsable.slice(0, CAPACITY.pingLines).map(line).join('; ')}${moreText}.${rest.length ? ` Queued with no room for them now: ${restText}.` : ''} Start what fits now (start_agent into a FREE sandbox: list_sandboxes marks them, and check the sandbox is still free); leave queued only what no computer with room can take, and block what waits on something else. A computer's room goes to started work that runs only there before general work of its priority or lower (w2049); higher work that fits another computer with room starts there.`);
       };
       const adMode = autoDispatchMode(this.d.cfg.orchestrator.autoDispatch);
       const assess = this.d.autoAssess;

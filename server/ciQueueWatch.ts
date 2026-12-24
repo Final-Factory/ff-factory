@@ -150,8 +150,10 @@ export class CiQueueWatch {
       return x ? heldBackText(ref, { place: order.length + 1, of: order.length + 1, entry: entryOf(x) }) : undefined;
     }
     if (p.entry.conflict) return undefined;
-    // Held back: its run reads cancelled. Admitted: the re-run or the merged head's run may not be read yet.
-    if (read?.cancelled || (p.entry.admittedAt && (!read || read.none))) return heldBackText(ref, p);
+    // Held back: its run reads cancelled. Admitted: the re-run or the merged head's run may not be read yet. w10890: a read
+    // that failed says nothing against the queue's own cancel, so a held-back wait stays one (two failed backstop reads 15
+    // min apart read as "could not read CI for 15 min" and cleared it).
+    if (!read || read.cancelled || (p.entry.admittedAt && read.none)) return heldBackText(ref, p);
     return undefined;
   }
 

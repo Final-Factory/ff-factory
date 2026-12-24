@@ -357,12 +357,15 @@ export function queueAlive(f: QueueFailing | undefined): boolean {
 /** How a held-back wait's text starts, after its pull request (w10845: also how the ledger's last read of a wait is known as one). */
 const HELD_BACK = "held back in FF Factory's CI queue, place ";
 
+/** w10890: whether a CI wait's text says its run is held back in the queue (not admitted, no conflict). */
+export const isHeldBackText = (text: string | undefined): boolean => !!text?.includes(HELD_BACK);
+
 /**
  * w10845: since when a CI wait was held back, by the ledger's last read of it (heldBackText), or undefined when that read
  * was anything else. The text has the time only; its day is the last one that puts it at or before the wait was set.
  */
 export function heldSinceOf(text: string | undefined, setAt: string): string | undefined {
-  if (!text?.includes(HELD_BACK)) return undefined;
+  if (!text || !isHeldBackText(text)) return undefined;
   const set = Date.parse(setAt);
   if (!set) return undefined;
   const m = /, since (\d\d):(\d\d)Z\)/.exec(text);

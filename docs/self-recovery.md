@@ -1989,6 +1989,17 @@ skipped while a sandbox's Library is copied from the seed (`SandboxPool.copyingF
 writes `seedTrim: true` into the clean-up facts; with it `folders` lists the stale entries as one KEEP row on the seed and `check`
 judges each KEEP, so no worker is shown a DELETE row it cannot delete. A daemon without it keeps the w5280 rows.
 
+**A seed nobody seeds from goes (w10337).** `<root>/seed/Library` is read only when the pool's `librarySeed` names it; without
+that setting a new game sandbox copies the main clone's Library, else a ready sandbox's. On m3, 2026-12-24, the unnamed seed
+held 14.0 GB (private bytes, w10893) while FFU builds waited for disk. Each clean-up pass now judges it (`machine/unusedSeed.ts`,
+every OS): it goes once the portal's settings have named no seed there for 24 hours on end, another warm Library is there to seed
+from (one an editor imported), it is a real folder in the install folder with nothing but its build caches written in that time, no process names it, and
+no copy or trim of it runs. daemon.json `unusedSeedMode`: `warn` (the default) logs `clean-up: would remove the Library seed …`
+with its size, `on` renames it and deletes it after the pass, `off` does neither.
+A seed put there anew starts its own day, and a `librarySeed` that names a folder that is not there keeps it. daemon.json's own
+`librarySeed` does not: the portal's settings are the ones in force, and the log line names the difference. The way back: set `off`, copy a ready sandbox's Library to
+`<root>/seed/Library` with its editor stopped, and name it in the pool's `librarySeed` (a named seed is never judged unused).
+
 ## 6. Crash-safe data files
 
 On 2026-09-30 BEAST hard-crashed (a WHEA hardware error) while the server was saving `data/state.json`. The save wrote a

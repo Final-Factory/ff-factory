@@ -82,7 +82,8 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
-import { SandboxPool, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
+import { SandboxPool, hasLibrary, librarySource, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
+import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
 import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } from './switchHolds.ts';
 import { longRunHolds, type LongRunHold } from './longRunHold.ts';
@@ -130,7 +131,7 @@ import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
-import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes } from '../server/cleanup.ts';
+import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
 import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
@@ -153,7 +154,7 @@ import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
-import { FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -235,6 +236,7 @@ import { CiRunnerScale, readPlanFile, runnerAgentName, runnerFolders, writePlanF
 import { FIRST_LOOK_MS as NO_CI_FIRST_MS, NoCiRunners, lookEveryMs as noCiLookEveryMs, noCiRunnersWhy } from './noCiRunners.ts';
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
+import { ffuSlotCountIn } from '../shared/ffuSlotCount.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
 import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
@@ -657,6 +659,12 @@ export interface DaemonConfig {
    * Takes effect at the daemon's next start.
    */
   deadSlotCacheMode?: 'off' | 'warn' | 'on';
+  /**
+   * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
+   * seed there and has not for a day (machine/unusedSeed.ts). warn (the default): log it with its size; on: remove it; off:
+   * neither. Takes effect at the daemon's next start.
+   */
+  unusedSeedMode?: 'off' | 'warn' | 'on';
   /**
    * w10379: daemon.json `idleSlotCacheFloorMode`, every OS: whether a clean-up pass under the FFU floor takes the slot caches of
    * idle light folders, the longest untouched first, until the floor is met (machine/slotCaches.ts trimIdle), and a worker that
@@ -1350,7 +1358,7 @@ export class Daemon {
     // the brokered run is: unmarked, the slot-fence warn watch logs its writes as changes no slot owns.
     sweep: () => (
       this.keepCheckoutPin(),
-      this.sharedWrite(() => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX, checkoutPin: this.checkoutPinMode() }), ffuSlotOwnedPaths(this.cfg.root!))
+      this.sharedWrite(() => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: liveFfuSlotMax(this.cfg.root!), checkoutPin: this.checkoutPinMode() }), ffuSlotOwnedPaths(this.cfg.root!))
     ),
     log,
   });
@@ -1896,6 +1904,7 @@ export class Daemon {
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
     log(deadSlotCacheModeLine(cfg.deadSlotCacheMode));
+    log(unusedSeedModeLine(cfg.unusedSeedMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
       try {
@@ -2755,6 +2764,7 @@ export class Daemon {
           passOpts.step?.('stray temp', {});
           await this.sweepStrayTemp(opts.dryRun);
           passOpts.step?.('library seed', {});
+          await this.sweepUnusedSeed(opts.dryRun);
           await this.trimSeedLibrary(opts.dryRun);
           if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
         }
@@ -3499,6 +3509,77 @@ export class Daemon {
     for (const x of r.removed) log(`clean-up: ${verb} ${x.path} (${Math.round(x.bytes / 1e6)} MB), a closed worker's temp folder at Git Bash's spelling of the temp root (w3707)`);
     for (const e of r.emptied) log(`clean-up: removed the empty ${e} (w3707)`);
     if (r.removed.length) for (const k of r.kept) log(`clean-up: kept ${k.path}: ${k.why}`);
+  }
+
+  /** The delete of a seed set aside, which goes on after its pass: 14 to 90 GB must not hold the pass, nor a sandbox's copy. */
+  private seedRemoving?: Promise<void>;
+  private removeSeedRests(root: string, rests: string[], done: string): void {
+    if (this.seedRemoving || !rests.length) return;
+    const free = async () => ((await volumeStat(root))?.free ?? 0) / 1e9;
+    const run = async () => {
+      for (const p of rests) {
+        try {
+          const before = await free();
+          await asDaemonWrite(this.sharedWrites, root, [path.dirname(p)], () => removeTree(p));
+          log(`clean-up: ${done} (${p}); free space ${before.toFixed(1)} -> ${(await free()).toFixed(1)} GB (w10337)`);
+        } catch (e) {
+          log(`clean-up: ${p}, a Library seed set aside, could not be removed whole, and the next pass goes on: ${(e as Error).message} (w10337)`);
+        }
+      }
+    };
+    this.seedRemoving = run().finally(() => (this.seedRemoving = undefined));
+  }
+
+  /** What the last pass said of the unused seed, so a pass every few minutes logs it once. */
+  private unusedSeedSaid = '';
+
+  /** w10337: `<root>/seed/Library` goes when nothing seeds from it (machine/unusedSeed.ts has the rule). Never throws. */
+  private async sweepUnusedSeed(dryRun?: boolean): Promise<void> {
+    const root = this.cfg.root;
+    const mode = unusedSeedMode(this.cfg.unusedSeedMode);
+    if (!root) return;
+    const appDir = appDirOfConfig(this.cfg);
+    const seed = path.join(root, 'seed', 'Library');
+    const say = (line: string, more = '') => {
+      if (line !== this.unusedSeedSaid) log(`clean-up: ${line}${more} (w10337)`);
+      this.unusedSeedSaid = line;
+    };
+    try {
+      const rests = fs.existsSync(path.dirname(seed)) ? unusedSeedRests(root) : [];
+      if (mode === 'on' && !dryRun) this.removeSeedRests(root, rests, 'finished removing an unused Library seed');
+      if (mode === 'off' || !fs.existsSync(seed)) {
+        // A seed put there later starts its own day.
+        clearUnusedSeedMark(appDir);
+        return rests.length && mode !== 'on' ? say(`an unused Library seed set aside stays while the rule is ${mode}: ${rests.join(', ')}`) : undefined;
+      }
+      const source = () => librarySource(this.cfg.repoPath, this.pool.list().map((r) => ({ path: r.path, status: r.status, editorUp: this.pool.editorUp(r.id) })), hasLibrary, this.poolSettings?.librarySeed);
+      const d: UnusedSeedDeps = {
+        root,
+        appDir,
+        pool: () => this.poolSettings,
+        source,
+        user: async (dir) => procNaming((await this.procs()).map((pr) => pr.cmd), dir),
+        ...(this.freshProcs ? { freshUser: async (dir: string) => procNaming((await this.freshProcs!()).map((pr) => pr.cmd), dir) } : {}),
+        begin: () => this.pool.beginSeedTrim(),
+        end: () => this.pool.endSeedTrim(),
+        write: (paths, f) => asDaemonWrite(this.sharedWrites, root, paths, f),
+      };
+      const v = await judgeUnusedSeed(d);
+      if ('keep' in v) return v.inUse ? undefined : say(`the Library seed ${seed} is unused but stays: ${v.keep}`);
+      const what = `the Library seed ${seed}: the pool names no seed there since ${new Date(v.since).toISOString()}`;
+      const instead = `; new sandboxes are seeded from ${source()}${this.cfg.sandboxes?.librarySeed ? `, though daemon.json names ${this.cfg.sandboxes.librarySeed}` : ''}`;
+      if (mode !== 'on' || dryRun) {
+        if (this.unusedSeedSaid === `would remove ${what}`) return;
+        const { together } = await freeableBytes([seed]);
+        return say(`would remove ${what}`, `${instead}; ${(together.freed / 1e9).toFixed(1)} GB on paper (block clones free less)`);
+      }
+      const r = await setAsideUnusedSeed(d);
+      if ('keep' in r) return say(`the Library seed ${seed} is unused but stays: ${r.keep}`);
+      say(`removing ${what}`, instead);
+      this.removeSeedRests(root, [r.doomed], 'removed an unused Library seed');
+    } catch (e) {
+      say(`the unused Library seed ${seed} could not be removed: ${(e as Error).message}`);
+    }
   }
 
   /**
@@ -5223,14 +5304,52 @@ export class Daemon {
     if (!this.cfg.root || this.ffuReporting || Date.now() - this.ffuReportAt < FFU_REPORT_MS) return;
     this.ffuReporting = true;
     this.ffuReportAt = Date.now();
-    void readFfuSlotsReport({ root: this.cfg.root, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX, sizes: this.ffuSizes, log })
+    void readFfuSlotsReport({ root: this.cfg.root, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: liveFfuSlotMax(this.cfg.root), sizes: this.ffuSizes, log })
       .then(async (r) => {
         this.ffuReport = r;
         void this.ffuUpkeep.look();
         // w6484: a stale slot is freed here (or, warn-only, said), not only by the next worker's take; then read again.
         if ((await this.ffuAutoSweep.onReport(r)).length && staleOutputSettings(this.cleanupSettings.staleOutput).ffuSlotSweep === 'on') this.ffuReportAt = 0;
+        void this.dropRetired();
       })
       .finally(() => void (this.ffuReporting = false));
+  }
+
+  private droppingRetired = false;
+  private lastDropFail = '';
+  /** w10899: delete the folders of the slots a sweep retired, in the background; one that cannot go yet is tried again after the next report. */
+  private async dropRetired(): Promise<void> {
+    const root = this.cfg.root;
+    if (!root || this.droppingRetired) return;
+    this.droppingRetired = true;
+    try {
+      const { gone, failed } = await this.sharedWrite(() => dropRetiredSlots(root), ffuSlotOwnedPaths(root));
+      if (gone.length) log(`ffu slots: deleted the folders of retired ${gone.join(', ')} (w10899)`);
+      const why = failed.join('; ');
+      if (why && why !== this.lastDropFail) log(`ffu slots: a retired slot's folder could not be deleted yet: ${why} (w10899)`);
+      this.lastDropFail = why;
+    } catch (e) {
+      log(`ffu slots: the retired slots' folders were not deleted: ${(e as Error).message} (w10899)`);
+    } finally {
+      this.droppingRetired = false;
+    }
+  }
+
+  /** w10899: the portal's slot count for this computer: kept in its file, which every ffu-slot run reads, and reported at once. */
+  private keepFfuSlotCount(sent: unknown): void {
+    const root = this.cfg.root;
+    const count = ffuSlotCountIn(sent);
+    if (!root || count === undefined) return;
+    const was = liveFfuSlotMax(root);
+    try {
+      writeFfuSlotCount(root, count);
+    } catch (e) {
+      log(`ffu slots: could not keep the count of ${count}: ${(e as Error).message}; ${was} stays until the portal sends it again (w10899)`);
+      return;
+    }
+    if (was === count) return;
+    log(`ffu slots: this computer's count is ${count} now (was ${was}; machine_settings ffuBuildSlots, w10899)`);
+    this.ffuReportAt = 0;
   }
 
   /** RAM in use, %: the last stats (a Mac's counts file cache as free), else Windows' own numbers; undefined: unknown. */
@@ -8840,6 +8959,9 @@ export class Daemon {
         }
         return;
       }
+      case 'ffu_slot_count':
+        this.keepFfuSlotCount(msg.count);
+        return;
       case 'usage_config':
         this.usageMs = (msg.config.everyMinutes > 0 ? msg.config.everyMinutes : USAGE_DEFAULT_MINUTES) * 60_000;
         this.scheduleUsage();
