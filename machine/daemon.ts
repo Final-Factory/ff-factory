@@ -33,7 +33,7 @@ import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type Laun
 import { MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
 import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
-import { StallProfiler } from '../server/stallProfile.ts';
+import { LoopTally, StallProfiler } from '../server/stallProfile.ts';
 import { runClaudeSmoke } from '../server/claudeSmoke.ts';
 import { USAGE_HISTORY_EVERY_MS } from '../shared/usageHistory.ts';
 import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
@@ -153,6 +153,8 @@ import { seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
+import { McpEditorList } from './mcpEditorList.ts';
+import { takeListings } from './procListings.ts';
 import { takeSpawnCounts, watchSpawns } from '../server/spawnCount.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
@@ -3941,6 +3943,7 @@ export class Daemon {
   private mcpPass: { at: number } | undefined;
   /** w10826: true once an empty status-file scan has been synced, so idle 5s ticks skip spawning `ps`/WMI when no editor status files exist. */
   private mcpFilesWereEmpty = false;
+  private mcpEditorList = new McpEditorList({ list: async () => unityProcesses(await this.procs(), machinePlatformOf(process.platform)), alive: isAlive, now: Date.now });
 
   private async refreshMcpScopesOnce(current: () => boolean) {
     const sandboxes = this.pool.list();
@@ -3959,19 +3962,19 @@ export class Daemon {
       this.mcpEditors = undefined;
       return;
     }
-    let editors: ReturnType<typeof unityProcesses> | undefined;
-    try {
-      editors = unityProcesses(await this.procs(), machinePlatformOf(process.platform));
-    } catch (e) {
-      if (current()) log(`unity mcp: reading the processes: ${(e as Error).message}`);
-    }
-    if (!current()) return;
-    this.mcpEditors = editors;
     // w6595: each sandbox's Library/EditorInstance.json, read off the loop (read in syncMcpScopes, these held it 6.6 s on
     // LothDesktop's busy disk, 2026-11-27 23:00Z).
     const projects = sandboxes.map((sb) => sb.path);
     const pids = await Promise.all(projects.map((p) => editorInstancePidAsync(p)));
     if (!current()) return;
+    let editors: ReturnType<typeof unityProcesses> | undefined;
+    try {
+      editors = await this.mcpEditorList.read(files, sandboxes.map((sb, i) => ({ project: sb.path, pids: [sb.unity.pid, pids[i]] })));
+    } catch (e) {
+      if (current()) log(`unity mcp: reading the processes: ${(e as Error).message}`);
+    }
+    if (!current()) return;
+    this.mcpEditors = editors;
     this.mcpInstancePids = new Map(projects.map((p, i) => [p, pids[i]]));
     await this.syncMcpScopes(files, true, current);
     if (current()) this.mcpFilesWereEmpty = files.length === 0;
@@ -4460,7 +4463,7 @@ export class Daemon {
     // the loop from V8's sampling profiler, as the portal's do (server/stallProfile.ts); profiles in <app>/profiles, the newest few.
     if (this.cfg.root && process.env.FF_STALL_PROFILE !== 'off') {
       const lw = this.loopWatch;
-      this.stallProfiler = new StallProfiler({ dataDir: appDirOfConfig(this.cfg), worstLagSince: (t) => lw.worstLagSince(t), blocksSince: (t) => lw.blocksSince(t), log: (l) => log(l), stallMs: DAEMON_STALL_LOG_MS, whose: "the daemon's" }).start();
+      this.stallProfiler = new StallProfiler({ dataDir: appDirOfConfig(this.cfg), worstLagSince: (t) => lw.worstLagSince(t), blocksSince: (t) => lw.blocksSince(t), log: (l) => log(l), stallMs: DAEMON_STALL_LOG_MS, whose: "the daemon's", onWindow: (p) => this.loopTally.add(p) }).start();
     }
     // An update job's result (w1596): sent once the link is up, then the job's task or LaunchAgent removed.
     this.timers.push(setInterval(this.timerFn('selfUpdate.tick', () => void this.selfUpdate.tick().catch((e) => log(`update job report: ${(e as Error).message}`))), 10_000));
@@ -5361,7 +5364,8 @@ export class Daemon {
    * Low-integrity sandbox workers) and forwarded to the portal; skipped when a timing or bench lock is held.
    */
   private usageHistoryBusy = false;
-  private daemonMeter = new DaemonMeter(realDaemonMeterDeps(takeSpawnCounts, () => this.pause.current()));
+  private loopTally = new LoopTally();
+  private daemonMeter = new DaemonMeter(realDaemonMeterDeps(takeSpawnCounts, () => this.pause.current(), takeListings, () => this.loopTally.take()));
   private async recordUsageSample() {
     if (this.usageHistoryBusy || process.env.FF_KEEP_AWAKE === 'off') return;
     this.usageHistoryBusy = true;

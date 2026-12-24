@@ -311,7 +311,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w10896 (no bump): `over?` and `saved?` on the `sandbox` delete op (portal to daemon), both optional. An older daemon ignores
 // both: it deletes or refuses by its check as before, and its refusal carries no mark, so the portal files nothing for it. An older
 // portal sends neither.
-const DECIDED = { protocol: 9, fingerprint: '8e5e908c8ae1676c' };
+// w10940 (no bump): `reason?: 'scan-timeout'` on `self_update_ack` (daemon to portal, optional). An older portal ignores it and
+// treats the refusal as before; an older daemon omits it, and the portal reads its old text (machineLink.ts updateRefused).
+const DECIDED = { protocol: 9, fingerprint: 'aea2e9ee071d5178' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -139,6 +139,15 @@ interface ActiveRun {
  * back to sleep (docs/standing-agents.md). One run at a time per agent; a run's process lives only
  * for the run, so a sleeping agent does not hold one of its machine's agent slots (its agent cap, w536).
  */
+/**
+ * Why this person does not remove, stop, pause or resume this standing agent (w8916), or undefined: it is its owner's or an
+ * owner's, as changing it is (w8931). One with no owner files for the system payer, so it is an owner's.
+ */
+export function standingControlRefusal(a: { owner?: { userId: string; displayName?: string } } | undefined, userId: string, role: string | undefined): string | undefined {
+  if (!a || role === 'owner' || (a.owner && a.owner.userId.toLowerCase() === userId.toLowerCase())) return undefined;
+  return `only ${a.owner?.displayName ?? 'an owner'} or an owner removes, stops, pauses or resumes this standing agent`;
+}
+
 export class StandingAgents {
   private readonly cfg: Config;
   private readonly store: Store;

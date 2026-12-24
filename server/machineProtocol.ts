@@ -837,7 +837,9 @@ export type FromDaemon =
   /** The hello's `selfUpdate`, sent later (w4672): its install record is readable again. An older portal drops it. */
   | { type: 'self_update_offer'; selfUpdate: number }
   /** The update's bundle checked and its job started, or why not (w1596): nothing was changed then. */
-  | { type: 'self_update_ack'; id: string; ok: boolean; error?: string }
+  /** `reason` (w10940, no bump) says which refusal it is when the portal treats it differently: 'scan-timeout', the git fence's
+   * scan of the checkout's config ran into its time limit. An older portal ignores it, an older daemon sends only `error`. */
+  | { type: 'self_update_ack'; id: string; ok: boolean; error?: string; reason?: 'scan-timeout' }
   /** An update job ended (w1596): sent by the daemon that runs afterwards, on its link, until the portal has it. */
   | { type: 'self_update_report'; report: LinkUpdateReport }
   /** The answer to daemon_control (w1596), before the daemon goes. */

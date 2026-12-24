@@ -617,6 +617,22 @@ export interface VaultRun {
 const same = (a: string | undefined, b: string | undefined) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
 
 /**
+ * w10948 (docs/vault.md §2): what `patch` changes in whom and what `e` serves: its owner, share, roles or machines, or
+ * switching it back on. Only an entry's owner or the admin may change these (the PATCH route). A field sent as it
+ * already is (the vault page's Grant form sends them all) and switching an entry off are no such change.
+ */
+export function sharingChanges(e: VaultEntryMeta, patch: UpdateInput): string[] {
+  const set = (l: readonly string[]) => [...new Set(l.map((x) => x.toLowerCase()))].sort().join();
+  const out: string[] = [];
+  if (patch.owner !== undefined && patch.owner.trim().toLowerCase() !== (e.owner ?? '').toLowerCase()) out.push('owner');
+  if (patch.share !== undefined && normalizeShare(patch.share) !== e.share) out.push('share');
+  if (patch.roles !== undefined && set(patch.roles) !== set(e.roles)) out.push('roles');
+  if (patch.machines !== undefined && set(patch.machines) !== set(e.machines)) out.push('machines');
+  if (patch.disabled === false && e.disabled) out.push('enabled');
+  return out;
+}
+
+/**
  * Whether `e` may serve `run` at all (enabled and granted to the run's role and machine).
  * w10804: both `claude` and other entries with `share: 'anyone'` are eligible for any authenticated user in the unified
  * portal pool (zero per-user `settings.pool` setup). `share: 'owner'` entries stay restricted to their owner (or someone

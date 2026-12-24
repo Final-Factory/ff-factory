@@ -83,6 +83,11 @@ export interface UsageDaemon {
   /** Programs it started, and the names it started most. */
   started: number;
   top?: { name: string; count: number }[];
+  /** w10912: the Windows process listings (WMI) it ran, and the code that asked for most of them. */
+  listings?: number;
+  listedBy?: { name: string; count: number }[];
+  /** How long its main loop was busy, in percent of the time, and the functions that kept it busy; other threads are not in it. */
+  loop?: { busyPct: number; by: { name: string; pct: number }[] };
   /** The computer was paused for the whole window, or only by its end. */
   paused?: 'whole' | 'part';
 }
@@ -210,10 +215,20 @@ function sanitizeDaemon(raw: unknown): UsageDaemon | undefined {
   const otherPerSec = fin(o.otherPerSec, 0);
   const started = int(o.started, 0);
   if (secs === undefined || cpuPct === undefined || readsPerSec === undefined || writesPerSec === undefined || started === undefined) return undefined;
-  const top = (Array.isArray(o.top) ? o.top : []).slice(0, USAGE_HISTORY_TOP_N).flatMap((t) => {
+  const tally = (raw: unknown) => (Array.isArray(raw) ? raw : []).slice(0, USAGE_HISTORY_TOP_N).flatMap((t) => {
     const name = cleanStr(t?.name, 48);
     const count = int(t?.count, 1);
     return name && count !== undefined ? [{ name, count }] : [];
+  });
+  const top = tally(o.top);
+  const listings = int(o.listings, 1);
+  const listedBy = tally(o.listedBy);
+  const rawLoop = (o.loop && typeof o.loop === 'object' ? o.loop : {}) as Record<string, unknown>;
+  const busyPct = fin(rawLoop.busyPct, 0, 1000);
+  const by = (Array.isArray(rawLoop.by) ? rawLoop.by : []).slice(0, USAGE_HISTORY_TOP_N).flatMap((t) => {
+    const name = cleanStr(t?.name, 96);
+    const pct = fin(t?.pct, 0, 1000);
+    return name && pct !== undefined ? [{ name, pct: round1(pct) }] : [];
   });
   return {
     secs,
@@ -223,6 +238,8 @@ function sanitizeDaemon(raw: unknown): UsageDaemon | undefined {
     ...(otherPerSec !== undefined ? { otherPerSec: round1(otherPerSec) } : {}),
     started,
     ...(top.length ? { top } : {}),
+    ...(listings !== undefined ? { listings, ...(listedBy.length ? { listedBy } : {}) } : {}),
+    ...(busyPct !== undefined ? { loop: { busyPct: round1(busyPct), by } } : {}),
     ...(o.paused === 'whole' || o.paused === 'part' ? { paused: o.paused } : {}),
   };
 }
@@ -383,9 +400,11 @@ export function formatUsageSampleLine(machine: string, s: UsageSample): string {
   if (s.daemon) {
     const d = s.daemon;
     const other = d.otherPerSec !== undefined ? ` other=${d.otherPerSec}/s` : '';
-    const top = d.top?.length ? ` (${d.top.map((t) => `${t.name} ${t.count}`).join(', ')})` : '';
+    const named = (l?: { name: string; count: number }[]) => (l?.length ? ` (${l.map((t) => `${t.name} ${t.count}`).join(', ')})` : '');
+    const listed = d.listings ? `, ${d.listings} process listings${named(d.listedBy)}` : '';
+    const loop = d.loop ? `, main loop ${d.loop.busyPct}% busy${d.loop.by.length ? ` (${d.loop.by.map((b) => `${b.name} ${b.pct}%`).join(', ')})` : ''}` : '';
     const paused = d.paused === 'whole' ? ', paused throughout' : d.paused === 'part' ? ', paused for part of it' : '';
-    parts.push(`daemon ${d.cpuPct}% of a core r=${d.readsPerSec}/s w=${d.writesPerSec}/s${other} started ${d.started}${top} in ${d.secs}s${paused}`);
+    parts.push(`daemon ${d.cpuPct}% of a core r=${d.readsPerSec}/s w=${d.writesPerSec}/s${other} started ${d.started}${named(d.top)}${listed}${loop} in ${d.secs}s${paused}`);
   }
   if (s.topCpu?.length) {
     parts.push(`topCpu[${s.topCpu.slice(0, 3).map((p) => `${p.name}(${p.pid}) ${p.cpuPct}%`).join(', ')}]`);
