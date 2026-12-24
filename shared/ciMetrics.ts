@@ -16,6 +16,10 @@ export const MAIN_BREAK_CAUSE_LABEL: Record<MainBreakCause, string> = {
   infrastructure: 'infrastructure',
   flaky: 'flaky',
 };
+/** The causes a merge is at fault for; main also goes red for a flaky test or a machine fault (w10822). */
+export const MERGE_BREAK_CAUSES = ['gate-missed', 'merge-clash'] as const satisfies readonly MainBreakCause[];
+/** What a break shows as its pull request when no verdict or fix names one. */
+export const NO_CULPRIT_LABEL = 'not established';
 
 export interface CiMetricDef {
   id: string;
@@ -41,11 +45,21 @@ export const CI_METRICS: readonly CiMetricDef[] = [
   {
     id: 'breaks_per_merged_pr_pct',
     group: 'main-health',
-    label: 'Main breaks / merged PR',
+    label: 'Main breaks / merged PR (all red causes)',
     unit: 'pct',
     direction: 'lower-is-better',
     goal: 'Reduce main failures for FFU and FF1',
     decision: 'Tighten PR gate selection or pre-merge freshness check when break rate rises',
+    status: 'active',
+  },
+  {
+    id: 'merge_breaks_per_merged_pr_pct',
+    group: 'main-health',
+    label: 'Main breaks / merged PR (caused by a merge)',
+    unit: 'pct',
+    direction: 'lower-is-better',
+    goal: 'Reduce main failures for FFU and FF1',
+    decision: 'Judge gate changes on this one; when only the all-causes rate rises, fix the flaky test or the machine instead',
     status: 'active',
   },
   {
@@ -205,6 +219,7 @@ export interface MainBreakSummary {
   id: string;
   repo: string;
   cause: MainBreakCause;
+  /** The pull request a merged fix, a test's failure or the culprit job names; null: not established (w10822). */
   pr: number | null;
   test: string | null;
   startedAt: string;
@@ -249,6 +264,9 @@ export interface CiWindowSnapshot {
   mainHealth: {
     breaks: number;
     breaksPerMergedPrPct: number | null;
+    /** Of `breaks`, those a merge caused: not a flaky test or a machine fault (w10822). */
+    mergeBreaks: number;
+    mergeBreaksPerMergedPrPct: number | null;
     mainRedHours: number;
     breakToDetectMinP50: number | null;
     breakToFixMinP50: number | null;
@@ -304,6 +322,7 @@ export interface CiDailyPoint {
   mergedPrs: number;
   breaks: number;
   breaksPerMergedPrPct: number | null;
+  mergeBreaks: number;
   mainRedHours: number;
   runnerHours: number;
   runnerHoursPerMergedPr: number | null;

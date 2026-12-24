@@ -10,6 +10,7 @@ import {
   formatMetricValue,
   MAIN_BREAK_CAUSE_LABEL,
   MAIN_BREAK_CAUSES,
+  MERGE_BREAK_CAUSES,
   metricChangeState,
   retiredCiMetrics,
   type BacklogThroughputRow,
@@ -401,6 +402,8 @@ export async function deriveWindowSnapshot(
   }
   const mainRedHours = round2(redIntervals.reduce((s, i) => s + (i.endMs - i.startMs), 0) / 3_600_000);
   const breaksPerMergedPrPct = mergedPrs > 0 ? round2((100 * begun.length) / mergedPrs) : null;
+  const mergeBreaks = MERGE_BREAK_CAUSES.reduce((n, c) => n + byCause[c].breaks, 0);
+  const mergeBreaksPerMergedPrPct = mergedPrs > 0 ? round2((100 * mergeBreaks) / mergedPrs) : null;
   const breakToDetectMinP50 = percentile(begun.map((b) => b.breakToDetectMin).filter((x): x is number => x !== null), 50);
   const breakToFixMinP50 = percentile(begun.map((b) => b.breakToFixMin).filter((x): x is number => x !== null), 50);
   const breakToFixMinP90 = percentile(begun.map((b) => b.breakToFixMin).filter((x): x is number => x !== null), 90);
@@ -438,6 +441,7 @@ export async function deriveWindowSnapshot(
   // 11. Populate active metric values from CI_METRICS registry
   const allMetricVals: Record<string, number | null> = {
     breaks_per_merged_pr_pct: breaksPerMergedPrPct,
+    merge_breaks_per_merged_pr_pct: mergeBreaksPerMergedPrPct,
     main_red_hours_per_day: round2(mainRedHours / days),
     break_to_fix_min_p50: breakToFixMinP50,
     runner_h_per_merged_pr: runnerHoursPerMergedPr,
@@ -466,6 +470,8 @@ export async function deriveWindowSnapshot(
       mainHealth: {
         breaks: begun.length,
         breaksPerMergedPrPct,
+        mergeBreaks,
+        mergeBreaksPerMergedPrPct,
         mainRedHours,
         breakToDetectMinP50,
         breakToFixMinP50,
@@ -529,6 +535,7 @@ export async function deriveDailyTrend(
         mergedPrs: snapshot.mergedPrs,
         breaks: snapshot.mainHealth.breaks,
         breaksPerMergedPrPct: snapshot.mainHealth.breaksPerMergedPrPct,
+        mergeBreaks: snapshot.mainHealth.mergeBreaks,
         mainRedHours: snapshot.mainHealth.mainRedHours,
         runnerHours: snapshot.cost.totalRunnerHours,
         runnerHoursPerMergedPr: snapshot.cost.runnerHoursPerMergedPr,
@@ -699,6 +706,9 @@ export function formatScoreboardText(s: CiScoreboardReply): string {
     const state = metricChangeState(def, prev, cur);
     lines.push(`${def.label} | ${formatMetricValue(def, cur)} | ${formatMetricValue(def, prev)} | ${delta === null ? '—' : `${delta >= 0 ? '+' : ''}${delta} (${pct})`} | ${state} | ${def.decision}`);
   }
+  const breakCounts = (w: CiWindowSnapshot) =>
+    `${w.mainHealth.breaks} red for any cause, ${w.mainHealth.mergeBreaks} caused by a merge (${MAIN_BREAK_CAUSES.map((c) => `${MAIN_BREAK_CAUSE_LABEL[c]} ${w.mainHealth.byCause[c].breaks}`).join(', ')}) of ${w.mergedPrs} merged PRs`;
+  lines.push(`Main breaks, today: ${breakCounts(s.today)} | prev 7d: ${breakCounts(s.prev7d)}`);
   lines.push('');
   lines.push('Top causes by runner-hours (prev 7d):');
   lines.push('cause | runner_h | share_pct | count');

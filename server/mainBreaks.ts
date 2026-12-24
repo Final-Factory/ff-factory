@@ -5,7 +5,7 @@
 // run that failed with no test named) from the first red run of its workflow to the run that shows it repaired. Episodes that
 // begin in the same run are one break unless a merged fix blames different pull requests for them.
 import type { MainBreakCause, MainBreakSummary } from '../shared/ciMetrics.ts';
-import { readBlames, type PrBlames } from './breakEvidence.ts';
+import { readBlames, readReruns, type PrBlames, type RerunVerdicts } from './breakEvidence.ts';
 import type { ReadRows, Row, TestHistory } from './testHistory.ts';
 
 const HOUR_MS = 3_600_000;
@@ -16,6 +16,8 @@ const LOOKBACK_MS = 72 * HOUR_MS;
 const round1 = (n: number) => Math.round(n * 10) / 10;
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const CULPRIT_PR_RE = /PR #(\d+)/;
+/** How far around a red batch the same test's other failures tell whether it was already unreliable. */
+const FLAKY_HISTORY_MS = 14 * 24 * HOUR_MS;
 
 /** Classify a main-line break incident into w10154's 4 classes. */
 export function classifyBreakCause(opts: {
@@ -75,6 +77,7 @@ interface MainRunRow {
   runnerS: number;
   compileError: string | null;
   machineKill: string | null;
+  reruns: RerunVerdicts | null;
 }
 
 interface FailedTest {
@@ -83,6 +86,8 @@ interface FailedTest {
   reason: string;
   /** How many tests the leg it failed on ran. */
   legTests: number;
+  /** On how many legs of the run it failed. */
+  legsFailed: number;
 }
 
 /** What a red run says is wrong. */
@@ -109,6 +114,8 @@ interface Episode {
 interface Break {
   episodes: Episode[];
   pr: number | null;
+  /** `pr` is only the merge at the head of the first red batch: it joins batches and finds a gate, and is never shown as the culprit. */
+  headOnly: boolean;
   verdict: string | null;
 }
 
@@ -205,7 +212,7 @@ export async function deriveMainBreaks(
   const lookbackIso = new Date(sinceMs - LOOKBACK_MS).toISOString();
   const lookaheadIso = new Date(untilMs + LOOKAHEAD_MS).toISOString();
   const runRows = await read(
-    `SELECT run_id, attempt, workflow, reason, sha, conclusion, created_at, completed_at, coalesce(runner_s, 0) AS runner_s, compile_error, machine_kill
+    `SELECT run_id, attempt, workflow, reason, sha, conclusion, created_at, completed_at, coalesce(runner_s, 0) AS runner_s, compile_error, machine_kill, reruns
        FROM ci_runs
       WHERE repo = ? AND reason IN ('main-batch', 'culprit') AND created_at >= ? AND created_at < ?
       ORDER BY created_at ASC, run_id ASC, attempt ASC`,
@@ -225,6 +232,7 @@ export async function deriveMainBreaks(
     runnerS: Number(r.runner_s ?? 0),
     compileError: (r.compile_error as string | null) || null,
     machineKill: (r.machine_kill as string | null) || null,
+    reruns: readReruns(r.reruns),
   }));
   const inWindow = (r: MainRunRow) => r.createdAt >= sinceIso && r.createdAt < untilIso;
   const redMainRunnerS = runs.filter((r) => inWindow(r) && (r.reason === 'culprit' || isRed(r))).reduce((s, r) => s + r.runnerS, 0);
@@ -268,7 +276,7 @@ export async function deriveMainBreaks(
       const was = tests.get(name);
       // One leg's false positive does not excuse the same test's failure on another.
       const label = was && was.label !== 'fp' ? was.label : ((f.label as string | null) ?? null);
-      tests.set(name, { name, label, reason: String(f.reason ?? '') || (was?.reason ?? ''), legTests: Math.max(was?.legTests ?? 0, Number(f.tests)) });
+      tests.set(name, { name, label, reason: String(f.reason ?? '') || (was?.reason ?? ''), legTests: Math.max(was?.legTests ?? 0, Number(f.tests)), legsFailed: (was?.legsFailed ?? 0) + 1 });
     }
     const compile = !!r.compileError || (tests.size === 0 && stepsOf(r).some((s) => s.category === 'compile'));
     return { tests, compile, other: !compile && tests.size === 0 };
@@ -323,6 +331,49 @@ export async function deriveMainBreaks(
     return could.size === 1 ? [...could][0]! : null;
   };
 
+  // ------------------------------------------------ which are flaky (w10822)
+  /** The run's own runner ran the test again alone and it passed, on every leg it failed on. */
+  const passedAlone = (r: MainRunRow, test: string) => {
+    const failedOn = signsOf(r).tests.get(test)?.legsFailed ?? 0;
+    return failedOn > 0 && !!r.reruns && !r.reruns.failed.includes(test) && (r.reruns.passed[test] ?? 0) >= failedOn;
+  };
+  /**
+   * No merge broke this test. Either it passed alone in every red batch, and was red in one only or was already unreliable before
+   * the merge: a race a merge brought in also passes alone, but keeps coming back and has no such past. Or it failed alone too,
+   * in one batch only, and another main batch it failed in went green, which takes a pass alone.
+   */
+  const isFlaky = async (e: Episode): Promise<boolean> => {
+    if (!e.last) return false;
+    const first = e.reds[0]!;
+    const alone = e.reds.every((r) => passedAlone(r, e.key));
+    if (alone && e.reds.length === 1) return true;
+    if (!alone && (e.reds.length > 1 || !e.fixed || !first.reruns?.failed.includes(e.key))) return false;
+    const at = Date.parse(first.createdAt);
+    const others = await read(
+      `SELECT r.pr, coalesce(r.started, r.finished) AS at, c.reason, c.conclusion, c.reruns
+         FROM tests t JOIN failures f ON f.test_id = t.id JOIN runs r ON r.id = f.run_id
+         LEFT JOIN ci_runs c ON c.repo = ? AND c.run_id = r.ci_run AND c.attempt = coalesce(r.attempt, 1)
+        WHERE t.name = ? AND coalesce(r.repo, ?) = ? AND coalesce(r.started, r.finished) >= ? AND coalesce(r.started, r.finished) < ?`,
+      repo,
+      e.key,
+      repo,
+      repo,
+      new Date(at - FLAKY_HISTORY_MS).toISOString(),
+      new Date(at + FLAKY_HISTORY_MS).toISOString(),
+    );
+    const wentGreen = (o: Row) => o.reason === 'main-batch' && o.conclusion === 'success';
+    if (!alone) return others.some(wentGreen);
+    const mergeFrom = e.before?.createdAt ?? first.createdAt;
+    const earlier = others.filter((o) => String(o.at) < mergeFrom && (o.pr === null || !newIn(e, Number(o.pr))));
+    const passedThen = (o: Row) => {
+      const v = o.reason === 'main-batch' ? readReruns(o.reruns) : null;
+      return !!v && !!v.passed[e.key] && !v.failed.includes(e.key);
+    };
+    return earlier.some((o) => wentGreen(o) || passedThen(o)) || new Set(earlier.flatMap((o) => (o.pr === null ? [] : [Number(o.pr)]))).size >= 2;
+  };
+  const flakyEpisodes = new Set<Episode>();
+  for (const e of episodes) if (await isFlaky(e)) flakyEpisodes.add(e);
+
   const groups = new Map<string, Episode[]>();
   for (const e of episodes) {
     const first = e.reds[0]!;
@@ -334,7 +385,7 @@ export async function deriveMainBreaks(
     const e = eps[0]!;
     const fixPr = blamedByFix(e);
     if (fixPr !== null) {
-      found.push({ episodes: eps, pr: fixPr, verdict: null });
+      found.push({ episodes: eps, pr: fixPr, headOnly: false, verdict: null });
       continue;
     }
     const first = e.reds[0]!;
@@ -343,8 +394,9 @@ export async function deriveMainBreaks(
     // A verdict on a pull request that was already in the batch before is about a break that began there.
     let pr = v?.pr && (!mergedAt.has(v.pr) || newIn(e, v.pr)) ? v.pr : null;
     pr ??= Number(eps.map((x) => CULPRIT_PR_RE.exec(x.last?.reason ?? '')?.[1]).find(Boolean) ?? 0) || null;
+    const headOnly = pr === null;
     if (pr === null && v?.verdict !== 'no culprit' && first.sha) pr = prByMergeSha.get(first.sha) ?? null;
-    found.push({ episodes: eps, pr, verdict: v && (v.pr === null || v.pr === pr) ? v.verdict : null });
+    found.push({ episodes: eps, pr, headOnly, verdict: v && (v.pr === null || v.pr === pr) ? v.verdict : null });
   }
 
   // One pull request's break, seen first by two batches or two workflows while it lasted, is one break.
@@ -355,8 +407,10 @@ export async function deriveMainBreaks(
       const end = fixedOf(m);
       return b.pr !== null && m.pr === b.pr && isCompile(m) === isCompile(b) && (!end || firstOf(b).createdAt < end.createdAt);
     });
-    if (same) same.episodes.push(...b.episodes);
-    else joined.push(b);
+    if (same) {
+      same.episodes.push(...b.episodes);
+      same.headOnly &&= b.headOnly;
+    } else joined.push(b);
   }
   // A batch that is red for another reason needs no row for a test binary that also died in it once.
   const explained = new Set(joined.filter((b) => !isHiccup(b)).flatMap(redRunsOf));
@@ -378,11 +432,24 @@ export async function deriveMainBreaks(
     for (const b of among) cost.set(b, cost.get(b)! + r.runnerS / among.length);
   }
 
-  /** The test red in the most batches speaks for the break; fp-labelled flakes and whole-binary deaths come last. */
+  const isAllFlaky = (b: Break) => b.episodes.some((e) => flakyEpisodes.has(e)) && b.episodes.every((e) => flakyEpisodes.has(e) || (isBinary(e) && e.reds.length === 1 && !!e.fixed));
+  /** Red runs a break that is not flaky already accounts for. */
+  const accounted = new Set(kept.filter((b) => !isAllFlaky(b) && !isHiccup(b)).flatMap(redRunsOf));
+  /**
+   * A test that passed alone does not fail its job. So when all of a break's tests did in its first red run, and no other break
+   * accounts for that run, something else made it red and the break is that.
+   */
+  const redForAnotherReason = (b: Break) => {
+    const first = firstOf(b);
+    return !accounted.has(first) && b.episodes.every((e) => !e.reds.includes(first) || passedAlone(first, e.key));
+  };
+
+  /** The test red in the most batches speaks for the break; flakes and whole-binary deaths come last. */
   const failedTestsOf = (b: Break) =>
     [...b.episodes]
       .sort(
         (x, y) =>
+          Number(flakyEpisodes.has(x)) - Number(flakyEpisodes.has(y)) ||
           Number(x.last?.label === 'fp') - Number(y.last?.label === 'fp') ||
           Number(isBinary(x)) - Number(isBinary(y)) ||
           y.reds.length - x.reds.length ||
@@ -394,24 +461,30 @@ export async function deriveMainBreaks(
   // Asked for all breaks at once: one after another, each answer waited for its own turn of the portal's busy loop (w10318).
   const causes = await Promise.all(
     kept.map(async (b) => {
-      const failedTests = failedTestsOf(b);
-      return { b, failedTests, gate: await gateOf(read, repo, b.pr, lasted(b).first.createdAt, failedTests[0]?.name ?? null) };
+      const flaky = isAllFlaky(b);
+      const otherReason = flaky && redForAnotherReason(b);
+      const failedTests = otherReason ? [] : failedTestsOf(b);
+      return { b, failedTests, flaky: flaky && !otherReason, otherReason, gate: await gateOf(read, repo, b.pr, lasted(b).first.createdAt, failedTests[0]?.name ?? null) };
     }),
   );
-  for (const { b, failedTests, gate } of causes) {
+  for (const { b, failedTests, flaky, otherReason, gate } of causes) {
     const { first, startedAt, fixedAt } = lasted(b);
     const redRuns = redRunsOf(b);
     const steps = redRuns.flatMap(stepsOf);
     const jobs = redRuns.flatMap(jobsOf);
     const compileError = isCompile(b) ? (redRuns.map((r) => r.compileError).find(Boolean) ?? null) : null;
     const machineKill = !compileError && failedTests.length === 0 && redRuns.some((r) => !!r.machineKill);
+    const pr = b.headOnly ? null : b.pr;
     const cause = isHiccup(b)
       ? 'infrastructure'
-      : classifyBreakCause({
+      : flaky
+        ? 'flaky'
+        : classifyBreakCause({
           verdict: b.verdict,
           failedTests,
           failedSteps: steps.map((s) => ({ category: String(s.category), name: String(s.name) })),
-          jobConclusions: jobs.map((j) => String(j.conclusion ?? '')),
+          // The job that failed for the other reason speaks for the run, not those cancelled because of it.
+          jobConclusions: jobs.map((j) => String(j.conclusion ?? '')).filter((c) => !otherReason || c !== 'cancelled'),
           culpritPrGateRanTest: gate.ranTest,
           culpritPrHadGreenGate: gate.green,
           culpritPrGateStale: gate.stale,
@@ -427,10 +500,10 @@ export async function deriveMainBreaks(
     const isInside = span.endMs > span.startMs;
     if (isInside) spans.push(span);
     breaks.push({
-      id: `${repo}#${first.runId}${b.pr === null ? '' : `-${b.pr}`}${isCompile(b) ? '-compile' : ''}`,
+      id: `${repo}#${first.runId}${pr === null ? '' : `-${pr}`}${isCompile(b) ? '-compile' : ''}`,
       repo,
       cause,
-      pr: b.pr,
+      pr,
       test:
         compileError ??
         failedTests[0]?.name ??

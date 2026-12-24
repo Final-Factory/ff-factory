@@ -6,11 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { MainBreakSummary } from '../shared/ciMetrics.ts';
-import { blamesOf, compileErrorIn } from './breakEvidence.ts';
-import { deriveWindowSnapshot } from './ciMetrics.ts';
+import { blamesOf, compileErrorIn, joinReruns, rerunVerdictsIn } from './breakEvidence.ts';
+import { buildScoreboard, deriveWindowSnapshot, formatScoreboardText } from './ciMetrics.ts';
 import { CiMetricsCollector } from './ciMetricsCollect.ts';
 import { deriveMainBreaks } from './mainBreaks.ts';
-import { FFU_REPO, GAME_REPO, TestHistory } from './testHistory.ts';
+import { FFU_REPO, GAME_REPO, queryTestHistory, TestHistory } from './testHistory.ts';
 
 const SINCE = '2026-12-21T06:00:00.000Z';
 const UNTIL = '2026-12-23T06:00:00.000Z';
@@ -103,10 +103,11 @@ test('case 1: a break that lasts over four red batches is one break, owned by th
   withFixture(async (f) => {
     lastingBreak(f);
     const breaks = await f.breaks();
-    assert.deepEqual(breaks.filter((b) => b.pr === 3013).map(row), [{ pr: 3013, cause: 'gate-missed', redRuns: 4 }]);
+    // No verdict and no fix names #3013, the merge at the head of the first red batch (w10822).
+    assert.deepEqual(row(breaks[0]!), { pr: null, cause: 'gate-missed', redRuns: 4 });
     assert.equal(breaks[0]!.startedAt, '2026-12-22T17:30:00Z');
     assert.equal(breaks[0]!.fixedAt, '2026-12-23T02:05:00.000Z'); // batch 6 ran the window tests and they passed
-    assert.deepEqual(breaks.map((b) => b.pr), [3013, 3011, 3035]); // no row for #3051, #3043 or #3056
+    assert.deepEqual(breaks.map((b) => b.pr), [null, 3011, 3035]); // no row for #3051, #3043 or #3056
   }));
 
 test('case 2: the pull request a merged fix names owns the break, not the batch it was seen in (#3035, not #3056)', () =>
@@ -165,7 +166,7 @@ test('a break begun before the window is shown as carried in and counted in the 
     lastingBreak(f);
     const since = '2026-12-22T20:00:00.000Z';
     const breaks = await f.breaks(since);
-    assert.deepEqual(breaks.map((b) => [b.pr, b.carriedIn, b.redRuns]), [[3013, true, 3], [3011, false, 2], [3035, false, 3]]);
+    assert.deepEqual(breaks.map((b) => [b.pr, b.carriedIn, b.redRuns]), [[null, true, 3], [3011, false, 2], [3035, false, 3]]);
     const { snapshot } = await deriveWindowSnapshot(f.h, { repo: FFU_REPO, sinceIso: since, untilIso: UNTIL, read: async (sql, ...args) => f.h.all(sql, ...args) });
     assert.equal(snapshot.mainHealth.breaks, 2);
   }));
@@ -312,8 +313,8 @@ test('w10546: OOM-killed red main runs (#3087 exit 137, #3098 warp_tests SIGKILL
     assert.deepEqual(
       breaks.map((b) => ({ pr: b.pr, cause: b.cause })),
       [
-        { pr: 3087, cause: 'infrastructure' },
-        { pr: 3098, cause: 'infrastructure' },
+        { pr: null, cause: 'infrastructure' },
+        { pr: null, cause: 'infrastructure' },
       ],
     );
   }));
@@ -344,4 +345,158 @@ test('w10546: an fp-labelled flake does not hijack failedTests[0] ahead of non-f
     assert.equal(breaks.length, 1);
     assert.equal(breaks[0]!.test, HANG);
     assert.equal(breaks[0]!.cause, 'gate-missed');
+  }));
+
+// ------------------------------------------------ breaks by their true cause (w10822)
+
+const JOIN = 'ffu-server/world_identity::a_join_token_survives_moves';
+const full = (failed: string[] = []): Leg => [8700, failed];
+
+test('w10822: rerunVerdictsIn reads the rerun-alone lines and the FFU-FLAKY items of one log, each verdict once', () => {
+  const t = '2026-12-23T19:59:01.1Z ';
+  const log = [
+    `${t}run_tests_parallel: rerun alone: a::one: passed (flaky)`,
+    `${t}FFU-FLAKY {"test":"a::one","verdict":"flaky","blocks":false}`,
+    `${t}run_tests_parallel: rerun alone: a::two: FAILED (broken)`,
+    `${t}FFU-FLAKY {"test":"a::three","verdict":"quarantined","blocks":false}`,
+    `${t}FFU-FLAKY {"test":"a::cut","verd`,
+    `${t}run_tests_parallel: rerun alone: a::four: could not run`,
+  ].join('\n');
+  const v = rerunVerdictsIn(log);
+  assert.deepEqual(v, { passed: { 'a::one': 1, 'a::three': 1 }, failed: ['a::two'] });
+  assert.deepEqual(joinReruns([v, v]).passed, { 'a::one': 2, 'a::three': 2 });
+  assert.deepEqual(rerunVerdictsIn('nothing here'), { passed: {}, failed: [] });
+});
+
+/** #1 is green, #2 merges, its batch is red for `failed` with `reruns`, and the batch after it is as `then` says. */
+async function redOnce(f: Fixture, o: { failed: string[]; passed?: Record<string, number>; alone?: string[]; kill?: string }) {
+  f.merged(1, '2026-12-22T12:00:00Z');
+  f.batch(1, '2026-12-22T12:10:00Z', 1, 'success', { legs: [full()] });
+  f.merged(2, '2026-12-22T14:00:00Z');
+  f.batch(2, '2026-12-22T14:10:00Z', 2, 'failure', { legs: [full(o.failed)] });
+  f.h.noteReruns(FFU_REPO, 2, 1, JSON.stringify({ passed: o.passed ?? {}, failed: o.alone ?? [] }));
+  if (o.kill) f.h.noteMachineKill(FFU_REPO, 2, 1, o.kill);
+}
+const green = (f: Fixture) => f.batch(9, '2026-12-22T20:00:00Z', 2, 'success', { legs: [full()] });
+const causes = async (f: Fixture) => (await f.breaks()).map((b) => ({ test: b.test, cause: b.cause, pr: b.pr }));
+
+test('w10822: a test that passed alone neither speaks for the break beside it nor makes it flaky', () =>
+  withFixture(async (f) => {
+    await redOnce(f, { failed: [JOIN, PANELS], passed: { [JOIN]: 1 }, alone: [PANELS] });
+    green(f);
+    f.merged(5, '2026-12-22T19:00:00Z', 'fix the ui gate', '## Cause\nPR #2 widened a card: `every_panel_passes_the_ui_gate`.');
+    f.h.noteMainVerdict(FFU_REPO, { tip: shaOf(2), verdict: 'no culprit' });
+    assert.deepEqual(await causes(f), [{ test: PANELS, cause: 'gate-missed', pr: 2 }]);
+  }));
+
+test('w10822: when everything passed alone, what else failed is the cause: signal 9 is infrastructure', () =>
+  withFixture(async (f) => {
+    await redOnce(f, { failed: [JOIN], passed: { [JOIN]: 1 }, kill: 'oom: sccache: Compile terminated by signal 9' });
+    green(f);
+    assert.deepEqual((await causes(f)).map((r) => [r.cause, r.pr]), [['infrastructure', null]]);
+  }));
+
+test('w10822: a test that failed alone stays a break beside a machine kill, and its head merge is not established as the culprit', () =>
+  withFixture(async (f) => {
+    await redOnce(f, { failed: [JOIN], alone: [JOIN], kill: 'oom: signal 9' });
+    green(f);
+    assert.deepEqual(await causes(f), [{ test: JOIN, cause: 'gate-missed', pr: null }]);
+    const shown = () => queryTestHistory(f.h, { query: 'ci_breaks', repo: 'ffu', days: 7 }, Date.parse(UNTIL));
+    assert.match(await shown(), /not established/);
+    f.h.noteMainVerdict(FFU_REPO, { tip: shaOf(2), verdict: 'named', pr: 2 });
+    assert.equal((await causes(f))[0]!.pr, 2);
+    assert.match(await shown(), /#2 /);
+  }));
+
+test('w10822: one pass alone does not excuse a test that failed on two legs', () =>
+  withFixture(async (f) => {
+    f.batch(1, '2026-12-22T12:10:00Z', 1, 'success', { legs: [full(), full()] });
+    f.batch(2, '2026-12-22T14:10:00Z', 2, 'failure', { legs: [full([JOIN]), full([JOIN])] });
+    f.h.noteReruns(FFU_REPO, 2, 1, JSON.stringify({ passed: { [JOIN]: 1 }, failed: [] }));
+    assert.equal((await causes(f))[0]!.cause, 'gate-missed');
+  }));
+
+/** The test is red in two batches after #2 and passed alone in both. */
+async function redTwice(f: Fixture) {
+  await redOnce(f, { failed: [JOIN], passed: { [JOIN]: 1 } });
+  f.batch(3, '2026-12-22T16:00:00Z', 2, 'failure', { legs: [full([JOIN])] });
+  f.h.noteReruns(FFU_REPO, 3, 1, JSON.stringify({ passed: { [JOIN]: 1 }, failed: [] }));
+  green(f);
+}
+
+test('w10822: a race red in two batches after one merge stays a break though it passed alone', () =>
+  withFixture(async (f) => {
+    await redTwice(f);
+    assert.deepEqual(await causes(f), [{ test: JOIN, cause: 'gate-missed', pr: null }]);
+  }));
+
+test('w10822: a test already failing on other pull requests before the merge is not that merge\'s race', () =>
+  withFixture(async (f) => {
+    await redTwice(f);
+    const gate = (pr: number, at: string) =>
+      f.h.addRun({ source: 'pr-gate', key: `gate${pr}`, repo: FFU_REPO, ciRun: 100 + pr, attempt: 1, pr, started: at, finished: at }, [{ name: JOIN, outcome: 'fail', ms: 1 }]);
+    gate(2, '2026-12-22T11:00:00Z'); // its own gate says nothing
+    gate(60, '2026-12-22T10:00:00Z');
+    assert.notEqual((await causes(f))[0]!.cause, 'flaky');
+    gate(61, '2026-12-22T10:30:00Z');
+    const [b] = await causes(f);
+    // All of it passed alone and nothing else is recorded as failed, so the batch is red for the machine, not the merge.
+    assert.equal(b!.cause, 'infrastructure');
+  }));
+
+test('w10822: a test that failed alone in one batch is flaky once another main batch failed it and went green', () =>
+  withFixture(async (f) => {
+    await redOnce(f, { failed: [JOIN], alone: [JOIN] });
+    green(f);
+    assert.equal((await causes(f))[0]!.cause, 'gate-missed');
+    f.batch(10, '2026-12-22T22:00:00Z', 2, 'success', { legs: [full([JOIN])] });
+    assert.deepEqual(await causes(f), [{ test: JOIN, cause: 'flaky', pr: null }]);
+  }));
+
+test('w10822: the scoreboard shows all red causes and those a merge caused side by side', () =>
+  withFixture(async (f) => {
+    await redOnce(f, { failed: [JOIN], alone: [JOIN] });
+    f.batch(3, '2026-12-22T16:00:00Z', 2, 'success', { legs: [full([JOIN])] });
+    f.batch(4, '2026-12-22T18:00:00Z', 2, 'failure', { legs: [full([PANELS])] });
+    f.batch(5, '2026-12-22T20:00:00Z', 2, 'success', { legs: [full()] });
+    const { snapshot } = await deriveWindowSnapshot(f.h, { repo: FFU_REPO, sinceIso: SINCE, untilIso: UNTIL, read: async (sql, ...args) => f.h.all(sql, ...args) });
+    assert.deepEqual([snapshot.mainHealth.breaks, snapshot.mainHealth.mergeBreaks], [2, 1]);
+    assert.deepEqual([snapshot.metrics.breaks_per_merged_pr_pct, snapshot.metrics.merge_breaks_per_merged_pr_pct], [100, 50]);
+    const text = formatScoreboardText(await buildScoreboard(f.h, { repo: FFU_REPO, nowMs: Date.parse(UNTIL) }));
+    assert.match(text, /2 red for any cause, 1 caused by a merge/);
+  }));
+
+test('w10822: the collector reads a red ffu run\'s verdicts from its green test jobs too, where a passed-alone test leaves them', () =>
+  withFixture(async (f) => {
+    const job = (id: number, name: string, conclusion: string) => ({
+      id, name, status: 'completed', conclusion, runnerName: null, createdAt: SINCE, startedAt: SINCE, completedAt: SINCE, steps: [],
+    });
+    const logs: Record<number, string> = {
+      11: `run_tests_parallel: rerun alone: ${PANELS}: FAILED (broken)`,
+      12: `run_tests_parallel: rerun alone: ${JOIN}: passed (flaky)`,
+    };
+    const asked: number[] = [];
+    f.h.setMeta(`ci_metrics_pr_backfill_done:${FFU_REPO}`, SINCE);
+    const collector = new CiMetricsCollector({
+      cfg: { dataDir: '', testHistory: { enabled: true, repo: GAME_REPO, ffuRepo: FFU_REPO } },
+      history: f.h,
+      now: () => Date.parse(UNTIL),
+      backfillDays: 2,
+      gh: {
+        runs: async (repo, { page, created }) =>
+          repo === FFU_REPO && page === 1 && !created
+            ? [{ id: 1, runAttempt: 1, workflow: 'ci.yml', name: null, event: 'push', branch: 'main', sha: shaOf(1), pr: null, status: 'completed', conclusion: 'failure', createdAt: '2026-12-22T12:00:00Z', startedAt: null, updatedAt: null, commitMessage: null, url: null }]
+            : [],
+        jobs: async () => [job(11, 'check (Windows)', 'failure'), job(12, 'test (Windows)', 'success'), job(13, 'select', 'success')],
+        prs: async () => [],
+        jobLog: async (_repo, id) => {
+          asked.push(id);
+          return logs[id];
+        },
+      },
+    });
+    await collector.look();
+    await collector.look();
+    assert.deepEqual(asked.sort(), [11, 12]);
+    assert.deepEqual(JSON.parse(String(f.h.all('SELECT reruns FROM ci_runs')[0]!.reruns)), { passed: { [JOIN]: 1 }, failed: [PANELS] });
   }));

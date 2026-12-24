@@ -34,13 +34,24 @@ green on every merge while the full batch stays red):
   different pull requests for them.
 - **Whose it is**, first that applies: the pull request a merged fix or revert of that test names as the cause (its title,
   first lines, or under a "Cause" heading; of two that clash, the last merged; `ci_prs.blames`); the one pull request new in
-  the first red batch that a fix merged meanwhile blames; the culprit job's verdict on the first red commit; the pull request
-  that commit merged. So a row can change once the fix merges. Write "since #N" or a `## Cause` naming it in a fix.
+  the first red batch that a fix merged meanwhile blames; the culprit job's verdict on the first red commit. With none of
+  these it reads `not established` (w10822): the merge at the head of the batch is never named as the culprit. So a row can change once the fix merges. Write "since #N" or a `## Cause` naming it in a fix.
 - **A compile error on main is a clash with a newer merge; an OOM / SIGKILL machine kill with no failed test is infrastructure.**
   The collector reads the failed jobs' logs of each red main run of the last 14 days once (`ci_runs.compile_error` and
   `ci_runs.machine_kill`: null = not read yet, empty = none) and the row shows the error or classifies it as infrastructure.
 - **False-positive flakes do not hijack a mixed break.** When a red batch has both `fp`-labelled failures and non-`fp`
   failures, `failedTestsOf` puts the real failures first so an `fp` flake does not replace the headline test or gate check.
+- **A test that passed when the runner ran it again alone is flaky, not a break** (w10822). The collector reads ffu's
+  `rerun alone: <test>: passed|FAILED` and `FFU-FLAKY {json}` lines from the same runs' logs (`ci_runs.reruns`, JSON). It must
+  have passed alone in every red batch, and either have been red in one batch only or have failed before that merge: in a
+  main batch that passed it alone, or on two pull requests. A race that a merge brings in also passes alone, so a test that
+  keeps coming back after one merge with no such past stays a break. A test that failed alone too is flaky only when it was
+  red in one batch and another main batch within 14 days failed it and still went green (which takes a pass alone).
+- **A passed-alone test never fails its job**, so when nothing else accounts for the red batch the row shows what did: a
+  machine kill, or the step that failed.
+- **Two counts, side by side** (w10822): `breaks_per_merged_pr_pct` counts every red cause, as before;
+  `merge_breaks_per_merged_pr_pct` leaves out flaky tests and infrastructure. The second is lower because of how it counts, not
+  because main got better: compare each only with itself.
 - A batch red for two breaks splits its runner-hours between them, and main's red hours count an overlap once. A break that
   began before the window (up to 3 days) is listed as "before the window" and not counted in the scoreboard's breaks.
 
