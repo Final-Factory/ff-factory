@@ -154,7 +154,7 @@ import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
-import { FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -236,6 +236,7 @@ import { CiRunnerScale, readPlanFile, runnerAgentName, runnerFolders, writePlanF
 import { FIRST_LOOK_MS as NO_CI_FIRST_MS, NoCiRunners, lookEveryMs as noCiLookEveryMs, noCiRunnersWhy } from './noCiRunners.ts';
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
+import { ffuSlotCountIn } from '../shared/ffuSlotCount.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
 import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
@@ -1357,7 +1358,7 @@ export class Daemon {
     // the brokered run is: unmarked, the slot-fence warn watch logs its writes as changes no slot owns.
     sweep: () => (
       this.keepCheckoutPin(),
-      this.sharedWrite(() => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX, checkoutPin: this.checkoutPinMode() }), ffuSlotOwnedPaths(this.cfg.root!))
+      this.sharedWrite(() => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: liveFfuSlotMax(this.cfg.root!), checkoutPin: this.checkoutPinMode() }), ffuSlotOwnedPaths(this.cfg.root!))
     ),
     log,
   });
@@ -5303,14 +5304,52 @@ export class Daemon {
     if (!this.cfg.root || this.ffuReporting || Date.now() - this.ffuReportAt < FFU_REPORT_MS) return;
     this.ffuReporting = true;
     this.ffuReportAt = Date.now();
-    void readFfuSlotsReport({ root: this.cfg.root, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX, sizes: this.ffuSizes, log })
+    void readFfuSlotsReport({ root: this.cfg.root, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: liveFfuSlotMax(this.cfg.root), sizes: this.ffuSizes, log })
       .then(async (r) => {
         this.ffuReport = r;
         void this.ffuUpkeep.look();
         // w6484: a stale slot is freed here (or, warn-only, said), not only by the next worker's take; then read again.
         if ((await this.ffuAutoSweep.onReport(r)).length && staleOutputSettings(this.cleanupSettings.staleOutput).ffuSlotSweep === 'on') this.ffuReportAt = 0;
+        void this.dropRetired();
       })
       .finally(() => void (this.ffuReporting = false));
+  }
+
+  private droppingRetired = false;
+  private lastDropFail = '';
+  /** w10899: delete the folders of the slots a sweep retired, in the background; one that cannot go yet is tried again after the next report. */
+  private async dropRetired(): Promise<void> {
+    const root = this.cfg.root;
+    if (!root || this.droppingRetired) return;
+    this.droppingRetired = true;
+    try {
+      const { gone, failed } = await this.sharedWrite(() => dropRetiredSlots(root), ffuSlotOwnedPaths(root));
+      if (gone.length) log(`ffu slots: deleted the folders of retired ${gone.join(', ')} (w10899)`);
+      const why = failed.join('; ');
+      if (why && why !== this.lastDropFail) log(`ffu slots: a retired slot's folder could not be deleted yet: ${why} (w10899)`);
+      this.lastDropFail = why;
+    } catch (e) {
+      log(`ffu slots: the retired slots' folders were not deleted: ${(e as Error).message} (w10899)`);
+    } finally {
+      this.droppingRetired = false;
+    }
+  }
+
+  /** w10899: the portal's slot count for this computer: kept in its file, which every ffu-slot run reads, and reported at once. */
+  private keepFfuSlotCount(sent: unknown): void {
+    const root = this.cfg.root;
+    const count = ffuSlotCountIn(sent);
+    if (!root || count === undefined) return;
+    const was = liveFfuSlotMax(root);
+    try {
+      writeFfuSlotCount(root, count);
+    } catch (e) {
+      log(`ffu slots: could not keep the count of ${count}: ${(e as Error).message}; ${was} stays until the portal sends it again (w10899)`);
+      return;
+    }
+    if (was === count) return;
+    log(`ffu slots: this computer's count is ${count} now (was ${was}; machine_settings ffuBuildSlots, w10899)`);
+    this.ffuReportAt = 0;
   }
 
   /** RAM in use, %: the last stats (a Mac's counts file cache as free), else Windows' own numbers; undefined: unknown. */
@@ -8920,6 +8959,9 @@ export class Daemon {
         }
         return;
       }
+      case 'ffu_slot_count':
+        this.keepFfuSlotCount(msg.count);
+        return;
       case 'usage_config':
         this.usageMs = (msg.config.everyMinutes > 0 ? msg.config.everyMinutes : USAGE_DEFAULT_MINUTES) * 60_000;
         this.scheduleUsage();

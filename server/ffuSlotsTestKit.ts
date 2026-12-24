@@ -81,6 +81,7 @@ export function deps(root: string, session: string, o: { live?: string[]; max?: 
     refusalFreshMs: undefined, // w10397: every look judges the slots; a test of the remembered refusal sets it
     partialView: undefined, // w8597: a whole view unless a test says otherwise (this worker itself runs at Low)
     max: o.max ?? 2,
+    readMax: undefined, // w10899: the count a test sets holds; a test of the file sets it
     facts: { at: new Date(o.factsAt ?? NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: o.live ?? [session], resumable: [], open: [], closed: [] } as FfuSlotDeps['facts'],
     freeGB: () => o.freeGB ?? 500,
     write: (s) => void out.push(s),

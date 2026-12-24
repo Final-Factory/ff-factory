@@ -38,8 +38,12 @@ export function staleSlotsOf(r: FfuSlotsReport | undefined): FfuSlotsReport['slo
   // would lose what that holder writes next to the next take's reset; a take frees and hands it over in one locked step.
   // w8597: and a running holder's slot free on the shorter limits while another worker asks and none is free (contended): the
   // report and the sweep run as the daemon, which sees every process, and the waiter's next take (every 30 s) gets it
-  return (r?.slots ?? []).filter((s) => s.stale && s.free && !!s.holder && (s.holderIs === 'stopped' || s.holderIs === 'gone' || (s.holderIs === 'live' && !!s.contended)));
+  // w10899: and a stale one the computer's count leaves to nobody (free: false there), so a lowered count is reached
+  return (r?.slots ?? []).filter((s) => s.stale && !!s.holder && (s.holderIs === 'stopped' || s.holderIs === 'gone' || (s.holderIs === 'live' && !!s.contended)));
 }
+
+/** w10899: the released slots above the computer's count, which a sweep saves the work of and removes. */
+export const retiringSlotsOf = (r: FfuSlotsReport | undefined): FfuSlotsReport['slots'] => (r?.slots ?? []).filter((s) => s.over && !s.holder);
 
 export class FfuSlotAutoSweep {
   /** What warn mode said already (slot, holder), so a slot that stays stale is logged once, not every report. */
@@ -49,6 +53,8 @@ export class FfuSlotAutoSweep {
   /** The last failure on mode on, so a sweep that keeps failing is logged once until it changes. */
   private lastFail = '';
   private running = false;
+  /** w10899: why each slot above the count stays, as last logged, so one that stays for the same reason is logged once. */
+  private keptWhy = new Map<string, string>();
 
   private readonly d: FfuSlotAutoSweepDeps;
 
@@ -59,7 +65,9 @@ export class FfuSlotAutoSweep {
   /** Act on one slot report; the slots it freed (on), or would free (warn). Never throws. */
   async onReport(r: FfuSlotsReport | undefined): Promise<string[]> {
     const stale = staleSlotsOf(r);
-    const keys = new Set(stale.map((s) => `${s.id}:${s.holder}`));
+    const retiring = retiringSlotsOf(r);
+    for (const id of this.keptWhy.keys()) if (!retiring.some((s) => s.id === id)) this.keptWhy.delete(id);
+    const keys = new Set([...stale, ...retiring].map((s) => `${s.id}:${s.holder}`));
     for (const k of this.warned) if (!keys.has(k)) this.warned.delete(k);
     const mode = this.d.mode();
     // w6803: a rescue GitHub refused is tried again by a sweep, so one is due even when no slot is stale.
@@ -68,7 +76,7 @@ export class FfuSlotAutoSweep {
     for (const b of this.warnedRescues) if (!unpushed.some((x) => x.branch === b)) this.warnedRescues.delete(b);
     // w8597 (fourth review): a slot freed on the contended limits and still unused is checked again by a sweep (on only)
     const recheck = (r?.slots ?? []).some((s) => s.recheck) && mode === 'on';
-    if ((!stale.length && !due.length && !recheck) || mode === 'off' || this.running) return [];
+    if ((!stale.length && !retiring.length && !due.length && !recheck) || mode === 'off' || this.running) return [];
     if (mode === 'warn') {
       for (const x of due.filter((x) => !this.warnedRescues.has(x.branch))) {
         this.warnedRescues.add(x.branch);
@@ -79,7 +87,11 @@ export class FfuSlotAutoSweep {
         this.warned.add(`${s.id}:${s.holder}`);
         this.d.log(`ffu slots: auto sweep (warn-only, ffuSlotSweep warn): would free ${s.id}${s.branch ? ` on ${s.branch}` : ''}: ${s.why ?? 'stale'}`);
       }
-      return stale.map((s) => s.id);
+      for (const s of retiring.filter((s) => !this.warned.has(`${s.id}:${s.holder}`))) {
+        this.warned.add(`${s.id}:${s.holder}`);
+        this.d.log(`ffu slots: auto sweep (warn-only, ffuSlotSweep warn): would remove ${s.id}, released and above this computer's count of ${r!.max} (w10899)`);
+      }
+      return [...stale, ...retiring].map((s) => s.id);
     }
     this.running = true;
     try {
@@ -94,10 +106,15 @@ export class FfuSlotAutoSweep {
       this.lastFail = '';
       // w6803: a rescue push that failed is a failure line (the health and review checks read "auto sweep failed").
       for (const l of lines) {
+        const kept = /^ffu-slot: not retired yet (slot\d+): (.*)$/.exec(l);
+        if (kept) {
+          if (this.keptWhy.get(kept[1]!) === kept[2]) continue;
+          this.keptWhy.set(kept[1]!, kept[2]!);
+        }
         const failed = /^ffu-slot: rescue push failed: /.exec(l);
         this.d.log(failed ? `ffu slots: auto sweep failed: rescue push of ${l.slice(failed[0].length)}` : `ffu slots: auto sweep: ${l.replace(/^ffu-slot:\s*/, '')}`);
       }
-      return [...new Set(lines.flatMap((l) => /^ffu-slot: freed (slot\d+):/.exec(l)?.[1] ?? []))];
+      return [...new Set(lines.flatMap((l) => /^ffu-slot: (?:freed|retired) (slot\d+):/.exec(l)?.[1] ?? []))];
     } catch (e) {
       this.d.log(`ffu slots: auto sweep failed: ${(e as Error).message}`);
       return [];
