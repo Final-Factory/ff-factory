@@ -10,7 +10,7 @@ import { idleJitEntries, LIBRARY_CACHES, projectOpen, staleCacheEntries, type St
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
 import type { PublishedRecord } from './published.ts';
-import { leaseLive, mentions, OWN_LEFTOVER_DEFAULTS, real, type SlotLease } from './ownLeftovers.ts';
+import { expandShortNamesAsync, leaseLive, mentions, mentionsKnown, OWN_LEFTOVER_DEFAULTS, real, realAsync, type SlotLease } from './ownLeftovers.ts';
 import { apfsPrivateBytes } from './apfsPrivate.ts';
 import type { ProcPlace } from './procPlaces.ts';
 
@@ -279,6 +279,8 @@ export interface SlotContext {
    * asked for (tests); a reader answering undefined: could not be read, and the entry is kept.
    */
   places?: () => Promise<readonly ProcPlace[] | undefined>;
+  /** w11174: where every process runs but the asker's own chain, for `runningIn`: a fenced Mac lists only the commands that name the install folder in `procList`, and `places` is cut to those. */
+  allPlaces?: () => Promise<readonly ProcPlace[] | undefined>;
   /** The platform a runner job folder's row is written for (w5929: on Windows it says how the daemon takes it); tests give their own. */
   platform?: NodeJS.Platform;
   /** A runner's newest listener _diag log tail (machine/benchRunners.ts readListenerLog); tests give their own. */
@@ -1133,6 +1135,42 @@ export async function judgeOldToolPath(p: string, f: CleanupFacts, now: number, 
   return row('keep', `${label}: put aside over 1 h ago and nothing runs from it; managed by the daemon's rule old-tool-copy (daemon.json oldToolsMode, w10361)`);
 }
 
+/** Each context's command lines through expandShortNamesAsync, once for all the rows judged with it. */
+const expandedOf = new WeakMap<object, Promise<{ pid?: number; cmd: string; full: string }[]>>();
+
+/**
+ * Why `p` is kept for a program that runs now (w11174): one whose command line names it or something in it, or whose program
+ * or working folder is in it. Light folder agent6 read DELETE for days while two orphans ran there and the daemon refused
+ * every delete. Without a context (a caller that looks at the programs itself) nothing is asked; one that could not read
+ * the programs keeps everything.
+ */
+export async function runningIn(p: string, ctx: SlotContext | undefined): Promise<string | undefined> {
+  if (!ctx) return undefined;
+  if (!ctx.procs) return 'the programs running now could not be read to see that none runs in it';
+  if (!expandedOf.has(ctx)) {
+    const list: { pid?: number; cmd: string }[] = ctx.procList ?? ctx.procs.map((cmd) => ({ cmd }));
+    expandedOf.set(ctx, Promise.all(list.map(async (x) => ({ pid: x.pid, cmd: x.cmd, full: await expandShortNamesAsync(x.cmd) }))));
+  }
+  const procs = await expandedOf.get(ctx)!;
+  const realP = await realAsync(p);
+  const say = (pid: number | undefined, cmd: string | undefined, how: string) => `a program runs in it now (${pid === undefined ? '' : `pid ${pid}, `}${how}${cmd ? `: ${cmd.slice(0, 160)}` : ''})`;
+  const named = procs.find((x) => mentionsKnown(x.full, p, realP));
+  if (named) return say(named.pid, named.cmd, 'its command line names it');
+  const read = ctx.allPlaces ?? ctx.places;
+  if (!read) return undefined;
+  const places = await read().catch(() => undefined);
+  if (!places) return "the running programs' folders could not be read to see that none runs in it";
+  const inside = (x: string | undefined) => !!x && (within(x, p) || within(x, realP));
+  const at = places.find((x) => inside(x.exe) || inside(x.cwd));
+  return at && say(at.pid, procs.find((x) => x.pid === at.pid)?.cmd, inside(at.exe) ? `its program is ${at.exe}` : `working folder ${at.cwd}`);
+}
+
+/** A DELETE row turned KEEP while a program runs in its folder. */
+const unlessRunning = async <R extends FolderRow>(r: R, slots: SlotContext | undefined): Promise<R> => {
+  const why = r.verdict === 'delete' ? await runningIn(r.path, slots) : undefined;
+  return why ? { ...r, verdict: 'keep', why } : r;
+};
+
 /**
  * One path judged by the ledger, then by the git repos in it (planFolders, and `ff-leftovers check`). A temp folder of a
  * worker whose requests all closed, or of no request, is held only by commits on no remote or a stash (w3656, cleanup.ts
@@ -1144,8 +1182,11 @@ export async function judgeWithGit(p: string, f: CleanupFacts, now: number, slot
   const judged = (await judgeFfuSlotPath(p, f, now, slots)) ?? (await judgeParrelClonePath(p, f, now, slots)) ?? (await judgeSandboxCicdPath(p, f, now, slots)) ?? (await judgeSandboxLibraryPath(p, f, slots, now)) ?? (await judgeSeedLibraryPath(p, f, slots, now)) ?? (await judgeRunnerWorkPath(p, f, now, slots)) ?? (await judgePlayerCachePath(p, f, now, slots)) ?? (await judgeOldToolPath(p, f, now, slots)) ?? judgePath(p, f, now, slots);
   // A runner's checkout is CI's own scratch (w5235): actions/checkout (clean: true, its default) runs git clean -ffdx and
   // git reset --hard before every job, so its uncommitted files are a build's leftovers that the next job wipes anyway.
-  if (judged.kind === 'ffu-runner-work') return judged;
+  if (judged.kind === 'ffu-runner-work') return unlessRunning(judged, slots);
   const closed = judged.kind === 'session-temp' && judged.verdict === 'delete';
+  // The cheap look first: a folder a program runs in needs no git check.
+  const run = await unlessRunning(judged, slots);
+  if (run.verdict !== judged.verdict) return run;
   return withGitCheck(judged, f.root, closed ? (o.unpushedWork ?? ((d: string, gone?: string) => unpushedWorkWhy(d, 60_000, 0, gone))) : o.localWork);
 }
 
@@ -1157,7 +1198,7 @@ export const finishedSession = (sid: string, f: CleanupFacts) => !f.live.include
  * nothing on no remote, Library copies, caches and test output, once nothing in the folder was written for a day (15 min
  * while disk is low); evidence published nowhere else and repos with work stay, the latter listed.
  */
-export async function finishedRows(dir: string, f: CleanupFacts, o: { now?: number; published?: Map<string, PublishedRecord[]>; localWork?: (dir: string) => Promise<string | undefined>; ignoredEvidence?: (repo: string) => Promise<string[] | undefined> } = {}): Promise<FolderRow[]> {
+export async function finishedRows(dir: string, f: CleanupFacts, o: { now?: number; published?: Map<string, PublishedRecord[]>; localWork?: (dir: string) => Promise<string | undefined>; ignoredEvidence?: (repo: string) => Promise<string[] | undefined>; slots?: SlotContext } = {}): Promise<FolderRow[]> {
   const now = o.now ?? Date.now();
   // The daemon sweep's own clock (installLeftovers.ts idleCacheHours, lowCacheSettleMinutes); read here, not at load: the modules import each other.
   const FINISHED_IDLE_HOURS = INSTALL_LEFTOVER_DEFAULTS.idleCacheHours;
@@ -1173,6 +1214,9 @@ export async function finishedRows(dir: string, f: CleanupFacts, o: { now?: numb
     const why = last === 'too-big' ? 'too many entries to judge its last write' : found.unreadable ? `a folder in it cannot be read (${found.path})` : `written ${Math.round((now - last) / 60_000)} min ago (${found.path})`;
     return [...rows, { path: dir, kind: 'session-bulk', verdict: 'keep', why: `its rebuildable bulk (${bulk.take.length} item(s)) waits for ${wait} with no write: ${why}` }];
   }
+  // The folder's programs once for all its items: a test run in one part of it may read another (w11174).
+  const runs = await runningIn(dir, o.slots);
+  if (runs) return [...rows, { path: dir, kind: 'session-bulk', verdict: 'keep', why: `its rebuildable bulk (${bulk.take.length} item(s)) stays: ${runs}` }];
   for (const t of bulk.take) rows.push({ path: t.path, kind: 'session-bulk', verdict: 'delete', why: `${t.what}, in finished worker ${path.basename(dir).replace(/^ffa-/i, '')}'s folder (its requests closed; the reopen hold keeps the folder, not what a reopen rebuilds) with no write for ${wait}` });
   return rows;
 }
@@ -1274,7 +1318,7 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
       }
     }
     const sid = r.kind === 'session-temp' ? sessionOfDir(path.basename(p)) : undefined;
-    if (r.verdict === 'keep' && sid && finishedSession(sid, f)) got.push(...(await finishedRows(p, f, { now, published: o.published, localWork: g.localWork, ignoredEvidence: o.ignoredEvidence })));
+    if (r.verdict === 'keep' && sid && finishedSession(sid, f)) got.push(...(await finishedRows(p, f, { now, published: o.published, localWork: g.localWork, ignoredEvidence: o.ignoredEvidence, slots: o.slots })));
     return got;
   };
   if (o.clock) {

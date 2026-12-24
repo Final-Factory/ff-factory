@@ -51,7 +51,7 @@ test('a daemon folder of another name inside the root is locked too; one outside
 
 const landlock = process.platform === 'linux' && spawnSync('python3', [FF_LANDLOCK, '--', 'true']).status === 0;
 
-test('ff-landlock.py refuses writes outside the granted folders, in the locked child folders and in renames of them', { skip: !landlock && 'needs Linux with Landlock' }, () => {
+test('ff-landlock.py refuses writes outside the granted folders, in the locked child folders and in renames of them', { skip: !landlock && 'needs Linux with Landlock' }, async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w5333-'));
   try {
     for (const d of ['root/daemon', 'root/secrets', 'root/tmp', 'root/sandboxes', 'root/instances', 'root/ben-factory', 'root/claude', 'root/claude-medium', 'root/cache-medium/uv', 'root/cache/uv', 'outside']) fs.mkdirSync(path.join(base, d), { recursive: true });
@@ -87,8 +87,8 @@ test('ff-landlock.py refuses writes outside the granted folders, in the locked c
     ]);
     // The daemon's own check (machine/maxEventsFence.ts) says the same, and an unfenced shell writes it.
     const file = path.join(base, 'root/daemon/max/max-events.jsonl');
-    assert.equal(probeMaxEvents('landlock', ['python3', FF_LANDLOCK, ...args, '--', ...maxProbeArgv('/bin/sh', file)], file).refused, true);
-    assert.equal(probeMaxEvents('none', maxProbeArgv('/bin/sh', file), file).refused, false);
+    assert.equal((await probeMaxEvents('landlock', ['python3', FF_LANDLOCK, ...args, '--', ...maxProbeArgv('/bin/sh', file)], file)).refused, true);
+    assert.equal((await probeMaxEvents('none', maxProbeArgv('/bin/sh', file), file)).refused, false);
     assert.equal(fs.readFileSync(file, 'utf8'), '', 'the check writes nothing');
   } finally {
     fs.rmSync(base, { recursive: true, force: true });

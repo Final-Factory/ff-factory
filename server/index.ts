@@ -2656,7 +2656,9 @@ route('POST', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/update-cell', async
   if (!cellProxy) throw new HttpError(404, 'not found');
   const p = projects.list().find((x) => x.id === id);
   if (!p || p.builtIn) throw new HttpError(404, `no project "${id}"`);
-  if (!projects.cellOf(id)) throw new HttpError(409, `the project "${id}" has no reachable cell`);
+  const target = projects.cellOf(id);
+  if (!target) throw new HttpError(409, `the project "${id}" has no reachable cell`);
+  if (target.hubRelease) throw new HttpError(409, `${p.name} runs the hub's own release: each verified deploy restarts it onto the new one, so there is nothing to update by itself`);
   const body = (await readJson(req)) as { sha?: unknown; immediate?: unknown };
   const sha = typeof body?.sha === 'string' && body.sha.trim() ? body.sha.trim() : undefined;
   const immediate = typeof body?.immediate === 'boolean' ? body.immediate : true;
@@ -5676,6 +5678,8 @@ if (cellProxy) {
   // w10801: trigger immediate on-demand cell updates as soon as a hub deploy verifies (eliminates stableMinutes + poll stalls).
   agents.onPortalVerified = (sha) => {
     void proxy.triggerAllCellUpdates({ sha, immediate: true });
+    // w11189: the cells on the hub's own release have no updater: fff-update restarts them; read that they came along.
+    void proxy.confirmHubReleaseCells(sha);
   };
   // w10694: project-orchestrator -> master-orchestrator direct messaging (hub side: cell poll + local built-in hub).
   const masterInbox = new MasterInbox({

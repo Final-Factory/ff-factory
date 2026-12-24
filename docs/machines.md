@@ -83,8 +83,8 @@ once, within a minute. What could not be prepared is done by `runSpec` itself.
 The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
 the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
-step runs whole on the thread, in one of four lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
-background, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), and `fence` for the Low labelling's link
+step runs whole on the thread, in one of five lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
+background, `lfs` for a sandbox's LFS objects, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), and `fence` for the Low labelling's link
 checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). A link
 check that could not be made fails the labelling, as a failed `icacls` does. The sweeps of stopped and closed workers' clones
 ask there too, and the poll of an agent's output asks its file's size without waiting. The read-log helper, a program that keeps running, is started and ended on a
@@ -778,6 +778,23 @@ it running, mid-turn or idle. The next daemon takes it back.
   - **Wait loops die with their agent** (w3673): the leftovers reaper ends a live worker's `until`/`while ... sleep` shell
     (`waitLoop`: its children only sleep, grep, tail and the like) that started before its current agent host
     (`host.json` `startedAt`): the claude it reported to is gone. Builds and the current agent's loops are kept.
+  - **A stopped worker's programs on the daemon's own node** (w11174, `machine/nodeOrphans.ts`): workers run
+    `<daemon folder>/node-v<version>`'s node, and the leftovers reaper spares whatever names the daemon's folder, so a
+    worker's orphaned `node --test` was spared for its binary. That sweep
+    still spares it; a pass of its own after it (`nodePass`, own clocks, so it changes nothing the sweep decides) judges
+    what is spared only for that node (or the npm, npx and corepack beside it), and what runs below it, by session and
+    ancestry. A stopped worker's leftover is one whose own environment names that worker's session, this install root,
+    machine and daemon scope, with no daemon above it. It is kept while anything above or below it is spared by the sweep,
+    a CI runner's (`GITHUB_ACTIONS`, `RUNNER_TRACKING_ID`, or a runner's program or folder), a daemon or agent host, a
+    person's, a running worker's, a live timed run's, still at work (2 s of CPU a minute, held 5 minutes) or unreadable,
+    or while a living parent is of no worker. A child seen for the first time counts as work for 5 minutes, and a failed
+    environment read judges nothing. Just before ending, a fresh listing must show the same tree, or it waits for the
+    next look. The log says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
+    on every OS: `log` (the default: `leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
+    `end`, or `off`. The mode is logged when the daemon starts.
+  - **`ff-leftovers folders` and `check` keep a folder a program runs in** (w11174, `runningIn`), with the pid and the
+    program: one whose command line names the folder, or whose program or working folder is in it (Windows gives no
+    working folder).
   - **Ending a host** ends its whole process tree (`taskkill /T /F`; on a Mac or Linux its process group and every
     descendant), waits until it is gone, and only then removes its folder, retrying `EPERM`/`EBUSY` with back-off (node's own
     `rmSync` retries miss Windows' access-denied before Node 24.21). A host that closed by itself gets 10 s to exit first. A
@@ -2419,12 +2436,12 @@ takes such work".
   - **Workers that wait with their process running, or with a message queued (w10897).** A folder over the limit, or numbered
     above it, was kept while its worker's idle process ran (60 min, and as long as a check-in was pending) or while a message
     to it waited for an agent place, so biscuit had 27 folders for a limit of 5 (2026-12-24). `lightFolderCap.early`
-    (`"off"|"warn"|"on"`, the same on every computer; unset is `"warn"`, which only journals "would stop ...") frees them:
+    (`"off"|"warn"|"on"`; unset is `"on"` on lothdesktop, the first one, and on the rest `"warn"`, which only journals "would stop ...") frees them:
     a process idle for 30 min with no check-in within 45 min, job, permission, pair run or Live view is stopped, and the next
     pass retires its folder; a folder whose message has waited 30 min goes with the message still queued. The
     highest number first, two at once, only as many as are over, never a worker that lost a folder in the last 4 h, and the
     daemon's own checks for unsaved work stay as they are; what they refuse keeps its worker's process for 4 h. The way back is
-    `"early": "off"`.
+    `"early": "off"`, or per computer `"early": { "default": "warn", "<id>": "on" }`.
   - A worker whose folder went gets its next one only once an agent place is free there (`PlaceAgainDeps.agentsFull`,
     w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
     switch this. An idle process is also kept while a message just sent to it has no report from its daemon (`keepIdle`):
