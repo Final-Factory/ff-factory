@@ -23,6 +23,15 @@
  * with its variables, script parameters, splats and argument lists filled in. A value it cannot fill in after `--vsync`,
  * `--frame-cap` or `--seconds` on a client launch counts as uncapped (fail closed).
  *
+ * w11053 (2026-12-24): a worker (a67ec65c, beast) started about 30 client runs with `cd /tmp; bash go.sh ...` while the same
+ * script by its full path was refused: only `/tmp/x` was mapped to the worker's temp folder, not `/tmp` itself, so the
+ * script was not found, and a script not found passed. A script is now found however it is called: in any folder the
+ * command enters, with no extension, on stdin, through a pipe, a wrapper (`xargs`, `flock`, `env -C`) or a copy the command makes.
+ *   - A script that still cannot be read is refused only when the command gives it a client or flags only the client has.
+ *     Refusing every unreadable script would stop ordinary work such as `cd "$FFU_DIR"; bash scripts/hashcheck.sh`.
+ *   - `--vsync off --frame-cap <n>` with n up to 60 is held to that rate, and a connected `--clip` sleeps to each frame's
+ *     time, so neither is a load test. A cap without `--vsync off` holds nothing: the client paces only with it off.
+ *
  * Normal CPU builds and unit tests (`cargo build`, `cargo test`, `ffu-slot`, `git`, `grep`) pass unaffected.
  */
 import fs from 'node:fs';
@@ -92,8 +101,28 @@ function clientExeIn(text: string): string | undefined {
  */
 const UNCAPPED_OR_TIMING_MARKER =
   /(?:--uncapped\b|--no-vsync\b|--vsync(?:=|\s+)(?:off\b|false\b|0\b|\$)|--present-mode(?:=|\s+)immediate\b|--(?:max-fps|fps|frame-cap)(?:=|\s+)0\b|--frame-cap(?:=|\s+)(?:off\b|\$)|\bFFU_FRAME_TRACE\b|\bFFU_VSYNC\s*=\s*0\b|\bFFU_PRESENT_MODE\s*=\s*immediate\b|--frames\s+\d+\s+--stats\b|--seconds(?:=|\s+)(?:\d|\$))/i;
+/** The markers a cap answers for: with the rate held, vertical sync is off on purpose and a duration only ends the run. */
+const HELD_MARKER = /--vsync(?:=|\s+)off\b|--seconds(?:=|\s+)(?:\d[\d.]*|\$\S*)/gi;
+/** The highest rate a run may be held to and still be no load test. */
+const HELD_FPS = 60;
+
+/** Whether a launch, flattened, is held to HELD_FPS: by the client's cap, or as a connected clip, which paces itself. */
+function isHeld(own: string): boolean {
+  const upTo = (flag: string) => [...own.matchAll(new RegExp(`--${flag}(?:=|\\s+)(\\S+)`, 'gi'))].map((m) => /^\d+(?:\.\d+)?$/.test(m[1]) && Number(m[1]) > 0 && Number(m[1]) <= HELD_FPS);
+  // The --world window reads no cap, and a clip of a local game is drawn as fast as it can be.
+  if (/--world\b/.test(own)) return false;
+  if (/--clip\b/.test(own)) return /--connect\b/.test(own) && upTo('fps').every(Boolean);
+  const caps = upTo('frame-cap');
+  return caps.length > 0 && caps.every(Boolean) && /--vsync(?:=|\s+)off\b/i.test(own);
+}
+/** Frame timing set in the environment, which reaches a launch from any command before it. */
+const ENV_MARKER = /\bFFU_FRAME_TRACE\b|\bFFU_VSYNC\s*=\s*0\b|\bFFU_PRESENT_MODE\s*=\s*immediate\b/i;
+const withoutHeld = (own: string) => (isHeld(own) ? own.replace(HELD_MARKER, ' ') : own);
+
 /** Flags only the FFU client has: they name a client launch whose program word cannot be read. */
 const CLIENT_ONLY_MARKER = /--(?:vsync|frame-cap)(?:=|\s+)(?:off\b|\$)/i;
+/** What only a client launch is given: with it, a script that cannot be read is taken for one. */
+const CLIENT_ARGS = /--(?:headless-window|ui-script|frame-cap|vsync|uncapped)\b|\.ffs\b/i;
 /** The same with a value Python or Node code computes: `"--vsync", vsync`. */
 const CODE_VALUE_MARKER = /["'`]--(?:vsync|frame-cap)["'`]\s*,\s*[a-z_]/i;
 
@@ -106,6 +135,10 @@ export interface DetectedWorkload {
   gpuLaunch?: string;
   /** Present when the command/script runs an uncapped/frame-rate/timing/load/benchmark workload. */
   loadOrUncapped?: string;
+}
+/** What one text was found to run, and whether a client it starts is not held to a rate (isHeld). */
+interface Found extends DetectedWorkload {
+  loose?: boolean;
 }
 
 function unquote(w: string): string {
@@ -122,21 +155,40 @@ type Env = Record<string, string | undefined> | undefined;
 type Vars = Map<string, string>;
 
 /** Where a path whose variables are filled in lies, in the spellings Git Bash and Windows give it. */
-function resolvePaths(p: string, cwd: string | undefined, env: Env): string[] {
+function resolvePaths(p: string, dirs: readonly string[], env: Env, platform: NodeJS.Platform): string[] {
   if (!p || /[$`]/.test(p)) return [];
+  const windows = platform === 'win32';
+  const { join } = windows ? path.win32 : path.posix;
   const home = p.startsWith('~') ? (env?.home ?? env?.userprofile) : undefined;
-  const full = home ? home + p.slice(1) : p;
-  const norm = /^\/([a-zA-Z])\//.test(full) ? `${full[1]}:${full.slice(2)}` : full;
-  if (/^[a-zA-Z]:[\\/]/.test(norm) || norm.startsWith('/')) {
-    // On Windows Git Bash, `/tmp/...` maps to `$TMPDIR/...`.
-    return norm.startsWith('/tmp/') && env?.tmpdir ? [norm, path.join(env.tmpdir, norm.slice('/tmp/'.length))] : [norm];
-  }
   // A PowerShell script's `.\x.ps1` is read on any OS.
-  return cwd ? [path.join(cwd, process.platform === 'win32' ? norm : norm.replace(/\\/g, '/'))] : [];
+  const full = (home ? home + p.slice(1) : p).replace(/\\/g, '/');
+  const norm = windows ? full.replace(/^\/(?:cygdrive\/)?([a-zA-Z])(?=\/|$)/, '$1:').replace(/^([a-zA-Z]:)$/, '$1/') : full;
+  const tmp = env?.tmpdir || env?.temp || env?.tmp;
+  // Git Bash on Windows maps `/tmp`, the folder itself included, to the worker's temp folder.
+  if (/^\/tmp(?=\/|$)/.test(norm) && tmp) {
+    const mapped = join(tmp, norm.slice('/tmp'.length));
+    return windows ? [mapped, norm] : [norm, mapped];
+  }
+  if (/^[a-zA-Z]:\//.test(norm) || norm.startsWith('/')) return [norm];
+  return dirs.map((d) => join(d, norm));
 }
 
 const SCRIPT_EXT = /\.(?:sh|bash|zsh|py|ps1|cmd|bat|m?js|ts)$/i;
 const JS_EXT = /\.(?:m?js|ts)$/i;
+/** Programs that only read, name or copy what follows: a script after them is not run. */
+const READERS = /^(?:echo|printf|cat|grep|egrep|rg|sed|awk|head|tail|less|wc|ls|dir|cp|mv|rm|ln|touch|mkdir|chmod|chown|stat|file|diff|cmp|sort|uniq|cut|tr|tee|test|\[+|which|where|type|command|man|git|gh|ff-pr|kill|pkill|pgrep|killall|taskkill|tasklist|ps|wait|trap|export|set|unset|alias|shellcheck|shfmt|write-\w+|get-\w+|select-\w+|test-\w+|remove-\w+|copy-\w+|move-\w+|set-\w+|add-\w+|out-\w+|stop-\w+|gc|gci|ssh|scp|rsync|curl|docker)(?:\.exe)?$/;
+/** Programs that run the command given after their own options. */
+const WRAPPERS = /^(?:xargs|parallel|flock|find|strace|ltrace|gdb|lldb|watch|script|unbuffer|taskset|chrt|uv|uvx|npx|poetry|busybox|wsl|doas|systemd-run|numactl|prlimit|arch|forfiles|start-job|start-threadjob|conhost|mintty|runas|renderdoccmd)(?:\.exe)?$/;
+/** Programs that print text a pipe may hand to a shell. */
+const PRINTERS = /^(?:cat|sed|awk|grep|head|tail|tr|envsubst|echo|printf|tee|get-content|gc|type|write-output)(?:\.exe)?$/;
+/** Code that is the text of a file: `$(cat x.sh)`, `(Get-Content x.ps1 -Raw)`. */
+const FILE_TEXT = /^\W*(?:(?:cat|sed|awk|grep|head|tail|tr|envsubst|get-content|gc|type)\s|(?:System\.)?IO\.File\]?::ReadAll)|\[scriptblock\]::Create\(|<\(/i;
+/** An interpreter's option whose value is the next word. */
+const VALUE_OPTION = {
+  shell: /^(?:[-+][a-z]*o|--rcfile|--init-file)$/i,
+  pwsh: /^-(?:ex\w*|ep|wo\w*|wd|w|wi\w*|config\w*|settings\w*|custom\w*|v\w*|in\w*|o\w*)$/i,
+  code: /^(?:-[WXrC]|--require|--import|--loader|--experimental-loader|--env-file|--conditions)$/,
+};
 const CODE_EXT = /\.(?:py|m?js|ts)$/i;
 
 function readFirst(paths: string[], readFile: (p: string) => string | undefined): { file: string; text: string } | undefined {
@@ -165,12 +217,30 @@ function flat(text: string): string {
   return text.replace(/["'`]/g, '').replace(/[,@()[\]{}\s]+/g, ' ').trim();
 }
 
-/** `(Join-Path A B)` and `$(dirname "$0")` as the path they give. */
+/** `(Join-Path A B)`, `$(dirname "$0")`, `$(cygpath -m "$X")`, `$(pwd)` and `%~dp0` as the path they give. */
 function foldPaths(text: string, scriptDir: string | undefined): string {
-  const joined = text.replace(/\(?\bJoin-Path\s+(?:-Path\s+)?("[^"]*"|'[^']*'|[^\s()]+)\s+(?:-ChildPath\s+)?("[^"]*"|'[^']*'|[^\s()]+)[ \t]*\)?/gi, (_m, a, b) => `"${unquote(a)}/${unquote(b)}"`);
-  return scriptDir ? joined.replace(/\$\(\s*dirname\s+"?\$(?:0|\{?BASH_SOURCE(?:\[0\])?\}?)"?\s*\)/g, () => scriptDir) : joined;
+  let out = text
+    .replace(/`((?:bash|sh|zsh|source|cat|cygpath|pwd|dirname|realpath|readlink|\.{0,2}\/)[^`\n]*)`/g, (_m, code) => `$(${code})`)
+    .replace(/\(?\bJoin-Path\s+(?:-Path\s+)?("[^"]*"|'[^']*'|[^\s()]+)\s+(?:-ChildPath\s+)?("[^"]*"|'[^']*'|[^\s()]+)[ \t]*\)?/gi, (_m, a, b) => `"${unquote(a)}/${unquote(b)}"`);
+  if (scriptDir) {
+    out = out
+      .replace(/\$\(\s*dirname\s+(?:--\s+)?"?\$(?:0|\{?BASH_SOURCE(?:\[0\])?\}?)"?\s*\)|\$\{(?:0|BASH_SOURCE(?:\[0\])?)%\/\*\}/g, () => scriptDir)
+      .replace(/\(?\bSplit-Path\s+(?:-Parent\s+|-Path\s+)*\$(?:PSCommandPath|MyInvocation\.MyCommand\.(?:Path|Definition))(?:\s+-Parent)?[ \t]*\)?/gi, () => `"${scriptDir}"`)
+      .replace(/%~dp0/gi, () => `${scriptDir}/`);
+  }
+  // `$(...)` around a path, inside double quotes or on its own.
+  const path1 = (full: string, at: number, inner: string) => {
+    const line = full.slice(full.lastIndexOf('\n', at - 1) + 1, at).replace(/\\./g, '');
+    return (line.split('"').length - 1) % 2 ? unquote(inner) : `"${unquote(inner)}"`;
+  };
+  return out
+    .replace(/\$\(\s*pwd(?:\s+-\w)?\s*\)/g, '$PWD')
+    .replace(/\$\(\s*(?:cygpath|realpath|readlink|wslpath|Resolve-Path|Convert-Path)(?:\s+-{1,2}[\w-]+)*\s+("[^"]*"|'[^']*'|[^\s()]+)\s*\)/gi, (_m, inner, at, full) => path1(full, at, inner))
+    .replace(/\$\(\s*cd\s+("[^"]*"|'[^']*'|[^\s()]+)\s*(?:>\s*\/dev\/null\s*)?&&\s*(?:pwd(?:\s+-\w)?|\$PWD)\s*\)/g, (_m, inner, at, full) => path1(full, at, inner));
 }
 
+/** What a command that reads the one before it through a pipe starts with. */
+const PIPED = '\u0001';
 const oneLine = (m: string) => m.replace(/\s*\r?\n\s*/g, ' ');
 
 /** The simple commands of a text, the ones inside `{ }`, `( )` and `$( )` included. */
@@ -181,7 +251,7 @@ function commandsOf(text: string, nested = true): string[] {
     .replace(/[@=]\([^()]*\)/g, oneLine)
     .replace(/@\{[^{}]*\}/g, (m) => oneLine(m).replace(/;/g, ','));
   const out: string[] = [];
-  for (const seg of splitCommands(joined)) {
+  for (const seg of splitCommands(joined, PIPED)) {
     out.push(seg);
     // Python's brackets are calls and tuples, not commands; a comment's are prose.
     if (!nested || seg.trimStart().startsWith('#')) continue;
@@ -289,11 +359,15 @@ function startProcessWords(seg: string, vars: Vars, env: Env): string[] | undefi
 }
 
 interface ScanOptions {
-  cwd?: string;
+  platform: NodeJS.Platform;
+  /** The folders a relative path is looked for in: where the shell stands first, then every other it has stood in. */
+  dirs: readonly string[];
   env?: Env;
   readFile: (p: string) => string | undefined;
-  /** Files the command itself writes with `cat > x <<EOF`, by base name: they are not on disk yet. */
-  written: ReadonlyMap<string, string>;
+  /** Files the command itself makes (`cat > x <<EOF`, `cp`, `sed`, `echo >`), by base name: they are not on disk yet. */
+  written: Map<string, string>;
+  /** Whether the text is cmd's, which runs `go` as go.cmd. */
+  cmd?: boolean;
   /** The script being read, and the arguments it was given. */
   file?: string;
   args?: string[];
@@ -301,22 +375,84 @@ interface ScanOptions {
 
 interface ScannedCommand {
   seg: string;
+  /** It reads the output of the command before it. */
+  piped?: boolean;
   words: string[];
   /** The command flattened with its variables filled in: what the markers are read on. */
   own: string;
-  cwd?: string;
+  dirs: readonly string[];
   vars: Vars;
 }
 
+const baseOf = (p: string) => p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? p;
+const count = (text: string, chars: RegExp) => text.match(chars)?.length ?? 0;
+
+/** A script by the name a command gives it: one the command itself makes, else one on disk; in cmd and PowerShell `go` is go.cmd. */
+function findScript(name: string, dirs: readonly string[], o: ScanOptions): { file: string; text: string } | undefined {
+  const names = SCRIPT_EXT.test(name) ? [name] : [name, ...['.ps1', '.cmd', '.bat'].map((e) => name + e)];
+  for (const n of names) {
+    const stored = o.written.get(baseOf(n));
+    const hit = stored !== undefined ? { file: n, text: stored } : readFirst(resolvePaths(n, dirs, o.env, o.platform), o.readFile);
+    if (!hit || hit.text.includes('\0')) continue;
+    // A script with no extension names its language on its first line.
+    const lang = SCRIPT_EXT.test(n) ? '' : (/^#!.*\b(?:(python)|(node|bun|deno))/.exec(hit.text) ?? []);
+    return { file: hit.file + (lang[1] ? '.py' : lang[2] ? '.js' : ''), text: hit.text };
+  }
+  return undefined;
+}
+
+/** Words with their redirections taken out: the files written to and read from. */
+function redirects(words: string[]): { args: string[]; to: string[]; append: boolean; from: string[] } {
+  const r = { args: [] as string[], to: [] as string[], append: false, from: [] as string[] };
+  for (let i = 0; i < words.length; i++) {
+    const m = /^[\d&]?(>{1,2}|<)(?![<(&])\|?(\S*)$/.exec(words[i]);
+    if (!m) {
+      r.args.push(words[i]);
+      continue;
+    }
+    const file = unquote(m[2] || (words[++i] ?? ''));
+    if (m[1] === '<') r.from.push(file);
+    else if (!/^[2-9]/.test(words[i]) && file) r.to.push(file);
+    if (m[1] === '>>') r.append = true;
+  }
+  return r;
+}
+
+/** `sed`'s substitutions applied to a text; its other commands leave it as it is. */
+function sedText(words: string[], text: string): string {
+  const given = words.flatMap((w, i) => (/^(?:-e|--expression)$/.test(words[i - 1] ?? '') ? [w] : []));
+  let out = text;
+  for (const code of given.length ? given : words.filter((w) => !w.startsWith('-')).slice(0, 1)) {
+    for (const m of code.matchAll(/(?:^|[;\s\d/$])s([/|#,@!~%])((?:\\.|(?!\1).)*)\1((?:\\.|(?!\1).)*)\1([gI\d]*)/g)) {
+      const plain = words.some((w) => /^-[a-z]*[Er]/.test(w)) ? m[2] : m[2].replace(/\\?[+?(){}|]/g, (c) => (c.length > 1 ? c[1] : `\\${c}`));
+      try {
+        out = out.replace(new RegExp(plain, m[4].includes('g') ? 'gm' : 'm'), () => m[3].replace(/\\(.)/g, '$1'));
+      } catch {
+        // Not an expression JavaScript reads: the text stays.
+      }
+    }
+  }
+  return out;
+}
+
 /** Every command of a text, each with its variables as they stand there. */
-function readCommands(source: string, o: ScanOptions, vars: Vars): ScannedCommand[] {
+function readCommands(source: string, o: ScanOptions, vars: Vars, nested = 0): ScannedCommand[] {
   const scriptDir = o.file ? path.dirname(o.file) : undefined;
   if (scriptDir) vars.set('psscriptroot', scriptDir);
   const text = foldPaths(o.args ? bindParams(source, o.args, vars) : source, scriptDir);
-  let cwd = o.cwd;
+  let dirs = o.dirs;
+  const stand = () => {
+    if (!dirs[0]) return;
+    vars.set('pwd', dirs[0]);
+    vars.set('cd', dirs[0]);
+  };
+  stand();
   const commands: ScannedCommand[] = [];
   for (const raw of commandsOf(text, !(o.file && CODE_EXT.test(o.file)))) {
-    let seg = raw.trim().replace(/^&\s*(?=["'$\w.])/, '');
+    const piped = raw.startsWith(PIPED);
+    let seg = raw.replace(PIPED, '').trim().replace(/^[&@]\s*(?=["'$\w.])/, '');
+    // The end of a group that opened in an earlier command: `(cd /tmp && bash go.sh)`.
+    while (/[)}]$/.test(seg) && count(seg, /[)}]/g) > count(seg, /[({]/g)) seg = seg.slice(0, -1).trimEnd();
     if (!seg || seg.startsWith('#')) continue;
     const own = flat(fill(seg, vars, o.env));
 
@@ -339,7 +475,7 @@ function readCommands(source: string, o: ScanOptions, vars: Vars): ScannedComman
       }
     }
     if (set || array || (ps && /^(?:["'@$\d]|$)/.test(rhs))) {
-      commands.push({ seg: '', words: [], own, cwd, vars });
+      commands.push({ seg: '', words: [], own, dirs, vars });
       continue;
     }
     if (ps) seg = rhs;
@@ -355,16 +491,45 @@ function readCommands(source: string, o: ScanOptions, vars: Vars): ScannedComman
     tokens = tokens.slice(idx);
     // `start` is Start-Process in PowerShell and a launcher in cmd and Git Bash, which have no -FilePath.
     const starts = START_PROCESS.test(tokens[0] ?? '') && (tokens[0].toLowerCase() !== 'start' || /\s-(?:FilePath|Arg)/i.test(seg));
-    const words = (starts ? startProcessWords(seg, vars, o.env) : undefined) ?? tokens.map((w) => fill(w, vars, o.env));
+    // Code that changes folder reads `$PWD` and `%CD%` after it does (`cmd /c "cd /d X && %CD%\\go.cmd"`).
+    const moved = new Map(vars);
+    for (const name of ['pwd', 'cd']) moved.delete(name);
+    const all = tokens.map((w) => fill(w, /\s/.test(w) && /\b(?:cd|chdir|pushd|Set-Location)\s/i.test(w) ? moved : vars, o.env));
+    const words = (starts ? startProcessWords(seg, vars, o.env) : undefined) ?? all;
+
+    // `for s in a.sh b.sh`: the loop's variable is each of them in turn, kept as one list of words.
+    if (/^for(?:each)?$/i.test(words[0] ?? '') && words[2] === 'in' && words.slice(3).some((w) => SCRIPT_EXT.test(w) || isClientExePath(w))) vars.set(words[1].toLowerCase(), words.slice(3).join(' '));
 
     if (/^(?:cd|pushd|set-location|push-location|sl|chdir)$/i.test(words[0] ?? '')) {
       const to = words.slice(1).find((w) => !w.startsWith('-') && !/^\/d$/i.test(w));
-      cwd = (to && resolvePaths(to, cwd, o.env).pop()) || cwd;
+      if (dirs[0]) vars.set('oldpwd', dirs[0]);
+      if (to) dirs = [...new Set([...resolvePaths(to, dirs.slice(0, 1), o.env, o.platform), ...dirs])];
+      stand();
     }
-    commands.push({ seg, words, own, cwd, vars: new Map(vars) });
+    // `. env.sh` sets its variables and its folder here.
+    if (/^(?:source|\.)$/.test(words[0] ?? '') && words[1] && nested < 4) {
+      const hit = findScript(words[1], dirs, o);
+      const last = hit && !CODE_EXT.test(hit.file) ? readCommands(hit.text, { ...o, dirs, file: hit.file, args: undefined }, vars, nested + 1).pop() : undefined;
+      if (last) dirs = last.dirs;
+      if (scriptDir) vars.set('psscriptroot', scriptDir);
+    }
+    // The folder one command is given for itself: `env -C`, `Start-Process -WorkingDirectory`, `start /D`.
+    const own1 = all.flatMap((w, i) => (/^(?:-C|--chdir|--directory|-wd|-wo\w*|\/D)$/i.test(w) ? [all[i + 1] ?? ''] : (/^--(?:chdir|directory)=(.+)$/.exec(w)?.slice(1) ?? [])));
+    const at = own1.flatMap((w) => resolvePaths(w, dirs.slice(0, 1), o.env, o.platform));
+    commands.push({ seg, piped, words, own, dirs: at.length ? [...at, ...dirs] : dirs, vars: new Map(vars) });
   }
   return commands;
 }
+
+/** A launcher's option whose value is the next word. */
+const LAUNCHER_VALUE: Record<string, RegExp | undefined> = {
+  env: /^(?:-C|--chdir|-u|--unset)$/,
+  sudo: /^-[ugCDhp]$/,
+  exec: /^-a$/,
+  time: /^-[fo]$/,
+  start: /^\/D$/i,
+  'xvfb-run': /^-[nsfe]$/,
+};
 
 /** The index of the program word, past launchers, env assignments and `timeout [-s SIG] <dur>`, and the last launcher. */
 function programAt(words: string[]): { at: number; launcher: string } {
@@ -372,7 +537,7 @@ function programAt(words: string[]): { at: number; launcher: string } {
   let launcher = '';
   for (let i = 0; i < words.length; i++) {
     const w = unquote(words[i]);
-    const lower = w.toLowerCase();
+    const lower = w.replace(/^.*[\\/](?:bin|system32)[\\/](?=[^\\/]+$)/i, '').toLowerCase();
     if (!w) continue;
     if (LAUNCHERS.has(lower) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
       launcher = lower;
@@ -384,6 +549,7 @@ function programAt(words: string[]): { at: number; launcher: string } {
     }
     if (underTimeout && (w.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(w) || /^(?:SIG)?[A-Z]+$/.test(w))) continue;
     if (w.startsWith('-')) continue;
+    if (launcher && LAUNCHER_VALUE[launcher]?.test(words[i - 1] ?? '')) continue;
     // `cmd //c`, `start /wait`, `nice -n 10`, `start "a title" x.exe`.
     if (launcher && (/^\/{1,2}[a-z]+$/i.test(w) || /^\d+$/.test(w))) continue;
     if (launcher === 'start' && /\s/.test(w) && !clientExeIn(w)) continue;
@@ -392,69 +558,132 @@ function programAt(words: string[]): { at: number; launcher: string } {
   return { at: -1, launcher };
 }
 
-function scanText(source: string, o: ScanOptions, depth: number, visited: Set<string>, out: DetectedWorkload, parentVars: Vars): void {
+function scanText(source: string, o: ScanOptions, depth: number, visited: Set<string>, out: Found, parentVars: Vars): void {
   if (depth > 6) return;
   const commands = readCommands(source, o, new Map(parentVars));
+  const everywhere = [...new Set(commands.flatMap((c) => c.dirs)), ...resolvePaths('/tmp', [], o.env, 'win32')];
   // The markers are read on all commands together: a script may set FFU_VSYNC or build its argument list away from the launch.
-  const uncapped = UNCAPPED_OR_TIMING_MARKER.test(commands.map((c) => c.own).join(' '));
+  const uncapped = UNCAPPED_OR_TIMING_MARKER.test(commands.map((c) => withoutHeld(c.own)).join(' '));
+  const envMarked = ENV_MARKER.test(commands.map((c) => c.own).join(' '));
+  /** Whether a launch with these words is a load test: one held to a rate answers only for itself and the environment. */
+  const isLoad = (own: string) => (isHeld(own) ? envMarked || UNCAPPED_OR_TIMING_MARKER.test(withoutHeld(own)) : uncapped);
   // `ffu-bots` and `ffu-gateway` draw nothing: their `--seconds "$S"` bound a server scenario, so only a marker written out counts, as before.
   const written = UNCAPPED_OR_TIMING_MARKER.test(source.replace(/\$/g, '?'));
-  const client = (exe: string, marked = uncapped) => {
+  const client = (exe: string, own: string, value = false) => {
     const bare = exe.replace(/[\\/]+$/, '');
-    const base = (bare.split(/[\\/]/).pop() ?? bare).toLowerCase();
+    const base = baseOf(bare).toLowerCase();
     const game = PLAYER_BINARY.test(bare);
     out.gpuLaunch ??= game ? `a game player launch (\`${base}\`)` : `an FFU client launch (\`${base}\`)`;
-    if (/^ffu-(?:bots|gateway)(?:\.exe)?$/.test(base) ? written : marked) out.loadOrUncapped ??= game ? `an uncapped/timing game player run (\`${base}\`)` : `an uncapped/frame-rate FFU client run (\`${base}\`)`;
+    if (!isHeld(own)) out.loose = true;
+    if (/^ffu-(?:bots|gateway)(?:\.exe)?$/.test(base) ? written : value || isLoad(own)) out.loadOrUncapped ??= game ? `an uncapped/timing game player run (\`${base}\`)` : `an uncapped/frame-rate FFU client run (\`${base}\`)`;
   };
 
   // Python and Node code names the program in a list or a string, not as a command.
   if (o.file && CODE_EXT.test(o.file)) {
     const exe = CODE_START.test(source) ? clientExeIn(source) : undefined;
-    if (exe) client(exe, uncapped || CODE_VALUE_MARKER.test(source));
+    if (exe) client(exe, flat(source), CODE_VALUE_MARKER.test(source));
     if (JS_EXT.test(o.file)) return;
   }
 
-  for (const c of commands) {
+  /** Scan another text as part of this one: code in a command, or a script's. */
+  const scanCode = (code: string, c: ScannedCommand, into: Found, extra: Partial<ScanOptions> = {}, vars = c.vars) =>
+    scanText(code, { ...o, dirs: [...new Set([...c.dirs, ...everywhere])], file: undefined, args: undefined, ...extra }, depth + 1, visited, into, vars);
+
+  /** The files a piece of code names that can be read, with sed's edits made to them. */
+  const filesIn = (words: string[], c: ScannedCommand) => {
+    const sed = words.findIndex((w) => /(?:^|[\\/(])sed$/.test(w));
+    return words.flatMap((w) => {
+      const name = w.replace(/^[\s"'`(<$[{]+|[\s"'`)\]};]+$/g, '');
+      const text = name && !name.startsWith('-') && name.length < 400 ? (o.written.get(baseOf(name)) ?? readFirst(resolvePaths(name, [...c.dirs, ...everywhere], o.env, o.platform), o.readFile)?.text) : undefined;
+      return text === undefined || text.includes('\0') ? [] : [sed >= 0 ? sedText(words.slice(sed + 1), text) : text];
+    });
+  };
+  /** The text a command prints, as far as it can be told: a file's, what `echo` says, or what a pipe brought it. */
+  const printed = (i: number): string | undefined => {
+    const c = commands[i];
+    if (!c?.seg) return undefined;
+    const { args, from } = redirects(c.words);
+    const prog = baseOf(args[0] ?? '').toLowerCase();
+    if (/^(?:echo|printf|write-output)(?:\.exe)?$/.test(prog)) return args.slice(1).filter((w) => !/^-[neE]+$/.test(w)).join(' ').replace(/\\n/g, '\n').replace(/\\(["$`])/g, '$1');
+    if (/^["']/.test(c.seg) && args.length === 1) return args[0];
+    const files = PRINTERS.test(prog) || FILE_TEXT.test(c.seg) ? filesIn([...args, ...from], c) : [];
+    if (files.length) return files.join('\n');
+    const piped = c.piped ? printed(i - 1) : undefined;
+    return piped !== undefined && prog === 'sed' ? sedText(args.slice(1), piped) : piped;
+  };
+
+  /** Keep the text of a script the command itself makes or edits: it runs as it then is, not as it is on disk now. */
+  const keepMade = (c: ScannedCommand, i: number) => {
+    const { args, to, append } = redirects(c.words);
+    const prog = baseOf(args[0] ?? '').toLowerCase().replace(/\.exe$/, '');
+    const files = args.slice(1).filter((w) => !w.startsWith('-') && !(o.cmd && /^\/\w$/.test(w)));
+    if (/^(?:cp|mv|ln|install|copy|move|rename|ren|copy-item|move-item|rename-item|cpi|mi)$/.test(prog)) {
+      const dest = files.at(-1) ?? '';
+      for (const f of files.slice(0, -1)) {
+        const [text] = filesIn([f], c);
+        if (text === undefined) continue;
+        o.written.set(baseOf(f), text);
+        o.written.set(baseOf(dest), text);
+      }
+      return;
+    }
+    if (prog === 'sed' && args.some((w) => /^(?:-[a-zA-Z]*i|--in-place)/.test(w))) {
+      for (const f of files) {
+        const [text] = filesIn([f], c);
+        if (text !== undefined) o.written.set(baseOf(f), sedText(args.slice(1), text));
+      }
+      return;
+    }
+    const setter = /^(?:set-content|add-content|out-file|sc|ac)$/.test(prog);
+    const targets = prog === 'tee' || prog === 'tee-object' ? [...files, ...to] : setter ? files.slice(0, 1) : to;
+    if (!targets.length) return;
+    const text = setter && files.length > 1 ? files.slice(1).join(' ') : setter ? (c.piped ? printed(i - 1) : undefined) : printed(i);
+    if (text === undefined) return;
+    for (const t of targets) o.written.set(baseOf(t), append || /^a/.test(prog) ? `${filesIn([t], c)[0] ?? ''}\n${text}` : text);
+  };
+
+  const judge = (c: ScannedCommand, i: number): void => {
     const { seg, own } = c;
-    if (!seg) continue;
-    const inline = (code: string) => scanText(code.replace(/\\(["$`])/g, '$1'), { ...o, cwd: c.cwd, file: undefined, args: undefined }, depth + 1, visited, out, c.vars);
+    const inline = (code: string, vars = c.vars, cmd = false) => scanCode(code.replace(/\\(["$`])/g, '$1'), c, out, { cmd }, vars);
 
     if (PLAYER_SLOTS_LAUNCH.test(seg)) {
       out.gpuLaunch ??= 'a game player launch (`player_slots.py launch`)';
+      out.loose = true;
       if (uncapped) out.loadOrUncapped ??= 'an uncapped/timing game player run (`player_slots.py launch`)';
     }
     if (PS_CODE_START.test(seg)) {
       const exe = clientExeIn(own);
-      if (exe) client(exe);
+      if (exe) client(exe, own);
     }
 
     const { at, launcher } = programAt(c.words);
-    if (at < 0) continue;
+    if (at < 0) return;
     const prog = unquote(c.words[at]).replace(/[\\/]+$/, '');
-    const progBase = (prog.split(/[\\/]/).pop() ?? '').toLowerCase();
-    const rest = c.words.slice(at + 1);
+    const progBase = baseOf(prog).toLowerCase();
+    const { args: rest, from } = redirects(c.words.slice(at + 1));
     const runner = SCRIPT_RUNNER.test(progBase);
 
     // 1. A Final Factory player, or an FFU client (`ffu`, `ffu.exe`, `ffu-client`, `ffu-w9761-main.exe`, ...).
-    if (PLAYER_BINARY.test(prog) || isFfuClientBinary(prog)) client(prog);
+    if (PLAYER_BINARY.test(prog) || isFfuClientBinary(prog)) client(prog, own);
     // 2. `cargo bench` or `cargo run -p ffu-client` / `--bin ffu`
     else if (progBase === 'cargo' || progBase === 'cargo.exe') {
       const sub = rest.find((x) => !x.startsWith('-') && !x.startsWith('+'))?.toLowerCase();
       if (sub === 'bench') {
         out.loadOrUncapped ??= 'a `cargo bench` benchmark run';
       } else if (sub === 'run' || sub === 'r') {
-        const isClient = rest.some((x, i) => {
-          const prev = i > 0 ? rest[i - 1] : '';
+        const isClient = rest.some((x, k) => {
+          const prev = k > 0 ? rest[k - 1] : '';
           return ((prev === '-p' || prev === '--package' || prev === '--bin') && /^ffu(?:-client)?$/i.test(x)) || /^(?:-p|--package|--bin)=ffu(?:-client)?$/i.test(x);
         });
         if (isClient) {
           out.gpuLaunch ??= 'an FFU client launch (`cargo run` ffu-client)';
-          if (uncapped) out.loadOrUncapped ??= 'an uncapped/frame-rate FFU client run (`cargo run` ffu-client)';
+          if (!isHeld(own)) out.loose = true;
+          if (isLoad(own)) out.loadOrUncapped ??= 'an uncapped/frame-rate FFU client run (`cargo run` ffu-client)';
         }
       }
     }
     // 3. A program the scan cannot name (`& $found --vsync off`), or a renamed one, given flags only the FFU client has.
-    else if (!runner && !SCRIPT_EXT.test(prog) && (prog.startsWith('$') || /\.exe$/i.test(prog) || (/[\\/]/.test(prog) && !/^\/(?:usr|bin)\//.test(prog))) && !PS_OPERATOR.test(rest[0] ?? '') && CLIENT_ONLY_MARKER.test(own)) client(prog);
+    else if (!runner && !SCRIPT_EXT.test(prog) && (prog.startsWith('$') || /\.exe$/i.test(prog) || (/[\\/]/.test(prog) && !/^\/(?:usr|bin)\//.test(prog))) && !PS_OPERATOR.test(rest[0] ?? '') && CLIENT_ONLY_MARKER.test(own)) client(prog, own);
     // 4. `ffmpeg` screen capture
     else if (FFMPEG_BINARY.test(prog) && SCREEN_GRAB.test(seg)) out.gpuLaunch ??= 'a screen capture (`ffmpeg`)';
     // 5. `ffu-headless` load/bench/stress runs
@@ -466,66 +695,141 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
     else if (BENCH_SCRIPTS.test(prog)) out.loadOrUncapped ??= `a benchmark harness (\`${progBase}\`)`;
 
     // 7. Code given in the command itself: `cmd /c "..."`, `iex "..."`, `pwsh -Command "..."`, `bash -c "..."`, `python -c`.
-    if (/^cmd(?:\.exe)?$/.test(launcher) && /\s/.test(prog)) inline([prog, ...rest].join(' '));
-    if (/^(?:iex|invoke-expression|eval)$/.test(progBase)) inline(rest.join(' '));
+    const inCmd = o.cmd || /^cmd(?:\.exe)?$/.test(launcher);
+    if (inCmd && /\s/.test(prog)) inline([prog, ...rest].join(' '), c.vars, true);
+    /** Code that is a file's text (`eval "$(cat x)"`), or what a pipe or `<` brings. */
+    const fileText = (code: string, vars = c.vars) => {
+      const texts = FILE_TEXT.test(code) ? filesIn(code.split(/[\s"'`,;()=[\]{}<>]+/), c) : [];
+      for (const t of texts) scanCode(t, c, out, {}, vars);
+    };
+    const stdin = () => {
+      const texts = from.length ? filesIn(from, c) : c.piped ? [printed(i - 1)] : [];
+      for (const t of texts) if (t !== undefined) scanCode(t, c, out, { args: rest.filter((w) => !w.startsWith('-')) });
+    };
+    if (/^(?:iex|invoke-expression|eval)$/.test(progBase)) {
+      const code = rest.join(' ');
+      inline(code);
+      fileText(code);
+      if (!rest.length) stdin();
+      return;
+    }
+    if (/\[scriptblock\]::Create\(/i.test(seg)) fileText(own.includes('Create') ? fill(seg, c.vars, o.env) : seg);
+    const pwsh = PWSH_RUNNER.test(progBase);
+    const code = CODE_RUNNER.test(progBase);
     if (runner) {
-      const pwsh = PWSH_RUNNER.test(progBase);
-      const flag = pwsh ? /^-(?:c|co\w*|e|ec|en\w*)$/i : CODE_RUNNER.test(progBase) ? /^(?:-[cep]|--eval)$/ : /^-[a-z]*c$/;
+      const flag = pwsh ? /^-(?:c|co\w*|e|ec|en\w*)$/i : code ? /^(?:-[cep]|--eval)$/ : /^-[a-z]*c$/;
       const codeAt = rest.findIndex((w) => flag.test(w));
       const fileAt = rest.findIndex((w) => !w.startsWith('-') && SCRIPT_EXT.test(w));
       if (codeAt >= 0 && (fileAt < 0 || codeAt < fileAt)) {
         const next = rest[codeAt + 1] ?? '';
-        if (CODE_RUNNER.test(progBase)) {
+        const all = rest.slice(codeAt + 1).join(' ');
+        if (code) {
           const exe = CODE_START.test(next) ? clientExeIn(next) : undefined;
-          if (exe) client(exe, uncapped || CODE_VALUE_MARKER.test(next));
-        } else inline(!pwsh ? next : /^-e/i.test(rest[codeAt]) ? Buffer.from(next, 'base64').toString('utf16le') : rest.slice(codeAt + 1).join(' '));
-        continue;
+          if (exe) client(exe, flat(next), CODE_VALUE_MARKER.test(next));
+        } else if (pwsh && next === '-') stdin();
+        else if (pwsh && /^-e/i.test(rest[codeAt])) inline(Buffer.from(next, 'base64').toString('utf16le'));
+        else {
+          // `bash -c '"$0" "$1"' a b`: the words after the code are its arguments.
+          const vars = new Map(c.vars);
+          if (!pwsh) rest.slice(codeAt + 2).forEach((w, k) => vars.set(String(k), w));
+          inline(all, vars);
+          fileText(all, vars);
+        }
+        return;
       }
-      // Test runners read their files as tests, not as the command under judgement.
-      if (rest.includes('--test')) continue;
+      // Test runners read their files as tests, not as the command under judgement; `bash -n` only checks a script.
+      if (rest.includes('--test')) return;
+      if (!pwsh && !code && /^-[a-z]*n[a-z]*$/.test(rest[0] ?? '')) return;
     }
 
     // 8. Invoked scripts (`bash legs1.sh`, `sh leg.sh ... ffu-w9761-main.exe`, `./run.sh`, `python run.py`, `& $script -Exe $exe`)
     let script: string | undefined;
     let scriptArgs = rest;
     if (runner) {
-      let i = rest.findIndex((w) => /^-f(?:ile)?$/i.test(w)) + 1;
-      if (!i) while (i < rest.length && (rest[i].startsWith('-') || /^-(?:executionpolicy|ep|ex)$/i.test(rest[i - 1] ?? ''))) i++;
-      script = rest[i];
-      scriptArgs = rest.slice(i + 1);
-    } else if (SCRIPT_EXT.test(prog) && (/[\\/]/.test(prog) || launcher)) script = prog;
-    if (!script) continue;
-    const exeArg = scriptArgs.find((w) => isGameOrFfuExeArg(w));
-    const exeBase = exeArg?.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
-    if (exeArg) {
-      out.gpuLaunch ??= `a script launching \`${exeBase}\``;
-      if (uncapped) out.loadOrUncapped ??= `a script running uncapped/timing \`${exeBase}\``;
+      const valued = pwsh ? VALUE_OPTION.pwsh : code ? VALUE_OPTION.code : VALUE_OPTION.shell;
+      let k = pwsh ? rest.findIndex((w) => /^-f(?:ile?)?$/i.test(w)) + 1 : 0;
+      if (!k) while (k < rest.length && (/^[-+]/.test(rest[k]) || valued.test(rest[k - 1] ?? '') || (code && rest[k] === 'run'))) k++;
+      const reads = !pwsh && !code && rest.slice(0, k).some((w) => /^-[a-z]*s$/.test(w));
+      script = reads ? undefined : rest[k];
+      scriptArgs = rest.slice(k + 1);
+      if (script === undefined && !code) stdin();
+      if (script?.startsWith('<(')) {
+        fileText(rest.join(' '));
+        return;
+      }
+    } else if (SCRIPT_EXT.test(prog) || ((/[\\/]/.test(prog) || inCmd) && !/\.exe$/i.test(prog) && !/^(?:\/usr)?\/s?bin\//.test(prog) && !isFfuClientBinary(prog) && !PLAYER_BINARY.test(prog))) script = prog;
+
+    // A command inside a command: `flock l bash go.sh`, `xargs ./go.sh`, `find -exec`, cmd's `for ... do` and `if exist`.
+    const runs = WRAPPERS.test(progBase) || (o.cmd === true && launcher === 'if');
+    if ((script || !READERS.test(progBase)) && progBase !== 'cargo' && !isFfuClientBinary(prog)) {
+      const into = script ? scriptArgs : rest;
+      const start = /^(?:for|find)(?:\.exe)?$/.test(progBase) ? into.findIndex((w) => /^(?:do|-exec|-execdir|-ok)$/i.test(w)) + 1 : 0;
+      const said = c.piped && /^(?:xargs|parallel)$/.test(progBase) ? (printed(i - 1) ?? '').split(/\s+/, 50).filter(Boolean) : [];
+      const words = [...into.slice(start), ...said];
+      const inner = start || (progBase !== 'for' && progBase !== 'find') ? words.findIndex((w, k) => {
+        const base = baseOf(w).toLowerCase();
+        if (/^cmd(?:\.exe)?$/.test(base) || (SCRIPT_RUNNER.test(base) && !/^(?:source|\.)$/.test(base))) return true;
+        if ((runs || start > 0) && (SCRIPT_EXT.test(w) || /^\.?\.?[\\/].*[\\/]?[\w-]+$/.test(w) && findScript(w, c.dirs, o)?.text.startsWith('#!'))) return true;
+        return isClientExePath(w) && (runs || start > 0 || CLIENT_ARGS.test(words.slice(k).join(' '))) && !script;
+      }) : -1;
+      if (inner >= 0) judge({ ...c, words: words.slice(inner), seg: words.slice(inner).join(' ') }, i);
     }
+    if (!script) return;
+
+    const exeArg = scriptArgs.find((w) => isGameOrFfuExeArg(w));
+    const exeBase = exeArg && baseOf(exeArg);
+    if (exeArg) out.gpuLaunch ??= `a script launching \`${exeBase}\``;
     if (BENCH_SCRIPTS.test(script)) {
       out.loadOrUncapped ??= `a benchmark harness (\`${path.basename(script)}\`)`;
-      continue;
+      return;
     }
-    if (depth >= 3) continue;
-    const base = script.split(/[\\/]/).pop() ?? script;
-    const stored = o.written.get(base);
-    const places = [...resolvePaths(script, c.cwd, o.env), ...(o.file ? resolvePaths(script, path.dirname(o.file), o.env) : [])];
-    const hit = stored !== undefined ? { file: script, text: stored } : readFirst(places, o.readFile);
-    if (!hit) continue;
-    // The same script with other arguments is another run.
-    const key = `${hit.file.replace(/\\/g, '/').toLowerCase()} ${scriptArgs.join(' ')}`;
-    if (visited.has(key) || visited.size > 200) continue;
-    visited.add(key);
-    const child: DetectedWorkload = {};
-    scanText(hit.text, { ...o, file: hit.file, cwd: c.cwd, args: scriptArgs }, depth + 1, visited, child, c.vars);
-    const via = ` (via ${base})`;
-    if (child.gpuLaunch) {
-      out.gpuLaunch ??= child.gpuLaunch + via;
-      if (uncapped) out.loadOrUncapped ??= `an uncapped/timing run${via}`;
+    const dirs = [...c.dirs, ...everywhere, ...(o.file ? [path.dirname(o.file)] : [])];
+    // A loop's variable holds each of its scripts.
+    const hits = [script, ...(/\s/.test(script) ? script.split(/\s+/) : [])].flatMap((name) => findScript(name, dirs, o) ?? []);
+    const base = baseOf(script);
+    const exeRun = () => {
+      if (exeArg && isLoad(own)) out.loadOrUncapped ??= `a script running uncapped/timing \`${exeBase}\``;
+    };
+    if (!hits.length) {
+      exeRun();
+      // It cannot be read: what it is given says whether it runs a client. Refusing every such script would stop ordinary work.
+      if ((exeArg && isClientExePath(exeArg)) || (runner && CLIENT_ARGS.test(own))) {
+        out.gpuLaunch ??= `a script given a client's flags (\`${base}\`)`;
+        if (!isHeld(own)) {
+          out.loose = true;
+          out.loadOrUncapped ??= `a client run by a script the guard cannot read (\`${base}\`)`;
+        }
+      }
+      return;
     }
-    if (child.loadOrUncapped) out.loadOrUncapped ??= child.loadOrUncapped + via;
-    // Given a client and holding an uncapped flag of its own: it runs one, however it builds the command.
-    else if (exeArg && isClientExePath(exeArg) && (CLIENT_ONLY_MARKER.test(flat(hit.text).replace(/\$\w*/g, '')) || CODE_VALUE_MARKER.test(hit.text))) out.loadOrUncapped ??= `an uncapped/frame-rate run of \`${exeBase}\`${via}`;
-  }
+    for (const hit of hits) {
+      // The same script with other arguments, or edited since, is another run.
+      const key = `${hit.file.replace(/\\/g, '/').toLowerCase()} ${hit.text.length} ${scriptArgs.join(' ')}`;
+      if (visited.has(key) || visited.size > 200) continue;
+      visited.add(key);
+      const child: Found = {};
+      scanCode(hit.text, c, child, { file: hit.file, args: scriptArgs, cmd: /\.(?:cmd|bat)$/i.test(hit.file) });
+      const via = ` (via ${baseOf(hit.file)})`;
+      if (child.loose) out.loose = true;
+      if (child.gpuLaunch) {
+        out.gpuLaunch ??= child.gpuLaunch + via;
+        // A script whose every client is held to a rate answers here only for the environment it is given.
+        if (child.loose ? uncapped : envMarked) out.loadOrUncapped ??= `an uncapped/timing run${via}`;
+      } else exeRun();
+      if (child.loadOrUncapped) out.loadOrUncapped ??= child.loadOrUncapped + via;
+      // Given a client and holding an uncapped flag of its own: it runs one, however it builds the command.
+      else if (exeArg && isClientExePath(exeArg) && (!child.gpuLaunch || child.loose)) {
+        const texts = CODE_EXT.test(hit.file) ? [hit.text] : hit.text.replace(/\\\r?\n/g, ' ').split('\n');
+        if (texts.some((t) => CLIENT_ONLY_MARKER.test(withoutHeld(flat(t)).replace(/\$\w*/g, ''))) || CODE_VALUE_MARKER.test(hit.text)) out.loadOrUncapped ??= `an uncapped/frame-rate run of \`${exeBase}\`${via}`;
+      }
+    }
+  };
+
+  commands.forEach((c, i) => {
+    if (!c.seg) return;
+    judge(c, i);
+    keepMade(c, i);
+  });
 }
 
 /** A heredoc, the text before it on its line, and the rest of that line. */
@@ -548,29 +852,40 @@ function takeStoredText(cmd: string, written: Map<string, string>): string {
 }
 const HEREDOC_LEFT = /\b(?:cat|tee)\b[^\n]*<</;
 
+const MAX_SCRIPT_BYTES = 1_000_000;
+
 /** Detect game/FFU GPU launches and uncapped/load/bench runs in a shell command and its invoked scripts. */
 export function detectWorkload(
   cmd: string,
   o: { platform?: NodeJS.Platform; cwd?: string; env?: Record<string, string | undefined>; readFile?: (p: string) => string | undefined } = {},
 ): DetectedWorkload {
+  const platform = o.platform ?? process.platform;
   const readFile =
     o.readFile ??
     ((p: string) => {
       try {
-        return fs.readFileSync(p, 'utf8');
+        // A client is hundreds of megabytes and a script is not.
+        const stat = fs.statSync(p);
+        return stat.isFile() && stat.size <= MAX_SCRIPT_BYTES ? fs.readFileSync(p, 'utf8') : undefined;
       } catch {
         return undefined;
       }
     });
-  const out: DetectedWorkload = {};
+  const out: Found = {};
   const env = Object.fromEntries(Object.entries(o.env ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
   const written = new Map<string, string>();
-  scanText(takeStoredText(cmd, written), { cwd: o.cwd, env, readFile, written }, 0, new Set(), out, new Map());
+  // cygpath's `-m` is no commit message, whose text is taken out.
+  const said = cmd.replace(/\b(cygpath|wslpath)((?:\s+-\w+)*?)\s+-m\b/g, '$1$2 -w');
+  scanText(takeStoredText(said, written), { platform, dirs: o.cwd ? [o.cwd] : [], env, readFile, written }, 0, new Set(), out, new Map());
+  delete out.loose;
   return out;
 }
 
 const SCALE_GUIDANCE =
   'Measure on a permitted computer instead (call mcp__machine__timed_place or hand back to your orchestrator to move the run) and scale the numbers for this machine, labeling scaled numbers as estimates.';
+
+const HELD_GUIDANCE =
+  'A run that is not a measurement is allowed when it is held to a rate: `--vsync off --frame-cap 60` (the cap does nothing without `--vsync off`), written out where the client is started. To film, connect to a server: `--connect <addr> --clip out.mp4 --seconds <n>` paces itself.';
 
 /**
  * w9771: PreToolUse shell check for `noGpuWork`, `noLoadTests`, and post-refusal unticketed runs.
@@ -585,20 +900,22 @@ export function checkWorkBarsLaunch(
     benchRefusal?: () => BenchRefusalMark | undefined;
     ownHold?: () => string | undefined;
     readFile?: (p: string) => string | undefined;
+    /** Whose paths the command uses; this computer's unless a test says otherwise. */
+    platform?: NodeJS.Platform;
   },
 ): string | undefined {
   const bars = o.workBars?.();
   const refusal = o.benchRefusal?.();
   if (!bars?.noGpuWork && !bars?.noLoadTests && !refusal) return undefined;
 
-  const workload = detectWorkload(cmd, { cwd: o.cwd, env: o.env, readFile: o.readFile });
+  const workload = detectWorkload(cmd, { cwd: o.cwd, env: o.env, readFile: o.readFile, platform: o.platform });
   if (!workload.gpuLaunch && !workload.loadOrUncapped) return undefined;
 
   if (bars?.noGpuWork && workload.gpuLaunch) {
     return `Refused (w9771): this machine has noGpuWork ON (${bars.noGpuWork}). ${workload.gpuLaunch[0].toUpperCase()}${workload.gpuLaunch.slice(1)} cannot run here, even when the brief names this machine. ${SCALE_GUIDANCE}`;
   }
   if (bars?.noLoadTests && workload.loadOrUncapped) {
-    return `Refused (w9771): this machine has noLoadTests ON (${bars.noLoadTests}). ${workload.loadOrUncapped[0].toUpperCase()}${workload.loadOrUncapped.slice(1)} cannot run here, even when the brief names this machine. ${SCALE_GUIDANCE}`;
+    return `Refused (w9771): this machine has noLoadTests ON (${bars.noLoadTests}). ${workload.loadOrUncapped[0].toUpperCase()}${workload.loadOrUncapped.slice(1)} cannot run here, even when the brief names this machine. ${SCALE_GUIDANCE} ${HELD_GUIDANCE}`;
   }
   if (refusal && !o.ownHold?.()) {
     const what = workload.loadOrUncapped ?? workload.gpuLaunch!;
