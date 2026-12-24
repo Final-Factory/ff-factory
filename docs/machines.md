@@ -2427,7 +2427,11 @@ takes such work".
   - *Told instead.* While the request the work came from is open and its worker is on that computer, that worker is told
     (`foldersTold`) and nothing is filed. When its worker is on another computer, a request is filed that only saves the work
     and names the branch for that request.
-  - *A person decides* where no request is known, the workers in it were on several people's requests, the folder is one a folder request's own worker
+  - *A worker whose request is gone.* Closed requests leave the ledger after a week, so an older worker's is often not known. The
+    request is filed all the same, for the person that worker's own record names (`requestedBy`, `ranFor`, `ranGithubFor`; where they differ a person decides): it lists that
+    worker, says to find out first whose each piece is, and counts as untrusted, since whether the lost request was can no longer be told.
+  - *Held computers.* On one that is held, paused, drained or offline the sweep neither deletes nor retires a light folder.
+  - *A person decides* where no worker is known, the workers in it worked for several people or one not known, the folder is one a folder request's own worker
     left, or its request closed without clearing it. The folder stays and the dispatcher hears it
     once, also over restarts (`foldersAsked`).
   - *The worker* only reads the old folder (nothing new is allowed to it: a worker could always read there, and the write fences

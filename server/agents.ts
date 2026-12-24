@@ -117,7 +117,7 @@ import { activityLine, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
 import { EVEN_MARGIN, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
-import { drainOf, newDrain, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
+import { drainOf, newDrain, drainHold, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
 import { PAUSED_STATE } from '../shared/availability.ts';
 import { movedAwayMode, movedAwayVerdict, type HeirFacts, type MovedAwayFacts } from './movedAwayEnforce.ts';
@@ -1189,12 +1189,17 @@ export class Agents {
     reap.unref?.();
     this.ticks.push(reap);
     // w640: a sandbox is not held for a worker whose check-in is far off; it is placed again when it resumes.
+    const held = (id: string) => {
+      if (!machines.isOnline(id)) return `${id} is offline`;
+      const drain = drainOf(store.machines.get(id));
+      return holdReason(id, this.placement(false)) ?? (drain && `${id} is ${drainHold(drain)}`);
+    };
     this.folderSaves = new FolderSaves({
       work: () => store.work.values(),
       sessions: () => store.sessions.values(),
       mode: () => this.cfg.folderSaves,
       now: () => Date.now(),
-      held: (id) => (machines.isOnline(id) ? holdReason(id, this.placement(false)) : `${id} is offline`),
+      held,
       person: (w) => personForWork(this.cfg, w),
       file: (r) => this.orchestrators.fileFolderSave(r),
       tell: (w, sid, text) => this.orchestrators.tellFolderWorker(w, sid, text),
@@ -1242,6 +1247,7 @@ export class Agents {
         return (m && poolSettingsOf(m)?.maxAgentsPerSandbox) || 2;
       },
       light: (id) => machines.offersLight(id),
+      held,
       makeLight: (id, why) => machines.createLightFolder(id, why),
       dropLight: (id, sb) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb)),
       lightSaving: () => this.folderSaves.standings(),

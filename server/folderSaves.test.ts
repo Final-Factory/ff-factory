@@ -73,7 +73,7 @@ test('w10896: a finished request\'s unsaved work gets one request, for its perso
   const k = saves([item('w5')]);
   assert.match(k.f.kept('pc', folder(), refusal()).why, /w901 was filed to see to it$/);
   const r = k.filed[0]!;
-  assert.deepEqual([r.machine, r.folder, r.mark, r.session, r.from.id, r.untrusted], ['pc', 'agent1', MARK, 's1', 'w5', false]);
+  assert.deepEqual([r.machine, r.folder, r.mark, r.session, r.from?.id, r.untrusted], ['pc', 'agent1', MARK, 's1', 'w5', false]);
   for (const has of ['pc/agent1', '/sb/agent-work/agent1', 'worker s1', 'w5', 'r/notes.md (12 bytes)', clearedLine('pc', 'agent1', MARK)]) assert.ok(r.brief.includes(has), has);
   assert.match(k.f.kept('pc', folder(), refusal()).why, /w901 is on it$/);
   assert.match(k.f.kept('pc', folder(), refusal(MARK2)).why, /w901 is on it$/, 'nor while its state changes');
@@ -142,19 +142,49 @@ test('w10896: no worker is sent where nobody, several people or a folder request
     assert.equal(k.filed.length + k.told.length, 0);
     return said.why;
   };
-  assert.match(none([]), /no request is known/);
+  assert.match(none([], []), /no worker is known that used it.*a person decides$/);
+  assert.match(none([]), /a person who is not known \(worker s1\).*a person decides$/);
+  assert.match(none([], [session('s1', { ranFor: 'ben' }), session('s2', { requestedBy: LOTH })]), /several people/);
   assert.match(none([item('w5'), item('w6', { sessionIds: ['s2'], requestedBy: BEN })], [session('s1'), session('s2')]), /several people .*a person decides$/);
   assert.match(none([item('w5'), item('w6', { requestedBy: BEN })]), /several people \(w5, w6\).*a person decides$/, 'two people\'s requests, one worker');
   assert.match(none([item('w5'), item('w6', { sessionIds: [], movedOff: { s1: iso(NOW - 30 * HOUR) }, requestedBy: BEN })]), /several people/, 'one it was moved off');
-  assert.match(none([item('w5')], [session('s1'), session('s2')]), /a worker used it whose request is not known/);
+  assert.match(none([item('w5')], [session('s1'), session('s2')]), /a person who is not known \(w5, worker s2\)/);
+  assert.match(none([item('w5')], [session('s1'), session('s2', { requestedBy: BEN })]), /several people \(w5, worker s2\)/);
+  assert.match(none([item('w5')], [session('s1'), session('s2', { requestedBy: LOTH, ranFor: BEN.userId })]), /several people/, 'its own record names two');
+  assert.match(none([], [session('s1', { requestedBy: LOTH, ranFor: LOTH.userId, ranGithubFor: BEN.userId })]), /several people/);
   assert.match(none([item('w5', { folderSave: { machine: 'pc', folder: 'agent4', mark: MARK2, session: 'x' } })]), /itself sent to save a folder/);
-  assert.match(none([item('w5')], [session('s1', { lastActivityAt: iso(NOW - 60 * HOUR) })]), /no request is known/, 'an earlier folder of the same id');
+  assert.match(none([item('w5')], [session('s1', { lastActivityAt: iso(NOW - 60 * HOUR) })]), /no worker is known/, 'an earlier folder of the same id');
   assert.match(none([item('w5')], undefined, { mode: 'warn' }), /would be filed$/);
   assert.doesNotMatch(none([item('w5')], undefined, { mode: 'off' }), /w5/);
   assert.deepEqual([undefined, 'on', 'off', 'warn', 'x'].map(folderSavesMode), ['on', 'on', 'off', 'warn', 'warn']);
   const plain = saves([item('w5')]);
   assert.deepEqual(plain.f.kept('pc', folder(), 'delete refused: a remote did not answer'), { why: 'delete refused: a remote did not answer' });
   assert.equal(plain.filed.length, 0);
+});
+
+test('w10896: an earlier worker whose request left the ledger does not stop the request: it is named, and the work counts as untrusted', () => {
+  const old = session('s2', { title: 'Inserter model', requestedBy: LOTH, lastActivityAt: iso(NOW - 30 * HOUR) });
+  const k = saves([item('w5')], [session('s1'), old]);
+  assert.match(k.f.kept('pc', folder(), refusal()).why, /w901 was filed to see to it$/);
+  const r = k.filed[0]!;
+  assert.deepEqual([r.from?.id, r.session, r.requestedBy, r.untrusted], ['w5', 's1', LOTH, true]);
+  for (const has of ['worker s2 ("Inserter model")', 'no longer in the ledger', 'find out whose each piece is', 'read_work w5', 'finish it here', clearedLine('pc', 'agent1', MARK)]) assert.ok(r.brief.includes(has), has);
+
+  const gone = saves([], [old]);
+  assert.match(gone.f.kept('pc', folder(), refusal()).why, /w901 was filed/);
+  assert.deepEqual([gone.filed[0]!.from, gone.filed[0]!.session, gone.filed[0]!.requestedBy, gone.filed[0]!.untrusted], [undefined, 's2', LOTH, true]);
+  assert.match(gone.filed[0]!.title, /from worker s2/);
+  assert.doesNotMatch(gone.filed[0]!.brief, /undefined/);
+
+  const open = saves([item('w5', { status: 'active' })], [session('s1'), old]);
+  open.f.kept('pc', folder(), refusal());
+  assert.equal(open.told.length, 0, 'what may be another worker\'s is not put on an open request\'s worker');
+  assert.match(open.filed[0]!.brief, /Do not finish or merge that[^]*Then decide on the rest from evidence/);
+
+  const many = saves([], Array.from({ length: 40 }, (_, i) => session(`s${i}`, { requestedBy: LOTH, title: 'x'.repeat(300) })));
+  many.f.kept('pc', folder(), refusal(MARK, Array.from({ length: 40 }, (_, i) => `${i} ${'x'.repeat(230)}`)));
+  assert.ok(many.filed[0]!.brief.length < 8000);
+  assert.match(many.filed[0]!.brief, /- and 35 more\n/);
 });
 
 test('w10896: work of an untrusted source stays untrusted, and a long list never cuts off the line that clears the folder', () => {
@@ -237,7 +267,7 @@ test('w10896: a folder that cannot be checked for a day after its work ended is 
   assert.equal(kept(ended + UNCHECKED_ASK_MS + 1, 'delete refused: a program runs in it').person, undefined);
 });
 
-function sweep(sessions: SessionInfo[], work: WorkItem[], drop: (cleared?: string) => Promise<unknown>, o: { file?: () => never } = {}) {
+function sweep(sessions: SessionInfo[], work: WorkItem[], drop: (cleared?: string) => Promise<unknown>, o: { file?: () => never; hold?: () => string | undefined } = {}) {
   const k = saves(work, sessions, o);
   const reports: string[] = [];
   const machine = { id: 'pc', online: true, sandboxes: [folder()] } as unknown as Machine;
@@ -245,10 +275,10 @@ function sweep(sessions: SessionInfo[], work: WorkItem[], drop: (cleared?: strin
   let now = NOW;
   const p = new PlaceAgain({
     sessions: () => sessions, machine: () => machine, machines: () => [machine], isLive: () => false, online: () => true, unityHolders: () => [],
-    workOver: (s: SessionInfo) => (work.some((w) => w.sessionIds.includes(s.id) && w.status !== 'done') ? undefined : 'its request is closed'),
+    workOver: (s: SessionInfo) => (work.some((w) => w.sessionIds.includes(s.id) && w.status !== 'done') || !work.some((w) => w.sessionIds.includes(s.id)) ? undefined : 'its request is closed'),
     keepLive: () => undefined, queued: () => true, stopLive: () => undefined, stopEditor: async () => undefined, switchBranch: async () => ({ notes: [] }),
     save: () => undefined, saveMachine: () => undefined, note: () => undefined, report: (x: string) => void reports.push(x), drain: () => undefined, now: () => now,
-    agentOnly: () => true, seats: () => 2, light: () => true, makeLight: async () => folder(),
+    agentOnly: () => true, seats: () => 2, light: () => true, held: () => o.hold?.(), makeLight: async () => folder(),
     dropLight: async (_m: string, id: string) => {
       const { cleared } = k.f.standing('pc', id);
       drops.push(cleared);
@@ -318,6 +348,18 @@ test('w10896: a person hears of a folder first kept for something else, and once
   assert.match(k.reports[1]!, /a person decides$/);
 });
 
+test('w10896: on a held computer the sweep asks for no delete until the hold is lifted', async () => {
+  let hold: string | undefined = 'pc is on hold (low battery)';
+  const k = sweep([session('s1')], [item('w5')], async () => undefined, { hold: () => hold });
+  await k.tick();
+  await k.tick(LIGHT_RETRY_MS + 1);
+  assert.deepEqual([k.drops.length, k.filed.length, k.reports.length], [0, 0, 0]);
+  k.work.length = 0;
+  hold = undefined;
+  await k.tick(1000);
+  assert.equal(k.drops.length, 1, 'also when its closed request left the ledger during the hold');
+});
+
 test('w10896: a request that cannot be filed leaves the folder, reported, and is not tried each minute', async () => {
   const k = sweep([session('s1')], [item('w5')], async () => {
     throw new Error(refusal());
@@ -358,6 +400,18 @@ test('w10896: the request filed runs on that computer, for the person and on the
   assert.match(store.work.get(w.id)!.done!.s9!.text!, /Folder cleared[^]*DONE/);
   store.putWork({ ...store.work.get(w.id)!, status: 'done' });
   assert.deepEqual(fs1.standing('pc', 'agent1'), {}, 'its newer DONE does not say so again');
+});
+
+test('w10896: with its request gone from the ledger, one is filed for the person its worker ran for', async (t) => {
+  const { store, agents } = await setupOnMachine(t);
+  store.putSession(session('s1', { requestedBy: BEN }));
+  assert.match((agents as unknown as { folderSaves: FolderSaves }).folderSaves.kept('pc', folder(), refusal()).why, /was filed to see to it$/);
+  const w = [...store.work.values()].find((x) => x.folderSave)!;
+  store.putMachine({ ...store.machines.get('pc')!, drain: { at: iso(NOW), by: LOTH, why: 'moving house' } as unknown as Machine['drain'] });
+  store.putWork({ ...w, status: 'cancelled', folderSave: undefined });
+  const drained = (agents as unknown as { folderSaves: FolderSaves }).folderSaves.kept('pc', folder(), refusal());
+  assert.match(drained.why, /no worker is sent while pc is held \(pc is drained/);
+  assert.deepEqual([w.requestedBy, w.relatedIds, w.source?.untrusted, w.approval?.state], [BEN, [], true, 'approved']);
 });
 
 /** Light folder agent1 of a real store, a clone `r` in it, whose remote is a bare repository read as a network one. */
