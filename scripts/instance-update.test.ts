@@ -1523,3 +1523,61 @@ test('w11104: no file is swapped while the failed start cannot be ended; the nex
   assert.equal(w.head.demo, A);
   assert.equal(s.rolling, undefined);
 });
+
+test('w11104: cells that cannot be stopped are started again at once; the commit is not marked bad, for them or for others', async () => {
+  const w = world(['demo', 'lens', 'wing']);
+  const s = stableState(w.root);
+  const stop = w.d.stop;
+  const start = w.d.start;
+  let broken = true;
+  let ignored = 0;
+  w.d.stop = async (i) => {
+    await stop(i); // its processes are ended, and then the stop gives an error
+    if (broken) throw new Error('PowerShell exit 1: ');
+  };
+  // The first Start after the stop does nothing, as Lens Scout's on 2026-12-24.
+  w.d.start = (i) => {
+    if (broken && !(ignored++ % 2)) return void w.calls.push(`${i.name}: start ignored`);
+    start(i);
+  };
+  w.d.look = (i) => ({ count: w.up[i.name] ? 2 : 0, work: 1 });
+  for (const n of ['demo', 'lens']) {
+    const t0 = w.d.now();
+    const r = await tick(w.list, s, w.d);
+    assert.equal(r.failed, n, 'the batch stops for this pass');
+    assert.ok(w.up[n] && w.head[n] === A, `${n} runs on its old commit when the pass ends`);
+    assert.ok(w.d.now() - t0 < 6 * 60_000);
+    assert.equal(s.deferred?.[n].to, B);
+  }
+  assert.ok(!w.calls.some((c) => c.includes('checkout')), 'no file was swapped');
+  assert.deepEqual([s.failed, [...w.off], s.alerts, s.rolling], [{}, [], undefined, undefined]);
+  assert.match(w.log.join('\n'), /lens: it does not answer on aaaaaaaaa after the failed stop \(none of its start is running\): starting it again \(restart 1 of 3\)[\s\S]*lens: it answers on aaaaaaaaa again; it was offline/);
+  assert.doesNotMatch(w.log.join('\n'), /verified bad commit/);
+
+  broken = false;
+  assert.deepEqual((await tick(w.list, s, w.d)).rolled, ['wing'], 'the third cell takes the same commit');
+  w.advance(61);
+  assert.deepEqual((await tick(w.list, s, w.d)).rolled, ['demo', 'lens'], 'and so do the first two after their wait');
+});
+
+test('w11104: after a failed stop, a portal that still answers and then exits is started again; one that never comes up raises an ALERT', async () => {
+  for (const comesUp of [true, false]) {
+    const w = world(['demo']);
+    const s = stableState(w.root);
+    let starts = 0;
+    let exitAt = Infinity;
+    w.d.stop = async () => {
+      if (!starts) exitAt = w.d.now() + 10_000;
+      throw new Error('pid 123 still listens on :9000');
+    };
+    w.d.start = () => void (starts++, starts > 1 && comesUp && (exitAt = Infinity));
+    const health = w.d.health;
+    w.d.health = async (url) => (url === LEAD || w.d.now() < exitAt ? health(url) : undefined);
+    await tick(w.list, s, w.d);
+    assert.equal(starts, comesUp ? 2 : 4);
+    assert.match(w.log.join('\n'), /it answered, then stopped/);
+    assert.deepEqual(s.failed, {});
+    if (comesUp) assert.equal(s.alerts, undefined);
+    else assert.match(s.alerts?.demo ?? '', /does not answer after the roll; a person must look/);
+  }
+});

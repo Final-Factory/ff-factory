@@ -149,6 +149,33 @@ test('a portal whose shell is gone is found by its folder', { skip }, async () =
   assert.ok(!alive(c.pid('portal.pid')));
 });
 
+test('ending a list with processes that already exited is no error, first, last or alone, and ends the live one', async () => {
+  const idle = () => {
+    const p = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+    started.push(p);
+    return p;
+  };
+  const [goneA, live, goneB] = [idle(), idle(), idle()];
+  const listed = (c: ChildProcess) => listProcs().find((p) => p.pid === c.pid)!;
+  const [a, b, c] = [listed(goneA), listed(live), listed(goneB)];
+  assert.ok(a && b && c, 'all three are listed');
+  for (const p of [goneA, goneB]) p.kill('SIGKILL');
+  await until('two to exit', () => [goneA, goneB].every((p) => p.exitCode !== null || p.signalCode !== null));
+  endProcs([a, b, c]);
+  await until('the live one to end', () => live.exitCode !== null || live.signalCode !== null);
+  endProcs([a]);
+});
+
+test('an error from ending a process does not fail the stop: the next listing decides', async () => {
+  const c: Cell = { name: 'x', dir: '/c/x', app: '/c/x/app' };
+  let all = [P(10, 1, 'bash', 'bash /c/x/start-portal.sh')];
+  let now = 0;
+  const log: string[] = [];
+  const d: TreeDeps = { list: () => all, end: () => { all = []; throw new Error('PowerShell exit 1: '); }, sleep: async (ms) => void (now += ms), now: () => now, log: (l) => log.push(l), pid: 1 };
+  assert.equal(await endStart(c, [c], d), 1);
+  assert.match(log.join('\n'), /gave an error \(PowerShell exit 1: \); looking again/);
+});
+
 test('Windows: a start below Normal priority is raised to Normal, one at Normal is left alone', { skip: win ? skip : 'Windows only' }, async () => {
   const c = cell('slow');
   await startCell(c);

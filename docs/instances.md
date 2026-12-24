@@ -52,10 +52,15 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
      process is the cell's by the nearest process above it that runs `<dir>/start-portal.sh`, or that is a node running
      `server/index.ts` from the cell's app folder (by its path or its working folder). Agent hosts, daemons and the updater
      are never part of it, nor is another cell's start. Each is ended by pid and start time, and a new listing must show none
-     left (2 minutes at most). A portal whose folder cannot be read may be any cell's: nothing is ended, no file is swapped,
+     left (2 minutes at most); only that listing decides, not an error from ending one that had already exited. A portal whose folder cannot be read may be any cell's: nothing is ended, no file is swapped,
      and the log says why. Before that, a stop looked only for the listener on the port: on 2026-12-24 on BEAST, Light Tree's
      new portal was still loading when it was rolled back, was not found, and died on modules of two commits (`SyntaxError:
      ... does not provide an export named 'sleepsInLine'`).
+   - **A stop that fails leaves the cell on its old version, running (w11104):** no file was changed, so its task is started at
+     once and the updater waits until it answers, and still does 30 seconds later. If not, it is started again at most 3
+     times, each logged, then an ALERT. A start of which nothing runs in two looks a minute apart is started again without
+     waiting `healthMinutes`. The commit is not marked failed: the cell waits `retryMinutes`, and the batch stops for this
+     pass. On 2026-12-24 on BEAST two failed stops, both the updater's own fault, had marked a good commit as bad for all cells.
    - **Update:** `git checkout --detach <target>`, the staged install renamed into place (below), `data/update.result.json`.
    - **The staged install goes in by rename (w10862, `scripts/instance/staged.ts`):** `node_modules`, `web/node_modules` and
      `web/dist` are renamed from `<app>-staging` into the app folder, and the old ones out to `<app>-aside/<commit>/`, so no
