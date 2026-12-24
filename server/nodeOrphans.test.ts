@@ -239,6 +239,6 @@ test('w11174: a folder a program runs in is kept, with the pid and the program',
 
 test('w11174: a check\'s own pipeline is not a program in the folder', () => {
   const sh = 'bash -c ff-leftovers check /x/agent6 | head';
-  const procs = [{ pid: 10, ppid: 1, cmd: sh }, { pid: 11, ppid: 10, cmd: sh }, { pid: 12, ppid: 10, cmd: 'node leftovers.ts check /x/agent6' }, { pid: 13, ppid: 10, cmd: 'node /x/agent6/a.ts' }];
+  const procs = [{ pid: 10, ppid: 1, cmd: sh }, { pid: 14, ppid: 11, cmd: sh }, { pid: 11, ppid: 10, cmd: sh }, { pid: 12, ppid: 10, cmd: 'node leftovers.ts check /x/agent6' }, { pid: 13, ppid: 10, cmd: 'node /x/agent6/a.ts' }];
   assert.deepEqual(slotProcList(procs, 12).map((p) => p.pid), [13]);
 });

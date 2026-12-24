@@ -1598,7 +1598,15 @@ export function slotProcList(procs: Proc[], self: number, callers: number[] = []
     pid = by.get(pid)?.ppid;
   }
   // w11174: a pipeline's other subshells (`ff-leftovers check <path> | head`) carry their shell's own command line, path included.
-  return procs.filter((p) => !skip.has(p.pid) && !(skip.has(p.ppid) && p.cmd === by.get(p.ppid)?.cmd));
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const p of procs) {
+      if (skip.has(p.pid) || !skip.has(p.ppid) || p.cmd !== by.get(p.ppid)?.cmd) continue;
+      skip.add(p.pid);
+      grew = true;
+    }
+  }
+  return procs.filter((p) => !skip.has(p.pid));
 }
 
 /** The player slots' context for `folders`, `check` and `remove-slot` (w2796): this host, live pids and the running processes' command lines. */
