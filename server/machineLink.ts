@@ -146,7 +146,11 @@ export class UpdateBundles {
     // One left by a portal that stopped in the middle; making a bundle takes minutes at most.
     for (const n of fs.readdirSync(this.dir).filter((x) => x.startsWith('rollback-'))) {
       const old = path.join(this.dir, n);
-      if (Date.now() - (fs.statSync(old, { throwIfNoEntry: false })?.mtimeMs ?? Date.now()) > 60 * 60_000) fs.rmSync(old, { recursive: true, force: true });
+      try {
+        if (Date.now() - fs.statSync(old).mtimeMs > 60 * 60_000) fs.rmSync(old, { recursive: true, force: true });
+      } catch {
+        // Held by another program: a leftover never stops a rollback.
+      }
     }
     const dir = fs.mkdtempSync(path.join(this.dir, 'rollback-'));
     try {
@@ -156,7 +160,11 @@ export class UpdateBundles {
       fs.writeFileSync(path.join(dir, 'HEAD'), `${commit}\n`);
       await fn(dir);
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // The bundle is made all the same; the next one removes it.
+      }
     }
   }
 

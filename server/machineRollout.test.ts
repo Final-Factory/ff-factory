@@ -1509,3 +1509,45 @@ test('w11146: a rollback that goes through after a look that passed is recorded,
   assert.equal(r.state.machines.beast.rollback, 'ok');
   assert.match(w.told.at(-1)!.text, /- beast: FAILED: .*its rollback to 1111111aa went through/);
 });
+
+test('w11146: a portal that restarts during a rollback does not send the failed code again: the second look settles it', async () => {
+  for (const wentBack of [true, false]) {
+    let checks = 0;
+    const m = mac('beast', { daemon: (wentBack ? OLD : NEW).slice(0, 7), linkRun: () => ({ throws: 'nothing may be sent' }), smoke: () => (checks++, { ok: true, durationMs: 1 }) });
+    const w = world([m], { tools: false });
+    fs.writeFileSync(path.join(w.dir, ROLLOUT_FILE), JSON.stringify({ sha: NEW, verified: { beast: OLD }, machines: { beast: { status: 'ok', checkDue: true, smoke: { ok: false, error: 'broken' } } } }));
+    const r = w.make();
+    await r.tick();
+    assert.equal(r.state.machines.beast.status, 'failed');
+    w.advance(6 * 60_000);
+    await r.tick();
+    assert.equal(r.state.machines.beast.status, wentBack ? 'failed' : 'ok');
+    assert.equal(r.state.machines.beast.rollback, wentBack ? 'ok' : undefined);
+    assert.equal(checks, wentBack ? 0 : 1);
+    assert.equal(w.linkCalls.length, 0);
+  }
+});
+
+test('w11146: a check made again after a restart waits for a timed run and for newer portal code, forgets an old full disk, and a machine found back on its old commit later is not called updated', async () => {
+  let checks = 0;
+  const m = mac('beast', { daemon: NEW.slice(0, 7), timed: 'a timed run', linkRun: () => ({ throws: 'nothing may be sent' }), smoke: () => (checks++, { ok: true, durationMs: 1 }) });
+  const w = world([m], { tools: false });
+  fs.writeFileSync(path.join(w.dir, ROLLOUT_FILE), JSON.stringify({ sha: NEW, verified: { beast: OLD }, machines: { beast: { status: 'ok', checkDue: true, diskFull: { at: '2026-10-10T17:00:00Z', retries: 0 } } } }));
+  const r = w.make();
+  await r.tick();
+  assert.equal(checks, 0, 'a timed run holds it');
+  m.timed = undefined;
+  w.advance(5 * 60_000);
+  w.host.portalCommit = async () => 'd'.repeat(40);
+  await r.tick();
+  assert.equal(checks, 0, 'the portal runs newer code');
+  w.host.portalCommit = async () => NEW;
+  await r.tick();
+  assert.equal(checks, 1);
+  assert.equal(r.state.machines.beast.status, 'ok');
+  assert.equal(r.state.machines.beast.diskFull, undefined);
+  m.daemon = OLD.slice(0, 7);
+  await r.tick();
+  assert.equal(r.state.machines.beast.status, 'failed');
+  assert.equal(r.state.machines.beast.rollback, 'ok');
+});

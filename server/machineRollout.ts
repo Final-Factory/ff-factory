@@ -376,7 +376,12 @@ export class MachineRollout {
     if (saved && typeof saved === 'object' && saved.machines) this.state = saved;
     // A run the last portal was in the middle of is lost with it: the machine is looked at again (its daemon says where it is).
     for (const o of Object.values(this.state.machines)) {
-      if (o.status === 'updating' || o.checkDue) Object.assign(o, { status: 'pending', checkDue: true, note: 'the portal restarted during its update; looked at again' });
+      if (o.checkDue && o.smoke?.ok === false) {
+        // w11146: its check had failed and its rollback was under way: not sent the same code again; the second look settles it.
+        const why = 'the portal restarted during it';
+        Object.assign(o, { status: 'failed', rollback: 'failed', rollbackError: why, recheck: { at: new Date(this.now()).toISOString(), tries: 0 }, note: `Claude smoke check failed (${o.smoke.error ?? 'unknown error'}); its rollback was not seen through: ${why}` });
+        delete o.checkDue;
+      } else if (o.status === 'updating' || o.checkDue) Object.assign(o, { status: 'pending', checkDue: true, note: 'the portal restarted during its update; looked at again' });
       if (o.tools?.status === 'publishing') delete o.tools;
     }
   }
@@ -522,6 +527,16 @@ export class MachineRollout {
         } else if (!this.needsUpdate(m.id, sha)) {
           delete o.inFlight;
           if (o.checkDue && this.d.host.smokeClaude) {
+            // Not while a timed run holds the machine, nor once the portal runs newer code: its next rollout checks that.
+            const held = this.heldBack(m.id);
+            const portal = await this.d.host.portalCommit?.();
+            if (held || (portal && !sameCommit(portal, sha))) {
+              if (held) Object.assign(o, { note: held, held: true });
+              if (this.isCanary(m.id)) break;
+              continue;
+            }
+            delete o.held;
+            delete o.diskFull;
             // w11146: its update ended while the portal restarted: it counts once its check passes.
             Object.assign(o, { status: 'ok', after: this.d.host.daemon(m.id), note: undefined });
             await this.checkClaude(m, o, sha, o.before);
@@ -843,6 +858,7 @@ export class MachineRollout {
       ...(res.modelId ? { modelId: res.modelId } : {}),
       error: err,
     };
+    this.save(); // a portal that restarts during the rollback knows the check failed
     // w11146: to the commit the portal recorded for it, over the link and over ssh, whatever its daemon said it ran.
     const viaLink = this.viaLink(m.id);
     const to = this.verifiedOf(m.id);
@@ -921,9 +937,10 @@ export class MachineRollout {
     const c = o.recheck;
     const host = this.d.host;
     const old = this.verifiedOf(m.id);
-    if (o.firstCheck && o.status === 'ok' && old && !sameCommit(old, sha) && sameCommit(host.daemon(m.id), old)) {
-      // The rollback the portal had stopped waiting for went through after the look that passed.
-      Object.assign(o, { status: 'failed', rollback: 'ok', after: host.daemon(m.id), note: `Claude smoke check failed (${o.firstCheck}); it passed when looked at again, and then its rollback to ${old.slice(0, 9)} went through` });
+    if (o.status === 'ok' && !o.checkDue && o.smoke?.ok && !o.smoke.skipped && old && !sameCommit(old, sha) && sameCommit(host.daemon(m.id), old)) {
+      // A rollback the portal had stopped waiting for went through after the check that passed.
+      const first = o.firstCheck ? `Claude smoke check failed (${o.firstCheck}); it passed when looked at again, and then its rollback to ${old.slice(0, 9)} went through` : `it passed its check, and then went back to ${old.slice(0, 9)}`;
+      Object.assign(o, { status: 'failed', rollback: 'ok', after: host.daemon(m.id), note: first });
       for (const k of ['firstCheck', 'smoke', 'told'] as const) delete o[k];
       console.log(`machine rollout: ${m.id}: ${o.note}`);
       return;
@@ -1050,7 +1067,7 @@ export class MachineRollout {
       Object.assign(o, { status: 'failed', note: `${why}; the daemon is online (${host.daemon(m.id) ?? 'commit unknown'}) and keeps working` });
       return;
     }
-    if (to && !this.isLinkOnly() && !host.noSsh?.(m.id)) {
+    if (to && !sameCommit(to, sha) && !this.isLinkOnly() && !host.noSsh?.(m.id)) {
       try {
         const r = await host.ssh(m.target, this.installCommand(m, sha, to), this.lim.installMs);
         o.summary = [...(o.summary ?? []), ...installerSummary(`${r.stdout}\n${r.stderr}`).map((l) => `rollback: ${l}`)].slice(-18);
@@ -1256,7 +1273,7 @@ export class MachineRollout {
     const s = this.state;
     if (!s.sha) return;
     const entries = Object.entries(s.machines);
-    const settled = (o: MachineOutcome) => o.status !== 'pending' && o.status !== 'updating' && o.tools?.status !== 'publishing' && !o.held;
+    const settled = (o: MachineOutcome) => o.status !== 'pending' && o.status !== 'updating' && !o.checkDue && o.tools?.status !== 'publishing' && !o.held;
     const open = entries.filter(([, o]) => !settled(o));
     const graceOver = this.now() - Date.parse(s.verifiedAt ?? '') >= this.lim.graceMs;
     const tail = 'The deploy approval covers these updates; nothing is needed from anyone unless a line above says FAILED, NOT PUBLISHED or OFFLINE. Tell the user in a line if it does.';

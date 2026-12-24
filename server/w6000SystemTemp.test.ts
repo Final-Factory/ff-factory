@@ -159,6 +159,7 @@ const CENSUS: Record<string, [number, string]> = {
   'machine/sharedCaches.ts': [3, 'the fresh uv-warm folder lockUvWarmDir makes with mkdtemp beside the old one on macOS and Linux (w8101 r425); a comment: Unity\'s own fixed /tmp sockets (w5833, measured), which no TMPDIR moves; and the enforced uv warm\'s mkdtemp target (w8023), under <appDir>/uv-warm (else beside the cache), never the system temp'],
   'machine/unitySlots.ts': [1, 'unity-slot run --detach\'s log: the caller\'s TMPDIR or TEMP first (a worker\'s ffa-<session>), os.tmpdir() only as the last fallback'],
   'machine/writeLock.ts': [1, 'Linux write lock: /tmp create-only for Unity\'s fixed sockets (w5561), a fence rule, not a writer'],
+  'server/machineLink.ts': [1, "mkdtemp in the portal's data folder (<dataDir>/update-bundles): the scratch repository a rollback bundle is made in (w11146), removed after it"],
   'server/agentTools.ts': [1, 'mkdtemp in <root>/tools-medium (inside the root)'],
   'machine/runnerAdopt.ts': [1, 'mkdtemp in <root>/tmp-daemon (inside the root): a fresh stage for each ffu_runner_adopt run (w7725), removed after it'],
   'machine/leftovers.ts': [1, 'w9768: fenceRefusesRemove makes and at once removes an empty .ff-leftovers-probe- folder inside the DELETE row it is about to remove (a real write, since access() does not see the worker write fence); never the system temp'],
