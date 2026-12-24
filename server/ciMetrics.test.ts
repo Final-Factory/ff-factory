@@ -9,6 +9,7 @@ import {
   deriveMainBreaks,
   deriveWindowSnapshot,
   formatScoreboardText,
+  heldBackMs,
   percentile,
 } from './ciMetrics.ts';
 import { activeCiMetrics, CI_METRICS, formatMetricValue, metricChangeState } from '../shared/ciMetrics.ts';
@@ -173,6 +174,27 @@ test('classifyBreakCause separates all 4 w10154 break classes', () => {
     }),
     'gate-missed',
   );
+});
+
+test('held back: the gap after a cancelled gate counts, a gate replaced by a newer push does not (w10941)', () => {
+  const at = (hm: string) => `2026-12-23T${hm}:00Z`;
+  const run = (from: string, to: string | null, conclusion: string | null, attempt = 1, startedAt = from) => ({
+    attempt, conclusion, createdAt: at(from), startedAt: at(startedAt), completedAt: to && at(to),
+  });
+  const merged = Date.parse(at('20:00'));
+  const min = (runs: Parameters<typeof heldBackMs>[0]) => heldBackMs(runs, merged) / 60_000;
+  // Held back by the queue at 10:03, admitted at 15:03: 300 minutes.
+  assert.equal(min([run('10:00', '10:03', 'cancelled'), run('15:03', '15:30', 'success')]), 300);
+  // A newer push started its run before the old one ended.
+  assert.equal(min([run('10:00', '10:03', 'cancelled'), run('10:02', '10:30', 'success')]), 0);
+  // A failed gate is its worker's to fix, not held back.
+  assert.equal(min([run('10:00', '10:30', 'failure'), run('15:00', '15:30', 'success')]), 0);
+  // Two workflows cancelled together count the wait once.
+  assert.equal(min([run('10:00', '10:03', 'cancelled'), run('10:00', '10:03', 'cancelled'), run('11:03', '11:30', 'success')]), 60);
+  // A re-run keeps created_at, so its own start ends the wait.
+  assert.equal(min([run('10:00', '10:03', 'cancelled'), run('10:00', '12:30', 'success', 2, '12:03')]), 120);
+  // Merged with no later gate: up to the merge.
+  assert.equal(min([run('18:00', '19:00', 'cancelled')]), 60);
 });
 
 test('deriveWindowSnapshot, buildScoreboard, markers, and test_history queries work end-to-end', async () => {
@@ -419,6 +441,7 @@ test('deriveWindowSnapshot, buildScoreboard, markers, and test_history queries w
     const txt = formatScoreboardText(sb);
     assert.match(txt, /CI Scoreboard \(Final-Factory\/ffu\)/);
     assert.match(txt, /shared\/ciMetrics\.ts/);
+    assert.match(txt, /held back p50 0m \/ p90 0m/);
     assert.match(txt, /Before vs After PR #3001/);
 
     // Verify MCP query routes (uses allApart worker thread)

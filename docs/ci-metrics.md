@@ -13,7 +13,8 @@ Use the existing `test_history` tool:
 This single cheap query returns:
 - **Today (last 24 h)** vs **previous 7 days**, with absolute/percent change and status (`better` / `worse` / `flat`);
 - **Top causes by runner-hours** (main-break causes, cancellations, repeats, flaky reruns, broken-main failures, and step categories);
-- **PR speed breakdown** (median & p90 opened -> merged, split into runner wait, build, tests, reruns, and red-main wait);
+- **PR speed breakdown** (median & p90 opened -> merged, split into runner wait, held back, build, tests, reruns, and red-main wait). Held back is the time with no
+  gate going after one was cancelled: the CI queue holding the pull request back, or its worker not having pushed yet (w10941);
 - **Before / after comparison** when `compareDate: "2026-12-22"` or `comparePr: 3006` (plus optional `days: 3` for `±3d`) is passed;
 - **Recent trend markers** and (when `includeRetired: true`) retained history of retired metrics.
 

@@ -247,6 +247,8 @@ export interface SpeedBreakdown {
   mergedPrs: number;
   openedToMergedMin: { p50: number | null; p90: number | null; mean: number | null };
   runnerWaitMin: { p50: number | null; p90: number | null };
+  /** No gate going since one was cancelled: held back by the CI queue, or waiting for its worker (w10941). */
+  heldBackMin: { p50: number | null; p90: number | null };
   buildMin: { p50: number | null; p90: number | null };
   testsMin: { p50: number | null; p90: number | null };
   rerunsMin: { p50: number | null; p90: number | null };

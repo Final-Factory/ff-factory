@@ -41,6 +41,7 @@ function snap(overrides: Partial<CiWindowSnapshot> = {}): CiWindowSnapshot {
       mergedPrs: 40,
       openedToMergedMin: { p50: 16.0, p90: 55.0, mean: 24.0 },
       runnerWaitMin: { p50: 2.0, p90: 10.0 },
+      heldBackMin: { p50: 0, p90: 0 },
       buildMin: { p50: 8.0, p90: 16.0 },
       testsMin: { p50: 3.0, p90: 6.0 },
       rerunsMin: { p50: 0, p90: 12.0 },
