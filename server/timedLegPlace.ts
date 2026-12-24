@@ -323,13 +323,15 @@ export function pinnedLegHold(c: Computer, legs: readonly PinnedLeg[], takes: { 
   if (!first) return undefined;
   const games = held.filter((l) => l.kind === 'game').length;
   const ffus = held.filter((l) => l.ffu).length;
+  // w10898: an FFU leg with no build slot to take waits for that slot, and holds no agent slot meanwhile.
+  const seats = held.length - ffus + Math.min(ffus, c.ffuSlotsFree ?? ffus);
   const free = freeMemGB(c);
   const memFor = pinnedMemNeedGB(c) + games * GAME_CI_MEM_UNITY_GB;
   let what: string | undefined;
   if (takes.sandbox && games && c.freeSandboxes <= games) what = `next free sandbox (${c.freeSandboxes} free)`;
   else if (takes.ffu && ffus && c.ffuSlotsFree !== undefined && c.ffuSlotsFree <= ffus) what = `next free ffu build slot (${c.ffuSlotsFree} free)`;
   else if (takes.game && games && c.maxAgents - c.midTurn <= games) what = 'next agent slot';
-  else if (Math.min(c.maxAgents - c.midTurn, c.agentSeats ?? Infinity) <= held.length) what = 'next agent slot';
+  else if (seats && Math.min(c.maxAgents - c.midTurn, c.agentSeats ?? Infinity) <= seats) what = 'next agent slot';
   else if (takes.game && games && c.ciBusy && free !== undefined && free < memFor) what = `free RAM (${free.toFixed(1)} GB, ${memFor.toFixed(1)} GB needed for both)`;
   if (!what) return undefined;
   return `${c.id}'s ${what} is held for timed leg ${first.id} "${first.title.slice(0, 80)}" (${first.priority}, Queued since ${first.since.slice(11, 16)} UTC), which can run on no other computer${held.length > 1 ? ` (and ${held.length - 1} more pinned there)` : ''}: strict priority, then oldest first (w4620, w10795)`;

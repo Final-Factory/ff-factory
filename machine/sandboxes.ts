@@ -525,6 +525,8 @@ export class SandboxPool {
   /** Released sandboxes still to trim (the editor was up when the last agent left). */
   private readonly pendingTrim = new Set<string>();
   private disk: { level: DiskLevel; freeBytes?: number } = { level: 'ok' };
+  /** The free space when a look last asked for a report (diskGuard, w10898). */
+  private diskTold?: number;
   /** When each sandbox's editor was last stopped with the tool (its launches keep a holder's priority a while, w469). */
   private readonly stoppedAt = new Map<string, number>();
   /**
@@ -2071,7 +2073,10 @@ export class SandboxPool {
     const free = await this.d.freeBytes(fs.existsSync(s.root) ? s.root : path.dirname(s.root));
     const was = this.disk.level;
     const level = diskLevel(free === undefined ? undefined : free / GB, was, { warnFreeGB: s.diskWarnGB, criticalFreeGB: s.diskCriticalGB, hysteresisGB: 5 });
-    const changed = level !== was || (free !== undefined && Math.abs((this.disk.freeBytes ?? 0) - free) > GB);
+    // w10898: against the figure last told, not the last look's: a build that wrote under 1 GB between two looks was never told,
+    // so the portal kept m3's 39 GB while its builds filled the drive, and offered it for more.
+    const changed = level !== was || (free !== undefined && Math.abs((this.diskTold ?? 0) - free) > GB);
+    if (changed) this.diskTold = free;
     this.disk = { level, freeBytes: free };
     const gb = `${((free ?? 0) / GB).toFixed(0)} GB free on ${s.root}`;
     if (level !== was) {

@@ -617,9 +617,20 @@ export const ffuPlacedSince = (r: FfuSlotsReport | undefined, workers: readonly 
 
 /**
  * w7548: whether a computer's report shows an ffu build slot a new FFU worker can take now, or room to make one, that the
- * `placed` FFU workers started there since that report have not taken yet; false when unknown.
+ * `placed` FFU workers started there since that report have not taken yet; false when unknown. w10898: and false under the
+ * disk floor a new FFU worker needs (cargoShortOf), as start_agent refuses it: m3's free slot woke the dispatcher for FFU work
+ * that start_agent then refused for the disk.
  */
-export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number, warnGB?: number): boolean => !!r && !ffuSlotsFullOf(r, placed, freeBytes, warnGB);
+export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number, warnGB?: number): boolean =>
+  !!r && !cargoShortOf(freeBytes, warnGB) && !ffuSlotsFullOf(r, placed, freeBytes, warnGB);
+
+/**
+ * w10898: how many of `legs` FFU legs waiting for a computer could start there now: no more than its ffu build slots to take,
+ * none while its disk or its slots take no new FFU worker. One that cannot start waits for a build slot, not for an agent
+ * place, so it holds none against other work. A computer that reports no slots: all of them.
+ */
+export const ffuLegsStartable = (c: { cargoShort?: string; ffuSlotsFull?: string; ffuSlotsFree?: number }, legs: number): number =>
+  c.cargoShort || c.ffuSlotsFull ? 0 : Math.min(legs, c.ffuSlotsFree ?? legs);
 
 /** w7581: a worker that has waited long for an ffu slot on `from`, and the computers that have one to take now (`to`). */
 export interface FfuMoveOffer {
