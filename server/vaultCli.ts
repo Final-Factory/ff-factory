@@ -32,7 +32,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { setAppConfig } from './appConfig.ts';
 import { configPath, loadConfig } from './config.ts';
-import { enrolledMachines, issueMachineToken, machineTokensFile, revokeMachineToken } from './machineTokens.ts';
+import { enrolledMachines, issueMachineToken, revokeMachineToken } from './machineTokens.ts';
 import type { PlanUsage } from '../shared/types.ts';
 import { liveOnAccount, reservedCredentials } from './secrets.ts';
 import { clock, poolLabel, poolLimits } from './tokenPool.ts';

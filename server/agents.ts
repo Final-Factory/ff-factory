@@ -16,7 +16,7 @@ import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
-import { createSdkMcpServer, tool, tool as sdkTool, type Options } from '@anthropic-ai/claude-agent-sdk';
+import { createSdkMcpServer, tool as sdkTool, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { unityInstanceName } from '../shared/unityInstance.ts';
 import { FFBOX_LOGS, describeConfig, describeLogs, describeQuery, describeRunFile, ffboxLogsArgs, ffboxRunArgs, type ProviderManager } from './providers.ts';
@@ -32,7 +32,6 @@ import { FfboxSymbolUploads, describeSymbolUpload } from './ffboxUrgentSymbols.t
 import { postAsMax, postImages } from './ffboxPost.ts';
 import { setFfboxConfig } from './ffboxConfig.ts';
 import type { MaxManager } from './max.ts';
-import { maxEnv } from './maxEvents.ts';
 import { groupIntake } from '../shared/intake.ts';
 import { gameName } from '../shared/reportGames.ts';
 import { describeAutoIntake } from './ffboxAutoIntake.ts';
@@ -53,11 +52,11 @@ import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
 import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts';
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
-import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorGeminiModel, geminiChoiceOf, geminiModelIdOf, withModelPref } from './modelPrefs.ts';
+import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorGeminiModel, geminiModelIdOf, withModelPref } from './modelPrefs.ts';
 import { handOffText, healMessages, unansweredMessages } from './conversationHeal.ts';
 import { DEFAULT_RESET_OFFSET_HOURS, LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_ENGINES, MODEL_LIST_KINDS, quotaScorePerDay, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelEngine, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
 import { usable as poolViewUsable } from './tokenPool.ts';
-import { PoolHeldError, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
+import { PoolHeldError, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { ghRpc } from './ghThrottleHub.ts';
@@ -76,7 +75,7 @@ const RESCUE_WARN_MS = 60_000;
 /** w6998, the w7016 review L5: a rescue still pending after this long is given up (its checkouts have long moved on). */
 const RESCUE_MAX_AGE_MS = 7 * 86_400_000;
 const LIVE_STATE = z.enum(WORK_LIVE_STATES as unknown as [WorkLiveState, ...WorkLiveState[]]);
-import { ROOT, agentProviderFor, branded, claudeAiConnectorsFor, configPath, isPortalOnlyHub, privacyGuardsOn, projectBrief, projectOf, connectorEnv, ownerLine, pinnedVaultEntry, publicIdentityLine, publicIdentityOf, type Config, hostSoftFreeGB, type HostGuardConfig } from './config.ts';
+import { ROOT, agentProviderFor, branded, claudeAiConnectorsFor, configPath, isPortalOnlyHub, privacyGuardsOn, projectBrief, projectOf, connectorEnv, ownerLine, publicIdentityLine, publicIdentityOf, type Config, hostSoftFreeGB, type HostGuardConfig } from './config.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
 import { MachineRollout, ROLLOUT_LIMITS, timedRunText } from './machineRollout.ts';
 import { OWNER_ONLY_KEYS, SETTABLE_KEYS, readBackSetting, setAppConfig } from './appConfig.ts';
@@ -89,7 +88,7 @@ import { isLightId } from '../machine/lightFolders.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
 import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
 import { ciRunnersText } from './ciRunners.ts';
-import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, settingSays, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
+import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
 import { lightCapOf } from './lightCap.ts';
 import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
@@ -111,7 +110,7 @@ import { EVEN_MARGIN, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyRe
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
 import { drainOf, newDrain, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
-import { PAUSED_STATE, needsAwayText } from '../shared/availability.ts';
+import { PAUSED_STATE } from '../shared/availability.ts';
 import { movedAwayMode, movedAwayVerdict, type HeirFacts, type MovedAwayFacts } from './movedAwayEnforce.ts';
 import { moveRescueMode, pendingRescueText, rescueFoundWork, rescueText } from './moveRescue.ts';
 import { MOVE_AFTER_MS, MoveGuard, NONE_MARK, ROOM_WAIT, briefOf, holdMoves, homeWait, moveDecision, movedPrompt, stayLine, warmWait, type MoveFacts } from './resumeMove.ts';
@@ -119,7 +118,7 @@ import { playHolds, playLine } from '../shared/personPlay.ts';
 import { sandboxUseText, unitySlotsLine } from '../shared/fleet.ts';
 import { resumeWhereLine, stopWhereLine, type BeforeSend } from './resumeWhere.ts';
 import { isMidTurn, midTurnRefusal, othersMidTurn, snapshotOf, type OptionsFactory, type QueuedSend, type SessionHandle, type SessionManager, type TurnEndMeta } from './sessions.ts';
-import { FLAG_LABEL, SET_BLOCKER_KINDS, WORK_BLOCKER_KINDS, WORK_OPEN, WORK_PRIORITIES, asWorkPriority, priorityIndex, atLeast, benchRank, raiseOne, type WorkBlockerKind, type WorkSource, type BenchPriority, type BenchGrant, type BenchAway, type AttachmentRef, type DeliveredAttachment, type ImageInput, type PermissionMode, type Requester, type Sandbox, type SessionInfo, type TranscriptEvent, type WorkItem, type WorkPriority, type WorkStatus } from '../shared/types.ts';
+import { FLAG_LABEL, SET_BLOCKER_KINDS, WORK_OPEN, WORK_PRIORITIES, asWorkPriority, priorityIndex, atLeast, benchRank, type WorkBlockerKind, type WorkSource, type BenchPriority, type BenchGrant, type BenchAway, type AttachmentRef, type DeliveredAttachment, type ImageInput, type PermissionMode, type Requester, type SessionInfo, type TranscriptEvent, type WorkItem, type WorkPriority, type WorkStatus } from '../shared/types.ts';
 import { attachmentForMachine, publicRef, publishableFile, publishedFilesBlock, uploadForMachine, type AttachmentStore } from './attachments.ts';
 import type { TimedDelivery, TimedRuns } from './timedRuns.ts';
 import type { LabFixtures } from './labFixtures.ts';
@@ -146,7 +145,7 @@ import { readableConfigFiles } from './configMigration.ts';
 import { conditionalLine, HELD_MARK } from '../shared/conditional.ts';
 import { personMessageView } from '../shared/personMessage.ts';
 import { approvedMark, countGrant, liveGrant } from './benchGrants.ts';
-import { FFBOX_CONVERSATION_DEFAULT_TURNS, FFBOX_REPORTS_DEFAULT, LIST_CARD_NOTE, LIST_WORK_LOG_TAIL, SANDBOX_DETAIL_CHARS, SESSION_REQUESTS_TOP, clip, keyList, logLines } from './toolOutput.ts';
+import { FFBOX_CONVERSATION_DEFAULT_TURNS, LIST_CARD_NOTE, LIST_WORK_LOG_TAIL, SANDBOX_DETAIL_CHARS, SESSION_REQUESTS_TOP, clip, keyList, logLines } from './toolOutput.ts';
 import { findingsLines } from './findings.ts';
 import { SpendStore, buildReport, costLine, renderReport, renderRequest, renderSession } from './spend.ts';
 import { spendExport, type ExportArgs } from './spendExport.ts';
@@ -161,7 +160,7 @@ import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { barredWorkOf, buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isCargoRepo, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { barredWorkOf, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
@@ -285,9 +284,6 @@ const wrap =
 
 const PERMISSION_MODES = ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'auto'] as const;
 
-/** Where an agent works, for labels: a machine (its standing agents) or a machine sandbox. */
-type Where = { machineId?: string; machineSandbox?: string };
-
 const BUSY_STATUS = new Set(['running', 'starting', 'waiting_permission']);
 /** w1378: how long after a boot the [needs you] digest goes, once the machines' workers have reported in. */
 const NEEDS_YOU_DIGEST_MS = 3 * 60_000;
@@ -295,9 +291,6 @@ const NEEDS_YOU_DIGEST_MS = 3 * 60_000;
 const BENCH_STATE_FRESH_MS = 2 * 60_000;
 /** w1984: how long a moved worker's tickets in its old machine's bench queue stay marked away (its waiters end long before). */
 const BENCH_MOVED_AWAY_MS = 6 * 3_600_000;
-
-/** A machine's clone folder name (its Unity instance name), read as a path of the machine's own platform, not this host's. */
-const cloneName = (m: Pick<Machine, 'platform' | 'repoPath'>) => (m.platform === 'win32' ? path.win32 : path.posix).basename(m.repoPath);
 
 /** Who a tool call is for, when not the author of the latest message (docs/identity.md). */
 const FOR_USER = z
@@ -9557,14 +9550,6 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const cut = (t: string) => (detail ? t : clip(t, SANDBOX_DETAIL_CHARS));
     return [
       `- ${m.id}/${sb.id}${this.free(sb, m.id) ? ' FREE' : ''}${this.claimLine(m.id, sb.id)}${lingeringLine(sb)}: ${sb.status}${sb.statusDetail ? ` (${cut(sb.statusDetail)})` : ''}; ${describeGit(sb.git, undefined, !detail) || `branch ${sb.branch}`}; ${idleClosedPart(sb) ?? `unity ${u.state}${u.detail ? ` (${cut(u.detail)})` : ''}`}`,
-      this.agentsPart(sb.sessionIds),
-    ].join('\n');
-  }
-
-  private describeSandbox(sb: Sandbox) {
-    // The id is the sandbox's label (w575); what it is doing is its agents' titles, listed under it.
-    return [
-      `- ${sb.id}${this.free(sb) ? ' FREE' : ''}: ${sb.status}${sb.statusDetail ? ` (${sb.statusDetail})` : ''}; ${describeGit(sb.git)}; unity ${sb.unity.state}${sb.unity.detail ? ` (${sb.unity.detail.slice(0, 160)})` : ''}`,
       this.agentsPart(sb.sessionIds),
     ].join('\n');
   }

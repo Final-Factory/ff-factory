@@ -72,7 +72,7 @@ import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKi
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { ffuTimedLeg, PINNED_STUCK_MS, TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
-import { barredWorkOf, isCargoRepo, isCargoShortWhy, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
+import { barredWorkOf, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
 import { workBarText, workBarsOf } from '../shared/workSettings.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';

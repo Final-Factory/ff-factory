@@ -1927,7 +1927,6 @@ export class SessionManager {
   readonly events = new EventEmitter();
   private readonly cfg: Config;
   private readonly store: Store;
-  private readonly factories = new Map<string, OptionsFactory>();
   /** Messages waiting for a free running slot, oldest first (w384). */
   private queue: QueuedSend[] = [];
   private readonly queueFile?: string;
