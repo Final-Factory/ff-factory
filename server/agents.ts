@@ -38,6 +38,7 @@ import { describeAutoIntake } from './ffboxAutoIntake.ts';
 import { agentState, agentStateText, holdsItsPlace, holdsSandbox, sortAgents, sortPlaces } from '../shared/agentState.ts';
 import { idleClosedPart } from './liveIdle.ts';
 import { FAILED_START_MS, failedStartPressure, rankOf, topPriority, type Pressure } from './priorityReclaim.ts';
+import { FolderSaves } from './folderSaves.ts';
 import { HOLD_PLACE_MS, LIVE_HOLD_MS, PlaceAgain, RELEASE_AFTER_MS, RELEASE_WAKE_NOTE, handOverBranch, keepWhy, moveBranchOf, occupies, releasedOn, workerBranch, type PairWant } from './placeAgain.ts';
 import { agentQueueAll, agentQueueFacts, editorSlotRefusal, queueWaitsAll } from '../shared/queueWaits.ts';
 import { GAME_REPO, otherComputerOf, pairStepLine, pairWaitLine, pairWaitNotice } from './pairRuns.ts';
@@ -993,6 +994,7 @@ export class Agents {
   readonly ops: OpsWorker;
   /** Sandboxes not held for workers that resume much later, and placing them again when they do (w640). */
   readonly placeAgain: PlaceAgain;
+  private readonly folderSaves: FolderSaves;
   /** placeAgain's minute tick; a test that removes the data folder clears it first, or a tick writes into a folder gone (w1576). */
   readonly placeAgainTick: ReturnType<typeof setInterval>;
   /** Every interval this starts (placeAgainTick among them), cleared by close() (w3746). */
@@ -1176,6 +1178,16 @@ export class Agents {
     reap.unref?.();
     this.ticks.push(reap);
     // w640: a sandbox is not held for a worker whose check-in is far off; it is placed again when it resumes.
+    this.folderSaves = new FolderSaves({
+      work: () => store.work.values(),
+      sessions: () => store.sessions.values(),
+      mode: () => this.cfg.folderSaves,
+      held: (id) => holdReason(id, this.placement(false)),
+      person: (w) => personForWork(this.cfg, w),
+      file: (r) => this.orchestrators.fileFolderSave(r),
+      tell: (w, sid, text) => this.orchestrators.tellFolderWorker(w, sid, text),
+      save: (w) => store.putWork(w),
+    });
     this.placeAgain = new PlaceAgain({
       sessions: () => store.sessions.values(),
       relevantSessions: () => this.relevantPlaceSessions(),
@@ -1219,7 +1231,9 @@ export class Agents {
       },
       light: (id) => machines.offersLight(id),
       makeLight: (id, why) => machines.createLightFolder(id, why),
-      dropLight: (id, sb) => machines.deleteLightFolder(id, sb),
+      dropLight: (id, sb) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks() ? this.folderSaves.standing(id, sb) : undefined),
+      lightSaving: (id, sb) => this.folderSaves.standing(id, sb),
+      lightKept: (id, sb, why) => this.folderSaves.kept(id, sb, why),
       lightSweepLeft: () => this.cfg.lightSweepLeft,
       lightCap: (m) => (machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, machines.totalAgentCapOf(m)) : undefined),
       retireLight: (id, sb) => machines.deleteLightFolder(id, sb, false, true),

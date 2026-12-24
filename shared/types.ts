@@ -3144,6 +3144,10 @@ export interface WorkItem {
    * constraints' words, "must run on X", pin it the same way without this field).
    */
   machinePin?: { ids: string[]; why: string };
+  /** w10896: FF Factory filed it to save or drop the unsaved work in this light folder, in this state (server/folderSaves.ts). */
+  folderSave?: FolderSaveRef;
+  /** w10896: light folders with unsaved work of this request, still open then, that its worker was told of. */
+  foldersTold?: FolderSaveRef[];
   /**
    * w2544: its last move off a computer that was offline or paused past the grace (Agents.moveAwayWork): the line its log and
    * list_work's live state show ("moved from lothlaptop (offline 6 min) to lothdesktop/slot2").
@@ -3848,8 +3852,8 @@ export type ReportGame = 'ff' | 'ffu';
  * itself (nightly-run, w864; docs/intake.md, "The nightly run"), or a red master batch the game repo's CI found after
  * merges (master-batch, w1180; docs/intake.md, "Master batch reds").
  */
-export type WorkSourceKind = 'discord-bug' | 'discord-request' | 'ffbox-branch' | 'ffbox-diagnosis' | 'ffbox-report' | 'ffbox-request' | 'ffbox-dev' | 'release' | 'nightly' | 'nightly-run' | 'nightly-review' | 'master-batch' | 'harness-route';
-export const WORK_SOURCE_KINDS: readonly WorkSourceKind[] = ['discord-bug', 'discord-request', 'ffbox-branch', 'ffbox-diagnosis', 'ffbox-report', 'ffbox-request', 'ffbox-dev', 'release', 'nightly', 'nightly-run', 'nightly-review', 'master-batch', 'harness-route'];
+export type WorkSourceKind = 'discord-bug' | 'discord-request' | 'ffbox-branch' | 'ffbox-diagnosis' | 'ffbox-report' | 'ffbox-request' | 'ffbox-dev' | 'release' | 'nightly' | 'nightly-run' | 'nightly-review' | 'master-batch' | 'harness-route' | 'folder-save';
+export const WORK_SOURCE_KINDS: readonly WorkSourceKind[] = ['discord-bug', 'discord-request', 'ffbox-branch', 'ffbox-diagnosis', 'ffbox-report', 'ffbox-request', 'ffbox-dev', 'release', 'nightly', 'nightly-run', 'nightly-review', 'master-batch', 'harness-route', 'folder-save'];
 
 /** w5914: one worker whose shell approval card waits on a route request (WorkItem.route). */
 export interface RouteWaiter {
@@ -3871,6 +3875,15 @@ export interface WorkRoute {
   landed?: string;
   line?: string;
   told?: string[];
+}
+
+export interface FolderSaveRef {
+  machine: string;
+  folder: string;
+  /** The folder's exact state then (shared/folderState.ts). */
+  mark: string;
+  /** The worker whose work it is. */
+  session: string;
 }
 
 export interface WorkSource {

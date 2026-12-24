@@ -111,7 +111,7 @@ test('w5924: a light folder whose clone holds unpushed commits, uncommitted file
         fs.chmodSync(locked, 0o755);
       }
     }
-    const answers: Record<string, string> = { status: ' M a.ts\n?? b.ts\n', log: 'abc1234 wip\n', stash: 'stash@{0}: x\n' };
+    const answers: Record<string, string> = { status: ' M a.ts\0?? b.ts\0', log: 'abc1234 wip\n', stash: 'stash@{0}: x\n' };
     const git: GitRun = async (_cwd, args) => ({ code: 0, stdout: answers[args[0]] ?? '', stderr: '' });
     assert.deepEqual(await unsavedWork(path.join(root, LIGHT_DIR, 'agent1'), git), ['ff-factory: 2 uncommitted or untracked file(s), 1 commit(s) on no remote branch, 1 stash entr(ies)']);
     const lf = new LightFolders({ root: () => root, git });

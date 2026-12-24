@@ -52,8 +52,8 @@ export function classifyDispatcherNotice(text: string): NoticeClassification {
     return { action: 'suppress', rule: 'daemon_connected_clean' };
   }
 
-  // 3. Light agent folder kept by cleanup (unpushed commits; cleanup already logged it)
-  if (/^\[machines\] the light agent folder \S+ is kept: delete refused:/.test(s)) {
+  // 3. Light agent folder kept by cleanup (unpushed commits; cleanup already logged it), unless only a person can settle it (w10896)
+  if (/^\[machines\] the light agent folder \S+ is kept: delete refused:/.test(s) && !/a person decides/.test(s)) {
     return { action: 'suppress', rule: 'light_folder_kept' };
   }
 

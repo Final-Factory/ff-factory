@@ -110,6 +110,7 @@ import { holdsItsPlace, stoppedOffline } from '../shared/agentState.ts';
 import { displayName } from '../shared/labels.ts';
 import { permissionAccess, permissionWhat, type PermissionAccess } from '../shared/permissionAccess.ts';
 import { OPS_ID, OPS_PEOPLE } from './opsWorker.ts';
+import type { FolderSaveRequest } from './folderSaves.ts';
 import { githubPersonForWork, inheritedPayer, isSamePerson, personForWork, sessionGithubPerson, sessionPerson, tokenPersonForWork, unattributedKind, vaultContext, workRepoSlug } from './vault.ts';
 import { MERGE_ON_GREEN_MARK } from './mergeOnGreen.ts';
 import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOwner.ts';
@@ -7026,6 +7027,48 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.store.putWork(w);
     this.dispatchOrGather(w, 'work_request', by, f.told(w.id, w.title));
     return w;
+  }
+
+  /** w10896 (server/folderSaves.ts): files the request to save or drop a light folder's unsaved work, for the person and on the account of the one it came from. */
+  fileFolderSave(r: FolderSaveRequest): WorkItem {
+    const now = this.now().toISOString();
+    const w: WorkItem = {
+      id: `w${++this.store.workSeq}`,
+      title: clip(r.title, 120),
+      brief: clip(r.brief, 8000),
+      priority: 'low',
+      relatedIds: [r.from.id],
+      keys: [`folder:${r.machine}/${r.folder}`],
+      requestedBy: r.from.requestedBy,
+      ...inheritedPayer(r.from),
+      requesters: [r.from.requestedBy],
+      humanAsked: false,
+      status: 'new',
+      createdAt: now,
+      updatedAt: now,
+      sessionIds: [],
+      overlaps: [],
+      asks: 0,
+      log: [],
+      approval: { state: 'approved', by: 'auto', at: now },
+      ...(r.from.repo ? { repo: r.from.repo } : {}),
+      needs: 'agent',
+      machinePin: { ids: [r.machine], why: `the folder ${r.machine}/${r.folder} is there (w10896)` },
+      folderSave: { machine: r.machine, folder: r.folder, mark: r.mark, session: r.session },
+      ...(r.untrusted ? { source: { kind: 'folder-save', untrusted: true, channel: 'unsaved agent folder' } } : {}),
+    };
+    this.stamp(w, `filed by FF Factory (w10896): ${r.machine}/${r.folder} holds unsaved work of ${r.from.id}`);
+    this.store.putWork(w);
+    this.noteOnWork(r.from, `${w.id} was filed to save or drop what its worker ${r.session} left in ${r.machine}/${r.folder} (w10896)`);
+    this.dispatchOrGather(w, 'work_request', w.requestedBy, requestNotice(w, []));
+    return w;
+  }
+
+  /** w10896: a light folder with unsaved work of open request `w`: its worker `sid` sees to it. */
+  tellFolderWorker(w: WorkItem, sid: string, text: string): void {
+    this.noteOnWork(w, `its worker ${sid} was told of unsaved work in a light folder it used (w10896)`);
+    const s = this.store.sessions.get(sid);
+    if (s) this.tellWorker(s, text);
   }
 
   /** w9702: whether a live CI hold of any kind holds `repo` (the CI queue then admits and holds back nothing). */
