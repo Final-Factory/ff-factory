@@ -5,10 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { startSlotHomes } from '../server/claudeHome.ts';
+import { LineTail } from './agentHost.ts';
 import { probeBaseline } from './baseline.ts';
 import { sweepClosedClones } from './closedCloneRescue.ts';
+import { labelLow, LowCopies, type ExecSync } from './lowIntegrity.ts';
 import { sweepPausedClones } from './pausedClones.ts';
 import { playersBroker } from './playersBroker.ts';
+import { pinnedToolLookup } from './sharedCaches.ts';
 import { SlotLeavings, type LeavingsOptions } from './slotLeavings.ts';
 
 /**
@@ -126,4 +129,124 @@ test('w11127: the sweeps of stopped and closed workers\' clones make no realpath
   const closed = await realpathsOnLoop(t, () => sweepClosedClones({ ...base, closed: [session], act: false, guard: () => undefined, isPrivate: async () => true, rescue: async () => assert.fail('nothing is saved') }));
   assert.ok(lines.some((l) => l.includes(`another clone lives off it (${borrower})`)), lines.join('\n'));
   assert.deepEqual(closed.asked, []);
+});
+
+/** The calls of `names` this thread makes while `fn` runs, on a path (or handle) `mine` picks. */
+async function callsOnLoop<T>(t: TestContext, names: readonly ('copyFileSync' | 'openSync' | 'readFileSync' | 'unlinkSync' | 'rmSync' | 'fstatSync')[], mine: (p: string) => boolean, fn: () => Promise<T>): Promise<{ value: T; calls: string[] }> {
+  const spies = names.map((n) => ({ n, spy: t.mock.method(fs, n) }));
+  try {
+    const value = await fn();
+    return { value, calls: spies.flatMap(({ n, spy }) => spy.mock.calls.map((c) => String((c.arguments as unknown[])[0])).filter(mine).map((p) => `${n} ${path.basename(p)}`)) };
+  } finally {
+    for (const { spy } of spies) spy.mock.restore();
+  }
+}
+
+test('w11127: the fence labelling asks for links on its thread, and still refuses a planted one', async (t) => {
+  const root = tmp(t);
+  const real = path.join(root, 'sandboxes');
+  const outside = path.join(tmp(t), 'outside');
+  const planted = path.join(root, 'planted');
+  for (const d of [real, path.join(outside, 'below')]) fs.mkdirSync(d, { recursive: true });
+  fs.symlinkSync(outside, planted, 'junction');
+  const asked: string[] = [];
+  const exec = async (_cmd: string, args: string[]) => {
+    asked.push(args.join(' '));
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const said: string[] = [];
+  const r = await realpathsOnLoop(t, () => labelLow({ dirs: [real, planted, path.join(planted, 'below')], files: [], guard: [root] }, exec, (l) => void said.push(l), 'BEAST\\rydin'));
+  assert.ok(asked.some((a) => a.includes(real)), 'the real folder is labelled');
+  assert.ok(!asked.some((a) => a.includes(planted) || a.includes(outside)), asked.join('\n'));
+  assert.ok(said.some((l) => l.includes(planted)), said.join('\n'));
+  assert.deepEqual(r.asked, []);
+});
+
+test('w11127: a folder whose link check could not be made is not labelled, and the labelling says it failed', async (t) => {
+  const root = tmp(t);
+  const asked: string[] = [];
+  const said: string[] = [];
+  const exec = async (_cmd: string, args: string[]) => (asked.push(args.join(' ')), { code: 0, stdout: '', stderr: '' });
+  const isLink = () => {
+    throw new Error('the fence-check thread ended');
+  };
+  assert.equal(await labelLow({ dirs: [path.join(root, 'sandboxes')], files: [], guard: [root] }, exec, (l) => void said.push(l), 'BEAST\\rydin', isLink), false);
+  assert.deepEqual(asked.filter((a) => a.includes('/setintegritylevel')), []);
+  assert.ok(said.some((l) => l.includes(root) && l.includes('the fence-check thread ended')), said.join('\n'));
+});
+
+const labelled: ExecSync = (cmd, args) =>
+  cmd === 'powershell.exe'
+    ? { code: 0, stdout: 'ok\r\n', stderr: '' }
+    : { code: 0, stdout: args.length === 1 ? `${args[0]} OWNER RIGHTS:(RX)\r\nNT AUTHORITY\\SYSTEM:(F)\r\nBUILTIN\\Administrators:(F)\r\nMandatory Label\\Low Mandatory Level:(NW)\r\n` : '', stderr: '' };
+
+test('w11127: a Low copy is hashed, copied and an old one removed off the event loop', async (t) => {
+  const root = tmp(t);
+  const exe = path.join(root, 'node.exe');
+  fs.writeFileSync(exe, 'node v24');
+  const dir = path.join(root, 'tools', 'low');
+  fs.mkdirSync(dir, { recursive: true });
+  const old = path.join(dir, 'node-10-20.exe');
+  fs.writeFileSync(old, 'node v22');
+  const said: string[] = [];
+  const copies = new LowCopies(root, (l) => void said.push(l), labelled, 'BEAST\\rydin', undefined, undefined, async (c, a) => labelled(c, a));
+  const r = await callsOnLoop(t, ['copyFileSync', 'openSync', 'readFileSync', 'unlinkSync', 'rmSync'], (p) => p === exe || p.startsWith(dir), () => copies.makeAsync(exe));
+  assert.ok(r.value, said.join('\n'));
+  assert.equal(fs.readFileSync(r.value, 'utf8'), 'node v24');
+  assert.ok(!fs.existsSync(old));
+  assert.deepEqual(r.calls.filter((c) => !c.endsWith('.part') || c.startsWith('copyFileSync')), []);
+  assert.equal(copies.check(r.value), r.value);
+});
+
+test('w11127: Low copies made at the same time keep each other', async (t) => {
+  const root = tmp(t);
+  const exes = ['node.exe', 'claude.exe', 'agy.exe'].map((n) => path.join(root, n));
+  for (const e of exes) fs.writeFileSync(e, e);
+  const said: string[] = [];
+  const copies = new LowCopies(root, (l) => void said.push(l), labelled, 'BEAST\\rydin', undefined, undefined, async (c, a) => labelled(c, a));
+  const made = await Promise.all([...exes, ...exes].map((e) => copies.makeAsync(e)));
+  for (const [i, c] of made.entries()) {
+    assert.ok(c, said.join('\n'));
+    assert.equal(fs.readFileSync(c, 'utf8'), exes[i % exes.length]);
+    assert.equal(copies.check(c), c);
+  }
+});
+
+test('w11127: a pinned tool looked for on a thread is kept as the lookup\'s own answer', () => {
+  let now = 0;
+  let looks = 0;
+  const said: string[] = [];
+  const lookup = pinnedToolLookup<string>((why) => (looks++, why('no file'), undefined), { now: () => now, recheckMs: 60_000, onHit: (f, wasMiss) => void said.push(`${f} ${wasMiss}`), onFirstMiss: (why) => void said.push(why) });
+  assert.ok(lookup.due());
+  lookup.keep(undefined, 'no file');
+  assert.equal(lookup(), undefined);
+  assert.equal(looks, 0, 'a fresh miss is not looked up again');
+  assert.ok(!lookup.due());
+  now = 60_000;
+  assert.ok(lookup.due());
+  lookup.keep('/tools/uv', '');
+  lookup.keep(undefined, 'late');
+  assert.equal(lookup(), '/tools/uv');
+  assert.deepEqual(said, ['no file', '/tools/uv true']);
+  assert.equal(looks, 0);
+});
+
+test("w11127: the poll timer's tail asks its file's size off the event loop", async (t) => {
+  const file = path.join(tmp(t), 'out.jsonl');
+  fs.writeFileSync(file, 'one\n');
+  const lines: string[] = [];
+  const tail = new LineTail(file, (l) => lines.push(l), 0, 60_000);
+  t.after(() => tail.close());
+  tail.poll();
+  fs.appendFileSync(file, 'two\n');
+  let after = 0;
+  const { calls } = await callsOnLoop(t, ['fstatSync'], () => true, async () => {
+    tail.poll(true, () => after++);
+    while (tail.closing > 0) await new Promise((r) => setTimeout(r, 5));
+    tail.poll(true, () => after++);
+    while (tail.closing > 0) await new Promise((r) => setTimeout(r, 5));
+  });
+  assert.deepEqual(lines, ['one', 'two']);
+  assert.equal(after, 1, 'only a read is followed by a save of the offset');
+  assert.deepEqual(calls, []);
 });

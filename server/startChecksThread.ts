@@ -2,11 +2,22 @@
 import { probeTools } from '../machine/baseline.ts';
 import { dependents } from '../machine/closedCloneRescue.ts';
 import { sameFolder, trulyWithin, workerFolders } from '../machine/pausedClones.ts';
+import { linkBetween, lowFileWork } from '../machine/lowIntegrity.ts';
 import { holdsLeases, playerSlots } from '../machine/playersBroker.ts';
-import { pinnedRust } from '../machine/sharedCaches.ts';
+import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv, type PinnedToolParents } from '../machine/sharedCaches.ts';
 import { asideStands, leavingLook, leavingNames } from '../machine/slotLeavings.ts';
+import { pinnedAgentPython } from './agentPython.ts';
 import { serveChecks } from './checkLane.ts';
 import { prepareSlotHome, slotHomeReady } from './claudeHome.ts';
+
+const TOOLS = { uv: pinnedUv, gh: pinnedGh, agy: pinnedAgy, shellcheck: pinnedShellcheck, gitleaks: pinnedGitleaks, python: pinnedAgentPython, rust: pinnedRust };
+
+/** Where a pinned tool is, or why there is none: the daemon's own look, with its stamp check. */
+function pinnedTool<K extends keyof typeof TOOLS>(tool: K, root: string | undefined, appDir: string, parents: PinnedToolParents): { found: ReturnType<(typeof TOOLS)[K]>; why: string } {
+  let why = 'not found';
+  const found = TOOLS[tool](root, appDir, process.platform, { ...parents, why: (w) => (why = w) }) as ReturnType<(typeof TOOLS)[K]>;
+  return { found, why };
+}
 
 const CHECKS = {
   prepareSlotHome,
@@ -21,11 +32,9 @@ const CHECKS = {
   sameFolder,
   trulyWithin,
   workerFolders,
-  pinnedRust: (root: string | undefined, appDir: string) => {
-    let why = 'not found';
-    const found = pinnedRust(root, appDir, process.platform, { why: (w) => (why = w) });
-    return { found, why };
-  },
+  pinnedTool,
+  linkBetween: (p: string, top: string) => linkBetween(p, top),
+  lowFileWork: (s: Parameters<typeof lowFileWork>[0]) => lowFileWork(s),
 };
 
 export type StartChecks = typeof CHECKS;

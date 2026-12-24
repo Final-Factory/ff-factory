@@ -192,6 +192,7 @@ test("w6695: the poll timer's tail opens its file again off the loop and reads o
   assert.deepEqual(lines, []);
   await until('the handle opened', () => tail.closing === 0);
   tail.poll(true);
+  await until('the line read', () => lines.length > 0);
   assert.deepEqual(lines, ['one']);
   assert.equal(opens, 0);
   // Let go of while an open is under way: what it opens is closed, not kept.
