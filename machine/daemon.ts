@@ -169,6 +169,7 @@ import { postImagesFromFiles, postTextFromFile } from '../server/ffboxPostFile.t
 import { DaemonVoice, type DaemonVoiceSettings } from './voice.ts';
 import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './playerCache.ts';
 import type { WorkBars } from '../shared/workSettings.ts';
+import { CLAIM_REFRESH_MS, UnityMemory } from './memClaims.ts';
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
@@ -1630,6 +1631,12 @@ export class Daemon {
       log: (line) => log(line),
       event: (text) => this.send({ type: 'sandbox_event', text }),
     });
+    // w10901: the memory Unity here still grows into, claimed in the build gate's own count (machine/memClaims.ts)
+    const unityMemory =
+      cfg.root && !poolDeps
+        ? new UnityMemory({ root: cfg.root, pid: process.pid, stateFile: path.join(appDirOfConfig(cfg), 'unity-seen.json'), now: () => Date.now(), alive: isAlive, memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line) })
+        : undefined;
+    if (unityMemory) setInterval(() => unityMemory.refresh(), CLAIM_REFRESH_MS).unref();
     this.slotMailbox = cfg.unitySlotsDir ?? path.join(appDirOfConfig(cfg), 'unity-slots');
     this.slots = new UnitySlots({
       dir: cfg.slotQueueDir ?? path.join(appDirOfConfig(cfg), 'slot-queue'),
@@ -1649,13 +1656,22 @@ export class Daemon {
       limit: () => this.currentPool()?.maxUnity,
       // The sandboxes' editors; any other (a person's own) counts as outside the gate (w536: no main-clone place).
       // w5324: with each editor's own session (editor:<sandbox>), whose priority a higher waiter may take its slot over
-      places: () => this.pool.list().map((sb) => ({ holder: `sandbox:${sb.id}`, path: sb.path, editorUp: this.pool.editorUp(sb.id), priority: this.pool.stoppedWithin(sb.id, 5 * 60_000), session: editorBenchSession(sb.id) })),
+      places: () => this.pool.list().map((sb) => ({ holder: `sandbox:${sb.id}`, path: sb.path, editorUp: this.pool.editorUp(sb.id), priority: this.pool.stoppedWithin(sb.id, 5 * 60_000), session: editorBenchSession(sb.id), benchQueued: this.pool.bootQueued(sb.id), waitSince: this.pool.memWaitSince(sb.id) })),
       // w5324: a lower-priority idle editor yields its slot to a waiting higher-priority run, closed through the editor
       preempt: (p, why) => this.slotPreemptClose(p, why),
       ramPct: () => this.ramPct(),
       ramWords: () => warnOnly('reading the commit figure', () => this.commitCheck.words(), log),
       memSnapshot: () => this.memSnapshot(),
       ciJobs: () => this.runningCiJobs(),
+      // w10901: the job a timed run holds at its first step runs on the moment that run ends
+      ciParked: () => (this.ciJobsSeen && Date.now() - this.ciJobsSeen.at < 2 * 60_000 ? this.ciJobsSeen.parked : undefined),
+      timed: () => {
+        const t = this.timedHolderHere();
+        return t && { ...(t.session ? { session: t.session } : {}), holders: [...(t.sandbox ? [t.sandbox] : []), ...(t.own ?? [])].map((id) => `sandbox:${id}`) };
+      },
+      editorMinFreeGB: () => (this.guard ? this.guard.settings.minFreeRamGB : undefined),
+      ...(unityMemory ? { memory: unityMemory } : {}),
+      onEditorTurn: (holder) => this.pool.editorTurn(holder.slice('sandbox:'.length)),
       onGrant: (r) => {
         void warnOnly('a unity-slot grant', () => this.commitCheck.check(`a unity-slot grant to "${r.label}" (${r.holder})`, r.count), log);
         // w6902: an orphaned licensing client would fail the batch Unity this grant starts (machine/licenseHeal.ts)
@@ -2645,14 +2661,15 @@ export class Daemon {
         log,
         // w1894: no editor starts while a person plays here (the turn closed the others; they reopen after its grace)
         // w6411: the commit check is warn-only: the gate is the host guard's and a person's, whatever it says (commitCharge.ts)
-        startGate: () => editorStartGate({ base: (commit) => this.guard?.blockReason('editor', { commit }) ?? this.personStartGate(), check: this.commitCheck, log }),
+        startGate: () => editorStartGate({ base: (commit) => this.guard?.blockReason('editor', { commit, ram: this.currentPool()?.maxUnity === undefined }) ?? this.personStartGate(), check: this.commitCheck, log }),
         onChange: () => this.reportSandboxes(),
         onEvent: (e) => {
           log(`sandboxes: ${e.text}`);
           if (e.unity) this.send({ type: 'unity_event', text: e.text, restarted: !!e.restarted, sandbox: e.sandbox });
           else this.send({ type: 'sandbox_event', text: e.text, sandbox: e.sandbox, checkpoint: e.checkpoint });
         },
-        editorSlot: (id) => this.slots.startRefusal(`sandbox:${id}`),
+        editorSlot: (id, taken) => this.slots.editorStart(`sandbox:${id}`, taken),
+        editorMemory: (id) => this.slots.editorMemShort(`sandbox:${id}`),
         slotsStatus: () => this.slotsNow(),
         // w1615: an editor boot takes a shared ticket in the machine's bench queue (the game repo's bench_queue.py).
         // w1860: held for as long as the editor runs, named so the game repo's bench_queue.py lets it ride along with its
@@ -5409,6 +5426,8 @@ export class Daemon {
     } catch {
       // not made yet: the look makes it
     }
+    // w10901: an editor start that waits for memory has no file there
+    pending ||= this.pool.list().some((sb) => this.pool.memWaitSince(sb.id) !== undefined);
     if (!pending && Date.now() - this.lastSlotTick < 15_000) return;
     this.lastSlotTick = Date.now();
     await this.slots.tick().catch((e) => log(`unity slots: look failed: ${(e as Error).message}`));

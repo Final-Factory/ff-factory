@@ -1,0 +1,246 @@
+/**
+ * The one count of claimed memory on a computer (w10901; agreed with w10898): the ffu repo's build gate's claims folder,
+ * `<root>/ffu-sandboxes/build-gate` (machine/buildGate.ts). `tools/ci-runners/build_gate.py` there already gives every
+ * admitted ffu build and heavy test step of CI and of workers a file `claim-<pid>` holding "<GB> <unix time>": what the
+ * step may still take, rewritten every few seconds and fading as its memory shows in the free memory. A claim of a dead
+ * process, or one not rewritten for 30 s, counts nothing.
+ *
+ * Who writes: each such step its own, and this daemon one for all the Unity here (`UnityMemory`): only what Unity has
+ * YET to grow into. CI's gate waits up to 20 minutes on claims, so a whole editor's peak held beside the editor itself
+ * would stall CI. Who only reads: the Unity slots (machine/unitySlots.ts) and, through their report, the placement.
+ *
+ * Not in the folder: a worker's build in an ffu slot does not run under build_gate.py, so its room is counted here from
+ * the process list (`slotBuilds`).
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Proc } from './unity.ts';
+import type { UnityProcess } from './unitySlots.ts';
+import { BUILD_GATE_CLAIMS_CHILD, buildGateDir } from './buildGate.ts';
+import { UNITY_PEAK_GB } from '../shared/unityMemory.ts';
+
+/** build_gate.py STALE_S: a claim not rewritten for this long counts nothing. */
+export const CLAIM_STALE_MS = 30_000;
+/** Well inside CLAIM_STALE_MS. */
+export const CLAIM_REFRESH_MS = 10_000;
+/** The last figures are rewritten at most this long without a new look: a stuck daemon's claim then ends. */
+const CLAIM_KEEP_MS = 2 * 60_000;
+/** An editor grew to its peak within about 23 minutes on biscuit (2026-12-23); after this one that sits idle claims nothing. */
+export const UNITY_GROWTH_MS = 30 * 60_000;
+/** What one worker's build in an ffu slot may take (ciMemory.ts's room for one build). */
+export const SLOT_BUILD_GB = 4;
+/** What processes hold is read again at most this often (a PowerShell on Windows). */
+const HELD_EVERY_MS = 15_000;
+
+/** What others claimed and do not hold yet (GB): CI's steps (and anything else outside a sandbox), and workers' steps. */
+export interface Claims {
+  ciGB: number;
+  workersGB: number;
+}
+
+const CLAIM_RE = /^claim-(\d+)$/;
+
+/** The live claims in `root`'s build gate, but for `own`'s; nothing there, or nothing readable, is no claim. */
+export function readClaims(root: string, o: { now: number; alive(pid: number): boolean; own?: number }): Claims {
+  const out: Claims = { ciGB: 0, workersGB: 0 };
+  const names = (d: string): string[] => {
+    try {
+      return fs.readdirSync(d);
+    } catch {
+      return [];
+    }
+  };
+  const sum = (dir: string): number => {
+    let gb = 0;
+    for (const n of names(dir)) {
+      const pid = Number(CLAIM_RE.exec(n)?.[1]);
+      if (!pid || pid === o.own) continue;
+      let text: string;
+      try {
+        text = fs.readFileSync(path.join(dir, n), 'utf8');
+      } catch {
+        continue; // it ended between the two reads
+      }
+      const [left, at] = text.trim().split(/\s+/).map(Number);
+      if (left > 0 && Number.isFinite(left) && o.now - at * 1000 < CLAIM_STALE_MS && o.alive(pid)) gb += left;
+    }
+    return gb;
+  };
+  const gate = buildGateDir(root);
+  out.ciGB = sum(gate);
+  const claims = path.join(gate, BUILD_GATE_CLAIMS_CHILD);
+  for (const id of names(claims)) out.workersGB += sum(path.join(claims, id));
+  return out;
+}
+
+/** Write (or, at 0, remove) `pid`'s claim as build_gate.py does: a new file renamed over the old. False: not written. */
+export function writeClaim(root: string, pid: number, leftGB: number, now: number): boolean {
+  const file = path.join(buildGateDir(root), `claim-${pid}`);
+  try {
+    if (leftGB < 0.05) {
+      fs.rmSync(file, { force: true });
+      return true;
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(`${file}.new`, `${leftGB.toFixed(2)} ${Math.round(now / 1000)}`);
+    fs.renameSync(`${file}.new`, file);
+    return true;
+  } catch {
+    return false; // Windows: a gate reads the old one; the next refresh writes it
+  }
+}
+
+/** `root`'s own pid and every process below it. */
+function treeOf(pid: number, children: Map<number, number[]>): number[] {
+  const out = [pid];
+  const seen = new Set(out);
+  for (let i = 0; i < out.length; i++) for (const c of children.get(out[i]) ?? []) if (!seen.has(c)) out.push(c), seen.add(c);
+  return out;
+}
+
+const imageOf = (p: Proc): string => ((p.name || /^"([^"]+)"|^(\S+)/.exec(p.cmd)?.slice(1).find(Boolean)) ?? '').replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
+const GATE_RE = /build_gate\.py/;
+const RUNNER_RE = /[\\/]bin[\\/]Runner\.Worker(\.exe)?(\s|"|$)/i;
+
+/** Workers' cargo builds that claim nothing in the folder: the topmost cargo of each, under neither a CI job nor the build gate. */
+export function slotBuilds(procs: Proc[]): number[] {
+  const by = new Map(procs.map((p) => [p.pid, p]));
+  return procs
+    .filter((p) => imageOf(p) === 'cargo')
+    .filter((p) => {
+      const seen = new Set([p.pid]);
+      for (let a = by.get(p.ppid); a && !seen.has(a.pid); a = by.get(a.ppid)) {
+        if (imageOf(a) === 'cargo' || GATE_RE.test(a.cmd) || RUNNER_RE.test(a.cmd)) return false;
+        seen.add(a.pid);
+      }
+      return true;
+    })
+    .map((p) => p.pid);
+}
+
+export interface UnityMemoryDeps {
+  root: string;
+  pid: number;
+  /** Where the times each Unity was first seen are kept, so an update of the daemon does not forget what still grows. */
+  stateFile: string;
+  now(): number;
+  alive(pid: number): boolean;
+  /** Resident memory by pid, GB. */
+  memOf(pids: number[]): Promise<Map<number, number>>;
+  log?(line: string): void;
+}
+
+/** What the slots add to the need of a Unity start, GB. */
+export interface MemClaimed {
+  ciClaimGB: number;
+  /** Workers' builds, in the folder and in ffu slots. */
+  buildsGB: number;
+  /** Unity running here that still grows. */
+  unityGB: number;
+  /** The folder's part as this look read it. */
+  others: Claims;
+}
+
+/** This daemon's side of the count: what its Unity still grows into, and what everyone else claims. */
+export class UnityMemory {
+  private readonly d: UnityMemoryDeps;
+  private seen?: Map<number, number>;
+  private held = new Map<number, number>();
+  private heldAt = -Infinity;
+  private heldKey = '';
+  private last?: { gb: number; at: number };
+  private warned = false;
+
+  constructor(d: UnityMemoryDeps) {
+    this.d = d;
+  }
+
+  /** One look at the process list and the folder. Nothing thrown: a figure that cannot be read counts as before w10901. */
+  async look(procs: Proc[], unity: UnityProcess[]): Promise<MemClaimed> {
+    const now = this.d.now();
+    const young = this.young(unity, now);
+    const builds = slotBuilds(procs);
+    const children = new Map<number, number[]>();
+    for (const p of procs) {
+      const c = children.get(p.ppid);
+      if (c) c.push(p.pid);
+      else children.set(p.ppid, [p.pid]);
+    }
+    const trees = [...young.map((u) => ({ peak: UNITY_PEAK_GB[u.kind], unity: true, pids: treeOf(u.pid, children) })), ...builds.map((pid) => ({ peak: SLOT_BUILD_GB, unity: false, pids: treeOf(pid, children) }))];
+    await this.readHeld(trees.flatMap((t) => t.pids), now);
+    let unityGB = 0;
+    let buildsGB = 0;
+    for (const t of trees) {
+      const left = Math.max(0, t.peak - t.pids.reduce((n, pid) => n + (this.held.get(pid) ?? 0), 0));
+      if (t.unity) unityGB += left;
+      else buildsGB += left;
+    }
+    const c = this.others();
+    return { ciClaimGB: c.ciGB, buildsGB: buildsGB + c.workersGB, unityGB, others: c };
+  }
+
+  /** What others claim now: read again after this daemon wrote its own, so of two starts at one moment one sees the other. */
+  others(): Claims {
+    return readClaims(this.d.root, { now: this.d.now(), alive: (pid) => this.d.alive(pid), own: this.d.pid });
+  }
+
+  /** Claim `gb` for the Unity here (0 removes it). */
+  claim(gb: number): void {
+    this.last = { gb, at: this.d.now() };
+    this.write();
+  }
+
+  /** Keep the claim fresh between looks. */
+  refresh(): void {
+    if (!this.last?.gb) return;
+    if (this.d.now() - this.last.at > CLAIM_KEEP_MS) this.last.gb = 0;
+    this.write();
+  }
+
+  private write(): void {
+    const ok = writeClaim(this.d.root, this.d.pid, this.last!.gb, this.d.now());
+    if (!ok && !this.warned) this.d.log?.('unity memory: the claim could not be written; tried again at the next look');
+    this.warned = !ok;
+  }
+
+  /** The Unity processes still in their growth time. One already here at the very first look has no known start: it claims nothing. */
+  private young(unity: UnityProcess[], now: number): UnityProcess[] {
+    const first = !this.seen;
+    if (!this.seen) {
+      let kept: [string, unknown][] = [];
+      try {
+        kept = Object.entries(JSON.parse(fs.readFileSync(this.d.stateFile, 'utf8')) as Record<string, unknown>);
+      } catch {
+        // none kept
+      }
+      this.seen = new Map(kept.flatMap(([pid, at]) => (typeof at === 'number' ? [[Number(pid), at] as [number, number]] : [])));
+      if (!kept.length) for (const u of unity) this.seen.set(u.pid, 0);
+    }
+    let changed = first;
+    const pids = new Set(unity.map((u) => u.pid));
+    for (const pid of this.seen.keys()) if (!pids.has(pid)) changed = this.seen.delete(pid) || changed;
+    for (const u of unity) if (!this.seen.has(u.pid)) changed = !!this.seen.set(u.pid, now);
+    if (changed) {
+      try {
+        fs.mkdirSync(path.dirname(this.d.stateFile), { recursive: true });
+        fs.writeFileSync(this.d.stateFile, JSON.stringify(Object.fromEntries(this.seen)));
+      } catch {
+        // only a restart reads it
+      }
+    }
+    return unity.filter((u) => now - this.seen!.get(u.pid)! < UNITY_GROWTH_MS);
+  }
+
+  private async readHeld(pids: number[], now: number): Promise<void> {
+    if (!pids.length) return;
+    const key = [...pids].sort((a, b) => a - b).join(',');
+    if (now - this.heldAt < HELD_EVERY_MS && key === this.heldKey) return;
+    try {
+      this.held = await this.d.memOf(pids);
+      this.heldAt = now;
+      this.heldKey = key;
+    } catch (e) {
+      this.d.log?.(`unity memory: could not read what processes hold: ${(e as Error).message}`);
+    }
+  }
+}
