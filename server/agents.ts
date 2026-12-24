@@ -10525,7 +10525,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ),
         tool(
           'unity',
-          "Start, stop, restart or inspect the Unity editor of a machine's sandbox (\"<machine>/<name>\", or machine plus sandbox; a machine's main clone takes no agents, w536). action: start | stop | restart | status | log. Restart a hung, crashed or misbehaving editor without asking: stop asks it to quit and kills it (and what it started) after a grace period; force: true kills at once, for a frozen editor. A start short of memory is queued. Each machine's watch answers safe dialogs; restart clears the rest. clear_batch (any sandbox of the machine) ends its orphaned or hung -batchmode builds holding Unity slots (owner gone, or no progress for 30 min after an hour) and removes their stale Temp/UnityLockfile.",
+          "Start, stop, restart or inspect the Unity editor of a machine's sandbox (\"<machine>/<name>\", or machine plus sandbox; a machine's main clone takes no agents, w536). action: start | stop | restart | status | log. Restart a hung, crashed or misbehaving editor without asking: stop asks it to quit and kills it (and what it started) after a grace period; force: true kills at once, for a frozen editor. A start short of memory queues. Each machine's watch answers safe dialogs; restart clears the rest. clear_batch (any sandbox of the machine) ends its orphaned or hung -batchmode builds holding Unity slots (owner gone, or no progress for 30 min after an hour) and removes their stale Temp/UnityLockfile.",
           {
             sandbox: z.string().optional().describe(SANDBOX_ID),
             machine: z.string().optional().describe('A machine id (list_machines): the machine of a bare sandbox name.'),
@@ -11220,14 +11220,15 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ),
         tool(
           'system_status',
-          "Live load of portal and machines (CPU, RAM, disk, GPU/pressure), Capacity block, and Claude account plan usage/routing (claudeAccounts, useHostClaudeEnv, host-login warnings). Pass machine, from, to (ISO with zone) and/or limit for 10-min usage history (14d: CPU/RAM/disk IO/GPU/thermal/load/top procs/CI runners/agents/Unity/Windows terminals) instead.",
+          "Load of portal and machines, capacity, and Claude account plan usage/routing (claudeAccounts, useHostClaudeEnv, host-login warnings). Long: give part when one is enough (capacity to place work). Pass machine, from, to (ISO with zone) and/or limit for 10-min usage history (14d: CPU/RAM/disk IO/GPU/thermal/load/top procs/CI runners/agents/Unity/Windows terminals) instead.",
           {
             machine: z.string().max(41).optional(),
             from: z.string().max(40).optional(),
             to: z.string().max(40).optional(),
             limit: z.number().int().min(1).max(2000).optional(),
+            part: z.enum(['capacity', 'load', 'accounts']).optional(),
           },
-          wrap(async ({ machine, from, to, limit }) => {
+          wrap(async ({ machine, from, to, limit, part }) => {
             if (machine !== undefined || from !== undefined || to !== undefined) {
               return this.portalLogsFor({
                 source: 'usage_history',
@@ -11237,19 +11238,24 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
                 ...(limit !== undefined ? { limit } : {}),
               });
             }
-            const s = await systemStats(this.cfg);
+            // w10887: the whole is about 17,000 tokens; part prints one of its three.
+            const wants = (p: NonNullable<typeof part>) => part === undefined || part === p;
+            const s = wants('load') ? await systemStats(this.cfg) : undefined;
             return [
               `FF Factory ${formatVersion(appVersion())}`,
-              `${statsLine(s.hostname, s)} (this host)`,
-              ...(this.machineStatusLines?.() ?? []),
-              ...capacityLines(this.places(), this.lastPlaced, this.placement()),
-              crashHoldsLine(liveCrashHoldList(this.store.work.values())),
-              ...this.unsetHoldAsks(),
-              ...[this.timedRuns?.capacityLine()].filter((l): l is string => !!l),
-              ...(this.usageLines?.() ?? []),
-              ...hostHealthLines(this.hostHealth?.status, this.cfg.hostGuard),
-              ...(this.extraStatusLines?.() ?? []),
-              ...[this.standing.noMachineLine()].filter((l): l is string => !!l),
+              ...(s ? [`${statsLine(s.hostname, s)} (this host)`, ...(this.machineStatusLines?.() ?? [])] : []),
+              ...(wants('capacity')
+                ? [
+                    ...capacityLines(this.places(), this.lastPlaced, this.placement()),
+                    crashHoldsLine(liveCrashHoldList(this.store.work.values())),
+                    ...this.unsetHoldAsks(),
+                    ...[this.timedRuns?.capacityLine()].filter((l): l is string => !!l),
+                  ]
+                : []),
+              ...(wants('accounts') ? (this.usageLines?.() ?? []) : []),
+              ...(wants('load') ? [...hostHealthLines(this.hostHealth?.status, this.cfg.hostGuard), ...(this.extraStatusLines?.() ?? [])] : []),
+              ...(wants('capacity') ? [this.standing.noMachineLine()].filter((l): l is string => !!l) : []),
+              ...(part ? [`(only ${part}; without part: capacity, load and accounts together)`] : []),
             ].join('\n');
           }),
         ),
@@ -11494,21 +11500,23 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       `  repo ${m.repoPath || '?'}; ${m.info ? `${m.info.os}, node ${m.info.node}, claude ${m.info.claude ?? '?'}` : 'no daemon report yet'}; ${ghMachineLine(m.gh)}${githubFromVault(this.cfg, m.id) ? ' (runs for a person with a vault GitHub token use theirs instead: machines.githubFromVault)' : ''}; Steam: ${steamLabel(m.steam)}; screen: ${desktopLabel(m.desktop)}; ${pool ? 'workers in its sandboxes' : 'no workers (no sandbox_root)'}; up to ${agentCap(m)} agents in all, standing agents included; Claude account of its agents: ${MACHINE_ACCOUNT}`,
       // w8913 S4: the other projects' agents there, counts only (docs/multi-project.md §6).
       ...(this.othersLine(m.id) ? [this.othersLine(m.id)!] : []),
+      // w10887: the setup lines below are most of a machine's text and place no work: detail prints them, else their names.
+      ...(detail ? [] : this.setupNote(m)),
       // w6603: where it differs from the other machines of its OS (warn only).
-      ...(this.baselineLine(m) ? [`  baseline (w6603, warn only): off its ${platformNoun(m.platform)} baseline: ${this.baselineLine(m)}`] : []),
+      ...(detail && this.baselineLine(m) ? [`  baseline (w6603, warn only): off its ${platformNoun(m.platform)} baseline: ${this.baselineLine(m)}`] : []),
       // w7745: where it is off its OS's standard (docs/machine-config.md "The standard (w7745)"), warn only.
-      ...(this.standardText(m) ? [`  standard (w7745, warn only): off the ${platformNoun(m.platform)} standard: ${this.standardText(m)}`] : []),
+      ...(detail && this.standardText(m) ? [`  standard (w7745, warn only): off the ${platformNoun(m.platform)} standard: ${this.standardText(m)}`] : []),
       // w8275: the Windows-prompt firewall rules, its own line (a list, never drift; review of #2016).
-      ...(promptRulesLine(m.platform, m.info?.baseline?.flags) ? [`  ${promptRulesLine(m.platform, m.info?.baseline?.flags)}`] : []),
+      ...(detail && promptRulesLine(m.platform, m.info?.baseline?.flags) ? [`  ${promptRulesLine(m.platform, m.info?.baseline?.flags)}`] : []),
       // w9743: Windows Dev Drive Defender performance mode / exclusion status, always shown on Windows when reported.
-      ...(devDriveDefenderLine(m.platform, m.info?.baseline?.flags) ? [`  ${devDriveDefenderLine(m.platform, m.info?.baseline?.flags)}`] : []),
+      ...(detail && devDriveDefenderLine(m.platform, m.info?.baseline?.flags) ? [`  ${devDriveDefenderLine(m.platform, m.info?.baseline?.flags)}`] : []),
       ...(this.runnerHoldLine(m) ? [`  CI runners (w5916): ${this.runnerHoldLine(m)}`] : []),
       ...(detail ? [`  folders: ${describeDirs(m)}${m.protectedPaths?.length ? `; protected: ${m.protectedPaths.join(', ')}` : ''}`] : []),
       // The portal hosts its daemon follows (w5576): online machines only.
-      ...(this.machines.isOnline(m.id) ? [`  ${describePortalPin(this.machines.portalPinOf(m.id))}`] : []),
+      ...(detail && this.machines.isOnline(m.id) ? [`  ${describePortalPin(this.machines.portalPinOf(m.id))}`] : []),
       // w8946: child daemon hello capability flags (childDaemons / fullProfileChild) for online machines.
       ...(() => {
-        const caps = this.machines.childDaemonCapabilities?.(m.id);
+        const caps = detail ? this.machines.childDaemonCapabilities?.(m.id) : undefined;
         if (!caps) return [];
         const label = caps.childDaemons
           ? (caps.fullProfileChild ? 'childDaemons, fullProfileChild' : 'childDaemons (no fullProfileChild)')
@@ -11539,6 +11547,17 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ...(detail ? [`  last clean-up: ${m.lastCleanup ? describeCleanup(m.lastCleanup) : 'none reported yet'}`] : []),
       this.agentsPart(standing).replace(/^ {2}agents/, '  standing agents'),
     ].join('\n');
+  }
+
+  /** The setup warnings a machine has, by name only, for list_machines without detail (w10887); empty when it has none. */
+  private setupNote(m: Machine): string[] {
+    const pin = this.machines.isOnline(m.id) ? this.machines.portalPinOf(m.id) : undefined;
+    const off = [
+      this.baselineLine(m) ? `off its ${platformNoun(m.platform)} baseline` : undefined,
+      this.standardText(m) ? `off the ${platformNoun(m.platform)} standard` : undefined,
+      pin?.warnings?.length ? 'portal pin warnings' : undefined,
+    ].filter(Boolean);
+    return off.length ? [`  setup (warn only): ${off.join(', ')}; machine: "${m.id}" says how`] : [];
   }
 
   /** Where a machine differs from the other machines of its OS (w6603): tools, daemon feature keys and the portal's own settings. */
@@ -11573,9 +11592,19 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return [
       tool(
         'list_machines',
-        "List the machines (the user's Macs and Windows PCs) agents can run on: platform, online state, label, repo and its branch/uncommitted files, sandboxes, agent cap and standing agents; detail adds folders and the last clean-up. Workers run in their sandboxes only (list_sandboxes).",
-        { detail: z.boolean().optional().describe('Also each machine\'s folders (and protected paths) and its last clean-up (default: left out).') },
-        wrap(async ({ detail }) => [mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n') || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...this.ops.groupLines()].join('\n')),
+        "The machines agents run on: online state, sandboxes, slots, limits, holds, CI runners, standing agents. machine prints one whole; detail every one (long).",
+        {
+          machine: z.string().max(41).optional(),
+          detail: z.boolean().optional().describe('Also setup, folders, protected paths, last clean-up.'),
+        },
+        wrap(async ({ machine, detail }) => {
+          if (machine !== undefined) {
+            const one = mm.list().find((m) => m.id === placeId(machine));
+            if (!one) throw new Error(`no machine "${machine}"; there are: ${mm.list().map((m) => m.id).join(', ') || 'none'}`);
+            return this.describeMachine(one, true);
+          }
+          return [mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n') || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...this.ops.groupLines()].join('\n');
+        }),
       ),
       tool(
         'ffbox_activity',
@@ -12368,7 +12397,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           id: z.string().optional().describe('A request id, e.g. "w12".'),
           status: z.enum(['open', 'all', 'needs_human', 'new', 'question', 'queued', 'blocked', 'active', 'stalled', 'merged', 'done', 'rejected', 'cancelled']).optional().describe('Default open. needs_human: the intake requests nobody works until a reviewer approves or answers them. stalled: requests the ledger cleanup found nothing working on, for their person to close or reopen.'),
           mine: z.boolean().optional().describe("Only your person's requests (a personal orchestrator)."),
-          full_log: z.boolean().optional().describe(`With id: every log entry instead of the last ${LIST_WORK_LOG_TAIL}.`),
+          full_log: z.boolean().optional().describe(`With id: every log entry instead of the last ${LIST_WORK_LOG_TAIL} and every worker report whole.`),
           spend: z.boolean().optional().describe("With id: also the request's full cost block (models, sessions, where the money went); the cost-so-far line is always there."),
           source: z.enum(['people', 'intake', 'discord', 'ffbox', 'nightly']).optional().describe("people: filed by people's orchestrators; intake: from Discord, FFBox and the nightly e2e lab; discord, ffbox or nightly: one of them (nightly: the lab's regressions and each night's scheduled run)."),
           state: z
@@ -13176,7 +13205,7 @@ ${fp}`;
         w.attachments?.length ? attachmentsNote(w.attachments) : '',
         overlaps.length ? `Possible overlaps: ${overlaps.map(overlapLine).join('; ')}.` : 'No overlap with open or recent work.',
         w.humanAsked ? `Asked for by ${w.requestedBy.displayName} in their own turn.` : `Filed outside a turn of ${w.requestedBy.displayName}'s.`,
-        ...findingsLines(w),
+        ...findingsLines(w, '  ', !a.full_log),
         this.spend && a.spend ? `Spend: ${renderRequest(this.spend, w.id, (sid) => this.sessionLink(sid), this.retainDays())}` : '',
         ...logLines(w.log, !!a.full_log),
       ]

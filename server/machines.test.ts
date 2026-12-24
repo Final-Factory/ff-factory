@@ -1348,8 +1348,10 @@ test('machine: a worker installer\'s ssh registration pins its host keys in the 
   mm.sshHome = tmp;
   const tried: string[] = [];
   mm.sshCheck = async (host) => (tried.push(host), { reachable: true, detail: 'ok' });
+  mm.sshDeviceOf = async (a) => ({ names: ['m3'], addresses: [a] });
+  mm.sshResolve = async () => [];
   const ED = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJPzhFYZX4GtbGkBP2Fl8RqwkZaXjQ9fUWN9P+p+/OX3';
-  const r = await mm.registerSsh('mx', { user: 'benryding', host: 'm3', hostKeys: [ED], at: '2026-10-06T21:00:00.000Z' });
+  const r = await mm.registerSsh('mx', { user: 'benryding', host: 'm3', hostKeys: [ED], at: '2026-10-06T21:00:00.000Z' }, '100.64.0.3');
   assert.deepEqual(r, { host: 'benryding@m3', reachable: true, detail: 'ok' });
   assert.deepEqual(tried, ['benryding@m3'], 'the portal tries its ssh at once');
   assert.equal(store.machines.get('mx')!.host, 'benryding@m3');

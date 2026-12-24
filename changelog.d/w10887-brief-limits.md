@@ -1,0 +1,1 @@
+- When the dispatcher compacts, its summary now keeps the limits of a brief it prepared for a request not yet started word for word (each "do not", "ask first" and ban on posting or publishing). A check of a real summary found one dropped (w10887).

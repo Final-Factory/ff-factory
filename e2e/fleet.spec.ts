@@ -960,3 +960,41 @@ test("fleet: a machine's page shows its ffu slots apart from its sandboxes: hold
   await list.scrollIntoViewIfNeeded();
   await proof(page, 'ffu-slots-machine-page');
 });
+
+/** w10946: a computer's changed ssh host key waits on its page; the owner sees both fingerprints and decides on the one shown. */
+test.describe('ssh host key (w10946)', () => {
+  test.use({ serviceWorkers: 'block' });
+  test('machine page: an owner reviews a changed ssh host key and confirms it', async ({ page }) => {
+    const sshPending = {
+      id: 'c'.repeat(64),
+      user: 'me',
+      host: 'loth2800',
+      hostKeys: [],
+      at: new Date(NOW.getTime() - 5 * 60_000).toISOString(),
+      from: '100.64.0.1',
+      fingerprints: ['ssh-ed25519 SHA256:+koIIWWHiEW6W/H2EFiCG17x2EIDf72DS7j28i/PtKU'],
+      pinned: ['ssh-ed25519 SHA256:N7Pjq33sORBtFSpWpAH1PmtZVKQ2cqLnisgHOSku3rs', 'ssh-rsa SHA256:UWKF6TsVsl8bD7e4ASQ/zuiABl98l95+FIMAW/NQivE'],
+    };
+    await fixedFleet(page, '#/machine/lothdesktop', (s) => {
+      const f = fleet(s);
+      return { ...f, machines: f.machines.map((m) => (m.id === 'lothdesktop' ? { ...m, sshPending } : m)) };
+    });
+    const asked: unknown[] = [];
+    await page.context().route(/\/api\/machines\/lothdesktop\/ssh-key\/(confirm|reject)$/, (r) => {
+      asked.push([new URL(r.request().url()).pathname, r.request().postDataJSON()]);
+      return r.fulfill({ status: 409, json: { error: 'lothdesktop has registered another key since this page showed it' } });
+    });
+    const row = page.getByTestId('machine-ssh-key');
+    await expect(page.getByTestId('fl-group-host').or(page.locator('.sb-panel'))).not.toHaveCount(0);
+    if (!(await row.isVisible())) await page.getByRole('button', { name: 'Details', exact: true }).click();
+    await expect(row).toContainText('ssh key changed');
+    if (!isMobile(page)) await proof(page, 'ssh-key-row');
+    await row.getByRole('button', { name: 'Review' }).click();
+    const dialog = page.locator('.modal[role="dialog"]', { hasText: 'Is this LothDesktop\'s new ssh key?' });
+    for (const f of [...sshPending.fingerprints, ...sshPending.pinned]) await expect(dialog).toContainText(f);
+    await proof(page, isMobile(page) ? 'ssh-key-review-phone' : 'ssh-key-review');
+    await dialog.getByRole('button', { name: 'Confirm new key' }).click();
+    await expect.poll(() => asked).toEqual([['/api/machines/lothdesktop/ssh-key/confirm', { change: sshPending.id }]]);
+    await expect(page.locator('.toast', { hasText: 'another key since' })).toBeVisible();
+  });
+});

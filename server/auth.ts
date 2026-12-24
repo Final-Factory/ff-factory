@@ -1173,6 +1173,12 @@ export class Auth {
     this.acting.set(req, username);
   }
 
+  /** w10946: why this request may not take a decision only an owner's own click takes: not an owner, or an orchestrator acting for one. */
+  ownClickRefusal(req: http.IncomingMessage): string | undefined {
+    if (this.acting.has(req)) return 'an owner decides this with their own click in FF Factory, never an agent for them';
+    return this.managesHere(this.user(req)) ? undefined : 'only an owner decides this';
+  }
+
   /** The logged-in username, or undefined; a session whose login no longer exists ends here (w5533). */
   user(req: http.IncomingMessage): string | undefined {
     const acting = this.acting.get(req);

@@ -23,9 +23,9 @@ const git = (cwd: string, ...args: string[]) =>
     env: {
       ...process.env,
       GIT_AUTHOR_NAME: 'Test',
-      GIT_AUTHOR_EMAIL: 'dev@example.com',
+      GIT_AUTHOR_EMAIL: 'dev@finalfactory.com',
       GIT_COMMITTER_NAME: 'Test',
-      GIT_COMMITTER_EMAIL: 'dev@example.com',
+      GIT_COMMITTER_EMAIL: 'dev@finalfactory.com',
     },
   }).trim();
 

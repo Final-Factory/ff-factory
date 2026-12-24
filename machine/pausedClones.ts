@@ -17,7 +17,7 @@ import { clonesIn } from './moveRescue.ts';
  * a kept git folder rules out.
  */
 export type PausedClonesMode = 'off' | 'warn' | 'on';
-export const PAUSED_CLONES_DEFAULT: PausedClonesMode = 'warn';
+export const PAUSED_CLONES_DEFAULT: PausedClonesMode = 'on';
 /** Unused this long, or this long while the disk is low, before its files go. */
 export const PAUSED_CLONE_MS = 6 * 3600_000;
 export const PAUSED_CLONE_LOW_MS = 3600_000;
@@ -25,7 +25,7 @@ export const PAUSED_CLONE_LOW_MS = 3600_000;
 export const PAUSED_CLONE_MIN_BYTES = 50e6;
 export const CLONE_NOTE = 'FF-CLONE-FILES-REMOVED.md';
 
-/** daemon.json `pausedClonesMode`: "on" removes, "warn" only logs, "off" does neither (the way back). A value it does not know is "warn". */
+/** daemon.json `pausedClonesMode`: "on" removes, "warn" only logs, "off" does neither (the way back). Unset is "on". A value it does not know is "warn". */
 export function pausedClonesMode(v: unknown): PausedClonesMode {
   if (v === undefined) return PAUSED_CLONES_DEFAULT;
   const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
@@ -66,9 +66,11 @@ export function trulyWithin(dir: string, root: string): boolean {
 
 /** When the clone was last used: its git folder's own files and its first level. Reading a clone's state writes none of them. */
 export function lastUsed(dir: string): number {
-  const at = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false })?.mtimeMs ?? 0;
   const g = path.join(dir, '.git');
-  return Math.max(at(dir), ...['index', 'HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'config', path.join('logs', 'HEAD')].map((f) => at(path.join(g, f))), ...fs.readdirSync(dir).map((n) => at(path.join(dir, n))));
+  // A worktree's `.git` is a file: nothing is under it to look at, and the judge says so in its own words.
+  const inGit = !!fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory();
+  const at = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  return Math.max(at(dir), ...(inGit ? ['index', 'HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'config', path.join('logs', 'HEAD')] : []).map((f) => at(path.join(g, f))), ...fs.readdirSync(dir).map((n) => at(path.join(dir, n))));
 }
 
 /** A link in the git folder, or in its `info`, where this rule and closedCloneRescue.ts write: what it leads to is not theirs. */
@@ -121,12 +123,19 @@ async function filtersOf(dir: string, files: readonly string[]): Promise<Map<str
 
 /**
  * A filter of its own on any file, tracked or not: one that strips on commit (nbstripout) leaves git with less than the file holds,
- * and git status calls that unchanged. LFS keeps the whole file.
+ * and git status calls that unchanged. LFS keeps the whole file. Nor does git hold a binary file that its attributes call text (the
+ * game's `*.asset eol=lf` over a baked LightingData.asset): each CR LF in it went into git as LF.
  */
 export async function filterWhy(dir: string): Promise<string | undefined> {
   const files = (await git(dir, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], 5 * 60_000)).split('\0').filter(Boolean);
   const own = [...(await filtersOf(dir, files))].find(([, f]) => f !== 'lfs');
-  return own ? `a git filter (${own[1]}) stands between its files and git, which may not hold all that is in them (${own[0]})` : undefined;
+  if (own) return `a git filter (${own[1]}) stands between its files and git, which may not hold all that is in them (${own[0]})`;
+  for (const l of (await git(dir, ['ls-files', '-z', '--eol', '--cached', '--others', '--exclude-standard'], 5 * 60_000)).split('\0')) {
+    // "i/-text w/-text attr/text eol=lf<tab>path": binary on disk, and text for sure by its attributes (text=auto leaves binary alone).
+    const file = /^i\/\S* +w\/-text +attr\/text(?: [^\t]*)?\t([\s\S]+)$/.exec(l)?.[1];
+    if (file && (await fs.promises.readFile(path.join(dir, file))).includes('\r\n')) return `git turns line endings in a binary file, so it does not hold it as it is (${file})`;
+  }
+  return undefined;
 }
 
 /**

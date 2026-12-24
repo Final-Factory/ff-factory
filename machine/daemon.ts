@@ -147,6 +147,7 @@ import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, stal
 import { MACHINE_CLEANUP_DEFAULTS } from '../server/config.ts';
 import { editorFolderOf, ownRecheck, planOwnLeftovers, playerSlotRoots, procNaming, runOwnLeftovers, type OwnLeftoverInputs } from '../server/ownLeftovers.ts';
 import { hubEditorDirs, hubListedEditors, linuxEditorFenceFor, listWinDialogs, lowEditorFenceIn, macEditorFenceFor, macEditorStatusDir, realDeps as realUnityDeps, type EditorFence, type LandlockEditorFence, type LowEditorFence, type SeatbeltEditorFence } from './unity.ts';
+import { useWinProcs } from './winProcs.ts';
 import { listMacDialogs } from './macDialogs.ts';
 import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './unityReaper.ts';
 import { seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
@@ -671,13 +672,13 @@ export interface DaemonConfig {
   deadSlotCacheMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `pausedClonesMode`, every OS: what a clean-up pass does with a git clone in the temp folder of a stopped
-   * worker whose request is still open, unused for hours (machine/pausedClones.ts). warn (the default): log the size of its checked-out
-   * files; on: take the unchanged ones out, its git folder kept whole, `git sparse-checkout disable` brings them back; off: neither. Takes effect at the daemon's next start.
+   * worker whose request is still open, unused for hours (machine/pausedClones.ts). warn: log the size of its checked-out
+   * files; on (the default): take the unchanged ones out, its git folder kept whole, `git sparse-checkout disable` brings them back; off: neither. Takes effect at the daemon's next start.
    */
   pausedClonesMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `closedCloneRescueMode`, every OS: what a clean-up pass does with a git clone of a worker whose requests all
-   * closed, kept because work in it is on no remote (machine/closedCloneRescue.ts). warn (the default): log it with its size; on:
+   * closed, kept because work in it is on no remote (machine/closedCloneRescue.ts). warn: log it with its size; on (the default):
    * push that work to rescue branches on its private GitHub repository, then remove it; off: neither. Takes effect at the next start.
    */
   closedCloneRescueMode?: 'off' | 'warn' | 'on';
@@ -9922,6 +9923,7 @@ if (isMainModule(import.meta.filename)) {
   // w6077: programs start from a thread of their own, not the loop (server/spawnThread.ts): starting one PowerShell held BEAST's
   // loop up to 35.5 s. FF_SPAWN_THREAD=off (daemon.json "env") starts them on the loop again; a thread that keeps dying does too.
   useSpawnThread(process.env.FF_SPAWN_THREAD !== 'off', (line) => log(line));
+  useWinProcs(appDirOfConfig(cfg), (line) => log(line));
   // w8616: a home walk's folder read that does not answer (a macOS privacy check) is said in the log and passed over.
   useHomeWalkLog((line) => log(line));
   // w6784: a probe kind whose last one is stuck past its kill (a WMI hang) is not piled up on; FF_PROBE_GUARD=off|warn|enforce.

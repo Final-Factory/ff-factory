@@ -41,7 +41,8 @@ import { appTokenFor } from '../shared/githubAppRoute.ts';
 import { agentPythonDir, pinnedAgentPythonReady } from '../server/agentPython.ts';
 import { run as runAsync } from '../server/proc.ts';
 import { folderChainProblem, pickEnv, realFolderFs, runnerStageCheck, type Exec, type FolderFs } from './lowIntegrity.ts';
-import { csHelperAsync, type CscRun } from './csHelper.ts';
+import { csHelperAsync } from './csHelper.ts';
+import { cscOffThread } from './cscOffThread.ts';
 import { readRegularFile } from '../server/fsLink.ts';
 import { noCiRunnersWhy } from './noCiRunners.ts';
 
@@ -1082,16 +1083,6 @@ export const adoptModulePath = (sys: string) => path.win32.join(sys, 'System32',
 export function runnerAdoptHelper(appDir: string, log: (line: string) => void): Promise<string | undefined> {
   return csHelperAsync(appDir, path.join(import.meta.dirname, 'winRunnerAdopt.cs'), 'ffrunneradopt', 'runner adopt: the helper', log, undefined, undefined, cscOffThread);
 }
-
-/**
- * csHelperAsync's runner over proc.ts's run: csc started off the event loop thread, its answer awaited. csc writes its
- * `error CS...` lines to stdout, and run() fills an empty stderr with Node's "Command failed: ..." message, so stdout
- * comes first and both are kept (review of #1874: `stderr || stdout` logged only the command line).
- */
-export const cscOffThread: CscRun = async (csc, args, o) => {
-  const r = await runAsync(csc, args, { cwd: o.cwd, timeoutMs: o.timeoutMs, ...(o.env ? { env: o.env } : {}) });
-  return { status: r.code, out: [r.stdout, r.stderr].filter((s) => s.trim()).join('\n') };
-};
 
 /**
  * A helper build run once and shared; a build that answered no exe, or threw, is tried again on the next call, never

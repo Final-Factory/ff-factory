@@ -159,10 +159,10 @@ test('w9785: parrelsync-clone relaxes the sandboxes parent guard while keeping s
   assert.match(p2.listed?.find((l) => l.path === c2.lib)?.why ?? '', /kept: the guard keeps it/);
 });
 
-function initLocalRepo(dir: string) {
+function initLocalRepo(dir: string, email = 't@example.com') {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'a.txt'), 'a');
-  const env = { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 't@example.com' };
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: email };
   execFileSync('git', ['init', '-q'], { cwd: dir, env });
   execFileSync('git', ['add', 'a.txt'], { cwd: dir, env });
   execFileSync('git', ['commit', '-q', '-m', 'a'], { cwd: dir, env });
@@ -179,6 +179,7 @@ test('w9785: closed temp folders holding agent-tools-* or ffw-w1379-* fixture re
   initLocalRepo(path.join(sAgent, 'agent-tools-BLq3Hi', 'ffw', 'tools-medium', 'final-factory-agents.broken'));
   initLocalRepo(path.join(sW1379, 'ffw-w1379-ai8FZC', 'tmp', 'ffa-b0b0b0b0', 'ff'));
   initLocalRepo(path.join(sReal, 'ffu'));
+  initLocalRepo(path.join(sReal, 'agent-tools-notes', 'x'), '1+dev@users.noreply.github.com');
   // Backdate every file and directory so untouched checks pass.
   const backdate = (d: string) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -207,5 +208,6 @@ test('w9785: closed temp folders holding agent-tools-* or ffw-w1379-* fixture re
   assert.ok(p.items.some((i) => i.path === sAgent), `expected ${sAgent} planned; listed=${JSON.stringify(p.listed)}`);
   assert.ok(p.items.some((i) => i.path === sW1379), `expected ${sW1379} planned; listed=${JSON.stringify(p.listed)}`);
   assert.equal(p.items.some((i) => i.path === sReal), false, 'real unpushed repo stays protected');
+  assert.equal(p.items.some((i) => i.path.startsWith(path.join(sReal, 'agent-tools-notes'))), false, 'nor does a fixture\'s name alone let a real commit go (w10991)');
   assert.ok(p.listed?.some((l) => l.path === path.join(sReal, 'ffu')), `expected real repo listed; listed=${JSON.stringify(p.listed)}`);
 });

@@ -672,6 +672,11 @@ machines.linkRefusedAlert = (_machineId, title, text) => {
   notifier.host(title, text);
   machines.report?.(text);
 };
+// w10946: a computer registered an ssh host key other than the pinned one: an owner confirms it on its page.
+machines.sshPendingAlert = (_machineId, title, text) => {
+  notifier.host(title, text);
+  machines.report?.(text);
+};
 // w8913: a second daemon on a connected machine dials with its replaced credential, to the orchestrator and the host's devices.
 machines.replacedDialAlert = (_machineId, title, text) => {
   notifier.host(title, text);
@@ -3941,6 +3946,21 @@ route('POST', '/api/machines', async (req) => {
   });
 });
 
+// w10946: an owner confirms or rejects a computer's changed ssh host key. Only their own signed-in page: portal_action (an
+// orchestrator acting for its person) is refused here as well as in server/portalAct.ts, and no API key reaches /api/.
+route('POST', '/api/machines/([\\w-]+)/ssh-key/(confirm|reject)', async (req, [id, verdict]) => {
+  const refusal = auth.ownClickRefusal(req);
+  if (refusal) throw new HttpError(403, refusal);
+  machines.require(id);
+  const b = await readJson<{ change?: string }>(req);
+  const by = requesterOf(req).displayName;
+  try {
+    return machineView(await machines.decideSsh(id, need(b.change, 'change'), verdict === 'confirm', by));
+  } catch (e) {
+    throw new HttpError(409, (e as Error).message);
+  }
+});
+
 // The dashboard's Add a machine with a join code (w1592, server/machineJoinHttp.ts): owners only. The answer carries the code
 // once, and the Windows installer with it written in, for the person to take to the PC; the credential never comes here.
 const requireJoinOwner = (req: http.IncomingMessage) => {
@@ -4510,7 +4530,7 @@ const server = http.createServer(async (req, res) => {
           publicKey: () => portalPublicKey(),
           tailnetAddress: () => tailnetAddress(run),
           strict: async (id) => ({ mode: portalSshMode(cfg.portalSsh, id), unused: portalSshUnused(cfg.portalSsh, id, store.machines.get(id)?.noSsh), addrs: await portalSshAddrs() }),
-          register: (id, ssh) => machines.registerSsh(id, ssh),
+          register: (id, ssh, from) => machines.registerSsh(id, ssh, from),
           check: (id) => machines.checkSsh(id),
           refused: () => (dryRun() ? DRY_RUN_WHY : undefined),
         },

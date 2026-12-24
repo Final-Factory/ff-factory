@@ -1,4 +1,5 @@
 import type http from 'node:http';
+import { clientAddress } from './clientAddress.ts';
 import { authorizedKeyLine, parseSshRegistration, type MachineSsh } from './machineSsh.ts';
 
 /**
@@ -16,7 +17,8 @@ export interface MachineSshDeps {
    * address the portal has (the last good ones when it cannot read them now). Absent: warn for every machine.
    */
   strict?(id: string): Promise<{ mode: 'warn' | 'enforce'; unused: boolean; addrs: string[] }>;
-  register(id: string, ssh: MachineSsh): Promise<{ host: string; reachable: boolean; detail: string }>;
+  /** `from`: the request's client address. `refused`: nothing was registered, and why (w10946, server/machineSshOwn.ts). */
+  register(id: string, ssh: MachineSsh, from: string): Promise<{ host: string; reachable: boolean; detail: string } | { refused: string }>;
   /** Whether the portal's ssh gets in now, with what is registered (GET ?check=1, w1592: the join bootstrap's summary). */
   check?(id: string): Promise<{ host: string; reachable: boolean; detail: string }>;
   /** Why it acts on nothing (a dry-run portal), or undefined. */
@@ -68,7 +70,8 @@ export async function machineSshHttp(d: MachineSshDeps, req: http.IncomingMessag
     if ('error' in reg) return send(res, 400, reg);
     const why = d.refused?.();
     if (why) return send(res, 409, { error: why });
-    return send(res, 200, await d.register(id, reg));
+    const r = await d.register(id, reg, clientAddress(req));
+    return 'refused' in r ? send(res, 409, { error: r.refused }) : send(res, 200, r);
   }
   return send(res, 405, { error: 'GET or POST /machine/ssh' });
 }

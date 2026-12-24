@@ -1359,6 +1359,11 @@ export interface Machine {
    */
   ssh?: { user: string; host: string; hostKeys: string[]; at: string };
   /**
+   * w10946: a registration from this computer whose host keys are not the pinned ones, waiting for an owner on its page.
+   * `ssh` and its pins stay in force meanwhile. `id` names this exact change; fingerprints as `ssh-keygen -lf` prints them.
+   */
+  sshPending?: { id: string; user: string; host: string; hostKeys: string[]; at: string; from: string; fingerprints: string[]; pinned: string[] };
+  /**
    * Its worker install has no portal ssh (w4674): it joined with -NoSsh (the worker join, w1596), so no sshd answers on
    * port 22 there by design. Its daemon's hello says so (root.json); the portal and the ops worker then plan no ssh to it
    * (server/machines.ts sshProblem): an update goes over its daemon's link, work on it to a local worker in its sandboxes.

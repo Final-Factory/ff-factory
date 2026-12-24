@@ -366,7 +366,7 @@ function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
 
   const ffMachines: StateRecord[] = [];
   for (const m of asIdList(stateRaw.machines)) {
-    const { ssh: _ssh, daemonExtras: _de, ...rest } = m;
+    const { ssh: _ssh, sshPending: _sp, daemonExtras: _de, ...rest } = m;
     ffMachines.push({ ...rest, id: m.id, online: false });
   }
 
