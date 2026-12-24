@@ -40,6 +40,7 @@ import { assessPreMergeFreshness, checkPreMergeFreshness, MAX_FRESH_RECHECKS, ty
 import type { GroupedRecheck } from './groupedRecheck.ts';
 import { ciQueueScaleMode, isHeldBackText } from './ciQueue.ts';
 import { repoCi } from './repoCi.ts';
+import { PLACES_SLICE, runSliced, runWhole } from './slices.ts';
 
 const EVERY_MS = 60_000;
 /**
@@ -97,7 +98,7 @@ export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?:
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork'>>;
+    Partial<Pick<Orchestrators, 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -243,6 +244,9 @@ export class BlockerWatch {
   /** w4925: the compile verdict of each pair run's commit, by "<repo>@<sha>", and when it was read. */
   private readonly compileSeen = new Map<string, { at: number; done: boolean; lines?: string[]; run?: string }>();
   private readonly d: BlockerWatchDeps;
+  /** The budgets of the look's stretches (w10866); a test sets them to let go at every step (-1) or never (Infinity). */
+  sliceMs = GATE_SLICE_MS;
+  placesSliceMs = PLACES_SLICE.ms;
 
   constructor(d: BlockerWatchDeps) {
     this.d = d;
@@ -274,14 +278,22 @@ export class BlockerWatch {
    * w2357) and a report older than REPORTED_WAIT_MS are left be.
    */
   recordReportedWaits(): [string, string][] {
+    return runWhole(this.recordReportedWaitSteps());
+  }
+
+  /** recordReportedWaits, letting go before each request, which is read again after (w10866). */
+  private *recordReportedWaitSteps(): Generator<void, [string, string][]> {
     const record = this.d.orchestrators.recordReportedWait?.bind(this.d.orchestrators);
     const resume = this.d.orchestrators.resumeClosedWait?.bind(this.d.orchestrators);
     if (!record) return [];
     const now = this.now();
     const out: [string, string][] = [];
-    for (const w of [...this.d.store.work.values()]) {
+    const waits = (w: WorkItem) => (w.status === 'active' || w.status === 'stalled') && !gatesOf(w).length;
+    for (const id of [...this.d.store.work.values()].filter(waits).map((w) => w.id)) {
+      yield;
+      const w = this.d.store.work.get(id);
+      if (!w || !waits(w)) continue;
       try {
-        if ((w.status !== 'active' && w.status !== 'stalled') || gatesOf(w).length) continue;
         // The newest worker's report (w2422); w2476: any other worker still on it, for a wait on another of its workers only (w2448's
         // b9cd085e waited on 17cae99a, the newer one, which ran on).
         const team = [...new Set([w.requestedBy, ...w.requesters].map((r) => r.displayName))];
@@ -398,13 +410,20 @@ export class BlockerWatch {
    * which side moves.
    */
   flagDeadWaits(): [string, string][] {
+    return runWhole(this.flagDeadWaitSteps());
+  }
+
+  /** flagDeadWaits, letting go before each request, which is read again after (w10866). */
+  private *flagDeadWaitSteps(): Generator<void, [string, string][]> {
     const flag = this.d.orchestrators.flagDeadWait?.bind(this.d.orchestrators);
     if (!flag) return [];
     const now = this.now();
     const out: [string, string][] = [];
     const openWork = this.d.store.openWork ?? this.d.store.work;
-    for (const w of [...openWork.values()]) {
-      if (w.status !== 'blocked') continue;
+    for (const id of [...openWork.values()].filter((w) => w.status === 'blocked').map((w) => w.id)) {
+      yield;
+      const w = this.d.store.work.get(id);
+      if (w?.status !== 'blocked') continue;
       for (const g of gatesOf(w)) {
         const t = g.kind === 'request' && g.ref ? this.d.store.work.get(g.ref.toLowerCase()) : undefined;
         if (!t || (t.status !== 'active' && t.status !== 'stalled') || gatesOf(t).length) continue;
@@ -460,21 +479,42 @@ export class BlockerWatch {
       return did;
     }
     this.busy = true;
+    // w7753: the gates that cleared are acted on in slices: each clear resumes a worker (its wake, syncWaiting and the
+    // ledger's index again), and 50 at once were one 2.8 s block at 16:41:43Z on 2026-12-02 (resumeGatedWorker > schedule).
+    // w10866: and so is the rest of the look, between its steps and between requests: one stretch from the last read of
+    // GitHub to its end held the loop 1.1 to 2.2 s every few minutes on 2026-12-24. What follows a breath reads its request again.
+    let slice = performance.now();
+    const breathe = async () => {
+      if (performance.now() - slice <= this.sliceMs) return;
+      await new Promise<void>((r) => setImmediate(r));
+      slice = performance.now();
+    };
+    const paced = async <T>(steps: Generator<void, T>): Promise<T> => {
+      for (;;) {
+        const r = steps.next();
+        if (r.done) return r.value;
+        await breathe();
+      }
+    };
     try {
       // w6235: a queued pair run marked pre-w5297 whose commit reads FF_GAME_DATA_DIR is placed like any other, before the queue is read.
       for (const id of await this.d.legacyPairs?.().catch((): string[] => []) ?? []) did.set(id, 'its commit reads FF_GAME_DATA_DIR: no longer a pre-w5297 pair run');
       // w1089: a block that is only a wait for capacity is Queued, not Blocked, whoever set it and whenever.
       for (const id of this.d.orchestrators.requeueCapacityBlocks?.() ?? []) did.set(id, 'requeued: a block that waited only for capacity');
+      await breathe();
       // w2304: a pair run that lost a leg mid-run starts again whole, Queued, never Stalled.
       for (const id of this.d.orchestrators.requeueBrokenPairs?.() ?? []) did.set(id, 'requeued: a pair run that lost a leg mid-run');
+      await breathe();
       // w4925: a pair run whose commit CI failed to compile ends with the errors, before its legs build and run players.
       for (const [id, why] of await this.compileFailedPairs()) did.set(id, why);
       // w2422: a wait a stopped worker's report names with no blocked_on recorded becomes its gate first, so the look below
       // clears it and resumes that worker like any other.
-      for (const [id, why] of this.recordReportedWaits()) did.set(id, why);
+      for (const [id, why] of await paced(this.recordReportedWaitSteps())) did.set(id, why);
+      await breathe();
       // w3289: a worker on a request others wait on the report of, never told what to mark (it started, or slept, when the
       // block was set), is told now, so a milestone it reached (a release live with its notes posted) unblocks them.
       for (const [id, why] of this.d.orchestrators.retellReportWaits?.() ?? []) did.set(id, why);
+      await breathe();
       // w2433: requests Blocked on a machine offline past ledger.offlineNoticeMinutes under their workers are named to the dispatcher.
       for (const id of this.d.orchestrators.noticeLongOffline?.() ?? []) did.set(id, 'named to the dispatcher: its machine has been offline long');
       // w9701: trunk-red holds set or cleared, and held runs cancelled, before the holds are read below.
@@ -614,7 +654,11 @@ export class BlockerWatch {
         return (hl && (hl.state !== 'open' || hl.conflict)) || (r?.ranLong && !heldCancel(r, g)) ? undefined : r;
       }) ?? []) did.set(id, why);
       // w1094: what each pull request's checks say now, on its gates, so a gate still open says why in the ledger.
-      for (const [key, state] of ci) if (state) this.d.orchestrators.noteCiRead?.(key.split('@')[0], state.text, { head: key.split('@')[1], ...(state.queued ? { queued: true } : {}) });
+      for (const [key, state] of ci) {
+        if (!state) continue;
+        await breathe();
+        this.d.orchestrators.noteCiRead?.(key.split('@')[0], state.text, { head: key.split('@')[1], ...(state.queued ? { queued: true } : {}) });
+      }
       // w3758: a read GitHub's rate limit refused pauses the gate (it never clears it), once in each waiting request's log.
       for (const ref of new Set([...ci.keys(), ...pr.keys()])) {
         const f = this.ciFailing.get(ref)?.rateLimited ? this.ciFailing.get(ref) : this.prFailing.get(ref)?.rateLimited ? this.prFailing.get(ref) : undefined;
@@ -627,14 +671,18 @@ export class BlockerWatch {
       // w9032: a request the ledger stalled because a request it waits on stalled (blockerStuck) is Blocked on it again once
       // that one moves: w8486 sat Stalled, read as waiting on lothsahn through w8965's old "waiting on lothsahn to pick" line,
       // after lothsahn answered w8965 and it ran again. Only request gates: theirs is the only stall that can end so.
-      for (const w of this.d.store.work.values()) {
-        if (w.status !== 'stalled' || w.stalled?.kind !== 'blocked') continue;
+      for (const { id, status } of this.d.store.work.values()) {
+        if (status !== 'stalled') continue;
+        await breathe();
+        const w = this.d.store.work.get(id);
+        if (w?.status !== 'stalled' || w.stalled?.kind !== 'blocked') continue;
         const gates = w.stalled.gates ?? gatesOf(w);
         if (!gates.length || !gates.every((g) => g.kind === 'request')) continue;
         const verdicts = gates.map((g) => blockerVerdict(g, facts, w.id));
         if (verdicts.some((v) => v.state === 'stuck' || v.state === 'decide')) continue;
         if (this.d.orchestrators.blockerMoving(w.id, verdicts.map((v) => v.why).join('; '))) did.set(w.id, `moving: ${verdicts.map((v) => v.why).join('; ')}`);
       }
+      await breathe();
       for (const [id, why] of this.oneWakePerPr(blocked, facts)) did.set(id, why);
       // w7760: a request that left Blocked by any route forgets the incident its log named.
       for (const id of this.incidentNoted.keys()) if (!blocked.some((w) => w.id === id)) this.incidentNoted.delete(id);
@@ -663,17 +711,9 @@ export class BlockerWatch {
           return false;
         }
       };
-      // w7753: the gates that cleared are acted on in slices: each clear resumes a worker (its wake, syncWaiting and the
-      // ledger's index again), and 50 at once were one 2.8 s block at 16:41:43Z on 2026-12-02 (resumeGatedWorker > schedule).
-      let slice = performance.now();
-      const yieldSometimes = async () => {
-        if (performance.now() - slice <= GATE_SLICE_MS) return;
-        await new Promise<void>((r) => setImmediate(r));
-        slice = performance.now();
-      };
       const seenAt = new Map<string, number>();
       for (const w of blocked) {
-        await yieldSometimes();
+        await breathe();
         seenAt.set(w.id, this.mergedThisLook.size);
         await judge(w);
       }
@@ -687,7 +727,7 @@ export class BlockerWatch {
           const late = after(w);
           const live = this.d.store.work.get(w.id);
           if (!late.length || !live || !gatesOf(live).some((g) => g.kind === 'pr' && g.ref && late.includes(g.ref.toLowerCase()))) continue;
-          await yieldSometimes();
+          await breathe();
           await judge(w);
         }
       }
@@ -695,6 +735,7 @@ export class BlockerWatch {
       await this.d.groupedRecheck?.tick().catch((e: Error) => console.log(`grouped recheck: ${e.message}`));
       // w2357: a wait cycle (A Blocked on B, B Blocked on A) clears by itself never: the side that can act is resumed, and it
       // is logged. w2335 and its timed leg w2338 waited on each other until the 4-hourly unjam sweep found them.
+      await breathe();
       for (const cycle of waitCycles(this.d.store.work.values(), (w) => this.saysWaitsOn(w))) {
         try {
           const brk = cycleBreak(cycle, facts);
@@ -708,8 +749,9 @@ export class BlockerWatch {
           console.warn(`blocker watch: CYCLE: ${cycle.join(', ')}: ${(e as Error).message}`);
         }
       }
+      await breathe();
       for (const [id, why] of this.tellPrConflicts(health)) did.set(id, why);
-      for (const [id, why] of this.flagDeadWaits()) did.set(id, why);
+      for (const [id, why] of await paced(this.flagDeadWaitSteps())) did.set(id, why);
       // w1094, the backstop: a request still Blocked on CI that finished more than RESUME_SWEEP_MS ago (the clearing above
       // threw for it) is said loudly, once, and its CI gate is cleared again.
       const now = this.now();
@@ -733,8 +775,11 @@ export class BlockerWatch {
           if (st === 'pending' || st === 'running') this.ciDoneAt.set(ciKey(g.ref, g.head), now);
         }
       }
-      for (const w of this.d.store.work.values()) {
-        if (w.status !== 'blocked') continue;
+      for (const { id, status } of this.d.store.work.values()) {
+        if (status !== 'blocked') continue;
+        await breathe();
+        const w = this.d.store.work.get(id);
+        if (w?.status !== 'blocked') continue;
         // w7945: a CI wait given back after a hold, whose runs are only cancelled, waits CI_RERUN_WAIT_MS for their re-run first.
         const g = gatesOf(w).find((x) => x.kind === 'ci' && x.ref && ci.get(ciKey(x.ref, x.head))?.done && now - (this.ciDoneAt.get(ciKey(x.ref, x.head)) ?? now) >= RESUME_SWEEP_MS && !(x.afterHold && ci.get(ciKey(x.ref, x.head))?.cancelled && now - (Date.parse(x.afterHold.at) || now) < CI_RERUN_WAIT_MS));
         if (!g) continue;
@@ -752,16 +797,20 @@ export class BlockerWatch {
         }
       }
       // w1094: a worker a gate's clearing resumed that never took the message is resumed again (Orchestrators.sweepResumes).
+      await breathe();
       const swept = this.d.orchestrators.sweepResumes?.((sid) => this.d.queued?.(sid) ?? false);
       if (swept) for (const [id, what] of swept) did.set(id, `sweep: ${what}`);
       // w1841: a worker whose report waits on a machine's bench lock, with nothing else to bring it back, is told it is free.
+      await breathe();
       for (const [id, what] of this.d.benchResume?.() ?? []) did.set(id, `bench: ${what}`);
+      await breathe();
       for (const [id, what] of this.d.awayMove?.() ?? []) did.set(id, `away: ${what}`);
       // Conditional decisions (w830): a person's "close it once #1314 merges", carried out or dropped when the fact is met.
       const decided = [...this.d.store.work.values()].filter((w) => w.conditional?.length);
       for (const w of decided) for (const c of w.conditional!) if (c.when.kind !== 'request_done' && !pr.has(c.when.ref)) pr.set(c.when.ref, await this.prOf(c.when.ref));
       const cfacts = { now: this.now(), work: (id: string) => this.d.store.work.get(id.toLowerCase()), pr: (ref: string) => this.mergedThisLook.get(ref.toLowerCase()) ?? pr.get(ref) };
       for (const w of decided) {
+        await breathe();
         for (const c of [...(this.d.store.work.get(w.id)?.conditional ?? [])]) {
           const v = conditionalVerdict(c, cfacts);
           if (v.state === 'wait') continue;
@@ -772,16 +821,21 @@ export class BlockerWatch {
       }
       // w2217: a request left undecided past the bound is offered to the dispatcher again, once. Not one of the blocked
       // requests this map is about: its log line and the journal say it.
+      await breathe();
       this.d.orchestrators.undecidedBound?.();
+      await breathe();
       // Timed work waiting on a computer that takes no timed runs (w1872): re-placed first, so the room flag below can start it.
       for (const id of this.d.orchestrators.replaceNoTimedWaits?.() ?? []) did.set(id, 're-placed: timed work off a computer that takes no timed runs');
       // A Queued timed leg (w1969, w2048, w2055): started on an idle computer, pre-empted onto a small one, or re-queued by priority.
-      for (const id of this.d.orchestrators.timedLegBound?.() ?? []) did.set(id, 'timed leg: started, pre-empted or re-queued (w2055)');
+      await breathe();
+      for (const id of await this.d.orchestrators.timedLegBoundSliced?.() ?? []) did.set(id, 'timed leg: started, pre-empted or re-queued (w2055)');
       // A Steam pair run on a fleet short of computers signed in to Steam (w2459): Blocked on that, not Queued.
+      await breathe();
       for (const id of this.d.orchestrators.holdSteamPairs?.() ?? []) did.set(id, 'blocked: too few computers signed in to Steam for its pair run (w2459)');
       // w6769: the steps below read places() and the claims once between them, again only after one saved or dropped a
-      // request (Store.workRev) or said it changed one. Nothing below awaits.
-      const tail = () => {
+      // request (Store.workRev) or said it changed one. w10866: and again after a yield, which lets the event loop go between
+      // two of the three; roomFacts and the flags it leads to stay in one stretch.
+      const tail = function* (this: BlockerWatch): Generator<void, void> {
         let rev = this.d.store.workRev;
         const after = (ids: readonly unknown[]) => {
           if (ids.length || this.d.store.workRev !== rev) this.d.placementChanged?.();
@@ -797,16 +851,18 @@ export class BlockerWatch {
           console.warn(`blocker watch: exclusion audit (w6687): ${(e as Error).message}`);
         }
         after(audited);
+        yield;
         // w4618: a Queued pair run that one computer runs (no reason to need computers at once) is cut to one leg, once.
         const cut = this.d.orchestrators.cutDefaultPairs?.() ?? [];
         for (const id of cut) did.set(id, 'cut to one leg: a pair run with no reason to need computers at once (w4618)');
         after(cut);
+        yield;
         // Queued with room (w643): the same room test the page and decide_work queue read, for game work and for agent-slot work (w1098).
         const room: RoomNow | undefined = this.d.roomFacts?.() ?? (this.d.room ? { game: this.d.room(), agent: [], held: [] } : undefined);
         if (room && (room.game.length || room.agent.length || room.reserved?.length)) for (const id of this.d.orchestrators.flagQueuedWithRoom(room)) did.set(id, 'flagged: queued while a computer has room');
       };
-      if (this.d.placementOnce) this.d.placementOnce(tail);
-      else tail();
+      await breathe();
+      await runSliced(tail.call(this), this.placesSliceMs, this.d.placementOnce);
     } catch (e) {
       console.warn(`blocker watch: ${(e as Error).message}`);
     } finally {

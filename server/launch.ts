@@ -547,6 +547,8 @@ export const CATALOG = {
     last: rangedNumber(5, 400, 'How many events (default 40).').optional(),
     limit: rangedNumber(5, 400, 'Same as last.').optional(),
     full_text: z.boolean().optional().describe('Longer cuts of each message and tool call (default: assistant text 600 characters, tool input 120).'),
+    summary: rangedNumber(1, undefined, "An orchestrator's compaction summary in place of its events, with each section's size: 1 the latest, 2 the one before (w10887).").optional(),
+    offset: rangedNumber(0, undefined, 'With summary: from this character (the next page).').optional(),
     ...TRANSCRIPT_WINDOW_SCHEMA,
   },
   /** w4497: full-text search over every agent's transcript, read-only; every worker's since w4528. */

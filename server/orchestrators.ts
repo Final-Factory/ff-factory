@@ -121,6 +121,7 @@ import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, Condi
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
+import { PLACES_SLICE, runSliced, runWhole } from './slices.ts';
 import { auditExclusions, exclusionMode, exclusionReason, markText, needsUnreasoned, warnLine, type ExclusionFacts, type ExclusionVerdict } from './exclusionAudit.ts';
 import { waitingItems } from '../shared/waiting.ts';
 import type { WorkLive } from '../shared/workState.ts';
@@ -7999,10 +8000,21 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // w2358: each leg's step and each move read places() afresh, every sandbox's free() asked again for every timed request on
     // every blocker-watch pass: on 2026-10-27 11:48-11:56Z (stall profile) timedLegBound took 6.1-10.4 s of a minute, nearly
     // all of it in places(). The computers are read once and again only after a leg started, moved or was re-queued.
-    return this.d.placesOnce ? this.d.placesOnce(() => this.timedLegBoundNow()) : this.timedLegBoundNow();
+    const run = () => runWhole(this.timedLegSteps());
+    return this.d.placesOnce ? this.d.placesOnce(run) : run();
   }
 
-  private timedLegBoundNow(): string[] {
+  /**
+   * w10866: timedLegBound with the event loop free between requests: whole, it was the longest step of the blocker watch's
+   * look. Each stretch reads the computers again (placesOnce). One at a time: only the blocker watch's look calls it.
+   */
+  async timedLegBoundSliced(ms = PLACES_SLICE.ms): Promise<string[]> {
+    if (!this.d.timedLegStep) return this.timedLegBoundW2048();
+    return runSliced(this.timedLegSteps(), ms, this.d.placesOnce);
+  }
+
+  /** timedLegBound's steps: it lets go before each request it asks the computers about, which it reads again after. */
+  private *timedLegSteps(): Generator<void, string[]> {
     const done: string[] = [];
     const did = (id: string) => {
       done.push(id);
@@ -8010,9 +8022,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     };
     const widened: string[] = [];
     for (const id of this.d.withdrawStaleTimedHere?.() ?? []) if (!done.includes(id)) did(id);
-    for (const w of this.store.work.values()) {
+    for (const each of this.store.work.values()) {
+      if (!isOpen(each) || (!each.timedLeg && (each.status === 'queued' || !needsTimed(each)))) continue;
+      yield;
+      const w = this.store.work.get(each.id);
+      if (!w || !isOpen(w)) continue;
       const leg = w.timedLeg;
-      if (!isOpen(w)) continue;
       if (!leg) {
         // w2277: a started request marked timed that waits for a bench ticket on a big computer moves the same way.
         if (w.status === 'queued' || !needsTimed(w)) continue;
@@ -8071,9 +8086,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (first) widened.push(w.id);
       did(w.id);
     }
-    if (widened.length)
+    // One that started or closed while the pass let go is no longer a leg to place.
+    const waiting = widened.filter((id) => this.store.work.get(id)?.status === 'queued');
+    if (waiting.length)
       this.toDispatcher(
-        `[ledger] Timed legs that may now go to a big computer (w2048 fallback; w2055: high or urgent with no idle or freeable small computer, or every smaller class offline): ${widened.map((id) => `${id} "${clip(this.store.work.get(id)?.title ?? '', 80)}"`).join('; ')}. Start each on the first of its needs with room (start_agent with its work_id). Its worker calls timed_place there and is told: ${bigFallbackRules('that computer')}.`,
+        `[ledger] Timed legs that may now go to a big computer (w2048 fallback; w2055: high or urgent with no idle or freeable small computer, or every smaller class offline): ${waiting.map((id) => `${id} "${clip(this.store.work.get(id)?.title ?? '', 80)}"`).join('; ')}. Start each on the first of its needs with room (start_agent with its work_id). Its worker calls timed_place there and is told: ${bigFallbackRules('that computer')}.`,
       );
     return done;
   }
