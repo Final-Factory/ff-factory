@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { FailedLeftoverCache, RepoVerdictCache, planCleanup, repoStamp } from './cleanup.ts';
+import { FailedLeftoverCache, JUDGED_BY, RepoVerdictCache, planCleanup, repoStamp } from './cleanup.ts';
 import { cleanupPass } from './staleOutput.ts';
 import { execFileOffThread, useSpawnThread } from './spawnThread.ts';
 import { takeSweep } from '../machine/ffuSlotTakeSweep.ts';
@@ -29,6 +29,31 @@ test('w9564: execFileOffThread forwards stdin input on both main thread and spaw
   assert.equal(await run('hello main\n'), 'HELLO MAIN\n');
   useSpawnThread(true);
   assert.equal(await run('hello thread\n'), 'HELLO THREAD\n');
+});
+
+test('w10985: an update that changes the rules judges a kept repository again, and the same rules do not', async (t) => {
+  const dir = tmpDir('ffw-repocache-rules-', t);
+  const repo = path.join(dir, 'clone');
+  fs.mkdirSync(path.join(repo, '.git', 'refs', 'heads'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  fs.writeFileSync(path.join(repo, '.git', 'refs', 'heads', 'main'), 'a'.repeat(40) + '\n');
+  const file = path.join(dir, 'repo-verdict-cache.json');
+  const now = 1_700_000_000_000;
+  const ask = async (judgedBy: string | undefined, says: string | undefined) => {
+    let judged = false;
+    const cache = new RepoVerdictCache(file, undefined, judgedBy);
+    const why = await cache.check('unpushed', repo, async () => ((judged = true), says), now);
+    cache.save(now);
+    return { judged, why };
+  };
+
+  assert.deepEqual(await ask('old', '1 commit on no remote'), { judged: true, why: '1 commit on no remote' });
+  assert.deepEqual(await ask('old', undefined), { judged: false, why: '1 commit on no remote' }, 'the same rules: remembered over a restart');
+  assert.deepEqual(await ask('new', undefined), { judged: true, why: undefined }, 'new rules: judged by them, not answered by the old');
+
+  assert.match(JUDGED_BY, /^[0-9a-f]{12}$/, 'the daemon names its rules by the text of the file that holds them');
+  await ask('v2', '1 commit on no remote'); // what a daemon of before this wrote
+  assert.deepEqual(await ask(undefined, undefined), { judged: true, why: undefined });
 });
 
 test('w9564: RepoVerdictCache remembers kept verdicts across passes while HEAD and mtime are unchanged', async (t) => {
