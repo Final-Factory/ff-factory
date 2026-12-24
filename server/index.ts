@@ -1,5 +1,7 @@
 // First (w5525): everything the portal prints reaches the journal redacted (server/journalRedact.ts).
 import './journalRedactStart.ts';
+// Then (w10982): no reverse DNS lookups in the reports the Claude SDK asks Node for.
+import './reportStart.ts';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
