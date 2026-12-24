@@ -68,6 +68,13 @@ export const RATE_LIMIT_RETRY_MS = 10 * 60_000;
 
 export const isRateLimitText = (s: string | undefined) => !!s && RATE_LIMIT_TEXT.test(s);
 
+/** A 5xx, 408 or 429, or gh not reaching GitHub or getting half an answer (Go's and Node's words for it), or ended with none (Command failed). */
+const PASSING_TEXT =
+  /HTTP (5\d\d|408|429)\b|bad gateway|service unavailable|gateway time-?out|something went wrong while executing|timed? ?out|deadline exceeded|error connecting to|connection re(set|fused)|network is unreachable|no such host|unexpected (EOF|end of JSON)|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up|^(.*: )?Command failed:/i;
+
+/** w10856: whether gh's words are an error of GitHub's own that passes, so the same call is worth making again; never a refusal. */
+export const isTemporaryGithubError = (s: string | undefined) => !!s && (isRateLimitText(s) || PASSING_TEXT.test(s));
+
 /**
  * Whether one GitHub answer is a rate-limit refusal (w1186), never a missing permission: HTTP 403 or 429 with
  * X-RateLimit-Remaining 0 or a Retry-After (a secondary limit), or a message saying "rate limit exceeded" (any status:

@@ -1990,7 +1990,15 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
 - **Fail open:** nothing changes in the workflows. FF Factory down means nothing is cancelled and every push runs as
   before. Once the queue's looks have failed for an hour with no good one between (GitHub refusing it; `QUEUE_STALE_MS`,
   w10845), a held-back wait reads as a plain cancel again, and its worker is woken to re-run it. A slow look is not a
-  failed one. An admission GitHub refuses drops the entry the same way.
+  failed one.
+- **GitHub fails while a run is being started (w10856):** on a temporary error (a 5xx, a timeout, a dropped connection, a
+  rate limit) the PR stays held back at its place, its CI wait and merge on green are kept and its worker sleeps. It is
+  tried again after 1 min, then 2, 4, 8 and at most 15 min (`admitRetryMs`), for as long as GitHub keeps failing; until
+  then its place in the room goes to the next PRs. The error may come after GitHub did the work, so before another try the
+  queue looks whether the run was re-run or GitHub's merge of the trunk is on the branch, and then counts it as admitted.
+  Any other refusal (no permission, the run or PR gone, someone else pushed) ends the hold and wakes the worker with the
+  reason. Log lines: `a temporary GitHub error (try N), still held back`, `GitHub had started it although it answered`,
+  `let go, woke`. (On 2026-12-24 at 00:47Z one HTTP 502 from update-branch let ffu#3258 go and woke its worker.)
 
 **The order GitHub uses (measured, w10518):** it leans to the oldest job and promises nothing. In 26 h of ffu's PR `gate`
 jobs (2026-12-22 10:09Z to 12-23 12:21Z: 465 gates, 326 of them started, all asking only for `ffu`), at the 119 starts with

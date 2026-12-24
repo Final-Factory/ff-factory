@@ -3,9 +3,9 @@
 // (requests Blocked on CI there) by priority and age, hold back (cancel) the queued ones past the free runners, and admit
 // held-back ones as runners free, on today's trunk. Never throws; a failed read does nothing this look (fail open).
 import type { CiQueueCancel, CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
-import type { Runner } from './githubTokens.ts';
-import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_BUDGET_PER_LOOK, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, QUEUE_LOOK_MS, cancelOf, ciEarlyConflictFrontLimit, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, needsPool, heldSinceOf, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing } from './ciQueue.ts';
-import { REPO_CI, behindTrunk, cancelRun, orgRunners, prFilePaths, prHead, prMergeable, prOfRun, rerunRun, reservedRunners, runJobs, runOf, runsOfHead, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
+import { isTemporaryGithubError, type Runner } from './githubTokens.ts';
+import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_BUDGET_PER_LOOK, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, QUEUE_LOOK_MS, admitRetryMs, cancelOf, ciEarlyConflictFrontLimit, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, needsPool, heldSinceOf, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing } from './ciQueue.ts';
+import { REPO_CI, behindTrunk, cancelRun, isTrunkMergeOf, orgRunners, prFilePaths, prHead, prMergeable, prOfRun, rerunRun, reservedRunners, runJobs, runOf, runsOfHead, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
 import { isRevertBranch } from './trunkHold.ts';
 
 /** One request's CI wait on a pull request of a queue repo, as the ledger has it. */
@@ -65,6 +65,12 @@ const PR_FILES_CACHE_MAX = 500;
 export const RESERVED_READ_MS = 30 * 60_000;
 
 const iso = (t: number) => new Date(t).toISOString();
+/** w10856: GitHub's refusal of a second start: the branch moved off the head named (update-branch), or the run runs already. */
+const ALREADY_STARTED = /expected.head.sha|already running/i;
+/** w10856: `e` was started (or its worker has it): nothing is left of its failed tries. */
+const started = (e: CiQueueEntry) => {
+  for (const k of ['tries', 'retryAt', 'lastError', 'asked'] as const) delete e[k];
+};
 
 export class CiQueueWatch {
   private lastLook = new Map<string, number>();
@@ -263,13 +269,36 @@ export class CiQueueWatch {
     s.cancelled = (prev?.cancelled ?? []).filter((x) => now - Date.parse(x.at) < CANCEL_MEMORY_MS && !running(x.head));
     // A held-back run that is running was started by someone else, or its cancel never landed: nothing is held back.
     if (!dry && !this.checked.has(c.repo)) await this.restoreLost(gh, c, s, now);
+    const waits = this.d.ledger.ciQueueWaits(c.repo);
+    // w10856: a start GitHub answered with an error may have happened all the same: then it counts as admitted, never started twice.
+    const unsettled = new Set<CiQueueEntry>();
+    for (const e of [...s.entries]) {
+      if (e.admittedAt || e.conflict || !e.asked) continue;
+      if (!waits.some((w) => w.ref.toLowerCase() === e.ref.toLowerCase() && w.head && sameSha(w.head, e.head))) continue;
+      const r = await this.settleStart(gh, c, e, runs);
+      if (r === 'unknown') unsettled.add(e);
+      else if (r === 'other') this.letGo(s, e, 'its branch was pushed while GitHub was failing to start its run');
+      else if (r) {
+        const from = e.head;
+        this.log(`${e.ref}: GitHub had started it although it answered "${e.lastError}"; not started again${r.head ? `, now at ${r.head.slice(0, 10)}` : ''}`);
+        Object.assign(e, { admittedAt: iso(now), ...(r.head ? { how: 'merged' as const, from, head: r.head } : { how: 'rerun' as const }) });
+        if (r.head) {
+          this.d.ledger.moveCiHead(e.ref, from, r.head);
+          s.counts!.merged++;
+        }
+        started(e);
+        forget(e.ref);
+        this.earlyHistory.delete(e.ref.toLowerCase());
+        s.counts!.admitted++;
+        this.d.ledger.putCiQueue(c.repo, s);
+      }
+    }
     s.entries = s.entries.filter((e) => e.admittedAt || !running(e.head));
     for (const e of s.entries) {
       if (e.admittedAt || e.conflict) continue;
       forget(e.ref);
       s.cancelled.push({ ref: e.ref, head: e.head, run: e.run, since: e.since, at: iso(now) });
     }
-    const waits = this.d.ledger.ciQueueWaits(c.repo);
     // 1. Admitted entries: the merged head is picked up, a run seen started ends the entry, one never seen is dropped.
     for (const e of [...s.entries]) {
       if (!e.admittedAt) continue;
@@ -312,6 +341,7 @@ export class CiQueueWatch {
           ...(w.priority ? { priority: w.priority } : {}),
           since,
           ...(e.admittedAt ? { admitted: true } : {}),
+          ...(!e.admittedAt && !queued && (unsettled.has(e) || (e.retryAt && Date.parse(e.retryAt) > now)) ? { backoff: true } : {}),
           ...(e.passovers ? { passovers: e.passovers } : {}),
           ...(w.trunkFix ? { trunkFix: true } : {}),
           ...(w.recheck ? { recheck: true } : {}),
@@ -462,13 +492,23 @@ export class CiQueueWatch {
       const e = s.entries.find((y) => y.ref.toLowerCase() === x.ref.toLowerCase());
       if (!e) continue;
       // w10624: only a cancelled run is started again (one that finished while the portal was down keeps its result).
-      const was = await runOf(gh, c, x.run).catch(() => undefined);
+      let unread = '';
+      const was = await runOf(gh, c, x.run).catch((err: Error) => {
+        unread = err.message;
+        return undefined;
+      });
+      if (isTemporaryGithubError(unread)) {
+        this.retryLater(e, unread, now);
+        save();
+        continue;
+      }
       if (was?.status && (was.status !== 'completed' || (was.conclusion && was.conclusion !== 'cancelled'))) {
         s.entries = s.entries.filter((y) => y !== e);
         forget(x.ref);
         this.log(`${x.ref}: not admitted, run ${x.run} is ${was.status === 'completed' ? was.conclusion : was.status}`);
         continue;
       }
+      let asked: CiQueueEntry['asked'];
       try {
         const behind = await behindTrunk(gh, c, x.head);
         // Saved as admitted before GitHub is asked, so a portal stopped in between follows the merged head on its next start;
@@ -476,6 +516,7 @@ export class CiQueueWatch {
         delete e.passovers;
         Object.assign(e, { admittedAt: iso(now), ...(behind === 0 ? { how: 'rerun' as const } : { how: 'merged' as const, from: x.head }) });
         save();
+        asked = e.how;
         if (behind === 0) {
           await rerunRun(gh, c, x.run);
           this.log(`admit ${x.ref} ${x.request} (${x.priority ?? 'normal'}): re-ran run ${x.run}, its branch holds ${c.trunk}'s tip`);
@@ -485,6 +526,7 @@ export class CiQueueWatch {
             delete e.admittedAt;
             delete e.how;
             delete e.from;
+            started(e);
             e.conflict = `${c.trunk} is ${behind} commits ahead and does not merge cleanly`;
             s.counts!.conflicts++;
             const woke = this.d.ledger.wakeCiWait(x.ref, `${x.ref}: FF Factory's CI queue admitted it, but merging ${c.trunk} into it conflicts: merge ${c.trunk} in and resolve, ff-pr push, and block on CI again (it keeps its place in the queue)`);
@@ -494,8 +536,9 @@ export class CiQueueWatch {
                 (y) =>
                   !y.queued &&
                   !y.admitted &&
+                  !y.backoff &&
                   !triedAdmit.has(y.ref.toLowerCase()) &&
-                  (!cands.some((z) => leads(z) && !z.held) || leads(y)),
+                  (!cands.some((z) => leads(z) && !z.held && !z.backoff) || leads(y)),
               );
               if (next) {
                 triedAdmit.add(next.ref.toLowerCase());
@@ -509,14 +552,23 @@ export class CiQueueWatch {
           s.counts!.merged++;
           this.log(`admit ${x.ref} ${x.request} (${x.priority ?? 'normal'}): merged ${c.trunk} in (${behind} behind); a fresh run starts`);
         }
+        started(e);
         forget(x.ref);
         this.earlyHistory.delete(x.ref.toLowerCase());
         s.counts!.admitted++;
       } catch (err) {
-        // Unadmittable (no rights, GitHub down): drop it, so its wait reads its cancel and wakes its worker (fail open).
-        s.entries = s.entries.filter((y) => y !== e);
-        forget(x.ref);
-        this.log(`admit ${x.ref}: ${(err as Error).message}; let go, its worker is woken`);
+        const said = (err as Error).message;
+        // w10856: an error of GitHub's own that passes keeps the hold and its place, and the next tries wait longer each time
+        // (ffu#3258's worker was woken by one HTTP 502, 2026-12-24 00:47Z). So does "already moved" or "already running"
+        // after such an error: that try had worked, and the next look finds it (settleStart).
+        if (isTemporaryGithubError(said) || (e.asked && ALREADY_STARTED.test(said))) {
+          delete e.admittedAt;
+          delete e.how;
+          delete e.from;
+          if (asked) e.asked = asked;
+          this.retryLater(e, said, now);
+        } else this.letGo(s, e, said);
+        save();
       }
     }
     // 7. w10750 (a): early conflict detection for held-back PRs after trunk moves (wakes worker while keeping queue place).
@@ -526,6 +578,39 @@ export class CiQueueWatch {
     }
     if (!dry || plan.cancel.length || prev?.lookedAt === undefined || now - Date.parse(prev.lookedAt) > 5 * 60_000) this.d.ledger.putCiQueue(c.repo, s);
     if (plan.cancel.length || plan.admit.length || earlyCaught > 0) this.log(queueLine(c.repo, s, c.queue.mode));
+  }
+
+  /** w10856: `e` stays held back at its place after a temporary GitHub error, tried again after admitRetryMs. */
+  private retryLater(e: CiQueueEntry, said: string, now: number): void {
+    e.tries = (e.tries ?? 0) + 1;
+    e.lastError = said.slice(0, 200);
+    e.retryAt = iso(now + admitRetryMs(e.tries));
+    this.log(`admit ${e.ref}: ${said}; a temporary GitHub error (try ${e.tries}), still held back at its place, tried again from ${e.retryAt.slice(11, 19)}Z`);
+  }
+
+  /** An entry GitHub will not start (no rights, the run or the pull request gone): its hold ends and its worker is told why. */
+  private letGo(s: CiQueueState, e: CiQueueEntry, why: string): void {
+    s.entries = s.entries.filter((y) => y !== e);
+    s.cancelled = s.cancelled?.filter((y) => y.ref.toLowerCase() !== e.ref.toLowerCase());
+    const woke = this.d.ledger.wakeCiWait(e.ref, `${e.ref}: FF Factory's CI queue could not start its CI and no longer holds it: ${why}. Look at the pull request, ff-pr push, and block on CI again`);
+    this.log(`admit ${e.ref}: ${why}; let go, woke ${woke.join(', ') || 'nobody'}`);
+  }
+
+  /**
+   * w10856: whether the start GitHub answered with an error happened: the run is no longer the cancelled one (a re-run), or the
+   * branch has GitHub's merge of the trunk on it (its new `head`). 'other': someone else pushed; 'unknown': GitHub does not
+   * say now, so nothing is asked again this look; undefined: it did not happen.
+   */
+  private async settleStart(gh: Runner, c: RepoCi, e: CiQueueEntry, runs: readonly ActionsRun[]): Promise<{ head?: string } | 'other' | 'unknown' | undefined> {
+    if (runs.some((r) => r.event === 'pull_request' && r.head_sha && sameSha(r.head_sha, e.head) && workflowOf(r) === c.gateWorkflow)) return {};
+    if (e.asked !== 'merged') return undefined;
+    try {
+      const { head } = await prHead(gh, c, Number(e.ref.split('#')[1]));
+      if (!head || sameSha(head, e.head)) return undefined;
+      return (await isTrunkMergeOf(gh, c, head, e.head)) ? { head } : 'other';
+    } catch (err) {
+      return isTemporaryGithubError((err as Error).message) ? 'unknown' : undefined;
+    }
   }
 
   /** w10750: read and cache changed files for in-flight gate runs and held-back candidates (bounded per look, fail open). */

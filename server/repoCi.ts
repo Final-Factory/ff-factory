@@ -310,6 +310,16 @@ export async function prHead(gh: Runner, c: RepoCi, pr: number): Promise<{ head:
 }
 
 /**
+ * w10856: whether `head` is GitHub's own merge of the trunk into `from` (what updateBranch makes): committed by GitHub, with
+ * `from` as its first parent. A push of anyone's own is not, so it is never taken for the queue's.
+ */
+export async function isTrunkMergeOf(gh: Runner, c: RepoCi, head: string, from: string): Promise<boolean> {
+  const j = await ghJson<{ committer?: { login?: string } | null; commit?: { message?: string }; parents?: { sha: string }[] }>(gh, [`repos/${c.repo}/commits/${head}`]);
+  const first = j.parents?.[0]?.sha.toLowerCase();
+  return j.committer?.login === 'web-flow' && j.parents?.length === 2 && !!first && !!from && first.startsWith(from.toLowerCase()) && !!j.commit?.message?.startsWith(`Merge branch '${c.trunk}' into `);
+}
+
+/**
  * w10750: a pull request's mergeability against its base branch, as GitHub reports it (null while GitHub is still
  * computing it lazily after a base move). Parsed without --jq so test fakes return plain PR JSON.
  */
