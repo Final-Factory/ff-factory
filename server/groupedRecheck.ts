@@ -60,6 +60,8 @@ export interface GroupedRecheckBatch {
   runId?: number;
   /** Merge commit SHAs of members in this batch that have already merged into trunk. */
   mergedPartnerShas: Set<string>;
+  /** PR numbers of members that left this batch without merging: the run tested them, so the rest must not merge on it. */
+  leftUnmerged: Set<number>;
 }
 
 export interface GroupedRecheckDeps {
@@ -154,13 +156,20 @@ export class GroupedRecheck {
       return { action: 'solo', why: 'grouped recheck batch no longer present' };
     }
     const member = batch.members.find((m) => memberKey(m.ref, m.head) === key)!;
+    if (batch.leftUnmerged.size) {
+      const why = `its pair partner ${[...batch.leftUnmerged].map((n) => `#${n}`).join(', ')} did not merge, so the green run did not test ${ref} without it`;
+      this.removeMemberFromBatch(batch, key, false);
+      this.markSolo(ref, head);
+      this.log(`${ref}: ${why}; falling back to solo check`);
+      return { action: 'solo', why };
+    }
     const c = repoCi(batch.repo);
     if (!c) return { action: 'merge' };
     const gh = this.d.gh(batch.repo, member.person);
     const check = this.d.ops?.postBatchFreshness ?? checkPostBatchFreshness;
     const res = await check(gh, c, member.files, batch.baseMain, batch.mergedPartnerShas);
     if (res.action === 'merge') return res;
-    this.removeMemberFromBatch(batch, key);
+    this.removeMemberFromBatch(batch, key, false);
     this.markSolo(ref, head);
     this.log(`${ref}: stale again after grouped recheck (${res.why}); falling back to solo check`);
     return { action: 'solo', why: res.why };
@@ -174,14 +183,14 @@ export class GroupedRecheck {
     const batch = this.findBatch(key);
     if (!batch) return;
     if (mergeSha) batch.mergedPartnerShas.add(mergeSha.toLowerCase());
-    this.removeMemberFromBatch(batch, key);
+    this.removeMemberFromBatch(batch, key, true);
   }
 
   /** Record that merging `ref` at `head` failed after a passed batch; remove from batch and mark solo fallback. */
   noteFailedMerge(ref: string, head: string): void {
     const key = memberKey(ref, head);
     const batch = this.findBatch(key);
-    if (batch) this.removeMemberFromBatch(batch, key);
+    if (batch) this.removeMemberFromBatch(batch, key, false);
     this.markSolo(ref, head);
   }
 
@@ -266,7 +275,8 @@ export class GroupedRecheck {
     return undefined;
   }
 
-  private removeMemberFromBatch(batch: GroupedRecheckBatch, key: string): void {
+  private removeMemberFromBatch(batch: GroupedRecheckBatch, key: string, merged: boolean): void {
+    if (!merged) for (const m of batch.members) if (memberKey(m.ref, m.head) === key) batch.leftUnmerged.add(m.pr);
     batch.members = batch.members.filter((m) => memberKey(m.ref, m.head) !== key);
     if (!batch.members.length) this.batches.delete(batch.id);
   }
@@ -290,7 +300,8 @@ export class GroupedRecheck {
     const runDispatch = this.d.ops?.dispatch ?? ((r, ci, wf, ref) => dispatch(r, ci, wf, ref));
 
     const id = `gr-${++this.seq}-${now.toString(36)}`;
-    const branch = `${GROUP_RECHECK_BRANCH_PREFIX}${a.pr}-${b.pr}-${this.seq}`;
+    // `seq` restarts with the portal; the time keeps a branch name, and so its runs, from ever being another pair's.
+    const branch = `${GROUP_RECHECK_BRANCH_PREFIX}${a.pr}-${b.pr}-${this.seq}-${now.toString(36)}`;
     let created = false;
     try {
       const baseMain = await getTip(gh, c);
@@ -308,20 +319,23 @@ export class GroupedRecheck {
         await delBranch(gh, c, branch).catch(() => false);
         return 'both-solo';
       }
+      // GitHub makes no merge commit (204) when B is already contained in A: the tip is then A's merge.
+      const batchSha = mB.sha.toLowerCase() === b.head.toLowerCase() ? mA.sha : mB.sha;
       await runDispatch(gh, c, c.gateWorkflow, branch);
       const batch: GroupedRecheckBatch = {
         id,
         repo: c.repo,
         branch,
         baseMain,
-        batchSha: mB.sha,
+        batchSha,
         members: [a, b],
         createdAt: now,
         state: 'running',
         mergedPartnerShas: new Set(),
+        leftUnmerged: new Set(),
       };
       this.batches.set(id, batch);
-      this.log(`started ${branch} for #${a.pr}+#${b.pr} on ${c.trunk}@${baseMain.slice(0, 10)} -> ${mB.sha.slice(0, 10)}`);
+      this.log(`started ${branch} for #${a.pr}+#${b.pr} on ${c.trunk}@${baseMain.slice(0, 10)} -> ${batchSha.slice(0, 10)}`);
       return 'started';
     } catch (e) {
       this.log(`pair #${a.pr}+#${b.pr}: setup failed (${(e as Error).message}); both -> solo`);
@@ -344,7 +358,9 @@ export class GroupedRecheck {
     // If a passed batch has members whose wait ended externally, prune them.
     if (batch.state === 'passed') {
       if (this.d.isStillWaiting) {
-        batch.members = batch.members.filter((m) => this.d.isStillWaiting!(m.workId, m.ref, m.head));
+        for (const m of batch.members.filter((x) => !this.d.isStillWaiting!(x.workId, x.ref, x.head))) {
+          this.removeMemberFromBatch(batch, memberKey(m.ref, m.head), false);
+        }
       }
       if (!batch.members.length || !this.enabled()) {
         if (!this.enabled()) {
@@ -375,7 +391,7 @@ export class GroupedRecheck {
       return;
     }
 
-    const run = runs.find((r) => r.head_sha?.toLowerCase() === batch.batchSha.toLowerCase()) ?? runs[0];
+    const run = runs.find((r) => r.head_sha?.toLowerCase() === batch.batchSha.toLowerCase());
     if (!run) {
       if (now - batch.createdAt >= GROUP_RECHECK_NO_RUN_MS) {
         this.log(`${batch.branch}: no workflow run appeared within ${GROUP_RECHECK_NO_RUN_MS / 60_000} min; both -> solo`);

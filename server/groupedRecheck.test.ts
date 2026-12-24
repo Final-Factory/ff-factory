@@ -352,3 +352,87 @@ test('w10758: checkPostBatchFreshness ignores partner merge commit but catches o
   assert.equal(stale.action, 'stale');
   assert.deepEqual(stale.crates, ['ffu-ui']);
 });
+
+/** A started #101+#102 pair whose GitHub calls are fakes; `runs` and `waiting` steer it. */
+async function startedPair(o: { bSha?: string } = {}) {
+  const st = { clock: 1_000_000, runs: [] as ActionsRun[], gone: new Set<string>(), branches: [] as string[] };
+  const gr = new GroupedRecheck({
+    gh: () => noopGh,
+    mode: () => 'on',
+    now: () => st.clock,
+    log: () => {},
+    hasIdleRunner: () => false,
+    isStillWaiting: (workId) => !st.gone.has(workId),
+    ops: {
+      trunkTip: async () => 'main000',
+      createBranch: async (_gh, _c, branch) => void st.branches.push(branch),
+      mergeIntoBranch: async (_gh, _c, _branch, head) => ({ ok: true, sha: head === 'bbb222' ? (o.bSha ?? 'tipB') : 'tipA' }),
+      deleteBranch: async () => true,
+      dispatch: async () => {},
+      listRuns: async () => st.runs,
+      postBatchFreshness: async () => ({ action: 'merge' }),
+    },
+  });
+  gr.enqueue({ workId: 'w1', repo: REPO, ref: `${REPO}#101`, pr: 101, head: 'aaa111', files: [] });
+  gr.enqueue({ workId: 'w2', repo: REPO, ref: `${REPO}#102`, pr: 102, head: 'bbb222', files: [] });
+  await gr.tick();
+  return { gr, st };
+}
+const greenRun = (head_sha: string): ActionsRun => ({ id: 1, head_sha, status: 'completed', conclusion: 'success' });
+
+test('w10758: a green run of another commit on the branch never passes a pair', async () => {
+  const { gr, st } = await startedPair();
+  st.runs = [greenRun('older')];
+  await gr.tick();
+  assert.equal(gr.status(`${REPO}#101`, 'aaa111'), 'running');
+  st.runs = [greenRun('tipB'), greenRun('older')];
+  await gr.tick();
+  assert.equal(gr.status(`${REPO}#101`, 'aaa111'), 'ready');
+});
+
+test('w10758: a restarted portal never reuses a pair branch name', async () => {
+  const first = await startedPair();
+  const again = new Set(first.st.branches);
+  const second = new GroupedRecheck({
+    gh: () => noopGh,
+    mode: () => 'on',
+    now: () => first.st.clock + 60_000,
+    log: () => {},
+    ops: {
+      trunkTip: async () => 'main000',
+      createBranch: async (_gh, _c, branch) => {
+        assert.ok(!again.has(branch), branch);
+        again.add(branch);
+      },
+      mergeIntoBranch: async (_gh, _c, _b, head) => ({ ok: true, sha: `m-${head}` }),
+      dispatch: async () => {},
+    },
+  });
+  second.enqueue({ workId: 'w1', repo: REPO, ref: `${REPO}#101`, pr: 101, head: 'aaa111', files: [] });
+  second.enqueue({ workId: 'w2', repo: REPO, ref: `${REPO}#102`, pr: 102, head: 'bbb222', files: [] });
+  await second.tick();
+  assert.equal(again.size, 2);
+});
+
+test('w10758: B already contained in A (no merge commit): the run is matched on the branch tip', async () => {
+  const { gr, st } = await startedPair({ bSha: 'bbb222' });
+  st.runs = [greenRun('tipA')];
+  await gr.tick();
+  assert.equal(gr.status(`${REPO}#102`, 'bbb222'), 'ready');
+});
+
+test('w10758: when one of a green pair leaves unmerged, the other is rechecked alone', async () => {
+  for (const leave of ['merge refused', 'wait ended'] as const) {
+    const { gr, st } = await startedPair();
+    st.runs = [greenRun('tipB')];
+    await gr.tick();
+    if (leave === 'merge refused') gr.noteFailedMerge(`${REPO}#101`, 'aaa111');
+    else {
+      st.gone.add('w1');
+      await gr.tick();
+    }
+    const v = await gr.verifyReadyToMerge(`${REPO}#102`, 'bbb222');
+    assert.equal(v.action, 'solo', leave);
+    assert.equal(gr.status(`${REPO}#102`, 'bbb222'), 'solo', leave);
+  }
+});
