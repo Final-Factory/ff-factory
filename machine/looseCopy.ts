@@ -32,6 +32,9 @@ function isPlain(p: string): boolean {
   return key(fs.realpathSync.native(p)) === key(path.join(fs.realpathSync.native(path.dirname(p)), path.basename(p)));
 }
 
+/** For one folder's copy or removal: a busy computer took over 10 s to start the program for it, and a removal cut short leaves the copy. */
+const STEP_MS = 120_000;
+
 /** What `files` (paths in `dir`) are now, or why they cannot be copied. */
 export function looseState(dir: string, files: string[]): LooseState | string {
   let bytes = 0;
@@ -72,7 +75,7 @@ export async function copyLoose(dir: string, state: LooseState, temp: string, na
   }
   const copy = { dir: to, root: path.dirname(temp), files: state.files, was };
   try {
-    for (const [d, ops] of at) await pinnedOps(copy.root, path.join(to, d), { make: true, timeoutMs: 120_000 }, ops);
+    for (const [d, ops] of at) await pinnedOps(copy.root, path.join(to, d), { make: true, timeoutMs: STEP_MS }, ops);
     return copy;
   } catch (e) {
     await dropCopy(copy);
@@ -91,8 +94,8 @@ export async function dropCopy(copy: LooseCopy): Promise<void> {
   const depth = (d: string) => (d === '.' ? 0 : d.split(path.sep).length);
   // The deepest first: each is empty, and removed from the one above it, once its own files went.
   for (const d of [...folders.keys()].sort((a, b) => depth(b) - depth(a))) {
-    await pinnedOps(copy.root, path.join(copy.dir, d), {}, folders.get(d)!).catch(() => undefined);
+    await pinnedOps(copy.root, path.join(copy.dir, d), { timeoutMs: STEP_MS }, folders.get(d)!).catch(() => undefined);
     if (d !== '.') opsOf(path.dirname(d)).push({ op: 'rmdir', name: path.basename(d) });
   }
-  await pinnedOps(copy.root, path.dirname(copy.dir), {}, [{ op: 'rmdir', name: path.basename(copy.dir) }]).catch(() => undefined);
+  await pinnedOps(copy.root, path.dirname(copy.dir), { timeoutMs: STEP_MS }, [{ op: 'rmdir', name: path.basename(copy.dir) }]).catch(() => undefined);
 }

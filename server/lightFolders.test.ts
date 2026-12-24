@@ -1175,30 +1175,36 @@ test('w10897: what a tool folder holds of the worker is copied or keeps the fold
     root: () => c.root,
     git: async () => assert.fail('no repository'),
     places: async () => (step++ ? late() : undefined, []),
-    borrowers: { of: async () => (step > 1 ? lent : undefined) } as never,
+    borrowers: { of: async () => (step ? lent : undefined) } as never,
   });
   const retire = () => ((step = 0), lf.remove('agent1', { retire: true, loose: { to, warn: false } }));
-  for (const f of ['proj/main.rs', 'proj/.cargo/config.toml', 'proj/.cargo/registry/src/lib.rs', 'out/CACHEDIR.TAG', 'out/bench.csv', 'out/a.rlib']) c.write(f);
-  const listed = ['proj/main.rs', 'proj/.cargo/config.toml', 'out/bench.csv'].map((f) => path.normalize(f)).sort();
-  assert.deepEqual((await looseFiles(c.dir, [], 50, undefined, true)).loose.sort(), listed);
-  assert.deepEqual((await looseFiles(c.dir, [], 50)).loose, [path.normalize('proj/main.rs')], 'a delete that copies nothing judges as before');
+  for (const f of ['proj/main.rs', 'proj/.cargo/config.toml', 'proj/.cargo/notes/n.md', 'proj/.cargo/registry/src/lib.rs', 'proj/.cargo/env.sh', 'proj/.cargo/tmp/x', 'out/CACHEDIR.TAG', 'out/bench.csv', 'out/a.rlib']) c.write(f);
+  const listed = ['proj/main.rs', 'proj/.cargo/config.toml', 'proj/.cargo/notes/n.md', 'out/bench.csv'].map((f) => path.normalize(f)).sort();
+  assert.deepEqual((await looseFiles(c.dir, [], 50)).loose.sort(), listed);
   c.write('repo/.git/HEAD');
   c.write('repo/.cargo/config.toml');
-  assert.deepEqual((await looseFiles(c.dir, [path.join(c.dir, 'repo')], 50, undefined, true)).loose.sort(), listed, 'a repository has its own check');
+  assert.deepEqual((await looseFiles(c.dir, [path.join(c.dir, 'repo')], 50)).loose.sort(), listed, 'a repository has its own check');
   fs.rmSync(path.join(c.dir, 'repo'), { recursive: true });
-  c.write('a/b/c/d/e/.cargo/mine/.git/HEAD');
-  await assert.rejects(retire(), /repositories inside others or in build output: .*mine/);
-  fs.rmSync(path.join(c.dir, 'a'), { recursive: true });
+  for (const at of ['mine', 'tmp/mine']) {
+    c.write(`a/b/c/d/e/.cargo/${at}/.git/HEAD`);
+    await assert.rejects(retire(), /repositories inside others or in build output: .*mine/);
+    fs.rmSync(path.join(c.dir, 'a'), { recursive: true });
+  }
 
   late = () => c.write('late.md');
   await assert.rejects(retire(), /changed while they were copied/, 'written after the second look');
   fs.rmSync(path.join(c.dir, 'late.md'));
+  for (const at of ['late', 'a/b/c/d/e/late']) {
+    late = () => c.write(`${at}/.git/HEAD`);
+    await assert.rejects(retire(), /changed while they were copied/, 'cloned after the second look');
+    fs.rmSync(path.join(c.dir, at.split('/')[0]!), { recursive: true });
+  }
   late = () => {};
   lent = { why: 'a clone elsewhere borrows from it' };
   await assert.rejects(retire(), /borrows from it/);
   assert.deepEqual(fs.readdirSync(to), []);
   lent = undefined;
-  assert.match(await retire(), /It held: 3 file/);
+  assert.match(await retire(), /It held: 4 file/);
   assert.ok(listed.every((f) => fs.existsSync(path.join(to, 'from-agent1', f))));
 });
 

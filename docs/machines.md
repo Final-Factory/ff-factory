@@ -2439,9 +2439,10 @@ takes such work".
     journal says `would copy N file(s)`. With `"on"`, when they are all that keeps it (at most 2,000 files and 200 MB, no
     link among them, one worker waiting in the folder), the daemon copies them to `from-agentN` in that worker's temp folder,
     checks that nothing changed meanwhile, and only then deletes the folder; the worker's `[moved]` note names the copy. A
-    cargo `config.toml` and data files at the top of a tagged cache folder count as loose files too; what the tools fetch
-    again (`registry`, `toolchains`) does not, and a `.cargo` or `.rustup` that cannot be read keeps the folder. The worker's
-    temp folder stays while its request is open. The way back is `"loose": "off"`.
+    worker's own files in a `.cargo` or `.rustup` (a `config.toml`) and data files at the top of a tagged cache folder count as
+    loose files too. What tools make again does not: `registry`, `toolchains`, `node_modules`, `.venv`, the rest of a tagged
+    cache. A `.cargo` or `.rustup` that cannot be read keeps the folder. The worker's temp folder stays while its request is
+    open, and goes after it like every closed worker's, the copy with it. The way back is `"loose": "off"`.
   - A worker whose folder went gets its next one only once an agent place is free there (`PlaceAgainDeps.agentsFull`,
     w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
     switch this. An idle process is also kept while a message just sent to it has no report from its daemon (`keepIdle`):

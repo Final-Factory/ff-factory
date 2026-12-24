@@ -212,8 +212,8 @@ const DATA_OUTPUT = new Set(['obj', 'coverage']);
 const CACHE_TAG = 'CACHEDIR.TAG';
 /** Cargo's own clones of dependencies, never a worker's. */
 export const TOOL_HOMES = new Set(['.cargo', '.rustup']);
-/** What cargo and rustup keep in their homes: their own clones, downloads and programs. */
-const TOOL_OWN = /^(registry|git|bin|toolchains|downloads|tmp|update-hashes|advisory-dbs?)$/;
+/** What cargo and rustup keep in their homes and make again: their own clones, downloads, programs and state. */
+const TOOL_OWN = /^(registry|git|bin|toolchains|downloads|update-hashes|advisory-dbs?|env(\..+)?|settings\.toml|\.crates2?\.(toml|json)|\.(package|global)-cache.*)$/;
 const handMade = (name: string): boolean => /^\.env|\.(md|patch|diff|pem|key)$/i.test(name);
 const dataFile = (name: string): boolean => handMade(name) || (!name.startsWith('.') && /\.(json|jsonl|csv|tsv|txt|log|zip|gz|7z|db|sqlite|sav|save|sh|ps1|py)$/i.test(name));
 /** What `prepareInbox` writes: an attachment's copy (fetched again by its id) and the folder's .gitignore. */
@@ -230,10 +230,10 @@ interface Found {
 
 /**
  * Walks all of `dir`, repositories and build output too, for what no check of its `repos` would see. Asynchronous, so a cargo
- * target of 100,000 files does not hold the daemon's loop. Each list stops at `max`. `copied` (w10897): what is listed is copied
- * before the folder goes, so it names a cargo config and the data files at the top of a tagged cache too.
+ * target of 100,000 files does not hold the daemon's loop. Each list stops at `max`. Outside repositories it also names what is
+ * not the tool's own in a `.cargo` or `.rustup`, and the data files at the top of a tagged cache (w10897).
  */
-export async function looseFiles(dir: string, repos: string[], max = 5, leftover: (name: string) => boolean = () => false, copied = false): Promise<Found> {
+export async function looseFiles(dir: string, repos: string[], max = 5, leftover: (name: string) => boolean = () => false): Promise<Found> {
   const known = new Set(repos);
   const f: Found = { loose: [], hidden: [] };
   const add = (list: string[], p: string, note = '') => void (list.length < max && list.push(`${path.relative(dir, p) || '.'}${note}`));
@@ -260,11 +260,12 @@ export async function looseFiles(dir: string, repos: string[], max = 5, leftover
         if (n.isDirectory()) await walk(p, true, inRepo || isRepo, true);
         continue;
       }
-      if (copied && !inRepo && !isRepo && n.isFile() && ((home && /^config(\.toml)?$/.test(n.name)) || (has(CACHE_TAG) && n.name !== CACHE_TAG && dataFile(n.name)))) {
-        add(f.loose, p);
+      const free = !inRepo && !isRepo;
+      if (free && n.isFile() && has(CACHE_TAG) && n.name !== CACHE_TAG && dataFile(n.name)) {
+        if (!leftover(n.name)) add(f.loose, p);
         continue;
       }
-      const known = covered || isRepo || has(CACHE_TAG) || REBUILT.has(n.name) || (d === path.join(dir, INBOX_DIR) && inboxCopy(n.name));
+      const known = (home && free ? n.name === 'tmp' : covered) || isRepo || has(CACHE_TAG) || REBUILT.has(n.name) || (d === path.join(dir, INBOX_DIR) && inboxCopy(n.name));
       if (n.isDirectory()) await walk(p, known, inRepo || isRepo);
       else if (!known && !leftover(n.name)) add(f.loose, p);
     }
@@ -511,7 +512,7 @@ function statusEntries(out: string): string[] {
 export async function onlyHere(dir: string, git: GitRun = realGit, over?: Unsaved, loose?: string[]): Promise<string[]> {
   const { repos } = scanRepos(dir);
   const found: string[] = [];
-  const { loose: files, hidden, unread: blind } = await looseFiles(dir, repos, over ? Infinity : loose ? LOOSE_FILES_MAX + 1 : 5, over ? isLog : undefined, !!loose);
+  const { loose: files, hidden, unread: blind } = await looseFiles(dir, repos, over ? Infinity : loose ? LOOSE_FILES_MAX + 1 : 5, over ? isLog : undefined);
   if (over) {
     over.files = over.files.concat(hidden, files);
     if (blind) over.unchecked = true;
@@ -736,7 +737,10 @@ export class LightFolders {
         copy = await copyLoose(p, state, o.loose!.to, `from-${id}`).catch((e: Error) => {
           throw lack([outside(loose, ` (not copied: ${e.message})`)]);
         });
+        const lentNow = await this.o.borrowers?.of(p);
+        if (lentNow) throw new Error(`delete refused: light folder ${id}: ${lentNow.why}; nothing was deleted`);
         // What changed or came while they were copied is in the folder only. Asked before the move: a folder moved aside that could not be moved back would be deleted as trash.
+        const repos = scanRepos(p).repos.join();
         const files: string[] = [];
         const since = [...(await unsavedWork(p, this.o.git, undefined, true)), ...(await onlyHere(p, this.o.git, undefined, files))];
         if (since.length) throw lack(since);
@@ -745,12 +749,10 @@ export class LightFolders {
         held = await reposHeld(p, this.o.git);
         const runs = await (this.o.places ?? procPlaces)().catch(() => undefined);
         if (!runs || processesIn(p, runs).length) throw new Error(`delete refused: a program runs in light folder ${id} now, or that could not be read; nothing was deleted`);
-        const lentNow = await this.o.borrowers?.of(p);
-        if (lentNow) throw new Error(`delete refused: light folder ${id}: ${lentNow.why}; nothing was deleted`);
-        // Last, as the checks above ask remotes and take seconds: what was written meanwhile is not in the copy.
-        const last = await looseFiles(p, scanRepos(p).repos, LOOSE_FILES_MAX + 1, undefined, true);
+        // Last, as the checks above ask remotes and take seconds: what was written or cloned meanwhile is not in the copy.
+        const last = await looseFiles(p, scanRepos(p).repos, LOOSE_FILES_MAX + 1);
         const end = looseState(p, last.loose);
-        if (last.unread || typeof end === 'string' || end.mark !== state.mark) throw lack([outside(loose, ' (they changed while they were copied)')]);
+        if (last.unread || last.hidden.length || scanRepos(p).repos.join() !== repos || typeof end === 'string' || end.mark !== state.mark) throw lack([outside(loose, ' (they changed while they were copied)')]);
         const now = o.busy?.() ?? 0;
         if (now) throw new Error(`delete refused: ${now} agent(s) run in light folder ${id} now; nothing was deleted`);
       }
