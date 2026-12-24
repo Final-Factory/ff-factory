@@ -84,7 +84,7 @@ import { isLightId, LightFolders } from './lightFolders.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome, queueWaitingSessions } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, sweepClosedClones } from './closedCloneRescue.ts';
-import { pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
+import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
@@ -3633,10 +3633,17 @@ export class Daemon {
   /** Verdicts on stopped workers' clones, so a pass every few minutes neither judges nor logs again (machine/pausedClones.ts). */
   private readonly pausedCloneSeen: CloneMemo = new Map();
 
+  /** Puts the files of one session's clones back, and tells its worker of each that failed. */
+  private restoreClonesOf(id: string, temp: string): Promise<number> {
+    return restoreClones(temp, (dir) => this.folderUser(dir), (line) => log(`agent ${id}: ${line} (w10337)`), (line) => this.hostSessions.get(id)?.note(line));
+  }
+
   /** w10337: the unchanged checked-out files of a stopped worker's clone go, its git folder stays (machine/pausedClones.ts has the rule). */
   private async sweepPausedClones(low: boolean, dryRun?: boolean): Promise<void> {
     const root = this.cfg.root;
     const mode = pausedClonesMode(this.cfg.pausedClonesMode);
+    // A daemon restart in the middle of a worker's start leaves its clones without their files: whatever the mode, they come back.
+    if (!dryRun) for (const id of [...this.entries.values()].filter((e) => e.s.live).map((e) => e.s.info.id)) for (const t of this.sessionTemps(id)) await this.restoreClonesOf(id, t).catch(() => 0);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
     const ids = new Map([...this.resumable].flatMap((id) => this.sessionTemps(id).map((t) => [t, id] as const)));
     const still = (dir: string) => {
@@ -6467,8 +6474,12 @@ export class Daemon {
     this.preparedRuns.delete(id);
     // w10337: a clone whose files the clean-up took out while this worker was stopped has them back before it looks.
     for (const t of this.sessionTemps(id)) {
-      const back = restoreClones(t, (dir) => this.folderUser(dir), (line) => log(`agent ${id}: ${line} (w10337)`)).catch((e) => log(`agent ${id}: its clones' files could not be looked at: ${(e as Error).message} (w10337)`));
-      await Promise.race([back, new Promise<void>((r) => setTimeout(r, RESTORE_WAIT_MS).unref())]);
+      const back = this.restoreClonesOf(id, t).catch((e) => log(`agent ${id}: its clones' files could not be looked at: ${(e as Error).message} (w10337)`));
+      const slow = Symbol('slow');
+      if ((await Promise.race([back, new Promise<symbol>((r) => setTimeout(() => r(slow), RESTORE_WAIT_MS).unref())])) !== slow) continue;
+      const tell = (line: string) => this.hostSessions.get(id)?.note(line);
+      tell(`FF Factory took the checked-out files of git clones in ${t} away while you were stopped, to free disk space, and is still putting them back. Until you are told it is done, a file missing there is not missing from its repository, though git status looks clean. A clone that waits holds ${CLONE_NOTE}.`);
+      void back.then(() => tell(`FF Factory is done putting back the files of your git clones in ${t}. One that still holds ${CLONE_NOTE} could not be done: that file says how.`));
     }
     if (!spec.sandbox) return;
     // w10379: first, so no trim takes the caches of a folder whose worker is on its way up (sandboxInUse), then the ones it lacks

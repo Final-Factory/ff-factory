@@ -527,6 +527,12 @@ export function isTestFixtureRepo(dir: string): boolean {
   return relSegments.some((seg) => TEST_FIXTURE_DIR.test(seg));
 }
 
+/**
+ * w10337: in a clone's git folder from before its rescue's push until the clone goes. The push puts its commits on the remote, so
+ * without it a clone kept for what was written meanwhile would look like one with nothing to keep.
+ */
+export const RESCUE_BEGUN = 'ff-rescue-begun';
+
 export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): Promise<string | undefined> {
   if (depth === 0 && isTestFixtureRepo(dir)) return undefined;
   const git = (...a: string[]) =>
@@ -569,6 +575,7 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
   } catch {
     // as above
   }
+  if (!work.length && fs.existsSync(path.join(dir, '.git', RESCUE_BEGUN))) work.push('a rescue of its work that did not finish');
   return work.length ? work.join(', ') : undefined;
 }
 
