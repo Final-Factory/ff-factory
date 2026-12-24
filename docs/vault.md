@@ -393,8 +393,8 @@ should use Neon", and "The model setting should be per user, as it is today for 
     model again (`modelTried`), so it never restarts at every turn; its own person's next change of the setting asks it again, another
     person's change does not.
   - **What it costs.** Prompt caches are per model, so a worker's first turn on the new model writes its whole context to the
-    cache instead of reading it. By the list prices in `shared/spend.ts` (sourced, 2026-10-06 table), on Fable that is $12.50
-    per million tokens written for a 5-minute entry ($20 for a 1-hour one) against $0.25 read: about $1.2 to $2.0 more per
+    cache instead of reading it. By the list prices in `shared/spend.ts` (sourced, 2026-12-24), on Fable 5.2 that is $10
+    per million tokens written for a 5-minute entry ($16 for a 1-hour one) against $0.20 read: about $1.0 to $1.6 more per
     100,000 tokens of context, once per worker, and only for one whose cache was still warm (a worker stopped for longer than
     its cache lives pays that write at its next turn whatever its model). The later turns cost the new model's own prices.
   - **The log.** Each switch is logged like a token switch (`server/modelSwitch.ts`): `model switch (w8703): worker <id>

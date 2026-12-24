@@ -579,12 +579,36 @@ test('runDataGuard: compresses, prunes past retention, keeps the cost record, le
   assert.equal(fp.files, 1);
 });
 
-test('priceOf: the models in use, an alias, an unknown one', () => {
-  assert.equal(priceOf('claude-opus-5-5').out, 20);
-  assert.equal(priceOf('claude-sonnet-5-5').in, 2);
-  assert.equal(priceOf('claude-haiku-5-5').cr, 0.01);
-  assert.equal(priceOf('opus').out, 20);
-  assert.equal(priceOf('mystery').in, 2);
+test('w11230: priceOf gives each version its own list price, an alias and an unknown newer release the newest of the family', () => {
+  const is = (ids: (string | undefined)[], inUsd: number, out: number, cr: number) => {
+    for (const id of ids) assert.deepEqual(priceOf(id), { in: inUsd, out, cr }, String(id));
+  };
+  // platform.claude.com/docs/en/about-claude/pricing, 2026-12-24
+  is(['claude-opus-5-6', 'claude-opus-5-5', 'opus', 'opus[1m]', 'claude-opus-5-6[1m]', 'claude-opus-5-6-20261201', 'anthropic/claude-opus-5-6'], 4, 20, 0.2);
+  is(['claude-opus-5', 'claude-opus-5[1m]', 'claude-opus-5-20260601', 'claude-opus-4-8', 'claude-opus-4-5-20251101'], 5, 25, 0.5);
+  is(['claude-opus-4-1-20250805', 'claude-opus-4-20250514'], 15, 75, 1.5);
+  is(['claude-sonnet-5-6', 'claude-sonnet-5-5', 'sonnet', 'claude-sonnet-5-5-20261001'], 2, 10, 0.1);
+  is(['claude-sonnet-5', 'claude-sonnet-5-20260601'], 2, 10, 0.2);
+  is(['claude-sonnet-4-6', 'claude-sonnet-4-20250514'], 3, 15, 0.3);
+  is(['claude-fable-5-2', 'fable', 'claude-fable-5-2-20261101', 'claude-mythos-5-2'], 8, 40, 0.2);
+  is(['claude-fable-5-1', 'claude-mythos-5-1'], 10, 50, 0.25);
+  is(['claude-fable-5', 'claude-mythos-5'], 10, 50, 1);
+  is(['claude-haiku-5-5', 'haiku'], 0.1, 0.5, 0.01);
+  is(['claude-haiku-4-5-20251001'], 1, 5, 0.1);
+  // not out yet: the newest known price, never the oldest
+  is(['claude-opus-5-7', 'claude-opus-5-10', 'claude-opus-6'], 4, 20, 0.2);
+  is(['claude-sonnet-5-9'], 2, 10, 0.1);
+  is(['claude-fable-5-3'], 8, 40, 0.2);
+  is(['claude-haiku-5-6'], 0.1, 0.5, 0.01);
+  is(['mystery', '', undefined], 2, 10, 0.2);
+});
+
+test('w11230: cache writes follow the input price: 2x for an hour, 1.25x for 5 minutes', () => {
+  const M = 1e6;
+  for (const [id, hour, five] of [['claude-opus-5-6', 8, 5], ['claude-opus-5', 10, 6.25], ['claude-sonnet-5-6', 4, 2.5], ['claude-fable-5-2', 16, 10]] as const) {
+    assert.ok(Math.abs(listUsd(id, { cw: M }) - hour) < 1e-9, id);
+    assert.ok(Math.abs(listUsd(id, { cw: M, cw5: M }) - five) < 1e-9, id);
+  }
 });
 
 test('w1159: renderSession lists the top 20 requests by cost and counts the rest; requests asks for more', () => {
