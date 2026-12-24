@@ -997,7 +997,7 @@ export class SandboxPool {
       if (seedLibrary && !fs.existsSync(path.join(r.path, 'Library'))) {
         const others = [...this.recs.values()].filter((x) => x.id !== r.id).map((x) => ({ path: x.path, status: x.status, editorUp: this.editorUp(x.id) }));
         const settings = this.need();
-        const src = librarySource(this.o.repoPath, others, hasLibrary, settings.librarySeed);
+        let src = librarySource(this.o.repoPath, others, hasLibrary, settings.librarySeed);
         if (src) {
           // A full copy (robocopy onto NTFS) writes the whole Library, about 100 GB for a seed that has built players
           // for a while (w628): with the guard at 20 GB, the flat 30 GB allowance would let it fill the disk.
@@ -1014,6 +1014,8 @@ export class SandboxPool {
           if (this.seedTrimming) step('waiting for the daemon to finish trimming the Library seed (at most 10 min)');
           while (this.seedTrimming && !signal.aborted) await new Promise((res) => setTimeout(res, 2_000));
           signal.throwIfAborted();
+          // w10337: an unused seed may have been removed during the wait.
+          if (!fs.existsSync(src)) src = librarySource(this.o.repoPath, others, hasLibrary, this.need().librarySeed) ?? src;
           step(`copying the warm Library from ${src} (a few minutes)`);
           this.seedCopies++;
           try {
