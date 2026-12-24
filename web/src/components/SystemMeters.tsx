@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { noSessionLimit, type AccountUsage, type AgyPlan, type AppState, type CleanupSummary, type HostHealth, type HostStats, type OtherProjectCount, type PlanUsage, type Provider, type ProviderMetrics, type SessionInfo, type SystemStats, type UnitySlotsReport, type UsageMeter } from '../../../shared/types';
 import { resetClock, resetText, resetWhen } from '../../../shared/resetText';
 import { unitySlotsLine } from '../../../shared/fleet';
@@ -146,10 +146,17 @@ function hottest(u: PlanUsage | undefined): UsageMeter | undefined {
 
 // ---------------------------------------------------------------- the footer
 
-export function SystemFooter({ app }: { app: AppState }) {
+const shortMeterLabel = (label: string) => label.replace(/^Weekly\s+/i, '').replace(/^Session \(5 h\)$/i, '5h');
+
+function Val({ pct, children, warn, crit, lvl }: { pct: number; children: ReactNode; warn?: number; crit?: number; lvl?: Lvl }) {
+  return <b className={`lvl-${lvl ?? level(pct, warn, crit)}`}>{children}</b>;
+}
+
+export const SystemFooter = memo(function SystemFooter({ app }: { app: AppState }) {
   const [open, setOpen] = useState(() => lsGet(storeKey('ffsb.meters')) === '1');
   const now = useNow(15_000);
   const sys = app.system;
+  const rows = useMemo(() => (app.accounts ? planRows(app, now) : undefined), [app.accounts, app.sessions, now]);
   if (!sys) return null;
   const toggle = () => {
     setOpen(!open);
@@ -159,8 +166,6 @@ export function SystemFooter({ app }: { app: AppState }) {
   const providers = (app.providers ?? []).map((p) => providerLoad(p, now));
   const many = computers.length + providers.length > 1;
   const plan = planGlance(app);
-  const short = (label: string) => label.replace(/^Weekly\s+/i, '').replace(/^Session \(5 h\)$/i, '5h');
-  const Val = ({ pct, children, warn, crit, lvl }: { pct: number; children: ReactNode; warn?: number; crit?: number; lvl?: Lvl }) => <b className={`lvl-${lvl ?? level(pct, warn, crit)}`}>{children}</b>;
   const vram = gpuPct(sys);
   const hasPlan = !!app.usage || !!app.accounts?.length || !!app.antigravity?.length;
   return (
@@ -176,7 +181,7 @@ export function SystemFooter({ app }: { app: AppState }) {
       {open && (
         <div className="sys-detail">
           {hasPlan && <UsageRefresh />}
-          {app.accounts ? <PlanList rows={planRows(app, now)} agy={app.antigravity} now={now} /> : app.usage && <PlanMeters usage={app.usage} />}
+          {rows ? <PlanList rows={rows} agy={app.antigravity} now={now} /> : app.usage && <PlanMeters usage={app.usage} />}
           {!app.accounts && !!app.antigravity?.length && <PlanList rows={[]} agy={app.antigravity} now={now} />}
           {many ? (
             <MachineTable computers={computers} providers={providers} health={app.host?.health} />
@@ -204,8 +209,8 @@ export function SystemFooter({ app }: { app: AppState }) {
                 )}
               </>
             )}
-            {hasPlan && app.accounts && app.accounts.length > 1 && <PlanSummary rows={planRows(app, now)} now={now} />}
-            {hasPlan && !(app.accounts && app.accounts.length > 1) && (
+            {hasPlan && rows && rows.length > 1 && <PlanSummary rows={rows} now={now} />}
+            {hasPlan && !(rows && rows.length > 1) && (
               <span title={plan.title} data-testid="plan-glance">
                 Plan{' '}
                 {plan.weekly ? (
@@ -215,7 +220,7 @@ export function SystemFooter({ app }: { app: AppState }) {
                     {plan.hot && (
                       <>
                         {' · '}
-                        {short(plan.hot.label)} <Val pct={plan.hot.percent}>{Math.round(plan.hot.percent)}%</Val>
+                        {shortMeterLabel(plan.hot.label)} <Val pct={plan.hot.percent}>{Math.round(plan.hot.percent)}%</Val>
                       </>
                     )}
                     {plan.more > 0 && <span className="plan-more"> +{plan.more}</span>}
@@ -230,7 +235,29 @@ export function SystemFooter({ app }: { app: AppState }) {
       </button>
     </div>
   );
-}
+}, (prev, next) => {
+  if (
+    prev.app.system !== next.app.system ||
+    prev.app.machines !== next.app.machines ||
+    prev.app.machineStats !== next.app.machineStats ||
+    prev.app.providers !== next.app.providers ||
+    prev.app.accounts !== next.app.accounts ||
+    prev.app.antigravity !== next.app.antigravity ||
+    prev.app.usage !== next.app.usage ||
+    prev.app.host?.health !== next.app.host?.health
+  ) {
+    return false;
+  }
+  if (prev.app.sessions === next.app.sessions || !next.app.accounts?.length) return true;
+  const pById = sessionIndex(prev.app.sessions);
+  const nById = sessionIndex(next.app.sessions);
+  for (const a of next.app.accounts) {
+    for (const id of a.sessionIds) {
+      if (isLive(pById.get(id)) !== isLive(nById.get(id))) return false;
+    }
+  }
+  return true;
+});
 
 /** One account as the sheet and the footer read it: a short name, where it stands, and the agents on it. */
 export interface PlanRow {
@@ -452,9 +479,8 @@ function HostDisks({ sys, health, belowSoft }: { sys: HostStats; health?: HostHe
   return <Meter label="Disk" pct={used} value={`${fmtBytes(sys.diskFreeBytes)} free`} lvl={worse(level(used, 85, 95), lowLvl(belowSoft))} />;
 }
 
-/** Every computer, one compact row each: a bar and a number per resource. */
-function MachineTable({ computers, providers = [], health }: { computers: Computer[]; providers?: ProviderLoad[]; health?: HostHealth }) {
-  const Cell = ({ pct, text, lvl, title }: { pct?: number; text: string; lvl?: Lvl; title?: string }) => (
+function MeterCell({ pct, text, lvl, title }: { pct?: number; text: string; lvl?: Lvl; title?: string }) {
+  return (
     <span className={`mt-cell meter-${pct === undefined ? 'ok' : (lvl ?? level(pct))}`} title={title}>
       <span className="mt-num">{text}</span>
       <span className="meter-bar">
@@ -462,6 +488,10 @@ function MachineTable({ computers, providers = [], health }: { computers: Comput
       </span>
     </span>
   );
+}
+
+/** Every computer, one compact row each: a bar and a number per resource. */
+function MachineTable({ computers, providers = [], health }: { computers: Computer[]; providers?: ProviderLoad[]; health?: HostHealth }) {
   return (
     <div className="meters mtable" role="table" aria-label="Load of every computer">
       <div className="mt-row mt-head" role="row">
@@ -492,10 +522,10 @@ function MachineTable({ computers, providers = [], health }: { computers: Comput
         return (
           <div key={c.name} className="mt-row" role="row" data-testid={`mrow-${c.name}`} title={describe(c)}>
             <span className="mt-name">{c.name}</span>
-            <Cell pct={s.loadPct} text={`${Math.round(s.loadPct)}%`} />
-            <Cell pct={ramPct(s)} lvl={ramLvl(s)} text={`${Math.round(ramPct(s))}%`} title={`${fmtBytes(memUsedOf(s))} of ${fmtBytes(s.memTotalBytes)}${s.memPressure ? `, pressure ${s.memPressure}` : ''}`} />
-            {g === undefined ? <span className="mt-note">n/a</span> : <Cell pct={g} text={`${Math.round(g)}%`} title={s.gpu?.unified ? 'GPU busy (Apple Silicon shares the RAM)' : 'VRAM in use'} />}
-            {disk ? <Cell pct={disk.used} lvl={worse(disk.lvl, low)} text={fmtBytes(disk.free)} title={`${fmtBytes(disk.free)} free${c.cleanup?.belowSoft ? `, below the clean-up's soft threshold of ${c.cleanup.softFreeGB} GB after its last pass` : ''}`} /> : <span className="mt-note">n/a</span>}
+            <MeterCell pct={s.loadPct} text={`${Math.round(s.loadPct)}%`} />
+            <MeterCell pct={ramPct(s)} lvl={ramLvl(s)} text={`${Math.round(ramPct(s))}%`} title={`${fmtBytes(memUsedOf(s))} of ${fmtBytes(s.memTotalBytes)}${s.memPressure ? `, pressure ${s.memPressure}` : ''}`} />
+            {g === undefined ? <span className="mt-note">n/a</span> : <MeterCell pct={g} text={`${Math.round(g)}%`} title={s.gpu?.unified ? 'GPU busy (Apple Silicon shares the RAM)' : 'VRAM in use'} />}
+            {disk ? <MeterCell pct={disk.used} lvl={worse(disk.lvl, low)} text={fmtBytes(disk.free)} title={`${fmtBytes(disk.free)} free${c.cleanup?.belowSoft ? `, below the clean-up's soft threshold of ${c.cleanup.softFreeGB} GB after its last pass` : ''}`} /> : <span className="mt-note">n/a</span>}
           </div>
         );
       })}
@@ -515,12 +545,12 @@ function MachineTable({ computers, providers = [], health }: { computers: Comput
           <div key={p.id} className={`mt-provider${l.marker ? ' mt-stale' : ''}`} data-testid={`mrows-${p.name}`}>
             <div className="mt-row" role="row" data-testid={`mrow-${p.name}`} title={l.title}>
               <span className="mt-name">{p.name}</span>
-              {cpu !== undefined ? <Cell pct={cpu} text={`${Math.round(cpu)}%`} title={m.cpu ? `load ${m.cpu.load1} on ${m.cpu.cores} cores` : undefined} /> : <span className="mt-note">n/a</span>}
-              {ram !== undefined && m.mem ? <Cell pct={ram} lvl={level(ram, 85, 95)} text={`${Math.round(ram)}%`} title={`${fmtBytes(m.mem.usedBytes)} of ${fmtBytes(m.mem.totalBytes)}`} /> : <span className="mt-note">n/a</span>}
+              {cpu !== undefined ? <MeterCell pct={cpu} text={`${Math.round(cpu)}%`} title={m.cpu ? `load ${m.cpu.load1} on ${m.cpu.cores} cores` : undefined} /> : <span className="mt-note">n/a</span>}
+              {ram !== undefined && m.mem ? <MeterCell pct={ram} lvl={level(ram, 85, 95)} text={`${Math.round(ram)}%`} title={`${fmtBytes(m.mem.usedBytes)} of ${fmtBytes(m.mem.totalBytes)}`} /> : <span className="mt-note">n/a</span>}
               <span className="mt-note" title="CPU-only">
                 none
               </span>
-              {disk ? <Cell pct={used} lvl={level(used!, 85, 95)} text={fmtBytes(disk.freeBytes)} title={`${fmtBytes(disk.freeBytes)} free of ${fmtBytes(disk.totalBytes)}
+              {disk ? <MeterCell pct={used} lvl={level(used!, 85, 95)} text={fmtBytes(disk.freeBytes)} title={`${fmtBytes(disk.freeBytes)} free of ${fmtBytes(disk.totalBytes)}
 ${disksHint(m)}`} /> : <span className="mt-note">n/a</span>}
             </div>
             {l.marker && (
@@ -542,11 +572,14 @@ ${disksHint(m)}`} /> : <span className="mt-note">n/a</span>}
  */
 function UsageRefresh() {
   const [busy, setBusy] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
   const refresh = async () => {
     setBusy(true);
     await attempt(api.refreshUsage());
     // A poll takes a few seconds (a minute at most); the button stays quiet meanwhile.
-    setTimeout(() => setBusy(false), 5_000);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setBusy(false), 5_000);
   };
   return (
     <div className="plan-refresh">

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { AppState, DelegationRequest, StandingAgent, StandingRun } from '../../../shared/types';
 import { STANDING_TOOL_GROUPS } from '../../../shared/types';
 import { api } from '../api';
-import { attempt, noteAnswered, toast } from '../store';
+import { attempt, noteAnswered, sessionIndex, toast } from '../store';
 import {
   describeTrigger,
   computerName,
@@ -36,7 +36,7 @@ export function StandingPanel({ app, agent, tab, onClose }: { app: AppState; age
   const [edit, setEdit] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
-  const session = app.sessions.find((s) => s.id === agent.sessionId);
+  const session = sessionIndex(app.sessions).get(agent.sessionId);
   const delegations = app.delegations.filter((d) => d.agentId === agent.id).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const pendingDelegations = delegations.filter((d) => d.status === 'pending').length;
   const current: Tab = tab === 'conversation' || tab === 'delegations' ? tab : 'runs';

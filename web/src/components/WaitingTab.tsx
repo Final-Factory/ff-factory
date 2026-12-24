@@ -10,7 +10,7 @@ import { namesReporter, sourceLabel, untrustedLabel } from '../../../shared/work
 import { api } from '../api';
 import { promptFrom, sessionRoute, useOnYou } from '../attention';
 import { handUpCardOf } from '../../../shared/workState';
-import { attempt, flushPendingClear, focusWait, sessionsByIds, toast, useStore } from '../store';
+import { attempt, flushPendingClear, focusWait, sessionIndex, sessionsByIds, toast, useStore } from '../store';
 import { fmtClock, fmtRelative, href, navigate } from '../util';
 import { LocalImages, Markdown } from './Markdown';
 import { DetailLine, Previews, QuestionCard, type CardSummary } from './QuestionCard';
@@ -35,7 +35,7 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
   const { list } = useOnYou();
   const items = list.queue;
   const asks = list.items.filter((i) => i.kind === 'ask');
-  const byId = new Map(app.sessions.map((s) => [s.id, s]));
+  const byId = sessionIndex(app.sessions);
   // w4238: another owner's waiting questions an owner may answer for them, by the owner(s) they wait on ("Waiting on Ben").
   const forOwner = (i: WaitingItem) => (i.mine ? undefined : ownerAnswersFor(i.w, i.live, app.me, app.owners));
   const owned = list.others.filter((i) => !!forOwner(i));
@@ -64,13 +64,15 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
   const root = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!focusId) return;
+    let t: ReturnType<typeof setTimeout> | undefined;
     const el = root.current?.querySelector<HTMLElement>(`[data-testid="wait-${CSS.escape(focusId)}"]`);
     if (el) {
       el.scrollIntoView({ block: 'start' });
       el.classList.add('flash');
-      setTimeout(() => el.classList.remove('flash'), 1600);
+      t = setTimeout(() => el.classList.remove('flash'), 1600);
     }
     focusWait(null);
+    return () => clearTimeout(t);
   }, [focusId, items.length]);
   // Nothing waits on anyone (w8938): one centred state, as the Waiting on you panel's, not a summary line, a heading with a
   // zero and a second "nothing" line.
@@ -407,7 +409,8 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
   const details = <CardDetails app={app} item={item} now={now} />;
   const reviewers = app.intake?.reviewers.join(' or ') || 'A reviewer';
   // The six parts (w1868, shared/waitSummary.ts): what it is, who acts and since when, the question, its answers, media, what follows.
-  const sum = waitSummary(item, { session: (id) => app.sessions.find((x) => x.id === id), reviewers: app.intake?.reviewers.join(' or ') });
+  const byId = sessionIndex(app.sessions);
+  const sum = waitSummary(item, { session: (id) => byId.get(id), reviewers: app.intake?.reviewers.join(' or ') });
   // w9022: its number and whole title lead the card; the line under them says what it is in plain words.
   const summary = cardSummary(sum, now, w.title, w.id);
   if (ask === 'approve') return <ApproveCard app={app} w={w} mine={mine} reviewers={reviewers} details={details} testId={`wait-${w.id}`} summary={summary} />;
@@ -522,7 +525,7 @@ export function AskWaitCard({ app, item, now, holds }: { app: AppState; item: As
     <>
       <DetailLine label="Asked">
         your orchestrator, {fmtRelative(a.at, now)}{' '}
-        <button className="link-btn small" onClick={() => { const chat = app.sessions.find((x) => x.id === sessionId); navigate(chat ? sessionRoute(chat, app) : { view: 'session', sessionId }); }}>
+        <button className="link-btn small" onClick={() => { const chat = sessionIndex(app.sessions).get(sessionId); navigate(chat ? sessionRoute(chat, app) : { view: 'session', sessionId }); }}>
           Open the chat
         </button>
         {w && (
