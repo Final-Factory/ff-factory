@@ -100,12 +100,11 @@ import { ISOLATION_VALUES, ISOLATION_VAR, healWorkerHomes, isolationSetting } fr
 import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, SLOT_FILL_FALLBACK_MS, SLOT_FILL_SETTLE_MS, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
-import { copyTree, killTree, removeTree, run } from '../server/proc.ts';
+import { killTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, helperReadInFlight, pinnedClaude, pinnedClaudePathDir, probeBaseline } from './baseline.ts';
 import { auditLine } from './portalSshAudit.ts';
 import { readPortalSshAudit, type PortalSshConfig } from './portalSshAuditRead.ts';
 import { agentPythonLookup, pinnedAgentPython } from '../server/agentPython.ts';
-import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
 import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
 import { PINNED_TOOLS, type MachineBaseline } from '../shared/machineBaseline.ts';
 import { sanitizePortalWrite } from '../shared/machineConfig.ts';
@@ -134,7 +133,7 @@ import { cargoFloorGB } from '../shared/capacity.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
-import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, newestTopWrite, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
@@ -160,7 +159,7 @@ import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
 import { agentNodePathDir, pinnedPosixNode, shimNode } from '../server/agentNode.ts';
-import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
+import { holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
 import { EVIDENCE_REFRESH_OP, evidenceRefreshRpcHandler, installPythonShim, repointPythonShims, trustedGh, useDaemonGh } from './evidenceGate.ts';
 import { ghAppPaths, ghAppRunEnv, ghAppSessionSetup, installGhAppShims, refreshSessionTokens, sessionTokensDir, writeGhAppTokens, type GhAppSetup } from './ghApp.ts';
 import { fetchAttachment, fetchAttachments, publishAttachmentFromMachine } from './attachments.ts';
@@ -241,7 +240,7 @@ import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
-import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
+import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
 import { askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, readChildFence } from './childDaemons.ts';
@@ -1012,6 +1011,10 @@ const HOME = os.homedir();
 const LIVE_LINE_MERGE_MS = 5000;
 /** w10659: a light folder sent a message this recently is not retired: its worker may be starting, or have just stopped. */
 const RETIRE_QUIET_MS = 15 * 60_000;
+const RE_MEM_TOTAL = /^MemTotal:\s+(\d+)\s+kB/m;
+const RE_MEM_AVAIL = /^MemAvailable:\s+(\d+)\s+kB/m;
+const RE_SWAP_TOTAL = /^SwapTotal:\s+(\d+)\s+kB/m;
+const RE_SWAP_FREE = /^SwapFree:\s+(\d+)\s+kB/m;
 const STATS_MS = 15_000;
 /** w6595: how old a session's cached host start (hostSinceCached) may be before it is read again, off the loop. */
 const HOST_SINCE_MS = 20_000;
@@ -3682,8 +3685,26 @@ export class Daemon {
 
   /** The status refresh under way (w6675: its start, to leave a hung one behind after MCP_REFRESH_HUNG_MS). */
   private mcpPass: { at: number } | undefined;
+  /** w10826: true once an empty status-file scan has been synced, so idle 5s ticks skip spawning `ps`/WMI when no editor status files exist. */
+  private mcpFilesWereEmpty = false;
 
   private async refreshMcpScopesOnce(current: () => boolean) {
+    const sandboxes = this.pool.list();
+    if (!sandboxes.length) {
+      this.mcpEditors = undefined;
+      this.mcpInstancePids.clear();
+      return;
+    }
+    // w6639: the editors' status files are read and the status folders written off the loop too (in sync, the read held
+    // BEAST's loop 10.8 s on 2026-11-28 00:49Z, and syncStatusDir's writes up to 10.8 s).
+    // w10826: read status files first; when none exist and we already synced empty (and no sandbox tracks a live editor pid),
+    // skip spawning `ps` / Windows WMI `Win32_Process` every 5s.
+    const files = await readStatusFilesAsync(this.mcpScopes.statusDirs());
+    if (!current()) return;
+    if (!files.length && this.mcpFilesWereEmpty && !sandboxes.some((sb) => sb.unity.pid)) {
+      this.mcpEditors = undefined;
+      return;
+    }
     let editors: ReturnType<typeof unityProcesses> | undefined;
     try {
       editors = unityProcesses(await this.procs(), machinePlatformOf(process.platform));
@@ -3694,15 +3715,12 @@ export class Daemon {
     this.mcpEditors = editors;
     // w6595: each sandbox's Library/EditorInstance.json, read off the loop (read in syncMcpScopes, these held it 6.6 s on
     // LothDesktop's busy disk, 2026-11-27 23:00Z).
-    const projects = this.pool.list().map((sb) => sb.path);
+    const projects = sandboxes.map((sb) => sb.path);
     const pids = await Promise.all(projects.map((p) => editorInstancePidAsync(p)));
     if (!current()) return;
     this.mcpInstancePids = new Map(projects.map((p, i) => [p, pids[i]]));
-    // w6639: the editors' status files are read and the status folders written off the loop too (in sync, the read held
-    // BEAST's loop 10.8 s on 2026-11-28 00:49Z, and syncStatusDir's writes up to 10.8 s).
-    const files = await readStatusFilesAsync(this.mcpScopes.statusDirs());
-    if (!current()) return;
     await this.syncMcpScopes(files, true, current);
+    if (current()) this.mcpFilesWereEmpty = files.length === 0;
   }
 
   get connected() {
@@ -4554,21 +4572,6 @@ export class Daemon {
     this.tray.send({ type: 'state', paused: p.paused, reason: p.reason ?? null, why: v.why, next: v.next ?? null, tip: v.tip ?? null, schedule: v.schedule, work, settings, machine: this.cfg.id, portalUrl: this.cfg.portalUrl, firefox: this.firefox?.enabled ?? false, fltGuard: this.cfg.foregroundLockGuard === true });
   }
 
-  /** For a still of the tray (w1532): open or close its menu or the schedule window. */
-  trayShow(what: 'show_menu' | 'hide_menu' | 'show_schedule' | 'hide_schedule' | 'menu_layout' | 'counts') {
-    this.tray?.send({ type: what });
-  }
-
-  /** Press a tray menu item (its own click handler): "toggle" is Pause / Unpause. For a demo where injected clicks are dropped. */
-  trayPress(item: 'toggle' | 'schedule') {
-    this.tray?.send({ type: 'press', item });
-  }
-
-  /** Have the tray draw its menu or schedule window into a PNG at `file` (a still for a review, w1532). */
-  trayRender(what: 'menu' | 'schedule', file: string) {
-    this.tray?.send({ type: 'render', what, path: file });
-  }
-
   private heartbeat() {
     const ws = this.ws;
     const now = Date.now();
@@ -5143,14 +5146,17 @@ export class Daemon {
       // Each game player with its owner and age (w1196): list_sandboxes and the dashboard flag the orphans.
       const left = this.leftovers.report();
       if (unity && left.at) Object.assign(unity, { playerList: left.players, leftoverProcesses: left.others, ...(left.busyJobs.length ? { busyJobs: left.busyJobs } : {}) });
+      // w10826: read bench queue tickets once per stats tick and share across benchLock/benchQueue/benchWarnings/benchState (eliminates 4x redundant sync dir scans).
+      const now = Date.now();
+      const tickets = this.cfg.root ? queueTickets(benchLockDir(this.cfg.root), pidAlive) : undefined;
       // A timed run's bench lock (w1600): the portal keeps Live view editors from starting beside it.
-      const benchLock = readBenchLock(this.cfg.root);
+      const benchLock = readBenchLock(this.cfg.root, now, pidAlive, tickets);
       // Its timed legs, running or waiting (w1628): a release build goes to another build computer meanwhile.
-      const benchQueue = readBenchQueue(this.cfg.root);
+      const benchQueue = readBenchQueue(this.cfg.root, pidAlive, tickets);
       // Holders warned that their turn ends (w1832): the portal messages each worker once per deadline.
-      const benchWarnings = readBenchWarnings(this.cfg.root);
+      const benchWarnings = readBenchWarnings(this.cfg.root, pidAlive, undefined, tickets);
       // Its queue's mode, holders and waiters (w1835): the machine view shows them.
-      const bench = readBenchState(this.cfg.root, undefined, undefined, this.benchTurn.playersAsked());
+      const bench = readBenchState(this.cfg.root, now, pidAlive, this.benchTurn.playersAsked(), tickets);
       // A person playing here (w1894): the portal holds the machine and says why.
       const personPlay = this.personPlayReport();
       // The players its shared player cache holds (w4601): a pair leg goes where its commit's player already is.
@@ -5204,15 +5210,15 @@ export class Daemon {
     if (process.platform === 'linux') {
       try {
         const text = fs.readFileSync('/proc/meminfo', 'utf8');
-        const read = (k: string) => {
-          const m = new RegExp(`^${k}:\\s+(\\d+)\\s+kB`, 'm').exec(text);
+        const read = (re: RegExp) => {
+          const m = re.exec(text);
           return m ? Number(m[1]) / (1024 * 1024) : undefined;
         };
-        const totalGB = read('MemTotal');
-        const availGB = read('MemAvailable');
+        const totalGB = read(RE_MEM_TOTAL);
+        const availGB = read(RE_MEM_AVAIL);
         if (totalGB !== undefined && availGB !== undefined) {
-          const swapTotalGB = read('SwapTotal');
-          const swapFreeGB = read('SwapFree');
+          const swapTotalGB = read(RE_SWAP_TOTAL);
+          const swapFreeGB = read(RE_SWAP_FREE);
           return { availGB, totalGB, ...(swapTotalGB !== undefined ? { swapTotalGB } : {}), ...(swapFreeGB !== undefined ? { swapFreeGB } : {}) };
         }
       } catch {
@@ -8471,9 +8477,18 @@ export class Daemon {
    */
   private longRunHolds(): LongRunHold[] {
     try {
+      // w10826: memoize nightsUnder by cwd within a single stats tick so agents sharing a checkout scan nightly state once.
+      const byCwd = new Map<string, ReturnType<Daemon['nightsUnder']>>();
       return longRunHolds(
         [...this.entries].map(([session, e]) => ({ session, cwd: e.spec?.cwd, live: e.s.live })),
-        (cwd) => this.nightsUnder(cwd),
+        (cwd) => {
+          let hit = byCwd.get(cwd);
+          if (!hit) {
+            hit = this.nightsUnder(cwd);
+            byCwd.set(cwd, hit);
+          }
+          return hit;
+        },
       );
     } catch (e) {
       log(`long-run holds (w8417): ${(e as Error).message}`);
@@ -8542,14 +8557,6 @@ export class Daemon {
   /** Live agents in one place: a sandbox, or outside sandboxes (standing agents, sandbox undefined). */
   private liveIn(sandbox: string | undefined) {
     return [...this.entries.values()].filter((e) => e.s.live && e.spec?.sandbox === sandbox).length;
-  }
-
-  /**
-   * Mid-turn agents in one place (a sandbox, outside sandboxes: standing agents, or '*' for all sandboxes): what the agent limits count
-   * (w384). Idle agents, their process up or not, take no slot; the portal queues a message until one is free.
-   */
-  private runningIn(sandbox: string | undefined | '*') {
-    return this.countedIn(sandbox).length;
   }
 
   /** Latest local queue state (w9530) used by countedIn() to exclude active queue waiters from the mid-turn cap. */

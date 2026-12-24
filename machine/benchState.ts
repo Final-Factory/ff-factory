@@ -144,6 +144,9 @@ export const UNTIMED_WINDOW_MS = 60 * 60_000;
 /** Only the log's tail is read: a line is about 300 bytes, and an hour of refusals is far fewer than this holds. */
 const UNTIMED_TAIL_BYTES = 256 * 1024;
 
+/** w10826: cache parsed timing.jsonl tail per file keyed by (size, mtimeMs) so 15s stats ticks skip 256 KB sync reads + JSON.parse when unchanged. */
+const untimedFileCache = new Map<string, { size: number; mtimeMs: number; entries: { ts: number; item: UntimedTiming }[] }>();
+
 /**
  * w1923: the timing calls of the last hour made outside an exclusive ticket, newest first: lines of one queue's
  * timing.jsonl (the game repo's scripts/bench/timing_gate.py log and server/timingGuard.ts logTiming) whose outcome is
@@ -157,43 +160,64 @@ export function readUntimed(qdir: string, now: number = Date.now()): UntimedTimi
 export function readUntimedAll(qdirs: string[], now: number = Date.now()): UntimedTiming[] {
   const out: { ts: number; item: UntimedTiming }[] = [];
   for (const qdir of qdirs) {
-    let text = '';
+    const f = path.join(qdir, 'timing.jsonl');
+    let st: fs.Stats;
     try {
-      const f = path.join(qdir, 'timing.jsonl');
-      const size = fs.statSync(f).size;
-      const fd = fs.openSync(f, 'r');
-      try {
-        const n = Math.min(size, UNTIMED_TAIL_BYTES);
-        const buf = Buffer.alloc(n);
-        fs.readSync(fd, buf, 0, n, size - n);
-        text = buf.toString('utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
+      st = fs.statSync(f);
     } catch {
+      untimedFileCache.delete(f);
       continue;
     }
-    for (const line of text.split(/\r?\n/)) {
-      let r: Record<string, unknown>;
+    const cached = untimedFileCache.get(f);
+    let entries: { ts: number; item: UntimedTiming }[];
+    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+      entries = cached.entries;
+    } else {
+      let text = '';
       try {
-        r = JSON.parse(line);
+        const fd = fs.openSync(f, 'r');
+        try {
+          const n = Math.min(st.size, UNTIMED_TAIL_BYTES);
+          const buf = Buffer.alloc(n);
+          fs.readSync(fd, buf, 0, n, st.size - n);
+          text = buf.toString('utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
       } catch {
+        untimedFileCache.delete(f);
         continue;
       }
-      const ts = Number(r.ts) * 1000;
-      if (!(now - ts <= UNTIMED_WINDOW_MS) || (r.outcome !== 'refused' && r.outcome !== 'not-timing')) continue;
-      out.push({
-        ts,
-        item: {
-          at: new Date(ts).toISOString().slice(0, 19) + 'Z',
-          via: String(r.via ?? '').slice(0, 120),
-          outcome: r.outcome,
-          ...(r.session ? { session: String(r.session) } : {}),
-          ...(r.sandbox ? { sandbox: String(r.sandbox) } : {}),
-          ...(Array.isArray(r.markers) && r.markers.length ? { markers: r.markers.slice(0, 4).map(String) } : {}),
-          ...(r.why ? { why: String(r.why).slice(0, 160) } : {}),
-        },
-      });
+      entries = [];
+      for (const line of text.split(/\r?\n/)) {
+        if (!line) continue;
+        let r: Record<string, unknown>;
+        try {
+          r = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (r.outcome !== 'refused' && r.outcome !== 'not-timing') continue;
+        const ts = Number(r.ts) * 1000;
+        if (!Number.isFinite(ts)) continue;
+        entries.push({
+          ts,
+          item: {
+            at: new Date(ts).toISOString().slice(0, 19) + 'Z',
+            via: String(r.via ?? '').slice(0, 120),
+            outcome: r.outcome,
+            ...(r.session ? { session: String(r.session) } : {}),
+            ...(r.sandbox ? { sandbox: String(r.sandbox) } : {}),
+            ...(Array.isArray(r.markers) && r.markers.length ? { markers: r.markers.slice(0, 4).map(String) } : {}),
+            ...(r.why ? { why: String(r.why).slice(0, 160) } : {}),
+          },
+        });
+      }
+      if (untimedFileCache.size > 32) untimedFileCache.clear();
+      untimedFileCache.set(f, { size: st.size, mtimeMs: st.mtimeMs, entries });
+    }
+    for (const e of entries) {
+      if (now - e.ts <= UNTIMED_WINDOW_MS) out.push(e);
     }
   }
   // Each file is in time order, so one file keeps its order (a stable sort on equal times, then reversed) as before.
@@ -211,12 +235,13 @@ function closedEditors(root: string): string[] {
  * lock (no ticket in its owner line, machine/benchLock.ts readBenchLock) exclusive too. `playersClosed`: the game players
  * this machine's exclusive turn asked to quit (machine/benchTurn.ts, which keeps them in memory).
  */
-export function readBenchState(root: string | undefined, now: number = Date.now(), alive: (pid: number) => boolean = pidAlive, playersClosed = 0): BenchState | undefined {
+export function readBenchState(root: string | undefined, now: number = Date.now(), alive: (pid: number) => boolean = pidAlive, playersClosed = 0, tickets?: QueueTicket[]): BenchState | undefined {
   if (!root) return undefined;
   const lock = benchLockDir(root);
   const qdir = benchQueueDir(lock);
   const m = marks(qdir);
-  const live = queueTickets(lock, alive).filter((t) => !t.revoked);
+  const all = tickets ?? queueTickets(lock, alive);
+  const live = all.filter((t) => !t.revoked);
   const infos = new Map(live.map((t) => [t.ticket, readJson(path.join(qdir, t.ticket, 'info.json'))]));
   const keys = new Map(live.map((t) => [t.ticket, orderKey(t, infos.get(t.ticket), m)]));
   const sorted = [...live].sort((a, b) => cmp(keys.get(a.ticket)!, keys.get(b.ticket)!));
@@ -227,7 +252,7 @@ export function readBenchState(root: string | undefined, now: number = Date.now(
   const waiting = [...sorted.filter((t) => !t.granted && !parked(t)), ...sorted.filter(parked)];
   const next = waiting.findIndex((t) => !parked(t) && t.mode === 'exclusive');
   const waiters = new Set(waiting.map((t) => t.ticket));
-  const old = readBenchLock(root, now, alive);
+  const old = readBenchLock(root, now, alive, all);
   const legacy = old && !/\[t\d{8}\]/.test(old.owner) ? { owner: old.owner, since: old.since } : undefined;
   const mode: BenchState['mode'] = legacy || running.some((t) => t.mode === 'exclusive') ? 'exclusive' : running.length ? 'shared' : 'free';
   const editors = mode === 'exclusive' ? closedEditors(root) : [];
