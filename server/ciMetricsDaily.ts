@@ -104,7 +104,7 @@ export function evaluateDailyFindings(
     if (today.mainHealth.breaksPerMergedPrPct >= limit) {
       out.push({
         kind: 'break-rate',
-        summary: `Main break rate rose to ${r1(today.mainHealth.breaksPerMergedPrPct)}% (${today.mainHealth.breaks}/${today.mergedPrs} PRs) vs ${r1(prevRate)}% prev 7d (threshold ${r1(limit)}%)`,
+        summary: `Main break rate rose to ${r1(today.mainHealth.breaksPerMergedPrPct)}% (${today.mainHealth.breaks}/${today.mergedPrs} PRs, ${today.mainHealth.mergeBreaks} caused by a merge) vs ${r1(prevRate)}% prev 7d (threshold ${r1(limit)}%)`,
         severity: today.mainHealth.breaksPerMergedPrPct / Math.max(limit, 1),
       });
     }
@@ -393,8 +393,8 @@ export class CiMetricsDailyJob {
       'Findings (measured from test-history.db ci_runs/ci_jobs/ci_steps/ci_prs):',
       ...findings.map((f) => `- ${f.summary}`),
       '',
-      `24h snapshot: ${today.mergedPrs} merged PRs, ${today.totalRuns} CI runs, ${today.mainHealth.breaks} main breaks, ${today.cost.totalRunnerHours} runner-h (${today.cost.waste.totalRunnerHours} wasted).`,
-      `Prev 7d baseline: ${prev7d.mergedPrs} merged PRs (${r1(prev7d.mergedPrs / 7)}/d), ${prev7d.mainHealth.breaks} breaks, ${r2(prev7d.cost.totalRunnerHours / 7)} rh/d.`,
+      `24h snapshot: ${today.mergedPrs} merged PRs, ${today.totalRuns} CI runs, ${today.mainHealth.breaks} main breaks (${today.mainHealth.mergeBreaks} caused by a merge), ${today.cost.totalRunnerHours} runner-h (${today.cost.waste.totalRunnerHours} wasted).`,
+      `Prev 7d baseline: ${prev7d.mergedPrs} merged PRs (${r1(prev7d.mergedPrs / 7)}/d), ${prev7d.mainHealth.breaks} breaks (${prev7d.mainHealth.mergeBreaks} caused by a merge), ${r2(prev7d.cost.totalRunnerHours / 7)} rh/d.`,
       '',
       'Top cost causes (last 24h):',
       topCauses || '- (none)',

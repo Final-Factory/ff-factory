@@ -15,6 +15,8 @@ function snap(overrides: Partial<CiWindowSnapshot> = {}): CiWindowSnapshot {
     mainHealth: {
       breaks: 1,
       breaksPerMergedPrPct: 2.5,
+      mergeBreaks: 1,
+      mergeBreaksPerMergedPrPct: 2.5,
       mainRedHours: 1.0,
       breakToDetectMinP50: 25,
       breakToFixMinP50: 45,

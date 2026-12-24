@@ -6,6 +6,7 @@ import {
   activeCiMetrics,
   formatMetricValue,
   MAIN_BREAK_CAUSE_LABEL,
+  NO_CULPRIT_LABEL,
   metricChangeState,
   type CiDailyPoint,
   type CiMarker,
@@ -285,7 +286,8 @@ export function CiMetricsTab() {
           {/* Daily trend charts */}
           {data.trend.length > 0 && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
-              <TrendBars points={data.trend} markers={data.markers} valueOf={(p) => p.breaks} title="Main breaks / day" unit="" />
+              <TrendBars points={data.trend} markers={data.markers} valueOf={(p) => p.breaks} title="Main breaks / day (all red causes)" unit="" />
+              <TrendBars points={data.trend} markers={data.markers} valueOf={(p) => p.mergeBreaks} title="Main breaks / day (caused by a merge)" unit="" />
               <TrendBars points={data.trend} markers={data.markers} valueOf={(p) => p.runnerHoursPerMergedPr} title="Runner-h / merged PR" unit=" rh" />
               <TrendBars points={data.trend} markers={data.markers} valueOf={(p) => p.wastedRunnerHours} title="Wasted runner-h / day" unit=" rh" />
               <TrendBars points={data.trend} markers={data.markers} valueOf={(p) => p.prMergeMinP50} title="PR merge p50 (min)" unit="m" />
@@ -365,7 +367,7 @@ export function CiMetricsTab() {
                     <tr key={b.id}>
                       <td className="mono dim">{b.startedAt.slice(5, 16)}</td>
                       <td>{MAIN_BREAK_CAUSE_LABEL[b.cause]}</td>
-                      <td className="mono">{b.pr ? `#${b.pr}` : '—'}</td>
+                      <td className="mono">{b.pr ? `#${b.pr}` : NO_CULPRIT_LABEL}</td>
                       <td className="mono">{b.redHours.toFixed(1)}h</td>
                       <td className="mono dim" style={{ maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={b.test ?? ''}>{b.test ?? '—'}</td>
                     </tr>

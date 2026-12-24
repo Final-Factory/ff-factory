@@ -388,7 +388,7 @@ test('deriveWindowSnapshot, buildScoreboard, markers, and test_history queries w
     const { breaks } = await deriveMainBreaks(history, FFU_REPO, '2026-12-19T00:00:00Z', '2026-12-22T20:00:00Z', readInline);
     assert.equal(breaks.length, 1);
     assert.equal(breaks[0]!.cause, 'infrastructure');
-    assert.equal(breaks[0]!.pr, 3001);
+    assert.equal(breaks[0]!.pr, null); // only the merge at the head of the batch: not established (w10822)
     assert.equal(breaks[0]!.runnerHours, 0.5);
 
     const { snapshot } = await deriveWindowSnapshot(history, {
