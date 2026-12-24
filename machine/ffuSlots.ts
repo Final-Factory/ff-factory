@@ -728,7 +728,7 @@ export function talksToOrigin(args: string[]): boolean {
 /** w7548: the process id the lock's owner file names (`<session> <time> pid=<n>`), if it names one. */
 /** w11177: long work under the slots' lock shows it goes on, so no other take calls the lock stale (LOCK_STALE_MS). */
 function stillHoldsLock(root: string): void {
-  const lock = path.join(root, 'ffu-sandboxes', SLOTS_LOCK.lock);
+  const lock = path.join(slotsBase(root), SLOTS_LOCK.lock);
   if (lockOwnerPid(lock) !== process.pid) return;
   try {
     fs.utimesSync(lock, new Date(), new Date());
