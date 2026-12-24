@@ -62,6 +62,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'runnerPriority.tick': 'skip-when-paused',
   benchPriorities: 'skip-when-paused',
   'slotCaches.tick': 'skip-when-paused',
+  sweepLeavings: 'skip-when-paused',
   warmScopeProbes: 'skip-when-paused',
   reportBenchHours: 'skip-when-paused',
   'diskUsage.tick': 'skip-when-paused',

@@ -18,6 +18,7 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { Worker } from 'node:worker_threads';
 import { probeBegin } from './probeGuard.ts';
+import { countSpawn } from './spawnCount.ts';
 
 /**
  * w5616: execFile hands spawn only some of its options (cwd, env, shell, signal, uid, gid, windowsHide) and drops `detached`,
@@ -433,6 +434,7 @@ export function execFileOffThread(cmd: string, args: string[], opts: ThreadExecO
   const abort = () => w.postMessage({ kill: id });
   pending.set(id, finish);
   w.ref();
+  countSpawn(cmd);
   try {
     w.postMessage({ id, cmd, args, opts: { ...rest, env: { ...(rest.env ?? process.env) }, encoding: rest.encoding ?? 'utf8' }, ...(input !== undefined ? { input } : {}) });
   } catch (e) {
