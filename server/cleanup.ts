@@ -564,8 +564,10 @@ export const hasRealCommits = (dir: string, timeoutMs = 15_000): Promise<boolean
  * committed by a test's identity. One real commit, or one remote elsewhere, and it is a real clone. Throws when git cannot say.
  * One that isTestFixtureRepo knows by its config or its name needs no remote, but the same commits (w10991): a prototype with
  * `user.email = test@example.com` in its config held a worker's real commits, which nothing else had.
+ * A test that plants a worker's folder of its own (`ffa-A/ff-finished-x/tmp/ffa-B/clone`, its origin at `ffa-A/ff-finished-x/origin`)
+ * leaves a remote outside the inner one: inside `gone`, the folder being removed, it counts the same (w11022: 8 on LothDesktop).
  */
-async function isTestsOwnClone(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<boolean> {
+async function isTestsOwnClone(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number, gone?: string): Promise<boolean> {
   if (SNAPSHOT_DIR.test(dir) && isBareRepo(dir)) return byTestsOnly(dir, git, timeoutMs, SNAPSHOT_WHO);
   const top = inSession(dir)?.[1];
   if (!top) return false;
@@ -573,7 +575,7 @@ async function isTestsOwnClone(dir: string, git: (...a: string[]) => Promise<str
   if (!isTestFixtureRepo(dir)) {
     const bare = isBareRepo(dir); // the remote a test made for its clone: it has none itself
     const urls = lines(await git('remote', '-v')).map((l) => l.slice(l.indexOf('\t') + 1).replace(/ \((?:fetch|push)\)(?: \[.*\])?$/, ''));
-    if ((!urls.length && !bare) || !urls.every((u) => remoteInside(dir, u, top))) return false;
+    if ((!urls.length && !bare) || !urls.every((u) => remoteInside(dir, u, top) || (gone !== undefined && remoteInside(dir, u, gone)))) return false;
   }
   return byTestsOnly(dir, git, timeoutMs);
 }
@@ -633,10 +635,10 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
     if (!own || !samePath(realAsFar(own), realAsFar(dir))) return 'its git state could not be read';
   }
   // One git call says it of a known fixture, not the eight below: hundreds of them held up a pass on Windows (w9544).
-  const fixture = isTestFixtureRepo(dir) && (await isTestsOwnClone(dir, git, timeoutMs).catch(() => false));
+  const fixture = isTestFixtureRepo(dir) && (await isTestsOwnClone(dir, git, timeoutMs, gone).catch(() => false));
   const work = fixture ? [] : await ownUnpushedWork(dir, git, timeoutMs, gone);
   // What a submodule or a clone inside it holds is judged by itself, below.
-  if (work.length && (await isTestsOwnClone(dir, git, timeoutMs).catch(() => false))) work.length = 0;
+  if (work.length && (await isTestsOwnClone(dir, git, timeoutMs, gone).catch(() => false))) work.length = 0;
   try {
     work.push(...(await submoduleWorkWhy(dir, unpushedWorkWhy, timeoutMs, depth, true, gone)));
   } catch (e) {

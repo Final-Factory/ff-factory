@@ -252,3 +252,21 @@ test('w11022: the sweep of a session\'s own folder sees clones at any depth, bar
   assert.deepEqual(of(plan.items), ['build', 'deep']);
   assert.deepEqual(of(plan.listed), ['a', 'b.git', 'only.git', 'x']);
 });
+
+test('w11022: a clone whose origin a test planted outside an inner worker folder goes with the outer one, and one real commit keeps it', async (t) => {
+  const { s } = place(t);
+  // finishedBulk.test.ts run by a worker and killed: ffa-A/ff-finished-x/{origin, tmp/ffa-B/w2093-head}
+  const base = path.join(s, 'ff-finished-7tR0P4');
+  const inner = path.join(base, 'tmp', 'ffa-ce01c2ff');
+  const origin = path.join(base, 'origin');
+  fs.mkdirSync(inner, { recursive: true });
+  const by = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, stdio: 'ignore', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t', GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' } });
+  by(base, 'init', '-q', origin);
+  by(origin, 'commit', '-q', '--allow-empty', '-m', 'first');
+  const clone = path.join(inner, 'w2093-head');
+  by(inner, 'clone', '-q', origin, clone);
+  for (const r of [origin, clone]) assert.equal(await unpushedWorkWhy(r, undefined, 0, s), undefined, r);
+  assert.ok(await unpushedWorkWhy(clone, undefined, 0, inner) === undefined, 'its origin stays when only the inner folder goes');
+  work(clone);
+  assert.match((await unpushedWorkWhy(clone, undefined, 0, s)) ?? '', /on no remote/, 'a commit by someone who is no test');
+});
