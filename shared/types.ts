@@ -3555,7 +3555,7 @@ export interface WorkBlocker {
    */
   read?: { at: string; text: string };
   /**
-   * ci (w10890): until when FF Factory's own CI queue held this wait's run back, by the watch's reads. The 6 h limit
+   * ci (w10890): until when FF Factory's own CI queue held this wait's run back, by the watch's reads, or when FF Factory last merged the trunk in (a fresh run). The 6 h limit
    * (BLOCKER_STUCK_MS.ci) counts from here, not from `at`: time in our queue says nothing about the run. `at` stays the
    * time it was set, which is its place in the queue.
    */

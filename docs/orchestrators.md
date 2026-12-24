@@ -2018,7 +2018,8 @@ later job is not known. To measure again: `ff-runs -R Final-Factory/ffu -w ci.ym
 run's skipped jobs read `started_at`.
 
 **Time held back is not CI's (w10890):** the 6-hour limit on a run (`BLOCKER_STUCK_MS.ci`) counts from the wait's admission, not
-from when it was set: the queue stamps `heldUntil` on the wait while it holds it back, and `at` stays its place. A held-back wait
+from when it was set: the queue stamps `heldUntil` on the wait while it holds it back, and `at` stays its place. It is
+stamped again when FF Factory itself merges the trunk into the branch (admission, a stale green's recheck), which starts a fresh run. A held-back wait
 is never cleared for its age or for CI reads that fail. A merge-on-green wait whose worker's computer is on hold, paused or
 offline (`Agents.workerAway`) needs no worker: it is admitted, tested and merged as any other, and a hung run or CI that cannot
 be read keeps the wait until the worker can run. A red run, a conflict, a pushed branch or a missing run still clears it to the
