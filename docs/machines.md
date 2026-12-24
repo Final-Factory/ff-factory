@@ -86,8 +86,9 @@ tickets, read every 2 s for every timer that asks (`machine/ticketLook.ts`), and
 The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
 the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
-step runs whole on the thread, in one of five lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
-background, `lfs` for a sandbox's LFS objects, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), and `fence` for the Low labelling's link
+step runs whole on the thread, in one of six lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
+background, `lfs` for a sandbox's LFS objects, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), `notes` for the small files the timers
+read and write (an agent host's heartbeat, the checkout pin, the bench queue's priorities), and `fence` for the Low labelling's link
 checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). A link
 check that could not be made fails the labelling, as a failed `icacls` does. The sweeps of stopped and closed workers' clones
 ask there too, and the poll of an agent's output asks its file's size without waiting. The read-log helper, a program that keeps running, is started and ended on a

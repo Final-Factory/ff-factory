@@ -1006,29 +1006,33 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
     const own = await run(['-C', repo], 'rev-parse', '--path-format=absolute', '--git-dir').then((o) => o.trim(), () => '');
     return !own || same(own, gitDir) ? 'its git state could not be read' : undefined;
   };
+  const absent = (e: NodeJS.ErrnoException): undefined => {
+    if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e;
+  };
   await part('its submodules', async () => {
     for (const e of (await run(['-C', dir], 'ls-files', '-s', '-z')).split('\0')) {
       if (!e.startsWith('160000 ')) continue;
       const sub = path.join(dir, e.slice(e.indexOf('\t') + 1));
       const dotGit = path.join(sub, '.git');
-      const st = fs.statSync(dotGit, { throwIfNoEntry: false });
+      const st = await fs.promises.stat(dotGit).catch(absent);
       if (!st) continue;
       subs.push(sub);
-      used.push(st.isFile() ? path.resolve(sub, /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, 'utf8'))?.[1] ?? '.git') : dotGit);
+      used.push(st.isFile() ? path.resolve(sub, /^gitdir:\s*(.+?)\s*$/m.exec(await fs.promises.readFile(dotGit, 'utf8'))?.[1] ?? '.git') : dotGit);
       const why = (await unreadInside(sub)) ?? (await which(sub, timeoutMs, depth + 1, root));
       if (why) work.push(`submodule ${path.relative(dir, sub).replace(/\\/g, '/')}: ${why}`);
     }
   });
   const gitDirs: string[] = [];
   const unread: string[] = [];
-  const findGitDirs = (d: string, level: number) => {
+  const there = (p: string) => fs.promises.access(p).then(() => true, () => false);
+  const findGitDirs = async (d: string, level: number): Promise<void> => {
     if (level > 8) {
       unread.push(`${path.relative(dir, d).replace(/\\/g, '/')} (more than 8 folders down)`);
       return;
     }
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(d, { withFileTypes: true });
+      entries = await fs.promises.readdir(d, { withFileTypes: true });
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') unread.push(`${path.relative(dir, d).replace(/\\/g, '/')} (${(e as NodeJS.ErrnoException).code ?? 'unreadable'})`);
       return;
@@ -1036,13 +1040,13 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
     for (const x of entries) {
       if (!x.isDirectory()) continue;
       const p = path.join(d, x.name);
-      if (fs.existsSync(path.join(p, 'HEAD')) && fs.existsSync(path.join(p, 'objects'))) {
+      if ((await there(path.join(p, 'HEAD'))) && (await there(path.join(p, 'objects')))) {
         // A populated submodule's own submodules are checked through it (`which` above).
         if (!used.some((u) => same(u, p))) {
           gitDirs.push(p);
-          findGitDirs(path.join(p, 'modules'), level + 1);
+          await findGitDirs(path.join(p, 'modules'), level + 1);
         }
-      } else findGitDirs(p, level + 1);
+      } else await findGitDirs(p, level + 1);
     }
   };
   // A linked worktree keeps the submodules it checked out in its own git folder (`<common>/worktrees/<name>/modules`), which
@@ -1053,13 +1057,13 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
   if (common && gitDir && same(common, gitDir)) {
     let wts: string[] = [];
     try {
-      wts = fs.readdirSync(path.join(common, 'worktrees'));
+      wts = await fs.promises.readdir(path.join(common, 'worktrees'));
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') unread.push(`its worktrees' git folders (${(e as NodeJS.ErrnoException).code ?? 'unreadable'})`);
     }
     for (const w of wts) roots.add(path.join(common, 'worktrees', w, 'modules'));
   }
-  for (const r of roots) findGitDirs(r, 0);
+  for (const r of roots) await findGitDirs(r, 0);
   if (unread.length) work.push(`submodule git folders could not be read: ${unread.join(', ')}`);
   for (const gd of gitDirs) {
     const name = `submodule git folder ${path.relative(dir, gd).replace(/\\/g, '/')}`;

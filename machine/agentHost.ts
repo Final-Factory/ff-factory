@@ -43,14 +43,16 @@ import { HOST_WATCH, endHostTree, hostIdentity, pidAlive, realHostProcs, removeH
 import { capNote, capsFor, capsModeOf, keepCapsLines, startWorkerCaps, type CapHit, type CapsMode } from './workerCaps.ts';
 import { pushCapNote } from '../server/workerCapNotes.ts';
 import { isMainModule } from './isMain.ts';
+import { BEAT_STALE_MS, hostFiles, hostLook, readJson, type HostLook, type HostRecord } from './hostLook.ts';
+import { startCheck } from '../server/startChecks.ts';
 
 export { pidAlive };
+export { BEAT_STALE_MS, hostFiles, hostLook, type HostLook, type HostRecord } from './hostLook.ts';
 
 /** Bumped when the files' messages change so that a daemon and a host of different versions would misread each other. */
 export const HOST_PROTOCOL = 1;
-/** How often a host writes its heartbeat, and how old one may be before its host counts as gone. */
+/** How often a host writes its heartbeat (hostLook.ts BEAT_STALE_MS: how old one may be). */
 export const BEAT_MS = 3000;
-export const BEAT_STALE_MS = 30_000;
 /** How often each side reads the other's file. */
 const POLL_MS = 100;
 /** w10826: daemon-side poll interval for idle hosts (not mid-turn, no recent output/commands); snaps back to POLL_MS immediately on activity. */
@@ -308,10 +310,6 @@ export function takeSignalPos(s: unknown, name: SignalName): SignalPos | undefin
   return { host: sp.host, at: sp.at };
 }
 
-export function hostFiles(dir: string) {
-  const f = (n: string) => path.join(dir, n);
-  return { dir, in: f('in.jsonl'), out: f('out.jsonl'), host: f('host.json'), state: f('state.json'), place: f('place.json'), offset: f('daemon.offset'), offsetStop: f('daemon.offset.stop'), signalled: f('daemon.signalled'), key: f('daemon.key'), beat: f('beat'), log: f('host.log'), creds: f('creds.sha'), lockEnv: f('lockenv.sha'), scope: f('scope'), progress: f('daemon.progress') };
-}
 
 const CREDENTIAL_ENV = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'GH_TOKEN'] as const;
 
@@ -410,43 +408,8 @@ export interface HostStart {
   capsMode?: CapsMode;
 }
 
-/** host.json */
-export interface HostRecord {
-  hostProtocol: number;
-  sessionId: string;
-  pid: number;
-  startedAt: string;
-  /** The FF Factory code it loaded (LOADED_CODE) and the tools it serves (toolsOf), w2625; a host from before wrote neither. */
-  code?: string;
-  tools?: string;
-}
 
-const readJson = <T>(file: string): T | undefined => {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8')) as T;
-  } catch {
-    return undefined;
-  }
-};
 
-/**
- * How the host in `dir` looks: `starting` before it wrote host.json, `gone` when its pid is gone, `alive` with a fresh
- * heartbeat, `stale` when its pid runs but its heartbeat is late. A stale host is NOT gone (w799): on BEAST two hosts
- * missed 30 s of heartbeats together under load and beat on for hours after the daemon had dropped them. Whether a
- * stale one is still the host (and not a reused pid) takes its start time (hostWatch.ts hostIdentity).
- */
-export type HostLook = 'starting' | 'alive' | 'stale' | 'gone';
-export function hostLook(dir: string, now = Date.now(), cachedRec?: HostRecord): HostLook {
-  const f = hostFiles(dir);
-  const rec = cachedRec ?? readJson<HostRecord>(f.host);
-  if (!rec) return 'starting';
-  if (!pidAlive(rec.pid)) return 'gone';
-  try {
-    return now - fs.statSync(f.beat).mtimeMs < BEAT_STALE_MS ? 'alive' : 'stale';
-  } catch {
-    return 'stale';
-  }
-}
 
 /** Whether the host in `dir` runs with a fresh heartbeat. */
 export const hostAlive = (dir: string, now = Date.now()): boolean => hostLook(dir, now) === 'alive';
@@ -559,6 +522,7 @@ export class HostedSession implements SessionHandle {
   private sends: Extract<HostCommand, { op: 'send' }>[] = [];
   private tail?: LineTail;
   private lastHostLookAt = 0;
+  private lookingAt: LineTail | undefined;
   private hostRec?: HostRecord;
   private pollIntervalMs = POLL_MS;
   private lastActivityAt = Date.now();
@@ -1065,8 +1029,38 @@ export class HostedSession implements SessionHandle {
     // every 2 s. One that has not written host.json yet is still starting, for up to START_MS.
     if (!this.running || now - this.lastHostLookAt < 2000) return;
     this.lastHostLookAt = now;
-    if (!this.hostRec) this.hostRec = readJson<HostRecord>(this.files.host);
-    switch (hostLook(this.files.dir, now, this.hostRec)) {
+    if (timer) {
+      this.lookLaterAtHost(tail);
+      return;
+    }
+    this.hostRec ??= readJson<HostRecord>(this.files.host);
+    this.onHostLook(hostLook(this.files.dir, now, this.hostRec));
+  }
+
+  /**
+   * w11127: the timer's look at the host's files, off the main loop: on BEAST one `stat` of a heartbeat held every agent
+   * for 5.4-5.6 s after a restart. One look at a time; its answer counts only for the host it was asked about.
+   */
+  private lookLaterAtHost(tail: LineTail) {
+    if (this.lookingAt === tail) return;
+    this.lookingAt = tail;
+    const gen = this.launchGen;
+    void startCheck('notes', 'hostLookNow', this.files.dir, this.hostRec)
+      .then(
+        ({ look, rec }) => {
+          if (gen !== this.launchGen || this.tail !== tail || !this.running || this.stoppingNow) return;
+          this.hostRec ??= rec;
+          this.onHostLook(look);
+        },
+        (e: Error) => this.deps.log(`agent host ${this.info.id}: its files could not be looked at, looked at again in 2 s: ${e.message}`),
+      )
+      .finally(() => {
+        if (this.lookingAt === tail) this.lookingAt = undefined;
+      });
+  }
+
+  private onHostLook(look: HostLook) {
+    switch (look) {
       case 'alive':
         this.tellStart(true);
         if (this.staleSince !== undefined) this.deps.log(`agent host ${this.info.id}: its heartbeat is back after ${Math.round((Date.now() - this.staleSince) / 1000)} s`);
@@ -1074,7 +1068,7 @@ export class HostedSession implements SessionHandle {
         this.watchProgress();
         return;
       case 'gone':
-        this.tail.poll();
+        this.tail?.poll();
         if (this.running) this.endGone();
         return;
       case 'starting':
