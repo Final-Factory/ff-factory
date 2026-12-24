@@ -119,7 +119,7 @@ loses its words or w-number: move a rarely needed rule into a topic, or defer a 
 
 lothsahn, w1158: "2) Do it, use sonnet" (a cheaper model for routine coordinator turns), and "5) Do not do this" to
 Sonnet for workers. A coordinator's turn that no person's own message started runs on `orchestrator.routineModel`
-(default `claude-sonnet-5-5`); a turn a person's own words started runs on `orchestrator.model` (Opus). Workers,
+(default `sonnet`); a turn a person's own words started runs on `orchestrator.model` (Opus). Workers,
 standing agents and the ops worker are never switched (`server/turnModel.ts` returns nothing for them).
 
 With `orchestrator.gemini` set (w8996), every coordinator runs on that Gemini model through the Antigravity CLI and this

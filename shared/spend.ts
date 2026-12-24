@@ -261,7 +261,7 @@ export interface Price {
 const PRICES: [prefix: string, p: Price][] = [
   ['claude-fable', { in: 10, out: 50, cr: 0.25 }],
   ['claude-mythos', { in: 10, out: 50, cr: 0.25 }],
-  ['claude-opus-5-5', { in: 4, out: 20, cr: 0.2 }],
+  ['claude-opus-5', { in: 4, out: 20, cr: 0.2 }],
   ['claude-opus', { in: 5, out: 25, cr: 0.5 }],
   ['claude-sonnet-5', { in: 2, out: 10, cr: 0.2 }],
   ['claude-sonnet', { in: 3, out: 15, cr: 0.3 }],

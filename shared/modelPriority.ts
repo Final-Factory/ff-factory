@@ -43,8 +43,8 @@ export interface CatalogModel {
  */
 export const MODEL_CATALOG: readonly CatalogModel[] = [
   { id: 'fable', engine: 'claude', label: 'Fable 5.2', full: 'claude-fable-5-2' },
-  { id: 'opus', engine: 'claude', label: 'Opus 5.5', full: 'claude-opus-5-5' },
-  { id: 'sonnet', engine: 'claude', label: 'Sonnet 5.5', full: 'claude-sonnet-5-5' },
+  { id: 'opus', engine: 'claude', label: 'Opus', full: 'opus' },
+  { id: 'sonnet', engine: 'claude', label: 'Sonnet', full: 'sonnet' },
   { id: 'gemini-4-neon', engine: 'agy', label: 'Gemini 4 Neon', full: 'gemini-4-neon' },
   { id: 'gemini-4-neon-xhigh', engine: 'agy', label: 'Gemini 4 Neon, extra-high effort', full: 'gemini-4-neon-xhigh' },
   { id: 'gemini-helium', engine: 'agy', label: 'Gemini Helium', full: 'gemini-helium' },

@@ -61,7 +61,7 @@ test('the model lists: model names, and a line on what each list uses now (w9100
   const sidebar = await openSidebar(page);
   await sidebar.getByRole('button', { name: 'Settings' }).click();
   const lists = page.getByRole('dialog').getByTestId('model-lists');
-  await expect(lists.getByTestId('model-add-worker-primary').locator('option')).toContainText(['Add a model…', 'Fable 5.2', 'Sonnet 5.5']);
+  await expect(lists.getByTestId('model-add-worker-primary').locator('option')).toContainText(['Add a model…', 'Fable 5.2', 'Sonnet']);
   await expect(lists.getByTestId('model-list-worker-now')).toContainText('Opus');
   await expect(lists.getByTestId('model-list-chat-now')).not.toBeEmpty();
 });

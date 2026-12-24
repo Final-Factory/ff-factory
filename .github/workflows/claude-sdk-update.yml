@@ -1,0 +1,71 @@
+name: Claude Agent SDK Update
+
+# w10067: keep @anthropic-ai/claude-agent-sdk (and its bundled Claude Code binary + PINNED_TOOLS.claude)
+# current automatically so new Claude model releases behind the "opus" and "sonnet" aliases arrive without
+# manual bumps. Opens/updates a PR against main so CI gates every update before merge and auto-deploy.
+on:
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: claude-sdk-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Check and bump @anthropic-ai/claude-agent-sdk
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Check npm for newer @anthropic-ai/claude-agent-sdk
+        id: bump
+        run: |
+          out=$(node scripts/update-claude-sdk.ts | tail -n 1)
+          echo "result=$out" >> "$GITHUB_OUTPUT"
+          echo "changed=$(echo "$out" | jq -r '.changed')" >> "$GITHUB_OUTPUT"
+          echo "from=$(echo "$out" | jq -r '.from // ""')" >> "$GITHUB_OUTPUT"
+          echo "to=$(echo "$out" | jq -r '.to // ""')" >> "$GITHUB_OUTPUT"
+          echo "claude_from=$(echo "$out" | jq -r '.claudeFrom // ""')" >> "$GITHUB_OUTPUT"
+          echo "claude_to=$(echo "$out" | jq -r '.claudeTo // ""')" >> "$GITHUB_OUTPUT"
+      - name: Verify typecheck, audit gate, and baseline pin tests
+        if: steps.bump.outputs.changed == 'true'
+        run: |
+          npm run typecheck
+          node scripts/audit-gate.ts
+          node --import ./scripts/testEnv.ts --test machine/baseline.test.ts scripts/update-claude-sdk.test.ts
+      - name: Push branch and open or update PR
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "Final Factory"
+          git config user.email "481770+bryding@users.noreply.github.com"
+          BRANCH="auto/claude-sdk-update"
+          git checkout -B "$BRANCH"
+          git add package.json package-lock.json shared/machineBaseline.ts
+          TITLE="Bump @anthropic-ai/claude-agent-sdk to ${{ steps.bump.outputs.to }} (Claude Code ${{ steps.bump.outputs.claude_to }})"
+          git commit -m "$TITLE"
+          git push --force-with-lease origin "$BRANCH"
+          BODY=$(cat <<EOF
+          Automated bump of \`@anthropic-ai/claude-agent-sdk\` from \`${{ steps.bump.outputs.from }}\` to \`${{ steps.bump.outputs.to }}\` (bundled Claude Code \`${{ steps.bump.outputs.claude_from }}\` -> \`${{ steps.bump.outputs.claude_to }}\`).
+
+          Updated \`package.json\`, \`package-lock.json\`, and \`shared/machineBaseline.ts\` (\`PINNED_TOOLS.*.claude\`).
+          EOF
+          )
+          if gh pr view "$BRANCH" >/dev/null 2>&1; then
+            gh pr edit "$BRANCH" --title "$TITLE" --body "$BODY"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$BODY"
+          fi

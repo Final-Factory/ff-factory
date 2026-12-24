@@ -312,7 +312,7 @@ test('settings: model lists (w9100) start on Auto, are the operator\'s own, reor
   const worker = lists.getByTestId('model-list-worker');
   await worker.getByTestId('model-add-worker-primary').selectOption('sonnet');
   await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker?.primary).toEqual(['gemini-4-neon', 'opus', 'sonnet']);
-  await worker.getByRole('button', { name: 'Move Sonnet 5.5 up' }).click();
+  await worker.getByRole('button', { name: 'Move Sonnet up' }).click();
   await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker?.primary).toEqual(['gemini-4-neon', 'sonnet', 'opus']);
   await expect(worker.getByTestId('model-list-worker-auto')).toBeHidden();
   const models = await (await page.request.get('/api/models')).json();

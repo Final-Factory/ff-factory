@@ -8,11 +8,11 @@
 export const CLAUDE_MODEL_CHOICES = ['auto', 'fable', 'opus', 'sonnet'] as const;
 export type ClaudeModelChoice = (typeof CLAUDE_MODEL_CHOICES)[number];
 
-/** The full ids the aliases stand for (the Claude 5 family), for the Settings label only: sessions get the alias. */
+/** The ids the aliases stand for (w10067: keep opus/sonnet as aliases so they track the newest Claude Code release). */
 export const CLAUDE_MODEL_IDS: Readonly<Record<Exclude<ClaudeModelChoice, 'auto'>, string>> = {
   fable: 'claude-fable-5-2',
-  opus: 'claude-opus-5-5',
-  sonnet: 'claude-sonnet-5-5',
+  opus: 'opus',
+  sonnet: 'sonnet',
 };
 
 /**

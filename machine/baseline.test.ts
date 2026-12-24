@@ -210,9 +210,9 @@ test('w7004: pinnedToolsLine names each tool off its pin or not run from the roo
   const b = (tools: Record<string, string>) => ({ tools, flags: {} });
   assert.equal(
     pinnedToolsLine('win32', b({ claude: '2.1.312', 'claude.from': 'profile', uv: '0.11.26', 'uv.from': 'profile', gh: '2.102.0', 'gh.from': 'system', python: '3.13.17', 'python.from': 'ffw' })),
-    'off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; gh 2.102.0, not the pinned 2.106.0, from system; uv 0.11.26, not the pinned 0.13.10, from profile',
+    `off the pins: claude 2.1.312, not the pinned ${PINNED_TOOLS.win32.claude}, from profile; gh 2.102.0, not the pinned 2.106.0, from system; uv 0.11.26, not the pinned 0.13.10, from profile`,
   );
-  assert.equal(pinnedToolsLine('win32', b({ claude: '2.1.323', 'claude.from': 'ffw', git: '2.56.1.windows.1', 'git.from': 'ffw' })), undefined);
+  assert.equal(pinnedToolsLine('win32', b({ claude: PINNED_TOOLS.win32.claude!, 'claude.from': 'ffw', git: '2.56.1.windows.1', 'git.from': 'ffw' })), undefined);
   // git and bash from the system are expected on a Mac or Linux, and their version has no pin there.
   assert.equal(pinnedToolsLine('linux', b({ git: '2.43.0', 'git.from': 'system', bash: '5.2', 'bash.from': 'system' })), undefined);
   assert.equal(pinnedToolsLine('darwin', b({ daemonNode: '26.5.0' })), 'off the pins: daemonNode 26.5.0, not the pinned 24.22.1');
