@@ -125,6 +125,7 @@ const MACHINE_WIDE_OFF = {
   helperHeal: 'off',
   liveRunGuard: 'off',
   ffuTakeSweepMode: 'off',
+  slotGrowthStopMode: 'off',
   deadSlotCacheMode: 'off',
   idleSlotCacheFloorMode: 'off',
 } as const;

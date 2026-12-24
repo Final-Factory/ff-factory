@@ -219,6 +219,8 @@ export const ROLLBACK_RESTARTS = 3;
 /** w11104: how often a stop is tried before a rollback, and the wait between: no file is swapped under a live start. */
 export const STOP_TRIES = 3;
 const STOP_AGAIN_MS = 10_000;
+/** w11104: a cell put back after a failed stop must still answer this much later: the portal that would not end may yet exit. */
+const STAYS_UP_MS = 30_000;
 
 /** An npm step that ran over its limit or made no progress, and was ended (w9520). Not the commit's fault. */
 export class StepTimeout extends Error {
@@ -481,6 +483,7 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       continue;
     }
     if (r && !r.ok) {
+      if (r.stopFailed) defer(state, name, m.to, r, l, d);
       res.failed = name;
       d.log(`${name}: healing its unfinished roll failed (${r.note}); the batch stops here, the instances after it stay where they are`);
       return res;
@@ -635,6 +638,12 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       res.skipped.push(i.name);
       continue;
     }
+    if (r.stopFailed) {
+      // The batch stops: what kept this cell from ending may keep the next one, and each try takes a cell offline.
+      defer(state, i.name, full, r, l, d);
+      res.failed = i.name;
+      return res;
+    }
     if (!r.ok) {
       const failedCells = failedInstancesFor(state, full);
       if (r.prepareFailed && !o.stopOnFail && failedCells.length < 2) {
@@ -655,15 +664,21 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
 /** off: task(s) still Disabled after a rollback whose portal answers: the marker is kept and an ALERT raised (w7265).
  *  timedOut: an npm/git step of the target ran over its limit (w9520, w10801): the instance waits retryMinutes, the batch goes on.
  *  prepareFailed: failed in prepare() before touching the live folder (w10801): skips only this cell unless >=2 cells fail or --stop-on-fail.
+ *  stopFailed: it could not be stopped (w11104), which says nothing about the commit: not marked failed, tried again after
+ *  retryMinutes; the batch stops for this pass.
  *  open: its start could not be ended, so the previous commit was not put back (w11104): the marker is kept and an ALERT raised. */
-export type RollResult = { open?: boolean; ok: boolean; note: string; down?: boolean; targetFailed?: boolean; off?: string[]; timedOut?: boolean; prepareFailed?: boolean };
+export type RollResult = { open?: boolean; ok: boolean; note: string; down?: boolean; targetFailed?: boolean; off?: string[]; timedOut?: boolean; prepareFailed?: boolean; stopFailed?: boolean };
 
-/** w9520: a roll whose install timed out, or whose start was still loading at its limit (w11104): said once in plain words, not marked failed, tried again after retryMinutes. */
+/** w9520: a roll whose install timed out, or whose start was still loading at its limit, or whose stop failed (w11104): said once in plain words, not marked failed, tried again after retryMinutes. */
 function defer(state: State, name: string, target: string, r: RollResult, l: InstanceList, d: Deps) {
   const min = l.retryMinutes ?? DEFAULTS.retryMinutes;
   const until = new Date(d.now() + min * 60_000).toISOString();
   (state.deferred ??= {})[name] = { to: target, until, why: r.note };
   d.save(state);
+  if (r.stopFailed) {
+    d.log(`${name}: the roll to ${target.slice(0, 9)} failed at its stop (${r.note}). That says nothing about the commit, so it is not marked failed; ${name} tries it again after ${until}. The batch stops here for this pass`);
+    return;
+  }
   d.log(`${name}: TIMEOUT: the roll to ${target.slice(0, 9)} timed out (${r.note}). A hung install or a slow start says nothing about the commit, so it is not marked failed; ${name} tries it again after ${until}. Going on with the next instance`);
 }
 
@@ -959,17 +974,11 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
     const note = `could not stop it: ${(e as Error).message}`;
     if (o.resume) {
       d.log(`${i.name}: ${note}`);
-      return revert(i, prev, target, note, l, d, mark);
+      return { ...(await revert(i, prev, target, note, l, d, mark)), targetFailed: false, stopFailed: true };
     }
     d.log(`${i.name}: ${note}; left on ${prev.slice(0, 9)}`);
-    let start = '';
-    try {
-      d.start(i);
-    } catch (e2) {
-      start = (e2 as Error).message;
-      d.log(`${i.name}: starting its task again failed too: ${start}: a person must look`);
-    }
-    return { ok: false, note: start ? `${note}; starting it again failed: ${start}` : note, down: !!start };
+    const start = await startAgain(i, prev, l, d, offAt);
+    return { ok: false, note: start ? `${note}; starting it again failed: ${start}` : note, down: !!start, targetFailed: false, stopFailed: true };
   }
   // Only here, with the portal stopped and its task Disabled: nothing of it runs while its task changes (w11104).
   try {
@@ -1092,6 +1101,39 @@ async function revert(i: Resolved, prev: string, target: string, error: string, 
   return { ok: false, note: error + (up ? '; rolled back' : `; rollback did not come up${back ? ` (${back})` : ''}`), down: !up, ...(off.length ? { off } : {}) };
 }
 
+/**
+ * After a stop that failed, with no file changed: starts the cell on the commit it has, at once, and sees that it answers
+ * (w11104). One Start is not enough: Lens Scout's on 2026-12-24 did nothing, and the cell was down for 20 minutes, until a
+ * later pass started it. '' once it answers, else why it does not.
+ */
+async function startAgain(i: Resolved, sha: string, l: InstanceList, d: Deps, offAt?: number): Promise<string> {
+  let why = '';
+  for (let n = 0; n <= ROLLBACK_RESTARTS; n++) {
+    if (n) {
+      d.log(`${i.name}: it does not answer on ${sha.slice(0, 9)} after the failed stop (${why}): starting it again (restart ${n} of ${ROLLBACK_RESTARTS})`);
+      // What is left of the last start would keep its task running, and a Start of a running task does nothing.
+      await stopForSwap(i, d, 1);
+    }
+    let start = '';
+    try {
+      d.start(i);
+    } catch (e) {
+      start = (e as Error).message;
+    }
+    const w = await waitStart(i, sha, l, d, true);
+    if (w.up) {
+      await d.sleep(STAYS_UP_MS);
+      if (sameCommit(await d.health(`http://127.0.0.1:${i.port}`, 60_000), sha)) {
+        d.log(`${i.name}: it answers on ${sha.slice(0, 9)} again${start ? `, but starting its task(s) failed: ${start}` : ''}${offFor(offAt, d)}`);
+        return start;
+      }
+      why = 'it answered, then stopped';
+    } else why = start ? `starting its task failed: ${start}` : w.why;
+  }
+  d.log(`${i.name}: NOT answering after the failed stop and ${ROLLBACK_RESTARTS} more starts (${why}): a person must look`);
+  return why;
+}
+
 /** Stops the cell so its files may be swapped: undefined once its whole start is gone, else why it is not (w11104). */
 async function stopForSwap(i: Resolved, d: Deps, tries = STOP_TRIES): Promise<string | undefined> {
   let why = '';
@@ -1132,8 +1174,9 @@ interface Started {
  * still loading its modules then, and was taken for a failed one (Light Tree on BEAST, 2026-12-24, w11104). So past it, the
  * wait goes on while the first portal of this start is still there and still using CPU or reading (START_STALL_MS), up to
  * startMinutes. A portal that ended, one that hangs, and one that answers on another commit get healthMinutes, as before.
+ * quick: two looks in a row that show none of the start running end the wait at once, since that Start did nothing.
  */
-async function waitStart(i: Resolved, sha: string, l: InstanceList, d: Deps): Promise<Started> {
+async function waitStart(i: Resolved, sha: string, l: InstanceList, d: Deps, quick = false): Promise<Started> {
   const min = (ms: number) => `${Math.round(ms / 60_000)} min`;
   const soft = (l.healthMinutes ?? DEFAULTS.healthMinutes) * 60_000;
   const hard = Math.max(soft, (l.startMinutes ?? DEFAULTS.startMinutes) * 60_000);
@@ -1144,6 +1187,7 @@ async function waitStart(i: Resolved, sha: string, l: InstanceList, d: Deps): Pr
   let work: number | undefined;
   let movedAt = began;
   let there = false;
+  let none = 0;
   let said = false;
   for (;;) {
     // A starved portal has answered in 18-48 s (new.ts, 2026-11-26): the usual 10 s would call it silent.
@@ -1157,6 +1201,8 @@ async function waitStart(i: Resolved, sha: string, l: InstanceList, d: Deps): Pr
       looked = d.now();
       if (s) {
         there = s.count > 0;
+        none = there ? 0 : none + 1;
+        if (quick && none >= 2) return { up: false, why: 'none of its start is running' };
         if (portal && s.portal !== portal) ended++;
         portal = s.portal;
         if (there && s.work !== work) movedAt = d.now();

@@ -5,7 +5,7 @@ import type { OwnLeftoverPlan } from './ownLeftovers.ts';
 import { boundedSizes, guardedMediaFolder } from './homeWalk.ts';
 import { onInstallDrive } from './rootFence.ts';
 import { runFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
-import { fenceToRoot, hasLocalWork, neverDelete, reposUnder, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type FailedLeftoverCache, type PassOptions } from './cleanup.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, fenceToRoot, localWorkWhy, neverDelete, reposUnder, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type FailedLeftoverCache, type PassOptions } from './cleanup.ts';
 
 /**
  * Stale, rebuildable output in the places agents work (w459, docs/self-recovery.md "Stale build output"): player builds
@@ -211,7 +211,10 @@ export async function planStaleOutput(opts: {
     const { repos, unread } = await reposUnder(p);
     if (unread) return { why: `not every folder in it could be searched for git repos (${unread})`, list: true };
     if (repos.length) {
-      for (const { repo: r } of repos) if (await hasLocalWork(r)) return { why: `holds a git repo with uncommitted or unpushed work (${r})`, list: true };
+      for (const { repo: r } of repos) {
+        const work = await localWorkWhy(r, undefined, 0, p);
+        if (work) return { why: work.includes(GIT_NOT_RUN) || work.includes(GIT_REFUSED) ? `holds a git repo that could not be judged on this pass (${work.includes(GIT_NOT_RUN) ? GIT_NOT_RUN : GIT_REFUSED}: ${r})` : `holds a git repo with uncommitted or unpushed work (${r})`, list: true };
+      }
       // A clone put there on purpose is a person's to judge; one deeper in, all of it pushed, is part of the output (w11008).
       if (repos.some((r) => !r.bare && (r.repo === p || path.dirname(r.repo) === p))) return { why: 'holds a git repo', list: true };
     }
@@ -405,6 +408,8 @@ export async function cleanupPass(o: {
   /** Ends the plan's strays, before its items go (a deleted file's space comes back only when its writer ends); not in a dry run. */
   /** Asked right before an item's removal: a reason to keep it now, or undefined (w5502: a runner's job started since the plan). */
   busyNow?: (it: CleanupItem) => Promise<string | undefined>;
+  /** w10985: told of each planned item that did not go, whole and right after its step: the summary keeps 50, and a cut-off pass writes none. */
+  notRemoved?: (items: { path: string; why: string }[]) => void;
   /** Wraps each removal (w6314: the daemon counts one inside the shared-lock folders as its own write). */
   removing?: <T>(items: CleanupItem[], f: () => Promise<T>) => Promise<T>;
   endStrays?: (strays: NonNullable<StalePlan['strays']>) => Promise<void>;
@@ -433,7 +438,16 @@ export async function cleanupPass(o: {
   const phasesMs: Record<string, number> = { ...resumedDone };
   // What this pass has removed so far: each step's plan goes as soon as the step is planned (w5795), so the marker says it too.
   const r: CleanupRun = { removed: [], failed: [], bytes: 0 };
+  const notRemoved = (items: { path: string; why: string }[]) => {
+    if (!items.length) return;
+    try {
+      o.notRemoved?.(items);
+    } catch {
+      // a log line never costs the pass
+    }
+  };
   const add = (x: CleanupRun) => {
+    notRemoved(x.failed);
     r.removed.push(...x.removed);
     r.failed.push(...x.failed);
     r.bytes += x.bytes;
@@ -507,6 +521,10 @@ export async function cleanupPass(o: {
   const removeNow = async (name: string, items: CleanupItem[]) => {
     if (dry || !items.length) return;
     const { first } = withoutOverlap(items, own);
+    if (first.length < items.length) {
+      const goes = new Set(first);
+      notRemoved(items.filter((i) => !goes.has(i)).map((i) => ({ path: i.path, why: 'something in it is judged apart by the low-disk rules, which kept or took only that' })));
+    }
     attempted.push(...first);
     if (first.length) add(await timed(name, () => remove(first)));
   };

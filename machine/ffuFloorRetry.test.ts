@@ -43,7 +43,7 @@ function world(over: Partial<FfuFloorRetryDeps> = {}, mode: FfuFloorStep['mode']
   const minutes = async (n: number) => {
     for (let i = 0; i < n; i++, w.now += MIN) await retry.maybeTick();
   };
-  return { w, minutes };
+  return { w, minutes, retry };
 }
 
 test('w10337: slots that settle between two passes go within 2 min, not at the next pass', async () => {
@@ -88,4 +88,13 @@ test('w10337: a pass that starts while the re-check plans gets the slots', async
   await minutes(1);
   assert.equal(w.plans, 1);
   assert.deepEqual([w.removed, w.entries], [[], []]);
+});
+
+test('w10337: the re-check has the turn while it is due, not right after it ran', async () => {
+  const { w, minutes, retry } = world();
+  assert.equal(retry.turn, true);
+  await minutes(1);
+  assert.equal(retry.turn, false);
+  w.now += MIN;
+  assert.equal(retry.turn, true);
 });

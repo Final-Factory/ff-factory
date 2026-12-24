@@ -1573,6 +1573,8 @@ export function hostFolders(root: string): { sessionId: string; dir: string; rec
 export const readHostState = (dir: string) => readJson<Extract<HostMessage, { op: 'state' }>>(hostFiles(dir).state);
 /** When the agent host in `dir` started (ms, its host.json), or undefined (w3673: what an earlier host left is older). */
 export const hostStartedAt = (dir: string) => Date.parse(readJson<HostRecord>(hostFiles(dir).host)?.startedAt ?? '') || undefined;
+/** The process its host.json names, running or not (w10985). */
+export const hostPidOf = (dir: string) => readJson<HostRecord>(hostFiles(dir).host)?.pid;
 /** hostStartedAt off the loop (w6595). */
 export async function hostStartedAtAsync(dir: string): Promise<number | undefined> {
   try {

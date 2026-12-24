@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { RESCUE_BEGUN, norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
 import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { clonesIn } from './moveRescue.ts';
-import { CLONE_NOTE, type CloneMemo, cloneGit, lastUsed, filterWhy, lookWhy, reason, restoreFiles, structureWhy, trulyWithin, workerFolders } from './pausedClones.ts';
+import { CLONE_NOTE, type CloneMemo, cloneGit, lastUsed, filterWhy, lookWhy, reason, restoreFiles, structureWhy } from './pausedClones.ts';
+import { startCheck } from '../server/startChecks.ts';
 
 /**
  * w10337: the git clones of workers whose requests all closed, kept with no age limit because a commit or stash in them is on no
@@ -65,7 +66,8 @@ const isBare = (dir: string) => !fs.existsSync(path.join(dir, '.git')) && ['HEAD
 
 /** The clones and worktrees among `all` that `dir` cannot go without breaking: they borrow its objects, live in its git folder or fetch from it. */
 export function dependents(dir: string, all: readonly string[]): string[] {
-  const inDir = (p: string) => [p, real(p)].some((x) => x && [dir, real(dir)].some((d) => d && (norm(x) === norm(d) || within(x, d))));
+  const dirs = [dir, real(dir)];
+  const inDir = (p: string) => [p, real(p)].some((x) => x && dirs.some((d) => d && (norm(x) === norm(d) || within(x, d))));
   return all.filter((o) => {
     if (norm(o) === norm(dir)) return false;
     const dot = isBare(o) ? o : path.join(o, '.git');
@@ -207,13 +209,13 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
     seen.set(dir, { used: lastUsed(dir), at: now(), said: line });
   };
   let every: { dirs: string[]; cut: boolean } | undefined;
-  for (const session of workerFolders(d.closed, d.tempRoots, d.root)) {
+  for (const session of await startCheck('sweep', 'workerFolders', d.closed, d.tempRoots, d.root)) {
     if (late()) break;
     if (!d.still(session)) continue;
     for (const dir of await clonesIn(session)) {
       if (late()) break;
       try {
-        if (d.act && hasCleanSuffix(dir) && fs.existsSync(path.join(dir, '.git', SAVED_MARK)) && !d.guard(dir) && trulyWithin(dir, d.root)) {
+        if (d.act && hasCleanSuffix(dir) && fs.existsSync(path.join(dir, '.git', SAVED_MARK)) && (await startCheck('sweep', 'trulyWithin', dir, d.root)) && !d.guard(dir)) {
           await removeTree(dir);
           continue;
         }
@@ -222,7 +224,13 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         if (norm(dir) === norm(session) || hasCleanSuffix(dir) || now() - used < (d.low ? CLOSED_CLONE_LOW_MS : CLOSED_CLONE_MS)) continue;
         if (memo && memo.used === used && now() - memo.at < MEMO_MS) continue;
         // Without such work the closed worker's own rule takes it (installLeftovers.ts closedSession).
-        const work = await unpushedWorkWhy(dir, 60_000);
+        const work = await unpushedWorkWhy(dir, 60_000, 0, session);
+        // Nothing is known of what it holds: neither this rescue nor the rule touches it, and the next pass asks again.
+        if (work && (work.includes(GIT_NOT_RUN) || work.includes(GIT_REFUSED))) {
+          say(dir, `a closed worker's clone ${dir} stays for this pass, and is asked again on the next: ${work}`);
+          seen.get(dir)!.used = -1;
+          continue;
+        }
         const bytes = work ? await d.size(dir) : 0;
         if (!work) {
           say(dir, '');
@@ -246,7 +254,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         const inner = await gitFolders(dir);
         // The stopped-worker rule took its files out (pausedClones.ts): they come back first, so all below sees the whole clone.
         const emptied = fs.existsSync(path.join(dir, CLONE_NOTE));
-        const user0 = dependents(dir, every.dirs)[0];
+        const user0 = (await startCheck('sweep', 'dependents', dir, every.dirs))[0];
         const odd =
           d.guard(dir) ??
           structureWhy(dir) ??
@@ -297,9 +305,10 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         }
         // The push took a while: whatever was written since is not in it.
         const ignored = await ignoredWhy(dir);
+        const linked = !(await startCheck('sweep', 'trulyWithin', dir, d.root));
         const same = !ignored && lastUsed(dir) === used && (await cloneState(dir)) === state;
         const user = await d.user(session);
-        const why = user ? `a running process names its folder (${user.slice(0, 160)})` : !trulyWithin(dir, d.root) ? 'a link is on its way now' : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
+        const why = user ? `a running process names its folder (${user.slice(0, 160)})` : linked ? 'a link is on its way now' : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
         if (why) {
           stays(why);
           continue;

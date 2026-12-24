@@ -215,7 +215,7 @@ import { costMark, costSince } from './placeCost.ts';
 import { CellCensusStore, censusFor, checkCensus, labelOthers, type HubMachineFacts } from './machineCensus.ts';
 import { noLoadTestsOf as censusNoLoadTests } from '../shared/workSettings.ts';
 import type { MachineStats, OtherProjectCount } from '../shared/types.ts';
-import { pageNamedSessions, pageSession, pageSessions, PageSessionsCache, SESSION_REVS_FILE, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
+import { pageNamedSessions, pageSession, pageSessions, PageSessionsCache, pageWork, SESSION_REVS_FILE, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
 import { dropKeptParts, hashOf } from '../shared/pageParts.ts';
 import { holdsOwnCopy } from '../shared/pageCache.ts';
 import { portalSpawnMode, useSpawnThread } from './spawnThread.ts';
@@ -2171,8 +2171,44 @@ function phaseLap(phases: [string, number][] | undefined): (name: string) => voi
   };
 }
 
+/** The requests a page gets on opening. w10772: without the fields the page never reads, as its live events are (toPages). */
+function pageWorkList(): WorkItem[] {
+  const list = agents.orchestrators.forPage();
+  return (isPortalOnlyHub(cfg) ? list.filter((w) => w.ledger === 'portal') : list).map(pageWork);
+}
+
+/**
+ * w10983: the first page after a start finds every kept copy missing: 16,993 sessions to look at and 637 requests to hash,
+ * 200-250 ms and 144-164 ms of one turn on 2026-12-24 (17:43Z, 17:57Z). Each is worked out on a turn of its own before that
+ * build, which then reads the caches; a later page finds them warm and does neither.
+ */
+let pageCachesWarm = false;
+const warmPageCaches = (user: string): (() => void)[] => [
+  () => {
+    const me = auth.userInfo(user);
+    if (pageCachesWarm || !me) return;
+    // The same named sessions as the build's: a copy made without its report and then with it counts as a change (SessionRevs.pageCopy).
+    const mine = agents.orchestrators.personalFor(me, isPortalOnlyHub(cfg));
+    pageSessions(store.sessions.values(), pageNamed(me, mine, portalMineOf(me, mine), pageWorkList(), agents.standing.list()), Date.now(), pageSessionsCache);
+  },
+  () => {
+    if (pageCachesWarm) return;
+    for (const w of pageWorkList()) cachedWorkHash(w);
+    pageCachesWarm = true;
+  },
+];
+
+type PageLogin = NonNullable<ReturnType<typeof auth.userInfo>>;
+type PersonalAgent = ReturnType<typeof agents.orchestrators.personalFor>;
+/** The portal's own orchestrator of a login that may change the portal. */
+const portalMineOf = (me: PageLogin, mine: PersonalAgent): PersonalAgent | undefined => (!cfg.cellMode && auth.ownsPortal(me.userId) ? (isPortalOnlyHub(cfg) ? mine : agents.orchestrators.personalFor(me, true)) : undefined);
+/** The sessions `me`'s page names: they come with their last report however old they are. */
+function pageNamed(me: PageLogin, mine: PersonalAgent, portalMine: PersonalAgent | undefined, work: WorkItem[], standing: ReturnType<typeof agents.standing.list>): Set<string> {
+  return pageNamedSessions({ work, ids: [mine.info.id, portalMine?.info.id, agents.dispatcherId], standing, machines: machines.list(), live: liveHub.viewsFor(me.userId) });
+}
+
 function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: ReturnType<typeof agents.orchestrators.personalFor>, have: string | null | undefined, lap: (name: string) => void, placed?: PagePlaced): AppState {
-  const work = isPortalOnlyHub(cfg) ? agents.orchestrators.forPage().filter((w) => w.ledger === 'portal') : agents.orchestrators.forPage();
+  const work = pageWorkList();
   lap('work');
   const standingAgents = agents.standing.list();
   lap('standing');
@@ -2183,8 +2219,8 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
   // w5861: without the fields the page never reads; w5907: only the sessions the page shows on open (server/pageState.ts).
   // w6993: a sandbox's newest agents from its whole history, not only the ones at work machineView lists: its tabs, details
   // sheet, Max's activity rows and the Waiting cards read those sessions from the state (the overview lists only machineView's).
-  const portalMine = !cfg.cellMode && auth.ownsPortal(me.userId) ? (isPortalOnlyHub(cfg) ? mine : agents.orchestrators.personalFor(me, true)) : undefined;
-  const named = pageNamedSessions({ work, ids: [mine.info.id, portalMine?.info.id, agents.dispatcherId], standing: standingAgents, machines: machines.list(), live });
+  const portalMine = portalMineOf(me, mine);
+  const named = pageNamed(me, mine, portalMine, work, standingAgents);
   const kept = pageSessions(store.sessions.values(), named, Date.now(), pageSessionsCache);
   const sessions = sessionsPart(kept.sessions, sessionRevs, sessionRevs.since(have));
   lap('sessions');
@@ -4858,7 +4894,8 @@ server.on('upgrade', (req, socket, head) => {
     // w7668: the first state is built on a turn of the loop of its own (server/pageOpenQueue.ts), after the machine links'
     // and other sockets' I/O that came in meanwhile, and not at all for a socket the page already closed. The page joins
     // the broadcasts (clients) only with it, so no event reaches it before its state.
-    // w10983: what placement works out (each computer's view, the room) is built on the turn before the rest.
+    // w10983: what placement works out (each computer's view, the room) is built on the turn before the rest; the first page
+    // after a start has the kept copies worked out on turns of their own too (warmPageCaches).
     let placed: PagePlaced | undefined;
     let placedMs = 0;
     let placedCost = '';
@@ -4910,14 +4947,17 @@ server.on('upgrade', (req, socket, head) => {
         }
       },
       (queuedMs) => console.log(`page socket closed before its first state: ${user}, after ${Math.round(queuedMs)}ms queued (${pageOpens.size} queued)`),
-      () => {
-        const t0 = performance.now();
-        const marks = placeMarks();
-        placed = pagePlaced(phases);
-        placedCost = placeSince(marks);
-        placedMs = performance.now() - t0;
-        stallProfiler?.noteSpan('state build', placedMs);
-      },
+      [
+        ...(pageCachesWarm ? [] : warmPageCaches(user)),
+        () => {
+          const t0 = performance.now();
+          const marks = placeMarks();
+          placed = pagePlaced(phases);
+          placedCost = placeSince(marks);
+          placedMs = performance.now() - t0;
+          stallProfiler?.noteSpan('state build', placedMs);
+        },
+      ],
     );
   });
 });
@@ -5057,7 +5097,7 @@ function toPages(e: ServerEvent) {
     for (const [c, user] of clients) if (c.readyState === c.OPEN) sendToPage(c, JSON.stringify({ ...e, host: hostForUser(e.host, user) } satisfies ServerEvent));
     return;
   }
-  const data = JSON.stringify(e);
+  const data = JSON.stringify(e.type === 'work' ? ({ ...e, item: pageWork(e.item) } satisfies ServerEvent) : e);
   // A notice for some people only reaches their pages (docs/orchestrators.md: no interruptions).
   const only = e.type === 'notify' && e.users ? new Set(e.users.map((u) => u.toLowerCase())) : undefined;
   for (const [c, user] of clients) if (c.readyState === c.OPEN && (!only || only.has(user.toLowerCase()))) sendToPage(c, data);
@@ -6018,9 +6058,14 @@ usage.onQuota = (key, label, u) => {
     ...(u.session ? { fiveHourPct: u.session.percent, ...(u.session.resetsAt ? { fiveHourResetsAt: u.session.resetsAt } : {}) } : {}),
   });
 };
+// w10983: a report asks for every plan in one go: the turns are gathered once for it, not again for each plan.
+let calibrationTurns: ReturnType<typeof spend.readCalibrationTurns> | undefined;
 agents.planQuota = (account, provider) => {
-  const sinceMs = Date.now() - 14 * 86_400_000;
-  const turns = spend.readCalibrationTurns(sinceMs);
+  if (!calibrationTurns) {
+    calibrationTurns = spend.readCalibrationTurns(Date.now() - 14 * 86_400_000);
+    queueMicrotask(() => (calibrationTurns = undefined));
+  }
+  const turns = calibrationTurns;
   if (provider === 'gemini') {
     const direct = agyAccounts.signInOf(account);
     const canonical = direct?.name ?? quotaCalibration.canonicalAccount(account);

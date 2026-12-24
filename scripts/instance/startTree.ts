@@ -169,7 +169,12 @@ export async function endStart(cell: Cell, cells: Cell[], d: TreeDeps): Promise<
     const fresh = own.filter((p) => !ended.has(`${p.pid}:${p.born}`));
     if (fresh.length) d.log(`${cell.name}: ending its start: ${fresh.map(said).join(', ')}`);
     for (const p of fresh) ended.add(`${p.pid}:${p.born}`);
-    d.end(own);
+    try {
+      d.end(own);
+    } catch (e) {
+      // The next listing says what is left, not this: the start is half ended by now, and giving up would leave the cell down.
+      d.log(`${cell.name}: ending its start gave an error (${(e as Error).message}); looking again`);
+    }
     await d.sleep(1000);
   }
 }
@@ -194,8 +199,12 @@ export function lookOf(own: Proc[]): StartLook {
 /** On a starved computer PowerShell alone takes a minute to start. */
 const PS_TIMEOUT_MS = 3 * 60_000;
 
+/**
+ * `exit 0` last: PowerShell otherwise exits 1 when the last command failed, even one whose error the script caught. An
+ * error it did not catch still ends it before that line, with 1 (Stop).
+ */
 function powershell(script: string): string {
-  const full = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n${script}`;
+  const full = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n${script}\nexit 0`;
   const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(full, 'utf16le').toString('base64')], {
     encoding: 'utf8', windowsHide: true, timeout: PS_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024,
   });

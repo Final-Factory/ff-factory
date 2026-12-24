@@ -415,6 +415,6 @@ test('w11008: a subfolder nobody may open keeps its folder by the age check alre
   fs.writeFileSync(path.join(s, 'run', 'big.bin'), 'x');
   fs.chmodSync(shut, 0);
   const [touched, { unread }] = await Promise.all([touchedWhy(s, Date.now() + 3_600_000), reposUnder(s)]).finally(() => fs.chmodSync(shut, 0o755));
-  assert.equal(touched, 'changed', 'as before the wider search: it already kept the folder');
+  assert.equal(touched, 'unreadable', 'as before the wider search: it already kept the folder');
   assert.match(unread ?? '', /EACCES/);
 });

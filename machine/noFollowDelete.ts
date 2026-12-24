@@ -10,7 +10,7 @@
  * lists the folder itself. An entry it cannot open or delete is counted and left; the exit code is 0 only when the
  * whole tree went. (A handle opened by file id cannot be deleted: Win32 error 87, measured on LothDesktop.)
  */
-import { execFile } from 'node:child_process';
+import { execFileOffThread } from '../server/spawnThread.ts';
 
 export const NO_FOLLOW_DELETE_PS = String.raw`$Top = $env:FF_NO_FOLLOW_TOP
 $ErrorActionPreference = 'Stop'
@@ -119,7 +119,7 @@ export function noFollowDeleteArgv(): string[] {
 /** Deletes `top` (Windows only) without following a link or junction anywhere in it: undefined when all of it went, else why not. */
 export function noFollowDelete(top: string, timeoutMs = 30 * 60_000): Promise<string | undefined> {
   return new Promise((resolve) => {
-    execFile('powershell.exe', noFollowDeleteArgv(), { env: { ...process.env, FF_NO_FOLLOW_TOP: top }, timeout: timeoutMs, windowsHide: true, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
+    execFileOffThread('powershell.exe', noFollowDeleteArgv(), { env: { ...process.env, FF_NO_FOLLOW_TOP: top }, timeout: timeoutMs, windowsHide: true, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
       const said = `${String(stdout).trim()} ${String(stderr).trim().slice(0, 300)}`.trim();
       resolve(err ? `${top} was not deleted whole: ${said || err.message}` : undefined);
     });

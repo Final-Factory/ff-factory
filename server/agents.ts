@@ -9362,6 +9362,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         throw new Error(`${leg}: ${(e as Error).message} Nothing was started.`);
       }
       if (!this.newWorkOn(l.ref, undefined)) throw new Error(`${leg}: ${l.label} is not FREE${this.claimLine(l.machine, l.sandbox)}. Nothing was started.`);
+      const noSeat = this.noSeatOn(l.machine);
+      if (noSeat) throw new Error(`${leg}: ${noSeat}. Leave ${w.id} Queued until an agent slot frees there (w11131). Nothing was started.`);
       const reserved = this.reservedProblem(l.machine, w);
       if (reserved) throw new Error(`${leg}: ${reserved} Nothing was started.`);
       const timedPin = this.timedPinProblem(l.machine, w.pair?.timed ? 'timed' : timedKind(needsTimed(w, a.prompt)));
@@ -9996,6 +9998,15 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     );
   }
 
+  /** w11131: why machine `id` takes no further worker by its agent limit, or undefined. */
+  private noSeatOn(id: string): string | undefined {
+    const m = this.store.machines.get(id);
+    if (!m || !poolSettingsOf(m)) return undefined;
+    const { total, held } = this.machines.seatsOn(id);
+    const cap = agentCap(m);
+    return total >= cap ? `${id} is at its agent limit (${total} of ${cap} agents${held ? `, ${held} of them waiting to start` : ''})` : undefined;
+  }
+
   private placesNow(): Computer[] {
     // w10894: the agents mid-turn on every computer in one walk of the sessions, not one walk per computer (runningOn).
     return timedCost(this.placeCost.places, () => this.machines.withLiveCounts(() => this.placesWork()));
@@ -10052,12 +10063,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const waiting = this.machines.queueWaiting(m.id);
       const activeMine = mine.filter((s) => isMidTurn(s.info));
       const waitingCount = activeMine.filter((s) => waiting.has(s.info.id)).length;
-      const others = this.machines.othersCounted(m.id);
-      // w5985, config placementAgentCount "on": counted as its agent cap counts (turns sent, not yet reported, and standing
-      // agents too), and the larger of that and its daemon's fresh census, which refuses a start past it.
-      const counted = this.machines.placementCount(m.id, sbs.map((x) => x.id));
-      const midTurnIn = new Map<string, number>(counted?.inSandbox);
-      if (!counted) for (const x of activeMine) midTurnIn.set(x.info.machineSandbox!, (midTurnIn.get(x.info.machineSandbox!) ?? 0) + 1);
+      // w11131: the count the send check holds a message by: turns sent and not yet reported, standing agents, agents only its
+      // daemon counts, other projects' agents, and new workers whose first message is held.
+      const seats = this.machines.seatsOn(m.id);
       // Its daemon reports its load; this host's own daemon's is this host's.
       const st = this.machines.statsOf(m.id);
       const used = st ? (st.memUsedBytes ?? st.memTotalBytes - st.memFreeBytes) : m.local ? mem.total - mem.free : undefined;
@@ -10066,7 +10074,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // started up to FFU_PLACED_GRACE_MS before it, or in line). Only those started since then are looked up, by the requests-by-worker index (w7753: workOfIndexed).
       const ffuAt = st?.ffuSlots ? Date.parse(st.ffuSlots.at) : NaN;
       // w10337: only one mid-turn (starting included) is about to take one: a worker that ended its turn (its CI, a person, done) is not.
-      const ffuNext = st?.ffuSlots ? ffuComing(st.ffuSlots, mine.filter((x) => isMidTurn(x.info) && Date.parse(x.info.createdAt) > ffuAt - FFU_PLACED_GRACE_MS && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : [];
+      // w10898: started seconds ago counts too, before its daemon reports the turn (turnComing).
+      const ffuNext = st?.ffuSlots ? ffuComing(st.ffuSlots, mine.filter((x) => this.machines.turnComing(x) && Date.parse(x.info.createdAt) > ffuAt - FFU_PLACED_GRACE_MS && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : [];
       // w10898: and those asleep in its slot line, or just resumed for a slot: a free slot there is theirs first.
       if (st?.ffuSlots) for (const sid of slotSleepers((slotWaits ??= slotWaitsOf(this.store.work.values(), Date.now())), m.id, st.ffuSlots)) if (!ffuNext.includes(sid)) ffuNext.push(sid);
       const ffuPlaced = ffuNext.length;
@@ -10089,7 +10098,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         live: mine.filter((s) => s.live).length,
         // w8913 S4: the other projects' agents there count against its cap too (their parent daemon refuses a start past it).
         // w10894: those waiting in a local queue (ffu-slot, bench, Unity slot) count too; queueWaiting says how many.
-        midTurn: (counted?.midTurn ?? activeMine.length) + others,
+        midTurn: seats.total,
         running: this.machines.runningOn(m.id),
         maxAgents: agentCap(m),
         ...(waitingCount > 0 ? { queueWaiting: waitingCount } : {}),
@@ -10101,7 +10110,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         // Seats for an agent that needs no editor (w1098): each sandbox's max_agents_per_sandbox less the agents mid-turn in it, and a whole sandbox's worth for each it may still make.
         ...(offersLight
           ? { light: { folders: lights.length, inUse: lights.filter((x) => this.lightBusy(x)).length } }
-          : { agentSeats: sbs.reduce((n, s) => n + Math.max(0, pool.maxAgentsPerSandbox - (midTurnIn.get(s.id) ?? 0)), 0) + Math.max(0, pool.maxSandboxes - sbs.length) * pool.maxAgentsPerSandbox }),
+          : { agentSeats: sbs.reduce((n, s) => n + Math.max(0, pool.maxAgentsPerSandbox - (seats.inSandbox.get(s.id) ?? 0)), 0) + Math.max(0, pool.maxSandboxes - sbs.length) * pool.maxAgentsPerSandbox }),
         ...(used !== undefined && total ? { memUsedBytes: used, memTotalBytes: total } : {}),
         // Every Unity process there, as its daemon counts them (w469); a daemon before that reports its sandbox editors only.
         // w10901: and the memory they and the builds there claimed and do not hold yet
@@ -13937,6 +13946,13 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     const cargoNo = cargoDisk ? cargoShortOf(cargoDisk.freeBytes, cargoDisk.warnGB) : undefined;
     if (cargoNo) this.machines.diskRefused(w!.id, cargoOn!, cargoNo);
     if (cargoNo) throw new Error(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${cargoNo}. Leave it Queued: it starts there, or on a computer with room, once the clean-up frees the drive.`);
+    // w11131: seats are counted at once, so of several starts in a row the one past the agent limit is refused here, not held.
+    const limitOn = role === 'dispatcher' && !a.disk_cleanup ? (lightOn ?? this.newWorkOn(a.sandbox, a.machine)) : undefined;
+    const noSeat = () => {
+      const why = limitOn && this.noSeatOn(limitOn);
+      if (why) throw new AtAgentLimit(`${w?.id ?? 'this work'}: ${why}. Leave it Queued: it starts there, or on another computer, once an agent slot frees (w11131).`);
+    };
+    noSeat();
     if (cargoOn && !w!.pair) {
       const ffuPlace = this.places().find((p) => placeId(p.id) === placeId(cargoOn));
       if (ffuPlace?.ffuSlotsFull) {
@@ -14023,6 +14039,7 @@ ${w.repo ?? ''}
         const pinErr = pinNow ? pinRefusal(curW.id, pinNow, newOn!) : undefined;
         if (pinErr) throw new Error(pinErr);
       }
+      noSeat(); // again: other starts may have taken the seat while this one waited for its folder or sandbox
       if (role === 'dispatcher') this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
       // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
       // The request as filed goes with every brief (w496), then the intake rules and the PR line.
@@ -14220,11 +14237,11 @@ ${w.repo ?? ''}
     if (plan.decision === 'defer_to_model') return 'wake_model';
     if (plan.decision === 'noop_stay_queued') return 'handled';
 
-    return () => this.runAutoDispatchPlan(fresh, plan, prompt);
+    return () => this.runAutoDispatchPlan(fresh, plan, prompt, trigger);
   }
 
   /** Carries out what assessAutoDispatch planned: the start or the queueing. */
-  private async runAutoDispatchPlan(fresh: WorkItem, plan: Extract<AutoDispatchPlan, { decision: 'start' | 'queue' }>, prompt: string): Promise<'handled' | 'wake_model'> {
+  private async runAutoDispatchPlan(fresh: WorkItem, plan: Extract<AutoDispatchPlan, { decision: 'start' | 'queue' }>, prompt: string, trigger: AutoDispatchTrigger): Promise<'handled' | 'wake_model'> {
     if (plan.decision === 'start') {
       try {
         const res = await this.runStartAgent(
@@ -14239,6 +14256,11 @@ ${w.repo ?? ''}
         this.autoDispatch.recordLiveOutcome(fresh.id, 'started', res);
         return 'handled';
       } catch (e) {
+        // w11131: the starts planned with it took the seats: a request already Queued stays so until the next slot frees.
+        if (e instanceof AtAgentLimit && trigger === 'capacity_freed') {
+          this.autoDispatch.recordLiveOutcome(fresh.id, 'queued', e.message);
+          return 'handled';
+        }
         this.autoDispatch.recordLiveOutcome(fresh.id, 'fallback', (e as Error).message);
         return 'wake_model';
       }
@@ -14261,6 +14283,9 @@ ${w.repo ?? ''}
     }
   }
 }
+
+/** w11131: start_agent's refusal on a computer at its agent limit. */
+class AtAgentLimit extends Error {}
 
 /** w10922: a start's hold on its request; `later`: the start goes on after its answer and releases it itself. */
 interface StartClaim {

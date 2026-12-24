@@ -1,10 +1,10 @@
 import http from 'node:http';
 import net from 'node:net';
-import { execFile } from 'node:child_process';
 import { pinnedOps } from '../server/fsLink.ts';
 import { addrPairs, COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE, type SlotServerAddr } from './compileCache.ts';
 import { fencedPlayer, type PlayerFence } from './playerFence.ts';
 import { daemonSccacheLayout, daemonSccacheReady } from '../server/agentSccache.ts';
+import { execFileOffThread } from '../server/spawnThread.ts';
 
 /**
  * The compile cache's breaker (w7864; ci-actions' rust-cache.sh has one for the runners). A slot's sccache server with the remote
@@ -221,7 +221,7 @@ export function runDaemonSccache(fence: PlayerFence, exe: string, args: string[]
   if ('refused' in l) return Promise.resolve(undefined);
   return new Promise((resolve) => {
     try {
-      execFile(l.cmd, l.args, { env: sccacheRunEnv(at, o.platform, o.env), timeout: o.ms ?? 2000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err ? undefined : stdout));
+      execFileOffThread(l.cmd, l.args, { env: sccacheRunEnv(at, o.platform, o.env), timeout: o.ms ?? 2000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err ? undefined : stdout));
     } catch {
       resolve(undefined);
     }

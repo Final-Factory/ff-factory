@@ -16,8 +16,9 @@
  *   ids are compared only with ids this script printed.
  * The folder goes in by the environment (FF_UV_DIR), never as code.
  */
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import path from 'node:path';
+import { execFileOffThread } from '../server/spawnThread.ts';
 
 export const UV_DIR_PS = String.raw`$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -102,7 +103,7 @@ const argv = () => ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass
  */
 export function makeLabelledDir(dir: string, sddl = MEDIUM_DIR_SDDL): Promise<{ id: string } | { refuse: string }> {
   return new Promise((resolve) => {
-    execFile('powershell.exe', argv(), { env: { ...process.env, FF_UV_DIR_OP: 'make', FF_UV_DIR: path.resolve(dir), FF_UV_DIR_SDDL: sddl }, timeout: 120_000, windowsHide: true }, (err, stdout, stderr) => {
+    execFileOffThread('powershell.exe', argv(), { env: { ...process.env, FF_UV_DIR_OP: 'make', FF_UV_DIR: path.resolve(dir), FF_UV_DIR_SDDL: sddl }, timeout: 120_000, windowsHide: true }, (err, stdout, stderr) => {
       const out = String(stdout).trim();
       if (!err && /^made [0-9A-F]+$/.test(out)) resolve({ id: out.slice(5) });
       else resolve({ refuse: `${dir}: ${`${out} ${String(stderr).trim().slice(0, 300)}`.trim() || err?.message || 'no id'}` });

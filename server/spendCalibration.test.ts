@@ -341,6 +341,61 @@ test('w9226: buildReport memoizes planQuota per (provider, account) and readCali
   }
 });
 
+test('w10983: an account name is looked up without reading every quota sample again, and names the same account as before', () => {
+  const T0 = Date.parse('2026-12-20T00:00:00Z');
+  const store = new QuotaCalibrationStore(tmpDir('quota-names-'), () => T0 + 86_400_000);
+  const add = (account: string, i: number, aliases?: string[]) =>
+    store.recordSample({ at: new Date(T0 + i * 180_000).toISOString(), account, provider: 'claude', weeklyPct: i % 100, ...(aliases ? { aliases } : {}) });
+  for (let i = 0; i < 200; i++) {
+    add('vault-a-1', i, ['Label A']);
+    add('vault-b-1', i, i < 100 ? ['old-b'] : ['new-b', 'shared']);
+    add('Vault-C-1', i);
+  }
+  assert.equal(store.canonicalAccount('vault-a-1'), 'vault-a-1');
+  assert.equal(store.canonicalAccount('account vault-a-1 …xxxx'), 'vault-a-1');
+  assert.equal(store.canonicalAccount('LABEL A'), 'vault-a-1');
+  assert.equal(store.canonicalAccount('Antigravity sign-in old-b'), 'vault-b-1', 'an alias only older samples carry');
+  assert.equal(store.canonicalAccount('vault-c-1'), 'Vault-C-1');
+  assert.equal(store.canonicalAccount('nobody'), undefined);
+
+  const lower = String.prototype.toLowerCase;
+  let lowered = 0;
+  String.prototype.toLowerCase = function (this: string) {
+    lowered++;
+    return lower.call(this);
+  };
+  try {
+    for (let i = 0; i < 1000; i++) store.canonicalAccount(`nobody ${i}`);
+  } finally {
+    String.prototype.toLowerCase = lower;
+  }
+  assert.ok(lowered <= 2000, `1000 lookups lowered ${lowered} names: they read the samples again`);
+
+  // a sample that brings a new alias is seen at once
+  add('vault-a-1', 201, ['Label A', 'fresh']);
+  assert.equal(store.canonicalAccount('fresh'), 'vault-a-1');
+});
+
+test('w10983: calibrate matches each account name once and adds up each turn once per window', () => {
+  const T0 = Date.parse('2026-12-20T00:00:00Z');
+  const store = new QuotaCalibrationStore(tmpDir('quota-stretch-'), () => T0 + 86_400_000);
+  const N = 60;
+  for (let i = 0; i <= N; i++) store.recordSample({ at: new Date(T0 + i * 600_000).toISOString(), account: 'p', provider: 'claude', weeklyPct: i });
+  let reads = 0;
+  const turns: CalibrationTurn[] = [];
+  // ten turns between two readings, one of them exactly on the later reading, half of them another account's
+  for (let i = 0; i < N; i++)
+    for (let j = 1; j <= 10; j++)
+      turns.push({ atMs: T0 + i * 600_000 + j * 60_000, account: j % 2 ? 'other' : 'p', provider: 'claude', get units() { reads++; return 2; } });
+  const asked: string[] = [];
+  const cal = store.calibrate('p', 'claude', turns.reverse(), (a) => (asked.push(a), a === 'p'));
+  assert.deepEqual(asked.sort(), ['other', 'p']);
+  assert.equal(cal.weeklyStretches, N - 1, 'the first partial stretch is dropped');
+  assert.equal(cal.unitsPerWeeklyPct, 10, 'five turns of 2 per 1%');
+  assert.equal(cal.weeklyMaePct, 0);
+  assert.ok(reads <= turns.length * 2, `${reads} reads of ${turns.length} turns: a stretch reads the whole log`);
+});
+
 test('w9226: fitStretches accumulates spend across flat integer-percentage polls and drops partial 1% startup stub', () => {
   const T0 = Date.parse('2026-12-15T00:00:00Z');
   const m = (mins: number) => T0 + mins * 60_000;

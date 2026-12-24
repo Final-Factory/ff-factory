@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { hasCleanSuffix, withoutCleanSuffix } from './renameAway.ts';
 import path from 'node:path';
 import type { FfuFloorMode } from './ffuFloor.ts';
-import { dropNested, hasLocalWork, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, reposUnder, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, dropNested, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, reposUnder, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
 import { expandShortNamesAsync, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
@@ -16,6 +16,7 @@ import { bootFor, lockDeadSinceBoot, oursFor } from '../machine/pids.ts';
 import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine/benchRunners.ts';
 import { FFU_SLOTS_DIR, readSlotState, readSlotStateStrict } from '../machine/ffuSlots.ts';
 import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
+import { redactTokenShapes } from '../shared/secretShapes.ts';
 
 /**
  * Leftovers inside the install folder (w899, docs/self-recovery.md "Install-folder leftovers"): what w876 had to remove
@@ -742,9 +743,10 @@ export function ffuSlotBusyNow(
         const stray = path.join(slot, 'ffu', 'target');
         const [t, cwdRoot] = it.rule === 'ffu-slot-stray-target' ? [it.path, it.path] : within(it.path, stray) ? [stray, stray] : [path.join(slot, 'target'), slot];
         // w10337: the floor step's items by a list read now, and after their rename (movedTo) under the new name too: a program
-        // that runs from the folder shows that one, one that was given its path the old one.
+        // that runs from the folder shows that one, one that was given its path the old one. A sweep's members are asked about
+        // again while they go (removeMembers): a build of the last seconds is only in a list read now.
         const where = await places().catch(() => undefined);
-        const pList = await (it.ffuSlot?.strict || it.movedTo ? freshProcs() : procs()).catch(() => undefined);
+        const pList = await (it.ffuSlot?.strict || it.movedTo || it.members ? freshProcs() : procs()).catch(() => undefined);
         const why = (await runsFromDir(t, cwdRoot, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
         if (why) return `since the plan: ${why}`;
         if (it.rule === 'ffu-slot-stray-target') {
@@ -837,6 +839,8 @@ export interface Stray {
 
 export interface InstallPlan extends StalePlan {
   strays: Stray[];
+  /** w10985: every folder of a closed worker the plan keeps, with why, for the daemon's log; absent when it looked at none. */
+  closedKept?: { path: string; why: string }[];
 }
 
 const HOUR = 3_600_000;
@@ -1266,7 +1270,7 @@ export interface FinishedBulkOptions {
   /** The machine's published files (server/published.ts): evidence published elsewhere may go. */
   published?: Map<string, PublishedRecord[]>;
   /** Why a repo holds work (uncommitted changes, commits on no remote, a stash), or undefined (cleanup.ts localWorkWhy). */
-  localWork?: (repo: string) => Promise<string | undefined>;
+  localWork?: (repo: string, gone?: string) => Promise<string | undefined>;
   /** The evidence files git ignores in a repo's work tree (they go with the clone); undefined when git could not say. */
   ignoredEvidence?: (repo: string) => Promise<string[] | undefined>;
   projectOpen?: (project: string) => boolean;
@@ -1301,9 +1305,9 @@ export function gitIgnoredEvidence(repo: string, timeoutMs = 60_000): Promise<st
  * Why a rebuildable cache stays for a git repo in it, at any depth (w11008), or undefined. A bare repository there is as a rule a
  * tool's download (cargo's git/db), so only what no remote has keeps it.
  */
-async function repoInCache(p: string, unpushedWork: (dir: string) => Promise<unknown>): Promise<string | undefined> {
+async function repoInCache(p: string, unpushedWork: (dir: string, gone?: string) => Promise<unknown>): Promise<string | undefined> {
   const { repos, unread } = await reposUnder(p);
-  for (const { repo, bare } of repos) if (!bare || (await unpushedWork(repo))) return `holds a git repo (${repo})`;
+  for (const { repo, bare } of repos) if (!bare || (await unpushedWork(repo, p))) return `holds a git repo (${repo})`;
   return unread && `not every folder in it could be searched for git repos (${unread})`;
 }
 
@@ -1322,7 +1326,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
   const take: IdleCache[] = [];
   const keep: FinishedBulk['keep'] = [];
   const published = o.published ?? new Map<string, PublishedRecord[]>();
-  const localWork = o.localWork ?? ((d: string) => localWorkWhy(d, 60_000));
+  const localWork = o.localWork ?? ((d: string, gone?: string) => localWorkWhy(d, 60_000, 0, gone));
   const ignoredEvidence = o.ignoredEvidence ?? ((d: string) => gitIgnoredEvidence(d));
   const caches = await idleCachesIn(session, 1, [], { projectOpen: o.projectOpen });
   const cacheAt = new Set(caches.map((c) => norm(c.path)));
@@ -1333,7 +1337,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
   /** repoInCache, asked once for each cache. */
   const inCache = (p: string) => {
     const key = norm(p);
-    if (!cacheRepos.has(key)) cacheRepos.set(key, repoInCache(p, (d) => unpushedWorkWhy(d, 60_000)));
+    if (!cacheRepos.has(key)) cacheRepos.set(key, repoInCache(p, (d, gone) => unpushedWorkWhy(d, 60_000, 0, gone)));
     return cacheRepos.get(key)!;
   };
   /** Why `dir` cannot go whole, or undefined: a repo, a Unity project or unpublished evidence in it, or too many entries. */
@@ -1372,7 +1376,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
       if (!e.isDirectory() || NEVER_SEGMENT.test(e.name)) continue;
       if (isRepo(p)) {
         const fixture = await isFixture(p, session);
-        const work = fixture ? undefined : await localWork(p);
+        const work = fixture ? undefined : await localWork(p, session);
         if (work) {
           keep.push({ path: p, why: `a git repo with work on no remote: ${work}` });
           repos.push({ repo: p, taken: false });
@@ -1666,6 +1670,11 @@ export async function planInstallLeftovers(o: {
   ctx?: StaleContext;
   procs?: ProcLite[];
   /**
+   * Masks secrets in a command line before it is cut for a log line: the daemon gives its own, which knows its environment's
+   * values too. Not imported here: server/secrets.ts brings the agent SDK, and scripts CI runs with no packages import this file.
+   */
+  mask?: (text: string) => string;
+  /**
    * Each process's executable and working folder (w6240, server/procPlaces.ts; tests pass a list). Read once, only when an ffu
    * slot's target is judged; undefined from the reader keeps the slots' targets.
    */
@@ -1674,9 +1683,9 @@ export async function planInstallLeftovers(o: {
   now?: number;
   /** Pids never named a stray (this daemon and its parents). */
   self?: number[];
-  localWork?: (dir: string) => Promise<boolean>;
+  localWork?: (dir: string, gone?: string) => Promise<boolean | string | undefined>;
   /** Whether a repo holds commits on no remote or a stash (tests; default cleanup.ts unpushedWorkWhy). */
-  unpushedWork?: (dir: string) => Promise<boolean>;
+  unpushedWork?: (dir: string, gone?: string) => Promise<boolean | string | undefined>;
   /**
    * Session folders of stopped workers whose requests all closed (w3656: no open, stalled or paused request is on them and
    * none waits for them; the daemon's closedSessionDirs). Absent: the portal has not said, and none is judged closed.
@@ -1745,8 +1754,8 @@ export async function planInstallLeftovers(o: {
   const root = o.root;
   const s = o.settings ?? INSTALL_LEFTOVER_DEFAULTS;
   const now = o.now ?? Date.now();
-  const localWork = o.localWork ?? (o.repoCache ? async (d: string) => (await o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000), now)) !== undefined : (d: string) => hasLocalWork(d, 60_000));
-  const unpushedWork = o.unpushedWork ?? (o.repoCache ? async (d: string) => (await o.repoCache!.check('unpushed', d, () => unpushedWorkWhy(d, 60_000), now)) !== undefined : async (d: string) => (await unpushedWorkWhy(d, 60_000)) !== undefined);
+  const localWork = o.localWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => localWorkWhy(d, 60_000, 0, gone));
+  const unpushedWork = o.unpushedWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('unpushed', d, () => unpushedWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => unpushedWorkWhy(d, 60_000, 0, gone));
   const closed = new Set((o.closed ?? []).map(norm));
   const items = new Map<string, CleanupItem>();
   const listed = new Map<string, string>();
@@ -1805,6 +1814,19 @@ export async function planInstallLeftovers(o: {
   const relaxed = (base: string): CleanupGuard => ({ ...o.guard, keep: o.guard.keep.filter((k) => !(norm(base) === norm(k) || norm(base).startsWith(norm(k) + '/'))) });
   const live = (p: string) => o.guard.inUse.some((k) => k && (within(p, k) || within(k, p)));
 
+  /** w10985: every folder of a closed worker this plan keeps, with why (InstallPlan.closedKept). */
+  const closedKept = new Map<string, string>();
+  const noteClosedKept = () => {
+    // Each path's parents looked up, not every item compared: thousands of both held the event loop for 2 s (review).
+    const going = new Set([...items.keys()].map((i) => norm(i)));
+    const goes = (p: string) => {
+      for (let at = norm(p); at; at = at.slice(0, Math.max(0, at.lastIndexOf('/')))) if (going.has(at)) return true;
+      return false;
+    };
+    const kept = [...closedKept].filter(([p]) => !goes(p));
+    plan.closedKept = kept.map(([p, why]) => ({ path: p, why }));
+  };
+
   /** Why `p` must stay, or undefined; `list`: worth showing a person; `split`: the rest of what is in it may still go. */
   const blocked = async (p: string, base: string, untouchedMs: number | undefined, anyRepo = false, closedWork = false): Promise<{ why: string; list: boolean; split?: boolean } | undefined> => {
     if (!within(p, root)) return { why: 'outside the install folder', list: false };
@@ -1815,12 +1837,15 @@ export async function planInstallLeftovers(o: {
     if (no) return { why: no, list: false };
     const touched = untouchedMs === undefined ? undefined : await touchedWhy(p, now - untouchedMs);
     if (touched === 'changed') return { why: 'changed recently', list: false, split: true };
+    if (touched === 'unreadable') return { why: 'a folder in it could not be read', list: closedWork, split: true };
     if (touched === 'too-big') return { why: 'too many entries to judge its age (over 200,000)', list: true, split: true };
     if (anyRepo) return undefined; // a CI job's checkout: the job recreates it, and its commits are on the remote
     const { repos, unread } = await reposUnder(p);
     for (const { repo: r } of o.repoCache?.keptFirst(closedWork ? 'unpushed' : 'local', repos) ?? repos) {
       if (await isFixture(r, base)) continue;
-      if (closedWork ? await unpushedWork(r) : await localWork(r)) return { why: closedWork ? `holds a git repo with commits on no remote or a stash (${r})` : `holds a git repo with uncommitted or unpushed work (${r})`, list: true, split: true };
+      const work = await (closedWork ? unpushedWork : localWork)(r, p);
+      if (typeof work === 'string' && (work.includes(GIT_NOT_RUN) || work.includes(GIT_REFUSED))) return { why: `holds a git repo that could not be judged on this pass (${work.includes(GIT_NOT_RUN) ? GIT_NOT_RUN : GIT_REFUSED}: ${r})`, list: true, split: true };
+      if (work) return { why: closedWork ? `holds a git repo with commits on no remote or a stash (${r})` : `holds a git repo with uncommitted or unpushed work (${r})`, list: true, split: true };
     }
     if (unread) return { why: `not every folder in it could be searched for git repos (${unread})`, list: true, split: true };
     return undefined;
@@ -1841,10 +1866,17 @@ export async function planInstallLeftovers(o: {
     if (!b) return void items.set(p, { path: p, rule: closedWork ? 'closed-session-temp' : 'stopped-session-temp', why, base });
     const st = await fs.promises.lstat(p).catch(() => undefined);
     if (!b.split || depth >= SPLIT_DEPTH || !st?.isDirectory() || isRepoAt(p)) {
+      if (closedWork) closedKept.set(p, b.why);
       if (b.list) listed.set(p, b.why);
       return;
     }
-    for (const e of await children(p)) await takeApart(path.join(p, e.name), base, why, untouchedMs, depth + 1, closedWork);
+    const kids = await children(p);
+    // Unreadable, or empty: nothing below it will say why it stays (w10985).
+    if (closedWork && !kids.length) {
+      closedKept.set(p, b.why);
+      if (b.list) listed.set(p, b.why);
+    }
+    for (const e of kids) await takeApart(path.join(p, e.name), base, why, untouchedMs, depth + 1, closedWork);
   };
   /**
    * The folder of a stopped worker whose requests all closed (w3656, lothsahn, 2026-11-08: "once a request closes, why
@@ -1855,8 +1887,20 @@ export async function planInstallLeftovers(o: {
    * True when the folder was judged here.
    */
   const closedSession = async (dir: string, t: string): Promise<boolean> => {
-    if (!closed.has(norm(dir)) || live(dir)) return false;
-    if (!o.procs || (await procMentioning(dir))) return true;
+    if (!closed.has(norm(dir))) return false;
+    if (live(dir)) {
+      closedKept.set(dir, 'in use: a live session or sandbox holds it');
+      return false;
+    }
+    if (!o.procs) {
+      closedKept.set(dir, 'the running processes could not be listed');
+      return true;
+    }
+    const user = await procMentioning(dir);
+    if (user) {
+      closedKept.set(dir, `process ${user.pid} names it: ${(o.mask ?? redactTokenShapes)(user.cmd).slice(0, 160)}`);
+      return true;
+    }
     const mins = s.closedSessionMinutes || 15;
     await takeApart(dir, t, `the temp folder of a stopped worker whose requests all closed, untouched for ${mins} min (w3656)`, mins * 60_000, 0, true);
     return true;
@@ -2095,7 +2139,7 @@ export async function planInstallLeftovers(o: {
     if (!s.idleCacheHours && !quickOn) return;
     if (await procMentioning(session)) return;
     const projectOpen = makeProjectOpen(await expandedProcs());
-    const bulkLocalWork = o.localWhy ?? (o.repoCache ? (d: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000), now) : undefined);
+    const bulkLocalWork = o.localWhy ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000, 0, gone), now) : undefined);
     const bulk = await finishedBulkIn(session, { published: o.published, localWork: bulkLocalWork, ignoredEvidence: o.ignoredEvidence, projectOpen });
     for (const k of bulk.keep) if (k.path !== session) listed.set(k.path, `in a finished worker's folder: ${k.why}`);
     if (!bulk.take.length) return;
@@ -2699,6 +2743,7 @@ export async function planInstallLeftovers(o: {
     if (listed.size) plan.listed = [...listed].map(([p, why]) => ({ path: p, why }));
     const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
     if (kept.length) plan.held = kept;
+    noteClosedKept();
     o.repoCache?.save(now);
     return plan;
   }
@@ -2974,6 +3019,7 @@ export async function planInstallLeftovers(o: {
       const big = await oversizeOutputs(dir, cap);
       await oldBuilds(dir, t);
       if (live(dir)) {
+        await closedSession(dir, t);
         for (const b of big) listed.set(b.file, `a task output of a LIVE session past ${s.outputCapGB} GB (${(b.bytes / GB).toFixed(1)} GB): kept, someone should look`);
         await idleCaches(dir, t);
         continue;
@@ -3003,6 +3049,7 @@ export async function planInstallLeftovers(o: {
   // A folder that goes whole (its session stopped long enough) is not also said to be kept.
   const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
   if (kept.length) plan.held = kept;
+  noteClosedKept();
   o.repoCache?.save(now);
   return plan;
 }
@@ -3013,5 +3060,5 @@ export function mergePlans(a: StalePlan, b: InstallPlan): InstallPlan {
   for (const it of [...a.items, ...b.items]) items.set(it.path, it);
   const listed = new Map<string, string>();
   for (const l of [...a.listed, ...b.listed]) if (![...items.keys()].some((p) => within(l.path, p))) listed.set(l.path, l.why);
-  return { items: [...items.values()], listed: [...listed].map(([path, why]) => ({ path, why })), strays: b.strays, ...(b.held ? { held: b.held } : {}) };
+  return { items: [...items.values()], listed: [...listed].map(([path, why]) => ({ path, why })), strays: b.strays, ...(b.held ? { held: b.held } : {}), ...(b.closedKept ? { closedKept: b.closedKept } : {}) };
 }
