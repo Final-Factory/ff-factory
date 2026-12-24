@@ -119,6 +119,9 @@ const checkedOut = (dir: string, file: string) =>
 export async function otherBackWhy(dir: string): Promise<string | undefined> {
   const lfs = (await git(dir, ['ls-files', '-s', '-z', '--', ':(attr:filter=lfs)'])).split('\0').filter(Boolean).map((l) => ({ blob: l.split(' ')[1]!, file: l.slice(l.indexOf('\t') + 1) }));
   if (lfs.length) {
+    // git-lfs leaves the files these name as pointers when it checks out, though their worker may have fetched them by hand.
+    const lfsconfig = fs.existsSync(path.join(dir, '.lfsconfig')) ? await git(dir, ['config', '-f', path.join(dir, '.lfsconfig'), '--list']) : '';
+    if (/^lfs\.fetch(?:in|ex)clude=./im.test(`${lfsconfig}\n${await git(dir, ['config', '--list'])}`)) return 'its git settings leave some LFS files out (lfs.fetchinclude or lfs.fetchexclude)';
     const oids = [...(await git(dir, ['cat-file', '--batch'], 5 * 60_000, lfs.map((f) => `${f.blob}\n`).join(''))).matchAll(/^oid sha256:([0-9a-f]{64})$/gm)].map((m) => m[1]!);
     if (oids.length !== lfs.length || oids.some((o) => !fs.existsSync(path.join(dir, '.git', 'lfs', 'objects', o.slice(0, 2), o.slice(2, 4), o)))) return 'not all of its LFS files are in its git folder';
     for (const { file } of lfs) {
@@ -135,7 +138,8 @@ export async function otherBackWhy(dir: string): Promise<string | undefined> {
   for (const { kind, file } of eol) {
     const filter = filters.get(file);
     const st = fs.lstatSync(path.join(dir, file), { throwIfNoEntry: false });
-    if (!st?.isFile() || (!filter && /^i\/(?:-text|none|\s)/.test(kind))) continue;
+    // An empty file comes out empty whatever a filter does to others.
+    if (!st?.isFile() || !st.size || (!filter && /^i\/(?:-text|none|\s)/.test(kind))) continue;
     const key = filter ? `filter ${filter}` : kind;
     if (st.size < (smallest.get(key)?.size ?? Infinity)) smallest.set(key, { file, size: st.size });
   }
@@ -197,7 +201,8 @@ async function takeOut(dir: string, at: Date): Promise<void> {
   try {
     await git(dir, ['sparse-checkout', 'set', '--no-cone', `/${CLONE_NOTE}`], 10 * 60_000);
   } catch (e) {
-    const back = await git(dir, ['sparse-checkout', 'disable'], 10 * 60_000).then(() => true, () => false);
+    // Cut short, git may have taken files its index still counts as there.
+    const back = await filesBack(dir).then(() => true, () => false);
     if (back) fs.rmSync(note, { force: true });
     throw e;
   }
@@ -213,6 +218,13 @@ export function restoreFiles(dir: string, user: (dir: string) => Promise<string 
   const run = restoring.get(at) ?? putBack(dir, user).finally(() => restoring.delete(at));
   restoring.set(at, run);
   return run;
+}
+
+/** Every tracked file that is not there comes back; one that is there is never touched. */
+async function filesBack(dir: string): Promise<void> {
+  await git(dir, ['sparse-checkout', 'disable'], 10 * 60_000);
+  const gone = await git(dir, ['ls-files', '-d', '-z']);
+  if (gone) await git(dir, ['checkout-index', '-z', '--stdin'], 10 * 60_000, gone);
 }
 
 /** Restores under way: a worker's start and a clean-up pass may ask for the same one. */
@@ -231,14 +243,14 @@ async function putBack(dir: string, user: (dir: string) => Promise<string | unde
     if (busy) throw new Error(`git may still run in it (${busy.slice(0, 160)})`);
     fs.rmSync(lock, { force: true });
   }
+  // A git that cannot read the clone must not pass for one that says "nothing to put back": the note is the only sign left.
+  await git(dir, ['rev-parse', '--verify', 'HEAD']);
+  const on = (await git(dir, ['config', '--default', 'false', '--get', 'core.sparseCheckout'])) === 'true';
   // Its worker may have done it by hand and left the note: then what is missing, or a sparse checkout, is the worker's own doing.
+  // A removal ended early has switched the setting on and may not have written its list yet.
   const sparse = path.join(dir, '.git', 'info', 'sparse-checkout');
-  const ours = (await git(dir, ['config', '--get', 'core.sparseCheckout']).catch(() => '')) === 'true' && fs.existsSync(sparse) && fs.readFileSync(sparse, 'utf8').trim() === `/${CLONE_NOTE}`;
-  if (ours || cut) {
-    await git(dir, ['sparse-checkout', 'disable'], 10 * 60_000);
-    const gone = await git(dir, ['ls-files', '-d', '-z']);
-    if (gone) await git(dir, ['checkout-index', '-z', '--stdin'], 10 * 60_000, gone);
-  }
+  const ours = on && (!fs.existsSync(sparse) || fs.readFileSync(sparse, 'utf8').trim() === `/${CLONE_NOTE}`);
+  if (ours || cut) await filesBack(dir);
   const exclude = readExclude(dir);
   fs.writeFileSync(excludeFile(dir), exclude.split('\n').filter((l) => l !== `/${CLONE_NOTE}`).join('\n'));
   fs.rmSync(note, { force: true });

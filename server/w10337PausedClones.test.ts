@@ -226,6 +226,7 @@ test('w10337: a clone whose files would not come back as they are keeps them', a
   git(f.clone, 'config', 'filter.mine.clean', 'cat >/dev/null; printf stored');
   put(path.join(f.clone, '.gitattributes'), '*.dat filter=mine -text\n');
   put(path.join(f.clone, 'x.dat'), 'shown');
+  put(path.join(f.clone, 'empty.dat'), '');
   git(f.clone, 'add', '.');
   git(f.clone, 'commit', '-qm', 'filter');
   assert.match((await otherBackWhy(f.clone))!, /another way.*x\.dat/);
@@ -245,6 +246,12 @@ test('w10337: a clone whose files would not come back as they are keeps them', a
   put(path.join(w.clone, 'big.bin'), 'content');
   // The daemon's git runs git-lfs itself, whatever the clone's own config says.
   if (hasLfs) assert.equal(await otherBackWhy(w.clone), undefined);
+  // Files these settings leave out would come back as pointers.
+  put(path.join(w.clone, '.lfsconfig'), '[lfs]\n\tfetchexclude = *.bin\n');
+  assert.match((await otherBackWhy(w.clone))!, /fetchexclude/);
+  fs.rmSync(path.join(w.clone, '.lfsconfig'));
+  git(w.clone, 'config', 'lfs.fetchinclude', 'other');
+  assert.match((await otherBackWhy(w.clone))!, /fetchinclude/);
 });
 
 test('w10337: a worker whose files could not be put back is told, and two restores at once are one', async (t) => {
@@ -285,4 +292,29 @@ test('w10337: nothing is written through a link in the git folder', { skip: proc
     fs.rmSync(p);
   }
   assert.equal(fs.readFileSync(outside, 'utf8'), 'keep me');
+});
+
+test('w10337: a restore git could not judge keeps the note, and the next one brings the files back', async (t) => {
+  const w = world(t);
+  await sweepPausedClones(w.d);
+  const head = path.join(w.clone, '.git', 'HEAD');
+  const was = fs.readFileSync(head, 'utf8');
+  fs.writeFileSync(head, '');
+  const told: string[] = [];
+  assert.equal(await restoreClones(w.session, async () => undefined, () => {}, (l) => told.push(l)), 0);
+  assert.ok(has(w.clone, CLONE_NOTE) && !has(w.clone, 'a.txt') && told.length === 1);
+  fs.writeFileSync(head, was);
+  assert.equal(await restoreClones(w.session, async () => undefined, () => {}), 1);
+  assert.ok(has(w.clone, 'a.txt') && !has(w.clone, CLONE_NOTE));
+});
+
+test('w10337: a removal ended before git wrote its list is undone whole', async (t) => {
+  const w = world(t);
+  // What a SIGTERM leaves: the setting on, no list, no lock, some files gone that the index still counts as there.
+  put(path.join(w.clone, CLONE_NOTE));
+  git(w.clone, 'config', 'core.sparseCheckout', 'true');
+  fs.rmSync(path.join(w.clone, 'src'), { recursive: true });
+  assert.equal(await restoreClones(w.session, async () => undefined, () => {}), 1);
+  assert.ok(has(w.clone, 'src', 'deep', 'b.txt') && has(w.clone, 'a.txt'));
+  assert.equal(git(w.clone, 'status', '--porcelain'), '');
 });

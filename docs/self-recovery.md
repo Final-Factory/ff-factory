@@ -1231,7 +1231,7 @@ every commit, branch, stash and setting. Git does it (`git sparse-checkout set`)
 index: an edited, untracked or ignored file stays. A clone is left alone unless nothing of it was used for 6 hours (1 hour while the
 disk is low), no process names the worker's folder or runs in it, no check-in is due within 30 minutes, 50 MB or more would go, and
 it has no uncommitted change, operation under way, worktree or submodule. One the daemon would not put back as it was stays too: LFS
-files left as pointers or not in the git folder, or line endings or a filter the daemon's own git treats another way (one file of each kind is compared). The daemon puts the files back, with no network, before that
+files left as pointers or not in the git folder, `lfs.fetchinclude` or `lfs.fetchexclude` set, or line endings or a filter the daemon's own git treats another way (one file of each kind is compared). The daemon puts the files back, with no network, before that
 worker starts again (`restoreClones`); `FF-CLONE-FILES-REMOVED.md` in the clone names the way by hand: `git sparse-checkout disable`. When that fails, or takes over two minutes, the worker is told in its next tool result, since git status looks clean
 without the files; a pass tries again for a running worker. daemon.json `pausedClonesMode`: `warn` (the default) logs
 `clean-up: would remove the checked-out files of a stopped worker's clone …` with their size, `on` removes them, `off` does neither.
