@@ -56,7 +56,7 @@ import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './
 import type { AttachmentStore } from './attachments.ts';
 import type { ComputerCapacity, BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, FfuSlotsReport, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
-import { ffuSlotFreeOf, ffuSlotsFullOf, keptFfuReport } from '../shared/capacity.ts';
+import { ffuSlotFreeOf, keptFfuReport } from '../shared/capacity.ts';
 import { pageStats } from './ffuSlotsView.ts';
 import type { StaleContext } from './staleOutput.ts';
 import { SEND_AGAIN_MAX, UNREPORTED_MS, UnreportedSends, type UnreportedSend } from './unreportedSends.ts';
@@ -1667,13 +1667,10 @@ export class MachineManager {
     const stats = this.stats.get(id);
     const raw = this.ffuReports.get(id);
     if (!stats || !raw) return;
-    const disk = this.diskRoom(id);
-    const free = () => ffuSlotFreeOf(this.stats.get(id)?.ffuSlots, 0, disk?.freeBytes, disk?.warnGB);
-    const was = free();
     const next = { ...stats, ffuSlots: this.limitedFfu(id, raw) };
     this.stats.set(id, next);
     this.emitStats(id);
-    if (!was && free()) this.onFfuSlotFreed?.(id);
+    this.noteFfuTakes(id);
   }
 
   /** w10898: machine `id`'s memory marks changed (its record's ciMemory): its daemon hears them now when it is linked, else as it connects. */
@@ -3456,6 +3453,22 @@ export class MachineManager {
       return [id, pageStats(capacity ? { ...s, capacity } : s)];
     }));
   }
+  /** w10898: whether each computer could take a new FFU build at the last look. */
+  private readonly ffuTakes = new Map<string, boolean>();
+  /**
+   * w10898: tells onFfuSlotFreed when computer `id` begins to take new FFU builds: a slot and the disk for one. Looked at on
+   * each slot report and each disk report, which come apart: a drive that climbs back over the floor counts as a freed slot
+   * does. The first look says nothing (a portal restart frees no slot).
+   */
+  private noteFfuTakes(id: string) {
+    const r = this.stats.get(id)?.ffuSlots;
+    if (!r) return;
+    const disk = this.diskRoom(id);
+    const now = ffuSlotFreeOf(r, 0, disk?.freeBytes, disk?.warnGB);
+    const was = this.ffuTakes.get(id);
+    this.ffuTakes.set(id, now);
+    if (now && was === false) this.onFfuSlotFreed?.(id);
+  }
   private readonly liveWss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024, perMessageDeflate: false });
 
   /** The token check of an upgrade from a daemon (lockout, dry run); the socket is answered when it fails. */
@@ -4127,6 +4140,7 @@ export class MachineManager {
         if (!Array.isArray(msg.list)) return;
         m.sandboxes = mergeSandboxes(m.sandboxes, msg.list);
         if (msg.disk) this.disks.set(id, msg.disk);
+        this.noteFfuTakes(id);
         this.leavings.set(id, Array.isArray(msg.leavings) ? msg.leavings.slice(0, 50) : []);
         this.store.putMachine(m);
         return;
@@ -4394,13 +4408,10 @@ export class MachineManager {
         const stats: MachineStats = { ...msg.stats, ...(msg.unity ? { unity: msg.unity } : {}), ...(msg.benchLock ? { benchLock: msg.benchLock } : {}), ...(msg.benchQueue ? { benchQueue: msg.benchQueue } : {}), ...(msg.bench ? { bench: msg.bench } : {}), ...(msg.personPlay ? { personPlay: msg.personPlay } : {}), ...(msg.playerCache ? { playerCache: msg.playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(msg.ciMemory ? { ciMemory: msg.ciMemory } : {}), at: new Date().toISOString() };
         // w1894: a person's game starting or ending there is logged once (portal_logs shows it)
         const was = this.stats.get(id)?.personPlay;
-        const prevDisk = this.diskRoom(id);
-        const wasFfuFull = !!ffuSlotsFullOf(this.stats.get(id)?.ffuSlots, 0, prevDisk?.freeBytes, prevDisk?.warnGB);
         if (!!was !== !!msg.personPlay) console.log(`machine ${id}: ${msg.personPlay ? `${msg.personPlay.who} is playing Final Factory there (pid ${(msg.personPlay.pids ?? []).join(', ')}): held, its agents yield (w1894)` : `the person's game there ended and its grace passed: it takes work again (w1894)`}`);
         this.stats.set(id, stats);
         if (was && !msg.personPlay) this.onPlayEnded?.(id);
-        const nowDisk = this.diskRoom(id);
-        if (wasFfuFull && msg.ffuSlots && ffuSlotFreeOf(ffuSlots, 0, nowDisk?.freeBytes, nowDisk?.warnGB)) this.onFfuSlotFreed?.(id);
+        this.noteFfuTakes(id);
         if (msg.bench) noteBench(this.playerSeen.get(id) ?? this.playerSeen.set(id, new Map()).get(id)!, msg.bench, Date.now());
         this.noteCpu(id, msg.stats.loadPct);
         if (this.occupancyFromBeats) this.occupancy.note(id, msg.projects, Date.now());

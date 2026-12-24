@@ -171,7 +171,7 @@ import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { barredWorkOf, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { barredWorkOf, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuLegsStartable, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
@@ -1336,7 +1336,12 @@ export class Agents {
     machines.onPlayEnded = (id) => this.orchestrators.capacityMayHaveFreed(`a person's game on ${id} ended (its play hold lifted)`);
     // w10073: when an ffu build slot frees on a previously full machine, wake queued FFU work immediately.
     machines.capacityFor = (id) => this.pageCapacity(id);
-    machines.onFfuSlotFreed = (id) => this.orchestrators.capacityMayHaveFreed(`${id} has a free ffu build slot`);
+    // w10898: said only while start_agent would put FFU work there (its disk, its slots less the workers on their way to one),
+    // read now and again when the ping goes out.
+    machines.onFfuSlotFreed = (id) => {
+      const takes = () => !!this.places().find((p) => p.id === placeId(id))?.ffuSlotFree;
+      if (takes()) this.orchestrators.capacityMayHaveFreed(`${id} has a free ffu build slot`, takes);
+    };
     // w2433: a worker its machine's going offline stopped mid-turn: its requests are Blocked on that machine.
     machines.workersCutOff = (id, sids, players) => this.orchestrators.workersCutOff(id, sids, players);
     // w2474: ...and one whose process ran on through the drop is not Blocked on it once its daemon says so.
@@ -5721,14 +5726,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /**
    * w10894: machine `id`'s agent limit read back: the value set, and the one new starts and resumes go by, taken from what
-   * placement compares (placesNow), with the agents that count against it now.
+   * placement compares (places), with the agents that count against it now.
    */
   agentLimitLine(id: string): string {
     const m = this.store.machines.get(placeId(id));
     if (!m) return `agent limit: no machine ${id}`;
     const e = m.limitSettings?.agentLimit;
     const set = m.agentLimit ?? defaultAgentLimit(m);
-    const place = this.placesNow().find((p) => p.id === m.id);
+    const place = this.places().find((p) => p.id === m.id);
     const used = place?.maxAgents ?? agentCap(m);
     const running = place?.midTurn ?? this.machines.midTurnTotal(m.id);
     const from = e && e.count === m.agentLimit ? `set by ${e.by} at ${e.at.slice(0, 16).replace('T', ' ')}Z: ${e.why}` : 'not set with machine_settings';
@@ -9489,7 +9494,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * by its request's age, as Queued work goes by its own). From 23:50Z on 2026-11-25 w5833's leg (high, filed 21:07) waited
    * for "the next free sandbox on biscuit" while biscuit's freed sandboxes went to w5854, w5855 and w5859, all high and
    * filed after it: start_agent and the w2046 moves read only pair and timed holds. The leg holds what it needs of that
-   * computer and no more: game legs its free sandboxes (one each), every leg an agent slot. `takes` is what starting `w`
+   * computer and no more: game legs its free sandboxes (one each), FFU legs its ffu build slots, every leg that could start an agent slot. `takes` is what starting `w`
    * there uses: 'sandbox' (game work, or any work put in a FREE sandbox) or 'seat' (an agent beside a busy worker), so a
    * seat beside a busy worker is held only while the agent slots left are the legs'. Not held: `w`'s own leg (starting it
    * there is what the leg asks for), higher or older work, and, LEG_HOLD_MS after that computer's room began, anything (a
@@ -9517,17 +9522,24 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       .filter(before)
       .sort(order);
     if (!ahead.length) return undefined;
-    const games = ahead.filter((l) => needsOf(l) === 'game').length;
+    // w10898: an FFU leg waits for an ffu build slot first. With none to take it cannot start, so it holds no agent place:
+    // 2026-12-24, five such legs kept the last agent places of beast, lothdesktop and biscuit from work that builds nothing.
+    const ffuLegs = ahead.filter((l) => isFfuCargoWork(l));
+    const startable = new Set(ffuLegs.slice(0, ffuLegsStartable(place, ffuLegs.length)));
+    const holding = ahead.filter((l) => !ffuLegs.includes(l) || startable.has(l));
+    const games = holding.filter((l) => needsOf(l) === 'game').length;
     const slots = Math.max(0, Math.min(place.maxAgents - place.midTurn, place.agentSeats ?? Number.MAX_SAFE_INTEGER));
-    const short = takes === 'sandbox' && games > 0 && place.freeSandboxes <= games ? 'sandbox' : slots <= ahead.length ? 'slot' : undefined;
+    const build = !!w && isFfuCargoWork(w) && startable.size > 0 && (place.ffuSlotsFree ?? Infinity) <= ffuLegs.length;
+    const short = takes === 'sandbox' && games > 0 && place.freeSandboxes <= games ? 'sandbox' : build ? 'build' : holding.length && slots <= holding.length ? 'slot' : undefined;
     if (!short) return undefined;
     const facts = memo ? (memo.facts ??= this.roomFacts()) : this.roomFacts();
-    const freeSince = facts.since?.[`${needsOf(ahead[0]!)}:${place.id}`];
+    const held = short === 'build' ? [...startable] : holding;
+    const first = held[0]!;
+    const freeSince = facts.since?.[`${short === 'build' ? 'ffu' : needsOf(first)}:${place.id}`];
     if (freeSince !== undefined && (this.orchestrators?.now().getTime() ?? Date.now()) >= freeSince + LEG_HOLD_MS) return undefined;
-    const first = ahead[0]!;
     const leg = first.legs!.find((g) => g.needs.some((n) => placeId(n) === place.id))!;
-    const more = ahead.length > 1 ? ` (and ${ahead.length - 1} more leg${ahead.length > 2 ? 's' : ''} ahead: ${ahead.slice(1, 4).map((l) => l.id).join(', ')})` : '';
-    return `${place.id}'s ${short === 'sandbox' ? 'next free sandbox' : 'next agent slot'} is held for ${first.id}'s leg "${first.title.slice(0, 80)}" (${first.priority}, filed ${first.createdAt.slice(11, 16)} UTC, its leg queued for ${leg.needs.join(' or ')} since ${leg.at.slice(11, 16)} UTC)${more}: it is ahead of ${w ? `${w.id} (${w.priority ?? 'normal'})` : 'this'} by strict priority, then oldest first (w4620, w5860). Start ${first.id} there first (start_agent with work_id "${first.id}" in a FREE sandbox on ${place.id}; override_duplicate when its own worker still runs elsewhere), or drop its leg (decide_work queue drop_leg)`;
+    const more = held.length > 1 ? ` (and ${held.length - 1} more leg${held.length > 2 ? 's' : ''} ahead: ${held.slice(1, 4).map((l) => l.id).join(', ')})` : '';
+    return `${place.id}'s ${short === 'sandbox' ? 'next free sandbox' : short === 'build' ? 'next free ffu build slot' : 'next agent slot'} is held for ${first.id}'s leg "${first.title.slice(0, 80)}" (${first.priority}, filed ${first.createdAt.slice(11, 16)} UTC, its leg queued for ${leg.needs.join(' or ')} since ${leg.at.slice(11, 16)} UTC)${more}: it is ahead of ${w ? `${w.id} (${w.priority ?? 'normal'})` : 'this'} by strict priority, then oldest first (w4620, w5860). Start ${first.id} there first (start_agent with work_id "${first.id}" in a FREE sandbox on ${place.id}; override_duplicate when its own worker still runs elsewhere), or drop its leg (decide_work queue drop_leg)`;
   }
 
   /**
@@ -11603,7 +11615,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if (!one) throw new Error(`no machine "${machine}"; there are: ${mm.list().map((m) => m.id).join(', ') || 'none'}`);
             return this.describeMachine(one, true);
           }
-          return [mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n') || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...this.ops.groupLines()].join('\n');
+          // w10983: the places and claims once for the whole list, not per line of it (blocks of 3.0-3.8 s on 2026-12-24).
+          return [this.placementRead(() => mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n')) || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...this.ops.groupLines()].join('\n');
         }),
       ),
       tool(
@@ -13132,6 +13145,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const now = this.orchestrators?.now().getTime() ?? Date.now();
     // w6876: and a held computer whose hold lets some request through: room for that request, so its room stands (roomStood).
     const keys = new Set([...r.game.map((id) => `game:${id}`), ...r.agent.map((id) => `agent:${id}`), ...(r.reserved ?? []).flatMap((x) => x.for.map((k) => `${k}:${x.id}`)), ...r.held.filter((h) => h.except?.length).flatMap((h) => h.for.map((k) => `${k}:${h.id}`))]);
+    // w10898: and since when it has had an ffu build slot to take (legHoldProblem's lapse).
+    for (const [id, f] of Object.entries(r.fit ?? {})) if (f.ffuSlotFree) keys.add(`ffu:${id}`);
     for (const k of [...this.roomSeen.keys()]) if (!keys.has(k)) this.roomSeen.delete(k);
     for (const k of keys) if (!this.roomSeen.has(k)) this.roomSeen.set(k, now);
     return { ...r, since: Object.fromEntries([...keys].map((k) => [k, this.roomSeen.get(k)!])) };

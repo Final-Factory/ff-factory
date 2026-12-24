@@ -163,6 +163,20 @@ at its own two-slot cap, or one that releases a slot, is not in line. `ffu-slot 
 Back-to-back waits by one session keep its place: its entry stays while it asked within 3 min (test 'w7581: back-to-back
 waits keep their place').
 
+**A request's extra leg that waits for a build slot holds that slot only** (w10898). A leg queued for named computers keeps
+room there from later work (`legHoldProblem`, w5860). An FFU leg holds the next free ffu build slot against later FFU work,
+and an agent place only when it could start now: at most as many FFU legs as the computer has slots to take
+(`ffuLegsStartable`), none while its disk or its slots take no new FFU worker. Pinned timed FFU legs hold the same
+(`pinnedLegHold`). A computer that reports no slots counts every leg, as before. The hold still lapses after 30 min
+(`LEG_HOLD_MS`), for a build slot counted from when the slot came free.
+
+**When a computer counts as having a free ffu slot** (w10898). `ffuSlotFreeOf` includes the disk floor for a new FFU worker,
+the test start_agent makes, so the capacity ping and the move offer below name no computer that start_agent refuses. The
+portal looks at each slot report and each disk report, and wakes the dispatcher when both are there. An event that no longer
+holds when the ping goes out is dropped, and the ping's "Room now" lists the computers that take no new FFU build. The
+daemon tells its free disk whenever it moved over 1 GB since it last told it (`diskGuard`): before, it compared with its last look, so
+a drive that filled by less than 1 GB a look was never told.
+
 **Moving a long waiter to a free slot elsewhere** (w7581, lothsahn: move "ffu workers already queued for a slot to a
 machine with a free one"). The slot report the daemon sends every 2 min (`ffu-slot list --json`) carries the line
 (`waiters`: session, since, seen, branch). Every 60 s the portal (`server/ffuMove.ts` ffuMovePass, offers from

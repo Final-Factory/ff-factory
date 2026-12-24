@@ -4121,6 +4121,8 @@ export class Daemon {
         report: (r: CliScrubReport) => this.out({ type: 'cleanup_log', entry: { ...r } }),
         // w9235: skip periodic transcript walks while paused and idle; pending back-scan runs on unpause
         paused: () => this.pauseTimerState().quiet,
+        // w9235: each start reads every transcript: 19% of LothDesktop's loop for its first ten minutes
+        thread: true,
       }).start();
     }
     // The pause (w1532): its schedule and a person's 90 minutes run here; the tray app shows it and feeds it on a Windows PC.
