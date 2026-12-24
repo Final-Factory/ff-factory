@@ -1334,6 +1334,63 @@ test('w10659: a list with only a folder being deleted in it says nothing about t
   assert.equal(s.placeReleased, undefined);
 });
 
+test('w11147: commits that only the remote\'s newest trunk holds are told from commits alone; the files of its history are never fetched', async (t) => {
+  const c = cloned(t);
+  const other = path.join(c.root, '..', `${path.basename(c.root)}-other`);
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  c.sh(c.bare, 'config', 'uploadpack.allowFilter', 'true');
+  c.sh(c.bare, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+  const commit = (dir: string, file: string) => {
+    fs.writeFileSync(path.join(dir, file), file);
+    c.sh(dir, 'add', '.');
+    c.sh(dir, 'commit', '-q', '-m', file);
+  };
+  // A commit made here, merged on the remote from elsewhere: this clone does not know the trunk has it.
+  commit(c.repo, 'mine.txt');
+  execFileSync('git', ['clone', '-q', c.repo, other]);
+  commit(other, 'big.bin');
+  c.sh(other, 'push', '-q', c.bare, 'HEAD:main');
+  const fetches: { args: string[]; timedOut?: boolean }[] = [];
+  let slow = false;
+  const git: GitRun = async (cwd, a, env) => {
+    // In a clone without all its objects this would download, past the wait after a slow fetch.
+    if (a[0] === 'cat-file' && a[2]?.endsWith('^{commit}')) assert.equal(env?.GIT_NO_LAZY_FETCH, '1', a.join(' '));
+    if (a.includes('fetch')) {
+      fetches.push({ args: a });
+      if (slow) return { code: -1, stdout: '', stderr: '', timedOut: true };
+    }
+    const r = await run('git', ['-C', cwd, ...a], { env: { ...process.env, ...env } });
+    // cloned()'s remote is a folder; the check wants a network address.
+    return a[0] === 'remote' && a[1] === 'get-url' ? { ...r, stdout: 'https://github.com/o/r\n' } : r;
+  };
+  const over = () => ({ files: [], commits: [], commitCount: 0, made: [] });
+  const config = fs.readFileSync(path.join(c.repo, '.git', 'config'), 'utf8');
+  assert.deepEqual(await onlyHere(c.dir, git, over()), []);
+  assert.equal(fetches.length, 1);
+  assert.ok(fetches[0]!.args.includes('--filter=tree:0'));
+  assert.equal(fs.readFileSync(path.join(c.repo, '.git', 'config'), 'utf8'), config, 'the clone stays a full one');
+  assert.throws(() => execFileSync('git', ['-C', c.repo, 'cat-file', '-e', c.sh(c.bare, 'rev-parse', 'main').trim()], { stdio: 'ignore' }), 'nothing of it is left in the clone');
+  // A commit in no trunk: the files are needed to compare with, and the clone gets them only as a whole pack.
+  commit(c.repo, 'more.txt');
+  const objects = path.join(c.repo, '.git', 'objects');
+  const left = () => [...fs.readdirSync(objects).filter((n) => n.startsWith('tmp_ff-fetch-')), ...fs.readdirSync(path.join(objects, 'pack')).filter((n) => /^tmp_|\.keep$/.test(n))];
+  assert.match((await onlyHere(c.dir, git, over())).join(), /1 commit\(s\) its remotes do not have now/);
+  assert.equal(c.sh(c.repo, 'cat-file', '-t', `${c.sh(c.bare, 'rev-parse', 'main')}:big.bin`), 'blob');
+  assert.deepEqual(left(), []);
+  commit(other, 'big2.bin');
+  c.sh(other, 'push', '-q', c.bare, 'HEAD:main');
+  // A remote too slow for that is not asked again at once.
+  slow = true;
+  fetches.length = 0;
+  for (let i = 0; i < 3; i++) {
+    const o: { unchecked?: true } & ReturnType<typeof over> = over();
+    assert.match((await onlyHere(c.dir, git, o)).join(), /commit\(s\) its remotes do not have now/);
+    assert.equal(o.unchecked, true);
+  }
+  assert.equal(fetches.length, 1);
+  assert.deepEqual(left(), []);
+});
+
 test('w11172: only a downloading git gets the limits, ahead of what its caller sets', () => {
   assert.deepEqual(limitDownload(['-C', 'x', 'rev-parse', 'HEAD']), ['-C', 'x', 'rev-parse', 'HEAD']);
   for (const c of ['fetch', 'clone', 'pull']) {

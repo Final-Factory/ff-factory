@@ -81,7 +81,7 @@ export class FfuSlotAutoSweep {
     if (mode === 'warn') {
       for (const x of due.filter((x) => !this.warnedRescues.has(x.branch))) {
         this.warnedRescues.add(x.branch);
-        this.d.log(`ffu slots: auto sweep failed: rescue push of ${x.branch} (${x.holder}'s work from ${x.slot}) is not on origin, and warn-only (ffuSlotSweep warn) does not try it again${x.error ? `: ${x.error}` : ''}`);
+        this.d.log(`ffu slots: auto sweep failed: rescue push of ${x.branch} (${x.holder}'s work from ${x.slot}) is not settled, and warn-only (ffuSlotSweep warn) does not take it up${x.error ? `: ${x.error}` : ''}`);
       }
       const fresh = stale.filter((s) => !this.warned.has(`${s.id}:${s.holder}`));
       for (const s of fresh) {
@@ -102,6 +102,8 @@ export class FfuSlotAutoSweep {
         const msg = (lines.join(' | ') || out.trim()).slice(0, 400);
         if (msg !== this.lastFail) this.d.log(`ffu slots: auto sweep failed: ${msg}`);
         this.lastFail = msg;
+        // w11177: a rescue's outcome is said once, so it is not lost in a cut-short failure line.
+        for (const l of lines.filter((l) => /^ffu-slot: rescue (?:push failed|left out)/.test(l) && !msg.includes(l))) this.d.log(`ffu slots: auto sweep: ${l.replace(/^ffu-slot:\s*/, '')}`);
         return [];
       }
       this.lastFail = '';
