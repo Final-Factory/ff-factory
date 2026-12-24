@@ -69,6 +69,42 @@ export function normalizeTitle(t: string): string {
  * ffintake report id is `report:<id>`.
  */
 export function textKeys(text: string, knownBranches: readonly string[] = [], notThreads: ReadonlySet<string> = new Set()): string[] {
+  return keysIn(readText(text, notThreads), branchNames(knownBranches));
+}
+
+/** What textKeys reads in a text whatever branches there are now: kept per record by Orchestrators.pool (w10983). */
+export interface TextRead {
+  keys: readonly string[];
+  lower: string;
+  /** The words of the text that could be a branch's name, each standing alone where it first appears; read on first use. */
+  branchy?: ReadonlySet<string>;
+}
+
+/** The branches that may be keys, lower case. A branch named like a plain word ("docs", "audio") would match ordinary text: only branch-like names count. */
+export function branchNames(knownBranches: readonly string[]): string[] {
+  const names = knownBranches.map((b) => b.trim().toLowerCase());
+  return [...new Set(names)].filter((n) => n.length >= 4 && /[/\d-]/.test(n) && !['develop', 'main', 'master', 'detached head'].includes(n));
+}
+
+/** Whether `name` stands alone in `lower` where it first appears. */
+function standsAlone(lower: string, name: string): boolean {
+  const at = lower.indexOf(name);
+  const edge = (i: number) => i < 0 || i >= lower.length || !/[\w/.-]/.test(lower[i]);
+  return at >= 0 && edge(at - 1) && edge(at + name.length);
+}
+
+/** A read text's keys, with the ones of these branches (branchNames). */
+export function keysIn(read: TextRead, branches: readonly string[]): string[] {
+  const keys = [...read.keys];
+  if (!branches.length) return keys;
+  read.branchy ??= new Set((read.lower.match(/[\w/.-]{4,}/g) ?? []).filter((w) => /[/\d-]/.test(w) && standsAlone(read.lower, w)));
+  // A name with another character in it ("a+b-1") is no single word of the text: looked for as it is.
+  for (const name of branches) if (/^[\w/.-]+$/.test(name) ? read.branchy.has(name) : standsAlone(read.lower, name)) keys.push(`branch:${name}`);
+  return keys;
+}
+
+/** The part of textKeys that depends on the text alone. */
+export function readText(text: string, notThreads: ReadonlySet<string> = new Set()): TextRead {
   const keys = new Set<string>();
   const thread = (id: string) => {
     if (!notThreads.has(id)) keys.add(`discord:${id}`);
@@ -91,16 +127,26 @@ export function textKeys(text: string, knownBranches: readonly string[] = [], no
   for (const m of text.matchAll(/\/pull\/(\d{1,6})\b/g)) prs.add(Number(m[1]));
   for (const n of prs) keys.add(`pr:${n}`);
   for (const m of text.matchAll(/(?<![\w&])#(\d{1,6})\b/g)) if (!prs.has(Number(m[1]))) keys.add(`ref:${Number(m[1])}`);
-  const lower = text.toLowerCase();
-  for (const b of knownBranches) {
-    const name = b.trim().toLowerCase();
-    // A branch named like a plain word ("docs", "audio") would match ordinary text: only branch-like names count.
-    if (name.length < 4 || !/[/\d-]/.test(name) || ['develop', 'main', 'master', 'detached head'].includes(name)) continue;
-    const at = lower.indexOf(name);
-    const edge = (i: number) => i < 0 || i >= lower.length || !/[\w/.-]/.test(lower[i]);
-    if (at >= 0 && edge(at - 1) && edge(at + name.length)) keys.add(`branch:${name}`);
+  return { keys: [...keys], lower: text.toLowerCase() };
+}
+
+/**
+ * w10983: what was worked out of a record's text, kept while the text is the same (and gone with the record). Every filing
+ * compares with some thousand requests, workers and commits, and reading all their texts again for each one held the
+ * portal's main thread for up to 2.2 s. `made` counts what was worked out, for tests.
+ */
+export class PerRecord<T> {
+  made = 0;
+  private readonly kept = new WeakMap<object, { text: string; value: T }>();
+
+  of(record: object, text: string, make: () => T): T {
+    const had = this.kept.get(record);
+    if (had?.text === text) return had.value;
+    this.made++;
+    const value = make();
+    this.kept.set(record, { text, value });
+    return value;
   }
-  return [...keys];
 }
 
 /**
@@ -175,7 +221,7 @@ export function words(text: string): Set<string> {
   );
 }
 
-function jaccard(a: Set<string>, b: Set<string>): number {
+function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
   if (!a.size || !b.size) return 0;
   let common = 0;
   for (const w of a) if (b.has(w)) common++;
@@ -190,7 +236,12 @@ export interface PoolEntry {
   keys: string[];
   /** Extra text its words are taken from (a worker's sandbox label); the title's words always count. */
   text?: string;
+  /** `words` of its title and text, when its maker keeps them (Orchestrators.pool); else worked out here. */
+  words?: ReadonlySet<string>;
 }
+
+/** The text a pool entry's words are taken from. */
+export const entryText = (e: Pick<PoolEntry, 'title' | 'text'>) => `${e.title} ${e.text ?? ''}`;
 
 const keyName = (k: string) => {
   const [kind, v] = [k.slice(0, k.indexOf(':')), k.slice(k.indexOf(':') + 1)];
@@ -198,7 +249,7 @@ const keyName = (k: string) => {
 };
 
 /** How much `e` overlaps a request with these keys and title, and why; undefined below the listing bar. */
-export function overlapOf(req: { keys: readonly string[]; title: string }, e: PoolEntry): WorkOverlap | undefined {
+export function overlapOf(req: { keys: readonly string[]; title: string }, e: PoolEntry, reqWords: ReadonlySet<string> = words(req.title)): WorkOverlap | undefined {
   const shared = req.keys.filter((k) => e.keys.includes(k));
   // w2358: two requests that both name a third (w2346..w2355, each brief "Measured by w2332 on m3") are siblings of one
   // parent, not the same work: start_agent read "same request w2332, strong" for w2346 against w2334, w2336, w2337 and w2344.
@@ -206,7 +257,7 @@ export function overlapOf(req: { keys: readonly string[]; title: string }, e: Po
   const sibling = (k: string) => e.kind === 'work' && k.startsWith('work:') && k !== `work:${e.ref.toLowerCase()}`;
   const identity = shared.find((k) => IDENTITY.test(k) && !sibling(k));
   const parent = shared.find(sibling);
-  const sim = jaccard(words(req.title), words(`${e.title} ${e.text ?? ''}`));
+  const sim = jaccard(reqWords, e.words ?? words(entryText(e)));
   // A shared spec or "#N" says the same subject, not the same work: strong only with a similar title.
   const spec = shared.find((k) => k.startsWith('spec:') || k.startsWith('ref:'));
   let score = sim;
@@ -222,8 +273,9 @@ export function overlapOf(req: { keys: readonly string[]; title: string }, e: Po
 
 /** The five strongest overlaps of a request with the pool. */
 export function findOverlaps(req: { keys: readonly string[]; title: string }, pool: readonly PoolEntry[]): WorkOverlap[] {
+  const reqWords = words(req.title);
   return pool
-    .map((e) => overlapOf(req, e))
+    .map((e) => overlapOf(req, e, reqWords))
     .filter((o): o is WorkOverlap => !!o)
     .sort((a, b) => b.score - a.score || a.ref.localeCompare(b.ref))
     .slice(0, 5);

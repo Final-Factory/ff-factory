@@ -44,6 +44,12 @@ import {
   startProblem,
   statusAfter,
   textKeys,
+  readText,
+  keysIn,
+  branchNames,
+  words,
+  entryText,
+  PerRecord,
   SUBJECT_KEY,
   settleByHand,
   reopenWork,
@@ -56,6 +62,7 @@ import {
   updateProblem,
   type Decision,
   type PoolEntry,
+  type TextRead,
 } from './work.ts';
 import { autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, crashPeersBlock, identityKeys, ownApprovalCount, parseMarkers, quoteUntrusted, sourceTag, titleOnly } from './intakeRules.ts';
 import { readDiscordConfig } from './discordConfig.ts';
@@ -3268,8 +3275,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * Where a worker works, whatever computer holds it: a machine sandbox ("m3/sb1"), with its label and the branch and
    * open PR there (workers run in sandboxes only, w536).
    */
-  private placeOf(s: SessionInfo): { name: string; label: string; branch?: string; pr?: number } | undefined {
-    const { machines } = this.d.places();
+  private placeOf(s: SessionInfo, machines = this.d.places().machines): { name: string; label: string; branch?: string; pr?: number } | undefined {
     const branchOf = (g: Sandbox['git'], fallback?: string) => (g?.branch && g.branch !== 'detached HEAD' ? g.branch : fallback);
     const m = s.machineId ? machines.find((x) => x.id === s.machineId) : undefined;
     if (!m) return undefined;
@@ -3297,39 +3303,51 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return this.threadCache.ids;
   }
 
+  /** w10983: what pool() read in each record's text, kept while the text is the same, so a filing reads only what changed. */
+  readonly poolReads = { subjects: new PerRecord<readonly string[]>(), texts: new PerRecord<TextRead>(), places: new PerRecord<readonly string[]>(), words: new PerRecord<ReadonlySet<string>>() };
+
   /** Everything a new request may repeat: requests open or closed in the last 48 hours, live and recent workers, pending delegations, recent commits. */
   private pool(exceptId?: string, closedWithinMs = 48 * 3_600_000): PoolEntry[] {
     const now = this.now().getTime();
-    const branches = this.knownBranches();
+    const branches = branchNames(this.knownBranches());
+    const { machines } = this.d.places();
     const out: PoolEntry[] = [];
     const notThreads = this.notThreads();
+    const channels = [...notThreads].join(' ');
+    const reads = this.poolReads;
+    const add = (record: object, e: PoolEntry) => {
+      const text = entryText(e);
+      out.push({ ...e, words: reads.words.of(record, text, () => words(text)) });
+    };
+    const keysOf = (record: object, text: string) => keysIn(reads.texts.of(record, text, () => readText(text)), branches);
     for (const w of this.store.work.values()) {
       if (w.id === exceptId || w.status === 'merged' || w.status === 'cancelled') continue;
       if (!isOpen(w) && now - Date.parse(w.updatedAt) > closedWithinMs) continue;
       // A Discord thread or report a request's TITLE names is its key even when it was filed before those keys existed
       // (w50, w53). Never from players' text: an untrusted title does not get to claim a thread. Never from its brief or
       // related ids either, which only reference them (w343).
-      const named = w.source?.untrusted ? [] : textKeys(w.title, [], notThreads).filter((k) => SUBJECT_KEY.test(k));
-      out.push({ ref: w.id, kind: 'work', title: w.title, keys: [...new Set([...w.keys, ...named, `work:${w.id}`])] });
+      const named = w.source?.untrusted ? [] : reads.subjects.of(w, `${channels}\n${w.title}`, () => textKeys(w.title, [], notThreads).filter((k) => SUBJECT_KEY.test(k)));
+      add(w, { ref: w.id, kind: 'work', title: w.title, keys: [...new Set([...w.keys, ...named, `work:${w.id}`])] });
     }
     for (const s of this.store.sessions.values()) {
       if (s.kind !== 'worker') continue;
       if (!BUSY.includes(s.status) && now - Date.parse(s.lastActivityAt) > 6 * 3_600_000) continue;
-      const place = this.placeOf(s);
-      const keys = new Set([...textKeys(`${s.title}\n${s.lastResult ?? ''}\n${place?.label ?? ''}`, branches), `session:${s.id}`]);
+      const place = this.placeOf(s, machines);
+      const keys = new Set([...keysOf(s, `${s.title}\n${s.lastResult ?? ''}\n${place?.label ?? ''}`), `session:${s.id}`]);
       if (place?.branch && !['develop', 'main', 'master'].includes(place.branch)) {
         keys.add(`branch:${place.branch.toLowerCase()}`);
-        for (const k of textKeys(place.branch)) keys.add(k);
+        const branch = place.branch;
+        for (const k of reads.places.of(s, branch, () => textKeys(branch))) keys.add(k);
       }
       if (place?.pr) keys.add(`pr:${place.pr}`);
-      out.push({ ref: s.id, kind: 'session', title: s.title, keys: [...keys], text: place?.label });
+      add(s, { ref: s.id, kind: 'session', title: s.title, keys: [...keys], text: place?.label });
     }
     for (const d of this.store.delegations.values()) {
       if (d.status !== 'pending') continue;
-      out.push({ ref: d.id, kind: 'delegation', title: d.title, keys: [...textKeys(`${d.title}\n${d.task}`, branches), `delegation:${d.id}`] });
+      add(d, { ref: d.id, kind: 'delegation', title: d.title, keys: [...keysOf(d, `${d.title}\n${d.task}`), `delegation:${d.id}`] });
     }
     for (const c of this.d.recentCommits?.() ?? []) {
-      out.push({ ref: c.sha, kind: 'commit', title: c.subject, keys: textKeys(c.subject, branches) });
+      add(c, { ref: c.sha, kind: 'commit', title: c.subject, keys: keysOf(c, c.subject) });
     }
     return out;
   }
