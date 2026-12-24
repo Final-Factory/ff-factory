@@ -185,7 +185,7 @@ export function waitAge(since: string, now: number): 'fresh' | 'old' | 'stale' {
 }
 
 /** An approval, a question or a design question: something a person decides, whatever else the request is doing. */
-const isDecision = (w: WorkItem) => w.approval?.state === 'pending' || !!w.question || !!w.flag || handUpCardOf(w);
+export const isDecision = (w: WorkItem) => w.approval?.state === 'pending' || !!w.question || !!w.flag || handUpCardOf(w);
 
 export interface Decision {
   w: WorkItem;

@@ -15,6 +15,7 @@ import { pinnedOps } from '../server/fsLink.ts';
 import { copyTree } from '../server/proc.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { useSpawnThread } from '../server/spawnThread.ts';
+import { rescueRefusalsFile } from './rescueRefusal.ts';
 import { HOST_PROTOCOL, HostedSession, hostFiles, LineTail } from './agentHost.ts';
 import { probeBaseline } from './baseline.ts';
 import { sweepClosedClones } from './closedCloneRescue.ts';
@@ -433,18 +434,22 @@ test('w11127: the daemon writes the checkout pin and the bench priorities withou
   assert.deepEqual(asked, []);
 });
 
-test('w11127: a checkout pin that could not be written is written again', async (t) => {
+test('w11127: a checkout pin or rescue refusals file that could not be written is written again', async (t) => {
   const root = tmp(t);
   const pin = checkoutPinFile(root);
-  fs.mkdirSync(path.join(pin, 'in the way'), { recursive: true });
+  const refusals = rescueRefusalsFile(root);
+  for (const f of [pin, refusals]) fs.mkdirSync(path.join(f, 'in the way'), { recursive: true });
   const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w11127-pin', token: 't', repoPath: root, appDir: root, root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null });
   t.after(() => d.shutdown());
   (d as unknown as { onMessage(m: unknown): void }).onMessage({ type: 'cleanup_config', config: { checkoutPin: 'enforce' } });
   await startCheck('notes', 'benchTickets', root);
-  assert.ok(fs.statSync(pin).isDirectory());
-  fs.rmSync(pin, { recursive: true });
-  await until('the pin', () => fs.existsSync(pin));
+  for (const f of [pin, refusals]) {
+    assert.ok(fs.statSync(f).isDirectory());
+    fs.rmSync(f, { recursive: true });
+  }
+  await until('both files', () => fs.existsSync(pin) && fs.existsSync(refusals));
   assert.match(fs.readFileSync(pin, 'utf8'), /"enforce"/);
+  assert.match(fs.readFileSync(refusals, 'utf8'), /"on"/);
 });
 
 test('w11127: the clean-up looks at a clone\'s submodules and their git folders without a file call on the event loop, and still finds their work', async (t) => {

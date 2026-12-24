@@ -146,8 +146,8 @@ per-turn switch is not applied; when agy fails it answers on `orchestrator.model
   `[standing agent]`.
 - **The window after a turn on the own model** (`orchestrator.routineAfterMinutes`, default 60): a routine turn within
   it stays on `orchestrator.model`. Prompt caches are per model: a switch writes into the other model's cache everything
-  it has not seen yet, at that model's cache-write price, and a cache read costs the same $0.20 per million tokens on
-  Opus 5.5 and Sonnet 5.5 (the claude-api price table). Measured on one live session (w1158): the first switch to
+  it has not seen yet, at that model's cache-write price; a cache read costs $0.20 per million tokens on Opus 5.5 and 5.6
+  and $0.10 on Sonnet 5.5 and 5.6 (`shared/spend.ts`; this was written with $0.20 for both, corrected in w11230). Measured on one live session (w1158): the first switch to
   Sonnet wrote the whole context (23,570 tokens); after that each switch wrote only what was added since that model's
   last turn (630-1,520 tokens), and the cache is the one-hour kind. So switching back and forth while a person is
   writing pays twice for every new token, and the quiet hours, when only the harness writes, are where Sonnet saves.
@@ -167,8 +167,8 @@ w727's PR was open); Opus kept it blocked and asked Ben in 3 of 3. A wrong start
 the dispatcher's turn saves. Sonnet cost about half per decision (cold cache: $0.06-0.09 against $0.11-0.19).
 
 **What it saves** (lothsahn's orchestrator's `spend_report`, the three coordinators' lifetimes, all Opus): cache reads
-were 57-59% of their cost (the dispatcher 14B tokens, $2,800 of $4,918), writes 25% and output 17%. A read costs the same
-on both models, so Sonnet saves at most half of the writes and the output of the turns it takes, about a fifth of a
+were 57-59% of their cost (the dispatcher 14B tokens, $2,800 of $4,918), writes 25% and output 17%. A read was taken to cost the same
+on both models (it costs half on Sonnet 5.5 and later, w11230, so Sonnet saves more than this says), so Sonnet saves at most half of the writes and the output of the turns it takes, about a fifth of a
 coordinator's cost if it took every turn; the smaller context (above) cuts the reads themselves. Output was about 0.27
 tokens per cache-write token (34M against 128M for lothsahn's), so a switch on every turn would lose money (output saves
 $10 per million on Sonnet, the second write costs $4 per million); hence the window.
@@ -2651,8 +2651,12 @@ stalled. Ben's requests are included. In this order, the first that fits applies
    nightly comparison) ran up to about 2.5 hours each in w342, so a request still quiet after 6 is asked at most about 10
    hours after its merge, and one whose worker is still busy on its step is not.
 5. **Superseded.** A request nothing has touched for 24 hours whose work a finished request covers (a newer finished
-   release, or a finished request that overlaps it strongly) is stalled with "probably superseded by w…".
-6. **Stalled.** A new, queued or active request with no running worker and no activity for 24 hours (its last update, and
+   release, or a finished request that overlaps it strongly) is stalled with "probably superseded by w…". Naming a request
+   is not doing its work (w11219: w10681 and w10786, fixes two audits had found, were stalled as superseded by those
+   audits): a shared request id does not count (`sameWorkKeys`), a request never counts as superseded by the one that handed
+   it up or that it names and was filed after (`cameOutOf`), and one that only investigates supersedes no fix
+   (`investigationOnly`).
+6. **Stalled.** A queued request waits for capacity and is never stalled for being quiet (w11219). A new or active request with no running worker and no activity for 24 hours (its last update, and
    its workers' last activity) is stalled with the reason: no worker ever started, its last worker's own status line
    ("its worker said: "w12: still open: the portal deploy"", w631), or its last worker ended and its report is not clear.
 

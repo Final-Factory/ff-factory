@@ -25,6 +25,7 @@ import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { permanentRefusal } from './rescueRefusal.ts';
 import type { MoveRescueCheckout, MoveRescueReport, MoveRescueTemp } from '../server/moveRescue.ts';
 import { RESCUE_GIT_IDENTITY } from './ffuSlots.ts';
 // The strict pin is w7089's shared helper (PR #1708), one copy for the move rescue, saveWork and the ffu slot rescue.
@@ -890,6 +891,7 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
       return out;
     }
     out.rescue!.error = push ? short(push.err) || `git push exit ${push.code}` : (remote as { error: string }).error;
+    if (push && permanentRefusal(push.err)) out.rescue!.refused = true;
     // Not on origin: a bundle of what origin lacks goes as an attachment, made in the scratch repository from the refs and
     // the checkout's refs/remotes/origin/* copied there above.
     // The ninth review, M-2: HEAD's ref goes in the bundle only when it holds something origin lacks. At an origin tip (only a

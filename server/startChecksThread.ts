@@ -8,6 +8,7 @@ import { listRealFolder, renameInRealFolder } from '../machine/lfsUnlink.ts';
 import { linkBetween, lowFileWork } from '../machine/lowIntegrity.ts';
 import { holdsLeases, playerSlots } from '../machine/playersBroker.ts';
 import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv, type PinnedToolParents } from '../machine/sharedCaches.ts';
+import { writeRescueRefusals } from '../machine/rescueRefusal.ts';
 import { asideStands, leavingLook, leavingNames } from '../machine/slotLeavings.ts';
 import { pinnedAgentPython } from './agentPython.ts';
 import { daemonSccacheReady } from './agentSccache.ts';
@@ -47,6 +48,7 @@ const CHECKS = {
   readPassedMarks,
   writeBenchPriorities,
   writeCheckoutPinFile,
+  writeRescueRefusals,
   isLink: (p: string) => isLink(p),
   insideRoot: (dir: string, root: string | undefined) => insideRoot(dir, root),
   readText: (file: string) => readText(file),

@@ -767,7 +767,7 @@ merge green PRs itself with no model; the worker reports before the wait". Measu
 to 10-24 (the turn after an "is unblocked: ... CI on ... finished" resume, priced at Opus 5.5's rates with 1-hour cache
 writes): 275 turns woken by green CI, about 20 a day; median 4 calls, a first call of median 177k tokens, 71 of them cold;
 cost median $0.39, mean $0.84, $232 in all. 69 woken by red CI: median 12 calls, median $0.76. A Sonnet helper saves little:
-Sonnet 5 reads cache at $0.20 per million, as Opus does (shared/spend.ts), so the same session switched to Sonnet saves nothing
+Sonnet 5 reads cache at $0.20 per million, as Opus 5.5 does (Sonnet 5.5 and later at $0.10, w11230), so the same session switched to Sonnet saves nothing
 and writes its context afresh, and a fresh Sonnet session starts at about 56k tokens (the median first call of 465 fresh
 workers), about $0.25 a PR, saving about $0.14 (estimated). Merging with no model saves the whole green turn: about $8 to $16
 a day on beast (estimated from the figures above), less the report the worker writes before the wait.
@@ -1054,7 +1054,7 @@ shell 6,331 $600, search 6,241 $517, Unity tools 5,617 $446, builds and tests 3,
    context again: $363 for those calls, **$352 more than reading it from the cache (7.5% of the week)**, $2.82 a call against $0.09
    (last three days: $42 more, 3%). The waits are CI, builds and people. Compacting before a wait, or ending the turn on a request
    that waits and starting a fresh session after, removes it.
-3. **Opus.** 84% of the dollars. The same calls priced as Sonnet 5.5: $3,921 → $3,258, **saves $664 (14% of the week)**; cache reads cost the same on the two ($0.20 a million), so the
+3. **Opus.** 84% of the dollars. The same calls priced as Sonnet 5.5: $3,921 → $3,258, **saves $664 (14% of the week)**; cache reads were priced the same on the two ($0.20 a million; Sonnet 5.5's are $0.10, corrected in w11230, so the saving is larger), so the
    gain is writes and output. Since the 10-08 switch Opus is still $245 of $984 (the dispatcher's and orchestrators' chats, the nightly sentry's verifiers): repriced, those save about $100 over three days.
 4. **Waiting calls.** Calls that follow a CI-poll, wait or Monitor result: 2,860 calls, $263 (5.6%); 50 CI-poll calls in w727 alone cost $8.
    `blocked_on` and `wake_me` already take a worker out of the loop; the $263 is the part that still polls.

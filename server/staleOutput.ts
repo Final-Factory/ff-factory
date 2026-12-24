@@ -59,6 +59,11 @@ export interface StaleOutputSettings {
    */
   ffuSlotSweep: 'off' | 'warn' | 'on';
   /**
+   * w11177: a rescue push GitHub refuses for good (machine/rescueRefusal.ts). on (the default): a file over its size limit is left out,
+   * the rest pushed, and any other lasting refusal said once and not tried again; off (the way back): sent whole, and tried again on every pass.
+   */
+  rescueRefusals: 'off' | 'on';
+  /**
    * w10378: packed scene archives of earlier player builds (Library/EntitySceneBundles/ContentArchives) that a sandbox's last
    * build does not name, in a low pass (cleanup.ts `sandbox-lib-scene-archives`). warn (the way back): measured and
    * logged, none removed; on (the default since w10337): removed, oldest first, until free space is no longer short; off: not looked at.
@@ -80,6 +85,7 @@ export const STALE_OUTPUT_DEFAULTS: StaleOutputSettings = {
   ffuBusyRetry: 'on',
   ffuBusyRetryMinutes: 5,
   ffuSlotSweep: 'on',
+  rescueRefusals: 'on',
   sceneArchives: 'on',
   unattributedBuildDays: 14,
 };
@@ -100,6 +106,7 @@ export function staleOutputSettings(raw: unknown): StaleOutputSettings {
     ffuBusyRetry: r.ffuBusyRetry === 'off' || r.ffuBusyRetry === 'warn' || r.ffuBusyRetry === 'on' ? r.ffuBusyRetry : STALE_OUTPUT_DEFAULTS.ffuBusyRetry,
     ffuBusyRetryMinutes: n('ffuBusyRetryMinutes', 1, 60),
     ffuSlotSweep: r.ffuSlotSweep === 'off' || r.ffuSlotSweep === 'warn' || r.ffuSlotSweep === 'on' ? r.ffuSlotSweep : STALE_OUTPUT_DEFAULTS.ffuSlotSweep,
+    rescueRefusals: r.rescueRefusals === 'off' ? 'off' : 'on',
     sceneArchives: r.sceneArchives === 'off' || r.sceneArchives === 'warn' || r.sceneArchives === 'on' ? r.sceneArchives : r.sceneArchives === undefined ? STALE_OUTPUT_DEFAULTS.sceneArchives : 'warn', // w10337: a value that is not one of these never removes
     unattributedBuildDays: n('unattributedBuildDays', 1, 365),
     ...(Array.isArray(r.nightlyRoots) ? { nightlyRoots: r.nightlyRoots.filter((x): x is string => typeof x === 'string' && x.trim() !== '') } : {}),

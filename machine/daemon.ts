@@ -49,6 +49,10 @@ import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
 import { gitExecFile } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
+import { abandonedGitMode, markDaemonGit } from '../server/gitTree.ts';
+import { cmdlinePartialViewAsync } from './procView.ts';
+import { lightClones } from './gitLeftFiles.ts';
+import { AbandonedGitFinder, LOOK_EVERY_MS as GIT_LOOK_EVERY_MS, endGits, memoryOf } from './abandonedGit.ts';
 import { warmScopeProbes } from './linuxScope.ts';
 import { FF_LANDLOCK, makeOpenRootChildren, readLockArgs, writeLockArgs } from './writeLock.ts';
 import { ensureDaemonOnlyDirs, ensureReadBackDirs, judgeReadProbe, READ_PROBE_SCRIPT, readFenceMode, readFenceModeFile, readFenceOnHeld, readFenceProbeTargets, readRulesForNewRun, ownerSocketsAfterProbe, OWNER_SOCKET_PROBE_TIMEOUT_MS, sayOwnerSocketProbe, sayReadProbe, secretsDirs, loginFenceFiles, LOGIN_LABEL_ON_SYSTEM_DRIVE, SOCKET_PROBE_SCRIPT, writeReadFenceMode, type ReadFenceMode } from './readFence.ts';
@@ -141,6 +145,7 @@ import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuF
 import { cargoFloorGB } from '../shared/capacity.ts';
 import { CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
+import { type RescueRefusals, leftOutText } from './rescueRefusal.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
 import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
@@ -1201,6 +1206,8 @@ export class Daemon {
   readonly reaper: UnityReaper;
   /** Ends what a stopped worker left running: game players, Xvfb, builds, servers (machine/leftovers.ts, w1196, w1197). */
   readonly leftovers: LeftoverReaper;
+  /** Finds git programs of this daemon that nothing waits on any more (machine/abandonedGit.ts, w11147). */
+  readonly abandonedGit?: AbandonedGitFinder;
   /** w5401: <slots>/zsh is written, so sandbox agents get ZDOTDIR (a real daemon on a Mac only). */
   private shellGroupsOn = false;
   /** w9136: remembers verified shell-group leaders across looks so orphaned leaders stay owned while forged ones are ignored. */
@@ -1453,13 +1460,25 @@ export class Daemon {
   }
 
   /** w7100 (w7321's M1): write the mode where ffu-slot reads it on every run, so a flip reaches agents already running. */
-  private keepCheckoutPin(tries = 5): void {
+  private keepCheckoutPin(): void {
     if (!this.cfg.root) return;
-    startCheck('notes', 'writeCheckoutPinFile', this.cfg.root, this.checkoutPinMode()).catch((e: Error) => {
+    this.keepModeFile('checkout pin', 'writeCheckoutPinFile', () => this.checkoutPinMode());
+    // w11177: beside it, and as often: whether a rescue push GitHub refuses for good is settled (every ffu-slot run reads the file)
+    this.keepModeFile('rescue refusals', 'writeRescueRefusals', () => this.rescueRefusals());
+    const refusals = this.rescueRefusals();
+    if (refusals !== this.refusalsSaid) log(`rescues GitHub refuses for good: ${refusals === 'on' ? 'a file over its size limit is left out, any other is said once and not tried again' : 'sent again on every pass (off)'} (staleOutput rescueRefusals ${refusals}, w11177)`);
+    this.refusalsSaid = refusals;
+  }
+  private keepModeFile<K extends 'writeCheckoutPinFile' | 'writeRescueRefusals'>(what: string, op: K, mode: () => Parameters<StartChecks[K]>[1], tries = 5): void {
+    startCheck('notes', op, ...([this.cfg.root!, mode()] as Parameters<StartChecks[K]>)).catch((e: Error) => {
       // w11127: Windows refuses the rename while a worker's ffu-slot reads the file; a later try writes the mode of its own time.
-      if (tries > 1) setTimeout(() => this.keepCheckoutPin(tries - 1), 200).unref();
-      else log(`checkout pin: could not write its mode file: ${e.message}`);
+      if (tries > 1) setTimeout(() => this.keepModeFile(what, op, mode, tries - 1), 200).unref();
+      else log(`${what}: could not write its mode file: ${e.message}`);
     });
+  }
+  private refusalsSaid?: RescueRefusals;
+  private rescueRefusals(): RescueRefusals {
+    return staleOutputSettings(this.cleanupSettings.staleOutput).rescueRefusals;
   }
   /** The ledger's facts for the stale-output rules (w459), as the portal last sent them; kept in memory only. */
   private staleCtx?: StaleContext;
@@ -1841,6 +1860,24 @@ export class Daemon {
         alive: isAlive,
         sessionOf: async (pid) => (real ? (await readEnvs(platform, [pid])).get(pid)?.session : undefined),
         startedAt: (pids) => processStartTimes(pids),
+        log: (line) => log(line),
+      });
+    }
+    // A daemon with no install folder marks none of its git (below), so it has none to find.
+    if (real && cfg.root) {
+      this.abandonedGit = new AbandonedGitFinder({
+        platform,
+        root: cfg.root,
+        self: process.pid,
+        mode: () => abandonedGitMode(),
+        procs: () => pd.procs(),
+        partial: () => cmdlinePartialViewAsync(platform as NodeJS.Platform),
+        inspect: realInspect(platform),
+        envs: (pids, unread) => readEnvs(platform, pids, { git: true, ci: true, unread }),
+        memory: (pids) => memoryOf(platform, pids),
+        end: (gits) => endGits(platform, gits),
+        clones: async () => lightClones(this.light.dir() ?? ''),
+        now: () => Date.now(),
         log: (line) => log(line),
       });
     }
@@ -2725,7 +2762,7 @@ export class Daemon {
         inUse: (id) => this.lightNumberInUse(id),
         blocked: () => (this.hostOfUnknownFolder() ? 'an agent runs here whose folder is not known, so nothing more is judged left over' : undefined),
         sessionKept: (short) => [...this.wakes.keys()].some((s) => s.startsWith(short)) || [...this.entries.keys()].some((s) => s.startsWith(short) && this.sessionLive(s)) || this.lingeringHosts().some((l) => l.sessionId.startsWith(short)),
-        remove: (dir) => removeTree(dir, { run: (cmd, args) => run(cmd, args, { timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) }),
+        remove: (dir) => removeTree(dir, { run: (cmd, args, o) => run(cmd, args, { ...o, timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) }),
       });
     }
     this.pool = new SandboxPool(
@@ -3486,7 +3523,7 @@ export class Daemon {
     });
     if (notes.length) report.notes = [...notes, ...(report.notes ?? [])];
     const earlier = (state.rescues ?? []).filter((r) => r.holder === msg.session || r.holder === msg.session.slice(0, 8));
-    if (earlier.length) report.slotRescues = earlier.map((r) => ({ branch: r.pushedAs ?? r.branch, pushed: r.pushed, slot: r.slot }));
+    if (earlier.length) report.slotRescues = earlier.map((r) => ({ branch: r.pushedAs ?? r.branch, pushed: r.pushed, slot: r.slot, ...(r.refused ? { refused: true } : {}), ...(r.leftOut?.length ? { leftOut: `${leftOutText(r.leftOut)}, on branch ${r.branch} in its shared ffu clone` } : {}) }));
     log(`move rescue (w6998): ${msg.session} (${msg.request}), ${msg.save ? 'saved' : 'read only'}: ${report.checkouts.map((c) => `${c.label} ${c.dirty}/${c.unpushed}${c.rescue ? ` -> ${c.rescue.ref}${c.rescue.pushed ? ' pushed' : ''}` : ''}`).join(', ') || 'no checkouts'}; temp ${report.temp ? `${report.temp.files} file(s)${report.temp.attachment ? ` -> ${report.temp.attachment}` : ''}` : 'none'}`);
     return report;
   }
@@ -3787,6 +3824,7 @@ export class Daemon {
       act: mode === 'on' && !dryRun,
       borrowers: this.borrowers,
       seen: this.closedCloneSeen,
+      settle: this.rescueRefusals() === 'on',
       until,
     }).catch((e) => (log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`), []));
     return mode === 'on' && !dryRun ? done.map((x) => ({ path: x.dir, bytes: x.bytes, rule: 'closed-clone', why: "a closed worker's clone, its work saved on a rescue branch" })) : [];
@@ -4525,6 +4563,7 @@ export class Daemon {
     }
     // What stopped workers left running (w1196, w1197): looked at once a minute.
     // w1894: each look also feeds the person's-game watch (machine/personPlay.ts)
+    if (this.cfg.leftovers !== false && this.abandonedGit) this.timers.push(setInterval(this.timerFn('abandonedGit.tick', () => void this.abandonedGit!.tick()), GIT_LOOK_EVERY_MS));
     if (this.cfg.leftovers !== false) this.timers.push(setInterval(this.timerFn('leftovers.tick', () => void this.leftovers.tick().then(() => this.feedPersonPlay())), 15_000));
     // The ledger facts for a clean-up worker's deletes (w1379): written every 30 s, so a stale file means a daemon that is not running.
     this.timers.push(setInterval(this.timerFn('writeCleanupFacts', () => this.writeCleanupFacts()), 30_000));
@@ -7525,7 +7564,7 @@ export class Daemon {
               // good (LothDesktop's clones' lane held past an hour, the step not yet known); one cut off leaves its folder,
               // which pruneGone and make see and try again.
               removeTree: async (dir) => {
-                await removeTree(dir, { run: (cmd, args) => run(cmd, args, { timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) });
+                await removeTree(dir, { run: (cmd, args, o) => run(cmd, args, { ...o, timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) });
               },
               ...(this.sharedLock === 'on' ? { lockIn: (dst: string) => this.lockShared(dst) } : {}),
               // w8088 (review w8126 1): a cache folder whose sandbox is still on disk is never judged gone, whatever the list said
@@ -10163,6 +10202,9 @@ if (isMainModule(import.meta.filename)) {
   // w11174: a stopped worker's programs that run the daemon's own node: FF_NODE_ORPHANS=off|log|end (machine/nodeOrphans.ts).
   log(`node orphans: ${nodeOrphanMode()} (w11174)`);
   log(`probe guard: ${useProbeGuard(process.env.FF_PROBE_GUARD, (line) => log(line))} (w6784)`);
+  // w11147: the git helpers a timeout or a restart leaves behind: FF_ABANDONED_GIT=off|log|end (server/gitTree.ts).
+  markDaemonGit(cfg.root);
+  log(`abandoned git: ${abandonedGitMode()} (w11147)`);
   // A worker root (w513): agents and the scripts they run find the player slots (and the nightly history) in it.
   // w5501: a CARGO_HOME outside the root (the person's ~/.cargo on C:, where a Low worker's `cargo fetch` was refused) moves
   // to <root>/cache/cargo, seeded in the background from the old one, which is only read; one inside the root stays.

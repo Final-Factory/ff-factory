@@ -472,7 +472,20 @@ auto sweep failed: rescue push of ...`), and is tried again by every sweep `RESC
 origin: the slot report's `unpushedRescues` makes the daemon run a sweep for it even when no slot is stale. A push GitHub
 refuses for an email (GH007) on a rescue commit of FF Factory's own (subject `ffu-slot rescue:`) makes that one commit again
 as the noreply identity, same tree and parent, on `<branch>-noreply`, and pushes that; the original branch stays local and
-anyone's own commits are never rewritten. An unpushed rescue stays listed past the fortnight. `slots.json` lists each
+anyone's own commits are never rewritten. An unpushed rescue stays listed past the fortnight.
+
+**A push GitHub refuses for good is settled once (w11177, `machine/rescueRefusal.ts`).** On BEAST two rescues held a 324 MB
+`bin/ffu-w8772.exe`; GitHub takes no file over 100 MB, and every sweep pushed them again. Now a rescue refused for a file's size
+is made again without the files over the limit, in its whole unpushed history, on `<branch>-trimmed`, and that is pushed. The
+original branch stays in the shared clone, so the left-out file is still there: `git -C <worker root>/ffu-sandboxes/repo show
+<branch>:<path> > <file>`. `slots.json` and `ffu-slot list` record each left-out file by path, size and git hash (`git hash-object <file>`). One that is not
+known to be build output (`isBuildOutput`: in a cargo `target/` folder, or an `ffu*` program or its symbols) is named as such and its
+rescue stays listed past the fortnight. Any other refusal for good (a `GH0xx` rule, a pack over the limit, a history of more than
+50 commits, one that three tries could not make again in 8 minutes each, an oversized file whose name is not UTF-8) keeps the branch local and is not pushed again. Either way the daemon's log says it once. A push that failed
+because the network or GitHub was down is tried again as before. The portal's `machines.cleanup.staleOutput.rescueRefusals`
+set to `off` puts back the old behaviour (every pass pushes it whole again); the daemon hands it to `ffu-slot` in
+`<worker root>/ffu-rescue-refusals.json`.
+ `slots.json` lists each
 rescue for a fortnight (`ffu-slot list`), and the
 holder is told once, on its next `take`: `your slot slot1 went to another worker ...; your work there is on branch ...`.
 A worker that may lose its slot runs `eval "$(ffu-slot take --branch <b>)"` again at the start of each command rather

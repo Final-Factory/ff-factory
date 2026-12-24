@@ -30,16 +30,25 @@ ap.add_argument('--min-calls', type=int, default=10, help='leave out sessions sh
 ap.add_argument('--ids', action='store_true')
 a = ap.parse_args()
 
-# USD per million tokens, list price (shared/spend.ts PRICES): input, output, cache read; a cache write is 2x input (1-hour).
-PRICES = [('claude-fable', (10, 50, 0.25)), ('claude-opus-5-5', (4, 20, 0.2)), ('claude-opus', (5, 25, 0.5)), ('claude-sonnet-5', (2, 10, 0.2)),
-          ('claude-sonnet', (3, 15, 0.3)), ('claude-haiku-5', (0.1, 0.5, 0.01)), ('claude-haiku', (1, 5, 0.1))]
+# USD per million tokens, list price (a copy of shared/spend.ts PRICES and priceOf): input, output, cache read, from the version each
+# began with, newest first; a cache write is 2x input (1-hour).
+_FABLE = [((5, 2), (8, 40, 0.2)), ((5, 1), (10, 50, 0.25)), ((5, 0), (10, 50, 1))]
+PRICES = {'fable': _FABLE, 'mythos': _FABLE,
+          'opus': [((5, 5), (4, 20, 0.2)), ((4, 5), (5, 25, 0.5)), ((4, 0), (15, 75, 1.5))],
+          'sonnet': [((5, 5), (2, 10, 0.1)), ((5, 0), (2, 10, 0.2)), ((4, 0), (3, 15, 0.3))],
+          'haiku': [((5, 5), (0.1, 0.5, 0.01)), ((4, 5), (1, 5, 0.1))]}
+MODEL_ID = re.compile(r'(?:^|/)(?:claude-)?(fable|mythos|opus|sonnet|haiku)(?:-(\d{1,2})(?!\d)(?:[-.](\d{1,2})(?!\d))?)?')
 
 
 def price(model):
-    for p, v in PRICES:
-        if (model or '').startswith(p):
-            return v
-    return (2, 10, 0.2)
+    m = MODEL_ID.search((model or '').lower())
+    if not m:
+        return (2, 10, 0.2)
+    rows = PRICES[m[1]]
+    if not m[2]:
+        return rows[0][1]
+    v = (int(m[2]), int(m[3] or 0))
+    return next((p for since, p in rows if v >= since), rows[-1][1])
 
 
 def text_of(c):

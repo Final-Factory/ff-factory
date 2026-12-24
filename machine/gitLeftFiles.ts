@@ -1,0 +1,122 @@
+/**
+ * What a fetch cut off half-way leaves in a light folder's clone (w11147): `tmp_pack_*` (what came down so far), and a `.keep`
+ * beside a finished pack, which stops git from ever repacking or dropping it. On BEAST two of each held 44 GB. git's own prune
+ * takes the first kind after two weeks, if it runs, and the second never. The delete check's own fetches leave neither: they
+ * download into a folder of their own in the clone's objects (FETCH_DIR, machine/lightFolders.ts); one that could not be
+ * deleted then, held open by a helper still running, is found here too.
+ *
+ * A file is a leftover only when all of it holds:
+ * - it is named as git names it, and a .keep holds git's own line `fetch-pack <pid> on <host>`, with this computer's name and
+ *   the pid of no process now (a .keep a person or a tool made says something else, and stays);
+ * - nothing touched it for STALE_MS;
+ * - no git that reads from a remote runs on this computer, whoever's (the caller asks: machine/abandonedGit.ts);
+ * - it lies in the clone itself: `.git`, `objects` and `pack` are real folders, no link and no worktree's.
+ * A complete pack is never one.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { isLink } from '../server/fsLink.ts';
+import { removeTree } from '../server/proc.ts';
+
+export const STALE_MS = 24 * 60 * 60_000;
+/** `tmp_`: git's own prune clears an old one too, in a clone this does not look through. */
+export const FETCH_DIR = 'tmp_ff-fetch-';
+/** As mkdtemp names it. */
+const OWN_DIR = /^tmp_ff-fetch-[A-Za-z0-9]{6}$/;
+
+export interface LeftFile {
+  path: string;
+  bytes: number;
+  /** When it was last touched. */
+  at: number;
+  /** Where its folder really is, links followed. */
+  real: string;
+}
+
+const { lstat, readdir, readFile, realpath, unlink } = fs.promises;
+/** lstat calls a junction a folder on a Dev Drive (measured on BEAST), so isLink asks another way. */
+const realDir = async (p: string): Promise<boolean> => (await lstat(p).then((s) => s.isDirectory(), () => false)) && !isLink(p);
+const touched = (s: fs.Stats): number => Math.max(s.mtimeMs, s.ctimeMs, s.birthtimeMs);
+
+/** The clones right inside each of `agentWork`'s folders. */
+export async function lightClones(agentWork: string): Promise<string[]> {
+  const out: string[] = [];
+  if (!(await realDir(agentWork))) return out;
+  for (const a of await readdir(agentWork)) {
+    const dir = path.join(agentWork, a);
+    if (!(await realDir(dir))) continue;
+    for (const c of await readdir(dir).catch(() => [])) if ((await realDir(path.join(dir, c))) && (await realDir(path.join(dir, c, '.git')))) out.push(path.join(dir, c));
+  }
+  return out;
+}
+
+export async function leftFiles(clone: string, o: { now: number; host: string; alive(pid: number): boolean }): Promise<LeftFile[]> {
+  const objects = path.join(clone, '.git', 'objects');
+  const pack = path.join(objects, 'pack');
+  for (const d of [path.join(clone, '.git'), objects]) if (!(await realDir(d))) return [];
+  const out: LeftFile[] = [];
+  const real = await realpath(objects);
+  const stale = (f: LeftFile): void => void (o.now - f.at >= STALE_MS && out.push(f));
+  if (await realDir(pack)) {
+    const names = await readdir(pack);
+    for (const n of names) {
+      const p = path.join(pack, n);
+      const keep = /^pack-[0-9a-f]{40,64}\.keep$/.test(n);
+      if (!keep && !/^tmp_(pack|idx|rev)_\w{6}$/.test(n)) continue;
+      const s = await lstat(p).catch(() => undefined);
+      if (!s?.isFile()) continue;
+      if (keep) {
+        const m = s.size < 400 ? /^fetch-pack (\d+) on (\S+)\s*$/.exec(await readFile(p, 'utf8').catch(() => '')) : null;
+        if (!m || m[2]!.toLowerCase() !== o.host.toLowerCase() || o.alive(Number(m[1])) || !names.includes(n.replace(/keep$/, 'idx'))) continue;
+      }
+      stale({ path: p, bytes: s.size, at: touched(s), real: path.join(real, 'pack') });
+    }
+  }
+  for (const n of await readdir(objects)) {
+    const dir = path.join(objects, n);
+    if (!OWN_DIR.test(n) || !(await realDir(dir))) continue;
+    const f: LeftFile = { path: dir, bytes: 0, at: 0, real };
+    const walk = async (d: string): Promise<void> => {
+      f.at = Math.max(f.at, touched(await lstat(d)));
+      for (const e of await readdir(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name);
+        if (isLink(p)) throw new Error('a link');
+        if (e.isDirectory()) await walk(p);
+        else {
+          const s = await lstat(p);
+          f.bytes += s.size;
+          f.at = Math.max(f.at, touched(s));
+        }
+      }
+    };
+    // One that cannot be read whole, or has a link in it, stays.
+    if (await walk(dir).then(() => true, () => false)) stale(f);
+  }
+  return out;
+}
+
+async function tree(dir: string): Promise<void> {
+  const r = await removeTree(dir);
+  if (r.code !== 0) throw new Error(r.stderr.trim());
+}
+
+/** Deletes what is still a leftover right now; what became of each. */
+export async function removeLeft(clone: string, files: LeftFile[], o: Parameters<typeof leftFiles>[1]): Promise<Map<string, string>> {
+  const still = new Map((await leftFiles(clone, o)).map((f) => [f.path, f]));
+  const out = new Map<string, string>();
+  for (const f of files) {
+    const s = still.get(f.path);
+    if (!s || s.at !== f.at || s.bytes !== f.bytes) {
+      out.set(f.path, 'kept: it changed');
+      continue;
+    }
+    // The last thing before each delete: no folder above it became a link since.
+    if ((await realpath(path.dirname(f.path)).catch(() => '')) !== s.real || s.real !== f.real) {
+      out.set(f.path, 'kept: its folder moved');
+      continue;
+    }
+    const gone = path.basename(f.path).startsWith(FETCH_DIR) ? tree(f.path) : unlink(f.path);
+    out.set(f.path, await gone.then(() => 'deleted', (e: Error) => `not deleted: ${e.message.slice(0, 120)}`));
+  }
+  return out;
+}

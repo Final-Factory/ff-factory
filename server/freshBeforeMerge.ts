@@ -8,7 +8,9 @@
 //   compilation and halted PR CI (~14.1 runner-h total).
 // - When stale with overlapping src/ crates, FF Factory updates the PR branch with the trunk (`updateBranch`) and
 //   keeps merge-on-green armed on the new head (`moveCiHead`). ffu's base-aware `green_reuse.py` then runs a fast
-//   incremental recheck (~3 min: workspace test build + clippy + overlapping crate fast tests, no crosscheck or lint).
+//   recheck: a test build with clippy of the crates both sides reach, then the overlapping crates' fast tests, no
+//   crosscheck or lint. Measured (w10223, 148 rechecks, 12-23..24): median 10.0 min, mean 12.3, of which the build step
+//   is 8.5 on average, since main's move nearly always recompiles ffu-sim (w11143, docs/ci-metrics.md).
 // - Never blocks people's mass merges: merge-on-green only runs on automated worker PRs, and this check is skipped
 //   while a mass-merge hold is active or after MAX_FRESH_RECHECKS automatic updates. Fails open on GitHub API errors.
 import type { Runner } from './githubTokens.ts';
