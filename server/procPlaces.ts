@@ -16,7 +16,7 @@
  * what it would have swept, since a run from it cannot be ruled out.
  */
 import fs from 'node:fs';
-import { execFile } from 'node:child_process';
+import { execFileOffThread } from './spawnThread.ts';
 
 export interface ProcPlace {
   pid: number;
@@ -26,12 +26,13 @@ export interface ProcPlace {
 
 const OPTS = { timeout: 60_000, maxBuffer: 256 * 1024 ** 2, windowsHide: true };
 type Done = (r: { code: number; stdout: string }) => void;
-const answer = (resolve: Done) => (err: Error | null, stdout: string | Buffer) =>
-  resolve({ code: err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as unknown as { code: number }).code : -1) : 0, stdout: String(stdout ?? '') });
+const answer = (resolve: Done) => (err: Error | null, stdout: string) =>
+  resolve({ code: err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as unknown as { code: number }).code : -1) : 0, stdout });
 // Each program named literally (server/safeGit.test.ts, w5541: no spawn of a program a variable names).
+// Off the caller's loop: starting this PowerShell held BEAST's daemon for 39 of its first 93 seconds (w9235).
 // In the C locale lsof escapes every byte of a name that is not ASCII, and no path compares equal to it (w10659).
-const lsof = (args: string[]) => new Promise<{ code: number; stdout: string }>((resolve) => void execFile('lsof', args, { ...OPTS, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } }, answer(resolve)));
-const powershell = (args: string[]) => new Promise<{ code: number; stdout: string }>((resolve) => void execFile('powershell.exe', args, OPTS, answer(resolve)));
+const lsof = (args: string[]) => new Promise<{ code: number; stdout: string }>((resolve) => execFileOffThread('lsof', args, { ...OPTS, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } }, answer(resolve)));
+const powershell = (args: string[]) => new Promise<{ code: number; stdout: string }>((resolve) => execFileOffThread('powershell.exe', args, OPTS, answer(resolve)));
 
 /** lsof's -F output (`p<pid>`, `f<fd>`, `n<name>` lines) as places: the first txt is the executable. */
 export function parseLsof(out: string): ProcPlace[] {
