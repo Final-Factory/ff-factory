@@ -2489,6 +2489,11 @@ reads them back, and `list_machines` shows a `work settings` line for every comp
 it, when and why, or `(default: ...)`.
 The same tool sets how many ffu build slots a computer has: setting `ffuBuildSlots`, value 1 to 4 or `default` (4), kept as
 `Machine.ffuSlotCount` (w10899; [ffu-sandboxes.md](ffu-sandboxes.md), "How many slots a computer has is a live setting").
+And it sets the memory marks between which workers' builds wait beside a CI job (w10898; [unity-lifecycle.md](unity-lifecycle.md)):
+setting `ciMemoryGB`, value `<pause below>/<go on at>` in GB available, such as `8/12`, or `off` or `default` (8/12 on biscuit,
+off elsewhere). The first is at least 6 and the gap at least 2. It is kept as `Machine.ciMemory` and sent to the daemon as
+`ci_memory` when it changes and at every connect. The daemon uses it from its next look, keeps it in
+`<worker root>/ci-memory.json` for a restart, and reports the marks it uses in its stats, which the read-back shows.
 
 Where they apply (`barredWorkOf` checks noBuildWork, then noGpuWork, then noLoadTests; `kindBarOf` for a kind of work):
 game room (`busyReasons`: noBuildWork or noGpuWork), `unfitWhy` (the capacity lines and room fit), timed placement and the

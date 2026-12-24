@@ -394,6 +394,8 @@ export type ToDaemon =
   | { type: 'cleanup_config'; config: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; /** w7100: unset (an older portal) is "warn". */ checkoutPin?: 'warn' | 'enforce' } }
   /** w10899: how many ffu build slots this machine may have (shared/ffuSlotCount.ts), at connect and when it changes. Kept on the machine. */
   | { type: 'ffu_slot_count'; count: number }
+  /** w10898: its memory marks for builds beside a CI job, "8/12" or "off" (shared/ciMemorySetting.ts), at connect and when they change. Kept on the machine. */
+  | { type: 'ci_memory'; marks: string }
   /**
    * w5916: a person's hold on this machine (config placement.hold, or a drain): its words, or null when there is none. At
    * connect, when it changes and every few minutes (the daemon lets a hold the portal stopped repeating lapse after 12 h).
@@ -749,7 +751,7 @@ export type FromDaemon =
    * queue's mode, holders and waiters (machine/benchState.ts), for the machine view. `projects` (w8913 S4): the other
    * projects' child daemons there and their agents mid-turn (machine/childDaemons.ts occupancy); only while it runs any.
    */
-  | { type: 'stats'; stats: HostStats; unity?: UnitySlotsReport; benchLock?: BenchLock; benchQueue?: BenchQueueReport; benchWarnings?: BenchWarning[]; bench?: BenchState; personPlay?: PersonPlayReport; playerCache?: PlayerCacheReport; ffuSlots?: FfuSlotsReport; agents?: AgentCensus; longRuns?: LongRunHold[]; projects?: ProjectOccupancy[] }
+  | { type: 'stats'; stats: HostStats; ciMemory?: string; unity?: UnitySlotsReport; benchLock?: BenchLock; benchQueue?: BenchQueueReport; benchWarnings?: BenchWarning[]; bench?: BenchState; personPlay?: PersonPlayReport; playerCache?: PlayerCacheReport; ffuSlots?: FfuSlotsReport; agents?: AgentCensus; longRuns?: LongRunHold[]; projects?: ProjectOccupancy[] }
   /** The plan usage of the Mac's own Claude login (not the host token), every config usagePollMinutes and on usage_now (protocol 4+). */
   | { type: 'usage'; account: AccountIdentity; usage: PlanUsage }
   /** A clean-up pass finished; `notice` only when it could not get above the soft threshold (then the orchestrator is told). */

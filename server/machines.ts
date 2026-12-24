@@ -3,6 +3,7 @@ import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf } from '../shared/workSettings.ts';
 import { ffuSlotCountOf, limitFfuReport } from '../shared/ffuSlotCount.ts';
+import { ciMemoryOf } from '../shared/ciMemorySetting.ts';
 import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
 import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
@@ -1565,6 +1566,11 @@ export class MachineManager {
     if (!was && free()) this.onFfuSlotFreed?.(id);
   }
 
+  /** w10898: machine `id`'s memory marks changed (its record's ciMemory): its daemon hears them now when it is linked, else as it connects. */
+  ciMemoryChanged(id: string) {
+    this.post(id, { type: 'ci_memory', marks: ciMemoryOf(this.require(id)) }, false);
+  }
+
   /** w10899: each machine's last slot report as its daemon sent it, before its count is applied. */
   private readonly ffuReports = new Map<string, FfuSlotsReport>();
   private limitedFfu(id: string, r: FfuSlotsReport): FfuSlotsReport {
@@ -2573,7 +2579,7 @@ export class MachineManager {
   register(m: Omit<Machine, 'online' | 'sessionIds' | 'createdAt'> & Partial<Pick<Machine, 'sessionIds' | 'createdAt'>>): { machine: Machine; token: string } {
     if (!MACHINE_ID.test(m.id)) throw new Error(`machine id "${m.id}" must be lower-case letters, digits and dashes`);
     const prev = this.store.machines.get(m.id);
-    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.ffuSlotCount ? { ffuSlotCount: prev.ffuSlotCount } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...m };
+    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.ffuSlotCount ? { ffuSlotCount: prev.ffuSlotCount } : {}), ...(prev?.ciMemory ? { ciMemory: prev.ciMemory } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...m };
     const token = stageMachineToken(this.cfg.dataDir, m.id);
     this.store.putMachine(machine);
     return { machine, token };
@@ -3586,6 +3592,7 @@ export class MachineManager {
     const cleanup = this.cleanupFor?.(id);
     if (cleanup) ws.send(JSON.stringify({ type: 'cleanup_config', config: cleanup } satisfies ToDaemon));
     ws.send(JSON.stringify({ type: 'ffu_slot_count', count: ffuSlotCountOf(m) } satisfies ToDaemon)); // w10899: one set while it was offline
+    ws.send(JSON.stringify({ type: 'ci_memory', marks: ciMemoryOf(m) } satisfies ToDaemon)); // w10898: likewise
     const activity = this.activityFor?.(id);
     if (activity) ws.send(JSON.stringify({ type: 'activity_config', config: activity } satisfies ToDaemon));
     // w7722, warn only: the portal's key and addresses for the daemon's ssh key audit (it reads and reports, nothing more)
@@ -4259,7 +4266,7 @@ export class MachineManager {
         const raw = keptFfuReport(msg.ffuSlots, this.ffuReports.get(id), Date.now());
         if (raw) this.ffuReports.set(id, raw);
         const ffuSlots = raw && this.limitedFfu(id, raw); // w10899: under its count, also from a daemon that does not know it
-        const stats: MachineStats = { ...msg.stats, ...(msg.unity ? { unity: msg.unity } : {}), ...(msg.benchLock ? { benchLock: msg.benchLock } : {}), ...(msg.benchQueue ? { benchQueue: msg.benchQueue } : {}), ...(msg.bench ? { bench: msg.bench } : {}), ...(msg.personPlay ? { personPlay: msg.personPlay } : {}), ...(msg.playerCache ? { playerCache: msg.playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), at: new Date().toISOString() };
+        const stats: MachineStats = { ...msg.stats, ...(msg.unity ? { unity: msg.unity } : {}), ...(msg.benchLock ? { benchLock: msg.benchLock } : {}), ...(msg.benchQueue ? { benchQueue: msg.benchQueue } : {}), ...(msg.bench ? { bench: msg.bench } : {}), ...(msg.personPlay ? { personPlay: msg.personPlay } : {}), ...(msg.playerCache ? { playerCache: msg.playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(msg.ciMemory ? { ciMemory: msg.ciMemory } : {}), at: new Date().toISOString() };
         // w1894: a person's game starting or ending there is logged once (portal_logs shows it)
         const was = this.stats.get(id)?.personPlay;
         const prevDisk = this.diskRoom(id);

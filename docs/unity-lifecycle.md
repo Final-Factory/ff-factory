@@ -566,8 +566,8 @@ w1832), the daemon:
   w7664's turn on LothDesktop other sessions' cargo, clippy, a build.sh and a release ffu-server ran beside the timing
   (w7719); BEAST's log-only day (2026-12-03) would have paused up to 67 processes of 10 sessions in one turn.
 - **lets a build start beside a CI job only when there is memory for it (w10817, w10898)**: not a turn, but the same pause.
-  On a machine in `machine/ciMemory.ts`'s `CI_MEMORY` (biscuit: 8 and 12 GB), while a CI job runs and no timed ticket is
-  granted, sessions' builds (cargo, rustc, clippy-driver, rustdoc, linkers) queue in the order they came. The next one goes
+  On a computer with memory marks (`machine_settings` `ciMemoryGB`, [machines.md](machines.md); biscuit has 8/12 by default,
+  the numbers used here, the others none), while a CI job runs and no timed ticket is granted, sessions' builds (cargo, rustc, clippy-driver, rustdoc, linkers) queue in the order they came. The next one goes
   on when the available memory, less what the running builds may still grow by, leaves 8 GB after its own room (12 - 8 =
   4 GB, less what it already holds, at least 2 GB). A later build never passes an earlier one. Below 8 GB every build
   waits, and they go on again one by one. Once 8 GB is available, a build that waited 15 minutes goes whatever its room,
