@@ -9540,10 +9540,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   /**
    * w5916: what a person's hold does to a machine's self-hosted CI runners, while the portal holds it (a drain or
    * placement.hold): its daemon's last word ("runners draining (1 busy: ...)", "runners stopped by hold (...)"), or that
-   * the daemon has not answered yet. Undefined with no hold.
+   * the daemon has not answered yet. w9235: with no hold, what the machine's own pause does to them. Undefined with neither.
    */
   private runnerHoldLine(m: Machine): string | undefined {
-    if (!this.machines.runnerHoldFor?.(m.id)) return undefined;
+    if (!this.machines.runnerHoldFor?.(m.id)) return m.runnerHold?.pause ? runnerHoldText(m.runnerHold) : undefined;
     const said = runnerHoldText(m.runnerHold);
     if (said) return said;
     if (!this.machines.isOnline(m.id)) return 'runners: the hold drains them when its daemon is back';
