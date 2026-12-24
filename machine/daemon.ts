@@ -82,6 +82,7 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
+import { pausedClonesMode, pausedClonesModeLine, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, hasLibrary, librarySource, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
@@ -131,7 +132,7 @@ import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
-import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes } from '../server/cleanup.ts';
+import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
 import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
@@ -659,6 +660,12 @@ export interface DaemonConfig {
    * Takes effect at the daemon's next start.
    */
   deadSlotCacheMode?: 'off' | 'warn' | 'on';
+  /**
+   * w10337: daemon.json `pausedClonesMode`, every OS: what a clean-up pass does with a git clone in the temp folder of a stopped
+   * worker whose request is still open, unused for hours (machine/pausedClones.ts). warn (the default): log the size of its checked-out
+   * files; on: take the unchanged ones out, its git folder kept whole, `git sparse-checkout disable` brings them back; off: neither. Takes effect at the daemon's next start.
+   */
+  pausedClonesMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
    * seed there and has not for a day (machine/unusedSeed.ts). warn (the default): log it with its size; on: remove it; off:
@@ -1904,6 +1911,7 @@ export class Daemon {
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
     log(deadSlotCacheModeLine(cfg.deadSlotCacheMode));
+    log(pausedClonesModeLine(cfg.pausedClonesMode));
     log(unusedSeedModeLine(cfg.unusedSeedMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
@@ -2766,6 +2774,8 @@ export class Daemon {
           passOpts.step?.('library seed', {});
           await this.sweepUnusedSeed(opts.dryRun);
           await this.trimSeedLibrary(opts.dryRun);
+          passOpts.step?.('stopped workers\' clones', {});
+          await this.sweepPausedClones(low, opts.dryRun);
           if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
         }
         const guard = this.cleanupGuard();
@@ -3509,6 +3519,46 @@ export class Daemon {
     for (const x of r.removed) log(`clean-up: ${verb} ${x.path} (${Math.round(x.bytes / 1e6)} MB), a closed worker's temp folder at Git Bash's spelling of the temp root (w3707)`);
     for (const e of r.emptied) log(`clean-up: removed the empty ${e} (w3707)`);
     if (r.removed.length) for (const k of r.kept) log(`clean-up: kept ${k.path}: ${k.why}`);
+  }
+
+  /** The first process, listed now, that names a folder or runs in it (its working folder or program); throws when they cannot be read. */
+  private async folderUser(dir: string): Promise<string | undefined> {
+    const named = await procNaming((await (this.freshProcs ?? this.procs)()).map((pr) => pr.cmd), dir);
+    if (named) return named;
+    const places = await procPlaces();
+    if (!places) throw new Error('where the running processes run from could not be read');
+    const real = await fs.promises.realpath(dir);
+    const p = places.find((x) => [x.cwd, x.exe].some((at) => at && (pathIn(at, dir) || pathIn(at, real))));
+    return p && `process ${p.pid}, ${p.cwd && (pathIn(p.cwd, dir) || pathIn(p.cwd, real)) ? `working in ${p.cwd}` : `running ${p.exe}`}`;
+  }
+
+  /** Verdicts on stopped workers' clones, so a pass every few minutes neither asks GitHub nor logs again (machine/pausedClones.ts). */
+  private readonly pausedCloneSeen: CloneMemo = new Map();
+
+  /** w10337: the unchanged checked-out files of a stopped worker's clone go, its git folder stays (machine/pausedClones.ts has the rule). */
+  private async sweepPausedClones(low: boolean, dryRun?: boolean): Promise<void> {
+    const root = this.cfg.root;
+    const mode = pausedClonesMode(this.cfg.pausedClonesMode);
+    if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
+    const ids = new Map([...this.resumable].flatMap((id) => this.sessionTemps(id).map((t) => [t, id] as const)));
+    const still = (dir: string) => {
+      const id = ids.get(dir);
+      // One due back within the half hour would only fetch it again.
+      return !!id && this.welcomed && this.resumable.has(id) && !this.sessionLive(id) && (this.wakes.get(id) ?? Infinity) > Date.now() + 30 * 60_000;
+    };
+    await sweepPausedClones({
+      root,
+      tempRoots: this.agentTempRoots(),
+      paused: [...ids.keys()].filter(still),
+      low,
+      still,
+      user: (dir) => this.folderUser(dir),
+      size: async (dir) => (await freeableBytes([dir])).together.freed,
+      log: (line) => log(`clean-up: ${line} (w10337)`),
+      remove: mode === 'on' && !dryRun,
+      seen: this.pausedCloneSeen,
+      until: Date.now() + 5 * 60_000,
+    }).catch((e) => log(`clean-up: stopped workers' clones could not be judged: ${(e as Error).message}`));
   }
 
   /** The delete of a seed set aside, which goes on after its pass: 14 to 90 GB must not hold the pass, nor a sandbox's copy. */

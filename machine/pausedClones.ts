@@ -1,0 +1,223 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { norm, within } from '../server/cleanup.ts';
+import { hasCleanSuffix } from '../server/renameAway.ts';
+import { gitExecFile } from '../server/safeGit.ts';
+import { clonesIn } from './moveRescue.ts';
+
+/**
+ * w10337: the git clones a stopped worker left in its temp folder while its request is still open. Such a folder stays until the
+ * request closes (server/resumable.ts), so on m3 (2026-12-24) seven stopped workers held a full FFU checkout each, about 6.7 GB.
+ * This rule takes the checked-out files out of such a clone, on every OS, and keeps its git folder whole: about 60% of an FFU
+ * clone goes (570 of 950 MB, measured on biscuit), and every commit, branch, stash, staged edit and setting stays where it was.
+ *
+ * Git itself removes the files (`git sparse-checkout set` with a pattern no file matches): it takes only tracked files that equal
+ * its index and leaves every edited, untracked or ignored one. `git sparse-checkout disable` puts them back from the clone's own
+ * git folder. The first version removed the clone and fetched it back from GitHub; its review found six ways to lose work, which
+ * a kept git folder rules out.
+ */
+export type PausedClonesMode = 'off' | 'warn' | 'on';
+export const PAUSED_CLONES_DEFAULT: PausedClonesMode = 'warn';
+/** Unused this long, or this long while the disk is low, before its files go. */
+export const PAUSED_CLONE_MS = 6 * 3600_000;
+export const PAUSED_CLONE_LOW_MS = 3600_000;
+/** Less than this is not worth a checkout. */
+export const PAUSED_CLONE_MIN_BYTES = 50e6;
+export const CLONE_NOTE = 'FF-CLONE-FILES-REMOVED.md';
+
+/** daemon.json `pausedClonesMode`: "on" removes, "warn" only logs, "off" does neither (the way back). A value it does not know is "warn". */
+export function pausedClonesMode(v: unknown): PausedClonesMode {
+  if (v === undefined) return PAUSED_CLONES_DEFAULT;
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  return s === 'on' || s === 'off' ? s : 'warn';
+}
+
+export function pausedClonesModeLine(v: unknown): string {
+  return `clean-up: stopped workers' clone files rule ${pausedClonesMode(v)}${v === undefined ? ' (the default)' : ` (daemon.json pausedClonesMode ${JSON.stringify(v)})`} (w10337)`;
+}
+
+/** Files in the git folder that say an operation is under way. */
+const UNDER_WAY = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply', 'sequencer', 'index.lock'];
+
+const git = (dir: string, args: string[], timeout = 60_000) =>
+  new Promise<string>((resolve, reject) =>
+    gitExecFile(['--no-optional-locks', '-C', dir, ...args], { encoding: 'utf8', timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out).trimEnd()))),
+  );
+/** What went wrong, in git's own words when it said any (the first line of the error is only the command). */
+export const reason = (e: unknown) => {
+  const m = String((e as Error)?.message ?? e);
+  return (/^(?:fatal|error): .*$/m.exec(m)?.[0] ?? m.split('\n')[0]!).slice(0, 200);
+};
+const lines = (s: string) => s.split('\n').map((l) => l.replace(/\r$/, '')).filter(Boolean);
+const real = (p: string) => {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return undefined;
+  }
+};
+
+/** Whether a folder, with every link on its way followed, is where its path says it is: inside the root, under the same names. */
+export function trulyWithin(dir: string, root: string): boolean {
+  const [d, r] = [real(dir), real(root)];
+  return !!d && !!r && within(dir, root) && norm(d) === norm(path.join(r, path.relative(root, dir)));
+}
+
+/** When the clone was last used: its git folder's own files and its first level. Reading a clone's state writes none of them. */
+export function lastUsed(dir: string): number {
+  const at = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  const g = path.join(dir, '.git');
+  return Math.max(at(dir), ...['index', 'HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'config', path.join('logs', 'HEAD')].map((f) => at(path.join(g, f))), ...fs.readdirSync(dir).map((n) => at(path.join(dir, n))));
+}
+
+/** What about the clone's own make-up keeps it, whatever is in it: a linked git folder, worktrees, submodules, an operation under way. */
+export function structureWhy(dir: string): string | undefined {
+  const g = path.join(dir, '.git');
+  if (!fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory()) return 'it is a worktree of another clone, or its git folder is a link';
+  if (fs.existsSync(path.join(g, 'worktrees')) && fs.readdirSync(path.join(g, 'worktrees')).length) return 'it has worktrees of its own';
+  if (fs.existsSync(path.join(g, 'modules'))) return 'it has submodules';
+  const busy = UNDER_WAY.find((f) => fs.existsSync(path.join(g, f)));
+  return busy ? `a git operation is under way in it (${busy})` : undefined;
+}
+
+/** What makes git look at other files than the clone's own, or look away from some: undefined when nothing does. */
+export async function lookWhy(dir: string): Promise<string | undefined> {
+  // core.worktree can name another folder: git would take that one's files.
+  const top = await git(dir, ['rev-parse', '--show-toplevel']);
+  if (norm(real(top) ?? top) !== norm(real(dir) ?? dir)) return `its git folder belongs to another folder (${top})`;
+  if ((await git(dir, ['config', '--get', 'core.sparseCheckout']).catch(() => '')) === 'true') return 'it has a sparse checkout of its own';
+  // Told to look away from a file, git would take an edited one for an unchanged one.
+  const hidden = lines(await git(dir, ['ls-files', '-v'])).find((l) => !l.startsWith('H '));
+  return hidden ? `git was told to look away from a file, or one is unmerged (${hidden})` : undefined;
+}
+
+/** Why its files stay, or undefined. No work can be lost to the removal; a clone in the middle of an edit is left alone all the same. */
+export async function judgeClone(dir: string): Promise<string | undefined> {
+  try {
+    const odd = structureWhy(dir) ?? (await lookWhy(dir));
+    if (odd) return odd;
+    const changes = lines(await git(dir, ['status', '--porcelain', '--untracked-files=normal']));
+    return changes.length ? `${changes.length} uncommitted change${changes.length === 1 ? '' : 's'}` : undefined;
+  } catch (e) {
+    return `its git state could not be read (${reason(e)})`;
+  }
+}
+
+export function cloneNote(dir: string, at: Date): string {
+  return `# This clone's checked-out files were removed to free disk space
+
+FF Factory's clean-up took them out on ${at.toISOString()} (w10337), while the clone's worker was stopped. Its git folder is
+whole: every commit, branch, stash and setting is there, and so is every file git did not track. Git shows no change, since the
+files are left out by a sparse checkout.
+
+To get the files back, from the clone's own git folder, run in this folder (${dir.replace(/\\/g, '/')}):
+
+    git sparse-checkout disable && rm -f ${CLONE_NOTE}
+
+If git then lists files as deleted, the removal was cut short: \`git checkout -- <file>\` brings each back.
+`;
+}
+
+/** Takes the unchanged tracked files out of a judged clone; the note first, so a removal cut short has its way back beside it. */
+export async function removeFiles(dir: string, at = new Date()): Promise<void> {
+  const note = path.join(dir, CLONE_NOTE);
+  fs.writeFileSync(note, cloneNote(dir, at), { flag: 'wx' });
+  try {
+    await git(dir, ['sparse-checkout', 'set', '--no-cone', `/${CLONE_NOTE}`], 10 * 60_000);
+  } catch (e) {
+    const back = await git(dir, ['sparse-checkout', 'disable'], 10 * 60_000).then(() => true, () => false);
+    if (back) fs.rmSync(note, { force: true });
+    throw e;
+  }
+}
+
+/** A clone judged lately: when it was last used then, when it was judged, and what was said of it. */
+export type CloneMemo = Map<string, { used: number; at: number; said: string }>;
+const MEMO_MS = 3600_000;
+
+export interface PausedClonesDeps {
+  root: string;
+  /** The folders holding the workers' ffa-<session> folders. */
+  tempRoots: string[];
+  /** The temp folders of stopped workers a request still waits for. */
+  paused: string[];
+  low: boolean;
+  /** Whether that folder's worker is still stopped and waited for: asked again right before each removal. */
+  still: (session: string) => boolean;
+  /** The first running process that names a folder or runs in it; throws when the processes cannot be read. */
+  user: (dir: string) => Promise<string | undefined>;
+  /** Bytes a folder's delete frees. */
+  size: (dir: string) => Promise<number>;
+  log: (line: string) => void;
+  remove: boolean;
+  now?: () => number;
+  /** No clone is begun past this time: the next pass goes on. */
+  until?: number;
+  minBytes?: number;
+  /** Kept between passes: a clone unchanged since is judged again only after an hour, and a verdict is logged once. */
+  seen?: CloneMemo;
+}
+
+/** The sessions of a list that are a worker's own folder, straight under a temp root in the install folder, with no link on the way. */
+export const workerFolders = (sessions: readonly string[], tempRoots: readonly string[], root: string) =>
+  sessions.filter((s) => /^ffa-[\w-]+$/i.test(path.basename(s)) && tempRoots.some((t) => norm(path.dirname(s)) === norm(t)) && trulyWithin(s, root) && fs.statSync(s).isDirectory());
+
+/** One pass over the stopped workers' folders. Answers what it removed (or, without `remove`, would remove). Never throws. */
+export async function sweepPausedClones(d: PausedClonesDeps): Promise<{ dir: string; bytes: number }[]> {
+  const done: { dir: string; bytes: number }[] = [];
+  const now = d.now ?? Date.now;
+  const late = () => d.until !== undefined && now() > d.until;
+  const seen: CloneMemo = d.seen ?? new Map();
+  for (const [dir] of seen) if (!fs.existsSync(path.join(dir, '.git'))) seen.delete(dir);
+  const say = (dir: string, line: string) => {
+    if (line && seen.get(dir)?.said !== line) d.log(line);
+    seen.set(dir, { used: lastUsed(dir), at: now(), said: line });
+  };
+  const settle = d.low ? PAUSED_CLONE_LOW_MS : PAUSED_CLONE_MS;
+  for (const session of workerFolders(d.paused, d.tempRoots, d.root)) {
+    if (late()) break;
+    if (!d.still(session)) continue;
+    for (const dir of await clonesIn(session)) {
+      if (late()) break;
+      try {
+        // Its note is there until its files are back.
+        if (norm(dir) === norm(session) || hasCleanSuffix(dir) || fs.existsSync(path.join(dir, CLONE_NOTE))) continue;
+        const used = lastUsed(dir);
+        const memo = seen.get(dir);
+        if (now() - used < settle || (memo && memo.used === used && now() - memo.at < MEMO_MS)) continue;
+        const files = async () => (await d.size(dir)) - (await d.size(path.join(dir, '.git')));
+        const bytes = await files();
+        if (bytes < (d.minBytes ?? PAUSED_CLONE_MIN_BYTES)) {
+          say(dir, '');
+          continue;
+        }
+        const what = (b: number) => `the checked-out files of a stopped worker's clone ${dir} (${(b / 1e9).toFixed(2)} GB)`;
+        const busy = await d.user(session);
+        const why = busy ? `a running process uses its worker's folder (${busy.slice(0, 160)})` : await judgeClone(dir);
+        if (why) {
+          say(dir, `${what(bytes)} stay: ${why}`);
+          continue;
+        }
+        if (!d.remove) {
+          say(dir, `would remove ${what(bytes)}; its git folder stays`);
+          done.push({ dir, bytes });
+          continue;
+        }
+        // Judging took a while: the worker may be back, or someone may have used the clone.
+        const user = await d.user(session);
+        const change = user ? `a running process uses its worker's folder (${user.slice(0, 160)})` : !trulyWithin(dir, d.root) ? 'a link is on its way now' : lastUsed(dir) !== used ? 'it was used meanwhile' : d.still(session) ? undefined : 'its worker was resumed';
+        if (change) {
+          say(dir, `${what(bytes)} stay: ${change}`);
+          continue;
+        }
+        await removeFiles(dir, new Date(now()));
+        const freed = bytes - (await files());
+        d.log(`removed ${what(freed)}; its git folder stays, and ${CLONE_NOTE} in it says how to get them back`);
+        done.push({ dir, bytes: freed });
+      } catch (e) {
+        d.log(`the files of ${dir} could not be judged or removed: ${reason(e)}`);
+      }
+    }
+  }
+  return done;
+}
