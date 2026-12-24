@@ -205,7 +205,7 @@ test('w5885: take --wait waits for a slot to free instead of building elsewhere,
   c.now = () => clock;
   c.sleep = (ms) => void (clock += ms);
   assert.equal(ffuSlotMain(['take', '--wait', '2'], c), 4, 'still held at the limit: exit 4, nothing built anywhere');
-  assert.match(c.said.join(''), /wake_me/);
+  assert.match(c.said.join(''), /ffu_slot: true/);
 });
 
 test("w5885: one worker, two branches: each checkout gets its own slot and target and both build at once; its own slot never counts as another worker's", async (t) => {

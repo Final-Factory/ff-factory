@@ -16,7 +16,7 @@
  * (cleanup-facts.json's `live`) and its checkout holds no work (no change, no commit missing from origin). w5885 (lothsahn:
  * "fix how stale workers held on to slots"): a holder also loses its slot once it is finished (on no open request), stopped
  * or waiting past FFU_SLOT_WAIT_GRACE_MS, or idle in it past FFU_SLOT_IDLE_MS; work it left is saved first on a rescue
- * branch (rescueWork), never dropped. A worker that finds every slot held waits (`take --wait`, or wake_me) and never builds
+ * branch (rescueWork), never dropped. A worker that finds every slot held waits (`take --wait`, or blocked_on with ffu_slot: true, w10898) and never builds
  * elsewhere. The cargo registry is the machine's, inside the install folder (w5501): every
  * slot shares one CARGO_HOME, `<root>/cache/cargo` unless one already sits inside the root (sharedCaches.ts workerCargoHome).
  * w5616: under daemon.json `sharedLock` warn or on, a sandbox worker's CARGO_HOME is its slot's own clone
@@ -65,7 +65,7 @@ import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
 import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, admissionLine, admissionNeedGB, judgeAdmission, liveAdmissionMode, pendingGB, targetSizeGB, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcDropped, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
-import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, keepPlace, lookWithoutRun, mergePlaces, readPlace, refusalKey, standingRefusal, type RefusedLook } from './ffuSlotPlaces.ts';
+import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, keepPlace, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, type RefusedLook } from './ffuSlotPlaces.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
 export const FFU_SLOTS_DIR = 'ffu-sandboxes';
@@ -1966,7 +1966,7 @@ class AllHeld extends NoFreeSlot {}
 
 /** What a worker that finds no free slot does (w5885): wait, never build elsewhere. */
 export const NO_SLOT_ADVICE =
-  'Wait for one: run `ffu-slot take --wait 9 --branch <your branch>` (it looks every 30 s and keeps your place in line, w7548), or set a wake_me check-in (15 min) and end your turn, then take again. Do not build ffu anywhere else: not in $TMPDIR, not in a clone or worktree of your own (w5885)';
+  'Wait for one: run `ffu-slot take --wait 9 --branch <your branch>` (it looks every 30 s and keeps your place in line, w7548), or call blocked_on with ffu_slot: true and end your turn: you keep your place and are resumed when a slot is yours (w10898). Push no ffu code you have not compiled. Do not build ffu anywhere else: not in $TMPDIR, not in a clone or worktree of your own (w5885)';
 
 /** w5885: the slots a session holds, the most recently used first. */
 export function heldSlots(st: FfuSlotState, session: string): FfuSlot[] {
@@ -2305,8 +2305,11 @@ function lineOf(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
     if (v === undefined) rank.set(w.session, (v = sessionPriority(d.facts, w.session)));
     return v;
   };
-  return (st.waiters ?? []).filter((w) => d.now() - t(w.seen) < WAITER_KEEP_MS).sort((a, b) => r(b) - r(a) || t(a.since) - t(b.since) || (a.session < b.session ? -1 : 1));
+  return (st.waiters ?? []).filter((w) => d.now() - t(w.seen) < WAITER_KEEP_MS || sleepsInLine(d.facts, w.session, d.now())).sort((a, b) => r(b) - r(a) || t(a.since) - t(b.since) || (a.session < b.session ? -1 : 1));
 }
+
+/** Whether a waiter in line asks for a slot now: seen lately, or asleep there until the portal resumes it (w10898); one refused for disk only while it asks. */
+const asksNow = (d: FfuSlotDeps, w: FfuWaiter): boolean => d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS || (!w.disk && sleepsInLine(d.facts, w.session, d.now()));
 
 /**
  * w8597: whether another worker asks for a slot now (`asking`: this take; else a waiter still asking in line), and one read of
@@ -2315,7 +2318,7 @@ function lineOf(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
 function contention(d: FfuSlotDeps, st: FfuSlotState, asking: boolean, never = false): SlotJudging {
   let read: { v: string[] | undefined } | undefined;
   let part: { v: string | undefined } | undefined;
-  const active = lineOf(d, st).filter((w) => w.session !== d.session && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS);
+  const active = lineOf(d, st).filter((w) => w.session !== d.session && asksNow(d, w));
   const quiet: SlotJudging = {
     procs: () => (read ??= { v: d.procs?.() }).v,
     partial: () => (part ??= { v: d.partialView?.() }).v,
@@ -2397,7 +2400,7 @@ export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState, disk = false): Ff
   // One at its own cap (FFU_SLOTS_PER_WORKER) could take none of them, so it holds none back.
   // w8597 (review): one not in line yet goes in by its priority, so only the waiters of a priority at least its own are ahead
   const mine = me < 0 ? sessionPriority(d.facts, d.session) : 0;
-  return (me < 0 ? line.filter((w) => sessionPriority(d.facts, w.session) >= mine) : line.slice(0, me)).filter((w) => w.session !== d.session && !!w.disk === disk && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
+  return (me < 0 ? line.filter((w) => sessionPriority(d.facts, w.session) >= mine) : line.slice(0, me)).filter((w) => w.session !== d.session && !!w.disk === disk && asksNow(d, w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
 }
 
 /**
@@ -2481,7 +2484,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
         return !!why;
       };
       // fifth review: while a worker with no slot asks, a slot freed on the contended limits is its, not another's second
-      const noSlotWaits = lineOf(d, st).some((w) => w.session !== d.session && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS && heldSlots(st, w.session).length === 0);
+      const noSlotWaits = lineOf(d, st).some((w) => w.session !== d.session && asksNow(d, w) && heldSlots(st, w.session).length === 0);
       const forOthers = (s: FfuSlot) => held.length > 0 && noSlotWaits && !s.holder && !!s.freedContended;
       // seventh review (a whole-view take, under the lease or on macOS, skipped the sweep's pairing): the same pairing here, and
       // never a slot of a holder above this taker's priority on the shorter limits
@@ -3152,7 +3155,7 @@ export const recordedCargoHome = (d: Pick<FfuSlotDeps, 'root' | 'cargoHome' | 'm
 
 export const USAGE = `usage: ffu-slot take [--branch <b>] [--base <b>] [--wait <minutes>] | where [--branch <b>] | release [--branch <b> | --slot <id>] | list [--json] | sweep
   take: eval "$(ffu-slot take --branch <your branch>)" gives you an ffu checkout with a warm cargo target (FFU_DIR, CARGO_TARGET_DIR) and cds into it
-    exit 4: no slot is free; --wait <minutes> waits for one. Never build ffu elsewhere: wait, or end your turn with wake_me and take again
+    exit 4: no slot is free; --wait <minutes> waits for one. Never build ffu elsewhere: wait, or call blocked_on with ffu_slot: true, end your turn and take when resumed
     exit 5: refused to an agent outside the worker fences (w5870): build in a clone in your own temp folder, as the message says
     a second branch gets a second slot of its own (its own checkout and target), up to ${FFU_SLOTS_PER_WORKER} per worker; never two checkouts in one target
   where: the same lines for the slot you hold on --branch, else the one you used last (exit 1 if none)

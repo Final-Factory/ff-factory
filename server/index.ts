@@ -1874,6 +1874,7 @@ const blockerWatch = new BlockerWatch({
   // worker again, on that token or another; any other account when its meters are clear.
   usageClear: (account) => ownerPoolServes(account) ?? accountClear(account),
   disk: (id) => machines.diskRoom(id),
+  ffuSlot: (id, session) => agents.ffuSlotTurn(id, session),
   nightlyAt: () => nightlyAt,
   room: () => agents.roomNow(),
   roomFacts: () => agents.roomFacts(),

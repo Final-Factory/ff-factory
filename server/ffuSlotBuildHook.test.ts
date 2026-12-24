@@ -248,7 +248,7 @@ test('w5920: a slotless worker is refused and told to wait for a slot; a holder 
   const r = checkFfuBuildOutsideSlot('cd "$TMPDIR/ffu" && cargo test --workspace', path.join(m.root, 'sandboxes', 'x'), m.ctx);
   assert.match(r ?? '', /^w5920: refused: `cargo test --workspace` builds ffu outside an ffu slot/);
   assert.match(r ?? '', /ffu-slot take --wait 9 --branch <your branch>/);
-  assert.match(r ?? '', /wake_me/);
+  assert.match(r ?? '', /ffu_slot: true/);
   assert.match(r ?? '', /Never build ffu in your temp folder/);
   const holder = machine(t, { holder: 'aaaa1111' });
   assert.equal(checkFfuBuildOutsideSlot('cd "$TMPDIR/ffu" && cargo test', undefined, holder.ctx), undefined, 'a holder: ffuTargetGuard covers its temp target');

@@ -32,6 +32,8 @@ export const BLOCKER_STUCK_MS: Record<WorkBlockerKind, number | undefined> = {
   worker: DAY,
   // w3338: a sandbox volume low for a day is past its clean-up passes and clean-up workers: worth a person's look.
   disk: DAY,
+  // w10898: a day in line for a build slot is worth a person's look at that computer.
+  ffuslot: DAY,
 };
 
 /**
@@ -242,6 +244,8 @@ export function blockerName(b: Pick<WorkBlocker, 'kind' | 'ref' | 'on' | 'until'
       return `worker ${b.ref}'s part`;
     case 'disk':
       return `disk space on ${b.ref ?? 'its machine'}`;
+    case 'ffuslot':
+      return `an ffu build slot on ${b.ref ?? 'its machine'}`;
   }
 }
 
@@ -385,6 +389,7 @@ export const BLOCKER_KIND_HELP: Record<WorkBlockerKind, string> = {
   steam: 'a pair run that needs Steam (w2459; no ref): fewer computers than its legs are signed in to Steam with different accounts; clears when enough are (FF Factory sets it itself when such a pair is filed or queued)',
   worker: "another worker of the same request (w2476; ref: its session id): clears when it says DONE for its part or stops with a final report (no still-open line); FF Factory sets it from a stopped worker's report that waits on it",
   disk: `free disk space (ref: a machine id; w3338): clears ${DISK_RESUME_MARGIN_GB} GB above its warning line; refused if above it`,
+  ffuslot: 'an ffu build slot on its worker\'s computer (w10898; ref: the machine id): clears when one is that worker\'s to take, in line order; only the worker sets it (blocked_on ffu_slot)',
 };
 
 export interface BlockerFacts {
@@ -438,6 +443,8 @@ export interface BlockerFacts {
   workerEnded?: (sessionId: string, since: number, workId: string) => string | undefined;
   /** w3338: a machine's sandbox volume, its free bytes and its warning line (disk_warn_gb); undefined when unknown. */
   disk?: (machineId: string) => { freeBytes: number; warnGB: number } | undefined;
+  /** w10898: whether an ffu build slot on a machine is this worker's to take now (server/ffuSlotWait.ts slotTurn). */
+  ffuSlot?: (machineId: string, session: string) => { ready: boolean; why: string };
 }
 
 /**
@@ -571,6 +578,14 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       const above = diskAboveLine(b.ref ?? 'its machine', d);
       if (above) return { state: 'clear', why: above };
       return late(`${b.ref} has ${free.toFixed(0)} GB free, under ${need} GB (its warning line ${d.warnGB} GB + ${DISK_RESUME_MARGIN_GB})`);
+    }
+    case 'ffuslot': {
+      if (b.ref && f.online?.(b.ref) === false) return late(`${b.ref} is offline`);
+      if (b.ref && f.paused?.(b.ref)) return late(`${b.ref} is paused from its tray app`);
+      const setter = gateSetter(b);
+      const turn = b.ref && setter ? f.ffuSlot?.(b.ref, setter) : undefined;
+      if (!turn) return late(`whether an ffu build slot on ${b.ref ?? 'its machine'} is free is not known yet`);
+      return turn.ready ? { state: 'clear', why: turn.why } : late(turn.why);
     }
     case 'usage': {
       // w1126: whichever comes first, the pool having room again (each usage poll moves it) or the hold's own end (`until`,
@@ -862,7 +877,8 @@ export function prRefOf(text: string): string | undefined {
 export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | 'on' | 'holder' | 'what'>, self: string, f: Pick<BlockerFacts, 'now' | 'work' | 'online' | 'disk'>): string | undefined {
   if (!b.what.trim()) return 'say what it waits for (blocker.what), e.g. "w633\'s timing table"';
   // w1089: capacity is Queued, never Blocked on a time (w1084 to w1088 sat "blocked until 04:35" for a free sandbox).
-  const capacity = capacityBlockProblem(b.what, 'dispatcher');
+  // w10898: a worker's place in the ffu slot line is the one capacity wait it declares itself.
+  const capacity = b.kind === 'ffuslot' ? undefined : capacityBlockProblem(b.what, 'dispatcher');
   if (capacity) return capacity;
   const until = b.until ? Date.parse(b.until) : undefined;
   if (b.until && !Number.isFinite(until)) return `blocker.until "${b.until}" is not a time (ISO, e.g. 2026-10-08T06:00:00Z)`;
@@ -905,6 +921,8 @@ export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | '
       const t = f.work(self);
       return b.ref && t && onRequest(t, b.ref) ? undefined : `blocker.ref: a worker's session id on ${self} (w2476)`;
     }
+    case 'ffuslot':
+      return b.ref ? undefined : 'blocker.ref: the machine id';
     case 'disk':
       if (!b.ref) return 'blocker.ref: the machine id';
       if (f.online && f.online(b.ref) === undefined) return `no machine "${b.ref}"`;

@@ -47,7 +47,7 @@ export function capacityBlockProblem(text: string | undefined, who: 'dispatcher'
   if (!capacityWaitIn(text)) return undefined;
   return who === 'dispatcher'
     ? `"${(text ?? '').trim().slice(0, 120)}" is a wait for capacity (a free sandbox, slot, editor, RAM or computer), and that is Queued, never Blocked on a time or a thing: use decide_work queue (needs: the computers that can take it, when only some can). The queue places it on the first place that frees, in order; it is not a time you can guess. A computer with room that is held for someone (config placement.hold) is named in the Queued reason by itself.`
-    : `"${(text ?? '').trim().slice(0, 120)}" is a wait for capacity (a free sandbox, slot, editor or RAM). That is Queued, not Blocked, and FF Factory queues it by itself: a message to you waits in the send queue for a free place and the ledger shows Queued. Do not call blocked_on for it, and do not poll with wake_me: end your turn with your report. blocked_on is for other requests, pull requests and deploys.`;
+    : `"${(text ?? '').trim().slice(0, 120)}" is a wait for capacity (a free sandbox, slot, editor or RAM). That is Queued, not Blocked, and FF Factory queues it by itself: a message to you waits in the send queue for a free place and the ledger shows Queued. Do not call blocked_on for it, and do not poll with wake_me: end your turn with your report. blocked_on is for other requests, pull requests and deploys, and with ffu_slot: true for an ffu build slot.`;
 }
 
 /** Whether `repo` ("owner/name" or a github.com link) is the game's repository, by its name. */
@@ -531,8 +531,8 @@ export const FFU_NEW_SLOT_MIN_FREE_GB = 40;
  * within FFU_WAITER_ACTIVE_MS of the report, as the slot line itself counts them (machine/ffuSlots.ts waitersAhead): a waiter
  * keeps its place 30 minutes after it last asked, and on 2026-12-23 such rows kept m3 from new FFU work with 4 slots and 47 GB free.
  */
-const waiterAsking = (r: FfuSlotsReport, w: { seen: string }): boolean => Date.parse(r.at) - (Date.parse(w.seen) || 0) < FFU_WAITER_ACTIVE_MS;
-const diskWaiterAsking = (r: FfuSlotsReport): boolean => !!r.waiters?.some((w) => w.disk && waiterAsking(r, w));
+export const ffuWaiterAsking = (r: FfuSlotsReport, w: { seen: string }): boolean => Date.parse(r.at) - (Date.parse(w.seen) || 0) < FFU_WAITER_ACTIVE_MS;
+const diskWaiterAsking = (r: FfuSlotsReport): boolean => !!r.waiters?.some((w) => w.disk && ffuWaiterAsking(r, w));
 
 /**
  * w10337: why the FFU builds already started on a computer leave no room for one more, or undefined: its free space less what
@@ -597,7 +597,7 @@ export const keptFfuReport = (now: FfuSlotsReport | undefined, last: FfuSlotsRep
  * FFU_PLACED_GRACE_MS before it (w10397: counting only those after it forgot each one at the next report, 2 minutes later,
  * so 17 workers were sent to lothdesktop's 4 slots in 20 minutes), and those asking for one in it.
  *
- * w10337: not one that gave its slot back since it started (`released`), nor one in line that stopped asking (waiterAsking).
+ * w10337: not one that gave its slot back since it started (`released`), nor one in line that stopped asking (ffuWaiterAsking).
  * The daemon asks for a slot for each ffu worker it starts, so one resumed only to read its CI and refused then stayed in line,
  * and counted here, for 30 minutes: on m3, 2026-12-24 06:47Z, 14 GB was kept for one that had finished at 06:27Z.
  */
@@ -608,7 +608,7 @@ export function ffuComing(r: FfuSlotsReport | undefined, workers: readonly { id:
   const gaveBack = new Set(r.released ?? []);
   const coming = new Set([
     ...workers.filter((w) => Date.parse(w.createdAt) > from && !gaveBack.has(w.id)).map((w) => w.id),
-    ...(r.waiters ?? []).filter((w) => waiterAsking(r, w)).map((w) => w.session),
+    ...(r.waiters ?? []).filter((w) => ffuWaiterAsking(r, w)).map((w) => w.session),
   ]);
   return [...coming].filter((id) => !holders.has(id));
 }
