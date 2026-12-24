@@ -1951,7 +1951,9 @@ renamed first, so one with an open file is skipped.
 
 **A lock a dead editor left** (w10337, `server/staleLock.ts`): `Temp/UnityLockfile` alone no longer keeps a project's stale
 cache entries. It counts as stale when the running processes could be read, no Unity process names the project, no editor runs
-without naming one, and `Temp` was not written for 24 h; any doubt keeps it held. For now
+without naming one, and `Temp` was not written for 24 h; any doubt keeps it held. The scene-archive rule goes by the same
+verdict, in the plan and with a fresh process list right before each removal, under its own `sceneArchives` setting (w10378:
+biscuit's slot1 kept 18.95 GiB of old archives behind a dead editor's lock, 2026-12-23). For the other stale entries, for now
 the pass only logs `Unity lock looks stale` and keeps the entries, until those lines were read; `ffuFloorMode` `"off"` reads the
 file alone, as before. The last-resort rule that takes a project's caches whole still goes by the file.
 

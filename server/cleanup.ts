@@ -7,7 +7,7 @@ import type { CleanupPolicy } from './config.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from '../shared/types.ts';
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
-import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
+import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
 import { removeTree, renameAway } from './renameAway.ts';
 import { lockVerdict } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
@@ -1530,6 +1530,7 @@ export async function planCleanup(opts: {
   /**
    * w10337: judge a Unity project's lock by the running processes' command lines too, for its stale cache entries (never for
    * the last-resort rule that takes the caches whole). `on` acts on a stale lock, `warn` says so and leaves it as before.
+   * The scene archives (w10378) go by the verdict in either mode: their own rule is warn-first (`sceneArchives`).
    */
   staleLock?: { mode: 'warn' | 'on'; cmds: () => Promise<string[] | undefined>; log: (line: string) => void };
 }): Promise<CleanupItem[]> {
@@ -1552,10 +1553,10 @@ export async function planCleanup(opts: {
     }
     // An editor or a batchmode build has the project open while Temp/UnityLockfile exists: its caches are not ours.
     if (rule.unityIdle && fs.existsSync(path.join(path.dirname(rule.dir), 'Temp', 'UnityLockfile'))) {
-      if (!opts.staleLock || !(rule.staleCacheEntries || rule.idleJitEntries)) continue;
+      if (!opts.staleLock || !(rule.staleCacheEntries || rule.idleJitEntries || rule.supersededArchives)) continue;
       const v = await lockVerdict(path.dirname(rule.dir), await opts.staleLock.cmds().catch(() => undefined), now);
       if (v && !v.stale) continue;
-      if (v && opts.staleLock.mode === 'warn') {
+      if (v && opts.staleLock.mode === 'warn' && !rule.supersededArchives) {
         opts.staleLock.log(`clean-up: ${path.dirname(rule.dir)}'s Unity lock looks stale (${v.why}); its stale caches stay under "warn" (w10337)`);
         continue;
       }
@@ -1639,15 +1640,28 @@ export async function planCleanup(opts: {
 
 /**
  * runCleanup's re-check for superseded scene archives (w10378), right before each one goes: kept once `short` says free space is
- * back, or when an editor, a build or a new build record needs it since the plan. Unreadable free space keeps it.
+ * back, or when an editor, a build or a new build record needs it since the plan. Unreadable free space keeps it. `cmds` reads
+ * the running processes' command lines now, so a lock a dead editor left does not count as an open project; without it the lock
+ * file alone keeps the archive. One listing serves the archives looked at in the next LISTING_MS: on a busy Windows computer one can
+ * take a minute. An editor that starts meanwhile writes its Temp, which is read each time (lockVerdict).
  */
 const SPACE_BACK = 'free space is no longer short';
-export function sceneArchiveBusyNow(short: () => Promise<boolean | undefined>): (it: CleanupItem) => Promise<string | undefined> {
+const LISTING_MS = 15_000;
+export function sceneArchiveBusyNow(short: () => Promise<boolean | undefined>, cmds?: () => Promise<string[] | undefined>): (it: CleanupItem) => Promise<string | undefined> {
+  let listing: { at: number; cmds: string[] | undefined } | undefined;
+  const listed = async () => {
+    if (!listing || Date.now() - listing.at > LISTING_MS) {
+      const c = await cmds!().catch(() => undefined);
+      listing = { at: Date.now(), cmds: c };
+    }
+    return listing.cmds;
+  };
   return async (it) => {
     if (it.archiveAt === undefined) return undefined;
     const s = await short();
     if (s !== true) return s === false ? SPACE_BACK : 'free space could not be read';
-    return archiveHeld(it.path);
+    if (!cmds) return archiveHeld(it.path);
+    return archiveHeld(it.path, async (project) => (projectOpen(project) ? lockVerdict(project, await listed()) : undefined));
   };
 }
 

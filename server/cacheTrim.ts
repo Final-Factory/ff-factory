@@ -309,13 +309,14 @@ const NO_ARCHIVE = '0'.repeat(32);
 /**
  * The folder of a project's scene archives, or undefined when it is not there or a link or junction on the way (the project itself,
  * Library, EntitySceneBundles, ContentArchives) leads elsewhere: its files are then another folder's, not this sandbox's.
+ * The system resolves the path (`native`): Node's own realpath passes over a junction a Low-integrity process made (fsLink.ts).
  */
 function sceneArchivesDir(project: string): string | undefined {
   const dir = path.join(project, 'Library', SCENE_ARCHIVES);
   const key = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
   try {
-    const want = path.join(fs.realpathSync(path.dirname(project)), path.basename(project), 'Library', SCENE_ARCHIVES);
-    return key(fs.realpathSync(dir)) === key(want) ? dir : undefined;
+    const want = path.join(fs.realpathSync.native(path.dirname(project)), path.basename(project), 'Library', SCENE_ARCHIVES);
+    return key(fs.realpathSync.native(dir)) === key(want) ? dir : undefined;
   } catch {
     return undefined;
   }
@@ -366,11 +367,13 @@ export async function supersededArchives(project: string): Promise<(StaleEntry &
 
 /**
  * Asked right before an archive goes: why it stays after all, or undefined. An editor or a build may have opened the project, or
- * a build may have named the archive again, since the plan.
+ * a build may have named the archive again, since the plan. `lock` judges the project's Temp/UnityLockfile by the running
+ * processes (staleLock.ts lockVerdict: undefined without one); without `lock` the file alone keeps the archive.
  */
-export function archiveHeld(archive: string): string | undefined {
+export async function archiveHeld(archive: string, lock?: (project: string) => Promise<{ stale: boolean; why: string } | undefined>): Promise<string | undefined> {
   const project = path.resolve(path.dirname(archive), '..', '..', '..');
-  if (projectOpen(project)) return 'an editor or build has the project open (Temp/UnityLockfile)';
+  const v = lock ? await lock(project) : projectOpen(project) ? { stale: false, why: 'Temp/UnityLockfile' } : undefined;
+  if (v && !v.stale) return `an editor or build has the project open (${v.why})`;
   const dir = sceneArchivesDir(project);
   if (!dir) return 'its folder is gone, or a link leads elsewhere';
   const refs = referencedArchives(dir);
