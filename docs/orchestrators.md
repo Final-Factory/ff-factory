@@ -3749,8 +3749,8 @@ made itself is signed in (`Auth.actAs`).
 
 Examples, as Ben's orchestrator calls them on his words:
 
-- Lend his Claude sign-in to Wingman (Vault, "Your Claude sign-in in your projects"):
-  `portal_action {method: "PUT", path: "/api/vault/lending", body: {project: "wingman", on: true}}`.
+- Leave Wingman out of his Claude and Google sign-ins (Vault, "Your Claude and Google sign-ins in the projects"; on by default):
+  `portal_action {method: "PUT", path: "/api/vault/lending", body: {project: "wingman", on: false}}`.
 - Kyle's set-password link (Projects & People, "Link"): `portal_action {method: "POST", path: "/api/admin/people/kyled/link"}`.
 - A new login on Wingman: `portal_action {method: "POST", path: "/api/admin/people", body: {username: "...", displayName: "...", projects: {wingman: "member"}}}`.
 

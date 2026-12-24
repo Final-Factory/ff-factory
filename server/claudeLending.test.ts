@@ -157,10 +157,17 @@ test("lending (w10805): default-ON across projects with explicit opt-out, admin 
   l.set('ben', 'wingman', false);
   assert.deepEqual(names(wingman), ['loth-1', 'scott-1']);
   assert.equal(new ClaudeLending(dir).choice('ben', 'wingman'), false, 'kept on disk');
-  assert.equal(l.lends(p, 'ben', 'wingman'), false, 'explicitly opted out');
+  assert.equal(l.lends('ben', 'wingman'), false, 'explicitly opted out');
+  // w10948: an owner leaves out a project they hold no role in: their shared entry stops going there, nobody else's.
+  pools.lothsahn!.push(lent('l2', 'loth-shared', F, { owner: 'lothsahn', share: 'anyone' }));
+  const legal = { id: 'legal', remote: true };
+  assert.deepEqual(names(legal), ['vault-ben-1', 'loth-shared']);
+  l.set('lothsahn', 'legal', false);
+  assert.equal(l.lends('lothsahn', 'legal'), false);
+  assert.deepEqual(names(legal), ['vault-ben-1']);
   l.set('ben', 'wingman', undefined);
   assert.equal(l.choice('ben', 'wingman'), undefined, 'back to the default');
-  assert.equal(l.lends(p, 'ben', 'wingman'), true, 'the default is on (w10805)');
+  assert.equal(l.lends('ben', 'wingman'), true, 'the default is on (w10805)');
 });
 
 test('the cell checks the body: entries, their fields and their count', () => {
