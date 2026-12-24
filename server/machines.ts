@@ -2492,6 +2492,15 @@ export class MachineManager {
   }
 
   /**
+   * w10898: whether `s` is mid-turn or its turn is on its way: sent and not yet reported by its daemon, or a new worker's first
+   * message held in the send queue. Its status alone says "stopped" until that report. On 2026-12-24 from 16:12:42 to 16:13:18Z
+   * seven FFU workers went to biscuit's 3 build slots, each start reading the ones seconds before it as not there.
+   */
+  turnComing(s: SessionHandle): boolean {
+    return isMidTurn(s.info) || this.isStarting(s) || (!s.info.turns && this.sessions.hasQueued(s.info.id));
+  }
+
+  /**
    * Why an agent of this kind may never start outside a sandbox on `m`, or undefined: every worker runs in a sandbox
    * (w536, Lothsahn on 2026-10-06: "Can't we get rid of this code so the settings doesn't matter?"), since a main clone
    * is a person's own or the base its sandboxes are worktrees of. Standing agents work in their own folder and are
