@@ -185,6 +185,11 @@ export async function runOf(gh: Runner, c: RepoCi, run: number): Promise<Actions
   return ghJson<ActionsRun>(gh, [`repos/${c.repo}/actions/runs/${run}`]);
 }
 
+/** w10845: the runs of one commit, finished ones too. */
+export async function runsOfHead(gh: Runner, c: RepoCi, head: string): Promise<ActionsRun[]> {
+  return (await ghJson<{ workflow_runs?: ActionsRun[] }>(gh, ['-X', 'GET', `repos/${c.repo}/actions/runs?head_sha=${head}&per_page=30`])).workflow_runs ?? [];
+}
+
 /** A job's whole log (plain text; gh refuses its escape sequences unless told they are fine). */
 export async function jobLog(gh: Runner, c: RepoCi, job: number): Promise<string> {
   const r = await gh('gh', ['api', '--allow-escape-sequences', `repos/${c.repo}/actions/jobs/${job}/logs`]);

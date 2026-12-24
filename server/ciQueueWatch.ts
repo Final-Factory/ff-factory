@@ -2,10 +2,10 @@
 // once a minute a repo: read the repo's unfinished runs and the org's runners, order FF Factory's own waiting PR gate runs
 // (requests Blocked on CI there) by priority and age, hold back (cancel) the queued ones past the free runners, and admit
 // held-back ones as runners free, on today's trunk. Never throws; a failed read does nothing this look (fail open).
-import type { CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
+import type { CiQueueCancel, CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
 import type { Runner } from './githubTokens.ts';
-import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_BUDGET_PER_LOOK, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, QUEUE_LOOK_MS, cancelOf, ciEarlyConflictFrontLimit, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, needsPool, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand } from './ciQueue.ts';
-import { REPO_CI, behindTrunk, cancelRun, orgRunners, prFilePaths, prHead, prMergeable, prOfRun, rerunRun, reservedRunners, runJobs, runOf, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
+import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_BUDGET_PER_LOOK, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, QUEUE_LOOK_MS, cancelOf, ciEarlyConflictFrontLimit, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, needsPool, heldSinceOf, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing } from './ciQueue.ts';
+import { REPO_CI, behindTrunk, cancelRun, orgRunners, prFilePaths, prHead, prMergeable, prOfRun, rerunRun, reservedRunners, runJobs, runOf, runsOfHead, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
 import { isRevertBranch } from './trunkHold.ts';
 
 /** One request's CI wait on a pull request of a queue repo, as the ledger has it. */
@@ -21,6 +21,8 @@ export interface CiQueueWait {
   trunkFix?: boolean;
   /** w10234: in-flight pre-merge freshness recheck: never cancelled/re-queued by the queue. */
   recheck?: boolean;
+  /** w10845: what the blocker watch last read of it, as the ledger keeps it (it outlives the queue's own state). */
+  lastRead?: string;
 }
 
 export interface CiQueueLedger {
@@ -67,7 +69,10 @@ const iso = (t: number) => new Date(t).toISOString();
 export class CiQueueWatch {
   private lastLook = new Map<string, number>();
   private busy = false;
-  private readonly startedAt: number;
+  /** w10845: the looks of each repo that failed in a row (fail open once they did for QUEUE_STALE_MS). */
+  private failing = new Map<string, QueueFailing>();
+  /** w10845: the repos whose saved state this process has checked against the ledger's CI waits (once, at its first look). */
+  private checked = new Set<string>();
   /** The newest order per repo, refs first to last, for a wait's place. */
   private orders = new Map<string, QueueCand[]>();
   /** The runners reserved from pull requests per repo, and when they were read. */
@@ -86,7 +91,6 @@ export class CiQueueWatch {
 
   constructor(d: CiQueueWatchDeps) {
     this.d = d;
-    this.startedAt = this.now();
   }
 
   private now() {
@@ -111,7 +115,10 @@ export class CiQueueWatch {
         this.lastLook.set(c.repo, now);
         try {
           await this.look(c);
+          this.failing.delete(c.repo);
+          this.checked.add(c.repo);
         } catch (e) {
+          this.failing.set(c.repo, { since: this.failing.get(c.repo)?.since ?? now, last: now });
           this.log(`${c.repo}: ${(e as Error).message}`);
         }
       }
@@ -122,18 +129,18 @@ export class CiQueueWatch {
 
   /**
    * The text a CI wait on `ref` at `head` reads instead of its run's cancel (or its missing run, once admitted), or undefined:
-   * not held back, or the queue has not looked lately (fail open: the cancel then reads as a cancel and wakes its worker).
+   * not held back, or the queue's looks keep failing (fail open: the cancel then reads as a cancel and wakes its worker).
    */
   hold(ref: string, head: string | undefined, read: { cancelled?: true; none?: boolean; done: boolean } | undefined): string | undefined {
     const c = this.repos().find((x) => ref.toLowerCase().startsWith(`${x.repo.toLowerCase()}#`));
     if (!c || c.queue.mode !== 'on') return undefined;
     const s = this.d.ledger.getCiQueue(c.repo);
-    if (!queueAlive(s, this.now(), this.startedAt)) return undefined;
+    if (!queueAlive(this.failing.get(c.repo))) return undefined;
     const order = (this.orders.get(c.repo) ?? []).map((x) => x.ref);
     const p = placeOf(s, ref, head, order.length ? order : undefined);
     if (!p) {
       // w10624: no entry, but the queue cancelled this very run (its wait went and was set again): the next look re-queues it.
-      const x = read?.cancelled && cancelOf(s, ref, head);
+      const x = read?.cancelled && (cancelOf(s, ref, head) ?? this.lostHold(c, s, ref, head));
       return x ? heldBackText(ref, { place: order.length + 1, of: order.length + 1, entry: entryOf(x) }) : undefined;
     }
     if (p.entry.conflict) return undefined;
@@ -152,7 +159,7 @@ export class CiQueueWatch {
     const c = this.repos().find((x) => ref.toLowerCase().startsWith(`${x.repo.toLowerCase()}#`));
     if (!c || c.queue.mode !== 'on') return undefined;
     const s = this.d.ledger.getCiQueue(c.repo);
-    if (!queueAlive(s, this.now(), this.startedAt)) return undefined;
+    if (!queueAlive(this.failing.get(c.repo))) return undefined;
     const order = (this.orders.get(c.repo) ?? []).map((x) => x.ref);
     const p = placeOf(s, ref, head, order.length ? order : undefined);
     if (!p) {
@@ -161,6 +168,44 @@ export class CiQueueWatch {
     }
     if (p.entry.conflict || p.entry.admittedAt) return undefined;
     return heldBackText(ref, p);
+  }
+
+  /**
+   * w10845: until this process's first good look has checked the saved state, a wait the ledger last read as held back is
+   * taken as held back though the state has no trace of it (it was lost across the restart): restoreLost puts it back.
+   */
+  private lostHold(c: RepoCi, s: CiQueueState | undefined, ref: string, head: string | undefined): CiQueueCancel | undefined {
+    if (!head || this.checked.has(c.repo)) return undefined;
+    const w = this.lost(c, s).find((x) => x.w.ref.toLowerCase() === ref.toLowerCase() && sameSha(x.w.head!, head));
+    return w && { ref: w.w.ref, head, run: 0, since: w.since, at: iso(this.now()) };
+  }
+
+  /** The waits the ledger last read as held back that the queue's state knows nothing of, with since when they were. */
+  private lost(c: RepoCi, s: CiQueueState | undefined): { w: CiQueueWait; since: string }[] {
+    return this.d.ledger.ciQueueWaits(c.repo).flatMap((w) => {
+      const since = heldSinceOf(w.lastRead, w.at);
+      const known = s?.entries.some((e) => e.ref.toLowerCase() === w.ref.toLowerCase()) || cancelOf(s, w.ref, w.head);
+      return since && w.head && !known ? [{ w, since }] : [];
+    });
+  }
+
+  /**
+   * w10845: the guard at a process's first look. The ledger's CI waits, not the queue's saved state, say what was held back
+   * before the restart: a wait last read as held back that the state lost is remembered as the queue's cancel again (its
+   * run read from GitHub), and the look puts it back at its old place. A GitHub error throws: the look fails, the waits stay
+   * held (lostHold), and the next look tries again.
+   */
+  private async restoreLost(gh: Runner, c: RepoCi, s: CiQueueState, now: number): Promise<void> {
+    const lost = this.lost(c, s);
+    let back = 0;
+    for (const { w, since } of lost) {
+      const runs = (await runsOfHead(gh, c, w.head!)).filter((r) => r.event === 'pull_request' && workflowOf(r) === c.gateWorkflow);
+      const run = runs.sort((a, b) => b.id - a.id)[0];
+      if (run?.status !== 'completed' || run.conclusion !== 'cancelled') continue;
+      s.cancelled!.push({ ref: w.ref, head: w.head!, run: run.id, since, at: iso(now) });
+      back++;
+    }
+    if (lost.length) this.log(`WARNING: ${c.repo}: ${lost.length} waits were held back before the restart and are not in the saved queue; ${back} put back from the ledger's CI waits`);
   }
 
   /** w10758: consume PR refs whose in-progress gate run finished since the last look (so BlockerWatch merges them immediately). */
@@ -217,6 +262,7 @@ export class CiQueueWatch {
     // w10624: the runs the queue cancelled, kept past their entry until they run again.
     s.cancelled = (prev?.cancelled ?? []).filter((x) => now - Date.parse(x.at) < CANCEL_MEMORY_MS && !running(x.head));
     // A held-back run that is running was started by someone else, or its cancel never landed: nothing is held back.
+    if (!dry && !this.checked.has(c.repo)) await this.restoreLost(gh, c, s, now);
     s.entries = s.entries.filter((e) => e.admittedAt || !running(e.head));
     for (const e of s.entries) {
       if (e.admittedAt || e.conflict) continue;

@@ -504,22 +504,32 @@ export class BlockerWatch {
       const gateSetAt = new Map<string, number>();
       for (const w of blocked) for (const g of gatesOf(w)) if (g.kind === 'pr' && g.ref) gateSetAt.set(g.ref.toLowerCase(), Math.max(gateSetAt.get(g.ref.toLowerCase()) ?? 0, Date.parse(g.at) || 0));
       this.mergedThisLook.clear();
+      // w10845: at most a fifteenth of the held-back waits are read a look, so each is still read about every 15 min. After
+      // a restart none has been read yet, and reading them all in one look took it 10 min (2026-12-24, 02:28Z to 02:37Z).
+      const heldBack = new Map<string, string>();
+      if (scaleMode !== 'off')
+        for (const w of blocked)
+          for (const g of gatesOf(w)) {
+            const text = g.kind === 'ci' && g.ref ? this.d.ciQueue?.isHeldBack?.(g.ref, g.head) : undefined;
+            if (text) heldBack.set(ciKey(g.ref!, g.head), text);
+          }
+      let heldReadsLeft = Math.ceil(heldBack.size / (HELD_BACKSTOP_MS / EVERY_MS));
       for (const w of blocked) {
         for (const g of gatesOf(w)) {
           if (!g.ref) continue;
           // w10758: when a CI gate is held back by FF Factory's CI queue (cancelled while queued, not yet admitted),
           // skip per-PR GitHub API polling (with a 15-min backstop read) so 100-500 waiting PRs never exhaust the
           // 5000/hr GitHub REST limit. Active (non-held) PRs still poll every tick/30s for immediate merge on green.
-          if (g.kind === 'ci' && scaleMode !== 'off') {
-            const heldText = this.d.ciQueue?.isHeldBack?.(g.ref, g.head);
-            if (heldText) {
-              const key = ciKey(g.ref, g.head);
-              const lastRead = this.ciSeen.get(key)?.at ?? 0;
-              if (lastRead > 0 && this.now() - lastRead < HELD_BACKSTOP_MS) {
-                if (!ci.has(key)) ci.set(key, { done: false, text: heldText, ...(g.head ? { head: g.head } : {}) });
+          if (g.kind === 'ci') {
+            const key = ciKey(g.ref, g.head);
+            const heldText = heldBack.get(key);
+            if (heldText && !ci.has(key)) {
+              if (this.now() - (this.ciSeen.get(key)?.at ?? 0) < HELD_BACKSTOP_MS || heldReadsLeft <= 0) {
+                ci.set(key, { done: false, text: heldText, ...(g.head ? { head: g.head } : {}) });
                 continue;
               }
-            }
+              heldReadsLeft--;
+            } else if (heldText) continue;
           }
           // A pull request several requests wait on is read once, on the first one's person's token.
           // w907: its head and mergeability, for a ci gate and for a pr gate its worker set itself. Read first (w3758): the

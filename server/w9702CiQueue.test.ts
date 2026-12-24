@@ -15,7 +15,7 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_FRONT_DEFAULT, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, RECHECK_ALONE_MS, ciEarlyConflictFrontLimit, ciQueueConflictsMode, ciQueueScaleMode, heldBackText, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
+import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_FRONT_DEFAULT, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, RECHECK_ALONE_MS, ciEarlyConflictFrontLimit, ciQueueConflictsMode, ciQueueScaleMode, heldBackText, heldSinceOf, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
 import { repoCi, type ActionsRun, type ActionsRunner } from './repoCi.ts';
 import { gatesOf } from '../shared/blockers.ts';
 import type { Runner } from './githubTokens.ts';
@@ -92,11 +92,12 @@ test('w9702 pool: online runners carrying every label of the gate, and the idle 
   assert.deepEqual(poolOf(rs, ['FFGitHubRunners']), { online: 1, idle: 1 });
 });
 
-test('w9702 fail open: a queue that has not looked for 10 min holds nothing back, but for 10 min after the portal starts', () => {
+test('w9702 fail open: a queue holds until its looks failed for an hour; how old its last look is says nothing (w10845)', () => {
   const s = { entries: [{ ref: `${FFU}#5`, head: 'abc', run: 1, since: at(0), why: 'queue' }], lookedAt: at(0) };
-  assert.equal(queueAlive(s, T0 + QUEUE_STALE_MS - 1, 0), true);
-  assert.equal(queueAlive(s, T0 + QUEUE_STALE_MS, 0), false);
-  assert.equal(queueAlive(s, T0 + 3 * QUEUE_STALE_MS, T0 + 3 * QUEUE_STALE_MS - MIN), true);
+  assert.equal(queueAlive(undefined), true);
+  assert.equal(queueAlive({ since: T0, last: T0 }), true, 'one failed look, however late it is judged');
+  assert.equal(queueAlive({ since: T0, last: T0 + QUEUE_STALE_MS - 1 }), true);
+  assert.equal(queueAlive({ since: T0, last: T0 + QUEUE_STALE_MS }), false);
   const p = placeOf(s, `${FFU}#5`, 'abcdef', [`${FFU}#9`, `${FFU}#5`])!;
   assert.equal(p.place, 2);
   assert.match(heldBackText(`${FFU}#5`, p), /held back in FF Factory's CI queue, place 2 of 2 \(no free runner, since 09:00Z\)/);
@@ -186,6 +187,7 @@ class FakeGitHub {
       return ok({ runner_groups: [{ id: 7, restricted_to_workflows: false }, ...Object.keys(this.restricted).map((id) => ({ id: Number(id), restricted_to_workflows: true }))] });
     }
     if (/orgs\/Final-Factory\/actions\/runners/.test(url)) return ok({ runners: this.runners.map((r) => ({ ...r, labels: r.labels.map((name) => ({ name })) })) });
+    if ((m = /actions\/runs\?head_sha=(\w+)/.exec(url))) return ok({ workflow_runs: this.runs.filter((r) => r.head_sha === m![1]) });
     if ((m = /actions\/runs\?status=(\w+)/.exec(url))) return ok({ workflow_runs: this.runs.filter((r) => r.status === m![1]) });
     if ((m = /actions\/runs\/(\d+)\/jobs/.exec(url))) {
       const r = this.runs.find((x) => x.id === Number(m![1]));
@@ -243,8 +245,13 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, rep
   };
   const gh = new FakeGitHub();
   const lines: string[] = [];
+  const reads: string[] = [];
+  /** How long one read of a wait's CI takes (w10845). */
+  const readMs = { each: 0 };
   /** What GitHub's runs read as for each PR: the run of the wait's head, as the CI read would see it. */
   const ciRead = async (ref: string, _p?: string, head?: string) => {
+    reads.push(ref);
+    now += readMs.each;
     const r = gh.runs.filter((x) => x.head_sha && head && x.head_sha.startsWith(head.slice(0, 7))).pop();
     if (!r) return { done: false, none: true, text: `no CI run on ${ref} yet` };
     if (r.conclusion === 'cancelled') return { done: true, cancelled: true as const, text: `CI on ${ref} finished: 1 of 1 workflow runs cancelled`, head };
@@ -252,14 +259,14 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, rep
     return { done: false, text: `1 of 1 workflow runs on ${ref} still ${r.status}`, head };
   };
   let queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners, floor, ...(conflictsMode ? { conflictsMode } : {}), ...(earlyConflictFront ? { earlyConflictFront } : {}) });
-  let ticking = true;
-  const watch = new BlockerWatch({
+  const newWatch = (skipHeld = false) => new BlockerWatch({
     store, orchestrators: o, now: () => now,
     ci: ciRead,
     pr: async (ref: string) => ({ state: 'open', text: `PR ${ref} is open` }),
     prHealth: async () => ({ state: 'open' }),
-    ciQueue: { tick: () => (ticking ? queueWatch.tick() : Promise.resolve()), hold: (ref: string, head: string | undefined, r: never) => queueWatch.hold(ref, head, r) },
+    ciQueue: { tick: () => queueWatch.tick(), hold: (ref: string, head: string | undefined, r: never) => queueWatch.hold(ref, head, r), ...(skipHeld ? { isHeldBack: (ref: string, head: string | undefined) => queueWatch.isHeldBack(ref, head) } : {}) },
   } as unknown as BlockerWatchDeps);
+  let watch = newWatch();
   o.ciQueueListing = () => queueWatch.listing();
   const run = async (from: number, to: number) => {
     for (let m = from; m <= to; m++) {
@@ -268,12 +275,11 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, rep
     }
   };
   return {
-    store, o, gh, wakes, lines, run,
+    store, o, gh, wakes, lines, run, reads, readMs,
     waiter,
-    /** The portal stops looking at the queue (FF Factory down for it), or starts again as a new process. */
-    stopQueue: () => (ticking = false),
-    restart: () => {
-      ticking = true;
+    /** The portal starts again as a new process; `skipHeld` wires the wait watcher's skip of held-back waits (w10758). */
+    restart: (skipHeld = false) => {
+      watch = newWatch(skipHeld);
       queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners, floor });
     },
     head: (id: string) => gatesOf(s(id)).find((g) => g.kind === 'ci')?.head,
@@ -378,7 +384,7 @@ test('w9702 watch: merging the trunk in conflicts on admission: its worker is wo
   assert.deepEqual(s.gh.cancelled, [13]);
 });
 
-test('w9702 fail open: GitHub refusing the queue\'s reads, or the queue not looking, lets a held-back wait wake as a plain cancel after 10 min', async (t) => {
+test('w9702 fail open: the queue\'s looks failing for an hour without a good one let a held-back wait wake as a plain cancel', async (t) => {
   const s = await setup(t);
   s.gh.pool(0, 1);
   s.waiter('w1', 101, 'aaa1111', 'normal', -40);
@@ -387,17 +393,19 @@ test('w9702 fail open: GitHub refusing the queue\'s reads, or the queue not look
   for (const [i, h] of ['aaa1111', 'bbb2222', 'ccc3333'].entries()) s.gh.gate(11 + i, h);
   await s.run(1, 1);
   assert.deepEqual(s.gh.cancelled, [13]);
-  s.stopQueue();
-  // A new push while the queue is stopped is never touched: its check starts as GitHub schedules it.
+  s.gh.down = true;
+  // A new push while the queue cannot look is not touched; the good look at 41 min holds it back.
   s.waiter('w4', 104, 'ddd4444', 'low', 1);
   s.gh.gate(14, 'ddd4444');
-  await s.run(2, 10);
-  assert.equal(s.wakes.length, 0, 'held back while the queue looked within 10 min');
-  await s.run(11, 13);
-  assert.deepEqual(s.wakes.map((w) => w.sid), ['s-w3'], 'the queue went quiet: the cancel reads as a cancel and wakes its worker');
+  await s.run(2, 40);
+  s.gh.down = false;
+  await s.run(41, 41);
+  s.gh.down = true;
+  await s.run(42, 42 + QUEUE_STALE_MS / MIN - 1);
+  assert.equal(s.wakes.length, 0, 'held back: a good look at 41 min started the hour again');
+  await s.run(42 + QUEUE_STALE_MS / MIN, 44 + QUEUE_STALE_MS / MIN);
+  assert.deepEqual(s.wakes.map((w) => w.sid), ['s-w3', 's-w4'], 'an hour of failed looks: the cancels read as cancels and wake their workers');
   assert.match(s.wakes[0].note, /cancelled/);
-  assert.deepEqual(s.gh.cancelled, [13], 'nothing more cancelled while stopped');
-  assert.equal(s.gh.runs.find((r) => r.id === 14)!.status, 'queued');
 });
 
 test('w9702 fail open: GitHub down for the queue cancels nothing and admits nothing', async (t) => {
@@ -678,6 +686,101 @@ test('w10624: a refused cancel is tried again and dropped once its run starts; a
   await s.run(5, 5);
   assert.deepEqual(s.gh.reran, []);
   assert.deepEqual(queueState(s)?.entries, []);
+});
+
+// ——— w10845: a restart whose first tick is slow, or whose saved queue is lost, wakes nobody ———
+
+const HELD = 60;
+const headOf = (i: number) => `${(0xa000000 + i).toString(16)}`;
+/** Two runs in progress on two busy runners' queue and HELD more held back, each with a merge on green on its wait. */
+async function manyHeld(t: Parameters<typeof setup>[0]) {
+  const s = await setup(t);
+  s.gh.pool(0, 2);
+  for (let i = 0; i < HELD + 2; i++) {
+    s.waiter(`w${i}`, 100 + i, headOf(i), 'normal', i - 100);
+    const w = s.store.work.get(`w${i}`)!;
+    w.blocked = { ...w.blocked!, mergeOnGreen: { head: headOf(i), report: `DONE: w${i}`, session: `s-w${i}` } };
+    s.store.putWork(w);
+    s.gh.gate(1000 + i, headOf(i));
+  }
+  await s.run(1, 2);
+  assert.equal(queueState(s)?.entries.length, HELD);
+  return s;
+}
+const places = (s: Awaited<ReturnType<typeof setup>>) => [...(queueState(s)?.entries ?? [])].sort((a, b) => a.since.localeCompare(b.since)).map((e) => `${e.ref}@${e.head} ${e.since}`);
+const allHeld = (s: Awaited<ReturnType<typeof setup>>, before: string[]) => {
+  assert.equal(s.wakes.length, 0, 'no worker woken');
+  assert.deepEqual(places(s), before, 'every hold back at its place');
+  for (let i = 2; i < HELD + 2; i++) {
+    assert.equal(s.s(`w${i}`).status, 'blocked');
+    assert.equal(s.s(`w${i}`).blocked!.mergeOnGreen?.report, `DONE: w${i}`);
+  }
+};
+/** Runners free: every held-back run starts, the oldest first. */
+const drain = async (s: Awaited<ReturnType<typeof setup>>, from: number) => {
+  s.readMs.each = 0;
+  for (let m = from; m < from + 4 * HELD && s.gh.reran.length < HELD; m++) {
+    for (const r of s.gh.runs) if (r.status === 'in_progress' || r.status === 'queued') Object.assign(r, { status: 'completed', conclusion: 'success' });
+    s.gh.pool(2, 0);
+    await s.run(m, m);
+  }
+  assert.deepEqual([...s.gh.reran].sort((a, b) => a - b), Array.from({ length: HELD }, (_, i) => 1002 + i), 'each admitted once');
+  assert.equal(s.gh.reran[0], 1002, 'the oldest first');
+};
+
+for (const skipHeld of [false, true])
+  test(`w10845: a restart whose first tick reads CI for longer than 10 min keeps ${HELD} hold backs, in order, and wakes nobody (${skipHeld ? 'held waits skipped' : 'every wait read'})`, async (t) => {
+    const s = await manyHeld(t);
+    const before = places(s);
+    s.restart(skipHeld);
+    s.readMs.each = 11_000; // 62 reads: over 11 min in one tick, as on 2026-12-24 (02:27:18Z to 02:37:55Z)
+    s.reads.length = 0;
+    await s.run(10, 10);
+    allHeld(s, before);
+    if (skipHeld) assert.ok(s.reads.length <= 2 + HELD / 15, `${s.reads.length} reads: only a fifteenth of the held waits a tick`);
+    else assert.equal(s.reads.length, HELD + 2);
+    s.readMs.each = 0;
+    s.reads.length = 0;
+    await s.run(25, 41);
+    allHeld(s, before);
+    assert.equal(new Set(s.reads).size, HELD + 2, 'and each is still read within about 15 min');
+    await drain(s, 42);
+  });
+
+test('w10845: the saved queue lost across a restart is rebuilt from the ledger\'s CI waits, though GitHub refuses the first looks', async (t) => {
+  const s = await manyHeld(t);
+  const before = places(s);
+  s.store.putSettings({ ciQueue: {} });
+  s.restart(true);
+  s.gh.down = true;
+  await s.run(3, 5);
+  assert.equal(s.wakes.length, 0, 'held by what the ledger last read of them');
+  assert.match(s.s('w9').blocked!.read?.text ?? '', /held back in FF Factory's CI queue/);
+  s.gh.down = false;
+  await s.run(6, 8);
+  allHeld(s, before);
+  assert.match(s.lines.join('\n'), /60 waits were held back before the restart and are not in the saved queue; 60 put back/);
+  await drain(s, 9);
+});
+
+test('w10845: a lost hold whose run was started again meanwhile is not put back, and a cancel the queue never made still wakes', async (t) => {
+  const s = await heldThird(t);
+  s.waiter('w4', 104, 'ddd4444', 'normal', 1);
+  s.gh.gate(14, 'ddd4444', 'completed', { conclusion: 'cancelled' });
+  Object.assign(s.gh.runs.find((r) => r.id === 13)!, { status: 'completed', conclusion: 'success' });
+  s.store.putSettings({ ciQueue: {} });
+  s.restart(true);
+  await s.run(2, 4);
+  assert.deepEqual(queueState(s)?.entries, []);
+  assert.ok(s.wakes.some((w) => w.sid === 's-w4' && /cancelled/.test(w.note)));
+  assert.match(s.lines.join('\n'), /1 waits were held back before the restart and are not in the saved queue; 0 put back/);
+});
+
+test('w10845: heldSinceOf reads since when a wait was held from its last read, on the day before when the time is later than the wait', () => {
+  const text = heldBackText(`${FFU}#5`, { place: 1, of: 1, entry: { ref: `${FFU}#5`, head: 'abc', run: 1, since: '2026-12-23T23:50:00.000Z', why: 'queue' } });
+  assert.equal(heldSinceOf(text, '2026-12-24T00:10:00.000Z'), '2026-12-23T23:50:00.000Z');
+  assert.equal(heldSinceOf(text, '2026-12-23T23:55:00.000Z'), '2026-12-23T23:50:00.000Z');
+  assert.equal(heldSinceOf('1 of 1 workflow runs still queued', '2026-12-24T00:10:00.000Z'), undefined);
 });
 
 test('w10750: ciQueueConflictsMode defaults to on and accepts off, early, on', () => {

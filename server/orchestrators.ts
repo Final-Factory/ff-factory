@@ -6683,9 +6683,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   pendingReverts?: (repo: string) => number[];
 
   /** w9702 / w10234: the open CI waits on pull requests of `repo` the CI queue orders (Blocked requests' ci gates no hold set aside). */
-  ciQueueWaits(repo: string): { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string; trunkFix?: boolean; recheck?: boolean }[] {
+  ciQueueWaits(repo: string): { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string; trunkFix?: boolean; recheck?: boolean; lastRead?: string }[] {
     const r = repo.toLowerCase();
-    const out: { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string; trunkFix?: boolean; recheck?: boolean }[] = [];
+    const out: { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string; trunkFix?: boolean; recheck?: boolean; lastRead?: string }[] = [];
     const seen = new Set<string>();
     const ws = [...this.store.work.values()].filter((w) => w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup').sort((a, b) => priorityIndex(b.priority) - priorityIndex(a.priority));
     for (const w of ws) {
@@ -6706,6 +6706,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           at: g.at,
           ...(trunkFix ? { trunkFix: true } : {}),
           ...(recheck ? { recheck: true } : {}),
+          ...(g.read?.text ? { lastRead: g.read.text } : {}),
         });
       }
     }

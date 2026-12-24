@@ -1952,6 +1952,13 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
   its place back instead of reading as "cancelled, not failed", and its merge on green stays. Only a cancelled run is
   started again; one that finished meanwhile keeps its result. (On 2026-12-23 a deploy at 16:06:26Z came seconds after
   ffu#3196 and #3200 were held back, the state was only saved at the look's end, and both waits were cleared.)
+- **The first look after a restart (w10845):** the queue compares its saved state with the ledger's CI waits. A wait last
+  read as held back that the state does not know is put back at its old place (its run is read from GitHub first; one that
+  was started again is left alone), and stays Blocked until that look succeeds. The log says `WARNING: <repo>: N waits were
+  held back before the restart and are not in the saved queue; M put back`. Held-back waits are read from GitHub at most a
+  fifteenth per look, so a start no longer reads them all at once. (On 2026-12-24 a deploy at 02:24Z kept its 64 hold
+  backs, but its first tick then read every CI wait one at a time from 02:28Z to 02:37:55Z. The queue counted as live only
+  if it had looked in the last 10 min, its look was 10 min 37 s old, and 62 waits were cleared as "cancelled, not failed".)
 - **Admitted** as runners free, in order, on today's trunk: if the branch already holds the trunk's tip its run is
   re-run; otherwise FF Factory merges the trunk in on GitHub (update-branch), the wait moves to the new head, and that
   push starts a fresh run. A conflict wakes the worker to resolve, `ff-pr push` and block again; it keeps its place by
@@ -1972,8 +1979,9 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
 - **Holds:** a CI hold of any kind in a repo (an owner's, trunk-red, mass merge) pauses the queue there: it holds back
   and admits nothing while the hold does its own cancels and give-backs.
 - **Fail open:** nothing changes in the workflows. FF Factory down means nothing is cancelled and every push runs as
-  before. A held-back wait whose queue has not looked for 10 min (FF Factory stopped, GitHub refusing it) reads as a
-  plain cancel again, and its worker is woken to re-run it. An admission GitHub refuses drops the entry the same way.
+  before. Once the queue's looks have failed for an hour with no good one between (GitHub refusing it; `QUEUE_STALE_MS`,
+  w10845), a held-back wait reads as a plain cancel again, and its worker is woken to re-run it. A slow look is not a
+  failed one. An admission GitHub refuses drops the entry the same way.
 
 **The order GitHub uses (measured, w10518):** it leans to the oldest job and promises nothing. In 26 h of ffu's PR `gate`
 jobs (2026-12-22 10:09Z to 12-23 12:21Z: 465 gates, 326 of them started, all asking only for `ffu`), at the 119 starts with

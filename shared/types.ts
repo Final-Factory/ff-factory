@@ -3669,7 +3669,7 @@ export interface CiQueueState {
   franticSince?: string;
   /** w10758: since when, without a break, a queued recheck has held fresh non-frantic runs out of GitHub's queue (ISO). */
   recheckSince?: string;
-  /** The last look that read the runners and runs (fail open: past QUEUE_STALE_MS a held-back wait wakes as before). */
+  /** The last look that read the runners and runs (for the listing; the fail-open goes by looks that failed, not by its age: w10845). */
   lookedAt?: string;
   /** w10750: last trunk tip SHA observed by the queue, for early conflict re-checks after merges. */
   lastTrunkTip?: string;
