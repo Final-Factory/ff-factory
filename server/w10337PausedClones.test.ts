@@ -204,4 +204,4 @@ test('w10337: a worker folder that is a link, or under one, is not touched', asy
   assert.ok(has(w.clone, 'a.txt'));
 });
 
-test('w10337: the mode', () => assert.deepEqual([undefined, 'on', ' OFF ', 'yes'].map(pausedClonesMode), ['on', 'on', 'off', 'warn']));
+test('w10337: the mode', () => assert.deepEqual([undefined, 'on', ' OFF ', 'yes'].map(pausedClonesMode), ['warn', 'on', 'off', 'warn']));
