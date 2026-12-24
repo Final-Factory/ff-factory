@@ -782,6 +782,8 @@ export interface PlayerSeen {
 
 /** A machine's load, as its daemon last reported it (protocol 4+); not kept in state.json. */
 export interface MachineStats extends HostStats {
+  /** w10898: the memory marks for builds beside a CI job its daemon uses, "8/12" or "off"; absent: a daemon before the setting. */
+  ciMemory?: string;
   /** When the portal received it. */
   at: string;
   /** Its Unity editors against max_unity (w469); absent from a daemon before it. */
@@ -1503,6 +1505,8 @@ export interface Machine {
   workSettings?: import('./workSettings.ts').WorkSettingsRecord;
   /** w10899: how many ffu build slots it may have, as machine_settings ffuBuildSlots set it, with who, why and when. No entry: the default, 4. */
   ffuSlotCount?: import('./ffuSlotCount.ts').FfuSlotCountEntry;
+  /** w10898: its memory marks for builds beside a CI job, as machine_settings ciMemoryGB set them. No entry: its default. */
+  ciMemory?: import('./ciMemorySetting.ts').CiMemoryEntry;
   /**
    * w9551: how many CI runners of each kind it runs, as ci_runners set them, with who, why and when. A kind with no entry
    * takes its default (shared/ciRunnerCounts.ts CI_RUNNER_COUNT_DEFAULTS), else all its runners.

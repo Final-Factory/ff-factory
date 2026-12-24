@@ -22,7 +22,8 @@ import {
   type QuietPaused,
   type QuietState,
 } from './benchQuiet.ts';
-import { CI_MEMORY, CiMemory } from './ciMemory.ts';
+import { ciMemoryMarks } from '../shared/ciMemorySetting.ts';
+import { CiMemory } from './ciMemory.ts';
 import { releaseQuiet } from './quietRelease.ts';
 import { readEnvs } from './leftovers.ts';
 import { quietSignal, unixQuietSignal, type QuietResult, type QuietTarget } from './quietSignal.ts';
@@ -1387,7 +1388,7 @@ test("a CI job short of memory pauses other sessions' compiles and nothing else,
   let jobs: number | undefined = 1;
   let availGB: number | undefined = 9;
   let timed: QuietHolder | undefined;
-  const ci = new CiMemory({ settings: CI_MEMORY.biscuit, ciJobs: () => jobs, availGB: () => availGB, now: () => t });
+  const ci = new CiMemory({ settings: () => ciMemoryMarks('8/12'), ciJobs: () => jobs, availGB: () => availGB, now: () => t });
   const m = fakeEnforce(
     () => timed ?? ci.holder(),
     () => PROCS,
@@ -1437,6 +1438,6 @@ test("a CI job short of memory pauses other sessions' compiles and nothing else,
 });
 
 test('a machine with no entry never pauses for CI memory (w10817)', () => {
-  const ci = new CiMemory({ settings: CI_MEMORY.m3, ciJobs: () => 1, availGB: () => 0.5, now: () => 0 });
+  const ci = new CiMemory({ settings: () => ciMemoryMarks('off'), ciJobs: () => 1, availGB: () => 0.5, now: () => 0 });
   assert.equal(ci.holder(), undefined);
 });
