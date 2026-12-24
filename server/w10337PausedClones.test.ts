@@ -5,7 +5,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CLONE_NOTE, PAUSED_CLONE_LOW_MS, PAUSED_CLONE_MS, judgeClone, pausedClonesMode, removeFiles, restoreClones, sweepPausedClones, type PausedClonesDeps } from '../machine/pausedClones.ts';
+import { CLONE_NOTE, PAUSED_CLONE_LOW_MS, PAUSED_CLONE_MS, type PausedClonesDeps, judgeClone, otherBackWhy, pausedClonesMode, removeFiles, restoreClones, sweepPausedClones } from '../machine/pausedClones.ts';
 import { rescueCheckout } from '../machine/moveRescue.ts';
 
 const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
@@ -205,3 +205,42 @@ test('w10337: a worker folder that is a link, or under one, is not touched', asy
 });
 
 test('w10337: the mode', () => assert.deepEqual([undefined, 'on', ' OFF ', 'yes'].map(pausedClonesMode), ['warn', 'on', 'off', 'warn']));
+
+const lfsPointer = (oid: string, size: number) => `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${size}\n`;
+
+test('w10337: a clone whose files would not come back as they are keeps them', async (t) => {
+  const eol = world(t);
+  assert.equal(await otherBackWhy(eol.clone), undefined);
+  // The worker's git wrote LF; the one that would put the files back writes CRLF.
+  git(eol.clone, 'config', 'core.autocrlf', 'true');
+  assert.match((await otherBackWhy(eol.clone))!, /another way/);
+  git(eol.clone, 'config', 'core.autocrlf', 'false');
+  assert.equal(await otherBackWhy(eol.clone), undefined);
+
+  // git-lfs need not be there: a filter that does nothing stands for it.
+  const w = world(t);
+  for (const k of ['clean', 'smudge']) git(w.clone, 'config', `filter.lfs.${k}`, 'cat');
+  const oid = 'ab12'.padEnd(64, '0');
+  put(path.join(w.clone, '.gitattributes'), '*.bin filter=lfs -text\n');
+  put(path.join(w.clone, 'big.bin'), lfsPointer(oid, 5_000_000));
+  git(w.clone, 'add', '.');
+  git(w.clone, 'commit', '-qm', 'lfs');
+  assert.match((await otherBackWhy(w.clone))!, /not all of its LFS files/);
+  put(path.join(w.clone, '.git', 'lfs', 'objects', 'ab', '12', oid), 'content');
+  assert.match((await otherBackWhy(w.clone))!, /not checked out \(big\.bin\)/);
+  put(path.join(w.clone, 'big.bin'), 'content');
+  assert.equal(await otherBackWhy(w.clone), undefined);
+});
+
+test('w10337: a worker whose files could not be put back is told, and two restores at once are one', async (t) => {
+  const w = world(t);
+  await sweepPausedClones(w.d);
+  put(path.join(w.clone, '.git', 'index.lock'), '');
+  const told: string[] = [];
+  assert.equal(await restoreClones(w.session, async () => 'git', () => {}, (l) => told.push(l)), 0);
+  assert.equal(told.length, 1);
+  assert.match(told[0]!, /git sparse-checkout disable/);
+  const both = await Promise.all([1, 2].map(() => restoreClones(w.session, async () => undefined, () => {}, (l) => told.push(l))));
+  assert.ok(both.includes(1) && told.length === 1, told.join('\n'));
+  assert.ok(has(w.clone, 'a.txt') && !has(w.clone, CLONE_NOTE));
+});

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
+import { RESCUE_BEGUN, norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
 import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { clonesIn } from './moveRescue.ts';
@@ -10,7 +10,8 @@ import { CLONE_NOTE, type CloneMemo, cloneGit, lastUsed, lookWhy, reason, restor
  * w10337: the git clones of workers whose requests all closed, kept with no age limit because a commit or stash in them is on no
  * remote (server/cleanup.ts unpushedWorkWhy). On m3 (2026-12-24) one such FFU checkout held 3.95 GB for twelve edited files and
  * one commit of a pull request long merged. This rule saves that work first, edits, untracked files, and every local branch and
- * stash that origin lacks (a clone where only a tag holds a commit stays; ignored files are not saved), to `rescue/move/closed-<session>-...` branches on the clone's own private GitHub repository, by the rescue a moved
+ * stash that origin lacks (a clone where only a tag, a note or another ref holds a commit stays, and so does one with ignored files that are no
+ * build output), to `rescue/move/closed-<session>-...` branches on the clone's own private GitHub repository, by the rescue a moved
  * worker gets (moveRescue.ts rescueCheckout), and removes the clone only once the push landed whole. A public repository's clone
  * stays: a push there cannot be taken back. Every OS.
  */
@@ -118,16 +119,38 @@ export async function cloneState(dir: string): Promise<string> {
   };
   const status = await cloneGit(dir, ['status', '--porcelain', '-z', '--untracked-files=all'], 5 * 60_000);
   const files = status.split('\0').filter(Boolean).flatMap((l) => [`${l} ${at(path.join(dir, l.slice(3)))}`]);
-  const git = (...a: string[]) => cloneGit(dir, a).catch(() => '');
-  return [await git('rev-parse', 'HEAD'), await git('symbolic-ref', '-q', 'HEAD'), await git('for-each-ref'), await git('stash', 'list', '--format=%H'), at(path.join(dir, '.git', 'index')), ...files].join('\n');
+  const git = (...a: string[]) => cloneGit(dir, a);
+  // A detached HEAD has no name; any other call that fails keeps the clone.
+  return [await git('rev-parse', 'HEAD'), await git('symbolic-ref', '-q', 'HEAD').catch(() => ''), await git('for-each-ref'), await stashes(dir), at(path.join(dir, '.git', 'index')), ...files].join('\n');
+}
+
+const stashes = (dir: string) => cloneGit(dir, ['stash', 'list', '--format=%H']);
+
+/** Folders and files a build, an editor or a system makes again. Any other ignored file may be somebody's only copy. */
+const REBUILT_DIR = /^(?:target|node_modules|dist|build|builds|library|temp|tmp|obj|logs|usersettings|coverage|__pycache__|\.(?:venv|cache|vs|idea|gradle|turbo|vite|next|parcel-cache|pytest_cache|mypy_cache|ruff_cache))$/i;
+const REBUILT_FILE = /^(?:\.ds_store|thumbs\.db|desktop\.ini)$|\.(?:pyc|log|tsbuildinfo|csproj|sln|slnx|pdb|dwo)$/i;
+
+/** The ignored files that no rebuild brings back: they are not pushed (one may be a secret), so they keep the clone. */
+async function ignoredWhy(dir: string): Promise<string | undefined> {
+  const found = (await cloneGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], 5 * 60_000)).split('\0').filter((f) => {
+    if (!f || f === CLONE_NOTE) return false;
+    const parts = f.split('/').filter(Boolean);
+    const file = f.endsWith('/') ? undefined : parts.pop();
+    return !parts.some((p) => REBUILT_DIR.test(p)) && !(file && REBUILT_FILE.test(file));
+  });
+  return found.length ? `it holds ignored files, which are not pushed (${found.slice(0, 3).join(', ')}${found.length > 3 ? `, ${found.length - 3} more` : ''})` : undefined;
 }
 
 const hasLfs = (dir: string) => cloneGit(dir, ['lfs', 'version'], 15_000).then(() => true, () => false);
 
-/** What the rescue would leave behind without saying so: a commit only a tag holds, or LFS files this machine cannot push. */
+/** What the rescue would leave behind without saying so: a commit only a tag, a note or another ref holds, ignored files, or LFS files this machine cannot push. */
 async function wouldMiss(dir: string, lfs: (dir: string) => Promise<boolean>): Promise<string | undefined> {
   const tagged = Number(await cloneGit(dir, ['rev-list', '--count', '--tags', '--not', '--branches', '--remotes', 'HEAD']));
   if (tagged) return `${tagged} commit${tagged === 1 ? '' : 's'} only a tag holds, which the rescue does not push`;
+  const other = Number(await cloneGit(dir, ['rev-list', '--count', '--exclude=refs/stash', '--exclude=refs/prefetch/*', '--all', '--not', '--branches', '--remotes', 'HEAD']));
+  if (other) return `${other} commit${other === 1 ? '' : 's'} only a note or a ref of its own holds, which the rescue does not push`;
+  const ignored = await ignoredWhy(dir);
+  if (ignored) return ignored;
   if (await cloneGit(dir, ['config', '--get', 'lfs.storage']).catch(() => '')) return 'it keeps its LFS files in another folder';
   const objects = path.join(dir, '.git', 'lfs', 'objects');
   return fs.existsSync(objects) && fs.readdirSync(objects).length && !(await lfs(dir)) ? 'it holds LFS files, and git-lfs does not run here to push them' : undefined;
@@ -252,16 +275,24 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
           }
           used = lastUsed(dir);
         }
+        if (lastUsed(dir) !== used) {
+          stays('it was used meanwhile');
+          continue;
+        }
+        fs.writeFileSync(path.join(dir, '.git', RESCUE_BEGUN), '');
+        used = lastUsed(dir);
         const state = await cloneState(dir);
+        const held = (await stashes(dir)).split('\n').filter(Boolean);
         const r = await d.rescue(dir, session);
-        const unsaved = notSaved(r);
+        const unsaved = notSaved(r) ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved');
         if (unsaved) {
           stays(`its work could not be saved: ${unsaved}`);
           continue;
         }
         // The push took a while: whatever was written since is not in it.
+        const same = lastUsed(dir) === used && (await cloneState(dir)) === state;
         const user = await d.user(session);
-        const why = user ? `a running process names its folder (${user.slice(0, 160)})` : !trulyWithin(dir, d.root) ? 'a link is on its way now' : lastUsed(dir) !== used || (await cloneState(dir)) !== state ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
+        const why = user ? `a running process names its folder (${user.slice(0, 160)})` : !trulyWithin(dir, d.root) ? 'a link is on its way now' : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
         if (why) {
           stays(why);
           continue;
