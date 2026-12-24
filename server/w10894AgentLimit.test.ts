@@ -115,15 +115,15 @@ test('w10894: game work may use the whole limit, and a computer over its limit t
 // What the fleet's records held on 2026-12-24 (before that day's stand-in changes, and with them), the total each ran by, and
 // the number lothsahn gave it, entered with machine_settings.
 const FLEET: Record<string, { old: [Partial<Machine>, number]; lowered: [Partial<Machine>, number]; limit: number }> = {
-  beast: { old: [{ maxSandboxes: 5, maxAgentsPerSandbox: 6, maxSandboxAgents: 6 }, 12], lowered: [{ maxSandboxes: 5, maxAgentsPerSandbox: 6, maxSandboxAgents: 6 }, 12], limit: 12 },
-  biscuit: { old: [{ maxSandboxes: 2, maxAgentsPerSandbox: 2, maxSandboxAgents: 4 }, 8], lowered: [{ maxSandboxes: 2, maxAgentsPerSandbox: 3, maxSandboxAgents: 3 }, 6], limit: 5 },
-  lothdesktop: { old: [{ maxSandboxes: 5, maxAgentsPerSandbox: 2, maxSandboxAgents: 10 }, 20], lowered: [{ maxSandboxes: 5, maxAgentsPerSandbox: 2, maxSandboxAgents: 10 }, 20], limit: 20 },
-  m3: { old: [{ maxSandboxes: 1, maxAgentsPerSandbox: 3 }, 6], lowered: [{ maxSandboxes: 1, maxAgentsPerSandbox: 2 }, 4], limit: 3 },
-  m5: { old: [{ maxSandboxes: 3, maxAgentsPerSandbox: 2 }, 12], lowered: [{ maxSandboxes: 3, maxAgentsPerSandbox: 1 }, 6], limit: 6 },
-  lothlaptop: { old: [{ maxSandboxes: 1, maxAgentsPerSandbox: 1 }, 1], lowered: [{ maxSandboxes: 1, maxAgentsPerSandbox: 2 }, 4], limit: 2 },
+  beast: { old: [{ maxSandboxes: 5, maxAgentsPerSandbox: 6, maxSandboxAgents: 6 }, 6], lowered: [{ maxSandboxes: 5, maxAgentsPerSandbox: 6, maxSandboxAgents: 6 }, 6], limit: 12 },
+  biscuit: { old: [{ maxSandboxes: 2, maxAgentsPerSandbox: 2, maxSandboxAgents: 4 }, 4], lowered: [{ maxSandboxes: 2, maxAgentsPerSandbox: 3, maxSandboxAgents: 3 }, 3], limit: 5 },
+  lothdesktop: { old: [{ maxSandboxes: 5, maxAgentsPerSandbox: 2, maxSandboxAgents: 10 }, 10], lowered: [{ maxSandboxes: 5, maxAgentsPerSandbox: 2, maxSandboxAgents: 10 }, 10], limit: 20 },
+  m3: { old: [{ maxSandboxes: 1, maxAgentsPerSandbox: 3 }, 3], lowered: [{ maxSandboxes: 1, maxAgentsPerSandbox: 2 }, 2], limit: 3 },
+  m5: { old: [{ maxSandboxes: 3, maxAgentsPerSandbox: 2 }, 6], lowered: [{ maxSandboxes: 3, maxAgentsPerSandbox: 1 }, 3], limit: 6 },
+  lothlaptop: { old: [{ maxSandboxes: 1, maxAgentsPerSandbox: 1 }, 1], lowered: [{ maxSandboxes: 1, maxAgentsPerSandbox: 2 }, 2], limit: 2 },
 };
 
-test('w10894: the first start keeps each computer at the total it ran by, once; a limit set afterwards holds over a restart', () => {
+test('w10894: the first start gives each computer the cap its game work had, once; a limit set afterwards holds over a restart', () => {
   for (const which of ['old', 'lowered'] as const) {
     inTemp((dir) => {
       const first = portal(dir, Object.entries(FLEET).map(([id, f]) => record({ id, ...f[which][0] })));
@@ -176,10 +176,10 @@ test('w10894: machine_settings sets the agent limit and reads back the value set
   assert.match((await env.call(disp, 'machine_settings', { machine: 'pc' })).text, /set 3, placement uses 0.*NOT IN EFFECT/);
 });
 
-test('w10894: a computer keeps the total it ran by, and a cell takes its hub\'s cap as it stands', () => {
+test('w10894: a computer starts at the cap its game work had, and a cell takes its hub\'s cap as it stands', () => {
   inTemp((dir) => {
     const { get } = portal(dir, [record({ id: 'own', maxSandboxes: 3, maxSandboxAgents: 5 }), record({ id: 'derived', maxSandboxes: 3 }), record({ id: 'one', maxAgentsPerSandbox: 1 }), record({ id: 'nopool', sandboxRoot: undefined })]);
-    assert.deepEqual(['own', 'derived', 'one', 'nopool'].map((id) => agentCap(get(id))), [10, 12, 1, 2]);
+    assert.deepEqual(['own', 'derived', 'one', 'nopool'].map((id) => agentCap(get(id))), [5, 6, 1, 2]);
     assert.equal(get('nopool').agentLimit, undefined);
   });
   inTemp((dir) => {
@@ -213,7 +213,7 @@ test('w10894: a new computer gets its own limit with its pool', () => {
   assert.deepEqual([m.maxSandboxes, m.agentLimit], [5, 6]);
 });
 
-test('w10894: a restart never doubles a computer set up on this version, nor one whose play-only is cleared', () => {
+test('w10894: a restart never changes a computer set up on this version, nor one whose play-only is cleared', () => {
   inTemp((dir) => {
     const { mm, get } = portal(dir, [record({ agentLimit: 3 })]);
     const base = get('pc');
@@ -227,8 +227,8 @@ test('w10894: a restart never doubles a computer set up on this version, nor one
   assert.equal(agentCap(play), 0);
   play.playOnly = undefined;
   assert.equal(migrateAgentLimit(play, false), undefined);
-  assert.equal(agentCap(play), 4);
-  const big = record({ agentLimit: undefined, maxSandboxAgents: undefined, maxSandboxes: 8, maxAgentsPerSandbox: 8 });
+  assert.equal(agentCap(play), 2);
+  const big = record({ agentLimit: undefined, maxSandboxAgents: undefined, maxSandboxes: 8, maxAgentsPerSandbox: 9 });
   migrateAgentLimit(big, false);
   assert.equal(big.agentLimit, 64);
 });

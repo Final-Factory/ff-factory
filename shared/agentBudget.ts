@@ -23,8 +23,7 @@ export const ramPauseAt = (agentLimit: number): number => Math.max(2, Math.ceil(
 
 /**
  * The agent total a portal from before w10894 runs a computer by, from the base limit it sends: doubled from 2 up (w9530's
- * room for light agents). Only for what still carries such a base: a record never given an agentLimit (server/machines.ts
- * migrateAgentLimit) and an older portal's welcome (machine/daemon.ts).
+ * room for light agents). Only for an older portal's welcome (machine/daemon.ts).
  */
 export const legacyAgentTotal = (base: number): number => (base < 2 ? base : base * 2);
 

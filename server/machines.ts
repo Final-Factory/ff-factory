@@ -37,7 +37,7 @@ import type { ClaudeSmokeResult } from './claudeSmoke.ts';
 import { branchProblem, normalizePurpose, slugify } from './sandboxes.ts';
 import { gameSandboxes, lightFolders } from '../shared/sandboxKind.ts';
 import { isLightId, lightName } from '../machine/lightFolders.ts';
-import { queueWaitingSessions, legacyAgentTotal } from '../shared/agentBudget.ts';
+import { queueWaitingSessions } from '../shared/agentBudget.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
 import { openPr } from './gitStatus.ts';
 import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type SessionOwner } from './resumable.ts';
@@ -341,8 +341,9 @@ export function pinAgentLimit(m: Machine): void {
 
 /**
  * w10894: gives `m` its agent limit from the settings before it, once; returns what changed, or undefined. Every machine
- * keeps the total it ran by: its max_sandbox_agents, else every sandbox full, doubled for light agents (legacyAgentTotal),
- * so the switch raises no machine's total; from then on machine_settings agentLimit changes it. A cell's record (`cell`)
+ * starts at the cap its game sandbox work had: its max_sandbox_agents, else every sandbox full. Neither its game work nor its
+ * total (twice that, with light agents) can then rise before someone sets a limit (lothsahn: BEAST and LothLaptop "have CPU
+ * issues, so we don't want to drastically increase their load"); from then on machine_settings agentLimit changes it. A cell's record (`cell`)
  * keeps the cap its hub gave it. maxSandboxAgents stays in the record for a rolled-back portal.
  */
 export function migrateAgentLimit(m: Machine, cell: boolean): string | undefined {
@@ -354,7 +355,7 @@ export function migrateAgentLimit(m: Machine, cell: boolean): string | undefined
   }
   const pool = poolSettingsOf({ ...m, playOnly: undefined }); // a play-only computer's too, for when that is cleared
   if (!pool) return undefined; // no sandboxes: STANDING_CAP_NO_POOL, or its installer's hello pins it (adoptLayout)
-  const total = legacyAgentTotal(m.maxSandboxAgents ?? pool.maxSandboxes * pool.maxAgentsPerSandbox);
+  const total = m.maxSandboxAgents ?? pool.maxSandboxes * pool.maxAgentsPerSandbox;
   m.agentLimit = Math.min(total, SANDBOX_LIMIT_BOUNDS.agentLimit[1]);
   return `${m.id} ${m.agentLimit}`;
 }

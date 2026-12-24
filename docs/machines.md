@@ -4342,8 +4342,8 @@ or `default`) and `why` sets it:
 - Editors (`max_unity`), sandboxes, FFU build slots, CI runners and the CPU, RAM and disk rules keep their own limits.
 
 Until w10894 a computer had a cap for game sandbox work (`max_sandbox_agents`, now refused by `add_machine`) and twice that
-in total with light agents. The first start on the new version writes each computer the total it ran by
-(`migrateAgentLimit`), so no total rises by itself. For a mixed rollout: an older daemon is sent the limit in the fields it
+in total with light agents. The first start on the new version writes each computer the cap its
+game sandbox work had (`migrateAgentLimit`), so neither game work nor the total rises before someone sets a limit. For a mixed rollout: an older daemon is sent the limit in the fields it
 knows, and a newer daemon under an older portal takes the old total (`limitOfWelcome`). Tests:
 `server/w10894AgentLimit.test.ts`.
 
