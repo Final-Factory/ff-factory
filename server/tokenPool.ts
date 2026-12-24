@@ -39,8 +39,8 @@
 // `nearResetFloor` (1) other token of the pool can take a new process, so a sudden 5-hour burst always has more than one window
 // to draw on.
 
-import { noSessionLimit, type PlanUsage, type UsageMeter } from '../shared/types.ts';
-import { DEFAULT_RESET_OFFSET_HOURS, MIN_HOURS_TO_RESET, effectiveHours, quotaScorePerDay, rankQuotaCandidates } from '../shared/modelPriority.ts';
+import { noSessionLimit, type AgyQuotaGroup, type PlanUsage, type UsageMeter, type VaultShare } from '../shared/types.ts';
+import { DEFAULT_RESET_OFFSET_HOURS, MIN_HOURS_TO_RESET, agyGeminiQuota, effectiveHours, quotaScorePerDay, rankQuotaCandidates } from '../shared/modelPriority.ts';
 export { MIN_HOURS_TO_RESET, effectiveHours };
 
 /** The system-wide limits, percent (config vault.pool.*). */
@@ -387,7 +387,8 @@ export const byScore = (now: number, offset = 0) => (a: PoolToken, b: PoolToken)
  *   %/day headroom-per-effective-hour scale (the weekly-only token gets full 1.0x 5-hour room).
  * - Unscored tokens (no reading or no weekly reset) come last.
  */
-export function rankPoolTokens(tokens: readonly PoolToken[], limits: PoolLimits, now: number): PoolToken[] {
+export function rankPoolTokens(tokens: readonly PoolToken[], limits: PoolLimits, now: number, preferOwner?: string): PoolToken[] {
+  const sameOwner = (o: string | undefined) => !!preferOwner && !!o && o.toLowerCase() === preferOwner.toLowerCase();
   const items = tokens.map((token) => {
     const m = metersOf(token.usage);
     const score = m.known
@@ -397,7 +398,11 @@ export function rankPoolTokens(tokens: readonly PoolToken[], limits: PoolLimits,
   });
   return rankQuotaCandidates(
     items,
-    (a, b) => bySoonestReset({ ...a.token, name: '' }, { ...b.token, name: '' }) || a.token.others - b.token.others || a.token.name.localeCompare(b.token.name),
+    (a, b) =>
+      bySoonestReset({ ...a.token, name: '' }, { ...b.token, name: '' }) ||
+      Number(sameOwner(b.token.owner)) - Number(sameOwner(a.token.owner)) ||
+      a.token.others - b.token.others ||
+      a.token.name.localeCompare(b.token.name),
   ).map((x) => x.token);
 }
 
@@ -463,20 +468,20 @@ export interface PoolPick {
  * person's token past its caps with the most room, and the dispatcher's reserved token only when it is the last one not used
  * up (w1112): it is the person's own use, like the orchestrator, but short and rare, so it keeps out of the buffer while it can.
  */
-export function pickPool(tokens: readonly PoolToken[], o: { orchestrator: boolean; ops?: boolean; limits: PoolLimits; sticky?: string; now?: number }): PoolPick {
+export function pickPool(tokens: readonly PoolToken[], o: { orchestrator: boolean; ops?: boolean; limits: PoolLimits; sticky?: string; preferOwner?: string; now?: number }): PoolPick {
   const now = o.now ?? Date.now();
   const views = judgePool(tokens, o.limits, now);
   const state = (t: PoolToken) => views.get(t.id)!.state;
   const ok = (t: PoolToken) => usable(views.get(t.id)!);
   const kept = o.sticky ? tokens.find((t) => t.id === o.sticky && ok(t)) : undefined;
-  const best = kept ?? rankPoolTokens(tokens.filter(ok), o.limits, now)[0];
+  const best = kept ?? rankPoolTokens(tokens.filter(ok), o.limits, now, o.preferOwner)[0];
   if (best) return { token: best, how: 'normal', views };
   if (o.orchestrator) {
     // Nothing else has room: the reserve's token is used like any other that passes its caps (today's behaviour for the orchestrator).
     // Its own live-run count does not bind it, so judge it again as if it were not reserved.
     const free = (t: PoolToken) => state(t) === 'reserved' && usable(judge({ ...t, reserve: undefined }, o.limits, now));
     const keptReserved = o.sticky ? tokens.find((t) => t.id === o.sticky && free(t)) : undefined;
-    const reserved = keptReserved ?? rankPoolTokens(tokens.filter(free), o.limits, now)[0];
+    const reserved = keptReserved ?? rankPoolTokens(tokens.filter(free), o.limits, now, o.preferOwner)[0];
     if (reserved) return { token: reserved, how: 'in-reserve', views };
     // A token at its own weekly cap (w2785) is its person's: the orchestrator does not use it up.
     const capped = tokens.filter((t) => !views.get(t.id)!.capped && (['held', 'one-at-a-time', 'retired'].includes(state(t)) || (state(t) === 'reserved' && !free(t))));
@@ -627,4 +632,121 @@ export function reserveReason(r: Reserve, u: PlanUsage | undefined, now: number)
   if (r.stopWeekly) parts.push(stop('weekly', u?.weekly?.percent, m.weeklyResetsAt));
   else if (r.weeklyIn) parts.push(one('weekly', u?.weekly?.percent, r.weekly, m.weeklyResetsAt));
   return parts.join('; ');
+}
+
+// ---------------------------------------------------------------- Antigravity (Google) multi-account pool (w10804)
+
+/** One Antigravity CLI (Google) sign-in as the pool picker sees it (w10804). */
+export interface AgyPoolAccount {
+  id: string;
+  name: string;
+  fingerprint: string;
+  owner?: string;
+  share?: VaultShare;
+  /** Last quota groups from `agy usage` (AgyAccountHealth.quota). */
+  quota?: readonly AgyQuotaGroup[];
+  /** Failed last health check (`checkedAt && !ok`). */
+  unhealthy?: { why: string };
+  /** Held by the portal's weekly Gemini cap (`agyCap.held(name)`). */
+  capHeld?: { why: string; until?: string };
+  /** Effective weekly cap percent (e.g. 80 when agyCap applies, 100 otherwise) for quotaScorePerDay. */
+  capPercent?: number;
+  /** Live sessions currently running on this sign-in (tie-breaker). */
+  others?: number;
+}
+
+export type AgyPoolState = 'ok' | 'capped' | 'exhausted' | 'unhealthy';
+
+export interface AgyPoolView {
+  state: AgyPoolState;
+  why: string;
+  score?: number;
+  resetsAt?: string;
+  hasSessionLimit?: boolean;
+  until?: string;
+}
+
+export interface AgyPoolPick {
+  /** The chosen sign-in, when one can serve the run. */
+  account?: AgyPoolAccount;
+  /** Every candidate's judged state, by id. */
+  views: Map<string, AgyPoolView>;
+  /** All candidates are capped, exhausted, or unhealthy: summary reason and earliest reset/lift time (ISO). */
+  held?: { why: string; next?: string };
+}
+
+/** Judge one Antigravity sign-in against its portal weekly cap, health check, and Gemini quota (w10804). */
+export function judgeAgyAccount(a: AgyPoolAccount, o: { offsetHours?: number; now?: number } = {}): AgyPoolView {
+  if (a.capHeld) {
+    return { state: 'capped', why: a.capHeld.why, ...(a.capHeld.until ? { until: a.capHeld.until, resetsAt: a.capHeld.until } : {}) };
+  }
+  if (a.unhealthy) {
+    return { state: 'unhealthy', why: a.unhealthy.why };
+  }
+  const now = o.now ?? Date.now();
+  const q = agyGeminiQuota(a.quota, now, o.offsetHours ?? DEFAULT_RESET_OFFSET_HOURS, a.capPercent ?? 100);
+  if (q.out) {
+    return { state: 'exhausted', why: q.out, ...(q.resetsAt ? { resetsAt: q.resetsAt, until: q.resetsAt } : {}) };
+  }
+  return {
+    state: 'ok',
+    why: 'ok',
+    ...(q.score !== undefined ? { score: q.score } : {}),
+    ...(q.resetsAt ? { resetsAt: q.resetsAt } : {}),
+    ...(q.hasSessionLimit !== undefined ? { hasSessionLimit: q.hasSessionLimit } : {}),
+  };
+}
+
+/**
+ * Rank usable Antigravity sign-ins with the same hybrid quota ranking (`rankQuotaCandidates`) as Claude's `pickPool()`
+ * (w10804): weekly-only by soonest reset, 5-hour by weighted quota score, mixed on the same %/day scale, unscored last.
+ */
+export function rankAgyAccounts(
+  accounts: readonly AgyPoolAccount[],
+  views: ReadonlyMap<string, AgyPoolView>,
+  preferOwner?: string,
+): AgyPoolAccount[] {
+  const sameOwner = (owner: string | undefined) => !!preferOwner && !!owner && owner.toLowerCase() === preferOwner.toLowerCase();
+  const items = accounts.map((account) => {
+    const v = views.get(account.id);
+    return {
+      account,
+      score: v?.score,
+      resetsAtMs: ms(v?.resetsAt),
+      hasSessionLimit: !!v?.hasSessionLimit,
+    };
+  });
+  return rankQuotaCandidates(
+    items,
+    (a, b) =>
+      Number(sameOwner(b.account.owner)) - Number(sameOwner(a.account.owner)) ||
+      (a.account.others ?? 0) - (b.account.others ?? 0) ||
+      a.account.name.localeCompare(b.account.name),
+  ).map((x) => x.account);
+}
+
+/**
+ * Multi-account Google (Antigravity) pool picker (w10804): replaces single-entry `agyFor` with quota/cap/reset-time
+ * ranking (`rankQuotaCandidates`), automatically skipping any sign-in that is capped (`agyCap`), exhausted, or failed
+ * its health check.
+ */
+export function pickAgyPool(
+  accounts: readonly AgyPoolAccount[],
+  o: { sticky?: string; preferOwner?: string; offsetHours?: number; now?: number } = {},
+): AgyPoolPick {
+  const views = new Map<string, AgyPoolView>(accounts.map((a) => [a.id, judgeAgyAccount(a, o)] as const));
+  const ok = (a: AgyPoolAccount) => views.get(a.id)!.state === 'ok';
+  const kept = o.sticky ? accounts.find((a) => a.id === o.sticky && ok(a)) : undefined;
+  const best = kept ?? rankAgyAccounts(accounts.filter(ok), views, o.preferOwner)[0];
+  if (best) return { account: best, views };
+  if (!accounts.length) return { views };
+  const each = accounts.map((a) => `${a.name}: ${views.get(a.id)!.why}`).join('; ');
+  const untils = accounts
+    .map((a) => views.get(a.id)!.until)
+    .filter((u): u is string => !!u && Number.isFinite(Date.parse(u)))
+    .sort((a, b) => Date.parse(a) - Date.parse(b));
+  const next = untils[0];
+  const allCapped = accounts.every((a) => views.get(a.id)!.state === 'capped');
+  const head = allCapped ? 'every Google sign-in is held by the portal weekly cap' : 'no Google sign-in is available right now';
+  return { views, held: { why: `${head} (${each})`, ...(next ? { next } : {}) } };
 }

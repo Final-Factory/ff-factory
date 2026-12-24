@@ -4287,6 +4287,8 @@ export interface AppState {
   settings: AppSettings;
   /** The people the Settings pool menu offers (w1717); absent from a server older than the field. */
   poolPeople?: PoolPerson[];
+  /** w10804: subscription accounts eligible for the caller to pin in Settings (names & metadata only, never values). */
+  poolAccounts?: { name: string; kind: 'claude' | 'antigravity'; owner?: string; share: VaultShare }[];
   /** The live views this person may watch (w1398, docs/live-view.md); absent from a server older than the field. */
   live?: LiveViewInfo[];
   /**
@@ -4659,6 +4661,8 @@ export interface AgySignInView {
   id: string;
   name: string;
   owner?: string;
+  /** w10804: share mode for the new sign-in ('anyone' by default for portal pool, or 'owner' for personal). */
+  share?: VaultShare;
   state: 'starting' | 'link' | 'finishing' | 'done' | 'failed';
   /** The Google sign-in link the person opens (no secret: the code it gives back needs this sign-in's own verifier). */
   url?: string;

@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { checkObject, readJsonDurable } from './durable.ts';
 import { withFileLock, writeJsonOwned } from './machineTokens.ts';
-import type { PlanUsage, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultStatus, WorkItem } from '../shared/types.ts';
+import type { AgyQuotaGroup, PlanUsage, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultStatus, WorkItem } from '../shared/types.ts';
 import { isCargoRepo } from '../shared/capacity.ts';
 import { repoSlugOf } from '../shared/portalWork.ts';
-import { POOL_DEFAULTS, pickPool, rankPoolTokens, reserveOf, usable, type PoolLimits, type PoolToken, type PoolView } from './tokenPool.ts';
+import { POOL_DEFAULTS, pickAgyPool, pickPool, rankPoolTokens, reserveOf, usable, type AgyPoolAccount, type AgyPoolPick, type AgyPoolView, type PoolLimits, type PoolToken, type PoolView } from './tokenPool.ts';
 
 /**
  * The token vault (docs/vault.md, w512): the secrets worker runs need, kept by the portal, encrypted value by value with a
@@ -335,30 +335,85 @@ export function sessionGithubPerson(
 }
 
 /**
- * Whose Claude pool a person's work runs on (w1717, AppSettings.pool, set in the portal's Settings or with set_pool): the
- * person their setting names, else their own ("self"). lothsahn, 2026-10-21: "Make the pool that we use a setting in the
- * settings menu, and it defaults to "self". Any operator can change that setting", "all operators are the same". Keys
- * compare without case.
+ * Normalize a vault share value (w10804): 'pool' is an alias for 'anyone', 'personal' is an alias for 'owner'.
+ * Stored values stay 'owner' | 'anyone' for full backward compatibility with existing vault.json files and cells.
  */
-export function poolOwnerOf(pools: Readonly<Record<string, string>> | undefined, person: string): string {
+export function normalizeShare(share: string | undefined): VaultShare | undefined {
+  if (share === undefined) return undefined;
+  const s = share.trim().toLowerCase();
+  if (s === 'pool' || s === 'anyone') return 'anyone';
+  if (s === 'personal' || s === 'owner') return 'owner';
+  return share as VaultShare;
+}
+
+/** w10804: parsed per-user account pool preference from AppSettings.pool. */
+export type PoolPreference =
+  | { mode: 'pool' }
+  | { mode: 'own-first' }
+  | { mode: 'owner'; owner: string }
+  | { mode: 'pin'; pin: string };
+
+/** Parse a user's stored AppSettings.pool entry into a structured PoolPreference (w10804). */
+export function poolPreferenceOf(pools: Readonly<Record<string, string>> | undefined, person: string | undefined): PoolPreference {
+  if (!person) return { mode: 'pool' };
   const key = Object.keys(pools ?? {}).find((k) => k.toLowerCase() === person.toLowerCase());
-  return (key && pools![key]) || person;
+  const raw = key ? pools![key]?.trim() : undefined;
+  if (!raw || raw.toLowerCase() === 'pool' || raw.toLowerCase() === 'self' || raw.toLowerCase() === person.toLowerCase()) {
+    return { mode: 'pool' };
+  }
+  if (raw.toLowerCase() === 'own-first') return { mode: 'own-first' };
+  if (raw.toLowerCase().startsWith('vault:')) {
+    const pin = raw.slice(6).trim();
+    return pin ? { mode: 'pin', pin } : { mode: 'pool' };
+  }
+  return { mode: 'owner', owner: raw };
 }
 
 /**
- * The pool settings with `person`'s set to `from` (w1717, w10803): a person's own pool (or null, or "self") removes their key, so
- * "self" is the absence of a setting and everything behaves as before. `people` are the logins (user ids); `hasPool` says
- * whether one has a Claude or Google (Antigravity) pool (`hasClaudeFor(u) || hasAgyFor(u)`). Throws, nothing changed, on an unknown login or a pool that is not one.
+ * Whose Claude pool a person's work runs on (w1717, AppSettings.pool, set in the portal's Settings or with set_pool): the
+ * person their setting names, else their own ("self" / portal pool). Keys compare without case.
  */
-export function withPool(pools: Readonly<Record<string, string>> | undefined, person: string, from: string | null | undefined, people: readonly string[], hasPool: (userId: string) => boolean): Record<string, string> {
+export function poolOwnerOf(pools: Readonly<Record<string, string>> | undefined, person: string): string {
+  const key = Object.keys(pools ?? {}).find((k) => k.toLowerCase() === person.toLowerCase());
+  const val = key ? pools![key] : undefined;
+  if (!val || val.toLowerCase() === 'pool' || val.toLowerCase() === 'self') return person;
+  return val;
+}
+
+/**
+ * The pool settings with `person`'s set to `from` (w1717, w10803, w10804):
+ * - null / "" / "pool" / "self" / person's own login: removes their key (default unified portal pool).
+ * - "own-first": prefer their own accounts first, falling back to shared portal pool accounts.
+ * - "vault:<name>": pin a specific subscription account (validated via `hasEntry` when provided).
+ * - "<otherLogin>": bill to another person's pool (validated via `hasPool`).
+ */
+export function withPool(
+  pools: Readonly<Record<string, string>> | undefined,
+  person: string,
+  from: string | null | undefined,
+  people: readonly string[],
+  hasPool: (userId: string) => boolean,
+  hasEntry?: (name: string) => boolean,
+): Record<string, string> {
   const login = (id: string) => people.find((u) => u.toLowerCase() === id.trim().toLowerCase());
   const who = login(person);
   if (!who) throw new Error(`${person} is not a login here (${people.join(', ')})`);
   const out = Object.fromEntries(Object.entries(pools ?? {}).filter(([k]) => k.toLowerCase() !== who.toLowerCase()));
   const raw = from?.trim();
-  if (!raw || raw.toLowerCase() === 'self' || raw.toLowerCase() === who.toLowerCase()) return out;
+  if (!raw || raw.toLowerCase() === 'self' || raw.toLowerCase() === 'pool' || raw.toLowerCase() === who.toLowerCase()) return out;
+  if (raw.toLowerCase() === 'own-first') {
+    out[who] = 'own-first';
+    return out;
+  }
+  if (raw.toLowerCase().startsWith('vault:')) {
+    const name = raw.slice(6).trim();
+    if (!NAME.test(name)) throw new Error(`invalid vault account pin "${raw}"`);
+    if (hasEntry && !hasEntry(name)) throw new Error(`no eligible subscription account named ${name} in the vault`);
+    out[who] = `vault:${name}`;
+    return out;
+  }
   const to = login(raw);
-  if (!to) throw new Error(`${raw} is not a login here (${people.join(', ')}); "self" is ${who}'s own pool`);
+  if (!to) throw new Error(`${raw} is not a login here (${people.join(', ')}); "pool" is the portal pool and "self" is ${who}'s own pool`);
   if (!hasPool(to)) throw new Error(`${to} has no Claude or Google pool: no enabled Claude token or Antigravity sign-in of theirs in the vault that its key opens, so ${who}'s work would not start`);
   out[who] = to;
   return out;
@@ -545,9 +600,11 @@ export interface VaultRun {
   userId?: string;
   /**
    * Whose Claude pool the run's token comes from, when it is not `userId`'s own (w1717: the person's pool setting names
-   * another person's pool). Only the Claude token follows it; the GitHub token and the other secrets stay `userId`'s.
+   * another person's pool; w10804: 'pool', 'own-first', or 'vault:<name>'). Only the Claude token follows it; the GitHub token and the other secrets stay `userId`'s.
    */
   claudeOwner?: string;
+  /** w10804: strict owner-only pool (e.g. dispatcher pinned to `pool:<login>` via w5891): never pulls in other owners' `share: 'anyone'` entries. */
+  ownPoolOnly?: boolean;
   /**
    * Whose GitHub token the run gets, when it differs from `userId` (w9511: another owner took over the request for
    * Claude/AI billing, but their GitHub token cannot reach the request's repository, so the previous reachable GitHub
@@ -560,10 +617,10 @@ export interface VaultRun {
 const same = (a: string | undefined, b: string | undefined) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
 
 /**
- * Whether `e` may serve `run` at all (enabled and granted to the run's role and machine). A Claude token serves only
- * its owner's runs (w739: a person's pool, no shared Claude token and no one else's); every other kind is the run's
- * person's own or shared. The ops worker takes the workers' grants; a person's orchestrator takes none: the account
- * setting claudeAccounts.orchestrator is its consent.
+ * Whether `e` may serve `run` at all (enabled and granted to the run's role and machine).
+ * w10804: both `claude` and other entries with `share: 'anyone'` are eligible for any authenticated user in the unified
+ * portal pool (zero per-user `settings.pool` setup). `share: 'owner'` entries stay restricted to their owner (or someone
+ * explicitly billed to that owner's pool via `run.claudeOwner`). `run.ownPoolOnly` enforces a strict owner silo (w5891).
  */
 export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
   if (e.disabled) return false;
@@ -573,7 +630,18 @@ export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
     if (!e.roles.includes(run.role === 'ops' ? 'workers' : run.role)) return false;
     if (run.role !== 'ops' && !e.machines.includes('*') && !e.machines.some((m) => same(m, run.machineId))) return false;
   }
-  if (e.kind === 'claude') return same(e.owner, run.claudeOwner ?? run.userId);
+  if (e.kind === 'claude') {
+    if (run.ownPoolOnly) return same(e.owner, run.claudeOwner ?? run.userId);
+    const co = run.claudeOwner?.trim();
+    if (co && co.toLowerCase().startsWith('vault:')) {
+      const pin = co.slice(6).trim();
+      return same(e.name, pin) && (e.share === 'anyone' || same(e.owner, run.userId));
+    }
+    if (co && co.toLowerCase() !== 'pool' && co.toLowerCase() !== 'own-first' && !same(co, run.userId)) {
+      return same(e.owner, co);
+    }
+    return e.share === 'anyone' || same(e.owner, run.userId);
+  }
   if (e.kind === 'github') return e.share === 'anyone' || same(e.owner, run.githubOwner ?? run.userId);
   return e.share === 'anyone' || same(e.owner, run.userId);
 }
@@ -876,7 +944,7 @@ export class Vault {
       const why = envNameProblem(i.env);
       if (why) throw new Error(why);
     } else if (i.env) throw new Error('env is only for kind env');
-    const share = i.share ?? 'owner';
+    const share = normalizeShare(i.share) ?? 'owner';
     const app = {
       ...(i.appId !== undefined ? { appId: i.appId.trim() } : {}),
       ...(i.appOwners !== undefined ? { appOwners: i.appOwners.map((o) => o.trim()) } : {}),
@@ -920,7 +988,11 @@ export class Vault {
   update(name: string, patch: UpdateInput): VaultEntryMeta {
     return this.change(() => {
       const e = this.find(name);
-      const p = { ...patch, ...(patch.machines ? { machines: patch.machines.map((m) => m.toLowerCase()) } : {}) };
+      const p = {
+        ...patch,
+        ...(patch.share !== undefined ? { share: normalizeShare(patch.share) } : {}),
+        ...(patch.machines ? { machines: patch.machines.map((m) => m.toLowerCase()) } : {}),
+      };
       this.checkGrant({ ...p, kind: e.kind });
       const next = { ...e, ...p };
       if (next.owner === '') delete next.owner;
@@ -1241,8 +1313,90 @@ export class Vault {
   }
 
   /**
+   * w10804: every enabled, openable Antigravity CLI sign-in eligible for `person` given their pool preference:
+   * - `ownPoolOnly`: only `person`'s own sign-ins.
+   * - `poolPref = "vault:<name>"`: that pinned sign-in (if owned by `person` or `share === 'anyone'`).
+   * - `poolPref = "<otherLogin>"`: that owner's sign-ins.
+   * - default (`'pool'` or `'own-first'`): `person`'s own sign-ins + any `share === 'anyone'` portal pool sign-ins.
+   */
+  agyCandidatesFor(
+    person: string | undefined,
+    opts?: { poolPref?: string; ownPoolOnly?: boolean },
+  ): { entry: VaultEntryMeta; token: string }[] {
+    const all = this.agySignIns();
+    if (opts?.ownPoolOnly) return all.filter((x) => same(x.entry.owner, person));
+    const pref = opts?.poolPref?.trim();
+    if (pref && pref.toLowerCase().startsWith('vault:')) {
+      const pin = pref.slice(6).trim();
+      return all.filter((x) => same(x.entry.name, pin) && (x.entry.share === 'anyone' || same(x.entry.owner, person)));
+    }
+    if (pref && pref.toLowerCase() !== 'pool' && pref.toLowerCase() !== 'own-first' && !same(pref, person)) {
+      return all.filter((x) => same(x.entry.owner, pref));
+    }
+    return all.filter((x) => x.entry.share === 'anyone' || same(x.entry.owner, person));
+  }
+
+  /**
+   * w10804: multi-account Google (Antigravity) pool picker using `pickAgyPool()` (`rankQuotaCandidates`),
+   * automatically rotating across multiple Google accounts and skipping capped (`agyCap`), exhausted, or unhealthy sign-ins.
+   * Returns `undefined` when zero eligible sign-ins exist; returns `{ held, views }` when all eligible sign-ins are blocked;
+   * returns `{ entry, token, view, pick }` when a usable sign-in is chosen.
+   */
+  pickAgy(
+    person: string | undefined,
+    opts?: {
+      poolPref?: string;
+      ownPoolOnly?: boolean;
+      sticky?: string;
+      agyInfo?: VaultContext['agyInfo'];
+      agyHeld?: VaultContext['agyHeld'];
+      liveOn?: (fp: string) => number;
+      offsetHours?: number;
+      now?: number;
+    },
+  ): { entry?: VaultEntryMeta; token?: string; view?: AgyPoolView; held?: { why: string; next?: string }; views: Map<string, AgyPoolView>; pick: AgyPoolPick } | undefined {
+    const candidates = this.agyCandidatesFor(person, opts);
+    if (!candidates.length) return undefined;
+    const toPoolAccount = (c: { entry: VaultEntryMeta; token: string }): AgyPoolAccount => {
+      const info = opts?.agyInfo?.(c.entry.name);
+      const capHeld = opts?.agyHeld?.(c.entry.name);
+      return {
+        id: c.entry.id,
+        name: c.entry.name,
+        fingerprint: c.entry.fingerprint,
+        owner: c.entry.owner,
+        share: c.entry.share,
+        ...(info?.quota ? { quota: info.quota } : {}),
+        ...(info?.unhealthy ? { unhealthy: info.unhealthy } : {}),
+        ...(capHeld ? { capHeld } : {}),
+        ...(info?.capPercent !== undefined ? { capPercent: info.capPercent } : {}),
+        ...(opts?.liveOn ? { others: opts.liveOn(c.entry.fingerprint) } : {}),
+      };
+    };
+    const byId = new Map(candidates.map((c) => [c.entry.id, c] as const));
+    const pickOpts = { sticky: opts?.sticky, preferOwner: person, offsetHours: opts?.offsetHours, now: opts?.now };
+    if (opts?.poolPref?.toLowerCase() === 'own-first' && person) {
+      const own = candidates.filter((c) => same(c.entry.owner, person));
+      if (own.length) {
+        const ownPick = pickAgyPool(own.map(toPoolAccount), pickOpts);
+        if (ownPick.account) {
+          const hit = byId.get(ownPick.account.id)!;
+          return { entry: hit.entry, token: hit.token, view: ownPick.views.get(hit.entry.id), views: ownPick.views, pick: ownPick };
+        }
+      }
+    }
+    const pick = pickAgyPool(candidates.map(toPoolAccount), pickOpts);
+    if (pick.account) {
+      const hit = byId.get(pick.account.id)!;
+      return { entry: hit.entry, token: hit.token, view: pick.views.get(hit.entry.id), views: pick.views, pick };
+    }
+    return { held: pick.held, views: pick.views, pick };
+  }
+
+  /**
    * The Antigravity CLI sign-in a person's agy session runs on (w8912, config agentProvider): their own (owner), else one
    * shared with anyone, oldest first. Undefined when there is none or none opens.
+   * For ranked multi-account rotation with cap/quota/health filtering, use `pickAgy()`.
    */
   agyFor(person: string | undefined): { entry: VaultEntryMeta; token: string } | undefined {
     const all = this.agySignIns();
@@ -1395,6 +1549,48 @@ export class Vault {
     return out;
   }
 
+  /**
+   * w10804: a person's effective Claude pool (their own entries + shared `share: 'anyone'` portal pool entries,
+   * respecting `poolPref` and `ownPoolOnly`), ranked and judged by `pickPool` / `rankPoolTokens`.
+   * Unlike `pools()` (which groups by owner for display), this includes shared portal pool tokens for invited members
+   * with zero personal vault entries.
+   */
+  claudePoolFor(
+    person: string | undefined,
+    o: {
+      poolPref?: string;
+      ownPoolOnly?: boolean;
+      usageOf?: (fp: string) => PlanUsage | undefined;
+      liveOn?: (fp: string, except?: string) => number;
+      limits?: PoolLimitsOf;
+      now?: () => number;
+      reservedFor?: (fp: string) => string | undefined;
+    } = {},
+  ): { entry: VaultEntryMeta; view: PoolView; live: number; priority: boolean }[] {
+    this.reload();
+    const limits = o.limits?.() ?? POOL_DEFAULTS;
+    const now = o.now?.() ?? Date.now();
+    const run: VaultRun = {
+      machineId: '*',
+      role: 'orchestrator',
+      userId: person,
+      ...(o.poolPref ? { claudeOwner: o.poolPref } : {}),
+      ...(o.ownPoolOnly ? { ownPoolOnly: true } : {}),
+    };
+    const entries = this.data.entries.filter((e) => e.kind === 'claude' && eligible(e, run));
+    if (!entries.length) return [];
+    const list = entries.map((e) => ({ e, t: this.poolToken(e, o.usageOf, o.liveOn, undefined, now, o.reservedFor, limits) }));
+    const pick = pickPool(list.map((x) => x.t), { orchestrator: false, limits, preferOwner: person, now });
+    const first = pick.token?.id;
+    const byId = new Map(list.map((x) => [x.t.id, x] as const));
+    const okTokens = rankPoolTokens(list.filter((x) => usable(pick.views.get(x.t.id)!)).map((x) => x.t), limits, now, person);
+    const restTokens = rankPoolTokens(list.filter((x) => !usable(pick.views.get(x.t.id)!)).map((x) => x.t), limits, now, person);
+    return [...okTokens, ...restTokens].map((t) => {
+      const e = byId.get(t.id)!.e;
+      return { entry: this.meta(e), view: pick.views.get(t.id)!, live: t.others, priority: t.id === first };
+    });
+  }
+
   /** The fingerprint of the Claude entry a session ran on last (persisted across restarts, w10138), for attributing its stopped session. */
   lastPickOf(sessionId: string): string | undefined {
     const id = this.lastPick.get(sessionId);
@@ -1437,38 +1633,47 @@ export class Vault {
       const limits = o.limits?.() ?? POOL_DEFAULTS;
       const now = o.now?.() ?? Date.now();
       const tried = new Set<string>();
+      const ownFirst = run.claudeOwner?.toLowerCase() === 'own-first' && !!run.userId;
       // A token that does not open (sealed by another key) is skipped for the next best.
-      for (;;) {
-        const tokens = granted.filter((e) => e.kind === 'claude' && !tried.has(e.id)).map((e) => this.poolToken(e, o.usageOf, o.liveOn, run.sessionId, now, o.reservedFor, limits));
-        if (!tokens.length) break;
-        const pick = pickPool(tokens, { orchestrator: run.role === 'orchestrator', ops: run.role === 'ops', limits, sticky, now });
-        if (!pick.token) {
-          out.claudeHold = pick.held;
-          break;
-        }
-        const e = this.byId(pick.token.id)!;
-        const v = this.open(key, e);
-        if (v) {
-          if (run.sessionId) {
-            const prev = this.lastPick.get(run.sessionId);
-            this.lastPick.delete(run.sessionId);
-            this.lastPick.set(run.sessionId, e.id);
-            // Oldest first: a portal that runs for months keeps the last few thousand sessions' picks only.
-            let evicted = false;
-            if (this.lastPick.size > MAX_LAST_PICKS) {
-              this.lastPick.delete(this.lastPick.keys().next().value!);
-              evicted = true;
-            }
-            if (prev !== e.id || evicted) this.savePicks();
-            const r = this.recent.get(e.fingerprint) ?? new Map<string, number>();
-            r.set(run.sessionId, now);
-            this.recent.set(e.fingerprint, r);
+      const tryList = (subset: VaultEntry[]): boolean => {
+        for (;;) {
+          const tokens = subset.filter((e) => !tried.has(e.id)).map((e) => this.poolToken(e, o.usageOf, o.liveOn, run.sessionId, now, o.reservedFor, limits));
+          if (!tokens.length) return false;
+          const pick = pickPool(tokens, { orchestrator: run.role === 'orchestrator', ops: run.role === 'ops', limits, sticky, preferOwner: run.userId, now });
+          if (!pick.token) {
+            out.claudeHold = pick.held;
+            return false;
           }
-          out.claude = { entry: this.meta(e), token: v, how: pick.how ?? 'normal' };
-          break;
+          const e = this.byId(pick.token.id)!;
+          const v = this.open(key, e);
+          if (v) {
+            if (run.sessionId) {
+              const prev = this.lastPick.get(run.sessionId);
+              this.lastPick.delete(run.sessionId);
+              this.lastPick.set(run.sessionId, e.id);
+              // Oldest first: a portal that runs for months keeps the last few thousand sessions' picks only.
+              let evicted = false;
+              if (this.lastPick.size > MAX_LAST_PICKS) {
+                this.lastPick.delete(this.lastPick.keys().next().value!);
+                evicted = true;
+              }
+              if (prev !== e.id || evicted) this.savePicks();
+              const r = this.recent.get(e.fingerprint) ?? new Map<string, number>();
+              r.set(run.sessionId, now);
+              this.recent.set(e.fingerprint, r);
+            }
+            out.claude = { entry: this.meta(e), token: v, how: pick.how ?? 'normal' };
+            return true;
+          }
+          tried.add(pick.token.id);
+          out.problems.push(`vault entry ${pick.token.name} does not open with this key (rotate it)`);
         }
-        tried.add(pick.token.id);
-        out.problems.push(`vault entry ${pick.token.name} does not open with this key (rotate it)`);
+      };
+      const allClaude = granted.filter((e) => e.kind === 'claude');
+      const ownClaude = ownFirst ? allClaude.filter((e) => same(e.owner, run.userId)) : [];
+      if (!(ownClaude.length && tryList(ownClaude))) {
+        out.claudeHold = undefined;
+        tryList(allClaude);
       }
       if (!out.claude && run.sessionId && sticky && tried.has(sticky)) {
         this.lastPick.delete(run.sessionId);
@@ -1513,6 +1718,8 @@ export interface VaultContext {
   agyModelFor?: (person: string | undefined) => string | undefined;
   /** w9491: why the portal's weekly Gemini cap keeps it off this Antigravity sign-in now, and until when (server/agyCap.ts); undefined: free. */
   agyHeld?: (signInName: string) => { why: string; until?: string } | undefined;
+  /** w10804: quota, health-check failure, and effective cap percent for an Antigravity sign-in, used by `vault.pickAgy()`. */
+  agyInfo?: (signInName: string) => { quota?: readonly AgyQuotaGroup[]; unhealthy?: { why: string }; capPercent?: number } | undefined;
   /** A run that wanted a vault Claude token and fell back, or an entry that would not open: for the log and system_status. */
   onProblem?: (line: string) => void;
   /** Whether a GitHub token may be handed out (not refused by GitHub, not expired: server/githubTokens.ts, w868). */

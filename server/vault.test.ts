@@ -227,15 +227,17 @@ test('eligible: role, machine and share', () => {
   assert.equal(eligible(gh({ roles: ['workers'] }), run), false);
   assert.equal(eligible(gh({ machines: ['m3'] }), run), false);
   assert.equal(eligible(gh({ machines: ['m3', 'M5'] }), run), true);
-  // A Claude token serves only its owner (w739): shared and other people's tokens are in nobody's pool.
-  assert.equal(eligible(meta('a'), run), false, 'a Claude token with no owner serves nobody');
-  assert.equal(eligible(meta('a', { owner: 'ben' }), run), true);
-  assert.equal(eligible(meta('a', { owner: 'loth', share: 'anyone' }), run), false, "another person's token, shared or not");
+  // w10804: Claude tokens with share: 'anyone' are eligible in the unified portal pool; share: 'owner' stays private to its owner.
+  assert.equal(eligible(meta('a'), run), true, 'a Claude token with share: anyone serves any run in the portal pool');
+  assert.equal(eligible(meta('a', { owner: 'ben', share: 'owner' }), run), true);
+  assert.equal(eligible(meta('a', { owner: 'loth', share: 'anyone' }), run), true, 'shared Claude token is eligible for other users (w10804)');
+  assert.equal(eligible(meta('a', { owner: 'loth', share: 'owner' }), run), false, "another person's owner-only token is not eligible");
+  assert.equal(eligible(meta('a', { owner: 'loth', share: 'anyone' }), { ...run, ownPoolOnly: true }), false, 'strict ownPoolOnly excludes shared tokens of others');
   assert.equal(eligible(meta('a', { owner: 'ben', roles: ['workers'] }), run), false, 'the standing role is not granted');
   // The ops worker takes the workers' grants on no machine; a person's orchestrator takes no grant at all.
   assert.equal(eligible(meta('a', { owner: 'ben', roles: ['workers'], machines: ['m3'] }), { ...run, role: 'ops' }), true);
   assert.equal(eligible(meta('a', { owner: 'ben', roles: [], machines: [] }), { ...run, role: 'orchestrator' }), true);
-  assert.equal(eligible(meta('a', { owner: 'loth', roles: [], machines: [] }), { ...run, role: 'orchestrator' }), false);
+  assert.equal(eligible(meta('a', { owner: 'loth', share: 'owner', roles: [], machines: [] }), { ...run, role: 'orchestrator' }), false);
   assert.equal(eligible(gh({ share: 'owner', owner: 'ben' }), run), true, 'user ids compare without case');
   assert.equal(eligible(gh({ share: 'owner', owner: 'loth' }), run), false);
   assert.equal(eligible(gh({ share: 'owner', owner: 'loth' }), { ...run, userId: undefined }), false);
