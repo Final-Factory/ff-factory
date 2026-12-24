@@ -132,6 +132,18 @@ export function rerunVerdictsIn(log: string): RerunVerdicts {
   return { passed, failed: [...failed] };
 }
 
+/** ffu's inherited.py ran a failed test again at the first parent of the pull request's merge, which it always calls "main's tip". */
+const TIP_RE = /(?:^|[\s\]])(\S+) (passes|fails) at main's tip ([0-9a-f]{7,40})\b(?! \()/;
+
+/** What one job log says of a pull request's failed tests at its base (w11144). The base may be another pull request's branch. */
+export function tipVerdictsIn(log: string): { test: string; passes: boolean; base: string }[] {
+  if (!log.includes(" at main's tip ")) return [];
+  return log.split('\n').flatMap((raw) => {
+    const m = TIP_RE.exec(raw);
+    return m ? [{ test: m[1]!.replace(/^##\[\w+\]/, ''), passes: m[2] === 'passes', base: m[3]! }] : [];
+  });
+}
+
 /** The verdicts of a run's jobs together. */
 export function joinReruns(all: readonly RerunVerdicts[]): RerunVerdicts {
   const passed: Record<string, number> = {};
