@@ -7,6 +7,9 @@
  */
 export type LightCapMode = 'off' | 'warn' | 'on';
 
+/** One mode for every computer, or by machine id, with `default` for the rest. */
+export type LightModes = LightCapMode | Record<string, LightCapMode>;
+
 /** Config lightFolderCap: how it runs everywhere (`default`), and a computer's own mode, or its own limit as a number. */
 export interface LightFolderCapConfig {
   default?: LightCapMode;
@@ -15,11 +18,14 @@ export interface LightFolderCapConfig {
    * w10897: whether a folder is retired as well while its worker's idle process still runs (it is stopped first, as a game
    * sandbox's is) or a message to it has waited long for an agent place. "warn" only journals which.
    */
-  early?: LightCapMode;
+  early?: LightModes;
 }
 
-/** `early` when unset. */
-export const LIGHT_EARLY_DEFAULT: LightCapMode = 'warn';
+/**
+ * `early` when unset: lothdesktop goes first. The folders the live warn pass named on every computer were checked on 2026-12-24:
+ * each worker was idle and waiting, and the two with unsaved work were refused by the delete itself.
+ */
+export const LIGHT_EARLY_DEFAULT: LightModes = { default: 'warn', lothdesktop: 'on' };
 
 /** The least a derived limit is: a computer set to run one or two agents still keeps some waiting workers' folders. */
 export const LIGHT_CAP_FLOOR = 4;
@@ -33,8 +39,16 @@ const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isI
  * (a hand-edited config) reads as "warn", the side that deletes nothing.
  */
 export function lightCapOf(c: unknown, machine: string, agents: number): { mode: LightCapMode; cap: number; early: LightCapMode } {
-  const early = c && typeof c === 'object' ? (c as LightFolderCapConfig).early : undefined;
-  return { ...limitOf(c, machine, agents), early: early === undefined ? LIGHT_EARLY_DEFAULT : isMode(early) ? early : 'warn' };
+  const cfg: LightFolderCapConfig = c && typeof c === 'object' ? c : {};
+  return { ...limitOf(c, machine, agents), early: modeOn(cfg.early, machine, LIGHT_EARLY_DEFAULT) };
+}
+
+function modeOn(v: unknown, machine: string, unset: LightModes): LightCapMode {
+  if (v && typeof v === 'object') {
+    const own = Object.entries(v).find(([k]) => k.toLowerCase() === machine.toLowerCase())?.[1];
+    v = own === undefined ? (v as Record<string, unknown>).default : own;
+  }
+  return v === undefined ? typeof unset === 'string' ? unset : modeOn(unset, machine, 'warn') : isMode(v) ? v : 'warn';
 }
 
 function limitOf(c: unknown, machine: string, agents: number): { mode: LightCapMode; cap: number } {
@@ -54,11 +68,13 @@ export const lightNumber = (id: string): number => Number(id.slice('agent'.lengt
 
 /** Why `v` is no valid lightFolderCap setting (set_app_config), or undefined. */
 export function lightCapConfigError(v: unknown): string | undefined {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return 'lightFolderCap must be an object: { default?: "off"|"warn"|"on", early?: "off"|"warn"|"on", machines?: { <machine id>: "off"|"warn"|"on"|<limit> } }';
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return 'lightFolderCap must be an object: { default?: "off"|"warn"|"on", early?: "off"|"warn"|"on" or { default?, <machine id>: ... }, machines?: { <machine id>: "off"|"warn"|"on"|<limit> } }';
   const c = v as Record<string, unknown>;
   for (const k of Object.keys(c)) if (k !== 'default' && k !== 'early' && k !== 'machines') return `lightFolderCap has no key "${k}" (default, early, machines)`;
   if (c.default !== undefined && !isMode(c.default)) return 'lightFolderCap.default must be "off", "warn" or "on"';
-  if (c.early !== undefined && !isMode(c.early)) return 'lightFolderCap.early must be "off", "warn" or "on"';
+  const early = c.early;
+  const ok = early === undefined || isMode(early) || (!!early && typeof early === 'object' && !Array.isArray(early) && Object.values(early).every(isMode));
+  if (!ok) return 'lightFolderCap.early must be "off", "warn" or "on", or an object of machine id (or "default") to one of them';
   if (c.machines !== undefined) {
     if (!c.machines || typeof c.machines !== 'object' || Array.isArray(c.machines)) return 'lightFolderCap.machines must be an object of machine id to "off", "warn", "on" or a limit';
     for (const [k, m] of Object.entries(c.machines)) if (!isMode(m) && !isCount(m)) return `lightFolderCap.machines.${k} must be "off", "warn", "on" or a whole number from 1 to 999`;

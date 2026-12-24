@@ -536,7 +536,9 @@ the project archived at the hub.
 - **Deploys.** After the hub's verify, and after a hub rollback, `fff-update` starts `fff-cell restart-running` in a
   unit of its own: each running cell restarts onto the hub's current release, one at a time, with a 2-minute health
   wait. A cell that does not come back is reported to the dispatcher; the hub is not touched. There is no per-cell
-  rollback and no drain of a cell's turns before its restart.
+  rollback and no drain of a cell's turns before its restart. The hub sends such a cell no update call: it reads the
+  commit in the cell's `/api/health` for up to 10 minutes and logs `cell <id>: runs the hub's release, now on <commit>
+  like the hub`, or that it did not come to that commit and what it last answered (w11189).
 - **Backups.** `projects` is archived with the hub's folders; the backup refuses to run if `/etc/fff/cells` is under
   `/srv/fff`, and the drill checks the first cell in the archive (its config, data JSON and its vault copy against its
   own key) and that no hub or cell key is in it by content hash.

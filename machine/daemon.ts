@@ -7,7 +7,7 @@
 import { onSlowCheck } from '../server/checkLane.ts';
 import { startCheck } from '../server/startChecks.ts';
 import type { StartChecks } from '../server/startChecksThread.ts';
-import { offLoop } from '../server/fsChecks.ts';
+import { offLoop, quickLook } from '../server/fsChecks.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -60,7 +60,7 @@ import { DaemonWrites, SlotCaches, asDaemonWrite, deadSlotCacheMode, deadSlotCac
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersBroker, processStartTimes } from './playersBroker.ts';
-import { bootAnchorFile, bootAnchorWarning, bootedAtMs, initBootAnchor } from './pids.ts';
+import { bootAnchorFile, bootAnchorWarning, bootedAtMs, bootFor, initBootAnchor } from './pids.ts';
 import { brokerLauncher } from './playersLaunch.ts';
 import { adoptSurvivors, longRunsRpcHandlers, longRunsSetting, type LongRunsDeps } from './longRuns.ts';
 import { playerFenceFor, type PlayerFence } from './playerFence.ts';
@@ -185,7 +185,8 @@ import { DaemonVoice, type DaemonVoiceSettings } from './voice.ts';
 import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './playerCache.ts';
 import type { WorkBars } from '../shared/workSettings.ts';
 import { CLAIM_REFRESH_MS, UnityMemory } from './memClaims.ts';
-import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder } from './benchLock.ts';
+import { LOOK_MS, TicketLook } from './ticketLook.ts';
+import { benchLockDir, readBenchLock, readBenchQueue, timedHolder } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
 import { CiMemory, liveCiMemory, writeCiMemory } from './ciMemory.ts';
@@ -214,7 +215,7 @@ import { ensureSshRefuse, sshRefuseDir, workerSshLine, workerSshMode, workerSshS
 import { RunnerPlace, isFfuRunner, quietRunner, readRegistrationOffLoop, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { darwinStartedAt, hookRestartMode, linuxStartedAt } from './hookRestart.ts';
-import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, rawLogBlobs, pinnedHookDir, pinnedHookWrite, readText, type HookSource } from './hookRefresh.ts';
+import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, rawLogBlobs, pinnedHookDir, pinnedHookWrite, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { RunnerCacheFiles } from './runnerCacheFile.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
@@ -257,6 +258,7 @@ import { ffuSlotCountIn } from '../shared/ffuSlotCount.ts';
 import { ciMemoryMarks } from '../shared/ciMemorySetting.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
+import { nodeOrphanMode, readCiMarks } from './nodeOrphans.ts';
 import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, type KeptLookup, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
@@ -1679,9 +1681,10 @@ export class Daemon {
     // w10901: the memory Unity here still grows into, claimed in the build gate's own count (machine/memClaims.ts)
     const unityMemory =
       cfg.root && !poolDeps
-        ? new UnityMemory({ root: cfg.root, pid: process.pid, stateFile: path.join(appDirOfConfig(cfg), 'unity-seen.json'), now: () => Date.now(), alive: isAlive, memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line) })
+        ? new UnityMemory({ root: cfg.root, pid: process.pid, stateFile: path.join(appDirOfConfig(cfg), 'unity-seen.json'), now: () => Date.now(), alive: isAlive, memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line),
+            files: { write: (...a) => quickLook('writeClaim', ...a), read: (...a) => quickLook('readClaims', ...a) } })
         : undefined;
-    if (unityMemory) setInterval(() => unityMemory.refresh(), CLAIM_REFRESH_MS).unref();
+    if (unityMemory) setInterval(() => void unityMemory.refresh(), CLAIM_REFRESH_MS).unref();
     this.slotMailbox = cfg.unitySlotsDir ?? path.join(appDirOfConfig(cfg), 'unity-slots');
     this.slots = new UnitySlots({
       dir: cfg.slotQueueDir ?? path.join(appDirOfConfig(cfg), 'slot-queue'),
@@ -1867,7 +1870,7 @@ export class Daemon {
       timedRunLive: (id) => !!this.timed?.active().includes(id),
       wakeAt: (id) => this.wakes.get(id),
       // w3715: a stopped worker's detached bench script keeps the machine's bench lock; its far check-in must not keep it
-      holdsTicket: (id) => cfg.root !== undefined && holdsOwnTicket(this.sweepTickets(cfg.root), id),
+      holdsTicket: (id) => cfg.root !== undefined && holdsOwnTicket(this.benchTickets(cfg.root), id),
       hostSince: (id) => (this.hosted && /^[\w-]+$/.test(id) ? this.hostSinceCached(id) : undefined),
       liveSandboxes: () => new Set([...this.entries.values()].filter((e) => e.s.live && e.spec?.sandbox).map((e) => e.spec!.sandbox!)),
       ready: () => this.welcomed,
@@ -1888,6 +1891,11 @@ export class Daemon {
       onEvent: (text) => this.send({ type: 'sandbox_event', text: `Leftover processes: ${text}` }),
       afterKill: () => this.slots.tick(),
       personPlay: () => this.personSettings.enabled,
+      nodeOrphans: () => nodeOrphanMode(),
+      strictEnvOf: (pids, unread) => readEnvs(platform, pids, { unread }),
+      ...(real ? { freshProcs: () => realUnityDeps(platform).procs() } : {}),
+      ciMarks: (pids) => readCiMarks(platform, pids, (want, unread) => readEnvs(platform, want, { ci: true, unread })),
+      ownSession: () => process.env.FF_SESSION_ID,
       pauseEnds: () => this.pauseStop.endsNow(),
       ...leftoverDeps,
     });
@@ -2619,7 +2627,9 @@ export class Daemon {
       opsRunner: (root) => isOpsRunner(root),
       owns: (root) => owners.mine(root, 'ci hook refresh'),
       ownershipEnforced: () => owners.enforcing,
-      read: (file) => readText(file),
+      read: (file) => startCheck('sweep', 'readText', file),
+      isLink: (dir) => startCheck('sweep', 'isLink', dir),
+      insideRoot: (dir, root) => startCheck('sweep', 'insideRoot', dir, root),
       // w8299: through a pinned folder, so a bench-hook swapped for a link after the look is never written through
       write: (file, text, exec) => pinnedHookWrite(cfg.root, file, text, exec),
       mkdir: (dir) => pinnedHookDir(cfg.root, dir),
@@ -4424,6 +4434,13 @@ export class Daemon {
       void this.benchProxy.restoreAll(true);
       this.timers.push(setInterval(this.timerFn('benchProxy.restoreAll', () => void this.benchProxy!.restoreAll()), 60_000));
     }
+    if (this.cfg.root) {
+      const lock = benchLockDir(this.cfg.root);
+      const look = new TicketLook({ read: () => quickLook('queueTickets', lock, bootFor(pidAlive)), readNow: () => queueTickets(lock, pidAlive), log: (l) => log(l) });
+      this.ticketLook = look;
+      void look.refresh();
+      this.timers.push(setInterval(this.timerFn('ticketLook.refresh', () => void look.refresh()), LOOK_MS));
+    }
     this.timers.push(setInterval(this.timerFn('benchTurn.tick', () => void this.benchTurn.tick()), 5_000));
     this.timers.push(setInterval(this.timerFn('benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
     this.timers.push(setInterval(this.timerFn('benchQuiet.tick', () => void this.benchQuiet.tick()), 5_000));
@@ -5613,7 +5630,7 @@ export class Daemon {
       if (unity && left.at) Object.assign(unity, { playerList: left.players, leftoverProcesses: left.others, ...(left.busyJobs.length ? { busyJobs: left.busyJobs } : {}) });
       // w10826: read bench queue tickets once per stats tick and share across benchLock/benchQueue/benchWarnings/benchState (eliminates 4x redundant sync dir scans).
       const now = Date.now();
-      const tickets = this.cfg.root ? queueTickets(benchLockDir(this.cfg.root), pidAlive) : undefined;
+      const tickets = this.cfg.root ? this.benchTickets(this.cfg.root) : undefined;
       // A timed run's bench lock (w1600): the portal keeps Live view editors from starting beside it.
       const benchLock = readBenchLock(this.cfg.root, now, pidAlive, tickets);
       // Its timed legs, running or waiting (w1628): a release build goes to another build computer meanwhile.
@@ -5759,12 +5776,10 @@ export class Daemon {
     return this.slots.describe();
   }
 
-  /** The bench queue's tickets, read at most every 5 s: a leftovers sweep asks once per stopped session it looks at (w3715). */
-  private sweepTicketsCache?: { at: number; tickets: QueueTicket[] };
-  private sweepTickets(root: string): QueueTicket[] {
-    const at = Date.now();
-    if (!this.sweepTicketsCache || at - this.sweepTicketsCache.at > 5_000) this.sweepTicketsCache = { at, tickets: queueTickets(benchLockDir(root), pidAlive) };
-    return this.sweepTicketsCache.tickets;
+  /** The bench queue's tickets as the look on the thread last read them (machine/ticketLook.ts, w10397); read here until start(). */
+  private ticketLook?: TicketLook;
+  private benchTickets(root: string): QueueTicket[] {
+    return this.ticketLook?.tickets() ?? queueTickets(benchLockDir(root), pidAlive);
   }
 
   /** A look at the Unity slots when due: every 15 s, or at once while a launch waits or holds one. */
@@ -5793,6 +5808,7 @@ export class Daemon {
     const root = this.cfg.root;
     if (!root || !this.benchSent) return;
     try {
+      // Its own read: before the first ticketLook answer that one reads on the main loop.
       const tickets = await startCheck('notes', 'benchTickets', root);
       const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
       const base = { ...editorSessions(placed, this.benchMarks), ...this.benchMarks };
@@ -6024,7 +6040,7 @@ export class Daemon {
   }
 
   private timedHolderHere(): Holder | undefined {
-    const t = timedHolder(this.cfg.root);
+    const t = this.cfg.root ? timedHolder(this.cfg.root, Date.now(), pidAlive, this.benchTickets(this.cfg.root)) : undefined;
     if (!t) return undefined;
     const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
     const own = holderSandboxes(t, this.pool.list().map((sb) => ({ id: sb.id, path: sb.path })), placed);
@@ -9225,7 +9241,7 @@ export class Daemon {
     let bench: string | undefined;
     if (this.cfg.root) {
       try {
-        const t = queueTickets(benchLockDir(this.cfg.root), pidAlive).find((q) => q.mode === 'exclusive' && q.granted && !q.revoked);
+        const t = this.benchTickets(this.cfg.root).find((q) => q.mode === 'exclusive' && q.granted && !q.revoked);
         if (t) bench = `${t.what}${t.session ? `, ${t.session}` : ''}`;
       } catch {
         // no queue: no hold
@@ -10144,6 +10160,8 @@ if (isMainModule(import.meta.filename)) {
   // w8616: a home walk's folder read that does not answer (a macOS privacy check) is said in the log and passed over.
   useHomeWalkLog((line) => log(line));
   // w6784: a probe kind whose last one is stuck past its kill (a WMI hang) is not piled up on; FF_PROBE_GUARD=off|warn|enforce.
+  // w11174: a stopped worker's programs that run the daemon's own node: FF_NODE_ORPHANS=off|log|end (machine/nodeOrphans.ts).
+  log(`node orphans: ${nodeOrphanMode()} (w11174)`);
   log(`probe guard: ${useProbeGuard(process.env.FF_PROBE_GUARD, (line) => log(line))} (w6784)`);
   // A worker root (w513): agents and the scripts they run find the player slots (and the nightly history) in it.
   // w5501: a CARGO_HOME outside the root (the person's ~/.cargo on C:, where a Low worker's `cargo fetch` was refused) moves

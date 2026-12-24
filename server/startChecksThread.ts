@@ -2,6 +2,7 @@
 import { hostLookNow } from '../machine/hostLook.ts';
 import { probeTools } from '../machine/baseline.ts';
 import { benchTickets, readPassedMarks, writeBenchPriorities } from '../machine/benchLock.ts';
+import { insideRoot, readText } from '../machine/hookRefresh.ts';
 import { sameFolder, trulyWithin, workerFolders } from '../machine/pausedClones.ts';
 import { listRealFolder, renameInRealFolder } from '../machine/lfsUnlink.ts';
 import { linkBetween, lowFileWork } from '../machine/lowIntegrity.ts';
@@ -13,6 +14,7 @@ import { daemonSccacheReady } from './agentSccache.ts';
 import { serveChecks } from './checkLane.ts';
 import { writeCheckoutPinFile } from './checkoutPin.ts';
 import { prepareSlotHome, slotHomeReady } from './claudeHome.ts';
+import { isLink } from './fsLink.ts';
 
 const TOOLS = { uv: pinnedUv, gh: pinnedGh, agy: pinnedAgy, shellcheck: pinnedShellcheck, gitleaks: pinnedGitleaks, python: pinnedAgentPython, rust: pinnedRust };
 
@@ -45,6 +47,9 @@ const CHECKS = {
   readPassedMarks,
   writeBenchPriorities,
   writeCheckoutPinFile,
+  isLink: (p: string) => isLink(p),
+  insideRoot: (dir: string, root: string | undefined) => insideRoot(dir, root),
+  readText: (file: string) => readText(file),
   lowFileWork: (s: Parameters<typeof lowFileWork>[0]) => lowFileWork(s),
 };
 

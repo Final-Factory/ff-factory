@@ -225,9 +225,9 @@ export function readCrashHold(root: string | undefined, session: string | undefi
  * limit still counts while nobody waits (w1832): the queue revokes it at the deadline a waiter sets, and what it quieted
  * comes back then.
  */
-export function timedHolder(root: string | undefined, now: number = Date.now(), alive: (pid: number) => boolean = pidAlive): (QueueTicket & { until: number; kept?: boolean }) | undefined {
+export function timedHolder(root: string | undefined, now: number = Date.now(), alive: (pid: number) => boolean = pidAlive, tickets?: QueueTicket[]): (QueueTicket & { until: number; kept?: boolean }) | undefined {
   if (!root) return undefined;
-  for (const t of queueTickets(benchLockDir(root), alive)) {
+  for (const t of tickets ?? queueTickets(benchLockDir(root), alive)) {
     if (t.mode !== 'exclusive' || !t.granted || t.revoked) continue;
     // w1832 (bench_queue.py timed_hold): a turn past its limit goes on while nobody queues behind it, so it still holds
     // the machine; its end is the deadline a waiter set, else its turn's end (or the 5-minute warning from now, past it)
