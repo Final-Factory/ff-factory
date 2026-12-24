@@ -172,6 +172,7 @@ import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHold
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
 import { CI_MEMORY, CiMemory } from './ciMemory.ts';
+import { memOfPids } from './procMemory.ts';
 import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietState } from './benchQuiet.ts';
 import { quietSignal } from './quietSignal.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeCiStarted, writeRunnersFile } from './benchRunners.ts';
@@ -1964,7 +1965,7 @@ export class Daemon {
     });
     // w7737: other agent sessions' build tools beside a timed run, paused to the turn's end or 15 minutes (stage 2, lothsahn's
     // go; daemon.json benchQuiet "warn" switches back to the log only)
-    // w10817: with no timed run, a CI job short of memory holds the workers' compiles back the same way (ciMemory.ts)
+    // w10817, w10898: with no timed run, the builds that have no memory beside a CI job wait the same way (ciMemory.ts)
     const ciMemory = new CiMemory({
       settings: machineReal ? CI_MEMORY[cfg.id.toLowerCase()] : undefined,
       ciJobs: () => this.runningCiJobs(),
@@ -1977,6 +1978,7 @@ export class Daemon {
       procs: () => pd.procs(),
       freshProcs: () => realUnityDeps(platform).procs(),
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
+      memOf: (pids) => memOfPids(platform, pids),
       log: (line) => log(line),
       onEvent: (e) => this.recordThrottle(e),
       // SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows, each process checked to be the one listed (w8095)
