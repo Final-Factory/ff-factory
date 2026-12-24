@@ -173,7 +173,7 @@ import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { barredWorkOf, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuLegsStartable, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { barredWorkOf, loadTestYesText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuLegsStartable, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
@@ -1253,7 +1253,11 @@ export class Agents {
       },
       // w8420, w8509: agent work its computer's work settings bar (FFU, a pair run, a timed leg, window work under
       // noBuildWork; GPU work under noGpuWork; load tests under noLoadTests) is not resumed there.
-      barredWork: (info) => this.workBarOfWorker(info, info.machineId),
+      barredWork: (info) => {
+        const bar = this.workBarOfWorker(info, info.machineId);
+        if (!bar) this.orchestrators?.noteLoadTestResume(info, this.workIdsOf(info));
+        return bar;
+      },
       reserved: (id) => this.builds.seats(id),
       seats: (id) => {
         const m = store.machines.get(id);
@@ -5934,7 +5938,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const open = this.workIdsOf(info, this.workByWorker, this.workByWorker && this.store.work).map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
     if (!open.length) return kindBarOf(machine, 'game', 'game work');
     for (const w of open) {
-      const bar = barredWorkOf(bars, w);
+      const bar = barredWorkOf(bars, w, '', machine);
       if (bar) return bar;
     }
     return undefined;
@@ -6679,7 +6683,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // view, a player build or timed work on the computers that come first for it.
     const workflows = changesWorkflows(`${w.title}\n${w.brief}\n${w.repo ?? ''}\n`);
     // w8509 second review: never a computer whose work settings bar it (startMoved would refuse it, and the restart wait 10 minutes)
-    const places = (workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => (!pin?.ids?.length || namesMachine(pin.ids, p.id)) && !barredWorkOf(workBarsOf(p.id), w));
+    const places = (workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => (!pin?.ids?.length || namesMachine(pin.ids, p.id)) && !barredWorkOf(workBarsOf(p.id), w, '', p.id));
     const kind: NeedKind = needsOf(w) === 'agent' ? 'agent' : 'game';
     const first: FirstKind | false = needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w));
     const pick = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), w.priority), w.id), isFfuCargoWork(w) && !w.pair), kind, workflows, first);
@@ -7513,7 +7517,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const m = this.store.machines.get(to);
     if (!m) throw new Error(`${to} is not known`);
     // w8509 review: no move or lost-worker restart puts work on a computer whose work settings bar it
-    const bar = barredWorkOf(workBarsOf(to), w);
+    const bar = barredWorkOf(workBarsOf(to), w, '', to);
     if (bar) throw new Error(`${workBarText(to, bar)}: ${w.id} is not moved there`);
     const agent = needsOf(w) === 'agent';
     const seats = poolSettingsOf(m)?.maxAgentsPerSandbox ?? 2;
@@ -10808,7 +10812,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             const reserved = item && !linked ? this.reservedProblem(w.info.machineId, item) : undefined;
             if (reserved) throw new Error(reserved);
             // w8420: nor is build or test work handed to a worker on a computer that takes none (LothLaptop)
-            const nbHere = item && w.info.machineId ? barredWorkOf(workBarsOf(w.info.machineId), item, text) : undefined;
+            const nbHere = item && w.info.machineId ? barredWorkOf(workBarsOf(w.info.machineId), item, text, w.info.machineId) : undefined;
             if (nbHere) throw new Error(`${workBarText(w.info.machineId!, nbHere)}. Start a worker for ${item!.id} on another computer with start_agent, or leave it Queued.`);
             // A request the worker is not on (w740): related to what it did, it goes to this session (a fix for what it shipped,
             // the next step, a correction to its PR); unrelated, it starts a NEW session in the same sandbox. Related means a
@@ -12554,6 +12558,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           expires_days: z.number().int().min(1).max(60).optional().describe('With when: dropped unmet after this many days, your person told (default 14).'),
           disk_cleanup: z.string().optional().describe('Machine id; "" clears (w3328).'),
           main_clone: z.union([z.string(), z.literal(false)]).optional().describe("A machine id (\"m5\"): grant the request's workers on that machine work in its main clone (quit its editor cleanly, back up, fetch and checkout, reopen Unity; nothing else), as request_work main_clone does. Only your person's own request, never one from the intake, and only in a turn they started with their own words, when they asked for work in that clone. false takes it back. A running worker gets it with its next message (message_agent)."),
+          load_test_yes: z.union([z.string(), z.literal(false)]).optional().describe('w11163: a machine id: your owner\'s own yes lets this one request\'s load test onto it despite noLoadTests, until it closes. words: their whole message or card answer, verbatim: a plain yes naming (or answering a question that names) the request, computer and load test. false: takes it back, as soon as they say no.'),
           spend_read: z.boolean().optional().describe("true: its workers may use spend_export (like ledger_read)."),
           ledger_read: z.boolean().optional().describe("true: the request's workers may list and read every open and stalled request with read_work (a ledger task); false takes it back. Your person's own request only; never a request from the intake."),
           hold: z
@@ -13308,6 +13313,7 @@ ${fp}`;
         w.spendRead ? `Its workers may export the spend record (spend_export; granted by ${w.spendRead.by}).` : '',
         w.report ? `Its result is a ${w.report.kind} report (marked by ${w.report.by}): ${w.reports?.length ? `filed as ${w.reports.map((r) => `${r.id} "${r.title}"`).join(', ')}` : 'none filed yet; its DONE waits for one'}.` : w.reports?.length ? `Reports: ${w.reports.map((r) => `${r.id} "${r.title}"`).join(', ')}.` : '',
         w.mainCloneAccess ? `Its workers on ${w.mainCloneAccess.machine} may work in that machine's main clone (quit the editor, back up, git fetch and checkout, reopen Unity; granted by ${w.mainCloneAccess.by}).` : '',
+        w.loadTestYes ? `Its load test may be placed on ${w.loadTestYes.machine} until it closes: ${loadTestYesText(w.loadTestYes)}. Placement only: the worker's command guard still refuses load-test launches.` : '',
         w.conditional?.length ? `Decisions waiting for a fact (w830; carried out by themselves when it is met):\n${w.conditional.map((d) => `  ${conditionalLine(w, d)}`).join('\n')}` : '',
         w.attachments?.length ? attachmentsNote(w.attachments) : '',
         overlaps.length ? `Possible overlaps: ${overlaps.map(overlapLine).join('; ')}.` : 'No overlap with open or recent work.',
@@ -13963,7 +13969,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     const pinOn = this.machineOf(a.sandbox, a.machine);
     // w8420: build or test work never starts on a computer that takes none (LothLaptop), named or not; read-only agent
     // work still does. Refused before a pin or a clean-up mark is saved, so a refused start leaves no pin there.
-    const noBuild = !pinOn ? undefined : a.pair_sandboxes?.length ? kindBarOf(pinOn, 'players') : barredWorkOf(workBarsOf(pinOn), w ? { ...w, needs } : { needs, title: '', brief: '', notes: [] }, a.prompt);
+    const noBuild = !pinOn ? undefined : a.pair_sandboxes?.length ? kindBarOf(pinOn, 'players') : barredWorkOf(workBarsOf(pinOn), w ? { ...w, needs } : { needs, title: '', brief: '', notes: [] }, a.prompt, pinOn);
     if (noBuild) throw new Error(`${workBarText(pinOn!, noBuild)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
     if (a.pin_words?.trim()) {
       if (!w || !pinOn) throw new Error('pin_words goes with a work_id and the sandbox the person named');
@@ -14245,7 +14251,7 @@ ${w.repo ?? ''}
         if (fitting.short) unfitReasons.push(fitting.short);
 
         for (const id of fitting.ids) {
-          if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt)) continue;
+          if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt, id)) continue;
           if (this.awayProblem(id, fresh)) continue;
           if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
           if (isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.diskCleanup && (() => { const dr = this.machines.diskRoom(id); return cargoShortOf(dr?.freeBytes, dr?.warnGB); })()) continue;

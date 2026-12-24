@@ -1821,7 +1821,9 @@ export class PlaceAgain {
     // resumeMove ROOM_WAIT, not a seat wait), so the room move takes it to another computer. Other workers resume there.
     const live = !info.machineId || this.d.isLive(info.id);
     const anyBar = !live && Object.keys(workBarsOf(info.machineId)).length > 0;
-    const bar = anyBar ? (this.agentOnly(info) ? this.d.barredWork?.(info) : kindBarOf(info.machineId, 'game', 'game work')) : undefined;
+    // Asked for a game worker too: it logs the use of an owner's yes to a load test (w11163).
+    const work = anyBar ? this.d.barredWork?.(info) : undefined;
+    const bar = anyBar && !this.agentOnly(info) ? kindBarOf(info.machineId, 'game', 'game work') : work;
     if (bar) return `no sandbox on ${info.machineId} for ${bar.what}: it ${settingSays(bar.key)} (${bar.key}: ${bar.why}); it resumes on another computer once one has room`;
     if (!info.placeReleased) this.lightDue(info);
     const r = info.placeReleased;

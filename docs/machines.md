@@ -2555,6 +2555,7 @@ visible to you"). Each computer has three settings, each on or off:
   (`--connect <addr> --clip out.mp4 --seconds <n>`) are no load test. A script it cannot read is refused only when the
   command gives it a client or flags only the client has, and so is a command too long to check (split it). Tests: `server/w10789StartProcessGuard.test.ts`,
   `server/w11053ScriptCallForms.test.ts`.
+  An owner's own yes can let one request past this setting on one computer: "An owner's yes for one load test" below.
 
 Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a
 deploy): LothLaptop has noLoadTests and noGpuWork on (its integrated GPU; it overheated under load, w8413), BEAST has
@@ -2574,6 +2575,26 @@ setting `ciMemoryGB`, value `<pause below>/<go on at>` in GB available, such as 
 off elsewhere). The first is at least 6 and the gap at least 2. It is kept as `Machine.ciMemory` and sent to the daemon as
 `ci_memory` when it changes and at every connect. The daemon uses it from its next look, keeps it in
 `<worker root>/ci-memory.json` for a restart, and reports the marks it uses in its stats, which the read-back shows.
+
+**An owner's yes for one load test** (w11163). Where a computer has noLoadTests on, an owner can still let one request's
+load test be placed there. They say so in their own words in their orchestrator's chat, by answering a card or by writing a
+message that names the request, the computer and the load test. Their orchestrator then calls **`update_work`** with
+`id`, `load_test_yes: "<computer>"` and `words` (their words, verbatim), and nothing else in that call. The portal looks
+the words up in the messages that owner sent (`server/loadTestYes.ts`) and refuses them when they are not there. It also
+refuses words older than 72 hours, words about another request or computer, and a yes that a later message of theirs speaks
+against. The whole message must be a yes and nothing more: only a few sentence shapes pass (`BARE_YES` and
+`WHOLE_YES`), so a condition, a refusal or another subject in it refuses it. A bare "yes" counts only when what they answered holds one question and that one asks
+to let the load test run there ("May w123 (what it is) run its load test on beast?"). A card's question, a quoted message, a note, a brief, a report, the dispatcher and
+a worker never count, nor does a message that came through a person's own agent (`[via ...]`): an agent may have written it.
+A dictated message counts. The computer must be connected to the portal by that name and have noLoadTests on.
+- It covers that request on that computer only, for every placement, message and resume, until the request closes. It ends
+  then, or when their orchestrator takes it back with `load_test_yes: false`; a no of theirs after it is recorded does not end
+  it by itself. A reopened request needs a new yes, in words written after the reopening.
+- It is kept on the request (`Work.loadTestYes`: who, when, their words) and shown by `read_work` and `list_work`. Recording
+  it and every use of it are logged on the request, a use as `let onto <computer> (noLoadTests on) by <owner>'s own yes of ...`.
+- It lifts noLoadTests for placement only. noBuildWork and noGpuWork still hold, the setting stays on for all other work, and
+  the shell guard on the computer still refuses to launch a load test, for this request's worker too.
+- A refused placement says how a yes is recorded (`LOAD_TEST_YES_HOW`). Tests: `server/w11163LoadTestYes.test.ts`.
 
 Where they apply (`barredWorkOf` checks noBuildWork, then noGpuWork, then noLoadTests; `kindBarOf` for a kind of work):
 game room (`busyReasons`: noBuildWork or noGpuWork), `unfitWhy` (the capacity lines and room fit), timed placement and the

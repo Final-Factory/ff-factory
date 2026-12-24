@@ -883,11 +883,24 @@ export function loadWorkOf(w: Parameters<typeof buildWorkOf>[0], text = ''): str
   return undefined;
 }
 
+type BarredWork = NonNullable<Parameters<typeof buildWorkOf>[0]> & Partial<Pick<WorkItem, 'id' | 'status' | 'loadTestYes'>>;
+
+/** w11163: the owner's yes that lets request `w`'s load test onto computer `id`: recorded on this very request, for this computer, while it is open. */
+export function loadTestYesOf(w: Partial<Pick<WorkItem, 'id' | 'status' | 'loadTestYes'>> | undefined, id: string | undefined): WorkItem['loadTestYes'] {
+  const yes = w?.loadTestYes;
+  if (!yes || !id || !w.id || yes.request !== w.id || yes.machine.toLowerCase() !== id.trim().toLowerCase()) return undefined;
+  return w.status === 'done' || w.status === 'cancelled' || w.status === 'merged' || w.status === 'rejected' ? undefined : yes;
+}
+
+/** Who said the yes, when and in what words, for a log line or a read of the request. */
+export const loadTestYesText = (y: NonNullable<WorkItem['loadTestYes']>) => `${y.by}'s own yes of ${y.saidAt.slice(0, 16).replace('T', ' ')} UTC ("${y.words}")`;
+
 /**
  * w8509: the first setting of a computer's (`bars`) that bars `w`, or undefined when it may run there: noBuildWork bars
- * build and test work (buildWorkOf), noGpuWork GPU work (gpuWorkOf), noLoadTests load tests (loadWorkOf).
+ * build and test work (buildWorkOf), noGpuWork GPU work (gpuWorkOf), noLoadTests load tests (loadWorkOf). `id`: the computer,
+ * so an owner's recorded yes for this request there (w11163) lifts noLoadTests, and only that; without it no yes counts.
  */
-export function barredWorkOf(bars: WorkBars | undefined, w: Parameters<typeof buildWorkOf>[0], text = ''): WorkBar | undefined {
+export function barredWorkOf(bars: WorkBars | undefined, w: BarredWork | undefined, text = '', id?: string): WorkBar | undefined {
   if (!bars) return undefined;
   if (bars.noBuildWork) {
     const what = buildWorkOf(w, text);
@@ -897,7 +910,7 @@ export function barredWorkOf(bars: WorkBars | undefined, w: Parameters<typeof bu
     const what = gpuWorkOf(w, text);
     if (what) return { key: 'noGpuWork', why: bars.noGpuWork, what };
   }
-  if (bars.noLoadTests) {
+  if (bars.noLoadTests && !loadTestYesOf(w, id)) {
     const what = loadWorkOf(w, text);
     if (what) return { key: 'noLoadTests', why: bars.noLoadTests, what };
   }
@@ -922,7 +935,7 @@ export function unfitWhy(w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'
   }
   if (!f) return undefined;
   // w8420, w8509: a computer's work settings (noBuildWork, noGpuWork, noLoadTests) bar the work they name.
-  const bar = barredWorkOf(f, w);
+  const bar = barredWorkOf(f, w, '', id);
   if (bar) return workBarText(id, bar);
   // w4621: every leg of a pair run runs a game player (or an FFU client), which a no-players computer (the m3) never runs.
   if (w.pair && f.noPlayers) return `${id} runs no game players (${f.noPlayers}), and every leg of a pair run runs one`;
