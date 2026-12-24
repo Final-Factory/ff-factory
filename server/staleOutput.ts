@@ -5,7 +5,7 @@ import type { OwnLeftoverPlan } from './ownLeftovers.ts';
 import { boundedSizes, guardedMediaFolder } from './homeWalk.ts';
 import { onInstallDrive } from './rootFence.ts';
 import { runFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
-import { fenceToRoot, hasLocalWork, neverDelete, reposUnder, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type FailedLeftoverCache, type PassOptions } from './cleanup.ts';
+import { GIT_NOT_RUN, fenceToRoot, localWorkWhy, neverDelete, reposUnder, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type FailedLeftoverCache, type PassOptions } from './cleanup.ts';
 
 /**
  * Stale, rebuildable output in the places agents work (w459, docs/self-recovery.md "Stale build output"): player builds
@@ -205,7 +205,10 @@ export async function planStaleOutput(opts: {
     const { repos, unread } = await reposUnder(p);
     if (unread) return { why: `not every folder in it could be searched for git repos (${unread})`, list: true };
     if (repos.length) {
-      for (const { repo: r } of repos) if (await hasLocalWork(r)) return { why: `holds a git repo with uncommitted or unpushed work (${r})`, list: true };
+      for (const { repo: r } of repos) {
+        const work = await localWorkWhy(r, undefined, 0, p);
+        if (work) return { why: work.includes(GIT_NOT_RUN) ? `holds a git repo that could not be judged on this pass (${GIT_NOT_RUN}: ${r})` : `holds a git repo with uncommitted or unpushed work (${r})`, list: true };
+      }
       // A clone put there on purpose is a person's to judge; one deeper in, all of it pushed, is part of the output (w11008).
       if (repos.some((r) => !r.bare && (r.repo === p || path.dirname(r.repo) === p))) return { why: 'holds a git repo', list: true };
     }
