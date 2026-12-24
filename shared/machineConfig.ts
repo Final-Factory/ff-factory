@@ -196,6 +196,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   pause: 'state',
   drain: 'state',
   workSettings: 'state',
+  ffuSlotCount: 'state',
   ciRunnerCounts: 'state',
   ciRunners: 'state',
   daemonExtras: 'daemon',

@@ -2,12 +2,13 @@ import type { LongRunHold } from '../machine/longRunHold.ts';
 import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf } from '../shared/workSettings.ts';
+import { ffuSlotCountOf, limitFfuReport } from '../shared/ffuSlotCount.ts';
 import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
 import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
-import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
+import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, replacedKey, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
 import { gitExecFileSync } from './safeGit.ts';
@@ -51,7 +52,7 @@ import { desktopLabel, sanitizeDesktop } from '../shared/desktop.ts';
 import { isFetchingDetail } from '../shared/attachments.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
 import type { AttachmentStore } from './attachments.ts';
-import type { BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
+import type { BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, FfuSlotsReport, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
 import { ffuSlotFreeOf, ffuSlotsFullOf, keptFfuReport } from '../shared/capacity.ts';
 import { pageStats } from './ffuSlotsView.ts';
@@ -221,11 +222,17 @@ const START_COUNT_MS = 2 * 60_000;
 export { MAIN_CLONE_NO_AGENTS };
 
 /** What a daemon was told of its resumable sessions and their check-ins, so a change is sent once (w1097, w1196). */
-const resumableKey = (ids: string[], wakes: Record<string, string>, owners: Record<string, SessionOwner> = {}, ffuQueued: number[] = []) => `${ids.join(',')}|${Object.entries(wakes).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}@${v}`).join(',')}|${JSON.stringify(owners)}${ffuQueued.length ? `|${ffuQueued.join(',')}` : ''}`;
+const resumableKey = (ids: string[], wakes: Record<string, string>, owners: Record<string, SessionOwner> = {}, ffuQueued: number[] = [], lightLimit?: number) => `${ids.join(',')}|${Object.entries(wakes).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}@${v}`).join(',')}|${JSON.stringify(owners)}${ffuQueued.length ? `|${ffuQueued.join(',')}` : ''}${lightLimit === undefined ? '' : `|light ${lightLimit}`}`;
 
 
 /** Machine ids: short, lower-case, safe in a path and a LaunchAgent label. */
 export { MACHINE_ID, enrolledMachines, issueMachineToken, revokeMachineToken };
+
+/** A daemon's bearer token: the whole token, and the machine id in it. */
+const BEARER = /^Bearer\s+(ffm_([a-z0-9-]+)_[A-Za-z0-9_-]{40,})$/;
+
+/** w8913: how long a replaced credential is dialled before it is told, how often again, and the pause that starts it over. */
+export const REPLACED_DIAL = { afterMs: 15 * 60_000, againMs: 24 * 60 * 60_000, gapMs: 10 * 60_000 };
 
 const SANDBOX_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
@@ -608,6 +615,8 @@ export class MachineManager {
   private readonly store: Store;
   private readonly sessions: SessionManager;
   hooks?: MachineHooks;
+  /** w10895: a machine's limit on light agent folders while they are retired there, for its daemon's clean-up. */
+  lightLimit?: (m: Machine) => number | undefined;
   /** The attachment store (docs/attachments.md): what daemons may fetch, granted as files are sent to their agents. */
   attachments?: AttachmentStore;
   /** `hash`: the credential hash the link authenticated with (or the portal re-issued since, register): dropRevoked compares it. */
@@ -1097,6 +1106,13 @@ export class MachineManager {
   childAlert?: (machineId: string, project: string, ok: boolean, why: string | undefined) => void;
   /** When linkRefusedAlert last told about each machine (once an hour per machine). */
   private linkRefusedAt = new Map<string, number>();
+  /**
+   * w8913: a second daemon on a connected machine keeps dialling with the credential its current one replaced (wired by
+   * index.ts like linkRefusedAlert). Told after REPLACED_DIAL.afterMs of it, then once a day.
+   */
+  replacedDialAlert?: (machineId: string, title: string, text: string) => void;
+  /** Refused dials with a machine's replaced credential: since when, the last one, and when replacedDialAlert last told. */
+  private replacedDials = new Map<string, { since: number; last: number; told?: number }>();
 
   /** Its daemon's worker fence report (w5555, machine/fenceGate.ts): stored on the machine, alerted when it fails. */
   takeFence(id: string, raw: unknown): void {
@@ -1529,6 +1545,30 @@ export class MachineManager {
       const c = this.cleanupFor?.(id);
       if (c) this.post(id, { type: 'cleanup_config', config: c }, false);
     }
+  }
+
+  /**
+   * w10899: machine `id`'s ffu build slot count changed (its record's ffuSlotCount): its daemon hears it now when it is linked,
+   * else as it connects, and its last slot report is read under the new count at once, for placement, the lists and the page.
+   */
+  ffuSlotCountChanged(id: string) {
+    this.post(id, { type: 'ffu_slot_count', count: ffuSlotCountOf(this.require(id)) }, false);
+    const stats = this.stats.get(id);
+    const raw = this.ffuReports.get(id);
+    if (!stats || !raw) return;
+    const disk = this.diskRoom(id);
+    const free = () => ffuSlotFreeOf(this.stats.get(id)?.ffuSlots, 0, disk?.freeBytes, disk?.warnGB);
+    const was = free();
+    const next = { ...stats, ffuSlots: this.limitedFfu(id, raw) };
+    this.stats.set(id, next);
+    emit({ type: 'machine_stats', id, stats: pageStats(next) });
+    if (!was && free()) this.onFfuSlotFreed?.(id);
+  }
+
+  /** w10899: each machine's last slot report as its daemon sent it, before its count is applied. */
+  private readonly ffuReports = new Map<string, FfuSlotsReport>();
+  private limitedFfu(id: string, r: FfuSlotsReport): FfuSlotsReport {
+    return limitFfuReport(r, ffuSlotCountOf(this.store.machines.get(id)));
   }
 
   /** Send every connected daemon the ledger's facts for the stale-output rules (w459). */
@@ -2533,7 +2573,7 @@ export class MachineManager {
   register(m: Omit<Machine, 'online' | 'sessionIds' | 'createdAt'> & Partial<Pick<Machine, 'sessionIds' | 'createdAt'>>): { machine: Machine; token: string } {
     if (!MACHINE_ID.test(m.id)) throw new Error(`machine id "${m.id}" must be lower-case letters, digits and dashes`);
     const prev = this.store.machines.get(m.id);
-    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...m };
+    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.ffuSlotCount ? { ffuSlotCount: prev.ffuSlotCount } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...m };
     const token = stageMachineToken(this.cfg.dataDir, m.id);
     this.store.putMachine(machine);
     return { machine, token };
@@ -2639,7 +2679,7 @@ export class MachineManager {
    * the current one and a staged one both open the portal until the machine connects with one of them.
    */
   private credential(header: string | undefined): { id: string; hash: string; staged: boolean } | undefined {
-    const m = /^Bearer\s+(ffm_([a-z0-9-]+)_[A-Za-z0-9_-]{40,})$/.exec(header ?? '');
+    const m = BEARER.exec(header ?? '');
     if (!m) return undefined;
     const t = this.tokens();
     const got = createHash('sha256').update(m[1]).digest();
@@ -3307,7 +3347,9 @@ export class MachineManager {
       if (!locked) recent.push(now);
       if (recent.length) this.failures.set(ip, recent);
       else this.failures.delete(ip);
-      console.warn(`machine: refused a connection from ${ip}${locked ? ' (too many failures)' : ''}`);
+      const old = this.replacedCredential(req.headers.authorization);
+      console.warn(`machine: refused a connection from ${ip}${locked ? ' (too many failures)' : ''}${old ? `: it presents ${old}'s replaced credential` : ''}`);
+      if (old) this.replacedDial(old, ip, now);
       // CRLF as HTTP has it: a bare LF made the daemon's client fail to parse the refusal and log a parse error, not the 401.
       socket.write(`HTTP/1.1 ${locked ? '429 Too Many Requests' : '401 Unauthorized'}\r\nConnection: close\r\n\r\n`);
       socket.destroy();
@@ -3317,6 +3359,37 @@ export class MachineManager {
     // The address each daemon links from (w5575): what the tailnet-only check judges, listed before it is enforced.
     console.log(`machine ${id}: link from ${ip}`);
     return { id, hash: cred!.hash, staged: cred!.staged };
+  }
+
+  /** The machine whose replaced credential (server/machineTokens.ts replacedKey) a refused bearer token is, if any (w8913). */
+  private replacedCredential(header: string | undefined): string | undefined {
+    const m = BEARER.exec(header ?? '');
+    const want = m && this.store.machines.has(m[2]) ? this.tokens()[replacedKey(m[2])] : undefined;
+    return want && timingSafeEqual(Buffer.from(want, 'hex'), createHash('sha256').update(m![1]).digest()) ? m![2] : undefined;
+  }
+
+  /**
+   * w8913: a refused dial with machine `id`'s replaced credential. While the machine is connected with its current one, the
+   * dialler is another daemon: BEAST's old Wingman daemon dialled so from 2026-12-19 to 12-24, 13,000 refusals that named
+   * only an address. The dials of a daemon that is just being given its new credential end before REPLACED_DIAL.afterMs.
+   */
+  private replacedDial(id: string, ip: string, now: number) {
+    const seen = this.replacedDials.get(id);
+    const d = seen && now - seen.last < REPLACED_DIAL.gapMs ? seen : { since: now, last: now, told: seen?.told };
+    d.last = now;
+    this.replacedDials.set(id, d);
+    if (!this.links.has(id) || now - d.since < REPLACED_DIAL.afterMs) return;
+    if (d.told !== undefined && now - d.told < REPLACED_DIAL.againMs) return;
+    d.told = now;
+    const name = this.store.machines.get(id)?.name ?? id;
+    this.replacedDialAlert?.(
+      id,
+      `${name}: a second daemon keeps dialling`,
+      `[machines] ${id} is connected, and another daemon has dialled this portal from ${ip} for ${Math.round((now - d.since) / 60_000)} min with the credential ` +
+        `${id}'s current one replaced. It is refused each time and takes no work. It is most likely an older install for this portal that nobody stopped ` +
+        `(on ${id}, or a copy of its folder elsewhere): find its task or service, check that it holds no sandboxes or unpushed work, and retire it. ` +
+        `docs/machines.md, "A second daemon with a replaced credential is named".`,
+    );
   }
 
   /**
@@ -3356,9 +3429,9 @@ export class MachineManager {
     if (late.length) sessions = [...sessions, ...late.map((sid) => ({ id: sid, lastSeq: this.store.lastSeqNow(sid) ?? 0 }))];
     // A worker root install (w513) whose record has no pool of its own yet keeps daemon.json's until its hello says it.
     const pool = m.sandboxRoot || !m.root ? poolSettingsOf(m) : undefined;
-    const { ids: resumable, wakes, owners, ffuQueued, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
+    const { ids: resumable, wakes, owners, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
     this.sentResumable.set(m.id, key);
-    return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}) };
+    return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
@@ -3374,7 +3447,8 @@ export class MachineManager {
     const ids = this.resumableOf(m, index, wakes);
     const owners = this.ownersOfMachine(m, index);
     const ffuQueued = this.ffuQueuedFor(m.id, index);
-    return { ids, wakes, owners, ffuQueued, key: resumableKey(ids, wakes, owners, ffuQueued) };
+    const lightLimit = this.lightLimit?.(m);
+    return { ids, wakes, owners, ffuQueued, lightLimit, key: resumableKey(ids, wakes, owners, ffuQueued, lightLimit) };
   }
 
   /** w10073: priority ranks of open Queued FFU requests that can run on `machineId` (from the single-pass resumableIndex). */
@@ -3437,10 +3511,10 @@ export class MachineManager {
       const m = this.store.machines.get(id);
       if (!m) continue;
       index ??= resumableIndex(this.store.work.values());
-      const { ids, wakes, owners, ffuQueued, key } = this.resumableNow(m, index);
+      const { ids, wakes, owners, ffuQueued, lightLimit, key } = this.resumableNow(m, index);
       if (this.sentResumable.get(id) === key) continue;
       this.sentResumable.set(id, key);
-      link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}) } satisfies ToDaemon));
+      link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) } satisfies ToDaemon));
     }
   }
 
@@ -3511,6 +3585,7 @@ export class MachineManager {
     if (watch !== undefined) ws.send(JSON.stringify({ type: 'outside_watch', config: watch } satisfies ToDaemon));
     const cleanup = this.cleanupFor?.(id);
     if (cleanup) ws.send(JSON.stringify({ type: 'cleanup_config', config: cleanup } satisfies ToDaemon));
+    ws.send(JSON.stringify({ type: 'ffu_slot_count', count: ffuSlotCountOf(m) } satisfies ToDaemon)); // w10899: one set while it was offline
     const activity = this.activityFor?.(id);
     if (activity) ws.send(JSON.stringify({ type: 'activity_config', config: activity } satisfies ToDaemon));
     // w7722, warn only: the portal's key and addresses for the daemon's ssh key audit (it reads and reports, nothing more)
@@ -3567,6 +3642,7 @@ export class MachineManager {
       this.claudeSmokeCalls.delete(cid);
       c.reject(new Error(`${id} went offline before it answered the Claude smoke check`));
     }
+    this.ffuReports.delete(id);
     if (this.stats.delete(id)) emit({ type: 'machine_stats', id, stats: null });
     if (this.occupancyFromBeats) this.occupancy.clear(id);
     const m = this.store.machines.get(id);
@@ -3919,6 +3995,7 @@ export class MachineManager {
         if (!Array.isArray(msg.list)) return;
         m.sandboxes = mergeSandboxes(m.sandboxes, msg.list);
         if (msg.disk) this.disks.set(id, msg.disk);
+        this.leavings.set(id, Array.isArray(msg.leavings) ? msg.leavings.slice(0, 50) : []);
         this.store.putMachine(m);
         return;
       }
@@ -4179,7 +4256,9 @@ export class MachineManager {
       case 'stats': {
         // w10397: a listing that failed (or a daemon that just restarted) sends no slot report. That read as "not known, so not
         // full", and FFU work went to a computer whose slots were all held: the last report stands meanwhile.
-        const ffuSlots = keptFfuReport(msg.ffuSlots, this.stats.get(id)?.ffuSlots, Date.now());
+        const raw = keptFfuReport(msg.ffuSlots, this.ffuReports.get(id), Date.now());
+        if (raw) this.ffuReports.set(id, raw);
+        const ffuSlots = raw && this.limitedFfu(id, raw); // w10899: under its count, also from a daemon that does not know it
         const stats: MachineStats = { ...msg.stats, ...(msg.unity ? { unity: msg.unity } : {}), ...(msg.benchLock ? { benchLock: msg.benchLock } : {}), ...(msg.benchQueue ? { benchQueue: msg.benchQueue } : {}), ...(msg.bench ? { bench: msg.bench } : {}), ...(msg.personPlay ? { personPlay: msg.personPlay } : {}), ...(msg.playerCache ? { playerCache: msg.playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), at: new Date().toISOString() };
         // w1894: a person's game starting or ending there is logged once (portal_logs shows it)
         const was = this.stats.get(id)?.personPlay;
@@ -4189,7 +4268,7 @@ export class MachineManager {
         this.stats.set(id, stats);
         if (was && !msg.personPlay) this.onPlayEnded?.(id);
         const nowDisk = this.diskRoom(id);
-        if (wasFfuFull && ffuSlotFreeOf(msg.ffuSlots, 0, nowDisk?.freeBytes, nowDisk?.warnGB)) this.onFfuSlotFreed?.(id);
+        if (wasFfuFull && msg.ffuSlots && ffuSlotFreeOf(ffuSlots, 0, nowDisk?.freeBytes, nowDisk?.warnGB)) this.onFfuSlotFreed?.(id);
         if (msg.bench) noteBench(this.playerSeen.get(id) ?? this.playerSeen.set(id, new Map()).get(id)!, msg.bench, Date.now());
         this.noteCpu(id, msg.stats.loadPct);
         if (this.occupancyFromBeats) this.occupancy.note(id, msg.projects, Date.now());
@@ -4373,6 +4452,13 @@ export class MachineManager {
   private readonly sandboxCalls = new Map<string, { resolve: (text: string) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** Each machine's sandbox volume, as its daemon last reported it (memory only). */
   private readonly disks = new Map<string, { level: 'ok' | 'warn' | 'critical'; freeBytes?: number }>();
+
+  /** w10895: what deleted light folders left on a machine's disk that is still there, as its daemon last said. */
+  private readonly leavings = new Map<string, { path: string; why: string }[]>();
+
+  leavingsOf(id: string) {
+    return this.leavings.get(id) ?? [];
+  }
 
   diskOf(id: string) {
     return this.disks.get(id);

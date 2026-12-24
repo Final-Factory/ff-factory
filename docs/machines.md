@@ -360,6 +360,13 @@ daemon.json `"env"`.
   `linkRefused`), saying it is locked out, not offline. The token only names the machine; the request stays refused.
   Without this a refused machine would look like any offline one, whose alert says to ask nobody.
 
+  **A second daemon with a replaced credential is named** (w8913): a machine's new credential (a re-issue, a deploy, the
+  hub assigning it to a project) replaces its old one, whose hash stays in `machine-tokens.json` as `was:<id>`. It opens
+  nothing. A refused dial that presents it is logged as `... it presents <id>'s replaced credential`, and when such dials go
+  on for 15 minutes while the machine is connected, the orchestrator and the host's devices are told, once a day
+  (`replacedDialAlert`, `server/machines.ts` `replacedDial`): an older install nobody stopped. Only the last replaced
+  credential is known, and a revoke forgets it.
+
   **Recovery, with no person anywhere** (both owners away), first route first; each brings every refused daemon back on
   its next redial (a daemon redials forever after a refusal, at most about 37.5 s apart: 30 s with up to 25% jitter,
   `reconnectDelayMs`, `machine/daemon.ts`), and the portal VM runs the orchestrators, so none needs a daemon:
@@ -2354,7 +2361,7 @@ takes such work".
     is not believed). A git call that fails counts as work, and so does a process list that cannot be read. It also refuses within 15 min of a message sent to an agent
     there. A refused folder is tried again after 6 h. Commits only a reflog holds are not looked for.
   - The daemon renames the folder to `.trash-<id>-<time>` before it deletes anything in it, so a delete cut short never leaves
-    half a folder under its name; the daemon's next start removes the rest. Until the delete ends the id is listed as
+    half a folder under its name; the daemon removes the rest within 10 min or at its next start. Until the delete ends the id is listed as
     `deleting` and no new folder gets it.
   - The worker is marked before the daemon is asked (`placeReleased.retired` `"asked"`), so a message meanwhile waits for
     the answer and no turn starts in a folder that is going. Refused: the folder is its own again. Deleted: it resumes in a
@@ -2363,8 +2370,18 @@ takes such work".
     gone if it is not listed, and the worker's again if it is still there after 15 min. A folder taken for gone that is
     listed again (its drive was away) is its worker's again too. While the daemon cannot read its folders it lists them as
     they last were and refuses every delete.
-  - A new folder takes the first free id, and so that id's tool caches (`cache/slots/agentN`) if they are still there. The
-    caches of a gone id go by the dead slot cache rule ([bounded-build-output.md](bounded-build-output.md)). On lothdesktop's
+  - What a deleted folder leaves elsewhere under the worker root goes too (`machine/slotLeavings.ts`, w10895). Its tool caches
+    (`cache/slots/agentN`) go at once at any number, so a number used again starts with fresh ones. Numbered above the limit
+    (the portal sends it with `welcome` and `resumable`, only while folders are retired there), its worker home, Claude home,
+    test-history folder, game data, FFU build claims and process mailboxes go as well: every 10 min, unless the computer is paused, the daemon looks for
+    numbers above the limit with no folder on disk and no agent running, starting or closing there. The disk is the state, so
+    what a restart or a locked file cut short is tried again until it is gone (a tool cache at any number); a half-removed one is `.ff-left-agentN-<ms>`
+    beside its place, or `.trash-agentN-<ms>` beside the folders. Kept, with the reason: transcripts of its own (the link to
+    the shared ones is removed, never followed), plans, unsent test runs, game data, files a worker put in its home, and
+    mailboxes written in the last 2 h or of a session with a check-in. What stays is a line in `list_machines` and in the
+    computer's clean-up log (`portal_logs` cleanup, `light-leavings`). Way back: `lightFolderCap` "warn" or "off" stops it, all but
+    the tool caches and what was begun.
+    On lothdesktop's
     ReFS drive those copies share blocks: deleting one freed 0 to 1.78 GB, mostly 0.1 to 0.4 GB, whatever size it lists
     (measured, w10653), so the limit is worth the folders' clones and a stop to growth, not the caches' listed sizes.
   - Why a folder over the limit, or numbered above it, stays is in `list_machines` ("not deleted: ...", `PlaceAgain.lightKept`,
@@ -2470,6 +2487,8 @@ state like a drain, so it survives portal restarts), wins over the default (an `
 it (a worker there resumes elsewhere only when its own work is barred, as below). `machine_settings` with only a machine
 reads them back, and `list_machines` shows a `work settings` line for every computer: each setting on or off, and who set
 it, when and why, or `(default: ...)`.
+The same tool sets how many ffu build slots a computer has: setting `ffuBuildSlots`, value 1 to 4 or `default` (4), kept as
+`Machine.ffuSlotCount` (w10899; [ffu-sandboxes.md](ffu-sandboxes.md), "How many slots a computer has is a live setting").
 
 Where they apply (`barredWorkOf` checks noBuildWork, then noGpuWork, then noLoadTests; `kindBarOf` for a kind of work):
 game room (`busyReasons`: noBuildWork or noGpuWork), `unfitWhy` (the capacity lines and room fit), timed placement and the

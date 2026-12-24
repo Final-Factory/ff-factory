@@ -7,6 +7,7 @@ import {
   USAGE_HISTORY_CMD_MAX,
   USAGE_HISTORY_TOP_N,
   type UsageAgents,
+  type UsageDaemon,
   type UsageDisk,
   type UsageProc,
   type UsageRunner,
@@ -43,6 +44,7 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
  */
 const WIN_PROC_TABLE_CS = [
   '[DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int c, IntPtr b, int len, out int ret);',
+  'public static long SelfPid = 0, SelfOther = -1;',
   'public static string[] Procs() {',
   '  if (IntPtr.Size != 8) return new string[0];',
   '  int len = 1 << 20;',
@@ -65,6 +67,7 @@ const WIN_PROC_TABLE_CS = [
   '        long pid = Marshal.ReadIntPtr(p, 80).ToInt64();',
   '        long ws = Marshal.ReadIntPtr(p, 144).ToInt64();',
   '        string name = nbuf == IntPtr.Zero ? "" : Marshal.PtrToStringUni(nbuf, nlen / 2);',
+  '        if (pid > 0 && pid == SelfPid) SelfOther = Marshal.ReadInt64(p, 224);',
   '        if (pid > 0) list.Add(pid + "|" + created + "|" + cpu + "|" + ws + "|" + name.Replace("|", " "));',
   '        if (next == 0) break;',
   '        off += next;',
@@ -94,8 +97,10 @@ const psQuote = (s: string) => `'${s.replace(/'/g, "''")}'`;
  * earlier state (the first sample, a gap over 30 min) the window is the 2 s the probe waits. Only the command lines of
  * the processes kept still come from WMI (Win32_Process filtered to those ids); WMI is the fallback when the table
  * cannot be read.
+ *
+ * w9235: `selfPid`'s OtherOperationCount (opens, closes, queries: what a directory walk does) comes from the same table.
  */
-export function winUsageScript(statePath?: string): string {
+export function winUsageScript(statePath?: string, selfPid?: number): string {
   return [
     "$ErrorActionPreference = 'SilentlyContinue'; $ProgressPreference = 'SilentlyContinue'",
     `$statePath = ${psQuote(statePath ?? '')}`,
@@ -133,7 +138,9 @@ export function winUsageScript(statePath?: string): string {
     "      if ($a.Count -eq 2 -and $a[0] -eq 'at') { $prevAt = [long]$a[1] } elseif ($a.Count -eq 3) { $prev[\"$($a[0])|$($a[1])\"] = [long]$a[2] }",
     '    }',
     '  }',
+    ...(selfPid ? [`  [FFFactory.FFUsageTermCount]::SelfPid = ${Math.trunc(selfPid)}`] : []),
     '  $cur = Read-Table; $nowT = [DateTime]::UtcNow.ToFileTimeUtc()',
+    ...(selfPid ? ['  "self|$([FFFactory.FFUsageTermCount]::SelfOther)"'] : []),
     '  if ($cur.Count -gt 0) {',
     '    $gap = $nowT - $prevAt',
     '    if ($prevAt -le 0 -or $prev.Count -eq 0 -or $gap -lt 50000000 -or $gap -gt 18000000000) {',
@@ -184,6 +191,8 @@ export interface PlatformProbeData {
   topRam?: UsageProc[];
   visibleTerminals?: number;
   visibleConsoles?: number;
+  /** w9235: the daemon's cumulative count of I/O operations that are neither read nor write (Windows). */
+  selfOtherOps?: number;
 }
 
 /** Parse winUsageScript() stdout into disks, thermal, terminal window counts, and top CPU/RAM processes. */
@@ -193,6 +202,7 @@ export function parseWinUsageOut(out: string, redact: (s: string) => string = re
   const procs: UsageProc[] = [];
   let visibleTerminals: number | undefined;
   let visibleConsoles: number | undefined;
+  let selfOtherOps: number | undefined;
 
   const getDisk = (drive: string) => {
     const key = drive.toUpperCase();
@@ -248,6 +258,9 @@ export function parseWinUsageOut(out: string, redact: (s: string) => string = re
       const con = Number(parts[2]);
       if (Number.isInteger(wt) && wt >= 0) visibleTerminals = wt;
       if (Number.isInteger(con) && con >= 0) visibleConsoles = con;
+    } else if (kind === 'self' && parts.length === 2) {
+      const n = Number(parts[1]);
+      if (parts[1] && Number.isInteger(n) && n >= 0) selfOtherOps = n;
     } else if (kind === 'proc' && parts.length >= 6) {
       const pid = Number(parts[1]);
       const name = parts[2].trim();
@@ -276,6 +289,7 @@ export function parseWinUsageOut(out: string, redact: (s: string) => string = re
     ...(topRam.length ? { topRam } : {}),
     ...(visibleTerminals !== undefined ? { visibleTerminals } : {}),
     ...(visibleConsoles !== undefined ? { visibleConsoles } : {}),
+    ...(selfOtherOps !== undefined ? { selfOtherOps } : {}),
   };
 }
 
@@ -556,7 +570,7 @@ let lastLinuxDiskstat: LinuxDiskstatSnap | undefined;
 
 async function probePlatform(platform: NodeJS.Platform, winCpuStatePath?: string): Promise<PlatformProbeData> {
   if (platform === 'win32') {
-    const encoded = Buffer.from(winUsageScript(winCpuStatePath), 'utf16le').toString('base64');
+    const encoded = Buffer.from(winUsageScript(winCpuStatePath, process.pid), 'utf16le').toString('base64');
     const r = await runOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], 30_000);
     return r.stdout.trim() ? parseWinUsageOut(r.stdout) : {};
   }
@@ -646,6 +660,8 @@ export interface CollectUsageDeps {
   getProcs?: () => Proc[];
   getUnity?: () => UnitySlotsReport | undefined;
   getAgents?: () => UsageAgents | undefined;
+  /** w9235: the daemon's own cost since the last sample; takes the Windows probe's count of its other I/O operations. */
+  getDaemon?: (otherOps?: number) => UsageDaemon | undefined;
   probe?: (platform: NodeJS.Platform) => Promise<PlatformProbeData>;
   /** w9700: where the Windows probe keeps each process's CPU time between samples (per-interval averages). */
   winCpuStatePath?: string;
@@ -680,6 +696,7 @@ export async function collectUsageSample(deps: CollectUsageDeps): Promise<UsageS
       }
     : undefined;
   const agents = deps.getAgents?.();
+  const daemon = deps.getDaemon?.(plat.selfOtherOps);
   const rawLoad = platform !== 'win32' ? os.loadavg() : undefined;
   const loadAvg: [number, number, number] | undefined =
     rawLoad && rawLoad.length === 3 ? [round2(rawLoad[0]), round2(rawLoad[1]), round2(rawLoad[2])] : undefined;
@@ -701,6 +718,7 @@ export async function collectUsageSample(deps: CollectUsageDeps): Promise<UsageS
     ...(runners.length ? { runners } : {}),
     ...(agents ? { agents } : {}),
     ...(unity ? { unity } : {}),
+    ...(daemon ? { daemon } : {}),
     ...(plat.visibleTerminals !== undefined ? { visibleTerminals: plat.visibleTerminals } : {}),
     ...(plat.visibleConsoles !== undefined ? { visibleConsoles: plat.visibleConsoles } : {}),
   };

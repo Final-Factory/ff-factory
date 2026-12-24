@@ -1,6 +1,7 @@
 import { type ProbeTicket, probeBegin } from './probeGuard.ts';
 import type { RunResult } from './proc.ts';
 import { type Carrier, spawnMode, startCarrier } from './spawnThread.ts';
+import { countSpawn } from './spawnCount.ts';
 
 /**
  * w6234: the host-stats probes (nvidia-smi, the Windows GPU counters, vm_stat, sysctl) never hold the portal's event loop.
@@ -104,6 +105,7 @@ export function runOffThread(cmd: string, args: string[], timeoutMs: number, opt
     try {
       const w = probeWorker();
       w.ref();
+      countSpawn(cmd);
       w.postMessage({ id, cmd, args, timeoutMs, ...(opts.cwd ? { cwd: opts.cwd } : {}), env: { ...(opts.env ?? process.env) }, ...(opts.maxBuffer ? { maxBuffer: opts.maxBuffer } : {}) });
     } catch (e) {
       // w6784 (w6785's review): a thread that cannot start or a message it cannot take ends the ticket, or the kind lingers for good.
