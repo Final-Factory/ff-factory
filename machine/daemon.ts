@@ -45,6 +45,7 @@ import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type Freez
 import { raiseDaemonPriority } from './daemonPriority.ts';
 import { startLinkBeat, type LinkBeat } from './linkBeat.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfRebootAsync, writeAliveAsync, type PortalUnreachable } from './selfReboot.ts';
+import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
 import { gitExecFile } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
@@ -1159,7 +1160,7 @@ export class Daemon {
   private linkBeat?: LinkBeat;
   private stopped = false;
   /** What keeps the machine awake while agents run: caffeinate on a Mac, a PowerShell holding SetThreadExecutionState on Windows. */
-  private caffeinate?: ChildProcess;
+  private caffeinate?: PipedChild;
   /** The machine's agent cap (the portal's welcome.maxSessions, w536): its sandboxes' and standing agents mid-turn together. */
   private maxSessions = 3;
   /** w10894: its agent limit as the portal means it (welcome.agentLimit); undefined from an older portal. */
@@ -7032,7 +7033,7 @@ export class Daemon {
       log(`max events: could not make ${file}: ${(e as Error).message}`);
       return;
     }
-    log(probeMaxEvents(fence, argv(file), file, env ? { env } : {}).line);
+    void probeMaxEvents(fence, argv(file), file, env ? { env } : {}).then((r) => log(r.line));
   }
 
   /**
@@ -9310,7 +9311,7 @@ export class Daemon {
     const live = !this.stopped && this.liveCount() > 0;
     const cmd = live && !this.caffeinate ? keepAwakeCommand(process.platform, process.pid) : undefined;
     if (cmd) {
-      this.caffeinate = spawn(cmd[0], cmd.slice(1), { stdio: 'ignore', windowsHide: true });
+      this.caffeinate = startProgram(cmd[0], cmd.slice(1), { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
       // It waits for this process to exit, so it must not keep this process alive: a ref'd holder and its daemon each
       // waited for the other, and server/machines.test.ts never ended (w3337: two full suites hung over an hour).
       this.caffeinate.unref();

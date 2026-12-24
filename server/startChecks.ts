@@ -5,7 +5,8 @@
 //
 // Lanes of their own, apart from offLoop's (fsChecks.ts), which agent starts wait on: `soon` for what a person, the portal or an
 // agent start waits for, `tools` for the pinned tools' stamp checks (they hash whole folders), `fence` for the Windows labelling
-// and its Low copies, `sweep` for background steps, which may take minutes and hold up nothing else.
+// and its Low copies, `lfs` for a sandbox's LFS objects (a switch waits for it), `sweep` for background steps, which may take
+// minutes and hold up nothing else.
 import { checkLane } from './checkLane.ts';
 import type { StartChecks } from './startChecksThread.ts';
 
@@ -14,6 +15,7 @@ const lanes = {
   soon: checkLane<StartChecks>(file, 'the start-check thread', 'w11127'),
   tools: checkLane<StartChecks>(file, 'the tool-check thread', 'w11127'),
   fence: checkLane<StartChecks>(file, 'the fence-check thread', 'w11127'),
+  lfs: checkLane<StartChecks>(file, 'the LFS-check thread', 'w11127'),
   sweep: checkLane<StartChecks>(file, 'the background-check thread', 'w11127'),
 };
 export type StartLane = keyof typeof lanes;

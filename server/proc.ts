@@ -3,6 +3,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { gitFence, isGit, REFUSED_EXIT, refusedStderr } from './safeGit.ts';
+import { startProgram } from './pipedChild.ts';
 import { limitDownload } from './gitLimits.ts';
 import { execFileOffThread } from './spawnThread.ts';
 import { hasTrickName, presentAt } from './fsLink.ts';
@@ -165,10 +166,10 @@ function runLowPriority(cmd: string, args: string[], opts: { signal?: AbortSigna
     let out = '';
     let err = '';
     const keep = (acc: string, chunk: Buffer) => (acc + chunk.toString()).slice(-16 * 1024);
-    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, signal: opts.signal, env: opts.env ?? process.env });
-    if (child.pid) lowerPriority(child.pid);
-    child.stdout.on('data', (c: Buffer) => (out = keep(out, c)));
-    child.stderr.on('data', (c: Buffer) => (err = keep(err, c)));
+    const child = startProgram(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, signal: opts.signal, env: opts.env ?? process.env });
+    child.once('spawn', () => lowerPriority(child.pid!));
+    child.stdout!.on('data', (c: Buffer) => (out = keep(out, c)));
+    child.stderr!.on('data', (c: Buffer) => (err = keep(err, c)));
     let done = false;
     const finish = (code: number, why?: string) => {
       if (done) return;
