@@ -1353,6 +1353,8 @@ cell until that repo has a home the VM reaches.
     same way, and every browser error on the way (uncaught, console, a script or style that did not load): one fails it,
     except a chat attachment's 404 and Safari's notice of an unknown viewport key. CI runs
     the same check against its own portal (e2e/viewsProbe.spec.ts; e2e/probe/viewsCheck.ts).
+    It also takes the whole Overview, top to bottom, as `<size>-machines-partNN.png`, and prints each computer's agents, FFU
+    build slots and bench lines, with any that are cut short (w11111).
   `look` (w8988, the live re-probe after w8938's fixes), run as a member or with `--owner` (who manages the portal: the
     Settings gear): the All projects view 2 s after it opens, as it comes and with one project's read held back 8 s in
     the browser (what answered shows, the late one is named); the tab bar at rest, after one tap on its arrow and on a

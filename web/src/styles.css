@@ -6815,6 +6815,12 @@ body {
   white-space: nowrap;
 }
 
+/* w10894: the agents and FFU build slots lines wrap: the end of one says why its free slots take no worker. */
+.fl-slots {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .fl-bench {
   display: flex;
   flex-direction: column;
@@ -6834,9 +6840,9 @@ body {
 }
 
 /* The board card's bench row, under its head and level with the head's text (its 6px padding), the head's 3px gap
-   above it. Empty for an offline machine. */
+   above it (less the head's own 6px below). Empty for an offline machine. */
 .board-bench {
-  margin-top: calc(3px - var(--s-2) - 6px);
+  margin-top: calc(3px - 6px);
   padding: 0 6px 6px;
 }
 
@@ -7169,8 +7175,16 @@ body {
   display: flex;
 }
 
-button.board-head-link:hover {
-  background: var(--hover);
+/* w10894: the hover box covers the bench row too, which stands in the head's bottom padding: a box of the head alone ended
+   across its text. Not on a touch screen, where a tap leaves its hover behind. */
+.board-top {
+  border-radius: var(--radius);
+}
+
+@media (hover: hover) {
+  .board-top:has(button.board-head-link:hover) {
+    background: var(--hover);
+  }
 }
 
 .board-card .fl-name {

@@ -810,27 +810,29 @@ export function OverviewBoard({ app, scope = 'project', initialMode, onNewMachin
         <div className="board" ref={keep}>
           {fleet.map((c) => (
             <article key={c.key} className="board-card" data-testid={`board-${c.key}`}>
-              <header className="board-head">
-                {c.machine ? (
-                  <button className="board-head-link" onClick={() => go({ view: 'machine', machineId: c.machine!.id })} title={`Open ${c.name}`}>
-                    <Head c={c} now={now} bench={false} />
-                  </button>
-                ) : c.daemon ? (
-                  <button className="board-head-link" onClick={() => go({ view: 'machine', machineId: c.daemon!.id })} title={`Open ${c.name}'s daemon (${c.daemon.id})`}>
-                    <Head c={c} health={app.host?.health} now={now} bench={false} />
-                  </button>
-                ) : (
-                  <div className="board-head-link">
-                    <Head c={c} health={app.host?.health} now={now} bench={false} />
-                  </div>
-                )}
-              </header>
-              {/* The card's own row, at its full width (w1835): inside the head it would set the head's width, and with it
-                  where the agent count beside the name sits. */}
-              <div className="board-bench">
-                <BenchLine c={c} now={now} />
-                {/* w3730: Stop on the ticket that holds the lock, asked first (the machine's page has one on every ticket). */}
-                <BenchStopButtons machineId={(c.machine ?? c.daemon)?.id} bench={c.online ? c.bench : undefined} exclusiveOnly />
+              <div className="board-top">
+                <header className="board-head">
+                  {c.machine ? (
+                    <button className="board-head-link" onClick={() => go({ view: 'machine', machineId: c.machine!.id })} title={`Open ${c.name}`}>
+                      <Head c={c} now={now} bench={false} />
+                    </button>
+                  ) : c.daemon ? (
+                    <button className="board-head-link" onClick={() => go({ view: 'machine', machineId: c.daemon!.id })} title={`Open ${c.name}'s daemon (${c.daemon.id})`}>
+                      <Head c={c} health={app.host?.health} now={now} bench={false} />
+                    </button>
+                  ) : (
+                    <div className="board-head-link">
+                      <Head c={c} health={app.host?.health} now={now} bench={false} />
+                    </div>
+                  )}
+                </header>
+                {/* The card's own row, at its full width (w1835): inside the head it would set the head's width, and with it
+                    where the agent count beside the name sits. */}
+                <div className="board-bench">
+                  <BenchLine c={c} now={now} />
+                  {/* w3730: Stop on the ticket that holds the lock, asked first (the machine's page has one on every ticket). */}
+                  <BenchStopButtons machineId={(c.machine ?? c.daemon)?.id} bench={c.online ? c.bench : undefined} exclusiveOnly />
+                </div>
               </div>
               <Places c={c} viewer={viewerOf(app)} now={now} sel={{}} variant="board" go={go} />
             </article>
@@ -848,12 +850,12 @@ export function SlotLines({ c }: { c: FleetComputer }) {
   return (
     <>
       {agents && (
-        <span className="fl-cap" data-testid="fl-agents" title={agentLimitHint(c)}>
+        <span className="fl-cap fl-slots" data-testid="fl-agents" title={agentLimitHint(c)}>
           {agents}
         </span>
       )}
       {ffu && (
-        <span className="fl-cap" data-testid="fl-ffu" title={[ffu, ...c.ffu!.holders].join('\n')}>
+        <span className="fl-cap fl-slots" data-testid="fl-ffu" title={[ffu, ...c.ffu!.holders].join('\n')}>
           {ffu}
         </span>
       )}

@@ -2,6 +2,7 @@ import type { Page } from '@playwright/test';
 import type { AppState, LiveViewInfo, Machine, MachineSandbox, MachineStats, ServerEvent, SessionInfo, SystemStats, WorkItem } from '../shared/types.ts';
 import { expect, expectNoHorizontalOverflow, isMobile, openSidebar, settle, signIn, test } from './fixtures.ts';
 import { solidPng } from '../server/testLiveGame.ts';
+import { boardCards, wholeBoard } from './probe/viewsCheck.ts';
 
 // The sidebar's computers and the Overview board (web/src/components/Fleet.tsx, shared/fleet.ts): BEAST, then
 // each machine with its sandboxes and their live agents (w536: none in a main clone). The page's WebSocket is intercepted and
@@ -997,4 +998,96 @@ test.describe('ssh host key (w10946)', () => {
     await expect.poll(() => asked).toEqual([['/api/machines/lothdesktop/ssh-key/confirm', { change: sshPending.id }]]);
     await expect(page.locator('.toast', { hasText: 'another key since' })).toBeVisible();
   });
+});
+
+/** w11111: six computers with the counts the real ones had (list_machines, 2026-12-24 16:11Z): m5 offline, BEAST's free slot spoken for. */
+function sixComputers(s: AppState): AppState {
+  const f = benchModes(s);
+  const at = NOW.toISOString();
+  const beast = f.machines.find((m) => m.id === 'beast')!;
+  const loth = f.machines.find((m) => m.id === 'lothdesktop')!;
+  const pool = { sandboxRoot: '/w/sandboxes', maxSandboxes: 2, maxUnity: 1, sandboxes: [] };
+  const caps: Record<string, { agents: NonNullable<MachineStats['capacity']>['agents']; ffu: [held: number, max: number, stale?: number]; ffuWhy?: string }> = {
+    beast: { agents: { used: 3, limit: 12 }, ffu: [3, 4], ffuWhy: 'workers already started take them' },
+    biscuit: { agents: { used: 5, limit: 5 }, ffu: [3, 3, 1] },
+    lothdesktop: { agents: { used: 4, limit: 20 }, ffu: [4, 4] },
+    lothlaptop: { agents: { used: 2, limit: 2 }, ffu: [3, 4], ffuWhy: 'no agent slot free' },
+    m3: { agents: { used: 3, limit: 3 }, ffu: [2, 2] },
+  };
+  const machineStats = Object.fromEntries(
+    Object.entries(caps).map(([id, { agents, ffu: [held, max, stale = 0], ffuWhy }]) => {
+      const slots = Array.from({ length: max }, (_, i) => ({ id: `slot${i + 1}`, ...(i < held ? { holder: `holder-${id}-${i}`, holderIs: 'live' as const } : {}), free: i >= held || i < stale, stale: i < stale }));
+      return [id, { ...(f.machineStats?.[id] ?? stats(35, 20, 64, undefined)), capacity: { agents, ...(ffuWhy ? { ffuWhy } : {}) }, ffuSlots: { at, max, slots } }];
+    }),
+  );
+  return {
+    ...f,
+    machines: [
+      { ...beast, agentLimit: 12 },
+      machine('biscuit', { platform: 'linux', agentLimit: 5, ...pool }),
+      { ...loth, agentLimit: 20 },
+      machine('lothlaptop', { name: 'LothLaptop', platform: 'win32', agentLimit: 2, ...pool }),
+      machine('m3', { platform: 'darwin', agentLimit: 3, ...pool }),
+      machine('m5', { platform: 'darwin', agentLimit: 6, online: false, lastSeen: min(180), ...pool }),
+    ],
+    machineStats,
+  };
+}
+
+test('fleet: each of six computers shows its agents and FFU build slots whole, at desktop and phone width (w11111)', async ({ page }) => {
+  await fixedFleet(page, '#/overview', sixComputers);
+  const board = page.locator('.board:visible');
+  await expect(board.getByTestId('board-m5')).toBeAttached();
+  const want: Record<string, [agents: string, ffu?: string]> = {
+    beast: ['Agents: 3 used, 9 available of 12', 'FFU build slots: 3 of 4 held, 1 free · workers already started take them'],
+    biscuit: ['Agents: 5 used, 0 available of 5', 'FFU build slots: 3 of 3 held (1 may be taken over)'],
+    lothdesktop: ['Agents: 4 used, 16 available of 20', 'FFU build slots: 4 of 4 held'],
+    lothlaptop: ['Agents: 2 used, 0 available of 2', 'FFU build slots: 3 of 4 held, 1 free · no agent slot free'],
+    m3: ['Agents: 3 used, 0 available of 3', 'FFU build slots: 2 of 2 held'],
+    m5: ['Agents: offline, limit 6'],
+  };
+  const own = page.viewportSize()!;
+  for (const size of isMobile(page) ? [own] : [own, { width: 390, height: 664 }]) {
+    await page.setViewportSize(size);
+    await settle(page);
+    for (const [id, [agents, ffu]] of Object.entries(want)) {
+      const card = board.getByTestId(`board-${id === 'beast' ? 'host' : id}`);
+      await expect(card.getByTestId('fl-agents')).toHaveText(agents);
+      if (ffu) await expect(card.getByTestId('fl-ffu')).toHaveText(ffu);
+      else await expect(card.getByTestId('fl-ffu')).toHaveCount(0);
+    }
+    const cards = await boardCards(page);
+    expect(cards).toHaveLength(6);
+    expect(cards.flatMap((c) => c.cut), `lines cut short at ${size.width} px`).toEqual([]);
+    await expect(board).not.toContainText(/light agent/i);
+    await expectNoHorizontalOverflow(page);
+    // The probe's stills reach the last card (a full-page screenshot stops at the board's first screen).
+    let lastSeen = false;
+    const tour = await wholeBoard(page, async (n) => {
+      const file = test.info().outputPath(`board-${size.width}-${n}.png`);
+      await page.screenshot({ path: file, animations: 'disabled' });
+      lastSeen = await board.evaluate((b) => [...b.querySelectorAll('.board-card')].at(-1)!.getBoundingClientRect().bottom <= b.getBoundingClientRect().bottom + 1);
+    });
+    expect(tour.whole).toBe(true);
+    expect(lastSeen, 'the last still shows the end of the last card').toBe(true);
+  }
+});
+
+test("fleet: the box behind a pointed-at computer's head covers its bench line too (w11111)", async ({ page }) => {
+  test.skip(isMobile(page), 'a pointer over the head; a touch screen has none');
+  await fixedFleet(page, '#/overview', sixComputers);
+  const card = page.locator('.board:visible').getByTestId('board-host');
+  await card.locator('button.board-head-link').hover();
+  await settle(page);
+  // The box that is filled: the nearest filled element around the name, inside the card. It ends below the bench line.
+  const gap = await card.evaluate((c) => {
+    const card = getComputedStyle(c).backgroundColor;
+    let e: Element | null = c.querySelector('.fl-name');
+    while (e && e !== c && ['rgba(0, 0, 0, 0)', card].includes(getComputedStyle(e).backgroundColor)) e = e.parentElement;
+    if (!e || e === c) return null;
+    return e.getBoundingClientRect().bottom - c.querySelector('.board-bench')!.getBoundingClientRect().bottom;
+  });
+  expect(gap, 'a hover box, to below the bench line').not.toBeNull();
+  expect(gap!).toBeGreaterThanOrEqual(0);
+  await proof(page, 'head-hover');
 });

@@ -36,9 +36,9 @@ export function watchErrors(page: Page): string[] {
 /**
  * w10824: the hub's own chat, ledger (Dispatcher), machines (Overview) and Settings, opened in turn `rounds` times. Answers the
  * ms from each click to the first frame its view is on screen, read in the page. The first round of each includes fetching its
- * lazy chunk. Read only; shared by the live run (`--browser views`) and CI's (e2e/viewsProbe.spec.ts).
+ * lazy chunk. `onBoard` runs once, with the Overview on screen. Read only; shared by the live run (`--browser views`) and CI's (e2e/viewsProbe.spec.ts).
  */
-export async function viewsCheck(page: Page, rounds: number, still: (name: string) => Promise<void> = async () => undefined) {
+export async function viewsCheck(page: Page, rounds: number, still: (name: string) => Promise<void> = async () => undefined, onBoard: () => Promise<void> = async () => undefined) {
   const times: Record<ViewName, number[]> = { ledger: [], machines: [], settings: [], chat: [] };
   await page.goto('/');
   // Who holds several projects has a tab bar: the hub's own project is where these views are for every login.
@@ -83,6 +83,7 @@ export async function viewsCheck(page: Page, rounds: number, still: (name: strin
       );
       times[v].push(((await h.jsonValue()) as { ms: number }).ms);
       if (i === 0) await still(v);
+      if (i === 0 && v === 'machines') await onBoard();
       if (v === 'settings') {
         await page.keyboard.press('Escape');
         await expect(page.locator('.modal')).toHaveCount(0);
@@ -90,4 +91,54 @@ export async function viewsCheck(page: Page, rounds: number, still: (name: strin
     }
   }
   return times;
+}
+
+/** One computer's card on the Overview: its lines as drawn, and those cut short. */
+export interface BoardCard {
+  name: string;
+  lines: string[];
+  cut: string[];
+}
+
+/** w10894: every computer's card on the Overview, read from the page: its agents, FFU build slots, sandboxes and bench lines. */
+export async function boardCards(page: Page): Promise<BoardCard[]> {
+  return page.locator('.board-card:visible').evaluateAll((cards) =>
+    cards.map((card) => {
+      const lines = [...card.querySelectorAll<HTMLElement>('.fl-cap, .fl-bench-line')];
+      const text = (e: Element) => (e.textContent ?? '').trim();
+      return { name: text(card.querySelector('.fl-name') ?? card), lines: lines.map(text), cut: lines.filter((e) => e.scrollWidth > e.clientWidth + 1).map(text) };
+    }),
+  );
+}
+
+/** The most stills of the board at one size: both sizes' and the other views' stay under the portal's MAX_STILLS (48). */
+export const BOARD_STILLS = 18;
+
+/**
+ * w10894: the whole Overview, top to bottom. The board scrolls inside the page, so a full-page screenshot shows only its top:
+ * this takes a still, scrolls by what it showed less a strip of overlap, and goes on to the end, in a taller window so there
+ * are fewer. Answers whether the end was reached; the window and the scroll are put back.
+ */
+export async function wholeBoard(page: Page, still: (n: number) => Promise<void>, max = BOARD_STILLS): Promise<{ stills: number; whole: boolean }> {
+  const size = page.viewportSize()!;
+  const board = page.locator('.board:visible').first();
+  await page.setViewportSize({ width: size.width, height: Math.max(size.height, 1400) });
+  try {
+    await board.evaluate((e) => void (e.scrollTop = 0));
+    for (let n = 1; ; n++) {
+      await still(n);
+      const more = await board.evaluate(async (e) => {
+        const left = e.scrollHeight - e.clientHeight - e.scrollTop;
+        if (left <= 1) return false;
+        e.scrollTop += e.clientHeight - 60;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return true;
+      });
+      if (!more) return { stills: n, whole: true };
+      if (n >= max) return { stills: n, whole: false };
+    }
+  } finally {
+    await board.evaluate((e) => void (e.scrollTop = 0));
+    await page.setViewportSize(size);
+  }
 }
