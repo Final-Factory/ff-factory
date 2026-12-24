@@ -4,8 +4,8 @@
 // held-back ones as runners free, on today's trunk. Never throws; a failed read does nothing this look (fail open).
 import type { CiQueueCancel, CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
 import { isTemporaryGithubError, type Runner } from './githubTokens.ts';
-import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_BUDGET_PER_LOOK, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, ONCE_GREEN_READS_PER_LOOK, QUEUE_LOOK_MS, admitRetryMs, cancelOf, ciEarlyConflictFrontLimit, ciOnceGreenFirstOn, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, needsPool, heldSinceOf, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing } from './ciQueue.ts';
-import { REPO_CI, behindTrunk, cancelRun, isTrunkMergeOf, onceGreen, orgRunners, prFilePaths, prHead, prMergeable, prOfRun, rerunRun, reservedRunners, runJobs, runOf, runsOfHead, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
+import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, EARLY_CONFLICT_WAKES_PER_LOOK, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, ONCE_GREEN_READS_PER_LOOK, QUEUE_LOOK_MS, admitRetryMs, cancelOf, ciEarlyConflictFrontLimit, ciOnceGreenFirstOn, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, needsPool, heldSinceOf, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing } from './ciQueue.ts';
+import { REPO_CI, behindTrunk, cancelRun, isTrunkMergeOf, onceGreen, orgRunners, prFilePaths, prHead, prOfRun, prsMergeable, rerunRun, reservedRunners, runJobs, runOf, runsOfHead, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
 import { isRevertBranch } from './trunkHold.ts';
 
 /** One request's CI wait on a pull request of a queue repo, as the ledger has it. */
@@ -686,7 +686,8 @@ export class CiQueueWatch {
   /**
    * w10750 (a): re-check held-back PRs against the trunk tip and wake any whose branch now conflicts, so its worker
    * resolves during the wait and keeps its queue place. Rate-limited per PR (EARLY_CONFLICT_COOLDOWN_MS,
-   * EARLY_CONFLICT_MAX_WAKES) and budgeted per look (EARLY_CONFLICT_BUDGET_PER_LOOK).
+   * EARLY_CONFLICT_MAX_WAKES), with at most EARLY_CONFLICT_WAKES_PER_LOOK workers woken a look. Every held-back PR not yet
+   * judged on this tip is read each look, in one call, so none is starved by those ahead of it.
    */
   private async checkEarlyConflicts(
     gh: Runner,
@@ -707,20 +708,27 @@ export class CiQueueWatch {
     const tip = await trunkTip(gh, c).catch(() => undefined);
     if (!tip) return 0;
     s.lastTrunkTip = tip;
-    let checked = 0;
+    const due = candidates.filter(
+      ({ entry }) =>
+        !(entry.checkedTrunk && sameSha(entry.checkedTrunk, tip)) &&
+        (entry.earlyWakes ?? 0) < EARLY_CONFLICT_MAX_WAKES &&
+        !(entry.lastEarlyWakeAt && now - Date.parse(entry.lastEarlyWakeAt) < EARLY_CONFLICT_COOLDOWN_MS),
+    );
+    if (!due.length) return 0;
+    const states = await prsMergeable(gh, c, due.map(({ cand }) => cand.pr)).catch((e: Error) => {
+      this.log(`${c.repo}: conflicts of ${due.length} held-back pull requests not read (${e.message.slice(0, 160)}); tried again next look`);
+      return undefined;
+    });
+    if (!states) return 0;
     let caught = 0;
-    for (const { cand, entry } of candidates) {
-      if (checked >= EARLY_CONFLICT_BUDGET_PER_LOOK) break;
-      if (entry.checkedTrunk && sameSha(entry.checkedTrunk, tip)) continue;
-      if ((entry.earlyWakes ?? 0) >= EARLY_CONFLICT_MAX_WAKES) continue;
-      if (entry.lastEarlyWakeAt && now - Date.parse(entry.lastEarlyWakeAt) < EARLY_CONFLICT_COOLDOWN_MS) continue;
-      checked++;
-      const m = await prMergeable(gh, c, cand.pr).catch(() => undefined);
+    for (const { cand, entry } of due) {
+      if (caught >= EARLY_CONFLICT_WAKES_PER_LOOK) break;
+      const m = states.get(cand.pr);
       if (!m || !m.open || !sameSha(m.head, entry.head)) continue;
       // GitHub computes mergeable lazily after a base move; null means retry on the next look.
       if (m.mergeable === null) continue;
       entry.checkedTrunk = tip;
-      if (m.mergeable === false || m.mergeableState === 'dirty') {
+      if (m.mergeable === false) {
         entry.earlyWakes = (entry.earlyWakes ?? 0) + 1;
         entry.lastEarlyWakeAt = iso(now);
         entry.conflict = `conflicts with ${c.trunk} while waiting in the CI queue`;

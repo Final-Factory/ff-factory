@@ -1999,9 +1999,9 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
   push starts a fresh run. A conflict wakes the worker to resolve, `ff-pr push` and block again; it keeps its place by
   age. `ff-pr push` merges commits the remote branch has and the clone lacks before pushing.
 - **Early conflict detection and file-overlap concurrency avoidance (w10750):**
-  - *Early conflict detection:* after the trunk moves, the queue checks up to 8 held-back PRs per look via GitHub's PR
+  - *Early conflict detection:* after the trunk moves, each look reads every held-back PR not yet judged on the new tip via GitHub's PR
     mergeability (retrying on the next look when GitHub answers `null` while computing). A PR that conflicts with the
-    trunk wakes its worker immediately while keeping its queue place by age, capped at 2 early wakes per PR with a
+    trunk wakes its worker immediately while keeping its queue place by age, at most 8 workers a look, capped at 2 early wakes per PR with a
     30-minute cooldown so one PR is not woken on every merge.
   - *File-overlap concurrency avoidance:* within the same priority tier, admission skips a held-back PR whose changed
     files overlap an already in-flight or admitted PR if another held-back PR in that tier does not overlap, up to 3

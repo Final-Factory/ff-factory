@@ -194,9 +194,17 @@ class FakeGitHub {
       const n = Number(m[1]);
       const sha = this.heads.get(n) ?? '';
       if (args.includes('--jq')) return ok({ head: sha, state: 'open' });
-      this.mergeableReads.push(n);
-      const mg = this.mergeable.has(n) ? this.mergeable.get(n)! : true;
-      return ok({ state: 'open', mergeable: mg, mergeable_state: mg === false ? 'dirty' : 'clean', head: { sha } });
+      return ok({ state: 'open', head: { sha } });
+    }
+    if (args.includes('graphql')) {
+      const repository: Record<string, unknown> = {};
+      for (const [, d] of args.join(' ').matchAll(/pullRequest\(number:(\d+)\)/g)) {
+        const n = Number(d);
+        this.mergeableReads.push(n);
+        const mg = this.mergeable.has(n) ? this.mergeable.get(n)! : true;
+        repository[`p${n}`] = { state: 'OPEN', mergeable: mg === null ? 'UNKNOWN' : mg ? 'MERGEABLE' : 'CONFLICTING', headRefOid: this.heads.get(n) ?? '' };
+      }
+      return ok({ data: { repository } });
     }
     if ((m = /commits\/(merged\w+|f00f00f)$/.exec(url))) {
       const from = this.merges.get(m[1]);
@@ -925,6 +933,26 @@ test('w10750 watch (a): early conflict detection wakes held PR while keeping que
   await s.run(t4 + 2, t4 + 2);
   assert.equal(s.gh.mergeableReads.length, readsBefore, 'off switch disables early conflict reads at once');
   assert.equal(s.wakes.length, 2);
+});
+
+test('w10750 watch (a): a long queue whose front cannot be judged yet does not starve the check of those behind', async (t) => {
+  const s = await setup(t, repoCi(FFU)!);
+  s.gh.pool(0, 1);
+  s.gh.trunkSha = 'main1111111111';
+  const N = 130;
+  for (let i = 0; i < N; i++) {
+    const head = `abc${String(1000 + i)}`;
+    s.waiter(`w${i + 1}`, 201 + i, head, 'normal', -N + i);
+    s.gh.gate(1000 + i, head);
+    // The front: GitHub still computing (null), or the branch pushed since (another head).
+    s.gh.heads.set(201 + i, i < 30 && i % 2 ? 'fff9999' : head);
+    if (i < 30 && !(i % 2)) s.gh.mergeable.set(201 + i, null);
+  }
+  for (let i = N - 10; i < N; i++) s.gh.mergeable.set(201 + i, false);
+  await s.run(1, 1);
+  assert.equal(queueState(s)?.counts?.earlyConflicts, 8, 'the back is reached in the first look, 8 workers woken at most');
+  await s.run(2, 2);
+  assert.equal(queueState(s)?.counts?.earlyConflicts, 10, 'the rest in the next');
 });
 
 test('w10750 watch (b): skips held PR overlapping an in-flight gate run and records passover; mode=early disables reordering', async (t) => {
