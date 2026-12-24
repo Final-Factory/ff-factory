@@ -32,6 +32,8 @@ export function classifyBreakCause(opts: {
   compileError?: boolean;
   /** A job log of the red run shows a machine/OOM kill with no real test/compile failure (ci_runs.machine_kill). */
   machineKill?: boolean;
+  /** The red run's own runner ran a failing test again alone and it failed again (ci_runs.reruns). */
+  failedAlone?: boolean;
 }): MainBreakCause {
   // w10304: main that does not compile is two merges that do not fit together, whatever else the run or its verdict says:
   // a gate builds everything, so no choice of tests could have missed it.
@@ -41,7 +43,8 @@ export function classifyBreakCause(opts: {
   if (v === 'infrastructure' || v === 'machine failure') return 'infrastructure';
   if (opts.machineKill && opts.failedTests.length === 0) return 'infrastructure';
   // 1. Flaky: culprit job couldn't reproduce it, or every failing test was labelled fp
-  if (v === 'not reproduced') {
+  // A test that failed again alone where it was red is no flake because it passes on the culprit job's runner (w11155).
+  if (v === 'not reproduced' && !opts.failedAlone) {
     const infraOnly = opts.failedTests.length === 0 && (opts.jobConclusions.includes('timed_out') || opts.failedSteps.some((s) => s.category === 'setup' || s.category === 'checkout' || s.category === 'cache'));
     return infraOnly ? 'infrastructure' : 'flaky';
   }
@@ -123,6 +126,8 @@ const COMPILE = '\0compile';
 const OTHER = '\0other';
 
 const isRed = (r: MainRunRow) => r.conclusion === 'failure' || r.conclusion === 'timed_out';
+/** The OS a leg ran on: ffu names its legs `<job>-<OS>` (`gate-linux-Linux`). Null: the leg does not say. */
+const osOf = (mode: unknown) => /-(Windows|Linux|macOS)$/.exec(String(mode ?? ''))?.[1] ?? null;
 const isBinary = (e: Episode) => e.key.endsWith('::(binary)');
 /** `ffu-client/ui_drive::j_toggles` -> `j_toggles`, the form a pull request writes. */
 const shortName = (name: string) => name.split('::').at(-1)!;
@@ -255,7 +260,7 @@ export async function deriveMainBreaks(
     return (run: MainRunRow) => (byId.get(run.runId) ?? []).filter((r) => r.attempt === null || Number(r.attempt) === run.attempt);
   };
   const failsOf = await perRun(
-    `SELECT r.ci_run AS run_id, r.attempt, r.tests, t.name, f.label, f.reason
+    `SELECT r.ci_run AS run_id, r.attempt, r.tests, r.mode, t.name, f.label, f.reason
        FROM failures f JOIN runs r ON r.id = f.run_id JOIN tests t ON t.id = f.test_id
       WHERE coalesce(r.repo, ?) = ? AND r.ci_run IN (${ids}) ORDER BY r.id, t.name`,
     repo,
@@ -456,6 +461,11 @@ export async function deriveMainBreaks(
           (x.key < y.key ? -1 : 1),
       )
       .flatMap((e) => (e.last ? [e.last] : []));
+  /** Where the test was red on main while the break lasted; a null in it: on a leg that names no OS. */
+  const redOsesOf = (b: Break, test: string) =>
+    new Set(b.episodes.filter((e) => e.key === test).flatMap((e) => e.reds.flatMap((r) => failsOf(r).filter((f) => f.name === test).map((f) => osOf(f.mode)))));
+  /** One of the break's tests, not a flaky one, failed again alone in its first red run. */
+  const failedAlone = (b: Break) => b.episodes.some((e) => !flakyEpisodes.has(e) && !!firstOf(b).reruns?.failed.includes(e.key));
   const breaks: MainBreakSummary[] = [];
   const spans: { startMs: number; endMs: number }[] = [];
   // Asked for all breaks at once: one after another, each answer waited for its own turn of the portal's busy loop (w10318).
@@ -464,7 +474,10 @@ export async function deriveMainBreaks(
       const flaky = isAllFlaky(b);
       const otherReason = flaky && redForAnotherReason(b);
       const failedTests = otherReason ? [] : failedTestsOf(b);
-      return { b, failedTests, flaky: flaky && !otherReason, otherReason, gate: await gateOf(read, repo, b.pr, lasted(b).first.createdAt, failedTests[0]?.name ?? null) };
+      const test = failedTests[0]?.name ?? null;
+      // The merge at the head of the batch is nobody's culprit, so its gate says nothing about the break (w11155).
+      const gate = await gateOf(read, repo, b.headOnly ? null : b.pr, lasted(b).first.createdAt, test === null ? null : { name: test, redOn: redOsesOf(b, test), until: fixedOf(b)?.createdAt ?? untilIso });
+      return { b, failedTests, flaky: flaky && !otherReason, otherReason, gate };
     }),
   );
   for (const { b, failedTests, flaky, otherReason, gate } of causes) {
@@ -490,6 +503,7 @@ export async function deriveMainBreaks(
           culpritPrGateStale: gate.stale,
           compileError: !!compileError,
           machineKill,
+          failedAlone: failedAlone(b),
         });
 
     const detectedAt = first.completedAt ?? first.createdAt;
@@ -532,13 +546,16 @@ export async function deriveMainBreaks(
   return { breaks, redIntervals, redMainRunnerHours };
 }
 
-/** The culprit's own merge gate: whether it was green, stale by the merge, and ran the test (null: not known). */
+/**
+ * The culprit's own merge gate: whether it was green, stale by the merge, and ran the test (null: not known). A gate that ran it
+ * only on an OS main is not red on did not run it (w11155), unless the test has failed on that OS too since the merge.
+ */
 async function gateOf(
   read: ReadRows,
   repo: string,
   pr: number | null,
   beforeIso: string,
-  test: string | null,
+  test: { name: string; redOn: ReadonlySet<string | null>; until: string } | null,
 ): Promise<{ green: boolean; stale: boolean; ranTest: boolean | null }> {
   const none = { green: false, stale: false, ranTest: null };
   if (pr === null) return none;
@@ -562,8 +579,21 @@ async function gateOf(
   let ranTest: boolean | null = null;
   const ciRun = Number(gate.run_id);
   if (test && Number((await one('SELECT count(*) AS n FROM runs WHERE ci_run = ? AND tests > 0', ciRun))?.n ?? 0) > 0) {
-    const n = (await one('SELECT count(*) AS n FROM results x JOIN runs r ON r.id = x.run_id JOIN tests t ON t.id = x.test_id WHERE r.ci_run = ? AND t.name = ?', ciRun, test))?.n;
-    ranTest = Number(n ?? 0) > 0;
+    const legs = await read('SELECT r.mode FROM results x JOIN runs r ON r.id = x.run_id JOIN tests t ON t.id = x.test_id WHERE r.ci_run = ? AND t.name = ?', ciRun, test.name);
+    const ranOn = new Set(legs.map((l) => osOf(l.mode)));
+    ranTest = legs.length > 0;
+    if (ranTest && test.redOn.size > 0 && ![...ranOn, ...test.redOn].includes(null) && ![...ranOn].some((o) => test.redOn.has(o))) {
+      const since = await read(
+        `SELECT r.mode FROM tests t JOIN failures f ON f.test_id = t.id JOIN runs r ON r.id = f.run_id
+          WHERE t.name = ? AND coalesce(r.repo, ?) = ? AND coalesce(r.started, r.finished) >= ? AND coalesce(r.started, r.finished) < ?`,
+        test.name,
+        repo,
+        repo,
+        typeof mergedAt === 'string' ? mergedAt : beforeIso,
+        test.until,
+      );
+      ranTest = since.some((f) => ranOn.has(osOf(f.mode)));
+    }
   }
   return { green: true, stale, ranTest };
 }
