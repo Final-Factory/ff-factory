@@ -1609,6 +1609,16 @@ export class Vault {
     });
   }
 
+  /**
+   * w10805: whether `account` ("token:<fingerprint>") may serve `person` under their pool setting, by the rule that picks a
+   * run's token (`eligible`): a member on an account shared with anyone is where they belong, whoever owns it.
+   */
+  claudeServes(account: string, person: string, poolPref?: string): boolean {
+    this.reload();
+    const run: VaultRun = { machineId: '*', role: 'orchestrator', userId: person, ...(poolPref ? { claudeOwner: poolPref } : {}) };
+    return this.data.entries.some((e) => e.kind === 'claude' && `token:${e.fingerprint}` === account && eligible(e, run));
+  }
+
   /** The fingerprint of the Claude entry a session ran on last (persisted across restarts, w10138), for attributing its stopped session. */
   lastPickOf(sessionId: string): string | undefined {
     const id = this.lastPick.get(sessionId);

@@ -446,6 +446,10 @@ my default pool for another operator (ben) and then all my billing goes there, o
   (`mergeHubPrefs`, `server/accountBroker.ts`), so a cell's own setting outlives resends, restarts and updates until the hub's
   value for that person next changes. On the first push the hub's value wins where it has one. Each overwritten value is in
   the cell's log (`w10805: preferences from the hub: cassidy's pool: ben -> scott`).
+- **No setting, no account of their own (w10805).** A member invited to a project works from every account shared with
+  anyone, with no `set_pool` step, in each project the account is lent to. The checks that restart a session on another pool
+  ask whether its account may serve the person (`Vault.claudeServes`, the rule that picks a run's account), not whether they
+  own it. With every account `owner`, such a member is refused until an owner shares one or a pool setting names its owner.
 - **What it moves: all of the person's Claude billing.** Their orchestrator and the ops worker's jobs for them
   (`poolRunEnv`, `server/secrets.ts`), and the dispatcher when it is pinned to no token of its own and runs on the system payer's
   pool (it follows the payer's setting; a dispatcher pinned with `claudeAccounts.dispatcher` stays on its pinned token). And every
@@ -761,7 +765,7 @@ for everyone (w1108, lothsahn: "Please only show the dispatcher message to the o
 run on, and nothing stands in for it: the host token, the token file, the stored login, a machine's login and a per-person
 `userClaudeEnv` token are all gone (lothsahn, 2026-10-12: "get rid of the fallback mode, everything runs off the vault").
 The session does not start and says why in the start error and in `system_status`'s vault warnings: "<person> has no Claude
-token in the vault, so <the run> cannot start: add one with `sudo fffctl vault add-claude <person>`" (`noTokenWhy`,
+token in the vault, so <the run> cannot start: add one with `sudo fffctl vault add-claude <person>`", with how an owner shares an account (`noTokenWhy`,
 `server/secrets.ts`), or "<person>'s Claude token pool cannot serve <the run>: <the entry problems>" when they have tokens
 and none opens. A pool that is only held or used up waits as above. Work nobody asked for runs on the pool of
 `vault.unattributed`'s person (section 10); with none named it does not start.

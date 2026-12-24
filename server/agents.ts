@@ -920,7 +920,7 @@ export class Agents {
    * An orchestrator's token that is out (w1745: used up, refused by Claude, or retired) while `pool` (whose pool its work runs
    * on) has a token that is not: its label and why, else undefined. Wired by index.ts.
    */
-  orchestratorTokenOut?: (account: string, pool: string) => string | undefined;
+  orchestratorTokenOut?: (account: string, pool: string, person?: string) => string | undefined;
   /**
    * w5921: why the dispatcher's process on `account` must restart on another token before its next turn, else undefined: its
    * config (claudeAccounts.dispatcher, a pinned token, a pool, or the payer's pool and their pool setting) names another
@@ -940,6 +940,8 @@ export class Agents {
   accountMoving?: (info: SessionInfo, why: string) => void;
   /** Who owns the vault token `account` (a session's credential key, "token:<fingerprint>"), for the pool setting's move (w1717); wired by index.ts. */
   tokenOwner?: (account: string) => string | undefined;
+  /** w10805: whether a vault token may serve a person under their pool setting (Vault.claudeServes): a shared account serves every member. */
+  tokenServes?: (account: string, person: string) => boolean;
   /** Whether a person has a Claude pool (Vault.hasClaudeFor), checked before the pool setting names them (w1717); wired by index.ts. */
   hasPool?: (userId: string) => boolean;
   /**
@@ -5021,7 +5023,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w1717: the person's pool setting changed since the process started (to another person's pool, or back to self).
     const pool = this.poolOf(want);
     const owner = i.account ? this.tokenOwner?.(i.account) : undefined;
-    if (!owner || isSamePerson(owner, pool)) return undefined;
+    if (!owner || isSamePerson(owner, pool) || this.tokenServes?.(i.account!, want)) return undefined;
     return `its process runs on ${owner}'s Claude pool and ${want}'s work runs on ${isSamePerson(pool, want) ? 'their own' : `${pool}'s`} now (their pool setting), so it restarts there before this turn (w1717)`;
   }
 
@@ -5055,10 +5057,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const pool = this.poolOf(person);
     // w1745: its token is out (used up, refused by Claude, or retired) and the pool its work runs on has a token that is not:
     // it restarts there before this message.
-    const out = i.orchestratorRole === 'dispatcher' ? undefined : this.orchestratorTokenOut?.(i.account, pool);
+    const out = i.orchestratorRole === 'dispatcher' ? undefined : this.orchestratorTokenOut?.(i.account, pool, person);
     if (out) return `its process runs on ${out}, so it restarts on a token with room in ${isSamePerson(pool, person) ? 'its person' : pool}'s pool before this message (w1745)`;
     const on = this.tokenOwner?.(i.account);
-    if (!on || isSamePerson(on, pool)) return undefined;
+    if (!on || isSamePerson(on, pool) || this.tokenServes?.(i.account, person)) return undefined;
     return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${isSamePerson(pool, person) ? 'their own' : `${pool}'s`} now, so it restarts there before this message (w1717)`;
   }
 
@@ -5135,7 +5137,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!person || !s.info.account) return undefined;
     const pool = this.poolOf(person);
     const on = this.tokenOwner?.(s.info.account);
-    if (!on || isSamePerson(on, pool)) return undefined;
+    if (!on || isSamePerson(on, pool) || this.tokenServes?.(s.info.account, person)) return undefined;
     return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${isSamePerson(pool, person) ? 'their own' : `${pool}'s`} now (w1717)`;
   }
 
