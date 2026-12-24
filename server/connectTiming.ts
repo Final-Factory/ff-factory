@@ -2,7 +2,7 @@
 // 3-9 s for its socket to open and 3-10 s more for the first state, with the event loop never blocked for a second
 // (2026-11-28 05:00:26-34Z: three sockets, one second's finish). These measure the shared things that could hold them:
 // libuv's thread pool (ws deflates on it, and so do fs and zlib), ws's own deflate of the first state (queued behind its
-// limiter, then run on that pool, one pool job and one loop turn per output buffer: 16 KB until PAGE_DEFLATE set 256 KB), the kernel write after it, and
+// limiter, then run on that pool, one pool job and one loop turn per output buffer: PAGE_DEFLATE), the kernel write after it, and
 // the VM's CPU (the portal's node, tailscaled carrying Funnel and tailnet traffic, and the hypervisor's steal).
 // docs/portal-logs.md, "Page socket timing".
 import fs from 'node:fs';
@@ -19,8 +19,13 @@ const now = () => performance.now();
  * loop blocked 300 ms a second: 4.7 MB went out in 298 ms, not 1827 ms; 673 KB in 96 ms, not 349 ms. Level 1 did not
  * help: more output, more jobs (58 s for 4.7 MB at 16 KB). Each page's stream keeps one such buffer (no context takeover
  * keeps no zlib history between messages, ws still reuses the stream).
+ *
+ * w10772: 256 KB was still a turn per 256 KB. On 2026-12-24, 15:03Z, 11.5 MB went out in 12 chunks and 2.5 s, and 14:47Z
+ * 3.3 MB in 5 chunks and 1.7 s, with turns of 0.8 and 1.0 s; at 14:29Z, 9.6 MB took 0.57 s, so the deflating itself is
+ * the small part. 4 MB holds the biggest state deflated whole (2.7 MB), so any state is the write's one job and the
+ * flush's. The memory is allocated unfilled: a page's stream takes up what its messages deflate to.
  */
-export const PAGE_DEFLATE = { threshold: 16 * 1024, serverNoContextTakeover: true, clientNoContextTakeover: true, zlibDeflateOptions: { chunkSize: 256 * 1024 } } as const;
+export const PAGE_DEFLATE = { threshold: 16 * 1024, serverNoContextTakeover: true, clientNoContextTakeover: true, zlibDeflateOptions: { chunkSize: 4 * 1024 * 1024 } } as const;
 
 /** How long a no-op job waited for libuv's thread pool (`poolMs`) and for one turn of the event loop (`loopMs`). */
 export interface PoolLag { poolMs: number; loopMs: number }
