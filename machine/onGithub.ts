@@ -15,7 +15,12 @@
  * a branch exists, is asked anew each time.
  */
 import { run } from '../server/proc.ts';
-import { trustedGh } from './evidenceGate.ts';
+import { GITHUB_LATER } from '../shared/folderState.ts';
+import { appTokenFor } from '../shared/githubAppRoute.ts';
+import { trustedAppDir, trustedGh } from './evidenceGate.ts';
+import { ghAppPaths, readGhAppTokens } from './ghApp.ts';
+
+export { GITHUB_LATER };
 
 /** What GitHub said, or why it could not be asked. */
 export type GithubAnswer = { status: number; body?: unknown; why?: undefined } | { why: string; status?: undefined };
@@ -23,11 +28,13 @@ export type GithubAnswer = { status: number; body?: unknown; why?: undefined } |
 export type AskGithub = (path: string) => Promise<GithubAnswer>;
 
 /** GitHub gives a login 5,000 calls an hour, which every computer and tool of that login shares. */
-export const CALLS_PER_HOUR = 300;
+export const CALLS_PER_HOUR = 150;
 const HOUR_MS = 60 * 60_000;
 /** Commits asked about per check, and tips each is compared with. */
 export const MAX_COMMITS = 20;
 export const MAX_TIPS = 12;
+/** Calls after which a check asks about no further commit. */
+export const MAX_CALLS = 60;
 const REMEMBERED = 2000;
 
 /** `owner/name` of a github.com address, or undefined for any other. */
@@ -37,7 +44,15 @@ export function githubSlug(url: string): string | undefined {
 }
 
 type RunGh = (args: string[]) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>;
-const realGh: RunGh = (args) => run(trustedGh(), args, { timeoutMs: 20_000, env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
+const realGh: RunGh = async (args) => {
+  const go = (env: Record<string, string> = {}) => run(trustedGh(), args, { timeoutMs: 20_000, env: { ...process.env, GH_PROMPT_DISABLED: '1', ...env } });
+  const r = await go();
+  // No login here, or one that is not shown the repository: the GitHub App's token, if the portal gave one (as machine/benchQueue.ts does).
+  if (r.code === 0 || r.timedOut || !/HTTP 40[14]|gh auth login|GH_TOKEN/i.test(r.stderr)) return r;
+  const tokens = readGhAppTokens(ghAppPaths(trustedAppDir()).file);
+  const token = appTokenFor(tokens, /^repos\/([^/]+\/[^/]+)\//.exec(args.at(-1) ?? '')?.[1], [...new Set(tokens.map((t) => t.app))], Date.now())?.token;
+  return token ? go({ GH_TOKEN: token }) : r;
+};
 
 /** Asks through gh, at most `perHour` times an hour, and not at all for an hour once GitHub says it was too much. */
 export function githubAsker(gh: RunGh = realGh, now: () => number = Date.now, perHour = CALLS_PER_HOUR): AskGithub {
@@ -45,9 +60,9 @@ export function githubAsker(gh: RunGh = realGh, now: () => number = Date.now, pe
   let pausedUntil = 0;
   return async (path) => {
     const t = now();
-    if (t < pausedUntil) return { why: 'its limit of calls was reached; asked again within the hour' };
+    if (t < pausedUntil) return { why: `its limit of calls was reached; ${GITHUB_LATER}` };
     calls = calls.filter((c) => t - c < HOUR_MS);
-    if (calls.length >= perHour) return { why: `this computer asked it ${perHour} times in the last hour, its own limit` };
+    if (calls.length >= perHour) return { why: `this computer asked it ${perHour} times in the last hour, its own limit; ${GITHUB_LATER}` };
     calls.push(t);
     const r = await gh(['api', '--hostname', 'github.com', '--method', 'GET', path]);
     if (r.code === 0) {
@@ -61,7 +76,7 @@ export function githubAsker(gh: RunGh = realGh, now: () => number = Date.now, pe
     const status = Number(/\(HTTP (\d{3})\)/.exec(r.stderr)?.[1] ?? 0);
     if (status === 429 || (status === 403 && /rate limit|abuse/i.test(r.stderr))) {
       pausedUntil = t + HOUR_MS;
-      return { why: 'its limit of calls was reached; asked again within the hour' };
+      return { why: `its limit of calls was reached; ${GITHUB_LATER}` };
     }
     if (status === 404 || (status === 422 && /No commit found/i.test(r.stderr))) return { status };
     return { why: r.stderr.trim().split('\n')[0]!.slice(0, 160) || `gh ended with ${r.code}` };
@@ -86,12 +101,12 @@ const pushedRef = (ref: string): boolean => /^refs\/heads\/./.test(ref) || /^ref
 
 /**
  * Whether a branch or pull request in `refs` (ref to commit, as `ls-remote` listed them just now) of `slug` holds commit `sha`.
- * `also` are refs to compare with beside those of its pull requests. `why`: GitHub could not be asked, so nothing is known.
+ * `tip` is the one that shows it. `also` are refs to compare with beside those of its pull requests, which are left out without `pullsToo`. `why`: GitHub could not be asked, so nothing is known.
  */
-export async function onGithub(ask: AskGithub, slug: string, sha: string, refs: Map<string, string>, also: string[]): Promise<{ saved: boolean; why?: string }> {
+export async function onGithub(ask: AskGithub, slug: string, sha: string, refs: Map<string, string>, also: string[], pullsToo = true): Promise<{ saved: true; tip: string; why?: undefined } | { saved: false; why?: string }> {
   if (!/^[0-9a-f]{40}$/.test(sha)) return { saved: false };
-  for (const [ref, tip] of refs) if (pushedRef(ref) && (tip === sha || ancestors.has(`${sha} ${tip}`))) return { saved: true };
-  const pulls = await ask(`repos/${slug}/commits/${sha}/pulls?per_page=20`);
+  for (const [ref, tip] of refs) if (pushedRef(ref) && (tip === sha || ancestors.has(`${sha} ${tip}`))) return { saved: true, tip };
+  const pulls: GithubAnswer = pullsToo ? await ask(`repos/${slug}/commits/${sha}/pulls?per_page=20`) : { status: 200, body: [] };
   if (pulls.why !== undefined) return { saved: false, why: pulls.why };
   // 422: GitHub has no such commit. 404 is the repository itself, gone or not shown to this login.
   if (pulls.status === 422) return { saved: false };
@@ -112,7 +127,7 @@ export async function onGithub(ask: AskGithub, slug: string, sha: string, refs: 
     const b = obj(r.body);
     if ((b.status === 'behind' || b.status === 'identical') && b.ahead_by === 0 && obj(b.merge_base_commit).sha === sha) {
       remember(sha, tip);
-      return { saved: true };
+      return { saved: true, tip };
     }
   }
   return { saved: false };

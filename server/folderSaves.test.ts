@@ -293,6 +293,7 @@ test('w10896: a folder that cannot be checked for a day after its work ended is 
   assert.equal(late.person, true);
   assert.match(late.why, /a person decides$/);
   assert.equal(kept(ended + UNCHECKED_ASK_MS + 1, 'delete refused: a program runs in it').person, undefined);
+  assert.equal(kept(ended + UNCHECKED_ASK_MS + 1, text.replace('did not answer', 'asked again later')).person, undefined, 'a limit of calls ends by itself');
 });
 
 function sweep(sessions: SessionInfo[], work: WorkItem[], drop: (cleared?: string) => Promise<unknown>, o: { file?: () => never; hold?: () => string | undefined } = {}) {

@@ -10,7 +10,7 @@ import { UNCHECKED, withFolderState } from '../shared/folderState.ts';
 import { isLink } from '../server/fsLink.ts';
 import { FETCH_DIR } from './gitLeftFiles.ts';
 import { folderMark, unsavedItems } from './folderState.ts';
-import { githubAsker, githubSlug, MAX_COMMITS, onGithub, type AskGithub } from './onGithub.ts';
+import { GITHUB_LATER, githubAsker, githubSlug, MAX_CALLS, MAX_COMMITS, onGithub, type AskGithub } from './onGithub.ts';
 import { DOWNLOAD_LIMITS } from '../server/gitLimits.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
 
@@ -109,8 +109,8 @@ export function reposIn(dir: string, depth = 3): string[] {
   return scanRepos(dir, depth).repos;
 }
 
-/** `github`: how GitHub is asked about a commit (machine/onGithub.ts). Without it only git says what a remote has. */
-export type GitRun = ((cwd: string, args: string[], env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>) & { github?: AskGithub };
+/** `github`: how GitHub is asked about a commit (machine/onGithub.ts). Without it only git says what a remote has. `relied`: told of each commit a remote lists that a check took as proof. */
+export type GitRun = ((cwd: string, args: string[], env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>) & { github?: AskGithub; relied?: (repo: string, tip: string) => void };
 const realGit: GitRun = Object.assign(
   (cwd: string, args: string[], env?: Record<string, string>) => run('git', ['-C', cwd, ...args], { timeoutMs: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...env } }),
   { github: githubAsker() },
@@ -172,6 +172,7 @@ async function unpushedCommits(repo: string, git: GitRun): Promise<{ n: number; 
   }
   const mine = [...new Set([head.stdout.trim(), ...own])].filter((sha) => /^[0-9a-f]{40,64}$/.test(sha));
   const known = mine.filter((sha) => listed.has(sha));
+  for (const sha of known) git.relied?.(repo, sha);
   const n = await count(known);
   if (n <= 0) return { n };
   const asked = await savedOnGithub(repo, git, mine.filter((sha) => !listed.has(sha)), known, there);
@@ -195,6 +196,20 @@ function listedBy(name: string, url: string, lsRemote: string): Listed {
   const slug = githubSlug(url);
   const trunk = /^ref: (refs\/heads\/\S+)\s+HEAD$/m.exec(lsRemote)?.[1] ?? ['refs/heads/main', 'refs/heads/master'].find((r) => refs.has(r));
   return { name, refs, ...(slug ? { slug } : {}), ...(trunk ? { trunk } : {}) };
+}
+
+/** Why `tips`, which a check found listed, can no longer prove anything, or undefined while `repo`'s network remotes still list them all. */
+async function noLongerListed(repo: string, git: GitRun, tips: Set<string>): Promise<string | undefined> {
+  const remotes = await git(repo, ['remote']);
+  const now = new Set<string>();
+  for (const name of lines(remotes.stdout)) {
+    const url = await git(repo, ['remote', 'get-url', name]);
+    if (url.code !== 0 || !isNetworkRemote(url.stdout.trim())) continue;
+    const refs = await git(repo, ['ls-remote', name]);
+    if (refs.code !== 0) return `its remote ${name} did not answer when asked again`;
+    for (const l of lines(refs.stdout)) now.add(l.split(/\s/)[0]!);
+  }
+  return [...tips].every((t) => now.has(t)) ? undefined : 'a branch of its remotes moved while it was checked; it is checked again later';
 }
 
 /** At most this many branches of the same request are compared with. */
@@ -223,26 +238,41 @@ async function likelyRefs(repo: string, git: GitRun, sha: string, remote: Listed
   return [...out].filter((ref) => remote.refs.has(ref));
 }
 
-/** Which of `shas` GitHub has on a branch or pull request now (w11250), those that `known` or another already holds left out. `why`: it could not be asked about them all. */
+/**
+ * Which of `shas` GitHub has on a branch or pull request now (w11250), those that `known` or another already holds left out.
+ * `why`: it could not be asked about them all. One it has on none it was led to counts as unsaved, so then its own limits are no doubt.
+ */
 async function savedOnGithub(repo: string, git: GitRun, shas: string[], known: string[], remotes: Listed[]): Promise<{ saved: string[]; why?: string }> {
   const saved: string[] = [];
   const on = remotes.filter((r) => r.slug);
   if (!git.github || !on.length) return { saved };
+  let calls = 0;
+  const ask: AskGithub = (p) => {
+    calls++;
+    return git.github!(p);
+  };
   let asked = 0;
+  let missing = false;
   for (const sha of shas) {
     const by = [...saved, ...known].slice(0, SHAS_AT_ONCE);
     const left = by.length ? await git(repo, ['rev-list', '--count', sha, '--not', ...by], { GIT_NO_LAZY_FETCH: '1' }) : undefined;
     if (left?.code === 0 && left.stdout.trim() === '0') continue;
-    if (++asked > MAX_COMMITS) return { saved, why: `GitHub was asked about ${MAX_COMMITS} commits, the most at one check, and there are more` };
+    if (asked >= MAX_COMMITS || calls >= MAX_CALLS) return { saved, ...(missing ? {} : { why: `there are more commits than GitHub is asked about at one check; ${GITHUB_LATER}` }) };
+    const before = calls;
+    let has = false;
     for (const r of on) {
-      const a = await onGithub(git.github, r.slug!, sha, r.refs, await likelyRefs(repo, git, sha, r));
-      if (a.saved) {
-        saved.push(sha);
-        break;
-      }
+      const a = await onGithub(ask, r.slug!, sha, r.refs, await likelyRefs(repo, git, sha, r));
       // What stops one question stops the next.
       if (a.why) return { saved, why: `GitHub could not be asked: ${a.why}` };
+      if (!a.saved) continue;
+      git.relied?.(repo, a.tip);
+      saved.push(sha);
+      has = true;
+      break;
     }
+    missing ||= !has;
+    // One known from before costs no call, so a later check gets further.
+    if (calls > before) asked++;
   }
   return { saved };
 }
@@ -383,7 +413,8 @@ const SHAS_AT_ONCE = 300;
 /**
  * Why `repo`'s commits are not all on its network remotes as those are NOW, or undefined when they are. A remote-tracking ref
  * is not believed by itself (a branch deleted unmerged leaves one behind): a commit counts as pushed when a tip that a remote
- * lists now holds it, or the remote's default branch as last fetched. Every ref of its own counts as work, as branches do.
+ * lists now holds it. The default branch as last fetched is such a copy too: it counts once it is shown to be part of the listed
+ * one (w11250: it may have been forced back since, or come from another store). Every ref of its own counts as work, as branches do.
  */
 async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved): Promise<string | undefined> {
   const unread = 'its commits could not be compared with its remotes';
@@ -398,7 +429,8 @@ async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved): Promi
   if ((head.code !== 0 && head.code !== 1) || remotes.code !== 0 || !local || tracked.code !== 0) return unchecked(unread);
   const listed = new Set<string>();
   const there: Listed[] = [];
-  const pushed = new Set<string>();
+  /** Each default branch as last fetched (`at`) and as listed now. */
+  const trunks: { at: string; now?: string; on: Listed }[] = [];
   const tips: { now: string; name: string }[] = [];
   for (const name of lines(remotes.stdout)) {
     const url = await git(repo, ['remote', 'get-url', name]);
@@ -414,35 +446,58 @@ async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved): Promi
         continue;
       }
       const at = await git(repo, ['rev-parse', '--verify', '--quiet', `refs/remotes/${name}/${main}`]);
-      if (at.code === 0) pushed.add(at.stdout.trim());
-      const now = over ? lines(refs.stdout).find((x) => x.endsWith(`\trefs/heads/${main}`))?.split(/\s/)[0] : undefined;
-      if (now) tips.push({ now, name });
+      const now = lines(refs.stdout).find((x) => x.endsWith(`\trefs/heads/${main}`))?.split(/\s/)[0];
+      if (at.code === 0) trunks.push({ at: at.stdout.trim(), on: there.at(-1)!, ...(now ? { now } : {}) });
+      if (now && over) tips.push({ now, name });
     }
   }
-  let mine = [...new Set([...local, ...(head.code === 0 ? [head.stdout.trim()] : [])])].filter((sha) => !listed.has(sha));
+  const all = [...new Set([...local, ...(head.code === 0 ? [head.stdout.trim()] : [])])];
+  for (const sha of all) if (listed.has(sha)) git.relied?.(repo, sha);
+  let mine = all.filter((sha) => !listed.has(sha));
   if (!mine.length) return undefined;
   // Why there may be less missing than was found.
   let doubt: string | undefined;
-  const known = [...pushed, ...[...local, ...lines(tracked.stdout)].filter((sha) => listed.has(sha))].slice(0, SHAS_AT_ONCE);
+  const known = [...new Set([...trunks.map((t) => t.at), ...local, ...lines(tracked.stdout)])].filter((sha) => listed.has(sha)).slice(0, SHAS_AT_ONCE);
+  for (const sha of known) git.relied?.(repo, sha);
   const accounted = async (by: string[], g = git): Promise<boolean> => {
     const more = by.length ? await g(repo, ['rev-list', '--count', ...mine, '--not', ...by.slice(0, SHAS_AT_ONCE)]) : undefined;
     return more?.code === 0 && more.stdout.trim() === '0';
   };
+  let unproven = trunks.filter((t) => !listed.has(t.at));
+  const prove = (t: (typeof trunks)[number]): void => {
+    unproven = unproven.filter((x) => x !== t);
+    known.unshift(t.at);
+    git.relied?.(repo, t.now!);
+  };
   if (mine.length <= SHAS_AT_ONCE) {
     if (await accounted(known)) return undefined;
-    // w11250: GitHub says whether a branch holds a commit, where a shallow clone could tell only from history it lacks.
-    const asked = await savedOnGithub(repo, git, [...mine].reverse(), known, there);
-    known.unshift(...asked.saved);
-    if (asked.saved.length && (await accounted(known))) return undefined;
-    doubt = asked.why;
+    for (const t of unproven) {
+      if (!t.now) continue;
+      const here = await git(repo, ['merge-base', '--is-ancestor', t.at, t.now], { GIT_NO_LAZY_FETCH: '1' });
+      const a: { saved: boolean; why?: string } = here.code === 0 ? { saved: true } : git.github && t.on.slug ? await onGithub(git.github, t.on.slug, t.at, new Map([['refs/heads/trunk', t.now]]), ['refs/heads/trunk'], false) : { saved: false };
+      if (a.saved) prove(t);
+      else if (a.why) doubt = `GitHub could not be asked: ${a.why}`;
+    }
+    if (await accounted(known)) return undefined;
+    // GitHub says whether a branch holds a commit, where a shallow clone could tell only from history it lacks.
+    if (!doubt) {
+      const asked = await savedOnGithub(repo, git, [...mine].reverse(), known, there);
+      known.unshift(...asked.saved);
+      if (asked.saved.length && (await accounted(known))) return undefined;
+      doubt = asked.why;
+    }
   }
   const trunk = over && tips.length && mine.length <= SHAS_AT_ONCE ? await newestTrunks(repo, git, tips) : undefined;
   // From here git also sees the trunks' commits, which the clone itself never gets.
   const g = trunk?.git ?? git;
   try {
-    for (const sha of trunk?.has ?? []) known.unshift(sha);
+    for (const sha of trunk?.has ?? []) {
+      known.unshift(sha);
+      git.relied?.(repo, sha);
+    }
+    for (const t of unproven) if (t.now && trunk?.has.includes(t.now) && (await g(repo, ['merge-base', '--is-ancestor', t.at, t.now], { GIT_NO_LAZY_FETCH: '1' })).code === 0) prove(t);
     if (trunk?.has.length && (await accounted(known, g))) return undefined;
-    if (trunk && trunk.has.length < tips.length) doubt ??= 'the newest commit of its default branch could not be read';
+    if (trunk && tips.some((t) => plainRefName(t.name) && !trunk.has.includes(t.now))) doubt ??= 'the newest commit of its default branch could not be read';
     if (over && mine.length <= SHAS_AT_ONCE) {
       const needed: string[] = [];
       for (const sha of mine) if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], () => (doubt ??= 'its changes could not be compared with its default branch')))) needed.push(sha);
@@ -843,20 +898,31 @@ export class LightFolders {
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);
     if (p && !this.read(path.dirname(p))) throw new Error(`delete refused: the folder light folder ${id} is in could not be read; nothing was deleted`);
     if (!p || !fs.existsSync(p)) return `no light folder ${id}; nothing to delete`;
-    const git = this.o.git ?? realGit;
+    const asIs = this.o.git ?? realGit;
+    const relied = new Map<string, Set<string>>();
+    const git: GitRun = Object.assign((...a: Parameters<GitRun>) => asIs(...a), {
+      ...(asIs.github ? { github: asIs.github } : {}),
+      relied: (repo: string, tip: string) => void relied.set(repo, (relied.get(repo) ?? new Set()).add(tip)),
+    });
     const over = !!o.over && !o.retire && !o.force;
     // Taken before the checks: what is written while they run is then not in it, and a later delete by this mark refuses.
-    const mark = over || (o.saved && !o.retire) ? await folderMark(p, git) : undefined;
-    const cleared = !!o.saved && mark === o.saved;
+    const mark = o.force ? undefined : await folderMark(p, git);
+    const cleared = !!o.saved && !o.retire && mark === o.saved;
     if (over && !cleared) await this.refuseUnsaved(id, p, git, mark);
-    const unsaved = o.force || (over && o.over !== 'warn') || cleared ? [] : await unsavedWork(p, this.o.git);
+    const unsaved = o.force || (over && o.over !== 'warn') || cleared ? [] : await unsavedWork(p, git);
     if (unsaved.length) throw new Error(`delete refused: light folder ${id} holds work its remotes lack (${unsaved.join('; ')}); nothing was deleted`);
-    const only = o.retire ? await onlyHere(p, this.o.git) : [];
+    const only = o.retire ? await onlyHere(p, git) : [];
     if (only.length) throw new Error(`delete refused: light folder ${id} holds what a new clone would lack (${only.join('; ')}); nothing was deleted`);
-    const held = o.retire ? await reposHeld(p, this.o.git) : [];
+    const held = o.retire ? await reposHeld(p, git) : [];
     // Even one with all its work pushed lends its objects to clones elsewhere (w11049).
     const lent = o.force ? undefined : await this.o.borrowers?.of(p);
     if (lent) throw new Error(`delete refused: light folder ${id}: ${lent.why}; nothing was deleted`);
+    // The checks ask remotes and GitHub, which takes a while: a branch deleted or a file written meanwhile is not in their answer (w11250).
+    for (const [repo, tips] of relied) {
+      const gone = await noLongerListed(repo, git, tips);
+      if (gone) throw new Error(`delete refused: light folder ${id}: ${path.relative(p, repo) || '.'}: ${gone}; nothing was deleted`);
+    }
+    if (mark && (await folderMark(p, git)) !== mark) throw new Error(`delete refused: light folder ${id} changed while it was checked; nothing was deleted`);
     const places = o.force ? [] : await (this.o.places ?? procPlaces)().catch(() => undefined);
     if (!places && o.retire) throw new Error(`delete refused: the programs running in light folder ${id} could not be read; nothing was deleted`);
     const pids = processesIn(p, places ?? []);

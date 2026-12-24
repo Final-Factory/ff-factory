@@ -7,7 +7,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { LIGHT_DIR, LightFolders, onlyHere, type GitRun } from '../machine/lightFolders.ts';
 import { forgetAncestors, githubAsker, githubSlug, onGithub, type AskGithub, type GithubAnswer } from '../machine/onGithub.ts';
-import { UNCHECKED } from '../shared/folderState.ts';
+import { GITHUB_LATER, UNCHECKED } from '../shared/folderState.ts';
 import { run } from './proc.ts';
 
 beforeEach(forgetAncestors);
@@ -194,7 +194,7 @@ test('w11250: only a listed tip GitHub calls a descendant proves a commit', asyn
   assert.deepEqual(await ask({ status: 200, body: yes }, new Map()), { saved: false }, 'a ref the remote does not list is not asked about');
   // GitHub makes its trial merges anew: they keep nothing.
   assert.deepEqual(await ask({ status: 200, body: yes }, new Map([['refs/pull/9/merge', tip]]), ['refs/pull/9/merge']), { saved: false });
-  assert.deepEqual(await ask({ status: 200, body: yes }), { saved: true });
+  assert.deepEqual(await ask({ status: 200, body: yes }), { saved: true, tip });
 });
 
 test('w11250: gh is asked with a limit of its own, and left alone once GitHub says it was too much', async () => {
@@ -229,4 +229,60 @@ test('w11250: gh is asked with a limit of its own, and left alone once GitHub sa
 test('w11250: only a github.com address names a repository to ask about', () => {
   for (const u of ['https://github.com/O/r.git', 'https://x:tok@github.com/O/r', 'https://github.com/O/r/', 'git@github.com:O/r.git', 'ssh://git@github.com/O/r.git', 'ssh://git@github.com:22/O/r']) assert.equal(githubSlug(u), 'O/r', u);
   for (const u of ['https://github.com.evil.io/O/r', 'https://gitlab.com/O/r', 'https://github.com/O', 'https://github.com/O/r/tree/x', 'https://evil.io/github.com/O/r', '/srv/github.com/O/r', 'https://github.com/../r', 'https://github.com/O/r?x', '']) assert.equal(githubSlug(u), undefined, u);
+});
+
+test('w11250: the clone\'s own copy of the default branch is no proof once the remote was forced back', async (t) => {
+  const c = shallow(t);
+  sh(c.repo, 'push', '-q', pathToFileURL(c.bare).href, 'HEAD:refs/heads/main');
+  sh(c.repo, 'update-ref', 'refs/remotes/origin/main', c.sha);
+  sh(c.bare, 'update-ref', 'refs/heads/main', `${c.sha}~1`);
+  for (const o of [{ over: true as const }, { retire: true }]) {
+    await assert.rejects(c.remove(c.withGithub(c.github), o), /1 commit\(s\) its remotes do not have now/);
+    await assert.rejects(c.remove(c.base, o), /1 commit\(s\) its remotes do not have now/);
+  }
+  // Main holds it again, further on: GitHub says so.
+  sh(c.bare, 'update-ref', 'refs/heads/main', c.sha);
+  sh(c.full, 'pull', '-q', 'origin', 'main');
+  c.commit(c.full, 'four');
+  sh(c.full, 'push', '-q', 'origin', 'main');
+  assert.match(await c.remove(c.withGithub(c.github), { retire: true }), /^Deleted/);
+});
+
+test('w11250: a branch deleted or a file written while the folder is checked keeps it', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  const during = (what: () => void) => c.withGithub(async (p) => {
+    const a = await c.github(p);
+    if (p.includes('/compare/')) what();
+    return a;
+  });
+  await assert.rejects(c.remove(during(() => fs.writeFileSync(path.join(c.repo, 'late'), 'late'))), /changed while it was checked/);
+  fs.rmSync(path.join(c.repo, 'late'));
+  forgetAncestors();
+  await assert.rejects(c.remove(during(() => sh(c.bare, 'update-ref', '-d', 'refs/heads/w770-work'))), /a branch of its remotes moved while it was checked/);
+  assert.ok(fs.existsSync(c.repo));
+});
+
+test('w11250: more saved commits than one check asks about are done at the next, and missing ones get a mark', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  const base = sh(c.repo, 'rev-parse', 'HEAD~1');
+  const many = (from: number, to: number) => {
+    for (let i = from; i <= to; i++) {
+      sh(c.repo, 'checkout', '-q', '-B', `w770-n${i}`, base);
+      c.commit(c.repo, `n${i}`);
+    }
+  };
+  many(1, 21);
+  const names = Array.from({ length: 21 }, (_, i) => `w770-n${i + 1}`);
+  await assert.rejects(c.remove(c.withGithub(c.github)), (e: Error) => /\[unsaved \w+\]/.test(e.message) && !e.message.includes(UNCHECKED), 'GitHub lacks them for certain');
+  sh(c.repo, 'push', '-q', pathToFileURL(c.bare).href, ...names.map((n) => `${n}:refs/heads/${n}`));
+  sh(c.full, 'fetch', '-q', 'origin');
+  for (const n of names) {
+    sh(c.full, 'checkout', '-q', n);
+    c.commit(c.full, `later-${n}`);
+  }
+  sh(c.full, 'push', '-q', 'origin', ...names);
+  await assert.rejects(c.remove(c.withGithub(c.github)), (e: Error) => e.message.includes(GITHUB_LATER) && e.message.endsWith(UNCHECKED));
+  assert.match(await c.remove(c.withGithub(c.github)), /^Deleted/);
 });

@@ -2495,8 +2495,11 @@ takes such work".
     the same request, and for the default branch. Saved is only `ahead_by` 0 with the commit itself as merge base; that GitHub
     shows a commit proves nothing, since it shows those of deleted branches and forks. A commit on a branch nothing leads to counts as
     unsaved. Remembered is only that one commit is an ancestor of another, and it is used only while a remote lists that other
-    one. At most 20 commits a check and 300 calls an hour per computer, and none for an hour after GitHub's own limit (5,000 an hour,
+    one. At most 20 commits and about 60 calls a check, 150 calls an hour per computer, and none for an hour after GitHub's own limit (5,000 an hour,
     shared by all that login does). When GitHub cannot be asked, the folder stays, the reason says so and there is no mark.
+    The clone's own copy of the default branch (`refs/remotes/origin/main`) proves nothing by itself either: it counts once it is
+    shown to be part of the branch as listed now. Right before the folder is renamed, the remotes are asked again whether they
+    still list every tip that was taken as proof, and the folder's mark is taken again; a change of either refuses the delete.
     Tests: `server/w11250OnGithub.test.ts`.
   - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
     commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after
