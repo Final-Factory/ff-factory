@@ -49,6 +49,8 @@ test('w10985: each check that keeps a closed worker\'s folder is named', async (
       assert.match(k[0]!.why, re);
     };
     await only({ procs: [{ pid: 41, ppid: 1, cmd: `node ${w.session}/x.ts` }] }, w.session, /process 41 names it: node /);
+    // A command line is masked before it is cut, so no part of a token is left at the cut.
+    await only({ procs: [{ pid: 41, ppid: 1, cmd: `node ${w.session}/x.ts ${'x'.repeat(Math.max(0, 140 - w.session.length))} ${'ghp_' + 'a'.repeat(36)}` }] }, w.session, /^(?!.*ghp_a)process 41 names it: node /);
     await only({ noProcs: true }, w.session, /processes could not be listed/);
     await only({ inUse: [w.session] }, w.session, /in use/);
     await only({ now: Date.now() }, w.clone, /changed recently/);

@@ -16,6 +16,7 @@ import { bootFor, lockDeadSinceBoot, oursFor } from '../machine/pids.ts';
 import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine/benchRunners.ts';
 import { FFU_SLOTS_DIR, readSlotState, readSlotStateStrict } from '../machine/ffuSlots.ts';
 import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
+import { redactSecrets } from './secrets.ts';
 
 /**
  * Leftovers inside the install folder (w899, docs/self-recovery.md "Install-folder leftovers"): what w876 had to remove
@@ -1883,7 +1884,7 @@ export async function planInstallLeftovers(o: {
     }
     const user = await procMentioning(dir);
     if (user) {
-      closedKept.set(dir, `process ${user.pid} names it: ${user.cmd.slice(0, 160)}`);
+      closedKept.set(dir, `process ${user.pid} names it: ${redactSecrets(user.cmd).slice(0, 160)}`);
       return true;
     }
     const mins = s.closedSessionMinutes || 15;
