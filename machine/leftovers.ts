@@ -48,7 +48,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
-import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, planFolders, renderFolders, StepWatch, type CleanupFacts, type FolderRow, type PlanClock, type SlotContext } from '../server/cleanupFolders.ts';
+import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, planFolders, renderFolders, runningIn, StepWatch, type CleanupFacts, type FolderRow, type PlanClock, type SlotContext } from '../server/cleanupFolders.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { isAlive } from '../server/proc.ts';
 import { freeableBytes, norm, within, type Freeable } from '../server/cleanup.ts';
@@ -60,6 +60,7 @@ import { driveLabel, inNeverGames, installDrive, onInstallDrive } from '../serve
 import type { BusyJob } from '../shared/types.ts';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { mountsIn, unmountOwnFuse, type Mount } from '../server/deadMounts.ts';
+import { above, treesOf, withoutDaemonNode, type CiMarks, type NodeOrphanMode } from './nodeOrphans.ts';
 import { gamePlayers, isUnityBinary, slotsDir, splitArgs, unityProcesses } from './unitySlots.ts';
 import { inspectProcs, type ProcFacts } from './unityReaper.ts';
 import { askDaemon, orDaemon, procsMailbox, type ProcsAsk, type ProcsWho } from './procsBroker.ts';
@@ -248,6 +249,12 @@ export interface LeftoverDeps {
    * environment is then a person's (a game started by hand from a slot folder), not an orphan to end. Absent: off.
    */
   personPlay?(): boolean;
+  /** w11174: what to do with a stopped worker's process spared only for the daemon's node it runs (machine/nodeOrphans.ts). Absent: off. */
+  nodeOrphans?(): NodeOrphanMode;
+  /** w11174: which of these a CI runner or job started, and which cannot be read. Absent: none can be read, so all are kept. */
+  ciMarks?(pids: number[]): Promise<CiMarks>;
+  /** w11174: the daemon's own FF_SESSION_ID (started from a worker's shell): its helpers inherit it, so it attributes nothing. */
+  ownSession?(): string | undefined;
 }
 
 // ---------------------------------------------------------------- the pure decisions
@@ -556,6 +563,8 @@ export class LeftoverReaper {
   private readonly stuck = new Map<string, number>();
   /** w4047: the programs started for a person already logged as spared (by pid and command line). */
   private readonly forPersonSeen = new Set<string>();
+  /** w11174: what was already said of a process judged by machine/nodeOrphans.ts (pid, command line and what was said). */
+  private readonly nodeOrphanSaid = new Set<string>();
   private busy?: Promise<Ended[]>;
   private lastLook = 0;
   private players: PlayerLine[] = [];
@@ -712,7 +721,8 @@ export class LeftoverReaper {
     this.lastLook = d.now();
     const procs = await d.procs();
     const self = new Set(d.self());
-    const prot = d.protectedPaths().filter(Boolean).map((p) => names(key(p, d.platform)));
+    const protKeys = d.protectedPaths().filter(Boolean).map((p) => key(p, d.platform));
+    const prot = protKeys.map(names);
     const roots = d.slotRoots();
     const top = unityProcesses(procs, d.platform);
     const topBatch = new Set(top.filter((u) => u.kind === 'batch').map((u) => u.pid));
@@ -734,10 +744,19 @@ export class LeftoverReaper {
     // its tree spared everything, and the deployed reaper on biscuit ended nothing. The daemon's own tree is spared by
     // the protected-path rule below (its command line names its folder).
     for (const pid of self) spared.add(pid);
+    const orphanMode = d.nodeOrphans?.() ?? 'off';
+    const byNode: number[] = [];
     for (const p of procs) {
       const c = d.platform === 'win32' ? posix(p.cmd).toLowerCase() : p.cmd;
-      if (!INIT.test(c) && !WORKER_CLI.test(c) && prot.some((re) => re.test(c))) spare(p.pid);
+      if (INIT.test(c) || WORKER_CLI.test(c) || !prot.some((re) => re.test(c))) continue;
+      // w11174: named only by the daemon's node it runs, which workers run too: judged below, by session and ancestry.
+      if (orphanMode !== 'off' && !prot.some((re) => re.test(withoutDaemonNode(c, protKeys)))) byNode.push(p.pid);
+      else spare(p.pid);
     }
+    // Started by the daemon itself: its own, whatever it runs. (A live agent host's tree is spared by its command line above.)
+    const daemonPid = d.self()[0];
+    for (const pid of byNode) if (!spared.has(pid) && above(pid, procs, (c) => INIT.test(c)).includes(daemonPid!)) spare(pid);
+    const judged = new Set([...treesOf(byNode, procs)].filter((pid) => !spared.has(pid)));
     // w5401: on a Mac an Apple program's environment reads empty; the worker shells' records name its session.
     // w9136: verify each record's leader against the full process list (including spared agent hosts) before accepting it.
     const env = await withShellGroups(
@@ -771,7 +790,11 @@ export class LeftoverReaper {
     }
     const leases = d.leases();
     const now = d.now();
-    const { jobs, atWork } = await this.jobsOf(procs, env, self, topBatch, now);
+    for (const pid of judged) if (spared.has(pid)) judged.delete(pid);
+    // While they are only logged, nothing else a look works out (busy jobs, players, a person's games) may see them.
+    const logOnly = orphanMode !== 'end' && judged.size > 0;
+    const seenEnv = logOnly ? new Map([...env].filter(([pid]) => !judged.has(pid))) : env;
+    const { jobs, atWork } = await this.jobsOf(procs, seenEnv, self, topBatch, now);
     this.busyJobs = jobs;
     const personOn = !!d.personPlay?.();
     const cands: Candidate[] = [];
@@ -793,7 +816,10 @@ export class LeftoverReaper {
         // w8946: on a shared root, only processes matching our daemon scope (or untagged legacy ones) are ours.
         const scopeOk = !e.scope || !d.scope || e.scope === d.scope;
         const ours = sameRoot(e.root, d.root, d.platform) && scopeOk && (e.machine ? e.machine.toLowerCase() === d.machineId.toLowerCase() : d.sessionKnown(e.session));
-        if (!ours) continue;
+        if (!ours) {
+          if (byNode.includes(p.pid) && judged.has(p.pid)) this.sayNodeOrphan(p, 'kept', `another daemon's worker ${e.session} started it`);
+          continue;
+        }
         c = { p, kind, session: e.session, sandbox: e.sandbox, via: 'env', slot };
       } else {
         const lease = slot ? leases.find((l) => l.slot === slot && Number(l.pid) === p.pid && String(l.host ?? '').toLowerCase() === d.host.toLowerCase()) : undefined;
@@ -808,6 +834,10 @@ export class LeftoverReaper {
         // as an orphan whether or not a person's game is looked for (w1196: kept while its starter runs).
         else if (kind === 'player' && slot) c = { p, kind, slot, sandbox: leaseSandbox(lease?.sandbox) ?? slotSandbox(slot) };
         if (c?.session && d.sparedSessions?.().has(c.session)) c = undefined;
+      }
+      if (judged.has(p.pid) && (!c?.session || c.via !== 'env' || c.session === d.ownSession?.() || d.sparedSessions?.().has(c.session))) {
+        if (byNode.includes(p.pid)) this.sayNodeOrphan(p, 'kept', `no session of this daemon's workers in its environment, or it cannot be read`);
+        continue;
       }
       if (c) cands.push(c);
     }
@@ -842,6 +872,7 @@ export class LeftoverReaper {
     const ready = d.ready();
     const liveSb = d.liveSandboxes();
     const toEnd = new Map<string, { c: Candidate; why: string }[]>();
+    const nodeOrphans: { c: Candidate; why: string }[] = [];
     // A process ends only once two looks have seen it, so one odd listing never ends anything.
     const players: PlayerLine[] = [];
     let others = 0;
@@ -864,7 +895,7 @@ export class LeftoverReaper {
         if (starter) v = { end: false, why: `it names the temp folder of ${c.session}, but its starter ${starter} still runs` };
         // A wait loop from before its session's current agent host (w3673): it waited for an agent that is gone (a host
         // ended or replaced, the session resumed under the same id), so nothing reads it; a build or a run is no wait loop.
-        const since = !v.end && born !== undefined ? d.hostSince?.(c.session) : undefined;
+        const since = !v.end && !judged.has(c.p.pid) && born !== undefined ? d.hostSince?.(c.session) : undefined;
         if (since !== undefined && born! < since - 5_000 && waitLoop(c.p, procs, d.platform)) v = { end: true, why: `a wait loop started ${clock(born!)}, before its worker's current agent host (${clock(since)}): the agent it waited for is gone (w3673)` };
       } else {
         // A remote run's lease (lab.py acquires a peer's slot over ssh, the player has none of its own here). A local lease
@@ -882,18 +913,35 @@ export class LeftoverReaper {
       if (v.end && c.kind === 'server' && (look.cpuMs === undefined || cpu === undefined || cpu - look.cpuMs >= LEFTOVER.SERVER_IDLE_CPU_MS)) v = { end: false, why: `${v.why}; a shared build server still at work, ended once idle` };
       look.cpuMs = cpu;
       const paused = d.pauseEnds?.();
-      if (paused) v = { end: true, why: `${paused} (w2443): ${v.why}` };
+      if (paused && !judged.has(c.p.pid)) v = { end: true, why: `${paused} (w2443): ${v.why}` };
       else if (!ready && v.end) v = { end: false, why: `${v.why}; waiting for the portal's welcome before ending anything` };
       look.n++;
+      if (logOnly && judged.has(c.p.pid)) {
+        if (v.end && look.n >= LEFTOVER.LOOKS && born !== undefined) nodeOrphans.push({ c, why: v.why });
+        continue;
+      }
       if (c.kind === 'player') players.push({ pid: c.p.pid, ...(c.slot ? { slot: c.slot } : {}), ...(c.session ? { session: c.session } : {}), ...(c.sandbox ? { sandbox: c.sandbox } : {}), ...(age !== undefined ? { ageMin: Math.round(age / MIN) } : {}), owner, ...(v.until !== undefined ? { endsInMin: Math.max(0, Math.ceil((v.until - now) / MIN)) } : {}) });
       else if (owner === 'stopped') others++;
       if (!v.end || look.n < LEFTOVER.LOOKS || born === undefined) continue;
       const stuckAt = this.stuck.get(id);
       if (stuckAt !== undefined && now - stuckAt < LEFTOVER.STUCK_RETRY_MS) continue;
+      if (judged.has(c.p.pid)) {
+        nodeOrphans.push({ c, why: v.why });
+        continue;
+      }
       const group = c.session ?? `orphan:${c.p.pid}`;
       if (!toEnd.has(group)) toEnd.set(group, []);
       toEnd.get(group)!.push({ c, why: v.why });
     }
+    for (const x of await this.nodeOrphansToEnd(nodeOrphans, procs)) {
+      if (orphanMode !== 'end') {
+        this.sayNodeOrphan(x.c.p, 'would end', `left by worker ${x.c.session}${x.c.sandbox ? ` (sandbox ${x.c.sandbox})` : ''}: ${x.why}`);
+        continue;
+      }
+      if (!toEnd.has(x.c.session!)) toEnd.set(x.c.session!, []);
+      toEnd.get(x.c.session!)!.push(x);
+    }
+    for (const id of [...this.nodeOrphanSaid]) if (!procs.some((p) => id.startsWith(`${p.pid}|${p.cmd}|`))) this.nodeOrphanSaid.delete(id);
     for (const id of [...this.looks.keys()]) if (!seen.has(id)) this.looks.delete(id);
     for (const id of [...this.stuck.keys()]) if (!seen.has(id)) this.stuck.delete(id);
     for (const id of [...this.forPersonSeen]) if (!procs.some((p) => `${p.pid}|${p.cmd}` === id)) this.forPersonSeen.delete(id);
@@ -901,11 +949,47 @@ export class LeftoverReaper {
     this.players = players;
     this.others = others;
     if (!personOn) this.personLooks.clear();
-    this.persons = personOn ? await this.personsOf(procs, cands, env, self, roots, leases) : [];
+    this.persons = personOn ? await this.personsOf(procs, logOnly ? cands.filter((c) => !judged.has(c.p.pid)) : cands, seenEnv, self, roots, leases) : [];
     this.lastAt = now;
     const out: Ended[] = [];
     for (const [group, items] of toEnd) out.push(await this.end(group, items, procs));
     return out;
+  }
+
+  /** w11174: one log line for each process and thing said of it, however many looks see it. */
+  private sayNodeOrphan(p: Proc, what: 'kept' | 'would end', why: string): void {
+    const id = `${p.pid}|${p.cmd}|${what}|${why.replace(/\d+ min ago/, '')}`;
+    if (this.nodeOrphanSaid.has(id)) return;
+    this.nodeOrphanSaid.add(id);
+    const mode = this.d.nodeOrphans?.();
+    this.d.log(`leftovers: daemon's node (FF_NODE_ORPHANS=${mode}): ${what} pid ${p.pid} (parent ${p.ppid}): ${why}. Command line: ${p.cmd.slice(0, 300)} (w11174)`);
+  }
+
+  /**
+   * w11174: of the stopped workers' processes spared until now for the daemon's node they run, the ones nothing speaks for:
+   * no CI marker in the environment of the process, what is above it or what is below it, every one of those environments
+   * readable, and, read again just before, the same process, still with a stopped session.
+   */
+  private async nodeOrphansToEnd(items: { c: Candidate; why: string }[], procs: Proc[]): Promise<{ c: Candidate; why: string }[]> {
+    if (!items.length) return [];
+    const d = this.d;
+    const isInit = (c: string) => INIT.test(c);
+    const wide = new Set(items.flatMap(({ c }) => [c.p.pid, ...above(c.p.pid, procs, isInit)]));
+    const facts = new Map((await d.inspect([...wide]).catch(() => [] as ProcFacts[])).map((f) => [f.pid, f]));
+    const kin = new Map(items.map(({ c }) => [c.p.pid, new Set([...above(c.p.pid, procs, isInit, facts), ...treesOf([c.p.pid], procs)])]));
+    const all = [...new Set([...kin.values()].flatMap((k) => [...k]))];
+    const none: CiMarks = { ci: new Set(), unread: new Set(all) };
+    const marks = d.ciMarks ? await d.ciMarks(all).catch(() => none) : none;
+    const again = new Map((await d.procs().catch(() => [] as Proc[])).map((p) => [p.pid, p]));
+    return items.filter(({ c }) => {
+      const k = [...kin.get(c.p.pid)!];
+      const ci = k.find((pid) => marks.ci.has(pid));
+      const unread = k.find((pid) => marks.unread.has(pid));
+      if (ci !== undefined) this.sayNodeOrphan(c.p, 'kept', `pid ${ci}, itself or above or below it, is a CI runner's or job's`);
+      else if (unread !== undefined) this.sayNodeOrphan(c.p, 'kept', `the environment of pid ${unread}, itself or above or below it, cannot be read`);
+      const now = again.get(c.p.pid);
+      return ci === undefined && unread === undefined && now?.cmd === c.p.cmd && now.ppid === c.p.ppid && !d.sessionLive(c.session!);
+    });
   }
 
   /** End one session's leftovers (or one orphan): SIGTERM, then SIGKILL what still runs; log and tell the portal. */
@@ -1470,12 +1554,17 @@ async function checkPath(p: string, facts: CleanupFacts, now: number, published:
       // best-effort annotation only
     }
   }
+  if (r.verdict === 'keep' && slots) {
+    // w11174: whatever else keeps it, say which program runs in it: that is what a clean-up has to wait for.
+    const runs = r.why.includes('a program runs in it now') ? undefined : await runningIn(p, slots);
+    if (runs?.startsWith('a program')) return { ...r, why: `${r.why}; ${runs}` };
+  }
   if (r.verdict === 'delete' || r.kind !== 'session-temp' || !facts.tempRoot) return r;
   const name = norm(p).slice(norm(facts.tempRoot).length + 1).split('/')[0]!;
   const dir = path.join(facts.tempRoot, name);
   const sid = /^ffa-([\w-]+)$/i.exec(name)?.[1];
   if (!sid || norm(dir) === norm(p) || !finishedSession(sid, facts)) return r;
-  const bulk = (await finishedRows(dir, facts, { now, published })).filter((b) => b.verdict === 'delete' && within(p, b.path));
+  const bulk = (await finishedRows(dir, facts, { now, published, slots })).filter((b) => b.verdict === 'delete' && within(p, b.path));
   return bulk[0] ?? r;
 }
 
@@ -1508,7 +1597,8 @@ export function slotProcList(procs: Proc[], self: number, callers: number[] = []
     skip.add(pid);
     pid = by.get(pid)?.ppid;
   }
-  return procs.filter((p) => !skip.has(p.pid));
+  // w11174: a pipeline's other subshells (`ff-leftovers check <path> | head`) carry their shell's own command line, path included.
+  return procs.filter((p) => !skip.has(p.pid) && !(skip.has(p.ppid) && p.cmd === by.get(p.ppid)?.cmd));
 }
 
 /** The player slots' context for `folders`, `check` and `remove-slot` (w2796): this host, live pids and the running processes' command lines. */

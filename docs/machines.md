@@ -760,6 +760,18 @@ it running, mid-turn or idle. The next daemon takes it back.
   - **Wait loops die with their agent** (w3673): the leftovers reaper ends a live worker's `until`/`while ... sleep` shell
     (`waitLoop`: its children only sleep, grep, tail and the like) that started before its current agent host
     (`host.json` `startedAt`): the claude it reported to is gone. Builds and the current agent's loops are kept.
+  - **A stopped worker's programs on the daemon's own node** (w11174, `machine/nodeOrphans.ts`): workers run
+    `<daemon folder>/node-v<version>`'s node, and the leftovers reaper spares whatever names the daemon's folder, so a
+    worker's orphaned `node --test` was spared for its binary. The node (and the npm, npx and corepack beside it) now
+    says nothing; anything else the command line names there still spares the process and its tree. One spared for the
+    node alone is a stopped worker's leftover only when its own environment names that worker's session, neither the
+    daemon nor an agent host is above it, and no CI marker (`GITHUB_ACTIONS`, `RUNNER_TRACKING_ID`) is in its environment
+    or in one above or below it. What cannot be read or attributed is kept, and a log line says why. daemon.json `env`
+    `FF_NODE_ORPHANS`, the same on every OS: `log` (the default: `leftovers: daemon's node (FF_NODE_ORPHANS=log): would end
+    pid ...`, nothing ended), `end`, or `off` (spared as before). The mode is logged when the daemon starts.
+  - **`ff-leftovers folders` and `check` keep a folder a program runs in** (w11174, `runningIn`), with the pid and the
+    program: one whose command line names the folder, or whose program or working folder is in it (Windows gives no
+    working folder).
   - **Ending a host** ends its whole process tree (`taskkill /T /F`; on a Mac or Linux its process group and every
     descendant), waits until it is gone, and only then removes its folder, retrying `EPERM`/`EBUSY` with back-off (node's own
     `rmSync` retries miss Windows' access-denied before Node 24.21). A host that closed by itself gets 10 s to exit first. A

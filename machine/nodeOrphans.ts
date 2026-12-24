@@ -1,0 +1,123 @@
+/**
+ * Orphans of a finished worker that were started with the daemon's own node (w11174).
+ *
+ * Workers run the daemon's node (their PATH holds `<daemon folder>/node-v24.22.1/bin`), and the leftovers sweep
+ * (machine/leftovers.ts) spares every process whose command line names the daemon's folder, with its whole tree. So a
+ * worker's `node --test` was spared for its binary alone: on biscuit two processes of a test that hangs on purpose ran from
+ * 2026-12-21 on, long after worker 8d8cbd98 was done, and kept light folder agent6 and three more folders from every clean-up.
+ *
+ * The rule, the same on Windows, macOS and Linux: the node binary says nothing about whose a process is. What else the
+ * command line names (the daemon's code, an agent host, claude) still spares it and its tree. A process spared for the
+ * binary alone is judged by its session and its ancestry, and is kept unless every one of these is known:
+ *  - its own environment names a session of this daemon's workers, and that session is stopped (sessionVerdict's graces);
+ *  - neither the daemon nor a spared process (an agent host) is above it;
+ *  - neither it, nor what is above or below it, is a CI runner's, and all of their environments could be read.
+ */
+import fs from 'node:fs';
+import { run } from '../server/proc.ts';
+import type { Proc, UnityPlatform } from './unity.ts';
+import type { ProcFacts } from './unityReaper.ts';
+
+/** off: spared as before w11174. log: judged, and only said in the log. end: judged and ended. */
+export type NodeOrphanMode = 'off' | 'log' | 'end';
+
+/** daemon.json `env` FF_NODE_ORPHANS; anything but "off" and "end" is "log", so a typing error never ends a program. */
+export function nodeOrphanMode(v = process.env.FF_NODE_ORPHANS): NodeOrphanMode {
+  const s = (v ?? '').trim().toLowerCase();
+  return s === 'off' || s === 'end' ? s : 'log';
+}
+
+const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * A command line without the node of the protected folders `keys`: `<folder>/node-v<version>/bin/node` (Windows:
+ * `<folder>/node-v<version>/node.exe`), and the npm, npx and corepack that come in the same folder. `cmd` and `keys` are
+ * in the sweep's own form (on Windows forward slashes and lower case).
+ */
+export function withoutDaemonNode(cmd: string, keys: string[]): string {
+  let out = cmd;
+  for (const k of keys) {
+    const dir = `${esc(k)}/node-v[^/\\s"']+/`;
+    const tool = `(?:(?:bin/)?(?:node|npm|npx|corepack)(?:\\.exe|\\.cmd)?|(?:lib/)?node_modules/(?:npm|corepack)/[^\\s"']+)`;
+    out = out.replace(new RegExp(`(^|[\\s"'=])${dir}${tool}(?=$|[\\s"'])`, 'g'), '$1node');
+  }
+  return out;
+}
+
+/** The pids of `roots` and everything below them. */
+export function treesOf(roots: Iterable<number>, procs: Proc[]): Set<number> {
+  const out = new Set<number>();
+  const q = [...roots];
+  while (q.length) {
+    const x = q.pop()!;
+    if (out.has(x)) continue;
+    out.add(x);
+    for (const c of procs) if (c.ppid === x && c.pid !== x) q.push(c.pid);
+  }
+  return out;
+}
+
+/**
+ * The live processes above `pid`, nearest first, up to what orphans are reparented to (`isInit`). Windows keeps the pid of a
+ * parent that is gone, which another program may have since: one born after its child is no parent (with `facts`).
+ */
+export function above(pid: number, procs: Proc[], isInit: (cmd: string) => boolean, facts?: Map<number, ProcFacts>): number[] {
+  const by = new Map(procs.map((p) => [p.pid, p]));
+  const out: number[] = [];
+  for (let x = by.get(pid); x; ) {
+    const up = by.get(x.ppid);
+    if (!up || up.pid <= 1 || up.pid === pid || out.includes(up.pid) || isInit(up.cmd)) break;
+    const born = facts?.get(x.pid)?.startedAt;
+    const upBorn = facts?.get(up.pid)?.startedAt;
+    if (born !== undefined && upBorn !== undefined && upBorn > born + 1_000) break;
+    out.push(up.pid);
+    x = up;
+  }
+  return out;
+}
+
+/** What the environments of some processes say about CI; `unread`: the ones nothing could be learnt of. */
+export interface CiMarks {
+  ci: Set<number>;
+  unread: Set<number>;
+}
+
+const CI = /^(GITHUB_ACTIONS|RUNNER_TRACKING_ID)=./;
+
+/** `ps -x -E -ww -o pid=,command=` as CI marks; a wanted pid with no line, or a line with no environment, is unread. */
+export function macCiMarks(stdout: string, pids: number[]): CiMarks {
+  const ci = new Set<number>();
+  const unread = new Set(pids);
+  for (const line of stdout.split('\n')) {
+    const pid = Number(/^\s*(\d+)\s/.exec(line)?.[1]);
+    if (!unread.has(pid)) continue;
+    if (/\s(GITHUB_ACTIONS|RUNNER_TRACKING_ID)=\S/.test(line)) ci.add(pid);
+    if (/\s(HOME|PATH)=/.test(line)) unread.delete(pid);
+  }
+  return { ci, unread };
+}
+
+/** Which of `pids` a CI runner or job started. `winEnvs`: leftovers.ts readEnvs, which reads a Windows process's block. */
+export async function readCiMarks(platform: UnityPlatform, pids: number[], winEnvs: (pids: number[], unread: Set<number>) => Promise<Map<number, { ci?: boolean }>>): Promise<CiMarks> {
+  if (!pids.length) return { ci: new Set(), unread: new Set() };
+  if (platform === 'darwin') {
+    const r = await run('ps', ['-x', '-E', '-ww', '-o', 'pid=,command='], { timeoutMs: 30_000 });
+    return r.code === 0 ? macCiMarks(r.stdout, pids) : { ci: new Set(), unread: new Set(pids) };
+  }
+  const ci = new Set<number>();
+  const unread = new Set<number>();
+  if (platform === 'win32') {
+    for (const [pid, e] of await winEnvs(pids, unread)) if (e.ci) ci.add(pid);
+    return { ci, unread };
+  }
+  for (const pid of pids) {
+    try {
+      const vars = fs.readFileSync(`/proc/${pid}/environ`, 'latin1').split('\0').filter(Boolean);
+      if (!vars.length) unread.add(pid);
+      else if (vars.some((v) => CI.test(v))) ci.add(pid);
+    } catch {
+      unread.add(pid);
+    }
+  }
+  return { ci, unread };
+}
