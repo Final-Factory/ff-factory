@@ -18,7 +18,7 @@ import { longNight } from './nightlyRules.test.ts';
 import { ReportStore } from './reports.ts';
 import { readWork } from './workRead.ts';
 import { parseEscalation } from './escalationRules.ts';
-import type { Handoff } from './reportRules.ts';
+import { handoffFixCovers, type Handoff } from './reportRules.ts';
 import { ESCALATION } from './escalationRules.test.ts';
 import { DIAGNOSIS } from './diagnosisRules.test.ts';
 import type { Diagnosis } from './diagnosisRules.ts';
@@ -2220,6 +2220,52 @@ test('handed-over reports: a cause fixed after the build is linked; one the buil
   const again = intake.onHandoff(hand(6, 'ffu', 'hang', { ...ffu, commitAt: '2026-12-21T00:00:00Z' }));
   assert.equal(again.status, 'filed');
   assert.match(work().find((x) => x.id === idOf(again))!.brief, /A REGRESSION/);
+});
+
+test('w11159: an old FFU crash a newer build sends is linked to its fix by the crash time; a real regression still files', (t) => {
+  const { intake, work, store } = setup(t, REPORTS_ON);
+  const ffu = { fault: 'ffu_sim::pipe::write' };
+  const id = idOf(intake.onHandoff(hand(1, 'ffu', 'crash', ffu)));
+  const w = work().find((x) => x.id === id)!;
+  Object.assign(w, { status: 'done', outcome: 'fixed', delivery: { fixCommit: 'abc1234def', fixAt: '2026-12-20T00:00:00Z' } });
+  store.putWork(w);
+  const at = (n: number, r: object) => intake.onHandoff(hand(n, 'ffu', 'crash', { ...ffu, receivedAt: '2026-12-22T00:00:00Z', ...r }));
+  const brief = (a: ReturnType<typeof at>) => work().find((x) => x.id === idOf(a))!.brief;
+  const close = (a: ReturnType<typeof at>) => store.putWork(Object.assign(work().find((x) => x.id === idOf(a))!, { status: 'done', outcome: 'not a bug' }));
+
+  // 1. The crash is older than the fix, its build's commit unknown: linked, nothing filed.
+  assert.deepEqual(at(2, { crashedAt: '2026-12-10T00:00:00Z' }), { status: 'done', workId: id, version: null });
+  assert.equal(work().length, 1);
+  // 2. The crashed build's own commit is newer than the fix: a regression, whatever the crash time says.
+  const back = at(3, { commit: 'fedcba987', commitAt: '2026-12-21T00:00:00Z', crashedAt: '2026-12-10T00:00:00Z' });
+  assert.equal(back.status, 'filed');
+  assert.match(brief(back), new RegExp(`A REGRESSION, or another cause: ${id} fixed this`));
+  close(back);
+  // A crash after the fix in an unknown build files, and is not called a regression.
+  const after = at(4, { crashedAt: '2026-12-21T00:00:00Z' });
+  assert.equal(after.status, 'filed');
+  assert.match(brief(after), /crashed 2026-12-21T00:00:00Z by the player's clock/);
+  assert.match(brief(after), new RegExp(`Seen before in ${id} .*may or may not have`));
+  assert.doesNotMatch(brief(after), new RegExp(`A REGRESSION, or another cause: ${id}`));
+  close(after);
+  // 3. A build that names its commit, or an FFBox that sends no crash time, is judged as before.
+  assert.equal(at(5, { commit: 'fedcba987', commitAt: '2026-12-19T00:00:00Z' }).status, 'done');
+  assert.equal(at(6, {}).status, 'filed');
+});
+
+test('w11159: the crash time is an ISO time on an FFU crash or hang only, and one after the arrival counts for nothing', () => {
+  const error = (game: Handoff['game'], kind: Handoff['report']['kind'], crashedAt: string) => {
+    const h = hand(1, game, kind);
+    return (parseEscalation({ ...h, report: { ...h.report, crashedAt } }) as { error?: string }).error;
+  };
+  const crashedAt = '2026-12-10T00:00:00Z';
+  assert.equal(error('ffu', 'crash', crashedAt), undefined);
+  assert.equal(error('ffu', 'hang', crashedAt), undefined);
+  assert.match(error('ffu', 'desync', crashedAt)!, /crashedAt/);
+  assert.match(error('ff', 'crash', crashedAt)!, /crashedAt/);
+  assert.match(error('ffu', 'crash', '1765324800000')!, /crashedAt/);
+  const covers = (crashedAt: string) => handoffFixCovers(hand(1, 'ffu', 'crash', { crashedAt, receivedAt: '2026-12-19T00:00:00Z' }), { fixAt: '2026-12-20T00:00:00Z' });
+  assert.equal(covers('2027-01-10T00:00:00Z'), 'covers', 'judged by the arrival, as without it');
 });
 
 test('handed-over reports: a planted one says what would happen and changes nothing', (t) => {

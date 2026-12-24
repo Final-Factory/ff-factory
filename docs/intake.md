@@ -602,7 +602,7 @@ as the diagnoses above, `source: "report"` (`server/reportRules.ts`; wire format
 | FF1 crash, hang or desync, new cause | one request for `Final-Factory/FinalFactory`: fix `master`, port to `pre-1.0` when 0.50 is affected, check FFU |
 | FFU crash, hang or desync, new cause | one request for `Final-Factory/ffu`: fix `main`, on an agent slot and an ffu slot, check FF1 |
 | the cause is on an open request of that game | the report joins it (`in_flight`) |
-| a merged fix came after the reporting build | linked to that request (`done`); FF1 by the release that carries it (merged, not released: `in_flight`), FFU by the build's commit time |
+| a merged fix came after the reporting build | linked to that request (`done`); FF1 by the release that carries it (merged, not released: `in_flight`), FFU by the build's commit time, or by the crash time when that commit is unknown (below) |
 | the reporting build already had the fix | a new request that names the old one as a possible regression |
 | a person declined that cause | nothing (`skipped`) |
 | over the game's daily cap | nothing yet (`capped`); FFBox keeps it, lists it and offers it again |
@@ -614,6 +614,12 @@ as the diagnoses above, `source: "report"` (`server/reportRules.ts`; wire format
   waiting for a reviewer waits with it.
 - **The same cause** is an exact key within one game, never a likeness: a report id, the desync event, the play session
   (sent as a hash), or the same fault of the same kind (FFU: the game's own top frames; FF1: module and offset).
+- **An old FFU crash sent by a newer build** (w11159). An FFU build from before ffu PR #3151 stamps every report it finds
+  with its own commit, so a crash fixed weeks ago looked like a regression (six requests on 2026-12-23). FFBox now takes
+  the commit from the report's own text and, when that says `unknown`, sends the crash time (`crashedAt`) instead
+  (`handoffFixCovers`): a fix merged after the crash is linked (`done`); one merged before it files a request that says the
+  build may or may not have the fix. A commit time, when there is one, always decides. The crash time is the player's
+  clock: one later than the report's arrival is ignored.
 - **Caps**: `intake.ffbox.reports.maxPerDay` (default 10) counts each game by itself, so one game's burst never uses up
   the other's. A report that joins counts for nothing.
 - **What the worker is told** per game (what to read, which branches, the other game's check, how to end) is
