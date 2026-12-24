@@ -92,6 +92,11 @@ thread of its own (`server/pipedChild.ts`). A hello waits 25 s at most for the t
 is a `file checks:` line in daemon.log with its number of file calls and its longest one. New start-up or timer code that
 calls `realpath` goes through one of them.
 
+**Limits of a git download (w11172).** Every fetch, clone and pull that `run()` or `ffu-slot` starts gets the limits of
+`server/gitLimits.ts`: two threads and at most 1 GiB of pack files mapped per git program. git's own defaults are up to half the cores
+and no limit in practice: three helpers with those held 19 to 25 GB on BEAST on 2026-12-24, and a CI run there ran out of time. A
+git a worker runs itself is not limited.
+
 **A daemon stuck mid-exit (w6784).** A Windows process ended by TerminateProcess can stay in the kernel half-exited, with no
 user code running and its handle never signalled: on 2026-11-28 BEAST's daemon was frozen 181 s at 07:41:20Z, the freeze
 watch ended it at 07:41:25Z, and pid 16100 was still there hours later (two threads), with `run-daemon.ps1` waiting on it and

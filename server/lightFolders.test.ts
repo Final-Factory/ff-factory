@@ -10,6 +10,7 @@ import path from 'node:path';
 import { RETIRED_HELD, lightCapConfigError, lightCapOf, type LightCapMode } from './lightCap.ts';
 import { splitFolderState } from '../shared/folderState.ts';
 import { LIGHT_DIR, LightFolders, bareRemote, isLightId, isNetworkRemote, lightName, looseFiles, onlyHere, processesIn, reposIn, scanRepos, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
+import { limitDownload } from './gitLimits.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { capacityLines, hasRoomFor, type Computer } from './placement.ts';
 import { LIGHT_GRACE_MS, PlaceAgain, leftLightFolder, movedNote } from './placeAgain.ts';
@@ -830,6 +831,36 @@ test('w10659: the limit is the computer\'s agent cap, on everywhere; a computer 
   for (const bad of ['on', [], { cap: 3 }, { default: 3 }, { machines: { m5: 0 } }, { machines: { m5: 1.5 } }]) assert.ok(lightCapConfigError(bad));
 });
 
+test('w11172: a check that fetches limits the threads and mapped packs of the index-pack git starts for it', async (t) => {
+  const c = cloned(t);
+  const other = path.join(c.root, 'other');
+  const commit = (dir: string, file: string) => {
+    fs.writeFileSync(path.join(dir, file), file);
+    c.sh(dir, 'add', '.');
+    c.sh(dir, 'commit', '-q', '-m', file);
+  };
+  c.sh(c.bare, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+  execFileSync('git', ['clone', '-q', c.bare, other]);
+  commit(other, 'theirs.txt');
+  c.sh(other, 'push', '-q', 'origin', 'HEAD:main');
+  commit(c.repo, 'mine.txt');
+  const trace = path.join(c.root, 'trace.json');
+  const git: GitRun = async (cwd, a) => {
+    if (a[0] === 'remote' && a[1] === 'get-url') return { code: 0, stdout: 'https://github.com/o/r\n', stderr: '' };
+    // git unpacks a download this small unless told to keep the pack. run() adds the limits (server/gitLimits.ts).
+    const seen = a.includes('fetch') ? { GIT_TRACE2_EVENT: trace, GIT_TRACE2_CONFIG_PARAMS: 'pack.threads,core.packedgitlimit' } : {};
+    return run('git', ['-C', cwd, ...(a.includes('fetch') ? ['-c', 'fetch.unpackLimit=1'] : []), ...a], { env: { ...process.env, ...seen } });
+  };
+  await onlyHere(c.dir, git, { files: [], commits: [], commitCount: 0, made: [] });
+  const events = fs.readFileSync(trace, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { event: string; sid: string; argv?: string[]; param?: string; value?: string });
+  const packs = events.filter((e) => e.event === 'start' && e.argv?.includes('index-pack'));
+  assert.ok(packs.length, 'an index-pack ran');
+  for (const p of packs) {
+    const has = events.filter((e) => e.event === 'def_param' && e.sid === p.sid).map((e) => `${e.param!.toLowerCase()}=${e.value}`);
+    assert.ok(has.includes('pack.threads=2') && has.includes('core.packedgitlimit=1g'), has.join());
+  }
+});
+
 test('w10659: remotes on this computer do not count as a copy, and an address loses its token', () => {
   for (const u of ['https://github.com/o/r.git', 'ssh://git@github.com/o/r', 'git@github.com:o/r.git']) assert.ok(isNetworkRemote(u), u);
   for (const u of ['/srv/r.git', '../r', 'C:\\r', 'C:/r', 'file:///srv/r', 'http://localhost:3000/o/r', 'ssh://git@127.0.0.1/r', 'git@localhost:r.git', 'http://[::1]/r', '']) assert.ok(!isNetworkRemote(u), u);
@@ -1295,4 +1326,13 @@ test('w10659: a list with only a folder being deleted in it says nothing about t
   const s = waiting('a', 'agent1', 300);
   kit([s], [light('agent2', { createdAt: iso(NOW - 600 * MIN), status: 'deleting' })], { lightCap: () => ({ mode: 'on', cap: 9 }) }).p.tick();
   assert.equal(s.placeReleased, undefined);
+});
+
+test('w11172: only a downloading git gets the limits, ahead of what its caller sets', () => {
+  assert.deepEqual(limitDownload(['-C', 'x', 'rev-parse', 'HEAD']), ['-C', 'x', 'rev-parse', 'HEAD']);
+  for (const c of ['fetch', 'clone', 'pull']) {
+    const a = limitDownload(['-c', 'pack.threads=1', c, 'origin']);
+    assert.deepEqual(a.slice(-4), ['-c', 'pack.threads=1', c, 'origin']);
+    assert.ok(a.indexOf('pack.threads=2') > 0 && a.indexOf('pack.threads=2') < a.indexOf('pack.threads=1'));
+  }
 });
