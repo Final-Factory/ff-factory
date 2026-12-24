@@ -239,7 +239,7 @@ test('w10337: only a rescue that names no gap counts as saved', () => {
   assert.equal(notSaved({ label: 'x', head: 'a', dirty: 0, unpushed: 0 }), undefined);
   for (const bad of [{ error: 'e' }, { othersError: 'e' }, { othersLeftOut: 2 }, { othersEarlier: 1 }, { head: undefined }, { rescue: undefined }, { rescue: { ...ok.rescue, pushed: false } }, { rescue: { ...ok.rescue, pushed: false, bundle: 'att_x' } }])
     assert.ok(notSaved({ ...ok, ...bad } as never), JSON.stringify(bad));
-  assert.deepEqual([undefined, 'on', ' OFF ', 'yes'].map(closedCloneMode), ['warn', 'on', 'off', 'warn']);
+  assert.deepEqual([undefined, 'on', ' OFF ', 'yes'].map(closedCloneMode), ['on', 'on', 'off', 'warn']);
 });
 
 test('w10337: build output that git ignores does not keep a clone', async (t) => {

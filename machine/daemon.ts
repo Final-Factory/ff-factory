@@ -667,13 +667,13 @@ export interface DaemonConfig {
   deadSlotCacheMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `pausedClonesMode`, every OS: what a clean-up pass does with a git clone in the temp folder of a stopped
-   * worker whose request is still open, unused for hours (machine/pausedClones.ts). warn (the default): log the size of its checked-out
-   * files; on: take the unchanged ones out, its git folder kept whole, `git sparse-checkout disable` brings them back; off: neither. Takes effect at the daemon's next start.
+   * worker whose request is still open, unused for hours (machine/pausedClones.ts). warn: log the size of its checked-out
+   * files; on (the default): take the unchanged ones out, its git folder kept whole, `git sparse-checkout disable` brings them back; off: neither. Takes effect at the daemon's next start.
    */
   pausedClonesMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `closedCloneRescueMode`, every OS: what a clean-up pass does with a git clone of a worker whose requests all
-   * closed, kept because work in it is on no remote (machine/closedCloneRescue.ts). warn (the default): log it with its size; on:
+   * closed, kept because work in it is on no remote (machine/closedCloneRescue.ts). warn: log it with its size; on (the default):
    * push that work to rescue branches on its private GitHub repository, then remove it; off: neither. Takes effect at the next start.
    */
   closedCloneRescueMode?: 'off' | 'warn' | 'on';

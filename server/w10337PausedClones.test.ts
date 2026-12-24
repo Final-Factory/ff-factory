@@ -205,7 +205,7 @@ test('w10337: a worker folder that is a link, or under one, is not touched', asy
   assert.ok(has(w.clone, 'a.txt'));
 });
 
-test('w10337: the mode', () => assert.deepEqual([undefined, 'on', ' OFF ', 'yes'].map(pausedClonesMode), ['warn', 'on', 'off', 'warn']));
+test('w10337: the mode', () => assert.deepEqual([undefined, 'on', ' OFF ', 'yes'].map(pausedClonesMode), ['on', 'on', 'off', 'warn']));
 
 const hasLfs = spawnSync('git', ['lfs', 'version']).status === 0;
 const lfsPointer = (oid: string, size: number) => `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${size}\n`;
