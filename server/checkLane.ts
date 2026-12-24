@@ -27,8 +27,10 @@ type Answer = { id: number; took?: Took } & ({ value: unknown } | { error: strin
 type Waiting = { op: string; resolve: (v: unknown) => void; reject: (e: Error) => void };
 /** What the thread writes for a lane that waits without its event loop (take): how many asks it finished, and whether it runs. */
 const FINISHED = 0;
-const RUNS = 1;
+const RUNS = 1; // 0: starting
 const SERVING = 1;
+/** Never served in time, and must not begin. */
+const GIVEN_UP = 3;
 const ENDED = 2;
 /** A thread that has not begun to serve after this long, while take() waits for it, is given up: its file may be gone. */
 const START_MS = 10_000;
@@ -101,7 +103,7 @@ export function checkLane<T extends Table>(file: URL, name: string, tag: string)
       const left = [...pending.values()];
       pending.clear();
       const e = new LaneLost(`${name} ${why} (${tag})`);
-      e.unstarted = Atomics.load(state, RUNS) === 0;
+      e.unstarted = [0, GIVEN_UP].includes(Atomics.load(state, RUNS));
       for (const p of left) p.reject(e);
     };
     port.on('message', answered);
@@ -142,7 +144,8 @@ export function checkLane<T extends Table>(file: URL, name: string, tag: string)
         // A thread that died untold (out of memory, terminated): its port is closed, and postMessage then does not answer true
         // (Node's own answer, undocumented: writeLane.test.ts holds it).
         const ended = runs === ENDED || (runs === SERVING && (port.postMessage(null) as unknown) !== true);
-        if (ended || (runs === 0 && now - since >= START_MS)) {
+        // One that begins to serve in this moment is not given up: it may have a step under way.
+        if (ended || (runs === 0 && now - since >= START_MS && Atomics.compareExchange(state, RUNS, 0, GIVEN_UP) === 0)) {
           void w.terminate(); // one still starting must not run later what its asker now does itself
           lost(ended ? 'stopped' : `did not start in ${START_MS / 1000} s`);
           return true;
@@ -200,7 +203,8 @@ export function serveChecks(checks: Table): void {
     Atomics.store(state, at, v);
     Atomics.notify(state, FINISHED);
   };
-  told(RUNS, SERVING);
+  if (Atomics.compareExchange(state, RUNS, 0, SERVING) !== 0) return; // given up: its asker does the work itself
+  Atomics.notify(state, FINISHED);
   process.on('exit', () => told(RUNS, ENDED));
   port.on('message', (m: Ask | null) => {
     if (!m) return; // take() asks whether this thread is there

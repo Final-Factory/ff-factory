@@ -290,16 +290,16 @@ export class WriteLane {
     const names = () => `${this.queue.length} (${[...new Set(this.queue.map((e) => path.basename(e.key)))].slice(0, 10).join(', ')})`;
     const from = performance.now();
     let told = false;
+    let refused: number | undefined; // since when every file's first write is a refused one
     const outer = this.holding;
     this.holding = true;
     try {
       for (;;) {
-        this.pump();
         if (done()) return true;
         const now = performance.now();
         const left = from + maxMs - now;
-        const posted = this.queue.some((e) => e.posted);
-        if (left <= 0 || (now - from > REFUSED_MS && this.queue.every((e) => !e.posted && this.queue.find((x) => x.key === e.key)!.tries > 0))) {
+        if (!this.queue.some((e) => e.posted)) refused = this.queue.every((e) => this.queue.find((x) => x.key === e.key)!.tries > 0) ? (refused ?? now) : undefined;
+        if (left <= 0 || (refused !== undefined && now - refused > REFUSED_MS && !this.queue.some((e) => e.posted))) {
           console.error(`file writes: ${names()} did not reach the disk in ${Math.round((now - from) / 1000)} s (w11167)`);
           return false;
         }
@@ -308,11 +308,13 @@ export class WriteLane {
           console.error(`file writes: waiting for ${names()} to reach the disk (w11167)`);
         }
         const wait = Math.min(left, told ? left : TELL_MS + 1);
-        if (posted) this.lane.take(wait);
-        else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(wait, 50)); // refused ones, until their next try
+        const began = this.pump();
+        if (this.queue.some((e) => e.posted)) this.lane.take(wait);
+        else if (!began) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(wait, 50)); // refused ones, until their next try
       }
     } finally {
       this.holding = outer;
+      if (!outer) this.pump();
     }
   }
 
@@ -334,29 +336,36 @@ export class WriteLane {
       process.on('exit', () => this.settleSync());
     }
     return new Promise((resolve, reject) => {
-      this.queue.push({ seq: this.seq++, key, op, args, lines, tries: 0, notBefore: 0, lookers: [], waiters: [{ resolve, reject }] });
+      this.queue.push({ seq: this.seq++, key, op, args, lines, tries: 0, notBefore: performance.now(), lookers: [], waiters: [{ resolve, reject }] });
       this.pump();
     });
   }
 
-  /** Starts the first write that may go: one at a time, so what waits can still take newer content. */
-  private pump() {
-    if (this.queue.some((e) => e.posted)) return;
+  /**
+   * Starts the write due longest, of those first of their file: one at a time, so what waits can still take newer content. By when
+   * they are due, so refused ones tried again never keep the others waiting. While drive holds the thread only drive calls it.
+   */
+  private pump(): boolean {
+    if (this.queue.some((e) => e.posted)) return false;
     clearTimeout(this.timer);
     this.timer = undefined;
-    const now = Date.now();
+    const now = performance.now();
     const held = new Set<string>();
-    let soonest = Infinity;
+    let first: Entry | undefined;
     for (const e of this.queue) {
       if (held.has(e.key)) continue;
-      if (e.notBefore <= now) return this.post(e);
       held.add(e.key);
-      soonest = Math.min(soonest, e.notBefore);
+      if (!first || e.notBefore < first.notBefore) first = e;
     }
-    if (soonest < Infinity) {
-      this.timer = setTimeout(() => this.pump(), soonest - now);
+    if (first && first.notBefore <= now) {
+      this.post(first);
+      return true;
+    }
+    if (first) {
+      this.timer = setTimeout(() => this.pump(), first.notBefore - now);
       this.timer.unref();
     }
+    return false;
   }
 
   private post(e: Entry) {
@@ -389,7 +398,7 @@ export class WriteLane {
     const i = this.queue.indexOf(e);
     if (i >= 0) this.queue.splice(i, 1);
     this.tell(e, how);
-    this.pump();
+    if (!this.holding) this.pump();
   }
 
   private failed(e: Entry, err: Error): void {
@@ -416,12 +425,12 @@ export class WriteLane {
         }
       }
     } else {
-      e.notBefore = Date.now() + Math.min(this.holding ? 500 : 30_000, 250 * 2 ** e.tries);
+      e.notBefore = performance.now() + Math.min(this.holding ? 500 : 30_000, 250 * 2 ** e.tries);
       // Those who look at what waits behind it too.
       for (const x of this.queue) if (x.key === e.key) x.lookers.splice(0).forEach((l) => l());
       if (e.tries <= 3 || e.tries % 20 === 0) console.warn(`file writes: could not write ${path.basename(e.key)}, trying again (${e.tries}): ${err.message} (w11167)`);
     }
-    this.pump();
+    if (!this.holding) this.pump();
   }
 }
 

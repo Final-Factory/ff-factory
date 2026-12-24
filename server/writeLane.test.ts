@@ -210,6 +210,50 @@ test('w11167: a reader of lines that wait behind refused ones goes on, and a sto
   assert.equal(text(log), '1\n2\n');
 });
 
+test('w11167: files that stay refused, each try slow, keep no other write from the disk at a stop', { timeout: 60_000 }, (t) => {
+  const d = folder(t);
+  const lane = laneOn(t, d);
+  for (const name of ['1.png', '2.png']) {
+    const f = path.join(d, name);
+    fs.mkdirSync(path.join(f, 'x'), { recursive: true }); // a folder where the image should go
+    lane.run(f, 'image', d, f, new Uint8Array([1])).catch(() => {});
+  }
+  const good = path.join(d, 'state.json');
+  void lane.write(good, '{}');
+  const t0 = performance.now();
+  assert.equal(lane.settleSync(50_000), false);
+  assert.ok(performance.now() - t0 < 40_000, 'not the whole limit');
+  assert.equal(text(good), '{}');
+  void lane.remove(path.join(d, '1.png', 'x', 'none')); // the lane still takes work
+  for (const name of ['1.png', '2.png']) fs.rmSync(path.join(d, name), { recursive: true });
+  return lane.idle();
+});
+
+test('w11167: a disk that held a line for long and then refused it once still gets it at a stop', { timeout: 60_000 }, async (t) => {
+  const d = folder(t);
+  const thread = path.join(d, 'thread.mjs');
+  fs.writeFileSync(thread, `
+const { FILE_WRITES } = await import(${here('fileWriteOps.ts')});
+const { serveChecks } = await import(${here('checkLane.ts')});
+let first = true;
+serveChecks({ appendLines: (...a) => {
+  if (first) {
+    first = false;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 11_000);
+    throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+  }
+  return FILE_WRITES.appendLines(...a);
+} });
+`);
+  const lane = new WriteLane(pathToFileURL(thread));
+  lane.offLoop();
+  t.after(() => lane.stopForTests());
+  const log = path.join(d, 'log.jsonl');
+  void lane.appendLines(log, '1\n');
+  assert.equal(lane.settleSync(50_000), true);
+  assert.equal(text(log), '1\n');
+});
+
 test('w11167: a refused image is tried again until it is on disk', async (t) => {
   const d = folder(t);
   const lane = laneOn(t, d);
@@ -250,8 +294,10 @@ test('w11167: a stop waits once for a thread that never starts, not once a file'
   lane.offLoop();
   t.after(() => lane.stopForTests());
   const files = [1, 2, 3, 4, 5].map((i) => path.join(d, `${i}.json`));
+  // a long queue before them: each write done here must not nest in the one before
+  for (let i = 0; i < 3000; i++) void lane.remove(path.join(d, `none${i}`));
   for (const f of files) void lane.write(f, '{}');
-  assert.equal(lane.settleSync(30_000), true);
+  assert.equal(lane.settleSync(60_000), true);
   for (const f of files) assert.equal(text(f), '{}');
 });
 
