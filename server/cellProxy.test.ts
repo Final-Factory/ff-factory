@@ -161,7 +161,7 @@ test('the registry checks its cell fields, and the hub makes each cell secret on
   const p = new Projects(dir, () => 'Final Factory');
   assert.deepEqual(p.list().map((x) => x.id), ['final-factory', 'wingman', 'remote', 'old'], 'a bad record and a second "wingman" are left out');
   assert.deepEqual(p.cells(), [
-    { id: 'wingman', protocol: 'http:', host: '127.0.0.1', port: 9101, remote: false },
+    { id: 'wingman', protocol: 'http:', host: '127.0.0.1', port: 9101, remote: false, hubRelease: true },
     { id: 'remote', protocol: 'https:', host: '100.64.0.5', port: 443, remote: true },
   ]);
   assert.equal(p.cellOf('old'), undefined, 'an archived project has no routable cell');
