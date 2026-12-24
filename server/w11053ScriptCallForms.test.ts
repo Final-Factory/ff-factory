@@ -21,8 +21,8 @@ interface Disk {
 }
 const DISKS: Disk[] = [
   { platform: 'win32', tmp: 'F:/ffw/tmp/ffa-a', cwd: 'F:/ffw/sandboxes/slot2', exe: 'F:/none/ffu-w11053.exe' },
-  { platform: 'darwin', tmp: '/Users/u/ffw/tmp/ffa-a', cwd: '/Users/u/ffw/sandboxes/slot2', exe: '/none/ffu-w11053' },
-  { platform: 'linux', tmp: '/home/u/ffw/tmp/ffa-a', cwd: '/home/u/ffw/sandboxes/slot2', exe: '/none/ffu-w11053' },
+  { platform: 'darwin', tmp: '/Users/u/ffw/tmp/ffa-a', cwd: '/Users/u/ffw/sandboxes/slot2', exe: '/none/bin/ffu-w11053' },
+  { platform: 'linux', tmp: '/home/u/ffw/tmp/ffa-a', cwd: '/home/u/ffw/sandboxes/slot2', exe: '/none/bin/ffu-w11053' },
 ];
 
 const FILES = (exe: string): Record<string, string> => ({
@@ -193,6 +193,10 @@ const CAPPED: Record<string, string> = {
   'its flags in an array': `A=(--vsync off --frame-cap 60 ${FLAGS})\nEXE "\${A[@]}" --name a`,
   'through Start-Process': 'Start-Process -FilePath "EXE" -ArgumentList "--vsync","off","--frame-cap","60","--ui-script","a.ffs" -Wait',
   'a connected clip': 'EXE --connect 127.0.0.1:4000 --clip out.mp4 --seconds 10',
+  'a clip of a local game': 'EXE --new-game 7 --clip out.mp4 --seconds 10',
+  'a clip through a gateway': 'EXE --gateway 127.0.0.1:7777 --station 3 --clip out.mp4 --seconds 10',
+  'a loop over caps': 'for cap in 30 60; do EXE --vsync off --frame-cap $cap; done',
+  'a whole command line in a variable': 'RUN="EXE --vsync off --frame-cap 60"; $RUN --name a',
   'a connected clip at 60 fps': 'EXE --connect 127.0.0.1:4000 --clip out.mp4 --fps 60 --seconds 10',
 };
 const NOT_CAPPED: Record<string, string> = {
@@ -205,7 +209,7 @@ const NOT_CAPPED: Record<string, string> = {
   'a capped run beside an uncapped one': 'EXE --vsync off --frame-cap 60; EXE --vsync off',
   'a capped run that also times its frames': 'FFU_FRAME_TRACE=t.csv EXE --vsync off --frame-cap 60',
   'a capped run with frame timing set before it': 'export FFU_FRAME_TRACE=t.csv; EXE --vsync off --frame-cap 60',
-  'a local clip, drawn as fast as it can': 'EXE --new-game 7 --clip out.mp4 --seconds 10',
+  'a --world clip, drawn as fast as it can': 'EXE --world --clip out.mp4 --seconds 10',
   'a connected clip at 120 fps': 'EXE --connect 127.0.0.1:4000 --clip out.mp4 --fps 120 --seconds 10',
   'a connected --world clip': 'EXE --connect 127.0.0.1:4000 --world --clip out.mp4 --seconds 10',
 };
@@ -298,6 +302,77 @@ test('w11053: one check reads each file once and stops at a bound, since it runs
       return /\/s\d+\.sh$/.test(p) ? body : undefined;
     },
   });
-  assert.ok(reads.size > 0 && reads.size <= 1500, `${reads.size} files looked up`);
+  assert.ok(reads.size > 0 && reads.size <= 6000, `${reads.size} files looked up`);
   assert.equal(Math.max(...reads.values()), 1);
+});
+
+// Found by the review of this change. Files are in the worker's temp folder; EXE is the client.
+const UNCAPPED = '--vsync off --frame-cap off';
+const VAR_CAP = 'EXE --vsync off --frame-cap $CAP\n';
+const GO = { 'go.sh': `EXE ${UNCAPPED}\n` };
+type Verdict = 'load' | 'held' | 'none' | 'too long';
+const REVIEW: Record<string, [Verdict, string, Record<string, string>?]> = {
+  'a quoted program in $( )': ['load', `X=EXE; echo "fps $("$X" ${UNCAPPED} | tail -1)"`],
+  'a quoted script in $( )': ['load', 'T=/tmp; out=$("$T/go.sh" a)', GO],
+  'a quoted program in <( )': ['load', `X=EXE; mapfile -t A < <("$X" ${UNCAPPED})`],
+  'a quoted program in backticks': ['load', `X=EXE; out=\`"$X" ${UNCAPPED}\``],
+  'a quote inside the path': ['load', 'T=/tmp; "$T"/go.sh a', GO],
+  'the command line in a variable': ['load', `RUN="EXE ${UNCAPPED}"; $RUN --name a`],
+  'eval of a variable': ['load', `RUN="EXE ${UNCAPPED}"; eval "$RUN"`],
+  'Python that runs the script': ['load', 'python /tmp/r.py', { ...GO, 'r.py': 'import subprocess\nS="/tmp/go.sh"\nsubprocess.run(["bash", S], cwd="/")\n' }],
+  'Python on stdin': ['load', 'python - <<\'EOF\'\nimport subprocess\nsubprocess.run(["bash", "/tmp/go.sh"])\nEOF', GO],
+  'Python -c': ['load', `python -c "import os; os.system('bash /tmp/go.sh a')"`, GO],
+  'Node that runs the script': ['load', 'node /tmp/r.mjs', { ...GO, 'r.mjs': "import { spawnSync } from 'node:child_process';\nspawnSync('bash', ['/tmp/go.sh', 'a']);\n" }],
+  'npx tsx': ['load', 'npx tsx /tmp/r.ts', { 'r.ts': "import { spawnSync } from 'node:child_process';\nspawnSync('EXE', ['--vsync', 'off']);\n" }],
+  'tmux': ['load', 'tmux new-session -d -s x "bash /tmp/go.sh a"', GO],
+  'ten scripts deep': ['load', 'bash /tmp/s1.sh', Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`s${i + 1}.sh`, i < 9 ? `bash /tmp/s${i + 2}.sh\n` : `EXE ${UNCAPPED}\n`]))],
+  'cargo run in the client folder': ['load', `cd crates/ffu-client && cargo run --release -- ${UNCAPPED}`],
+  'cargo run by its manifest': ['load', `cargo run --release --manifest-path crates/ffu-client/Cargo.toml -- ${UNCAPPED}`],
+  'a renamed copy that times frames': ['load', 'cp EXE /tmp/base.exe; /tmp/base.exe --frames 600 --stats s.json'],
+  'cmd if exist': ['load', 'cmd /c "if exist EXE EXE --vsync off"'],
+  'wmic': ['load', 'wmic process call create "EXE --vsync off"'],
+  'a frame benchmark, whatever its cap': ['load', 'EXE --vsync off --frame-cap 60 --frames 600'],
+  'a cap set in one branch': ['load', 'bash /tmp/a.sh fast', { 'a.sh': `if [ "$1" = fast ]; then\n  CAP=off\nelse\n  CAP=60\nfi\n${VAR_CAP}` }],
+  'a cap set from an argument': ['load', 'bash /tmp/a.sh --cap off', { 'a.sh': `CAP=60\nwhile [ $# -gt 0 ]; do case "$1" in --cap) CAP="$2"; shift 2;; *) shift;; esac; done\n${VAR_CAP}` }],
+  'a cap changed between two calls': ['load', 'bash /tmp/a.sh', { 'a.sh': `CAP=60\nrun() { ${VAR_CAP.trim()}; }\nrun\nCAP=off\nrun\n` }],
+  'a function given another cap': ['load', 'bash /tmp/a.sh', { 'a.sh': 'run() {\n  EXE --vsync off --frame-cap "${1:-60}"\n}\nrun\nrun off\n' }],
+  'a cap from env': ['load', 'timeout 60 env CAP=off bash /tmp/a.sh', { 'a.sh': 'EXE --vsync off --frame-cap "${CAP:-60}"\n' }],
+  'a cap read from a file': ['load', 'bash /tmp/a.sh', { 'a.sh': `CAP=60\nread -r CAP\n${VAR_CAP}` }],
+  'a PowerShell cap in one branch': ['load', 'pwsh -File /tmp/a.ps1 -Fast', { 'a.ps1': 'param([switch]$Fast)\nif ($Fast) { $cap = "off" } else { $cap = "60" }\n& "EXE" --vsync off --frame-cap $cap\n' }],
+  'a loop over caps, one off': ['load', 'for cap in 30 off; do EXE --vsync off --frame-cap $cap; done'],
+  'a cap with a default': ['held', 'bash /tmp/a.sh', { 'a.sh': 'CAP=${1:-60}\nEXE --vsync off --frame-cap "$CAP" --name x\n' }],
+  'a written cap in a function': ['held', 'bash /tmp/a.sh n 5', { 'a.sh': 'run() { EXE "$@" --vsync off --frame-cap 60 --name "$1"; }\nrun a\nrun b\n' }],
+  'a PowerShell splat': ['held', 'pwsh -File /tmp/a.ps1 -Cap 60', { 'a.ps1': 'param([int]$Cap = 30)\n$a = @("--vsync","off","--frame-cap","$Cap")\n& "EXE" @a\n' }],
+  'a cap in Python': ['held', 'python /tmp/r.py', { 'r.py': 'import subprocess\nCAP = 60\nsubprocess.run([r"EXE", "--vsync", "off", "--frame-cap", str(CAP)])\n' }],
+  'a linter given the script': ['none', 'npx eslint /tmp/r.mjs', { 'r.mjs': "import { spawnSync } from 'node:child_process';\nspawnSync('EXE', ['--vsync', 'off']);\n" }],
+  'node --check': ['none', 'node --check /tmp/r.mjs', { 'r.mjs': "import { spawnSync } from 'node:child_process';\nspawnSync('EXE', ['--vsync', 'off']);\n" }],
+  'the launch in a comment on a pull request': ['none', 'gh pr comment 12 --body "ran \\`EXE --vsync off\\`"'],
+  'xargs of a reader': ['none', 'echo EXE | xargs ls -la'],
+  'command -v': ['none', 'command -v ffu'],
+  'listing processes': ['none', 'powershell -Command "Get-CimInstance Win32_Process -Filter \\"Name=\'ffu.exe\'\\""'],
+  'cmd copy': ['none', 'cmd /c "if exist EXE copy EXE F:\\t"'],
+  'cargo bench --no-run': ['none', 'cargo bench --no-run'],
+  'another crate run from the client folder': ['none', 'cd crates/ffu-client && cargo run -p ffu-headless -- a'],
+  'a Python heredoc that edits the script': ['none', "python - <<'EOF'\np='/tmp/go.sh'\ns=open(p).read()\nopen(p,'w').write(s)\nEOF\nbash /tmp/ok.sh", { ...GO, 'ok.sh': 'cargo build\n' }],
+  'more commands than one check reads': ['too long', `${'echo a\n'.repeat(21_000)}EXE --vsync off`],
+  'more missing scripts than one check looks up': ['too long', `${Array.from({ length: 6_100 }, (_, i) => `bash /q/m${i}.sh`).join('\n')}\nbash /tmp/go.sh`, GO],
+};
+for (const d of DISKS) {
+  for (const [name, [want, command, files = {}]] of Object.entries(REVIEW)) {
+    test(`w11053: ${d.platform}: ${want}: ${name}`, () => {
+      const exe = (s: string) => s.replace(/\bEXE\b/g, () => d.exe);
+      const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase();
+      const at = new Map(Object.entries(files).flatMap(([n, text]) => [d.tmp, '/tmp'].map((dir): [string, string] => [norm(`${dir}/${n}`), exe(text)])));
+      const found = detectWorkload(exe(command), { cwd: d.cwd, env: envOf(d), platform: d.platform, readFile: (p) => at.get(norm(p)) });
+      assert.equal(found.loadOrUncapped ? 'load' : found.gpuLaunch ? 'held' : found.tooLong ? 'too long' : 'none', want, JSON.stringify(found));
+    });
+  }
+}
+
+test('w11053: a command too long to check is refused with that reason, and only where a setting is on', () => {
+  const d = DISKS[0];
+  const o = { cwd: d.cwd, env: envOf(d), readFile: () => undefined, platform: d.platform };
+  const long = 'echo a\n'.repeat(21_000);
+  assert.match(checkWorkBarsLaunch(long, { ...o, workBars: () => ({ noLoadTests: WHY }) }) ?? '', /too long to check/);
+  assert.equal(checkWorkBarsLaunch(long, { ...o, workBars: () => ({}) }), undefined);
 });

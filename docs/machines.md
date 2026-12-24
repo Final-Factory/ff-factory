@@ -2514,7 +2514,7 @@ visible to you"). Each computer has three settings, each on or off:
   script however it is called (w11053: after `cd /tmp`, `./go.sh`, `. go.sh`, `cat go.sh | bash`, a copy, `cmd /c`,
   `pwsh -File`). A run held to a rate (`--vsync off --frame-cap 60`, or a lower cap) and a self-paced clip
   (`--connect <addr> --clip out.mp4 --seconds <n>`) are no load test. A script it cannot read is refused only when the
-  command gives it a client or flags only the client has. Tests: `server/w10789StartProcessGuard.test.ts`,
+  command gives it a client or flags only the client has, and so is a command too long to check (split it). Tests: `server/w10789StartProcessGuard.test.ts`,
   `server/w11053ScriptCallForms.test.ts`.
 
 Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a

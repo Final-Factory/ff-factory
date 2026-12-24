@@ -10,4 +10,6 @@
     no load test, and the refusal names both.
   - Builds and tests wrongly taken for a client launch under noGpuWork pass: script comments, `ffu-ledger`, `ffu-bots` and
     a crate's test program are no window.
-  - One check reads each file once and stops at a bound.
+  - A cap in a variable counts only when every value the script can give it is a cap; `--frames` is a load test by itself.
+  - Python and Node scripts that start a shell script are followed too.
+  - One check reads each file once and stops at a bound; a command past the bound is refused with that reason.
