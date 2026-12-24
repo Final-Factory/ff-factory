@@ -103,22 +103,29 @@ export function lastUsed(dir: string): number {
   return Math.max(at(dir), ...['index', 'HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'config', path.join('logs', 'HEAD')].map((f) => at(path.join(g, f))), ...fs.readdirSync(dir).map((n) => at(path.join(dir, n))));
 }
 
+/** What about the clone's own make-up keeps it, whatever is in it: links, worktrees, submodules, an operation under way, others that need it. */
+export function structureWhy(dir: string, all: readonly string[]): string | undefined {
+  const g = path.join(dir, '.git');
+  if (!fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory()) return 'it is a worktree of another clone, or its git folder is a link';
+  if (fs.existsSync(path.join(g, 'worktrees')) && fs.readdirSync(path.join(g, 'worktrees')).length) return 'it has worktrees of its own';
+  if (fs.existsSync(path.join(g, 'modules'))) return 'it has submodules';
+  const busy = UNDER_WAY.find((f) => fs.existsSync(path.join(g, f)));
+  if (busy) return `a git operation is under way in it (${busy})`;
+  const users = dependents(dir, all);
+  if (users.length) return `another clone lives off it (${users[0]})`;
+  return undefined;
+}
+
 /** Why the clone stays, or all it takes to fetch it back. `isRemote` is for tests. */
 export async function judgeClone(dir: string, all: readonly string[], isRemote: (url: string) => boolean = githubUrl): Promise<{ keep: string } | { state: CloneState }> {
   const keep = (why: string) => ({ keep: why });
-  const g = path.join(dir, '.git');
-  if (!fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory()) return keep('it is a worktree of another clone, or its git folder is a link');
-  if (fs.existsSync(path.join(g, 'worktrees')) && fs.readdirSync(path.join(g, 'worktrees')).length) return keep('it has worktrees of its own');
-  if (fs.existsSync(path.join(g, 'modules'))) return keep('it has submodules');
-  const busy = UNDER_WAY.find((f) => fs.existsSync(path.join(g, f)));
-  if (busy) return keep(`a git operation is under way in it (${busy})`);
-  const users = dependents(dir, all);
-  if (users.length) return keep(`another clone lives off it (${users[0]})`);
+  const odd = structureWhy(dir, all);
+  if (odd) return keep(odd);
   try {
     const work = await localWorkWhy(dir, 60_000);
     if (work) return keep(work);
-    const odd = lines(await git(dir, ['ls-files', '-v'])).find((l) => !l.startsWith('H '));
-    if (odd) return keep(`git was told to look away from a file (${odd})`);
+    const hidden = lines(await git(dir, ['ls-files', '-v'])).find((l) => !l.startsWith('H '));
+    if (hidden) return keep(`git was told to look away from a file (${hidden})`);
     const ignored = lines(await git(dir, ['status', '--porcelain', '--ignored'])).filter((l) => l.startsWith('!! '));
     const own = ignored.map((l) => l.slice(3).replace(/^"|"$/g, '')).find((p) => !REBUILT.has(path.posix.basename(p.replace(/\/+$/, '')).toLowerCase()));
     if (own) return keep(`it holds an ignored file no build makes again (${own})`);
@@ -340,7 +347,8 @@ export async function sweepPausedClones(d: PausedClonesDeps): Promise<{ dir: str
   return done;
 }
 
-async function allClones(tempRoot: string): Promise<string[]> {
+/** Every clone in the workers' folders under a temp root. */
+export async function allClones(tempRoot: string): Promise<string[]> {
   const out: string[] = [];
   for (const e of await fs.promises.readdir(tempRoot, { withFileTypes: true }).catch(() => [] as fs.Dirent[]))
     if (e.isDirectory()) out.push(...(await clonesIn(path.join(tempRoot, e.name))));

@@ -1235,6 +1235,15 @@ same branches, so a resumed worker finds the way back where the clone was. Every
 `pausedClonesMode`: `warn` (the default) logs `clean-up: would remove a stopped worker's clone …` with its size, `on` removes,
 `off` does neither.
 
+**A closed worker's unpushed clone is saved, then goes (w10337).** A clone in the temp folder of a worker whose requests all closed
+stayed with no age limit when a commit or stash in it was on no remote; on m3 one held 3.95 GB for twelve edited files. Each pass now
+takes those unused for 24 hours (6 while the disk is low) and of 50 MB or more (`machine/closedCloneRescue.ts`, every OS): the edits,
+untracked files, local branches and stashes are pushed to `rescue/move/closed-<session>-…` branches of the clone's own repository
+with the machine's gh login, by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
+repository is not known to be private, when the push fails, or when it has submodules, worktrees or another clone that needs it.
+Ignored files are not saved. To get work back: `git fetch origin <rescue branch>`. daemon.json `closedCloneRescueMode`: `warn` (the
+default) logs `clean-up: would save to a rescue branch and remove …`, `on` does it, `off` does neither.
+
 **A finished worker's bulk goes too (w2223).** On 2026-10-26 LothDesktop's V: clean-up (w2219) freed 0 GB of a 60 GB
 target: the four biggest folders, about 55 GB, belonged to finished work (w1909's before/after test folders, a w2135 pair
 leg's copied Unity caches, a w2093 pair leg's checkout, w1851's revert clone), and the hold kept them whole while the

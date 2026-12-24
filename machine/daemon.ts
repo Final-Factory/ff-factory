@@ -82,6 +82,7 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
+import { closedCloneMode, closedCloneModeLine, sweepClosedClones } from './closedCloneRescue.ts';
 import { pausedClonesMode, pausedClonesModeLine, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
@@ -155,7 +156,7 @@ import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
 import { FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
-import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
+import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
@@ -664,6 +665,12 @@ export interface DaemonConfig {
    * its size; on: remove it and leave a script that fetches it back; off: neither. Takes effect at the daemon's next start.
    */
   pausedClonesMode?: 'off' | 'warn' | 'on';
+  /**
+   * w10337: daemon.json `closedCloneRescueMode`, every OS: what a clean-up pass does with a git clone of a worker whose requests all
+   * closed, kept because work in it is on no remote (machine/closedCloneRescue.ts). warn (the default): log it with its size; on:
+   * push that work to rescue branches on its private GitHub repository, then remove it; off: neither. Takes effect at the next start.
+   */
+  closedCloneRescueMode?: 'off' | 'warn' | 'on';
   /**
    * w10379: daemon.json `idleSlotCacheFloorMode`, every OS: whether a clean-up pass under the FFU floor takes the slot caches of
    * idle light folders, the longest untouched first, until the floor is met (machine/slotCaches.ts trimIdle), and a worker that
@@ -1904,6 +1911,7 @@ export class Daemon {
     log(takeSweepModeLine(cfg));
     log(deadSlotCacheModeLine(cfg.deadSlotCacheMode));
     log(pausedClonesModeLine(cfg.pausedClonesMode));
+    log(closedCloneModeLine(cfg.closedCloneRescueMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
       try {
@@ -2766,6 +2774,8 @@ export class Daemon {
           await this.trimSeedLibrary(opts.dryRun);
           passOpts.step?.('stopped workers\' clones', {});
           await this.sweepPausedClones(low, opts.dryRun);
+          passOpts.step?.('closed workers\' unpushed clones', {});
+          await this.sweepClosedClones(low, opts.dryRun);
           if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
         }
         const guard = this.cleanupGuard();
@@ -3317,17 +3327,7 @@ export class Daemon {
       ...(msg.githubToken ? { pushEnv: githubNetEnv(msg.githubToken) } : {}),
       ...(msg.maxBytes ? { maxBytes: msg.maxBytes } : {}),
       // The fifth review of PR #1673, L-D: only a repository GitHub says is private is pushed to (moveRescue.ts privateOnly).
-      originPrivate: async (url, timeoutMs) => {
-        const r = githubRepoOf(url);
-        if (!r) return undefined;
-        const res = await fetch(`https://api.github.com/repos/${r.owner}/${r.repo}`, {
-          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ff-factory-move-rescue', ...(msg.githubToken ? { Authorization: `Bearer ${msg.githubToken}` } : {}) },
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        if (!res.ok) return undefined;
-        const p = ((await res.json()) as { private?: unknown }).private;
-        return typeof p === 'boolean' ? p : undefined;
-      },
+      originPrivate: originPrivateAs(msg.githubToken),
     }).finally(() => {
       // The eighth review, M-3: a remove that fails is logged, never the report's end (sweepScratch takes the folder later).
       const left = removeScratch(scratch);
@@ -3509,6 +3509,72 @@ export class Daemon {
     for (const x of r.removed) log(`clean-up: ${verb} ${x.path} (${Math.round(x.bytes / 1e6)} MB), a closed worker's temp folder at Git Bash's spelling of the temp root (w3707)`);
     for (const e of r.emptied) log(`clean-up: removed the empty ${e} (w3707)`);
     if (r.removed.length) for (const k of r.kept) log(`clean-up: kept ${k.path}: ${k.why}`);
+  }
+
+  private readonly closedCloneSeen: CloneMemo = new Map();
+
+  /** w10337: a closed worker's clone kept for unpushed work goes once that work is on rescue branches (machine/closedCloneRescue.ts has the rule). */
+  private async sweepClosedClones(low: boolean, dryRun?: boolean): Promise<void> {
+    const root = this.cfg.root;
+    const mode = closedCloneMode(this.cfg.closedCloneRescueMode);
+    if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
+    const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
+    const token = async () => (await this.machineGhRead()).GH_TOKEN;
+    const until = Date.now() + 5 * 60_000;
+    await sweepClosedClones({
+      root,
+      tempRoots: this.agentTempRoots(),
+      closed: this.closedSessionDirs(),
+      low,
+      still: (dir) => this.sessionClosed(idOf(dir)),
+      user: async (dir) => procNaming((await this.procs()).map((pr) => pr.cmd), dir),
+      size: async (dir) => (await freeableBytes([dir])).together.freed,
+      isPrivate: async (dir) => {
+        const url = await new Promise<string>((resolve) => gitExecFile(['-C', dir, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', timeout: 15_000, windowsHide: true }, (e, out) => resolve(e ? '' : String(out).trim())));
+        return originPrivateAs(await token())(url, 15_000).catch(() => undefined);
+      },
+      rescue: async (dir, session) => {
+        const id = idOf(session);
+        const scratch = path.join(appDirOfConfig(this.cfg), RESCUE_SCRATCH, `closed-${id.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 56)}`);
+        const bad = scratchProblem(scratch);
+        if (bad) return { label: dir, dirty: 0, unpushed: 0, error: bad };
+        const gh = await token();
+        const deadline = Date.now() + RESCUE_BUDGET_MS;
+        const time = rescueTimeouts(deadline);
+        const pushEnv = githubNetEnv(gh);
+        try {
+          return await rescueCheckout(
+            {
+              session: id,
+              request: 'closed',
+              save: true,
+              targets: [],
+              scratch,
+              deadline,
+              stillOurs: () => (this.sessionClosed(id) ? undefined : 'its worker was resumed'),
+              git: (args, cwd, env) =>
+                new Promise((resolve) =>
+                  gitExecFile(args, { cwd, env: { ...process.env, ...env }, timeout: time.git(env?.GIT_OPTIONAL_LOCKS === '0'), maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, out, e) =>
+                    resolve({ code: err ? (typeof (err as unknown as { code?: unknown }).code === 'number' ? (err as unknown as { code: number }).code : 1) : 0, out: String(out), err: String(e) || (err ? err.message : '') }),
+                  ),
+                ),
+              // Only a push counts here: no portal call is open to publish a bundle for.
+              publish: async () => Promise.reject(new Error('a clean-up pass publishes nothing')),
+              ...(pushEnv ? { pushEnv } : {}),
+              originPrivate: originPrivateAs(gh),
+            },
+            { dir, label: `closed worker's clone ${path.basename(dir)}` },
+          );
+        } finally {
+          const left = removeScratch(scratch);
+          if (left) log(`clean-up: ${scratch} was not removed (${left}); a later rescue sweeps it (w10337)`);
+        }
+      },
+      log: (line) => log(`clean-up: ${line} (w10337)`),
+      act: mode === 'on' && !dryRun,
+      seen: this.closedCloneSeen,
+      until,
+    }).catch((e) => log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`));
   }
 
   /** Verdicts on stopped workers' clones, so a pass every few minutes neither asks GitHub nor logs again (machine/pausedClones.ts). */
@@ -9550,6 +9616,21 @@ function readVersion() {
  * 13): GH_TOKEN and the credential helper that reads it, as a run with a vault GitHub token gets (githubCredentialEnv).
  * The token is learnt by redaction first. None: undefined, the machine's own login.
  */
+/** Whether an https GitHub URL is a private repository, asked with `token`; undefined when GitHub does not say (moveRescue.ts privateOnly). */
+export function originPrivateAs(token: string | undefined) {
+  return async (url: string, timeoutMs: number): Promise<boolean | undefined> => {
+    const r = githubRepoOf(url);
+    if (!r) return undefined;
+    const res = await fetch(`https://api.github.com/repos/${r.owner}/${r.repo}`, {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ff-factory-move-rescue', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return undefined;
+    const p = ((await res.json()) as { private?: unknown }).private;
+    return typeof p === 'boolean' ? p : undefined;
+  };
+}
+
 export function githubNetEnv(token: string | undefined): NodeJS.ProcessEnv | undefined {
   if (!token) return undefined;
   addSecretValues([token]);
