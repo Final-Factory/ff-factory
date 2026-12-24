@@ -23,20 +23,20 @@ const GB = 1024 ** 3;
 export const FFU_ROOM_MARGIN_GB = 5;
 
 /** The free space (GB) a clean-up aims to keep on a computer with ffu slots: what a new slot needs, plus the margin. */
-export const ffuRoomLineGB = (warnGB?: number): number => Math.max(cargoFloorGB(warnGB), FFU_NEW_SLOT_MIN_FREE_GB) + FFU_ROOM_MARGIN_GB;
+export const ffuRoomLineGB = (warnGB?: number, buildGB?: number): number => Math.max(cargoFloorGB(warnGB, buildGB), FFU_NEW_SLOT_MIN_FREE_GB) + FFU_ROOM_MARGIN_GB;
 
 /**
  * The line and floor the clean-up's passes go by (CleanupSettings.room) while the sandbox drive itself is under the line. Judged
  * by that drive alone: the clean-up watches the home folder's too, and a full C: on Windows is no reason to clear F:'s caches.
  */
-export function ffuRoom(o: { mode: FfuFloorMode; hasSlots: boolean; warnGB?: number; sandboxFreeBytes?: number }): { lineGB: number; floorGB: number } | undefined {
+export function ffuRoom(o: { mode: FfuFloorMode; hasSlots: boolean; warnGB?: number; buildGB?: number; sandboxFreeBytes?: number }): { lineGB: number; floorGB: number } | undefined {
   if (o.mode === 'off' || !o.hasSlots || o.sandboxFreeBytes === undefined) return undefined;
-  const lineGB = ffuRoomLineGB(o.warnGB);
-  return o.sandboxFreeBytes < lineGB * GB ? { lineGB, floorGB: cargoFloorGB(o.warnGB) } : undefined;
+  const lineGB = ffuRoomLineGB(o.warnGB, o.buildGB);
+  return o.sandboxFreeBytes < lineGB * GB ? { lineGB, floorGB: cargoFloorGB(o.warnGB, o.buildGB) } : undefined;
 }
 
 /** Whether the sandbox drive is under the floor itself, where FFU work is refused. Unknown free space: no. */
-export const underFfuFloor = (freeBytes: number | undefined, warnGB?: number): boolean => freeBytes !== undefined && freeBytes < cargoFloorGB(warnGB) * GB;
+export const underFfuFloor = (freeBytes: number | undefined, warnGB?: number, buildGB?: number): boolean => freeBytes !== undefined && freeBytes < cargoFloorGB(warnGB, buildGB) * GB;
 
 /** While under the floor, slots a build kept busy are looked at this often (w6290's re-check, 5 min otherwise): gaps between builds are short. */
 export const FFU_FLOOR_RETRY_MINUTES = 2;

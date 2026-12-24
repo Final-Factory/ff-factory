@@ -4700,11 +4700,12 @@ export class MachineManager {
    * pool's (15), so its level flips low and fine again at the same free space. Undefined when the machine has no pool or
    * its daemon has not reported yet.
    */
-  diskRoom(id: string): { freeBytes: number; warnGB: number } | undefined {
+  diskRoom(id: string): { freeBytes: number; warnGB: number; buildGB?: number } | undefined {
     const m = this.store.machines.get(id.toLowerCase());
     const pool = m ? poolSettingsOf(m) : undefined;
     const free = this.disks.get(id.toLowerCase())?.freeBytes;
-    return pool && free !== undefined ? { freeBytes: free, warnGB: pool.diskWarnGB } : undefined;
+    const buildGB = this.stats.get(id.toLowerCase())?.ffuSlots?.buildGB; // w10337: what one FFU build adds there
+    return pool && free !== undefined ? { freeBytes: free, warnGB: pool.diskWarnGB, ...(buildGB ? { buildGB } : {}) } : undefined;
   }
 
   /** A machine's sandbox by id or name. */

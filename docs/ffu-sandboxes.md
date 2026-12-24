@@ -692,6 +692,16 @@ Otherwise:
   the trigger `ffu-floor-retry`. (On m3 on 2026-12-23 two released slots settled between the passes of 18:07Z and 18:17Z, and a
   worker had to remove their 20 GB by hand at 15 GB free.)
 
+- **Each computer reserves what its own builds add** (`machine/ffuSlotAdmission.ts` `measuredBuildGB`). On m3 on 2026-12-24 one
+  normal pull request added about 18 GB to a slot let in for 10, and the drive fell from 31.7 to 14 GB free in 12 minutes. On
+  biscuit a hand-over adds 0.2 to 9.2 GB. `ffu-slot release` now writes what the hand-over's builds added to the slot's target
+  (`growth` in `slots.json`: the last 12 within 14 days, those of 1 GB or more; a size walk cut off is not written). From three on,
+  their upper quartile, at most 24 GB, is what a take needs when that is more than the 14 GB (new or cold slot) or 10 GB (other
+  branch) rule; a warm slot of the taker's own branch still needs nothing. Over 14 GB the slot report carries it (`buildGB`), and
+  placement, the room kept for workers on their way and the clean-up's floor and line go by it too: at 18 GB with the 15 GB warning
+  line the floor is 33 GB, not 30. A holder that goes without a release writes nothing. Way back: `ffuTakeAdmissionMode` `warn` or
+  `off` (no take waits, no floor rises).
+
 - **One build cannot fill the drive** (`machine/slotGrowthStop.ts`, daemon.json `slotGrowthStopMode`). On m3 on 2026-12-24 one
   command of a worker built, tested and built again for ten minutes: slot1's target went from 15.6 to 34.6 GB and the drive from
   45 to 3 GB free. No sweep may touch a target while something runs in it, and the take had been admitted with 14 GB reserved.

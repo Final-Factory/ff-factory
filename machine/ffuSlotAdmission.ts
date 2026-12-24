@@ -20,7 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeFresh } from '../server/fsLink.ts';
-import { FFU_COLD_BUILD_GB } from '../shared/capacity.ts';
+import { FFU_BUILD_MAX_GB, FFU_COLD_BUILD_GB } from '../shared/capacity.ts';
 import { DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
 
 /**
@@ -39,10 +39,38 @@ export { FFU_COLD_BUILD_GB } from '../shared/capacity.ts';
  */
 export const FFU_HANDOVER_GB = 10;
 /**
- * What a target grows to over a long session, in GB: 20-24 measured on m3 the same day, a guess elsewhere. Not used to refuse
- * (the clean-up's 16 GB cap and its stale-unit sweeps answer that growth); each line says it, so the switch can be judged.
+ * What a target grows to over a long session, in GB: 20-24 measured on m3 the same day, a guess elsewhere. The most a take is
+ * ever asked to have room for (measuredBuildGB); each line says it, so the switch can be judged.
  */
-export const FFU_LONG_SESSION_GB = 24;
+export const FFU_LONG_SESSION_GB = FFU_BUILD_MAX_GB;
+/**
+ * w10337: how much one hand-over's builds added to its slot's target, written when the slot is given back (ffuSlots.ts
+ * releaseSlot). On m3 on 2026-12-24 one normal pull request (a commit build, the test sets, the window test, clippy) added 17.7
+ * to 19 GB to a slot the take had let in for 10, and the disk went from 31.7 to 14 GB free in 12 minutes. On biscuit the
+ * same work adds 0.2 to 9.2 GB. So each computer goes by its own slots instead of one number for all.
+ */
+export interface SlotGrowth {
+  slot: string;
+  gb: number;
+  at: string;
+}
+/** The newest growths kept, for how long, and how many it takes before they count: one odd session never moves a computer's number. */
+export const GROWTH_KEEP = 12;
+export const GROWTH_KEEP_MS = 14 * 24 * 3_600_000;
+export const GROWTH_MIN = 3;
+/** Under this a holder built nothing to speak of, which says nothing about a build. */
+export const GROWTH_BUILD_GB = 1;
+/** The longest a release measures one target, outside the slots' lock; one cut off by it is not recorded. */
+export const GROWTH_WALK_MS = 5_000;
+
+export const growthNow = (list: SlotGrowth[] | undefined, now: number): SlotGrowth[] =>
+  (list ?? []).filter((g) => g.gb >= GROWTH_BUILD_GB && now - (Date.parse(g.at) || 0) < GROWTH_KEEP_MS).slice(-GROWTH_KEEP);
+
+/** What to give one more build here by what this computer's builds added: their upper quartile, at most FFU_BUILD_MAX_GB. Undefined with too few. */
+export function measuredBuildGB(list: SlotGrowth[] | undefined, now: number): number | undefined {
+  const gbs = growthNow(list, now).map((g) => g.gb).sort((a, b) => a - b);
+  return gbs.length < GROWTH_MIN ? undefined : Math.min(FFU_BUILD_MAX_GB, Math.ceil(gbs[Math.ceil(gbs.length * 0.75) - 1]));
+}
 /**
  * A target under this many GB is cold ("far under a warm size"): its next build writes most of a cold build. A GUESS: a
  * quarter of the measured cold build, well under the 6.8 GB a workspace test build left (docs/ffu-sandboxes.md), and above
@@ -152,11 +180,12 @@ export function targetSizeGB(dir: string, o: { budgetMs?: number; stopGB?: numbe
 
 /**
  * What handing a slot over is likely to write, in GB: nothing for a warm target on the taker's own branch (never refused),
- * else what a cold build's target still lacks, and on another branch never under FFU_HANDOVER_GB (w10356).
+ * else what a cold build's target still lacks, and on another branch never under FFU_HANDOVER_GB (w10356), nor under what builds
+ * on this computer measured (`measuredGB`, w10337).
  */
-export function admissionNeedGB(o: { targetGB: number; ownBranch: boolean }): number {
+export function admissionNeedGB(o: { targetGB: number; ownBranch: boolean; measuredGB?: number }): number {
   if (o.ownBranch && o.targetGB >= FFU_WARM_TARGET_MIN_GB) return 0;
-  return Math.max(o.ownBranch ? 0 : FFU_HANDOVER_GB, FFU_COLD_BUILD_GB - o.targetGB);
+  return Math.max(o.ownBranch ? 0 : FFU_HANDOVER_GB, FFU_COLD_BUILD_GB - o.targetGB, o.measuredGB ?? 0);
 }
 
 /**
@@ -182,6 +211,8 @@ export interface AdmissionInput {
   others: { slot: string; gb: number }[];
   /** The machine's warning line (cleanup-facts.json warnFreeGB, the pool's diskWarnGB); absent: DISK_WARN_GB_DEFAULT. */
   warnGB?: number;
+  /** w10337: what builds on this computer measured (measuredBuildGB); absent: too few yet. */
+  measuredGB?: number;
 }
 
 export interface AdmissionVerdict {
@@ -202,14 +233,14 @@ const n1 = (v: number) => (Object.is(v, -0) ? 0 : v).toFixed(1);
 const tenth = (v: number, up: boolean) => n1((up ? Math.ceil(v * 10 - 1e-9) : Math.floor(v * 10 + 1e-9)) / 10);
 
 export function judgeAdmission(i: AdmissionInput): AdmissionVerdict {
-  const needGB = i.fresh ? FFU_COLD_BUILD_GB : admissionNeedGB({ targetGB: i.target.gb, ownBranch: i.ownBranch });
+  const needGB = i.fresh ? Math.max(FFU_COLD_BUILD_GB, i.measuredGB ?? 0) : admissionNeedGB({ targetGB: i.target.gb, ownBranch: i.ownBranch, measuredGB: i.measuredGB });
   const pending = i.others.reduce((a, o) => a + o.gb, 0);
   const warnGB = i.warnGB !== undefined && i.warnGB >= 0 ? i.warnGB : DISK_WARN_GB_DEFAULT;
   const roomGB = i.freeGB - pending - warnGB;
   const fits = needGB <= 0 || needGB <= roomGB + 1e-9; // w8948: a tie exact in GB but not in floats fits
   const target = i.fresh ? 'a new slot, no target' : `target ${i.target.whole ? '' : 'at least '}${i.target.gb.toFixed(1)} GB${i.ownBranch ? ', its own branch' : ''}`;
   const others = i.others.length ? `${n1(pending)} GB the other holders' builds still have to write (${i.others.map((o) => `${o.slot} ${n1(o.gb)}`).join(', ')})` : 'no other build writing';
-  const text = `needs ${tenth(needGB, !fits)} GB, ${tenth(i.freeGB, fits)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n1(warnGB)} GB; ${tenth(roomGB, fits)} GB left for it; a cold build is ${FFU_COLD_BUILD_GB} GB, a hand-over to another branch ${FFU_HANDOVER_GB} GB or more and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3 and, for the other branch, m5; a guess elsewhere)`;
+  const text = `needs ${tenth(needGB, !fits)} GB, ${tenth(i.freeGB, fits)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n1(warnGB)} GB; ${tenth(roomGB, fits)} GB left for it; ${i.measuredGB ? `builds here added ${i.measuredGB} GB (measured); ` : ''}a cold build is ${FFU_COLD_BUILD_GB} GB, a hand-over to another branch ${FFU_HANDOVER_GB} GB or more and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3 and, for the other branch, m5; a guess elsewhere)`;
   return { fits, needGB, roomGB, pendingGB: pending, warnGB, text };
 }
 
