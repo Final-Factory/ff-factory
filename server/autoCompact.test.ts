@@ -128,6 +128,8 @@ test('w10887: a coordinator\'s summary is asked for new, to a size, without what
   assert.match(DISPATCHER_FOCUS, /questions to or from a person not answered yet/);
   assert.match(DISPATCHER_FOCUS, /each check, timer or promise still to come, with its time/);
   assert.match(DISPATCHER_FOCUS, /a request not started, the brief you prepared/);
+  // w10887: a real summary kept a prepared brief and dropped its ban on posting, which its worker would never have been told.
+  assert.match(DISPATCHER_FOCUS, /always its limits word for word: each "do not", "never", "ask first" and ban on posting or publishing, with the ids it covers/);
 });
 
 test('autoCompactSettings: defaults 200,000 tokens, $1, 120 s quiet and 100,000 hard, as config sets them; 0 is off', () => {
