@@ -296,7 +296,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // daemon offers no lightRetire, so it is never asked to retire; an older portal ignores the first and never sends the second.
 // w10802 (no bump): `childManaged?: boolean` on `hello` (daemon to portal, optional): marks an S3 child daemon managed by its
 // parent so a project cell's MachineRollout skips it. An older portal ignores it; an older daemon omits it and the cell falls back.
-const DECIDED = { protocol: 9, fingerprint: 'fb7af76b7d8bd295' };
+// w10895 (no bump): `lightLimit?: number` on `welcome` and `resumable` (portal to daemon) and `leavings?` on `sandboxes` (daemon to
+// portal), all optional. An older daemon ignores the limit and keeps what deleted light folders left; an older portal never sends
+// it, so the daemon judges nothing more left over, and ignores `leavings`.
+const DECIDED = { protocol: 9, fingerprint: '0996ff951919464a' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

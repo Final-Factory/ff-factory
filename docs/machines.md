@@ -2366,7 +2366,7 @@ takes such work".
   - What a deleted folder leaves elsewhere under the worker root goes too (`machine/slotLeavings.ts`, w10895). Its tool caches
     (`cache/slots/agentN`) go at once at any number, so a number used again starts with fresh ones. Numbered above the limit
     (the portal sends it with `welcome` and `resumable`, only while folders are retired there), its worker home, Claude home,
-    test-history folder, game data, FFU build claims and process mailboxes go as well: every 10 min the daemon looks for
+    test-history folder, game data, FFU build claims and process mailboxes go as well: every 10 min, unless the computer is paused, the daemon looks for
     numbers above the limit with no folder on disk and no agent running, starting or closing there. The disk is the state, so
     what a restart or a locked file cut short is tried again until it is gone (a tool cache at any number); a half-removed one is `.ff-left-agentN-<ms>`
     beside its place, or `.trash-agentN-<ms>` beside the folders. Kept, with the reason: transcripts of its own (the link to
