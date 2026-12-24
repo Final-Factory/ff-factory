@@ -2514,8 +2514,12 @@ visible to you"). Each computer has three settings, each on or off:
   so BEAST keeps its timed runs.
   On the computer itself the worker's shell guard (`server/workBarsGuard.ts`, w9771, w10789) refuses a game or FFU client
   launched uncapped or for frame timing (`--vsync off`, `--frame-cap off`, `--seconds N`), `cargo bench` and load tools,
-  for every provider's shell tool and through scripts, PowerShell variables and Start-Process. Tests:
-  `server/w10789StartProcessGuard.test.ts`.
+  for every provider's shell tool and through scripts, PowerShell variables and Start-Process. It reads the worker's own
+  script however it is called (w11053: after `cd /tmp`, `./go.sh`, `. go.sh`, `cat go.sh | bash`, a copy, `cmd /c`,
+  `pwsh -File`). A run held to a rate (`--vsync off --frame-cap 60`, or a lower cap) and a self-paced clip
+  (`--connect <addr> --clip out.mp4 --seconds <n>`) are no load test. A script it cannot read is refused only when the
+  command gives it a client or flags only the client has, and so is a command too long to check (split it). Tests: `server/w10789StartProcessGuard.test.ts`,
+  `server/w11053ScriptCallForms.test.ts`.
 
 Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a
 deploy): LothLaptop has noLoadTests and noGpuWork on (its integrated GPU; it overheated under load, w8413), BEAST has

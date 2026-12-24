@@ -604,7 +604,7 @@ const joinContinuations = (cmd: string) => cmd.replace(/\\\r?\n/g, ' ');
  * apostrophe in `echo don't; ./finalfactory`) is split as before, quotes ignored, so it hides no launch.
  */
 const RAW_SEPARATORS = /&&|\|\||[;|]|&(?=\s|$)/;
-export function splitCommands(cmd: string): string[] {
+export function splitCommands(cmd: string, pipeMark = ''): string[] {
   const out: string[] = [];
   for (const line of joinContinuations(cmd).split('\n')) {
     const segs: string[] = [];
@@ -640,7 +640,7 @@ export function splitCommands(cmd: string): string[] {
       }
       if (c === ';' || c === '|' || (c === '&' && (i + 1 === line.length || /\s/.test(line[i + 1])))) {
         segs.push(cur);
-        cur = '';
+        cur = c === '|' ? pipeMark : '';
         continue;
       }
       cur += c;
