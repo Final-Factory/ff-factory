@@ -606,6 +606,8 @@ export interface PlaceAgainDeps {
    * again for its check-in.
    */
   pairWants?: () => readonly PairWant[];
+  /** w10866: runs read-only `fn` with every computer's places worked out once (Agents.withPlacesOnce). */
+  placesOnce?: <T>(fn: () => T) => T;
   /** w3507: the highest priority of a worker's open requests, or undefined for none. */
   priorityOf?: (s: SessionInfo) => WorkPriority | undefined;
   /** w3507: why a worker's sandbox is never taken for higher work now (a pair or timed leg, the release lane, a bench lock, a Live view, ...), or undefined. */
@@ -1181,6 +1183,19 @@ export class PlaceAgain {
     return undefined;
   }
 
+  /** w10866: the queued work and pair runs that press for a sandbox, both from one reading of the places. */
+  private readPressure(): void {
+    this.placesOnce(() => {
+      this.pressureNow = this.d.pressure?.() ?? [];
+      this.pairsNow = this.d.pairWants?.() ?? [];
+    });
+  }
+
+  /** Runs read-only `fn` with the places it asks about worked out once (PlaceAgainDeps.placesOnce). */
+  private placesOnce<T>(fn: () => T): T {
+    return this.d.placesOnce ? this.d.placesOnce(fn) : fn();
+  }
+
   /**
    * w3507: take a sandbox for queued game work that has no room (server/priorityReclaim.ts). Reads the pass's pressure
    * (kept for claims() and answer() until the next pass), ends reclaims whose work left the queue or that stood too long,
@@ -1188,14 +1203,12 @@ export class PlaceAgain {
    * Returns the workers to stop or release this pass, each with why.
    */
   private reclaimPass(did: string[]): Map<string, Reclaim> {
-    this.pressureNow = this.d.pressure?.() ?? [];
-    this.pairsNow = this.d.pairWants?.() ?? [];
+    this.readPressure();
     this.claimsMemo?.clear();
     // The room it read counted the claims of released workers that now yield to it (yieldsTo): read it again without them,
     // or a sandbox one of them would have claimed looks taken and another worker's is freed for nothing.
     if (this.pressureNow.some((p) => !p.room) || this.pairsNow.length) {
-      this.pressureNow = this.d.pressure?.() ?? [];
-      this.pairsNow = this.d.pairWants?.() ?? [];
+      this.readPressure();
       this.claimsMemo?.clear();
     }
     // w5260: a released urgent or frantic worker whose resume finds no sandbox on its computer presses like queued work.
@@ -1243,7 +1256,7 @@ export class PlaceAgain {
         if (p.room) this.d.reclaimNone?.(p.work, undefined);
         continue;
       }
-      holders ??= this.holders(now);
+      holders ??= this.placesOnce(() => this.holders(now));
       // w5260: a resume pre-empts a turn only once it has nowhere to move (preemptOn, Agents.roomMove): idle holders until then.
       const pick = pickReclaim(p, holders.filter((h) => !taken.has(`${h.machine}/${h.sandbox}`) && !(p.resume && h.midTurn && !p.preemptOn.includes(h.machine))));
       if ('none' in pick) {

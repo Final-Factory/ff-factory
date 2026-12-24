@@ -1266,6 +1266,7 @@ export class Agents {
       workQueued: (id) => this.store.work.get(id)?.status === 'queued',
       failedStarts: () => this.failedStartPressure(),
       pairWants: () => this.pairWants(),
+      placesOnce: (read) => this.withPlacesOnce(read),
       priorityOf: (info) => topPriority(this.openWorkOf(info).map((w) => w.priority)),
       reclaimHold: (info, sb) => this.reclaimHold(info, sb),
       requestsOf: (info) => this.openWorkOf(info).map((w) => w.id),
@@ -1330,7 +1331,8 @@ export class Agents {
     }, 60_000);
     ffuMoveTick.unref?.();
     this.ticks.push(ffuMoveTick);
-    this.placeAgainTick = setInterval(() => this.releasePass(), 60_000);
+    // w10866: in a turn of the loop of its own: the ffu move timer above is due in the same one, and the two added up.
+    this.placeAgainTick = setInterval(() => void setImmediate(() => !this.closed && this.releasePass()), 60_000);
     this.placeAgainTick.unref?.();
     this.ticks.push(this.placeAgainTick);
     this.timers = new Timers(
@@ -7872,7 +7874,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   ffuMovePass(now: number): string[] {
     return ffuMovePass(
       {
-        places: this.placesNow(),
+        // w10866: places(), not placesNow: alone, that worked each machine's claims out again for every sandbox (0.8-1.1 s each minute).
+        places: this.places(),
         statsOf: (id) => this.machines.statsOf(id),
         session: (id) => this.sessions.sessions.get(id)?.info,
         openWork: (info) => this.openWorkOf(info),
