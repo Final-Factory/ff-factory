@@ -35,6 +35,69 @@ export const PAGE_OMITTED_SESSION_FIELDS = [
 ] as const satisfies readonly (keyof SessionInfo)[];
 
 /**
+ * w10772: request fields no code the page runs reads. A request was about 16 KB on the page and the requests 4.5 of its
+ * 5.5 MB; its record of every worker report (findings) was the biggest field, and only the server reads it. Left out of
+ * the state and of the live `work` events alike: a reconnecting page's hash of a request must equal the server's
+ * (shared/pageParts.ts). pageState.test.ts fails when page code starts to read one, so take it off this list then.
+ */
+export const PAGE_OMITTED_WORK_FIELDS = [
+  'findings',
+  'handoff',
+  'subjects',
+  'unattributed',
+  'unattributedAs',
+  'humanAsked',
+  'askedFromRecord',
+  'reopenedAt',
+  'declineOverride',
+  'finalOutcome',
+  'ledgerRead',
+  'spendRead',
+  'mainCloneAccess',
+  'diskCleanup',
+  'holdAsk',
+  'dispatcherAsk',
+  'fanOut',
+  'reviewTopics',
+  'exclusionsLogged',
+  'heldCheckIns',
+  'ciHolds',
+  'ciHeld',
+  'ciHoldTold',
+  'keptMergeReport',
+  'gateResumes',
+  'slotGrants',
+  'resumeOn',
+  'waitRecorded',
+  'deadWaitFlagged',
+  'closedWaitsTold',
+  'gateEndedAt',
+  'gatesAtClose',
+  'waitedOn',
+  'deployHeldTold',
+  'benchGrants',
+  'crashHolds',
+  'folderSave',
+  'foldersTold',
+  'foldersAsked',
+  'awayKept',
+  'handedBack',
+  'rescueSessions',
+  'ffuFiles',
+  'followUp',
+  'resumedBy',
+  'errorHandled',
+  'ffboxDev',
+] as const satisfies readonly (keyof WorkItem)[];
+
+/** One request as the page gets it, in the state and in a live event: a copy without the fields it never reads. */
+export function pageWork(w: WorkItem): WorkItem {
+  const p: Partial<WorkItem> = { ...w };
+  for (const k of PAGE_OMITTED_WORK_FIELDS) delete p[k];
+  return p as WorkItem;
+}
+
+/**
  * A worker's last report (up to about 2,000 characters each) is read by the page only for the requests it shows
  * (shared/workState.ts, through WorkItem.sessionIds). A session none of them names, idle this long, goes without it.
  */

@@ -215,7 +215,7 @@ import { costMark, costSince } from './placeCost.ts';
 import { CellCensusStore, censusFor, checkCensus, labelOthers, type HubMachineFacts } from './machineCensus.ts';
 import { noLoadTestsOf as censusNoLoadTests } from '../shared/workSettings.ts';
 import type { MachineStats, OtherProjectCount } from '../shared/types.ts';
-import { pageNamedSessions, pageSession, pageSessions, PageSessionsCache, SESSION_REVS_FILE, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
+import { pageNamedSessions, pageSession, pageSessions, PageSessionsCache, pageWork, SESSION_REVS_FILE, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
 import { dropKeptParts, hashOf } from '../shared/pageParts.ts';
 import { holdsOwnCopy } from '../shared/pageCache.ts';
 import { portalSpawnMode, useSpawnThread } from './spawnThread.ts';
@@ -2172,7 +2172,8 @@ function phaseLap(phases: [string, number][] | undefined): (name: string) => voi
 }
 
 function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: ReturnType<typeof agents.orchestrators.personalFor>, have: string | null | undefined, lap: (name: string) => void, placed?: PagePlaced): AppState {
-  const work = isPortalOnlyHub(cfg) ? agents.orchestrators.forPage().filter((w) => w.ledger === 'portal') : agents.orchestrators.forPage();
+  // w10772: without the fields the page never reads, as its live events are (toPages).
+  const work = (isPortalOnlyHub(cfg) ? agents.orchestrators.forPage().filter((w) => w.ledger === 'portal') : agents.orchestrators.forPage()).map(pageWork);
   lap('work');
   const standingAgents = agents.standing.list();
   lap('standing');
@@ -5057,7 +5058,7 @@ function toPages(e: ServerEvent) {
     for (const [c, user] of clients) if (c.readyState === c.OPEN) sendToPage(c, JSON.stringify({ ...e, host: hostForUser(e.host, user) } satisfies ServerEvent));
     return;
   }
-  const data = JSON.stringify(e);
+  const data = JSON.stringify(e.type === 'work' ? ({ ...e, item: pageWork(e.item) } satisfies ServerEvent) : e);
   // A notice for some people only reaches their pages (docs/orchestrators.md: no interruptions).
   const only = e.type === 'notify' && e.users ? new Set(e.users.map((u) => u.toLowerCase())) : undefined;
   for (const [c, user] of clients) if (c.readyState === c.OPEN && (!only || only.has(user.toLowerCase()))) sendToPage(c, data);
