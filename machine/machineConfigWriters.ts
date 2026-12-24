@@ -5,12 +5,9 @@
 
 import { WRITERS_UNREAD } from '../shared/machineConfig.ts';
 
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { promisify } from 'node:util';
-
-const execFileP = promisify(execFile);
+import { execFileOffThreadP } from '../server/spawnThread.ts';
 
 /** How a writers check that could not run begins its answer (shared, so the portal's words can tell it). */
 export { WRITERS_UNREAD };
@@ -188,7 +185,7 @@ export async function machineConfigWriters(file: string, o: { platform?: NodeJS.
     if (platform === 'win32') {
       // Windows PowerShell 5.1 started from PowerShell 7 fails to load Get-Acl's module with pwsh's PSModulePath (w7001).
       const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath'));
-      const r = await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsWritersScript(file)], { timeout: 60_000, windowsHide: true, env });
+      const r = await execFileOffThreadP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsWritersScript(file)], { timeout: 60_000, windowsHide: true, env });
       return windowsWritersProblem(r.stdout, o.trustedSids);
     }
     const uid = process.getuid?.() ?? -1;
@@ -196,12 +193,12 @@ export async function machineConfigWriters(file: string, o: { platform?: NodeJS.
     for (const [what, p] of [['its folder', dir], ['the file', file]] as const) {
       const st = fs.statSync(p);
       if (platform === 'darwin') {
-        const ls = (await execFileP('ls', what === 'its folder' ? ['-lde', p] : ['-le', p], { timeout: 30_000 })).stdout;
-        found.push(...macWriters(what, ls, st, { uid, name: (await execFileP('id', ['-un'], { timeout: 30_000 })).stdout.trim() }));
+        const ls = (await execFileOffThreadP('ls', what === 'its folder' ? ['-lde', p] : ['-le', p], { timeout: 30_000 })).stdout;
+        found.push(...macWriters(what, ls, st, { uid, name: (await execFileOffThreadP('id', ['-un'], { timeout: 30_000 })).stdout.trim() }));
       } else {
         let acl: string | undefined;
         try {
-          acl = (await execFileP('getfacl', ['--omit-header', '--numeric', '--absolute-names', p], { timeout: 30_000 })).stdout;
+          acl = (await execFileOffThreadP('getfacl', ['--omit-header', '--numeric', '--absolute-names', p], { timeout: 30_000 })).stdout;
         } catch (e) {
           if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
         }
@@ -237,15 +234,15 @@ export async function repairMachineConfigWriters(file: string, o: { platform?: N
   for (const [what, p] of [['its folder', dir], ['the file', file]] as const) {
     if (!before.includes(` ${what}`)) continue;
     try {
-      if (platform === 'win32') await execFileP('icacls.exe', [p, '/reset', '/C', '/Q'], { timeout: 60_000, windowsHide: true });
+      if (platform === 'win32') await execFileOffThreadP('icacls.exe', [p, '/reset', '/C', '/Q'], { timeout: 60_000, windowsHide: true });
       else {
         const st = fs.statSync(p);
         if (st.uid !== process.getuid?.()) continue;
         if (st.mode & 0o022) fs.chmodSync(p, st.mode & 0o7755);
-        if (platform === 'darwin') await execFileP('chmod', ['-N', p], { timeout: 30_000 });
+        if (platform === 'darwin') await execFileOffThreadP('chmod', ['-N', p], { timeout: 30_000 });
         else {
           try {
-            await execFileP('setfacl', ['-b', p], { timeout: 30_000 });
+            await execFileOffThreadP('setfacl', ['-b', p], { timeout: 30_000 });
           } catch (e) {
             if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
           }

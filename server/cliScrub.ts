@@ -111,7 +111,7 @@ export interface CliScrubOptions {
   paused?: () => boolean;
   /**
    * Run the back-scans (every file, for a value learnt or at start) on a thread of their own (w10825). On the portal's loop
-   * they took 10-19 s of each minute for the first 6-8 minutes after a restart. Off by default: the daemons scan as before.
+   * they took 10-19 s of each minute for the first 6-8 minutes after a restart. The daemons do too (w9235). Off by default.
    */
   thread?: boolean;
 }
