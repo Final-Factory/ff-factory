@@ -111,7 +111,7 @@ import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
-import { SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
@@ -865,6 +865,8 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
           claudeLending,
           (owner) => vault.lendable(owner),
         );
+        // w10948: the vault cannot be read now, so which entries this cell may know of is unknown: it is told of none.
+        if (!allowedEntries) return undefined;
         const allowedClaudeKeys = allowedEntries
           ? new Set(
               allowedEntries
@@ -2985,32 +2987,39 @@ const refuseLent = (name: string) => {
   if (vault.list().find((e) => e.name === name)?.fromHub) throw new HttpError(409, `${name} is lent by the main portal: rotate, change or remove it on the main portal's Vault page, or stop lending it to this project there`);
 };
 /**
- * w8926: the projects the signed-in person owns that have a cell, each with whether their Claude entries are lent to it,
- * whether that is their own choice or the default, and how many entries go (names only).
+ * w8926, w10948: every project with a cell, whoever owns it (a shared entry goes to all of them, w10805), each with whether
+ * the signed-in person lets their entries go to it, whether that is their choice or the default, and which go (names only).
  */
 const lendingView = (me: string) =>
   projects
     .list()
-    .filter((p) => !p.builtIn && !p.archived && p.cell && auth.roleIn(me, p.id) === 'owner')
-    .map((p) => {
+    .flatMap((p) => {
       const cell = projects.cells().find((c) => c.id === p.id);
+      if (!cell) return [];
       const cellMachines = [...new Set([...Object.keys(p.machines ?? {}), ...(cellProxy?.enrolledMachinesOf(p.id) ?? [])])];
-      const lent = (cell ? lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine, machines: cellMachines, pool: p.pool }, { accounts: () => [{ userId: me }], roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) : []) ?? [];
+      const lent = lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine, machines: cellMachines, pool: p.pool }, { accounts: () => [{ userId: me }], roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) ?? [];
       const choice = claudeLending.choice(me, p.id);
-      return { project: p.id, name: p.name, on: claudeLending.lends(auth, me, p.id), chosen: choice !== undefined, entries: lent.map((e) => e.name) };
+      return { project: p.id, name: p.name, on: claudeLending.lends(me, p.id), chosen: choice !== undefined, entries: lent.map((e) => e.name) };
     });
-route('GET', '/api/vault/lending', async (req) => {
+/** w10948: who chooses where entries go: a portal owner, and anyone else who owns a Claude or Google sign-in here. */
+const requireLender = (req: http.IncomingMessage) => {
+  const me = auth.user(req);
+  if (me && vault.list().some((e) => (LENT_KINDS as readonly string[]).includes(e.kind) && e.owner?.toLowerCase() === me.toLowerCase())) return;
   requireOwner(req);
+};
+route('GET', '/api/vault/lending', async (req) => {
+  requireLender(req);
   if (cfg.cellMode) return { projects: [] };
   return { projects: lendingView(auth.user(req)!) };
 });
 route('PUT', '/api/vault/lending', async (req) => {
-  requireOwner(req);
+  requireLender(req);
   if (cfg.cellMode) throw new HttpError(400, 'a project lends nothing on; its owners choose on the main portal');
   const me = auth.user(req)!;
   const b = await readJson<{ project?: unknown; on?: unknown }>(req, 4 * 1024);
   const project = typeof b.project === 'string' ? b.project : '';
-  if (auth.roleIn(me, project) !== 'owner' || !projects.cells().some((c) => c.id === project)) throw new HttpError(403, 'you lend your Claude entries only to a project with a cell that you own');
+  // w10948: any project, one they hold no role in included: their shared entries go there too (w10805).
+  if (!projects.cells().some((c) => c.id === project)) throw new HttpError(404, 'no project with a cell by that id');
   claudeLending.set(me, project, typeof b.on === 'boolean' ? b.on : undefined);
   console.log(`w8926: ${me} ${typeof b.on === 'boolean' ? (b.on ? 'lends' : 'stopped lending') : 'reset to the default lending of'} their Claude entries ${typeof b.on === 'boolean' ? 'to' : 'for'} ${project}`);
   void cellProxy?.pushAll();
@@ -3028,12 +3037,7 @@ route('PATCH', '/api/vault/([a-z0-9._-]{1,40})', async (req, [name]) => {
   requireOwner(req);
   refuseLent(name);
   const b = await readJson<Record<string, unknown>>(req, 16 * 1024);
-  // w8926: a Claude entry's owner decides where it is lent, so only that owner or the admin gives it to someone else.
-  const was = vault.list().find((e) => e.name === name);
-  const me = auth.user(req);
-  if (was?.kind === 'claude' && typeof b.owner === 'string' && b.owner.trim().toLowerCase() !== (was.owner ?? '').toLowerCase() && was.owner && !(me && (me.toLowerCase() === was.owner.toLowerCase() || auth.isAdmin(me))))
-    throw new HttpError(403, `${name} is ${was.owner}'s Claude sign-in: only ${was.owner} or the admin gives it to someone else`);
-  vault.update(name, {
+  const patch: UpdateInput = {
     ...(typeof b.owner === 'string' ? { owner: b.owner.trim() } : {}),
     ...(typeof b.email === 'string' ? { email: b.email.trim() } : {}),
     ...(b.share !== undefined ? { share: b.share as VaultShare } : {}),
@@ -3044,7 +3048,16 @@ route('PATCH', '/api/vault/([a-z0-9._-]{1,40})', async (req, [name]) => {
     ...(typeof b.appId === 'string' ? { appId: b.appId.trim() } : {}),
     ...(b.appOwners !== undefined ? { appOwners: strings(b.appOwners) ?? [] } : {}),
     ...(typeof b.uninstallOthers === 'boolean' ? { uninstallOthers: b.uninstallOthers } : {}),
-  });
+  };
+  // w8926, w10948: an entry's owner decides whom it serves and where, so only they or the admin change its sharing. An
+  // entry with no owner is the portal's own: any portal owner manages it.
+  const was = vault.list().find((e) => e.name === name);
+  const me = auth.user(req);
+  if (was?.owner && !(me && (me.toLowerCase() === was.owner.toLowerCase() || auth.isAdmin(me)))) {
+    const changes = sharingChanges(was, patch);
+    if (changes.length) throw new HttpError(403, `${name} is ${was.owner}'s: only ${was.owner} or the admin changes its sharing (${changes.join(', ')})`);
+  }
+  vault.update(name, patch);
   vaultChanged();
   return vaultView();
 });
