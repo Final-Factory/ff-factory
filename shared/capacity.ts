@@ -12,6 +12,7 @@ import { desktopLacks, needsWindow, pairDrivesMenus, windowLacks, type DesktopSe
 import { steamAccountText, steamLacks, steamSignedIn, type SteamClient } from './steam.ts';
 import { FFU_WAITER_ACTIVE_MS } from './agentBudget.ts';
 import { FFU_MOVE_AFTER_MS, FFU_WAITER_GONE_MS } from './ffuSlots.ts';
+import { slotsToHandOut, slotsToMake } from './ffuSlotCount.ts';
 import { affirmedMention } from './mentions.ts';
 import { workBarText, type WorkBar, type WorkBars } from './workSettings.ts';
 import type { AgentIntegrity, FfuSlotsReport, PairPlayer, PlayerCacheReport, WorkItem, WorkPair } from './types.ts';
@@ -558,9 +559,11 @@ export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0, freeBy
   const take = ffuSlotsToTake(r, freeBytes);
   if (take > placed) return startedBuildsShortOf(r, placed, freeBytes, warnGB);
   if (!take) {
-    if (r.slots.length < r.max && freeBytes !== undefined && freeBytes < FFU_NEW_SLOT_MIN_FREE_GB * 1024 ** 3) {
+    if (slotsToMake(r.slots, r.max) > 0 && freeBytes !== undefined && freeBytes < FFU_NEW_SLOT_MIN_FREE_GB * 1024 ** 3) {
       return `all ${r.slots.length} of its ffu build slots are held (cannot make slot ${r.slots.length + 1} with ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under ${FFU_NEW_SLOT_MIN_FREE_GB} GB), so a new FFU worker there waits for one (w10073)`;
     }
+    // w10899: a lower count left slots above it: they are nobody's, so what is held is said against the count.
+    if (r.slots.some((s) => s.over)) return `${r.slots.filter((s) => s.holder).length} of its ffu build slots are held and its count is ${r.max}, so a new FFU worker there waits for one (w7548, w10899)`;
     return `all ${r.slots.length} of its ffu build slots are held (up to ${r.max}), so a new FFU worker there waits for one (w7548)`;
   }
   return `its ${take} ffu build slot${take === 1 ? '' : 's'} to take ${take === 1 ? 'goes' : 'go'} to the ${placed} FFU worker${placed === 1 ? '' : 's'} there that hold none yet (slot report of ${r.at.slice(11, 16)} UTC), so a new FFU worker there waits for one (w7548)`;
@@ -569,7 +572,10 @@ export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0, freeBy
 /** w7548/w10073: the ffu build slots a computer's report shows a new FFU worker can take now: free ones, and those it may still make (when free disk >= FFU_NEW_SLOT_MIN_FREE_GB). */
 export const ffuSlotsToTake = (r: FfuSlotsReport, freeBytes?: number): number => {
   const canMake = freeBytes === undefined || freeBytes >= FFU_NEW_SLOT_MIN_FREE_GB * 1024 ** 3;
-  return r.slots.filter((s) => s.free).length + (canMake ? Math.max(0, r.max - r.slots.length) : 0);
+  const free = r.slots.filter((s) => s.free);
+  // w10899: a slot held above a lowered count uses up one of the count, so fewer are made than the count has room for.
+  const make = Math.min(slotsToMake(r.slots, r.max), slotsToHandOut(r.slots, r.max) - free.filter((s) => !s.holder).length);
+  return free.length + (canMake ? Math.max(0, make) : 0);
 };
 
 /**

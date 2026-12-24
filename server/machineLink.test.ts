@@ -244,6 +244,23 @@ test('w5593: any other refusal (a job still running) is not mended by the full b
   assert.deepEqual(offered.slice(n).map((b) => b.from), [[one]], 'one offer, no fall back');
 });
 
+test('w10867: the update bundles start git off the event loop, and a failed git still says its command, exit code and stderr', async () => {
+  // gitSpawn and the sync calls fork the whole portal on its main thread, several times for each bundle.
+  const src = fs.readFileSync(new URL('./machineLink.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /\b(gitSpawn|gitSpawnSync|gitExecFileSync)\(|node:child_process/);
+  const tmp = tmpDir('ffsb-bundle-err-');
+  try {
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(repo);
+    portalRepo(repo, 'one');
+    const b = new UpdateBundles({ dataDir: path.join(tmp, 'data'), root: repo });
+    const make = (b as unknown as { make(commit: string, not: string[]): Promise<UpdateBundle> }).make.bind(b);
+    await assert.rejects(make('1'.repeat(40), ['0'.repeat(40)]), /^Error: git bundle failed \(128\): .*bad object/s);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('w5593: the incremental base: a merge HEAD leaves out every parent; a short id is resolved; a bad, unknown or diverged one, or a root HEAD, gets none', async () => {
   const tmp = tmpDir('ffsb-thin-');
   try {

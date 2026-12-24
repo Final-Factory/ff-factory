@@ -99,7 +99,7 @@ slot you hold. Test: `server/ffuSlots.test.ts`, "one worker, two branches".
 `take` keeps the slot you already hold on that branch (with no `--branch`, the one you used last). Otherwise it picks a free slot: first one last used on your branch, then the
 one used most recently (the warmest target), a slot with no work to save before one whose holder's work must be rescued.
 It makes a new slot (a cold target) only when no slot is free. Exit 4 means no slot can be had now: all
-`FF_FFU_SLOTS_MAX` slots are held, the drive has under 40 GB free, or (admission `on`, w8726, below) the disk cannot hold
+of the computer's slots are held (its count: "How many slots a computer has" below), the drive has under 40 GB free, or (admission `on`, w8726, below) the disk cannot hold
 the cold build the hand-over would start. Exit 3 is any other failure.
 
 **No free slot: wait, never build elsewhere** (w5885, lothsahn: "Update instructions so workers block on those slots
@@ -428,6 +428,29 @@ than `cd` into a slot path it remembers: `take` keeps the slot it holds, or give
 The `ffu-slot` shim (`machine/ffuSlots.ts`) is written by the machine daemon into the same folder as `ff-leftovers` and
 `ff-pr`, which is first on every worker's PATH. Its default is 4 slots per machine (`FFU_SLOTS_DEFAULT_MAX`, a guess),
 so 4 × the 16 GB cap is 64 GB at most.
+
+**How many slots a computer has is a live setting** (w10899; lothsahn, 2026-12-24: "everything needs to be standard across
+all machines. If machines differ, it should be a setting you can change"). Every computer has 4, and a coordinator changes
+one with `machine_settings`: `{machine, setting: "ffuBuildSlots", value: 1 to 4 or "default", why}`. It needs no restart and
+nobody cleans up. No build work at all on a computer is its `noBuildWork` setting, not a count of 0.
+
+- **Where it is kept.** On the machine record (`Machine.ffuSlotCount`: count, who, why, when), so it outlives portal
+  restarts, a daemon's updates and a reinstall. The portal sends it to the daemon when it changes and at every connect
+  (`ffu_slot_count`), so a computer that was offline gets it as it links. The daemon keeps it in
+  `<worker root>/ffu-slot-count.json`, which every `ffu-slot` run reads: a running agent's next take, and a `take --wait` in
+  progress, use the new count. No file: `FF_FFU_SLOTS_MAX`, else 4.
+- **Lowered.** Slots with a number above the count are handed to nobody. A held one stays its holder's until it is released,
+  and uses up one of the count meanwhile. A released one is removed by the daemon's sweep (`ffuSlotSweep`; on `warn` it is
+  only said), once nothing runs in it: uncommitted changes, and every commit of its branches and stashes that is on no
+  branch of origin, first go to `rescue/ffu-slot/...` branches in the shared clone, pushed when they can be. Files git
+  ignores are not saved. Its folder then moves to `ffu-sandboxes/retired/` in one rename and the daemon deletes it in the
+  background. What cannot be saved, moved or deleted stays, is logged with its reason, and is tried again.
+- **Raised.** The next takes that find no free slot make the missing ones again, with a cold target.
+- **What reads it.** The portal reads every slot report under the count (`limitFfuReport`), so placement, the disk reserved
+  for builds, `list_machines` and the overview use one value, also for a daemon too old to know the setting.
+- **Read back.** `machine_settings` with only the machine, and `list_machines`, show the count set (by whom, when, why) and the
+  count the computer really uses, and say `DIFFERS` with the reason when they are not the same. `ffu-slot list` ends its slots
+  with a `count` line. Tests: `server/w10899FfuSlotCount.test.ts`.
 
 **A cargo build of ffu outside a slot is refused** (w5920, the enforce step after w5885's warn stage; `server/ffuSlotBuildGuard.ts`
 in the PreToolUse guard). A worker that holds no slot and runs `cargo build`, `test`, `check`, `clippy`, `run`, `bench`,
@@ -1167,7 +1190,7 @@ What the design takes from them:
   whole test build is 9.3 GB once ffu #3166 drops `split-debuginfo` (w10522; 7.7 before, w6298's figures of 2026-11-27): one
   build fits, two do not, so the sweep narrows to the newest. That change gives every unit a new hash. The old ones, `.dwo`
   files included, go by the rule above once each test binary has been built again; until then a slot holds both (about 17 GB). With the default
-  of 4 slots the worst case is 64 GB.
+  of 4 slots the worst case is 64 GB; a computer with less room gets a lower count (w10899, above).
 
 The Mac leg (the same script, `measure-portable.sh`) was handed up as its own request. On w3747 (ffu CI on FFBox),
 lothsahn asked for ffu caches "just like the unity linux builds, saving them in the same folder (but possibly with

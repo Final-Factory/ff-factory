@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
 import { norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
 import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
@@ -123,15 +122,15 @@ export async function cloneState(dir: string): Promise<string> {
   return [await git('rev-parse', 'HEAD'), await git('symbolic-ref', '-q', 'HEAD'), await git('for-each-ref'), await git('stash', 'list', '--format=%H'), at(path.join(dir, '.git', 'index')), ...files].join('\n');
 }
 
-const hasLfs = () => new Promise<boolean>((resolve) => void execFile('git-lfs', ['version'], { timeout: 15_000, windowsHide: true }, (e) => resolve(!e)));
+const hasLfs = (dir: string) => cloneGit(dir, ['lfs', 'version'], 15_000).then(() => true, () => false);
 
 /** What the rescue would leave behind without saying so: a commit only a tag holds, or LFS files this machine cannot push. */
-async function wouldMiss(dir: string, lfs: () => Promise<boolean>): Promise<string | undefined> {
+async function wouldMiss(dir: string, lfs: (dir: string) => Promise<boolean>): Promise<string | undefined> {
   const tagged = Number(await cloneGit(dir, ['rev-list', '--count', '--tags', '--not', '--branches', '--remotes', 'HEAD']));
   if (tagged) return `${tagged} commit${tagged === 1 ? '' : 's'} only a tag holds, which the rescue does not push`;
   if (await cloneGit(dir, ['config', '--get', 'lfs.storage']).catch(() => '')) return 'it keeps its LFS files in another folder';
   const objects = path.join(dir, '.git', 'lfs', 'objects');
-  return fs.existsSync(objects) && fs.readdirSync(objects).length && !(await lfs()) ? 'it holds LFS files, and git-lfs does not run here to push them' : undefined;
+  return fs.existsSync(objects) && fs.readdirSync(objects).length && !(await lfs(dir)) ? 'it holds LFS files, and git-lfs does not run here to push them' : undefined;
 }
 
 /** Left in a clone's git folder once its work is pushed, right before its delete: a delete cut short is finished by a later pass. */
@@ -156,7 +155,7 @@ export interface ClosedClonesDeps {
   /** Saves the checkout to rescue branches (moveRescue.ts rescueCheckout with `save`). */
   rescue: (dir: string, session: string) => Promise<MoveRescueCheckout>;
   /** Whether git-lfs runs here: without it the push leaves LFS files out and still succeeds (server/gitHooks/pre-push). */
-  lfs?: () => Promise<boolean>;
+  lfs?: (dir: string) => Promise<boolean>;
   log: (line: string) => void;
   /** Save and remove; false only says what would go. */
   act: boolean;

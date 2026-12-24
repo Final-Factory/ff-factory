@@ -3,7 +3,7 @@
 // it runs from (deploy/vm/guest/fff-update makes each release a worktree of one clone), at its HEAD. The bundle's SHA-256
 // and size go in the `self_update` message on the machine's own authenticated link; the machine downloads it with its own
 // credential (GET /machine/update/<sha256>, only a machine it was offered to) and checks both, and git checks the commit.
-import { gitSpawn } from './safeGit.ts';
+import { gitExecFile } from './safeGit.ts';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -23,15 +23,17 @@ export interface UpdateBundle {
  */
 export const THIN_REFUSED = /refused it: (the bundle is not one git can read|git fetch failed)/;
 
+/**
+ * w10867: gitExecFile, not gitSpawn: gitSpawn runs the fence's scan and starts git on the event loop, several forks of the
+ * whole portal for each call here (3.0 and 3.5 s of the loop in two minutes of a rollout to five machines, 2026-12-24).
+ */
 const git = (cwd: string, args: string[]) =>
   new Promise<string>((resolve, reject) => {
-    const p = gitSpawn(['-C', cwd, ...args], { windowsHide: true });
-    let out = '';
-    let err = '';
-    p.stdout.on('data', (d) => (out += d));
-    p.stderr.on('data', (d) => (err += d));
-    p.on('error', reject);
-    p.on('close', (code) => (code === 0 ? resolve(out) : reject(new Error(`git ${args[0]} failed (${code}): ${err.trim().slice(-300)}`))));
+    gitExecFile(['-C', cwd, ...args], {}, (e, out, err) => {
+      if (!e) return resolve(out);
+      const code = (e as { code?: number | string }).code;
+      reject(new Error(`git ${args[0]} failed (${code ?? 'no exit code'}): ${(err.trim() || e.message).slice(-300)}`));
+    });
   });
 
 /** The commit the portal's checkout is at (its HEAD, the full id), or undefined when it is not a git checkout. */
