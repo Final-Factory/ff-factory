@@ -530,8 +530,8 @@ export const FFU_NEW_SLOT_MIN_FREE_GB = 40;
  * within FFU_WAITER_ACTIVE_MS of the report, as the slot line itself counts them (machine/ffuSlots.ts waitersAhead): a waiter
  * keeps its place 30 minutes after it last asked, and on 2026-12-23 such rows kept m3 from new FFU work with 4 slots and 47 GB free.
  */
-const diskWaiterAsking = (r: FfuSlotsReport): boolean =>
-  !!r.waiters?.some((w) => w.disk && Date.parse(r.at) - (Date.parse(w.seen) || 0) < FFU_WAITER_ACTIVE_MS);
+const waiterAsking = (r: FfuSlotsReport, w: { seen: string }): boolean => Date.parse(r.at) - (Date.parse(w.seen) || 0) < FFU_WAITER_ACTIVE_MS;
+const diskWaiterAsking = (r: FfuSlotsReport): boolean => !!r.waiters?.some((w) => w.disk && waiterAsking(r, w));
 
 /**
  * w10337: why the FFU builds already started on a computer leave no room for one more, or undefined: its free space less what
@@ -547,6 +547,9 @@ function startedBuildsShortOf(r: FfuSlotsReport, placed: number, freeBytes?: num
   if (free - reserved >= cargoFloorGB(warnGB)) return undefined;
   return `its ${free.toFixed(1)} GB free less ${reserved.toFixed(1)} GB for the FFU builds already started there (${pending.toFixed(1)} GB still to write in held slots, ${placed} worker${placed === 1 ? '' : 's'} with no slot yet) is under the ${cargoFloorGB(warnGB)} GB a new FFU worker needs, so it waits for them (w10337)`;
 }
+
+/** Whether a computer was ruled out by startedBuildsShortOf, that is for disk kept for builds already started (w10337). */
+export const isStartedBuildsWhy = (why: string): boolean => /\bGB for the FFU builds already started there\b/.test(why);
 
 export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number, warnGB?: number): string | undefined {
   if (!r) return undefined;
@@ -586,15 +589,25 @@ export const keptFfuReport = (now: FfuSlotsReport | undefined, last: FfuSlotsRep
  * w7548: of the FFU `workers` placed on a computer (its sandbox workers on open FFU requests), how many will take one of the
  * slots its report `r` still shows (P2-2): those that hold no slot in it and started after it, or less than
  * FFU_PLACED_GRACE_MS before it (w10397: counting only those after it forgot each one at the next report, 2 minutes later,
- * so 17 workers were sent to lothdesktop's 4 slots in 20 minutes), and those in line for one in it.
+ * so 17 workers were sent to lothdesktop's 4 slots in 20 minutes), and those asking for one in it.
+ *
+ * w10337: not one that gave its slot back since it started (`released`), nor one in line that stopped asking (waiterAsking).
+ * The daemon asks for a slot for each ffu worker it starts, so one resumed only to read its CI and refused then stayed in line,
+ * and counted here, for 30 minutes: on m3, 2026-12-24 06:47Z, 14 GB was kept for one that had finished at 06:27Z.
  */
-export function ffuPlacedSince(r: FfuSlotsReport | undefined, workers: readonly { id: string; createdAt: string }[]): number {
-  if (!r) return 0;
+export function ffuComing(r: FfuSlotsReport | undefined, workers: readonly { id: string; createdAt: string }[]): string[] {
+  if (!r) return [];
   const from = Date.parse(r.at) - FFU_PLACED_GRACE_MS;
   const holders = new Set(r.slots.map((s) => s.holder).filter(Boolean));
-  const coming = new Set([...workers.filter((w) => Date.parse(w.createdAt) > from).map((w) => w.id), ...(r.waiters ?? []).map((w) => w.session)]);
-  return [...coming].filter((id) => !holders.has(id)).length;
+  const gaveBack = new Set(r.released ?? []);
+  const coming = new Set([
+    ...workers.filter((w) => Date.parse(w.createdAt) > from && !gaveBack.has(w.id)).map((w) => w.id),
+    ...(r.waiters ?? []).filter((w) => waiterAsking(r, w)).map((w) => w.session),
+  ]);
+  return [...coming].filter((id) => !holders.has(id));
 }
+/** How many ffuComing names. */
+export const ffuPlacedSince = (r: FfuSlotsReport | undefined, workers: readonly { id: string; createdAt: string }[]): number => ffuComing(r, workers).length;
 
 /**
  * w7548: whether a computer's report shows an ffu build slot a new FFU worker can take now, or room to make one, that the

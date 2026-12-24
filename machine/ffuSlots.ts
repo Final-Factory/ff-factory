@@ -50,6 +50,7 @@ import { MEDIUM_AGENT_VAR } from './mediumFolders.ts';
 import { cmdlinePartialView } from './procView.ts';
 import { WORK_OPEN, priorityRank, type FfuSlotsReport, type FfuSlotView } from '../shared/types.ts';
 import { FFU_MOVE_AFTER_MS } from '../shared/ffuSlots.ts';
+import { FFU_PLACED_GRACE_MS } from '../shared/capacity.ts';
 import { workerCargoHome } from './sharedCaches.ts';
 import { guardRemoteSync } from '../server/remoteGuard.ts';
 import { writeFresh } from '../server/fsLink.ts';
@@ -214,6 +215,8 @@ export interface FfuSlotState {
   waiters?: FfuWaiter[];
   /** w10397: the last full look that found every slot held (machine/ffuSlotPlaces.ts standingRefusal). */
   refused?: RefusedLook;
+  /** w10337: who gave a slot back and when, kept FFU_PLACED_GRACE_MS: placement keeps no disk or slot for them (shared/capacity.ts ffuComing). */
+  released?: { session: string; at: string }[];
 }
 
 export interface Ran {
@@ -350,7 +353,7 @@ export const slotStores = (root: string) => [path.join(repoDir(root), 'objects')
 
 function slotStateOf(text: string): FfuSlotState {
   const s = JSON.parse(text) as FfuSlotState;
-  return { slots: Array.isArray(s.slots) ? s.slots.filter((x) => x && /^slot\d+$/.test(x.id)) : [], ...(Array.isArray(s.rescues) && s.rescues.length ? { rescues: s.rescues } : {}), ...(Array.isArray(s.waiters) && s.waiters.length ? { waiters: s.waiters.filter((w) => w && typeof w.session === 'string') } : {}), ...(s.refused && typeof s.refused.key === 'string' && typeof s.refused.why === 'string' ? { refused: s.refused } : {}) };
+  return { slots: Array.isArray(s.slots) ? s.slots.filter((x) => x && /^slot\d+$/.test(x.id)) : [], ...(Array.isArray(s.rescues) && s.rescues.length ? { rescues: s.rescues } : {}), ...(Array.isArray(s.waiters) && s.waiters.length ? { waiters: s.waiters.filter((w) => w && typeof w.session === 'string') } : {}), ...(s.refused && typeof s.refused.key === 'string' && typeof s.refused.why === 'string' ? { refused: s.refused } : {}), ...(Array.isArray(s.released) && s.released.length ? { released: s.released.filter((x) => x && typeof x.session === 'string') } : {}) };
 }
 
 export function readSlotState(root: string): FfuSlotState {
@@ -1116,12 +1119,14 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
   // w7581: the line, so the portal can offer a long waiter a computer with a free slot.
   const line = lineOf(d, st);
   // w10337: what the builds started here still have to write, for placement; only where takes wait for the disk (mode on).
+  const released = releasedNow(d, st).map((x) => x.session);
   const pending = (d.admission?.mode() ?? liveAdmissionMode(d.root)) === 'on' ? buildsPending(d, st, admissionSizer(d, d.admission)).reduce((a, x) => a + x.gb, 0) : 0;
   return {
     at: new Date(d.now()).toISOString(),
     max: d.max,
     slots,
     ...(pending ? { pendingGB: Math.round(pending * 10) / 10 } : {}),
+    ...(released.length ? { released } : {}),
     ...(unpushed.length ? { unpushedRescues: unpushed.map((r) => ({ branch: r.branch, holder: r.holder, slot: r.slot, at: r.at, due: rescueDue(d, r), ...(r.pushError ? { error: r.pushError } : {}) })) } : {}),
     ...(line.length ? { waiters: line.map((w) => ({ session: w.session, since: w.since, seen: w.seen, ...(w.branch ? { branch: w.branch } : {}), ...(w.disk ? { disk: true } : {}) })) } : {}),
   };
@@ -2562,6 +2567,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
     if (line.length) st.waiters = line;
     else delete st.waiters;
     delete st.refused; // w10397: the slots changed hands
+    setReleased(st, releasedNow(d, st).filter((x) => x.session !== d.session)); // w10337: it holds one again
     writeSlotState(d.root, st);
     dropPlace(slotsBase(d.root), d.session);
     return pick.id;
@@ -2706,6 +2712,13 @@ export function sweepSlots(d: FfuSlotDeps): string[] {
   });
 }
 
+/** w10337: the releases still recent enough to say their worker is not about to take a slot. */
+const releasedNow = (d: FfuSlotDeps, st: FfuSlotState) => (st.released ?? []).filter((x) => d.now() - (Date.parse(x.at) || 0) < FFU_PLACED_GRACE_MS);
+function setReleased(st: FfuSlotState, list: NonNullable<FfuSlotState['released']>): void {
+  if (list.length) st.released = list;
+  else delete st.released;
+}
+
 /**
  * Give back the slots you hold (w5885: all of them, or the one on `which.branch` or with id `which.slot`); the ids released.
  * A slot with work stays yours: the error names it, after the others are released.
@@ -2730,6 +2743,10 @@ export function releaseSlot(d: FfuSlotDeps, which: { branch?: string; slot?: str
       out.push(s.id);
       // w8814: the slot's target is throwaway under the shared caches; whoever ran the release deletes it after the lock (dropTargets)
       if (d.share) setTargetAside(d.root, s.id, d.now());
+    }
+    // w10337: not while it still holds another slot, nor for a release that gave nothing back.
+    if (out.length && !heldSlots(st, d.session).length) {
+      setReleased(st, [...releasedNow(d, st).filter((x) => x.session !== d.session), { session: d.session, at: new Date(d.now()).toISOString() }]);
     }
     writeSlotState(d.root, st);
     if (kept.length) throw new Error(`${out.length ? `released ${out.join(', ')}; ` : ''}${kept.join('; ')}. Commit and push first; a slot with work stays yours`);
