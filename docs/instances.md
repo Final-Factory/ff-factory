@@ -47,6 +47,15 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
    - **Stop:** its task (and, with `daemonInApp`, its daemon's task) is disabled for the roll, since the tasks restart a
      failed task within a minute and a portal that came back during `npm ci` would run half-installed code; the portal exits
      by itself, and a daemon that runs from the portal's app folder is ended by its `daemon.json` path.
+   - **The whole start is ended before a swap (w11104, `scripts/instance/startTree.ts`),** before a rollback's too: the shell
+     that runs the cell's `start-portal.sh`, its portal and what they started, whether the portal listens yet or not. A
+     process is the cell's by the nearest process above it that runs `<dir>/start-portal.sh`, or that is a node running
+     `server/index.ts` from the cell's app folder (by its path or its working folder). Agent hosts, daemons and the updater
+     are never part of it, nor is another cell's start. Each is ended by pid and start time, and a new listing must show none
+     left (2 minutes at most). A portal whose folder cannot be read may be any cell's: nothing is ended, no file is swapped,
+     and the log says why. Before that, a stop looked only for the listener on the port: on 2026-12-24 on BEAST, Light Tree's
+     new portal was still loading when it was rolled back, was not found, and died on modules of two commits (`SyntaxError:
+     ... does not provide an export named 'sleepsInLine'`).
    - **Update:** `git checkout --detach <target>`, the staged install renamed into place (below), `data/update.result.json`.
    - **The staged install goes in by rename (w10862, `scripts/instance/staged.ts`):** `node_modules`, `web/node_modules` and
      `web/dist` are renamed from `<app>-staging` into the app folder, and the old ones out to `<app>-aside/<commit>/`, so no
@@ -60,12 +69,22 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
      folders are removed once the roll has ended, verified or rolled back, and any left over on a later pass; they stay
      only while the app holds folders of more than one commit, or its portal is down and its install is not its checkout's.
    - **Start and verify:** tasks enabled and started; `/api/health` must report the target within `healthMinutes` (6).
+     A start still loading then is waited for further (w11104), up to `startMinutes` (20) in all, while the same portal
+     process runs and its CPU time or bytes read have changed in the last 3 minutes. One that ended, hangs, or answers on
+     another commit gets `healthMinutes`. The numbers rest on BEAST on 2026-12-24: Light Tree, healthy, answered between
+     5 min 58 s and 6 min 29 s after its task's start, and Lens Scout after about 3; 20 is three times the longest. While it
+     waits, the updater raises the start's processes that are below Normal to Normal CPU, I/O and memory priority (Windows).
+     The task and the start script are not changed.
    - **Verified:** `data/update.verified.json`, the same marker fff-update leaves on the VM: that portal's machine rollout
      updates its own machines' daemons over their links (self_update; docs/worker-install.md), one machine at a time.
    - **Not verified,** or the build failed: the previous commit goes back (checkout, the set-aside install renamed back, start, verify), the
      commit is recorded as failed on this computer and the batch stops, so the instances after it keep code that works. A
      failed commit is not tried again; the next one the lead verifies is. The tasks are enabled and started whatever the
-     rollback finds; a rollback that does not answer either raises an ALERT (below).
+     rollback finds. A rollback that does not answer is started again, its start ended first, at most 3 times, each logged
+     (w11104; 3 is also when a portal found down raises its ALERT); then it raises an ALERT (below). When the failed
+     start cannot be ended (3 tries), the old commit is not put back: the task is started, an ALERT raised, and the marker
+     kept, so that the next pass tries again. A start still loading at `startMinutes` is rolled back too, but its commit is
+     not marked failed: it waits `retryMinutes`, like a timeout below. The log gives the time a cell was offline.
    - **Time limits (w9520):** every npm step (in the staging install, after the stop and in a rollback) runs at most
      `installMinutes` (20) and is ended as hung once it has gone `stallMinutes` (8) with no output (npm runs with
      `--loglevel=http`, a line per download) and no change in its `node_modules`, `node_modules/.bin` or `dist`. It is

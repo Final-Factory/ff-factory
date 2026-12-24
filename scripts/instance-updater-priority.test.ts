@@ -172,7 +172,7 @@ test('a pass of the real script raises itself before its first git, and so does 
   const origin = path.join(dir, 'origin');
   const self = path.join(dir, 'self');
   fs.mkdirSync(path.join(origin, 'scripts', 'instance'), { recursive: true });
-  for (const f of ['update-all.ts', 'priority.ts', 'staged.ts']) fs.copyFileSync(path.join(app, 'scripts', 'instance', f), path.join(origin, 'scripts', 'instance', f));
+  for (const f of ['update-all.ts', 'priority.ts', 'staged.ts', 'startTree.ts']) fs.copyFileSync(path.join(app, 'scripts', 'instance', f), path.join(origin, 'scripts', 'instance', f));
   fs.writeFileSync(path.join(origin, 'package.json'), '{"type":"module"}');
   git(origin, 'init', '-q', '-b', 'main');
   git(origin, 'add', '.');

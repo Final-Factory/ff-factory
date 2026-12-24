@@ -5,6 +5,7 @@
   "nodeDir": "F:/ffw/tools/node",
   "drainMinutes": 30,
   "healthMinutes": 6,
+  "startMinutes": 20,
   "instances": [
     {
       "name": "demo",

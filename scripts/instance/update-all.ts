@@ -17,6 +17,7 @@
 //        layout before w14): npm ci replaces node_modules under it;
 //      - first, while it still runs (w9520): installs and builds the target in a staging worktree beside its app
 //        folder, under the same time limits. An install that fails or hangs there never stops the portal;
+//      - ends the cell's whole start before any file is swapped, a rollback's swap too (w11104, startTree.ts);
 //      - checks the target out, renames the staged install into place and the old one aside (w10862, staged.ts; npm ci and
 //        the web build only when that cannot be done), writes data/update.result.json (the portal's restart summary
 //        tells its dispatcher how the update went), starts the task(s) and waits for /api/health to report the target;
@@ -44,6 +45,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { raiseOwnPriority } from './priority.ts';
+import { endProcs, endStart, listProcs, lookOf, raiseStart, type StartLook, startOf } from './startTree.ts';
 import { asideDir, putTree, sealTree, STAMP, stagingDir, stampOf, TREE, treeCommit } from './staged.ts';
 
 export interface Instance {
@@ -83,6 +85,8 @@ export interface InstanceList {
   self?: string;
   drainMinutes?: number;
   healthMinutes?: number;
+  /** w11104: the most a start that is still loading after healthMinutes may take in all, in minutes. */
+  startMinutes?: number;
   /** w9520: the most one npm step (npm ci, the web's npm ci, the web build) may take, in minutes. */
   installMinutes?: number;
   /** w9520: how long one may go with no output and no change in its node_modules or dist before it is ended as hung. */
@@ -150,7 +154,7 @@ export const HEAL_GIVE_UP_AT = 4;
 export interface Deps {
   now(): number;
   /** /api/health's sha (short), or undefined when it does not answer. */
-  health(url: string): Promise<string | undefined>;
+  health(url: string, timeoutMs?: number): Promise<string | undefined>;
   /** Why the last health() gave no commit (w10872), for the log. */
   healthWhy?(): string;
   git(cwd: string, args: string[]): { code: number; out: string };
@@ -167,10 +171,13 @@ export interface Deps {
   /** When this computer last started (ms), and the commit the updater itself runs, for the log. */
   bootAt?(): number;
   updater?: string;
-  /** Stop the portal (its drain is done) and, with daemonInApp, its daemon. */
+  /** Stop the portal (its drain is done) and, with daemonInApp, its daemon. Returns only once none of the cell's start is
+   *  left, the task's shell and a portal that does not listen yet included (w11104, startTree.ts); throws otherwise. */
   stop(i: Resolved): Promise<void>;
   /** Start the portal's task, and the daemon's with daemonInApp. */
   start(i: Resolved): void;
+  /** w11104: the processes of the cell's start now, to tell a slow start from a dead one. Undefined: they cannot be read. */
+  look?(i: Resolved): StartLook | undefined;
   /** Why this user cannot disable and enable the instance's task(s), or undefined when it can. Checked before the drain
    *  (w4218): a portal told to stop whose task the roll then cannot disable stays stopped. */
   control(i: Resolved): string | undefined;
@@ -198,7 +205,17 @@ export interface Resolved extends Instance {
   daemonConfig: string;
 }
 
-export const DEFAULTS = { stableMinutes: 5, drainMinutes: 30, healthMinutes: 6, branch: 'main', installMinutes: 20, stallMinutes: 8, retryMinutes: 60 };
+export const DEFAULTS = { stableMinutes: 5, drainMinutes: 30, healthMinutes: 6, startMinutes: 20, branch: 'main', installMinutes: 20, stallMinutes: 8, retryMinutes: 60 };
+
+/** w11104: a start still running after healthMinutes is waited for only while its portal used CPU or read within this time. */
+export const START_STALL_MS = 3 * 60_000;
+/** w11104: how often a start's processes are listed: rarely, since each listing starts a PowerShell on a busy computer. */
+export const START_LOOK_MS = 60_000;
+/** w11104: how many more times a cell that does not answer after a rollback is started, as many as DOWN_ALERT_STARTS. */
+export const ROLLBACK_RESTARTS = 3;
+/** w11104: how often a stop is tried before a rollback, and the wait between: no file is swapped under a live start. */
+export const STOP_TRIES = 3;
+const STOP_AGAIN_MS = 10_000;
 
 /** An npm step that ran over its limit or made no progress, and was ended (w9520). Not the commit's fault. */
 export class StepTimeout extends Error {
@@ -634,16 +651,17 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
 
 /** off: task(s) still Disabled after a rollback whose portal answers: the marker is kept and an ALERT raised (w7265).
  *  timedOut: an npm/git step of the target ran over its limit (w9520, w10801): the instance waits retryMinutes, the batch goes on.
- *  prepareFailed: failed in prepare() before touching the live folder (w10801): skips only this cell unless >=2 cells fail or --stop-on-fail. */
-export type RollResult = { ok: boolean; note: string; down?: boolean; targetFailed?: boolean; off?: string[]; timedOut?: boolean; prepareFailed?: boolean };
+ *  prepareFailed: failed in prepare() before touching the live folder (w10801): skips only this cell unless >=2 cells fail or --stop-on-fail.
+ *  open: its start could not be ended, so the previous commit was not put back (w11104): the marker is kept and an ALERT raised. */
+export type RollResult = { open?: boolean; ok: boolean; note: string; down?: boolean; targetFailed?: boolean; off?: string[]; timedOut?: boolean; prepareFailed?: boolean };
 
-/** w9520: a roll whose install timed out: said once in plain words, not marked failed, tried again after retryMinutes. */
+/** w9520: a roll whose install timed out, or whose start was still loading at its limit (w11104): said once in plain words, not marked failed, tried again after retryMinutes. */
 function defer(state: State, name: string, target: string, r: RollResult, l: InstanceList, d: Deps) {
   const min = l.retryMinutes ?? DEFAULTS.retryMinutes;
   const until = new Date(d.now() + min * 60_000).toISOString();
   (state.deferred ??= {})[name] = { to: target, until, why: r.note };
   d.save(state);
-  d.log(`${name}: TIMEOUT: the roll to ${target.slice(0, 9)} timed out (${r.note}). A hung install says nothing about the commit, so it is not marked failed; ${name} tries it again after ${until}. Going on with the next instance`);
+  d.log(`${name}: TIMEOUT: the roll to ${target.slice(0, 9)} timed out (${r.note}). A hung install or a slow start says nothing about the commit, so it is not marked failed; ${name} tries it again after ${until}. Going on with the next instance`);
 }
 
 /**
@@ -695,11 +713,12 @@ function finishRoll(i: Resolved, prev: string, target: string, r: RollResult, st
   const at = new Date(d.now()).toISOString();
   state.last[i.name] = { at, from: prev, to: r.ok ? target : prev, ok: r.ok, note: r.note };
   if (!r.ok && r.targetFailed !== false) state.failed[failedKey(i.name, target)] = { instance: i.name, at, error: r.note };
-  if (r.down) alert(state, i.name, `${r.note}: it does not answer after the roll; a person must look`, d);
+  if (r.open) alert(state, i.name, `${r.note}; ${prev.slice(0, 9)} was not put back, since no file is swapped under a running start; the roll stays open and the next pass tries again`, d);
+  else if (r.down) alert(state, i.name, `${r.note}: it does not answer after the roll; a person must look`, d);
   else if (r.ok) clearAlert(state, i.name, `verified on ${target.slice(0, 9)}`, d);
   // Back up, but a task stays Disabled (the daemon's Enable refused): kept open, so the next pass's heal enables it.
   if (r.off?.length) alert(state, i.name, `back on ${prev.slice(0, 9)}, but its task(s) ${r.off.join(', ')} are still Disabled (${r.note}); the roll stays open and the next pass tries to enable them`, d);
-  else dropMarker(state, i.name);
+  else if (!r.open) dropMarker(state, i.name);
   rollingNow = undefined;
   d.save(state);
 }
@@ -903,7 +922,6 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
  *  the portal is down already: no drain. */
 export async function roll(i: Resolved, prev: string, target: string, l: InstanceList, d: Deps, mark: Mark = () => {}, o: { resume?: boolean } = {}): Promise<RollResult> {
   const drainMinutes = l.drainMinutes ?? DEFAULTS.drainMinutes;
-  const healthMs = (l.healthMinutes ?? DEFAULTS.healthMinutes) * 60_000;
   const at = () => new Date(d.now()).toISOString();
   if (o.resume) d.log(`${i.name}: finishing the roll ${prev.slice(0, 9)} -> ${target.slice(0, 9)} (no drain: it is down)`);
   else {
@@ -928,6 +946,8 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
     d.log(`${i.name}: rolling ${prev.slice(0, 9)} -> ${target.slice(0, 9)}; draining (at most ${drainMinutes} min)`);
     await drain(i, drainMinutes, `update to ${target.slice(0, 9)}, the commit the lead portal verified (update-all)`, d);
   }
+  // Off from here: the drain's last act tells the portal to exit. Unknown in a heal: it went down with an earlier updater.
+  const offAt = o.resume ? undefined : d.now();
   mark('stop');
   try {
     await d.stop(i);
@@ -951,6 +971,8 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
   mark('update');
   let error = '';
   let timedOut = false;
+  let slow = false;
+  let begun = false;
   try {
     const co = d.git(i.app, checkoutArgs(target, { force: o.resume }));
     if (co.code !== 0) throw new Error(`git checkout failed${co.out.trim() ? `: ${formatGitError(co.out)}` : ''}`);
@@ -969,41 +991,83 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
     } catch (e) {
       started = (e as Error).message;
     }
-    if (!started && (await waitHealth(i, target, healthMs, d))) {
+    const w = started ? undefined : await waitStart(i, target, l, d);
+    if (w?.up) {
       writeJson(path.join(i.dataDir, 'update.verified.json'), { sha: target, previous: prev, at: at() });
-      d.log(`${i.name}: on ${target.slice(0, 9)}, verified by its /api/health; its portal now updates its machines' daemons`);
+      d.log(`${i.name}: on ${target.slice(0, 9)}, verified by its /api/health; its portal now updates its machines' daemons${offFor(offAt, d)}`);
       return { ok: true, note: 'verified' };
     }
-    error = started ? `starting it failed: ${started}` : `its /api/health did not report ${target.slice(0, 9)} within ${Math.round(healthMs / 60_000)} min`;
+    error = started ? `starting it failed: ${started}` : `its /api/health did not report ${target.slice(0, 9)} ${w!.why}`;
+    slow = !!w?.slow;
+    begun = true;
     // Saved before the stop (it can take minutes): an updater that dies in it must heal backwards, not finish the roll.
     mark('rollback');
-    await d.stop(i).catch((e: Error) => d.log(`${i.name}: stopping it for the rollback: ${e.message}`));
   }
-  const r = await revert(i, prev, target, error, l, d, mark);
-  return timedOut ? { ...r, targetFailed: false, timedOut: true } : r;
+  // Stopped already only when the install failed: nothing was started since.
+  const r = await revert(i, prev, target, error, l, d, mark, { stopped: !begun, offAt });
+  return timedOut || (slow && !r.down && !r.open) ? { ...r, targetFailed: false, timedOut: true } : r;
 }
 
-/** Puts the previous commit back (checkout, its set-aside install or npm ci), enables and starts the task(s) and checks its health. */
-async function revert(i: Resolved, prev: string, target: string, error: string, l: InstanceList, d: Deps, mark: Mark): Promise<RollResult> {
-  const healthMs = (l.healthMinutes ?? DEFAULTS.healthMinutes) * 60_000;
+const offFor = (offAt: number | undefined, d: Deps) => (offAt === undefined ? '' : `; it was offline ${span(d.now() - offAt)}`);
+
+/**
+ * Puts the previous commit back (checkout, its set-aside install or npm ci), enables and starts the task(s) and checks its
+ * health. w11104: the cell's whole start is ended first, and no file is swapped while any of it is left; one that does not
+ * answer afterwards is started again, at most ROLLBACK_RESTARTS times.
+ */
+async function revert(i: Resolved, prev: string, target: string, error: string, l: InstanceList, d: Deps, mark: Mark, o: { stopped?: boolean; offAt?: number } = {}): Promise<RollResult> {
   mark('rollback');
+  if (!o.stopped) {
+    const left = await stopForSwap(i, d);
+    if (left) {
+      let start = '';
+      try {
+        d.start(i);
+      } catch (e) {
+        start = `; starting its task failed: ${(e as Error).message}`;
+      }
+      const note = `${error}; its start could not be ended (${left})${start}`;
+      d.log(`${i.name}: ${note}; nothing was swapped`);
+      return { ok: false, note, open: true, down: !(await d.health(`http://127.0.0.1:${i.port}`)) };
+    }
+  }
   d.log(`${i.name}: ${error}; putting ${prev.slice(0, 9)} back`);
   let back = '';
-  try {
-    const co = d.git(i.app, checkoutArgs(prev, { force: true }));
-    if (co.code !== 0) throw new Error(`git checkout of the previous commit failed${co.out.trim() ? `: ${formatGitError(co.out)}` : ''}`);
-    d.log(`${i.name}: the install of ${prev.slice(0, 9)}: ${await putTree(i, prev, d)}`);
-  } catch (e) {
-    back = (e as Error).message;
-  }
-  writeJson(path.join(i.dataDir, 'update.result.json'), { ok: false, at: new Date(d.now()).toISOString(), error: `update to ${target.slice(0, 9)} rolled back: ${error}`, headBefore: prev, headAfter: prev });
+  const put = async () => {
+    back = '';
+    try {
+      const co = d.git(i.app, checkoutArgs(prev, { force: true }));
+      if (co.code !== 0) throw new Error(`git checkout of the previous commit failed${co.out.trim() ? `: ${formatGitError(co.out)}` : ''}`);
+      d.log(`${i.name}: the install of ${prev.slice(0, 9)}: ${await putTree(i, prev, d)}`);
+    } catch (e) {
+      back = (e as Error).message;
+    }
+  };
   // Always: the task(s) enabled and started, even after a failed checkout or build (w7265).
-  try {
-    d.start(i);
-  } catch (e) {
-    back = back ? `${back}; ${(e as Error).message}` : (e as Error).message;
+  const startIt = () => {
+    try {
+      d.start(i);
+    } catch (e) {
+      back = back ? `${back}; ${(e as Error).message}` : (e as Error).message;
+    }
+  };
+  await put();
+  let putBack = !back;
+  writeJson(path.join(i.dataDir, 'update.result.json'), { ok: false, at: new Date(d.now()).toISOString(), error: `update to ${target.slice(0, 9)} rolled back: ${error}`, headBefore: prev, headAfter: prev });
+  startIt();
+  let w = await waitStart(i, prev, l, d);
+  for (let n = 1; !w.up && n <= ROLLBACK_RESTARTS; n++) {
+    d.log(`${i.name}: it does not answer on ${prev.slice(0, 9)} after the rollback (${w.why}${back ? `; ${back}` : ''}): starting it again (restart ${n} of ${ROLLBACK_RESTARTS})`);
+    const left = await stopForSwap(i, d, 1);
+    if (left) d.log(`${i.name}: ${left}; its task is started anyway, no file is swapped`);
+    else if (!putBack) {
+      await put();
+      putBack = !back;
+    } else back = '';
+    startIt();
+    w = await waitStart(i, prev, l, d);
   }
-  const up = await waitHealth(i, prev, healthMs, d);
+  const up = w.up;
   // The portal can come up while a task stays Disabled (realDeps.start enables the portal's first; the daemon's Enable
   // can still be refused): read them, so it is not left Disabled with no marker and no ALERT.
   let off: string[] = [];
@@ -1014,8 +1078,24 @@ async function revert(i: Resolved, prev: string, target: string, error: string, 
       back = back ? `${back}; reading its tasks: ${(e as Error).message}` : `reading its tasks: ${(e as Error).message}`;
     }
   }
-  d.log(`${i.name}: ${up ? `back on ${prev.slice(0, 9)}${off.length ? `, but its task(s) ${off.join(', ')} are still Disabled` : ''}${back ? ` (${back})` : ''}` : `NOT answering after the rollback${back ? ` (${back})` : ''}: a person must look`}`);
+  d.log(`${i.name}: ${up ? `back on ${prev.slice(0, 9)}${off.length ? `, but its task(s) ${off.join(', ')} are still Disabled` : ''}${back ? ` (${back})` : ''}${offFor(o.offAt, d)}` : `NOT answering after the rollback and ${ROLLBACK_RESTARTS} more starts${back ? ` (${back})` : ''}: a person must look`}`);
   return { ok: false, note: error + (up ? '; rolled back' : `; rollback did not come up${back ? ` (${back})` : ''}`), down: !up, ...(off.length ? { off } : {}) };
+}
+
+/** Stops the cell so its files may be swapped: undefined once its whole start is gone, else why it is not (w11104). */
+async function stopForSwap(i: Resolved, d: Deps, tries = STOP_TRIES): Promise<string | undefined> {
+  let why = '';
+  for (let n = 1; n <= tries; n++) {
+    if (n > 1) await d.sleep(STOP_AGAIN_MS);
+    try {
+      await d.stop(i);
+      return undefined;
+    } catch (e) {
+      why = (e as Error).message;
+      d.log(`${i.name}: stopping it before its files are swapped failed (try ${n} of ${tries}): ${why}`);
+    }
+  }
+  return why;
 }
 
 async function drain(i: Resolved, minutes: number, reason: string, d: Deps) {
@@ -1030,11 +1110,59 @@ async function drain(i: Resolved, minutes: number, reason: string, d: Deps) {
   fs.writeFileSync(path.join(i.dataDir, 'restart.request'), '');
 }
 
-async function waitHealth(i: Resolved, sha: string, ms: number, d: Deps): Promise<boolean> {
-  const until = d.now() + ms;
+/** up: it answers on the commit. slow: at the last limit it was still loading, so its commit is not to blame. */
+interface Started {
+  up: boolean;
+  why: string;
+  slow?: boolean;
+}
+
+/**
+ * Waits for a started cell to answer on `sha`. healthMinutes is enough on a quiet computer; on a starved one a portal was
+ * still loading its modules then, and was taken for a failed one (Light Tree on BEAST, 2026-12-24, w11104). So past it, the
+ * wait goes on while the first portal of this start is still there and still using CPU or reading (START_STALL_MS), up to
+ * startMinutes. A portal that ended, one that hangs, and one that answers on another commit get healthMinutes, as before.
+ */
+async function waitStart(i: Resolved, sha: string, l: InstanceList, d: Deps): Promise<Started> {
+  const min = (ms: number) => `${Math.round(ms / 60_000)} min`;
+  const soft = (l.healthMinutes ?? DEFAULTS.healthMinutes) * 60_000;
+  const hard = Math.max(soft, (l.startMinutes ?? DEFAULTS.startMinutes) * 60_000);
+  const began = d.now();
+  let looked = -Infinity;
+  let portal: string | undefined;
+  let ended = 0;
+  let work: number | undefined;
+  let movedAt = began;
+  let there = false;
+  let said = false;
   for (;;) {
-    if (sameCommit(await d.health(`http://127.0.0.1:${i.port}`), sha)) return true;
-    if (d.now() >= until) return false;
+    // A starved portal has answered in 18-48 s (new.ts, 2026-11-26): the usual 10 s would call it silent.
+    const on = await d.health(`http://127.0.0.1:${i.port}`, 60_000);
+    if (sameCommit(on, sha)) {
+      if (said) d.log(`${i.name}: it answered ${span(d.now() - began)} after its start`);
+      return { up: true, why: '' };
+    }
+    if (d.look && d.now() - looked >= START_LOOK_MS) {
+      const s = d.look(i);
+      looked = d.now();
+      if (s) {
+        there = s.count > 0;
+        if (portal && s.portal !== portal) ended++;
+        portal = s.portal;
+        if (there && s.work !== work) movedAt = d.now();
+        work = s.work;
+      }
+    }
+    const t = d.now() - began;
+    if (t >= soft) {
+      if (on) return { up: false, why: `within ${min(soft)}: it answers on ${on}` };
+      if (!there) return { up: false, why: `within ${min(soft)}${d.look && looked > -Infinity ? ': none of its start is running' : ''}` };
+      if (ended) return { up: false, why: `within ${min(soft)}: its portal ended ${ended} time(s)` };
+      if (d.now() - movedAt >= START_STALL_MS) return { up: false, why: `within ${min(t)}: its start is running but has done nothing for ${min(d.now() - movedAt)}` };
+      if (t >= hard) return { up: false, slow: true, why: `within ${min(hard)}, though its start was still loading` };
+      if (!said) d.log(`${i.name}: it does not answer after ${min(soft)}, but its start is still working; waiting on, at most ${min(hard)} in all`);
+      said = true;
+    }
     await d.sleep(5000);
   }
 }
@@ -1304,20 +1432,24 @@ export function realDeps(l: InstanceList, logFile: string, stateFile?: string): 
     gitIn(i.app, ['worktree', 'prune']);
   };
   let healthWhy = '';
+  // Folders only: resolve() reads each config.json, and another cell's broken one must not stop this pass.
+  const cells = l.instances.map((i) => ({ name: i.name, dir: i.dir, app: i.app ?? path.join(i.dir, 'app') }));
+  const tree = { list: listProcs, end: endProcs, sleep, now: () => Date.now(), log, pid: process.pid };
+  const raised = new Set<string>();
   return {
     now: () => Date.now(),
     healthWhy: () => healthWhy,
-    async health(url) {
+    async health(url, timeoutMs = 10_000) {
       healthWhy = '';
       try {
-        const r = await fetch(`${url.replace(/\/+$/, '')}/api/health`, { signal: AbortSignal.timeout(10_000) });
+        const r = await fetch(`${url.replace(/\/+$/, '')}/api/health`, { signal: AbortSignal.timeout(timeoutMs) });
         const j = (await r.json()) as { sha?: string };
         if (typeof j.sha === 'string' && SHA.test(j.sha)) return j.sha;
         healthWhy = `HTTP ${r.status} with no commit in it`;
         return undefined;
       } catch (e) {
         const x = e as Error & { cause?: { code?: string; message?: string } };
-        healthWhy = x.name === 'TimeoutError' ? 'no answer within 10 s' : `${x.message}${x.cause ? ` (${x.cause.code ?? x.cause.message})` : ''}`;
+        healthWhy = x.name === 'TimeoutError' ? `no answer within ${timeoutMs / 1000} s` : `${x.message}${x.cause ? ` (${x.cause.code ?? x.cause.message})` : ''}`;
         return undefined;
       }
     },
@@ -1344,7 +1476,10 @@ export function realDeps(l: InstanceList, logFile: string, stateFile?: string): 
       // The portal exits by itself (code 0) after the plain restart.request; wait for it, then end what is left.
       const portal = portPid(i.port);
       for (let t = 0; t < 90 && portal && alive(portal); t++) await sleep(1000);
-      const left = [...(portal && alive(portal) ? [portal] : []), ...(i.daemonInApp ? pidsByCommandLine(i.daemonConfig) : [])];
+      // Its whole start, and only its own (w11104): a portal that still loads listens on no port, and the task's shell
+      // keeps the task running, so that a later Start would do nothing.
+      await endStart(i, cells, tree);
+      const left = i.daemonInApp ? pidsByCommandLine(i.daemonConfig) : [];
       for (const p of left) {
         log(`${i.name}: ending pid ${p}`);
         kill(p);
@@ -1369,6 +1504,20 @@ export function realDeps(l: InstanceList, logFile: string, stateFile?: string): 
         } catch (e) {
           throw new Error(enable ? `${enable}; ${(e as Error).message}` : (e as Error).message);
         }
+      }
+    },
+    look(i) {
+      try {
+        const { own } = startOf(listProcs(), i, cells);
+        // At its task's priority 7 a start is starved on a busy computer; this changes no task and no start script.
+        const fresh = own.filter((p) => !raised.has(`${p.pid}:${p.born}`));
+        for (const p of fresh) raised.add(`${p.pid}:${p.born}`);
+        const line = raiseStart(fresh);
+        if (line) log(`${i.name}: raised its start: ${line}`);
+        return lookOf(own);
+      } catch (e) {
+        log(`${i.name}: its start's processes could not be read or raised: ${(e as Error).message}`);
+        return undefined;
       }
     },
     control(i) {
