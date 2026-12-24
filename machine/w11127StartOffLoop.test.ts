@@ -13,6 +13,7 @@ import { unpushedWorkWhy } from '../server/cleanup.ts';
 import { startSlotHomes, sweepSlotStagesAsync } from '../server/claudeHome.ts';
 import { pinnedOps } from '../server/fsLink.ts';
 import { copyTree } from '../server/proc.ts';
+import { startCheck } from '../server/startChecks.ts';
 import { useSpawnThread } from '../server/spawnThread.ts';
 import { HOST_PROTOCOL, HostedSession, hostFiles, LineTail } from './agentHost.ts';
 import { probeBaseline } from './baseline.ts';
@@ -422,16 +423,28 @@ test('w11127: the daemon writes the checkout pin and the bench priorities withou
   const { asked } = await filesOnLoop(t, (f) => f.startsWith(pin) || f.startsWith(path.dirname(priorities)), async () => {
     for (const checkoutPin of ['enforce', 'warn']) dd.onMessage({ type: 'cleanup_config', config: { checkoutPin } });
     for (const singleWorker of [false, true]) dd.onMessage({ type: 'bench_priorities', sessions: {}, singleWorker });
-    let got: string[] = [];
-    for (let i = 0; i < 500; i++) {
-      got = [await text(pin), await text(priorities)];
-      if (/warn/.test(got[0]!) && /"single_worker": ?true/.test(got[1]!)) break;
-      await new Promise((r) => setTimeout(r, 20));
-    }
+    // Read only once nothing writes: Windows refuses a rename over a file that is being read.
+    await until('the priorities', () => !(d as unknown as { benchBusy: boolean }).benchBusy);
+    await startCheck('notes', 'benchTickets', root);
+    const got = [await text(pin), await text(priorities)];
     assert.match(got[0]!, /"warn"/);
     assert.match(got[1]!, /"single_worker": ?true/);
   });
   assert.deepEqual(asked, []);
+});
+
+test('w11127: a checkout pin that could not be written is written again', async (t) => {
+  const root = tmp(t);
+  const pin = checkoutPinFile(root);
+  fs.mkdirSync(path.join(pin, 'in the way'), { recursive: true });
+  const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w11127-pin', token: 't', repoPath: root, appDir: root, root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null });
+  t.after(() => d.shutdown());
+  (d as unknown as { onMessage(m: unknown): void }).onMessage({ type: 'cleanup_config', config: { checkoutPin: 'enforce' } });
+  await startCheck('notes', 'benchTickets', root);
+  assert.ok(fs.statSync(pin).isDirectory());
+  fs.rmSync(pin, { recursive: true });
+  await until('the pin', () => fs.existsSync(pin));
+  assert.match(fs.readFileSync(pin, 'utf8'), /"enforce"/);
 });
 
 test('w11127: the clean-up looks at a clone\'s submodules and their git folders without a file call on the event loop, and still finds their work', async (t) => {

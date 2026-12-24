@@ -1451,9 +1451,13 @@ export class Daemon {
   }
 
   /** w7100 (w7321's M1): write the mode where ffu-slot reads it on every run, so a flip reaches agents already running. */
-  private keepCheckoutPin(): void {
+  private keepCheckoutPin(tries = 5): void {
     if (!this.cfg.root) return;
-    startCheck('notes', 'writeCheckoutPinFile', this.cfg.root, this.checkoutPinMode()).catch((e: Error) => log(`checkout pin: could not write its mode file: ${e.message}`));
+    startCheck('notes', 'writeCheckoutPinFile', this.cfg.root, this.checkoutPinMode()).catch((e: Error) => {
+      // w11127: Windows refuses the rename while a worker's ffu-slot reads the file; a later try writes the mode of its own time.
+      if (tries > 1) setTimeout(() => this.keepCheckoutPin(tries - 1), 200).unref();
+      else log(`checkout pin: could not write its mode file: ${e.message}`);
+    });
   }
   /** The ledger's facts for the stale-output rules (w459), as the portal last sent them; kept in memory only. */
   private staleCtx?: StaleContext;

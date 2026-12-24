@@ -9,6 +9,7 @@ import { recordForeign, saveWork } from './saveWork.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinConfigError, checkoutPinFile, checkoutPinMode, checkoutPinModeOf, FOREIGN_FILE, liveCheckoutPinMode, pinRefusal, writeCheckoutPinFile, type CheckoutPinMode } from './checkoutPin.ts';
 import { Daemon } from '../machine/daemon.ts';
 import { readSlotState, realFfuSlotDeps, rescueWork, slotCheckout, sweepSlots, takeSlot, takeSlotWaiting, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { startCheck } from './startChecks.ts';
 
 /**
  * w7100, the enforce stage of w7089's checkout pin (server/checkoutPin.ts): under "enforce" a pin warning refuses the save or
@@ -284,8 +285,8 @@ test('w7100 (w7321 M1): a flip back to warn reaches an agent already running: th
   assert.equal(realFfuSlotDeps(agentEnv).pinMode, 'enforce');
   // The portal flips the machine back (set_app_config checkoutPin, pushed as cleanup_config): the same agent's next ffu-slot warns.
   dd.onMessage({ type: 'cleanup_config', config: { checkoutPin: 'warn' } });
-  // Written on the file-check thread (w11127).
-  for (let i = 0; i < 500 && realFfuSlotDeps(agentEnv).pinMode !== 'warn'; i++) await new Promise((r) => setTimeout(r, 20));
+  // Written on the file-check thread (w11127), whose lane answers in order.
+  await startCheck('notes', 'benchTickets', tmp);
   assert.equal(realFfuSlotDeps(agentEnv).pinMode, 'warn');
   assert.equal(liveCheckoutPinMode(tmp, agentEnv), 'warn');
   // A daemon from before this wrote no file: the environment's mode stands.
