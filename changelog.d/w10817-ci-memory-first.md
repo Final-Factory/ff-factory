@@ -1,0 +1,1 @@
+- On biscuit, workers' compiles pause (at most 15 minutes) while a CI job runs with less than 8 GB of memory available, so the kernel no longer kills the CI build beside them (`machine/ciMemory.ts`) (w10817).
