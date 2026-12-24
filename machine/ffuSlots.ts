@@ -1409,6 +1409,13 @@ export function slotRunnerProblem(root: string, id: string, exists: (p: string) 
 }
 
 /**
+ * w10332: the ffu crates a slot builds at opt-level 0 in dev and test builds: the seven of ffu's pull request gate (ci.yml
+ * `FFU_CARGO_CONFIG`; why these, ffu docs/ci-runners.md "The gate's opt-levels"). Never a sim crate: they stay at Cargo.toml's
+ * 3. In the config file, not a CARGO_PROFILE_* variable: sccache hashes those into every crate's key.
+ */
+export const SLOT_OPT0_CRATES: readonly string[] = ['ffu-server', 'ffu-client', 'ffu-headless', 'ffu-agent', 'ffu-bots', 'ffu-gateway', 'ffu-mcp'];
+
+/**
  * `slot<N>/.cargo/config.toml` naming the slot's target (w4258): cargo reads config from every folder above where it runs,
  * so a build in the checkout lands in the slot's target even without CARGO_TARGET_DIR (a new shell, a script that resets
  * its environment), never in a second `ffu/target` beside it. The environment variable still wins when it is set.
@@ -1440,7 +1447,8 @@ export function writeSlotCargoConfig(root: string, id: string, node: string | un
   // growing part of every slot target (BEAST slot2: 38 of 55 GB; a fresh workspace test build 14.2 GB with it, 9.1 GB
   // without) for an edit rebuild about 60 s faster (docs/ffu-sandboxes.md, "Incremental off"). CARGO_INCREMENTAL=1 in a
   // worker's shell turns it back on for a tight edit loop; the clean-up drops an idle incremental cache.
-  const text = `# Written by FF Factory's ffu-slot (w4258): this slot's builds go in its own warm target.\n# w5499: incremental off, as ffu CI builds; CARGO_INCREMENTAL=1 turns it on for one shell.\n[build]\ntarget-dir = ${JSON.stringify(fwd(slotTarget(root, id)))}\nincremental = false\n${runnerLines}`;
+  const optLines = `# w10332: these build unoptimised in dev and test builds, as in ffu's pull request gate; release builds are untouched.\n${SLOT_OPT0_CRATES.map((c) => `[profile.dev.package.${c}]\nopt-level = 0\n`).join('')}`;
+  const text = `# Written by FF Factory's ffu-slot (w4258): this slot's builds go in its own warm target.\n# w5499: incremental off, as ffu CI builds; CARGO_INCREMENTAL=1 turns it on for one shell.\n[build]\ntarget-dir = ${JSON.stringify(fwd(slotTarget(root, id)))}\nincremental = false\n${optLines}${runnerLines}`;
   try {
     if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === text) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
