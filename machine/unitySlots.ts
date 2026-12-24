@@ -1011,6 +1011,9 @@ export interface ArbiterDeps {
   log?(line: string): void;
 }
 
+/** How every refused editor start ends; shared/queueWaits.ts editorSlotRefusal knows it by these words. */
+const TRY_AGAIN = '. Try again once one ends (wake_me), or stop an editor you no longer need';
+
 /** build_gate.py reads the claims and writes its own within this: of two starts at one moment, each then sees the other's. */
 const CLAIM_SETTLE_MS = 250;
 
@@ -1398,7 +1401,7 @@ export class UnitySlots {
    */
   async startRefusal(holder: string): Promise<string | undefined> {
     const v = await this.editorStart(holder);
-    return typeof v === 'object' ? `not started: ${v.wait}` : v;
+    return typeof v === 'object' ? `not started: ${v.wait}${TRY_AGAIN}` : v;
   }
 
   /**
@@ -1423,7 +1426,7 @@ export class UnitySlots {
     const why = a.deny.find((x) => x.id === EDITOR_ID)?.why ?? mine?.why ?? 'no free slot';
     // Those that wait ahead of it: by position, as priority may put it before some that were queued earlier.
     const ahead = mine ? mine.position - 1 : a.waiting.length;
-    return `not started: ${why}; ${countsLine(a0)}${ahead ? `; ${ahead} launch(es) wait ahead of it` : ''}${this.holdersPart()}. Try again once one ends (wake_me), or stop an editor you no longer need`;
+    return `not started: ${why}; ${countsLine(a0)}${ahead ? `; ${ahead} launch(es) wait ahead of it` : ''}${this.holdersPart()}${TRY_AGAIN}`;
   }
 
   /** w10901: why an editor start that has its slot (queued in the bench queue meanwhile) does not fit in the memory now. */
