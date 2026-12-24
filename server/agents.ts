@@ -11181,7 +11181,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ),
         tool(
           'system_status',
-          "Live load of portal and machines (CPU, RAM, disk, GPU/pressure), Capacity block, and Claude account plan usage/routing (claudeAccounts, useHostClaudeEnv, host-login warnings). Long: give part when one is enough (capacity to place work). Pass machine, from, to (ISO with zone) and/or limit for 10-min usage history (14d: CPU/RAM/disk IO/GPU/thermal/load/top procs/CI runners/agents/Unity/Windows terminals) instead.",
+          "Load of portal and machines, capacity, and Claude account plan usage/routing (claudeAccounts, useHostClaudeEnv, host-login warnings). Long: give part when one is enough (capacity to place work). Pass machine, from, to (ISO with zone) and/or limit for 10-min usage history (14d: CPU/RAM/disk IO/GPU/thermal/load/top procs/CI runners/agents/Unity/Windows terminals) instead.",
           {
             machine: z.string().max(41).optional(),
             from: z.string().max(40).optional(),
