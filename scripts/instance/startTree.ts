@@ -252,7 +252,8 @@ const run = (cmd: string, args: string[]) => spawnSync(cmd, args, { encoding: 'u
 
 /** This user's processes: another user's cannot be a cell's start, and their folders cannot be read. */
 function listPosix(): Proc[] {
-  const r = run('ps', ['-ww', '-U', String(process.getuid!()), '-o', 'pid=,ppid=,lstart=,time=,command=']);
+  // -x on macOS: a task's processes have no terminal, and its ps leaves those out otherwise.
+  const r = run('ps', [...(process.platform === 'darwin' ? ['-x'] : []), '-ww', '-U', String(process.getuid!()), '-o', 'pid=,ppid=,lstart=,time=,command=']);
   if (r.status !== 0) throw new Error(`ps failed: ${(r.stderr ?? '').trim().slice(0, 300)}`);
   const out: Proc[] = [];
   for (const line of r.stdout.split('\n')) {
