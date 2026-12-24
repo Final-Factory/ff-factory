@@ -1823,7 +1823,10 @@ export class PlaceAgain {
     const anyBar = !live && Object.keys(workBarsOf(info.machineId)).length > 0;
     // Asked for a game worker too: it logs the use of an owner's yes to a load test (w11163).
     const work = anyBar ? this.d.barredWork?.(info) : undefined;
-    const bar = anyBar && !this.agentOnly(info) ? kindBarOf(info.machineId, 'game', 'game work') : work;
+    const game = anyBar && !this.agentOnly(info) ? kindBarOf(info.machineId, 'game', 'game work') : work;
+    // w11267: noNewHeavyWork stops new work only, so it goes by what barredWork says of this worker: one that still has its
+    // sandbox, or serves no open request, resumes there; one on heavy work that gave its sandbox up goes elsewhere.
+    const bar = game?.key === 'noNewHeavyWork' ? work : game;
     if (bar) return `no sandbox on ${info.machineId} for ${bar.what}: it ${settingSays(bar.key)} (${bar.key}: ${bar.why}); it resumes on another computer once one has room`;
     if (!info.placeReleased) this.lightDue(info);
     const r = info.placeReleased;

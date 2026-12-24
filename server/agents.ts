@@ -3765,6 +3765,18 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     throw new Error(`no sandbox "${s}": name a machine's sandbox as <machine>/<name> (list_sandboxes); the portal holds no sandboxes of its own`);
   }
 
+  /**
+   * w11267: why a person's own start from the dashboard is refused there: noNewHeavyWork is on, and the start is no light
+   * agent's. It names no request, so it counts as heavy unless it is in a light agent folder.
+   */
+  heavyStartRefusal(sandbox?: string, machine?: string): string | undefined {
+    const t = this.target(sandbox, machine);
+    const bar = kindBarOf(t.machine, 'game', 'a start in a game sandbox');
+    if (bar?.key !== 'noNewHeavyWork') return undefined;
+    const sb = this.store.machines.get(t.machine)?.sandboxes?.find((x) => x.id === t.machineSandbox);
+    return sb && isLight(sb) ? undefined : `${workBarText(t.machine, bar)}.`;
+  }
+
   /** The branch a sandbox is on now, if it can be told (a machine's sandbox as its daemon last reported it). */
   private sandboxBranchOf(t: { machine?: string; machineSandbox?: string }): string | undefined {
     try {
@@ -5850,20 +5862,23 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /**
    * w11267: only an owner sets or lifts noNewHeavyWork: `person`, whose own orchestrator calls, or for the dispatcher (no
-   * `person`) someone who asked for the open request `workId`. A computer's record names no owner of its own, so the owner
+   * `person`) someone who asked for the open request `workId`; then
+   * answers who and which request, for the entry's `by`. A computer's record names no owner of its own, so the owner
    * role is the check. Throws when neither holds.
    */
-  private heavyWorkRight(person: string | undefined, workId: string | undefined): void {
+  private heavyWorkRight(person: string | undefined, workId: string | undefined): string {
     const rule = "noNewHeavyWork is an owner's to set or lift (w11267)";
     if (person) {
       if (!this.orchestrators.isOwnerRole(person)) throw new Error(`${rule}: ask an owner, whose orchestrator sets it. Nothing was changed.`);
-      return;
+      return '';
     }
     const id = workId?.trim().toLowerCase();
     const w = id ? this.store.work.get(id) : undefined;
     if (!w) throw new Error(`${rule}: the dispatcher passes work_id, the open request an owner asked for it on${id ? ` (no request ${id} here)` : ''}. Nothing was changed.`);
     if (!isOpen(w)) throw new Error(`${rule}: ${w.id} is ${w.status}; pass an open request of an owner's. Nothing was changed.`);
-    if (![w.requestedBy, ...w.requesters].some((r) => this.orchestrators.isOwnerRole(r.userId))) throw new Error(`${rule}: no owner asked for ${w.id}. Nothing was changed.`);
+    const owner = [w.requestedBy, ...w.requesters].find((r) => this.orchestrators.isOwnerRole(r.userId));
+    if (!owner) throw new Error(`${rule}: no owner asked for ${w.id}. Nothing was changed.`);
+    return ` for ${owner.displayName} (${w.id})`;
   }
 
   /**
@@ -5884,7 +5899,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const value = String(arg.value).trim().toLowerCase();
     if (value !== 'on' && value !== 'off' && value !== 'default') throw new Error(`machine_settings: ${arg.setting} takes on, off or default, not "${arg.value}"; a number goes with agentLimit or ${FFU_SLOT_SETTING} only`);
     const a = { setting: arg.setting, value, why: arg.why };
-    if (a.setting === 'noNewHeavyWork') this.heavyWorkRight(person, arg.work_id);
+    if (a.setting === 'noNewHeavyWork') by += this.heavyWorkRight(person, arg.work_id);
     const was = !!workSettingOf(m.id, a.setting);
     const rest = { ...(m.workSettings ?? {}) };
     delete rest[a.setting];
@@ -5951,16 +5966,23 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   /**
    * w8420, w8509: the first of worker `info`'s open requests that computer `machine`'s work settings bar (barredWorkOf), or,
    * when it serves none, its game work (kindBarOf 'game'); undefined when nothing it does is barred there.
+   * w11267: noNewHeavyWork stops new work only. On its own computer it bars no worker that still has its sandbox (work not
+   * pushed may be in it), nor one that serves no open request (a question to it).
    */
   workBarOfWorker(info: SessionInfo, machine: string | undefined): WorkBar | undefined {
     if (!machine) return undefined;
     const bars = workBarsOf(machine);
     if (!Object.keys(bars).length) return undefined;
     const open = this.workIdsOf(info, this.workByWorker, this.workByWorker && this.store.work).map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
-    if (!open.length) return kindBarOf(machine, 'game', 'game work');
+    const here = placeId(info.machineId ?? '') === placeId(machine);
+    const goesOn = (bar: WorkBar) => bar.key === 'noNewHeavyWork' && here && (!info.placeReleased || !open.length);
+    if (!open.length) {
+      const bar = kindBarOf(machine, 'game', 'game work');
+      return bar && !goesOn(bar) ? bar : undefined;
+    }
     for (const w of open) {
       const bar = barredWorkOf(bars, w, '', machine);
-      if (bar) return bar;
+      if (bar && !goesOn(bar)) return bar;
     }
     return undefined;
   }
@@ -10834,9 +10856,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if (reserved) throw new Error(reserved);
             // w8420: nor is build or test work handed to a worker on a computer that takes none (LothLaptop)
             const nbHere = item && w.info.machineId ? barredWorkOf(workBarsOf(w.info.machineId), item, text, w.info.machineId) : undefined;
-            // w11267: noNewHeavyWork stops new work only: a worker already on the request is still told things (a stopped one
-            // resumes elsewhere, placeAgain.ts answer).
-            if (nbHere && !(linked && nbHere.key === 'noNewHeavyWork')) throw new Error(`${workBarText(w.info.machineId!, nbHere)}. Start a worker for ${item!.id} on another computer with start_agent, or leave it Queued.`);
+            // w11267: noNewHeavyWork stops new work only: a worker already on the request is still told things (one that gave up
+            // its sandbox resumes elsewhere, workBarOfWorker). A new session for the request is a new start there, so refused.
+            const goesOn = nbHere?.key === 'noNewHeavyWork' && linked && session !== 'new' && !this.orchestrators.accountClash(item!, w.info.id);
+            if (nbHere && !goesOn) throw new Error(`${workBarText(w.info.machineId!, nbHere)}. Start a worker for ${item!.id} on another computer with start_agent, or leave it Queued.`);
             // A request the worker is not on (w740): related to what it did, it goes to this session (a fix for what it shipped,
             // the next step, a correction to its PR); unrelated, it starts a NEW session in the same sandbox. Related means a
             // concrete signal (Orchestrators.relationTo); nothing tying them is unrelated. The dispatcher may overrule either
@@ -12012,7 +12035,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         'machine_settings',
-        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there), noNewHeavyWork (w11267: no new work that builds or tests FFU or Unity, opens an editor, plays or takes timings; work that needs only an agent slot still starts there, and it holds until it is turned off. An owner's to set or lift: the dispatcher passes work_id. Use it, never a note on a request, to keep heavy work off a computer: placement reads no notes). list_machines shows them for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. A fourth setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. ${CI_MEMORY_SETTING} (w10898), holds workers' builds back while a CI job runs there: "8/12" pauses them below 8 GB available and lets one go on when its share of the 4 GB between the marks fits; off never holds them. Default 8/12 on biscuit, off elsewhere; it takes effect at once. With only machine it reads all of them back, the agent limit, the slot count and the marks each beside what the computer really uses, and its folder limit (light agent folders kept on disk), which follows the agent limit.`,
+        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there), noNewHeavyWork (w11267: no new work that builds or tests FFU or Unity, opens an editor, plays or takes timings; work that needs only an agent slot still starts there, and it holds until it is turned off. An owner's to set or lift: the dispatcher passes work_id. Use it, never a note on a request, to keep heavy work off a computer: placement reads no notes). list_machines shows them for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. Another setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. ${CI_MEMORY_SETTING} (w10898), holds workers' builds back while a CI job runs there: "8/12" pauses them below 8 GB available and lets one go on when its share of the 4 GB between the marks fits; off never holds them. Default 8/12 on biscuit, off elsewhere; it takes effect at once. With only machine it reads all of them back, the agent limit, the slot count and the marks each beside what the computer really uses, and its folder limit (light agent folders kept on disk), which follows the agent limit.`,
         {
           machine: z.string(),
           setting: z.enum(MACHINE_SETTINGS).optional().describe('Which setting to change; absent: read them back.'),

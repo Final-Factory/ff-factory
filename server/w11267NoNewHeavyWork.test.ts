@@ -178,3 +178,61 @@ test("w11267: the daemon, whose file other projects' daemons read, hears neither
   assert.deepEqual(Object.keys(both.workBars ?? {}), ['noGpuWork']);
   assert.match(both.noTimedRuns?.why ?? '', /takes no GPU work/);
 });
+
+test('w11267: a worker already on a heavy request there is still told things and linked again; a new session or another heavy request is refused', async (t) => {
+  const e = await env(t);
+  const began = await e.start('w2');
+  assert.equal(began.isError, false, began.text);
+  const id = /Started agent (\w+)/.exec(began.text)![1]!;
+  await until('it is between turns', () => e.sessions.get(id).info.status === 'idle');
+  await e.set('on');
+  const tell = (o: Record<string, unknown>) => e.call(e.disp, 'message_agent', { session_id: id, text: 'Carry on.', ...o });
+  const own = await tell({ work_id: 'w2' });
+  assert.equal(own.isError, false, own.text);
+  const link = await e.call(e.disp, 'decide_work', { id: 'w2', action: 'link', session_ids: [id], title: 'link leg', note: 'the same worker again' });
+  assert.equal(link.isError, false, link.text);
+  const other = await e.call(e.disp, 'decide_work', { id: 'w3', action: 'link', session_ids: [id], title: 'link leg', note: 'one more' });
+  assert.equal(other.isError, true, other.text);
+  assert.match(other.text, /pc takes no new heavy work/);
+  for (const o of [{ work_id: 'w2', session: 'new', session_reason: 'a clean start' }, { work_id: 'w3', title: 'link leg' }]) {
+    const r = await tell(o);
+    assert.equal(r.isError, true, r.text);
+    assert.match(r.text, /pc takes no new heavy work/);
+  }
+  assert.equal(e.workers('w3'), 0);
+});
+
+test('w11267: a stopped worker resumes there while it has its sandbox or has no open request; one on heavy work that gave it up goes elsewhere', async (t) => {
+  const e = await env(t);
+  await e.set('on');
+  const info = (o: Partial<SessionInfo> = {}) => ({ id: 's1', kind: 'worker', title: 'x', status: 'stopped', machineId: 'pc', machineSandbox: 'alpha', pendingPermissions: [], ...o }) as unknown as SessionInfo;
+  const released = { placeReleased: { at: '2026-12-24T10:00:00Z', sandbox: 'alpha', branch: 'feature/x', why: 'it waits on CI' } } as Partial<SessionInfo>;
+  const place = (e.agents as unknown as { placeAgain: { answer(i: SessionInfo): string | undefined } }).placeAgain;
+  const HELD = /^no sandbox on pc for .*takes no new heavy work/;
+  for (const id of ['w1', 'w2', 'w3']) e.store.work.get(id)!.sessionIds = [];
+  const on = (id: string) => {
+    for (const w of e.store.work.values()) w.sessionIds = w.id === id ? ['s1'] : [];
+  };
+  for (const id of ['w2', 'w3']) {
+    on(id);
+    assert.equal(e.agents.workBarOfWorker(info(), 'pc'), undefined, `${id}: its checkout is there`);
+    assert.doesNotMatch(place.answer(info()) ?? '', HELD, id);
+    assert.equal(e.agents.workBarOfWorker(info(released), 'pc')?.key, 'noNewHeavyWork', id);
+    assert.match(place.answer(info(released)) ?? '', HELD, id);
+    assert.equal(e.agents.workBarOfWorker(info({ machineId: 'other' }), 'pc')?.key, 'noNewHeavyWork', `${id}: not moved there`);
+  }
+  on('w1');
+  assert.doesNotMatch(place.answer(info(released)) ?? '', HELD, 'light work');
+  on('none');
+  assert.doesNotMatch(place.answer(info(released)) ?? '', HELD, 'no open request');
+});
+
+test("w11267: a person's own start from the dashboard is refused there but in a light agent folder, and the entry names who asked", async (t) => {
+  const e = await env(t);
+  assert.equal(e.agents.heavyStartRefusal('pc/alpha'), undefined, 'control: off');
+  await e.set('on');
+  assert.match(e.store.machines.get('pc')!.workSettings!.noNewHeavyWork!.by, /^the dispatcher for \S.* \(w4\)$/);
+  assert.match(e.agents.heavyStartRefusal('pc/alpha') ?? '', /pc takes no new heavy work/);
+  e.store.machines.get('pc')!.sandboxes!.find((s) => s.id === 'beta')!.kind = 'light';
+  assert.equal(e.agents.heavyStartRefusal('pc/beta'), undefined);
+});

@@ -83,8 +83,6 @@ export const noLoadTestsOf = (m: { id: string } | string | undefined) => workSet
 /** Why a machine takes no GPU work (w8509), or undefined. */
 export const noGpuWorkOf = (m: { id: string } | string | undefined) => workSettingOf(m, 'noGpuWork');
 
-/** Why a machine takes no new heavy work (w11267), or undefined. */
-export const noNewHeavyWorkOf = (m: { id: string } | string | undefined) => workSettingOf(m, 'noNewHeavyWork');
 
 /** What a kind of work is, for the checks that have no request to read (an editor start, a pair leg, a timed run, an ffu slot). */
 export type WorkKind = 'game' | 'editor' | 'players' | 'timed' | 'ffu';
