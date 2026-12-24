@@ -10,9 +10,9 @@
 // - Hub <- Cell: POST /internal/account-events (polled every 5s: cell-observed markOut/markRefused/rateLimit + live occupancy)
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
-import type { AgyQuotaGroup, ModelTiers, PlanUsage } from '../shared/types.ts';
+import type { AgyQuotaGroup, AppSettings, ModelTiers, PlanUsage } from '../shared/types.ts';
 import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
-import { modelListProblem, type ModelListKind } from '../shared/modelPriority.ts';
+import { modelListProblem, normalizeModelTiers, type ModelListKind } from '../shared/modelPriority.ts';
 import type { TokenOutMark, TokenRefusal } from './usage.ts';
 
 /** How long a hub-pushed account-state lease remains active on a cell during a hub restart or brief blip (10 minutes). */
@@ -509,4 +509,76 @@ export class HubOccupancyTracker {
   cellsAgyLive(name: string, now: number = this.now()): number {
     return this.otherAgyLive(undefined, name, 0, now);
   }
+}
+
+type PrefSettings = Pick<AppSettings, 'pool' | 'modelLists' | 'dispatcherModels' | 'hubPrefs'>;
+
+const tiersText = (t: unknown): string | undefined => {
+  const n = normalizeModelTiers(t);
+  return n && `${n.primary.join(', ')}${n.fallback.length ? `; fallback ${n.fallback.join(' > ')}` : ''}`;
+};
+
+/**
+ * Merge the hub's people's preferences into a cell's settings: a preference moves only when the hub's own value moved
+ * since its last push (`settings.hubPrefs`), so one set on the cell alone survives every resend, while a hub change or
+ * clear reaches the cell. On the first push, with no last push to compare, the hub's value wins where it has one and the
+ * cell's stays where it has none. A cell's own setting is never sent to the hub: there it would bill the person's work
+ * in every project. `changes` names each old value, so an overwritten one can be read back from the cell's log.
+ */
+export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload): { patch: Partial<AppSettings>; changes: string[]; poolChanged: boolean } {
+  const base = settings.hubPrefs;
+  const changes: string[] = [];
+  const merge = <V>(what: string, mine: Readonly<Record<string, V>>, hub: Readonly<Record<string, V>>, last: Readonly<Record<string, V>>, text: (v: V | undefined) => string | undefined): Record<string, V> => {
+    const out = { ...mine };
+    const keyIn = (r: Readonly<Record<string, V>>, u: string) => Object.keys(r).find((k) => k.toLowerCase() === u);
+    const valueIn = (r: Readonly<Record<string, V>>, u: string): V | undefined => {
+      const k = keyIn(r, u);
+      return k === undefined ? undefined : r[k];
+    };
+    for (const u of new Set([...Object.keys(hub), ...Object.keys(last)].map((k) => k.toLowerCase()))) {
+      const next = valueIn(hub, u);
+      const had = valueIn(mine, u);
+      if (text(next) === text(valueIn(last, u)) || text(next) === text(had)) continue;
+      const old = keyIn(out, u);
+      const login = keyIn(hub, u) ?? old ?? u;
+      if (old !== undefined) delete out[old];
+      if (next !== undefined) out[login] = next;
+      changes.push(`${login}'s ${what}: ${text(had) ?? 'unset'} -> ${text(next) ?? 'unset'}`);
+    }
+    return out;
+  };
+
+  const pool = merge('pool', settings.pool ?? {}, prefs.pool, base?.pool ?? {}, (v) => v);
+  const poolChanged = changes.length > 0;
+
+  const modelLists: NonNullable<AppSettings['modelLists']> = {};
+  const ofKind = (lists: AppSettings['modelLists'], kind: ModelListKind): Record<string, ModelTiers> =>
+    Object.fromEntries(Object.entries(lists ?? {}).flatMap(([u, l]) => (l[kind] ? [[u, l[kind]]] : [])));
+  for (const kind of MODEL_LIST_KINDS) {
+    const merged = merge(`${kind} model list`, ofKind(settings.modelLists, kind), ofKind(prefs.modelLists, kind), ofKind(base?.modelLists, kind), tiersText);
+    for (const [u, tiers] of Object.entries(merged)) {
+      const key = Object.keys(modelLists).find((k) => k.toLowerCase() === u.toLowerCase()) ?? u;
+      modelLists[key] = { ...modelLists[key], [kind]: tiers };
+    }
+  }
+
+  let dispatcherModels = settings.dispatcherModels;
+  if (prefs.dispatcherModels !== undefined) {
+    const next = tiersText(prefs.dispatcherModels);
+    if (next !== tiersText(base?.dispatcherModels) && next !== tiersText(dispatcherModels)) {
+      changes.push(`the dispatcher's model list: ${tiersText(dispatcherModels) ?? 'unset'} -> ${next ?? 'unset'}`);
+      dispatcherModels = prefs.dispatcherModels ?? undefined;
+    }
+  }
+
+  const hubPrefs: NonNullable<AppSettings['hubPrefs']> = {
+    pool: prefs.pool,
+    modelLists: prefs.modelLists,
+    dispatcherModels: prefs.dispatcherModels !== undefined ? prefs.dispatcherModels : (base?.dispatcherModels ?? null),
+  };
+  const patch: Partial<AppSettings> = {
+    ...(changes.length ? { pool, modelLists, dispatcherModels } : {}),
+    ...(JSON.stringify(base) !== JSON.stringify(hubPrefs) ? { hubPrefs } : {}),
+  };
+  return { patch, changes, poolChanged };
 }

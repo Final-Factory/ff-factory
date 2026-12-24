@@ -439,6 +439,13 @@ my default pool for another operator (ben) and then all my billing goes there, o
   owner's orchestrator sets it for them in advance: `set_pool` with `person` (`{ person: "cassidy", pool: "ben" }`), in a
   turn the owner started, checked by the same `withPool`. A member's orchestrator naming another person is refused. The
   refusal's text names both routes.
+- **Set on the hub or on one project's cell (w10805).** Set on the hub, a pool, model list or dispatcher list goes to every
+  project the person is in (`PUT /internal/user-prefs`). Set on a cell, it holds on that cell only and is never sent to the
+  hub, where it would bill the person's work in every project. The cell keeps what the hub last sent
+  (`AppSettings.hubPrefs`) and moves a preference only when the hub's own value changed or was cleared since
+  (`mergeHubPrefs`, `server/accountBroker.ts`), so a cell's own setting outlives resends, restarts and updates until the hub's
+  value for that person next changes. On the first push the hub's value wins where it has one. Each overwritten value is in
+  the cell's log (`w10805: preferences from the hub: cassidy's pool: ben -> scott`).
 - **What it moves: all of the person's Claude billing.** Their orchestrator and the ops worker's jobs for them
   (`poolRunEnv`, `server/secrets.ts`), and the dispatcher when it is pinned to no token of its own and runs on the system payer's
   pool (it follows the payer's setting; a dispatcher pinned with `claudeAccounts.dispatcher` stays on its pinned token). And every
