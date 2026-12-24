@@ -122,9 +122,6 @@ export function protocolProblem(daemon: { protocol: number; oldestPortal?: numbe
 /** The oldest protocol that understands machine sandboxes. */
 export const SANDBOX_PROTOCOL = 5;
 
-/** The oldest protocol that can adopt and release existing worktrees (the host migration, server/hostMigration.ts). */
-export const ADOPT_PROTOCOL = 6;
-
 /** The oldest protocol that fetches attachments (docs/attachments.md). */
 export const ATTACHMENT_PROTOCOL = 7;
 

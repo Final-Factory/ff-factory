@@ -21,7 +21,7 @@ import { SnapshotFile, readJsonDurable, checkObject, stringifyObjectSliced } fro
 import { SESSION_REQUESTS_TOP } from './toolOutput.ts';
 import type { SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { WORK_OPEN } from '../shared/types.ts';
-import { UNRECORDED_ACCOUNT, coordKey, coordLabel, isCoordinatorRole, COORDINATION_NOTE, gemBasis, gemEffectiveTokens, gemTotalTokens, allTokens, type Coordination, type GemDays, type GemUse, type How, PHASES, PHASE_LABEL, type Phase, type PhaseDay, type PhaseRow, type PlanCalibration, type ReportOptions, type RequestSpend, type SessionRun, type SessionSpend, type SpendBasis, type SpendPersonRow, type SpendPlanRow, type SpendProjectRow, type SpendReport, type SpendRole, type SpendRoleRow } from '../shared/spend.ts';
+import { UNRECORDED_ACCOUNT, coordKey, coordLabel, isCoordinatorRole, COORDINATION_NOTE, gemBasis, gemEffectiveTokens, allTokens, type Coordination, type GemDays, type GemUse, type How, PHASES, PHASE_LABEL, type Phase, type PhaseDay, type PhaseRow, type ReportOptions, type RequestSpend, type SessionRun, type SessionSpend, type SpendBasis, type SpendPersonRow, type SpendPlanRow, type SpendProjectRow, type SpendReport, type SpendRole, type SpendRoleRow } from '../shared/spend.ts';
 export type { How, ReportOptions, RequestSpend, SessionSpend, SpendReport, SpendRole };
 import { addCats, carriedTotals, addModels, addTok, fmtTokens, fmtUsd, listUsd, priceOf, scaleTok, sumTok, zeroTok, CATEGORY_LABEL, CHARS_PER_TOKEN, OUTPUT_TOKENS_PER_CHAR, type Cats, type MeterTurn, type ModelTok, type Tok, type TurnUsage } from '../shared/spend.ts';
 import { formatCalibration, type CalibrationTurn } from './quotaCalibration.ts';
@@ -1418,7 +1418,6 @@ export class SpendStore {
       }
       if (e.kind !== 'result') continue;
       const mine = e.answers?.length ? pending.filter((t) => t.uuid && e.answers!.includes(t.uuid)) : [];
-      const used = mine.length ? mine : pending;
       pending = mine.length ? pending.filter((t) => !mine.includes(t)) : [];
       if (e.seq < liveFrom) continue; // backfilled from cost totals, not read here
       const o = this.delta(scO, sessionId, e.usage, e.costUsd, info, true, false, true, false);

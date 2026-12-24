@@ -9,7 +9,7 @@
 // removed. The answer names what went: key names and counts, never a key or a password (only their hashes are kept).
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AppSettings, UserInfo } from '../shared/types.ts';
+import type { AppSettings } from '../shared/types.ts';
 import type { Auth } from './auth.ts';
 import { LOGIN_ID, PROTECTED_LOGINS } from './memberKeys.ts';
 import { memoryTrashDir } from './orchestratorMemory.ts';

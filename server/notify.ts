@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import webpush from 'web-push';
 import { bus, emit, type Store } from './store.ts';

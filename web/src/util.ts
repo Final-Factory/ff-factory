@@ -4,7 +4,7 @@ import { PAUSED_STATE, unavailableAs } from '../../shared/availability.ts';
 import { portalHash, portalViewOf } from '../../shared/ledgerScope.ts';
 import { ledgerGlance, workLiveAll, type WorkLive } from '../../shared/workState.ts';
 import { agentQueueAll, agentQueueFacts, queueWaitsAll, type AgentQueue, type QueueWait } from '../../shared/queueWaits.ts';
-import type { AppState, BenchLock, AppVersion, CompactionTrigger, ImageInput, Machine, MachineSandbox, MaxSummary, PermissionMode, PersonPlayReport, Provider, Sandbox, SessionInfo, WorkItem, WorkStatus, SessionStatus, UnityState, SandboxStatus, StandingAgent, StandingRunOutcome, StandingTrigger } from '../../shared/types';
+import type { AppState, BenchLock, AppVersion, CompactionTrigger, ImageInput, Machine, MachineSandbox, MaxSummary, PermissionMode, PersonPlayReport, Provider, Sandbox, SessionInfo, WorkItem, WorkStatus, SessionStatus, UnityState, StandingAgent, StandingRunOutcome, StandingTrigger } from '../../shared/types';
 import { computerName, displayName, isUnused } from '../../shared/labels';
 import { questionFor } from '../../shared/types';
 import { playGlance } from '../../shared/personPlay';
@@ -153,17 +153,6 @@ export function machineLabel(m: Machine): string {
   if (m.status === 'error') return 'Error';
   if (m.online && m.pause?.paused) return PAUSED_STATE;
   return m.online ? 'Online' : 'Offline';
-}
-
-/** Why a machine is paused (w1532: its tray app, its schedule or a person in use), in two words; undefined while it runs. */
-export function pauseGlance(m: Pick<Machine, 'pause'> | undefined): string | undefined {
-  const p = m?.pause;
-  if (!p?.paused) return undefined;
-  return `paused (${p.reason === 'activity' ? 'in use' : p.reason === 'schedule' ? 'schedule' : 'by hand'})`;
-}
-
-export function sandboxTone(s: SandboxStatus): Tone {
-  return s === 'ready' ? 'green' : s === 'error' ? 'red' : 'blue';
 }
 
 // ---------- standing agents ----------
@@ -405,11 +394,6 @@ export function sameTitle(a: string, b: string): boolean {
   let shared = 0;
   for (const w of A) if (B.has(w)) shared++;
   return shared / Math.min(A.size, B.size) >= 0.75;
-}
-
-/** The agent that says most about a place: one waiting on the user, else one working, else the newest. */
-export function leadSession(sessions: SessionInfo[]): SessionInfo | undefined {
-  return sessions.find((s) => s.pendingPermissions.length > 0) ?? sessions.findLast(isBusy) ?? sessions.findLast((s) => s.status === 'error') ?? sessions.at(-1);
 }
 
 const firstLine = (s: string | undefined) => s?.split('\n').find((l) => l.trim())?.trim();

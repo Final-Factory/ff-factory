@@ -8,7 +8,7 @@ import { andList, atWork, linePhase, masterPlaceholder, masterStarters, noneAnsw
 import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
 import { labelParts, needsYouForPerson, parseNotice, type Notice } from '../../../shared/notices';
 import { projectApi } from '../base';
-import { aimSend, answerAsk, approveDelegation, beginSend, decideIntake, decidePermission, dropSend, readAll, readWholeLine, routeMessage, sendTo, setAddingProject, setMasterOpen, setProjects, startPolling, useAddingProject, useMaster, type MasterProject } from '../master';
+import { aimSend, answerAsk, approveDelegation, beginSend, decideIntake, decidePermission, dropSend, readWholeLine, routeMessage, sendTo, setAddingProject, setMasterOpen, setProjects, startPolling, useAddingProject, useMaster, type MasterProject } from '../master';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { refreshTabs, startReply, switchProject, toast, toastError, useStore } from '../store';
@@ -1129,5 +1129,3 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
   );
 }
 
-/** Read every project again now (after a tab switch back to the view). */
-export const refreshMaster = () => void readAll();

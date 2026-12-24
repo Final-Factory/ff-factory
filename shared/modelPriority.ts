@@ -54,9 +54,6 @@ export const MODEL_CATALOG: readonly CatalogModel[] = [
   { id: 'gemini-4-hydrogen', engine: 'agy', label: 'Gemini 4 Hydrogen', full: 'gemini-4-hydrogen' },
 ];
 
-/** The longest list kept (every model once). */
-export const MODEL_LIST_MAX = MODEL_CATALOG.length;
-
 export const catalogModel = (id: string | undefined): CatalogModel | undefined => MODEL_CATALOG.find((m) => m.id === (id ?? '').trim().toLowerCase());
 export const modelLabel = (id: string): string => catalogModel(id)?.label ?? id;
 /** The engine a model runs on: a gemini-* id on agy, anything else on Claude. */

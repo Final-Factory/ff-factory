@@ -9,7 +9,6 @@
 // numbers from the scan that last walked it, with their age (measured on LothDesktop, 2026-12-04: one depth-first walk of
 // V:\ffw cut by its budget under load walked 26k entries, all in one folder, and every other folder read 0).
 import { execFileOffThread } from '../server/spawnThread.ts';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

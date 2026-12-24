@@ -133,19 +133,3 @@ export function workerGitIdentity(
   const owners = [...listed, githubSlug(gameRepoUrl) ?? ''].map((s) => s.split('/')[0]).concat(person?.name ? [person.name] : []).filter(Boolean);
   return { name: id.name, email: id.email, repos: [...new Set([...listed, ...publicRepos(owners)])] };
 }
-
-let me: { login: string; id: number; at: number } | undefined;
-let meRefreshing = false;
-
-/** The gh account's login and noreply email ("<id>+<login>@users.noreply.github.com"), cached; refreshed in the background. */
-export function ghNoreply(now = Date.now()): { login: string; email: string } | undefined {
-  if (!meRefreshing && (!me || now - me.at > 24 * HOUR)) {
-    meRefreshing = true;
-    execFile('gh', ['api', 'user', '--jq', '.id, .login'], { timeout: 30_000, windowsHide: true }, (err, stdout) => {
-      meRefreshing = false;
-      const m = /^(\d+)\s+(\S+)/.exec(stdout?.trim() ?? '');
-      if (!err && m) me = { id: Number(m[1]), login: m[2], at: Date.now() };
-    });
-  }
-  return me ? { login: me.login, email: `${me.id}+${me.login}@users.noreply.github.com` } : undefined;
-}

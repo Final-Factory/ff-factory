@@ -12,7 +12,6 @@ import { checkArray, generationPath, readJsonDurable, writeJsonDurable } from '.
  * one-time set-password link approves the browser that redeems it: the owner minted the link for that person.
  */
 export type DeviceApproval = 'off' | 'members';
-export const DEVICE_APPROVALS: readonly DeviceApproval[] = ['off', 'members'];
 /**
  * New-device approval for owner logins (w5524, docs/identity.md "Owner device approval"), config `ownerDeviceApproval`:
  * "off", nothing asked; "advisory" (the default), an owner's login from a browser no owner approved for them outside the
@@ -21,7 +20,6 @@ export const DEVICE_APPROVALS: readonly DeviceApproval[] = ['off', 'members'];
  * is never held and approves its browser, so there is always a way in.
  */
 export type OwnerDeviceApproval = 'off' | 'advisory' | 'enforce';
-export const OWNER_DEVICE_APPROVALS: readonly OwnerDeviceApproval[] = ['off', 'advisory', 'enforce'];
 /** The route an owner approves, denies or revokes a device by (index.ts; w7474: the test matches its path against it). */
 export const DEVICE_DECISION_PATH = '/api/devices/(d[A-Za-z0-9_-]{8})/(approve|deny|revoke)';
 /**

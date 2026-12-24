@@ -91,8 +91,6 @@ export function ciQueueScaleMode(v: unknown): CiQueueScaleMode {
   return v === 'off' || v === 'poll-only' || v === 'on' ? v : 'on';
 }
 
-export type CiEarlyConflictFrontSetting = 'off' | 'on' | number;
-
 /**
  * w10758: config ciEarlyConflictFront as a front-of-queue limit (0 = uncapped, preserving w10750's full sweep).
  * Unset or 'off' -> 0 (uncapped); 'on' -> EARLY_CONFLICT_FRONT_DEFAULT (5); integer 1..EARLY_CONFLICT_FRONT_MAX -> that limit.

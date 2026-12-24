@@ -43,16 +43,6 @@ export interface AskMedia {
 }
 
 /**
- * Structured still/clip input (w9238): workers and orchestrators fill in the path, what to look at, and which side is
- * which instead of hand-writing Markdown prose. checkAsk compiles each into `![caption](<path>)`.
- */
-export interface AskStillInput {
-  path: string;
-  look_at: string;
-  sides?: string;
-}
-
-/**
  * A question's or an option's words and its media apart (w1419: Ben saw "![Option A at 1280](</srv/…>)" as text in the
  * card, never the still): each `![alt](url)` leaves the words (the space it took closes up) and is kept whole.
  */

@@ -8,13 +8,6 @@
 export const CLAUDE_MODEL_CHOICES = ['auto', 'fable', 'opus', 'sonnet'] as const;
 export type ClaudeModelChoice = (typeof CLAUDE_MODEL_CHOICES)[number];
 
-/** The full ids the aliases stand for (the Claude 5 family), for the Settings label only: sessions get the alias. */
-export const CLAUDE_MODEL_IDS: Readonly<Record<Exclude<ClaudeModelChoice, 'auto'>, string>> = {
-  fable: 'claude-fable-5-2',
-  opus: 'claude-opus-5-5',
-  sonnet: 'claude-sonnet-5-5',
-};
-
 /**
  * The Antigravity CLI (agy) choices and the `--model` id each passes (agy 1.5.23, https://antigravity.google/docs/models:
  * "gemini-4-neon", "gemini-4-neon-xhigh"). "auto" passes no --model: agy's own default, which is Neon (lothsahn: "For

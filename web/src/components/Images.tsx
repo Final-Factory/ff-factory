@@ -1,10 +1,9 @@
 import { at } from '../base';
 import { useEffect, useMemo, useState } from 'react';
 import { isVideoPath, mentionedPaths } from '../../../shared/imagePaths';
-import type { ImageFile, ImageRef } from '../../../shared/types';
-import { api } from '../api';
-import { attempt, closeLightbox, openLightbox, toast, useStore, type LightboxItem } from '../store';
-import { copyImage, fmtBytes, fmtRelative, useNow } from '../util';
+import type { ImageRef } from '../../../shared/types';
+import { closeLightbox, openLightbox, toast, useStore, type LightboxItem } from '../store';
+import { copyImage } from '../util';
 import { Icon } from './ui';
 
 /** Where an image file lives, for /api/image: a session's, sandbox's or machine's folders. */
@@ -197,65 +196,6 @@ export function Lightbox() {
             <Icon name="chevron" size={22} />
           </button>
         )}
-      </div>
-    </div>
-  );
-}
-
-/** The recent images agents left in a sandbox or on a machine (Assets/Screenshots, specs/proofs, Logs, …). */
-export function ScreenshotsDrawer({ place, title, onClose }: { place: { sandbox: string } | { machine: string }; title: string; onClose: () => void }) {
-  const now = useNow();
-  const [files, setFiles] = useState<ImageFile[] | null>(null);
-  const [loading, setLoading] = useState(false);
-  const load = async () => {
-    setLoading(true);
-    const r = await attempt(api.screenshots(place));
-    setLoading(false);
-    setFiles(r ?? []);
-  };
-  useEffect(() => {
-    void load();
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && !document.querySelector('.lightbox') && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-  const items = (files ?? []).map((f) => ({ src: fileUrl(place, f.path), name: baseName(f.path), video: isVideoPath(f.path) }));
-  return (
-    <div className="overlay overlay-drawer" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="drawer" role="dialog" aria-modal>
-        <header className="drawer-head">
-          <Icon name="image" />
-          <span className="ellipsis">
-            Screenshots and videos · <span className="accent">{title}</span>
-          </span>
-          <div className="spacer" />
-          <button className="btn btn-ghost btn-icon" onClick={load} title="Refresh" aria-label="Refresh">
-            {loading ? <span className="spinner" /> : <Icon name="refresh" />}
-          </button>
-          <button className="btn btn-ghost btn-icon" onClick={onClose} aria-label="Close">
-            <Icon name="x" />
-          </button>
-        </header>
-        <div className="gallery">
-          {files === null && <p className="dim">Loading…</p>}
-          {files?.length === 0 && <p className="dim">No images or videos yet in Assets/Screenshots, Screenshots, specs/*/proofs, Logs or Temp/Screenshots.</p>}
-          {files?.map((f, i) => (
-            <button key={f.path} className="gallery-item" title={f.path} onClick={() => openLightbox(items, i)}>
-              {items[i].video ? (
-                <span className="gallery-video">
-                  <video src={posterSrc(items[i].src)} muted playsInline preload="metadata" />
-                  <Icon name="play" size={22} />
-                </span>
-              ) : (
-                <img src={items[i].src} alt={items[i].name} loading="lazy" />
-              )}
-              <span className="gallery-cap ellipsis">{items[i].name}</span>
-              <span className="gallery-meta dim">
-                {fmtRelative(f.mtime, now)} · {fmtBytes(f.size)}
-              </span>
-            </button>
-          ))}
-        </div>
       </div>
     </div>
   );

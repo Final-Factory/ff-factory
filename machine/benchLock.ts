@@ -120,18 +120,6 @@ export function readWorkBars(root: string | undefined): WorkBars | undefined {
   }
 }
 
-/** w9771: this machine's no_timed_runs mark in priorities.json, or undefined. */
-export function readNoTimedRuns(root: string | undefined): NoTimedRuns | undefined {
-  if (!root) return undefined;
-  try {
-    const d = JSON.parse(fs.readFileSync(path.join(benchQueueDir(benchLockDir(root)), 'priorities.json'), 'utf8')) as { no_timed_runs?: NoTimedRuns };
-    const n = d.no_timed_runs;
-    return n && typeof n.why === 'string' && n.why.trim() ? { why: n.why, elsewhere: Array.isArray(n.elsewhere) ? n.elsewhere.map(String) : [] } : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /** w9771: a refused exclusive bench-lock attempt for one worker session, kept in <root>/daemon/bench.queue/refusals.json. */
 export interface BenchRefusalMark {
   at: string;

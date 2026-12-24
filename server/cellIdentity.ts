@@ -27,9 +27,6 @@ export const NONCE_KEEP_MS = 60_000;
 export type Reach = 'tailnet' | 'funnel' | 'outside';
 const REACHES: readonly string[] = ['tailnet', 'funnel', 'outside'];
 
-/** The signed headers; the proxy strips any the client sent. */
-export const SIGNED_HEADERS = ['x-ff-user', 'x-ff-ts', 'x-ff-nonce', 'x-ff-reach', 'x-ff-sig', 'x-ff-peer'] as const;
-
 /** The client's address as the hub saw it (x-ff-peer, S2a review L3): an IPv4 or IPv6 address, nothing else. */
 const PEER = /^[0-9A-Fa-f.:]{2,45}$/;
 

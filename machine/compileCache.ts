@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { pinnedSccacheReady, sccacheLayout } from '../server/agentSccache.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from './compileCachePorts.ts';

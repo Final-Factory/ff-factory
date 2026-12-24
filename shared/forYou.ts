@@ -5,8 +5,6 @@
  * FF Factory keeps it (SessionInfo.forYou) in the bubble over the person's message box, beside other people's messages,
  * until the person replies to it, the orchestrator closes it (close_question) after their answer, or they clear it.
  */
-export const FOR_YOU_MARK = '[for you]';
-
 /** At most this many wait in one chat: the oldest go first. */
 export const FOR_YOU_KEPT = 12;
 

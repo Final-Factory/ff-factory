@@ -42,7 +42,6 @@
 //   Linux and a Mac a pid is ended only if a re-read just before the kill shows the same process (pid, parent, start time;
 //   w5766); and on Linux the kernel's own action (an OOM kill, a refused fork) is reported but never followed by a kill of ours.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

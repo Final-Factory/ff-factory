@@ -171,8 +171,6 @@ export function reachOf(req: Pick<http.IncomingMessage, 'headers' | 'socket'>): 
 export const NO_LOGIN = { status: 401, body: { error: 'login required' } } as const;
 export const NO_KEY = { status: 401, body: { error: 'API key required' } } as const;
 export const NO_PROJECT = { status: 404, body: { error: 'no such project' } } as const;
-/** What a cell answers a bad machine credential with (index.ts's /machine HTTP routes, machines.ts's upgrade). */
-export const NO_MACHINE = { status: 401, body: { error: 'a valid machine token is required' } } as const;
 /** A cell that does not answer, or answers what the hub will not pass on; it names no project (S2a review, L2). */
 const NOT_REACHABLE = { error: 'the project is not reachable' } as const;
 /**
