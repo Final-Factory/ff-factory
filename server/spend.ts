@@ -466,7 +466,7 @@ export class SpendStore {
     this.turnDir = path.join(dataDir, TURN_LOG_DIR);
     const file = path.join(dataDir, 'spend.json');
     this.path = file;
-    this.file = new SnapshotFile(file, () => JSON.stringify(this.persisted()), SAVE, () => this.persistedSliced());
+    this.file = new SnapshotFile(file, () => JSON.stringify(this.persisted()), SAVE, () => this.persistedSlicedPieces());
     const f = readJsonDurable<SpendFile>(file, { check: checkObject });
     for (const r of Object.values(f?.requests ?? {})) this.requests.set(r.id, r);
     for (const s of Object.values(f?.sessions ?? {})) this.sessions.set(s.id, s);
@@ -492,12 +492,18 @@ export class SpendStore {
     return { ...(this.backfill ? { backfill: this.backfill } : {}), ...(this.backfillNone.size ? { backfillNone: [...this.backfillNone] } : {}) };
   }
 
+  /** JSON.stringify(this.persisted()), byte for byte, a request or session at a time (w3855). */
+  private async persistedSliced(sliceMs = STRINGIFY_SLICE_MS): Promise<string> {
+    const pieces = await this.persistedSlicedPieces(sliceMs);
+    return Buffer.concat(pieces.map((p) => (typeof p === 'string' ? Buffer.from(p, 'utf8') : p))).toString('utf8');
+  }
+
   /**
-   * JSON.stringify(this.persisted()), byte for byte, a request or session at a time (w3855), reusing cached UTF-8
-   * Buffers for unchanged entries (w10825) so background spend.json writes skip persistRequest/persistSession and
+   * JSON.stringify(this.persisted()) as streamed UTF-8 pieces, a request or session at a time (w3855), reusing cached
+   * UTF-8 Buffers for unchanged entries (w10825) so background spend.json writes skip persistRequest/persistSession and
    * JSON.stringify/utf8Write on ~25k historical records.
    */
-  private async persistedSliced(sliceMs = STRINGIFY_SLICE_MS): Promise<(string | Buffer)[]> {
+  private async persistedSlicedPieces(sliceMs = STRINGIFY_SLICE_MS): Promise<(string | Buffer)[]> {
     const indexKey = (k: string) => /^(0|[1-9]\d*)$/.test(k) && Number(k) < 4294967295;
     const BUF_COMMA = Buffer.from(',', 'utf8');
     const out: (string | Buffer)[] = ['{"version":1,"requests":{'];

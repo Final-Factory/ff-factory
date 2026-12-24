@@ -198,11 +198,11 @@ test('w10825: SpendStore background save writes valid JSON matching persisted()'
     spend.sessions.set('s1', { id: 's1', role: 'worker', total: tok(), estimated: tok(), models: { m: tok() }, cats: { worker: tok() }, requests: { w1: 0.12345 }, turns: 1 } as never);
     spend.flush();
     const syncText = fs.readFileSync(path.join(dir, 'spend.json'), 'utf8');
-    // Force async write via private persistedSliced check
-    const asyncPieces = await (spend as unknown as { persistedSliced(): Promise<(string | Buffer)[]> }).persistedSliced();
+    // Force async write via private persistedSlicedPieces check
+    const asyncPieces = await (spend as unknown as { persistedSlicedPieces(): Promise<(string | Buffer)[]> }).persistedSlicedPieces();
     assert.equal(piecesToString(asyncPieces), syncText);
     // Second call hits cache and still matches byte-for-byte
-    const asyncPieces2 = await (spend as unknown as { persistedSliced(): Promise<(string | Buffer)[]> }).persistedSliced();
+    const asyncPieces2 = await (spend as unknown as { persistedSlicedPieces(): Promise<(string | Buffer)[]> }).persistedSlicedPieces();
     assert.equal(piecesToString(asyncPieces2), syncText);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

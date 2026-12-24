@@ -256,7 +256,7 @@ export class Store {
    * personal orchestrator's replies (server/reviewMedia.ts inlineReviewMedia). The model's own conversation is unchanged.
    */
   assistantText?: (sessionId: string, text: string) => string;
-  /** w10825: open work items (WORK_OPEN), kept in sync with `work` so placement/blockerWatch avoid scanning closed history. */
+  /** w10825: open and stalled (non-closed) work items, kept in sync with `work` so placement/blockerWatch avoid scanning closed history. */
   readonly openWork = new Map<string, WorkItem>();
   /** w10825: per-item revision counter bumped on every work.set, for page-connect hash caching. */
   readonly workItemRevs = new Map<string, number>();
@@ -318,7 +318,7 @@ export class Store {
       (id, w, prev) => {
         this.workBufCache.delete(id);
         this.workItemRevs.set(id, (this.workItemRevs.get(id) ?? 0) + 1);
-        if (WORK_OPEN_SET.has(w.status)) this.openWork.set(id, w);
+        if (WORK_OPEN_SET.has(w.status) || w.status === 'stalled') this.openWork.set(id, w);
         else this.openWork.delete(id);
         if (prev?.mergedInto && prev.mergedInto !== w.mergedInto) {
           const oldSet = this.mergedByTarget.get(prev.mergedInto);

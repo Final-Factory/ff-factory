@@ -9705,7 +9705,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       };
       for (const id of this.store.activeSessions.keys()) add(id);
       for (const id of this.sessions.queuedSessionIds()) add(id);
-      for (const w of this.store.openWork.values()) for (const id of w.sessionIds) add(id);
+      for (const w of this.store.openWork.values()) if (isOpen(w)) for (const id of w.sessionIds) add(id);
     }
     const mem = this.hostMem();
     // w1863: the legs requests hold for named computers (decide_work queue with needs beside the request's own worker).
