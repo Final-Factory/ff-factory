@@ -258,6 +258,7 @@ test('w6728 N3: past the day\'s lines only the count grows, not the set of flagg
   await flush();
   assert.ok(lines.some((l) => l.startsWith('read log: 50 more reads outside the work folder on 2026-11-27')), lines.slice(-3).join('\\n'));
   r.stop();
+  await r.flushed(); // a line still being written would hold the folder (EPERM on Windows)
   fs.rmSync(appDir, { recursive: true, force: true });
 });
 
@@ -361,6 +362,7 @@ test('w6599: the daemon uses the elevated helper through its client when it says
   }
   assert.match(lines.at(-1)!, /closed its pipe 3 times in a row within ten minutes of starting; tried again in an hour/, lines.join('\n'));
   r.stop();
+  await r.flushed(); // a line still being written would hold the folder (EPERM on Windows)
   fs.rmSync(appDir, { recursive: true, force: true });
 });
 
@@ -449,6 +451,7 @@ test('w7351: an elevated helper that says hello but never ready is let go and tr
   await new Promise((res) => setTimeout(res, 250));
   assert.ok(!lines.some((l) => l.includes('off for now')), lines.join('\n'));
   r.stop();
+  await r.flushed(); // a line still being written would hold the folder (EPERM on Windows)
   fs.rmSync(appDir, { recursive: true, force: true });
 });
 
@@ -476,6 +479,7 @@ test('w7029: a helper that drops after a steady run starts the drop count again;
   await leg(1000);
   assert.match(await leg(1000), /3 times in a row within ten minutes of starting; tried again in an hour/);
   r.stop();
+  await r.flushed(); // a line still being written would hold the folder (EPERM on Windows)
   fs.rmSync(appDir, { recursive: true, force: true });
 });
 
@@ -678,7 +682,8 @@ test('w7025: on Linux the daemon speaks to the root unit over its socket: the al
   t.after(() => r.stop());
   assert.equal(r.enabled, true);
   r.start();
-  await flush();
+  // a real socket: a busy machine can take longer than flush's 20 ms
+  for (const end = Date.now() + 5000; Date.now() < end && u.sent.at(-1) !== 'roots 100:1000'; ) await flush();
   assert.ok(u.sent.includes('allow /usr') && u.sent.includes('exact /') && u.sent.includes('work /home/ben/ffw'), u.sent.join('\n'));
   assert.equal(u.sent.at(-1), 'roots 100:1000');
   u.say({ event: 'ready' });
