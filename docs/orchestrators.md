@@ -99,6 +99,13 @@ that has to write it to the prompt cache pays the write price on all of it. So i
   brief keeps one line per topic: the gist that must hold without reading it, the w-numbers, and when to read it. The
   topic's text binds like the brief.
 - **No duplication.** A rule lives in one place: the brief, or the description of the tool it is about.
+- **Short lookups (w10887).** What a coordinator reads between two compactions sets how often it compacts, and three
+  lookups were a large part of it (measured 2026-12-24: `list_work` with an id 26-36% of the growth, at 4,700-7,000 tokens a
+  call; `list_machines` about 11,000 a call; `system_status` up to 17,900). `list_work` with an id now prints each worker's
+  newest report whole and its older ones in a line each (how it opened, what it left open); `full_log: true` prints them all.
+  A worker's `read_work` is unchanged. `list_machines` names a machine's setup warnings and leaves out their text;
+  `machine: "<id>"` prints one machine whole, `detail` every one. `system_status` takes `part`: `capacity`, `load` or
+  `accounts`.
 
 Measured on the API with each coordinator's own options and no conversation (Opus, the first call's input tokens,
 `scripts/coordinatorContext.ts` builds them; Claude Code's preset and its file tools are about 5,500 of each):
@@ -512,7 +519,8 @@ when Ben or lothsahn asks for a quick or urgent release. The nightly lab's
 machine is Lothsahn's choice (`intake.nightly.run`); its run is not declared as a build by itself.
 
 `start_agent` refuses a request with a strong overlap still in flight (a commit only informs), or one that already has a
-live worker, unless `override_duplicate` says what is different. `work_id` is the dispatcher's alone. A worker started
+live worker: `override_duplicate` says what is different from the other request, `another_worker` why this request needs one
+more worker (w10922; neither covers for the other). `work_id` is the dispatcher's alone. A worker started
 for a request runs for the person who filed it, on their account. The requester's orchestrator can add a note (which
 answers a question), change the priority, close the request, or reopen it within 7 days (`update_work`).
 
@@ -878,10 +886,15 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
    - **One start of a request at a time** (w2548, `Agents.startUnderWay`, `Agents.workersOn`): `start_agent` with a work_id
      is refused while FF Factory's own timed leg start (w2055) or another `start_agent` is starting it ("w2547 is being
      started already: FF Factory is starting it itself on lothdesktop now"), override or not, and without
-     `override_duplicate` while it has a worker, one just started included (its status reads "stopped" until its process
+     `another_worker` while it has a worker, one just started included (its status reads "stopped" until its process
      runs, while its brief waits on an attachment's download or a held pool: the miss of 2026-10-29). Each start holds the
      request from its checks until its worker is linked and checks again after its one wait (the sandbox hand-over), in the
      same run as the start, and the timing order's pass skips a request a `start_agent` holds or that has a worker.
+     Auto-dispatch, a room move and a new session in a worker's sandbox hold it the same way (w10922, `claimStart`), taken
+     before any slow step (a light folder, attachments) and let go when the start ends or fails; it lives in memory, so a
+     portal restart leaves none behind. `override_duplicate` covers other requests only: on 2026-12-24 one given for an
+     overlap let a second worker onto w10842 three seconds after auto-dispatch's. The second check refuses a worker that came
+     while the start waited, whatever was passed.
    - **A busy sandbox's branch never moves for new work** (w1607: w1602's `extra_agent` start switched beast/slot1 under
      w1440's Unity batch build). Busy is a worker there mid-turn, between turns with a background job (a build, a test,
      a bench: "Working: … between turns"), or a timed run from its folder holding the machine's bench lock
@@ -3782,8 +3795,8 @@ made itself is signed in (`Auth.actAs`).
 
 Examples, as Ben's orchestrator calls them on his words:
 
-- Lend his Claude sign-in to Wingman (Vault, "Your Claude sign-in in your projects"):
-  `portal_action {method: "PUT", path: "/api/vault/lending", body: {project: "wingman", on: true}}`.
+- Leave Wingman out of his Claude and Google sign-ins (Vault, "Your Claude and Google sign-ins in the projects"; on by default):
+  `portal_action {method: "PUT", path: "/api/vault/lending", body: {project: "wingman", on: false}}`.
 - Kyle's set-password link (Projects & People, "Link"): `portal_action {method: "POST", path: "/api/admin/people/kyled/link"}`.
 - A new login on Wingman: `portal_action {method: "POST", path: "/api/admin/people", body: {username: "...", displayName: "...", projects: {wingman: "member"}}}`.
 

@@ -17,7 +17,7 @@ import { clonesIn } from './moveRescue.ts';
  * a kept git folder rules out.
  */
 export type PausedClonesMode = 'off' | 'warn' | 'on';
-export const PAUSED_CLONES_DEFAULT: PausedClonesMode = 'warn';
+export const PAUSED_CLONES_DEFAULT: PausedClonesMode = 'on';
 /** Unused this long, or this long while the disk is low, before its files go. */
 export const PAUSED_CLONE_MS = 6 * 3600_000;
 export const PAUSED_CLONE_LOW_MS = 3600_000;
@@ -25,7 +25,7 @@ export const PAUSED_CLONE_LOW_MS = 3600_000;
 export const PAUSED_CLONE_MIN_BYTES = 50e6;
 export const CLONE_NOTE = 'FF-CLONE-FILES-REMOVED.md';
 
-/** daemon.json `pausedClonesMode`: "on" removes, "warn" only logs, "off" does neither (the way back). A value it does not know is "warn". */
+/** daemon.json `pausedClonesMode`: "on" removes, "warn" only logs, "off" does neither (the way back). Unset is "on". A value it does not know is "warn". */
 export function pausedClonesMode(v: unknown): PausedClonesMode {
   if (v === undefined) return PAUSED_CLONES_DEFAULT;
   const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
@@ -66,15 +66,29 @@ export function trulyWithin(dir: string, root: string): boolean {
 
 /** When the clone was last used: its git folder's own files and its first level. Reading a clone's state writes none of them. */
 export function lastUsed(dir: string): number {
-  const at = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false })?.mtimeMs ?? 0;
   const g = path.join(dir, '.git');
-  return Math.max(at(dir), ...['index', 'HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'config', path.join('logs', 'HEAD')].map((f) => at(path.join(g, f))), ...fs.readdirSync(dir).map((n) => at(path.join(dir, n))));
+  // A worktree's `.git` is a file: nothing is under it to look at, and the judge says so in its own words.
+  const inGit = !!fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory();
+  const at = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  return Math.max(at(dir), ...(inGit ? ['index', 'HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'config', path.join('logs', 'HEAD')] : []).map((f) => at(path.join(g, f))), ...fs.readdirSync(dir).map((n) => at(path.join(dir, n))));
+}
+
+/** A link in the git folder, or in its `info`, where this rule and closedCloneRescue.ts write: what it leads to is not theirs. */
+function linkWhy(dir: string): string | undefined {
+  const g = path.join(dir, '.git');
+  for (const f of [g, path.join(g, 'info')]) {
+    const l = fs.existsSync(f) && fs.lstatSync(f).isDirectory() ? fs.readdirSync(f, { withFileTypes: true }).find((e) => e.isSymbolicLink()) : undefined;
+    if (l) return `a file or folder in its git folder is a link (${l.name})`;
+  }
+  return undefined;
 }
 
 /** What about the clone's own make-up keeps it, whatever is in it: a linked git folder, worktrees, submodules, an operation under way. */
 export function structureWhy(dir: string): string | undefined {
   const g = path.join(dir, '.git');
   if (!fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory()) return 'it is a worktree of another clone, or its git folder is a link';
+  const link = linkWhy(dir);
+  if (link) return link;
   if (fs.existsSync(path.join(g, 'worktrees')) && fs.readdirSync(path.join(g, 'worktrees')).length) return 'it has worktrees of its own';
   if (fs.existsSync(path.join(g, 'modules'))) return 'it has submodules';
   const busy = UNDER_WAY.find((f) => fs.existsSync(path.join(g, f)));
@@ -92,13 +106,86 @@ export async function lookWhy(dir: string): Promise<string | undefined> {
   return hidden ? `git was told to look away from a file, or one is unmerged (${hidden})` : undefined;
 }
 
+/** A file as this daemon's git would check it out now. The git fence decodes as UTF-8, so the file is read the same way. */
+const checkedOut = (dir: string, file: string) =>
+  new Promise<string>((resolve, reject) =>
+    gitExecFile(['--no-optional-locks', '-C', dir, 'cat-file', '--filters', `:${file}`], { encoding: 'utf8', timeout: 60_000, windowsHide: true, maxBuffer: 256 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out)))),
+  );
+
+/** Each file named with the git filter its attributes give it, those without one left out. */
+async function filtersOf(dir: string, files: readonly string[]): Promise<Map<string, string>> {
+  // path, "filter", value, each ended by a NUL
+  const attrs = files.length ? (await git(dir, ['check-attr', '-z', '--stdin', 'filter'], 5 * 60_000, files.map((f) => `${f}\0`).join(''))).split('\0') : [];
+  const filters = new Map<string, string>();
+  for (let i = 0; i + 2 < attrs.length; i += 3) if (!/^(?:unspecified|unset)$/.test(attrs[i + 2]!)) filters.set(attrs[i]!, attrs[i + 2]!);
+  return filters;
+}
+
+/**
+ * A filter of its own on any file, tracked or not: one that strips on commit (nbstripout) leaves git with less than the file holds,
+ * and git status calls that unchanged. LFS keeps the whole file. Nor does git hold a binary file that its attributes call text (the
+ * game's `*.asset eol=lf` over a baked LightingData.asset): each CR LF in it went into git as LF.
+ */
+export async function filterWhy(dir: string): Promise<string | undefined> {
+  const files = (await git(dir, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], 5 * 60_000)).split('\0').filter(Boolean);
+  const own = [...(await filtersOf(dir, files))].find(([, f]) => f !== 'lfs');
+  if (own) return `a git filter (${own[1]}) stands between its files and git, which may not hold all that is in them (${own[0]})`;
+  for (const l of (await git(dir, ['ls-files', '-z', '--eol', '--cached', '--others', '--exclude-standard'], 5 * 60_000)).split('\0')) {
+    // "i/-text w/-text attr/text eol=lf<tab>path": binary on disk, and text for sure by its attributes (text=auto leaves binary alone).
+    const file = /^i\/\S* +w\/-text +attr\/text(?: [^\t]*)?\t([\s\S]+)$/.exec(l)?.[1];
+    if (file && (await fs.promises.readFile(path.join(dir, file))).includes('\r\n')) return `git turns line endings in a binary file, so it does not hold it as it is (${file})`;
+  }
+  return undefined;
+}
+
+/**
+ * Why the daemon could not put the files back as they are, from the clone alone. LFS files left as pointers (GIT_LFS_SKIP_SMUDGE,
+ * which no clone remembers) would come back whole, and ones whose content is not in the git folder need the network. And the
+ * daemon's git may turn line endings another way than the worker's own (core.autocrlf), or be kept from running git-lfs
+ * (an `lfs.url`, server/safeGit.ts): the smallest file of each kind is compared, and the smallest LFS file.
+ */
+export async function otherBackWhy(dir: string): Promise<string | undefined> {
+  const own = await filterWhy(dir);
+  if (own) return own;
+  const lfs = (await git(dir, ['ls-files', '-s', '-z', '--', ':(attr:filter=lfs)'])).split('\0').filter(Boolean).map((l) => ({ blob: l.split(' ')[1]!, file: l.slice(l.indexOf('\t') + 1) }));
+  if (lfs.length) {
+    // git-lfs leaves the files these name as pointers when it checks out, though their worker may have fetched them by hand.
+    const lfsconfig = fs.existsSync(path.join(dir, '.lfsconfig')) ? await git(dir, ['config', '-f', path.join(dir, '.lfsconfig'), '--list']) : '';
+    if (/^lfs\.fetch(?:in|ex)clude=./im.test(`${lfsconfig}\n${await git(dir, ['config', '--list'])}`)) return 'its git settings leave some LFS files out (lfs.fetchinclude or lfs.fetchexclude)';
+    const oids = [...(await git(dir, ['cat-file', '--batch'], 5 * 60_000, lfs.map((f) => `${f.blob}\n`).join(''))).matchAll(/^oid sha256:([0-9a-f]{64})$/gm)].map((m) => m[1]!);
+    if (oids.length !== lfs.length || oids.some((o) => !fs.existsSync(path.join(dir, '.git', 'lfs', 'objects', o.slice(0, 2), o.slice(2, 4), o)))) return 'not all of its LFS files are in its git folder';
+    for (const { file } of lfs) {
+      const p = path.join(dir, file);
+      if (fs.statSync(p).size < 1024 && fs.readFileSync(p, 'latin1').startsWith('version https://git-lfs')) return `its LFS files are not checked out (${file})`;
+    }
+  }
+  const eol = (await git(dir, ['ls-files', '--eol', '-z'], 5 * 60_000)).split('\0').filter(Boolean).map((l) => ({ kind: l.slice(0, l.indexOf('\t')), file: l.slice(l.indexOf('\t') + 1) }));
+  const filters = await filtersOf(dir, eol.map((e) => e.file));
+  const smallest = new Map<string, { file: string; size: number }>();
+  for (const { kind, file } of eol) {
+    const filter = filters.get(file);
+    const st = fs.lstatSync(path.join(dir, file), { throwIfNoEntry: false });
+    // An empty file comes out empty whatever a filter does to others.
+    if (!st?.isFile() || !st.size || (!filter && /^i\/(?:-text|none|\s)/.test(kind))) continue;
+    const key = filter ? `filter ${filter}` : kind;
+    if (st.size < (smallest.get(key)?.size ?? Infinity)) smallest.set(key, { file, size: st.size });
+  }
+  for (const { file } of smallest.values()) if ((await checkedOut(dir, file)) !== fs.readFileSync(path.join(dir, file), 'utf8')) return `git here would write its files another way, by its line endings or a filter (${file})`;
+  return undefined;
+}
+
+const sparseFile = (dir: string) => path.join(dir, '.git', 'info', 'sparse-checkout');
+const ourList = (dir: string) => fs.readFileSync(sparseFile(dir), 'utf8').trim() === `/${CLONE_NOTE}`;
+
 /** Why its files stay, or undefined. No work can be lost to the removal; a clone in the middle of an edit is left alone all the same. */
 export async function judgeClone(dir: string): Promise<string | undefined> {
   try {
     const odd = structureWhy(dir) ?? (await lookWhy(dir));
     if (odd) return odd;
+    // A list left from an earlier sparse checkout would make a removal cut short look like the worker's own (putBack).
+    if (fs.existsSync(sparseFile(dir)) && !ourList(dir)) return 'it has a sparse checkout list of its own';
     const changes = lines(await git(dir, ['status', '--porcelain', '--untracked-files=normal']));
-    return changes.length ? `${changes.length} uncommitted change${changes.length === 1 ? '' : 's'}` : undefined;
+    return changes.length ? `${changes.length} uncommitted change${changes.length === 1 ? '' : 's'}` : await otherBackWhy(dir);
   } catch (e) {
     return `its git state could not be read (${reason(e)})`;
   }
@@ -146,7 +233,8 @@ async function takeOut(dir: string, at: Date): Promise<void> {
   try {
     await git(dir, ['sparse-checkout', 'set', '--no-cone', `/${CLONE_NOTE}`], 10 * 60_000);
   } catch (e) {
-    const back = await git(dir, ['sparse-checkout', 'disable'], 10 * 60_000).then(() => true, () => false);
+    // Cut short, git may have taken files its index still counts as there.
+    const back = await filesBack(dir).then(() => true, () => false);
     if (back) fs.rmSync(note, { force: true });
     throw e;
   }
@@ -157,26 +245,68 @@ async function takeOut(dir: string, at: Date): Promise<void> {
  * git's lock and files its index still counts as there: `user` says that no git runs in the clone any more, then the lock goes and
  * the missing files come back too. The clone had no deletion of its own when its files went, and an edited file is never touched.
  */
-export async function restoreFiles(dir: string, user: (dir: string) => Promise<string | undefined>): Promise<void> {
-  await removing.get(norm(dir))?.catch(() => {});
-  const note = path.join(dir, CLONE_NOTE);
-  if (!fs.existsSync(note)) return;
-  const lock = path.join(dir, '.git', 'index.lock');
-  if (fs.existsSync(lock)) {
-    const busy = await user(dir);
-    if (busy) throw new Error(`git may still run in it (${busy.slice(0, 160)})`);
-    fs.rmSync(lock, { force: true });
-  }
+export function restoreFiles(dir: string, user: (dir: string) => Promise<string | undefined>): Promise<void> {
+  const at = norm(dir);
+  const run = restoring.get(at) ?? putBack(dir, user).finally(() => restoring.delete(at));
+  restoring.set(at, run);
+  return run;
+}
+
+/** In the clone's git folder from a restore's begin until every file is back: git's own setting is off long before that. */
+const backBegun = (dir: string) => path.join(dir, '.git', 'ff-files-back-begun');
+
+/** Every tracked file that is not there comes back; one that is there is never touched. */
+async function filesBack(dir: string): Promise<void> {
+  fs.rmSync(backBegun(dir), { force: true });
+  fs.writeFileSync(backBegun(dir), '', { flag: 'wx' });
+  // Its exit code says nothing of files it could not write.
   await git(dir, ['sparse-checkout', 'disable'], 10 * 60_000);
   const gone = await git(dir, ['ls-files', '-d', '-z']);
   if (gone) await git(dir, ['checkout-index', '-z', '--stdin'], 10 * 60_000, gone);
+  const still = (await git(dir, ['ls-files', '-d', '-z'])).split('\0').filter(Boolean);
+  if (still.length) throw new Error(`${still.length} file${still.length === 1 ? ' is' : 's are'} still missing (${still[0]})`);
+  fs.rmSync(backBegun(dir), { force: true });
+}
+
+/** Restores under way: a worker's start and a clean-up pass may ask for the same one. */
+const restoring = new Map<string, Promise<void>>();
+
+async function putBack(dir: string, user: (dir: string) => Promise<string | undefined>): Promise<void> {
+  await removing.get(norm(dir))?.catch(() => {});
+  const note = path.join(dir, CLONE_NOTE);
+  if (!fs.existsSync(note)) return;
+  const link = linkWhy(dir);
+  if (link) throw new Error(link);
+  const locks = ['index.lock', 'config.lock', 'config.worktree.lock', path.join('info', 'sparse-checkout.lock')].map((f) => path.join(dir, '.git', f)).filter((f) => fs.existsSync(f));
+  const cut = locks.length > 0;
+  if (cut) {
+    const busy = await user(dir);
+    if (busy) throw new Error(`git may still run in it (${busy.slice(0, 160)})`);
+    for (const l of locks) fs.rmSync(l, { force: true });
+  }
+  // A git that cannot read the clone must not pass for one that says "nothing to put back": the note is the only sign left.
+  await git(dir, ['rev-parse', '--verify', 'HEAD']);
+  const on = (await git(dir, ['config', '--default', 'false', '--get', 'core.sparseCheckout'])) === 'true';
+  // Its worker may have done it by hand and left the note: then what is missing, or a sparse checkout, is the worker's own doing.
+  // A removal ended early has switched the setting on and may not have written its list yet.
+  const ours = on && (!fs.existsSync(sparseFile(dir)) || ourList(dir));
+  if (ours || cut || fs.existsSync(backBegun(dir))) await filesBack(dir);
   const exclude = readExclude(dir);
   fs.writeFileSync(excludeFile(dir), exclude.split('\n').filter((l) => l !== `/${CLONE_NOTE}`).join('\n'));
   fs.rmSync(note, { force: true });
 }
 
-/** Every clone in a worker's temp folder gets its files back before the worker starts. Answers how many; never throws. */
-export async function restoreClones(session: string, user: (dir: string) => Promise<string | undefined>, log: (line: string) => void): Promise<number> {
+/** Clones whose worker was told once that their files are not back: a pass every few minutes tries again without a word. */
+const told = new Set<string>();
+
+export const cloneMissing = (dir: string, why: string) =>
+  `FF Factory took the checked-out files of your clone ${dir} away while you were stopped, to free disk space, and could not put them back (${why}). They are not deleted from the repository, though git status looks clean: run \`git sparse-checkout disable && rm -f ${CLONE_NOTE}\` in it, and read ${CLONE_NOTE} there if that fails.`;
+
+/**
+ * Every clone in a worker's temp folder gets its files back before the worker starts. Answers how many; never throws. `failed`: to
+ * tell the worker itself, since git shows no missing file.
+ */
+export async function restoreClones(session: string, user: (dir: string) => Promise<string | undefined>, log: (line: string) => void, failed?: (line: string) => void): Promise<number> {
   let n = 0;
   if (!fs.existsSync(session)) return n;
   for (const dir of await clonesIn(session)) {
@@ -184,10 +314,13 @@ export async function restoreClones(session: string, user: (dir: string) => Prom
     try {
       const t = Date.now();
       await restoreFiles(dir, user);
+      told.delete(norm(dir));
       log(`put the checked-out files of ${dir} back for its worker, in ${((Date.now() - t) / 1000).toFixed(1)} s`);
       n++;
     } catch (e) {
       log(`the checked-out files of ${dir} could not be put back (${reason(e)}); ${CLONE_NOTE} in it says how`);
+      if (!told.has(norm(dir))) failed?.(cloneMissing(dir, reason(e)));
+      if (failed) told.add(norm(dir));
     }
   }
   return n;

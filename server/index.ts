@@ -1,5 +1,7 @@
 // First (w5525): everything the portal prints reaches the journal redacted (server/journalRedact.ts).
 import './journalRedactStart.ts';
+// Then (w10982): no reverse DNS lookups in the reports the Claude SDK asks Node for.
+import './reportStart.ts';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -60,6 +62,7 @@ import { Notifier } from './notify.ts';
 import { describeBusy } from './wake.ts';
 import { machineLoadLine, systemStats } from './system.ts';
 import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
+import { standingControlRefusal } from './standing.ts';
 import { ownPath } from './ownPath.ts';
 import { PROJECT_CAP, PROJECT_RESERVE, Projects, cellSecret, type ProjectRecord } from './projects.ts';
 import { CellRequests } from './cellRequests.ts';
@@ -110,7 +113,7 @@ import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
-import { SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
@@ -864,6 +867,8 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
           claudeLending,
           (owner) => vault.lendable(owner),
         );
+        // w10948: the vault cannot be read now, so which entries this cell may know of is unknown: it is told of none.
+        if (!allowedEntries) return undefined;
         const allowedClaudeKeys = allowedEntries
           ? new Set(
               allowedEntries
@@ -2984,32 +2989,39 @@ const refuseLent = (name: string) => {
   if (vault.list().find((e) => e.name === name)?.fromHub) throw new HttpError(409, `${name} is lent by the main portal: rotate, change or remove it on the main portal's Vault page, or stop lending it to this project there`);
 };
 /**
- * w8926: the projects the signed-in person owns that have a cell, each with whether their Claude entries are lent to it,
- * whether that is their own choice or the default, and how many entries go (names only).
+ * w8926, w10948: every project with a cell, whoever owns it (a shared entry goes to all of them, w10805), each with whether
+ * the signed-in person lets their entries go to it, whether that is their choice or the default, and which go (names only).
  */
 const lendingView = (me: string) =>
   projects
     .list()
-    .filter((p) => !p.builtIn && !p.archived && p.cell && auth.roleIn(me, p.id) === 'owner')
-    .map((p) => {
+    .flatMap((p) => {
       const cell = projects.cells().find((c) => c.id === p.id);
+      if (!cell) return [];
       const cellMachines = [...new Set([...Object.keys(p.machines ?? {}), ...(cellProxy?.enrolledMachinesOf(p.id) ?? [])])];
-      const lent = (cell ? lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine, machines: cellMachines, pool: p.pool }, { accounts: () => [{ userId: me }], roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) : []) ?? [];
+      const lent = lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine, machines: cellMachines, pool: p.pool }, { accounts: () => [{ userId: me }], roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) ?? [];
       const choice = claudeLending.choice(me, p.id);
-      return { project: p.id, name: p.name, on: claudeLending.lends(auth, me, p.id), chosen: choice !== undefined, entries: lent.map((e) => e.name) };
+      return { project: p.id, name: p.name, on: claudeLending.lends(me, p.id), chosen: choice !== undefined, entries: lent.map((e) => e.name) };
     });
-route('GET', '/api/vault/lending', async (req) => {
+/** w10948: who chooses where entries go: a portal owner, and anyone else who owns a Claude or Google sign-in here. */
+const requireLender = (req: http.IncomingMessage) => {
+  const me = auth.user(req);
+  if (me && vault.list().some((e) => (LENT_KINDS as readonly string[]).includes(e.kind) && e.owner?.toLowerCase() === me.toLowerCase())) return;
   requireOwner(req);
+};
+route('GET', '/api/vault/lending', async (req) => {
+  requireLender(req);
   if (cfg.cellMode) return { projects: [] };
   return { projects: lendingView(auth.user(req)!) };
 });
 route('PUT', '/api/vault/lending', async (req) => {
-  requireOwner(req);
+  requireLender(req);
   if (cfg.cellMode) throw new HttpError(400, 'a project lends nothing on; its owners choose on the main portal');
   const me = auth.user(req)!;
   const b = await readJson<{ project?: unknown; on?: unknown }>(req, 4 * 1024);
   const project = typeof b.project === 'string' ? b.project : '';
-  if (auth.roleIn(me, project) !== 'owner' || !projects.cells().some((c) => c.id === project)) throw new HttpError(403, 'you lend your Claude entries only to a project with a cell that you own');
+  // w10948: any project, one they hold no role in included: their shared entries go there too (w10805).
+  if (!projects.cells().some((c) => c.id === project)) throw new HttpError(404, 'no project with a cell by that id');
   claudeLending.set(me, project, typeof b.on === 'boolean' ? b.on : undefined);
   console.log(`w8926: ${me} ${typeof b.on === 'boolean' ? (b.on ? 'lends' : 'stopped lending') : 'reset to the default lending of'} their Claude entries ${typeof b.on === 'boolean' ? 'to' : 'for'} ${project}`);
   void cellProxy?.pushAll();
@@ -3027,12 +3039,7 @@ route('PATCH', '/api/vault/([a-z0-9._-]{1,40})', async (req, [name]) => {
   requireOwner(req);
   refuseLent(name);
   const b = await readJson<Record<string, unknown>>(req, 16 * 1024);
-  // w8926: a Claude entry's owner decides where it is lent, so only that owner or the admin gives it to someone else.
-  const was = vault.list().find((e) => e.name === name);
-  const me = auth.user(req);
-  if (was?.kind === 'claude' && typeof b.owner === 'string' && b.owner.trim().toLowerCase() !== (was.owner ?? '').toLowerCase() && was.owner && !(me && (me.toLowerCase() === was.owner.toLowerCase() || auth.isAdmin(me))))
-    throw new HttpError(403, `${name} is ${was.owner}'s Claude sign-in: only ${was.owner} or the admin gives it to someone else`);
-  vault.update(name, {
+  const patch: UpdateInput = {
     ...(typeof b.owner === 'string' ? { owner: b.owner.trim() } : {}),
     ...(typeof b.email === 'string' ? { email: b.email.trim() } : {}),
     ...(b.share !== undefined ? { share: b.share as VaultShare } : {}),
@@ -3043,7 +3050,16 @@ route('PATCH', '/api/vault/([a-z0-9._-]{1,40})', async (req, [name]) => {
     ...(typeof b.appId === 'string' ? { appId: b.appId.trim() } : {}),
     ...(b.appOwners !== undefined ? { appOwners: strings(b.appOwners) ?? [] } : {}),
     ...(typeof b.uninstallOthers === 'boolean' ? { uninstallOthers: b.uninstallOthers } : {}),
-  });
+  };
+  // w8926, w10948: an entry's owner decides whom it serves and where, so only they or the admin change its sharing. An
+  // entry with no owner is the portal's own: any portal owner manages it.
+  const was = vault.list().find((e) => e.name === name);
+  const me = auth.user(req);
+  if (was?.owner && !(me && (me.toLowerCase() === was.owner.toLowerCase() || auth.isAdmin(me)))) {
+    const changes = sharingChanges(was, patch);
+    if (changes.length) throw new HttpError(403, `${name} is ${was.owner}'s: only ${was.owner} or the admin changes its sharing (${changes.join(', ')})`);
+  }
+  vault.update(name, patch);
   vaultChanged();
   return vaultView();
 });
@@ -3722,12 +3738,19 @@ route('POST', '/api/standing/([\\w-]+)', async (req, [id]) => {
   return agents.standing.update(id, patch);
 });
 
-route('DELETE', '/api/standing/([\\w-]+)', async (_r, [id]) => {
+// w8916: removing, stopping, pausing and resuming a standing agent are its owner's or an owner's, as changing it is (w8931).
+const standingOwnerOnly = (req: http.IncomingMessage, id: string) => {
+  const why = standingControlRefusal(agents.standing.list().find((x) => x.id === id), requesterOf(req).userId, auth.userInfo(auth.user(req))?.role);
+  if (why) throw new HttpError(403, why);
+};
+route('DELETE', '/api/standing/([\\w-]+)', async (req, [id]) => {
+  standingOwnerOnly(req, id);
   agents.standing.remove(id);
   return {};
 });
 
 route('POST', '/api/standing/([\\w-]+)/(run|stop|pause|resume)', async (req, [id, action]) => {
+  if (action !== 'run') standingOwnerOnly(req, id);
   const st = agents.standing;
   if (action === 'run') return { note: st.runNow(id, 'manual', undefined, requesterOf(req)) };
   if (action === 'stop') return { note: st.stop(id) };
@@ -3893,7 +3916,13 @@ route('POST', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/switch-branch', async
 
 // ---- machines (docs/machines.md)
 
+// w8916: a computer is added over ssh, redeployed and removed, and its daemon started, stopped or its read fence changed,
+// by an owner only, as adding one with a join code is (requireJoinOwner below); docs/privacy.md "What a member does".
+const requireMachineOwner = (req: http.IncomingMessage) => {
+  if (auth.userInfo(auth.user(req))?.role !== 'owner') throw new HttpError(403, 'only an owner adds, redeploys or removes a computer, or controls its daemon');
+};
 route('POST', '/api/machines', async (req) => {
+  requireMachineOwner(req);
   const b = await readJson<{ id?: string; host?: string; portalUrl?: string; repoPath?: string; appDir?: string; unityEditorRoot?: string; unityPath?: string; tempDir?: string } & Pick<Machine, 'sandboxRoot' | 'maxSandboxes' | 'maxAgentsPerSandbox' | 'maxUnity' | 'diskWarnGB' | 'diskCriticalGB'>>(req);
   return machines.deployMachine({
     id: need(b.id, 'id'),
@@ -3964,6 +3993,7 @@ route('POST', '/api/machines/join', async (req) => {
   };
 });
 route('POST', '/api/machines/([\\w-]+)/redeploy', async (req, [id]) => {
+  requireMachineOwner(req);
   const b = await readJson<{ force?: boolean }>(req);
   const prev = store.machines.get(id.trim().toLowerCase());
   if (prev?.root) {
@@ -3976,6 +4006,7 @@ route('POST', '/api/machines/([\\w-]+)/redeploy', async (req, [id]) => {
 });
 
 route('POST', '/api/machines/([\\w-]+)/daemon', async (req, [id]) => {
+  requireMachineOwner(req);
   const b = await readJson<{ action?: string; force?: boolean }>(req);
   if (b.action !== 'start' && b.action !== 'stop' && b.action !== 'restart' && b.action !== 'read-fence-off' && b.action !== 'read-fence-warn' && b.action !== 'read-fence-on') throw new HttpError(400, 'action must be start, stop, restart, read-fence-off, read-fence-warn or read-fence-on');
   return { note: await machines.controlDaemon(id, b.action, !!b.force) };
@@ -4010,7 +4041,10 @@ route('POST', '/api/machines/([\\w-]+)/label', async (req, [id]) => {
   return machines.setPurpose(id, need(purpose, 'purpose'));
 });
 
-route('DELETE', '/api/machines/([\\w-]+)', async (_r, [id]) => ({ note: await machines.removeMachine(id) }));
+route('DELETE', '/api/machines/([\\w-]+)', async (req, [id]) => {
+  requireMachineOwner(req);
+  return { note: await machines.removeMachine(id) };
+});
 
 // ---- voice input (server/voice.ts, docs/voice.md)
 

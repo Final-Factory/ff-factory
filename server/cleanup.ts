@@ -2,6 +2,7 @@ import { execFileOffThread } from './spawnThread.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gitExecFile } from './safeGit.ts';
 import type { CleanupPolicy } from './config.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from '../shared/types.ts';
@@ -489,9 +490,56 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): 
  */
 const TEST_FIXTURE_DIR = /^(?:w2255|w6998|ff-w3764|ff-finished|ffsb-link|ffsb-gpu-hang|fff-repo-heal|ffw-seed|ff-w8726|ff-w6038|ff-w5616|prepush-sc)-[A-Za-z0-9]{6}$/;
 
+const inSession = (dir: string) => /(.*\/ffa-[\w-]{1,40})\/(.+)$/.exec(norm(dir));
+
+/** A path with every link on its way followed, as far as it exists. */
+function realAsFar(p: string): string {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    const up = path.dirname(p);
+    return up === p ? p : path.join(realAsFar(up), path.basename(p));
+  }
+}
+
+/** Whether a remote's URL is a path inside `top`, links followed. A scheme but file:, `host:path` and a git helper (`ext::`) never are. */
+function remoteInside(dir: string, url: string, top: string): boolean {
+  let p = url;
+  if (/^file:\/\//i.test(url)) {
+    try {
+      p = fileURLToPath(url);
+    } catch {
+      return false;
+    }
+  } else if (/^[^\\/]{2,}:/.test(url)) return false;
+  return norm(realAsFar(path.resolve(dir, p))).startsWith(`${norm(realAsFar(top))}/`);
+}
+
+/**
+ * Who our tests commit as: names at domains no mail goes to (t@t, the reserved example.com and .invalid), and two of their own at
+ * GitHub's. A worker's own commits carry a person's real noreply address.
+ */
+const TEST_WHO = /^(?:[^<>]*<[^<>@\s]+@(?:t|e|(?:[\w-]+\.)*example\.(?:com|org|net)|(?:[\w-]+\.)*(?:invalid|example|test))>|t <t@users\.noreply\.github\.com>|E2E <e2e@users\.noreply\.github\.com>)$/i;
+/** More commits than this are no fixture's. */
+const TEST_COMMITS = 2000;
+
+/**
+ * w10985: a throwaway repository a test left in a worker's `ffa-<session>` folder, whatever its folder is called: it has a remote,
+ * every remote is a path inside that same folder, and every commit it holds, stashes and reflogs included, was written and
+ * committed by a test's identity. One real commit, or one remote elsewhere, and it is a real clone. Throws when git cannot say.
+ */
+async function isTestsOwnClone(dir: string, git: (...a: string[]) => Promise<string>): Promise<boolean> {
+  const top = inSession(dir)?.[1];
+  if (!top) return false;
+  const lines = (s: string) => s.split(/\r?\n/).filter(Boolean);
+  const urls = lines(await git('remote', '-v')).map((l) => l.slice(l.indexOf('\t') + 1).replace(/ \((?:fetch|push)\)(?: \[.*\])?$/, ''));
+  if (!urls.length || !urls.every((u) => remoteInside(dir, u, top))) return false;
+  const who = lines(await git('log', '--all', '--reflog', `--max-count=${TEST_COMMITS + 1}`, '--no-show-signature', '--format=%an <%ae>%n%cn <%ce>'));
+  return who.length > 0 && who.length <= 2 * TEST_COMMITS && who.every((w) => TEST_WHO.test(w));
+}
+
 export function isTestFixtureRepo(dir: string): boolean {
-  const n = norm(dir);
-  const m = /(.*\/ffa-[\w-]{1,40})\/(.+)$/.exec(n);
+  const m = inSession(dir);
   if (!m) return false;
   const sessionRoot = m[1]!;
   const relSegments = m[2]!.split('/');
@@ -514,18 +562,19 @@ export function isTestFixtureRepo(dir: string): boolean {
     if (inRemote) {
       const um = /^url\s*=\s*(.+)$/i.exec(line);
       if (um) {
-        const rawUrl = um[1]!.trim();
-        // Any network scheme (https://, http://, ssh://, git://, etc.) or SCP syntax (git@host:...) is NEVER a local fixture.
-        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawUrl) && !/^file:\/\//i.test(rawUrl)) return false;
-        if (/^[^\\/]+@[^\\/]+:/i.test(rawUrl)) return false;
-        const localPath = /^file:\/\//i.test(rawUrl) ? rawUrl.replace(/^file:\/\//i, '') : path.resolve(dir, rawUrl);
-        if (!norm(localPath).startsWith(sessionRoot + '/')) return false;
+        if (!remoteInside(dir, um[1]!.trim(), sessionRoot)) return false;
       }
     }
   }
   if (/^\s*email\s*=\s*test@example\.com\s*$/im.test(cfg)) return true;
   return relSegments.some((seg) => TEST_FIXTURE_DIR.test(seg));
 }
+
+/**
+ * w10337: in a clone's git folder from before its rescue's push until the clone goes. The push puts its commits on the remote, so
+ * without it a clone kept for what was written meanwhile would look like one with nothing to keep.
+ */
+export const RESCUE_BEGUN = 'ff-rescue-begun';
 
 export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): Promise<string | undefined> {
   if (depth === 0 && isTestFixtureRepo(dir)) return undefined;
@@ -564,11 +613,14 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
       // as above
     }
   }
+  // What a submodule or a clone inside it holds is judged by itself, below.
+  if (work.length && (await isTestsOwnClone(dir, git).catch(() => false))) work.length = 0;
   try {
     work.push(...(await submoduleWorkWhy(dir, unpushedWorkWhy, timeoutMs, depth, true)));
   } catch {
     // as above
   }
+  if (!work.length && fs.existsSync(path.join(dir, '.git', RESCUE_BEGUN))) work.push('a rescue of its work that did not finish');
   return work.length ? work.join(', ') : undefined;
 }
 

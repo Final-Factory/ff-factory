@@ -7061,11 +7061,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       title: clip(r.title, 120),
       brief: clip(r.brief, 8000),
       priority: 'low',
-      relatedIds: [r.from.id],
+      relatedIds: r.from ? [r.from.id] : [],
       keys: [`folder:${r.machine}/${r.folder}`],
-      requestedBy: r.from.requestedBy,
-      ...inheritedPayer(r.from),
-      requesters: [r.from.requestedBy],
+      requestedBy: r.requestedBy,
+      ...(r.from ? inheritedPayer(r.from) : {}),
+      requesters: [r.requestedBy],
       humanAsked: false,
       status: 'new',
       createdAt: now,
@@ -7075,15 +7075,15 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       asks: 0,
       log: [],
       approval: { state: 'approved', by: 'auto', at: now },
-      ...(r.from.repo ? { repo: r.from.repo } : {}),
+      ...(r.from?.repo ? { repo: r.from.repo } : {}),
       needs: 'agent',
       machinePin: { ids: [r.machine], why: `the folder ${r.machine}/${r.folder} is there (w10896)` },
       folderSave: { machine: r.machine, folder: r.folder, mark: r.mark, session: r.session },
       ...(r.untrusted ? { source: { kind: 'folder-save', untrusted: true, channel: 'unsaved agent folder' } } : {}),
     };
-    this.stamp(w, `filed by FF Factory (w10896): ${r.machine}/${r.folder} holds unsaved work of ${r.from.id}`);
+    this.stamp(w, `filed by FF Factory (w10896): ${r.machine}/${r.folder} holds unsaved work of ${r.from?.id ?? `worker ${r.session}`}`);
     this.store.putWork(w);
-    this.noteOnWork(r.from, `${w.id} was filed to save or drop what its worker ${r.session} left in ${r.machine}/${r.folder} (w10896)`);
+    if (r.from) this.noteOnWork(r.from, `${w.id} was filed to save or drop what its worker ${r.session} left in ${r.machine}/${r.folder} (w10896)`);
     this.dispatchOrGather(w, 'work_request', w.requestedBy, requestNotice(w, []));
     return w;
   }

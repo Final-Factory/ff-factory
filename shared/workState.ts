@@ -951,7 +951,7 @@ function queueWaitOf(s: SessionInfo, f: Pick<WorkLiveFacts, 'queueWaits'>, edito
   if (own || !editor) return own;
   const [m, slot] = (s.machineId ?? '').split('/').map((x) => x.trim().toLowerCase());
   const sandbox = (s.machineSandbox ?? slot)?.trim().toLowerCase();
-  const queued = m && sandbox ? waits.find((q) => q.kind === 'editor' && q.machine.toLowerCase() === m && q.sandbox?.toLowerCase() === sandbox) : undefined;
+  const queued = m && sandbox ? waits.find((q) => (q.kind === 'editor' || q.kind === 'memory') && q.machine.toLowerCase() === m && q.sandbox?.toLowerCase() === sandbox) : undefined;
   if (queued) return queued;
   // Its editor start was refused for want of a slot (SessionInfo.editorRefused), and its machine still has none free.
   const r = s.editorRefused;
@@ -961,6 +961,10 @@ function queueWaitOf(s: SessionInfo, f: Pick<WorkLiveFacts, 'queueWaits'>, edito
 
 /** Blocked on a queue (w1949): "Blocked on the exclusive bench lock on lothdesktop (held by w1908 / t00000911, 2 ahead in queue)". */
 function queueLive(s: SessionInfo, q: QueueWait): WorkLive {
+  // w10901: a computer without memory for its editor is a computer without room, so Queued, never Blocked
+  if (q.kind === 'memory') {
+    return { state: 'queued', why: `its sandbox ${q.sandbox}'s editor waits for memory on ${q.machine}: ${q.what}; it starts by itself once it fits, and ${s.id}'s check-in brings it back`, waitsOn: [q.on] };
+  }
   const back = 'it shows Working again by itself once';
   const why =
     q.kind === 'slot'

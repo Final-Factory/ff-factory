@@ -547,6 +547,8 @@ export interface PlaceAgainDeps {
    * agent-only worker resumes in its own light folder there, or moves into a new one from a game sandbox. Unset: seatFor.
    */
   light?: (machineId: string) => boolean;
+  /** Why nothing may start on the computer (a hold, a pause, a drain): the sweep deletes and retires no light folder there meanwhile (w10896). */
+  held?: (machineId: string) => string | undefined;
   makeLight?: (machineId: string, why: string) => Promise<MachineSandbox>;
   /** w5924: delete an empty light folder (MachineManager.deleteLightFolder); its daemon refuses one that holds unpushed work. */
   dropLight?: (machineId: string, id: string) => Promise<unknown>;
@@ -1395,6 +1397,7 @@ export class PlaceAgain {
     const savingOf = this.d.lightSaving?.();
     for (const m of this.d.machines()) {
       if (!this.d.online(m.id) || !this.d.light?.(m.id)) continue;
+      const held = !!this.d.held?.(m.id);
       for (const sb of m.sandboxes ?? []) {
         if (!isLight(sb) || sb.status !== 'ready') continue;
         const key = `${m.id}/${sb.id}`;
@@ -1428,6 +1431,8 @@ export class PlaceAgain {
           s.placeReleased = { at: new Date(now).toISOString(), sandbox: sb.id, branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' };
           this.d.save(s);
         }
+        // Marked above all the same: a hold can outlast its closed requests' week in the ledger, and a worker with none left counts as busy.
+        if (held) continue;
         if (cleared) this.clearedTried.set(key, cleared);
         this.dropping.add(key);
         did.push(`deleting the light agent folder ${key}: ${here.length ? `its worker${here.length > 1 ? 's' : ''} ${here.map((s) => s.id).join(', ')} stopped with ${here.length > 1 ? 'their' : 'its'} work over` : 'no worker is in it'}${left.length ? `, or left it earlier with work open elsewhere (${left.map((s) => s.id).join(', ')}; lightSweepLeft "on", w6993)` : ''} (w5924)`);
@@ -1455,7 +1460,7 @@ export class PlaceAgain {
           });
         this.pending.add(p);
       }
-      this.lightRetire(m, (id) => sessionsIn(m.id, id), did);
+      if (!held) this.lightRetire(m, (id) => sessionsIn(m.id, id), did);
     }
   }
 
