@@ -55,3 +55,18 @@ test('w10983: a removed machine is not sent, a change made while sending is, and
   await turns(() => sent.length >= 3);
   assert.equal(sent[2], 'later:later');
 });
+
+test('w10983: a view built before a machine changed, or before a newer one was sent, is known to be old', async () => {
+  const sent: string[] = [];
+  const s = new MachineSends((m) => sent.push(m.id), 0);
+  s.add(machine('a'));
+  const before = s.seq;
+  assert.equal(s.movedSince('a', before), false);
+  assert.equal(s.movedSince('b', before), false);
+  s.add(machine('b'));
+  assert.equal(s.movedSince('b', before), true);
+  assert.equal(s.movedSince('a', before), false);
+  await turns(() => sent.length === 2);
+  assert.equal(s.movedSince('a', before), true, 'sent to the open pages, which a page opening then missed');
+  assert.equal(s.movedSince('a', s.seq), false);
+});
