@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isLink } from '../server/fsLink.ts';
 import { removeTree } from '../server/proc.ts';
 import { lightNumber } from '../server/lightCap.ts';
 import { workerHomeDir } from '../server/workerIsolation.ts';
@@ -13,6 +14,7 @@ import { isLightId } from './lightFolders.ts';
  * worker home, its Claude home and its mailboxes are named after its number, not inside it.
  *
  * - Its tool caches (`cache/slots/agentN`) go with every deleted folder: a number used again starts with fresh ones.
+ *   Renamed under a name of our own: slotCaches.ts's `.ff-gone-` folders may still be merging into the shared caches.
  * - All the rest goes for a number above the computer's limit, which is not meant to be used again. At or below it the homes
  *   stay for the next worker of that number.
  *
@@ -30,6 +32,8 @@ export interface LeavingsOptions {
   folderThere: (id: string) => boolean | undefined;
   /** Whether anything still runs, starts or closes under `id`. */
   inUse: (id: string) => boolean;
+  /** Why no number can be judged unused now (an agent runs whose folder is not known). */
+  blocked?: () => string | undefined;
   /** Whether what session `short` (its id's start) left running is still to be found through its mailbox. */
   sessionKept: (short: string) => boolean;
   remove?: (dir: string) => Promise<unknown>;
@@ -47,12 +51,13 @@ export interface LeavingsPass {
   kept: Leaving[];
 }
 
-const GONE = /^\.ff-gone-agent\d{1,3}-\d+$/;
+const LEFT = /^\.ff-left-agent\d{1,3}-\d+$/;
 /** What a worker home holds that its next start makes again (workerIsolation.ts), or a tool's own state. */
 const HOME_MADE = new Set(['.claude', '.config', '.gitconfig', '.local', '.npmrc', '.npm', '.cache', '.codex', '.gemini', '.ff-factory', '.unity-mcp', '.DS_Store', 'Library', 'AppData']);
 /** Folders of a home that hold a worker's own words: sessions and plans. */
-const HOME_WORDS = ['.claude/projects', '.claude/plans', '.codex/sessions', '.codex/archived_sessions'];
-const CLAUDE_WORDS = ['projects', 'plans', 'agent-memory'];
+const HOME_WORDS = ['.codex/sessions', '.codex/archived_sessions', '.gemini/antigravity-cli/conversations', '.gemini/antigravity-cli/brain'];
+/** A Claude home's own words, also set aside under a longer name (claudeHome.ts: `projects.replaced-<time>`, never deleted). */
+const CLAUDE_WORDS = /^(projects|plans|agent-memory)/;
 /** A mailbox names processes a stopped worker left running, which the leftover sweep still looks for. */
 const MAILBOX_QUIET_MS = 2 * 60 * 60_000;
 
@@ -64,7 +69,7 @@ const lstat = (p: string): fs.Stats | undefined => {
     throw e;
   }
 };
-const isPlainDir = (p: string): boolean => lstat(p)?.isDirectory() === true;
+const isPlainDir = (p: string): boolean => lstat(p)?.isDirectory() === true && !isLink(p);
 
 /** Every file under `dir`; a link is not followed and counts only when it is a file's. */
 function* filesIn(dir: string): Generator<string> {
@@ -72,7 +77,7 @@ function* filesIn(dir: string): Generator<string> {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
     if (e.isDirectory()) yield* filesIn(p);
-    else if (!e.isSymbolicLink()) yield p;
+    else if (!e.isSymbolicLink() && !isLink(p)) yield p;
   }
 }
 const firstFile = (dir: string): string | undefined => filesIn(dir).next().value as string | undefined;
@@ -85,9 +90,14 @@ const wordsIn = (dir: string, at: string[]): string | undefined => {
   return undefined;
 };
 
+const claudeWords = (dir: string): string | undefined =>
+  isPlainDir(dir) ? wordsIn(dir, fs.readdirSync(dir).filter((n) => CLAUDE_WORDS.test(n))) : undefined;
+
 interface Place {
   /** The folder that has one entry per number. */
   parent: string;
+  /** Its entries go at every number, not only above the limit. */
+  anyNumber?: boolean;
   /** Why `dir` may not go now. */
   keep?: (dir: string) => string | undefined;
 }
@@ -101,7 +111,7 @@ export class SlotLeavings {
   }
 
   private get cache(): Place {
-    return { parent: path.join(this.o.root, 'cache', 'slots') };
+    return { parent: path.join(this.o.root, 'cache', 'slots'), anyNumber: true };
   }
 
   private places(): Place[] {
@@ -114,7 +124,7 @@ export class SlotLeavings {
       this.cache,
       ...(homes ? [{ parent: path.dirname(homes), keep: homeHeld }] : []),
       ...(editors ? [{ parent: path.dirname(editors) }] : []),
-      { parent: path.join(root, 'claude', 'ff-slots'), keep: (d: string) => wordsIn(d, CLAUDE_WORDS) },
+      { parent: path.join(root, 'claude', 'ff-slots'), keep: claudeWords },
       { parent: path.join(root, 'test-history'), keep: (d: string) => (firstFile(d) ? 'its test runs are not all sent to the portal yet' : undefined) },
       { parent: path.dirname(sandboxGameDataDir(workerGameDataDir(root), any)), keep: (d: string) => (firstFile(d) ? 'it holds game data (saves, logs)' : undefined) },
       { parent: path.join(root, 'ffu-sandboxes', 'build-gate', 'claims'), keep: mailbox },
@@ -127,7 +137,7 @@ export class SlotLeavings {
   /** Only inside the worker install folder, by its real place: a parent that is a link elsewhere is left alone. */
   private inside(dir: string): boolean {
     try {
-      const rel = path.relative(fs.realpathSync(this.o.root), fs.realpathSync(dir));
+      const rel = path.relative(fs.realpathSync.native(this.o.root), fs.realpathSync.native(dir));
       return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
     } catch {
       return false;
@@ -156,7 +166,10 @@ export class SlotLeavings {
     return pass;
   }
 
-  /** One pass at a time. `limit`: the computer's limit on light folders; undefined: only what an earlier pass began goes. */
+  /**
+   * One pass at a time. `limit`: the computer's limit on light folders; undefined: only what an earlier pass began goes. Tool
+   * caches go at any number, so one dropCache could not move is tried again.
+   */
   sweep(limit: number | undefined): Promise<LeavingsPass> {
     this.running ??= this.pass(limit).finally(() => (this.running = undefined));
     return this.running;
@@ -164,6 +177,8 @@ export class SlotLeavings {
 
   private async pass(limit: number | undefined): Promise<LeavingsPass> {
     const pass: LeavingsPass = { removed: [], kept: [] };
+    const blocked = limit === undefined ? undefined : this.o.blocked?.();
+    if (blocked) pass.kept.push({ path: this.o.root, why: blocked });
     for (const place of this.places()) {
       let names: string[];
       try {
@@ -172,18 +187,19 @@ export class SlotLeavings {
         pass.kept.push({ path: place.parent, why: `it could not be read (${(e as Error).message})` });
         continue;
       }
-      for (const n of names.filter((x) => GONE.test(x))) await this.removeAside(path.join(place.parent, n), pass);
-      if (limit === undefined) continue;
-      for (const id of names.filter((x) => isLightId(x) && lightNumber(x) > limit)) if (this.left(id)) await this.drop(place, id, pass);
+      for (const n of names.filter((x) => LEFT.test(x))) await this.removeAside(path.join(place.parent, n), pass);
+      if (limit === undefined || blocked) continue;
+      const from = place.anyNumber ? 0 : limit;
+      for (const id of names.filter((x) => isLightId(x) && lightNumber(x) > from)) if (this.left(id)) await this.drop(place, id, pass);
     }
     return pass;
   }
 
   private async drop(place: Place, id: string, pass: LeavingsPass): Promise<void> {
     const dir = path.join(place.parent, id);
-    const aside = path.join(place.parent, `.ff-gone-${id}-${(this.o.now ?? Date.now)()}`);
+    const aside = path.join(place.parent, `.ff-left-${id}-${(this.o.now ?? Date.now)()}`);
     try {
-      if (!isPlainDir(dir)) return;
+      if (!isPlainDir(dir) || !this.inside(place.parent)) return;
       const why = place.keep?.(dir);
       if (why) return void pass.kept.push({ path: dir, why });
       fs.renameSync(dir, aside);
@@ -195,7 +211,13 @@ export class SlotLeavings {
 
   private async removeAside(dir: string, pass: LeavingsPass): Promise<void> {
     const err = await Promise.resolve((this.o.remove ?? removeTree)(dir)).then(() => undefined, (e: Error) => e.message);
-    if (lstat(dir)) pass.kept.push({ path: dir, why: `it could not be removed${err ? ` (${err})` : ''}; tried again at the next pass` });
+    let still = true;
+    try {
+      still = lstat(dir) !== undefined;
+    } catch {
+      // Not readable is not gone.
+    }
+    if (still) pass.kept.push({ path: dir, why: `it could not be removed${err ? ` (${err})` : ''}; tried again at the next pass` });
     else pass.removed.push(dir);
   }
 }
@@ -203,5 +225,5 @@ export class SlotLeavings {
 function homeHeld(dir: string): string | undefined {
   const own = fs.readdirSync(dir).filter((n) => !HOME_MADE.has(n));
   if (own.length) return `a worker put ${own.slice(0, 5).join(', ')} there, which may exist only there`;
-  return wordsIn(dir, HOME_WORDS);
+  return claudeWords(path.join(dir, '.claude')) ?? wordsIn(dir, HOME_WORDS);
 }

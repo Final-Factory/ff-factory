@@ -2368,7 +2368,7 @@ takes such work".
     (the portal sends it with `welcome` and `resumable`, only while folders are retired there), its worker home, Claude home,
     test-history folder, game data, FFU build claims and process mailboxes go as well: every 10 min the daemon looks for
     numbers above the limit with no folder on disk and no agent running, starting or closing there. The disk is the state, so
-    what a restart or a locked file cut short is tried again until it is gone; a half-removed one is `.ff-gone-agentN-<ms>`
+    what a restart or a locked file cut short is tried again until it is gone (a tool cache at any number); a half-removed one is `.ff-left-agentN-<ms>`
     beside its place, or `.trash-agentN-<ms>` beside the folders. Kept, with the reason: transcripts of its own (the link to
     the shared ones is removed, never followed), plans, unsent test runs, game data, files a worker put in its home, and
     mailboxes written in the last 2 h or of a session with a check-in. What stays is a line in `list_machines` and in the

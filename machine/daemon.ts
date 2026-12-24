@@ -2635,6 +2635,7 @@ export class Daemon {
         appDir: appDirOfConfig(cfg),
         folderThere: (id) => this.light.onDisk(id),
         inUse: (id) => this.lightNumberInUse(id),
+        blocked: () => (this.hostOfUnknownFolder() ? 'an agent runs here whose folder is not known, so nothing more is judged left over' : undefined),
         sessionKept: (short) => [...this.wakes.keys()].some((s) => s.startsWith(short)) || [...this.entries.keys()].some((s) => s.startsWith(short) && this.sessionLive(s)) || this.lingeringHosts().some((l) => l.sessionId.startsWith(short)),
         remove: (dir) => removeTree(dir, { run: (cmd, args) => run(cmd, args, { timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) }),
       });
@@ -8700,7 +8701,7 @@ export class Daemon {
     for (const [sid, e] of this.entries) {
       if (e.spec?.sandbox?.toLowerCase() === lower && (this.sessionLive(sid) || this.resumable.has(sid))) return true;
     }
-    if (this.hosted && hostFolders(this.hostsRoot).some((h) => !this.entries.get(h.sessionId)?.spec && this.sessionLive(h.sessionId))) return true;
+    if (this.hostOfUnknownFolder()) return true;
     return false;
   }
 
@@ -8722,6 +8723,10 @@ export class Daemon {
     if ((this.startingIn.get(id) ?? 0) > Date.now()) return true;
     if (this.lingeringHosts().some((l) => l.sandbox === id)) return true;
     for (const [sid, e] of this.entries) if (e.spec?.sandbox === id && this.sessionLive(sid)) return true;
+    return this.hostOfUnknownFolder();
+  }
+
+  private hostOfUnknownFolder(): boolean {
     return this.hosted && hostFolders(this.hostsRoot).some((h) => !this.entries.get(h.sessionId)?.spec && this.sessionLive(h.sessionId));
   }
 

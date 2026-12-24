@@ -47,16 +47,16 @@ test('w10895: all a deleted folder above the limit left goes; numbers within it,
   const r = rig(t);
   const pass = await r.l.sweep(7);
   assert.deepEqual(pass.kept, []);
-  assert.equal(pass.removed.length, r.PARENTS.length);
+  assert.equal(pass.removed.length, r.PARENTS.length + 1);
   assert.deepEqual(r.of('agent9'), []);
-  assert.deepEqual(r.of('agent2'), r.PARENTS);
+  assert.deepEqual(r.of('agent2'), r.PARENTS.filter((p) => p !== 'cache/slots'), 'only its tool caches go');
   assert.deepEqual(r.of('slot1'), r.PARENTS);
   assert.equal(fs.readFileSync(path.join(r.root, 'claude/projects/slug/a.jsonl'), 'utf8'), 'transcript', 'the link to the shared transcripts is not followed');
   assert.deepEqual((await r.l.sweep(7)).removed, []);
 });
 
 test('w10895: nothing goes while the folder is on disk, is used, cannot be read, or no limit is known', async (t) => {
-  for (const o of [{ there: ['agent9'] }, { used: ['agent9'] }, { unreadable: true }]) {
+  for (const o of [{ there: ['agent2', 'agent9'] }, { used: ['agent2', 'agent9'] }, { unreadable: true }]) {
     const r = rig(t, o);
     assert.deepEqual((await r.l.sweep(7)).removed, []);
     assert.deepEqual((await r.l.dropCache('agent9')).removed, []);
@@ -71,6 +71,9 @@ test('w10895: what may exist only there is kept, with the reason', async (t) => 
     ['home/workers/agent9/notes.md', /notes\.md/],
     ['home/workers/agent9/.codex/sessions/2026/s.jsonl', /may exist only there/],
     ['claude/ff-slots/agent9/plans/p.md', /may exist only there/],
+    ['claude/ff-slots/agent9/projects.replaced-2026-12-01T00-00-00-000Z/slug/a.jsonl', /projects\.replaced/],
+    ['home/workers/agent9/.claude/projects.replaced-2026-12-01/a.jsonl', /projects\.replaced/],
+    ['home/workers/agent9/.gemini/antigravity-cli/conversations/c.db', /may exist only there/],
     ['test-history/agent9/run.json', /not all sent/],
     ['gamedata/sandboxes/agent9/save.ffs', /game data/],
     ['unity-slots/shell-groups/agent9/89abcdef.tsv', /last 2 hours/],
@@ -104,7 +107,7 @@ test('w10895: a removal that fails is told and tried again until it is gone, lim
     },
   });
   const first = await r.l.sweep(7);
-  assert.equal(first.kept.length, r.PARENTS.length);
+  assert.equal(first.kept.length, r.PARENTS.length + 1);
   assert.match(first.kept[0].why, /could not be removed \(EBUSY\); tried again/);
   locked = false;
   const second = await r.l.sweep(undefined);
@@ -130,4 +133,31 @@ test('w10895: nothing outside the worker root is touched', async (t) => {
   fs.symlinkSync(other, path.join(r.root, 'home', 'workers'), 'junction');
   await r.l.sweep(7);
   assert.ok(fs.existsSync(path.join(other, 'agent9')));
+});
+
+test('w10895: a tool cache folder slotCaches.ts is still merging from is left to it', async (t) => {
+  const r = rig(t);
+  const p = r.put('cache/slots/.ff-gone-agent9-1700000000000/uv/a');
+  await r.l.sweep(7);
+  assert.ok(fs.existsSync(p));
+});
+
+test('w10895: a tool cache that could not be moved goes at the next pass, at a number within the limit too', async (t) => {
+  const r = rig(t, { used: [] });
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', () => {
+    throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+  });
+  assert.match((await r.l.dropCache('agent2')).kept[0].why, /could not be moved aside \(EBUSY\)/);
+  t.mock.restoreAll();
+  assert.equal(fs.renameSync, rename);
+  await r.l.sweep(7);
+  assert.ok(!fs.existsSync(path.join(r.root, 'cache/slots/agent2')));
+});
+
+test('w10895: an agent whose folder is not known holds every number, and that is told', async (t) => {
+  const r = rig(t, { blocked: () => 'an agent runs whose folder is not known' });
+  const pass = await r.l.sweep(7);
+  assert.deepEqual(pass.removed, []);
+  assert.deepEqual(pass.kept.map((k) => k.why), ['an agent runs whose folder is not known']);
 });
