@@ -6,6 +6,7 @@ import { repoCi } from './repoCi.ts';
 import { BlockerWatch } from './blockerWatch.ts';
 import { setup, mergeOnGreenArm, putRequests } from './orchestratorsTestKit.ts';
 import type { Runner } from './githubTokens.ts';
+import type { GroupedRecheck } from './groupedRecheck.ts';
 
 test('w10154: ffuSrcCratesOf and hasCrateOverlap detect overlapping src/ crates and FULL files', () => {
   assert.equal(isFullFfuFile('Cargo.lock'), true);
@@ -299,4 +300,30 @@ test('w10758: assessPreMergeFreshness filters workflow runs by head_sha and read
   assert.equal(res.action, 'stale');
   assert.ok(seenUrls.some((u) => u.includes(`head_sha=${head}`)), 'listRuns should filter by head_sha for 40-char SHA');
   assert.ok(seenUrls.some((u) => u.includes('per_page=100')), 'commits query should use per_page=100');
+});
+
+test('w10758: the finished-CI sweep leaves a PR held for a grouped recheck blocked for as long as its pair runs', async (t) => {
+  const { store, o } = setup(t);
+  mergeOnGreenArm(o, () => true);
+  const ref = 'Final-Factory/ffu#3191';
+  const head = '1111111111111111111111111111111111111111';
+  let clock = Date.parse('2026-12-24T04:16:00Z');
+  const blocked = { kind: 'ci' as const, ref, head, what: 'CI', by: 's1', at: new Date(clock).toISOString() };
+  putRequests(store, [
+    { id: 'w9003', title: 'ffu pr', status: 'blocked', blocked: { ...blocked, mergeOnGreen: { head, headRef: 'w10421', session: 's1', report: 'DONE: w9003\nLearned: nothing new' } } },
+  ]);
+  const held: string[] = ['pending', 'running'];
+  const watch = new BlockerWatch({
+    store,
+    orchestrators: o,
+    now: () => clock,
+    prHealth: async () => ({ state: 'open', head, headRef: 'w10421', headRepo: 'Final-Factory/ffu' }),
+    ci: async () => ({ done: true, green: true, head, text: 'all green' }),
+    groupedRecheck: { enabled: () => true, tick: async () => {}, status: () => held[clock > Date.parse('2026-12-24T04:19:00Z') ? 1 : 0] } as unknown as GroupedRecheck,
+  });
+  for (let min = 0; min <= 40; min += 2) {
+    await watch.tick();
+    assert.equal(store.work.get('w9003')!.status, 'blocked', `still held ${min} min after its CI finished`);
+    clock += 2 * 60_000;
+  }
 });

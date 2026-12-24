@@ -720,6 +720,17 @@ export class BlockerWatch {
         if (!state?.done) this.ciDoneAt.delete(key);
         else if (!this.ciDoneAt.has(key)) this.ciDoneAt.set(key, now);
       }
+      // w10758: a green PR held for a grouped recheck waits on that pair's run (about 20 min), not on a clear that threw: the
+      // sweep's clock starts when the pair lets go (GroupedRecheck ends every pair itself: 3 min unpaired, 90 min running).
+      // On 2026-12-24 04:21Z the sweep woke w10421 from the first live pair, whose worker then merged ffu#3191 by hand.
+      for (const w of this.d.store.work.values()) {
+        if (w.status !== 'blocked' || !this.d.groupedRecheck) continue;
+        for (const g of gatesOf(w)) {
+          if (g.kind !== 'ci' || !g.ref || !g.mergeOnGreen || !this.ciDoneAt.has(ciKey(g.ref, g.head))) continue;
+          const st = this.d.groupedRecheck.status(g.ref, g.mergeOnGreen.head);
+          if (st === 'pending' || st === 'running') this.ciDoneAt.set(ciKey(g.ref, g.head), now);
+        }
+      }
       for (const w of this.d.store.work.values()) {
         if (w.status !== 'blocked') continue;
         // w7945: a CI wait given back after a hold, whose runs are only cancelled, waits CI_RERUN_WAIT_MS for their re-run first.
